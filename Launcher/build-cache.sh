@@ -14,7 +14,12 @@ fi
 mkw_lock_disc_assets() {
     local lock="$1/.disc-extraction.lock"
     mkdir -p "$1" || return 1
-    if [[ ! /dev/fd/8 -ef "$lock" ]]; then
+    if ! /usr/bin/perl -Mstrict -e '
+        open(my $held, ">&=8") or exit 1;
+        my @held = stat($held);
+        my @wanted = stat($ARGV[0]);
+        exit(@held && @wanted && $held[0] == $wanted[0] && $held[1] == $wanted[1] ? 0 : 1);
+    ' "$lock"; then
         exec 8>>"$lock" || return 1
     fi
     /usr/bin/perl -MFcntl=:flock -e 'open(my $lock, ">&=8") or die "Cannot open disc lock: $!\n"; flock($lock, LOCK_EX | LOCK_NB) or die "Disc assets are in use. Try again when setup or the game exits.\n";'

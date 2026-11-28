@@ -53,10 +53,15 @@ class Lifecycle(unittest.TestCase):
     def stop_processes(self):
         for process in self.processes:
             try:
+                process.communicate(timeout=.1)
+                continue
+            except subprocess.TimeoutExpired:
+                pass
+            try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            process.communicate()
+            process.communicate(timeout=10)
 
     def bundle(self, version, corrupt=False):
         path = self.root / (version + '.run')
@@ -86,9 +91,12 @@ class Lifecycle(unittest.TestCase):
         self.processes.append(process)
         return process
 
-    def ready(self, case, name='ready'):
+    def ready(self, case, name='ready', process=None):
         deadline = time.monotonic() + 10
         while not (case / name).exists():
+            if process is not None and process.poll() is not None:
+                _, stderr = process.communicate(timeout=10)
+                self.fail(f'parent exited with {process.returncode}: {stderr.decode(errors="replace")}')
             if time.monotonic() >= deadline:
                 self.fail('timed out waiting for ' + str(case / name))
             time.sleep(.02)
@@ -282,15 +290,16 @@ class Lifecycle(unittest.TestCase):
         parent = case / 'parent.sh'
         parent.write_text('''set -eu
 source "$1"
+exec 8>>"$CASE/unrelated"
 mkw_lock_disc_assets "$2"
 shift 2
 if bash "$@" 2>"$CASE/child.log"; then exit 1; fi
-grep -q 'nodtool could not read' "$CASE/child.log"
+grep -q 'nodtool could not read' "$CASE/child.log" || { cat "$CASE/child.log" >&2; exit 1; }
 touch "$CASE/ready"
 while [[ ! -f "$CASE/release" ]]; do sleep .05; done
 ''')
         process = self.start(parent, [str(HERE.parent / 'build-cache.sh'), str(assets), *extract], case)
-        self.ready(case)
+        self.ready(case, process=process)
         contender = subprocess.run([BASH, *extract], capture_output=True, timeout=10)
         self.assertNotEqual(contender.returncode, 0)
         self.assertIn(b'Disc assets are in use', contender.stderr)
