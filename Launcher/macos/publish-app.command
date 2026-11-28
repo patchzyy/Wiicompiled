@@ -44,7 +44,15 @@ icon="$script_dir/../../runtime/resources/$product.icns"
 [[ -n "$output_dir" ]] || fail '--output-dir is required'
 mkdir -p "$output_dir"
 destination="$output_dir/$product.app"
-stage=$(mktemp -d "$output_dir/.$product.publish.XXXXXX")
+publication="$output_dir/.$product.publish"
+[[ ! -L "$publication" ]] || fail "invalid publication directory: $publication"
+mkdir -p "$publication"
+exec 7>>"$publication/lock"
+/usr/bin/perl -MFcntl=:flock -e 'open(my $lock, ">&=7") or die "Cannot open publication lock: $!\n"; flock($lock, LOCK_EX | LOCK_NB) or die "Another publisher is using this output directory.\n";'
+stage="$publication/stage"
+[[ ! -L "$stage" ]] || fail "invalid publication stage: $stage"
+rm -rf "$stage"
+mkdir "$stage"
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM

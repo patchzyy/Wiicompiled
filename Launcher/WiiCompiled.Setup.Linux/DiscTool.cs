@@ -78,7 +78,7 @@ internal static class DiscTool
         }
         finally
         {
-            TryDeleteDirectory(staging);
+            TryDeleteStage(staging);
         }
     }
 
@@ -101,14 +101,7 @@ internal static class DiscTool
 
     private static async Task<string> RunInfoAsync(string nodTool, string isoPath, CancellationToken cancellationToken)
     {
-        var startInfo = new System.Diagnostics.ProcessStartInfo(nodTool)
-        {
-            ArgumentList = { "info", isoPath },
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        var (exitCode, stdout, stderr) = await RunAsync(startInfo, cancellationToken);
+        var (exitCode, stdout, stderr) = await RunAsync(nodTool, ["info", isoPath], cancellationToken);
         if (exitCode != 0)
             throw new InvalidOperationException(
                 $"nodtool could not read this disc image (exit {exitCode}): {stderr}{stdout}".Trim());
@@ -157,23 +150,12 @@ internal static class DiscTool
 
     private static async Task RunExtractAsync(string nodTool, string isoPath, string outDir, string staging, CancellationToken cancellationToken)
     {
-        var startInfo = new System.Diagnostics.ProcessStartInfo("/bin/sh")
-        {
-            ArgumentList = { "-c", "read -r ready || exit 1; exec \"$@\"", "disc-extract", nodTool, "extract", isoPath, outDir, "-q" },
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-
-        var (exitCode, stdout, stderr) = await RunAsync(startInfo, cancellationToken, process =>
+        var (exitCode, stdout, stderr) = await RunAsync(nodTool, ["extract", isoPath, outDir, "-q"], cancellationToken, identity =>
         {
             JsonState.Write(Path.Combine(staging, "owner.json"), new StageOwner
             {
-                Parent = ProcessIdentity.Current(), Child = ProcessIdentity.From(process)
+                Parent = ProcessIdentity.Current(), Child = identity, Group = identity.Pid
             });
-            process.StandardInput.WriteLine("ready");
-            process.StandardInput.Close();
         });
         if (exitCode != 0)
             throw new InvalidOperationException(
@@ -181,31 +163,114 @@ internal static class DiscTool
     }
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> RunAsync(
-        System.Diagnostics.ProcessStartInfo startInfo, CancellationToken cancellationToken,
-        Action<System.Diagnostics.Process>? started = null)
+        string executable, string[] arguments, CancellationToken cancellationToken,
+        Action<ProcessIdentity>? started = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using var process = System.Diagnostics.Process.Start(startInfo)
-            ?? throw new InvalidOperationException($"Failed to start {startInfo.FileName}.");
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
+        executable = ResolveExecutable(executable, Environment.GetEnvironmentVariable("PATH"));
+
+        // Job control gives the gated supervisor its own group on Linux and macOS.
+        var supervisor = new System.Diagnostics.ProcessStartInfo("/bin/bash")
+        {
+            ArgumentList = { "-c", """
+                set -m
+                /bin/sh -c '
+                    read -r ready || exit 1
+                    "$@" </dev/null &
+                    tool=$!
+                    wait "$tool"
+                    code=$?
+                    exec 1>&- 2>&-
+                    read -r release
+                    exit "$code"
+                ' disc-supervisor "$@" <&0 &
+                group=$!
+                set +m
+                printf '%s\n' "$group"
+                exec 1>&- 2>&-
+                wait "$group"
+                exit $?
+                """, "disc-launch", executable },
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (var argument in arguments) supervisor.ArgumentList.Add(argument);
+        using var process = System.Diagnostics.Process.Start(supervisor)
+            ?? throw new InvalidOperationException($"Failed to start {executable}.");
+        var launcher = ProcessIdentity.From(process);
+        ProcessIdentity? identity = null;
+        using var reads = new CancellationTokenSource();
+        var stderr = process.StandardError.ReadToEndAsync(reads.Token);
+        Task<string>? stdout = null;
         try
         {
-            started?.Invoke(process);
-            await process.WaitForExitAsync(cancellationToken);
+            var group = await process.StandardOutput.ReadLineAsync(cancellationToken);
+            if (!int.TryParse(group, out var pid) || pid <= 0)
+                throw new IOException("Could not start the disc process supervisor.");
+            if (GetProcessGroup(pid) != pid)
+                throw new IOException("Could not isolate the disc process group.");
+            using (var leader = System.Diagnostics.Process.GetProcessById(pid))
+                identity = ProcessIdentity.From(leader);
+            started?.Invoke(identity);
+            stdout = process.StandardOutput.ReadToEndAsync(reads.Token);
+            await process.StandardInput.WriteLineAsync("ready");
             await Task.WhenAll(stdout, stderr).WaitAsync(cancellationToken);
+            await process.StandardInput.WriteLineAsync("release");
+            process.StandardInput.Close();
+            await process.WaitForExitAsync(cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             return (process.ExitCode, await stdout, await stderr);
         }
         catch
         {
-            try { process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { } // Already exited.
-            await process.WaitForExitAsync(CancellationToken.None);
-            await Task.WhenAll(stdout, stderr);
+            // The live supervisor pins the group ID, so it cannot have been reused.
+            try
+            {
+                if (identity is not null && !identity.IsGone()) Kill(-identity.Pid, 9);
+                if (!launcher.IsGone()) process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+            reads.Cancel();
+            try
+            {
+                await Task.WhenAll(process.WaitForExitAsync(CancellationToken.None), stdout ?? Task.FromResult(""), stderr)
+                    .WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception) { } // A surviving group keeps its stage for recovery.
+            if (identity is not null)
+                for (var attempt = 0; attempt < 20 && Kill(-identity.Pid, 0) == 0; attempt++)
+                    await Task.Delay(25);
             throw;
         }
     }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "kill", SetLastError = true)]
+    private static extern int Kill(int pid, int signal);
+
+    internal static string ResolveExecutable(string executable, string? searchPath)
+    {
+        if (executable.Contains(Path.DirectorySeparatorChar))
+        {
+            if (Access(executable, 1) != 0)
+                throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastPInvokeError());
+            return executable;
+        }
+        foreach (var directory in (searchPath ?? "").Split(Path.PathSeparator))
+        {
+            var candidate = Path.Combine(directory, executable);
+            if (File.Exists(candidate) && Access(candidate, 1) == 0) return Path.GetFullPath(candidate);
+        }
+        throw new FileNotFoundException($"Could not find an executable named '{executable}' on PATH.", executable);
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "access", SetLastError = true)]
+    private static extern int Access(string path, int mode);
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "getpgid", SetLastError = true)]
+    private static extern int GetProcessGroup(int pid);
 
     private const string PublicationDirectory = ".disc-publication";
     private static readonly string[] PublishedNames = ["DATA", "main.dol", "StaticR.rel", ExtractionMarker];
@@ -218,9 +283,16 @@ internal static class DiscTool
             FileAccess.ReadWrite, FileShare.None);
         try
         {
-            if (Directory.Exists(Path.Combine(assetsDirectory, ".disc-shell-publication")) ||
-                Directory.EnumerateDirectories(assetsDirectory, ".previous-extraction-*").Any() ||
-                Directory.EnumerateDirectories(assetsDirectory, ".extract-stage-*").Any())
+            var entry = Directory.EnumerateDirectories(assetsDirectory, ".previous-extraction-*")
+                .Concat(Directory.EnumerateDirectories(assetsDirectory, ".extract-stage-*")).FirstOrDefault();
+            if (entry is not null)
+            {
+                if (System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(entry),
+                    @"^\.(previous-extraction-[0-9]+-[0-9]{8}-[0-9]{6}|extract-stage-[0-9]+)\z"))
+                    throw new IOException($"Interrupted Mac disc extraction at {entry}. Run the standalone setup to recover it first.");
+                throw new IOException($"Unrecognized disc extraction backup at {entry}. Move it outside the Assets directory and keep it for manual recovery.");
+            }
+            if (Directory.Exists(Path.Combine(assetsDirectory, ".disc-shell-publication")))
                 throw new IOException("An interrupted Mac disc extraction exists. Run the standalone setup to recover it first.");
             RecoverPublication(assetsDirectory);
             ReclaimStages(assetsDirectory);
@@ -264,6 +336,7 @@ internal static class DiscTool
         public StageOwner() { }
         public ProcessIdentity? Parent { get; set; }
         public ProcessIdentity? Child { get; set; }
+        public int Group { get; set; }
     }
 
     private static void ReclaimStages(string assetsDirectory)
@@ -276,8 +349,17 @@ internal static class DiscTool
             if (!File.Exists(ownerPath) || (File.GetAttributes(ownerPath) & FileAttributes.ReparsePoint) != 0) continue;
             var owner = JsonState.TryRead<StageOwner>(ownerPath);
             if (owner?.Parent?.IsGone() == true && (owner.Child is null || owner.Child.IsGone()))
-                TryDeleteDirectory(stage);
+                TryDeleteStage(stage);
         }
+    }
+
+    private static void TryDeleteStage(string stage)
+    {
+        var owner = JsonState.TryRead<StageOwner>(Path.Combine(stage, "owner.json"));
+        if (owner?.Child is not null && !owner.Child.IsGone()) return;
+        if (owner?.Group > 0 &&
+            (Kill(-owner.Group, 0) == 0 || System.Runtime.InteropServices.Marshal.GetLastPInvokeError() != 3)) return;
+        TryDeleteDirectory(stage);
     }
 
     private sealed class Publication
@@ -294,13 +376,7 @@ internal static class DiscTool
         var state = new Publication
         {
             Committed = false,
-            Originals = PublishedNames.Select((name, i) =>
-            {
-                var path = Path.Combine(assetsDirectory, name);
-                if (i == 0 ? File.Exists(path) : Directory.Exists(path))
-                    throw new IOException($"The extraction destination has the wrong type: {path}");
-                return i == 0 ? Directory.Exists(path) : File.Exists(path);
-            }).ToArray()
+            Originals = PublishedNames.Select((name, i) => HasValidEntry(Path.Combine(assetsDirectory, name), i)).ToArray()
         };
         var prepared = Path.Combine(staging, "publication");
         JsonState.Write(Path.Combine(prepared, "journal.json"), state);
@@ -360,15 +436,11 @@ internal static class DiscTool
         {
             var live = Path.Combine(assetsDirectory, PublishedNames[i]);
             var backup = Path.Combine(root, PublishedNames[i]);
-            foreach (var path in new[] { live, backup })
-                if ((File.Exists(path) || Directory.Exists(path)) &&
-                    ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 ||
-                     (i == 0 ? File.Exists(path) : Directory.Exists(path))))
-                    throw new IOException($"Invalid disc publication entry: {path}");
-            if (!state.Originals[i] && (Directory.Exists(backup) || File.Exists(backup)))
+            var hasLive = HasValidEntry(live, i);
+            var hasBackup = HasValidEntry(backup, i);
+            if (!state.Originals[i] && hasBackup)
                 throw new InvalidDataException($"Unexpected disc extraction backup: {backup}");
-            if (state.Committed == true ? !(i == 0 ? Directory.Exists(live) : File.Exists(live)) :
-                state.Originals[i] && !(i == 0 ? Directory.Exists(backup) || Directory.Exists(live) : File.Exists(backup) || File.Exists(live)))
+            if (state.Committed == true ? !hasLive : state.Originals[i] && !hasBackup && !hasLive)
                 throw new IOException($"The disc publication is incomplete: {live}");
         }
         if (state.Committed == false)
@@ -394,6 +466,17 @@ internal static class DiscTool
         var retired = Path.Combine(assetsDirectory, ".disc-publication-complete");
         Directory.Move(root, retired);
         TryDeleteDirectory(retired);
+    }
+
+    private static bool HasValidEntry(string path, int index)
+    {
+        FileAttributes attributes;
+        try { attributes = File.GetAttributes(path); }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+        if (attributes.HasFlag(FileAttributes.ReparsePoint) || attributes.HasFlag(FileAttributes.Directory) != (index == 0))
+            throw new IOException($"Invalid disc publication entry: {path}");
+        return true;
     }
 
     private static void MoveEntry(string source, string destination, int index)

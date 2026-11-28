@@ -45,8 +45,7 @@ done
 assets_dir=$(mkdir -p "$assets_dir" && cd "$assets_dir" && pwd)
 
 # The subcommand host takes the same advisory lock with FileShare.None.
-exec 8>>"$assets_dir/.disc-extraction.lock"
-/usr/bin/perl -MFcntl=:flock -e 'open(my $lock, ">&=8") or die "Cannot open disc lock: $!\n"; flock($lock, LOCK_EX | LOCK_NB) or die "Disc assets are in use. Try again when setup or the game exits.\n";'
+mkw_lock_disc_assets "$assets_dir"
 [[ ! -e "$assets_dir/.disc-publication" ]] || fail 'CLI disc extraction is active or pending; run the CLI install to recover it first'
 stage=""
 cleanup() { [[ -z "$stage" ]] || rm -rf "$stage"; }

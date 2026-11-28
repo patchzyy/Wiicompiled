@@ -94,6 +94,12 @@ publish() {
         bash "$script_dir/publish-app.command" --build-dir "$build_dir" \
         --product WiiCompiled --output-dir "${2:-$output_dir}" --architecture "$(uname -m)"
 }
+assert_no_result() {
+    if grep -q '^MKWCBUILD:APP=' "$test_root/publish.log"; then
+        printf 'Failed publication reported an app path.\n' >&2
+        exit 1
+    fi
+}
 assert_app() {
     [[ $(cat "$output_dir/WiiCompiled.app/Contents/Resources/cacert.pem") == "$1" ]]
     [[ $("$output_dir/WiiCompiled.app/Contents/MacOS/WiiCompiled") == 15 ]]
@@ -110,27 +116,39 @@ for mode in verify-fail verify-kill commit-fail commit-kill-before; do
         printf 'Expected publication failure: %s\n' "$mode" >&2
         exit 1
     fi
-    ! grep -q '^MKWCBUILD:APP=' "$test_root/publish.log"
+    assert_no_result
     assert_app previous
 
     # A failed first publication must not expose a partial app either.
     if publish "$mode" "$test_root/empty output" > "$test_root/publish.log" 2>&1; then exit 1; fi
     [[ ! -e "$test_root/empty output/WiiCompiled.app" ]]
-    ! grep -q '^MKWCBUILD:APP=' "$test_root/publish.log"
+    assert_no_result
 done
 
 # Death after the syscall leaves the complete replacement at the final path.
 if publish commit-kill-after > "$test_root/publish.log" 2>&1; then exit 1; fi
-! grep -q '^MKWCBUILD:APP=' "$test_root/publish.log"
+assert_no_result
 assert_app replacement
 
-# Retry must succeed even with staging directories left behind by SIGKILL.
+stage="$output_dir/.WiiCompiled.publish/stage"
+[[ -d "$stage" ]]
+# A competing process must leave the current owner's stage intact.
+(
+    exec 7>>"$output_dir/.WiiCompiled.publish/lock"
+    /usr/bin/perl -MFcntl=:flock -e 'open(my $lock, ">&=7") && flock($lock, LOCK_EX | LOCK_NB) or die $!;'
+    touch "$stage/active"
+    if publish normal 7>&- > "$test_root/publish.log" 2>&1; then exit 1; fi
+    grep -Fq 'Another publisher' "$test_root/publish.log"
+    [[ -f "$stage/active" ]]
+)
 printf 'retry\n' > "$build_dir/cacert.pem"
 publish normal > "$test_root/publish.log"
 grep -Fx "MKWCBUILD:APP=$output_dir/WiiCompiled.app" "$test_root/publish.log"
 assert_app retry
+[[ ! -e "$stage" ]]
 publish normal "$test_root/empty output" > "$test_root/publish.log"
 grep -Fx "MKWCBUILD:APP=$test_root/empty output/WiiCompiled.app" "$test_root/publish.log"
+[[ ! -e "$test_root/empty output/.WiiCompiled.publish/stage" ]]
 "$REAL_CODESIGN" --verify --deep --strict "$test_root/empty output/WiiCompiled.app"
 [[ $(cat "$test_root/empty output/WiiCompiled.app/Contents/Resources/cacert.pem") == retry ]]
 

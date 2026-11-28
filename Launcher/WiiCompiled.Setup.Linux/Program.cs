@@ -346,8 +346,9 @@ internal static class Program
             return;
         }
         var assetsDir = Path.Combine(state.Workspace, "Assets");
-        var currentDol = Sha256IfExists(Path.Combine(assetsDir, "main.dol"));
-        var currentRel = Sha256IfExists(Path.Combine(assetsDir, "StaticR.rel"));
+        using var lease = Directory.Exists(assetsDir) ? DiscTool.OpenAssets(assetsDir) : null;
+        var currentDol = lease is null ? null : Sha256IfExists(Path.Combine(assetsDir, "main.dol"));
+        var currentRel = lease is null ? null : Sha256IfExists(Path.Combine(assetsDir, "StaticR.rel"));
         foreach (var record in state.Products)
         {
             var exePath = Path.Combine(record.InstallDirectory, record.ExecutableName);

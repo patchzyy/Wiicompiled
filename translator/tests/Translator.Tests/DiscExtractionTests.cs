@@ -48,6 +48,8 @@ public sealed class DiscExtractionTests : IDisposable
     [Theory]
     [InlineData("hang-info")]
     [InlineData("hang-extract")]
+    [InlineData("orphan-info")]
+    [InlineData("orphan-extract")]
     public async Task CancellationKillsNodtoolAndChildBeforeReturning(string mode)
     {
         if (OperatingSystem.IsWindows()) return;
@@ -56,12 +58,25 @@ public sealed class DiscExtractionTests : IDisposable
         using var cancellation = new CancellationTokenSource();
         var extraction = Extract(mode, cancellation.Token);
         var pidFile = Path.Combine(_root, "pids");
+        var workers = new List<(int Pid, long Started)>();
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             while (!File.Exists(pidFile) || File.ReadAllText(pidFile).Split(' ', StringSplitOptions.RemoveEmptyEntries).Length < 2)
                 await Task.Delay(20, timeout.Token);
             var pids = File.ReadAllText(pidFile).Trim().Split(' ').Select(int.Parse).ToArray();
+            foreach (var pid in pids)
+            {
+                using var worker = Process.GetProcessById(pid);
+                workers.Add((pid, worker.StartTime.ToUniversalTime().Ticks));
+            }
+            if (mode.StartsWith("orphan-", StringComparison.Ordinal))
+            {
+                File.Delete(pidFile);
+                while (IsRunning(pids[0])) await Task.Delay(20, timeout.Token);
+                Assert.True(IsRunning(pids[1]));
+                Assert.False(extraction.IsCompleted);
+            }
             cancellation.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => extraction.WaitAsync(TimeSpan.FromSeconds(10)));
             foreach (var pid in pids) Assert.False(IsRunning(pid));
@@ -72,8 +87,66 @@ public sealed class DiscExtractionTests : IDisposable
         finally
         {
             cancellation.Cancel();
-            try { await extraction; } catch (OperationCanceledException) { }
+            foreach (var (pid, started) in workers.AsEnumerable().Reverse())
+                await StopFixtureProcess(pid, started);
+            try { await extraction.WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (Exception) { }
         }
+    }
+
+    [Fact]
+    public async Task SuccessfulWrapperExitStillDrainsDescendantOutput()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await Extract("drain-after-exit", timeout.Token).WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Same(Release, SelectExtracted());
+        Assert.Empty(Directory.GetDirectories(_root, ".disc-stage-*"));
+    }
+
+    [Fact]
+    public async Task RecoveryRetainsStageOwnedBySurvivingProcessGroup()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var stage = Path.Combine(_root, ".disc-stage-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stage);
+        var pidFile = Path.Combine(_root, "pids");
+        using var wrapper = Process.Start(new ProcessStartInfo("/bin/bash")
+        {
+            ArgumentList = { "-c", "set -m; sleep 30 & child=$!; printf '%s\\n' \"$child\" > \"$1\"; wait \"$child\"", "fixture", pidFile },
+            UseShellExecute = false,
+        })!;
+        Process? child = null;
+        long childStarted = 0;
+        var wrapperStarted = wrapper.StartTime.ToUniversalTime().Ticks;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (!File.Exists(pidFile) || !int.TryParse(File.ReadAllText(pidFile).Trim(), out _))
+                await Task.Delay(20, timeout.Token);
+            child = Process.GetProcessById(int.Parse(File.ReadAllText(pidFile).Trim()));
+            childStarted = child.StartTime.ToUniversalTime().Ticks;
+            JsonState.Write(Path.Combine(stage, "owner.json"), new
+            {
+                Parent = new { Pid = wrapper.Id, Started = wrapperStarted - 1 },
+                Child = new { Pid = wrapper.Id, Started = wrapperStarted - 1 },
+                Group = child.Id,
+            });
+            using (DiscTool.OpenAssets(_root)) { }
+            Assert.True(Directory.Exists(stage));
+            Assert.True(IsRunning(child.Id));
+        }
+        finally
+        {
+            if (child is not null)
+            {
+                await StopFixtureProcess(child.Id, childStarted);
+                child.Dispose();
+            }
+            await StopFixtureProcess(wrapper.Id, wrapperStarted);
+        }
+        using (DiscTool.OpenAssets(_root)) { }
+        Assert.False(Directory.Exists(stage));
     }
 
     [Fact]
@@ -85,6 +158,22 @@ public sealed class DiscExtractionTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Extract("hang-info", new CancellationToken(true)));
         Assert.False(File.Exists(Path.Combine(_root, "pids")));
         Assert.Equal(prior, Snapshot());
+    }
+
+    [Fact]
+    public void PathLookupSkipsNonExecutableTool()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var first = Directory.CreateDirectory(Path.Combine(_root, "first")).FullName;
+        var second = Directory.CreateDirectory(Path.Combine(_root, "second")).FullName;
+        var blocked = Path.Combine(first, "nodtool");
+        var runnable = Path.Combine(second, "nodtool");
+        File.WriteAllText(blocked, "");
+        File.SetUnixFileMode(blocked, UnixFileMode.UserRead);
+        File.WriteAllText(runnable, "");
+        File.SetUnixFileMode(runnable, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        Assert.Equal(runnable, DiscTool.ResolveExecutable("nodtool", first + Path.PathSeparator + second));
+        Assert.Throws<FileNotFoundException>(() => DiscTool.ResolveExecutable("nodtool", first));
     }
 
     [Fact]
@@ -217,6 +306,34 @@ public sealed class DiscExtractionTests : IDisposable
     }
 
     [Theory]
+    [InlineData("DATA", false)]
+    [InlineData("DATA", true)]
+    [InlineData("main.dol", false)]
+    [InlineData("main.dol", true)]
+    public async Task PublicationRejectsLinkedOriginalsBeforeMovingAssets(string name, bool dangling)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        Seed();
+        var live = Path.Combine(_root, name);
+        var target = Path.Combine(_root, "target");
+        if (name == "DATA")
+        {
+            Directory.Move(live, target);
+            Directory.CreateSymbolicLink(live, dangling ? target + "-absent" : target);
+        }
+        else
+        {
+            File.Move(live, target);
+            File.CreateSymbolicLink(live, dangling ? target + "-absent" : target);
+        }
+        var error = await Assert.ThrowsAsync<IOException>(() => Extract("success"));
+        Assert.Contains(live, error.Message);
+        Assert.NotNull(new FileInfo(live).LinkTarget);
+        Assert.False(Directory.Exists(Path.Combine(_root, ".disc-publication")));
+        Assert.Equal("old-marker", File.ReadAllText(Path.Combine(_root, ".disc-extracted")));
+    }
+
+    [Theory]
     [InlineData("{}")]
     [InlineData("{\"Originals\":[true,true,true,true]}")]
     [InlineData("{\"Committed\":null,\"Originals\":[true,true,true,true]}")]
@@ -280,6 +397,19 @@ public sealed class DiscExtractionTests : IDisposable
         Assert.Throws<IOException>(() => DiscTool.OpenAssets(_root));
         Assert.Throws<IOException>(() => SelectExtracted());
         await Assert.ThrowsAsync<IOException>(() => Extract("success"));
+        Assert.Equal(prior, Snapshot());
+    }
+
+    [Fact]
+    public void PreservesLegacyBackupWithoutPidForManualRecovery()
+    {
+        Seed(clean: true);
+        var backup = Directory.CreateDirectory(Path.Combine(_root, ".previous-extraction-20260101-120000")).FullName;
+        File.WriteAllText(Path.Combine(backup, "main.dol"), "saved");
+        var prior = Snapshot();
+        var error = Assert.Throws<IOException>(() => DiscTool.OpenAssets(_root));
+        Assert.Contains(backup, error.Message);
+        Assert.Contains("Move it outside", error.Message);
         Assert.Equal(prior, Snapshot());
     }
 
@@ -560,11 +690,29 @@ public sealed class DiscExtractionTests : IDisposable
             File.WriteAllText(script, """
                 #!/bin/sh
                 cd "$(dirname "$0")" || exit 1
-                if [ "$2" = "hang-info" ] || { [ "$1" = "extract" ] && [ "$2" = "hang-extract" ]; }; then
-                    sleep 120 &
+                if { [ "$1" = "info" ] && { [ "$2" = "hang-info" ] || [ "$2" = "orphan-info" ]; }; } ||
+                   { [ "$1" = "extract" ] && { [ "$2" = "hang-extract" ] || [ "$2" = "orphan-extract" ]; }; }; then
+                    sleep 30 &
                     child=$!
                     echo "$$ $child" > pids
+                    case "$2" in
+                        orphan-*) while [ -f pids ]; do sleep .02; done; exit 0 ;;
+                    esac
                     wait "$child"
+                fi
+                if [ "$2" = "drain-after-exit" ]; then
+                    (
+                        sleep 1
+                        if [ "$1" = "info" ]; then
+                            echo 'Game ID: TEST01'
+                        else
+                            mkdir -p "$3/sys" "$3/files/rel"
+                            printf dol > "$3/sys/main.dol"
+                            printf rel > "$3/files/rel/StaticR.rel"
+                            printf course > "$3/files/course"
+                        fi
+                    ) &
+                    exit 0
                 fi
                 if [ "$2" = "verbose" ]; then
                     i=0
@@ -629,6 +777,20 @@ public sealed class DiscExtractionTests : IDisposable
                    !File.ReadAllText(status).Contains("State:\tZ", StringComparison.Ordinal);
         }
         catch (ArgumentException) { return false; }
+    }
+
+    private static async Task StopFixtureProcess(int pid, long started)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            if (process.HasExited || process.StartTime.ToUniversalTime().Ticks != started) return;
+            process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        catch (ArgumentException) { }
+        catch (InvalidOperationException) { }
+        catch (TimeoutException) { }
     }
 
     public void Dispose() => Directory.Delete(_root, recursive: true);

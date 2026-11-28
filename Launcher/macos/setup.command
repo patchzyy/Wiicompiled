@@ -110,11 +110,12 @@ for tool in "$nodtool" "$translator" "$cmake_bin" "$ninja_bin"; do
 done
 
 mkdir -p "$support_root" "$products"
+# shellcheck source=../build-cache.sh
+source "$workspace_source/Launcher/build-cache.sh"
+mkw_lock_disc_assets "$workspace/Assets"
 "$resources/sync-workspace.command" "$workspace_source" "$workspace"
 
 # The extracted disc decides the release, and with it the region's Retro-WFC payload.
-# shellcheck source=../build-cache.sh
-source "$workspace/Launcher/build-cache.sh"
 "$workspace/Launcher/macos/extract-disc.command" --workspace "$workspace" --game "$game" \
     --assets-dir "$workspace/Assets" --nodtool "$nodtool"
 project=$(mkw_resolve_project "$workspace" "$workspace/Assets") || fail 'the extracted game cannot be built'

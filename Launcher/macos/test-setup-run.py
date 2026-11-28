@@ -269,6 +269,35 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual((workspace / 'Assets/disc').read_text(), 'user disc')
         self.assertEqual(project.stat().st_mtime_ns, timestamp)
 
+    def test_extraction_child_shares_lease_and_parent_keeps_it(self):
+        case = self.case('standalone-lease')
+        assets = self.root / 'assets'
+        game = case / 'image'
+        game.touch()
+        nodtool = case / 'nodtool'
+        nodtool.write_text('#!/bin/sh\nexit 1\n')
+        nodtool.chmod(0o755)
+        extract = [str(HERE / 'extract-disc.command'), '--game', str(game),
+                   '--assets-dir', str(assets), '--nodtool', str(nodtool)]
+        parent = case / 'parent.sh'
+        parent.write_text('''set -eu
+source "$1"
+mkw_lock_disc_assets "$2"
+shift 2
+if bash "$@" 2>"$CASE/child.log"; then exit 1; fi
+grep -q 'nodtool could not read' "$CASE/child.log"
+touch "$CASE/ready"
+while [[ ! -f "$CASE/release" ]]; do sleep .05; done
+''')
+        process = self.start(parent, [str(HERE.parent / 'build-cache.sh'), str(assets), *extract], case)
+        self.ready(case)
+        contender = subprocess.run([BASH, *extract], capture_output=True, timeout=10)
+        self.assertNotEqual(contender.returncode, 0)
+        self.assertIn(b'Disc assets are in use', contender.stderr)
+        self.release(case, process)
+        retry = subprocess.run([BASH, *extract], capture_output=True, timeout=10)
+        self.assertIn(b'nodtool could not read', retry.stderr)
+
     def test_standalone_owns_same_lock(self):
         case = self.case('standalone')
         tools = self.root / 'tools'
