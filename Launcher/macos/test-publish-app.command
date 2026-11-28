@@ -135,7 +135,7 @@ stage="$output_dir/.WiiCompiled.publish/stage"
 # A competing process must leave the current owner's stage intact.
 (
     exec 7>>"$output_dir/.WiiCompiled.publish/lock"
-    /usr/bin/perl -MFcntl=:flock -e 'open(my $lock, ">&=7") && flock($lock, LOCK_EX | LOCK_NB) or die $!;'
+    /usr/bin/perl -Mstrict -MFcntl=:flock -e 'open(my $lock, ">&=7") or die "open: $!"; flock($lock, LOCK_EX | LOCK_NB) or die "flock: $!";'
     touch "$stage/active"
     if publish normal 7>&- > "$test_root/publish.log" 2>&1; then exit 1; fi
     grep -Fq 'Another publisher' "$test_root/publish.log"
