@@ -188,7 +188,7 @@ internal sealed class PayloadArchive : IDisposable
     /// write, close and the antivirus scan on close), not bandwidth.
     /// </summary>
     public void ExtractDirectory(string prefix, string destination,
-        IDictionary<string, PayloadFileIdentity>? identities = null)
+        IDictionary<string, PayloadFileIdentity>? identities = null, int? workerCount = null)
     {
         prefix = NormalizeEntryName(prefix).TrimEnd('/') + "/";
         var destinationRoot = Path.GetFullPath(destination).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
@@ -214,7 +214,7 @@ internal sealed class PayloadArchive : IDisposable
             Directory.CreateDirectory(directory);
 
         var extracted = new PayloadFileIdentity[work.Count];
-        var workers = Math.Min(Environment.ProcessorCount, 8);
+        var workers = workerCount ?? Math.Min(Environment.ProcessorCount, 8);
         if (work.Count < ParallelExtractionThreshold || workers < 2)
         {
             for (var i = 0; i < work.Count; i++)
@@ -263,6 +263,11 @@ internal sealed class PayloadArchive : IDisposable
         }
     }
 
+    private int _workerArchivesOpened;
+
+    /// <summary>How many worker readers extraction has opened; zero while it has only run on the caller's thread.</summary>
+    internal int WorkerArchivesOpened => Volatile.Read(ref _workerArchivesOpened);
+
     /// <summary>A second, independent reader of this payload for one extraction worker.</summary>
     private WorkerArchive OpenWorkerArchive()
     {
@@ -270,6 +275,7 @@ internal sealed class PayloadArchive : IDisposable
         try
         {
             var zip = new ZipArchive(new SliceStream(stream, _offset, _length), ZipArchiveMode.Read, leaveOpen: true);
+            Interlocked.Increment(ref _workerArchivesOpened);
             return new WorkerArchive(stream, zip);
         }
         catch

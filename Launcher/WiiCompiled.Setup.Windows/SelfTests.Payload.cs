@@ -257,7 +257,10 @@ internal static partial class SelfTests
         using var payload = PayloadArchive.OpenAppended(host);
         var extracted = new Dictionary<string, PayloadFileIdentity>(StringComparer.Ordinal);
         var destination = Path.Combine(directory, "out");
-        payload.ExtractDirectory("Toolkit", destination, extracted);
+        // Two workers whatever the processor count, so a one-core machine tests the same path.
+        payload.ExtractDirectory("Toolkit", destination, extracted, workerCount: 2);
+        if (payload.WorkerArchivesOpened == 0)
+            throw new Exception("The extraction ran without opening a worker archive.");
         if (extracted.Count != expected.Count)
             throw new Exception($"Extracted {extracted.Count} identities instead of {expected.Count}.");
         foreach (var (relative, content) in expected)
@@ -278,7 +281,7 @@ internal static partial class SelfTests
         Directory.CreateDirectory(Path.Combine(blocked, "d1", "sub0", "f1000.bin"));
         try
         {
-            payload.ExtractDirectory("Toolkit", blocked);
+            payload.ExtractDirectory("Toolkit", blocked, workerCount: 2);
             throw new Exception("Extraction over a directory that blocks one file succeeded.");
         }
         catch (AggregateException)
