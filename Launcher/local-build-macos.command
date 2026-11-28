@@ -210,7 +210,7 @@ step compile "Compiling ${targets[*]} locally"; "$cmake_bin" --build "$native_bu
 write_build_record() {
     local code_pul_sha=null
     [[ "$2" == retro-rewind ]] && code_pul_sha="\"$(mkw_sha256 "$retro_root/Binaries/Code.pul")\""
-    cat > "$1/local-build.json" <<JSON
+    cat > "$1/local-build.json.tmp" <<JSON
 {
   "SchemaVersion": 1,
   "Profile": "$2",
@@ -221,7 +221,17 @@ write_build_record() {
   "Compiler": "$(clang++ --version | head -1)"
 }
 JSON
+    mv -f "$1/local-build.json.tmp" "$1/local-build.json"
 }
-if [[ "$profile" != retro-rewind ]]; then "$script_dir/macos/publish-app.command" --build-dir "$native_build" --product WiiCompiled --output-dir "${base_output_dir:-$output_dir}" --architecture "$macos_arch" --minimum-system-version "$macos_deployment_target"; write_build_record "${base_output_dir:-$output_dir}" base; fi
-if (( builds_retro )); then "$script_dir/macos/publish-app.command" --build-dir "$native_build" --product RetroRewind --output-dir "$output_dir" --architecture "$macos_arch" --minimum-system-version "$macos_deployment_target"; write_build_record "$output_dir" retro-rewind; fi
+
+publish_product() {
+    local destination=$1 product=$2 profile_name=$3
+    # A cancelled update must not leave the previous Code.pul record beside a new app.
+    rm -f "$destination/local-build.json"
+    "$script_dir/macos/publish-app.command" --build-dir "$native_build" --product "$product" \
+        --output-dir "$destination" --architecture "$macos_arch" --minimum-system-version "$macos_deployment_target"
+    write_build_record "$destination" "$profile_name"
+}
+if [[ "$profile" != retro-rewind ]]; then publish_product "${base_output_dir:-$output_dir}" WiiCompiled base; fi
+if (( builds_retro )); then publish_product "$output_dir" RetroRewind retro-rewind; fi
 printf 'MKWCBUILD:OUTPUT=%s\n' "$output_dir"

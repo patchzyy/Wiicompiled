@@ -83,9 +83,18 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Test Unix disc extraction
+        run: dotnet test translator/tests/Translator.Tests -c Release --filter FullyQualifiedName~DiscExtractionTests
+
       - name: Test macOS app dependency packaging
         shell: bash
-        run: bash Launcher/macos/test-publish-app.command
+        run: |
+          bash Launcher/macos/test-publish-app.command
+          python3 Launcher/macos/test-setup-run.py
 
       - name: Configure native runtime
         shell: bash

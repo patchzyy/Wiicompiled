@@ -104,6 +104,7 @@ internal static class Program
         var assetsDir = Path.Combine(workspace, "Assets");
 
         reporter.Progress(InstallStages.Validate, "Checking prerequisites", 1);
+        using var assetsLease = DiscTool.OpenAssets(assetsDir);
         ProjectManifest release;
         if (flags.TryGetValue("game", out var isoPath) && !string.IsNullOrEmpty(isoPath))
         {
@@ -112,14 +113,6 @@ internal static class Program
         }
         else
         {
-            var dol = Path.Combine(assetsDir, "main.dol");
-            var rel = Path.Combine(assetsDir, "StaticR.rel");
-            if (!File.Exists(dol) || !File.Exists(rel))
-            {
-                throw new InvalidOperationException(
-                    "No --game ISO was given and Assets/main.dol + Assets/StaticR.rel are not already present. " +
-                    "Either pass --game <path-to-iso>, or extract them yourself first (see translator/README.md).");
-            }
             release = DiscTool.SelectExtracted(releases, assetsDir);
         }
 
@@ -332,6 +325,8 @@ internal static class Program
             Console.Error.WriteLine($"Installed executable is missing: {exePath}. Run 'install --profile {profile}' again.");
             return 1;
         }
+        var assetsPath = Path.Combine(state!.Workspace, "Assets");
+        using var assetsLease = Directory.Exists(assetsPath) ? DiscTool.OpenAssets(assetsPath) : null;
         var startInfo = new System.Diagnostics.ProcessStartInfo(exePath)
         {
             WorkingDirectory = record.InstallDirectory,

@@ -32,7 +32,7 @@ done
 [[ "$product" == WiiCompiled || "$product" == RetroRewind ]] || fail '--product must be WiiCompiled or RetroRewind'
 [[ "$architecture" == arm64 || "$architecture" == x86_64 ]] || fail '--architecture must be arm64 or x86_64'
 [[ "$minimum_system_version" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || fail '--minimum-system-version must contain two or three period-separated integers'
-for tool in codesign ditto install_name_tool lipo otool; do command -v "$tool" >/dev/null || fail "required macOS tool is unavailable: $tool"; done
+for tool in clang codesign ditto install_name_tool lipo otool; do command -v "$tool" >/dev/null || fail "required macOS tool is unavailable: $tool"; done
 [[ -x "$build_dir/$product" ]] || fail "missing compiled product: $build_dir/$product"
 lipo "$build_dir/$product" -verify_arch "$architecture" || fail "compiled product is not $architecture: $build_dir/$product"
 for asset in dsp_coef.bin initial_pipeline_cache.db cacert.pem wii_bootstrap; do [[ -e "$build_dir/$asset" ]] || fail "missing runtime asset: $build_dir/$asset"; done
@@ -41,11 +41,32 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 icon="$script_dir/../../runtime/resources/$product.icns"
 [[ -f "$icon" ]] || fail "missing app icon: $icon"
 
-app="$output_dir/$product.app"
+[[ -n "$output_dir" ]] || fail '--output-dir is required'
+mkdir -p "$output_dir"
+destination="$output_dir/$product.app"
+stage=$(mktemp -d "$output_dir/.$product.publish.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Keep both bundles on one volume; never fall back to a sequence of moves.
+clang -x c -o "$stage/publish-rename" - <<'EOF'
+#include <errno.h>
+#include <stdio.h>
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    if (renamex_np(argv[1], argv[2], RENAME_EXCL) == 0) return 0;
+    if (errno == EEXIST && renamex_np(argv[1], argv[2], RENAME_SWAP) == 0) return 0;
+    perror("publish-app.command: atomic publication failed");
+    return 1;
+}
+EOF
+
+app="$stage/$product.app"
 macos="$app/Contents/MacOS"
 frameworks="$app/Contents/Frameworks"
 resources="$app/Contents/Resources"
-rm -rf "$app"
 mkdir -p "$macos" "$frameworks" "$resources"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -174,4 +195,6 @@ done < <(find "$frameworks" -type f -print; printf '%s\n' "$macos/$product")
 find "$frameworks" -type f -exec codesign --force --sign - {} +
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"
-printf 'MKWCBUILD:APP=%s\n' "$app"
+# After a swap, the previous bundle is in stage and can be safely removed.
+"$stage/publish-rename" "$app" "$destination"
+printf 'MKWCBUILD:APP=%s\n' "$destination"

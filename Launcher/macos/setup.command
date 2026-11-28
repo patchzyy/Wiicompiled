@@ -39,6 +39,18 @@ while (($#)); do
 done
 [[ "$install_location" == user || "$install_location" == applications ]] || fail '--install-location must be user or applications'
 
+# Keep this inode outside Setup and BuildWorkspace; never unlink it. Darwin's
+# flock is shared by inherited descriptors and released when the last user exits.
+mkdir -p "$HOME/Library/Application Support/WiiCompiled"
+exec 9>>"$HOME/Library/Application Support/WiiCompiled/.setup.lock"
+/usr/bin/perl -MFcntl=:flock -e '
+    open(my $lock, ">&=9") or die "WiiCompiled setup: cannot open lock: $!\n";
+    flock($lock, LOCK_EX | LOCK_NB) or do {
+        print STDERR "WiiCompiled setup: another setup or game is running; try again when it exits.\n";
+        exit 75;
+    };
+'
+
 host_arch=$(uname -m)
 case "$host_arch" in arm64|x86_64) ;; *) fail "unsupported macOS architecture: $host_arch" ;; esac
 # Same x86-64-v2 check as runtime/src/host_cpu_baseline.cpp, before anything is built;
