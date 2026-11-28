@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using WiiCompiled.Setup.Common;
@@ -491,6 +492,7 @@ public sealed class DiscExtractionTests : IDisposable
         Assert.False(Directory.Exists(journal));
     }
 
+    [UnsupportedOSPlatform("windows")]
     private async Task<(int Code, string Error)> RunShell()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
@@ -498,9 +500,12 @@ public sealed class DiscExtractionTests : IDisposable
             directory = directory.Parent;
         Assert.NotNull(directory);
         var script = Path.Combine(directory!.FullName, "Launcher", "macos", "extract-disc.command");
+        var nodtool = Path.Combine(_root, "nodtool");
+        File.WriteAllText(nodtool, "#!/bin/sh\nexit 1\n");
+        File.SetUnixFileMode(nodtool, UnixFileMode.UserRead | UnixFileMode.UserExecute | UnixFileMode.UserWrite);
         var start = new ProcessStartInfo("/bin/bash")
         {
-            ArgumentList = { script, "--game", Path.Combine(_root, "image"), "--assets-dir", _root, "--nodtool", "/bin/false" },
+            ArgumentList = { script, "--game", Path.Combine(_root, "image"), "--assets-dir", _root, "--nodtool", nodtool },
             RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false
         };
         using var process = Process.Start(start)!;
