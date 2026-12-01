@@ -44,9 +44,68 @@ done
 
 assets_dir=$(mkdir -p "$assets_dir" && cd "$assets_dir" && pwd)
 
-# An interrupted earlier run can leave its stage or backup behind. Remove only those whose owning
-# process is gone; backups named by older versions (no process id) are left alone. A backup whose
-# run stopped before publishing everything is moved back first, so it is never lost.
+# The subcommand host takes the same advisory lock with FileShare.None.
+mkw_lock_disc_assets "$assets_dir"
+[[ ! -e "$assets_dir/.disc-publication" ]] || fail 'CLI disc extraction is active or pending; run the CLI install to recover it first'
+stage=""
+cleanup() { [[ -z "$stage" ]] || rm -rf "$stage"; }
+trap cleanup EXIT
+extraction_items="DATA .data-manifest main.dol StaticR.rel"
+publication="$assets_dir/.disc-shell-publication"
+validate_entry() {
+    local path=$1 item=$2
+    [[ ! -L "$path" ]] || fail "symlink in extraction publication: $path"
+    if [[ -e "$path" ]]; then
+        if [[ "$item" == DATA ]]; then
+            [[ -d "$path" ]] || fail "expected data directory: $path"
+        else
+            [[ -f "$path" ]] || fail "expected extraction file: $path"
+        fi
+    fi
+}
+recover_publication() {
+    [[ ! -L "$publication" ]] || fail "invalid extraction journal: $publication"
+    [[ -e "$publication" ]] || return 0
+    [[ -d "$publication" ]] || fail "invalid extraction journal: $publication"
+    [[ -f "$publication/originals" && ! -L "$publication/originals" ]] || fail "missing extraction journal: $publication"
+    if [[ -e "$publication/committed" || -L "$publication/committed" ]]; then
+        [[ -f "$publication/committed" && ! -L "$publication/committed" && ! -s "$publication/committed" ]] ||
+            fail "invalid extraction commit marker: $publication"
+    fi
+    originals=$(cat "$publication/originals")
+    [[ "$originals" =~ ^[01]{4}$ ]] || fail "invalid extraction journal: $publication"
+    # Validate all originals before starting rollback, including partial older layouts.
+    index=0
+    for item in $extraction_items; do
+        validate_entry "$assets_dir/$item" "$item"
+        validate_entry "$publication/$item" "$item"
+        [[ ${originals:index:1} == 1 || ! -e "$publication/$item" ]] || fail "unexpected original backup: $item"
+        if [[ ! -f "$publication/committed" && ${originals:index:1} == 1 ]]; then
+            [[ -e "$publication/$item" || -e "$assets_dir/$item" ]] || fail "missing original: $item"
+        fi
+        if [[ -f "$publication/committed" ]]; then
+            [[ -e "$assets_dir/$item" ]] || fail "incomplete committed extraction: $item"
+        fi
+        index=$((index + 1))
+    done
+    if [[ ! -f "$publication/committed" ]]; then
+        index=0
+        for item in $extraction_items; do
+            if [[ -e "$publication/$item" ]]; then
+                rm -rf "${assets_dir:?}/$item"
+                mv "$publication/$item" "$assets_dir/$item"
+            elif [[ ${originals:index:1} == 0 ]]; then
+                rm -rf "${assets_dir:?}/$item"
+            fi
+            index=$((index + 1))
+        done
+    fi
+    retired=$(mktemp -d "$assets_dir/.shell-extract.XXXXXXXX")
+    mv "$publication" "$retired/previous"
+    rm -rf "$retired"
+}
+recover_publication
+# Recover the layout written by earlier standalone installers.
 stale_stage_pattern='^[.]extract-stage-([0-9]+)$'
 stale_backup_pattern='^[.]previous-extraction-([0-9]+)-[0-9]{8}-[0-9]{6}$'
 extraction_items="DATA .data-manifest main.dol StaticR.rel"
@@ -84,6 +143,11 @@ for stale in "$assets_dir"/.extract-stage-* "$assets_dir"/.previous-extraction-*
     fi
 done
 
+# Only stages created under this lock use this prefix. The extracting child inherits fd 8.
+for previous in "$assets_dir"/.shell-extract.*; do
+    [[ ! -d "$previous" || -L "$previous" ]] || rm -rf "$previous"
+done
+
 # The disc's game ID selects the release, so an existing extraction is only reused for the same one.
 printf 'MKWCBUILD:STEP:validate-disc Checking the selected disc image\n'
 disc_info=$("$nodtool" info "$game") || fail 'nodtool could not read the disc image'
@@ -107,11 +171,7 @@ if [[ -d "$assets_dir/DATA/files" && -f "$assets_dir/.data-manifest" && -f "$ass
 fi
 # Extracted straight into a stage beside the destination, so the final replacement stays on one
 # volume and the data partition is never copied a second time.
-stage="$assets_dir/.extract-stage-$$"
-cleanup() { rm -rf "$stage"; }
-trap cleanup EXIT
-rm -rf "$stage"
-mkdir -p "$stage"
+stage=$(mktemp -d "$assets_dir/.shell-extract.XXXXXXXX")
 
 printf 'MKWCBUILD:STEP:extract-disc Extracting the user-owned disc image\n'
 "$nodtool" extract "$game" "$stage/DATA"
@@ -131,18 +191,22 @@ ditto "$dol" "$stage/main.dol"
 ditto "$rel" "$stage/StaticR.rel"
 data_manifest "$stage/DATA" > "$stage/.data-manifest"
 
-backup="$assets_dir/.previous-extraction-$$-$(date +%Y%m%d-%H%M%S)"
-if [[ -e "$assets_dir/DATA" || -e "$assets_dir/.data-manifest" || -e "$assets_dir/main.dol" || -e "$assets_dir/StaticR.rel" ]]; then
-    mkdir -p "$backup"
-    for item in DATA .data-manifest main.dol StaticR.rel; do
-        [[ -e "$assets_dir/$item" ]] && mv "$assets_dir/$item" "$backup/$item"
-    done
-fi
-mv "$stage/DATA" "$assets_dir/DATA"
-mv "$stage/.data-manifest" "$assets_dir/.data-manifest"
-mv "$stage/main.dol" "$assets_dir/main.dol"
-mv "$stage/StaticR.rel" "$assets_dir/StaticR.rel"
+originals=""
+for item in $extraction_items; do
+    validate_entry "$assets_dir/$item" "$item"
+    if [[ -e "$assets_dir/$item" ]]; then originals+=1; else originals+=0; fi
+done
+mkdir "$stage/publication"
+printf '%s\n' "$originals" > "$stage/publication/originals"
+mv "$stage/publication" "$publication"
+for item in $extraction_items; do
+    [[ ! -e "$assets_dir/$item" ]] || mv "$assets_dir/$item" "$publication/$item"
+    mv "$stage/$item" "$assets_dir/$item"
+done
+# Presence of this file is the commit point; no live data moves after it.
+: > "$publication/committed"
+recover_publication
 rmdir "$stage"
-rm -rf "$backup"
+stage=""
 
 printf 'MKWCBUILD:STEP:disc-ready Verified and extracted clean %s game assets\n' "$game_id"

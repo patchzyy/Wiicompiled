@@ -235,7 +235,7 @@ jobs:
           run=Launcher/dist/WiiCompiled-Setup-macos.run
           version=$("$run" --version)
           HOME="$RUNNER_TEMP/run-home" "$run" check-products
-          unpacked="$RUNNER_TEMP/run-home/Library/Application Support/WiiCompiled/Setup/$version"
+          unpacked="$RUNNER_TEMP/run-home/Library/Application Support/WiiCompiled/FrontendSetup/$version"
           for arch in arm64 x86_64; do
             lipo "$unpacked/tools/$arch/wiicompiled-setup" -verify_arch "$arch"
           done

@@ -10,6 +10,21 @@ else
     mkw_sha256_cmd=(shasum -a 256)
 fi
 
+# The standalone parent and its extraction child must use the same open file description.
+mkw_lock_disc_assets() {
+    local lock="$1/.disc-extraction.lock"
+    mkdir -p "$1" || return 1
+    if ! /usr/bin/perl -Mstrict -e '
+        open(my $held, ">&=8") or exit 1;
+        my @held = stat($held);
+        my @wanted = stat($ARGV[0]);
+        exit(@held && @wanted && $held[0] == $wanted[0] && $held[1] == $wanted[1] ? 0 : 1);
+    ' "$lock"; then
+        exec 8>>"$lock" || return 1
+    fi
+    /usr/bin/perl -MFcntl=:flock -e 'open(my $lock, ">&=8") or die "Cannot open disc lock: $!\n"; flock($lock, LOCK_EX | LOCK_NB) or die "Disc assets are in use. Try again when setup or the game exits.\n";'
+}
+
 mkw_sha256() {
     "${mkw_sha256_cmd[@]}" "$@" | awk '{print $1}'
 }
