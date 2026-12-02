@@ -1238,13 +1238,17 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
         GxWorker::Submit([=] { GX__CallDisplayList_80172f64(listAddr, nbytes); });
         return;
     }
-    trackListCall();
     try {
         const auto* guestList = static_cast<const uint8_t*>(GuestToHostPtr(listAddr, nbytes));
-        if (!guestList) return;
+        if (!guestList) {
+            trackListCall();
+            return;
+        }
 
-        // Frame waits can dispatch guest code before the worker-side snapshot is taken.
+        // Frame waits can dispatch guest code before the worker-side snapshot is taken; track the list
+        // after them, like the deferred path.
         EnsureAuroraFrameActive();
+        trackListCall();
         GxDisplayListScanCache::DisplayListBytes bytes{guestList, nbytes};
         const bool allowScanCache = bytes.CanCache();
         const uint64_t scanLayoutHash = allowScanCache ? HashScanLayoutState() : 0;
