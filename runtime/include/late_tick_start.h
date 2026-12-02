@@ -21,6 +21,8 @@ class WorkMeter {
 public:
     void OnTickStart(uint64_t ns);
     void OnWaitStart(uint64_t ns);
+    // Drops the tick in progress: its start no longer marks where the drawing thread's work began.
+    void Discard();
     // Rounds up, so with the full window it is the slowest tick but one. False until 10 ticks.
     bool P99(double& ms) const;
 

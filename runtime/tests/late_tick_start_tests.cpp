@@ -79,6 +79,25 @@ void TickWithoutAWaitIsNotMeasured() {
     Check(!meter.P99(p99), "a game that never waits gives no estimate, so nothing is held");
 }
 
+void DiscardedTickRecordsNothing() {
+    LateTickStart::WorkMeter meter;
+    double p99 = 0.0;
+    for (uint64_t tick = 0; tick < 10; ++tick) {
+        const uint64_t start = tick * kInterval;
+        meter.OnTickStart(start);
+        meter.OnWaitStart(start + 2 * kMs);
+    }
+    // A retrace-context present mid-tick: neither a short sample from a re-anchored start nor a long
+    // one from the stale start may be recorded.
+    meter.OnTickStart(10 * kInterval);
+    meter.Discard();
+    meter.OnWaitStart(10 * kInterval + 15 * kMs);
+    Check(meter.P99(p99) && Near(p99, 2.0), "a discarded tick adds no sample");
+    meter.OnTickStart(11 * kInterval);
+    meter.OnWaitStart(11 * kInterval + 3 * kMs);
+    Check(meter.P99(p99) && Near(p99, 3.0), "the next paced tick is measured again");
+}
+
 } // namespace
 
 int main() {
@@ -87,6 +106,7 @@ int main() {
     MeterTimesTickStartToTheFirstWait();
     MeterUsesTheRecentSlowTicks();
     TickWithoutAWaitIsNotMeasured();
+    DiscardedTickRecordsNothing();
     if (g_failures != 0) {
         std::printf("late_tick_start_tests: %d failure(s)\n", g_failures);
         return 1;

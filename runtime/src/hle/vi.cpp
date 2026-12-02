@@ -665,9 +665,15 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         HoldForLateTickStart(retracesElapsed);
     }
     {
-        // The next tick starts here.
         std::lock_guard<std::mutex> lock(s_lateTickMutex);
-        s_lateTickWork.OnTickStart(SteadyNanos());
+        if (paceToRetrace) {
+            // The next tick starts here.
+            s_lateTickWork.OnTickStart(SteadyNanos());
+        } else {
+            // A retrace-context present (VI black, boot) is not a tick boundary: drop the measurement
+            // instead of re-anchoring it, so the sample can be neither cut short nor stretched.
+            s_lateTickWork.Discard();
+        }
     }
     settings_overlay::AdvancePresentedFrame();
     PerfStats::OnFramePresented(timing);

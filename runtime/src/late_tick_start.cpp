@@ -26,6 +26,8 @@ void WorkMeter::OnTickStart(uint64_t ns) {
     m_measured = false;
 }
 
+void WorkMeter::Discard() { m_measured = true; }
+
 void WorkMeter::OnWaitStart(uint64_t ns) {
     if (m_measured || ns < m_tickStart) {
         return;
