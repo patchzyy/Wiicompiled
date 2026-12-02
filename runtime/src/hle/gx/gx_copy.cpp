@@ -188,7 +188,7 @@ PPC_NATIVE_OVERRIDE_VOID(8016fc38, GX__CopyDisp_8016fc38, (uint32_t da, uint32_t
 extern "C" void GX__CopyTex_8016fd74(uint32_t da, uint32_t c) {
     // Begin the frame before going inline so a deferred begin reaches the worker first.
     EnsureAuroraFrameActive();
-    GX_SYNC_INLINE();
+    GX_SYNC_INLINE(PerfStats::WaitSite::GXCopyTex);
     // Flush dirty state without inserting a completion token before the ordered copy.
     GXFlush();
     const uint16_t rawSrcLeft = g_texCopyState.srcLeft;

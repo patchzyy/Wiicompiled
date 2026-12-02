@@ -144,7 +144,7 @@ void SetAuroraFrameGxBegun(bool begun);
 inline bool BeginAuroraFrame() {
     if (GxWorker::ShouldDefer()) {
         // The window half can touch the surface and render targets the worker draws into.
-        GxWorker::Sync();
+        GxWorker::Sync(PerfStats::WaitSite::BeginFrameSync);
         bool begun = false;
         {
             PerfStats::WaitScope wait;
@@ -171,7 +171,7 @@ inline void EndAuroraFrame() {
     if (GxWorker::ShouldDefer()) {
         AuroraImguiFrame* imgui = aurora_end_frame_window();
         GxWorker::Submit([imgui] { GxWorkerEndFrame(imgui); });
-        GxWorker::Sync();
+        GxWorker::Sync(PerfStats::WaitSite::EndFrameSync);
         return;
     }
     aurora_end_frame();
