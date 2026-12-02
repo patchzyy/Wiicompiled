@@ -57,6 +57,7 @@ struct RuntimeUserConfig {
     std::optional<bool> debugOverlay;
     // Unlocks the Advanced debug options in the settings overlay; hand-edited only.
     std::optional<bool> debugOptions;
+    std::optional<bool> lateTickStart;
     std::optional<uint32_t> disabledPostProcessingPaths;
     std::optional<float> audioVolume;
     std::optional<float> audioMusicVolume;
@@ -491,6 +492,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.showFps = FindConfigValue<bool>(document, "video", "show_fps");
     config.debugOverlay = FindConfigValue<bool>(document, "video", "debug_overlay");
     config.debugOptions = FindConfigValue<bool>(document, "video", "debug_options");
+    config.lateTickStart = FindConfigValue<bool>(document, "video", "late_tick_start");
     config.textureReplacements = FindConfigValue<bool>(document, "video", "texture_replacements");
     config.textureDumps = FindConfigValue<bool>(document, "video", "texture_dumps");
     if (auto value = FindConfigUint(document, "video", "disabled_post_processing_paths");
@@ -726,6 +728,11 @@ inline bool SetShowFps(bool value) {
 inline bool SetDebugOverlay(bool value) {
     Mutable().debugOverlay = value;
     return WriteSetting("video", "debug_overlay", value ? "true" : "false");
+}
+
+inline bool SetLateTickStart(bool value) {
+    Mutable().lateTickStart = value;
+    return WriteSetting("video", "late_tick_start", value ? "true" : "false");
 }
 
 inline bool SetDisabledPostProcessingPaths(uint32_t value) {
@@ -1067,6 +1074,11 @@ inline bool DebugOverlay(bool fallback = false) {
 // they stay hidden and off, even if debug_overlay is still saved as true.
 inline bool DebugOptions(bool fallback = false) {
     return Get().debugOptions.value_or(fallback);
+}
+
+// Start each game tick shortly before the retrace it waits for, so the controller is read later.
+inline bool LateTickStart(bool fallback = false) {
+    return Get().lateTickStart.value_or(fallback);
 }
 
 inline bool TextureReplacements(bool fallback = false) {

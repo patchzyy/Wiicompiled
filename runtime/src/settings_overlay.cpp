@@ -7,6 +7,7 @@
 #include "input_bindings.h"
 #include "motion_trick.h"
 #include "game_graphics_options.h"
+#include "hle_stubs.h"
 #include "music_attenuation.h"
 #include "perf_stats.h"
 #include "runtime_config.h"
@@ -126,6 +127,7 @@ bool g_showFps = RuntimeConfigFile::ShowFps(true);
 // that it stays off even if debug_overlay was saved as true earlier.
 const bool g_debugOptions = RuntimeConfigFile::DebugOptions(false);
 bool g_debugOverlay = g_debugOptions && RuntimeConfigFile::DebugOverlay(false);
+bool g_lateTickStart = RuntimeConfigFile::LateTickStart(false);
 bool g_forceAspect = RuntimeConfigFile::ForceAspectEnabled();
 bool g_widescreen = RuntimeConfigFile::WidescreenEnabled(true);
 #if defined(__APPLE__)
@@ -1308,6 +1310,16 @@ void DrawGraphicsSettings() {
         RuntimeConfigFile::SetShowFps(g_showFps);
     }
     ImGui::EndDisabled();
+    ImGui::Separator();
+    if (ImGui::Checkbox("Low-latency input (may stutter on slower PCs)", &g_lateTickStart)) {
+        VI_HLE_SetLateTickStart(g_lateTickStart);
+        RuntimeConfigFile::SetLateTickStart(g_lateTickStart);
+    }
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 380.0f);
+    ImGui::TextDisabled("Reads your input just before each frame instead of right after the last one, cutting "
+                        "input lag by about 10 ms. A frame that does not finish in time is shown one frame "
+                        "late, so turn this off if you see stutter.");
+    ImGui::PopTextWrapPos();
     if (g_debugOptions) {
         ImGui::Separator();
         ImGui::TextUnformatted("Advanced");
@@ -2037,6 +2049,7 @@ void InitializeRuntimeSettings() noexcept {
     g_displayMode = static_cast<int>(aurora_get_display_mode());
     aurora_set_disable_copy_filter(g_disableCopyFilter);
     aurora_set_skip_unready_pipelines(g_skipUnreadyPipelines);
+    VI_HLE_SetLateTickStart(g_lateTickStart);
     g_strapInputAccepted.store(false, std::memory_order_relaxed);
     g_startupDismissFrame.store(UINT64_MAX, std::memory_order_relaxed);
     g_bootShadersReady.store(false, std::memory_order_relaxed);
