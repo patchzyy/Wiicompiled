@@ -1310,6 +1310,16 @@ void DrawGraphicsSettings() {
         RuntimeConfigFile::SetShowFps(g_showFps);
     }
     ImGui::EndDisabled();
+    ImGui::Separator();
+    if (ImGui::Checkbox("Low-latency input (may stutter on slower PCs)", &g_lateTickStart)) {
+        VI_HLE_SetLateTickStart(g_lateTickStart);
+        RuntimeConfigFile::SetLateTickStart(g_lateTickStart);
+    }
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 380.0f);
+    ImGui::TextDisabled("Reads your input just before each frame instead of right after the last one, cutting "
+                        "input lag by about 10 ms. A frame that does not finish in time is shown one frame "
+                        "late, so turn this off if you see stutter.");
+    ImGui::PopTextWrapPos();
     if (g_debugOptions) {
         ImGui::Separator();
         ImGui::TextUnformatted("Advanced");
@@ -1323,14 +1333,6 @@ void DrawGraphicsSettings() {
             "interpolation health and renderer stats. Forces Show FPS on.");
         ImGui::PopTextWrapPos();
     }
-    if (ImGui::Checkbox("Late tick start (lower input lag)", &g_lateTickStart)) {
-        VI_HLE_SetLateTickStart(g_lateTickStart);
-        RuntimeConfigFile::SetLateTickStart(g_lateTickStart);
-    }
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 380.0f);
-    ImGui::TextDisabled("Starts each game tick just before the game needs your input, so it shows up about "
-                        "12 ms sooner. Turn it off if you see stutter.");
-    ImGui::PopTextWrapPos();
     ImGui::Separator();
     ImGui::Text("Graphics API: %s", GraphicsApiDisplayName());
 }
