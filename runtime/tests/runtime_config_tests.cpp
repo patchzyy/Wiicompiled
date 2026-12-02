@@ -63,6 +63,17 @@ int main() {
         if (!Require(!config.debugOverlay, "invalid debug overlay setting was accepted")) return 1;
     }
     {
+        std::istringstream input("[video]\ndebug_options = true\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "debug_options.toml");
+        if (!Require(config.debugOptions == std::optional<bool>{true}, "debug options flag was not loaded")) return 1;
+    }
+    {
+        // Hidden by default: the flag is absent unless hand-edited in.
+        std::istringstream input("[video]\ndebug_overlay = true\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "debug_options_absent.toml");
+        if (!Require(!config.debugOptions, "debug options flag appeared without being set")) return 1;
+    }
+    {
         std::istringstream input("[video]\nmetalfx_spatial_upscaling = true\n");
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "enabled.toml");
         if (!Require(config.metalFxSpatialUpscaling == std::optional<bool>{true},

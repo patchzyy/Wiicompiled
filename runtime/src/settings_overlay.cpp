@@ -122,7 +122,10 @@ bool g_skipUnreadyPipelines = RuntimeConfigFile::SkipUnreadyPipelines(true);
 bool g_vsync = RuntimeConfigFile::Vsync();
 bool g_disableCopyFilter = RuntimeConfigFile::DisableCopyFilter(true);
 bool g_showFps = RuntimeConfigFile::ShowFps(true);
-bool g_debugOverlay = RuntimeConfigFile::DebugOverlay(false);
+// The debug overlay is a hidden option: only `[video] debug_options = true` shows it, and without
+// that it stays off even if debug_overlay was saved as true earlier.
+const bool g_debugOptions = RuntimeConfigFile::DebugOptions(false);
+bool g_debugOverlay = g_debugOptions && RuntimeConfigFile::DebugOverlay(false);
 bool g_forceAspect = RuntimeConfigFile::ForceAspectEnabled();
 bool g_widescreen = RuntimeConfigFile::WidescreenEnabled(true);
 #if defined(__APPLE__)
@@ -1305,17 +1308,19 @@ void DrawGraphicsSettings() {
         RuntimeConfigFile::SetShowFps(g_showFps);
     }
     ImGui::EndDisabled();
-    ImGui::Separator();
-    ImGui::TextUnformatted("Advanced");
-    if (ImGui::Checkbox("Advanced debug overlay", &g_debugOverlay)) {
-        PerfStats::SetOverlayEnabled(g_debugOverlay);
-        RuntimeConfigFile::SetDebugOverlay(g_debugOverlay);
+    if (g_debugOptions) {
+        ImGui::Separator();
+        ImGui::TextUnformatted("Advanced");
+        if (ImGui::Checkbox("Advanced debug overlay", &g_debugOverlay)) {
+            PerfStats::SetOverlayEnabled(g_debugOverlay);
+            RuntimeConfigFile::SetDebugOverlay(g_debugOverlay);
+        }
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 380.0f);
+        ImGui::TextDisabled(
+            "Frame time graphs for game frames and for every presented frame (interpolated included), "
+            "interpolation health and renderer stats. Forces Show FPS on.");
+        ImGui::PopTextWrapPos();
     }
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 380.0f);
-    ImGui::TextDisabled(
-        "Frame time graphs for game frames and for every presented frame (interpolated included), "
-        "interpolation health and renderer stats. Forces Show FPS on.");
-    ImGui::PopTextWrapPos();
     ImGui::Separator();
     ImGui::Text("Graphics API: %s", GraphicsApiDisplayName());
 }

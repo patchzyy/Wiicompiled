@@ -55,6 +55,8 @@ struct RuntimeUserConfig {
     std::optional<bool> textureDumps;
     std::optional<bool> showFps;
     std::optional<bool> debugOverlay;
+    // Unlocks the Advanced debug options in the settings overlay; hand-edited only.
+    std::optional<bool> debugOptions;
     std::optional<uint32_t> disabledPostProcessingPaths;
     std::optional<float> audioVolume;
     std::optional<float> audioMusicVolume;
@@ -299,8 +301,6 @@ inline void EnsureConfigFile() {
               "gx_worker = true\n"
               "disable_copy_filter = true\n"
               "show_fps = true\n"
-              "# Frame timing graphs and interpolation diagnostics. Forces show_fps on.\n"
-              "debug_overlay = false\n"
               "# Dolphin-style custom textures. When enabled, the renderer indexes\n"
               "# texture_replacements/ next to this file at startup and substitutes\n"
               "# any tex1_<W>x<H>_<hash>[_<tlut hash>]_<format>.dds or .png it finds\n"
@@ -490,6 +490,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.disableCopyFilter = FindConfigValue<bool>(document, "video", "disable_copy_filter");
     config.showFps = FindConfigValue<bool>(document, "video", "show_fps");
     config.debugOverlay = FindConfigValue<bool>(document, "video", "debug_overlay");
+    config.debugOptions = FindConfigValue<bool>(document, "video", "debug_options");
     config.textureReplacements = FindConfigValue<bool>(document, "video", "texture_replacements");
     config.textureDumps = FindConfigValue<bool>(document, "video", "texture_dumps");
     if (auto value = FindConfigUint(document, "video", "disabled_post_processing_paths");
@@ -1062,6 +1063,12 @@ inline bool DebugOverlay(bool fallback = false) {
     return Get().debugOverlay.value_or(fallback);
 }
 
+// `[video] debug_options = true` unlocks the Advanced debug options (the debug overlay). Without it
+// they stay hidden and off, even if debug_overlay is still saved as true.
+inline bool DebugOptions(bool fallback = false) {
+    return Get().debugOptions.value_or(fallback);
+}
+
 inline bool TextureReplacements(bool fallback = false) {
     return Get().textureReplacements.value_or(fallback);
 }
@@ -1177,6 +1184,9 @@ inline void LogLoadedConfig() {
             }
             if (config.debugOverlay) {
                 std::cout << " debug_overlay=" << (*config.debugOverlay ? "true" : "false");
+            }
+            if (config.debugOptions) {
+                std::cout << " debug_options=" << (*config.debugOptions ? "true" : "false");
             }
             if (config.textureReplacements) {
                 std::cout << " texture_replacements=" << (*config.textureReplacements ? "true" : "false");
