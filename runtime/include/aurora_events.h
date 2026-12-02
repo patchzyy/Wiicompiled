@@ -180,5 +180,6 @@ inline void EndAuroraFrame() {
 
 // Poll Aurora events and update cached window/framebuffer dimensions.
 inline void UpdateAuroraAndProcessEvents() {
+    PerfStats::WaitScope events{PerfStats::WaitSite::Events};
     ProcessAuroraEvents(aurora_update());
 }

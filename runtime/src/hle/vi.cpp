@@ -524,8 +524,10 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     struct SequenceGuard {
         ~SequenceGuard() { s_presentSequenceActive.store(false, std::memory_order_release); }
     } sequenceGuard;
+    const auto sequenceStart = Clock::now();
     Clock::time_point paceDeadline{};
     bool paceThisFrame = false;
+    PerfStats::FrameTiming timing;
     if (paceToRetrace) {
         uint64_t baseNanos = 0;
         uint64_t intervalNanos = 0;
@@ -556,7 +558,10 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         // cadence, and zero only happens when production outruns VI. "Kept up" means <=1 retrace
         // elapsed; 2+ means a boundary was missed, so Aurora seals that frame without its interpolated
         // slots (a windowed backstop lowers the slot target only under sustained overload).
-        aurora_report_producer_paced(retracesElapsed <= 1);
+        timing.missedRetrace = retracesElapsed > 1;
+        timing.retracesElapsed = retracesElapsed;
+        timing.slackMs = std::chrono::duration<float, std::milli>(paceDeadline - sequenceStart).count();
+        aurora_report_producer_paced(!timing.missedRetrace);
         // Stamp the sealed frame's presentation schedule so Aurora paces interpolated slots against
         // this same VI timeline. Anchor to the NEXT retrace boundary, not the period just produced,
         // since slots anchored to the current period would already be expired by seal time. Encoding
@@ -579,14 +584,18 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         aurora_set_present_schedule(0, 0);
     }
 
+    const auto endFrameStart = Clock::now();
     EndAuroraFrame();
+    timing.endFrameMs = std::chrono::duration<float, std::milli>(Clock::now() - endFrameStart).count();
+    timing.paced = paceThisFrame;
     if (paceThisFrame) {
         PaceToRetraceBoundary(paceDeadline);
+        timing.paceLateMs = std::chrono::duration<float, std::milli>(Clock::now() - paceDeadline).count();
         std::lock_guard<std::mutex> lock(g_viMutex);
         s_lastPacedRetraceCount = g_vi.retraceCount;
     }
     settings_overlay::AdvancePresentedFrame();
-    PerfStats::OnFramePresented();
+    PerfStats::OnFramePresented(timing);
     g_auroraFrameActive.store(false, std::memory_order_release);
     g_auroraFrameHadWork.store(false, std::memory_order_release);
     if (presentedXfb) {
