@@ -297,6 +297,20 @@ target_compile_features(mkw_motion_trick_tests PRIVATE cxx_std_17)
 target_compile_options(mkw_motion_trick_tests PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffast-math>)
 add_test(NAME mkw_motion_trick_tests COMMAND mkw_motion_trick_tests)
 
+# The known-single float helpers are header-only; check them against the generic
+# single-precision forms with the flags translated shards use. x86 builds one binary per
+# CPU profile below (v2 has no FMA3), every other host one for its own ISA.
+function(mkw_add_known_single_test target)
+    add_executable(${target} "${MKW_TEST_RUNTIME_DIR}/tests/ppc_known_single_tests.cpp")
+    target_include_directories(${target} PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+    target_compile_features(${target} PRIVATE cxx_std_17)
+    target_compile_options(${target} PRIVATE -O2 -fno-fast-math -ffp-contract=off -fno-slp-vectorize)
+endfunction()
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+    mkw_add_known_single_test(mkw_ppc_known_single_tests)
+    add_test(NAME mkw_ppc_known_single_tests COMMAND mkw_ppc_known_single_tests)
+endif()
+
 # The emulated Bluetooth controller is pure host code.
 add_executable(mkw_bluetooth_controller_tests
     "${MKW_TEST_RUNTIME_DIR}/tests/bluetooth_controller_tests.cpp"
@@ -379,9 +393,12 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
         target_compile_features(mkw_ppc_pair_fma_${profile}_tests PRIVATE cxx_std_17)
         target_compile_options(mkw_ppc_pair_fma_${profile}_tests PRIVATE
             -march=x86-64-${profile} -fno-fast-math -ffp-contract=off)
+        mkw_add_known_single_test(mkw_ppc_known_single_${profile}_tests)
+        target_compile_options(mkw_ppc_known_single_${profile}_tests PRIVATE -march=x86-64-${profile})
         if((NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR) AND
            (profile STREQUAL "v2" OR MKW_HOST_SUPPORTS_X86_V3))
             add_test(NAME mkw_ppc_pair_fma_${profile}_tests COMMAND mkw_ppc_pair_fma_${profile}_tests)
+            add_test(NAME mkw_ppc_known_single_${profile}_tests COMMAND mkw_ppc_known_single_${profile}_tests)
         endif()
     endforeach()
 

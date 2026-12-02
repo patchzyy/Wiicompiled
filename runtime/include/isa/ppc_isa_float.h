@@ -542,6 +542,60 @@ inline double PpcFmulsNoNiInline(double a, double c)
     return static_cast<double>(static_cast<float>(a * PpcForce25BitInline(c)));
 }
 
+// Known-single forms of fadds/fsubs/fmuls/fdivs. The translator emits these only when both
+// operands are single-precision results rounded earlier in the same function (a single op,
+// frsp, or a move/sign op of one), so `static_cast<float>(x)` is exact for each operand. For
+// + - * / on such operands, rounding the exact result to double and then to float equals rounding
+// it to float directly (53 >= 2*24 + 2, subnormal results included), so the float op gives the
+// generic helper's result bit for bit; the host compiler folds `fptrunc(fpext x)`, so a chain of
+// these becomes plain single-precision arithmetic.
+// FPSCR[NI] (host DAZ/FTZ, see ppc_isa_fpenv.h): the operands cannot be single subnormals there,
+// since the rounding that produced them ran in the same mode and flushed them, so DAZ never
+// changes an operand (it would for an lfs result, which is why those take the generic form). A
+// +-FLT_MIN or subnormal result takes PpcForceSingleValueSlowInline on the double result exactly
+// as PpcForceSingleValueInline does. A tiny result the host FTZ already flushed to +-0 is +-0 in
+// the generic form too: it flushes every exact result below 2^-126, and for two float operands
+// the double result never rounds up to 2^-126 from below (products and such sums are exact in
+// double, and a quotient of 24-bit significands is never within 2^-24 relative of a power of 2
+// without being one).
+template <typename Op>
+inline double PpcKnownSingleArithmeticInline(double a, double b, Op op)
+{
+    const float result = op(static_cast<float>(a), static_cast<float>(b));
+    if ((PpcBitCastToU32Inline(result) & 0x7FFFFFFFu) - 1u < 0x00800000u) [[unlikely]]
+        return static_cast<double>(PpcForceSingleValueSlowInline(op(a, b)));
+    return static_cast<double>(result);
+}
+
+inline double PpcFaddsKnownSingleInline(double a, double b)
+{
+    return PpcKnownSingleArithmeticInline(a, b, [](auto x, auto y) { return x + y; });
+}
+
+inline double PpcFsubsKnownSingleInline(double a, double b)
+{
+    return PpcKnownSingleArithmeticInline(a, b, [](auto x, auto y) { return x - y; });
+}
+
+inline double PpcFmulsKnownSingleInline(double a, double c)
+{
+    return PpcKnownSingleArithmeticInline(a, c, [](auto x, auto y) { return x * y; });
+}
+
+inline double PpcFdivsKnownSingleInline(double a, double b)
+{
+    return PpcKnownSingleArithmeticInline(a, b, [](auto x, auto y) { return x / y; });
+}
+
+// fmuls whose multiplier alone is known single (any float value, an lfs result included):
+// PpcForce25BitInline only clears and rounds at bit 27 and below, which are zero in a widened
+// float (normal or single subnormal, NaN or infinity), so it is the identity there whatever the
+// FP mode. `a` may still carry double precision.
+inline double PpcFmulsSingleMultiplierInline(double a, double c)
+{
+    return static_cast<double>(PpcForceSingleValueInline(a * c));
+}
+
 inline double PpcFmaddInline(double a, double c, double b)
 {
     return std::fma(a, c, b);

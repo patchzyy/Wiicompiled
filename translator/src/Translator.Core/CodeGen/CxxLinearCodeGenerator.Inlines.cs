@@ -165,7 +165,25 @@ public sealed partial class CxxLinearCodeGenerator
                     arguments[i] = WrapForScalar(scalarSpec.ArgumentOrder[i]);
                 }
 
-                var expression = scalarSpec.Kind switch
+                IrValue? Argument(int position) =>
+                    scalarSpec.ArgumentOrder[position] < call.Arguments.Count
+                        ? call.Arguments[scalarSpec.ArgumentOrder[position]]
+                        : null;
+
+                // Both operands rounded singles: host float arithmetic. Otherwise a known-single
+                // multiplier (argument position 1) only skips its 25-bit rounding.
+                var knownSingleHelper =
+                    scalarSpec.KnownSingleHelper is not null &&
+                    Argument(0) is { } left && IsRoundedSingleOperand(left, localPaired) &&
+                    Argument(1) is { } right && IsRoundedSingleOperand(right, localPaired)
+                        ? scalarSpec.KnownSingleHelper
+                        : scalarSpec.SingleMultiplierHelper is not null &&
+                          Argument(1) is { } multiplier && IsKnownSingleOperand(multiplier, localPaired)
+                            ? scalarSpec.SingleMultiplierHelper
+                            : null;
+                var expression = knownSingleHelper is not null
+                    ? $"{knownSingleHelper}({string.Join(", ", arguments)})"
+                    : scalarSpec.Kind switch
                 {
                     ScalarInlineKind.HelperCall =>
                         $"{scalarSpec.Helper}({string.Join(", ", arguments)})",
@@ -362,12 +380,21 @@ public sealed partial class CxxLinearCodeGenerator
         bool NoNiVariant,
         int[] ArgumentOrder);
 
+    /// <param name="KnownSingleHelper">
+    /// Replacement emitted when both operands are rounded single-precision results (see
+    /// <c>CxxLinearCodeGenerator.KnownSingleFpr.cs</c>), taking the same arguments.
+    /// </param>
+    /// <param name="SingleMultiplierHelper">
+    /// Replacement emitted when the multiplier (argument position 1) is known single.
+    /// </param>
     private readonly record struct ScalarInlineSpec(
         ScalarInlineKind Kind,
         string? Helper,
         string? Operator,
         bool NoNiVariant,
-        int[] ArgumentOrder);
+        int[] ArgumentOrder,
+        string? KnownSingleHelper = null,
+        string? SingleMultiplierHelper = null);
 
     /// <summary>
     /// Descriptor table for paired arithmetic helpers. NoNI aliases are
@@ -511,12 +538,29 @@ public sealed partial class CxxLinearCodeGenerator
                     ArgumentOrder: new[] { 0, 1 }));
         }
 
+        // Known-single forms (ppc_isa_float.h). Only the NI entries get them: the lifter never
+        // emits the NoNI targets.
+        static void AddKnownSingle(
+            Dictionary<string, ScalarInlineSpec> destination,
+            string target,
+            string? knownSingleHelper,
+            string? singleMultiplierHelper) =>
+            destination[target] = destination[target] with
+            {
+                KnownSingleHelper = knownSingleHelper,
+                SingleMultiplierHelper = singleMultiplierHelper
+            };
+
         AddRoundedBinary(specs, "PPC_FADDS", "PPC_FADDSNONI", "+");
         AddRoundedBinary(specs, "PPC_FSUBS", "PPC_FSUBSNONI", "-");
         AddHelperNoNi(
             specs, "PPC_FMULS", "PPC_FMULSNONI",
             "PpcFmulsInline", "PpcFmulsNoNiInline", 0, 1);
         AddRoundedBinary(specs, "PPC_FDIVS", "PPC_FDIVSNONI", "/");
+        AddKnownSingle(specs, "PPC_FADDS", "PpcFaddsKnownSingleInline", null);
+        AddKnownSingle(specs, "PPC_FSUBS", "PpcFsubsKnownSingleInline", null);
+        AddKnownSingle(specs, "PPC_FMULS", "PpcFmulsKnownSingleInline", "PpcFmulsSingleMultiplierInline");
+        AddKnownSingle(specs, "PPC_FDIVS", "PpcFdivsKnownSingleInline", null);
 
         AddHelper(specs, "PPC_FSQRT", "std::sqrt", 0);
         AddHelper(specs, "PPC_FMADD", "PpcFmaddInline", 0, 1, 2);

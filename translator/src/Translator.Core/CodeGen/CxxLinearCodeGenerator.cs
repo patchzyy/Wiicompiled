@@ -344,6 +344,11 @@ public sealed partial class CxxLinearCodeGenerator
         // is only used when every target label expects scalar FPRs.
         var shareLrContinuationDispatch = continuationCallCount > 1 &&
             (resumeLabelPairedStates?.Values.All(static state => state.Count == 0) ?? true);
+        // Known-single FPR facts carry from one instruction to a later one, so a body that can
+        // be resumed mid-block (or has instruction continuation labels) gets none.
+        var knownSingleFacts = resumableBody || needsInstructionContinuationLabels
+            ? KnownSingleFprFacts.None
+            : ComputeKnownSingleFprFacts(func, cfg);
         var nextBlockLabels = BuildNextBlockLabelMap(func);
         var knownConstants = BuildKnownUIntConstants(func);
         // Burst coalescing is planned once against the final IR so every
@@ -437,6 +442,7 @@ public sealed partial class CxxLinearCodeGenerator
                     _activeResidency?.BeginBlock(block.Label);
                     body.AppendLine($"{label}:");
                     body.AppendLine("{");
+                    var knownSingleFprs = knownSingleFacts.In(block.Label);
                     var localPaired = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                     if (pairedIn.TryGetValue(block.Label, out var pairedAtEntry))
                     {
@@ -479,6 +485,11 @@ public sealed partial class CxxLinearCodeGenerator
                             body.AppendLine($"{continuationLabel}: ;");
                         }
 
+                        // Advanced for every position, suppressed ones included, so it
+                        // tracks the same transfer the analysis applied.
+                        var knownSingleBefore = knownSingleFprs;
+                        knownSingleFprs = knownSingleFacts.Transfer(block.Instructions[i], knownSingleFprs);
+
                         var directCallOrdinal = -1;
                         if (block.Instructions[i] is IrCall ordinalCall)
                         {
@@ -503,6 +514,7 @@ public sealed partial class CxxLinearCodeGenerator
                         var inlineGuestThunkStackBase = block.Instructions[i] is IrCall &&
                             HasLocallyProvenStackFrameBase(block.Instructions, i, stackFacts);
                         _activeGpuFifoBurstSlot = gpuFifoBurstPlan.Slot(block.Label, i);
+                        _knownSingleFprsBefore = knownSingleBefore;
                         try
                         {
                             EmitInstruction(block.Label, directCallOrdinal, block.Instructions[i], body, bufferBaseLength, 1, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, knownConstants, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase, localFallthroughLr, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, resumeLabelPairedStates);
@@ -510,6 +522,7 @@ public sealed partial class CxxLinearCodeGenerator
                         finally
                         {
                             _activeGpuFifoBurstSlot = null;
+                            _knownSingleFprsBefore = KnownSingleFprs.None;
                         }
                         UpdateKnownUIntConstants(block.Instructions[i], localConstants);
                         if (gpuFifoBurstPlan.Completion(block.Label, i) is { } completedBurst)
