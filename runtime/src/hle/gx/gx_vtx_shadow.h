@@ -240,9 +240,25 @@ public:
         }
     }
 
-    // A list call leaves the FIFO parser alone; only the list's own commands matter.
+    // A list call leaves the FIFO parser alone; only the list's own commands matter. An open
+    // payload was sized with the layout at Begin, so a list that changes the layout mid-primitive
+    // leaves the rest of it framed differently from the worker.
     void CallDisplayList(const uint8_t* bytes, uint32_t size) {
-        if (m_valid && !ApplyListToVtxTables(m_vtxDesc, m_vtxAttrFmt, bytes, size)) {
+        if (!m_valid) {
+            return;
+        }
+        if (m_payloadBytes == 0) {
+            if (!ApplyListToVtxTables(m_vtxDesc, m_vtxAttrFmt, bytes, size)) {
+                Invalidate();
+            }
+            return;
+        }
+        GXAttrType desc[26];
+        VtxAttrFmt fmts[8][26];
+        std::memcpy(desc, m_vtxDesc, sizeof(desc));
+        std::memcpy(fmts, m_vtxAttrFmt, sizeof(fmts));
+        if (!ApplyListToVtxTables(m_vtxDesc, m_vtxAttrFmt, bytes, size) ||
+            std::memcmp(desc, m_vtxDesc, sizeof(desc)) != 0 || std::memcmp(fmts, m_vtxAttrFmt, sizeof(fmts)) != 0) {
             Invalidate();
         }
     }

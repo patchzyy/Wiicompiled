@@ -424,6 +424,21 @@ TEST_F(RuntimeVtxShadowTest, ListCallKeepsAnOpenPayloadAndParserState) {
     fifo(tracker, 0x4F000000, 4);
     expect_matches_worker(tracker);
 }
+
+TEST_F(RuntimeVtxShadowTest, ListCallThatChangesTheLayoutMidPayloadInvalidates) {
+    Tracker tracker;
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_INDEX8, {GX_POS_XYZ, GX_U8, 0}}});
+    resync(tracker);
+    begin(GX_VTXFMT0, 1);
+    tracker.Begin(GX_VTXFMT0, 1);
+    ASSERT_EQ(tracker.PayloadBytes(), 1u);
+    // CP 0x50 (position in bits 9-10): INDEX8 becomes INDEX16 while the one-byte payload is still open.
+    const u32 vcdLo = static_cast<u32>(GX_INDEX16) << 9;
+    const std::vector<u8> list{0x08, 0x50, static_cast<u8>(vcdLo >> 24), static_cast<u8>(vcdLo >> 16),
+                               static_cast<u8>(vcdLo >> 8), static_cast<u8>(vcdLo)};
+    tracker.CallDisplayList(list.data(), static_cast<u32>(list.size()));
+    EXPECT_FALSE(tracker.Valid());
+}
 // Writes a list into the fixture's guest RAM and returns its address.
 uint32_t PlaceList(uint32_t offset, const std::vector<u8>& list) {
     const uint32_t address = kDlBase + offset;

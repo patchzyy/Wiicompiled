@@ -308,7 +308,9 @@ function(mkw_add_known_single_test target)
 endfunction()
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     mkw_add_known_single_test(mkw_ppc_known_single_tests)
-    add_test(NAME mkw_ppc_known_single_tests COMMAND mkw_ppc_known_single_tests)
+    if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+        add_test(NAME mkw_ppc_known_single_tests COMMAND mkw_ppc_known_single_tests)
+    endif()
 endif()
 
 # The emulated Bluetooth controller is pure host code.

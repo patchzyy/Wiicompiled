@@ -1223,16 +1223,22 @@ extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t addr, uint32_t size) {
 
 extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
     if (nbytes == 0 || listAddr == 0) return;
-    if (GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
-        GxVtxShadow::g_tracker.CallDisplayList(
-            static_cast<const uint8_t*>(GuestToHostPtr(listAddr, nbytes)), nbytes);
-    }
+    const auto trackListCall = [&] {
+        if (GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
+            GxVtxShadow::g_tracker.CallDisplayList(
+                static_cast<const uint8_t*>(GuestToHostPtr(listAddr, nbytes)), nbytes);
+        }
+    };
     // List bytes and the arrays it indexes are GPU-side reads, so they are read when the worker runs.
     if (GxWorker::ShouldDefer()) {
+        // The frame wait can run guest code that queues its own GX state first; track the list after
+        // it so the copy applies changes in the worker's order.
         EnsureAuroraFrameActive();
+        trackListCall();
         GxWorker::Submit([=] { GX__CallDisplayList_80172f64(listAddr, nbytes); });
         return;
     }
+    trackListCall();
     try {
         const auto* guestList = static_cast<const uint8_t*>(GuestToHostPtr(listAddr, nbytes));
         if (!guestList) return;

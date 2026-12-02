@@ -66,6 +66,7 @@ inline void Flush(bool force = false) {
     settings_overlay::ReleaseControllers();
     SteamInputLayout::Release();
     WindowPlacementPersistence::Flush(true);
+    PerfStats::FlushTrace();
 #if defined(_WIN32)
     ::ExitProcess(0);
 #else

@@ -1398,6 +1398,12 @@ void DrawStepGraph(const char* id, const StepSample* samples, size_t count, floa
     ImGui::PopID();
 }
 
+// Events per second over the time the counted samples actually cover; a long hitch can make that
+// more than the nominal one-second window.
+float PerSecond(size_t count, float coveredMs) {
+    return coveredMs > 0.0f ? static_cast<float>(count) * 1000.0f / coveredMs : 0.0f;
+}
+
 // Y range that keeps the expected frame time in the lower half and still shows spikes.
 float GraphRange(float expectedMs, float worstMs) {
     float range = std::max(expectedMs * 2.0f, 8.0f);
@@ -1551,8 +1557,8 @@ void DrawPresentSection(uint32_t targetFps) {
                 totalMs > 0 ? 100.0f * interpolatedMs / totalMs : 0.0f,
                 waitCount ? waitTotal / static_cast<float>(waitCount) : 0.0f, waitWorst);
     if (latePresents > 0) {
-        ImGui::TextColored(kWarnColor, "late presents %zu/s: shown more than %.0f ms after their slot", latePresents,
-                           kLatePresentMs);
+        ImGui::TextColored(kWarnColor, "late presents %.1f/s: shown more than %.0f ms after their slot",
+                           PerSecond(latePresents, covered), kLatePresentMs);
     }
     const float expectedMs = targetFps > 60 ? 1000.0f / static_cast<float>(targetFps) : kGameFrameMs;
     char targetLabel[32];
@@ -1598,7 +1604,8 @@ void DrawGameFrameSection() {
     const float busyAverage = busyCount ? busyTotal / static_cast<float>(busyCount) : 0.0f;
     ImGui::Text("%.1f fps   1%% low %.1f   worst %.2f ms", stats.fps, stats.onePercentLowFps, stats.worstMs);
     if (missed > 0) {
-        ImGui::TextColored(kWarnColor, "missed vblank %zu/s: those frames lose their interpolated slots", missed);
+        ImGui::TextColored(kWarnColor, "missed vblank %.1f/s: those frames lose their interpolated slots",
+                           PerSecond(missed, covered));
     }
     ImGui::Text("game thread busy avg %.2f / max %.2f ms (budget %.2f ms, %.0f%% used)", busyAverage, busyWorst,
                 kGameFrameMs, 100.0f * busyAverage / kGameFrameMs);

@@ -55,6 +55,9 @@ struct FrameSample {
     bool missedRetrace = false;
     float slackMs = 0.0f;
 };
+// Writes out buffered MKW_FRAME_TRACE rows; exit paths that skip destructors call it first.
+void FlushTrace() noexcept;
+
 inline constexpr size_t kFrameHistorySize = 240;
 // Copies up to `capacity` of the most recent guest frames, oldest first; returns the count.
 size_t CopyFrameHistory(FrameSample* samples, size_t capacity) noexcept;

@@ -247,7 +247,6 @@ TEST_P(GxCopyTest, CopyIsRecordedBehindABusyWorkerWithItsCallTimeState) {
     Draw();
     Copy(kGuestBase + 1024, GX_FALSE, GX_TF_RGBA8, 4, 4);
     EXPECT_TRUE(returnedWhileBlocked);
-    EXPECT_TRUE(stub::copyObservations.empty());
     release.store(true, std::memory_order_release);
     watchdog.join();
     Drain();

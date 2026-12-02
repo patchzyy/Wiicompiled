@@ -218,7 +218,15 @@ void LogWindowExtras(Clock::time_point now) noexcept {
     for (size_t i = 0; i < kSiteCount; ++i) {
         const uint64_t count = g_sites[i].count.exchange(0, std::memory_order_relaxed);
         const int64_t ns = g_sites[i].ns.exchange(0, std::memory_order_relaxed);
-        if (count == 0 || length >= static_cast<int>(sizeof(waits))) {
+        if (count == 0) {
+            // A wait from another thread can land between the two exchanges; keep its time for the
+            // window that reports its count.
+            if (ns != 0) {
+                g_sites[i].ns.fetch_add(ns, std::memory_order_relaxed);
+            }
+            continue;
+        }
+        if (length >= static_cast<int>(sizeof(waits))) {
             continue;
         }
         length += std::snprintf(waits + length, sizeof(waits) - length, " %s %.2fx %.3fms", kSiteNames[i],
@@ -239,6 +247,13 @@ void LogWindowExtras(Clock::time_point now) noexcept {
 }
 
 } // namespace
+
+void FlushTrace() noexcept {
+    if (FrameTrace* trace = Trace()) {
+        std::fflush(trace->frames);
+        std::fflush(trace->presents);
+    }
+}
 
 bool Enabled() noexcept {
     return LoggingEnabled() || TraceEnabled() || g_overlayEnabled.load(std::memory_order_relaxed);
