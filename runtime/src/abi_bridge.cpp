@@ -489,8 +489,12 @@ void TranslatedFunctionRegistry::BuildRawDispatchTableLocked() {
     slots.assign(size_t{1} << bits, RawDispatchHashSlot{0, nullptr});
     table = {slots.data(), (1u << bits) - 1u, 32u - bits};
     // The first record put at an address wins: the generated table, then the dynamic records in
-    // address order, the precedence the sorted lookups gave.
+    // address order, the precedence the sorted lookups gave. A target with runtime call options
+    // stays out, so its indirect calls take InvokeIndirectCpuSlow (see HasRuntimeCallOptions).
     const auto put = [](const RawDispatchRecord& record) {
+        if (HasRuntimeCallOptions(record.address)) {
+            return;
+        }
         for (uint32_t index = RawDispatchHashIndex(table, record.address);; index = (index + 1) & table.mask) {
             RawDispatchHashSlot& slot = slots[index];
             if (slot.record == nullptr) {

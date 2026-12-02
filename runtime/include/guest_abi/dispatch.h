@@ -24,8 +24,15 @@ uint32_t FilterScnRendererPathMaskOption(uint32_t pathMask) noexcept;
 // static calls deliberately bypass InvokeDirectCpu for performance.
 // (used for the path mask filtering in ScnRenderer::createPath: depth of
 // field is always removed, bloom when the user disabled it)
+// The raw dispatch table leaves these targets out, so an indirect call to one
+// always reaches InvokeIndirectCpuSlow, which applies the options; the fast
+// path every other indirect call takes never tests for them.
+inline bool HasRuntimeCallOptions(uint32_t target) {
+    return ::GuestRegion::Is<0x8023BD38u>(target);
+}
+
 inline void ApplyRuntimeCallOptions(uint32_t target, CpuContext* ctx) {
-    if (::GuestRegion::Is<0x8023BD38u>(target)) {
+    if (HasRuntimeCallOptions(target)) {
         // ScnRenderer::createPath receives the post-processing path mask in r4.
         ctx->gpr[4] = FilterScnRendererPathMaskOption(ctx->gpr[4]);
     }
@@ -584,10 +591,16 @@ inline void InvokeDirectCpu(CpuContext* ctx) {
 MKW_PPC_FORCE_INLINE bool TryDispatchUnguardedRawCpuTarget(uint32_t target, CpuContext* cpu) {
     const RawDispatchRecord* record = TranslatedFunctionRegistry::FindRawByAddressPtr(target);
     if (record == nullptr || record->entry == nullptr || record->preserveNonvolatileGprs ||
-        record->nonvolatileFprWriteMask != 0 || TryGetCpuContext() != cpu) {
+        record->nonvolatileFprWriteMask != 0) {
         return false;
     }
-    RecompMod::ScopedTranslatedExecutionAddress translatedExecution(record->address);
+    // Both thread-locals are read before branching on either: Windows TLS lowering recomputes
+    // the thread's TLS block address in every basic block that touches one.
+    const uint32_t currentExecution = RecompMod::g_currentTranslatedExecutionAddress;
+    if (TryGetCpuContext() != cpu) {
+        return false;
+    }
+    RecompMod::ScopedTranslatedExecutionAddress translatedExecution(record->address, currentExecution);
     record->entry(cpu);
     return true;
 }
@@ -623,6 +636,7 @@ MKW_PPC_NO_INLINE inline void InvokeIndirectCpuSlow(uint32_t target, CpuContext*
     if (target == 0) {
         ReportMissingCpuTarget(target, cpu);
     }
+    ApplyRuntimeCallOptions(target, cpu);
     if (TryDispatchRawCpuTarget(TranslatedFunctionRegistry::FindRawByAddressPtr(target), cpu)) {
         return;
     }
@@ -634,7 +648,6 @@ MKW_PPC_NO_INLINE inline void InvokeIndirectCpuSlow(uint32_t target, CpuContext*
 
 inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx) {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
-    ApplyRuntimeCallOptions(target, cpu);
     if (TryDispatchUnguardedRawCpuTarget(target, cpu)) {
         return;
     }

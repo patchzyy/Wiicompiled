@@ -14,7 +14,10 @@ inline thread_local uint32_t g_currentTranslatedExecutionAddress = 0;
 class ScopedTranslatedExecutionAddress {
 public:
     explicit ScopedTranslatedExecutionAddress(uint32_t address) noexcept
-        : previous_(g_currentTranslatedExecutionAddress) {
+        : ScopedTranslatedExecutionAddress(address, g_currentTranslatedExecutionAddress) {}
+
+    // For a caller that already read the current value, so it can read its thread-locals together.
+    ScopedTranslatedExecutionAddress(uint32_t address, uint32_t current) noexcept : previous_(current) {
         // Address 0 means "nothing new to report" - the enclosing scope's value
         // stays visible, and the unconditional restore below keeps nesting exact.
         if (address != 0) {
