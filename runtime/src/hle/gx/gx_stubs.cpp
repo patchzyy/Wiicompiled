@@ -1,4 +1,5 @@
 #include "gx_internal.h"
+#include "gx_vtx_shadow.h"
 #include "runtime_log.h"
 
 extern "C" void __GXSetSUTexRegs();
@@ -8,6 +9,10 @@ extern "C" void __GXSetSUTexRegs();
 // ============================================================================
 
 static void FifoWrite(u32 val, uint32_t sizeBytes) {
+    // A recording display list stores the write; anything else reaches the FIFO parser.
+    if (GxVtxShadow::OnGameThread() && !IsDisplayListActive()) {
+        GxVtxShadow::g_tracker.FifoWrite(val, sizeBytes);
+    }
     if (GxWorker::ShouldDefer()) {
         EnsureAuroraFrameForFifo();
         GxWorker::FifoWrite(val, sizeBytes);
@@ -46,7 +51,7 @@ extern "C" void GX__FinishInterruptHandler_8016ed94() {
 PPC_NATIVE_OVERRIDE_VOID(8016ed94, GX__FinishInterruptHandler_8016ed94, (), ());
 
 extern "C" void GX__DrawDone_8016eab0() {
-    GX_SYNC_INLINE();
+    GX_SYNC_INLINE(PerfStats::WaitSite::GXDrawDone);
     try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
     GXDrawDone(); GX__FinishInterruptHandler_8016ed94();
 }

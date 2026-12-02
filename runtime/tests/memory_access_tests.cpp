@@ -278,6 +278,57 @@ void CheckSingle(uint32_t address, const SingleCase& value) {
             "checked single load changed the stored bits");
 }
 
+// The all-integer widening PpcConvertToDoubleBitsInline used before normals took the host
+// conversion; kept here as the oracle.
+uint64_t ReferenceWidenSingle(uint32_t value) {
+    const uint64_t x = value;
+    uint64_t exp = (x >> 23) & 0xFFu;
+    uint64_t frac = x & 0x007FFFFFu;
+    if (exp > 0 && exp < 255) {
+        const uint64_t y = !(exp >> 7);
+        const uint64_t z = (y << 61) | (y << 60) | (y << 59);
+        return ((x & 0xC0000000ULL) << 32) | z | ((x & 0x3FFFFFFFULL) << 29);
+    }
+    if (exp == 0 && frac != 0) {
+        exp = 1023 - 126;
+        do {
+            frac <<= 1;
+            --exp;
+        } while ((frac & 0x00800000u) == 0);
+        return ((x & 0x80000000ULL) << 32) | (exp << 52) | ((frac & 0x007FFFFFULL) << 29);
+    }
+    const uint64_t y = exp >> 7;
+    const uint64_t z = (y << 61) | (y << 60) | (y << 59);
+    return ((x & 0xC0000000ULL) << 32) | z | ((x & 0x3FFFFFFFULL) << 29);
+}
+
+MKW_PPC_NO_INLINE uint64_t WidenSingle(uint32_t value) { return PpcConvertToDoubleBitsInline(value); }
+
+void CheckWidening(uint32_t value) {
+    Require(WidenSingle(value) == ReferenceWidenSingle(value), "single widening differs from the reference");
+    Require(WidenSingle(value | 0x80000000u) == ReferenceWidenSingle(value | 0x80000000u),
+            "negative single widening differs from the reference");
+}
+
+void TestSingleWideningUnderControl() {
+    // Zeros, the smallest/largest denormal and normal, Inf, QNaN and SNaN payloads.
+    for (uint32_t value : {0x00000000u, 0x00000001u, 0x00000002u, 0x00012345u, 0x00400000u, 0x007FFFFFu,
+                           0x00800000u, 0x00800001u, 0x3F800000u, 0x3FFFFFFFu, 0x40000000u, 0x7F7FFFFFu,
+                           0x7F800000u, 0x7F800001u, 0x7FA00000u, 0x7FBFFFFFu, 0x7FC00000u, 0x7FC12345u,
+                           0x7FFFFFFFu}) {
+        CheckWidening(value);
+    }
+    // Every exponent with low, high and mixed mantissas, then a stride across all patterns.
+    for (uint32_t exp = 0; exp < 256; ++exp) {
+        for (uint32_t frac : {0x000000u, 0x000001u, 0x2AAAAAu, 0x400000u, 0x555555u, 0x7FFFFEu, 0x7FFFFFu}) {
+            CheckWidening((exp << 23) | frac);
+        }
+    }
+    for (uint64_t value = 0; value <= 0x7FFFFFFFull; value += 4093) {
+        CheckWidening(static_cast<uint32_t>(value));
+    }
+}
+
 void TestSingleLoads() {
     struct RestoreControl {
         uint32_t saved = MkwGetHostFpControl();
@@ -294,6 +345,7 @@ void TestSingleLoads() {
 #endif
     for (uint32_t control : controls) {
         MkwRestoreHostMxcsr(control);
+        TestSingleWideningUnderControl();
         for (const auto& value : kSingles) {
             for (uint32_t bank : kBanks) {
                 CheckSingle(bank + 0x100u, value);

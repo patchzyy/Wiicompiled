@@ -18,6 +18,9 @@ void EndDisplayListRecording() {
         return;
     }
     g_dlRecordState.active = false;
+    // The list was written straight into guest RAM, past the DC notifications the display-list
+    // cache keys its write-generation skip on, so re-recording a list in place must bump them.
+    GxGuestWrite::NotifyWrite(g_dlRecordState.base, g_dlRecordState.size);
     // Publish the shadow cursor/count so the guest-visible fifo object at
     // kDlFifoAddr matches exactly what the per-write guest updates produced
     // before the state was cached runtime-side.
@@ -122,8 +125,12 @@ void SetAuroraFrameGxBegun(bool begun) { g_frameGxBegun = begun; }
 void GxWorkerBeginFrame() {
     // gfx::begin_frame can briefly fail to map a staging buffer; retry like the inline path does.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-    while (!(g_frameGxBegun = aurora_begin_frame_gx()) && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    {
+        // Mostly blocked on a free frame slot and staging buffer.
+        PerfStats::WaitScope wait{PerfStats::WaitSite::FrameSlot};
+        while (!(g_frameGxBegun = aurora_begin_frame_gx()) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
     if (!g_frameGxBegun) {
         RT_LOGF(RT_TAG_GX, "GX worker could not begin an aurora frame\n");
@@ -137,4 +144,5 @@ void GxWorkerEndFrame(AuroraImguiFrame* imgui) {
         aurora_release_imgui_frame(imgui);
     }
     g_frameGxBegun = false;
+    PerfStats::OnGxWorkerFrame();
 }

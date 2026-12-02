@@ -1,5 +1,7 @@
 #pragma once
 
+#include "perf_stats.h"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -74,17 +76,17 @@ void FifoBurst(const uint8_t* data, uint32_t sizeBytes);
 // Called about every millisecond while the game thread waits in Sync.
 void SetWaitCallback(void (*callback)());
 
-// Blocks until every recorded command has executed.
-void Sync();
+// Blocks until every recorded command has executed; MKW_PERF_STATS attributes the wait to site.
+void Sync(PerfStats::WaitSite site = PerfStats::WaitSite::Other);
 
 // GX entry points run inline on the game thread while inside (after a Sync), for work whose
 // results the guest needs immediately.
-void BeginInline();
+void BeginInline(PerfStats::WaitSite site = PerfStats::WaitSite::Other);
 void EndInline();
 
 class InlineScope {
 public:
-    InlineScope() { BeginInline(); }
+    explicit InlineScope(PerfStats::WaitSite site = PerfStats::WaitSite::Other) { BeginInline(site); }
     ~InlineScope() { EndInline(); }
     InlineScope(const InlineScope&) = delete;
     InlineScope& operator=(const InlineScope&) = delete;
@@ -110,5 +112,6 @@ public:
         }                                                                                          \
     } while (false)
 
-// Runs the rest of the enclosing function on this thread once the worker has caught up.
-#define GX_SYNC_INLINE() GxWorker::InlineScope gxInlineScope_
+// Runs the rest of the enclosing function on this thread once the worker has caught up. Takes an
+// optional PerfStats::WaitSite for the catch-up wait.
+#define GX_SYNC_INLINE(...) GxWorker::InlineScope gxInlineScope_{__VA_ARGS__}

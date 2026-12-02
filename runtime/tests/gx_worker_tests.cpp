@@ -8,8 +8,10 @@
 #include <stdexcept>
 
 namespace PerfStats {
-bool Enabled() noexcept { return false; }
-void AddWait(std::chrono::steady_clock::duration) noexcept {}
+bool g_testEnabled = false;
+std::vector<WaitSite> g_testWaitSites;
+bool Enabled() noexcept { return g_testEnabled; }
+void AddWait(WaitSite site, std::chrono::steady_clock::duration) noexcept { g_testWaitSites.push_back(site); }
 } // namespace PerfStats
 
 namespace {
@@ -192,6 +194,8 @@ TEST_F(GxWorkerTest, RingBackpressureAndWrapPreserveOrderWithoutServicingGuestCa
     }};
     g_service = [&] { ++callbacks; };
     GxWorker::SetWaitCallback(ServiceWait);
+    PerfStats::g_testEnabled = true;
+    PerfStats::g_testWaitSites.clear();
     for (uint32_t i = 0; i < 160; ++i) {
         std::array<uint8_t, 65536> bytes{};
         bytes.front() = static_cast<uint8_t>(i);
@@ -203,10 +207,38 @@ TEST_F(GxWorkerTest, RingBackpressureAndWrapPreserveOrderWithoutServicingGuestCa
         });
     }
     release.join();
+    PerfStats::g_testEnabled = false;
     EXPECT_EQ(callbacks, 0u);
+    ASSERT_FALSE(PerfStats::g_testWaitSites.empty());
+    for (const PerfStats::WaitSite site : PerfStats::g_testWaitSites) {
+        EXPECT_EQ(site, PerfStats::WaitSite::GxRingBackpressure);
+    }
     GxWorker::SetWaitCallback(nullptr);
     GxWorker::Sync();
     EXPECT_EQ(completed, 160u);
+}
+
+TEST_F(GxWorkerTest, WaitsAreAttributedToTheirSite) {
+    using PerfStats::WaitSite;
+    PerfStats::g_testEnabled = true;
+    PerfStats::g_testWaitSites.clear();
+    Gate gate;
+    GxWorker::Submit([&] { gate.Block(); });
+    std::thread release{[&] {
+        EXPECT_TRUE(WaitUntil([] { return GxWorker::g_waitTarget.load() != GxWorker::kNotWaiting; }));
+        gate.Open();
+    }};
+    {
+        GxWorker::InlineScope scope{WaitSite::GXDrawDone};
+        // Nested scopes are already caught up and do not wait again.
+        GxWorker::InlineScope nested{WaitSite::GXGetVtx};
+    }
+    release.join();
+    PerfStats::g_testEnabled = false;
+    ASSERT_FALSE(PerfStats::g_testWaitSites.empty());
+    for (const WaitSite site : PerfStats::g_testWaitSites) {
+        EXPECT_EQ(site, WaitSite::GXDrawDone);
+    }
 }
 
 TEST_F(GxWorkerTest, FifoFlushInlineAndRestartRetainTheirBoundaries) {

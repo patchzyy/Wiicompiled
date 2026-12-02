@@ -134,6 +134,30 @@ MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcDoubleToSingleBits(double value) {
         ((bits >> 32) & 0xC0000000ULL) | ((bits >> 29) & 0x3FFFFFFFULL));
 }
 
+// stfs of a value the translator proved to be a rounded single (a single-precision op result,
+// frsp, or a sign/move of one). For any double that survives the float round trip,
+// ConvertPpcDoubleToSingleBits yields exactly that float's bit pattern, so the store is a plain
+// narrowing, folded away entirely when the host compiler can see the value came from a float op
+// (it does not fold for an lfs result, whose widening branches, so those keep the generic store).
+// Whatever does not round-trip bit for bit (a signaling NaN, a double the conversion rounded,
+// or a subnormal the host flush mode changed) takes the general conversion, so this stays
+// exact even for a value that is not single after all. The round trip is compared as bits, not
+// with `!=`: under FPSCR[NI] the host's DAZ makes a double subnormal compare equal to the zero
+// it narrows to.
+MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcKnownSingleToSingleBits(double value) {
+    const float narrowed = static_cast<float>(value);
+    const double widened = static_cast<double>(narrowed);
+    uint64_t valueBits = 0;
+    uint64_t widenedBits = 0;
+    std::memcpy(&valueBits, &value, sizeof(valueBits));
+    std::memcpy(&widenedBits, &widened, sizeof(widenedBits));
+    if (widenedBits != valueBits) [[unlikely]]
+        return ConvertPpcDoubleToSingleBits(value);
+    uint32_t bits = 0;
+    std::memcpy(&bits, &narrowed, sizeof(bits));
+    return bits;
+}
+
 MKW_MEMORY_FORCE_INLINE float PpcSingleBitsToFloat(uint32_t bits) {
     float value = 0.0f;
     std::memcpy(&value, &bits, sizeof(value));
@@ -521,6 +545,13 @@ MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat32(uint8_t* r, uint32_t o, uint32
     if (WriteResolvedScalar(r, o, bits)) return;
     [[unlikely]] WriteResolvedFallbackFloat32(a, v);
 }
+// Known-single stfs forms; see ConvertPpcKnownSingleToSingleBits. Only the narrowing differs
+// from the generic store, so every slow path still receives the double value.
+MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat32KnownSingle(uint8_t* r, uint32_t o, uint32_t a, double v) {
+    const uint32_t bits = ConvertPpcKnownSingleToSingleBits(v);
+    if (WriteResolvedScalar(r, o, bits)) return;
+    [[unlikely]] WriteResolvedFallbackFloat32(a, v);
+}
 MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat64(uint8_t* r, uint32_t o, uint32_t a, double v) {
     uint64_t bits; std::memcpy(&bits, &v, sizeof(bits));
     if (WriteResolvedScalar(r, o, bits)) return;
@@ -603,6 +634,13 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32(uint32_t address, double value) {
     FlatStore<uint32_t>(address, bits);
 }
 
+MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32KnownSingle(uint32_t address, double value) {
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, value); return; }
+    const uint32_t bits = ConvertPpcKnownSingleToSingleBits(value);
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat32Slow(address, value); return; }
+    FlatStore<uint32_t>(address, bits);
+}
+
 MKW_MEMORY_FORCE_INLINE void FlatWriteFloat64(uint32_t address, double value) {
     if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat64(address, value); return; }
     uint64_t bits = 0;
@@ -631,6 +669,10 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteRam32(uint32_t address, uint32_t value) {
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32(uint32_t address, double value) {
     FlatStore<uint32_t>(address, ConvertPpcDoubleToSingleBits(value));
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32KnownSingle(uint32_t address, double value) {
+    FlatStore<uint32_t>(address, ConvertPpcKnownSingleToSingleBits(value));
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat64(uint32_t address, double value) {

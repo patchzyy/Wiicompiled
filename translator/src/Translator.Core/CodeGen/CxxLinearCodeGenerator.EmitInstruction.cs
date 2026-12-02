@@ -147,12 +147,16 @@ public sealed partial class CxxLinearCodeGenerator
                         ? FlatWriteRamHelper(Bits(sizeBytes), isFloat)
                         : GuestStoreHelper(sizeBytes, isFloat);
 
-                    if (TryEmitStackStore(store, srcExpr, isFloatStore, sb, pad, types, stackFacts))
+                    // stfs of a rounded single narrows with a host float conversion (ConvertPpcKnownSingleToSingleBits).
+                    var knownSingleSuffix = isFloatStore && store.SizeBytes == 4 && IsRoundedSingleOperand(store.Source, localPaired)
+                        ? KnownSingleFloat32StoreSuffix
+                        : string.Empty;
+                    if (TryEmitStackStore(store, srcExpr, isFloatStore, sb, pad, types, stackFacts, knownSingleSuffix))
                     {
                     }
                     else if (isFloatStore && store.SizeBytes == 4)
                     {
-                        sb.AppendLine($"{pad}{StoreHelper(4, isFloat: true)}({RemapAddress(store.Address, types, localConstants, linkedAddressRemap)}, {srcExpr});");
+                        sb.AppendLine($"{pad}{StoreHelper(4, isFloat: true)}{knownSingleSuffix}({RemapAddress(store.Address, types, localConstants, linkedAddressRemap)}, {srcExpr});");
                     }
                     else if (isFloatStore && store.SizeBytes == 8)
                     {
@@ -205,6 +209,8 @@ public sealed partial class CxxLinearCodeGenerator
                         srcExpr = $"PPC_PsToScalarInline({srcExpr})";
                     var address = RemapAddress(store.OriginalAddress, types, localConstants, linkedAddressRemap);
                     var helper = isFloatStore ? $"Float{Bits(store.SizeBytes)}" : Bits(store.SizeBytes).ToString();
+                    if (isFloatStore && store.SizeBytes == 4 && IsRoundedSingleOperand(store.Source, localPaired))
+                        helper += KnownSingleFloat32StoreSuffix;
                     var value = isFloatStore || store.SizeBytes == 4 ? srcExpr : $"static_cast<uint{Bits(store.SizeBytes)}_t>({srcExpr})";
                     sb.AppendLine($"{pad}MemoryInline::WriteResolved{helper}({store.Range}, {store.RangeOffset}u, {address}, {value});");
                 }
@@ -656,7 +662,8 @@ public sealed partial class CxxLinearCodeGenerator
         StringBuilder sb,
         string pad,
         RepresentationEnvironment types,
-        StackAddressFacts stackFacts)
+        StackAddressFacts stackFacts,
+        string knownSingleSuffix = "")
     {
         if (!stackFacts.TryResolve(store.Address, out _))
         {
@@ -666,7 +673,7 @@ public sealed partial class CxxLinearCodeGenerator
         var address = Address(store.Address, types);
         if (isFloatStore && store.SizeBytes == 4)
         {
-            sb.AppendLine($"{pad}{StackStoreHelper(4, isFloat: true)}({address}, {srcExpr});");
+            sb.AppendLine($"{pad}{StackStoreHelper(4, isFloat: true)}{knownSingleSuffix}({address}, {srcExpr});");
             return true;
         }
         if (isFloatStore && store.SizeBytes == 8)

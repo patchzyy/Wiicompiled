@@ -66,6 +66,7 @@ inline void Flush(bool force = false) {
     settings_overlay::ReleaseControllers();
     SteamInputLayout::Release();
     WindowPlacementPersistence::Flush(true);
+    PerfStats::FlushTrace();
 #if defined(_WIN32)
     ::ExitProcess(0);
 #else
@@ -144,7 +145,7 @@ void SetAuroraFrameGxBegun(bool begun);
 inline bool BeginAuroraFrame() {
     if (GxWorker::ShouldDefer()) {
         // The window half can touch the surface and render targets the worker draws into.
-        GxWorker::Sync();
+        GxWorker::Sync(PerfStats::WaitSite::BeginFrameSync);
         bool begun = false;
         {
             PerfStats::WaitScope wait;
@@ -171,7 +172,7 @@ inline void EndAuroraFrame() {
     if (GxWorker::ShouldDefer()) {
         AuroraImguiFrame* imgui = aurora_end_frame_window();
         GxWorker::Submit([imgui] { GxWorkerEndFrame(imgui); });
-        GxWorker::Sync();
+        GxWorker::Sync(PerfStats::WaitSite::EndFrameSync);
         return;
     }
     aurora_end_frame();
@@ -180,5 +181,6 @@ inline void EndAuroraFrame() {
 
 // Poll Aurora events and update cached window/framebuffer dimensions.
 inline void UpdateAuroraAndProcessEvents() {
+    PerfStats::WaitScope events{PerfStats::WaitSite::Events};
     ProcessAuroraEvents(aurora_update());
 }

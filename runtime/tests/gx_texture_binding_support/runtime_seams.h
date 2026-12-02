@@ -84,7 +84,7 @@ void Commit() {}
 void FlushFifo() { g_fifoPending = false; }
 } // namespace detail
 
-void Sync() {
+void Sync(PerfStats::WaitSite) {
     const bool wasWorker = detail::t_onWorker;
     detail::t_onWorker = true;
     while (!TextureBindingTest::commands.empty()) {
@@ -94,7 +94,7 @@ void Sync() {
     }
     detail::t_onWorker = wasWorker;
 }
-void BeginInline() { Sync(); ++detail::t_inlineDepth; }
+void BeginInline(PerfStats::WaitSite site) { Sync(site); ++detail::t_inlineDepth; }
 void EndInline() { --detail::t_inlineDepth; }
 } // namespace GxWorker
 
