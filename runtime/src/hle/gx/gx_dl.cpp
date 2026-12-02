@@ -1,6 +1,7 @@
 #include "gx_internal.h"
 #include "gx_stream_common.h"
 #include "gx_cp_decode.h"
+#include "gx_vtx_shadow.h"
 #include "gx_dl_cache.h"
 #include "isa/big_endian.h"
 
@@ -1219,6 +1220,10 @@ extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t addr, uint32_t size) {
 
 extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
     if (nbytes == 0 || listAddr == 0) return;
+    if (GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
+        GxVtxShadow::g_tracker.CallDisplayList(
+            static_cast<const uint8_t*>(GuestToHostPtr(listAddr, nbytes)), nbytes);
+    }
     // List bytes and the arrays it indexes are GPU-side reads, so they are read when the worker runs.
     if (GxWorker::ShouldDefer()) {
         EnsureAuroraFrameActive();

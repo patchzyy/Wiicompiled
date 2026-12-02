@@ -12,40 +12,38 @@ inline bool SameVtxAttrFmt(const VtxAttrFmt& lhs, const VtxAttrFmt& rhs) {
     return lhs.cnt == rhs.cnt && lhs.type == rhs.type && lhs.frac == rhs.frac;
 }
 
-inline void VcdLo(uint32_t value) {
+// The VCD/VAT decoders write the descriptor or format table they are given and return whether it
+// changed, so the GX worker's g_hleGxState and the game thread's copy of it (gx_vtx_shadow.h)
+// decode identically.
+inline bool VcdLo(GXAttrType (&desc)[26], uint32_t value) {
     bool changed = false;
     const auto assign = [&changed](GXAttrType& dst, GXAttrType next) {
         changed |= dst != next;
         dst = next;
     };
     for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7MTXIDX; ++i) {
-        assign(g_hleGxState.vtxDesc[i], (value & (1u << i)) ? GX_DIRECT : GX_NONE);
+        assign(desc[i], (value & (1u << i)) ? GX_DIRECT : GX_NONE);
     }
-    assign(g_hleGxState.vtxDesc[GX_VA_POS], AttrType2(value >> 9));
-    assign(g_hleGxState.vtxDesc[GX_VA_NRM], AttrType2(value >> 11));
-    assign(g_hleGxState.vtxDesc[GX_VA_CLR0], AttrType2(value >> 13));
-    assign(g_hleGxState.vtxDesc[GX_VA_CLR1], AttrType2(value >> 15));
-    assign(g_hleGxState.vtxDesc[GX_VA_NBT], GX_NONE);
-    if (changed) {
-        g_hleGxState.InvalidateVtxLayoutHash();
-    }
+    assign(desc[GX_VA_POS], AttrType2(value >> 9));
+    assign(desc[GX_VA_NRM], AttrType2(value >> 11));
+    assign(desc[GX_VA_CLR0], AttrType2(value >> 13));
+    assign(desc[GX_VA_CLR1], AttrType2(value >> 15));
+    assign(desc[GX_VA_NBT], GX_NONE);
+    return changed;
 }
 
-inline void VcdHi(uint32_t value) {
+inline bool VcdHi(GXAttrType (&desc)[26], uint32_t value) {
     bool changed = false;
     for (int tex = 0; tex < 8; ++tex) {
-        auto& dst = g_hleGxState.vtxDesc[GX_VA_TEX0 + tex];
+        auto& dst = desc[GX_VA_TEX0 + tex];
         const auto next = AttrType2(value >> (tex * 2));
         changed |= dst != next;
         dst = next;
     }
-    if (changed) {
-        g_hleGxState.InvalidateVtxLayoutHash();
-    }
+    return changed;
 }
 
-inline void VatA(uint8_t fmt, uint32_t value) {
-    auto& attrs = g_hleGxState.vtxAttrFmt[fmt];
+inline bool VatA(VtxAttrFmt (&attrs)[26], uint32_t value) {
     const VtxAttrFmt oldPos = attrs[GX_VA_POS];
     const VtxAttrFmt oldNrm = attrs[GX_VA_NRM];
     const VtxAttrFmt oldClr0 = attrs[GX_VA_CLR0];
@@ -77,15 +75,12 @@ inline void VatA(uint8_t fmt, uint32_t value) {
     tex0.cnt = ((value >> 21) & 1u) ? GX_TEX_ST : GX_TEX_S;
     tex0.type = static_cast<GXCompType>((value >> 22) & 7u);
     tex0.frac = static_cast<u8>((value >> 25) & 0x1fu);
-    if (!SameVtxAttrFmt(oldPos, pos) || !SameVtxAttrFmt(oldNrm, nrm) ||
-        !SameVtxAttrFmt(oldClr0, clr0) || !SameVtxAttrFmt(oldClr1, clr1) ||
-        !SameVtxAttrFmt(oldTex0, tex0)) {
-        g_hleGxState.InvalidateVtxLayoutHash();
-    }
+    return !SameVtxAttrFmt(oldPos, pos) || !SameVtxAttrFmt(oldNrm, nrm) ||
+           !SameVtxAttrFmt(oldClr0, clr0) || !SameVtxAttrFmt(oldClr1, clr1) ||
+           !SameVtxAttrFmt(oldTex0, tex0);
 }
 
-inline void VatB(uint8_t fmt, uint32_t value) {
-    auto& attrs = g_hleGxState.vtxAttrFmt[fmt];
+inline bool VatB(VtxAttrFmt (&attrs)[26], uint32_t value) {
     VtxAttrFmt before[4];
     for (int tex = 1; tex <= 4; ++tex) before[tex - 1] = attrs[GX_VA_TEX0 + tex];
     for (int tex = 1; tex <= 4; ++tex) {
@@ -99,13 +94,10 @@ inline void VatB(uint8_t fmt, uint32_t value) {
     }
     bool changed = false;
     for (int tex = 1; tex <= 4; ++tex) changed |= !SameVtxAttrFmt(before[tex - 1], attrs[GX_VA_TEX0 + tex]);
-    if (changed) {
-        g_hleGxState.InvalidateVtxLayoutHash();
-    }
+    return changed;
 }
 
-inline void VatC(uint8_t fmt, uint32_t value) {
-    auto& attrs = g_hleGxState.vtxAttrFmt[fmt];
+inline bool VatC(VtxAttrFmt (&attrs)[26], uint32_t value) {
     VtxAttrFmt before[4];
     for (int tex = 4; tex <= 7; ++tex) before[tex - 4] = attrs[GX_VA_TEX0 + tex];
     attrs[GX_VA_TEX4].frac = static_cast<u8>(value & 0x1fu);
@@ -118,9 +110,33 @@ inline void VatC(uint8_t fmt, uint32_t value) {
     }
     bool changed = false;
     for (int tex = 4; tex <= 7; ++tex) changed |= !SameVtxAttrFmt(before[tex - 4], attrs[GX_VA_TEX0 + tex]);
-    if (changed) {
-        g_hleGxState.InvalidateVtxLayoutHash();
+    return changed;
+}
+
+// The CP registers that hold the vertex descriptor and attribute formats. The ones in this range
+// the decoders below do not handle are dropped.
+inline bool IsVtxTableCpReg(uint8_t reg) { return reg >= 0x50 && reg <= 0x97; }
+
+// Applies a CP load of a vertex descriptor or attribute format register; true when the tables
+// changed.
+inline bool ApplyVtxTableCpReg(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][26], uint8_t reg,
+                               uint32_t value) {
+    if (reg == 0x50) {
+        return VcdLo(desc, value);
     }
+    if (reg == 0x60) {
+        return VcdHi(desc, value);
+    }
+    if (reg >= 0x70 && reg <= 0x77) {
+        return VatA(fmts[reg - 0x70], value);
+    }
+    if (reg >= 0x80 && reg <= 0x87) {
+        return VatB(fmts[reg - 0x80], value);
+    }
+    if (reg >= 0x90 && reg <= 0x97) {
+        return VatC(fmts[reg - 0x90], value);
+    }
+    return false;
 }
 
 // Applies one CP register write, wherever it came from: a GX_LOAD_CP_REG packet
@@ -129,24 +145,10 @@ inline void VatC(uint8_t fmt, uint32_t value) {
 // not decode (0x30 draw-sync/matrix-index config and 0x40 among them) are
 // dropped, identically for every caller.
 inline void ApplyCpRegWrite(uint8_t reg, uint32_t value) {
-    if (reg == 0x50) {
-        VcdLo(value);
-        return;
-    }
-    if (reg == 0x60) {
-        VcdHi(value);
-        return;
-    }
-    if (reg >= 0x70 && reg <= 0x77) {
-        VatA(static_cast<uint8_t>(reg - 0x70), value);
-        return;
-    }
-    if (reg >= 0x80 && reg <= 0x87) {
-        VatB(static_cast<uint8_t>(reg - 0x80), value);
-        return;
-    }
-    if (reg >= 0x90 && reg <= 0x97) {
-        VatC(static_cast<uint8_t>(reg - 0x90), value);
+    if (IsVtxTableCpReg(reg)) {
+        if (ApplyVtxTableCpReg(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt, reg, value)) {
+            g_hleGxState.InvalidateVtxLayoutHash();
+        }
         return;
     }
     if (reg >= 0xA0 && reg <= 0xAF) {

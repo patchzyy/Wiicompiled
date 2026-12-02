@@ -1,5 +1,6 @@
 // gx_init.cpp - GX Initialization and FIFO Management
 #include "gx_internal.h"
+#include "gx_vtx_shadow.h"
 #include "runtime_log.h"
 
 #include <cstdio>
@@ -25,6 +26,7 @@ extern "C" GXFifoObj* GXInit(void* base, u32 size);
 extern "C" uint32_t GX__Init_8016b850(uint32_t fifoBase, uint32_t fifoSize)
 {
     GX_SYNC_INLINE();
+    if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.Invalidate();
     const uint32_t kFifoObjAddr = MKW_GADDR(80343740);
     const uint32_t kGXDataAddr = MKW_GADDR(803437C0);
     constexpr uint32_t kGXDataSize = 0x600u;

@@ -156,6 +156,7 @@ if(TARGET gx_fifo_tests)
     target_sources(gx_fifo_tests PRIVATE
         "${MKW_TEST_RUNTIME_DIR}/tests/gx_fifo_invalidation_tests.cpp"
         "${MKW_TEST_RUNTIME_DIR}/tests/gx_direct_draw_tests.cpp"
+        "${MKW_TEST_RUNTIME_DIR}/tests/gx_vtx_shadow_tests.cpp"
         "${MKW_TEST_RUNTIME_DIR}/src/hle/gx/gx_fifo.cpp")
     target_include_directories(gx_fifo_tests PRIVATE
         "${MKW_AURORA_DIR}/tests" "${MKW_TEST_RUNTIME_DIR}/include"
