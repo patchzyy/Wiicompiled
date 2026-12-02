@@ -18,6 +18,9 @@ void EndDisplayListRecording() {
         return;
     }
     g_dlRecordState.active = false;
+    // The list was written straight into guest RAM, past the DC notifications the display-list
+    // cache keys its write-generation skip on, so re-recording a list in place must bump them.
+    GxGuestWrite::NotifyWrite(g_dlRecordState.base, g_dlRecordState.size);
     // Publish the shadow cursor/count so the guest-visible fifo object at
     // kDlFifoAddr matches exactly what the per-write guest updates produced
     // before the state was cached runtime-side.
