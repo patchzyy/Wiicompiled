@@ -5,6 +5,10 @@
 #include "gx/texture.hpp"
 #include "__gx.h"
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
 // Exercise the wrappers without registering guest ABI entry points in the host fixture.
 #undef REGISTER_NATIVE_FUNCTION
 #define REGISTER_NATIVE_FUNCTION(address, fn)
@@ -179,9 +183,14 @@ TEST_P(GxCopyTest, ReadbackIsRecordedAfterItsCopyWithoutAnImplicitFence) {
     Copy(kGuestBase, GX_FALSE);
     const auto stream = AuroraReadbackCreateStream();
     ASSERT_NE(stream, 0u);
-    const AuroraReadbackCopySrc source{.key = 7, .src = GuestToHostPtr(kGuestBase)};
-    ASSERT_TRUE(AuroraReadbackCaptureCopies(stream, &source, 1));
+    // Aurora's FIFO belongs to the GX producer, so the capture is recorded behind the copy.
+    std::atomic<bool> captured{false};
+    GxWorker::Run([stream, &captured] {
+        const AuroraReadbackCopySrc source{.key = 7, .src = GuestToHostPtr(kGuestBase)};
+        captured = AuroraReadbackCaptureCopies(stream, &source, 1);
+    });
     Drain();
+    ASSERT_TRUE(captured);
     ASSERT_EQ(stub::readbackJobs.size(), 1u);
     ASSERT_EQ(stub::readbackJobCopies.size(), 1u);
     ASSERT_EQ(stub::copyObservations.size(), 1u);
@@ -200,15 +209,84 @@ TEST_P(GxCopyTest, CopyStillFlushesUnpublishedDirtyState) {
     GxWorker::Sync();
     ASSERT_NE(__gx->dirtyState, 0u);
     Copy(kGuestBase, GX_FALSE);
+    GxWorker::Sync();
     EXPECT_EQ(__gx->dirtyState, 0u);
     Drain();
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
 }
 
+// Production invalidation (GxNotifyGuestRamDmaWrite) is recorded for the worker like the copies.
+void InvalidateInOrder(uint32_t address, uint32_t size) {
+    GxWorker::Run([address, size] { InvalidateEfbCopyDestinationsForRange(address, size); });
+}
+
+TEST_P(GxCopyTest, CopyIsRecordedBehindABusyWorkerWithItsCallTimeState) {
+    if (!GetParam()) {
+        GTEST_SKIP() << "only the worker defers copies";
+    }
+    std::atomic<bool> release{false};
+    GxWorker::Submit([&release] {
+        while (!release.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    });
+    // Unblocks a copy that wrongly waits for the worker, so the failure is an assertion, not a hang.
+    std::thread watchdog([&release] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!release.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        release.store(true, std::memory_order_release);
+    });
+    Draw();
+    Copy(kGuestBase, GX_TRUE);
+    const bool returnedWhileBlocked = !release.load(std::memory_order_acquire);
+    // Later setters must not leak into the queued copy.
+    GX__SetTexCopySrc_8016f478(0, 0, 16, 16);
+    GX__SetTexCopyDst_8016f4dc(16, 16, GX_TF_RGBA8, GX_FALSE);
+    Draw();
+    Copy(kGuestBase + 1024, GX_FALSE, GX_TF_RGBA8, 4, 4);
+    EXPECT_TRUE(returnedWhileBlocked);
+    EXPECT_TRUE(stub::copyObservations.empty());
+    release.store(true, std::memory_order_release);
+    watchdog.join();
+    Drain();
+    ASSERT_EQ(stub::copyObservations.size(), 2u);
+    const auto& first = stub::copyObservations[0];
+    EXPECT_EQ(first.draws, 1u);
+    EXPECT_TRUE(first.clearColor);
+    EXPECT_EQ(first.rect.x, 2);
+    EXPECT_EQ(first.rect.y, 4);
+    EXPECT_EQ(first.rect.width, 8);
+    EXPECT_EQ(first.rect.height, 8);
+    const auto& second = stub::copyObservations[1];
+    EXPECT_EQ(second.draws, 2u);
+    EXPECT_FALSE(second.clearColor);
+    EXPECT_EQ(second.rect.width, 4);
+    EXPECT_EQ(second.rect.height, 4);
+    ASSERT_EQ(g_efbCopyDestinations.size(), 2u);
+    EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase)),
+              GXGetTexBufferSize(8, 8, GX_TF_RGBA8, GX_FALSE, 0));
+    EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase + 1024)),
+              GXGetTexBufferSize(4, 4, GX_TF_RGBA8, GX_FALSE, 0));
+    EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
+}
+
+TEST_P(GxCopyTest, CopyAfterAnInvalidationRegistersTheDestinationAgain) {
+    Copy(kGuestBase, GX_FALSE);
+    InvalidateInOrder(kGuestBase, 256);
+    Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 4, 4);
+    Drain();
+    EXPECT_TRUE(aurora::gx::g_gxState.copyTextures.contains(GuestToHostPtr(kGuestBase)));
+    ASSERT_EQ(g_efbCopyDestinations.size(), 1u);
+    EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase)),
+              GXGetTexBufferSize(4, 4, GX_TF_RGBA8, GX_FALSE, 0));
+}
+
 TEST_P(GxCopyTest, InvalidationRetiresTheQueuedCopyBeforeLaterConsumers) {
     Copy(kGuestBase, GX_FALSE);
     Copy(kGuestBase + 512, GX_FALSE);
-    InvalidateEfbCopyDestinationsForRange(kGuestBase, 256);
+    InvalidateInOrder(kGuestBase, 256);
     Drain();
     EXPECT_FALSE(aurora::gx::g_gxState.copyTextures.contains(GuestToHostPtr(kGuestBase)));
     EXPECT_TRUE(aurora::gx::g_gxState.copyTextures.contains(GuestToHostPtr(kGuestBase + 512)));

@@ -23,7 +23,7 @@ using Clock = std::chrono::steady_clock;
 constexpr size_t kWindow = 240;
 constexpr size_t kSiteCount = static_cast<size_t>(WaitSite::Count);
 constexpr std::array<const char*, kSiteCount> kSiteNames{
-    "Other", "GXCopyTex", "GXDrawDone", "GXGetVtx", "EndFrameSync",
+    "Other", "GXDrawDone", "GXGetVtx", "EndFrameSync",
     "BeginFrameSync", "FrameSlot", "VI", "AudioJoin", "GxRingBackpressure",
 };
 

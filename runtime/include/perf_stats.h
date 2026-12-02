@@ -11,7 +11,6 @@ namespace PerfStats {
 
 enum class WaitSite : uint8_t {
     Other,
-    GXCopyTex,
     GXDrawDone,
     GXGetVtx,
     EndFrameSync,
