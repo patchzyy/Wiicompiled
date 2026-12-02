@@ -446,6 +446,11 @@ extern "C" uint32_t PPC_Mftbu()
     return static_cast<uint32_t>(GetTimeBase() >> 32);
 }
 
+extern "C" uint64_t PPC_ReadTimeBase()
+{
+    return GetTimeBase();
+}
+
 extern "C" uint32_t OSSystemCall()
 {
     return 0;
