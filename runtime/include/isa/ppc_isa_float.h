@@ -975,16 +975,19 @@ inline uint32_t PpcConvertToSingleFTZInline(uint64_t value)
 
 inline uint64_t PpcConvertToDoubleBitsInline(uint32_t value)
 {
+    // Normal singles and signed zeros widen exactly whatever the host DAZ/FTZ
+    // state, so the host conversion (one cvtss2sd) gives the same bits as the
+    // integer path below. Denormals (DAZ would flush them) and Inf/NaN (the
+    // host would quiet an SNaN) stay on the integer path.
+    const uint32_t expBits = value & 0x7F800000u;
+    if ((expBits != 0 && expBits != 0x7F800000u) || (value & 0x7FFFFFFFu) == 0)
+    {
+        return PpcBitCastToU64Inline(static_cast<double>(PpcBitCastToFloatInline(value)));
+    }
+
     uint64_t x = value;
     uint64_t exp = (x >> 23) & 0xFFu;
     uint64_t frac = x & 0x007FFFFFu;
-
-    if (exp > 0 && exp < 255)
-    {
-        const uint64_t y = !(exp >> 7);
-        const uint64_t z = (y << 61) | (y << 60) | (y << 59);
-        return ((x & 0xC0000000ULL) << 32) | z | ((x & 0x3FFFFFFFULL) << 29);
-    }
 
     if (exp == 0 && frac != 0)
     {
