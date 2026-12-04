@@ -49,6 +49,7 @@ struct RuntimeUserConfig {
     std::optional<bool> metalFxSpatialUpscaling;
     std::optional<bool> skipUnreadyPipelines;
     std::optional<bool> vsync;
+    std::optional<bool> suppressVsyncWarning;
     std::optional<bool> gxWorker;
     std::optional<bool> disableCopyFilter;
     std::optional<bool> textureReplacements;
@@ -487,6 +488,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
         FindConfigValue<bool>(document, "video", "metalfx_spatial_upscaling");
     config.skipUnreadyPipelines = FindConfigValue<bool>(document, "video", "skip_unready_pipelines");
     config.vsync = FindConfigValue<bool>(document, "video", "vsync");
+    config.suppressVsyncWarning = FindConfigValue<bool>(document, "video", "suppress_vsync_warning");
     config.gxWorker = FindConfigValue<bool>(document, "video", "gx_worker");
     config.disableCopyFilter = FindConfigValue<bool>(document, "video", "disable_copy_filter");
     config.showFps = FindConfigValue<bool>(document, "video", "show_fps");
@@ -713,6 +715,11 @@ inline bool SetSkipUnreadyPipelines(bool value) {
 inline bool SetVsync(bool value) {
     Mutable().vsync = value;
     return WriteSetting("video", "vsync", value ? "true" : "false");
+}
+
+inline bool SetSuppressVsyncWarning(bool value) {
+    Mutable().suppressVsyncWarning = value;
+    return WriteSetting("video", "suppress_vsync_warning", value ? "true" : "false");
 }
 
 inline bool SetDisableCopyFilter(bool value) {
@@ -1058,6 +1065,11 @@ inline bool Vsync(bool fallback = false) {
     return Get().vsync.value_or(fallback);
 }
 
+// Hides the "interpolation without VSync is not smooth" warning in the FPS overlay.
+inline bool SuppressVsyncWarning(bool fallback = false) {
+    return Get().suppressVsyncWarning.value_or(fallback);
+}
+
 inline bool DisableCopyFilter(bool fallback = true) {
     return Get().disableCopyFilter.value_or(fallback);
 }
@@ -1187,6 +1199,9 @@ inline void LogLoadedConfig() {
             }
             if (config.vsync) {
                 std::cout << " vsync=" << (*config.vsync ? "true" : "false");
+            }
+            if (config.suppressVsyncWarning) {
+                std::cout << " suppress_vsync_warning=" << (*config.suppressVsyncWarning ? "true" : "false");
             }
             if (config.disableCopyFilter) {
                 std::cout << " disable_copy_filter=" << (*config.disableCopyFilter ? "true" : "false");

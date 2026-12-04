@@ -121,6 +121,7 @@ int g_displayMode = [] {
 }();
 bool g_skipUnreadyPipelines = RuntimeConfigFile::SkipUnreadyPipelines(true);
 bool g_vsync = RuntimeConfigFile::Vsync();
+bool g_suppressVsyncWarning = RuntimeConfigFile::SuppressVsyncWarning(false);
 bool g_disableCopyFilter = RuntimeConfigFile::DisableCopyFilter(true);
 bool g_showFps = RuntimeConfigFile::ShowFps(true);
 // The debug overlay is a hidden option: only `[video] debug_options = true` shows it, and without
@@ -1301,6 +1302,9 @@ void DrawGraphicsSettings() {
         aurora_enable_vsync(g_vsync);
         RuntimeConfigFile::SetVsync(g_vsync);
     }
+    if (ImGui::Checkbox("Hide VSync warning", &g_suppressVsyncWarning)) {
+        RuntimeConfigFile::SetSuppressVsyncWarning(g_suppressVsyncWarning);
+    }
     // The debug overlay builds on the FPS readout, so it holds the checkbox on without
     // touching the saved show_fps value.
     bool showFps = g_showFps || g_debugOverlay;
@@ -1698,7 +1702,8 @@ void DrawFpsOverlay() {
     const double refreshRate = aurora_get_display_refresh_rate();
     const bool interpolationInactive = targetFps > 60 && !aurora_display_shows_interpolation();
     const bool unevenPacing =
-        !g_vsync && !interpolationInactive && refreshRate > 0.0 && targetFps > refreshRate + 1.0;
+        !g_vsync && !g_suppressVsyncWarning && !interpolationInactive && refreshRate > 0.0 &&
+        targetFps > refreshRate + 1.0;
     PerfStats::SetOverlayEnabled(g_debugOverlay);
     const bool showFps = g_showFps || g_debugOverlay;
     if (!showFps && !unevenPacing && !interpolationInactive) {
