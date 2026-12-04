@@ -1301,9 +1301,15 @@ void DrawGraphicsSettings() {
     if (ImGui::Checkbox("VSync", &g_vsync)) {
         aurora_enable_vsync(g_vsync);
         RuntimeConfigFile::SetVsync(g_vsync);
+        if (!g_vsync && g_suppressVsyncWarning) {
+            RuntimeConfigFile::LogVsyncWarningSuppressed();
+        }
     }
     if (ImGui::Checkbox("Hide VSync warning", &g_suppressVsyncWarning)) {
         RuntimeConfigFile::SetSuppressVsyncWarning(g_suppressVsyncWarning);
+        if (g_suppressVsyncWarning && !g_vsync) {
+            RuntimeConfigFile::LogVsyncWarningSuppressed();
+        }
     }
     // The debug overlay builds on the FPS readout, so it holds the checkbox on without
     // touching the saved show_fps value.

@@ -1166,6 +1166,11 @@ inline const std::vector<std::string>& OverlayRoots() {
     return Get().overlayRoots;
 }
 
+inline void LogVsyncWarningSuppressed() {
+    std::cout << "VSync is off, in-game warning suppressed by suppress_vsync_warning=true."
+              << std::endl;
+}
+
 inline void LogLoadedConfig() {
     static const bool logged = [] {
         const auto& config = Get();
@@ -1241,6 +1246,9 @@ inline void LogLoadedConfig() {
             }
         }
         std::cout << std::endl;
+        if (SuppressVsyncWarning() && !Vsync()) {
+            LogVsyncWarningSuppressed();
+        }
         return true;
     }();
     (void)logged;
