@@ -207,6 +207,7 @@ public static class GuestFlagLivenessAnalyzer
 
             case IrIndirectCall:
             case IrIndirectJump:
+            case IrJumpTable:
             case IrUndefined:
                 return GuestFlagState.All;
 

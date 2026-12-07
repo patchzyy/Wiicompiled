@@ -355,6 +355,16 @@ void TestFlatZero32() {
         Require(Memory::Read32(uncached + 32u) == 0u && Memory::Read32(uncached + 60u) == 0u,
                 "FlatZero32 lost cached/uncached alias coherence");
     }
+
+    // Unmapped addresses must raise Memory::AccessViolation like memset_zero_32
+    // instead of committing backing through the flat reservation fault handler.
+    bool threw = false;
+    try {
+        MemoryInline::FlatZero32(0x70000020u);
+    } catch (const Memory::AccessViolation&) {
+        threw = true;
+    }
+    Require(threw, "FlatZero32 did not reject an unmapped address");
 }
 
 void TestSingleLoads() {

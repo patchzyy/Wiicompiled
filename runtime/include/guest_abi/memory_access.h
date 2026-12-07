@@ -655,15 +655,21 @@ MKW_MEMORY_NO_INLINE MKW_MEMORY_COLD inline void WriteZero32Slow(uint32_t aligne
     }
 }
 
-// Flat fast path for dcbz: masking to a 32-byte cache line guarantees the zeroed
-// block cannot wrap 32-bit guest address space or cross a 4 KiB Wii page boundary,
-// so a single MMIO policy check suffices; unmapped, deferred, and executable-guarded
-// pages trap through the flat fault handler identically to FlatWrite32.
+// Fast path for dcbz: masking to a 32-byte cache line guarantees the zeroed
+// block cannot wrap 32-bit guest address space or cross a 4 KiB / 1 MiB page
+// boundary. Requiring a mapped, non-executable-guarded coarse page preserves
+// Memory::AccessViolation on unmapped addresses (matching memset_zero_32) while
+// zeroing ordinary mapped guest RAM inline.
 MKW_MEMORY_FORCE_INLINE void FlatZero32(uint32_t address) {
     const uint32_t aligned = address & ~31u;
-    if (GuestFlat::RequiresCheckedAccess()) [[unlikely]] { WriteZero32Slow(aligned); return; }
-    if (FlatWriteNeedsPolicy(aligned)) [[unlikely]] { WriteZero32Slow(aligned); return; }
-    std::memset(MKW_FLAT_GUEST_BASE + aligned, 0, 32u);
+    if (!GuestFlat::RequiresCheckedAccess()) [[likely]] {
+        const uintptr_t encodedBias = g_fullWritablePageBias[aligned >> kPageShift];
+        if (encodedBias != 0) [[likely]] {
+            std::memset(reinterpret_cast<uint8_t*>((encodedBias - 1u) + aligned), 0, 32u);
+            return;
+        }
+    }
+    WriteZero32Slow(aligned);
 }
 
 // Check-free stores: emitted ONLY for addresses the translator proved at translate time are ordinary guest RAM (r1-relative stack slots, ~45%

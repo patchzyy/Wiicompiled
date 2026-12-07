@@ -76,9 +76,6 @@ void FifoBurst(const uint8_t* data, uint32_t sizeBytes);
 // Called about every millisecond while the game thread waits in Sync.
 void SetWaitCallback(void (*callback)());
 
-// Flushes any coalesced FIFO bytes and publishes queued work to the worker immediately without blocking.
-void Publish();
-
 // Blocks until every recorded command has executed; MKW_PERF_STATS attributes the wait to site.
 void Sync(PerfStats::WaitSite site = PerfStats::WaitSite::Other);
 

@@ -762,6 +762,42 @@ public class FlagElisionCodeGenTests
     }
 
     [Fact]
+    public void CompareDoesNotSinkAwayFromJumpTableDefaultDispatch()
+    {
+        // Every listed jump-table case overwrites cr0, but the emitted default:
+        // arm leaves via InvokeIndirectJump, which observes all live guest flags.
+        var function = new IrFunction("jump_table_default_preserves_cr", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrBranch("beq", "table", "exit", "cr0")
+            }),
+            new IrBasicBlock("table", new IrInstruction[]
+            {
+                new IrJumpTable("r4", new[]
+                {
+                    new IrJumpTableCase(0x80001000u, "case0"),
+                    new IrJumpTableCase(0x80001010u, "case1")
+                })
+            }),
+            Cr0KillingExit("case0", "r5"),
+            Cr0KillingExit("case1", "r6"),
+            new IrBasicBlock("exit", new IrInstruction[]
+            {
+                new IrReturn(null)
+            })
+        });
+
+        var code = Emit(function);
+
+        // Must materialize cr0 before the branch (not sunk solely onto the exit edge).
+        var setCrIndex = code.IndexOf("SetCRResident(cr, xer, 0, static_cast<int32_t>(r3), static_cast<int32_t>(0));", StringComparison.Ordinal);
+        var ifIndex = code.IndexOf("if (", StringComparison.Ordinal);
+        Assert.True(setCrIndex >= 0 && ifIndex > setCrIndex, code);
+    }
+
+    [Fact]
     public void DcbzLowersInlineToFlatZero32()
     {
         var function = new IrFunction("dcbz_inline", "entry", new[]

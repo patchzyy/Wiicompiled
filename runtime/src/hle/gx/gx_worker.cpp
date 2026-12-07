@@ -102,7 +102,7 @@ void WaitTailBriefly(std::unique_lock<std::mutex>& lock) {
 uint64_t g_published = 0;
 constexpr uint64_t kPublishBytes = 2048;
 
-void PublishWritten() {
+void Publish() {
     if (g_published == g_write) {
         return;
     }
@@ -118,7 +118,7 @@ void WaitForTail(uint64_t minTail, bool service, PerfStats::WaitSite site) {
     if (g_tail.load(std::memory_order_acquire) >= minTail) {
         return;
     }
-    PublishWritten();
+    Publish();
     {
         PerfStats::WaitScope wait{site};
         for (int spin = 0; spin < 256 && g_tail.load(std::memory_order_acquire) < minTail; ++spin) {
@@ -305,7 +305,7 @@ void* Reserve(size_t payloadSize, void (*run)(void*)) {
 // Anything that waits on the worker publishes first (WaitForTail), so batching here only delays it.
 void Commit() {
     if (g_write - g_published >= kPublishBytes) {
-        PublishWritten();
+        Publish();
     }
 }
 
@@ -344,16 +344,6 @@ void FifoBurst(const uint8_t* data, uint32_t sizeBytes) {
     if (g_fifoBytes.size() >= kFifoFlushBytes) {
         detail::FlushFifo();
     }
-}
-
-void Publish() {
-    if (!Active() || detail::t_onWorker) {
-        return;
-    }
-    if (detail::g_fifoPending) {
-        detail::FlushFifo();
-    }
-    PublishWritten();
 }
 
 void Sync(PerfStats::WaitSite site) {
@@ -416,7 +406,7 @@ void Stop() {
     detail::g_active.store(false, std::memory_order_release);
     g_stop.store(true, std::memory_order_release);
     Submit([] {});
-    PublishWritten();
+    Publish();
     if (g_thread != nullptr) {
         g_thread->join();
         delete g_thread;

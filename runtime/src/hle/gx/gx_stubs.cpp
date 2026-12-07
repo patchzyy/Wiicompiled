@@ -53,17 +53,9 @@ PPC_NATIVE_OVERRIDE_VOID(8016ed94, GX__FinishInterruptHandler_8016ed94, (), ());
 
 extern "C" void GX__DrawDone_8016eab0() {
     VI_HLE_NoteDrawThread();
-    // Publish queued GX work so Aurora's FIFO worker starts resolving textures and
-    // recording commands in parallel with the game thread. EndAuroraFrame() drains
-    // both GxWorker and aurora::gx::fifo before the next frame can reuse guest buffers,
-    // and GxWorker preserves strict FIFO ordering with copies and state updates.
-    if (GxWorker::ShouldDefer()) {
-        GxWorker::Submit([] { GXSetDrawDone(); });
-        GxWorker::Publish();
-    } else {
-        GXSetDrawDone();
-    }
-    GX__FinishInterruptHandler_8016ed94();
+    GX_SYNC_INLINE(PerfStats::WaitSite::GXDrawDone);
+    try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
+    GXDrawDone(); GX__FinishInterruptHandler_8016ed94();
 }
 PPC_NATIVE_OVERRIDE_VOID(8016eab0, GX__DrawDone_8016eab0, (), ());
 

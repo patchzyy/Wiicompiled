@@ -344,37 +344,5 @@ TEST_P(GxCopyTest, DisplayCopyRetainsPresentationAndInlineRenderWorkerJoin) {
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
 }
 
-TEST_P(GxCopyTest, SetDrawDoneThroughWorkerRunsInOrderBeforeDrainWithoutBlockingCaller) {
-    if (!GetParam()) {
-        Draw();
-        GXSetDrawDone();
-        Drain();
-        EXPECT_EQ(g_drawDoneCallbacks.load(), 1u);
-        return;
-    }
-    std::atomic<bool> release{false};
-    GxWorker::Submit([&release] {
-        while (!release.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
-        }
-    });
-    std::thread watchdog([&release] {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (!release.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        release.store(true, std::memory_order_release);
-    });
-    Draw();
-    GxWorker::Submit([] { GXSetDrawDone(); });
-    GxWorker::Publish();
-    const bool returnedWhileBlocked = !release.load(std::memory_order_acquire);
-    EXPECT_TRUE(returnedWhileBlocked);
-    release.store(true, std::memory_order_release);
-    watchdog.join();
-    Drain();
-    EXPECT_EQ(g_drawDoneCallbacks.load(), 1u);
-}
-
 INSTANTIATE_TEST_SUITE_P(WorkerDisabledAndEnabled, GxCopyTest, ::testing::Bool());
 } // namespace

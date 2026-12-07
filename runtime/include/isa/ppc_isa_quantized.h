@@ -155,20 +155,23 @@ inline void PpcStorePairPsqFloatToHostInline(uint8_t* host, double value)
 template <typename SignedType>
 inline SignedType PpcScaleAndClampPsqInline(float value, uint32_t scale)
 {
-    if (scale == 0u)
-    {
-        constexpr float kMin = static_cast<float>(std::numeric_limits<SignedType>::min());
-        constexpr float kMax = static_cast<float>(std::numeric_limits<SignedType>::max());
-        return static_cast<SignedType>(std::clamp(value, kMin, kMax));
-    }
-
-    const float factor = scale < 32u
-        ? std::ldexp(1.0f, static_cast<int>(scale))
-        : std::ldexp(1.0f, -(64 - static_cast<int>(scale)));
-    const float scaled = value * factor;
     constexpr float kMin = static_cast<float>(std::numeric_limits<SignedType>::min());
     constexpr float kMax = static_cast<float>(std::numeric_limits<SignedType>::max());
-    return static_cast<SignedType>(std::clamp(scaled, kMin, kMax));
+    const float scaled = (scale == 0u)
+        ? value
+        : value * (scale < 32u
+            ? std::ldexp(1.0f, static_cast<int>(scale))
+            : std::ldexp(1.0f, -(64 - static_cast<int>(scale))));
+    // Per IBM Gekko Manual §2.3.4, NaN saturates positively to the integer max.
+    if (scaled <= kMin)
+    {
+        return std::numeric_limits<SignedType>::min();
+    }
+    if (!(scaled < kMax))
+    {
+        return std::numeric_limits<SignedType>::max();
+    }
+    return static_cast<SignedType>(scaled);
 }
 
 template <typename SignedType>
@@ -355,11 +358,12 @@ inline void PpcStorePairPsqFloatFastInline(uint32_t addr, double value)
 
 inline uint8_t PpcQuantizePsqU8Scale0Inline(float value)
 {
-    if (!(value > 0.0f))
+    // Per IBM Gekko Manual §2.3.4, NaN saturates positively to 255 for U8.
+    if (value <= 0.0f)
     {
         return 0;
     }
-    if (value >= 255.0f)
+    if (!(value < 255.0f))
     {
         return 255;
     }
@@ -367,13 +371,14 @@ inline uint8_t PpcQuantizePsqU8Scale0Inline(float value)
 }
 
 // GQR U8 scale 0 is the hot pixel-output path (e.g. THP IDCT Y/U/V stores).
-// Quantize both lanes branchlessly in one vector; MAXPS with zero as the second
-// operand maps NaN lanes to zero, matching PpcQuantizePsqU8Scale0Inline.
+// Quantize both lanes branchlessly in one vector; MINPS with 255 as the second
+// operand maps NaN lanes to 255 before MAXPS clamps negative values to 0,
+// matching PpcQuantizePsqU8Scale0Inline and IBM Gekko §2.3.4.
 inline uint16_t PpcQuantizePairPsqU8Scale0PackedInline(double value)
 {
 #if defined(__x86_64__)
-    const __m128 nonNegative = _mm_max_ps(PpcPsToM128Inline(value), _mm_setzero_ps());
-    const __m128 clamped = _mm_min_ps(nonNegative, _mm_set1_ps(255.0f));
+    const __m128 capped = _mm_min_ps(PpcPsToM128Inline(value), _mm_set1_ps(255.0f));
+    const __m128 clamped = _mm_max_ps(capped, _mm_setzero_ps());
     const __m128i lanes32 = _mm_cvttps_epi32(clamped);
     const __m128i lanes16 = _mm_packs_epi32(lanes32, lanes32);
     const __m128i lanes8 = _mm_packus_epi16(lanes16, lanes16);
