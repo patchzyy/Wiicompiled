@@ -15,7 +15,7 @@
 
 extern "C" void mkw_co_switch(void** targetSp, void** sourceSp);
 extern "C" void* mkw_co_init(void* stackTop, void (*entry)(void*), void* argument);
-#elif defined(__linux__) || (defined(__APPLE__) && defined(__x86_64__))
+#elif defined(__linux__) || (defined(__APPLE__) && defined(__x86_64__)) || defined(__WIIU__)
 #include <libco.h>
 
 #include <cstdlib>
@@ -159,7 +159,7 @@ void Switch(Handle target)
     g_current = source;
 }
 
-#elif defined(__linux__) || (defined(__APPLE__) && defined(__x86_64__))
+#elif defined(__linux__) || (defined(__APPLE__) && defined(__x86_64__)) || defined(__WIIU__)
 
 namespace {
 struct Context {
