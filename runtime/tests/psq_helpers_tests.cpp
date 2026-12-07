@@ -83,6 +83,11 @@ template <uint32_t W, uint32_t I> static void Check() {
             else if (mode == 2) loaded = PPC_PsqLStateInline<W, I, false>(loadGqr, addr);
             else loaded = PPC_PsqLStateInline<W, I, true>(loadGqr, addr);
             Require(PpcBitCastToU64Inline(loaded) == expected, "load bits / lane order");
+            if (mode == 0) {
+                const double gqrLoaded = PPC_PsqLResolvedGqrInline<W, I>(
+                    TryGetCpuContext(), loadGqr, PsqTestMemory::Pointer(addr) - offset, offset, addr);
+                Require(PpcBitCastToU64Inline(gqrLoaded) == expected, "hoisted-GQR resolved load bits");
+            }
             Hash(expected);
             const size_t width = (type == 0 ? 4u : (type == 4 || type == 6) ? 1u : 2u) * (2u - W);
             Require(PsqTestMemory::accesses == ((mode == 0 || mode == 4) ? 0u : 1u), "load route");
@@ -101,6 +106,12 @@ template <uint32_t W, uint32_t I> static void Check() {
             Hash(PsqTestMemory::ReadHost<uint64_t>(PsqTestMemory::Pointer(addr)));
             Require(PsqTestMemory::accesses == ((mode == 0 || mode == 4) ? 0u : 1u), "store route");
             if (PsqTestMemory::accesses) Require(PsqTestMemory::address == addr && PsqTestMemory::width == width, "store slow address / width");
+            if (mode == 0) {
+                PsqTestMemory::bytes.fill(0xCD);
+                PPC_PsqStResolvedGqrInline<W, I>(
+                    TryGetCpuContext(), storeGqr, PsqTestMemory::Pointer(addr) - offset, offset, addr, value);
+                Require(PsqTestMemory::bytes == expectedBytes, "hoisted-GQR resolved store bytes");
+            }
         }
     }
 }

@@ -347,6 +347,14 @@ public sealed partial class CxxLinearCodeGenerator
                 }
                 return false;
 
+            case "MEMSET_ZERO_32":
+                if (!hasDest && call.Arguments.Count >= 1)
+                {
+                    sb.AppendLine($"{pad}MemoryInline::FlatZero32(static_cast<uint32_t>({GetArg(0)}));");
+                    return true;
+                }
+                return false;
+
             case "PPC_PSQST":
                 if (TryGetConstArg(2, out var storeW) &&
                     TryGetConstArg(3, out var storeI) &&
@@ -577,6 +585,7 @@ public sealed partial class CxxLinearCodeGenerator
     /// </summary>
     private static readonly HashSet<string> InlineExpandedHelperTargets = new(StringComparer.OrdinalIgnoreCase)
     {
+        "MEMSET_ZERO_32",
         "PPC_FCMP", "PPC_CRSETBIT", "PPC_CRLOGICAL", "PPC_MCRF", "PPC_CNTLZW", "PPC_GETCARRY",
         "PPC_UPDATECARRYSUB", "PPC_UPDATECARRYADD", "PPC_UPDATECARRYSHIFTRIGHT", "PPC_PSFROMSCALAR",
         "PPC_PSTOSCALAR", "PPC_PSMR", "PPC_PSCMPO0", "PPC_PSCMPU0", "PPC_PSCMPO1", "PPC_PSCMPU1",

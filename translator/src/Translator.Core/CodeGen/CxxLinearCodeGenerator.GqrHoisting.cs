@@ -38,13 +38,29 @@ public sealed partial class CxxLinearCodeGenerator
         var indices = new HashSet<uint>();
         if (!enabled) return indices;
 
-        foreach (var call in function.Blocks.SelectMany(static block => block.Instructions).OfType<IrCall>())
+        foreach (var instruction in function.Blocks.SelectMany(static block => block.Instructions))
         {
-            if (!TryGetGenericGqrPsqSite(call, out var index, out var addressArgument)) continue;
-            // The stack forms resolve the host pointer through the frame cache
-            // and have no GQR-value overload in the runtime.
-            if (stackFacts.TryResolve(addressArgument, out _)) continue;
-            indices.Add(index);
+            switch (instruction)
+            {
+                case IrCall call when TryGetGenericGqrPsqSite(call, out var index, out var addressArgument):
+                    // The stack forms resolve the host pointer through the frame cache
+                    // and have no GQR-value overload in the runtime.
+                    if (!stackFacts.TryResolve(addressArgument, out _))
+                    {
+                        indices.Add(index);
+                    }
+                    break;
+
+                case IrResolvedPsqLoad load when (!load.KnownGqr.HasValue || load.GuardKnownGqr) &&
+                                                 load.W is 0 or 1 && load.I is >= 0 and < 8:
+                    indices.Add((uint)load.I);
+                    break;
+
+                case IrResolvedPsqStore store when (!store.KnownGqr.HasValue || store.GuardKnownGqr) &&
+                                                   store.W is 0 or 1 && store.I is >= 0 and < 8:
+                    indices.Add((uint)store.I);
+                    break;
+            }
         }
 
         return indices;

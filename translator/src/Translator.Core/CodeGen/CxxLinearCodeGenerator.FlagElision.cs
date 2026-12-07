@@ -21,17 +21,28 @@ public sealed partial class CxxLinearCodeGenerator
         LessOrEqual
     }
 
+    internal enum FusedCrMaterializeEdge
+    {
+        None,
+        True,
+        False
+    }
+
     /// <summary>
-    /// A compare whose only consumer is the branch that terminates the same
-    /// block. The branch emits the C++ comparison directly and the CR field is
-    /// never materialized.
+    /// A compare whose only in-body consumer is the branch that terminates the same
+    /// block. The branch emits the C++ comparison directly; when the CR field is still
+    /// live only on one return-reaching edge (e.g. a loop exit), <see cref="SourceCompare"/>
+    /// is materialized solely on <see cref="MaterializeOn"/> to keep <c>ctx-&gt;cr</c>
+    /// bit-exact at function exit while leaving the hot edge free of CR packing.
     /// </summary>
     internal sealed record FusedCompare(
         IrValue Left,
         IrValue Right,
         bool IsUnsigned,
         bool IsFloat,
-        FusedComparison Comparison);
+        FusedComparison Comparison,
+        FusedCrMaterializeEdge MaterializeOn = FusedCrMaterializeEdge.None,
+        IrSetCrField? SourceCompare = null);
 
     /// <summary>
     /// Everything the body emitter needs to drop condition-flag work: the
@@ -123,13 +134,14 @@ public sealed partial class CxxLinearCodeGenerator
         {
             var context = new GuestFlagLivenessContext(guestAbiContracts, modOverridableCallTargets);
             var liveness = GuestFlagLivenessAnalyzer.Analyze(function, cfg, context, GuestFlagState.All);
+            var bodyLiveness = GuestFlagLivenessAnalyzer.Analyze(function, cfg, context, GuestFlagState.None);
             var fusedCompareSites = new HashSet<(string Block, int Index)>();
 
             {
                 foreach (var block in function.Blocks)
                 {
                     if (!TryPlanCompareBranchFusion(
-                            function, cfg, block, liveness.LiveOut[block.Label], types,
+                            function, cfg, block, liveness, bodyLiveness, types,
                             out var compare, out var compareBlock, out var compareIndex))
                     {
                         continue;
@@ -283,7 +295,8 @@ public sealed partial class CxxLinearCodeGenerator
         IrFunction function,
         IrCfg cfg,
         IrBasicBlock block,
-        GuestFlagState liveOut,
+        GuestFlagLivenessResult liveness,
+        GuestFlagLivenessResult bodyLiveness,
         RepresentationEnvironment types,
         out FusedCompare? compare,
         out string? compareBlock,
@@ -300,10 +313,32 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         // The summary-overflow copy is not reconstructible from the compare
-        // operands, so a branch on it can never be fused.
-        if (bit == CrBit.SummaryOverflow || liveOut.HasCrField(field))
+        // operands, so a branch on it can never be fused. If an instruction or
+        // callee inside this body still reads the CR field after the branch,
+        // keep the compare materialized at its original site.
+        var liveOut = liveness.LiveOut[block.Label];
+        if (bit == CrBit.SummaryOverflow || bodyLiveness.LiveOut[block.Label].HasCrField(field))
         {
             return false;
+        }
+
+        var materializeOn = FusedCrMaterializeEdge.None;
+        if (liveOut.HasCrField(field))
+        {
+            // Exit-only CR liveness: if the field is live solely because one
+            // outgoing edge reaches a return without overwriting it (e.g. a loop
+            // exit while the back-edge overwrites the field), fuse the branch
+            // and sink SetCRResident onto that single exit edge.
+            var liveOnTrue = !liveness.LiveIn.TryGetValue(branch.TrueLabel, out var trueIn) ||
+                             trueIn.HasCrField(field);
+            var liveOnFalse = !liveness.LiveIn.TryGetValue(branch.FalseLabel, out var falseIn) ||
+                              falseIn.HasCrField(field);
+            if (liveOnTrue == liveOnFalse)
+            {
+                return false;
+            }
+
+            materializeOn = liveOnTrue ? FusedCrMaterializeEdge.True : FusedCrMaterializeEdge.False;
         }
 
         // Instructions executed between the compare and the branch. The fused
@@ -326,11 +361,19 @@ public sealed partial class CxxLinearCodeGenerator
                         return false;
                     }
 
-                    var candidate = BuildFusedCompare(setCr, bit, testSet, types);
+                    if (materializeOn != FusedCrMaterializeEdge.None &&
+                        between.Any(WritesXerSummaryOverflow))
+                    {
+                        return false;
+                    }
+
+                    var candidate = BuildFusedCompare(setCr, bit, testSet, types, materializeOn);
                     // Paired-single representation is normalized on CFG edges by
                     // emitted code that no IR definition describes, so a float
-                    // compare is only re-evaluated inside its own block.
-                    if (candidate is null || (candidate.IsFloat && hop != 0))
+                    // compare is only re-evaluated inside its own block and never
+                    // sunk onto an outgoing edge.
+                    if (candidate is null ||
+                        (candidate.IsFloat && (hop != 0 || materializeOn != FusedCrMaterializeEdge.None)))
                     {
                         return false;
                     }
@@ -412,6 +455,10 @@ public sealed partial class CxxLinearCodeGenerator
             // field being fused; the matching field is resolved by the caller.
             case IrSetCrField other:
                 return (other.FieldIndex & 7) != field;
+            // Carry-only helpers only touch XER.CA (bit 29); they never read or
+            // write CR, XER.SO, or any compare operand register.
+            case IrCall call when GuestFlagLivenessAnalyzer.IsCarryProducingHelper(call.Target):
+                return true;
             case IrCall:
             case IrIndirectCall:
             case IrIndirectJump:
@@ -459,11 +506,31 @@ public sealed partial class CxxLinearCodeGenerator
             RegisterNameUtils.HardwareBase(name).Equals(baseName, StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool WritesXerSummaryOverflow(IrInstruction instruction)
+    {
+        if (instruction is IrCall call &&
+            GuestFlagLivenessAnalyzer.IsCarryProducingHelper(call.Target))
+        {
+            return false;
+        }
+
+        foreach (var definition in IrRegisterDataFlow.Definitions(instruction))
+        {
+            if (RegisterNameUtils.HardwareBase(definition).Equals("xer", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static FusedCompare? BuildFusedCompare(
         IrSetCrField setCr,
         CrBit bit,
         bool testSet,
-        RepresentationEnvironment types)
+        RepresentationEnvironment types,
+        FusedCrMaterializeEdge materializeOn = FusedCrMaterializeEdge.None)
     {
         var comparison = (bit, testSet) switch
         {
@@ -482,7 +549,9 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         var isFloat = IsFloatValue(setCr.Left, types) || IsFloatValue(setCr.Right, types);
-        return new FusedCompare(setCr.Left, setCr.Right, setCr.IsUnsigned, isFloat, comparison.Value);
+        return new FusedCompare(
+            setCr.Left, setCr.Right, setCr.IsUnsigned, isFloat, comparison.Value,
+            materializeOn, materializeOn != FusedCrMaterializeEdge.None ? setCr : null);
     }
 
     /// <summary>

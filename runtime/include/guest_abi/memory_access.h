@@ -649,6 +649,23 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteFloat64(uint32_t address, double value) {
     FlatStore<uint64_t>(address, bits);
 }
 
+MKW_MEMORY_NO_INLINE MKW_MEMORY_COLD inline void WriteZero32Slow(uint32_t alignedAddress) {
+    for (uint32_t offset = 0; offset < 32u; offset += 4u) {
+        Memory::Write32(alignedAddress + offset, 0u);
+    }
+}
+
+// Flat fast path for dcbz: masking to a 32-byte cache line guarantees the zeroed
+// block cannot wrap 32-bit guest address space or cross a 4 KiB Wii page boundary,
+// so a single MMIO policy check suffices; unmapped, deferred, and executable-guarded
+// pages trap through the flat fault handler identically to FlatWrite32.
+MKW_MEMORY_FORCE_INLINE void FlatZero32(uint32_t address) {
+    const uint32_t aligned = address & ~31u;
+    if (GuestFlat::RequiresCheckedAccess()) [[unlikely]] { WriteZero32Slow(aligned); return; }
+    if (FlatWriteNeedsPolicy(aligned)) [[unlikely]] { WriteZero32Slow(aligned); return; }
+    std::memset(MKW_FLAT_GUEST_BASE + aligned, 0, 32u);
+}
+
 // Check-free stores: emitted ONLY for addresses the translator proved at translate time are ordinary guest RAM (r1-relative stack slots, ~45%
 // of flat stores), skipping the MMIO mask/compare that's pure overhead there. Still safe if that proof were ever wrong: the flat view maps
 // 0xCC000000..0xCDFFFFFF PAGE_NOACCESS, so a stray MMIO store faults into the same handler and diagnostic as the checked path, just reported

@@ -272,6 +272,22 @@ TEST_F(GxWorkerTest, FifoFlushInlineAndRestartRetainTheirBoundaries) {
     EXPECT_FALSE(ran);
 }
 
+TEST_F(GxWorkerTest, PublishFlushesCoalescedFifoAndWakesWorkerWithoutBlocking) {
+    ASSERT_TRUE(WaitUntil([] { return GxWorker::g_consumerWaiting.load(std::memory_order_acquire); }));
+    GxWorker::FifoWrite(0x99u, 1u);
+    EXPECT_TRUE(GxWorker::detail::g_fifoPending);
+    GxWorker::Publish();
+    EXPECT_FALSE(GxWorker::detail::g_fifoPending);
+
+    std::atomic<bool> done{false};
+    GxWorker::Submit([&] {
+        EXPECT_EQ(g_fifoReplay, (std::vector<std::pair<uint32_t, uint32_t>>{{0x99u, 1u}}));
+        done.store(true, std::memory_order_release);
+    });
+    GxWorker::Publish();
+    ASSERT_TRUE(WaitUntil([&] { return done.load(std::memory_order_acquire); }));
+}
+
 TEST_F(GxWorkerTest, ThrowingCommandsStillCompleteTheirRecordAndReleaseTheirPayload) {
     auto lifetime = std::make_shared<int>(0);
     std::weak_ptr<int> weak = lifetime;

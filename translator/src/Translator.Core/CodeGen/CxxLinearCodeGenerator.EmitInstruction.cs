@@ -217,46 +217,49 @@ public sealed partial class CxxLinearCodeGenerator
                 break;
             case IrResolvedPsqLoad load:
                 {
-                    var helper = load.KnownGqr.HasValue
-                        ? "PPC_PsqLKnownResolvedInline"
-                        : "PPC_PsqLResolvedInline";
-                    var known = load.KnownGqr.HasValue ? $", 0x{load.KnownGqr.Value:X8}u" : string.Empty;
-                    var template = $"<{load.W}u, {load.I}u{known}>";
                     var address = ToExpression(load.OriginalAddress, types);
-                    var knownCall = $"{helper}{template}(ctx, {load.Range}, {load.RangeOffset}u, {address})";
-                    if (load.GuardKnownGqr && load.KnownGqr.HasValue)
+                    var genericCall = IsGqrHoisted(load.I)
+                        ? $"PPC_PsqLResolvedGqrInline<{load.W}u, {load.I}u>(ctx, {HoistedGqrName(load.I)}, {load.Range}, {load.RangeOffset}u, {address})"
+                        : $"PPC_PsqLResolvedInline<{load.W}u, {load.I}u>(ctx, {load.Range}, {load.RangeOffset}u, {address})";
+                    if (load.KnownGqr.HasValue)
                     {
-                        var fallback = $"PPC_PsqLResolvedInline<{load.W}u, {load.I}u>(ctx, {load.Range}, {load.RangeOffset}u, {address})";
-                        sb.AppendLine($"{pad}if ({GqrEntryGuardName(load.I, load.KnownGqr.Value)}) {{");
-                        sb.AppendLine($"{pad}    {PairedAssignment(load.Destination, knownCall, types)}");
-                        sb.AppendLine($"{pad}}} else {{");
-                        sb.AppendLine($"{pad}    {PairedAssignment(load.Destination, fallback, types)}");
-                        sb.AppendLine($"{pad}}}");
+                        var knownCall = $"PPC_PsqLKnownResolvedInline<{load.W}u, {load.I}u, 0x{load.KnownGqr.Value:X8}u>(ctx, {load.Range}, {load.RangeOffset}u, {address})";
+                        if (load.GuardKnownGqr)
+                        {
+                            sb.AppendLine($"{pad}if ({GqrEntryGuardName(load.I, load.KnownGqr.Value)}) {{");
+                            sb.AppendLine($"{pad}    {PairedAssignment(load.Destination, knownCall, types)}");
+                            sb.AppendLine($"{pad}}} else {{");
+                            sb.AppendLine($"{pad}    {PairedAssignment(load.Destination, genericCall, types)}");
+                            sb.AppendLine($"{pad}}}");
+                        }
+                        else sb.AppendLine($"{pad}{PairedAssignment(load.Destination, knownCall, types)}");
                     }
-                    else sb.AppendLine($"{pad}{PairedAssignment(load.Destination, knownCall, types)}");
+                    else sb.AppendLine($"{pad}{PairedAssignment(load.Destination, genericCall, types)}");
                     if (IsFloatRegister(load.Destination))
                         localPaired[GetRegisterBaseName(load.Destination)] = true;
                 }
                 break;
             case IrResolvedPsqStore store:
                 {
-                    var helper = store.KnownGqr.HasValue
-                        ? "PPC_PsqStKnownResolvedInline"
-                        : "PPC_PsqStResolvedInline";
-                    var known = store.KnownGqr.HasValue ? $", 0x{store.KnownGqr.Value:X8}u" : string.Empty;
-                    var template = $"<{store.W}u, {store.I}u{known}>";
                     var value = ToPairedFloatExpression(store.Source, types, localPaired);
                     var address = ToExpression(store.OriginalAddress, types);
-                    var knownCall = $"{helper}{template}(ctx, {store.Range}, {store.RangeOffset}u, {address}, {value})";
-                    if (store.GuardKnownGqr && store.KnownGqr.HasValue)
+                    var genericCall = IsGqrHoisted(store.I)
+                        ? $"PPC_PsqStResolvedGqrInline<{store.W}u, {store.I}u>(ctx, {HoistedGqrName(store.I)}, {store.Range}, {store.RangeOffset}u, {address}, {value})"
+                        : $"PPC_PsqStResolvedInline<{store.W}u, {store.I}u>(ctx, {store.Range}, {store.RangeOffset}u, {address}, {value})";
+                    if (store.KnownGqr.HasValue)
                     {
-                        sb.AppendLine($"{pad}if ({GqrEntryGuardName(store.I, store.KnownGqr.Value)}) {{");
-                        sb.AppendLine($"{pad}    {knownCall};");
-                        sb.AppendLine($"{pad}}} else {{");
-                        sb.AppendLine($"{pad}    PPC_PsqStResolvedInline<{store.W}u, {store.I}u>(ctx, {store.Range}, {store.RangeOffset}u, {address}, {value});");
-                        sb.AppendLine($"{pad}}}");
+                        var knownCall = $"PPC_PsqStKnownResolvedInline<{store.W}u, {store.I}u, 0x{store.KnownGqr.Value:X8}u>(ctx, {store.Range}, {store.RangeOffset}u, {address}, {value})";
+                        if (store.GuardKnownGqr)
+                        {
+                            sb.AppendLine($"{pad}if ({GqrEntryGuardName(store.I, store.KnownGqr.Value)}) {{");
+                            sb.AppendLine($"{pad}    {knownCall};");
+                            sb.AppendLine($"{pad}}} else {{");
+                            sb.AppendLine($"{pad}    {genericCall};");
+                            sb.AppendLine($"{pad}}}");
+                        }
+                        else sb.AppendLine($"{pad}{knownCall};");
                     }
-                    else sb.AppendLine($"{pad}{knownCall};");
+                    else sb.AppendLine($"{pad}{genericCall};");
                 }
                 break;
             case IrResolvedLoadPair pair:
@@ -594,34 +597,43 @@ public sealed partial class CxxLinearCodeGenerator
                 break;
             case IrSetCrField setCr:
                 {
-                    var leftExpr = ToExpression(setCr.Left, types);
-                    var rightExpr = ToExpression(setCr.Right, types);
-                    // The resident helpers take the CR by reference and XER by
-                    // value. Both are localized, so the summary-overflow copy
-                    // reads a host register instead of reloading CpuContext
-                    // after every potentially aliasing guest store.
-                    if (IsFloatValue(setCr.Left, types) || IsFloatValue(setCr.Right, types))
-                    {
-                        leftExpr = ToScalarFloatExpression(setCr.Left, types, localPaired);
-                        rightExpr = ToScalarFloatExpression(setCr.Right, types, localPaired);
-                        sb.AppendLine(_activeResidency is null
-                            ? $"{pad}SetCRFloat(ctx, {setCr.FieldIndex}, {leftExpr}, {rightExpr});"
-                            : $"{pad}SetCRFloatResident({_activeResidency.Cr(written: true)}, {setCr.FieldIndex}, {leftExpr}, {rightExpr});");
-                    }
-                    else
-                    {
-                        var leftCast = setCr.IsUnsigned
-                            ? $"static_cast<uint32_t>({leftExpr})"
-                            : $"static_cast<int32_t>({leftExpr})";
-                        var rightCast = setCr.IsUnsigned
-                            ? $"static_cast<uint32_t>({rightExpr})"
-                            : $"static_cast<int32_t>({rightExpr})";
-                        sb.AppendLine(_activeResidency is null
-                            ? $"{pad}SetCR(ctx, {setCr.FieldIndex}, {leftCast}, {rightCast});"
-                            : $"{pad}SetCRResident({_activeResidency.Cr(written: true)}, {_activeResidency.Xer(written: false)}, {setCr.FieldIndex}, {leftCast}, {rightCast});");
-                    }
+                    EmitSetCrField(sb, pad, setCr, types, localPaired);
                 }
                 break;
+        }
+    }
+
+    private static void EmitSetCrField(
+        StringBuilder sb,
+        string pad,
+        IrSetCrField setCr,
+        RepresentationEnvironment types,
+        Dictionary<string, bool> localPaired)
+    {
+        var leftExpr = ToExpression(setCr.Left, types);
+        var rightExpr = ToExpression(setCr.Right, types);
+        // Float compares read no XER bits; integer compares copy XER.SO into the
+        // field, and SetCRResident reads/writes the resident cr/xer locals directly
+        // instead of reloading CpuContext after potentially aliasing guest stores.
+        if (IsFloatValue(setCr.Left, types) || IsFloatValue(setCr.Right, types))
+        {
+            leftExpr = ToScalarFloatExpression(setCr.Left, types, localPaired);
+            rightExpr = ToScalarFloatExpression(setCr.Right, types, localPaired);
+            sb.AppendLine(_activeResidency is null
+                ? $"{pad}SetCRFloat(ctx, {setCr.FieldIndex}, {leftExpr}, {rightExpr});"
+                : $"{pad}SetCRFloatResident({_activeResidency.Cr(written: true)}, {setCr.FieldIndex}, {leftExpr}, {rightExpr});");
+        }
+        else
+        {
+            var leftCast = setCr.IsUnsigned
+                ? $"static_cast<uint32_t>({leftExpr})"
+                : $"static_cast<int32_t>({leftExpr})";
+            var rightCast = setCr.IsUnsigned
+                ? $"static_cast<uint32_t>({rightExpr})"
+                : $"static_cast<int32_t>({rightExpr})";
+            sb.AppendLine(_activeResidency is null
+                ? $"{pad}SetCR(ctx, {setCr.FieldIndex}, {leftCast}, {rightCast});"
+                : $"{pad}SetCRResident({_activeResidency.Cr(written: true)}, {_activeResidency.Xer(written: false)}, {setCr.FieldIndex}, {leftCast}, {rightCast});");
         }
     }
 

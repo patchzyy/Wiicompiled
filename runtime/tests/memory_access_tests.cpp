@@ -329,6 +329,34 @@ void TestSingleWideningUnderControl() {
     }
 }
 
+void TestFlatZero32() {
+    // 32-byte cache-line zeroing (dcbz): zeroes the aligned 32-byte block, masks
+    // unaligned inputs down to the enclosing 32-byte boundary, leaves neighbors
+    // untouched, and maintains cached/uncached alias coherence.
+    for (uint32_t base : {0x80000400u, 0x90000400u}) {
+        for (uint32_t offset = 0; offset < 96u; offset += 4u) {
+            Memory::Write32(base + offset, 0xA5A55A5Au);
+        }
+        // Pass an unaligned offset inside [base + 32, base + 64).
+        MemoryInline::FlatZero32(base + 32u + 19u);
+        for (uint32_t offset = 0; offset < 32u; offset += 4u) {
+            Require(Memory::Read32(base + offset) == 0xA5A55A5Au,
+                    "FlatZero32 clobbered bytes before the 32-byte line");
+        }
+        for (uint32_t offset = 32u; offset < 64u; offset += 4u) {
+            Require(Memory::Read32(base + offset) == 0u,
+                    "FlatZero32 did not zero the entire 32-byte line");
+        }
+        for (uint32_t offset = 64u; offset < 96u; offset += 4u) {
+            Require(Memory::Read32(base + offset) == 0xA5A55A5Au,
+                    "FlatZero32 clobbered bytes after the 32-byte line");
+        }
+        const uint32_t uncached = base | 0xC0000000u;
+        Require(Memory::Read32(uncached + 32u) == 0u && Memory::Read32(uncached + 60u) == 0u,
+                "FlatZero32 lost cached/uncached alias coherence");
+    }
+}
+
 void TestSingleLoads() {
     struct RestoreControl {
         uint32_t saved = MkwGetHostFpControl();
@@ -376,6 +404,7 @@ int main(int argc, char** argv) {
         if (selection == "all" || selection == "ranges") {
             TestRanges();
             TestWritableRanges();
+            TestFlatZero32();
             TestDeferredRanges();
             TestInvalidConfig();
         }
