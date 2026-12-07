@@ -46,7 +46,7 @@ inline uint64_t PpcLoadPairPsqFloatBitsPackedInline(uint64_t value)
     const __m128i result = _mm_or_si128(
         lanes, _mm_and_si128(nanMask, _mm_set1_epi32(0x00400000)));
     return static_cast<uint64_t>(_mm_cvtsi128_si64(result));
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(MKW_ISA_SCALAR)
     // Equivalent to applying PpcLoadPsqFloatBitsInline to each 32-bit lane: the
     // x86 body above only ever acts on these same two lanes (the upper 64 bits
     // _mm_cvtsi64_si128 zero-fills never survive the final truncating extract).
@@ -71,7 +71,7 @@ inline uint64_t PpcStorePairPsqFloatBitsPackedInline(uint64_t value)
         _mm_and_si128(subnormalMask, signedZero),
         _mm_andnot_si128(subnormalMask, quieted));
     return static_cast<uint64_t>(_mm_cvtsi128_si64(result));
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(MKW_ISA_SCALAR)
     // Equivalent to applying PpcStorePsqFloatBitsInline to each 32-bit lane;
     // same reasoning as the load-side port above.
     const uint32_t lo = PpcStorePsqFloatBitsInline(static_cast<uint32_t>(value));
@@ -133,6 +133,11 @@ inline double PpcLoadPairPsqFloatFromHostInline(const uint8_t* host)
     std::memcpy(&raw, host, sizeof(raw));
     const uint64_t swapped = __builtin_bswap64(raw);
     return PpcBitCastToDoubleInline(PpcLoadPairPsqFloatBitsPackedInline(swapped));
+#elif defined(MKW_ISA_SCALAR)
+    // Big-endian host: [ps0][ps1] in memory already reads as high = ps0, low = ps1.
+    uint64_t raw = 0;
+    std::memcpy(&raw, host, sizeof(raw));
+    return PpcBitCastToDoubleInline(PpcLoadPairPsqFloatBitsPackedInline(raw));
 #endif
 }
 
@@ -149,6 +154,9 @@ inline void PpcStorePairPsqFloatToHostInline(uint8_t* host, double value)
     const uint64_t quieted = PpcStorePairPsqFloatBitsPackedInline(PpcBitCastToU64Inline(value));
     const uint64_t swapped = __builtin_bswap64(quieted);
     std::memcpy(host, &swapped, sizeof(swapped));
+#elif defined(MKW_ISA_SCALAR)
+    const uint64_t quieted = PpcStorePairPsqFloatBitsPackedInline(PpcBitCastToU64Inline(value));
+    std::memcpy(host, &quieted, sizeof(quieted));
 #endif
 }
 
@@ -384,7 +392,7 @@ inline uint16_t PpcQuantizePairPsqU8Scale0PackedInline(double value)
     const __m128i lanes8 = _mm_packus_epi16(lanes16, lanes16);
     // Native lane 0 is ps1 and lane 1 is ps0, producing guest-order (ps0 << 8) | ps1.
     return static_cast<uint16_t>(_mm_cvtsi128_si32(lanes8));
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(MKW_ISA_SCALAR)
     PPC_FPR fpr{};
     fpr.d = value;
     const uint8_t q0 = PpcQuantizePsqU8Scale0Inline(fpr.paired.ps0);
@@ -461,7 +469,7 @@ inline uint16_t PpcQuantizePairPsqU8Scale61PackedInline(double value)
     // Native lane 0 is ps1 and lane 1 is ps0. Packing to the low uint16_t
     // therefore produces the guest-order numeric value (ps0 << 8) | ps1.
     return static_cast<uint16_t>(_mm_cvtsi128_si32(lanes8));
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(MKW_ISA_SCALAR)
     // Equivalent to two calls of the already-portable scalar quantizer above
     // (its own !(scaled > 0) rule maps NaN to 0, matching what MAXPS-with-zero
     // does on the x86 path per the comment there), packed the same way the

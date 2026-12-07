@@ -271,6 +271,22 @@ MKW_MEMORY_FORCE_INLINE uint8_t* ResolveRangeHost(uint32_t base, int32_t minOffs
 
 // Guest-address byte order. Distinct from isa/big_endian.h, which is the
 // host-pointer codec; do not "unify" them.
+// These convert between guest (big-endian) and host byte order, so on a big-endian
+// host such as the Wii U they are the identity.
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define MKW_HOST_IS_BIG_ENDIAN 1
+inline uint16_t ByteSwap16(uint16_t value) {
+    return value;
+}
+
+inline uint32_t ByteSwap32(uint32_t value) {
+    return value;
+}
+
+inline uint64_t ByteSwap64(uint64_t value) {
+    return value;
+}
+#else
 inline uint16_t ByteSwap16(uint16_t value) {
     return __builtin_bswap16(value);
 }
@@ -282,6 +298,7 @@ inline uint32_t ByteSwap32(uint32_t value) {
 inline uint64_t ByteSwap64(uint64_t value) {
     return __builtin_bswap64(value);
 }
+#endif
 
 template <typename T>
 inline T MaybeByteSwap(T value) {
