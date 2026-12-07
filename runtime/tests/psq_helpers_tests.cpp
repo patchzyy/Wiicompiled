@@ -83,6 +83,11 @@ template <uint32_t W, uint32_t I> static void Check() {
             else if (mode == 2) loaded = PPC_PsqLStateInline<W, I, false>(loadGqr, addr);
             else loaded = PPC_PsqLStateInline<W, I, true>(loadGqr, addr);
             Require(PpcBitCastToU64Inline(loaded) == expected, "load bits / lane order");
+            if (mode == 0) {
+                const double gqrLoaded = PPC_PsqLResolvedGqrInline<W, I>(
+                    TryGetCpuContext(), loadGqr, PsqTestMemory::Pointer(addr) - offset, offset, addr);
+                Require(PpcBitCastToU64Inline(gqrLoaded) == expected, "hoisted-GQR resolved load bits");
+            }
             Hash(expected);
             const size_t width = (type == 0 ? 4u : (type == 4 || type == 6) ? 1u : 2u) * (2u - W);
             Require(PsqTestMemory::accesses == ((mode == 0 || mode == 4) ? 0u : 1u), "load route");
@@ -101,7 +106,51 @@ template <uint32_t W, uint32_t I> static void Check() {
             Hash(PsqTestMemory::ReadHost<uint64_t>(PsqTestMemory::Pointer(addr)));
             Require(PsqTestMemory::accesses == ((mode == 0 || mode == 4) ? 0u : 1u), "store route");
             if (PsqTestMemory::accesses) Require(PsqTestMemory::address == addr && PsqTestMemory::width == width, "store slow address / width");
+            if (mode == 0) {
+                PsqTestMemory::bytes.fill(0xCD);
+                PPC_PsqStResolvedGqrInline<W, I>(
+                    TryGetCpuContext(), storeGqr, PsqTestMemory::Pointer(addr) - offset, offset, addr, value);
+                Require(PsqTestMemory::bytes == expectedBytes, "hoisted-GQR resolved store bytes");
+            }
         }
+    }
+}
+
+static void CheckU8Scale0LiteralBytes() {
+    struct Case {
+        uint32_t ps0Bits;
+        uint32_t ps1Bits;
+        uint8_t expect0;
+        uint8_t expect1;
+    };
+    constexpr Case cases[] = {
+        {0x7FC01234u, 0xFFC01234u, 255u, 255u}, // +qNaN, -qNaN -> positive saturation (Gekko §2.3.4)
+        {0x7F800001u, 0xFF800000u, 255u, 0u},   // +sNaN, -Inf
+        {0x7F800000u, 0x80000000u, 255u, 0u},   // +Inf, -0.0f
+        {0xBF800000u, 0x3F000000u, 0u, 0u},     // -1.0f, 0.5f
+        {0x437EE666u, 0x437F0000u, 254u, 255u}, // 254.9f, 255.0f
+        {0x43960000u, 0x42280000u, 255u, 42u},  // 300.0f, 42.0f
+    };
+    constexpr uint32_t addr = 32u;
+    constexpr uint32_t offset = 17u;
+    constexpr uint32_t u8Scale0StoreGqr = 4u;
+    for (const auto& c : cases) {
+        const double value = PpcBitCastToDoubleInline((uint64_t(c.ps0Bits) << 32) | c.ps1Bits);
+        const uint16_t packed = PpcQuantizePairPsqU8Scale0PackedInline(value);
+        Require((packed >> 8) == c.expect0 && (packed & 0xFFu) == c.expect1,
+                "U8 scale-0 SIMD packed byte mismatch");
+
+        PsqTestMemory::bytes.fill(0xCD);
+        PPC_PsqStResolvedGqrInline<0, 0>(TryGetCpuContext(), u8Scale0StoreGqr,
+                                         PsqTestMemory::Pointer(addr) - offset, offset, addr, value);
+        Require(PsqTestMemory::bytes[addr] == c.expect0 && PsqTestMemory::bytes[addr + 1] == c.expect1,
+                "U8 scale-0 resolved paired store byte mismatch");
+
+        PsqTestMemory::bytes.fill(0xCD);
+        PPC_PsqStResolvedGqrInline<1, 0>(TryGetCpuContext(), u8Scale0StoreGqr,
+                                         PsqTestMemory::Pointer(addr) - offset, offset, addr, value);
+        Require(PsqTestMemory::bytes[addr] == c.expect0 && PsqTestMemory::bytes[addr + 1] == 0xCDu,
+                "U8 scale-0 resolved single store byte mismatch");
     }
 }
 
@@ -129,6 +178,7 @@ int main(int argc, char** argv) {
 #if defined(__x86_64__)
             MkwSetHostFpControl((MkwGetHostFpControl() & ~(3u << 13)) | (rounding << 13));
 #endif
+            CheckU8Scale0LiteralBytes();
             Check<0, 0>(); Check<1, 0>(); Check<0, 7>(); Check<1, 7>();
         }
         MkwRestoreHostMxcsr(saved);

@@ -129,11 +129,51 @@ public static class GuestFlagLivenessAnalyzer
     public static GuestFlagState Transfer(
         IrInstruction instruction,
         GuestFlagState live,
-        GuestFlagLivenessContext context) =>
-        live.Except(Kills(instruction)).Union(Reads(instruction, context));
+        GuestFlagLivenessContext context)
+    {
+        // An SSA phi merging versions of the same hardware flag register (e.g. xer or cr0)
+        // coalesces back to a single architectural local with no emitted instruction; it
+        // passes incoming liveness through unchanged without resurrecting a dead flag.
+        if (instruction is IrPhi phi && IsSameFlagRegisterPhi(phi))
+        {
+            return live;
+        }
+
+        return live.Except(Kills(instruction)).Union(Reads(instruction, context));
+    }
+
+    private static bool IsSameFlagRegisterPhi(IrPhi phi)
+    {
+        var destFlags = RegisterFlags(phi.Destination);
+        if (destFlags == GuestFlagState.None)
+        {
+            foreach (var source in phi.Sources.Values)
+            {
+                if (RegisterFlags(source) != GuestFlagState.None)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        foreach (var source in phi.Sources.Values)
+        {
+            if (RegisterFlags(source) != destFlags)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     public static GuestFlagState Kills(IrInstruction instruction)
     {
+        if (instruction is IrPhi)
+        {
+            return GuestFlagState.None;
+        }
+
         if (instruction is IrSetCrField setCr)
         {
             return GuestFlagState.CrField(setCr.FieldIndex & 7);
@@ -167,6 +207,7 @@ public static class GuestFlagLivenessAnalyzer
 
             case IrIndirectCall:
             case IrIndirectJump:
+            case IrJumpTable:
             case IrUndefined:
                 return GuestFlagState.All;
 

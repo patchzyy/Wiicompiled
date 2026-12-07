@@ -750,12 +750,11 @@ inline PpcPairVec PpcFmsubPairInline(PpcPairVec multiplicand, PpcPairVec multipl
 #if defined(__x86_64__)
 #if defined(__FMA__)
     // Asm, not _mm_fmsub_ps: Clang can fold that into vfmadd and flip a NaN subtractor's sign.
-    // Volatile + memory clobber keeps it ordered against MXCSR (NI mode) and fenv calls.
+    // Volatile keeps it ordered against MXCSR (NI mode) and fenv calls without clobbering memory.
     PpcPairVec result = multiplicand;
     __asm__ __volatile__("vfmsub213ps {%2, %1, %0|%0, %1, %2}"
                          : "+x"(result)
-                         : "x"(multiplier), "x"(subtractor)
-                         : "memory");
+                         : "x"(multiplier), "x"(subtractor));
     return result;
 #else
     const double a = PpcM128ToPsInline(multiplicand);

@@ -649,6 +649,34 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteFloat64(uint32_t address, double value) {
     FlatStore<uint64_t>(address, bits);
 }
 
+MKW_MEMORY_NO_INLINE MKW_MEMORY_COLD inline void WriteZero32Slow(uint32_t alignedAddress) {
+    // These writes go through the host alias, which bypasses the guest view's
+    // deferred-read trap; materialize first so a later fault cannot overwrite
+    // the zeroed line with the pending copy.
+    if (g_deferredReadCoveredPages[alignedAddress >> kPageShift] != 0)
+        ResolveDeferredReads(alignedAddress, 32u);
+    for (uint32_t offset = 0; offset < 32u; offset += 4u) {
+        Memory::Write32(alignedAddress + offset, 0u);
+    }
+}
+
+// Fast path for dcbz: masking to a 32-byte cache line guarantees the zeroed
+// block cannot wrap 32-bit guest address space or cross a 4 KiB / 1 MiB page
+// boundary. Requiring a mapped, non-executable-guarded coarse page preserves
+// Memory::AccessViolation on unmapped addresses (matching memset_zero_32) while
+// zeroing ordinary mapped guest RAM inline.
+MKW_MEMORY_FORCE_INLINE void FlatZero32(uint32_t address) {
+    const uint32_t aligned = address & ~31u;
+    if (!GuestFlat::RequiresCheckedAccess()) [[likely]] {
+        const uintptr_t encodedBias = g_fullWritablePageBias[aligned >> kPageShift];
+        if (encodedBias != 0 && g_deferredReadCoveredPages[aligned >> kPageShift] == 0) [[likely]] {
+            std::memset(reinterpret_cast<uint8_t*>((encodedBias - 1u) + aligned), 0, 32u);
+            return;
+        }
+    }
+    WriteZero32Slow(aligned);
+}
+
 // Check-free stores: emitted ONLY for addresses the translator proved at translate time are ordinary guest RAM (r1-relative stack slots, ~45%
 // of flat stores), skipping the MMIO mask/compare that's pure overhead there. Still safe if that proof were ever wrong: the flat view maps
 // 0xCC000000..0xCDFFFFFF PAGE_NOACCESS, so a stray MMIO store faults into the same handler and diagnostic as the checked path, just reported

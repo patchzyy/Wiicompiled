@@ -657,6 +657,164 @@ public class FlagElisionCodeGenTests
         Assert.Contains("extern \"C\" void func_helper_target(CpuContext* ctx);", code, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void DeadCarryUpdateBeforeAMergePhiAndOverwriteIsRemoved()
+    {
+        // Both branches write XER.CA and merge into a block that immediately overwrites
+        // XER.CA before returning. The SSA phi at the merge must not resurrect XER.CA.
+        var function = new IrFunction("dead_carry_across_phi", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrBranch("beq", "left", "right", "cr0")
+            }),
+            new IrBasicBlock("left", new IrInstruction[]
+            {
+                new IrCall("xer", "PPC_UpdateCarryAdd", new[]
+                {
+                    IrValue.Register("r4"), IrValue.Register("r5"), IrValue.Imm(0)
+                }),
+                new IrJump("merge")
+            }),
+            new IrBasicBlock("right", new IrInstruction[]
+            {
+                new IrCall("xer", "PPC_UpdateCarryAdd", new[]
+                {
+                    IrValue.Register("r6"), IrValue.Register("r7"), IrValue.Imm(0)
+                }),
+                new IrJump("merge")
+            }),
+            new IrBasicBlock("merge", new IrInstruction[]
+            {
+                new IrCall("xer", "PPC_UpdateCarrySub", new[]
+                {
+                    IrValue.Register("r8"), IrValue.Register("r9")
+                }),
+                new IrSetCrField(0, IrValue.Register("r8"), IrValue.Imm(0), false),
+                new IrReturn(null)
+            })
+        });
+
+        var code = Emit(function);
+
+        Assert.Equal(0, CountOccurrences(code, "const uint64_t ppcCarryWide"));
+        Assert.Contains(
+            "xer = (xer & 0xDFFFFFFFu) | ((static_cast<uint32_t>(r8) >= static_cast<uint32_t>(r9) ? 1u : 0u) << 29);",
+            code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LoopBackEdgeCompareFusesAndSinksCrMaterializationToExitEdge()
+    {
+        // Loop back-edge overwrites CR1 on the next iteration, while the fallthrough
+        // returns without overwriting CR1. The branch should fuse directly and sink
+        // SetCRResident onto the exit edge only.
+        var function = new IrFunction("loop_exit_sink", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrAssign("r5", IrValue.Imm(1)),
+                new IrJump("loop")
+            }),
+            new IrBasicBlock("loop", new IrInstruction[]
+            {
+                new IrBinary("r5", IrValue.Register("r5"), IrValue.Imm(1), "add"),
+                new IrSetCrField(1, IrValue.Register("r5"), IrValue.Imm(64), false),
+                new IrBranch("blt", "loop", "done", "cr1")
+            }),
+            new IrBasicBlock("done", new IrInstruction[]
+            {
+                new IrReturn(null)
+            })
+        });
+
+        var code = Emit(function);
+
+        Assert.Contains("if ((static_cast<int32_t>(r5) < static_cast<int32_t>(64))) {", code, StringComparison.Ordinal);
+        Assert.Contains("} else {\r\n        SetCRResident(cr, xer, 1, static_cast<int32_t>(r5), static_cast<int32_t>(64));", code.Replace("\r\n", "\n").Replace("\n", "\r\n"), StringComparison.Ordinal);
+        Assert.Equal(1, CountOccurrences(code, "SetCRResident("));
+    }
+
+    [Fact]
+    public void CompareFusesAcrossCarryOnlyShiftRightHelper()
+    {
+        var function = new IrFunction("fuse_across_srawi", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(0, IrValue.Register("r28"), IrValue.Imm(0), false),
+                new IrCall("xer", "PPC_UpdateCarryShiftRight", new[]
+                {
+                    IrValue.Register("r31"), IrValue.Imm(4)
+                }),
+                new IrBinary("r31", IrValue.Register("r31"), IrValue.Imm(4), "sar"),
+                new IrBranch("beq", "taken", "fallthrough", "cr0")
+            }),
+            Cr0KillingExit("taken", "r4"),
+            Cr0KillingExit("fallthrough", "r5")
+        });
+
+        var code = Emit(function);
+
+        Assert.Contains("if ((static_cast<int32_t>(r28) == static_cast<int32_t>(0)))", code, StringComparison.Ordinal);
+        Assert.Equal(2, CountOccurrences(code, "SetCRResident("));
+    }
+
+    [Fact]
+    public void CompareDoesNotSinkAwayFromJumpTableDefaultDispatch()
+    {
+        // Every listed jump-table case overwrites cr0, but the emitted default:
+        // arm leaves via InvokeIndirectJump, which observes all live guest flags.
+        var function = new IrFunction("jump_table_default_preserves_cr", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrBranch("beq", "table", "exit", "cr0")
+            }),
+            new IrBasicBlock("table", new IrInstruction[]
+            {
+                new IrJumpTable("r4", new[]
+                {
+                    new IrJumpTableCase(0x80001000u, "case0"),
+                    new IrJumpTableCase(0x80001010u, "case1")
+                })
+            }),
+            Cr0KillingExit("case0", "r5"),
+            Cr0KillingExit("case1", "r6"),
+            new IrBasicBlock("exit", new IrInstruction[]
+            {
+                new IrReturn(null)
+            })
+        });
+
+        var code = Emit(function);
+
+        // Must materialize cr0 before the branch (not sunk solely onto the exit edge).
+        var setCrIndex = code.IndexOf("SetCRResident(cr, xer, 0, static_cast<int32_t>(r3), static_cast<int32_t>(0));", StringComparison.Ordinal);
+        var ifIndex = code.IndexOf("if (", StringComparison.Ordinal);
+        Assert.True(setCrIndex >= 0 && ifIndex > setCrIndex, code);
+    }
+
+    [Fact]
+    public void DcbzLowersInlineToFlatZero32()
+    {
+        var function = new IrFunction("dcbz_inline", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrCall(string.Empty, "memset_zero_32", new[] { IrValue.Register("r4") }),
+                new IrReturn(null)
+            })
+        });
+
+        var code = Emit(function);
+
+        Assert.Contains("MemoryInline::FlatZero32(static_cast<uint32_t>(r4));", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("memset_zero_32(", code, StringComparison.Ordinal);
+    }
+
     private static int CountOccurrences(string text, string value)
     {
         var count = 0;
