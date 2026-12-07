@@ -9,8 +9,15 @@
 #include <whb/log_udp.h>
 #include <whb/proc.h>
 
+#include "guest_abi/cpu_context.h"
+#include "platform/thread_local.h"
+
+#include <atomic>
 #include <cstdint>
 #include <exception>
+#include <string>
+#include <thread>
+#include <vector>
 
 #define LOG(...) WHBLogPrintf("[wiicompiled-wiiu] mem-test: " __VA_ARGS__)
 
@@ -22,6 +29,58 @@ int g_failures = 0;
 void Check(bool ok, const char* what) {
     if (!ok) ++g_failures;
     LOG("%s %s", ok ? "ok  " : "FAIL", what);
+}
+
+// Emulated thread_local (platform/thread_local.h), in both of its forms.
+MKW_TLS_GLOBAL(uint32_t, t_testCounter, 7u)
+#define t_testCounter MKW_TLS_REF(t_testCounter)
+
+std::string& ThreadName() {
+    MKW_TLS_LOCAL(std::string, name, "unset");
+    return name;
+}
+
+// Each thread writes its own values and checks that it never sees another thread's.
+bool TlsWorker(uint32_t id) {
+    bool ok = t_testCounter == 7u && ThreadName() == "unset" && g_currentCpuContext == nullptr;
+    CpuContext context{};
+    g_currentCpuContext = &context;
+    ThreadName() = "worker " + std::to_string(id);
+    for (uint32_t i = 0; i < 100000; ++i) {
+        t_testCounter = t_testCounter + id;
+        if ((i & 1023) == 0) OSYieldThread();
+    }
+    ok = ok && t_testCounter == 7u + 100000u * id;
+    ok = ok && ThreadName() == "worker " + std::to_string(id);
+    ok = ok && g_currentCpuContext == &context;
+    g_currentCpuContext = nullptr;
+    return ok;
+}
+
+void RunTlsTests() {
+    Check(t_testCounter == 7u, "TLS global initial value");
+    t_testCounter = 1234u;
+    ThreadName() = "main";
+
+    constexpr uint32_t kThreads = 6; // two per core with the default affinity spread below
+    std::vector<std::thread> threads;
+    std::atomic<uint32_t> passed{0};
+    for (uint32_t id = 1; id <= kThreads; ++id) {
+        threads.emplace_back([id, &passed] {
+            OSSetThreadAffinity(OSGetCurrentThread(), 1u << (id % 3));
+            if (TlsWorker(id)) passed.fetch_add(1);
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    Check(passed.load() == kThreads, "TLS isolated across 6 threads on 3 cores");
+    Check(t_testCounter == 1234u && ThreadName() == "main", "TLS main thread values untouched");
+
+    // Cost of one emulated access, the price every hot thread-local now pays.
+    OSTime t0 = OSGetSystemTime();
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < 1000000; ++i) sum += t_testCounter;
+    OSTime t1 = OSGetSystemTime();
+    LOG("1M emulated TLS reads in %d us (sum %08x)", (int)OSTicksToMicroseconds(t1 - t0), sum);
 }
 
 void RunTests() {
@@ -98,6 +157,7 @@ int main(int, char**) {
     WHBLogUdpInit();
     try {
         RunTests();
+        RunTlsTests();
     } catch (const std::exception& e) {
         ++g_failures;
         LOG("FAIL exception: %s", e.what());
