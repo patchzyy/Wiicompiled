@@ -41,6 +41,9 @@ struct Header {
     void (*run)(void* payload);
     uint32_t size;
     uint32_t reserved;
+#if UINTPTR_MAX == UINT32_MAX
+    uint32_t padding; // 32-bit hosts: keeps the header, and so each payload, kAlign-sized
+#endif
 };
 constexpr size_t kHeaderSize = 16;
 static_assert(sizeof(Header) == kHeaderSize);
