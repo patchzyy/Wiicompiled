@@ -1,4 +1,5 @@
 #include <algorithm>
+#include "platform/thread_local.h"
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -99,7 +100,12 @@ namespace {
 std::string FormatHostStackTrace(unsigned framesToSkip = 0);
 
 // Set only on the thread running guest code, while it runs. Guest fibers switch on this thread.
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(bool, t_runningGuest, false)
+#define t_runningGuest MKW_TLS_REF(t_runningGuest)
+#else
 constinit thread_local bool t_runningGuest = false;
+#endif
 
 struct GuestThreadScope {
     GuestThreadScope() { t_runningGuest = true; }
@@ -1146,6 +1152,8 @@ void InstallSehLogger() {
 // exception is either a recoverable probe (g_suppressSehReporting with a jump target armed) or
 // fatal. The callback runs in exception context, so it only records the fault and redirects the
 // faulting thread to CafeFaultContinuation, which does the reporting on that thread's own stack.
+// The fault details travel to it as ordinary arguments (r3-r6 of the redirected context): the
+// callback must not touch thread-local state, which is emulated on Cafe OS and may allocate.
 namespace {
 struct CafeFaultRecord {
     uint32_t type = 0;
@@ -1153,10 +1161,9 @@ struct CafeFaultRecord {
     uint32_t dar = 0;
     uint32_t dsisr = 0;
 };
-thread_local CafeFaultRecord g_cafeFault;
 
-[[noreturn]] void CafeFaultContinuation() {
-    const CafeFaultRecord fault = g_cafeFault;
+[[noreturn]] void CafeFaultContinuation(uint32_t type, uint32_t pc, uint32_t dar, uint32_t dsisr) {
+    const CafeFaultRecord fault{type, pc, dar, dsisr};
     // DSISR bit 6 (0x02000000) is set for a store.
     const bool isWrite = fault.type == OS_EXCEPTION_TYPE_DSI && (fault.dsisr & 0x02000000u) != 0;
     if (g_suppressSehReporting && g_sehJumpTarget) {
@@ -1202,7 +1209,10 @@ thread_local CafeFaultRecord g_cafeFault;
 
 template <OSExceptionType Type>
 BOOL CafeExceptionCallback(OSContext* context) {
-    g_cafeFault = {static_cast<uint32_t>(Type), context->srr0, context->dar, context->dsisr};
+    context->gpr[3] = static_cast<uint32_t>(Type);
+    context->gpr[4] = context->srr0;
+    context->gpr[5] = context->dar;
+    context->gpr[6] = context->dsisr;
     context->srr0 = reinterpret_cast<uint32_t>(&CafeFaultContinuation);
     return TRUE;
 }

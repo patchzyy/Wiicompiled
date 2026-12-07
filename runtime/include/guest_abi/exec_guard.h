@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include "platform/thread_local.h"
 #include <cstdint>
 
 namespace RecompMod {
@@ -9,7 +10,12 @@ namespace RecompMod {
 // Defined here as `inline thread_local` with a constant initializer, not `extern thread_local`
 // in the .cpp: every indirect dispatch scopes this, so an out-of-line ctor/dtor would cost two
 // un-inlinable calls plus a register spill each for three instructions of work.
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(uint32_t, g_currentTranslatedExecutionAddress, 0)
+#define g_currentTranslatedExecutionAddress MKW_TLS_REF(g_currentTranslatedExecutionAddress)
+#else
 inline thread_local uint32_t g_currentTranslatedExecutionAddress = 0;
+#endif
 
 class ScopedTranslatedExecutionAddress {
 public:

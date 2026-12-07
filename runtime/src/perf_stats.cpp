@@ -1,4 +1,5 @@
 #include "perf_stats.h"
+#include "platform/thread_local.h"
 
 #include "runtime_log.h"
 
@@ -31,7 +32,12 @@ constexpr std::array<const char*, kSiteCount> kSiteNames{
     "BeginFrameSync", "FrameSlot", "VI", "AudioJoin", "GxRingBackpressure", "Events",
 };
 
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(Clock::duration, t_wait)
+#define t_wait MKW_TLS_REF(t_wait)
+#else
 thread_local Clock::duration t_wait{};
+#endif
 
 struct SiteTotals {
     std::atomic<uint64_t> count{0};

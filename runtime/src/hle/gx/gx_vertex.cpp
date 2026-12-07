@@ -1,5 +1,6 @@
 // gx_vertex.cpp - Vertex Descriptor and Attribute Functions
 #include "gx_internal.h"
+#include "platform/thread_local.h"
 #include "gx_stream_common.h"
 #include "gx_vtx_shadow.h"
 #include "fiber_manager.h"
@@ -295,8 +296,18 @@ PPC_NATIVE_OVERRIDE_VOID(8016f348, GX__SetPointSize_8016f348, (uint32_t pointSiz
 // ============================================================================
 
 namespace {
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(bool, g_inGxBeginOrFifo, false)
+#define g_inGxBeginOrFifo MKW_TLS_REF(g_inGxBeginOrFifo)
+#else
 thread_local bool g_inGxBeginOrFifo = false;
+#endif
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(std::chrono::steady_clock::time_point, g_nextDeferredTimingPoll)
+#define g_nextDeferredTimingPoll MKW_TLS_REF(g_nextDeferredTimingPoll)
+#else
 thread_local std::chrono::steady_clock::time_point g_nextDeferredTimingPoll{};
+#endif
 
 void ServiceDeferredTimingDuringGxWork() {
     if (g_inGxBeginOrFifo) {

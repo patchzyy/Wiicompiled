@@ -18,6 +18,7 @@
 #pragma once
 
 #include "isa/big_endian.h"
+#include "platform/thread_local.h"
 #include "nand_path.h"
 
 #include <cryptopp/eccrypto.h>
@@ -150,7 +151,11 @@ inline EcSignature SignMessage(const uint8_t* key, const uint8_t* data, size_t s
         throw std::runtime_error("Crypto++ returned an unexpected sect233r1 signature size");
     }
 
+#if MKW_EMULATED_TLS
+    MKW_TLS_LOCAL(CryptoPP::AutoSeededRandomPool, random);
+#else
     thread_local CryptoPP::AutoSeededRandomPool random;
+#endif
     EcSignature signature{};
     const size_t written = signer.SignMessage(random, data, size, signature.data());
     if (written != signature.size()) {

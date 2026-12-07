@@ -1,6 +1,7 @@
 #pragma once
 
 #include "guest_abi/cpu_context.h"
+#include "platform/thread_local.h"
 #include "guest_abi/exec_guard.h"
 #include "guest_abi/guest_region.h"
 #include "isa/ppc_isa_config.h"
@@ -317,8 +318,15 @@ struct IndirectResolvedDispatchMemoEntry {
     uint32_t address;
     const TranslatedFunctionInfo* info;
 };
+#if MKW_EMULATED_TLS
+using IndirectResolvedDispatchMemo =
+    std::array<IndirectResolvedDispatchMemoEntry, kIndirectDispatchCacheEntries>;
+MKW_TLS_GLOBAL(IndirectResolvedDispatchMemo, g_indirectResolvedDispatchMemo)
+#define g_indirectResolvedDispatchMemo MKW_TLS_REF(g_indirectResolvedDispatchMemo)
+#else
 inline thread_local IndirectResolvedDispatchMemoEntry
     g_indirectResolvedDispatchMemo[kIndirectDispatchCacheEntries]{};
+#endif
 
 // Every raw dispatch record in one open-addressed table, built by Finalize and shared by all
 // threads. Kept at most half full, so a lookup almost always reads a single slot, and unlike a

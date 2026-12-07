@@ -384,6 +384,7 @@ endif()
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS "src/*.cpp")
 if(NOT MKW_PLATFORM_WIIU)
     list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/guest_flat_memory_wiiu.cpp")
+    list(FILTER SOURCES EXCLUDE REGEX "/src/platform/wiiu/")
 endif()
 if(MKW_PLATFORM_WIIU)
     list(REMOVE_ITEM SOURCES

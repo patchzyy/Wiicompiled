@@ -1,4 +1,5 @@
 #include "gx_internal.h"
+#include "platform/thread_local.h"
 #include "gx_stream_common.h"
 #include "gx_cp_decode.h"
 #include "gx_vtx_shadow.h"
@@ -519,7 +520,11 @@ static uint64_t HashScanLayoutState() {
 }
 
 static DlScanCacheState& DlScanCache() {
+#if MKW_EMULATED_TLS
+    MKW_TLS_LOCAL(DlScanCacheState, s_cache, kDlScanCacheMaxEntries, kDlScanCacheMaxStoredBytes);
+#else
     static thread_local DlScanCacheState s_cache{kDlScanCacheMaxEntries, kDlScanCacheMaxStoredBytes};
+#endif
     return s_cache;
 }
 
@@ -804,11 +809,20 @@ struct DlIndexScanVisitor {
     static constexpr bool kHandlesDraw = true;
 
     static std::array<ScanLayoutCacheEntry, 8>& LayoutCache() {
+#if MKW_EMULATED_TLS
+        using Cache = std::array<ScanLayoutCacheEntry, 8>;
+        MKW_TLS_LOCAL(Cache, cache);
+#else
         static thread_local std::array<ScanLayoutCacheEntry, 8> cache;
+#endif
         return cache;
     }
     static uint32_t NextLayoutGeneration() {
+#if MKW_EMULATED_TLS
+        MKW_TLS_LOCAL(uint32_t, counter, 0);
+#else
         static thread_local uint32_t counter = 0;
+#endif
         return ++counter;
     }
 
@@ -961,7 +975,11 @@ static bool FlattenDisplayListForAurora(const uint8_t* data, uint32_t nbytes,
 }
 
 static std::vector<uint8_t>& FlattenDisplayListScratch() {
+#if MKW_EMULATED_TLS
+    MKW_TLS_LOCAL(std::vector<uint8_t>, s_scratch);
+#else
     static thread_local std::vector<uint8_t> s_scratch;
+#endif
     return s_scratch;
 }
 

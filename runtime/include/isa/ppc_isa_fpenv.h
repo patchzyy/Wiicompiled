@@ -3,6 +3,7 @@
 // the thread-local mirror of that state the hot paths read instead of MXCSR/FPCR.
 
 #include "ppc_isa_config.h"
+#include "platform/thread_local.h"
 
 #include <cstdint>
 
@@ -30,13 +31,23 @@ inline constexpr uint32_t kMkwFpControlFlushToZeroBits = 0x4u; // FPSCR[NI]
 #error "ppc_isa_fpenv.h has no host FP control register mapping for this architecture"
 #endif
 
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(bool, g_mkwHostNiActive, false)
+#define g_mkwHostNiActive MKW_TLS_REF(g_mkwHostNiActive)
+#else
 inline thread_local bool g_mkwHostNiActive = false;
+#endif
 
 // Same state in the form PpcForceSingleValueInline consumes: the pre-round subnormal threshold
 // while NI is active, 0.0 (identity, `|value| < 0.0` is always false) otherwise, so that path
 // needs no branch. Every writer of g_mkwHostNiActive must write this beside it in agreement.
 inline constexpr double kMkwNiFlushThreshold = 0x1p-126;  // 0x3810000000000000
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(double, g_mkwNiFlushThreshold, 0.0)
+#define g_mkwNiFlushThreshold MKW_TLS_REF(g_mkwNiFlushThreshold)
+#else
 inline thread_local double g_mkwNiFlushThreshold = 0.0;
+#endif
 
 // Host FP control register access (MXCSR on x86_64, FPCR on AArch64), abstracted so
 // MkwApplyHostNiMode/MkwRestoreHostMxcsr and CpuContextScope (guest_abi/cpu_context.h) don't each need

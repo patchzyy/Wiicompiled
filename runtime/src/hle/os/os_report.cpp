@@ -1,6 +1,7 @@
 // OSReport formatting/logging.
 
 #include <cstdint>
+#include "platform/thread_local.h"
 #include <iostream>
 #include <set>
 #include <string>
@@ -16,7 +17,12 @@
 // Thread-local cache used to store host-side copies of guest strings so we can
 // safely return const char* pointers that remain valid for the duration of a
 // single OSReport call. OS__Report will clear this each time it's invoked.
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(std::vector<std::string>, g_guest_string_cache)
+#define g_guest_string_cache MKW_TLS_REF(g_guest_string_cache)
+#else
 static thread_local std::vector<std::string> g_guest_string_cache;
+#endif
 
 // Forward declaration for the helper used by the formatter.
 static const char* GetGuestString(uint32_t guestAddr);
@@ -107,8 +113,16 @@ static void HLE_LogOSReport(CpuContext* cpu, const char* fmt)
     // nw4r warnings arrive as "<file>:<line> Warning:" plus a bare newline, so
     // consecutive identical messages never land back to back. Blank lines are
     // transparent to the repeat tracker so the pair still collapses.
+#if MKW_EMULATED_TLS
+    MKW_TLS_LOCAL(std::string, lastBuffer);
+#else
     static thread_local std::string lastBuffer;
+#endif
+#if MKW_EMULATED_TLS
+    MKW_TLS_LOCAL(size_t, repeated, 0);
+#else
     static thread_local size_t repeated = 0;
+#endif
     const bool blank = buffer.find_first_not_of(" \t\r\n") == std::string::npos;
     if (blank) {
         if (repeated != 0) {
@@ -145,8 +159,16 @@ static void HLE_LogOSReport(CpuContext* cpu, const char* fmt)
     if (buffer.find(" Warning:") != std::string::npos ||
         buffer.find(" Panic:") != std::string::npos) {
         constexpr size_t kMaxWarningDumps = 8;
+#if MKW_EMULATED_TLS
+        MKW_TLS_LOCAL(std::set<std::string>, dumpedSites);
+#else
         static thread_local std::set<std::string> dumpedSites;
+#endif
+#if MKW_EMULATED_TLS
+        MKW_TLS_LOCAL(size_t, dumpsEmitted, 0);
+#else
         static thread_local size_t dumpsEmitted = 0;
+#endif
         if (dumpsEmitted < kMaxWarningDumps && dumpedSites.insert(buffer).second) {
             ++dumpsEmitted;
             SystemBridge::DumpCpuState(cpu);

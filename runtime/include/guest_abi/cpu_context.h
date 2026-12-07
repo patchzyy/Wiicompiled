@@ -1,6 +1,7 @@
 #pragma once
 
 #include "isa/ppc_isa_fpenv.h"
+#include "platform/thread_local.h"
 
 #include <cstdint>
 
@@ -47,7 +48,12 @@ struct CpuContext {
     uint32_t msr;       // Machine State Register
 };
 
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(CpuContext*, g_currentCpuContext, nullptr)
+#define g_currentCpuContext MKW_TLS_REF(g_currentCpuContext)
+#else
 inline thread_local CpuContext* g_currentCpuContext = nullptr;
+#endif
 
 class CpuContextScope {
 public:

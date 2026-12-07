@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "platform/thread_local.h"
 #include "guest_interrupt_context.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
@@ -510,7 +511,11 @@ namespace {
 int64_t ConsumeAudioPollDeltaMicros()
 {
     using Clock = std::chrono::steady_clock;
+#if MKW_EMULATED_TLS
+    MKW_TLS_LOCAL(Clock::time_point, lastPoll, Clock::now());
+#else
     static thread_local Clock::time_point lastPoll = Clock::now();
+#endif
 
     // Cap the catch-up interval (kMaxCatchUp); backlog drains via kMaxBlocksPerTick per pass.
     // Never return early on a zero delta: two scheduler passes can land in the same

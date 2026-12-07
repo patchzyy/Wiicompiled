@@ -32,9 +32,9 @@ namespace {
 void SwitchKeepingAmbientContext(void* target) {
     CpuContext* const ambient = TryGetCpuContext();
     const uint32_t fpControl = MkwGetHostFpControl();
-    const bool nandDraining = GuestCallbacks::nandDraining;
+    const bool savedNandDraining = GuestCallbacks::nandDraining;
     HostContext::Switch(target);
-    GuestCallbacks::nandDraining = nandDraining;
+    GuestCallbacks::nandDraining = savedNandDraining;
     g_currentCpuContext = ambient;
     if (ambient) {
         MkwApplyHostNiMode(ambient->fpscr);

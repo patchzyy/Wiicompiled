@@ -1,6 +1,7 @@
 // OSAlarm queue HLE.
 
 #include <cstdint>
+#include "platform/thread_local.h"
 #include <iostream>
 #include <mutex>
 
@@ -27,7 +28,12 @@ namespace {
 //   0x14 = next
 constexpr uint32_t kAlarmPrevOffset = 0x10u;
 constexpr uint32_t kAlarmNextOffset = 0x14u;
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(int, g_alarmProcessDepth, 0)
+#define g_alarmProcessDepth MKW_TLS_REF(g_alarmProcessDepth)
+#else
 thread_local int g_alarmProcessDepth = 0;
+#endif
 
 struct AlarmProcessScope {
     AlarmProcessScope() { ++g_alarmProcessDepth; }

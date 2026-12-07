@@ -20,7 +20,35 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include "platform/thread_local.h"
+#if MKW_EMULATED_TLS
+// toml11 keeps its parser caches in function-local `static thread_local` variables, which
+// Cafe OS cannot link (see platform/thread_local.h). There they become plain statics, and
+// MkwTomlCacheLock below serializes every toml11 call that can reach them. The standard
+// headers toml.hpp uses are included first so the keyword macro only reaches toml11 itself.
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <exception>
+#include <forward_list>
+#include <functional>
+#include <initializer_list>
+#include <iterator>
+#include <ostream>
+#include <source_location>
+#include <stdexcept>
+#include <tuple>
+#include <type_traits>
+#include <unordered_map>
+#define thread_local
 #include <toml.hpp>
+#undef thread_local
+#else
+#include <toml.hpp>
+#endif
 #include "platform/host_platform.h"
 #include "host_file.h"
 #ifdef _WIN32
@@ -107,6 +135,19 @@ struct RuntimeUserConfig {
     std::optional<int32_t> motionTrickSensitivity;
     std::optional<int32_t> muteHotkey;
     std::map<std::string, std::string> controllerExpressions;
+};
+
+
+// Serializes toml11 calls where its parser caches are process-wide statics (Wii U, see the
+// toml.hpp include above); empty, and free, everywhere else.
+struct MkwTomlCacheLock {
+#if MKW_EMULATED_TLS
+    static std::mutex& Mutex() {
+        static std::mutex mutex;
+        return mutex;
+    }
+    std::lock_guard<std::mutex> lock{Mutex()};
+#endif
 };
 
 namespace RuntimeConfigFile {
@@ -554,6 +595,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
 }
 
 inline RuntimeUserConfig ParseConfig(std::istream& input, std::string sourceName = "Config.toml") {
+    [[maybe_unused]] const MkwTomlCacheLock tomlLock;
     try {
         return ParseConfigDocument(toml::parse(input, std::move(sourceName)));
     } catch (const std::exception& exception) {
@@ -591,6 +633,7 @@ inline const std::optional<std::string>& ControllerButton(size_t index) {
 // document's keys, order and comments. Returns nullopt when the document or value does not parse.
 inline std::optional<std::string> UpdateSettingText(const std::string& text, std::string_view section,
                                                     std::string_view key, std::string_view value) {
+    [[maybe_unused]] const MkwTomlCacheLock tomlLock;
     try {
         auto root = toml::parse_str<toml::ordered_type_config>(text);
         auto literal = toml::parse_str<toml::ordered_type_config>("v = " + std::string(value));
@@ -658,6 +701,7 @@ inline bool WriteSetting(std::string_view section, std::string_view key, std::st
 }
 
 inline std::string FormatString(std::string_view value) {
+    [[maybe_unused]] const MkwTomlCacheLock tomlLock;
     return toml::format(toml::value(std::string(value)));
 }
 

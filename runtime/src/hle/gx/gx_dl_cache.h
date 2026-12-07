@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gx_internal.h"
+#include "platform/thread_local.h"
 
 #include <xxhash.h>
 
@@ -177,7 +178,12 @@ public:
     const uint8_t* Data() {
         if (!m_captured && CanCache()) {
             // Each thread consumes its list synchronously before reusing the scratch.
+#if MKW_EMULATED_TLS
+            using Scratch = std::array<uint8_t, kMaxSourceBytes>;
+            MKW_TLS_LOCAL(Scratch, scratch);
+#else
             static thread_local std::array<uint8_t, kMaxSourceBytes> scratch;
+#endif
             std::memcpy(scratch.data(), m_data, m_size);
             m_data = scratch.data();
             m_captured = true;

@@ -1,4 +1,5 @@
 #include "gx_internal.h"
+#include "platform/thread_local.h"
 #include "runtime_log.h"
 
 #include <cstddef>
@@ -111,8 +112,18 @@ bool g_tlutObjBoundsDirty = true;
 // bit positions are decoded inline below.
 
 namespace {
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(uint32_t, t_texObjSnapshotAddr, 0)
+#define t_texObjSnapshotAddr MKW_TLS_REF(t_texObjSnapshotAddr)
+#else
 thread_local uint32_t t_texObjSnapshotAddr = 0;
+#endif
+#if MKW_EMULATED_TLS
+MKW_TLS_GLOBAL(const uint8_t*, t_texObjSnapshotBytes, nullptr)
+#define t_texObjSnapshotBytes MKW_TLS_REF(t_texObjSnapshotBytes)
+#else
 thread_local const uint8_t* t_texObjSnapshotBytes = nullptr;
+#endif
 
 const uint8_t* TexObjSnapshotFor(uint32_t addr) noexcept {
     return (t_texObjSnapshotBytes != nullptr && addr == t_texObjSnapshotAddr) ? t_texObjSnapshotBytes : nullptr;

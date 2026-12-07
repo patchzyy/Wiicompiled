@@ -1,4 +1,5 @@
 #include "host_context.h"
+#include "platform/thread_local.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -168,8 +169,16 @@ struct Context {
     bool ownsNative = false;
 };
 
+#if MKW_EMULATED_TLS
+using ContextMap = std::unordered_map<cothread_t, Context*>;
+MKW_TLS_GLOBAL(Context*, g_current, nullptr)
+#define g_current MKW_TLS_REF(g_current)
+MKW_TLS_GLOBAL(ContextMap, g_contexts)
+#define g_contexts MKW_TLS_REF(g_contexts)
+#else
 thread_local Context* g_current = nullptr;
 thread_local std::unordered_map<cothread_t, Context*> g_contexts;
+#endif
 
 void ContextEntry()
 {

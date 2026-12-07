@@ -1,4 +1,5 @@
 #include "gx_worker.h"
+#include "platform/thread_local.h"
 
 #include "perf_stats.h"
 #include "runtime_config.h"
@@ -28,8 +29,10 @@ void GxWorkerReplayFifoBurst(const uint8_t* data, uint32_t sizeBytes);
 namespace GxWorker {
 namespace detail {
 std::atomic<bool> g_active{false};
+#if !MKW_EMULATED_TLS
 constinit thread_local bool t_onWorker = false;
 constinit thread_local int t_inlineDepth = 0;
+#endif
 bool g_fifoPending = false;
 } // namespace detail
 
