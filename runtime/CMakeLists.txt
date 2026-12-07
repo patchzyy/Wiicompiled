@@ -259,9 +259,9 @@ set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/ppc_quantized.cpp" APPEND PRO
 # ----------------------------------------------------------------------
 if(MKW_PLATFORM_WIIU)
     # Aurora renders through WebGPU/Dawn and SDL3, neither of which exists on Cafe OS.
-    # Its headers are still used (include path below); a GX2 backend replaces the
-    # library itself in a later milestone, so nothing of aurora-main is compiled here.
-    message(STATUS "Wii U: aurora-main is not built (no WebGPU/SDL3 on Cafe OS)")
+    # Its GX frontend and gfx layer are built by wiiu/aurora/aurora_wiiu.cmake instead,
+    # against compatibility headers and a GX2 implementation of the WebGPU subset it uses.
+    include("${CMAKE_CURRENT_LIST_DIR}/../wiiu/aurora/aurora_wiiu.cmake")
 elseif(MKW_NATIVE_PREBUILT_DIR)
     # Precompiled aurora + third-party archives. The source trees are still
     # present (the runtime includes aurora headers directly), they are simply
@@ -511,9 +511,10 @@ else()
         add_library(mkw_wiiu_native_compile OBJECT EXCLUDE_FROM_ALL ${SOURCES})
         target_include_directories(mkw_wiiu_native_compile PRIVATE
             "${CMAKE_CURRENT_LIST_DIR}/include" "${CMAKE_CURRENT_LIST_DIR}/src"
-            "${CMAKE_CURRENT_LIST_DIR}/.." "${MKW_AURORA_DIR}/include")
-        target_compile_features(mkw_wiiu_native_compile PRIVATE cxx_std_20)
-        target_compile_definitions(mkw_wiiu_native_compile PRIVATE SDL_MAIN_HANDLED TARGET_PC)
+            "${CMAKE_CURRENT_LIST_DIR}/.." ${MKW_AURORA_WIIU_INCLUDES})
+        target_compile_features(mkw_wiiu_native_compile PRIVATE cxx_std_23)
+        target_compile_definitions(mkw_wiiu_native_compile PRIVATE SDL_MAIN_HANDLED TARGET_PC
+            ${MKW_AURORA_WIIU_DEFINITIONS})
         target_compile_options(mkw_wiiu_native_compile PRIVATE -O2)
         target_link_libraries(mkw_wiiu_native_compile PRIVATE
             mkw_platform mkw::pugixml mkw::toml11 mkw::cryptopp mkw::libco)
