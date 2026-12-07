@@ -13,7 +13,12 @@ endif()
 # every fresh install's configure.
 project(mkw_recompiled LANGUAGES CXX)
 
-if(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+# Wii U (Cafe OS) is set by cmake/wiiu.cmake: a 32-bit big-endian devkitPPC GCC target.
+if(WIIU)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+        message(FATAL_ERROR "The Wii U target requires devkitPPC GCC; configure with cmake/wiiu.cmake")
+    endif()
+elseif(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "WiiCompiled requires a 64-bit Clang toolchain")
 endif()
 
@@ -29,7 +34,9 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
     set(CMAKE_SYSTEM_PROCESSOR "${_mkw_osx_arch}")
 endif()
 
-if(WIN32 AND MINGW AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+if(WIIU)
+    set(MKW_PLATFORM_WIIU TRUE)
+elseif(WIN32 AND MINGW AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     set(MKW_PLATFORM_WINDOWS TRUE)
 elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|arm64|ARM64)$")
     set(MKW_PLATFORM_MACOS TRUE)
@@ -42,8 +49,19 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(
     set(MKW_PLATFORM_LINUX TRUE)
 else()
     message(FATAL_ERROR
-        "WiiCompiled supports 64-bit LLVM-MinGW Clang on Windows, native Linux x86_64/aarch64, or Apple Clang on macOS x86_64/arm64")
+        "WiiCompiled supports 64-bit LLVM-MinGW Clang on Windows, native Linux x86_64/aarch64, Apple Clang on macOS x86_64/arm64, "
+        "or devkitPPC on Wii U")
 endif()
+
+# Desktop integrations. Each has a no-op replacement in src/platform/disabled/ so the
+# runtime builds on platforms without the host service.
+if(MKW_PLATFORM_WIIU)
+    set(_mkw_desktop_default OFF)
+else()
+    set(_mkw_desktop_default ON)
+endif()
+option(MKW_ENABLE_DISCORD_PRESENCE "Discord rich presence over the Discord client's local IPC" ${_mkw_desktop_default})
+option(MKW_ENABLE_STEAM_INPUT_LAYOUT "Ask a running Steam client to apply the game's controller layout" ${_mkw_desktop_default})
 
 if(NOT (MKW_PLATFORM_WINDOWS AND MKW_NATIVE_PREBUILT_DIR))
     # libco (Linux, Intel macOS), and aurora, its dependencies and mbedtls when built from source.
@@ -175,7 +193,8 @@ endif()
 # and would also add a dependency Windows never links.
 add_library(mkw_mbedtls INTERFACE)
 add_library(mkw::mbedtls ALIAS mkw_mbedtls)
-if(NOT MKW_PLATFORM_WINDOWS)
+# Wii U: guest networking over nsysnet is a later milestone, so nothing is fetched there yet.
+if(NOT MKW_PLATFORM_WINDOWS AND NOT MKW_PLATFORM_WIIU)
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/MbedTLSPin.cmake")
     if(NOT MKW_NATIVE_PREBUILT_DIR)
         include(FetchContent)
@@ -227,13 +246,23 @@ set_source_files_properties(${MKW_PPC_SEMANTIC_RUNTIME_SOURCES} PROPERTIES
     SKIP_PRECOMPILE_HEADERS ON
     COMPILE_OPTIONS "${MKW_TRANSLATED_PPC_FP_OPTIONS}")
 # Match the optimization policy of the translated callers as well as their FP policy.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(_mkw_no_slp_vectorize -fno-tree-slp-vectorize)
+else()
+    set(_mkw_no_slp_vectorize -fno-slp-vectorize)
+endif()
 set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/ppc_quantized.cpp" APPEND PROPERTY
-    COMPILE_OPTIONS -O2 -fno-slp-vectorize)
+    COMPILE_OPTIONS -O2 ${_mkw_no_slp_vectorize})
 
 # ----------------------------------------------------------------------
 # Third-party: aurora-main (provides SDL3 + GPU backends)
 # ----------------------------------------------------------------------
-if(MKW_NATIVE_PREBUILT_DIR)
+if(MKW_PLATFORM_WIIU)
+    # Aurora renders through WebGPU/Dawn and SDL3, neither of which exists on Cafe OS.
+    # Its headers are still used (include path below); a GX2 backend replaces the
+    # library itself in a later milestone, so nothing of aurora-main is compiled here.
+    message(STATUS "Wii U: aurora-main is not built (no WebGPU/SDL3 on Cafe OS)")
+elseif(MKW_NATIVE_PREBUILT_DIR)
     # Precompiled aurora + third-party archives. The source trees are still
     # present (the runtime includes aurora headers directly), they are simply
     # not compiled here.
@@ -366,6 +395,15 @@ if(MKW_PLATFORM_MACOS)
 else()
     list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/guest_flat_memory_macos.cpp")
 endif()
+# Swap each disabled desktop integration for its no-op replacement.
+list(FILTER SOURCES EXCLUDE REGEX "/src/platform/disabled/")
+foreach(_mkw_feature IN ITEMS discord_presence steam_input_layout)
+    string(TOUPPER "MKW_ENABLE_${_mkw_feature}" _mkw_option)
+    if(NOT ${_mkw_option})
+        list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/${_mkw_feature}.cpp")
+        list(APPEND SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/platform/disabled/${_mkw_feature}_disabled.cpp")
+    endif()
+endforeach()
 set(MKW_PLATFORM_SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/platform/host_platform.cpp")
 set(MKW_BASE_PRODUCT_SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/product/base_product.cpp")
 set(MKW_RETRO_REWIND_PRODUCT_SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/product/retro_rewind_product.cpp")
@@ -378,7 +416,13 @@ list(REMOVE_ITEM SOURCES ${MKW_BASE_PRODUCT_SOURCE} ${MKW_RETRO_REWIND_PRODUCT_S
 
 # The installers only build the products: registering ~25 test executables and running the host
 # x86-64-v3 probe would add configure time to every fresh install for targets nobody builds there.
-option(MKW_BUILD_PLATFORM_TESTS "Register the host-platform tests beside the products" ON)
+if(MKW_PLATFORM_WIIU)
+    # The platform tests are host executables; the Wii U has its own app in wiiu/sanity.
+    set(_mkw_platform_tests_default OFF)
+else()
+    set(_mkw_platform_tests_default ON)
+endif()
+option(MKW_BUILD_PLATFORM_TESTS "Register the host-platform tests beside the products" ${_mkw_platform_tests_default})
 if(MKW_BUILD_PLATFORM_TESTS)
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/PlatformTests.cmake")
 endif()
@@ -400,6 +444,11 @@ endif()
 # The translator emits the complete, content-addressed source graph. Consuming
 # this one manifest keeps configure independent of the 28k generated function
 # files and of optional Retro Rewind artifacts such as code.map.
+if(MKW_PLATFORM_WIIU AND MKW_BUILD_PRODUCTS)
+    message(FATAL_ERROR
+        "Wii U products need a renderer backend that does not exist yet; configure with "
+        "-DMKW_BUILD_PRODUCTS=OFF to get the compile-only target mkw_wiiu_native_compile")
+endif()
 if(MKW_BUILD_PRODUCTS)
     set(MKW_TRANSLATED_SHARD_MANIFEST
         "${CMAKE_CURRENT_LIST_DIR}/../generated/build_shards/shards.cmake"
@@ -446,6 +495,21 @@ else()
             endif()
         endif()
         set_target_properties(mkw_macos_native_compile PROPERTIES UNITY_BUILD OFF)
+    endif()
+    if(MKW_PLATFORM_WIIU)
+        # Compile-only audit of the runtime sources for Cafe OS, the Wii U counterpart
+        # of the macOS target above. Not part of "all": build it explicitly with
+        # cmake --build <dir> --target mkw_wiiu_native_compile -- -k 0
+        add_library(mkw_wiiu_native_compile OBJECT EXCLUDE_FROM_ALL ${SOURCES})
+        target_include_directories(mkw_wiiu_native_compile PRIVATE
+            "${CMAKE_CURRENT_LIST_DIR}/include" "${CMAKE_CURRENT_LIST_DIR}/src"
+            "${CMAKE_CURRENT_LIST_DIR}/.." "${MKW_AURORA_DIR}/include")
+        target_compile_features(mkw_wiiu_native_compile PRIVATE cxx_std_20)
+        target_compile_definitions(mkw_wiiu_native_compile PRIVATE SDL_MAIN_HANDLED TARGET_PC)
+        target_compile_options(mkw_wiiu_native_compile PRIVATE -O2)
+        target_link_libraries(mkw_wiiu_native_compile PRIVATE
+            mkw_platform mkw::pugixml mkw::toml11 mkw::cryptopp mkw::libco)
+        set_target_properties(mkw_wiiu_native_compile PROPERTIES UNITY_BUILD OFF)
     endif()
     add_custom_target(mkw_platform_paths_check DEPENDS mkw_platform)
     message(STATUS "Translated product targets disabled (MKW_BUILD_PRODUCTS=OFF)")
