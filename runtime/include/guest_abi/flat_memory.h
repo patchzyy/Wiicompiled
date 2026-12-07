@@ -31,11 +31,23 @@ inline constexpr uintptr_t kFixedFlatGuestBase = 0x0000'0080'0000'0000ull;
 // probing to sit far below where the PIE image, heap, shared libraries and
 // stack actually land (all clustered above ~340 GiB on a 39-bit/512 GiB system).
 inline constexpr uintptr_t kFixedFlatGuestBase = 0x0000'0010'0000'0000ull;
+#elif defined(__WIIU__)
+// A 32-bit host cannot reserve a 4 GiB guest view, and Cafe OS offers no page
+// protection or fault interception to build one with (Cemu also lacks
+// OSAllocVirtAddr/OSMapMemory). Every guest access therefore goes through the
+// software page table in guest_abi/memory_access.h (host = bias + address per
+// 1 MiB page), backed by separate heap blocks; see guest_flat_memory_wiiu.cpp.
+#define MKW_GUEST_FLAT_NO_FIXED_BASE 1
 #else
 #error "guest_abi/flat_memory.h has no fixed flat guest base chosen for this architecture"
 #endif
 
+#if defined(MKW_GUEST_FLAT_NO_FIXED_BASE)
+// Only reached from code that RequiresCheckedAccess() has already turned away.
+#define MKW_FLAT_GUEST_BASE (static_cast<uint8_t*>(nullptr))
+#else
 #define MKW_FLAT_GUEST_BASE (reinterpret_cast<uint8_t*>(GuestFlat::kFixedFlatGuestBase))
+#endif
 
 // True when a host VM page covers more than one 4 KiB Wii page. In that
 // configuration, guest-view page protection cannot safely represent per-Wii-
@@ -49,7 +61,9 @@ inline constexpr uintptr_t kFixedFlatGuestBase = 0x0000'0010'0000'0000ull;
 #define MKW_GUEST_FLAT_FIXED_PAGE_SIZE 1
 #endif
 
-#if defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
+#if defined(MKW_GUEST_FLAT_NO_FIXED_BASE)
+inline constexpr bool RequiresCheckedAccess() noexcept { return true; }
+#elif defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
 inline constexpr bool RequiresCheckedAccess() noexcept { return false; }
 #else
 extern bool g_requiresCheckedAccess;

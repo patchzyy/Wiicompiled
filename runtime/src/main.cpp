@@ -40,6 +40,11 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <dbghelp.h>
+#elif defined(__WIIU__)
+#include <coreinit/context.h>
+#include <coreinit/exception.h>
+#include <csignal>
+#include <unistd.h>
 #else
 #include <fcntl.h>
 #include <signal.h>
@@ -1134,6 +1139,83 @@ void InstallSehLogger() {
         SetUnhandledExceptionFilter(UnhandledSehFilter);
     }
 }
+#elif defined(__WIIU__)
+// Cafe OS counterpart to SehLogger. There are no POSIX signals; the kernel reports DSI/ISI/
+// program exceptions to a per-type callback instead. Nothing needs resolving here (the Wii U
+// guest memory backend uses no page protections, see guest_flat_memory_wiiu.cpp), so every such
+// exception is either a recoverable probe (g_suppressSehReporting with a jump target armed) or
+// fatal. The callback runs in exception context, so it only records the fault and redirects the
+// faulting thread to CafeFaultContinuation, which does the reporting on that thread's own stack.
+namespace {
+struct CafeFaultRecord {
+    uint32_t type = 0;
+    uint32_t pc = 0;
+    uint32_t dar = 0;
+    uint32_t dsisr = 0;
+};
+thread_local CafeFaultRecord g_cafeFault;
+
+[[noreturn]] void CafeFaultContinuation() {
+    const CafeFaultRecord fault = g_cafeFault;
+    // DSISR bit 6 (0x02000000) is set for a store.
+    const bool isWrite = fault.type == OS_EXCEPTION_TYPE_DSI && (fault.dsisr & 0x02000000u) != 0;
+    if (g_suppressSehReporting && g_sehJumpTarget) {
+        g_sehLastExceptionCode = fault.type;
+        g_sehLastExceptionAddress = fault.pc;
+        g_sehLastAccessType = isWrite ? 1u : 0u;
+        g_sehLastAccessedAddress = fault.dar;
+        longjmp(*g_sehJumpTarget, 1);
+    }
+
+    static std::atomic_flag s_inCrashHandler = ATOMIC_FLAG_INIT;
+    if (s_inCrashHandler.test_and_set()) {
+        std::_Exit(EXIT_FAILURE);
+    }
+    RT_LOG(RT_TAG_RUNTIME) << "Cafe OS exception " << fault.type << " at pc 0x" << std::hex << fault.pc
+                           << " (dar 0x" << fault.dar << ", dsisr 0x" << fault.dsisr << ")" << std::dec;
+    if (!g_lastEntryLabel.empty()) {
+        std::cerr << " while executing " << g_lastEntryLabel;
+    }
+    std::cerr << std::endl;
+    if (const CpuContext* cpu = TryGetCpuContext()) {
+        RT_LOG(RT_TAG_RUNTIME) << "===== DUMPING CPU STATE =====" << std::endl;
+        SystemBridge::DumpCpuState(cpu);
+    }
+    std::ostringstream popupDetails;
+    popupDetails << "A Cafe OS exception (" << fault.type << ") occurred";
+    if (!g_lastEntryLabel.empty()) {
+        popupDetails << " while executing " << g_lastEntryLabel;
+    }
+    if (fault.type == OS_EXCEPTION_TYPE_DSI) {
+        popupDetails << ".\n\nThe game attempted a " << (isWrite ? "write" : "read")
+                     << " at host address 0x" << std::hex << fault.dar << std::dec;
+    }
+    popupDetails << ".\n\nThe process transcript and crash log contain the full CPU diagnostics.";
+    ShowRuntimeFatalPopup("a native crash occurred", popupDetails.str());
+    WriteFatalLogImpl("cafe-exception");
+    std::cerr.flush();
+    std::cout.flush();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(EXIT_FAILURE);
+}
+
+template <OSExceptionType Type>
+BOOL CafeExceptionCallback(OSContext* context) {
+    g_cafeFault = {static_cast<uint32_t>(Type), context->srr0, context->dar, context->dsisr};
+    context->srr0 = reinterpret_cast<uint32_t>(&CafeFaultContinuation);
+    return TRUE;
+}
+} // namespace
+
+void InstallCafeExceptionHandlers() {
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_DSI,
+                             CafeExceptionCallback<OS_EXCEPTION_TYPE_DSI>);
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_ISI,
+                             CafeExceptionCallback<OS_EXCEPTION_TYPE_ISI>);
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_PROGRAM,
+                             CafeExceptionCallback<OS_EXCEPTION_TYPE_PROGRAM>);
+}
 #else
 // POSIX counterpart to SehLogger above. Unlike Windows' AddVectoredExceptionHandler, which lets
 // GuestFlat and this module each install their own handler and defensively re-check each other,
@@ -1354,6 +1436,8 @@ int RuntimeMain(int argc, char** argv) {
     ConfigureWindowsFatalDialogBehavior();
     InstallSehLogger();
     WindowsTimerResolutionGuard timerResolutionGuard;
+#elif defined(__WIIU__)
+    InstallCafeExceptionHandlers();
 #else
     InstallPosixMemoryFaultHandler();
 #endif
