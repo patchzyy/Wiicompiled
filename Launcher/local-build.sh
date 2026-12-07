@@ -169,8 +169,53 @@ require_command "$ninja_bin" ninja
 require_command "$cc_bin" cc
 require_command "$cxx_bin" cxx
 
+fingerprint_tree() {
+    # $1 = root dir, remaining args = top-level subdirectory names to exclude. Identical to the copy
+    # in Prepare-NativePrebuilt.sh, which records these values in the package's provenance.json
+    # (and which this AppImage-shipped script cannot source); keep the two in step.
+    local root=$1; shift
+    root=$(readlink -f "$root")
+    [[ -d "$root" ]] || return 0
+    local find_args=("$root")
+    local ex
+    for ex in "$@"; do find_args+=(-path "$root/$ex" -prune -o); done
+    find_args+=(-type f -print)
+    find "${find_args[@]}" | LC_ALL=C sort | while IFS= read -r abs; do
+        printf '%s %s\n' "${abs#$root/}" "$(sha256_of "$abs")"
+    done | sha256sum | awk '{print $1}'
+}
+
+recorded_prebuilt_fingerprint() {
+    # $1 = provenance.json key. Literal match against the machine-written JSON (the same approach
+    # the translation provenance read below uses), so no JSON tool is required.
+    grep -o "\"$1\" *: *\"[0-9a-f]*\"" "$native_prebuilt_dir/provenance.json" 2>/dev/null |
+        sed 's/.*"\([0-9a-f]*\)"$/\1/' || true
+}
+
 if [[ -n "$native_prebuilt_dir" ]]; then
     assert_file "$native_prebuilt_dir/native_prebuilt.cmake" "Native prebuilt package"
+    # The package's archives and runtime objects were compiled from one exact aurora-main,
+    # runtime/third_party and runtime tree; this workspace compiles its own code against the
+    # headers it has, so a package harvested from different sources would mix two versions (stale
+    # aurora at best, a runtime that silently ignores local changes at worst). Same three checks
+    # LocalBuild.ps1 makes on Windows; any mismatch builds everything from source instead.
+    stale_prebuilt=""
+    if [[ "$(recorded_prebuilt_fingerprint AuroraSourceFingerprint)" != \
+          "$(fingerprint_tree "$workspace/aurora-main" extern build)" ]]; then
+        stale_prebuilt="aurora"
+    elif [[ "$(recorded_prebuilt_fingerprint ThirdPartySourceFingerprint)" != \
+            "$(fingerprint_tree "$workspace/runtime/third_party")" ]]; then
+        stale_prebuilt="vendored third-party"
+    elif [[ "$(recorded_prebuilt_fingerprint RuntimeSourceFingerprint)" != \
+            "$(fingerprint_tree "$workspace/runtime" assets build tests third_party)" ]]; then
+        stale_prebuilt="runtime"
+    fi
+    if [[ -n "$stale_prebuilt" ]]; then
+        echo "MKWCBUILD: The precompiled package was built from different $stale_prebuilt sources; building it from source"
+        native_prebuilt_dir=""
+    else
+        echo "MKWCBUILD: Using the precompiled aurora, third-party and runtime libraries"
+    fi
 fi
 
 project=$workspace/projects/mkwii/recomp.yml
@@ -417,6 +462,10 @@ if [[ -n "$fuse_ld_override" ]]; then
 fi
 if [[ -n "$native_prebuilt_dir" ]]; then
     configure_args+=(-DMKW_NATIVE_PREBUILT_DIR="$native_prebuilt_dir")
+else
+    # Explicitly cleared, like CMAKE_SYSROOT below: a kept build directory would otherwise go on
+    # consuming a package this run rejected (or no longer passes) through its cached path.
+    configure_args+=(-UMKW_NATIVE_PREBUILT_DIR)
 fi
 if [[ -n "$sysroot" ]]; then
     configure_args+=(-DCMAKE_SYSROOT="$sysroot")

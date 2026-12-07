@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Builds the redistributable precompiled aurora + third-party package for native Linux: aurora
-# (~43% of local build CPU time per Prepare-NativePrebuilt.ps1) and vendored Crypto++ are identical
-# for every user under the pinned toolchain prepare-portable-tools.sh bundles, so this configures
+# Builds the redistributable precompiled aurora + third-party + runtime package for native Linux:
+# aurora (~43% of local build CPU time per Prepare-NativePrebuilt.ps1), vendored Crypto++ and the
+# game-independent runtime libraries (mkw_platform, mkw_pugixml, mkw_libco, plus the
+# mkw_runtime_common objects on x86_64) are identical for every user under the pinned toolchain
+# prepare-portable-tools.sh bundles, so this configures
 # runtime/ against that toolchain, builds just that closure, and harvests the archives plus a
 # generated CMake description into an output package - the Linux counterpart to
 # Launcher/Prepare-NativePrebuilt.ps1, consumed by the same platform-agnostic
@@ -39,9 +41,10 @@ Usage: Prepare-NativePrebuilt.sh --arch {x86_64|aarch64} [options]
   --reuse-stage           Reuse an existing staging build directory (maintainer iteration aid: a
                           re-harvest does not recompile aurora from scratch)
   --parallel N            Ninja build parallelism (default: nproc)
-  --print-fingerprint-only  Print the four provenance inputs (compiler_sha256, flag_fingerprint,
-                          aurora_fingerprint, third_party_fingerprint) as "key=value" lines and
-                          exit, without configuring/building/harvesting anything - lets a caller
+  --print-fingerprint-only  Print the five provenance inputs (compiler_sha256, flag_fingerprint,
+                          aurora_fingerprint, third_party_fingerprint, runtime_fingerprint) as
+                          "key=value" lines and exit, without configuring/building/harvesting
+                          anything - lets a caller
                           (build-appimage.sh) decide whether an existing package is still current
                           without paying for a full aurora rebuild just to find out.
 EOF
@@ -94,7 +97,10 @@ assert_file "$clang_binary" "Portable clang driver binary"
 (( parallel > 0 )) || parallel=$(nproc)
 
 fingerprint_tree() {
-    # $1 = root dir, remaining args = top-level subdirectory names to exclude
+    # $1 = root dir, remaining args = top-level subdirectory names to exclude. "<relative path>
+    # <sha256>" lines in byte (LC_ALL=C) path order, the same shape and order as
+    # Get-MkwTreeFingerprint in NativeBuildFlags.ps1. local-build.sh carries an identical copy to
+    # check a package against its workspace; keep the two in step.
     local root=$1; shift
     root=$(normalize "$root")
     [[ -d "$root" ]] || return 0
@@ -154,6 +160,13 @@ aurora_fingerprint=$(fingerprint_tree "$aurora_source" extern build)
 third_party_fingerprint=$(fingerprint_tree "$runtime_source/third_party")
 [[ -n "$third_party_fingerprint" ]] || fail "The vendored third-party tree could not be fingerprinted: $runtime_source/third_party"
 
+# The game-independent runtime (mkw_platform, mkw_pugixml, mkw_libco and, where the objects are
+# redistributable, mkw_runtime_common) is harvested from runtime/ too. Same exclusions as
+# Get-MkwRuntimeSourceFingerprint: third_party/ has its own fingerprint, assets/ is copied rather
+# than compiled, tests/ never ships, build/ is a developer build directory.
+runtime_fingerprint=$(fingerprint_tree "$runtime_source" assets build tests third_party)
+[[ -n "$runtime_fingerprint" ]] || fail "The runtime source tree could not be fingerprinted: $runtime_source"
+
 compiler_sha256=$(sha256_of "$clang_binary")
 
 if [[ "$print_fingerprint_only" -eq 1 ]]; then
@@ -161,6 +174,7 @@ if [[ "$print_fingerprint_only" -eq 1 ]]; then
     printf 'flag_fingerprint=%s\n' "$flag_fingerprint"
     printf 'aurora_fingerprint=%s\n' "$aurora_fingerprint"
     printf 'third_party_fingerprint=%s\n' "$third_party_fingerprint"
+    printf 'runtime_fingerprint=%s\n' "$runtime_fingerprint"
     exit 0
 fi
 
@@ -186,7 +200,8 @@ echo "Prepare-NativePrebuilt.sh: configuring the aurora/third-party staging buil
 
 # mkw_np_probe links exactly what mkw_runtime_common and the public products link, so building it
 # compiles the whole redistributable closure and nothing else - and a successful link proves the
-# harvested archives are complete.
+# harvested archives are complete. The game-independent runtime targets are build (not link)
+# dependencies of the probe, so the same command compiles them.
 echo "Prepare-NativePrebuilt.sh: building the aurora/third-party closure..."
 "$cmake_bin" --build "$stage_dir" --target mkw_np_probe --parallel "$parallel"
 
@@ -521,12 +536,70 @@ generated_cmake="$output_dir/native_prebuilt.cmake"
 } > "$generated_cmake"
 
 # ---------------------------------------------------------------------------
+# Harvest the game-independent runtime (see mkw_np_export_runtime in
+# runtime/cmake/NativePrebuiltExport.cmake). Not part of the aurora interface above;
+# runtime/cmake/NativePrebuiltRuntime.cmake imports these with hand-written interfaces that mirror
+# their from-source definitions.
+# ---------------------------------------------------------------------------
+
+runtime_libraries=()
+runtime_targets_txt="$export_dir/runtime_targets.txt"
+assert_file "$runtime_targets_txt" "Native prebuilt export runtime targets list"
+while IFS='|' read -r name archive; do
+    [[ -n "$name" ]] || continue
+    archive=$(normalize "$archive")
+    assert_file "$archive" "Runtime library $name"
+    relative=$(copy_harvested "$archive" lib)
+    [[ "$relative" == "lib/lib$name.a" ]] || fail "Runtime library $name was built as $relative"
+    runtime_libraries+=("$name")
+done < "$runtime_targets_txt"
+for required in mkw_pugixml mkw_platform mkw_libco; do
+    [[ " ${runtime_libraries[*]} " == *" $required "* ]] || fail "The runtime export did not include $required"
+done
+
+# Object files, not an archive: the products link every one of them unconditionally, in this
+# order, exactly like the locally compiled object library they replace. Empty on aarch64, where
+# mkw_runtime_common is tuned for the harvesting CPU (-mcpu=native) and is compiled locally instead.
+runtime_objects=()
+runtime_objects_txt="$export_dir/runtime_objects.txt"
+assert_file "$runtime_objects_txt" "Native prebuilt export runtime objects list"
+mkdir -p "$output_dir/lib/mkw_runtime_common"
+while IFS= read -r object; do
+    [[ -n "$object" ]] || continue
+    object=$(normalize "$object")
+    assert_file "$object" "mkw_runtime_common object"
+    [[ "$object" == *.o ]] || fail "The runtime export listed something other than an object file: $object"
+    # Defence in depth behind the CMake-side source check: translator output for a particular game
+    # must never ship.
+    case "$(basename "$object")" in
+        *data_sections_init*|*guest_symbol_table*|*runtime_config_binding*)
+            fail "A game-derived object reached the runtime harvest: $object" ;;
+    esac
+    runtime_objects+=("$(copy_harvested "$object" lib/mkw_runtime_common)")
+done < "$runtime_objects_txt"
+if [[ "$arch" == x86_64 && ${#runtime_objects[@]} -eq 0 ]]; then
+    fail "The runtime export produced no mkw_runtime_common objects"
+fi
+rmdir "$output_dir/lib/mkw_runtime_common" 2>/dev/null || true
+
+{
+    echo "# Generated by Launcher/Prepare-NativePrebuilt.sh - do not edit."
+    echo "#"
+    echo "# The precompiled game-independent runtime, consumed by"
+    echo "# runtime/cmake/NativePrebuiltRuntime.cmake. Paths are relative to the package."
+    echo ""
+    format_cmake_block MKW_NP_RUNTIME_LIBRARIES "${runtime_libraries[@]}"
+    format_cmake_block MKW_NP_RUNTIME_COMMON_OBJECTS "${runtime_objects[@]}"
+} > "$output_dir/native_prebuilt_runtime.cmake"
+echo "Prepare-NativePrebuilt.sh: harvested runtime ${runtime_libraries[*]} and ${#runtime_objects[@]} mkw_runtime_common object(s)"
+
+# ---------------------------------------------------------------------------
 # Provenance: the pinned toolchain is what makes a precompiled archive interchangeable with
 # locally compiled objects (bit-for-bit the compiler and flag set the user's machine will use);
 # LocalBuild.ps1's Windows equivalent re-checks both before consuming a package, and a Linux
 # consumer-side check (once local-build.sh gains --native-prebuilt-dir) should do the same.
-# compiler_sha256/flag_fingerprint/aurora_fingerprint/third_party_fingerprint were already computed
-# above (needed before the --print-fingerprint-only early exit).
+# compiler_sha256/flag_fingerprint/aurora_fingerprint/third_party_fingerprint/runtime_fingerprint
+# were already computed above (needed before the --print-fingerprint-only early exit).
 # ---------------------------------------------------------------------------
 
 dawn_runtime_sha256=""
@@ -540,12 +613,12 @@ harvested_count=${#linker_file_to_reference[@]}
 
 python3 - "$output_dir" "$compiler_sha256" "$compiler_version" "$flag_fingerprint" \
     "$dawn_version" "$dawn_runtime_sha256" "$aurora_fingerprint" "$third_party_fingerprint" \
-    "$sdl3_target" "$harvested_count" <<'PY'
+    "$runtime_fingerprint" "$sdl3_target" "$harvested_count" <<'PY'
 import hashlib, json, os, sys, datetime
 
 (output_dir, compiler_sha256, compiler_version, flag_fingerprint, dawn_version,
- dawn_runtime_sha256, aurora_fingerprint, third_party_fingerprint, sdl3_target,
- harvested_count) = sys.argv[1:]
+ dawn_runtime_sha256, aurora_fingerprint, third_party_fingerprint, runtime_fingerprint,
+ sdl3_target, harvested_count) = sys.argv[1:]
 
 contents = []
 for root, dirs, files in os.walk(output_dir):
@@ -570,6 +643,7 @@ provenance = {
     "DawnRuntimeSha256": dawn_runtime_sha256,
     "AuroraSourceFingerprint": aurora_fingerprint,
     "ThirdPartySourceFingerprint": third_party_fingerprint,
+    "RuntimeSourceFingerprint": runtime_fingerprint,
     "Sdl3Target": sdl3_target,
     "HarvestedLibraryCount": int(harvested_count),
     "Contents": contents,

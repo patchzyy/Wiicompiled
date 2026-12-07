@@ -188,30 +188,50 @@ function Get-MkwDawnRuntimeSha256([string]$DependenciesDirectory) {
     return Get-MkwFileSha256 $runtime
 }
 
-function Get-MkwThirdPartySourceFingerprint([string]$ThirdPartyDirectory) {
+function Get-MkwTreeFingerprint([string]$Directory, [string[]]$ExcludedTopLevel = @(), [switch]$IncludeHidden) {
     <#
-    SHA-256 over runtime/third_party, the vendored sources behind the prebuilt package. The
-    precompiled Crypto++ archive is linked while first-party TUs compile against the same headers,
-    so a workspace whose vendored tree moved on must not consume archives harvested from an older
-    one (same reasoning as the aurora fingerprint below). Unlike that scan this hashes hidden files
-    too, since Build-Installer stages this tree with Copy-Item -Force. Returns '' when absent.
+    SHA-256 over "<relative path> <file sha256>\n" lines for every file below $Directory, the one
+    shape every source fingerprint recorded in a native_prebuilt provenance uses. The harvest runs
+    under pwsh (.NET ICU collation) while the installed LocalBuild.ps1 runs under Windows
+    PowerShell 5.1 (NLS collation), and those two order paths such as imgui.h/imgui_config.h
+    differently, so a culture-aware Sort-Object made every installation reject a current package.
+    Paths are therefore ordered ordinally, which no PowerShell edition or OS locale can change, and
+    which is also the byte order Prepare-NativePrebuilt.sh gets from `LC_ALL=C sort`.
+    $ExcludedTopLevel names top-level subdirectories to skip. Returns '' when the tree is absent.
     #>
-    if ([string]::IsNullOrWhiteSpace($ThirdPartyDirectory)) { return '' }
-    if (-not (Test-Path -LiteralPath $ThirdPartyDirectory -PathType Container)) { return '' }
-    $root = [IO.Path]::GetFullPath($ThirdPartyDirectory).TrimEnd('\')
-    $files = Get-ChildItem -LiteralPath $root -Recurse -File |
-        Sort-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') }
+    if ([string]::IsNullOrWhiteSpace($Directory)) { return '' }
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { return '' }
+    $root = [IO.Path]::GetFullPath($Directory).TrimEnd('\')
+    $excludedPrefixes = @($ExcludedTopLevel | ForEach-Object { (Join-Path $root $_) + '\' })
+    $relativePaths = [Collections.Generic.List[string]]::new()
+    foreach ($file in Get-ChildItem -LiteralPath $root -Recurse -File -Force:$IncludeHidden.IsPresent) {
+        $full = $file.FullName
+        if ($excludedPrefixes | Where-Object { $full.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }) { continue }
+        $relativePaths.Add($full.Substring($root.Length + 1).Replace('\', '/'))
+    }
+    $relativePaths.Sort([StringComparer]::Ordinal)
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $builder = [Text.StringBuilder]::new()
-        foreach ($file in $files) {
-            $relative = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
-            $content = Get-MkwFileSha256 $file.FullName
+        foreach ($relative in $relativePaths) {
+            $content = Get-MkwFileSha256 (Join-Path $root $relative.Replace('/', '\'))
             [void]$builder.Append($relative).Append(' ').Append($content).Append("`n")
         }
         $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($builder.ToString()))
     } finally { $sha.Dispose() }
     return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+function Get-MkwThirdPartySourceFingerprint([string]$ThirdPartyDirectory) {
+    <#
+    SHA-256 over runtime/third_party, the vendored sources behind the prebuilt package. The
+    precompiled Crypto++, pugixml and libco archives are linked while first-party TUs compile
+    against the same headers, so a workspace whose vendored tree moved on must not consume archives
+    harvested from an older one (same reasoning as the aurora fingerprint below). Unlike that scan
+    this hashes hidden files too, since Build-Installer stages this tree with Copy-Item -Force.
+    Returns '' when absent.
+    #>
+    return Get-MkwTreeFingerprint $ThirdPartyDirectory -IncludeHidden
 }
 
 function Get-MkwAuroraSourceFingerprint([string]$AuroraDirectory) {
@@ -221,35 +241,23 @@ function Get-MkwAuroraSourceFingerprint([string]$AuroraDirectory) {
     aurora itself moving on, and since the runtime calls aurora headers directly, a package
     harvested before an aurora change links old code against new call sites (undefined symbol at
     best, silently stale renderer at worst). extern/ is excluded because the payload ships those
-    trees separately. Returns '' when the tree is absent.
+    trees separately. Hidden files are skipped, as they always have been, on both the harvesting
+    and the consuming side. Returns '' when the tree is absent.
     #>
-    if ([string]::IsNullOrWhiteSpace($AuroraDirectory)) { return '' }
-    if (-not (Test-Path -LiteralPath $AuroraDirectory -PathType Container)) { return '' }
-    $root = [IO.Path]::GetFullPath($AuroraDirectory).TrimEnd('\')
-    $excludedPrefixes = @(
-        (Join-Path $root 'extern') + '\',
-        (Join-Path $root 'build') + '\'
-    )
-    # Hidden files are skipped deliberately: Build-Installer.ps1 stages this tree
-    # with Copy-Item -Recurse (no -Force), so they never reach the payload and
-    # hashing them would make the two sides disagree by construction.
-    $files = Get-ChildItem -LiteralPath $root -Recurse -File |
-        Where-Object {
-            $full = $_.FullName
-            -not ($excludedPrefixes | Where-Object { $full.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) })
-        } |
-        Sort-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $builder = [Text.StringBuilder]::new()
-        foreach ($file in $files) {
-            $relative = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
-            $content = Get-MkwFileSha256 $file.FullName
-            [void]$builder.Append($relative).Append(' ').Append($content).Append("`n")
-        }
-        $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($builder.ToString()))
-    } finally { $sha.Dispose() }
-    return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+    return Get-MkwTreeFingerprint $AuroraDirectory -ExcludedTopLevel @('extern', 'build')
+}
+
+function Get-MkwRuntimeSourceFingerprint([string]$RuntimeDirectory) {
+    <#
+    SHA-256 over the runtime sources behind the precompiled game-independent runtime (the
+    mkw_runtime_common objects and the mkw_platform archive): src/, include/, cmake/ and
+    CMakeLists.txt, which between them hold every runtime source, header, compile flag and
+    definition. third_party/ is covered by its own fingerprint, assets/ is copied beside the
+    product rather than compiled, tests/ never reaches a shipped target, and build/ is a developer
+    build directory Build-Installer strips. Hidden files are hashed because Build-Installer stages
+    runtime/ with Copy-Item -Force. Returns '' when the tree is absent.
+    #>
+    return Get-MkwTreeFingerprint $RuntimeDirectory -ExcludedTopLevel @('assets', 'build', 'tests', 'third_party') -IncludeHidden
 }
 
 function ConvertTo-MkwCMakePath([string]$Path) {
@@ -298,9 +306,13 @@ function Get-MkwNativeConfigureArguments {
         }
     }
 
+    # Always passed, empty when no package is used: LocalBuild.ps1 keeps its native build directory
+    # across runs, and a cached path would otherwise keep consuming a package it just rejected.
+    $prebuiltPath = ''
     if (-not [string]::IsNullOrWhiteSpace($NativePrebuiltDirectory)) {
-        $arguments += "-DMKW_NATIVE_PREBUILT_DIR=$(ConvertTo-MkwCMakePath $NativePrebuiltDirectory)"
+        $prebuiltPath = ConvertTo-MkwCMakePath $NativePrebuiltDirectory
     }
+    $arguments += "-DMKW_NATIVE_PREBUILT_DIR=$prebuiltPath"
 
     $arguments += $AdditionalArguments
     return $arguments

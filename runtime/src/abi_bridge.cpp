@@ -10,7 +10,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <vector>
-#include "generated/RuntimeConfig.h"
+#include "guest_sda_bases.h"
 #include "runtime_log.h"
 
 // Nothing reads CpuContext by offset; these asserts just canary accidental field reordering
@@ -478,9 +478,9 @@ void InitializePersistentCpuContext() {
     // seed the PowerPC ABI environmental registers if no one has yet:
     // r2 = _SDA2_BASE_ (read-only small data), r13 = _SDA_BASE_.
     if (g_persistentCpu.gpr[2] == 0) {
-        g_persistentCpu.gpr[2] = RuntimeConfig::SDA2_BASE;
+        g_persistentCpu.gpr[2] = kGuestSda2Base;
     }
     if (g_persistentCpu.gpr[13] == 0) {
-        g_persistentCpu.gpr[13] = RuntimeConfig::SDA1_BASE;
+        g_persistentCpu.gpr[13] = kGuestSda1Base;
     }
 }

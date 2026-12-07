@@ -33,10 +33,11 @@ Set-StrictMode -Version 3.0
 # See NativeBuildFlags.ps1; Build-Installer.ps1 stages it beside this script.
 . (Join-Path $PSScriptRoot 'NativeBuildFlags.ps1')
 
-function Resolve-NativePrebuiltDirectory([string]$DependenciesDirectory, [string]$ToolchainBin, [string]$AuroraDirectory, [string]$ThirdPartyDirectory) {
+function Resolve-NativePrebuiltDirectory([string]$DependenciesDirectory, [string]$ToolchainBin, [string]$AuroraDirectory, [string]$ThirdPartyDirectory, [string]$RuntimeDirectory) {
     <#
-    The shipped precompiled aurora/third-party package, verified against its recorded provenance
-    (exact compiler, exact flags) before use. Anything unexpected falls back to building from source.
+    The shipped precompiled aurora/third-party/runtime package, verified against its recorded
+    provenance (exact compiler, exact flags, exact sources) before use. Anything unexpected falls
+    back to building from source.
     #>
     $package = Join-Path $DependenciesDirectory 'native_prebuilt'
     $provenancePath = Join-Path $package 'provenance.json'
@@ -84,11 +85,21 @@ function Resolve-NativePrebuiltDirectory([string]$DependenciesDirectory, [string
             Write-Host 'MKWCBUILD: The precompiled aurora package was built from different vendored third-party sources; building it from source'
             return ''
         }
+        # The package also carries the game-independent runtime (mkw_runtime_common,
+        # mkw_platform) compiled from runtime/, and runtime/CMakeLists.txt sets the
+        # per-target aurora/Crypto++ options too, so a runtime tree that moved on
+        # makes the whole package stale.
+        $recordedRuntime = $provenance.PSObject.Properties['RuntimeSourceFingerprint']
+        if ($null -eq $recordedRuntime -or
+            $recordedRuntime.Value -ne (Get-MkwRuntimeSourceFingerprint $RuntimeDirectory)) {
+            Write-Host 'MKWCBUILD: The precompiled aurora package was built from different runtime sources; building it from source'
+            return ''
+        }
     } catch {
         Write-Host "MKWCBUILD: The precompiled aurora package could not be validated ($($_.Exception.Message)); building it from source"
         return ''
     }
-    Write-Host 'MKWCBUILD: Using the precompiled aurora and third-party libraries'
+    Write-Host 'MKWCBUILD: Using the precompiled aurora, third-party and runtime libraries'
     return $package
 }
 
@@ -384,7 +395,8 @@ try {
         }
         $dependencies = Join-Path $Workspace 'Dependencies'
         $nativePrebuilt = Resolve-NativePrebuiltDirectory $dependencies $toolchainBin `
-            (Join-Path $Workspace 'aurora-main') (Join-Path $Workspace 'runtime\third_party')
+            (Join-Path $Workspace 'aurora-main') (Join-Path $Workspace 'runtime\third_party') `
+            (Join-Path $Workspace 'runtime')
         $configure = Get-MkwNativeConfigureArguments `
             -SourceDirectory (Join-Path $Workspace 'runtime') -BuildDirectory $build `
             -Ninja $ninja -CCompiler $cc -CxxCompiler $cxx -ResourceCompiler $windres `

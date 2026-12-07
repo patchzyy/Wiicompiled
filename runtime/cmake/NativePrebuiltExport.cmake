@@ -70,10 +70,12 @@ add_executable(mkw_np_probe EXCLUDE_FROM_ALL "${_mkw_np_probe_dir}/probe.cpp")
 set_target_properties(mkw_np_probe PROPERTIES UNITY_BUILD OFF)
 target_compile_features(mkw_np_probe PRIVATE cxx_std_20)
 # Exactly what mkw_runtime_common and the products link (PublicProducts.cmake)
-# with one deliberate exception: pugixml stays a locally compiled single
-# translation unit, so it must not enter this closure. The runtime's vendored
-# Crypto++ does join the harvest - ~150 translation units that are identical
-# for every user under the pinned toolchain and flag set.
+# with one deliberate exception: the runtime's own libraries (pugixml, platform,
+# libco) must not enter this closure, or their include paths and definitions
+# would be recorded as part of the aurora interface. They are harvested on their
+# own by mkw_np_export_runtime() below. The runtime's vendored Crypto++ does join
+# this closure - ~150 translation units that are identical for every user under
+# the pinned toolchain and flag set.
 target_link_libraries(mkw_np_probe PRIVATE
     aurora::gx aurora::pad aurora::si aurora::vi aurora::mtx
     mkw::cryptopp)
@@ -147,3 +149,72 @@ file(WRITE "${MKW_NATIVE_PREBUILT_EXPORT_DIR}/meta.txt"
     "library_targets=${_mkw_np_lib_targets_csv}\n")
 
 message(STATUS "Native prebuilt export: ${MKW_NATIVE_PREBUILT_EXPORT_DIR}")
+
+# The game-independent runtime half of the package, called from CMakeLists.txt once
+# cmake/RuntimeCommon.cmake has defined the runtime targets. It writes:
+#   runtime_targets.txt  "<target>|<archive>" for mkw_pugixml, mkw_platform and (Linux) mkw_libco;
+#   runtime_objects.txt  the mkw_runtime_common object files, one per line, in link order, or
+#                        nothing where those objects are tuned for the harvesting CPU (AArch64).
+# The targets become build dependencies of mkw_np_probe rather than link dependencies, so
+# building the probe compiles them while the probe/control command-line subtraction above still
+# records nothing but the aurora + Crypto++ interface.
+#
+# Nothing game-derived may ever enter the package, so every source of an exported target must sit
+# under runtime/src or runtime/third_party; translator output (data_sections_init.cpp and friends)
+# compiles in PublicProducts.cmake's mkw_runtime_generated, never here.
+function(mkw_np_export_runtime)
+    get_filename_component(_runtime_dir "${CMAKE_CURRENT_SOURCE_DIR}" ABSOLUTE)
+    set(_libraries mkw_pugixml mkw_platform)
+    if(TARGET mkw_libco)
+        list(APPEND _libraries mkw_libco)
+    endif()
+    set(_exported ${_libraries})
+    if(MKW_RUNTIME_COMMON_REDISTRIBUTABLE)
+        list(APPEND _exported mkw_runtime_common)
+    endif()
+
+    foreach(_target IN LISTS _exported)
+        get_target_property(_imported ${_target} IMPORTED)
+        if(_imported)
+            message(FATAL_ERROR "The prebuilt export cannot harvest the imported target ${_target}")
+        endif()
+        get_target_property(_sources ${_target} SOURCES)
+        foreach(_source IN LISTS _sources)
+            if(NOT IS_ABSOLUTE "${_source}")
+                set(_source "${_runtime_dir}/${_source}")
+            endif()
+            get_filename_component(_source "${_source}" ABSOLUTE)
+            string(FIND "${_source}" "${_runtime_dir}/src/" _in_src)
+            string(FIND "${_source}" "${_runtime_dir}/third_party/" _in_third_party)
+            if(NOT _in_src EQUAL 0 AND NOT _in_third_party EQUAL 0)
+                message(FATAL_ERROR
+                    "${_target} compiles ${_source}, which is outside runtime/src and "
+                    "runtime/third_party; it must not enter the redistributable package")
+            endif()
+        endforeach()
+    endforeach()
+
+    set(_target_lines "")
+    foreach(_target IN LISTS _libraries)
+        get_target_property(_type ${_target} TYPE)
+        if(NOT _type STREQUAL "STATIC_LIBRARY")
+            message(FATAL_ERROR "The prebuilt runtime library ${_target} is a ${_type}, not a static library")
+        endif()
+        string(APPEND _target_lines "${_target}|$<TARGET_LINKER_FILE:${_target}>\n")
+    endforeach()
+    file(GENERATE OUTPUT "${MKW_NATIVE_PREBUILT_EXPORT_DIR}/runtime_targets.txt"
+        CONTENT "${_target_lines}")
+
+    set(_object_lines "")
+    if(MKW_RUNTIME_COMMON_REDISTRIBUTABLE)
+        # TARGET_OBJECTS also lists clang's precompiled header (cmake_pch.hxx.pch), which is a
+        # compiler cache rather than a link input; only real object files ship.
+        set(_object_lines
+            "$<JOIN:$<FILTER:$<TARGET_OBJECTS:mkw_runtime_common>,INCLUDE,\\.(obj|o)$>,\n>\n")
+    endif()
+    file(GENERATE OUTPUT "${MKW_NATIVE_PREBUILT_EXPORT_DIR}/runtime_objects.txt"
+        CONTENT "${_object_lines}")
+
+    add_dependencies(mkw_np_probe ${_exported})
+    message(STATUS "Native prebuilt export includes the runtime: ${_exported}")
+endfunction()

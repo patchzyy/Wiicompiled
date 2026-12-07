@@ -118,6 +118,8 @@ internal static class TranslatorCppTestHarness
             #include "system_bridge.h"
             #include "ppc_runtime.h"
             #include "recomp_mod_loader.h"
+            #include "guest_sda_bases.h"
+            #include "RuntimeConfig.h"
 
             #include <csetjmp>
             #include <atomic>
@@ -133,6 +135,11 @@ internal static class TranslatorCppTestHarness
             thread_local uintptr_t g_sehLastExceptionAddress = 0;
             thread_local uintptr_t g_sehLastAccessedAddress = 0;
             thread_local uint32_t g_sehLastAccessType = 0;
+
+            // abi_bridge.cpp reads the SDA bases at link time; a product binds them in
+            // runtime/cmake/runtime_config_binding.cpp, this harness from the same header.
+            const uint32_t kGuestSda1Base = RuntimeConfig::SDA1_BASE;
+            const uint32_t kGuestSda2Base = RuntimeConfig::SDA2_BASE;
 
             void DebugTrackPcImpl(uint32_t) {}
             void DebugPumpAurora() {}

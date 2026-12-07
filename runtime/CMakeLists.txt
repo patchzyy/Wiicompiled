@@ -37,7 +37,7 @@ set(CMAKE_CXX_STANDARD 17)
 # branch on it and so cmake/NativePrebuilt.cmake is included after the names it
 # must provide are known.
 set(MKW_NATIVE_PREBUILT_DIR "" CACHE PATH
-    "Precompiled aurora/third-party package to link instead of building aurora-main")
+    "Precompiled aurora/third-party/runtime package to link instead of building aurora-main")
 # Maintainer-only counterpart: describe the configured aurora build so the
 # package can be harvested from it.
 set(MKW_NATIVE_PREBUILT_EXPORT_DIR "" CACHE PATH
@@ -50,14 +50,24 @@ set(MKW_NATIVE_PREBUILT_EXPORT_DIR "" CACHE PATH
 # consume this one definition.
 set(MKW_CRYPTOPP_INTERFACE_DEFINITIONS CRYPTOPP_DISABLE_ASM CRYPTOPP_NO_GLOBAL_BYTE)
 
+# A precompiled package can also carry the game-independent runtime libraries
+# (mkw_pugixml, mkw_platform, mkw_libco and the mkw_runtime_common objects).
+# Imported first, so each from-source definition below is skipped for a target
+# that already exists; see cmake/NativePrebuiltRuntime.cmake.
+if(MKW_NATIVE_PREBUILT_DIR)
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/NativePrebuiltRuntime.cmake")
+endif()
+
 # Riivolution XML is parsed with pugixml, matching the parser used by Dolphin.
 # The four upstream files from v1.15 (ee86beb30e4973f5feffe3ce63bfa4fbadf72f38)
 # are vendored so builds remain usable with FETCHCONTENT_FULLY_DISCONNECTED.
-add_library(mkw_pugixml STATIC third_party/pugixml/pugixml.cpp)
-add_library(mkw::pugixml ALIAS mkw_pugixml)
-target_include_directories(mkw_pugixml PUBLIC third_party/pugixml)
-target_compile_features(mkw_pugixml PUBLIC cxx_std_17)
-set_target_properties(mkw_pugixml PROPERTIES UNITY_BUILD OFF)
+if(NOT TARGET mkw_pugixml)
+    add_library(mkw_pugixml STATIC third_party/pugixml/pugixml.cpp)
+    add_library(mkw::pugixml ALIAS mkw_pugixml)
+    target_include_directories(mkw_pugixml PUBLIC third_party/pugixml)
+    target_compile_features(mkw_pugixml PUBLIC cxx_std_17)
+    set_target_properties(mkw_pugixml PROPERTIES UNITY_BUILD OFF)
+endif()
 
 # Linux guest-fiber scheduling (runtime/src/host_context.cpp) needs a symmetric
 # stackful-coroutine primitive to stand in for Win32 Fibers. libco's co_switch() transfers
@@ -66,7 +76,7 @@ set_target_properties(mkw_pugixml PROPERTIES UNITY_BUILD OFF)
 # Vendored from upstream (higan-emu/libco @ e18e09d, 2019-10-16, ISC license; valgrind.h is
 # separately BSD-style licensed, see third_party/libco/LICENSE). Windows keeps native Fibers
 # and macOS uses the project's x18-safe AArch64 assembly backend, so this target is Linux-only.
-if(MKW_PLATFORM_LINUX)
+if(MKW_PLATFORM_LINUX AND NOT TARGET mkw_libco)
     add_library(mkw_libco STATIC third_party/libco/libco.c)
     add_library(mkw::libco ALIAS mkw_libco)
     target_include_directories(mkw_libco PUBLIC third_party/libco)
@@ -117,7 +127,9 @@ set(MKW_CPPWINRT_INCLUDE_DIR "" CACHE PATH "Optional self-contained C++/WinRT in
 # uses. When set, aurora-main, its extern/ tree and the vendored Crypto++ are
 # not compiled at all; imported targets with the same names are wired up from
 # the package instead, so this project's own code compiles and links exactly
-# as before.
+# as before. A package that also carries the game-independent runtime replaces
+# mkw_runtime_common, mkw_platform, mkw_pugixml and mkw_libco the same way
+# (cmake/NativePrebuiltRuntime.cmake, included near the top of this file).
 set(MKW_AURORA_DIR "${CMAKE_CURRENT_LIST_DIR}/../aurora-main")
 
 # The translator's explicit float casts are PPC single-precision rounding points.
@@ -227,10 +239,10 @@ endif()
 # project definitions enter the directory scope. A directory-scoped definition
 # seeds the COMPILE_DEFINITIONS of targets as they are created, which means:
 #   * aurora-main and its third-party tree were added above -> unaffected;
-#   * mkw_runtime_common, the translated shard libraries and the products in
-#     cmake/PublicProducts.cmake are all created below (that file is include()d,
-#     not add_subdirectory()d, so it shares this directory scope) -> they pick
-#     the definitions up exactly as before.
+#   * mkw_runtime_common (cmake/RuntimeCommon.cmake), the translated shard
+#     libraries and the products in cmake/PublicProducts.cmake are all created
+#     below (those files are include()d, not add_subdirectory()d, so they share
+#     this directory scope) -> they pick the definitions up exactly as before.
 if(MKW_PROJECT_COMPILE_DEFINITIONS)
     add_compile_definitions(${MKW_PROJECT_COMPILE_DEFINITIONS})
 endif()
@@ -264,10 +276,12 @@ list(REMOVE_ITEM SOURCES ${MKW_BASE_PRODUCT_SOURCE} ${MKW_RETRO_REWIND_PRODUCT_S
 
 # This deliberately small library contains host services that are safe to
 # validate before guest memory and fiber work makes a full runtime build viable.
-add_library(mkw_platform STATIC "${MKW_PLATFORM_SOURCE}")
-target_include_directories(mkw_platform PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
-target_compile_features(mkw_platform PUBLIC cxx_std_17)
-set_target_properties(mkw_platform PROPERTIES UNITY_BUILD OFF)
+if(NOT TARGET mkw_platform)
+    add_library(mkw_platform STATIC "${MKW_PLATFORM_SOURCE}")
+    target_include_directories(mkw_platform PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
+    target_compile_features(mkw_platform PUBLIC cxx_std_17)
+    set_target_properties(mkw_platform PROPERTIES UNITY_BUILD OFF)
+endif()
 
 # Keep these independent from Aurora's BUILD_TESTING option: they validate the
 # project's host-platform contracts, not Aurora's third-party test suite.
@@ -348,10 +362,18 @@ endif()
 # this one manifest keeps configure independent of the 28k generated function
 # files and of optional Retro Rewind artifacts such as code.map.
 if(MKW_BUILD_PRODUCTS)
+    set(MKW_RUNTIME_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+    # The game-independent runtime needs no translation, so it is configured before the shard
+    # manifest is read: the prebuilt export below harvests it on a machine that has none.
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/RuntimeCommon.cmake")
+    if(TARGET mkw_np_probe)
+        mkw_np_export_runtime()
+    endif()
+
     set(MKW_TRANSLATED_SHARD_MANIFEST
         "${CMAKE_CURRENT_LIST_DIR}/../generated/build_shards/shards.cmake"
         CACHE FILEPATH "Translator-owned aggregate shard manifest")
-    # The prebuilt export only needs the aurora/third-party closure configured above, so a
+    # The prebuilt export only needs the aurora/third-party/runtime closure configured above, so a
     # packaging machine without a translation stops here instead of failing.
     if(MKW_NATIVE_PREBUILT_EXPORT_DIR AND NOT EXISTS "${MKW_TRANSLATED_SHARD_MANIFEST}")
         message(STATUS "No translator shard manifest; configuring the native prebuilt export only")
@@ -369,20 +391,14 @@ if(MKW_BUILD_PRODUCTS)
         "${MKW_PROFILE_SENSITIVE_CALLER_COUNT} profile-sensitive callers; "
         "${MKW_RETRO_REWIND_FUNCTION_COUNT} Retro Rewind functions")
 
-    set(MKW_RUNTIME_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}")
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/PublicProducts.cmake")
 else()
     if(MKW_PLATFORM_MACOS)
         # Compile-only audit of native runtime sources. It deliberately avoids
-        # translated products until their host dependencies are portable.
-        # These sources depend on generated/RuntimeConfig.h, which is emitted for
-        # a particular game by the translator and is intentionally unavailable
-        # in this platform-only configuration.
-        set(MKW_MACOS_NATIVE_AUDIT_SOURCES ${SOURCES})
-        list(REMOVE_ITEM MKW_MACOS_NATIVE_AUDIT_SOURCES
-            "${CMAKE_CURRENT_LIST_DIR}/src/abi_bridge.cpp"
-            "${CMAKE_CURRENT_LIST_DIR}/src/hle/os/os_alarm.cpp")
-        add_library(mkw_macos_native_compile OBJECT ${MKW_MACOS_NATIVE_AUDIT_SOURCES})
+        # translated products until their host dependencies are portable. Every
+        # runtime source is game-independent (the SDA bases arrive at link time
+        # through guest_sda_bases.h), so the whole runtime is audited.
+        add_library(mkw_macos_native_compile OBJECT ${SOURCES})
         target_include_directories(mkw_macos_native_compile PRIVATE
             "${CMAKE_CURRENT_LIST_DIR}/include" "${CMAKE_CURRENT_LIST_DIR}/src"
             "${CMAKE_CURRENT_LIST_DIR}/.." "${CMAKE_CURRENT_LIST_DIR}/../aurora-main/include")

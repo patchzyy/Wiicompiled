@@ -1,7 +1,8 @@
-# Builds the redistributable precompiled aurora + third-party package: aurora (~43% of local build
-# CPU time) and vendored Crypto++ are identical for every user, so this configures runtime/ like
+# Builds the redistributable precompiled aurora + third-party + runtime package: aurora (~43% of
+# local build CPU time), vendored Crypto++ and the game-independent runtime (mkw_runtime_common,
+# mkw_platform, mkw_pugixml) are identical for every user, so this configures runtime/ like
 # LocalBuild.ps1 (both dot-source NativeBuildFlags.ps1), builds just that closure, and harvests the
-# archives plus a generated CMake description into launcher/artifacts/dependencies/native_prebuilt.
+# archives plus generated CMake descriptions into launcher/artifacts/dependencies/native_prebuilt.
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$PortableToolsDirectory = 'launcher/artifacts/portable-tools',
@@ -89,7 +90,9 @@ try {
 
     # mkw_np_probe links exactly what mkw_runtime_common and the public products
     # link, so building it compiles the whole redistributable closure and nothing
-    # else - and a successful link proves the harvested archives are complete.
+    # else - and a successful link proves the harvested archives are complete. The
+    # game-independent runtime targets are build dependencies of the probe (not link
+    # dependencies), so they are compiled by the same command.
     Invoke-Checked $cmake @('--build', $stage, '--target', 'mkw_np_probe', '--parallel', "$Parallel") `
         'Building the aurora/third-party closure' -LogPrefix 'MKWNP'
 } finally {
@@ -213,7 +216,11 @@ function Copy-Harvested([string]$SourcePath, [string]$SubDirectory) {
     return "$SubDirectory/$name"
 }
 
-foreach ($name in ($targets.Keys | Sort-Object)) {
+# Ordinal, so the harvest order (and with it the generated description) never depends on the
+# culture of the PowerShell edition running this.
+[string[]]$targetNames = @($targets.Keys)
+[Array]::Sort($targetNames, [StringComparer]::Ordinal)
+foreach ($name in $targetNames) {
     $target = $targets[$name]
     if (-not (Test-Path -LiteralPath $target.LinkerFile -PathType Leaf)) {
         # Not part of the closure mkw_np_probe pulled in; deliberately not shipped.
@@ -345,6 +352,59 @@ $generatedText = ($generated -join "`r`n") + "`r`n"
 $generatedPath = Join-Path $package 'native_prebuilt.cmake'
 [IO.File]::WriteAllText($generatedPath, $generatedText, (New-Object Text.UTF8Encoding($false)))
 
+# ---------------------------------------------------------------------------
+# Harvest the game-independent runtime (see mkw_np_export_runtime in
+# runtime/cmake/NativePrebuiltExport.cmake). These are not part of the aurora
+# interface above; runtime/cmake/NativePrebuiltRuntime.cmake imports them with
+# hand-written interfaces that mirror their from-source definitions.
+# ---------------------------------------------------------------------------
+$runtimeLibraries = [Collections.Generic.List[string]]::new()
+foreach ($line in Get-Content -LiteralPath (Join-Path $exportDirectory 'runtime_targets.txt')) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $parts = $line -split '\|'
+    if ($parts.Count -ne 2) { throw "Malformed exported runtime target line: $line" }
+    $archive = Normalize $parts[1]
+    Assert-File $archive "Runtime library $($parts[0])"
+    $relative = Copy-Harvested $archive 'lib'
+    if ($relative -ne "lib/lib$($parts[0]).a") { throw "Runtime library $($parts[0]) was built as $relative" }
+    $runtimeLibraries.Add($parts[0])
+}
+foreach ($required in @('mkw_pugixml', 'mkw_platform')) {
+    if (-not $runtimeLibraries.Contains($required)) { throw "The runtime export did not include $required." }
+}
+# Object files, not an archive: the products link every one of them unconditionally,
+# in this order, exactly like the locally compiled object library they replace.
+$runtimeObjects = [Collections.Generic.List[string]]::new()
+[IO.Directory]::CreateDirectory((Join-Path $package 'lib\mkw_runtime_common')) | Out-Null
+foreach ($line in Get-Content -LiteralPath (Join-Path $exportDirectory 'runtime_objects.txt')) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $object = Normalize $line
+    Assert-File $object 'mkw_runtime_common object'
+    if ([IO.Path]::GetExtension($object) -ne '.obj') {
+        throw "The runtime export listed something other than an object file: $object"
+    }
+    # Defence in depth behind the CMake-side source check: translator output for a
+    # particular game must never ship.
+    if ([IO.Path]::GetFileName($object) -match 'data_sections_init|guest_symbol_table|runtime_config_binding') {
+        throw "A game-derived object reached the runtime harvest: $object"
+    }
+    $runtimeObjects.Add((Copy-Harvested $object 'lib/mkw_runtime_common'))
+}
+# Every Windows package is x86-64-v3, where the runtime objects are always redistributable.
+if ($runtimeObjects.Count -eq 0) { throw 'The runtime export produced no mkw_runtime_common objects.' }
+
+$runtimeGenerated = [Collections.Generic.List[string]]::new()
+$runtimeGenerated.Add('# Generated by launcher/Prepare-NativePrebuilt.ps1 - do not edit.')
+$runtimeGenerated.Add('#')
+$runtimeGenerated.Add('# The precompiled game-independent runtime, consumed by')
+$runtimeGenerated.Add('# runtime/cmake/NativePrebuiltRuntime.cmake. Paths are relative to the package.')
+$runtimeGenerated.Add('')
+$runtimeGenerated.Add((Format-CMakeBlock 'MKW_NP_RUNTIME_LIBRARIES' $runtimeLibraries.ToArray()).TrimEnd())
+$runtimeGenerated.Add((Format-CMakeBlock 'MKW_NP_RUNTIME_COMMON_OBJECTS' $runtimeObjects.ToArray()).TrimEnd())
+$runtimeGeneratedText = ($runtimeGenerated -join "`r`n") + "`r`n"
+[IO.File]::WriteAllText((Join-Path $package 'native_prebuilt_runtime.cmake'), $runtimeGeneratedText,
+    (New-Object Text.UTF8Encoding($false)))
+
 # --- Provenance ---
 # The pinned Dawn tree is what this harvest compiled against; without its digest the
 # consumer-side ABI check would silently pass on a mismatched Dawn.
@@ -366,13 +426,28 @@ if (-not $thirdPartySourceFingerprint) {
     throw "The vendored third-party tree could not be fingerprinted: $thirdPartyDirectory"
 }
 
-$contents = @(Get-ChildItem -LiteralPath $package -Recurse -File | ForEach-Object {
+# The precompiled runtime objects/archives are compiled from this tree, while the
+# products that link them compile their translated code here and on the user's
+# machine; recorded for the same reason as the two fingerprints above.
+$runtimeSourceFingerprint = Get-MkwRuntimeSourceFingerprint $runtimeSource
+if (-not $runtimeSourceFingerprint) {
+    throw "The runtime source tree could not be fingerprinted: $runtimeSource"
+}
+
+# Ordinal path order, like every other manifest here (Sort-Object is culture-aware).
+$contentPaths = [Collections.Generic.List[string]]::new()
+foreach ($file in Get-ChildItem -LiteralPath $package -Recurse -File) {
+    $contentPaths.Add($file.FullName.Substring($package.Length + 1).Replace('\', '/'))
+}
+$contentPaths.Sort([StringComparer]::Ordinal)
+$contents = @($contentPaths | ForEach-Object {
+    $file = Get-Item -LiteralPath (Join-Path $package $_.Replace('/', '\'))
     [pscustomobject][ordered]@{
-        Path = $_.FullName.Substring($package.Length + 1).Replace('\', '/')
-        Bytes = $_.Length
-        Sha256 = Get-MkwFileSha256 $_.FullName
+        Path = $_
+        Bytes = $file.Length
+        Sha256 = Get-MkwFileSha256 $file.FullName
     }
-} | Sort-Object Path)
+})
 
 $provenance = [ordered]@{
     SchemaVersion = 1
@@ -393,6 +468,7 @@ $provenance = [ordered]@{
     # release build and the local build can refuse a package aurora has outgrown.
     AuroraSourceFingerprint = $auroraSourceFingerprint
     ThirdPartySourceFingerprint = $thirdPartySourceFingerprint
+    RuntimeSourceFingerprint = $runtimeSourceFingerprint
     Sdl3Target = $meta['aurora_sdl3_target']
     HarvestedLibraryCount = @($linkerFileToReference.Keys).Count
     Contents = $contents
@@ -407,4 +483,5 @@ Write-Host ''
 Write-Host "Native prebuilt package: $package"
 Write-Host ("  files: {0}; size: {1:n1} MiB" -f $contents.Count, ($totalBytes / 1MB))
 Write-Host ("  archives: {0}; shared imports: {1}" -f (@(Get-ChildItem (Join-Path $package 'lib') -File).Count), $sharedImports.Count)
+Write-Host ("  runtime: {0}; {1} mkw_runtime_common objects" -f ($runtimeLibraries -join ', '), $runtimeObjects.Count)
 Write-Host ("  flag fingerprint: {0}" -f $provenance.FlagFingerprint)
