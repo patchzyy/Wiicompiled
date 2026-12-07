@@ -18,6 +18,8 @@
 #if defined(_WIN32)
 #include <intrin.h>
 #include <windows.h>
+#elif defined(__WIIU__)
+#include <coreinit/thread.h>
 #endif
 
 namespace PerfStats {
@@ -186,6 +188,10 @@ int64_t ThreadCpuTicks() noexcept {
 #if defined(_WIN32)
     ULONG64 cycles = 0;
     return QueryThreadCycleTime(GetCurrentThread(), &cycles) ? static_cast<int64_t>(cycles) : -1;
+#elif defined(__WIIU__)
+    // Cafe OS keeps per-thread core time in the OSThread itself. It excludes the slice the
+    // thread is running right now, so it trails by at most one scheduling quantum.
+    return static_cast<int64_t>(OSGetCurrentThread()->coreTimeConsumedNs);
 #else
     timespec ts{};
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {

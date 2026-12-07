@@ -14,6 +14,24 @@
 #include <sys/socket.h>
 #endif
 
+#if defined(__WIIU__)
+// wut's poll.h (over nsysnet) only defines the base events. The normal-band events are
+// their aliases, as on Linux; the priority-band ones have no Cafe OS counterpart, so they
+// are never requested and never reported.
+#ifndef POLLRDNORM
+#define POLLRDNORM POLLIN
+#endif
+#ifndef POLLWRNORM
+#define POLLWRNORM POLLOUT
+#endif
+#ifndef POLLRDBAND
+#define POLLRDBAND 0
+#endif
+#ifndef POLLWRBAND
+#define POLLWRBAND 0
+#endif
+#endif
+
 namespace NetworkPollContract {
 
 constexpr size_t kMaxDescriptors = 24;

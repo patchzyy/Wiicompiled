@@ -18,7 +18,6 @@
 #pragma once
 
 #include "isa/big_endian.h"
-#include "platform/thread_local.h"
 #include "nand_path.h"
 
 #include <cryptopp/eccrypto.h>
@@ -146,16 +145,20 @@ inline CryptoEcdsa::PrivateKey MakePrivateKey(const uint8_t* key) {
 
 inline EcSignature SignMessage(const uint8_t* key, const uint8_t* data, size_t size) {
     const CryptoEcdsa::PrivateKey privateKey = MakePrivateKey(key);
+#if defined(__WIIU__)
+    // Cafe OS has no entropy source Crypto++ can seed from (no AutoSeededRandomPool). RFC 6979
+    // derives the nonce from the key and the message digest instead, so no RNG is consulted;
+    // the result is an ordinary ECDSA signature that verifies exactly like a randomized one.
+    const CryptoPP::ECDSA_RFC6979<CryptoPP::EC2N, CryptoPP::SHA1>::Signer signer(privateKey);
+    CryptoPP::RandomNumberGenerator& random = CryptoPP::NullRNG();
+#else
     const CryptoEcdsa::Signer signer(privateKey);
+    thread_local CryptoPP::AutoSeededRandomPool random;
+#endif
     if (signer.SignatureLength() != EcSignature{}.size()) {
         throw std::runtime_error("Crypto++ returned an unexpected sect233r1 signature size");
     }
 
-#if MKW_EMULATED_TLS
-    MKW_TLS_LOCAL(CryptoPP::AutoSeededRandomPool, random);
-#else
-    thread_local CryptoPP::AutoSeededRandomPool random;
-#endif
     EcSignature signature{};
     const size_t written = signer.SignMessage(random, data, size, signature.data());
     if (written != signature.size()) {
