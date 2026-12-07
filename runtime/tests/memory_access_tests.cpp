@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -329,6 +330,11 @@ void TestSingleWideningUnderControl() {
     }
 }
 
+bool MaterializeFilledLine(void* user) {
+    std::memset(Memory::GetPointer(*static_cast<uint32_t*>(user), 32), 0xCC, 32);
+    return true;
+}
+
 void TestFlatZero32() {
     // 32-byte cache-line zeroing (dcbz): zeroes the aligned 32-byte block, masks
     // unaligned inputs down to the enclosing 32-byte boundary, leaves neighbors
@@ -355,6 +361,20 @@ void TestFlatZero32() {
         Require(Memory::Read32(uncached + 32u) == 0u && Memory::Read32(uncached + 60u) == 0u,
                 "FlatZero32 lost cached/uncached alias coherence");
     }
+
+    // A pending deferred read over the line must materialize before the zeroing,
+    // not afterwards on top of it.
+    uint32_t deferredLine = 0x80000600u;
+    Require(Memory::RegisterDeferredRead(deferredLine, 32, MaterializeFilledLine, &deferredLine) != 0,
+            "deferred line registration failed");
+    MemoryInline::FlatZero32(deferredLine + 8u);
+    Require(MemoryInline::ResolveDeferredReads(deferredLine, 32),
+            "deferred line resolution failed");
+    for (uint32_t offset = 0; offset < 32u; offset += 4u) {
+        Require(Memory::Read32(deferredLine + offset) == 0u,
+                "FlatZero32 left a pending deferred read to overwrite the zeroed line");
+    }
+    Memory::ClearDeferredReads();
 
     // Unmapped addresses must raise Memory::AccessViolation like memset_zero_32
     // instead of committing backing through the flat reservation fault handler.

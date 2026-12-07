@@ -650,6 +650,11 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteFloat64(uint32_t address, double value) {
 }
 
 MKW_MEMORY_NO_INLINE MKW_MEMORY_COLD inline void WriteZero32Slow(uint32_t alignedAddress) {
+    // These writes go through the host alias, which bypasses the guest view's
+    // deferred-read trap; materialize first so a later fault cannot overwrite
+    // the zeroed line with the pending copy.
+    if (g_deferredReadCoveredPages[alignedAddress >> kPageShift] != 0)
+        ResolveDeferredReads(alignedAddress, 32u);
     for (uint32_t offset = 0; offset < 32u; offset += 4u) {
         Memory::Write32(alignedAddress + offset, 0u);
     }
@@ -664,7 +669,7 @@ MKW_MEMORY_FORCE_INLINE void FlatZero32(uint32_t address) {
     const uint32_t aligned = address & ~31u;
     if (!GuestFlat::RequiresCheckedAccess()) [[likely]] {
         const uintptr_t encodedBias = g_fullWritablePageBias[aligned >> kPageShift];
-        if (encodedBias != 0) [[likely]] {
+        if (encodedBias != 0 && g_deferredReadCoveredPages[aligned >> kPageShift] == 0) [[likely]] {
             std::memset(reinterpret_cast<uint8_t*>((encodedBias - 1u) + aligned), 0, 32u);
             return;
         }
