@@ -3,12 +3,15 @@
 # Aurora's GX frontend (the Dolphin GX API, FIFO, command processor and register state)
 # and its gfx layer are compiled unchanged, against:
 #   * compat/    - stand-ins for {fmt}, Abseil, Tracy, xxHash and Dawn's WebGPU headers;
-#   * gx2/       - the GX2 implementation of that WebGPU subset (later steps).
+#   * gx2/       - the GX2 implementation of that WebGPU subset;
+#   * platform/  - Aurora's application layer on Wii U, in place of SDL3.
 # Aurora's SDL3 application layer is not built; the runtime drives Aurora through the
 # Wii U platform layer instead.
 #
 # Defines:
 #   aurora_wiiu_gx      - OBJECT library with Aurora's GX/gfx sources
+#   aurora_wiiu_backend - OBJECT library with the GX2 backend (gx2/) and the Wii U
+#                         platform layer (platform/: frame lifecycle, window, threads)
 #   MKW_AURORA_WIIU_INCLUDES / MKW_AURORA_WIIU_DEFINITIONS - for code including Aurora headers
 
 if(NOT DEFINED MKW_AURORA_DIR)
@@ -19,9 +22,53 @@ set(MKW_AURORA_WIIU_DIR "${CMAKE_CURRENT_LIST_DIR}")
 set(MKW_AURORA_WIIU_INCLUDES
     "${MKW_AURORA_WIIU_DIR}/compat"
     "${MKW_AURORA_DIR}/include")
-set(MKW_AURORA_WIIU_DEFINITIONS AURORA TARGET_PC=1 AURORA_ENABLE_GX)
+# Aurora names one of its GX extensions GX2SetPolygonOffset, which is also a real GX2
+# function in libgx2; renamed here so both can be linked.
+set(MKW_AURORA_WIIU_DEFINITIONS AURORA TARGET_PC=1 AURORA_ENABLE_GX
+    GX2SetPolygonOffset=AuroraGX2SetPolygonOffset)
 
-set(_mkw_aurora_lib "${MKW_AURORA_DIR}/lib")
+# --- Aurora's lib/ for a big-endian host ------------------------------------------------
+# Aurora assumes a little-endian host in a few places: it byte-swaps unconditionally when
+# it writes the GX FIFO and when it decodes big-endian texture data, so on the Wii U those
+# swaps turn correct data around. The aurora-main submodule stays untouched: its lib/ is
+# copied into the build tree, and in the files below those swaps become mkw_be_swap(),
+# which swaps on little-endian hosts only. Reading data whose endianness is tagged
+# (read_bits) already compares against std::endian::native and is left alone.
+set(MKW_AURORA_WIIU_LIB "${CMAKE_BINARY_DIR}/aurora-wiiu/lib")
+set(_mkw_be_files gx/fifo.hpp gx/fifo.cpp gx/texture.cpp gfx/texture_convert.cpp)
+file(GLOB_RECURSE _mkw_aurora_lib_files RELATIVE "${MKW_AURORA_DIR}/lib" "${MKW_AURORA_DIR}/lib/*")
+foreach(_file IN LISTS _mkw_aurora_lib_files)
+    set(_src "${MKW_AURORA_DIR}/lib/${_file}")
+    set(_dst "${MKW_AURORA_WIIU_LIB}/${_file}")
+    list(FIND _mkw_be_files "${_file}" _be_index)
+    if(_file STREQUAL "internal.hpp" OR NOT _be_index EQUAL -1)
+        file(READ "${_src}" _content)
+        if(_file STREQUAL "internal.hpp")
+            set(_anchor "template <typename T>\n  requires(std::is_trivially_copyable_v<T>)\nALWAYS_INLINE T unaligned_load")
+            string(REPLACE "\r\n" "\n" _content "${_content}")
+            string(FIND "${_content}" "${_anchor}" _at)
+            if(_at EQUAL -1)
+                message(FATAL_ERROR "aurora_wiiu.cmake: cannot place mkw_be_swap in lib/internal.hpp")
+            endif()
+            string(REPLACE "${_anchor}"
+                "// Wii U build: converts between the host and big endian (identity on big-endian hosts).\ntemplate <typename T>\nALWAYS_INLINE constexpr T mkw_be_swap(T val) noexcept {\n  if constexpr (std::endian::native == std::endian::big) {\n    return val;\n  } else {\n    return bswap(val);\n  }\n}\n\n${_anchor}"
+                _content "${_content}")
+        else()
+            string(FIND "${_content}" "bswap(" _at)
+            if(_at EQUAL -1)
+                message(FATAL_ERROR "aurora_wiiu.cmake: no bswap() left to patch in lib/${_file}")
+            endif()
+            string(REPLACE "bswap(" "mkw_be_swap(" _content "${_content}")
+        endif()
+        # Through a staging file, so an unchanged result keeps its timestamp.
+        file(WRITE "${CMAKE_BINARY_DIR}/aurora-wiiu/staging" "${_content}")
+        configure_file("${CMAKE_BINARY_DIR}/aurora-wiiu/staging" "${_dst}" COPYONLY)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_src}")
+    else()
+        configure_file("${_src}" "${_dst}" COPYONLY)
+    endif()
+endforeach()
+set(_mkw_aurora_lib "${MKW_AURORA_WIIU_LIB}")
 set(MKW_AURORA_WIIU_GX_SOURCES
     # Dolphin GX API
     ${_mkw_aurora_lib}/dolphin/gx/GXBump.cpp
@@ -43,6 +90,10 @@ set(MKW_AURORA_WIIU_GX_SOURCES
     ${_mkw_aurora_lib}/dolphin/gx/GXTransform.cpp
     ${_mkw_aurora_lib}/dolphin/gx/GXVert.cpp
     ${_mkw_aurora_lib}/dolphin/gx/GXAurora.cpp
+    # Dolphin VI (render mode -> frame buffer size)
+    ${_mkw_aurora_lib}/dolphin/vi/vi.cpp
+    # Logging
+    ${_mkw_aurora_lib}/logging.cpp
     # GX state, FIFO and command processor
     ${_mkw_aurora_lib}/gx/attr_fmt.cpp
     ${_mkw_aurora_lib}/gx/command_processor.cpp
@@ -61,6 +112,7 @@ set(MKW_AURORA_WIIU_GX_SOURCES
     ${_mkw_aurora_lib}/gfx/depth_peek.cpp
     ${_mkw_aurora_lib}/gfx/encoding.cpp
     ${_mkw_aurora_lib}/gfx/frame.cpp
+    ${_mkw_aurora_lib}/gfx/presentation.cpp
     ${_mkw_aurora_lib}/gfx/readback/copy_pack.cpp
     ${_mkw_aurora_lib}/gfx/readback/efb_gather.cpp
     ${_mkw_aurora_lib}/gfx/readback/gpu.cpp
@@ -101,3 +153,18 @@ target_compile_features(aurora_wiiu_gx PRIVATE cxx_std_23)
 target_compile_options(aurora_wiiu_gx PRIVATE -O2 -w)
 set_source_files_properties("${_mkw_aurora_lib}/gx/frame_interpolation.cpp"
     PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only")
+
+# The GX2 backend and the platform layer: our code, so warnings stay on.
+add_library(aurora_wiiu_backend OBJECT EXCLUDE_FROM_ALL
+    ${MKW_AURORA_WIIU_DIR}/gx2/gx2_commands.cpp
+    ${MKW_AURORA_WIIU_DIR}/gx2/gx2_objects.cpp
+    ${MKW_AURORA_WIIU_DIR}/gx2/gx2_system.cpp
+    ${MKW_AURORA_WIIU_DIR}/platform/aurora_wiiu.cpp
+    ${MKW_AURORA_WIIU_DIR}/platform/pipeline_cache_wiiu.cpp
+    ${MKW_AURORA_WIIU_DIR}/platform/platform_wiiu.cpp
+    ${MKW_AURORA_WIIU_DIR}/platform/webgpu_wiiu.cpp)
+target_include_directories(aurora_wiiu_backend BEFORE PRIVATE ${MKW_AURORA_WIIU_INCLUDES} "${_mkw_aurora_lib}")
+# thread_local= as for aurora_wiiu_gx: Aurora's headers declare the same variables.
+target_compile_definitions(aurora_wiiu_backend PRIVATE ${MKW_AURORA_WIIU_DEFINITIONS} thread_local=)
+target_compile_features(aurora_wiiu_backend PRIVATE cxx_std_23)
+target_compile_options(aurora_wiiu_backend PRIVATE -O2 -Wall -Wno-unused-function)
