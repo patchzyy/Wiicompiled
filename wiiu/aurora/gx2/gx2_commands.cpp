@@ -6,10 +6,13 @@
 
 #include <coreinit/cache.h>
 #include <gx2/clear.h>
+#include <gx2/draw.h>
 #include <gx2/event.h>
 #include <gx2/mem.h>
 #include <gx2/registers.h>
+#include <gx2/shaders.h>
 #include <gx2/state.h>
+#include <gx2/texture.h>
 
 #include <algorithm>
 #include <cstring>
@@ -31,16 +34,71 @@ void push(WGPURenderPassEncoderImpl* pass, Command command) { pass->encoder->com
 
 // --- Execution state (GX2 thread only) ---------------------------------------------------
 
+constexpr uint32_t MaxBindGroups = 4;
+constexpr uint32_t MaxVertexBuffers = 8;
+constexpr uint32_t MaxImmediateSize = 256;
+
 struct PassState {
   bool active = false;
   std::vector<wgpu::TextureView> colors;
   std::vector<wgpu::TextureView> resolveTargets;
   wgpu::TextureView depth;
   WGPURenderPipelineImpl* pipeline = nullptr;
+  // Pipeline whose shaders and state GX2 has; null after anything that changes GX2 state.
+  const WGPURenderPipelineImpl* boundPipeline = nullptr;
+  struct Group {
+    wgpu::BindGroup group;
+    std::vector<uint32_t> dynamicOffsets;
+  } groups[MaxBindGroups];
+  struct VertexBuffer {
+    wgpu::Buffer buffer;
+    uint64_t offset = 0, size = 0;
+  } vertexBuffers[MaxVertexBuffers];
+  wgpu::Buffer indexBuffer;
+  wgpu::IndexFormat indexFormat = wgpu::IndexFormat::Uint16;
+  uint64_t indexOffset = 0;
+  alignas(4) uint8_t immediates[MaxImmediateSize]{};
 };
 PassState g_pass;
 // GPU commands written since the last GX2Flush.
 bool g_gpuDirty = false;
+
+// --- Per-draw uniform data ---------------------------------------------------------------
+//
+// Immediates live in a ring the GPU reads from. Each draw takes 256 bytes (GX2's uniform
+// block alignment); when the ring wraps, the CPU waits for the GPU to have read all of it.
+
+constexpr uint32_t RingSize = 2 * 1024 * 1024;
+uint8_t* g_ring = nullptr;
+uint32_t g_ringPos = 0;
+
+uint8_t* ring_alloc(uint32_t size) {
+  size = (size + 255) & ~255u;
+  if (g_ring == nullptr) {
+    g_ring = static_cast<uint8_t*>(alloc_gpu(RingSize, GX2_UNIFORM_BLOCK_ALIGNMENT));
+    if (g_ring == nullptr) {
+      return nullptr;
+    }
+  }
+  if (g_ringPos + size > RingSize) {
+    GX2Flush();
+    g_gpuDirty = false;
+    GX2WaitTimeStamp(GX2GetLastSubmittedTimeStamp());
+    g_ringPos = 0;
+  }
+  uint8_t* out = g_ring + g_ringPos;
+  g_ringPos += size;
+  return out;
+}
+
+void swap_words(uint8_t* dst, const uint8_t* src, uint64_t size) {
+  for (uint64_t i = 0; i + 4 <= size; i += 4) {
+    uint32_t word;
+    std::memcpy(&word, src + i, 4);
+    word = __builtin_bswap32(word);
+    std::memcpy(dst + i, &word, 4);
+  }
+}
 
 uint32_t mip_extent(uint32_t extent, uint32_t level) { return std::max(1u, extent >> level); }
 
@@ -67,6 +125,18 @@ bool buffer_needs_sync(const WGPUBufferImpl& buffer) {
   return (buffer.usage & (U::Vertex | U::Index | U::Uniform | U::Storage | U::Indirect)) != U::None;
 }
 
+// Shaders read storage and uniform buffers as uniform blocks of 32-bit words. Which of the two
+// the CPU must store byte-swapped depends on how GX2 fetches uniform blocks (see
+// UniformsByteSwapped): host-written uniforms must read back as the values the CPU wrote,
+// storage buffers as the little-endian words of their bytes, as on desktop GPUs.
+bool stored_byte_swapped(const WGPUBufferImpl& buffer) {
+  using U = wgpu::BufferUsage;
+  if (UniformsByteSwapped) {
+    return (buffer.usage & U::Uniform) != U::None;
+  }
+  return (buffer.usage & U::Storage) != U::None;
+}
+
 void write_buffer(WGPUBufferImpl& dst, uint64_t offset, const void* data, uint64_t size) {
   if (offset + size > dst.size) {
     log("gx2: buffer write out of range ('%s', %llu + %llu > %llu)", dst.label.c_str(),
@@ -77,7 +147,11 @@ void write_buffer(WGPUBufferImpl& dst, uint64_t offset, const void* data, uint64
   if (buffer_needs_sync(dst)) {
     before_cpu_write();
   }
-  std::memcpy(dst.data + offset, data, size);
+  if (stored_byte_swapped(dst)) {
+    swap_words(dst.data + offset, static_cast<const uint8_t*>(data), size);
+  } else {
+    std::memcpy(dst.data + offset, data, size);
+  }
   after_cpu_buffer_write(dst.data + offset, size);
 }
 
@@ -173,6 +247,7 @@ void begin_render_pass(const cmd::BeginRenderPass& command) {
     // GX2's clears draw with their own state.
     restore_context_state();
   }
+  g_pass.boundPipeline = nullptr;
   for (size_t i = 0; i < g_pass.colors.size(); ++i) {
     GX2SetColorBuffer(&g_pass.colors[i].Get()->color, static_cast<GX2RenderTarget>(GX2_RENDER_TARGET_0 + i));
   }
@@ -224,9 +299,26 @@ struct Executor {
   void operator()(const cmd::BeginRenderPass& c) const { begin_render_pass(c); }
   void operator()(const cmd::EndRenderPass&) const { end_render_pass(); }
   void operator()(const cmd::SetPipeline& c) const { g_pass.pipeline = c.pipeline.Get(); }
-  void operator()(const cmd::SetBindGroup&) const {}
-  void operator()(const cmd::SetVertexBuffer&) const {}
-  void operator()(const cmd::SetIndexBuffer&) const {}
+  void operator()(const cmd::SetBindGroup& c) const {
+    if (c.index < MaxBindGroups) {
+      g_pass.groups[c.index] = {c.group, c.dynamicOffsets};
+    }
+  }
+  void operator()(const cmd::SetVertexBuffer& c) const {
+    if (c.slot < MaxVertexBuffers) {
+      g_pass.vertexBuffers[c.slot] = {c.buffer, c.offset, c.size};
+    }
+  }
+  void operator()(const cmd::SetIndexBuffer& c) const {
+    g_pass.indexBuffer = c.buffer;
+    g_pass.indexFormat = c.format;
+    g_pass.indexOffset = c.offset;
+  }
+  void operator()(const cmd::SetImmediates& c) const {
+    if (c.offset + c.data.size() <= MaxImmediateSize) {
+      std::memcpy(g_pass.immediates + c.offset, c.data.data(), c.data.size());
+    }
+  }
   void operator()(const cmd::SetViewport& c) const {
     GX2SetViewport(c.x, c.y, c.width, c.height, c.minDepth, c.maxDepth);
   }
@@ -236,8 +328,22 @@ struct Executor {
                              static_cast<float>(c.color.b), static_cast<float>(c.color.a));
   }
   void operator()(const cmd::SetStencilReference&) const {}
-  void operator()(const cmd::Draw&) const { draw(); }
-  void operator()(const cmd::DrawIndexed&) const { draw(); }
+  void operator()(const cmd::Draw& c) const {
+    if (prepare_draw()) {
+      GX2DrawEx(g_pass.pipeline->primitive, c.vertexCount, c.firstVertex, c.instanceCount);
+    }
+  }
+  void operator()(const cmd::DrawIndexed& c) const {
+    auto* indices = g_pass.indexBuffer.Get();
+    if (indices == nullptr || !prepare_draw()) {
+      return;
+    }
+    const bool u32 = g_pass.indexFormat == wgpu::IndexFormat::Uint32;
+    const uint8_t* base = indices->data + g_pass.indexOffset + uint64_t{c.firstIndex} * (u32 ? 4 : 2);
+    // Index buffers hold host-endian (big-endian) indices.
+    GX2DrawIndexedEx(g_pass.pipeline->primitive, c.indexCount, u32 ? GX2_INDEX_TYPE_U32 : GX2_INDEX_TYPE_U16, base,
+                     static_cast<uint32_t>(c.baseVertex), c.instanceCount);
+  }
   void operator()(const cmd::Dispatch&) const { log_unimplemented("compute dispatch"); }
   void operator()(const cmd::CopyBufferToBuffer& c) const {
     auto* src = c.src.Get();
@@ -290,13 +396,168 @@ struct Executor {
     }
   }
 
-  static void draw() {
-    g_counters.draws.fetch_add(1, std::memory_order_relaxed);
-    if (g_pass.pipeline == nullptr || !g_pass.pipeline->runnable) {
-      g_counters.skippedDraws.fetch_add(1, std::memory_order_relaxed);
-      return;
+  static const WGPUBindGroupImpl::Entry* find_entry(uint32_t group, uint32_t binding, uint32_t& dynamicOffset) {
+    dynamicOffset = 0;
+    if (group >= MaxBindGroups) {
+      return nullptr;
     }
-    // GX2 draws arrive with the shader generator (CafeGLSL) in the next step.
+    const auto& bound = g_pass.groups[group];
+    const auto* impl = bound.group.Get();
+    if (impl == nullptr) {
+      return nullptr;
+    }
+    // Dynamic offsets come in binding order of the layout's dynamic entries.
+    if (const auto* layout = impl->layout.Get()) {
+      uint32_t index = 0;
+      bool dynamic = false;
+      for (const auto& entry : layout->entries) {
+        if (!entry.buffer.hasDynamicOffset) {
+          continue;
+        }
+        if (entry.binding < binding) {
+          ++index;
+        } else if (entry.binding == binding) {
+          dynamic = true;
+        }
+      }
+      if (dynamic && index < bound.dynamicOffsets.size()) {
+        dynamicOffset = bound.dynamicOffsets[index];
+      }
+    }
+    for (const auto& entry : impl->entries) {
+      if (entry.binding == binding) {
+        return &entry;
+      }
+    }
+    return nullptr;
+  }
+
+  static const GX2Sampler& default_sampler() {
+    static GX2Sampler sampler = [] {
+      GX2Sampler s{};
+      GX2InitSampler(&s, GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_XY_FILTER_MODE_POINT);
+      return s;
+    }();
+    return sampler;
+  }
+
+  static void set_uniform_block(bool pixel, uint32_t location, uint32_t size, const void* data) {
+    if (pixel) {
+      GX2SetPixelUniformBlock(location, size, data);
+    } else {
+      GX2SetVertexUniformBlock(location, size, data);
+    }
+  }
+
+  // Binds what the current pipeline reads; false skips the draw.
+  static bool prepare_draw() {
+    g_counters.draws.fetch_add(1, std::memory_order_relaxed);
+    auto* pipeline = g_pass.pipeline;
+    if (pipeline == nullptr || !pipeline->runnable) {
+      g_counters.skippedDraws.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    if (g_pass.boundPipeline != pipeline) {
+      bind_render_pipeline(*pipeline);
+      g_pass.boundPipeline = pipeline;
+    }
+
+    // Windows rebase their immediate field; the shaders see the patched copy.
+    alignas(4) uint8_t immediates[MaxImmediateSize];
+    std::memcpy(immediates, g_pass.immediates, sizeof(immediates));
+    for (const auto& block : pipeline->uniformBlocks) {
+      using Source = UniformBlockBinding::Source;
+      if (block.source == Source::Immediates) {
+        continue;
+      }
+      uint32_t dynamicOffset = 0;
+      const auto* entry = find_entry(block.group, block.binding, dynamicOffset);
+      const auto* buffer = entry != nullptr ? entry->buffer.Get() : nullptr;
+      if (buffer == nullptr) {
+        log_unimplemented("draw with an unbound uniform or storage buffer");
+        g_counters.skippedDraws.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+      const uint64_t start = entry->offset + dynamicOffset;
+      uint64_t available = std::min<uint64_t>(entry->size, buffer->size - std::min(buffer->size, start));
+      const uint8_t* data = buffer->data + start;
+      if (block.source == Source::Window && block.immOffset >= 0 &&
+          static_cast<uint32_t>(block.immOffset) + 4 <= MaxImmediateSize) {
+        uint32_t value;
+        std::memcpy(&value, g_pass.immediates + block.immOffset, 4);
+        const uint64_t base = (uint64_t{value} * block.immUnit) & ~uint64_t{255};
+        const uint32_t patched = value - static_cast<uint32_t>(base / block.immUnit);
+        std::memcpy(immediates + block.immOffset, &patched, 4);
+        data += base;
+        available = base < available ? available - base : 0;
+      }
+      const uint32_t size = static_cast<uint32_t>(std::min<uint64_t>(available, block.size)) & ~15u;
+      if (size == 0) {
+        g_counters.skippedDraws.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+      set_uniform_block(block.pixel, block.location, size, data);
+    }
+    uint8_t* immediateBlock = nullptr;
+    for (const auto& block : pipeline->uniformBlocks) {
+      if (block.source != UniformBlockBinding::Source::Immediates) {
+        continue;
+      }
+      if (immediateBlock == nullptr) {
+        immediateBlock = ring_alloc(MaxImmediateSize);
+        if (immediateBlock == nullptr) {
+          return false;
+        }
+        if (UniformsByteSwapped) {
+          swap_words(immediateBlock, immediates, MaxImmediateSize);
+        } else {
+          std::memcpy(immediateBlock, immediates, MaxImmediateSize);
+        }
+        // CPU flush and GPU invalidate; Cemu also only re-reads uniform memory it was told about.
+        GX2Invalidate(static_cast<GX2InvalidateMode>(GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_UNIFORM_BLOCK),
+                      immediateBlock, MaxImmediateSize);
+      }
+      set_uniform_block(block.pixel, block.location, std::max<uint32_t>(16, (pipeline->immediateSize + 15) & ~15u),
+                        immediateBlock);
+    }
+
+    for (const auto& binding : pipeline->samplers) {
+      uint32_t unused = 0;
+      const auto* textureEntry = find_entry(binding.textureGroup, binding.textureBinding, unused);
+      const auto* view = textureEntry != nullptr ? textureEntry->textureView.Get() : nullptr;
+      if (view == nullptr || !view->hasTexture) {
+        log_unimplemented("draw that samples a missing or depth texture");
+        g_counters.skippedDraws.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+      const GX2Sampler* sampler = &default_sampler();
+      if (binding.samplerBinding != UINT32_MAX) {
+        const auto* samplerEntry = find_entry(binding.samplerGroup, binding.samplerBinding, unused);
+        if (samplerEntry != nullptr && samplerEntry->sampler) {
+          sampler = &samplerEntry->sampler.Get()->sampler;
+        }
+      }
+      if (binding.pixel) {
+        GX2SetPixelTexture(&view->gx2Texture, binding.location);
+        GX2SetPixelSampler(sampler, binding.location);
+      } else {
+        GX2SetVertexTexture(&view->gx2Texture, binding.location);
+        GX2SetVertexSampler(sampler, binding.location);
+      }
+    }
+
+    for (const auto& vb : pipeline->vertexBuffers) {
+      const auto& bound = g_pass.vertexBuffers[vb.slot];
+      auto* buffer = bound.buffer.Get();
+      if (buffer == nullptr) {
+        g_counters.skippedDraws.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+      const uint64_t size = bound.size == WGPU_WHOLE_SIZE ? buffer->size - bound.offset : bound.size;
+      GX2SetAttribBuffer(vb.slot, static_cast<uint32_t>(size), vb.stride, buffer->data + bound.offset);
+    }
+    g_gpuDirty = true;
+    return true;
   }
 };
 
@@ -469,8 +730,9 @@ void RenderPassEncoder::SetStencilReference(uint32_t reference) const {
   push(mHandle, cmd::SetStencilReference{reference});
 }
 
-void RenderPassEncoder::SetImmediates(uint32_t, void const*, size_t) const {
-  log_unimplemented("RenderPassEncoder::SetImmediates");
+void RenderPassEncoder::SetImmediates(uint32_t offset, void const* data, size_t size) const {
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  push(mHandle, cmd::SetImmediates{offset, std::vector<uint8_t>(bytes, bytes + size)});
 }
 
 void RenderPassEncoder::Draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex,

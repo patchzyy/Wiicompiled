@@ -14,7 +14,9 @@
 
 #include <webgpu/webgpu_cpp.h>
 
+#include <gx2/enum.h>
 #include <gx2/sampler.h>
+#include <gx2/shaders.h>
 #include <gx2/surface.h>
 #include <gx2/texture.h>
 
@@ -162,20 +164,72 @@ struct WGPUPipelineLayoutImpl : mkw::gx2::Object {
 
 struct WGPUShaderModuleImpl : mkw::gx2::Object {
   std::string label;
-  bool wgsl = false; // WGSL source, which the GX2 backend cannot run
-  std::string vertexGlsl;
-  std::string fragmentGlsl;
+  std::string wgsl; // translated to GLSL per pipeline (see gx2_pipeline.cpp)
 };
 
+namespace mkw::gx2 {
+// A uniform block a pipeline's shaders read, and where its data comes from at draw time.
+struct UniformBlockBinding {
+  enum class Source : uint8_t {
+    Uniform,    // a var<uniform> buffer binding (with its dynamic offset)
+    Window,     // a window on a storage buffer binding, rebased per draw
+    Immediates, // the pipeline's immediate data
+  };
+  Source source = Source::Uniform;
+  bool pixel = false;    // pixel shader, else vertex shader
+  uint32_t location = 0; // GX2 uniform block slot
+  uint32_t group = 0, binding = 0;
+  int32_t immOffset = -1; // Window: immediate field it starts from, -1 = buffer start
+  uint32_t immUnit = 1;
+  uint32_t size = 0; // bytes the shader declares
+};
+struct SamplerBinding {
+  bool pixel = false;
+  uint32_t location = 0;
+  uint32_t textureGroup = 0, textureBinding = 0;
+  uint32_t samplerGroup = 0, samplerBinding = UINT32_MAX; // UINT32_MAX: default sampler
+};
+struct VertexBufferBinding {
+  uint32_t slot = 0;
+  uint32_t stride = 0;
+};
+struct BlendTarget {
+  bool enable = false;
+  GX2BlendMode colorSrc = GX2_BLEND_MODE_ONE, colorDst = GX2_BLEND_MODE_ZERO;
+  GX2BlendCombineMode colorOp = GX2_BLEND_COMBINE_MODE_ADD;
+  GX2BlendMode alphaSrc = GX2_BLEND_MODE_ONE, alphaDst = GX2_BLEND_MODE_ZERO;
+  GX2BlendCombineMode alphaOp = GX2_BLEND_COMBINE_MODE_ADD;
+  GX2ChannelMask mask = GX2_CHANNEL_MASK_RGBA;
+};
+} // namespace mkw::gx2
+
 struct WGPURenderPipelineImpl : mkw::gx2::Object {
+  ~WGPURenderPipelineImpl() override;
   std::string label;
   wgpu::PipelineLayout layout;
-  wgpu::ShaderModule vertexModule;
-  wgpu::ShaderModule fragmentModule;
   wgpu::PrimitiveTopology topology = wgpu::PrimitiveTopology::TriangleList;
-  // Set once GX2 shaders exist for the pipeline (CafeGLSL, a later step); until then
-  // draws with it are skipped.
+  // Set once CafeGLSL compiled the shaders; draws with a pipeline that failed are skipped.
   bool runnable = false;
+
+  GX2ShaderMode shaderMode = GX2_SHADER_MODE_UNIFORM_BLOCK;
+  GX2VertexShader* vertexShader = nullptr;
+  GX2PixelShader* pixelShader = nullptr;
+  void* vertexProgram = nullptr; // our MEM2 copies of the shader programs
+  void* pixelProgram = nullptr;
+  GX2FetchShader fetchShader{};
+  void* fetchProgram = nullptr;
+  std::vector<mkw::gx2::UniformBlockBinding> uniformBlocks;
+  std::vector<mkw::gx2::SamplerBinding> samplers;
+  std::vector<mkw::gx2::VertexBufferBinding> vertexBuffers;
+  uint32_t immediateSize = 0;
+
+  GX2PrimitiveMode primitive = GX2_PRIMITIVE_MODE_TRIANGLES;
+  GX2FrontFace frontFace = GX2_FRONT_FACE_CCW;
+  bool cullFront = false, cullBack = false;
+  bool depthTest = false, depthWrite = false;
+  GX2CompareFunction depthCompare = GX2_COMPARE_FUNC_ALWAYS;
+  uint32_t targetCount = 0;
+  mkw::gx2::BlendTarget targets[8];
 };
 
 struct WGPUComputePipelineImpl : mkw::gx2::Object {
@@ -251,6 +305,10 @@ struct SetBlendConstant {
 struct SetStencilReference {
   uint32_t reference;
 };
+struct SetImmediates {
+  uint32_t offset;
+  std::vector<uint8_t> data;
+};
 struct Draw {
   uint32_t vertexCount, instanceCount, firstVertex, firstInstance;
 };
@@ -308,7 +366,7 @@ struct Present {
 struct Command
     : std::variant<cmd::BeginRenderPass, cmd::EndRenderPass, cmd::SetPipeline, cmd::SetBindGroup,
                    cmd::SetVertexBuffer, cmd::SetIndexBuffer, cmd::SetViewport, cmd::SetScissor,
-                   cmd::SetBlendConstant, cmd::SetStencilReference, cmd::Draw, cmd::DrawIndexed, cmd::Dispatch,
+                   cmd::SetBlendConstant, cmd::SetStencilReference, cmd::SetImmediates, cmd::Draw, cmd::DrawIndexed, cmd::Dispatch,
                    cmd::CopyBufferToBuffer, cmd::WriteBuffer, cmd::CopyBufferToTexture, cmd::WriteTexture,
                    cmd::CopyTextureToBuffer, cmd::CopyTextureToTexture, cmd::ClearBuffer, cmd::Present> {
   using variant::variant;
@@ -316,6 +374,15 @@ struct Command
 
 // Executes one command list on the GX2 thread (gx2_commands.cpp).
 void execute(const CommandList& list);
+
+// --- Pipelines (gx2_pipeline.cpp) ----------------------------------------------------------
+
+// Compiles the pipeline's WGSL through the translator and CafeGLSL; sets `runnable`.
+void build_render_pipeline(WGPURenderPipelineImpl& pipeline, const wgpu::RenderPipelineDescriptor& descriptor);
+// Binds the shaders and the fixed-function state of a pipeline (GX2 thread).
+void bind_render_pipeline(const WGPURenderPipelineImpl& pipeline);
+// Whether uniform buffers must be stored byte-swapped for the GPU (see gx2_pipeline.cpp).
+extern const bool UniformsByteSwapped;
 // GX2 thread state the executor needs from gx2_system.cpp.
 void restore_context_state();
 void present_texture(const WGPUTextureImpl& texture);

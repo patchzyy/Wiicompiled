@@ -13,6 +13,7 @@
 #   aurora_wiiu_backend - OBJECT library with the GX2 backend (gx2/) and the Wii U
 #                         platform layer (platform/: frame lifecycle, window, threads)
 #   MKW_AURORA_WIIU_INCLUDES / MKW_AURORA_WIIU_DEFINITIONS - for code including Aurora headers
+#   MKW_AURORA_WIIU_LIBRARIES - what an executable with these objects links (CafeGLSL)
 
 if(NOT DEFINED MKW_AURORA_DIR)
     message(FATAL_ERROR "aurora_wiiu.cmake: set MKW_AURORA_DIR first")
@@ -158,6 +159,7 @@ set_source_files_properties("${_mkw_aurora_lib}/gx/frame_interpolation.cpp"
 add_library(aurora_wiiu_backend OBJECT EXCLUDE_FROM_ALL
     ${MKW_AURORA_WIIU_DIR}/gx2/gx2_commands.cpp
     ${MKW_AURORA_WIIU_DIR}/gx2/gx2_objects.cpp
+    ${MKW_AURORA_WIIU_DIR}/gx2/gx2_pipeline.cpp
     ${MKW_AURORA_WIIU_DIR}/gx2/gx2_system.cpp
     ${MKW_AURORA_WIIU_DIR}/gx2/wgsl_glsl.cpp
     ${MKW_AURORA_WIIU_DIR}/platform/aurora_wiiu.cpp
@@ -167,5 +169,9 @@ add_library(aurora_wiiu_backend OBJECT EXCLUDE_FROM_ALL
 target_include_directories(aurora_wiiu_backend BEFORE PRIVATE ${MKW_AURORA_WIIU_INCLUDES} "${_mkw_aurora_lib}")
 # thread_local= as for aurora_wiiu_gx: Aurora's headers declare the same variables.
 target_compile_definitions(aurora_wiiu_backend PRIVATE ${MKW_AURORA_WIIU_DEFINITIONS} thread_local=)
+# The backend compiles shaders at run time with CafeGLSL (Mesa's r600 compiler for Latte).
+find_package(cafeglsl CONFIG REQUIRED)
+target_link_libraries(aurora_wiiu_backend PRIVATE cafeglsl::cafeglsl)
+set(MKW_AURORA_WIIU_LIBRARIES cafeglsl::cafeglsl)
 target_compile_features(aurora_wiiu_backend PRIVATE cxx_std_23)
 target_compile_options(aurora_wiiu_backend PRIVATE -O2 -Wall -Wno-unused-function)

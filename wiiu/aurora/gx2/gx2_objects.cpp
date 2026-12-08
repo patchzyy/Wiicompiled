@@ -345,12 +345,7 @@ RenderPipeline Device::CreateRenderPipeline(RenderPipelineDescriptor const* desc
   auto* pipeline = new WGPURenderPipelineImpl;
   pipeline->label = to_string(descriptor->label);
   pipeline->layout = descriptor->layout;
-  pipeline->vertexModule = descriptor->vertex.module;
-  if (descriptor->fragment != nullptr) {
-    pipeline->fragmentModule = descriptor->fragment->module;
-  }
-  pipeline->topology = descriptor->primitive.topology;
-  pipeline->runnable = false;
+  mkw::gx2::build_render_pipeline(*pipeline, *descriptor);
   return RenderPipeline::Acquire(pipeline);
 }
 
@@ -382,11 +377,7 @@ ShaderModule Device::CreateShaderModule(ShaderModuleDescriptor const* descriptor
   module->label = to_string(descriptor->label);
   for (const ChainedStruct* chain = descriptor->nextInChain; chain != nullptr; chain = chain->nextInChain) {
     if (chain->sType == SType::ShaderSourceWGSL) {
-      module->wgsl = true;
-    } else if (chain->sType == SType::Other) {
-      const auto* glsl = static_cast<const ShaderSourceGLSL*>(chain);
-      module->vertexGlsl = std::string(std::string_view(glsl->vertexCode));
-      module->fragmentGlsl = std::string(std::string_view(glsl->fragmentCode));
+      module->wgsl = std::string(std::string_view(static_cast<const ShaderSourceWGSL*>(chain)->code));
     }
   }
   return ShaderModule::Acquire(module);
