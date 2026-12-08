@@ -21,8 +21,11 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <vector>
 
 struct SDL_Gamepad {
   u32 port = 0;
@@ -162,6 +165,64 @@ void MergeVpad(SDL_Gamepad& pad, const VPADStatus& status) {
   pad.accel[2] = -status.accelerometer.acc.y * kGravity;
 }
 
+// Development aid: autoinput.txt next to the app presses buttons on port 0 at set times, so a
+// test run can walk through menus without anyone holding a controller. Each line is
+// "<seconds since the first poll> <A|B|X|Y|START|UP|DOWN|LEFT|RIGHT> [hold ms, default 150]".
+struct ScriptedPress {
+  float at = 0.f;
+  float until = 0.f;
+  u32 button = 0;
+};
+
+const std::vector<ScriptedPress>& Script() {
+  static const std::vector<ScriptedPress> script = [] {
+    std::vector<ScriptedPress> out;
+    std::FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/autoinput.txt", "r");
+    if (file == nullptr) {
+      return out;
+    }
+    char name[16];
+    float at = 0.f;
+    char line[128];
+    while (std::fgets(line, sizeof(line), file) != nullptr) {
+      int holdMs = 150;
+      if (std::sscanf(line, "%f %15s %d", &at, name, &holdMs) < 2) {
+        continue;
+      }
+      static const std::pair<const char*, SDL_GamepadButton> names[] = {
+          {"A", SDL_GAMEPAD_BUTTON_EAST},          {"B", SDL_GAMEPAD_BUTTON_SOUTH},
+          {"X", SDL_GAMEPAD_BUTTON_NORTH},         {"Y", SDL_GAMEPAD_BUTTON_WEST},
+          {"START", SDL_GAMEPAD_BUTTON_START},     {"UP", SDL_GAMEPAD_BUTTON_DPAD_UP},
+          {"DOWN", SDL_GAMEPAD_BUTTON_DPAD_DOWN},  {"LEFT", SDL_GAMEPAD_BUTTON_DPAD_LEFT},
+          {"RIGHT", SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+      };
+      for (const auto& [text, button] : names) {
+        if (std::strcmp(text, name) == 0) {
+          out.push_back({at, at + holdMs / 1000.f, Bit(button)});
+        }
+      }
+    }
+    std::fclose(file);
+    return out;
+  }();
+  return script;
+}
+
+void ApplyScript(SDL_Gamepad& pad) {
+  const auto& script = Script();
+  if (script.empty()) {
+    return;
+  }
+  static const OSTime start = OSGetSystemTime();
+  const float now = static_cast<float>(OSTicksToMilliseconds(OSGetSystemTime() - start)) / 1000.f;
+  for (const auto& press : script) {
+    if (now >= press.at && now < press.until) {
+      pad.buttons |= press.button;
+      pad.connected = true;
+    }
+  }
+}
+
 void PollLocked() {
   for (u32 port = 0; port < PAD_CHANMAX; ++port) {
     SDL_Gamepad& pad = g_pads[port];
@@ -178,6 +239,7 @@ void PollLocked() {
   if (VPADRead(VPAD_CHAN_0, &vpad, 1, &vpadError) > 0 && vpadError == VPAD_READ_SUCCESS) {
     MergeVpad(g_pads[0], vpad);
   }
+  ApplyScript(g_pads[0]);
   for (u32 chan = 0; chan < PAD_CHANMAX; ++chan) {
     KPADStatus kpad{};
     KPADError kpadError = KPAD_ERROR_OK;
