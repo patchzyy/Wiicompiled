@@ -15,6 +15,7 @@
 #include <gx2/texture.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <unordered_set>
@@ -167,6 +168,33 @@ uint8_t* level_base(const GX2Surface& surface, uint32_t level) {
   return mipmaps + surface.mipLevelOffset[level - 1];
 }
 
+uint32_t next_pow2(uint32_t v) {
+  uint32_t p = 1;
+  while (p < v) {
+    p <<= 1;
+  }
+  return p;
+}
+
+// Row pitch, in elements (texels or 4x4 blocks), of a mip level of a LINEAR_ALIGNED surface.
+// GX2 keeps only level 0's pitch; the others follow its address library: a level above 0 has
+// its width rounded up to a power of two, and every pitch is aligned to a 256-byte pipe
+// interleave, but to no fewer than 64 elements.
+uint32_t level_pitch(const GX2Surface& surface, const FormatInfo& info, uint32_t level) {
+  if (level == 0) {
+    return surface.pitch;
+  }
+  uint32_t width = std::max(surface.width >> level, 1u);
+  if (info.blockSize > 1) {
+    const uint32_t base = (surface.width + 3) & ~3u;
+    width = std::max(next_pow2(std::max(base >> level, 1u)) / info.blockSize, 1u);
+  } else {
+    width = next_pow2(width);
+  }
+  const uint32_t align = std::max(64u, 256u / info.blockBytes);
+  return (width + align - 1) / align * align;
+}
+
 // Uploads tightly described texel rows into a linear texture (see CreateTexture).
 void write_texture(const wgpu::TexelCopyTextureInfo& dst, const uint8_t* data, const wgpu::TexelCopyBufferLayout& layout,
                    const wgpu::Extent3D& size) {
@@ -179,17 +207,20 @@ void write_texture(const wgpu::TexelCopyTextureInfo& dst, const uint8_t* data, c
     log_unimplemented("texture upload into a tiled (render target) texture");
     return;
   }
-  if (dst.mipLevel != 0 || dst.origin.z != 0 || size.depthOrArrayLayers != 1) {
-    log_unimplemented("texture upload into a mip level above 0 or an array layer");
+  if (dst.mipLevel >= std::max<uint32_t>(surface.mipLevels, 1) || size.depthOrArrayLayers != 1 ||
+      (dst.origin.z != 0 && dst.mipLevel != 0) || dst.origin.z >= std::max<uint32_t>(surface.depth, 1)) {
+    log_unimplemented("texture upload into an array layer of a mip level above 0, or out of range");
     return;
   }
   const auto& info = texture->info;
   const uint32_t blockRows = (size.height + info.blockSize - 1) / info.blockSize;
   const uint32_t rowBytes = (size.width + info.blockSize - 1) / info.blockSize * info.blockBytes;
   const uint32_t srcStride = layout.bytesPerRow == WGPU_COPY_STRIDE_UNDEFINED ? rowBytes : layout.bytesPerRow;
-  const uint32_t dstStride = surface.pitch * info.blockBytes; // pitch counts elements (blocks)
-  uint8_t* base = level_base(surface, 0) + (dst.origin.y / info.blockSize) * dstStride +
-                  (dst.origin.x / info.blockSize) * info.blockBytes;
+  const uint32_t dstStride = level_pitch(surface, info, dst.mipLevel) * info.blockBytes; // pitch counts elements
+  // Array layers of level 0 follow each other, each a pitch times the height in rows.
+  const uint32_t layerBytes = surface.depth > 1 ? surface.imageSize / surface.depth : 0;
+  uint8_t* base = level_base(surface, dst.mipLevel) + dst.origin.z * layerBytes +
+                  (dst.origin.y / info.blockSize) * dstStride + (dst.origin.x / info.blockSize) * info.blockBytes;
   before_cpu_write();
   const uint8_t* src = data + layout.offset;
   for (uint32_t row = 0; row < blockRows; ++row) {
