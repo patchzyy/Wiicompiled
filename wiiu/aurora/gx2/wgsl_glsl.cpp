@@ -1330,13 +1330,14 @@ std::string preamble() {
     s += u + " q_shr(" + u + " v, uint n) { return q_shr(v, " + u + "(n)); }\n";
   }
   // uint division through a float estimate and two integer corrections: exact while the
-  // divisor fits in 31 bits. By WGSL, x / 0 is x and x % 0 is 0.
+  // divisor fits in 31 bits (so m and b compare as ints; see gen_binary). By WGSL, x / 0 is x
+  // and x % 0 is 0.
   s += "uint q_udiv(uint a, uint b) {\n"
        "  if (b == 0u) { return a; }\n"
        "  uint q = uint(max(float(a) / float(b), 0.0));\n"
        "  q = uint(int(q) + int(floor(float(int(a - q * b)) / float(b))));\n"
        "  uint m = a - q * b;\n"
-       "  if (int(m) < 0) { q -= 1u; } else if (m >= b) { q += 1u; }\n"
+       "  if (int(m) < 0) { q -= 1u; } else if (int(m) >= int(b)) { q += 1u; }\n"
        "  return q;\n"
        "}\n";
   s += "uint q_umod(uint a, uint b) { return b == 0u ? 0u : a - q_udiv(a, b) * b; }\n";
@@ -2084,6 +2085,55 @@ private:
     return static_cast<uint32_t>(v);
   }
 
+  // The condition of `if (c) { discard; }`. CafeGLSL turns a conditional discard into a KILL*
+  // instruction on the condition's compare. For an integer compare against a literal, as in the
+  // alpha test's !(alpha > 0u), that can be KILLGE_INT, which Latte runs but Cemu's shader
+  // decompiler does not know (it drops the draw). Written as a strict "<" or ">" the discard is
+  // KILLGT_INT, which both know.
+  std::string gen_discard_condition(const Expr& cond) {
+    const Expr* cmp = &cond;
+    bool negate = false;
+    if (cmp->k == Expr::Unary && cmp->text == "!" && cmp->args.size() == 1) {
+      cmp = cmp->args[0].get();
+      negate = true;
+    }
+    if (cmp->k != Expr::Binary || cmp->args.size() != 2) {
+      return gen(cond);
+    }
+    std::string op = cmp->text;
+    if (op != "<" && op != ">" && op != "<=" && op != ">=") {
+      return gen(cond);
+    }
+    const TypeP l = type_of(*cmp->args[0]);
+    const TypeP r = type_of(*cmp->args[1]);
+    const std::optional<uint32_t> n = literal_u32(*cmp->args[1]);
+    const Scalar s = concrete(unify(l->scalar, r->scalar));
+    if (!n || l->kind != Kind::Scalar || r->kind != Kind::Scalar || (s != Scalar::U32 && s != Scalar::I32)) {
+      return gen(cond);
+    }
+    if (negate) {
+      op = op == "<" ? ">=" : op == ">" ? "<=" : op == "<=" ? ">" : "<";
+    }
+    // Only unsigned literals are made strict here; a <= max or a >= 0 stays as it is.
+    int64_t bound = s == Scalar::U32 ? static_cast<int64_t>(*n) : static_cast<int64_t>(static_cast<int32_t>(*n));
+    const int64_t lo = s == Scalar::U32 ? 0 : INT32_MIN;
+    const int64_t hi = s == Scalar::U32 ? static_cast<int64_t>(UINT32_MAX) : INT32_MAX;
+    if (op == "<=" && bound < hi) {
+      op = "<";
+      ++bound;
+    } else if (op == ">=" && bound > lo) {
+      op = ">";
+      --bound;
+    } else if (op == "<=" || op == ">=") {
+      return gen(cond);
+    }
+    const std::string a = gen(*cmp->args[0], s);
+    if (s == Scalar::U32) {
+      return "(int(" + a + " ^ 0x80000000u) " + op + " int(" + std::to_string(bound) + "u ^ 0x80000000u))";
+    }
+    return "(" + a + " " + op + " " + std::to_string(bound) + ")";
+  }
+
   std::string gen_binary(const Expr& e, Scalar want) {
     const TypeP l = type_of(*e.args[0]);
     const TypeP r = type_of(*e.args[1]);
@@ -2116,6 +2166,12 @@ private:
       const std::string av = l->kind == Kind::Vector ? a : vs + "(" + a + ")";
       const std::string bv = r->kind == Kind::Vector ? b : vs + "(" + b + ")";
       return fns.at(op) + "(" + av + ", " + bv + ")";
+    }
+    if ((op == "<" || op == ">" || op == "<=" || op == ">=") && (is_abstract(s) ? concrete(s) : s) == Scalar::U32) {
+      // Compared as ints with the sign bit flipped, which orders them the same. An unsigned
+      // comparison that feeds a branch or a discard compiles to PRED_SETGE_UINT or KILLGT_UINT,
+      // valid on Latte but unknown to Cemu's shader decompiler, which then drops the draw.
+      return "(int(" + a + " ^ 0x80000000u) " + op + " int(" + b + " ^ 0x80000000u))";
     }
     if ((op == "/" || op == "%") && l->kind == Kind::Scalar && r->kind == Kind::Scalar &&
         (is_abstract(s) ? concrete(s) : s) == Scalar::U32) {
@@ -2702,6 +2758,12 @@ private:
       out += ind + gen_simple(s) + ";\n";
       return;
     case Stmt::If:
+      if (s.elseBody.empty() && s.body.size() == 1 && s.body[0]->k == Stmt::Discard) {
+        out += ind + "if (" + gen_discard_condition(*s.rhs) + ") {\n";
+        gen_block(s.body, out, depth + 1);
+        out += ind + "}\n";
+        return;
+      }
       out += ind + "if (" + gen(*s.rhs) + ") {\n";
       gen_block(s.body, out, depth + 1);
       if (!s.elseBody.empty()) {
