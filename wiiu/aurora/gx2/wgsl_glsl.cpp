@@ -2097,6 +2097,11 @@ private:
       cmp = cmp->args[0].get();
       negate = true;
     }
+    // The alpha test writes a single comparison as (a || a) when both of its compares agree.
+    while (cmp->k == Expr::Binary && (cmp->text == "||" || cmp->text == "&&") && cmp->args.size() == 2 &&
+           gen(*cmp->args[0]) == gen(*cmp->args[1])) {
+      cmp = cmp->args[0].get();
+    }
     if (cmp->k != Expr::Binary || cmp->args.size() != 2) {
       return gen(cond);
     }
