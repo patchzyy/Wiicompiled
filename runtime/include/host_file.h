@@ -82,7 +82,15 @@ struct FileOperations {
         return MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
 #else
         if (replace) return ::rename(temporary.c_str(), target.c_str()) == 0;
+#if defined(__WIIU__)
+        // The SD card's FAT has no hard links. Only one copy of the app runs at a time, so
+        // checking first and renaming still never replaces a file.
+        std::error_code ec;
+        if (std::filesystem::exists(target, ec) || ec) return false;
+        return ::rename(temporary.c_str(), target.c_str()) == 0;
+#else
         return ::link(temporary.c_str(), target.c_str()) == 0;
+#endif
 #endif
     }
 };

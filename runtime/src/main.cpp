@@ -354,6 +354,13 @@ void CloseFileDescriptor(int fd) {
 #endif
 
 bool InstallTranscriptPipe(int& outReadFd, int& outWriteFd, int targetFd) {
+#if defined(__WIIU__)
+    // Cafe OS has no pipes; the transcript then stays with the log file alone.
+    (void)outReadFd;
+    (void)outWriteFd;
+    (void)targetFd;
+    return false;
+#endif
 #if defined(_WIN32)
     int pipeFds[2]{-1, -1};
     if (_pipe(pipeFds, 8192, _O_BINARY) != 0) {
@@ -1547,6 +1554,11 @@ int RuntimeMain(int argc, char** argv) {
 #elif defined(_WIN32)
         static constexpr std::array<GraphicsBackendEntry, 3> kGraphicsBackends{{
             {"auto", BACKEND_AUTO}, {"d3d12", BACKEND_D3D12}, {"vulkan", BACKEND_VULKAN},
+        }};
+#elif defined(__WIIU__)
+        // GX2 is the only renderer on Wii U.
+        static constexpr std::array<GraphicsBackendEntry, 1> kGraphicsBackends{{
+            {"auto", BACKEND_AUTO},
         }};
 
 #endif

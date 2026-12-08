@@ -47,6 +47,10 @@ std::optional<std::filesystem::path> ExecutableDirectory() noexcept {
     std::error_code ec;
     const auto resolved = std::filesystem::weakly_canonical(path, ec);
     return (ec ? std::filesystem::path(path) : resolved).parent_path();
+#elif defined(__WIIU__)
+    // The .rpx/.wuhb cannot see its own path; the app's files live in its SD card folder.
+    // wut makes "fs:" the default device, so this is sd:/wiiu/apps/Wiicompiled.
+    return std::filesystem::path("/vol/external01/wiiu/apps/Wiicompiled");
 #elif defined(__linux__)
     std::vector<char> buffer(256);
     for (;;) {
@@ -79,6 +83,10 @@ std::filesystem::path ApplicationDataDirectory(std::string_view applicationName)
     if (const passwd* user = getpwuid(getuid()); user && user->pw_dir && *user->pw_dir) {
         return std::filesystem::path(user->pw_dir) / "Library" / "Application Support" / applicationName;
     }
+#elif defined(__WIIU__)
+    // One folder on the SD card holds the app, its settings and its saves.
+    (void)applicationName;
+    return *ExecutableDirectory();
 #endif
     return std::filesystem::current_path() / applicationName;
 }
