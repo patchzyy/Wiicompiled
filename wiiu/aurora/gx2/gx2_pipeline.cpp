@@ -98,25 +98,52 @@ void dump_shader(const std::string& label, const char* ext, const std::string& t
 #endif
 }
 
-// With MKW_GX2_DUMP_SHADERS, lab.vert and lab.frag on the SD card replace the GLSL of the
-// first GX pipeline, to bisect a shader Cemu refuses without rebuilding.
-std::string lab_override(const std::string& label, const char* ext, std::string text) {
 #ifdef MKW_GX2_DUMP_SHADERS
-  static bool usedVert = false, usedFrag = false;
-  bool& used = ext[0] == 'v' ? usedVert : usedFrag;
-  if (used || label.rfind("GX Pipeline", 0) != 0) {
-    return text;
-  }
-  char path[128];
-  std::snprintf(path, sizeof(path), "fs:/vol/external01/wiicompiled_shaders/lab.%s", ext);
+std::string read_lab_file(const char* path) {
+  std::string lab;
   if (FILE* f = std::fopen(path, "rb")) {
-    std::string lab;
     char buffer[4096];
     size_t n;
     while ((n = std::fread(buffer, 1, sizeof(buffer), f)) > 0) {
       lab.append(buffer, n);
     }
     std::fclose(f);
+  }
+  return lab;
+}
+#endif
+
+// With MKW_GX2_DUMP_SHADERS, GLSL on the SD card replaces a pipeline's translated shader
+// without rebuilding: lab_<id>.vert/.frag replace pipeline "GX Pipeline <id> ...", or any other
+// pipeline whose label is <id> with spaces, parentheses and commas as '_'; and
+// lab.vert/lab.frag replace the first GX pipeline (to bisect a shader Cemu refuses).
+std::string lab_override(const std::string& label, const char* ext, std::string text) {
+#ifdef MKW_GX2_DUMP_SHADERS
+  char path[128];
+  {
+    std::string id;
+    if (label.rfind("GX Pipeline ", 0) == 0) {
+      const size_t start = std::strlen("GX Pipeline ");
+      id = label.substr(start, label.find(' ', start) - start);
+    } else {
+      for (const char c : label) {
+        id += (c == ' ' || c == '(' || c == ')' || c == ',') ? '_' : c;
+      }
+    }
+    std::snprintf(path, sizeof(path), "fs:/vol/external01/wiicompiled_shaders/lab_%s.%s", id.c_str(), ext);
+    std::string lab = read_lab_file(path);
+    if (!lab.empty()) {
+      log("gx2: lab: %s replaced by %s (%u bytes)", label.c_str(), path, static_cast<unsigned>(lab.size()));
+      return lab;
+    }
+  }
+  static bool usedVert = false, usedFrag = false;
+  bool& used = ext[0] == 'v' ? usedVert : usedFrag;
+  if (used || label.rfind("GX Pipeline", 0) != 0) {
+    return text;
+  }
+  std::snprintf(path, sizeof(path), "fs:/vol/external01/wiicompiled_shaders/lab.%s", ext);
+  if (std::string lab = read_lab_file(path); !lab.empty()) {
     used = true;
     log("gx2: lab: %s replaced by %s (%u bytes)", label.c_str(), path, static_cast<unsigned>(lab.size()));
     return lab;
