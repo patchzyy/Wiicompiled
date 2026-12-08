@@ -107,10 +107,12 @@ set(CMAKE_ASM_FLAGS_INIT "${MKW_WIIU_COMMON_FLAGS}")
 
 # Equivalent of -specs=wut.specs, without its getenv(DEVKITPRO). The arch flags reach the
 # link line through CMAKE_<LANG>_FLAGS already. --entry=__rpl_start (rpl.specs) is only
-# for .rpl libraries, not for an .rpx.
+# for .rpl libraries, not for an .rpx. The link script is wut.ld with one fix for images
+# over 32 MB of code (see wiiu/wut_large.ld).
+get_filename_component(MKW_WIIU_LINK_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/../wiiu/wut_large.ld" ABSOLUTE)
 set(MKW_WIIU_LINKER_FLAGS
     "-L${WUT_ROOT}/lib -L${MKW_WIIU_PORTLIBS}/lib -L${MKW_PPC_PORTLIBS}/lib \
--Wl,-T,${WUT_ROOT}/share/wut.ld -Wl,--gc-sections -Wl,--emit-relocs -Wl,--no-eh-frame-hdr \
+-Wl,-T,\"${MKW_WIIU_LINK_SCRIPT}\" -Wl,--gc-sections -Wl,--emit-relocs -Wl,--no-eh-frame-hdr \
 -Wl,-z,nocopyreloc")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "${MKW_WIIU_LINKER_FLAGS}")
 
