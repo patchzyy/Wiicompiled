@@ -60,6 +60,22 @@ foreach(_file IN LISTS _mkw_aurora_lib_files)
                 message(FATAL_ERROR "aurora_wiiu.cmake: no bswap() left to patch in lib/${_file}")
             endif()
             string(REPLACE "bswap(" "mkw_be_swap(" _content "${_content}")
+            if(_file STREQUAL "gfx/texture_convert.cpp")
+                # IA8 texels (and IA8 palettes) are an alpha byte followed by an intensity
+                # byte; the decoder reads them as a host-endian u16, which only gives the
+                # intensity in the high byte on a little-endian host.
+                set(_ia8_old "const uint8_t intensity = in[x] >> 8;")
+                set(_ia8_alpha_old "target[x].a = in[x] & 0xff;")
+                string(FIND "${_content}" "${_ia8_old}" _at)
+                string(FIND "${_content}" "${_ia8_alpha_old}" _at_alpha)
+                if(_at EQUAL -1 OR _at_alpha EQUAL -1)
+                    message(FATAL_ERROR "aurora_wiiu.cmake: IA8 decoder in lib/${_file} changed; update the patch")
+                endif()
+                string(REPLACE "${_ia8_old}" "const uint8_t intensity = mkw_be_swap(in[x]) & 0xff;"
+                    _content "${_content}")
+                string(REPLACE "${_ia8_alpha_old}" "target[x].a = mkw_be_swap(in[x]) >> 8;"
+                    _content "${_content}")
+            endif()
         endif()
         # Through a staging file, so an unchanged result keeps its timestamp.
         file(WRITE "${CMAKE_BINARY_DIR}/aurora-wiiu/staging" "${_content}")
