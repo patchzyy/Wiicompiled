@@ -2,6 +2,7 @@
 
 #include "aurora_wiiu.hpp"
 #include "gx2_backend.hpp"
+#include "selftest.hpp"
 
 #include <dolphin/gx.h>
 #include <dolphin/vi.h>
@@ -54,6 +55,7 @@ int main(int, char**) {
     return 1;
   }
   mkw::gx2::register_procui_callbacks();
+  WHBLogPrintf("gx-test: GX2 self-test %s", run_gx2_selftest(15) ? "ran" : "FAILED");
 
   GXInit(g_fifo, sizeof(g_fifo));
   VIConfigure(&GXNtsc480IntDf);
