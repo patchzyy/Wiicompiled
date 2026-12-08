@@ -170,6 +170,7 @@ bool run_gx2_selftest(uint32_t seconds) {
   wgpu::TextureView view = texture.CreateView();
 
   const OSTime start = OSGetSystemTime();
+  uint32_t frames = 0;
   while (OSGetSystemTime() - start < static_cast<OSTime>(OSSecondsToTicks(seconds))) {
     wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
     const wgpu::RenderPassColorAttachment color{.view = view,
@@ -197,8 +198,9 @@ bool run_gx2_selftest(uint32_t seconds) {
     wgpu::CommandBuffer commands = encoder.Finish();
     queue.Submit(1, &commands);
     mkw::gx2::wait_idle();
+    ++frames;
   }
   const auto stats = mkw::gx2::stats();
-  WHBLogPrintf("SELFTEST done: %llu draws, %llu skipped", stats.draws, stats.skippedDraws);
+  WHBLogPrintf("SELFTEST done: %u frames, %llu draws, %llu skipped", frames, stats.draws, stats.skippedDraws);
   return stats.skippedDraws == 0;
 }
