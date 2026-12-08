@@ -2556,12 +2556,71 @@ private:
     return base;
   }
 
+  // Whether evaluating e can have no effect but its value: no user function calls.
+  bool pure_expr(const Expr& e) const {
+    if (e.k == Expr::Call && m_mod.functions.count(e.text) != 0) {
+      return false;
+    }
+    for (const ExprP& a : e.args) {
+      if (a && !pure_expr(*a)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // The value an 'if (c) { return a; } [else] return b;' returns, as one select, when both
+  // values are pure; nullptr otherwise.
+  ExprP select_return(const Stmt& s, const Stmt* next) {
+    if (m_inEntry || s.k != Stmt::If || s.body.size() != 1 || s.body[0]->k != Stmt::Return || !s.body[0]->rhs) {
+      return nullptr;
+    }
+    const Stmt* other = nullptr;
+    if (s.elseBody.size() == 1) {
+      other = s.elseBody[0].get();
+    } else if (s.elseBody.empty()) {
+      other = next;
+    }
+    if (other == nullptr || other->k != Stmt::Return || !other->rhs) {
+      return nullptr;
+    }
+    const ExprP& a = s.body[0]->rhs;
+    const ExprP& b = other->rhs;
+    if (!pure_expr(*a) || !pure_expr(*b) || !pure_expr(*s.rhs) || type_of(*s.rhs)->kind != Kind::Scalar) {
+      return nullptr;
+    }
+    auto sel = std::make_shared<Expr>();
+    sel->k = Expr::Call;
+    sel->text = "select";
+    sel->args = {b, a, s.rhs};
+    return sel;
+  }
+
   void gen_block(const std::vector<StmtP>& body, std::string& out, int depth) {
     m_scopes.emplace_back();
-    for (const StmtP& s : body) {
-      gen_stmt(*s, out, depth);
-    }
+    gen_stmts(body, out, depth);
     m_scopes.pop_back();
+  }
+
+  // The statements of a block, in the current scope.
+  void gen_stmts(const std::vector<StmtP>& body, std::string& out, int depth) {
+    for (size_t i = 0; i < body.size(); ++i) {
+      // Latte code with a uniform block fetch under a branch is refused by Cemu, and CafeGLSL
+      // keeps such branches; a select evaluates both sides unconditionally instead. This is
+      // the shape of Aurora's bounds-checked storage loads.
+      const Stmt* next = i + 1 < body.size() ? body[i + 1].get() : nullptr;
+      if (const ExprP sel = select_return(*body[i], next)) {
+        Stmt ret;
+        ret.k = Stmt::Return;
+        ret.rhs = sel;
+        gen_stmt(ret, out, depth);
+        if (body[i]->elseBody.empty()) {
+          ++i; // The return after the if is part of the select.
+        }
+        continue;
+      }
+      gen_stmt(*body[i], out, depth);
+    }
   }
 
   std::string gen_simple(const Stmt& s) {
@@ -2793,9 +2852,7 @@ private:
     const std::string head = glsl_type(f.ret) + " " + inst.glslName + "(" + params + ")";
     *prototype = head + ";\n";
     std::string body;
-    for (const StmtP& s : f.body) {
-      gen_stmt(*s, body, 1);
-    }
+    gen_stmts(f.body, body, 1);
     m_scopes.clear();
     return head + " {\n" + body + "}\n";
   }
@@ -2914,9 +2971,7 @@ private:
       output_for(f.retAttrs, f.ret, "q_ret");
     }
     std::string body;
-    for (const StmtP& s : f.body) {
-      gen_stmt(*s, body, 1);
-    }
+    gen_stmts(f.body, body, 1);
     m_inEntry = false;
     m_scopes.clear();
     return "void main() {\n" + pre + body + "}\n";
@@ -3033,7 +3088,9 @@ private:
     for (size_t i = 0; i < m_windowList.size(); ++i) {
       const std::string sb = "q_sb" + std::to_string(i);
       out += "layout(std140) uniform " + sb + " {\n  uvec4 " + sb + "_d[" + std::to_string(WindowWords / 4) + "];\n};\n";
-      out += "uint " + sb + "_ld(uint i) { return " + sb + "_d[i >> 2u][i & 3u]; }\n";
+      // Clamped: loads may now run unguarded (see select_return).
+      out += "uint " + sb + "_ld(uint i) { return " + sb + "_d[min(i >> 2u, " + std::to_string(WindowWords / 4 - 1) +
+             "u)][i & 3u]; }\n";
     }
     for (const auto& [name, type] : m_samplerTypes) {
       out += "uniform " + type + " " + name + ";\n";
