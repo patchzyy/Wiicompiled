@@ -14,6 +14,7 @@
 #include <gx2/utils.h>
 
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -79,6 +80,51 @@ bool run_on_compiler_thread(std::function<void()> job) {
   g_compilerWake.notify_one();
   wait_until(g_compilerDone, lock, [] { return g_compilerJobDone; });
   return true;
+}
+
+// With MKW_GX2_DUMP_SHADERS, every shader goes to the SD card as WGSL and GLSL, for looking
+// at what Cemu or CafeGLSL refuses.
+void dump_shader(const std::string& label, const char* ext, const std::string& text) {
+#ifdef MKW_GX2_DUMP_SHADERS
+  static uint32_t counter = 0;
+  char path[256];
+  std::snprintf(path, sizeof(path), "fs:/vol/external01/wiicompiled_shaders/%03u_%s", counter++, ext);
+  if (FILE* f = std::fopen(path, "wb")) {
+    std::fprintf(f, "// %s\n%s", label.c_str(), text.c_str());
+    std::fclose(f);
+  }
+#else
+  (void)label, (void)ext, (void)text;
+#endif
+}
+
+// With MKW_GX2_DUMP_SHADERS, lab.vert and lab.frag on the SD card replace the GLSL of the
+// first GX pipeline, to bisect a shader Cemu refuses without rebuilding.
+std::string lab_override(const std::string& label, const char* ext, std::string text) {
+#ifdef MKW_GX2_DUMP_SHADERS
+  static bool usedVert = false, usedFrag = false;
+  bool& used = ext[0] == 'v' ? usedVert : usedFrag;
+  if (used || label.rfind("GX Pipeline", 0) != 0) {
+    return text;
+  }
+  char path[128];
+  std::snprintf(path, sizeof(path), "fs:/vol/external01/wiicompiled_shaders/lab.%s", ext);
+  if (FILE* f = std::fopen(path, "rb")) {
+    std::string lab;
+    char buffer[4096];
+    size_t n;
+    while ((n = std::fread(buffer, 1, sizeof(buffer), f)) > 0) {
+      lab.append(buffer, n);
+    }
+    std::fclose(f);
+    used = true;
+    log("gx2: lab: %s replaced by %s (%u bytes)", label.c_str(), path, static_cast<unsigned>(lab.size()));
+    return lab;
+  }
+#else
+  (void)label, (void)ext;
+#endif
+  return text;
 }
 
 // --- Conversions -------------------------------------------------------------------------
@@ -395,6 +441,9 @@ void build_render_pipeline(WGPURenderPipelineImpl& pipeline, const wgpu::RenderP
 
   const auto translated = wgsl::translate(vertexModule->wgsl, entry_name(descriptor.vertex.entryPoint, "vs_main"),
                                           entry_name(descriptor.fragment->entryPoint, "fs_main"));
+  dump_shader(pipeline.label, "wgsl", vertexModule->wgsl);
+  dump_shader(pipeline.label, "vert", translated.vertex);
+  dump_shader(pipeline.label, "frag", translated.fragment);
   if (!translated.error.empty()) {
     log("gx2: pipeline '%s': WGSL translation failed: %s", pipeline.label.c_str(), translated.error.c_str());
     return;
@@ -404,9 +453,11 @@ void build_render_pipeline(WGPURenderPipelineImpl& pipeline, const wgpu::RenderP
   GX2PixelShader* ps = nullptr;
   GX2ShaderMode mode = GLSL_SHADER_MODE_ERROR;
   static char infoLog[4096];
+  const std::string vertexSource = lab_override(pipeline.label, "vert", translated.vertex);
+  const std::string fragmentSource = lab_override(pipeline.label, "frag", translated.fragment);
   run_on_compiler_thread([&] {
     infoLog[0] = '\0';
-    mode = CompileShaderPair(translated.vertex.c_str(), translated.fragment.c_str(), GLSL_COMPILE_BLOCK, &vs, &ps,
+    mode = CompileShaderPair(vertexSource.c_str(), fragmentSource.c_str(), GLSL_COMPILE_BLOCK, &vs, &ps,
                              infoLog, sizeof(infoLog), GLSL_COMPILER_FLAG_NONE);
   });
   if (mode == GLSL_SHADER_MODE_ERROR || vs == nullptr || ps == nullptr) {
