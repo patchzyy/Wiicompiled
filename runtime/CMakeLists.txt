@@ -453,9 +453,8 @@ endif()
 # this one manifest keeps configure independent of the 28k generated function
 # files and of optional Retro Rewind artifacts such as code.map.
 if(MKW_PLATFORM_WIIU AND MKW_BUILD_PRODUCTS)
-    message(FATAL_ERROR
-        "Wii U products need a renderer backend that does not exist yet; configure with "
-        "-DMKW_BUILD_PRODUCTS=OFF to get the compile-only target mkw_wiiu_native_compile")
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/WiiUProduct.cmake")
+    return()
 endif()
 if(MKW_BUILD_PRODUCTS)
     set(MKW_TRANSLATED_SHARD_MANIFEST
