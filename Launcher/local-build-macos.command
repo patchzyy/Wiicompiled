@@ -132,10 +132,9 @@ if [[ -n "$translator_bin" ]]; then
 else
     command -v "$dotnet_bin" >/dev/null || fail "required tool not found: $dotnet_bin"
     translator_dll="$workspace/translator/src/Translator.Cli/bin/Release/net8.0/Translator.Cli.dll"
-    if [[ ! -f "$translator_dll" ]]; then
-        step build-translator 'Building the translator'
-        "$dotnet_bin" build "$workspace/translator/src/Translator.Cli/Translator.Cli.csproj" -c Release
-    fi
+    step build-translator 'Building the translator'
+    "$dotnet_bin" build "$workspace/translator/src/Translator.Cli/Translator.Cli.csproj" -c Release
+    assert_file "$translator_dll" 'Translator.Cli.dll'
     translator() { "$dotnet_bin" "$translator_dll" "$@"; }
 fi
 
@@ -172,12 +171,17 @@ if (( reuse_base && builds_retro )); then
         reuse_base=0
     fi
 fi
+# A fresh base-only translation writes the build shards in the same process; reused bases and
+# Retro Rewind builds (whose shards also need translate-mod's output) keep the separate step.
+fuse_build_shards=0; if (( ! reuse_base && ! builds_retro )); then fuse_build_shards=1; fi
 if (( reuse_base )); then
     step reuse-base-translation 'Reusing the completed base translation'
 else
-    rm -f "$translation_provenance"; mkdir -p "$functions" "$manifest_dir"
+    rm -f "$translation_provenance" "$step_provenance/emit-build-shards.json"; mkdir -p "$functions" "$manifest_dir"
+    args=(translate-recursive "$entry_point" --project "$project" --outdir "$functions" --output-metadata "$metadata" --production-source-bundle "$generated/base_translation_sources.bin" --no-function-files --prune-stale --threads "$translator_threads")
+    if (( fuse_build_shards )); then args+=(--emit-build-shards "$shards" --native-source-dir "$workspace/runtime/src"); fi
     step translate-base 'Translating the user-owned base game'
-    translator translate-recursive "$entry_point" --project "$project" --outdir "$functions" --output-metadata "$metadata" --production-source-bundle "$generated/base_translation_sources.bin" --no-function-files --prune-stale --threads "$translator_threads"
+    translator "${args[@]}"
     step emit-base-manifest 'Creating the local base translation manifest'
     translator emit-base-manifest --project "$project" --out "$manifest_dir" --functions-dir "$functions" --translation-output-metadata "$metadata" --region "$region"
     mkw_write_identity "$translation_provenance" TranslationFingerprint "$translation_fingerprint"
@@ -189,9 +193,13 @@ if (( builds_retro )); then
     step translate-mod 'Translating Retro Rewind'; translator "${args[@]}"
 fi
 step generate-data-init 'Generating local game data initialization'; translator generate-data-init --project "$project" --provenance-file "$step_provenance/generate-data-init.json"
-args=(emit-build-shards --project "$project" --base-metadata "$metadata" --base-functions-dir "$functions" --native-source-dir "$workspace/runtime/src" --out "$shards" --provenance-file "$step_provenance/emit-build-shards.json")
-if (( builds_retro )); then args+=(--resolved-profile "$mod_out/resolved_dispatch_profile.json" --retro-cpp-dir "$mod_out/cpp"); fi
-step emit-build-shards 'Preparing native build shards'; translator "${args[@]}"
+if (( fuse_build_shards )); then
+    step emit-build-shards 'Native build shards were prepared during translation'
+else
+    args=(emit-build-shards --project "$project" --base-metadata "$metadata" --base-functions-dir "$functions" --native-source-dir "$workspace/runtime/src" --out "$shards" --provenance-file "$step_provenance/emit-build-shards.json")
+    if (( builds_retro )); then args+=(--resolved-profile "$mod_out/resolved_dispatch_profile.json" --retro-cpp-dir "$mod_out/cpp"); fi
+    step emit-build-shards 'Preparing native build shards'; translator "${args[@]}"
+fi
 
 toolchain_provenance="$native_build/toolchain-provenance.json"
 toolchain_fingerprint=$(printf '%s\n' "$(mkw_toolchain_identity "$workspace" "$cc_bin" "$cxx_bin" "$cmake_bin" "$ninja_bin")" "$cc_bin" "$cxx_bin" | mkw_sha256)

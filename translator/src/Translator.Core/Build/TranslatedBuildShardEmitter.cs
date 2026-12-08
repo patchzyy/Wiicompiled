@@ -149,6 +149,35 @@ public static partial class TranslatedBuildShardEmitter
                 : Path.Combine(Path.GetDirectoryName(Path.GetFullPath(options.BaseMetadataPath))!, metadata.SourceBundlePath);
             baseSourceBundle = TranslationSourceBundle.Read(bundlePath);
         }
+        return EmitLoaded(options, outputRoot, metadata, baseSourceBundle);
+    }
+
+    /// <summary>
+    /// Emits the same build graph as <see cref="Emit(TranslatedBuildShardOptions)"/> from a base
+    /// translation still held in memory by the process that just wrote it, instead of re-reading
+    /// and re-parsing <see cref="TranslatedBuildShardOptions.BaseMetadataPath"/> and its source bundle.
+    /// <paramref name="metadata"/> must be what that file now holds and <paramref name="sources"/>
+    /// what its bundle holds (see <see cref="TranslationSourceBundle.FromEncodedEntries"/>); with
+    /// both, every emitted byte is identical to the file-based path.
+    /// </summary>
+    public static TranslatedBuildShardResult Emit(
+        TranslatedBuildShardOptions options,
+        BaseTranslationOutputMetadata metadata,
+        TranslationSourceBundle sources)
+    {
+        ValidateOptions(options);
+        var outputRoot = Path.GetFullPath(options.OutputDirectory);
+        TrackedFs.CreateDirectory(outputRoot);
+        metadata.RequireReleaseEligible(options.BaseMetadataPath);
+        return EmitLoaded(options, outputRoot, metadata, sources);
+    }
+
+    private static TranslatedBuildShardResult EmitLoaded(
+        TranslatedBuildShardOptions options,
+        string outputRoot,
+        BaseTranslationOutputMetadata metadata,
+        TranslationSourceBundle? baseSourceBundle)
+    {
         var nativeOverrides = ReadNativeOverrides(options.NativeSourceDirectory, options.NativeIndex);
         var retroEntries = ReadResolvedProfile(options.RetroResolvedProfilePath);
         var baseRecords = ReadBaseFunctions(metadata, options.BaseFunctionsDirectory, baseSourceBundle);
@@ -986,20 +1015,26 @@ public static partial class TranslatedBuildShardEmitter
         {
             var firstPage = segmentEntries.Min(static pair => (pair.Key >> 12) & 0x0FFFu);
             var lastPage = segmentEntries.Max(static pair => (pair.Key >> 12) & 0x0FFFu);
+            // One pass per segment: each page's lowest address and entry count. Rescanning the
+            // whole segment for each of its up to 4096 pages cost hundreds of milliseconds.
+            var pages = new Dictionary<uint, (uint FirstAddress, int Count)>();
+            foreach (var (address, _) in segmentEntries)
+            {
+                var page = (address >> 12) & 0x0FFFu;
+                pages[page] = pages.TryGetValue(page, out var known)
+                    ? (Math.Min(known.FirstAddress, address), known.Count + 1)
+                    : (address, 1);
+            }
             source.AppendLine($"const StaticIndirectDispatchPage kPages_{segmentNumber:X2}[] = {{");
             for (var page = firstPage; page <= lastPage; ++page)
             {
-                var pageEntries = segmentEntries
-                    .Where(pair => ((pair.Key >> 12) & 0x0FFFu) == page)
-                    .OrderBy(static pair => pair.Key)
-                    .ToArray();
-                if (pageEntries.Length == 0)
+                if (!pages.TryGetValue(page, out var pageEntries))
                 {
                     source.AppendLine("    {0u, 0u, 0u},");
                     continue;
                 }
-                var firstEntry = entryIndices[pageEntries[0].Key];
-                source.AppendLine($"    {{{firstEntry}u, {pageEntries.Length}u, 0u}},");
+                var firstEntry = entryIndices[pageEntries.FirstAddress];
+                source.AppendLine($"    {{{firstEntry}u, {pageEntries.Count}u, 0u}},");
             }
             source.AppendLine("};");
         }

@@ -370,17 +370,29 @@ if (( reuse_base )) && (( builds_retro )); then
     fi
 fi
 
+# A fresh base-only translation writes the build shards in the same process, from the sources it
+# just emitted. Reused bases and Retro Rewind builds (whose shards also need translate-mod's
+# output) keep the separate emit-build-shards step below.
+fuse_build_shards=0
+if (( ! reuse_base )) && (( ! builds_retro )); then
+    fuse_build_shards=1
+fi
+
 if (( reuse_base )); then
     log_step reuse-base-translation "Reusing the completed base translation"
 else
-    rm -f "$translation_provenance"
+    rm -f "$translation_provenance" "$step_provenance_dir/emit-build-shards.json"
     mkdir -p "$generated" "$base_manifest_dir"
 
+    translate_args=(translate-recursive "$entry_point" --project "$project"
+        --outdir "$functions" --output-metadata "$base_metadata"
+        --production-source-bundle "$generated/base_translation_sources.bin"
+        --no-function-files --prune-stale --threads "$translator_threads")
+    if (( fuse_build_shards )); then
+        translate_args+=(--emit-build-shards "$shards" --native-source-dir "$workspace/runtime/src")
+    fi
     log_step translate-base "Translating the user-owned base game"
-    translator translate-recursive "$entry_point" --project "$project" \
-        --outdir "$functions" --output-metadata "$base_metadata" \
-        --production-source-bundle "$generated/base_translation_sources.bin" \
-        --no-function-files --prune-stale --threads "$translator_threads"
+    translator "${translate_args[@]}"
 
     log_step emit-base-manifest "Creating the local base translation manifest"
     translator emit-base-manifest --project "$project" --out "$base_manifest_dir" \
@@ -416,16 +428,20 @@ fi
 log_step generate-data-init "Generating local game data initialization"
 translator generate-data-init --project "$project" --provenance-file "$step_provenance_dir/generate-data-init.json"
 
-shard_args=(emit-build-shards --project "$project" --base-metadata "$base_metadata"
-    --base-functions-dir "$functions" --native-source-dir "$workspace/runtime/src" --out "$shards"
-    --provenance-file "$step_provenance_dir/emit-build-shards.json")
-if (( builds_retro )); then
-    retro_out=$workspace/build/mods/retro_rewind_full_cpp
-    shard_args+=(--resolved-profile "$retro_out/resolved_dispatch_profile.json"
-        --retro-cpp-dir "$retro_out/cpp")
+if (( fuse_build_shards )); then
+    log_step emit-build-shards "Local native build shards were prepared during translation"
+else
+    shard_args=(emit-build-shards --project "$project" --base-metadata "$base_metadata"
+        --base-functions-dir "$functions" --native-source-dir "$workspace/runtime/src" --out "$shards"
+        --provenance-file "$step_provenance_dir/emit-build-shards.json")
+    if (( builds_retro )); then
+        retro_out=$workspace/build/mods/retro_rewind_full_cpp
+        shard_args+=(--resolved-profile "$retro_out/resolved_dispatch_profile.json"
+            --retro-cpp-dir "$retro_out/cpp")
+    fi
+    log_step emit-build-shards "Preparing local native build shards"
+    translator "${shard_args[@]}"
 fi
-log_step emit-build-shards "Preparing local native build shards"
-translator "${shard_args[@]}"
 
 # ---------------------------------------------------------------------------
 # Native configure + build. Deliberately not passing -DAURORA_DAWN_PROVIDER=package or
