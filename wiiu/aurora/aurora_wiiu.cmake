@@ -105,6 +105,7 @@ set(MKW_AURORA_WIIU_GX_SOURCES
     ${_mkw_aurora_lib}/gx/pipeline.cpp
     ${_mkw_aurora_lib}/gx/readback.cpp
     ${_mkw_aurora_lib}/gx/regs.cpp
+    ${_mkw_aurora_lib}/gx/shader.cpp
     ${_mkw_aurora_lib}/gx/shader_info.cpp
     ${_mkw_aurora_lib}/gx/texture.cpp
     # gfx layer (WebGPU API, served by the GX2 backend)
@@ -128,9 +129,8 @@ set(MKW_AURORA_WIIU_GX_SOURCES
     ${_mkw_aurora_lib}/gfx/texture_format.cpp
 )
 # Not built on Wii U:
-#   gx/shader.cpp           - WGSL generator; replaced by a GLSL generator for CafeGLSL
-#   gfx/pipeline_cache.cpp  - async compile + SQLite persistence; replaced by a Wii U cache
-#                             (CafeGLSL on a worker core, shader binaries on SD)
+#   gfx/pipeline_cache.cpp  - async compile + SQLite persistence; replaced by a synchronous Wii U cache
+#                             (platform/pipeline_cache_wiiu.cpp)
 #   gfx/png_io, dds_io, texture_replacement - texture packs (libpng), not in scope yet
 
 add_library(aurora_wiiu_gx OBJECT EXCLUDE_FROM_ALL ${MKW_AURORA_WIIU_GX_SOURCES})
