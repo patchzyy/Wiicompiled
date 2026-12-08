@@ -12,6 +12,7 @@
 #include <aurora/aurora.h>
 #include <aurora/event.h>
 
+#include <whb/log_cafe.h>
 #include <whb/proc.h>
 
 #include <atomic>
@@ -43,6 +44,9 @@ extern "C" {
 AuroraInfo aurora_initialize(int, char*[], const AuroraConfig* config) {
   if (!g_procInitialized.exchange(true)) {
     WHBProcInit();
+    // The GX2 backend reports through WHBLogPrint; without a handler its messages
+    // (refused shaders, unsupported formats) would go nowhere.
+    WHBLogCafeInit();
   }
   aurora::wiiu::Config wiiuConfig;
   wiiuConfig.renderWidth = kRenderWidth;
