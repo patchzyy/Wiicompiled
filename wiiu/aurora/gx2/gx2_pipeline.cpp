@@ -99,6 +99,20 @@ void dump_shader(const std::string& label, const char* ext, const std::string& t
 }
 
 #ifdef MKW_GX2_DUMP_SHADERS
+// A pipeline's name in file names: the hash of a GX pipeline, or any other label with spaces,
+// parentheses and commas as '_'.
+std::string pipeline_file_id(const std::string& label) {
+  std::string id;
+  if (label.rfind("GX Pipeline ", 0) == 0) {
+    const size_t start = std::strlen("GX Pipeline ");
+    return label.substr(start, label.find(' ', start) - start);
+  }
+  for (const char c : label) {
+    id += (c == ' ' || c == '(' || c == ')' || c == ',') ? '_' : c;
+  }
+  return id;
+}
+
 std::string read_lab_file(const char* path) {
   std::string lab;
   if (FILE* f = std::fopen(path, "rb")) {
@@ -113,6 +127,21 @@ std::string read_lab_file(const char* path) {
 }
 #endif
 
+// With MKW_GX2_DUMP_SHADERS, the compiled Latte programs go to the SD card as bin_<id>.vs/.ps.
+void dump_program(const std::string& label, const char* ext, const void* program, uint32_t size) {
+#ifdef MKW_GX2_DUMP_SHADERS
+  char path[160];
+  std::snprintf(path, sizeof(path), "fs:/vol/external01/wiicompiled_shaders/bin_%s.%s", pipeline_file_id(label).c_str(),
+                ext);
+  if (FILE* f = std::fopen(path, "wb")) {
+    std::fwrite(program, 1, size, f);
+    std::fclose(f);
+  }
+#else
+  (void)label, (void)ext, (void)program, (void)size;
+#endif
+}
+
 // With MKW_GX2_DUMP_SHADERS, GLSL on the SD card replaces a pipeline's translated shader
 // without rebuilding: lab_<id>.vert/.frag replace pipeline "GX Pipeline <id> ...", or any other
 // pipeline whose label is <id> with spaces, parentheses and commas as '_'; and
@@ -121,15 +150,7 @@ std::string lab_override(const std::string& label, const char* ext, std::string 
 #ifdef MKW_GX2_DUMP_SHADERS
   char path[128];
   {
-    std::string id;
-    if (label.rfind("GX Pipeline ", 0) == 0) {
-      const size_t start = std::strlen("GX Pipeline ");
-      id = label.substr(start, label.find(' ', start) - start);
-    } else {
-      for (const char c : label) {
-        id += (c == ' ' || c == '(' || c == ')' || c == ',') ? '_' : c;
-      }
-    }
+    const std::string id = pipeline_file_id(label);
     std::snprintf(path, sizeof(path), "fs:/vol/external01/wiicompiled_shaders/lab_%s.%s", id.c_str(), ext);
     std::string lab = read_lab_file(path);
     if (!lab.empty()) {
@@ -502,6 +523,8 @@ void build_render_pipeline(WGPURenderPipelineImpl& pipeline, const wgpu::RenderP
     log("gx2: pipeline '%s': out of memory for shader programs", pipeline.label.c_str());
     return;
   }
+  dump_program(pipeline.label, "vs", pipeline.vertexProgram, vs->size);
+  dump_program(pipeline.label, "ps", pipeline.pixelProgram, ps->size);
   pipeline.immediateSize = translated.immediateSize;
   collect_bindings(pipeline, translated.vertexReflection, false, vs->uniformBlocks, vs->uniformBlockCount,
                    vs->samplerVars, vs->samplerVarCount);
