@@ -171,6 +171,11 @@ add_library(aurora_wiiu_backend OBJECT EXCLUDE_FROM_ALL
 target_include_directories(aurora_wiiu_backend BEFORE PRIVATE ${MKW_AURORA_WIIU_INCLUDES} "${_mkw_aurora_lib}")
 # thread_local= as for aurora_wiiu_gx: Aurora's headers declare the same variables.
 target_compile_definitions(aurora_wiiu_backend PRIVATE ${MKW_AURORA_WIIU_DEFINITIONS} thread_local=)
+# Writes every shader to sd:/wiicompiled_shaders and reads lab.vert/lab.frag overrides there.
+option(MKW_GX2_DUMP_SHADERS "Dump GX2 shaders to the SD card (debugging)" OFF)
+if(MKW_GX2_DUMP_SHADERS)
+    target_compile_definitions(aurora_wiiu_backend PRIVATE MKW_GX2_DUMP_SHADERS)
+endif()
 # The backend compiles shaders at run time with CafeGLSL (Mesa's r600 compiler for Latte).
 find_package(cafeglsl CONFIG REQUIRED)
 target_link_libraries(aurora_wiiu_backend PRIVATE cafeglsl::cafeglsl)
