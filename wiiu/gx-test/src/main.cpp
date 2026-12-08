@@ -32,6 +32,52 @@ GXColor hue(float t) {
   return GXColor{channel(0.f), channel(2.094f), channel(4.189f), 255};
 }
 
+// A spinning triangle with vertex colours, through GX's vertex, transform and TEV paths: the
+// first draw that goes through Aurora's shader generator and pipeline cache.
+void setup_triangle_state() {
+  GXClearVtxDesc();
+  GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+  GXSetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+  GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+  GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+  GXSetNumChans(1);
+  GXSetChanCtrl(GX_COLOR0A0, GX_FALSE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
+  GXSetNumTexGens(0);
+  GXSetNumTevStages(1);
+  GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+  GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
+  GXSetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+  GXSetCullMode(GX_CULL_NONE);
+
+  // Orthographic: x in [-1, 1] across, y in [-1, 1] up, z in [0, 1] into the screen.
+  float projection[4][4] = {
+      {0.75f, 0.f, 0.f, 0.f},
+      {0.f, 1.f, 0.f, 0.f},
+      {0.f, 0.f, -1.f, -1.f},
+      {0.f, 0.f, 0.f, 1.f},
+  };
+  GXSetProjection(projection, GX_ORTHOGRAPHIC);
+  GXSetCurrentMtx(GX_PNMTX0);
+}
+
+void draw_triangle(float angle) {
+  const float c = std::cos(angle), s = std::sin(angle);
+  float model[3][4] = {
+      {c, -s, 0.f, 0.f},
+      {s, c, 0.f, 0.f},
+      {0.f, 0.f, 1.f, -0.5f},
+  };
+  GXLoadPosMtxImm(model, GX_PNMTX0);
+  GXBegin(GX_TRIANGLES, GX_VTXFMT0, 3);
+  GXPosition3f32(0.f, 0.8f, 0.f);
+  GXColor4u8(255, 0, 0, 255);
+  GXPosition3f32(-0.7f, -0.5f, 0.f);
+  GXColor4u8(0, 255, 0, 255);
+  GXPosition3f32(0.7f, -0.5f, 0.f);
+  GXColor4u8(0, 0, 255, 255);
+  GXEnd();
+}
+
 alignas(32) uint8_t g_fifo[256 * 1024];
 // Where the guest would keep its XFB; Aurora keys the display copy on it, nothing is written.
 alignas(32) uint8_t g_xfb[640 * 480 * 2];
@@ -55,7 +101,7 @@ int main(int, char**) {
     return 1;
   }
   mkw::gx2::register_procui_callbacks();
-  WHBLogPrintf("gx-test: GX2 self-test %s", run_gx2_selftest(15) ? "ran" : "FAILED");
+  WHBLogPrintf("gx-test: GX2 self-test %s", run_gx2_selftest(3) ? "ran" : "FAILED");
 
   GXInit(g_fifo, sizeof(g_fifo));
   VIConfigure(&GXNtsc480IntDf);
@@ -69,6 +115,7 @@ int main(int, char**) {
   GXSetColorUpdate(GX_TRUE);
   GXSetAlphaUpdate(GX_TRUE);
   GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+  setup_triangle_state();
 
   const OSTime start = OSGetSystemTime();
   OSTime lastReport = start;
@@ -79,7 +126,8 @@ int main(int, char**) {
       continue;
     }
     const float seconds = static_cast<float>(OSTicksToMilliseconds(OSGetSystemTime() - start)) / 1000.f;
-    GXSetCopyClear(hue(seconds * 1.5f), GX_MAX_Z24);
+    draw_triangle(seconds);
+    GXSetCopyClear(hue(seconds * 0.5f), GX_MAX_Z24);
     GXCopyDisp(g_xfb, GX_TRUE);
     GXFlush();
     aurora::wiiu::end_frame();

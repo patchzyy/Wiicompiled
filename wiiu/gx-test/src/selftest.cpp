@@ -22,7 +22,7 @@
 namespace {
 
 constexpr const char* Shader = R"(
-struct U { a: u32, b: f32, c: u32, d: u32 };
+struct U { a: u32, b: f32, c: u32, d: u32, m: array<mat3x4f, 2> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> s: array<u32>;
 struct Imm { x: u32, sel: u32, z: u32, w: u32 };
@@ -45,6 +45,9 @@ fn value() -> u32 {
     case 4u: { return imm.x; }
     case 6u: { return imm.x / 3u; }
     case 7u: { return u32(f32(imm.x >> 8u)); }
+    case 8u: { return s[imm.z]; }
+    case 9u: { return bitcast<u32>((vec4f(1.0, 2.0, 3.0, 1.0) * u.m[imm.z]).y); }
+    case 10u: { return u32(i32(round(f32(imm.z) * 2.5))); }
     default: { return 0u; }
   }
 }
@@ -60,6 +63,9 @@ fn expected() -> u32 {
     case 4u: { return 0xAABBCCDDu ^ imm.w; }
     case 6u: { return 0x38E94449u ^ imm.w; }
     case 7u: { return 0x00AABBCCu ^ imm.w; }
+    case 8u: { return 0x55667788u ^ imm.w; }
+    case 9u: { return 0x40000000u ^ imm.w; }
+    case 10u: { return 2u ^ imm.w; }
     default: { return 0u; }
   }
 }
@@ -144,8 +150,10 @@ bool run_gx2_selftest(uint32_t seconds) {
   const wgpu::BufferDescriptor uniformDesc{.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, .size = 256};
   wgpu::Buffer uniforms = device.CreateBuffer(&uniformDesc);
   const float one = 1.f;
-  uint32_t uniformData[4] = {0x11223344u, 0, 0x99u, 0x98u};
+  uint32_t uniformData[28] = {0x11223344u, 0, 0x99u, 0x98u};
   std::memcpy(&uniformData[1], &one, 4);
+  // m[1], column 1 = (0, 1, 0, 0): (1, 2, 3, 1) * m[1] has y = 2.
+  std::memcpy(&uniformData[4 + 12 + 4 + 1], &one, 4);
   queue.WriteBuffer(uniforms, 0, uniformData, sizeof(uniformData));
 
   const wgpu::BufferDescriptor storageDesc{.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, .size = 256};
@@ -154,7 +162,7 @@ bool run_gx2_selftest(uint32_t seconds) {
   queue.WriteBuffer(storage, 0, storageData, sizeof(storageData));
 
   const wgpu::BindGroupEntry entries[] = {
-      {.binding = 0, .buffer = uniforms, .size = 16},
+      {.binding = 0, .buffer = uniforms, .size = sizeof(uniformData)},
       {.binding = 1, .buffer = storage, .size = 256},
   };
   const wgpu::BindGroupDescriptor bgDesc{.layout = bgl, .entryCount = 2, .entries = entries};
@@ -181,15 +189,15 @@ bool run_gx2_selftest(uint32_t seconds) {
     wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&passDesc);
     pass.SetPipeline(pipeline);
     pass.SetBindGroup(0, group, 0, nullptr);
-    for (uint32_t sel = 0; sel <= 7; ++sel) {
+    for (uint32_t sel = 0; sel <= 10; ++sel) {
       if (sel != 5) {
         const uint32_t strip = sel < 5 ? sel : sel - 1;
-        const float w = Width / 7.f;
+        const float w = Width / 10.f;
         pass.SetViewport(strip * w + 4.f, 0.f, w - 8.f, Height / 2.f - 4.f, 0.f, 1.f);
       } else {
         pass.SetViewport(0.f, Height / 2.f + 4.f, static_cast<float>(Width), Height / 2.f - 4.f, 0.f, 1.f);
       }
-      const uint32_t imm[4] = {0xAABBCCDDu, sel, 0, 0};
+      const uint32_t imm[4] = {0xAABBCCDDu, sel, 1, 0};
       pass.SetImmediates(0, imm, sizeof(imm));
       pass.Draw(3, 1, 0, 0);
     }
