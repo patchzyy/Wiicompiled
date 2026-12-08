@@ -390,6 +390,17 @@ public sealed partial class CxxLinearCodeGenerator
         // Materialized once: Enumerable.Reverse buffers the whole block list on
         // every enumeration, and this loop enumerates it per fixpoint iteration.
         var reversedBlocks = func.Blocks.Reverse().ToArray();
+        // Every non-phi transfer is live = (live - defs) U uses, and a chain of those composes into
+        // the same form, so each maximal run of them is summarized once as (kill, gen) instead of
+        // re-deriving every instruction's defs and uses on every fixpoint iteration. Phis stay
+        // individual: their sources are uses only while the result is live. Built in the same block
+        // and instruction order the first iteration used to visit, so the providers see the same calls.
+        var blockTransfers = new LivenessSegment[reversedBlocks.Length][];
+        for (var blockIndex = 0; blockIndex < reversedBlocks.Length; blockIndex++)
+        {
+            blockTransfers[blockIndex] = SummarizeLivenessTransfers(
+                reversedBlocks[blockIndex].Instructions, registers, guestAbiProvider, guestAbiContracts, comparer);
+        }
         // Scratch sets, so a converged iteration (the common case, and always
         // the last one) allocates nothing at all. A set is only copied into the
         // result maps when it actually differs from the recorded state.
@@ -401,8 +412,9 @@ public sealed partial class CxxLinearCodeGenerator
         {
             changed = false;
 
-            foreach (var block in reversedBlocks)
+            for (var blockIndex = 0; blockIndex < reversedBlocks.Length; blockIndex++)
             {
+                var block = reversedBlocks[blockIndex];
                 newOut.Clear();
                 foreach (var successor in cfg.Successors(block.Label))
                 {
@@ -414,9 +426,15 @@ public sealed partial class CxxLinearCodeGenerator
 
                 newIn.Clear();
                 newIn.UnionWith(newOut);
-                for (var i = block.Instructions.Count - 1; i >= 0; i--)
+                foreach (var segment in blockTransfers[blockIndex])
                 {
-                    ApplyLivenessTransfer(block.Instructions[i], newIn, registers, guestAbiProvider, guestAbiContracts);
+                    if (segment.Phi is { } phi)
+                    {
+                        ApplyLivenessTransfer(phi, newIn, registers, guestAbiProvider, guestAbiContracts);
+                        continue;
+                    }
+                    newIn.ExceptWith(segment.Kill!);
+                    newIn.UnionWith(segment.Gen!);
                 }
 
                 if (!newIn.SetEquals(liveIn[block.Label]))
@@ -460,6 +478,58 @@ public sealed partial class CxxLinearCodeGenerator
         {
             live.Add(use);
         }
+    }
+
+    // One step of a block's backward transfer: either a single phi, or a summarized run of
+    // ordinary instructions applied as live = (live - Kill) U Gen.
+    private readonly record struct LivenessSegment(IrPhi? Phi, HashSet<string>? Kill, HashSet<string>? Gen);
+
+    private static LivenessSegment[] SummarizeLivenessTransfers(
+        IReadOnlyList<IrInstruction> instructions,
+        LeafRegisterCache registers,
+        IGuestFunctionAbiProvider guestAbiProvider,
+        IReadOnlyDictionary<uint, GuestAbiContract>? guestAbiContracts,
+        StringComparer comparer)
+    {
+        var segments = new List<LivenessSegment>();
+        HashSet<string>? kill = null;
+        HashSet<string>? gen = null;
+        for (var i = instructions.Count - 1; i >= 0; i--)
+        {
+            var instruction = instructions[i];
+            if (instruction is IrPhi phi)
+            {
+                if (kill is not null)
+                {
+                    segments.Add(new LivenessSegment(null, kill, gen));
+                    kill = null;
+                    gen = null;
+                }
+                segments.Add(new LivenessSegment(phi, null, null));
+                continue;
+            }
+
+            kill ??= new HashSet<string>(comparer);
+            gen ??= new HashSet<string>(comparer);
+            // Prepending (live - D) U U to (live - K) U G gives (live - (K U D)) U ((G - D) U U).
+            foreach (var def in InstructionRegisterDefsForLiveness(instruction, guestAbiProvider, guestAbiContracts))
+            {
+                gen.Remove(def);
+                kill.Add(def);
+            }
+
+            foreach (var use in InstructionRegisterUsesForLiveness(instruction, registers, guestAbiContracts))
+            {
+                gen.Add(use);
+            }
+        }
+
+        if (kill is not null)
+        {
+            segments.Add(new LivenessSegment(null, kill, gen));
+        }
+
+        return segments.ToArray();
     }
 
     private static IEnumerable<string> InstructionRegisterUsesForLiveness(

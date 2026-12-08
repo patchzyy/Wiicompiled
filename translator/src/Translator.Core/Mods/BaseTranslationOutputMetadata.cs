@@ -110,6 +110,21 @@ public sealed record BaseTranslationFunctionMetadata(
         string outputPath,
         FunctionTranslationResult translation)
     {
+        var bytes = Encoding.UTF8.GetBytes(translation.CxxCode);
+        return FromTranslation(outputRoot, outputPath, translation, bytes.LongLength, ChecksumUtilities.Sha256Hex(bytes));
+    }
+
+    /// <summary>
+    /// As above, for a caller that already holds the UTF-8 encoding of <c>translation.CxxCode</c>:
+    /// <paramref name="byteLength"/> and <paramref name="sha256Hex"/> must describe exactly those bytes.
+    /// </summary>
+    public static BaseTranslationFunctionMetadata FromTranslation(
+        string outputRoot,
+        string outputPath,
+        FunctionTranslationResult translation,
+        long byteLength,
+        string sha256Hex)
+    {
         var root = Path.GetFullPath(outputRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var path = Path.GetFullPath(outputPath);
         var prefix = root + Path.DirectorySeparatorChar;
@@ -120,7 +135,6 @@ public sealed record BaseTranslationFunctionMetadata(
         }
 
         var relativePath = path[prefix.Length..].Replace(Path.DirectorySeparatorChar, '/');
-        var bytes = Encoding.UTF8.GetBytes(translation.CxxCode);
         var localLabels = translation.Ssa.Function.Blocks
             .Select(block => TryParseLocalLabelAddress(block.Label))
             .Where(address => address.HasValue)
@@ -150,8 +164,8 @@ public sealed record BaseTranslationFunctionMetadata(
 
         return new BaseTranslationFunctionMetadata(
             relativePath,
-            bytes.LongLength,
-            ChecksumUtilities.Sha256Hex(bytes),
+            byteLength,
+            sha256Hex,
             translation.EntryPoint,
             localLabels,
             build);

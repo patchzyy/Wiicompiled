@@ -339,22 +339,12 @@ int RunEmitBuildShards()
     var baseMetadata = optionValues.GetValueOrDefault("--base-metadata") ?? Path.Combine(root, "generated", "base_translation_output.json");
     var baseFunctions = optionValues.GetValueOrDefault("--base-functions-dir") ?? Path.Combine(root, "generated", "functions");
     var output = optionValues.GetValueOrDefault("--out") ?? Path.Combine(root, "generated", "build_shards");
-    var nativeSources = optionValues.GetValueOrDefault("--native-source-dir") ?? Path.Combine(root, "runtime", "src");
-    var nativeIndexOption = optionValues.GetValueOrDefault("--native-index");
     var resolvedProfile = optionValues.GetValueOrDefault("--resolved-profile");
     var retroCpp = optionValues.GetValueOrDefault("--retro-cpp-dir");
 
     try
     {
-        var nativeSourcePath = Path.GetFullPath(nativeSources);
-        var nativeIndexPath = string.IsNullOrWhiteSpace(nativeIndexOption)
-            ? Path.Combine(
-                Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(nativeSourcePath))!,
-                RuntimeNativeIndexFile.DefaultFileName)
-            : Path.GetFullPath(nativeIndexOption);
-        if (!TrackedFs.DirectoryExists(nativeSourcePath) && !TrackedFs.FileExists(nativeIndexPath))
-            throw new DirectoryNotFoundException(nativeSourcePath);
-        var nativeIndex = ResolveRegionalNativeIndex(nativeSourcePath, nativeIndexPath);
+        var (nativeSourcePath, nativeIndex) = ResolveShardNativeIndex();
         var result = TranslatedBuildShardEmitter.Emit(new TranslatedBuildShardOptions(
             Path.GetFullPath(baseMetadata),
             Path.GetFullPath(baseFunctions),
@@ -364,29 +354,7 @@ int RunEmitBuildShards()
             string.IsNullOrWhiteSpace(retroCpp) ? null : Path.GetFullPath(retroCpp),
             NativeIndex: nativeIndex,
             Region: GuestRegions.FromGameId(project.Identity.GameId)));
-        Console.WriteLine("[translator] emitted stable translated build graph");
-        Console.WriteLine($"  base functions: {result.BaseFunctionCount:N0}");
-        Console.WriteLine($"  shared base functions: {result.SharedBaseFunctionCount:N0}");
-        Console.WriteLine($"  profile-sensitive targets/callers: {result.ProfileSensitiveTargetCount:N0}/{result.ProfileSensitiveCallerCount:N0}");
-        Console.WriteLine($"  mod functions: {result.ModFunctionCount:N0}");
-        Console.WriteLine($"  base/mod shards: {result.BaseShardCount:N0}/{result.ModShardCount:N0}");
-        if (result.BaseCommonShardMapPath is { } shardMapPath)
-        {
-            Console.WriteLine(result.BaseCommonBoundariesReused
-                ? $"  base_common boundaries: reused frozen table {shardMapPath}"
-                : $"  base_common boundaries: packed and recorded {shardMapPath}");
-        }
-        if (result.BaseCommonBalance is { } balance)
-        {
-            // Frozen membership drifts as new functions are translated into
-            // existing ranges. Surfacing the spread is what makes that visible
-            // before it starts costing build throughput.
-            Console.WriteLine(
-                $"  base_common weight spread: {balance.ShardCount:N0} shards, " +
-                $"min {balance.MinCompileCostWeight:N0}, mean {balance.MeanCompileCostWeight:N0}, " +
-                $"max {balance.MaxCompileCostWeight:N0} (max/min {balance.SpreadRatio:F2}x)");
-        }
-        Console.WriteLine($"  CMake graph: {result.CMakeManifestPath}");
+        ReportBuildShards(result);
         return 0;
     }
     catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException)
@@ -394,6 +362,63 @@ int RunEmitBuildShards()
         Console.Error.WriteLine($"emit-build-shards failed: {ex.Message}");
         return 1;
     }
+}
+
+// The native registrations the build graph is emitted against: --native-source-dir (default
+// <workspace>/runtime/src) and the index beside it, or --native-index. Shared by emit-build-shards
+// and translate-recursive --emit-build-shards so both resolve exactly the same index; when that is
+// the project's own registration root and index, the instance translation already loaded is reused.
+(string NativeSourcePath, RuntimeNativeIndex Index) ResolveShardNativeIndex()
+{
+    var nativeSources = optionValues.GetValueOrDefault("--native-source-dir") ?? Path.Combine(root, "runtime", "src");
+    var nativeIndexOption = optionValues.GetValueOrDefault("--native-index");
+    var nativeSourcePath = Path.GetFullPath(nativeSources);
+    var nativeIndexPath = string.IsNullOrWhiteSpace(nativeIndexOption)
+        ? Path.Combine(
+            Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(nativeSourcePath))!,
+            RuntimeNativeIndexFile.DefaultFileName)
+        : Path.GetFullPath(nativeIndexOption);
+    if (!TrackedFs.DirectoryExists(nativeSourcePath) && !TrackedFs.FileExists(nativeIndexPath))
+        throw new DirectoryNotFoundException(nativeSourcePath);
+    if (runtimeNativeIndex.IsValueCreated &&
+        PathsEqual(nativeSourcePath, RequireProject().Runtime.NativeRegistrationRoot) &&
+        PathsEqual(nativeIndexPath, RequireProject().Runtime.NativeIndex))
+    {
+        return (nativeSourcePath, runtimeNativeIndex.Value);
+    }
+    return (nativeSourcePath, ResolveRegionalNativeIndex(nativeSourcePath, nativeIndexPath));
+
+    static bool PathsEqual(string left, string right) => string.Equals(
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)),
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)),
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+}
+
+void ReportBuildShards(TranslatedBuildShardResult result)
+{
+    Console.WriteLine("[translator] emitted stable translated build graph");
+    Console.WriteLine($"  base functions: {result.BaseFunctionCount:N0}");
+    Console.WriteLine($"  shared base functions: {result.SharedBaseFunctionCount:N0}");
+    Console.WriteLine($"  profile-sensitive targets/callers: {result.ProfileSensitiveTargetCount:N0}/{result.ProfileSensitiveCallerCount:N0}");
+    Console.WriteLine($"  mod functions: {result.ModFunctionCount:N0}");
+    Console.WriteLine($"  base/mod shards: {result.BaseShardCount:N0}/{result.ModShardCount:N0}");
+    if (result.BaseCommonShardMapPath is { } shardMapPath)
+    {
+        Console.WriteLine(result.BaseCommonBoundariesReused
+            ? $"  base_common boundaries: reused frozen table {shardMapPath}"
+            : $"  base_common boundaries: packed and recorded {shardMapPath}");
+    }
+    if (result.BaseCommonBalance is { } balance)
+    {
+        // Frozen membership drifts as new functions are translated into
+        // existing ranges. Surfacing the spread is what makes that visible
+        // before it starts costing build throughput.
+        Console.WriteLine(
+            $"  base_common weight spread: {balance.ShardCount:N0} shards, " +
+            $"min {balance.MinCompileCostWeight:N0}, mean {balance.MeanCompileCostWeight:N0}, " +
+            $"max {balance.MaxCompileCostWeight:N0} (max/min {balance.SpreadRatio:F2}x)");
+    }
+    Console.WriteLine($"  CMake graph: {result.CMakeManifestPath}");
 }
 
 int RunEmitNativeIndex()
@@ -543,7 +568,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
 {
     if (firstCommandArgument is null || firstCommandArgument.StartsWith("--", StringComparison.Ordinal))
     {
-        Console.Error.WriteLine("Usage: translator translate-recursive <start_addr> [--outdir path] [--output-metadata path] [--threads N] [--prune-stale]");
+        Console.Error.WriteLine("Usage: translator translate-recursive <start_addr> [--outdir path] [--output-metadata path] [--threads N] [--prune-stale] [--emit-build-shards path]");
         return 1;
     }
 
@@ -556,6 +581,17 @@ int RunTranslateRecursive(string? firstCommandArgument)
     var boundedIr = enabledFlags.Contains("--bounded-ir");
     if (!emitFunctionFiles && string.IsNullOrWhiteSpace(productionSourceBundlePath))
         throw new ArgumentException("--no-function-files requires --production-source-bundle.");
+    // Runs emit-build-shards in this process once the metadata and bundle are written, straight
+    // from the sources still in memory. Only the base graph: a mod's shards need translate-mod's
+    // output, which can only exist after this step, so those builds keep the separate command.
+    var buildShardsOutput = optionValues.GetValueOrDefault("--emit-build-shards");
+    if (buildShardsOutput is not null)
+    {
+        if (string.IsNullOrWhiteSpace(buildShardsOutput))
+            throw new ArgumentException("--emit-build-shards requires a path.");
+        if (string.IsNullOrWhiteSpace(outputMetadataPath))
+            throw new ArgumentException("--emit-build-shards requires --output-metadata.");
+    }
     BaseTranslationOutputMetadata? previousOutputMetadata = null;
     var pruneStale = enabledFlags.Contains("--prune-stale");
     if (pruneStale &&
@@ -644,6 +680,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
         var baseOutputPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         BaseTranslationOutputMetadata? completedOutputMetadata = null;
         BaseTranslationModAwareness? completedModAwareness = null;
+        TranslationSourceBundleEntry[]? completedShardSources = null;
 
         void TrackEmittedPath(string path)
         {
@@ -1083,12 +1120,14 @@ int RunTranslateRecursive(string? firstCommandArgument)
             // Compose guest calls in execution order. This preserves a callee
             // input only when it is still read-before-write at the caller entry,
             // rather than retaining every descendant dependency forever.
+            // The local contracts were just derived from these exact bodies, so the analyzer
+            // starts from them in both IR modes instead of re-analyzing every function.
             var interproceduralGuestAbi = GuestAbiInterproceduralAnalyzer.Analyze(
                 canonicalGuestFunctions,
                 nativeGuestEffects.Contracts,
                 retainBodies: !boundedIr,
                 maxDegreeOfParallelism: boundedIr ? maxThreads : null,
-                localContracts: boundedIr ? localGuestAbiContracts : null);
+                localContracts: localGuestAbiContracts);
             var guestAbiContracts = interproceduralGuestAbi.Contracts
                 .ToDictionary(static pair => pair.Key, static pair => pair.Value);
             var recursiveComponents = interproceduralGuestAbi.StronglyConnectedComponents
@@ -1524,7 +1563,14 @@ int RunTranslateRecursive(string? firstCommandArgument)
             // publishes into an index slot and a single writer appends in ascending index order,
             // so the bundle stays byte-identical without workers ever waiting on each other.
             var collectSources = bundleWriter is not null;
-            var pendingSources = new string?[collectSources ? emissionAddresses.Length : 0];
+            // Each source is UTF-8 encoded and hashed exactly once, on the emitting worker: the
+            // metadata digest, the bundle record, the function file and the in-process shard
+            // emission all share those bytes instead of encoding and hashing it again apiece.
+            var pendingSources = new byte[]?[collectSources ? emissionAddresses.Length : 0];
+            var pendingHashes = new byte[]?[pendingSources.Length];
+            var shardSources = buildShardsOutput is null
+                ? null
+                : new TranslationSourceBundleEntry[emissionAddresses.Length];
             // `emissionDone[i]` is published with a release write after the source
             // slot is filled, so the writer's acquire read of it also makes the
             // source visible. `completionPulse` only wakes the writer; it carries
@@ -1562,14 +1608,16 @@ int RunTranslateRecursive(string? firstCommandArgument)
                                 }
 
                                 var address = emissionAddresses[nextToWrite];
-                                writer.Write(new TranslationSourceBundleEntry(
+                                writer.WriteEncoded(
                                     address,
                                     Path.GetRelativePath(outDir, baseWork[address].Path).Replace('\\', '/'),
-                                    pendingSources[nextToWrite]!));
+                                    pendingSources[nextToWrite]!,
+                                    pendingHashes[nextToWrite]!);
                                 // Drop the reference once appended so completed-but-
                                 // unwritten source stays bounded by how far the writer
                                 // trails the workers.
                                 pendingSources[nextToWrite] = null;
+                                pendingHashes[nextToWrite] = null;
                             }
                         },
                         CancellationToken.None,
@@ -1590,24 +1638,40 @@ int RunTranslateRecursive(string? firstCommandArgument)
                             block.Instructions.Count(static instruction => instruction is IrUndefined));
                         var emitted = translator.Value.LowerCanonical(address, canonicalSsa, options);
                         var path = work.Path;
+                        var sourceBytes = Encoding.UTF8.GetBytes(emitted.CxxCode);
+                        var needsDigest = outputMetadata is not null || collectSources || shardSources is not null;
+                        var sourceHash = needsDigest ? SHA256.HashData(sourceBytes) : null;
+                        var sourceHashHex = sourceHash is null ? null : ChecksumUtilities.ToHex(sourceHash);
                         if (outputMetadata is not null)
                         {
-                            var metadata = BaseTranslationFunctionMetadata.FromTranslation(outDir, path, emitted);
+                            var metadata = BaseTranslationFunctionMetadata.FromTranslation(
+                                outDir, path, emitted, sourceBytes.LongLength, sourceHashHex!);
                             if (interiorEntryPoints.Contains(address))
                             {
                                 metadata = metadata with { InteriorToOtherTranslation = true };
                             }
                             outputMetadata[i] = metadata;
                         }
+                        if (shardSources is not null)
+                        {
+                            // Exactly what reading this entry back from the bundle would yield.
+                            shardSources[i] = new TranslationSourceBundleEntry(
+                                address,
+                                Path.GetRelativePath(outDir, path).Replace('\\', '/'),
+                                TranslationSourceBundle.Utf8RoundTrip(emitted.CxxCode, sourceBytes),
+                                sourceHashHex,
+                                sourceBytes.LongLength);
+                        }
                         if (collectSources)
                         {
-                            pendingSources[i] = emitted.CxxCode;
+                            pendingSources[i] = sourceBytes;
+                            pendingHashes[i] = sourceHash;
                             Volatile.Write(ref emissionDone[i], true);
                             completionPulse.Set();
                         }
                         if (emitFunctionFiles)
                         {
-                            if (FileOutput.WriteTextIfChanged(path, emitted.CxxCode)) Interlocked.Increment(ref filesUpdated);
+                            if (FileOutput.WriteBytesIfChanged(path, sourceBytes)) Interlocked.Increment(ref filesUpdated);
                             else Interlocked.Increment(ref filesUnchanged);
                             TrackEmittedPath(path);
                         }
@@ -1638,6 +1702,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 }
             }
             bundleWriter?.Complete();
+            completedShardSources = shardSources;
             LogPhase("emission wave + bundle write");
             if (outputMetadata is not null)
             {
@@ -1705,6 +1770,35 @@ int RunTranslateRecursive(string? firstCommandArgument)
             Console.WriteLine($"[translator] Recorded mod-patch awareness detail: {awarenessPath}");
         }
         Console.WriteLine($"[translator] File writes: {filesUpdated} updated, {filesUnchanged} unchanged.");
+        if (buildShardsOutput is not null)
+        {
+            // After the metadata and bundle are on disk, so every file a standalone
+            // emit-build-shards would read already holds what is handed over here.
+            if (completedOutputMetadata is null || completedShardSources is null)
+                throw new InvalidOperationException("--emit-build-shards needs at least one translated function.");
+            var shardStart = Stopwatch.StartNew();
+            try
+            {
+                var (nativeSourcePath, nativeIndex) = ResolveShardNativeIndex();
+                var shardResult = TranslatedBuildShardEmitter.Emit(
+                    new TranslatedBuildShardOptions(
+                        Path.GetFullPath(outputMetadataPath!),
+                        Path.GetFullPath(outDir),
+                        Path.GetFullPath(buildShardsOutput),
+                        nativeSourcePath,
+                        NativeIndex: nativeIndex,
+                        Region: GuestRegions.FromGameId(RequireProject().Identity.GameId)),
+                    completedOutputMetadata,
+                    TranslationSourceBundle.FromEncodedEntries(completedShardSources));
+                ReportBuildShards(shardResult);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException)
+            {
+                Console.Error.WriteLine($"emit-build-shards failed: {ex.Message}");
+                return 1;
+            }
+            Console.WriteLine($"[translator] phase 'build shards': {shardStart.Elapsed.TotalSeconds:F1}s");
+        }
     }
     catch (Exception ex)
     {
@@ -3797,7 +3891,10 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
         new("--threads", "N"),
         new("--no-function-files"),
         new("--bounded-ir"),
-        new("--prune-stale")
+        new("--prune-stale"),
+        new("--emit-build-shards", "generated/build_shards"),
+        new("--native-source-dir", "path"),
+        new("--native-index", "path")
     }),
     "translate-mod" => (null, new CommandOption[]
     {

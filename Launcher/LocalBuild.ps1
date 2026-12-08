@@ -270,23 +270,35 @@ try {
             }
         }
 
+        # A fresh base-only translation writes the build shards in the same process, from the
+        # sources it just emitted. Reused bases and Retro Rewind builds (whose shards also need
+        # translate-mod's output) keep the separate emit-build-shards step below.
+        $fuseBuildShards = (-not $reuseBase) -and (-not $buildsRetro)
+
         if ($reuseBase) {
             Write-MkwBuildStep 'reuse-base-translation' 'Reusing the completed base translation'
         } else {
             # A failed translation must never leave provenance claiming the old outputs are current.
             if (Test-Path -LiteralPath $translationProvenance) { Remove-Item -LiteralPath $translationProvenance -Force }
+            $shardProvenance = Join-Path $stepProvenance 'emit-build-shards.json'
+            if (Test-Path -LiteralPath $shardProvenance) { Remove-Item -LiteralPath $shardProvenance -Force }
             [IO.Directory]::CreateDirectory($generated) | Out-Null
             [IO.Directory]::CreateDirectory($baseManifestDir) | Out-Null
 
             # No --clean-outdir: shard names are content-addressed and unchanged files keep their
             # bytes and mtimes, which is exactly what lets Ninja skip them. --prune-stale (active
             # only without --clean-outdir) removes everything the new translation no longer emits.
-            Invoke-Checked $translator @(
+            $translateArguments = @(
                 'translate-recursive', $pins.EntryPoint, '--project', $project,
                 '--outdir', $functions, '--output-metadata', $baseMetadata,
                 '--production-source-bundle', (Join-Path $generated 'base_translation_sources.bin'),
                 '--no-function-files', '--prune-stale', '--threads', $translatorThreads
-            ) 'Translating the user-owned base game' -StepId 'translate-base' `
+            )
+            if ($fuseBuildShards) {
+                $translateArguments += @('--emit-build-shards', $shards,
+                    '--native-source-dir', (Join-Path $Workspace 'runtime\src'))
+            }
+            Invoke-Checked $translator $translateArguments 'Translating the user-owned base game' -StepId 'translate-base' `
                 -TimeoutSeconds $translatorTimeoutSeconds
 
             Invoke-Checked $translator @(
@@ -334,19 +346,23 @@ try {
             'Generating local game data initialization' -StepId 'generate-data-init' `
             -TimeoutSeconds $translatorTimeoutSeconds
 
-        $shardArgs = @(
-            'emit-build-shards', '--project', $project, '--base-metadata', $baseMetadata,
-            '--base-functions-dir', $functions,
-            '--native-source-dir', (Join-Path $Workspace 'runtime\src'), '--out', $shards
-        )
-        if ($buildsRetro) {
-            $retroOut = Join-Path $Workspace 'build\mods\retro_rewind_full_cpp'
-            $shardArgs += @('--resolved-profile', (Join-Path $retroOut 'resolved_dispatch_profile.json'),
-                '--retro-cpp-dir', (Join-Path $retroOut 'cpp'))
+        if ($fuseBuildShards) {
+            Write-MkwBuildStep 'emit-build-shards' 'Local native build shards were prepared during translation'
+        } else {
+            $shardArgs = @(
+                'emit-build-shards', '--project', $project, '--base-metadata', $baseMetadata,
+                '--base-functions-dir', $functions,
+                '--native-source-dir', (Join-Path $Workspace 'runtime\src'), '--out', $shards
+            )
+            if ($buildsRetro) {
+                $retroOut = Join-Path $Workspace 'build\mods\retro_rewind_full_cpp'
+                $shardArgs += @('--resolved-profile', (Join-Path $retroOut 'resolved_dispatch_profile.json'),
+                    '--retro-cpp-dir', (Join-Path $retroOut 'cpp'))
+            }
+            $shardArgs += @('--provenance-file', (Join-Path $stepProvenance 'emit-build-shards.json'))
+            Invoke-Checked $translator $shardArgs 'Preparing local native build shards' -StepId 'emit-build-shards' `
+                -TimeoutSeconds $translatorTimeoutSeconds
         }
-        $shardArgs += @('--provenance-file', (Join-Path $stepProvenance 'emit-build-shards.json'))
-        Invoke-Checked $translator $shardArgs 'Preparing local native build shards' -StepId 'emit-build-shards' `
-            -TimeoutSeconds $translatorTimeoutSeconds
 
         $dependencies = Join-Path $Workspace 'Dependencies'
         # The precompiled-package gate re-hashes aurora-main and runtime/third_party under Windows

@@ -81,6 +81,35 @@ public sealed class TranslationSourceBundle
 
     public static TranslationSourceBundleWriter CreateWriter(string path, int entryCount) => new(path, entryCount, Magic, FormatVersion);
 
+    /// <summary>
+    /// The bundle a <see cref="Read"/> of a freshly written file would return, built from entries the
+    /// caller already holds instead of re-reading, re-hashing and re-decoding hundreds of megabytes.
+    /// Every entry must carry <see cref="TranslationSourceBundleEntry.Sha256"/> and
+    /// <see cref="TranslationSourceBundleEntry.SourceByteLength"/> of its UTF-8 encoding, and its
+    /// <see cref="TranslationSourceBundleEntry.Source"/> must be exactly what decoding those bytes
+    /// yields (see <see cref="Utf8RoundTrip"/>), which is what makes the two indistinguishable.
+    /// </summary>
+    public static TranslationSourceBundle FromEncodedEntries(IReadOnlyList<TranslationSourceBundleEntry> entries)
+    {
+        var identities = new HashSet<(uint, string)>();
+        foreach (var entry in entries)
+        {
+            if (entry.Sha256 is null || entry.SourceByteLength < 0)
+                throw new ArgumentException($"Translation source 0x{entry.EntryPoint:X8} has no encoded digest.", nameof(entries));
+            if (!identities.Add((entry.EntryPoint, entry.VirtualPath.Replace('\\', '/'))))
+                throw new InvalidDataException($"Duplicate translation source 0x{entry.EntryPoint:X8} '{entry.VirtualPath}'.");
+        }
+        return new TranslationSourceBundle(entries);
+    }
+
+    /// <summary>
+    /// The string a bundle read returns for a source whose UTF-8 encoding is <paramref name="utf8"/>.
+    /// Equal to <paramref name="source"/> unless it holds unpaired surrogates (which UTF-8 cannot carry);
+    /// an encoding as long as the text is pure ASCII and therefore decodes back unchanged.
+    /// </summary>
+    public static string Utf8RoundTrip(string source, ReadOnlySpan<byte> utf8) =>
+        utf8.Length == source.Length ? source : Encoding.UTF8.GetString(utf8);
+
     public static TranslationSourceBundle Read(string path)
     {
         using var stream = TrackedFs.OpenRead(path);
@@ -177,21 +206,32 @@ public sealed class TranslationSourceBundleWriter : IDisposable
 
     public void Write(TranslationSourceBundleEntry entry)
     {
+        var sourceBytes = Encoding.UTF8.GetBytes(entry.Source);
+        WriteEncoded(entry.EntryPoint, entry.VirtualPath, sourceBytes, SHA256.HashData(sourceBytes));
+    }
+
+    /// <summary>
+    /// Appends a source the caller has already UTF-8 encoded and hashed, so encoding and hashing can
+    /// run on the emitting workers instead of this single ordered writer. Byte-identical to
+    /// <see cref="Write"/>; <paramref name="sha256"/> must be the SHA-256 of <paramref name="sourceBytes"/>.
+    /// </summary>
+    public void WriteEncoded(uint entryPoint, string virtualPathText, byte[] sourceBytes, byte[] sha256)
+    {
         if (_completed || _written >= _expectedCount) throw new InvalidOperationException("Translation source bundle writer is complete.");
-        var virtualPath = entry.VirtualPath.Replace('\\', '/');
+        if (sha256.Length != SHA256.HashSizeInBytes) throw new ArgumentException("Expected a SHA-256 digest.", nameof(sha256));
+        var virtualPath = virtualPathText.Replace('\\', '/');
         if (_previous is { } previous &&
-            (entry.EntryPoint < previous.Address ||
-             (entry.EntryPoint == previous.Address && string.CompareOrdinal(virtualPath, previous.Path) <= 0)))
+            (entryPoint < previous.Address ||
+             (entryPoint == previous.Address && string.CompareOrdinal(virtualPath, previous.Path) <= 0)))
             throw new InvalidDataException("Translation source bundle entries must be written in deterministic address/path order.");
         var pathBytes = Encoding.UTF8.GetBytes(virtualPath);
-        var sourceBytes = Encoding.UTF8.GetBytes(entry.Source);
-        _writer.Write(entry.EntryPoint);
+        _writer.Write(entryPoint);
         _writer.Write(pathBytes.Length);
         _writer.Write(pathBytes);
         _writer.Write(sourceBytes.Length);
-        _writer.Write(SHA256.HashData(sourceBytes));
+        _writer.Write(sha256);
         _writer.Write(sourceBytes);
-        _previous = (entry.EntryPoint, virtualPath);
+        _previous = (entryPoint, virtualPath);
         _written++;
     }
 
