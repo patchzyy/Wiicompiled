@@ -159,6 +159,7 @@ add_library(aurora_wiiu_backend OBJECT EXCLUDE_FROM_ALL
     ${MKW_AURORA_WIIU_DIR}/gx2/gx2_commands.cpp
     ${MKW_AURORA_WIIU_DIR}/gx2/gx2_objects.cpp
     ${MKW_AURORA_WIIU_DIR}/gx2/gx2_system.cpp
+    ${MKW_AURORA_WIIU_DIR}/gx2/wgsl_glsl.cpp
     ${MKW_AURORA_WIIU_DIR}/platform/aurora_wiiu.cpp
     ${MKW_AURORA_WIIU_DIR}/platform/pipeline_cache_wiiu.cpp
     ${MKW_AURORA_WIIU_DIR}/platform/platform_wiiu.cpp
