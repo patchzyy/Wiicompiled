@@ -84,6 +84,10 @@ set(CMAKE_OBJDUMP "${_mkw_prefix}objdump${_mkw_exe}" CACHE FILEPATH "" FORCE)
 set(CMAKE_STRIP   "${_mkw_prefix}strip${_mkw_exe}" CACHE FILEPATH "" FORCE)
 
 find_program(MKW_WIIU_ELF2RPL elf2rpl HINTS "${DEVKITPRO}/tools/bin" NO_CMAKE_FIND_ROOT_PATH)
+
+# Post-link step that replaces conditional traps with nop (see the script for why).
+set(MKW_WIIU_NOP_TRAPS_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/wiiu_nop_cond_traps.py")
+find_program(MKW_WIIU_PYTHON NAMES python3 python NO_CMAKE_FIND_ROOT_PATH)
 find_program(MKW_WIIU_WUHBTOOL wuhbtool HINTS "${DEVKITPRO}/tools/bin" NO_CMAKE_FIND_ROOT_PATH)
 
 # Configure checks only compile; linking an .elf needs a real entry point.
@@ -138,6 +142,15 @@ function(mkw_wiiu_create_rpx target)
     # The Generic platform resets CMAKE_EXECUTABLE_SUFFIX, so name the .elf here.
     set_target_properties(${target} PROPERTIES SUFFIX ".elf")
     set(_rpx "$<TARGET_FILE_DIR:${target}>/$<TARGET_FILE_BASE_NAME:${target}>.rpx")
+    if(MKW_WIIU_PYTHON)
+        # Prebuilt libraries (libcafeglsl.a) contain conditional traps, which hang
+        # the thread in Cemu even when they don't fire.
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${MKW_WIIU_PYTHON}" "${MKW_WIIU_NOP_TRAPS_SCRIPT}" "$<TARGET_FILE:${target}>"
+            VERBATIM)
+    else()
+        message(WARNING "Python not found: conditional traps stay in ${target}, which can hang it in Cemu")
+    endif()
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${MKW_WIIU_ELF2RPL}" "$<TARGET_FILE:${target}>" "${_rpx}"
         COMMENT "Converting ${target} to .rpx"
