@@ -197,7 +197,7 @@ void park(std::unique_lock<std::mutex>& lock) {
   g_paused = true;
   g_state.notify_all();
   log("gx2: parked for the HOME menu");
-  g_wake.wait(lock, [] { return !g_pauseRequested || g_stopRequested; });
+  wait_until(g_wake, lock, [] { return !g_pauseRequested || g_stopRequested; });
   if (g_stopRequested) {
     return;
   }
@@ -226,7 +226,7 @@ int thread_main(int, void*) {
   while (true) {
     const auto pending = [] { return g_stopRequested || g_pauseRequested || !g_queue.empty(); };
     if (g_inFlight.empty()) {
-      g_wake.wait(lock, pending);
+      wait_until(g_wake, lock, pending);
     } else {
       g_wake.wait_for(lock, std::chrono::milliseconds{1}, pending);
     }
@@ -321,7 +321,7 @@ bool start() {
   g_started = true;
 
   std::unique_lock lock{g_mutex};
-  g_state.wait(lock, [] { return g_ready || g_initFailed; });
+  wait_until(g_state, lock, [] { return g_ready || g_initFailed; });
   return g_ready;
 }
 
@@ -348,7 +348,7 @@ void on_foreground_release() {
   std::unique_lock lock{g_mutex};
   g_pauseRequested = true;
   g_wake.notify_all();
-  g_state.wait(lock, [] { return g_paused || g_stopRequested || !g_ready; });
+  wait_until(g_state, lock, [] { return g_paused || g_stopRequested || !g_ready; });
 }
 
 void on_foreground_acquire() {
@@ -401,7 +401,7 @@ void process_events() { fire_completed_waiters(); }
 void wait_idle() {
   const uint64_t target = last_submit_serial();
   std::unique_lock lock{g_mutex};
-  g_state.wait(lock, [&] { return g_completed.load(std::memory_order_acquire) >= target || !g_ready; });
+  wait_until(g_state, lock, [&] { return g_completed.load(std::memory_order_acquire) >= target || !g_ready; });
 }
 
 void restore_context_state() { GX2SetContextState(g_context); }

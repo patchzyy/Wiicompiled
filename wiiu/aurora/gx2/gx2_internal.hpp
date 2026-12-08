@@ -21,13 +21,26 @@
 #include <gx2/texture.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <variant>
 #include <vector>
 
 namespace mkw::gx2 {
+
+// Waits until pred() holds. In Cemu, a thread blocked in std::condition_variable::wait can
+// miss a notify that races with it going to sleep (seen as frames taking exactly a timeout
+// and as a "hung" shader compiler), so this re-checks every millisecond instead.
+template <typename Pred>
+void wait_until(std::condition_variable& cv, std::unique_lock<std::mutex>& lock, Pred pred) {
+  while (!pred()) {
+    cv.wait_for(lock, std::chrono::milliseconds{1});
+  }
+}
 
 struct Object {
   std::atomic<int32_t> refs{1};

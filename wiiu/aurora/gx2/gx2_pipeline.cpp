@@ -47,7 +47,7 @@ int compiler_main(int, void*) {
   InitGLSLCompiler();
   std::unique_lock lock{g_compilerMutex};
   for (;;) {
-    g_compilerWake.wait(lock, [] { return static_cast<bool>(g_compilerJob); });
+    wait_until(g_compilerWake, lock, [] { return static_cast<bool>(g_compilerJob); });
     auto job = std::move(g_compilerJob);
     g_compilerJob = {};
     lock.unlock();
@@ -77,7 +77,7 @@ bool run_on_compiler_thread(std::function<void()> job) {
   g_compilerJobDone = false;
   g_compilerJob = std::move(job);
   g_compilerWake.notify_one();
-  g_compilerDone.wait(lock, [] { return g_compilerJobDone; });
+  wait_until(g_compilerDone, lock, [] { return g_compilerJobDone; });
   return true;
 }
 
