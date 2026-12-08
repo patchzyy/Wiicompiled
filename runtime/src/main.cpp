@@ -1477,6 +1477,21 @@ int RuntimeMain(int argc, char** argv) {
                                             "'; the game runtime only accepts --race[=<course id>], --race-cpu and --headless, use Config.toml through the installed host.");
             }
         }
+#if defined(__WIIU__)
+        // Cafe OS starts the app without arguments: boot_race.txt next to it holds the
+        // --race options instead (a development aid; unknown options are ignored with a log).
+        if (std::FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/boot_race.txt", "rb")) {
+            char text[256] = {};
+            const size_t length = std::fread(text, 1, sizeof(text) - 1, file);
+            std::fclose(file);
+            std::istringstream tokens(std::string(text, length));
+            for (std::string token; tokens >> token;) {
+                if (!BootRace::ParseArgument(token.c_str())) {
+                    RT_LOG(RT_TAG_RUNTIME) << "boot_race.txt: ignoring '" << token << "'" << std::endl;
+                }
+            }
+        }
+#endif
         if (g_headless && !BootRace::Requested()) {
             throw std::invalid_argument("--headless needs --race[=<course id>] or --race-cpu");
         }

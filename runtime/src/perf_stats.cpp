@@ -74,6 +74,15 @@ Clock::time_point g_historyLast{};
 bool LoggingEnabled() noexcept {
     static const bool enabled = [] {
         const char* value = std::getenv("MKW_PERF_STATS");
+#if defined(__WIIU__)
+        // No environment on the Wii U: a marker file next to the app turns the log on.
+        if (value == nullptr) {
+            if (std::FILE* marker = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/perf_stats", "rb")) {
+                std::fclose(marker);
+                return true;
+            }
+        }
+#endif
         return value != nullptr && std::strcmp(value, "0") != 0;
     }();
     return enabled;
