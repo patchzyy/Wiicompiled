@@ -2220,6 +2220,17 @@ private:
     if (const auto it = m_samplers.find(key); it != m_samplers.end()) {
       return it->second;
     }
+    if (sampArg == nullptr) {
+      // Size queries and texel fetches ignore the sampler state, so they reuse a sampler the
+      // texture already has rather than taking a second texture slot for the same texture.
+      const std::string plainType = glsl_sampler_type(type_of(texArg), false);
+      for (const auto& [k, name] : m_samplers) {
+        const auto type = m_samplerTypes.find(name);
+        if (k.first == texArg.text && type != m_samplerTypes.end() && type->second == plainType) {
+          return name;
+        }
+      }
+    }
     const GlobalVar& tv = m_mod.globals.at(texArg.text);
     const std::string name = "q_t" + std::to_string(m_samplers.size()) + "_" + mangle(texArg.text);
     m_samplers[key] = name;
