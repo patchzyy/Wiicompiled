@@ -1,9 +1,13 @@
 #include "isa/ppc_isa_quantized.h"
 
 #include <csignal>
+#include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 static uint64_t checksum = 0;
 static unsigned checks = 0;
@@ -154,6 +158,123 @@ static void CheckU8Scale0LiteralBytes() {
     }
 }
 
+// The per-lane scalar formula the integer pair loads used before they stayed in the vector domain.
+template <typename T> static uint64_t ScalarPairLoadBits(T ps0, T ps1, uint32_t scale) {
+    return PpcBitCastToU64Inline(
+        PpcMakePairedResultInline(PpcDequantizePsqInline(ps0, scale), PpcDequantizePsqInline(ps1, scale)).d);
+}
+
+template <typename T> static void CheckIntegerPairLoad(T ps0, T ps1, uint32_t scale) {
+    using U = std::make_unsigned_t<T>;
+    constexpr uint32_t addr = 64u;
+    constexpr uint32_t offset = 17u;
+    uint8_t* host = PsqTestMemory::Pointer(addr);
+    if constexpr (sizeof(T) == 1) {
+        host[0] = static_cast<U>(ps0);
+        host[1] = static_cast<U>(ps1);
+    } else {
+        BigEndian::Write16(host, static_cast<U>(ps0));
+        BigEndian::Write16(host + 2, static_cast<U>(ps1));
+    }
+    const uint64_t expected = ScalarPairLoadBits(ps0, ps1, scale);
+    Require(PpcBitCastToU64Inline(PpcLoadPairPsqIntegerFastInline<T>(addr, scale)) == expected, "fast integer pair load");
+    Require(PpcBitCastToU64Inline(PpcLoadPairPsqIntegerResolvedInline<T>(host - offset, offset, addr, scale)) == expected,
+            "resolved integer pair load");
+    Require(PpcBitCastToU64Inline(PpcLoadPairPsqIntegerResolvedInline<T>(nullptr, offset, addr, scale)) == expected,
+            "resolved-fallback integer pair load");
+    for (const bool direct : {false, true}) {
+        PsqTestMemory::directStack = direct;
+        Require(PpcBitCastToU64Inline(PpcLoadPairPsqIntegerStackInline<T>(addr, scale)) == expected,
+                "stack integer pair load");
+    }
+    PsqTestMemory::directStack = false;
+}
+
+// Every value of each lane against a representative set in the other lane, for every scale.
+template <typename T> static void CheckIntegerPairLoads() {
+    constexpr T lo = std::numeric_limits<T>::min();
+    constexpr T hi = std::numeric_limits<T>::max();
+    const T others[] = {0, 1, static_cast<T>(-1), lo, hi, static_cast<T>(0x55), static_cast<T>(lo + 1)};
+    for (uint32_t scale = 0; scale < 64; ++scale) {
+        for (int64_t value = lo; value <= hi; ++value) {
+            for (const T other : others) {
+                CheckIntegerPairLoad<T>(static_cast<T>(value), other, scale);
+                CheckIntegerPairLoad<T>(other, static_cast<T>(value), scale);
+            }
+        }
+    }
+}
+
+static std::vector<float> U8StoreInputs() {
+    std::vector<float> inputs;
+    for (const uint32_t bits : {0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x007FFFFFu, 0x807FFFFFu,
+                                0x00800000u, 0x80800000u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F800000u, 0xFF800000u,
+                                0x7F800001u, 0xFF800001u, 0x7FBFFFFFu, 0x7FC00000u, 0xFFC00000u, 0x7FC01234u,
+                                0xFFC01234u, 0x7FFFFFFFu, 0x4F000000u, 0xCF000000u, 0x5F000000u}) {
+        inputs.push_back(PpcBitCastToFloatInline(bits));
+    }
+    // Every quarter step through both scales' ranges (scale 61 multiplies by 1/8), plus values just around
+    // each integer boundary.
+    for (int quarter = -64; quarter <= 2100 * 4; ++quarter) {
+        inputs.push_back(static_cast<float>(quarter) * 0.25f);
+    }
+    for (int boundary = 0; boundary <= 2048; ++boundary) {
+        const float b = static_cast<float>(boundary);
+        inputs.push_back(std::nextafter(b, -1.0f));
+        inputs.push_back(std::nextafter(b, 3000.0f));
+    }
+    return inputs;
+}
+
+template <uint32_t Scale> static void CheckU8PairStore(float ps0, float ps1) {
+    constexpr uint32_t addr = 96u;
+    constexpr uint32_t offset = 17u;
+    const auto quantize = [](float lane) {
+        return Scale == 0u ? PpcQuantizePsqU8Scale0Inline(lane) : PpcQuantizePsqU8Scale61Inline(lane);
+    };
+    const uint8_t expect0 = quantize(ps0);
+    const uint8_t expect1 = quantize(ps1);
+    const double value = PpcPackPairedBitsInline(PpcBitCastToU32Inline(ps0), PpcBitCastToU32Inline(ps1));
+    uint8_t* host = PsqTestMemory::Pointer(addr);
+    const auto verify = [&](const char* message) {
+        Require(host[-1] == 0xCDu && host[0] == expect0 && host[1] == expect1 && host[2] == 0xCDu, message);
+        host[-1] = host[0] = host[1] = host[2] = 0xCDu;
+    };
+    host[-1] = host[0] = host[1] = host[2] = 0xCDu;
+    for (const bool direct : {false, true}) {
+        PsqTestMemory::directStack = direct;
+        if constexpr (Scale == 0u) PpcStorePairPsqU8Scale0FastInline(addr, value);
+        else PpcStorePairPsqU8Scale61FastInline(addr, value);
+        verify("fast U8 pair store bytes");
+        PpcStorePairPsqQuantizedStackInline<uint8_t>(addr, value, Scale);
+        verify("stack U8 pair store bytes");
+    }
+    PsqTestMemory::directStack = false;
+    for (uint8_t* resolved : {host - offset, static_cast<uint8_t*>(nullptr)}) {
+        if constexpr (Scale == 0u) PpcStorePairPsqU8Scale0ResolvedInline(resolved, offset, addr, value);
+        else PpcStorePairPsqU8Scale61ResolvedInline(resolved, offset, addr, value);
+        verify("resolved U8 pair store bytes");
+    }
+    const uint16_t packed = Scale == 0u ? PpcQuantizePairPsqU8Scale0PackedInline(value)
+                                        : PpcQuantizePairPsqU8Scale61PackedInline(value);
+    Require(packed == ((uint16_t(expect0) << 8) | expect1), "U8 packed quantizer value");
+}
+
+static void CheckU8PairStores() {
+    static const std::vector<float> inputs = U8StoreInputs();
+    const float others[] = {0.0f, -0.0f, 1.0f, 255.0f, 256.0f, 2040.0f, -1.0f,
+                            PpcBitCastToFloatInline(0x7FC01234u), PpcBitCastToFloatInline(0x7F800001u),
+                            PpcBitCastToFloatInline(0x00000001u), std::numeric_limits<float>::infinity()};
+    for (const float value : inputs) {
+        for (const float other : others) {
+            CheckU8PairStore<0>(value, other);
+            CheckU8PairStore<0>(other, value);
+            CheckU8PairStore<61>(value, other);
+            CheckU8PairStore<61>(other, value);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc > 1) {
@@ -179,6 +300,13 @@ int main(int argc, char** argv) {
             MkwSetHostFpControl((MkwGetHostFpControl() & ~(3u << 13)) | (rounding << 13));
 #endif
             CheckU8Scale0LiteralBytes();
+            CheckU8PairStores();
+            // Exhaustive lanes under both NI modes; the default and round-toward-zero MXCSR are enough to show
+            // the exact conversions do not depend on rounding.
+            if (rounding == 0 || rounding == 3) {
+                CheckIntegerPairLoads<uint8_t>(); CheckIntegerPairLoads<int8_t>();
+                CheckIntegerPairLoads<uint16_t>(); CheckIntegerPairLoads<int16_t>();
+            }
             Check<0, 0>(); Check<1, 0>(); Check<0, 7>(); Check<1, 7>();
         }
         MkwRestoreHostMxcsr(saved);

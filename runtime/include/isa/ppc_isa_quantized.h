@@ -188,6 +188,42 @@ inline float PpcDequantizePsqInline(SignedType value, uint32_t scale)
     return static_cast<float>(value) * factor;
 }
 
+// Packed guest-order integer pair ((ps0 << bits) | ps1, as read from memory) -> packed paired-single double.
+// On x86 the little-endian widening puts ps1 in lane 0 and ps0 in lane 1, the packed-double lane order, so the
+// pair never leaves the vector domain. Bit-exact with PpcDequantizePsqInline per lane: 8/16-bit integers convert
+// to float exactly and the power-of-two factor keeps every product exact and normal, so MXCSR state is irrelevant.
+template <typename ValueType>
+inline double PpcDequantizePairPsqPackedInline(uint32_t packed, uint32_t scale)
+{
+    static_assert(sizeof(ValueType) <= 2, "32-bit PSQ pairs keep the scalar path");
+#if defined(__x86_64__)
+    const __m128i raw = _mm_cvtsi32_si128(static_cast<int>(packed));
+    __m128i lanes;
+    if constexpr (std::is_same_v<ValueType, uint8_t>)
+        lanes = _mm_cvtepu8_epi32(raw);
+    else if constexpr (std::is_same_v<ValueType, int8_t>)
+        lanes = _mm_cvtepi8_epi32(raw);
+    else if constexpr (std::is_same_v<ValueType, uint16_t>)
+        lanes = _mm_cvtepu16_epi32(raw);
+    else
+        lanes = _mm_cvtepi16_epi32(raw);
+    __m128 values = _mm_cvtepi32_ps(lanes);
+    if (scale != 0u)
+    {
+        const float factor = scale < 32u
+            ? std::ldexp(1.0f, -static_cast<int>(scale))
+            : std::ldexp(1.0f, static_cast<int>(64u - scale));
+        values = _mm_mul_ps(values, _mm_set1_ps(factor));
+    }
+    return PpcM128ToPsInline(values);
+#else
+    constexpr uint32_t bits = sizeof(ValueType) * 8u;
+    return PpcMakePairedResultInline(
+        PpcDequantizePsqInline(static_cast<ValueType>(packed >> bits), scale),
+        PpcDequantizePsqInline(static_cast<ValueType>(packed), scale)).d;
+#endif
+}
+
 template <typename T>
 inline T PpcReadUnpairedPsqInline(uint32_t addr)
 {
@@ -314,16 +350,12 @@ inline double PpcLoadPairPsqIntegerFastInline(uint32_t addr, uint32_t scale = 0u
     if constexpr (sizeof(ValueType) == 1)
     {
         const uint16_t packed = Memory::Read16(addr);
-        return PpcMakePairedResultInline(
-            PpcDequantizePsqInline(static_cast<ValueType>(packed >> 8), scale),
-            PpcDequantizePsqInline(static_cast<ValueType>(packed), scale)).d;
+        return PpcDequantizePairPsqPackedInline<ValueType>(packed, scale);
     }
     else if constexpr (sizeof(ValueType) == 2)
     {
         const uint32_t packed = Memory::Read32(addr);
-        return PpcMakePairedResultInline(
-            PpcDequantizePsqInline(static_cast<ValueType>(packed >> 16), scale),
-            PpcDequantizePsqInline(static_cast<ValueType>(packed), scale)).d;
+        return PpcDequantizePairPsqPackedInline<ValueType>(packed, scale);
     }
     else
     {
@@ -374,12 +406,33 @@ inline uint8_t PpcQuantizePsqU8Scale0Inline(float value)
 // Quantize both lanes branchlessly in one vector; MINPS with 255 as the second
 // operand maps NaN lanes to 255 before MAXPS clamps negative values to 0,
 // matching PpcQuantizePsqU8Scale0Inline and IBM Gekko §2.3.4.
+#if defined(__x86_64__)
+// Native lanes 0 (ps1) and 1 (ps0), each already an integer in [0, 255].
+inline __m128i PpcQuantizePairPsqU8Scale0LanesInline(double value)
+{
+    const __m128 capped = _mm_min_ps(PpcPsToM128Inline(value), _mm_set1_ps(255.0f));
+    const __m128 clamped = _mm_max_ps(capped, _mm_setzero_ps());
+    return _mm_cvttps_epi32(clamped);
+}
+
+// Stores U8-quantized lanes in guest order: byte 0 is ps0 (lane 1), byte 1 is ps1 (lane 0). The lanes are already
+// in [0, 255], so taking each low byte equals the saturating packs.
+inline void PpcStorePairPsqU8LanesToHostInline(uint8_t* host, __m128i lanes32)
+{
+    const __m128i order = _mm_setr_epi8(
+        static_cast<char>(4), static_cast<char>(0), static_cast<char>(0x80), static_cast<char>(0x80),
+        static_cast<char>(0x80), static_cast<char>(0x80), static_cast<char>(0x80), static_cast<char>(0x80),
+        static_cast<char>(0x80), static_cast<char>(0x80), static_cast<char>(0x80), static_cast<char>(0x80),
+        static_cast<char>(0x80), static_cast<char>(0x80), static_cast<char>(0x80), static_cast<char>(0x80));
+    const uint16_t bytes = static_cast<uint16_t>(_mm_cvtsi128_si32(_mm_shuffle_epi8(lanes32, order)));
+    std::memcpy(host, &bytes, sizeof(bytes));
+}
+#endif
+
 inline uint16_t PpcQuantizePairPsqU8Scale0PackedInline(double value)
 {
 #if defined(__x86_64__)
-    const __m128 capped = _mm_min_ps(PpcPsToM128Inline(value), _mm_set1_ps(255.0f));
-    const __m128 clamped = _mm_max_ps(capped, _mm_setzero_ps());
-    const __m128i lanes32 = _mm_cvttps_epi32(clamped);
+    const __m128i lanes32 = PpcQuantizePairPsqU8Scale0LanesInline(value);
     const __m128i lanes16 = _mm_packs_epi32(lanes32, lanes32);
     const __m128i lanes8 = _mm_packus_epi16(lanes16, lanes16);
     // Native lane 0 is ps1 and lane 1 is ps0, producing guest-order (ps0 << 8) | ps1.
@@ -414,8 +467,12 @@ MKW_PPC_FORCE_INLINE void PpcStorePairPsqU8Scale0FastInline(
         return;
     }
 
+#if defined(__x86_64__)
+    PpcStorePairPsqU8LanesToHostInline(host, PpcQuantizePairPsqU8Scale0LanesInline(value));
+#else
     const uint16_t packed = PpcQuantizePairPsqU8Scale0PackedInline(value);
     BigEndian::Write16(host, packed);
+#endif
 }
 
 MKW_PPC_FORCE_INLINE void PpcStorePairPsqU8Scale0ResolvedInline(
@@ -427,8 +484,12 @@ MKW_PPC_FORCE_INLINE void PpcStorePairPsqU8Scale0ResolvedInline(
         return;
     }
 
+#if defined(__x86_64__)
+    PpcStorePairPsqU8LanesToHostInline(resolvedHost + offset, PpcQuantizePairPsqU8Scale0LanesInline(value));
+#else
     const uint16_t packed = PpcQuantizePairPsqU8Scale0PackedInline(value);
     BigEndian::Write16(resolvedHost + offset, packed);
+#endif
 }
 
 inline uint8_t PpcQuantizePsqU8Scale61Inline(float value)
@@ -449,13 +510,21 @@ inline uint8_t PpcQuantizePsqU8Scale61Inline(float value)
 // one native vector so the normal finite path does not branch once per lane.
 // MAXPS with zero as the second operand also maps either NaN lane to zero,
 // matching PpcQuantizePsqU8Scale61Inline's !(scaled > 0) rule.
-inline uint16_t PpcQuantizePairPsqU8Scale61PackedInline(double value)
-{
 #if defined(__x86_64__)
+// Native lanes 0 (ps1) and 1 (ps0), each already an integer in [0, 255].
+inline __m128i PpcQuantizePairPsqU8Scale61LanesInline(double value)
+{
     const __m128 scaled = _mm_mul_ps(PpcPsToM128Inline(value), _mm_set1_ps(0.125f));
     const __m128 nonNegative = _mm_max_ps(scaled, _mm_setzero_ps());
     const __m128 clamped = _mm_min_ps(nonNegative, _mm_set1_ps(255.0f));
-    const __m128i lanes32 = _mm_cvttps_epi32(clamped);
+    return _mm_cvttps_epi32(clamped);
+}
+#endif
+
+inline uint16_t PpcQuantizePairPsqU8Scale61PackedInline(double value)
+{
+#if defined(__x86_64__)
+    const __m128i lanes32 = PpcQuantizePairPsqU8Scale61LanesInline(value);
     const __m128i lanes16 = _mm_packs_epi32(lanes32, lanes32);
     const __m128i lanes8 = _mm_packus_epi16(lanes16, lanes16);
     // Native lane 0 is ps1 and lane 1 is ps0. Packing to the low uint16_t
@@ -502,8 +571,12 @@ MKW_PPC_FORCE_INLINE void PpcStorePairPsqU8Scale61FastInline(
         return;
     }
 
+#if defined(__x86_64__)
+    PpcStorePairPsqU8LanesToHostInline(host, PpcQuantizePairPsqU8Scale61LanesInline(value));
+#else
     const uint16_t packed = PpcQuantizePairPsqU8Scale61PackedInline(value);
     BigEndian::Write16(host, packed);
+#endif
 }
 
 MKW_PPC_FORCE_INLINE void PpcStorePairPsqU8Scale61ResolvedInline(
@@ -515,8 +588,12 @@ MKW_PPC_FORCE_INLINE void PpcStorePairPsqU8Scale61ResolvedInline(
         return;
     }
 
+#if defined(__x86_64__)
+    PpcStorePairPsqU8LanesToHostInline(resolvedHost + offset, PpcQuantizePairPsqU8Scale61LanesInline(value));
+#else
     const uint16_t packed = PpcQuantizePairPsqU8Scale61PackedInline(value);
     BigEndian::Write16(resolvedHost + offset, packed);
+#endif
 }
 
 template <typename QuantizedType>
@@ -601,14 +678,10 @@ inline double PpcLoadPairPsqIntegerResolvedInline(uint8_t* resolvedHost, uint32_
 {
     if constexpr (sizeof(ValueType) == 1) {
         const uint16_t packed = MemoryInline::ReadResolved16(resolvedHost, offset, addr);
-        return PpcMakePairedResultInline(
-            PpcDequantizePsqInline(static_cast<ValueType>(packed >> 8), scale),
-            PpcDequantizePsqInline(static_cast<ValueType>(packed), scale)).d;
+        return PpcDequantizePairPsqPackedInline<ValueType>(packed, scale);
     } else if constexpr (sizeof(ValueType) == 2) {
         const uint32_t packed = MemoryInline::ReadResolved32(resolvedHost, offset, addr);
-        return PpcMakePairedResultInline(
-            PpcDequantizePsqInline(static_cast<ValueType>(packed >> 16), scale),
-            PpcDequantizePsqInline(static_cast<ValueType>(packed), scale)).d;
+        return PpcDequantizePairPsqPackedInline<ValueType>(packed, scale);
     } else {
         const uint64_t packed = MemoryInline::ReadResolved64(resolvedHost, offset, addr);
         return PpcMakePairedResultInline(
@@ -765,16 +838,12 @@ inline double PpcLoadPairPsqIntegerStackInline(uint32_t addr, uint32_t scale = 0
     if constexpr (sizeof(ValueType) == 1)
     {
         const uint16_t packed = MemoryInline::ReadStack16(addr);
-        return PpcMakePairedResultInline(
-            PpcDequantizePsqInline(static_cast<ValueType>(packed >> 8), scale),
-            PpcDequantizePsqInline(static_cast<ValueType>(packed), scale)).d;
+        return PpcDequantizePairPsqPackedInline<ValueType>(packed, scale);
     }
     else if constexpr (sizeof(ValueType) == 2)
     {
         const uint32_t packed = MemoryInline::ReadStack32(addr);
-        return PpcMakePairedResultInline(
-            PpcDequantizePsqInline(static_cast<ValueType>(packed >> 16), scale),
-            PpcDequantizePsqInline(static_cast<ValueType>(packed), scale)).d;
+        return PpcDequantizePairPsqPackedInline<ValueType>(packed, scale);
     }
     else
     {

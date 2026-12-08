@@ -477,6 +477,40 @@ bool CheckAgainstReference(const char* reference, bool crtSoftwareReference)
     return ok;
 }
 
+// ps_merge* are pure lane moves: every lane's bits (NaN payloads, signalling NaNs, denormals) must pass through.
+bool CheckPsMerges()
+{
+    constexpr uint32_t lanes[] = {
+        0x7F800001u, 0xFFC00002u, 0x7FA00003u, 0xFF800004u, 0x00000005u, 0x80000006u,
+        0x3F800000u, 0xC2280000u, 0x00000000u, 0x80000000u, 0x7F800000u, 0x007FFFFFu,
+    };
+    bool ok = true;
+    const auto check = [&](double actual, uint32_t ps0, uint32_t ps1, const char* operation) {
+        const double expected = PpcPackPairedBitsInline(ps0, ps1);
+        if (!SameBits(actual, expected)) {
+            std::fprintf(stderr, "%s produced 0x%016llx, expected 0x%016llx\n", operation,
+                         static_cast<unsigned long long>(PpcBitCastToU64Inline(actual)),
+                         static_cast<unsigned long long>(PpcBitCastToU64Inline(expected)));
+            ok = false;
+        }
+    };
+    for (const uint32_t a0 : lanes) for (const uint32_t a1 : lanes) for (const uint32_t b0 : lanes) {
+        const uint32_t b1 = lanes[(a0 ^ a1 ^ b0) % std::size(lanes)];
+        const double a = PpcPackPairedBitsInline(a0, a1);
+        const double b = PpcPackPairedBitsInline(b0, b1);
+        check(PPC_PsMerge00Inline(a, b), a0, b0, "ps_merge00");
+        check(PPC_PsMerge01Inline(a, b), a0, b1, "ps_merge01");
+        check(PPC_PsMerge10Inline(a, b), a1, b0, "ps_merge10");
+        check(PPC_PsMerge11Inline(a, b), a1, b1, "ps_merge11");
+        // frA == frB.
+        check(PPC_PsMerge00Inline(a, a), a0, a0, "ps_merge00 aliased");
+        check(PPC_PsMerge01Inline(a, a), a0, a1, "ps_merge01 aliased");
+        check(PPC_PsMerge10Inline(a, a), a1, a0, "ps_merge10 aliased");
+        check(PPC_PsMerge11Inline(a, a), a1, a1, "ps_merge11 aliased");
+    }
+    return ok;
+}
+
 }  // namespace
 
 // Only a build without __FMA__ calls the CRT's fmaf; a v3 build compiles std::fma to vfmadd.
@@ -489,6 +523,7 @@ extern "C" __declspec(dllimport) int _set_FMA3_enable(int flag);
 int main()
 {
     bool ok = CheckFusedSubtractFollowsNiMode();
+    ok &= CheckPsMerges();
 #if defined(PPC_FMA_TEST_CRT_SOFTWARE_FMAF)
     // Also force the CRT's software fmaf for a second pass when this CPU has FMA3.
     const int initialFma3 = _get_FMA3_enable();
