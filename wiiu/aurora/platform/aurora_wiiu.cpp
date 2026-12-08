@@ -63,13 +63,29 @@ void end_frame() noexcept {
   gfx::finish();
 
   // A display copy (the XFB) is what reaches the screen; post-copy EFB draws must not leak in.
+  // A frame without a display copy shows the last one again, as the VI keeps scanning out the
+  // last XFB; presenting the EFB instead flashed half-drawn or cleared frames in between (a
+  // strong flicker on screens that copy to the XFB only every other frame). The EFB is shown
+  // only until the game makes its first display copy.
+  static bool s_hadDisplayCopy = false;
+  static uint32_t s_frames = 0, s_repeated = 0;
   wgpu::Texture presentSource = webgpu::present_source().texture;
   gfx::TextureHandle displayCopy;
-  if (gx::g_gxState.displayCopyProduced && gx::g_gxState.displayCopyTexture) {
+  if (gx::g_gxState.displayCopyTexture && (gx::g_gxState.displayCopyProduced || s_hadDisplayCopy)) {
     displayCopy = gx::g_gxState.displayCopyTexture;
     presentSource = displayCopy->texture;
+    if (!gx::g_gxState.displayCopyProduced) {
+      ++s_repeated;
+    }
+    s_hadDisplayCopy = true;
   }
   gx::g_gxState.displayCopyProduced = false;
+  if (++s_frames == 600) {
+    if (s_repeated != 0) {
+      Log.info("{} of the last {} frames made no display copy; showed the previous one", s_repeated, s_frames);
+    }
+    s_frames = s_repeated = 0;
+  }
 
   gfx::end_frame([presentSource, displayCopy = std::move(displayCopy)](
                      wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks,
