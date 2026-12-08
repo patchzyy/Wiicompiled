@@ -42,9 +42,27 @@ foreach(_file IN LISTS _mkw_aurora_lib_files)
     set(_src "${MKW_AURORA_DIR}/lib/${_file}")
     set(_dst "${MKW_AURORA_WIIU_LIB}/${_file}")
     list(FIND _mkw_be_files "${_file}" _be_index)
-    if(_file STREQUAL "internal.hpp" OR NOT _be_index EQUAL -1)
+    if(_file STREQUAL "internal.hpp" OR _file STREQUAL "gfx/tex_copy_conv.cpp" OR NOT _be_index EQUAL -1)
         file(READ "${_src}" _content)
-        if(_file STREQUAL "internal.hpp")
+        if(_file STREQUAL "gfx/tex_copy_conv.cpp")
+            # The EFB copy shader returns early from inside a branch on a uniform. Compiled for
+            # Latte, that shader gave the display copy a red channel mixed with blue (Mario's
+            # blue overalls turned purple); the same code without the early return is correct.
+            string(REPLACE "\r\n" "\n" _content "${_content}")
+            set(_copy_old "    if (ubuf.copy_filter.w == 0.0) {\n        return apply_opaque_alpha(current);\n    }\n\n    let pixel_size")
+            set(_copy_ret_old "    return apply_opaque_alpha(vec4f(filtered_rgb / 255.0, current.a));\n}")
+            string(FIND "${_content}" "${_copy_old}" _at)
+            string(FIND "${_content}" "${_copy_ret_old}" _at_ret)
+            if(_at EQUAL -1 OR _at_ret EQUAL -1)
+                message(FATAL_ERROR "aurora_wiiu.cmake: sample_efb in lib/${_file} changed; update the patch")
+            endif()
+            string(REPLACE "${_copy_old}"
+                "    var result = current;\n    if (ubuf.copy_filter.w != 0.0) {\n    let pixel_size"
+                _content "${_content}")
+            string(REPLACE "${_copy_ret_old}"
+                "    result = vec4f(filtered_rgb / 255.0, current.a);\n    }\n    return apply_opaque_alpha(result);\n}"
+                _content "${_content}")
+        elseif(_file STREQUAL "internal.hpp")
             set(_anchor "template <typename T>\n  requires(std::is_trivially_copyable_v<T>)\nALWAYS_INLINE T unaligned_load")
             string(REPLACE "\r\n" "\n" _content "${_content}")
             string(FIND "${_content}" "${_anchor}" _at)
