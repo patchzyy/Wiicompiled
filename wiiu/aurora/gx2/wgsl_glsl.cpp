@@ -1319,7 +1319,34 @@ std::string preamble() {
     s += v + " q_fmod(" + v + " a, " + v + " b) { return a - b * trunc(a / b); }\n";
     s += v + " q_fmod(" + v + " a, float b) { return a - b * trunc(a / b); }\n";
   }
-  s += "uint q_bswap(uint v) { return (v >> 24u) | ((v >> 8u) & 0xff00u) | ((v << 8u) & 0xff0000u) | (v << 24u); }\n";
+  // CafeGLSL compiles a uint '>>' to an arithmetic shift, and drops a mask after a constant
+  // shift as redundant. A signed shift masked by a value it cannot see through stays right.
+  s += "uint q_shr(uint v, uint n) { n &= 31u; return uint(int(v) >> int(n)) & ~((0xffffffffu << (31u - n)) << 1u); }\n";
+  for (int n = 2; n <= 4; ++n) {
+    const std::string u = "uvec" + std::to_string(n);
+    const std::string i = "ivec" + std::to_string(n);
+    s += u + " q_shr(" + u + " v, " + u + " n) { n &= 31u; return " + u + "(" + i + "(v) >> " + i + "(n)) & ~((" + u +
+         "(0xffffffffu) << (31u - n)) << 1u); }\n";
+    s += u + " q_shr(" + u + " v, uint n) { return q_shr(v, " + u + "(n)); }\n";
+  }
+  // uint division through a float estimate and two integer corrections: exact while the
+  // divisor fits in 31 bits. By WGSL, x / 0 is x and x % 0 is 0.
+  s += "uint q_udiv(uint a, uint b) {\n"
+       "  if (b == 0u) { return a; }\n"
+       "  uint q = uint(max(float(a) / float(b), 0.0));\n"
+       "  q = uint(int(q) + int(floor(float(int(a - q * b)) / float(b))));\n"
+       "  uint m = a - q * b;\n"
+       "  if (int(m) < 0) { q -= 1u; } else if (m >= b) { q += 1u; }\n"
+       "  return q;\n"
+       "}\n";
+  s += "uint q_umod(uint a, uint b) { return b == 0u ? 0u : a - q_udiv(a, b) * b; }\n";
+  s += "uint q_ubfe(uint v, uint o, uint c) { return c == 0u ? 0u : q_shr(v, o) & ~((0xffffffffu << (min(c, 32u) - 1u)) << 1u); }\n";
+  for (int n = 2; n <= 4; ++n) {
+    const std::string u = "uvec" + std::to_string(n);
+    s += u + " q_ubfe(" + u + " v, uint o, uint c) { return c == 0u ? " + u + "(0u) : q_shr(v, o) & " + u +
+         "(~((0xffffffffu << (min(c, 32u) - 1u)) << 1u)); }\n";
+  }
+  s += "uint q_bswap(uint v) { return q_shr(v, 24u) | (q_shr(v, 8u) & 0xff00u) | ((v << 8u) & 0xff0000u) | (v << 24u); }\n";
   return s;
 }
 
@@ -2043,6 +2070,20 @@ private:
     m_refl->uniforms.push_back(u);
   }
 
+  // The value of an integer literal, if the expression is one.
+  static std::optional<uint32_t> literal_u32(const Expr& e) {
+    if (e.k != Expr::Lit || e.text.empty() || e.text.find_first_of(".eEpP") != std::string::npos ||
+        (e.text.find_first_of("xX") == std::string::npos && e.text.find_first_of("fh") != std::string::npos)) {
+      return std::nullopt;
+    }
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(e.text.c_str(), &end, 0);
+    if (end == e.text.c_str() || (*end != '\0' && std::string(end) != "u" && std::string(end) != "i")) {
+      return std::nullopt;
+    }
+    return static_cast<uint32_t>(v);
+  }
+
   std::string gen_binary(const Expr& e, Scalar want) {
     const TypeP l = type_of(*e.args[0]);
     const TypeP r = type_of(*e.args[1]);
@@ -2076,6 +2117,22 @@ private:
       const std::string bv = r->kind == Kind::Vector ? b : vs + "(" + b + ")";
       return fns.at(op) + "(" + av + ", " + bv + ")";
     }
+    if ((op == "/" || op == "%") && l->kind == Kind::Scalar && r->kind == Kind::Scalar &&
+        (is_abstract(s) ? concrete(s) : s) == Scalar::U32) {
+      // CafeGLSL's uint division makes Latte code Cemu refuses (PV/PS read before written);
+      // a division by a power of two is a shift, which also needs q_shr.
+      if (const std::optional<uint32_t> n = literal_u32(*e.args[1]); n && *n != 0 && (*n & (*n - 1)) == 0) {
+        if (op == "%") {
+          return "(" + a + " & " + std::to_string(*n - 1) + "u)";
+        }
+        uint32_t k = 0;
+        while ((1u << k) != *n) {
+          ++k;
+        }
+        return k == 0 ? a : "q_shr(" + a + ", " + std::to_string(k) + "u)";
+      }
+      return std::string(op == "/" ? "q_udiv(" : "q_umod(") + a + ", " + b + ")";
+    }
     if (op == "%" && is_float(unify(l->scalar, r->scalar))) {
       return "q_fmod(" + a + ", " + b + ")";
     }
@@ -2085,6 +2142,9 @@ private:
       }
       const std::string lop = op == "&" ? "&&" : op == "|" ? "||" : "^^";
       return "(" + a + " " + lop + " " + b + ")";
+    }
+    if (op == ">>" && (is_abstract(l->scalar) ? s : l->scalar) == Scalar::U32) {
+      return "q_shr(" + a + ", " + b + ")";
     }
     // GLSL has no implicit scalar/vector conversion between int and uint in arithmetic:
     // WGSL forbids those too, so operands already agree.
@@ -2109,8 +2169,48 @@ private:
       const std::string load = sb + "_ld(uint(" + idx + "))";
       return direct ? "q_bswap(" + load + ")" : load;
     }
+    const TypeP baseType = type_of(base);
+    if (baseType->kind == Kind::Array && e.args[1]->k != Expr::Lit && !in_uniform_block(base)) {
+      // Mesa's r600 backend (CafeGLSL 0.3.0) crashes on a variable index into a local or
+      // private array, such as the fullscreen-triangle positions Aurora indexes by
+      // vertex_index. Read through a helper that only uses constant indices instead.
+      return array_read_helper(baseType) + "(" + gen(base) + ", int(" + gen(*e.args[1], Scalar::I32) + "))";
+    }
     return gen(base) + "[" + gen(*e.args[1], Scalar::I32) + "]";
   }
+
+  // Whether an access path starts at a uniform buffer or an immediate, which live in
+  // uniform blocks that the GPU indexes directly.
+  bool in_uniform_block(const Expr& e) const {
+    const Expr* root = &e;
+    while (root->k == Expr::Member || root->k == Expr::Index || root->k == Expr::Deref || root->k == Expr::AddrOf) {
+      root = root->args[0].get();
+    }
+    if (root->k != Expr::Ident || find_local(root->text) != nullptr) {
+      return false;
+    }
+    const auto it = m_mod.globals.find(root->text);
+    return it != m_mod.globals.end() && (it->second.space == "uniform" || it->second.space == "immediate");
+  }
+
+  std::string array_read_helper(const TypeP& arrayType) {
+    const std::string key = glsl_type(arrayType);
+    if (const auto it = m_arrayHelpers.find(key); it != m_arrayHelpers.end()) {
+      return it->second.first;
+    }
+    const std::string name = "q_aget" + std::to_string(m_arrayHelpers.size());
+    const std::string elem = glsl_type(arrayType->elem);
+    std::string def = elem + " " + name + "(" + glsl_decl(arrayType, "a") + ", int i) {\n";
+    for (int i = arrayType->count - 1; i > 0; --i) {
+      def += "  if (i == " + std::to_string(i) + ") return a[" + std::to_string(i) + "];\n";
+    }
+    def += "  return a[0];\n}\n";
+    m_arrayHelpers[key] = {name, def};
+    return name;
+  }
+
+  // GLSL array type -> helper name and definition.
+  std::map<std::string, std::pair<std::string, std::string>> m_arrayHelpers;
 
   std::string sampler_for(const Expr& texArg, const Expr* sampArg) {
     if (texArg.k != Expr::Ident || (sampArg && sampArg->k != Expr::Ident)) {
@@ -2303,6 +2403,11 @@ private:
       return "q_sel(" + gen(*e.args[0], s) + ", " + gen(*e.args[1], s) + ", " + gen(*e.args[2]) + ")";
     }
     if (n == "extractBits") {
+      const Scalar es = type_of(*e.args[0])->scalar;
+      if ((is_abstract(es) ? s : es) == Scalar::U32) {
+        return "q_ubfe(" + gen(*e.args[0], s) + ", " + gen(*e.args[1], Scalar::U32) + ", " +
+               gen(*e.args[2], Scalar::U32) + ")";
+      }
       return "bitfieldExtract(" + gen(*e.args[0], s) + ", int(" + gen(*e.args[1], Scalar::U32) + "), int(" +
              gen(*e.args[2], Scalar::U32) + "))";
     }
@@ -2491,6 +2596,14 @@ private:
         return l + " = q_fmod(" + l + ", " + gen(*s.rhs, Scalar::F32) + ")";
       }
       const bool shift = s.name == "<<=" || s.name == ">>=";
+      if ((s.name == "/=" || s.name == "%=") && ls == Scalar::U32 && lt->kind == Kind::Scalar) {
+        const std::string l = gen(*s.lhs);
+        return l + " = " + (s.name == "/=" ? "q_udiv(" : "q_umod(") + l + ", " + gen(*s.rhs, Scalar::U32) + ")";
+      }
+      if (s.name == ">>=" && ls == Scalar::U32) {
+        const std::string l = gen(*s.lhs);
+        return l + " = q_shr(" + l + ", " + gen(*s.rhs, Scalar::U32) + ")";
+      }
       return gen(*s.lhs) + " " + s.name + " " + gen(*s.rhs, shift ? Scalar::U32 : ls);
     }
     case Stmt::Incr:
@@ -2709,6 +2822,10 @@ private:
           return "uint(gl_InstanceID)";
         }
         if (a.builtin == "position") {
+          // WebGPU's fragment position has its origin at the top left, like Latte's.
+          if (declaredInputs.insert(UINT32_MAX).second) {
+            decls += "layout(origin_upper_left) in vec4 gl_FragCoord;\n";
+          }
           return "gl_FragCoord";
         }
         if (a.builtin == "front_facing") {
@@ -2758,6 +2875,8 @@ private:
       if (!a.builtin.empty()) {
         if (a.builtin == "position") {
           m_entryOutputs.push_back("gl_Position = " + value + ";");
+          // WebGPU clips z to [0, w]; GX2 clips to [-w, w] like OpenGL.
+          m_entryOutputs.push_back("gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;");
           return;
         }
         if (a.builtin == "frag_depth") {
@@ -2922,6 +3041,10 @@ private:
     out += ioDecls;
     out += preamble();
     out += globals;
+    for (const auto& [key, helper] : m_arrayHelpers) {
+      out += helper.second;
+    }
+    m_arrayHelpers.clear();
     out += prototypes;
     out += functions;
     out += mainFn;
