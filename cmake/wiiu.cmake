@@ -92,7 +92,10 @@ set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 # --- Flags ------------------------------------------------------------------
 # Espresso: three PPC750CL cores with paired singles.
 set(MKW_WIIU_ARCH_FLAGS "-mcpu=750 -meabi -mhard-float")
-set(MKW_WIIU_COMMON_FLAGS "${MKW_WIIU_ARCH_FLAGS} -ffunction-sections -fdata-sections -DESPRESSO -D__WIIU__ -D__WUT__")
+# No if-conversion: GCC otherwise turns "if (x) __builtin_trap();" (libstdc++ shared_ptr
+# overflow checks, among others) into conditional trap instructions (tweq and friends).
+# Cemu 2.6 stops the thread at any tw, taken or not; the hardware does not care.
+set(MKW_WIIU_COMMON_FLAGS "${MKW_WIIU_ARCH_FLAGS} -ffunction-sections -fdata-sections -fno-if-conversion -fno-if-conversion2 -DESPRESSO -D__WIIU__ -D__WUT__")
 
 set(CMAKE_C_FLAGS_INIT   "${MKW_WIIU_COMMON_FLAGS}")
 set(CMAKE_CXX_FLAGS_INIT "${MKW_WIIU_COMMON_FLAGS}")
