@@ -395,6 +395,17 @@ public sealed class CallSiteSpillElisionCodeGenTests
     }
 
     [Fact]
+    public void StackPointerWriteBackStaysAtAnImplicitExit()
+    {
+        // Decoding stopped after the frame push, so the block has no return and no successor. The
+        // emitter still flushes and returns there, with r1 below its entry value.
+        var function = Function("implicit_exit_frame", AdjustStack(-32));
+
+        Assert.Contains("ctx->gpr[1] = r1;", Emit(function, new Dictionary<uint, GuestAbiContract>()),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void StackPointerWriteBackStaysWhenACallSyncedItInBetween()
     {
         // The call flushes the lowered r1, so CpuContext no longer holds the entry value at the exit.
