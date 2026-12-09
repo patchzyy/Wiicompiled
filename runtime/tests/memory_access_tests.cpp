@@ -437,6 +437,8 @@ bool OldSpanNeedsPolicy(uint32_t address, uint32_t length) {
 
 uint8_t* OldResolveRangeHost(uint32_t start, uint32_t length, bool needsWrite) {
     if (length == 0 || length > MemoryInline::kPageSize || start > UINT32_MAX - (length - 1)) return nullptr;
+    // Hosts with pages larger than 4 KiB keep every resolved access on the checked path.
+    if (GuestFlat::RequiresCheckedAccess()) return nullptr;
     if (needsWrite && (MemoryInline::FlatWriteNeedsPolicy(start) ||
                        MemoryInline::FlatWriteNeedsPolicy(start + (length - 1))))
         return nullptr;
