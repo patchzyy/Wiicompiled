@@ -1329,6 +1329,22 @@ std::string preamble() {
          "(0xffffffffu) << (31u - n)) << 1u); }\n";
     s += u + " q_shr(" + u + " v, uint n) { return q_shr(v, " + u + "(n)); }\n";
   }
+  // Signed shift right on top of q_shr, so it does not rest on CafeGLSL either: the vertex
+  // fetch sign-extends s8 and s16 attributes as (x << 16) >> 16, and negative values came
+  // out wrong (spiky Mii faces, Mario's eye mesh gone).
+  s += "int q_asr(int v, uint n) { n &= 31u; uint r = q_shr(uint(v), n); "
+       "return int(v < 0 ? (r | ~q_shr(0xffffffffu, n)) : r); }\n";
+  for (int n = 2; n <= 4; ++n) {
+    static const char* const comps[] = {"x", "y", "z", "w"};
+    const std::string u = "uvec" + std::to_string(n);
+    const std::string i = "ivec" + std::to_string(n);
+    s += i + " q_asr(" + i + " v, " + u + " n) { return " + i + "(";
+    for (int c = 0; c < n; ++c) {
+      s += std::string(c != 0 ? ", " : "") + "q_asr(v." + comps[c] + ", n." + comps[c] + ")";
+    }
+    s += "); }\n";
+    s += i + " q_asr(" + i + " v, uint n) { return q_asr(v, " + u + "(n)); }\n";
+  }
   // uint division through a float estimate and two integer corrections: exact while the
   // divisor fits in 31 bits (so m and b compare as ints; see gen_binary). By WGSL, x / 0 is x
   // and x % 0 is 0.
@@ -2206,6 +2222,10 @@ private:
     }
     if (op == ">>" && (is_abstract(l->scalar) ? s : l->scalar) == Scalar::U32) {
       return "q_shr(" + a + ", " + b + ")";
+    }
+    if (op == ">>" && (is_abstract(l->scalar) ? s : l->scalar) == Scalar::I32) {
+      const std::string amount = r->kind == Kind::Vector ? "uvec" + std::to_string(r->n) : "uint";
+      return "q_asr(" + a + ", " + amount + "(" + b + "))";
     }
     // GLSL has no implicit scalar/vector conversion between int and uint in arithmetic:
     // WGSL forbids those too, so operands already agree.
