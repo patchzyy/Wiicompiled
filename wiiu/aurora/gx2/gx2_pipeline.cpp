@@ -744,6 +744,12 @@ bool build_fetch_shader(WGPURenderPipelineImpl& pipeline, const wgpu::VertexStat
   if (pipeline.fetchProgram == nullptr) {
     return false;
   }
+  // GX2InitFetchShaderEx leaves the padding after its instructions as it was. Without
+  // attributes the program is a lone RETURN in 16 bytes, and Cemu, not recognising that as
+  // a CF program, scans every word of it for vertex fetches: whatever an earlier allocation
+  // left in the padding became attributes of format 0, and Cemu crashed building the
+  // pipeline. Zeroed padding holds no instruction.
+  std::memset(pipeline.fetchProgram, 0, size);
   GX2InitFetchShaderEx(&pipeline.fetchShader, static_cast<uint8_t*>(pipeline.fetchProgram), count, streams.data(),
                        GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
   GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, pipeline.fetchProgram, size);
