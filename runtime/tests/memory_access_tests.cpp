@@ -7,10 +7,12 @@
 #include "system_bridge.h"
 
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -535,8 +537,10 @@ void CompareWrite(uint32_t address, NewWrite newWrite, OldWrite oldWrite, const 
     const WriteOutcome expected = RunWrite(address, oldWrite);
     const WriteOutcome actual = RunWrite(address, newWrite);
     if (!(actual == expected)) {
-        std::cerr << what << " differs at 0x" << std::hex << address << std::dec << '\n';
-        throw std::runtime_error("split store differs from the original tiers");
+        // std::cerr may be silenced here, so the case travels in the exception.
+        char where[16];
+        std::snprintf(where, sizeof(where), "0x%08X", address);
+        throw std::runtime_error(std::string(what) + " split store differs from the original tiers at " + where);
     }
 }
 
