@@ -213,6 +213,7 @@ void ApplyScript(SDL_Gamepad& pad) {
   if (script.empty()) {
     return;
   }
+  pad.connected = true;
   static const OSTime start = OSGetSystemTime();
   const float now = static_cast<float>(OSTicksToMilliseconds(OSGetSystemTime() - start)) / 1000.f;
   for (const auto& press : script) {
@@ -234,10 +235,15 @@ void PollLocked() {
     pad.accelEnabled = accelEnabled;
   }
 
-  VPADStatus vpad{};
-  VPADReadError vpadError = VPAD_READ_NO_SAMPLES;
-  if (VPADRead(VPAD_CHAN_0, &vpad, 1, &vpadError) > 0 && vpadError == VPAD_READ_SUCCESS) {
-    MergeVpad(g_pads[0], vpad);
+  // A scripted run (autoinput.txt, a development aid) plays the GamePad from the script alone.
+  // Cemu's VPADRead can use a host controller that SDL just disconnected and crash, which
+  // made unattended test runs fail at random.
+  if (Script().empty()) {
+    VPADStatus vpad{};
+    VPADReadError vpadError = VPAD_READ_NO_SAMPLES;
+    if (VPADRead(VPAD_CHAN_0, &vpad, 1, &vpadError) > 0 && vpadError == VPAD_READ_SUCCESS) {
+      MergeVpad(g_pads[0], vpad);
+    }
   }
   ApplyScript(g_pads[0]);
   for (u32 chan = 0; chan < PAD_CHANMAX; ++chan) {
