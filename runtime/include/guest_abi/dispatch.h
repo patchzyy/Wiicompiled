@@ -388,6 +388,52 @@ MKW_PPC_FORCE_INLINE uint32_t RawDispatchHashIndex(const RawDispatchHashTable& t
     return ((address >> 2) * 2654435761u) >> table.shift;
 }
 
+// The translated function an unguarded raw record runs, called the way InvokeRawDispatchRecord
+// calls it: the body where the generated table knows it, else the entry, which is the body when the
+// two are the same symbol. nullptr for a record without a body behind a distinct Win64 entry; those
+// keep the record path, which calls the entry.
+MKW_PPC_FORCE_INLINE MkwTranslatedBodyEntry DirectIndirectDispatchEntryOf(const RawDispatchRecord& record) noexcept {
+#if MKW_TRANSLATED_BODY_IS_DISTINCT
+    return record.body;
+#else
+    return record.entry;
+#endif
+}
+
+// A record the indirect fast path may call without any guard or context switch.
+MKW_PPC_FORCE_INLINE bool IsUnguardedRawDispatchRecord(const RawDispatchRecord& record) noexcept {
+    return record.entry != nullptr && !record.preserveNonvolatileGprs && record.nonvolatileFprWriteMask == 0;
+}
+
+// Direct-mapped front of the raw dispatch hash, built by Finalize from the hash's winners. Slot i
+// covers the guest address base + 4 * i and holds the offset from anchor of that record's
+// DirectIndirectDispatchEntryOf, or 0 when the address has no unguarded record with such an
+// entry. Rotating (address - base) right by 2 puts an unaligned address's low bits on top, so it
+// lands past span and misses like any address outside [base, base + 4 * span).
+MKW_PPC_FORCE_INLINE uint32_t LookupDirectIndirectDispatchOffset(
+    uint32_t address, uint32_t base, uint32_t span, const uint32_t* slots) noexcept {
+    const uint32_t delta = address - base;
+    const uint32_t index = (delta >> 2) | (delta << 30);
+    return index < span ? slots[index] : 0u;
+}
+
+MKW_PPC_FORCE_INLINE MkwTranslatedBodyEntry DirectIndirectDispatchEntryAt(uintptr_t anchor, uint32_t offset) noexcept {
+    return reinterpret_cast<MkwTranslatedBodyEntry>(anchor + offset);
+}
+
+struct DirectIndirectDispatchTable {
+    uint32_t base = 0;
+    uint32_t span = 0; // 0 = empty, every lookup misses
+    const uint32_t* slots = nullptr;
+    uintptr_t anchor = 0;
+};
+
+inline MkwTranslatedBodyEntry FindDirectIndirectDispatchEntry(const DirectIndirectDispatchTable& table,
+                                                              uint32_t address) noexcept {
+    const uint32_t offset = LookupDirectIndirectDispatchOffset(address, table.base, table.span, table.slots);
+    return offset != 0 ? DirectIndirectDispatchEntryAt(table.anchor, offset) : nullptr;
+}
+
 class TranslatedFunctionRegistry {
 public:
     static void Register(TranslatedFunctionInfo info);
@@ -425,6 +471,23 @@ public:
         }
     }
 
+    // The slot of address in the direct table: the offset of the entry the indirect fast path
+    // calls, or 0 for every address whose FindRawByAddressPtr record is missing, guarded, or not
+    // representable in the table. Always 0 before Finalize.
+    static MKW_PPC_FORCE_INLINE uint32_t FindDirectIndirectOffset(uint32_t address) noexcept {
+        // span is published last with release, so acquiring it makes base and slots visible.
+        const uint32_t span = directSpan_.load(std::memory_order_acquire);
+        return LookupDirectIndirectDispatchOffset(address,
+                                                  directBase_.load(std::memory_order_relaxed),
+                                                  span,
+                                                  directSlots_.load(std::memory_order_relaxed));
+    }
+
+    // The entry behind a non-zero FindDirectIndirectOffset result.
+    static MKW_PPC_FORCE_INLINE MkwTranslatedBodyEntry DirectIndirectEntryAt(uint32_t offset) noexcept {
+        return DirectIndirectDispatchEntryAt(directAnchor_.load(std::memory_order_relaxed), offset);
+    }
+
 private:
     static const TranslatedFunctionInfo* FindByAddressPtrSlow(uint32_t address);
     static void BuildRawDispatchTableLocked();
@@ -434,6 +497,12 @@ private:
     // release publication, so a pre-finalization miss can never poison them.
     inline static std::atomic_bool lookupPublished_{false};
     inline static std::atomic<const RawDispatchHashTable*> rawDispatchTable_{nullptr};
+    // The published DirectIndirectDispatchTable, as separate words so a lookup needs no pointer
+    // chase. Written once by Finalize; directSpan_ stays 0 until the rest is in place.
+    inline static std::atomic<uint32_t> directSpan_{0};
+    inline static std::atomic<uint32_t> directBase_{0};
+    inline static std::atomic<const uint32_t*> directSlots_{nullptr};
+    inline static std::atomic<uintptr_t> directAnchor_{0};
 };
 
 // Cold, profile-owned registration data is emitted in compact table shards.
@@ -639,12 +708,33 @@ inline void InvokeDirectCpu(CpuContext* ctx) {
 // Cold tail of InvokeIndirectJump: a bctr target that is not a registered function.
 [[noreturn]] MKW_PPC_NO_INLINE MKW_PPC_COLD void ReportMissingIndirectJumpTarget(uint32_t target, CpuContext* cpu);
 
-// The common indirect case: an unguarded record called from its own CpuContext, so the full
-// TryDispatchRawCpuTarget would only set the execution address and call.
-MKW_PPC_FORCE_INLINE bool TryDispatchUnguardedRawCpuTarget(uint32_t target, CpuContext* cpu) {
+#if defined(MKW_INDIRECT_DISPATCH_CROSSCHECK)
+// Debug-only: build with -DMKW_INDIRECT_DISPATCH_CROSSCHECK to check every indirect lookup against
+// the record lookup it replaces. A mismatch traps.
+[[noreturn]] MKW_PPC_NO_INLINE MKW_PPC_COLD void ReportDirectIndirectDispatchMismatch(
+    uint32_t target, const void* direct, const void* expected);
+
+MKW_PPC_NO_INLINE inline void CrossCheckDirectIndirectEntry(uint32_t target, MkwTranslatedBodyEntry direct) {
     const RawDispatchRecord* record = TranslatedFunctionRegistry::FindRawByAddressPtr(target);
-    if (record == nullptr || record->entry == nullptr || record->preserveNonvolatileGprs ||
-        record->nonvolatileFprWriteMask != 0) {
+    const MkwTranslatedBodyEntry expected =
+        record != nullptr && IsUnguardedRawDispatchRecord(*record) ? DirectIndirectDispatchEntryOf(*record) : nullptr;
+    if (direct != expected) {
+        ReportDirectIndirectDispatchMismatch(target, reinterpret_cast<const void*>(direct),
+                                             reinterpret_cast<const void*>(expected));
+    }
+}
+#endif
+
+// The common indirect case: an unguarded record called from its own CpuContext, so the full
+// TryDispatchRawCpuTarget would only set the execution address and call. The direct table holds
+// exactly those records' entries, and a hit means target is the record's address.
+MKW_PPC_FORCE_INLINE bool TryDispatchUnguardedRawCpuTarget(uint32_t target, CpuContext* cpu) {
+    const uint32_t offset = TranslatedFunctionRegistry::FindDirectIndirectOffset(target);
+#if defined(MKW_INDIRECT_DISPATCH_CROSSCHECK)
+    CrossCheckDirectIndirectEntry(
+        target, offset != 0 ? TranslatedFunctionRegistry::DirectIndirectEntryAt(offset) : nullptr);
+#endif
+    if (offset == 0) {
         return false;
     }
     // Both thread-locals are read before branching on either: Windows TLS lowering recomputes
@@ -653,8 +743,8 @@ MKW_PPC_FORCE_INLINE bool TryDispatchUnguardedRawCpuTarget(uint32_t target, CpuC
     if (TryGetCpuContext() != cpu) {
         return false;
     }
-    RecompMod::ScopedTranslatedExecutionAddress translatedExecution(record->address, currentExecution);
-    InvokeRawDispatchRecord(record, cpu);
+    RecompMod::ScopedTranslatedExecutionAddress translatedExecution(target, currentExecution);
+    TranslatedFunctionRegistry::DirectIndirectEntryAt(offset)(cpu);
     return true;
 }
 
