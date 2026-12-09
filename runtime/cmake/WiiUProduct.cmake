@@ -105,7 +105,8 @@ target_compile_options(WiiCompiled PRIVATE -O2)
 target_link_libraries(WiiCompiled PRIVATE
     mkw_wiiu_translated mkw_platform mkw::pugixml mkw::toml11 mkw::cryptopp mkw::libco
     ${MKW_AURORA_WIIU_LIBRARIES})
-# Condition variable waits; see src/platform/wiiu/cond_wait_wiiu.cpp.
+# Condition variables; see src/platform/wiiu/cond_wait_wiiu.cpp.
 target_link_options(WiiCompiled PRIVATE
-    -Wl,--wrap=__syscall_cond_wait -Wl,--wrap=__syscall_cond_wait_recursive)
+    -Wl,--wrap=__syscall_cond_wait -Wl,--wrap=__syscall_cond_wait_recursive
+    -Wl,--wrap=__syscall_cond_signal -Wl,--wrap=__syscall_cond_broadcast -Wl,--wrap=__syscall_cond_close)
 mkw_wiiu_create_rpx(WiiCompiled)
