@@ -61,7 +61,7 @@ namespace detail {
 // object with external linkage because the optimizer splits internal-linkage aggregates into
 // their used fields, which keeps the alignment but lets other globals fill the padding.
 struct RingState {
-    // Producer only.
+    // Producer only; the worker reads ring once when it starts.
     alignas(64) uint8_t* ring = nullptr;
     uint64_t write = 0;
     // The last write position handed to the worker. Publishing every record kept the head line
@@ -256,6 +256,9 @@ void WorkerMain() {
 #if defined(_WIN32)
     SetThreadDescription(GetCurrentThread(), L"GX worker");
 #endif
+    // Start() allocates the ring before creating this thread and never replaces it. Reading it once
+    // keeps the worker off the producer's line, which the game thread writes on every FIFO write.
+    uint8_t* const ring = g_ring;
     uint64_t tail = g_tail.load(std::memory_order_relaxed);
     for (;;) {
         uint64_t head = g_head.load(std::memory_order_acquire);
@@ -289,7 +292,7 @@ void WorkerMain() {
             if (g_abandon.load(std::memory_order_acquire)) {
                 return;
             }
-            uint8_t* record = g_ring + tail % kCapacity;
+            uint8_t* record = ring + tail % kCapacity;
             const Header* header = reinterpret_cast<const Header*>(record);
             if (header->run != nullptr) {
                 try {
