@@ -1347,14 +1347,16 @@ std::string preamble() {
   }
   // uint division through a float estimate and two integer corrections: exact while the
   // divisor fits in 31 bits (so m and b compare as ints; see gen_binary). By WGSL, x / 0 is x
-  // and x % 0 is 0.
+  // and x % 0 is 0. Without branches: with the early return for b == 0 and the if/else
+  // correction, Latte got some quotients wrong (vertex matrix indices / 3 picked the wrong
+  // matrix, stretching skinned models into spikes).
   s += "uint q_udiv(uint a, uint b) {\n"
-       "  if (b == 0u) { return a; }\n"
-       "  uint q = uint(max(float(a) / float(b), 0.0));\n"
-       "  q = uint(int(q) + int(floor(float(int(a - q * b)) / float(b))));\n"
+       "  float fb = float(max(b, 1u));\n"
+       "  uint q = uint(max(float(a) / fb, 0.0));\n"
+       "  q = uint(int(q) + int(floor(float(int(a - q * b)) / fb)));\n"
        "  uint m = a - q * b;\n"
-       "  if (int(m) < 0) { q -= 1u; } else if (int(m) >= int(b)) { q += 1u; }\n"
-       "  return q;\n"
+       "  q = q + q_sel(0u, 1u, int(m) >= int(b)) - q_sel(0u, 1u, int(m) < 0);\n"
+       "  return q_sel(q, a, b == 0u);\n"
        "}\n";
   s += "uint q_umod(uint a, uint b) { return b == 0u ? 0u : a - q_udiv(a, b) * b; }\n";
   s += "uint q_ubfe(uint v, uint o, uint c) { return c == 0u ? 0u : q_shr(v, o) & ~((0xffffffffu << (min(c, 32u) - 1u)) << 1u); }\n";
