@@ -47,7 +47,6 @@
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <proc_ui/procui.h>
-#include <sysapp/launch.h>
 #include <csignal>
 #include <unistd.h>
 // Defined in platform/wiiu/stdio_wiiu.cpp.
@@ -71,24 +70,50 @@ void EnableUdpConsoleMirror();
 
 #if defined(__WIIU__)
 namespace {
-// Leaves for the Wii U Menu instead of stopping in place: a stopped application keeps the
-// console in the foreground with nothing on screen, and only a power cycle got out of it.
-// ProcUI has to see the exit through on the main thread; a crash on another thread leaves
-// that to the main loop, which sees WHBProcIsRunning() turn false and exits normally.
-[[noreturn]] void ExitToMenuAfterCrash() {
-    SYSLaunchMenu();
-    if (OSGetCurrentThread() == OSGetDefaultThread(1)) {
-        for (;;) {
-            const ProcUIStatus status = ProcUIProcessMessages(TRUE);
-            if (status == PROCUI_STATUS_EXITING) {
-                break;
-            }
-            if (status == PROCUI_STATUS_RELEASE_FOREGROUND) {
-                ProcUIDrawDoneRelease();
-            }
+// After a crash the application stays in the foreground and keeps answering ProcUI, so the
+// HOME Menu's "close software" can end it; a stopped application left the console needing a
+// power cycle. (A wiiload upload stalls while the crashed application runs, so a new build
+// can't take its place yet.) It does not leave for the Wii U Menu itself: returning to the
+// menu that way hung on the test console. ProcUI needs the main core: a crash on the main thread answers it
+// itself, a crash elsewhere can't count on the main thread (it may be waiting on the
+// thread that crashed), so the main thread is suspended and a fresh thread on the main
+// core takes over.
+[[noreturn]] void RunProcUiExit() {
+    // The GX2 release callback parks the render thread first, which may be waiting on the
+    // thread that crashed; the process is going away, so skip it.
+    ProcUIClearCallbacks();
+    for (;;) {
+        const ProcUIStatus status = ProcUIProcessMessages(TRUE);
+        if (status == PROCUI_STATUS_EXITING) {
+            break;
         }
-        ProcUIShutdown();
-        std::_Exit(EXIT_FAILURE);
+        if (status == PROCUI_STATUS_RELEASE_FOREGROUND) {
+            ProcUIDrawDoneRelease();
+        }
+    }
+    ProcUIShutdown();
+    std::_Exit(EXIT_FAILURE);
+}
+
+int ProcUiExitThread(int, void*) {
+    RunProcUiExit();
+    return 0;
+}
+
+[[noreturn]] void WaitForNextLaunchAfterCrash() {
+    OSThread* mainThread = OSGetDefaultThread(1);
+    if (OSGetCurrentThread() == mainThread) {
+        RunProcUiExit();
+    }
+    alignas(16) static uint8_t s_stack[64 * 1024];
+    static OSThread s_thread;
+    if (mainThread != nullptr) {
+        OSSuspendThread(mainThread);
+    }
+    if (OSCreateThread(&s_thread, ProcUiExitThread, 0, nullptr, s_stack + sizeof(s_stack),
+                       sizeof(s_stack), 1, OS_THREAD_ATTRIB_AFFINITY_CPU1)) {
+        OSSetThreadName(&s_thread, "Crash: wait for next launch");
+        OSResumeThread(&s_thread);
     }
     for (;;) {
         OSSleepTicks(OSSecondsToTicks(1));
@@ -798,8 +823,17 @@ void WriteFatalLogImpl(std::string_view reason, std::string_view extraDetails = 
     // Written once per process: several fatal paths can fire in sequence
     // (e.g. an exception followed by the exit-code report) and the snapshots
     // are large.
+    // On the Wii U the 120 MiB takes seconds to write to the SD card and is rarely needed:
+    // there it is written only when sd:/wiiu/apps/Wiicompiled/crash_memory exists.
     static std::atomic_bool s_memorySnapshotWritten{false};
-    if (!s_memorySnapshotWritten.exchange(true, std::memory_order_acq_rel)) {
+#if defined(__WIIU__)
+    std::error_code snapshotEc;
+    const bool wantSnapshot =
+        std::filesystem::exists("/vol/external01/wiiu/apps/Wiicompiled/crash_memory", snapshotEc);
+#else
+    constexpr bool wantSnapshot = true;
+#endif
+    if (wantSnapshot && !s_memorySnapshotWritten.exchange(true, std::memory_order_acq_rel)) {
         SystemBridge::WriteGuestMemorySnapshot(out, runDirectory / "mem1.bin");
     }
 
@@ -915,7 +949,7 @@ void WriteCrashArtifacts(std::string_view reason, std::string_view extraDetails,
     ShowRuntimeFatalPopup("Missing translated function", message.str());
     MarkFatalErrorReported();
 #if defined(__WIIU__)
-    ExitToMenuAfterCrash();
+    WaitForNextLaunchAfterCrash();
 #else
     std::exit(EXIT_FAILURE);
 #endif
@@ -1271,7 +1305,7 @@ struct CafeFaultRecord {
     std::cout.flush();
     std::fflush(stdout);
     std::fflush(stderr);
-    ExitToMenuAfterCrash();
+    WaitForNextLaunchAfterCrash();
 }
 
 template <OSExceptionType Type>
@@ -1520,6 +1554,18 @@ int RuntimeMain(int argc, char** argv) {
     ::EnableUdpConsoleMirror();
     RT_LOGF(RT_TAG_RUNTIME, "InstallCafeExceptionHandlers loaded at %p\n",
             reinterpret_cast<void*>(&InstallCafeExceptionHandlers));
+    {
+        // Debugging aid: with sd:/wiiu/apps/Wiicompiled/crash_test present, a worker thread
+        // faults after 30 seconds, to check how a crash off the main thread leaves the console.
+        std::error_code ec;
+        if (std::filesystem::exists("/vol/external01/wiiu/apps/Wiicompiled/crash_test", ec)) {
+            std::thread([] {
+                std::this_thread::sleep_for(std::chrono::seconds(30));
+                RT_LOG(RT_TAG_RUNTIME) << "crash_test: faulting a worker thread now" << std::endl;
+                *reinterpret_cast<volatile uint32_t*>(uintptr_t{4}) = 1;
+            }).detach();
+        }
+    }
 #else
     InstallPosixMemoryFaultHandler();
 #endif
