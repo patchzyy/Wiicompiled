@@ -704,6 +704,29 @@ TEST_F(RuntimeVtxShadowTest, RememberedListsAreReadAgainOnceTheyMayFrameDifferen
     EXPECT_FALSE(resynced.Valid());
 }
 
+TEST_F(RuntimeVtxShadowTest, RememberedListsAreReadAgainOnAnyLayoutChange) {
+    // The worker's list cache keys on the whole layout, so a change to a format the list does not
+    // draw with makes it read the bytes again. The copy has to as well, or it misses a load the
+    // bytes gained without a write notification.
+    const std::vector<u8> draw{0x90, 0x00, 0x01, 0x00, 0x00, 0x00};
+    const uint32_t addr = PlaceList(0x500, draw);
+    const auto size = static_cast<u32>(draw.size());
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+    Tracker tracker;
+    resync(tracker);
+    tracker.CallGuestDisplayList(addr, size);
+    tracker.CallGuestDisplayList(addr, size);
+    ASSERT_TRUE(tracker.Valid());
+
+    const auto load = CpLoad(0x50, GX_INDEX8 << 9);
+    ASSERT_EQ(load.size(), draw.size());
+    PlaceList(0x500, load);
+    tracker.SetVtxAttrFmt(GX_VTXFMT1, GX_VA_POS, GX_POS_XYZ, GX_U8, 1);
+    tracker.CallGuestDisplayList(addr, size);
+    ASSERT_TRUE(tracker.Valid());
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX8);
+}
+
 TEST_F(RuntimeVtxShadowTest, RememberedLoadListsApplyTheirLoadsAgain) {
     program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
     std::vector<u8> loads;

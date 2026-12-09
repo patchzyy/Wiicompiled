@@ -262,6 +262,8 @@ public:
         uint32_t size = 0;
         // The write generation the list was read at or, with byDigest, the digest of its bytes.
         uint64_t stamp = GxGuestWrite::kUntracked;
+        // With a generation stamp, the starting layout, which the worker's list cache also keys on.
+        uint32_t layout = 0;
         uint8_t vertexBytes[8]{};
         uint8_t drawn = 0;
         uint8_t writes = 0;
@@ -269,13 +271,14 @@ public:
         uint8_t writeRegs[kMaxListMemoWrites]{};
         uint32_t writeValues[kMaxListMemoWrites]{};
     };
+    static_assert(sizeof(Entry) == 64);
 
     static bool ComparesByDigest(uint32_t size, uint8_t drawn) {
         return drawn == 0 || size > kMaxWorkerCachedListBytes;
     }
 
     // The generation is sampled before the list is read, so a write landing after it misses.
-    const Entry* Find(uint32_t addr, uint32_t size, uint64_t generation, const uint8_t* bytes) {
+    const Entry* Find(uint32_t addr, uint32_t size, uint64_t generation, uint32_t layout, const uint8_t* bytes) {
         if (m_entries.empty()) {
             return nullptr;
         }
@@ -287,7 +290,8 @@ public:
             }
             // Store keeps one entry per list, so this is the only candidate.
             const bool same = entry.byDigest ? bytes != nullptr && XXH3_64bits(bytes, size) == entry.stamp
-                                             : generation != GxGuestWrite::kUntracked && entry.stamp == generation;
+                                             : generation != GxGuestWrite::kUntracked && entry.stamp == generation &&
+                                                   entry.layout == layout;
             if (!same) {
                 return nullptr;
             }
@@ -300,7 +304,8 @@ public:
         return nullptr;
     }
 
-    void Store(uint32_t addr, uint32_t size, uint64_t generation, const uint8_t* bytes, const ListWalk& walk) {
+    void Store(uint32_t addr, uint32_t size, uint64_t generation, uint32_t layout, const uint8_t* bytes,
+               const ListWalk& walk) {
         if (!walk.framedAll || walk.writes > kMaxListMemoWrites || (walk.writes != 0 && walk.drawn != 0)) {
             return;
         }
@@ -310,6 +315,7 @@ public:
             entry.stamp = XXH3_64bits(bytes, size);
         } else if (generation != GxGuestWrite::kUntracked) {
             entry.stamp = generation;
+            entry.layout = layout;
         } else {
             return;
         }
@@ -367,7 +373,7 @@ public:
         std::memcpy(m_vtxDesc, desc, sizeof(m_vtxDesc));
         std::memcpy(m_vtxAttrFmt, fmts, sizeof(m_vtxAttrFmt));
         m_valid = true;
-        m_listSized = 0;
+        TablesChanged();
         ResetParser(parserIdle);
     }
 
@@ -455,14 +461,15 @@ public:
         }
         const uint64_t generation = GxGuestWrite::GenerationForRange(addr, size);
         const auto* bytes = static_cast<const uint8_t*>(GuestToHostPtr(addr, size));
-        if (const ListMemo::Entry* entry = m_memo.Find(addr, size, generation, bytes);
+        const uint32_t layout = LayoutKey();
+        if (const ListMemo::Entry* entry = m_memo.Find(addr, size, generation, layout, bytes);
             entry != nullptr && Replay(*entry)) {
             return;
         }
         ListWalk walk;
         CallDisplayList(bytes, size, walk);
         if (m_valid) {
-            m_memo.Store(addr, size, generation, bytes, walk);
+            m_memo.Store(addr, size, generation, layout, bytes, walk);
         }
     }
 
@@ -482,7 +489,7 @@ public:
             if (!ApplyListToVtxTables(m_vtxDesc, m_vtxAttrFmt, bytes, size, walk)) {
                 Invalidate();
             } else if (walk.changed) {
-                m_listSized = 0;
+                TablesChanged();
             }
             return;
         }
@@ -542,7 +549,7 @@ private:
         m_cmdNeed = 0;
         if (opcode == GxCmd::GX_LOAD_CP_REG_CMD) {
             if (GxCpDecode::ApplyVtxTableCpReg(m_vtxDesc, m_vtxAttrFmt, m_cmd[1], GxStream::ReadBE32(m_cmd + 2))) {
-                m_listSized = 0;
+                TablesChanged();
             }
         } else if (opcode == GxCmd::GX_CMD_CALL_DL_CMD) {
             // The parser calls the list in place, then carries on with an empty buffer.
@@ -577,7 +584,7 @@ private:
         }
         for (uint32_t i = 0; i < entry.writes; ++i) {
             if (GxCpDecode::ApplyVtxTableCpReg(m_vtxDesc, m_vtxAttrFmt, entry.writeRegs[i], entry.writeValues[i])) {
-                m_listSized = 0;
+                TablesChanged();
             }
         }
         return true;
@@ -595,10 +602,37 @@ private:
         return m_listVertexBytes[vf];
     }
 
+    // Any write to the tables drops the sizes and the layout key worked out from them.
+    void TablesChanged() {
+        m_listSized = 0;
+        m_layoutKeyed = false;
+    }
+
+    // A hash of the whole layout, so a memo hit needs the layout the worker's cache needs.
+    uint32_t LayoutKey() {
+        if (!m_layoutKeyed) {
+            uint32_t fields[26 + 8 * 26 * 3];
+            uint32_t n = 0;
+            for (uint32_t a = 0; a < 26; ++a) {
+                fields[n++] = static_cast<uint32_t>(m_vtxDesc[a]);
+            }
+            for (uint32_t vf = 0; vf < 8; ++vf) {
+                for (uint32_t a = 0; a < 26; ++a) {
+                    fields[n++] = static_cast<uint32_t>(m_vtxAttrFmt[vf][a].cnt);
+                    fields[n++] = static_cast<uint32_t>(m_vtxAttrFmt[vf][a].type);
+                    fields[n++] = static_cast<uint32_t>(m_vtxAttrFmt[vf][a].frac);
+                }
+            }
+            m_layoutKey = static_cast<uint32_t>(XXH3_64bits(fields, sizeof(fields)));
+            m_layoutKeyed = true;
+        }
+        return m_layoutKey;
+    }
+
     // A layout change mid-primitive changes how the worker parses the rest of it. Between
     // primitives it leaves the parser's buffer alone.
     void LayoutChanged() {
-        m_listSized = 0;
+        TablesChanged();
         if (m_payloadBytes != 0) {
             m_payloadBytes = 0;
             m_parserIdle = false;
@@ -619,6 +653,9 @@ private:
     // CurrentListVertexBytes, for the formats in m_listSized.
     uint32_t m_listVertexBytes[8]{};
     uint8_t m_listSized = 0;
+    // LayoutKey, until the tables are next written.
+    uint32_t m_layoutKey = 0;
+    bool m_layoutKeyed = false;
     ListMemo m_memo;
 };
 
