@@ -716,8 +716,11 @@ inline void InvokeDirectCpu(CpuContext* ctx) {
 
 MKW_PPC_NO_INLINE inline void CrossCheckDirectIndirectEntry(uint32_t target, MkwTranslatedBodyEntry direct) {
     const RawDispatchRecord* record = TranslatedFunctionRegistry::FindRawByAddressPtr(target);
+    // An unaligned record has no slot, so its calls miss and take the record path, which is exact.
     const MkwTranslatedBodyEntry expected =
-        record != nullptr && IsUnguardedRawDispatchRecord(*record) ? DirectIndirectDispatchEntryOf(*record) : nullptr;
+        record != nullptr && (target & 3u) == 0 && IsUnguardedRawDispatchRecord(*record)
+            ? DirectIndirectDispatchEntryOf(*record)
+            : nullptr;
     if (direct != expected) {
         ReportDirectIndirectDispatchMismatch(target, reinterpret_cast<const void*>(direct),
                                              reinterpret_cast<const void*>(expected));
