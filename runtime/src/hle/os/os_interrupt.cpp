@@ -50,23 +50,25 @@ inline void UpdateCurrentContextInterruptFlag(bool enabled)
 } // namespace
 
 // Minimal, host-side replacements for early OS interrupt/exception helpers.
+// Relaxed: the flag only mirrors the guest's interrupt state for the scheduler, and the guest
+// calls these constantly (every OS lock), so the full barriers of a seq_cst exchange were measurable.
 extern "C" int32_t OS__DisableInterrupts_801a65ac()
 {
-    const bool previous = g_interrupts_enabled.exchange(false);
+    const bool previous = g_interrupts_enabled.exchange(false, std::memory_order_relaxed);
     UpdateCurrentContextInterruptFlag(false);
     return previous ? 1 : 0;
 }
 
 extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level)
 {
-    const bool prev = g_interrupts_enabled.exchange(level != 0);
+    const bool prev = g_interrupts_enabled.exchange(level != 0, std::memory_order_relaxed);
     UpdateCurrentContextInterruptFlag(level != 0);
     return prev ? 1 : 0;
 }
 
 extern "C" int32_t OS__EnableInterrupts_801a65c0()
 {
-    const bool prev = g_interrupts_enabled.exchange(true);
+    const bool prev = g_interrupts_enabled.exchange(true, std::memory_order_relaxed);
     UpdateCurrentContextInterruptFlag(true);
     return prev ? 1 : 0;
 }
