@@ -288,7 +288,7 @@ public class GpuFifoBurstCodeGenTests
         }
 
         Assert.DoesNotContain("GX_HLE_FIFO_Write", code, StringComparison.Ordinal);
-        Assert.Equal(4, CountOccurrences(code, "MemoryInline::FlatWrite32("));
+        Assert.Equal(4, CountOccurrences(code, "MemoryInline::FlatWrite32"));
     }
 
     private static int CountOccurrences(string text, string value)

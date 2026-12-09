@@ -91,11 +91,11 @@ public sealed partial class CxxLinearCodeGenerator
                     }
                     else if (isFloatDest && load.SizeBytes == 4)
                     {
-                        sb.AppendLine($"{pad}{dest} = {GuestLoadHelper(4, isFloat: true)}({RemapAddress(load.Address, types, localConstants, linkedAddressRemap)});");
+                        sb.AppendLine($"{pad}{dest} = {FlatAccessCall(GuestLoadHelper(4, isFloat: true), load.Address, RemapAddress(load.Address, types, localConstants, linkedAddressRemap), types)};");
                     }
                     else if (isFloatDest && load.SizeBytes == 8)
                     {
-                        sb.AppendLine($"{pad}{dest} = {GuestLoadHelper(8, isFloat: true)}({RemapAddress(load.Address, types, localConstants, linkedAddressRemap)});");
+                        sb.AppendLine($"{pad}{dest} = {FlatAccessCall(GuestLoadHelper(8, isFloat: true), load.Address, RemapAddress(load.Address, types, localConstants, linkedAddressRemap), types)};");
                     }
                     else if (TryGetKnownEffectiveAddress(load.Address, knownConstants, out var knownLoadAddress) &&
                              FlatWriteNeedsPolicy(knownLoadAddress))
@@ -106,7 +106,7 @@ public sealed partial class CxxLinearCodeGenerator
                     }
                     else
                     {
-                        sb.AppendLine($"{pad}{dest} = {GuestLoadHelper(load.SizeBytes, isFloat: false)}({RemapAddress(load.Address, types, localConstants, linkedAddressRemap)});");
+                        sb.AppendLine($"{pad}{dest} = {FlatAccessCall(GuestLoadHelper(load.SizeBytes, isFloat: false), load.Address, RemapAddress(load.Address, types, localConstants, linkedAddressRemap), types)};");
                     }
                     if (_flatReadStoreProofs?.IsWitness(load) == true)
                     {
@@ -164,11 +164,11 @@ public sealed partial class CxxLinearCodeGenerator
                     }
                     else if (isFloatStore && store.SizeBytes == 4)
                     {
-                        sb.AppendLine($"{pad}{StoreHelper(4, isFloat: true)}{knownSingleSuffix}({RemapAddress(store.Address, types, localConstants, linkedAddressRemap)}, {srcExpr});");
+                        sb.AppendLine($"{pad}{FlatAccessCall(StoreHelper(4, isFloat: true) + knownSingleSuffix, store.Address, RemapAddress(store.Address, types, localConstants, linkedAddressRemap), types, srcExpr)};");
                     }
                     else if (isFloatStore && store.SizeBytes == 8)
                     {
-                        sb.AppendLine($"{pad}{StoreHelper(8, isFloat: true)}({RemapAddress(store.Address, types, localConstants, linkedAddressRemap)}, {srcExpr});");
+                        sb.AppendLine($"{pad}{FlatAccessCall(StoreHelper(8, isFloat: true), store.Address, RemapAddress(store.Address, types, localConstants, linkedAddressRemap), types, srcExpr)};");
                     }
                     else
                     {
@@ -183,7 +183,7 @@ public sealed partial class CxxLinearCodeGenerator
                             1 or 2 => $"static_cast<uint{Bits(store.SizeBytes)}_t>({srcExpr})",
                             _ => $"static_cast<uint32_t>({srcExpr})"
                         };
-                        sb.AppendLine($"{pad}{StoreHelper(store.SizeBytes, isFloat: false)}({RemapAddress(store.Address, types, localConstants, linkedAddressRemap)}, {integerSource});");
+                        sb.AppendLine($"{pad}{FlatAccessCall(StoreHelper(store.SizeBytes, isFloat: false), store.Address, RemapAddress(store.Address, types, localConstants, linkedAddressRemap), types, integerSource)};");
                     }
                 }
                 break;
@@ -662,16 +662,16 @@ public sealed partial class CxxLinearCodeGenerator
         var address = Address(load.Address, types);
         if (isFloatDest && load.SizeBytes == 4)
         {
-            sb.AppendLine($"{pad}{dest} = {StackLoadHelper(4, isFloat: true)}({address});");
+            sb.AppendLine($"{pad}{dest} = {FlatAccessCall(StackLoadHelper(4, isFloat: true), load.Address, address, types)};");
             return true;
         }
         if (isFloatDest && load.SizeBytes == 8)
         {
-            sb.AppendLine($"{pad}{dest} = {StackLoadHelper(8, isFloat: true)}({address});");
+            sb.AppendLine($"{pad}{dest} = {FlatAccessCall(StackLoadHelper(8, isFloat: true), load.Address, address, types)};");
             return true;
         }
 
-        sb.AppendLine($"{pad}{dest} = {StackLoadHelper(load.SizeBytes, isFloat: false)}({address});");
+        sb.AppendLine($"{pad}{dest} = {FlatAccessCall(StackLoadHelper(load.SizeBytes, isFloat: false), load.Address, address, types)};");
         return true;
     }
 
@@ -693,18 +693,18 @@ public sealed partial class CxxLinearCodeGenerator
         var address = Address(store.Address, types);
         if (isFloatStore && store.SizeBytes == 4)
         {
-            sb.AppendLine($"{pad}{StackStoreHelper(4, isFloat: true)}{knownSingleSuffix}({address}, {srcExpr});");
+            sb.AppendLine($"{pad}{FlatAccessCall(StackStoreHelper(4, isFloat: true) + knownSingleSuffix, store.Address, address, types, srcExpr)};");
             return true;
         }
         if (isFloatStore && store.SizeBytes == 8)
         {
-            sb.AppendLine($"{pad}{StackStoreHelper(8, isFloat: true)}({address}, {srcExpr});");
+            sb.AppendLine($"{pad}{FlatAccessCall(StackStoreHelper(8, isFloat: true), store.Address, address, types, srcExpr)};");
             return true;
         }
 
         var bits = Bits(store.SizeBytes);
         var integerSource = bits == 32 ? srcExpr : $"static_cast<uint{bits}_t>({srcExpr})";
-        sb.AppendLine($"{pad}{StackStoreHelper(store.SizeBytes, isFloat: false)}({address}, {integerSource});");
+        sb.AppendLine($"{pad}{FlatAccessCall(StackStoreHelper(store.SizeBytes, isFloat: false), store.Address, address, types, integerSource)};");
         return true;
     }
 

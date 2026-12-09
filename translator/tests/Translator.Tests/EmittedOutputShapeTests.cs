@@ -118,8 +118,8 @@ public class EmittedOutputShapeTests
         var code = Emit(function, UInt32Registers("r3", "r4"));
 
         Assert.Contains("MemoryInline::FlatWrite8(r4, static_cast<uint8_t>(r3));", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWrite16((r4 + 4), static_cast<uint16_t>(r3));", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWrite32((r4 + 8), r3);", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWrite16D<4>(r4, static_cast<uint16_t>(r3));", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWrite32D<8>(r4, r3);", code, StringComparison.Ordinal);
         Assert.DoesNotContain("static_cast<uint32_t>(r3)", code, StringComparison.Ordinal);
     }
 
@@ -149,9 +149,9 @@ public class EmittedOutputShapeTests
         var code = Emit(function, types);
 
         Assert.Contains("MemoryInline::FlatWriteFloat32(r4, f1.d);", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWriteFloat64((r4 + 8), f2.d);", code, StringComparison.Ordinal);
-        Assert.Contains("f3.d = MemoryInline::FlatReadFloat32((r4 + 16));", code, StringComparison.Ordinal);
-        Assert.Contains("f4.d = MemoryInline::FlatReadFloat64((r4 + 24));", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteFloat64D<8>(r4, f2.d);", code, StringComparison.Ordinal);
+        Assert.Contains("f3.d = MemoryInline::FlatReadFloat32D<16>(r4);", code, StringComparison.Ordinal);
+        Assert.Contains("f4.d = MemoryInline::FlatReadFloat64D<24>(r4);", code, StringComparison.Ordinal);
     }
 
     [Fact]

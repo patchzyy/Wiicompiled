@@ -99,6 +99,8 @@ if(MKW_PLATFORM_WINDOWS)
 endif()
 add_test(NAME mkw_memory_access_tests COMMAND mkw_memory_access_tests)
 set_tests_properties(mkw_memory_access_tests PROPERTIES TIMEOUT 60)
+add_test(NAME mkw_memory_access_wrap_unmapped_tests COMMAND mkw_memory_access_tests wrap-unmapped)
+set_tests_properties(mkw_memory_access_wrap_unmapped_tests PROPERTIES TIMEOUT 60)
 
 add_executable(mkw_nand_save_tests "${MKW_TEST_RUNTIME_DIR}/tests/nand_save_tests.cpp")
 target_include_directories(mkw_nand_save_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")

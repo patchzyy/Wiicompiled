@@ -870,6 +870,162 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat64(uint32_t address, double 
     FlatStore<uint64_t>(address, bits);
 }
 
+// Displacement forms of the flat families above, emitted for a D-form address `base + D`. Each one
+// is the plain helper applied to the 32-bit guest address base + D, with the same checks and slow
+// paths. Where GuestFlat::kFlatFoldsDisplacement holds, the access itself goes to host base +
+// zext(base) + sext(D) so D folds into the addressing mode (`movbe eax, [rbx + rsi + D]`) instead
+// of costing a separate 32-bit add. That address differs from base + (base + D mod 2^32) only when
+// base + D wraps, and then by exactly 4 GiB into one of the reservation's wrap aliases, which map
+// the same storage, protections and fault handling as the guest block the wrapped address names
+// (see guest_flat_memory.cpp). Every check keeps using the wrapped 32-bit address.
+template <int32_t D>
+MKW_MEMORY_FORCE_INLINE uint32_t FlatDispAddress(uint32_t base) {
+    static_assert(D >= GuestFlat::kFlatMinDisplacement && D <= GuestFlat::kFlatMaxDisplacement,
+                  "flat displacement helpers take a signed 16-bit D-form displacement");
+    return base + static_cast<uint32_t>(D);
+}
+
+template <int32_t D>
+MKW_MEMORY_FORCE_INLINE uint8_t* FlatDispHost(uint32_t base) {
+    if constexpr (GuestFlat::kFlatFoldsDisplacement) {
+        static_assert(D >= GuestFlat::kFlatMinDisplacement && D <= GuestFlat::kFlatMaxDisplacement);
+        return MKW_FLAT_GUEST_BASE + static_cast<uintptr_t>(base) + static_cast<intptr_t>(D);
+    } else {
+        return MKW_FLAT_GUEST_BASE + FlatDispAddress<D>(base);
+    }
+}
+
+template <typename T, int32_t D>
+MKW_MEMORY_FORCE_INLINE T FlatLoadD(uint32_t base) {
+    T value{};
+    std::memcpy(&value, FlatDispHost<D>(base), sizeof(T));
+    return MaybeByteSwap(value);
+}
+
+template <typename T, int32_t D>
+MKW_MEMORY_FORCE_INLINE void FlatStoreD(uint32_t base, T value) {
+    const T swapped = MaybeByteSwap(value);
+    std::memcpy(FlatDispHost<D>(base), &swapped, sizeof(T));
+}
+
+template <int32_t D> MKW_MEMORY_FORCE_INLINE uint8_t FlatRead8D(uint32_t base) {
+    if (GuestFlat::RequiresCheckedAccess()) return Memory::Read8(FlatDispAddress<D>(base));
+    return FlatLoadD<uint8_t, D>(base);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE uint16_t FlatRead16D(uint32_t base) {
+    if (GuestFlat::RequiresCheckedAccess()) return Memory::Read16(FlatDispAddress<D>(base));
+    return FlatLoadD<uint16_t, D>(base);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE uint32_t FlatRead32D(uint32_t base) {
+    if (GuestFlat::RequiresCheckedAccess()) return Memory::Read32(FlatDispAddress<D>(base));
+    return FlatLoadD<uint32_t, D>(base);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE double FlatReadFloat32D(uint32_t base) {
+    return PpcBitCastToDoubleInline(PpcConvertToDoubleBitsInline(FlatRead32D<D>(base)));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE double FlatReadFloat64D(uint32_t base) {
+    const uint64_t bits = GuestFlat::RequiresCheckedAccess()
+        ? Memory::Read64(FlatDispAddress<D>(base)) : FlatLoadD<uint64_t, D>(base);
+    double value = 0.0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWrite8D(uint32_t base, uint8_t value) {
+    const uint32_t address = FlatDispAddress<D>(base);
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::Write8(address, value); return; }
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { Write8Slow(address, value); return; }
+    FlatStoreD<uint8_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWrite16D(uint32_t base, uint16_t value) {
+    const uint32_t address = FlatDispAddress<D>(base);
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::Write16(address, value); return; }
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { Write16Slow(address, value); return; }
+    FlatStoreD<uint16_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWrite32D(uint32_t base, uint32_t value) {
+    const uint32_t address = FlatDispAddress<D>(base);
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::Write32(address, value); return; }
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { Write32Slow(address, value); return; }
+    FlatStoreD<uint32_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32D(uint32_t base, double value) {
+    const uint32_t address = FlatDispAddress<D>(base);
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, value); return; }
+    const uint32_t bits = ConvertPpcDoubleToSingleBits(value);
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat32Slow(address, value); return; }
+    FlatStoreD<uint32_t, D>(base, bits);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32KnownSingleD(uint32_t base, double value) {
+    const uint32_t address = FlatDispAddress<D>(base);
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, value); return; }
+    const uint32_t bits = ConvertPpcKnownSingleToSingleBits(value);
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat32Slow(address, value); return; }
+    FlatStoreD<uint32_t, D>(base, bits);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteFloat64D(uint32_t base, double value) {
+    const uint32_t address = FlatDispAddress<D>(base);
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat64(address, value); return; }
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat64Slow(address, value); return; }
+    FlatStoreD<uint64_t, D>(base, bits);
+}
+
+// Proven-RAM forms; same contract as FlatWriteRam*.
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRam8D(uint32_t base, uint8_t value) {
+    FlatStoreD<uint8_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRam16D(uint32_t base, uint16_t value) {
+    FlatStoreD<uint16_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRam32D(uint32_t base, uint32_t value) {
+    FlatStoreD<uint32_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32D(uint32_t base, double value) {
+    FlatStoreD<uint32_t, D>(base, ConvertPpcDoubleToSingleBits(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32KnownSingleD(uint32_t base, double value) {
+    FlatStoreD<uint32_t, D>(base, ConvertPpcKnownSingleToSingleBits(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat64D(uint32_t base, double value) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    FlatStoreD<uint64_t, D>(base, bits);
+}
+
+// Store-after-read forms; same contract as FlatWriteAfterRead*. The witness load used the same
+// D-form address, so it touched the same host bytes this store does.
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead8D(uint32_t base, uint8_t value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite8D<D>(base, value); return; }
+    FlatStoreD<uint8_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead16D(uint32_t base, uint16_t value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite16D<D>(base, value); return; }
+    FlatStoreD<uint16_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead32D(uint32_t base, uint32_t value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite32D<D>(base, value); return; }
+    FlatStoreD<uint32_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32D(uint32_t base, double value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWriteFloat32D<D>(base, value); return; }
+    FlatStoreD<uint32_t, D>(base, ConvertPpcDoubleToSingleBits(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32KnownSingleD(uint32_t base, double value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) {
+        FlatWriteFloat32KnownSingleD<D>(base, value);
+        return;
+    }
+    FlatStoreD<uint32_t, D>(base, ConvertPpcKnownSingleToSingleBits(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat64D(uint32_t base, double value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWriteFloat64D<D>(base, value); return; }
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    FlatStoreD<uint64_t, D>(base, bits);
+}
+
 } // namespace MemoryInline
 
 #undef MKW_MEMORY_FORCE_INLINE
