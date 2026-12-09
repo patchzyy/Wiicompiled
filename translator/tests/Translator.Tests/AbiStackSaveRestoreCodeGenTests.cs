@@ -56,7 +56,7 @@ public class ResidentAbiCodeGenTests
         Assert.DoesNotContain("native_r5", variant, StringComparison.Ordinal);
         Assert.Contains("RECOMP_STATE_FREE_ABI", variant, StringComparison.Ordinal);
         Assert.Contains(
-            "extern \"C\" MKW_PPC_ALWAYS_INLINE_BODY void state_free_store_native_v0(",
+            "extern \"C\" MKW_PPC_ALWAYS_INLINE_BODY void MKW_STATE_FREE_CALL state_free_store_native_v0(",
             code,
             StringComparison.Ordinal);
 
@@ -162,11 +162,43 @@ public class ResidentAbiCodeGenTests
         // Inside the caller's own state-free body the call site must consume the
         // native register locals; the retained public CpuContext entry keeps the
         // ordinary ctx-based fallback and is deliberately excluded here.
-        var variantStart = code.IndexOf("void state_free_caller_native(", StringComparison.Ordinal);
+        var variantStart = code.IndexOf("void MKW_STATE_FREE_CALL state_free_caller_native(", StringComparison.Ordinal);
         Assert.True(variantStart >= 0, "Missing state-free variant for the caller.");
         var variant = code[variantStart..code.IndexOf("RECOMP_STATE_FREE_ABI", variantStart, StringComparison.Ordinal)];
         Assert.Contains("state_free_store_native(cached_r3, cached_r4);", variant, StringComparison.Ordinal);
         Assert.DoesNotContain("state_free_store_native(ctx", variant, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    // Six integer-class inputs fit the System V argument registers, a seventh spills.
+    [InlineData(0x3Fu, 1u << 3, 0u, true)]
+    [InlineData(0x7Fu, 1u << 3, 0u, false)]
+    // Four 4-byte results fill the 16-byte register return.
+    [InlineData(0x1u, 0x0Fu, 0u, true)]
+    [InlineData(0x1u, 0x1Fu, 0u, false)]
+    // Two GPRs pack in front of one 8-byte aligned FPR: 16 bytes. A third GPR grows it to 24.
+    [InlineData(0x1u, 0x3u, 1u << 1, true)]
+    [InlineData(0x1u, 0x7u, 1u << 1, false)]
+    public void StateFreeRegisterBudgetFollowsSystemVRegisters(uint gprIn, uint gprOut, uint fprOut, bool fits)
+    {
+        var contract = new GuestAbiContract(
+            GprReadBeforeWriteMask: gprIn,
+            GprPossibleWriteMask: gprOut,
+            GprReturnMask: gprOut,
+            FprReadBeforeWriteMask: 0,
+            FprPossibleWriteMask: fprOut,
+            FprReturnMask: fprOut,
+            CrReadBeforeWriteMask: 0,
+            CrPossibleWriteMask: 0,
+            ReadsXerBeforeWrite: false,
+            MayWriteXer: false,
+            ReadsCtrBeforeWrite: false,
+            MayWriteCtr: false,
+            ReadsLrBeforeWrite: false,
+            MayWriteLr: false,
+            BoundaryFlags: GuestCallBoundaryFlags.None,
+            DirectCallTargets: Array.Empty<uint>());
+        Assert.Equal(fits, CxxLinearCodeGenerator.StateFreeFitsRegisterBudget(contract));
     }
 
     [Fact]
@@ -182,7 +214,7 @@ public class ResidentAbiCodeGenTests
             })
         });
         var contract = new GuestAbiContract(
-            GprReadBeforeWriteMask: 0x1Fu,
+            GprReadBeforeWriteMask: 0x7Fu,
             GprPossibleWriteMask: 1u << 3,
             GprReturnMask: 1u << 3,
             FprReadBeforeWriteMask: 0,
@@ -262,6 +294,45 @@ public class ResidentAbiCodeGenTests
     }
 
     [Fact]
+    public void CallerDeclaresTheResultStructOfALargerSpecialization()
+    {
+        const uint calleeAddress = 0x80063FF0u;
+        var function = new IrFunction("state_free_struct_caller", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrCall(string.Empty, $"0x{calleeAddress:X8}", Array.Empty<IrValue>()),
+                new IrReturn(null)
+            })
+        });
+        var globalContract = new GuestAbiContract(
+            1u << 3, (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6), 0,
+            0, 0, 0, 0, 0,
+            false, false, false, false, false, false,
+            GuestCallBoundaryFlags.None, Array.Empty<uint>());
+        var specializedContract = globalContract with { GprPossibleWriteMask = (1u << 4) | (1u << 5) | (1u << 6) };
+
+        var code = new CxxLinearCodeGenerator().Emit(
+            0x80063FE0,
+            new SsaTransformer().Convert(function),
+            new FunctionAbiClassification("state_free_struct_caller", ValueRepresentation.Void),
+            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            stateFreeAbiContracts: new Dictionary<uint, GuestAbiContract> { [calleeAddress] = globalContract },
+            stateFreeCallSymbols: new Dictionary<uint, string> { [calleeAddress] = "state_free_struct_native" },
+            stateFreeCallSiteVariants: new Dictionary<GuestStateFreeCallSiteKey, GuestStateFreeCallVariant>
+            {
+                [new GuestStateFreeCallSiteKey("entry", calleeAddress, 0)] =
+                    new GuestStateFreeCallVariant(calleeAddress, "state_free_struct_native_v0", specializedContract)
+            });
+
+        var variantStruct = code.IndexOf("struct MkwStateFreeResult_80063FF0_70_0_0 {", StringComparison.Ordinal);
+        Assert.True(variantStruct >= 0);
+        Assert.True(variantStruct < code.IndexOf(
+            "MkwStateFreeResult_80063FF0_70_0_0 MKW_STATE_FREE_CALL state_free_struct_native_v0(", StringComparison.Ordinal));
+        Assert.Contains("struct MkwStateFreeResult_80063FF0_78_0_0 {", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void StateFreeDirectCallPassesDefinedFallthroughLrInsteadOfContextLr()
     {
         const uint calleeAddress = 0x80063FF0u;
@@ -321,7 +392,7 @@ public class ResidentAbiCodeGenTests
                 [0x80063FD0] = "state_free_results_native"
             });
 
-        var variantStart = code.IndexOf("MkwStateFreeResult2 state_free_results_native(", StringComparison.Ordinal);
+        var variantStart = code.IndexOf("MkwStateFreeResult2 MKW_STATE_FREE_CALL state_free_results_native(", StringComparison.Ordinal);
         var markerEnd = code.IndexOf('\n', code.IndexOf("RECOMP_STATE_FREE_ABI", variantStart, StringComparison.Ordinal));
         var variant = code[variantStart..markerEnd];
         Assert.Contains("MkwStateFreeResult2", variant, StringComparison.Ordinal);
@@ -362,9 +433,46 @@ public class ResidentAbiCodeGenTests
                 new GuestStateFreeCallVariant(address, "state_free_result_collision_native_v0", compactContract)
             });
 
-        Assert.Contains("MkwStateFreeResult_80063FC0 state_free_result_collision_native(", code, StringComparison.Ordinal);
-        Assert.Contains("MkwStateFreeResult2 state_free_result_collision_native_v0(", code, StringComparison.Ordinal);
+        Assert.Contains("MkwStateFreeResult_80063FC0_38_0_0 MKW_STATE_FREE_CALL state_free_result_collision_native(", code, StringComparison.Ordinal);
+        Assert.Contains("MkwStateFreeResult2 MKW_STATE_FREE_CALL state_free_result_collision_native_v0(", code, StringComparison.Ordinal);
         Assert.DoesNotContain("using MkwStateFreeResult_80063FC0", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LargerSpecializationsOfOneAddressGetTheirOwnResultStruct()
+    {
+        const uint address = 0x80063FC0u;
+        var function = new IrFunction("state_free_result_shapes", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrAssign("r3", IrValue.Imm(1)),
+                new IrAssign("r4", IrValue.Imm(2)),
+                new IrAssign("r5", IrValue.Imm(3)),
+                new IrAssign("r6", IrValue.Imm(4)),
+                new IrReturn(null)
+            })
+        });
+        var publicContract = GuestAbiContractAnalyzer.Analyze(function);
+        var compactContract = publicContract with { GprPossibleWriteMask = (1u << 3) | (1u << 4) | (1u << 6) };
+
+        var code = new CxxLinearCodeGenerator().Emit(
+            address,
+            new SsaTransformer().Convert(function),
+            new FunctionAbiClassification("state_free_result_shapes", ValueRepresentation.Void),
+            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            emitStateFreeLeafVariant: true,
+            stateFreeAbiContracts: new Dictionary<uint, GuestAbiContract> { [address] = publicContract },
+            stateFreeCallSymbols: new Dictionary<uint, string> { [address] = "state_free_result_shapes_native" },
+            stateFreeEntryVariants: new[]
+            {
+                new GuestStateFreeCallVariant(address, "state_free_result_shapes_native_v0", compactContract)
+            });
+
+        Assert.Contains("struct MkwStateFreeResult_80063FC0_78_0_0 {", code, StringComparison.Ordinal);
+        Assert.Contains("struct MkwStateFreeResult_80063FC0_58_0_0 {", code, StringComparison.Ordinal);
+        Assert.Contains("MkwStateFreeResult_80063FC0_78_0_0 MKW_STATE_FREE_CALL state_free_result_shapes_native(", code, StringComparison.Ordinal);
+        Assert.Contains("MkwStateFreeResult_80063FC0_58_0_0 MKW_STATE_FREE_CALL state_free_result_shapes_native_v0(", code, StringComparison.Ordinal);
     }
 
     [Fact]

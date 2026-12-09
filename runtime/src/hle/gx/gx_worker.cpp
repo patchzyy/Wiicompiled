@@ -6,6 +6,7 @@
 
 #include <dolphin/gx/GXAurora.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -66,7 +67,19 @@ std::atomic<bool> g_stop{false};
 std::atomic<bool> g_abandon{false};
 std::atomic<bool> g_exited{false};
 std::thread* g_thread = nullptr;
+// Gather-pipe bytes waiting for FlushFifo. The vector only grows; g_fifoUsed is the filled prefix,
+// so an append writes its bytes once instead of zero-filling them first.
 std::vector<uint8_t> g_fifoBytes;
+size_t g_fifoUsed = 0;
+
+uint8_t* FifoAppend(size_t bytes) {
+    const size_t at = g_fifoUsed;
+    if (bytes > g_fifoBytes.size() - at) [[unlikely]] {
+        g_fifoBytes.resize(std::max(at + bytes, kFifoFlushBytes + 4096));
+    }
+    g_fifoUsed = at + bytes;
+    return g_fifoBytes.data() + at;
+}
 
 #if defined(MKW_GX_WORKER_TESTING)
 bool g_testEnabled = true;
@@ -311,37 +324,35 @@ void Commit() {
 
 void FlushFifo() {
     g_fifoPending = false;
-    if (g_fifoBytes.empty()) {
+    if (g_fifoUsed == 0) {
         return;
     }
-    const uint32_t size = static_cast<uint32_t>(g_fifoBytes.size());
+    const uint32_t size = static_cast<uint32_t>(g_fifoUsed);
     void* payload = Reserve(sizeof(size) + size, &ReplayFifo);
     std::memcpy(payload, &size, sizeof(size));
     std::memcpy(static_cast<uint8_t*>(payload) + sizeof(size), g_fifoBytes.data(), size);
-    g_fifoBytes.clear();
+    g_fifoUsed = 0;
     Commit();
 }
 } // namespace detail
 
 void FifoWrite(uint32_t value, uint32_t sizeBytes) {
-    const size_t at = g_fifoBytes.size();
-    g_fifoBytes.resize(at + 1 + sizeof(value));
-    g_fifoBytes[at] = static_cast<uint8_t>(sizeBytes);
-    std::memcpy(g_fifoBytes.data() + at + 1, &value, sizeof(value));
+    uint8_t* out = FifoAppend(1 + sizeof(value));
+    out[0] = static_cast<uint8_t>(sizeBytes);
+    std::memcpy(out + 1, &value, sizeof(value));
     detail::g_fifoPending = true;
-    if (g_fifoBytes.size() >= kFifoFlushBytes) {
+    if (g_fifoUsed >= kFifoFlushBytes) {
         detail::FlushFifo();
     }
 }
 
 void FifoBurst(const uint8_t* data, uint32_t sizeBytes) {
-    const size_t at = g_fifoBytes.size();
-    g_fifoBytes.resize(at + 1 + sizeof(sizeBytes) + sizeBytes);
-    g_fifoBytes[at] = kFifoBurstTag;
-    std::memcpy(g_fifoBytes.data() + at + 1, &sizeBytes, sizeof(sizeBytes));
-    std::memcpy(g_fifoBytes.data() + at + 1 + sizeof(sizeBytes), data, sizeBytes);
+    uint8_t* out = FifoAppend(1 + sizeof(sizeBytes) + sizeBytes);
+    out[0] = kFifoBurstTag;
+    std::memcpy(out + 1, &sizeBytes, sizeof(sizeBytes));
+    std::memcpy(out + 1 + sizeof(sizeBytes), data, sizeBytes);
     detail::g_fifoPending = true;
-    if (g_fifoBytes.size() >= kFifoFlushBytes) {
+    if (g_fifoUsed >= kFifoFlushBytes) {
         detail::FlushFifo();
     }
 }
@@ -386,7 +397,6 @@ void Start() {
     if (g_ring == nullptr) {
         g_ring = static_cast<uint8_t*>(::operator new(kCapacity, std::align_val_t{64}));
     }
-    g_fifoBytes.reserve(kFifoFlushBytes + 4096);
     g_waitTarget.store(kNotWaiting, std::memory_order_relaxed);
     g_stop.store(false, std::memory_order_relaxed);
     g_abandon.store(false, std::memory_order_relaxed);

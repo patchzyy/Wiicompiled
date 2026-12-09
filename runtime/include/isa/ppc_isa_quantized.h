@@ -313,14 +313,19 @@ MKW_PPC_FORCE_INLINE const uint8_t* PpcTryGetPsqReadableHostInline(uint32_t addr
 // stored value and a null result must preserve the cold GX FIFO dispatch path byte for byte.
 // The old 1 MiB page-cross refusal is gone since the whole 4 GiB is now contiguous; deferred,
 // executable, and unmapped pages still trap.
+// True when the 8 bytes at addr wrap past 4 GiB (addr >= 0xFFFFFFF9) or touch MMIO
+// (0xCC000000..0xCDFFFFFF), checked on the last byte so both cases cost two compares and one branch.
+constexpr bool PpcPsqWriteNeedsSlowPath(uint32_t addr)
+{
+    const uint32_t last = addr + 7u;
+    return ((last - 0xCC000000u) < 0x02000007u) | (last < 7u);
+}
+
 MKW_PPC_FORCE_INLINE uint8_t* PpcTryGetPsqWritableHostInline(uint32_t addr)
 {
     if (GuestFlat::RequiresCheckedAccess()) [[unlikely]]
         return nullptr;
-    if (addr > UINT32_MAX - 7u) [[unlikely]]
-        return nullptr;
-    if (MemoryInline::FlatWriteNeedsPolicy(addr) ||
-        MemoryInline::FlatWriteNeedsPolicy(addr + 7u)) [[unlikely]]
+    if (PpcPsqWriteNeedsSlowPath(addr)) [[unlikely]]
         return nullptr;
     return MKW_FLAT_GUEST_BASE + addr;
 }

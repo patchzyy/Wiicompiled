@@ -1,6 +1,9 @@
 #include "isa/ppc_isa_cr.h"
 
 #include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <initializer_list>
 #include <stdexcept>
@@ -9,6 +12,38 @@ namespace {
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+double FromBits(uint64_t bits) {
+    double value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+// Every compare outcome, including quiet and signaling NaNs of both signs, must set the same CR field
+// as the branchy NaN-first form, and leave the other seven fields alone.
+void CheckFloatCompare() {
+    const uint64_t patterns[] = {
+        0x0000000000000000ull, 0x8000000000000000ull, 0x0000000000000001ull, 0x8000000000000001ull,
+        0x000FFFFFFFFFFFFFull, 0x0010000000000000ull, 0x3FF0000000000000ull, 0xBFF0000000000000ull,
+        0x3FF0000000000001ull, 0x7FEFFFFFFFFFFFFFull, 0x7FF0000000000000ull, 0xFFF0000000000000ull,
+        0x7FF8000000000000ull, 0xFFF8000000000000ull, 0x7FF0000000000001ull, 0xFFF4000000000000ull,
+        0x47EFFFFFE0000000ull, 0x3810000000000000ull, 0x36A0000000000000ull,
+    };
+    for (uint64_t left : patterns)
+    for (uint64_t right : patterns)
+    for (int field = 0; field < 8; ++field)
+    for (uint32_t seed : {0u, 0xFFFFFFFFu, 0xA5C39678u}) {
+        const double a = FromBits(left);
+        const double b = FromBits(right);
+        const uint32_t value = (std::isnan(a) || std::isnan(b)) ? 0x1u :
+            ((a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u));
+        const int shift = (7 - field) * 4;
+        const uint32_t expected = (seed & ~(0xFu << shift)) | (value << shift);
+        uint32_t cr = seed;
+        SetCRFloatResident(cr, field, a, b);
+        Require(cr == expected, "resident CR float compare");
+    }
 }
 
 void CheckLogical() {
@@ -65,6 +100,7 @@ int main() {
     try {
         CheckLogical();
         CheckNorCr0();
+        CheckFloatCompare();
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

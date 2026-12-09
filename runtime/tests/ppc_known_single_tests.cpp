@@ -185,6 +185,56 @@ int CheckStoreBits(bool niActive)
     return failures;
 }
 
+// frsqrte before its positive-normal fast path, kept as the reference the fast path must match.
+uint64_t ReferenceFrsqrteBits(uint64_t input)
+{
+    constexpr uint64_t kSign = 0x8000000000000000ULL, kExponent = 0x7FF0000000000000ULL;
+    constexpr uint64_t kFraction = 0x000FFFFFFFFFFFFFULL, kQuietBit = 0x0008000000000000ULL;
+    uint64_t mantissa = input & kFraction;
+    const uint64_t sign = input & kSign;
+    int64_t exponent = static_cast<int64_t>(input & kExponent);
+    if (mantissa == 0 && exponent == 0) return sign | kExponent;
+    if (static_cast<uint64_t>(exponent) == kExponent)
+        return mantissa == 0 ? (sign ? kExponent | kQuietBit : 0u) : input | kQuietBit;
+    if (sign != 0) return kExponent | kQuietBit;
+    if (exponent == 0) {
+        do { exponent -= int64_t{1} << 52; mantissa <<= 1; } while ((mantissa & (uint64_t{1} << 52)) == 0);
+        mantissa &= kFraction;
+        exponent += int64_t{1} << 52;
+    }
+    const int64_t exponentLsb = exponent & (int64_t{1} << 52);
+    exponent = ((int64_t{0x3FF} << 52) - ((exponent - (int64_t{0x3FE} << 52)) / 2)) & static_cast<int64_t>(kExponent);
+    const int index = static_cast<int>((static_cast<uint64_t>(exponentLsb) | mantissa) >> 37);
+    const auto& entry = kPpcFrsqrteEstimateInline[static_cast<size_t>(index / 2048)];
+    const int64_t estimate = static_cast<int64_t>(entry.base) + static_cast<int64_t>(entry.decrement) * (index % 2048);
+    return sign | static_cast<uint64_t>(exponent) | (static_cast<uint64_t>(estimate) << 26);
+}
+
+MKW_TEST_NOINLINE uint64_t FrsqrteBits(uint64_t input)
+{
+    return PpcBitCastToU64Inline(PPC_Frsqrte(PpcBitCastToDoubleInline(input)));
+}
+
+int CheckFrsqrte()
+{
+    int failures = 0;
+    const auto check = [&](uint64_t input) {
+        if (FrsqrteBits(input) != ReferenceFrsqrteBits(input) && failures++ < 8)
+            std::fprintf(stderr, "frsqrte %016llx\n", static_cast<unsigned long long>(input));
+    };
+    // Every exponent and sign with edge and table-boundary mantissas, then random patterns.
+    for (uint64_t top = 0; top < 0x1000; ++top)
+        for (uint64_t mantissa : {0ull, 1ull, 0x000FFFFFFFFFFFFFull, 0x0008000000000000ull,
+                                  0x0000002000000000ull, 0x0000001FFFFFFFFFull, 0x0007FFE000000000ull})
+            check((top << 52) | mantissa);
+    uint64_t state = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < 4000000; ++i) {
+        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+        check(state);
+    }
+    return failures;
+}
+
 }  // namespace
 
 int main()
@@ -214,6 +264,7 @@ int main()
         failures += CheckStoreBits(niActive);
     }
     MkwRestoreHostMxcsr(savedControl);
+    failures += CheckFrsqrte();
 
     if (failures != 0)
         std::fprintf(stderr, "%d known-single mismatches\n", failures);

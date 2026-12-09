@@ -32,6 +32,15 @@ inline constexpr bool MkwStateFreeAbiEnabled(uint32_t) noexcept
 #define MKW_PPC_INTERNAL_CALL
 #endif
 #define MKW_PPC_ALWAYS_INLINE_BODY __attribute__((always_inline))
+// Translated state-free bodies are only called directly from other translated code, never through
+// the registry or a host caller, so on Windows x64 they use System V: six integer argument
+// registers, a 16-byte register result, and no callee-saved XMM6-XMM15, RSI or RDI. A Win64 caller
+// saves those once where it enters the region, and every frame still has unwind info.
+#if defined(_WIN32) && defined(__x86_64__)
+#define MKW_STATE_FREE_CALL __attribute__((sysv_abi))
+#else
+#define MKW_STATE_FREE_CALL
+#endif
 #define MKW_PPC_COLD __attribute__((cold))
 
 

@@ -275,6 +275,30 @@ static void CheckU8PairStores() {
     }
 }
 
+// The single range check must reject exactly what the old wrap check plus two MMIO checks rejected.
+static void CheckPsqWriteSlowPathRange() {
+    const auto old = [](uint32_t addr) {
+        const auto mmio = [](uint32_t a) { return (a & 0xFE000000u) == 0xCC000000u; };
+        return addr > UINT32_MAX - 7u || mmio(addr) || mmio(addr + 7u);
+    };
+    // Both forms only change value next to these edges; sweep 64 KiB around each and stride the rest.
+    uint64_t mismatches = 0;
+    for (uint32_t edge : {0u, 0xCC000000u, 0xCE000000u}) {
+        for (uint32_t offset = 0; offset < 0x10000u; ++offset) {
+            const uint32_t addr = edge - 0x8000u + offset;
+            mismatches += PpcPsqWriteNeedsSlowPath(addr) != old(addr);
+        }
+    }
+    for (uint64_t addr = 0; addr <= UINT32_MAX; addr += 4093u) {
+        mismatches += PpcPsqWriteNeedsSlowPath(static_cast<uint32_t>(addr)) != old(static_cast<uint32_t>(addr));
+    }
+    Require(mismatches == 0, "psq write range check differs from the wrap and MMIO checks");
+    Require(PpcPsqWriteNeedsSlowPath(0xCBFFFFF9u) && !PpcPsqWriteNeedsSlowPath(0xCBFFFFF8u) &&
+                PpcPsqWriteNeedsSlowPath(0xCDFFFFFFu) && !PpcPsqWriteNeedsSlowPath(0xCE000000u) &&
+                PpcPsqWriteNeedsSlowPath(0xFFFFFFF9u) && !PpcPsqWriteNeedsSlowPath(0xFFFFFFF8u),
+            "psq write range boundaries");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc > 1) {
@@ -291,6 +315,7 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
+        CheckPsqWriteSlowPathRange();
         const auto saved = MkwGetHostFpControl();
         CpuContext ctx{};
         for (uint32_t ni : {0u, 4u}) for (uint32_t rounding = 0; rounding < 4; ++rounding) {
