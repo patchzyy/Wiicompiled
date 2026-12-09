@@ -422,6 +422,58 @@ public sealed class CallSiteSpillElisionCodeGenTests
     }
 
     [Fact]
+    public void CalleeXerIsReloadedEvenWhenDeadBecauseTheNextCallPublishesXer()
+    {
+        // XER is dead after the first call (mtxer overwrites it), but every call flushes XER for
+        // interrupt handlers. Without a reload the second call would publish the old local over
+        // the first callee's XER.
+        const uint second = 0x80003000u;
+        var function = Function("xer_across_calls",
+            new IrAssign("xer", IrValue.Register("r4")),
+            Call(),
+            Call("0x80003000"),
+            new IrAssign("xer", IrValue.Register("r3")),
+            new IrReturn(null));
+        var contracts = new Dictionary<uint, GuestAbiContract>
+        {
+            [Callee] = Contract() with { MayWriteXer = true },
+            [second] = Contract()
+        };
+
+        var body = Emit(function, contracts);
+        var (_, after) = SplitAtCall(body);
+        var secondCall = after.IndexOf("InvokeDirectCpu<0x80003000u>(ctx);", StringComparison.Ordinal);
+        Assert.True(secondCall > 0);
+        Assert.Contains("xer = ctx->xer;", after[..secondCall], StringComparison.Ordinal);
+        Assert.DoesNotContain("ctx->xer = xer;", after[..secondCall], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CalleeStackPointerIsReloadedEvenWhenDeadBecauseTheNextCallPublishesIt()
+    {
+        // Same as XER for r1, which every direct call flushes for HLE interrupt delivery.
+        const uint second = 0x80003000u;
+        var function = Function("r1_across_calls",
+            new IrAssign("r1", IrValue.Register("r4")),
+            Call(),
+            Call("0x80003000"),
+            new IrAssign("r1", IrValue.Register("r3")),
+            new IrReturn(null));
+        var contracts = new Dictionary<uint, GuestAbiContract>
+        {
+            [Callee] = Contract(gprWrite: 1u << 1),
+            [second] = Contract()
+        };
+
+        var body = Emit(function, contracts);
+        var (_, after) = SplitAtCall(body);
+        var secondCall = after.IndexOf("InvokeDirectCpu<0x80003000u>(ctx);", StringComparison.Ordinal);
+        Assert.True(secondCall > 0);
+        Assert.Contains("r1 = ctx->gpr[1];", after[..secondCall], StringComparison.Ordinal);
+        Assert.DoesNotContain("ctx->gpr[1] = r1;", after[..secondCall], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ResultTestedByAFusedBranchIsReloaded()
     {
         // The compare of the callee's r3 is folded into the branch, which then reads r3 itself.
