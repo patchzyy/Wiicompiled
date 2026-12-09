@@ -222,6 +222,31 @@ int CheckStoreBits(bool niActive)
 }
 
 MKW_TEST_NOINLINE double WidenSingle(uint32_t bits) { return PpcWidenSingleBitsInline(bits); }
+MKW_TEST_NOINLINE double WidenSingleShadow(uint32_t bits, float& shadow) { return PpcWidenSingleBitsInline(bits, shadow); }
+
+// The float-evaluated forms, given each operand's float: an lfs value's shadow or a rounded value's
+// static_cast<float>, exactly as the translator passes them.
+MKW_TEST_NOINLINE double SingleFadds(double a, double b, float as, float bs) { return PpcFaddsSingleInline(a, b, as, bs); }
+MKW_TEST_NOINLINE double SingleFsubs(double a, double b, float as, float bs) { return PpcFsubsSingleInline(a, b, as, bs); }
+MKW_TEST_NOINLINE double SingleFmuls(double a, double c, float as, float cs) { return PpcFmulsSingleInline(a, c, as, cs); }
+MKW_TEST_NOINLINE double SingleFdivs(double a, double b, float as, float bs) { return PpcFdivsSingleInline(a, b, as, bs); }
+MKW_TEST_NOINLINE uint32_t ShadowSingleBits(double v, float s) { return MemoryInline::ConvertPpcShadowedSingleToSingleBits(v, s); }
+
+using SingleBinary = double (*)(double, double, float, float);
+
+// An FPR value as the translator sees it: the double and the float operand it passes for it.
+struct SingleOperand {
+    double value;
+    float single;
+};
+
+// An lfs result and its shadow, produced by the real load-side widening.
+SingleOperand LfsSingleOperand(uint32_t bits)
+{
+    SingleOperand operand{};
+    operand.value = WidenSingleShadow(bits, operand.single);
+    return operand;
+}
 
 // lfs widening: the host-conversion fast path with its cold exact path must give the all-integer
 // reference PpcConvertToDoubleBitsInline bit for bit, in the FP mode it runs under. Every fraction
@@ -254,6 +279,104 @@ int CheckWidening(bool niActive)
     for (uint32_t exponent = 3; exponent < 253; ++exponent)
         for (int i = 0; i < 65536; ++i)
             check((NextRandom() & 0x807FFFFFu) | (exponent << 23));
+    return failures;
+}
+
+// The float-evaluated single ops against the generic forms for every operand kind the translator
+// passes them: lfs values with their shadows (subnormals, infinities and NaNs carry an unknown
+// shadow) and values rounded in the current mode with static_cast<float>, in every combination.
+// Fixed edge operands in all pairs, then random operands steered to tiny, subnormal and FLT_MIN
+// results, where FPSCR[NI]'s flush and the host FTZ could disagree.
+int CheckSingleArithmetic(bool niActive)
+{
+    struct SingleCase {
+        const char* name;
+        Binary generic;
+        SingleBinary single;
+    };
+    const SingleCase cases[] = {
+        {"fadds single", GenericFadds, SingleFadds},
+        {"fsubs single", GenericFsubs, SingleFsubs},
+        {"fmuls single", GenericFmuls, SingleFmuls},
+        {"fdivs single", GenericFdivs, SingleFdivs},
+    };
+    const auto rounded = [](uint32_t bits) {
+        const double value = RoundedOperand(bits);
+        return SingleOperand{value, static_cast<float>(value)};
+    };
+    std::vector<SingleOperand> operands;
+    for (uint32_t bits : OperandBits()) {
+        operands.push_back(LfsSingleOperand(bits));
+        operands.push_back(rounded(bits));
+    }
+    int failures = 0;
+    const auto check = [&](const SingleCase& c, const SingleOperand& a, const SingleOperand& b) {
+        const double expected = c.generic(a.value, b.value);
+        const double actual = c.single(a.value, b.value, a.single, b.single);
+        if (!SameResult(expected, actual, a.value, b.value))
+            Report(failures, c.name, niActive, a.value, b.value, expected, actual);
+    };
+    for (const SingleCase& c : cases)
+        for (const SingleOperand& a : operands)
+            for (const SingleOperand& b : operands)
+                check(c, a, b);
+    for (int i = 0; i < 2000000; ++i) {
+        const uint32_t r = NextRandom();
+        const uint32_t sign = r & 0x80000000u;
+        // Exponent pairs whose sums, differences, products and quotients land around 2^-126.
+        const uint32_t ea = 1u + NextRandom() % 254u;
+        uint32_t eb = 0;
+        switch (i & 3) {
+        case 0: eb = ea; break;                                                   // +/- cancellation
+        case 1: eb = (127u + 127u - 126u + 4u - (NextRandom() % 9u)) - ea; break; // product ~2^-126
+        case 2: eb = ea + 126u - 4u + (NextRandom() % 9u); break;                 // quotient ~2^-126
+        default: eb = 1u + NextRandom() % 254u; break;
+        }
+        if (eb < 1u || eb > 254u)
+            eb = 1u + eb % 254u;
+        const uint32_t fa = NextRandom() & 0x7FFFFFu;
+        const uint32_t fb = (i & 4) ? (fa ^ (NextRandom() & 0xFFu)) : (NextRandom() & 0x7FFFFFu);
+        const uint32_t abits = sign | (ea << 23) | fa;
+        const uint32_t bbits = (NextRandom() & 0x80000000u) | (eb << 23) | fb;
+        const SingleOperand a = (i & 8) ? rounded(abits) : LfsSingleOperand(abits);
+        const SingleOperand b = (i & 16) ? rounded(bbits) : LfsSingleOperand(bbits);
+        check(cases[(i >> 5) & 3], a, b);
+    }
+    // NI reads a single subnormal operand as zero in float arithmetic, so an lfs subnormal must
+    // reach the generic form through its unknown shadow (see CheckLoadedOperandsAgainstNiMode).
+    const SingleOperand tiny = LfsSingleOperand(0x00400000u);
+    if (tiny.single == tiny.single) {
+        std::fprintf(stderr, "an lfs subnormal got a known shadow\n");
+        ++failures;
+    }
+    return failures;
+}
+
+// stfs through an lfs shadow (and its fneg/fabs copies) must store what the general conversion of
+// the double stores, for every single pattern class.
+int CheckShadowStoreBits(bool niActive)
+{
+    int failures = 0;
+    const auto check = [&](double value, float shadow) {
+        const uint32_t expected = GenericSingleBits(value);
+        const uint32_t actual = ShadowSingleBits(value, shadow);
+        if (expected != actual && failures++ < 8)
+            std::fprintf(stderr, "stfs shadow NI=%d value=%016llx expected=%08x actual=%08x\n",
+                         niActive ? 1 : 0, static_cast<unsigned long long>(PpcBitCastToU64Inline(value)),
+                         expected, actual);
+    };
+    const auto checkBits = [&](uint32_t bits) {
+        const SingleOperand loaded = LfsSingleOperand(bits);
+        check(loaded.value, loaded.single);
+        check(-loaded.value, -loaded.single);
+        check(std::fabs(loaded.value), std::fabs(loaded.single));
+    };
+    for (uint32_t exponent : {0u, 1u, 2u, 127u, 253u, 254u, 255u})
+        for (uint32_t low = 0; low < (1u << 24); low += 3)
+            checkBits(((low >> 23) << 31) | (exponent << 23) | (low & 0x7FFFFFu));
+    for (uint32_t exponent = 3; exponent < 253; ++exponent)
+        for (int i = 0; i < 16384; ++i)
+            checkBits((NextRandom() & 0x807FFFFFu) | (exponent << 23));
     return failures;
 }
 
@@ -337,6 +460,8 @@ int main()
         failures += CheckSingleMultiplier(loaded, niActive);
         failures += CheckStoreBits(niActive);
         failures += CheckWidening(niActive);
+        failures += CheckSingleArithmetic(niActive);
+        failures += CheckShadowStoreBits(niActive);
     }
     MkwRestoreHostMxcsr(savedControl);
     failures += CheckFrsqrte();

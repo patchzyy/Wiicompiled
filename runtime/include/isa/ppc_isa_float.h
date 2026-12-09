@@ -581,6 +581,56 @@ inline double PpcKnownSingleArithmeticInline(double a, double b, Op op)
     return static_cast<double>(result);
 }
 
+// fadds/fsubs/fmuls/fdivs with both operands known single, evaluated in float. `as`/`bs` are the
+// operands as floats: the float shadow of an lfs value, or static_cast<float> of a value rounded
+// to single in this function (exact; the host folds it into the producing float op). Either may be
+// a NaN standing for "unknown". The float result is the generic form's result except when it is a
+// NaN (a NaN operand, an unknown shadow, or an invalid operation) or +-FLT_MIN (FPSCR[NI]'s
+// pre-round flush), and those recompute the generic form from the doubles. Exactness otherwise,
+// with neither operand a NaN or a single subnormal under NI:
+// - NI clear: the float result rounds the exact result once; the generic form rounds it to double
+//   and then to float, which is the same for + - * / (53 >= 2*24 + 2; a subnormal float result
+//   included: a sum or product of two singles is exact in double, and a quotient that is not a
+//   float midpoint is at least 2^-24 relative away from one, more than a double rounding moves it).
+// - NI set: the host FTZ never produces a subnormal, and an exact result below 2^-126 is flushed to
+//   +-0 by both forms (the double result of two singles never rounds up to 2^-126 from below) or,
+//   if the host rounded it up first, comes out as +-FLT_MIN and takes the generic form.
+inline bool PpcSingleResultNeedsGenericInline(float result)
+{
+    const float magnitude = std::fabs(result);
+    constexpr float kFloatMinNormal = std::numeric_limits<float>::min();
+    return !(magnitude < kFloatMinNormal || magnitude > kFloatMinNormal);
+}
+
+template <typename Op>
+inline double PpcSingleArithmeticInline(double a, double b, float as, float bs, Op op)
+{
+    const float result = op(as, bs);
+    if (PpcSingleResultNeedsGenericInline(result)) [[unlikely]]
+        return static_cast<double>(PpcForceSingleValueSlowInline(op(a, b)));
+    return static_cast<double>(result);
+}
+
+inline double PpcFaddsSingleInline(double a, double b, float as, float bs)
+{
+    return PpcSingleArithmeticInline(a, b, as, bs, [](auto x, auto y) { return x + y; });
+}
+
+inline double PpcFsubsSingleInline(double a, double b, float as, float bs)
+{
+    return PpcSingleArithmeticInline(a, b, as, bs, [](auto x, auto y) { return x - y; });
+}
+
+inline double PpcFmulsSingleInline(double a, double c, float as, float cs)
+{
+    return PpcSingleArithmeticInline(a, c, as, cs, [](auto x, auto y) { return x * y; });
+}
+
+inline double PpcFdivsSingleInline(double a, double b, float as, float bs)
+{
+    return PpcSingleArithmeticInline(a, b, as, bs, [](auto x, auto y) { return x / y; });
+}
+
 inline double PpcFaddsKnownSingleInline(double a, double b)
 {
     return PpcKnownSingleArithmeticInline(a, b, [](auto x, auto y) { return x + y; });
@@ -1108,6 +1158,26 @@ inline double PpcWidenSingleBitsInline(uint32_t value)
     if (!PpcSingleBitsWidenOnHostInline(value)) [[unlikely]]
         return PpcWidenSpecialSingleBits(value);
     return static_cast<double>(PpcBitCastToFloatInline(value));
+}
+
+// Float shadow of an FPR the translator knows holds a single (CxxLinearCodeGenerator.KnownSingleFpr.cs).
+// A shadow is either exactly the float whose widening is the FPR's double, or a NaN meaning
+// "unknown, use the double". An lfs shadow is the loaded float for a normal or zero single and
+// the NaN for every pattern the cold path widens (subnormals, infinities, NaNs). So a non-NaN
+// shadow is never a single subnormal: under FPSCR[NI] the host DAZ cannot read it as zero, and
+// float arithmetic on it sees the same value the double arithmetic does.
+inline constexpr float kPpcUnknownSingleShadow = std::numeric_limits<float>::quiet_NaN();
+
+// lfs widening that also produces the FPR's float shadow.
+inline double PpcWidenSingleBitsInline(uint32_t value, float& shadow)
+{
+    if (!PpcSingleBitsWidenOnHostInline(value)) [[unlikely]] {
+        shadow = kPpcUnknownSingleShadow;
+        return PpcWidenSpecialSingleBits(value);
+    }
+    const float single = PpcBitCastToFloatInline(value);
+    shadow = single;
+    return static_cast<double>(single);
 }
 
 inline double PpcPackPairedBitsInline(uint32_t ps0, uint32_t ps1)

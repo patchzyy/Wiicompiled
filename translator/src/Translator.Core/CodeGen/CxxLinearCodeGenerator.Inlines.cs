@@ -170,20 +170,20 @@ public sealed partial class CxxLinearCodeGenerator
                         ? call.Arguments[scalarSpec.ArgumentOrder[position]]
                         : null;
 
-                // Both operands rounded singles: host float arithmetic. Otherwise a known-single
-                // multiplier (argument position 1) only skips its 25-bit rounding.
-                var knownSingleHelper =
+                // Both operands known as floats (rounded in this function, or lfs values with
+                // their shadows): host float arithmetic. Otherwise a known-single multiplier
+                // (argument position 1) only skips its 25-bit rounding.
+                string? leftFloat = null, rightFloat = null;
+                var floatEvaluated =
                     scalarSpec.KnownSingleHelper is not null &&
-                    Argument(0) is { } left && IsRoundedSingleOperand(left, localPaired) &&
-                    Argument(1) is { } right && IsRoundedSingleOperand(right, localPaired)
-                        ? scalarSpec.KnownSingleHelper
-                        : scalarSpec.SingleMultiplierHelper is not null &&
-                          Argument(1) is { } multiplier && IsKnownSingleOperand(multiplier, localPaired)
-                            ? scalarSpec.SingleMultiplierHelper
-                            : null;
-                var expression = knownSingleHelper is not null
-                    ? $"{knownSingleHelper}({string.Join(", ", arguments)})"
-                    : scalarSpec.Kind switch
+                    Argument(0) is { } left && (leftFloat = SingleOperandFloatExpression(left, arguments[0], localPaired)) is not null &&
+                    Argument(1) is { } right && (rightFloat = SingleOperandFloatExpression(right, arguments[1], localPaired)) is not null;
+                var expression = floatEvaluated
+                    ? $"{scalarSpec.KnownSingleHelper}({arguments[0]}, {arguments[1]}, {leftFloat}, {rightFloat})"
+                    : scalarSpec.SingleMultiplierHelper is not null &&
+                      Argument(1) is { } multiplier && IsKnownSingleOperand(multiplier, localPaired)
+                        ? $"{scalarSpec.SingleMultiplierHelper}({string.Join(", ", arguments)})"
+                        : scalarSpec.Kind switch
                 {
                     ScalarInlineKind.HelperCall =>
                         $"{scalarSpec.Helper}({string.Join(", ", arguments)})",
@@ -389,8 +389,9 @@ public sealed partial class CxxLinearCodeGenerator
         int[] ArgumentOrder);
 
     /// <param name="KnownSingleHelper">
-    /// Replacement emitted when both operands are rounded single-precision results (see
-    /// <c>CxxLinearCodeGenerator.KnownSingleFpr.cs</c>), taking the same arguments.
+    /// Float-evaluated replacement emitted when both operands are known as floats (rounded
+    /// single-precision results or shadowed lfs values, see
+    /// <c>CxxLinearCodeGenerator.KnownSingleFpr.cs</c>), taking the two doubles and then the two floats.
     /// </param>
     /// <param name="SingleMultiplierHelper">
     /// Replacement emitted when the multiplier (argument position 1) is known single.
@@ -565,10 +566,10 @@ public sealed partial class CxxLinearCodeGenerator
             specs, "PPC_FMULS", "PPC_FMULSNONI",
             "PpcFmulsInline", "PpcFmulsNoNiInline", 0, 1);
         AddRoundedBinary(specs, "PPC_FDIVS", "PPC_FDIVSNONI", "/");
-        AddKnownSingle(specs, "PPC_FADDS", "PpcFaddsKnownSingleInline", null);
-        AddKnownSingle(specs, "PPC_FSUBS", "PpcFsubsKnownSingleInline", null);
-        AddKnownSingle(specs, "PPC_FMULS", "PpcFmulsKnownSingleInline", "PpcFmulsSingleMultiplierInline");
-        AddKnownSingle(specs, "PPC_FDIVS", "PpcFdivsKnownSingleInline", null);
+        AddKnownSingle(specs, "PPC_FADDS", "PpcFaddsSingleInline", null);
+        AddKnownSingle(specs, "PPC_FSUBS", "PpcFsubsSingleInline", null);
+        AddKnownSingle(specs, "PPC_FMULS", "PpcFmulsSingleInline", "PpcFmulsSingleMultiplierInline");
+        AddKnownSingle(specs, "PPC_FDIVS", "PpcFdivsSingleInline", null);
 
         AddHelper(specs, "PPC_FSQRT", "std::sqrt", 0);
         AddHelper(specs, "PPC_FMADD", "PpcFmaddInline", 0, 1, 2);

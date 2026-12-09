@@ -372,6 +372,8 @@ public sealed partial class CxxLinearCodeGenerator
         var knownSingleFacts = resumableBody || needsInstructionContinuationLabels
             ? KnownSingleFprFacts.None
             : ComputeKnownSingleFprFacts(func, cfg);
+        // FPR float shadows (KnownSingleFpr.cs) exist only where the facts that read them do.
+        var fprShadowMask = knownSingleFacts.Enabled ? CollectFprShadowMask(func) : 0u;
         var nextBlockLabels = BuildNextBlockLabelMap(func);
         var knownConstants = BuildKnownUIntConstants(func);
         // Burst coalescing is planned once against the final IR so every
@@ -413,6 +415,8 @@ public sealed partial class CxxLinearCodeGenerator
             var previousFifoBurstSlot = _activeGpuFifoBurstSlot;
             var previousHoistedGqrIndices = _hoistedGqrIndices;
             var previousExitRestoredGprMask = _exitRestoredGprMask;
+            var previousFprShadowMask = _fprShadowMask;
+            _fprShadowMask = fprShadowMask;
             _exitRestoredGprMask = exitRestoredGprMask;
             var previousFlatReadStoreProofs = _flatReadStoreProofs;
             _activeResidency = residency;
@@ -442,6 +446,13 @@ public sealed partial class CxxLinearCodeGenerator
                 foreach (var resolve in guestRangeResolves)
                 {
                     body.AppendLine($"    uint8_t* {resolve.Destination} = nullptr;");
+                }
+                for (var fpr = 0; fpr < 32; fpr++)
+                {
+                    if ((fprShadowMask & (1u << fpr)) != 0)
+                    {
+                        body.AppendLine($"    float {FprShadowName(fpr)} = 0.0f;");
+                    }
                 }
                 foreach (var guard in gqrEntryGuards)
                 {
@@ -704,6 +715,7 @@ public sealed partial class CxxLinearCodeGenerator
                 _activeGpuFifoBurstSlot = previousFifoBurstSlot;
                 _hoistedGqrIndices = previousHoistedGqrIndices;
                 _exitRestoredGprMask = previousExitRestoredGprMask;
+                _fprShadowMask = previousFprShadowMask;
                 _flatReadStoreProofs = previousFlatReadStoreProofs;
             }
         }
