@@ -1,7 +1,7 @@
 // Hang reports for the Wii U build (debugging aid).
 //
 // When sd:/wiiu/apps/Wiicompiled/hang_report exists, a background thread writes every Cafe OS
-// thread's program counter, link register and stack back chain to the system log every ten
+// thread's program counter, link register and stack back chain to stderr every ten
 // seconds. Cemu shows that log in log.txt; powerpc-eabi-addr2line -f -C -e WiiCompiled.elf
 // turns the addresses into functions. Nothing runs when the file is absent.
 #include <coreinit/debug.h>
@@ -9,10 +9,14 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <thread>
 
 namespace {
+
+// stderr, so the reports also reach the UDP console mirror (OSReport does not).
+#define HANG_LOG(...) std::fprintf(stderr, __VA_ARGS__)
 
 constexpr int kMaxFrames = 24;
 constexpr auto kInterval = std::chrono::seconds(10);
@@ -26,7 +30,7 @@ bool InStack(const OSThread* thread, uint32_t address) {
 void ReportThread(OSThread* thread, bool self) {
     const char* name = OSGetThreadName(thread);
     const OSContext& context = thread->context;
-    OSReport("[hang] thread %p '%s' core-affinity=%x prio=%d state=%d%s pc=%08x lr=%08x sp=%08x\n",
+    HANG_LOG("[hang] thread %p '%s' core-affinity=%x prio=%d state=%d%s pc=%08x lr=%08x sp=%08x\n",
              thread, name ? name : "?", static_cast<unsigned>(thread->attr), thread->priority,
              static_cast<int>(thread->state), self ? " (reporter)" : "", context.srr0, context.lr,
              context.gpr[1]);
@@ -50,7 +54,7 @@ void ReportThread(OSThread* thread, bool self) {
         frame = next;
     }
     if (length != 0) {
-        OSReport("[hang]   frames:%s\n", line);
+        HANG_LOG("[hang]   frames:%s\n", line);
     }
 }
 
@@ -64,7 +68,7 @@ void ReportAllThreads() {
     for (OSThread* thread = head; thread != nullptr && count < 64; thread = thread->activeLink.next, ++count) {
         ReportThread(thread, thread == self);
     }
-    OSReport("[hang] %d thread(s)\n", count);
+    HANG_LOG("[hang] %d thread(s)\n", count);
 }
 
 struct HangReporter {

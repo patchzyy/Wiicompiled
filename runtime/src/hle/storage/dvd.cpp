@@ -12,6 +12,9 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 #include "ppc_runtime.h"
 #include "recomp_mod_loader.h"
 #include "runtime_config.h"
+#if defined(__WIIU__)
+#include <coreinit/filesystem.h>
+#endif
 #include "runtime_log.h"
 #include "runtime_product.h"
 
@@ -497,6 +500,52 @@ static void WalkDirectory(const fs::path& root, bool recursive, bool announceErr
     }
 }
 
+#if defined(__WIIU__)
+// Lists the files under `root` with their sizes straight from FSReadDir. A stat() per file
+// is slow on the SD card: FAT has to search the directory for every name, so the disc
+// scan grew with the square of the directory size and took minutes. Returns false when
+// the FS client can't be set up, so the caller falls back to std::filesystem.
+template <typename Visit>
+static bool WalkDirectoryWithSizes(const fs::path& root, bool recursive, Visit&& visit) {
+    static FSClient client;
+    static bool clientReady = false;
+    if (!clientReady) {
+        FSInit();
+        if (FSAddClient(&client, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) {
+            return false;
+        }
+        clientReady = true;
+    }
+    FSCmdBlock block;
+    FSInitCmdBlock(&block);
+
+    std::vector<fs::path> pending{root};
+    while (!pending.empty()) {
+        const fs::path dir = std::move(pending.back());
+        pending.pop_back();
+        FSDirectoryHandle handle;
+        if (FSOpenDir(&client, &block, HostPathText(dir).c_str(), &handle, FS_ERROR_FLAG_ALL) !=
+            FS_STATUS_OK) {
+            RT_LOG(RT_TAG_DVD) << "WARNING: cannot enumerate " << HostPathText(dir) << std::endl;
+            continue;
+        }
+        FSDirectoryEntry entry;
+        while (FSReadDir(&client, &block, handle, &entry, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
+            fs::path path = dir / entry.name;
+            if (entry.info.flags & FS_STAT_DIRECTORY) {
+                if (recursive) {
+                    pending.push_back(std::move(path));
+                }
+            } else {
+                visit(path, entry.info.size);
+            }
+        }
+        FSCloseDir(&client, &block, handle, FS_ERROR_FLAG_ALL);
+    }
+    return true;
+}
+#endif
+
 // Helper: Scan directory and build file index.
 // addNewFiles=false is Riivolution's create="false": only files already on
 // the disc may be replaced, nothing new is added.
@@ -507,23 +556,10 @@ static void ScanDirectory(const fs::path& root, const std::string& virtualPrefix
         return;
     }
 
-    const auto registerEntry = [&](const fs::directory_entry& entry) {
-        std::error_code entryEc;
-        if (!entry.is_regular_file(entryEc) || entryEc) {
-            return;
-        }
-
-        const std::uintmax_t size = fs::file_size(entry.path(), entryEc);
-        if (entryEc) {
-            RT_LOG(RT_TAG_DVD) << "WARNING: skipping " << HostPathText(entry.path()) << ": "
-                      << entryEc.message() << std::endl;
-            return;
-        }
-
+    const auto registerFile = [&](const fs::path& path, std::uintmax_t size) {
         // lexically_relative, not fs::relative: the latter canonicalizes both paths, which
-        // costs a stat per path component. On the Wii U SD card that made the disc scan
-        // take minutes.
-        const fs::path relative = entry.path().lexically_relative(root);
+        // costs a stat per path component.
+        const fs::path relative = path.lexically_relative(root);
         if (relative.empty()) {
             return;
         }
@@ -536,9 +572,27 @@ static void ScanDirectory(const fs::path& root, const std::string& virtualPrefix
         if (!addNewFiles && !DvdEntryExists(dvdPath)) {
             return;
         }
-        RegisterFileEntry(std::move(dvdPath), entry.path(), static_cast<uint32_t>(size));
+        RegisterFileEntry(std::move(dvdPath), path, static_cast<uint32_t>(size));
     };
 
+#if defined(__WIIU__)
+    if (WalkDirectoryWithSizes(root, recursive, registerFile)) {
+        return;
+    }
+#endif
+    const auto registerEntry = [&](const fs::directory_entry& entry) {
+        std::error_code entryEc;
+        if (!entry.is_regular_file(entryEc) || entryEc) {
+            return;
+        }
+        const std::uintmax_t size = fs::file_size(entry.path(), entryEc);
+        if (entryEc) {
+            RT_LOG(RT_TAG_DVD) << "WARNING: skipping " << HostPathText(entry.path()) << ": "
+                      << entryEc.message() << std::endl;
+            return;
+        }
+        registerFile(entry.path(), size);
+    };
     WalkDirectory(root, recursive, /*announceErrors=*/true, registerEntry);
 }
 
