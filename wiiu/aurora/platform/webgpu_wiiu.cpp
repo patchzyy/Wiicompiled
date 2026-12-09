@@ -58,8 +58,9 @@ wgpu::Instance g_instance;
 wgpu::AdapterInfo g_adapterInfo;
 // Core features need storage buffers in vertex shaders, which Latte does not have.
 bool g_hasCoreFeatures = false;
-// BCn and channel swizzles exist on GX2 but are not wired up yet; dual-source blending does not exist.
-bool g_bcTexturesSupported = false;
+// Latte samples BC1 natively: CMPR textures are repacked to it (see compat/cmpr_bc1.hpp).
+// Channel swizzles exist on GX2 but are not wired up yet; dual-source blending does not exist.
+bool g_bcTexturesSupported = true;
 bool g_astcTexturesSupported = false;
 bool g_textureComponentSwizzleSupported = false;
 bool g_dualSourceBlendingSupported = false;

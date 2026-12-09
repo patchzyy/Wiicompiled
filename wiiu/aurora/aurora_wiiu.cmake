@@ -37,13 +37,15 @@ set(MKW_AURORA_WIIU_DEFINITIONS AURORA TARGET_PC=1 AURORA_ENABLE_GX
 # (read_bits) already compares against std::endian::native and is left alone.
 set(MKW_AURORA_WIIU_LIB "${CMAKE_BINARY_DIR}/aurora-wiiu/lib")
 set(_mkw_be_files gx/fifo.hpp gx/fifo.cpp gx/texture.cpp gfx/texture_convert.cpp)
+set(_mkw_cmpr_files gfx/texture_convert.hpp)
 file(GLOB_RECURSE _mkw_aurora_lib_files RELATIVE "${MKW_AURORA_DIR}/lib" "${MKW_AURORA_DIR}/lib/*")
 foreach(_file IN LISTS _mkw_aurora_lib_files)
     set(_src "${MKW_AURORA_DIR}/lib/${_file}")
     set(_dst "${MKW_AURORA_WIIU_LIB}/${_file}")
     list(FIND _mkw_be_files "${_file}" _be_index)
+    list(FIND _mkw_cmpr_files "${_file}" _cmpr_index)
     if(_file STREQUAL "internal.hpp" OR _file STREQUAL "gfx/tex_copy_conv.cpp" OR _file STREQUAL "gfx/resources.hpp"
-       OR NOT _be_index EQUAL -1)
+       OR NOT _be_index EQUAL -1 OR NOT _cmpr_index EQUAL -1)
         file(READ "${_src}" _content)
         if(_file STREQUAL "gfx/resources.hpp")
             # Aurora sizes its per-frame buffers for PC games; with six staging copies they took
@@ -64,6 +66,17 @@ foreach(_file IN LISTS _mkw_aurora_lib_files)
                 endif()
                 string(REPLACE "${_old}" "${_new}" _content "${_content}")
             endforeach()
+        elseif(_file STREQUAL "gfx/texture_convert.hpp")
+            # CMPR becomes BC1 when the device samples BC1 (compat/cmpr_bc1.hpp).
+            string(REPLACE "\r\n" "\n" _content "${_content}")
+            set(_cmpr_old "  case GX_TF_BC1_PC:\n    return uses_direct_texture_upload(gxFormat)")
+            string(FIND "${_content}" "${_cmpr_old}" _at)
+            if(_at EQUAL -1)
+                message(FATAL_ERROR "aurora_wiiu.cmake: to_wgpu in lib/${_file} changed; update the patch")
+            endif()
+            string(REPLACE "${_cmpr_old}"
+                "  case GX_TF_CMPR:\n    return webgpu::g_bcTexturesSupported ? wgpu::TextureFormat::BC1RGBAUnorm : wgpu::TextureFormat::RGBA8Unorm;\n${_cmpr_old}"
+                _content "${_content}")
         elseif(_file STREQUAL "gfx/tex_copy_conv.cpp")
             # The EFB copy shader returns early from inside a branch on a uniform. Compiled for
             # Latte, that shader gave the display copy a red channel mixed with blue (Mario's
@@ -99,6 +112,15 @@ foreach(_file IN LISTS _mkw_aurora_lib_files)
             endif()
             string(REPLACE "bswap(" "mkw_be_swap(" _content "${_content}")
             if(_file STREQUAL "gfx/texture_convert.cpp")
+                set(_cmpr_case "  case GX_TF_CMPR:\n    converted = BuildRGBA8FromCMPR(width, height, mips, data);")
+                string(FIND "${_content}" "${_cmpr_case}" _at)
+                if(_at EQUAL -1)
+                    message(FATAL_ERROR "aurora_wiiu.cmake: CMPR case in lib/${_file} changed; update the patch")
+                endif()
+                string(REPLACE "${_cmpr_case}"
+                    "  case GX_TF_CMPR:\n    if (webgpu::g_bcTexturesSupported) {\n      converted = ByteBuffer{mkw::cmpr::bc1_size(width, height, mips)};\n      mkw::cmpr::cmpr_to_bc1(converted.data(), data.data(), data.size(), width, height, mips);\n      break;\n    }\n    converted = BuildRGBA8FromCMPR(width, height, mips, data);"
+                    _content "${_content}")
+                string(REPLACE "#include \"texture_convert.hpp\"" "#include \"texture_convert.hpp\"\n#include <cmpr_bc1.hpp>" _content "${_content}")
                 # IA8 texels (and IA8 palettes) are an alpha byte followed by an intensity
                 # byte; the decoder reads them as a host-endian u16, which only gives the
                 # intensity in the high byte on a little-endian host.
