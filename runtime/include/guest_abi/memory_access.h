@@ -790,9 +790,10 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat64(uint32_t address, double value)
 
 } // namespace MemoryInline
 
-#if defined(MKW_GUEST_FLAT_NO_FIXED_BASE)
-// No flat view: every translated load and store comes through Memory::Read*/Write*, so they must
-// inline into the translated code rather than cost a call (and the register spills around it).
+#if defined(MKW_GUEST_FLAT_NO_FIXED_BASE) && defined(MKW_MEMORY_INLINE_ENTRIES)
+// No flat view: every translated load and store comes through Memory::Read*/Write*. Inlining
+// them saves a call per access but grows translated code by about a third, which takes the
+// Wii U image past the loader's code-size limit, so it is opt-in.
 #define MKW_MEMORY_ENTRY MKW_MEMORY_FORCE_INLINE
 #else
 #define MKW_MEMORY_ENTRY inline
