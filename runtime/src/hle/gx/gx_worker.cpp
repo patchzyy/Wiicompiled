@@ -206,6 +206,7 @@ void ReplayFifo(void* payload) {
 
 void WorkerMain() {
     detail::t_onWorker = true;
+    detail::t_inlineDepth = 1; // never deferred; ShouldDefer reads only the depth
 #if MKW_EMULATED_TLS
     // Registered while this thread runs, so its thread-local lookups skip the OS call.
     MkwTls::RegisterCurrentThreadStack();

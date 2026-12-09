@@ -24,7 +24,11 @@ struct StackRange {
 constexpr uint32_t kMaxStacks = 64;
 StackRange g_stacks[kMaxStacks];
 std::atomic<uint32_t> g_stackCount{0};
-std::atomic<uint32_t> g_stackHint{0};
+// Last slot that matched, per 64 KiB of stack address. Threads on other cores look up their own
+// stacks at the same time, so one shared hint kept being overwritten and every lookup scanned.
+constexpr uint32_t kHintShift = 16;
+constexpr uint32_t kHintCount = 256;
+std::atomic<uint8_t> g_stackHints[kHintCount]{};
 std::mutex g_stackMutex;
 
 void** BlockFromOs() noexcept {
@@ -56,14 +60,15 @@ inline void** Match(const StackRange& range, uintptr_t sp) noexcept {
 void** CurrentBlock() noexcept {
     const uintptr_t sp = StackPointer();
     const uint32_t count = g_stackCount.load(std::memory_order_acquire);
-    const uint32_t hint = g_stackHint.load(std::memory_order_relaxed);
+    std::atomic<uint8_t>& hintSlot = g_stackHints[(sp >> kHintShift) & (kHintCount - 1u)];
+    const uint32_t hint = hintSlot.load(std::memory_order_relaxed);
     if (hint < count) {
         if (void** block = Match(g_stacks[hint], sp)) [[likely]]
             return block;
     }
     for (uint32_t i = 0; i < count; ++i) {
         if (void** block = Match(g_stacks[i], sp)) {
-            g_stackHint.store(i, std::memory_order_relaxed);
+            hintSlot.store(static_cast<uint8_t>(i), std::memory_order_relaxed);
             return block;
         }
     }

@@ -45,7 +45,9 @@ inline bool Active() noexcept { return detail::g_active.load(std::memory_order_r
 inline bool OnWorker() noexcept { return detail::t_onWorker; }
 // True when a GX entry point on this thread must be recorded instead of executed.
 inline bool ShouldDefer() noexcept {
-    return Active() && !detail::t_onWorker && detail::t_inlineDepth == 0;
+    // The worker runs with a nonzero inline depth (see WorkerMain), so one thread-local read
+    // covers both conditions.
+    return Active() && detail::t_inlineDepth == 0;
 }
 
 template <typename F>
