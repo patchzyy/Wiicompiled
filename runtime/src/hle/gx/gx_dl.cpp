@@ -9,6 +9,9 @@
 #include <new>
 #include <optional>
 
+static_assert(GxVtxShadow::kMaxWorkerCachedListBytes == GxDisplayListScanCache::kMaxSourceBytes,
+              "the vertex-table copy compares the lists this cache skips by write generation only");
+
 namespace aurora::gx::fifo {
 bool in_display_list();
 bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, uint16_t vtxCount,

@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include <xxhash.h>
+
 // Game-thread copy of the vertex descriptor and attribute-format tables, so GXGetVtxDesc and
 // GXGetVtxAttrFmt can answer without draining the GX worker.
 //
@@ -150,6 +152,9 @@ inline bool AnyVtxTableCommandBytes(const uint8_t* bytes, uint32_t size) {
 
 inline constexpr uint32_t kMaxListMemoWrites = 6;
 
+// Size of the FIFO parser's command buffer (HleGxState::fifoBytes).
+inline constexpr uint32_t kFifoParserBufferBytes = 4096;
+
 // What walking a list found, enough to replay it while its bytes stay the same (ListMemo).
 struct ListWalk {
     // The vertex bytes each format in `drawn` was framed with. Only meaningful without `writes`.
@@ -238,54 +243,81 @@ inline bool ApplyListToVtxTables(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][2
     return true;
 }
 
+// Largest list the worker's scan cache keeps (GxDisplayListScanCache::kMaxSourceBytes).
+inline constexpr uint32_t kMaxWorkerCachedListBytes = 64u * 1024u;
+
 // Lists the game thread has walked, so a list called again need not be read again. An entry holds
 // a list framed to its end that either loads no VCD/VAT register, so leaves the tables alone
-// wherever its draws are framed as before, or draws nothing, so always applies the same loads. Its
-// bytes count as unchanged while no write notification lands on them (GxGuestWrite), the contract
-// the worker's own list cache trusts.
+// wherever its draws are framed as before, or draws nothing, so always applies the same loads.
+// A list with draws that the worker's scan cache can hold counts as unchanged while no write
+// notification lands on it (GxGuestWrite), the contract that cache trusts when it replays the
+// list's CP loads. The worker reads every other list again on each call, so those are compared by
+// a digest of their bytes.
 class ListMemo {
 public:
-    struct Entry {
+    // One cache line each, so a hit on the first way reads one line.
+    struct alignas(64) Entry {
         uint32_t addr = 0;
         uint32_t size = 0;
-        uint64_t generation = GxGuestWrite::kUntracked;
-        uint16_t vertexBytes[8]{};
+        // The write generation the list was read at or, with byDigest, the digest of its bytes.
+        uint64_t stamp = GxGuestWrite::kUntracked;
+        uint8_t vertexBytes[8]{};
         uint8_t drawn = 0;
         uint8_t writes = 0;
+        bool byDigest = false;
         uint8_t writeRegs[kMaxListMemoWrites]{};
         uint32_t writeValues[kMaxListMemoWrites]{};
     };
 
+    static bool ComparesByDigest(uint32_t size, uint8_t drawn) {
+        return drawn == 0 || size > kMaxWorkerCachedListBytes;
+    }
+
     // The generation is sampled before the list is read, so a write landing after it misses.
-    const Entry* Find(uint32_t addr, uint32_t size, uint64_t generation) {
-        if (m_entries.empty() || generation == GxGuestWrite::kUntracked) {
+    const Entry* Find(uint32_t addr, uint32_t size, uint64_t generation, const uint8_t* bytes) {
+        if (m_entries.empty()) {
             return nullptr;
         }
         Entry* set = &m_entries[Set(addr, size) * kWays];
         for (uint32_t way = 0; way < kWays; ++way) {
-            if (set[way].addr == addr && set[way].size == size && set[way].generation == generation) {
-                // The way used last comes first, so storing a list evicts the other one.
-                if (way != 0) {
-                    std::swap(set[0], set[way]);
-                }
-                return &set[0];
+            Entry& entry = set[way];
+            if (entry.addr != addr || entry.size != size) {
+                continue;
             }
+            // Store keeps one entry per list, so this is the only candidate.
+            const bool same = entry.byDigest ? bytes != nullptr && XXH3_64bits(bytes, size) == entry.stamp
+                                             : generation != GxGuestWrite::kUntracked && entry.stamp == generation;
+            if (!same) {
+                return nullptr;
+            }
+            // The way used last comes first, so storing a list evicts the other one.
+            if (way != 0) {
+                std::swap(set[0], set[way]);
+            }
+            return &set[0];
         }
         return nullptr;
     }
 
-    void Store(uint32_t addr, uint32_t size, uint64_t generation, const ListWalk& walk) {
-        if (generation == GxGuestWrite::kUntracked || !walk.framedAll || walk.writes > kMaxListMemoWrites ||
-            (walk.writes != 0 && walk.drawn != 0)) {
+    void Store(uint32_t addr, uint32_t size, uint64_t generation, const uint8_t* bytes, const ListWalk& walk) {
+        if (!walk.framedAll || walk.writes > kMaxListMemoWrites || (walk.writes != 0 && walk.drawn != 0)) {
             return;
         }
-        Entry entry{addr, size, generation};
+        Entry entry{addr, size};
+        entry.byDigest = ComparesByDigest(size, walk.drawn);
+        if (entry.byDigest) {
+            entry.stamp = XXH3_64bits(bytes, size);
+        } else if (generation != GxGuestWrite::kUntracked) {
+            entry.stamp = generation;
+        } else {
+            return;
+        }
         for (uint32_t vf = 0; vf < 8; ++vf) {
             if ((walk.drawn & (1u << vf)) != 0) {
-                if (walk.vertexBytes[vf] > UINT16_MAX) {
+                if (walk.vertexBytes[vf] > UINT8_MAX) {
                     return;
                 }
-                entry.vertexBytes[vf] = static_cast<uint16_t>(walk.vertexBytes[vf]);
+                entry.vertexBytes[vf] = static_cast<uint8_t>(walk.vertexBytes[vf]);
             }
         }
         entry.drawn = walk.drawn;
@@ -364,9 +396,14 @@ public:
 
     // One gather-pipe write: the low `size` bytes of `value`, big-endian, as HleFifoWrite sees it.
     void FifoWrite(uint32_t value, uint32_t size) {
+        size = size == 0 || size > 4 ? 4u : size;
+        // Vertex data that leaves part of the payload outstanding only counts it down.
+        if (m_payloadBytes > size) {
+            m_payloadBytes -= size;
+            return;
+        }
         uint8_t bytes[4];
         BigEndian::Write32(bytes, value);
-        size = size == 0 || size > 4 ? 4u : size;
         FifoBytes(bytes + 4 - size, size);
     }
 
@@ -380,14 +417,14 @@ public:
                 i += take;
                 m_parserIdle = m_payloadBytes == 0;
             } else if (m_cmdNeed != 0) {
+                // Only the first bytes are kept; the rest of an XF load is skipped whole.
+                const uint32_t take = std::min(m_cmdNeed - m_cmdLen, count - i);
                 if (m_cmdLen < sizeof(m_cmd)) {
-                    m_cmd[m_cmdLen++] = bytes[i++];
-                } else {
-                    // Only the first bytes are kept; the rest of an XF load is skipped whole.
-                    const uint32_t take = std::min(m_cmdNeed - m_cmdLen, count - i);
-                    m_cmdLen += take;
-                    i += take;
+                    std::memcpy(m_cmd + m_cmdLen, bytes + i,
+                                std::min<uint32_t>(take, static_cast<uint32_t>(sizeof(m_cmd)) - m_cmdLen));
                 }
+                m_cmdLen += take;
+                i += take;
                 if (m_cmdLen == m_cmdNeed) {
                     CommandBytesArrived();
                 }
@@ -411,13 +448,15 @@ public:
             return;
         }
         const uint64_t generation = GxGuestWrite::GenerationForRange(addr, size);
-        if (const ListMemo::Entry* entry = m_memo.Find(addr, size, generation); entry != nullptr && Replay(*entry)) {
+        const auto* bytes = static_cast<const uint8_t*>(GuestToHostPtr(addr, size));
+        if (const ListMemo::Entry* entry = m_memo.Find(addr, size, generation, bytes);
+            entry != nullptr && Replay(*entry)) {
             return;
         }
         ListWalk walk;
-        CallDisplayList(static_cast<const uint8_t*>(GuestToHostPtr(addr, size)), size, walk);
+        CallDisplayList(bytes, size, walk);
         if (m_valid) {
-            m_memo.Store(addr, size, generation, walk);
+            m_memo.Store(addr, size, generation, bytes, walk);
         }
     }
 
@@ -486,6 +525,11 @@ private:
         const uint8_t opcode = cmd & GxCmd::GX_OPCODE_MASK_CMD;
         if (opcode == GxCmd::GX_LOAD_XF_REG_CMD && m_cmdNeed == 5) {
             m_cmdNeed = 5 + 4 * (static_cast<uint32_t>(GxStream::ReadBE16(m_cmd + 1)) + 1);
+            // The parser buffers a split XF load whole, with up to three bytes of the write that
+            // ends it; a longer one overflows its buffer, which drops it and frames the rest anew.
+            if (m_cmdNeed > kFifoParserBufferBytes - 3) {
+                Invalidate();
+            }
             return;
         }
         m_cmdLen = 0;

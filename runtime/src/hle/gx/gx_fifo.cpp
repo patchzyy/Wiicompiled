@@ -10,6 +10,8 @@ using namespace GxCmd;
 using namespace GxStream;
 
 HleGxState g_hleGxState;
+static_assert(sizeof(HleGxState::fifoBytes) == GxVtxShadow::kFifoParserBufferBytes,
+              "the vertex-table copy frames split XF loads against this buffer size");
 
 namespace aurora::gx::fifo {
 bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, uint16_t vtxCount,

@@ -740,6 +740,33 @@ TEST_F(RuntimeVtxShadowTest, RememberedLoadListsApplyTheirLoadsAgain) {
     EXPECT_FALSE(tracker.Valid());
 }
 
+TEST_F(RuntimeVtxShadowTest, RememberedListsWithoutDrawsAreComparedByTheirBytes) {
+    // The worker reads a list without draws again on every call, so the copy does too: a VCD load
+    // written into an all-NOP list without a write notification is applied.
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+    const std::vector<u8> nops(32, 0x00);
+    const uint32_t addr = PlaceList(0x800, nops);
+    Tracker tracker;
+    resync(tracker);
+    tracker.CallGuestDisplayList(addr, 32);
+    tracker.CallGuestDisplayList(addr, 32);
+    expect_matches_worker(tracker);
+    std::vector<u8> loads;
+    Append(loads, CpLoad(0x50, static_cast<u32>(GX_INDEX8) << 9));
+    loads.resize(32, 0x00);
+    PlaceList(0x800, loads);
+    tracker.CallGuestDisplayList(addr, 32);
+    GxCpDecode::ApplyCpRegWrite(0x50, static_cast<u32>(GX_INDEX8) << 9);
+    EXPECT_TRUE(tracker.Valid());
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX8);
+    expect_matches_worker(tracker);
+    // Put back, the list is remembered again by its bytes, whatever the write generation says.
+    PlaceList(0x800, nops);
+    GxGuestWrite::NotifyWrite(addr, 32);
+    tracker.CallGuestDisplayList(addr, 32);
+    expect_matches_worker(tracker);
+}
+
 TEST_F(RuntimeVtxShadowTest, LongXfLoadsEndWhereTheParserEndsThem) {
     // A 3x4 matrix load, its data shaped like VCD loads, then a real one, word by word and in
     // bursts split inside the matrix.
@@ -764,6 +791,34 @@ TEST_F(RuntimeVtxShadowTest, LongXfLoadsEndWhereTheParserEndsThem) {
         EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_POS], GX_INDEX8);
         expect_matches_worker(tracker);
     }
+}
+
+TEST_F(RuntimeVtxShadowTest, XfLoadsLongerThanTheParserBufferInvalidate) {
+    // A split XF load the parser cannot buffer whole: it drops it, then reads the rest as commands.
+    const u32 words = GxVtxShadow::kFifoParserBufferBytes / 4;
+    std::vector<u8> stream{0x10, static_cast<u8>((words - 1) >> 8), static_cast<u8>(words - 1), 0x00, 0x00};
+    for (u32 word = 0; word < words; ++word) {
+        Append(stream, {0x08, 0x50, 0x00, 0x00});
+    }
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_F32, 0}}});
+    Tracker tracker;
+    resync(tracker);
+    fifo_bytes(tracker, stream, 4);
+    EXPECT_FALSE(tracker.Valid());
+
+    // The longest load the parser still buffers keeps the copy valid.
+    const u32 fits = (GxVtxShadow::kFifoParserBufferBytes - 3 - 5) / 4;
+    std::vector<u8> shorter{0x10, static_cast<u8>((fits - 1) >> 8), static_cast<u8>(fits - 1), 0x00, 0x00};
+    for (u32 word = 0; word < fits; ++word) {
+        Append(shorter, {0x08, 0x50, 0x00, 0x00});
+    }
+    reset_runtime();
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_F32, 0}}});
+    resync(tracker);
+    fifo_bytes(tracker, shorter, 4);
+    EXPECT_TRUE(tracker.Valid());
+    EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+    expect_matches_worker(tracker);
 }
 
 TEST_F(RuntimeVtxShadowTest, RawDrawXfAndArrayLoadsFrameLikeTheParser) {
