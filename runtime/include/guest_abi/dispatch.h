@@ -8,6 +8,7 @@
 #include "isa/ppc_isa_cr.h"
 
 #include <array>
+#include <utility>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -227,24 +228,30 @@ public:
         if (!cpu_) {
             return;
         }
-        for (size_t i = 0; i < saved_.size(); ++i) {
-            saved_[i] = cpu_->gpr[14 + i];
-        }
+        CopyHalves(saved_.data(), &cpu_->gpr[14]);
     }
 
     ~PpcNonvolatileGprGuard() noexcept {
         if (!cpu_) {
             return;
         }
-        for (size_t i = 0; i < saved_.size(); ++i) {
-            cpu_->gpr[14 + i] = saved_[i];
-        }
+        CopyHalves(&cpu_->gpr[14], saved_.data());
     }
 
     PpcNonvolatileGprGuard(const PpcNonvolatileGprGuard&) = delete;
     PpcNonvolatileGprGuard& operator=(const PpcNonvolatileGprGuard&) = delete;
 
 private:
+    // Straight-line word copies: GCC turned the 18-word loop (and any memcpy of it) into a call
+    // to memcpy, most of this guard's cost around hot HLE calls such as OSLockMutex.
+    template <size_t... I>
+    static void CopyWords(uint32_t* dst, const uint32_t* src, std::index_sequence<I...>) noexcept {
+        ((dst[I] = src[I]), ...);
+    }
+    static void CopyHalves(uint32_t* dst, const uint32_t* src) noexcept {
+        CopyWords(dst, src, std::make_index_sequence<18>{});
+    }
+
     CpuContext* cpu_ = nullptr;
     // Left uninitialized: enabled writes all 18 slots before reading them, disabled reads none,
     // so skipping the zero-fill saves 72 bytes of stack work on the common disabled hot path.
