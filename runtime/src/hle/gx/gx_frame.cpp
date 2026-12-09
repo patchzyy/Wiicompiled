@@ -90,7 +90,7 @@ void BeginNextAuroraFrameWithRetry(std::chrono::milliseconds timeout) {
     ++s_beginExpiredLogCount;
 }
 
-void EnsureAuroraFrameForFifo() {
+void EnsureAuroraFrameForFifoSlow() {
     // The game thread can't see where draws start in recorded FIFO bytes, so any write may begin the
     // frame. A failed begin is only retried once the next frame is presented.
     static int s_attemptedFrame = -1;

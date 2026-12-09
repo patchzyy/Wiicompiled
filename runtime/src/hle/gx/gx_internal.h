@@ -314,7 +314,13 @@ void EndDisplayListRecording();
 void WriteDisplayListData(uint32_t val, uint32_t sizeBytes);
 void BeginNextAuroraFrameWithRetry(std::chrono::milliseconds timeout = std::chrono::milliseconds(100));
 void EnsureAuroraFrameActive();
-void EnsureAuroraFrameForFifo();
+void EnsureAuroraFrameForFifoSlow();
+// Runs before every recorded FIFO write; the frame is almost always active already.
+inline void EnsureAuroraFrameForFifo() {
+    if (!g_auroraFrameActive.load(std::memory_order_acquire)) {
+        EnsureAuroraFrameForFifoSlow();
+    }
+}
 // Array base/stride as last set through GXSetArray on the game thread.
 bool ApiVtxArray(uint32_t attr, uint32_t& base, uint32_t& stride);
 
