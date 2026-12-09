@@ -221,6 +221,42 @@ int CheckStoreBits(bool niActive)
     return failures;
 }
 
+MKW_TEST_NOINLINE double WidenSingle(uint32_t bits) { return PpcWidenSingleBitsInline(bits); }
+
+// lfs widening: the host-conversion fast path with its cold exact path must give the all-integer
+// reference PpcConvertToDoubleBitsInline bit for bit, in the FP mode it runs under. Every fraction
+// of both signs is checked for the exponents on either side of the classify boundaries (subnormals
+// and zeros, the smallest normals, 1.0, the largest normals, Inf/NaN with every payload), and every
+// other exponent with sampled fractions.
+int CheckWidening(bool niActive)
+{
+    int failures = 0;
+    uint64_t specials = 0;
+    const auto check = [&](uint32_t bits) {
+        const uint64_t expected = PpcConvertToDoubleBitsInline(bits);
+        const uint64_t actual = PpcBitCastToU64Inline(WidenSingle(bits));
+        if (expected != actual && failures++ < 8)
+            std::fprintf(stderr, "widen NI=%d bits=%08x expected=%016llx actual=%016llx\n",
+                         niActive ? 1 : 0, bits, static_cast<unsigned long long>(expected),
+                         static_cast<unsigned long long>(actual));
+        if (!PpcSingleBitsWidenOnHostInline(bits))
+            ++specials;
+    };
+    for (uint32_t exponent : {0u, 1u, 2u, 127u, 253u, 254u, 255u})
+        for (uint32_t low = 0; low < (1u << 24); ++low)
+            check(((low >> 23) << 31) | (exponent << 23) | (low & 0x7FFFFFu));
+    // Exactly the subnormals (2 * (2^23 - 1)) and the Inf/NaN patterns (2 * 2^23) took the cold path.
+    if (specials != 2ull * ((1ull << 23) - 1) + 2ull * (1ull << 23)) {
+        std::fprintf(stderr, "widen NI=%d: %llu patterns took the exact path\n", niActive ? 1 : 0,
+                     static_cast<unsigned long long>(specials));
+        ++failures;
+    }
+    for (uint32_t exponent = 3; exponent < 253; ++exponent)
+        for (int i = 0; i < 65536; ++i)
+            check((NextRandom() & 0x807FFFFFu) | (exponent << 23));
+    return failures;
+}
+
 // frsqrte before its positive-normal fast path, kept as the reference the fast path must match.
 uint64_t ReferenceFrsqrteBits(uint64_t input)
 {
@@ -300,6 +336,7 @@ int main()
         }
         failures += CheckSingleMultiplier(loaded, niActive);
         failures += CheckStoreBits(niActive);
+        failures += CheckWidening(niActive);
     }
     MkwRestoreHostMxcsr(savedControl);
     failures += CheckFrsqrte();

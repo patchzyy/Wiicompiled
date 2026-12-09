@@ -1073,6 +1073,43 @@ inline uint64_t PpcConvertToDoubleBitsInline(uint32_t value)
     return ((x & 0xC0000000ULL) << 32) | z | ((x & 0x3FFFFFFFULL) << 29);
 }
 
+// Exact lfs widening for the singles one cvtss2sd cannot take: denormals (host DAZ would flush
+// them under FPSCR[NI]) and Inf/NaN (the host would quiet a signaling NaN). Out of line and cold so
+// each lfs site carries only a call; on x86-64 it preserves every register, so that call does not
+// make the caller spill or prefer callee-saved registers on the hot path. Inline (one COMDAT copy)
+// so every target that includes this header links it without another source file.
+#if defined(__x86_64__) && defined(__clang__)
+#define MKW_PPC_WIDEN_SPECIAL_CC __attribute__((preserve_all))
+#else
+#define MKW_PPC_WIDEN_SPECIAL_CC
+#endif
+extern "C" MKW_PPC_NO_INLINE MKW_PPC_COLD MKW_PPC_WIDEN_SPECIAL_CC inline double
+PpcWidenSpecialSingleBits(uint32_t value)
+{
+    return PpcBitCastToDoubleInline(PpcConvertToDoubleBitsInline(value));
+}
+
+// True for a normal single or a signed zero, the patterns whose host widening is exact in every
+// FP mode. With the sign shifted out, a normal sits in [0x01000000, 0xFEFFFFFF], so subtracting
+// 0x01000000 leaves normals below 0xFE000000 and moves denormals and Inf/NaN to or above it; a
+// zero is replaced by its own bits (0 or 0x80000000), which pass. Written so the host compiler
+// emits lea/test/cmov/cmp and one branch, with no branch on zero.
+inline bool PpcSingleBitsWidenOnHostInline(uint32_t value)
+{
+    const uint32_t shifted = value * 2u - 0x01000000u;
+    const uint32_t key = (value & 0x7FFFFFFFu) == 0 ? value : shifted;
+    return key < 0xFE000000u;
+}
+
+// lfs/lfsx/lfsu widening. Bit-identical to PpcConvertToDoubleBitsInline (the reference the runtime
+// tests compare it against) but returns a double, so the value stays in a vector register.
+inline double PpcWidenSingleBitsInline(uint32_t value)
+{
+    if (!PpcSingleBitsWidenOnHostInline(value)) [[unlikely]]
+        return PpcWidenSpecialSingleBits(value);
+    return static_cast<double>(PpcBitCastToFloatInline(value));
+}
+
 inline double PpcPackPairedBitsInline(uint32_t ps0, uint32_t ps1)
 {
     return PpcBitCastToDoubleInline((static_cast<uint64_t>(ps0) << 32) | ps1);
