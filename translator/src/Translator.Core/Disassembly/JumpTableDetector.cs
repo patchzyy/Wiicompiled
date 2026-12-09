@@ -18,9 +18,11 @@ internal static class JumpTableDetector
         uint functionStart,
         uint functionEnd,
         ProgramImage image,
-        out IReadOnlyList<uint> targets)
+        out IReadOnlyList<uint> targets,
+        out bool boundIsGuessed)
     {
         targets = Array.Empty<uint>();
+        boundIsGuessed = false;
         if (!indexByAddress.TryGetValue(bctrAddress, out var bctrIndex))
         {
             return false;
@@ -70,7 +72,8 @@ internal static class JumpTableDetector
         }
         entriesAreRelative = HasRelativeEntryAdd(ordered, loadIndex, mtctrIndex, targetRegister, baseReg.Name);
 
-        if (!TryFindUpperBound(ordered, loadIndex, indexReg, out var upperBound) || upperBound < 0 || upperBound >= MaxEntryCount)
+        if (!TryFindUpperBound(ordered, loadIndex, indexReg, out var upperBound, out var guessed) || upperBound < 0 ||
+            upperBound >= MaxEntryCount)
         {
             return false;
         }
@@ -109,6 +112,7 @@ internal static class JumpTableDetector
         }
 
         targets = dedupList;
+        boundIsGuessed = guessed;
         return true;
     }
 
@@ -381,8 +385,10 @@ internal static class JumpTableDetector
         return false;
     }
 
-    private static bool TryFindUpperBound(IReadOnlyList<PpcInstruction> ordered, int startIndex, PpcRegisterOperand register, out int upperBound)
+    private static bool TryFindUpperBound(IReadOnlyList<PpcInstruction> ordered, int startIndex, PpcRegisterOperand register,
+                                          out int upperBound, out bool guessed)
     {
+        guessed = false;
         // Preferred: the compare on the lwzx index, followed back through the copies and
         // shifts that derived it. A compare older than the value's definition bounds
         // something else.
@@ -435,6 +441,7 @@ internal static class JumpTableDetector
             }
 
             upperBound = bound;
+            guessed = true;
             return true;
         }
 

@@ -39,10 +39,12 @@ public class JumpTableDetectorTests
             baseAddr,
             baseAddr + 0x100,
             image,
-            out var targets);
+            out var targets,
+            out var boundIsGuessed);
 
         Assert.True(recognized);
         Assert.Equal(new uint[] { baseAddr + 0x40, baseAddr + 0x50, baseAddr + 0x60 }, targets);
+        Assert.False(boundIsGuessed);
     }
 
     [Fact]
@@ -74,10 +76,13 @@ public class JumpTableDetectorTests
             baseAddr,
             baseAddr + 0x100,
             image,
-            out var targets);
+            out var targets,
+            out var boundIsGuessed);
 
         Assert.True(recognized);
         Assert.Equal(new uint[] { baseAddr + 0x30, baseAddr + 0x34 }, targets);
+        // The compare is on another register, so the default dispatch may still be a real case.
+        Assert.True(boundIsGuessed);
     }
 
     [Fact]
@@ -115,7 +120,8 @@ public class JumpTableDetectorTests
             baseAddr,
             baseAddr + 0x100,
             image,
-            out var targets);
+            out var targets,
+            out var boundIsGuessed);
 
         Assert.True(recognized);
         Assert.Equal(new uint[] { baseAddr + 0x40, baseAddr + 0x50 }, targets);
@@ -166,7 +172,8 @@ public class JumpTableDetectorTests
             baseAddr,
             baseAddr + 0x200,
             image,
-            out var targets);
+            out var targets,
+            out var boundIsGuessed);
 
         Assert.True(recognized);
         Assert.Equal(new uint[] { baseAddr + 0x180, baseAddr + 0x190 }, targets);
@@ -191,6 +198,7 @@ public class JumpTableDetectorTests
             baseAddr,
             baseAddr + 0x100,
             image,
+            out _,
             out _));
 
         Assert.False(JumpTableDetector.TryRecognize(
@@ -200,6 +208,7 @@ public class JumpTableDetectorTests
             baseAddr,
             baseAddr + 0x100,
             image,
+            out _,
             out _));
     }
 
@@ -227,6 +236,7 @@ public class JumpTableDetectorTests
             baseAddr,
             baseAddr + 0x100,
             image,
+            out _,
             out _));
 
         var wrongLoadDest = new List<PpcInstruction>
@@ -246,6 +256,7 @@ public class JumpTableDetectorTests
             baseAddr,
             baseAddr + 0x100,
             image,
+            out _,
             out _));
     }
 
@@ -272,6 +283,7 @@ public class JumpTableDetectorTests
             baseAddr,
             baseAddr + 0x100,
             image,
+            out _,
             out _));
 
         var oversizeBound = new List<PpcInstruction>
@@ -291,6 +303,7 @@ public class JumpTableDetectorTests
             baseAddr,
             baseAddr + 0x100,
             image,
+            out _,
             out _));
     }
 
@@ -317,6 +330,7 @@ public class JumpTableDetectorTests
             baseAddr,
             baseAddr + 0x100,
             missingEntryImage,
+            out _,
             out _));
 
         var outOfWindowImage = TranslatorCppTestHarness.CreateImage(
@@ -329,6 +343,7 @@ public class JumpTableDetectorTests
             baseAddr,
             baseAddr + 0x100,
             outOfWindowImage,
+            out _,
             out _));
     }
 }

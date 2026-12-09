@@ -210,9 +210,10 @@ public sealed class PpcDisassembler : IDisposable
                         orderedCacheCount = instructionMap.Count;
                     }
 
-                    if (JumpTableDetector.TryRecognize(orderedCache, indexByAddressCache, ins.Address, entryPoint, endAddress, image, out var jtTargets))
+                    if (JumpTableDetector.TryRecognize(orderedCache, indexByAddressCache, ins.Address, entryPoint, endAddress, image, out var jtTargets, out var jtBoundGuessed))
                     {
-                        ins = new PpcInstruction(ins.Address, ins.Word, ins.Mnemonic, ins.Operands, jtTargets, isReturn: false, ins.IsCall, ins.IsConditionalBranch);
+                        ins = new PpcInstruction(ins.Address, ins.Word, ins.Mnemonic, ins.Operands, jtTargets, isReturn: false, ins.IsCall,
+                                                 ins.IsConditionalBranch, jtBoundGuessed);
                         instructionMap[ins.Address] = ins;
                         // Same address, so the ordered view's count is unchanged but its content is stale; drop it.
                         orderedCache = null;

@@ -706,7 +706,7 @@ public sealed partial class PpcLifter
                         .Distinct()
                         .Select(addr => new IrJumpTableCase(addr, $"0x{addr:X8}"))
                         .ToList();
-                    return new IrInstruction[] { new IrJumpTable("ctr", cases) };
+                    return new IrInstruction[] { new IrJumpTable("ctr", cases, ins.JumpTableBoundIsGuessed) };
                 }
 
                 // bctr (without link) is an indirect JUMP, not a call.
