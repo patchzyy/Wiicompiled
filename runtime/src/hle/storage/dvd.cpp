@@ -15,6 +15,7 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 #include "runtime_log.h"
 #include "runtime_product.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -519,8 +520,11 @@ static void ScanDirectory(const fs::path& root, const std::string& virtualPrefix
             return;
         }
 
-        const fs::path relative = fs::relative(entry.path(), root, entryEc);
-        if (entryEc) {
+        // lexically_relative, not fs::relative: the latter canonicalizes both paths, which
+        // costs a stat per path component. On the Wii U SD card that made the disc scan
+        // take minutes.
+        const fs::path relative = entry.path().lexically_relative(root);
+        if (relative.empty()) {
             return;
         }
 
@@ -836,6 +840,7 @@ extern "C" void DVDInit_8015EA1C()
     Memory::Write8(diskHeader + 0x06, 0x01);        // Disk #1
     // 4. Scan Files
     const fs::path& rootPath = GetDvdRoot();
+    const auto scanStart = std::chrono::steady_clock::now();
     
     // Map "<dvd_root>/files" -> "/"
     ScanDirectory(rootPath / "files", "/");
@@ -861,7 +866,10 @@ extern "C" void DVDInit_8015EA1C()
     }
     RT_LOG(RT_TAG_DVD) << "disc index: " << vanillaEntryCount << " disc file(s), "
               << (g_fileEntries.size() - vanillaEntryCount) << " overlay registration(s) from "
-              << overlays.size() << " root(s)" << std::endl;
+              << overlays.size() << " root(s) in "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - scanStart).count()
+              << " ms" << std::endl;
 
     // Load FST mapping so real files keep their physical disc extents.
     LoadFstIndex();
