@@ -24,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -206,6 +207,16 @@ struct VertexBufferBinding {
   uint32_t slot = 0;
   uint32_t stride = 0;
 };
+// The arrays and names a GX2 shader struct points at, owned by the pipeline. Filled from the
+// shader cache (gx2_pipeline.cpp), whether the shaders were just compiled or loaded from SD.
+struct ShaderStorage {
+  std::deque<std::string> names;
+  std::vector<GX2UniformBlock> uniformBlocks;
+  std::vector<GX2UniformInitialValue> initialValues;
+  std::vector<GX2LoopVar> loopVars;
+  std::vector<GX2SamplerVar> samplerVars;
+  std::vector<GX2AttribVar> attribVars;
+};
 struct BlendTarget {
   bool enable = false;
   GX2BlendMode colorSrc = GX2_BLEND_MODE_ONE, colorDst = GX2_BLEND_MODE_ZERO;
@@ -225,9 +236,10 @@ struct WGPURenderPipelineImpl : mkw::gx2::Object {
   bool runnable = false;
 
   GX2ShaderMode shaderMode = GX2_SHADER_MODE_UNIFORM_BLOCK;
-  GX2VertexShader* vertexShader = nullptr;
-  GX2PixelShader* pixelShader = nullptr;
-  void* vertexProgram = nullptr; // our MEM2 copies of the shader programs
+  GX2VertexShader vertexShader{}; // program points at vertexProgram
+  GX2PixelShader pixelShader{};
+  mkw::gx2::ShaderStorage vertexStorage, pixelStorage;
+  void* vertexProgram = nullptr; // 256-byte aligned MEM2 copies of the shader programs
   void* pixelProgram = nullptr;
   GX2FetchShader fetchShader{};
   void* fetchProgram = nullptr;

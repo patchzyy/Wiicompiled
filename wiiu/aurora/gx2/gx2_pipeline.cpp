@@ -13,11 +13,13 @@
 #include <gx2/shaders.h>
 #include <gx2/utils.h>
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <unordered_map>
 
 namespace mkw::gx2 {
 
@@ -35,6 +37,10 @@ namespace {
 // CafeGLSL runs on a thread of its own with a large stack. Calls are synchronous.
 
 constexpr uint32_t CompilerStackSize = 1024 * 1024;
+// Pinned to core 1 (elsewhere it hangs at random in Cemu), below the game threads' priority:
+// pipelines are built in the background (pipeline_cache_wiiu.cpp), so the compiler runs when
+// the game thread waits for the frame instead of taking time from it.
+constexpr int32_t CompilerPriority = 20;
 
 OSThread g_compilerThread;
 void* g_compilerStack = nullptr;
@@ -44,8 +50,43 @@ std::function<void()> g_compilerJob;
 bool g_compilerJobDone = false;
 std::mutex g_compilerCallMutex; // one caller at a time
 
+// Compiles soon after InitGLSLCompiler can come back as an empty program pair, for about a
+// dozen compiles (seen in Cemu; see build_render_pipeline). A small pair is compiled until it
+// comes out right a few times in a row, so real shaders start after that stretch.
+constexpr const char* WarmupVertex = R"(#version 400
+#extension GL_ARB_separate_shader_objects : enable
+layout(std140) uniform q_warm { vec4 q_scale; };
+layout(location = 0) in vec4 q_pos;
+layout(location = 0) out vec2 q_uv;
+void main() { q_uv = q_pos.zw * q_scale.xy; gl_Position = vec4(q_pos.xy * q_scale.zw, 0.0, 1.0); }
+)";
+constexpr const char* WarmupFragment = R"(#version 400
+#extension GL_ARB_separate_shader_objects : enable
+uniform sampler2D q_tex;
+layout(location = 0) in vec2 q_uv;
+layout(location = 0) out vec4 q_color;
+void main() { vec4 c = texture(q_tex, q_uv); q_color = vec4(c.rgb * 0.5, c.a); }
+)";
+
+void warm_up_compiler() {
+  static char warmupLog[512];
+  uint32_t good = 0, compiles = 0;
+  while (good < 3 && compiles < 48) {
+    GX2VertexShader* vs = nullptr;
+    GX2PixelShader* ps = nullptr;
+    const auto mode = CompileShaderPair(WarmupVertex, WarmupFragment, GLSL_COMPILE_BLOCK, &vs, &ps, warmupLog,
+                                        sizeof(warmupLog), GLSL_COMPILER_FLAG_NONE);
+    ++compiles;
+    const bool ok = mode != GLSL_SHADER_MODE_ERROR && vs != nullptr && ps != nullptr && vs->size > 16 && ps->size > 8;
+    good = ok ? good + 1 : 0;
+    FreeShaders(vs, ps);
+  }
+  log("gx2: shader compiler warmed up after %u compiles%s", compiles, good < 3 ? " (still unreliable)" : "");
+}
+
 int compiler_main(int, void*) {
   InitGLSLCompiler();
+  warm_up_compiler();
   std::unique_lock lock{g_compilerMutex};
   for (;;) {
     wait_until(g_compilerWake, lock, [] { return static_cast<bool>(g_compilerJob); });
@@ -66,8 +107,8 @@ bool run_on_compiler_thread(std::function<void()> job) {
     g_compilerStack = alloc_gpu(CompilerStackSize, 16);
     if (g_compilerStack == nullptr ||
         !OSCreateThread(&g_compilerThread, compiler_main, 0, nullptr,
-                        static_cast<uint8_t*>(g_compilerStack) + CompilerStackSize, CompilerStackSize, 16,
-                        OS_THREAD_ATTRIB_AFFINITY_CPU1)) {
+                        static_cast<uint8_t*>(g_compilerStack) + CompilerStackSize, CompilerStackSize,
+                        CompilerPriority, OS_THREAD_ATTRIB_AFFINITY_CPU1)) {
       log("gx2: cannot create the shader compiler thread");
       return false;
     }
@@ -326,6 +367,294 @@ void* copy_program(const void* program, uint32_t size) {
   return copy;
 }
 
+// --- Shader cache --------------------------------------------------------------------------
+//
+// CafeGLSL takes a noticeable time per pipeline (on the console as well as in Cemu), and a
+// new menu or scene can ask for a hundred pipelines at once. Compiled shaders are therefore
+// kept in one file on the SD card, keyed by a hash of the GLSL text they were built from, and
+// loaded from there on later runs. A record cut short (power off mid-write) ends the file;
+// the file is rewritten without it.
+
+constexpr const char* ShaderCachePath = "/vol/external01/wiiu/apps/Wiicompiled/shader_cache.bin";
+constexpr char ShaderCacheMagic[8] = {'M', 'K', 'W', 'S', 'H', 'C', 'C', '1'};
+// Bump when CafeGLSL or the record layout changes. The GLSL text is already part of the key.
+constexpr uint32_t ShaderCacheVersion = 2;
+
+struct BlobWriter {
+  std::vector<uint8_t> data;
+  void bytes(const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    data.insert(data.end(), b, b + n);
+  }
+  void u32(uint32_t v) { bytes(&v, sizeof(v)); }
+  void str(const char* text) {
+    const uint32_t n = text != nullptr ? static_cast<uint32_t>(std::strlen(text)) : 0;
+    u32(n);
+    bytes(text, n);
+  }
+};
+
+struct BlobReader {
+  const uint8_t* p;
+  const uint8_t* end;
+  bool ok = true;
+  const uint8_t* take(size_t n) {
+    if (!ok || static_cast<size_t>(end - p) < n) {
+      ok = false;
+      return nullptr;
+    }
+    const uint8_t* at = p;
+    p += n;
+    return at;
+  }
+  void bytes(void* out, size_t n) {
+    if (const uint8_t* at = take(n)) {
+      std::memcpy(out, at, n);
+    }
+  }
+  uint32_t u32() {
+    uint32_t v = 0;
+    bytes(&v, sizeof(v));
+    return v;
+  }
+  const char* str(ShaderStorage& storage) {
+    const uint32_t n = u32();
+    const uint8_t* at = take(n);
+    return storage.names.emplace_back(at != nullptr ? reinterpret_cast<const char*>(at) : "", at != nullptr ? n : 0)
+        .c_str();
+  }
+  uint32_t count(size_t elementSize) {
+    const uint32_t n = u32();
+    if (static_cast<size_t>(end - p) / std::max<size_t>(elementSize, 1) < n) {
+      ok = false;
+      return 0;
+    }
+    return n;
+  }
+};
+
+template <typename Shader>
+void write_stage(BlobWriter& w, const Shader& shader) {
+  w.bytes(&shader.regs, sizeof(shader.regs));
+  w.u32(shader.size);
+  w.bytes(shader.program, shader.size);
+  w.u32(shader.uniformBlockCount);
+  for (uint32_t i = 0; i < shader.uniformBlockCount; ++i) {
+    const auto& block = shader.uniformBlocks[i];
+    w.str(block.name);
+    w.u32(block.offset);
+    w.u32(block.size);
+  }
+  // Uniform variables are left out: they only matter for uniform-register mode, and with
+  // the storage buffer windows CafeGLSL lists one per array element (20000+ per shader).
+  w.u32(shader.initialValueCount);
+  w.bytes(shader.initialValues, shader.initialValueCount * sizeof(GX2UniformInitialValue));
+  w.u32(shader.loopVarCount);
+  w.bytes(shader.loopVars, shader.loopVarCount * sizeof(GX2LoopVar));
+  w.u32(shader.samplerVarCount);
+  for (uint32_t i = 0; i < shader.samplerVarCount; ++i) {
+    const auto& var = shader.samplerVars[i];
+    w.str(var.name);
+    w.u32(var.type);
+    w.u32(var.location);
+  }
+}
+
+// Fills `shader` and `storage` from a record; the program bytes stay in the record and are
+// returned for the caller to copy to aligned GPU memory.
+template <typename Shader>
+const uint8_t* read_stage(BlobReader& r, Shader& shader, ShaderStorage& storage) {
+  r.bytes(&shader.regs, sizeof(shader.regs));
+  shader.size = r.u32();
+  const uint8_t* program = r.take(shader.size);
+  for (uint32_t i = 0, n = r.count(12); i < n; ++i) {
+    GX2UniformBlock block{};
+    block.name = r.str(storage);
+    block.offset = r.u32();
+    block.size = r.u32();
+    storage.uniformBlocks.push_back(block);
+  }
+  storage.initialValues.resize(r.count(sizeof(GX2UniformInitialValue)));
+  r.bytes(storage.initialValues.data(), storage.initialValues.size() * sizeof(GX2UniformInitialValue));
+  storage.loopVars.resize(r.count(sizeof(GX2LoopVar)));
+  r.bytes(storage.loopVars.data(), storage.loopVars.size() * sizeof(GX2LoopVar));
+  for (uint32_t i = 0, n = r.count(12); i < n; ++i) {
+    GX2SamplerVar var{};
+    var.name = r.str(storage);
+    var.type = static_cast<GX2SamplerVarType>(r.u32());
+    var.location = r.u32();
+    storage.samplerVars.push_back(var);
+  }
+  shader.uniformBlockCount = static_cast<uint32_t>(storage.uniformBlocks.size());
+  shader.uniformBlocks = storage.uniformBlocks.data();
+  shader.uniformVarCount = 0;
+  shader.uniformVars = nullptr;
+  shader.initialValueCount = static_cast<uint32_t>(storage.initialValues.size());
+  shader.initialValues = storage.initialValues.data();
+  shader.loopVarCount = static_cast<uint32_t>(storage.loopVars.size());
+  shader.loopVars = storage.loopVars.data();
+  shader.samplerVarCount = static_cast<uint32_t>(storage.samplerVars.size());
+  shader.samplerVars = storage.samplerVars.data();
+  return program;
+}
+
+std::vector<uint8_t> write_record(GX2ShaderMode mode, const GX2VertexShader& vs, const GX2PixelShader& ps) {
+  BlobWriter w;
+  w.u32(mode);
+  write_stage(w, vs);
+  w.u32(vs.attribVarCount);
+  for (uint32_t i = 0; i < vs.attribVarCount; ++i) {
+    const auto& var = vs.attribVars[i];
+    w.str(var.name);
+    w.u32(var.type);
+    w.u32(var.count);
+    w.u32(var.location);
+  }
+  w.u32(vs.ringItemsize);
+  w.u32(vs.hasStreamOut);
+  w.bytes(vs.streamOutStride, sizeof(vs.streamOutStride));
+  write_stage(w, ps);
+  return std::move(w.data);
+}
+
+bool read_record(const std::vector<uint8_t>& record, WGPURenderPipelineImpl& pipeline) {
+  BlobReader r{record.data(), record.data() + record.size()};
+  auto& vs = pipeline.vertexShader;
+  auto& ps = pipeline.pixelShader;
+  pipeline.shaderMode = static_cast<GX2ShaderMode>(r.u32());
+  const uint8_t* vsProgram = read_stage(r, vs, pipeline.vertexStorage);
+  auto& storage = pipeline.vertexStorage;
+  for (uint32_t i = 0, n = r.count(16); i < n; ++i) {
+    GX2AttribVar var{};
+    var.name = r.str(storage);
+    var.type = static_cast<GX2ShaderVarType>(r.u32());
+    var.count = r.u32();
+    var.location = r.u32();
+    storage.attribVars.push_back(var);
+  }
+  vs.attribVarCount = static_cast<uint32_t>(storage.attribVars.size());
+  vs.attribVars = storage.attribVars.data();
+  vs.ringItemsize = r.u32();
+  vs.hasStreamOut = static_cast<BOOL>(r.u32());
+  r.bytes(vs.streamOutStride, sizeof(vs.streamOutStride));
+  const uint8_t* psProgram = read_stage(r, ps, pipeline.pixelStorage);
+  if (!r.ok || r.p != r.end || vsProgram == nullptr || psProgram == nullptr) {
+    return false;
+  }
+  vs.mode = pipeline.shaderMode;
+  ps.mode = pipeline.shaderMode;
+  pipeline.vertexProgram = copy_program(vsProgram, vs.size);
+  pipeline.pixelProgram = copy_program(psProgram, ps.size);
+  vs.program = pipeline.vertexProgram;
+  ps.program = pipeline.pixelProgram;
+  return pipeline.vertexProgram != nullptr && pipeline.pixelProgram != nullptr;
+}
+
+uint64_t shader_key(const std::string& vertex, const std::string& fragment) {
+  uint64_t hash = 0xcbf29ce484222325ull;
+  const auto mix = [&](const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+      hash = (hash ^ b[i]) * 0x100000001b3ull;
+    }
+  };
+  const uint32_t header[3] = {ShaderCacheVersion, static_cast<uint32_t>(vertex.size()),
+                              static_cast<uint32_t>(fragment.size())};
+  mix(header, sizeof(header));
+  mix(vertex.data(), vertex.size());
+  mix(fragment.data(), fragment.size());
+  return hash;
+}
+
+constexpr uint32_t MaxCompileAttempts = 32;
+constexpr uint32_t EmptyVertexProgramSize = 16;
+
+std::mutex g_cacheMutex;
+bool g_cacheLoaded = false;
+std::unordered_map<uint64_t, std::vector<uint8_t>> g_cacheRecords;
+std::FILE* g_cacheFile = nullptr; // open for appending
+uint32_t g_cacheHits = 0, g_cacheMisses = 0;
+
+void append_record_locked(uint64_t key, const std::vector<uint8_t>& record) {
+  if (g_cacheFile == nullptr) {
+    return;
+  }
+  const auto size = static_cast<uint32_t>(record.size());
+  std::fwrite(&key, sizeof(key), 1, g_cacheFile);
+  std::fwrite(&size, sizeof(size), 1, g_cacheFile);
+  std::fwrite(record.data(), 1, record.size(), g_cacheFile);
+  std::fflush(g_cacheFile);
+}
+
+void load_cache_locked() {
+  g_cacheLoaded = true;
+  std::vector<uint8_t> file;
+  if (std::FILE* in = std::fopen(ShaderCachePath, "rb")) {
+    std::fseek(in, 0, SEEK_END);
+    const long size = std::ftell(in);
+    std::fseek(in, 0, SEEK_SET);
+    if (size > 0) {
+      file.resize(static_cast<size_t>(size));
+      file.resize(std::fread(file.data(), 1, file.size(), in));
+    }
+    std::fclose(in);
+  }
+  BlobReader r{file.data(), file.data() + file.size()};
+  char magic[8]{};
+  r.bytes(magic, sizeof(magic));
+  bool whole = r.ok && std::memcmp(magic, ShaderCacheMagic, sizeof(magic)) == 0 && r.u32() == ShaderCacheVersion;
+  while (whole && r.p != r.end) {
+    uint64_t key = 0;
+    r.bytes(&key, sizeof(key));
+    const uint32_t size = r.u32();
+    const uint8_t* at = r.take(size);
+    if (!r.ok) {
+      whole = false;
+      break;
+    }
+    g_cacheRecords[key].assign(at, at + size);
+  }
+  if (whole) {
+    g_cacheFile = std::fopen(ShaderCachePath, "ab");
+  } else {
+    // Missing, from another version, or cut short: start it again with what was readable.
+    g_cacheFile = std::fopen(ShaderCachePath, "wb");
+    if (g_cacheFile != nullptr) {
+      std::fwrite(ShaderCacheMagic, 1, sizeof(ShaderCacheMagic), g_cacheFile);
+      std::fwrite(&ShaderCacheVersion, sizeof(ShaderCacheVersion), 1, g_cacheFile);
+      for (const auto& [key, record] : g_cacheRecords) {
+        append_record_locked(key, record);
+      }
+    }
+  }
+  log("gx2: shader cache: %zu pipelines on SD%s", g_cacheRecords.size(),
+      g_cacheFile == nullptr ? " (cannot write the cache file)" : "");
+}
+
+// Pipelines that differ only in fixed-function state share their shaders, so records stay
+// in memory for the whole run.
+std::vector<uint8_t> find_cached(uint64_t key) {
+  std::lock_guard lock{g_cacheMutex};
+  if (!g_cacheLoaded) {
+    load_cache_locked();
+  }
+  std::vector<uint8_t> record;
+  if (const auto it = g_cacheRecords.find(key); it != g_cacheRecords.end()) {
+    record = it->second;
+    ++g_cacheHits;
+  } else {
+    ++g_cacheMisses;
+  }
+  return record;
+}
+
+void store_cached(uint64_t key, const std::vector<uint8_t>& record) {
+  std::lock_guard lock{g_cacheMutex};
+  if (g_cacheRecords.emplace(key, record).second) {
+    append_record_locked(key, record);
+  }
+}
+
 int32_t find_block(const GX2UniformBlock* blocks, uint32_t count, const std::string& name) {
   for (uint32_t i = 0; i < count; ++i) {
     if (name == blocks[i].name) {
@@ -497,39 +826,60 @@ void build_render_pipeline(WGPURenderPipelineImpl& pipeline, const wgpu::RenderP
     return;
   }
 
-  GX2VertexShader* vs = nullptr;
-  GX2PixelShader* ps = nullptr;
-  GX2ShaderMode mode = GLSL_SHADER_MODE_ERROR;
-  static char infoLog[4096];
   const std::string vertexSource = lab_override(pipeline.label, "vert", translated.vertex);
   const std::string fragmentSource = lab_override(pipeline.label, "frag", translated.fragment);
-  run_on_compiler_thread([&] {
-    infoLog[0] = '\0';
-    mode = CompileShaderPair(vertexSource.c_str(), fragmentSource.c_str(), GLSL_COMPILE_BLOCK, &vs, &ps,
-                             infoLog, sizeof(infoLog), GLSL_COMPILER_FLAG_NONE);
-  });
-  if (mode == GLSL_SHADER_MODE_ERROR || vs == nullptr || ps == nullptr) {
-    log("gx2: pipeline '%s': CafeGLSL failed: %s", pipeline.label.c_str(), infoLog);
-    FreeShaders(vs, ps);
+  const uint64_t key = shader_key(vertexSource, fragmentSource);
+  std::vector<uint8_t> record = find_cached(key);
+  if (record.empty()) {
+    GX2VertexShader* vs = nullptr;
+    GX2PixelShader* ps = nullptr;
+    GX2ShaderMode mode = GLSL_SHADER_MODE_ERROR;
+    static char infoLog[4096]; // one compile at a time (the compiler thread)
+    uint32_t attempts = 0;
+    run_on_compiler_thread([&] {
+      // Some compiles soon after start-up come back as an empty program pair (a 16-byte
+      // vertex shader that exports nothing, seen in Cemu for compiles 2 to ~13 of a run,
+      // whatever the shader). No real vertex shader is that small, so such a result is
+      // compiled again; the compiler recovers after a few more compiles.
+      for (attempts = 1; attempts <= MaxCompileAttempts; ++attempts) {
+        infoLog[0] = ' ';
+        vs = nullptr;
+        ps = nullptr;
+        mode = CompileShaderPair(vertexSource.c_str(), fragmentSource.c_str(), GLSL_COMPILE_BLOCK, &vs, &ps,
+                                 infoLog, sizeof(infoLog), GLSL_COMPILER_FLAG_NONE);
+        const bool compiled = mode != GLSL_SHADER_MODE_ERROR && vs != nullptr && ps != nullptr;
+        if (compiled && vs->size > EmptyVertexProgramSize) {
+          record = write_record(mode, *vs, *ps);
+        }
+        FreeShaders(vs, ps);
+        if (!compiled || !record.empty()) {
+          break;
+        }
+      }
+    });
+    if (attempts > 1) {
+      log("gx2: pipeline '%s': compiled %u times before CafeGLSL gave a non-empty program", pipeline.label.c_str(),
+          attempts);
+    }
+    if (record.empty()) {
+      log("gx2: pipeline '%s': CafeGLSL failed: %s", pipeline.label.c_str(), infoLog);
+      return;
+    }
+    store_cached(key, record);
+  }
+  if (!read_record(record, pipeline)) {
+    log("gx2: pipeline '%s': unreadable shader cache record or out of memory", pipeline.label.c_str());
     return;
   }
-
-  pipeline.shaderMode = mode;
-  pipeline.vertexShader = vs;
-  pipeline.pixelShader = ps;
-  pipeline.vertexProgram = copy_program(vs->program, vs->size);
-  pipeline.pixelProgram = copy_program(ps->program, ps->size);
-  if (pipeline.vertexProgram == nullptr || pipeline.pixelProgram == nullptr) {
-    log("gx2: pipeline '%s': out of memory for shader programs", pipeline.label.c_str());
-    return;
-  }
-  dump_program(pipeline.label, "vs", pipeline.vertexProgram, vs->size);
-  dump_program(pipeline.label, "ps", pipeline.pixelProgram, ps->size);
+  const auto& vs = pipeline.vertexShader;
+  const auto& ps = pipeline.pixelShader;
+  dump_program(pipeline.label, "vs", pipeline.vertexProgram, vs.size);
+  dump_program(pipeline.label, "ps", pipeline.pixelProgram, ps.size);
   pipeline.immediateSize = translated.immediateSize;
-  collect_bindings(pipeline, translated.vertexReflection, false, vs->uniformBlocks, vs->uniformBlockCount,
-                   vs->samplerVars, vs->samplerVarCount);
-  collect_bindings(pipeline, translated.fragmentReflection, true, ps->uniformBlocks, ps->uniformBlockCount,
-                   ps->samplerVars, ps->samplerVarCount);
+  collect_bindings(pipeline, translated.vertexReflection, false, vs.uniformBlocks, vs.uniformBlockCount,
+                   vs.samplerVars, vs.samplerVarCount);
+  collect_bindings(pipeline, translated.fragmentReflection, true, ps.uniformBlocks, ps.uniformBlockCount,
+                   ps.samplerVars, ps.samplerVarCount);
   if (!build_fetch_shader(pipeline, descriptor.vertex)) {
     return;
   }
@@ -539,13 +889,8 @@ void build_render_pipeline(WGPURenderPipelineImpl& pipeline, const wgpu::RenderP
 void bind_render_pipeline(const WGPURenderPipelineImpl& pipeline) {
   GX2SetShaderMode(pipeline.shaderMode);
   GX2SetFetchShader(&pipeline.fetchShader);
-  // The GX2 shader structs point at CafeGLSL's copy of the program; bind ours.
-  GX2VertexShader vs = *pipeline.vertexShader;
-  vs.program = pipeline.vertexProgram;
-  GX2SetVertexShader(&vs);
-  GX2PixelShader ps = *pipeline.pixelShader;
-  ps.program = pipeline.pixelProgram;
-  GX2SetPixelShader(&ps);
+  GX2SetVertexShader(&pipeline.vertexShader);
+  GX2SetPixelShader(&pipeline.pixelShader);
 
   GX2SetCullOnlyControl(pipeline.frontFace, pipeline.cullFront ? TRUE : FALSE, pipeline.cullBack ? TRUE : FALSE);
   GX2SetDepthOnlyControl(pipeline.depthTest ? TRUE : FALSE, pipeline.depthWrite ? TRUE : FALSE,
@@ -569,7 +914,6 @@ void bind_render_pipeline(const WGPURenderPipelineImpl& pipeline) {
 } // namespace mkw::gx2
 
 WGPURenderPipelineImpl::~WGPURenderPipelineImpl() {
-  FreeShaders(vertexShader, pixelShader);
   mkw::gx2::free_gpu(vertexProgram);
   mkw::gx2::free_gpu(pixelProgram);
   mkw::gx2::free_gpu(fetchProgram);
