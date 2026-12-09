@@ -46,6 +46,8 @@
 #include <coreinit/exception.h>
 #include <csignal>
 #include <unistd.h>
+// Defined in platform/wiiu/stdio_wiiu.cpp.
+void EnableUdpConsoleMirror();
 #else
 #include <fcntl.h>
 #include <signal.h>
@@ -1455,6 +1457,7 @@ int RuntimeMain(int argc, char** argv) {
     WindowsTimerResolutionGuard timerResolutionGuard;
 #elif defined(__WIIU__)
     InstallCafeExceptionHandlers();
+    ::EnableUdpConsoleMirror();
 #else
     InstallPosixMemoryFaultHandler();
 #endif
