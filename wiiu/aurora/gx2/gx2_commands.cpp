@@ -5,6 +5,8 @@
 #include "gx2_internal.hpp"
 
 #include <coreinit/cache.h>
+#include <coreinit/thread.h>
+#include <coreinit/time.h>
 #include <gx2/clear.h>
 #include <gx2/draw.h>
 #include <gx2/event.h>
@@ -15,10 +17,13 @@
 #include <gx2/texture.h>
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 using namespace mkw::gx2;
 
@@ -30,6 +35,8 @@ namespace {
 // Queue::WriteBuffer/WriteTexture calls since the last submit; they run first in the next one.
 std::mutex g_pendingMutex;
 CommandList g_pendingWrites;
+
+void wait_gpu(OSTime timestamp);
 
 void push(WGPURenderPassEncoderImpl* pass, Command command) { pass->encoder->commands.push_back(std::move(command)); }
 
@@ -84,7 +91,7 @@ uint8_t* ring_alloc(uint32_t size) {
   if (g_ringPos + size > RingSize) {
     GX2Flush();
     g_gpuDirty = false;
-    GX2WaitTimeStamp(GX2GetLastSubmittedTimeStamp());
+    wait_gpu(GX2GetLastSubmittedTimeStamp());
     g_ringPos = 0;
   }
   uint8_t* out = g_ring + g_ringPos;
@@ -103,16 +110,111 @@ void swap_words(uint8_t* dst, const uint8_t* src, uint64_t size) {
 
 uint32_t mip_extent(uint32_t extent, uint32_t level) { return std::max(1u, extent >> level); }
 
+// The last GPU commands, for finding what keeps the GPU busy when a wait for it takes seconds.
+struct TraceEntry {
+  const char* kind;
+  const void* object;
+  const char* label; // the pipeline's label; pipelines outlive a frame or two
+  uint32_t a, b, c;
+  OSTime submitted; // the timestamp submitted before this command
+};
+constexpr uint32_t TraceSize = 256;
+TraceEntry g_trace[TraceSize];
+uint32_t g_traceNext = 0;
+
+void trace(const char* kind, const void* object, const char* label, uint32_t a, uint32_t b, uint32_t c) {
+  g_trace[g_traceNext++ % TraceSize] = {kind, object, label, a, b, c, GX2GetLastSubmittedTimeStamp()};
+}
+
+void dump_trace(OSTime waitedFor) {
+  log("gx2: GPU still busy after %lld ms: retired %lld, waiting for %lld; last %u commands:",
+      static_cast<long long>(OSTicksToMilliseconds(OSGetTime())), static_cast<long long>(GX2GetRetiredTimeStamp()),
+      static_cast<long long>(waitedFor), TraceSize);
+  const uint32_t count = std::min(g_traceNext, TraceSize);
+  for (uint32_t i = g_traceNext - count; i != g_traceNext; ++i) {
+    const auto& e = g_trace[i % TraceSize];
+    log("gx2:   [%lld] %s %p %s %u %u %u", static_cast<long long>(e.submitted), e.kind, e.object,
+        e.label != nullptr ? e.label : "", e.a, e.b, e.c);
+  }
+}
+
+// In gpu_sync mode: what the last draw bound, one line per binding, for the hang report.
+std::vector<std::string> g_drawState;
+
+void note_draw_state(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void note_draw_state(const char* fmt, ...) {
+  char line[256];
+  va_list args;
+  va_start(args, fmt);
+  std::vsnprintf(line, sizeof(line), fmt, args);
+  va_end(args);
+  g_drawState.emplace_back(line);
+}
+
+// GX2WaitTimeStamp, but tells which commands were queued when the GPU takes seconds.
+void wait_gpu(OSTime timestamp) {
+  if (GX2GetRetiredTimeStamp() >= timestamp) {
+    return;
+  }
+  const OSTime start = OSGetTime();
+  bool dumped = false;
+  while (GX2GetRetiredTimeStamp() < timestamp) {
+    if (!dumped && OSGetTime() - start > OSMillisecondsToTicks(1500)) {
+      dump_trace(timestamp);
+      dumped = true;
+    }
+    OSSleepTicks(OSMicrosecondsToTicks(100));
+  }
+  if (dumped) {
+    log("gx2: GPU caught up after %lld ms", static_cast<long long>(OSTicksToMilliseconds(OSGetTime() - start)));
+  }
+}
+
+// With sd:/wiiu/apps/Wiicompiled/gpu_sync present, every draw and copy is flushed and waited
+// for on its own, so when the GPU hangs the last traced command is the one it hangs on.
+bool sync_each_command() {
+  static const bool enabled = [] {
+    FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/gpu_sync", "rb");
+    if (file != nullptr) {
+      std::fclose(file);
+      log("gx2: gpu_sync: waiting for the GPU after every command");
+    }
+    return file != nullptr;
+  }();
+  return enabled;
+}
+
+void sync_after_command() {
+  if (!sync_each_command()) {
+    return;
+  }
+  GX2Flush();
+  g_gpuDirty = false;
+  const OSTime timestamp = GX2GetLastSubmittedTimeStamp();
+  const OSTime start = OSGetTime();
+  bool reported = false;
+  while (GX2GetRetiredTimeStamp() < timestamp) {
+    if (!reported && OSGetTime() - start > OSMillisecondsToTicks(500)) {
+      const auto& e = g_trace[(g_traceNext - 1) % TraceSize];
+      log("gx2: gpu_sync: GPU HANGS on %s %p '%s' %u %u %u (command %u)", e.kind, e.object,
+          e.label != nullptr ? e.label : "", e.a, e.b, e.c, g_traceNext - 1);
+      for (const auto& line : g_drawState) {
+        log("gx2: gpu_sync:   %s", line.c_str());
+      }
+      dump_trace(timestamp);
+      reported = true;
+    }
+    OSSleepTicks(OSMicrosecondsToTicks(20));
+  }
+}
+
 // Before the CPU writes memory the GPU may still read: flush what is queued and wait for it.
 void before_cpu_write() {
   if (g_gpuDirty) {
     GX2Flush();
     g_gpuDirty = false;
   }
-  const OSTime submitted = GX2GetLastSubmittedTimeStamp();
-  if (GX2GetRetiredTimeStamp() < submitted) {
-    GX2WaitTimeStamp(submitted);
-  }
+  wait_gpu(GX2GetLastSubmittedTimeStamp());
 }
 
 void after_cpu_buffer_write(void* ptr, uint64_t size) {
@@ -289,6 +391,8 @@ void begin_render_pass(const cmd::BeginRenderPass& command) {
     GX2SetViewport(0.f, 0.f, static_cast<float>(width), static_cast<float>(height), 0.f, 1.f);
     GX2SetScissor(0, 0, width, height);
   }
+  trace("pass", command.colors.empty() ? nullptr : command.colors[0].view.Get(), nullptr, width, height,
+        static_cast<uint32_t>(g_pass.colors.size()));
   g_gpuDirty = true;
   g_counters.renderPasses.fetch_add(1, std::memory_order_relaxed);
 }
@@ -296,6 +400,7 @@ void begin_render_pass(const cmd::BeginRenderPass& command) {
 void copy_surface(const WGPUTextureImpl& src, uint32_t srcLevel, const wgpu::Origin3D& srcOrigin,
                   WGPUTextureImpl& dst, uint32_t dstLevel, const wgpu::Origin3D& dstOrigin,
                   const wgpu::Extent3D& size) {
+  trace("copySurface", &dst, nullptr, size.width, size.height, size.depthOrArrayLayers);
   for (uint32_t layer = 0; layer < size.depthOrArrayLayers; ++layer) {
     GX2Rect rect{static_cast<int32_t>(srcOrigin.x), static_cast<int32_t>(srcOrigin.y),
                  static_cast<int32_t>(srcOrigin.x + size.width), static_cast<int32_t>(srcOrigin.y + size.height)};
@@ -304,6 +409,7 @@ void copy_surface(const WGPUTextureImpl& src, uint32_t srcLevel, const wgpu::Ori
                      &rect, &point);
   }
   g_gpuDirty = true;
+  sync_after_command();
 }
 
 void end_render_pass() {
@@ -361,7 +467,9 @@ struct Executor {
   void operator()(const cmd::SetStencilReference&) const {}
   void operator()(const cmd::Draw& c) const {
     if (prepare_draw()) {
+      trace("draw", g_pass.pipeline, g_pass.pipeline->label.c_str(), c.vertexCount, c.firstVertex, c.instanceCount);
       GX2DrawEx(g_pass.pipeline->primitive, c.vertexCount, c.firstVertex, c.instanceCount);
+      sync_after_command();
     }
   }
   void operator()(const cmd::DrawIndexed& c) const {
@@ -370,10 +478,12 @@ struct Executor {
       return;
     }
     const bool u32 = g_pass.indexFormat == wgpu::IndexFormat::Uint32;
+    trace("drawIndexed", g_pass.pipeline, g_pass.pipeline->label.c_str(), c.indexCount, c.baseVertex, c.instanceCount);
     const uint8_t* base = indices->data + g_pass.indexOffset + uint64_t{c.firstIndex} * (u32 ? 4 : 2);
     // Index buffers hold host-endian (big-endian) indices.
     GX2DrawIndexedEx(g_pass.pipeline->primitive, c.indexCount, u32 ? GX2_INDEX_TYPE_U32 : GX2_INDEX_TYPE_U16, base,
                      static_cast<uint32_t>(c.baseVertex), c.instanceCount);
+    sync_after_command();
   }
   void operator()(const cmd::Dispatch&) const { log_unimplemented("compute dispatch"); }
   void operator()(const cmd::CopyBufferToBuffer& c) const {
@@ -473,6 +583,9 @@ struct Executor {
   }
 
   static void set_uniform_block(bool pixel, uint32_t location, uint32_t size, const void* data) {
+    if (sync_each_command()) {
+      note_draw_state("%s uniform block %u: %u bytes at %p", pixel ? "pixel" : "vertex", location, size, data);
+    }
     if (pixel) {
       GX2SetPixelUniformBlock(location, size, data);
     } else {
@@ -487,6 +600,11 @@ struct Executor {
     if (pipeline == nullptr || !pipeline->runnable) {
       g_counters.skippedDraws.fetch_add(1, std::memory_order_relaxed);
       return false;
+    }
+    if (sync_each_command()) {
+      g_drawState.clear();
+      note_draw_state("pipeline '%s' vs %p (%u regs) ps %p", pipeline->label.c_str(), pipeline->vertexProgram,
+                      pipeline->vertexShader.size, pipeline->pixelProgram);
     }
     if (g_pass.boundPipeline != pipeline) {
       bind_render_pipeline(*pipeline);
@@ -568,6 +686,18 @@ struct Executor {
           sampler = &samplerEntry->sampler.Get()->sampler;
         }
       }
+      if (sync_each_command()) {
+        const auto& t = view->gx2Texture;
+        const auto& sf = t.surface;
+        note_draw_state("%s texture %u: dim %u %ux%ux%u mips %u fmt 0x%x aa %u use 0x%x tile %u swizzle 0x%x "
+                        "pitch %u align %u image %p (%u) mipmaps %p (%u) view mips %u+%u slices %u+%u comp 0x%x",
+                        binding.pixel ? "pixel" : "vertex", binding.location, static_cast<unsigned>(sf.dim),
+                        sf.width, sf.height, sf.depth, sf.mipLevels, static_cast<unsigned>(sf.format),
+                        static_cast<unsigned>(sf.aa), static_cast<unsigned>(sf.use),
+                        static_cast<unsigned>(sf.tileMode), sf.swizzle, sf.pitch, sf.alignment, sf.image,
+                        sf.imageSize, sf.mipmaps, sf.mipmapSize, t.viewFirstMip, t.viewNumMips, t.viewFirstSlice,
+                        t.viewNumSlices, t.compMap);
+      }
       if (binding.pixel) {
         GX2SetPixelTexture(&view->gx2Texture, binding.location);
         GX2SetPixelSampler(sampler, binding.location);
@@ -585,6 +715,12 @@ struct Executor {
         return false;
       }
       const uint64_t size = bound.size == WGPU_WHOLE_SIZE ? buffer->size - bound.offset : bound.size;
+      if (sync_each_command()) {
+        note_draw_state("attribute buffer %u: %llu bytes, stride %u, at %p (buffer %llu bytes)", vb.slot,
+                        static_cast<unsigned long long>(size), vb.stride,
+                        static_cast<const void*>(buffer->data + bound.offset),
+                        static_cast<unsigned long long>(buffer->size));
+      }
       GX2SetAttribBuffer(vb.slot, static_cast<uint32_t>(size), vb.stride, buffer->data + bound.offset);
     }
     g_gpuDirty = true;

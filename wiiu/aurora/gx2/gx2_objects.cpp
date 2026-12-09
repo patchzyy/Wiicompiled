@@ -428,8 +428,22 @@ Texture Device::CreateTexture(TextureDescriptor const* descriptor) const {
   surface.tileMode = renderAttachment ? GX2_TILE_MODE_DEFAULT : GX2_TILE_MODE_LINEAR_ALIGNED;
   GX2CalcSurfaceSizeAndAlignment(&surface);
 
-  const uint32_t total = surface.imageSize + surface.mipmapSize;
+  const uint64_t total64 = uint64_t{surface.imageSize} + surface.mipmapSize;
+  if (total64 == 0 || total64 > 64u * 1024u * 1024u) {
+    mkw::gx2::log("gx2: refusing texture '%s': %ux%ux%u, %u mips, format %u -> %llu bytes",
+                  texture->label.c_str(), surface.width, surface.height, surface.depth, surface.mipLevels,
+                  static_cast<unsigned>(descriptor->format), static_cast<unsigned long long>(total64));
+    delete texture;
+    return {};
+  }
+  const uint32_t total = static_cast<uint32_t>(total64);
   auto* memory = static_cast<uint8_t*>(mkw::gx2::alloc_gpu(total, surface.alignment));
+  if (total >= 4u * 1024u * 1024u || reinterpret_cast<uintptr_t>(memory) >= 0x60000000u) {
+    mkw::gx2::log("gx2: large texture '%s': %ux%u, %u mips, format %u, %u bytes at %p (align %u)",
+                  texture->label.c_str(), surface.width, surface.height, surface.mipLevels,
+                  static_cast<unsigned>(descriptor->format), total, static_cast<void*>(memory),
+                  surface.alignment);
+  }
   if (memory == nullptr) {
     mkw::gx2::log("gx2: out of memory for texture '%s' (%u bytes)", texture->label.c_str(), total);
     delete texture;

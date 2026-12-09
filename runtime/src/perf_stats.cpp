@@ -21,6 +21,7 @@
 #elif defined(__WIIU__)
 #include <coreinit/thread.h>
 #include <malloc.h>
+#include <unistd.h>
 #endif
 
 namespace PerfStats {
@@ -375,9 +376,9 @@ void OnFramePresented(const FrameTiming& timing) noexcept {
         // Every allocation, the GPU's included, comes from newlib's heap, which wut gives all
         // of MEM2 at startup: arena is what it took from that pool so far.
         const struct mallinfo info = mallinfo();
-        RT_LOGF("perf", "heap: %u KiB in use, %u KiB free in arena of %u KiB\n",
+        RT_LOGF("perf", "heap: %u KiB in use, %u KiB free in arena of %u KiB, break %p\n",
                 static_cast<unsigned>(info.uordblks / 1024), static_cast<unsigned>(info.fordblks / 1024),
-                static_cast<unsigned>(info.arena / 1024));
+                static_cast<unsigned>(info.arena / 1024), sbrk(0));
     }
 #endif
     g_window.count = 0;

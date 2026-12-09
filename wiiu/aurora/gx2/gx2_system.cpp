@@ -282,6 +282,8 @@ void log(const char* fmt, ...) {
   vsnprintf(buffer, sizeof(buffer), fmt, args);
   va_end(args);
   WHBLogPrint(buffer);
+  // stderr reaches the network console mirror (udp_log.txt); WHBLog does not.
+  std::fprintf(stderr, "%s\n", buffer);
 }
 
 void log_unimplemented(const char* what, uint32_t limit) {
