@@ -60,6 +60,7 @@ void WriteDisplayListData(uint32_t value, uint32_t size) {
 extern "C" void GX__CallDisplayList_80172f64(uint32_t address, uint32_t size) {
     GXCallDisplayList(GuestToHostPtr(address, size), size);
 }
+void GxCallDisplayListFromFifo(uint32_t address, uint32_t size) { GX__CallDisplayList_80172f64(address, size); }
 
 extern void GxWorkerReplayFifoBurst(const uint8_t* bytes, uint32_t size);
 

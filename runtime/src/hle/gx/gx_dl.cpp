@@ -9,6 +9,9 @@
 #include <new>
 #include <optional>
 
+static_assert(GxVtxShadow::kMaxWorkerCachedListBytes == GxDisplayListScanCache::kMaxSourceBytes,
+              "the vertex-table copy compares the lists this cache skips by write generation only");
+
 namespace aurora::gx::fifo {
 bool in_display_list();
 bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, uint16_t vtxCount,
@@ -1221,12 +1224,13 @@ extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t addr, uint32_t size) {
     GxGuestWrite::NotifyWrite(addr, size);
 }
 
-extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
+// trackShadow is false when the FIFO parser makes the call, since the shadow already tracked the
+// CALL_DL command in the FIFO bytes.
+static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow) {
     if (nbytes == 0 || listAddr == 0) return;
     const auto trackListCall = [&] {
-        if (GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
-            GxVtxShadow::g_tracker.CallDisplayList(
-                static_cast<const uint8_t*>(GuestToHostPtr(listAddr, nbytes)), nbytes);
+        if (trackShadow && GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
+            GxVtxShadow::g_tracker.CallGuestDisplayList(listAddr, nbytes);
         }
     };
     // List bytes and the arrays it indexes are GPU-side reads, so they are read when the worker runs.
@@ -1246,9 +1250,14 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
         }
 
         // Frame waits can dispatch guest code before the worker-side snapshot is taken; track the list
-        // after them, like the deferred path.
+        // after them, like the deferred path. A FIFO call was already walked from the FIFO bytes, so
+        // the shadow is dropped instead if that wait could have run guest code after the walk.
+        const bool frameWasActive = g_auroraFrameActive.load(std::memory_order_acquire);
         EnsureAuroraFrameActive();
         trackListCall();
+        if (!trackShadow && !frameWasActive && GxVtxShadow::OnGameThread()) {
+            GxVtxShadow::g_tracker.Invalidate();
+        }
         GxDisplayListScanCache::DisplayListBytes bytes{guestList, nbytes};
         const bool allowScanCache = bytes.CanCache();
         const uint64_t scanLayoutHash = allowScanCache ? HashScanLayoutState() : 0;
@@ -1427,6 +1436,12 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
         InvalidateAppliedAuroraState();
     } catch (...) {}
 }
+
+extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
+    CallDisplayList(listAddr, nbytes, true);
+}
+
+void GxCallDisplayListFromFifo(uint32_t listAddr, uint32_t nbytes) { CallDisplayList(listAddr, nbytes, false); }
 
 PPC_NATIVE_OVERRIDE_VOID(80172F64, GX__CallDisplayList_80172f64, (uint32_t listAddr, uint32_t nbytes), (listAddr, nbytes));
 

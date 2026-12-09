@@ -74,6 +74,8 @@ extern "C" uint32_t OS__GetCurrentThread_801a98b0_hle();
 extern "C" void GX__SetCPUFifo_8016c94c(uint32_t fifoAddr);
 extern "C" void GX__SetDirtyState_8016ee78();
 extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes);
+// The FIFO parser's CALL_DL, which the vertex shadow already tracked from the FIFO bytes.
+void GxCallDisplayListFromFifo(uint32_t listAddr, uint32_t nbytes);
 
 extern std::atomic_bool g_auroraFrameActive;
 extern std::atomic_bool g_auroraFrameHadWork;

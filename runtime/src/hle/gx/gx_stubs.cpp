@@ -10,12 +10,16 @@ extern "C" void __GXSetSUTexRegs();
 // ============================================================================
 
 static void FifoWrite(u32 val, uint32_t sizeBytes) {
+    // Beginning the frame comes first so the shadow sees the write in the order the worker does.
+    const bool defer = GxWorker::ShouldDefer();
+    if (defer) {
+        EnsureAuroraFrameForFifo();
+    }
     // A recording display list stores the write; anything else reaches the FIFO parser.
     if (GxVtxShadow::OnGameThread() && !IsDisplayListActive()) {
         GxVtxShadow::g_tracker.FifoWrite(val, sizeBytes);
     }
-    if (GxWorker::ShouldDefer()) {
-        EnsureAuroraFrameForFifo();
+    if (defer) {
         GxWorker::FifoWrite(val, sizeBytes);
         return;
     }
