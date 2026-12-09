@@ -1094,11 +1094,13 @@ private:
 
                 const uint16_t fracIndex = static_cast<uint16_t>(((pos & 0xffffu) >> 9) << 2);
                 const int16_t* c = coeffs + fracIndex;
-                const int64_t t0 = temp[idx++ & 3];
-                const int64_t t1 = temp[idx++ & 3];
-                const int64_t t2 = temp[idx++ & 3];
-                const int64_t t3 = temp[idx++ & 3];
-                out[i] = ClampS16((t0 * c[0] + t1 * c[1] + t2 * c[2] + t3 * c[3]) >> 15);
+                // Each 16x16 product fits in int32; only the sum of four needs 64 bits, which
+                // spares 32-bit hosts four 64-bit multiplies per output sample.
+                const int32_t p0 = int32_t{temp[idx++ & 3]} * c[0];
+                const int32_t p1 = int32_t{temp[idx++ & 3]} * c[1];
+                const int32_t p2 = int32_t{temp[idx++ & 3]} * c[2];
+                const int32_t p3 = int32_t{temp[idx++ & 3]} * c[3];
+                out[i] = ClampS16((int64_t{p0} + p1 + p2 + p3) >> 15);
             }
             lastSamples[3] = temp[--idx & 3];
             lastSamples[2] = temp[--idx & 3];
