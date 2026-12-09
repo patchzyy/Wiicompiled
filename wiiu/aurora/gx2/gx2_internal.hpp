@@ -135,6 +135,10 @@ struct WGPUTextureImpl : mkw::gx2::Object {
   GX2Surface surface{};
   bool renderable = false;
   std::string label;
+  // Set by the GX2 thread once it invalidated the GPU caches for this memory (see
+  // bind_render_pipeline): GX2Invalidate writes to the command buffer, so only that thread
+  // may call it.
+  bool gpuCachesInvalidated = false;
 };
 
 struct WGPUTextureViewImpl : mkw::gx2::Object {
@@ -237,6 +241,8 @@ struct WGPURenderPipelineImpl : mkw::gx2::Object {
   wgpu::PrimitiveTopology topology = wgpu::PrimitiveTopology::TriangleList;
   // Set once CafeGLSL compiled the shaders; draws with a pipeline that failed are skipped.
   bool runnable = false;
+  // See WGPUTextureImpl::gpuCachesInvalidated.
+  mutable bool gpuCachesInvalidated = false;
 
   GX2ShaderMode shaderMode = GX2_SHADER_MODE_UNIFORM_BLOCK;
   GX2VertexShader vertexShader{}; // program points at vertexProgram

@@ -453,7 +453,9 @@ Texture Device::CreateTexture(TextureDescriptor const* descriptor) const {
   surface.image = memory;
   surface.mipmaps = surface.mipmapSize != 0 ? memory + surface.imageSize : nullptr;
   DCFlushRange(memory, total);
-  GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, memory, total);
+  // Textures are made on Aurora's worker threads, so only the CPU side here: GX2Invalidate
+  // also writes to the command buffer, which only the GX2 thread may do. That thread
+  // invalidates the GPU's view before it first samples the texture.
   return Texture::Acquire(texture);
 }
 

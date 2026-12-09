@@ -362,7 +362,9 @@ void* copy_program(const void* program, uint32_t size) {
   void* copy = alloc_gpu(size, GX2_SHADER_PROGRAM_ALIGNMENT);
   if (copy != nullptr) {
     std::memcpy(copy, program, size);
-    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, copy, size);
+    // Pipelines are built on Aurora's worker threads; the GPU's shader cache is invalidated
+    // when the GX2 thread first binds the pipeline (bind_render_pipeline).
+    DCFlushRange(copy, size);
   }
   return copy;
 }
@@ -752,7 +754,7 @@ bool build_fetch_shader(WGPURenderPipelineImpl& pipeline, const wgpu::VertexStat
   std::memset(pipeline.fetchProgram, 0, size);
   GX2InitFetchShaderEx(&pipeline.fetchShader, static_cast<uint8_t*>(pipeline.fetchProgram), count, streams.data(),
                        GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
-  GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, pipeline.fetchProgram, size);
+  DCFlushRange(pipeline.fetchProgram, size); // GPU side: bind_render_pipeline
   return true;
 }
 
@@ -893,6 +895,15 @@ void build_render_pipeline(WGPURenderPipelineImpl& pipeline, const wgpu::RenderP
 }
 
 void bind_render_pipeline(const WGPURenderPipelineImpl& pipeline) {
+  // GX2Invalidate puts a cache flush into the command buffer, so it belongs on the GX2 thread:
+  // called from the worker that built the pipeline it raced the GX2 thread's own commands, and
+  // the console's GPU hung (Cemu did not mind).
+  if (!pipeline.gpuCachesInvalidated) {
+    GX2Invalidate(GX2_INVALIDATE_MODE_SHADER, pipeline.fetchProgram, pipeline.fetchShader.size);
+    GX2Invalidate(GX2_INVALIDATE_MODE_SHADER, pipeline.vertexProgram, pipeline.vertexShader.size);
+    GX2Invalidate(GX2_INVALIDATE_MODE_SHADER, pipeline.pixelProgram, pipeline.pixelShader.size);
+    pipeline.gpuCachesInvalidated = true;
+  }
   GX2SetShaderMode(pipeline.shaderMode);
   GX2SetFetchShader(&pipeline.fetchShader);
   GX2SetVertexShader(&pipeline.vertexShader);

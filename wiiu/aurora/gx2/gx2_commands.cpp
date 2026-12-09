@@ -184,6 +184,39 @@ bool sync_each_command() {
   return enabled;
 }
 
+// With sd:/wiiu/apps/Wiicompiled/gpu_trace_pipeline holding part of a pipeline label (say a
+// GX pipeline hash), the bindings of that pipeline's first 64 draws are logged.
+const std::string& traced_pipeline() {
+  static const std::string text = [] {
+    std::string value;
+    if (FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/gpu_trace_pipeline", "rb")) {
+      char buffer[64] = {};
+      const size_t n = std::fread(buffer, 1, sizeof(buffer) - 1, file);
+      std::fclose(file);
+      value.assign(buffer, n);
+      while (!value.empty() && (value.back() == 10 || value.back() == 13 || value.back() == 32)) {
+        value.pop_back();
+      }
+      log("gx2: gpu_trace_pipeline: logging the draws of '%s'", value.c_str());
+    }
+    return value;
+  }();
+  return text;
+}
+
+bool g_noteDrawState = false; // this draw's bindings are being collected
+
+void log_traced_draw() {
+  static uint32_t logged = 0;
+  if (!g_noteDrawState || sync_each_command() || logged >= 64) {
+    return;
+  }
+  ++logged;
+  for (const auto& line : g_drawState) {
+    log("gx2: traced draw:   %s", line.c_str());
+  }
+}
+
 void sync_after_command() {
   if (!sync_each_command()) {
     return;
@@ -469,6 +502,7 @@ struct Executor {
     if (prepare_draw()) {
       trace("draw", g_pass.pipeline, g_pass.pipeline->label.c_str(), c.vertexCount, c.firstVertex, c.instanceCount);
       GX2DrawEx(g_pass.pipeline->primitive, c.vertexCount, c.firstVertex, c.instanceCount);
+      log_traced_draw();
       sync_after_command();
     }
   }
@@ -480,9 +514,15 @@ struct Executor {
     const bool u32 = g_pass.indexFormat == wgpu::IndexFormat::Uint32;
     trace("drawIndexed", g_pass.pipeline, g_pass.pipeline->label.c_str(), c.indexCount, c.baseVertex, c.instanceCount);
     const uint8_t* base = indices->data + g_pass.indexOffset + uint64_t{c.firstIndex} * (u32 ? 4 : 2);
+    if (g_noteDrawState) {
+      note_draw_state("index buffer: %u %s indices at %p (buffer %p, %llu bytes), base vertex %d", c.indexCount,
+                      u32 ? "u32" : "u16", static_cast<const void*>(base), static_cast<const void*>(indices->data),
+                      static_cast<unsigned long long>(indices->size), c.baseVertex);
+    }
     // Index buffers hold host-endian (big-endian) indices.
     GX2DrawIndexedEx(g_pass.pipeline->primitive, c.indexCount, u32 ? GX2_INDEX_TYPE_U32 : GX2_INDEX_TYPE_U16, base,
                      static_cast<uint32_t>(c.baseVertex), c.instanceCount);
+    log_traced_draw();
     sync_after_command();
   }
   void operator()(const cmd::Dispatch&) const { log_unimplemented("compute dispatch"); }
@@ -583,7 +623,7 @@ struct Executor {
   }
 
   static void set_uniform_block(bool pixel, uint32_t location, uint32_t size, const void* data) {
-    if (sync_each_command()) {
+    if (g_noteDrawState) {
       note_draw_state("%s uniform block %u: %u bytes at %p", pixel ? "pixel" : "vertex", location, size, data);
     }
     if (pixel) {
@@ -601,7 +641,9 @@ struct Executor {
       g_counters.skippedDraws.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    if (sync_each_command()) {
+    g_noteDrawState = sync_each_command() ||
+                      (!traced_pipeline().empty() && pipeline->label.find(traced_pipeline()) != std::string::npos);
+    if (g_noteDrawState) {
       g_drawState.clear();
       note_draw_state("pipeline '%s' vs %p (%u regs) ps %p", pipeline->label.c_str(), pipeline->vertexProgram,
                       pipeline->vertexShader.size, pipeline->pixelProgram);
@@ -686,7 +728,7 @@ struct Executor {
           sampler = &samplerEntry->sampler.Get()->sampler;
         }
       }
-      if (sync_each_command()) {
+      if (g_noteDrawState) {
         const auto& t = view->gx2Texture;
         const auto& sf = t.surface;
         note_draw_state("%s texture %u: dim %u %ux%ux%u mips %u fmt 0x%x aa %u use 0x%x tile %u swizzle 0x%x "
@@ -697,6 +739,14 @@ struct Executor {
                         static_cast<unsigned>(sf.tileMode), sf.swizzle, sf.pitch, sf.alignment, sf.image,
                         sf.imageSize, sf.mipmaps, sf.mipmapSize, t.viewFirstMip, t.viewNumMips, t.viewFirstSlice,
                         t.viewNumSlices, t.compMap);
+      }
+      if (auto* texture = view->texture.Get(); texture != nullptr && !texture->gpuCachesInvalidated) {
+        const auto& surface = texture->surface;
+        GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, surface.image, surface.imageSize);
+        if (surface.mipmaps != nullptr) {
+          GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, surface.mipmaps, surface.mipmapSize);
+        }
+        texture->gpuCachesInvalidated = true;
       }
       if (binding.pixel) {
         GX2SetPixelTexture(&view->gx2Texture, binding.location);
@@ -715,7 +765,7 @@ struct Executor {
         return false;
       }
       const uint64_t size = bound.size == WGPU_WHOLE_SIZE ? buffer->size - bound.offset : bound.size;
-      if (sync_each_command()) {
+      if (g_noteDrawState) {
         note_draw_state("attribute buffer %u: %llu bytes, stride %u, at %p (buffer %llu bytes)", vb.slot,
                         static_cast<unsigned long long>(size), vb.stride,
                         static_cast<const void*>(buffer->data + bound.offset),
