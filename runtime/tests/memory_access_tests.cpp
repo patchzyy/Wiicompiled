@@ -197,6 +197,11 @@ void TestDeferredRanges() {
             "deferred registration accepted an empty range");
     Require(Memory::RegisterDeferredRead(0x80000100u, 4, nullptr, &calls) == 0,
             "deferred registration accepted no callback");
+    Require(Memory::RegisterDeferredRead(0xCC008000u, 32, CountRead, &calls) == 0,
+            "deferred registration accepted the GX gather window");
+    Require(Memory::RegisterDeferredRead(0xCBFFFFFCu, 8, CountRead, &calls) == 0 &&
+                Memory::RegisterDeferredRead(0xCDFFFFFCu, 8, CountRead, &calls) == 0,
+            "deferred registration accepted a range overlapping the MMIO window");
     Require(Memory::RegisterDeferredRead(0x80000100u, 4, CountRead, &calls) != 0,
             "valid deferred registration failed");
     Require(!MemoryInline::ResolveDeferredReads(0x80000001u, SIZE_MAX) && calls == 0,
