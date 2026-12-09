@@ -42,9 +42,29 @@ foreach(_file IN LISTS _mkw_aurora_lib_files)
     set(_src "${MKW_AURORA_DIR}/lib/${_file}")
     set(_dst "${MKW_AURORA_WIIU_LIB}/${_file}")
     list(FIND _mkw_be_files "${_file}" _be_index)
-    if(_file STREQUAL "internal.hpp" OR _file STREQUAL "gfx/tex_copy_conv.cpp" OR NOT _be_index EQUAL -1)
+    if(_file STREQUAL "internal.hpp" OR _file STREQUAL "gfx/tex_copy_conv.cpp" OR _file STREQUAL "gfx/resources.hpp"
+       OR NOT _be_index EQUAL -1)
         file(READ "${_src}" _content)
-        if(_file STREQUAL "gfx/tex_copy_conv.cpp")
+        if(_file STREQUAL "gfx/resources.hpp")
+            # Aurora sizes its per-frame buffers for PC games; with six staging copies they took
+            # 380 MiB of the Wii U's 1 GiB, and the game ran out of memory in races. Mario Kart Wii
+            # peaked at 4 MiB of uniforms (loading a race) and 8 MiB of texture uploads in a frame
+            # (larger uploads go through an overflow buffer of their own).
+            string(REPLACE "\r\n" "\n" _content "${_content}")
+            foreach(_pair "UniformBufferSize = 25165824@UniformBufferSize = 8388608"
+                          "VertexBufferSize = 5242880@VertexBufferSize = 3145728"
+                          "StorageBufferSize = 8388608@StorageBufferSize = 3145728"
+                          "TextureUploadSize = 25165824@TextureUploadSize = 8388608")
+                string(REPLACE "@" ";" _pair "${_pair}")
+                list(GET _pair 0 _old)
+                list(GET _pair 1 _new)
+                string(FIND "${_content}" "${_old}" _at)
+                if(_at EQUAL -1)
+                    message(FATAL_ERROR "aurora_wiiu.cmake: ${_old} not found in lib/${_file}; update the patch")
+                endif()
+                string(REPLACE "${_old}" "${_new}" _content "${_content}")
+            endforeach()
+        elseif(_file STREQUAL "gfx/tex_copy_conv.cpp")
             # The EFB copy shader returns early from inside a branch on a uniform. Compiled for
             # Latte, that shader gave the display copy a red channel mixed with blue (Mario's
             # blue overalls turned purple); the same code without the early return is correct.
