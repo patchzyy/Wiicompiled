@@ -181,8 +181,8 @@ void shutdown_gx2() {
   GX2SetDRCEnable(FALSE);
   GX2Shutdown();
   free_scan_buffers();
-  free_gpu(g_context);
-  free_gpu(g_commandPool);
+  free_gpu_now(g_context);
+  free_gpu_now(g_commandPool);
   g_context = nullptr;
   g_commandPool = nullptr;
 }
@@ -299,10 +299,26 @@ void* alloc_gpu(size_t size, size_t alignment) {
   return MEMAllocFromDefaultHeapEx(static_cast<uint32_t>(size), static_cast<int>(alignment));
 }
 
-void free_gpu(void* ptr) {
+void free_gpu_now(void* ptr) {
   if (ptr != nullptr) {
     MEMFreeToDefaultHeap(ptr);
   }
+}
+
+// An object dies once no recorded command list holds it, but the GPU may still be reading
+// its memory for work already flushed: the GX2 command buffer refers to it by address. Its
+// memory is therefore returned only once everything submitted so far has completed;
+// reusing it earlier showed up as garbage vertices and invalid fetch shaders.
+void free_gpu(void* ptr) {
+  if (ptr == nullptr) {
+    return;
+  }
+  const uint64_t serial = last_submit_serial();
+  if (serial <= completed_serial()) {
+    MEMFreeToDefaultHeap(ptr);
+    return;
+  }
+  when_complete(serial, [ptr] { MEMFreeToDefaultHeap(ptr); });
 }
 
 bool start() {
@@ -336,7 +352,7 @@ void stop() {
   g_wake.notify_all();
   int result = 0;
   OSJoinThread(&g_thread, &result);
-  free_gpu(g_stack);
+  free_gpu_now(g_stack);
   g_stack = nullptr;
   g_started = false;
 }

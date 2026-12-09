@@ -53,7 +53,10 @@ void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void log_unimplemented(const char* what, uint32_t limit = 4);
 
 void* alloc_gpu(size_t size, size_t alignment);
+// Returns GPU-visible memory once all work submitted so far has completed.
 void free_gpu(void* ptr);
+// Returns it at once: only for memory the GPU no longer uses (shutdown).
+void free_gpu_now(void* ptr);
 
 // --- GX2 thread (gx2_system.cpp) ---------------------------------------------------------
 
