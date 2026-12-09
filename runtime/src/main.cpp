@@ -44,6 +44,10 @@
 #elif defined(__WIIU__)
 #include <coreinit/context.h>
 #include <coreinit/exception.h>
+#include <coreinit/thread.h>
+#include <coreinit/time.h>
+#include <proc_ui/procui.h>
+#include <sysapp/launch.h>
 #include <csignal>
 #include <unistd.h>
 // Defined in platform/wiiu/stdio_wiiu.cpp.
@@ -63,6 +67,34 @@ void EnableUdpConsoleMirror();
 #endif
 #endif
 #include <unistd.h>
+#endif
+
+#if defined(__WIIU__)
+namespace {
+// Leaves for the Wii U Menu instead of stopping in place: a stopped application keeps the
+// console in the foreground with nothing on screen, and only a power cycle got out of it.
+// ProcUI has to see the exit through on the main thread; a crash on another thread leaves
+// that to the main loop, which sees WHBProcIsRunning() turn false and exits normally.
+[[noreturn]] void ExitToMenuAfterCrash() {
+    SYSLaunchMenu();
+    if (OSGetCurrentThread() == OSGetDefaultThread(1)) {
+        for (;;) {
+            const ProcUIStatus status = ProcUIProcessMessages(TRUE);
+            if (status == PROCUI_STATUS_EXITING) {
+                break;
+            }
+            if (status == PROCUI_STATUS_RELEASE_FOREGROUND) {
+                ProcUIDrawDoneRelease();
+            }
+        }
+        ProcUIShutdown();
+        std::_Exit(EXIT_FAILURE);
+    }
+    for (;;) {
+        OSSleepTicks(OSSecondsToTicks(1));
+    }
+}
+} // namespace
 #endif
 
 #include "abi_bridge.h"
@@ -882,7 +914,11 @@ void WriteCrashArtifacts(std::string_view reason, std::string_view extraDetails,
     WriteCrashArtifacts("missing_target", message.str(), &target);
     ShowRuntimeFatalPopup("Missing translated function", message.str());
     MarkFatalErrorReported();
+#if defined(__WIIU__)
+    ExitToMenuAfterCrash();
+#else
     std::exit(EXIT_FAILURE);
+#endif
 }
 
 } // namespace RuntimeCrash
@@ -1171,7 +1207,8 @@ struct CafeFaultRecord {
     uint32_t dsisr = 0;
 };
 
-[[noreturn]] void CafeFaultContinuation(uint32_t type, uint32_t pc, uint32_t dar, uint32_t dsisr) {
+[[noreturn]] void CafeFaultContinuation(uint32_t type, uint32_t pc, uint32_t dar, uint32_t dsisr,
+                                       uint32_t hostLr, uint32_t hostSp) {
     const CafeFaultRecord fault{type, pc, dar, dsisr};
     // DSISR bit 6 (0x02000000) is set for a store.
     const bool isWrite = fault.type == OS_EXCEPTION_TYPE_DSI && (fault.dsisr & 0x02000000u) != 0;
@@ -1193,6 +1230,27 @@ struct CafeFaultRecord {
         std::cerr << " while executing " << g_lastEntryLabel;
     }
     std::cerr << std::endl;
+    {
+        // Native call chain at the fault: the faulting function's LR, then the saved LR of
+        // each frame on the back chain (load addresses; the startup
+        // log gives where InstallCafeExceptionHandlers landed, to map them back to the .elf).
+        char line[512];
+        int length = std::snprintf(line, sizeof(line), "%08x", hostLr);
+        uint32_t frame = hostSp;
+        for (int depth = 0; depth < 20 && frame != 0 && (frame & 3) == 0; ++depth) {
+            const uint32_t next = *reinterpret_cast<const uint32_t*>(frame);
+            if (next <= frame || next - frame > 0x100000) {
+                break;
+            }
+            length += std::snprintf(line + length, sizeof(line) - length, " %08x",
+                                    reinterpret_cast<const uint32_t*>(next)[1]);
+            if (length >= static_cast<int>(sizeof(line)) - 12) {
+                break;
+            }
+            frame = next;
+        }
+        RT_LOG(RT_TAG_RUNTIME) << "native frames: " << line << std::endl;
+    }
     if (const CpuContext* cpu = TryGetCpuContext()) {
         RT_LOG(RT_TAG_RUNTIME) << "===== DUMPING CPU STATE =====" << std::endl;
         SystemBridge::DumpCpuState(cpu);
@@ -1213,7 +1271,7 @@ struct CafeFaultRecord {
     std::cout.flush();
     std::fflush(stdout);
     std::fflush(stderr);
-    std::_Exit(EXIT_FAILURE);
+    ExitToMenuAfterCrash();
 }
 
 template <OSExceptionType Type>
@@ -1222,6 +1280,8 @@ BOOL CafeExceptionCallback(OSContext* context) {
     context->gpr[4] = context->srr0;
     context->gpr[5] = context->dar;
     context->gpr[6] = context->dsisr;
+    context->gpr[7] = context->lr;
+    context->gpr[8] = context->gpr[1];
     context->srr0 = reinterpret_cast<uint32_t>(&CafeFaultContinuation);
     return TRUE;
 }
@@ -1458,6 +1518,8 @@ int RuntimeMain(int argc, char** argv) {
 #elif defined(__WIIU__)
     InstallCafeExceptionHandlers();
     ::EnableUdpConsoleMirror();
+    RT_LOGF(RT_TAG_RUNTIME, "InstallCafeExceptionHandlers loaded at %p\n",
+            reinterpret_cast<void*>(&InstallCafeExceptionHandlers));
 #else
     InstallPosixMemoryFaultHandler();
 #endif

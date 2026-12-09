@@ -110,3 +110,10 @@ target_link_options(WiiCompiled PRIVATE
     -Wl,--wrap=__syscall_cond_wait -Wl,--wrap=__syscall_cond_wait_recursive
     -Wl,--wrap=__syscall_cond_signal -Wl,--wrap=__syscall_cond_broadcast -Wl,--wrap=__syscall_cond_close)
 mkw_wiiu_create_rpx(WiiCompiled)
+# The .wuhb gets a title ID from its metadata rather than from the file contents, so Cemu
+# keeps one shader cache across builds (a bare .rpx starts a new one every build), and on
+# the console it shows up on the Wii U Menu and exits back to it.
+mkw_wiiu_create_wuhb(WiiCompiled
+    NAME "Wiicompiled"
+    SHORT_NAME "Wiicompiled"
+    AUTHOR "Wiicompiled")

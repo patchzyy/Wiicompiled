@@ -115,6 +115,17 @@ bool NandRemove(const std::filesystem::path& path) {
 bool NandRename(const std::filesystem::path& from, const std::filesystem::path& to) {
     std::error_code ec;
     std::filesystem::rename(from, to, ec);
+#if defined(__WIIU__)
+    // The Cafe OS file system refuses to rename over an existing file, unlike POSIX
+    // rename(), so every save replacement failed. Remove the target and retry. A crash
+    // between the two steps leaves the new data in .nandsafe.tmp, which the read path reports.
+    if (ec && std::filesystem::exists(to)) {
+        std::error_code removeEc;
+        std::filesystem::remove(to, removeEc);
+        ec.clear();
+        std::filesystem::rename(from, to, ec);
+    }
+#endif
     return !ec;
 }
 

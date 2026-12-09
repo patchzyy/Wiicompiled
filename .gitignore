@@ -77,3 +77,4 @@ output.txt
 # Operating System
 .DS_Store
 wiiu/tools/wiiu_udp.log
+wiiu/tools/wiiu_logs/
