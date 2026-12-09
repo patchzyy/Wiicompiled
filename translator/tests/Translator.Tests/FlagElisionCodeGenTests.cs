@@ -650,7 +650,7 @@ public class FlagElisionCodeGenTests
 
         var code = Emit(function);
 
-        Assert.Contains("extern \"C\" void restrict_probe(CpuContext* MKW_RESTRICT ctx)", code, StringComparison.Ordinal);
+        Assert.Contains("extern \"C\" void MKW_TRANSLATED_BODY_CALL MKW_TRANSLATED_BODY(restrict_probe)(CpuContext* MKW_RESTRICT ctx)", code, StringComparison.Ordinal);
         Assert.Contains("extern \"C\" void func_80001000(CpuContext* MKW_RESTRICT ctx)", code, StringComparison.Ordinal);
         // Top-level restrict is not part of the function type, so forward
         // declarations stay plain and still match.

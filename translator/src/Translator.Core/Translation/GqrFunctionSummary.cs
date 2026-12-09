@@ -20,7 +20,8 @@ public sealed class GqrFunctionSummary
         uint[] directGuestTargets,
         sbyte[] gqrAffinityByVariable,
         byte localWriteMask,
-        bool hasUnknownGuestOrIndirectCall)
+        bool hasUnknownGuestOrIndirectCall,
+        GqrInvariantWriteKind gqr0Writes)
     {
         EntryBlock = entryBlock;
         Blocks = blocks;
@@ -28,6 +29,7 @@ public sealed class GqrFunctionSummary
         GqrAffinityByVariable = gqrAffinityByVariable;
         LocalWriteMask = localWriteMask;
         HasUnknownGuestOrIndirectCall = hasUnknownGuestOrIndirectCall;
+        Gqr0Writes = gqr0Writes;
     }
 
     internal int EntryBlock { get; }
@@ -36,6 +38,12 @@ public sealed class GqrFunctionSummary
     private sbyte[] GqrAffinityByVariable { get; }
     internal byte LocalWriteMask { get; }
     internal bool HasUnknownGuestOrIndirectCall { get; }
+
+    /// <summary>
+    /// How this function's GQR0 writes relate to the whole-program "GQR0 is always 0" invariant,
+    /// judged under that invariant (so an mfspr GQR0 / mtspr GQR0 save-restore pair proves itself).
+    /// </summary>
+    public GqrInvariantWriteKind Gqr0Writes { get; }
 
     public static GqrFunctionSummary Create(IrFunction function)
     {
@@ -154,7 +162,10 @@ public sealed class GqrFunctionSummary
             directGuestTargets.OrderBy(target => target).ToArray(),
             gqrAffinityByVariable.ToArray(),
             localWriteMask,
-            hasUnknownGuestOrIndirectCall);
+            hasUnknownGuestOrIndirectCall,
+            (localWriteMask & 1) != 0
+                ? GqrConstantPropagation.ClassifyInvariantWrites(function, "gqr0", 0)
+                : GqrInvariantWriteKind.None);
     }
 
     internal int GetGqrAffinity(int variable) =>

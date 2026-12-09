@@ -320,7 +320,9 @@ void RegisterBulkTranslatedFunctions(const BulkTranslatedFunctionRecord* records
         info.nonvolatileFprWriteMask = record.preservesNonvolatileFprs
             ? 0u
             : (record.nonvolatileFprWriteMask & kPpcAllNonvolatileFprMask);
-        info.entryPoint = reinterpret_cast<void*>(record.entry);
+        // entryPoint only maps host PCs back to functions; the body holds the function's code.
+        info.entryPoint = record.body != nullptr ? reinterpret_cast<void*>(record.body)
+                                                 : reinterpret_cast<void*>(record.entry);
         info.rawCpuInvoker = record.entry;
         info.mustRemainDynamicallyDispatchable = record.mustRemainDynamicallyDispatchable;
         info.kind = record.kind;

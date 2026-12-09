@@ -9,16 +9,42 @@ namespace Translator.Core.Translation;
 public sealed record GqrConstantFlow(
     IReadOnlyDictionary<string, IReadOnlyDictionary<string, uint>> In);
 
-/// <summary>Forward must-constant propagation used only to specialize PSQ helpers.</summary>
+/// <summary>How the writes to one invariant GQR in a function relate to its invariant value.</summary>
+public enum GqrInvariantWriteKind : byte
+{
+    /// <summary>The function never writes the register.</summary>
+    None,
+    /// <summary>Every write provably stores the invariant value.</summary>
+    ProvenInvariant,
+    /// <summary>Some write stores a value the analysis cannot pin down; it gets a runtime check.</summary>
+    Unproven,
+    /// <summary>Some write provably stores a different constant, so the invariant cannot hold.</summary>
+    Violated
+}
+
+/// <summary>
+/// Forward must-constant propagation used only to specialize PSQ helpers.
+/// <para>
+/// <c>invariants</c> are whole-program facts (GQR key to value) that hold at every program point:
+/// at entry, after any call and after any write. The caller establishes them: every translated
+/// write to such a register either provably stores the value or is preceded by the runtime check
+/// <see cref="EnforceInvariants"/> inserts, which stops the program before a different value lands.
+/// </para>
+/// </summary>
 public static class GqrConstantPropagation
 {
     private static readonly StringComparer Comparer = StringComparer.OrdinalIgnoreCase;
 
+    /// <summary>Runtime helper that stops the program when an invariant GQR write would break it.</summary>
+    public const string InvariantCheckTarget = "PPC_CheckGqrInvariant";
+
     public static GqrConstantFlow Analyze(
         IrFunction function,
         IReadOnlyDictionary<string, uint>? entryConstants = null,
-        IReadOnlyDictionary<uint, byte>? calleeWriteMasks = null)
+        IReadOnlyDictionary<uint, byte>? calleeWriteMasks = null,
+        IReadOnlyDictionary<string, uint>? invariants = null)
     {
+        entryConstants = WithInvariants(entryConstants, invariants);
         var cfg = IrCfg.Build(function);
         var input = function.Blocks.ToDictionary(b => b.Label, _ => new Dictionary<string, uint>(Comparer), Comparer);
         var output = function.Blocks.ToDictionary(b => b.Label, _ => new Dictionary<string, uint>(Comparer), Comparer);
@@ -47,7 +73,7 @@ public static class GqrConstantPropagation
                     : Intersect(predecessors.Select(p => output[p]));
                 var newInput = new Dictionary<string, uint>(state, Comparer);
                 foreach (var instruction in block.Instructions)
-                    Transfer(instruction, state, output, calleeWriteMasks);
+                    Transfer(instruction, state, output, calleeWriteMasks, invariants);
                 if (!Same(input[block.Label], newInput)) { input[block.Label] = newInput; changed = true; }
                 if (!Same(output[block.Label], state)) { output[block.Label] = state; changed = true; }
                 if (!outputInitialized[block.Label]) { outputInitialized[block.Label] = true; changed = true; }
@@ -57,42 +83,139 @@ public static class GqrConstantPropagation
             input.ToDictionary(p => p.Key, p => (IReadOnlyDictionary<string, uint>)p.Value, Comparer));
     }
 
+    /// <param name="invariantsOnly">
+    /// Specialize from <paramref name="invariants"/> alone, ignoring every flow fact. For a body that
+    /// can be entered at labels the CFG does not show, where only whole-program facts are safe.
+    /// </param>
     public static IrFunction Specialize(
         IrFunction function,
         IReadOnlyDictionary<string, uint>? entryConstants = null,
         IReadOnlyDictionary<uint, byte>? calleeWriteMasks = null,
         bool requireRuntimeGuard = false,
-        bool resolvedOnly = false)
+        bool resolvedOnly = false,
+        IReadOnlyDictionary<string, uint>? invariants = null,
+        bool invariantsOnly = false)
     {
-        var flow = Analyze(function, entryConstants, calleeWriteMasks);
+        if (invariantsOnly && invariants is not { Count: > 0 }) return function;
+        var flow = invariantsOnly ? null : Analyze(function, entryConstants, calleeWriteMasks, invariants);
         var blocks = new List<IrBasicBlock>(function.Blocks.Count);
         foreach (var block in function.Blocks)
         {
-            var state = new Dictionary<string, uint>(flow.In[block.Label], Comparer);
+            var state = new Dictionary<string, uint>(
+                flow is null ? invariants! : flow.In[block.Label], Comparer);
             var instructions = new List<IrInstruction>(block.Instructions.Count);
             foreach (var instruction in block.Instructions)
             {
-                var rewritten = TrySpecializePsq(instruction, state, requireRuntimeGuard, resolvedOnly);
+                var rewritten = TrySpecializePsq(instruction, state, requireRuntimeGuard, resolvedOnly, invariants);
                 instructions.Add(rewritten);
-                Transfer(instruction, state, null, calleeWriteMasks);
+                if (flow is not null) Transfer(instruction, state, null, calleeWriteMasks, invariants);
             }
             blocks.Add(new IrBasicBlock(block.Label, instructions));
         }
         return new IrFunction(function.Name, function.EntryLabel, blocks);
     }
 
+    /// <summary>
+    /// Inserts a <see cref="InvariantCheckTarget"/> call in front of every write to an invariant GQR
+    /// that the local analysis cannot prove stores the invariant value. The check aborts on any
+    /// other value, so the register keeps its invariant value on every path that continues.
+    /// </summary>
+    public static IrFunction EnforceInvariants(
+        IrFunction function,
+        IReadOnlyDictionary<string, uint>? invariants)
+    {
+        if (invariants is not { Count: > 0 }) return function;
+        var unproven = FindInvariantWrites(function, invariants)
+            .Where(site => site.Kind == GqrInvariantWriteKind.Unproven || site.Kind == GqrInvariantWriteKind.Violated)
+            .Select(site => site.Instruction)
+            .ToHashSet(ReferenceEqualityComparer.Instance);
+        if (unproven.Count == 0) return function;
+        var blocks = new List<IrBasicBlock>(function.Blocks.Count);
+        foreach (var block in function.Blocks)
+        {
+            var instructions = new List<IrInstruction>(block.Instructions.Count + 1);
+            foreach (var instruction in block.Instructions)
+            {
+                if (unproven.Contains(instruction) && instruction is IrAssign assign &&
+                    GqrKey(assign.Destination) is { } key)
+                {
+                    instructions.Add(new IrCall(string.Empty, InvariantCheckTarget, new[]
+                    {
+                        IrValue.Imm(key[3] - '0'),
+                        IrValue.Imm(invariants[key]),
+                        assign.Value
+                    }));
+                }
+                instructions.Add(instruction);
+            }
+            blocks.Add(new IrBasicBlock(block.Label, instructions));
+        }
+        return new IrFunction(function.Name, function.EntryLabel, blocks);
+    }
+
+    /// <summary>The strongest violation among a function's writes to <paramref name="key"/>.</summary>
+    public static GqrInvariantWriteKind ClassifyInvariantWrites(IrFunction function, string key, uint value)
+    {
+        var kind = GqrInvariantWriteKind.None;
+        var invariants = new Dictionary<string, uint>(Comparer) { [key] = value };
+        foreach (var site in FindInvariantWrites(function, invariants))
+            if (site.Kind > kind) kind = site.Kind;
+        return kind;
+    }
+
+    private static IEnumerable<(IrInstruction Instruction, GqrInvariantWriteKind Kind)> FindInvariantWrites(
+        IrFunction function,
+        IReadOnlyDictionary<string, uint> invariants)
+    {
+        // Callee effects do not matter: the invariant registers are re-established after every call.
+        var flow = Analyze(function, invariants: invariants);
+        var result = new List<(IrInstruction, GqrInvariantWriteKind)>();
+        foreach (var block in function.Blocks)
+        {
+            var state = new Dictionary<string, uint>(flow.In[block.Label], Comparer);
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction is IrAssign assign && GqrKey(assign.Destination) is { } key &&
+                    invariants.TryGetValue(key, out var expected))
+                {
+                    var kind = !TryValue(assign.Value, state, out var stored, invariants)
+                        ? GqrInvariantWriteKind.Unproven
+                        : stored == expected
+                            ? GqrInvariantWriteKind.ProvenInvariant
+                            : GqrInvariantWriteKind.Violated;
+                    result.Add((instruction, kind));
+                }
+                Transfer(instruction, state, null, null, invariants);
+            }
+        }
+        return result;
+    }
+
+    private static IReadOnlyDictionary<string, uint>? WithInvariants(
+        IReadOnlyDictionary<string, uint>? constants,
+        IReadOnlyDictionary<string, uint>? invariants)
+    {
+        if (invariants is not { Count: > 0 }) return constants;
+        var merged = new Dictionary<string, uint>(constants ?? new Dictionary<string, uint>(), Comparer);
+        foreach (var pair in invariants) merged[pair.Key] = pair.Value;
+        return merged;
+    }
+
     private static IrInstruction TrySpecializePsq(
         IrInstruction instruction,
         IReadOnlyDictionary<string, uint> state,
         bool requireRuntimeGuard,
-        bool resolvedOnly)
+        bool resolvedOnly,
+        IReadOnlyDictionary<string, uint>? invariants)
     {
+        // An invariant needs no entry guard: it holds everywhere, whatever the caller.
+        bool Guard(string key) => requireRuntimeGuard && invariants?.ContainsKey(key) != true;
         if (instruction is IrResolvedPsqLoad load && load.KnownGqr is null &&
             state.TryGetValue($"gqr{load.I}", out var loadGqr))
-            return load with { KnownGqr = loadGqr, GuardKnownGqr = requireRuntimeGuard };
+            return load with { KnownGqr = loadGqr, GuardKnownGqr = Guard($"gqr{load.I}") };
         if (instruction is IrResolvedPsqStore store && store.KnownGqr is null &&
             state.TryGetValue($"gqr{store.I}", out var storeGqr))
-            return store with { KnownGqr = storeGqr, GuardKnownGqr = requireRuntimeGuard };
+            return store with { KnownGqr = storeGqr, GuardKnownGqr = Guard($"gqr{store.I}") };
         if (resolvedOnly) return instruction;
         if (instruction is not IrCall call) return instruction;
         var isLoad = call.Target.Equals("PPC_PsqL", StringComparison.OrdinalIgnoreCase);
@@ -101,21 +224,32 @@ public static class GqrConstantPropagation
         if (indexArgument < 0 || call.Arguments.Count <= indexArgument ||
             !TryValue(call.Arguments[indexArgument], state, out var index) || index >= 8 ||
             !state.TryGetValue($"gqr{index}", out var gqr)) return instruction;
-        var suffix = requireRuntimeGuard ? "KnownGuarded" : "Known";
+        var suffix = Guard($"gqr{index}") ? "KnownGuarded" : "Known";
         return call with { Target = $"{call.Target}{suffix}_{gqr:X8}" };
     }
 
     private static void Transfer(IrInstruction instruction, Dictionary<string, uint> state,
         IReadOnlyDictionary<string, Dictionary<string, uint>>? predecessorOut,
-        IReadOnlyDictionary<uint, byte>? calleeWriteMasks)
+        IReadOnlyDictionary<uint, byte>? calleeWriteMasks,
+        IReadOnlyDictionary<string, uint>? invariants = null)
+    {
+        TransferCore(instruction, state, predecessorOut, calleeWriteMasks, invariants);
+        if (invariants is null) return;
+        foreach (var pair in invariants) state[pair.Key] = pair.Value;
+    }
+
+    private static void TransferCore(IrInstruction instruction, Dictionary<string, uint> state,
+        IReadOnlyDictionary<string, Dictionary<string, uint>>? predecessorOut,
+        IReadOnlyDictionary<uint, byte>? calleeWriteMasks,
+        IReadOnlyDictionary<string, uint>? invariants)
     {
         switch (instruction)
         {
             case IrAssign assign:
-                SetOrKill(assign.Destination, assign.Value, state);
+                SetOrKill(assign.Destination, assign.Value, state, invariants);
                 break;
             case IrBinary binary:
-                if (TryValue(binary.Left, state, out var left) && TryValue(binary.Right, state, out var right) &&
+                if (TryValue(binary.Left, state, out var left, invariants) && TryValue(binary.Right, state, out var right, invariants) &&
                     TryBinary(binary.Op, left, right, out var result)) state[binary.Destination] = result;
                 else state.Remove(binary.Destination);
                 break;
@@ -149,17 +283,22 @@ public static class GqrConstantPropagation
         }
     }
 
-    private static void SetOrKill(string destination, IrValue value, Dictionary<string, uint> state)
+    private static void SetOrKill(string destination, IrValue value, Dictionary<string, uint> state,
+        IReadOnlyDictionary<string, uint>? invariants)
     {
         var key = GqrKey(destination) ?? destination;
-        if (TryValue(value, state, out var constant)) state[key] = constant;
+        if (TryValue(value, state, out var constant, invariants)) state[key] = constant;
         else state.Remove(key);
     }
 
-    private static bool TryValue(IrValue value, IReadOnlyDictionary<string, uint> state, out uint constant)
+    private static bool TryValue(IrValue value, IReadOnlyDictionary<string, uint> state, out uint constant,
+        IReadOnlyDictionary<string, uint>? invariants = null)
     {
         if (value is { Kind: "const", Constant: { } immediate }) { constant = unchecked((uint)immediate); return true; }
         if (value is { Kind: "register", RegisterName: { } name } && state.TryGetValue(name, out constant)) return true;
+        // Any SSA version of an invariant GQR (an mfspr read) holds the invariant value.
+        if (value is { Kind: "register", RegisterName: { } register } && invariants is not null &&
+            GqrKey(register) is { } gqrKey && invariants.TryGetValue(gqrKey, out constant)) return true;
         constant = 0; return false;
     }
 

@@ -90,6 +90,10 @@ add_executable(mkw_memory_access_tests
 target_include_directories(mkw_memory_access_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
 target_compile_features(mkw_memory_access_tests PRIVATE cxx_std_20)
 target_compile_options(mkw_memory_access_tests PRIVATE -fno-fast-math -ffp-contract=off)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+    # The psq stack-store comparison includes the SSSE3 psq helpers.
+    target_compile_options(mkw_memory_access_tests PRIVATE -march=x86-64-${MKW_X86_CPU_PROFILE})
+endif()
 if(MKW_PLATFORM_WINDOWS)
     target_link_libraries(mkw_memory_access_tests PRIVATE dbghelp)
 endif()

@@ -3,6 +3,7 @@
 #include "hle/hollywood_gpio.h"
 #include "isa/ppc_isa_float.h"
 #include "isa/ppc_isa_fpenv.h"
+#include "isa/ppc_isa_quantized.h"
 #include "system_bridge.h"
 
 #include <array>
@@ -11,6 +12,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 // Link with memory.cpp and the platform's real guest_flat_memory implementation.
 namespace RecompMod {
@@ -422,6 +424,206 @@ void TestSingleLoads() {
         }
     }
 }
+// The pre-split decisions, kept verbatim so the new inline tiers can be compared against them.
+bool OldSpanNeedsPolicy(uint32_t address, uint32_t length) {
+    return address > UINT32_MAX - (length - 1) || MemoryInline::FlatWriteNeedsPolicy(address) ||
+           MemoryInline::FlatWriteNeedsPolicy(address + (length - 1));
+}
+
+uint8_t* OldResolveRangeHost(uint32_t start, uint32_t length, bool needsWrite) {
+    if (length == 0 || length > MemoryInline::kPageSize || start > UINT32_MAX - (length - 1)) return nullptr;
+    if (needsWrite && (MemoryInline::FlatWriteNeedsPolicy(start) ||
+                       MemoryInline::FlatWriteNeedsPolicy(start + (length - 1))))
+        return nullptr;
+    return MKW_FLAT_GUEST_BASE + start;
+}
+
+void CheckSpanAndRange(uint32_t address, uint32_t length, uint64_t& mismatches) {
+    mismatches += MemoryInline::FlatWriteSpanNeedsPolicy(address, length) != OldSpanNeedsPolicy(address, length);
+    for (bool needsWrite : {false, true}) {
+        mismatches += MemoryInline::ResolveRangeHost(address, 0, length, true, needsWrite) !=
+                      OldResolveRangeHost(address, length, needsWrite);
+    }
+}
+
+void TestSpanPolicy() {
+    // Both forms only change value next to these edges, so sweep around each one for every
+    // width the translator and psq helpers use, then stride the whole space.
+    uint64_t mismatches = 0;
+    const uint32_t lengths[] = {1u, 2u, 3u, 4u, 7u, 8u, 16u, 24u, 4096u, MemoryInline::kPageSize - 1,
+                                MemoryInline::kPageSize};
+    for (uint32_t length : lengths) {
+        for (uint32_t edge : {0u, 0xCC000000u, 0xCE000000u}) {
+            for (uint32_t offset = 0; offset < 0x4000u; ++offset) {
+                CheckSpanAndRange(edge - 0x2000u + offset, length, mismatches);
+                CheckSpanAndRange(edge - length - 0x10u + (offset & 0x3Fu), length, mismatches);
+            }
+        }
+        for (uint64_t address = 0; address <= UINT32_MAX; address += 65521u)
+            CheckSpanAndRange(static_cast<uint32_t>(address), length, mismatches);
+    }
+    Require(mismatches == 0, "span policy check differs from the wrap and both-endpoint checks");
+    Require(MemoryInline::ResolveRangeHost(0x80000000u, 0, 0u, true, true) == nullptr &&
+                MemoryInline::ResolveRangeHost(0x80000000u, 0, MemoryInline::kPageSize + 1, true, false) == nullptr,
+            "range lengths outside 1..kPageSize must stay unresolved");
+}
+
+// Old Memory::Write* bodies: every tier inline, then the policy path.
+template <typename T>
+void OldWriteGuest(uint32_t address, T value) {
+    if (!MemoryInline::TryWriteGuestScalar(address, value)) MemoryInline::WriteScalarSlow(address, value);
+}
+
+void OldWriteGuestFloat32(uint32_t address, double value) {
+    if (!MemoryInline::TryWriteGuestScalar(address, MemoryInline::ConvertPpcDoubleToSingleBits(value)))
+        MemoryInline::WriteFloat32Slow(address, value);
+}
+
+void OldWriteGuestFloat64(uint32_t address, double value) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if (!MemoryInline::TryWriteGuestScalar(address, bits)) MemoryInline::WriteFloat64Slow(address, value);
+}
+
+// Old WriteStack* bodies: both TryGetPointerFast tiers inline, then Memory::Write*.
+template <typename T>
+void OldWriteStack(uint32_t address, T value) {
+    if (!MemoryInline::WriteStackScalarFast(address, value)) MemoryInline::WriteGuestScalar(address, value);
+}
+
+void OldPsqStorePairFloatStack(uint32_t address, double value) {
+    uint8_t* host = nullptr;
+    if (MemoryInline::TryGetPointerFast(address, sizeof(uint64_t), host)) {
+        PpcStorePairPsqFloatToHostInline(host, value);
+        return;
+    }
+    Memory::Write64(address, PpcStorePairPsqFloatBitsPackedInline(PpcBitCastToU64Inline(value)));
+}
+
+struct WriteOutcome {
+    bool threw = false;
+    std::array<int, 24> bytes{};  // -1 marks an unmapped byte
+    bool operator==(const WriteOutcome& other) const { return threw == other.threw && bytes == other.bytes; }
+};
+
+template <typename Write>
+WriteOutcome RunWrite(uint32_t address, Write write) {
+    WriteOutcome outcome;
+    const uint32_t first = address - 8u;
+    for (uint32_t i = 0; i < outcome.bytes.size(); ++i) {
+        if (Memory::Contains(first + i, 1)) *Memory::GetPointer(first + i, 1) = 0x5A;
+    }
+    try {
+        write();
+    } catch (const Memory::AccessViolation&) {
+        outcome.threw = true;
+    }
+    for (uint32_t i = 0; i < outcome.bytes.size(); ++i)
+        outcome.bytes[i] = Memory::Contains(first + i, 1) ? *Memory::GetPointer(first + i, 1) : -1;
+    return outcome;
+}
+
+template <typename NewWrite, typename OldWrite>
+void CompareWrite(uint32_t address, NewWrite newWrite, OldWrite oldWrite, const char* what) {
+    const WriteOutcome expected = RunWrite(address, oldWrite);
+    const WriteOutcome actual = RunWrite(address, newWrite);
+    if (!(actual == expected)) {
+        std::cerr << what << " differs at 0x" << std::hex << address << std::dec << '\n';
+        throw std::runtime_error("split store differs from the original tiers");
+    }
+}
+
+std::vector<uint32_t> StoreBoundaryAddresses(uint32_t executable) {
+    std::vector<uint32_t> addresses;
+    const auto around = [&](uint32_t edge) {
+        for (uint32_t delta = 0; delta <= 9u; ++delta) {
+            addresses.push_back(edge - delta);
+            addresses.push_back(edge + delta);
+        }
+    };
+    for (uint32_t base : kBanks) {
+        around(base + 0x100u);
+        around(base + MemoryInline::kPageSize);
+        around(base + 2 * MemoryInline::kPageSize);
+        around(base + static_cast<uint32_t>(kBankSize));
+    }
+    around(kSmallBase);
+    around(kSmallBase + 0x1000u);
+    around(executable);
+    around(executable + 0x1000u);
+    around(0u);  // top of the space: the "top" region ends exactly at 4 GiB
+    around(0xCC000000u);
+    around(0xCE000000u);
+    return addresses;
+}
+
+void TestSplitStores() {
+    // A mixed 1 MiB page (one executable 4 KiB page) zeroes the coarse bias and forces the
+    // sparse tier, exactly the THP-buffer shape the outlined path must keep native.
+    const uint32_t executable = 0x80004000u;
+    RecompMod::g_executableWriteGuardPages[executable >> 12].store(1);
+    RecompMod::g_executableWriteGuardCoarsePages[executable >> 20].store(1);
+    Memory::RefreshWritableFastPathsForExecutableRanges();
+    Require(MemoryInline::g_sparseWritablePageTables[executable >> 20] != nullptr,
+            "split store test did not reach the sparse writable tier");
+
+    std::cerr.setstate(std::ios::failbit);  // unmapped slow paths dump a host stack each time
+    struct RestoreCerr { ~RestoreCerr() { std::cerr.clear(); } } restoreCerr;
+    for (uint32_t address : StoreBoundaryAddresses(executable)) {
+        if (MemoryInline::IsGpuFifoAddress(address) || MemoryInline::IsGpuFifoAddress(address + 7u)) continue;
+        const uint8_t v8 = 0xA1;
+        const uint16_t v16 = 0xB2C3;
+        const uint32_t v32 = 0xD4E5F607u;
+        const uint64_t v64 = 0x1122334455667788ull;
+        const double f = -1.5e-3;
+        CompareWrite(address, [&] { Memory::Write8(address, v8); }, [&] { OldWriteGuest(address, v8); }, "Write8");
+        CompareWrite(address, [&] { Memory::Write16(address, v16); }, [&] { OldWriteGuest(address, v16); }, "Write16");
+        CompareWrite(address, [&] { Memory::Write32(address, v32); }, [&] { OldWriteGuest(address, v32); }, "Write32");
+        CompareWrite(address, [&] { Memory::Write64(address, v64); }, [&] { OldWriteGuest(address, v64); }, "Write64");
+        CompareWrite(address, [&] { Memory::WriteFloat32(address, f); }, [&] { OldWriteGuestFloat32(address, f); },
+                     "WriteFloat32");
+        CompareWrite(address, [&] { Memory::WriteFloat64(address, f); }, [&] { OldWriteGuestFloat64(address, f); },
+                     "WriteFloat64");
+        CompareWrite(address, [&] { MemoryInline::WriteStack8(address, v8); }, [&] { OldWriteStack(address, v8); },
+                     "WriteStack8");
+        CompareWrite(address, [&] { MemoryInline::WriteStack16(address, v16); }, [&] { OldWriteStack(address, v16); },
+                     "WriteStack16");
+        CompareWrite(address, [&] { MemoryInline::WriteStack32(address, v32); }, [&] { OldWriteStack(address, v32); },
+                     "WriteStack32");
+        CompareWrite(address, [&] { MemoryInline::WriteStack64(address, v64); }, [&] { OldWriteStack(address, v64); },
+                     "WriteStack64");
+        CompareWrite(address, [&] { MemoryInline::WriteStackFloat32(address, f); },
+                     [&] { OldWriteStack(address, MemoryInline::ConvertPpcDoubleToSingleBits(f)); },
+                     "WriteStackFloat32");
+        CompareWrite(address, [&] { MemoryInline::WriteStackFloat64(address, f); },
+                     [&] { OldWriteStack(address, PpcBitCastToU64Inline(f)); }, "WriteStackFloat64");
+        const double paired = PpcMakePairedResultInline(1.25f, -3.5f).d;
+        CompareWrite(address, [&] { PpcStorePairPsqFloatStackInline(address, paired); },
+                     [&] { OldPsqStorePairFloatStack(address, paired); }, "psq stack pair store");
+    }
+
+    RecompMod::g_executableWriteGuardPages[executable >> 12].store(0);
+    RecompMod::g_executableWriteGuardCoarsePages[executable >> 20].store(0);
+    Memory::RefreshWritableFastPathsForExecutableRanges();
+}
+
+void TestFlatWriteAfterRead() {
+    // Where FlatWriteNeedsPolicy is false the store-after-read family writes what FlatWrite* writes.
+    for (uint32_t address : {0x80000300u, 0x90000301u, kSmallBase + 0x10u}) {
+        (void)MemoryInline::FlatRead32(address);
+        MemoryInline::FlatWriteAfterRead32(address, 0x01020304u);
+        Require(Memory::Read32(address) == 0x01020304u, "FlatWriteAfterRead32 stored the wrong bytes");
+        MemoryInline::FlatWriteAfterRead16(address, 0xA0B0u);
+        MemoryInline::FlatWriteAfterRead8(address + 2u, 0xC0u);
+        Require(Memory::Read32(address) == 0xA0B0C004u, "FlatWriteAfterRead8/16 stored the wrong bytes");
+        MemoryInline::FlatWriteAfterReadFloat64(address, 2.0);
+        Require(Memory::Read64(address) == PpcBitCastToU64Inline(2.0), "FlatWriteAfterReadFloat64 stored the wrong bytes");
+        MemoryInline::FlatWriteAfterReadFloat32(address, 0.5);
+        MemoryInline::FlatWriteAfterReadFloat32KnownSingle(address + 4u, 0.25);
+        Require(Memory::Read32(address) == 0x3F000000u && Memory::Read32(address + 4u) == 0x3E800000u,
+                "FlatWriteAfterReadFloat32 stored the wrong bytes");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -429,8 +631,8 @@ int main(int argc, char** argv) {
         Memory::Init(TestConfig());
         const std::string_view selection = argc > 1 ? argv[1] : "all";
         Require(selection == "all" || selection == "ranges" || selection == "single-loads" ||
-                    selection == "deferred-endpoint",
-                "expected all, ranges, single-loads or deferred-endpoint");
+                    selection == "deferred-endpoint" || selection == "stores",
+                "expected all, ranges, single-loads, deferred-endpoint or stores");
         if (selection == "all" || selection == "ranges") {
             TestRanges();
             TestWritableRanges();
@@ -439,6 +641,11 @@ int main(int argc, char** argv) {
             TestInvalidConfig();
         }
         if (selection == "all" || selection == "deferred-endpoint") TestDeferredEndpoint();
+        if (selection == "all" || selection == "stores") {
+            TestSpanPolicy();
+            TestSplitStores();
+            TestFlatWriteAfterRead();
+        }
         if (selection == "all" || selection == "single-loads") TestSingleLoads();
         Memory::Reset();
         return 0;

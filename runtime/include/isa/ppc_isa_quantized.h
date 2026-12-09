@@ -869,10 +869,10 @@ inline double PpcLoadSinglePsqQuantizedStackInline(uint32_t addr, uint32_t scale
         1.0f).d;
 }
 
-inline void PpcStorePairPsqFloatStackInline(uint32_t addr, double value)
+// MemoryInline::WriteStack64's exact proof (WriteStackScalarFast ->
+// TryGetPointerFast), then the same Memory::Write64 fallback on a miss.
+MKW_PPC_NO_INLINE inline void PpcStorePairPsqFloatStackOutlined(uint32_t addr, double value)
 {
-    // MemoryInline::WriteStack64's exact proof (WriteStackScalarFast ->
-    // TryGetPointerFast), then the same Memory::Write64 fallback on a miss.
     uint8_t* host = nullptr;
     if (MemoryInline::TryGetPointerFast(addr, sizeof(uint64_t), host)) [[likely]]
     {
@@ -880,6 +880,19 @@ inline void PpcStorePairPsqFloatStackInline(uint32_t addr, double value)
         return;
     }
     Memory::Write64(addr, PpcStorePairPsqFloatBitsPackedInline(PpcBitCastToU64Inline(value)));
+}
+
+// Only TryGetPointerFast's first tier stays inline, as in MemoryInline::WriteStack*; any miss
+// runs the complete original sequence above.
+inline void PpcStorePairPsqFloatStackInline(uint32_t addr, double value)
+{
+    uint8_t* host = nullptr;
+    if (MemoryInline::TryGetPointerCoarse(addr, host)) [[likely]]
+    {
+        PpcStorePairPsqFloatToHostInline(host, value);
+        return;
+    }
+    PpcStorePairPsqFloatStackOutlined(addr, value);
 }
 
 template <typename QuantizedType>

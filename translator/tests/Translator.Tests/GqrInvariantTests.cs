@@ -1,0 +1,207 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Translator.Core.Analysis;
+using Translator.Core.Analysis.Representation;
+using Translator.Core.Analysis.Ssa;
+using Translator.Core.CodeGen;
+using Translator.Core.Ir;
+using Translator.Core.Representation;
+using Translator.Core.Translation;
+using Xunit;
+
+namespace Translator.Tests;
+
+/// <summary>
+/// The whole-program GQR0 == 0 invariant: PSQ sites on GQR0 specialize everywhere (across calls,
+/// without entry guards, in resumable bodies), writes are classified under the invariant, and every
+/// write it cannot prove stores 0 carries the runtime check that keeps it true.
+/// </summary>
+public sealed class GqrInvariantTests
+{
+    private static readonly IReadOnlyDictionary<string, uint> Gqr0Zero =
+        new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase) { ["gqr0"] = 0u };
+
+    [Fact]
+    public void InvariantSpecializesGqr0AcrossGuestAndIndirectCalls()
+    {
+        var function = Function(
+            PsqLoad(0),
+            new IrCall(string.Empty, "func_80001000", Array.Empty<IrValue>()),
+            PsqLoad(0),
+            new IrIndirectCall(string.Empty, IrValue.Register("r5"), Array.Empty<IrValue>()),
+            PsqStore(0),
+            PsqLoad(2),
+            new IrReturn(null));
+
+        var instructions = GqrConstantPropagation.Specialize(function, invariants: Gqr0Zero).Blocks[0].Instructions;
+
+        Assert.Equal(2, instructions.Count(i => i is IrCall { Target: "PPC_PsqLKnown_00000000" }));
+        Assert.Single(instructions, i => i is IrCall { Target: "PPC_PsqStKnown_00000000" });
+        // Only GQR0 is an invariant.
+        Assert.Single(instructions, i => i is IrCall { Target: "PPC_PsqL" });
+    }
+
+    [Fact]
+    public void WithoutTheInvariantGqr0StaysGeneric()
+    {
+        var instructions = GqrConstantPropagation.Specialize(Function(PsqLoad(0), new IrReturn(null)))
+            .Blocks[0].Instructions;
+        Assert.Single(instructions, i => i is IrCall { Target: "PPC_PsqL" });
+    }
+
+    [Fact]
+    public void InvariantSitesNeverTakeAnEntryGuard()
+    {
+        var function = Function(PsqLoad(0), PsqLoad(5), new IrReturn(null));
+        var instructions = GqrConstantPropagation.Specialize(
+            function,
+            new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase) { ["gqr5"] = 0x00070007u },
+            requireRuntimeGuard: true,
+            invariants: Gqr0Zero).Blocks[0].Instructions;
+
+        Assert.Single(instructions, i => i is IrCall { Target: "PPC_PsqLKnown_00000000" });
+        Assert.Single(instructions, i => i is IrCall { Target: "PPC_PsqLKnownGuarded_00070007" });
+    }
+
+    [Fact]
+    public void InvariantsOnlyModeIgnoresFlowFacts()
+    {
+        var function = Function(
+            new IrAssign("gqr2", IrValue.Imm(0x00040004)),
+            PsqLoad(2),
+            PsqLoad(0),
+            new IrReturn(null));
+
+        var instructions = GqrConstantPropagation.Specialize(
+            function, invariants: Gqr0Zero, invariantsOnly: true).Blocks[0].Instructions;
+
+        Assert.Single(instructions, i => i is IrCall { Target: "PPC_PsqLKnown_00000000" });
+        Assert.Single(instructions, i => i is IrCall { Target: "PPC_PsqL" });
+    }
+
+    [Fact]
+    public void ConstantZeroAndSaveRestoreWritesAreProven()
+    {
+        var zero = Function(
+            new IrAssign("r3", IrValue.Imm(0)),
+            new IrAssign("gqr0", IrValue.Register("r3")),
+            new IrReturn(null));
+        // mfspr r5, GQR0 ... mtspr GQR0, r5, in SSA form.
+        var saveRestore = new SsaTransformer().Convert(Function(
+            new IrAssign("r5", IrValue.Register("gqr0")),
+            new IrAssign("r6", IrValue.Imm(0x00040004)),
+            new IrAssign("gqr2", IrValue.Register("r6")),
+            new IrAssign("gqr0", IrValue.Register("r5")),
+            new IrReturn(null))).Function;
+
+        Assert.Equal(GqrInvariantWriteKind.ProvenInvariant, GqrConstantPropagation.ClassifyInvariantWrites(zero, "gqr0", 0));
+        Assert.Equal(GqrInvariantWriteKind.ProvenInvariant, GqrConstantPropagation.ClassifyInvariantWrites(saveRestore, "gqr0", 0));
+        Assert.Same(zero, GqrConstantPropagation.EnforceInvariants(zero, Gqr0Zero));
+        Assert.Same(saveRestore, GqrConstantPropagation.EnforceInvariants(saveRestore, Gqr0Zero));
+    }
+
+    [Fact]
+    public void UnknownWriteIsUnprovenAndGetsTheRuntimeCheckFirst()
+    {
+        // Like TRKRestoreExtended1Block: GQR0 reloaded from memory.
+        var function = Function(
+            new IrLoad("r20", new IrAddress("r3", 0x1A4), 4),
+            new IrAssign("gqr0", IrValue.Register("r20")),
+            PsqLoad(0),
+            new IrReturn(null));
+
+        Assert.Equal(GqrInvariantWriteKind.Unproven, GqrConstantPropagation.ClassifyInvariantWrites(function, "gqr0", 0));
+        var enforced = GqrConstantPropagation.EnforceInvariants(function, Gqr0Zero).Blocks[0].Instructions;
+        var check = Assert.IsType<IrCall>(enforced[1]);
+        Assert.Equal(GqrConstantPropagation.InvariantCheckTarget, check.Target);
+        Assert.Equal(new long?[] { 0, 0 }, check.Arguments.Take(2).Select(argument => argument.Constant));
+        Assert.Equal("r20", check.Arguments[2].RegisterName);
+        Assert.IsType<IrAssign>(enforced[2]);
+        // The site after the checked write still specializes.
+        Assert.Contains(GqrConstantPropagation.Specialize(
+                GqrConstantPropagation.EnforceInvariants(function, Gqr0Zero), invariants: Gqr0Zero).Blocks[0].Instructions,
+            i => i is IrCall { Target: "PPC_PsqLKnown_00000000" });
+    }
+
+    [Fact]
+    public void NonZeroConstantWriteViolatesTheInvariant()
+    {
+        var function = Function(
+            new IrAssign("r3", IrValue.Imm(0x00040004)),
+            new IrAssign("gqr0", IrValue.Register("r3")),
+            new IrReturn(null));
+
+        Assert.Equal(GqrInvariantWriteKind.Violated, GqrConstantPropagation.ClassifyInvariantWrites(function, "gqr0", 0));
+        Assert.Equal(GqrInvariantWriteKind.Violated, GqrFunctionSummary.Create(function).Gqr0Writes);
+        // Mod code keeps running under a base that assumed the invariant only through the check.
+        Assert.Contains(GqrConstantPropagation.EnforceInvariants(function, Gqr0Zero).Blocks[0].Instructions,
+            i => i is IrCall { Target: GqrConstantPropagation.InvariantCheckTarget });
+    }
+
+    [Fact]
+    public void SummaryClassifiesGqr0Writes()
+    {
+        Assert.Equal(GqrInvariantWriteKind.None,
+            GqrFunctionSummary.Create(Function(new IrAssign("gqr2", IrValue.Imm(4)), new IrReturn(null))).Gqr0Writes);
+        Assert.Equal(GqrInvariantWriteKind.ProvenInvariant,
+            GqrFunctionSummary.Create(Function(new IrAssign("gqr0", IrValue.Imm(0)), new IrReturn(null))).Gqr0Writes);
+        Assert.Equal(GqrInvariantWriteKind.Unproven,
+            GqrFunctionSummary.Create(Function(new IrAssign("gqr0", IrValue.Register("r3")), new IrReturn(null))).Gqr0Writes);
+    }
+
+    [Fact]
+    public void CheckHelperHasNoArchitecturalEffect()
+    {
+        var check = new IrCall(string.Empty, GqrConstantPropagation.InvariantCheckTarget,
+            new[] { IrValue.Imm(0), IrValue.Imm(0), IrValue.Register("r3") });
+        Assert.Equal(GuestCallBoundaryFlags.None, GuestHelperEffectCatalog.Analyze(check).BoundaryFlags);
+    }
+
+    [Fact]
+    public void CodegenEmitsKnownGqr0FormsAndTheWriteCheck()
+    {
+        var code = Emit(Function(
+            PsqLoad(0),
+            new IrLoad("r20", new IrAddress("r3", 0x1A4), 4),
+            new IrAssign("gqr0", IrValue.Register("r20")),
+            PsqStore(0),
+            new IrReturn(null)));
+
+        Assert.Contains("PPC_PsqLKnownInline<0u, 0u, 0x00000000u>(ctx,", code, StringComparison.Ordinal);
+        Assert.Contains("PPC_PsqStKnownInline<0u, 0u, 0x00000000u>(ctx,", code, StringComparison.Ordinal);
+        Assert.Contains("PPC_CheckGqrInvariant(", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("PPC_PsqLInline<", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("mkw_gqr0", code, StringComparison.Ordinal);
+        Assert.True(code.IndexOf("PPC_CheckGqrInvariant(", StringComparison.Ordinal) <
+                    code.IndexOf("ctx->gqr[0] =", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void CodegenWithoutTheInvariantKeepsTheRuntimeGqrRead()
+    {
+        var code = Emit(Function(PsqLoad(0), new IrReturn(null)), withInvariant: false);
+
+        Assert.Contains("ctx->gqr[0]", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("0x00000000u>", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("PPC_CheckGqrInvariant", code, StringComparison.Ordinal);
+    }
+
+    private static string Emit(IrFunction function, bool withInvariant = true) =>
+        new CxxLinearCodeGenerator().Emit(
+            0x80001000u,
+            new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            gqrInvariants: withInvariant ? Gqr0Zero : null);
+
+    private static IrCall PsqLoad(int index) =>
+        new("f1", "PPC_PsqL", new[] { IrValue.Register("r4"), IrValue.Imm(0), IrValue.Imm(index) });
+
+    private static IrCall PsqStore(int index) =>
+        new(string.Empty, "PPC_PsqSt",
+            new[] { IrValue.Register("r4"), IrValue.Register("f1"), IrValue.Imm(0), IrValue.Imm(index) });
+
+    private static IrFunction Function(params IrInstruction[] instructions) =>
+        new("gqr_invariant", "entry", new[] { new IrBasicBlock("entry", instructions) });
+}

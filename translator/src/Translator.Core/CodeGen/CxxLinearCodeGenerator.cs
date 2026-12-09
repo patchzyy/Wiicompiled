@@ -23,8 +23,20 @@ public sealed partial class CxxLinearCodeGenerator
     /// </summary>
     internal const string CpuContextDefinitionParameter = "CpuContext* MKW_RESTRICT ctx";
 
+    /// <summary>
+    /// Every translated body is defined under <c>MKW_TRANSLATED_BODY(name)</c> with
+    /// <c>MKW_TRANSLATED_BODY_CALL</c> (System V on Windows x64, the plain public symbol elsewhere),
+    /// so direct translated-to-translated calls skip the Win64 XMM6-XMM15/RSI/RDI saves.
+    /// </summary>
     internal static string FunctionDefinitionSignature(string name) =>
+        $"extern \"C\" void MKW_TRANSLATED_BODY_CALL MKW_TRANSLATED_BODY({name})({CpuContextDefinitionParameter})";
+
+    /// <summary>A Win64-compatible public definition (the registry, host code and indirect callers enter here).</summary>
+    internal static string PublicFunctionDefinitionSignature(string name) =>
         $"extern \"C\" void {name}({CpuContextDefinitionParameter})";
+
+    /// <summary>Defines the public symbol entering the body; expands to nothing where the body is the public symbol.</summary>
+    internal static string TranslatedEntryDefinition(string name) => $"MKW_TRANSLATED_ENTRY({name})";
 
     private readonly IGuestFunctionAbiProvider _guestAbiProvider;
 
@@ -100,7 +112,8 @@ public sealed partial class CxxLinearCodeGenerator
         bool gqrConstantsRequireRuntimeGuard = false,
         bool enableLeafAbiSpillElision = false,
         IReadOnlySet<uint>? modOverridableCallTargets = null,
-        bool enableGpuFifoBurstCoalescing = true)
+        bool enableGpuFifoBurstCoalescing = true,
+        IReadOnlyDictionary<string, uint>? gqrInvariants = null)
     {
         modOverridableCallTargets ??= new HashSet<uint>();
         nonReturningCallTargets ??= new HashSet<uint>();
@@ -133,11 +146,19 @@ public sealed partial class CxxLinearCodeGenerator
             : ElideFctiwStackLowWordLoads(ElideOverwrittenPsqStackLoads(leafStackFunction), types));
         var isGuestCallFree = FunctionEligibleForLeafRegisterCache(func);
         var hasProvenKernelEntry = isGuestCallFree && gqrEntryConstants is { Count: > 0 };
+        // Whole-program GQR invariants hold at every point, labels a resume can enter included,
+        // once each unproven write to them carries its runtime check.
+        func = GqrConstantPropagation.EnforceInvariants(func, gqrInvariants);
         if (!resumableBody)
         {
             func = GqrConstantPropagation.Specialize(
                 func, gqrEntryConstants, gqrCalleeWriteMasks,
-                gqrConstantsRequireRuntimeGuard);
+                gqrConstantsRequireRuntimeGuard, invariants: gqrInvariants);
+        }
+        else
+        {
+            func = GqrConstantPropagation.Specialize(
+                func, invariants: gqrInvariants, invariantsOnly: true);
         }
         // Call-free proven kernels amortize very small ranges. Ordinary functions
         // use the epoch-safe scalar form and a higher threshold to avoid adding
@@ -371,6 +392,16 @@ public sealed partial class CxxLinearCodeGenerator
         // can be emitted more than once with a different residency mode. The
         // inputs above are all deterministic and immutable from here on, so two
         // invocations with the same residency produce identical text.
+        // A resumable body is entered on edges the CFG liveness does not see, so its calls keep the
+        // contract-wide boundary.
+        var directCallLiveAfter = PlanDirectCallLiveAfter(
+            func, guestAbiContracts, modOverridableCallTargets, suppressedInstructionMasks, flagElision.FusedBranches,
+            enabled: residencyOwnsPrimaryBody && !resumableBody && !needsInstructionContinuationLabels &&
+                     continuationCallCount == 0);
+        var exitRestoredGprMask = PlanExitRestoredGprMask(
+            func, cfg,
+            enabled: residencyOwnsPrimaryBody && !resumableBody && !needsInstructionContinuationLabels &&
+                     continuationCallCount == 0);
         var emittedDirectCallTargets = new SortedSet<uint>();
         var emittedLocalLabelAddresses = new SortedSet<uint>();
         string EmitFunctionBody(RegisterResidency? residency, int bufferBaseLength, bool discardResult = false)
@@ -380,6 +411,9 @@ public sealed partial class CxxLinearCodeGenerator
             var previousLocalLabels = _emittedLocalLabelAddresses;
             var previousFifoBurstSlot = _activeGpuFifoBurstSlot;
             var previousHoistedGqrIndices = _hoistedGqrIndices;
+            var previousExitRestoredGprMask = _exitRestoredGprMask;
+            _exitRestoredGprMask = exitRestoredGprMask;
+            var previousFlatReadStoreProofs = _flatReadStoreProofs;
             _activeResidency = residency;
             _emittedDirectCallTargets = emittedDirectCallTargets;
             _emittedLocalLabelAddresses = emittedLocalLabelAddresses;
@@ -466,6 +500,10 @@ public sealed partial class CxxLinearCodeGenerator
                         ? suppressedMask
                         : null;
                     continuationLabelStarts.TryGetValue(block.Label, out var continuationLabelsByStart);
+                    // A resumed body can enter mid-block, after the proving load.
+                    _flatReadStoreProofs = resumeLabelPairedStates is null
+                        ? FlatReadStoreProofs.Build(block.Instructions, nonTerminatorCount, blockSuppressed, types, knownConstants, stackFacts)
+                        : null;
 
                     for (var i = 0; i < nonTerminatorCount; i++)
                     {
@@ -516,6 +554,10 @@ public sealed partial class CxxLinearCodeGenerator
                             HasLocallyProvenStackFrameBase(block.Instructions, i, stackFacts);
                         _activeGpuFifoBurstSlot = gpuFifoBurstPlan.Slot(block.Label, i);
                         _knownSingleFprsBefore = knownSingleBefore;
+                        _directCallLiveAfter = directCallLiveAfter is not null &&
+                                               directCallLiveAfter.TryGetValue((block.Label, i), out var liveAfterCall)
+                            ? liveAfterCall
+                            : null;
                         try
                         {
                             EmitInstruction(block.Label, directCallOrdinal, block.Instructions[i], body, bufferBaseLength, 1, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, knownConstants, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase, localFallthroughLr, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, resumeLabelPairedStates);
@@ -524,6 +566,7 @@ public sealed partial class CxxLinearCodeGenerator
                         {
                             _activeGpuFifoBurstSlot = null;
                             _knownSingleFprsBefore = KnownSingleFprs.None;
+                            _directCallLiveAfter = null;
                         }
                         UpdateKnownUIntConstants(block.Instructions[i], localConstants);
                         if (gpuFifoBurstPlan.Completion(block.Label, i) is { } completedBurst)
@@ -659,6 +702,8 @@ public sealed partial class CxxLinearCodeGenerator
                 _emittedLocalLabelAddresses = previousLocalLabels;
                 _activeGpuFifoBurstSlot = previousFifoBurstSlot;
                 _hoistedGqrIndices = previousHoistedGqrIndices;
+                _exitRestoredGprMask = previousExitRestoredGprMask;
+                _flatReadStoreProofs = previousFlatReadStoreProofs;
             }
         }
 
@@ -666,6 +711,7 @@ public sealed partial class CxxLinearCodeGenerator
         // really formats (inline EABI thunks read r11 with no IR operand; raw branch conditions reference CR/CTR
         // as plain text), then discard the result. The buffer offset below matters because call-site temporaries
         // uniquify themselves by position in the translation unit.
+        sb.AppendLine(TranslatedEntryDefinition(implementationName));
         var bodyBufferBaseLength = sb.Length +
             FunctionDefinitionSignature(implementationName).Length +
             Environment.NewLine.Length;
@@ -695,7 +741,7 @@ public sealed partial class CxxLinearCodeGenerator
         if (!emitModRegistration && !cxxName.Equals(aliasName, StringComparison.OrdinalIgnoreCase))
         {
             sb.AppendLine();
-            sb.AppendLine(FunctionDefinitionSignature(aliasName));
+            sb.AppendLine(PublicFunctionDefinitionSignature(aliasName));
             sb.AppendLine("{");
             sb.AppendLine($"    {cxxName}(ctx);");
             sb.AppendLine("}");

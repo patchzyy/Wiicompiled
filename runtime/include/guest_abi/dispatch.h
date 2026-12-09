@@ -64,12 +64,51 @@ struct TranslatedFunctionInfo {
     FunctionKind kind = FunctionKind::BaseTranslated;
 };
 
+// A translated function body (see MKW_TRANSLATED_BODY_CALL). Clang compiles every call through
+// this type for the body's convention, so a Win64 host caller saves its own XMM6-XMM15, RSI and
+// RDI around the call and a translated caller saves nothing.
+using MkwTranslatedBodyEntry = void (MKW_TRANSLATED_BODY_CALL*)(CpuContext*);
+
+#define MKW_DECLARE_TRANSLATED_BODY(symbol) \
+    extern "C" MKW_TRANSLATED_BODY_CALL void MKW_TRANSLATED_BODY(symbol)(CpuContext* ctx)
+
+#if MKW_TRANSLATED_BODY_IS_DISTINCT
+// The one Win64 frame that saves XMM6-XMM15, RSI and RDI for a caller entering a System V body.
+// Each public symbol tail calls into it, so a function's Win64 entry costs a few bytes of code.
+MKW_PPC_NO_INLINE inline void MkwEnterTranslatedBody(CpuContext* ctx, MkwTranslatedBodyEntry body) {
+    body(ctx);
+}
+// Defines the Win64 public symbol for a translated body defined in the same translation unit.
+#define MKW_TRANSLATED_ENTRY(symbol)                                                        \
+    MKW_DECLARE_TRANSLATED_BODY(symbol);                                                     \
+    extern "C" void symbol(CpuContext* ctx) {                                                \
+        MkwEnterTranslatedBody(ctx, &MKW_TRANSLATED_BODY(symbol));                           \
+    }
+#define MKW_TRANSLATED_BODY_POINTER(symbol) (&MKW_TRANSLATED_BODY(symbol))
+#else
+#define MKW_TRANSLATED_ENTRY(symbol)
+#define MKW_TRANSLATED_BODY_POINTER(symbol) nullptr
+#endif
+
 struct RawDispatchRecord {
     uint32_t address = 0;
     void (*entry)(CpuContext*) = nullptr;
     uint32_t nonvolatileFprWriteMask = kPpcAllNonvolatileFprMask;
     bool preserveNonvolatileGprs = false;
+    // The translated body behind entry, when the generated table knows it. Calling it skips the
+    // shared Win64 entry frame. Always null where the body is the public symbol itself.
+    MkwTranslatedBodyEntry body = nullptr;
 };
+
+MKW_PPC_FORCE_INLINE void InvokeRawDispatchRecord(const RawDispatchRecord* record, CpuContext* cpu) {
+#if MKW_TRANSLATED_BODY_IS_DISTINCT
+    if (record->body != nullptr) {
+        record->body(cpu);
+        return;
+    }
+#endif
+    record->entry(cpu);
+}
 
 // Translator-owned indirect dispatch is split by the high address byte and
 // then by 4 KiB guest pages. Each populated segment stores only the contiguous
@@ -285,6 +324,17 @@ struct KnownTranslatedCpuCall {
         static constexpr void (*Entry)(CpuContext*) = &winner;                            \
     }
 
+// The same trait for a winner the translator emitted, called through its body directly.
+#define MKW_TRANSLATED_BODY_TRAIT(addr, winner, nonvolatile_fpr_write_mask)               \
+    MKW_DECLARE_TRANSLATED_BODY(winner);                                                  \
+    template <>                                                                           \
+    struct KnownTranslatedCpuCall<0x##addr##u> {                                          \
+        static constexpr bool kAvailable = true;                                          \
+        static constexpr uint32_t kNonvolatileFprWriteMask = nonvolatile_fpr_write_mask;  \
+        static constexpr bool kMustRemainDynamicallyDispatchable = false;                 \
+        static constexpr MkwTranslatedBodyEntry Entry = &MKW_TRANSLATED_BODY(winner);     \
+    }
+
 template <uint32_t Target>
 struct KnownNativeCpuCall {
     static constexpr bool kAvailable = false;
@@ -399,6 +449,9 @@ struct BulkTranslatedFunctionRecord {
     uint32_t priority;
     uint64_t moduleId;
     bool mustRemainDynamicallyDispatchable;
+    // The translated body behind entry, where it is a separate symbol. Registered as the host
+    // address of the function so a host PC inside the body resolves to this function.
+    MkwTranslatedBodyEntry body = nullptr;
 };
 
 void RegisterBulkTranslatedFunctions(const BulkTranslatedFunctionRecord* records, size_t count);
@@ -436,9 +489,9 @@ inline bool TryDispatchRawCpuTarget(const RawDispatchRecord* record, CpuContext*
     PpcNonvolatileFprGuard fprGuard(cpu, record->nonvolatileFprWriteMask);
     if (TryGetCpuContext() != cpu) {
         CpuContextScope scope(cpu);
-        record->entry(cpu);
+        InvokeRawDispatchRecord(record, cpu);
     } else {
-        record->entry(cpu);
+        InvokeRawDispatchRecord(record, cpu);
     }
     return true;
 }
@@ -601,7 +654,7 @@ MKW_PPC_FORCE_INLINE bool TryDispatchUnguardedRawCpuTarget(uint32_t target, CpuC
         return false;
     }
     RecompMod::ScopedTranslatedExecutionAddress translatedExecution(record->address, currentExecution);
-    record->entry(cpu);
+    InvokeRawDispatchRecord(record, cpu);
     return true;
 }
 

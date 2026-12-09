@@ -22,6 +22,9 @@ public readonly record struct GuestStateMask(
 {
     public static GuestStateMask Empty => default;
 
+    public static GuestStateMask Full =>
+        new(uint.MaxValue, uint.MaxValue, byte.MaxValue, true, true, true, true, byte.MaxValue, byte.MaxValue);
+
     public bool IsEmpty =>
         Gpr == 0 && Fpr == 0 && Cr == 0 && !Xer && !Ctr && !Lr && !Fpscr && Gqr == 0 && Hid == 0;
 
@@ -88,6 +91,27 @@ public sealed record GuestStateFreeCallVariant(
     uint Target,
     string Symbol,
     GuestAbiContract Contract);
+
+/// <summary>
+/// Settings for a liveness solve that codegen uses to drop call boundary syncs, where an
+/// underestimated live set would leave a stale value in a resident local. Every call or
+/// instruction without a precise contract counts as reading the whole architectural state.
+/// </summary>
+public sealed record GuestStateLivenessOptions
+{
+    /// <summary>Direct call targets whose runtime winner may not match their contract.</summary>
+    public IReadOnlySet<uint> OpaqueCallTargets { get; init; } = new HashSet<uint>();
+
+    /// <summary>Instruction positions the emitter skips, so they neither read nor write.</summary>
+    public Func<string, int, bool>? IsSuppressed { get; init; }
+
+    /// <summary>
+    /// State a block's emitted terminator reads beyond its IR operands, keyed by block label. A fused
+    /// branch compares the operands of a suppressed compare itself, so they are read at the branch.
+    /// </summary>
+    public IReadOnlyDictionary<string, GuestStateMask> TerminatorReads { get; init; } =
+        new Dictionary<string, GuestStateMask>();
+}
 
 public sealed record GuestStateLivenessResult(
     IReadOnlyDictionary<string, GuestStateMask> BlockLiveIn,
@@ -156,7 +180,8 @@ public static class GuestStateLivenessAnalyzer
     public static GuestStateLivenessResult Analyze(
         IrFunction function,
         IReadOnlyDictionary<uint, GuestAbiContract> calleeContracts,
-        GuestStateMask exitLive)
+        GuestStateMask exitLive,
+        GuestStateLivenessOptions? options = null)
     {
         var blockList = function.Blocks;
         var blockCount = blockList.Count;
@@ -198,7 +223,7 @@ public static class GuestStateLivenessAnalyzer
                     foreach (var label in blockSuccessors) outgoing = outgoing.Union(liveIn[label]);
                 }
 
-                var incoming = TransferBlock(block, outgoing, calleeContracts, calls: null);
+                var incoming = TransferBlock(block, outgoing, calleeContracts, calls: null, options);
                 if (outgoing != liveOut[block.Label] || incoming != liveIn[block.Label])
                 {
                     liveOut[block.Label] = outgoing;
@@ -210,7 +235,7 @@ public static class GuestStateLivenessAnalyzer
 
         var calls = new List<GuestCallSiteStateContract>();
         foreach (var block in function.Blocks)
-            TransferBlock(block, liveOut[block.Label], calleeContracts, calls);
+            TransferBlock(block, liveOut[block.Label], calleeContracts, calls, options);
         calls.Sort(static (left, right) =>
         {
             var block = string.CompareOrdinal(left.BlockLabel, right.BlockLabel);
@@ -232,11 +257,16 @@ public static class GuestStateLivenessAnalyzer
         IrBasicBlock block,
         GuestStateMask live,
         IReadOnlyDictionary<uint, GuestAbiContract> calleeContracts,
-        List<GuestCallSiteStateContract>? calls)
+        List<GuestCallSiteStateContract>? calls,
+        GuestStateLivenessOptions? options)
     {
         for (var index = block.Instructions.Count - 1; index >= 0; --index)
         {
             var instruction = block.Instructions[index];
+            if (options?.IsSuppressed?.Invoke(block.Label, index) == true)
+                continue;
+            if (options is not null && TryTransferConservativeCall(instruction, calleeContracts, options, ref live))
+                continue;
             if (instruction is IrCall call &&
                 GuestTargetParser.TryParseAddress(call.Target, out var target) &&
                 calleeContracts.TryGetValue(target, out var contract))
@@ -248,6 +278,10 @@ public static class GuestStateLivenessAnalyzer
                     inputs = inputs.Union(GuestStateMask.Empty with { Lr = true });
                 var possibleWrites = GuestStateMask.FromContractWrites(contract);
                 var definiteWrites = GuestStateMask.FromContractDefiniteWrites(contract);
+                // A callee's scalar FPR write keeps PS1, so the conservative mode never lets one end
+                // the caller's live range.
+                if (options is not null)
+                    definiteWrites = definiteWrites with { Fpr = 0 };
                 var liveAfter = live;
                 calls?.Add(new GuestCallSiteStateContract(
                     block.Label, index, 0, target, inputs, liveAfter.Intersect(possibleWrites), liveAfter));
@@ -260,8 +294,89 @@ public static class GuestStateLivenessAnalyzer
             }
 
             live = live.Except(Writes(instruction)).Union(Reads(instruction));
+            if (options is not null)
+            {
+                live = live.Union(ConservativeExtraReads(instruction));
+                if (index == block.Instructions.Count - 1 &&
+                    options.TerminatorReads.TryGetValue(block.Label, out var terminatorReads))
+                    live = live.Union(terminatorReads);
+            }
         }
         return live;
+    }
+
+    /// <summary>
+    /// The conservative mode's call cases. Inline save and restore thunks are emitted in place and
+    /// read r11 as their frame base; a call without a precise contract (missing, a full fence or
+    /// an opaque target) may observe every register. Returns false for a call the ordinary
+    /// contract transfer models exactly.
+    /// </summary>
+    private static bool TryTransferConservativeCall(
+        IrInstruction instruction,
+        IReadOnlyDictionary<uint, GuestAbiContract> calleeContracts,
+        GuestStateLivenessOptions options,
+        ref GuestStateMask live)
+    {
+        if (instruction is not IrCall call || !GuestTargetParser.TryParseAddress(call.Target, out var target))
+            return false;
+
+        if (GuestAbiContractAnalyzer.TryGetInlineThunk(target, out var thunk, out var start))
+        {
+            var range = uint.MaxValue << start;
+            var frame = GuestStateMask.Empty with { Gpr = (1u << 1) | (1u << 11) };
+            live = thunk switch
+            {
+                GuestAbiContractAnalyzer.InlineThunkKind.SaveGpr => live.Union(frame with { Gpr = frame.Gpr | range }),
+                GuestAbiContractAnalyzer.InlineThunkKind.SaveFpr => live.Union(frame with { Fpr = range }),
+                GuestAbiContractAnalyzer.InlineThunkKind.RestGpr =>
+                    live.Except(GuestStateMask.Empty with { Gpr = range }).Union(frame),
+                _ => live.Except(GuestStateMask.Empty with { Fpr = range }).Union(frame)
+            };
+            return true;
+        }
+
+        if (calleeContracts.TryGetValue(target, out var contract) &&
+            !contract.HasFullSynchronizationFence &&
+            !options.OpaqueCallTargets.Contains(target))
+        {
+            return false;
+        }
+
+        live = GuestStateMask.Full;
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the ordinary transfer leaves implicit: helper state reached through CpuContext, raw
+    /// branch condition text, and exits that hand the whole context to an unknown observer.
+    /// </summary>
+    private static GuestStateMask ConservativeExtraReads(IrInstruction instruction)
+    {
+        switch (instruction)
+        {
+            case IrCall call when !GuestTargetParser.TryParseAddress(call.Target, out _):
+                var effect = GuestHelperEffectCatalog.Analyze(call);
+                if ((effect.BoundaryFlags & GuestCallBoundaryFlags.RequiresCompleteContext) != 0)
+                    return GuestStateMask.Full;
+                return new GuestStateMask(
+                    effect.GprReadMask | effect.GprWriteMask, effect.FprReadMask | effect.FprWriteMask,
+                    (byte)(effect.CrReadMask | effect.CrWriteMask), effect.ReadsXer || effect.WritesXer,
+                    effect.ReadsCtr || effect.WritesCtr, effect.ReadsLr || effect.WritesLr, false, 0, 0);
+            case IrBranch branch:
+                var condition = branch.ConditionRegister;
+                return GuestStateMask.Empty with
+                {
+                    Cr = condition.Contains("ctx->cr", StringComparison.Ordinal) ||
+                         condition.Contains("GetCRBit(ctx", StringComparison.Ordinal) ? byte.MaxValue : (byte)0,
+                    Xer = condition.Contains("ctx->xer", StringComparison.Ordinal),
+                    Ctr = condition.Contains("ctx->ctr", StringComparison.Ordinal),
+                    Lr = condition.Contains("ctx->lr", StringComparison.Ordinal)
+                };
+            case IrUndefined or IrJumpTable or IrIndirectJump:
+                return GuestStateMask.Full;
+            default:
+                return GuestStateMask.Empty;
+        }
     }
 
     private static GuestStateMask Reads(IrInstruction instruction)
@@ -340,6 +455,14 @@ public static class GuestStateLivenessAnalyzer
     }
 
     private static void Add(ref GuestStateMask mask, string? name) => mask = mask.Union(Register(name));
+
+    /// <summary>The architectural registers these IR operands read.</summary>
+    public static GuestStateMask ValueReads(IEnumerable<IrValue> values)
+    {
+        var result = GuestStateMask.Empty;
+        foreach (var value in values) AddValue(ref result, value);
+        return result;
+    }
 
     private static void AddValue(ref GuestStateMask mask, IrValue value)
     {

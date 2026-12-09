@@ -41,6 +41,19 @@ inline constexpr bool MkwStateFreeAbiEnabled(uint32_t) noexcept
 #else
 #define MKW_STATE_FREE_CALL
 #endif
+// Every translated function body is System V on Windows x64 as well, under its own symbol, so a
+// direct call between two translated functions saves no XMM6-XMM15, RSI or RDI. The public symbol
+// keeps the Win64 convention for the registry, host code and any other declaration of it, and
+// enters the body through MkwEnterTranslatedBody. Elsewhere the body is the public symbol.
+#if defined(_WIN32) && defined(__x86_64__)
+#define MKW_TRANSLATED_BODY_CALL __attribute__((sysv_abi))
+#define MKW_TRANSLATED_BODY(symbol) symbol##_sysv
+#define MKW_TRANSLATED_BODY_IS_DISTINCT 1
+#else
+#define MKW_TRANSLATED_BODY_CALL
+#define MKW_TRANSLATED_BODY(symbol) symbol
+#define MKW_TRANSLATED_BODY_IS_DISTINCT 0
+#endif
 #define MKW_PPC_COLD __attribute__((cold))
 
 

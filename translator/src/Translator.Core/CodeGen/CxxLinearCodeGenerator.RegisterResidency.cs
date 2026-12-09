@@ -584,6 +584,34 @@ public sealed partial class CxxLinearCodeGenerator
                 FlushesXer: true,
                 ReloadsXer: contract.MayWriteXer);
         }
+
+        /// <summary>
+        /// <see cref="FromCalleeContract"/> narrowed by what this caller can still observe after the call.
+        /// A register no later instruction or exit reads is neither reloaded nor, unless the callee reads it,
+        /// flushed: its local stays stale but is overwritten before anything looks at it. A live GPR or CTR
+        /// the callee overwrites on every path skips the flush that only guarded its no-write path. FPRs and
+        /// the packed CR keep that flush, since a scalar write or one CR field leaves the rest of the old value.
+        /// </summary>
+        public static ResidencyBoundarySync FromCalleeContract(GuestAbiContract contract, GuestStateMask liveAfter)
+        {
+            if (contract.HasFullSynchronizationFence) return Full;
+            var reloadGpr = contract.GprPossibleWriteMask & liveAfter.Gpr;
+            var reloadFpr = contract.FprPossibleWriteMask & liveAfter.Fpr;
+            var reloadsCr = (contract.CrPossibleWriteMask & liveAfter.Cr) != 0;
+            var reloadsCtr = contract.MayWriteCtr && liveAfter.Ctr;
+            return new ResidencyBoundarySync(
+                FlushGprMask: contract.GprReadBeforeWriteMask | (reloadGpr & ~contract.GprDefiniteWriteMask) |
+                              StackPointerFlushMask,
+                FlushFprMask: contract.FprReadBeforeWriteMask | reloadFpr,
+                FlushesCr: contract.CrReadBeforeWriteMask != 0 || reloadsCr,
+                FlushesCtr: contract.ReadsCtrBeforeWrite || (reloadsCtr && !contract.DefinitelyWritesCtr),
+                ReloadGprMask: reloadGpr,
+                ReloadFprMask: reloadFpr,
+                ReloadsCr: reloadsCr,
+                ReloadsCtr: reloadsCtr,
+                FlushesXer: true,
+                ReloadsXer: contract.MayWriteXer && liveAfter.Xer);
+        }
     }
 
     /// <summary>
@@ -610,7 +638,12 @@ public sealed partial class CxxLinearCodeGenerator
     /// <summary>Write-back on a path that leaves the frame (return, tail dispatch): publishes the dirty registers, tracks nothing.</summary>
     private static void AppendExitFlush(StringBuilder sb, string pad)
     {
-        if (_activeResidency is { } residency) residency.AppendFlush(sb, pad, ResidencyBoundarySync.Full, leavesFrame: true);
+        if (_activeResidency is not { } residency) return;
+        // A register still equal to the value CpuContext holds needs no write-back.
+        var sync = _exitRestoredGprMask == 0
+            ? ResidencyBoundarySync.Full
+            : ResidencyBoundarySync.Full with { FlushGprMask = ~_exitRestoredGprMask };
+        residency.AppendFlush(sb, pad, sync, leavesFrame: true);
     }
 
     private static void AppendReload(StringBuilder sb, string pad, ResidencyBoundarySync sync)
@@ -633,7 +666,9 @@ public sealed partial class CxxLinearCodeGenerator
             return ResidencyBoundarySync.Full;
         }
 
-        return ResidencyBoundarySync.FromCalleeContract(contract);
+        return _directCallLiveAfter is { } liveAfter
+            ? ResidencyBoundarySync.FromCalleeContract(contract, liveAfter)
+            : ResidencyBoundarySync.FromCalleeContract(contract);
     }
 
     /// <summary>

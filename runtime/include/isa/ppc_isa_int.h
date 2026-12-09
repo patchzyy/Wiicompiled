@@ -21,6 +21,17 @@ extern "C" void OS_HLE_ProcessAlarms(int maxToProcess);
 extern "C" uint32_t PPC_Mcrxr(uint32_t crField);
 extern "C" uint32_t PPC_ReadSpr(uint32_t spr);
 extern "C" void PPC_WriteSpr(uint32_t spr, uint32_t value);
+
+// Whole-program GQR invariants (the translator's GQR0 == 0): translated code specializes every
+// psq_l/psq_st on such a register to the invariant value, so a write the translator could not
+// prove stores that value runs through this check first and stops the program on any other value
+// rather than letting specialized code compute with the wrong quantization.
+extern "C" [[noreturn]] void PPC_GqrInvariantViolated(uint32_t index, uint32_t expected, uint32_t value);
+inline void PPC_CheckGqrInvariant(uint32_t index, uint32_t expected, uint32_t value)
+{
+    if (value != expected) [[unlikely]]
+        PPC_GqrInvariantViolated(index, expected, value);
+}
 extern "C" uint32_t PPC_CrSetBit(uint32_t bitIndex, uint32_t value);
 extern "C" uint32_t PPC_CrLogical(uint32_t op, uint32_t bt, uint32_t ba, uint32_t bb);
 extern "C" uint32_t PPC_Mcrf(uint32_t dstField, uint32_t srcField);
