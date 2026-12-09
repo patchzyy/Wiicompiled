@@ -318,6 +318,47 @@ public sealed class GuestStateLivenessAnalyzerTests
         }
     }
 
+    [Fact]
+    public void BranchTargetsResolveToBlocksIgnoringCaseLikeTheEmitter()
+    {
+        const uint target = 0x80002000u;
+        var contracts = new Dictionary<uint, GuestAbiContract> { [target] = Contract(gprRead: 0, gprWrite: 1u << 5) };
+        // IrCfg.Build and the emitter take the "Use" edge into block "use", which reads r5.
+        var function = new IrFunction("caller", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
+                new IrBranch("eq", "Use", "kill")
+            }),
+            new IrBasicBlock("kill", new IrInstruction[] { new IrAssign("r5", IrValue.Imm(0)), new IrReturn(null) }),
+            new IrBasicBlock("use", new IrInstruction[] { new IrAssign("r6", IrValue.Register("r5")), new IrReturn(null) })
+        });
+
+        var call = Assert.Single(GuestStateLivenessAnalyzer.Analyze(
+            function, contracts, GuestStateMask.Empty, new GuestStateLivenessOptions()).DirectCalls);
+        Assert.NotEqual(0u, call.LiveAfter.Gpr & (1u << 5));
+    }
+
+    [Fact]
+    public void EmptyBlockIsAnExitLikeInTheEmitter()
+    {
+        const uint target = 0x80002000u;
+        var contracts = new Dictionary<uint, GuestAbiContract> { [target] = Contract(gprRead: 0, gprWrite: 1u << 5) };
+        // IrCfg.Build gives the empty block no successor, so the emitter flushes and returns there
+        // instead of reaching the block that overwrites r5.
+        var function = new IrFunction("caller", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[] { new IrCall("lr", "0x80002000", Array.Empty<IrValue>()) }),
+            new IrBasicBlock("empty", Array.Empty<IrInstruction>()),
+            new IrBasicBlock("kill", new IrInstruction[] { new IrAssign("r5", IrValue.Imm(0)), new IrReturn(null) })
+        });
+
+        var call = Assert.Single(GuestStateLivenessAnalyzer.Analyze(
+            function, contracts, GuestStateMask.Full, new GuestStateLivenessOptions()).DirectCalls);
+        Assert.NotEqual(0u, call.LiveAfter.Gpr & (1u << 5));
+    }
+
     private static IrFunction Function(params IrInstruction[] instructions) =>
         new("caller", "entry", new[] { new IrBasicBlock("entry", instructions) });
 
