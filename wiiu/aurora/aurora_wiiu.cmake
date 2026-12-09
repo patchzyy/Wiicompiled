@@ -45,6 +45,7 @@ foreach(_file IN LISTS _mkw_aurora_lib_files)
     list(FIND _mkw_be_files "${_file}" _be_index)
     list(FIND _mkw_cmpr_files "${_file}" _cmpr_index)
     if(_file STREQUAL "internal.hpp" OR _file STREQUAL "gfx/tex_copy_conv.cpp" OR _file STREQUAL "gfx/resources.hpp"
+       OR _file STREQUAL "gx/texture.hpp"
        OR NOT _be_index EQUAL -1 OR NOT _cmpr_index EQUAL -1)
         file(READ "${_src}" _content)
         if(_file STREQUAL "gfx/resources.hpp")
@@ -66,6 +67,25 @@ foreach(_file IN LISTS _mkw_aurora_lib_files)
                 endif()
                 string(REPLACE "${_old}" "${_new}" _content "${_content}")
             endforeach()
+        elseif(_file STREQUAL "gx/texture.hpp")
+            # Textures decoded by content stay cached up to this budget after their last use;
+            # 128 MiB suits a PC, not the Wii U's share of 1 GiB.
+            string(REPLACE "\r\n" "\n" _content "${_content}")
+            set(_budget_old "ContentCacheBudgetBytes = 128ull * 1024ull * 1024ull;")
+            string(FIND "${_content}" "${_budget_old}" _at)
+            if(_at EQUAL -1)
+                message(FATAL_ERROR "aurora_wiiu.cmake: ContentCacheBudgetBytes in lib/${_file} changed; update the patch")
+            endif()
+            string(REPLACE "${_budget_old}" "ContentCacheBudgetBytes = 24ull * 1024ull * 1024ull;" _content "${_content}")
+            # Texture objects keep their texture alive for this many frames after their last
+            # use. A movie initialises a new texture object for every frame, so 600 frames held
+            # about a gigabyte of movie frames; the content cache above still catches reuse.
+            set(_idle_old "ObjectCacheIdleFrames = 600;")
+            string(FIND "${_content}" "${_idle_old}" _at)
+            if(_at EQUAL -1)
+                message(FATAL_ERROR "aurora_wiiu.cmake: ObjectCacheIdleFrames in lib/${_file} changed; update the patch")
+            endif()
+            string(REPLACE "${_idle_old}" "ObjectCacheIdleFrames = 16;" _content "${_content}")
         elseif(_file STREQUAL "gfx/texture_convert.hpp")
             # CMPR becomes BC1 when the device samples BC1 (compat/cmpr_bc1.hpp).
             string(REPLACE "\r\n" "\n" _content "${_content}")
