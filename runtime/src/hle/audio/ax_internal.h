@@ -207,6 +207,19 @@ uint8_t ReadAramByteSlow(uint32_t addr);
 
 bool ResolveAramWindow(uint32_t addr, AramWindow& window);
 
+// With a caller-owned window: per-voice readers keep theirs, so a sample fetch costs no
+// thread-local lookup (an OS call per access with emulated TLS).
+inline uint8_t ReadAramByte(AramWindow& window, uint32_t addr) {
+    if (addr >= window.begin && addr < window.end &&
+        window.generation == g_aramWindowGeneration.load(std::memory_order_relaxed)) {
+        return window.host[addr - window.begin];
+    }
+    if (ResolveAramWindow(addr, window)) {
+        return window.host[addr - window.begin];
+    }
+    return ReadAramByteSlow(addr);
+}
+
 inline uint8_t ReadAramByte(uint32_t addr) {
 #if MKW_EMULATED_TLS
     MKW_TLS_LOCAL(AramWindow, window);
@@ -622,8 +635,8 @@ public:
         return value;
     }
 
-    static uint8_t ReadAram8(uint32_t addr) {
-        return ReadAramByte(addr);
+    uint8_t ReadAram8(uint32_t addr) const {
+        return ReadAramByte(m_window, addr);
     }
 
 private:
@@ -657,6 +670,7 @@ private:
     int16_t m_yn2 = 0;
     uint16_t m_pred_scale = 0;
     bool m_reads_stopped = false;
+    mutable AramWindow m_window{}; // sample fetch cache; CurrentRawSample is const
 };
 
 }
