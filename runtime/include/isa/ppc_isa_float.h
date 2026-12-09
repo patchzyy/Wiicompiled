@@ -24,39 +24,47 @@
 #include "ppc_isa_config.h"
 #include "guest_abi/cpu_context.h"
 
+// On the Wii U (scalar ISA) GCC left these small helpers out of line in the huge translated
+// functions; each call there also made the caller save every live floating-point register.
+#if defined(MKW_ISA_SCALAR)
+#define MKW_PS_INLINE MKW_PPC_FORCE_INLINE
+#else
+#define MKW_PS_INLINE inline
+#endif
+
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 
-inline uint64_t PpcBitCastToU64Inline(double value)
+MKW_PS_INLINE uint64_t PpcBitCastToU64Inline(double value)
 {
     uint64_t integral = 0;
     std::memcpy(&integral, &value, sizeof(integral));
     return integral;
 }
 
-inline uint32_t PPC_FprLowWordInline(double value)
+MKW_PS_INLINE uint32_t PPC_FprLowWordInline(double value)
 {
     return static_cast<uint32_t>(PpcBitCastToU64Inline(value));
 }
 
-inline double PpcBitCastToDoubleInline(uint64_t value)
+MKW_PS_INLINE double PpcBitCastToDoubleInline(uint64_t value)
 {
     double result = 0.0;
     std::memcpy(&result, &value, sizeof(result));
     return result;
 }
 
-inline uint32_t PpcBitCastToU32Inline(float value)
+MKW_PS_INLINE uint32_t PpcBitCastToU32Inline(float value)
 {
     uint32_t integral = 0;
     std::memcpy(&integral, &value, sizeof(integral));
     return integral;
 }
 
-inline float PpcBitCastToFloatInline(uint32_t value)
+MKW_PS_INLINE float PpcBitCastToFloatInline(uint32_t value)
 {
     float result = 0.0f;
     std::memcpy(&result, &value, sizeof(result));
@@ -68,12 +76,12 @@ inline float PpcBitCastToFloatInline(uint32_t value)
 // friends) because their register-domain implementations are written in terms
 // of those helpers. Nothing between here and there uses them.
 
-inline double PpcGetPairedFprInline(const PPC_FPR& fpr)
+MKW_PS_INLINE double PpcGetPairedFprInline(const PPC_FPR& fpr)
 {
     return fpr.d;
 }
 
-inline void PpcSetPairedFprInline(PPC_FPR& fpr, double packed)
+MKW_PS_INLINE void PpcSetPairedFprInline(PPC_FPR& fpr, double packed)
 {
     fpr.d = packed;
 }
@@ -97,7 +105,7 @@ struct PpcPairVec {
 // Must stay inside the vector register domain. Bitcasting through a 64-bit GPR added a movq
 // domain crossing on every paired-single op (630 in the THP IDCT region alone); a double
 // local already lives in a vector register, so these casts compile to nothing.
-inline PpcPairVec PpcPsToM128Inline(double value)
+MKW_PS_INLINE PpcPairVec PpcPsToM128Inline(double value)
 {
 #if defined(__x86_64__)
     return _mm_castpd_ps(_mm_set_sd(value));
@@ -111,7 +119,7 @@ inline PpcPairVec PpcPsToM128Inline(double value)
 #endif
 }
 
-inline double PpcM128ToPsInline(PpcPairVec value)
+MKW_PS_INLINE double PpcM128ToPsInline(PpcPairVec value)
 {
 #if defined(__x86_64__)
     return _mm_cvtsd_f64(_mm_castps_pd(value));
@@ -125,7 +133,7 @@ inline double PpcM128ToPsInline(PpcPairVec value)
 #endif
 }
 
-inline PpcPairVec PpcBroadcastPs0Inline(double value)
+MKW_PS_INLINE PpcPairVec PpcBroadcastPs0Inline(double value)
 {
 #if defined(__x86_64__)
     const __m128 lanes = PpcPsToM128Inline(value);
@@ -139,7 +147,7 @@ inline PpcPairVec PpcBroadcastPs0Inline(double value)
 #endif
 }
 
-inline PpcPairVec PpcBroadcastPs1Inline(double value)
+MKW_PS_INLINE PpcPairVec PpcBroadcastPs1Inline(double value)
 {
 #if defined(__x86_64__)
     const __m128 lanes = PpcPsToM128Inline(value);
@@ -153,7 +161,7 @@ inline PpcPairVec PpcBroadcastPs1Inline(double value)
 #endif
 }
 
-inline PpcPairVec PpcNegateNonNanLanesInline(PpcPairVec value)
+MKW_PS_INLINE PpcPairVec PpcNegateNonNanLanesInline(PpcPairVec value)
 {
 #if defined(__x86_64__)
     const __m128 signMask = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int>(0x80000000u)));
@@ -177,7 +185,7 @@ inline PpcPairVec PpcNegateNonNanLanesInline(PpcPairVec value)
 // register-domain shuffles (no arithmetic/conversion, so NaN/denormal bits pass through);
 // the former union-based forms store-then-reloaded through memory, a guaranteed
 // store-to-load-forwarding stall on every scalar-lane op.
-inline float PpcGetPs0Inline(double value)
+MKW_PS_INLINE float PpcGetPs0Inline(double value)
 {
     // ps0 lives in lane 1; PpcBroadcastPs0Inline already splats it.
 #if defined(__x86_64__)
@@ -189,7 +197,7 @@ inline float PpcGetPs0Inline(double value)
 #endif
 }
 
-inline float PpcGetPs1Inline(double value)
+MKW_PS_INLINE float PpcGetPs1Inline(double value)
 {
     // ps1 is already lane 0 of the packed representation.
 #if defined(__x86_64__)
@@ -201,7 +209,7 @@ inline float PpcGetPs1Inline(double value)
 #endif
 }
 
-inline double PpcPackPairedInline(float ps0, float ps1)
+MKW_PS_INLINE double PpcPackPairedInline(float ps0, float ps1)
 {
 #if defined(__x86_64__)
     // _mm_unpacklo_ps(x, y) -> { x[0], y[0], x[1], y[1] }, so lane 0 becomes
@@ -219,7 +227,7 @@ inline double PpcPackPairedInline(float ps0, float ps1)
 // FPSCR[NI] is modeled by MXCSR FTZ/DAZ, so arithmetic output flushing compiles to nothing.
 // Two cases still need a software check against the mirrored bit (not STMXCSR, too hot):
 // double->single conversion (CVTSD2SS isn't covered by FTZ) and raw lane pass-through moves.
-inline bool MkwHostNiActiveInline() noexcept
+MKW_PS_INLINE bool MkwHostNiActiveInline() noexcept
 {
     return g_mkwHostNiActive;
 }
@@ -265,7 +273,7 @@ MKW_PPC_FORCE_INLINE float PpcForceSingleValueInline(double value)
     return converted;
 }
 
-inline float PpcFlushSingleForNiInline(float value)
+MKW_PS_INLINE float PpcFlushSingleForNiInline(float value)
 {
     if (!MkwHostNiActiveInline())
         return value;
@@ -275,7 +283,7 @@ inline float PpcFlushSingleForNiInline(float value)
     return value;
 }
 
-inline double PpcFlushPairedForNiInline(double value)
+MKW_PS_INLINE double PpcFlushPairedForNiInline(double value)
 {
     // Callers pass results of SSE arithmetic; MXCSR.FTZ already flushed them.
     return value;
@@ -322,7 +330,7 @@ struct PpcEstimateEntryInline
     int32_t decrement;
 };
 
-inline constexpr std::array<PpcEstimateEntryInline, 32> kPpcFresEstimateInline = {{
+MKW_PS_INLINE constexpr std::array<PpcEstimateEntryInline, 32> kPpcFresEstimateInline = {{
     {0x7ff800, 0x3e1}, {0x783800, 0x3a7}, {0x70ea00, 0x371}, {0x6a0800, 0x340},
     {0x638800, 0x313}, {0x5d6200, 0x2ea}, {0x579000, 0x2c4}, {0x520800, 0x2a0},
     {0x4cc800, 0x27f}, {0x47ca00, 0x261}, {0x430800, 0x245}, {0x3e8000, 0x22a},
@@ -371,7 +379,7 @@ inline double PpcApproximateReciprocalInline(double value)
 // than substituting an exact host reciprocal square root. This lives in the
 // header because frsqrte is emitted at 281 translated sites and an out-of-line
 // call is a full register barrier at each of them.
-inline constexpr std::array<PpcEstimateEntryInline, 32> kPpcFrsqrteEstimateInline = {{
+MKW_PS_INLINE constexpr std::array<PpcEstimateEntryInline, 32> kPpcFrsqrteEstimateInline = {{
     {0x1a7e800, -0x568}, {0x17cb800, -0x4f3}, {0x1552800, -0x48d}, {0x130c000, -0x435},
     {0x10f2000, -0x3e7}, {0x0eff000, -0x3a2}, {0x0d2e000, -0x365}, {0x0b7c000, -0x32e},
     {0x09e5000, -0x2fc}, {0x0867000, -0x2d0}, {0x06ff000, -0x2a8}, {0x05ab800, -0x283},
@@ -448,7 +456,7 @@ inline double PpcApproximateReciprocalSquareRootInline(double value)
 // the result in the LOW 32 bits of the FPR. The upper 32 bits are
 // architecturally undefined; zero is what the hardware leaves in practice and
 // what stfd/lwz+4 sequences in guest code expect to read back.
-inline int32_t PpcClampIntegerWordInline(double value)
+MKW_PS_INLINE int32_t PpcClampIntegerWordInline(double value)
 {
     if (std::isnan(value)) {
         return static_cast<int32_t>(0x80000000u);
@@ -462,7 +470,7 @@ inline int32_t PpcClampIntegerWordInline(double value)
     return static_cast<int32_t>(value);
 }
 
-inline double PpcPackIntegerWordInline(int32_t value)
+MKW_PS_INLINE double PpcPackIntegerWordInline(int32_t value)
 {
     return PpcBitCastToDoubleInline(
         static_cast<uint64_t>(static_cast<uint32_t>(value)));
@@ -470,7 +478,7 @@ inline double PpcPackIntegerWordInline(int32_t value)
 
 // Bit-identical std::fma(float) without an FMA instruction: a float product is exact in double.
 // Halfway sums, results <= FLT_MIN and subnormal/non-finite operands fall back to std::fma.
-inline float PpcFusedMultiplyAddFloatViaDoubleInline(float a, float c, float b)
+MKW_PS_INLINE float PpcFusedMultiplyAddFloatViaDoubleInline(float a, float c, float b)
 {
     const auto isNormalOrZero = [](float value) {
         const uint32_t absBits = PpcBitCastToU32Inline(value) & 0x7FFFFFFFu;
@@ -494,7 +502,7 @@ inline float PpcFusedMultiplyAddFloatViaDoubleInline(float a, float c, float b)
 
 // On v2, std::fma is a CRT call that is ~12x slower in software without hardware FMA (THP decode).
 // Use the double path there; CPUs with FMA3/FMA4 keep the CRT's hardware path.
-inline float PpcFusedMultiplyAddFloatInline(float a, float c, float b)
+MKW_PS_INLINE float PpcFusedMultiplyAddFloatInline(float a, float c, float b)
 {
 #if defined(__x86_64__) && !defined(__FMA__) && !(defined(__GLIBC__) && defined(__FMA4__))
     bool crtHasHardwareFma = __builtin_cpu_supports("fma");
@@ -511,7 +519,7 @@ inline float PpcFusedMultiplyAddFloatInline(float a, float c, float b)
 
 // The addend a lane FMA sees; a NaN subtractor stays unnegated so its sign matches Gekko/vfmsub.
 template <bool Subtract>
-inline float PpcPsMaddLaneAddendInline(float b)
+MKW_PS_INLINE float PpcPsMaddLaneAddendInline(float b)
 {
     if constexpr (Subtract) {
         if ((PpcBitCastToU32Inline(b) & 0x7FFFFFFFu) <= 0x7F800000u)
@@ -521,7 +529,7 @@ inline float PpcPsMaddLaneAddendInline(float b)
 }
 
 template <bool Subtract>
-inline float PpcAccuratePsMaddLaneInline(float a, float c, float b)
+MKW_PS_INLINE float PpcAccuratePsMaddLaneInline(float a, float c, float b)
 {
     const float signedB = PpcPsMaddLaneAddendInline<Subtract>(b);
     // Paired values are stored as exact float32 lanes in this runtime.  An
@@ -532,7 +540,7 @@ inline float PpcAccuratePsMaddLaneInline(float a, float c, float b)
 }
 
 template <bool Subtract>
-inline float PpcAccuratePsMaddLaneNoNiInline(float a, float c, float b)
+MKW_PS_INLINE float PpcAccuratePsMaddLaneNoNiInline(float a, float c, float b)
 {
     const float signedB = PpcPsMaddLaneAddendInline<Subtract>(b);
     return PpcFusedMultiplyAddFloatInline(a, c, signedB);
@@ -568,13 +576,13 @@ inline double PpcAccurateSingleMaddIntermediateInline(double a, double c, double
     return result;
 }
 
-inline double PpcFmulsInline(double a, double c)
+MKW_PS_INLINE double PpcFmulsInline(double a, double c)
 {
     return static_cast<double>(
         PpcForceSingleValueInline(a * PpcForce25BitInline(c)));
 }
 
-inline double PpcFmulsNoNiInline(double a, double c)
+MKW_PS_INLINE double PpcFmulsNoNiInline(double a, double c)
 {
     return static_cast<double>(static_cast<float>(a * PpcForce25BitInline(c)));
 }
@@ -596,7 +604,7 @@ inline double PpcFmulsNoNiInline(double a, double c)
 // double, and a quotient of 24-bit significands is never within 2^-24 relative of a power of 2
 // without being one).
 template <typename Op>
-inline double PpcKnownSingleArithmeticInline(double a, double b, Op op)
+MKW_PS_INLINE double PpcKnownSingleArithmeticInline(double a, double b, Op op)
 {
     const float result = op(static_cast<float>(a), static_cast<float>(b));
     if ((PpcBitCastToU32Inline(result) & 0x7FFFFFFFu) - 1u < 0x00800000u) [[unlikely]]
@@ -604,22 +612,22 @@ inline double PpcKnownSingleArithmeticInline(double a, double b, Op op)
     return static_cast<double>(result);
 }
 
-inline double PpcFaddsKnownSingleInline(double a, double b)
+MKW_PS_INLINE double PpcFaddsKnownSingleInline(double a, double b)
 {
     return PpcKnownSingleArithmeticInline(a, b, [](auto x, auto y) { return x + y; });
 }
 
-inline double PpcFsubsKnownSingleInline(double a, double b)
+MKW_PS_INLINE double PpcFsubsKnownSingleInline(double a, double b)
 {
     return PpcKnownSingleArithmeticInline(a, b, [](auto x, auto y) { return x - y; });
 }
 
-inline double PpcFmulsKnownSingleInline(double a, double c)
+MKW_PS_INLINE double PpcFmulsKnownSingleInline(double a, double c)
 {
     return PpcKnownSingleArithmeticInline(a, c, [](auto x, auto y) { return x * y; });
 }
 
-inline double PpcFdivsKnownSingleInline(double a, double b)
+MKW_PS_INLINE double PpcFdivsKnownSingleInline(double a, double b)
 {
     return PpcKnownSingleArithmeticInline(a, b, [](auto x, auto y) { return x / y; });
 }
@@ -628,53 +636,53 @@ inline double PpcFdivsKnownSingleInline(double a, double b)
 // PpcForce25BitInline only clears and rounds at bit 27 and below, which are zero in a widened
 // float (normal or single subnormal, NaN or infinity), so it is the identity there whatever the
 // FP mode. `a` may still carry double precision.
-inline double PpcFmulsSingleMultiplierInline(double a, double c)
+MKW_PS_INLINE double PpcFmulsSingleMultiplierInline(double a, double c)
 {
     return static_cast<double>(PpcForceSingleValueInline(a * c));
 }
 
-inline double PpcFmaddInline(double a, double c, double b)
+MKW_PS_INLINE double PpcFmaddInline(double a, double c, double b)
 {
     return std::fma(a, c, b);
 }
 
-inline double PpcFmsubInline(double a, double c, double b)
+MKW_PS_INLINE double PpcFmsubInline(double a, double c, double b)
 {
     return std::fma(a, c, -b);
 }
 
-inline double PpcFnmaddInline(double a, double c, double b)
+MKW_PS_INLINE double PpcFnmaddInline(double a, double c, double b)
 {
     const double result = std::fma(a, c, b);
     return std::isnan(result) ? result : -result;
 }
 
-inline double PpcFnmsubInline(double a, double c, double b)
+MKW_PS_INLINE double PpcFnmsubInline(double a, double c, double b)
 {
     const double result = std::fma(a, c, -b);
     return std::isnan(result) ? result : -result;
 }
 
-inline double PpcFmaddsInline(double a, double c, double b)
+MKW_PS_INLINE double PpcFmaddsInline(double a, double c, double b)
 {
     return static_cast<double>(
         PpcForceSingleValueInline(PpcAccurateSingleMaddIntermediateInline<false>(a, c, b)));
 }
 
-inline double PpcFmsubsInline(double a, double c, double b)
+MKW_PS_INLINE double PpcFmsubsInline(double a, double c, double b)
 {
     return static_cast<double>(
         PpcForceSingleValueInline(PpcAccurateSingleMaddIntermediateInline<true>(a, c, b)));
 }
 
-inline double PpcFnmaddsInline(double a, double c, double b)
+MKW_PS_INLINE double PpcFnmaddsInline(double a, double c, double b)
 {
     const float result = PpcForceSingleValueInline(
         PpcAccurateSingleMaddIntermediateInline<false>(a, c, b));
     return static_cast<double>(std::isnan(result) ? result : -result);
 }
 
-inline double PpcFnmsubsInline(double a, double c, double b)
+MKW_PS_INLINE double PpcFnmsubsInline(double a, double c, double b)
 {
     const float result = PpcForceSingleValueInline(
         PpcAccurateSingleMaddIntermediateInline<true>(a, c, b));
@@ -690,17 +698,17 @@ inline double PpcFnmsubsInline(double a, double c, double b)
 // NaN operands even x86 is not: the winning operand depends on which FMA form / commuted
 // operand order clang picked per call site, so this resolver's fixed first-operand priority is
 // one of the answers a real x86 build can give, not a guaranteed match.
-inline uint64_t PpcPairNanLaneBitsInline(PpcPairVec value)
+MKW_PS_INLINE uint64_t PpcPairNanLaneBitsInline(PpcPairVec value)
 {
     return vget_lane_u64(vreinterpret_u64_u32(vmvn_u32(vceq_f32(value, value))), 0);
 }
 
-inline PpcPairVec PpcQuietPairInline(PpcPairVec value)
+MKW_PS_INLINE PpcPairVec PpcQuietPairInline(PpcPairVec value)
 {
     return vreinterpret_f32_u32(vorr_u32(vreinterpret_u32_f32(value), vdup_n_u32(0x00400000u)));
 }
 
-inline PpcPairVec PpcResolveNanLanesInline(PpcPairVec result, PpcPairVec op1, PpcPairVec op2)
+MKW_PS_INLINE PpcPairVec PpcResolveNanLanesInline(PpcPairVec result, PpcPairVec op1, PpcPairVec op2)
 {
     const uint32x2_t op1Nan = vmvn_u32(vceq_f32(op1, op1));
     const uint32x2_t op2Nan = vmvn_u32(vceq_f32(op2, op2));
@@ -711,7 +719,7 @@ inline PpcPairVec PpcResolveNanLanesInline(PpcPairVec result, PpcPairVec op1, Pp
     return vbsl_f32(resultNan, replacement, result);
 }
 
-inline PpcPairVec PpcResolveNanLanes3Inline(
+MKW_PS_INLINE PpcPairVec PpcResolveNanLanes3Inline(
     PpcPairVec result, PpcPairVec op1, PpcPairVec op2, PpcPairVec op3)
 {
     const uint32x2_t op3Nan = vmvn_u32(vceq_f32(op3, op3));
@@ -726,7 +734,7 @@ inline PpcPairVec PpcResolveNanLanes3Inline(
 }
 #endif // defined(__aarch64__)
 
-inline PpcPairVec PpcMulPairInline(PpcPairVec lhs, PpcPairVec rhs)
+MKW_PS_INLINE PpcPairVec PpcMulPairInline(PpcPairVec lhs, PpcPairVec rhs)
 {
 #if defined(__x86_64__)
     return _mm_mul_ps(lhs, rhs);
@@ -740,13 +748,13 @@ inline PpcPairVec PpcMulPairInline(PpcPairVec lhs, PpcPairVec rhs)
 #endif
 }
 
-inline double PPC_PsMulInline(double lhs, double rhs)
+MKW_PS_INLINE double PPC_PsMulInline(double lhs, double rhs)
 {
     return PpcFlushPairedForNiInline(
         PpcM128ToPsInline(PpcMulPairInline(PpcPsToM128Inline(lhs), PpcPsToM128Inline(rhs))));
 }
 
-inline double PPC_PsMulNoNiInline(double lhs, double rhs)
+MKW_PS_INLINE double PPC_PsMulNoNiInline(double lhs, double rhs)
 {
     return PpcM128ToPsInline(PpcMulPairInline(PpcPsToM128Inline(lhs), PpcPsToM128Inline(rhs)));
 }
@@ -761,7 +769,7 @@ inline double PPC_PsMulNoNiInline(double lhs, double rhs)
 // accumulator-first operand order, unlike x86's _mm_fmadd_ps(a, b, c) = a*b + c - msub is
 // therefore an fma against a negated accumulator. That vneg would flip a sole-NaN subtractor's
 // sign, which x86's vfmsub does not do, so the NaN resolver receives the original subtractor.
-inline PpcPairVec PpcFmaddPairInline(PpcPairVec multiplicand, PpcPairVec multiplier, PpcPairVec addend)
+MKW_PS_INLINE PpcPairVec PpcFmaddPairInline(PpcPairVec multiplicand, PpcPairVec multiplier, PpcPairVec addend)
 {
 #if defined(__x86_64__)
 #if defined(__FMA__)
@@ -788,7 +796,7 @@ inline PpcPairVec PpcFmaddPairInline(PpcPairVec multiplicand, PpcPairVec multipl
 #endif
 }
 
-inline PpcPairVec PpcFmsubPairInline(PpcPairVec multiplicand, PpcPairVec multiplier, PpcPairVec subtractor)
+MKW_PS_INLINE PpcPairVec PpcFmsubPairInline(PpcPairVec multiplicand, PpcPairVec multiplier, PpcPairVec subtractor)
 {
 #if defined(__x86_64__)
 #if defined(__FMA__)
@@ -824,72 +832,72 @@ inline PpcPairVec PpcFmsubPairInline(PpcPairVec multiplicand, PpcPairVec multipl
 #endif
 }
 
-inline double PPC_PsMsubInline(double multiplicand, double multiplier, double subtractor)
+MKW_PS_INLINE double PPC_PsMsubInline(double multiplicand, double multiplier, double subtractor)
 {
     return PpcM128ToPsInline(PpcFmsubPairInline(
         PpcPsToM128Inline(multiplicand), PpcPsToM128Inline(multiplier), PpcPsToM128Inline(subtractor)));
 }
 
-inline double PPC_PsMsubNoNiInline(double multiplicand, double multiplier, double subtractor)
+MKW_PS_INLINE double PPC_PsMsubNoNiInline(double multiplicand, double multiplier, double subtractor)
 {
     return PPC_PsMsubInline(multiplicand, multiplier, subtractor);
 }
 
-inline double PPC_PsMaddInline(double multiplicand, double multiplier, double addend)
+MKW_PS_INLINE double PPC_PsMaddInline(double multiplicand, double multiplier, double addend)
 {
     return PpcM128ToPsInline(PpcFmaddPairInline(
         PpcPsToM128Inline(multiplicand), PpcPsToM128Inline(multiplier), PpcPsToM128Inline(addend)));
 }
 
-inline double PPC_PsMaddNoNiInline(double multiplicand, double multiplier, double addend)
+MKW_PS_INLINE double PPC_PsMaddNoNiInline(double multiplicand, double multiplier, double addend)
 {
     return PPC_PsMaddInline(multiplicand, multiplier, addend);
 }
 
-inline double PPC_PsMadds0Inline(double multiplicand, double multiplier, double addend)
+MKW_PS_INLINE double PPC_PsMadds0Inline(double multiplicand, double multiplier, double addend)
 {
     return PpcM128ToPsInline(PpcFmaddPairInline(
         PpcPsToM128Inline(multiplicand), PpcBroadcastPs0Inline(multiplier), PpcPsToM128Inline(addend)));
 }
 
-inline double PPC_PsMadds1Inline(double multiplicand, double multiplier, double addend)
+MKW_PS_INLINE double PPC_PsMadds1Inline(double multiplicand, double multiplier, double addend)
 {
     return PpcM128ToPsInline(PpcFmaddPairInline(
         PpcPsToM128Inline(multiplicand), PpcBroadcastPs1Inline(multiplier), PpcPsToM128Inline(addend)));
 }
 
-inline double PPC_PsNmsubInline(double multiplicand, double multiplier, double subtractor)
+MKW_PS_INLINE double PPC_PsNmsubInline(double multiplicand, double multiplier, double subtractor)
 {
     return PpcM128ToPsInline(PpcNegateNonNanLanesInline(PpcFmsubPairInline(
         PpcPsToM128Inline(multiplicand), PpcPsToM128Inline(multiplier), PpcPsToM128Inline(subtractor))));
 }
 
-inline double PPC_PsNmsubNoNiInline(double multiplicand, double multiplier, double subtractor)
+MKW_PS_INLINE double PPC_PsNmsubNoNiInline(double multiplicand, double multiplier, double subtractor)
 {
     return PPC_PsNmsubInline(multiplicand, multiplier, subtractor);
 }
 
-inline double PPC_PsNmaddInline(double multiplicand, double multiplier, double addend)
+MKW_PS_INLINE double PPC_PsNmaddInline(double multiplicand, double multiplier, double addend)
 {
     return PpcM128ToPsInline(PpcNegateNonNanLanesInline(PpcFmaddPairInline(
         PpcPsToM128Inline(multiplicand), PpcPsToM128Inline(multiplier), PpcPsToM128Inline(addend))));
 }
 
-inline double PPC_PsMuls0Inline(double aValue, double cValue)
+MKW_PS_INLINE double PPC_PsMuls0Inline(double aValue, double cValue)
 {
     return PpcFlushPairedForNiInline(PpcM128ToPsInline(
         PpcMulPairInline(PpcPsToM128Inline(aValue), PpcBroadcastPs0Inline(cValue))));
 }
 
-inline double PPC_PsMuls1Inline(double aValue, double cValue)
+MKW_PS_INLINE double PPC_PsMuls1Inline(double aValue, double cValue)
 {
     return PpcFlushPairedForNiInline(PpcM128ToPsInline(
         PpcMulPairInline(PpcPsToM128Inline(aValue), PpcBroadcastPs1Inline(cValue))));
 }
 
-inline PPC_FPR PpcMakePairedResultInline(float ps0, float ps1);
+MKW_PS_INLINE PPC_FPR PpcMakePairedResultInline(float ps0, float ps1);
 
-inline double PPC_PsFromScalarInline(double value)
+MKW_PS_INLINE double PPC_PsFromScalarInline(double value)
 {
     // Representation conversion, not an architectural operation: Gekko has no
     // "scalar to paired" instruction, so there is no NI rounding point here.
@@ -899,13 +907,13 @@ inline double PPC_PsFromScalarInline(double value)
     return PpcPackPairedInline(single, single);
 }
 
-inline double PPC_PsFromScalarNoNiInline(double value)
+MKW_PS_INLINE double PPC_PsFromScalarNoNiInline(double value)
 {
     const float single = static_cast<float>(value);
     return PpcPackPairedInline(single, single);
 }
 
-inline double PPC_PsToScalarInline(double value)
+MKW_PS_INLINE double PPC_PsToScalarInline(double value)
 {
     return static_cast<double>(PpcGetPs0Inline(value));
 }
@@ -915,7 +923,7 @@ inline double PPC_PsToScalarInline(double value)
 // no equally cheap 2-lane general shuffle, so its branch expresses the exact same selection
 // (verified against the x86 comments below, lane for lane) directly in terms of the portable
 // Get/Pack accessors instead.
-inline double PPC_PsMerge00Inline(double aValue, double bValue)
+MKW_PS_INLINE double PPC_PsMerge00Inline(double aValue, double bValue)
 {
     // result.ps0 = a.ps0, result.ps1 = b.ps0 (lane0 = b.ps0/b lane1, lane1 = a.ps0/a lane1)
 #if defined(__x86_64__)
@@ -927,7 +935,7 @@ inline double PPC_PsMerge00Inline(double aValue, double bValue)
 #endif
 }
 
-inline double PPC_PsMerge01Inline(double aValue, double bValue)
+MKW_PS_INLINE double PPC_PsMerge01Inline(double aValue, double bValue)
 {
     // result.ps0 = a.ps0, result.ps1 = b.ps1 (lane0 = b.ps1/b lane0, lane1 = a.ps0/a lane1)
 #if defined(__x86_64__)
@@ -939,7 +947,7 @@ inline double PPC_PsMerge01Inline(double aValue, double bValue)
 #endif
 }
 
-inline double PPC_PsMerge10Inline(double aValue, double bValue)
+MKW_PS_INLINE double PPC_PsMerge10Inline(double aValue, double bValue)
 {
     // result.ps0 = a.ps1, result.ps1 = b.ps0 (lane0 = b.ps0/b lane1, lane1 = a.ps1/a lane0)
 #if defined(__x86_64__)
@@ -951,7 +959,7 @@ inline double PPC_PsMerge10Inline(double aValue, double bValue)
 #endif
 }
 
-inline double PPC_PsMerge11Inline(double aValue, double bValue)
+MKW_PS_INLINE double PPC_PsMerge11Inline(double aValue, double bValue)
 {
     // result.ps0 = a.ps1, result.ps1 = b.ps1 (lane0 = b.ps1/b lane0, lane1 = a.ps1/a lane0):
     // plain unpcklps on x86.
@@ -963,7 +971,7 @@ inline double PPC_PsMerge11Inline(double aValue, double bValue)
 #endif
 }
 
-inline PpcPairVec PpcAddPairInline(PpcPairVec lhs, PpcPairVec rhs)
+MKW_PS_INLINE PpcPairVec PpcAddPairInline(PpcPairVec lhs, PpcPairVec rhs)
 {
 #if defined(__x86_64__)
     return _mm_add_ps(lhs, rhs);
@@ -977,7 +985,7 @@ inline PpcPairVec PpcAddPairInline(PpcPairVec lhs, PpcPairVec rhs)
 #endif
 }
 
-inline PpcPairVec PpcSubPairInline(PpcPairVec lhs, PpcPairVec rhs)
+MKW_PS_INLINE PpcPairVec PpcSubPairInline(PpcPairVec lhs, PpcPairVec rhs)
 {
 #if defined(__x86_64__)
     return _mm_sub_ps(lhs, rhs);
@@ -991,7 +999,7 @@ inline PpcPairVec PpcSubPairInline(PpcPairVec lhs, PpcPairVec rhs)
 #endif
 }
 
-inline PpcPairVec PpcDivPairInline(PpcPairVec lhs, PpcPairVec rhs)
+MKW_PS_INLINE PpcPairVec PpcDivPairInline(PpcPairVec lhs, PpcPairVec rhs)
 {
 #if defined(__x86_64__)
     return _mm_div_ps(lhs, rhs);
@@ -1005,19 +1013,19 @@ inline PpcPairVec PpcDivPairInline(PpcPairVec lhs, PpcPairVec rhs)
 #endif
 }
 
-inline double PPC_PsAddInline(double aValue, double bValue)
+MKW_PS_INLINE double PPC_PsAddInline(double aValue, double bValue)
 {
     return PpcFlushPairedForNiInline(
         PpcM128ToPsInline(PpcAddPairInline(PpcPsToM128Inline(aValue), PpcPsToM128Inline(bValue))));
 }
 
-inline double PPC_PsAddNoNiInline(double aValue, double bValue)
+MKW_PS_INLINE double PPC_PsAddNoNiInline(double aValue, double bValue)
 {
     return PpcM128ToPsInline(
         PpcAddPairInline(PpcPsToM128Inline(aValue), PpcPsToM128Inline(bValue)));
 }
 
-inline double PPC_PsSelInline(double lhsValue, double controlValue, double rhsValue)
+MKW_PS_INLINE double PPC_PsSelInline(double lhsValue, double controlValue, double rhsValue)
 {
     const float lhs0 = PpcGetPs0Inline(lhsValue);
     const float lhs1 = PpcGetPs1Inline(lhsValue);
@@ -1030,49 +1038,49 @@ inline double PPC_PsSelInline(double lhsValue, double controlValue, double rhsVa
         control1 >= -0.0f ? lhs1 : rhs1);
 }
 
-inline double PPC_PsSubInline(double aValue, double bValue)
+MKW_PS_INLINE double PPC_PsSubInline(double aValue, double bValue)
 {
     return PpcFlushPairedForNiInline(
         PpcM128ToPsInline(PpcSubPairInline(PpcPsToM128Inline(aValue), PpcPsToM128Inline(bValue))));
 }
 
-inline double PPC_PsSubNoNiInline(double aValue, double bValue)
+MKW_PS_INLINE double PPC_PsSubNoNiInline(double aValue, double bValue)
 {
     return PpcM128ToPsInline(
         PpcSubPairInline(PpcPsToM128Inline(aValue), PpcPsToM128Inline(bValue)));
 }
 
-inline double PPC_PsDivInline(double aValue, double bValue)
+MKW_PS_INLINE double PPC_PsDivInline(double aValue, double bValue)
 {
     return PpcFlushPairedForNiInline(
         PpcM128ToPsInline(PpcDivPairInline(PpcPsToM128Inline(aValue), PpcPsToM128Inline(bValue))));
 }
 
-inline double PPC_PsNegInline(double value)
+MKW_PS_INLINE double PPC_PsNegInline(double value)
 {
     return PpcPackPairedInline(-PpcGetPs0Inline(value), -PpcGetPs1Inline(value));
 }
 
-inline double PPC_PsAbsInline(double value)
+MKW_PS_INLINE double PPC_PsAbsInline(double value)
 {
     return PpcPackPairedInline(std::abs(PpcGetPs0Inline(value)), std::abs(PpcGetPs1Inline(value)));
 }
 
-inline double PPC_PsSum0Inline(double aValue, double bValue, double cValue)
+MKW_PS_INLINE double PPC_PsSum0Inline(double aValue, double bValue, double cValue)
 {
     return PpcPackPairedInline(
         PpcForceSingleValueInline(static_cast<double>(PpcGetPs0Inline(aValue)) + PpcGetPs1Inline(bValue)),
         PpcFlushSingleForNiInline(PpcGetPs1Inline(cValue)));
 }
 
-inline double PPC_PsSum1Inline(double aValue, double bValue, double cValue)
+MKW_PS_INLINE double PPC_PsSum1Inline(double aValue, double bValue, double cValue)
 {
     return PpcPackPairedInline(
         PpcFlushSingleForNiInline(PpcGetPs0Inline(cValue)),
         PpcForceSingleValueInline(static_cast<double>(PpcGetPs0Inline(aValue)) + PpcGetPs1Inline(bValue)));
 }
 
-inline uint32_t PpcConvertToSingleFTZInline(uint64_t value)
+MKW_PS_INLINE uint32_t PpcConvertToSingleFTZInline(uint64_t value)
 {
     const uint32_t exp = static_cast<uint32_t>((value >> 52) & 0x7FFu);
     if (exp > 896u || (value & 0x7FFFFFFFFFFFFFFFULL) == 0)
@@ -1124,12 +1132,12 @@ MKW_PPC_FORCE_INLINE uint64_t PpcConvertToDoubleBitsInline(uint32_t value)
     return PpcConvertToDoubleBitsSlowInline(value);
 }
 
-inline double PpcPackPairedBitsInline(uint32_t ps0, uint32_t ps1)
+MKW_PS_INLINE double PpcPackPairedBitsInline(uint32_t ps0, uint32_t ps1)
 {
     return PpcBitCastToDoubleInline((static_cast<uint64_t>(ps0) << 32) | ps1);
 }
 
-inline PPC_FPR PpcMakePairedResultInline(float ps0, float ps1)
+MKW_PS_INLINE PPC_FPR PpcMakePairedResultInline(float ps0, float ps1)
 {
     PPC_FPR result{};
     result.paired.ps0 = ps0;
