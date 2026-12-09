@@ -1225,8 +1225,7 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
     if (nbytes == 0 || listAddr == 0) return;
     const auto trackListCall = [&] {
         if (GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
-            GxVtxShadow::g_tracker.CallDisplayList(
-                static_cast<const uint8_t*>(GuestToHostPtr(listAddr, nbytes)), nbytes);
+            GxVtxShadow::g_tracker.CallGuestDisplayList(listAddr, nbytes);
         }
     };
     // List bytes and the arrays it indexes are GPU-side reads, so they are read when the worker runs.

@@ -172,25 +172,34 @@ TEST_F(RuntimeVtxShadowTest, PayloadEndsExactlyWhereTheParserLeavesTheBegin) {
     }
 }
 
-TEST_F(RuntimeVtxShadowTest, AttributeWithAnInvalidTypeNeverEndsThePayloadEarly) {
-    // The parser skips such an attribute without finishing the vertex, so the primitive outlives
-    // the copy's payload. Later bytes stay vertex data there, which leaves the tables alone however
-    // the copy frames them; it only has to stop vouching once a byte could be a CP load.
+TEST_F(RuntimeVtxShadowTest, AttributeWithAnInvalidTypeLeavesThePayloadUnsized) {
+    // The parser skips such an attribute without finishing the vertex when it is the last one, so
+    // the primitive outlives any payload the copy could size. A whole CP load past it stays vertex
+    // data there, so the copy stops vouching at the first byte.
     Tracker tracker;
     program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
     GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_TEX0, 7);
     resync(tracker);
     begin(GX_VTXFMT0, 2);
     tracker.Begin(GX_VTXFMT0, 2);
-    ASSERT_EQ(tracker.PayloadBytes(), 6u);
-    fifo_bytes(tracker, cp_lookalike(6), 1);
+    EXPECT_EQ(tracker.PayloadBytes(), 0u);
+    fifo_bytes(tracker, {1, 2, 3, 4, 5, 6}, 1);
     EXPECT_TRUE(g_hleGxState.inBegin);
-    expect_matches_worker(tracker);
-    fifo(tracker, 0x00, 1);
-    EXPECT_TRUE(g_hleGxState.inBegin);
-    expect_matches_worker(tracker);
-    fifo(tracker, 0x50, 1);
     EXPECT_FALSE(tracker.Valid());
+    fifo_bytes(tracker, {0x08, 0x50, 0x00, 0x00, 0x7E, 0x00}, 1);
+    EXPECT_TRUE(g_hleGxState.inBegin);
+    EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_POS], GX_DIRECT);
+    // The same holds for an invalid attribute ahead of a valid one, and for a raw draw.
+    reset_runtime();
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}},
+                         {GX_VA_CLR0, GX_DIRECT, {GX_CLR_RGBA, GX_RGBA8, 0}}});
+    GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_NRM, 5);
+    Tracker raw;
+    resync(raw);
+    fifo_bytes(raw, {GxCmd::GX_DRAW_QUADS_CMD, 0x00, 0x01}, 1);
+    EXPECT_EQ(raw.PayloadBytes(), 0u);
+    fifo(raw, 0x08, 1);
+    EXPECT_FALSE(raw.Valid());
 }
 
 TEST_F(RuntimeVtxShadowTest, GatherPipeCpLoadsAreAppliedLikeTheParserDoes) {
@@ -366,7 +375,7 @@ TEST_F(RuntimeVtxShadowTest, BpOpcodeOnlyCountsWhereTheParserIsIdle) {
         EXPECT_FALSE(tracker.Valid());
     }
 }
-TEST_F(RuntimeVtxShadowTest, ListsAreFollowedUpToTheirFirstDraw) {
+TEST_F(RuntimeVtxShadowTest, ListCommandsAreFramedLikeTheWorkerWalk) {
     const auto keepsValid = [](const std::vector<u8>& list) {
         Tracker tracker;
         tracker.Resync(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt, true);
@@ -387,21 +396,30 @@ TEST_F(RuntimeVtxShadowTest, ListsAreFollowedUpToTheirFirstDraw) {
     EXPECT_TRUE(keepsValid({0x61, 0x40, 0x00, 0x00, 0x17, 0x61, 0x41, 0x00, 0x04, 0xBC, 0x10, 0x00, 0x00, 0x10,
                             0x40, 0x40, 0x00, 0x00, 0x00, 0x08, 0x30, 0x3C, 0xF3, 0xCF, 0x00, 0x61, 0xFE, 0x00,
                             0xFF, 0xFF, 0x00, 0x48}));
-    // Framed register data is not mistaken for an opcode...
+    // Framed register data is not mistaken for an opcode.
     EXPECT_TRUE(keepsValid({0x61, 0x00, 0x00, 0x00, 0x08}));
-    // ...but from a draw on, whose vertex size the worker's paths derive differently, any byte
-    // pair that could be a VCD/VAT load counts.
+    // With no attributes enabled a draw carries no vertex bytes, so a VCD/VAT load right after it
+    // is followed, a truncated one or a call is not.
+    EXPECT_TRUE(keepsValid({0x90, 0x00, 0x00, 0x08, 0x50, 0x00, 0x00, 0x1A, 0x00}));
+    EXPECT_TRUE(keepsValid({0x80, 0x00, 0x05, 0x08, 0x50, 0x00, 0x00, 0x1A, 0x00}));
     EXPECT_FALSE(keepsValid({0x80, 0x00, 0x01, 0x08, 0x50}));
     EXPECT_FALSE(keepsValid({0x61, 0x40, 0x00, 0x00, 0x17, 0x90, 0x00, 0x01, 0x40}));
     EXPECT_FALSE(keepsValid({0x80, 0x00, 0x01, 0x0C}));
     EXPECT_TRUE(keepsValid({0x61, 0x41, 0x00, 0x04, 0xBC, 0x08, 0x50, 0x00, 0x00, 0x1A, 0x00}));
-    EXPECT_FALSE(keepsValid({0x90, 0x00, 0x00, 0x08, 0x50, 0x00, 0x00, 0x1A, 0x00}));
-    // Truncated commands count too.
+    // Truncated commands count too, a draw header included.
     EXPECT_FALSE(keepsValid({0x61, 0x41, 0x00}));
     EXPECT_FALSE(keepsValid({0x10, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00}));
     EXPECT_FALSE(keepsValid({0x08}));
     EXPECT_FALSE(keepsValid({0x08, 0x50, 0x00, 0x00, 0x1A}));
-    EXPECT_FALSE(keepsValid(std::vector<u8>(GxVtxShadow::kMaxScannedListBytes + 1, 0x00)));
+    EXPECT_FALSE(keepsValid({0x90, 0x00}));
+    // Length alone does not matter while the list can be framed, but an unknown byte with more
+    // than the scan limit behind it does.
+    EXPECT_TRUE(keepsValid(std::vector<u8>(GxVtxShadow::kMaxScannedListBytes + 1, 0x00)));
+    std::vector<u8> unknownThenLong(GxVtxShadow::kMaxScannedListBytes + 1, 0x00);
+    unknownThenLong[0] = 0x01;
+    EXPECT_FALSE(keepsValid(unknownThenLong));
+    unknownThenLong.pop_back();
+    EXPECT_TRUE(keepsValid(unknownThenLong));
     Tracker tracker;
     tracker.Resync(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt, true);
     tracker.CallDisplayList(nullptr, 16);
@@ -438,6 +456,132 @@ TEST_F(RuntimeVtxShadowTest, ListCallThatChangesTheLayoutMidPayloadInvalidates) 
                                static_cast<u8>(vcdLo >> 8), static_cast<u8>(vcdLo)};
     tracker.CallDisplayList(list.data(), static_cast<u32>(list.size()));
     EXPECT_FALSE(tracker.Valid());
+}
+
+// A draw command of `count` vertices of `vertexBytes`, its payload shaped like VCD loads.
+std::vector<u8> ListDraw(u8 opcode, GXVtxFmt vf, u16 count, u32 vertexBytes) {
+    std::vector<u8> draw{static_cast<u8>(opcode | vf), static_cast<u8>(count >> 8), static_cast<u8>(count)};
+    constexpr u8 kPattern[] = {0x08, 0x50, 0x00, 0x00, 0x7E, 0x00, 0x40, 0x08, 0x70};
+    for (u32 i = 0; i < count * vertexBytes; ++i) {
+        draw.push_back(kPattern[i % sizeof(kPattern)]);
+    }
+    return draw;
+}
+
+std::vector<u8> CpLoad(u8 reg, u32 value) {
+    return {0x08, reg, static_cast<u8>(value >> 24), static_cast<u8>(value >> 16), static_cast<u8>(value >> 8),
+            static_cast<u8>(value)};
+}
+
+void Append(std::vector<u8>& list, const std::vector<u8>& bytes) { list.insert(list.end(), bytes.begin(), bytes.end()); }
+
+uint32_t ListBytes(const Tracker& tracker, GXVtxFmt vf) {
+    uint32_t bytes = 0;
+    EXPECT_TRUE(GxVtxShadow::ListVertexBytes(tracker.VtxDesc(), tracker.VtxAttrFmts()[vf], bytes));
+    return bytes;
+}
+
+TEST_F(RuntimeVtxShadowTest, ListDrawsAreFramedLikeTheWorker) {
+    // For these layouts the FIFO parser sizes a raw draw's vertices as every display-list path
+    // does, so parsing the list's bytes shows where each of its commands really starts. Every
+    // payload is shaped like VCD loads and list calls, and the layout changes between draws.
+    for (size_t layout = 0; layout < kLayouts.size(); ++layout) {
+        for (u16 bigCount : {u16{2}, u16{1500}}) {
+            SCOPED_TRACE(testing::Message() << "layout " << layout << " big draw " << bigCount);
+            reset_runtime();
+            program(GX_VTXFMT1, kLayouts[layout]);
+            Tracker tracker;
+            resync(tracker);
+            for (GXVtxFmt vf : {GX_VTXFMT1, GX_VTXFMT2}) {
+                ASSERT_EQ(GxVtxShadow::FifoVertexBytes(tracker.VtxDesc(), tracker.VtxAttrFmts()[vf]),
+                          ListBytes(tracker, vf));
+            }
+            std::vector<u8> list;
+            Append(list, ListDraw(GxCmd::GX_DRAW_TRIANGLES_CMD, GX_VTXFMT1, 3, ListBytes(tracker, GX_VTXFMT1)));
+            Append(list, ListDraw(GxCmd::GX_DRAW_QUADS_CMD, GX_VTXFMT2, bigCount, ListBytes(tracker, GX_VTXFMT2)));
+            // Position direct and nothing else in VCD_LO, then s16 positions for format 1.
+            Tracker sizes;
+            sizes.Resync(tracker.VtxDesc(), tracker.VtxAttrFmts(), true);
+            const std::vector<u8> vcd = CpLoad(0x50, static_cast<u32>(GX_DIRECT) << 9);
+            const std::vector<u8> vat = CpLoad(0x71, 1u | (static_cast<u32>(GX_S16) << 1));
+            Append(list, vcd);
+            sizes.CallDisplayList(vcd.data(), static_cast<u32>(vcd.size()));
+            Append(list, ListDraw(GxCmd::GX_DRAW_TRIANGLE_STRIP_CMD, GX_VTXFMT1, 2, ListBytes(sizes, GX_VTXFMT1)));
+            Append(list, vat);
+            sizes.CallDisplayList(vat.data(), static_cast<u32>(vat.size()));
+            Append(list, ListDraw(GxCmd::GX_DRAW_TRIANGLE_FAN_CMD, GX_VTXFMT1, 4, ListBytes(sizes, GX_VTXFMT1)));
+            Append(list, ListDraw(GxCmd::GX_DRAW_POINTS_CMD, GX_VTXFMT2, 1, ListBytes(sizes, GX_VTXFMT2)));
+            Append(list, CpLoad(0x60, static_cast<u32>(GX_INDEX8) << 2));
+            list.push_back(GxCmd::GX_NOP_CMD);
+            ASSERT_EQ(bigCount > 2, list.size() > GxVtxShadow::kMaxScannedListBytes);
+
+            tracker.CallDisplayList(list.data(), static_cast<u32>(list.size()));
+            GX_HLE_FIFO_WriteBurst(list.data(), static_cast<u32>(list.size()));
+            EXPECT_FALSE(g_hleGxState.inBegin);
+            EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+            EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_POS], GX_DIRECT);
+            EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_TEX1], GX_INDEX8);
+            EXPECT_EQ(g_hleGxState.vtxAttrFmt[GX_VTXFMT1][GX_VA_POS].type, GX_S16);
+            expect_matches_worker(tracker);
+        }
+    }
+}
+
+TEST_F(RuntimeVtxShadowTest, ListDrawsThePathsSizeDifferentlyAreNotFramed) {
+    // The index scan sizes a matrix index as one byte whatever its type; the walks size a
+    // GX_INDEX16 one as two bytes and an invalid one as none.
+    for (u32 type : {static_cast<u32>(GX_INDEX16), 6u}) {
+        SCOPED_TRACE(testing::Message() << "matrix index type " << type);
+        reset_runtime();
+        program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+        GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_TEX2MTXIDX, type);
+        const auto keepsValid = [](const std::vector<u8>& list) {
+            Tracker tracker;
+            resync(tracker);
+            tracker.CallDisplayList(list.data(), static_cast<u32>(list.size()));
+            return tracker.Valid();
+        };
+        uint32_t bytes = 0;
+        EXPECT_FALSE(GxVtxShadow::ListVertexBytes(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt[0], bytes));
+        // Nothing after the draw could be a VCD/VAT load or a call under any framing...
+        EXPECT_TRUE(keepsValid({0x90, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0x61, 0x4F, 0x00, 0x00, 0x00}));
+        // ...but here it could.
+        EXPECT_FALSE(keepsValid({0x90, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0x08, 0x50, 0x00, 0x00, 0x02, 0x00}));
+        EXPECT_FALSE(keepsValid({0x90, 0x00, 0x01, 0x01, 0x02, 0x03, 0x40}));
+        // A VCD/VAT load ahead of the draw is still followed.
+        Tracker tracker;
+        resync(tracker);
+        const std::vector<u8> list{0x08, 0x50, 0x00, 0x00, 0x02, 0x00, 0x90, 0x00, 0x01, 0x01, 0x02, 0x03};
+        tracker.CallDisplayList(list.data(), static_cast<u32>(list.size()));
+        GxCpDecode::ApplyCpRegWrite(0x50, 0x200);
+        expect_matches_worker(tracker);
+    }
+    // A GX_INDEX8 or GX_DIRECT matrix index is one byte on every path.
+    reset_runtime();
+    program(GX_VTXFMT0, {{GX_VA_PNMTXIDX, GX_DIRECT, {}},
+                         {GX_VA_TEX0MTXIDX, GX_INDEX8, {}},
+                         {GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+    uint32_t bytes = 0;
+    EXPECT_TRUE(GxVtxShadow::ListVertexBytes(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt[0], bytes));
+    EXPECT_EQ(bytes, 5u);
+}
+
+TEST_F(RuntimeVtxShadowTest, ListDrawsCutShortOrFollowedByUnknownBytes) {
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+    const auto keepsValid = [](const std::vector<u8>& list) {
+        Tracker tracker;
+        resync(tracker);
+        tracker.CallDisplayList(list.data(), static_cast<u32>(list.size()));
+        return tracker.Valid();
+    };
+    // Whole draws of three-byte vertices.
+    EXPECT_TRUE(keepsValid({0x90, 0x00, 0x02, 0x08, 0x50, 0x00, 0x08, 0x70, 0x40}));
+    // A payload cut short ends the walk on every path; the copy does not vouch for it.
+    EXPECT_FALSE(keepsValid({0x90, 0x00, 0x02, 0x01, 0x02, 0x03, 0x04, 0x05}));
+    EXPECT_FALSE(keepsValid({0x90, 0x00}));
+    // Past an unknown byte only the bytes count.
+    EXPECT_TRUE(keepsValid({0x90, 0x00, 0x01, 0x08, 0x50, 0x00, 0x01, 0x61, 0x4F, 0x00, 0x00, 0x00}));
+    EXPECT_FALSE(keepsValid({0x90, 0x00, 0x01, 0x08, 0x50, 0x00, 0x01, 0x08, 0x50, 0x00, 0x00, 0x02, 0x00}));
 }
 // Writes a list into the fixture's guest RAM and returns its address.
 uint32_t PlaceList(uint32_t offset, const std::vector<u8>& list) {
@@ -480,10 +624,146 @@ TEST_F(RuntimeVtxShadowTest, GatherPipeListCallsAreCheckedLikeDirectCalls) {
     GxCpDecode::ApplyCpRegWrite(0x50, 0x00001A00);
     expect_matches_worker(tracker);
     EXPECT_EQ(tracker.VtxDesc()[GX_VA_NRM], GX_INDEX16);
-    // A VCD load past a draw is not followed.
+    // A VCD load past a draw is followed too, once the draw is framed.
     const std::vector<u8> primitives{0x90, 0x00, 0x00, 0x08, 0x50, 0x00, 0x00, 0x1A, 0x00};
     burst(tracker, CallDlPacket(PlaceList(0x300, primitives), static_cast<u32>(primitives.size())));
+    expect_matches_worker(tracker);
+    // A call nested in a list is not.
+    const std::vector<u8> nested{0x40, 0x80, 0x00, 0x13, 0x00, 0x00, 0x00, 0x00, 0x08};
+    burst(tracker, CallDlPacket(PlaceList(0x400, nested), static_cast<u32>(nested.size())));
     EXPECT_FALSE(tracker.Valid());
+}
+
+TEST_F(RuntimeVtxShadowTest, RememberedListsAreReadAgainOnceTheyMayFrameDifferently) {
+    // Two vertices of three bytes: framed to its end with that layout, cut short with a longer one.
+    const std::vector<u8> draw{0x90, 0x00, 0x02, 0x08, 0x50, 0x00, 0x00, 0x7E, 0x00};
+    const uint32_t addr = PlaceList(0x500, draw);
+    const auto size = static_cast<u32>(draw.size());
+    const auto call = [&](Tracker& tracker) { tracker.CallGuestDisplayList(addr, size); };
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+    Tracker tracker;
+    resync(tracker);
+    call(tracker);
+    call(tracker);
+    expect_matches_worker(tracker);
+
+    // Bytes rewritten without a write notification are, by that contract, the bytes remembered...
+    PlaceList(0x500, {0x90, 0x00, 0x03, 0x08, 0x50, 0x00, 0x00, 0x7E, 0x00});
+    call(tracker);
+    expect_matches_worker(tracker);
+    // ...and with one they are read again: three vertices do not fit.
+    GxGuestWrite::NotifyWrite(addr, size);
+    call(tracker);
+    EXPECT_FALSE(tracker.Valid());
+    PlaceList(0x500, draw);
+    GxGuestWrite::NotifyWrite(addr, size);
+
+    // Every way the tables can change makes the copy size the draw again, and a colour makes it
+    // seven bytes: the list is cut short.
+    const std::vector<std::function<void(Tracker&)>> lengthenings{
+        [](Tracker& t) {
+            t.SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+            GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_CLR0, GX_DIRECT);
+        },
+        [](Tracker& t) { fifo_bytes(t, CpLoad(0x50, (GX_DIRECT << 9) | (GX_DIRECT << 13)), 1); },
+        [](Tracker& t) {
+            const auto vcd = CpLoad(0x50, (GX_DIRECT << 9) | (GX_DIRECT << 13));
+            t.CallGuestDisplayList(PlaceList(0x600, vcd), static_cast<u32>(vcd.size()));
+            GxCpDecode::ApplyCpRegWrite(0x50, (GX_DIRECT << 9) | (GX_DIRECT << 13));
+        },
+        [](Tracker& t) {
+            t.SetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+            GxVtxShadow::ApplySetVtxAttrFmt(g_hleGxState.vtxAttrFmt, GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+        },
+    };
+    for (size_t i = 0; i < lengthenings.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "change " << i);
+        reset_runtime();
+        program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+        g_hleGxState.vtxAttrFmt[GX_VTXFMT0][GX_VA_CLR0] = {GX_CLR_RGBA, GX_RGBA8, 0};
+        Tracker changed;
+        resync(changed);
+        call(changed);
+        // The list is remembered again here (same bytes, write generation unchanged).
+        call(changed);
+        expect_matches_worker(changed);
+        lengthenings[i](changed);
+        expect_matches_worker(changed);
+        call(changed);
+        EXPECT_FALSE(changed.Valid());
+    }
+    // A resync to a longer layout too.
+    reset_runtime();
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+    Tracker resynced;
+    resync(resynced);
+    call(resynced);
+    GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_TEX0, GX_INDEX16);
+    resync(resynced);
+    call(resynced);
+    EXPECT_FALSE(resynced.Valid());
+}
+
+TEST_F(RuntimeVtxShadowTest, RememberedLoadListsApplyTheirLoadsAgain) {
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+    std::vector<u8> loads;
+    Append(loads, CpLoad(0x50, static_cast<u32>(GX_INDEX16) << 9));
+    Append(loads, CpLoad(0xA0, 0x00123400));
+    Append(loads, CpLoad(0x70, 1u | (static_cast<u32>(GX_S16) << 1) | (3u << 4)));
+    loads.push_back(0x00);
+    const uint32_t addr = PlaceList(0x700, loads);
+    const auto size = static_cast<u32>(loads.size());
+    Tracker tracker;
+    resync(tracker);
+    for (int round = 0; round < 3; ++round) {
+        SCOPED_TRACE(testing::Message() << "round " << round);
+        // The game puts the layout back between calls.
+        tracker.SetVtxDesc(GX_VA_POS, GX_DIRECT);
+        tracker.SetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_U8, 0);
+        GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_POS, GX_DIRECT);
+        GxVtxShadow::ApplySetVtxAttrFmt(g_hleGxState.vtxAttrFmt, GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_U8, 0);
+        expect_matches_worker(tracker);
+        tracker.CallGuestDisplayList(addr, size);
+        GxCpDecode::ApplyCpRegWrite(0x50, static_cast<u32>(GX_INDEX16) << 9);
+        GxCpDecode::ApplyCpRegWrite(0x70, 1u | (static_cast<u32>(GX_S16) << 1) | (3u << 4));
+        expect_matches_worker(tracker);
+        EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX16);
+        EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_POS].frac, 3u);
+    }
+    // Called with a primitive open, the loads would change how the rest of it is framed.
+    tracker.SetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_POS, GX_DIRECT);
+    begin(GX_VTXFMT0, 1);
+    tracker.Begin(GX_VTXFMT0, 1);
+    ASSERT_GT(tracker.PayloadBytes(), 0u);
+    tracker.CallGuestDisplayList(addr, size);
+    EXPECT_FALSE(tracker.Valid());
+}
+
+TEST_F(RuntimeVtxShadowTest, LongXfLoadsEndWhereTheParserEndsThem) {
+    // A 3x4 matrix load, its data shaped like VCD loads, then a real one, word by word and in
+    // bursts split inside the matrix.
+    std::vector<u8> stream{0x10, 0x00, 0x0B, 0x00, 0x00};
+    for (u32 word = 0; word < 12; ++word) {
+        Append(stream, {0x08, 0x50, 0x00, 0x00});
+    }
+    Append(stream, CpLoad(0x50, static_cast<u32>(GX_INDEX8) << 9));
+    for (u32 split : {0u, 3u, 7u, 30u}) {
+        SCOPED_TRACE(testing::Message() << "split " << split);
+        reset_runtime();
+        program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_F32, 0}}});
+        Tracker tracker;
+        resync(tracker);
+        if (split == 0) {
+            fifo_bytes(tracker, stream, 4);
+        } else {
+            burst(tracker, std::vector<u8>(stream.begin(), stream.begin() + split));
+            burst(tracker, std::vector<u8>(stream.begin() + split, stream.end()));
+        }
+        EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+        EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_POS], GX_INDEX8);
+        expect_matches_worker(tracker);
+    }
 }
 
 TEST_F(RuntimeVtxShadowTest, RawDrawXfAndArrayLoadsFrameLikeTheParser) {
