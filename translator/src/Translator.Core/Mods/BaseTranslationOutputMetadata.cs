@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using Translator.Core.Build;
 using Translator.Core.IO;
 using Translator.Core.Translation;
 using Translator.Core.Loading;
@@ -173,7 +174,8 @@ public sealed record BaseTranslationFunctionMetadata(
             registration.NonvolatileFprWriteMask,
             directCalls,
             string.IsNullOrWhiteSpace(abiComment) ? null : abiComment,
-            translation.Ssa.Function.Blocks.Sum(block => block.Instructions.Count));
+            translation.Ssa.Function.Blocks.Sum(block => block.Instructions.Count),
+            TranslatedBuildShardEmitter.DefinesTranslatedBody(translation.CxxCode, registration.Symbol));
 
         return new BaseTranslationFunctionMetadata(
             relativePath,
@@ -194,7 +196,10 @@ public sealed record BaseTranslationFunctionBuildMetadata(
     uint NonvolatileFprWriteMask,
     IReadOnlyList<uint> DirectCallDependencies,
     string? GuestAbiComment,
-    int EstimatedIrInstructions);
+    int EstimatedIrInstructions,
+    // The source defines MKW_TRANSLATED_BODY(Symbol) beside its public entry. Absent in older
+    // metadata, whose sources may predate translated bodies and keep the public symbol.
+    bool HasTranslatedBody = false);
 
 public static class BaseTranslationOutputMetadataFile
 {

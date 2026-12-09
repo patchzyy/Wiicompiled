@@ -207,6 +207,64 @@ public class TranslatedBodyAbiTests
         }
     }
 
+    [Fact]
+    public void BuildMetadataWithoutASourceBundleBindsABodyOnlyWhenItRecordsOne()
+    {
+        // Metadata with build facts but no bundle never hands the emitter the source text, so the
+        // body cannot be inferred from it. A legacy source has only its public symbol.
+        var root = Path.Combine(Path.GetTempPath(), $"translator-body-meta-{Guid.NewGuid():N}");
+        var functions = Path.Combine(root, "functions");
+        var native = Path.Combine(root, "runtime", "src");
+        var output = Path.Combine(root, "out");
+        Directory.CreateDirectory(functions);
+        Directory.CreateDirectory(native);
+        try
+        {
+            const string caller = """
+                #include "guest_abi/guest_abi.h"
+                MKW_TRANSLATED_ENTRY(func_80001000)
+                extern "C" void MKW_TRANSLATED_BODY_CALL MKW_TRANSLATED_BODY(func_80001000)(CpuContext* MKW_RESTRICT ctx) {
+                    InvokeDirectCpu<0x80005000u>(ctx);
+                }
+                """;
+            const string legacyTarget = """
+                #include "guest_abi/guest_abi.h"
+                extern "C" void func_80005000(CpuContext*) {}
+                """;
+            Write(Path.Combine(functions, "func_80001000.cpp"), caller);
+            Write(Path.Combine(functions, "func_80005000.cpp"), legacyTarget);
+            static BaseTranslationFunctionMetadata WithBuild(BaseTranslationFunctionMetadata metadata, string symbol,
+                uint[] calls, bool? hasBody) =>
+                metadata with
+                {
+                    Build = hasBody is { } body
+                        ? new BaseTranslationFunctionBuildMetadata(symbol, true, 0, calls, null, 4, body)
+                        : new BaseTranslationFunctionBuildMetadata(symbol, true, 0, calls, null, 4)
+                };
+
+            var metadataPath = Path.Combine(root, "base_output.json");
+            BaseTranslationOutputMetadataFile.WriteIfChangedAtomic(metadataPath,
+                BaseTranslationOutputMetadata.Create([
+                    WithBuild(Metadata("func_80001000.cpp", 0x80001000u, caller), "func_80001000", [0x80005000u], true),
+                    WithBuild(Metadata("func_80005000.cpp", 0x80005000u, legacyTarget), "func_80005000", [], null)
+                ], TranslationQualityMetadata.Clean, "identity"));
+
+            TranslatedBuildShardEmitter.Emit(new TranslatedBuildShardOptions(
+                metadataPath, functions, output, native, BaseShardCount: 1, RegistrationShardCount: 1));
+
+            var registration = ReadSingle(output, "base_registration", "*.cpp");
+            Assert.Contains("MKW_TRANSLATED_BODY_POINTER(func_80001000)}", registration);
+            Assert.DoesNotContain("MKW_DECLARE_TRANSLATED_BODY(func_80005000)", registration);
+            Assert.DoesNotContain("MKW_TRANSLATED_BODY_POINTER(func_80005000)", registration);
+            var dispatch = ReadSingle(output, "base_dispatch", "*.cpp");
+            Assert.Contains("{0x80005000u, &func_80005000, 0x00000000u, false}", dispatch);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
     private static int Count(string text, string value)
     {
         var count = 0;

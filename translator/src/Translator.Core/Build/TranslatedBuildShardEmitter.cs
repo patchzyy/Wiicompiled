@@ -396,7 +396,9 @@ public static partial class TranslatedBuildShardEmitter
                 registration.FprMask,
                 source,
                 item.Build?.DirectCallDependencies,
-                item.Build?.EstimatedIrInstructions);
+                item.Build?.EstimatedIrInstructions,
+                // Without the source in hand, only the metadata can say the body exists.
+                hasTranslatedBody: source is null ? item.Build?.HasTranslatedBody == true : null);
             records.Add(record);
         }
         return records;
@@ -458,7 +460,8 @@ public static partial class TranslatedBuildShardEmitter
         uint fprMask,
         string? source,
         IReadOnlyList<uint>? knownCalls = null,
-        int? knownEstimatedIr = null)
+        int? knownEstimatedIr = null,
+        bool? hasTranslatedBody = null)
     {
         var calls = knownCalls?.Distinct().Order().ToArray() ?? DirectCallRegex().Matches(source!).Cast<Match>()
             .Select(match => ParseHexUInt32(match.Groups["address"].Value)).Distinct().Order().ToArray();
@@ -481,10 +484,13 @@ public static partial class TranslatedBuildShardEmitter
             DirectCalls = calls,
             CompileCostWeight = Math.Max(1, weight),
             SourceText = source,
-            HasTranslatedBody = source is null ||
-                                source.Contains($"MKW_TRANSLATED_ENTRY({symbol})", StringComparison.Ordinal)
+            HasTranslatedBody = hasTranslatedBody ?? DefinesTranslatedBody(source!, symbol)
         };
     }
+
+    /// <summary>True when <paramref name="source"/> defines the translated body of <paramref name="symbol"/>.</summary>
+    internal static bool DefinesTranslatedBody(string source, string symbol) =>
+        source.Contains($"MKW_TRANSLATED_ENTRY({symbol})", StringComparison.Ordinal);
 
     private static (uint Address, string Symbol, bool Preserves, uint FprMask) ParseBaseRegistration(string source, string path)
     {
