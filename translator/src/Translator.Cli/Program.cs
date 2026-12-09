@@ -1199,25 +1199,6 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 .SelectMany(static contract => contract.DirectCallTargets)
                 .Where(localGuestAbiContracts.ContainsKey)
                 .ToHashSet();
-            static int StateFreeInputValueCount(GuestAbiContract contract) =>
-                BitOperations.PopCount(contract.GprReadBeforeWriteMask) +
-                BitOperations.PopCount(contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask) +
-                ((contract.CrReadBeforeWriteMask | contract.CrPossibleWriteMask) != 0 ? 1 : 0) +
-                (contract.ReadsXerBeforeWrite || contract.MayWriteXer ? 1 : 0) +
-                (contract.ReadsCtrBeforeWrite || contract.MayWriteCtr ? 1 : 0) +
-                (contract.ReadsLrBeforeWrite || contract.MayWriteLr ? 1 : 0) +
-                (contract.ReadsFpscrBeforeWrite || contract.MayWriteFpscr ? 1 : 0) +
-                BitOperations.PopCount((uint)(contract.GqrReadBeforeWriteMask | contract.GqrPossibleWriteMask)) +
-                BitOperations.PopCount((uint)(contract.HidReadBeforeWriteMask | contract.HidPossibleWriteMask));
-            static int StateFreeOutputValueCount(GuestAbiContract contract) =>
-                BitOperations.PopCount(contract.GprPossibleWriteMask) +
-                BitOperations.PopCount(contract.FprPossibleWriteMask) +
-                (contract.CrPossibleWriteMask != 0 ? 1 : 0) +
-                (contract.MayWriteXer ? 1 : 0) + (contract.MayWriteCtr ? 1 : 0) +
-                (contract.MayWriteLr ? 1 : 0) + (contract.MayWriteFpscr ? 1 : 0) +
-                BitOperations.PopCount((uint)contract.GqrPossibleWriteMask) +
-                BitOperations.PopCount((uint)contract.HidPossibleWriteMask);
-
             GuestAbiContract PlannedStateFreeContract(uint address)
             {
                 var publicContract = guestAbiContracts[address];
@@ -1259,8 +1240,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                         !localGuestAbiContracts[address].HasFullSynchronizationFence &&
                         GuestStateLivenessAnalyzer.CanDeconstructWithoutContext(canonicalGuestFunctions[address]) &&
                         (!directlyCalledGuestFunctions.Contains(address) ||
-                         (StateFreeInputValueCount(PlannedStateFreeContract(address)) <= 4 &&
-                          StateFreeOutputValueCount(PlannedStateFreeContract(address)) <= 2)))
+                         CxxLinearCodeGenerator.StateFreeFitsRegisterBudget(PlannedStateFreeContract(address))))
                 })
                 .Where(static item => item.eligible)
                 .Select(static item => item.index)
@@ -1516,8 +1496,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                         GqrPossibleWriteMask = (byte)(publicContract.GqrPossibleWriteMask & output.Gqr),
                         HidPossibleWriteMask = (byte)(publicContract.HidPossibleWriteMask & output.Hid)
                     };
-                    if (StateFreeInputValueCount(specializedContract) > 4 ||
-                        StateFreeOutputValueCount(specializedContract) > 2 ||
+                    if (!CxxLinearCodeGenerator.StateFreeFitsRegisterBudget(specializedContract) ||
                         irInstructionCounts[target] > 96 ||
                         specializedContract == stateFreeAbiContracts[target])
                         continue;

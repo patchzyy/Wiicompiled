@@ -272,6 +272,30 @@ TEST_F(GxWorkerTest, FifoFlushInlineAndRestartRetainTheirBoundaries) {
     EXPECT_FALSE(ran);
 }
 
+// The staging buffer grows for a burst larger than it and keeps every byte in order across the
+// size-triggered flushes and the reuse of its storage afterwards.
+TEST_F(GxWorkerTest, FifoStagingKeepsOrderAcrossFlushesAndLargeBursts) {
+    std::vector<std::pair<uint32_t, uint32_t>> expected;
+    std::vector<uint8_t> burst(20000);
+    for (size_t i = 0; i < burst.size(); ++i) {
+        burst[i] = static_cast<uint8_t>(i * 7);
+    }
+    for (int round = 0; round < 3; ++round) {
+        for (uint32_t i = 0; i < 3000; ++i) {
+            GxWorker::FifoWrite(i + round, 4);
+            expected.emplace_back(i + round, 4);
+        }
+        GxWorker::FifoBurst(burst.data(), static_cast<uint32_t>(burst.size()));
+        for (uint8_t byte : burst) {
+            expected.emplace_back(byte, 1);
+        }
+        GxWorker::FifoWrite(0xAB, 1);
+        expected.emplace_back(0xAB, 1);
+    }
+    GxWorker::Sync();
+    EXPECT_EQ(g_fifoReplay, expected);
+}
+
 TEST_F(GxWorkerTest, ThrowingCommandsStillCompleteTheirRecordAndReleaseTheirPayload) {
     auto lifetime = std::make_shared<int>(0);
     std::weak_ptr<int> weak = lifetime;

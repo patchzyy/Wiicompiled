@@ -136,15 +136,43 @@ public sealed partial class CxxLinearCodeGenerator
         System.Numerics.BitOperations.PopCount(
             (uint)(contract.HidReadBeforeWriteMask | contract.HidPossibleWriteMask));
 
-    private static bool StateFreeFitsNativeRegisterBudget(GuestAbiContract contract) =>
-        StateFreeInputCount(contract) <= 4 && StateFreeOutputCount(contract) <= 2;
+    /// <summary>
+    /// Whether every input and output of a state-free prototype stays in registers under
+    /// <c>MKW_STATE_FREE_CALL</c> (System V on x86-64, AAPCS64 on ARM64): every parameter is a
+    /// 4- or 8-byte integer-class value, six of which fit the System V argument registers, and one
+    /// or two outputs return packed while a larger result struct returns in two registers up to 16 bytes.
+    /// </summary>
+    public static bool StateFreeFitsRegisterBudget(GuestAbiContract contract) =>
+        StateFreeInputCount(contract) <= 6 &&
+        (StateFreeOutputCount(contract) <= 2 || StateFreeResultStructBytes(contract) <= 16);
+
+    // The layout of StateFreeResultType: 4-byte fields with every FPR as an 8-byte aligned union.
+    private static int StateFreeResultStructBytes(GuestAbiContract contract)
+    {
+        var fprs = System.Numerics.BitOperations.PopCount(contract.FprPossibleWriteMask);
+        var gprs = System.Numerics.BitOperations.PopCount(contract.GprPossibleWriteMask);
+        var bytes = gprs * 4;
+        if (fprs != 0) bytes = (bytes + 7) / 8 * 8 + fprs * 8;
+        bytes += (StateFreeOutputCount(contract) - gprs - fprs) * 4;
+        return fprs != 0 ? (bytes + 7) / 8 * 8 : bytes;
+    }
 
     // Do not use Clang's __regcall here: a state-free callee using host r12 as scratch once collided
-    // with a caller that kept the guest-memory page table live in r12, crashing at address 0x4808. The
-    // platform ABI avoids that until regions can be fused before host register allocation.
-    private static string StateFreeCallingConvention(GuestAbiContract contract) => string.Empty;
+    // with a caller that kept the guest-memory page table live in r12, crashing at address 0x4808.
+    // MKW_STATE_FREE_CALL is a standard convention instead (System V on Windows x64), which every
+    // prototype and definition below shares, and state-free bodies are only ever called directly.
+    private static string StateFreeCallingConvention(GuestAbiContract contract) => "MKW_STATE_FREE_CALL ";
 
-    private static string StateFreeResultType(uint address) => $"MkwStateFreeResult_{address:X8}";
+    // Call-site specializations of one root can return different output sets, so the struct name
+    // carries the output shape as well as the address.
+    private static string StateFreeResultType(uint address, GuestAbiContract contract)
+    {
+        var special = (contract.CrPossibleWriteMask != 0 ? 1 : 0) | (contract.MayWriteXer ? 2 : 0) |
+                      (contract.MayWriteCtr ? 4 : 0) | (contract.MayWriteLr ? 8 : 0) |
+                      (contract.MayWriteFpscr ? 16 : 0) | (contract.GqrPossibleWriteMask << 5) |
+                      (contract.HidPossibleWriteMask << 13);
+        return $"MkwStateFreeResult_{address:X8}_{contract.GprPossibleWriteMask:X}_{contract.FprPossibleWriteMask:X}_{special:X}";
+    }
 
     private static string StateFreeAvailabilityCondition(
         uint root,
@@ -159,13 +187,13 @@ public sealed partial class CxxLinearCodeGenerator
                 if (symbols.ContainsKey(target)) Visit(target);
         }
         Visit(root);
-        // Ordinary no-inline native calls: on Windows x64, over four argument slots spill to the stack
-        // and over two results need an sret object, defeating register residency (first hit in the
-        // THP-heavy 0x80054460 region, 36 inputs / 31 outputs). Enable only when the whole transitive
-        // region fits the native register ABI; larger regions need region fusion, not a giant prototype.
+        // Ordinary no-inline native calls: past the register budget arguments spill to the stack and the
+        // result needs an sret object, defeating register residency (first hit in the THP-heavy
+        // 0x80054460 region, 36 inputs / 31 outputs). Enable only when the whole transitive region fits
+        // the register ABI; larger regions need region fusion, not a giant prototype.
         if (region.Any(address =>
                 !contracts.TryGetValue(address, out var contract) ||
-                !StateFreeFitsNativeRegisterBudget(contract)))
+                !StateFreeFitsRegisterBudget(contract)))
             return "false";
         // Base shards are shared by base and Retro Rewind; profile-neutral dispatch can still pick a mod
         // translation for any descendant even with compile-time-constant call traits. Every member must
@@ -183,16 +211,17 @@ public sealed partial class CxxLinearCodeGenerator
             0 => "void",
             1 => "uint64_t",
             2 => "MkwStateFreeResult2",
-            _ => StateFreeResultType(address)
+            _ => StateFreeResultType(address, contract)
         };
 
     private static void AppendStateFreeResultDeclaration(StringBuilder sb, uint address, GuestAbiContract contract)
     {
         var outputCount = StateFreeOutputCount(contract);
         if (outputCount <= 2) return;
-        sb.AppendLine($"#ifndef MKW_STATE_FREE_RESULT_{address:X8}_DEFINED");
-        sb.AppendLine($"#define MKW_STATE_FREE_RESULT_{address:X8}_DEFINED 1");
-        sb.AppendLine($"struct {StateFreeResultType(address)} {{");
+        var type = StateFreeResultType(address, contract);
+        sb.AppendLine($"#ifndef {type}_DEFINED");
+        sb.AppendLine($"#define {type}_DEFINED 1");
+        sb.AppendLine($"struct {type} {{");
         for (var gpr = 0; gpr < 32; ++gpr)
             if ((contract.GprPossibleWriteMask & (1u << gpr)) != 0) sb.AppendLine($"    uint32_t r{gpr};");
         for (var fpr = 0; fpr < 32; ++fpr)

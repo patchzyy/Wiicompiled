@@ -345,6 +345,26 @@ inline constexpr std::array<PpcEstimateEntryInline, 32> kPpcFrsqrteEstimateInlin
     {0x20c1000, -0x35e}, {0x1f12000, -0x332}, {0x1d79000, -0x30a}, {0x1bf4000, -0x2e6},
 }};
 
+// The table estimate for a positive input whose exponent field may extend below the encoded range
+// (a normalized subnormal), with mantissa holding the fraction bits only.
+inline double PpcReciprocalSquareRootEstimateInline(int64_t exponent, uint64_t mantissa)
+{
+    constexpr uint64_t kExponent = 0x7FF0000000000000ULL;
+    const int64_t exponentLsb = exponent & (int64_t{1} << 52);
+    exponent = (((int64_t{0x3FF} << 52) -
+                 ((exponent - (int64_t{0x3FE} << 52)) / 2)) &
+                static_cast<int64_t>(kExponent));
+
+    const int index = static_cast<int>(
+        (static_cast<uint64_t>(exponentLsb) | mantissa) >> 37);
+    const auto& entry = kPpcFrsqrteEstimateInline[static_cast<size_t>(index / 2048)];
+    const int64_t estimate =
+        static_cast<int64_t>(entry.base) +
+        static_cast<int64_t>(entry.decrement) * (index % 2048);
+    return PpcBitCastToDoubleInline(static_cast<uint64_t>(exponent) |
+                                    (static_cast<uint64_t>(estimate) << 26));
+}
+
 inline double PpcApproximateReciprocalSquareRootInline(double value)
 {
     constexpr uint64_t kSign = 0x8000000000000000ULL;
@@ -354,6 +374,13 @@ inline double PpcApproximateReciprocalSquareRootInline(double value)
     constexpr uint64_t kCanonicalQuietNaN = kExponent | kQuietBit;
 
     const uint64_t input = PpcBitCastToU64Inline(value);
+    // A positive normal input (sign clear, exponent field 1..0x7FE) needs none of the checks below.
+    if (input - (uint64_t{1} << 52) < (uint64_t{0x7FE} << 52)) [[likely]]
+    {
+        return PpcReciprocalSquareRootEstimateInline(
+            static_cast<int64_t>(input & kExponent), input & kFraction);
+    }
+
     uint64_t mantissa = input & kFraction;
     const uint64_t sign = input & kSign;
     int64_t exponent = static_cast<int64_t>(input & kExponent);
@@ -391,20 +418,7 @@ inline double PpcApproximateReciprocalSquareRootInline(double value)
         exponent += int64_t{1} << 52;
     }
 
-    const int64_t exponentLsb = exponent & (int64_t{1} << 52);
-    exponent = (((int64_t{0x3FF} << 52) -
-                 ((exponent - (int64_t{0x3FE} << 52)) / 2)) &
-                static_cast<int64_t>(kExponent));
-
-    const int index = static_cast<int>(
-        (static_cast<uint64_t>(exponentLsb) | mantissa) >> 37);
-    const auto& entry = kPpcFrsqrteEstimateInline[static_cast<size_t>(index / 2048)];
-    const int64_t estimate =
-        static_cast<int64_t>(entry.base) +
-        static_cast<int64_t>(entry.decrement) * (index % 2048);
-    const uint64_t result = sign | static_cast<uint64_t>(exponent) |
-                            (static_cast<uint64_t>(estimate) << 26);
-    return PpcBitCastToDoubleInline(result);
+    return PpcReciprocalSquareRootEstimateInline(exponent, mantissa);
 }
 
 // fctiwz: convert to a 32-bit signed integer with round-toward-zero and place

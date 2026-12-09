@@ -38,6 +38,10 @@ endif()
 function(mkw_apply_translated_compile_options target)
     target_compile_options(${target} PRIVATE
         -O2 ${MKW_TRANSLATED_PPC_FP_OPTIONS} -fno-slp-vectorize -mllvm -hot-cold-split=true -w -pipe)
+    # state-free bodies are System V on Windows, and Windows writes exception frames below RSP
+    if(MKW_PLATFORM_WINDOWS)
+        target_compile_options(${target} PRIVATE -mno-red-zone)
+    endif()
 endfunction()
 
 # Translated shard TUs are the memory-hungry compiles; everything else in the build is

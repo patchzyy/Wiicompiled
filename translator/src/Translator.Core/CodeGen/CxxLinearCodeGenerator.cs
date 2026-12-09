@@ -237,6 +237,7 @@ public sealed partial class CxxLinearCodeGenerator
                      .DistinctBy(static variant => variant.Symbol, StringComparer.Ordinal)
                      .OrderBy(static variant => variant.Symbol, StringComparer.Ordinal))
         {
+            AppendStateFreeResultDeclaration(sb, variant.Target, variant.Contract);
             sb.AppendLine($"extern \"C\" {StateFreeReturnType(variant.Target, variant.Contract)} {StateFreeCallingConvention(variant.Contract)}{variant.Symbol}({StateFreeParameterList(variant.Contract, includeNames: false)});");
         }
         if (guestAbiContract.DirectCallTargets.Any(stateFreeCallSymbols.ContainsKey)) sb.AppendLine();
