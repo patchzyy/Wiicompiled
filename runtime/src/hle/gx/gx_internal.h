@@ -81,7 +81,11 @@ extern std::atomic_bool g_auroraFrameActive;
 extern std::atomic_bool g_auroraFrameHadWork;
 
 inline void GXMarkFrameWork() {
-    g_auroraFrameHadWork.store(true, std::memory_order_release);
+    // Called per parsed draw, mostly on the GX worker. Only the first call of a frame changes the
+    // flag; skipping the rest keeps its cache line shared instead of pulling it over per draw.
+    if (!g_auroraFrameHadWork.load(std::memory_order_relaxed)) {
+        g_auroraFrameHadWork.store(true, std::memory_order_release);
+    }
 }
 
 // --- Global State ---

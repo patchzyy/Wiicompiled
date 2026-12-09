@@ -44,8 +44,10 @@ extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level);
 // Aurora frame cycle tracking - needs external linkage for the GX HLE
 // (declared in gx_internal.h, consumed by gx_frame.cpp). We need to call
 // aurora_begin_frame() before GX commands and aurora_end_frame() after.
-std::atomic_bool g_auroraFrameActive{false};
-std::atomic_bool g_auroraFrameHadWork{false};
+// Each flag gets its own cache line: the game thread reads g_auroraFrameActive on every FIFO write,
+// while the GX worker marks g_auroraFrameHadWork as it parses draws.
+alignas(64) std::atomic_bool g_auroraFrameActive{false};
+alignas(64) std::atomic_bool g_auroraFrameHadWork{false};
 
 namespace {
 
