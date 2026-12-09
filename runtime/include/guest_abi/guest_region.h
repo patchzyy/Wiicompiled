@@ -117,7 +117,7 @@ inline uint32_t Address() noexcept {
 
 // Folds to false at compile time for a constant target that no region uses for Pal.
 template <uint32_t Pal>
-inline bool Is(uint32_t target) noexcept {
+__attribute__((always_inline)) inline bool Is(uint32_t target) noexcept {
     constexpr Row row = RowOf(Pal);
     return (target == row.address[0] || target == row.address[1] || target == row.address[2]) &&
            target == row.In(Current());

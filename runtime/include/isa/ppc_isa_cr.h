@@ -3,17 +3,19 @@
 #include <cmath>
 #include <cstdint>
 
-inline void SetCRResident(uint32_t& cr, uint32_t xer, int field, int32_t a, int32_t b) noexcept {
+#include "ppc_isa_config.h"
+
+MKW_PPC_FORCE_INLINE void SetCRResident(uint32_t& cr, uint32_t xer, int field, int32_t a, int32_t b) noexcept {
     uint32_t value = (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u) | ((xer >> 31) & 1u);
     const int shift = (7 - field) * 4;
     cr = (cr & ~(0xFu << shift)) | (value << shift);
 }
-inline void SetCRResident(uint32_t& cr, uint32_t xer, int field, uint32_t a, uint32_t b) noexcept {
+MKW_PPC_FORCE_INLINE void SetCRResident(uint32_t& cr, uint32_t xer, int field, uint32_t a, uint32_t b) noexcept {
     uint32_t value = (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u) | ((xer >> 31) & 1u);
     const int shift = (7 - field) * 4;
     cr = (cr & ~(0xFu << shift)) | (value << shift);
 }
-inline void SetCRFloatResident(uint32_t& cr, int field, double a, double b) noexcept {
+MKW_PPC_FORCE_INLINE void SetCRFloatResident(uint32_t& cr, int field, double a, double b) noexcept {
     uint32_t value = (std::isnan(a) || std::isnan(b)) ? 0x1u :
         ((a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u));
     const int shift = (7 - field) * 4;

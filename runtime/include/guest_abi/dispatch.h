@@ -28,11 +28,12 @@ uint32_t FilterScnRendererPathMaskOption(uint32_t pathMask) noexcept;
 // The raw dispatch table leaves these targets out, so an indirect call to one
 // always reaches InvokeIndirectCpuSlow, which applies the options; the fast
 // path every other indirect call takes never tests for them.
-inline bool HasRuntimeCallOptions(uint32_t target) {
+__attribute__((always_inline)) inline bool HasRuntimeCallOptions(uint32_t target) {
     return ::GuestRegion::Is<0x8023BD38u>(target);
 }
 
-inline void ApplyRuntimeCallOptions(uint32_t target, CpuContext* ctx) {
+// Inlined so a static call with a constant target folds it away (it ran on ~45k call sites).
+__attribute__((always_inline)) inline void ApplyRuntimeCallOptions(uint32_t target, CpuContext* ctx) {
     if (HasRuntimeCallOptions(target)) {
         // ScnRenderer::createPath receives the post-processing path mask in r4.
         ctx->gpr[4] = FilterScnRendererPathMaskOption(ctx->gpr[4]);
