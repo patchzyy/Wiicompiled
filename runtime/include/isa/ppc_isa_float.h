@@ -556,38 +556,15 @@ inline double PpcFmulsNoNiInline(double a, double c)
     return static_cast<double>(static_cast<float>(a * PpcForce25BitInline(c)));
 }
 
-// Known-single forms of fadds/fsubs/fmuls/fdivs. The translator emits these only when both
-// operands are single-precision results rounded earlier in the same function (a single op,
-// frsp, or a move/sign op of one), so `static_cast<float>(x)` is exact for each operand. For
-// + - * / on such operands, rounding the exact result to double and then to float equals rounding
-// it to float directly (53 >= 2*24 + 2, subnormal results included), so the float op gives the
-// generic helper's result bit for bit; the host compiler folds `fptrunc(fpext x)`, so a chain of
-// these becomes plain single-precision arithmetic.
-// FPSCR[NI] (host DAZ/FTZ, see ppc_isa_fpenv.h): the operands cannot be single subnormals there,
-// since the rounding that produced them ran in the same mode and flushed them, so DAZ never
-// changes an operand (it would for an lfs result, which is why those take the generic form). A
-// +-FLT_MIN or subnormal result takes PpcForceSingleValueSlowInline on the double result exactly
-// as PpcForceSingleValueInline does. A tiny result the host FTZ already flushed to +-0 is +-0 in
-// the generic form too: it flushes every exact result below 2^-126, and for two float operands
-// the double result never rounds up to 2^-126 from below (products and such sums are exact in
-// double, and a quotient of 24-bit significands is never within 2^-24 relative of a power of 2
-// without being one).
-template <typename Op>
-inline double PpcKnownSingleArithmeticInline(double a, double b, Op op)
-{
-    const float result = op(static_cast<float>(a), static_cast<float>(b));
-    if ((PpcBitCastToU32Inline(result) & 0x7FFFFFFFu) - 1u < 0x00800000u) [[unlikely]]
-        return static_cast<double>(PpcForceSingleValueSlowInline(op(a, b)));
-    return static_cast<double>(result);
-}
-
 // fadds/fsubs/fmuls/fdivs with both operands known single, evaluated in float. `as`/`bs` are the
 // operands as floats: the float shadow of an lfs value, or static_cast<float> of a value rounded
 // to single in this function (exact; the host folds it into the producing float op). Either may be
 // a NaN standing for "unknown". The float result is the generic form's result except when it is a
 // NaN (a NaN operand, an unknown shadow, or an invalid operation) or +-FLT_MIN (FPSCR[NI]'s
-// pre-round flush), and those recompute the generic form from the doubles. Exactness otherwise,
-// with neither operand a NaN or a single subnormal under NI:
+// pre-round flush), and those recompute the generic form from the doubles. Neither float operand
+// is a single subnormal under NI: a shadow never is (PpcWidenSingleBitsInline), and a value rounded
+// in this function was rounded in the same mode, which flushed it, so the host DAZ never changes an
+// operand. Exactness otherwise:
 // - NI clear: the float result rounds the exact result once; the generic form rounds it to double
 //   and then to float, which is the same for + - * / (53 >= 2*24 + 2; a subnormal float result
 //   included: a sum or product of two singles is exact in double, and a quotient that is not a
@@ -595,11 +572,14 @@ inline double PpcKnownSingleArithmeticInline(double a, double b, Op op)
 // - NI set: the host FTZ never produces a subnormal, and an exact result below 2^-126 is flushed to
 //   +-0 by both forms (the double result of two singles never rounds up to 2^-126 from below) or,
 //   if the host rounded it up first, comes out as +-FLT_MIN and takes the generic form.
+// The tests are integer compares on the bits (the sign shifted out), so no host FP flag such as
+// -ffinite-math-only can fold the NaN test away in any translation unit that includes this.
 inline bool PpcSingleResultNeedsGenericInline(float result)
 {
-    const float magnitude = std::fabs(result);
-    constexpr float kFloatMinNormal = std::numeric_limits<float>::min();
-    return !(magnitude < kFloatMinNormal || magnitude > kFloatMinNormal);
+    const uint32_t magnitudeBits = PpcBitCastToU32Inline(result) << 1;
+    constexpr uint32_t kFloatMinNormalBits = 0x00800000u << 1;
+    constexpr uint32_t kFloatInfinityBits = 0x7F800000u << 1;
+    return magnitudeBits == kFloatMinNormalBits || magnitudeBits > kFloatInfinityBits;
 }
 
 template <typename Op>
@@ -629,26 +609,6 @@ inline double PpcFmulsSingleInline(double a, double c, float as, float cs)
 inline double PpcFdivsSingleInline(double a, double b, float as, float bs)
 {
     return PpcSingleArithmeticInline(a, b, as, bs, [](auto x, auto y) { return x / y; });
-}
-
-inline double PpcFaddsKnownSingleInline(double a, double b)
-{
-    return PpcKnownSingleArithmeticInline(a, b, [](auto x, auto y) { return x + y; });
-}
-
-inline double PpcFsubsKnownSingleInline(double a, double b)
-{
-    return PpcKnownSingleArithmeticInline(a, b, [](auto x, auto y) { return x - y; });
-}
-
-inline double PpcFmulsKnownSingleInline(double a, double c)
-{
-    return PpcKnownSingleArithmeticInline(a, c, [](auto x, auto y) { return x * y; });
-}
-
-inline double PpcFdivsKnownSingleInline(double a, double b)
-{
-    return PpcKnownSingleArithmeticInline(a, b, [](auto x, auto y) { return x / y; });
 }
 
 // fmuls whose multiplier alone is known single (any float value, an lfs result included):

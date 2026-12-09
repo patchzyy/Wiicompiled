@@ -243,8 +243,8 @@ public sealed class KnownSingleFprCodeGenTests
             Stfs("f1"),
             new IrReturn(null))));
 
-        Assert.Contains("float fpr_shadow_1 = 0.0f;", code, StringComparison.Ordinal);
-        Assert.Contains("float fpr_shadow_2 = 0.0f;", code, StringComparison.Ordinal);
+        Assert.Contains("float fpr_shadow_1 = kPpcUnknownSingleShadow;", code, StringComparison.Ordinal);
+        Assert.Contains("float fpr_shadow_2 = kPpcUnknownSingleShadow;", code, StringComparison.Ordinal);
         Assert.Contains("f1.d = MemoryInline::FlatReadFloat32(r3, fpr_shadow_1);", code, StringComparison.Ordinal);
         Assert.Contains("f2.d = MemoryInline::FlatReadFloat32((r3 + 4), fpr_shadow_2);", code, StringComparison.Ordinal);
         Assert.Contains("f3.d = PpcFaddsSingleInline(f1.d, f2.d, fpr_shadow_1, fpr_shadow_2);", code, StringComparison.Ordinal);

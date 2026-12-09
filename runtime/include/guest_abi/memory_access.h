@@ -170,13 +170,13 @@ MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcKnownSingleToSingleBits(double value)
 // stfs of an lfs value through its float shadow (PpcWidenSingleBitsInline): a non-NaN shadow is a
 // normal or zero single whose widening is the FPR's double, and ConvertPpcDoubleToSingleBits gives
 // back exactly the loaded bits for every widened single, so the shadow's bits are the stored word.
-// An unknown (NaN) shadow takes the general conversion of the double. Compared with `!=` on
-// purpose: a non-NaN shadow is never a subnormal, so the host DAZ cannot change the comparison.
+// An unknown (NaN) shadow takes the general conversion of the double. The NaN test is an integer
+// compare on the bits (sign shifted out), so no host FP flag can fold it away.
 MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcShadowedSingleToSingleBits(double value, float shadow) {
-    if (shadow != shadow) [[unlikely]]
-        return ConvertPpcDoubleToSingleBits(value);
     uint32_t bits = 0;
     std::memcpy(&bits, &shadow, sizeof(bits));
+    if ((bits << 1) > (0x7F800000u << 1)) [[unlikely]]
+        return ConvertPpcDoubleToSingleBits(value);
     return bits;
 }
 

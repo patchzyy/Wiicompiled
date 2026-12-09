@@ -451,7 +451,8 @@ public sealed partial class CxxLinearCodeGenerator
                 {
                     if ((fprShadowMask & (1u << fpr)) != 0)
                     {
-                        body.AppendLine($"    float {FprShadowName(fpr)} = 0.0f;");
+                        // Starts unknown, so a shadow read before any write takes the exact path.
+                        body.AppendLine($"    float {FprShadowName(fpr)} = kPpcUnknownSingleShadow;");
                     }
                 }
                 foreach (var guard in gqrEntryGuards)

@@ -24,22 +24,12 @@ MKW_TEST_NOINLINE double GenericFmuls(double a, double c) { return PpcFmulsInlin
 MKW_TEST_NOINLINE double GenericFdivs(double a, double b) { return static_cast<double>(PpcForceSingleValueInline(a / b)); }
 MKW_TEST_NOINLINE double GenericFrsp(double value) { return static_cast<double>(PpcForceSingleValueInline(value)); }
 
-MKW_TEST_NOINLINE double KnownFadds(double a, double b) { return PpcFaddsKnownSingleInline(a, b); }
-MKW_TEST_NOINLINE double KnownFsubs(double a, double b) { return PpcFsubsKnownSingleInline(a, b); }
-MKW_TEST_NOINLINE double KnownFmuls(double a, double c) { return PpcFmulsKnownSingleInline(a, c); }
-MKW_TEST_NOINLINE double KnownFdivs(double a, double b) { return PpcFdivsKnownSingleInline(a, b); }
 MKW_TEST_NOINLINE double MultiplierFmuls(double a, double c) { return PpcFmulsSingleMultiplierInline(a, c); }
 
 MKW_TEST_NOINLINE uint32_t GenericSingleBits(double v) { return MemoryInline::ConvertPpcDoubleToSingleBits(v); }
 MKW_TEST_NOINLINE uint32_t KnownSingleBits(double v) { return MemoryInline::ConvertPpcKnownSingleToSingleBits(v); }
 
 using Binary = double (*)(double, double);
-
-struct Case {
-    const char* name;
-    Binary generic;
-    Binary known;
-};
 
 // An FPR holding an lfs result, widened exactly as generated code does (no host flush applies).
 MKW_TEST_NOINLINE double LfsOperand(uint32_t bits)
@@ -115,20 +105,6 @@ int Report(int& failures, const char* name, bool niActive, double a, double b, d
     return failures;
 }
 
-int CheckArithmetic(const Case& c, const std::vector<double>& rounded, bool niActive)
-{
-    int failures = 0;
-    for (double a : rounded) {
-        for (double b : rounded) {
-            const double expected = c.generic(a, b);
-            const double actual = c.known(a, b);
-            if (!SameResult(expected, actual, a, b))
-                Report(failures, c.name, niActive, a, b, expected, actual);
-        }
-    }
-    return failures;
-}
-
 // fmuls with only the multiplier known single (an lfs result, subnormals and SNaNs included);
 // the multiplicand is an arbitrary double.
 int CheckSingleMultiplier(const std::vector<double>& loaded, bool niActive)
@@ -152,42 +128,6 @@ int CheckSingleMultiplier(const std::vector<double>& loaded, bool niActive)
             if (!SameResult(expected, actual, a, c))
                 Report(failures, "fmuls single multiplier", niActive, a, c, expected, actual);
         }
-    }
-    return failures;
-}
-
-// Why lfs results stay on the generic forms. With FPSCR[NI] clear the known-single forms are exact
-// for lfs operands too (single subnormals, -0.0, quiet and signaling NaNs with payloads included),
-// so a proof that NI is clear would let lfs-fed chains use them. MKW sets NI at boot (OS::Init calls
-// PPCSetFpNonIEEEMode), and with NI set the host DAZ reads a single subnormal operand as zero:
-// 0x00400000 + 0x00C00000 is 2^-127 + 1.5 * 2^-126 = 2^-125, so the generic form gives 0x01000000
-// while the known-single form gives 0x00C00000 (above FLT_MIN, so its result check misses it).
-int CheckLoadedOperandsAgainstNiMode(const Case& c, const std::vector<double>& loaded, bool niActive)
-{
-    int failures = 0;
-    if (!niActive) {
-        for (double a : loaded) {
-            for (double b : loaded) {
-                const double expected = c.generic(a, b);
-                const double actual = c.known(a, b);
-                if (!SameResult(expected, actual, a, b))
-                    Report(failures, c.name, niActive, a, b, expected, actual);
-            }
-        }
-        return failures;
-    }
-    if (c.generic != GenericFadds)
-        return failures;
-    const double tiny = LfsOperand(0x00400000u);
-    const double normal = LfsOperand(0x00C00000u);
-    const double generic = GenericFadds(tiny, normal);
-    if (PpcBitCastToU64Inline(generic) != PpcBitCastToU64Inline(LfsOperand(0x01000000u))) {
-        std::fprintf(stderr, "NI generic fadds lost a single subnormal operand\n");
-        ++failures;
-    }
-    if (PpcBitCastToU64Inline(KnownFadds(tiny, normal)) == PpcBitCastToU64Inline(generic)) {
-        std::fprintf(stderr, "NI known-single fadds kept a single subnormal operand; revisit the lfs rule\n");
-        ++failures;
     }
     return failures;
 }
@@ -342,11 +282,24 @@ int CheckSingleArithmetic(bool niActive)
         const SingleOperand b = (i & 16) ? rounded(bbits) : LfsSingleOperand(bbits);
         check(cases[(i >> 5) & 3], a, b);
     }
-    // NI reads a single subnormal operand as zero in float arithmetic, so an lfs subnormal must
-    // reach the generic form through its unknown shadow (see CheckLoadedOperandsAgainstNiMode).
+    // Why an lfs subnormal must carry an unknown shadow. MKW sets FPSCR[NI] at boot (OS::Init calls
+    // PPCSetFpNonIEEEMode), and with NI set the host DAZ reads a single subnormal float operand as
+    // zero: 0x00400000 + 0x00C00000 is 2^-127 + 1.5 * 2^-126 = 2^-125, so the generic form gives
+    // 0x01000000 while the float form fed the subnormal as a known float gives 0x00C00000 (above
+    // FLT_MIN, so its result check misses it). The unknown shadow sends it to the generic form.
     const SingleOperand tiny = LfsSingleOperand(0x00400000u);
+    const SingleOperand normal = LfsSingleOperand(0x00C00000u);
     if (tiny.single == tiny.single) {
         std::fprintf(stderr, "an lfs subnormal got a known shadow\n");
+        ++failures;
+    }
+    const double expected = GenericFadds(tiny.value, normal.value);
+    const double withKnownSubnormal =
+        SingleFadds(tiny.value, normal.value, PpcBitCastToFloatInline(0x00400000u), normal.single);
+    const bool hazard = PpcBitCastToU64Inline(withKnownSubnormal) != PpcBitCastToU64Inline(expected);
+    if (hazard != niActive) {
+        std::fprintf(stderr, "NI=%d: a known subnormal float operand %s the generic result\n",
+                     niActive ? 1 : 0, hazard ? "changed" : "kept");
         ++failures;
     }
     return failures;
@@ -434,13 +387,6 @@ int CheckFrsqrte()
 
 int main()
 {
-    const Case cases[] = {
-        {"fadds", GenericFadds, KnownFadds},
-        {"fsubs", GenericFsubs, KnownFsubs},
-        {"fmuls", GenericFmuls, KnownFmuls},
-        {"fdivs", GenericFdivs, KnownFdivs},
-    };
-
     const uint32_t savedControl = MkwGetHostFpControl();
     int failures = 0;
     for (bool niActive : {false, true}) {
@@ -448,15 +394,8 @@ int main()
         // The translator drops every known-single fact at an FPSCR write, so operands are
         // produced in the mode they are consumed in.
         std::vector<double> loaded;
-        std::vector<double> rounded;
-        for (uint32_t bits : OperandBits()) {
+        for (uint32_t bits : OperandBits())
             loaded.push_back(LfsOperand(bits));
-            rounded.push_back(RoundedOperand(bits));
-        }
-        for (const Case& c : cases) {
-            failures += CheckArithmetic(c, rounded, niActive);
-            failures += CheckLoadedOperandsAgainstNiMode(c, loaded, niActive);
-        }
         failures += CheckSingleMultiplier(loaded, niActive);
         failures += CheckStoreBits(niActive);
         failures += CheckWidening(niActive);
