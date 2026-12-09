@@ -439,6 +439,48 @@ MKW_MEMORY_FORCE_INLINE bool TryWriteGuestScalar(uint32_t address, T value) {
     return true;
 }
 
+// The common store: a page whose whole 1 MiB is plain writable RAM (no executable sub-pages, no
+// deferred reads), one table load. Everything else goes through WriteGuestScalarMiss.
+template <typename T>
+MKW_MEMORY_FORCE_INLINE bool TryWriteGuestScalarCoarse(uint32_t address, T value) {
+    const uint32_t page = address >> kPageShift;
+    const uintptr_t encodedBias = g_fullWritablePageBias[page];
+    if (encodedBias == 0) [[unlikely]]
+        return false;
+    if constexpr (sizeof(T) > 1) {
+        if (((address + static_cast<uint32_t>(sizeof(T) - 1u)) >> kPageShift) != page) [[unlikely]]
+            return false;
+    }
+    auto* ptr = reinterpret_cast<uint8_t*>((encodedBias - 1u) + address);
+    if constexpr (sizeof(T) == 1) {
+        *ptr = static_cast<uint8_t>(value);
+    } else {
+        const T swapped = MaybeByteSwap(value);
+        std::memcpy(ptr, &swapped, sizeof(T));
+    }
+    return true;
+}
+
+// The rest of TryWriteGuestScalar (sparse and small mappings) and then the slow path, kept out of
+// line so each store site in translated code stays a few instructions.
+template <typename T, void (*Slow)(uint32_t, T)>
+MKW_MEMORY_NO_INLINE inline void WriteGuestScalarMiss(uint32_t address, T value) {
+    if (!TryWriteGuestScalar(address, value))
+        Slow(address, value);
+}
+
+MKW_MEMORY_NO_INLINE inline void WriteFloat32Miss(uint32_t address, double value) {
+    if (!TryWriteGuestScalar(address, ConvertPpcDoubleToSingleBits(value)))
+        WriteFloat32Slow(address, value);
+}
+
+MKW_MEMORY_NO_INLINE inline void WriteFloat64Miss(uint32_t address, double value) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if (!TryWriteGuestScalar(address, bits))
+        WriteFloat64Slow(address, value);
+}
+
 template <typename T>
 inline bool WriteStackScalarFast(uint32_t address, T value) {
     uint8_t* ptr = nullptr;
@@ -748,39 +790,43 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat64(uint32_t address, double value)
 
 } // namespace MemoryInline
 
-#undef MKW_MEMORY_FORCE_INLINE
-#undef MKW_MEMORY_NO_INLINE
-#undef MKW_MEMORY_COLD
+#if defined(MKW_GUEST_FLAT_NO_FIXED_BASE)
+// No flat view: every translated load and store comes through Memory::Read*/Write*, so they must
+// inline into the translated code rather than cost a call (and the register spills around it).
+#define MKW_MEMORY_ENTRY MKW_MEMORY_FORCE_INLINE
+#else
+#define MKW_MEMORY_ENTRY inline
+#endif
 
-inline uint8_t Memory::Read8(uint32_t addr) {
+MKW_MEMORY_ENTRY uint8_t Memory::Read8(uint32_t addr) {
     uint8_t value = 0;
     if (!MemoryInline::TryReadGuestScalar(addr, value)) [[unlikely]]
         return MemoryInline::Read8Slow(addr);
     return value;
 }
 
-inline uint16_t Memory::Read16(uint32_t addr) {
+MKW_MEMORY_ENTRY uint16_t Memory::Read16(uint32_t addr) {
     uint16_t value = 0;
     if (!MemoryInline::TryReadGuestScalar(addr, value)) [[unlikely]]
         return MemoryInline::Read16Slow(addr);
     return value;
 }
 
-inline uint32_t Memory::Read32(uint32_t addr) {
+MKW_MEMORY_ENTRY uint32_t Memory::Read32(uint32_t addr) {
     uint32_t value = 0;
     if (!MemoryInline::TryReadGuestScalar(addr, value)) [[unlikely]]
         return MemoryInline::Read32Slow(addr);
     return value;
 }
 
-inline uint64_t Memory::Read64(uint32_t addr) {
+MKW_MEMORY_ENTRY uint64_t Memory::Read64(uint32_t addr) {
     uint64_t value = 0;
     if (!MemoryInline::TryReadGuestScalar(addr, value)) [[unlikely]]
         return MemoryInline::Read64Slow(addr);
     return value;
 }
 
-inline float Memory::ReadFloat32(uint32_t addr) {
+MKW_MEMORY_ENTRY float Memory::ReadFloat32(uint32_t addr) {
     uint32_t bits = 0;
     if (!MemoryInline::TryReadGuestScalar(addr, bits)) [[unlikely]]
         return MemoryInline::ReadFloat32Slow(addr);
@@ -789,7 +835,7 @@ inline float Memory::ReadFloat32(uint32_t addr) {
     return value;
 }
 
-inline double Memory::ReadFloat64(uint32_t addr) {
+MKW_MEMORY_ENTRY double Memory::ReadFloat64(uint32_t addr) {
     uint64_t bits = 0;
     if (!MemoryInline::TryReadGuestScalar(addr, bits)) [[unlikely]]
         return MemoryInline::ReadFloat64Slow(addr);
@@ -798,41 +844,46 @@ inline double Memory::ReadFloat64(uint32_t addr) {
     return value;
 }
 
-inline void Memory::Write8(uint32_t addr, uint8_t val) {
-    if (!MemoryInline::TryWriteGuestScalar(addr, val)) [[unlikely]]
-        MemoryInline::Write8Slow(addr, val);
+MKW_MEMORY_ENTRY void Memory::Write8(uint32_t addr, uint8_t val) {
+    if (!MemoryInline::TryWriteGuestScalarCoarse(addr, val)) [[unlikely]]
+        MemoryInline::WriteGuestScalarMiss<uint8_t, MemoryInline::Write8Slow>(addr, val);
 }
 
-inline void Memory::Write16(uint32_t addr, uint16_t val) {
-    if (!MemoryInline::TryWriteGuestScalar(addr, val)) [[unlikely]]
-        MemoryInline::Write16Slow(addr, val);
+MKW_MEMORY_ENTRY void Memory::Write16(uint32_t addr, uint16_t val) {
+    if (!MemoryInline::TryWriteGuestScalarCoarse(addr, val)) [[unlikely]]
+        MemoryInline::WriteGuestScalarMiss<uint16_t, MemoryInline::Write16Slow>(addr, val);
 }
 
-inline void Memory::Write32(uint32_t addr, uint32_t val) {
-    if (!MemoryInline::TryWriteGuestScalar(addr, val)) [[unlikely]]
-        MemoryInline::Write32Slow(addr, val);
+MKW_MEMORY_ENTRY void Memory::Write32(uint32_t addr, uint32_t val) {
+    if (!MemoryInline::TryWriteGuestScalarCoarse(addr, val)) [[unlikely]]
+        MemoryInline::WriteGuestScalarMiss<uint32_t, MemoryInline::Write32Slow>(addr, val);
 }
 
-inline void Memory::Write64(uint32_t addr, uint64_t val) {
-    if (!MemoryInline::TryWriteGuestScalar(addr, val)) [[unlikely]]
-        MemoryInline::Write64Slow(addr, val);
+MKW_MEMORY_ENTRY void Memory::Write64(uint32_t addr, uint64_t val) {
+    if (!MemoryInline::TryWriteGuestScalarCoarse(addr, val)) [[unlikely]]
+        MemoryInline::WriteGuestScalarMiss<uint64_t, MemoryInline::Write64Slow>(addr, val);
 }
 
-inline void Memory::WriteFloat32(uint32_t addr, double val) {
+MKW_MEMORY_ENTRY void Memory::WriteFloat32(uint32_t addr, double val) {
     {
         const uint32_t bits = MemoryInline::ConvertPpcDoubleToSingleBits(val);
-        if (MemoryInline::TryWriteGuestScalar(addr, bits))
+        if (MemoryInline::TryWriteGuestScalarCoarse(addr, bits)) [[likely]]
             return;
     }
-    [[unlikely]] MemoryInline::WriteFloat32Slow(addr, val);
+    [[unlikely]] MemoryInline::WriteFloat32Miss(addr, val);
 }
 
-inline void Memory::WriteFloat64(uint32_t addr, double val) {
+MKW_MEMORY_ENTRY void Memory::WriteFloat64(uint32_t addr, double val) {
     {
         uint64_t bits = 0;
         std::memcpy(&bits, &val, sizeof(bits));
-        if (MemoryInline::TryWriteGuestScalar(addr, bits))
+        if (MemoryInline::TryWriteGuestScalarCoarse(addr, bits)) [[likely]]
             return;
     }
-    [[unlikely]] MemoryInline::WriteFloat64Slow(addr, val);
+    [[unlikely]] MemoryInline::WriteFloat64Miss(addr, val);
 }
+
+#undef MKW_MEMORY_ENTRY
+#undef MKW_MEMORY_FORCE_INLINE
+#undef MKW_MEMORY_NO_INLINE
+#undef MKW_MEMORY_COLD
