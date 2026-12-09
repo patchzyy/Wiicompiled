@@ -206,6 +206,13 @@ void ReplayFifo(void* payload) {
 
 void WorkerMain() {
     detail::t_onWorker = true;
+#if MKW_EMULATED_TLS
+    // Registered while this thread runs, so its thread-local lookups skip the OS call.
+    MkwTls::RegisterCurrentThreadStack();
+    struct StackGuard {
+        ~StackGuard() { MkwTls::UnregisterCurrentThreadStack(); }
+    } stackGuard;
+#endif
     struct SignalExit {
         ~SignalExit() {
             std::lock_guard lock{g_tailMutex};

@@ -60,6 +60,15 @@ void** CurrentBlock() noexcept;
 // Hands out slot indices 1..kMaxSlots-1 (0 means "not assigned yet").
 uint32_t AllocateIndex() noexcept;
 
+// Lookups from code running on a registered stack find the block by stack pointer instead of
+// asking the OS (an import call per access). The stack is tied to the calling thread's block.
+// Only for stacks that are unregistered before their memory is freed: guest fibers, and the
+// thread that runs them, which lives until exit.
+void RegisterStack(uintptr_t low, uintptr_t high) noexcept;
+void UnregisterStack(uintptr_t low) noexcept;
+void RegisterCurrentThreadStack() noexcept;
+void UnregisterCurrentThreadStack() noexcept;
+
 template <typename Tag>
 inline uint32_t SlotIndex() noexcept {
     // Not a guarded static: the guard would cost an acquire on every access.

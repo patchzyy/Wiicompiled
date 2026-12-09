@@ -1369,6 +1369,13 @@ private:
 
     void MixWorkerMain() {
         t_onMixWorker = true;
+#if MKW_EMULATED_TLS
+        // Registered for as long as this thread runs, so its lookups skip the OS call.
+        MkwTls::RegisterCurrentThreadStack();
+        struct StackGuard {
+            ~StackGuard() { MkwTls::UnregisterCurrentThreadStack(); }
+        } stackGuard;
+#endif
         for (;;) {
             {
                 std::unique_lock<std::mutex> lock(m_mixMutex);

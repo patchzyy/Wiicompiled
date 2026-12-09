@@ -11,8 +11,9 @@ namespace RecompMod {
 // in the .cpp: every indirect dispatch scopes this, so an out-of-line ctor/dtor would cost two
 // un-inlinable calls plus a register spill each for three instructions of work.
 #if MKW_EMULATED_TLS
-MKW_TLS_GLOBAL(uint32_t, g_currentTranslatedExecutionAddress, 0)
-#define g_currentTranslatedExecutionAddress MKW_TLS_REF(g_currentTranslatedExecutionAddress)
+// Emulated TLS costs a lookup per access and this is written around every indirect dispatch.
+// Translated code runs on the one scheduler thread, so a plain global reports the same address.
+inline uint32_t g_currentTranslatedExecutionAddress = 0;
 #else
 inline thread_local uint32_t g_currentTranslatedExecutionAddress = 0;
 #endif

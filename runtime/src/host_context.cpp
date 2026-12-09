@@ -209,6 +209,10 @@ bool InitializeScheduler(Handle* scheduler)
     g_current = context;
     g_contexts.emplace(context->native, context);
     *scheduler = context;
+#if MKW_EMULATED_TLS
+    // The scheduler thread runs every fiber and lives until exit.
+    MkwTls::RegisterCurrentThreadStack();
+#endif
     return true;
 }
 
@@ -239,6 +243,12 @@ Handle Create(std::size_t stackSize, Entry entry, void* argument)
     }
 
     g_contexts.emplace(context->native, context);
+#if MKW_EMULATED_TLS
+    // libco's block: its state, the stack and alignment slack (ppc.c state_size, above_stack,
+    // stack_align). Fibers run on the thread that creates them.
+    const auto low = reinterpret_cast<uintptr_t>(context->native);
+    MkwTls::RegisterStack(low, low + stackSize + 1024u + 2048u + 256u);
+#endif
     return context;
 }
 
@@ -251,6 +261,9 @@ void Destroy(Handle context)
 
     g_contexts.erase(nativeContext->native);
     if (nativeContext->ownsNative) {
+#if MKW_EMULATED_TLS
+        MkwTls::UnregisterStack(reinterpret_cast<uintptr_t>(nativeContext->native));
+#endif
         co_delete(nativeContext->native);
     }
     delete nativeContext;
