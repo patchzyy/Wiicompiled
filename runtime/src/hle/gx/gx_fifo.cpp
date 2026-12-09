@@ -610,7 +610,7 @@ parseBufferedPackets:
             const uint32_t listSize = ReadBE32(data + 5);
             if (!consumeBytes(9, sink)) break;
             if (listAddr != 0 && listSize > 0) {
-                GX__CallDisplayList_80172f64(listAddr, listSize);
+                GxCallDisplayListFromFifo(listAddr, listSize);
             }
             continue;
         }
@@ -933,12 +933,16 @@ extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes) 
     if (data == nullptr || sizeBytes == 0) {
         return;
     }
+    // Beginning the frame comes first so the shadow sees the burst in the order the worker does.
+    const bool defer = GxWorker::ShouldDefer();
+    if (defer) {
+        EnsureAuroraFrameForFifo();
+    }
     // A recording display list stores the burst; anything else reaches the FIFO parser.
     if (GxVtxShadow::OnGameThread() && !IsDisplayListActive()) {
         GxVtxShadow::g_tracker.FifoBytes(data, sizeBytes);
     }
-    if (GxWorker::ShouldDefer()) {
-        EnsureAuroraFrameForFifo();
+    if (defer) {
         GxWorker::FifoBurst(data, sizeBytes);
         return;
     }

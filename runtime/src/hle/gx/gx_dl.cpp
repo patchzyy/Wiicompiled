@@ -1224,10 +1224,12 @@ extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t addr, uint32_t size) {
     GxGuestWrite::NotifyWrite(addr, size);
 }
 
-extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
+// trackShadow is false when the FIFO parser makes the call, since the shadow already tracked the
+// CALL_DL command in the FIFO bytes.
+static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow) {
     if (nbytes == 0 || listAddr == 0) return;
     const auto trackListCall = [&] {
-        if (GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
+        if (trackShadow && GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
             GxVtxShadow::g_tracker.CallGuestDisplayList(listAddr, nbytes);
         }
     };
@@ -1429,6 +1431,12 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
         InvalidateAppliedAuroraState();
     } catch (...) {}
 }
+
+extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
+    CallDisplayList(listAddr, nbytes, true);
+}
+
+void GxCallDisplayListFromFifo(uint32_t listAddr, uint32_t nbytes) { CallDisplayList(listAddr, nbytes, false); }
 
 PPC_NATIVE_OVERRIDE_VOID(80172F64, GX__CallDisplayList_80172f64, (uint32_t listAddr, uint32_t nbytes), (listAddr, nbytes));
 

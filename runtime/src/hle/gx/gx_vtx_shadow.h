@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -325,7 +326,12 @@ public:
         std::memcpy(entry.writeRegs, walk.writeRegs, sizeof(entry.writeRegs));
         std::memcpy(entry.writeValues, walk.writeValues, sizeof(entry.writeValues));
         if (m_entries.empty()) {
-            m_entries.resize(kSets * kWays);
+            // The memo is only a cache, so a failed allocation just skips the insert.
+            try {
+                m_entries.resize(kSets * kWays);
+            } catch (const std::bad_alloc&) {
+                return;
+            }
         }
         Entry* set = &m_entries[Set(addr, size) * kWays];
         uint32_t way = 0;
