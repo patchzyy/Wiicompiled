@@ -228,6 +228,33 @@ public sealed class CallSiteSpillElisionCodeGenTests
         Assert.Contains("r5 = ctx->gpr[5];", after, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void CallerOfAPatchedFunctionKeepsTheFullBoundary()
+    {
+        // The callee calls a patched function. Its contract only covers the base body of that
+        // function, while a mod may replace it with one reading r5, so r5 must reach CpuContext.
+        const uint patched = 0x80003000u;
+        var guestFunctions = new Dictionary<uint, IrFunction>
+        {
+            [Callee] = Function("unpatched_middle", Call("0x80003000"), new IrReturn(null)),
+            [patched] = Function("patched_leaf", new IrAssign("r3", IrValue.Imm(0)), new IrReturn(null))
+        };
+        var contracts = GuestAbiInterproceduralAnalyzer.Analyze(guestFunctions).Contracts;
+        var function = Function("calls_unpatched_middle",
+            Inc("r5"),
+            Call(),
+            new IrAssign("r5", IrValue.Imm(7)),
+            new IrReturn(null));
+
+        var body = Emit(
+            function,
+            contracts,
+            GuestAbiInterproceduralAnalyzer.WithTransitiveCallers(contracts, new HashSet<uint> { patched }));
+        var (before, _) = SplitAtCall(body);
+
+        Assert.Contains("ctx->gpr[5] = r5;", before, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("0x80003000")]
     [InlineData("mod_overridable_later")]

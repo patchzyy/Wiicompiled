@@ -178,6 +178,43 @@ public sealed class GqrInvariantTests
     }
 
     [Fact]
+    public void ResumableBodyChecksAWriteThatOnlyFlowProvesZero()
+    {
+        // li r3, 0 then mtspr GQR0, r3. A resume can enter at the mtspr with any r3.
+        var function = Function(
+            new IrAssign("r3", IrValue.Imm(0)),
+            new IrAssign("gqr0", IrValue.Register("r3")),
+            new IrReturn(null));
+
+        Assert.Same(function, GqrConstantPropagation.EnforceInvariants(function, Gqr0Zero));
+        var enforced = GqrConstantPropagation.EnforceInvariants(function, Gqr0Zero, invariantsOnly: true)
+            .Blocks[0].Instructions;
+        var check = Assert.IsType<IrCall>(enforced[1]);
+        Assert.Equal(GqrConstantPropagation.InvariantCheckTarget, check.Target);
+        Assert.Equal("r3", check.Arguments[2].RegisterName);
+        // An immediate operand proves itself on any entry.
+        var immediate = Function(new IrAssign("gqr0", IrValue.Imm(0)), new IrReturn(null));
+        Assert.Same(immediate, GqrConstantPropagation.EnforceInvariants(immediate, Gqr0Zero, invariantsOnly: true));
+    }
+
+    [Fact]
+    public void CodegenChecksGqr0WritesInABodyThatCanResumeThroughALinkRegisterDispatch()
+    {
+        var function = Function(
+            new IrAssign("lr", IrValue.Imm(0x80001010)),
+            new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()),
+            new IrAssign("r3", IrValue.Imm(0)),
+            new IrAssign("gqr0", IrValue.Register("r3")),
+            PsqLoad(0),
+            new IrReturn(null));
+
+        var resumable = Emit(function, lrContinuationCallTargets: new HashSet<uint> { 0x80002000u });
+
+        Assert.Contains("PPC_CheckGqrInvariant(", resumable, StringComparison.Ordinal);
+        Assert.Contains("PPC_PsqLKnownInline<0u, 0u, 0x00000000u>(ctx,", resumable, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void CodegenWithoutTheInvariantKeepsTheRuntimeGqrRead()
     {
         var code = Emit(Function(PsqLoad(0), new IrReturn(null)), withInvariant: false);
@@ -187,12 +224,16 @@ public sealed class GqrInvariantTests
         Assert.DoesNotContain("PPC_CheckGqrInvariant", code, StringComparison.Ordinal);
     }
 
-    private static string Emit(IrFunction function, bool withInvariant = true) =>
+    private static string Emit(
+        IrFunction function,
+        bool withInvariant = true,
+        IReadOnlySet<uint>? lrContinuationCallTargets = null) =>
         new CxxLinearCodeGenerator().Emit(
             0x80001000u,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
             new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            lrContinuationCallTargets: lrContinuationCallTargets,
             gqrInvariants: withInvariant ? Gqr0Zero : null);
 
     private static IrCall PsqLoad(int index) =>

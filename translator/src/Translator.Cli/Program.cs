@@ -1216,14 +1216,19 @@ int RunTranslateRecursive(string? firstCommandArgument)
             var residentPolicy = RequireProject().Translation;
             // A Kamek write into a translated function makes a mod overlay its runtime winner, with
             // effects this liveness pass never computed, so callers need the full residency fence.
+            // Every function that reaches one through direct calls has a contract built from the base
+            // body, so calls into those keep the fence too.
             // Only raw patch addresses are needed here since the base manifest doesn't exist yet.
-            var modOverridableCallTargets = BuildModOverridableCallTargets(
+            var modPatchedCallTargets = BuildModOverridableCallTargets(
                 modPatchedAddresses.Value, translatedFunctionEnds);
+            var modOverridableCallTargets = GuestAbiInterproceduralAnalyzer.WithTransitiveCallers(
+                guestAbiContracts, modPatchedCallTargets);
             if (modOverridableCallTargets.Count != 0)
             {
                 Console.WriteLine(
-                    $"[translator] Mod-overridable direct-call targets: {modOverridableCallTargets.Count:N0} " +
-                    "function(s) keep the full residency boundary.");
+                    $"[translator] Mod-overridable direct-call targets: {modPatchedCallTargets.Count:N0} " +
+                    $"patched function(s) and {modOverridableCallTargets.Count - modPatchedCallTargets.Count:N0} " +
+                    "caller(s) reaching them keep the full residency boundary.");
             }
             var directlyCalledGuestFunctions = localGuestAbiContracts.Values
                 .SelectMany(static contract => contract.DirectCallTargets)

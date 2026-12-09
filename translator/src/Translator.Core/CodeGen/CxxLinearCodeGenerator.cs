@@ -147,8 +147,9 @@ public sealed partial class CxxLinearCodeGenerator
         var isGuestCallFree = FunctionEligibleForLeafRegisterCache(func);
         var hasProvenKernelEntry = isGuestCallFree && gqrEntryConstants is { Count: > 0 };
         // Whole-program GQR invariants hold at every point, labels a resume can enter included,
-        // once each unproven write to them carries its runtime check.
-        func = GqrConstantPropagation.EnforceInvariants(func, gqrInvariants);
+        // once each unproven write to them carries its runtime check. A resumable body proves a
+        // write from its own operand only, since a resume can skip the constant load before it.
+        func = GqrConstantPropagation.EnforceInvariants(func, gqrInvariants, invariantsOnly: resumableBody);
         if (!resumableBody)
         {
             func = GqrConstantPropagation.Specialize(

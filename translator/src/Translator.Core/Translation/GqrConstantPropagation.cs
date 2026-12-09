@@ -120,12 +120,18 @@ public static class GqrConstantPropagation
     /// that the local analysis cannot prove stores the invariant value. The check aborts on any
     /// other value, so the register keeps its invariant value on every path that continues.
     /// </summary>
+    /// <param name="invariantsOnly">
+    /// Prove a write from its own operand and the invariants alone, ignoring every flow fact. For a
+    /// body that can be resumed at a label the CFG does not show, where an earlier constant load into
+    /// the source register may never have run.
+    /// </param>
     public static IrFunction EnforceInvariants(
         IrFunction function,
-        IReadOnlyDictionary<string, uint>? invariants)
+        IReadOnlyDictionary<string, uint>? invariants,
+        bool invariantsOnly = false)
     {
         if (invariants is not { Count: > 0 }) return function;
-        var unproven = FindInvariantWrites(function, invariants)
+        var unproven = FindInvariantWrites(function, invariants, invariantsOnly)
             .Where(site => site.Kind == GqrInvariantWriteKind.Unproven || site.Kind == GqrInvariantWriteKind.Violated)
             .Select(site => site.Instruction)
             .ToHashSet(ReferenceEqualityComparer.Instance);
@@ -165,14 +171,15 @@ public static class GqrConstantPropagation
 
     private static IEnumerable<(IrInstruction Instruction, GqrInvariantWriteKind Kind)> FindInvariantWrites(
         IrFunction function,
-        IReadOnlyDictionary<string, uint> invariants)
+        IReadOnlyDictionary<string, uint> invariants,
+        bool invariantsOnly = false)
     {
         // Callee effects do not matter: the invariant registers are re-established after every call.
-        var flow = Analyze(function, invariants: invariants);
+        var flow = invariantsOnly ? null : Analyze(function, invariants: invariants);
         var result = new List<(IrInstruction, GqrInvariantWriteKind)>();
         foreach (var block in function.Blocks)
         {
-            var state = new Dictionary<string, uint>(flow.In[block.Label], Comparer);
+            var state = new Dictionary<string, uint>(flow is null ? invariants : flow.In[block.Label], Comparer);
             foreach (var instruction in block.Instructions)
             {
                 if (instruction is IrAssign assign && GqrKey(assign.Destination) is { } key &&
@@ -185,7 +192,7 @@ public static class GqrConstantPropagation
                             : GqrInvariantWriteKind.Violated;
                     result.Add((instruction, kind));
                 }
-                Transfer(instruction, state, null, null, invariants);
+                if (flow is not null) Transfer(instruction, state, null, null, invariants);
             }
         }
         return result;

@@ -153,6 +153,41 @@ public static class GuestAbiInterproceduralAnalyzer
     }
 
     /// <summary>
+    /// The given targets plus every function that reaches one through direct calls. A contract
+    /// summarizes the base bodies of its callees, so once a mod may replace one of them, a call into
+    /// any function above it can't be narrowed to its contract either.
+    /// </summary>
+    public static IReadOnlySet<uint> WithTransitiveCallers(
+        IReadOnlyDictionary<uint, GuestAbiContract> contracts,
+        IReadOnlySet<uint> targets)
+    {
+        var result = new HashSet<uint>(targets);
+        if (result.Count == 0) return result;
+
+        var callers = new Dictionary<uint, List<uint>>();
+        foreach (var (address, contract) in contracts)
+        {
+            foreach (var target in contract.DirectCallTargets)
+            {
+                if (!callers.TryGetValue(target, out var list)) callers[target] = list = new List<uint>();
+                list.Add(address);
+            }
+        }
+
+        var pending = new Stack<uint>(result);
+        while (pending.Count != 0)
+        {
+            if (!callers.TryGetValue(pending.Pop(), out var list)) continue;
+            foreach (var caller in list)
+            {
+                if (result.Add(caller)) pending.Push(caller);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
     /// Ordinals of functions this one calls directly, from raw IR rather than
     /// <see cref="GuestAbiContract.DirectCallTargets"/>, which omits inline save/restore thunks
     /// that the analyzer still consults when they happen to have a contract.
