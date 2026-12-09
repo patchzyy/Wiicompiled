@@ -18,7 +18,6 @@ import os
 import socket
 import struct
 import sys
-import zlib
 
 SD_ROOT = "/fs/vol/external01"
 APP_DIR = "wiiu/apps/Wiicompiled"
@@ -88,29 +87,34 @@ def fetch_logs(host, out_dir):
 
 
 def launch(host, rpx):
-    """wiiload protocol 0.5: header, zlib data, then the NUL-separated arguments."""
+    """wiiload: an 8-byte header (version in bytes 4-5), the size, then the file.
+
+    Sent uncompressed: the Aroma plugin's compressed path writes the inflated file over its
+    own input. It detects the format (.rpx/.wuhb) from the data and sends nothing back."""
     with open(rpx, "rb") as f:
         data = f.read()
-    compressed = zlib.compress(data, 6)
-    args = os.path.basename(rpx).encode() + b"\0"
-    header = b"HAXX" + bytes([0, 5]) + struct.pack(">HII", len(args), len(compressed), len(data))
-    with socket.create_connection((host, WIILOAD_PORT), timeout=30) as sock:
+    header = b"HAXX" + bytes([0, 4, 0, 0]) + struct.pack(">I", len(data))
+    with socket.create_connection((host, WIILOAD_PORT), timeout=300) as sock:
         sock.sendall(header)
-        view = memoryview(compressed)
-        for offset in range(0, len(view), 128 * 1024):
-            sock.sendall(view[offset:offset + 128 * 1024])
-            print(f"\r  {min(offset + 128 * 1024, len(view)) * 100 // len(view):3d}%", end="", flush=True)
-        sock.sendall(args)
-    print(f"\nsent {rpx} ({len(compressed) // 1024} KiB compressed) to wiiload")
+        view = memoryview(data)
+        step = 1024 * 1024
+        for offset in range(0, len(view), step):
+            sock.sendall(view[offset:offset + step])
+            done = min(offset + step, len(view))
+            if done * 10 // len(view) != offset * 10 // len(view):
+                print(f"  {done * 100 // len(view)}%", flush=True)
+    print(f"sent {rpx} ({len(data) // 1024} KiB) to wiiload")
 
 
 def probe(host):
-    for port, what in ((21, "ftpiiu"), (WIILOAD_PORT, "wiiload")):
-        try:
-            socket.create_connection((host, port), timeout=3).close()
-            print(f"{what} (port {port}): open")
-        except OSError as error:
-            print(f"{what} (port {port}): {error}")
+    # Only FTP: the wiiload plugin serves one connection at a time without a timeout, so a
+    # bare connect to it (and close) leaves it waiting for a header that never comes, and
+    # the next launch hangs until the console restarts.
+    try:
+        socket.create_connection((host, 21), timeout=3).close()
+        print("ftpiiu (port 21): open")
+    except OSError as error:
+        print(f"ftpiiu (port 21): {error}")
 
 
 def main():
