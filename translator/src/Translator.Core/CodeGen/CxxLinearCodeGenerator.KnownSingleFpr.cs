@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using Translator.Core.Analysis;
 using Translator.Core.Analysis.Ssa;
 using Translator.Core.Ir;
@@ -19,14 +20,20 @@ public sealed partial class CxxLinearCodeGenerator
     /// function, so under FPSCR[NI] it is never a single subnormal (the rounding flushed it), and
     /// the host's NI mode (DAZ/FZ) cannot read it differently in float arithmetic than in double.
     /// An lfs result is only <see cref="Single"/>: it may be a subnormal that DAZ would zero.
+    /// <see cref="Shadowed"/> (a subset of <see cref="Single"/>): the FPR's float shadow local
+    /// (<see cref="FprShadowName"/>) was written with the value, as an lfs result and its
+    /// fmr/fneg/fabs copies do. A shadow is exactly the float the double widens from, or a NaN
+    /// for "unknown" (an lfs of a subnormal, infinity or NaN; see PpcWidenSingleBitsInline), so a
+    /// float op may read it where a subnormal operand would be wrong under DAZ.
     /// </summary>
-    internal readonly record struct KnownSingleFprs(uint Single, uint Rounded)
+    internal readonly record struct KnownSingleFprs(uint Single, uint Rounded, uint Shadowed = 0)
     {
         public static readonly KnownSingleFprs None = default;
 
-        public KnownSingleFprs Meet(KnownSingleFprs other) => new(Single & other.Single, Rounded & other.Rounded);
+        public KnownSingleFprs Meet(KnownSingleFprs other) =>
+            new(Single & other.Single, Rounded & other.Rounded, Shadowed & other.Shadowed);
 
-        public KnownSingleFprs Set(string? destination, bool single, bool rounded)
+        public KnownSingleFprs Set(string? destination, bool single, bool rounded, bool shadowed = false)
         {
             var bit = KnownSingleFprBit(destination);
             if (bit < 0)
@@ -37,16 +44,22 @@ public sealed partial class CxxLinearCodeGenerator
             var mask = 1u << bit;
             return new(
                 single ? Single | mask : Single & ~mask,
-                single && rounded ? Rounded | mask : Rounded & ~mask);
+                single && rounded ? Rounded | mask : Rounded & ~mask,
+                single && shadowed ? Shadowed | mask : Shadowed & ~mask);
         }
 
-        /// <summary>Copies <paramref name="source"/>'s facts to <paramref name="destination"/>.</summary>
+        /// <summary>
+        /// Copies <paramref name="source"/>'s facts to <paramref name="destination"/>. The emitter
+        /// copies the shadow along with them (<see cref="EmitFprShadowCopy"/>).
+        /// </summary>
         public KnownSingleFprs Copy(string? destination, IrValue source) =>
-            Set(destination, IsSet(Single, source), IsSet(Rounded, source));
+            Set(destination, IsSet(Single, source), IsSet(Rounded, source), IsSet(Shadowed, source));
 
         public bool IsSingle(IrValue value) => IsSet(Single, value);
 
         public bool IsRounded(IrValue value) => IsSet(Rounded, value);
+
+        public bool IsShadowed(IrValue value) => IsSet(Shadowed, value);
 
         private static bool IsSet(uint mask, IrValue value)
         {
@@ -166,7 +179,7 @@ public sealed partial class CxxLinearCodeGenerator
             !reachable[b] || b == entryIndex || predecessors[b].Count == 0;
 
         // Optimistic start for the greatest fixpoint, so a loop can keep a fact the body preserves.
-        var all = new KnownSingleFprs(uint.MaxValue, uint.MaxValue);
+        var all = new KnownSingleFprs(uint.MaxValue, uint.MaxValue, uint.MaxValue);
         var inFacts = new KnownSingleFprs[blockCount];
         var outFacts = new KnownSingleFprs[blockCount];
         for (var i = 0; i < blockCount; i++)
@@ -228,14 +241,15 @@ public sealed partial class CxxLinearCodeGenerator
                     "fneg" or "fabs" => facts.Copy(bin.Destination, bin.Left),
                     _ => facts.Set(bin.Destination, single: false, rounded: false)
                 };
+            // Every float32 load into an FPR writes the FPR's shadow (see FprShadowArgument).
             case IrLoad load:
-                return facts.Set(load.Destination, load.SizeBytes == 4, rounded: false);
+                return facts.Set(load.Destination, load.SizeBytes == 4, rounded: false, shadowed: true);
             case IrResolvedLoad load:
-                return facts.Set(load.Destination, load.SizeBytes == 4, rounded: false);
+                return facts.Set(load.Destination, load.SizeBytes == 4, rounded: false, shadowed: true);
             case IrResolvedLoadPair pair:
                 return facts
-                    .Set(pair.FirstDestination, pair.ElementSizeBytes == 4, rounded: false)
-                    .Set(pair.SecondDestination, pair.ElementSizeBytes == 4, rounded: false);
+                    .Set(pair.FirstDestination, pair.ElementSizeBytes == 4, rounded: false, shadowed: true)
+                    .Set(pair.SecondDestination, pair.ElementSizeBytes == 4, rounded: false, shadowed: true);
             case IrCall call:
                 {
                     if (IsGuestCallTarget(call.Target) || FpscrWriterTargets.Contains(call.Target))
@@ -255,7 +269,8 @@ public sealed partial class CxxLinearCodeGenerator
                             return KnownSingleFprs.None;
                         }
 
-                        facts = new(facts.Single & ~effect.FprWriteMask, facts.Rounded & ~effect.FprWriteMask);
+                        facts = new(facts.Single & ~effect.FprWriteMask, facts.Rounded & ~effect.FprWriteMask,
+                            facts.Shadowed & ~effect.FprWriteMask);
                     }
 
                     if (string.IsNullOrWhiteSpace(call.Destination))
@@ -300,6 +315,201 @@ public sealed partial class CxxLinearCodeGenerator
                 return facts;
         }
     }
+
+    /// <summary>
+    /// The FPRs whose float shadows the body being emitted declares and writes
+    /// (<see cref="CollectFprShadowMask"/>). Set per body together with the facts; zero for a body
+    /// without facts, which never reads a shadow.
+    /// </summary>
+    [ThreadStatic]
+    private static uint _fprShadowMask;
+
+    /// <summary>The float shadow local of FPR <paramref name="fpr"/>.</summary>
+    internal static string FprShadowName(int fpr) => $"fpr_shadow_{fpr}";
+
+    /// <summary>
+    /// The FPRs a body keeps float shadows for: those a shadow is written for (float32 load and
+    /// fmr/fneg/fabs destinations, the only instructions that write one) and that can be read as
+    /// one (an operand of a float-evaluated single op or the source of a float32 store, or the
+    /// source of a copy into such an FPR). A Shadowed fact is only used for an FPR in this mask.
+    /// </summary>
+    internal static uint CollectFprShadowMask(IrFunction func)
+    {
+        var written = 0u;
+        var read = 0u;
+        var copies = new List<(int Destination, int Source)>();
+        static uint BitOf(string? name)
+        {
+            var bit = KnownSingleFprBit(name);
+            return bit >= 0 ? 1u << bit : 0u;
+        }
+
+        static uint BitOfValue(IrValue value) =>
+            value is { Kind: "register", RegisterName: { } name } ? BitOf(name) : 0u;
+
+        void AddCopy(string destination, IrValue source)
+        {
+            written |= BitOf(destination);
+            var destinationBit = KnownSingleFprBit(destination);
+            var sourceBit = source is { Kind: "register", RegisterName: { } name } ? KnownSingleFprBit(name) : -1;
+            if (destinationBit >= 0 && sourceBit >= 0)
+            {
+                copies.Add((destinationBit, sourceBit));
+            }
+        }
+
+        foreach (var block in func.Blocks)
+        {
+            foreach (var ins in block.Instructions)
+            {
+                switch (ins)
+                {
+                    case IrLoad { SizeBytes: 4 } load:
+                        written |= BitOf(load.Destination);
+                        break;
+                    case IrResolvedLoad { SizeBytes: 4 } load:
+                        written |= BitOf(load.Destination);
+                        break;
+                    case IrResolvedLoadPair { ElementSizeBytes: 4 } pair:
+                        written |= BitOf(pair.FirstDestination) | BitOf(pair.SecondDestination);
+                        break;
+                    case IrAssign assign:
+                        AddCopy(assign.Destination, assign.Value);
+                        break;
+                    case IrBinary { Op: "fneg" or "fabs" } bin:
+                        AddCopy(bin.Destination, bin.Left);
+                        break;
+                    case IrStore { SizeBytes: 4 } store:
+                        read |= BitOfValue(store.Source);
+                        break;
+                    case IrResolvedStore { SizeBytes: 4 } store:
+                        read |= BitOfValue(store.Source);
+                        break;
+                    case IrCall call when InlineScalarCallSpecs.TryGetValue(call.Target, out var spec) &&
+                                          spec.KnownSingleHelper is not null:
+                        foreach (var argument in call.Arguments)
+                        {
+                            read |= BitOfValue(argument);
+                        }
+
+                        break;
+                }
+            }
+        }
+
+        // A copy into a read FPR reads its source's shadow.
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var (destination, source) in copies)
+            {
+                if ((read & (1u << destination)) != 0 && (read & (1u << source)) == 0)
+                {
+                    read |= 1u << source;
+                    changed = true;
+                }
+            }
+        }
+
+        return written & read;
+    }
+
+    /// <summary>Whether <paramref name="value"/>'s shadow holds its float here.</summary>
+    private static bool HasFprShadow(IrValue value) =>
+        value is { Kind: "register", RegisterName: { } name } &&
+        KnownSingleFprBit(name) is var bit and >= 0 &&
+        (_fprShadowMask & (1u << bit)) != 0 &&
+        _knownSingleFprsBefore.IsShadowed(value);
+
+    /// <summary>
+    /// The trailing shadow argument of a float32 load helper writing <paramref name="destination"/>
+    /// (", fpr_shadow_N"), or empty when the destination is no FPR or the body writes no shadows.
+    /// Matches the Shadowed fact every such load sets in <see cref="TransferKnownSingleFprs"/>.
+    /// </summary>
+    private static string FprShadowArgument(string destination)
+    {
+        var bit = KnownSingleFprBit(destination);
+        return bit >= 0 && (_fprShadowMask & (1u << bit)) != 0 ? $", {FprShadowName(bit)}" : string.Empty;
+    }
+
+    /// <summary>
+    /// After fmr/fneg/fabs of a shadowed FPR, writes the destination's shadow, keeping it in step
+    /// with the Shadowed fact <see cref="KnownSingleFprs.Copy"/> gives the destination. A
+    /// negated or absolute shadow is still exact (the double op only changes the sign bit too),
+    /// and an unknown (NaN) shadow stays NaN.
+    /// </summary>
+    private static void EmitFprShadowCopy(StringBuilder sb, string pad, string destination, IrValue source, string op)
+    {
+        var destinationBit = KnownSingleFprBit(destination);
+        if (destinationBit < 0 || (_fprShadowMask & (1u << destinationBit)) == 0 ||
+            !_knownSingleFprsBefore.IsShadowed(source) || source.RegisterName is null)
+        {
+            return;
+        }
+
+        // The mask's copy closure puts a shadowed source of a kept destination in the mask too;
+        // otherwise the destination's Shadowed fact would claim a shadow nobody wrote.
+        if (!HasFprShadow(source))
+        {
+            throw new InvalidOperationException(
+                $"FPR shadow copy {destination} <- {source.RegisterName} has no source shadow.");
+        }
+
+        var sourceShadow = FprShadowName(KnownSingleFprBit(source.RegisterName));
+        var value = op switch
+        {
+            "fneg" => $"-{sourceShadow}",
+            "fabs" => $"std::fabs({sourceShadow})",
+            _ => sourceShadow
+        };
+        sb.AppendLine($"{pad}{FprShadowName(destinationBit)} = {value};");
+    }
+
+    /// <summary>
+    /// The float an operand of a float-evaluated single op is passed as: static_cast of a value
+    /// rounded in this function (exact, and folded into its producer), else its shadow. Null when
+    /// it is neither, so the generic forms apply.
+    /// </summary>
+    private static string? SingleOperandFloatExpression(IrValue value, string expression, IReadOnlyDictionary<string, bool> localPaired)
+    {
+        if (IsRoundedSingleOperand(value, localPaired))
+        {
+            return $"static_cast<float>({expression})";
+        }
+
+        if (HasFprShadow(value) && IsScalarOperand(value, localPaired))
+        {
+            return FprShadowName(KnownSingleFprBit(value.RegisterName!));
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Helper name suffix and trailing argument of an stfs of <paramref name="source"/>: the
+    /// known-single narrowing for a rounded single, the shadow store for an lfs value (its shadow
+    /// passed last), else the generic store.
+    /// </summary>
+    private static (string Suffix, string Argument) Float32StoreForm(IrValue source, IReadOnlyDictionary<string, bool> localPaired)
+    {
+        if (IsRoundedSingleOperand(source, localPaired))
+        {
+            return (KnownSingleFloat32StoreSuffix, string.Empty);
+        }
+
+        if (HasFprShadow(source) && IsScalarOperand(source, localPaired))
+        {
+            return (ShadowFloat32StoreSuffix, $", {FprShadowName(KnownSingleFprBit(source.RegisterName!))}");
+        }
+
+        return (string.Empty, string.Empty);
+    }
+
+    /// <summary>
+    /// Appended to a float32 store helper name to select its shadow form, which takes the source
+    /// FPR's shadow as an extra last argument.
+    /// </summary>
+    private const string ShadowFloat32StoreSuffix = "Shadow";
 
     private static int KnownSingleFprBit(string? name) =>
         name is not null && ClassifyRegister(name, out var index) == GuestRegisterClass.Fpr ? index : -1;

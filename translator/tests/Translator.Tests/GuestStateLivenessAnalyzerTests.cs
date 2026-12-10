@@ -299,6 +299,18 @@ public sealed class GuestStateLivenessAnalyzerTests
     }
 
     [Fact]
+    public void JumpTableWithAGuessedBoundNeedsTheCompleteContextFromItsCallers()
+    {
+        // The default dispatch of a table whose bound may stop short can reach any case past it.
+        var cases = new[] { new IrJumpTableCase(0x80001000u, "entry") };
+        var listed = Function(new IrJumpTable("r3", cases));
+        var guessed = Function(new IrJumpTable("r3", cases, BoundIsGuessed: true));
+
+        Assert.False(GuestAbiContractAnalyzer.Analyze(listed).HasFullSynchronizationFence);
+        Assert.True(GuestAbiContractAnalyzer.Analyze(guessed).HasFullSynchronizationFence);
+    }
+
+    [Fact]
     public void ConservativeModeKeepsExitsThatHandTheContextToUnknownCodeLive()
     {
         const uint target = 0x80002000u;

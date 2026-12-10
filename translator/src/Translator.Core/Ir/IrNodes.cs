@@ -92,7 +92,10 @@ public sealed record IrIndirectJump(IrValue Target) : IrInstruction("indirect_ju
 /// holding the computed target address, and each case maps a literal address to a
 /// basic block label within the same function.
 /// </summary>
-public sealed record IrJumpTable(string Selector, IReadOnlyList<IrJumpTableCase> Cases) : IrInstruction("jump_table");
+// BoundIsGuessed: the table's bound may stop short of its real end, so the default dispatch can reach
+// guest code outside the listed cases.
+public sealed record IrJumpTable(string Selector, IReadOnlyList<IrJumpTableCase> Cases, bool BoundIsGuessed = false)
+    : IrInstruction("jump_table");
 
 public sealed record IrJumpTableCase(uint TargetAddress, string TargetLabel);
 

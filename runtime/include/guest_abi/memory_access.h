@@ -167,6 +167,19 @@ MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcKnownSingleToSingleBits(double value)
     return bits;
 }
 
+// stfs of an lfs value through its float shadow (PpcWidenSingleBitsInline): a non-NaN shadow is a
+// normal or zero single whose widening is the FPR's double, and ConvertPpcDoubleToSingleBits gives
+// back exactly the loaded bits for every widened single, so the shadow's bits are the stored word.
+// An unknown (NaN) shadow takes the general conversion of the double. The NaN test is an integer
+// compare on the bits (sign shifted out), so no host FP flag can fold it away.
+MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcShadowedSingleToSingleBits(double value, float shadow) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &shadow, sizeof(bits));
+    if ((bits << 1) > (0x7F800000u << 1)) [[unlikely]]
+        return ConvertPpcDoubleToSingleBits(value);
+    return bits;
+}
+
 MKW_MEMORY_FORCE_INLINE float PpcSingleBitsToFloat(uint32_t bits) {
     float value = 0.0f;
     std::memcpy(&value, &bits, sizeof(value));
@@ -622,7 +635,16 @@ MKW_MEMORY_FORCE_INLINE uint64_t ReadResolved64(uint8_t* r, uint32_t o, uint32_t
 MKW_MEMORY_FORCE_INLINE double ReadResolvedFloat32(uint8_t* r, uint32_t o, uint32_t a) {
     uint32_t bits = 0;
     if (!ReadResolvedScalar(r, o, bits)) [[unlikely]] return ReadResolvedFallbackFloat32(a);
-    return PpcBitCastToDoubleInline(PpcConvertToDoubleBitsInline(bits));
+    return PpcWidenSingleBitsInline(bits);
+}
+// The same load that also writes the FPR's float shadow; the out-of-line fallback leaves it unknown.
+MKW_MEMORY_FORCE_INLINE double ReadResolvedFloat32(uint8_t* r, uint32_t o, uint32_t a, float& shadow) {
+    uint32_t bits = 0;
+    if (!ReadResolvedScalar(r, o, bits)) [[unlikely]] {
+        shadow = kPpcUnknownSingleShadow;
+        return ReadResolvedFallbackFloat32(a);
+    }
+    return PpcWidenSingleBitsInline(bits, shadow);
 }
 MKW_MEMORY_FORCE_INLINE double ReadResolvedFloat64(uint8_t* r, uint32_t o, uint32_t a) {
     uint64_t bits = 0;
@@ -653,6 +675,12 @@ MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat32(uint8_t* r, uint32_t o, uint32
 // from the generic store, so every slow path still receives the double value.
 MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat32KnownSingle(uint8_t* r, uint32_t o, uint32_t a, double v) {
     const uint32_t bits = ConvertPpcKnownSingleToSingleBits(v);
+    if (WriteResolvedScalar(r, o, bits)) return;
+    [[unlikely]] WriteResolvedFallbackFloat32(a, v);
+}
+// stfs of a value with a float shadow; see ConvertPpcShadowedSingleToSingleBits.
+MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat32Shadow(uint8_t* r, uint32_t o, uint32_t a, double v, float s) {
+    const uint32_t bits = ConvertPpcShadowedSingleToSingleBits(v, s);
     if (WriteResolvedScalar(r, o, bits)) return;
     [[unlikely]] WriteResolvedFallbackFloat32(a, v);
 }
@@ -701,7 +729,11 @@ MKW_MEMORY_FORCE_INLINE uint32_t FlatRead32(uint32_t address) {
 }
 
 MKW_MEMORY_FORCE_INLINE double FlatReadFloat32(uint32_t address) {
-    return PpcBitCastToDoubleInline(PpcConvertToDoubleBitsInline(FlatRead32(address)));
+    return PpcWidenSingleBitsInline(FlatRead32(address));
+}
+
+MKW_MEMORY_FORCE_INLINE double FlatReadFloat32(uint32_t address, float& shadow) {
+    return PpcWidenSingleBitsInline(FlatRead32(address), shadow);
 }
 
 MKW_MEMORY_FORCE_INLINE double FlatReadFloat64(uint32_t address) {
@@ -741,6 +773,13 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32(uint32_t address, double value) {
 MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32KnownSingle(uint32_t address, double value) {
     if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, value); return; }
     const uint32_t bits = ConvertPpcKnownSingleToSingleBits(value);
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat32Slow(address, value); return; }
+    FlatStore<uint32_t>(address, bits);
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32Shadow(uint32_t address, double value, float shadow) {
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, value); return; }
+    const uint32_t bits = ConvertPpcShadowedSingleToSingleBits(value, shadow);
     if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat32Slow(address, value); return; }
     FlatStore<uint32_t>(address, bits);
 }
@@ -807,6 +846,10 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32KnownSingle(uint32_t address, do
     FlatStore<uint32_t>(address, ConvertPpcKnownSingleToSingleBits(value));
 }
 
+MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32Shadow(uint32_t address, double value, float shadow) {
+    FlatStore<uint32_t>(address, ConvertPpcShadowedSingleToSingleBits(value, shadow));
+}
+
 MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat64(uint32_t address, double value) {
     uint64_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
@@ -861,6 +904,14 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32KnownSingle(uint32_t addre
         return;
     }
     FlatStore<uint32_t>(address, ConvertPpcKnownSingleToSingleBits(value));
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32Shadow(uint32_t address, double value, float shadow) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) {
+        FlatWriteFloat32Shadow(address, value, shadow);
+        return;
+    }
+    FlatStore<uint32_t>(address, ConvertPpcShadowedSingleToSingleBits(value, shadow));
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat64(uint32_t address, double value) {
@@ -923,6 +974,9 @@ template <int32_t D> MKW_MEMORY_FORCE_INLINE uint32_t FlatRead32D(uint32_t base)
 template <int32_t D> MKW_MEMORY_FORCE_INLINE double FlatReadFloat32D(uint32_t base) {
     return PpcBitCastToDoubleInline(PpcConvertToDoubleBitsInline(FlatRead32D<D>(base)));
 }
+template <int32_t D> MKW_MEMORY_FORCE_INLINE double FlatReadFloat32D(uint32_t base, float& shadow) {
+    return PpcWidenSingleBitsInline(FlatRead32D<D>(base), shadow);
+}
 template <int32_t D> MKW_MEMORY_FORCE_INLINE double FlatReadFloat64D(uint32_t base) {
     const uint64_t bits = GuestFlat::RequiresCheckedAccess()
         ? Memory::Read64(FlatDispAddress<D>(base)) : FlatLoadD<uint64_t, D>(base);
@@ -963,6 +1017,13 @@ template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32KnownSingleD(u
     if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat32Slow(address, value); return; }
     FlatStoreD<uint32_t, D>(base, bits);
 }
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32ShadowD(uint32_t base, double value, float shadow) {
+    const uint32_t address = FlatDispAddress<D>(base);
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, value); return; }
+    const uint32_t bits = ConvertPpcShadowedSingleToSingleBits(value, shadow);
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat32Slow(address, value); return; }
+    FlatStoreD<uint32_t, D>(base, bits);
+}
 template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteFloat64D(uint32_t base, double value) {
     const uint32_t address = FlatDispAddress<D>(base);
     if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat64(address, value); return; }
@@ -987,6 +1048,9 @@ template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32D(uint32_t 
 }
 template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32KnownSingleD(uint32_t base, double value) {
     FlatStoreD<uint32_t, D>(base, ConvertPpcKnownSingleToSingleBits(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32ShadowD(uint32_t base, double value, float shadow) {
+    FlatStoreD<uint32_t, D>(base, ConvertPpcShadowedSingleToSingleBits(value, shadow));
 }
 template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat64D(uint32_t base, double value) {
     uint64_t bits = 0;
@@ -1018,6 +1082,13 @@ template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32Known
         return;
     }
     FlatStoreD<uint32_t, D>(base, ConvertPpcKnownSingleToSingleBits(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32ShadowD(uint32_t base, double value, float shadow) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) {
+        FlatWriteFloat32ShadowD<D>(base, value, shadow);
+        return;
+    }
+    FlatStoreD<uint32_t, D>(base, ConvertPpcShadowedSingleToSingleBits(value, shadow));
 }
 template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat64D(uint32_t base, double value) {
     if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWriteFloat64D<D>(base, value); return; }
