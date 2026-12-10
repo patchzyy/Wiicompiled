@@ -128,6 +128,7 @@ bool g_showFps = RuntimeConfigFile::ShowFps(true);
 const bool g_debugOptions = RuntimeConfigFile::DebugOptions(false);
 bool g_debugOverlay = g_debugOptions && RuntimeConfigFile::DebugOverlay(false);
 bool g_lateTickStart = RuntimeConfigFile::LateTickStart(false);
+bool g_vblankPacedPresents = RuntimeConfigFile::VblankPacedPresents(false);
 bool g_forceAspect = RuntimeConfigFile::ForceAspectEnabled();
 bool g_widescreen = RuntimeConfigFile::WidescreenEnabled(true);
 #if defined(__APPLE__)
@@ -1332,6 +1333,14 @@ void DrawGraphicsSettings() {
             "Frame time graphs for game frames and for every presented frame (interpolated included), "
             "interpolation health and renderer stats. Forces Show FPS on.");
         ImGui::PopTextWrapPos();
+        if (ImGui::Checkbox("Pace presents on display vblanks", &g_vblankPacedPresents)) {
+            aurora_set_vblank_paced_presents(g_vblankPacedPresents);
+            RuntimeConfigFile::SetVblankPacedPresents(g_vblankPacedPresents);
+        }
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 380.0f);
+        ImGui::TextDisabled("With VSync and frame interpolation on Windows, times each present against the display's "
+                            "refresh instead of the game's frame grid: short system stalls drop fewer frames.");
+        ImGui::PopTextWrapPos();
     }
     ImGui::Separator();
     ImGui::Text("Graphics API: %s", GraphicsApiDisplayName());
@@ -2050,6 +2059,7 @@ void InitializeRuntimeSettings() noexcept {
     aurora_set_disable_copy_filter(g_disableCopyFilter);
     aurora_set_skip_unready_pipelines(g_skipUnreadyPipelines);
     VI_HLE_SetLateTickStart(g_lateTickStart);
+    aurora_set_vblank_paced_presents(g_vblankPacedPresents);
     g_strapInputAccepted.store(false, std::memory_order_relaxed);
     g_startupDismissFrame.store(UINT64_MAX, std::memory_order_relaxed);
     g_bootShadersReady.store(false, std::memory_order_relaxed);
