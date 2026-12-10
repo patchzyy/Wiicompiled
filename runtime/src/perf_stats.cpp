@@ -89,8 +89,7 @@ struct FrameTrace {
     uint64_t lateSealDrops = 0;
     uint64_t lowMatch = 0;
     uint64_t replayUnsafe = 0;
-    // Rows are formatted on the game thread and written by a writer thread: a file write can block
-    // for 100+ ms (disk or scanner stalls), which showed up in the trace as a game-thread hitch.
+    // Rows are formatted here and written by a writer thread: file writes can block for 100+ ms.
     std::string framesBuf;
     std::string presentsBuf;
     std::mutex queueMutex;
@@ -111,7 +110,6 @@ void Appendf(std::string& out, const char* format, ...) noexcept {
     }
 }
 
-// Moves the formatted rows to the writer.
 void HandOff(FrameTrace& trace) noexcept {
     {
         std::lock_guard lock(trace.queueMutex);
@@ -123,7 +121,6 @@ void HandOff(FrameTrace& trace) noexcept {
     trace.queueReady.notify_one();
 }
 
-// Writes whatever is queued. Called by the writer thread, and by FlushTrace before exit.
 void WritePending(FrameTrace& trace) noexcept {
     std::lock_guard fileLock(trace.fileMutex);
     std::string frames;
@@ -156,7 +153,7 @@ FrameTrace* Trace() noexcept {
         if (prefix == nullptr || *prefix == '\0') {
             return nullptr;
         }
-        // Never destroyed: the writer thread runs until the process exits.
+        // Leaked: the writer thread outlives static destruction.
         static FrameTrace& state = *new FrameTrace;
         const std::string base(prefix);
         state.frames = std::fopen((base + ".frames.csv").c_str(), "w");
@@ -209,8 +206,7 @@ void WriteTrace(Clock::time_point now, double intervalMs, double busyMs, const F
     }
     AuroraFrameInterpolationDiagnostics diag{};
     aurora_get_frame_interpolation_diagnostics(&diag);
-    // The interpolation diagnostics restart from zero when the target FPS changes; a counter below its
-    // last value has restarted, so everything it holds is new.
+    // Counters restart from zero when the interpolation FPS changes.
     const auto delta = [](uint64_t now, uint64_t& last) {
         const uint64_t d = now >= last ? now - last : now;
         last = now;
