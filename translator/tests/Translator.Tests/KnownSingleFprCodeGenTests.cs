@@ -241,12 +241,15 @@ public sealed class KnownSingleFprCodeGenTests
             Single("PPC_Fmuls", "f4", "f1", "f2"),
             Single("PPC_Fmuls", "f5", "f3", "f2"),
             Stfs("f1"),
+            Stfs("f2", 8),
             new IrReturn(null))));
 
         Assert.Contains("float fpr_shadow_1 = kPpcUnknownSingleShadow;", code, StringComparison.Ordinal);
         Assert.Contains("float fpr_shadow_2 = kPpcUnknownSingleShadow;", code, StringComparison.Ordinal);
         Assert.Contains("f1.d = MemoryInline::FlatReadFloat32(r3, fpr_shadow_1);", code, StringComparison.Ordinal);
-        Assert.Contains("f2.d = MemoryInline::FlatReadFloat32((r3 + 4), fpr_shadow_2);", code, StringComparison.Ordinal);
+        // A displaced lfs/stfs takes the flat displacement form and still threads the shadow.
+        Assert.Contains("f2.d = MemoryInline::FlatReadFloat32D<4>(r3, fpr_shadow_2);", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteFloat32ShadowD<8>(r4, f2.d, fpr_shadow_2);", code, StringComparison.Ordinal);
         Assert.Contains("f3.d = PpcFaddsSingleInline(f1.d, f2.d, fpr_shadow_1, fpr_shadow_2);", code, StringComparison.Ordinal);
         Assert.Contains("f4.d = PpcFmulsSingleInline(f1.d, f2.d, fpr_shadow_1, fpr_shadow_2);", code, StringComparison.Ordinal);
         Assert.Contains("f5.d = PpcFmulsSingleInline(f3.d, f2.d, static_cast<float>(f3.d), fpr_shadow_2);", code, StringComparison.Ordinal);

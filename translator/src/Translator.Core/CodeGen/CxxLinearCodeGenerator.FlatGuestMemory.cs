@@ -141,6 +141,53 @@ public sealed partial class CxxLinearCodeGenerator
     private static string FlatWriteAfterReadHelper(int bits, bool isFloat) =>
         FlatHelper(FlatMemoryHelperFamily.WriteAfterRead, bits, isFloat);
 
+    /// <summary>
+    /// The displacement range of the runtime's <c>MemoryInline::Flat*D</c> helpers
+    /// (<c>GuestFlat::kFlatMinDisplacement</c>/<c>kFlatMaxDisplacement</c>): a signed 16-bit
+    /// D-form displacement, which the wrap aliases on each side of the flat reservation cover.
+    /// </summary>
+    internal const int FlatMinDisplacement = -32768;
+    internal const int FlatMaxDisplacement = 32767;
+
+    /// <summary>
+    /// Formats a call to a flat access helper. A D-form address (a guest register plus a nonzero
+    /// signed 16-bit displacement) is emitted as <c>HelperD&lt;d&gt;(base, ...)</c>, which lets the
+    /// host compiler fold the displacement into the addressing mode instead of adding it in 32 bits
+    /// first; the runtime keeps the access exact when base + d wraps (see
+    /// <c>MemoryInline::FlatDispHost</c>). Any other address, including one a linked-address remap
+    /// rewrote, keeps the plain <c>Helper(address, ...)</c> form.
+    /// </summary>
+    private static string FlatAccessCall(
+        string helper,
+        IrAddress address,
+        string formattedAddress,
+        RepresentationEnvironment types,
+        string? trailingArguments = null)
+    {
+        var trailing = trailingArguments is null ? string.Empty : $", {trailingArguments}";
+        if (IsFlatDisplacementCandidate(helper, address) &&
+            string.Equals(formattedAddress, Address(address, types), StringComparison.Ordinal))
+        {
+            return $"{helper}D<{address.Offset}>({RegisterToReadExpression(address.Base, types)}{trailing})";
+        }
+
+        return $"{helper}({formattedAddress}{trailing})";
+    }
+
+    /// <summary>
+    /// Turns a <see cref="FprShadowArgument"/> suffix (", fpr_shadow_N" or empty) into the
+    /// trailing-arguments form <see cref="FlatAccessCall"/> takes (null when empty).
+    /// </summary>
+    private static string? ShadowTrailing(string shadowArgument) =>
+        shadowArgument.Length == 0 ? null : shadowArgument[2..];
+
+    private static bool IsFlatDisplacementCandidate(string helper, IrAddress address) =>
+        address.Offset != 0 &&
+        address.Offset >= FlatMinDisplacement &&
+        address.Offset <= FlatMaxDisplacement &&
+        helper.StartsWith("MemoryInline::Flat", StringComparison.Ordinal) &&
+        IsCpuRegister(address.Base);
+
     // Set per emitted block. Thread-static because translation runs Parallel.For over functions.
     [ThreadStatic]
     private static FlatReadStoreProofs? _flatReadStoreProofs;

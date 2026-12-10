@@ -46,9 +46,9 @@ public class FlatReadStoreProofCodeGenTests
             new IrReturn(null));
 
         Assert.Contains(
-            "r5 = MemoryInline::FlatRead32((r4 + 8));\r\n    MemoryInline::FlatReadWitness(r5);".Replace("\r\n", Environment.NewLine),
+            "r5 = MemoryInline::FlatRead32D<8>(r4);\r\n    MemoryInline::FlatReadWitness(r5);".Replace("\r\n", Environment.NewLine),
             code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWriteAfterRead32((r4 + 8), r5);", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteAfterRead32D<8>(r4, r5);", code, StringComparison.Ordinal);
         Assert.DoesNotContain("MemoryInline::FlatWrite32(", code, StringComparison.Ordinal);
     }
 
@@ -81,7 +81,7 @@ public class FlatReadStoreProofCodeGenTests
             new IrStore(new IrAddress("r4", 12), IrValue.Register("r5"), 4),
             new IrReturn(null));
 
-        Assert.Contains("MemoryInline::FlatWrite32((r4 + 12), r5);", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWrite32D<12>(r4, r5);", code, StringComparison.Ordinal);
         Assert.DoesNotContain("FlatReadWitness", code, StringComparison.Ordinal);
     }
 

@@ -188,12 +188,12 @@ public class ResumableBodyCodeGenTests
 
         if (!resumable)
         {
-            Assert.Equal(2, CountOccurrences(code, "MemoryInline::FlatWriteRam32("));
+            Assert.Equal(2, CountOccurrences(code, "MemoryInline::FlatWriteRam32"));
             return;
         }
 
         // r1 itself is still the stack pointer after a resume.
-        Assert.Equal(1, CountOccurrences(code, "MemoryInline::FlatWriteRam32("));
+        Assert.Equal(1, CountOccurrences(code, "MemoryInline::FlatWriteRam32"));
         Assert.Contains("MemoryInline::FlatWrite32(r4,", code, StringComparison.Ordinal);
     }
 
