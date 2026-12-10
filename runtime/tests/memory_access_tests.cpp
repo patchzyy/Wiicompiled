@@ -750,6 +750,15 @@ void TestDisplacementForms() {
         Require(!GuestFlat::HandleAccessViolation(MKW_FLAT_GUEST_BASE - GuestFlat::kFlatWrapGuardSize - 1u, false),
                 "a fault below the lower wrap alias was claimed as guest memory");
         Memory::ClearDeferredReads();
+
+        // A deferred range the guest mapping cannot protect (it runs into an uncommitted
+        // placeholder) must not leave the alias trapping: the wrapping read just reads.
+        const unsigned before = calls;
+        (void)Memory::RegisterDeferredRead(0x100u, 0x220000u, CountRead, &calls);
+        sink = MemoryInline::FlatRead32D<0x200>(0xFFFFFF00u);
+        (void)sink;
+        Require(calls == before, "an unprotectable deferred range trapped through the wrap alias");
+        Memory::ClearDeferredReads();
     }
 }
 

@@ -410,7 +410,11 @@ std::vector<Section>& WrapSections() {
 // ProtectRange for a guest address range, applied to the wrap aliases of any block it covers, so an
 // alias always faults exactly where its guest block does. Caller holds StateMutex().
 bool ProtectGuestRange(uint64_t guestFirst, uint64_t size, ProtectionFlags protection) {
-    const bool ok = ProtectRange(g_base + guestFirst, size, protection);
+    // A failed guest change leaves the aliases alone, or an alias could trap a range the
+    // caller never records and nothing would ever lift that trap.
+    if (!ProtectRange(g_base + guestFirst, size, protection)) {
+        return false;
+    }
     if constexpr (kWrapGuard != 0) {
         for (const uint64_t blockBase : {uint64_t{0}, kGuestSpaceSize - kWrapGuard}) {
             if (!WrapAliasMapped(blockBase)) continue;
@@ -420,7 +424,7 @@ bool ProtectGuestRange(uint64_t guestFirst, uint64_t size, ProtectionFlags prote
             ProtectRange(WrapAliasFor(blockBase) + (first - blockBase), last - first, protection);
         }
     }
-    return ok;
+    return true;
 }
 
 // Maps the alias of each wrap block a region already covers onto that region's storage.
