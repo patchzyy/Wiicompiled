@@ -64,6 +64,8 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ("mkw-pgo-" + [Guid]::NewGuid().ToS
 New-Item -ItemType Directory -Force $work | Out-Null
 $exeName = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'WiiCompiled.exe' } else { 'WiiCompiled' }
 $trainExe = Join-Path $run ('WiiCompiled-pgo-train' + [IO.Path]::GetExtension($exeName))
+# Start-Process rejects -WindowStyle outside Windows.
+$hidden = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { @{ WindowStyle = 'Hidden' } } else { @{} }
 try {
     Write-Host '[1/4] Building the instrumented WiiCompiled'
     Invoke-Native $cmake @('-S', $source, '-B', $build, '-DMKW_TRANSLATED_PGO=GENERATE') 'Configuring the instrumented build'
@@ -78,7 +80,7 @@ try {
         $env:MKW_PGO_DUMP_MS = '5000'
         try {
             $process = Start-Process -FilePath $trainExe -ArgumentList "--race=$course", '--race-cpu', '--headless' `
-                -WorkingDirectory $run -PassThru -WindowStyle Hidden
+                -WorkingDirectory $run -PassThru @hidden
             if ($process.WaitForExit($Seconds * 1000)) {
                 throw "The instrumented game exited early on course $course (exit code $($process.ExitCode)); see the log under $run\UserData\Logs."
             }
@@ -110,5 +112,7 @@ try {
     if (-not $KeepGenerateBuild) {
         Write-Host '[4/4] Switching the build back to MKW_TRANSLATED_PGO=AUTO'
         & $cmake -S $source -B $build -DMKW_TRANSLATED_PGO=AUTO | Out-Null
+        # A warning, so a training error being thrown is not replaced.
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Switching $build back to AUTO failed with exit code $LASTEXITCODE." }
     }
 }

@@ -115,6 +115,8 @@ internal static class ToolkitFingerprint
         {
             if (rest.StartsWith("runtime/assets/", StringComparison.OrdinalIgnoreCase)) return false;
             if (HasSourceExtension(rest)) return true;
+            // The translated-code PGO profile steers how the shards compile.
+            if (rest.StartsWith("runtime/pgo/", StringComparison.Ordinal)) return true;
             const string thirdParty = "runtime/third_party/";
             return rest.StartsWith(thirdParty, StringComparison.Ordinal) &&
                    !HasDotSegment(rest[thirdParty.Length..]);
