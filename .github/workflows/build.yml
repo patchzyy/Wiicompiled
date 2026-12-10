@@ -135,7 +135,10 @@ jobs:
             mkw_macos_guest_flat_memory_tests \
             mkw_macos_external_audio_tests \
             mkw_ax_mix_kernels_tests \
-            mkw_ppc_known_single_tests
+            mkw_ppc_known_single_tests \
+            mkw_direct_indirect_dispatch_tests \
+            mkw_indirect_dispatch_registry_tests \
+            mkw_indirect_dispatch_registry_crosscheck_tests
 
       - name: Test execution substrate
         shell: bash
