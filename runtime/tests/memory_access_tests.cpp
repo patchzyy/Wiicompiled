@@ -702,25 +702,38 @@ void TestDisplacementForms() {
     CheckDisplacementRoundTrip<-32768>(0x00000000u, 0x76543210u);
     CheckDisplacementRoundTrip<-12>(0x00000004u, 0x89ABCDEFu);
 
-    // A protection change on a wrap block applies to its alias too: a deferred read in guest page
-    // 0 materializes when a wrapping access reaches it, exactly as a direct access would.
-    unsigned calls = 0;
-    Require(Memory::RegisterDeferredRead(0x100u, 4, CountRead, &calls) != 0,
-            "deferred registration in the low wrap block failed");
-    volatile uint32_t sink = MemoryInline::FlatRead32D<0x200>(0xFFFFFF00u);
-    Require(calls == 1, "a wrapping read did not materialize the deferred read of its guest page");
-    sink = MemoryInline::FlatRead32D<0x200>(0xFFFFFF00u);
-    (void)sink;
-    Require(calls == 1, "a materialized deferred read fired again through the wrap alias");
-    Require(Memory::RegisterDeferredRead(0xFFFFFFF0u, 4, CountRead, &calls) != 0,
-            "deferred registration in the high wrap block failed");
-    MemoryInline::FlatWriteRam32D<-0x20>(0x10u, 0x600DF00Du);
-    Require(calls == 2, "a wrapping store did not materialize the deferred read of its guest page");
-    Require(Memory::Read32(0xFFFFFFF0u) == 0x600DF00Du, "the wrapping store was lost to materialization");
-    Memory::ClearDeferredReads();
-
-#if !defined(__APPLE__)
+    // Where accesses fold their displacement a wrapping access lands in a wrap alias 4 GiB away;
+    // everywhere else it addresses the 32-bit-wrapped guest address like the plain helpers.
     if constexpr (GuestFlat::kFlatFoldsDisplacement) {
+        Require(MemoryInline::FlatDispHost<0x20>(0xFFFFFFF0u) == MKW_FLAT_GUEST_BASE + GuestFlat::kGuestSpaceSize + 0x10u &&
+                    MemoryInline::FlatDispHost<-16>(0x8u) == MKW_FLAT_GUEST_BASE - 0x8,
+                "a folded wrapping access did not address its wrap alias");
+    } else {
+        Require(MemoryInline::FlatDispHost<0x20>(0xFFFFFFF0u) == MKW_FLAT_GUEST_BASE + 0x10u &&
+                    MemoryInline::FlatDispHost<-16>(0x8u) == MKW_FLAT_GUEST_BASE + 0xFFFFFFF8u,
+                "an unfolded wrapping access did not wrap its guest address in 32 bits");
+    }
+
+    if constexpr (GuestFlat::kFlatFoldsDisplacement) {
+        // A protection change on a wrap block applies to its alias too: a deferred read in guest page
+        // 0 materializes when a wrapping access reaches it, exactly as a direct access would. These
+        // raw accesses fault for real, so they also rely on the in-process handler the folding
+        // (Windows) mapping installs; without aliases a D-form access is the plain one.
+        unsigned calls = 0;
+        Require(Memory::RegisterDeferredRead(0x100u, 4, CountRead, &calls) != 0,
+                "deferred registration in the low wrap block failed");
+        volatile uint32_t sink = MemoryInline::FlatRead32D<0x200>(0xFFFFFF00u);
+        Require(calls == 1, "a wrapping read did not materialize the deferred read of its guest page");
+        sink = MemoryInline::FlatRead32D<0x200>(0xFFFFFF00u);
+        (void)sink;
+        Require(calls == 1, "a materialized deferred read fired again through the wrap alias");
+        Require(Memory::RegisterDeferredRead(0xFFFFFFF0u, 4, CountRead, &calls) != 0,
+                "deferred registration in the high wrap block failed");
+        MemoryInline::FlatWriteRam32D<-0x20>(0x10u, 0x600DF00Du);
+        Require(calls == 2, "a wrapping store did not materialize the deferred read of its guest page");
+        Require(Memory::Read32(0xFFFFFFF0u) == 0x600DF00Du, "the wrapping store was lost to materialization");
+        Memory::ClearDeferredReads();
+
         // The handler maps an alias fault onto the guest address it stands for.
         Require(Memory::RegisterDeferredRead(0x40u, 4, CountRead, &calls) != 0,
                 "deferred registration for the alias handler check failed");
@@ -734,7 +747,6 @@ void TestDisplacementForms() {
                 "a fault below the lower wrap alias was claimed as guest memory");
         Memory::ClearDeferredReads();
     }
-#endif
 }
 
 // Runs in its own process with neither wrap block mapped: a first touch through either the alias
