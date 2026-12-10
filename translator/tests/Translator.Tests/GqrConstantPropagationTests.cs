@@ -254,6 +254,32 @@ public sealed class GqrConstantPropagationTests
                            call.Arguments[2].Constant == 6);
     }
 
+    [Fact]
+    public void HelperWrittenSourceRegisterIsNotAKnownGqrValue()
+    {
+        // PPC_Lswi loads r20 through CpuContext without an IR destination; the GQR5 write after it
+        // must not take the constant r20 held before.
+        IrInstruction[] Body(params IrInstruction[] tail) => new IrInstruction[]
+        {
+            new IrAssign("r20", IrValue.Imm(0x00070007)),
+            new IrCall(string.Empty, "PPC_Lswi", new[] { IrValue.Imm(20), IrValue.Register("r4"), IrValue.Imm(4) }),
+            new IrAssign("gqr5", IrValue.Register("r20"))
+        }.Concat(tail).Append(new IrReturn(null)).ToArray();
+
+        var local = GqrConstantPropagation.Specialize(Function(Body(PsqLoad(5))));
+        Assert.Contains(local.Blocks[0].Instructions, instruction => instruction is IrCall { Target: "PPC_PsqL" });
+
+        var functions = new Dictionary<uint, IrFunction>
+        {
+            [0x80001000] = Function(Body(new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()))),
+            [0x80002000] = Function(new IrInstruction[] { PsqLoad(5), new IrReturn(null) })
+        };
+        var result = GqrInterproceduralAnalysis.Analyze(
+            functions.ToDictionary(pair => pair.Key, pair => GqrFunctionSummary.Create(pair.Value)),
+            new[] { 0x80001000u });
+        Assert.False(result.EntryConstants[0x80002000].ContainsKey("gqr5"));
+    }
+
     private static IrCall PsqLoad(int index) => new("f1", "PPC_PsqL", new[] { IrValue.Register("r4"), IrValue.Imm(0), IrValue.Imm(index) });
     private static IrFunction Function(IReadOnlyList<IrInstruction> instructions) =>
         new("gqr_test", "entry", new[] { new IrBasicBlock("entry", instructions) });

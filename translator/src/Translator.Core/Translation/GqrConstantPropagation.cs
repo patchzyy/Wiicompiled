@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Translator.Core.Analysis;
 using Translator.Core.Analysis.Ssa;
 using Translator.Core.Ir;
 
@@ -281,13 +282,33 @@ public static class GqrConstantPropagation
             case IrCall call when IsGuestCall(call.Target):
                 PreserveUnmodifiedGqrsAcrossCall(call.Target, state, calleeWriteMasks);
                 break;
-            case IrCall call when !string.IsNullOrWhiteSpace(call.Destination):
-                state.Remove(call.Destination);
+            case IrCall call:
+                if (!string.IsNullOrWhiteSpace(call.Destination)) state.Remove(call.Destination);
+                // A helper such as PPC_Lswi writes GPRs through CpuContext without an IR destination,
+                // so the SSA name read afterwards is the one that held the old constant.
+                var helperWrites = HelperGprWriteMask(call);
+                if (helperWrites != 0)
+                {
+                    foreach (var name in state.Keys.Where(name => WritesGpr(helperWrites, name)).ToArray())
+                        state.Remove(name);
+                }
                 break;
             case IrIndirectCall:
                 state.Clear();
                 break;
         }
+    }
+
+    /// <summary>GPRs a non-guest helper call writes through CpuContext beyond its IR destination.</summary>
+    internal static uint HelperGprWriteMask(IrCall call) =>
+        IsGuestCall(call.Target) ? 0u : GuestHelperEffectCatalog.Analyze(call).GprWriteMask;
+
+    /// <summary>True when <paramref name="name"/> is a version of a GPR in <paramref name="gprMask"/>.</summary>
+    internal static bool WritesGpr(uint gprMask, string name)
+    {
+        var baseName = RegisterNameUtils.HardwareBase(name.AsSpan());
+        return baseName.Length >= 2 && baseName[0] == 'r' && int.TryParse(baseName[1..], out var gpr) &&
+               gpr is >= 0 and < 32 && (gprMask & (1u << gpr)) != 0;
     }
 
     private static void SetOrKill(string destination, IrValue value, Dictionary<string, uint> state,

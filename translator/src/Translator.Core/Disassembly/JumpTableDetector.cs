@@ -18,9 +18,11 @@ internal static class JumpTableDetector
         uint functionStart,
         uint functionEnd,
         ProgramImage image,
-        out IReadOnlyList<uint> targets)
+        out IReadOnlyList<uint> targets,
+        out bool boundIsGuessed)
     {
         targets = Array.Empty<uint>();
+        boundIsGuessed = false;
         if (!indexByAddress.TryGetValue(bctrAddress, out var bctrIndex))
         {
             return false;
@@ -70,7 +72,8 @@ internal static class JumpTableDetector
         }
         entriesAreRelative = HasRelativeEntryAdd(ordered, loadIndex, mtctrIndex, targetRegister, baseReg.Name);
 
-        if (!TryFindUpperBound(ordered, loadIndex, indexReg, out var upperBound) || upperBound < 0 || upperBound >= MaxEntryCount)
+        if (!TryFindUpperBound(ordered, loadIndex, bctrIndex, indexReg, out var upperBound, out var guessed) || upperBound < 0 ||
+            upperBound >= MaxEntryCount)
         {
             return false;
         }
@@ -109,6 +112,7 @@ internal static class JumpTableDetector
         }
 
         targets = dedupList;
+        boundIsGuessed = guessed;
         return true;
     }
 
@@ -381,12 +385,15 @@ internal static class JumpTableDetector
         return false;
     }
 
-    private static bool TryFindUpperBound(IReadOnlyList<PpcInstruction> ordered, int startIndex, PpcRegisterOperand register, out int upperBound)
+    private static bool TryFindUpperBound(IReadOnlyList<PpcInstruction> ordered, int startIndex, int bctrIndex, PpcRegisterOperand register,
+                                          out int upperBound, out bool guessed)
     {
+        guessed = false;
         // Preferred: the compare on the lwzx index, followed back through the copies and
         // shifts that derived it. A compare older than the value's definition bounds
         // something else.
         var tracked = register.Number;
+        var derivations = new List<PpcInstruction>();
         for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
         {
             var ins = ordered[i];
@@ -394,7 +401,12 @@ internal static class JumpTableDetector
             {
                 if (compared == tracked)
                 {
+                    // The compare alone does not limit the index. Only a guard branch that
+                    // leaves on greater than proves the compared value is 0..bound, and only
+                    // a derivation that maps that value to entry 0..bound keeps the bound.
                     upperBound = bound;
+                    guessed = !IsGuardedByBranch(ordered, i, startIndex, bctrIndex) ||
+                              !DerivationKeepsEntryBound(derivations, bound);
                     return true;
                 }
                 continue;
@@ -414,6 +426,7 @@ internal static class JumpTableDetector
                 ins.Operands[0] is PpcRegisterOperand dest && dest.Number == tracked &&
                 ins.Operands[1] is PpcRegisterOperand source)
             {
+                derivations.Add(ins);
                 tracked = source.Number;
                 continue;
             }
@@ -435,11 +448,138 @@ internal static class JumpTableDetector
             }
 
             upperBound = bound;
+            guessed = true;
             return true;
         }
 
         upperBound = 0;
         return false;
+    }
+
+    // The compared value v is 0..bound. The lwzx offset must be exactly one shift left by 2
+    // of it (entry = v), with only copies, masks that cannot grow it, and sign extensions
+    // of a value small enough that they cannot change it. Anything else maps v to some
+    // other entry range. The list runs load to compare, so walk it backwards.
+    private static bool DerivationKeepsEntryBound(List<PpcInstruction> derivations, int bound)
+    {
+        var scaled = 0;
+        long max = bound;
+        for (var i = derivations.Count - 1; i >= 0; i--)
+        {
+            var ins = derivations[i];
+            switch (ins.Mnemonic)
+            {
+                case "mr":
+                    break;
+                case "extsb" when max <= sbyte.MaxValue:
+                case "extsh" when max <= short.MaxValue:
+                    break;
+                case "rlwinm" when ins.Operands[2] is PpcImmediateOperand { Value: 2 }:
+                    scaled++;
+                    max *= 4;
+                    break;
+                case "rlwinm" when ins.Operands[2] is PpcImmediateOperand { Value: 0 }:
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        return scaled == 1;
+    }
+
+    // An unsigned compare followed by "bgt" on the same CR field, with nothing in between
+    // that could rewrite that field. Signed compares let negative indexes through. From the
+    // compare to the bctr the code must be straight-line apart from that bgt, the bgt must
+    // leave that range, and nothing else may branch into it, so every path to the dispatch
+    // passed the guard and every derivation of the index. The disassembler repeats this
+    // check once the whole function is decoded, since later cases can add incoming edges.
+    private static bool IsGuardedByBranch(IReadOnlyList<PpcInstruction> ordered, int compareIndex, int loadIndex, int bctrIndex)
+    {
+        var compare = ordered[compareIndex];
+        if (compare.Mnemonic != "cmplwi")
+        {
+            return false;
+        }
+
+        var rangeStart = compare.EndAddress;
+        var rangeEnd = ordered[bctrIndex].Address;
+        bool InsideRange(uint target) => target >= rangeStart && target <= rangeEnd;
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            if (i > compareIndex && i < bctrIndex)
+            {
+                continue;
+            }
+
+            foreach (var target in ordered[i].BranchTargets)
+            {
+                if (InsideRange(target))
+                {
+                    return false;
+                }
+            }
+        }
+
+        var field = CrFieldOf(compare);
+        var guarded = false;
+        for (var i = compareIndex + 1; i < bctrIndex; i++)
+        {
+            var ins = ordered[i];
+            if (ins.Address != ordered[i - 1].EndAddress ||
+                ins.IsCall || ins.IsReturn || ins.IsUnconditionalBranch)
+            {
+                return false;
+            }
+
+            // The decoder flags compares as conditional too, so look at CR writers first.
+            if (MayWriteCr(ins))
+            {
+                if (i < loadIndex && ins.Mnemonic.StartsWith("cmp", StringComparison.Ordinal) && CrFieldOf(ins) != field)
+                {
+                    continue;
+                }
+
+                return false;
+            }
+
+            if (!ins.IsConditionalBranch && ins.BranchTargets.Count == 0)
+            {
+                continue;
+            }
+
+            if (guarded || i >= loadIndex || ins.Mnemonic != "bgt" || CrFieldOf(ins) != field ||
+                ins.BranchTargets.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (var target in ins.BranchTargets)
+            {
+                if (InsideRange(target))
+                {
+                    return false;
+                }
+            }
+
+            guarded = true;
+        }
+
+        return guarded;
+    }
+
+    private static int CrFieldOf(PpcInstruction ins) =>
+        ins.Operands.Count > 0 && ins.Operands[0] is PpcConditionRegisterOperand cr ? cr.BitIndex / 4 : 0;
+
+    private static bool MayWriteCr(PpcInstruction ins)
+    {
+        var mnemonic = ins.Mnemonic;
+        return mnemonic.EndsWith('.') ||
+               mnemonic.StartsWith("cmp", StringComparison.Ordinal) ||
+               mnemonic.StartsWith("fcmp", StringComparison.Ordinal) ||
+               mnemonic.StartsWith("mtcr", StringComparison.Ordinal) ||
+               mnemonic.StartsWith("mcr", StringComparison.Ordinal) ||
+               mnemonic.StartsWith("cr", StringComparison.Ordinal);
     }
 
     // Copies, sign extensions and left shifts (slwi, clrlwi, clrlslwi) keep a bound on

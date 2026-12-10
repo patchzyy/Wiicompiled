@@ -95,6 +95,7 @@ public sealed class GqrFunctionSummary
             return GqrSummaryValue.Unknown;
         }
 
+        string[]? registerNames = null;
         var blocks = new GqrSummaryBlock[function.Blocks.Count];
         for (var blockIndex = 0; blockIndex < function.Blocks.Count; blockIndex++)
         {
@@ -139,9 +140,29 @@ public sealed class GqrFunctionSummary
                         instructions.Add(GqrSummaryInstruction.GuestCall(target, targetKnown));
                         break;
                     }
-                    case IrCall call when !string.IsNullOrWhiteSpace(call.Destination):
-                        instructions.Add(GqrSummaryInstruction.Kill(ExactVariable(call.Destination)));
+                    case IrCall call:
+                    {
+                        if (!string.IsNullOrWhiteSpace(call.Destination))
+                            instructions.Add(GqrSummaryInstruction.Kill(ExactVariable(call.Destination)));
+                        // Hidden helper GPR writes keep the SSA name, so every version of the register dies.
+                        var helperWrites = GqrConstantPropagation.HelperGprWriteMask(call);
+                        if (helperWrites != 0)
+                        {
+                            registerNames ??= function.Blocks
+                                .SelectMany(static candidate => candidate.Instructions)
+                                .SelectMany(static candidate =>
+                                    IrRegisterDataFlow.Uses(candidate).Concat(IrRegisterDataFlow.Definitions(candidate)))
+                                .Distinct(StringComparer.OrdinalIgnoreCase)
+                                .Order(StringComparer.OrdinalIgnoreCase)
+                                .ToArray();
+                            foreach (var name in registerNames)
+                            {
+                                if (GqrConstantPropagation.WritesGpr(helperWrites, name))
+                                    instructions.Add(GqrSummaryInstruction.Kill(ExactVariable(name)));
+                            }
+                        }
                         break;
+                    }
                     case IrIndirectCall:
                         hasUnknownGuestOrIndirectCall = true;
                         instructions.Add(GqrSummaryInstruction.IndirectCall());

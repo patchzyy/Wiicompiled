@@ -49,7 +49,8 @@ void* GuestToHostPtr(uint32_t address, size_t length) {
     return Memory::Contains(address, length) ? &g_guestBytes.at(address - kGuestBase) : nullptr;
 }
 void EnsureAuroraFrameActive() {}
-void EnsureAuroraFrameForFifo() {}
+int g_frameBeginAttempts = 0;
+void EnsureAuroraFrameForFifoSlow() { ++g_frameBeginAttempts; }
 void WriteDisplayListData(uint32_t value, uint32_t size) {
     size = size == 0 ? 4 : size;
     for (uint32_t i = 0; i < size; ++i) {
@@ -137,6 +138,24 @@ TEST_F(RuntimeFifoInvalidationTest, DeferredBurstOwnsBytesUntilWorkerReplay) {
     GxWorkerReplayFifoBurst(copy.data(), copy.size());
     EXPECT_EQ(capture_fifo(), (std::vector<uint8_t>{0x48}));
     EXPECT_EQ(g_deferredBursts.size(), 1u);
+}
+
+TEST_F(RuntimeFifoInvalidationTest, DeferredWritesTryToBeginTheFrameOnlyWhileItIsInactive) {
+    GxWorker::detail::g_active = true;
+    g_frameBeginAttempts = 0;
+    g_auroraFrameActive = true;
+    const std::array<uint8_t, 1> first{0x48};
+    GX_HLE_FIFO_WriteBurst(first.data(), first.size());
+    EXPECT_EQ(g_frameBeginAttempts, 0);
+
+    g_auroraFrameActive = false;
+    const std::array<uint8_t, 1> second{0x00};
+    GX_HLE_FIFO_WriteBurst(second.data(), second.size());
+    EXPECT_EQ(g_frameBeginAttempts, 1);
+    // Either way the bytes are recorded once each, in call order.
+    ASSERT_EQ(g_deferredBursts.size(), 2u);
+    EXPECT_EQ(g_deferredBursts[0], (std::vector<uint8_t>{0x48}));
+    EXPECT_EQ(g_deferredBursts[1], (std::vector<uint8_t>{0x00}));
 }
 
 TEST_F(RuntimeFifoInvalidationTest, RecordingDefersInvalidationUntilPlayback) {

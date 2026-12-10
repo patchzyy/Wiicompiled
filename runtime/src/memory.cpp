@@ -154,6 +154,12 @@ uint64_t Memory::RegisterDeferredRead(uint32_t addr, size_t length,
         length > GuestFlat::kGuestSpaceSize - addr) {
         return 0;
     }
+    // The MMIO window has no backing store. Opening it for a deferred read would let a load
+    // there complete, and FlatWriteAfterRead* takes a completed load as proof that the
+    // address is not MMIO, so the paired store would skip GX HLE and land in memory.
+    if (addr < 0xCE000000u && static_cast<uint64_t>(addr) + length > 0xCC000000u) {
+        return 0;
+    }
 
     std::lock_guard lock{DeferredReadMutex()};
     uint64_t token = NextDeferredReadToken()++;

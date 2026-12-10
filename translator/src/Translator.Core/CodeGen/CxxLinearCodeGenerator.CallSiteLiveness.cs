@@ -79,9 +79,11 @@ public sealed partial class CxxLinearCodeGenerator
             switch (instruction)
             {
                 case IrCall call when GuestTargetParser.TryParseAddress(call.Target, out var target):
-                    // Inline save and restore thunks touch memory through r11, never r1; every other
-                    // direct call flushes r1 at its boundary.
-                    if (!GuestAbiContractAnalyzer.TryGetInlineThunk(target, out _, out _))
+                    // Inline save and restore thunks touch memory through r11; every other direct call
+                    // flushes r1 at its boundary. A restore whose range starts at or below r1 loads r1
+                    // itself, which the IR call does not show as a definition.
+                    if (!GuestAbiContractAnalyzer.TryGetInlineThunk(target, out var thunk, out var start) ||
+                        (thunk == GuestAbiContractAnalyzer.InlineThunkKind.RestGpr && start <= 1))
                         return 0;
                     break;
                 case IrCall helper:
@@ -126,8 +128,13 @@ public sealed partial class CxxLinearCodeGenerator
 
         foreach (var (label, start) in entryState)
         {
-            StackPointerOffsetAfter(cfg.Blocks[label], start, out var unrestoredReturn);
+            var block = cfg.Blocks[label];
+            var end = StackPointerOffsetAfter(block, start, out var unrestoredReturn);
             if (unrestoredReturn)
+                return 0;
+            // A block with no successor that does not end in a return still leaves the frame: the
+            // emitter flushes and returns there.
+            if (cfg.Successors(label).Count == 0 && block.Instructions.LastOrDefault() is not IrReturn && end != 0)
                 return 0;
         }
 

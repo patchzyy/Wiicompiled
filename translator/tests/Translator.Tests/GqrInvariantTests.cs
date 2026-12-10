@@ -125,6 +125,23 @@ public sealed class GqrInvariantTests
     }
 
     [Fact]
+    public void HelperWriteToTheSourceRegisterLeavesTheWriteUnproven()
+    {
+        // li r20,0; lswi r20,r4,4; mtspr GQR0,r20 in SSA form. PPC_Lswi writes r20 through
+        // CpuContext and has no IR destination, so the GQR0 write reads the name that held 0.
+        var function = new SsaTransformer().Convert(Function(
+            new IrAssign("r20", IrValue.Imm(0)),
+            new IrCall(string.Empty, "PPC_Lswi", new[] { IrValue.Imm(20), IrValue.Register("r4"), IrValue.Imm(4) }),
+            new IrAssign("gqr0", IrValue.Register("r20")),
+            new IrReturn(null))).Function;
+
+        Assert.Equal(GqrInvariantWriteKind.Unproven, GqrConstantPropagation.ClassifyInvariantWrites(function, "gqr0", 0));
+        Assert.Equal(GqrInvariantWriteKind.Unproven, GqrFunctionSummary.Create(function).Gqr0Writes);
+        Assert.Contains(GqrConstantPropagation.EnforceInvariants(function, Gqr0Zero).Blocks[0].Instructions,
+            i => i is IrCall { Target: GqrConstantPropagation.InvariantCheckTarget });
+    }
+
+    [Fact]
     public void NonZeroConstantWriteViolatesTheInvariant()
     {
         var function = Function(

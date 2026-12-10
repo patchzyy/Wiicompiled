@@ -185,7 +185,9 @@ public static class GuestStateLivenessAnalyzer
     {
         var blockList = function.Blocks;
         var blockCount = blockList.Count;
-        var blocks = blockList.ToDictionary(block => block.Label, StringComparer.Ordinal);
+        // Branch targets resolve to block labels ignoring case, as IrCfg.Build and the emitter do.
+        var labels = new Dictionary<string, string>(blockCount, StringComparer.OrdinalIgnoreCase);
+        foreach (var block in blockList) labels.TryAdd(block.Label, block.Label);
         // Successor labels are resolved once into per-block arrays; the fixpoint
         // below re-reads them on every round and cannot afford the projection.
         var successors = new string[blockCount][];
@@ -196,12 +198,14 @@ public static class GuestStateLivenessAnalyzer
                 index + 1 < blockCount ? blockList[index + 1].Label : null,
                 out var first,
                 out var second);
-            var keepFirst = successorCount >= 1 && blocks.ContainsKey(first);
-            var keepSecond = successorCount == 2 && blocks.ContainsKey(second);
+            string? firstLabel = null;
+            string? secondLabel = null;
+            var keepFirst = successorCount >= 1 && labels.TryGetValue(first, out firstLabel);
+            var keepSecond = successorCount == 2 && labels.TryGetValue(second, out secondLabel);
             successors[index] =
-                keepFirst && keepSecond ? new[] { first, second }
-                : keepFirst ? new[] { first }
-                : keepSecond ? new[] { second }
+                keepFirst && keepSecond ? new[] { firstLabel!, secondLabel! }
+                : keepFirst ? new[] { firstLabel! }
+                : keepSecond ? new[] { secondLabel! }
                 : Array.Empty<string>();
         }
 
@@ -529,7 +533,8 @@ public static class GuestStateLivenessAnalyzer
             return 1;
         }
 
-        if (terminator is not (IrReturn or IrUndefined or IrIndirectJump or IrJumpTable) &&
+        // IrCfg.Build gives an empty block no successor, so the emitter returns from it.
+        if (terminator is not (null or IrReturn or IrUndefined or IrIndirectJump or IrJumpTable) &&
             fallthroughLabel is not null)
         {
             // The canonical IR deliberately leaves ordinary sequential PPC

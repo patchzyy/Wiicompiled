@@ -81,7 +81,11 @@ extern std::atomic_bool g_auroraFrameActive;
 extern std::atomic_bool g_auroraFrameHadWork;
 
 inline void GXMarkFrameWork() {
-    g_auroraFrameHadWork.store(true, std::memory_order_release);
+    // Called per parsed draw, mostly on the GX worker. Only the first call of a frame changes the
+    // flag; skipping the rest keeps its cache line shared instead of pulling it over per draw.
+    if (!g_auroraFrameHadWork.load(std::memory_order_relaxed)) {
+        g_auroraFrameHadWork.store(true, std::memory_order_release);
+    }
 }
 
 // --- Global State ---
@@ -310,7 +314,13 @@ void EndDisplayListRecording();
 void WriteDisplayListData(uint32_t val, uint32_t sizeBytes);
 void BeginNextAuroraFrameWithRetry(std::chrono::milliseconds timeout = std::chrono::milliseconds(100));
 void EnsureAuroraFrameActive();
-void EnsureAuroraFrameForFifo();
+void EnsureAuroraFrameForFifoSlow();
+// Runs before every recorded FIFO write; the frame is almost always active already.
+inline void EnsureAuroraFrameForFifo() {
+    if (!g_auroraFrameActive.load(std::memory_order_acquire)) {
+        EnsureAuroraFrameForFifoSlow();
+    }
+}
 // Array base/stride as last set through GXSetArray on the game thread.
 bool ApiVtxArray(uint32_t attr, uint32_t& base, uint32_t& stride);
 

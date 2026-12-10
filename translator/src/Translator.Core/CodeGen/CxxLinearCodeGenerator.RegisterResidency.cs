@@ -591,11 +591,13 @@ public sealed partial class CxxLinearCodeGenerator
         /// flushed: its local stays stale but is overwritten before anything looks at it. A live GPR or CTR
         /// the callee overwrites on every path skips the flush that only guarded its no-write path. FPRs and
         /// the packed CR keep that flush, since a scalar write or one CR field leaves the rest of the old value.
+        /// r1 and XER are flushed at every call whether live or not, so they keep the contract-driven reload:
+        /// a stale local would otherwise be marked dirty and published over the callee's value at the next call.
         /// </summary>
         public static ResidencyBoundarySync FromCalleeContract(GuestAbiContract contract, GuestStateMask liveAfter)
         {
             if (contract.HasFullSynchronizationFence) return Full;
-            var reloadGpr = contract.GprPossibleWriteMask & liveAfter.Gpr;
+            var reloadGpr = contract.GprPossibleWriteMask & (liveAfter.Gpr | StackPointerFlushMask);
             var reloadFpr = contract.FprPossibleWriteMask & liveAfter.Fpr;
             var reloadsCr = (contract.CrPossibleWriteMask & liveAfter.Cr) != 0;
             var reloadsCtr = contract.MayWriteCtr && liveAfter.Ctr;
@@ -610,7 +612,7 @@ public sealed partial class CxxLinearCodeGenerator
                 ReloadsCr: reloadsCr,
                 ReloadsCtr: reloadsCtr,
                 FlushesXer: true,
-                ReloadsXer: contract.MayWriteXer && liveAfter.Xer);
+                ReloadsXer: contract.MayWriteXer);
         }
     }
 
