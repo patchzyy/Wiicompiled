@@ -121,6 +121,12 @@ public sealed class TranslatedBuildShardEmitterTests
             var portableRetroTraits = Directory.GetFiles(Path.Combine(output, "retro_portable_sensitive"), "*_traits.h").Single();
             Assert.Contains("MKW_TRANSLATED_TRAIT(80002000, func_80002000,", File.ReadAllText(portableBaseTraits));
             Assert.Contains("MKW_TRANSLATED_TRAIT(80002000, rr_80002000,", File.ReadAllText(portableRetroTraits));
+            // The mod winner writes a nonvolatile FPR but must stay dynamically dispatchable, so
+            // its callers keep the generic call rather than a statically guarded one.
+            var retroShardText = File.ReadAllText(
+                Directory.GetFiles(Path.Combine(output, "retro_portable_sensitive"), "*.cpp").Single());
+            Assert.Contains("InvokeDirectCpu<0x80002000u>(ctx);", retroShardText);
+            Assert.DoesNotContain("MKW_STATIC_TRANSLATED_GUARDED_CALL(0x80002000u", retroShardText);
             var baseDispatch = Directory.GetFiles(Path.Combine(output, "base_dispatch"), "*.cpp").Single();
             var baseDispatchText = File.ReadAllText(baseDispatch);
             Assert.Contains("const StaticIndirectDispatchSegment kSegments[256]", baseDispatchText);
@@ -245,8 +251,18 @@ public sealed class TranslatedBuildShardEmitterTests
             // Same shard, same winner in both profiles: call the definition in
             // this translation unit so the host optimizer can still inline it.
             Assert.Contains("MKW_STATIC_TRANSLATED_CALL(0x80002000u, func_80002000, ctx);", commonShard);
-            // A nonvolatile-FPR writer keeps the generic dynamically guarded call.
-            Assert.Contains("InvokeDirectCpu<0x80003000u>(ctx);", commonShard);
+            // A nonvolatile-FPR writer is bound the same way but keeps its FPR guard,
+            // with exactly the callee's mask, at the call site.
+            Assert.Contains(
+                "MKW_STATIC_TRANSLATED_GUARDED_CALL(0x80003000u, func_80003000, ctx, 0x00004000u);",
+                commonShard);
+            Assert.DoesNotContain("InvokeDirectCpu<0x80003000u>(ctx);", commonShard);
+            Assert.Contains(
+                "#define MKW_STATIC_TRANSLATED_GUARDED_CALL(Target, Entry, Context, Mask) do { " +
+                "ApplyRuntimeCallOptions(Target, Context); PpcFixedNonvolatileFprGuard<Mask> mkw_static_fpr_guard(Context); " +
+                "Entry(Context); } while (false)",
+                commonShard);
+            Assert.Contains("#undef MKW_STATIC_TRANSLATED_GUARDED_CALL", commonShard);
             var baseSpecific = Directory.GetFiles(Path.Combine(output, "base_portable_sensitive"), "*.cpp")
                 .Select(File.ReadAllText)
                 .Aggregate(string.Concat);

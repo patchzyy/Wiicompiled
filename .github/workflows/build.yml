@@ -137,6 +137,7 @@ jobs:
             mkw_ax_mix_kernels_tests \
             mkw_ppc_known_single_tests \
             mkw_direct_indirect_dispatch_tests \
+            mkw_fpr_guard_tests \
             mkw_indirect_dispatch_registry_tests \
             mkw_indirect_dispatch_registry_crosscheck_tests
 

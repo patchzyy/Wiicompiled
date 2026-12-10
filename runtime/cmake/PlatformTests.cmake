@@ -152,6 +152,11 @@ target_include_directories(mkw_direct_indirect_dispatch_tests PRIVATE
 target_compile_features(mkw_direct_indirect_dispatch_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_direct_indirect_dispatch_tests COMMAND mkw_direct_indirect_dispatch_tests)
 
+add_executable(mkw_fpr_guard_tests "${MKW_TEST_RUNTIME_DIR}/tests/fpr_guard_tests.cpp")
+target_include_directories(mkw_fpr_guard_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+target_compile_features(mkw_fpr_guard_tests PRIVATE cxx_std_17)
+add_test(NAME mkw_fpr_guard_tests COMMAND mkw_fpr_guard_tests)
+
 add_executable(mkw_indirect_dispatch_registry_tests
     "${MKW_TEST_RUNTIME_DIR}/tests/indirect_dispatch_registry_tests.cpp"
     "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
