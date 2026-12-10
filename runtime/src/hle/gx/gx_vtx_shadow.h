@@ -452,6 +452,18 @@ public:
             m_payloadBytes -= size;
             return;
         }
+        // Bytes of a command the parser is collecting, which they do not overrun, are added to it
+        // as FifoBytes would. Collecting a command implies a valid copy.
+        if (m_payloadBytes == 0 && m_cmdNeed != 0 && m_cmdNeed - m_cmdLen >= size) {
+            for (uint32_t k = 0; k < size && m_cmdLen + k < sizeof(m_cmd); ++k) {
+                m_cmd[m_cmdLen + k] = static_cast<uint8_t>(value >> (8 * (size - 1 - k)));
+            }
+            m_cmdLen += size;
+            if (m_cmdLen == m_cmdNeed) {
+                CommandBytesArrived();
+            }
+            return;
+        }
         uint8_t bytes[4];
         BigEndian::Write32(bytes, value);
         FifoBytes(bytes + 4 - size, size);
@@ -478,10 +490,29 @@ public:
                 if (m_cmdLen == m_cmdNeed) {
                     CommandBytesArrived();
                 }
-            } else if (m_parserIdle && CommandHeaderBytes(bytes[i]) != 0) {
+            } else if (const uint32_t header = m_parserIdle ? CommandHeaderBytes(bytes[i]) : 0u; header != 0) {
+                // A command whose bytes are all here is framed in place.
+                if (header <= count - i) {
+                    const uint8_t* cmd = bytes + i;
+                    if ((cmd[0] & GxCmd::GX_OPCODE_MASK_CMD) == GxCmd::GX_LOAD_XF_REG_CMD) {
+                        const uint32_t length = XfLoadBytes(cmd);
+                        if (length > kFifoParserBufferBytes - 3) {
+                            Invalidate();
+                            return;
+                        }
+                        if (length <= count - i) {
+                            i += length;
+                            continue;
+                        }
+                    } else {
+                        i += header;
+                        CommandArrived(cmd);
+                        continue;
+                    }
+                }
                 m_cmd[0] = bytes[i];
                 m_cmdLen = 1;
-                m_cmdNeed = CommandHeaderBytes(bytes[i]);
+                m_cmdNeed = header;
                 ++i;
                 if (m_cmdLen == m_cmdNeed) {
                     CommandBytesArrived();
@@ -576,7 +607,7 @@ private:
         const uint8_t cmd = m_cmd[0];
         const uint8_t opcode = cmd & GxCmd::GX_OPCODE_MASK_CMD;
         if (opcode == GxCmd::GX_LOAD_XF_REG_CMD && m_cmdNeed == 5) {
-            m_cmdNeed = 5 + 4 * (static_cast<uint32_t>(GxStream::ReadBE16(m_cmd + 1)) + 1);
+            m_cmdNeed = XfLoadBytes(m_cmd);
             // The parser buffers a split XF load whole, with up to three bytes of the write that
             // ends it; a longer one overflows its buffer, which drops it and frames the rest anew.
             if (m_cmdNeed > kFifoParserBufferBytes - 3) {
@@ -586,20 +617,32 @@ private:
         }
         m_cmdLen = 0;
         m_cmdNeed = 0;
+        CommandArrived(m_cmd);
+    }
+
+    // The whole size of an XF load, from its 5-byte header.
+    static uint32_t XfLoadBytes(const uint8_t* header) {
+        return 5 + 4 * (static_cast<uint32_t>(GxStream::ReadBE16(header + 1)) + 1);
+    }
+
+    // A whole command but an XF load, its header bytes at `bytes`, once the parser has framed it.
+    void CommandArrived(const uint8_t* bytes) {
+        const uint8_t cmd = bytes[0];
+        const uint8_t opcode = cmd & GxCmd::GX_OPCODE_MASK_CMD;
         if (opcode == GxCmd::GX_LOAD_CP_REG_CMD) {
-            const uint8_t reg = m_cmd[1];
-            if (GxCpDecode::ApplyVtxTableCpReg(m_vtxDesc, m_vtxAttrFmt, reg, GxStream::ReadBE32(m_cmd + 2))) {
+            const uint8_t reg = bytes[1];
+            if (GxCpDecode::ApplyVtxTableCpReg(m_vtxDesc, m_vtxAttrFmt, reg, GxStream::ReadBE32(bytes + 2))) {
                 TablesChanged(RowsForVtxTableCpReg(reg));
             }
         } else if (opcode == GxCmd::GX_CMD_CALL_DL_CMD) {
             // The parser calls the list in place, then carries on with an empty buffer.
-            const uint32_t addr = GxStream::ReadBE32(m_cmd + 1);
-            const uint32_t size = GxStream::ReadBE32(m_cmd + 5);
+            const uint32_t addr = GxStream::ReadBE32(bytes + 1);
+            const uint32_t size = GxStream::ReadBE32(bytes + 5);
             if (addr != 0 && size != 0) {
                 CallGuestDisplayList(addr, size);
             }
         } else if (GxStream::IsDrawOpcode(opcode)) {
-            const uint16_t vertexCount = GxStream::ReadBE16(m_cmd + 1);
+            const uint16_t vertexCount = GxStream::ReadBE16(bytes + 1);
             if (vertexCount != 0) {
                 // A layout with no vertex bytes makes the parser swallow the stream.
                 m_payloadBytes = PayloadBytesFor(cmd & GxCmd::GX_VAT_MASK_CMD, vertexCount);

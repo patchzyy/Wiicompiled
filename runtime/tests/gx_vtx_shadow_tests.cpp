@@ -987,4 +987,89 @@ TEST_F(RuntimeVtxShadowTest, RememberedListsFollowEveryRowOfTheLayout) {
     ASSERT_TRUE(resynced.Valid());
     EXPECT_EQ(resynced.VtxDesc()[GX_VA_POS], GX_INDEX8);
 }
+TEST_F(RuntimeVtxShadowTest, BurstsSplitAnywhereFrameLikeTheParser) {
+    // Every kind of command the copy frames, as one burst and split at every byte: whole commands
+    // inside a burst are framed in place, the rest byte by byte, and both have to agree with the
+    // parser. The list call loads a VCD, the raw draw's payload is shaped like VCD loads.
+    const std::vector<u8> listLoad = CpLoad(0x50, (static_cast<u32>(GX_DIRECT) << 9) | (static_cast<u32>(GX_DIRECT) << 13));
+    std::vector<u8> stream{0x00, 0x48};
+    Append(stream, {0x61, 0x40, 0x00, 0x00, 0x17});
+    Append(stream, {0x10, 0x00, 0x01, 0x10, 0x00, 0x08, 0x50, 0x00, 0x00, 0x08, 0x50, 0x00, 0x00});
+    Append(stream, {0x20, 0x00, 0x05, 0xB0, 0x00});
+    Append(stream, CpLoad(0x50, static_cast<u32>(GX_DIRECT) << 9));
+    Append(stream, CpLoad(0x70, 1u | (static_cast<u32>(GX_S16) << 1) | (2u << 4)));
+    Append(stream, CpLoad(0xA0, 0x00123400));
+    Append(stream, {static_cast<u8>(0x90 | GX_VTXFMT0), 0x00, 0x02});
+    Append(stream, cp_lookalike(12));
+    Append(stream, {static_cast<u8>(0x98 | GX_VTXFMT0), 0x00, 0x00});
+    const size_t callAt = stream.size();
+    Append(stream, CallDlPacket(0, static_cast<u32>(listLoad.size())));
+    Append(stream, CpLoad(0x60, static_cast<u32>(GX_INDEX8) << 2));
+    for (size_t split = 0; split <= stream.size(); ++split) {
+        SCOPED_TRACE(testing::Message() << "split " << split);
+        reset_runtime();
+        auto bytes = stream;
+        BigEndian::Write32(bytes.data() + callAt + 1, PlaceList(0x900, listLoad));
+        program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+        Tracker tracker;
+        resync(tracker);
+        if (split != 0) {
+            burst(tracker, std::vector<u8>(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(split)));
+        }
+        if (split != bytes.size()) {
+            burst(tracker, std::vector<u8>(bytes.begin() + static_cast<std::ptrdiff_t>(split), bytes.end()));
+        }
+        // The fixture forwards list calls to Aurora only, so the list's load is applied here.
+        GxCpDecode::ApplyCpRegWrite(0x50, (static_cast<u32>(GX_DIRECT) << 9) | (static_cast<u32>(GX_DIRECT) << 13));
+        EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+        EXPECT_FALSE(g_hleGxState.inBegin);
+        EXPECT_EQ(tracker.PayloadBytes(), 0u);
+        expect_matches_worker(tracker);
+        EXPECT_EQ(tracker.VtxDesc()[GX_VA_CLR0], GX_DIRECT);
+        EXPECT_EQ(tracker.VtxDesc()[GX_VA_TEX1], GX_INDEX8);
+        EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_POS].type, GX_S16);
+    }
+
+    // The same stream as gather-pipe writes of mixed widths, which straddle command boundaries.
+    const std::vector<std::vector<u32>> widthPatterns{{4}, {2}, {1}, {1, 4}, {4, 2, 1}, {2, 4, 4, 1}, {4, 4, 4, 2}};
+    for (const auto& widths : widthPatterns) {
+        SCOPED_TRACE(testing::Message() << "widths from " << widths.front() << " of " << widths.size());
+        reset_runtime();
+        auto bytes = stream;
+        BigEndian::Write32(bytes.data() + callAt + 1, PlaceList(0x900, listLoad));
+        program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+        Tracker tracker;
+        resync(tracker);
+        size_t pos = 0;
+        for (size_t n = 0; pos < bytes.size(); ++n) {
+            const u32 width = std::min<u32>(widths[n % widths.size()], static_cast<u32>(bytes.size() - pos));
+            const u32 use = width == 3 ? 2u : width;
+            u32 value = 0;
+            for (u32 k = 0; k < use; ++k) {
+                value = (value << 8) | bytes[pos + k];
+            }
+            fifo(tracker, value, use);
+            pos += use;
+        }
+        GxCpDecode::ApplyCpRegWrite(0x50, (static_cast<u32>(GX_DIRECT) << 9) | (static_cast<u32>(GX_DIRECT) << 13));
+        EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+        EXPECT_FALSE(g_hleGxState.inBegin);
+        EXPECT_EQ(tracker.PayloadBytes(), 0u);
+        expect_matches_worker(tracker);
+        EXPECT_EQ(tracker.VtxDesc()[GX_VA_CLR0], GX_DIRECT);
+        EXPECT_EQ(tracker.VtxDesc()[GX_VA_TEX1], GX_INDEX8);
+        EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_POS].type, GX_S16);
+    }
+
+    // An XF load longer than the parser's buffer, whole inside one burst, still invalidates.
+    const u32 words = GxVtxShadow::kFifoParserBufferBytes / 4;
+    std::vector<u8> longXf{0x10, static_cast<u8>((words - 1) >> 8), static_cast<u8>(words - 1), 0x00, 0x00};
+    longXf.resize(longXf.size() + words * 4, 0x00);
+    reset_runtime();
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+    Tracker tracker;
+    resync(tracker);
+    tracker.FifoBytes(longXf.data(), static_cast<u32>(longXf.size()));
+    EXPECT_FALSE(tracker.Valid());
+}
 } // namespace
