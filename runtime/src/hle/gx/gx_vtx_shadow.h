@@ -318,31 +318,39 @@ public:
 #endif
     }
 
-    // The generation is sampled before the list is read, so a write landing after it misses.
-    const Entry* Find(uint32_t addr, uint32_t size, uint64_t generation, uint32_t layout, const uint8_t* bytes) {
+    // The entry for this list, unchecked: Store keeps one entry per list.
+    Entry* Lookup(uint32_t addr, uint32_t size) {
         if (m_entries.empty()) {
             return nullptr;
         }
         Entry* set = &m_entries[Set(addr, size) * kWays];
         for (uint32_t way = 0; way < kWays; ++way) {
-            Entry& entry = set[way];
-            if (entry.addr != addr || entry.size != size) {
-                continue;
+            if (set[way].addr == addr && set[way].size == size) {
+                return &set[way];
             }
-            // Store keeps one entry per list, so this is the only candidate.
-            const bool same = entry.byDigest ? bytes != nullptr && XXH3_64bits(bytes, size) == entry.stamp
-                                             : generation != GxGuestWrite::kUntracked && entry.stamp == generation &&
-                                                   entry.layout == layout;
-            if (!same) {
-                return nullptr;
-            }
-            // The way used last comes first, so storing a list evicts the other one.
-            if (way != 0) {
-                std::swap(set[0], set[way]);
-            }
-            return &set[0];
         }
         return nullptr;
+    }
+
+    // Whether a looked-up entry still holds the list: its bytes have the digest, or no write has
+    // landed on them since and the layout is the one the worker's cache keys on. The generation
+    // is sampled before the list is read, so a write landing after it misses.
+    static bool Holds(const Entry& entry, uint64_t generation, uint32_t layout) {
+        return generation != GxGuestWrite::kUntracked && entry.stamp == generation && entry.layout == layout;
+    }
+    static bool Holds(const Entry& entry, const uint8_t* bytes) {
+        return bytes != nullptr && XXH3_64bits(bytes, entry.size) == entry.stamp;
+    }
+
+    // Makes a held entry the set's first way, so storing a list evicts the other one.
+    const Entry& Touch(Entry& entry) {
+        const size_t way = static_cast<size_t>(&entry - m_entries.data()) % kWays;
+        if (way == 0) {
+            return entry;
+        }
+        Entry* first = &entry - way;
+        std::swap(*first, entry);
+        return *first;
     }
 
     void Store(uint32_t addr, uint32_t size, uint64_t generation, uint32_t layout, const uint8_t* bytes,
@@ -530,17 +538,39 @@ public:
             return;
         }
         m_memo.Prefetch(addr, size);
-        const uint64_t generation = GxGuestWrite::GenerationForRange(addr, size);
-        const auto* bytes = static_cast<const uint8_t*>(GuestToHostPtr(addr, size));
-        const uint32_t layout = LayoutKey();
-        if (const ListMemo::Entry* entry = m_memo.Find(addr, size, generation, layout, bytes);
-            entry != nullptr && Replay(*entry)) {
-            return;
+        // Only what the entry is compared by is worked out before the lookup's lines arrive.
+        const uint8_t* bytes = nullptr;
+        bool resolved = false;
+        uint64_t generation = GxGuestWrite::kUntracked;
+        bool sampled = false;
+        if (ListMemo::Entry* entry = m_memo.Lookup(addr, size); entry != nullptr) {
+            bool holds;
+            if (entry->byDigest) {
+                bytes = static_cast<const uint8_t*>(GuestToHostPtr(addr, size));
+                resolved = true;
+                holds = ListMemo::Holds(*entry, bytes);
+            } else {
+                generation = GxGuestWrite::GenerationForRange(addr, size);
+                sampled = true;
+                holds = ListMemo::Holds(*entry, generation, LayoutKey());
+            }
+            if (holds && Replay(m_memo.Touch(*entry))) {
+                return;
+            }
         }
+        if (!sampled) {
+            generation = GxGuestWrite::GenerationForRange(addr, size);
+        }
+        if (!resolved) {
+            bytes = static_cast<const uint8_t*>(GuestToHostPtr(addr, size));
+        }
+        // A list remembered by generation leaves the tables as they are, so its starting layout is
+        // the one after it.
         ListWalk walk;
         CallDisplayList(bytes, size, walk);
         if (m_valid) {
-            m_memo.Store(addr, size, generation, layout, bytes, walk);
+            m_memo.Store(addr, size, generation, ListMemo::ComparesByDigest(size, walk.drawn) ? 0u : LayoutKey(), bytes,
+                         walk);
         }
     }
 
