@@ -80,6 +80,12 @@ struct FrameTrace {
     Clock::time_point start{};
     uint64_t frameIndex = 0;
     uint64_t lastPresentNanos = 0;
+    // Cumulative interpolation counters at the previous row; rows hold the deltas.
+    uint64_t skipped = 0;
+    uint64_t admitRefused = 0;
+    uint64_t lateSealDrops = 0;
+    uint64_t lowMatch = 0;
+    uint64_t replayUnsafe = 0;
 };
 
 FrameTrace* Trace() noexcept {
@@ -114,8 +120,8 @@ FrameTrace* Trace() noexcept {
         for (const char* name : kSiteNames) {
             std::fprintf(state.frames, ",w_%s", name);
         }
-        std::fprintf(state.frames, "\n");
-        std::fprintf(state.presents, "t_ms,interval_ms,wait_ms,interpolated,late_ms,slack_ms,wake_late_ms\n");
+        std::fprintf(state.frames, ",slots,skip_due,skip_admit,late_drop,low_match,unsafe,vblank_ms,refresh_ms\n");
+        std::fprintf(state.presents, "t_ms,interval_ms,wait_ms,interpolated,late_ms,slack_ms,wake_late_ms,acquire_ms,call_ms,acq_start_ms,content_ms\n");
         return &state;
     }();
     return trace;
@@ -137,7 +143,25 @@ void WriteTrace(Clock::time_point now, double intervalMs, double busyMs, const F
     for (auto& site : g_frameSiteNs) {
         std::fprintf(trace.frames, ",%.3f", static_cast<double>(site.exchange(0, std::memory_order_relaxed)) / 1e6);
     }
-    std::fprintf(trace.frames, "\n");
+    AuroraFrameInterpolationDiagnostics diag{};
+    aurora_get_frame_interpolation_diagnostics(&diag);
+    // Refused first: a refused slot bumps the total before the refused count, so total >= refused.
+    const uint64_t admitRefused = aurora_get_admit_refused_interpolation_slots();
+    const uint64_t skipped = aurora_get_skipped_interpolation_slots();
+    const auto delta = [](uint64_t now, uint64_t& last) {
+        const uint64_t d = now - last;
+        last = now;
+        return static_cast<unsigned long long>(d);
+    };
+    const unsigned long long skippedDelta = delta(skipped, trace.skipped);
+    const unsigned long long admitDelta = delta(admitRefused, trace.admitRefused);
+    uint64_t vblankNanos = 0;
+    uint64_t periodNanos = 0;
+    aurora_get_display_vblank(&vblankNanos, &periodNanos);
+    std::fprintf(trace.frames, ",%u,%llu,%llu,%llu,%llu,%llu,%.4f,%.5f\n", diag.activeSamples,
+                 skippedDelta - admitDelta, admitDelta, delta(diag.lateSealDrops, trace.lateSealDrops),
+                 delta(diag.framesLowMatch, trace.lowMatch), delta(diag.framesReplayUnsafe, trace.replayUnsafe),
+                 vblankNanos != 0 ? MsSince(trace.start, vblankNanos) : 0.0, static_cast<double>(periodNanos) / 1e6);
 
     // Enough for a multi-frame stall at 360 FPS; the trace drops rows past this.
     static std::array<AuroraPresentSample, 256> presents{};
@@ -148,9 +172,12 @@ void WriteTrace(Clock::time_point now, double intervalMs, double busyMs, const F
             continue;
         }
         trace.lastPresentNanos = present.presentedAtNanos;
-        std::fprintf(trace.presents, "%.3f,%.3f,%.3f,%u,%.3f,%.3f,%.3f\n", MsSince(trace.start, present.presentedAtNanos),
-                     present.intervalMs, present.waitMs, present.interpolated, present.lateMs, present.slackMs,
-                     present.wakeLateMs);
+        std::fprintf(trace.presents, "%.3f,%.3f,%.3f,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+                     MsSince(trace.start, present.presentedAtNanos), present.intervalMs, present.waitMs,
+                     present.interpolated, present.lateMs, present.slackMs, present.wakeLateMs, present.acquireMs,
+                     present.presentCallNanos != 0 ? MsSince(trace.start, present.presentCallNanos) : 0.0,
+                     present.acquireStartNanos != 0 ? MsSince(trace.start, present.acquireStartNanos) : 0.0,
+                     present.contentNanos != 0 ? MsSince(trace.start, present.contentNanos) : 0.0);
     }
     if ((trace.frameIndex & 63) == 0) {
         std::fflush(trace.frames);
