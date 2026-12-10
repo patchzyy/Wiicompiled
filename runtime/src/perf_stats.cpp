@@ -159,7 +159,7 @@ void WriteTrace(Clock::time_point now, double intervalMs, double busyMs, const F
     uint64_t periodNanos = 0;
     aurora_get_display_vblank(&vblankNanos, &periodNanos);
     std::fprintf(trace.frames, ",%u,%llu,%llu,%llu,%llu,%llu,%.4f,%.5f\n", diag.activeSamples,
-                 skippedDelta - admitDelta, admitDelta, delta(diag.lateSealDrops, trace.lateSealDrops),
+                 skippedDelta >= admitDelta ? skippedDelta - admitDelta : 0ull, admitDelta, delta(diag.lateSealDrops, trace.lateSealDrops),
                  delta(diag.framesLowMatch, trace.lowMatch), delta(diag.framesReplayUnsafe, trace.replayUnsafe),
                  vblankNanos != 0 ? MsSince(trace.start, vblankNanos) : 0.0, static_cast<double>(periodNanos) / 1e6);
 
