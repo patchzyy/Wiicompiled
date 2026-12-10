@@ -1333,6 +1333,8 @@ void DrawGraphicsSettings() {
             "Frame time graphs for game frames and for every presented frame (interpolated included), "
             "interpolation health and renderer stats. Forces Show FPS on.");
         ImGui::PopTextWrapPos();
+#if defined(_WIN32)
+        // The display vblank grid comes from DWM; elsewhere the option would do nothing.
         if (ImGui::Checkbox("Pace presents on display vblanks", &g_vblankPacedPresents)) {
             aurora_set_vblank_paced_presents(g_vblankPacedPresents);
             RuntimeConfigFile::SetVblankPacedPresents(g_vblankPacedPresents);
@@ -1341,6 +1343,7 @@ void DrawGraphicsSettings() {
         ImGui::TextDisabled("With VSync and frame interpolation on Windows, times each present against the display's "
                             "refresh instead of the game's frame grid: short system stalls drop fewer frames.");
         ImGui::PopTextWrapPos();
+#endif
     }
     ImGui::Separator();
     ImGui::Text("Graphics API: %s", GraphicsApiDisplayName());
