@@ -454,7 +454,7 @@ public:
     void End() { ResetParser(false); }
 
     // One gather-pipe write: the low `size` bytes of `value`, big-endian, as HleFifoWrite sees it.
-    void FifoWrite(uint32_t value, uint32_t size) {
+    [[gnu::always_inline]] void FifoWrite(uint32_t value, uint32_t size) {
         size = size == 0 || size > 4 ? 4u : size;
         // Vertex data that leaves part of the payload outstanding only counts it down.
         if (m_payloadBytes > size) {
@@ -463,8 +463,9 @@ public:
         }
         // Bytes of a command the parser is collecting, which they do not overrun, are added to it
         // as FifoBytes would. Collecting a command implies a valid copy.
-        if (m_payloadBytes == 0 && m_cmdNeed != 0 && m_cmdNeed - m_cmdLen >= size) {
-            for (uint32_t k = 0; k < size && m_cmdLen + k < sizeof(m_cmd); ++k) {
+        if (m_payloadBytes == 0 && m_cmdNeed != 0 && m_cmdNeed - m_cmdLen >= size &&
+            m_cmdLen + size <= sizeof(m_cmd)) {
+            for (uint32_t k = 0; k < size; ++k) {
                 m_cmd[m_cmdLen + k] = static_cast<uint8_t>(value >> (8 * (size - 1 - k)));
             }
             m_cmdLen += size;
@@ -473,6 +474,10 @@ public:
             }
             return;
         }
+        FifoWriteBytes(value, size);
+    }
+    // The rest of FifoWrite, kept out of line so the checks above inline into each write stub.
+    [[gnu::noinline]] void FifoWriteBytes(uint32_t value, uint32_t size) {
         uint8_t bytes[4];
         BigEndian::Write32(bytes, value);
         FifoBytes(bytes + 4 - size, size);
