@@ -81,7 +81,7 @@ struct FrameTrace {
     uint64_t frameIndex = 0;
     uint64_t lastPresentNanos = 0;
     // Cumulative interpolation counters at the previous row; rows hold the deltas.
-    uint64_t skipped = 0;
+    uint64_t lateSkips = 0;
     uint64_t admitRefused = 0;
     uint64_t lateSealDrops = 0;
     uint64_t lowMatch = 0;
@@ -120,7 +120,7 @@ FrameTrace* Trace() noexcept {
         for (const char* name : kSiteNames) {
             std::fprintf(state.frames, ",w_%s", name);
         }
-        std::fprintf(state.frames, ",slots,skip_due,skip_admit,late_drop,low_match,unsafe,vblank_ms,refresh_ms\n");
+        std::fprintf(state.frames, ",slot_target,skip_due,skip_admit,late_drop,low_match,unsafe,vblank_ms,refresh_ms\n");
         std::fprintf(state.presents, "t_ms,interval_ms,wait_ms,interpolated,late_ms,slack_ms,wake_late_ms,acquire_ms,call_ms,acq_start_ms,content_ms\n");
         return &state;
     }();
@@ -145,21 +145,20 @@ void WriteTrace(Clock::time_point now, double intervalMs, double busyMs, const F
     }
     AuroraFrameInterpolationDiagnostics diag{};
     aurora_get_frame_interpolation_diagnostics(&diag);
-    // Refused first: a refused slot bumps the total before the refused count, so total >= refused.
-    const uint64_t admitRefused = aurora_get_admit_refused_interpolation_slots();
-    const uint64_t skipped = aurora_get_skipped_interpolation_slots();
+    // The interpolation diagnostics restart from zero when the target FPS changes; a counter below its
+    // last value has restarted, so everything it holds is new.
     const auto delta = [](uint64_t now, uint64_t& last) {
-        const uint64_t d = now - last;
+        const uint64_t d = now >= last ? now - last : now;
         last = now;
         return static_cast<unsigned long long>(d);
     };
-    const unsigned long long skippedDelta = delta(skipped, trace.skipped);
-    const unsigned long long admitDelta = delta(admitRefused, trace.admitRefused);
     uint64_t vblankNanos = 0;
     uint64_t periodNanos = 0;
     aurora_get_display_vblank(&vblankNanos, &periodNanos);
     std::fprintf(trace.frames, ",%u,%llu,%llu,%llu,%llu,%llu,%.4f,%.5f\n", diag.activeSamples,
-                 skippedDelta >= admitDelta ? skippedDelta - admitDelta : 0ull, admitDelta, delta(diag.lateSealDrops, trace.lateSealDrops),
+                 delta(aurora_get_late_interpolation_slots(), trace.lateSkips),
+                 delta(aurora_get_admit_refused_interpolation_slots(), trace.admitRefused),
+                 delta(diag.lateSealDrops, trace.lateSealDrops),
                  delta(diag.framesLowMatch, trace.lowMatch), delta(diag.framesReplayUnsafe, trace.replayUnsafe),
                  vblankNanos != 0 ? MsSince(trace.start, vblankNanos) : 0.0, static_cast<double>(periodNanos) / 1e6);
 
