@@ -31,7 +31,7 @@
 namespace GxVtxShadow {
 
 // The setters' effect on a descriptor or format table, shared by g_hleGxState and this copy.
-// Each returns whether the entry the setter addressed changed.
+// Each returns whether the table changed.
 inline uint32_t CanonicalAttr(uint32_t attr) { return attr == GX_VA_NBT ? GX_VA_NRM : attr; }
 
 inline bool ApplySetVtxDesc(GXAttrType (&desc)[26], uint32_t a, uint32_t t) {
@@ -41,10 +41,12 @@ inline bool ApplySetVtxDesc(GXAttrType (&desc)[26], uint32_t a, uint32_t t) {
     }
     const GXAttrType old = desc[attr];
     desc[attr] = static_cast<GXAttrType>(t);
+    bool changed = desc[attr] != old;
     if (a == GX_VA_NBT) {
+        changed |= desc[GX_VA_NBT] != GX_NONE;
         desc[GX_VA_NBT] = GX_NONE;
     }
-    return desc[attr] != old;
+    return changed;
 }
 
 inline bool ApplyClearVtxDesc(GXAttrType (&desc)[26]) {
@@ -67,10 +69,13 @@ inline bool ApplySetVtxAttrFmt(VtxAttrFmt (&fmts)[8][26], uint32_t vf, uint32_t 
     fmt.cnt = static_cast<GXCompCnt>(c);
     fmt.type = static_cast<GXCompType>(t);
     fmt.frac = static_cast<u8>(fr);
+    bool changed = !GxCpDecode::SameVtxAttrFmt(old, fmt);
     if (a == GX_VA_NBT) {
-        fmts[vf][GX_VA_NBT] = {};
+        constexpr VtxAttrFmt kReset{};
+        changed |= !GxCpDecode::SameVtxAttrFmt(fmts[vf][GX_VA_NBT], kReset);
+        fmts[vf][GX_VA_NBT] = kReset;
     }
-    return old.cnt != fmt.cnt || old.type != fmt.type || old.frac != fmt.frac;
+    return changed;
 }
 
 // Raw FIFO bytes the HLE parser consumes per vertex of this layout: matrix indices take one byte
@@ -136,6 +141,22 @@ inline constexpr uint32_t kMaxScannedListBytes = 4096;
 
 using GxCpDecode::IsVtxTableCpReg;
 
+// The layout split into rows for the layout key: the descriptor table, then one row per format.
+inline constexpr uint32_t kDescRow = 1u;
+inline constexpr uint32_t FormatRow(uint32_t vf) { return 2u << vf; }
+inline constexpr uint32_t kAllRows = (2u << 8) - 1u;
+
+// The rows a VCD/VAT CP load may write.
+inline uint32_t RowsForVtxTableCpReg(uint8_t reg) {
+    if (reg == 0x50 || reg == 0x60) {
+        return kDescRow;
+    }
+    if (reg >= 0x70 && reg <= 0x97) {
+        return FormatRow((reg - 0x70u) & 0x0Fu);
+    }
+    return 0;
+}
+
 // Whether these list bytes could hold a VCD/VAT CP load (opcode 0x08-0x0F, register 0x50-0x97) or
 // a nested list call (0x40-0x47) under any framing: each needs its bytes at some offset.
 inline bool AnyVtxTableCommandBytes(const uint8_t* bytes, uint32_t size) {
@@ -164,6 +185,8 @@ struct ListWalk {
     // The VCD/VAT loads, in list order; the first kMaxListMemoWrites are kept.
     uint32_t writes = 0;
     bool changed = false;
+    // The rows of the tables the loads changed.
+    uint32_t changedRows = 0;
     uint8_t writeRegs[kMaxListMemoWrites]{};
     uint32_t writeValues[kMaxListMemoWrites]{};
     // Every byte of the list was framed, up to its end.
@@ -203,6 +226,7 @@ inline bool ApplyListToVtxTables(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][2
                 const uint32_t value = GxStream::ReadBE32(bytes + pos + 2);
                 if (GxCpDecode::ApplyVtxTableCpReg(desc, fmts, reg, value)) {
                     walk.changed = true;
+                    walk.changedRows |= RowsForVtxTableCpReg(reg);
                     sized = 0;
                 }
                 if (walk.writes < kMaxListMemoWrites) {
@@ -390,7 +414,7 @@ public:
         std::memcpy(m_vtxDesc, desc, sizeof(m_vtxDesc));
         std::memcpy(m_vtxAttrFmt, fmts, sizeof(m_vtxAttrFmt));
         m_valid = true;
-        TablesChanged();
+        TablesChanged(kAllRows);
         ResetParser(parserIdle);
     }
 
@@ -400,16 +424,13 @@ public:
     }
 
     void SetVtxDesc(uint32_t a, uint32_t t) {
-        ApplySetVtxDesc(m_vtxDesc, a, t);
-        LayoutChanged();
+        LayoutChanged(ApplySetVtxDesc(m_vtxDesc, a, t) ? kDescRow : 0u);
     }
     void ClearVtxDesc() {
-        ApplyClearVtxDesc(m_vtxDesc);
-        LayoutChanged();
+        LayoutChanged(ApplyClearVtxDesc(m_vtxDesc) ? kDescRow : 0u);
     }
     void SetVtxAttrFmt(uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr) {
-        ApplySetVtxAttrFmt(m_vtxAttrFmt, vf, a, c, t, fr);
-        LayoutChanged();
+        LayoutChanged(ApplySetVtxAttrFmt(m_vtxAttrFmt, vf, a, c, t, fr) ? FormatRow(vf) : 0u);
     }
 
     // GxBeginImpl drops whatever the parser had buffered and starts the primitive; the parser is
@@ -507,7 +528,7 @@ public:
             if (!ApplyListToVtxTables(m_vtxDesc, m_vtxAttrFmt, bytes, size, walk)) {
                 Invalidate();
             } else if (walk.changed) {
-                TablesChanged();
+                TablesChanged(walk.changedRows);
             }
             return;
         }
@@ -566,8 +587,9 @@ private:
         m_cmdLen = 0;
         m_cmdNeed = 0;
         if (opcode == GxCmd::GX_LOAD_CP_REG_CMD) {
-            if (GxCpDecode::ApplyVtxTableCpReg(m_vtxDesc, m_vtxAttrFmt, m_cmd[1], GxStream::ReadBE32(m_cmd + 2))) {
-                TablesChanged();
+            const uint8_t reg = m_cmd[1];
+            if (GxCpDecode::ApplyVtxTableCpReg(m_vtxDesc, m_vtxAttrFmt, reg, GxStream::ReadBE32(m_cmd + 2))) {
+                TablesChanged(RowsForVtxTableCpReg(reg));
             }
         } else if (opcode == GxCmd::GX_CMD_CALL_DL_CMD) {
             // The parser calls the list in place, then carries on with an empty buffer.
@@ -601,8 +623,9 @@ private:
             return false;
         }
         for (uint32_t i = 0; i < entry.writes; ++i) {
-            if (GxCpDecode::ApplyVtxTableCpReg(m_vtxDesc, m_vtxAttrFmt, entry.writeRegs[i], entry.writeValues[i])) {
-                TablesChanged();
+            const uint8_t reg = entry.writeRegs[i];
+            if (GxCpDecode::ApplyVtxTableCpReg(m_vtxDesc, m_vtxAttrFmt, reg, entry.writeValues[i])) {
+                TablesChanged(RowsForVtxTableCpReg(reg));
             }
         }
         return true;
@@ -620,37 +643,56 @@ private:
         return m_listVertexBytes[vf];
     }
 
-    // Any write to the tables drops the sizes and the layout key worked out from them.
-    void TablesChanged() {
+    // Any write to the tables drops the sizes and the hashes of the rows it wrote.
+    void TablesChanged(uint32_t rows) {
         m_listSized = 0;
-        m_layoutKeyed = false;
+        m_dirtyRows |= rows;
     }
 
-    // A hash of the whole layout, so a memo hit needs the layout the worker's cache needs.
+    // A hash of the whole layout, so a memo hit needs the layout the worker's cache needs. It is
+    // a hash of the row hashes, and only the rows written since the last key are hashed again.
     uint32_t LayoutKey() {
-        if (!m_layoutKeyed) {
-            uint32_t fields[26 + 8 * 26 * 3];
-            uint32_t n = 0;
-            for (uint32_t a = 0; a < 26; ++a) {
-                fields[n++] = static_cast<uint32_t>(m_vtxDesc[a]);
+        if (m_dirtyRows != 0) {
+            if ((m_dirtyRows & kDescRow) != 0) {
+                uint32_t fields[26];
+                for (uint32_t a = 0; a < 26; ++a) {
+                    fields[a] = static_cast<uint32_t>(m_vtxDesc[a]);
+                }
+                m_rowHashes[0] = XXH3_64bits(fields, sizeof(fields));
             }
             for (uint32_t vf = 0; vf < 8; ++vf) {
-                for (uint32_t a = 0; a < 26; ++a) {
-                    fields[n++] = static_cast<uint32_t>(m_vtxAttrFmt[vf][a].cnt);
-                    fields[n++] = static_cast<uint32_t>(m_vtxAttrFmt[vf][a].type);
-                    fields[n++] = static_cast<uint32_t>(m_vtxAttrFmt[vf][a].frac);
+                if ((m_dirtyRows & FormatRow(vf)) != 0) {
+                    m_rowHashes[1 + vf] = FormatRowHash(m_vtxAttrFmt[vf]);
                 }
             }
-            m_layoutKey = static_cast<uint32_t>(XXH3_64bits(fields, sizeof(fields)));
-            m_layoutKeyed = true;
+            m_dirtyRows = 0;
+            m_layoutKey = static_cast<uint32_t>(XXH3_64bits(m_rowHashes, sizeof(m_rowHashes)));
         }
         return m_layoutKey;
     }
 
+    // Every field of a format row, packed without loss into 234 bytes (XXH3's mid-size range).
+    static uint64_t FormatRowHash(const VtxAttrFmt (&fmts)[26]) {
+        struct Packed {
+            uint64_t cntType[26];
+            uint8_t frac[26];
+        } packed;
+        static_assert(sizeof(Packed::cntType) + sizeof(Packed::frac) == 234);
+        for (uint32_t a = 0; a < 26; ++a) {
+            packed.cntType[a] = static_cast<uint64_t>(static_cast<uint32_t>(fmts[a].cnt)) |
+                                (static_cast<uint64_t>(static_cast<uint32_t>(fmts[a].type)) << 32);
+            packed.frac[a] = fmts[a].frac;
+        }
+        return XXH3_64bits(&packed, sizeof(Packed::cntType) + sizeof(Packed::frac));
+    }
+
     // A layout change mid-primitive changes how the worker parses the rest of it. Between
-    // primitives it leaves the parser's buffer alone.
-    void LayoutChanged() {
-        TablesChanged();
+    // primitives it leaves the parser's buffer alone. A setter that wrote no new value changed no
+    // row, but still ends the payload count.
+    void LayoutChanged(uint32_t rows) {
+        if (rows != 0) {
+            TablesChanged(rows);
+        }
         if (m_payloadBytes != 0) {
             m_payloadBytes = 0;
             m_parserIdle = false;
@@ -671,9 +713,10 @@ private:
     // CurrentListVertexBytes, for the formats in m_listSized.
     uint32_t m_listVertexBytes[8]{};
     uint8_t m_listSized = 0;
-    // LayoutKey, until the tables are next written.
+    // LayoutKey and the row hashes it is made of, current but for the rows in m_dirtyRows.
+    uint64_t m_rowHashes[9]{};
     uint32_t m_layoutKey = 0;
-    bool m_layoutKeyed = false;
+    uint32_t m_dirtyRows = kAllRows;
     ListMemo m_memo;
 };
 
