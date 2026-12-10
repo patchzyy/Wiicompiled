@@ -895,6 +895,44 @@ inline void PpcStorePairPsqFloatStackInline(uint32_t addr, double value)
     PpcStorePairPsqFloatStackOutlined(addr, value);
 }
 
+// psq_st w=0 float of an FPR held as a scalar double. PPC_PsFromScalarInline would put the same
+// single in both lanes, so the per-lane rule (PpcStorePsqFloatBitsInline, the rule the lane
+// helpers implement) runs once on a GPR and both big-endian words are its result.
+inline uint64_t PpcScalarPairPsqFloatStoreBytesInline(double scalar)
+{
+    const uint32_t lane = PpcStorePsqFloatBitsInline(PpcBitCastToU32Inline(static_cast<float>(scalar)));
+    const uint64_t word = __builtin_bswap32(lane);
+    return (word << 32) | word;
+}
+
+inline void PpcStorePairPsqFloatToHostFromScalarInline(uint8_t* host, double scalar)
+{
+    const uint64_t bytes = PpcScalarPairPsqFloatStoreBytesInline(scalar);
+    std::memcpy(host, &bytes, sizeof(bytes));
+}
+
+inline void PpcStorePairPsqFloatStackFromScalarInline(uint32_t addr, double scalar)
+{
+    uint8_t* host = nullptr;
+    if (MemoryInline::TryGetPointerCoarse(addr, host)) [[likely]]
+    {
+        PpcStorePairPsqFloatToHostFromScalarInline(host, scalar);
+        return;
+    }
+    PpcStorePairPsqFloatStackOutlined(addr, PPC_PsFromScalarInline(scalar));
+}
+
+inline void PpcStorePairPsqFloatFastFromScalarInline(uint32_t addr, double scalar)
+{
+    uint8_t* host = PpcTryGetPsqWritableHostInline(addr);
+    if (host != nullptr) [[likely]]
+    {
+        PpcStorePairPsqFloatToHostFromScalarInline(host, scalar);
+        return;
+    }
+    PpcStorePairPsqFloatFastInline(addr, PPC_PsFromScalarInline(scalar));
+}
+
 template <typename QuantizedType>
 inline void PpcStorePairPsqQuantizedStackInline(uint32_t addr, double value, uint32_t scale)
 {
@@ -1457,6 +1495,15 @@ if constexpr (W == 0u) PpcStorePairPsqQuantizedFastInline<int16_t>(addr, value, 
     }
 }
 
+// PPC_PsqStKnownInline<W, I, GQR>(ctx, addr, PPC_PsFromScalarInline(scalar)), with the paired
+// float store done straight from the scalar.
+template <uint32_t W, uint32_t I, uint32_t GQR>
+MKW_PPC_FORCE_INLINE void PPC_PsqStKnownScalarInline(CpuContext* ctx, uint32_t addr, double scalar)
+{
+    if constexpr (W == 0u && (GQR & 0x7u) == 0u) PpcStorePairPsqFloatFastFromScalarInline(addr, scalar);
+    else PPC_PsqStKnownInline<W, I, GQR>(ctx, addr, PPC_PsFromScalarInline(scalar));
+}
+
 // Cold generic body for the stack-form psq_st. See PPC_PsqStGeneric: the full
 // switch stays out of line so the float fast path in the hot wrapper below can
 // be force-inlined.
@@ -1777,6 +1824,15 @@ if constexpr (W == 0u) PpcStorePairPsqQuantizedStackInline<int16_t>(addr, value,
     {
         PPC_PsqSt(addr, value, W, I);
     }
+}
+
+// PPC_PsqStKnownStackInline<W, I, GQR>(ctx, addr, PPC_PsFromScalarInline(scalar)), with the paired
+// float store done straight from the scalar.
+template <uint32_t W, uint32_t I, uint32_t GQR>
+MKW_PPC_FORCE_INLINE void PPC_PsqStKnownStackScalarInline(CpuContext* ctx, uint32_t addr, double scalar)
+{
+    if constexpr (W == 0u && (GQR & 0x7u) == 0u) PpcStorePairPsqFloatStackFromScalarInline(addr, scalar);
+    else PPC_PsqStKnownStackInline<W, I, GQR>(ctx, addr, PPC_PsFromScalarInline(scalar));
 }
 
 // Cold generic body for the resolved-host psq_l. Only reached with a non-null

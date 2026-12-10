@@ -689,6 +689,9 @@ public static partial class TranslatedBuildShardEmitter
             // the shard text free of the emitting machine's absolute paths.
             source.AppendLine($"#include \"{Path.GetFileName(traitsPath)}\"");
             source.AppendLine("#define MKW_STATIC_TRANSLATED_CALL(Target, Entry, Context) do { ApplyRuntimeCallOptions(Target, Context); Entry(Context); } while (false)");
+            // DispatchKnownTranslatedCpuTargetStatic's same-context arm for a callee that writes
+            // nonvolatile FPRs, inlined at the call site: the guard saves and restores the same mask.
+            source.AppendLine("#define MKW_STATIC_TRANSLATED_GUARDED_CALL(Target, Entry, Context, Mask) do { ApplyRuntimeCallOptions(Target, Context); PpcFixedNonvolatileFprGuard<Mask> mkw_static_fpr_guard(Context); Entry(Context); } while (false)");
             foreach (var function in group
                          .OrderBy(static function => function.Address)
                          .ThenBy(static function => function.Symbol, StringComparer.Ordinal))
@@ -706,6 +709,7 @@ public static partial class TranslatedBuildShardEmitter
                 }
             }
             source.AppendLine("#undef MKW_STATIC_TRANSLATED_CALL");
+            source.AppendLine("#undef MKW_STATIC_TRANSLATED_GUARDED_CALL");
             WriteIfChanged(traitsPath, BuildTraitsHeader(dependencyTraits, bodySymbols, traitsLabel));
             WriteIfChanged(path, source.ToString());
             emitted[index] = new ShardInfo(
@@ -730,7 +734,9 @@ public static partial class TranslatedBuildShardEmitter
             var address = ParseHexUInt32(match.Groups["address"].Value);
             if (!traits.TryGetValue(address, out var trait) ||
                 !trait.Available ||
-                trait.NonvolatileFprWriteMask != 0 ||
+                // Only a measured mask is bound statically; a hand-written override's
+                // all-ones "may write anything" mask keeps the generic call.
+                (trait.NonvolatileFprWriteMask & ~0xFFFFC000u) != 0 ||
                 trait.MustRemainDynamicallyDispatchable ||
                 trait.WinnerSymbol is null ||
                 trait.WinnerKind.Equals("native", StringComparison.OrdinalIgnoreCase) ||
@@ -743,7 +749,12 @@ public static partial class TranslatedBuildShardEmitter
             var entry = bodySymbols.Contains(trait.WinnerSymbol)
                 ? $"MKW_TRANSLATED_BODY({trait.WinnerSymbol})"
                 : trait.WinnerSymbol;
-            return $"MKW_STATIC_TRANSLATED_CALL(0x{address:X8}u, {entry}, ctx)";
+            // A callee that writes nonvolatile FPRs keeps the FPR guard the generic
+            // InvokeDirectCpu path would apply, with the same mask.
+            var guardMask = trait.NonvolatileFprWriteMask;
+            return guardMask != 0
+                ? $"MKW_STATIC_TRANSLATED_GUARDED_CALL(0x{address:X8}u, {entry}, ctx, 0x{guardMask:X8}u)"
+                : $"MKW_STATIC_TRANSLATED_CALL(0x{address:X8}u, {entry}, ctx)";
         });
     }
 

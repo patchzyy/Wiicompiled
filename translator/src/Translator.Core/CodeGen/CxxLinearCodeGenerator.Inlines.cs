@@ -121,15 +121,26 @@ public sealed partial class CxxLinearCodeGenerator
                         ? "PPC_PsqStKnownStackInline"
                         : "PPC_PsqStKnownInline";
                     var value = WrapForPaired(1);
+                    // An FPR held as a scalar double reaches psq_st through PPC_PsFromScalarInline,
+                    // which puts one single in both lanes; the Scalar helpers take the double and
+                    // store that same pair without building it (prologue saves of f14..f31).
+                    var knownHelperCall = $"{helper}<{knownW}u, {knownI}u, 0x{knownGqr:X8}u>(ctx, {address}, {value})";
+                    if (call.Arguments.Count > 1 && !IsPairedFloatValue(call.Arguments[1], localPaired))
+                    {
+                        var scalarHelper = stack
+                            ? "PPC_PsqStKnownStackScalarInline"
+                            : "PPC_PsqStKnownScalarInline";
+                        knownHelperCall = $"{scalarHelper}<{knownW}u, {knownI}u, 0x{knownGqr:X8}u>(ctx, {address}, {WrapForScalar(1)})";
+                    }
                     if (guardedKnown)
                     {
                         var fallback = hoistedFallback
                             ? $"PPC_PsqStGqrInline<{knownW}u, {knownI}u>(ctx, {HoistedGqrName(knownI)}, {address}, {value})"
                             : $"{(stack ? "PPC_PsqStStackInline" : "PPC_PsqStInline")}<{knownW}u, {knownI}u>(ctx, {address}, {value})";
-                        sb.AppendLine($"{pad}if ({GqrEntryGuardName((uint)knownI, knownGqr)}) {helper}<{knownW}u, {knownI}u, 0x{knownGqr:X8}u>(ctx, {address}, {value});");
+                        sb.AppendLine($"{pad}if ({GqrEntryGuardName((uint)knownI, knownGqr)}) {knownHelperCall};");
                         sb.AppendLine($"{pad}else {fallback};");
                     }
-                    else sb.AppendLine($"{pad}{helper}<{knownW}u, {knownI}u, 0x{knownGqr:X8}u>(ctx, {address}, {value});");
+                    else sb.AppendLine($"{pad}{knownHelperCall};");
                     return true;
                 }
             }

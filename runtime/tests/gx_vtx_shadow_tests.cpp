@@ -4,6 +4,7 @@
 #include "../src/hle/gx/gx_vtx_shadow.h"
 #include "isa/big_endian.h"
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <vector>
@@ -867,5 +868,302 @@ TEST_F(RuntimeVtxShadowTest, RawDrawXfAndArrayLoadsFrameLikeTheParser) {
     fifo_bytes(tracker, {0x08, 0x72, 0x00, 0x00, 0x00, 0x05}, 1);
     EXPECT_EQ(g_hleGxState.vtxAttrFmt[2][GX_VA_POS].type, GX_U16);
     expect_matches_worker(tracker);
+}
+TEST_F(RuntimeVtxShadowTest, RememberedListsFollowEveryRowOfTheLayout) {
+    // A remembered draw list is read again after any write to any row of the tables, however it
+    // is written, and is remembered again once the layout is back to the one it was stored with.
+    // Every write below leaves format 0's vertex at five bytes, so only the layout key can tell.
+    const std::vector<u8> draw{0x90, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0x05};
+    std::vector<u8> load = CpLoad(0x50, (static_cast<u32>(GX_INDEX8) << 9) | (static_cast<u32>(GX_DIRECT) << 13));
+    load.resize(draw.size(), 0x00);
+    const uint32_t addr = PlaceList(0x500, draw);
+    const auto size = static_cast<u32>(draw.size());
+    const std::vector<Attr> layout{{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}},
+                                   {GX_VA_CLR0, GX_DIRECT, {GX_CLR_RGB, GX_RGB565, 0}}};
+
+    // A load of each register family, as a changed and an original value. VCD_LO switches colour 0
+    // between direct RGB565 and indexed16 (two bytes either way). The VAT_A values keep colour 0
+    // RGB565 and position xyz u8 and change the position's fraction; VAT_B and VAT_C change a
+    // texture coordinate's fraction in formats the list does not draw with.
+    struct Row {
+        u8 reg;
+        u32 changed;
+        u32 original;
+    };
+    const u32 vcdDirect = (static_cast<u32>(GX_DIRECT) << 9) | (static_cast<u32>(GX_DIRECT) << 13);
+    const u32 vcdIndexed = (static_cast<u32>(GX_DIRECT) << 9) | (static_cast<u32>(GX_INDEX16) << 13);
+    const std::vector<Row> rows{{0x50, vcdIndexed, vcdDirect},
+                                {0x70, 1u | (3u << 4), 1u},
+                                {0x75, 1u | (3u << 4), 1u},
+                                {0x83, 1u | (5u << 4), 1u},
+                                {0x96, 4u, 0u}};
+
+    struct Way {
+        const char* name;
+        std::function<void(Tracker&, const Row&, bool changed)> write;
+    };
+    // The fixture's guest RAM ends at offset 0x1000.
+    uint32_t listOffset = 0xA00;
+    std::vector<std::pair<u32, uint32_t>> remembered;
+    const std::vector<Way> ways{
+        {"setter",
+         [](Tracker& t, const Row& row, bool changed) {
+             // The setters write the same row: the descriptor, or the register's format.
+             if (row.reg == 0x50) {
+                 t.SetVtxDesc(GX_VA_CLR0, changed ? GX_INDEX16 : GX_DIRECT);
+             } else {
+                 t.SetVtxAttrFmt(row.reg & 0x0Fu, GX_VA_TEX7, GX_TEX_ST, GX_U8, changed ? 9u : 0u);
+             }
+         }},
+        {"gather pipe",
+         [](Tracker& t, const Row& row, bool changed) { burst(t, CpLoad(row.reg, changed ? row.changed : row.original)); }},
+        {"list",
+         [&listOffset](Tracker& t, const Row& row, bool changed) {
+             const auto list = CpLoad(row.reg, changed ? row.changed : row.original);
+             listOffset += 0x10;
+             t.CallGuestDisplayList(PlaceList(listOffset, list), static_cast<u32>(list.size()));
+         }},
+        {"remembered list",
+         [&remembered](Tracker& t, const Row& row, bool changed) {
+             // One list per load, so all but its first call replay it.
+             const u32 value = changed ? row.changed : row.original;
+             const u32 key = (static_cast<u32>(row.reg) << 24) ^ value;
+             auto it = std::find_if(remembered.begin(), remembered.end(), [key](const auto& e) { return e.first == key; });
+             if (it == remembered.end()) {
+                 const auto list = CpLoad(row.reg, value);
+                 remembered.emplace_back(key, PlaceList(0xC00 + 0x10u * static_cast<u32>(remembered.size()), list));
+                 it = remembered.end() - 1;
+             }
+             t.CallGuestDisplayList(it->second, 6);
+         }},
+    };
+    for (const auto& row : rows) {
+        for (const auto& way : ways) {
+            SCOPED_TRACE(testing::Message() << "row 0x" << std::hex << static_cast<u32>(row.reg) << " " << way.name);
+            reset_runtime();
+            PlaceList(0x500, draw);
+            program(GX_VTXFMT0, layout);
+            Tracker tracker;
+            resync(tracker);
+            way.write(tracker, row, true);
+            way.write(tracker, row, false);
+            tracker.CallGuestDisplayList(addr, size);
+            tracker.CallGuestDisplayList(addr, size);
+            ASSERT_TRUE(tracker.Valid());
+
+            // Changed and put back: the bytes rewritten without a notification are not read.
+            way.write(tracker, row, true);
+            way.write(tracker, row, false);
+            PlaceList(0x500, load);
+            tracker.CallGuestDisplayList(addr, size);
+            ASSERT_TRUE(tracker.Valid());
+            EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_DIRECT);
+
+            // Changed: they are, and the load they now hold is applied.
+            way.write(tracker, row, true);
+            tracker.CallGuestDisplayList(addr, size);
+            ASSERT_TRUE(tracker.Valid());
+            EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX8);
+        }
+    }
+
+    // A resync to tables that differ in a row the list does not draw with.
+    reset_runtime();
+    PlaceList(0x500, draw);
+    program(GX_VTXFMT0, layout);
+    Tracker resynced;
+    resync(resynced);
+    resynced.CallGuestDisplayList(addr, size);
+    resync(resynced);
+    PlaceList(0x500, load);
+    resynced.CallGuestDisplayList(addr, size);
+    EXPECT_EQ(resynced.VtxDesc()[GX_VA_POS], GX_DIRECT);
+    PlaceList(0x500, draw);
+    resynced.CallGuestDisplayList(addr, size);
+    GxVtxShadow::ApplySetVtxAttrFmt(g_hleGxState.vtxAttrFmt, GX_VTXFMT7, GX_VA_TEX0, GX_TEX_ST, GX_S16, 7);
+    resync(resynced);
+    PlaceList(0x500, load);
+    resynced.CallGuestDisplayList(addr, size);
+    ASSERT_TRUE(resynced.Valid());
+    EXPECT_EQ(resynced.VtxDesc()[GX_VA_POS], GX_INDEX8);
+}
+TEST_F(RuntimeVtxShadowTest, BurstsSplitAnywhereFrameLikeTheParser) {
+    // Every kind of command the copy frames, as one burst and split at every byte: whole commands
+    // inside a burst are framed in place, the rest byte by byte, and both have to agree with the
+    // parser. The list call loads a VCD, the raw draw's payload is shaped like VCD loads.
+    const std::vector<u8> listLoad = CpLoad(0x50, (static_cast<u32>(GX_DIRECT) << 9) | (static_cast<u32>(GX_DIRECT) << 13));
+    std::vector<u8> stream{0x00, 0x48};
+    Append(stream, {0x61, 0x40, 0x00, 0x00, 0x17});
+    Append(stream, {0x10, 0x00, 0x01, 0x10, 0x00, 0x08, 0x50, 0x00, 0x00, 0x08, 0x50, 0x00, 0x00});
+    Append(stream, {0x20, 0x00, 0x05, 0xB0, 0x00});
+    Append(stream, CpLoad(0x50, static_cast<u32>(GX_DIRECT) << 9));
+    Append(stream, CpLoad(0x70, 1u | (static_cast<u32>(GX_S16) << 1) | (2u << 4)));
+    Append(stream, CpLoad(0xA0, 0x00123400));
+    Append(stream, {static_cast<u8>(0x90 | GX_VTXFMT0), 0x00, 0x02});
+    Append(stream, cp_lookalike(12));
+    Append(stream, {static_cast<u8>(0x98 | GX_VTXFMT0), 0x00, 0x00});
+    const size_t callAt = stream.size();
+    Append(stream, CallDlPacket(0, static_cast<u32>(listLoad.size())));
+    Append(stream, CpLoad(0x60, static_cast<u32>(GX_INDEX8) << 2));
+    for (size_t split = 0; split <= stream.size(); ++split) {
+        SCOPED_TRACE(testing::Message() << "split " << split);
+        reset_runtime();
+        auto bytes = stream;
+        BigEndian::Write32(bytes.data() + callAt + 1, PlaceList(0x900, listLoad));
+        program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+        Tracker tracker;
+        resync(tracker);
+        if (split != 0) {
+            burst(tracker, std::vector<u8>(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(split)));
+        }
+        if (split != bytes.size()) {
+            burst(tracker, std::vector<u8>(bytes.begin() + static_cast<std::ptrdiff_t>(split), bytes.end()));
+        }
+        // The fixture forwards list calls to Aurora only, so the list's load is applied here.
+        GxCpDecode::ApplyCpRegWrite(0x50, (static_cast<u32>(GX_DIRECT) << 9) | (static_cast<u32>(GX_DIRECT) << 13));
+        EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+        EXPECT_FALSE(g_hleGxState.inBegin);
+        EXPECT_EQ(tracker.PayloadBytes(), 0u);
+        expect_matches_worker(tracker);
+        EXPECT_EQ(tracker.VtxDesc()[GX_VA_CLR0], GX_DIRECT);
+        EXPECT_EQ(tracker.VtxDesc()[GX_VA_TEX1], GX_INDEX8);
+        EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_POS].type, GX_S16);
+    }
+
+    // The same stream as gather-pipe writes of mixed widths, which straddle command boundaries.
+    const std::vector<std::vector<u32>> widthPatterns{{4}, {2}, {1}, {1, 4}, {4, 2, 1}, {2, 4, 4, 1}, {4, 4, 4, 2}};
+    for (const auto& widths : widthPatterns) {
+        SCOPED_TRACE(testing::Message() << "widths from " << widths.front() << " of " << widths.size());
+        reset_runtime();
+        auto bytes = stream;
+        BigEndian::Write32(bytes.data() + callAt + 1, PlaceList(0x900, listLoad));
+        program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+        Tracker tracker;
+        resync(tracker);
+        size_t pos = 0;
+        for (size_t n = 0; pos < bytes.size(); ++n) {
+            const u32 width = std::min<u32>(widths[n % widths.size()], static_cast<u32>(bytes.size() - pos));
+            const u32 use = width == 3 ? 2u : width;
+            u32 value = 0;
+            for (u32 k = 0; k < use; ++k) {
+                value = (value << 8) | bytes[pos + k];
+            }
+            fifo(tracker, value, use);
+            pos += use;
+        }
+        GxCpDecode::ApplyCpRegWrite(0x50, (static_cast<u32>(GX_DIRECT) << 9) | (static_cast<u32>(GX_DIRECT) << 13));
+        EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+        EXPECT_FALSE(g_hleGxState.inBegin);
+        EXPECT_EQ(tracker.PayloadBytes(), 0u);
+        expect_matches_worker(tracker);
+        EXPECT_EQ(tracker.VtxDesc()[GX_VA_CLR0], GX_DIRECT);
+        EXPECT_EQ(tracker.VtxDesc()[GX_VA_TEX1], GX_INDEX8);
+        EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_POS].type, GX_S16);
+    }
+
+    // An XF load longer than the parser's buffer, whole inside one burst, still invalidates.
+    const u32 words = GxVtxShadow::kFifoParserBufferBytes / 4;
+    std::vector<u8> longXf{0x10, static_cast<u8>((words - 1) >> 8), static_cast<u8>(words - 1), 0x00, 0x00};
+    longXf.resize(longXf.size() + words * 4, 0x00);
+    reset_runtime();
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+    Tracker tracker;
+    resync(tracker);
+    tracker.FifoBytes(longXf.data(), static_cast<u32>(longXf.size()));
+    EXPECT_FALSE(tracker.Valid());
+}
+TEST_F(RuntimeVtxShadowTest, RepeatedCpLoadsAreAppliedAgainAfterOtherWrites) {
+    // A load of the value its register's fields were last loaded with leaves them alone, so the
+    // copy may skip it, but not once anything else has written those fields since.
+    struct Load {
+        u8 reg;
+        u32 value;
+    };
+    const std::vector<Load> loads{{0x50, static_cast<u32>(GX_INDEX8) << 9},
+                                  {0x70, 1u | (static_cast<u32>(GX_S16) << 1) | (4u << 4)},
+                                  {0x80, 1u | (static_cast<u32>(GX_U16) << 1) | (6u << 4)},
+                                  {0x90, 3u | (1u << 5) | (static_cast<u32>(GX_S8) << 6)}};
+    struct Write {
+        const char* name;
+        std::function<void(Tracker&)> apply;
+    };
+    uint32_t listOffset = 0x900;
+    const std::vector<Write> writes{
+        {"descriptor setter",
+         [](Tracker& t) {
+             t.SetVtxDesc(GX_VA_POS, GX_DIRECT);
+             GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_POS, GX_DIRECT);
+         }},
+        {"clear",
+         [](Tracker& t) {
+             t.ClearVtxDesc();
+             GxVtxShadow::ApplyClearVtxDesc(g_hleGxState.vtxDesc);
+         }},
+        {"format setter",
+         [](Tracker& t) {
+             for (u32 attr : {GX_VA_POS, GX_VA_TEX1, GX_VA_TEX4, GX_VA_TEX5}) {
+                 t.SetVtxAttrFmt(GX_VTXFMT0, attr, GX_POS_XY, GX_F32, 0);
+                 GxVtxShadow::ApplySetVtxAttrFmt(g_hleGxState.vtxAttrFmt, GX_VTXFMT0, attr, GX_POS_XY, GX_F32, 0);
+             }
+         }},
+        {"list",
+         [&listOffset](Tracker& t) {
+             std::vector<u8> list;
+             Append(list, CpLoad(0x50, static_cast<u32>(GX_INDEX16) << 9));
+             Append(list, CpLoad(0x70, 0));
+             Append(list, CpLoad(0x80, 0));
+             Append(list, CpLoad(0x90, 0));
+             listOffset += 0x20;
+             t.CallGuestDisplayList(PlaceList(listOffset, list), static_cast<u32>(list.size()));
+             GxCpDecode::ApplyCpRegWrite(0x50, static_cast<u32>(GX_INDEX16) << 9);
+             GxCpDecode::ApplyCpRegWrite(0x70, 0);
+             GxCpDecode::ApplyCpRegWrite(0x80, 0);
+             GxCpDecode::ApplyCpRegWrite(0x90, 0);
+         }},
+        {"resync",
+         [](Tracker& t) {
+             GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_POS, GX_INDEX16);
+             for (u32 attr : {GX_VA_POS, GX_VA_TEX1, GX_VA_TEX4, GX_VA_TEX5}) {
+                 GxVtxShadow::ApplySetVtxAttrFmt(g_hleGxState.vtxAttrFmt, GX_VTXFMT0, attr, GX_POS_XY, GX_F32, 0);
+             }
+             resync(t);
+         }},
+    };
+    for (bool viaList : {false, true}) {
+        for (const auto& write : writes) {
+            SCOPED_TRACE(testing::Message() << write.name << (viaList ? " remembered list" : " gather pipe"));
+            reset_runtime();
+            program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+            Tracker tracker;
+            resync(tracker);
+            std::vector<u8> list;
+            for (const auto& load : loads) {
+                Append(list, CpLoad(load.reg, load.value));
+            }
+            const uint32_t listAddr = PlaceList(0x700, list);
+            const auto loadAll = [&] {
+                if (viaList) {
+                    tracker.CallGuestDisplayList(listAddr, static_cast<u32>(list.size()));
+                    for (const auto& load : loads) {
+                        GxCpDecode::ApplyCpRegWrite(load.reg, load.value);
+                    }
+                } else {
+                    burst(tracker, list);
+                }
+            };
+            loadAll();
+            loadAll();
+            expect_matches_worker(tracker);
+            write.apply(tracker);
+            expect_matches_worker(tracker);
+            loadAll();
+            expect_matches_worker(tracker);
+            EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX8);
+            EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_POS].type, GX_S16);
+            EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_TEX1].frac, 6u);
+            EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_TEX4].frac, 3u);
+            EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_TEX5].type, GX_S8);
+        }
+    }
 }
 } // namespace

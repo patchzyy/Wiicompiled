@@ -2,6 +2,7 @@
 
 #include <csignal>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -275,6 +276,71 @@ static void CheckU8PairStores() {
     }
 }
 
+// psq_st w=0 float of a scalar-held FPR: the Scalar helpers must write the bytes the generic
+// path writes for PPC_PsFromScalarInline(x), on the direct host route and the checked fallback.
+static uint64_t ScalarStoreBytes(bool scalarHelper, bool stack, double x) {
+    PsqTestMemory::bytes.fill(0xA5);
+    CpuContext ctx{};
+    constexpr uint32_t addr = 0x40;
+    if (scalarHelper) {
+        if (stack) PPC_PsqStKnownStackScalarInline<0u, 0u, 0u>(&ctx, addr, x);
+        else PPC_PsqStKnownScalarInline<0u, 0u, 0u>(&ctx, addr, x);
+    } else {
+        if (stack) PPC_PsqStKnownStackInline<0u, 0u, 0u>(&ctx, addr, PPC_PsFromScalarInline(x));
+        else PPC_PsqStKnownInline<0u, 0u, 0u>(&ctx, addr, PPC_PsFromScalarInline(x));
+    }
+    uint64_t bytes = 0;
+    std::memcpy(&bytes, PsqTestMemory::bytes.data() + addr, sizeof(bytes));
+    Require(PsqTestMemory::bytes[addr - 1] == 0xA5 && PsqTestMemory::bytes[addr + 8] == 0xA5,
+            "scalar psq_st wrote outside its 8 bytes");
+    return bytes;
+}
+
+static void CheckScalarPairStoreOne(double x) {
+    for (bool direct : {false, true}) {
+        PsqTestMemory::directStack = direct;
+        for (bool stack : {false, true}) {
+            const uint64_t want = ScalarStoreBytes(false, stack, x);
+            const uint64_t got = ScalarStoreBytes(true, stack, x);
+            Require(got == want, "scalar psq_st bytes differ from PPC_PsFromScalarInline + psq_st");
+            Hash(got);
+        }
+    }
+    // The pure byte form against the lane helper the direct routes use.
+    uint8_t lanes[8];
+    PpcStorePairPsqFloatToHostInline(lanes, PPC_PsFromScalarInline(x));
+    const uint64_t scalarBytes = PpcScalarPairPsqFloatStoreBytesInline(x);
+    Require(std::memcmp(lanes, &scalarBytes, 8) == 0, "scalar psq_st byte form differs from the lane helper");
+    PsqTestMemory::directStack = false;
+}
+
+static void CheckScalarPairStores() {
+    auto fromBits = [](uint64_t bits) { double d; std::memcpy(&d, &bits, 8); return d; };
+    auto fromFloatBits = [](uint32_t bits) { float f; std::memcpy(&f, &bits, 4); return static_cast<double>(f); };
+    // Single-precision classes (exact widenings): zeros, denormals, normals, infinities, quiet and
+    // signaling NaNs, both signs, and a stride over every pattern.
+    for (uint32_t bits : {0x00000000u, 0x80000000u, 0x00000001u, 0x807FFFFFu, 0x00800000u, 0x3F800000u,
+                          0x7F7FFFFFu, 0x7F800000u, 0xFF800000u, 0x7F800001u, 0x7FBFFFFFu, 0x7FC00000u,
+                          0xFFC00001u, 0xFF800001u}) {
+        CheckScalarPairStoreOne(fromFloatBits(bits));
+    }
+    for (uint64_t bits = 0; bits <= 0xFFFFFFFFull; bits += 65537u) CheckScalarPairStoreOne(fromFloatBits(static_cast<uint32_t>(bits)));
+    // Doubles the narrowing rounds: past FLT_MAX, below the single denormal range, single-denormal
+    // results, signaling double NaNs, and random patterns.
+    for (uint64_t bits : {0x47EFFFFFF0000000ull, 0x47F0000000000000ull, 0x3690000000000000ull, 0x36A0000000000001ull,
+                          0x380FFFFFFFFFFFFFull, 0x3810000000000000ull, 0x7FF0000000000001ull, 0xFFF4000000000000ull,
+                          0x7FF8000000000001ull, 0x0000000000000001ull, 0x8000000000000001ull}) {
+        CheckScalarPairStoreOne(fromBits(bits));
+    }
+    uint64_t state = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < 200000; ++i) {
+        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+        CheckScalarPairStoreOne(fromBits(state));
+        // Exponents near the single range, where rounding and denormal results happen.
+        CheckScalarPairStoreOne(fromBits((state & 0x800FFFFFFFFFFFFFull) | (static_cast<uint64_t>(0x360 + (state >> 52) % 0x40) << 52)));
+    }
+}
+
 // The single range check must reject exactly what the old wrap check plus two MMIO checks rejected.
 static void CheckPsqWriteSlowPathRange() {
     const auto old = [](uint32_t addr) {
@@ -333,6 +399,7 @@ int main(int argc, char** argv) {
                 CheckIntegerPairLoads<uint16_t>(); CheckIntegerPairLoads<int16_t>();
             }
             Check<0, 0>(); Check<1, 0>(); Check<0, 7>(); Check<1, 7>();
+            CheckScalarPairStores();
         }
         MkwRestoreHostMxcsr(saved);
         std::cout << "passed " << checks << " checks, checksum " << std::hex << checksum << '\n';

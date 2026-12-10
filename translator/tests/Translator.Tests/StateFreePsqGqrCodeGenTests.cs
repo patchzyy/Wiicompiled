@@ -77,4 +77,35 @@ public sealed class StateFreePsqGqrCodeGenTests
         }
         if (update) Assert.Contains("+ 8", variant, StringComparison.Ordinal);
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void StateFreeKnownStoreOfAScalarFprDropsTheContext(bool stack)
+    {
+        var instructions = new List<IrInstruction>();
+        if (stack)
+            instructions.Add(new IrBinary("r4", IrValue.Register("r1"), IrValue.Imm(32), "add"));
+        instructions.Add(new IrCall(string.Empty, "PPC_PsqStKnown_00000000",
+            [IrValue.Register("r4"), IrValue.Register("f31"), IrValue.Imm(0), IrValue.Imm(0)]));
+        instructions.Add(new IrReturn(null));
+        var function = new IrFunction("psq_scalar", "entry", [new IrBasicBlock("entry", instructions)]);
+
+        var code = new CxxLinearCodeGenerator().Emit(0x80001000,
+            new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+            new RepresentationEnvironment(),
+            emitStateFreeLeafVariant: true,
+            stateFreeCallSymbols: new Dictionary<uint, string> { [0x80001000] = "psq_scalar_native" });
+
+        var helper = stack ? "PPC_PsqStKnownStackScalarInline" : "PPC_PsqStKnownScalarInline";
+        Assert.Contains($"{helper}<0u, 0u, 0x00000000u>(ctx,", code, StringComparison.Ordinal);
+        var start = code.IndexOf("psq_scalar_native(", StringComparison.Ordinal);
+        Assert.True(start >= 0, code);
+        var end = code.IndexOf("RECOMP_STATE_FREE_ABI", start, StringComparison.Ordinal);
+        Assert.True(end > start, code);
+        var variant = code[start..end];
+        Assert.DoesNotContain("ctx", variant, StringComparison.Ordinal);
+        Assert.Contains($"{helper}<0u, 0u, 0x00000000u>(nullptr,", variant, StringComparison.Ordinal);
+    }
 }

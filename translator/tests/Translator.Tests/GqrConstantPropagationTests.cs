@@ -92,7 +92,8 @@ public sealed class GqrConstantPropagationTests
         var code = new CxxLinearCodeGenerator().Emit(0x80001000, ssa,
             new FunctionAbiClassification("known_gqr", ValueRepresentation.Void),
             new RepresentationEnvironment());
-        Assert.Contains("PPC_PsqStKnownInline<0u, 2u, 0x3D043D04u>", code, StringComparison.Ordinal);
+        // f1 is held as a scalar here, so the known store takes the scalar-source helper.
+        Assert.Contains("PPC_PsqStKnownScalarInline<0u, 2u, 0x3D043D04u>", code, StringComparison.Ordinal);
     }
 
     [Fact]

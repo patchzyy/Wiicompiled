@@ -257,6 +257,40 @@ private:
     std::array<PPC_FPR, 18> saved_;
 };
 
+// PpcNonvolatileFprGuard for a mask known at compile time, used by statically lowered calls
+// (MKW_STATIC_TRANSLATED_GUARDED_CALL). Saves and restores exactly the registers in Mask, the
+// same set the dynamic guard selects, as straight-line code with no run or bit tests at run time.
+template <uint32_t Mask>
+class PpcFixedNonvolatileFprGuard {
+    static constexpr uint32_t kMask = Mask & kPpcAllNonvolatileFprMask;
+    static_assert(kMask != 0, "a fixed FPR guard needs at least one nonvolatile FPR");
+
+public:
+    explicit PpcFixedNonvolatileFprGuard(CpuContext* cpu) noexcept : cpu_(cpu) {
+        for (unsigned i = 0; i < 18; ++i) {
+            if ((kMask & (1u << (14u + i))) != 0) {
+                saved_[i] = cpu_->fpr[14u + i];
+            }
+        }
+    }
+
+    ~PpcFixedNonvolatileFprGuard() noexcept {
+        for (unsigned i = 0; i < 18; ++i) {
+            if ((kMask & (1u << (14u + i))) != 0) {
+                cpu_->fpr[14u + i] = saved_[i];
+            }
+        }
+    }
+
+    PpcFixedNonvolatileFprGuard(const PpcFixedNonvolatileFprGuard&) = delete;
+    PpcFixedNonvolatileFprGuard& operator=(const PpcFixedNonvolatileFprGuard&) = delete;
+
+private:
+    CpuContext* cpu_;
+    // Only the slots selected by kMask are written and read.
+    PPC_FPR saved_[18];
+};
+
 class PpcNonvolatileGprGuard {
 public:
     explicit PpcNonvolatileGprGuard(CpuContext* cpu, bool enabled = true) noexcept
