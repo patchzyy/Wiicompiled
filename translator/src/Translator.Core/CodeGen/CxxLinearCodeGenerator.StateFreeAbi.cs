@@ -56,7 +56,7 @@ public sealed partial class CxxLinearCodeGenerator
             @"PPC_PsqStResolvedInline<(?<w>\d+)u,\s*(?<i>\d+)u>\(ctx,\s*", Options);
 
         public static readonly Regex PsqKnownInline = new(
-            @"(PPC_Psq(?:L|St)Known(?:Resolved|Stack)?Inline<[^>]+>)\(ctx,\s*", Options);
+            @"(PPC_Psq(?:L|St)Known(?:Resolved|Stack)?(?:Scalar)?Inline<[^>]+>)\(ctx,\s*", Options);
 
         public static readonly Regex BareReturn = new(@"\breturn\s*;", Options);
 
