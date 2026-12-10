@@ -142,6 +142,11 @@ int main() {
                 MKW_TRANSLATED_BODY_POINTER(fn_b_mod),
             "b's slot is the mod body");
 #endif
+#if defined(MKW_INDIRECT_DISPATCH_CROSSCHECK)
+    // A table built with a smaller span or a failed allocation misses a registered unguarded
+    // target; the crosscheck must let that miss fall back to the record path.
+    CrossCheckDirectIndirectEntry(kA, nullptr);
+#endif
     for (uint32_t address : {kC, kNative, kOptions, kA + 1u, kA + 2u, kA + 3u, kA - 4u, kNative + 4u, 0u, 0xFFFFFFFCu}) {
         Require(TranslatedFunctionRegistry::FindDirectIndirectOffset(address) == 0,
                 "guarded, native, runtime-option, unaligned and unregistered addresses miss the direct table");

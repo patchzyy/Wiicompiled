@@ -709,8 +709,10 @@ inline void InvokeDirectCpu(CpuContext* ctx) {
 [[noreturn]] MKW_PPC_NO_INLINE MKW_PPC_COLD void ReportMissingIndirectJumpTarget(uint32_t target, CpuContext* cpu);
 
 #if defined(MKW_INDIRECT_DISPATCH_CROSSCHECK)
-// Debug-only: build with -DMKW_INDIRECT_DISPATCH_CROSSCHECK to check every indirect lookup against
-// the record lookup it replaces. A mismatch traps.
+// Debug-only: build with -DMKW_INDIRECT_DISPATCH_CROSSCHECK to check every indirect hit against
+// the record lookup it replaces. A hit with a different entry traps. A miss is always allowed: the
+// table leaves out targets outside its span, beyond the 32-bit entry offset or after a failed
+// allocation, and a miss takes the record path, which is exact.
 [[noreturn]] MKW_PPC_NO_INLINE MKW_PPC_COLD void ReportDirectIndirectDispatchMismatch(
     uint32_t target, const void* direct, const void* expected);
 
@@ -721,7 +723,7 @@ MKW_PPC_NO_INLINE inline void CrossCheckDirectIndirectEntry(uint32_t target, Mkw
         record != nullptr && (target & 3u) == 0 && IsUnguardedRawDispatchRecord(*record)
             ? DirectIndirectDispatchEntryOf(*record)
             : nullptr;
-    if (direct != expected) {
+    if (direct != nullptr && direct != expected) {
         ReportDirectIndirectDispatchMismatch(target, reinterpret_cast<const void*>(direct),
                                              reinterpret_cast<const void*>(expected));
     }
