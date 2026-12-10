@@ -114,6 +114,7 @@ jobs:
             mkw_runtime_config_tests \
             mkw_memory_access_tests \
             mkw_nand_save_tests \
+            mkw_nand_commit_tests \
             mkw_nand_guest_path_tests \
             mkw_host_file_tests \
             mkw_system_bridge_tests \

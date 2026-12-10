@@ -107,6 +107,14 @@ target_include_directories(mkw_nand_save_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/
 target_compile_features(mkw_nand_save_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_nand_save_tests COMMAND mkw_nand_save_tests)
 
+add_executable(mkw_nand_commit_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/nand_commit_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/hle/storage/nand_commit.cpp")
+target_include_directories(mkw_nand_commit_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+target_compile_features(mkw_nand_commit_tests PRIVATE cxx_std_17)
+target_link_libraries(mkw_nand_commit_tests PRIVATE Threads::Threads)
+add_test(NAME mkw_nand_commit_tests COMMAND mkw_nand_commit_tests)
+
 add_executable(mkw_nand_guest_path_tests "${MKW_TEST_RUNTIME_DIR}/tests/nand_guest_path_tests.cpp")
 target_include_directories(mkw_nand_guest_path_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
 target_compile_features(mkw_nand_guest_path_tests PRIVATE cxx_std_17)

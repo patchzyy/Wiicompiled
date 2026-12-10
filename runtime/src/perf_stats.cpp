@@ -7,12 +7,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #if defined(_WIN32)
 #include <intrin.h>
@@ -80,7 +83,69 @@ struct FrameTrace {
     Clock::time_point start{};
     uint64_t frameIndex = 0;
     uint64_t lastPresentNanos = 0;
+    // Cumulative interpolation counters at the previous row; rows hold the deltas.
+    uint64_t lateSkips = 0;
+    uint64_t admitRefused = 0;
+    uint64_t lateSealDrops = 0;
+    uint64_t lowMatch = 0;
+    uint64_t replayUnsafe = 0;
+    // Rows are formatted here and written by a writer thread: file writes can block for 100+ ms.
+    std::string framesBuf;
+    std::string presentsBuf;
+    std::mutex queueMutex;
+    std::condition_variable queueReady;
+    std::string pendingFrames;
+    std::string pendingPresents;
+    std::mutex fileMutex;
 };
+
+void Appendf(std::string& out, const char* format, ...) noexcept {
+    char line[512];
+    va_list args;
+    va_start(args, format);
+    const int length = std::vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (length > 0) {
+        out.append(line, std::min(static_cast<size_t>(length), sizeof(line) - 1));
+    }
+}
+
+void HandOff(FrameTrace& trace) noexcept {
+    {
+        std::lock_guard lock(trace.queueMutex);
+        trace.pendingFrames += trace.framesBuf;
+        trace.pendingPresents += trace.presentsBuf;
+    }
+    trace.framesBuf.clear();
+    trace.presentsBuf.clear();
+    trace.queueReady.notify_one();
+}
+
+void WritePending(FrameTrace& trace) noexcept {
+    std::lock_guard fileLock(trace.fileMutex);
+    std::string frames;
+    std::string presents;
+    {
+        std::lock_guard lock(trace.queueMutex);
+        frames.swap(trace.pendingFrames);
+        presents.swap(trace.pendingPresents);
+    }
+    std::fwrite(frames.data(), 1, frames.size(), trace.frames);
+    std::fwrite(presents.data(), 1, presents.size(), trace.presents);
+    std::fflush(trace.frames);
+    std::fflush(trace.presents);
+}
+
+void WriterMain(FrameTrace* trace) noexcept {
+    for (;;) {
+        {
+            std::unique_lock lock(trace->queueMutex);
+            trace->queueReady.wait(
+                lock, [trace] { return !trace->pendingFrames.empty() || !trace->pendingPresents.empty(); });
+        }
+        WritePending(*trace);
+    }
+}
 
 FrameTrace* Trace() noexcept {
     static FrameTrace* trace = []() -> FrameTrace* {
@@ -88,7 +153,8 @@ FrameTrace* Trace() noexcept {
         if (prefix == nullptr || *prefix == '\0') {
             return nullptr;
         }
-        static FrameTrace state;
+        // Leaked: the writer thread outlives static destruction.
+        static FrameTrace& state = *new FrameTrace;
         const std::string base(prefix);
         state.frames = std::fopen((base + ".frames.csv").c_str(), "w");
         state.presents = std::fopen((base + ".presents.csv").c_str(), "w");
@@ -114,8 +180,9 @@ FrameTrace* Trace() noexcept {
         for (const char* name : kSiteNames) {
             std::fprintf(state.frames, ",w_%s", name);
         }
-        std::fprintf(state.frames, "\n");
-        std::fprintf(state.presents, "t_ms,interval_ms,wait_ms,interpolated,late_ms,slack_ms,wake_late_ms\n");
+        std::fprintf(state.frames, ",slot_target,skip_due,skip_admit,late_drop,low_match,unsafe,vblank_ms,refresh_ms\n");
+        std::fprintf(state.presents, "t_ms,interval_ms,wait_ms,interpolated,late_ms,slack_ms,wake_late_ms,acquire_ms,call_ms,acq_start_ms,content_ms\n");
+        std::thread(WriterMain, &state).detach();
         return &state;
     }();
     return trace;
@@ -131,13 +198,29 @@ double MsSince(Clock::time_point start, uint64_t nanos) noexcept {
 void WriteTrace(Clock::time_point now, double intervalMs, double busyMs, const FrameTiming& timing) noexcept {
     FrameTrace& trace = *Trace();
     const double t = std::chrono::duration<double, std::milli>(now - trace.start).count();
-    std::fprintf(trace.frames, "%llu,%.3f,%.3f,%.3f,%u,%d,%.3f,%.3f,%.3f",
-                 static_cast<unsigned long long>(trace.frameIndex++), t, intervalMs, busyMs, timing.retracesElapsed,
-                 timing.paced ? 1 : 0, timing.slackMs, timing.endFrameMs, timing.paceLateMs);
+    Appendf(trace.framesBuf, "%llu,%.3f,%.3f,%.3f,%u,%d,%.3f,%.3f,%.3f",
+            static_cast<unsigned long long>(trace.frameIndex++), t, intervalMs, busyMs, timing.retracesElapsed,
+            timing.paced ? 1 : 0, timing.slackMs, timing.endFrameMs, timing.paceLateMs);
     for (auto& site : g_frameSiteNs) {
-        std::fprintf(trace.frames, ",%.3f", static_cast<double>(site.exchange(0, std::memory_order_relaxed)) / 1e6);
+        Appendf(trace.framesBuf, ",%.3f", static_cast<double>(site.exchange(0, std::memory_order_relaxed)) / 1e6);
     }
-    std::fprintf(trace.frames, "\n");
+    AuroraFrameInterpolationDiagnostics diag{};
+    aurora_get_frame_interpolation_diagnostics(&diag);
+    // Counters restart from zero when the interpolation FPS changes.
+    const auto delta = [](uint64_t now, uint64_t& last) {
+        const uint64_t d = now >= last ? now - last : now;
+        last = now;
+        return static_cast<unsigned long long>(d);
+    };
+    uint64_t vblankNanos = 0;
+    uint64_t periodNanos = 0;
+    aurora_get_display_vblank(&vblankNanos, &periodNanos);
+    Appendf(trace.framesBuf, ",%u,%llu,%llu,%llu,%llu,%llu,%.4f,%.5f\n", diag.activeSamples,
+            delta(aurora_get_late_interpolation_slots(), trace.lateSkips),
+            delta(aurora_get_admit_refused_interpolation_slots(), trace.admitRefused),
+            delta(diag.lateSealDrops, trace.lateSealDrops),
+            delta(diag.framesLowMatch, trace.lowMatch), delta(diag.framesReplayUnsafe, trace.replayUnsafe),
+            vblankNanos != 0 ? MsSince(trace.start, vblankNanos) : 0.0, static_cast<double>(periodNanos) / 1e6);
 
     // Enough for a multi-frame stall at 360 FPS; the trace drops rows past this.
     static std::array<AuroraPresentSample, 256> presents{};
@@ -148,13 +231,15 @@ void WriteTrace(Clock::time_point now, double intervalMs, double busyMs, const F
             continue;
         }
         trace.lastPresentNanos = present.presentedAtNanos;
-        std::fprintf(trace.presents, "%.3f,%.3f,%.3f,%u,%.3f,%.3f,%.3f\n", MsSince(trace.start, present.presentedAtNanos),
-                     present.intervalMs, present.waitMs, present.interpolated, present.lateMs, present.slackMs,
-                     present.wakeLateMs);
+        Appendf(trace.presentsBuf, "%.3f,%.3f,%.3f,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+                MsSince(trace.start, present.presentedAtNanos), present.intervalMs, present.waitMs,
+                present.interpolated, present.lateMs, present.slackMs, present.wakeLateMs, present.acquireMs,
+                present.presentCallNanos != 0 ? MsSince(trace.start, present.presentCallNanos) : 0.0,
+                present.acquireStartNanos != 0 ? MsSince(trace.start, present.acquireStartNanos) : 0.0,
+                present.contentNanos != 0 ? MsSince(trace.start, present.contentNanos) : 0.0);
     }
     if ((trace.frameIndex & 63) == 0) {
-        std::fflush(trace.frames);
-        std::fflush(trace.presents);
+        HandOff(trace);
     }
 }
 
@@ -244,8 +329,8 @@ void LogWindowExtras(Clock::time_point now) noexcept {
 
 void FlushTrace() noexcept {
     if (FrameTrace* trace = Trace()) {
-        std::fflush(trace->frames);
-        std::fflush(trace->presents);
+        HandOff(*trace);
+        WritePending(*trace);
     }
 }
 
