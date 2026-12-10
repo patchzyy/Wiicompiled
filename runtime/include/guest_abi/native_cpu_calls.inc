@@ -43,6 +43,19 @@ extern "C" void GX__SetNumTevStages_801722a8(uint32_t n);
 extern "C" void GX__SetBlendMode_8017277c(uint32_t t, uint32_t s, uint32_t d, uint32_t op);
 extern "C" void GX__LoadPosMtxImm_8017310c(uint32_t ma, uint32_t id);
 extern "C" void GX__SetCurrentMtx_80173214(uint32_t id);
+extern "C" void GX__SetArray_8016e32c(uint32_t a, uint32_t ba, uint32_t str);
+extern "C" void GX__SetCoPlanar_8016f3e0(uint32_t en);
+extern "C" void GX__SetAlphaCompare_80172088(uint32_t c0, uint32_t r0, uint32_t op, uint32_t c1, uint32_t r1);
+extern "C" void GX__SetColorUpdate_801727cc(uint32_t en);
+extern "C" void GX__SetAlphaUpdate_801727f8(uint32_t en);
+extern "C" void GX__SetZMode_80172824(uint32_t ce, uint32_t f, uint32_t ue);
+extern "C" void GX__SetZCompLoc_80172858(uint32_t bt);
+extern "C" void GX__SetDither_80172930(uint32_t d);
+extern "C" void GX__LoadPosMtxIndx_8017315c(uint32_t mi, uint32_t id);
+extern "C" void GX__LoadNrmMtxImm_80173188(uint32_t ma, uint32_t id);
+extern "C" void GX__LoadNrmMtxIndx3x3_801731e0(uint32_t mi, uint32_t id);
+extern "C" void GX__LoadTexMtxImm_80173234(uint32_t ma, uint32_t id, uint32_t t);
+extern "C" void GX__SetClipMode_8017351c(uint32_t m);
 extern "C" int32_t OS__DisableInterrupts_801a65ac();
 extern "C" int32_t OS__EnableInterrupts_801a65c0();
 extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level);
@@ -105,6 +118,19 @@ MKW_KNOWN_PURE_TYPED_NATIVE(801722A8, GX__SetNumTevStages_801722a8, cpu->gpr[3])
 MKW_KNOWN_PURE_TYPED_NATIVE(8017277C, GX__SetBlendMode_8017277c, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6]);
 MKW_KNOWN_PURE_TYPED_NATIVE(8017310C, GX__LoadPosMtxImm_8017310c, cpu->gpr[3], cpu->gpr[4]);
 MKW_KNOWN_PURE_TYPED_NATIVE(80173214, GX__SetCurrentMtx_80173214, cpu->gpr[3]);
+MKW_KNOWN_PURE_TYPED_NATIVE(8016E32C, GX__SetArray_8016e32c, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5]);
+MKW_KNOWN_PURE_TYPED_NATIVE(8016F3E0, GX__SetCoPlanar_8016f3e0, cpu->gpr[3]);
+MKW_KNOWN_PURE_TYPED_NATIVE(80172088, GX__SetAlphaCompare_80172088, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6], cpu->gpr[7]);
+MKW_KNOWN_PURE_TYPED_NATIVE(801727CC, GX__SetColorUpdate_801727cc, cpu->gpr[3]);
+MKW_KNOWN_PURE_TYPED_NATIVE(801727F8, GX__SetAlphaUpdate_801727f8, cpu->gpr[3]);
+MKW_KNOWN_PURE_TYPED_NATIVE(80172824, GX__SetZMode_80172824, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5]);
+MKW_KNOWN_PURE_TYPED_NATIVE(80172858, GX__SetZCompLoc_80172858, cpu->gpr[3]);
+MKW_KNOWN_PURE_TYPED_NATIVE(80172930, GX__SetDither_80172930, cpu->gpr[3]);
+MKW_KNOWN_PURE_TYPED_NATIVE(8017315C, GX__LoadPosMtxIndx_8017315c, cpu->gpr[3], cpu->gpr[4]);
+MKW_KNOWN_PURE_TYPED_NATIVE(80173188, GX__LoadNrmMtxImm_80173188, cpu->gpr[3], cpu->gpr[4]);
+MKW_KNOWN_PURE_TYPED_NATIVE(801731E0, GX__LoadNrmMtxIndx3x3_801731e0, cpu->gpr[3], cpu->gpr[4]);
+MKW_KNOWN_PURE_TYPED_NATIVE(80173234, GX__LoadTexMtxImm_80173234, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5]);
+MKW_KNOWN_PURE_TYPED_NATIVE(8017351C, GX__SetClipMode_8017351c, cpu->gpr[3]);
 
 #undef MKW_KNOWN_PURE_TYPED_NATIVE
 

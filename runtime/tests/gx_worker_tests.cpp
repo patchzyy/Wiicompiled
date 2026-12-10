@@ -83,6 +83,30 @@ protected:
     }
 };
 
+// The game thread's producer state must not share a cache line with anything the worker writes or
+// polls, or every FIFO write and record pays a cross-core miss.
+TEST(GxWorkerLayout, SharedRingStateKeepsItsOwnCacheLines) {
+    const auto line = [](const void* p) { return reinterpret_cast<uintptr_t>(p) / 64; };
+    const auto& s = GxWorker::detail::g_ringState;
+    const std::array<uintptr_t, 7> lines{line(&s.ring), line(&s.head), line(&s.tail), line(&s.consumerWaiting),
+                                         line(&s.waitTarget), line(&s.headMutex), line(&s.tailMutex)};
+    for (size_t i = 0; i < lines.size(); ++i) {
+        for (size_t j = i + 1; j < lines.size(); ++j) {
+            EXPECT_NE(lines[i], lines[j]) << i << " and " << j;
+        }
+    }
+    // Every producer field sits on the producer line(s), before the head.
+    for (const void* p : {static_cast<const void*>(&s.write), static_cast<const void*>(&s.published),
+                          static_cast<const void*>(&s.tailSeen), static_cast<const void*>(&s.fifoUsed),
+                          static_cast<const void*>(&s.fifoBytes)}) {
+        EXPECT_LT(line(p), line(&s.head));
+    }
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(&s) % 64, 0u);
+    EXPECT_EQ(sizeof(s) % 64, 0u);
+    EXPECT_EQ(&GxWorker::g_tail, &s.tail);
+    EXPECT_EQ(&GxWorker::g_headMutex, &s.headMutex);
+}
+
 TEST_F(GxWorkerTest, DoesNotNotifyBeforeTheRequestedTail) {
     Gate first;
     Gate last;
