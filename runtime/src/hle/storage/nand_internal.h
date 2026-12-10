@@ -62,7 +62,7 @@ void NandQueueIosCallback(uint32_t callbackPtr, int32_t result, uint32_t callbac
 // Async close completion: runs once `commit` is done, with its result.
 void NandQueueCommitCallback(uint32_t callbackPtr, uint32_t callbackArg,
                              std::shared_ptr<NandCommit::Pending> commit, uint32_t fileInfoPtr,
-                             uint8_t closedFlag);
+                             uint8_t closedFlag, int32_t fd);
 void LogNandWarning(const char* func, const char* fmt, ...);
 
 // An empty optional means continue opening normally; otherwise return the

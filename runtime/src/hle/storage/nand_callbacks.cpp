@@ -12,6 +12,7 @@ struct PendingNandCallback {
     std::shared_ptr<NandCommit::Pending> commit;
     uint32_t fileInfoPtr = 0;
     uint8_t closedFlag = 0;
+    int32_t fd = -1;
 };
 
 static std::mutex g_pendingNandCallbackMutex;
@@ -58,9 +59,9 @@ void NandQueueIosCallback(uint32_t callbackPtr, int32_t result, uint32_t command
 
 void NandQueueCommitCallback(uint32_t callbackPtr, uint32_t callbackArg,
                              std::shared_ptr<NandCommit::Pending> commit, uint32_t fileInfoPtr,
-                             uint8_t closedFlag) {
+                             uint8_t closedFlag, int32_t fd) {
     std::lock_guard<std::mutex> lock(g_pendingNandCallbackMutex);
-    g_pendingNandCallbacks.push_back({callbackPtr, 0, callbackArg, std::move(commit), fileInfoPtr, closedFlag});
+    g_pendingNandCallbacks.push_back({callbackPtr, 0, callbackArg, std::move(commit), fileInfoPtr, closedFlag, fd});
 }
 
 // Guest NAND callbacks can re-enter this drain: RFL's hidden-Mii loader chains one async
@@ -88,18 +89,22 @@ bool NandProcessPendingCallbacks(CpuContext* cpu, int maxToProcess) {
         PendingNandCallback cb{};
         {
             std::lock_guard<std::mutex> lock(g_pendingNandCallbackMutex);
-            // An unfinished commit also holds back the callbacks queued after it.
-            if (g_pendingNandCallbacks.empty() ||
-                (g_pendingNandCallbacks.front().commit &&
-                 !g_pendingNandCallbacks.front().commit->done.load(std::memory_order_acquire))) {
+            // An unfinished commit waits in place; IOS completes independent requests out of order.
+            const auto ready = std::find_if(g_pendingNandCallbacks.begin(), g_pendingNandCallbacks.end(),
+                                            [](const PendingNandCallback& pending) {
+                                                return !pending.commit ||
+                                                       pending.commit->done.load(std::memory_order_acquire);
+                                            });
+            if (ready == g_pendingNandCallbacks.end()) {
                 break;
             }
-            cb = std::move(g_pendingNandCallbacks.front());
-            g_pendingNandCallbacks.pop_front();
+            cb = std::move(*ready);
+            g_pendingNandCallbacks.erase(ready);
         }
         if (cb.commit) {
             cb.result = cb.commit->result;
-            if (cb.result == NAND_RESULT_OK) {
+            // A reopen of the same NANDFileInfo got a new fd and owns the flag now.
+            if (cb.result == NAND_RESULT_OK && static_cast<int32_t>(Memory::Read32(cb.fileInfoPtr)) == cb.fd) {
                 Memory::Write8(cb.fileInfoPtr + 0x8a, cb.closedFlag);
             }
         }

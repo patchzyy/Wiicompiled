@@ -188,8 +188,8 @@ std::shared_ptr<Pending> CommitAsync(Request request) {
     Worker& worker = TheWorker();
     {
         std::lock_guard lock(worker.mutex);
-        worker.outstanding.fetch_add(1, std::memory_order_acq_rel);
         worker.jobs.push_back({std::move(request), pending});
+        worker.outstanding.fetch_add(1, std::memory_order_acq_rel);
     }
     worker.work.notify_one();
     return pending;

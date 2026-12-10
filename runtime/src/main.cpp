@@ -1287,6 +1287,7 @@ static void AtExitHandler() {
     // below because the counters describe the whole session and are just as
     // interesting after a crash as after a clean exit.
     GuestFlat::LogFaultSummary();
+    PerfStats::FlushTrace();
 
     // Skip if already reported by another handler
     if (g_fatalErrorReported.load(std::memory_order_acquire)) {

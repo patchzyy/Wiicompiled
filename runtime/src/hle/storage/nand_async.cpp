@@ -220,7 +220,7 @@ static int32_t CloseFdAsync(const char* who, int32_t fd, bool missingFdIsError, 
         return NAND_RESULT_OK;
     }
     NandQueueCommitCallback(callbackPtr, commandBlockPtr, NandCommit::CommitAsync(std::move(*request)),
-                            fileInfoPtr, closedFlag);
+                            fileInfoPtr, closedFlag, fd);
     return NAND_RESULT_OK;
 }
 
