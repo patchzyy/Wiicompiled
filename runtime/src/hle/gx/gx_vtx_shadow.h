@@ -277,6 +277,23 @@ public:
         return drawn == 0 || size > kMaxWorkerCachedListBytes;
     }
 
+    // Starts loading the set Find will read for this list. A list's entry is touched about once per
+    // frame, so it is rarely still cached; issuing the load first overlaps the miss with the work
+    // done before the lookup.
+    void Prefetch(uint32_t addr, uint32_t size) const {
+#if defined(__GNUC__) || defined(__clang__)
+        if (!m_entries.empty()) {
+            const Entry* set = &m_entries[Set(addr, size) * kWays];
+            for (uint32_t way = 0; way < kWays; ++way) {
+                __builtin_prefetch(set + way);
+            }
+        }
+#else
+        (void)addr;
+        (void)size;
+#endif
+    }
+
     // The generation is sampled before the list is read, so a write landing after it misses.
     const Entry* Find(uint32_t addr, uint32_t size, uint64_t generation, uint32_t layout, const uint8_t* bytes) {
         if (m_entries.empty()) {
@@ -459,6 +476,7 @@ public:
         if (!m_valid) {
             return;
         }
+        m_memo.Prefetch(addr, size);
         const uint64_t generation = GxGuestWrite::GenerationForRange(addr, size);
         const auto* bytes = static_cast<const uint8_t*>(GuestToHostPtr(addr, size));
         const uint32_t layout = LayoutKey();

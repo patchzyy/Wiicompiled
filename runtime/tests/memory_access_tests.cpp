@@ -7,10 +7,12 @@
 #include "system_bridge.h"
 
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -197,6 +199,11 @@ void TestDeferredRanges() {
             "deferred registration accepted an empty range");
     Require(Memory::RegisterDeferredRead(0x80000100u, 4, nullptr, &calls) == 0,
             "deferred registration accepted no callback");
+    Require(Memory::RegisterDeferredRead(0xCC008000u, 32, CountRead, &calls) == 0,
+            "deferred registration accepted the GX gather window");
+    Require(Memory::RegisterDeferredRead(0xCBFFFFFCu, 8, CountRead, &calls) == 0 &&
+                Memory::RegisterDeferredRead(0xCDFFFFFCu, 8, CountRead, &calls) == 0,
+            "deferred registration accepted a range overlapping the MMIO window");
     Require(Memory::RegisterDeferredRead(0x80000100u, 4, CountRead, &calls) != 0,
             "valid deferred registration failed");
     Require(!MemoryInline::ResolveDeferredReads(0x80000001u, SIZE_MAX) && calls == 0,
@@ -432,6 +439,8 @@ bool OldSpanNeedsPolicy(uint32_t address, uint32_t length) {
 
 uint8_t* OldResolveRangeHost(uint32_t start, uint32_t length, bool needsWrite) {
     if (length == 0 || length > MemoryInline::kPageSize || start > UINT32_MAX - (length - 1)) return nullptr;
+    // Hosts with pages larger than 4 KiB keep every resolved access on the checked path.
+    if (GuestFlat::RequiresCheckedAccess()) return nullptr;
     if (needsWrite && (MemoryInline::FlatWriteNeedsPolicy(start) ||
                        MemoryInline::FlatWriteNeedsPolicy(start + (length - 1))))
         return nullptr;
@@ -528,8 +537,10 @@ void CompareWrite(uint32_t address, NewWrite newWrite, OldWrite oldWrite, const 
     const WriteOutcome expected = RunWrite(address, oldWrite);
     const WriteOutcome actual = RunWrite(address, newWrite);
     if (!(actual == expected)) {
-        std::cerr << what << " differs at 0x" << std::hex << address << std::dec << '\n';
-        throw std::runtime_error("split store differs from the original tiers");
+        // std::cerr may be silenced here, so the case travels in the exception.
+        char where[16];
+        std::snprintf(where, sizeof(where), "0x%08X", address);
+        throw std::runtime_error(std::string(what) + " split store differs from the original tiers at " + where);
     }
 }
 

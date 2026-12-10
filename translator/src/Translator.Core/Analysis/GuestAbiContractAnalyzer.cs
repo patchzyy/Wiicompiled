@@ -170,7 +170,8 @@ public static class GuestAbiContractAnalyzer
                 {
                     boundaryFlags |= GuestHelperEffectCatalog.Analyze(helperCall).BoundaryFlags;
                 }
-                if (instruction is IrIndirectCall or IrIndirectJump or IrUndefined)
+                // A jump table whose bound was guessed can leave through its default dispatch to any target.
+                if (instruction is IrIndirectCall or IrIndirectJump or IrJumpTable { BoundIsGuessed: true } or IrUndefined)
                 {
                     boundaryFlags |= GuestCallBoundaryFlags.RequiresCompleteContext;
                 }
