@@ -1072,4 +1072,98 @@ TEST_F(RuntimeVtxShadowTest, BurstsSplitAnywhereFrameLikeTheParser) {
     tracker.FifoBytes(longXf.data(), static_cast<u32>(longXf.size()));
     EXPECT_FALSE(tracker.Valid());
 }
+TEST_F(RuntimeVtxShadowTest, RepeatedCpLoadsAreAppliedAgainAfterOtherWrites) {
+    // A load of the value its register's fields were last loaded with leaves them alone, so the
+    // copy may skip it, but not once anything else has written those fields since.
+    struct Load {
+        u8 reg;
+        u32 value;
+    };
+    const std::vector<Load> loads{{0x50, static_cast<u32>(GX_INDEX8) << 9},
+                                  {0x70, 1u | (static_cast<u32>(GX_S16) << 1) | (4u << 4)},
+                                  {0x80, 1u | (static_cast<u32>(GX_U16) << 1) | (6u << 4)},
+                                  {0x90, 3u | (1u << 5) | (static_cast<u32>(GX_S8) << 6)}};
+    struct Write {
+        const char* name;
+        std::function<void(Tracker&)> apply;
+    };
+    uint32_t listOffset = 0x900;
+    const std::vector<Write> writes{
+        {"descriptor setter",
+         [](Tracker& t) {
+             t.SetVtxDesc(GX_VA_POS, GX_DIRECT);
+             GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_POS, GX_DIRECT);
+         }},
+        {"clear",
+         [](Tracker& t) {
+             t.ClearVtxDesc();
+             GxVtxShadow::ApplyClearVtxDesc(g_hleGxState.vtxDesc);
+         }},
+        {"format setter",
+         [](Tracker& t) {
+             for (u32 attr : {GX_VA_POS, GX_VA_TEX1, GX_VA_TEX4, GX_VA_TEX5}) {
+                 t.SetVtxAttrFmt(GX_VTXFMT0, attr, GX_POS_XY, GX_F32, 0);
+                 GxVtxShadow::ApplySetVtxAttrFmt(g_hleGxState.vtxAttrFmt, GX_VTXFMT0, attr, GX_POS_XY, GX_F32, 0);
+             }
+         }},
+        {"list",
+         [&listOffset](Tracker& t) {
+             std::vector<u8> list;
+             Append(list, CpLoad(0x50, static_cast<u32>(GX_INDEX16) << 9));
+             Append(list, CpLoad(0x70, 0));
+             Append(list, CpLoad(0x80, 0));
+             Append(list, CpLoad(0x90, 0));
+             listOffset += 0x20;
+             t.CallGuestDisplayList(PlaceList(listOffset, list), static_cast<u32>(list.size()));
+             GxCpDecode::ApplyCpRegWrite(0x50, static_cast<u32>(GX_INDEX16) << 9);
+             GxCpDecode::ApplyCpRegWrite(0x70, 0);
+             GxCpDecode::ApplyCpRegWrite(0x80, 0);
+             GxCpDecode::ApplyCpRegWrite(0x90, 0);
+         }},
+        {"resync",
+         [](Tracker& t) {
+             GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_POS, GX_INDEX16);
+             for (u32 attr : {GX_VA_POS, GX_VA_TEX1, GX_VA_TEX4, GX_VA_TEX5}) {
+                 GxVtxShadow::ApplySetVtxAttrFmt(g_hleGxState.vtxAttrFmt, GX_VTXFMT0, attr, GX_POS_XY, GX_F32, 0);
+             }
+             resync(t);
+         }},
+    };
+    for (bool viaList : {false, true}) {
+        for (const auto& write : writes) {
+            SCOPED_TRACE(testing::Message() << write.name << (viaList ? " remembered list" : " gather pipe"));
+            reset_runtime();
+            program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+            Tracker tracker;
+            resync(tracker);
+            std::vector<u8> list;
+            for (const auto& load : loads) {
+                Append(list, CpLoad(load.reg, load.value));
+            }
+            const uint32_t listAddr = PlaceList(0x700, list);
+            const auto loadAll = [&] {
+                if (viaList) {
+                    tracker.CallGuestDisplayList(listAddr, static_cast<u32>(list.size()));
+                    for (const auto& load : loads) {
+                        GxCpDecode::ApplyCpRegWrite(load.reg, load.value);
+                    }
+                } else {
+                    burst(tracker, list);
+                }
+            };
+            loadAll();
+            loadAll();
+            expect_matches_worker(tracker);
+            write.apply(tracker);
+            expect_matches_worker(tracker);
+            loadAll();
+            expect_matches_worker(tracker);
+            EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX8);
+            EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_POS].type, GX_S16);
+            EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_TEX1].frac, 6u);
+            EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_TEX4].frac, 3u);
+            EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_TEX5].type, GX_S8);
+        }
+    }
+}
 } // namespace

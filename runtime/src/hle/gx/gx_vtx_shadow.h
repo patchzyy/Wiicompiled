@@ -415,6 +415,7 @@ public:
         std::memcpy(m_vtxAttrFmt, fmts, sizeof(m_vtxAttrFmt));
         m_valid = true;
         TablesChanged(kAllRows);
+        m_knownLoads = 0;
         ResetParser(parserIdle);
     }
 
@@ -556,7 +557,11 @@ public:
             return;
         }
         if (m_payloadBytes == 0) {
-            if (!ApplyListToVtxTables(m_vtxDesc, m_vtxAttrFmt, bytes, size, walk)) {
+            const bool framed = ApplyListToVtxTables(m_vtxDesc, m_vtxAttrFmt, bytes, size, walk);
+            if (walk.writes != 0) {
+                m_knownLoads = 0;
+            }
+            if (!framed) {
                 Invalidate();
             } else if (walk.changed) {
                 TablesChanged(walk.changedRows);
@@ -570,6 +575,9 @@ public:
         if (!ApplyListToVtxTables(m_vtxDesc, m_vtxAttrFmt, bytes, size, walk) ||
             std::memcmp(desc, m_vtxDesc, sizeof(desc)) != 0 || std::memcmp(fmts, m_vtxAttrFmt, sizeof(fmts)) != 0) {
             Invalidate();
+        }
+        if (walk.writes != 0) {
+            m_knownLoads = 0;
         }
     }
 
@@ -630,10 +638,7 @@ private:
         const uint8_t cmd = bytes[0];
         const uint8_t opcode = cmd & GxCmd::GX_OPCODE_MASK_CMD;
         if (opcode == GxCmd::GX_LOAD_CP_REG_CMD) {
-            const uint8_t reg = bytes[1];
-            if (GxCpDecode::ApplyVtxTableCpReg(m_vtxDesc, m_vtxAttrFmt, reg, GxStream::ReadBE32(bytes + 2))) {
-                TablesChanged(RowsForVtxTableCpReg(reg));
-            }
+            ApplyCpLoad(bytes[1], GxStream::ReadBE32(bytes + 2));
         } else if (opcode == GxCmd::GX_CMD_CALL_DL_CMD) {
             // The parser calls the list in place, then carries on with an empty buffer.
             const uint32_t addr = GxStream::ReadBE32(bytes + 1);
@@ -666,10 +671,7 @@ private:
             return false;
         }
         for (uint32_t i = 0; i < entry.writes; ++i) {
-            const uint8_t reg = entry.writeRegs[i];
-            if (GxCpDecode::ApplyVtxTableCpReg(m_vtxDesc, m_vtxAttrFmt, reg, entry.writeValues[i])) {
-                TablesChanged(RowsForVtxTableCpReg(reg));
-            }
+            ApplyCpLoad(entry.writeRegs[i], entry.writeValues[i]);
         }
         return true;
     }
@@ -690,6 +692,47 @@ private:
     void TablesChanged(uint32_t rows) {
         m_listSized = 0;
         m_dirtyRows |= rows;
+    }
+
+    // Index of a decoded VCD/VAT register among m_knownLoads, or -1.
+    static int KnownLoadIndex(uint8_t reg) {
+        if (reg == 0x50) return 0;
+        if (reg == 0x60) return 1;
+        const uint32_t vf = reg & 0x0Fu;
+        if (vf >= 8) return -1;
+        if ((reg & 0xF0u) == 0x70) return static_cast<int>(2 + vf);
+        if ((reg & 0xF0u) == 0x80) return static_cast<int>(10 + vf);
+        if ((reg & 0xF0u) == 0x90) return static_cast<int>(18 + vf);
+        return -1;
+    }
+
+    // The loads whose registers' fields still hold what the load decoded to, by the rows a setter
+    // may write: the descriptor's for VCD_LO and VCD_HI, a format's for its VAT_A/B/C.
+    static uint32_t KnownLoadsOfRows(uint32_t rows) {
+        uint32_t loads = (rows & kDescRow) != 0 ? 0x3u : 0u;
+        for (uint32_t vf = 0; vf < 8; ++vf) {
+            if ((rows & FormatRow(vf)) != 0) {
+                loads |= (1u << (2 + vf)) | (1u << (10 + vf)) | (1u << (18 + vf));
+            }
+        }
+        return loads;
+    }
+
+    // A VCD/VAT CP load. Each register decodes to its own fields, a function of the value alone,
+    // and no two registers share a field; a load of the value the fields last decoded from, with
+    // nothing written to them since, leaves them as they are.
+    void ApplyCpLoad(uint8_t reg, uint32_t value) {
+        const int known = KnownLoadIndex(reg);
+        if (known >= 0 && (m_knownLoads & (1u << known)) != 0 && m_knownValues[known] == value) {
+            return;
+        }
+        if (GxCpDecode::ApplyVtxTableCpReg(m_vtxDesc, m_vtxAttrFmt, reg, value)) {
+            TablesChanged(RowsForVtxTableCpReg(reg));
+        }
+        if (known >= 0) {
+            m_knownLoads |= 1u << known;
+            m_knownValues[known] = value;
+        }
     }
 
     // A hash of the whole layout, so a memo hit needs the layout the worker's cache needs. It is
@@ -735,6 +778,7 @@ private:
     void LayoutChanged(uint32_t rows) {
         if (rows != 0) {
             TablesChanged(rows);
+            m_knownLoads &= ~KnownLoadsOfRows(rows);
         }
         if (m_payloadBytes != 0) {
             m_payloadBytes = 0;
@@ -760,6 +804,9 @@ private:
     uint64_t m_rowHashes[9]{};
     uint32_t m_layoutKey = 0;
     uint32_t m_dirtyRows = kAllRows;
+    // The VCD/VAT loads applied last whose fields nothing else has written since (KnownLoadIndex).
+    uint32_t m_knownLoads = 0;
+    uint32_t m_knownValues[26]{};
     ListMemo m_memo;
 };
 
