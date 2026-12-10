@@ -144,6 +144,30 @@ if(MKW_PLATFORM_WINDOWS)
     add_test(NAME mkw_state_free_abi_tests COMMAND mkw_state_free_abi_tests)
 endif()
 
+add_executable(mkw_direct_indirect_dispatch_tests "${MKW_TEST_RUNTIME_DIR}/tests/direct_indirect_dispatch_tests.cpp")
+target_include_directories(mkw_direct_indirect_dispatch_tests PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
+target_compile_features(mkw_direct_indirect_dispatch_tests PRIVATE cxx_std_17)
+add_test(NAME mkw_direct_indirect_dispatch_tests COMMAND mkw_direct_indirect_dispatch_tests)
+
+add_executable(mkw_indirect_dispatch_registry_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/indirect_dispatch_registry_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
+target_include_directories(mkw_indirect_dispatch_registry_tests PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
+target_compile_features(mkw_indirect_dispatch_registry_tests PRIVATE cxx_std_17)
+set_target_properties(mkw_indirect_dispatch_registry_tests PROPERTIES UNITY_BUILD OFF)
+add_test(NAME mkw_indirect_dispatch_registry_tests COMMAND mkw_indirect_dispatch_registry_tests)
+add_executable(mkw_indirect_dispatch_registry_crosscheck_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/indirect_dispatch_registry_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
+target_include_directories(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
+target_compile_features(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE cxx_std_17)
+target_compile_definitions(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE MKW_INDIRECT_DISPATCH_CROSSCHECK)
+set_target_properties(mkw_indirect_dispatch_registry_crosscheck_tests PROPERTIES UNITY_BUILD OFF)
+add_test(NAME mkw_indirect_dispatch_registry_crosscheck_tests COMMAND mkw_indirect_dispatch_registry_crosscheck_tests)
+
 add_executable(mkw_u8_archive_tests "${MKW_TEST_RUNTIME_DIR}/tests/u8_archive_tests.cpp")
 target_include_directories(mkw_u8_archive_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
 target_compile_features(mkw_u8_archive_tests PRIVATE cxx_std_17)
