@@ -276,7 +276,6 @@ static void CheckU8PairStores() {
     }
 }
 
-// The single range check must reject exactly what the old wrap check plus two MMIO checks rejected.
 // psq_st w=0 float of a scalar-held FPR: the Scalar helpers must write the bytes the generic
 // path writes for PPC_PsFromScalarInline(x), on the direct host route and the checked fallback.
 static uint64_t ScalarStoreBytes(bool scalarHelper, bool stack, double x) {
@@ -342,6 +341,7 @@ static void CheckScalarPairStores() {
     }
 }
 
+// The single range check must reject exactly what the old wrap check plus two MMIO checks rejected.
 static void CheckPsqWriteSlowPathRange() {
     const auto old = [](uint32_t addr) {
         const auto mmio = [](uint32_t a) { return (a & 0xFE000000u) == 0xCC000000u; };
