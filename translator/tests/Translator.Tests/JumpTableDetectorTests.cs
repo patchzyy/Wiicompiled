@@ -17,6 +17,7 @@ public class JumpTableDetectorTests
         var ordered = new List<PpcInstruction>
         {
             PpcInstruction.Synthetic(baseAddr + 0x00, 0, "cmplwi", new PpcOperand[] { new PpcRegisterOperand("r3", 3), new PpcImmediateOperand(2) }),
+            PpcInstruction.Synthetic(baseAddr + 0x02, 0, "bgt", new PpcOperand[] { new PpcBranchTargetOperand(baseAddr + 0x80) }, [baseAddr + 0x80], isConditional: true),
             PpcInstruction.Synthetic(baseAddr + 0x04, 0, "slwi", new PpcOperand[] { new PpcRegisterOperand("r3", 3), new PpcRegisterOperand("r3", 3), new PpcImmediateOperand(2) }),
             PpcInstruction.Synthetic(baseAddr + 0x08, 0, "lis", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(unchecked((short)0x8000)) }),
             PpcInstruction.Synthetic(baseAddr + 0x0C, 0, "addi", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(0x0100) }),
@@ -45,6 +46,123 @@ public class JumpTableDetectorTests
         Assert.True(recognized);
         Assert.Equal(new uint[] { baseAddr + 0x40, baseAddr + 0x50, baseAddr + 0x60 }, targets);
         Assert.False(boundIsGuessed);
+    }
+
+    [Fact]
+    public void TreatsCompareWithoutGuardBranchAsGuessedBound()
+    {
+        const uint baseAddr = 0x80000000;
+        const uint tableAddr = 0x80000100;
+        var ordered = new List<PpcInstruction>
+        {
+            PpcInstruction.Synthetic(baseAddr + 0x00, 0, "cmplwi", new PpcOperand[] { new PpcRegisterOperand("r3", 3), new PpcImmediateOperand(2) }),
+            PpcInstruction.Synthetic(baseAddr + 0x04, 0, "slwi", new PpcOperand[] { new PpcRegisterOperand("r3", 3), new PpcRegisterOperand("r3", 3), new PpcImmediateOperand(2) }),
+            PpcInstruction.Synthetic(baseAddr + 0x08, 0, "lis", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(unchecked((short)0x8000)) }),
+            PpcInstruction.Synthetic(baseAddr + 0x0C, 0, "addi", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(0x0100) }),
+            PpcInstruction.Synthetic(baseAddr + 0x10, 0, "lwzx", new PpcOperand[] { new PpcRegisterOperand("r0", 0), new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r3", 3) }),
+            PpcInstruction.Synthetic(baseAddr + 0x14, 0, "mtctr", new PpcOperand[] { new PpcRegisterOperand("r0", 0) }),
+            PpcInstruction.Synthetic(baseAddr + 0x18, 0, "bctr", System.Array.Empty<PpcOperand>(), isReturn: false, isCall: false, isConditional: false),
+        };
+
+        var indexByAddress = BuildIndex(ordered);
+
+        var image = TranslatorCppTestHarness.CreateImage(
+            (tableAddr + 0x00, baseAddr + 0x40),
+            (tableAddr + 0x04, baseAddr + 0x50),
+            (tableAddr + 0x08, baseAddr + 0x60));
+
+        var recognized = JumpTableDetector.TryRecognize(
+            ordered,
+            indexByAddress,
+            baseAddr + 0x18,
+            baseAddr,
+            baseAddr + 0x100,
+            image,
+            out var targets,
+            out var boundIsGuessed);
+
+        Assert.True(recognized);
+        Assert.Equal(new uint[] { baseAddr + 0x40, baseAddr + 0x50, baseAddr + 0x60 }, targets);
+        Assert.True(boundIsGuessed);
+    }
+
+    [Fact]
+    public void TreatsSignedCompareAsGuessedBound()
+    {
+        const uint baseAddr = 0x80000000;
+        const uint tableAddr = 0x80000100;
+        var ordered = new List<PpcInstruction>
+        {
+            PpcInstruction.Synthetic(baseAddr + 0x00, 0, "cmpwi", new PpcOperand[] { new PpcRegisterOperand("r3", 3), new PpcImmediateOperand(2) }),
+            PpcInstruction.Synthetic(baseAddr + 0x02, 0, "bgt", new PpcOperand[] { new PpcBranchTargetOperand(baseAddr + 0x80) }, [baseAddr + 0x80], isConditional: true),
+            PpcInstruction.Synthetic(baseAddr + 0x04, 0, "slwi", new PpcOperand[] { new PpcRegisterOperand("r3", 3), new PpcRegisterOperand("r3", 3), new PpcImmediateOperand(2) }),
+            PpcInstruction.Synthetic(baseAddr + 0x08, 0, "lis", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(unchecked((short)0x8000)) }),
+            PpcInstruction.Synthetic(baseAddr + 0x0C, 0, "addi", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(0x0100) }),
+            PpcInstruction.Synthetic(baseAddr + 0x10, 0, "lwzx", new PpcOperand[] { new PpcRegisterOperand("r0", 0), new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r3", 3) }),
+            PpcInstruction.Synthetic(baseAddr + 0x14, 0, "mtctr", new PpcOperand[] { new PpcRegisterOperand("r0", 0) }),
+            PpcInstruction.Synthetic(baseAddr + 0x18, 0, "bctr", System.Array.Empty<PpcOperand>(), isReturn: false, isCall: false, isConditional: false),
+        };
+
+        var indexByAddress = BuildIndex(ordered);
+
+        var image = TranslatorCppTestHarness.CreateImage(
+            (tableAddr + 0x00, baseAddr + 0x40),
+            (tableAddr + 0x04, baseAddr + 0x50),
+            (tableAddr + 0x08, baseAddr + 0x60));
+
+        var recognized = JumpTableDetector.TryRecognize(
+            ordered,
+            indexByAddress,
+            baseAddr + 0x18,
+            baseAddr,
+            baseAddr + 0x100,
+            image,
+            out var targets,
+            out var boundIsGuessed);
+
+        Assert.True(recognized);
+        Assert.Equal(new uint[] { baseAddr + 0x40, baseAddr + 0x50, baseAddr + 0x60 }, targets);
+        Assert.True(boundIsGuessed);
+    }
+
+    [Fact]
+    public void TreatsGuardOnRewrittenCrFieldAsGuessedBound()
+    {
+        const uint baseAddr = 0x80000000;
+        const uint tableAddr = 0x80000100;
+        var ordered = new List<PpcInstruction>
+        {
+            PpcInstruction.Synthetic(baseAddr + 0x00, 0, "cmplwi", new PpcOperand[] { new PpcRegisterOperand("r3", 3), new PpcImmediateOperand(2) }),
+            PpcInstruction.Synthetic(baseAddr + 0x01, 0, "cmplwi", new PpcOperand[] { new PpcRegisterOperand("r4", 4), new PpcImmediateOperand(9) }),
+            PpcInstruction.Synthetic(baseAddr + 0x02, 0, "bgt", new PpcOperand[] { new PpcBranchTargetOperand(baseAddr + 0x80) }, [baseAddr + 0x80], isConditional: true),
+            PpcInstruction.Synthetic(baseAddr + 0x04, 0, "slwi", new PpcOperand[] { new PpcRegisterOperand("r3", 3), new PpcRegisterOperand("r3", 3), new PpcImmediateOperand(2) }),
+            PpcInstruction.Synthetic(baseAddr + 0x08, 0, "lis", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(unchecked((short)0x8000)) }),
+            PpcInstruction.Synthetic(baseAddr + 0x0C, 0, "addi", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(0x0100) }),
+            PpcInstruction.Synthetic(baseAddr + 0x10, 0, "lwzx", new PpcOperand[] { new PpcRegisterOperand("r0", 0), new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r3", 3) }),
+            PpcInstruction.Synthetic(baseAddr + 0x14, 0, "mtctr", new PpcOperand[] { new PpcRegisterOperand("r0", 0) }),
+            PpcInstruction.Synthetic(baseAddr + 0x18, 0, "bctr", System.Array.Empty<PpcOperand>(), isReturn: false, isCall: false, isConditional: false),
+        };
+
+        var indexByAddress = BuildIndex(ordered);
+
+        var image = TranslatorCppTestHarness.CreateImage(
+            (tableAddr + 0x00, baseAddr + 0x40),
+            (tableAddr + 0x04, baseAddr + 0x50),
+            (tableAddr + 0x08, baseAddr + 0x60));
+
+        var recognized = JumpTableDetector.TryRecognize(
+            ordered,
+            indexByAddress,
+            baseAddr + 0x18,
+            baseAddr,
+            baseAddr + 0x100,
+            image,
+            out var targets,
+            out var boundIsGuessed);
+
+        Assert.True(recognized);
+        Assert.Equal(new uint[] { baseAddr + 0x40, baseAddr + 0x50, baseAddr + 0x60 }, targets);
+        Assert.True(boundIsGuessed);
     }
 
     [Fact]

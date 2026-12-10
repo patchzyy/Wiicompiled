@@ -400,7 +400,10 @@ internal static class JumpTableDetector
             {
                 if (compared == tracked)
                 {
+                    // The compare alone does not limit the index. Only a guard branch that
+                    // leaves on greater than proves the cases reached here are 0..bound.
                     upperBound = bound;
+                    guessed = !IsGuardedByBranch(ordered, i, startIndex);
                     return true;
                 }
                 continue;
@@ -447,6 +450,60 @@ internal static class JumpTableDetector
 
         upperBound = 0;
         return false;
+    }
+
+    // An unsigned compare followed by "bgt" on the same CR field, with nothing in between
+    // that could rewrite that field. Signed compares let negative indexes through.
+    private static bool IsGuardedByBranch(IReadOnlyList<PpcInstruction> ordered, int compareIndex, int loadIndex)
+    {
+        var compare = ordered[compareIndex];
+        if (compare.Mnemonic != "cmplwi")
+        {
+            return false;
+        }
+
+        var field = CrFieldOf(compare);
+        for (var i = compareIndex + 1; i < loadIndex; i++)
+        {
+            var ins = ordered[i];
+            if (ins.IsCall || ins.IsReturn || ins.IsUnconditionalBranch)
+            {
+                return false;
+            }
+
+            // The decoder flags compares as conditional too, so look at CR writers first.
+            if (MayWriteCr(ins))
+            {
+                if (ins.Mnemonic.StartsWith("cmp", StringComparison.Ordinal) && CrFieldOf(ins) != field)
+                {
+                    continue;
+                }
+
+                return false;
+            }
+
+            if (ins.IsConditionalBranch && ins.BranchTargets.Count > 0 &&
+                ins.Mnemonic == "bgt" && CrFieldOf(ins) == field)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int CrFieldOf(PpcInstruction ins) =>
+        ins.Operands.Count > 0 && ins.Operands[0] is PpcConditionRegisterOperand cr ? cr.BitIndex / 4 : 0;
+
+    private static bool MayWriteCr(PpcInstruction ins)
+    {
+        var mnemonic = ins.Mnemonic;
+        return mnemonic.EndsWith('.') ||
+               mnemonic.StartsWith("cmp", StringComparison.Ordinal) ||
+               mnemonic.StartsWith("fcmp", StringComparison.Ordinal) ||
+               mnemonic.StartsWith("mtcr", StringComparison.Ordinal) ||
+               mnemonic.StartsWith("mcr", StringComparison.Ordinal) ||
+               mnemonic.StartsWith("cr", StringComparison.Ordinal);
     }
 
     // Copies, sign extensions and left shifts (slwi, clrlwi, clrlslwi) keep a bound on
