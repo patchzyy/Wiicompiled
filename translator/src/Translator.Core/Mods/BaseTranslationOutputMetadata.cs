@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using Translator.Core.Build;
 using Translator.Core.IO;
 using Translator.Core.Translation;
 using Translator.Core.Loading;
@@ -15,7 +16,14 @@ public sealed record BaseTranslationOutputMetadata(
     TranslationQualityMetadata Quality,
     IReadOnlyList<BaseTranslationFunctionMetadata> Functions,
     string? SourceBundlePath = null,
-    IReadOnlyList<BaseTranslationModPatchAwareness>? ModPatchAwareness = null)
+    IReadOnlyList<BaseTranslationModPatchAwareness>? ModPatchAwareness = null,
+    /// <summary>
+    /// Whole-program GQR facts the base code was specialized on (key to value, e.g. gqr0 = 0).
+    /// A mod translation must enforce them on its own code, since a mod write breaking one would
+    /// silently miscompute every specialized base psq_l/psq_st. Absent in older metadata, whose
+    /// base assumed nothing.
+    /// </summary>
+    IReadOnlyDictionary<string, uint>? GqrInvariants = null)
 {
     public const string CurrentFormat = "mkw-base-translation-output";
     public const int CurrentFormatVersion = 2;
@@ -25,7 +33,8 @@ public sealed record BaseTranslationOutputMetadata(
         TranslationQualityMetadata quality,
         string? translationIdentityHash = null,
         string? sourceBundlePath = null,
-        IReadOnlyList<BaseTranslationModPatchAwareness>? modPatchAwareness = null)
+        IReadOnlyList<BaseTranslationModPatchAwareness>? modPatchAwareness = null,
+        IReadOnlyDictionary<string, uint>? gqrInvariants = null)
     {
         var ordered = functions
             .OrderBy(function => function.RelativePath, StringComparer.Ordinal)
@@ -52,7 +61,12 @@ public sealed record BaseTranslationOutputMetadata(
             quality,
             ordered,
             sourceBundlePath,
-            modPatchAwareness);
+            modPatchAwareness,
+            gqrInvariants is { Count: > 0 }
+                ? new SortedDictionary<string, uint>(
+                    gqrInvariants.ToDictionary(static pair => pair.Key.ToLowerInvariant(), static pair => pair.Value),
+                    StringComparer.Ordinal)
+                : null);
     }
 
     public void RequireReleaseEligible(string source)
@@ -160,7 +174,8 @@ public sealed record BaseTranslationFunctionMetadata(
             registration.NonvolatileFprWriteMask,
             directCalls,
             string.IsNullOrWhiteSpace(abiComment) ? null : abiComment,
-            translation.Ssa.Function.Blocks.Sum(block => block.Instructions.Count));
+            translation.Ssa.Function.Blocks.Sum(block => block.Instructions.Count),
+            TranslatedBuildShardEmitter.DefinesTranslatedBody(translation.CxxCode, registration.Symbol));
 
         return new BaseTranslationFunctionMetadata(
             relativePath,
@@ -181,7 +196,10 @@ public sealed record BaseTranslationFunctionBuildMetadata(
     uint NonvolatileFprWriteMask,
     IReadOnlyList<uint> DirectCallDependencies,
     string? GuestAbiComment,
-    int EstimatedIrInstructions);
+    int EstimatedIrInstructions,
+    // The source defines MKW_TRANSLATED_BODY(Symbol) beside its public entry. Absent in older
+    // metadata, whose sources may predate translated bodies and keep the public symbol.
+    bool HasTranslatedBody = false);
 
 public static class BaseTranslationOutputMetadataFile
 {

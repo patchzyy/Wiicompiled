@@ -108,6 +108,10 @@ public sealed partial class CxxLinearCodeGenerator
                     {
                         sb.AppendLine($"{pad}{dest} = {GuestLoadHelper(load.SizeBytes, isFloat: false)}({RemapAddress(load.Address, types, localConstants, linkedAddressRemap)});");
                     }
+                    if (_flatReadStoreProofs?.IsWitness(load) == true)
+                    {
+                        sb.AppendLine($"{pad}MemoryInline::FlatReadWitness({dest});");
+                    }
                     if (IsFloatRegister(load.Destination))
                     {
                         localPaired[GetRegisterBaseName(load.Destination)] = false;
@@ -143,9 +147,13 @@ public sealed partial class CxxLinearCodeGenerator
                     var provenRamStore = !resumableBody &&
                         TryGetKnownEffectiveAddress(store.Address, knownConstants, out var knownStoreAddress) &&
                         IsProvenRamStore(knownStoreAddress, store.SizeBytes);
+                    // An earlier flat load of the identical address in this block rules out MMIO.
+                    var afterReadStore = !provenRamStore && _flatReadStoreProofs?.IsProven(store) == true;
                     string StoreHelper(int sizeBytes, bool isFloat) => provenRamStore
                         ? FlatWriteRamHelper(Bits(sizeBytes), isFloat)
-                        : GuestStoreHelper(sizeBytes, isFloat);
+                        : afterReadStore
+                            ? FlatWriteAfterReadHelper(Bits(sizeBytes), isFloat)
+                            : GuestStoreHelper(sizeBytes, isFloat);
 
                     // stfs of a rounded single narrows with a host float conversion (ConvertPpcKnownSingleToSingleBits).
                     var knownSingleSuffix = isFloatStore && store.SizeBytes == 4 && IsRoundedSingleOperand(store.Source, localPaired)

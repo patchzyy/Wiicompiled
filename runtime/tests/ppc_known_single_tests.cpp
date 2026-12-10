@@ -156,6 +156,42 @@ int CheckSingleMultiplier(const std::vector<double>& loaded, bool niActive)
     return failures;
 }
 
+// Why lfs results stay on the generic forms. With FPSCR[NI] clear the known-single forms are exact
+// for lfs operands too (single subnormals, -0.0, quiet and signaling NaNs with payloads included),
+// so a proof that NI is clear would let lfs-fed chains use them. MKW sets NI at boot (OS::Init calls
+// PPCSetFpNonIEEEMode), and with NI set the host DAZ reads a single subnormal operand as zero:
+// 0x00400000 + 0x00C00000 is 2^-127 + 1.5 * 2^-126 = 2^-125, so the generic form gives 0x01000000
+// while the known-single form gives 0x00C00000 (above FLT_MIN, so its result check misses it).
+int CheckLoadedOperandsAgainstNiMode(const Case& c, const std::vector<double>& loaded, bool niActive)
+{
+    int failures = 0;
+    if (!niActive) {
+        for (double a : loaded) {
+            for (double b : loaded) {
+                const double expected = c.generic(a, b);
+                const double actual = c.known(a, b);
+                if (!SameResult(expected, actual, a, b))
+                    Report(failures, c.name, niActive, a, b, expected, actual);
+            }
+        }
+        return failures;
+    }
+    if (c.generic != GenericFadds)
+        return failures;
+    const double tiny = LfsOperand(0x00400000u);
+    const double normal = LfsOperand(0x00C00000u);
+    const double generic = GenericFadds(tiny, normal);
+    if (PpcBitCastToU64Inline(generic) != PpcBitCastToU64Inline(LfsOperand(0x01000000u))) {
+        std::fprintf(stderr, "NI generic fadds lost a single subnormal operand\n");
+        ++failures;
+    }
+    if (PpcBitCastToU64Inline(KnownFadds(tiny, normal)) == PpcBitCastToU64Inline(generic)) {
+        std::fprintf(stderr, "NI known-single fadds kept a single subnormal operand; revisit the lfs rule\n");
+        ++failures;
+    }
+    return failures;
+}
+
 // The known-single narrowing must match stfs's general conversion for every value, not only the
 // rounded singles it is selected for: widened float patterns of every exponent (subnormals, NaNs,
 // SNaNs and infinities included), rounded singles, and arbitrary doubles for the round-trip guard.
@@ -258,8 +294,10 @@ int main()
             loaded.push_back(LfsOperand(bits));
             rounded.push_back(RoundedOperand(bits));
         }
-        for (const Case& c : cases)
+        for (const Case& c : cases) {
             failures += CheckArithmetic(c, rounded, niActive);
+            failures += CheckLoadedOperandsAgainstNiMode(c, loaded, niActive);
+        }
         failures += CheckSingleMultiplier(loaded, niActive);
         failures += CheckStoreBits(niActive);
     }

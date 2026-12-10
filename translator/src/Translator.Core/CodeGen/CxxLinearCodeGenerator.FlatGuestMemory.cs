@@ -1,4 +1,12 @@
-﻿namespace Translator.Core.CodeGen;
+﻿using System;
+using System.Collections.Generic;
+using System.Linq;
+using Translator.Core.Analysis;
+using Translator.Core.Analysis.Representation;
+using Translator.Core.Ir;
+using Translator.Core.Representation;
+
+namespace Translator.Core.CodeGen;
 
 /// <summary>
 /// Selects the runtime helper family for guest memory accesses. Checked helpers resolve through the 1 MiB page
@@ -11,7 +19,8 @@ public sealed partial class CxxLinearCodeGenerator
     {
         Read,
         Write,
-        WriteRam
+        WriteRam,
+        WriteAfterRead
     }
 
     // Index order is 8, 16, 32, 64 bits. Keep the literal spellings in one
@@ -31,7 +40,11 @@ public sealed partial class CxxLinearCodeGenerator
         "MemoryInline::FlatWriteRam8", "MemoryInline::FlatWriteRam16",
         "MemoryInline::FlatWriteRam32", "MemoryInline::FlatWriteRam64",
         "MemoryInline::FlatWriteRamFloat8", "MemoryInline::FlatWriteRamFloat16",
-        "MemoryInline::FlatWriteRamFloat32", "MemoryInline::FlatWriteRamFloat64"
+        "MemoryInline::FlatWriteRamFloat32", "MemoryInline::FlatWriteRamFloat64",
+        "MemoryInline::FlatWriteAfterRead8", "MemoryInline::FlatWriteAfterRead16",
+        "MemoryInline::FlatWriteAfterRead32", "MemoryInline::FlatWriteAfterRead64",
+        "MemoryInline::FlatWriteAfterReadFloat8", "MemoryInline::FlatWriteAfterReadFloat16",
+        "MemoryInline::FlatWriteAfterReadFloat32", "MemoryInline::FlatWriteAfterReadFloat64"
     };
 
     private static int FlatHelperIndex(int bits) => bits switch
@@ -45,7 +58,7 @@ public sealed partial class CxxLinearCodeGenerator
     private static string FlatHelper(FlatMemoryHelperFamily family, int bits, bool isFloat)
     {
         var familyIndex = (int)family;
-        if ((uint)familyIndex >= 3u)
+        if ((uint)familyIndex >= 4u)
             throw new ArgumentOutOfRangeException(nameof(family), family, null);
         return FlatHelpers[((familyIndex * 2) + (isFloat ? 1 : 0)) * 4 + FlatHelperIndex(bits)];
     }
@@ -119,5 +132,92 @@ public sealed partial class CxxLinearCodeGenerator
         // policy test is provably dead here - and 45% of all emitted flat
         // stores have this shape.
         return FlatWriteRamHelper(Bits(sizeBytes), isFloat);
+    }
+
+    /// <summary>
+    /// Store family for a store proven by <see cref="FlatReadStoreProofs"/>; see the contract on
+    /// <c>MemoryInline::FlatWriteAfterRead*</c> in runtime/include/guest_abi/memory_access.h.
+    /// </summary>
+    private static string FlatWriteAfterReadHelper(int bits, bool isFloat) =>
+        FlatHelper(FlatMemoryHelperFamily.WriteAfterRead, bits, isFloat);
+
+    // Set per emitted block. Thread-static because translation runs Parallel.For over functions.
+    [ThreadStatic]
+    private static FlatReadStoreProofs? _flatReadStoreProofs;
+
+    /// <summary>
+    /// Pairs, within one block, an integer flat load with later stores to the identical address
+    /// (same base register text and offset, base not redefined in between). On the flat path that
+    /// completed load proves the address is outside the MMIO window, since an MMIO read there is a
+    /// fatal fault, so the store's MMIO test is dead. The load is emitted with
+    /// <c>MemoryInline::FlatReadWitness</c> so the host compiler cannot drop it as dead.
+    /// Anything that could change the base value or interpose (calls, unknown instruction kinds)
+    /// ends every pairing. The runtime keeps the test where a read proves nothing.
+    /// </summary>
+    private sealed class FlatReadStoreProofs
+    {
+        private readonly HashSet<IrInstruction> _witnessLoads = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<IrInstruction> _provenStores = new(ReferenceEqualityComparer.Instance);
+
+        public bool IsWitness(IrInstruction load) => _witnessLoads.Contains(load);
+
+        public bool IsProven(IrInstruction store) => _provenStores.Contains(store);
+
+        public static FlatReadStoreProofs? Build(
+            IReadOnlyList<IrInstruction> instructions,
+            int count,
+            bool[]? suppressed,
+            RepresentationEnvironment types,
+            IReadOnlyDictionary<string, uint> knownConstants,
+            StackAddressFacts stackFacts)
+        {
+            FlatReadStoreProofs? proofs = null;
+            var active = new Dictionary<(string Base, int Offset), IrLoad>();
+            for (var i = 0; i < count; i++)
+            {
+                var instruction = instructions[i];
+                var emitted = suppressed is null || i >= suppressed.Length || !suppressed[i];
+                switch (instruction)
+                {
+                    case IrStore store when emitted:
+                        if (active.TryGetValue((store.Address.Base, store.Address.Offset), out var witness) &&
+                            !TryGetKnownEffectiveAddress(store.Address, knownConstants, out _) &&
+                            !stackFacts.TryResolve(store.Address, out _))
+                        {
+                            proofs ??= new FlatReadStoreProofs();
+                            proofs._provenStores.Add(store);
+                            proofs._witnessLoads.Add(witness);
+                        }
+                        break;
+                    case IrLoad load when emitted:
+                        var isFloatDest = (types.Get(load.Destination) is ValueRepresentation pt && pt.IsFloat) ||
+                                          IsFloatRegister(load.Destination);
+                        // A known-constant address may take the checked MMIO load, which can succeed.
+                        if (!isFloatDest && !TryGetKnownEffectiveAddress(load.Address, knownConstants, out _))
+                            active[(load.Address.Base, load.Address.Offset)] = load;
+                        break;
+                    case IrLoad or IrStore or IrAssign or IrBinary or IrSetCrField or IrComment or IrTracePpc or
+                        IrResolveGuestMemoryRange or IrResolvedLoad or IrResolvedStore or
+                        IrResolvedLoadPair or IrResolvedStorePair:
+                        break;
+                    default:
+                        active.Clear();
+                        continue;
+                }
+
+                // Runs after a load is recorded, so `lwz r3, 0(r3)` proves nothing for later stores.
+                foreach (var definition in IrRegisterDataFlow.Definitions(instruction))
+                {
+                    var defined = GetRegisterBaseName(definition);
+                    foreach (var key in active.Keys.ToArray())
+                    {
+                        if (string.Equals(GetRegisterBaseName(key.Base), defined, StringComparison.OrdinalIgnoreCase))
+                            active.Remove(key);
+                    }
+                }
+            }
+
+            return proofs;
+        }
     }
 }

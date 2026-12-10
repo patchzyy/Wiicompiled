@@ -61,7 +61,7 @@ public class ResidentAbiCodeGenTests
             StringComparison.Ordinal);
 
         var publicStart = code.IndexOf(
-            "extern \"C\" void state_free_store(CpuContext* MKW_RESTRICT ctx)",
+            CxxLinearCodeGenerator.FunctionDefinitionSignature("state_free_store"),
             StringComparison.Ordinal);
         var publicEnd = code.IndexOf(
             "extern \"C\" MKW_PPC_ALWAYS_INLINE_BODY",

@@ -70,7 +70,14 @@ public sealed record TranslationOptions(
     /// acyclic and every exit is a plain return. Emergency opt-out; the
     /// straight-line shape keeps working with this off.
     /// </summary>
-    bool LeafInliningAllowMultiBlockCallees = true)
+    bool LeafInliningAllowMultiBlockCallees = true,
+    /// <summary>
+    /// Whole-program GQR facts (key to value) that hold at every program point, such as GQR0 == 0.
+    /// Unproven writes to them get a runtime check that stops the program before a different
+    /// value lands (see <see cref="GqrConstantPropagation.EnforceInvariants"/>), and PSQ sites on
+    /// them use the known-GQR forms without an entry guard.
+    /// </summary>
+    IReadOnlyDictionary<string, uint>? GqrInvariants = null)
 {
     public static TranslationOptions Default { get; } = new();
 }
@@ -746,7 +753,8 @@ public sealed class FunctionTranslator
             gqrCalleeWriteMasks: options.GqrCalleeWriteMasks,
             gqrConstantsRequireRuntimeGuard: options.GqrConstantsRequireRuntimeGuard,
             enableLeafAbiSpillElision: options.EnableLeafAbiSpillElision,
-            modOverridableCallTargets: options.ModOverridableCallTargets);
+            modOverridableCallTargets: options.ModOverridableCallTargets,
+            gqrInvariants: options.GqrInvariants);
     }
 
     private static IrTracePpc CreateTrace(PpcInstruction instruction)

@@ -85,6 +85,31 @@ public sealed class GuestAbiInterproceduralAnalyzerTests
     }
 
     [Fact]
+    public void PatchedFunctionReachesEveryTransitiveCallerButNotItsCallees()
+    {
+        // a calls b, b calls the patched c, c calls d, and e is unrelated.
+        const uint a = 0x80001000u;
+        const uint b = 0x80002000u;
+        const uint c = 0x80003000u;
+        const uint d = 0x80004000u;
+        const uint e = 0x80005000u;
+        var functions = new Dictionary<uint, IrFunction>
+        {
+            [a] = Function("a", new IrCall("lr", "0x80002000", Array.Empty<IrValue>()), new IrReturn(null)),
+            [b] = Function("b", new IrCall("lr", "0x80003000", Array.Empty<IrValue>()), new IrReturn(null)),
+            [c] = Function("c", new IrCall("lr", "0x80004000", Array.Empty<IrValue>()), new IrReturn(null)),
+            [d] = Function("d", new IrReturn(null)),
+            [e] = Function("e", new IrReturn(null))
+        };
+        var contracts = GuestAbiInterproceduralAnalyzer.Analyze(functions).Contracts;
+
+        var reached = GuestAbiInterproceduralAnalyzer.WithTransitiveCallers(contracts, new HashSet<uint> { c });
+
+        Assert.Equal(new[] { a, b, c }, reached.OrderBy(static address => address));
+        Assert.Empty(GuestAbiInterproceduralAnalyzer.WithTransitiveCallers(contracts, new HashSet<uint>()));
+    }
+
+    [Fact]
     public void DeepCallGraphDoesNotConsumeTheNativeStack()
     {
         const int count = 20_000;

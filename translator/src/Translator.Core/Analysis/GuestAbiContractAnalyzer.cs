@@ -170,7 +170,8 @@ public static class GuestAbiContractAnalyzer
                 {
                     boundaryFlags |= GuestHelperEffectCatalog.Analyze(helperCall).BoundaryFlags;
                 }
-                if (instruction is IrIndirectCall or IrIndirectJump or IrUndefined)
+                // A jump table whose bound was guessed can leave through its default dispatch to any target.
+                if (instruction is IrIndirectCall or IrIndirectJump or IrJumpTable { BoundIsGuessed: true } or IrUndefined)
                 {
                     boundaryFlags |= GuestCallBoundaryFlags.RequiresCompleteContext;
                 }
@@ -534,9 +535,9 @@ public static class GuestAbiContractAnalyzer
                    (expression.Contains("ctx->hid1", StringComparison.Ordinal) ? 2 : 0) |
                    (expression.Contains("ctx->hid2", StringComparison.Ordinal) ? 4 : 0)));
 
-    private enum InlineThunkKind { SaveGpr, RestGpr, SaveFpr, RestFpr }
+    internal enum InlineThunkKind { SaveGpr, RestGpr, SaveFpr, RestFpr }
 
-    private static bool TryGetInlineThunk(uint address, out InlineThunkKind kind, out int startRegister)
+    internal static bool TryGetInlineThunk(uint address, out InlineThunkKind kind, out int startRegister)
     {
         var thunks = GuestSaveRestoreThunks.Current;
         if (TryRange(address, thunks.SaveGpr, out startRegister)) { kind = InlineThunkKind.SaveGpr; return true; }

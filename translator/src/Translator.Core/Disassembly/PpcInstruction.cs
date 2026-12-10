@@ -18,7 +18,8 @@ public sealed class PpcInstruction
         IReadOnlyList<uint> branchTargets,
         bool isReturn,
         bool isCall,
-        bool isConditionalBranch)
+        bool isConditionalBranch,
+        bool jumpTableBoundIsGuessed = false)
     {
         Address = address;
         Word = word;
@@ -28,6 +29,7 @@ public sealed class PpcInstruction
         IsReturn = isReturn;
         IsCall = isCall;
         IsConditionalBranch = isConditionalBranch;
+        JumpTableBoundIsGuessed = jumpTableBoundIsGuessed;
     }
 
     public uint Address { get; }
@@ -41,6 +43,12 @@ public sealed class PpcInstruction
     public string Mnemonic { get; }
     public IReadOnlyList<PpcOperand> Operands { get; }
     public IReadOnlyList<uint> BranchTargets { get; }
+
+    /// <summary>
+    /// For a recognized jump table, whether its bound came from a compare that may not guard the
+    /// index, so a selector past the listed targets can still reach the default dispatch.
+    /// </summary>
+    public bool JumpTableBoundIsGuessed { get; }
     public bool IsReturn { get; }
     public bool IsCall { get; }
     public bool IsConditionalBranch { get; }

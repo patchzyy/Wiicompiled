@@ -1082,6 +1082,36 @@ int RunTranslateRecursive(string? firstCommandArgument)
             Console.WriteLine($"[translator] Runtime-guarded direct-call GQR contexts: {guardedGqrFunctions:N0} function(s).");
             LogPhase("GQR interprocedural x2");
 
+            // Whole-program GQR0 == 0. Every CpuContext starts zeroed, the runtime only ever stores 0
+            // into GQR0 (OSLoadContext's HLE leaves GQR0 out of the saved context and clears it), and
+            // GQR1-7 stay out of scope because that same restore loads them from guest memory. So the
+            // invariant holds iff every translated GQR0 write stores 0. Writes judged under the
+            // invariant itself (an mfspr/mtspr save-restore proves itself) that store a provably
+            // different constant disable it; writes the analysis cannot pin down keep it and get a
+            // runtime check that stops the program before a non-zero value lands. Mod translations
+            // read the decision from the output metadata and enforce it on their own code.
+            var gqr0ViolatingFunctions = baseSummaries
+                .Where(static pair => pair.Value.Gqr0Writes == GqrInvariantWriteKind.Violated)
+                .Select(static pair => pair.Key)
+                .OrderBy(static address => address)
+                .ToArray();
+            IReadOnlyDictionary<string, uint>? gqrInvariants = gqr0ViolatingFunctions.Length == 0
+                ? new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase) { ["gqr0"] = 0u }
+                : null;
+            {
+                var provenWriters = baseSummaries.Count(static pair => pair.Value.Gqr0Writes == GqrInvariantWriteKind.ProvenInvariant);
+                var checkedWriters = baseSummaries
+                    .Where(static pair => pair.Value.Gqr0Writes == GqrInvariantWriteKind.Unproven)
+                    .Select(static pair => $"0x{pair.Key:X8}")
+                    .OrderBy(static name => name, StringComparer.Ordinal)
+                    .ToArray();
+                Console.WriteLine(gqrInvariants is not null
+                    ? $"[translator] GQR0 == 0 invariant: on; {provenWriters:N0} function(s) provably write 0, " +
+                      $"{checkedWriters.Length:N0} carry a runtime check ({string.Join(", ", checkedWriters)})."
+                    : $"[translator] GQR0 == 0 invariant: off; non-zero GQR0 write in " +
+                      string.Join(", ", gqr0ViolatingFunctions.Select(static address => $"0x{address:X8}")) + ".");
+            }
+
             var emissionAddresses = baseSummaries.Keys.OrderBy(address => address).ToArray();
             var localGuestAbiContracts = new Dictionary<uint, GuestAbiContract>(emissionAddresses.Length);
             var bufferedGuestFunctions = boundedIr ? null : new Dictionary<uint, IrFunction>(emissionAddresses.Length);
@@ -1186,14 +1216,19 @@ int RunTranslateRecursive(string? firstCommandArgument)
             var residentPolicy = RequireProject().Translation;
             // A Kamek write into a translated function makes a mod overlay its runtime winner, with
             // effects this liveness pass never computed, so callers need the full residency fence.
+            // Every function that reaches one through direct calls has a contract built from the base
+            // body, so calls into those keep the fence too.
             // Only raw patch addresses are needed here since the base manifest doesn't exist yet.
-            var modOverridableCallTargets = BuildModOverridableCallTargets(
+            var modPatchedCallTargets = BuildModOverridableCallTargets(
                 modPatchedAddresses.Value, translatedFunctionEnds);
+            var modOverridableCallTargets = GuestAbiInterproceduralAnalyzer.WithTransitiveCallers(
+                guestAbiContracts, modPatchedCallTargets);
             if (modOverridableCallTargets.Count != 0)
             {
                 Console.WriteLine(
-                    $"[translator] Mod-overridable direct-call targets: {modOverridableCallTargets.Count:N0} " +
-                    "function(s) keep the full residency boundary.");
+                    $"[translator] Mod-overridable direct-call targets: {modPatchedCallTargets.Count:N0} " +
+                    $"patched function(s) and {modOverridableCallTargets.Count - modPatchedCallTargets.Count:N0} " +
+                    "caller(s) reaching them keep the full residency boundary.");
             }
             var directlyCalledGuestFunctions = localGuestAbiContracts.Values
                 .SelectMany(static contract => contract.DirectCallTargets)
@@ -1314,6 +1349,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                         GqrEntryConstants: selectedGqrConstants,
                         GqrCalleeWriteMasks: gqrAnalysis.WriteMasks,
                         GqrConstantsRequireRuntimeGuard: useGuardedConstants && selectedGqrConstants.Count != 0,
+                        GqrInvariants: gqrInvariants,
                         GuestAbiContracts: guestAbiContracts,
                         EmitStateFreeLeafVariant: stateFreeAbiFunctions.Contains(address),
                         StateFreeAbiContracts: stateFreeAbiContracts,
@@ -1698,7 +1734,8 @@ int RunTranslateRecursive(string? firstCommandArgument)
                         InvalidSsaFunctionCount: 0),
                     null,
                     bundleReference,
-                    BuildModPatchAwareness(modPatchProfiles.Value));
+                    BuildModPatchAwareness(modPatchProfiles.Value),
+                    gqrInvariants);
                 // The digest stamp above answers "was this exact Code.pul present?". This record
                 // answers the question that actually decides reuse - "would a different Code.pul
                 // have changed anything here?" - by keeping the translated function ranges beside
@@ -1888,6 +1925,20 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     var modRoot = optionValues.GetValueOrDefault("--mod-root") ?? profile?.ModRoot;
     var baseTranslationOutputMetadataPath = optionValues.GetValueOrDefault("--base-translation-output-metadata")
         ?? Path.Combine(root, "generated", "base_translation_output.json");
+    // The base code is specialized on its whole-program GQR invariants, so every mod write to an
+    // invariant register is held to them too (a runtime check stops the program before a
+    // breaking value lands). Without base metadata the base's choice is unknown; GQR0 == 0 is then
+    // enforced anyway, since stopping is safe where a silent miscompute is not.
+    IReadOnlyDictionary<string, uint> modGqrInvariants = TrackedFs.FileExists(baseTranslationOutputMetadataPath)
+        ? ReadBaseMetadataCached(baseTranslationOutputMetadataPath).GqrInvariants ??
+          new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase)
+        : new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase) { ["gqr0"] = 0u };
+    if (modGqrInvariants.Count != 0)
+    {
+        Console.WriteLine(
+            "[translator] Enforcing base GQR invariants on mod code: " +
+            string.Join(", ", modGqrInvariants.Select(static pair => $"{pair.Key} == 0x{pair.Value:X8}")) + ".");
+    }
     // The base translation bakes mod-safety decisions (leaf-inlining blocks, residency fences)
     // around the patch set it knew about; a base tree that never saw this Code.pul can splice
     // mod-patched callee bodies inline, silently running vanilla code where the mod's hooks must
@@ -2165,7 +2216,8 @@ int RunTranslateModCore(string? outputDirectoryOverride)
             moduleLinkBase,
             selected.CodeSize,
             nonReturningModuleCallTargets,
-            maxThreads);
+            maxThreads,
+            modGqrInvariants);
     }
 
     LogModPhase("mod C++ emission");
@@ -2514,7 +2566,8 @@ int EmitModCpp(
     uint moduleLinkBase,
     uint moduleLinkedCodeSize,
     IReadOnlySet<uint> nonReturningCallTargets,
-    int maxThreads)
+    int maxThreads,
+    IReadOnlyDictionary<string, uint> modGqrInvariants)
 {
     var modImage = BuildSyntheticModProgramImage(outDir, overlayBuild);
     var inferredAbi = new InferredGuestFunctionAbiProvider(modImage);
@@ -2735,7 +2788,8 @@ int EmitModCpp(
                 NonReturningCallTargets: nonReturningCallTargets,
                 LrContinuationCallTargets: lrContinuationCallTargets,
                 LinkedCallFallthroughLrOverrides: linkedCallFallthroughLrOverrides,
-                KnownFunctionEntryPoints: knownFunctionEntryPoints),
+                KnownFunctionEntryPoints: knownFunctionEntryPoints,
+                GqrInvariants: modGqrInvariants),
             RequireProject().Translation,
             continuation.Address);
         return new ModTranslationWork(
@@ -2765,7 +2819,8 @@ int EmitModCpp(
                 NonReturningCallTargets: nonReturningCallTargets,
                 LrContinuationCallTargets: lrContinuationCallTargets,
                 LinkedCallFallthroughLrOverrides: linkedCallFallthroughLrOverrides,
-                KnownFunctionEntryPoints: knownFunctionEntryPoints),
+                KnownFunctionEntryPoints: knownFunctionEntryPoints,
+                GqrInvariants: modGqrInvariants),
             RequireProject().Translation,
             overlay.Start);
         return new ModTranslationWork(
@@ -2826,7 +2881,8 @@ int EmitModCpp(
                     KnownFunctionEntryPoints: knownFunctionEntryPoints,
                     ModuleLinkBase: moduleLinkBase,
                     ModuleGuestBase: overlayBuild.ModuleGuestBase,
-                    ModuleLinkedCodeSize: moduleLinkedCodeSize),
+                    ModuleLinkedCodeSize: moduleLinkedCodeSize,
+                    GqrInvariants: modGqrInvariants),
                 RequireProject().Translation,
                 start.Address);
             wave.Add(new ModTranslationWork(

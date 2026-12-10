@@ -57,6 +57,7 @@ inline bool TryGetPointerFast(uint32_t a, size_t, uint8_t*& host) {
     host = PsqTestMemory::directStack ? PsqTestMemory::Pointer(a) : nullptr;
     return host != nullptr;
 }
+inline bool TryGetPointerCoarse(uint32_t a, uint8_t*& host) { return TryGetPointerFast(a, 8, host); }
 inline bool TryGetWritablePointerFast(uint32_t a, size_t n, uint8_t*& host) {
     return TryGetPointerFast(a, n, host);
 }

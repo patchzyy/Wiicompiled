@@ -20,7 +20,8 @@ public sealed class GqrFunctionSummary
         uint[] directGuestTargets,
         sbyte[] gqrAffinityByVariable,
         byte localWriteMask,
-        bool hasUnknownGuestOrIndirectCall)
+        bool hasUnknownGuestOrIndirectCall,
+        GqrInvariantWriteKind gqr0Writes)
     {
         EntryBlock = entryBlock;
         Blocks = blocks;
@@ -28,6 +29,7 @@ public sealed class GqrFunctionSummary
         GqrAffinityByVariable = gqrAffinityByVariable;
         LocalWriteMask = localWriteMask;
         HasUnknownGuestOrIndirectCall = hasUnknownGuestOrIndirectCall;
+        Gqr0Writes = gqr0Writes;
     }
 
     internal int EntryBlock { get; }
@@ -36,6 +38,12 @@ public sealed class GqrFunctionSummary
     private sbyte[] GqrAffinityByVariable { get; }
     internal byte LocalWriteMask { get; }
     internal bool HasUnknownGuestOrIndirectCall { get; }
+
+    /// <summary>
+    /// How this function's GQR0 writes relate to the whole-program "GQR0 is always 0" invariant,
+    /// judged under that invariant (so an mfspr GQR0 / mtspr GQR0 save-restore pair proves itself).
+    /// </summary>
+    public GqrInvariantWriteKind Gqr0Writes { get; }
 
     public static GqrFunctionSummary Create(IrFunction function)
     {
@@ -87,6 +95,7 @@ public sealed class GqrFunctionSummary
             return GqrSummaryValue.Unknown;
         }
 
+        string[]? registerNames = null;
         var blocks = new GqrSummaryBlock[function.Blocks.Count];
         for (var blockIndex = 0; blockIndex < function.Blocks.Count; blockIndex++)
         {
@@ -131,9 +140,29 @@ public sealed class GqrFunctionSummary
                         instructions.Add(GqrSummaryInstruction.GuestCall(target, targetKnown));
                         break;
                     }
-                    case IrCall call when !string.IsNullOrWhiteSpace(call.Destination):
-                        instructions.Add(GqrSummaryInstruction.Kill(ExactVariable(call.Destination)));
+                    case IrCall call:
+                    {
+                        if (!string.IsNullOrWhiteSpace(call.Destination))
+                            instructions.Add(GqrSummaryInstruction.Kill(ExactVariable(call.Destination)));
+                        // Hidden helper GPR writes keep the SSA name, so every version of the register dies.
+                        var helperWrites = GqrConstantPropagation.HelperGprWriteMask(call);
+                        if (helperWrites != 0)
+                        {
+                            registerNames ??= function.Blocks
+                                .SelectMany(static candidate => candidate.Instructions)
+                                .SelectMany(static candidate =>
+                                    IrRegisterDataFlow.Uses(candidate).Concat(IrRegisterDataFlow.Definitions(candidate)))
+                                .Distinct(StringComparer.OrdinalIgnoreCase)
+                                .Order(StringComparer.OrdinalIgnoreCase)
+                                .ToArray();
+                            foreach (var name in registerNames)
+                            {
+                                if (GqrConstantPropagation.WritesGpr(helperWrites, name))
+                                    instructions.Add(GqrSummaryInstruction.Kill(ExactVariable(name)));
+                            }
+                        }
                         break;
+                    }
                     case IrIndirectCall:
                         hasUnknownGuestOrIndirectCall = true;
                         instructions.Add(GqrSummaryInstruction.IndirectCall());
@@ -154,7 +183,10 @@ public sealed class GqrFunctionSummary
             directGuestTargets.OrderBy(target => target).ToArray(),
             gqrAffinityByVariable.ToArray(),
             localWriteMask,
-            hasUnknownGuestOrIndirectCall);
+            hasUnknownGuestOrIndirectCall,
+            (localWriteMask & 1) != 0
+                ? GqrConstantPropagation.ClassifyInvariantWrites(function, "gqr0", 0)
+                : GqrInvariantWriteKind.None);
     }
 
     internal int GetGqrAffinity(int variable) =>

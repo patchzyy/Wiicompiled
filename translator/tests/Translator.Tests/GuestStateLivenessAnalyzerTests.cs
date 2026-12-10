@@ -235,6 +235,142 @@ public sealed class GuestStateLivenessAnalyzerTests
         Assert.True(call.Outputs.Lr);
     }
 
+    [Fact]
+    public void ConservativeModeTreatsCallsWithoutPreciseContractsAsReadingEverything()
+    {
+        const uint first = 0x80002000u;
+        const uint later = 0x80003000u;
+        var function = Function(
+            new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
+            new IrCall("lr", "0x80003000", Array.Empty<IrValue>()),
+            new IrAssign("r5", IrValue.Imm(1)),
+            new IrReturn(null));
+        var contracts = new Dictionary<uint, GuestAbiContract> { [first] = Contract(gprRead: 0, gprWrite: 1u << 5) };
+
+        // The ordinary solve trusts a missing contract to read only its IR arguments.
+        var plain = Assert.Single(GuestStateLivenessAnalyzer.Analyze(function, contracts, GuestStateMask.Empty).DirectCalls);
+        Assert.Equal(0u, plain.LiveAfter.Gpr & (1u << 5));
+
+        var missing = GuestStateLivenessAnalyzer.Analyze(
+            function, contracts, GuestStateMask.Empty, new GuestStateLivenessOptions());
+        Assert.Equal(GuestStateMask.Full, Assert.Single(missing.DirectCalls).LiveAfter);
+
+        contracts[later] = Contract(gprRead: 0, gprWrite: 0);
+        var opaque = GuestStateLivenessAnalyzer.Analyze(
+            function, contracts, GuestStateMask.Empty,
+            new GuestStateLivenessOptions { OpaqueCallTargets = new HashSet<uint> { later } });
+        Assert.Equal(GuestStateMask.Full, Assert.Single(opaque.DirectCalls).LiveAfter);
+
+        contracts[later] = Contract(gprRead: 0, gprWrite: 0) with
+        {
+            BoundaryFlags = GuestCallBoundaryFlags.RequiresCompleteContext
+        };
+        var fenced = GuestStateLivenessAnalyzer.Analyze(
+            function, contracts, GuestStateMask.Empty, new GuestStateLivenessOptions());
+        Assert.Equal(GuestStateMask.Full, Assert.Single(fenced.DirectCalls).LiveAfter);
+    }
+
+    [Fact]
+    public void ConservativeModeKeepsHelperContextReadsAndSkipsSuppressedInstructions()
+    {
+        const uint target = 0x80002000u;
+        var contracts = new Dictionary<uint, GuestAbiContract> { [target] = Contract(gprRead: 0, gprWrite: 0) };
+        // PPC_GetCarry reads the carry out of XER through CpuContext, not through an IR argument.
+        var helper = Function(
+            new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
+            new IrCall("r3", "PPC_GetCarry", Array.Empty<IrValue>()),
+            new IrReturn(null));
+        var helperCall = Assert.Single(GuestStateLivenessAnalyzer.Analyze(
+            helper, contracts, GuestStateMask.Empty, new GuestStateLivenessOptions()).DirectCalls);
+        Assert.True(helperCall.LiveAfter.Xer);
+
+        // A suppressed instruction is never emitted, so its write cannot end r6's live range.
+        var suppressed = Function(
+            new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
+            new IrAssign("r6", IrValue.Imm(1)),
+            new IrReturn(null));
+        var kept = Assert.Single(GuestStateLivenessAnalyzer.Analyze(
+            suppressed, contracts, GuestStateMask.Full, new GuestStateLivenessOptions()).DirectCalls);
+        Assert.Equal(0u, kept.LiveAfter.Gpr & (1u << 6));
+        var skipped = Assert.Single(GuestStateLivenessAnalyzer.Analyze(
+            suppressed, contracts, GuestStateMask.Full,
+            new GuestStateLivenessOptions { IsSuppressed = (_, index) => index == 1 }).DirectCalls);
+        Assert.NotEqual(0u, skipped.LiveAfter.Gpr & (1u << 6));
+    }
+
+    [Fact]
+    public void JumpTableWithAGuessedBoundNeedsTheCompleteContextFromItsCallers()
+    {
+        // The default dispatch of a table whose bound may stop short can reach any case past it.
+        var cases = new[] { new IrJumpTableCase(0x80001000u, "entry") };
+        var listed = Function(new IrJumpTable("r3", cases));
+        var guessed = Function(new IrJumpTable("r3", cases, BoundIsGuessed: true));
+
+        Assert.False(GuestAbiContractAnalyzer.Analyze(listed).HasFullSynchronizationFence);
+        Assert.True(GuestAbiContractAnalyzer.Analyze(guessed).HasFullSynchronizationFence);
+    }
+
+    [Fact]
+    public void ConservativeModeKeepsExitsThatHandTheContextToUnknownCodeLive()
+    {
+        const uint target = 0x80002000u;
+        var contracts = new Dictionary<uint, GuestAbiContract> { [target] = Contract(gprRead: 0, gprWrite: 0) };
+        var jumpTable = Function(
+            new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
+            new IrJumpTable("r3", new[] { new IrJumpTableCase(0x80001000u, "entry") }));
+        var undefined = Function(
+            new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
+            new IrUndefined(0x80001004u, 0u, "unsupported"));
+
+        foreach (var function in new[] { jumpTable, undefined })
+        {
+            var call = Assert.Single(GuestStateLivenessAnalyzer.Analyze(
+                function, contracts, GuestStateMask.Empty, new GuestStateLivenessOptions()).DirectCalls);
+            Assert.Equal(GuestStateMask.Full, call.LiveAfter);
+        }
+    }
+
+    [Fact]
+    public void BranchTargetsResolveToBlocksIgnoringCaseLikeTheEmitter()
+    {
+        const uint target = 0x80002000u;
+        var contracts = new Dictionary<uint, GuestAbiContract> { [target] = Contract(gprRead: 0, gprWrite: 1u << 5) };
+        // IrCfg.Build and the emitter take the "Use" edge into block "use", which reads r5.
+        var function = new IrFunction("caller", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
+                new IrBranch("eq", "Use", "kill")
+            }),
+            new IrBasicBlock("kill", new IrInstruction[] { new IrAssign("r5", IrValue.Imm(0)), new IrReturn(null) }),
+            new IrBasicBlock("use", new IrInstruction[] { new IrAssign("r6", IrValue.Register("r5")), new IrReturn(null) })
+        });
+
+        var call = Assert.Single(GuestStateLivenessAnalyzer.Analyze(
+            function, contracts, GuestStateMask.Empty, new GuestStateLivenessOptions()).DirectCalls);
+        Assert.NotEqual(0u, call.LiveAfter.Gpr & (1u << 5));
+    }
+
+    [Fact]
+    public void EmptyBlockIsAnExitLikeInTheEmitter()
+    {
+        const uint target = 0x80002000u;
+        var contracts = new Dictionary<uint, GuestAbiContract> { [target] = Contract(gprRead: 0, gprWrite: 1u << 5) };
+        // IrCfg.Build gives the empty block no successor, so the emitter flushes and returns there
+        // instead of reaching the block that overwrites r5.
+        var function = new IrFunction("caller", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[] { new IrCall("lr", "0x80002000", Array.Empty<IrValue>()) }),
+            new IrBasicBlock("empty", Array.Empty<IrInstruction>()),
+            new IrBasicBlock("kill", new IrInstruction[] { new IrAssign("r5", IrValue.Imm(0)), new IrReturn(null) })
+        });
+
+        var call = Assert.Single(GuestStateLivenessAnalyzer.Analyze(
+            function, contracts, GuestStateMask.Full, new GuestStateLivenessOptions()).DirectCalls);
+        Assert.NotEqual(0u, call.LiveAfter.Gpr & (1u << 5));
+    }
+
     private static IrFunction Function(params IrInstruction[] instructions) =>
         new("caller", "entry", new[] { new IrBasicBlock("entry", instructions) });
 
