@@ -276,6 +276,32 @@ public sealed class PpcDisassembler : IDisposable
             ordered.Add(instructionMap[address]);
         }
 
+        // A proven bound was checked against the instructions decoded at that point. Cases
+        // decoded later can branch back into the dispatch, so check again on the whole function.
+        var provenTables = ordered.Where(i => i.BranchTargets.Count > 0 && !i.JumpTableBoundIsGuessed &&
+                                              string.Equals(i.Mnemonic, "bctr", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (provenTables.Count > 0)
+        {
+            var indexByAddress = new Dictionary<uint, int>(ordered.Count);
+            for (var idx = 0; idx < ordered.Count; idx++)
+            {
+                indexByAddress[ordered[idx].Address] = idx;
+            }
+
+            foreach (var table in provenTables)
+            {
+                if (JumpTableDetector.TryRecognize(ordered, indexByAddress, table.Address, entryPoint, endAddress, image, out _, out var stillGuessed) &&
+                    !stillGuessed)
+                {
+                    continue;
+                }
+
+                var index = indexByAddress[table.Address];
+                ordered[index] = new PpcInstruction(table.Address, table.Word, table.Mnemonic, table.Operands, table.BranchTargets,
+                                                    table.IsReturn, table.IsCall, table.IsConditionalBranch, jumpTableBoundIsGuessed: true);
+            }
+        }
+
         return ordered;
 
         bool IsKnownExternalFunctionEntry(uint target)

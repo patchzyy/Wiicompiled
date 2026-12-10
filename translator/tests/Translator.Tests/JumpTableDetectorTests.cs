@@ -17,13 +17,13 @@ public class JumpTableDetectorTests
         var ordered = new List<PpcInstruction>
         {
             PpcInstruction.Synthetic(baseAddr + 0x00, 0, "cmplwi", new PpcOperand[] { new PpcRegisterOperand("r3", 3), new PpcImmediateOperand(2) }),
-            PpcInstruction.Synthetic(baseAddr + 0x02, 0, "bgt", new PpcOperand[] { new PpcBranchTargetOperand(baseAddr + 0x80) }, [baseAddr + 0x80], isConditional: true),
-            PpcDecoder.Decode(baseAddr + 0x04, 0x5463103Au), // rlwinm r3,r3,2,0,29
-            PpcInstruction.Synthetic(baseAddr + 0x08, 0, "lis", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(unchecked((short)0x8000)) }),
-            PpcInstruction.Synthetic(baseAddr + 0x0C, 0, "addi", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(0x0100) }),
-            PpcInstruction.Synthetic(baseAddr + 0x10, 0, "lwzx", new PpcOperand[] { new PpcRegisterOperand("r0", 0), new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r3", 3) }),
-            PpcInstruction.Synthetic(baseAddr + 0x14, 0, "mtctr", new PpcOperand[] { new PpcRegisterOperand("r0", 0) }),
-            PpcInstruction.Synthetic(baseAddr + 0x18, 0, "bctr", System.Array.Empty<PpcOperand>(), isReturn: false, isCall: false, isConditional: false),
+            PpcInstruction.Synthetic(baseAddr + 0x04, 0, "bgt", new PpcOperand[] { new PpcBranchTargetOperand(baseAddr + 0x80) }, [baseAddr + 0x80], isConditional: true),
+            PpcDecoder.Decode(baseAddr + 0x08, 0x5463103Au), // rlwinm r3,r3,2,0,29
+            PpcInstruction.Synthetic(baseAddr + 0x0C, 0, "lis", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(unchecked((short)0x8000)) }),
+            PpcInstruction.Synthetic(baseAddr + 0x10, 0, "addi", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(0x0100) }),
+            PpcInstruction.Synthetic(baseAddr + 0x14, 0, "lwzx", new PpcOperand[] { new PpcRegisterOperand("r0", 0), new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r3", 3) }),
+            PpcInstruction.Synthetic(baseAddr + 0x18, 0, "mtctr", new PpcOperand[] { new PpcRegisterOperand("r0", 0) }),
+            PpcInstruction.Synthetic(baseAddr + 0x1C, 0, "bctr", System.Array.Empty<PpcOperand>(), isReturn: false, isCall: false, isConditional: false),
         };
 
         var indexByAddress = BuildIndex(ordered);
@@ -36,7 +36,7 @@ public class JumpTableDetectorTests
         var recognized = JumpTableDetector.TryRecognize(
             ordered,
             indexByAddress,
-            baseAddr + 0x18,
+            baseAddr + 0x1C,
             baseAddr,
             baseAddr + 0x100,
             image,
@@ -55,8 +55,9 @@ public class JumpTableDetectorTests
             (baseAddr + 0x100, baseAddr + 0x40),
             (baseAddr + 0x104, baseAddr + 0x50),
             (baseAddr + 0x108, baseAddr + 0x60));
+        var bctr = ordered.Last(i => i.Mnemonic == "bctr").Address;
         Assert.True(JumpTableDetector.TryRecognize(
-            ordered, BuildIndex(ordered), baseAddr + 0x1C, baseAddr, baseAddr + 0x100, image,
+            ordered, BuildIndex(ordered), bctr, baseAddr, baseAddr + 0x100, image,
             out targets, out var boundIsGuessed));
         return boundIsGuessed;
     }
@@ -92,6 +93,47 @@ public class JumpTableDetectorTests
         // A later "b" back into the shift reaches the load without passing the guard.
         var words = GuardedDispatch(0x5463103Au).Append(0x4BFFFFE8u).ToArray(); // b -0x18 -> +0x08
         Assert.True(RecognizeDecoded(0x80000000, words, out _));
+    }
+
+    [Fact]
+    public void BranchInsideGuardedRangeIsGuessedBound()
+    {
+        // beq cr1 skips the shift: r3 = 1 passes the guard but the unshifted offset picks another entry.
+        uint[] words = [0x28030002u, 0x41810080u, 0x41860010u, 0x5463103Au, 0x3D808000u, 0x398C0100u, 0x7C0C182Eu, 0x7C0903A6u, 0x4E800420u];
+        Assert.True(RecognizeDecoded(0x80000000, words, out _));
+    }
+
+    // cmplwi r3,2 / bgt default / rlwinm r3,r3,2,0,29 / lis+addi table / lwzx / mtctr / bctr,
+    // case 0 at +0x20 (two words), cases 1 and 2 return, default at +0x40 returns.
+    private static PpcInstruction DisassembleDispatch(uint case0Second)
+    {
+        const uint b = 0x80000000;
+        var image = TranslatorCppTestHarness.CreateImage(
+            (b + 0x00, 0x28030002u), (b + 0x04, 0x4181003Cu), (b + 0x08, 0x5463103Au), (b + 0x0C, 0x3D808000u),
+            (b + 0x10, 0x398C0100u), (b + 0x14, 0x7C0C182Eu), (b + 0x18, 0x7C0903A6u), (b + 0x1C, 0x4E800420u),
+            (b + 0x20, 0x38600001u), (b + 0x24, case0Second), (b + 0x28, 0x4E800020u), (b + 0x2C, 0x4E800020u),
+            (b + 0x40, 0x4E800020u),
+            (b + 0x100, b + 0x20), (b + 0x104, b + 0x28), (b + 0x108, b + 0x2C));
+        using var disassembler = new PpcDisassembler();
+        var instructions = disassembler.DisassembleFunction(image, b, maxInstructions: 64);
+        return instructions.Single(i => i.Mnemonic == "bctr");
+    }
+
+    [Fact]
+    public void DisassemblerKeepsProvenBoundWithoutBackedge()
+    {
+        var bctr = DisassembleDispatch(0x4E800020u); // blr
+        Assert.Equal(3, bctr.BranchTargets.Count);
+        Assert.False(bctr.JumpTableBoundIsGuessed);
+    }
+
+    [Fact]
+    public void DisassemblerRechecksBoundAfterLaterCaseBranchesBack()
+    {
+        // Case 0 is decoded after the table was recognized and branches back to the shift
+        // with r3 = 1 replaced, so the guard no longer covers every path to the load.
+        var bctr = DisassembleDispatch(0x4BFFFFE4u); // b +0x08
+        Assert.True(bctr.JumpTableBoundIsGuessed);
     }
 
     [Fact]

@@ -72,7 +72,7 @@ internal static class JumpTableDetector
         }
         entriesAreRelative = HasRelativeEntryAdd(ordered, loadIndex, mtctrIndex, targetRegister, baseReg.Name);
 
-        if (!TryFindUpperBound(ordered, loadIndex, indexReg, out var upperBound, out var guessed) || upperBound < 0 ||
+        if (!TryFindUpperBound(ordered, loadIndex, bctrIndex, indexReg, out var upperBound, out var guessed) || upperBound < 0 ||
             upperBound >= MaxEntryCount)
         {
             return false;
@@ -385,7 +385,7 @@ internal static class JumpTableDetector
         return false;
     }
 
-    private static bool TryFindUpperBound(IReadOnlyList<PpcInstruction> ordered, int startIndex, PpcRegisterOperand register,
+    private static bool TryFindUpperBound(IReadOnlyList<PpcInstruction> ordered, int startIndex, int bctrIndex, PpcRegisterOperand register,
                                           out int upperBound, out bool guessed)
     {
         guessed = false;
@@ -405,7 +405,7 @@ internal static class JumpTableDetector
                     // leaves on greater than proves the compared value is 0..bound, and only
                     // a derivation that maps that value to entry 0..bound keeps the bound.
                     upperBound = bound;
-                    guessed = !IsGuardedByBranch(ordered, i, startIndex) ||
+                    guessed = !IsGuardedByBranch(ordered, i, startIndex, bctrIndex) ||
                               !DerivationKeepsEntryBound(derivations, bound);
                     return true;
                 }
@@ -489,10 +489,12 @@ internal static class JumpTableDetector
     }
 
     // An unsigned compare followed by "bgt" on the same CR field, with nothing in between
-    // that could rewrite that field. Signed compares let negative indexes through. The bgt
-    // must leave the compare-to-load range, and nothing else may branch into that range,
-    // so every path that reaches the load went through the guard.
-    private static bool IsGuardedByBranch(IReadOnlyList<PpcInstruction> ordered, int compareIndex, int loadIndex)
+    // that could rewrite that field. Signed compares let negative indexes through. From the
+    // compare to the bctr the code must be straight-line apart from that bgt, the bgt must
+    // leave that range, and nothing else may branch into it, so every path to the dispatch
+    // passed the guard and every derivation of the index. The disassembler repeats this
+    // check once the whole function is decoded, since later cases can add incoming edges.
+    private static bool IsGuardedByBranch(IReadOnlyList<PpcInstruction> ordered, int compareIndex, int loadIndex, int bctrIndex)
     {
         var compare = ordered[compareIndex];
         if (compare.Mnemonic != "cmplwi")
@@ -501,11 +503,11 @@ internal static class JumpTableDetector
         }
 
         var rangeStart = compare.EndAddress;
-        var rangeEnd = ordered[loadIndex].Address;
+        var rangeEnd = ordered[bctrIndex].Address;
         bool InsideRange(uint target) => target >= rangeStart && target <= rangeEnd;
         for (var i = 0; i < ordered.Count; i++)
         {
-            if (i > compareIndex && i < loadIndex)
+            if (i > compareIndex && i < bctrIndex)
             {
                 continue;
             }
@@ -520,10 +522,12 @@ internal static class JumpTableDetector
         }
 
         var field = CrFieldOf(compare);
-        for (var i = compareIndex + 1; i < loadIndex; i++)
+        var guarded = false;
+        for (var i = compareIndex + 1; i < bctrIndex; i++)
         {
             var ins = ordered[i];
-            if (ins.IsCall || ins.IsReturn || ins.IsUnconditionalBranch)
+            if (ins.Address != ordered[i - 1].EndAddress ||
+                ins.IsCall || ins.IsReturn || ins.IsUnconditionalBranch)
             {
                 return false;
             }
@@ -531,7 +535,7 @@ internal static class JumpTableDetector
             // The decoder flags compares as conditional too, so look at CR writers first.
             if (MayWriteCr(ins))
             {
-                if (ins.Mnemonic.StartsWith("cmp", StringComparison.Ordinal) && CrFieldOf(ins) != field)
+                if (i < loadIndex && ins.Mnemonic.StartsWith("cmp", StringComparison.Ordinal) && CrFieldOf(ins) != field)
                 {
                     continue;
                 }
@@ -539,22 +543,29 @@ internal static class JumpTableDetector
                 return false;
             }
 
-            if (ins.IsConditionalBranch && ins.BranchTargets.Count > 0 &&
-                ins.Mnemonic == "bgt" && CrFieldOf(ins) == field)
+            if (!ins.IsConditionalBranch && ins.BranchTargets.Count == 0)
             {
-                foreach (var target in ins.BranchTargets)
-                {
-                    if (InsideRange(target))
-                    {
-                        return false;
-                    }
-                }
-
-                return true;
+                continue;
             }
+
+            if (guarded || i >= loadIndex || ins.Mnemonic != "bgt" || CrFieldOf(ins) != field ||
+                ins.BranchTargets.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (var target in ins.BranchTargets)
+            {
+                if (InsideRange(target))
+                {
+                    return false;
+                }
+            }
+
+            guarded = true;
         }
 
-        return false;
+        return guarded;
     }
 
     private static int CrFieldOf(PpcInstruction ins) =>
