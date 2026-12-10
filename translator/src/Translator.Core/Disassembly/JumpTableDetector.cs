@@ -393,6 +393,7 @@ internal static class JumpTableDetector
         // shifts that derived it. A compare older than the value's definition bounds
         // something else.
         var tracked = register.Number;
+        var derivations = new List<PpcInstruction>();
         for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
         {
             var ins = ordered[i];
@@ -401,9 +402,11 @@ internal static class JumpTableDetector
                 if (compared == tracked)
                 {
                     // The compare alone does not limit the index. Only a guard branch that
-                    // leaves on greater than proves the cases reached here are 0..bound.
+                    // leaves on greater than proves the compared value is 0..bound, and only
+                    // a derivation that maps that value to entry 0..bound keeps the bound.
                     upperBound = bound;
-                    guessed = !IsGuardedByBranch(ordered, i, startIndex);
+                    guessed = !IsGuardedByBranch(ordered, i, startIndex) ||
+                              !DerivationKeepsEntryBound(derivations, bound);
                     return true;
                 }
                 continue;
@@ -423,6 +426,7 @@ internal static class JumpTableDetector
                 ins.Operands[0] is PpcRegisterOperand dest && dest.Number == tracked &&
                 ins.Operands[1] is PpcRegisterOperand source)
             {
+                derivations.Add(ins);
                 tracked = source.Number;
                 continue;
             }
@@ -452,14 +456,67 @@ internal static class JumpTableDetector
         return false;
     }
 
+    // The compared value v is 0..bound. The lwzx offset must be exactly one shift left by 2
+    // of it (entry = v), with only copies, masks that cannot grow it, and sign extensions
+    // of a value small enough that they cannot change it. Anything else maps v to some
+    // other entry range. The list runs load to compare, so walk it backwards.
+    private static bool DerivationKeepsEntryBound(List<PpcInstruction> derivations, int bound)
+    {
+        var scaled = 0;
+        long max = bound;
+        for (var i = derivations.Count - 1; i >= 0; i--)
+        {
+            var ins = derivations[i];
+            switch (ins.Mnemonic)
+            {
+                case "mr":
+                    break;
+                case "extsb" when max <= sbyte.MaxValue:
+                case "extsh" when max <= short.MaxValue:
+                    break;
+                case "rlwinm" when ins.Operands[2] is PpcImmediateOperand { Value: 2 }:
+                    scaled++;
+                    max *= 4;
+                    break;
+                case "rlwinm" when ins.Operands[2] is PpcImmediateOperand { Value: 0 }:
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        return scaled == 1;
+    }
+
     // An unsigned compare followed by "bgt" on the same CR field, with nothing in between
-    // that could rewrite that field. Signed compares let negative indexes through.
+    // that could rewrite that field. Signed compares let negative indexes through. The bgt
+    // must leave the compare-to-load range, and nothing else may branch into that range,
+    // so every path that reaches the load went through the guard.
     private static bool IsGuardedByBranch(IReadOnlyList<PpcInstruction> ordered, int compareIndex, int loadIndex)
     {
         var compare = ordered[compareIndex];
         if (compare.Mnemonic != "cmplwi")
         {
             return false;
+        }
+
+        var rangeStart = compare.EndAddress;
+        var rangeEnd = ordered[loadIndex].Address;
+        bool InsideRange(uint target) => target >= rangeStart && target <= rangeEnd;
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            if (i > compareIndex && i < loadIndex)
+            {
+                continue;
+            }
+
+            foreach (var target in ordered[i].BranchTargets)
+            {
+                if (InsideRange(target))
+                {
+                    return false;
+                }
+            }
         }
 
         var field = CrFieldOf(compare);
@@ -485,6 +542,14 @@ internal static class JumpTableDetector
             if (ins.IsConditionalBranch && ins.BranchTargets.Count > 0 &&
                 ins.Mnemonic == "bgt" && CrFieldOf(ins) == field)
             {
+                foreach (var target in ins.BranchTargets)
+                {
+                    if (InsideRange(target))
+                    {
+                        return false;
+                    }
+                }
+
                 return true;
             }
         }

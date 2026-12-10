@@ -18,7 +18,7 @@ public class JumpTableDetectorTests
         {
             PpcInstruction.Synthetic(baseAddr + 0x00, 0, "cmplwi", new PpcOperand[] { new PpcRegisterOperand("r3", 3), new PpcImmediateOperand(2) }),
             PpcInstruction.Synthetic(baseAddr + 0x02, 0, "bgt", new PpcOperand[] { new PpcBranchTargetOperand(baseAddr + 0x80) }, [baseAddr + 0x80], isConditional: true),
-            PpcInstruction.Synthetic(baseAddr + 0x04, 0, "slwi", new PpcOperand[] { new PpcRegisterOperand("r3", 3), new PpcRegisterOperand("r3", 3), new PpcImmediateOperand(2) }),
+            PpcDecoder.Decode(baseAddr + 0x04, 0x5463103Au), // rlwinm r3,r3,2,0,29
             PpcInstruction.Synthetic(baseAddr + 0x08, 0, "lis", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(unchecked((short)0x8000)) }),
             PpcInstruction.Synthetic(baseAddr + 0x0C, 0, "addi", new PpcOperand[] { new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r12", 12), new PpcImmediateOperand(0x0100) }),
             PpcInstruction.Synthetic(baseAddr + 0x10, 0, "lwzx", new PpcOperand[] { new PpcRegisterOperand("r0", 0), new PpcRegisterOperand("r12", 12), new PpcRegisterOperand("r3", 3) }),
@@ -46,6 +46,52 @@ public class JumpTableDetectorTests
         Assert.True(recognized);
         Assert.Equal(new uint[] { baseAddr + 0x40, baseAddr + 0x50, baseAddr + 0x60 }, targets);
         Assert.False(boundIsGuessed);
+    }
+
+    private static bool RecognizeDecoded(uint baseAddr, uint[] words, out IReadOnlyList<uint> targets)
+    {
+        var ordered = words.Select((word, i) => PpcDecoder.Decode(baseAddr + (uint)(i * 4), word)).ToList();
+        var image = TranslatorCppTestHarness.CreateImage(
+            (baseAddr + 0x100, baseAddr + 0x40),
+            (baseAddr + 0x104, baseAddr + 0x50),
+            (baseAddr + 0x108, baseAddr + 0x60));
+        Assert.True(JumpTableDetector.TryRecognize(
+            ordered, BuildIndex(ordered), baseAddr + 0x1C, baseAddr, baseAddr + 0x100, image,
+            out targets, out var boundIsGuessed));
+        return boundIsGuessed;
+    }
+
+    // cmplwi r3,2 / bgt +0x7C / <shift> / lis r12,0x8000 / addi r12,r12,0x100 / lwzx r0,r12,r3 / mtctr r0 / bctr
+    private static uint[] GuardedDispatch(uint shift, uint guard = 0x4181007Cu) =>
+        [0x28030002u, guard, shift, 0x3D808000u, 0x398C0100u, 0x7C0C182Eu, 0x7C0903A6u, 0x4E800420u];
+
+    [Fact]
+    public void GuardedShiftByTwoIsProvenBound()
+    {
+        Assert.False(RecognizeDecoded(0x80000000, GuardedDispatch(0x5463103Au), out var targets));
+        Assert.Equal(new uint[] { 0x80000040, 0x80000050, 0x80000060 }, targets);
+    }
+
+    [Fact]
+    public void GuardedShiftByThreeIsGuessedBound()
+    {
+        // rlwinm r3,r3,3,0,28: r3 = 1 passes the guard but selects entry 2.
+        Assert.True(RecognizeDecoded(0x80000000, GuardedDispatch(0x54631838u), out _));
+    }
+
+    [Fact]
+    public void GuardBranchIntoDispatchRangeIsGuessedBound()
+    {
+        // bgt +4 lands on the shift, so the taken edge still reaches the load.
+        Assert.True(RecognizeDecoded(0x80000000, GuardedDispatch(0x5463103Au, guard: 0x41810004u), out _));
+    }
+
+    [Fact]
+    public void BranchIntoGuardedRangeFromElsewhereIsGuessedBound()
+    {
+        // A later "b" back into the shift reaches the load without passing the guard.
+        var words = GuardedDispatch(0x5463103Au).Append(0x4BFFFFE8u).ToArray(); // b -0x18 -> +0x08
+        Assert.True(RecognizeDecoded(0x80000000, words, out _));
     }
 
     [Fact]
