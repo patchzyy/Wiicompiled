@@ -5,6 +5,7 @@
 #include "steam_input_layout.h"
 #include "runtime_config.h"
 #include "gx_worker.h"
+#include "nand_commit.h"
 #include "perf_stats.h"
 
 #include <aurora/aurora.h>
@@ -67,6 +68,8 @@ inline void Flush(bool force = false) {
     SteamInputLayout::Release();
     WindowPlacementPersistence::Flush(true);
     PerfStats::FlushTrace();
+    // ExitProcess skips the atexit drain.
+    NandCommit::WaitForPendingCommits();
 #if defined(_WIN32)
     ::ExitProcess(0);
 #else

@@ -210,11 +210,11 @@ extern "C" int32_t NANDOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t
 }
 PPC_NATIVE_OVERRIDE(8019C800, NANDOpen_HLE, int32_t, (uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode), (pathPtr, fileInfoPtr, mode));
 
-extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr) {
+int32_t NandPlainClosePrecheck(uint32_t fileInfoPtr, int32_t& fd) {
     if (!fileInfoPtr) {
         return NAND_RESULT_INVALID;
     }
-    
+
     uint8_t openFlag = Memory::Read8(fileInfoPtr + 0x8a);
     if (openFlag == NAND_OPEN_FLAG_SAFE_OPEN || openFlag == NAND_OPEN_FLAG_SAFE_OPEN_ASYNC) {
         // Console behaviour (nandClose @ 0x8019CA80): only openFlag==1 is accepted, a safe
@@ -227,7 +227,15 @@ extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr) {
         return NAND_RESULT_INVALID;
     }
 
-    int32_t fd = static_cast<int32_t>(Memory::Read32(fileInfoPtr));
+    fd = static_cast<int32_t>(Memory::Read32(fileInfoPtr));
+    return NAND_RESULT_OK;
+}
+
+extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr) {
+    int32_t fd = -1;
+    if (const int32_t check = NandPlainClosePrecheck(fileInfoPtr, fd); check != NAND_RESULT_OK) {
+        return check;
+    }
 
     // Flush, fsync and (for shadowed write handles) atomically publish. A failure here is
     // reported to the guest instead of being swallowed, so NandUtil_close surfaces it as a
