@@ -195,6 +195,24 @@ public sealed class GqrInvariantTests
     }
 
     [Fact]
+    public void KnownStoreOfAScalarFprPassesTheScalarToTheScalarHelper()
+    {
+        // lfd f2 then psq_st f2 (a prologue-style save): the scalar never becomes a pair at the site.
+        var code = Emit(Function(
+            new IrLoad("f2", new IrAddress("r3", 8), 8),
+            new IrCall(string.Empty, "PPC_PsqSt",
+                new[] { IrValue.Register("r4"), IrValue.Register("f2"), IrValue.Imm(0), IrValue.Imm(0) }),
+            PsqLoad(0),
+            PsqStore(0),
+            new IrReturn(null)));
+
+        Assert.Contains("PPC_PsqStKnownScalarInline<0u, 0u, 0x00000000u>(ctx,", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("PPC_PsFromScalarInline(f2", code, StringComparison.Ordinal);
+        // A paired source keeps the ordinary known helper.
+        Assert.Contains("PPC_PsqStKnownInline<0u, 0u, 0x00000000u>(ctx,", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ResumableBodyChecksAWriteThatOnlyFlowProvesZero()
     {
         // li r3, 0 then mtspr GQR0, r3. A resume can enter at the mtspr with any r3.
