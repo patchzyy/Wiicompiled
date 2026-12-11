@@ -9,9 +9,25 @@
 #include <gx2/utils.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 using namespace mkw::gx2;
+
+namespace {
+// SD flag gpu_linear_bc: keep block-compressed textures LINEAR_ALIGNED as before (see CreateTexture).
+bool linear_bc_enabled() {
+  static const bool enabled = [] {
+    FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/gpu_linear_bc", "rb");
+    if (file != nullptr) {
+      std::fclose(file);
+      mkw::gx2::log("gx2: gpu_linear_bc: block-compressed textures stay linear");
+    }
+    return file != nullptr;
+  }();
+  return enabled;
+}
+} // namespace
 
 // --- Reference counting ------------------------------------------------------------------
 
@@ -423,9 +439,12 @@ Texture Device::CreateTexture(TextureDescriptor const* descriptor) const {
     use |= texture->info.depth ? GX2_SURFACE_USE_DEPTH_BUFFER : GX2_SURFACE_USE_COLOR_BUFFER;
   }
   surface.use = static_cast<GX2SurfaceUse>(use);
-  // Render targets are tiled for the GPU. Other textures stay linear for now, so the CPU can
-  // upload them row by row; they move to tiled uploads through GX2CopySurface later.
-  surface.tileMode = renderAttachment ? GX2_TILE_MODE_DEFAULT : GX2_TILE_MODE_LINEAR_ALIGNED;
+  // Render targets are tiled for the GPU. Other textures stay linear, so the CPU can upload
+  // them row by row, except block-compressed ones: the GPU hangs sampling a LINEAR_ALIGNED BC1
+  // texture whatever its contents (seen on hardware, not in Cemu), while the same texture tiled
+  // is fine. Those are tiled and filled through a linear staging surface (write_texture).
+  const bool tiled = renderAttachment || (texture->info.blockSize > 1 && !linear_bc_enabled());
+  surface.tileMode = tiled ? GX2_TILE_MODE_DEFAULT : GX2_TILE_MODE_LINEAR_ALIGNED;
   GX2CalcSurfaceSizeAndAlignment(&surface);
 
   const uint64_t total64 = uint64_t{surface.imageSize} + surface.mipmapSize;

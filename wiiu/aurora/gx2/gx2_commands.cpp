@@ -330,7 +330,79 @@ uint32_t level_pitch(const GX2Surface& surface, const FormatInfo& info, uint32_t
   return (width + align - 1) / align * align;
 }
 
-// Uploads tightly described texel rows into a linear texture (see CreateTexture).
+// Linear staging for uploads into tiled textures. One buffer serves every upload: each upload
+// first waits for the GPU, which has then finished copying out of it.
+uint8_t* g_staging = nullptr;
+uint32_t g_stagingSize = 0;
+constexpr uint32_t StagingAlignment = 4096;
+
+// Uploads into a tiled texture: the rows go into a linear surface of the copied size, and the
+// GPU copies that into place, tiling it.
+void write_tiled_texture(WGPUTextureImpl& texture, const wgpu::TexelCopyTextureInfo& dst, const uint8_t* data,
+                         const wgpu::TexelCopyBufferLayout& layout, const wgpu::Extent3D& size) {
+  auto& surface = texture.surface;
+  if (texture.renderable || size.depthOrArrayLayers != 1 || dst.mipLevel >= std::max<uint32_t>(surface.mipLevels, 1) ||
+      dst.origin.z >= std::max<uint32_t>(surface.depth, 1)) {
+    log_unimplemented("texture upload into a render target, several layers at once, or out of range");
+    return;
+  }
+  GX2Surface staging{};
+  staging.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+  staging.width = size.width;
+  staging.height = size.height;
+  staging.depth = 1;
+  staging.mipLevels = 1;
+  staging.format = surface.format;
+  staging.aa = GX2_AA_MODE1X;
+  staging.use = GX2_SURFACE_USE_TEXTURE;
+  staging.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+  GX2CalcSurfaceSizeAndAlignment(&staging);
+  if (staging.alignment > StagingAlignment) {
+    log_unimplemented("texture upload needing a staging alignment above 4096");
+    return;
+  }
+  before_cpu_write();
+  if (staging.imageSize > g_stagingSize) {
+    if (g_staging != nullptr) {
+      free_gpu_now(g_staging); // the GPU is idle (before_cpu_write)
+    }
+    g_staging = static_cast<uint8_t*>(alloc_gpu(staging.imageSize, StagingAlignment));
+    g_stagingSize = g_staging != nullptr ? staging.imageSize : 0;
+    if (g_staging == nullptr) {
+      log("gx2: out of memory for a %u-byte texture staging surface", staging.imageSize);
+      return;
+    }
+  }
+  staging.image = g_staging;
+  const auto& info = texture.info;
+  const uint32_t blockRows = (size.height + info.blockSize - 1) / info.blockSize;
+  const uint32_t rowBytes = (size.width + info.blockSize - 1) / info.blockSize * info.blockBytes;
+  const uint32_t srcStride = layout.bytesPerRow == WGPU_COPY_STRIDE_UNDEFINED ? rowBytes : layout.bytesPerRow;
+  const uint32_t dstStride = staging.pitch * info.blockBytes; // pitch counts elements
+  const uint8_t* src = data + layout.offset;
+  for (uint32_t row = 0; row < blockRows; ++row) {
+    std::memcpy(g_staging + row * dstStride, src + row * srcStride, rowBytes);
+  }
+  GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, g_staging, staging.imageSize);
+  trace("uploadTiled", &texture, nullptr, size.width, size.height, dst.mipLevel);
+  const uint32_t levelWidth = mip_extent(surface.width, dst.mipLevel);
+  const uint32_t levelHeight = mip_extent(surface.height, dst.mipLevel);
+  if (dst.origin.x == 0 && dst.origin.y == 0 && size.width == levelWidth && size.height == levelHeight) {
+    GX2CopySurface(&staging, 0, 0, &surface, dst.mipLevel, dst.origin.z);
+  } else {
+    GX2Rect rect{0, 0, static_cast<int32_t>(size.width), static_cast<int32_t>(size.height)};
+    GX2Point point{static_cast<int32_t>(dst.origin.x), static_cast<int32_t>(dst.origin.y)};
+    GX2CopySurfaceEx(&staging, 0, 0, &surface, dst.mipLevel, dst.origin.z, 1, &rect, &point);
+  }
+  GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, surface.image, surface.imageSize);
+  if (surface.mipmaps != nullptr) {
+    GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, surface.mipmaps, surface.mipmapSize);
+  }
+  g_gpuDirty = true;
+  sync_after_command();
+}
+
+// Uploads tightly described texel rows into a texture (see CreateTexture).
 void write_texture(const wgpu::TexelCopyTextureInfo& dst, const uint8_t* data, const wgpu::TexelCopyBufferLayout& layout,
                    const wgpu::Extent3D& size) {
   auto* texture = dst.texture.Get();
@@ -339,7 +411,7 @@ void write_texture(const wgpu::TexelCopyTextureInfo& dst, const uint8_t* data, c
   }
   const auto& surface = texture->surface;
   if (surface.tileMode != GX2_TILE_MODE_LINEAR_ALIGNED) {
-    log_unimplemented("texture upload into a tiled (render target) texture");
+    write_tiled_texture(*texture, dst, data, layout, size);
     return;
   }
   if (dst.mipLevel >= std::max<uint32_t>(surface.mipLevels, 1) || size.depthOrArrayLayers != 1 ||
