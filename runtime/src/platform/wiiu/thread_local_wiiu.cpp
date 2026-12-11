@@ -48,10 +48,15 @@ inline uintptr_t StackPointer() noexcept {
     return sp;
 }
 
+// Lookups use relaxed loads: an acquire costs an isync on PowerPC, and CurrentBlock runs on
+// every thread-local access. A lookup only matches the stack it runs on, and that stack was
+// registered by the same host thread (its own stack, or a fiber made by the thread that runs
+// it), so program order already makes that registration visible. A stale count or hint only
+// sends the lookup down the slower paths, which give the same block.
 inline void** Match(const StackRange& range, uintptr_t sp) noexcept {
-    if (sp - range.low.load(std::memory_order_relaxed) <
-        range.high.load(std::memory_order_relaxed) - range.low.load(std::memory_order_relaxed)) {
-        return range.block.load(std::memory_order_acquire);
+    const uintptr_t low = range.low.load(std::memory_order_relaxed);
+    if (sp - low < range.high.load(std::memory_order_relaxed) - low) {
+        return range.block.load(std::memory_order_relaxed);
     }
     return nullptr;
 }
@@ -59,7 +64,7 @@ inline void** Match(const StackRange& range, uintptr_t sp) noexcept {
 
 void** CurrentBlock() noexcept {
     const uintptr_t sp = StackPointer();
-    const uint32_t count = g_stackCount.load(std::memory_order_acquire);
+    const uint32_t count = g_stackCount.load(std::memory_order_relaxed);
     std::atomic<uint8_t>& hintSlot = g_stackHints[(sp >> kHintShift) & (kHintCount - 1u)];
     const uint32_t hint = hintSlot.load(std::memory_order_relaxed);
     if (hint < count) {
