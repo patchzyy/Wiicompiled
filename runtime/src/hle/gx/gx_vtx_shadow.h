@@ -91,8 +91,38 @@ inline uint32_t FifoVertexBytes(const GXAttrType (&desc)[26], const VtxAttrFmt (
     return bytes;
 }
 
-// Lists scanned for the bytes below; a longer one is assumed to change the tables.
-inline constexpr uint32_t kMaxScannedListBytes = 4096;
+// Lists walked for the bytes below; a longer one is assumed to change the tables.
+inline constexpr uint32_t kMaxScannedListBytes = 1u << 20;
+
+// The bytes per vertex the worker's display-list walk skips for a draw: CalcDLVertexSize, which
+// counts a matrix index as one byte when direct and as an index otherwise. The index scan sizes
+// matrix indices as one byte whatever their type; when the two disagree this returns 0 and the
+// caller gives up, so every worker path frames the list the same way.
+inline uint32_t ListVertexBytes(const GXAttrType (&desc)[26], const VtxAttrFmt (&fmt)[26]) {
+    uint32_t bytes = 0;
+    for (int i = 0; i < 26; ++i) {
+        const GXAttr attr = static_cast<GXAttr>(i);
+        const GXAttrType type = desc[i];
+        if (type == GX_NONE) {
+            continue;
+        }
+        if (IsMatrixIndexAttr(attr) && type == GX_INDEX16) {
+            return 0;
+        }
+        if (type == GX_INDEX8 || type == GX_INDEX16) {
+            const uint32_t indices = attr == GX_VA_NRM ? GxStream::NormalIndexCount(fmt[i]) : 1u;
+            bytes += (type == GX_INDEX8 ? 1u : 2u) * indices;
+        } else if (type == GX_DIRECT) {
+            const uint32_t size = GxStream::DirectAttrByteSize(attr, fmt[i], /*matrixAttrIsOneByte=*/true,
+                                                               /*fallbackComps=*/0u);
+            if (size == 0 && !IsMatrixIndexAttr(attr)) {
+                return 0; // a direct attribute with no layout: the index scan would skip it
+            }
+            bytes += size;
+        }
+    }
+    return bytes;
+}
 
 using GxCpDecode::IsVtxTableCpReg;
 
@@ -114,8 +144,9 @@ inline bool AnyVtxTableCommandBytes(const uint8_t* bytes, uint32_t size) {
 // Applies a display list's effect on the vertex tables, or returns false when it cannot tell. Every
 // worker path walks lists with WalkDisplayList, which frames the register loads, NOPs and
 // vertex-cache invalidates below identically and applies the VCD/VAT CP loads among them in order.
-// From the first draw (framed by vertex sizes the paths derive differently), call or unknown byte
-// on, no VCD/VAT load or nested call may appear at any offset. The list is read when it is called,
+// Draws are framed with ListVertexBytes, the stride every path agrees on (a layout they would size
+// differently gives up). From a call or unknown byte on, no VCD/VAT load or nested call may appear
+// at any offset. The list is read when it is called,
 // as the GPU would; a guest that rewrites a list before the GPU has consumed it races real
 // hardware too.
 inline bool ApplyListToVtxTables(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][26], const uint8_t* bytes,
@@ -145,6 +176,16 @@ inline bool ApplyListToVtxTables(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][2
             length = 5 + 4 * (static_cast<uint32_t>(GxStream::ReadBE16(bytes + pos + 1)) + 1);
         } else if (opcode >= GxCmd::GX_LOAD_INDX_A_CMD && opcode <= GxCmd::GX_LOAD_INDX_D_CMD) {
             length = 5;
+        } else if (GxStream::IsDrawOpcode(opcode)) {
+            if (size - pos < 3) {
+                return false;
+            }
+            const uint32_t vertexBytes = ListVertexBytes(desc, fmts[cmd & GxCmd::GX_VAT_MASK_CMD]);
+            const uint32_t vertices = GxStream::ReadBE16(bytes + pos + 1);
+            if (vertexBytes == 0 && vertices != 0) {
+                return !AnyVtxTableCommandBytes(bytes + pos, size - pos);
+            }
+            length = 3 + vertices * vertexBytes;
         } else {
             return !AnyVtxTableCommandBytes(bytes + pos, size - pos);
         }
@@ -156,8 +197,17 @@ inline bool ApplyListToVtxTables(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][2
     return true;
 }
 
+// Why the copy was last invalidated (diagnostics: counted, and reported with the syncs they cause).
+enum class InvalidateReason : uint8_t { External, UnframedByte, ListUnreadable, ListChangesOpenPayload, ListTooLong, Count };
+
 class Tracker {
 public:
+    uint32_t InvalidationCount(InvalidateReason reason) const { return m_invalidations[static_cast<int>(reason)]; }
+    InvalidateReason LastInvalidation() const { return m_lastReason; }
+    uint8_t LastUnframedByte() const { return m_lastUnframedByte; }
+    uint32_t LastListSize() const { return m_lastListSize; }
+    bool LastUnframedWhileIdle() const { return m_lastUnframedWhileIdle; }
+
     bool Valid() const { return m_valid; }
     const GXAttrType (&VtxDesc() const)[26] { return m_vtxDesc; }
     const VtxAttrFmt (&VtxAttrFmts() const)[8][26] { return m_vtxAttrFmt; }
@@ -171,7 +221,11 @@ public:
         ResetParser(parserIdle);
     }
 
-    void Invalidate() {
+    void Invalidate(InvalidateReason reason = InvalidateReason::External) {
+        if (m_valid) {
+            ++m_invalidations[static_cast<int>(reason)];
+            m_lastReason = reason;
+        }
         m_valid = false;
         ResetParser(false);
     }
@@ -235,7 +289,9 @@ public:
                     CommandBytesArrived();
                 }
             } else {
-                Invalidate();
+                m_lastUnframedByte = bytes[i];
+                m_lastUnframedWhileIdle = m_parserIdle;
+                Invalidate(InvalidateReason::UnframedByte);
             }
         }
     }
@@ -249,7 +305,9 @@ public:
         }
         if (m_payloadBytes == 0) {
             if (!ApplyListToVtxTables(m_vtxDesc, m_vtxAttrFmt, bytes, size)) {
-                Invalidate();
+                m_lastListSize = size;
+                Invalidate(size > kMaxScannedListBytes ? InvalidateReason::ListTooLong
+                                                       : InvalidateReason::ListUnreadable);
             }
             return;
         }
@@ -259,7 +317,7 @@ public:
         std::memcpy(fmts, m_vtxAttrFmt, sizeof(fmts));
         if (!ApplyListToVtxTables(m_vtxDesc, m_vtxAttrFmt, bytes, size) ||
             std::memcmp(desc, m_vtxDesc, sizeof(desc)) != 0 || std::memcmp(fmts, m_vtxAttrFmt, sizeof(fmts)) != 0) {
-            Invalidate();
+            Invalidate(InvalidateReason::ListChangesOpenPayload);
         }
     }
 
@@ -341,6 +399,11 @@ private:
     uint32_t m_cmdNeed = 0;
     // The parser has nothing buffered and is outside a primitive, so the next byte is an opcode.
     bool m_parserIdle = false;
+    uint32_t m_invalidations[static_cast<int>(InvalidateReason::Count)]{};
+    InvalidateReason m_lastReason = InvalidateReason::External;
+    uint8_t m_lastUnframedByte = 0;
+    uint32_t m_lastListSize = 0;
+    bool m_lastUnframedWhileIdle = false;
 };
 
 inline Tracker g_tracker;

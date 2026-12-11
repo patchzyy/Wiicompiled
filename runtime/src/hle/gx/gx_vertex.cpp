@@ -47,12 +47,59 @@ VtxTablesForGet CurrentVtxTables() {
     }
     auto& shadow = GxVtxShadow::g_tracker;
     if (!shadow.Valid()) {
+        // Diagnostics: why the copy keeps going stale.
+        static uint32_t s_syncs = 0;
+        static uint32_t s_byReason[static_cast<int>(GxVtxShadow::InvalidateReason::Count)] = {};
+        ++s_byReason[static_cast<int>(shadow.LastInvalidation())];
+        if (++s_syncs % 600 == 0) {
+            RT_LOGF(RT_TAG_GX, "[vtx-shadow] %u syncs; last reason external %u unframed %u list %u list-mid-payload %u; "
+                    "invalidations %u %u %u %u; last unframed byte %02x (parser idle %d)\n", s_syncs, s_byReason[0],
+                    s_byReason[1], s_byReason[2], s_byReason[3],
+                    shadow.InvalidationCount(GxVtxShadow::InvalidateReason::External),
+                    shadow.InvalidationCount(GxVtxShadow::InvalidateReason::UnframedByte),
+                    shadow.InvalidationCount(GxVtxShadow::InvalidateReason::ListUnreadable),
+                    shadow.InvalidationCount(GxVtxShadow::InvalidateReason::ListChangesOpenPayload),
+                    shadow.LastUnframedByte(), shadow.LastUnframedWhileIdle() ? 1 : 0);
+            RT_LOGF(RT_TAG_GX, "[vtx-shadow] too long %u (last list %u bytes)\n",
+                    shadow.InvalidationCount(GxVtxShadow::InvalidateReason::ListTooLong), shadow.LastListSize());
+        }
         GxWorker::Sync(PerfStats::WaitSite::GXGetVtx);
         shadow.Resync(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt,
                       !g_hleGxState.inBegin && g_hleGxState.fifoByteCount == 0);
     }
     return {shadow.VtxDesc(), shadow.VtxAttrFmts()};
 }
+
+} // namespace
+
+// Called on the game thread right after a full worker sync, when the worker's tables are the state
+// the recorded work leaves: a valid copy must equal them. A mismatch means the copy framed some
+// command stream differently from the worker; it is logged and the copy is dropped, so a wrong
+// answer to GXGetVtx* lasts at most until the next frame.
+void GxVtxShadowCheckAfterSync() {
+    auto& shadow = GxVtxShadow::g_tracker;
+    if (!GxVtxShadow::OnGameThread() || !shadow.Valid()) {
+        return;
+    }
+    bool same = std::memcmp(shadow.VtxDesc(), g_hleGxState.vtxDesc, sizeof(g_hleGxState.vtxDesc)) == 0;
+    for (int vf = 0; same && vf < 8; ++vf) {
+        for (int attr = 0; same && attr < 26; ++attr) {
+            const VtxAttrFmt& a = shadow.VtxAttrFmts()[vf][attr];
+            const VtxAttrFmt& b = g_hleGxState.vtxAttrFmt[vf][attr];
+            same = a.cnt == b.cnt && a.type == b.type && a.frac == b.frac;
+        }
+    }
+    if (!same) {
+        static uint32_t s_mismatches = 0;
+        if (++s_mismatches <= 20) {
+            RT_LOGF(RT_TAG_GX, "[vtx-shadow] copy differs from the worker after a sync (%u); last invalidation %u\n",
+                    s_mismatches, static_cast<unsigned>(shadow.LastInvalidation()));
+        }
+        shadow.Invalidate();
+    }
+}
+
+namespace {
 
 void ClearVtxDescHle() {
     if (GxVtxShadow::ApplyClearVtxDesc(g_hleGxState.vtxDesc)) g_hleGxState.InvalidateVtxLayoutHash();

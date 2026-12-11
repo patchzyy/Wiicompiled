@@ -141,6 +141,7 @@ inline void ApplyPendingMkwDynamicAspectSurface() {
 void GxWorkerBeginFrame();
 void GxWorkerEndFrame(AuroraImguiFrame* imgui);
 void SetAuroraFrameGxBegun(bool begun);
+void GxVtxShadowCheckAfterSync();
 
 inline bool BeginAuroraFrame() {
     if (GxWorker::ShouldDefer()) {
@@ -173,6 +174,7 @@ inline void EndAuroraFrame() {
         AuroraImguiFrame* imgui = aurora_end_frame_window();
         GxWorker::Submit([imgui] { GxWorkerEndFrame(imgui); });
         GxWorker::Sync(PerfStats::WaitSite::EndFrameSync);
+        GxVtxShadowCheckAfterSync();
         return;
     }
     aurora_end_frame();
