@@ -55,8 +55,48 @@ namespace MkwTls {
 // is a fatal configuration error reported by AllocateIndex.
 inline constexpr uint32_t kMaxSlots = 128;
 
+namespace detail {
+// Registered stacks (see RegisterStack). A slot is free while its block is null.
+struct StackRange {
+    std::atomic<uintptr_t> low{0};
+    std::atomic<uintptr_t> high{0};
+    std::atomic<void**> block{nullptr};
+};
+inline constexpr uint32_t kMaxStacks = 64;
+// Last slot that matched, per 64 KiB of stack address.
+inline constexpr uint32_t kHintShift = 16;
+inline constexpr uint32_t kHintCount = 256;
+extern StackRange g_stacks[kMaxStacks];
+extern std::atomic<uint32_t> g_stackCount;
+extern std::atomic<uint8_t> g_stackHints[kHintCount];
+// Scans every registered stack, then falls back to the OS thread-specific slot.
+void** CurrentBlockSlow(uintptr_t sp) noexcept;
+} // namespace detail
+
 // Returns the calling thread's slot array, creating it on first use.
-void** CurrentBlock() noexcept;
+//
+// Inline: translated code reaches it on every guest call (TryGetCpuContext) and many float
+// operations, and an out-of-line call made those huge functions save their live registers
+// around it. The usual case is one hint lookup and a range check. Relaxed loads suffice: a
+// lookup only matches the stack it runs on, which the same host thread registered (its own
+// stack, or a fiber made by the thread that runs it), so program order already makes that
+// registration visible; a stale count or hint only takes the slow path, which gives the same
+// block. (An acquire would cost an isync on PowerPC.)
+__attribute__((always_inline)) inline void** CurrentBlock() noexcept {
+    uintptr_t sp;
+    asm volatile("mr %0, 1" : "=r"(sp));
+    const uint32_t hint =
+        detail::g_stackHints[(sp >> detail::kHintShift) & (detail::kHintCount - 1u)].load(std::memory_order_relaxed);
+    if (hint < detail::g_stackCount.load(std::memory_order_relaxed)) [[likely]] {
+        const detail::StackRange& range = detail::g_stacks[hint];
+        const uintptr_t low = range.low.load(std::memory_order_relaxed);
+        if (sp - low < range.high.load(std::memory_order_relaxed) - low) [[likely]] {
+            if (void** block = range.block.load(std::memory_order_relaxed)) [[likely]]
+                return block;
+        }
+    }
+    return detail::CurrentBlockSlow(sp);
+}
 // Hands out slot indices 1..kMaxSlots-1 (0 means "not assigned yet").
 uint32_t AllocateIndex() noexcept;
 
