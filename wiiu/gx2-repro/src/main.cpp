@@ -11,6 +11,8 @@
 //   gameview       keep the game's viewport and scissor (with gamectx)
 //   nocull         draw both faces
 //   ps=<i>:<hex>   replace 32-bit word i (decimal) of the pixel program; may be repeated
+//   texmips=<loc>:<n>  give pixel texture <loc> only n mip levels (descriptor rebuilt)
+//   textile=<loc>:<mode>  re-lay pixel texture <loc> out in GX2 tile mode <mode>, contents zeroed
 //   psreg=<i>:<hex>  the same for the GX2PixelShader register words (0 = sq_pgm_resources_ps)
 //   dummy=vs|ps|both  move ALU writes to R123 (Mesa's "dummy" register, above NUM_GPRS) to a
 //                  real register: R<NUM_GPRS>, with NUM_GPRS raised by one
@@ -293,7 +295,7 @@ struct Options {
   uint32_t reps = 16;
   uint32_t seconds = 15;
   std::string text;
-  std::vector<std::pair<uint32_t, uint32_t>> psWords, psRegs;
+  std::vector<std::pair<uint32_t, uint32_t>> psWords, psRegs, texMips, texTile;
   bool dummyVs = false, dummyPs = false;
   // The game draws with reversed depth (GEQUAL against a cleared 0); WHB clears depth to 1, so by
   // default the replay tests depth ALWAYS and every covered pixel runs the pixel shader.
@@ -333,6 +335,11 @@ Options parse_options(const char* line) {
       const uint32_t index = std::strtoul(word + w.find('=') + 1, &end, 10);
       const uint32_t value = *end == ':' ? std::strtoul(end + 1, nullptr, 16) : 0;
       (w[2] == '=' ? o.psWords : o.psRegs).emplace_back(index, value);
+    } else if (w.rfind("texmips=", 0) == 0 || w.rfind("textile=", 0) == 0) {
+      char* end = nullptr;
+      const uint32_t location = std::strtoul(word + 8, &end, 10);
+      const uint32_t value = *end == ':' ? std::strtoul(end + 1, nullptr, 10) : 0;
+      (w[3] == 'm' ? o.texMips : o.texTile).emplace_back(location, value);
     } else if (w.rfind("dummy=", 0) == 0) {
       o.dummyVs = w == "dummy=vs" || w == "dummy=both";
       o.dummyPs = w == "dummy=ps" || w == "dummy=both";
@@ -550,6 +557,35 @@ void change_data(Capture& c, const Options& o) {
   }
   for (auto& t : c.textures) {
     auto& surface = t.texture.surface;
+    for (const auto& [location, mips] : o.texMips) {
+      if (!t.pixel || t.location != location || mips == 0) continue;
+      surface.mipLevels = mips;
+      t.texture.viewFirstMip = 0;
+      t.texture.viewNumMips = mips;
+      GX2InitTextureRegs(&t.texture);
+      log("repro: texture %u: %u mip level(s), regs %08x %08x %08x %08x %08x", location, mips,
+          t.texture.regs[0], t.texture.regs[1], t.texture.regs[2], t.texture.regs[3], t.texture.regs[4]);
+    }
+    for (const auto& [location, mode] : o.texTile) {
+      if (!t.pixel || t.location != location) continue;
+      const uint32_t oldMode = surface.tileMode;
+      surface.tileMode = static_cast<GX2TileMode>(mode);
+      surface.image = nullptr;
+      surface.mipmaps = nullptr;
+      GX2CalcSurfaceSizeAndAlignment(&surface);
+      std::vector<uint8_t> zeros(std::max(surface.imageSize, surface.mipmapSize), 0);
+      surface.image = gpu_copy(zeros.data(), surface.imageSize, surface.alignment);
+      if (surface.mipmapSize != 0) {
+        surface.mipmaps = gpu_copy(zeros.data(), surface.mipmapSize, surface.alignment);
+        GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, surface.mipmaps, surface.mipmapSize);
+      }
+      GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, surface.image, surface.imageSize);
+      GX2InitTextureRegs(&t.texture);
+      log("repro: texture %u: tile mode %u -> %u, image %u + mips %u bytes, pitch %u, regs %08x %08x %08x %08x %08x",
+          location, oldMode, static_cast<uint32_t>(surface.tileMode), surface.imageSize, surface.mipmapSize,
+          surface.pitch, t.texture.regs[0], t.texture.regs[1], t.texture.regs[2], t.texture.regs[3],
+          t.texture.regs[4]);
+    }
     if (o.fillTargets && surface.format == GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8) {
       std::memset(surface.image, 0xff, surface.imageSize);
       DCFlushRange(surface.image, surface.imageSize);
