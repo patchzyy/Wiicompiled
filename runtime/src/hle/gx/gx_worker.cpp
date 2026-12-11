@@ -14,6 +14,8 @@
 #include <cstring>
 #include <memory>
 #include <thread>
+
+#include "platform/host_platform.h"
 #include <vector>
 
 #if defined(_WIN32)
@@ -222,9 +224,8 @@ void WorkerMain() {
         }
     } signalExit;
     AuroraSetGxProducerThread();
-#if defined(_WIN32)
-    SetThreadDescription(GetCurrentThread(), L"GX worker");
-#endif
+    // Core 2, beside GX2's own thread: off the game thread's core 1, so the two overlap.
+    RuntimePlatform::PlaceCurrentThread("GX worker", 2);
     uint64_t tail = g_tail.load(std::memory_order_relaxed);
     for (;;) {
         uint64_t head = g_head.load(std::memory_order_acquire);

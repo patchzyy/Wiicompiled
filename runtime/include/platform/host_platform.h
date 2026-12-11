@@ -23,4 +23,9 @@ std::filesystem::path LogDirectory(std::string_view applicationName);
 
 uint64_t CurrentProcessId() noexcept;
 
+// Names the calling thread for debuggers and profilers and, on hosts where threads are pinned
+// by hand (Wii U: Cafe OS never moves a thread off the core it starts on), moves it to `core`.
+// Hosts that schedule threads themselves ignore `core`. `name` must outlive the thread.
+void PlaceCurrentThread(const char* name, int core) noexcept;
+
 } // namespace RuntimePlatform

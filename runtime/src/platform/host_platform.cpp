@@ -13,6 +13,12 @@
 #include <unistd.h>
 #endif
 
+#if defined(__WIIU__)
+#include <coreinit/core.h>
+#include <coreinit/thread.h>
+#include <cstdio>
+#endif
+
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <pwd.h>
@@ -100,6 +106,25 @@ uint64_t CurrentProcessId() noexcept {
     return static_cast<uint64_t>(::GetCurrentProcessId());
 #else
     return static_cast<uint64_t>(::getpid());
+#endif
+}
+
+void PlaceCurrentThread(const char* name, int core) noexcept {
+#if defined(__WIIU__)
+    OSThread* self = OSGetCurrentThread();
+    OSSetThreadName(self, name);
+    if (core >= 0 && core < 3) {
+        OSSetThreadAffinity(self, static_cast<OSThreadAttributes>(1u << core));
+        OSYieldThread(); // the move takes effect at the next reschedule
+    }
+    std::fprintf(stderr, "[thread] '%s' runs on core %u\n", name, OSGetCoreId());
+#elif defined(_WIN32)
+    const std::wstring wide(name, name + std::char_traits<char>::length(name));
+    SetThreadDescription(GetCurrentThread(), wide.c_str());
+    (void)core;
+#else
+    (void)name;
+    (void)core;
 #endif
 }
 

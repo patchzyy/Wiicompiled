@@ -1,3 +1,4 @@
+#include "platform/host_platform.h"
 #include "ax_dsp.h"
 
 #include "ax_internal.h"
@@ -1371,6 +1372,8 @@ private:
 
     void MixWorkerMain() {
         t_onMixWorker = true;
+        // Core 0: off the game thread's core 1 and the GX worker's core 2.
+        RuntimePlatform::PlaceCurrentThread("AX mix worker", 0);
 #if MKW_EMULATED_TLS
         // Registered for as long as this thread runs, so its lookups skip the OS call.
         MkwTls::RegisterCurrentThreadStack();
