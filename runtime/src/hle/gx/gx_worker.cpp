@@ -407,7 +407,9 @@ void Start() {
     g_exited.store(false, std::memory_order_relaxed);
     {
         // Core 2, beside GX2's own thread: off the game thread's core 1, so the two overlap.
-        RuntimePlatform::ThreadCoreScope core{2};
+        // Level with GX2 (15) and above the other threads there, so it starts as soon as the game
+        // thread hands it work or waits for it; it idles in a short spin and then a wait.
+        RuntimePlatform::ThreadPlacementScope placement{2, 15};
         g_thread = new std::thread(WorkerMain);
     }
     detail::g_active.store(true, std::memory_order_release);

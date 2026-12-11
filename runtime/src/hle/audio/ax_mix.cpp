@@ -1361,8 +1361,9 @@ private:
         m_mixPending = false;
         m_mixBusy = false;
         try {
-            // Core 0: off the game thread's core 1 and the GX worker's core 2.
-            RuntimePlatform::ThreadCoreScope core{0};
+            // Core 0: off the game thread's core 1 and the GX worker's core 2. Above the other
+            // threads there, since the game thread joins each mix.
+            RuntimePlatform::ThreadPlacementScope placement{0, 15};
             m_mixThread = std::thread([this] { MixWorkerMain(); });
         } catch (const std::system_error&) {
             RT_LOGF(RT_TAG_AUDIO, "failed to start the mix worker; mixing inline\n");

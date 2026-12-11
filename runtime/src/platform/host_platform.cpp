@@ -113,7 +113,8 @@ uint64_t CurrentProcessId() noexcept {
 void NameCurrentThread(const char* name) noexcept {
 #if defined(__WIIU__)
     OSSetThreadName(OSGetCurrentThread(), name);
-    std::fprintf(stderr, "[thread] '%s' runs on core %u\n", name, OSGetCoreId());
+    std::fprintf(stderr, "[thread] '%s' runs on core %u at priority %d\n", name, OSGetCoreId(),
+                 OSGetThreadPriority(OSGetCurrentThread()));
 #elif defined(_WIN32)
     const std::wstring wide(name, name + std::char_traits<char>::length(name));
     SetThreadDescription(GetCurrentThread(), wide.c_str());
@@ -127,28 +128,31 @@ namespace {
 std::mutex g_coreScopeMutex;
 OSThread* g_coreScopeOwner = nullptr; // written under g_coreScopeMutex; read by the owner only
 uint32_t g_coreScopeAffinity = 0;
+int32_t g_coreScopePriority = -1;
 } // namespace
 
-ThreadCoreScope::ThreadCoreScope(int core) noexcept {
+ThreadPlacementScope::ThreadPlacementScope(int core, int priority) noexcept {
     g_coreScopeMutex.lock();
     g_coreScopeOwner = OSGetCurrentThread();
     g_coreScopeAffinity = core >= 0 && core < 3 ? 1u << core : 0;
+    g_coreScopePriority = priority >= 0 && priority <= 31 ? priority : -1;
 }
 
-ThreadCoreScope::~ThreadCoreScope() {
+ThreadPlacementScope::~ThreadPlacementScope() {
     g_coreScopeOwner = nullptr;
     g_coreScopeMutex.unlock();
 }
 #else
-ThreadCoreScope::ThreadCoreScope(int) noexcept {}
-ThreadCoreScope::~ThreadCoreScope() = default;
+ThreadPlacementScope::ThreadPlacementScope(int, int) noexcept {}
+ThreadPlacementScope::~ThreadPlacementScope() = default;
 #endif
 
 } // namespace RuntimePlatform
 
 #if defined(__WIIU__)
 // wut starts every std::thread through OSCreateThread with any-core affinity (linked with
-// --wrap=OSCreateThread). Inside a ThreadCoreScope the thread gets the scope's core instead.
+// --wrap=OSCreateThread). Inside a ThreadPlacementScope the thread gets the scope's core and
+// priority instead.
 extern "C" BOOL __real_OSCreateThread(OSThread* thread, OSThreadEntryPointFn entry, int32_t argc, void* argv,
                                       void* stack, uint32_t stackSize, int32_t priority,
                                       OSThreadAttributes attributes);
@@ -156,10 +160,15 @@ extern "C" BOOL __real_OSCreateThread(OSThread* thread, OSThreadEntryPointFn ent
 extern "C" BOOL __wrap_OSCreateThread(OSThread* thread, OSThreadEntryPointFn entry, int32_t argc, void* argv,
                                       void* stack, uint32_t stackSize, int32_t priority,
                                       OSThreadAttributes attributes) {
-    if (RuntimePlatform::g_coreScopeOwner == OSGetCurrentThread() && RuntimePlatform::g_coreScopeAffinity != 0) {
-        attributes = static_cast<OSThreadAttributes>(
-            (static_cast<uint32_t>(attributes) & ~static_cast<uint32_t>(OS_THREAD_ATTRIB_AFFINITY_ANY)) |
-            RuntimePlatform::g_coreScopeAffinity);
+    if (RuntimePlatform::g_coreScopeOwner == OSGetCurrentThread()) {
+        if (RuntimePlatform::g_coreScopeAffinity != 0) {
+            attributes = static_cast<OSThreadAttributes>(
+                (static_cast<uint32_t>(attributes) & ~static_cast<uint32_t>(OS_THREAD_ATTRIB_AFFINITY_ANY)) |
+                RuntimePlatform::g_coreScopeAffinity);
+        }
+        if (RuntimePlatform::g_coreScopePriority >= 0) {
+            priority = RuntimePlatform::g_coreScopePriority;
+        }
     }
     return __real_OSCreateThread(thread, entry, argc, argv, stack, stackSize, priority, attributes);
 }

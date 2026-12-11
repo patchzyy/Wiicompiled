@@ -26,16 +26,17 @@ uint64_t CurrentProcessId() noexcept;
 // Names the calling thread for debuggers and profilers. `name` must outlive the thread.
 void NameCurrentThread(const char* name) noexcept;
 
-// While one lives, the threads the creating thread starts (std::thread included) begin on `core`,
-// on hosts where threads are pinned by hand: on Wii U a thread cannot change cores once it runs,
-// and std::thread would start it with any-core affinity. Other hosts ignore it. Scopes on
-// different threads take turns.
-class ThreadCoreScope {
+// While one lives, the threads the creating thread starts (std::thread included) begin on `core`
+// with `priority`, on hosts where threads are placed by hand: on Wii U a thread cannot change
+// cores once it runs, and std::thread would start it on any core at the default priority (16;
+// 0 is the highest, 31 the lowest). A negative value keeps the default. Other hosts ignore it.
+// Scopes on different threads take turns.
+class ThreadPlacementScope {
 public:
-    explicit ThreadCoreScope(int core) noexcept;
-    ~ThreadCoreScope();
-    ThreadCoreScope(const ThreadCoreScope&) = delete;
-    ThreadCoreScope& operator=(const ThreadCoreScope&) = delete;
+    explicit ThreadPlacementScope(int core, int priority = -1) noexcept;
+    ~ThreadPlacementScope();
+    ThreadPlacementScope(const ThreadPlacementScope&) = delete;
+    ThreadPlacementScope& operator=(const ThreadPlacementScope&) = delete;
 };
 
 } // namespace RuntimePlatform
