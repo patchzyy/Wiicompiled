@@ -224,8 +224,7 @@ void WorkerMain() {
         }
     } signalExit;
     AuroraSetGxProducerThread();
-    // Core 2, beside GX2's own thread: off the game thread's core 1, so the two overlap.
-    RuntimePlatform::PlaceCurrentThread("GX worker", 2);
+    RuntimePlatform::NameCurrentThread("GX worker");
     uint64_t tail = g_tail.load(std::memory_order_relaxed);
     for (;;) {
         uint64_t head = g_head.load(std::memory_order_acquire);
@@ -406,7 +405,11 @@ void Start() {
     g_stop.store(false, std::memory_order_relaxed);
     g_abandon.store(false, std::memory_order_relaxed);
     g_exited.store(false, std::memory_order_relaxed);
-    g_thread = new std::thread(WorkerMain);
+    {
+        // Core 2, beside GX2's own thread: off the game thread's core 1, so the two overlap.
+        RuntimePlatform::ThreadCoreScope core{2};
+        g_thread = new std::thread(WorkerMain);
+    }
     detail::g_active.store(true, std::memory_order_release);
     RT_LOGF(RT_TAG_GX, "GX worker started\n");
 }

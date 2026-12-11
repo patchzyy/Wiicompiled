@@ -108,7 +108,9 @@ target_link_libraries(WiiCompiled PRIVATE
 # Condition variables; see src/platform/wiiu/cond_wait_wiiu.cpp.
 target_link_options(WiiCompiled PRIVATE
     -Wl,--wrap=__syscall_cond_wait -Wl,--wrap=__syscall_cond_wait_recursive
-    -Wl,--wrap=__syscall_cond_signal -Wl,--wrap=__syscall_cond_broadcast -Wl,--wrap=__syscall_cond_close)
+    -Wl,--wrap=__syscall_cond_signal -Wl,--wrap=__syscall_cond_broadcast -Wl,--wrap=__syscall_cond_close
+    # Thread placement; see RuntimePlatform::ThreadCoreScope in src/platform/host_platform.cpp.
+    -Wl,--wrap=OSCreateThread)
 mkw_wiiu_create_rpx(WiiCompiled)
 # The .wuhb gets a title ID from its metadata rather than from the file contents, so Cemu
 # keeps one shader cache across builds (a bare .rpx starts a new one every build), and on

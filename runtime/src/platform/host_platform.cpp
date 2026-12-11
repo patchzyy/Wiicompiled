@@ -14,6 +14,7 @@
 #endif
 
 #if defined(__WIIU__)
+#include <mutex>
 #include <coreinit/core.h>
 #include <coreinit/thread.h>
 #include <cstdio>
@@ -109,23 +110,57 @@ uint64_t CurrentProcessId() noexcept {
 #endif
 }
 
-void PlaceCurrentThread(const char* name, int core) noexcept {
+void NameCurrentThread(const char* name) noexcept {
 #if defined(__WIIU__)
-    OSThread* self = OSGetCurrentThread();
-    OSSetThreadName(self, name);
-    if (core >= 0 && core < 3) {
-        OSSetThreadAffinity(self, static_cast<OSThreadAttributes>(1u << core));
-        OSYieldThread(); // the move takes effect at the next reschedule
-    }
+    OSSetThreadName(OSGetCurrentThread(), name);
     std::fprintf(stderr, "[thread] '%s' runs on core %u\n", name, OSGetCoreId());
 #elif defined(_WIN32)
     const std::wstring wide(name, name + std::char_traits<char>::length(name));
     SetThreadDescription(GetCurrentThread(), wide.c_str());
-    (void)core;
 #else
     (void)name;
-    (void)core;
 #endif
 }
 
+#if defined(__WIIU__)
+namespace {
+std::mutex g_coreScopeMutex;
+OSThread* g_coreScopeOwner = nullptr; // written under g_coreScopeMutex; read by the owner only
+uint32_t g_coreScopeAffinity = 0;
+} // namespace
+
+ThreadCoreScope::ThreadCoreScope(int core) noexcept {
+    g_coreScopeMutex.lock();
+    g_coreScopeOwner = OSGetCurrentThread();
+    g_coreScopeAffinity = core >= 0 && core < 3 ? 1u << core : 0;
+}
+
+ThreadCoreScope::~ThreadCoreScope() {
+    g_coreScopeOwner = nullptr;
+    g_coreScopeMutex.unlock();
+}
+#else
+ThreadCoreScope::ThreadCoreScope(int) noexcept {}
+ThreadCoreScope::~ThreadCoreScope() = default;
+#endif
+
 } // namespace RuntimePlatform
+
+#if defined(__WIIU__)
+// wut starts every std::thread through OSCreateThread with any-core affinity (linked with
+// --wrap=OSCreateThread). Inside a ThreadCoreScope the thread gets the scope's core instead.
+extern "C" BOOL __real_OSCreateThread(OSThread* thread, OSThreadEntryPointFn entry, int32_t argc, void* argv,
+                                      void* stack, uint32_t stackSize, int32_t priority,
+                                      OSThreadAttributes attributes);
+
+extern "C" BOOL __wrap_OSCreateThread(OSThread* thread, OSThreadEntryPointFn entry, int32_t argc, void* argv,
+                                      void* stack, uint32_t stackSize, int32_t priority,
+                                      OSThreadAttributes attributes) {
+    if (RuntimePlatform::g_coreScopeOwner == OSGetCurrentThread() && RuntimePlatform::g_coreScopeAffinity != 0) {
+        attributes = static_cast<OSThreadAttributes>(
+            (static_cast<uint32_t>(attributes) & ~static_cast<uint32_t>(OS_THREAD_ATTRIB_AFFINITY_ANY)) |
+            RuntimePlatform::g_coreScopeAffinity);
+    }
+    return __real_OSCreateThread(thread, entry, argc, argv, stack, stackSize, priority, attributes);
+}
+#endif

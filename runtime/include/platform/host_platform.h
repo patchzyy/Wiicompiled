@@ -23,9 +23,19 @@ std::filesystem::path LogDirectory(std::string_view applicationName);
 
 uint64_t CurrentProcessId() noexcept;
 
-// Names the calling thread for debuggers and profilers and, on hosts where threads are pinned
-// by hand (Wii U: Cafe OS never moves a thread off the core it starts on), moves it to `core`.
-// Hosts that schedule threads themselves ignore `core`. `name` must outlive the thread.
-void PlaceCurrentThread(const char* name, int core) noexcept;
+// Names the calling thread for debuggers and profilers. `name` must outlive the thread.
+void NameCurrentThread(const char* name) noexcept;
+
+// While one lives, the threads the creating thread starts (std::thread included) begin on `core`,
+// on hosts where threads are pinned by hand: on Wii U a thread cannot change cores once it runs,
+// and std::thread would start it with any-core affinity. Other hosts ignore it. Scopes on
+// different threads take turns.
+class ThreadCoreScope {
+public:
+    explicit ThreadCoreScope(int core) noexcept;
+    ~ThreadCoreScope();
+    ThreadCoreScope(const ThreadCoreScope&) = delete;
+    ThreadCoreScope& operator=(const ThreadCoreScope&) = delete;
+};
 
 } // namespace RuntimePlatform

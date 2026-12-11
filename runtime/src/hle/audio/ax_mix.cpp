@@ -1361,6 +1361,8 @@ private:
         m_mixPending = false;
         m_mixBusy = false;
         try {
+            // Core 0: off the game thread's core 1 and the GX worker's core 2.
+            RuntimePlatform::ThreadCoreScope core{0};
             m_mixThread = std::thread([this] { MixWorkerMain(); });
         } catch (const std::system_error&) {
             RT_LOGF(RT_TAG_AUDIO, "failed to start the mix worker; mixing inline\n");
@@ -1372,8 +1374,7 @@ private:
 
     void MixWorkerMain() {
         t_onMixWorker = true;
-        // Core 0: off the game thread's core 1 and the GX worker's core 2.
-        RuntimePlatform::PlaceCurrentThread("AX mix worker", 0);
+        RuntimePlatform::NameCurrentThread("AX mix worker");
 #if MKW_EMULATED_TLS
         // Registered for as long as this thread runs, so its lookups skip the OS call.
         MkwTls::RegisterCurrentThreadStack();
