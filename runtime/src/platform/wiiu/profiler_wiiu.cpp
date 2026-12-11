@@ -1,16 +1,17 @@
 // Sampling profiler for the Wii U build (performance aid).
 //
-// When sd:/wiiu/apps/Wiicompiled/profile exists, a periodic OS alarm on the core of one thread
-// (by default the game's "Default Core 1") records where that thread is. Cafe OS runs alarm
-// callbacks on its own alarm thread of the core that set the alarm, so the callback preempts the
-// sampled thread, whose full context has just been saved: program counter, link register and
-// stack back chain are exact. When the thread was blocked instead, the sample shows where it
-// waits. (Suspending a thread from another core is no use: OSSuspendThread takes 10-25 ms to
-// take effect there.)
+// When sd:/wiiu/apps/Wiicompiled/profile exists, a periodic OS alarm on the core of each chosen
+// thread (by default the game's "Default Core 1") records where that thread is. Cafe OS runs
+// alarm callbacks on its own alarm thread of the core that set the alarm, so the callback
+// preempts the sampled thread, whose full context has just been saved: program counter, link
+// register and stack back chain are exact. When the thread was blocked instead, the sample shows
+// where it waits. (Suspending a thread from another core is no use: OSSuspendThread takes
+// 10-25 ms to take effect there.)
 //
-// The file may hold "<delay s> <duration s> <interval us> [thread name]" (default
-// "60 30 1000 Default Core 1"). After the run it writes profile.bin next to it;
-// wiiu/tools/profile_report.py turns that into a report. Nothing runs when the file is absent.
+// The file holds "<delay s> <duration s> <interval us> [thread name[,thread name...]]" (default
+// "60 30 1000 Default Core 1"), at most one thread per core. After the run it writes profile.bin
+// next to it; wiiu/tools/profile_report.py turns that into a report. Nothing runs when the file
+// is absent.
 #include <coreinit/alarm.h>
 #include <coreinit/core.h>
 #include <coreinit/thread.h>
@@ -29,6 +30,7 @@ constexpr const char* kFlagPath = "/vol/external01/wiiu/apps/Wiicompiled/profile
 constexpr const char* kOutPath = "/vol/external01/wiiu/apps/Wiicompiled/profile.bin";
 constexpr uint32_t kMaxFrames = 8;
 constexpr uint32_t kStackSize = 64 * 1024;
+constexpr uint32_t kCores = 3;
 
 struct Sample {
     uint32_t thread;
@@ -38,20 +40,25 @@ struct Sample {
     uint32_t frames[kMaxFrames];
 };
 
-struct Settings {
-    uint32_t delayS = 60;
-    uint32_t durationS = 30;
-    uint32_t intervalUs = 1000;
-    char threadName[48] = "Default Core 1";
+// One sampled thread. Only the alarm callbacks of its core write to it, and they do not nest.
+struct Target {
+    char name[32] = {};
+    OSThread* thread = nullptr;
+    uint32_t core = 0;
+    Sample* samples = nullptr;
+    uint32_t capacity = 0;
+    uint32_t count = 0;
+    uint32_t dropped = 0;
+    OSAlarm alarm;
+    OSThread alarmThread;
 };
 
-Settings g_settings;
-OSThread* g_target = nullptr;
-uint32_t g_core = 0;
-Sample* g_samples = nullptr;
-uint32_t g_capacity = 0;
-uint32_t g_count = 0;     // only written by alarm callbacks on g_core, which do not nest
-uint32_t g_dropped = 0;
+uint32_t g_delayS = 60;
+uint32_t g_durationS = 30;
+uint32_t g_intervalUs = 1000;
+char g_names[128] = "Default Core 1";
+Target g_targets[kCores];
+uint32_t g_targetCount = 0;
 uint32_t g_wrongCore = 0;
 
 bool InStack(const OSThread* thread, uint32_t address) {
@@ -60,20 +67,21 @@ bool InStack(const OSThread* thread, uint32_t address) {
     return address >= bottom && address + 8 <= top && (address & 3) == 0;
 }
 
-// Runs on the alarm thread of g_core, which has just preempted (or found blocked) the target.
-// No locks, no allocation, no I/O.
-void OnAlarm(OSAlarm*, OSContext*) {
-    if (OSGetCoreId() != g_core) {
+// Runs on the alarm thread of the target's core, which has just preempted (or found blocked) the
+// target. No locks, no allocation, no I/O.
+void OnAlarm(OSAlarm* alarm, OSContext*) {
+    Target& target = *static_cast<Target*>(OSGetAlarmUserData(alarm));
+    if (OSGetCoreId() != target.core) {
         ++g_wrongCore;
         return;
     }
-    if (g_count >= g_capacity) {
-        ++g_dropped;
+    if (target.count >= target.capacity) {
+        ++target.dropped;
         return;
     }
-    OSThread* thread = g_target;
+    OSThread* thread = target.thread;
     const OSContext& context = thread->context;
-    Sample& sample = g_samples[g_count++];
+    Sample& sample = target.samples[target.count++];
     sample.thread = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(thread));
     sample.pc = context.srr0;
     sample.lr = context.lr;
@@ -108,13 +116,14 @@ OSThread* FindThread(const char* name) {
 }
 
 // Runs on the target's core: alarms fire on the core that set them.
-int AlarmThreadEntry(int, void*) {
-    OSAlarm alarm;
-    OSCreateAlarm(&alarm);
-    const OSTime interval = OSMicrosecondsToTicks(g_settings.intervalUs);
-    OSSetPeriodicAlarm(&alarm, OSGetTime() + interval, interval, OnAlarm);
-    OSSleepTicks(OSSecondsToTicks(g_settings.durationS));
-    OSCancelAlarm(&alarm);
+int AlarmThreadEntry(int, void* argument) {
+    Target& target = *static_cast<Target*>(argument);
+    OSCreateAlarm(&target.alarm);
+    OSSetAlarmUserData(&target.alarm, &target);
+    const OSTime interval = OSMicrosecondsToTicks(g_intervalUs);
+    OSSetPeriodicAlarm(&target.alarm, OSGetTime() + interval, interval, OnAlarm);
+    OSSleepTicks(OSSecondsToTicks(g_durationS));
+    OSCancelAlarm(&target.alarm);
     return 0;
 }
 
@@ -124,55 +133,86 @@ void WriteProfile() {
         PROF_LOG("[prof] cannot write %s\n", kOutPath);
         return;
     }
-    // Big-endian, like the console: magic, version, interval, core, thread count, then the
-    // thread (pointer and name), then the sample count, dropped count and samples.
-    const uint32_t header[5] = {0x57435046u /* WCPF */, 2u, g_settings.intervalUs, g_core, 1u};
+    // Big-endian, like the console: magic, version 3, interval, target count; then per target its
+    // core, thread pointer, name, sample count, dropped count and samples.
+    const uint32_t header[4] = {0x57435046u /* WCPF */, 3u, g_intervalUs, g_targetCount};
     std::fwrite(header, sizeof(header), 1, file);
-    char name[32] = {};
-    std::strncpy(name, g_settings.threadName, sizeof(name) - 1);
-    const uint32_t target = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(g_target));
-    std::fwrite(&target, 4, 1, file);
-    std::fwrite(name, sizeof(name), 1, file);
-    const uint32_t counts[2] = {g_count, g_dropped};
-    std::fwrite(counts, sizeof(counts), 1, file);
-    std::fwrite(g_samples, sizeof(Sample), g_count, file);
+    for (uint32_t i = 0; i < g_targetCount; ++i) {
+        const Target& target = g_targets[i];
+        const uint32_t head[2] = {target.core, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(target.thread))};
+        std::fwrite(head, sizeof(head), 1, file);
+        std::fwrite(target.name, sizeof(target.name), 1, file);
+        const uint32_t counts[2] = {target.count, target.dropped};
+        std::fwrite(counts, sizeof(counts), 1, file);
+        std::fwrite(target.samples, sizeof(Sample), target.count, file);
+        PROF_LOG("[prof] '%s' on core %u: %u samples (dropped %u)\n", target.name, target.core, target.count,
+                 target.dropped);
+    }
     std::fclose(file);
-    PROF_LOG("[prof] wrote %u samples of '%s' on core %u (dropped %u, wrong core %u) to profile.bin\n", g_count,
-             g_settings.threadName, g_core, g_dropped, g_wrongCore);
+    PROF_LOG("[prof] wrote profile.bin (wrong core %u)\n", g_wrongCore);
+}
+
+// Finds the named threads and gets a target ready for each one on a core not taken yet.
+void FindTargets() {
+    bool coreTaken[kCores] = {};
+    for (char* name = std::strtok(g_names, ","); name != nullptr; name = std::strtok(nullptr, ",")) {
+        while (*name == ' ') ++name;
+        OSThread* thread = FindThread(name);
+        if (thread == nullptr) {
+            PROF_LOG("[prof] no thread named '%s'\n", name);
+            continue;
+        }
+        const uint32_t affinity = static_cast<uint32_t>(thread->attr) & 7u;
+        const uint32_t core = affinity & 1u ? 0 : affinity & 2u ? 1 : 2;
+        if ((affinity & (affinity - 1u)) != 0) {
+            PROF_LOG("[prof] '%s' may run on several cores (affinity %x); sampling core %u\n", name, affinity, core);
+        }
+        if (coreTaken[core] || g_targetCount == kCores) {
+            PROF_LOG("[prof] skipping '%s': core %u already sampled\n", name, core);
+            continue;
+        }
+        coreTaken[core] = true;
+        Target& target = g_targets[g_targetCount];
+        std::strncpy(target.name, name, sizeof(target.name) - 1);
+        target.thread = thread;
+        target.core = core;
+        target.capacity = g_durationS * (1000000u / g_intervalUs) + 1000u;
+        target.samples = static_cast<Sample*>(std::malloc(sizeof(Sample) * target.capacity));
+        if (target.samples == nullptr) {
+            PROF_LOG("[prof] out of memory for '%s'\n", name);
+            continue;
+        }
+        ++g_targetCount;
+    }
 }
 
 int StarterEntry(int, void*) {
-    OSSleepTicks(OSSecondsToTicks(g_settings.delayS));
-    g_target = FindThread(g_settings.threadName);
-    if (g_target == nullptr) {
-        PROF_LOG("[prof] no thread named '%s'\n", g_settings.threadName);
+    OSSleepTicks(OSSecondsToTicks(g_delayS));
+    FindTargets();
+    uint32_t started = 0;
+    for (uint32_t i = 0; i < g_targetCount; ++i) {
+        Target& target = g_targets[i];
+        auto* stack = static_cast<uint8_t*>(std::aligned_alloc(16, kStackSize));
+        if (stack == nullptr ||
+            !OSCreateThread(&target.alarmThread, AlarmThreadEntry, 0, &target, stack + kStackSize, kStackSize, 16,
+                            static_cast<OSThreadAttributes>(1u << target.core))) {
+            PROF_LOG("[prof] could not start the alarm thread for '%s'\n", target.name);
+            target.count = 0;
+            continue;
+        }
+        OSSetThreadName(&target.alarmThread, "Profiler alarm");
+        PROF_LOG("[prof] sampling '%s' every %u us for %u s on core %u\n", target.name, g_intervalUs, g_durationS,
+                 target.core);
+        OSResumeThread(&target.alarmThread);
+        ++started;
+    }
+    if (started == 0) {
         return 0;
     }
-    const uint32_t affinity = static_cast<uint32_t>(g_target->attr) & 7u;
-    g_core = affinity & 1u ? 0 : affinity & 2u ? 1 : 2;
-    if ((affinity & (affinity - 1u)) != 0) {
-        PROF_LOG("[prof] '%s' may run on several cores (affinity %x); sampling core %u\n", g_settings.threadName,
-                 affinity, g_core);
+    for (uint32_t i = 0; i < g_targetCount; ++i) {
+        int result = 0;
+        OSJoinThread(&g_targets[i].alarmThread, &result);
     }
-    g_capacity = g_settings.durationS * (1000000u / g_settings.intervalUs) + 1000u;
-    g_samples = static_cast<Sample*>(std::malloc(sizeof(Sample) * g_capacity));
-    auto* stack = static_cast<uint8_t*>(std::aligned_alloc(16, kStackSize));
-    if (g_samples == nullptr || stack == nullptr) {
-        PROF_LOG("[prof] out of memory\n");
-        return 0;
-    }
-    static OSThread alarmThread;
-    if (!OSCreateThread(&alarmThread, AlarmThreadEntry, 0, nullptr, stack + kStackSize, kStackSize, 16,
-                        static_cast<OSThreadAttributes>(1u << g_core))) {
-        PROF_LOG("[prof] could not start the alarm thread\n");
-        return 0;
-    }
-    OSSetThreadName(&alarmThread, "Profiler alarm");
-    PROF_LOG("[prof] sampling '%s' every %u us for %u s on core %u\n", g_settings.threadName,
-             g_settings.intervalUs, g_settings.durationS, g_core);
-    OSResumeThread(&alarmThread);
-    int result = 0;
-    OSJoinThread(&alarmThread, &result);
     WriteProfile();
     return 0;
 }
@@ -183,21 +223,21 @@ struct Profiler {
         if (file == nullptr) {
             return;
         }
-        char line[128] = {};
+        char line[160] = {};
         std::fgets(line, sizeof(line), file);
         std::fclose(file);
         unsigned delayS = 60, durationS = 30, intervalUs = 1000;
         int used = 0;
         if (std::sscanf(line, "%u %u %u %n", &delayS, &durationS, &intervalUs, &used) >= 3 && line[used] != '\0') {
-            std::strncpy(g_settings.threadName, line + used, sizeof(g_settings.threadName) - 1);
-            for (char* end = g_settings.threadName + std::strlen(g_settings.threadName);
-                 end > g_settings.threadName && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ');) {
+            std::strncpy(g_names, line + used, sizeof(g_names) - 1);
+            for (char* end = g_names + std::strlen(g_names);
+                 end > g_names && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ');) {
                 *--end = '\0';
             }
         }
-        g_settings.delayS = delayS;
-        g_settings.durationS = durationS == 0 || durationS > 300 ? 30 : durationS;
-        g_settings.intervalUs = intervalUs < 100 ? 100 : intervalUs;
+        g_delayS = delayS;
+        g_durationS = durationS == 0 || durationS > 300 ? 30 : durationS;
+        g_intervalUs = intervalUs < 100 ? 100 : intervalUs;
         static OSThread starter;
         auto* stack = static_cast<uint8_t*>(std::aligned_alloc(16, kStackSize));
         if (stack == nullptr ||

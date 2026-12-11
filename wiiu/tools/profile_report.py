@@ -18,11 +18,37 @@ DEVKITPPC_BIN = os.path.join(os.environ.get("DEVKITPRO", "C:/devkitPro/opt/devki
 MAX_FRAMES = 8
 
 
+def read_sample(data, pos, version):
+    words = struct.unpack_from(">%dI" % (4 + MAX_FRAMES), data, pos)
+    thread, pc, lr, depth = words[:4]
+    state = depth >> 16 if version >= 2 else 2
+    depth &= 0xFF
+    return thread, pc, lr, words[4:4 + min(depth, MAX_FRAMES)], state
+
+
 def read_profile(path):
     data = open(path, "rb").read()
+    magic, version = struct.unpack_from(">2I", data, 0)
+    if magic != 0x57435046 or version not in (1, 2, 3):
+        raise SystemExit("not a version 1-3 profile.bin")
+    size = 4 * (4 + MAX_FRAMES)
+    if version == 3:
+        # One block per sampled thread: core, thread, name, count, dropped, samples.
+        interval, ntargets = struct.unpack_from(">2I", data, 8)
+        pos = 16
+        names, samples, dropped = {}, [], []
+        for _ in range(ntargets):
+            core, tid = struct.unpack_from(">2I", data, pos)
+            names[tid] = data[pos + 8:pos + 40].split(b"\0", 1)[0].decode("latin1") or "?"
+            count, drop = struct.unpack_from(">2I", data, pos + 40)
+            pos += 48
+            dropped.append(drop)
+            for _ in range(count):
+                thread, pc, lr, frames, state = read_sample(data, pos, version)
+                pos += size
+                samples.append((core, thread, pc, lr, frames, state))
+        return interval, 3, names, samples, dropped
     magic, version, interval, cores, nthreads = struct.unpack_from(">5I", data, 0)
-    if magic != 0x57435046 or version not in (1, 2):
-        raise SystemExit("not a version 1 or 2 profile.bin")
     pos = 20
     names = {}
     for _ in range(nthreads):
@@ -117,6 +143,8 @@ def main():
         chosen = [t for t, n in names.items() if n == args.thread]
     else:
         chosen = [max(by_thread, key=lambda t: by_thread[t] if "Idle" not in names.get(t, "") else -1)]
+        if len(names) <= 3:  # version 3 samples a few chosen threads: report each of them
+            chosen = [t for t, _ in by_thread.most_common()]
     state_names = {1: "ready (preempted)", 2: "running", 4: "waiting", 8: "moribund"}
     for thread in chosen:
         everything = [s for s in samples if s[1] == thread]
