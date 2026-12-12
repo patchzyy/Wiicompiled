@@ -2026,22 +2026,6 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     var selected = pul.SelectRegion(region);
     // The server validates the hash of the unmodified chunk.
     var sourceKamekCodeSha1 = SHA1.HashData(selected.CodeBlob);
-    var guestRegion = GuestRegions.FromGameId(project?.Identity.GameId);
-    if (pul.IsCombined && guestRegion != GuestRegion.Pal && pul.Chunks.FirstOrDefault(c => c.Index == 0) is { } pal)
-    {
-        try
-        {
-            var corrected = PulsarRegionPatches.CorrectUnportedHooks(selected, pal, guestRegion, image.Value, functionMap);
-            if (!ReferenceEquals(corrected, selected))
-                Console.WriteLine("[translator] Moved Pulsar's unported PAL hooks to their regional slots.");
-            selected = corrected;
-        }
-        catch (InvalidDataException ex)
-        {
-            Console.Error.WriteLine($"[translator] Cannot apply Pulsar hooks for {region}: {ex.Message}");
-            return 1;
-        }
-    }
     if (string.Equals(profile?.Name, "retro-rewind", StringComparison.OrdinalIgnoreCase))
     {
         var esrb = RetroRewindRegionPatches.ApplyUsEsrbSkip(selected, project?.Identity.GameId, image.Value);
@@ -2095,7 +2079,7 @@ int RunTranslateModCore(string? outputDirectoryOverride)
         Console.WriteLine($"[translator] Retro WFC shared payload validated: {retroWfcLoweringPlan.StaticBytePatches.Count:N0} static byte patch(es), {retroWfcLoweringPlan.ExecutableHooks.Count:N0} executable hook(s), {retroWfcLoweringPlan.StaticPointers.Count:N0} static pointer(s).");
     }
 
-    var patchPlan = KamekPatchPlanner.Build(selected, baseManifest, moduleGuestBase);
+    var patchPlan = KamekPatchPlanner.Build(selected, baseManifest, moduleGuestBase, relFile.Value?.FileSize ?? 0);
     var continuationPlan = ContinuationPlanner.Build(selected, baseManifest, moduleGuestBase);
 
     if (patchPlan.Unsupported.Any())

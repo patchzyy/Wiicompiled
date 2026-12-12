@@ -115,7 +115,8 @@ public static class KamekPatchPlanner
     private const uint CodehandlerRegionStart = 0x80001920;
     private const uint CodehandlerRegionEnd = 0x80001924;
 
-    public static KamekPatchPlan Build(KamekChunk chunk, BaseManifest baseManifest, uint moduleGuestBase)
+    public static KamekPatchPlan Build(KamekChunk chunk, BaseManifest baseManifest, uint moduleGuestBase,
+        uint relFileSize = 0)
     {
         var functionIndex = new BaseFunctionIndex(baseManifest.Functions);
         var classifications = new List<KamekPatchClassification>(chunk.Commands.Count);
@@ -140,7 +141,18 @@ public static class KamekPatchPlanner
             var section = FindSection(baseManifest, command.Address);
             if (section is null)
             {
-                classifications.Add(Unsupported(command, "absolute command address is outside known base sections"));
+                // The loader writes pointers into the entire REL image, including bytes between sections.
+                var end = (ulong)command.Address + sizeof(uint);
+                if (command.Id == KamekCommandId.Addr32 && command.Address >= baseManifest.RelBaseAddress &&
+                    end <= (ulong)baseManifest.RelBaseAddress + relFileSize &&
+                    !baseManifest.Sections.Any(s => s.GuestStart > command.Address && s.GuestStart < end))
+                {
+                    classifications.Add(DataPatch(command, "REL image"));
+                }
+                else
+                {
+                    classifications.Add(Unsupported(command, "absolute command address is outside known base sections"));
+                }
                 continue;
             }
 
@@ -182,16 +194,7 @@ public static class KamekPatchPlanner
                 continue;
             }
 
-            classifications.Add(new KamekPatchClassification(
-                KamekPatchClassificationKind.BaseDataPatch,
-                command.Id,
-                command.Address,
-                true,
-                null,
-                null,
-                section.Name,
-                "absolute non-executable command applies as data patch",
-                command.Arguments));
+            classifications.Add(DataPatch(command, section.Name));
         }
 
         return new KamekPatchPlan
@@ -200,6 +203,10 @@ public static class KamekPatchPlanner
             Classifications = classifications
         };
     }
+
+    private static KamekPatchClassification DataPatch(KamekCommand command, string sectionName) =>
+        new(KamekPatchClassificationKind.BaseDataPatch, command.Id, command.Address, true,
+            null, null, sectionName, "absolute non-executable command applies as data patch", command.Arguments);
 
     private static KamekPatchClassification Unsupported(KamekCommand command, string reason) =>
         new(
