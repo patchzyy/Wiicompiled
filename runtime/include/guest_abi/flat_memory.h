@@ -1,6 +1,7 @@
 #pragma once
 
 // Flat 4 GiB guest address space constants used by translated accesses; see guest_flat_memory.h.
+#include "guest_abi/flat_write_policy.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -62,8 +63,6 @@ inline constexpr bool kFlatFoldsDisplacement = true;
 inline constexpr bool kFlatFoldsDisplacement = false;
 #endif
 inline constexpr uint64_t kFlatWrapGuardSize = 0x10000;  // one allocation granule, covers |d| <= 32 KiB + 8
-inline constexpr int32_t kFlatMinDisplacement = -32768;
-inline constexpr int32_t kFlatMaxDisplacement = 32767;
 
 #if defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
 inline constexpr bool RequiresCheckedAccess() noexcept { return false; }

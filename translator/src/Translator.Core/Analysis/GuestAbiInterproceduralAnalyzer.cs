@@ -278,50 +278,12 @@ public static class GuestAbiInterproceduralAnalyzer
             foreach (var target in targets) reverse[target].Add(address);
         }
 
-        var visited = new HashSet<uint>();
-        var finishOrder = new List<uint>(addresses.Length);
-        foreach (var root in addresses)
-        {
-            if (!visited.Add(root)) continue;
-            var traversal = new Stack<(uint Address, int NextTarget)>();
-            traversal.Push((root, 0));
-            while (traversal.Count != 0)
-            {
-                var (address, nextTarget) = traversal.Pop();
-                var targets = adjacency[address];
-                if (nextTarget < targets.Length)
-                {
-                    traversal.Push((address, nextTarget + 1));
-                    var target = targets[nextTarget];
-                    if (visited.Add(target)) traversal.Push((target, 0));
-                    continue;
-                }
-
-                finishOrder.Add(address);
-            }
-        }
-
-        visited.Clear();
         var result = new List<IReadOnlyList<uint>>();
-        for (var orderIndex = finishOrder.Count - 1; orderIndex >= 0; --orderIndex)
+        foreach (var component in GraphComponents.Find<uint>(addresses, a => adjacency[a], a => reverse[a]))
         {
-            var root = finishOrder[orderIndex];
-            if (!visited.Add(root)) continue;
-            var component = new List<uint>();
-            var traversal = new Stack<uint>();
-            traversal.Push(root);
-            while (traversal.Count != 0)
-            {
-                var address = traversal.Pop();
-                component.Add(address);
-                foreach (var caller in reverse[address])
-                    if (visited.Add(caller)) traversal.Push(caller);
-            }
-
             component.Sort();
             result.Add(component);
         }
-
         result.Sort(static (left, right) => left[0].CompareTo(right[0]));
         return result;
     }

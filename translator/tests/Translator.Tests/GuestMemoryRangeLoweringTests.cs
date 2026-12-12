@@ -11,6 +11,65 @@ namespace Translator.Tests;
 
 public sealed class GuestMemoryRangeLoweringTests
 {
+    [Fact]
+    public void ShortStackQuadUsesDisplacementAfterFrameAllocation()
+    {
+        var instructions = new List<IrInstruction>
+        {
+            new IrStore(new IrAddress("r1", -64), IrValue.Register("r1"), 4),
+            new IrBinary("r1", IrValue.Register("r1"), IrValue.Imm(-64), "add")
+        };
+        for (var i = 0; i < 4; i++)
+            instructions.Add(new IrStore(new IrAddress("r1", 48 + 4 * i), IrValue.Register($"r{28 + i}"), 4));
+        instructions.Add(new IrReturn(null));
+        var function = new IrFunction("stack_frame", "entry", [new IrBasicBlock("entry", instructions)]);
+        var result = GuestMemoryRangeLowering.Lower(function, packStackGprs: true).Blocks[0].Instructions;
+        Assert.Equal(48, Assert.Single(result.OfType<IrResolveGuestMemoryRange>()).MinOffset);
+        Assert.Equal(2, result.OfType<IrResolvedStorePair>().Count());
+        Assert.Same(instructions[0], Assert.Single(result.OfType<IrStore>()));
+    }
+
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 0)]
+    public void ShortStackQuadSkipsOnlyDisabledTraces(bool ignoreTraces, int ranges)
+    {
+        var instructions = new List<IrInstruction>();
+        for (var i = 0; i < 6; i++)
+        {
+            instructions.Add(new IrTracePpc((uint)i * 4, "stw", ""));
+            instructions.Add(new IrStore(new IrAddress("r1", 4 * i), IrValue.Register($"r{26 + i}"), 4));
+        }
+        instructions.Add(new IrReturn(null));
+        var function = new IrFunction("traced_stack", "entry", [new IrBasicBlock("entry", instructions)]);
+        var result = GuestMemoryRangeLowering.Lower(function, ignoreDisabledPcTraces: ignoreTraces, packStackGprs: true);
+        var lowered = result.Blocks[0].Instructions;
+        Assert.Equal(ranges, lowered.OfType<IrResolveGuestMemoryRange>().Count());
+        Assert.Equal(2 * ranges, lowered.OfType<IrResolvedStorePair>().Count());
+        Assert.Equal(6 - 4 * ranges, lowered.OfType<IrStore>().Count());
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void InterruptedStackQuadsStayScalar(bool load, bool splitEveryWord)
+    {
+        var instructions = new List<IrInstruction>();
+        for (var i = 0; i < 4; i++)
+        {
+            if (i == 2 || (splitEveryWord && i != 0))
+                instructions.Add(new IrBinary("r3", IrValue.Register("r3"), IrValue.Imm(1), "add"));
+            var address = new IrAddress("r1", 4 * i - 4);
+            var gpr = $"r{28 + i}";
+            instructions.Add(load ? new IrLoad(gpr, address, 4) : new IrStore(address, IrValue.Register(gpr), 4));
+        }
+        instructions.Add(new IrReturn(null));
+        var function = new IrFunction("split_stack", "entry", [new IrBasicBlock("entry", instructions)]);
+        var result = GuestMemoryRangeLowering.Lower(function, ignoreDisabledPcTraces: true, packStackGprs: true);
+        Assert.Equal(instructions, result.Blocks[0].Instructions);
+    }
+
     [Theory]
     [InlineData(true, 28, 4, true)]
     [InlineData(false, 26, 6, true)]

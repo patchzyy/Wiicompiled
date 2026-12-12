@@ -184,6 +184,23 @@ public sealed class DirtyRegisterWritebackCodeGenTests
     }
 
     [Fact]
+    public void LongAcyclicChainUsesLinearComponentTraversal()
+    {
+        const int length = 2000;
+        var visits = 0;
+        IReadOnlyList<int> Next(int i)
+        {
+            visits++;
+            return i + 1 < length ? [i + 1] : [];
+        }
+        var components = GraphComponents.Find<int>(Enumerable.Range(0, length), Next,
+            i => i == 0 ? [] : [i - 1]).ToArray();
+        Assert.Equal(length, components.Length);
+        Assert.All(components, component => Assert.Single(component));
+        Assert.InRange(visits, length, 2 * length);
+    }
+
+    [Fact]
     public void IndirectLoopPublishesInvariantGprsOnceAndReloadsTheCallbacksValues()
     {
         var function = new IrFunction("callback_loop", "entry",

@@ -222,35 +222,36 @@ public sealed partial class CxxLinearCodeGenerator
             if (hasDest)
             {
                 var arguments = new string[pairedSpec.ArgumentOrder.Length];
-                var vectors = new string[arguments.Length];
                 var hasNativeInput = false;
                 for (var i = 0; i < arguments.Length; i++)
                 {
                     var index = pairedSpec.ArgumentOrder[i];
-                    arguments[i] = WrapForPaired(index, pairedSpec.NoNiVariant);
                     var value = index < call.Arguments.Count ? call.Arguments[index] : null;
                     if (value is not null && IsPairedFloatValue(value, localPaired) &&
                         _nativeFprs?.Read(value, paired: true) is { } pair)
                     {
-                        vectors[i] = pair;
+                        arguments[i] = pair;
                         hasNativeInput = true;
                     }
                     else if (value is not null && _knownSingleFprsBefore.IsRounded(value) &&
                              _nativeFprs?.Read(value, paired: false) is { } single)
                     {
-                        vectors[i] = $"PpcSplatPairInline({single})";
+                        arguments[i] = $"PpcSplatPairInline({single})";
                         hasNativeInput = true;
-                    }
-                    else
-                    {
-                        vectors[i] = $"PpcPsToM128Inline({arguments[i]})";
                     }
                 }
 
                 var native = _nativeFprs?.Destination(call.Destination!, paired: true, quietPair: pairedSpec.QuietResult);
-                if (native is not null || hasNativeInput)
+                var useVectors = native is not null || hasNativeInput;
+                for (var i = 0; i < arguments.Length; i++)
                 {
-                    var result = NativePairExpression(pairedSpec.Helper, vectors);
+                    if (arguments[i] is not null) continue;
+                    var packed = WrapForPaired(pairedSpec.ArgumentOrder[i], pairedSpec.NoNiVariant);
+                    arguments[i] = useVectors ? $"PpcPsToM128Inline({packed})" : packed;
+                }
+                if (useVectors)
+                {
+                    var result = NativePairExpression(pairedSpec.Helper, arguments);
                     if (native is not null)
                         sb.AppendLine($"{pad}{native} = {result};");
                     else

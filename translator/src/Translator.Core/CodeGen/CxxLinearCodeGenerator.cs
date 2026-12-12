@@ -166,6 +166,9 @@ public sealed partial class CxxLinearCodeGenerator
             func = GqrConstantPropagation.Specialize(
                 func, invariants: gqrInvariants, invariantsOnly: true);
         }
+        var linkedAddressRemap = moduleLinkBase.HasValue && moduleGuestBase.HasValue && moduleLinkedCodeSize != 0
+            ? new LinkedAddressRemap(moduleLinkBase.Value, moduleGuestBase.Value, moduleLinkedCodeSize, resumableBody)
+            : null;
         // Call-free proven kernels amortize very small ranges. Ordinary functions
         // use the epoch-safe scalar form and a higher threshold to avoid adding
         // pointer locals for incidental field pairs. Range resolves and access pairs
@@ -174,7 +177,7 @@ public sealed partial class CxxLinearCodeGenerator
         {
             func = GuestMemoryRangeLowering.Lower(
                 func, minimumAccesses: hasProvenKernelEntry ? 2 : 8, ignoreDisabledPcTraces: true,
-                scalarOnly: !hasProvenKernelEntry, packStackGprs: true);
+                scalarOnly: !hasProvenKernelEntry, packStackGprs: linkedAddressRemap is null);
         }
         var architecturalFunc = func;
         var guestAbiContract = GuestAbiContractAnalyzer.Analyze(architecturalFunc, guestAbiContracts);
@@ -392,9 +395,6 @@ public sealed partial class CxxLinearCodeGenerator
         // resumable body reads its GQRs at each use.
         var hoistedGqrIndices = CollectHoistableGqrIndices(
             func, stackFacts, !emitStateFreeLeafVariant && !resumableBody);
-        var linkedAddressRemap = moduleLinkBase.HasValue && moduleGuestBase.HasValue && moduleLinkedCodeSize != 0
-            ? new LinkedAddressRemap(moduleLinkBase.Value, moduleGuestBase.Value, moduleLinkedCodeSize, resumableBody)
-            : null;
         var allowStackQuads = !resumableBody && !needsInstructionContinuationLabels && linkedAddressRemap is null;
         var allowStackFprs = allowStackQuads && !emitStateFreeLeafVariant;
         var stackRanges = guestRangeResolves.Length != 0 ? FindStackRanges(func, allowStackQuads, allowStackFprs) : null;

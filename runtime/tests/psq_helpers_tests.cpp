@@ -481,6 +481,13 @@ static void CheckQuietPairStores() {
     const uint32_t values[] = {0u, 0x80000000u, 1u, 0x807FFFFFu, 0x00800000u, 0x3F800000u,
                                0x7F800000u, 0xFF800000u, 0x7FC12345u, 0xFFC00001u};
     const bool saved = GuestFlat::checked;
+    GuestFlat::checked = false;
+    Require(!MemoryInline::ResolvePsqPairHostD<32760>(0xCE000100u), "displacement window overlaps MMIO");
+    Require(!MemoryInline::ResolvePsqPairHostD<0>(0x41u), "displacement window wraps");
+    Require(MemoryInline::ResolvePsqPairHostD<-32768>(0u) == PsqTestMemory::Pointer(0u),
+            "displacement window starts at zero");
+    Require(MemoryInline::ResolvePsqPairHostD<32760>(0x80010100u) == PsqTestMemory::Pointer(0x80010100u),
+            "ordinary displaced RAM slot");
     for (bool checked : {false, true}) {
         GuestFlat::checked = checked;
         for (uint32_t addr : {0x41u, 0xCBFFFFFCu, 0xCC008000u, 0xFFFFFFFEu}) {
@@ -502,6 +509,11 @@ static void CheckQuietPairStores() {
                 Require(PsqTestMemory::bytes == expected && PsqTestMemory::accesses == accesses,
                         "displaced arithmetic psq_st changed the bytes or checked access count");
                 if (addr == 0x41u) {
+                    PsqTestMemory::bytes.fill(0xA5);
+                    PsqTestMemory::accesses = 0;
+                    PpcStoreQuietPairPsqFloatInline<-32768>(addr, pair);
+                    Require(PsqTestMemory::bytes == expected && PsqTestMemory::accesses == accesses,
+                            "minimum displacement psq_st changed the bytes or checked access count");
                     const auto bits = PpcBitCastToU64Inline(PpcLoadPairPsqFloatFastInline(addr));
                     PsqTestMemory::accesses = 0;
                     Require(PpcBitCastToU64Inline(PpcLoadPairPsqFloatDInline<2047>(addr)) == bits &&

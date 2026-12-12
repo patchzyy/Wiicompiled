@@ -187,17 +187,17 @@ public sealed partial class CxxLinearCodeGenerator
         // them, so GPRs the loop never writes remain clean for every later iteration.
         private void PlanLoopEntryFlushes(IrCfg cfg, uint written)
         {
-            HashSet<string>? processed = null;
-            foreach (var (label, block) in cfg.Blocks)
-            {
-                if (processed?.Contains(label) == true ||
-                    !block.Instructions.Any(static instruction => instruction is IrIndirectCall))
-                    continue;
+            bool HasIndirectCall(string label) =>
+                cfg.Blocks[label].Instructions.Any(static instruction => instruction is IrIndirectCall);
 
-                var loop = Reachable(label, cfg.Successors);
-                if (!cfg.Predecessors(label).Any(loop.Contains)) continue;
-                loop.IntersectWith(Reachable(label, cfg.Predecessors));
-                (processed ??= new(StringComparer.OrdinalIgnoreCase)).UnionWith(loop);
+            if (!cfg.Blocks.Keys.Any(HasIndirectCall)) return;
+            foreach (var component in GraphComponents.Find<string>(
+                         cfg.Blocks.Keys, cfg.Successors, cfg.Predecessors, StringComparer.OrdinalIgnoreCase))
+            {
+                if (component.Count == 1 &&
+                    !cfg.Successors(component[0]).Contains(component[0], StringComparer.OrdinalIgnoreCase)) continue;
+                if (!component.Any(HasIndirectCall)) continue;
+                var loop = new HashSet<string>(component, StringComparer.OrdinalIgnoreCase);
                 if (loop.Contains(cfg.Entry)) continue;
 
                 var invariant = written;
@@ -215,17 +215,6 @@ public sealed partial class CxxLinearCodeGenerator
                 }
                 if (header is null || invariant == 0 || !CanPublishOnLoopEntry(cfg, loop)) continue;
                 (_loopEntries ??= new(StringComparer.OrdinalIgnoreCase))[header] = new(loop, invariant);
-            }
-
-            static HashSet<string> Reachable(string root, Func<string, IReadOnlyList<string>> edges)
-            {
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var pending = new Stack<string>();
-                pending.Push(root);
-                while (pending.TryPop(out var label))
-                    if (seen.Add(label))
-                        foreach (var next in edges(label)) pending.Push(next);
-                return seen;
             }
         }
 

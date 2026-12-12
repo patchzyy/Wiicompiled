@@ -2,6 +2,7 @@
 
 #include "guest_abi/exec_guard.h"
 #include "guest_abi/flat_memory.h"
+#include "guest_abi/flat_write_policy.h"
 #include "guest_abi/memory.h"
 #include "isa/ppc_isa_float.h"
 
@@ -114,15 +115,6 @@ MKW_MEMORY_FORCE_INLINE constexpr bool FlatDispMayWriteMmio(uint32_t base) {
     constexpr uint32_t first = 0xCC000000u - GuestFlat::kFlatMaxDisplacement;
     constexpr uint32_t end = 0xCE000000u - GuestFlat::kFlatMinDisplacement;
     return base >= first && base < end;
-}
-
-// True when [address, address + length) wraps past 4 GiB or has a byte in the MMIO window, for
-// 1 <= length <= kPageSize. Testing the last byte against the window widened by length - 1 equals
-// testing both endpoints, since a span shorter than the 32 MiB window can't straddle it, and in
-// the wrap case the last byte is below length - 1. One add, two compares and one branch.
-MKW_MEMORY_FORCE_INLINE constexpr bool FlatWriteSpanNeedsPolicy(uint32_t address, uint32_t length) {
-    const uint32_t last = address + (length - 1u);
-    return ((last - 0xCC000000u) < 0x02000000u + (length - 1u)) | (last < length - 1u);
 }
 
 // Gekko stfs conversion is a bit-level narrowing operation.  In particular it
@@ -1123,12 +1115,8 @@ MKW_MEMORY_FORCE_INLINE void FlatStoreD(uint32_t base, T value) {
 // Recover the common base so displaced pairs can share the MMIO and wrap check.
 template <int32_t D>
 MKW_MEMORY_FORCE_INLINE uint8_t* ResolvePsqPairHostD(uint32_t address) {
-    constexpr int32_t first = GuestFlat::kFlatMinDisplacement;
-    constexpr int32_t last = GuestFlat::kFlatMaxDisplacement;
-    static_assert(D >= first && D <= last - 7);
     const uint32_t base = address - static_cast<uint32_t>(D);
-    if (GuestFlat::RequiresCheckedAccess() ||
-        FlatWriteSpanNeedsPolicy(base + static_cast<uint32_t>(first), last - first + 1)) [[unlikely]]
+    if (GuestFlat::RequiresCheckedAccess() || PsqPairWindowNeedsPolicy<D>(base)) [[unlikely]]
         return nullptr;
     return FlatDispHost<D>(base);
 }
