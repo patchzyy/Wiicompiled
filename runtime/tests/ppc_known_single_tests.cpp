@@ -363,6 +363,48 @@ MKW_TEST_NOINLINE uint64_t FrsqrteBits(uint64_t input)
     return PpcBitCastToU64Inline(PPC_Frsqrte(PpcBitCastToDoubleInline(input)));
 }
 
+int CheckForce25Bit()
+{
+    int failures = 0;
+    auto check = [&](uint64_t bits) {
+        uint64_t fraction = bits & 0x000FFFFFFFFFFFFFull;
+        uint64_t round = 1ull << 27;
+        if (!(bits & 0x7FF0000000000000ull) && fraction) {
+            while (!(fraction & (1ull << 52))) {
+                fraction <<= 1;
+                round >>= 1;
+            }
+        }
+        const uint64_t expected = round ? (bits & ~(round - 1)) + (bits & round) : bits;
+        const uint64_t actual = PpcBitCastToU64Inline(PpcForce25BitInline(PpcBitCastToDoubleInline(bits)));
+        if (actual != expected && failures++ < 8)
+            std::fprintf(stderr, "force25 %016llx\n", static_cast<unsigned long long>(bits));
+    };
+    for (uint64_t top = 0; top < 0x1000; ++top)
+        for (uint64_t low : {0ull, 1ull, 0x7FFFFFFull, 0x8000000ull, 0x8000001ull, 0xFFFFFFFFFFFFFull})
+            check((top << 52) | low);
+    for (unsigned bit = 0; bit < 52; ++bit) {
+        const uint64_t leading = 1ull << bit;
+        for (uint64_t sign : {0ull, 1ull << 63})
+            for (int delta = -1; delta <= 1; ++delta)
+                check(sign | (leading + (leading >> 25) + delta));
+    }
+    return failures;
+}
+
+int CheckNiRecheck()
+{
+    for (uint32_t sign : {0u, 0x80000000u}) {
+        for (uint32_t bits : {0u, 1u, 0x007FFFFFu, 0x00800000u, 0x00800001u,
+                              0x7F800000u, 0x7F800001u, 0x7FFFFFFFu}) {
+            const bool expected = bits > 0 && bits <= 0x00800000u;
+            if (PpcNeedsNiRecheckInline(PpcBitCastToFloatInline(sign | bits)) != expected)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 int CheckFrsqrte()
 {
     int failures = 0;
@@ -403,6 +445,8 @@ int main()
         failures += CheckShadowStoreBits(niActive);
     }
     MkwRestoreHostMxcsr(savedControl);
+    failures += CheckForce25Bit();
+    failures += CheckNiRecheck();
     failures += CheckFrsqrte();
 
     if (failures != 0)

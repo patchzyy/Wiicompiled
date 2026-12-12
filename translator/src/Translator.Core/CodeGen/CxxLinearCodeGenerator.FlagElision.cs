@@ -25,15 +25,13 @@ public sealed partial class CxxLinearCodeGenerator
     {
         None,
         True,
-        False
+        False,
+        Both
     }
 
     /// <summary>
-    /// A compare whose only in-body consumer is the branch that terminates the same
-    /// block. The branch emits the C++ comparison directly; when the CR field is still
-    /// live only on one return-reaching edge (e.g. a loop exit), <see cref="SourceCompare"/>
-    /// is materialized solely on <see cref="MaterializeOn"/> to keep <c>ctx-&gt;cr</c>
-    /// bit-exact at function exit while leaving the hot edge free of CR packing.
+    /// The branch tests the operands directly. Keep the original compare when both
+    /// edges need the field, or materialize it only on the edge that needs it.
     /// </summary>
     internal sealed record FusedCompare(
         IrValue Left,
@@ -134,20 +132,23 @@ public sealed partial class CxxLinearCodeGenerator
         {
             var context = new GuestFlagLivenessContext(guestAbiContracts, modOverridableCallTargets);
             var liveness = GuestFlagLivenessAnalyzer.Analyze(function, cfg, context, GuestFlagState.All);
-            var bodyLiveness = GuestFlagLivenessAnalyzer.Analyze(function, cfg, context, GuestFlagState.None);
             var fusedCompareSites = new HashSet<(string Block, int Index)>();
 
             {
                 foreach (var block in function.Blocks)
                 {
                     if (!TryPlanCompareBranchFusion(
-                            function, cfg, block, liveness, bodyLiveness, types,
+                            function, cfg, block, liveness, types,
                             out var compare, out var compareBlock, out var compareIndex))
                     {
                         continue;
                     }
 
                     fused[block.Label] = compare!;
+                    if (compare!.MaterializeOn == FusedCrMaterializeEdge.Both)
+                    {
+                        continue;
+                    }
                     fusedCompareSites.Add((compareBlock!, compareIndex));
                     suppressed.Add((compareBlock!, compareIndex));
                 }
@@ -288,7 +289,7 @@ public sealed partial class CxxLinearCodeGenerator
     private const int MaxFusionBlockHops = 4;
 
     /// <summary>
-    /// Finds the compare feeding a block's terminating branch when the branch is its only consumer, searching
+    /// Finds the compare feeding a block's terminating branch, searching
     /// back through a chain of blocks with exactly one predecessor/successor each and no conditional transfer.
     /// </summary>
     private static bool TryPlanCompareBranchFusion(
@@ -296,7 +297,6 @@ public sealed partial class CxxLinearCodeGenerator
         IrCfg cfg,
         IrBasicBlock block,
         GuestFlagLivenessResult liveness,
-        GuestFlagLivenessResult bodyLiveness,
         RepresentationEnvironment types,
         out FusedCompare? compare,
         out string? compareBlock,
@@ -313,11 +313,9 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         // The summary-overflow copy is not reconstructible from the compare
-        // operands, so a branch on it can never be fused. If an instruction or
-        // callee inside this body still reads the CR field after the branch,
-        // keep the compare materialized at its original site.
+        // operands, so a branch on it can never be fused.
         var liveOut = liveness.LiveOut[block.Label];
-        if (bit == CrBit.SummaryOverflow || bodyLiveness.LiveOut[block.Label].HasCrField(field))
+        if (bit == CrBit.SummaryOverflow)
         {
             return false;
         }
@@ -325,20 +323,13 @@ public sealed partial class CxxLinearCodeGenerator
         var materializeOn = FusedCrMaterializeEdge.None;
         if (liveOut.HasCrField(field))
         {
-            // Exit-only CR liveness: if the field is live solely because one
-            // outgoing edge reaches a return without overwriting it (e.g. a loop
-            // exit while the back-edge overwrites the field), fuse the branch
-            // and sink SetCRResident onto that single exit edge.
+            // LiveIn covers all readers, including calls and the return boundary.
             var liveOnTrue = !liveness.LiveIn.TryGetValue(branch.TrueLabel, out var trueIn) ||
                              trueIn.HasCrField(field);
             var liveOnFalse = !liveness.LiveIn.TryGetValue(branch.FalseLabel, out var falseIn) ||
                               falseIn.HasCrField(field);
-            if (liveOnTrue == liveOnFalse)
-            {
-                return false;
-            }
-
-            materializeOn = liveOnTrue ? FusedCrMaterializeEdge.True : FusedCrMaterializeEdge.False;
+            materializeOn = liveOnTrue == liveOnFalse ? FusedCrMaterializeEdge.Both :
+                liveOnTrue ? FusedCrMaterializeEdge.True : FusedCrMaterializeEdge.False;
         }
 
         // Instructions executed between the compare and the branch. The fused

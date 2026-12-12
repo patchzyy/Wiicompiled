@@ -45,7 +45,7 @@ public sealed partial class CxxLinearCodeGenerator
                 case IrCall call when TryGetGenericGqrPsqSite(call, out var index, out var addressArgument):
                     // The stack forms resolve the host pointer through the frame cache
                     // and have no GQR-value overload in the runtime.
-                    if (!stackFacts.TryResolve(addressArgument, out _))
+                    if (!IsPsqStackSlot(stackFacts, addressArgument))
                     {
                         indices.Add(index);
                     }

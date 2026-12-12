@@ -56,5 +56,14 @@ inline constexpr bool MkwStateFreeAbiEnabled(uint32_t) noexcept
 #endif
 #define MKW_PPC_COLD __attribute__((cold))
 
+// Only leaf helpers can preserve vectors. Calls may clear the upper YMM lanes.
+#if defined(__x86_64__) && defined(__clang__)
+#define MKW_PPC_COLD_PRESERVE MKW_PPC_NO_INLINE MKW_PPC_COLD __attribute__((preserve_most))
+#define MKW_PPC_COLD_LEAF MKW_PPC_NO_INLINE MKW_PPC_COLD __attribute__((preserve_all))
+#else
+#define MKW_PPC_COLD_PRESERVE MKW_PPC_NO_INLINE MKW_PPC_COLD
+#define MKW_PPC_COLD_LEAF MKW_PPC_NO_INLINE MKW_PPC_COLD
+#endif
+
 
 using MkwStateFreeResult2 = uint64_t __attribute__((ext_vector_type(2)));

@@ -155,6 +155,11 @@ public sealed partial class CxxLinearCodeGenerator
             func = GqrConstantPropagation.Specialize(
                 func, gqrEntryConstants, gqrCalleeWriteMasks,
                 gqrConstantsRequireRuntimeGuard, invariants: gqrInvariants);
+            if (isGuestCallFree && CanSpecializeFloatPairs(func))
+            {
+                func = GqrConstantPropagation.Specialize(
+                    func, FloatPairEntry, requireRuntimeGuard: true);
+            }
         }
         else
         {
@@ -482,14 +487,17 @@ public sealed partial class CxxLinearCodeGenerator
                 body.AppendLine($"    goto {labelNames[func.EntryLabel]};");
                 body.AppendLine();
 
-                foreach (var block in func.Blocks)
+                for (var blockIndex = 0; blockIndex < func.Blocks.Count; ++blockIndex)
                 {
+                    var block = func.Blocks[blockIndex];
                     var localConstants = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
                     var label = labelNames[block.Label];
                     RecordEmittedLocalLabel(label);
                     _activeResidency?.BeginBlock(block.Label);
                     body.AppendLine($"{label}:");
                     body.AppendLine("{");
+                    if (!resumableBody && !emitStateFreeLeafVariant && linkedAddressRemap is null)
+                        EmitByteCopyPrefix(func.Blocks, blockIndex, body, types);
                     var knownSingleFprs = knownSingleFacts.In(block.Label);
                     var localPaired = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                     if (pairedIn.TryGetValue(block.Label, out var pairedAtEntry))

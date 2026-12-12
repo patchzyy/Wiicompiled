@@ -165,7 +165,7 @@ public class FlagElisionCodeGenTests
     }
 
     [Fact]
-    public void CompareIsNotFusedWhenTheFieldIsStillReadAfterTheBranch()
+    public void CompareSinksToTheOnlyEdgeWithALaterReader()
     {
         var function = new IrFunction("live_across_branch", "entry", new[]
         {
@@ -185,8 +185,31 @@ public class FlagElisionCodeGenTests
 
         var code = Emit(function);
 
-        Assert.DoesNotContain("static_cast<int32_t>(r3) == static_cast<int32_t>(0)", code, StringComparison.Ordinal);
-        Assert.Contains("SetCRResident(cr, xer, 0, static_cast<int32_t>(r3)", code, StringComparison.Ordinal);
+        Assert.Contains("if ((static_cast<int32_t>(r3) == static_cast<int32_t>(0))) {\n        SetCRResident(cr, xer, 0, static_cast<int32_t>(r3)",
+            code.Replace("\r\n", "\n"), StringComparison.Ordinal);
+        Assert.Equal(1, CountOccurrences(code, "SetCRResident(cr, xer, 0, static_cast<int32_t>(r3)"));
+    }
+
+    [Fact]
+    public void BothLiveEdgesKeepTheFieldAndBranchDirectly()
+    {
+        var function = new IrFunction("both_live", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(2, IrValue.Register("r3"), IrValue.Register("r4"), true),
+                new IrBranch("bge", "taken", "fallthrough", "cr2")
+            }),
+            new IrBasicBlock("taken", new IrInstruction[] { new IrReturn(null) }),
+            new IrBasicBlock("fallthrough", new IrInstruction[] { new IrReturn(null) })
+        });
+
+        var code = Emit(function);
+
+        Assert.Equal(1, CountOccurrences(code, "SetCRResident("));
+        var pack = code.IndexOf("SetCRResident(cr, xer, 2,", StringComparison.Ordinal);
+        var branch = code.IndexOf("if ((static_cast<uint32_t>(r3) >= static_cast<uint32_t>(r4)))", StringComparison.Ordinal);
+        Assert.True(pack >= 0 && branch > pack, code);
     }
 
     [Fact]
@@ -200,7 +223,7 @@ public class FlagElisionCodeGenTests
     }
 
     [Fact]
-    public void CompareIsNotFusedWhenAnMfcrObservesThePackedRegister()
+    public void MfcrStillObservesThePackedRegister()
     {
         var function = new IrFunction("mfcr_reader", "entry", new[]
         {

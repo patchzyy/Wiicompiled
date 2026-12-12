@@ -10,6 +10,10 @@
 #include <type_traits>
 #include <vector>
 
+// Valid float encodings must never reach the reserved-type handlers.
+extern "C" double PPC_PsqL(uint32_t, uint32_t, uint32_t) { std::abort(); }
+extern "C" void PPC_PsqSt(uint32_t, double, uint32_t, uint32_t) { std::abort(); }
+
 static uint64_t checksum = 0;
 static unsigned checks = 0;
 static void Require(bool condition, const char* message) {
@@ -49,7 +53,10 @@ template <uint32_t W> static void ReferenceStore(uint32_t type, uint32_t scale, 
         }
     } else {
         switch (type) {
-        case 0: PpcStoreSinglePsqFloatFastInline(addr, value); return;
+        case 0:
+            Memory::Write32(addr, PpcConvertToSingleFTZInline(
+                PpcBitCastToU64Inline(static_cast<double>(PpcGetPs0Inline(value)))));
+            return;
         case 4: PpcStoreSinglePsqQuantizedFastInline<uint8_t>(addr, value, scale); return;
         case 5: PpcStoreSinglePsqQuantizedFastInline<uint16_t>(addr, value, scale); return;
         case 6: PpcStoreSinglePsqQuantizedFastInline<int8_t>(addr, value, scale); return;
@@ -81,6 +88,15 @@ template <uint32_t W, uint32_t I> static void Check() {
             PsqTestMemory::bytes.fill(0xCD);
             BigEndian::Write64(PsqTestMemory::Pointer(addr), raw);
             const auto expected = PpcBitCastToU64Inline(ReferenceLoad<W>(type, scale, addr));
+            if (mode == 0 && type == 0 && scale == 0) {
+                for (bool checked : {false, true}) {
+                    GuestFlat::checked = checked;
+                    PsqTestMemory::accesses = 0;
+                    const double result = PPC_PsqLGqrInline<W, I>(0, addr);
+                    Require(PpcBitCastToU64Inline(result) == expected, "float GQR load");
+                    Require(PsqTestMemory::accesses == unsigned(checked), "float GQR load route");
+                }
+            }
             PsqTestMemory::accesses = 0;
             double loaded;
             if (mode == 0) loaded = PPC_PsqLResolvedStateInline<W, I>(loadGqr, PsqTestMemory::Pointer(addr) - offset, offset, addr);
@@ -101,6 +117,17 @@ template <uint32_t W, uint32_t I> static void Check() {
             PsqTestMemory::bytes.fill(0xCD);
             ReferenceStore<W>(type, scale, addr, value);
             const auto expectedBytes = PsqTestMemory::bytes;
+            if (mode == 0 && type == 0 && scale == 0) {
+                for (bool checked : {false, true}) {
+                    GuestFlat::checked = checked;
+                    PsqTestMemory::bytes.fill(0xCD);
+                    PsqTestMemory::accesses = 0;
+                    PPC_PsqStGqrInline<W, I>(0, addr, value);
+                    Require(PsqTestMemory::bytes == expectedBytes, "float GQR store");
+                    Require(PsqTestMemory::accesses == unsigned(W == 1u || checked), "float GQR store route");
+                    if (PsqTestMemory::accesses) Require(PsqTestMemory::address == addr && PsqTestMemory::width == width, "float GQR store address / width");
+                }
+            }
             PsqTestMemory::bytes.fill(0xCD);
             PsqTestMemory::accesses = 0;
             if (mode == 0) PPC_PsqStResolvedStateInline<W, I>(storeGqr, PsqTestMemory::Pointer(addr) - offset, offset, addr, value);

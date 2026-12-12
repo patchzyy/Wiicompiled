@@ -14,7 +14,6 @@
 #include <cstring>
 #include <memory>
 #include <thread>
-#include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -54,12 +53,8 @@ constexpr uint64_t kNotWaiting = ~uint64_t{0};
 } // namespace
 
 namespace detail {
-// The state both threads touch, grouped so that no line holds data one thread writes and the other
-// reads on its hot path: the game thread's producer state (read on every FIFO write and record),
-// the head the worker polls, the tail and waiting flag the worker writes, and each wait's lock.
-// Sharing a line with any of those turned the producer's hits into cross-core misses. It is one
-// object with external linkage because the optimizer splits internal-linkage aggregates into
-// their used fields, which keeps the alignment but lets other globals fill the padding.
+// Isolate the producer cursor, worker polling, and wait state on separate cache lines.
+// External linkage keeps the optimizer from splitting the aggregate and reusing its padding.
 struct RingState {
     // Producer only; the worker reads ring once when it starts.
     alignas(64) uint8_t* ring = nullptr;
@@ -69,23 +64,20 @@ struct RingState {
     uint64_t published = 0;
     // A tail already observed; avoids reading the worker-written line per record.
     uint64_t tailSeen = 0;
-    // Gather-pipe bytes waiting for FlushFifo. The vector only grows; fifoUsed is the filled
-    // prefix, so an append writes its bytes once instead of zero-filling them first.
+    // Pending FIFO span in the ring. write stays at its header until FlushFifo.
     size_t fifoUsed = 0;
-    std::vector<uint8_t> fifoBytes;
+    uint8_t* fifoBytes = nullptr;
     alignas(64) std::atomic<uint64_t> head{0};
     alignas(64) std::atomic<uint64_t> tail{0};
     alignas(64) std::atomic<bool> consumerWaiting{false};
     // Publish the required tail before rechecking it under tailMutex.
-    alignas(64) std::atomic<uint64_t> waitTarget{~uint64_t{0}};
+    alignas(64) std::atomic<uint64_t> waitTarget{kNotWaiting};
     alignas(64) std::mutex headMutex;
     std::condition_variable headCv;
     alignas(64) std::mutex tailMutex;
     std::condition_variable tailCv;
 };
 
-// Defined here, outside the unnamed namespace, on purpose: see RingState.
-extern RingState g_ringState;
 RingState g_ringState;
 } // namespace detail
 
@@ -95,7 +87,7 @@ constexpr uint64_t& g_write = detail::g_ringState.write;
 constexpr uint64_t& g_published = detail::g_ringState.published;
 constexpr uint64_t& g_tailSeen = detail::g_ringState.tailSeen;
 constexpr size_t& g_fifoUsed = detail::g_ringState.fifoUsed;
-constexpr std::vector<uint8_t>& g_fifoBytes = detail::g_ringState.fifoBytes;
+constexpr uint8_t*& g_fifoBytes = detail::g_ringState.fifoBytes;
 constexpr std::atomic<uint64_t>& g_head = detail::g_ringState.head;
 constexpr std::atomic<uint64_t>& g_tail = detail::g_ringState.tail;
 constexpr std::atomic<bool>& g_consumerWaiting = detail::g_ringState.consumerWaiting;
@@ -109,15 +101,6 @@ std::atomic<bool> g_stop{false};
 std::atomic<bool> g_abandon{false};
 std::atomic<bool> g_exited{false};
 std::thread* g_thread = nullptr;
-
-uint8_t* FifoAppend(size_t bytes) {
-    const size_t at = g_fifoUsed;
-    if (bytes > g_fifoBytes.size() - at) [[unlikely]] {
-        g_fifoBytes.resize(std::max(at + bytes, kFifoFlushBytes + 4096));
-    }
-    g_fifoUsed = at + bytes;
-    return g_fifoBytes.data() + at;
-}
 
 #if defined(MKW_GX_WORKER_TESTING)
 bool g_testEnabled = true;
@@ -256,8 +239,6 @@ void WorkerMain() {
 #if defined(_WIN32)
     SetThreadDescription(GetCurrentThread(), L"GX worker");
 #endif
-    // Start() allocates the ring before creating this thread and never replaces it. Reading it once
-    // keeps the worker off the producer's line, which the game thread writes on every FIFO write.
     uint8_t* const ring = g_ring;
     uint64_t tail = g_tail.load(std::memory_order_relaxed);
     for (;;) {
@@ -324,8 +305,7 @@ void WorkerMain() {
 } // namespace
 
 namespace detail {
-void* Reserve(size_t payloadSize, void (*run)(void*)) {
-    const size_t total = kHeaderSize + AlignUp(payloadSize);
+static uint8_t* ReserveSpace(size_t total) {
     if (total > kCapacity) {
         RT_LOGF(RT_TAG_GX, "GX worker command of %zu bytes exceeds the ring\n", total);
         std::abort();
@@ -343,11 +323,17 @@ void* Reserve(size_t payloadSize, void (*run)(void*)) {
         offset = 0;
     }
     WaitForSpace(total);
-    auto* header = reinterpret_cast<Header*>(g_ring + offset);
+    return g_ring + offset;
+}
+
+void* Reserve(size_t payloadSize, void (*run)(void*)) {
+    const size_t total = kHeaderSize + AlignUp(payloadSize);
+    auto* record = ReserveSpace(total);
+    auto* header = reinterpret_cast<Header*>(record);
     header->run = run;
     header->size = static_cast<uint32_t>(total);
     g_write += total;
-    return g_ring + offset + kHeaderSize;
+    return record + kHeaderSize;
 }
 
 // Anything that waits on the worker publishes first (WaitForTail), so batching here only delays it.
@@ -357,36 +343,57 @@ void Commit() {
     }
 }
 
+static void BeginFifo(size_t bytes) {
+    // A final scalar (tag + word) can cross the flush threshold by four bytes.
+    const size_t capacity = std::max(bytes, kFifoFlushBytes + sizeof(uint32_t));
+    auto* record = ReserveSpace(kHeaderSize + AlignUp(sizeof(uint32_t) + capacity));
+    g_fifoBytes = record + kHeaderSize + sizeof(uint32_t);
+    g_fifoPending = true;
+}
+
 void FlushFifo() {
-    g_fifoPending = false;
     if (g_fifoUsed == 0) {
         return;
     }
     const uint32_t size = static_cast<uint32_t>(g_fifoUsed);
-    void* payload = Reserve(sizeof(size) + size, &ReplayFifo);
+    auto* payload = g_fifoBytes - sizeof(size);
+    auto* header = reinterpret_cast<Header*>(payload - kHeaderSize);
+    header->run = &ReplayFifo;
+    header->size = static_cast<uint32_t>(kHeaderSize + AlignUp(sizeof(size) + size));
     std::memcpy(payload, &size, sizeof(size));
-    std::memcpy(static_cast<uint8_t*>(payload) + sizeof(size), g_fifoBytes.data(), size);
+    g_write += header->size;
+    g_fifoPending = false;
     g_fifoUsed = 0;
     Commit();
 }
 } // namespace detail
 
 void FifoWrite(uint32_t value, uint32_t sizeBytes) {
-    uint8_t* out = FifoAppend(1 + sizeof(value));
+    if (g_fifoUsed == 0) [[unlikely]] {
+        detail::BeginFifo(0);
+    }
+    uint8_t* out = g_fifoBytes + g_fifoUsed;
     out[0] = static_cast<uint8_t>(sizeBytes);
     std::memcpy(out + 1, &value, sizeof(value));
-    detail::g_fifoPending = true;
-    if (g_fifoUsed >= kFifoFlushBytes) {
+    g_fifoUsed += 1 + sizeof(value);
+    if (g_fifoUsed >= kFifoFlushBytes) [[unlikely]] {
         detail::FlushFifo();
     }
 }
 
 void FifoBurst(const uint8_t* data, uint32_t sizeBytes) {
-    uint8_t* out = FifoAppend(1 + sizeof(sizeBytes) + sizeBytes);
+    const size_t bytes = 1 + sizeof(sizeBytes) + sizeBytes;
+    if (g_fifoUsed + bytes > kFifoFlushBytes) {
+        detail::FlushFifo();
+    }
+    if (g_fifoUsed == 0) {
+        detail::BeginFifo(bytes);
+    }
+    uint8_t* out = g_fifoBytes + g_fifoUsed;
     out[0] = kFifoBurstTag;
     std::memcpy(out + 1, &sizeBytes, sizeof(sizeBytes));
     std::memcpy(out + 1 + sizeof(sizeBytes), data, sizeBytes);
-    detail::g_fifoPending = true;
+    g_fifoUsed += bytes;
     if (g_fifoUsed >= kFifoFlushBytes) {
         detail::FlushFifo();
     }

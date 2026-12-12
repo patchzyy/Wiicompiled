@@ -16,6 +16,30 @@ public class FunctionTranslatorCoverageTests
 {
     private static readonly Type TranslatorType = typeof(FunctionTranslator);
 
+    [Theory]
+    [InlineData(0x8C040001u, 0x9C060001u, 0x34A5FFFFu, 0x4082FFF4u, 1)]
+    [InlineData(0x8C04FFFFu, 0x9C06FFFFu, 0x34A5FFFFu, 0x4082FFF4u, -1)]
+    [InlineData(0x8C040001u, 0x9C06FFFFu, 0x34A5FFFFu, 0x4082FFF4u, 0)]
+    [InlineData(0x8C040001u, 0x9C260001u, 0x34A5FFFFu, 0x4082FFF4u, 0)]
+    [InlineData(0x8C040001u, 0x9C060001u, 0x3484FFFFu, 0x4082FFF4u, 0)]
+    [InlineData(0x8C040001u, 0x9C060001u, 0x34A5FFFEu, 0x4082FFF4u, 0)]
+    [InlineData(0x8C040001u, 0x9C060001u, 0x34A5FFFFu, 0x4182FFF4u, 0)]
+    public void TranslateRecognizesCountedByteCopies(uint load, uint store, uint decrement, uint branch, int step)
+    {
+        uint[] words = [0x4800000C, load, store, decrement, branch, 0x4E800020];
+        var memory = new byte[words.Length * 4];
+        for (var i = 0; i < words.Length; ++i)
+            WriteWord(memory, MemoryLayout.RamBase + (uint)i * 4, words[i]);
+        var range = AddressRange.FromStartAndSize(MemoryLayout.RamBase, (uint)memory.Length);
+        var image = new ProgramImage(memory, range, range, default, "byte-loop");
+        var code = new FunctionTranslator(image).Translate(MemoryLayout.RamBase, TranslationOptions.Default).CxxCode;
+
+        if (step == 0) Assert.DoesNotContain("CopyByteLoopPrefix", code);
+        else Assert.Contains($"CopyByteLoopPrefix<{step}>(r4, r6, r5)", code);
+        Assert.Contains("FlatRead8(", code);
+        Assert.Contains("FlatWrite8(", code);
+    }
+
     private static T InvokePrivate<T>(string name, params object?[] args)
     {
         var method = TranslatorType.GetMethod(name, BindingFlags.NonPublic | BindingFlags.Static);

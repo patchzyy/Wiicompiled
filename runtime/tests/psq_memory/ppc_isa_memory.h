@@ -35,7 +35,8 @@ template <typename T> void Write(uint32_t addr, T value) {
 }
 
 namespace GuestFlat {
-inline bool RequiresCheckedAccess() noexcept { return true; }
+inline bool checked = true;
+inline bool RequiresCheckedAccess() noexcept { return checked; }
 }
 #define MKW_FLAT_GUEST_BASE (PsqTestMemory::bytes.data())
 

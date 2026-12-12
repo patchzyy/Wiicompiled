@@ -6,6 +6,7 @@
 #include <array>
 #include <functional>
 #include <stdexcept>
+#include <vector>
 
 namespace PerfStats {
 bool g_testEnabled = false;
@@ -296,9 +297,35 @@ TEST_F(GxWorkerTest, FifoFlushInlineAndRestartRetainTheirBoundaries) {
     EXPECT_FALSE(ran);
 }
 
-// The staging buffer grows for a burst larger than it and keeps every byte in order across the
-// size-triggered flushes and the reuse of its storage afterwards.
-TEST_F(GxWorkerTest, FifoStagingKeepsOrderAcrossFlushesAndLargeBursts) {
+TEST_F(GxWorkerTest, FifoWrapPublishesOnlyCompleteRecords) {
+    using namespace GxWorker;
+    const size_t remaining = kCapacity - g_write % kCapacity;
+    if (remaining > 32) {
+        detail::Reserve(remaining - 32 - kHeaderSize, [](void*) {});
+        detail::Commit();
+    }
+    Sync();
+
+    // Leave one byte before the flush threshold, then cross it with a tagged word.
+    std::vector<uint8_t> burst(kFifoFlushBytes - 6, 0xCD);
+    FifoBurst(burst.data(), static_cast<uint32_t>(burst.size()));
+    Publish();
+    ASSERT_TRUE(WaitUntil([] { return g_tail.load() == g_write; }));
+    EXPECT_TRUE(g_fifoReplay.empty());
+    FifoWrite(0x12345678, 4);
+    FifoWrite(0xAB, 1);
+    FifoBurst(burst.data(), static_cast<uint32_t>(burst.size()));
+    Sync();
+
+    const std::pair<uint32_t, uint32_t> byte{0xCD, 1};
+    std::vector<std::pair<uint32_t, uint32_t>> expected(burst.size(), byte);
+    expected.emplace_back(0x12345678, 4);
+    expected.emplace_back(0xAB, 1);
+    expected.insert(expected.end(), burst.size(), byte);
+    EXPECT_EQ(g_fifoReplay, expected);
+}
+
+TEST_F(GxWorkerTest, FifoKeepsOrderAcrossFlushesAndLargeBursts) {
     std::vector<std::pair<uint32_t, uint32_t>> expected;
     std::vector<uint8_t> burst(20000);
     for (size_t i = 0; i < burst.size(); ++i) {

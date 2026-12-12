@@ -52,9 +52,8 @@ public sealed record GuestFlagLivenessResult(
     IReadOnlyDictionary<string, GuestFlagState> LiveOut);
 
 /// <summary>
-/// Backward per-CR-field and XER.CA liveness over the emitted IR. Reads are collected aggressively
-/// while kills are limited to provably total writes (<see cref="IrSetCrField"/>, a full <c>xer</c>
-/// def), so a call never kills and a callee that may rewrite a flag can't erase a caller-side update.
+/// Backward per-CR-field and XER.CA liveness over the emitted IR. Only definite writes
+/// kill an incoming value, including fields overwritten on every path through a callee.
 /// </summary>
 public static class GuestFlagLivenessAnalyzer
 {
@@ -139,6 +138,11 @@ public static class GuestFlagLivenessAnalyzer
             return live;
         }
 
+        if (instruction is IrCall call && GuestTargetParser.TryParseAddress(call.Target, out var target))
+        {
+            return TransferDirectCall(target, live, context);
+        }
+
         return live.Except(Kills(instruction)).Union(Reads(instruction, context));
     }
 
@@ -212,7 +216,9 @@ public static class GuestFlagLivenessAnalyzer
                 return GuestFlagState.All;
 
             case IrCall call:
-                return CallReads(call, context);
+                return GuestTargetParser.TryParseAddress(call.Target, out var target)
+                    ? TransferDirectCall(target, GuestFlagState.None, context)
+                    : HelperReads(call);
 
             default:
                 {
@@ -226,21 +232,27 @@ public static class GuestFlagLivenessAnalyzer
         }
     }
 
-    private static GuestFlagState CallReads(IrCall call, GuestFlagLivenessContext context)
+    private static GuestFlagState TransferDirectCall(
+        uint target, GuestFlagState live, GuestFlagLivenessContext context)
     {
-        if (GuestTargetParser.TryParseAddress(call.Target, out var target))
+        if (context.OpaqueCallTargets.Contains(target) ||
+            !context.CalleeContracts.TryGetValue(target, out var contract) ||
+            contract.HasFullSynchronizationFence)
         {
-            if (context.OpaqueCallTargets.Contains(target) ||
-                !context.CalleeContracts.TryGetValue(target, out var contract))
-            {
-                return GuestFlagState.All;
-            }
-
-            return contract.HasFullSynchronizationFence
-                ? GuestFlagState.All
-                : new GuestFlagState(contract.CrReadBeforeWriteMask, contract.ReadsXerBeforeWrite);
+            return GuestFlagState.All;
         }
 
+        // The boundary always publishes XER for callbacks. Only discard whole CR fields.
+        if (contract.BoundaryFlags == GuestCallBoundaryFlags.None && contract.DirectCallTargets.Count == 0)
+        {
+            live = live.Except(GuestFlagState.Cr(contract.CrDefiniteWriteMask));
+        }
+
+        return live.Union(new GuestFlagState(contract.CrReadBeforeWriteMask, contract.ReadsXerBeforeWrite));
+    }
+
+    private static GuestFlagState HelperReads(IrCall call)
+    {
         // Non-address targets are either runtime helpers with a cataloged
         // effect, or guest symbols the emitter calls directly. The catalog
         // classifies anything it does not recognize as a complete boundary.
