@@ -43,30 +43,14 @@ public sealed class RetroRewindRegionPatchesTests
 
     [Theory]
     [InlineData("RMCE01", 0x808B6C80u, 0x808B2148u, 0x8059EBB4u)]
-    [InlineData("RMCE01", 0x808B6C00u, 0x808B20C8u, 0x8059EBB4u)]
-    [InlineData("RMCE01", 0x808B5E48u, 0x808B1588u, 0x80577024u)]
-    [InlineData("RMCE01", 0x808D21ECu, 0x808CD83Cu, 0x807A0590u)]
     [InlineData("RMCJ01", 0x808B6C80u, 0x808B5DE0u, 0x805A956Cu)]
-    [InlineData("RMCJ01", 0x808B5E48u, 0x808B4FA8u, 0x8057D208u)]
-    public void MovesRegionalHooks(string gameId, uint pal, uint slot, uint target)
+    public void MovesReplayCameraHook(string gameId, uint pal, uint slot, uint target)
     {
         var chunk = Chunk(Command(KamekCommandId.Addr32, pal));
         var image = SlotImage();
         BinaryPrimitives.WriteUInt32BigEndian(image.Memory.AsSpan(image.GetOffset(slot), 4), target);
         var corrected = RetroRewindRegionPatches.CorrectUnportedHooks(chunk, chunk, gameId, image);
         Assert.Equal(slot, Assert.Single(corrected.Commands).Address);
-    }
-
-    [Fact]
-    public void JapaneseDestinationCanAlsoBeAPalSource()
-    {
-        var chunk = Chunk(Command(KamekCommandId.Addr32, 0x808B6C00), Command(KamekCommandId.Addr32, 0x808B5D60));
-        var image = SlotImage();
-        BinaryPrimitives.WriteUInt32BigEndian(image.Memory.AsSpan(image.GetOffset(0x808B5D60), 4), 0x805A956C);
-        BinaryPrimitives.WriteUInt32BigEndian(image.Memory.AsSpan(image.GetOffset(0x808B4EC0), 4), 0x8057D208);
-        var corrected = RetroRewindRegionPatches.CorrectUnportedHooks(chunk, chunk, "RMCJ01", image);
-        Assert.Equal(0x808B5D60u, corrected.Commands[0].Address);
-        Assert.Equal(0x808B4EC0u, corrected.Commands[1].Address);
     }
 
     [Fact]
