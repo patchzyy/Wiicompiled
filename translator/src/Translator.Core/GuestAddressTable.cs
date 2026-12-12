@@ -87,10 +87,17 @@ public sealed partial class GuestAddressTable
         return new GuestAddressTable(ranges.ToDictionary(static pair => pair.Key, static pair => pair.Value.ToArray()), path);
     }
 
-    public uint Map(uint pal, GuestRegion region)
+    public uint Map(uint pal, GuestRegion region) =>
+        TryMap(pal, region, out var address) ? address :
+            throw new InvalidDataException($"PAL address 0x{pal:X8} has no {region} address in {SourcePath}.");
+
+    public bool TryMap(uint pal, GuestRegion region, out uint address)
     {
         if (region == GuestRegion.Pal)
-            return pal;
+        {
+            address = pal;
+            return true;
+        }
         if (_ranges.TryGetValue(region, out var ranges))
         {
             var lo = 0;
@@ -102,9 +109,13 @@ public sealed partial class GuestAddressTable
                 else lo = mid + 1;
             }
             if (lo > 0 && pal <= ranges[lo - 1].Last)
-                return (uint)(pal + (long)ranges[lo - 1].Delta);
+            {
+                address = (uint)(pal + (long)ranges[lo - 1].Delta);
+                return true;
+            }
         }
-        throw new InvalidDataException($"PAL address 0x{pal:X8} has no {region} address in {SourcePath}.");
+        address = 0;
+        return false;
     }
 
     [GeneratedRegex(@"^\s*MKW_REGION_RANGE\(\s*(?<region>\w+)\s*,\s*(?<first>[0-9A-Fa-f]{8})\s*,\s*(?<last>[0-9A-Fa-f]{8})\s*,\s*(?<sign>[+-])0x(?<delta>[0-9A-Fa-f]{1,8})\s*\)\s*(//.*)?$", RegexOptions.CultureInvariant)]

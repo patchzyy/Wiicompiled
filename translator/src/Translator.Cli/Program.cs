@@ -2026,15 +2026,26 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     var selected = pul.SelectRegion(region);
     // The server validates the hash of the unmodified chunk.
     var sourceKamekCodeSha1 = SHA1.HashData(selected.CodeBlob);
+    var guestRegion = GuestRegions.FromGameId(project?.Identity.GameId);
+    if (pul.IsCombined && guestRegion != GuestRegion.Pal && pul.Chunks.FirstOrDefault(c => c.Index == 0) is { } pal)
+    {
+        try
+        {
+            var corrected = PulsarRegionPatches.CorrectUnportedHooks(selected, pal, guestRegion, image.Value, functionMap);
+            if (!ReferenceEquals(corrected, selected))
+                Console.WriteLine("[translator] Moved Pulsar's unported PAL hooks to their regional slots.");
+            selected = corrected;
+        }
+        catch (InvalidDataException ex)
+        {
+            Console.Error.WriteLine($"[translator] Cannot apply Pulsar hooks for {region}: {ex.Message}");
+            return 1;
+        }
+    }
     if (string.Equals(profile?.Name, "retro-rewind", StringComparison.OrdinalIgnoreCase))
     {
-        var corrected = pul.IsCombined && !string.Equals(region, "P", StringComparison.OrdinalIgnoreCase)
-            ? RetroRewindRegionPatches.CorrectUnportedUsHooks(selected, pul.SelectRegion("P"), project?.Identity.GameId, image.Value)
-            : selected;
-        if (!ReferenceEquals(corrected, selected))
-            Console.WriteLine("[translator] Moved Retro Rewind's unported PAL vtable hooks to their NTSC-U slots.");
-        var esrb = RetroRewindRegionPatches.ApplyUsEsrbSkip(corrected, project?.Identity.GameId, image.Value);
-        if (!ReferenceEquals(esrb, corrected))
+        var esrb = RetroRewindRegionPatches.ApplyUsEsrbSkip(selected, project?.Identity.GameId, image.Value);
+        if (!ReferenceEquals(esrb, selected))
             Console.WriteLine("[translator] Applied Retro Rewind's NTSC-U ESRB skip statically at 0x80604094.");
         selected = esrb;
     }
