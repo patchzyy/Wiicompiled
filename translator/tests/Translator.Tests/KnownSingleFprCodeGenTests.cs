@@ -642,38 +642,6 @@ public sealed class KnownSingleFprCodeGenTests
     }
 
     [Fact]
-    public void FallthroughPublishesPendingValuesBeforeFlagCopyShortcut()
-    {
-        var blocks = new List<IrBasicBlock>
-        {
-            Block("entry",
-                new IrResolveGuestMemoryRange("guest_range_0", IrValue.Register("r4"), 0, 16, true, false),
-                new IrResolveGuestMemoryRange("guest_range_1", IrValue.Register("r5"), 0, 16, false, true),
-                Lfs("f1"), Single("PPC_Fadds", "f2", "f1", "f1"), new IrJump("load0"))
-        };
-        var trace = new IrTracePpc(0x80040000, "", "");
-        for (var i = 0; i < 8; ++i)
-        {
-            var offset = i * 2;
-            blocks.Add(Block($"load{i}",
-                new IrResolvedLoad("r6", "guest_range_0", new IrAddress("r4", offset), offset, 2), trace,
-                new IrResolvedStore("guest_range_1", new IrAddress("r5", offset), offset, IrValue.Register("r6"), 2), trace,
-                new IrSetCrField(0, IrValue.Register("r6"), IrValue.Imm(0), false), trace));
-            blocks.Add(Block($"test{i}", trace, new IrBranch("beq", $"load{i + 1}", $"set{i}")));
-            blocks.Add(Block($"set{i}", new IrBinary("r0", IrValue.Register("r0"), IrValue.Imm(1 << i), "or"), trace));
-        }
-        blocks.Add(Block("load8", new IrSetCrField(0, IrValue.Register("r6"), IrValue.Imm(0), false),
-            Stfs("f2"), new IrReturn(null)));
-
-        // Resolved loads and stores are introduced after SSA renaming.
-        var function = Function(blocks.ToArray());
-        var code = Emit(new SsaResult(function, IrCfg.Build(function)));
-        var shortcut = code.IndexOf("TryCopy16WithFlags", StringComparison.Ordinal);
-        Assert.True(shortcut > 0, code);
-        Assert.Contains("f2.d = static_cast<double>(fpr_single_2);", code[..shortcut], StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void PendingValuesAreVisibleBeforeFpscrChanges()
     {
         var code = Emit(Function(Block("entry",
@@ -710,10 +678,7 @@ public sealed class KnownSingleFprCodeGenTests
         Assert.DoesNotContain("fpr_pair_", code[barrier..], StringComparison.Ordinal);
     }
 
-    private static string Emit(IrFunction function, IReadOnlySet<uint>? lrContinuationCallTargets = null) =>
-        Emit(new SsaTransformer().Convert(function), lrContinuationCallTargets);
-
-    private static string Emit(SsaResult ssa, IReadOnlySet<uint>? lrContinuationCallTargets = null)
+    private static string Emit(IrFunction function, IReadOnlySet<uint>? lrContinuationCallTargets = null)
     {
         var representations = new Dictionary<string, ValueRepresentation>();
         for (var i = 0; i < 32; i++)
@@ -725,8 +690,8 @@ public sealed class KnownSingleFprCodeGenTests
 
         return new CxxLinearCodeGenerator().Emit(
             0x80040000,
-            ssa,
-            new FunctionAbiClassification(ssa.Function.Name, ValueRepresentation.Void),
+            new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
             new RepresentationEnvironment(representations),
             lrContinuationCallTargets: lrContinuationCallTargets);
     }

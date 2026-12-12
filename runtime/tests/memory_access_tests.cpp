@@ -434,63 +434,6 @@ void TestStackGuardProbe() {
     }
 }
 
-void TestFlagCopies() {
-    constexpr uint32_t src = 0x80010001u;
-    constexpr uint32_t dst = 0x80110003u;
-    constexpr uint32_t masks[] = {1, 5, 2, 6, 0x40000, 0x80000, 0xC0000000, 0x100};
-    constexpr auto copy = MemoryInline::TryCopy16WithFlags<
-        masks[0], masks[1], masks[2], masks[3], masks[4], masks[5], masks[6], masks[7]>;
-    auto unchanged = [&](uint32_t from, uint32_t to) {
-        uint32_t last = 0x1234, flags = 0x5678;
-        Require(!copy(from, to, last, flags) && last == 0x1234 && flags == 0x5678,
-                "unsafe halfword copy changed registers");
-    };
-    if (GuestFlat::RequiresCheckedAccess()) {
-        unchanged(src, dst);
-        return;
-    }
-
-    Memory::Write8(dst - 1, 0x63);
-    Memory::Write8(dst + 16, 0x87);
-    for (uint32_t active = 0; active < 256; ++active) {
-        uint32_t last = ~0u, flags = 0x200;
-        uint32_t expected = flags;
-        for (uint32_t i = 0; i < 8; ++i) {
-            const auto word = active & (1u << i) ? static_cast<uint16_t>(0x8000u + i) : 0;
-            Memory::Write16(src + i * 2, word);
-            if (word) expected |= masks[i];
-        }
-        Require(copy(src, dst, last, flags) && flags == expected && last == Memory::Read16(src + 14),
-                "incorrect mask or surviving halfword");
-        Require(std::memcmp(Memory::GetPointer(src, 16), Memory::GetPointer(dst, 16), 16) == 0 &&
-                Memory::Read8(dst - 1) == 0x63 && Memory::Read8(dst + 16) == 0x87,
-                "incorrect halfword copy extent");
-    }
-    unchanged(src, src + 1);
-    std::array<uint8_t, 16> expectedBytes{};
-    std::memcpy(expectedBytes.data(), Memory::GetPointer(src, 16), 16);
-    uint32_t last = 0, flags = 0;
-    Require(copy(src, src - 1, last, flags) && last == 0x8007 &&
-            std::memcmp(expectedBytes.data(), Memory::GetPointer(src - 1, 16), 16) == 0,
-            "incorrect backward overlap copy");
-    unchanged(src, 0xC0010001u);
-    unchanged(0x800FFFF8u, dst);
-    unchanged(src, 0x801FFFF8u);
-    unchanged(src, 0xCC008000u);
-    RecompMod::g_executableWriteGuardPages[dst >> 12].store(1);
-    RecompMod::g_executableWriteGuardCoarsePages[dst >> 20].store(1);
-    Memory::RefreshWritableFastPathsForExecutableRanges();
-    unchanged(src, dst);
-    RecompMod::g_executableWriteGuardPages[dst >> 12].store(0);
-    RecompMod::g_executableWriteGuardCoarsePages[dst >> 20].store(0);
-    Memory::RefreshWritableFastPathsForExecutableRanges();
-    unsigned calls = 0;
-    Require(Memory::RegisterDeferredRead(src, 16, CountRead, &calls) != 0, "deferred flag copy");
-    unchanged(src, dst);
-    unchanged(dst, src);
-    Memory::ClearDeferredReads();
-}
-
 void TestByteLoopPrefix() {
     constexpr uint32_t base = 0x80010000;
     auto* bytes = Memory::GetPointer(base, 32);
@@ -1250,7 +1193,6 @@ int main(int argc, char** argv) {
             TestWritableRanges();
             TestByteLoopPrefix();
             TestStackGuardProbe();
-            TestFlagCopies();
             TestFlatZero32();
             TestDeferredRanges();
             TestInvalidConfig();

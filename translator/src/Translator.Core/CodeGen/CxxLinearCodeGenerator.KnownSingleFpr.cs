@@ -383,7 +383,7 @@ public sealed partial class CxxLinearCodeGenerator
     // defined on every incoming edge.
     private sealed class NativeFprs(
         uint singles, uint pairs, IrFunction function, IrCfg cfg, KnownSingleFprFacts analysis,
-        PairedFlowStateMaps pairFlow, FlagElisionPlan flags, IReadOnlyDictionary<int, FlagCopy>? flagCopies)
+        PairedFlowStateMaps pairFlow, FlagElisionPlan flags)
     {
         private uint _pending;
         private uint _quietPairs;
@@ -429,7 +429,6 @@ public sealed partial class CxxLinearCodeGenerator
             else if (term is not (IrJumpTable or IrReturn or IrUndefined or IrIndirectJump) &&
                      cfg.Successors(block.Label) is [var next] &&
                      index + 1 < function.Blocks.Count && function.Blocks[index + 1].Label == next &&
-                     flagCopies?.ContainsKey(index + 1) != true &&
                      cfg.Predecessors(next).Count == 1 && next != function.EntryLabel &&
                      analysis.In(next) == facts && pairFlow.Out[block.Label].SetEquals(pairFlow.In[next]) &&
                      function.Blocks[index + 1].Instructions.FirstOrDefault() is not IrPhi)
@@ -440,7 +439,7 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         // One block per arm, with an optional empty arm. No other entry,
-        // context boundary, paired conversion or synthetic shortcut.
+        // context boundary or paired conversion.
         private int DiamondJoin(int index, IrBranch branch)
         {
             var blocks = function.Blocks;
@@ -459,7 +458,7 @@ public sealed partial class CxxLinearCodeGenerator
             for (var i = index + 1; i <= join; ++i)
             {
                 var block = blocks[i];
-                if (block.Label == function.EntryLabel || flagCopies?.ContainsKey(i) == true ||
+                if (block.Label == function.EntryLabel ||
                     !paired.SetEquals(pairFlow.In[block.Label]) ||
                     block.Instructions.TakeWhile(static ins => ins is IrPhi).OfType<IrPhi>()
                         .Any(static phi => !GuestStateLivenessAnalyzer.IsCoalescedPhi(phi)))

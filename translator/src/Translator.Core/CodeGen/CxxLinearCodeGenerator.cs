@@ -398,9 +398,6 @@ public sealed partial class CxxLinearCodeGenerator
         var allowStackQuads = !resumableBody && !needsInstructionContinuationLabels && linkedAddressRemap is null;
         var allowStackFprs = allowStackQuads && !emitStateFreeLeafVariant;
         var stackRanges = guestRangeResolves.Length != 0 ? FindStackRanges(func, allowStackQuads, allowStackFprs) : null;
-        var flagCopies = !resumableBody && !needsInstructionContinuationLabels &&
-                         !emitStateFreeLeafVariant && linkedAddressRemap is null
-            ? FindFlagCopies(func, cfg, flagElision) : null;
         // The complete function body is produced by this local function so it
         // can be emitted more than once with a different residency mode. The
         // inputs above are all deterministic and immutable from here on, so two
@@ -426,7 +423,7 @@ public sealed partial class CxxLinearCodeGenerator
             var previousExitRestoredGprMask = _exitRestoredGprMask;
             var previousNativeFprs = _nativeFprs;
             _nativeFprs = (nativeSingles | nativePairs) != 0
-                ? new NativeFprs(nativeSingles, nativePairs, func, cfg, knownSingleFacts, pairedFlow, flagElision, flagCopies)
+                ? new NativeFprs(nativeSingles, nativePairs, func, cfg, knownSingleFacts, pairedFlow, flagElision)
                 : null;
             _exitRestoredGprMask = exitRestoredGprMask;
             var previousFlatReadStoreProofs = _flatReadStoreProofs;
@@ -506,14 +503,6 @@ public sealed partial class CxxLinearCodeGenerator
                     body.AppendLine("{");
                     if (!resumableBody && !emitStateFreeLeafVariant && linkedAddressRemap is null)
                         EmitByteCopyPrefix(func.Blocks, blockIndex, body, types);
-                    if (flagCopies is not null && flagCopies.TryGetValue(blockIndex, out var copy))
-                    {
-                        body.AppendLine($"    if ({copy.Condition(types)}) [[likely]] {{");
-                        EmitNormalizePairedStateOnEdge(body, "        ", block.Label, copy.ExitLabel,
-                            pairedOut, pairedIn, pairedEdgeLiveness.In);
-                        body.AppendLine($"        goto {labelNames[copy.ExitLabel]};");
-                        body.AppendLine("    }");
-                    }
                     var knownSingleFprs = knownSingleFacts.In(block.Label);
                     var localPaired = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                     if (pairedIn.TryGetValue(block.Label, out var pairedAtEntry))
@@ -776,7 +765,7 @@ public sealed partial class CxxLinearCodeGenerator
             var recorder = RegisterResidency.CreateRecorder(func.EntryLabel, conservative: continuationCallCount > 0);
             EmitFunctionBody(recorder, bodyBufferBaseLength, discardResult: true);
             var discovered = recorder.Snapshot(
-                !resumableBody && !needsInstructionContinuationLabels && flagCopies is null ? cfg : null,
+                !resumableBody && !needsInstructionContinuationLabels ? cfg : null,
                 residencyOwnsPrimaryBody ? ~exitRestoredGprMask : 0);
             // Even a call-only wrapper must validate outputs, unlike the guarded state-free clone.
             if (!discovered.IsEmpty || guestAbiContract.DirectCallTargets.Count != 0)

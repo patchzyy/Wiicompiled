@@ -902,15 +902,6 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteFloat64(uint32_t address, double value) {
     FlatStore<uint64_t>(address, bits);
 }
 
-inline bool CanCopyFlatRam(uint32_t from, uint32_t to, uint32_t count) {
-    if (count > kPageSize || GuestFlat::RequiresCheckedAccess()) return false;
-    // Restrict both ranges to cached RAM to exclude physical and uncached aliases.
-    return (from >> 29) == 4 && (to >> 29) == 4 &&
-           (from & kPageMask) <= kPageSize - count && (to & kPageMask) <= kPageSize - count &&
-           g_fullReadablePageBias[from >> kPageShift] && g_fullWritablePageBias[to >> kPageShift] &&
-           !g_deferredReadCoveredPages[to >> kPageShift];
-}
-
 // A speculative guard read can precede the frame stores only on disjoint plain RAM.
 MKW_MEMORY_FORCE_INLINE int32_t ProbeStackGuard8(uint32_t address, uint32_t frame, uint32_t length) {
     if (GuestFlat::RequiresCheckedAccess() || length == 0 || length > kWritableSubPageSize ||
@@ -929,41 +920,23 @@ MKW_MEMORY_FORCE_INLINE int32_t ProbeStackGuard8(uint32_t address, uint32_t fram
     return static_cast<int8_t>(FlatRead8(address));
 }
 
-// Each nonzero halfword contributes its own bits to an existing mask.
-template <uint32_t... Bits>
-MKW_MEMORY_FORCE_INLINE bool TryCopy16WithFlags(uint32_t from, uint32_t to, uint32_t& last, uint32_t& flags) {
-    static constexpr uint32_t masks[] = {Bits...};
-    constexpr uint32_t count = sizeof...(Bits);
-    static_assert(count > 0 && count <= 32);
-    uint16_t words[count];
-    if (!CanCopyFlatRam(from, to, sizeof(words)) ||
-        (to > from && to - from < sizeof(words))) return false;
-
-    // Zero is byte-order independent. Only the surviving load needs a swap.
-    std::memcpy(words, MKW_FLAT_GUEST_BASE + from, sizeof(words));
-    uint32_t added = 0;
-#if defined(__clang__)
-#pragma clang loop vectorize_width(4) interleave_count(1)
-#endif
-    for (uint32_t i = 0; i < count; ++i)
-        added |= words[i] != 0 ? masks[i] : 0u;
-    std::memcpy(MKW_FLAT_GUEST_BASE + to, words, sizeof(words));
-    flags |= added;
-    last = ByteSwap16(words[count - 1]);
-    return true;
-}
-
 // Leave the final iteration to the translated loop for its register and flag results.
 template <int Step>
 inline void CopyByteLoopPrefix(uint32_t& src, uint32_t& dst, uint32_t& count) {
     static_assert(Step == 1 || Step == -1);
-    if (count < 8) return;
+    if (count < 8 || count > kPageSize || GuestFlat::RequiresCheckedAccess()) return;
 
     const uint32_t from = Step == 1 ? src + 1 : src - count;
     const uint32_t to = Step == 1 ? dst + 1 : dst - count;
+    // Restrict both ranges to cached RAM to exclude physical and uncached aliases.
+    if ((from >> 29) != 4 || (to >> 29) != 4 ||
+        (from & kPageMask) > kPageSize - count || (to & kPageMask) > kPageSize - count)
+        return;
     if (Step == 1 ? (to > from && to - from < count) : (from > to && from - to < count))
         return;
-    if (!CanCopyFlatRam(from, to, count)) return;
+    if (!g_fullReadablePageBias[from >> kPageShift] || !g_fullWritablePageBias[to >> kPageShift] ||
+        g_deferredReadCoveredPages[to >> kPageShift])
+        return;
 
     constexpr uint32_t skip = Step == 1 ? 0 : 1;
     const uint32_t prefix = count - 1;
