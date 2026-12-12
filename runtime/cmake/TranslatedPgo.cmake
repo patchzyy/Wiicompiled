@@ -25,6 +25,7 @@ set(MKW_TRANSLATED_PGO_PROFILE "" CACHE FILEPATH
 # Filled below and consumed by PublicProducts.cmake.
 set(MKW_TRANSLATED_PGO_COMPILE_OPTIONS "")
 set(MKW_TRANSLATED_PGO_GENERATE OFF)
+set(MKW_TRANSLATED_PGO_ORDER "")
 
 function(mkw_translated_pgo_disable reason)
     message(STATUS "Translated-code PGO: off (${reason})")
@@ -109,6 +110,20 @@ elseif(MKW_TRANSLATED_PGO STREQUAL "AUTO")
                 -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-profile-instr-missing
                 -Wno-backend-plugin)
             message(STATUS "Translated-code PGO: using ${_mkw_pgo_profdata}")
+
+            # Older archives contain only the instrumentation profile.
+            get_filename_component(_mkw_profile_dir "${_mkw_pgo_profdata}" DIRECTORY)
+            get_filename_component(_mkw_profile_name "${_mkw_pgo_profdata}" NAME_WLE)
+            set(_mkw_order "${_mkw_profile_dir}/${_mkw_profile_name}.order")
+            if(MKW_PLATFORM_WINDOWS AND MKW_HOST_IS_X86_64 AND MINGW AND EXISTS "${_mkw_order}")
+                include(CheckLinkerFlag)
+                # Overrides and other regions can omit symbols from the training build.
+                check_linker_flag(CXX "LINKER:--Xlink=/ignore:4037" MKW_SUPPORTS_COFF_ORDER)
+                if(MKW_SUPPORTS_COFF_ORDER)
+                    set(MKW_TRANSLATED_PGO_ORDER "${_mkw_order}")
+                    list(APPEND MKW_TRANSLATED_PGO_COMPILE_OPTIONS -ffunction-sections)
+                endif()
+            endif()
         endif()
     endif()
 else()

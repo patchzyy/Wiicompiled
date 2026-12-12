@@ -26,7 +26,7 @@ public static class GuestMemoryRangeLowering
 
     public static IrFunction Lower(IrFunction function, int minimumAccesses = 8,
         bool ignoreDisabledPcTraces = false,
-        bool scalarOnly = false)
+        bool scalarOnly = false, bool packStackGprs = false)
     {
         var nextRange = 0;
         var hardwareConstants = CxxLinearCodeGenerator.BuildKnownUIntConstants(function);
@@ -36,7 +36,7 @@ public static class GuestMemoryRangeLowering
         var blocks = function.Blocks.Select(block =>
             block with { Instructions = CombineAdjacentLoads(
                 LowerBlock(block.Instructions, ref nextRange, minimumAccesses,
-                    scalarOnly, hardwareConstants),
+                    scalarOnly, packStackGprs, hardwareConstants),
                 ignoreDisabledPcTraces) }).ToArray();
         return function with { Blocks = blocks };
     }
@@ -524,6 +524,7 @@ public static class GuestMemoryRangeLowering
         ref int nextRange,
         int minimumAccesses,
         bool scalarOnly,
+        bool packStackGprs,
         IReadOnlyDictionary<string, uint>? hardwareConstants = null)
     {
         var result = new List<IrInstruction>(instructions.Count);
@@ -534,7 +535,7 @@ public static class GuestMemoryRangeLowering
         {
             if (segment.Count == 0) return;
             LowerSegment(segment, result, ref rangeCounter, minimumAccesses,
-                scalarOnly, hardwareConstants);
+                scalarOnly, packStackGprs, hardwareConstants);
             segment.Clear();
         }
 
@@ -561,6 +562,7 @@ public static class GuestMemoryRangeLowering
         ref int nextRange,
         int minimumAccesses,
         bool scalarOnly,
+        bool packStackGprs,
         IReadOnlyDictionary<string, uint>? hardwareConstants = null)
     {
         var accesses = BuildAccesses(segment,
@@ -578,7 +580,8 @@ public static class GuestMemoryRangeLowering
             // Resolving a range costs about as much as one checked access, so require enough
             // consumers to amortize it; a per-function cache for just two accesses measurably
             // increased stack traffic and CPU time.
-            if (grouped.Length < minimumAccesses) continue;
+            if (grouped.Length < minimumAccesses &&
+                !(packStackGprs && group.Key.Base == "r1" && HasStackGprQuad(grouped, segment))) continue;
             if (grouped.Any(access => HasOverlappingOppositeAccess(access, accesses)))
                 continue;
             var min = grouped.Min(static access => (long)access.Address.Offset);
@@ -615,6 +618,26 @@ public static class GuestMemoryRangeLowering
 
             output.Add(ToResolved(segment[index], access, plan));
         }
+    }
+
+    private static bool HasStackGprQuad(Access[] group, IReadOnlyList<IrInstruction> instructions)
+    {
+        string? Register(int i) => instructions[group[i].Index] switch
+        {
+            IrLoad { SizeBytes: 4 } load => load.Destination,
+            IrStore { SizeBytes: 4 } store => store.Source.RegisterName,
+            _ => null
+        };
+        for (var i = 0; i + 3 < group.Length; i++)
+        {
+            var start = group[i].Address.Offset;
+            if (group[i + 1].Address.Offset == start + 4 &&
+                group[i + 2].Address.Offset == start + 8 &&
+                group[i + 3].Address.Offset == start + 12 &&
+                CxxLinearCodeGenerator.IsNonvolatileGprQuad(
+                    Register(i), Register(i + 1), Register(i + 2), Register(i + 3))) return true;
+        }
+        return false;
     }
 
     private static bool IsOwnershipBoundary(IrInstruction instruction) => instruction switch

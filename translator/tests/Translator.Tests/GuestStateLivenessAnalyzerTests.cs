@@ -23,6 +23,23 @@ public sealed class GuestStateLivenessAnalyzerTests
         Assert.False(GuestStateLivenessAnalyzer.CanDeconstructWithoutContext(jumpTable));
     }
 
+    [Theory]
+    [InlineData("PPC_ReadSpr")]
+    [InlineData("PPC_WriteSpr")]
+    [InlineData("PPC_Stwcx")]
+    [InlineData("PPC_Mcrxr")]
+    [InlineData("PPC_Mcrfs")]
+    [InlineData("PPC_Lswi")]
+    [InlineData("PPC_Lswx")]
+    [InlineData("PPC_Stswi")]
+    [InlineData("PPC_Stswx")]
+    [InlineData("OSSystemCall")]
+    public void ImplicitContextHelpersStayOutsideStateFreeRegions(string helper)
+    {
+        var function = Function(new IrCall(string.Empty, helper, [IrValue.Imm(0)]), new IrReturn(null));
+        Assert.False(GuestStateLivenessAnalyzer.CanDeconstructWithoutContext(function));
+    }
+
     [Fact]
     public void DirectCallPassesOnlyCalleeInputsAndReturnsOnlyCallerLiveWrites()
     {
@@ -283,6 +300,8 @@ public sealed class GuestStateLivenessAnalyzerTests
         var helperCall = Assert.Single(GuestStateLivenessAnalyzer.Analyze(
             helper, contracts, GuestStateMask.Empty, new GuestStateLivenessOptions()).DirectCalls);
         Assert.True(helperCall.LiveAfter.Xer);
+        var stateFree = GuestStateLivenessAnalyzer.Analyze(helper, contracts, GuestStateMask.Empty);
+        Assert.True(Assert.Single(stateFree.DirectCalls).LiveAfter.Xer);
 
         // A suppressed instruction is never emitted, so its write cannot end r6's live range.
         var suppressed = Function(

@@ -46,6 +46,49 @@ public sealed class ExitRestoredStackPointerThunkTests
         });
 
     [Fact]
+    public void CompactCallsCarryTheInlineThunksFrameBaseAndRegisterWindow()
+    {
+        var previous = GuestSaveRestoreThunks.Current;
+        GuestSaveRestoreThunks.Current = GuestSaveRestoreThunks.FromFunctionMap(FunctionMap.Parse(
+            ["80030000 _save_gpr_30", "80030004 _save_gpr_31",
+             "80030100 _rest_gpr_30", "80030104 _rest_gpr_31"],
+            "compact-gpr-thunks"));
+        try
+        {
+            foreach (var save in new[] { true, false })
+            {
+                var function = new IrFunction("compact_thunk", "entry",
+                [
+                    new IrBasicBlock("entry",
+                    [
+                        new IrCall("lr", save ? "0x80030000" : "0x80030100", []),
+                        new IrReturn(null)
+                    ])
+                ]);
+                var contract = GuestAbiContractAnalyzer.Analyze(function);
+                var expected = (1u << 11) | (save ? 3u << 30 : 0u);
+                Assert.Equal(expected, contract.GprReadBeforeWriteMask);
+                var live = GuestStateLivenessAnalyzer.Analyze(function, new Dictionary<uint, GuestAbiContract>(),
+                    GuestStateLivenessAnalyzer.MaterializedContextExit(contract));
+                Assert.Equal(expected, live.BlockLiveIn["entry"].Gpr);
+                var code = new CxxLinearCodeGenerator().Emit(
+                    0x80001000u, new SsaTransformer().Convert(function),
+                    new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+                    new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+                    emitStateFreeLeafVariant: true,
+                    stateFreeCallSymbols: new Dictionary<uint, string> { [0x80001000u] = "thunk_native" });
+                Assert.Contains("uint32_t cached_r11 = native_r11;", code, StringComparison.Ordinal);
+                if (save)
+                    Assert.Contains("uint32_t cached_r31 = native_r31;", code, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            GuestSaveRestoreThunks.Current = previous;
+        }
+    }
+
+    [Fact]
     public void RestoreThunkCoveringTheStackPointerKeepsItsWriteBack()
     {
         var previous = GuestSaveRestoreThunks.Current;

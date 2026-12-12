@@ -150,6 +150,27 @@ public class RegisterResidencyCodeGenTests
     }
 
     [Fact]
+    public void IndirectCallsAndTailJumpInOneBlockUseSeparateSites()
+    {
+        var function = new IrFunction("separate_sites", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrIndirectCall(string.Empty, IrValue.Register("r12"), []),
+                new IrIndirectCall(string.Empty, IrValue.Register("r12"), []),
+                new IrIndirectJump(IrValue.Register("r12"))
+            ])
+        ]);
+
+        var body = FunctionBody(Emit(function), "separate_sites");
+        var sites = body.Split("static IndirectDispatchSite indirect_site;", StringSplitOptions.None);
+        Assert.Equal(4, sites.Length);
+        Assert.Contains("InvokeIndirectCpu(r12, ctx, &indirect_site);", sites[1], StringComparison.Ordinal);
+        Assert.Contains("InvokeIndirectCpu(r12, ctx, &indirect_site);", sites[2], StringComparison.Ordinal);
+        Assert.Contains("InvokeIndirectJump(r12, ctx, &indirect_site);", sites[3], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void IndirectJumpFlushesWithoutWritingLocalsBack()
     {
         var function = new IrFunction("resident_tail", "entry", new[]
@@ -163,7 +184,7 @@ public class RegisterResidencyCodeGenTests
 
         var body = FunctionBody(Emit(function), "resident_tail");
         var flush = body.IndexOf("ctx->gpr[3] = r3;", StringComparison.Ordinal);
-        var jump = body.IndexOf("InvokeIndirectJump(r3, ctx);", StringComparison.Ordinal);
+        var jump = body.IndexOf("InvokeIndirectJump(r3, ctx, &indirect_site);", StringComparison.Ordinal);
 
         Assert.True(flush > 0 && jump > flush);
         // Exactly one publication: nothing may be written back after the tail

@@ -120,12 +120,13 @@ public sealed partial class CxxLinearCodeGenerator
     private static uint StateFreeGprInputMask(GuestAbiContract contract) =>
         contract.GprReadBeforeWriteMask;
 
+    // A scalar write can preserve PS1, even when it reaches every exit.
+    private static uint StateFreeFprInputMask(GuestAbiContract contract) =>
+        contract.FprReadBeforeWriteMask | (contract.FprPossibleWriteMask & ~contract.DefiniteFullFprWriteMask);
+
     private static int StateFreeInputCount(GuestAbiContract contract) =>
         System.Numerics.BitOperations.PopCount(StateFreeGprInputMask(contract)) +
-        // Scalar writes preserve PS1, so every possible FPR output also needs
-        // the incoming packed value at the native boundary.
-        System.Numerics.BitOperations.PopCount(
-            contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask) +
+        System.Numerics.BitOperations.PopCount(StateFreeFprInputMask(contract)) +
         (contract.CrReadBeforeWriteMask != 0 || contract.CrPossibleWriteMask != 0 ? 1 : 0) +
         (contract.ReadsXerBeforeWrite || contract.MayWriteXer ? 1 : 0) +
         (contract.ReadsCtrBeforeWrite || contract.MayWriteCtr ? 1 : 0) +
@@ -177,12 +178,15 @@ public sealed partial class CxxLinearCodeGenerator
     private static string StateFreeAvailabilityCondition(
         uint root,
         IReadOnlyDictionary<uint, GuestAbiContract> contracts,
-        IReadOnlyDictionary<uint, string> symbols)
+        IReadOnlyDictionary<uint, string> symbols,
+        GuestAbiContract selectedRoot)
     {
         var region = new SortedSet<uint>();
+        GuestAbiContract? Contract(uint address) =>
+            address == root ? selectedRoot : contracts.GetValueOrDefault(address);
         void Visit(uint address)
         {
-            if (!region.Add(address) || !contracts.TryGetValue(address, out var contract)) return;
+            if (!region.Add(address) || Contract(address) is not { } contract) return;
             foreach (var target in contract.DirectCallTargets)
                 if (symbols.ContainsKey(target)) Visit(target);
         }
@@ -192,15 +196,17 @@ public sealed partial class CxxLinearCodeGenerator
         // 0x80054460 region, 36 inputs / 31 outputs). Enable only when the whole transitive region fits
         // the register ABI; larger regions need region fusion, not a giant prototype.
         if (region.Any(address =>
-                !contracts.TryGetValue(address, out var contract) ||
+                Contract(address) is not { } contract ||
                 !StateFreeFitsRegisterBudget(contract)))
             return "false";
         // Base shards are shared by base and Retro Rewind; profile-neutral dispatch can still pick a mod
         // translation for any descendant even with compile-time-constant call traits. Every member must
         // resolve to the base body before skipping CpuContext dispatch, or the region silently drops a
-        // Retro Rewind override and corrupts guest state.
+        // Retro Rewind override and corrupts guest state. The clone also bypasses
+        // dispatch's nonvolatile FPR guard, so no member may need that guard.
         return $"MkwStateFreeAbiEnabled(0x{root:X8}u) && " + string.Join(" && ", region.Select(static address =>
             $"KnownTranslatedCpuCall<0x{address:X8}u>::kAvailable && " +
+            $"KnownTranslatedCpuCall<0x{address:X8}u>::kNonvolatileFprWriteMask == 0 && " +
             $"!KnownTranslatedCpuCall<0x{address:X8}u>::kMustRemainDynamicallyDispatchable && " +
             $"IsBaseTranslatedCpuTargetActive<0x{address:X8}u>()"));
     }
@@ -253,7 +259,7 @@ public sealed partial class CxxLinearCodeGenerator
             // Scalar writes preserve PS1, so the previous architectural FPR is
             // conservatively an input until representation ownership proves a
             // complete packed overwrite.
-            if (((contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask) & (1u << fpr)) != 0)
+            if ((StateFreeFprInputMask(contract) & (1u << fpr)) != 0)
                 parameters.Add(includeNames ? $"PPC_FPR native_f{fpr}" : "PPC_FPR");
         }
         if (contract.CrReadBeforeWriteMask != 0 || contract.CrPossibleWriteMask != 0)
@@ -285,7 +291,7 @@ public sealed partial class CxxLinearCodeGenerator
                 arguments.Add($"ctx->gpr[{gpr}]");
         }
         for (var fpr = 0; fpr < 32; ++fpr)
-            if (((contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask) & (1u << fpr)) != 0)
+            if ((StateFreeFprInputMask(contract) & (1u << fpr)) != 0)
                 arguments.Add($"ctx->fpr[{fpr}]");
         if (contract.CrReadBeforeWriteMask != 0 || contract.CrPossibleWriteMask != 0) arguments.Add("ctx->cr");
         if (contract.ReadsXerBeforeWrite || contract.MayWriteXer) arguments.Add("ctx->xer");
@@ -317,7 +323,7 @@ public sealed partial class CxxLinearCodeGenerator
                 arguments.Add(residency.Gpr(gpr, written: false));
         }
         for (var fpr = 0; fpr < 32; ++fpr)
-            if (((contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask) & (1u << fpr)) != 0)
+            if ((StateFreeFprInputMask(contract) & (1u << fpr)) != 0)
                 arguments.Add(residency.FprStorage(fpr, written: false));
         if (contract.CrReadBeforeWriteMask != 0 || contract.CrPossibleWriteMask != 0)
             arguments.Add(residency.Cr(written: false));
@@ -408,7 +414,7 @@ public sealed partial class CxxLinearCodeGenerator
         // the state here and the dirty set afterwards is their join.
         residency.BeginAlternatives();
         var inner = pad + "    ";
-        sb.AppendLine($"{pad}if ({StateFreeAvailabilityCondition(address, stateFreeAbiContracts, stateFreeCallSymbols)}) {{");
+        sb.AppendLine($"{pad}if ({StateFreeAvailabilityCondition(address, stateFreeAbiContracts, stateFreeCallSymbols, contract)}) {{");
         var arguments = StateFreeResidentCallArguments(residency, contract, callSiteLr);
         if (StateFreeHasOutputs(contract))
         {
@@ -702,7 +708,7 @@ public sealed partial class CxxLinearCodeGenerator
         {
             if (containsCachedFpr && containsCtxFpr)
                 body = body.Replace($"ctx->fpr[{fpr}] = cached_f{fpr};", string.Empty, StringComparison.Ordinal);
-            if (((contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask) & (1u << fpr)) != 0)
+            if ((StateFreeFprInputMask(contract) & (1u << fpr)) != 0)
             {
                 if (containsCtxFpr)
                     body = body.Replace($"ctx->fpr[{fpr}]", $"native_f{fpr}", StringComparison.Ordinal);

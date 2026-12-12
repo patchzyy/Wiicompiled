@@ -38,8 +38,8 @@ public sealed class KnownSingleFprCodeGenTests
     private static IrBasicBlock Block(string label, params IrInstruction[] instructions) =>
         new(label, instructions);
 
-    private static CxxLinearCodeGenerator.KnownSingleFprs Facts(uint single, uint rounded, uint shadowed = 0) =>
-        new(single, rounded, shadowed);
+    private static CxxLinearCodeGenerator.KnownSingleFprs Facts(uint single, uint rounded, uint paired = 0) =>
+        new(single, rounded, paired);
 
     private static readonly CxxLinearCodeGenerator.KnownSingleFprs NoFacts = CxxLinearCodeGenerator.KnownSingleFprs.None;
 
@@ -71,7 +71,7 @@ public sealed class KnownSingleFprCodeGenTests
 
         var rounded = Bit(3) | Bit(4) | Bit(5) | Bit(6);
         Assert.Equal(NoFacts, InOf(function, "entry"));
-        Assert.Equal(Facts(Bit(1) | Bit(2) | rounded, rounded, Bit(1) | Bit(2)), OutOf(function, "entry"));
+        Assert.Equal(Facts(Bit(1) | Bit(2) | rounded, rounded), OutOf(function, "entry"));
     }
 
     [Fact]
@@ -90,7 +90,7 @@ public sealed class KnownSingleFprCodeGenTests
             new IrReturn(null)));
 
         var rounded = Bit(4) | Bit(10) | Bit(11);
-        Assert.Equal(Facts(Bit(2) | Bit(3) | rounded, rounded, Bit(2) | Bit(3)), OutOf(function, "entry"));
+        Assert.Equal(Facts(Bit(2) | Bit(3) | rounded, rounded), OutOf(function, "entry"));
     }
 
     [Fact]
@@ -102,8 +102,8 @@ public sealed class KnownSingleFprCodeGenTests
             Block("double", Lfd("f2"), Lfs("f4"), new IrJump("merge")),
             Block("merge", new IrReturn(null)));
 
-        // f4 is a float on both paths but rounded on one and shadowed on the other: neither holds.
-        Assert.Equal(Facts(Bit(1) | Bit(3) | Bit(4), Bit(3), Bit(1)), InOf(function, "merge"));
+        // f4 is a float on both paths but only rounded on one, so it may be a raw subnormal.
+        Assert.Equal(Facts(Bit(1) | Bit(3) | Bit(4), Bit(3)), InOf(function, "merge"));
     }
 
     [Fact]
@@ -139,7 +139,7 @@ public sealed class KnownSingleFprCodeGenTests
         facts = CxxLinearCodeGenerator.TransferKnownSingleFprs(
             new IrResolvedPsqLoad("f2", "guest_range_0", IrValue.Register("r3"), 0, 0, 0, null), facts);
 
-        Assert.Equal(Facts(Bit(3), Bit(3)), facts);
+        Assert.Equal(Facts(Bit(3), Bit(3), Bit(1) | Bit(2)), facts);
     }
 
     [Fact]
@@ -153,8 +153,8 @@ public sealed class KnownSingleFprCodeGenTests
                 new IrBranch("beq", "loop", "exit")),
             Block("exit", new IrReturn(null)));
 
-        Assert.Equal(Facts(Bit(1) | Bit(2), 0u, Bit(2)), InOf(function, "loop"));
-        Assert.Equal(Facts(Bit(1) | Bit(2), Bit(1), Bit(2)), InOf(function, "exit"));
+        Assert.Equal(Facts(Bit(1) | Bit(2), 0u), InOf(function, "loop"));
+        Assert.Equal(Facts(Bit(1) | Bit(2), Bit(1)), InOf(function, "exit"));
     }
 
     [Fact]
@@ -193,7 +193,7 @@ public sealed class KnownSingleFprCodeGenTests
             Block("exit", new IrReturn(null)));
 
         Assert.Equal(NoFacts, InOf(function, "entry"));
-        Assert.Equal(Facts(Bit(1) | Bit(2), Bit(2), Bit(1)), InOf(function, "exit"));
+        Assert.Equal(Facts(Bit(1) | Bit(2), Bit(2)), InOf(function, "exit"));
     }
 
     [Fact]
@@ -223,16 +223,18 @@ public sealed class KnownSingleFprCodeGenTests
             Stfs("f7"),
             new IrReturn(null))));
 
-        // f1/f2 are lfs results and pass their shadows; rounded values pass their own float.
-        Assert.Contains("f3.d = PpcFaddsSingleInline(f1.d, f2.d, fpr_shadow_1, fpr_shadow_2);", code, StringComparison.Ordinal);
-        Assert.Contains("f4.d = PpcFsubsSingleInline(f3.d, f8.d, static_cast<float>(f3.d), static_cast<float>(f8.d));", code, StringComparison.Ordinal);
-        Assert.Contains("f5.d = PpcFmulsSingleInline(f4.d, f3.d, static_cast<float>(f4.d), static_cast<float>(f3.d));", code, StringComparison.Ordinal);
-        Assert.Contains("f6.d = PpcFdivsSingleInline(f5.d, f4.d, static_cast<float>(f5.d), static_cast<float>(f4.d));", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWriteFloat32KnownSingle(r4, f7.d);", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_single_3 = PpcFaddsSingleInline(PpcLoadedSingle{fpr_single_1}, PpcLoadedSingle{fpr_single_2});", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_single_4 = PpcFsubsSingleInline(fpr_single_3, fpr_single_8);", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_single_5 = PpcFmulsSingleInline(fpr_single_4, fpr_single_3);", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_single_6 = PpcFdivsSingleInline(fpr_single_5, fpr_single_4);", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteFloat32Native(r4, fpr_single_7);", code, StringComparison.Ordinal);
+        var store = code.IndexOf("MemoryInline::FlatWriteFloat32Native", StringComparison.Ordinal);
+        Assert.DoesNotContain("f3.d =", code[..store], StringComparison.Ordinal);
+        Assert.Contains("f3.d = static_cast<double>(fpr_single_3);", code[store..], StringComparison.Ordinal);
     }
 
     [Fact]
-    public void LoadedOperandsUseTheirShadowsForArithmeticAndStores()
+    public void LoadedOperandsKeepTheirBitsForArithmeticAndStores()
     {
         var code = Emit(Function(Block("entry",
             Lfs("f1"),
@@ -244,21 +246,20 @@ public sealed class KnownSingleFprCodeGenTests
             Stfs("f2", 8),
             new IrReturn(null))));
 
-        Assert.Contains("float fpr_shadow_1 = kPpcUnknownSingleShadow;", code, StringComparison.Ordinal);
-        Assert.Contains("float fpr_shadow_2 = kPpcUnknownSingleShadow;", code, StringComparison.Ordinal);
-        Assert.Contains("f1.d = MemoryInline::FlatReadFloat32(r3, fpr_shadow_1);", code, StringComparison.Ordinal);
-        // A displaced lfs/stfs takes the flat displacement form and still threads the shadow.
-        Assert.Contains("f2.d = MemoryInline::FlatReadFloat32D<4>(r3, fpr_shadow_2);", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWriteFloat32ShadowD<8>(r4, f2.d, fpr_shadow_2);", code, StringComparison.Ordinal);
-        Assert.Contains("f3.d = PpcFaddsSingleInline(f1.d, f2.d, fpr_shadow_1, fpr_shadow_2);", code, StringComparison.Ordinal);
-        Assert.Contains("f4.d = PpcFmulsSingleInline(f1.d, f2.d, fpr_shadow_1, fpr_shadow_2);", code, StringComparison.Ordinal);
-        Assert.Contains("f5.d = PpcFmulsSingleInline(f3.d, f2.d, static_cast<float>(f3.d), fpr_shadow_2);", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWriteFloat32Shadow(r4, f1.d, fpr_shadow_1);", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("KnownSingle", code, StringComparison.Ordinal);
+        Assert.Contains("float fpr_single_1{};", code, StringComparison.Ordinal);
+        Assert.Contains("float fpr_single_2{};", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_single_1 = PpcBitCastToFloatInline(MemoryInline::FlatRead32(r3));", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_single_2 = PpcBitCastToFloatInline(MemoryInline::FlatRead32D<4>(r3));", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteFloat32NativeD<8>(r4, fpr_single_2);", code, StringComparison.Ordinal);
+        Assert.Contains("PpcFaddsSingleInline(PpcLoadedSingle{fpr_single_1}, PpcLoadedSingle{fpr_single_2})", code, StringComparison.Ordinal);
+        Assert.Contains("PpcFmulsSingleInline(PpcLoadedSingle{fpr_single_1}, PpcLoadedSingle{fpr_single_2})", code, StringComparison.Ordinal);
+        Assert.Contains("PpcFmulsSingleInline(fpr_single_3, PpcLoadedSingle{fpr_single_2})", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteFloat32Native(r4, fpr_single_1);", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("static_cast<float>(", code, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void MovesAndSignOpsCopyTheShadow()
+    public void MovesAndSignOpsCopyNativeBits()
     {
         var code = Emit(Function(Block("entry",
             Lfs("f1"),
@@ -271,21 +272,18 @@ public sealed class KnownSingleFprCodeGenTests
             Stfs("f5"),
             new IrReturn(null))));
 
-        Assert.Contains("fpr_shadow_2 = fpr_shadow_1;", code, StringComparison.Ordinal);
-        Assert.Contains("fpr_shadow_3 = -fpr_shadow_2;", code, StringComparison.Ordinal);
-        Assert.Contains("fpr_shadow_4 = std::fabs(fpr_shadow_3);", code, StringComparison.Ordinal);
-        // f5 negates an unknown value: no shadow is written or read for it.
-        Assert.DoesNotContain("fpr_shadow_5 = -", code, StringComparison.Ordinal);
-        Assert.Contains("f6.d = PpcFaddsSingleInline(f4.d, f2.d, fpr_shadow_4, fpr_shadow_2);", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWriteFloat32Shadow(r4, f3.d, fpr_shadow_3);", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_single_2 = fpr_single_1;", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_single_3 = (-(fpr_single_2));", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_single_4 = std::fabs(fpr_single_3);", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("fpr_single_5", code, StringComparison.Ordinal);
+        Assert.Contains("PpcFaddsSingleInline(PpcLoadedSingle{fpr_single_4}, PpcLoadedSingle{fpr_single_2})", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteFloat32Native(r4, fpr_single_3);", code, StringComparison.Ordinal);
         Assert.Contains("MemoryInline::FlatWriteFloat32(r4, f5.d);", code, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void JoinOfALoadAndARoundedValueKeepsTheGenericForms()
+    public void JoinOfALoadAndARoundedValueRetainsRawBits()
     {
-        // f2 is a float in the merge block, but the shadow was only written on one path and the
-        // value only rounded on the other, so neither float operand form is available.
         var code = Emit(Function(
             Block("entry", Lfs("f1"), new IrBranch("beq", "load", "round")),
             Block("load", Lfs("f2", 4), new IrJump("merge")),
@@ -296,9 +294,9 @@ public sealed class KnownSingleFprCodeGenTests
                 Stfs("f2"),
                 new IrReturn(null))));
 
-        Assert.Contains("f3.d = static_cast<double>(PpcForceSingleValueInline(f1.d + f2.d));", code, StringComparison.Ordinal);
-        Assert.Contains("f4.d = PpcFaddsSingleInline(f1.d, f1.d, fpr_shadow_1, fpr_shadow_1);", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWriteFloat32(r4, f2.d);", code, StringComparison.Ordinal);
+        Assert.Contains("PpcFaddsSingleInline(PpcLoadedSingle{fpr_single_1}, PpcLoadedSingle{fpr_single_2})", code, StringComparison.Ordinal);
+        Assert.Contains("PpcFaddsSingleInline(PpcLoadedSingle{fpr_single_1}, PpcLoadedSingle{fpr_single_1})", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteFloat32Native(r4, fpr_single_2);", code, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -376,12 +374,12 @@ public sealed class KnownSingleFprCodeGenTests
                 Single("PPC_Fadds", "f4", "f1", "f1"),
                 new IrReturn(null))));
 
-        Assert.Contains("f3.d = static_cast<double>(PpcForceSingleValueInline(f1.d + f2.d));", code, StringComparison.Ordinal);
-        Assert.Contains("f4.d = PpcFaddsSingleInline(f1.d, f1.d, static_cast<float>(f1.d), static_cast<float>(f1.d));", code, StringComparison.Ordinal);
+        Assert.Contains("f3.d = static_cast<double>(PpcForceSingleValueInline(static_cast<double>(fpr_single_1) + f2.d));", code, StringComparison.Ordinal);
+        Assert.Contains("f4.d = static_cast<double>(PpcFaddsSingleInline(fpr_single_1, fpr_single_1));", code, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void ResolvedFloatStoresUseTheKnownSingleAndShadowForms()
+    public void ResolvedFloatStoresRetainNativeWords()
     {
         var code = Emit(Function(Block("entry",
             new IrResolveGuestMemoryRange("guest_range_0", IrValue.Register("r4"), 0, 32, true, true),
@@ -392,9 +390,9 @@ public sealed class KnownSingleFprCodeGenTests
             new IrResolvedStore("guest_range_0", new IrAddress("r4", 0), 0, IrValue.Register("f9"), 4),
             new IrReturn(null))));
 
-        Assert.Contains("MemoryInline::WriteResolvedFloat32KnownSingle(guest_range_0, 16u, (r4 + 16), f2.d);", code, StringComparison.Ordinal);
-        Assert.Contains("f1.d = MemoryInline::ReadResolvedFloat32(guest_range_0, 0u, r4, fpr_shadow_1);", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::WriteResolvedFloat32Shadow(guest_range_0, 8u, (r4 + 8), f1.d, fpr_shadow_1);", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::WriteResolvedFloat32Native(guest_range_0, 16u, (r4 + 16), fpr_single_2);", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_single_1 = PpcBitCastToFloatInline(MemoryInline::ReadResolved32(guest_range_0, 0u, r4));", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::WriteResolvedFloat32Native(guest_range_0, 8u, (r4 + 8), fpr_single_1);", code, StringComparison.Ordinal);
         Assert.Contains("MemoryInline::WriteResolvedFloat32(guest_range_0, 0u, r4, f9.d);", code, StringComparison.Ordinal);
     }
 
@@ -427,10 +425,295 @@ public sealed class KnownSingleFprCodeGenTests
         var code = Emit(function, lrContinuationCallTargets: resumable ? new HashSet<uint> { hook } : null);
 
         Assert.Equal(!resumable, code.Contains("PpcFmulsSingleInline(", StringComparison.Ordinal));
-        Assert.Equal(!resumable, code.Contains("fpr_shadow_", StringComparison.Ordinal));
+        Assert.Equal(!resumable, code.Contains("fpr_single_", StringComparison.Ordinal));
     }
 
-    private static string Emit(IrFunction function, IReadOnlySet<uint>? lrContinuationCallTargets = null)
+    [Theory]
+    [InlineData("PPC_Fmadds", "false, false")]
+    [InlineData("PPC_Fmsubs", "true, false")]
+    [InlineData("PPC_Fnmadds", "false, true")]
+    [InlineData("PPC_Fnmsubs", "true, true")]
+    public void FusedSingleOverwritesAnOperandWithoutPublishingIntermediateDoubles(string target, string flags)
+    {
+        var code = Emit(Function(Block("entry",
+            Lfs("f1"), Lfs("f2", 4),
+            Single("PPC_Fmuls", "f3", "f1", "f2"),
+            new IrCall("f3", target, new[] { IrValue.Register("f1"), IrValue.Register("f2"), IrValue.Register("f3") }),
+            Stfs("f3"),
+            new IrReturn(null))));
+
+        Assert.Contains($"fpr_single_3 = PpcMaddSingleInline<{flags}>(PpcLoadedSingle{{fpr_single_1}}, PpcLoadedSingle{{fpr_single_2}}, fpr_single_3);", code, StringComparison.Ordinal);
+        Assert.Equal(1, code.Split("f3.d =", StringSplitOptions.None).Length - 1);
+        Assert.Contains("MemoryInline::FlatWriteFloat32Native(r4, fpr_single_3);", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FusedSingleKeepsUnprovenInputsWide()
+    {
+        var args = new[] { IrValue.Register("f1"), IrValue.Register("f2"), IrValue.Register("f3") };
+        var code = Emit(Function(Block("entry",
+            new IrCall("f4", "PPC_Fmadds", args),
+            Lfs("f2"),
+            new IrCall("f5", "PPC_Fnmsubs", args),
+            new IrReturn(null))));
+
+        Assert.Contains("PpcRoundedMaddInline<false, false, false>(f1.d, f2.d, f3.d)", code, StringComparison.Ordinal);
+        Assert.Contains("PpcRoundedMaddInline<true, true, true>(f1.d, f2.d, f3.d)", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("PpcMaddSingleInline", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PairedChainFeedsScalarMathThroughPs0()
+    {
+        var code = Emit(Function(Block("entry",
+            Single("PPC_PsMul", "f2", "f5", "f6"),
+            Single("PPC_PsMul", "f3", "f7", "f8"),
+            new IrCall("f2", "PPC_PsMadds1", new[] { IrValue.Register("f2"), IrValue.Register("f3"), IrValue.Register("f3") }),
+            Single("PPC_Fmuls", "f2", "f2", "f3"),
+            Stfs("f2"),
+            new IrReturn(null))));
+
+        Assert.Contains("PpcPairVec fpr_pair_2{};", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_pair_2 = PpcFmaddBroadcastInline<1>(fpr_pair_2, fpr_pair_3, fpr_pair_3);", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_single_2 = PpcFmulsSingleInline(PpcGetPs0Inline(fpr_pair_2), PpcGetPs0Inline(fpr_pair_3));", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("PpcM128ToPsInline(fpr_pair_2)", code, StringComparison.Ordinal);
+        Assert.Contains("f3.d = PpcM128ToPsInline(fpr_pair_3);", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FusedLoadsAndMixedStoresKeepWordsAndFallbacksInGuestOrder()
+    {
+        var first = new IrAddress("r4", 4);
+        var second = new IrAddress("r4", 0);
+        var code = Emit(Function(Block("entry",
+            new IrResolveGuestMemoryRange("guest_range_0", IrValue.Register("r4"), 0, 32, true, true),
+            new IrResolvedLoadPair("f1", "f2", "guest_range_0", first, second, 0, 4, Descending: true),
+            new IrResolvedStorePair("guest_range_0", first, second, 0,
+                IrValue.Register("f1"), IrValue.Register("f8"), 4, Descending: true),
+            new IrReturn(null))));
+
+        Assert.Contains("fpr_single_1 = PpcBitCastToFloatInline(resolved_pair.second);", code, StringComparison.Ordinal);
+        Assert.Contains("fpr_single_1 = PpcBitCastToFloatInline(MemoryInline::ReadResolved32(guest_range_0, 4u, (r4 + 4)));", code, StringComparison.Ordinal);
+        Assert.Contains("static_cast<uint64_t>(MemoryInline::ConvertPpcDoubleToSingleBits(f8.d)) << 32", code, StringComparison.Ordinal);
+        Assert.Contains("| PpcBitCastToU32Inline(fpr_single_1)", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::WriteResolvedFloat32Native(guest_range_0, 4u, (r4 + 4), fpr_single_1);", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::WriteResolvedFloat32(guest_range_0, 0u, r4, f8.d);", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DirectAndBurstFifoStoresKeepTheLoadedFloatBits()
+    {
+        var code = Emit(Function(Block("entry",
+            new IrAssign("r4", IrValue.Imm(unchecked((int)0xCC008000u))),
+            Lfs("f1"), Stfs("f1"), Lfs("f1", 4),
+            Stfs("f1"), Stfs("f1"), Stfs("f1"), Stfs("f1"), new IrReturn(null))));
+
+        Assert.Contains("GX_HLE_FIFO_WriteFloat(static_cast<float>(fpr_single_1));", code, StringComparison.Ordinal);
+        Assert.Contains("PpcBitCastToU32Inline(static_cast<float>(fpr_single_1))", code, StringComparison.Ordinal);
+        Assert.Contains("GX_HLE_FIFO_WriteBurst(", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MixedConsumersWidenRawSingleOnceAndRetainItsNativeValue()
+    {
+        var code = Emit(Function(Block("entry",
+            Lfs("f1"),
+            Single("PPC_Fmuls", "f3", "f9", "f1"),
+            new IrSetCrField(0, IrValue.Register("f1"), IrValue.Register("f3"), false),
+            Single("PPC_Fadds", "f4", "f1", "f1"), Stfs("f4"), new IrReturn(null))));
+
+        Assert.Equal(2, code.Split("PpcWidenSingleInline(PpcLoadedSingle{fpr_single_1})").Length);
+        Assert.Contains("PpcFmulsSingleMultiplierInline(f9.d, f1.d)", code, StringComparison.Ordinal);
+        Assert.Contains("PpcFaddsSingleInline(PpcLoadedSingle{fpr_single_1}, PpcLoadedSingle{fpr_single_1})", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CopyAfterCompareReusesTheWidenedLoadUntilItIsOverwritten()
+    {
+        var code = Emit(Function(Block("entry",
+            Lfs("f1"),
+            new IrSetCrField(0, IrValue.Register("f1"), IrValue.Register("f9"), false),
+            new IrAssign("f2", IrValue.Register("f1")),
+            Lfs("f1", 4),
+            new IrAssign("f3", IrValue.Register("f1")),
+            Stfs("f2"), Stfs("f3", 4), new IrReturn(null))));
+
+        Assert.Contains("fpr_single_2 = fpr_single_1;", code);
+        Assert.Contains("f2.d = f1.d;", code);
+        Assert.DoesNotContain("PpcWidenSingleInline(PpcLoadedSingle{fpr_single_2})", code);
+        Assert.DoesNotContain("f3.d = f1.d;", code);
+        Assert.Contains("f3.d = PpcWidenSingleInline(PpcLoadedSingle{fpr_single_3});", code);
+    }
+
+    [Theory]
+    [InlineData(-2048, true)]
+    [InlineData(2047, true)]
+    [InlineData(0, false)]
+    [InlineData(-2049, false)]
+    [InlineData(2048, false)]
+    public void PairedFloatDisplacementPreservesTheEffectiveAddress(int offset, bool eligible)
+    {
+        var code = Emit(Function(Block("entry",
+            new IrBinary("load_ea", IrValue.Register("r3"), IrValue.Imm(offset), "add"),
+            new IrCall("f1", "PPC_PsqLKnown_00000000",
+                new[] { IrValue.Register("load_ea"), IrValue.Imm(0), IrValue.Imm(0) }),
+            Single("PPC_PsMul", "f1", "f1", "f3"),
+            new IrBinary("store_ea", IrValue.Register("r4"), IrValue.Imm(offset), "add"),
+            new IrCall(string.Empty, "PPC_PsqStKnown_00000000",
+                new[] { IrValue.Register("store_ea"), IrValue.Register("f1"), IrValue.Imm(0), IrValue.Imm(0) }),
+            new IrReturn(null))));
+        Assert.Contains(eligible ? $"PpcLoadPairPsqFloatDInline<{offset}>(load_ea_0)" :
+                                   "PPC_PsqLKnownInline<0u, 0u, 0x00000000u>(ctx, load_ea_0)", code);
+        var suffix = eligible ? $"<{offset}>" : string.Empty;
+        Assert.Contains($"PpcStoreQuietPairPsqFloatInline{suffix}(store_ea_0, fpr_pair_1);", code);
+    }
+
+    [Fact]
+    public void PairedStoreOnlySkipsQuietingAfterBothLanesAreRounded()
+    {
+        static IrCall Store(string target = "PPC_PsqStKnown_00000000") =>
+            new(string.Empty, target, new[] { IrValue.Register("r3"), IrValue.Register("f1"), IrValue.Imm(0), IrValue.Imm(0) });
+        var code = Emit(Function(Block("entry",
+            Single("PPC_PsMul", "f1", "f2", "f3"), Store(),
+            Store("PPC_PsqStKnown_00000004"),
+            Single("PPC_PsMerge00", "f1", "f2", "f1"), Store(),
+            new IrReturn(null))));
+
+        Assert.Contains("PpcStoreQuietPairPsqFloatInline(r3, fpr_pair_1);", code, StringComparison.Ordinal);
+        Assert.Contains("PPC_PsqStKnownInline<0u, 0u, 0x00000004u>(ctx, r3, PpcM128ToPsInline(fpr_pair_1));", code, StringComparison.Ordinal);
+        Assert.Contains("PPC_PsqStKnownInline<0u, 0u, 0x00000000u>(ctx, r3, PpcM128ToPsInline(fpr_pair_1));", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FallthroughChainDefersMaterializationAcrossTheBlockSplit()
+    {
+        var code = Emit(Function(
+            Block("entry", Lfs("f1"), Lfs("f2", 4), new IrJump("next")),
+            Block("next",
+                Single("PPC_Fmuls", "f1", "f1", "f2"),
+                Stfs("f1"), new IrReturn(null))));
+
+        Assert.Contains("fpr_single_1 = PpcFmulsSingleInline(PpcLoadedSingle{fpr_single_1}, PpcLoadedSingle{fpr_single_2});", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("f1.d = PpcWidenSingleInline", code, StringComparison.Ordinal);
+        Assert.Contains("f1.d = static_cast<double>(fpr_single_1);", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FallthroughArmCanReplaceRawSingleBeforeTheJoin()
+    {
+        var code = Emit(Function(
+            Block("entry", Lfs("f1"), new IrBranch("beq", "join", "replace")),
+            Block("replace", Lfs("f1", 4)),
+            Block("join", Single("PPC_Fmuls", "f1", "f1", "f1"), Stfs("f1"), new IrReturn(null))));
+
+        Assert.Contains("PpcFmulsSingleInline(PpcLoadedSingle{fpr_single_1}, PpcLoadedSingle{fpr_single_1})", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("f1.d = PpcWidenSingleInline", code, StringComparison.Ordinal);
+        Assert.Contains("f1.d = static_cast<double>(fpr_single_1);", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DiamondKeepsBothArmsNativeAndPublishesTheFloatCompareOperand()
+    {
+        var code = Emit(Function(
+            Block("entry", Lfs("f1"), Lfs("f2", 4),
+                new IrSetCrField(0, IrValue.Register("f1"), IrValue.Register("f9"), false),
+                new IrBranch("blt", "left", "right")),
+            Block("left", Lfs("f2", 8), new IrJump("join")),
+            Block("right", Frsp("f2", "f10")),
+            Block("join", new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                Single("PPC_Fadds", "f2", "f2", "f1"), Stfs("f2"), new IrReturn(null))));
+
+        Assert.Contains("f1.d = PpcWidenSingleInline(PpcLoadedSingle{fpr_single_1});", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("f2.d = PpcWidenSingleInline", code, StringComparison.Ordinal);
+        Assert.Contains("PpcFaddsSingleInline(PpcLoadedSingle{fpr_single_2}, PpcLoadedSingle{fpr_single_1})", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DiamondWithGuestCallPublishesBeforeTheCall()
+    {
+        var code = Emit(Function(
+            Block("entry", Lfs("f1"), new IrBranch("beq", "join", "replace")),
+            Block("replace", new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()), Lfs("f1", 4)),
+            Block("join", Stfs("f1"), new IrReturn(null))));
+
+        var call = code.IndexOf("InvokeDirectCpu<0x80002000u>", StringComparison.Ordinal);
+        Assert.True(call > 0);
+        Assert.Contains("f1.d = PpcWidenSingleInline(PpcLoadedSingle{fpr_single_1});", code[..call], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FallthroughPublishesPendingValuesBeforeFlagCopyShortcut()
+    {
+        var blocks = new List<IrBasicBlock>
+        {
+            Block("entry",
+                new IrResolveGuestMemoryRange("guest_range_0", IrValue.Register("r4"), 0, 16, true, false),
+                new IrResolveGuestMemoryRange("guest_range_1", IrValue.Register("r5"), 0, 16, false, true),
+                Lfs("f1"), Single("PPC_Fadds", "f2", "f1", "f1"), new IrJump("load0"))
+        };
+        var trace = new IrTracePpc(0x80040000, "", "");
+        for (var i = 0; i < 8; ++i)
+        {
+            var offset = i * 2;
+            blocks.Add(Block($"load{i}",
+                new IrResolvedLoad("r6", "guest_range_0", new IrAddress("r4", offset), offset, 2), trace,
+                new IrResolvedStore("guest_range_1", new IrAddress("r5", offset), offset, IrValue.Register("r6"), 2), trace,
+                new IrSetCrField(0, IrValue.Register("r6"), IrValue.Imm(0), false), trace));
+            blocks.Add(Block($"test{i}", trace, new IrBranch("beq", $"load{i + 1}", $"set{i}")));
+            blocks.Add(Block($"set{i}", new IrBinary("r0", IrValue.Register("r0"), IrValue.Imm(1 << i), "or"), trace));
+        }
+        blocks.Add(Block("load8", new IrSetCrField(0, IrValue.Register("r6"), IrValue.Imm(0), false),
+            Stfs("f2"), new IrReturn(null)));
+
+        // Resolved loads and stores are introduced after SSA renaming.
+        var function = Function(blocks.ToArray());
+        var code = Emit(new SsaResult(function, IrCfg.Build(function)));
+        var shortcut = code.IndexOf("TryCopy16WithFlags", StringComparison.Ordinal);
+        Assert.True(shortcut > 0, code);
+        Assert.Contains("f2.d = static_cast<double>(fpr_single_2);", code[..shortcut], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PendingValuesAreVisibleBeforeFpscrChanges()
+    {
+        var code = Emit(Function(Block("entry",
+            Lfs("f1"), Single("PPC_Fadds", "f2", "f1", "f1"),
+            Stfs("f2"),
+            new IrCall(string.Empty, "PPC_Mtfsb1", new[] { IrValue.Imm(29) }),
+            Single("PPC_Fmuls", "f3", "f2", "f1"),
+            new IrReturn(null))));
+
+        var barrier = code.IndexOf("PPC_Mtfsb1(", StringComparison.Ordinal);
+        Assert.True(barrier > 0);
+        Assert.Contains("f1.d = PpcWidenSingleInline(PpcLoadedSingle{fpr_single_1});", code[..barrier], StringComparison.Ordinal);
+        Assert.Contains("f2.d = static_cast<double>(fpr_single_2);", code[..barrier], StringComparison.Ordinal);
+        Assert.Contains("f3.d = PpcFmulsInline(f2.d, f1.d);", code[barrier..], StringComparison.Ordinal);
+        Assert.DoesNotContain("fpr_single_", code[barrier..], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void IndirectCallPublishesBothRepresentationsAndInvalidatesThem()
+    {
+        var code = Emit(Function(Block("entry",
+            Single("PPC_PsMul", "f3", "f5", "f6"),
+            Lfs("f1"), Single("PPC_Fadds", "f2", "f1", "f3"),
+            Stfs("f2"),
+            new IrIndirectCall(string.Empty, IrValue.Register("ctr"), Array.Empty<IrValue>()),
+            Single("PPC_Fadds", "f4", "f1", "f3"),
+            new IrReturn(null))));
+
+        var barrier = code.IndexOf("InvokeIndirectCpu(", StringComparison.Ordinal);
+        Assert.True(barrier > 0);
+        Assert.Contains("f2.d = static_cast<double>(fpr_single_2);", code[..barrier], StringComparison.Ordinal);
+        Assert.Contains("f3.d = PpcM128ToPsInline(fpr_pair_3);", code[..barrier], StringComparison.Ordinal);
+        Assert.DoesNotContain("fpr_single_", code[barrier..], StringComparison.Ordinal);
+        Assert.DoesNotContain("fpr_pair_", code[barrier..], StringComparison.Ordinal);
+    }
+
+    private static string Emit(IrFunction function, IReadOnlySet<uint>? lrContinuationCallTargets = null) =>
+        Emit(new SsaTransformer().Convert(function), lrContinuationCallTargets);
+
+    private static string Emit(SsaResult ssa, IReadOnlySet<uint>? lrContinuationCallTargets = null)
     {
         var representations = new Dictionary<string, ValueRepresentation>();
         for (var i = 0; i < 32; i++)
@@ -442,8 +725,8 @@ public sealed class KnownSingleFprCodeGenTests
 
         return new CxxLinearCodeGenerator().Emit(
             0x80040000,
-            new SsaTransformer().Convert(function),
-            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+            ssa,
+            new FunctionAbiClassification(ssa.Function.Name, ValueRepresentation.Void),
             new RepresentationEnvironment(representations),
             lrContinuationCallTargets: lrContinuationCallTargets);
     }

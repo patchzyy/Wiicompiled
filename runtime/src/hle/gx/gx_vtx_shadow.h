@@ -5,9 +5,11 @@
 #include "gx_stream_common.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -145,6 +147,24 @@ using GxCpDecode::IsVtxTableCpReg;
 inline constexpr uint32_t kDescRow = 1u;
 inline constexpr uint32_t FormatRow(uint32_t vf) { return 2u << vf; }
 inline constexpr uint32_t kAllRows = (2u << 8) - 1u;
+inline constexpr uint32_t FormatBits(uint32_t rows) { return (rows & kAllRows) >> 1; }
+
+// Each size uses the shared descriptor and just its own format row.
+inline void InvalidateListSizes(uint8_t& sized, uint32_t rows) {
+    sized = (rows & kDescRow) != 0 ? 0 : static_cast<uint8_t>(sized & ~FormatBits(rows));
+}
+
+inline uint64_t DescriptorRowHash(const GXAttrType (&desc)[26]) {
+    if constexpr (std::is_same_v<std::underlying_type_t<GXAttrType>, uint32_t>) {
+        return XXH3_64bits(desc, sizeof(desc));
+    } else {
+        uint32_t fields[26];
+        for (uint32_t a = 0; a < 26; ++a) {
+            fields[a] = static_cast<uint32_t>(desc[a]);
+        }
+        return XXH3_64bits(fields, sizeof(fields));
+    }
+}
 
 // The rows a VCD/VAT CP load may write.
 inline uint32_t RowsForVtxTableCpReg(uint8_t reg) {
@@ -225,9 +245,10 @@ inline bool ApplyListToVtxTables(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][2
             if (GxCpDecode::IsVtxTableCpReg(reg)) {
                 const uint32_t value = GxStream::ReadBE32(bytes + pos + 2);
                 if (GxCpDecode::ApplyVtxTableCpReg(desc, fmts, reg, value)) {
+                    const uint32_t rows = RowsForVtxTableCpReg(reg);
                     walk.changed = true;
-                    walk.changedRows |= RowsForVtxTableCpReg(reg);
-                    sized = 0;
+                    walk.changedRows |= rows;
+                    InvalidateListSizes(sized, rows);
                 }
                 if (walk.writes < kMaxListMemoWrites) {
                     walk.writeRegs[walk.writes] = reg;
@@ -293,29 +314,13 @@ public:
         uint8_t writes = 0;
         bool byDigest = false;
         uint8_t writeRegs[kMaxListMemoWrites]{};
+        uint16_t nextSet = UINT16_MAX;
         uint32_t writeValues[kMaxListMemoWrites]{};
     };
     static_assert(sizeof(Entry) == 64);
 
     static bool ComparesByDigest(uint32_t size, uint8_t drawn) {
         return drawn == 0 || size > kMaxWorkerCachedListBytes;
-    }
-
-    // Starts loading the set Find will read for this list. A list's entry is touched about once per
-    // frame, so it is rarely still cached; issuing the load first overlaps the miss with the work
-    // done before the lookup.
-    void Prefetch(uint32_t addr, uint32_t size) const {
-#if defined(__GNUC__) || defined(__clang__)
-        if (!m_entries.empty()) {
-            const Entry* set = &m_entries[Set(addr, size) * kWays];
-            for (uint32_t way = 0; way < kWays; ++way) {
-                __builtin_prefetch(set + way);
-            }
-        }
-#else
-        (void)addr;
-        (void)size;
-#endif
     }
 
     // The entry for this list, unchecked: Store keeps one entry per list.
@@ -332,19 +337,25 @@ public:
         return nullptr;
     }
 
-    // Whether a looked-up entry still holds the list: its bytes have the digest, or no write has
-    // landed on them since and the layout is the one the worker's cache keys on. The generation
-    // is sampled before the list is read, so a write landing after it misses.
-    static bool Holds(const Entry& entry, uint64_t generation, uint32_t layout) {
-        return generation != GxGuestWrite::kUntracked && entry.stamp == generation && entry.layout == layout;
-    }
-    static bool Holds(const Entry& entry, const uint8_t* bytes) {
+    static bool MatchesDigest(const Entry& entry, const uint8_t* bytes) {
         return bytes != nullptr && XXH3_64bits(bytes, entry.size) == entry.stamp;
     }
 
     // Makes a held entry the set's first way, so storing a list evicts the other one.
     const Entry& Touch(Entry& entry) {
-        const size_t way = static_cast<size_t>(&entry - m_entries.data()) % kWays;
+        const size_t slot = static_cast<size_t>(&entry - m_entries.data());
+#if defined(__GNUC__) || defined(__clang__)
+        // Draw order often repeats. Start fetching the next set one list before its lookup.
+        if (entry.nextSet < kSets) {
+            __builtin_prefetch(&m_entries[entry.nextSet * kWays]);
+        }
+        const auto set = static_cast<uint16_t>(slot / kWays);
+        if (m_previousSet < kSets && m_entries[m_previousSet * kWays].nextSet != set) {
+            m_entries[m_previousSet * kWays].nextSet = set;
+        }
+        m_previousSet = set;
+#endif
+        const size_t way = slot % kWays;
         if (way == 0) {
             return entry;
         }
@@ -408,6 +419,7 @@ private:
     }
 
     std::vector<Entry> m_entries;
+    uint16_t m_previousSet = UINT16_MAX;
 };
 
 class Tracker {
@@ -453,26 +465,66 @@ public:
     // GX__End keeps a partial vertex buffered, to be parsed as commands.
     void End() { ResetParser(false); }
 
+    static void PrefetchList(uint32_t address) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (address != 0) {
+            if (const auto* bytes = MemoryInline::GetPointerFast(address, 128)) {
+                __builtin_prefetch(bytes);
+                __builtin_prefetch(bytes + 64);
+            }
+        }
+#endif
+    }
+
+    bool CanStartListCall(uint8_t command) const {
+        return m_valid && m_parserIdle && m_payloadBytes == 0 && m_cmdNeed == 0 &&
+               (command & GxCmd::GX_OPCODE_MASK_CMD) == GxCmd::GX_CMD_CALL_DL_CMD;
+    }
+
+    void FifoListCall(uint32_t addr, uint32_t size) {
+        if (addr != 0 && size != 0) {
+            CallGuestDisplayList(addr, size);
+        }
+    }
+
     // One gather-pipe write: the low `size` bytes of `value`, big-endian, as HleFifoWrite sees it.
     [[gnu::always_inline]] void FifoWrite(uint32_t value, uint32_t size) {
         size = size == 0 || size > 4 ? 4u : size;
-        // Vertex data that leaves part of the payload outstanding only counts it down.
-        if (m_payloadBytes > size) {
+        if (m_payloadBytes >= size) {
             m_payloadBytes -= size;
+            if (m_payloadBytes == 0) m_parserIdle = true;
             return;
         }
-        // Bytes of a command the parser is collecting, which they do not overrun, are added to it
-        // as FifoBytes would. Collecting a command implies a valid copy.
-        if (m_payloadBytes == 0 && m_cmdNeed != 0 && m_cmdNeed - m_cmdLen >= size &&
-            m_cmdLen + size <= sizeof(m_cmd)) {
-            for (uint32_t k = 0; k < size; ++k) {
-                m_cmd[m_cmdLen + k] = static_cast<uint8_t>(value >> (8 * (size - 1 - k)));
+        const uint32_t end = m_cmdLen + size;
+        if (end <= m_cmdNeed) {
+            if (size == 4 && m_cmdNeed == 9 &&
+                (m_cmd[0] & GxCmd::GX_OPCODE_MASK_CMD) == GxCmd::GX_CMD_CALL_DL_CMD) {
+                if (end == 9) {
+                    m_cmdLen = 0;
+                    m_cmdNeed = 0;
+                    FifoListCall(GxStream::ReadBE32(m_cmd + 1), value);
+                    return;
+                }
+                if (end == 5) PrefetchList(value);
             }
-            m_cmdLen += size;
-            if (m_cmdLen == m_cmdNeed) {
+            // Only XF data can extend past the saved header. Its payload is opaque.
+            if (end <= sizeof(m_cmd)) {
+                uint8_t bytes[4];
+                BigEndian::Write32(bytes, value);
+                std::memcpy(m_cmd + m_cmdLen, bytes + 4 - size, size);
+            }
+            m_cmdLen = end;
+            if (end == m_cmdNeed) {
                 CommandBytesArrived();
             }
             return;
+        }
+        if (size == 1 && m_parserIdle) {
+            const auto cmd = static_cast<uint8_t>(value);
+            if (const uint32_t header = CommandHeaderBytes(cmd); header != 0) {
+                if (header != 1) StartCommand(cmd, header);
+                return;
+            }
         }
         FifoWriteBytes(value, size);
     }
@@ -524,13 +576,7 @@ public:
                         continue;
                     }
                 }
-                m_cmd[0] = bytes[i];
-                m_cmdLen = 1;
-                m_cmdNeed = header;
-                ++i;
-                if (m_cmdLen == m_cmdNeed) {
-                    CommandBytesArrived();
-                }
+                StartCommand(bytes[i++], header);
             } else {
                 Invalidate();
             }
@@ -542,8 +588,6 @@ public:
         if (!m_valid) {
             return;
         }
-        m_memo.Prefetch(addr, size);
-        // Only what the entry is compared by is worked out before the lookup's lines arrive.
         const uint8_t* bytes = nullptr;
         bool resolved = false;
         uint64_t generation = GxGuestWrite::kUntracked;
@@ -553,11 +597,12 @@ public:
             if (entry->byDigest) {
                 bytes = static_cast<const uint8_t*>(GuestToHostPtr(addr, size));
                 resolved = true;
-                holds = ListMemo::Holds(*entry, bytes);
+                holds = ListMemo::MatchesDigest(*entry, bytes);
             } else {
+                // Sample before reading the list. Only an unchanged generation needs the layout.
                 generation = GxGuestWrite::GenerationForRange(addr, size);
                 sampled = true;
-                holds = ListMemo::Holds(*entry, generation, LayoutKey());
+                holds = GxGuestWrite::CanSkipDigest(entry->stamp, generation) && entry->layout == LayoutKey();
             }
             if (holds && Replay(m_memo.Touch(*entry))) {
                 return;
@@ -574,8 +619,9 @@ public:
         ListWalk walk;
         CallDisplayList(bytes, size, walk);
         if (m_valid) {
-            m_memo.Store(addr, size, generation, ListMemo::ComparesByDigest(size, walk.drawn) ? 0u : LayoutKey(), bytes,
-                         walk);
+            const bool byLayout =
+                generation != GxGuestWrite::kUntracked && !ListMemo::ComparesByDigest(size, walk.drawn);
+            m_memo.Store(addr, size, generation, byLayout ? LayoutKey() : 0u, bytes, walk);
         }
     }
 
@@ -646,7 +692,13 @@ private:
         return 0;
     }
 
-    void CommandBytesArrived() {
+    void StartCommand(uint8_t cmd, uint32_t header) {
+        m_cmd[0] = cmd;
+        m_cmdLen = 1;
+        m_cmdNeed = header;
+    }
+
+    [[gnu::noinline]] void CommandBytesArrived() {
         const uint8_t cmd = m_cmd[0];
         const uint8_t opcode = cmd & GxCmd::GX_OPCODE_MASK_CMD;
         if (opcode == GxCmd::GX_LOAD_XF_REG_CMD && m_cmdNeed == 5) {
@@ -676,11 +728,7 @@ private:
             ApplyCpLoad(bytes[1], GxStream::ReadBE32(bytes + 2));
         } else if (opcode == GxCmd::GX_CMD_CALL_DL_CMD) {
             // The parser calls the list in place, then carries on with an empty buffer.
-            const uint32_t addr = GxStream::ReadBE32(bytes + 1);
-            const uint32_t size = GxStream::ReadBE32(bytes + 5);
-            if (addr != 0 && size != 0) {
-                CallGuestDisplayList(addr, size);
-            }
+            FifoListCall(GxStream::ReadBE32(bytes + 1), GxStream::ReadBE32(bytes + 5));
         } else if (GxStream::IsDrawOpcode(opcode)) {
             const uint16_t vertexCount = GxStream::ReadBE16(bytes + 1);
             if (vertexCount != 0) {
@@ -725,7 +773,7 @@ private:
 
     // Any write to the tables drops the sizes and the hashes of the rows it wrote.
     void TablesChanged(uint32_t rows) {
-        m_listSized = 0;
+        InvalidateListSizes(m_listSized, rows);
         m_dirtyRows |= rows;
     }
 
@@ -744,13 +792,8 @@ private:
     // The loads whose registers' fields still hold what the load decoded to, by the rows a setter
     // may write: the descriptor's for VCD_LO and VCD_HI, a format's for its VAT_A/B/C.
     static uint32_t KnownLoadsOfRows(uint32_t rows) {
-        uint32_t loads = (rows & kDescRow) != 0 ? 0x3u : 0u;
-        for (uint32_t vf = 0; vf < 8; ++vf) {
-            if ((rows & FormatRow(vf)) != 0) {
-                loads |= (1u << (2 + vf)) | (1u << (10 + vf)) | (1u << (18 + vf));
-            }
-        }
-        return loads;
+        const uint32_t vats = FormatBits(rows);
+        return ((rows & kDescRow) != 0 ? 0x3u : 0u) | (vats << 2) | (vats << 10) | (vats << 18);
     }
 
     // A VCD/VAT CP load. Each register decodes to its own fields, a function of the value alone,
@@ -775,16 +818,11 @@ private:
     uint32_t LayoutKey() {
         if (m_dirtyRows != 0) {
             if ((m_dirtyRows & kDescRow) != 0) {
-                uint32_t fields[26];
-                for (uint32_t a = 0; a < 26; ++a) {
-                    fields[a] = static_cast<uint32_t>(m_vtxDesc[a]);
-                }
-                m_rowHashes[0] = XXH3_64bits(fields, sizeof(fields));
+                m_rowHashes[0] = DescriptorRowHash(m_vtxDesc);
             }
-            for (uint32_t vf = 0; vf < 8; ++vf) {
-                if ((m_dirtyRows & FormatRow(vf)) != 0) {
-                    m_rowHashes[1 + vf] = FormatRowHash(m_vtxAttrFmt[vf]);
-                }
+            for (uint32_t dirty = FormatBits(m_dirtyRows); dirty != 0; dirty &= dirty - 1) {
+                const int vf = std::countr_zero(dirty);
+                m_rowHashes[1 + vf] = FormatRowHash(m_vtxAttrFmt[vf]);
             }
             m_dirtyRows = 0;
             m_layoutKey = static_cast<uint32_t>(XXH3_64bits(m_rowHashes, sizeof(m_rowHashes)));

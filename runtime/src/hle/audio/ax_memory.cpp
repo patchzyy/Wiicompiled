@@ -119,7 +119,8 @@ void InvokeAxTaskCallback(uint32_t callbackOffset, bool passTask) {
     InvokeIndirectCpu(callback, cpu);
 }
 
-std::atomic<uint32_t> g_aramWindowGeneration{1};
+// The AX worker checks this on every sample byte. Keep it separate from g_interrupts_enabled.
+alignas(64) std::atomic<uint32_t> g_aramWindowGeneration{1};
 
 namespace {
 

@@ -147,6 +147,31 @@ const std::vector<std::vector<Attr>> kLayouts{
      {GX_VA_TEX0, GX_DIRECT, {GX_TEX_ST, GX_S8, 2}}},
 };
 
+TEST(GxVtxShadow, DescriptorHashMatchesCanonicalWords) {
+    GXAttrType desc[26]{};
+    uint32_t words[26]{};
+    for (uint32_t attr = 0; attr < 26; ++attr) {
+        words[attr] = attr % 3 + 1;
+        desc[attr] = static_cast<GXAttrType>(words[attr]);
+        EXPECT_EQ(GxVtxShadow::DescriptorRowHash(desc), XXH3_64bits(words, sizeof(words)));
+    }
+}
+
+TEST(GxVtxShadow, ListSizesSurviveOnlyUnrelatedFormatChanges) {
+    for (uint32_t rows = 0; rows <= GxVtxShadow::kAllRows; ++rows) {
+        uint32_t unchanged = 0;
+        for (uint32_t vf = 0; vf < 8; ++vf) {
+            const uint32_t dependencies = GxVtxShadow::kDescRow | GxVtxShadow::FormatRow(vf);
+            if ((rows & dependencies) == 0) unchanged |= 1u << vf;
+        }
+        for (auto before : {0xFFu, 0x5Au}) {
+            uint8_t sized = static_cast<uint8_t>(before);
+            GxVtxShadow::InvalidateListSizes(sized, rows);
+            EXPECT_EQ(sized, before & unchanged) << "rows " << rows;
+        }
+    }
+}
+
 TEST_F(RuntimeVtxShadowTest, PayloadEndsExactlyWhereTheParserLeavesTheBegin) {
     for (size_t layout = 0; layout < kLayouts.size(); ++layout) {
         for (u32 count : {1u, 3u}) {
@@ -281,6 +306,22 @@ TEST_F(RuntimeVtxShadowTest, SettersKeepTheCopyEqualToTheWorker) {
     expect_matches_worker(tracker);
     EXPECT_EQ(tracker.VtxDesc()[GX_VA_TEX7MTXIDX], GX_DIRECT);
     EXPECT_EQ(tracker.VtxAttrFmts()[3][GX_VA_NRM].cnt, GX_NRM_NBT3);
+}
+
+TEST_F(RuntimeVtxShadowTest, WholeListCallRequiresAnIdleCommandBoundary) {
+    Tracker tracker;
+    tracker.Invalidate();
+    EXPECT_FALSE(tracker.CanStartListCall(0x40));
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_F32, 0}}});
+    resync(tracker);
+    EXPECT_TRUE(tracker.CanStartListCall(0x40));
+    EXPECT_FALSE(tracker.CanStartListCall(0x61));
+    tracker.FifoWrite(0x61, 1);
+    EXPECT_FALSE(tracker.CanStartListCall(0x40));
+    tracker.FifoWrite(0xFE00FFFF, 4);
+    EXPECT_TRUE(tracker.CanStartListCall(0x40));
+    tracker.Begin(GX_VTXFMT0, 1);
+    EXPECT_FALSE(tracker.CanStartListCall(0x40));
 }
 
 TEST_F(RuntimeVtxShadowTest, RecordedBurstsDoNotReachTheParser) {
@@ -616,15 +657,27 @@ TEST_F(RuntimeVtxShadowTest, GatherPipeListCallsAreCheckedLikeDirectCalls) {
     expect_matches_worker(tracker);
     burst(tracker, CallDlPacket(0, 32));
     expect_matches_worker(tracker);
+    fifo(tracker, 0x40, 1);
+    fifo(tracker, shapeAddr, 4);
+    fifo(tracker, 0, 4);
+    fifo(tracker, 0x40, 1);
+    fifo(tracker, 0, 4);
+    fifo(tracker, static_cast<u32>(shape.size()), 4);
+    expect_matches_worker(tracker);
     fifo(tracker, 0x61, 1);
     fifo(tracker, 0x41000000, 4);
     expect_matches_worker(tracker);
     // The shape list's VCD load is applied, as the worker does when it calls the list (the fixture
     // forwards list calls to Aurora only, so the test applies it on the worker side).
-    burst(tracker, CallDlPacket(shapeAddr, static_cast<u32>(shape.size())));
+    fifo(tracker, 0x47, 1);
+    fifo(tracker, shapeAddr >> 16, 2);
+    fifo(tracker, shapeAddr & 0xFFFF, 2);
+    fifo(tracker, static_cast<u32>(shape.size()), 4);
     GxCpDecode::ApplyCpRegWrite(0x50, 0x00001A00);
     expect_matches_worker(tracker);
     EXPECT_EQ(tracker.VtxDesc()[GX_VA_NRM], GX_INDEX16);
+    burst(tracker, CallDlPacket(shapeAddr, static_cast<u32>(shape.size())));
+    expect_matches_worker(tracker);
     // A VCD load past a draw is followed too, once the draw is framed.
     const std::vector<u8> primitives{0x90, 0x00, 0x00, 0x08, 0x50, 0x00, 0x00, 0x1A, 0x00};
     burst(tracker, CallDlPacket(PlaceList(0x300, primitives), static_cast<u32>(primitives.size())));
@@ -789,6 +842,52 @@ TEST_F(RuntimeVtxShadowTest, RememberedListsWithoutDrawsAreComparedByTheirBytes)
     GxGuestWrite::NotifyWrite(addr, 32);
     tracker.CallGuestDisplayList(addr, 32);
     expect_matches_worker(tracker);
+}
+
+TEST_F(RuntimeVtxShadowTest, GatherPipeListIsReadWhenTheLengthArrives) {
+    Tracker tracker;
+    resync(tracker);
+    constexpr u32 size = 128;
+    const uint32_t addr = PlaceList(0x800, std::vector<u8>(size, 0));
+    tracker.CallGuestDisplayList(addr, size);
+    fifo(tracker, 0x40, 1);
+    fifo(tracker, addr, 4);
+    auto load = CpLoad(0x50, static_cast<u32>(GX_INDEX16) << 9);
+    load.resize(size, 0);
+    PlaceList(0x800, load);
+    fifo(tracker, size, 4);
+    GxCpDecode::ApplyCpRegWrite(0x50, static_cast<u32>(GX_INDEX16) << 9);
+    expect_matches_worker(tracker);
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX16);
+}
+
+TEST_F(RuntimeVtxShadowTest, ChangingListOrderAndEvictionsKeepAllMemoizedLoads) {
+    // The first three lists map to one two-way set. Each fills every CP write slot.
+    struct List {
+        u32 offset, size;
+    };
+    constexpr List lists[]{{0, 128}, {0x180, 76}, {0x2E0, 199}, {0x400, 64}};
+    const auto place = [&](u32 index, u32 fraction) {
+        std::vector<u8> bytes;
+        for (u32 vf = 0; vf < GxVtxShadow::kMaxListMemoWrites; ++vf) {
+            Append(bytes, CpLoad(static_cast<u8>(0x70 + vf), 1u | ((fraction + vf) << 4)));
+        }
+        bytes.resize(lists[index].size);
+        PlaceList(lists[index].offset, bytes);
+    };
+    for (u32 index = 0; index < 4; ++index) place(index, index);
+    Tracker tracker;
+    resync(tracker);
+    const auto call = [&](u32 index, u32 fraction) {
+        tracker.CallGuestDisplayList(kDlBase + lists[index].offset, lists[index].size);
+        ASSERT_TRUE(tracker.Valid());
+        for (u32 vf = 0; vf < GxVtxShadow::kMaxListMemoWrites; ++vf) {
+            EXPECT_EQ(tracker.VtxAttrFmts()[vf][GX_VA_POS].frac, fraction + vf);
+        }
+    };
+    for (u32 index : {0u, 3u, 1u, 3u, 0u, 3u, 1u, 2u, 0u, 1u, 3u, 2u}) call(index, index);
+    place(3, 10);
+    call(3, 10);
 }
 
 TEST_F(RuntimeVtxShadowTest, LongXfLoadsEndWhereTheParserEndsThem) {
@@ -1031,7 +1130,8 @@ TEST_F(RuntimeVtxShadowTest, BurstsSplitAnywhereFrameLikeTheParser) {
     }
 
     // The same stream as gather-pipe writes of mixed widths, which straddle command boundaries.
-    const std::vector<std::vector<u32>> widthPatterns{{4}, {2}, {1}, {1, 4}, {4, 2, 1}, {2, 4, 4, 1}, {4, 4, 4, 2}};
+    const std::vector<std::vector<u32>> widthPatterns{
+        {4}, {2}, {1}, {1, 4}, {4, 2, 1}, {2, 4, 4, 1}, {4, 4, 4, 2}, {1, 2, 2, 4, 4}, {1, 4, 4}};
     for (const auto& widths : widthPatterns) {
         SCOPED_TRACE(testing::Message() << "widths from " << widths.front() << " of " << widths.size());
         reset_runtime();

@@ -27,6 +27,30 @@ void Fill(CpuContext& ctx, uint32_t seed) {
 // leave them if its own restore did not reproduce the caller's bits.
 void Callee(CpuContext& ctx) { Fill(ctx, 0xC0FFEEu); }
 
+void CheckDynamic(uint32_t mask, bool preserveGprs) {
+    CpuContext cpu{};
+    Fill(cpu, mask);
+    for (unsigned i = 0; i < 32; ++i) cpu.gpr[i] = i;
+    {
+        PpcNonvolatileFprGuard fprGuard(&cpu, mask);
+        PpcNonvolatileGprGuard gprGuard(&cpu, preserveGprs);
+        Callee(cpu);
+        for (unsigned i = 0; i < 32; ++i) cpu.gpr[i] = ~i;
+        cpu.cr = 0x87654321u;
+        cpu.gqr[0] = 0x12345678u;
+    }
+    for (unsigned i = 0; i < 32; ++i) {
+        const bool restored = i >= 14 && (mask & (1u << i)) != 0;
+        if (cpu.fpr[i].raw != Pattern(restored ? mask : 0xC0FFEEu, i) ||
+            cpu.gpr[i] != (preserveGprs && i >= 14 ? i : ~i)) {
+            std::fprintf(stderr, "FAIL dynamic mask %08x, register %u\n", mask, i);
+            ++g_failures;
+            return;
+        }
+    }
+    if (cpu.cr != 0x87654321u || cpu.gqr[0] != 0x12345678u) ++g_failures;
+}
+
 template <uint32_t Mask>
 void Check(const char* name) {
     CpuContext dynamicCtx{};
@@ -64,6 +88,16 @@ void Check(const char* name) {
 } // namespace
 
 int main() {
+    CheckDynamic(0, false);
+    CheckDynamic(0x00003fffu, true);
+    CheckDynamic(0xaaaaaaaa, false);
+    for (unsigned first = 14; first < 32; ++first) {
+        uint32_t mask = 0;
+        for (unsigned last = first; last < 32; ++last) {
+            mask |= 1u << last;
+            CheckDynamic(mask, true);
+        }
+    }
     Check<0x80000000u>("f31");
     Check<0xC0000000u>("f30-f31");
     Check<0xFF800000u>("f23-f31");

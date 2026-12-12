@@ -517,8 +517,7 @@ void TranslatedFunctionRegistry::BuildRawDispatchTableLocked() {
     }
     rawDispatchTable_.store(&table, std::memory_order_release);
 
-    // The direct table answers exactly what the hash answers for the unguarded records, so it is
-    // built from the hash's winners and inherits their precedence.
+    // The direct table inherits the hash's winner for each address.
     std::vector<const RawDispatchRecord*> winners;
     winners.reserve(generatedCount + dynamic.size());
     for (const RawDispatchHashSlot& slot : slots) {

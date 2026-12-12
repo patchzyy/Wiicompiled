@@ -174,13 +174,6 @@ public sealed partial class CxxLinearCodeGenerator
         return $"{helper}({formattedAddress}{trailing})";
     }
 
-    /// <summary>
-    /// Turns a <see cref="FprShadowArgument"/> suffix (", fpr_shadow_N" or empty) into the
-    /// trailing-arguments form <see cref="FlatAccessCall"/> takes (null when empty).
-    /// </summary>
-    private static string? ShadowTrailing(string shadowArgument) =>
-        shadowArgument.Length == 0 ? null : shadowArgument[2..];
-
     private static bool IsFlatDisplacementCandidate(string helper, IrAddress address) =>
         address.Offset != 0 &&
         address.Offset >= FlatMinDisplacement &&

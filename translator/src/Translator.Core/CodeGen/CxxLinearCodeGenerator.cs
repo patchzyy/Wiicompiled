@@ -174,7 +174,7 @@ public sealed partial class CxxLinearCodeGenerator
         {
             func = GuestMemoryRangeLowering.Lower(
                 func, minimumAccesses: hasProvenKernelEntry ? 2 : 8, ignoreDisabledPcTraces: true,
-                scalarOnly: !hasProvenKernelEntry);
+                scalarOnly: !hasProvenKernelEntry, packStackGprs: true);
         }
         var architecturalFunc = func;
         var guestAbiContract = GuestAbiContractAnalyzer.Analyze(architecturalFunc, guestAbiContracts);
@@ -229,7 +229,7 @@ public sealed partial class CxxLinearCodeGenerator
             : LeafRegisterCache.Empty;
         var registerCacheInitializers = !cachedRegisters.IsEmpty
             ? BuildLeafRegisterCacheInitializers(
-                func, cfg, cachedRegisters, _guestAbiProvider,
+                func, cfg, cachedRegisters, _guestAbiProvider, guestAbiContract,
                 emitStateFreeLeafVariant ? guestAbiContracts : null)
             : LeafRegisterCacheInitializers.Empty;
         var sb = new StringBuilder();
@@ -377,8 +377,7 @@ public sealed partial class CxxLinearCodeGenerator
         var knownSingleFacts = resumableBody || needsInstructionContinuationLabels
             ? KnownSingleFprFacts.None
             : ComputeKnownSingleFprFacts(func, cfg);
-        // FPR float shadows (KnownSingleFpr.cs) exist only where the facts that read them do.
-        var fprShadowMask = knownSingleFacts.Enabled ? CollectFprShadowMask(func) : 0u;
+        var (nativeSingles, nativePairs) = CollectNativeFprs(func, knownSingleFacts);
         var nextBlockLabels = BuildNextBlockLabelMap(func);
         var knownConstants = BuildKnownUIntConstants(func);
         // Burst coalescing is planned once against the final IR so every
@@ -396,6 +395,12 @@ public sealed partial class CxxLinearCodeGenerator
         var linkedAddressRemap = moduleLinkBase.HasValue && moduleGuestBase.HasValue && moduleLinkedCodeSize != 0
             ? new LinkedAddressRemap(moduleLinkBase.Value, moduleGuestBase.Value, moduleLinkedCodeSize, resumableBody)
             : null;
+        var allowStackQuads = !resumableBody && !needsInstructionContinuationLabels && linkedAddressRemap is null;
+        var allowStackFprs = allowStackQuads && !emitStateFreeLeafVariant;
+        var stackRanges = guestRangeResolves.Length != 0 ? FindStackRanges(func, allowStackQuads, allowStackFprs) : null;
+        var flagCopies = !resumableBody && !needsInstructionContinuationLabels &&
+                         !emitStateFreeLeafVariant && linkedAddressRemap is null
+            ? FindFlagCopies(func, cfg, flagElision) : null;
         // The complete function body is produced by this local function so it
         // can be emitted more than once with a different residency mode. The
         // inputs above are all deterministic and immutable from here on, so two
@@ -403,9 +408,8 @@ public sealed partial class CxxLinearCodeGenerator
         // A resumable body is entered on edges the CFG liveness does not see, so its calls keep the
         // contract-wide boundary.
         var directCallLiveAfter = PlanDirectCallLiveAfter(
-            func, guestAbiContracts, modOverridableCallTargets, suppressedInstructionMasks, flagElision.FusedBranches,
-            enabled: residencyOwnsPrimaryBody && !resumableBody && !needsInstructionContinuationLabels &&
-                     continuationCallCount == 0);
+            func, guestAbiContracts, modOverridableCallTargets, suppressedInstructionMasks, flagElision,
+            enabled: !resumableBody && !needsInstructionContinuationLabels && continuationCallCount == 0);
         var exitRestoredGprMask = PlanExitRestoredGprMask(
             func, cfg,
             enabled: residencyOwnsPrimaryBody && !resumableBody && !needsInstructionContinuationLabels &&
@@ -420,8 +424,10 @@ public sealed partial class CxxLinearCodeGenerator
             var previousFifoBurstSlot = _activeGpuFifoBurstSlot;
             var previousHoistedGqrIndices = _hoistedGqrIndices;
             var previousExitRestoredGprMask = _exitRestoredGprMask;
-            var previousFprShadowMask = _fprShadowMask;
-            _fprShadowMask = fprShadowMask;
+            var previousNativeFprs = _nativeFprs;
+            _nativeFprs = (nativeSingles | nativePairs) != 0
+                ? new NativeFprs(nativeSingles, nativePairs, func, cfg, knownSingleFacts, pairedFlow, flagElision, flagCopies)
+                : null;
             _exitRestoredGprMask = exitRestoredGprMask;
             var previousFlatReadStoreProofs = _flatReadStoreProofs;
             _activeResidency = residency;
@@ -454,11 +460,10 @@ public sealed partial class CxxLinearCodeGenerator
                 }
                 for (var fpr = 0; fpr < 32; fpr++)
                 {
-                    if ((fprShadowMask & (1u << fpr)) != 0)
-                    {
-                        // Starts unknown, so a shadow read before any write takes the exact path.
-                        body.AppendLine($"    float {FprShadowName(fpr)} = kPpcUnknownSingleShadow;");
-                    }
+                    if ((nativeSingles & (1u << fpr)) != 0)
+                        body.AppendLine($"    float {SingleName(fpr)}{{}};");
+                    if ((nativePairs & (1u << fpr)) != 0)
+                        body.AppendLine($"    PpcPairVec {PairName(fpr)}{{}};");
                 }
                 foreach (var guard in gqrEntryGuards)
                 {
@@ -466,7 +471,9 @@ public sealed partial class CxxLinearCodeGenerator
                 }
                 foreach (var run in gpuFifoBurstPlan.Runs)
                 {
-                    body.AppendLine($"    uint8_t {run.BufferName}[{run.TotalBytes}];");
+                    body.AppendLine(run.IsCommand
+                        ? $"    uint32_t {run.BufferName}[3];"
+                        : $"    uint8_t {run.BufferName}[{run.TotalBytes}];");
                 }
                 if (orderedLocals.Length > 0 || guestRangeResolves.Length > 0 ||
                     gqrEntryGuards.Count > 0 || gpuFifoBurstPlan.Runs.Count > 0)
@@ -494,10 +501,19 @@ public sealed partial class CxxLinearCodeGenerator
                     var label = labelNames[block.Label];
                     RecordEmittedLocalLabel(label);
                     _activeResidency?.BeginBlock(block.Label);
+                    _nativeFprs?.BeginBlock(blockIndex);
                     body.AppendLine($"{label}:");
                     body.AppendLine("{");
                     if (!resumableBody && !emitStateFreeLeafVariant && linkedAddressRemap is null)
                         EmitByteCopyPrefix(func.Blocks, blockIndex, body, types);
+                    if (flagCopies is not null && flagCopies.TryGetValue(blockIndex, out var copy))
+                    {
+                        body.AppendLine($"    if ({copy.Condition(types)}) [[likely]] {{");
+                        EmitNormalizePairedStateOnEdge(body, "        ", block.Label, copy.ExitLabel,
+                            pairedOut, pairedIn, pairedEdgeLiveness.In);
+                        body.AppendLine($"        goto {labelNames[copy.ExitLabel]};");
+                        body.AppendLine("    }");
+                    }
                     var knownSingleFprs = knownSingleFacts.In(block.Label);
                     var localPaired = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                     if (pairedIn.TryGetValue(block.Label, out var pairedAtEntry))
@@ -526,6 +542,7 @@ public sealed partial class CxxLinearCodeGenerator
                         ? FlatReadStoreProofs.Build(block.Instructions, nonTerminatorCount, blockSuppressed, types, knownConstants, stackFacts)
                         : null;
 
+                    var stackFallbackEnd = -1;
                     for (var i = 0; i < nonTerminatorCount; i++)
                     {
                         if (continuationLabelsByStart is not null &&
@@ -575,29 +592,50 @@ public sealed partial class CxxLinearCodeGenerator
                             HasLocallyProvenStackFrameBase(block.Instructions, i, stackFacts);
                         _activeGpuFifoBurstSlot = gpuFifoBurstPlan.Slot(block.Label, i);
                         _knownSingleFprsBefore = knownSingleBefore;
+                        _nativeFprs?.BeginInstruction(body, block.Instructions[i], knownSingleFprs);
                         _directCallLiveAfter = directCallLiveAfter is not null &&
                                                directCallLiveAfter.TryGetValue((block.Label, i), out var liveAfterCall)
                             ? liveAfterCall
                             : null;
                         try
                         {
-                            EmitInstruction(block.Label, directCallOrdinal, block.Instructions[i], body, bufferBaseLength, 1, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, knownConstants, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase, localFallthroughLr, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, resumeLabelPairedStates);
+                            if (allowStackQuads && i > stackFallbackEnd)
+                            {
+                                stackFallbackEnd = block.Instructions[i] switch
+                                {
+                                    IrStore { SizeBytes: 8 } or IrResolvedStore { SizeBytes: 8 } when allowStackFprs =>
+                                        BeginStackFprSave(block.Instructions, i, stackRanges, localPaired, stackFacts, body, types),
+                                    IrResolvedLoad { SizeBytes: 8 } when allowStackFprs && stackRanges is not null =>
+                                        BeginStackFprRestore(block.Instructions, i, stackRanges, body, types),
+                                    IrResolvedLoadPair or IrResolvedStorePair when stackRanges is not null =>
+                                        BeginStackGprGroup(block.Instructions, i, stackRanges, body, types),
+                                    _ => -1
+                                };
+                            }
+                            var depth = i <= stackFallbackEnd ? 2 : 1;
+                            EmitInstruction(block.Label, directCallOrdinal, block.Instructions[i], body, bufferBaseLength, depth, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, knownConstants, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase, localFallthroughLr, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, resumeLabelPairedStates, stackRanges,
+                                i > 0 ? block.Instructions[i - 1] as IrBinary : null);
                         }
                         finally
                         {
                             _activeGpuFifoBurstSlot = null;
+                            _nativeFprs?.EndInstruction();
                             _knownSingleFprsBefore = KnownSingleFprs.None;
                             _directCallLiveAfter = null;
                         }
                         UpdateKnownUIntConstants(block.Instructions[i], localConstants);
+                        if (i == stackFallbackEnd) body.AppendLine("    }");
                         if (gpuFifoBurstPlan.Completion(block.Label, i) is { } completedBurst)
                         {
-                            body.AppendLine(
-                                $"    GX_HLE_FIFO_WriteBurst({completedBurst.BufferName}, {completedBurst.TotalBytes}u);");
+                            var buffer = completedBurst.BufferName;
+                            body.AppendLine(completedBurst.IsCommand
+                                ? $"    GX_HLE_FIFO_WriteCommand({buffer}[0], {buffer}[1], {buffer}[2]);"
+                                : $"    GX_HLE_FIFO_WriteBurst({buffer}, {completedBurst.TotalBytes}u);");
                         }
                         EmitHoistedGqrReloads(body, "    ", block.Instructions[i], hoistedGqrIndices, gqrCalleeWriteMasks);
                     }
 
+                    _nativeFprs?.EndBlock(body, blockIndex, knownSingleFprs);
                     switch (term)
                     {
                         case IrUndefined undef:
@@ -628,17 +666,11 @@ public sealed partial class CxxLinearCodeGenerator
                             // empty "} else {}". Build it first and keep the else
                             // only when it actually carries something.
                             var falseEdge = new StringBuilder();
-                            if (hasFused && fusedCompare!.MaterializeOn == FusedCrMaterializeEdge.False)
-                            {
-                                EmitSetCrField(falseEdge, "        ", fusedCompare.SourceCompare!, types, localPaired);
-                            }
+                            EmitFusedCrEdge(falseEdge, fusedCompare, FusedCrMaterializeEdge.False, types, localPaired);
                             EmitNormalizePairedStateOnEdge(falseEdge, "        ", block.Label, br.FalseLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In);
                             EmitGotoUnlessFallthrough(falseEdge, "        ", block.Label, br.FalseLabel, nextBlockLabels, labelNames, signature.Name);
                             body.AppendLine($"    if ({cond}) {{");
-                            if (hasFused && fusedCompare!.MaterializeOn == FusedCrMaterializeEdge.True)
-                            {
-                                EmitSetCrField(body, "        ", fusedCompare.SourceCompare!, types, localPaired);
-                            }
+                            EmitFusedCrEdge(body, fusedCompare, FusedCrMaterializeEdge.True, types, localPaired);
                             EmitNormalizePairedStateOnEdge(body, "        ", block.Label, br.TrueLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In);
                             EmitGotoUnlessFallthrough(body, "        ", block.Label, br.TrueLabel, nextBlockLabels, labelNames, signature.Name);
                             if (falseEdge.Length != 0)
@@ -724,7 +756,7 @@ public sealed partial class CxxLinearCodeGenerator
                 _activeGpuFifoBurstSlot = previousFifoBurstSlot;
                 _hoistedGqrIndices = previousHoistedGqrIndices;
                 _exitRestoredGprMask = previousExitRestoredGprMask;
-                _fprShadowMask = previousFprShadowMask;
+                _nativeFprs = previousNativeFprs;
                 _flatReadStoreProofs = previousFlatReadStoreProofs;
             }
         }
@@ -743,8 +775,11 @@ public sealed partial class CxxLinearCodeGenerator
             // analysis does not model, so it keeps the write-back-everything-written behaviour.
             var recorder = RegisterResidency.CreateRecorder(func.EntryLabel, conservative: continuationCallCount > 0);
             EmitFunctionBody(recorder, bodyBufferBaseLength, discardResult: true);
-            var discovered = recorder.Snapshot();
-            if (!discovered.IsEmpty)
+            var discovered = recorder.Snapshot(
+                !resumableBody && !needsInstructionContinuationLabels && flagCopies is null ? cfg : null,
+                residencyOwnsPrimaryBody ? ~exitRestoredGprMask : 0);
+            // Even a call-only wrapper must validate outputs, unlike the guarded state-free clone.
+            if (!discovered.IsEmpty || guestAbiContract.DirectCallTargets.Count != 0)
             {
                 RequireResidencyNamesAreFree(
                     discovered,
@@ -816,10 +851,8 @@ public sealed partial class CxxLinearCodeGenerator
                 cachedRegisters,
                 registerCacheInitializers);
         }
-        if (emitStateFreeLeafVariant)
+        if (emitStateFreeLeafVariant && stateFreeCallSymbols.TryGetValue(entryPoint, out var stateFreeSymbol))
         {
-            if (!stateFreeCallSymbols.TryGetValue(entryPoint, out var stateFreeSymbol))
-                throw new InvalidOperationException($"Missing state-free symbol for 0x{entryPoint:X8}.");
             static uint StateFreeRegisterMask(IEnumerable<int> values) =>
                 values.Aggregate(0u, static (mask, value) => mask | (1u << value));
             var exactContract = guestAbiContract with
@@ -831,8 +864,6 @@ public sealed partial class CxxLinearCodeGenerator
                 // state-free call and must not inflate its native signature.
                 FprReadBeforeWriteMask = StateFreeRegisterMask(registerCacheInitializers.Fprs) &
                                          guestAbiContract.FprReadBeforeWriteMask,
-                // Native paired lowering can replace cached_fN completely with
-                FprPossibleWriteMask = guestAbiContract.FprPossibleWriteMask,
                 // An unlinked direct branch is a tail call.  Its callee returns
                 // through this function's incoming LR even when LR never appears
                 // as an ordinary register initializer in the caller body.
@@ -845,6 +876,7 @@ public sealed partial class CxxLinearCodeGenerator
             {
                 exactContract = exactContract with
                 {
+                    DefiniteFullFprWriteMask = plannedContract.DefiniteFullFprWriteMask,
                     GprPossibleWriteMask = exactContract.GprPossibleWriteMask & plannedContract.GprPossibleWriteMask,
                     FprPossibleWriteMask = exactContract.FprPossibleWriteMask & plannedContract.FprPossibleWriteMask,
                     CrPossibleWriteMask = (byte)(exactContract.CrPossibleWriteMask & plannedContract.CrPossibleWriteMask),
@@ -865,6 +897,11 @@ public sealed partial class CxxLinearCodeGenerator
                 boundaryContextTargets: new HashSet<uint>(),
                 guestAbiContracts: guestAbiContracts);
             stateFreeFacts = primaryStateFreeFacts;
+        }
+        if (emitStateFreeLeafVariant)
+        {
+            if (stateFreeFacts is null && stateFreeEntryVariants.Count == 0)
+                throw new InvalidOperationException($"Missing state-free symbol for 0x{entryPoint:X8}.");
             foreach (var variant in stateFreeEntryVariants)
             {
                 code = AppendStateFreeLeafVariant(
@@ -1176,6 +1213,15 @@ public sealed partial class CxxLinearCodeGenerator
             case IrLoad load:
                 return NonvolatileFprMask(load.Destination);
 
+            case IrResolvedLoad load:
+                return NonvolatileFprMask(load.Destination);
+
+            case IrResolvedPsqLoad load:
+                return NonvolatileFprMask(load.Destination);
+
+            case IrResolvedLoadPair pair:
+                return NonvolatileFprMask(pair.FirstDestination) | NonvolatileFprMask(pair.SecondDestination);
+
             case IrCall call:
                 return InlineRestoreNonvolatileFprMask(call) |
                        (string.IsNullOrWhiteSpace(call.Destination) ? 0 : NonvolatileFprMask(call.Destination));
@@ -1266,7 +1312,7 @@ public sealed partial class CxxLinearCodeGenerator
     {
         // The edge's own register writes (normalization) and its target are what the dirty-register
         // dataflow needs; every emitted CFG edge goes through here.
-        _activeResidency?.BeginEdge(toLabel);
+        _activeResidency?.BeginEdge(sb, pad, fromLabel, toLabel);
         pairedOut.TryGetValue(fromLabel, out var fromSet);
         pairedIn.TryGetValue(toLabel, out var toSet);
 

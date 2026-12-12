@@ -25,11 +25,22 @@ float SubtractAddend(float b, bool subtract)
     return subtract && !std::isnan(b) ? -b : b;
 }
 
+float ReferencePairedFma(float a, float c, float b)
+{
+    // Software fmaf on Windows can leave an input signaling NaN unquieted.
+    for (float value : {a, b, c}) {
+        const uint32_t bits = PpcBitCastToU32Inline(value);
+        if ((bits & 0x7FFFFFFFu) > 0x7F800000u)
+            return PpcBitCastToFloatInline(bits | 0x00400000u);
+    }
+    return std::fma(a, c, b);
+}
+
 bool CheckPair(double actual, float a0, float a1, float c0, float c1, float b0, float b1,
                bool subtract, const char* operation)
 {
-    const float expected0 = std::fma(a0, c0, SubtractAddend(b0, subtract));
-    const float expected1 = std::fma(a1, c1, SubtractAddend(b1, subtract));
+    const float expected0 = ReferencePairedFma(a0, c0, SubtractAddend(b0, subtract));
+    const float expected1 = ReferencePairedFma(a1, c1, SubtractAddend(b1, subtract));
     const double expected = PpcPackPairedInline(expected0, expected1);
     if (SameBits(actual, expected)) {
         return true;
@@ -43,8 +54,8 @@ bool CheckPair(double actual, float a0, float a1, float c0, float c1, float b0, 
 bool CheckNegatedPair(double actual, float a0, float a1, float c0, float c1, float b0, float b1,
                       bool subtract, const char* operation)
 {
-    const float raw0 = std::fma(a0, c0, SubtractAddend(b0, subtract));
-    const float raw1 = std::fma(a1, c1, SubtractAddend(b1, subtract));
+    const float raw0 = ReferencePairedFma(a0, c0, SubtractAddend(b0, subtract));
+    const float raw1 = ReferencePairedFma(a1, c1, SubtractAddend(b1, subtract));
     const float expected0 = std::isnan(raw0) ? raw0 : -raw0;
     const float expected1 = std::isnan(raw1) ? raw1 : -raw1;
     const double expected = PpcPackPairedInline(expected0, expected1);
@@ -424,6 +435,33 @@ struct FlushToZeroScope {
 #endif
 };
 
+bool CheckPairArithmeticFollowsNiMode()
+{
+    const float tiny = PpcBitCastToFloatInline(1u);
+    const auto x = PpcPsToM128Inline(PpcPackPairedInline(tiny, 4.0f));
+    const auto y = PpcPsToM128Inline(PpcPackPairedInline(0.0f, 1.0f));
+    const auto z = PpcPsToM128Inline(PpcPackPairedInline(1.0f, 2.0f));
+    auto compute = [&] {
+        return std::array{PpcM128ToPsInline(PpcAddPairInline(x, y)), PpcM128ToPsInline(PpcSubPairInline(x, y)),
+                          PpcM128ToPsInline(PpcMulPairInline(x, z)), PpcM128ToPsInline(PpcDivPairInline(x, z))};
+    };
+    MkwApplyHostNiMode(0);
+    const auto ieee = compute();
+    MkwApplyHostNiMode(4u);
+    const auto flushed = compute();
+    MkwApplyHostNiMode(0);
+    constexpr float other[]{5.0f, 3.0f, 8.0f, 2.0f};
+    bool ok = true;
+    for (size_t i = 0; i < ieee.size(); ++i) {
+        if (!SameBits(ieee[i], PpcPackPairedInline(tiny, other[i])) ||
+            !SameBits(flushed[i], PpcPackPairedInline(0.0f, other[i]))) {
+            std::fprintf(stderr, "paired operation %zu ignored NI change\n", i);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 // Same ps_msub either side of an NI toggle must give FLT_MIN then 0; catches the v3 asm being
 // merged or moved across the MXCSR write.
 bool CheckFusedSubtractFollowsNiMode()
@@ -477,6 +515,50 @@ bool CheckAgainstReference(const char* reference, bool crtSoftwareReference)
     return ok;
 }
 
+MKW_PPC_NO_INLINE bool CheckNanOrder(double a, double c, double b, double first, double firstProduct)
+{
+    const PpcPairVec x = PpcPsToM128Inline(a);
+    const PpcPairVec y = PpcPsToM128Inline(c);
+    const PpcPairVec z = PpcPsToM128Inline(b);
+    const auto check = [](const char* op, PpcPairVec result, double expected) {
+        const double actual = PpcM128ToPsInline(result);
+        if (SameBits(actual, expected))
+            return true;
+        std::fprintf(stderr, "%s produced %016llx, expected %016llx\n", op,
+                     static_cast<unsigned long long>(PpcBitCastToU64Inline(actual)),
+                     static_cast<unsigned long long>(PpcBitCastToU64Inline(expected)));
+        return false;
+    };
+    bool ok = check("ps_add", PpcAddPairInline(x, y), firstProduct);
+    ok &= check("ps_mul", PpcMulPairInline(x, y), firstProduct);
+    ok &= check("ps_sub", PpcSubPairInline(x, y), firstProduct);
+    ok &= check("ps_div", PpcDivPairInline(x, y), firstProduct);
+    ok &= check("ps_madd", PpcFmaddPairInline(x, y, z), first);
+    ok &= check("ps_msub", PpcFmsubPairInline(x, y, z), first);
+    return ok;
+}
+
+bool CheckPairedNanOrder()
+{
+    const double a = PpcPackPairedBitsInline(0x7FC00001u, 0x3F800000u);
+    const double b = PpcPackPairedBitsInline(0xFFC00002u, 0xFF800003u);
+    const double c = PpcPackPairedBitsInline(0x7F800004u, 0x7FC00005u);
+    const double ab = PpcPackPairedBitsInline(0x7FC00001u, 0xFFC00003u);
+    const double ac = PpcPackPairedBitsInline(0x7FC00001u, 0x7FC00005u);
+    const double cc = PpcPackPairedBitsInline(0x7FC00004u, 0x7FC00005u);
+    const double bb = PpcPackPairedBitsInline(0xFFC00002u, 0xFFC00003u);
+    bool ok = CheckNanOrder(a, c, b, ab, ac);
+    ok &= CheckNanOrder(a, b, c, ac, ab);
+    ok &= CheckNanOrder(b, c, a, bb, bb);
+    ok &= CheckNanOrder(c, b, a, cc, cc);
+    for (double coeff : {a, b, c}) {
+        ok &= CheckPairedFamily(PpcGetPs0Inline(a), PpcGetPs1Inline(a),
+                                PpcGetPs0Inline(coeff), PpcGetPs1Inline(coeff),
+                                PpcGetPs0Inline(b), PpcGetPs1Inline(b));
+    }
+    return ok;
+}
+
 bool CheckPairedSums()
 {
     constexpr uint32_t lanes[] = {
@@ -498,7 +580,10 @@ bool CheckPairedSums()
             const double sum0 = PPC_PsSum0Inline(x, y, z);
             const double sum1 = PPC_PsSum1Inline(x, y, z);
             const auto matches = [&](float result) {
-                return PpcBitCastToU32Inline(result) == PpcBitCastToU32Inline(ref);
+                const uint32_t expected = (a & 0x7FFFFFFFu) > 0x7F800000u ? a | 0x00400000u :
+                                          (b & 0x7FFFFFFFu) > 0x7F800000u ? b | 0x00400000u :
+                                          PpcBitCastToU32Inline(ref);
+                return PpcBitCastToU32Inline(result) == expected;
             };
             if (!matches(PpcGetPs0Inline(sum0)) || !matches(PpcGetPs1Inline(sum1)) ||
                 PpcBitCastToU32Inline(PpcGetPs1Inline(sum0)) != (pass ^ 0x80000000u) ||
@@ -510,6 +595,34 @@ bool CheckPairedSums()
         }
     }
     MkwRestoreHostMxcsr(saved);
+    return ok;
+}
+
+MKW_PPC_NO_INLINE double NegateThenAccumulate(double a, double c, double b, double d)
+{
+    const auto product = PpcMulPairInline(PpcNegPairInline(PpcPsToM128Inline(a)), PpcPsToM128Inline(c));
+    return PpcM128ToPsInline(PpcFmaddPairInline(PpcPsToM128Inline(b), PpcPsToM128Inline(d), product));
+}
+
+bool CheckNegatedProductRounding()
+{
+    const int saved = std::fegetround();
+    bool ok = true;
+    volatile uint32_t bits = 0x3F800001u;
+    for (int rounding : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
+        std::fesetround(rounding);
+        const double a = PpcPackPairedBitsInline(bits, 0x7FC04238u);
+        const double c = PpcPackPairedBitsInline(bits, 0x3F800000u);
+        const double one = PpcPackPairedInline(1.0f, 1.0f);
+        const uint32_t expected = rounding == FE_DOWNWARD ? 0xBF800003u : 0xBF800002u;
+        const double result = NegateThenAccumulate(a, c, 0.0, one);
+        if (!SameBits(result, PpcPackPairedBitsInline(expected, 0xFFC04238u))) {
+            std::fprintf(stderr, "ps_neg before multiply, mode %d: 0x%016llx\n", rounding,
+                         static_cast<unsigned long long>(PpcBitCastToU64Inline(result)));
+            ok = false;
+        }
+    }
+    std::fesetround(saved);
     return ok;
 }
 
@@ -538,6 +651,18 @@ bool CheckPsMerges()
         check(PPC_PsMerge01Inline(a, b), a0, b1, "ps_merge01");
         check(PPC_PsMerge10Inline(a, b), a1, b0, "ps_merge10");
         check(PPC_PsMerge11Inline(a, b), a1, b1, "ps_merge11");
+        const auto x = PpcPsToM128Inline(a);
+        const auto y = PpcPsToM128Inline(b);
+        check(PpcM128ToPsInline(PpcMergePairInline<0, 0>(x, y)), a0, b0, "vector ps_merge00");
+        check(PpcM128ToPsInline(PpcMergePairInline<0, 1>(x, y)), a0, b1, "vector ps_merge01");
+        check(PpcM128ToPsInline(PpcMergePairInline<1, 0>(x, y)), a1, b0, "vector ps_merge10");
+        check(PpcM128ToPsInline(PpcMergePairInline<1, 1>(x, y)), a1, b1, "vector ps_merge11");
+        check(PpcM128ToPsInline(PpcNegPairInline(x)), a0 ^ 0x80000000u, a1 ^ 0x80000000u, "vector ps_neg");
+        check(PpcM128ToPsInline(PpcAbsPairInline(x)), a0 & 0x7fffffffu, a1 & 0x7fffffffu, "vector ps_abs");
+        if ((a0 & 0x7fffffffu) > 0x7f800000u && (a1 & 0x7fffffffu) > 0x7f800000u) {
+            check(PpcM128ToPsInline(PpcFmaddPairInline(x, x, x)), a0 | 0x00400000u, a1 | 0x00400000u, "vector ps_madd NaNs");
+            check(PpcM128ToPsInline(PpcFmsubPairInline(x, x, x)), a0 | 0x00400000u, a1 | 0x00400000u, "vector ps_msub NaNs");
+        }
         // frA == frB.
         check(PPC_PsMerge00Inline(a, a), a0, a0, "ps_merge00 aliased");
         check(PPC_PsMerge01Inline(a, a), a0, a1, "ps_merge01 aliased");
@@ -559,8 +684,11 @@ extern "C" __declspec(dllimport) int _set_FMA3_enable(int flag);
 int main()
 {
     bool ok = CheckFusedSubtractFollowsNiMode();
+    ok &= CheckPairArithmeticFollowsNiMode();
+    ok &= CheckPairedNanOrder();
     ok &= CheckPairedSums();
     ok &= CheckPsMerges();
+    ok &= CheckNegatedProductRounding();
 #if defined(PPC_FMA_TEST_CRT_SOFTWARE_FMAF)
     // Also force the CRT's software fmaf for a second pass when this CPU has FMA3.
     const int initialFma3 = _get_FMA3_enable();

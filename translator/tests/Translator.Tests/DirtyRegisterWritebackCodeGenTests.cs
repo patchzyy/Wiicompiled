@@ -111,11 +111,10 @@ public sealed class DirtyRegisterWritebackCodeGenTests
     }
 
     [Fact]
-    public void JoinOfDirtyAndCleanPathsKeepsTheRegisterDirty()
+    public void TerminalJoinPublishesRegistersOnlyOnTheDirtyPath()
     {
         // entry: r3 modified.  a: r5 modified, then a call (flushes + reloads everything).  b: r6 modified.
-        // At merge: r3 and r6 are dirty on the path through b, r5 is clean on both paths. The return publishes r3
-        // and r6 (not r5); the call in a publishes r3 and r5 (not r6, not yet modified there).
+        // Only b reaches the return with dirty r3 and r6. The call in a already published r3 and r5.
         var function = new IrFunction("dirty_join", "entry", new[]
         {
             new IrBasicBlock("entry", new IrInstruction[]
@@ -147,10 +146,156 @@ public sealed class DirtyRegisterWritebackCodeGenTests
         Assert.Contains("ctx->gpr[5] = r5;", blockA, StringComparison.Ordinal);
         Assert.DoesNotContain("ctx->gpr[6] = r6;", blockA, StringComparison.Ordinal);
 
+        var blockB = BlockText(code, "loc_b");
+        Assert.Contains("ctx->gpr[3] = r3;", blockB, StringComparison.Ordinal);
+        Assert.Contains("ctx->gpr[6] = r6;", blockB, StringComparison.Ordinal);
+        Assert.DoesNotContain("ctx->gpr[5] = r5;", blockB, StringComparison.Ordinal);
+        Assert.DoesNotContain("ctx->gpr[", BlockText(code, "loc_merge"), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TerminalJoinKeepsSharedAndOverwrittenStoresAfterTheMerge(bool callAtMerge)
+    {
+        var function = new IrFunction("dirty_return", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                Inc("r3"),
+                new IrBranch("beq", "a", "b")
+            }),
+            new IrBasicBlock("a", new IrInstruction[] { Inc("r4"), Inc("r5"), new IrJump("merge") }),
+            new IrBasicBlock("b", new IrInstruction[] { new IrJump("merge") }),
+            new IrBasicBlock("merge", new IrInstruction[]
+            {
+                callAtMerge ? new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()) : Inc("r4"),
+                new IrReturn(null)
+            })
+        });
+
+        var code = Emit(function);
         var merge = BlockText(code, "loc_merge");
         Assert.Contains("ctx->gpr[3] = r3;", merge, StringComparison.Ordinal);
-        Assert.Contains("ctx->gpr[6] = r6;", merge, StringComparison.Ordinal);
-        Assert.DoesNotContain("ctx->gpr[5] = r5;", merge, StringComparison.Ordinal);
+        Assert.Contains("ctx->gpr[4] = r4;", merge, StringComparison.Ordinal);
+        Assert.Equal(1, Count(code, "ctx->gpr[4] = r4;"));
+        Assert.Equal(1, Count(code, "ctx->gpr[5] = r5;"));
+        Assert.Contains("ctx->gpr[5] = r5;", callAtMerge ? merge : BlockText(code, "loc_a"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void IndirectLoopPublishesInvariantGprsOnceAndReloadsTheCallbacksValues()
+    {
+        var function = new IrFunction("callback_loop", "entry",
+        [
+            new IrBasicBlock("entry", [Inc("r26"), Inc("r27"), new IrJump("test")]),
+            new IrBasicBlock("test", [new IrBranch("beq", "body", "exit")]),
+            new IrBasicBlock("body",
+            [
+                new IrAssign("r3", IrValue.Register("r26")),
+                new IrIndirectCall(string.Empty, IrValue.Register("r12"), []),
+                Inc("r27"), new IrJump("test")
+            ]),
+            new IrBasicBlock("exit", [new IrAssign("r4", IrValue.Register("r26")), new IrReturn(null)])
+        ]);
+        var code = Emit(function);
+        Assert.Contains("ctx->gpr[26] = r26;", BlockText(code, "loc_entry"), StringComparison.Ordinal);
+        Assert.Equal(1, Count(code, "ctx->gpr[26] = r26;"));
+        var body = BlockText(code, "loc_body");
+        var call = body.IndexOf("InvokeIndirectCpu(r12, ctx, &indirect_site);", StringComparison.Ordinal);
+        Assert.True(call > 0);
+        Assert.Contains("ctx->gpr[27] = r27;", body[..call], StringComparison.Ordinal);
+        Assert.Contains("ctx->gpr[3] = r3;", body[..call], StringComparison.Ordinal);
+        Assert.Contains("r26 = ctx->gpr[26];", body[call..], StringComparison.Ordinal);
+        Assert.Contains("r4 = r26;", BlockText(code, "loc_exit"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LoopEntryPublicationDoesNotCleanTheSiblingEdge()
+    {
+        var function = new IrFunction("conditional_loop", "entry",
+        [
+            new IrBasicBlock("entry", [Inc("r26"), new IrBranch("beq", "body", "skip")]),
+            new IrBasicBlock("body",
+            [
+                new IrIndirectCall(string.Empty, IrValue.Register("r12"), []),
+                new IrBranch("bne", "body", "exit")
+            ]),
+            new IrBasicBlock("skip", [new IrReturn(null)]),
+            new IrBasicBlock("exit", [new IrReturn(null)])
+        ]);
+        var code = Emit(function);
+        Assert.Contains("ctx->gpr[26] = r26;", BlockText(code, "loc_entry"), StringComparison.Ordinal);
+        Assert.Contains("ctx->gpr[26] = r26;", BlockText(code, "loc_skip"), StringComparison.Ordinal);
+        Assert.DoesNotContain("ctx->gpr[26] = r26;", BlockText(code, "loc_body"), StringComparison.Ordinal);
+        Assert.DoesNotContain("ctx->gpr[26] = r26;", BlockText(code, "loc_exit"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ExceptionalOrObservableZeroTripExitKeepsTheOriginalPublicationPoint()
+    {
+        foreach (IrInstruction[] exit in new IrInstruction[][]
+        {
+            [new IrUndefined(0x80001100u, 0u, "unsupported")],
+            [new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4), new IrReturn(null)],
+            [new IrCall(string.Empty, "0x80002000", []), new IrReturn(null)]
+        })
+        {
+            var function = new IrFunction("unsafe_exit", "entry",
+            [
+                new IrBasicBlock("entry", [Inc("r26"), new IrJump("test")]),
+                new IrBasicBlock("test", [new IrBranch("beq", "body", "exit")]),
+                new IrBasicBlock("body",
+                [
+                    new IrIndirectCall(string.Empty, IrValue.Register("r12"), []), new IrJump("test")
+                ]),
+                new IrBasicBlock("exit", exit)
+            ]);
+            var code = Emit(function);
+            Assert.DoesNotContain("ctx->gpr[26] = r26;", BlockText(code, "loc_entry"), StringComparison.Ordinal);
+            Assert.Contains("ctx->gpr[26] = r26;", BlockText(code, "loc_body"), StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void NestedLoopAccountsForWritesBeforeAndAfterTheInnerCallback()
+    {
+        var function = new IrFunction("nested_loop", "entry",
+        [
+            new IrBasicBlock("entry", [Inc("r26"), Inc("r27"), Inc("r28"), new IrJump("outer")]),
+            new IrBasicBlock("outer", [Inc("r27"), new IrJump("inner")]),
+            new IrBasicBlock("inner",
+            [
+                Inc("r28"), new IrIndirectCall(string.Empty, IrValue.Register("r12"), []),
+                new IrBranch("beq", "inner", "next")
+            ]),
+            new IrBasicBlock("next", [new IrBranch("bne", "outer", "exit")]),
+            new IrBasicBlock("exit", [new IrReturn(null)])
+        ]);
+        var code = Emit(function);
+        Assert.Contains("ctx->gpr[26] = r26;", BlockText(code, "loc_entry"), StringComparison.Ordinal);
+        var inner = BlockText(code, "loc_inner");
+        Assert.DoesNotContain("ctx->gpr[26] = r26;", inner, StringComparison.Ordinal);
+        Assert.Contains("ctx->gpr[27] = r27;", inner, StringComparison.Ordinal);
+        Assert.Contains("ctx->gpr[28] = r28;", inner, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MultipleLoopEntryBlocksKeepFullIndirectPublication()
+    {
+        var function = new IrFunction("multi_entry_loop", "entry",
+        [
+            new IrBasicBlock("entry", [Inc("r26"), new IrBranch("beq", "body", "test")]),
+            new IrBasicBlock("test", [new IrBranch("bne", "body", "exit")]),
+            new IrBasicBlock("body",
+            [
+                new IrIndirectCall(string.Empty, IrValue.Register("r12"), []), new IrJump("test")
+            ]),
+            new IrBasicBlock("exit", [new IrReturn(null)])
+        ]);
+        var code = Emit(function);
+        Assert.DoesNotContain("ctx->gpr[26] = r26;", BlockText(code, "loc_entry"), StringComparison.Ordinal);
+        Assert.Contains("ctx->gpr[26] = r26;", BlockText(code, "loc_body"), StringComparison.Ordinal);
     }
 
     [Fact]

@@ -30,7 +30,11 @@ void SystemBridge::DumpCpuState(const CpuContext*) {}
 void ShowRuntimeFatalPopup(std::string_view, std::string_view) noexcept { std::abort(); }
 bool HollywoodGpio_Read32(uint32_t, uint32_t&) { return false; }
 bool HollywoodGpio_Write32(uint32_t, uint32_t) { return false; }
-extern "C" void GX_HLE_FIFO_WriteFloat(float) { std::abort(); }
+static std::vector<uint32_t>* fifoFloats;
+extern "C" void GX_HLE_FIFO_WriteFloat(float value) {
+    if (!fifoFloats) std::abort();
+    fifoFloats->push_back(PpcBitCastToU32Inline(value));
+}
 static std::vector<uint32_t> fifoWords;
 extern "C" void GX_HLE_FIFO_Write32(uint32_t word) { fifoWords.push_back(word); }
 extern "C" void GX_HLE_FIFO_Write16(uint16_t) { std::abort(); }
@@ -74,6 +78,28 @@ void TestInvalidConfig() {
         Require(Memory::GetPointer(0x80000000u) == saved,
                 "invalid region size discarded the existing memory map");
     }
+}
+
+template <size_t Count>
+void CheckStackGprs(MemoryInline::StackGprBlock<Count> regs) {
+    constexpr size_t length = sizeof(regs.words);
+    for (size_t offset = 1; offset <= length; ++offset) {
+        uint8_t bytes[2 * length + 1]{};
+        MemoryInline::WriteStackGprs(bytes + offset, regs);
+        Require(bytes[offset - 1] == 0 && bytes[offset + length] == 0, "stack store outside range");
+        for (size_t i = 0; i < length; ++i) {
+            const auto expected = static_cast<uint8_t>(regs.words[i / 4] >> (24 - 8 * (i % 4)));
+            Require(bytes[offset + i] == expected, "stack GPR byte order");
+        }
+        const auto loaded = MemoryInline::ReadStackGprs<Count>(bytes + offset);
+        Require(std::memcmp(regs.words, loaded.words, sizeof(regs.words)) == 0, "stack GPR round trip");
+    }
+}
+
+void TestStackGprs() {
+    CheckStackGprs<4>({{0x0102ABCDu, 0xFFFFFFFFu, 0x800000FFu, 0x12345678u}});
+    CheckStackGprs<8>({{0x0102ABCDu, 0xFFFFFFFFu, 0x800000FFu, 0x12345678u,
+                        0xABCDEF21u, 0x87654321u, 0x10203040u, 0xF0E0D0C0u}});
 }
 
 void TestRanges() {
@@ -133,9 +159,30 @@ void TestRanges() {
                 "cached/uncached aliases lost coherence");
     }
 
-    Require(MemoryInline::ResolveStackRangeHost(0x80010000u) ==
+    Require(MemoryInline::ResolveStackRangeHost(0x80010000u, 16) ==
                 (GuestFlat::RequiresCheckedAccess() ? nullptr : MKW_FLAT_GUEST_BASE + 0x80010000u),
             "stack range did not follow host page policy");
+    Require(!MemoryInline::ResolveStackRangeHost(0u, 0) && !MemoryInline::ResolveStackRangeHost(0u, 0x10001),
+            "stack range exceeded the displacement window");
+    Require(MemoryInline::ResolveStackRangeHost(kTopBase, 0x10000) ==
+                (GuestFlat::RequiresCheckedAccess() ? nullptr : MKW_FLAT_GUEST_BASE + kTopBase),
+            "stack range ending at 4 GiB failed");
+    auto* wrapped = MemoryInline::ResolveStackRangeHost(0xFFFFFFF8u, 16);
+    if constexpr (GuestFlat::kFlatFoldsDisplacement) {
+        Require(wrapped != nullptr, "a wrapped stack range could not use the alias");
+        const auto last = Memory::Read64(0xFFFFFFF8u);
+        const auto first = Memory::Read64(0u);
+        Memory::Write64(0xFFFFFFF8u, 0x0123456789ABCDEFull);
+        Memory::Write64(0u, 0xFEDCBA9876543210ull);
+        const auto quad = MemoryInline::ReadStackGprs(wrapped);
+        Memory::Write64(0xFFFFFFF8u, last);
+        Memory::Write64(0u, first);
+        Require(quad.words[0] == 0x01234567u && quad.words[1] == 0x89ABCDEFu &&
+                    quad.words[2] == 0xFEDCBA98u && quad.words[3] == 0x76543210u,
+                "wrapped stack range did not map the first guest page");
+    } else {
+        Require(!wrapped, "stack range wrapped without a host alias");
+    }
     Require(MemoryInline::ResolveRangeHost(0u, 0, 0, true, false) == nullptr,
             "resolved range accepted zero length");
     Require(MemoryInline::ResolveRangeHost(0u, 0, UINT32_MAX, true, false) == nullptr,
@@ -165,6 +212,9 @@ void TestWritableRanges() {
     PpcStoreSinglePsqFloatStackInline(0xCC008000u, pair);
     Require(fifoWords == std::vector<uint32_t>{0x3F800000u, 0xC0000000u, 0x3F800000u},
             "stack helper bypassed FIFO policy");
+    PpcStorePairPsqFloatStackFromScalarDInline<296>(0xCC008000u, -2.0);
+    Require(fifoWords.size() == 5 && fifoWords[3] == 0xC0000000u && fifoWords[4] == 0xC0000000u,
+            "displaced scalar stack save bypassed FIFO policy");
     constexpr uint32_t base = 0x80018000;
     MemoryInline::WriteResolved8(nullptr, 1, base, 0x12);
     MemoryInline::WriteResolved16(nullptr, 2, base + 2, 0x3456);
@@ -209,6 +259,236 @@ void TestWritableRanges() {
 bool CountRead(void* user) {
     ++*static_cast<unsigned*>(user);
     return true;
+}
+
+void TestStackReads() {
+    constexpr uint32_t base = 0x80010001u;
+    auto* data = Memory::GetPointer(base, 8);
+    auto materialize = [](void* data) {
+        const uint8_t bytes[] = {0x3F, 0x80, 0, 0, 0x40, 0, 0, 0};
+        std::memcpy(data, bytes, sizeof(bytes));
+        return true;
+    };
+    auto defer = [&] {
+        std::memset(data, 0, 8);
+        Require(Memory::RegisterDeferredRead(base, 8, materialize, data) != 0, "protect stack read");
+    };
+    defer();
+    Require(MemoryInline::ReadStack8(base) == 0x3Fu, "deferred byte stack read");
+    defer();
+    Require(MemoryInline::ReadStack16(base) == 0x3F80u, "deferred halfword stack read");
+    defer();
+    Require(MemoryInline::ReadStack32(base) == 0x3F800000u, "deferred word stack read");
+    defer();
+    Require(MemoryInline::ReadStack64(base) == 0x3F80000040000000ull, "deferred doubleword stack read");
+    defer();
+    const double pair = PpcLoadPairPsqFloatStackInline(base);
+    Require(PpcGetPs0Inline(pair) == 1.0f && PpcGetPs1Inline(pair) == 2.0f, "deferred paired stack read");
+    defer();
+    const double single = PpcLoadSinglePsqFloatStackInline(base);
+    Require(PpcGetPs0Inline(single) == 1.0f && PpcGetPs1Inline(single) == 1.0f, "deferred scalar stack read");
+    Memory::ClearDeferredReads();
+}
+
+void TestStackGprPages() {
+    if constexpr (!GuestFlat::kFlatFoldsDisplacement) return;
+    constexpr uint32_t base = 0x80010FF8u;
+    auto* slots = MemoryInline::ResolveStackRangeHost(base, 16);
+    Require(slots != nullptr, "stack slots failed resolution");
+    const MemoryInline::StackGprQuad regs{{1, 2, 3, 4}};
+    uint64_t before = 0;
+    auto observe = [](void* data) {
+        *static_cast<uint64_t*>(data) = Memory::Read64(base);
+        Memory::Write64(base, 0x1122334455667788ull);
+        return true;
+    };
+    Memory::Write64(base, 0);
+    const MemoryInline::StackGprBlock<8> wide{{1, 2, 3, 4, 5, 6, 7, 8}};
+    Require(Memory::RegisterDeferredRead(base + 8, 8, observe, &before) != 0, "protect eight GPR stores");
+    MemoryInline::WriteStackGprs(slots, wide);
+    Require(before == 0x0000000100000002ull && Memory::Read64(base) == 0x1122334455667788ull,
+            "eight-register save crossed a deferred page out of order");
+    Memory::Write64(base, 0x0000000100000002ull);
+    Require(Memory::RegisterDeferredRead(base + 8, 8, observe, &before) != 0, "protect eight GPR loads");
+    const auto restored = MemoryInline::ReadStackGprs<8>(slots);
+    Require(std::memcmp(&restored, &wide, sizeof(wide)) == 0 && Memory::Read64(base) == 0x1122334455667788ull,
+            "eight-register restore crossed a deferred page out of order");
+    Memory::Write64(base, 0);
+    Require(Memory::RegisterDeferredRead(base + 8, 8, observe, &before) != 0, "protect GPR store");
+    MemoryInline::WriteStackGprs(slots, regs);
+    Require(before == 0x0000000100000002ull && Memory::Read64(base) == 0x1122334455667788ull &&
+                Memory::Read64(base + 8) == 0x0000000300000004ull,
+            "stack GPR save combined accesses across a deferred page");
+
+    Memory::Write64(base, 0x0000000100000002ull);
+    Require(Memory::RegisterDeferredRead(base + 8, 8, observe, &before) != 0, "protect GPR restore");
+    const auto loaded = MemoryInline::ReadStackGprs(slots);
+    Require(std::memcmp(&loaded, &regs, sizeof(regs)) == 0 && Memory::Read64(base) == 0x1122334455667788ull,
+            "stack GPR restore combined accesses across a deferred page");
+    unsigned calls = 0;
+    Require(Memory::RegisterDeferredRead(base + 8, 8, CountRead, &calls) != 0, "protect unused GPRs");
+    MemoryInline::ReadStackGprs(slots);
+    Require(calls == 1, "unused GPRs lost their guest loads");
+    Memory::ClearDeferredReads();
+}
+
+void TestStackFprPages() {
+    if constexpr (!GuestFlat::kFlatFoldsDisplacement) return;
+    constexpr uint32_t base = 0x80010FF0u;
+    auto* slots = MemoryInline::ResolveStackRangeHost(base, 32);
+    auto* pairs = MemoryInline::ResolvePsqPairHostD<8>(base + 8);
+    Require(slots && pairs, "ordinary stack slots failed resolution");
+    unsigned order = 0;
+    struct Page { unsigned& order; unsigned digit; } low{order, 1}, high{order, 2};
+    auto record = [](void* data) {
+        auto& page = *static_cast<Page*>(data);
+        page.order = 10 * page.order + page.digit;
+        return true;
+    };
+    auto protect = [&] {
+        order = 0;
+        Require(Memory::RegisterDeferredRead(base, 8, record, &low) &&
+                    Memory::RegisterDeferredRead(base + 16, 8, record, &high),
+                "deferred stack pages could not be registered");
+    };
+    protect();
+    PpcSaveStackFprsInline(slots, pairs, {-1.0, 2.0});
+    Require(order == 21, "stack FPR save accessed guest pages out of order");
+    protect();
+    double first, second;
+    PpcRestoreStackFprsInline(slots, first, second);
+    Require(order == 21 && first == -1.0 && second == 2.0,
+            "stack FPR restore accessed guest pages out of order");
+    protect();
+    PpcRestoreStackFprsInline(slots, first, second);
+    Require(order == 21, "unused FPRs lost their guest loads");
+    protect();
+    const auto scheduled = PpcRestoreStackFprInline(slots + 16);
+    const volatile uint32_t gpr = MemoryInline::ReadStackGprs(slots).words[0];
+    Require(gpr == 0xBFF00000u && scheduled == 2.0 && order == 21,
+            "scheduled final FPR load moved past the GPR restore");
+
+    // Both doubles end before the page containing the second paired save.
+    unsigned calls = 0;
+    auto* tail = MemoryInline::ResolveStackRangeHost(base - 8, 24);
+    Require(tail != nullptr, "ordinary stack tail failed resolution");
+    Memory::Write64(base - 8, PpcBitCastToU64Inline(-3.0));
+    Require(Memory::RegisterDeferredRead(base + 16, 8, CountRead, &calls) != 0, "deferred pair page");
+    PpcRestoreStackFprsInline(tail, first, second);
+    Require(calls == 0 && first == -3.0 && PpcBitCastToU64Inline(second) == 0xBF800000BF800000ull,
+            "stack FPR restore touched a paired slot beyond the final double");
+    auto* three = MemoryInline::ResolveStackRangeHost(base - 32, 48);
+    Require(three != nullptr, "three stack slots failed resolution");
+    PpcSaveStackFprsInline(three, three + 8, {1.0, 2.0, 3.0});
+    Require(calls == 0 && Memory::Read64(base + 8) == 0x4040000040400000ull,
+            "three stack FPR saves touched a fourth slot or lost the third");
+    Memory::ClearDeferredReads();
+}
+
+void TestStackGuardProbe() {
+    constexpr uint32_t guard = 0x80012000u;
+    constexpr uint32_t frame = 0x80120000u;
+    constexpr uint32_t length = 40;
+    using MemoryInline::ProbeStackGuard8;
+    for (uint32_t value = 0; value < 256; ++value) {
+        Memory::Write8(guard, static_cast<uint8_t>(value));
+        const auto expected = GuestFlat::RequiresCheckedAccess() ? 0 : static_cast<int8_t>(value);
+        Require(ProbeStackGuard8(guard, frame, length) == expected, "guard sign extension");
+    }
+    for (uint32_t offset = 0; offset < length; ++offset) {
+        Memory::Write8(frame + offset, 1);
+        Require(ProbeStackGuard8(frame + offset, frame, length) == 0 &&
+                ProbeStackGuard8(frame + offset + 0x40000000u, frame, length) == 0 &&
+                ProbeStackGuard8(frame + offset, frame - 0x80000000u, length) == 0,
+                "frame aliases guard");
+    }
+    constexpr uint32_t nextPage = frame + MemoryInline::kWritableSubPageSize;
+    const int32_t expected = GuestFlat::RequiresCheckedAccess() ? 0 : -1;
+    Require(ProbeStackGuard8(guard, nextPage - length, length) == expected &&
+            ProbeStackGuard8(guard, nextPage - length + 1, length) == 0,
+            "frame must fit in one exact page");
+    Require(ProbeStackGuard8(guard, frame, 0) == 0 &&
+            ProbeStackGuard8(guard, frame, UINT32_MAX) == 0 &&
+            ProbeStackGuard8(guard, 0x801FFFFCu, length) == 0 &&
+            ProbeStackGuard8(guard, 0xFFFFFFF0u, length) == 0,
+            "invalid frame range admitted");
+    Require(ProbeStackGuard8(guard, 0xCC008000u, length) == 0 &&
+            ProbeStackGuard8(0xCC008000u, frame, length) == 0 &&
+            ProbeStackGuard8(guard, 0xC0012000u, length) == 0 &&
+            ProbeStackGuard8(0x00120000u, frame, length) == 0,
+            "guard crossed MMIO or a mirrored mapping");
+    RecompMod::g_executableWriteGuardPages[frame >> 12].store(1);
+    RecompMod::g_executableWriteGuardCoarsePages[frame >> 20].store(1);
+    Memory::RefreshWritableFastPathsForExecutableRanges();
+    Require(ProbeStackGuard8(guard, frame, length) == 0, "frame crossed executable code");
+    Require(ProbeStackGuard8(guard, nextPage, length) == expected, "adjacent data page blocked");
+    RecompMod::g_executableWriteGuardPages[frame >> 12].store(0);
+    RecompMod::g_executableWriteGuardCoarsePages[frame >> 20].store(0);
+    Memory::RefreshWritableFastPathsForExecutableRanges();
+
+    unsigned calls = 0;
+    for (uint32_t address : {guard, frame}) {
+        Require(Memory::RegisterDeferredRead(address, 1, CountRead, &calls) != 0, "deferred guard registration");
+        Require(ProbeStackGuard8(guard, frame, length) == 0 && calls == 0, "probe materialized deferred memory");
+        Memory::ClearDeferredReads();
+    }
+}
+
+void TestFlagCopies() {
+    constexpr uint32_t src = 0x80010001u;
+    constexpr uint32_t dst = 0x80110003u;
+    constexpr uint32_t masks[] = {1, 5, 2, 6, 0x40000, 0x80000, 0xC0000000, 0x100};
+    constexpr auto copy = MemoryInline::TryCopy16WithFlags<
+        masks[0], masks[1], masks[2], masks[3], masks[4], masks[5], masks[6], masks[7]>;
+    auto unchanged = [&](uint32_t from, uint32_t to) {
+        uint32_t last = 0x1234, flags = 0x5678;
+        Require(!copy(from, to, last, flags) && last == 0x1234 && flags == 0x5678,
+                "unsafe halfword copy changed registers");
+    };
+    if (GuestFlat::RequiresCheckedAccess()) {
+        unchanged(src, dst);
+        return;
+    }
+
+    Memory::Write8(dst - 1, 0x63);
+    Memory::Write8(dst + 16, 0x87);
+    for (uint32_t active = 0; active < 256; ++active) {
+        uint32_t last = ~0u, flags = 0x200;
+        uint32_t expected = flags;
+        for (uint32_t i = 0; i < 8; ++i) {
+            const auto word = active & (1u << i) ? static_cast<uint16_t>(0x8000u + i) : 0;
+            Memory::Write16(src + i * 2, word);
+            if (word) expected |= masks[i];
+        }
+        Require(copy(src, dst, last, flags) && flags == expected && last == Memory::Read16(src + 14),
+                "incorrect mask or surviving halfword");
+        Require(std::memcmp(Memory::GetPointer(src, 16), Memory::GetPointer(dst, 16), 16) == 0 &&
+                Memory::Read8(dst - 1) == 0x63 && Memory::Read8(dst + 16) == 0x87,
+                "incorrect halfword copy extent");
+    }
+    unchanged(src, src + 1);
+    std::array<uint8_t, 16> expectedBytes{};
+    std::memcpy(expectedBytes.data(), Memory::GetPointer(src, 16), 16);
+    uint32_t last = 0, flags = 0;
+    Require(copy(src, src - 1, last, flags) && last == 0x8007 &&
+            std::memcmp(expectedBytes.data(), Memory::GetPointer(src - 1, 16), 16) == 0,
+            "incorrect backward overlap copy");
+    unchanged(src, 0xC0010001u);
+    unchanged(0x800FFFF8u, dst);
+    unchanged(src, 0x801FFFF8u);
+    unchanged(src, 0xCC008000u);
+    RecompMod::g_executableWriteGuardPages[dst >> 12].store(1);
+    RecompMod::g_executableWriteGuardCoarsePages[dst >> 20].store(1);
+    Memory::RefreshWritableFastPathsForExecutableRanges();
+    unchanged(src, dst);
+    RecompMod::g_executableWriteGuardPages[dst >> 12].store(0);
+    RecompMod::g_executableWriteGuardCoarsePages[dst >> 20].store(0);
+    Memory::RefreshWritableFastPathsForExecutableRanges();
+    unsigned calls = 0;
+    Require(Memory::RegisterDeferredRead(src, 16, CountRead, &calls) != 0, "deferred flag copy");
+    unchanged(src, dst);
+    unchanged(dst, src);
+    Memory::ClearDeferredReads();
 }
 
 void TestByteLoopPrefix() {
@@ -340,6 +620,10 @@ void CheckSingle(uint32_t address, const SingleCase& value) {
     CpuContext cpu{};
     cpu.fpr[2].d = FlatSingle(address);
     Require(PpcBitCastToU64Inline(cpu.fpr[2].d) == value.widened, "flat single load changed the stored bits");
+    cpu.fpr[2].d = MemoryInline::FlatReadFloat32D<4>(address - 4);
+    Require(PpcBitCastToU64Inline(cpu.fpr[2].d) == value.widened, "positive-offset single load changed the stored bits");
+    cpu.fpr[2].d = MemoryInline::FlatReadFloat32D<-4>(address + 4);
+    Require(PpcBitCastToU64Inline(cpu.fpr[2].d) == value.widened, "negative-offset single load changed the stored bits");
     auto* host = Memory::GetPointer(address - 4, 8);
     cpu.fpr[3].d = ResolvedSingle(host, 4, address);
     Require(PpcBitCastToU64Inline(cpu.fpr[3].d) == value.widened, "resolved single load changed the stored bits");
@@ -679,6 +963,56 @@ void TestSplitStores() {
     Memory::RefreshWritableFastPathsForExecutableRanges();
 }
 
+void TestNativeSingleStores() {
+    constexpr uint32_t base = 0x80000400u;
+    constexpr uint32_t fifo = 0xCC008000u;
+    const uint32_t saved = MkwGetHostFpControl();
+    for (uint32_t ni : {0u, 4u}) {
+        MkwApplyHostNiMode(ni);
+        for (uint32_t bits : {0u, 0x80000000u, 1u, 0x807fffffu, 0x3f800000u, 0x7f800000u,
+                              0x7f800123u, 0xffc12345u}) {
+            const float value = PpcBitCastToFloatInline(bits);
+            MemoryInline::FlatWriteFloat32Native(base, value);
+            MemoryInline::FlatWriteFloat32NativeD<4>(base, value);
+            MemoryInline::FlatWriteRamFloat32Native(base + 8, value);
+            MemoryInline::FlatWriteRamFloat32NativeD<12>(base, value);
+            (void)MemoryInline::FlatRead32(base + 16);
+            MemoryInline::FlatWriteAfterReadFloat32Native(base + 16, value);
+            (void)MemoryInline::FlatRead32D<20>(base);
+            MemoryInline::FlatWriteAfterReadFloat32NativeD<20>(base, value);
+            MemoryInline::WriteResolvedFloat32Native(Memory::GetPointer(base), 24, base + 24, value);
+            MemoryInline::WriteResolvedFloat32Native(nullptr, 28, base + 28, value);
+            for (uint32_t offset = 0; offset < 32; offset += 4)
+                Require(Memory::Read32(base + offset) == bits, "native stfs changed a guest word");
+
+            for (double wide : {1.0 + 0x1.8p-24, -0x1p-140, PpcBitCastToDoubleInline(0x7ff0000100000000ull)}) {
+                const uint64_t packed = (uint64_t{PpcBitCastToU32Inline(value)} << 32) |
+                    MemoryInline::ConvertPpcDoubleToSingleBits(wide);
+                Require(MemoryInline::WriteResolvedPair32(Memory::GetPointer(base), 0, packed),
+                        "resolved stfs pair failed");
+                MemoryInline::WriteResolvedFloat32(nullptr, 8, base + 8, PpcWidenSingleBitsInline(bits));
+                MemoryInline::WriteResolvedFloat32(nullptr, 12, base + 12, wide);
+                Require(Memory::Read64(base) == Memory::Read64(base + 8), "resolved stfs pair changed guest words");
+            }
+
+            std::vector<uint32_t> words;
+            fifoFloats = &words;
+            MemoryInline::FlatWriteFloat32Native(fifo, value);
+            MemoryInline::FlatWriteFloat32NativeD<4>(fifo - 4, value);
+            MemoryInline::WriteResolvedFloat32Native(nullptr, 0, fifo, value);
+            GX_HLE_FIFO_WriteFloat(static_cast<float>(value));
+            fifoFloats = nullptr;
+            Require(words.size() == 4, "native stfs changed the FIFO write count");
+            Require(words[0] == bits, "flat native stfs changed a FIFO word");
+            Require(words[1] == bits, "D-form native stfs changed a FIFO word");
+            Require(words[2] == bits, "resolved native stfs changed a FIFO word");
+            Require(words[3] == bits, "direct native stfs changed a FIFO word");
+            Require(PpcBitCastToU32Inline(static_cast<float>(value)) == bits, "burst native stfs changed a FIFO word");
+        }
+    }
+    MkwRestoreHostMxcsr(saved);
+}
+
 void TestFlatWriteAfterRead() {
     // Where FlatWriteNeedsPolicy is false the store-after-read family writes what FlatWrite* writes.
     for (uint32_t address : {0x80000300u, 0x90000301u, kSmallBase + 0x10u}) {
@@ -753,6 +1087,39 @@ void CheckDisplacementRoundTrip(uint32_t base, uint32_t seed) {
 }
 
 void TestDisplacementForms() {
+    for (int32_t d = GuestFlat::kFlatMinDisplacement; d <= GuestFlat::kFlatMaxDisplacement; ++d) {
+        Require(MemoryInline::FlatDispMayWriteMmio(0xCC000000u - static_cast<uint32_t>(d)) &&
+                    MemoryInline::FlatDispMayWriteMmio(0xCDFFFFFFu - static_cast<uint32_t>(d)),
+                "displaced store missed an MMIO endpoint");
+    }
+    Require(!MemoryInline::FlatDispMayWriteMmio(0xCBFF8000u) &&
+                !MemoryInline::FlatDispMayWriteMmio(0xCE008000u),
+            "displaced store guard reaches past the signed displacement limits");
+    CompareWrite(0xCC000000u, [] { MemoryInline::FlatWrite8D<32767>(0xCBFF8001u, 42); },
+                 [] { MemoryInline::FlatWrite8(0xCC000000u, 42); }, "lowest displaced MMIO base");
+    CompareWrite(0xCDFFFFFFu, [] { MemoryInline::FlatWrite8D<-32768>(0xCE007FFFu, 42); },
+                 [] { MemoryInline::FlatWrite8(0xCDFFFFFFu, 42); }, "highest displaced MMIO base");
+
+    constexpr uint32_t frame = 0x80018000u;
+    PpcStorePairPsqFloatStackFromScalarDInline<-32768>(frame - 32768, 0.25);
+    PpcStorePairPsqFloatStackFromScalarDInline<32760>(frame + 32760, -0.5);
+    Require(Memory::Read64(frame - 32768) == 0x3E8000003E800000ull &&
+                Memory::Read64(frame + 32760) == 0xBF000000BF000000ull,
+            "displaced scalar stack save changed the effective address");
+    Require(!MemoryInline::ResolvePsqPairHostD<8>(0xFFFFFFFCu) &&
+                !MemoryInline::ResolvePsqPairHostD<-8>(0xCBFFFFFCu) &&
+                !MemoryInline::ResolvePsqPairHostD<16>(0xCDFFFFFFu),
+            "displaced scalar stack save missed wrap or MMIO");
+    if constexpr (GuestFlat::kFlatFoldsDisplacement) {
+        unsigned calls = 0;
+        Require(Memory::RegisterDeferredRead(frame + 24, 8, CountRead, &calls) != 0,
+                "deferred registration for displaced scalar stack save failed");
+        PpcStorePairPsqFloatStackFromScalarDInline<24>(frame + 24, 1.0);
+        Require(calls == 1 && Memory::Read64(frame + 24) == 0x3F8000003F800000ull,
+                "displaced scalar stack save bypassed deferred materialization");
+        Memory::ClearDeferredReads();
+    }
+
     // No wrap: ordinary banks, both displacement signs and the 16-bit limits.
     CheckDisplacementRoundTrip<4>(0x80000400u, 0xA1B2C3D4u);
     CheckDisplacementRoundTrip<-8>(0x90000408u, 0x01020304u);
@@ -846,6 +1213,13 @@ void TestWrapUnmapped() {
     const auto after = GuestFlat::Counters();
     Require(after.unmappedRegions == before.unmappedRegions + 2u,
             "each unmapped wrap block must be committed and reported exactly once");
+
+    // Both bases are MMIO, but these effective addresses are plain unmapped memory.
+    MemoryInline::FlatWrite32D<-4>(0xCC000000u, 0x11223344u);
+    MemoryInline::FlatWriteFloat64D<1>(0xCDFFFFFFu, -3.25);
+    Require(MemoryInline::FlatRead32(0xCBFFFFFCu) == 0x11223344u &&
+                MemoryInline::FlatReadFloat64(0xCE000000u) == -3.25,
+            "near-MMIO stores bypassed flat memory");
 #endif
 }
 } // namespace
@@ -868,9 +1242,15 @@ int main(int argc, char** argv) {
                     selection == "deferred-endpoint" || selection == "stores",
                 "expected all, ranges, single-loads, deferred-endpoint, stores or wrap-unmapped");
         if (selection == "all" || selection == "ranges") {
+            TestStackGprs();
+            TestStackReads();
+            TestStackGprPages();
+            TestStackFprPages();
             TestRanges();
             TestWritableRanges();
             TestByteLoopPrefix();
+            TestStackGuardProbe();
+            TestFlagCopies();
             TestFlatZero32();
             TestDeferredRanges();
             TestInvalidConfig();
@@ -880,6 +1260,7 @@ int main(int argc, char** argv) {
             TestSpanPolicy();
             TestSplitStores();
             TestFlatWriteAfterRead();
+            TestNativeSingleStores();
             TestDisplacementForms();
         }
         if (selection == "all" || selection == "single-loads") TestSingleLoads();

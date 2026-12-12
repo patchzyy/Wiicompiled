@@ -165,6 +165,79 @@ public class FlagElisionCodeGenTests
     }
 
     [Fact]
+    public void SplitFloatBranchKeepsPairedPs0AndUnorderedSemantics()
+    {
+        var function = new IrFunction("split_fcmp", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrCall("f2", "PPC_PsMul", new[] { IrValue.Register("f3"), IrValue.Register("f4") }),
+                new IrSetCrField(0, IrValue.Register("f1"), IrValue.Register("f2"), false),
+                new IrTracePpc(0x80001004, "fcmpu cr0,f1,f2", "")
+            }),
+            new IrBasicBlock("branch", new IrInstruction[]
+            {
+                new IrTracePpc(0x80001008, "bge taken", ""),
+                new IrBranch("bge", "taken", "other", "cr0")
+            }),
+            Cr0KillingExit("taken", "r4"),
+            Cr0KillingExit("other", "r5")
+        });
+
+        var code = Emit(function);
+        Assert.Contains("if ((!(f1.d < PPC_PsToScalarInline(f2.d))))", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("SetCRFloatResident(", code, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void SplitFloatBranchRetainsVisibleOrResumableCompare(bool visible, bool resumable)
+    {
+        var function = new IrFunction("keep_split_fcmp", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrCall("r3", "0x80002000", Array.Empty<IrValue>()),
+                new IrSetCrField(0, IrValue.Register("f1"), IrValue.Register("f2"), false)
+            }),
+            new IrBasicBlock("branch", new IrInstruction[] { new IrBranch("beq", "taken", "other") }),
+            visible ? new IrBasicBlock("taken", new IrInstruction[] { new IrReturn(null) })
+                    : Cr0KillingExit("taken", "r4"),
+            Cr0KillingExit("other", "r5")
+        });
+
+        var code = Emit(function, lrContinuationCallTargets: resumable ? new HashSet<uint> { 0x80002000u } : null);
+        Assert.Contains("SetCRFloatResident(", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SplitFloatBranchKeepsCompareBeforeMixedPairedAndScalarJoin()
+    {
+        var function = new IrFunction("join_fcmp", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[] { new IrBranch("beq", "packed", "scalar", "cr1") }),
+            new IrBasicBlock("packed", new IrInstruction[]
+            {
+                new IrCall("f2", "PPC_PsMul", new[] { IrValue.Register("f3"), IrValue.Register("f4") }),
+                new IrSetCrField(0, IrValue.Register("f1"), IrValue.Register("f2"), false),
+                new IrJump("branch")
+            }),
+            new IrBasicBlock("scalar", new IrInstruction[]
+            {
+                new IrSetCrField(0, IrValue.Register("f1"), IrValue.Register("f5"), false)
+            }),
+            new IrBasicBlock("branch", new IrInstruction[] { new IrBranch("bge", "taken", "other") }),
+            Cr0KillingExit("taken", "r4"),
+            Cr0KillingExit("other", "r5")
+        });
+
+        var code = Emit(function);
+        Assert.Contains("SetCRFloatResident(cr, 0, f1.d, PPC_PsToScalarInline(f2.d))", code);
+        Assert.Contains("SetCRFloatResident(cr, 0, f1.d, f5.d)", code);
+    }
+
+    [Fact]
     public void CompareSinksToTheOnlyEdgeWithALaterReader()
     {
         var function = new IrFunction("live_across_branch", "entry", new[]
@@ -190,26 +263,137 @@ public class FlagElisionCodeGenTests
         Assert.Equal(1, CountOccurrences(code, "SetCRResident(cr, xer, 0, static_cast<int32_t>(r3)"));
     }
 
-    [Fact]
-    public void BothLiveEdgesKeepTheFieldAndBranchDirectly()
+    [Theory]
+    [InlineData("beq", false, "==", true, "2u", "<", "8u : 4u")]
+    [InlineData("bne", true, "!=", false, "2u", "<", "8u : 4u")]
+    [InlineData("blt", false, "<", true, "8u", ">", "4u : 2u")]
+    [InlineData("bge", true, ">=", false, "8u", ">", "4u : 2u")]
+    [InlineData("bgt", true, ">", true, "4u", "<", "8u : 2u")]
+    [InlineData("ble", false, "<=", false, "4u", "<", "8u : 2u")]
+    public void BothLiveEdgesUseTheKnownIntegerResult(
+        string condition, bool unsigned, string op, bool setOnTrue, string known, string remainingOp, string outcomes)
     {
         var function = new IrFunction("both_live", "entry", new[]
         {
             new IrBasicBlock("entry", new IrInstruction[]
             {
-                new IrSetCrField(2, IrValue.Register("r3"), IrValue.Register("r4"), true),
-                new IrBranch("bge", "taken", "fallthrough", "cr2")
+                new IrSetCrField(2, IrValue.Register("r3"), IrValue.Register("r4"), unsigned),
+                new IrBranch(condition, "taken", "fallthrough", "cr2")
             }),
             new IrBasicBlock("taken", new IrInstruction[] { new IrReturn(null) }),
             new IrBasicBlock("fallthrough", new IrInstruction[] { new IrReturn(null) })
         });
 
-        var code = Emit(function);
+        var code = Emit(function).Replace("\r\n", "\n");
+        var cast = unsigned ? "uint32_t" : "int32_t";
+        var left = $"static_cast<{cast}>(r3)";
+        var right = $"static_cast<{cast}>(r4)";
+        var remaining = $"{left} {remainingOp} {right} ? {outcomes}";
+        Assert.Equal(2, CountOccurrences(code, "SetCRResident("));
+        Assert.Contains($"if (({left} {op} {right})) {{\n        SetCRResident(cr, xer, 2, {(setOnTrue ? known : remaining)});", code);
+        Assert.Contains($"}} else {{\n        SetCRResident(cr, xer, 2, {(setOnTrue ? remaining : known)});", code);
+    }
 
-        Assert.Equal(1, CountOccurrences(code, "SetCRResident("));
-        var pack = code.IndexOf("SetCRResident(cr, xer, 2,", StringComparison.Ordinal);
-        var branch = code.IndexOf("if ((static_cast<uint32_t>(r3) >= static_cast<uint32_t>(r4)))", StringComparison.Ordinal);
-        Assert.True(pack >= 0 && branch > pack, code);
+    [Fact]
+    public void SplitCompareAfterCallKillsOnlyTheOverwrittenField()
+    {
+        var function = new IrFunction("split_after_call", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrCall("lr", "0x80002000", []),
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false)
+            ]),
+            new IrBasicBlock("branch", [new IrBranch("beq", "yes", "no", "cr0")]),
+            new IrBasicBlock("yes", [new IrReturn(null)]),
+            new IrBasicBlock("no", [new IrReturn(null)])
+        ]);
+        string AfterCall(byte written)
+        {
+            var contract = Contract(crWrite: written, writesXer: true) with { GprPossibleWriteMask = 1u << 3 };
+            var code = Emit(function, new Dictionary<uint, GuestAbiContract> { [0x80002000u] = contract });
+            return code[code.IndexOf("InvokeDirectCpu<0x80002000u>(ctx);", StringComparison.Ordinal)..];
+        }
+
+        var cr0 = AfterCall(1);
+        Assert.DoesNotContain("cr = ctx->cr;", cr0);
+        Assert.Contains("r3 = ctx->gpr[3];", cr0);
+        Assert.Contains("xer = ctx->xer;", cr0);
+        Assert.Contains("SetCRResident(cr, xer, 0, 2u);", cr0);
+        Assert.Contains("cr = ctx->cr;", AfterCall(3));
+    }
+
+    [Fact]
+    public void BothLiveEdgesPreserveRawInvertedCr0BeforeAnIndirectCall()
+    {
+        var code = Emit(new IrFunction("raw_inverted", "entry",
+        [
+            new IrBasicBlock("entry", [new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false)]),
+            new IrBasicBlock("branch", [new IrBranch("bc", "callback", "done", "((true) && ((GetCRBit(ctx, 0, 0) == false)))")]),
+            new IrBasicBlock("callback", [new IrIndirectCall(string.Empty, IrValue.Register("ctr"), []), new IrReturn(null)]),
+            new IrBasicBlock("done", [new IrReturn(null)])
+        ]));
+        var branch = code.IndexOf("if ((static_cast<int32_t>(r3) >= static_cast<int32_t>(0)))", StringComparison.Ordinal);
+        var pack = code.IndexOf("SetCRResident(cr, xer, 0, static_cast<int32_t>(r3) > static_cast<int32_t>(0) ? 4u : 2u);", StringComparison.Ordinal);
+        var flush = code.IndexOf("ctx->cr = cr;", StringComparison.Ordinal);
+        var callback = code.IndexOf("InvokeIndirectCpu(", StringComparison.Ordinal);
+        Assert.True(branch >= 0 && branch < pack && pack < flush && flush < callback, code);
+        Assert.Contains("SetCRResident(cr, xer, 0, 8u);", code);
+    }
+
+    [Fact]
+    public void BothLiveFloatEdgesRetainTheUnorderedResult()
+    {
+        var code = Emit(new IrFunction("both_float", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrSetCrField(0, IrValue.Register("f1"), IrValue.Register("f2"), false),
+                new IrBranch("bge", "taken", "other", "cr0")
+            ]),
+            new IrBasicBlock("taken", [new IrReturn(null)]),
+            new IrBasicBlock("other", [new IrReturn(null)])
+        ]));
+        Assert.Equal(1, CountOccurrences(code, "SetCRFloatResident("));
+        Assert.DoesNotContain("SetCRResident(", code);
+    }
+
+    [Fact]
+    public void BothLiveEdgesKeepANonAdjacentCompareAtItsOriginalPosition()
+    {
+        var code = Emit(new IrFunction("both_separated", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrAssign("r5", IrValue.Register("r6")),
+                new IrBranch("beq", "taken", "other", "cr0")
+            ]),
+            new IrBasicBlock("taken", [new IrReturn(null)]),
+            new IrBasicBlock("other", [new IrReturn(null)])
+        ]));
+        var pack = code.IndexOf("SetCRResident(cr, xer, 0, static_cast<int32_t>(r3), static_cast<int32_t>(0));", StringComparison.Ordinal);
+        var copy = code.IndexOf("r5 = r6;", StringComparison.Ordinal);
+        var branch = code.IndexOf("if ((static_cast<int32_t>(r3) == static_cast<int32_t>(0)))", StringComparison.Ordinal);
+        Assert.True(pack >= 0 && pack < copy && copy < branch, code);
+    }
+
+    [Fact]
+    public void BothLiveEdgesKeepTheOriginalSummaryOverflowAcrossAnXerWrite()
+    {
+        var code = Emit(new IrFunction("both_xer", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrAssign("xer", IrValue.Register("r6")),
+                new IrBranch("beq", "taken", "other", "cr0")
+            ]),
+            new IrBasicBlock("taken", [new IrReturn(null)]),
+            new IrBasicBlock("other", [new IrReturn(null)])
+        ]));
+        var pack = code.IndexOf("SetCRResident(cr, xer, 0, static_cast<int32_t>(r3), static_cast<int32_t>(0));", StringComparison.Ordinal);
+        Assert.True(pack >= 0 && code.IndexOf("xer = r6;", StringComparison.Ordinal) > pack, code);
     }
 
     [Fact]
@@ -814,10 +998,10 @@ public class FlagElisionCodeGenTests
 
         var code = Emit(function);
 
-        // Must materialize cr0 before the branch (not sunk solely onto the exit edge).
-        var setCrIndex = code.IndexOf("SetCRResident(cr, xer, 0, static_cast<int32_t>(r3), static_cast<int32_t>(0));", StringComparison.Ordinal);
-        var ifIndex = code.IndexOf("if (", StringComparison.Ordinal);
-        Assert.True(setCrIndex >= 0 && ifIndex > setCrIndex, code);
+        var taken = code.IndexOf("SetCRResident(cr, xer, 0, 2u);", StringComparison.Ordinal);
+        var dispatch = code.IndexOf("InvokeIndirectJump(", StringComparison.Ordinal);
+        Assert.True(taken >= 0 && dispatch > taken, code);
+        Assert.Contains("SetCRResident(cr, xer, 0, static_cast<int32_t>(r3) < static_cast<int32_t>(0) ? 8u : 4u);", code);
     }
 
     [Fact]

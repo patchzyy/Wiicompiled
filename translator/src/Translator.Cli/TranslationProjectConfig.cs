@@ -80,6 +80,7 @@ internal sealed class TranslationProjectConfig
         foreach (var source in RuntimeNativeIndexBuilder.EnumerateSourceFiles(config.Runtime.NativeRegistrationRoot))
             Add(source);
         Add(GuestAddressTable.DefaultPath(config.Runtime.NativeRegistrationRoot));
+        Add(RuntimeNativeIndex.NativeCallCatalogPath(config.Runtime.NativeRegistrationRoot));
         return files.ToArray();
     }
 

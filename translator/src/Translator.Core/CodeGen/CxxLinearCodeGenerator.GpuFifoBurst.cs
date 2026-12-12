@@ -18,7 +18,7 @@ public sealed partial class CxxLinearCodeGenerator
 
     private readonly record struct GpuFifoStoreInfo(bool IsFloat, int ByteLength);
 
-    private sealed record GpuFifoBurstRun(string BufferName, int TotalBytes);
+    private sealed record GpuFifoBurstRun(string BufferName, int TotalBytes, bool IsCommand);
 
     private sealed record GpuFifoBurstSlot(
         GpuFifoBurstRun Run,
@@ -163,16 +163,21 @@ public sealed partial class CxxLinearCodeGenerator
                     break;
                 }
 
-                if (members.Count >= MinimumGpuFifoBurstStores)
+                // Pass a byte and two words in registers, keeping the three FIFO writes distinct.
+                var command = members.Count == 3 && firstStore.ByteLength == 1 &&
+                    members[1].Store is { ByteLength: 4, IsFloat: false } &&
+                    members[2].Store is { ByteLength: 4, IsFloat: false };
+                if (command || members.Count >= MinimumGpuFifoBurstStores)
                 {
+                    var name = command ? "mkw_fifo_command" : "mkw_fifo_burst";
                     var total = members.Sum(static member => member.Store.ByteLength);
-                    var run = new GpuFifoBurstRun($"mkw_fifo_burst_{runs.Count}", total);
+                    var run = new GpuFifoBurstRun($"{name}_{runs.Count}", total, command);
                     runs.Add(run);
                     var offset = 0;
                     foreach (var (memberIndex, store) in members)
                     {
                         slots[(block.Label, memberIndex)] = new GpuFifoBurstSlot(run, offset, store);
-                        offset += store.ByteLength;
+                        offset += command ? 1 : store.ByteLength;
                     }
                     completions[(block.Label, members[^1].Index)] = run;
                 }
@@ -199,9 +204,9 @@ public sealed partial class CxxLinearCodeGenerator
         string srcExpr)
     {
         var buffer = slot.Run.BufferName;
-        if (!slot.Store.IsFloat && slot.Store.ByteLength == 1)
+        if (slot.Run.IsCommand || !slot.Store.IsFloat && slot.Store.ByteLength == 1)
         {
-            sb.AppendLine($"{pad}{buffer}[{slot.ByteOffset}] = static_cast<uint8_t>({srcExpr});");
+            sb.AppendLine($"{pad}{buffer}[{slot.ByteOffset}] = static_cast<uint{slot.Store.ByteLength * 8}_t>({srcExpr});");
             return;
         }
 

@@ -12,6 +12,89 @@ namespace Translator.Tests;
 public sealed class GuestMemoryRangeLoweringTests
 {
     [Theory]
+    [InlineData(true, 28, 4, true)]
+    [InlineData(false, 26, 6, true)]
+    [InlineData(true, 29, 3, false)]
+    [InlineData(false, 4, 4, false)]
+    public void ShortStackRangesNeedFourConsecutiveNonvolatileGprs(bool load, int first, int count, bool packed)
+    {
+        var instructions = new List<IrInstruction>();
+        for (var index = 0; index < count; ++index)
+        {
+            var address = new IrAddress("r1", index * 4);
+            var gpr = $"r{first + index}";
+            instructions.Add(load ? new IrLoad(gpr, address, 4) : new IrStore(address, IrValue.Register(gpr), 4));
+        }
+        instructions.Add(new IrReturn(null));
+        var function = new IrFunction("short_stack", "entry", [new IrBasicBlock("entry", instructions)]);
+        Assert.Empty(GuestMemoryRangeLowering.Lower(function).Blocks[0].Instructions.OfType<IrResolveGuestMemoryRange>());
+        var result = GuestMemoryRangeLowering.Lower(function, packStackGprs: true);
+        Assert.Equal(packed, result.Blocks[0].Instructions.OfType<IrResolveGuestMemoryRange>().Any());
+    }
+
+    [Theory]
+    [InlineData(64, false, true)]
+    [InlineData(64, true, false)]
+    [InlineData(-32768, false, false)]
+    [InlineData(0x10000, false, false)]
+    public void StackGprCopyRequiresImmediateBoundedDefinition(int displacement, bool clobber, bool eligible)
+    {
+        var instructions = new List<IrInstruction>
+        {
+            new IrBinary("r11", IrValue.Register("r1"), IrValue.Imm(displacement), "add")
+        };
+        if (clobber)
+            instructions.Add(new IrCall("r3", "func_80001234", []));
+        instructions.Add(new IrComment("restore"));
+        instructions.Add(new IrResolveGuestMemoryRange("range", IrValue.Register("r11"), -16, 16, true, false));
+        instructions.Add(new IrResolvedLoadPair("r28", "r29", "range",
+            new IrAddress("r11", -16), new IrAddress("r11", -12), 0, 4));
+        instructions.Add(new IrResolvedLoadPair("r30", "r31", "range",
+            new IrAddress("r11", -8), new IrAddress("r11", -4), 8, 4));
+        instructions.Add(new IrReturn(null));
+        var function = new IrFunction("stack_copy", "entry", [new IrBasicBlock("entry", instructions)]);
+        var types = new RepresentationEnvironment(Enumerable.Range(0, 32)
+            .ToDictionary(index => $"r{index}", _ => ValueRepresentation.UInt32));
+        var code = new CxxLinearCodeGenerator().Emit(
+            0x80001000, new SsaResult(function, IrCfg.Build(function)),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void), types);
+
+        Assert.Equal(eligible, code.Contains("MemoryInline::ResolveStackRangeHost("));
+        Assert.Equal(eligible, code.Contains("MemoryInline::ReadStackGprs("));
+        Assert.Contains("MemoryInline::ReadResolvedPair32(", code);
+    }
+
+    [Theory]
+    [InlineData(true, "r1", -32, true)]
+    [InlineData(false, "r1", 32736, true)]
+    [InlineData(true, "r1", 32737, false)]
+    [InlineData(false, "r1", -32769, false)]
+    [InlineData(false, "r11", -32, false)]
+    [InlineData(true, "r3", -32, false)]
+    public void StackGprQuadsRetainCheckedPairAccesses(bool load, string register, int offset, bool eligible)
+    {
+        var instructions = new List<IrInstruction>();
+        for (var index = 0; index < 8; ++index)
+        {
+            var address = new IrAddress(register, offset + index * 4);
+            var gpr = $"r{24 + index}";
+            instructions.Add(load ? new IrLoad(gpr, address, 4) : new IrStore(address, IrValue.Register(gpr), 4));
+        }
+        instructions.Add(new IrReturn(null));
+        var function = new IrFunction("stack_gprs", "entry", [new IrBasicBlock("entry", instructions)]);
+        var types = new RepresentationEnvironment(Enumerable.Range(0, 32)
+            .ToDictionary(index => $"r{index}", _ => ValueRepresentation.UInt32));
+        var code = new CxxLinearCodeGenerator().Emit(
+            0x80001000, new SsaResult(function, IrCfg.Build(function)),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void), types);
+
+        var operation = load ? "Read" : "Write";
+        Assert.Equal(eligible ? 1 : 0, code.Split($"MemoryInline::{operation}StackGprs<8>(").Length - 1);
+        Assert.DoesNotContain($"MemoryInline::{operation}StackGprs(", code, StringComparison.Ordinal);
+        Assert.Equal(4, code.Split($"MemoryInline::{operation}ResolvedPair32(").Length - 1);
+    }
+
+    [Theory]
     [InlineData("r1", -32, true)]
     [InlineData("r1_2", 32736, true)]
     [InlineData("r1", 32737, false)]

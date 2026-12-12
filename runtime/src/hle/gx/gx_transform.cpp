@@ -1,15 +1,7 @@
 // gx_transform.cpp - Viewport, Projection, and Matrix Functions
-#include "isa/big_endian.h"
-#include "gx_internal.h"
+#include "gx_stream_common.h"
 
 namespace {
-    static inline void SwapBeF32ArrayToHost(const uint32_t* srcBe, float* dst, size_t count) {
-        const auto* bytes = reinterpret_cast<const uint8_t*>(srcBe);
-        for (size_t i = 0; i < count; ++i) {
-            dst[i] = BigEndian::ReadFloat32(bytes + i * sizeof(uint32_t));
-        }
-    }
-
     static void UpdateProjectionVectorFromMatrix(const float* mtxRowMajor, GXProjectionType projType) {
         g_projectionVector[0] = (projType == GX_PERSPECTIVE) ? 0.0f : 1.0f;
         g_projectionVector[1] = mtxRowMajor[0];
@@ -113,21 +105,19 @@ PPC_NATIVE_OVERRIDE_VOID(80173430, GX__SetScissor_80173430, (uint32_t l, uint32_
 // ============================================================================
 
 extern "C" void GX__SetProjection_8017301c(uint32_t ma, uint32_t pt) {
-    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma, 64); float m[16];
-    SwapBeF32ArrayToHost(raw, m, 16);
-    GxWorker::Run([mtx = std::to_array(m), pt]() mutable { GXSetProjection(mtx.data(), (GXProjectionType)pt); });
-    UpdateProjectionVectorFromMatrix(m, (GXProjectionType)pt);
+    const auto mtx = GxStream::ReadBEF32Array<16>(GuestToHostPtr(ma, 64));
+    GxWorker::Run([mtx, pt] { GXSetProjection(mtx.data(), static_cast<GXProjectionType>(pt)); });
+    UpdateProjectionVectorFromMatrix(mtx.data(), static_cast<GXProjectionType>(pt));
 }
 PPC_NATIVE_OVERRIDE_VOID(8017301c, GX__SetProjection_8017301c, (uint32_t ma, uint32_t pt), (ma, pt));
 
 extern "C" void GX__SetProjectionv_80173080(uint32_t pa) {
-    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(pa, 28); float v[7];
-    SwapBeF32ArrayToHost(raw, v, 7);
+    const auto v = GxStream::ReadBEF32Array<7>(GuestToHostPtr(pa, 28));
     GXProjectionType pt=(v[0]!=0.f)?GX_ORTHOGRAPHIC:GX_PERSPECTIVE;
     float m[16]={0.f}; m[0]=v[1]; m[5]=v[3]; m[10]=v[5]; m[11]=v[6];
     if(pt==GX_PERSPECTIVE){ m[2]=v[2]; m[6]=v[4]; m[14]=-1.f; } else { m[3]=v[2]; m[7]=v[4]; m[15]=1.f; }
     GxWorker::Run([mtx = std::to_array(m), pt]() mutable { GXSetProjection(mtx.data(), pt); });
-    UpdateProjectionVectorFromProjV(v);
+    UpdateProjectionVectorFromProjV(v.data());
 }
 PPC_NATIVE_OVERRIDE_VOID(80173080, GX__SetProjectionv_80173080, (uint32_t pa), (pa));
 
@@ -143,10 +133,13 @@ PPC_NATIVE_OVERRIDE_VOID(801730cc, GX__GetProjectionv_801730cc, (uint32_t pa), (
 // Matrix Loading
 // ============================================================================
 
+static void LoadPosMtx(const void* raw, uint32_t id) {
+    const auto mtx = GxStream::ReadBEF32Array<12>(raw);
+    GxWorker::Run([mtx, id] { GXLoadPosMtxImm(mtx.data(), id); });
+}
+
 extern "C" void GX__LoadPosMtxImm_8017310c(uint32_t ma, uint32_t id) {
-    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma); float m[12];
-    SwapBeF32ArrayToHost(raw, m, 12);
-    GxWorker::Run([mtx = std::to_array(m), id]() mutable { GXLoadPosMtxImm((float(*)[4])mtx.data(), id); });
+    LoadPosMtx(GuestToHostPtr(ma), id);
 }
 PPC_NATIVE_OVERRIDE_VOID(8017310c, GX__LoadPosMtxImm_8017310c, (uint32_t ma, uint32_t id), (ma, id));
 
@@ -168,18 +161,15 @@ extern "C" void GX__LoadPosMtxIndx_8017315c(uint32_t mi, uint32_t id) {
         return;
     }
     if (base == 0 || stride == 0) return;
-    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(base+mi*stride, 48);
-    if(raw){
-        float m[12]; SwapBeF32ArrayToHost(raw,m,12);
-        GxWorker::Run([mtx = std::to_array(m), id]() mutable { GXLoadPosMtxImm((float(*)[4])mtx.data(), id); });
+    if (const void* raw = GuestToHostPtr(base + mi * stride, 48)) {
+        LoadPosMtx(raw, id);
     }
 }
 PPC_NATIVE_OVERRIDE_VOID(8017315c, GX__LoadPosMtxIndx_8017315c, (uint32_t mi, uint32_t id), (mi, id));
 
 extern "C" void GX__LoadNrmMtxImm_80173188(uint32_t ma, uint32_t id) {
-    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma, 48); float m[12];
-    SwapBeF32ArrayToHost(raw, m, 12);
-    GxWorker::Run([mtx = std::to_array(m), id]() mutable { GXLoadNrmMtxImm((float(*)[4])mtx.data(), id); });
+    const auto mtx = GxStream::ReadBEF32Array<12>(GuestToHostPtr(ma, 48));
+    GxWorker::Run([mtx, id] { GXLoadNrmMtxImm(mtx.data(), id); });
 }
 PPC_NATIVE_OVERRIDE_VOID(80173188, GX__LoadNrmMtxImm_80173188, (uint32_t ma, uint32_t id), (ma, id));
 
@@ -190,26 +180,22 @@ extern "C" void GX__LoadNrmMtxIndx3x3_801731e0(uint32_t mi, uint32_t id) {
         return;
     }
     if (base == 0 || stride == 0) return;
-    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(base+mi*stride, 36);
-    if(raw){
-        float src[9]{};
-        float m[12]{};
-        SwapBeF32ArrayToHost(raw, src, 9);
+    if (const void* raw = GuestToHostPtr(base + mi * stride, 36)) {
+        const auto src = GxStream::ReadBEF32Array<9>(raw);
+        std::array<float, 12> mtx{};
         for (uint32_t row = 0; row < 3; ++row) {
-            for (uint32_t col = 0; col < 3; ++col) {
-                m[row * 4 + col] = src[row * 3 + col];
-            }
+            std::copy_n(src.data() + row * 3, 3, mtx.data() + row * 4);
         }
-        GxWorker::Run([mtx = std::to_array(m), id]() mutable { GXLoadNrmMtxImm((float(*)[4])mtx.data(), id); });
+        GxWorker::Run([mtx, id] { GXLoadNrmMtxImm(mtx.data(), id); });
     }
 }
 PPC_NATIVE_OVERRIDE_VOID(801731e0, GX__LoadNrmMtxIndx3x3_801731e0, (uint32_t mi, uint32_t id), (mi, id));
 
 extern "C" void GX__LoadTexMtxImm_80173234(uint32_t ma, uint32_t id, uint32_t t) {
-    size_t c=(t==(uint32_t)GX_MTX3x4)?12:8;
-    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma,c*4); float l[12]={};
-    SwapBeF32ArrayToHost(raw,l,c);
-    GxWorker::Run([mtx = std::to_array(l), id, t]() mutable { GXLoadTexMtxImm(mtx.data(), id, (GXTexMtxType)t); });
+    const bool threeRows = t == GX_MTX3x4;
+    const void* raw = GuestToHostPtr(ma, threeRows ? 48 : 32);
+    const auto mtx = threeRows ? GxStream::ReadBEF32Array<12>(raw) : GxStream::ReadBEF32Array<8, 12>(raw);
+    GxWorker::Run([mtx, id, t] { GXLoadTexMtxImm(mtx.data(), id, static_cast<GXTexMtxType>(t)); });
 }
 PPC_NATIVE_OVERRIDE_VOID(80173234, GX__LoadTexMtxImm_80173234, (uint32_t ma, uint32_t id, uint32_t t), (ma, id, t));
 

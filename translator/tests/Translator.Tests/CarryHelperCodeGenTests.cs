@@ -38,7 +38,8 @@ public class CarryHelperCodeGenTests
                 "    ",
                 new RepresentationEnvironment(),
                 new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase),
-                StackAddressFacts.Empty
+                StackAddressFacts.Empty,
+                null
             })!;
 
             Assert.True(emitted, call.Target);
@@ -67,7 +68,8 @@ public class CarryHelperCodeGenTests
             "    ",
             new RepresentationEnvironment(),
             new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase),
-            StackAddressFacts.Empty
+            StackAddressFacts.Empty,
+            null
         })!;
 
         Assert.True(emitted);

@@ -171,7 +171,7 @@ public class FlatDisplacementCodeGenTests
             new IrStore(new IrAddress("r4", 12), IrValue.Register("f8"), 4),
             new IrReturn(null));
 
-        Assert.Contains("MemoryInline::FlatWriteFloat32KnownSingleD<12>(r4, f8.d);", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteFloat32NativeD<12>(r4, fpr_single_8);", code, StringComparison.Ordinal);
     }
 
     [Fact]

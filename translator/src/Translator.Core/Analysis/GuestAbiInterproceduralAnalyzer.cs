@@ -102,8 +102,9 @@ public static class GuestAbiInterproceduralAnalyzer
             foreach (var callee in directCallees[index]) (callers[callee] ??= new List<int>()).Add(index);
         }
 
-        var visible = new Dictionary<uint, GuestAbiContract>(externalContracts);
-        foreach (var (address, contract) in contracts) visible[address] = contract;
+        // Keep the decoded body's own summary, but callers see the dispatch winner in every round.
+        var visible = new Dictionary<uint, GuestAbiContract>(contracts);
+        foreach (var (address, contract) in externalContracts) visible[address] = contract;
 
         var pending = new bool[addresses.Length];
         var nextRound = new bool[addresses.Length];
@@ -138,6 +139,7 @@ public static class GuestAbiInterproceduralAnalyzer
                 var address = addresses[ordinal];
                 current[ordinal] = contract;
                 contracts[address] = contract;
+                if (externalContracts.ContainsKey(address)) continue;
                 visible[address] = contract;
                 var callerList = callers[ordinal];
                 if (callerList is null) continue;

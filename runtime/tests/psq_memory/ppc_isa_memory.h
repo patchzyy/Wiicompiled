@@ -54,6 +54,14 @@ public:
 
 namespace MemoryInline {
 inline bool FlatWriteNeedsPolicy(uint32_t) { return true; }
+template <int32_t D> inline uint8_t* FlatDispHost(uint32_t base) {
+    return PsqTestMemory::Pointer(base + static_cast<uint32_t>(D));
+}
+template <int32_t D> inline uint8_t* ResolvePsqPairHostD(uint32_t address) {
+    if (address + 7u < 7u || (address + 7u - 0xCC000000u) < 0x02000007u)
+        return nullptr;
+    return GuestFlat::RequiresCheckedAccess() ? nullptr : PsqTestMemory::Pointer(address);
+}
 inline bool TryGetPointerFast(uint32_t a, size_t, uint8_t*& host) {
     host = PsqTestMemory::directStack ? PsqTestMemory::Pointer(a) : nullptr;
     return host != nullptr;

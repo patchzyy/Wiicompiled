@@ -114,6 +114,7 @@ mkw_translation_identity() {
         printf 'translator %s\n' "$(mkw_digest_path "$translator")"
         printf 'script %s\n' "$(mkw_digest_path "$script")"
         printf 'regions %s\n' "$(mkw_digest_path "$workspace/runtime/include/guest_abi/guest_versions.inc")"
+        printf 'calls %s\n' "$(mkw_digest_path "$workspace/runtime/include/guest_abi/native_cpu_calls.inc")"
         mkw_digest_tree "$workspace" projects
         mkw_native_index_identity "$workspace"
     } | mkw_sha256

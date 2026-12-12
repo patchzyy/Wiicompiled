@@ -35,7 +35,7 @@ public class EmittedOutputShapeTests
         {
             new IrBasicBlock("entry", new IrInstruction[]
             {
-                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                // Branch on the incoming CR so neither edge needs to publish a comparison.
                 new IrBranch("beq", "taken", "next", "cr0")
             }),
             new IrBasicBlock("next", new IrInstruction[]

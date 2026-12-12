@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Translator.Core.Ir;
+using RegisterSet = Translator.Core.Analysis.GuestStateMask;
 
 namespace Translator.Core.Analysis;
 
@@ -14,6 +15,9 @@ public enum GuestCallBoundaryFlags
     CanSwitchThreads = 1 << 2,
     InvokesGuestCode = 1 << 3
 }
+
+internal sealed record GuardedConstantReturn(
+    int FrameSize, int SavedGpr, int SavedOffset, int GuardBase, int GuardOffset, int CrField, uint Result);
 
 public sealed record GuestAbiContract(
     uint GprReadBeforeWriteMask,
@@ -41,6 +45,11 @@ public sealed record GuestAbiContract(
     public byte HidPossibleWriteMask { get; init; }
     public uint GprDefiniteWriteMask { get; init; }
     public uint FprDefiniteWriteMask { get; init; }
+    public uint DefiniteFullFprWriteMask { get; init; }
+    public uint RestoredGprMask { get; init; }
+    public bool IsCallbackFreeLeaf { get; init; }
+    public bool HasNativeGprSignature { get; init; }
+    internal GuardedConstantReturn? GuardedReturn { get; init; }
     public byte CrDefiniteWriteMask { get; init; }
     public bool DefinitelyWritesXer { get; init; }
     public bool DefinitelyWritesCtr { get; init; }
@@ -55,24 +64,6 @@ public sealed record GuestAbiContract(
 
 public static class GuestAbiContractAnalyzer
 {
-    private readonly record struct RegisterSet(
-        uint Gpr, uint Fpr, byte Cr, bool Xer, bool Ctr, bool Lr, bool Fpscr, byte Gqr, byte Hid)
-    {
-        public static RegisterSet Empty => default;
-        public RegisterSet Union(RegisterSet other) =>
-            new(Gpr | other.Gpr, Fpr | other.Fpr, (byte)(Cr | other.Cr),
-                Xer || other.Xer, Ctr || other.Ctr, Lr || other.Lr,
-                Fpscr || other.Fpscr, (byte)(Gqr | other.Gqr), (byte)(Hid | other.Hid));
-        public RegisterSet Intersect(RegisterSet other) =>
-            new(Gpr & other.Gpr, Fpr & other.Fpr, (byte)(Cr & other.Cr),
-                Xer && other.Xer, Ctr && other.Ctr, Lr && other.Lr,
-                Fpscr && other.Fpscr, (byte)(Gqr & other.Gqr), (byte)(Hid & other.Hid));
-        public RegisterSet Except(RegisterSet other) =>
-            new(Gpr & ~other.Gpr, Fpr & ~other.Fpr, (byte)(Cr & ~other.Cr),
-                Xer && !other.Xer, Ctr && !other.Ctr, Lr && !other.Lr,
-                Fpscr && !other.Fpscr, (byte)(Gqr & ~other.Gqr), (byte)(Hid & ~other.Hid));
-    }
-
     public static GuestAbiContract Analyze(
         IrFunction function,
         IReadOnlyDictionary<uint, GuestAbiContract>? calleeContracts = null)
@@ -82,21 +73,36 @@ public static class GuestAbiContractAnalyzer
         // interprocedural round, and string-keyed dictionaries dominated it.
         var blockList = function.Blocks;
         var blockCount = blockList.Count;
-        var ordinals = new Dictionary<string, int>(blockCount, StringComparer.Ordinal);
+        var ordinals = new Dictionary<string, int>(blockCount, StringComparer.OrdinalIgnoreCase);
         for (var index = 0; index < blockCount; ++index)
         {
             ordinals.Add(blockList[index].Label, index);
         }
 
         var predecessors = new List<int>[blockCount];
+        var exits = new bool[blockCount];
         for (var index = 0; index < blockCount; ++index) predecessors[index] = new List<int>();
         for (var index = 0; index < blockCount; ++index)
         {
-            var successorCount = Successors(blockList[index], out var first, out var second);
-            if (successorCount >= 1 && ordinals.TryGetValue(first, out var firstOrdinal))
-                predecessors[firstOrdinal].Add(index);
-            if (successorCount == 2 && ordinals.TryGetValue(second, out var secondOrdinal))
-                predecessors[secondOrdinal].Add(index);
+            var block = blockList[index];
+            var successorCount = GuestStateLivenessAnalyzer.Successors(
+                block, index + 1 < blockCount ? blockList[index + 1].Label : null, out var first, out var second);
+            exits[index] = successorCount == 0;
+            if (successorCount >= 1)
+            {
+                if (ordinals.TryGetValue(first, out var firstOrdinal)) predecessors[firstOrdinal].Add(index);
+                else exits[index] = true;
+            }
+            if (successorCount == 2)
+            {
+                if (ordinals.TryGetValue(second, out var secondOrdinal)) predecessors[secondOrdinal].Add(index);
+                else exits[index] = true;
+            }
+            // The default dispatch may leave the frame. Listed cases also reach their target blocks.
+            if (block.Instructions.LastOrDefault() is IrJumpTable table)
+                foreach (var target in table.Cases)
+                    if (ordinals.TryGetValue(target.TargetLabel, out var caseOrdinal))
+                        predecessors[caseOrdinal].Add(index);
         }
 
         var definiteWritesByBlock = new RegisterSet[blockCount];
@@ -123,7 +129,8 @@ public static class GuestAbiContractAnalyzer
             {
                 var blockPredecessors = predecessors[index];
                 RegisterSet incoming;
-                if (blockList[index].Label == function.EntryLabel || blockPredecessors.Count == 0)
+                if (blockList[index].Label.Equals(function.EntryLabel, StringComparison.OrdinalIgnoreCase) ||
+                    blockPredecessors.Count == 0)
                 {
                     incoming = RegisterSet.Empty;
                 }
@@ -182,9 +189,7 @@ public static class GuestAbiContractAnalyzer
         var sawExitBlock = false;
         for (var index = 0; index < blockCount; ++index)
         {
-            var successorCount = Successors(blockList[index], out var first, out var second);
-            if ((successorCount >= 1 && ordinals.ContainsKey(first)) ||
-                (successorCount == 2 && ordinals.ContainsKey(second)))
+            if (!exits[index])
                 continue;
             definiteWrites = sawExitBlock ? definiteWrites.Intersect(definiteOut[index]) : definiteOut[index];
             sawExitBlock = true;
@@ -228,33 +233,6 @@ public static class GuestAbiContractAnalyzer
         };
     }
 
-    /// <summary>
-    /// Successor count (0, 1, or 2) and labels for <paramref name="block"/>; count-plus-out-params
-    /// keeps the CFG walk allocation-free.
-    /// </summary>
-    private static int Successors(IrBasicBlock block, out string first, out string second)
-    {
-        var instructions = block.Instructions;
-        var terminator = instructions.Count == 0 ? null : instructions[instructions.Count - 1];
-        if (terminator is IrBranch branch)
-        {
-            first = branch.TrueLabel;
-            second = branch.FalseLabel;
-            return 2;
-        }
-
-        if (terminator is IrJump jump)
-        {
-            first = jump.TargetLabel;
-            second = string.Empty;
-            return 1;
-        }
-
-        first = string.Empty;
-        second = string.Empty;
-        return 0;
-    }
-
     private static RegisterSet Reads(
         IrInstruction instruction,
         IReadOnlyDictionary<uint, GuestAbiContract>? calleeContracts)
@@ -293,13 +271,14 @@ public static class GuestAbiContractAnalyzer
                 {
                     // A decoded call carries the volatile ABI registers as generic IR arguments;
                     // once the callee has a contract, only state it actually consumes is a real read.
-                    result = result.Union(ContractReads(callee));
+                    result = result.Union(RegisterSet.FromContractReads(callee));
                 }
                 else if (GuestTargetParser.TryParseAddress(value.Target, out var readThunkAddress) &&
-                    TryGetInlineThunk(readThunkAddress, out var readThunk, out var readStart) &&
-                    readThunk is InlineThunkKind.SaveGpr or InlineThunkKind.SaveFpr)
+                    TryGetInlineThunk(readThunkAddress, out var readThunk, out var readStart))
                 {
-                    AddRegisterRangeToTop(ref result, readThunk == InlineThunkKind.SaveGpr, readStart);
+                    Add(ref result, "r11");
+                    if (readThunk is InlineThunkKind.SaveGpr or InlineThunkKind.SaveFpr)
+                        AddRegisterRangeToTop(ref result, readThunk == InlineThunkKind.SaveGpr, readStart);
                 }
                 else if (!GuestTargetParser.TryParseAddress(value.Target, out _))
                 {
@@ -314,22 +293,17 @@ public static class GuestAbiContractAnalyzer
                     foreach (var argument in value.Arguments) AddValue(ref result, argument);
                 }
                 break;
-            case IrIndirectCall value:
-                AddValue(ref result, value.Target);
-                foreach (var argument in value.Arguments) AddValue(ref result, argument);
-                result = result.Union(FullState);
-                break;
-            case IrIndirectJump value:
-                AddValue(ref result, value.Target);
-                result = result.Union(FullState);
-                break;
+            case IrIndirectCall or IrIndirectJump: return RegisterSet.Full;
             case IrSetCrField value:
                 AddValue(ref result, value.Left);
                 AddValue(ref result, value.Right);
                 // Integer comparisons copy XER.SO into the CR field.
                 result = result with { Xer = true };
                 break;
-            case IrPhi value: foreach (var source in value.Sources.Values) Add(ref result, source); break;
+            // Versions of one hardware register share a local. A phi neither consumes nor writes that local.
+            case IrPhi value when !GuestStateLivenessAnalyzer.IsCoalescedPhi(value):
+                foreach (var source in value.Sources.Values) Add(ref result, source);
+                break;
             case IrBranch value:
                 Add(ref result, value.ConditionRegister);
                 result = result.Union(SpecialRegistersInRawExpression(value.ConditionRegister));
@@ -378,8 +352,8 @@ public static class GuestAbiContractAnalyzer
                 if (GuestTargetParser.TryParseAddress(value.Target, out var directTarget) &&
                     calleeContracts?.TryGetValue(directTarget, out var callee) == true)
                 {
-                    possibleOnly = ContractWrites(callee);
-                    definiteOnly = ContractDefiniteWrites(callee);
+                    possibleOnly = RegisterSet.FromContractWrites(callee);
+                    definiteOnly = RegisterSet.FromContractDefiniteWrites(callee);
                 }
                 else if (GuestTargetParser.TryParseAddress(value.Target, out var writeThunkAddress) &&
                     TryGetInlineThunk(writeThunkAddress, out var writeThunk, out var writeStart) &&
@@ -394,16 +368,14 @@ public static class GuestAbiContractAnalyzer
                     possibleOnly = HiddenWrites(helperEffect);
                 }
                 break;
-            case IrIndirectCall value:
-                Add(ref shared, value.Destination);
-                shared = shared.Union(FullState);
-                break;
             case IrSetCrField value:
                 shared = shared with { Cr = (byte)(shared.Cr | (1 << value.FieldIndex)) };
                 break;
-            case IrPhi value: Add(ref shared, value.Destination); break;
-            case IrUndefined:
-                shared = FullState;
+            case IrPhi value when !GuestStateLivenessAnalyzer.IsCoalescedPhi(value):
+                Add(ref shared, value.Destination);
+                break;
+            case IrIndirectCall or IrUndefined:
+                shared = RegisterSet.Full;
                 break;
         }
 
@@ -444,30 +416,6 @@ public static class GuestAbiContractAnalyzer
     private static RegisterSet HiddenWrites(GuestHelperEffect effect) =>
         new(effect.GprWriteMask, effect.FprWriteMask, effect.CrWriteMask,
             effect.WritesXer, effect.WritesCtr, effect.WritesLr, false, 0, 0);
-
-    private static RegisterSet ContractReads(GuestAbiContract contract) =>
-        new(contract.GprReadBeforeWriteMask, contract.FprReadBeforeWriteMask,
-            contract.CrReadBeforeWriteMask, contract.ReadsXerBeforeWrite,
-            contract.ReadsCtrBeforeWrite, contract.ReadsLrBeforeWrite,
-            contract.ReadsFpscrBeforeWrite, contract.GqrReadBeforeWriteMask,
-            contract.HidReadBeforeWriteMask);
-
-    private static RegisterSet ContractWrites(GuestAbiContract contract) =>
-        new(contract.GprPossibleWriteMask, contract.FprPossibleWriteMask,
-            contract.CrPossibleWriteMask, contract.MayWriteXer,
-            contract.MayWriteCtr, contract.MayWriteLr,
-            contract.MayWriteFpscr, contract.GqrPossibleWriteMask,
-            contract.HidPossibleWriteMask);
-
-    private static RegisterSet ContractDefiniteWrites(GuestAbiContract contract) =>
-        new(contract.GprDefiniteWriteMask, contract.FprDefiniteWriteMask,
-            contract.CrDefiniteWriteMask, contract.DefinitelyWritesXer,
-            contract.DefinitelyWritesCtr, contract.DefinitelyWritesLr,
-            contract.DefinitelyWritesFpscr, contract.GqrDefiniteWriteMask,
-            contract.HidDefiniteWriteMask);
-
-    private static RegisterSet FullState =>
-        new(uint.MaxValue, uint.MaxValue, byte.MaxValue, true, true, true, true, byte.MaxValue, byte.MaxValue);
 
     private static RegisterSet Register(string? name)
     {
@@ -520,7 +468,7 @@ public static class GuestAbiContractAnalyzer
         return name[..underscore];
     }
 
-    private static RegisterSet SpecialRegistersInRawExpression(string expression) =>
+    internal static RegisterSet SpecialRegistersInRawExpression(string expression) =>
         new(
             0,
             0,

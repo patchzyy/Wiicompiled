@@ -89,8 +89,9 @@ protected:
 TEST(GxWorkerLayout, SharedRingStateKeepsItsOwnCacheLines) {
     const auto line = [](const void* p) { return reinterpret_cast<uintptr_t>(p) / 64; };
     const auto& s = GxWorker::detail::g_ringState;
-    const std::array<uintptr_t, 7> lines{line(&s.ring), line(&s.head), line(&s.tail), line(&s.consumerWaiting),
-                                         line(&s.waitTarget), line(&s.headMutex), line(&s.tailMutex)};
+    const auto& flags = GxWorker::detail::g_flags;
+    const std::array<uintptr_t, 8> lines{line(&s.ring), line(&s.head), line(&s.tail), line(&s.consumerWaiting),
+                                         line(&s.waitTarget), line(&s.headMutex), line(&s.tailMutex), line(&flags)};
     for (size_t i = 0; i < lines.size(); ++i) {
         for (size_t j = i + 1; j < lines.size(); ++j) {
             EXPECT_NE(lines[i], lines[j]) << i << " and " << j;
@@ -98,12 +99,15 @@ TEST(GxWorkerLayout, SharedRingStateKeepsItsOwnCacheLines) {
     }
     // Every producer field sits on the producer line(s), before the head.
     for (const void* p : {static_cast<const void*>(&s.write), static_cast<const void*>(&s.published),
-                          static_cast<const void*>(&s.tailSeen), static_cast<const void*>(&s.fifoUsed),
+                          static_cast<const void*>(&s.contiguousEnd), static_cast<const void*>(&s.fifoUsed),
                           static_cast<const void*>(&s.fifoBytes)}) {
         EXPECT_LT(line(p), line(&s.head));
     }
     EXPECT_EQ(reinterpret_cast<uintptr_t>(&s) % 64, 0u);
     EXPECT_EQ(sizeof(s) % 64, 0u);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(&flags) % 64, 0u);
+    EXPECT_EQ(sizeof(flags), 64u);
+    EXPECT_EQ(&GxWorker::detail::g_active, &flags.active);
     EXPECT_EQ(&GxWorker::g_tail, &s.tail);
     EXPECT_EQ(&GxWorker::g_headMutex, &s.headMutex);
 }
@@ -176,10 +180,12 @@ void CheckWorkSubmittedByCallback(bool syncInsideCallback) {
     g_service = [&] {
         if (++callbacks == 1) {
             GxWorker::Submit([&] { ++completed; });
+            GxWorker::FifoWrite(0x61, 1);
             gate.Open();
             if (syncInsideCallback) {
                 GxWorker::Sync();
                 EXPECT_EQ(completed.load(), 2u);
+                EXPECT_EQ(g_fifoReplay.size(), 1u);
             }
         }
     };
@@ -194,6 +200,7 @@ void CheckWorkSubmittedByCallback(bool syncInsideCallback) {
     watchdog.join();
     EXPECT_GE(callbacks, 1u);
     EXPECT_EQ(completed.load(), 2u);
+    EXPECT_EQ(g_fifoReplay, (std::vector<std::pair<uint32_t, uint32_t>>{{0x61, 1}}));
     GxWorker::SetWaitCallback(nullptr);
     GxWorker::Publish();
     GxWorker::Sync();
@@ -323,6 +330,31 @@ TEST_F(GxWorkerTest, FifoWrapPublishesOnlyCompleteRecords) {
     expected.emplace_back(0xAB, 1);
     expected.insert(expected.end(), burst.size(), byte);
     EXPECT_EQ(g_fifoReplay, expected);
+}
+
+TEST_F(GxWorkerTest, FullRingReservationWaitsForWrapBeforeReusingStorage) {
+    using namespace GxWorker;
+    if (g_write % kCapacity == 0) {
+        Submit([] {});
+    }
+    Sync();
+    const uint64_t start = g_write + kCapacity - g_write % kCapacity;
+    constexpr size_t payloadBytes = kCapacity - kHeaderSize;
+    auto* bytes = static_cast<uint8_t*>(detail::Reserve(payloadBytes, [](void* payload) {
+        const auto* data = static_cast<const uint8_t*>(payload);
+        EXPECT_EQ(data[0], 0x12);
+        EXPECT_EQ(data[payloadBytes - 1], 0x34);
+    }));
+    EXPECT_EQ(g_head.load(), start);
+    EXPECT_EQ(g_tail.load(), start);
+    EXPECT_EQ(g_write, start + kCapacity);
+    EXPECT_EQ(g_contiguousEnd, g_write);
+    bytes[0] = 0x12;
+    bytes[payloadBytes - 1] = 0x34;
+    detail::Commit();
+    FifoWrite(0xAB, 1);
+    Sync();
+    EXPECT_EQ(g_fifoReplay, (std::vector<std::pair<uint32_t, uint32_t>>{{0xAB, 1}}));
 }
 
 TEST_F(GxWorkerTest, FifoKeepsOrderAcrossFlushesAndLargeBursts) {

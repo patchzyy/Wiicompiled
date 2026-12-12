@@ -79,6 +79,37 @@ public sealed class StateFreePsqGqrCodeGenTests
     }
 
     [Theory]
+    [InlineData("r1", 296, "PPC_PsqStKnown_00000000", 0, 0, true)]
+    [InlineData("r1", -32768, "PPC_PsqStKnown_00000000", 0, 0, true)]
+    [InlineData("r1", 32760, "PPC_PsqStKnown_00000000", 0, 0, true)]
+    [InlineData("r1", 32761, "PPC_PsqStKnown_00000000", 0, 0, false)]
+    [InlineData("r1", -32769, "PPC_PsqStKnown_00000000", 0, 0, false)]
+    [InlineData("r4", 296, "PPC_PsqStKnown_00000000", 0, 0, false)]
+    [InlineData("r1", 296, "PPC_PsqStKnown_00000000", 1, 0, false)]
+    [InlineData("r1", 296, "PPC_PsqStKnown_00000004", 0, 0, false)]
+    [InlineData("r1", 296, "PPC_PsqStKnownGuarded_00000000", 0, 0, false)]
+    [InlineData("r1", 296, "PPC_PsqStKnown_00000000", 0, 1, false)]
+    public void OnlyProvenFloatPairStackSavesUseTheDisplacementHelper(
+        string source, int displacement, string target, int w, int i, bool expected)
+    {
+        var function = new IrFunction("psq_save", "entry", [new IrBasicBlock("entry", [
+            new IrBinary("slot", IrValue.Register(source), IrValue.Imm(displacement), "add"),
+            new IrCall(string.Empty, target,
+                [IrValue.Register("slot"), IrValue.Register("f31"), IrValue.Imm(w), IrValue.Imm(i)]),
+            new IrReturn(null)
+        ])]);
+        var code = new CxxLinearCodeGenerator().Emit(0x80001000,
+            new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+            new RepresentationEnvironment());
+
+        if (expected)
+            Assert.Contains($"PpcStorePairPsqFloatStackFromScalarDInline<{displacement}>(slot", code, StringComparison.Ordinal);
+        else
+            Assert.DoesNotContain("PpcStorePairPsqFloatStackFromScalarDInline", code, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void StateFreeKnownStoreOfAScalarFprDropsTheContext(bool stack)

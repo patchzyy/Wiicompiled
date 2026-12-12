@@ -8,6 +8,8 @@ public sealed class ListTranslationInputsTests
     public void ListCoversEveryFileTheBaseTranslationOpensExceptTheDiscPins()
     {
         using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        var catalog = Path.Combine(workspace.Root, "runtime", "include", "guest_abi", "native_cpu_calls.inc");
+        File.WriteAllText(catalog, "// no pure entries");
         // A serialized native index makes translation open it as well as the sources it digests.
         workspace.RunChecked(["emit-native-index", "--project", workspace.Project,
             "--native-source-dir", Path.Combine(workspace.Root, "runtime", "src"),
@@ -38,6 +40,7 @@ public sealed class ListTranslationInputsTests
                      Path.Combine(workspace.Root, "runtime", "native-index.json"),
                      Path.Combine(workspace.Root, "runtime", "src", "hle", "stub.cpp"),
                      Path.Combine(workspace.Root, "runtime", "include", "guest_abi", "guest_versions.inc"),
+                     catalog
                  })
         {
             Assert.Contains(expected, listed);
@@ -80,6 +83,7 @@ public sealed class ListTranslationInputsTests
         foreach (var name in new[] { "recomp.yml", "MAP.txt", "region_port.json", "data_addresses.txt" })
             Assert.Contains(Path.Combine(repository, "projects", "mkwii-ntsc-u", name), lines);
         Assert.Contains(Path.Combine(repository, "runtime", "include", "guest_abi", "guest_versions.inc"), lines);
+        Assert.Contains(Path.Combine(repository, "runtime", "include", "guest_abi", "native_cpu_calls.inc"), lines);
         Assert.Contains(lines, line => line.StartsWith(Path.Combine(repository, "runtime", "src") + Path.DirectorySeparatorChar, StringComparison.Ordinal));
         Assert.DoesNotContain(lines, line => line.EndsWith("main.dol", StringComparison.OrdinalIgnoreCase) ||
                                              line.EndsWith("StaticR.rel", StringComparison.OrdinalIgnoreCase));

@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using Translator.Core.Analysis;
+using Translator.Core.Analysis.Ssa;
+using Translator.Core.Ir;
 
 namespace Translator.Core.CodeGen;
 
@@ -37,6 +39,8 @@ public sealed partial class CxxLinearCodeGenerator
         private readonly bool _conservative;
         private Dictionary<string, BlockSummary>? _blocks;
         private Dictionary<string, DirtySet>? _blockIn;
+        private Dictionary<string, LoopEntryFlush>? _loopEntries;
+        private Dictionary<string, uint>? _returnFlushes;
         private BlockSummary? _activeBlock;
         private DirtySet _activeIn;
         private string? _edgeTarget;
@@ -109,6 +113,7 @@ public sealed partial class CxxLinearCodeGenerator
         private sealed class BlockSummary
         {
             public Transfer Transfer;
+            public uint GprWrites;
             public readonly List<(string Target, DirtySet Gen)> Edges = new();
         }
 
@@ -122,7 +127,7 @@ public sealed partial class CxxLinearCodeGenerator
         public static RegisterResidency CreateRecorder(string? entryLabel = null, bool conservative = false) =>
             new(true, entryLabel, conservative) { _blocks = new Dictionary<string, BlockSummary>(StringComparer.OrdinalIgnoreCase) };
 
-        public RegisterResidency Snapshot()
+        public RegisterResidency Snapshot(IrCfg? cfg, uint exitGprs)
         {
             var snapshot = new RegisterResidency(false, _entryLabel, _conservative);
             snapshot._gprs.UnionWith(_gprs);
@@ -136,9 +141,125 @@ public sealed partial class CxxLinearCodeGenerator
             snapshot._writesCtr = _writesCtr;
             snapshot._writesXer = _writesXer;
             snapshot._blocks = _blocks;
-            snapshot._blockIn = SolveDirtyEntryStates(snapshot.WrittenSet());
+            var written = snapshot.WrittenSet();
+            if (cfg is not null && !_conservative && written.Gpr != 0)
+                snapshot.PlanLoopEntryFlushes(cfg, written.Gpr);
+            snapshot._blockIn = snapshot.SolveDirtyEntryStates(written);
+            if (cfg is not null && snapshot._blockIn is not null && (written.Gpr & exitGprs) != 0)
+                snapshot.PlanReturnFlushes(cfg, exitGprs);
             return snapshot;
         }
+
+        // Publish a value on its only dirty incoming edge. This avoids both an
+        // entry load and a redundant store on the other paths to a shared return.
+        private void PlanReturnFlushes(IrCfg cfg, uint exitGprs)
+        {
+            foreach (var (label, block) in cfg.Blocks)
+            {
+                if (block.Instructions.LastOrDefault() is not IrReturn ||
+                    !_blocks!.TryGetValue(label, out var summary) || summary.Edges.Count != 0 ||
+                    !_blockIn!.TryGetValue(label, out var input) ||
+                    (input.Gpr & exitGprs & ~summary.GprWrites) == 0)
+                    continue;
+                var incoming = cfg.Predecessors(label);
+                if (incoming.Count < 2 || block.Instructions.Any(static i =>
+                        i is not (IrAssign or IrBinary or IrPhi or IrComment or IrTracePpc or IrReturn)))
+                    continue;
+
+                uint seen = 0, repeated = 0;
+                foreach (var from in incoming)
+                {
+                    var dirty = _blocks[from].Transfer.Apply(_blockIn[from]).Gpr;
+                    repeated |= seen & dirty;
+                    seen |= dirty;
+                }
+                var publish = input.Gpr & exitGprs & seen & ~repeated & ~summary.GprWrites;
+                if (publish == 0) continue;
+                (_returnFlushes ??= new(StringComparer.OrdinalIgnoreCase))[label] = publish;
+                input.Gpr &= ~publish;
+                _blockIn[label] = input;
+            }
+        }
+
+        private sealed record LoopEntryFlush(HashSet<string> Loop, uint GprMask);
+
+        // A loop's first indirect call publishes incoming values. Subsequent calls reload
+        // them, so GPRs the loop never writes remain clean for every later iteration.
+        private void PlanLoopEntryFlushes(IrCfg cfg, uint written)
+        {
+            HashSet<string>? processed = null;
+            foreach (var (label, block) in cfg.Blocks)
+            {
+                if (processed?.Contains(label) == true ||
+                    !block.Instructions.Any(static instruction => instruction is IrIndirectCall))
+                    continue;
+
+                var loop = Reachable(label, cfg.Successors);
+                if (!cfg.Predecessors(label).Any(loop.Contains)) continue;
+                loop.IntersectWith(Reachable(label, cfg.Predecessors));
+                (processed ??= new(StringComparer.OrdinalIgnoreCase)).UnionWith(loop);
+                if (loop.Contains(cfg.Entry)) continue;
+
+                var invariant = written;
+                string? header = null;
+                foreach (var member in loop)
+                {
+                    invariant &= ~_blocks![member].GprWrites;
+                    if (!cfg.Predecessors(member).Any(from => !loop.Contains(from))) continue;
+                    if (header is not null)
+                    {
+                        invariant = 0;
+                        break;
+                    }
+                    header = member;
+                }
+                if (header is null || invariant == 0 || !CanPublishOnLoopEntry(cfg, loop)) continue;
+                (_loopEntries ??= new(StringComparer.OrdinalIgnoreCase))[header] = new(loop, invariant);
+            }
+
+            static HashSet<string> Reachable(string root, Func<string, IReadOnlyList<string>> edges)
+            {
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var pending = new Stack<string>();
+                pending.Push(root);
+                while (pending.TryPop(out var label))
+                    if (seen.Add(label))
+                        foreach (var next in edges(label)) pending.Push(next);
+                return seen;
+            }
+        }
+
+        // Check the whole loop and its exit paths up to the next full boundary. In
+        // particular a zero-trip exit must not reach a helper or a possible MMIO store first.
+        private static bool CanPublishOnLoopEntry(IrCfg cfg, HashSet<string> loop)
+        {
+            var pending = new Stack<string>(loop);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            while (pending.TryPop(out var label))
+            {
+                if (!seen.Add(label)) continue;
+                var synchronized = false;
+                foreach (var instruction in cfg.Blocks[label].Instructions)
+                {
+                    if (instruction is IrIndirectCall or IrIndirectJump or IrReturn)
+                    {
+                        synchronized = true;
+                        if (!loop.Contains(label)) break;
+                    }
+                    else if (instruction is not (IrAssign or IrBinary or IrLoad or IrResolvedLoad or
+                             IrResolvedLoadPair or IrResolveGuestMemoryRange or IrSetCrField or
+                             IrPhi or IrBranch or IrJump or IrComment or IrTracePpc))
+                        return false;
+                }
+                if (!synchronized || loop.Contains(label))
+                    foreach (var next in cfg.Successors(label)) pending.Push(next);
+            }
+            return true;
+        }
+
+        private uint LoopEntryGprMask(string from, string target) =>
+            _loopEntries is not null && _loopEntries.TryGetValue(target, out var entry) && !entry.Loop.Contains(from)
+                ? entry.GprMask : 0;
 
         private DirtySet WrittenSet()
         {
@@ -180,7 +301,9 @@ public sealed partial class CxxLinearCodeGenerator
                     foreach (var (target, edgeGen) in block.Edges)
                     {
                         if (!ins.TryGetValue(target, out var current)) continue;
-                        var merged = DirtySet.Or(current, DirtySet.Or(output, edgeGen));
+                        var arrival = DirtySet.Or(output, edgeGen);
+                        arrival.Gpr &= ~LoopEntryGprMask(label, target);
+                        var merged = DirtySet.Or(current, arrival);
                         if (!merged.Equals(current))
                         {
                             ins[target] = merged;
@@ -212,9 +335,11 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         /// <summary>Writes made while a CFG edge's normalization is emitted belong to that edge only.</summary>
-        public void BeginEdge(string target)
+        public void BeginEdge(StringBuilder sb, string pad, string from, string target)
         {
             if (_activeBlock is null) return;
+            var flush = LoopEntryGprMask(from, target) | (_returnFlushes?.GetValueOrDefault(target) ?? 0);
+            if (flush != 0) AppendGprStores(sb, pad, flush & CurrentDirty().Gpr);
             _edgeTarget = target;
             _edgeGen = default;
         }
@@ -262,6 +387,7 @@ public sealed partial class CxxLinearCodeGenerator
         private void NoteWrite(DirtySet written)
         {
             if (_activeBlock is null) return;
+            if (_recording) _activeBlock.GprWrites |= written.Gpr;
             if (_edgeTarget is not null) _edgeGen = DirtySet.Or(_edgeGen, written);
             else _activeBlock.Transfer.Write(written);
         }
@@ -421,6 +547,13 @@ public sealed partial class CxxLinearCodeGenerator
         public void AppendFlush(StringBuilder sb, string pad, ResidencyBoundarySync sync) =>
             AppendFlush(sb, pad, sync, leavesFrame: false);
 
+        private void AppendGprStores(StringBuilder sb, string pad, uint mask)
+        {
+            foreach (var gpr in _writtenGprs)
+                if ((mask & (1u << gpr)) != 0)
+                    sb.Append(pad).Append("ctx->gpr[").Append(gpr).Append("] = ").Append(GprLocal(gpr)).AppendLine(";");
+        }
+
         /// <summary>
         /// Writes back the registers that are both dirty and in the boundary's flush set. A flush that stays in
         /// this frame (<paramref name="leavesFrame"/> false) leaves them clean afterwards; one that returns or
@@ -431,9 +564,7 @@ public sealed partial class CxxLinearCodeGenerator
             var dirty = CurrentDirty();
             if (!_recording)
             {
-                foreach (var gpr in _writtenGprs)
-                    if (sync.FlushesGpr(gpr) && (dirty.Gpr & (1u << gpr)) != 0)
-                        sb.Append(pad).Append("ctx->gpr[").Append(gpr).Append("] = ").Append(GprLocal(gpr)).AppendLine(";");
+                AppendGprStores(sb, pad, sync.FlushGprMask & dirty.Gpr);
                 foreach (var fpr in _writtenFprs)
                     if (sync.FlushesFpr(fpr) && (dirty.Fpr & (1u << fpr)) != 0)
                         sb.Append(pad).Append("ctx->fpr[").Append(fpr).Append("] = ").Append(FprLocal(fpr)).AppendLine(";");
@@ -463,7 +594,8 @@ public sealed partial class CxxLinearCodeGenerator
             if (sync.ReloadsCr) reloaded.Flags |= CrBit;
             if (sync.ReloadsCtr) reloaded.Flags |= CtrBit;
             if (sync.ReloadsXer) reloaded.Flags |= XerBit;
-            NoteWrite(DirtySet.AndNot(CallbackClobberable, reloaded));
+            if (!sync.IsCallbackFreeLeaf)
+                NoteWrite(DirtySet.AndNot(CallbackClobberable, reloaded));
             NoteClean(reloaded);
             if (_recording) return;
             foreach (var gpr in _gprs)
@@ -493,7 +625,8 @@ public sealed partial class CxxLinearCodeGenerator
         bool ReloadsCr,
         bool ReloadsCtr,
         bool FlushesXer = false,
-        bool ReloadsXer = false)
+        bool ReloadsXer = false,
+        bool IsCallbackFreeLeaf = false)
     {
         public static ResidencyBoundarySync Full { get; } = new(
             uint.MaxValue, uint.MaxValue, true, true,
@@ -516,7 +649,6 @@ public sealed partial class CxxLinearCodeGenerator
             FlushesXer: true,
             ReloadsXer: false);
 
-        public bool FlushesGpr(int index) => (FlushGprMask & (1u << index)) != 0;
         public bool FlushesFpr(int index) => (FlushFprMask & (1u << index)) != 0;
         public bool ReloadsGpr(int index) => (ReloadGprMask & (1u << index)) != 0;
         public bool ReloadsFpr(int index) => (ReloadFprMask & (1u << index)) != 0;
@@ -589,22 +721,23 @@ public sealed partial class CxxLinearCodeGenerator
         /// <see cref="FromCalleeContract"/> narrowed by what this caller can still observe after the call.
         /// A register no later instruction or exit reads is neither reloaded nor, unless the callee reads it,
         /// flushed: its local stays stale but is overwritten before anything looks at it. A live GPR or CTR
-        /// the callee overwrites on every path skips the flush that only guarded its no-write path. FPRs and
-        /// the packed CR keep that flush, since a scalar write or one CR field leaves the rest of the old value.
+        /// the callee overwrites on every path skips the flush that only guarded its no-write path. Only
+        /// a proven full-width write can do the same for an FPR, since scalar writes can retain PS1.
         /// r1 and XER are flushed at every call whether live or not, so they keep the contract-driven reload:
         /// a stale local would otherwise be marked dirty and published over the callee's value at the next call.
         /// </summary>
         public static ResidencyBoundarySync FromCalleeContract(GuestAbiContract contract, GuestStateMask liveAfter)
         {
             if (contract.HasFullSynchronizationFence) return Full;
-            var reloadGpr = contract.GprPossibleWriteMask & (liveAfter.Gpr | StackPointerFlushMask);
+            var reloadGpr = contract.GprPossibleWriteMask & (liveAfter.Gpr | StackPointerFlushMask) &
+                            ~contract.RestoredGprMask;
             var reloadFpr = contract.FprPossibleWriteMask & liveAfter.Fpr;
             var reloadsCr = (contract.CrPossibleWriteMask & liveAfter.Cr) != 0;
             var reloadsCtr = contract.MayWriteCtr && liveAfter.Ctr;
             return new ResidencyBoundarySync(
                 FlushGprMask: contract.GprReadBeforeWriteMask | (reloadGpr & ~contract.GprDefiniteWriteMask) |
                               StackPointerFlushMask,
-                FlushFprMask: contract.FprReadBeforeWriteMask | reloadFpr,
+                FlushFprMask: contract.FprReadBeforeWriteMask | (reloadFpr & ~contract.DefiniteFullFprWriteMask),
                 FlushesCr: contract.CrReadBeforeWriteMask != 0 || reloadsCr,
                 FlushesCtr: contract.ReadsCtrBeforeWrite || (reloadsCtr && !contract.DefinitelyWritesCtr),
                 ReloadGprMask: reloadGpr,
@@ -612,7 +745,8 @@ public sealed partial class CxxLinearCodeGenerator
                 ReloadsCr: reloadsCr,
                 ReloadsCtr: reloadsCtr,
                 FlushesXer: true,
-                ReloadsXer: contract.MayWriteXer);
+                ReloadsXer: contract.MayWriteXer,
+                IsCallbackFreeLeaf: contract.IsCallbackFreeLeaf);
         }
     }
 
@@ -621,6 +755,36 @@ public sealed partial class CxxLinearCodeGenerator
     /// </summary>
     [ThreadStatic]
     private static RegisterResidency? _activeResidency;
+
+    private static bool TryEmitResidentNativeCall(
+        StringBuilder sb, string pad, uint target, IReadOnlyDictionary<uint, GuestAbiContract> guestAbiContracts,
+        ResidencyBoundarySync sync)
+    {
+        if (_activeResidency is not { } residency || _directCallLiveAfter is null ||
+            !guestAbiContracts.TryGetValue(target, out var contract) ||
+            !contract.HasNativeGprSignature || !contract.IsCallbackFreeLeaf)
+            return false;
+
+        // The runtime's region-specific catalog decides whether this typed native is pure.
+        residency.BeginAlternatives();
+        var arguments = new List<string>
+        {
+            contract.GprPossibleWriteMask == 0 ? "nullptr" : "&" + residency.Gpr(3, written: true)
+        };
+        for (var gpr = 3; gpr <= 10; ++gpr)
+            if ((contract.GprReadBeforeWriteMask & (1u << gpr)) != 0)
+                arguments.Add(residency.Gpr(gpr, written: false));
+        sb.AppendLine($"{pad}if (!TryInvokeResidentNativeCpu<0x{target:X8}u>({string.Join(", ", arguments)})) {{");
+        residency.NextAlternative();
+        var inner = pad + "    ";
+        AppendFlush(sb, inner, sync);
+        RecordEmittedDirectCallTarget(target);
+        sb.AppendLine($"{inner}InvokeDirectCpu<0x{target:X8}u>(ctx);");
+        AppendReload(sb, inner, sync);
+        residency.EndAlternatives();
+        sb.AppendLine($"{pad}}}");
+        return true;
+    }
 
     private static void AppendFlush(StringBuilder sb, string pad)
     {
