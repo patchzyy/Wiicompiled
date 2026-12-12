@@ -124,7 +124,8 @@ template <uint32_t W, uint32_t I> static void Check() {
                     PsqTestMemory::accesses = 0;
                     PPC_PsqStGqrInline<W, I>(0, addr, value);
                     Require(PsqTestMemory::bytes == expectedBytes, "float GQR store");
-                    Require(PsqTestMemory::accesses == unsigned(checked), "float GQR store route");
+                    Require(PsqTestMemory::accesses == unsigned(W == 1u || checked), "float GQR store route");
+                    if (PsqTestMemory::accesses) Require(PsqTestMemory::address == addr && PsqTestMemory::width == width, "float GQR store address / width");
                 }
             }
             PsqTestMemory::bytes.fill(0xCD);
