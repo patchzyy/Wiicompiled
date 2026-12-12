@@ -27,7 +27,7 @@ public sealed class RelFile
     private readonly IReadOnlyList<RelImportEntry> _imports;
     private readonly uint _totalSize;
 
-    /// <summary>The only REL header surface any caller outside this file reads.</summary>
+    public uint FileSize => (uint)_raw.Length;
     public IReadOnlyList<RelSection> Sections { get; }
 
     public static RelFile Load(string path)

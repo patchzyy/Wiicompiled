@@ -2028,13 +2028,8 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     var sourceKamekCodeSha1 = SHA1.HashData(selected.CodeBlob);
     if (string.Equals(profile?.Name, "retro-rewind", StringComparison.OrdinalIgnoreCase))
     {
-        var corrected = pul.IsCombined && !string.Equals(region, "P", StringComparison.OrdinalIgnoreCase)
-            ? RetroRewindRegionPatches.CorrectUnportedUsHooks(selected, pul.SelectRegion("P"), project?.Identity.GameId, image.Value)
-            : selected;
-        if (!ReferenceEquals(corrected, selected))
-            Console.WriteLine("[translator] Moved Retro Rewind's unported PAL vtable hooks to their NTSC-U slots.");
-        var esrb = RetroRewindRegionPatches.ApplyUsEsrbSkip(corrected, project?.Identity.GameId, image.Value);
-        if (!ReferenceEquals(esrb, corrected))
+        var esrb = RetroRewindRegionPatches.ApplyUsEsrbSkip(selected, project?.Identity.GameId, image.Value);
+        if (!ReferenceEquals(esrb, selected))
             Console.WriteLine("[translator] Applied Retro Rewind's NTSC-U ESRB skip statically at 0x80604094.");
         selected = esrb;
     }
@@ -2084,7 +2079,8 @@ int RunTranslateModCore(string? outputDirectoryOverride)
         Console.WriteLine($"[translator] Retro WFC shared payload validated: {retroWfcLoweringPlan.StaticBytePatches.Count:N0} static byte patch(es), {retroWfcLoweringPlan.ExecutableHooks.Count:N0} executable hook(s), {retroWfcLoweringPlan.StaticPointers.Count:N0} static pointer(s).");
     }
 
-    var patchPlan = KamekPatchPlanner.Build(selected, baseManifest, moduleGuestBase);
+    var relFileSize = project is null ? 0u : relFile.Value?.FileSize ?? 0u;
+    var patchPlan = KamekPatchPlanner.Build(selected, baseManifest, moduleGuestBase, relFileSize);
     var continuationPlan = ContinuationPlanner.Build(selected, baseManifest, moduleGuestBase);
 
     if (patchPlan.Unsupported.Any())
