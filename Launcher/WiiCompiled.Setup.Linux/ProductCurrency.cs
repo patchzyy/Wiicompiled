@@ -396,10 +396,13 @@ internal static class ProductCurrencyProbe
             var resolved = RealPath(options.NativePrebuiltDir);
             var relative = resolved is null || !Directory.Exists(resolved) ? null : ProductCurrency.DirectoryInside(toolkitRoot, resolved);
             if (relative is null) { reason = "the native prebuilt package is not part of the toolkit"; return null; }
+            var links = LinkIdentity(toolkitRoot, resolved!);
+            if (links is null) { reason = "the native prebuilt package links outside the toolkit"; return null; }
             inputs["tool.native-prebuilt"] = relative;
+            inputs["tool.native-prebuilt.links"] = links;
         }
 
-        // The toolkit manifest covers a sysroot inside the toolkit, as long as none of its links lead outside.
+        // The toolkit manifest covers a sysroot inside the toolkit; its links are recorded separately.
         if (string.IsNullOrEmpty(options.Sysroot))
             inputs["tool.sysroot"] = ProductCurrency.None;
         else
@@ -408,8 +411,10 @@ internal static class ProductCurrencyProbe
             var resolved = RealPath(options.Sysroot);
             var relative = resolved is null || !Directory.Exists(resolved) ? null : ProductCurrency.DirectoryInside(toolkitRoot, resolved);
             if (relative is null) { reason = "the sysroot is not part of the toolkit"; return null; }
-            if (!LinksStayInside(toolkitRoot, resolved!)) { reason = "the sysroot links outside the toolkit"; return null; }
+            var links = LinkIdentity(toolkitRoot, resolved!);
+            if (links is null) { reason = "the sysroot links outside the toolkit"; return null; }
             inputs["tool.sysroot"] = relative;
+            inputs["tool.sysroot.links"] = links;
         }
 
         var toolkit = ProductCurrency.ToolkitIdentity(File.ReadAllBytes(manifestPath), required,
@@ -555,13 +560,15 @@ internal static class ProductCurrencyProbe
     }
 
     /// <summary>
-    /// True when every link reachable from <paramref name="directory"/> resolves inside <paramref name="root"/>.
-    /// The toolkit manifest lists regular files only, so a link leading outside it would go untracked.
+    /// A digest of every link reachable from <paramref name="directory"/> and where it leads, or null when
+    /// one leads outside <paramref name="root"/>. The toolkit manifest lists regular files only, so links
+    /// are not covered by it.
     /// </summary>
-    public static bool LinksStayInside(string root, string directory)
+    public static string? LinkIdentity(string root, string directory)
     {
         var pending = new Stack<string>([directory]);
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var lines = new List<string>();
         while (pending.TryPop(out var current))
         {
             if (!seen.Add(current)) continue;
@@ -573,11 +580,15 @@ internal static class ProductCurrencyProbe
                     continue;
                 }
                 var resolved = RealPath(entry.FullName);
-                if (resolved is null || ProductCurrency.DirectoryInside(root, resolved) is null) return false;
-                if (Directory.Exists(resolved)) pending.Push(resolved);
+                var target = resolved is null ? null : ProductCurrency.DirectoryInside(root, resolved);
+                var link = ProductCurrency.DirectoryInside(root, entry.FullName.Replace('\\', '/'));
+                if (target is null || link is null) return null;
+                lines.Add(link + "\t" + target + "\n");
+                if (Directory.Exists(resolved)) pending.Push(resolved!);
             }
         }
-        return true;
+        lines.Sort(StringComparer.Ordinal);
+        return ProductCurrency.Sha256Hex(Encoding.UTF8.GetBytes(string.Concat(lines)));
     }
 
     /// <summary>

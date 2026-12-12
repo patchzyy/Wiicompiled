@@ -358,12 +358,19 @@ internal static class ProductCurrencySelfTest
             Directory.CreateSymbolicLink(Path.Combine(toolkit, "lib", "loop"), "..");
             var realToolkit = ProductCurrencyProbe.RealPath(toolkit)!;
             var sysroot = realToolkit + "/sysroot";
-            Check("sysroot: links inside the toolkit", ProductCurrencyProbe.LinksStayInside(realToolkit, sysroot));
-            Directory.CreateSymbolicLink(Path.Combine(toolkit, "lib", "outside"), Path.Combine(root, "real"));
-            Check("sysroot: link through the toolkit to outside", !ProductCurrencyProbe.LinksStayInside(realToolkit, sysroot));
-            Directory.Delete(Path.Combine(toolkit, "lib", "outside"));
+            var links = ProductCurrencyProbe.LinkIdentity(realToolkit, sysroot);
+            Check("links: inside the toolkit", links is not null);
+            Check("links: stable", ProductCurrencyProbe.LinkIdentity(realToolkit, sysroot) == links);
+            Directory.CreateDirectory(Path.Combine(toolkit, "lib2"));
+            Directory.Delete(Path.Combine(toolkit, "sysroot", "usr", "lib"));
+            Directory.CreateSymbolicLink(Path.Combine(toolkit, "sysroot", "usr", "lib"), "../../lib2");
+            var retargeted = ProductCurrencyProbe.LinkIdentity(realToolkit, sysroot);
+            Check("links: retargeted link changes the identity", retargeted is not null && retargeted != links);
+            Directory.CreateSymbolicLink(Path.Combine(toolkit, "lib2", "outside"), Path.Combine(root, "real"));
+            Check("links: link through the toolkit to outside", ProductCurrencyProbe.LinkIdentity(realToolkit, sysroot) is null);
+            Directory.Delete(Path.Combine(toolkit, "lib2", "outside"));
             File.CreateSymbolicLink(Path.Combine(toolkit, "sysroot", "usr", "dangling"), "nope");
-            Check("sysroot: dangling link", !ProductCurrencyProbe.LinksStayInside(realToolkit, sysroot));
+            Check("links: dangling link", ProductCurrencyProbe.LinkIdentity(realToolkit, sysroot) is null);
         }
         finally
         {
