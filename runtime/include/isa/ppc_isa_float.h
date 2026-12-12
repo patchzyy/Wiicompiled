@@ -92,7 +92,9 @@ using PpcPairVec = float32x2_t;
 inline PpcPairVec PpcPsToM128Inline(double value)
 {
 #if defined(__x86_64__)
-    return _mm_castpd_ps(_mm_set_sd(value));
+    // Paired operations consume only the low two lanes.
+    const __m128d pair = _mm_set_sd(value);
+    return _mm_castpd_ps(__builtin_shufflevector(pair, pair, 0, -1));
 #elif defined(__aarch64__)
     return vreinterpret_f32_f64(vdup_n_f64(value));
 #endif
@@ -191,7 +193,7 @@ inline bool MkwHostNiActiveInline() noexcept
     return g_mkwHostNiActive;
 }
 
-inline float PpcForceSingleValueSlowInline(double value)
+MKW_PPC_COLD_LEAF inline float PpcForceSingleValueSlowInline(double value)
 {
     // FPSCR[NI] flushes an exact pre-round single-subnormal even when rounding would promote it
     // to the smallest normal. g_mkwNiFlushThreshold (2^-126 active, 0.0 inactive) turns the
@@ -216,6 +218,12 @@ inline float PpcForceSingleValueSlowInline(double value)
 #endif
 }
 
+inline bool PpcNeedsNiRecheckInline(float value)
+{
+    // Drop the sign and exclude both zeros with one scaled subtraction.
+    return (PpcBitCastToU32Inline(value) << 1) - 2u < 0x01000000u;
+}
+
 inline float PpcForceSingleValueInline(double value)
 {
     // Convert first and take the exact pre-round check above only for a +-FLT_MIN or subnormal
@@ -223,18 +231,21 @@ inline float PpcForceSingleValueInline(double value)
     // smaller one past FLT_MIN), +-0 is what the flush produces anyway, and NaN/infinity never
     // flush, so every other result matches. This keeps the mask off each single op's dependency chain.
     const float converted = static_cast<float>(value);
-    if ((PpcBitCastToU32Inline(converted) & 0x7FFFFFFFu) - 1u < 0x00800000u) [[unlikely]]
+    if (PpcNeedsNiRecheckInline(converted)) [[unlikely]]
         return PpcForceSingleValueSlowInline(value);
     return converted;
 }
 
+MKW_PPC_COLD_LEAF inline float PpcFlushSubnormalForNi(float value)
+{
+    return MkwHostNiActiveInline() ? PpcBitCastToFloatInline(PpcBitCastToU32Inline(value) & 0x80000000u) : value;
+}
+
 inline float PpcFlushSingleForNiInline(float value)
 {
-    if (!MkwHostNiActiveInline())
-        return value;
-    const uint32_t bits = PpcBitCastToU32Inline(value);
-    if ((bits & 0x7FFFFFFFu) < 0x00800000u) [[unlikely]]
-        return PpcBitCastToFloatInline(bits & 0x80000000u);
+    // Only nonzero subnormals need the thread-local NI mirror.
+    if ((PpcBitCastToU32Inline(value) & 0x7FFFFFFFu) - 1u < 0x007FFFFFu) [[unlikely]]
+        return PpcFlushSubnormalForNi(value);
     return value;
 }
 
@@ -244,41 +255,22 @@ inline double PpcFlushPairedForNiInline(double value)
     return value;
 }
 
-inline double PpcForce25BitInline(double value)
+MKW_PPC_COLD_LEAF inline double PpcRoundSubnormal25Bit(uint64_t bits)
 {
-    constexpr uint64_t kDoubleExpMask = 0x7FF0000000000000ULL;
-    constexpr uint64_t kDoubleFracMask = 0x000FFFFFFFFFFFFFULL;
-    constexpr int kDoubleFracWidth = 52;
-
-    uint64_t integral = PpcBitCastToU64Inline(value);
-
-    const uint64_t exponent = integral & kDoubleExpMask;
-    const uint64_t fraction = integral & kDoubleFracMask;
-
-    if (exponent == 0 && fraction != 0)
-    {
-        int64_t keepMask = 0xFFFFFFFFF8000000LL;
-        uint64_t round = 0x8000000ULL;
-        uint32_t leadingZeros = 0;
-        uint64_t normalizedFraction = fraction;
-        while ((normalizedFraction & (1ULL << 63)) == 0)
-        {
-            normalizedFraction <<= 1;
-            ++leadingZeros;
-        }
-        const uint32_t shift = leadingZeros - (63 - kDoubleFracWidth);
-        keepMask >>= shift;
-        round >>= shift;
-        integral = (integral & static_cast<uint64_t>(keepMask)) + (integral & round);
-    }
-    else
-    {
-        integral = (integral & 0xFFFFFFFFF8000000ULL) + (integral & 0x8000000ULL);
-    }
-
-    return PpcBitCastToDoubleInline(integral);
+    const uint64_t magnitude = bits & 0x7FFFFFFFFFFFFFFFULL;
+    const uint64_t half = (1ULL << 27) >> (__builtin_clzll(magnitude) - 11);
+    if (!half) return PpcBitCastToDoubleInline(bits);
+    return PpcBitCastToDoubleInline((bits + half) & ~(2 * half - 1));
 }
 
+inline double PpcForce25BitInline(double value)
+{
+    const uint64_t bits = PpcBitCastToU64Inline(value);
+    // Only nonzero subnormals lack the implicit leading one.
+    if ((bits << 1) - 2 < 0x001FFFFFFFFFFFFEULL) [[unlikely]]
+        return PpcRoundSubnormal25Bit(bits);
+    return PpcBitCastToDoubleInline((bits + (1ULL << 27)) & ~0xFFFFFFFULL);
+}
 struct PpcEstimateEntryInline
 {
     int32_t base;
@@ -574,31 +566,33 @@ inline double PpcFmulsNoNiInline(double a, double c)
 //   if the host rounded it up first, comes out as +-FLT_MIN and takes the generic form.
 // The tests are integer compares on the bits (the sign shifted out), so no host FP flag such as
 // -ffinite-math-only can fold the NaN test away in any translation unit that includes this.
+template <bool CheckMin>
 inline bool PpcSingleResultNeedsGenericInline(float result)
 {
     const uint32_t magnitudeBits = PpcBitCastToU32Inline(result) << 1;
     constexpr uint32_t kFloatMinNormalBits = 0x00800000u << 1;
     constexpr uint32_t kFloatInfinityBits = 0x7F800000u << 1;
-    return magnitudeBits == kFloatMinNormalBits || magnitudeBits > kFloatInfinityBits;
+    return (CheckMin && magnitudeBits == kFloatMinNormalBits) || magnitudeBits > kFloatInfinityBits;
 }
 
-template <typename Op>
+template <bool CheckMin = true, typename Op>
 inline double PpcSingleArithmeticInline(double a, double b, float as, float bs, Op op)
 {
     const float result = op(as, bs);
-    if (PpcSingleResultNeedsGenericInline(result)) [[unlikely]]
+    if (PpcSingleResultNeedsGenericInline<CheckMin>(result)) [[unlikely]]
         return static_cast<double>(PpcForceSingleValueSlowInline(op(a, b)));
     return static_cast<double>(result);
 }
 
+// Sums and differences are multiples of 2^-149, so no tiny result can round up to FLT_MIN.
 inline double PpcFaddsSingleInline(double a, double b, float as, float bs)
 {
-    return PpcSingleArithmeticInline(a, b, as, bs, [](auto x, auto y) { return x + y; });
+    return PpcSingleArithmeticInline<false>(a, b, as, bs, [](auto x, auto y) { return x + y; });
 }
 
 inline double PpcFsubsSingleInline(double a, double b, float as, float bs)
 {
-    return PpcSingleArithmeticInline(a, b, as, bs, [](auto x, auto y) { return x - y; });
+    return PpcSingleArithmeticInline<false>(a, b, as, bs, [](auto x, auto y) { return x - y; });
 }
 
 inline double PpcFmulsSingleInline(double a, double c, float as, float cs)
@@ -1024,10 +1018,18 @@ inline double PPC_PsAbsInline(double value)
     return PpcPackPairedInline(std::abs(PpcGetPs0Inline(value)), std::abs(PpcGetPs1Inline(value)));
 }
 
+inline float PpcPairedSumInline(float a, float b)
+{
+    // Widening quiets signaling NaNs before the add chooses a payload.
+    const float result = a + b;
+    if ((PpcBitCastToU32Inline(result) << 1) > 0xFF000000u) [[unlikely]]
+        return PpcForceSingleValueInline(static_cast<double>(a) + b);
+    return result;
+}
 inline double PPC_PsSum0Inline(double aValue, double bValue, double cValue)
 {
     return PpcPackPairedInline(
-        PpcForceSingleValueInline(static_cast<double>(PpcGetPs0Inline(aValue)) + PpcGetPs1Inline(bValue)),
+        PpcPairedSumInline(PpcGetPs0Inline(aValue), PpcGetPs1Inline(bValue)),
         PpcFlushSingleForNiInline(PpcGetPs1Inline(cValue)));
 }
 
@@ -1035,7 +1037,7 @@ inline double PPC_PsSum1Inline(double aValue, double bValue, double cValue)
 {
     return PpcPackPairedInline(
         PpcFlushSingleForNiInline(PpcGetPs0Inline(cValue)),
-        PpcForceSingleValueInline(static_cast<double>(PpcGetPs0Inline(aValue)) + PpcGetPs1Inline(bValue)));
+        PpcPairedSumInline(PpcGetPs0Inline(aValue), PpcGetPs1Inline(bValue)));
 }
 
 inline uint32_t PpcConvertToSingleFTZInline(uint64_t value)
@@ -1050,53 +1052,27 @@ inline uint32_t PpcConvertToSingleFTZInline(uint64_t value)
     return static_cast<uint32_t>((value >> 32) & 0x80000000ULL);
 }
 
-inline uint64_t PpcConvertToDoubleBitsInline(uint32_t value)
+MKW_PPC_COLD_LEAF inline double PpcWidenExceptionalSingle(uint32_t value)
 {
-    // Normal singles and signed zeros widen exactly whatever the host DAZ/FTZ
-    // state, so the host conversion (one cvtss2sd) gives the same bits as the
-    // integer path below. Denormals (DAZ would flush them) and Inf/NaN (the
-    // host would quiet an SNaN) stay on the integer path.
-    const uint32_t expBits = value & 0x7F800000u;
-    if ((expBits != 0 && expBits != 0x7F800000u) || (value & 0x7FFFFFFFu) == 0)
-    {
-        return PpcBitCastToU64Inline(static_cast<double>(PpcBitCastToFloatInline(value)));
-    }
+    const uint64_t sign = static_cast<uint64_t>(value & 0x80000000u) << 32;
+    const uint32_t fraction = value & 0x007FFFFFu;
+    if (value & 0x7F800000u)
+        return PpcBitCastToDoubleInline(sign | 0x7FF0000000000000ull | (uint64_t{fraction} << 29));
 
-    uint64_t x = value;
-    uint64_t exp = (x >> 23) & 0xFFu;
-    uint64_t frac = x & 0x007FFFFFu;
-
-    if (exp == 0 && frac != 0)
-    {
-        exp = 1023 - 126;
-        do
-        {
-            frac <<= 1;
-            --exp;
-        } while ((frac & 0x00800000u) == 0);
-
-        return ((x & 0x80000000ULL) << 32) | (exp << 52) | ((frac & 0x007FFFFFULL) << 29);
-    }
-
-    const uint64_t y = exp >> 7;
-    const uint64_t z = (y << 61) | (y << 60) | (y << 59);
-    return ((x & 0xC0000000ULL) << 32) | z | ((x & 0x3FFFFFFFULL) << 29);
+    // Nonzero subnormal. Normalize the leading bit into the implicit position.
+    const unsigned shift = __builtin_clz(fraction) - 8;
+    const uint64_t exponent = 1023 - 126 - shift;
+    return PpcBitCastToDoubleInline(sign | (exponent << 52) |
+                                   (uint64_t{(fraction << shift) & 0x007FFFFFu} << 29));
 }
 
-// Exact lfs widening for the singles one cvtss2sd cannot take: denormals (host DAZ would flush
-// them under FPSCR[NI]) and Inf/NaN (the host would quiet a signaling NaN). Out of line and cold so
-// each lfs site carries only a call; on x86-64 it preserves every register, so that call does not
-// make the caller spill or prefer callee-saved registers on the hot path. Inline (one COMDAT copy)
-// so every target that includes this header links it without another source file.
-#if defined(__x86_64__) && defined(__clang__)
-#define MKW_PPC_WIDEN_SPECIAL_CC __attribute__((preserve_all))
-#else
-#define MKW_PPC_WIDEN_SPECIAL_CC
-#endif
-extern "C" MKW_PPC_NO_INLINE MKW_PPC_COLD MKW_PPC_WIDEN_SPECIAL_CC inline double
-PpcWidenSpecialSingleBits(uint32_t value)
+inline uint64_t PpcConvertToDoubleBitsInline(uint32_t value)
 {
-    return PpcBitCastToDoubleInline(PpcConvertToDoubleBitsInline(value));
+    // DAZ can flush a subnormal and host conversion quiets signaling NaNs.
+    const uint32_t magnitude = value << 1;
+    if (magnitude != 0 && magnitude - 0x01000000u >= 0xFE000000u) [[unlikely]]
+        return PpcBitCastToU64Inline(PpcWidenExceptionalSingle(value));
+    return PpcBitCastToU64Inline(static_cast<double>(PpcBitCastToFloatInline(value)));
 }
 
 // True for a normal single or a signed zero, the patterns whose host widening is exact in every
@@ -1116,7 +1092,7 @@ inline bool PpcSingleBitsWidenOnHostInline(uint32_t value)
 inline double PpcWidenSingleBitsInline(uint32_t value)
 {
     if (!PpcSingleBitsWidenOnHostInline(value)) [[unlikely]]
-        return PpcWidenSpecialSingleBits(value);
+        return PpcWidenExceptionalSingle(value);
     return static_cast<double>(PpcBitCastToFloatInline(value));
 }
 
@@ -1133,7 +1109,7 @@ inline double PpcWidenSingleBitsInline(uint32_t value, float& shadow)
 {
     if (!PpcSingleBitsWidenOnHostInline(value)) [[unlikely]] {
         shadow = kPpcUnknownSingleShadow;
-        return PpcWidenSpecialSingleBits(value);
+        return PpcWidenExceptionalSingle(value);
     }
     const float single = PpcBitCastToFloatInline(value);
     shadow = single;

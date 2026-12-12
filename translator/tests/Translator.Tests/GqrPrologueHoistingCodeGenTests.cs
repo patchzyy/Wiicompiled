@@ -52,6 +52,45 @@ public class GqrPrologueHoistingCodeGenTests
     }
 
     [Fact]
+    public void RepeatedFloatPairsUseOneEntryTestAndKeepTheQuantizedFallback()
+    {
+        var code = Emit(Function("float_pairs",
+            PsqLoad(0), PsqStore(0), PsqLoad(0), new IrReturn(null)));
+
+        Assert.Contains("if (ctx->gqr[0u] == 0x00000000u)", code);
+        Assert.Contains("float_pairs_gqr_impl<true>(ctx);", code);
+        Assert.Contains("float_pairs_gqr_impl<false>(ctx);", code);
+        Assert.Contains("PPC_PsqLKnownInline<0u, 0u, 0x00000000u>", code);
+        Assert.Contains("PPC_PsqStGqrInline<0u, 0u>(ctx, mkw_gqr0,", code);
+    }
+
+    [Fact]
+    public void ChangingGqrZeroPreventsEntrySpecialization()
+    {
+        var code = Emit(Function("changed",
+            PsqLoad(0), PsqLoad(0), PsqStore(0),
+            new IrAssign("gqr0", IrValue.Register("r6")), PsqStore(0), new IrReturn(null)));
+
+        Assert.DoesNotContain("_gqr_impl", code);
+        Assert.Equal(2, CountOccurrences(code, "mkw_gqr0 = ctx->gqr[0];"));
+    }
+
+    [Fact]
+    public void HelperThatCanChangeGqrZeroPreventsEntrySpecialization()
+    {
+        foreach (var helper in new[]
+        {
+            new IrCall(string.Empty, "PPC_WriteSpr", [IrValue.Imm(912), IrValue.Register("r5")]),
+            new IrCall(string.Empty, "Fiber_YieldToScheduler", [])
+        })
+        {
+            var code = Emit(Function("changed", PsqLoad(0), helper, PsqLoad(0), PsqStore(0), new IrReturn(null)));
+            Assert.DoesNotContain("_gqr_impl", code);
+            Assert.Equal(2, CountOccurrences(code, "mkw_gqr0 = ctx->gqr[0];"));
+        }
+    }
+
+    [Fact]
     public void EachUsedIndexGetsItsOwnLocalAndUnusedIndicesGetNone()
     {
         var code = Emit(Function("two_indices",

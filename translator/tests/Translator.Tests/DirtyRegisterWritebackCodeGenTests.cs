@@ -396,6 +396,43 @@ public sealed class DirtyRegisterWritebackCodeGenTests
             DirectCallTargets: Array.Empty<uint>());
 
     [Fact]
+    public void DirectCallDiscardsOnlyCrFieldsOverwrittenBeforeAReadOnEveryPath()
+    {
+        var caller = new IrFunction("dirty_cr_call", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrSetCrField(2, IrValue.Register("r4"), IrValue.Imm(0), false),
+                new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()),
+                new IrReturn(null)
+            })
+        });
+
+        string Body(GuestAbiContract contract, params uint[] overrides) =>
+            new CxxLinearCodeGenerator().Emit(
+                0x80001000u,
+                new SsaTransformer().Convert(caller),
+                new FunctionAbiClassification(caller.Name, ValueRepresentation.Void),
+                new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+                guestAbiContracts: new Dictionary<uint, GuestAbiContract> { [0x80002000u] = contract },
+                modOverridableCallTargets: new HashSet<uint>(overrides));
+
+        var callee = Contract() with { CrPossibleWriteMask = 5, CrDefiniteWriteMask = 1 };
+        var code = Body(callee);
+        Assert.DoesNotContain("SetCRResident(cr, xer, 0,", code, StringComparison.Ordinal);
+        Assert.Contains("SetCRResident(cr, xer, 2,", code, StringComparison.Ordinal);
+        Assert.Contains("ctx->cr = cr;", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("ctx->cr = cr;", Body(callee with { CrDefiniteWriteMask = 5 }), StringComparison.Ordinal);
+        Assert.Equal(2, Count(Body(callee with { CrReadBeforeWriteMask = 1 }), "SetCRResident("));
+        Assert.Equal(2, Count(Body(callee with { BoundaryFlags = GuestCallBoundaryFlags.InvokesGuestCode }), "SetCRResident("));
+        Assert.Equal(2, Count(Body(callee, 0x80002000u), "SetCRResident("));
+        var nested = callee with { DirectCallTargets = new[] { 0x80003000u } };
+        Assert.Equal(2, Count(Body(nested), "SetCRResident("));
+        Assert.Equal(2, Count(Body(nested, 0x80003000u), "SetCRResident("));
+    }
+
+    [Fact]
     public void NarrowContractFlushLeavesTheFlushedRegisterCleanWithoutAReload()
     {
         // The callee only reads r31: the call publishes r31 and does not reload it, so the return must not

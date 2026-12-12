@@ -195,6 +195,14 @@ public sealed partial class CxxLinearCodeGenerator
                 break;
             case IrResolveGuestMemoryRange resolve:
                 {
+                    if (GetRegisterBaseName(resolve.Base.RegisterName!).Equals("r1", StringComparison.OrdinalIgnoreCase) &&
+                        resolve.MinOffset >= short.MinValue && resolve.Length > 0 &&
+                        (long)resolve.MinOffset + resolve.Length - 1 <= short.MaxValue)
+                    {
+                        var stackStart = Address(new IrAddress(resolve.Base.RegisterName!, resolve.MinOffset), types);
+                        sb.AppendLine($"{pad}{resolve.Destination} = MemoryInline::ResolveStackRangeHost({stackStart});");
+                        break;
+                    }
                     var start = RemapAddress(
                         new IrAddress(resolve.Base.RegisterName!, resolve.MinOffset),
                         types, localConstants, linkedAddressRemap);

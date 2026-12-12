@@ -11,6 +11,33 @@ namespace Translator.Tests;
 
 public sealed class GuestMemoryRangeLoweringTests
 {
+    [Theory]
+    [InlineData("r1", -32, true)]
+    [InlineData("r1_2", 32736, true)]
+    [InlineData("r1", 32737, false)]
+    [InlineData("r1", -32769, false)]
+    [InlineData("r11", -32, false)]
+    public void OnlyBoundedStackRangesSkipGeneralResolution(string register, int offset, bool stack)
+    {
+        var instructions = new List<IrInstruction>();
+        for (var index = 0; index < 8; ++index)
+            instructions.Add(new IrStore(new IrAddress(register, offset + index * 4), IrValue.Register("r3"), 4));
+        instructions.Add(new IrReturn(null));
+        var function = new IrFunction("stack_range", "entry", [new IrBasicBlock("entry", instructions)]);
+        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
+        {
+            [register] = ValueRepresentation.UInt32,
+            ["r3"] = ValueRepresentation.UInt32
+        });
+
+        var code = new CxxLinearCodeGenerator().Emit(
+            0x80001000, new SsaResult(function, IrCfg.Build(function)),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void), types);
+
+        Assert.Contains(stack ? "MemoryInline::ResolveStackRangeHost(" : "MemoryInline::ResolveRangeHost(", code);
+        Assert.Contains("MemoryInline::WriteResolvedPair32(", code);
+    }
+
     [Fact]
     public void KeepsNonOverlappingReadAndWriteRangesSeparate()
     {

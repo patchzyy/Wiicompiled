@@ -10,6 +10,55 @@ namespace Translator.Core.CodeGen;
 
 public sealed partial class CxxLinearCodeGenerator
 {
+    private static void EmitByteCopyPrefix(
+        IReadOnlyList<IrBasicBlock> blocks, int index, StringBuilder body, RepresentationEnvironment types)
+    {
+        // lbzu / stbu followed by addic. / bne back to the load.
+        if (index + 2 >= blocks.Count || blocks[index].Instructions is not
+            [IrBinary { Op: "add", Left.RegisterName: { } source, Right.Constant: 1 or -1 } src,
+             IrLoad { SizeBytes: 1, Address.Offset: 0 } load, IrTracePpc,
+             IrBinary { Op: "add", Left.RegisterName: { } destination } dst,
+             IrStore { SizeBytes: 1, Address.Offset: 0 } store, IrAssign update, IrTracePpc] ||
+            src.Right != dst.Right || load.Address.Base != src.Destination ||
+            store.Address.Base != dst.Destination || store.Source.RegisterName != load.Destination ||
+            update.Value.RegisterName != dst.Destination || TryParseGprRegisterIndex(dst.Destination, out _) ||
+            blocks[index + 2].Instructions is not
+                [IrTracePpc, IrBranch { Condition: "bne" } branch] ||
+            branch.TrueLabel != blocks[index].Label || GetRegisterBaseName(branch.ConditionRegister) != "cr0")
+            return;
+
+        var header = blocks[index + 1].Instructions;
+        if (header.Count < 5 || header[^1] is not IrTracePpc ||
+            header[^2] is not IrSetCrField { FieldIndex: 0, Right.Constant: 0 } compare ||
+            header[^3] is not IrCall { Target: "PPC_UpdateCarryAdd", Arguments: [var operand, { Constant: -1 }, { Constant: 0 }] } carry ||
+            header[^4] is not IrBinary { Op: "add", Right.Constant: -1 } dec ||
+            header[^5] is not IrAssign { Value.RegisterName: { } count } save ||
+            dec.Left.RegisterName != save.Destination || operand != dec.Left ||
+            compare.Left.RegisterName != dec.Destination || GetRegisterBaseName(carry.Destination) != "xer" ||
+            TryParseGprRegisterIndex(save.Destination, out _))
+            return;
+        for (var i = 0; i < header.Count - 5; ++i)
+            if (header[i] is not IrPhi) return;
+
+        if (!TryParseGprRegisterIndex(source, out var s) || !TryParseGprRegisterIndex(destination, out var d) ||
+            !TryParseGprRegisterIndex(count, out var n) || !TryParseGprRegisterIndex(load.Destination, out var b) ||
+            s == d || s == n || s == b || d == n || d == b || n == b ||
+            GetRegisterBaseName(source) != GetRegisterBaseName(src.Destination) ||
+            GetRegisterBaseName(destination) != GetRegisterBaseName(update.Destination) ||
+            GetRegisterBaseName(count) != GetRegisterBaseName(dec.Destination))
+            return;
+
+        var srcReg = RegisterToCtxRead(source, types);
+        var dstReg = RegisterToCtxRead(destination, types);
+        var countReg = RegisterToCtxRead(count, types);
+        body.AppendLine($"    MemoryInline::CopyByteLoopPrefix<{src.Right.Constant}>({srcReg}, {dstReg}, {countReg});");
+    }
+
+    // Chained address arithmetic can move well outside the stack frame.
+    private static bool IsPsqStackSlot(StackAddressFacts stackFacts, IrValue address) =>
+        stackFacts.TryResolve(address, out var offset) &&
+        offset is >= short.MinValue and <= short.MaxValue - 7;
+
     /// <summary>
     /// Tries to emit inline C++ code for a PPC helper call instead of generating a function call.
     /// Returns true if inline code was emitted, false if the caller should fall back to function call.
@@ -94,7 +143,7 @@ public sealed partial class CxxLinearCodeGenerator
                 knownW is 0 or 1 && knownI is >= 0 and < 8)
             {
                 var address = GetArg(0);
-                var stack = stackFacts.TryResolve(call.Arguments[0], out _);
+                var stack = IsPsqStackSlot(stackFacts, call.Arguments[0]);
                 // The guard's else-arm is the generic helper, so it takes the
                 // hoisted GQR local exactly like an unguarded generic site.
                 var hoistedFallback = !stack && IsGqrHoisted(knownI);
@@ -350,7 +399,7 @@ public sealed partial class CxxLinearCodeGenerator
                     loadI is >= 0 and < 8)
                 {
                     var addr = GetArg(0);
-                    var stackLoad = stackFacts.TryResolve(call.Arguments[0], out _);
+                    var stackLoad = IsPsqStackSlot(stackFacts, call.Arguments[0]);
                     EmitPairedResult(!stackLoad && IsGqrHoisted(loadI)
                         ? $"PPC_PsqLGqrInline<{loadW}u, {loadI}u>(ctx, {HoistedGqrName(loadI)}, {addr})"
                         : $"{(stackLoad ? "PPC_PsqLStackInline" : "PPC_PsqLInline")}<{loadW}u, {loadI}u>(ctx, {addr})");
@@ -374,7 +423,7 @@ public sealed partial class CxxLinearCodeGenerator
                 {
                     var addr = GetArg(0);
                     var value = WrapForPaired(1);
-                    var stackStore = stackFacts.TryResolve(call.Arguments[0], out _);
+                    var stackStore = IsPsqStackSlot(stackFacts, call.Arguments[0]);
                     sb.AppendLine(!stackStore && IsGqrHoisted(storeI)
                         ? $"{pad}PPC_PsqStGqrInline<{storeW}u, {storeI}u>(ctx, {HoistedGqrName(storeI)}, {addr}, {value});"
                         : $"{pad}{(stackStore ? "PPC_PsqStStackInline" : "PPC_PsqStInline")}<{storeW}u, {storeI}u>(ctx, {addr}, {value});");

@@ -46,6 +46,22 @@ void CheckFloatCompare() {
     }
 }
 
+template<typename T>
+void CheckIntegerCompare() {
+    constexpr uint32_t values[] = {0, 1, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu};
+    for (T a : values)
+    for (T b : values)
+    for (int field = 0; field < 8; ++field)
+    for (uint32_t xer : {0x7FFFFFFFu, 0x80000000u})
+    for (uint32_t seed : {0u, 0xFFFFFFFFu, 0xA5C39678u}) {
+        const uint32_t flags = ((a < b) << 3) | ((a > b) << 2) | ((a == b) << 1) | (xer >> 31);
+        const int shift = (7 - field) * 4;
+        uint32_t cr = seed;
+        SetCRResident(cr, xer, field, a, b);
+        Require(cr == ((seed & ~(15u << shift)) | (flags << shift)), "resident CR integer compare");
+    }
+}
+
 void CheckLogical() {
     constexpr uint32_t truth[8][4] = {
         {1, 0, 0, 0}, {0, 0, 1, 0}, {0, 1, 1, 0}, {1, 1, 1, 0},
@@ -100,6 +116,8 @@ int main() {
     try {
         CheckLogical();
         CheckNorCr0();
+        CheckIntegerCompare<int32_t>();
+        CheckIntegerCompare<uint32_t>();
         CheckFloatCompare();
         return 0;
     } catch (const std::exception& error) {

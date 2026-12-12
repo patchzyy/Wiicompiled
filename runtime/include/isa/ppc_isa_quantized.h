@@ -56,21 +56,23 @@ inline uint64_t PpcLoadPairPsqFloatBitsPackedInline(uint64_t value)
 #endif
 }
 
-inline uint64_t PpcStorePairPsqFloatBitsPackedInline(uint64_t value)
-{
 #if defined(__x86_64__)
-    const __m128i lanes = _mm_cvtsi64_si128(static_cast<long long>(value));
+inline __m128i PpcStorePairPsqFloatBitsLanesInline(__m128i lanes)
+{
     const __m128i magnitude = _mm_and_si128(lanes, _mm_set1_epi32(0x7FFFFFFF));
     const __m128i subnormalMask = _mm_cmplt_epi32(magnitude, _mm_set1_epi32(0x00800000));
     const __m128i nanMask = _mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x7F800000));
     const __m128i quieted = _mm_or_si128(
         lanes, _mm_and_si128(nanMask, _mm_set1_epi32(0x00400000)));
-    const __m128i signedZero = _mm_and_si128(
-        lanes, _mm_set1_epi32(std::numeric_limits<int32_t>::min()));
-    const __m128i result = _mm_or_si128(
-        _mm_and_si128(subnormalMask, signedZero),
-        _mm_andnot_si128(subnormalMask, quieted));
-    return static_cast<uint64_t>(_mm_cvtsi128_si64(result));
+    return _mm_andnot_si128(_mm_and_si128(subnormalMask, magnitude), quieted);
+}
+#endif
+
+inline uint64_t PpcStorePairPsqFloatBitsPackedInline(uint64_t value)
+{
+#if defined(__x86_64__)
+    const __m128i lanes = _mm_cvtsi64_si128(static_cast<long long>(value));
+    return static_cast<uint64_t>(_mm_cvtsi128_si64(PpcStorePairPsqFloatBitsLanesInline(lanes)));
 #elif defined(__aarch64__)
     // Equivalent to applying PpcStorePsqFloatBitsInline to each 32-bit lane;
     // same reasoning as the load-side port above.
@@ -99,21 +101,6 @@ inline __m128i PpcLoadPairPsqFloatBitsLanesInline(__m128i lanes)
     return _mm_or_si128(lanes, _mm_and_si128(nanMask, _mm_set1_epi32(0x00400000)));
 }
 
-// Lane-local denormal flush + sNaN quieting; identical rule to
-// PpcStorePairPsqFloatBitsPackedInline.
-inline __m128i PpcStorePairPsqFloatBitsLanesInline(__m128i lanes)
-{
-    const __m128i magnitude = _mm_and_si128(lanes, _mm_set1_epi32(0x7FFFFFFF));
-    const __m128i subnormalMask = _mm_cmplt_epi32(magnitude, _mm_set1_epi32(0x00800000));
-    const __m128i nanMask = _mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x7F800000));
-    const __m128i quieted = _mm_or_si128(
-        lanes, _mm_and_si128(nanMask, _mm_set1_epi32(0x00400000)));
-    const __m128i signedZero = _mm_and_si128(
-        lanes, _mm_set1_epi32(std::numeric_limits<int32_t>::min()));
-    return _mm_or_si128(
-        _mm_and_si128(subnormalMask, signedZero),
-        _mm_andnot_si128(subnormalMask, quieted));
-}
 #endif // defined(__x86_64__)
 
 // host -> packed FPR double, guard already proven by the caller.
@@ -636,11 +623,15 @@ inline void PpcStorePairPsqQuantizedFastInline(uint32_t addr, double value, uint
     }
 }
 
+inline uint32_t PpcStoreSinglePsqFloatBitsInline(double value)
+{
+    // W=1 applies the same quieting and signed flush as the first lane of W=0.
+    return PpcStorePsqFloatBitsInline(PpcBitCastToU32Inline(PpcGetPs0Inline(value)));
+}
+
 inline void PpcStoreSinglePsqFloatFastInline(uint32_t addr, double value)
 {
-    const uint32_t first = PpcConvertToSingleFTZInline(
-        PpcBitCastToU64Inline(static_cast<double>(PpcGetPs0Inline(value))));
-    PpcWriteUnpairedPsqInline(addr, first);
+    PpcWriteUnpairedPsqInline(addr, PpcStoreSinglePsqFloatBitsInline(value));
 }
 
 template <typename QuantizedType>
@@ -752,8 +743,7 @@ inline void PpcStorePairPsqQuantizedResolvedInline(uint8_t* resolvedHost, uint32
 
 inline void PpcStoreSinglePsqFloatResolvedInline(uint8_t* resolvedHost, uint32_t offset, uint32_t addr, double value)
 {
-    const uint32_t first = PpcConvertToSingleFTZInline(PpcBitCastToU64Inline(static_cast<double>(PpcGetPs0Inline(value))));
-    MemoryInline::WriteResolved32(resolvedHost, offset, addr, first);
+    MemoryInline::WriteResolved32(resolvedHost, offset, addr, PpcStoreSinglePsqFloatBitsInline(value));
 }
 
 template <typename QuantizedType>
@@ -823,8 +813,6 @@ inline void PpcWritePairPsqStackInline(uint32_t addr, T first, T second)
 
 inline double PpcLoadPairPsqFloatStackInline(uint32_t addr)
 {
-    // MemoryInline::ReadStack64's exact proof (TryGetPointerFast), then the
-    // same Memory::Read64 fallback it uses on a miss.
     uint8_t* host = nullptr;
     if (MemoryInline::TryGetPointerFast(addr, sizeof(uint64_t), host)) [[likely]]
         return PpcLoadPairPsqFloatFromHostInline(host);
@@ -972,9 +960,7 @@ inline void PpcStorePairPsqQuantizedStackInline(uint32_t addr, double value, uin
 
 inline void PpcStoreSinglePsqFloatStackInline(uint32_t addr, double value)
 {
-    const uint32_t first = PpcConvertToSingleFTZInline(
-        PpcBitCastToU64Inline(static_cast<double>(PpcGetPs0Inline(value))));
-    PpcWriteUnpairedPsqStackInline(addr, first);
+    PpcWriteUnpairedPsqStackInline(addr, PpcStoreSinglePsqFloatBitsInline(value));
 }
 
 template <typename QuantizedType>
@@ -1050,52 +1036,13 @@ return PpcLoadSinglePsqQuantizedFastInline<int16_t>(addr, scale);
     return PPC_PsqL(addr, W, I);
 }
 
-// Hot wrapper: the float encoding (quantization type 0) is what the SDK leaves
-// in the GQRs for the overwhelming majority of psq_l sites, so it is tested with
-// one compare and handled inline. Every other encoding, including the reserved
-// ones that must reach PPC_PsqL, tail-calls the cold generic body above.
-template <uint32_t W, uint32_t I>
-MKW_PPC_FORCE_INLINE double PPC_PsqLInline(CpuContext* cpu, uint32_t addr)
+// Keep the full dispatch out of the common GQR0 float path.
+template <uint32_t W>
+MKW_PPC_COLD_PRESERVE inline double PpcPsqLGqr0Fallback(uint32_t gqr, uint32_t addr)
 {
-    static_assert(W <= 1u, "psq load W must be 0 or 1");
-    static_assert(I < 8u, "psq load GQR index must be 0..7");
-    if (!cpu) [[unlikely]]
-    {
-        std::abort();
-    }
-
-    const uint32_t gqr = cpu->gqr[I];
-    if constexpr (W == 0u)
-    {
-        // Paired float requires type 0 *and* load scale 0 (the pair path in the
-        // generic body dispatches on the whole load halfword for that reason).
-        if ((gqr & 0xFFFF0000u) == 0x00000000u) [[likely]]
-        {
-            return PpcLoadPairPsqFloatFastInline(addr);
-        }
-    }
-    else
-    {
-        // Scalar float ignores the load scale, exactly like the generic switch.
-        if (((gqr >> 16) & 0x7u) == 0u) [[likely]]
-        {
-            return PpcLoadSinglePsqFloatFastInline(addr);
-        }
-    }
-
-    return PPC_PsqLGeneric<W, I>(gqr, addr);
+    return PPC_PsqLGeneric<W, 0u>(gqr, addr);
 }
 
-template <uint32_t W, uint32_t I>
-MKW_PPC_FORCE_INLINE double PPC_PsqLInline(uint32_t addr)
-{
-    return PPC_PsqLInline<W, I>(TryGetCpuContext(), addr);
-}
-
-// GQR-hoisting entry points (audit T-GQR). Identical bodies to PPC_PsqLInline/PPC_PsqStInline
-// above, but the GQR value arrives as an argument instead of being reloaded from ctx->gqr[I]
-// at every access, since pointer indirection otherwise forces a reload after every intervening
-// store. I is only consulted for reserved encodings that tail-call PPC_PsqL/PPC_PsqSt.
 template <uint32_t W, uint32_t I = 0u>
 MKW_PPC_FORCE_INLINE double PPC_PsqLGqrInline(uint32_t gqrValue, uint32_t addr)
 {
@@ -1115,11 +1062,28 @@ MKW_PPC_FORCE_INLINE double PPC_PsqLGqrInline(uint32_t gqrValue, uint32_t addr)
         // Scalar float ignores the load scale, exactly like the generic switch.
         if (((gqrValue >> 16) & 0x7u) == 0u) [[likely]]
         {
-            return PpcLoadSinglePsqFloatFastInline(addr);
+            // The store guard also keeps wrapping and MMIO reads on Memory::Read32.
+            if (uint8_t* host = PpcTryGetPsqWritableHostInline(addr)) [[likely]]
+                return PpcLoadSinglePsqFloatResolvedInline(host, 0, addr);
         }
     }
 
+    if constexpr (I == 0u) return PpcPsqLGqr0Fallback<W>(gqrValue, addr);
     return PPC_PsqLGeneric<W, I>(gqrValue, addr);
+}
+
+template <uint32_t W, uint32_t I>
+MKW_PPC_FORCE_INLINE double PPC_PsqLInline(CpuContext* cpu, uint32_t addr)
+{
+    if (!cpu) [[unlikely]]
+        std::abort();
+    return PPC_PsqLGqrInline<W, I>(cpu->gqr[I], addr);
+}
+
+template <uint32_t W, uint32_t I>
+MKW_PPC_FORCE_INLINE double PPC_PsqLInline(uint32_t addr)
+{
+    return PPC_PsqLInline<W, I>(TryGetCpuContext(), addr);
 }
 
 // Context-carrying form, for emission sites that still hand the CpuContext to
@@ -1140,6 +1104,8 @@ MKW_PPC_FORCE_INLINE double PPC_PsqLKnownInline(CpuContext*, uint32_t addr)
 {
     static_assert(W <= 1u, "psq load W must be 0 or 1");
     static_assert(I < 8u, "psq load GQR index must be 0..7");
+    if constexpr (I == 0u && GQR == 0u)
+        return PPC_PsqLGqrInline<W, I>(GQR, addr);
     constexpr uint32_t type = (GQR >> 16) & 0x7u;
     constexpr uint32_t scale = (GQR >> 24) & 0x3Fu;
 if constexpr (type == 0u)
@@ -1366,77 +1332,51 @@ PpcStoreSinglePsqQuantizedFastInline<int16_t>(addr, value, scale);
     PPC_PsqSt(addr, value, W, I);
 }
 
-// Hot wrapper: store type 0 (float) is the common GQR setup, tested with a
-// single compare and handled inline. Quantized encodings (including the U8
-// scale-61 pair case) and reserved encodings go to the cold generic body.
-template <uint32_t W, uint32_t I>
-MKW_PPC_FORCE_INLINE void PPC_PsqStInline(CpuContext* cpu, uint32_t addr, double value)
+template <uint32_t W>
+MKW_PPC_COLD_PRESERVE inline void PpcPsqStGqr0Fallback(uint32_t gqr, uint32_t addr, double value)
+{
+    PPC_PsqStGeneric<W, 0u>(gqr, addr, value);
+}
+
+template <uint32_t W, uint32_t I = 0u>
+MKW_PPC_FORCE_INLINE void PPC_PsqStGqrInline(uint32_t gqrValue, uint32_t addr, double value)
 {
     static_assert(W <= 1u, "psq store W must be 0 or 1");
     static_assert(I < 8u, "psq store GQR index must be 0..7");
-    if (!cpu) [[unlikely]]
+    if constexpr (W == 1u)
     {
-        std::abort();
-    }
-
-    const uint32_t gqr = cpu->gqr[I];
-    if constexpr (W == 0u)
-    {
-        // Paired float requires store type 0 *and* store scale 0, matching the
-        // generic body's dispatch on the whole store halfword.
-        if ((gqr & 0x0000FFFFu) == 0x0000u) [[likely]]
-        {
-            PpcStorePairPsqFloatFastInline(addr, value);
-            return;
-        }
-    }
-    else
-    {
-        // Scalar float ignores the store scale, exactly like the generic switch.
-        if ((gqr & 0x7u) == 0u) [[likely]]
+        // Scalar stores need the executable-range check even on partially protected pages.
+        if ((gqrValue & 7u) == 0u) [[likely]]
         {
             PpcStoreSinglePsqFloatFastInline(addr, value);
             return;
         }
     }
+    else if ((gqrValue & 0xFFFFu) == 0u) [[likely]]
+    {
+        if (uint8_t* host = PpcTryGetPsqWritableHostInline(addr)) [[likely]]
+        {
+            PpcStorePairPsqFloatToHostInline(host, value);
+            return;
+        }
+    }
 
-    PPC_PsqStGeneric<W, I>(gqr, addr, value);
+    if constexpr (I == 0u) PpcPsqStGqr0Fallback<W>(gqrValue, addr, value);
+    else PPC_PsqStGeneric<W, I>(gqrValue, addr, value);
+}
+
+template <uint32_t W, uint32_t I>
+MKW_PPC_FORCE_INLINE void PPC_PsqStInline(CpuContext* cpu, uint32_t addr, double value)
+{
+    if (!cpu) [[unlikely]]
+        std::abort();
+    PPC_PsqStGqrInline<W, I>(cpu->gqr[I], addr, value);
 }
 
 template <uint32_t W, uint32_t I>
 MKW_PPC_FORCE_INLINE void PPC_PsqStInline(uint32_t addr, double value)
 {
     PPC_PsqStInline<W, I>(TryGetCpuContext(), addr, value);
-}
-
-// GQR-hoisting store entry points. See PPC_PsqLGqrInline above for why the GQR
-// value is passed in and what the template parameters still mean.
-template <uint32_t W, uint32_t I = 0u>
-MKW_PPC_FORCE_INLINE void PPC_PsqStGqrInline(uint32_t gqrValue, uint32_t addr, double value)
-{
-    static_assert(W <= 1u, "psq store W must be 0 or 1");
-    static_assert(I < 8u, "psq store GQR index must be 0..7");
-    if constexpr (W == 0u)
-    {
-        // Paired float requires store type 0 *and* store scale 0, matching the
-        // generic body's dispatch on the whole store halfword.
-        if ((gqrValue & 0x0000FFFFu) == 0x0000u) [[likely]]
-        {
-            PpcStorePairPsqFloatFastInline(addr, value);
-            return;
-        }
-    }
-    else
-    {
-        // Scalar float ignores the store scale, exactly like the generic switch.
-        if ((gqrValue & 0x7u) == 0u) [[likely]]
-        {
-            PpcStoreSinglePsqFloatFastInline(addr, value);
-            return;
-        }
-    }
-
-    PPC_PsqStGeneric<W, I>(gqrValue, addr, value);
 }
 
 template <uint32_t W, uint32_t I = 0u>
@@ -1454,6 +1394,8 @@ MKW_PPC_FORCE_INLINE void PPC_PsqStKnownInline(CpuContext*, uint32_t addr, doubl
 {
     static_assert(W <= 1u, "psq store W must be 0 or 1");
     static_assert(I < 8u, "psq store GQR index must be 0..7");
+    if constexpr (I == 0u && GQR == 0u)
+        return PPC_PsqStGqrInline<W, I>(GQR, addr, value);
     constexpr uint32_t type = GQR & 0x7u;
     constexpr uint32_t scale = (GQR >> 8) & 0x3Fu;
 if constexpr (type == 0u)
