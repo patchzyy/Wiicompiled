@@ -8,52 +8,59 @@ public static class RetroRewindRegionPatches
 {
     private const uint PalRelStart = 0x805102E0;
 
-    // Hooks the pack writes at PAL vtable slots that its NTSC-U port map leaves unported:
-    // PAL slot, NTSC-U slot, and the function that NTSC-U slot holds in the clean StaticR.rel.
-    private static readonly (uint Pal, uint Us, uint UsTarget)[] UnportedUsHooks =
+    // PAL slot, regional slot and its original function in the clean StaticR.rel.
+    private static readonly (uint Pal, uint Slot, uint Target)[] UnportedUsHooks =
     [
         (0x808B4D48, 0x808B0698, 0x80563BE8), // Kart::Damage::ApplyBananaDamage
         (0x808B4DFC, 0x808B074C, 0x80563CD8), // Kart::Damage::ApplyZapperDamage
         (0x808B4E14, 0x808B0764, 0x80563CCC), // Kart::Damage::ApplyShockDamage
+        (0x808B6C80, 0x808B2148, 0x8059EBB4), // RaceCamera::Update
         (0x808CB02C, 0x808C5D24, 0x8072E068), // AI::EnemyRouteController::Update
         (0x808DBCD8, 0x808D7580, 0x806FAB44), // Audio::RaceActor::HoldSoundLimited
     ];
 
-    /// <summary>
-    /// Moves the NTSC-U chunk's unported PAL vtable hooks to their NTSC-U slots. A StaticR.rel
-    /// address the NTSC-U chunk shares with the PAL chunk is always unported, so an unknown one fails.
-    /// </summary>
-    public static KamekChunk CorrectUnportedUsHooks(KamekChunk usChunk, KamekChunk palChunk, string? gameId,
+    private static readonly (uint Pal, uint Slot, uint Target)[] UnportedJpHooks =
+    [
+        (0x808B6C80, 0x808B5DE0, 0x805A956C), // RaceCamera::Update
+    ];
+
+    public static KamekChunk CorrectUnportedHooks(KamekChunk chunk, KamekChunk palChunk, string? gameId,
         ProgramImage image)
     {
-        if (!string.Equals(gameId, "RMCE01", StringComparison.OrdinalIgnoreCase))
-            return usChunk;
-        if (usChunk.Commands.Count != palChunk.Commands.Count)
-            throw new InvalidDataException("Retro Rewind's PAL and NTSC-U chunks have different command lists.");
+        var hooks = gameId?.ToUpperInvariant() switch
+        {
+            "RMCE01" => UnportedUsHooks,
+            "RMCJ01" => UnportedJpHooks,
+            _ => null
+        };
+        if (hooks is null)
+            return chunk;
+        if (chunk.Commands.Count != palChunk.Commands.Count)
+            throw new InvalidDataException($"Retro Rewind's PAL and {gameId} chunks have different command lists.");
 
-        var commands = usChunk.Commands.ToArray();
+        var commands = chunk.Commands.ToArray();
         var changed = false;
         for (var i = 0; i < commands.Length; i++)
         {
-            var us = commands[i];
+            var command = commands[i];
             var pal = palChunk.Commands[i];
-            if (!us.AddressIsAbsolute || !pal.AddressIsAbsolute || us.Address != pal.Address || us.Address < PalRelStart)
+            if (!command.AddressIsAbsolute || !pal.AddressIsAbsolute || command.Address != pal.Address || command.Address < PalRelStart)
                 continue;
-            var hook = UnportedUsHooks.FirstOrDefault(h => h.Pal == us.Address);
+            var hook = hooks.FirstOrDefault(h => h.Pal == command.Address);
             if (hook.Pal == 0)
-                throw new InvalidDataException($"Retro Rewind's NTSC-U chunk patches unported PAL address 0x{us.Address:X8}.");
-            if (us.Id != KamekCommandId.Addr32 || us.Arguments.Count != 1 || us.Arguments[0] >= usChunk.CodeSize)
-                throw new InvalidDataException($"Unexpected Retro Rewind command at PAL address 0x{us.Address:X8}.");
-            if (!image.Contains(hook.Us, 4) ||
-                BinaryPrimitives.ReadUInt32BigEndian(image.Memory.AsSpan(image.GetOffset(hook.Us, 4), 4)) != hook.UsTarget)
-                throw new InvalidDataException($"NTSC-U vtable slot check failed at 0x{hook.Us:X8}.");
-            commands[i] = us with { Address = hook.Us };
+                throw new InvalidDataException($"Retro Rewind's {gameId} chunk patches unported PAL address 0x{command.Address:X8}.");
+            if (command.Id != KamekCommandId.Addr32 || command.Arguments.Count != 1 || command.Arguments[0] >= chunk.CodeSize)
+                throw new InvalidDataException($"Unexpected Retro Rewind command at PAL address 0x{command.Address:X8}.");
+            if (!image.Contains(hook.Slot, 4) ||
+                BinaryPrimitives.ReadUInt32BigEndian(image.Memory.AsSpan(image.GetOffset(hook.Slot, 4), 4)) != hook.Target)
+                throw new InvalidDataException($"{gameId} vtable slot check failed at 0x{hook.Slot:X8}.");
+            commands[i] = command with { Address = hook.Slot };
             changed = true;
         }
         return changed
-            ? new KamekChunk(usChunk.Index, usChunk.FileOffset, usChunk.BssSize, usChunk.CodeSize,
-                usChunk.CtorStart, usChunk.CtorEnd, usChunk.ChunkSize, usChunk.CodeBlob, commands)
-            : usChunk;
+            ? new KamekChunk(chunk.Index, chunk.FileOffset, chunk.BssSize, chunk.CodeSize,
+                chunk.CtorStart, chunk.CtorEnd, chunk.ChunkSize, chunk.CodeBlob, commands)
+            : chunk;
     }
 
     private const uint EsrbBranchSite = 0x80604094;

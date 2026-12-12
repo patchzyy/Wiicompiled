@@ -17,13 +17,13 @@ public sealed class RetroRewindRegionPatchesTests
     ];
 
     [Fact]
-    public void MovesEveryUnportedHookToItsUsSlotAndKeepsPortedOnes()
+    public void MovesOriginalUsHooksAndKeepsPortedOnes()
     {
         var pal = Chunk([.. UnportedHooks.Select(h => Command(KamekCommandId.Addr32, h.Pal)),
             Command(KamekCommandId.Branch, 0x807C8994)]);
         var us = Chunk([.. UnportedHooks.Select(h => Command(KamekCommandId.Addr32, h.Pal)),
             Command(KamekCommandId.Branch, 0x807B9F34)]);
-        var corrected = RetroRewindRegionPatches.CorrectUnportedUsHooks(us, pal, "RMCE01", SlotImage());
+        var corrected = RetroRewindRegionPatches.CorrectUnportedHooks(us, pal, "RMCE01", SlotImage());
 
         for (var i = 0; i < UnportedHooks.Length; i++)
         {
@@ -34,13 +34,23 @@ public sealed class RetroRewindRegionPatchesTests
         Assert.Same(us.CodeBlob, corrected.CodeBlob);
     }
 
-    [Theory]
-    [InlineData("RMCP01")]
-    [InlineData("RMCJ01")]
-    public void LeavesOtherRegionsUntouched(string gameId)
+    [Fact]
+    public void LeavesPalUntouched()
     {
         var chunk = Chunk(Command(KamekCommandId.Addr32, 0x808DBCD8));
-        Assert.Same(chunk, RetroRewindRegionPatches.CorrectUnportedUsHooks(chunk, chunk, gameId, SlotImage()));
+        Assert.Same(chunk, RetroRewindRegionPatches.CorrectUnportedHooks(chunk, chunk, "RMCP01", SlotImage()));
+    }
+
+    [Theory]
+    [InlineData("RMCE01", 0x808B6C80u, 0x808B2148u, 0x8059EBB4u)]
+    [InlineData("RMCJ01", 0x808B6C80u, 0x808B5DE0u, 0x805A956Cu)]
+    public void MovesReplayCameraHook(string gameId, uint pal, uint slot, uint target)
+    {
+        var chunk = Chunk(Command(KamekCommandId.Addr32, pal));
+        var image = SlotImage();
+        BinaryPrimitives.WriteUInt32BigEndian(image.Memory.AsSpan(image.GetOffset(slot), 4), target);
+        var corrected = RetroRewindRegionPatches.CorrectUnportedHooks(chunk, chunk, gameId, image);
+        Assert.Equal(slot, Assert.Single(corrected.Commands).Address);
     }
 
     [Fact]
@@ -48,7 +58,7 @@ public sealed class RetroRewindRegionPatchesTests
     {
         var pal = Chunk(Command(KamekCommandId.Addr32, 0x808DBCD8));
         var us = Chunk(Command(KamekCommandId.Addr32, 0x808D7580));
-        Assert.Same(us, RetroRewindRegionPatches.CorrectUnportedUsHooks(us, pal, "RMCE01", SlotImage()));
+        Assert.Same(us, RetroRewindRegionPatches.CorrectUnportedHooks(us, pal, "RMCE01", SlotImage()));
     }
 
     [Fact]
@@ -56,14 +66,14 @@ public sealed class RetroRewindRegionPatchesTests
     {
         var chunk = Chunk(Command(KamekCommandId.Addr32, 0x808B4D60));
         Assert.Throws<InvalidDataException>(() =>
-            RetroRewindRegionPatches.CorrectUnportedUsHooks(chunk, chunk, "RMCE01", SlotImage()));
+            RetroRewindRegionPatches.CorrectUnportedHooks(chunk, chunk, "RMCE01", SlotImage()));
     }
 
     [Fact]
     public void IgnoresSharedAddressesOutsideStaticR()
     {
         var chunk = Chunk(Command(KamekCommandId.Write32, 0x80001A80));
-        Assert.Same(chunk, RetroRewindRegionPatches.CorrectUnportedUsHooks(chunk, chunk, "RMCE01", SlotImage()));
+        Assert.Same(chunk, RetroRewindRegionPatches.CorrectUnportedHooks(chunk, chunk, "RMCE01", SlotImage()));
     }
 
     [Fact]
@@ -73,11 +83,11 @@ public sealed class RetroRewindRegionPatchesTests
         var image = SlotImage();
         image.Memory[image.GetOffset(0x808D7580)] ^= 1;
         Assert.Throws<InvalidDataException>(() =>
-            RetroRewindRegionPatches.CorrectUnportedUsHooks(hook, hook, "RMCE01", image));
+            RetroRewindRegionPatches.CorrectUnportedHooks(hook, hook, "RMCE01", image));
         var write = Chunk(Command(KamekCommandId.Write32, 0x808DBCD8));
         Assert.Throws<InvalidDataException>(() =>
-            RetroRewindRegionPatches.CorrectUnportedUsHooks(write, write, "RMCE01", SlotImage()));
-        Assert.Throws<InvalidDataException>(() => RetroRewindRegionPatches.CorrectUnportedUsHooks(
+            RetroRewindRegionPatches.CorrectUnportedHooks(write, write, "RMCE01", SlotImage()));
+        Assert.Throws<InvalidDataException>(() => RetroRewindRegionPatches.CorrectUnportedHooks(
             hook, Chunk(Command(KamekCommandId.Addr32, 0x808DBCD8), Command(KamekCommandId.Branch, 0x80000100)),
             "RMCE01", SlotImage()));
     }
