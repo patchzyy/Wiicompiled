@@ -2079,7 +2079,8 @@ int RunTranslateModCore(string? outputDirectoryOverride)
         Console.WriteLine($"[translator] Retro WFC shared payload validated: {retroWfcLoweringPlan.StaticBytePatches.Count:N0} static byte patch(es), {retroWfcLoweringPlan.ExecutableHooks.Count:N0} executable hook(s), {retroWfcLoweringPlan.StaticPointers.Count:N0} static pointer(s).");
     }
 
-    var patchPlan = KamekPatchPlanner.Build(selected, baseManifest, moduleGuestBase, relFile.Value?.FileSize ?? 0);
+    var relFileSize = project is null ? 0u : relFile.Value?.FileSize ?? 0u;
+    var patchPlan = KamekPatchPlanner.Build(selected, baseManifest, moduleGuestBase, relFileSize);
     var continuationPlan = ContinuationPlanner.Build(selected, baseManifest, moduleGuestBase);
 
     if (patchPlan.Unsupported.Any())
