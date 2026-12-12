@@ -241,6 +241,11 @@ internal static class ProductCurrencySelfTest
         Check("inside: the root itself", ProductCurrency.RelativeInside("/mnt/app", "/mnt/app") is null);
         Check("inside: outside", ProductCurrency.RelativeInside("/mnt/app", "/usr/bin/clang") is null);
         Check("inside: root with trailing slash", ProductCurrency.RelativeInside("/mnt/app/", "/mnt/app/x") == "x");
+        Check("directory inside: the root itself", ProductCurrency.DirectoryInside("/mnt/app", "/mnt/app") == ".");
+        Check("directory inside: root with trailing slash", ProductCurrency.DirectoryInside("/mnt/app/", "/mnt/app") == ".");
+        Check("directory inside: nested", ProductCurrency.DirectoryInside("/mnt/app", "/mnt/app/sysroot") == "sysroot");
+        Check("directory inside: sibling with shared prefix", ProductCurrency.DirectoryInside("/mnt/app", "/mnt/app2") is null);
+        Check("directory inside: outside", ProductCurrency.DirectoryInside("/mnt/app", "/usr") is null);
     }
 
     private static void FileSystemCases()
@@ -343,6 +348,29 @@ internal static class ProductCurrencySelfTest
                 ProductCurrencyProbe.RealPath(Path.Combine(root, "link", "bin", "..", "bin", "clang-18")) == realRoot + "/real/bin/clang-18");
             Check("realpath: missing path", ProductCurrencyProbe.RealPath(Path.Combine(root, "link", "nope")) is null);
             Check("fs: listing refuses links", ProductCurrencyProbe.ListFiles(root, "real") is null);
+
+            var toolkit = Path.Combine(root, "toolkit");
+            Directory.CreateDirectory(Path.Combine(toolkit, "lib"));
+            Directory.CreateDirectory(Path.Combine(toolkit, "sysroot", "usr"));
+            File.WriteAllText(Path.Combine(toolkit, "lib", "libc.so"), "x");
+            Directory.CreateSymbolicLink(Path.Combine(toolkit, "sysroot", "usr", "lib"), "../../lib");
+            Directory.CreateSymbolicLink(Path.Combine(toolkit, "sysroot", "lib64"), "usr/lib");
+            Directory.CreateSymbolicLink(Path.Combine(toolkit, "lib", "loop"), "..");
+            var realToolkit = ProductCurrencyProbe.RealPath(toolkit)!;
+            var sysroot = realToolkit + "/sysroot";
+            var links = ProductCurrencyProbe.LinkIdentity(realToolkit, sysroot);
+            Check("links: inside the toolkit", links is not null);
+            Check("links: stable", ProductCurrencyProbe.LinkIdentity(realToolkit, sysroot) == links);
+            Directory.CreateDirectory(Path.Combine(toolkit, "lib2"));
+            Directory.Delete(Path.Combine(toolkit, "sysroot", "usr", "lib"));
+            Directory.CreateSymbolicLink(Path.Combine(toolkit, "sysroot", "usr", "lib"), "../../lib2");
+            var retargeted = ProductCurrencyProbe.LinkIdentity(realToolkit, sysroot);
+            Check("links: retargeted link changes the identity", retargeted is not null && retargeted != links);
+            Directory.CreateSymbolicLink(Path.Combine(toolkit, "lib2", "outside"), Path.Combine(root, "real"));
+            Check("links: link through the toolkit to outside", ProductCurrencyProbe.LinkIdentity(realToolkit, sysroot) is null);
+            Directory.Delete(Path.Combine(toolkit, "lib2", "outside"));
+            File.CreateSymbolicLink(Path.Combine(toolkit, "sysroot", "usr", "dangling"), "nope");
+            Check("links: dangling link", ProductCurrencyProbe.LinkIdentity(realToolkit, sysroot) is null);
         }
         finally
         {

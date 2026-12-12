@@ -246,6 +246,10 @@ internal static class ProductCurrency
         return IsSafeRelativePath(relative) ? relative : null;
     }
 
+    /// <summary>Like <see cref="RelativeInside"/>, but a directory may also be <paramref name="root"/> itself (".").</summary>
+    public static string? DirectoryInside(string root, string resolved) =>
+        resolved.TrimEnd('/') == root.TrimEnd('/') ? "." : RelativeInside(root, resolved);
+
     public static bool IsSafeRelativePath(string path) =>
         path.Length > 0 && path[0] != '/' && path.IndexOfAny(['\\', '\0', '\t', '\n', '\r']) < 0 &&
         path.Split('/').All(segment => segment.Length > 0 && segment != "." && segment != "..");
@@ -339,7 +343,6 @@ internal static class ProductCurrencyProbe
     private static Dictionary<string, string>? CollectInputs(ProductCurrencyOptions options, out string reason)
     {
         if (!OperatingSystem.IsLinux()) { reason = "only Linux installs are checked"; return null; }
-        if (options.Sysroot is not null) { reason = "--sysroot contents are not tracked"; return null; }
 
         // The AppImage runs this from <AppDir>/usr/bin, and its manifest sits at <AppDir>.
         var resolvedRoot = RealPath(Path.Combine(AppContext.BaseDirectory, "..", ".."));
@@ -391,9 +394,27 @@ internal static class ProductCurrencyProbe
                 return null;
             }
             var resolved = RealPath(options.NativePrebuiltDir);
-            var relative = resolved is null || !Directory.Exists(resolved) ? null : ProductCurrency.RelativeInside(toolkitRoot, resolved);
+            var relative = resolved is null || !Directory.Exists(resolved) ? null : ProductCurrency.DirectoryInside(toolkitRoot, resolved);
             if (relative is null) { reason = "the native prebuilt package is not part of the toolkit"; return null; }
+            var links = LinkIdentity(toolkitRoot, resolved!);
+            if (links is null) { reason = "the native prebuilt package links outside the toolkit"; return null; }
             inputs["tool.native-prebuilt"] = relative;
+            inputs["tool.native-prebuilt.links"] = links;
+        }
+
+        // The toolkit manifest covers a sysroot inside the toolkit; its links are recorded separately.
+        if (string.IsNullOrEmpty(options.Sysroot))
+            inputs["tool.sysroot"] = ProductCurrency.None;
+        else
+        {
+            if (!Path.IsPathRooted(options.Sysroot)) { reason = "the sysroot is given by a relative path"; return null; }
+            var resolved = RealPath(options.Sysroot);
+            var relative = resolved is null || !Directory.Exists(resolved) ? null : ProductCurrency.DirectoryInside(toolkitRoot, resolved);
+            if (relative is null) { reason = "the sysroot is not part of the toolkit"; return null; }
+            var links = LinkIdentity(toolkitRoot, resolved!);
+            if (links is null) { reason = "the sysroot links outside the toolkit"; return null; }
+            inputs["tool.sysroot"] = relative;
+            inputs["tool.sysroot.links"] = links;
         }
 
         var toolkit = ProductCurrency.ToolkitIdentity(File.ReadAllBytes(manifestPath), required,
@@ -536,6 +557,38 @@ internal static class ProductCurrencyProbe
         {
             reporter.Diagnostic($"Could not record the product provenance ({ex.Message.TrimEnd('.')}).");
         }
+    }
+
+    /// <summary>
+    /// A digest of every link reachable from <paramref name="directory"/> and where it leads, or null when
+    /// one leads outside <paramref name="root"/>. The toolkit manifest lists regular files only, so links
+    /// are not covered by it.
+    /// </summary>
+    public static string? LinkIdentity(string root, string directory)
+    {
+        var pending = new Stack<string>([directory]);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var lines = new List<string>();
+        while (pending.TryPop(out var current))
+        {
+            if (!seen.Add(current)) continue;
+            foreach (var entry in new DirectoryInfo(current).EnumerateFileSystemInfos())
+            {
+                if (entry.LinkTarget is null)
+                {
+                    if (entry is DirectoryInfo) pending.Push(entry.FullName);
+                    continue;
+                }
+                var resolved = RealPath(entry.FullName);
+                var target = resolved is null ? null : ProductCurrency.DirectoryInside(root, resolved);
+                var link = ProductCurrency.DirectoryInside(root, entry.FullName.Replace('\\', '/'));
+                if (target is null || link is null) return null;
+                lines.Add(link + "\t" + target + "\n");
+                if (Directory.Exists(resolved)) pending.Push(resolved!);
+            }
+        }
+        lines.Sort(StringComparer.Ordinal);
+        return ProductCurrency.Sha256Hex(Encoding.UTF8.GetBytes(string.Concat(lines)));
     }
 
     /// <summary>
