@@ -806,9 +806,44 @@ bool FatalPopupSuppressedByLauncher() {
     return value != nullptr && std::string_view(value) == "1";
 }
 
+// Length of the well-formed UTF-8 sequence starting at text[index], or 0 when it is malformed or
+// cut short (details are truncated at a byte count, which can split a character).
+size_t ValidUtf8SequenceLength(std::string_view text, size_t index) {
+    const auto lead = static_cast<unsigned char>(text[index]);
+    size_t length = 0;
+    unsigned char secondMin = 0x80;
+    unsigned char secondMax = 0xBF;
+    if (lead >= 0xC2 && lead <= 0xDF) {
+        length = 2;
+    } else if (lead >= 0xE0 && lead <= 0xEF) {
+        length = 3;
+        if (lead == 0xE0) secondMin = 0xA0; // overlong
+        if (lead == 0xED) secondMax = 0x9F; // UTF-16 surrogates
+    } else if (lead >= 0xF0 && lead <= 0xF4) {
+        length = 4;
+        if (lead == 0xF0) secondMin = 0x90; // overlong
+        if (lead == 0xF4) secondMax = 0x8F; // above U+10FFFF
+    } else {
+        return 0;
+    }
+    if (index + length > text.size()) {
+        return 0;
+    }
+    for (size_t offset = 1; offset < length; ++offset) {
+        const auto continuation = static_cast<unsigned char>(text[index + offset]);
+        const unsigned char min = offset == 1 ? secondMin : 0x80;
+        const unsigned char max = offset == 1 ? secondMax : 0xBF;
+        if (continuation < min || continuation > max) {
+            return 0;
+        }
+    }
+    return length;
+}
+
 void AppendJsonString(std::string& out, std::string_view text) {
     out.push_back('"');
-    for (const char c : text) {
+    for (size_t index = 0; index < text.size();) {
+        const char c = text[index];
         const auto byte = static_cast<unsigned char>(c);
         if (c == '"' || c == '\\') {
             out.push_back('\\');
@@ -818,11 +853,18 @@ void AppendJsonString(std::string& out, std::string_view text) {
             std::snprintf(escaped, sizeof(escaped), "\\u%04x", byte);
             out.append(escaped);
         } else if (byte >= 0x80) {
-            // Details are not guaranteed to be valid UTF-8; keep the file parseable.
+            // Keep valid UTF-8 (paths can hold any character); replace only broken bytes so the
+            // file always parses.
+            if (const size_t length = ValidUtf8SequenceLength(text, index); length != 0) {
+                out.append(text.substr(index, length));
+                index += length;
+                continue;
+            }
             out.push_back('?');
         } else {
             out.push_back(c);
         }
+        ++index;
     }
     out.push_back('"');
 }
