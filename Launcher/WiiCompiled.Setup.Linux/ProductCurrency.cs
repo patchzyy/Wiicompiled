@@ -399,7 +399,7 @@ internal static class ProductCurrencyProbe
             inputs["tool.native-prebuilt"] = relative;
         }
 
-        // A sysroot inside the toolkit is covered by the toolkit manifest; one outside it is not tracked.
+        // The toolkit manifest covers a sysroot inside the toolkit, as long as none of its links lead outside.
         if (string.IsNullOrEmpty(options.Sysroot))
             inputs["tool.sysroot"] = ProductCurrency.None;
         else
@@ -408,6 +408,7 @@ internal static class ProductCurrencyProbe
             var resolved = RealPath(options.Sysroot);
             var relative = resolved is null || !Directory.Exists(resolved) ? null : ProductCurrency.DirectoryInside(toolkitRoot, resolved);
             if (relative is null) { reason = "the sysroot is not part of the toolkit"; return null; }
+            if (!LinksStayInside(toolkitRoot, resolved!)) { reason = "the sysroot links outside the toolkit"; return null; }
             inputs["tool.sysroot"] = relative;
         }
 
@@ -551,6 +552,32 @@ internal static class ProductCurrencyProbe
         {
             reporter.Diagnostic($"Could not record the product provenance ({ex.Message.TrimEnd('.')}).");
         }
+    }
+
+    /// <summary>
+    /// True when every link reachable from <paramref name="directory"/> resolves inside <paramref name="root"/>.
+    /// The toolkit manifest lists regular files only, so a link leading outside it would go untracked.
+    /// </summary>
+    public static bool LinksStayInside(string root, string directory)
+    {
+        var pending = new Stack<string>([directory]);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        while (pending.TryPop(out var current))
+        {
+            if (!seen.Add(current)) continue;
+            foreach (var entry in new DirectoryInfo(current).EnumerateFileSystemInfos())
+            {
+                if (entry.LinkTarget is null)
+                {
+                    if (entry is DirectoryInfo) pending.Push(entry.FullName);
+                    continue;
+                }
+                var resolved = RealPath(entry.FullName);
+                if (resolved is null || ProductCurrency.DirectoryInside(root, resolved) is null) return false;
+                if (Directory.Exists(resolved)) pending.Push(resolved);
+            }
+        }
+        return true;
     }
 
     /// <summary>
