@@ -2029,10 +2029,10 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     if (string.Equals(profile?.Name, "retro-rewind", StringComparison.OrdinalIgnoreCase))
     {
         var corrected = pul.IsCombined && !string.Equals(region, "P", StringComparison.OrdinalIgnoreCase)
-            ? RetroRewindRegionPatches.CorrectUnportedUsHooks(selected, pul.SelectRegion("P"), project?.Identity.GameId, image.Value)
+            ? RetroRewindRegionPatches.CorrectUnportedHooks(selected, pul.SelectRegion("P"), project?.Identity.GameId, image.Value)
             : selected;
         if (!ReferenceEquals(corrected, selected))
-            Console.WriteLine("[translator] Moved Retro Rewind's unported PAL vtable hooks to their NTSC-U slots.");
+            Console.WriteLine("[translator] Moved Retro Rewind's unported PAL vtable hooks to their regional slots.");
         var esrb = RetroRewindRegionPatches.ApplyUsEsrbSkip(corrected, project?.Identity.GameId, image.Value);
         if (!ReferenceEquals(esrb, corrected))
             Console.WriteLine("[translator] Applied Retro Rewind's NTSC-U ESRB skip statically at 0x80604094.");
