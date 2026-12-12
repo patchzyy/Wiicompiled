@@ -929,6 +929,43 @@ static bool WriteDisplayListBurst(const uint8_t* data, uint32_t sizeBytes) {
 
 static void FifoWriteBurstImpl(const uint8_t* data, uint32_t sizeBytes);
 
+[[gnu::always_inline]] static inline void FifoWrite(u32 val, uint32_t sizeBytes) {
+    // Beginning the frame comes first so the shadow sees the write in the order the worker does.
+    const bool defer = GxWorker::ShouldDefer();
+    if (defer) {
+        EnsureAuroraFrameForFifo();
+    }
+    // A recording display list stores the write; anything else reaches the FIFO parser.
+    if (GxVtxShadow::OnGameThread() && !IsDisplayListActive()) {
+        GxVtxShadow::g_tracker.FifoWrite(val, sizeBytes);
+    }
+    if (defer) {
+        GxWorker::FifoWrite(val, sizeBytes);
+        return;
+    }
+    HleFifoWrite(val, sizeBytes);
+}
+
+extern "C" void GX_HLE_FIFO_Write32(uint32_t val) { FifoWrite(val, 4); }
+extern "C" void GX_HLE_FIFO_Write16(uint16_t val) { FifoWrite(static_cast<u32>(val), 2); }
+extern "C" void GX_HLE_FIFO_Write8(uint8_t val) { FifoWrite(static_cast<u32>(val), 1); }
+
+extern "C" void GX_HLE_FIFO_WriteCommand(uint8_t command, uint32_t first, uint32_t second) {
+    // Only skip the intermediate parser states for a whole list call at a command boundary.
+    if (GxWorker::ShouldDefer() && g_auroraFrameActive.load(std::memory_order_acquire) &&
+        !IsDisplayListActive() && GxVtxShadow::g_tracker.CanStartListCall(command)) {
+        GxVtxShadow::Tracker::PrefetchList(first);
+        GxWorker::FifoWrite(command, 1);
+        GxWorker::FifoWrite(first, 4);
+        GxVtxShadow::g_tracker.FifoListCall(first, second);
+        GxWorker::FifoWrite(second, 4);
+        return;
+    }
+    GX_HLE_FIFO_Write8(command);
+    GX_HLE_FIFO_Write32(first);
+    GX_HLE_FIFO_Write32(second);
+}
+
 extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes) {
     if (data == nullptr || sizeBytes == 0) {
         return;

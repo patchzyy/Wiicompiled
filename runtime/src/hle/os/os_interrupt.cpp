@@ -18,7 +18,8 @@
 extern "C" uint32_t SetInterruptMask_801a66e0(uint32_t mask, uint32_t enable);
 
 namespace OsHleInternal {
-std::atomic<bool> g_interrupts_enabled{true};
+// Keep the game thread's frequent stores off the AX worker's ARAM generation cache line.
+alignas(64) std::atomic<bool> g_interrupts_enabled{true};
 std::atomic<uint32_t> g_interrupt_mask{0};
 } // namespace OsHleInternal
 

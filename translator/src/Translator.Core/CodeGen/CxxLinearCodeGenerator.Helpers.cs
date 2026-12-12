@@ -204,7 +204,12 @@ public sealed partial class CxxLinearCodeGenerator
     private static string PairedAssignment(string destination, string expression, RepresentationEnvironment types)
     {
         if (IsFloatRegister(destination))
-            return $"PpcSetPairedFprInline({FprStorageExpression(destination)}, {expression});";
+        {
+            var storage = FprStorageExpression(destination);
+            return _nativeFprs?.Destination(destination, paired: true) is { } pair
+                ? $"{pair} = PpcPsToM128Inline({expression});"
+                : $"PpcSetPairedFprInline({storage}, {expression});";
+        }
         return $"{ToDestination(destination, types)} = {expression};";
     }
 

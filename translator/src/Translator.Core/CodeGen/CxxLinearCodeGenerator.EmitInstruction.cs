@@ -29,7 +29,8 @@ public sealed partial class CxxLinearCodeGenerator
         IReadOnlyDictionary<GuestStateFreeCallSiteKey, GuestStateFreeCallVariant> stateFreeCallSiteVariants,
         IReadOnlySet<uint> modOverridableCallTargets,
         bool shareLrContinuationDispatch,
-        IReadOnlyDictionary<string, HashSet<string>>? resumeLabelPairedStates)
+        IReadOnlyDictionary<string, HashSet<string>>? resumeLabelPairedStates,
+        IReadOnlySet<string>? stackRanges = null, IrBinary? previousBinary = null)
     {
         if (ins is IrPhi)
         {
@@ -46,8 +47,16 @@ public sealed partial class CxxLinearCodeGenerator
                 {
                     var dest = ToDestination(assign.Destination, types);
                     var src = ToRegisterAssignmentExpression(assign.Destination, assign.Value, types);
+                    var copyPair = _knownSingleFprsBefore.IsPaired(assign.Value);
+                    if (_nativeFprs?.Destination(assign.Destination, copyPair) is { } native)
+                    {
+                        if (_nativeFprs.TryReuseWidenedCopy(assign))
+                            sb.AppendLine($"{pad}{dest} = {src};");
+                        dest = native;
+                        src = _nativeFprs.Read(assign.Value, copyPair) ??
+                            throw new InvalidOperationException($"Missing native FPR for {assign.Value.RegisterName}.");
+                    }
                     sb.AppendLine($"{pad}{dest} = {src};");
-                    EmitFprShadowCopy(sb, pad, assign.Destination, assign.Value, "fmr");
                     if (IsFloatRegister(assign.Destination))
                     {
                         var paired = false;
@@ -73,11 +82,18 @@ public sealed partial class CxxLinearCodeGenerator
                         ? ToScalarFloatExpression(bin.Right, types, localPaired)
                         : ToExpression(bin.Right, types);
                     var expr = BinaryExpressionWithOperands(bin, left, right);
-                    sb.AppendLine($"{pad}{dest} = {expr};");
-                    if (bin.Op is "fneg" or "fabs")
+                    if (_nativeFprs?.Destination(bin.Destination, paired: false) is { } native)
                     {
-                        EmitFprShadowCopy(sb, pad, bin.Destination, bin.Left, bin.Op);
+                        dest = native;
+                        expr = bin.Op switch
+                        {
+                            "frsp" => $"PpcForceSingleValueInline({left})",
+                            "frsp_noni" => $"static_cast<float>({left})",
+                            _ => BinaryExpressionWithOperands(bin, _nativeFprs.Read(bin.Left, paired: false) ??
+                                throw new InvalidOperationException($"Missing native FPR for {bin.Left.RegisterName}."), right)
+                        };
                     }
+                    sb.AppendLine($"{pad}{dest} = {expr};");
                     if (IsFloatRegister(bin.Destination))
                     {
                         localPaired[GetRegisterBaseName(bin.Destination)] = false;
@@ -91,12 +107,21 @@ public sealed partial class CxxLinearCodeGenerator
                     var isFloatDest = (destType is ValueRepresentation pt && pt.IsFloat) ||
                                       IsFloatRegister(load.Destination);
 
-                    if (TryEmitStackLoad(load, dest, isFloatDest, sb, pad, types, stackFacts))
+                    if (load.SizeBytes == 4 && _nativeFprs?.Destination(load.Destination, paired: false) is { } native)
+                    {
+                        var address = stackFacts.TryResolve(load.Address, out _)
+                            ? Address(load.Address, types)
+                            : RemapAddress(load.Address, types, localConstants, linkedAddressRemap);
+                        var word = FlatAccessCall(GuestLoadHelper(4, isFloat: false), load.Address, address, types);
+                        sb.AppendLine($"{pad}{native} = PpcBitCastToFloatInline({word});");
+                        dest = $"PpcBitCastToU32Inline({native})";
+                    }
+                    else if (TryEmitStackLoad(load, dest, isFloatDest, sb, pad, types, stackFacts))
                     {
                     }
                     else if (isFloatDest && load.SizeBytes == 4)
                     {
-                        sb.AppendLine($"{pad}{dest} = {FlatAccessCall(GuestLoadHelper(4, isFloat: true), load.Address, RemapAddress(load.Address, types, localConstants, linkedAddressRemap), types, ShadowTrailing(FprShadowArgument(load.Destination)))};");
+                        sb.AppendLine($"{pad}{dest} = {FlatAccessCall(GuestLoadHelper(4, isFloat: true), load.Address, RemapAddress(load.Address, types, localConstants, linkedAddressRemap), types)};");
                     }
                     else if (isFloatDest && load.SizeBytes == 8)
                     {
@@ -142,7 +167,8 @@ public sealed partial class CxxLinearCodeGenerator
                     // FIFO form drops the address and the RAM form skips the MMIO test.
                     // A resumed body may not have run that def. The checked MMIO load
                     // above still reads the runtime address, so it stays.
-                    if (!resumableBody && TryEmitKnownGpuFifoStore(store, srcExpr, isFloatStore, sb, pad, knownConstants))
+                    var single = isFloatStore && store.SizeBytes == 4 ? _nativeFprs?.Read(store.Source, paired: false) : null;
+                    if (!resumableBody && TryEmitKnownGpuFifoStore(store, single ?? srcExpr, isFloatStore, sb, pad, knownConstants))
                     {
                         break;
                     }
@@ -160,17 +186,13 @@ public sealed partial class CxxLinearCodeGenerator
                             ? FlatWriteAfterReadHelper(Bits(sizeBytes), isFloat)
                             : GuestStoreHelper(sizeBytes, isFloat);
 
-                    // stfs of a rounded single narrows with a host float conversion (ConvertPpcKnownSingleToSingleBits);
-                    // stfs of an lfs value stores its shadow (ConvertPpcShadowedSingleToSingleBits).
-                    var (knownSingleSuffix, shadowArgument) = isFloatStore && store.SizeBytes == 4
-                        ? Float32StoreForm(store.Source, localPaired)
-                        : (string.Empty, string.Empty);
-                    if (TryEmitStackStore(store, srcExpr, isFloatStore, sb, pad, types, stackFacts, knownSingleSuffix, shadowArgument))
+                    var suffix = single is null ? string.Empty : "Native";
+                    if (TryEmitStackStore(store, single ?? srcExpr, isFloatStore, sb, pad, types, stackFacts, suffix))
                     {
                     }
                     else if (isFloatStore && store.SizeBytes == 4)
                     {
-                        sb.AppendLine($"{pad}{FlatAccessCall(StoreHelper(4, isFloat: true) + knownSingleSuffix, store.Address, RemapAddress(store.Address, types, localConstants, linkedAddressRemap), types, srcExpr + shadowArgument)};");
+                        sb.AppendLine($"{pad}{FlatAccessCall(StoreHelper(4, isFloat: true) + suffix, store.Address, RemapAddress(store.Address, types, localConstants, linkedAddressRemap), types, single ?? srcExpr)};");
                     }
                     else if (isFloatStore && store.SizeBytes == 8)
                     {
@@ -195,12 +217,10 @@ public sealed partial class CxxLinearCodeGenerator
                 break;
             case IrResolveGuestMemoryRange resolve:
                 {
-                    if (GetRegisterBaseName(resolve.Base.RegisterName!).Equals("r1", StringComparison.OrdinalIgnoreCase) &&
-                        resolve.MinOffset >= short.MinValue && resolve.Length > 0 &&
-                        (long)resolve.MinOffset + resolve.Length - 1 <= short.MaxValue)
+                    if (stackRanges?.Contains(resolve.Destination) == true)
                     {
                         var stackStart = Address(new IrAddress(resolve.Base.RegisterName!, resolve.MinOffset), types);
-                        sb.AppendLine($"{pad}{resolve.Destination} = MemoryInline::ResolveStackRangeHost({stackStart});");
+                        sb.AppendLine($"{pad}{resolve.Destination} = MemoryInline::ResolveStackRangeHost({stackStart}, {resolve.Length}u);");
                         break;
                     }
                     var start = RemapAddress(
@@ -216,8 +236,10 @@ public sealed partial class CxxLinearCodeGenerator
                     var isFloatDest = (destType is ValueRepresentation pt && pt.IsFloat) || IsFloatRegister(load.Destination);
                     var address = RemapAddress(load.OriginalAddress, types, localConstants, linkedAddressRemap);
                     var helper = isFloatDest ? $"Float{Bits(load.SizeBytes)}" : Bits(load.SizeBytes).ToString();
-                    var shadow = isFloatDest && load.SizeBytes == 4 ? FprShadowArgument(load.Destination) : string.Empty;
-                    sb.AppendLine($"{pad}{dest} = MemoryInline::ReadResolved{helper}({load.Range}, {load.RangeOffset}u, {address}{shadow});");
+                    if (load.SizeBytes == 4 && _nativeFprs?.Destination(load.Destination, paired: false) is { } native)
+                        sb.AppendLine($"{pad}{native} = PpcBitCastToFloatInline(MemoryInline::ReadResolved32({load.Range}, {load.RangeOffset}u, {address}));");
+                    else
+                        sb.AppendLine($"{pad}{dest} = MemoryInline::ReadResolved{helper}({load.Range}, {load.RangeOffset}u, {address});");
                     if (IsFloatRegister(load.Destination))
                         localPaired[GetRegisterBaseName(load.Destination)] = false;
                 }
@@ -232,14 +254,12 @@ public sealed partial class CxxLinearCodeGenerator
                         srcExpr = $"PPC_PsToScalarInline({srcExpr})";
                     var address = RemapAddress(store.OriginalAddress, types, localConstants, linkedAddressRemap);
                     var helper = isFloatStore ? $"Float{Bits(store.SizeBytes)}" : Bits(store.SizeBytes).ToString();
-                    var shadowArgument = string.Empty;
-                    if (isFloatStore && store.SizeBytes == 4)
+                    if (isFloatStore && store.SizeBytes == 4 && _nativeFprs?.Read(store.Source, paired: false) is { } native)
                     {
-                        (var suffix, shadowArgument) = Float32StoreForm(store.Source, localPaired);
-                        helper += suffix;
+                        helper += "Native";
+                        srcExpr = native;
                     }
                     var value = isFloatStore || store.SizeBytes == 4 ? srcExpr : $"static_cast<uint{Bits(store.SizeBytes)}_t>({srcExpr})";
-                    value += shadowArgument;
                     sb.AppendLine($"{pad}MemoryInline::WriteResolved{helper}({store.Range}, {store.RangeOffset}u, {address}, {value});");
                 }
                 break;
@@ -301,12 +321,16 @@ public sealed partial class CxxLinearCodeGenerator
                     var pairHelper = pair.ElementSizeBytes == 2
                         ? $"MemoryInline::ReadResolvedPair16({pair.Range}, {pair.RangeOffset}u)"
                         : $"MemoryInline::ReadResolvedPair32({pair.Range}, {pair.RangeOffset}u)";
-                    string Shadow(string destination, bool isFloat) =>
-                        isFloat && pair.ElementSizeBytes == 4 ? FprShadowArgument(destination) : string.Empty;
-                    string FastValue(string member, bool isFloat, string destination) => isFloat
-                        ? $"PpcWidenSingleBitsInline(resolved_pair.{member}{Shadow(destination, isFloat)})"
-                        : $"resolved_pair.{member}";
-                    string SlowHelper(bool isFloat) => isFloat ? $"Float{Bits(pair.ElementSizeBytes)}" : Bits(pair.ElementSizeBytes).ToString();
+                    string Assignment(string destination, bool isFloat, string member, string address, long offset, bool fast)
+                    {
+                        var dest = ToDestination(destination, types);
+                        var native = pair.ElementSizeBytes == 4 ? _nativeFprs?.Destination(destination, paired: false) : null;
+                        var helper = isFloat && native is null ? $"Float{Bits(pair.ElementSizeBytes)}" : Bits(pair.ElementSizeBytes).ToString();
+                        var value = fast ? $"resolved_pair.{member}" : $"MemoryInline::ReadResolved{helper}({pair.Range}, {offset}u, {address})";
+                        if (native is not null) return $"{native} = PpcBitCastToFloatInline({value});";
+                        if (fast && isFloat) value = $"PpcWidenSingleBitsInline({value})";
+                        return $"{dest} = {value};";
+                    }
                     var firstMember = pair.Descending ? "second" : "first";
                     var secondMember = pair.Descending ? "first" : "second";
                     var firstOffset = pair.Descending ? pair.RangeOffset + pair.ElementSizeBytes : pair.RangeOffset;
@@ -314,11 +338,11 @@ public sealed partial class CxxLinearCodeGenerator
                     sb.AppendLine($"{pad}{{");
                     sb.AppendLine($"{pad}    const auto resolved_pair = {pairHelper};");
                     sb.AppendLine($"{pad}    if (resolved_pair.valid) {{");
-                    sb.AppendLine($"{pad}        {ToDestination(pair.FirstDestination, types)} = {FastValue(firstMember, firstFloat, pair.FirstDestination)};");
-                    sb.AppendLine($"{pad}        {ToDestination(pair.SecondDestination, types)} = {FastValue(secondMember, secondFloat, pair.SecondDestination)};");
+                    sb.AppendLine($"{pad}        {Assignment(pair.FirstDestination, firstFloat, firstMember, firstAddress, firstOffset, true)}");
+                    sb.AppendLine($"{pad}        {Assignment(pair.SecondDestination, secondFloat, secondMember, secondAddress, secondOffset, true)}");
                     sb.AppendLine($"{pad}    }} else {{");
-                    sb.AppendLine($"{pad}        {ToDestination(pair.FirstDestination, types)} = MemoryInline::ReadResolved{SlowHelper(firstFloat)}({pair.Range}, {firstOffset}u, {firstAddress}{Shadow(pair.FirstDestination, firstFloat)});");
-                    sb.AppendLine($"{pad}        {ToDestination(pair.SecondDestination, types)} = MemoryInline::ReadResolved{SlowHelper(secondFloat)}({pair.Range}, {secondOffset}u, {secondAddress}{Shadow(pair.SecondDestination, secondFloat)});");
+                    sb.AppendLine($"{pad}        {Assignment(pair.FirstDestination, firstFloat, firstMember, firstAddress, firstOffset, false)}");
+                    sb.AppendLine($"{pad}        {Assignment(pair.SecondDestination, secondFloat, secondMember, secondAddress, secondOffset, false)}");
                     sb.AppendLine($"{pad}    }}");
                     sb.AppendLine($"{pad}}}");
                     if (IsFloatRegister(pair.FirstDestination)) localPaired[GetRegisterBaseName(pair.FirstDestination)] = false;
@@ -327,40 +351,36 @@ public sealed partial class CxxLinearCodeGenerator
                 break;
             case IrResolvedStorePair pair:
                 {
-                    bool IsFloat(IrValue source) => source.RegisterName is { } name && IsFloatRegister(name);
-                    string Source(IrValue source)
+                    (string Value, string Word, string Helper) Source(IrValue source)
                     {
+                        if (pair.ElementSizeBytes == 4 && source.RegisterName is { } name && IsFloatRegister(name))
+                        {
+                            if (_nativeFprs?.Read(source, paired: false) is { } single)
+                                return (single, $"PpcBitCastToU32Inline({single})", "Float32Native");
+                            var scalar = ToScalarFloatExpression(source, types, localPaired);
+                            return (scalar, $"MemoryInline::ConvertPpcDoubleToSingleBits({scalar})", "Float32");
+                        }
+
                         var expression = ToExpression(source, types);
-                        if (pair.ElementSizeBytes == 4 && source.RegisterName is { } name && IsFloatRegister(name) &&
-                            localPaired.TryGetValue(GetRegisterBaseName(name), out var paired) && paired)
-                            expression = $"PPC_PsToScalarInline({expression})";
-                        return expression;
+                        return (expression, $"static_cast<uint32_t>({expression})", Bits(pair.ElementSizeBytes).ToString());
                     }
-                    var firstFloat = IsFloat(pair.FirstSource);
-                    var secondFloat = IsFloat(pair.SecondSource);
                     var first = Source(pair.FirstSource);
                     var second = Source(pair.SecondSource);
-                    string Raw(string value, bool isFloat) => isFloat
-                        ? $"PpcBitCastToU32Inline(static_cast<float>({value}))"
-                        : $"static_cast<uint32_t>({value})";
                     var lowSource = pair.Descending ? second : first;
                     var highSource = pair.Descending ? first : second;
-                    var lowFloat = pair.Descending ? secondFloat : firstFloat;
-                    var highFloat = pair.Descending ? firstFloat : secondFloat;
                     var packed = pair.ElementSizeBytes == 2
-                        ? $"((static_cast<uint32_t>(static_cast<uint16_t>({lowSource})) << 16) | static_cast<uint16_t>({highSource}))"
-                        : $"((static_cast<uint64_t>({Raw(lowSource, lowFloat)}) << 32) | {Raw(highSource, highFloat)})";
+                        ? $"((static_cast<uint32_t>(static_cast<uint16_t>({lowSource.Value})) << 16) | static_cast<uint16_t>({highSource.Value}))"
+                        : $"((static_cast<uint64_t>({lowSource.Word}) << 32) | {highSource.Word})";
                     var firstAddress = RemapAddress(pair.FirstOriginalAddress, types, localConstants, linkedAddressRemap);
                     var secondAddress = RemapAddress(pair.SecondOriginalAddress, types, localConstants, linkedAddressRemap);
                     var fast = pair.ElementSizeBytes == 2
                         ? $"MemoryInline::WriteResolvedPair16({pair.Range}, {pair.RangeOffset}u, {packed})"
                         : $"MemoryInline::WriteResolvedPair32({pair.Range}, {pair.RangeOffset}u, {packed})";
-                    string Helper(bool isFloat) => isFloat ? $"Float{Bits(pair.ElementSizeBytes)}" : Bits(pair.ElementSizeBytes).ToString();
                     var firstOffset = pair.Descending ? pair.RangeOffset + pair.ElementSizeBytes : pair.RangeOffset;
                     var secondOffset = pair.Descending ? pair.RangeOffset : pair.RangeOffset + pair.ElementSizeBytes;
                     sb.AppendLine($"{pad}if (!{fast}) {{");
-                    sb.AppendLine($"{pad}    MemoryInline::WriteResolved{Helper(firstFloat)}({pair.Range}, {firstOffset}u, {firstAddress}, {first});");
-                    sb.AppendLine($"{pad}    MemoryInline::WriteResolved{Helper(secondFloat)}({pair.Range}, {secondOffset}u, {secondAddress}, {second});");
+                    sb.AppendLine($"{pad}    MemoryInline::WriteResolved{first.Helper}({pair.Range}, {firstOffset}u, {firstAddress}, {first.Value});");
+                    sb.AppendLine($"{pad}    MemoryInline::WriteResolved{second.Helper}({pair.Range}, {secondOffset}u, {secondAddress}, {second.Value});");
                     sb.AppendLine($"{pad}}}");
                 }
                 break;
@@ -393,6 +413,13 @@ public sealed partial class CxxLinearCodeGenerator
                         call.Target, call.Arguments, argumentNormalization, pad, localPaired, guestAbiProvider);
                     var callSiteKey = new GuestStateFreeCallSiteKey(currentLabel, addr, directCallOrdinal);
                     var hasCallSiteVariant = stateFreeCallSiteVariants.TryGetValue(callSiteKey, out var callSiteVariant);
+                    if (hasCallSiteVariant)
+                    {
+                        var siteOnly = !stateFreeCallSymbols.ContainsKey(addr);
+                        hasCallSiteVariant = (!siteOnly || (argumentNormalization.Length == 0 &&
+                                             !IsGuestPairedScalarFloatReturn(guestAbiProvider, call.Target))) &&
+                                             StateFreeCallCoversOutputs(addr, callSiteVariant!.Contract, guestAbiContracts, siteOnly);
+                    }
                     var stateFreeSymbol = hasCallSiteVariant
                         ? callSiteVariant!.Symbol
                         : stateFreeCallSymbols.GetValueOrDefault(addr);
@@ -403,7 +430,9 @@ public sealed partial class CxxLinearCodeGenerator
                     // CFG liveness, which does not see a resume reading an output.
                     var usesStateFreeCall = !resumableBody &&
                                             stateFreeSymbol is not null && stateFreeContract is not null &&
-                                            IsStateFreeCallSafe(stateFreeContract);
+                                            IsStateFreeCallSafe(stateFreeContract) &&
+                                            (hasCallSiteVariant || StateFreeCallCoversOutputs(
+                                                addr, stateFreeContract, guestAbiContracts));
                     var resumesThroughLinkRegister =
                         nonReturningCallTargets.Contains(addr) ||
                         (lrContinuationCallTargets.Contains(addr) && localFallthroughLr.HasValue);
@@ -419,6 +448,7 @@ public sealed partial class CxxLinearCodeGenerator
                         !IsGuestPairedScalarFloatReturn(guestAbiProvider, call.Target);
                     if (marshalsStateFreeThroughResidency)
                     {
+                        _nativeFprs?.FlushForCall(sb, ResidencyBoundarySync.Full);
                         EmitResidentStateFreeCall(
                             sb, pad, bufferBaseLength, addr, stateFreeSymbol!, stateFreeContract!,
                             localFallthroughLr, stateFreeAbiContracts, stateFreeCallSymbols);
@@ -433,8 +463,23 @@ public sealed partial class CxxLinearCodeGenerator
                     var boundarySync = usesStateFreeCall || argumentNormalization.Length != 0 || resumesThroughLinkRegister
                         ? ResidencyBoundarySync.Full
                         : ResolveDirectCallBoundarySync(addr, guestAbiContracts, modOverridableCallTargets);
-                    if (!boundarySync.IsFull &&
-                        IsGuestPairedScalarFloatReturn(guestAbiProvider, call.Target))
+                    var pairedReturn = IsGuestPairedScalarFloatReturn(guestAbiProvider, call.Target);
+                    _nativeFprs?.FlushForCall(sb, pairedReturn ? ResidencyBoundarySync.Full : boundarySync);
+                    if (!resumableBody && !resumesThroughLinkRegister &&
+                        !usesStateFreeCall && !pairedReturn && argumentNormalization.Length == 0 &&
+                        linkedAddressRemap is null && !modOverridableCallTargets.Contains(addr) &&
+                        TryEmitGuardedConstantReturn(sb, pad, addr, guestAbiContracts, boundarySync))
+                    {
+                        EmitNormalizeGuestCallFloatReturn(call.Target, sb, pad, localPaired, guestAbiProvider);
+                        break;
+                    }
+                    if (!boundarySync.IsFull && !pairedReturn &&
+                        TryEmitResidentNativeCall(sb, pad, addr, guestAbiContracts, boundarySync))
+                    {
+                        EmitNormalizeGuestCallFloatReturn(call.Target, sb, pad, localPaired, guestAbiProvider);
+                        break;
+                    }
+                    if (!boundarySync.IsFull && pairedReturn)
                     {
                         // The return normalization below rewrites ctx->fpr[1]
                         // directly, so f1 has to be part of this boundary even if
@@ -445,7 +490,7 @@ public sealed partial class CxxLinearCodeGenerator
                     sb.Append(argumentNormalization);
                     if (usesStateFreeCall)
                     {
-                        sb.AppendLine($"{pad}if ({StateFreeAvailabilityCondition(addr, stateFreeAbiContracts, stateFreeCallSymbols)}) {{");
+                        sb.AppendLine($"{pad}if ({StateFreeAvailabilityCondition(addr, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeContract!)}) {{");
                         if (StateFreeHasOutputs(stateFreeContract!))
                         {
                             // Uniquified by the call site's position in the
@@ -523,7 +568,7 @@ public sealed partial class CxxLinearCodeGenerator
                 else
                 {
                     // Try inline expansion first for performance
-                    if (TryEmitInlinePpc(call, sb, pad, types, localPaired, stackFacts))
+                    if (TryEmitInlinePpc(call, sb, pad, types, localPaired, stackFacts, previousBinary))
                     {
                         // Inline code was emitted - update paired tracking
                         if (!string.IsNullOrWhiteSpace(call.Destination) && IsFloatRegister(call.Destination))
@@ -587,7 +632,7 @@ public sealed partial class CxxLinearCodeGenerator
                 {
                     var indirectTarget = ToExpression(icall.Target, types);
                     AppendFlush(sb, pad);
-                    sb.AppendLine($"{pad}InvokeIndirectCpu({indirectTarget}, ctx);");
+                    EmitIndirectDispatch(sb, pad, indirectTarget, jump: false);
                     AppendReload(sb, pad);
                     // f1 is the conventional scalar floating-point return.
                     // Do not retag the other volatile FPRs: a callee that leaves
@@ -602,7 +647,7 @@ public sealed partial class CxxLinearCodeGenerator
                     // and this frame never observes registers again, so the
                     // locals must not be written back afterwards.
                     AppendExitFlush(sb, pad);
-                    sb.AppendLine($"{pad}InvokeIndirectJump({jumpTarget}, ctx);");
+                    EmitIndirectDispatch(sb, pad, jumpTarget, jump: true);
                     sb.AppendLine($"{pad}return;");
                 }
                 break;
@@ -633,6 +678,24 @@ public sealed partial class CxxLinearCodeGenerator
         }
     }
 
+    private static void EmitIndirectDispatch(StringBuilder sb, string pad, string target, bool jump)
+    {
+        var invoke = jump ? "InvokeIndirectJump" : "InvokeIndirectCpu";
+        sb.AppendLine($"{pad}{{");
+        sb.AppendLine($"{pad}    static IndirectDispatchSite indirect_site;");
+        sb.AppendLine($"{pad}    {invoke}({target}, ctx, &indirect_site);");
+        sb.AppendLine($"{pad}}}");
+    }
+
+    private static void EmitFloatCompare(
+        StringBuilder sb, string pad, string field, string left, string right, string? cr = null)
+    {
+        cr ??= _activeResidency?.Cr(written: true);
+        sb.AppendLine(cr is null
+            ? $"{pad}SetCRFloat(ctx, {field}, {left}, {right});"
+            : $"{pad}SetCRFloatResident({cr}, {field}, {left}, {right});");
+    }
+
     private static void EmitSetCrField(
         StringBuilder sb,
         string pad,
@@ -649,9 +712,7 @@ public sealed partial class CxxLinearCodeGenerator
         {
             leftExpr = ToScalarFloatExpression(setCr.Left, types, localPaired);
             rightExpr = ToScalarFloatExpression(setCr.Right, types, localPaired);
-            sb.AppendLine(_activeResidency is null
-                ? $"{pad}SetCRFloat(ctx, {setCr.FieldIndex}, {leftExpr}, {rightExpr});"
-                : $"{pad}SetCRFloatResident({_activeResidency.Cr(written: true)}, {setCr.FieldIndex}, {leftExpr}, {rightExpr});");
+            EmitFloatCompare(sb, pad, $"{setCr.FieldIndex}", leftExpr, rightExpr);
         }
         else
         {
@@ -684,7 +745,7 @@ public sealed partial class CxxLinearCodeGenerator
         var address = Address(load.Address, types);
         if (isFloatDest && load.SizeBytes == 4)
         {
-            sb.AppendLine($"{pad}{dest} = {FlatAccessCall(StackLoadHelper(4, isFloat: true), load.Address, address, types, ShadowTrailing(FprShadowArgument(load.Destination)))};");
+            sb.AppendLine($"{pad}{dest} = {FlatAccessCall(StackLoadHelper(4, isFloat: true), load.Address, address, types)};");
             return true;
         }
         if (isFloatDest && load.SizeBytes == 8)
@@ -705,8 +766,7 @@ public sealed partial class CxxLinearCodeGenerator
         string pad,
         RepresentationEnvironment types,
         StackAddressFacts stackFacts,
-        string knownSingleSuffix = "",
-        string shadowArgument = "")
+        string knownSingleSuffix = "")
     {
         if (!stackFacts.TryResolve(store.Address, out _))
         {
@@ -716,7 +776,7 @@ public sealed partial class CxxLinearCodeGenerator
         var address = Address(store.Address, types);
         if (isFloatStore && store.SizeBytes == 4)
         {
-            sb.AppendLine($"{pad}{FlatAccessCall(StackStoreHelper(4, isFloat: true) + knownSingleSuffix, store.Address, address, types, srcExpr + shadowArgument)};");
+            sb.AppendLine($"{pad}{FlatAccessCall(StackStoreHelper(4, isFloat: true) + knownSingleSuffix, store.Address, address, types, srcExpr)};");
             return true;
         }
         if (isFloatStore && store.SizeBytes == 8)

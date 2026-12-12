@@ -83,7 +83,8 @@ internal static class ToolkitFingerprint
         // The single source of the base-translation command lines.
         W + "LocalBuild.ps1",
         // Maps the PAL-keyed native index to the installed release's addresses.
-        W + "runtime/include/guest_abi/guest_versions.inc"
+        W + "runtime/include/guest_abi/guest_versions.inc",
+        W + "runtime/include/guest_abi/native_cpu_calls.inc"
     ];
 
     private const string NativeSourcePrefix = W + "runtime/src/";

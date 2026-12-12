@@ -1031,7 +1031,7 @@ public static partial class TranslatedBuildShardEmitter
             $"{pair.Key:X8}:{pair.Value.WinnerSymbol}:{pair.Value.WinnerKind}:" +
             $"{pair.Value.PreservesNonvolatileFprs}:{pair.Value.NonvolatileFprWriteMask:X8}" +
             (bodySymbols.Contains(pair.Value.WinnerSymbol!) ? ":body" : string.Empty)));
-        var hash = ChecksumUtilities.Sha256Hex(Encoding.UTF8.GetBytes($"{profile}\n{identity}"));
+        var hash = ChecksumUtilities.Sha256Hex(Encoding.UTF8.GetBytes($"guarded-v1\n{profile}\n{identity}"));
         var directory = Path.Combine(outputRoot, $"{profile}_dispatch");
         var path = Path.Combine(directory, $"indirect_dispatch_{hash[..16]}.cpp");
         var source = new StringBuilder();
@@ -1051,8 +1051,15 @@ public static partial class TranslatedBuildShardEmitter
             var mask = trait.PreservesNonvolatileFprs
                 ? 0u
                 : trait.NonvolatileFprWriteMask & 0xFFFFC000u;
-            // The body skips the shared Win64 entry frame on the hot indirect path.
-            var body = bodySymbols.Contains(trait.WinnerSymbol!)
+            var hasBody = bodySymbols.Contains(trait.WinnerSymbol!);
+            if (mask != 0 && hasBody)
+            {
+                source.AppendLine(
+                    $"    MKW_GUARDED_INDIRECT_RECORD(0x{address:X8}u, {trait.WinnerSymbol}, 0x{mask:X8}u),");
+                continue;
+            }
+
+            var body = hasBody
                 ? $", MKW_TRANSLATED_BODY_POINTER({trait.WinnerSymbol})"
                 : string.Empty;
             source.AppendLine(

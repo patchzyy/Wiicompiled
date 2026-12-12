@@ -59,6 +59,9 @@ void CheckIntegerCompare() {
         uint32_t cr = seed;
         SetCRResident(cr, xer, field, a, b);
         Require(cr == ((seed & ~(15u << shift)) | (flags << shift)), "resident CR integer compare");
+        uint32_t branchCr = seed;
+        SetCRResident(branchCr, xer, field, flags & 0xEu);
+        Require(branchCr == cr, "an integer branch result preserves SO and untouched fields");
     }
 }
 

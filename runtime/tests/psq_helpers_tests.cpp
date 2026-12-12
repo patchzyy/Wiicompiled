@@ -1,5 +1,6 @@
 #include "isa/ppc_isa_quantized.h"
 
+#include <array>
 #include <csignal>
 #include <cmath>
 #include <cstring>
@@ -22,6 +23,47 @@ static void Require(bool condition, const char* message) {
 }
 static void Hash(uint64_t value) { checksum = (checksum ^ value) * 1099511628211ull; }
 
+template <typename T> static double ReferenceIntegerLoad(uint32_t scale, uint32_t addr) {
+    const auto raw = PsqTestMemory::Read<std::make_unsigned_t<T>>(addr);
+    const int exponent = scale < 32 ? int(scale) : int(scale) - 64;
+    const float ps0 = static_cast<float>(static_cast<T>(raw)) * std::ldexp(1.0f, -exponent);
+    return PpcMakePairedResultInline(ps0, 1.0f).d;
+}
+
+template <typename T> static void ReferenceIntegerStore(uint32_t scale, uint32_t addr, double value) {
+    const int exponent = scale < 32 ? int(scale) : int(scale) - 64;
+    const float ps0 = PpcBitCastToFloatInline(static_cast<uint32_t>(PpcBitCastToU64Inline(value) >> 32));
+    const float scaled = scale == 0 ? ps0 : ps0 * std::ldexp(1.0f, exponent);
+    constexpr T lo = std::numeric_limits<T>::min();
+    constexpr T hi = std::numeric_limits<T>::max();
+    const T result = scaled <= lo ? lo : scaled < hi ? static_cast<T>(scaled) : hi;
+    PsqTestMemory::Write(addr, static_cast<std::make_unsigned_t<T>>(result));
+}
+
+template <uint32_t I, typename T> static void CheckSingleStoreRounding() {
+    using U = std::make_unsigned_t<T>;
+    constexpr uint32_t addr = 35u;
+    constexpr uint32_t gqr = (I + 2u) * 0x00010001u;
+    auto* cpu = TryGetCpuContext();
+    const uint32_t saved = cpu->gqr[I];
+    cpu->gqr[I] = gqr;
+    for (T bound : {std::numeric_limits<T>::min(), std::numeric_limits<T>::max()}) {
+        if (bound == 0) continue;
+        // A quarter ULP inside the limit rounds away from it in some modes.
+        const double edge = static_cast<float>(bound);
+        const float next = std::nextafter(static_cast<float>(bound), 0.0f);
+        volatile double source = edge + (next - edge) * 0.25;
+        volatile float rounded = static_cast<float>(source);
+        const auto expected = static_cast<U>(static_cast<T>(rounded));
+        auto* host = PsqTestMemory::Pointer(addr);
+        PPC_PsqStGqrInline<1, I>(gqr, addr, PPC_PsFromScalarInline(source));
+        Require(PsqTestMemory::ReadHost<U>(host) == expected, "single store clamped before rounding");
+        PPC_PsqStStackInline<1, I>(cpu, addr, PPC_PsFromScalarInline(source));
+        Require(PsqTestMemory::ReadHost<U>(host) == expected, "stack store clamped before rounding");
+    }
+    cpu->gqr[I] = saved;
+}
+
 template <uint32_t W> static double ReferenceLoad(uint32_t type, uint32_t scale, uint32_t addr) {
     if constexpr (W == 0u) {
         switch (type) {
@@ -34,10 +76,10 @@ template <uint32_t W> static double ReferenceLoad(uint32_t type, uint32_t scale,
     } else {
         switch (type) {
         case 0: return PpcLoadSinglePsqFloatFastInline(addr);
-        case 4: return PpcLoadSinglePsqQuantizedFastInline<uint8_t>(addr, scale);
-        case 5: return PpcLoadSinglePsqQuantizedFastInline<uint16_t>(addr, scale);
-        case 6: return PpcLoadSinglePsqQuantizedFastInline<int8_t>(addr, scale);
-        case 7: return PpcLoadSinglePsqQuantizedFastInline<int16_t>(addr, scale);
+        case 4: return ReferenceIntegerLoad<uint8_t>(scale, addr);
+        case 5: return ReferenceIntegerLoad<uint16_t>(scale, addr);
+        case 6: return ReferenceIntegerLoad<int8_t>(scale, addr);
+        case 7: return ReferenceIntegerLoad<int16_t>(scale, addr);
         }
     }
     std::abort();
@@ -57,10 +99,10 @@ template <uint32_t W> static void ReferenceStore(uint32_t type, uint32_t scale, 
             Memory::Write32(addr, PpcConvertToSingleFTZInline(
                 PpcBitCastToU64Inline(static_cast<double>(PpcGetPs0Inline(value)))));
             return;
-        case 4: PpcStoreSinglePsqQuantizedFastInline<uint8_t>(addr, value, scale); return;
-        case 5: PpcStoreSinglePsqQuantizedFastInline<uint16_t>(addr, value, scale); return;
-        case 6: PpcStoreSinglePsqQuantizedFastInline<int8_t>(addr, value, scale); return;
-        case 7: PpcStoreSinglePsqQuantizedFastInline<int16_t>(addr, value, scale); return;
+        case 4: ReferenceIntegerStore<uint8_t>(scale, addr, value); return;
+        case 5: ReferenceIntegerStore<uint16_t>(scale, addr, value); return;
+        case 6: ReferenceIntegerStore<int8_t>(scale, addr, value); return;
+        case 7: ReferenceIntegerStore<int16_t>(scale, addr, value); return;
         }
     }
     std::abort();
@@ -73,6 +115,10 @@ template <uint32_t W, uint32_t I> static void Check() {
         0x437F0000u, 0x477FFF00u, 0xC7000000u, 0x7F7FFFFFu,
         0x7F800000u, 0xFF800000u, 0x7F800001u, 0x7FC01234u, 0xFFC01234u
     };
+    auto* cpu = TryGetCpuContext();
+    const auto savedGqr = cpu->gqr[I];
+    const auto savedFpscr = cpu->fpscr;
+    const auto savedChecked = GuestFlat::checked;
     for (uint32_t type : {0u, 4u, 5u, 6u, 7u}) for (uint32_t scale = 0; scale < 64; ++scale)
     for (unsigned n = 0; n < std::size(edges); ++n) {
         // Include ignored GQR bits and a different type/scale in the unused half.
@@ -114,9 +160,37 @@ template <uint32_t W, uint32_t I> static void Check() {
             Require(PsqTestMemory::accesses == ((mode == 0 || mode == 4) ? 0u : 1u), "load route");
             if (PsqTestMemory::accesses) Require(PsqTestMemory::address == addr && PsqTestMemory::width == width, "load slow address / width");
 
+            const bool stack = mode >= 3;
+            const bool direct = mode == 4 || (mode == 0 && type == 0);
+            if constexpr (W == 1u) {
+                GuestFlat::checked = mode != 0;
+                cpu->gqr[I] = stack ? loadGqr : storeGqr;
+                PsqTestMemory::accesses = 0;
+                const double result = stack ? PPC_PsqLStackInline<W, I>(cpu, addr)
+                                            : PPC_PsqLGqrInline<W, I>(cpu, loadGqr, addr);
+                Require(PpcBitCastToU64Inline(result) == expected, "single GQR load bits");
+                Require(PsqTestMemory::accesses == unsigned(!direct) &&
+                        (direct || (PsqTestMemory::address == addr && PsqTestMemory::width == width)),
+                        "single GQR load route");
+                GuestFlat::checked = savedChecked;
+            }
+
             PsqTestMemory::bytes.fill(0xCD);
             ReferenceStore<W>(type, scale, addr, value);
             const auto expectedBytes = PsqTestMemory::bytes;
+            if constexpr (W == 1u) {
+                GuestFlat::checked = mode != 0;
+                cpu->gqr[I] = stack ? storeGqr : loadGqr;
+                PsqTestMemory::bytes.fill(0xCD);
+                PsqTestMemory::accesses = 0;
+                if (stack) PPC_PsqStStackInline<W, I>(cpu, addr, value);
+                else PPC_PsqStGqrInline<W, I>(cpu, storeGqr, addr, value);
+                Require(PsqTestMemory::bytes == expectedBytes, "single GQR store bytes");
+                Require(PsqTestMemory::accesses == unsigned(mode != 4) &&
+                        (mode == 4 || (PsqTestMemory::address == addr && PsqTestMemory::width == width)),
+                        "single GQR store route");
+                GuestFlat::checked = savedChecked;
+            }
             if (mode == 0 && type == 0 && scale == 0) {
                 for (bool checked : {false, true}) {
                     GuestFlat::checked = checked;
@@ -146,6 +220,8 @@ template <uint32_t W, uint32_t I> static void Check() {
             }
         }
     }
+    Require(cpu->fpscr == savedFpscr, "PSQ modified FPSCR");
+    cpu->gqr[I] = savedGqr;
 }
 
 static void CheckU8Scale0LiteralBytes() {
@@ -339,6 +415,114 @@ static void CheckScalarPairStoreOne(double x) {
     const uint64_t scalarBytes = PpcScalarPairPsqFloatStoreBytesInline(x);
     Require(std::memcmp(lanes, &scalarBytes, 8) == 0, "scalar psq_st byte form differs from the lane helper");
     PsqTestMemory::directStack = false;
+    const bool saved = GuestFlat::checked;
+    constexpr uint32_t slot = 0x80018041u;
+    for (bool checked : {false, true}) {
+        GuestFlat::checked = checked;
+        PsqTestMemory::accesses = 0;
+        auto* host = PsqTestMemory::Pointer(slot);
+        std::memset(host - 1, 0xA5, sizeof(lanes) + 2);
+        PpcStorePairPsqFloatStackFromScalarDInline<24>(slot, x);
+        Require(std::memcmp(host, lanes, sizeof(lanes)) == 0 && host[-1] == 0xA5 && host[8] == 0xA5 &&
+                    PsqTestMemory::accesses == unsigned(checked) &&
+                    (!checked || (PsqTestMemory::address == slot && PsqTestMemory::width == 8)),
+                "displaced scalar stack psq_st changed the bytes or checked route");
+    }
+    GuestFlat::checked = saved;
+}
+
+template <size_t Count> static void CheckStackFprGroup(const double (&values)[Count]) {
+    // The overlapping layouts also check the descending order of the two writes per register.
+    for (size_t pairOffset : {8u, 0u, 16u}) {
+        std::array<uint8_t, 16 * Count + 16> expected;
+        expected.fill(0xCD);
+        auto actual = expected;
+        for (size_t i = Count; i-- > 0;) {
+            auto* slot = expected.data() + 3 + 16 * i;
+            BigEndian::Write64(slot, PpcBitCastToU64Inline(values[i]));
+            PpcStorePairPsqFloatToHostInline(slot + pairOffset, PPC_PsFromScalarInline(values[i]));
+        }
+        auto* base = actual.data() + 3;
+        PpcSaveStackFprsInline(base, base + pairOffset, values);
+        Require(actual == expected, "stack FPR save changed bytes, order or adjacent memory");
+        if (pairOffset != 8) continue;
+
+        for (size_t i = 0; i + 1 < Count; i += 2) {
+            double low, high;
+            PpcRestoreStackFprsInline(base + 16 * i, low, high);
+            Require(PpcBitCastToU64Inline(low) == PpcBitCastToU64Inline(values[i]) &&
+                    PpcBitCastToU64Inline(high) == PpcBitCastToU64Inline(values[i + 1]),
+                    "stack FPR restore changed the original double payload");
+        }
+    }
+}
+
+static void CheckStackFprs() {
+    constexpr uint64_t edges[] = {
+        0ull, 0x8000000000000000ull, 1ull, 0x8000000000000001ull, 0x36A0000000000001ull,
+        0xB80FFFFFFFFFFFFFull, 0x3810000000000000ull, 0x3FF0000010000000ull, 0x47EFFFFFF0000000ull,
+        0xC7F0000000000000ull, 0x7FF0000000000000ull, 0xFFF0000000000000ull,
+        0x7FF0000000000001ull, 0xFFF4000000000000ull, 0x7FF8123456789ABCull, 0xFFF8000000000000ull
+    };
+    uint64_t state = 0x9E3779B97F4A7C15ull;
+    for (size_t i = 0; i < 8192; ++i) {
+        double values[4];
+        for (size_t lane = 0; lane < 4; ++lane) {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+            values[lane] = PpcBitCastToDoubleInline(i < std::size(edges) ? edges[(i + lane) % std::size(edges)] : state);
+        }
+        CheckStackFprGroup({values[0], values[1]});
+        CheckStackFprGroup({values[0], values[1], values[2]});
+        CheckStackFprGroup(values);
+    }
+}
+
+static void CheckQuietPairStores() {
+    const uint32_t values[] = {0u, 0x80000000u, 1u, 0x807FFFFFu, 0x00800000u, 0x3F800000u,
+                               0x7F800000u, 0xFF800000u, 0x7FC12345u, 0xFFC00001u};
+    const bool saved = GuestFlat::checked;
+    GuestFlat::checked = false;
+    Require(!MemoryInline::ResolvePsqPairHostD<32760>(0xCE000100u), "displacement window overlaps MMIO");
+    Require(!MemoryInline::ResolvePsqPairHostD<0>(0x41u), "displacement window wraps");
+    Require(MemoryInline::ResolvePsqPairHostD<-32768>(0u) == PsqTestMemory::Pointer(0u),
+            "displacement window starts at zero");
+    Require(MemoryInline::ResolvePsqPairHostD<32760>(0x80010100u) == PsqTestMemory::Pointer(0x80010100u),
+            "ordinary displaced RAM slot");
+    for (bool checked : {false, true}) {
+        GuestFlat::checked = checked;
+        for (uint32_t addr : {0x41u, 0xCBFFFFFCu, 0xCC008000u, 0xFFFFFFFEu}) {
+            for (uint32_t a : values) for (uint32_t b : values) {
+                const auto pair = PpcMakePairInline(PpcBitCastToFloatInline(a), PpcBitCastToFloatInline(b));
+                PsqTestMemory::bytes.fill(0xA5);
+                PsqTestMemory::accesses = 0;
+                PPC_PsqStKnownInline<0u, 0u, 0u>(nullptr, addr, PpcM128ToPsInline(pair));
+                const auto expected = PsqTestMemory::bytes;
+                const auto accesses = PsqTestMemory::accesses;
+                PsqTestMemory::bytes.fill(0xA5);
+                PsqTestMemory::accesses = 0;
+                PpcStoreQuietPairPsqFloatInline(addr, pair);
+                Require(PsqTestMemory::bytes == expected && PsqTestMemory::accesses == accesses,
+                        "arithmetic psq_st changed the bytes or checked access count");
+                PsqTestMemory::bytes.fill(0xA5);
+                PsqTestMemory::accesses = 0;
+                PpcStoreQuietPairPsqFloatInline<-2048>(addr, pair);
+                Require(PsqTestMemory::bytes == expected && PsqTestMemory::accesses == accesses,
+                        "displaced arithmetic psq_st changed the bytes or checked access count");
+                if (addr == 0x41u) {
+                    PsqTestMemory::bytes.fill(0xA5);
+                    PsqTestMemory::accesses = 0;
+                    PpcStoreQuietPairPsqFloatInline<-32768>(addr, pair);
+                    Require(PsqTestMemory::bytes == expected && PsqTestMemory::accesses == accesses,
+                            "minimum displacement psq_st changed the bytes or checked access count");
+                    const auto bits = PpcBitCastToU64Inline(PpcLoadPairPsqFloatFastInline(addr));
+                    PsqTestMemory::accesses = 0;
+                    Require(PpcBitCastToU64Inline(PpcLoadPairPsqFloatDInline<2047>(addr)) == bits &&
+                                PsqTestMemory::accesses == unsigned(checked), "displaced psq_l bits or route");
+                }
+            }
+        }
+    }
+    GuestFlat::checked = saved;
 }
 
 static void CheckScalarPairStores() {
@@ -426,7 +610,12 @@ int main(int argc, char** argv) {
                 CheckIntegerPairLoads<uint16_t>(); CheckIntegerPairLoads<int16_t>();
             }
             Check<0, 0>(); Check<1, 0>(); Check<0, 7>(); Check<1, 7>();
+            Check<1, 2>(); Check<1, 3>(); Check<1, 4>(); Check<1, 5>();
+            CheckSingleStoreRounding<2, uint8_t>(); CheckSingleStoreRounding<3, uint16_t>();
+            CheckSingleStoreRounding<4, int8_t>(); CheckSingleStoreRounding<5, int16_t>();
             CheckScalarPairStores();
+            CheckStackFprs();
+            CheckQuietPairStores();
         }
         MkwRestoreHostMxcsr(saved);
         std::cout << "passed " << checks << " checks, checksum " << std::hex << checksum << '\n';

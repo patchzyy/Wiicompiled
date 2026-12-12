@@ -88,6 +88,7 @@ MKW_KNOWN_TYPED_NATIVE(80170F2C, GX__LoadTexObj_80170f2c, cpu->gpr[3], cpu->gpr[
 template <> struct KnownTypedNativeCpuCall<MKW_GADDR_CT(addr)> { \
     static constexpr bool kAvailable = true; \
     static constexpr bool kPure = true; \
+    static constexpr auto Entry = &fn; \
     static void Invoke(CpuContext* cpu) { (void)cpu; fn(__VA_ARGS__); } \
 }
 
@@ -139,6 +140,7 @@ MKW_KNOWN_PURE_TYPED_NATIVE(8017351C, GX__SetClipMode_8017351c, cpu->gpr[3]);
 template <> struct KnownTypedNativeCpuCall<MKW_GADDR_CT(addr)> { \
     static constexpr bool kAvailable = true; \
     static constexpr bool kPure = true; \
+    static constexpr auto Entry = &fn; \
     static void Invoke(CpuContext* cpu) { cpu->gpr[3] = static_cast<uint32_t>(fn(__VA_ARGS__)); } \
 }
 

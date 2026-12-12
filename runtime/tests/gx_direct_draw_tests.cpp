@@ -8,6 +8,30 @@
 #include <numeric>
 
 namespace {
+template <size_t Count, size_t Size = Count>
+void CheckMatrixSnapshot() {
+    constexpr uint32_t bits[]{0x80000000, 0x7F800001, 0xFF800000, 0x7FC12345, 0x00000001, 0x3F800000,
+                              0x01234567, 0x89ABCDEF, 0x10203040, 0x76543210, 0xAABBCCDD, 0xFFEEDDCC,
+                              0xFFFFFFFF, 0x00800000, 0x007FFFFF, 0x7F800000};
+    alignas(16) std::array<uint8_t, Count * 4 + 1> source{};
+    for (size_t i = 0; i < Count; ++i) {
+        BigEndian::Write32(source.data() + 1 + i * 4, bits[i]);
+    }
+    const auto matrix = GxStream::ReadBEF32Array<Count, Size>(source.data() + 1);
+    source.fill(0);
+    for (size_t i = 0; i < Size; ++i) {
+        EXPECT_EQ(std::bit_cast<uint32_t>(matrix[i]), i < Count ? bits[i] : 0u);
+    }
+}
+
+TEST(GxStream, UnalignedMatrixSnapshotsPreserveBitsAndZeroUnusedRows) {
+    CheckMatrixSnapshot<7>();
+    CheckMatrixSnapshot<8, 12>();
+    CheckMatrixSnapshot<9>();
+    CheckMatrixSnapshot<12>();
+    CheckMatrixSnapshot<16>();
+}
+
 class RuntimeDirectDrawTest : public GXFifoTest {
 protected:
     void SetUp() override {

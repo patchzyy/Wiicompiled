@@ -121,6 +121,39 @@ public class GpuFifoBurstCodeGenTests
     }
 
     [Fact]
+    public void CommandAndTwoWordsUseTheirOriginalRegisterValues()
+    {
+        var code = Emit(Function("fifo_command",
+            new IrAssign("r0", IrValue.Imm(0x40)), FifoStore("r0", 1),
+            new IrAssign("r0", IrValue.Imm(128)), FifoStore("r3", 4), FifoStore("r0", 4),
+            new IrReturn(null)));
+
+        Assert.Contains("uint32_t mkw_fifo_command_0[3];", code, StringComparison.Ordinal);
+        Assert.Contains("mkw_fifo_command_0[0] = static_cast<uint8_t>(r0);", code, StringComparison.Ordinal);
+        Assert.Contains("mkw_fifo_command_0[1] = static_cast<uint32_t>(r3);", code, StringComparison.Ordinal);
+        Assert.Contains("mkw_fifo_command_0[2] = static_cast<uint32_t>(r0);", code, StringComparison.Ordinal);
+        Assert.Contains("GX_HLE_FIFO_WriteCommand(mkw_fifo_command_0[0], mkw_fifo_command_0[1], mkw_fifo_command_0[2]);", code, StringComparison.Ordinal);
+        Assert.Equal(1, CountOccurrences(code, "GX_HLE_FIFO_Write"));
+        Assert.True(code.IndexOf("mkw_fifo_command_0[0] =", StringComparison.Ordinal) <
+                    code.IndexOf("r0 = 128;", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void CommandDoesNotSpanAGuestLoadOrFloatStore()
+    {
+        foreach (var middle in new IrInstruction[] {
+            new IrLoad("r3", new IrAddress("r4", 0), 4), FifoStore("f1", 4)
+        })
+        {
+            var code = Emit(Function("fifo_command_split",
+                FifoStore("r0", 1), middle, middle is IrLoad ? FifoStore("r3", 4) : new IrComment("gap"),
+                FifoStore("r0", 4), new IrReturn(null)));
+            Assert.DoesNotContain("GX_HLE_FIFO_WriteCommand", code, StringComparison.Ordinal);
+            Assert.Contains("GX_HLE_FIFO_Write8(", code, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public void RunOfThreeIsNotCoalesced()
     {
         var stores = Enumerable.Range(0, 3)

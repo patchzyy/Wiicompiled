@@ -144,7 +144,8 @@ public static class GuestStateLivenessAnalyzer
         {
             // Unknown control-flow targets have no static call-site contract,
             // so the dispatcher must observe a materialized CpuContext.
-            if (instruction is IrIndirectCall or IrIndirectJump or IrJumpTable or IrUndefined)
+            if (instruction is IrIndirectCall or IrIndirectJump or IrJumpTable or IrUndefined ||
+                instruction is IrCall call && GuestHelperEffectCatalog.RequiresMaterializedContext(call.Target))
                 return false;
 
             foreach (var name in IrRegisterDataFlow.Uses(instruction))
@@ -269,12 +270,24 @@ public static class GuestStateLivenessAnalyzer
             var instruction = block.Instructions[index];
             if (options?.IsSuppressed?.Invoke(block.Label, index) == true)
                 continue;
-            if (options is not null && TryTransferConservativeCall(instruction, calleeContracts, options, ref live))
+            if (instruction is IrPhi phi && IsCoalescedPhi(phi))
                 continue;
-            if (instruction is IrCall call &&
-                GuestTargetParser.TryParseAddress(call.Target, out var target) &&
-                calleeContracts.TryGetValue(target, out var contract))
+            if (instruction is IrCall call && GuestTargetParser.TryParseAddress(call.Target, out var target))
             {
+                if (TryTransferInlineThunk(target, options is not null, ref live))
+                    continue;
+                calleeContracts.TryGetValue(target, out var contract);
+                if (options is not null && (contract is null || contract.HasFullSynchronizationFence ||
+                                             options.OpaqueCallTargets.Contains(target)))
+                {
+                    live = GuestStateMask.Full;
+                    continue;
+                }
+                if (contract is null)
+                {
+                    live = live.Except(Writes(call)).Union(Reads(call));
+                    continue;
+                }
                 var inputs = GuestStateMask.FromContractReads(contract);
                 // A no-destination call is a lowered PPC tail branch, which forwards the caller's
                 // incoming LR to the eventual blr even if the callee's ABI summary omits it.
@@ -282,10 +295,9 @@ public static class GuestStateLivenessAnalyzer
                     inputs = inputs.Union(GuestStateMask.Empty with { Lr = true });
                 var possibleWrites = GuestStateMask.FromContractWrites(contract);
                 var definiteWrites = GuestStateMask.FromContractDefiniteWrites(contract);
-                // A callee's scalar FPR write keeps PS1, so the conservative mode never lets one end
-                // the caller's live range.
+                // A scalar write can preserve PS1. Only a proven whole-register overwrite kills both lanes.
                 if (options is not null)
-                    definiteWrites = definiteWrites with { Fpr = 0 };
+                    definiteWrites = definiteWrites with { Fpr = contract.DefiniteFullFprWriteMask };
                 var liveAfter = live;
                 calls?.Add(new GuestCallSiteStateContract(
                     block.Label, index, 0, target, inputs, liveAfter.Intersect(possibleWrites), liveAfter));
@@ -298,89 +310,43 @@ public static class GuestStateLivenessAnalyzer
             }
 
             live = live.Except(Writes(instruction)).Union(Reads(instruction));
-            if (options is not null)
-            {
-                live = live.Union(ConservativeExtraReads(instruction));
-                if (index == block.Instructions.Count - 1 &&
-                    options.TerminatorReads.TryGetValue(block.Label, out var terminatorReads))
-                    live = live.Union(terminatorReads);
-            }
+            if (options is not null && index == block.Instructions.Count - 1 &&
+                options.TerminatorReads.TryGetValue(block.Label, out var terminatorReads))
+                live = live.Union(terminatorReads);
         }
         return live;
     }
 
-    /// <summary>
-    /// The conservative mode's call cases. Inline save and restore thunks are emitted in place and
-    /// read r11 as their frame base; a call without a precise contract (missing, a full fence or
-    /// an opaque target) may observe every register. Returns false for a call the ordinary
-    /// contract transfer models exactly.
-    /// </summary>
-    private static bool TryTransferConservativeCall(
-        IrInstruction instruction,
-        IReadOnlyDictionary<uint, GuestAbiContract> calleeContracts,
-        GuestStateLivenessOptions options,
-        ref GuestStateMask live)
+    private static bool TryTransferInlineThunk(uint target, bool conservative, ref GuestStateMask live)
     {
-        if (instruction is not IrCall call || !GuestTargetParser.TryParseAddress(call.Target, out var target))
+        if (!GuestAbiContractAnalyzer.TryGetInlineThunk(target, out var thunk, out var start))
             return false;
 
-        if (GuestAbiContractAnalyzer.TryGetInlineThunk(target, out var thunk, out var start))
+        var range = uint.MaxValue << start;
+        var frame = GuestStateMask.Empty with { Gpr = (1u << 11) | (conservative ? 1u << 1 : 0u) };
+        live = thunk switch
         {
-            var range = uint.MaxValue << start;
-            var frame = GuestStateMask.Empty with { Gpr = (1u << 1) | (1u << 11) };
-            live = thunk switch
-            {
-                GuestAbiContractAnalyzer.InlineThunkKind.SaveGpr => live.Union(frame with { Gpr = frame.Gpr | range }),
-                GuestAbiContractAnalyzer.InlineThunkKind.SaveFpr => live.Union(frame with { Fpr = range }),
-                GuestAbiContractAnalyzer.InlineThunkKind.RestGpr =>
-                    live.Except(GuestStateMask.Empty with { Gpr = range }).Union(frame),
-                _ => live.Except(GuestStateMask.Empty with { Fpr = range }).Union(frame)
-            };
-            return true;
-        }
-
-        if (calleeContracts.TryGetValue(target, out var contract) &&
-            !contract.HasFullSynchronizationFence &&
-            !options.OpaqueCallTargets.Contains(target))
-        {
-            return false;
-        }
-
-        live = GuestStateMask.Full;
+            GuestAbiContractAnalyzer.InlineThunkKind.SaveGpr => live.Union(frame with { Gpr = frame.Gpr | range }),
+            GuestAbiContractAnalyzer.InlineThunkKind.SaveFpr => live.Union(frame with { Fpr = range }),
+            GuestAbiContractAnalyzer.InlineThunkKind.RestGpr =>
+                live.Except(GuestStateMask.Empty with { Gpr = range }).Union(frame),
+            _ => live.Except(GuestStateMask.Empty with { Fpr = range }).Union(frame)
+        };
         return true;
     }
 
     /// <summary>
-    /// Reads the ordinary transfer leaves implicit: helper state reached through CpuContext, raw
-    /// branch condition text, and exits that hand the whole context to an unknown observer.
+    /// State a helper reaches through CpuContext, including fields it may only partially update.
     /// </summary>
-    private static GuestStateMask ConservativeExtraReads(IrInstruction instruction)
+    private static GuestStateMask HelperInputs(IrCall call)
     {
-        switch (instruction)
-        {
-            case IrCall call when !GuestTargetParser.TryParseAddress(call.Target, out _):
-                var effect = GuestHelperEffectCatalog.Analyze(call);
-                if ((effect.BoundaryFlags & GuestCallBoundaryFlags.RequiresCompleteContext) != 0)
-                    return GuestStateMask.Full;
-                return new GuestStateMask(
-                    effect.GprReadMask | effect.GprWriteMask, effect.FprReadMask | effect.FprWriteMask,
-                    (byte)(effect.CrReadMask | effect.CrWriteMask), effect.ReadsXer || effect.WritesXer,
-                    effect.ReadsCtr || effect.WritesCtr, effect.ReadsLr || effect.WritesLr, false, 0, 0);
-            case IrBranch branch:
-                var condition = branch.ConditionRegister;
-                return GuestStateMask.Empty with
-                {
-                    Cr = condition.Contains("ctx->cr", StringComparison.Ordinal) ||
-                         condition.Contains("GetCRBit(ctx", StringComparison.Ordinal) ? byte.MaxValue : (byte)0,
-                    Xer = condition.Contains("ctx->xer", StringComparison.Ordinal),
-                    Ctr = condition.Contains("ctx->ctr", StringComparison.Ordinal),
-                    Lr = condition.Contains("ctx->lr", StringComparison.Ordinal)
-                };
-            case IrUndefined or IrJumpTable or IrIndirectJump:
-                return GuestStateMask.Full;
-            default:
-                return GuestStateMask.Empty;
-        }
+        var effect = GuestHelperEffectCatalog.Analyze(call);
+        if ((effect.BoundaryFlags & GuestCallBoundaryFlags.RequiresCompleteContext) != 0)
+            return GuestStateMask.Full;
+        return new GuestStateMask(
+            effect.GprReadMask | effect.GprWriteMask, effect.FprReadMask | effect.FprWriteMask,
+            (byte)(effect.CrReadMask | effect.CrWriteMask), effect.ReadsXer || effect.WritesXer,
+            effect.ReadsCtr || effect.WritesCtr, effect.ReadsLr || effect.WritesLr, false, 0, 0);
     }
 
     private static GuestStateMask Reads(IrInstruction instruction)
@@ -411,13 +377,11 @@ public static class GuestStateLivenessAnalyzer
                 Add(ref result, value.FirstOriginalAddress.Base); Add(ref result, value.SecondOriginalAddress.Base);
                 AddValue(ref result, value.FirstSource); AddValue(ref result, value.SecondSource);
                 break;
-            case IrCall value: foreach (var argument in value.Arguments) AddValue(ref result, argument); break;
-            case IrIndirectCall value:
-                AddValue(ref result, value.Target);
+            case IrCall value:
                 foreach (var argument in value.Arguments) AddValue(ref result, argument);
-                result = result.Union(FullState);
+                if (!GuestTargetParser.TryParseAddress(value.Target, out _))
+                    result = result.Union(HelperInputs(value));
                 break;
-            case IrIndirectJump value: AddValue(ref result, value.Target); result = result.Union(FullState); break;
             case IrSetCrField value:
                 AddValue(ref result, value.Left);
                 AddValue(ref result, value.Right);
@@ -425,8 +389,11 @@ public static class GuestStateLivenessAnalyzer
                 result = result with { Xer = true };
                 break;
             case IrPhi value: foreach (var source in value.Sources.Values) Add(ref result, source); break;
-            case IrBranch value: Add(ref result, value.ConditionRegister); break;
-            case IrJumpTable value: Add(ref result, value.Selector); break;
+            case IrBranch value:
+                Add(ref result, value.ConditionRegister);
+                result = result.Union(GuestAbiContractAnalyzer.SpecialRegistersInRawExpression(value.ConditionRegister));
+                break;
+            case IrIndirectCall or IrIndirectJump or IrUndefined or IrJumpTable: return GuestStateMask.Full;
             case IrReturn { Value: { } value }: AddValue(ref result, value); break;
         }
         return result;
@@ -448,17 +415,26 @@ public static class GuestStateLivenessAnalyzer
                 Add(ref result, value.SecondDestination);
                 break;
             case IrCall value: Add(ref result, value.Destination); break;
-            case IrIndirectCall value: Add(ref result, value.Destination); result = result.Union(FullState); break;
+            case IrIndirectCall: return GuestStateMask.Full;
             case IrSetCrField value:
                 result = result with { Cr = (byte)(result.Cr | (1 << value.FieldIndex)) };
                 break;
             case IrPhi value: Add(ref result, value.Destination); break;
-            case IrUndefined: result = FullState; break;
+            case IrUndefined: return GuestStateMask.Full;
         }
         return result;
     }
 
     private static void Add(ref GuestStateMask mask, string? name) => mask = mask.Union(Register(name));
+
+    internal static bool IsCoalescedPhi(IrPhi phi)
+    {
+        var destination = RegisterNameUtils.HardwareBase(phi.Destination.AsSpan());
+        foreach (var source in phi.Sources.Values)
+            if (!destination.Equals(RegisterNameUtils.HardwareBase(source.AsSpan()), StringComparison.OrdinalIgnoreCase))
+                return false;
+        return true;
+    }
 
     /// <summary>The architectural registers these IR operands read.</summary>
     public static GuestStateMask ValueReads(IEnumerable<IrValue> values)
@@ -511,7 +487,7 @@ public static class GuestStateLivenessAnalyzer
     /// Returns the number of syntactic successors of <paramref name="block"/>
     /// (0, 1 or 2) and their labels, without allocating an iterator.
     /// </summary>
-    private static int Successors(
+    internal static int Successors(
         IrBasicBlock block,
         string? fallthroughLabel,
         out string first,
@@ -549,7 +525,4 @@ public static class GuestStateLivenessAnalyzer
         second = string.Empty;
         return 0;
     }
-
-    private static GuestStateMask FullState =>
-        new(uint.MaxValue, uint.MaxValue, byte.MaxValue, true, true, true, true, byte.MaxValue, byte.MaxValue);
 }

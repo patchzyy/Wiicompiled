@@ -54,6 +54,7 @@ internal static partial class SelfTests
             _ =>
             [
                 project, Path.Combine(workspace, "runtime", "include", "guest_abi", "guest_versions.inc"),
+                Path.Combine(workspace, "runtime", "include", "guest_abi", "native_cpu_calls.inc"),
                 Path.Combine(workspace, "runtime", "src", "main.cpp"),
                 Path.Combine(workspace, "runtime", "native-index.json")
             ]
@@ -79,6 +80,7 @@ internal static partial class SelfTests
         Write("BuildWorkspace/runtime/third_party/cryptopp/LICENSE", "license");
         Write("BuildWorkspace/runtime/third_party/.hidden/state.bin", "hidden");
         Write("BuildWorkspace/runtime/include/guest_abi/guest_versions.inc", "versions");
+        Write("BuildWorkspace/runtime/include/guest_abi/native_cpu_calls.inc", "native calls");
         Write("BuildWorkspace/" + ToolkitFingerprint.NativeConfigureFlagsFileName, "-DCMAKE_BUILD_TYPE=Release");
         Write("BuildWorkspace/Dependencies/native_prebuilt/provenance.json", "{\"BuiltUtc\":\"1\"}");
         Write("Toolkit/CMake/share/cmake-4.3/Modules/Foo.cmake", "module");
@@ -691,6 +693,8 @@ internal static partial class SelfTests
             "One release's project change invalidated another release's translation.");
         ChangeRelease("BuildWorkspace/projects/mkwii/MAP.txt", ["mkwii", "mkwii-ntsc-u"],
             "A PAL map change did not follow the regional project that ports from it.");
+        ChangeRelease("BuildWorkspace/runtime/include/guest_abi/native_cpu_calls.inc", FakeProjects,
+            "A native call contract change kept a release translation.");
         var registrations = Components();
         File.WriteAllText(PathOf("BuildWorkspace/runtime/src/main.cpp"), "int main_changed();");
         WriteFakeNativeIndex(root, "\"a\"");

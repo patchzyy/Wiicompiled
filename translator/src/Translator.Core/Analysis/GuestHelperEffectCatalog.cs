@@ -27,6 +27,15 @@ public sealed record GuestHelperEffect(
 /// </summary>
 public static class GuestHelperEffectCatalog
 {
+    // These helpers still reach registers through the thread's CpuContext.
+    private static readonly FrozenSet<string> ContextHelpers = new[]
+    {
+        "PPC_Stwcx", "PPC_Mcrxr", "PPC_Mcrfs", "PPC_ReadSpr", "PPC_WriteSpr",
+        "PPC_Lswi", "PPC_Lswx", "PPC_Stswi", "PPC_Stswx", "OSSystemCall"
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    internal static bool RequiresMaterializedContext(string target) => ContextHelpers.Contains(target);
+
     // The effects below are constants, so one shared instance per distinct
     // effect is handed out instead of allocating a record per call site.
     // GuestHelperEffect is an immutable record: every member is init-only.

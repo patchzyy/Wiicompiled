@@ -24,8 +24,10 @@ public sealed class TranslatedBuildShardEmitterTests
         Assert.All(first, group => Assert.InRange(group.Sum(index => weights[index]), 600, 900));
     }
 
-    [Fact]
-    public void EmitsDeterministicSmallTraitShardsWithoutCodeMap()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EmitsDeterministicSmallTraitShardsWithoutCodeMap(bool translatedBody)
     {
         var root = Path.Combine(Path.GetTempPath(), $"translator-build-shards-{Guid.NewGuid():N}");
         var functions = Path.Combine(root, "functions");
@@ -71,7 +73,8 @@ public sealed class TranslatedBuildShardEmitterTests
                 extern "C" void rr_80002000(CpuContext*) {}
                 // RECOMP_REGISTRATION mod 0x80002000 rr_80002000 "rr_80002000" preserves=false fpr_mask=0x00004000 priority=100 module_id=7
                 """;
-            Write(Path.Combine(mod, "rr_80002000.cpp"), modSource);
+            Write(Path.Combine(mod, "rr_80002000.cpp"),
+                translatedBody ? "MKW_TRANSLATED_ENTRY(rr_80002000)\n" + modSource : modSource);
 
             var metadataPath = Path.Combine(root, "base_output.json");
             BaseTranslationOutputMetadataFile.WriteIfChangedAtomic(metadataPath,
@@ -120,7 +123,9 @@ public sealed class TranslatedBuildShardEmitterTests
             var portableBaseTraits = Directory.GetFiles(Path.Combine(output, "base_portable_sensitive"), "*_traits.h").Single();
             var portableRetroTraits = Directory.GetFiles(Path.Combine(output, "retro_portable_sensitive"), "*_traits.h").Single();
             Assert.Contains("MKW_TRANSLATED_TRAIT(80002000, func_80002000,", File.ReadAllText(portableBaseTraits));
-            Assert.Contains("MKW_TRANSLATED_TRAIT(80002000, rr_80002000,", File.ReadAllText(portableRetroTraits));
+            Assert.Contains(translatedBody
+                ? "MKW_TRANSLATED_BODY_TRAIT(80002000, rr_80002000,"
+                : "MKW_TRANSLATED_TRAIT(80002000, rr_80002000,", File.ReadAllText(portableRetroTraits));
             // The mod winner writes a nonvolatile FPR but must stay dynamically dispatchable, so
             // its callers keep the generic call rather than a statically guarded one.
             var retroShardText = File.ReadAllText(
@@ -136,7 +141,9 @@ public sealed class TranslatedBuildShardEmitterTests
             Assert.DoesNotContain("0x80004000u", baseDispatchText);
             var retroDispatch = Directory.GetFiles(Path.Combine(output, "retro_rewind_dispatch"), "*.cpp").Single();
             var retroDispatchText = File.ReadAllText(retroDispatch);
-            Assert.Contains("{0x80002000u, &rr_80002000, 0x00004000u, false}", retroDispatchText);
+            Assert.Contains(translatedBody
+                ? "MKW_GUARDED_INDIRECT_RECORD(0x80002000u, rr_80002000, 0x00004000u)"
+                : "{0x80002000u, &rr_80002000, 0x00004000u, false}", retroDispatchText);
             Assert.DoesNotContain("{0x80002000u, &func_80002000", retroDispatchText);
 
             // A function claimed by a native registration is excluded from the

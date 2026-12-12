@@ -17,6 +17,89 @@ public sealed partial class CxxLinearCodeGenerator
     [ThreadStatic]
     private static GuestStateMask? _directCallLiveAfter;
 
+    // These are facts about the translated body. A native with the same register masks
+    // may run guest callbacks, and a scalar FPR write can preserve the incoming PS1.
+    public static GuestAbiContract WithLeafCallFacts(IrFunction function, GuestAbiContract contract)
+    {
+        if ((contract.HasFullSynchronizationFence || contract.DirectCallTargets.Count != 0) &&
+            !contract.HasNativeGprSignature &&
+            PlanGuardedConstantReturn(function) is { } guardedReturn)
+            return contract with { GuardedReturn = guardedReturn };
+
+        if (contract.BoundaryFlags != GuestCallBoundaryFlags.None ||
+            contract.DirectCallTargets.Count != 0 || !FunctionEligibleForLeafRegisterCache(function))
+            return contract;
+
+        var callbackFree = true;
+        // A nonvolatile FPR can be restored by a dispatch guard.
+        var fullFpr = contract.FprDefiniteWriteMask & 0x3FFFu;
+        foreach (var instruction in function.Blocks.SelectMany(static block => block.Instructions))
+        {
+            if (instruction is IrCall thunk && GuestTargetParser.TryParseAddress(thunk.Target, out _) ||
+                instruction is IrPhi phi && !GuestStateLivenessAnalyzer.IsCoalescedPhi(phi))
+                return contract;
+            // Even a leaf can write to the GX gather pipe and service a retrace or an alarm.
+            callbackFree &= instruction switch
+            {
+                IrAssign or IrBinary or IrLoad or IrSetCrField or IrPhi or IrBranch or IrJump or
+                    IrReturn or IrComment or IrTracePpc or IrResolvedLoad or IrResolvedLoadPair or
+                    IrResolvedPsqLoad or IrResolveGuestMemoryRange => true,
+                IrStore store => RegisterNameUtils.HardwareBase(store.Address.Base.AsSpan())
+                    .Equals("r1", StringComparison.Ordinal),
+                IrCall call => call.Target is "PPC_Cntlzw" or "PPC_GetCarry" or "PPC_UpdateCarryAdd" or
+                    "PPC_UpdateCarrySub" or "PPC_UpdateCarryShiftRight" ||
+                    (IsFloatRegister(call.Destination) && (IsPairedProducerTarget(call.Target) ||
+                        IsScalarFloatConsumerTarget(call.Target))),
+                _ => false
+            };
+
+            // Double loads replace all eight bytes, as do paired producers.
+            if (fullFpr == 0 || instruction is IrResolvedPsqLoad or IrPhi or IrLoad { SizeBytes: 8 } or
+                IrResolvedLoad { SizeBytes: 8 } ||
+                instruction is IrCall producer && IsPairedProducerTarget(producer.Target))
+                continue;
+            foreach (var name in IrRegisterDataFlow.Definitions(instruction))
+                if (ClassifyRegister(name, out var fpr) == GuestRegisterClass.Fpr)
+                    fullFpr &= ~(1u << fpr);
+        }
+
+        return contract with
+        {
+            IsCallbackFreeLeaf = callbackFree,
+            DefiniteFullFprWriteMask = callbackFree ? fullFpr : 0,
+            RestoredGprMask = (contract.GprPossibleWriteMask & (1u << 1)) == 0
+                ? 0
+                : PlanExitRestoredGprMask(function, IrCfg.Build(function), enabled: true)
+        };
+    }
+
+    // A compact site can fit even when the union of every caller's outputs does not.
+    // Without a primary clone there is no signature refinement pass to discover hidden GQR inputs.
+    public static bool CanSpecializeLeafAtCallSites(IrFunction function, GuestAbiContract contract) =>
+        contract.IsCallbackFreeLeaf && !contract.HasNativeGprSignature &&
+        (contract.FprPossibleWriteMask & ~0x3FFFu) == 0 &&
+        !contract.MayWriteLr && !contract.MayWriteXer && !contract.MayWriteFpscr &&
+        contract.GqrPossibleWriteMask == 0 && contract.HidPossibleWriteMask == 0 &&
+        GuestStateLivenessAnalyzer.CanDeconstructWithoutContext(function) &&
+        !function.Blocks.SelectMany(static block => block.Instructions).Any(static instruction =>
+            instruction is IrResolvedPsqLoad || instruction is IrCall call &&
+            call.Target.StartsWith("PPC_Psq", StringComparison.OrdinalIgnoreCase));
+
+    private static bool StateFreeCallCoversOutputs(
+        uint target, GuestAbiContract selected, IReadOnlyDictionary<uint, GuestAbiContract> guestAbiContracts,
+        bool siteOnly = false)
+    {
+        // The clone is guarded as a whole. Its ordinary wrapper must also handle a later
+        // mod override reading state that the base body's canonical liveness dropped.
+        if (_activeResidency is null || !guestAbiContracts.TryGetValue(target, out var callee))
+            return !siteOnly;
+        if (siteOnly && (_directCallLiveAfter is null || !callee.IsCallbackFreeLeaf))
+            return false;
+        var required = GuestStateMask.FromContractWrites(callee).Intersect(_directCallLiveAfter ?? GuestStateMask.Full);
+        required = required with { Gpr = required.Gpr & ~callee.RestoredGprMask };
+        return required.Except(GuestStateMask.FromContractWrites(selected)).IsEmpty;
+    }
+
     /// <summary>
     /// Per direct call site, what this body can still read after the call: a later instruction, a
     /// later boundary that may observe CpuContext, or the exit, which keeps the whole context since
@@ -30,7 +113,7 @@ public sealed partial class CxxLinearCodeGenerator
         IReadOnlyDictionary<uint, GuestAbiContract> guestAbiContracts,
         IReadOnlySet<uint> modOverridableCallTargets,
         IReadOnlyDictionary<string, bool[]> suppressedInstructionMasks,
-        IReadOnlyDictionary<string, FusedCompare> fusedBranches,
+        FlagElisionPlan flags,
         bool enabled)
     {
         if (!enabled || guestAbiContracts.Count == 0)
@@ -39,7 +122,7 @@ public sealed partial class CxxLinearCodeGenerator
         // The suppressed compare is gone, but its branch still compares the same operands, after
         // any call between the two. Materializing the CR field on an edge also reads XER's SO bit.
         var terminatorReads = new Dictionary<string, GuestStateMask>(StringComparer.Ordinal);
-        foreach (var (label, fused) in fusedBranches)
+        foreach (var (label, fused) in flags.FusedBranches)
         {
             var reads = GuestStateLivenessAnalyzer.ValueReads([fused.Left, fused.Right]);
             if (fused.MaterializeOn != FusedCrMaterializeEdge.None)
@@ -49,8 +132,11 @@ public sealed partial class CxxLinearCodeGenerator
         var options = new GuestStateLivenessOptions
         {
             OpaqueCallTargets = modOverridableCallTargets,
+            // An adjacent compare packed on both edges still overwrites its CR field
+            // on every path. Keep that kill at the original instruction for liveness.
             IsSuppressed = (label, index) =>
-                suppressedInstructionMasks.TryGetValue(label, out var mask) && index < mask.Length && mask[index],
+                suppressedInstructionMasks.TryGetValue(label, out var mask) && index < mask.Length && mask[index] &&
+                flags.SplitCompares?.Contains((label, index)) != true,
             TerminatorReads = terminatorReads
         };
         var liveness = GuestStateLivenessAnalyzer.Analyze(func, guestAbiContracts, GuestStateMask.Full, options);

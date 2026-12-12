@@ -96,6 +96,37 @@ public sealed class CallSiteSpillElisionCodeGenTests
     }
 
     [Fact]
+    public void TypedNativeArgumentsStayResidentOnlyForTheRuntimePureWinner()
+    {
+        var caller = Function("native_caller", Inc("r3"), Inc("r4"), Call(), Inc("r3"), new IrReturn(null));
+        var contract = Contract(gprRead: (1u << 3) | (1u << 4), gprWrite: 1u << 3) with
+        {
+            HasNativeGprSignature = true,
+            IsCallbackFreeLeaf = true
+        };
+        var contracts = new Dictionary<uint, GuestAbiContract> { [Callee] = contract };
+        var body = Emit(caller, contracts);
+        var (fast, fallback) = SplitAtCall(body, "if (!TryInvokeResidentNativeCpu<0x80002000u>(&r3, r3, r4))");
+        Assert.DoesNotContain("ctx->gpr[3] = r3;", fast, StringComparison.Ordinal);
+        var (before, after) = SplitAtCall(fallback);
+        Assert.Contains("ctx->gpr[3] = r3;", before, StringComparison.Ordinal);
+        Assert.Contains("ctx->gpr[4] = r4;", before, StringComparison.Ordinal);
+        Assert.Contains("r3 = ctx->gpr[3];", after, StringComparison.Ordinal);
+        Assert.Contains("ctx->gpr[3] = r3;", after, StringComparison.Ordinal);
+        Assert.DoesNotContain("TryInvokeResidentNativeCpu", Emit(caller, contracts, new HashSet<uint> { Callee }),
+            StringComparison.Ordinal);
+
+        contracts[Callee] = contract with { IsCallbackFreeLeaf = false };
+        var rejected = Emit(caller, contracts);
+        Assert.DoesNotContain("TryInvokeResidentNativeCpu", rejected, StringComparison.Ordinal);
+        Assert.Contains(CallText, rejected, StringComparison.Ordinal);
+
+        contracts[Callee] = contract with { GprPossibleWriteMask = 0 };
+        Assert.Contains("TryInvokeResidentNativeCpu<0x80002000u>(nullptr, r3, r4)", Emit(caller, contracts),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RegisterOverwrittenAfterTheCallIsNeitherFlushedNorReloaded()
     {
         // The callee may clobber r5, but this caller assigns r5 again before reading it or
@@ -187,6 +218,117 @@ public sealed class CallSiteSpillElisionCodeGenTests
 
         Assert.DoesNotContain("ctx->gpr[5] = r5;", before, StringComparison.Ordinal);
         Assert.Contains("r5 = ctx->gpr[5];", after, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WholePairedOverwriteSkipsFlushAndKeepsTheLiveReload()
+    {
+        var callee = Function("paired",
+            new IrCall("f5", "PPC_PsMul", [IrValue.Register("f1"), IrValue.Register("f2")]),
+            new IrReturn(null));
+        var contract = CxxLinearCodeGenerator.WithLeafCallFacts(callee, GuestAbiContractAnalyzer.Analyze(callee));
+        var function = Function("caller",
+            new IrAssign("f5", IrValue.Register("f6")),
+            Call(),
+            new IrAssign("f3", IrValue.Register("f5")),
+            new IrReturn(null));
+
+        var (before, after) = SplitAtCall(Emit(function, new Dictionary<uint, GuestAbiContract> { [Callee] = contract }));
+        Assert.DoesNotContain("ctx->fpr[5] = f5;", before, StringComparison.Ordinal);
+        Assert.Contains("f5 = ctx->fpr[5];", after, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DeadNativeSingleCanSkipWideningOnlyAtAnUnobservableLeafBoundary()
+    {
+        var caller = Function("native_single",
+            new IrLoad("f5", new IrAddress("r3", 0), 4),
+            new IrStore(new IrAddress("r4", 0), IrValue.Register("f5"), 4),
+            Call(), new IrLoad("f5", new IrAddress("r3", 8), 8), new IrReturn(null));
+        var leaf = Contract() with { IsCallbackFreeLeaf = true };
+        var contracts = new Dictionary<uint, GuestAbiContract> { [Callee] = leaf };
+        const string widen = "PpcWidenSingleInline(PpcLoadedSingle{fpr_single_5})";
+        var before = SplitAtCall(Emit(caller, contracts)).Before;
+        Assert.Contains("FlatWriteFloat32Native(r4, fpr_single_5)", before, StringComparison.Ordinal);
+        Assert.DoesNotContain(widen, before, StringComparison.Ordinal);
+        Assert.Contains(widen, SplitAtCall(Emit(caller, contracts, new HashSet<uint> { Callee })).Before, StringComparison.Ordinal);
+        contracts[Callee] = leaf with { FprReadBeforeWriteMask = 1u << 5 };
+        Assert.Contains(widen, SplitAtCall(Emit(caller, contracts)).Before, StringComparison.Ordinal);
+        contracts[Callee] = Contract();
+        Assert.Contains(widen, SplitAtCall(Emit(caller, contracts)).Before, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OnlyAFullOverwriteDiscardsALiveNativeSingleAtACall()
+    {
+        var callee = Function("paired",
+            new IrCall("f5", "PPC_PsMul", [IrValue.Register("f1"), IrValue.Register("f2")]), new IrReturn(null));
+        var contract = CxxLinearCodeGenerator.WithLeafCallFacts(callee, GuestAbiContractAnalyzer.Analyze(callee));
+        var caller = Function("caller",
+            new IrLoad("f5", new IrAddress("r3", 0), 4), new IrLoad("f6", new IrAddress("r3", 4), 4),
+            new IrCall("f7", "PPC_Fadds", [IrValue.Register("f5"), IrValue.Register("f6")]),
+            Call(), new IrReturn(null));
+        var contracts = new Dictionary<uint, GuestAbiContract> { [Callee] = contract };
+        var (before, after) = SplitAtCall(Emit(caller, contracts));
+        Assert.DoesNotContain("f5.d = PpcWidenSingleInline", before, StringComparison.Ordinal);
+        Assert.Contains("f6.d = PpcWidenSingleInline", before, StringComparison.Ordinal);
+        Assert.Contains("f5 = ctx->fpr[5];", after, StringComparison.Ordinal);
+        contracts[Callee] = contract with { DefiniteFullFprWriteMask = 0 };
+        Assert.Contains("f5.d = PpcWidenSingleInline", SplitAtCall(Emit(caller, contracts)).Before, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ScalarOrConditionalWritesDoNotProveAPackedOverwrite()
+    {
+        var callee = new IrFunction("partial", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrBinary("f5", IrValue.Register("f1"), IrValue.Register("f2"), "add"),
+                new IrBranch("beq", "packed", "exit")
+            ]),
+            new IrBasicBlock("packed",
+            [
+                new IrCall("f5", "PPC_PsMul", [IrValue.Register("f1"), IrValue.Register("f2")]),
+                new IrCall("f6", "PPC_PsMul", [IrValue.Register("f1"), IrValue.Register("f2")])
+            ]),
+            new IrBasicBlock("exit", [new IrReturn(null)])
+        ]);
+        var contract = CxxLinearCodeGenerator.WithLeafCallFacts(callee, GuestAbiContractAnalyzer.Analyze(callee));
+        Assert.Equal(1u << 5, contract.FprDefiniteWriteMask);
+        Assert.Equal(0u, contract.DefiniteFullFprWriteMask);
+    }
+
+    [Fact]
+    public void BalancedLeafFrameKeepsTheCallersStackPointerResident()
+    {
+        var callee = Function("framed", AdjustStack(-32), AdjustStack(32), new IrReturn(null));
+        var contract = CxxLinearCodeGenerator.WithLeafCallFacts(callee, GuestAbiContractAnalyzer.Analyze(callee));
+        var caller = Function("caller", AdjustStack(-64), Call(), AdjustStack(64), new IrReturn(null));
+        var contracts = new Dictionary<uint, GuestAbiContract> { [Callee] = contract };
+        var (before, after) = SplitAtCall(Emit(caller, contracts));
+        Assert.Contains("ctx->gpr[1] = r1;", before, StringComparison.Ordinal);
+        Assert.DoesNotContain("r1 = ctx->gpr[1];", after, StringComparison.Ordinal);
+        Assert.Contains("ctx->gpr[1] = r1;", after, StringComparison.Ordinal);
+
+        var (_, modded) = SplitAtCall(Emit(caller, contracts, new HashSet<uint> { Callee }));
+        Assert.Contains("r1 = ctx->gpr[1];", modded, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ALeafThatMayWriteToTheGatherPipeKeepsCallbackClobbers()
+    {
+        var caller = Function("caller", Inc("r3"), Call(), new IrReturn(null));
+        var read = Function("read", new IrLoad("r4", new IrAddress("r3", 0), 4), new IrReturn(null));
+        var write = Function("write", new IrStore(new IrAddress("r3", 0), IrValue.Register("r4"), 4), new IrReturn(null));
+
+        string After(IrFunction callee) =>
+            SplitAtCall(Emit(caller, new Dictionary<uint, GuestAbiContract>
+            {
+                [Callee] = CxxLinearCodeGenerator.WithLeafCallFacts(callee, GuestAbiContractAnalyzer.Analyze(callee))
+            })).After;
+        Assert.DoesNotContain("ctx->gpr[3] = r3;", After(read), StringComparison.Ordinal);
+        Assert.Contains("ctx->gpr[3] = r3;", After(write), StringComparison.Ordinal);
     }
 
     [Fact]

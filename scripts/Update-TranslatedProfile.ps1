@@ -60,6 +60,37 @@ function Invoke-Native([string]$File, [string[]]$Arguments, [string]$What) {
     if ($LASTEXITCODE -ne 0) { throw "$What failed with exit code $LASTEXITCODE." }
 }
 
+function Write-TranslatedSymbolOrder([string]$Profile, [string]$File) {
+    try {
+        $report = & $profdata show --all-functions --counts --value-cutoff=1 $Profile 2>$null
+        if ($LASTEXITCODE -ne 0) { throw "llvm-profdata exited with $LASTEXITCODE" }
+    } catch {
+        Write-Warning "Skipping optional function ordering. $_"
+        return
+    }
+
+    # Cluster frequently executed code. Discount short wrappers with very few counters.
+    $name = $null
+    $ranked = foreach ($line in $report) {
+        if ($line -cmatch '^  (func_[0-9A-F]{8}(?:_sysv)?):$') {
+            $name = $Matches[1]
+        } elseif ($line -match '^  \S') {
+            $name = $null
+        } elseif ($name -and $line -match '^    Block counts: \[([0-9, ]+)\]$') {
+            $counts = $Matches[1].Split(',')
+            $total = 0L
+            foreach ($count in $counts) { $total += [long]$count }
+            [PSCustomObject]@{ Symbol = $name; Weight = $total / ($counts.Count + 5) }
+            $name = $null
+        }
+    }
+    if ($ranked) {
+        $symbols = $ranked | Sort-Object @{ Expression = 'Weight'; Descending = $true }, Symbol |
+            Select-Object -ExpandProperty Symbol
+        Set-Content -LiteralPath $File -Value $symbols -Encoding Ascii
+    }
+}
+
 $work = Join-Path ([IO.Path]::GetTempPath()) ("mkw-pgo-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $work | Out-Null
 $exeName = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'WiiCompiled.exe' } else { 'WiiCompiled' }
@@ -99,11 +130,20 @@ try {
     Write-Host '[3/4] Merging'
     $merged = Join-Path $work 'translated.profdata'
     $mergeArguments = @('merge', '-o', $merged)
+    # The registration initializers are named after absolute build paths.
+    if (& $profdata merge --help | Select-String -SimpleMatch '--no-function=') {
+        $mergeArguments += '--no-function=/'
+    }
     if ($Sparse) { $mergeArguments += '--sparse' }
     Invoke-Native $profdata ($mergeArguments + $raws) 'Merging the training profiles'
     New-Item -ItemType Directory -Force (Split-Path -Parent $out) | Out-Null
     Push-Location $work
-    try { Invoke-Native $cmake @('-E', 'tar', 'cJf', $out, 'translated.profdata') 'Compressing the profile' }
+    try {
+        $files = @('translated.profdata')
+        Write-TranslatedSymbolOrder $merged 'translated.order'
+        if (Test-Path -LiteralPath 'translated.order') { $files += 'translated.order' }
+        Invoke-Native $cmake (@('-E', 'tar', 'cJf', $out) + $files) 'Compressing the profile'
+    }
     finally { Pop-Location }
     Write-Host "  $out ($((Get-Item -LiteralPath $out).Length) bytes, $((Get-Item -LiteralPath $merged).Length) uncompressed)"
 } finally {

@@ -8,6 +8,25 @@
 #include <cstdio>
 #include <vector>
 
+extern "C" const uint8_t kMkwGuestRegion = 0;
+
+template <> struct KnownTypedNativeCpuCall<0x80001100u> {
+    static constexpr bool kPure = true;
+    static int32_t Entry(int32_t value) { return value - 1; }
+};
+
+template <> struct KnownTypedNativeCpuCall<0x80001104u> {
+    static constexpr bool kPure = true;
+    inline static uint32_t written = 0;
+    static void Entry(uint32_t a, uint32_t b) { written = a - b; }
+};
+
+template <> struct KnownTypedNativeCpuCall<0x80001108u> : KnownTypedNativeCpuCall<0x80001100u> {};
+template <> struct KnownNativeCpuCall<0x80001108u> {
+    static constexpr bool kAvailable = true;
+};
+template <> struct KnownTypedNativeCpuCall<0x8023BD38u> : KnownTypedNativeCpuCall<0x80001100u> {};
+
 namespace {
 
 int g_failures = 0;
@@ -16,6 +35,21 @@ void Require(bool condition, const char* message) {
         std::fprintf(stderr, "FAIL: %s\n", message);
         ++g_failures;
     }
+}
+
+void TestResidentNativeDispatch() {
+    uint32_t r3 = 0xFFFFFFFFu;
+    Require(TryInvokeResidentNativeCpu<0x80001100u>(&r3, r3) && r3 == 0xFFFFFFFEu,
+            "native result overwrites its own signed argument");
+    Require(TryInvokeResidentNativeCpu<0x80001104u>(nullptr, 9u, 4u) &&
+            KnownTypedNativeCpuCall<0x80001104u>::written == 5u, "void native gets ordered arguments");
+    Require(!TryInvokeResidentNativeCpu<0x80001104u>(&r3, 5u, 4u) &&
+            KnownTypedNativeCpuCall<0x80001104u>::written == 5u, "signature mismatch skips the native");
+    Require(!TryInvokeResidentNativeCpu<0x80001100u>(&r3, r3, 0u), "wrong argument count keeps dispatch");
+    Require(!TryInvokeResidentNativeCpu<0x80001108u>(&r3, r3), "context native takes precedence");
+    Require(!TryInvokeResidentNativeCpu<0x8000110Cu>(&r3, r3), "unknown call falls back");
+    Require(!TryInvokeResidentNativeCpu<0x8023BD38u>(&r3, r3), "runtime call options keep dispatch");
+    Require(r3 == 0xFFFFFFFEu, "fallback leaves the input untouched");
 }
 
 extern "C" void PublicA(CpuContext* ctx) { ctx->gpr[3] = 0xA0u; }
@@ -36,7 +70,13 @@ RawDispatchRecord Translated(uint32_t address, void (*entry)(CpuContext*), MkwTr
 
 // What the fast path calls for record, as the table must store it.
 MkwTranslatedBodyEntry Expected(const RawDispatchRecord& record) {
-    return IsUnguardedRawDispatchRecord(record) ? DirectIndirectDispatchEntryOf(record) : nullptr;
+    if (!record.entry || record.preserveNonvolatileGprs) return nullptr;
+    if (record.nonvolatileFprWriteMask != 0) return record.guardedBody;
+#if MKW_TRANSLATED_BODY_IS_DISTINCT
+    return record.body;
+#else
+    return record.entry;
+#endif
 }
 
 DirectIndirectDispatchStorage Build(const std::vector<const RawDispatchRecord*>& records,
@@ -220,6 +260,7 @@ void TestMatchesHashOverRealisticSpread() {
 } // namespace
 
 int main() {
+    TestResidentNativeDispatch();
     TestRegistrationAndCall();
     TestReplacementKeepsHashPrecedence();
     TestRemoval();

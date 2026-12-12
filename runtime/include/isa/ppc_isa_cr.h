@@ -3,20 +3,21 @@
 #include <cmath>
 #include <cstdint>
 
-inline void SetCRResident(uint32_t& cr, uint32_t xer, int field, int32_t a, int32_t b) noexcept {
-    const uint32_t value = (a < b ? 8u : a > b ? 4u : 2u) | (xer >> 31);
+inline void SetCRResident(uint32_t& cr, uint32_t xer, int field, uint32_t comparison) noexcept {
+    const uint32_t value = comparison | (xer >> 31);
     const int shift = (7 - field) * 4;
     cr = (cr & ~(0xFu << shift)) | (value << shift);
+}
+inline void SetCRResident(uint32_t& cr, uint32_t xer, int field, int32_t a, int32_t b) noexcept {
+    SetCRResident(cr, xer, field, a < b ? 8u : a > b ? 4u : 2u);
 }
 inline void SetCRResident(uint32_t& cr, uint32_t xer, int field, uint32_t a, uint32_t b) noexcept {
-    const uint32_t value = (a < b ? 8u : a > b ? 4u : 2u) | (xer >> 31);
-    const int shift = (7 - field) * 4;
-    cr = (cr & ~(0xFu << shift)) | (value << shift);
+    SetCRResident(cr, xer, field, a < b ? 8u : a > b ? 4u : 2u);
 }
-// An unordered compare leaves LT, GT and EQ clear, so the four bits need no NaN branch.
+// Keep all tests in the same operand order so one host compare supplies the flags.
 inline void SetCRFloatResident(uint32_t& cr, int field, double a, double b) noexcept {
-    const uint32_t value = (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u) |
-                           (__builtin_isunordered(a, b) ? 0x1u : 0u);
+    const uint32_t value = b >= a ? (b > a ? 0x8u : 0x2u) :
+                                    (__builtin_isunordered(b, a) ? 0x1u : 0x4u);
     const int shift = (7 - field) * 4;
     cr = (cr & ~(0xFu << shift)) | (value << shift);
 }

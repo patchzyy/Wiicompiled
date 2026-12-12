@@ -27,10 +27,8 @@ void GxWorkerReplayFifoBurst(const uint8_t* data, uint32_t sizeBytes);
 
 namespace GxWorker {
 namespace detail {
-std::atomic<bool> g_active{false};
 constinit thread_local bool t_onWorker = false;
 constinit thread_local int t_inlineDepth = 0;
-bool g_fifoPending = false;
 } // namespace detail
 
 namespace {
@@ -62,8 +60,8 @@ struct RingState {
     // The last write position handed to the worker. Publishing every record kept the head line
     // bouncing between the game thread and the polling worker.
     uint64_t published = 0;
-    // A tail already observed; avoids reading the worker-written line per record.
-    uint64_t tailSeen = 0;
+    // Bytes up to this position are both free and before the next wrap.
+    uint64_t contiguousEnd = kCapacity;
     // Pending FIFO span in the ring. write stays at its header until FlushFifo.
     size_t fifoUsed = 0;
     uint8_t* fifoBytes = nullptr;
@@ -85,7 +83,7 @@ namespace {
 constexpr uint8_t*& g_ring = detail::g_ringState.ring;
 constexpr uint64_t& g_write = detail::g_ringState.write;
 constexpr uint64_t& g_published = detail::g_ringState.published;
-constexpr uint64_t& g_tailSeen = detail::g_ringState.tailSeen;
+constexpr uint64_t& g_contiguousEnd = detail::g_ringState.contiguousEnd;
 constexpr size_t& g_fifoUsed = detail::g_ringState.fifoUsed;
 constexpr uint8_t*& g_fifoBytes = detail::g_ringState.fifoBytes;
 constexpr std::atomic<uint64_t>& g_head = detail::g_ringState.head;
@@ -97,9 +95,9 @@ constexpr std::condition_variable& g_headCv = detail::g_ringState.headCv;
 constexpr std::mutex& g_tailMutex = detail::g_ringState.tailMutex;
 constexpr std::condition_variable& g_tailCv = detail::g_ringState.tailCv;
 void (*g_waitCallback)() = nullptr;
-std::atomic<bool> g_stop{false};
-std::atomic<bool> g_abandon{false};
-std::atomic<bool> g_exited{false};
+constexpr auto& g_stop = detail::g_flags.stop;
+constexpr auto& g_abandon = detail::g_flags.abandon;
+constexpr auto& g_exited = detail::g_flags.exited;
 std::thread* g_thread = nullptr;
 
 #if defined(MKW_GX_WORKER_TESTING)
@@ -133,7 +131,7 @@ void WaitTailBriefly(std::unique_lock<std::mutex>& lock) {
 
 constexpr uint64_t kPublishBytes = 2048;
 
-void Publish() {
+[[gnu::noinline]] void Publish() {
     if (g_published == g_write) {
         return;
     }
@@ -183,17 +181,15 @@ void WaitForTail(uint64_t minTail, bool service, PerfStats::WaitSite site) {
     }
 }
 
-void WaitForSpace(size_t bytes) {
-    if (g_write + bytes > kCapacity) {
-        const uint64_t minTail = g_write + bytes - kCapacity;
-        if (g_tailSeen >= minTail) {
-            return;
-        }
-        g_tailSeen = g_tail.load(std::memory_order_acquire);
-        if (g_tailSeen < minTail) {
-            WaitForTail(minTail, false, PerfStats::WaitSite::GxRingBackpressure);
-        }
+// Returns the first position not yet known to be free.
+uint64_t WaitForSpace(size_t bytes) {
+    const uint64_t end = g_write + bytes;
+    const uint64_t freeEnd = g_tail.load(std::memory_order_acquire) + kCapacity;
+    if (freeEnd < end) {
+        WaitForTail(end - kCapacity, false, PerfStats::WaitSite::GxRingBackpressure);
+        return end;
     }
+    return freeEnd;
 }
 
 void ReplayFifo(void* payload) {
@@ -305,7 +301,7 @@ void WorkerMain() {
 } // namespace
 
 namespace detail {
-static uint8_t* ReserveSpace(size_t total) {
+[[gnu::noinline]] static uint8_t* ReserveSpaceSlow(size_t total) {
     if (total > kCapacity) {
         RT_LOGF(RT_TAG_GX, "GX worker command of %zu bytes exceeds the ring\n", total);
         std::abort();
@@ -322,18 +318,15 @@ static uint8_t* ReserveSpace(size_t total) {
         Commit();
         offset = 0;
     }
-    WaitForSpace(total);
+    g_contiguousEnd = std::min(g_write + kCapacity - offset, WaitForSpace(total));
     return g_ring + offset;
 }
 
-void* Reserve(size_t payloadSize, void (*run)(void*)) {
-    const size_t total = kHeaderSize + AlignUp(payloadSize);
-    auto* record = ReserveSpace(total);
-    auto* header = reinterpret_cast<Header*>(record);
-    header->run = run;
-    header->size = static_cast<uint32_t>(total);
-    g_write += total;
-    return record + kHeaderSize;
+static uint8_t* ReserveSpace(size_t total) {
+    if (total > g_contiguousEnd - g_write) [[unlikely]] {
+        return ReserveSpaceSlow(total);
+    }
+    return g_ring + g_write % kCapacity;
 }
 
 // Anything that waits on the worker publishes first (WaitForTail), so batching here only delays it.
@@ -348,10 +341,9 @@ static void BeginFifo(size_t bytes) {
     const size_t capacity = std::max(bytes, kFifoFlushBytes + sizeof(uint32_t));
     auto* record = ReserveSpace(kHeaderSize + AlignUp(sizeof(uint32_t) + capacity));
     g_fifoBytes = record + kHeaderSize + sizeof(uint32_t);
-    g_fifoPending = true;
 }
 
-void FlushFifo() {
+[[gnu::noinline]] static void FlushFifo() {
     if (g_fifoUsed == 0) {
         return;
     }
@@ -362,20 +354,33 @@ void FlushFifo() {
     header->size = static_cast<uint32_t>(kHeaderSize + AlignUp(sizeof(size) + size));
     std::memcpy(payload, &size, sizeof(size));
     g_write += header->size;
-    g_fifoPending = false;
     g_fifoUsed = 0;
     Commit();
+}
+
+void* Reserve(size_t payloadSize, void (*run)(void*)) {
+    if (g_fifoUsed != 0) {
+        FlushFifo();
+    }
+    const size_t total = kHeaderSize + AlignUp(payloadSize);
+    auto* record = ReserveSpace(total);
+    auto* header = reinterpret_cast<Header*>(record);
+    header->run = run;
+    header->size = static_cast<uint32_t>(total);
+    g_write += total;
+    return record + kHeaderSize;
 }
 } // namespace detail
 
 void FifoWrite(uint32_t value, uint32_t sizeBytes) {
-    if (g_fifoUsed == 0) [[unlikely]] {
+    const size_t used = g_fifoUsed;
+    if (used == 0) [[unlikely]] {
         detail::BeginFifo(0);
     }
-    uint8_t* out = g_fifoBytes + g_fifoUsed;
+    uint8_t* out = g_fifoBytes + used;
     out[0] = static_cast<uint8_t>(sizeBytes);
     std::memcpy(out + 1, &value, sizeof(value));
-    g_fifoUsed += 1 + sizeof(value);
+    g_fifoUsed = used + 1 + sizeof(value);
     if (g_fifoUsed >= kFifoFlushBytes) [[unlikely]] {
         detail::FlushFifo();
     }
@@ -386,14 +391,15 @@ void FifoBurst(const uint8_t* data, uint32_t sizeBytes) {
     if (g_fifoUsed + bytes > kFifoFlushBytes) {
         detail::FlushFifo();
     }
-    if (g_fifoUsed == 0) {
+    const size_t used = g_fifoUsed;
+    if (used == 0) {
         detail::BeginFifo(bytes);
     }
-    uint8_t* out = g_fifoBytes + g_fifoUsed;
+    uint8_t* out = g_fifoBytes + used;
     out[0] = kFifoBurstTag;
     std::memcpy(out + 1, &sizeBytes, sizeof(sizeBytes));
     std::memcpy(out + 1 + sizeof(sizeBytes), data, sizeBytes);
-    g_fifoUsed += bytes;
+    g_fifoUsed = used + bytes;
     if (g_fifoUsed >= kFifoFlushBytes) {
         detail::FlushFifo();
     }
@@ -405,11 +411,9 @@ void Sync(PerfStats::WaitSite site) {
     }
     // Guest callbacks serviced while waiting can record more work.
     do {
-        if (detail::g_fifoPending) {
-            detail::FlushFifo();
-        }
+        detail::FlushFifo();
         WaitForTail(g_write, true, site);
-    } while (detail::g_fifoPending || g_tail.load(std::memory_order_acquire) != g_write);
+    } while (g_fifoUsed != 0 || g_tail.load(std::memory_order_acquire) != g_write);
 }
 
 void SetWaitCallback(void (*callback)()) { g_waitCallback = callback; }

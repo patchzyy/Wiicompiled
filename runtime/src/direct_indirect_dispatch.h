@@ -20,14 +20,14 @@ struct DirectIndirectDispatchStorage {
     DirectIndirectDispatchTable table;
     std::unique_ptr<uint32_t[], FreeSlots> slots;
     size_t entryCount = 0;    // records the table answers
-    size_t excludedCount = 0; // unguarded records left to the record path by the span or offset limits
+    size_t excludedCount = 0; // eligible records left to the record path by the span or offset limits
 };
 
 // 2^24 slots = 64 MiB of table covering 64 MiB of guest code, far more than one image needs.
 inline constexpr uint32_t kDirectIndirectDispatchMaxSpan = 1u << 24;
 
 // records is the raw dispatch hash's content: the record FindRawByAddressPtr returns for each
-// address. When an address repeats, the first record is that one, as in the hash. Only unguarded,
+// address. When an address repeats, the first record is that one, as in the hash. Only
 // 4-byte aligned winners whose DirectIndirectDispatchEntryOf is non-null go in; every other address
 // keeps a 0 slot, so its lookup misses and the caller takes the record path. An address the limits
 // exclude also misses, which is always safe.
@@ -57,7 +57,7 @@ inline DirectIndirectDispatchStorage BuildDirectIndirectDispatchTable(const RawD
     std::vector<Candidate> candidates;
     candidates.reserve(winners.size());
     for (const RawDispatchRecord* record : winners) {
-        if ((record->address & 3u) != 0 || !IsUnguardedRawDispatchRecord(*record)) {
+        if ((record->address & 3u) != 0) {
             continue;
         }
         const MkwTranslatedBodyEntry entry = DirectIndirectDispatchEntryOf(*record);

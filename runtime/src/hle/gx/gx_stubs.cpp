@@ -1,5 +1,4 @@
 #include "gx_internal.h"
-#include "gx_vtx_shadow.h"
 #include "runtime_log.h"
 #include "hle_stubs.h"
 
@@ -9,31 +8,10 @@ extern "C" void __GXSetSUTexRegs();
 // FIFO Write Helpers
 // ============================================================================
 
-static void FifoWrite(u32 val, uint32_t sizeBytes) {
-    // Beginning the frame comes first so the shadow sees the write in the order the worker does.
-    const bool defer = GxWorker::ShouldDefer();
-    if (defer) {
-        EnsureAuroraFrameForFifo();
-    }
-    // A recording display list stores the write; anything else reaches the FIFO parser.
-    if (GxVtxShadow::OnGameThread() && !IsDisplayListActive()) {
-        GxVtxShadow::g_tracker.FifoWrite(val, sizeBytes);
-    }
-    if (defer) {
-        GxWorker::FifoWrite(val, sizeBytes);
-        return;
-    }
-    HleFifoWrite(val, sizeBytes);
-}
-
 extern "C" void GX_HLE_FIFO_WriteFloat(float val) {
     u32 raw; std::memcpy(&raw, &val, 4);
-    try { FifoWrite(raw, 4); } catch (...) { RT_LOGF(RT_TAG_GX, "FIFO write float failed\n"); }
+    try { GX_HLE_FIFO_Write32(raw); } catch (...) { RT_LOGF(RT_TAG_GX, "FIFO write float failed\n"); }
 }
-
-extern "C" void GX_HLE_FIFO_Write32(uint32_t val) { FifoWrite(val, 4); }
-extern "C" void GX_HLE_FIFO_Write16(uint16_t val) { FifoWrite(static_cast<u32>(val), 2); }
-extern "C" void GX_HLE_FIFO_Write8(uint8_t val) { FifoWrite(static_cast<u32>(val), 1); }
 
 extern "C" void GX__SetDrawSync_8016ed08(uint32_t token) {
     (void)token;

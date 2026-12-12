@@ -6,6 +6,56 @@ namespace Translator.Tests;
 
 public sealed class GuestAbiInterproceduralAnalyzerTests
 {
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void NativeWinnerStaysVisibleAcrossEveryRound(bool pure, bool typed)
+    {
+        var functions = new Dictionary<uint, IrFunction>
+        {
+            [0x80001000] = Function("caller", new IrCall("lr", "0x80002000", []), new IrReturn(IrValue.Register("r4"))),
+            [0x80002000] = Function("wrapper", new IrCall("lr", "0x80003000", []), new IrReturn(null)),
+            [0x80003000] = Function("replaced", new IrCall("lr", "0x80004000", []), new IrReturn(null)),
+            [0x80004000] = Function("descendant", new IrAssign("r4", IrValue.Register("r9")), new IrReturn(null))
+        };
+        var replacement = GuestAbiContractAnalyzer.Analyze(Function("native", new IrReturn(IrValue.Register("r3"))))
+            with { IsCallbackFreeLeaf = pure, HasNativeGprSignature = typed };
+        var result = GuestAbiInterproceduralAnalyzer.Analyze(functions,
+            new Dictionary<uint, GuestAbiContract> { [0x80003000] = replacement });
+        Assert.Equal(1u << 9, result.Contracts[0x80003000].GprReadBeforeWriteMask);
+        Assert.Equal(1u << 4, result.Contracts[0x80003000].GprDefiniteWriteMask);
+        Assert.Equal(1u << 3, result.Contracts[0x80002000].GprReadBeforeWriteMask);
+        Assert.Equal((1u << 3) | (1u << 4), result.Contracts[0x80001000].GprReadBeforeWriteMask);
+        foreach (var address in new uint[] { 0x80001000, 0x80002000 })
+        {
+            Assert.Equal(0u, result.Contracts[address].GprPossibleWriteMask);
+            Assert.Equal(0u, result.Contracts[address].GprDefiniteWriteMask);
+        }
+    }
+
+    [Fact]
+    public void OpaqueNativeWinnerFencesCallersAndKeepsOverrideEdges()
+    {
+        var functions = new Dictionary<uint, IrFunction>
+        {
+            [0x80001000] = Function("caller", new IrCall("lr", "0x80002000", []), new IrReturn(null)),
+            [0x80002000] = Function("wrapper", new IrCall("lr", "0x80003000", []), new IrReturn(null)),
+            [0x80003000] = Function("replaced", new IrReturn(null))
+        };
+        var native = GuestAbiContractAnalyzer.Analyze(Function("native",
+            new IrIndirectCall("lr", IrValue.Register("ctr"), []), new IrReturn(null)));
+        var contracts = GuestAbiInterproceduralAnalyzer.Analyze(functions,
+            new Dictionary<uint, GuestAbiContract> { [0x80003000] = native }).Contracts;
+
+        Assert.False(contracts[0x80003000].HasFullSynchronizationFence);
+        Assert.True(contracts[0x80002000].HasFullSynchronizationFence);
+        Assert.True(contracts[0x80001000].HasFullSynchronizationFence);
+        var patched = GuestAbiInterproceduralAnalyzer.WithTransitiveCallers(contracts, new HashSet<uint> { 0x80003000 });
+        Assert.True(patched.SetEquals(functions.Keys));
+    }
+
     [Fact]
     public void CallerDefinitionSuppressesCalleeReadAtFunctionEntry()
     {
