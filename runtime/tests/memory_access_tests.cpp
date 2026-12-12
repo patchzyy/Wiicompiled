@@ -31,7 +31,8 @@ void ShowRuntimeFatalPopup(std::string_view, std::string_view) noexcept { std::a
 bool HollywoodGpio_Read32(uint32_t, uint32_t&) { return false; }
 bool HollywoodGpio_Write32(uint32_t, uint32_t) { return false; }
 extern "C" void GX_HLE_FIFO_WriteFloat(float) { std::abort(); }
-extern "C" void GX_HLE_FIFO_Write32(uint32_t) { std::abort(); }
+static std::vector<uint32_t> fifoWords;
+extern "C" void GX_HLE_FIFO_Write32(uint32_t word) { fifoWords.push_back(word); }
 extern "C" void GX_HLE_FIFO_Write16(uint16_t) { std::abort(); }
 extern "C" void GX_HLE_FIFO_Write8(uint8_t) { std::abort(); }
 
@@ -132,6 +133,9 @@ void TestRanges() {
                 "cached/uncached aliases lost coherence");
     }
 
+    Require(MemoryInline::ResolveStackRangeHost(0x80010000u) ==
+                (GuestFlat::RequiresCheckedAccess() ? nullptr : MKW_FLAT_GUEST_BASE + 0x80010000u),
+            "stack range did not follow host page policy");
     Require(MemoryInline::ResolveRangeHost(0u, 0, 0, true, false) == nullptr,
             "resolved range accepted zero length");
     Require(MemoryInline::ResolveRangeHost(0u, 0, UINT32_MAX, true, false) == nullptr,
@@ -156,6 +160,24 @@ void TestRanges() {
 }
 
 void TestWritableRanges() {
+    const double pair = PpcMakePairedResultInline(1.0f, -2.0f).d;
+    PpcStorePairPsqFloatStackInline(0xCC008000u, pair);
+    PpcStoreSinglePsqFloatStackInline(0xCC008000u, pair);
+    Require(fifoWords == std::vector<uint32_t>{0x3F800000u, 0xC0000000u, 0x3F800000u},
+            "stack helper bypassed FIFO policy");
+    constexpr uint32_t base = 0x80018000;
+    MemoryInline::WriteResolved8(nullptr, 1, base, 0x12);
+    MemoryInline::WriteResolved16(nullptr, 2, base + 2, 0x3456);
+    MemoryInline::WriteResolved32(nullptr, 4, base + 4, 0x789ABCDE);
+    MemoryInline::WriteResolved64(nullptr, 8, base + 8, 0x123456789ABCDEF0ull);
+    MemoryInline::WriteResolvedFloat32(nullptr, 16, base + 16, -1.5);
+    MemoryInline::WriteResolvedFloat32KnownSingle(nullptr, 20, base + 20, 2.5);
+    MemoryInline::WriteResolvedFloat64(nullptr, 24, base + 24, -3.25);
+    Require(Memory::Read8(base) == 0x12 && Memory::Read16(base + 2) == 0x3456 &&
+            Memory::Read32(base + 4) == 0x789ABCDE && Memory::Read64(base + 8) == 0x123456789ABCDEF0ull &&
+            Memory::ReadFloat32(base + 16) == -1.5f && Memory::ReadFloat32(base + 20) == 2.5f &&
+            Memory::ReadFloat64(base + 24) == -3.25, "unresolved stores corrupted values");
+
     uint8_t* pointer = nullptr;
     Require(MemoryInline::TryGetWritablePointerFast(kSmallBase + 0xFFC, 4, pointer),
             "small mapping exact endpoint failed");
@@ -187,6 +209,45 @@ void TestWritableRanges() {
 bool CountRead(void* user) {
     ++*static_cast<unsigned*>(user);
     return true;
+}
+
+void TestByteLoopPrefix() {
+    constexpr uint32_t base = 0x80010000;
+    auto* bytes = Memory::GetPointer(base, 32);
+    for (int step : {1, -1}) {
+        for (int i = 0; i < 32; ++i) bytes[i] = static_cast<uint8_t>(i);
+        uint32_t src = base + (step == 1 ? 3 : 16);
+        uint32_t dst = base + (step == 1 ? -1 : 20);
+        uint32_t count = 16;
+        if (step == 1) MemoryInline::CopyByteLoopPrefix<1>(src, dst, count);
+        else MemoryInline::CopyByteLoopPrefix<-1>(src, dst, count);
+        if (GuestFlat::RequiresCheckedAccess()) {
+            Require(count == 16, "checked access bypassed");
+            continue;
+        }
+        Require(count == 1 && src == base + (step == 1 ? 18 : 1) &&
+                dst == base + (step == 1 ? 14 : 5), "incorrect loop registers");
+        for (int i = 0; i < 32; ++i) {
+            const bool copied = step == 1 ? i < 15 : i >= 5 && i < 20;
+            Require(bytes[i] == (copied ? i + step * 4 : i), "incorrect overlap copy");
+        }
+    }
+    auto unchanged = [](uint32_t src, uint32_t dst, uint32_t count) {
+        const auto initial = count;
+        MemoryInline::CopyByteLoopPrefix<1>(src, dst, count);
+        Require(count == initial, "unsafe copy was accelerated");
+    };
+    unchanged(base, base + 1, 16);
+    unchanged(0x800FFFF8, base, 16);
+    unchanged(base, 0x800FFFF8, 16);
+    unchanged(base, base + 32, UINT32_MAX);
+    unchanged(base, base + 32, 0);
+    unchanged(base, 0xC0010000, 16);
+    unsigned calls = 0;
+    Require(Memory::RegisterDeferredRead(base, 32, CountRead, &calls) != 0, "deferred read");
+    unchanged(base, 0x80100100, 16);
+    unchanged(0x80100100, base, 16);
+    Memory::ClearDeferredReads();
 }
 
 void TestDeferredRanges() {
@@ -809,6 +870,7 @@ int main(int argc, char** argv) {
         if (selection == "all" || selection == "ranges") {
             TestRanges();
             TestWritableRanges();
+            TestByteLoopPrefix();
             TestFlatZero32();
             TestDeferredRanges();
             TestInvalidConfig();

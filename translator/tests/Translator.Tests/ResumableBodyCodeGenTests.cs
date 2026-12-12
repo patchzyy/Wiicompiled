@@ -198,14 +198,22 @@ public class ResumableBodyCodeGenTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void PsqAccessThroughACopyOfR1UsesTheCheckedHelpers(bool resumable)
+    [InlineData(false, 0, true)]
+    [InlineData(true, 0, false)]
+    [InlineData(false, -32768, true)]
+    [InlineData(false, -32769, false)]
+    [InlineData(false, 32760, true)]
+    [InlineData(false, 32761, false)]
+    public void PsqStackHelpersRequireABoundedAddressAndAnUnskippableDefinition(
+        bool resumable, int offset, bool useStack)
     {
         // The stack helpers skip the executable-write and deferred-read handling,
         // which a resume that skipped the copy still needs.
+        IrInstruction address = offset == 0
+            ? new IrAssign("r4", IrValue.Register("r1"))
+            : new IrBinary("r4", IrValue.Register("r1"), IrValue.Imm(offset), "add");
         var code = Emit(Body("psq_stack_copy_resumable",
-                new IrInstruction[] { new IrAssign("r4", IrValue.Register("r1")) },
+                new[] { address },
                 new IrInstruction[]
                 {
                     new IrCall("f1", "PPC_PsqL", new[] { IrValue.Register("r4"), IrValue.Imm(0), IrValue.Imm(0) })
@@ -224,7 +232,7 @@ public class ResumableBodyCodeGenTests
                 ["f1"] = ValueRepresentation.Float64
             });
 
-        if (!resumable)
+        if (useStack)
         {
             Assert.Contains("PPC_PsqLStackInline<", code, StringComparison.Ordinal);
             Assert.Contains("PPC_PsqStStackInline<", code, StringComparison.Ordinal);
@@ -232,8 +240,8 @@ public class ResumableBodyCodeGenTests
         }
 
         Assert.DoesNotContain("StackInline<", code, StringComparison.Ordinal);
-        Assert.Contains("PPC_PsqLInline<", code, StringComparison.Ordinal);
-        Assert.Contains("PPC_PsqStInline<", code, StringComparison.Ordinal);
+        Assert.Contains(resumable ? "PPC_PsqLInline<" : "PPC_PsqLGqrInline<", code, StringComparison.Ordinal);
+        Assert.Contains(resumable ? "PPC_PsqStInline<" : "PPC_PsqStGqrInline<", code, StringComparison.Ordinal);
     }
 
     [Theory]

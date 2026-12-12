@@ -477,6 +477,42 @@ bool CheckAgainstReference(const char* reference, bool crtSoftwareReference)
     return ok;
 }
 
+bool CheckPairedSums()
+{
+    constexpr uint32_t lanes[] = {
+        0u, 0x80000000u, 1u, 0x80000001u, 0x007FFFFFu, 0x00800000u, 0x80800001u,
+        0x33800000u, 0x3F800000u, 0xBF800000u, 0x7F7FFFFFu, 0x7F800000u, 0xFF800000u,
+        0x7F800001u, 0xFFC12345u,
+    };
+    const uint32_t saved = MkwGetHostFpControl();
+    bool ok = true;
+    for (uint32_t ni : {0u, 4u}) {
+        MkwApplyHostNiMode(ni);
+        for (uint32_t a : lanes) for (uint32_t b : lanes) for (uint32_t c : lanes) {
+            const double x = PpcPackPairedBitsInline(a, 0x40000000u);
+            const double y = PpcPackPairedBitsInline(0x41000000u, b);
+            const double z = PpcPackPairedBitsInline(c, c ^ 0x80000000u);
+            const float ref = PpcForceSingleValueInline(
+                static_cast<double>(PpcGetPs0Inline(x)) + PpcGetPs1Inline(y));
+            const uint32_t pass = ni && (c & 0x7FFFFFFFu) < 0x00800000u ? c & 0x80000000u : c;
+            const double sum0 = PPC_PsSum0Inline(x, y, z);
+            const double sum1 = PPC_PsSum1Inline(x, y, z);
+            const auto matches = [&](float result) {
+                return PpcBitCastToU32Inline(result) == PpcBitCastToU32Inline(ref);
+            };
+            if (!matches(PpcGetPs0Inline(sum0)) || !matches(PpcGetPs1Inline(sum1)) ||
+                PpcBitCastToU32Inline(PpcGetPs1Inline(sum0)) != (pass ^ 0x80000000u) ||
+                PpcBitCastToU32Inline(PpcGetPs0Inline(sum1)) != pass) {
+                std::fprintf(stderr, "ps_sum mismatch for %08x %08x %08x, ni=%u\n", a, b, c, ni);
+                ok = false;
+                break;
+            }
+        }
+    }
+    MkwRestoreHostMxcsr(saved);
+    return ok;
+}
+
 // ps_merge* are pure lane moves: every lane's bits (NaN payloads, signalling NaNs, denormals) must pass through.
 bool CheckPsMerges()
 {
@@ -523,6 +559,7 @@ extern "C" __declspec(dllimport) int _set_FMA3_enable(int flag);
 int main()
 {
     bool ok = CheckFusedSubtractFollowsNiMode();
+    ok &= CheckPairedSums();
     ok &= CheckPsMerges();
 #if defined(PPC_FMA_TEST_CRT_SOFTWARE_FMAF)
     // Also force the CRT's software fmaf for a second pass when this CPU has FMA3.

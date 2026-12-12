@@ -14,6 +14,26 @@ public sealed partial class CxxLinearCodeGenerator
 {
     internal const int MinimumGuardedGqrVersioningSites = 3;
 
+    private static readonly IReadOnlyDictionary<string, uint> FloatPairEntry =
+        new Dictionary<string, uint> { ["gqr0"] = 0 };
+
+    // Unknown callers can still use the float kernel after a single entry check.
+    private static bool CanSpecializeFloatPairs(IrFunction function)
+    {
+        var sites = 0;
+        foreach (var block in function.Blocks)
+        foreach (var instruction in block.Instructions)
+        {
+            if (instruction is IrAssign assign && GqrConstantPropagation.TryGetGqrKey(assign.Destination) == "gqr0" ||
+                instruction is IrCall helper && HelperCallCanWriteGqrs(helper))
+                return false;
+            if (instruction is IrCall { Target: "PPC_PsqL" or "PPC_PsqSt" } call &&
+                TryGetGenericGqrPsqSite(call, out var index, out _) && index == 0)
+                sites++;
+        }
+        return sites >= MinimumGuardedGqrVersioningSites;
+    }
+
     private readonly record struct GqrEntryGuard(uint Index, uint Value);
 
     private static string GqrEntryGuardName(uint index, uint value) =>
