@@ -1467,7 +1467,6 @@ MKW_PPC_FORCE_INLINE void PpcStoreQuietPairPsqFloatInline(uint32_t addr, PpcPair
     PpcPsqStGqr0Fallback<0u>(0u, addr, PpcM128ToPsInline(value));
 }
 
-// Both an unusual GQR and a checked store go through the same full dispatch.
 template <uint32_t W, uint32_t I = 0u>
 MKW_PPC_FORCE_INLINE void PPC_PsqStGqrInline(uint32_t gqrValue, uint32_t addr, double value)
 {
@@ -1479,15 +1478,20 @@ MKW_PPC_FORCE_INLINE void PPC_PsqStGqrInline(uint32_t gqrValue, uint32_t addr, d
         if ((gqrValue & 0x3F07u) == sdkStore) [[likely]]
             return PPC_PsqStKnownInline<W, I, sdkStore>(nullptr, addr, value);
     }
-    // Match the full paired switch. A scalar float ignores the scale.
-    if ((gqrValue & (W == 0u ? 0xFFFFu : 7u)) == 0u) [[likely]]
+    if constexpr (W == 1u)
+    {
+        // Scalar stores need the executable-range check even on partially protected pages.
+        if ((gqrValue & 7u) == 0u) [[likely]]
+        {
+            PpcStoreSinglePsqFloatFastInline(addr, value);
+            return;
+        }
+    }
+    else if ((gqrValue & 0xFFFFu) == 0u) [[likely]]
     {
         if (uint8_t* host = PpcTryGetPsqWritableHostInline(addr)) [[likely]]
         {
-            if constexpr (W == 0u)
-                PpcStorePairPsqFloatToHostInline(host, value);
-            else
-                BigEndian::Write32(host, PpcStoreSinglePsqFloatBitsInline(value));
+            PpcStorePairPsqFloatToHostInline(host, value);
             return;
         }
     }

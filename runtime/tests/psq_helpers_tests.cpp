@@ -186,8 +186,8 @@ template <uint32_t W, uint32_t I> static void Check() {
                 if (stack) PPC_PsqStStackInline<W, I>(cpu, addr, value);
                 else PPC_PsqStGqrInline<W, I>(cpu, storeGqr, addr, value);
                 Require(PsqTestMemory::bytes == expectedBytes, "single GQR store bytes");
-                Require(PsqTestMemory::accesses == unsigned(!direct) &&
-                        (direct || (PsqTestMemory::address == addr && PsqTestMemory::width == width)),
+                Require(PsqTestMemory::accesses == unsigned(mode != 4) &&
+                        (mode == 4 || (PsqTestMemory::address == addr && PsqTestMemory::width == width)),
                         "single GQR store route");
                 GuestFlat::checked = savedChecked;
             }
@@ -198,7 +198,8 @@ template <uint32_t W, uint32_t I> static void Check() {
                     PsqTestMemory::accesses = 0;
                     PPC_PsqStGqrInline<W, I>(0, addr, value);
                     Require(PsqTestMemory::bytes == expectedBytes, "float GQR store");
-                    Require(PsqTestMemory::accesses == unsigned(checked), "float GQR store route");
+                    Require(PsqTestMemory::accesses == unsigned(W == 1u || checked), "float GQR store route");
+                    if (PsqTestMemory::accesses) Require(PsqTestMemory::address == addr && PsqTestMemory::width == width, "float GQR store address / width");
                 }
             }
             PsqTestMemory::bytes.fill(0xCD);
