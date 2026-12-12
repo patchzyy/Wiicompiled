@@ -241,6 +241,11 @@ internal static class ProductCurrencySelfTest
         Check("inside: the root itself", ProductCurrency.RelativeInside("/mnt/app", "/mnt/app") is null);
         Check("inside: outside", ProductCurrency.RelativeInside("/mnt/app", "/usr/bin/clang") is null);
         Check("inside: root with trailing slash", ProductCurrency.RelativeInside("/mnt/app/", "/mnt/app/x") == "x");
+        Check("directory inside: the root itself", ProductCurrency.DirectoryInside("/mnt/app", "/mnt/app") == ".");
+        Check("directory inside: root with trailing slash", ProductCurrency.DirectoryInside("/mnt/app/", "/mnt/app") == ".");
+        Check("directory inside: nested", ProductCurrency.DirectoryInside("/mnt/app", "/mnt/app/sysroot") == "sysroot");
+        Check("directory inside: sibling with shared prefix", ProductCurrency.DirectoryInside("/mnt/app", "/mnt/app2") is null);
+        Check("directory inside: outside", ProductCurrency.DirectoryInside("/mnt/app", "/usr") is null);
     }
 
     private static void FileSystemCases()

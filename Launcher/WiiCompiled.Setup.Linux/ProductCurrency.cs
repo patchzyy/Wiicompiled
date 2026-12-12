@@ -246,6 +246,10 @@ internal static class ProductCurrency
         return IsSafeRelativePath(relative) ? relative : null;
     }
 
+    /// <summary>Like <see cref="RelativeInside"/>, but a directory may also be <paramref name="root"/> itself (".").</summary>
+    public static string? DirectoryInside(string root, string resolved) =>
+        resolved.TrimEnd('/') == root.TrimEnd('/') ? "." : RelativeInside(root, resolved);
+
     public static bool IsSafeRelativePath(string path) =>
         path.Length > 0 && path[0] != '/' && path.IndexOfAny(['\\', '\0', '\t', '\n', '\r']) < 0 &&
         path.Split('/').All(segment => segment.Length > 0 && segment != "." && segment != "..");
@@ -339,7 +343,6 @@ internal static class ProductCurrencyProbe
     private static Dictionary<string, string>? CollectInputs(ProductCurrencyOptions options, out string reason)
     {
         if (!OperatingSystem.IsLinux()) { reason = "only Linux installs are checked"; return null; }
-        if (options.Sysroot is not null) { reason = "--sysroot contents are not tracked"; return null; }
 
         // The AppImage runs this from <AppDir>/usr/bin, and its manifest sits at <AppDir>.
         var resolvedRoot = RealPath(Path.Combine(AppContext.BaseDirectory, "..", ".."));
@@ -391,9 +394,21 @@ internal static class ProductCurrencyProbe
                 return null;
             }
             var resolved = RealPath(options.NativePrebuiltDir);
-            var relative = resolved is null || !Directory.Exists(resolved) ? null : ProductCurrency.RelativeInside(toolkitRoot, resolved);
+            var relative = resolved is null || !Directory.Exists(resolved) ? null : ProductCurrency.DirectoryInside(toolkitRoot, resolved);
             if (relative is null) { reason = "the native prebuilt package is not part of the toolkit"; return null; }
             inputs["tool.native-prebuilt"] = relative;
+        }
+
+        // A sysroot inside the toolkit is covered by the toolkit manifest; one outside it is not tracked.
+        if (string.IsNullOrEmpty(options.Sysroot))
+            inputs["tool.sysroot"] = ProductCurrency.None;
+        else
+        {
+            if (!Path.IsPathRooted(options.Sysroot)) { reason = "the sysroot is given by a relative path"; return null; }
+            var resolved = RealPath(options.Sysroot);
+            var relative = resolved is null || !Directory.Exists(resolved) ? null : ProductCurrency.DirectoryInside(toolkitRoot, resolved);
+            if (relative is null) { reason = "the sysroot is not part of the toolkit"; return null; }
+            inputs["tool.sysroot"] = relative;
         }
 
         var toolkit = ProductCurrency.ToolkitIdentity(File.ReadAllBytes(manifestPath), required,
