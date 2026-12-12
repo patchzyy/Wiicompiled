@@ -793,8 +793,76 @@ void MarkFatalErrorReported() {
     GxWorker::Abandon();
 }
 
+namespace {
+
+constexpr size_t kMaxPopupDetails = 4096;
+
+// Wheel Wizard sets this when it launches the game: it shows its own crash dialog (with the
+// upload option) once the process exits, so the native box would only be a second popup.
+constexpr const char* kNoFatalPopupVariable = "WIICOMPILED_NO_FATAL_POPUP";
+
+bool FatalPopupSuppressedByLauncher() {
+    const char* value = std::getenv(kNoFatalPopupVariable);
+    return value != nullptr && std::string_view(value) == "1";
+}
+
+void AppendJsonString(std::string& out, std::string_view text) {
+    out.push_back('"');
+    for (const char c : text) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\') {
+            out.push_back('\\');
+            out.push_back(c);
+        } else if (byte < 0x20) {
+            char escaped[8];
+            std::snprintf(escaped, sizeof(escaped), "\\u%04x", byte);
+            out.append(escaped);
+        } else if (byte >= 0x80) {
+            // Details are not guaranteed to be valid UTF-8; keep the file parseable.
+            out.push_back('?');
+        } else {
+            out.push_back(c);
+        }
+    }
+    out.push_back('"');
+}
+
+// Every fatal path funnels through ShowRuntimeFatalPopup, so this is the one place that can tell
+// a launcher for certain that this run crashed, and why. The crash_*.txt logs stay the full record.
+void WriteCrashSummary(std::string_view category, std::string_view details) {
+    const auto timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+    std::string json;
+    json.reserve(details.size() + 256);
+    json.append("{\"schema\":1,\"category\":");
+    AppendJsonString(json, category.empty() ? std::string_view("a fatal error occurred") : category);
+    json.append(",\"details\":");
+    AppendJsonString(json, details.substr(0, std::min(details.size(), kMaxPopupDetails)));
+    json.append(",\"gameId\":");
+    const char* gameId = GuestRegion::CurrentFacts().gameId;
+    AppendJsonString(json, gameId != nullptr ? std::string_view(gameId) : std::string_view());
+    json.append(",\"timestamp\":");
+    json.append(std::to_string(timestamp));
+    json.append("}\n");
+
+    std::ofstream out(GetRunLogDirectory() / "crash_summary.json", std::ios::out | std::ios::trunc | std::ios::binary);
+    out << json;
+}
+
+} // namespace
+
 void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) noexcept {
-    if (g_headless || g_fatalPopupShown.exchange(true, std::memory_order_acq_rel)) {
+    if (g_fatalPopupShown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    try {
+        WriteCrashSummary(category, details);
+    } catch (...) {
+        // Reporting a crash must never throw or mask the original failure.
+    }
+    if (g_headless) {
         return;
     }
 
@@ -807,7 +875,6 @@ void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) 
         if (details.empty()) {
             message.append("No additional details were available.");
         } else {
-            constexpr size_t kMaxPopupDetails = 4096;
             message.append(details.data(), std::min(details.size(), kMaxPopupDetails));
             if (details.size() > kMaxPopupDetails) {
                 message.append("\n\n[Additional details were written to the crash log.]");
@@ -815,8 +882,12 @@ void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) 
         }
         message.append("\n\nSee the WiiCompiled Logs folder for the full diagnostic.");
 #if defined(_WIN32)
-        ::MessageBoxA(nullptr, message.c_str(), "WiiCompiled - Fatal Error",
-                      MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TASKMODAL);
+        if (FatalPopupSuppressedByLauncher()) {
+            RT_LOGF(RT_TAG_RUNTIME, "fatal dialog (shown by the launcher instead): %s\n", message.c_str());
+        } else {
+            ::MessageBoxA(nullptr, message.c_str(), "WiiCompiled - Fatal Error",
+                          MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TASKMODAL);
+        }
 #else
         // The shipped product is Windows-first. Keep non-Windows builds safe
         // and retain the console diagnostic when no native dialog is available.
