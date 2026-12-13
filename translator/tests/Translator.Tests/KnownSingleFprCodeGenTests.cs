@@ -462,6 +462,23 @@ public sealed class KnownSingleFprCodeGenTests
         Assert.DoesNotContain("PpcMaddSingleInline", code, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("PPC_PsMerge01", "f0", "f1")]
+    [InlineData("PPC_PsSum0", "f0", "f0", "f1")]
+    [InlineData("PPC_PsMadd", "f1", "f1", "f0")]
+    public void PairedResultReadsOverlappingScalarBeforeWriting(string target, params string[] operands)
+    {
+        var code = Emit(Function(Block("entry",
+            Lfd("f1"),
+            new IrCall("f1", target, operands.Select(name => IrValue.Register(name)).ToArray()),
+            Single("PPC_PsMul", "f2", "f1", "f3"),
+            new IrReturn(null))));
+
+        var assignment = code.Split('\n').Single(line => line.Contains("fpr_pair_1 = ", StringComparison.Ordinal));
+        Assert.Contains("PPC_PsFromScalarInline(f1.d)", assignment, StringComparison.Ordinal);
+        Assert.DoesNotContain("fpr_single_1", code, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void PairedChainFeedsScalarMathThroughPs0()
     {
