@@ -205,7 +205,7 @@ public static class FileSystemUtilities
     /// </summary>
     public static void EnsureFreeSpace(string path, long required, string operationDescription)
     {
-        var root = Path.GetPathRoot(path)
+        var root = (OperatingSystem.IsWindows() ? Path.GetPathRoot(path) : FindMountPoint(path))
                    ?? throw new InvalidOperationException(
                        "The installation directory is not on a local drive.");
         var drive = new DriveInfo(root);
@@ -217,6 +217,46 @@ public static class FileSystemUtilities
                 $"Not enough free space on {root}. {operationDescription} needs approximately " +
                 $"{FormatGiB(required)} free, but only {FormatGiB(drive.AvailableFreeSpace)} is available.");
         }
+    }
+
+    /// <summary>
+    /// The mount that holds <paramref name="path"/>. Unix has one root, so the root says nothing about
+    /// the filesystem /home or a Flatpak data folder lives on; the longest mount point prefix does.
+    /// </summary>
+    private static string? FindMountPoint(string path)
+    {
+        var fullPath = Path.GetFullPath(path);
+        string? best = null;
+        foreach (var drive in DriveInfo.GetDrives())
+        {
+            string mountPoint;
+            try { mountPoint = drive.RootDirectory.FullName; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+            var prefix = mountPoint.EndsWith('/') ? mountPoint : mountPoint + "/";
+            var holdsPath = fullPath == mountPoint || fullPath.StartsWith(prefix, StringComparison.Ordinal);
+            if (holdsPath && (best is null || mountPoint.Length > best.Length))
+                best = mountPoint;
+        }
+        return best ?? Path.GetPathRoot(fullPath);
+    }
+
+    /// <summary>Total size of the regular files under <paramref name="directory"/>, 0 when it does not exist.</summary>
+    public static long DirectorySize(string directory)
+    {
+        if (!Directory.Exists(directory)) return 0;
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.ReparsePoint
+        };
+        long total = 0;
+        foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*", options))
+        {
+            try { total += file.Length; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        return total;
     }
 
     private static string FormatGiB(long bytes) => $"{bytes / (1024d * 1024 * 1024):0.0} GiB";

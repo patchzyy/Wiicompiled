@@ -220,6 +220,11 @@ function(mkw_configure_product target)
 
     target_link_libraries(${target} PRIVATE
         aurora::gx aurora::pad aurora::si aurora::vi aurora::mtx)
+    if(MKW_PLATFORM_WINDOWS)
+        # A PDB of public symbols next to the executable lets crash logs name host frames in the runtime,
+        # aurora and translated code. Nothing is compiled with -g, so the generated code is unchanged.
+        target_link_options(${target} PRIVATE "LINKER:--pdb=")
+    endif()
     if(MKW_PLATFORM_MACOS)
         target_link_libraries(${target} PRIVATE
             "${MKW_IOKIT_FRAMEWORK}" "${MKW_COREFOUNDATION_FRAMEWORK}" "${MKW_COREAUDIO_FRAMEWORK}")
