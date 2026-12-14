@@ -1,5 +1,6 @@
 #include "system_bridge.h"
 
+#include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <iomanip>
@@ -7,6 +8,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -307,6 +309,170 @@ void DumpGuestCrashHints(std::ostream& os, const CpuContext* cpu) {
     DumpGuestBackchain(os, cpu);
 }
 
+// Crash uploads are capped at 250 KiB of gzip and the full MEM1/MEM2 snapshots stay on the
+// player's disk, so crash_memory.txt keeps only the memory a fault usually hinges on: the stack,
+// the objects the registers and stack point at, and one level of pointers out of those objects.
+constexpr uint32_t kExcerptStackBytes = 0x400u;
+constexpr uint32_t kExcerptBefore = 0x20u;
+constexpr uint32_t kExcerptAfter = 0x60u;
+constexpr uint32_t kExcerptFollowBytes = 0x40u;
+constexpr size_t kExcerptMaxWindows = 64;
+// Stack pointers stop here so the pointers followed out of register objects keep some room.
+constexpr size_t kExcerptStackWindowLimit = 44;
+constexpr size_t kExcerptMaxRefs = 8;
+constexpr size_t kExcerptMaxThreads = 24;
+
+// SDK OSThread layout and the low-memory thread globals.
+constexpr uint32_t kActiveThreadQueueHead = 0x800000DCu;
+constexpr uint32_t kCurrentThreadPointer = 0x800000E4u;
+constexpr uint32_t kThreadContextSp = 0x004u;
+constexpr uint32_t kThreadContextLr = 0x084u;
+constexpr uint32_t kThreadContextSrr0 = 0x198u;
+constexpr uint32_t kThreadState = 0x2C8u;
+constexpr uint32_t kThreadSuspend = 0x2CCu;
+constexpr uint32_t kThreadPriority = 0x2D0u;
+constexpr uint32_t kThreadActiveNext = 0x2FCu;
+constexpr uint32_t kThreadStackBase = 0x304u;
+constexpr uint32_t kThreadStackEnd = 0x308u;
+constexpr uint32_t kThreadStackGuard = 0xDEADBABEu;
+
+std::string HexOffset(uint32_t value) {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << std::uppercase << value;
+    return oss.str();
+}
+
+bool IsGuestDataPointer(uint32_t value) {
+    const uint32_t segment = value >> 28;
+    if ((value & 3u) != 0 || (segment != 0x8u && segment != 0x9u) || !ReadGuest32NoThrow(value)) {
+        return false;
+    }
+    return !TranslatedFunctionRegistry::FindByAddressPtr(value) && !FindNearbyTranslatedFunction(value);
+}
+
+struct ExcerptWindow {
+    uint32_t start;
+    uint32_t end;
+    std::vector<std::string> refs;
+};
+
+class ExcerptWindows {
+public:
+    ExcerptWindows(uint32_t skipStart, uint32_t skipEnd) : skipStart_(skipStart), skipEnd_(skipEnd) {}
+
+    // Records the bytes around `pointer`; false once `limit` windows exist.
+    bool Add(uint32_t pointer, std::string ref, size_t limit) {
+        if (pointer >= skipStart_ && pointer < skipEnd_) {
+            return false;
+        }
+        for (auto& window : windows_) {
+            if (pointer >= window.start && pointer + kExcerptBefore <= window.end) {
+                if (window.refs.size() < kExcerptMaxRefs) {
+                    window.refs.push_back(std::move(ref));
+                }
+                return true;
+            }
+        }
+        if (windows_.size() >= limit) {
+            return false;
+        }
+        windows_.push_back({(pointer - kExcerptBefore) & ~0xFu, (pointer + kExcerptAfter + 0xFu) & ~0xFu,
+                            {std::move(ref)}});
+        return true;
+    }
+
+    size_t Count() const { return windows_.size(); }
+
+    // Sorted by address, with overlapping windows merged.
+    std::vector<ExcerptWindow> Merged() const {
+        std::vector<ExcerptWindow> sorted = windows_;
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const ExcerptWindow& a, const ExcerptWindow& b) { return a.start < b.start; });
+        std::vector<ExcerptWindow> merged;
+        for (auto& window : sorted) {
+            if (!merged.empty() && window.start <= merged.back().end) {
+                auto& last = merged.back();
+                last.end = std::max(last.end, window.end);
+                for (auto& ref : window.refs) {
+                    if (last.refs.size() < kExcerptMaxRefs) {
+                        last.refs.push_back(std::move(ref));
+                    }
+                }
+            } else {
+                merged.push_back(std::move(window));
+            }
+        }
+        return merged;
+    }
+
+private:
+    uint32_t skipStart_;
+    uint32_t skipEnd_;
+    std::vector<ExcerptWindow> windows_;
+};
+
+void WriteGuestHexLines(std::ostream& os, uint32_t start, uint32_t end) {
+    for (uint32_t line = start; line < end; line += 16) {
+        os << Hex32(line) << ":";
+        std::string ascii;
+        for (uint32_t word = 0; word < 16; word += 4) {
+            const auto value = ReadGuest32NoThrow(line + word);
+            os << ' ' << (value ? Hex32(*value) : std::string("????????"));
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                const auto ch = value ? static_cast<unsigned char>((*value >> shift) & 0xFFu) : 0u;
+                ascii.push_back(value && std::isprint(ch) ? static_cast<char>(ch) : '.');
+            }
+        }
+        os << "  " << ascii << '\n';
+    }
+}
+
+void WriteGuestThreads(std::ostream& os) {
+    const uint32_t current = ReadGuest32NoThrow(kCurrentThreadPointer).value_or(0);
+    os << "== guest threads (current 0x" << Hex32(current) << ")\n";
+    auto thread = ReadGuest32NoThrow(kActiveThreadQueueHead);
+    if (!thread) {
+        os << "  thread list unreadable\n";
+        return;
+    }
+    if (*thread == 0) {
+        os << "  thread list empty\n";
+        return;
+    }
+    std::vector<uint32_t> seen;
+    while (*thread != 0) {
+        if (std::find(seen.begin(), seen.end(), *thread) != seen.end()) {
+            os << "  thread list loops back to 0x" << Hex32(*thread) << '\n';
+            return;
+        }
+        if (seen.size() == kExcerptMaxThreads) {
+            os << "  more threads not listed\n";
+            return;
+        }
+        const uint32_t base = *thread;
+        seen.push_back(base);
+        const auto field = [base](uint32_t offset) { return ReadGuest32NoThrow(base + offset).value_or(0); };
+        const uint32_t stackEnd = field(kThreadStackEnd);
+        const auto guard = stackEnd ? ReadGuest32NoThrow(stackEnd) : std::nullopt;
+        os << "  0x" << Hex32(base) << (base == current ? " (current)" : "")
+           << " state=" << (field(kThreadState) >> 16)
+           << " prio=" << static_cast<int32_t>(field(kThreadPriority))
+           << " suspend=" << static_cast<int32_t>(field(kThreadSuspend))
+           << " stack=0x" << Hex32(stackEnd) << "-0x" << Hex32(field(kThreadStackBase))
+           << " guard=" << (guard ? Hex32(*guard) : std::string("????????"))
+           << (guard && *guard == kThreadStackGuard ? "" : " (overwritten or unset)");
+        PrintGuestValue(os, "sp", field(kThreadContextSp));
+        PrintGuestValue(os, "lr", field(kThreadContextLr));
+        PrintGuestValue(os, "srr0", field(kThreadContextSrr0));
+        os << '\n';
+        thread = ReadGuest32NoThrow(base + kThreadActiveNext);
+        if (!thread) {
+            os << "  next thread link unreadable\n";
+            return;
+        }
+    }
+}
+
 } // namespace
 
 void SystemBridge::Initialize() {
@@ -453,6 +619,66 @@ void SystemBridge::WriteGuestMemorySnapshot(std::ostream& os, const std::filesys
         kamekPath += ".kamek";
         writeRegion("Kamek overlay", kKamekBase, kKamekSize, kamekPath);
     }
+}
+
+void SystemBridge::WriteGuestMemoryExcerpts(std::ostream& os, const CpuContext* cpu) {
+    if (!cpu) {
+        return;
+    }
+    os << "[memory] guest memory excerpts: big-endian words, 16 bytes a line, ???????? = unmapped.\n"
+       << "[memory] Each block lists what pointed into it: a register, a stack slot (sp+N), or a\n"
+       << "[memory] field of a register's object ([rN+off]).\n";
+
+    const uint32_t sp = cpu->gpr[1];
+    const bool stackMapped = sp != 0 && ReadGuest32NoThrow(sp).has_value();
+    const uint32_t stackStart = sp & ~0xFu;
+    const uint32_t stackEnd = stackMapped ? stackStart + kExcerptStackBytes : stackStart;
+    ExcerptWindows windows(stackStart, stackEnd);
+
+    std::vector<std::pair<std::string, uint32_t>> registerObjects;
+    for (int reg = 0; reg < 32; ++reg) {
+        // r1 is dumped as the stack block; r2 and r13 are the small-data bases.
+        if (reg == 1 || reg == 2 || reg == 13 || !IsGuestDataPointer(cpu->gpr[reg])) {
+            continue;
+        }
+        std::string label = "r" + std::to_string(reg);
+        if (windows.Add(cpu->gpr[reg], label, kExcerptMaxWindows)) {
+            registerObjects.emplace_back(std::move(label), cpu->gpr[reg]);
+        }
+    }
+    if (stackMapped) {
+        for (uint32_t offset = 0; offset < kExcerptStackBytes - (sp - stackStart); offset += 4) {
+            const auto value = ReadGuest32NoThrow(sp + offset);
+            if (value && IsGuestDataPointer(*value)) {
+                windows.Add(*value, "sp+" + HexOffset(offset), kExcerptStackWindowLimit);
+            }
+        }
+    }
+    for (const auto& [label, object] : registerObjects) {
+        for (uint32_t offset = 0; offset < kExcerptFollowBytes; offset += 4) {
+            const auto value = ReadGuest32NoThrow(object + offset);
+            if (value && IsGuestDataPointer(*value)) {
+                windows.Add(*value, "[" + label + "+" + HexOffset(offset) + "]", kExcerptMaxWindows);
+            }
+        }
+    }
+
+    if (stackMapped) {
+        os << "== stack r1=0x" << Hex32(sp) << '\n';
+        WriteGuestHexLines(os, stackStart, stackEnd);
+    } else {
+        os << "== stack r1=0x" << Hex32(sp) << " is unmapped\n";
+    }
+    for (const auto& window : windows.Merged()) {
+        os << "== 0x" << Hex32(window.start) << "-0x" << Hex32(window.end) << " from";
+        for (const auto& ref : window.refs) {
+            os << ' ' << ref;
+        }
+        os << '\n';
+        WriteGuestHexLines(os, window.start, window.end);
+    }
+    WriteGuestThreads(os);
+    os << "[memory] " << windows.Count() << " windows (limit " << kExcerptMaxWindows << ")" << std::endl;
 }
 
 void SystemBridge::DumpCrashHeuristics(std::ostream& os, const CpuContext* cpu,

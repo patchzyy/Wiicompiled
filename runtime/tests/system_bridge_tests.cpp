@@ -102,7 +102,102 @@ void InvokeIndirectCpu(uint32_t address, CpuContext* cpu) {
     }
 }
 
+// Maps host buffers as guest pages through the slow page table, writing big-endian words.
+struct GuestPages {
+    std::vector<uint8_t> low = std::vector<uint8_t>(0x1000);
+    std::vector<uint8_t> data = std::vector<uint8_t>(0x10000);
+    GuestPages() {
+        MemoryInline::g_pageTable[0x800] = {low.data(), static_cast<uint32_t>(low.size())};
+        MemoryInline::g_pageTable[0x803] = {data.data(), static_cast<uint32_t>(data.size())};
+    }
+    ~GuestPages() {
+        MemoryInline::g_pageTable[0x800] = {};
+        MemoryInline::g_pageTable[0x803] = {};
+    }
+    void Put(uint32_t address, uint32_t value) {
+        auto& page = (address >> 20) == 0x800 ? low : data;
+        const uint32_t offset = address & 0xFFFFF;
+        Require(offset + 4 <= page.size(), "test write outside the mapped page");
+        for (int i = 0; i < 4; ++i) page[offset + i] = static_cast<uint8_t>(value >> (24 - 8 * i));
+    }
+};
+
+size_t CountOccurrences(const std::string& text, const std::string& needle) {
+    size_t count = 0;
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++count;
+    return count;
+}
+
+void TestMemoryExcerpts() {
+    {
+        GuestPages pages;
+        CpuContext cpu{};
+        cpu.gpr[1] = 0x80301008;
+        pages.Put(0x80301008 + 0x8, 0x80302000);     // a stack slot pointing at an object
+        cpu.gpr[5] = 0x80303004;                     // shares a window with r24
+        cpu.gpr[7] = 0x80900000;                     // unmapped
+        cpu.gpr[24] = 0x80303000;                    // a list node: next at +0x4
+        pages.Put(0x80303000, 0x80303000);
+        pages.Put(0x80303004, 0x80304000);
+        pages.Put(0x80304000, 0x4C696E6B);           // "Link"
+        pages.Put(0x800000DC, 0x80305000);           // active thread queue head
+        pages.Put(0x800000E4, 0x80305000);           // current thread
+        pages.Put(0x80305000 + 0x2C8, 0x00020000);   // state RUNNING
+        pages.Put(0x80305000 + 0x304, 0x80301400);
+        pages.Put(0x80305000 + 0x308, 0x80300400);
+        pages.Put(0x80300400, 0x12345678);           // overwritten stack guard
+        pages.Put(0x80305000 + 0x2FC, 0x80305000);   // a list that loops
+
+        std::ostringstream out;
+        SystemBridge::WriteGuestMemoryExcerpts(out, &cpu);
+        const std::string text = out.str();
+        Require(text.find("== stack r1=0x80301008") != std::string::npos, "stack block missing");
+        Require(text.find("80301000:") != std::string::npos && text.find("803013F0:") != std::string::npos &&
+                text.find("80301400:") == std::string::npos, "stack block is not the 1 KiB at r1");
+        Require(text.find("== 0x80302FE0-0x80303070 from r5 r24") != std::string::npos,
+                "register windows were not shared");
+        Require(text.find("sp+0x8") != std::string::npos, "stack pointer was not followed");
+        Require(text.find("[r24+0x4]") != std::string::npos, "register object field was not followed");
+        Require(text.find("80304000: 4C696E6B") != std::string::npos && text.find("Link") != std::string::npos,
+                "followed object bytes missing");
+        Require(text.find("r7") == std::string::npos && text.find("80900000:") == std::string::npos,
+                "unmapped pointer was dumped");
+        Require(text.find("0x80305000 (current) state=2") != std::string::npos &&
+                text.find("guard=12345678 (overwritten or unset)") != std::string::npos &&
+                text.find("thread list loops back to 0x80305000") != std::string::npos,
+                "thread list summary is wrong");
+    }
+    {
+        GuestPages pages;
+        CpuContext cpu{};
+        cpu.gpr[1] = 0x80301000;
+        for (uint32_t slot = 0; slot < 0x100; ++slot) pages.Put(0x80301000 + 4 * slot, 0x80302000 + 0x100 * slot);
+        for (int reg = 3; reg < 32; ++reg) cpu.gpr[reg] = 0x80310000 - 0x100u * reg;
+        std::ostringstream out;
+        SystemBridge::WriteGuestMemoryExcerpts(out, &cpu);
+        const std::string text = out.str();
+        Require(text.find("[memory] 44 windows (limit 64)") != std::string::npos,
+                "stack pointers were not capped below the window limit");
+        Require(CountOccurrences(text, "\n== 0x") <= 64, "excerpt exceeded the window limit");
+    }
+    {
+        CpuContext cpu{};
+        cpu.gpr[1] = 0x80301000;
+        std::ostringstream out;
+        SystemBridge::WriteGuestMemoryExcerpts(out, &cpu);
+        Require(out.str().find("is unmapped") != std::string::npos &&
+                out.str().find("thread list unreadable") != std::string::npos,
+                "unmapped state was not reported");
+    }
+}
+
 int main() {
+    try {
+        TestMemoryExcerpts();
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
     std::ostringstream log;
     auto* saved = std::cerr.rdbuf(log.rdbuf());
     try {
