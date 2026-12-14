@@ -630,6 +630,24 @@ static void CheckPsqFlatNarrowAccesses() {
                 "psq narrow loads read the wrong bytes");
         Require(PsqTestMemory::accesses == (checked ? 9u : 0u), "psq narrow access took the wrong route");
     }
+    // Stores touching an executable guard page (stub pages are 16 bytes) keep the checked route.
+    GuestFlat::checked = false;
+    PsqTestMemory::executablePage = 7u;
+    PsqTestMemory::accesses = 0;
+    PpcWritePairPsqInline<uint8_t>(0x6Cu, 0x01u, 0x02u);
+    Require(PsqTestMemory::accesses == 0u, "psq store beside an executable page left the flat route");
+    const double pair = PpcMakePairedResultInline(3.0f, 4.0f).d;
+    PpcWritePairPsqInline<uint8_t>(0x6Fu, 0x03u, 0x04u);
+    PpcWriteUnpairedPsqInline<uint32_t>(0x74u, 0x01020304u);
+    PpcStorePairPsqU8Scale0FastInline(0x7Eu, pair);
+    PpcStorePairPsqU8Scale61FastInline(0x7Cu, pair);
+    Require(PsqTestMemory::accesses == 4u && PsqTestMemory::bytes[0x6F] == 0x03 &&
+                PsqTestMemory::bytes[0x70] == 0x04 && PsqTestMemory::bytes[0x7E] == 3 &&
+                PsqTestMemory::bytes[0x7F] == 4,
+            "psq store into an executable guard page took the flat route");
+    Require(PpcReadUnpairedPsqInline<uint32_t>(0x74u) == 0x01020304u && PsqTestMemory::accesses == 4u,
+            "psq load from an executable guard page left the flat route");
+    PsqTestMemory::executablePage = UINT32_MAX;
     GuestFlat::checked = saved;
 }
 

@@ -215,7 +215,7 @@ inline double PpcDequantizePairPsqPackedInline(uint32_t packed, uint32_t scale)
 
 // Flat host bytes for a Size-byte PSQ access, or null when the host needs checked access or
 // any of the Size bytes wraps past 4 GiB or lands in MMIO. Those keep the Memory:: route;
-// deferred, executable and unmapped pages still trap on the flat access itself.
+// deferred and unmapped pages still trap on the flat access itself.
 template <uint32_t Size>
 MKW_PPC_FORCE_INLINE uint8_t* PpcTryGetPsqFlatHostInline(uint32_t addr)
 {
@@ -225,6 +225,18 @@ MKW_PPC_FORCE_INLINE uint8_t* PpcTryGetPsqFlatHostInline(uint32_t addr)
     if (MemoryInline::FlatWriteSpanNeedsPolicy(addr, Size)) [[unlikely]]
         return nullptr;
     return MKW_FLAT_GUEST_BASE + addr;
+}
+
+// Store form of the above: also null when a byte shares a guard page with executable code, since
+// host protection skips the partial edge pages of an executable range and Memory::Write* must
+// route those stores through the executable-write check.
+template <uint32_t Size>
+MKW_PPC_FORCE_INLINE uint8_t* PpcTryGetPsqFlatWritableHostInline(uint32_t addr)
+{
+    uint8_t* host = PpcTryGetPsqFlatHostInline<Size>(addr);
+    if (host != nullptr && MemoryInline::FlatWriteSpanTouchesExecutable(addr, Size)) [[unlikely]]
+        return nullptr;
+    return host;
 }
 
 template <typename T>
@@ -273,7 +285,7 @@ MKW_PPC_FORCE_INLINE T PpcReadPsqScalarInline(uint32_t addr)
 template <typename T>
 MKW_PPC_FORCE_INLINE void PpcWritePsqScalarInline(uint32_t addr, T value)
 {
-    if (uint8_t* host = PpcTryGetPsqFlatHostInline<sizeof(T)>(addr)) [[likely]]
+    if (uint8_t* host = PpcTryGetPsqFlatWritableHostInline<sizeof(T)>(addr)) [[likely]]
     {
         PpcWritePsqHostInline<T>(host, value);
         return;
@@ -536,7 +548,7 @@ MKW_PPC_NO_INLINE inline void PpcStorePairPsqU8Scale0Fallback(
 MKW_PPC_FORCE_INLINE void PpcStorePairPsqU8Scale0FastInline(
     uint32_t addr, double value)
 {
-    uint8_t* host = PpcTryGetPsqFlatHostInline<sizeof(uint16_t)>(addr);
+    uint8_t* host = PpcTryGetPsqFlatWritableHostInline<sizeof(uint16_t)>(addr);
     if (host == nullptr) [[unlikely]]
     {
         PpcStorePairPsqU8Scale0Fallback(addr, value);
@@ -633,13 +645,13 @@ MKW_PPC_NO_INLINE inline void PpcStorePairPsqU8Scale61Fallback(
     Memory::Write16(addr, packed);
 }
 
-// The two-byte width guard rules out checked hosts, a 4 GiB wrap and MMIO before
-// any conversion work; executable and deferred pages still trap on the flat store.
+// The two-byte width guard rules out checked hosts, a 4 GiB wrap, MMIO and executable
+// guard pages before any conversion work; deferred pages still trap on the flat store.
 // A null host takes the exact cold path.
 MKW_PPC_FORCE_INLINE void PpcStorePairPsqU8Scale61FastInline(
     uint32_t addr, double value)
 {
-    uint8_t* host = PpcTryGetPsqFlatHostInline<sizeof(uint16_t)>(addr);
+    uint8_t* host = PpcTryGetPsqFlatWritableHostInline<sizeof(uint16_t)>(addr);
     if (host == nullptr) [[unlikely]]
     {
         PpcStorePairPsqU8Scale61Fallback(addr, value);

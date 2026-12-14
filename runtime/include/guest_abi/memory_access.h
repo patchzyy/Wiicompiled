@@ -211,6 +211,16 @@ inline uint8_t* GetPointerFast(uint32_t address, size_t length) {
     return TryGetPointerFast(address, length, pointer) ? pointer : nullptr;
 }
 
+// True when a write of 1..8 bytes at address touches a 4 KiB guard page holding executable bytes.
+// Host page protection only covers pages fully inside an executable range, so a flat store must
+// check this before writing; the span can reach at most two guard pages.
+MKW_MEMORY_FORCE_INLINE bool FlatWriteSpanTouchesExecutable(uint32_t address, uint32_t length) {
+    const uint32_t first = address >> kWritableSubPageShift;
+    const uint32_t last = (address + (length - 1u)) >> kWritableSubPageShift;
+    return (RecompMod::g_executableWriteGuardPages[first].load(std::memory_order_relaxed) |
+            RecompMod::g_executableWriteGuardPages[last].load(std::memory_order_relaxed)) != 0;
+}
+
 MKW_MEMORY_FORCE_INLINE bool TryGetWritablePointerFast(
     uint32_t address, size_t length, uint8_t*& pointer) {
     // The sparse-table hit below distinguishes itself from the small-mapping

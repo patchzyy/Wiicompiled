@@ -53,8 +53,16 @@ public:
     static void Write64(uint32_t a, uint64_t v) { PsqTestMemory::Write(a, v); }
 };
 
+namespace PsqTestMemory {
+inline uint32_t executablePage = UINT32_MAX;
+}
+
 namespace MemoryInline {
 inline bool FlatWriteNeedsPolicy(uint32_t) { return true; }
+inline bool FlatWriteSpanTouchesExecutable(uint32_t address, uint32_t length) {
+    return (address >> 4) == PsqTestMemory::executablePage ||
+           ((address + length - 1u) >> 4) == PsqTestMemory::executablePage;
+}
 template <int32_t D> inline uint8_t* FlatDispHost(uint32_t base) {
     return PsqTestMemory::Pointer(base + static_cast<uint32_t>(D));
 }
