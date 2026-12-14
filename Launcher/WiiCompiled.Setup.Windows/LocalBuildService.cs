@@ -132,22 +132,36 @@ internal sealed class LocalBuildService
                 start.Environment.Remove(inherited);
         }
 
-        var launchBlocked = false;
-        void Observe(string line)
+        // One flag per stream: each stream is read in order on its own, so each flag sees exactly the
+        // lines of the final compile attempt however the two streams interleave.
+        var outputBlocked = false;
+        var errorBlocked = false;
+        void Forward(string line)
         {
-            if (string.IsNullOrWhiteSpace(line)) return;
-            launchBlocked = UpdateLaunchBlocked(launchBlocked, line);
             if (progress is not null) progress.Observe(line);
             else _reporter.Diagnostic(line);
+        }
+        void ObserveOutput(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return;
+            outputBlocked = UpdateLaunchBlocked(outputBlocked, line);
+            Forward(line);
+        }
+        void ObserveError(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return;
+            errorBlocked = UpdateLaunchBlocked(errorBlocked, line);
+            Forward(line);
         }
 
         var build = await ProcessRunner.RunAsync(
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
                 "WindowsPowerShell", "v1.0", "powershell.exe"),
-            arguments, Observe, cancellationToken, ScrubEnvironment, capture: false,
+            arguments, ObserveOutput, cancellationToken, ScrubEnvironment, capture: false,
             ex => _reporter.Diagnostic(
-                "The cancelled build process could not be terminated immediately: " + ex.Message));
-        if (build.ExitCode != 0 && launchBlocked)
+                "The cancelled build process could not be terminated immediately: " + ex.Message),
+            errorOutput: ObserveError);
+        if (build.ExitCode != 0 && (outputBlocked || errorBlocked))
             throw new BuildLaunchBlockedException(
                 "Local recompilation failed because Windows blocked the compiler from starting, usually " +
                 $"because antivirus software was scanning it. Add an antivirus exclusion for {Path.GetFullPath(installStaging)}, then try again.");
@@ -242,18 +256,21 @@ internal sealed class LocalBuildService
     }
 
     /// <summary>
-    /// Ninja's own report of a refused process launch, or the llvm-mingw driver failing to start
-    /// the real compiler (for example "...\bin\clang-22: Permission denied").
-    /// </summary>
-    /// <summary>
-    /// Only the step that finally failed counts: the script retries the compile step, so a launch
-    /// blocked by an earlier attempt must not explain a later attempt's ordinary compile error.
+    /// Only the final compile attempt counts: LocalBuild.ps1 marks each attempt on both streams, so a
+    /// launch blocked by an earlier attempt does not explain a later attempt's ordinary compile error.
     /// </summary>
     internal static bool UpdateLaunchBlocked(bool launchBlocked, string line) =>
-        !line.StartsWith("MKWCBUILD:STEP:", StringComparison.Ordinal) && (launchBlocked || IsBlockedLaunch(line));
+        !line.StartsWith("MKWCBUILD:ATTEMPT", StringComparison.Ordinal) && (launchBlocked || IsBlockedLaunch(line));
 
+    /// <summary>
+    /// A refused process launch at any level of the build: PowerShell starting CMake, CMake starting
+    /// Ninja (libuv's bare "operation not permitted"), Ninja starting a tool, or the llvm-mingw
+    /// driver starting the real compiler (for example "...\bin\clang-22: Permission denied").
+    /// </summary>
     internal static bool IsBlockedLaunch(string line) =>
         line.Contains("CreateProcess: Access is denied", StringComparison.Ordinal) ||
+        line.Contains("cannot be run due to the error: Access is denied", StringComparison.Ordinal) ||
+        line.Trim().Equals("operation not permitted", StringComparison.Ordinal) ||
         (line.TrimEnd().EndsWith(": Permission denied", StringComparison.Ordinal) &&
          line.Contains("llvm-mingw", StringComparison.OrdinalIgnoreCase));
 }

@@ -1018,6 +1018,11 @@ internal static partial class SelfTests
         if (!LocalBuildService.IsBlockedLaunch(
                 @"C:\Users\u\AppData\Roaming\CT-MKWII\Recomp\Install\Toolkit\llvm-mingw\bin\clang-22: Permission denied "))
             throw new Exception("A refused clang launch was not detected.");
+        // CMake reports a refused Ninja launch with libuv's bare error text, and PowerShell a refused CMake.
+        if (!LocalBuildService.IsBlockedLaunch("operation not permitted"))
+            throw new Exception("A refused Ninja launch was not detected.");
+        if (!LocalBuildService.IsBlockedLaunch("This command cannot be run due to the error: Access is denied."))
+            throw new Exception("A refused CMake launch was not detected.");
         if (LocalBuildService.IsBlockedLaunch(@"C:\work\shard.cpp:12:3: error: use of undeclared identifier 'x'"))
             throw new Exception("A compile error was taken for a refused launch.");
         if (LocalBuildService.IsBlockedLaunch("rm: cannot remove 'out': Permission denied"))
@@ -1026,8 +1031,8 @@ internal static partial class SelfTests
         var blocked = false;
         foreach (var line in new[]
                  {
-                     "MKWCBUILD:STEP:compile Compiling", "ninja: fatal: CreateProcess: Access is denied.",
-                     "MKWCBUILD:STEP:compile Compiling", @"C:\work\shard.cpp:1:1: error: x"
+                     "MKWCBUILD:ATTEMPT 1 of 3", "ninja: fatal: CreateProcess: Access is denied.",
+                     "MKWCBUILD:ATTEMPT 2 of 3", @"C:\work\shard.cpp:1:1: error: x"
                  })
             blocked = LocalBuildService.UpdateLaunchBlocked(blocked, line);
         if (blocked)

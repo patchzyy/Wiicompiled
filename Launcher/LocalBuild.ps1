@@ -518,6 +518,10 @@ try {
         # stopped, so rerunning the same build redoes only the steps that failed.
         $compileAttempts = 3
         for ($attempt = 1; ; $attempt++) {
+            # Marks where this attempt's output starts on both streams. The setup reads stdout and
+            # stderr independently, so this is how it judges a failure by the final attempt alone.
+            Write-Host "MKWCBUILD:ATTEMPT $attempt of $compileAttempts"
+            [Console]::Error.WriteLine("MKWCBUILD:ATTEMPT $attempt of $compileAttempts")
             try {
                 Invoke-Checked $cmake $buildArguments "Compiling $($targets -join ' and ') locally" -StepId 'compile'
                 break
