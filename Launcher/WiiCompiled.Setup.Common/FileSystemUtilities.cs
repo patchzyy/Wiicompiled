@@ -235,7 +235,9 @@ public static class FileSystemUtilities
     /// <summary>Total size of the regular files under <paramref name="directory"/>, 0 when it does not exist.</summary>
     public static long DirectorySize(string directory)
     {
-        if (!Directory.Exists(directory)) return 0;
+        // A linked root may sit on another filesystem and a clean build removes only the link.
+        var root = new DirectoryInfo(directory);
+        if (!root.Exists || root.LinkTarget is not null) return 0;
         var options = new EnumerationOptions
         {
             RecurseSubdirectories = true,
@@ -243,7 +245,7 @@ public static class FileSystemUtilities
             AttributesToSkip = FileAttributes.ReparsePoint
         };
         long total = 0;
-        foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*", options))
+        foreach (var file in root.EnumerateFiles("*", options))
         {
             try { total += file.Length; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }

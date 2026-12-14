@@ -218,8 +218,10 @@ internal static class Program
         }
         else
         {
+            // Checked before the record goes, so a refused build leaves current products recognised.
+            if (OperatingSystem.IsLinux())
+                EnsureLocalBuildSpace(workspace);
             ProductCurrencyProbe.DeleteRecord(ProvenancePath, reporter);
-            EnsureLocalBuildSpace(workspace);
             await BuildRunner.RunAsync(
                 workspace, profile, installDir, baseInstallDir,
                 retroDir,
