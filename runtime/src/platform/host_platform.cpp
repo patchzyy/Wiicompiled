@@ -20,7 +20,7 @@
 
 namespace RuntimePlatform {
 
-std::optional<std::filesystem::path> ExecutableDirectory() noexcept {
+std::optional<std::filesystem::path> ExecutablePath() noexcept {
 #if defined(_WIN32)
     std::wstring buffer(MAX_PATH, L'\0');
     for (;;) {
@@ -30,7 +30,7 @@ std::optional<std::filesystem::path> ExecutableDirectory() noexcept {
         }
         if (length < buffer.size() - 1) {
             buffer.resize(length);
-            return std::filesystem::path(buffer).parent_path();
+            return std::filesystem::path(buffer);
         }
         buffer.resize(buffer.size() * 2);
     }
@@ -46,7 +46,7 @@ std::optional<std::filesystem::path> ExecutableDirectory() noexcept {
     path.resize(std::char_traits<char>::length(path.c_str()));
     std::error_code ec;
     const auto resolved = std::filesystem::weakly_canonical(path, ec);
-    return (ec ? std::filesystem::path(path) : resolved).parent_path();
+    return ec ? std::filesystem::path(path) : resolved;
 #elif defined(__linux__)
     std::vector<char> buffer(256);
     for (;;) {
@@ -55,13 +55,21 @@ std::optional<std::filesystem::path> ExecutableDirectory() noexcept {
             return std::nullopt;
         }
         if (static_cast<std::size_t>(length) < buffer.size()) {
-            return std::filesystem::path(std::string(buffer.data(), length)).parent_path();
+            return std::filesystem::path(std::string(buffer.data(), length));
         }
         buffer.resize(buffer.size() * 2);
     }
 #else
     return std::nullopt;
 #endif
+}
+
+std::optional<std::filesystem::path> ExecutableDirectory() noexcept {
+    auto path = ExecutablePath();
+    if (!path) {
+        return std::nullopt;
+    }
+    return path->parent_path();
 }
 
 std::filesystem::path ApplicationDataDirectory(std::string_view applicationName) {
