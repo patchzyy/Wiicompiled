@@ -54,6 +54,8 @@ internal static partial class SelfTests
         Test("Portable move healing", TestPortableMoveHealing, failures);
         Test("Install transaction rollback", TestInstallTransactionRollback, failures);
         Test("Install move transient-lock policy", TestInstallMoveTransientLockPolicy, failures);
+        Test("Blocked compiler launch detection", TestBlockedLaunchDetection, failures);
+        Test("Build retries", TestBuildRetries, failures);
         Test("Install scratch recovery", TestInstallScratchRecovery, failures);
         Test("Shortcut cleanup is best effort", TestShortcutCleanupIsBestEffort, failures);
         Test("Canonical Retro Rewind resolution", TestCanonicalRetroRewindResolution, failures);
@@ -1007,6 +1009,90 @@ internal static partial class SelfTests
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
+    }
+
+    private static void TestBlockedLaunchDetection()
+    {
+        // Lines from setup logs where security software kept the compiler or linker from starting.
+        if (!LocalBuildService.IsBlockedLaunch("ninja: fatal: CreateProcess: Access is denied."))
+            throw new Exception("A refused ninja launch was not detected.");
+        if (!LocalBuildService.IsBlockedLaunch(
+                @"C:\Users\u\AppData\Roaming\CT-MKWII\Recomp\Install\Toolkit\llvm-mingw\bin\clang-22: Permission denied "))
+            throw new Exception("A refused clang launch was not detected.");
+        // CMake reports a refused Ninja launch with libuv's bare error text, and PowerShell a refused CMake.
+        if (!LocalBuildService.IsBlockedLaunch("operation not permitted"))
+            throw new Exception("A refused Ninja launch was not detected.");
+        if (!LocalBuildService.IsBlockedLaunch("This command cannot be run due to the error: Access is denied."))
+            throw new Exception("A refused CMake launch was not detected.");
+        if (LocalBuildService.IsBlockedLaunch(@"C:\work\shard.cpp:12:3: error: use of undeclared identifier 'x'"))
+            throw new Exception("A compile error was taken for a refused launch.");
+        if (LocalBuildService.IsBlockedLaunch("rm: cannot remove 'out': Permission denied"))
+            throw new Exception("An unrelated permission error was taken for a refused compiler launch.");
+
+        var blocked = false;
+        foreach (var line in new[]
+                 {
+                     "MKWCBUILD:ATTEMPT 1 of 3", "ninja: fatal: CreateProcess: Access is denied.",
+                     "MKWCBUILD:ATTEMPT 2 of 3", @"C:\work\shard.cpp:1:1: error: x"
+                 })
+            blocked = LocalBuildService.UpdateLaunchBlocked(blocked, line);
+        if (blocked)
+            throw new Exception("A blocked launch in an earlier attempt explained a later compile error.");
+        if (!LocalBuildService.UpdateLaunchBlocked(
+                LocalBuildService.UpdateLaunchBlocked(false, "ninja: fatal: CreateProcess: Access is denied."),
+                "ninja: build stopped: subcommand failed."))
+            throw new Exception("A blocked launch was forgotten before its attempt ended.");
+    }
+
+    /// <summary>
+    /// A blocked launch is retried once without cleaning, so completed work survives; only another kind
+    /// of failure falls back to a clean build.
+    /// </summary>
+    private static void TestBuildRetries()
+    {
+        List<bool> Run(bool forceClean, params Exception?[] outcomes)
+        {
+            var calls = new List<bool>();
+            ProductRepairService.BuildWithRetriesAsync(forceClean, _ => { }, clean =>
+            {
+                calls.Add(clean);
+                var outcome = outcomes[calls.Count - 1];
+                return outcome is null ? Task.CompletedTask : Task.FromException(outcome);
+            }).GetAwaiter().GetResult();
+            return calls;
+        }
+        static string Describe(List<bool> calls) => string.Join(",", calls);
+        var blocked = new BuildLaunchBlockedException("blocked");
+        var failed = new InvalidOperationException("failed");
+
+        if (Describe(Run(false, blocked, null)) != "False,False")
+            throw new Exception("A blocked launch was not retried without cleaning.");
+        if (Describe(Run(true, blocked, null)) != "True,False")
+            throw new Exception("A blocked launch after a forced clean start discarded the completed work again.");
+        if (Describe(Run(false, blocked, failed, null)) != "False,False,True")
+            throw new Exception("An ordinary failure after a blocked launch did not fall back to a clean build.");
+        if (Describe(Run(false, failed, blocked, null)) != "False,True,False")
+            throw new Exception("A blocked launch during the clean fallback was not retried.");
+        try
+        {
+            Run(false, blocked, failed, blocked, null);
+            throw new Exception("A second blocked launch in one operation was retried.");
+        }
+        catch (BuildLaunchBlockedException) { }
+        if (Describe(Run(false, failed, null)) != "False,True")
+            throw new Exception("An ordinary failure did not fall back to a clean build.");
+        try
+        {
+            Run(false, blocked, blocked, null);
+            throw new Exception("A launch blocked twice was retried again.");
+        }
+        catch (BuildLaunchBlockedException) { }
+        try
+        {
+            Run(true, failed, null);
+            throw new Exception("A forced clean build was retried after an ordinary failure.");
+        }
+        catch (InvalidOperationException ex) when (ex.Message == "failed") { }
     }
 
     private static void TestInstallMoveTransientLockPolicy()
