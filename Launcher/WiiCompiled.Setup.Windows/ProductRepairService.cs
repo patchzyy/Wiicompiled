@@ -561,23 +561,8 @@ internal sealed class ProductRepairService
         string scratchRoot, bool includeBase, bool includeRetro, string toolkitFingerprint,
         CancellationToken cancellationToken)
     {
-        var state = _installation.ReadToolkitState();
-        if (state is not { SchemaVersion: 2 } ||
-            !state.ToolkitFingerprint.Equals(toolkitFingerprint, StringComparison.Ordinal) ||
-            string.IsNullOrWhiteSpace(state.RuntimeAssetsFingerprint))
-        {
-            throw new InvalidDataException(
-                "The installed runtime-asset provenance is missing or does not belong to the current toolkit.");
-        }
-
-        var expectedFingerprint = state.RuntimeAssetsFingerprint;
-        var sourceFingerprint = ToolkitFingerprint.ComputeRuntimeAssets(_installation.Root, cancellationToken);
-        if (!sourceFingerprint.Equals(expectedFingerprint, StringComparison.Ordinal))
-        {
-            throw new InvalidDataException(
-                "The installed BuildWorkspace runtime assets do not match their authoritative toolkit provenance.");
-        }
-
+        var sourceFingerprint = VerifyRuntimeAssetSource(toolkitFingerprint, cancellationToken);
+        var expectedFingerprint = sourceFingerprint;
         var products = new[]
             {
                 (Include: includeBase, Name: "Base", Destination: _installation.BaseDirectory),
@@ -594,6 +579,31 @@ internal sealed class ProductRepairService
         var sourceAfter = ToolkitFingerprint.ComputeRuntimeAssets(_installation.Root, cancellationToken);
         if (!sourceAfter.Equals(sourceFingerprint, StringComparison.Ordinal))
             throw new IOException("The installed BuildWorkspace runtime assets changed while repair was being prepared.");
+    }
+
+    /// <summary>
+    /// The installed runtime assets are the source every product copy is repaired from. Like the
+    /// toolkit itself, only the release can restore them, so a mismatch is a toolkit integrity failure.
+    /// Returns their verified fingerprint.
+    /// </summary>
+    internal string VerifyRuntimeAssetSource(string toolkitFingerprint, CancellationToken cancellationToken)
+    {
+        var state = _installation.ReadToolkitState();
+        if (state is not { SchemaVersion: 2 } ||
+            !state.ToolkitFingerprint.Equals(toolkitFingerprint, StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(state.RuntimeAssetsFingerprint))
+        {
+            throw ToolkitIntegrity.Failure(
+                "The installed runtime-asset provenance is missing or does not belong to the current toolkit.");
+        }
+
+        var sourceFingerprint = ToolkitFingerprint.ComputeRuntimeAssets(_installation.Root, cancellationToken);
+        if (!sourceFingerprint.Equals(state.RuntimeAssetsFingerprint, StringComparison.Ordinal))
+        {
+            throw ToolkitIntegrity.Failure(
+                "The installed BuildWorkspace runtime assets do not match their authoritative toolkit provenance.");
+        }
+        return sourceFingerprint;
     }
 
     private InstallState BuildUpdatedInstallState(string toolkitFingerprint,

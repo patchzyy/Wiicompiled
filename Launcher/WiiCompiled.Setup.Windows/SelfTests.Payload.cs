@@ -611,6 +611,25 @@ internal static partial class SelfTests
             throw new Exception("Preverified identities of a different toolkit skipped verification.");
         }
         catch (InvalidDataException) { }
+
+        // The runtime assets products are repaired from are restored only by the release, like the toolkit.
+        void ExpectIntegrityFailure(string description)
+        {
+            try
+            {
+                repair.VerifyRuntimeAssetSource(fingerprint, CancellationToken.None);
+                throw new Exception(description + " was accepted as a runtime-asset source.");
+            }
+            catch (InvalidDataException ex) when (ToolkitIntegrity.IsFailure(ex)) { }
+        }
+        var assets = ToolkitFingerprint.ComputeRuntimeAssets(root);
+        if (repair.VerifyRuntimeAssetSource(fingerprint, CancellationToken.None) != assets)
+            throw new Exception("Intact runtime assets were not verified.");
+        var coefficients = Path.Combine(root, "BuildWorkspace", "runtime", "assets", "dsp", "dsp_coef.bin");
+        File.WriteAllText(coefficients, "tampered");
+        ExpectIntegrityFailure("A modified runtime asset");
+        installation.WriteToolkitState(fingerprint, ToolkitFingerprint.ComputePackage(root), "wiicompiled-v1", "");
+        ExpectIntegrityFailure("Runtime assets without recorded provenance");
     });
 
     /// <summary>
