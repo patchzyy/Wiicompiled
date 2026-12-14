@@ -63,13 +63,19 @@ inline void Flush(bool force = false) {
 // fiber re-enters runtime teardown and can fault while the fiber machinery is
 // still active.  A window close is an intentional successful exit, so end the
 // process directly and do not run the crash/atexit paths.
-[[noreturn]] inline void ExitForAuroraWindowClose() noexcept {
+// Saves what a successful exit must keep (window placement, traces, pending NAND
+// writes) and lets go of the controllers, ahead of ending the process directly.
+inline void PrepareForAuroraWindowClose() noexcept {
     settings_overlay::ReleaseControllers();
     SteamInputLayout::Release();
     WindowPlacementPersistence::Flush(true);
     PerfStats::FlushTrace();
     // ExitProcess skips the atexit drain.
     NandCommit::WaitForPendingCommits();
+}
+
+[[noreturn]] inline void ExitForAuroraWindowClose() noexcept {
+    PrepareForAuroraWindowClose();
 #if defined(_WIN32)
     ::ExitProcess(0);
 #else

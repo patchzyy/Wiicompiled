@@ -11,6 +11,7 @@
 // prototypes establish a safe abstraction.
 namespace RuntimePlatform {
 
+std::optional<std::filesystem::path> ExecutablePath() noexcept;
 std::optional<std::filesystem::path> ExecutableDirectory() noexcept;
 
 // Returns the platform's conventional per-user application-data directory.
