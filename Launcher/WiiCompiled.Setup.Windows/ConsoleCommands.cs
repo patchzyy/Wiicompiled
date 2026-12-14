@@ -327,7 +327,8 @@ internal static class ConsoleCommands
         }
         catch (Exception ex) when (ndjson is not null)
         {
-            ndjson.Failure(ex is OperationCanceledException ? "Operation canceled." : ex.Message);
+            ndjson.Failure(ex is OperationCanceledException ? "Operation canceled." : ex.Message,
+                ToolkitIntegrity.IsFailure(ex) ? InstallFailureCodes.ToolkitIntegrity : null);
             Console.Error.WriteLine(ex);
             return 1;
         }
