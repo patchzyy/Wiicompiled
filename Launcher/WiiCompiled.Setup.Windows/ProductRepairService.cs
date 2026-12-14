@@ -495,7 +495,7 @@ internal sealed class ProductRepairService
 
     /// <summary>
     /// A launch that security software refused is often momentary, and every build step resumes from
-    /// completed work, so it is retried once as it was; a second refusal is reported as one. Any other
+    /// completed work, so it is retried once without cleaning; a second refusal is reported as one. Any other
     /// failure is retried once with a clean build.
     /// </summary>
     internal static async Task BuildWithRetriesAsync(bool forceCleanBuild, Action<string> diagnostic,
@@ -510,7 +510,8 @@ internal sealed class ProductRepairService
             catch (BuildLaunchBlockedException ex)
             {
                 diagnostic($"{ex.Message} Retrying once without discarding completed work.");
-                await build(forceCleanBuild);
+                // Even after a forced clean start, the work on disk is now this operation's own and is kept.
+                await build(false);
             }
         }
         catch (InvalidOperationException ex) when (!forceCleanBuild && ex is not BuildLaunchBlockedException)

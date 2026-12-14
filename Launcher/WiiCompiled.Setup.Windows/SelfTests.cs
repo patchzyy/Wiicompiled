@@ -1067,6 +1067,8 @@ internal static partial class SelfTests
 
         if (Describe(Run(false, blocked, null)) != "False,False")
             throw new Exception("A blocked launch was not retried without cleaning.");
+        if (Describe(Run(true, blocked, null)) != "True,False")
+            throw new Exception("A blocked launch after a forced clean start discarded the completed work again.");
         if (Describe(Run(false, blocked, failed, null)) != "False,False,True")
             throw new Exception("An ordinary failure after a blocked launch did not fall back to a clean build.");
         if (Describe(Run(false, failed, null)) != "False,True")
