@@ -743,6 +743,19 @@ void WriteFatalLogImpl(std::string_view reason, std::string_view extraDetails = 
         out << "[runtime] CPU context unavailable." << std::endl;
     }
 
+    // The first fatal path sees the state that failed; later ones (e.g. the exit-code report)
+    // would overwrite it with the unwound state.
+    static std::atomic_bool s_memoryExcerptWritten{false};
+    if (cpu && !s_memoryExcerptWritten.exchange(true, std::memory_order_acq_rel)) {
+        std::ofstream excerpt(runDirectory / "crash_memory.txt", std::ios::out | std::ios::trunc);
+        if (excerpt) {
+            SystemBridge::WriteGuestMemoryExcerpts(excerpt, cpu);
+            excerpt.close();
+            out << "[runtime] guest memory excerpts "
+                << (excerpt ? "written to" : "could not be fully written to") << " crash_memory.txt" << std::endl;
+        }
+    }
+
     // Guest memory snapshots so the heap/object state can be walked offline.
     // Written once per process: several fatal paths can fire in sequence
     // (e.g. an exception followed by the exit-code report) and the snapshots
