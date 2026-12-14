@@ -597,7 +597,16 @@ internal sealed class ProductRepairService
                 "The installed runtime-asset provenance is missing or does not belong to the current toolkit.");
         }
 
-        var sourceFingerprint = ToolkitFingerprint.ComputeRuntimeAssets(_installation.Root, cancellationToken);
+        string sourceFingerprint;
+        try
+        {
+            sourceFingerprint = ToolkitFingerprint.ComputeRuntimeAssets(_installation.Root, cancellationToken);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or FileNotFoundException or DirectoryNotFoundException)
+        {
+            // A missing or invalid authoritative asset is as unrecoverable here as a modified one.
+            throw ToolkitIntegrity.Failure(ex.Message);
+        }
         if (!sourceFingerprint.Equals(state.RuntimeAssetsFingerprint, StringComparison.Ordinal))
         {
             throw ToolkitIntegrity.Failure(

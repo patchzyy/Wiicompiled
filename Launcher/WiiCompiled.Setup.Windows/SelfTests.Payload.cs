@@ -628,6 +628,8 @@ internal static partial class SelfTests
         var coefficients = Path.Combine(root, "BuildWorkspace", "runtime", "assets", "dsp", "dsp_coef.bin");
         File.WriteAllText(coefficients, "tampered");
         ExpectIntegrityFailure("A modified runtime asset");
+        File.Delete(coefficients);
+        ExpectIntegrityFailure("A missing runtime asset");
         installation.WriteToolkitState(fingerprint, ToolkitFingerprint.ComputePackage(root), "wiicompiled-v1", "");
         ExpectIntegrityFailure("Runtime assets without recorded provenance");
     });
