@@ -22,6 +22,7 @@ internal static partial class SelfTests
         Test("Preverified toolkit identities", TestPreverifiedToolkitIdentities, failures);
         Test("Narrowed cache identities", TestNarrowedCacheIdentities, failures);
         Test("Progress JSON stays monotonic", TestProgressJsonMonotonic, failures);
+        Test("Failure results carry their code", TestFailureResultCode, failures);
         Test("Upgrade from older toolkit state and manifest", TestUpgradeFixtures, failures);
     }
 
@@ -802,6 +803,42 @@ internal static partial class SelfTests
             throw new Exception("Progress stage identifiers were not passed through unchanged.");
         if (JsonDocument.Parse(lines[^1]).RootElement.GetProperty("type").GetString() != "result")
             throw new Exception("The result line is not the last line.");
+    }
+
+    /// <summary>
+    /// Wheel Wizard re-applies the release setup only on the toolkit-integrity code, so a repair that
+    /// fails that way must say so, and every other failure keeps the plain shape older frontends read.
+    /// </summary>
+    private static void TestFailureResultCode()
+    {
+        static JsonElement Result(Action<NdjsonInstallReporter> fail)
+        {
+            var original = Console.Out;
+            var captured = new StringWriter();
+            Console.SetOut(captured);
+            try
+            {
+                fail(new NdjsonInstallReporter("1.0.0"));
+            }
+            finally
+            {
+                Console.SetOut(original);
+            }
+            return JsonDocument.Parse(captured.ToString().Trim()).RootElement;
+        }
+
+        var exception = ToolkitIntegrity.Failure("modified");
+        var coded = Result(reporter => reporter.Failure(exception.Message,
+            ToolkitIntegrity.IsFailure(exception) ? InstallFailureCodes.ToolkitIntegrity : null));
+        if (coded.GetProperty("success").GetBoolean() ||
+            !coded.TryGetProperty("code", out var code) || code.GetString() != "toolkit-integrity")
+            throw new Exception("A toolkit-integrity failure did not report its code.");
+
+        var plain = Result(reporter => reporter.Failure("other"));
+        if (plain.TryGetProperty("code", out _) || plain.GetProperty("error").GetString() != "other")
+            throw new Exception("A failure without a code changed the result shape.");
+        if (ToolkitIntegrity.IsFailure(new InvalidDataException("other")))
+            throw new Exception("An unmarked exception was classified as a toolkit-integrity failure.");
     }
 
     /// <summary>

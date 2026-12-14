@@ -89,7 +89,7 @@ internal sealed class ProductRepairService
         if (!_installation.IsPresent)
             throw new InvalidOperationException("WiiCompiled is not installed here.");
         if (!_installation.HasToolkit)
-            throw new InvalidOperationException(
+            throw ToolkitIntegrity.Failure(
                 "The installed recompilation toolkit is missing. Apply the current setup release before repairing products.");
         RunningProductGuard.EnsureProductsNotRunning(_installation.Root);
         var expectedDolSha256 = options.ExpectedDolSha256;
@@ -99,7 +99,7 @@ internal sealed class ProductRepairService
 
         var toolkitFingerprint = _installation.ResolveToolkitFingerprint();
         if (string.IsNullOrWhiteSpace(toolkitFingerprint))
-            throw new InvalidDataException("The installed recompilation toolkit cannot be identified safely.");
+            throw ToolkitIntegrity.Failure("The installed recompilation toolkit cannot be identified safely.");
 
         using var ownedScratch = options.ScratchRoot is null
             ? InstallScratchSpace.CreateInsideInstall(_installation.Root, _reporter)
@@ -712,8 +712,8 @@ internal sealed class ProductRepairService
 }
 
 /// <summary>
-/// The installed toolkit's files no longer hash to its recorded identity (for example antivirus
-/// quarantined one). Setup recovers from it by publishing the release's toolkit again; a repair
+/// The installed toolkit is missing, cannot be identified, or its files no longer hash to its recorded
+/// identity (for example antivirus quarantined one). Setup recovers from it by publishing the release's toolkit again; a repair
 /// operation alone cannot. It stays an ordinary <see cref="InvalidDataException"/> for every other
 /// caller, marked so setup can tell it apart.
 /// </summary>
