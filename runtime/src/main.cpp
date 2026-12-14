@@ -750,7 +750,9 @@ void WriteFatalLogImpl(std::string_view reason, std::string_view extraDetails = 
         std::ofstream excerpt(runDirectory / "crash_memory.txt", std::ios::out | std::ios::trunc);
         if (excerpt) {
             SystemBridge::WriteGuestMemoryExcerpts(excerpt, cpu);
-            out << "[runtime] guest memory excerpts written to crash_memory.txt" << std::endl;
+            excerpt.close();
+            out << "[runtime] guest memory excerpts "
+                << (excerpt ? "written to" : "could not be fully written to") << " crash_memory.txt" << std::endl;
         }
     }
 

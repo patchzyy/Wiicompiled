@@ -428,9 +428,26 @@ void WriteGuestHexLines(std::ostream& os, uint32_t start, uint32_t end) {
     }
 }
 
+// A failed read stays distinct from a word that reads as zero.
+std::string GuestWordText(std::optional<uint32_t> value) {
+    return value ? "0x" + Hex32(*value) : std::string("unreadable");
+}
+
+std::string GuestDecimalText(std::optional<uint32_t> value) {
+    return value ? std::to_string(static_cast<int32_t>(*value)) : std::string("unreadable");
+}
+
+void PrintGuestField(std::ostream& os, std::string_view label, std::optional<uint32_t> value) {
+    if (value) {
+        PrintGuestValue(os, label, *value);
+    } else {
+        os << ' ' << label << "=unreadable";
+    }
+}
+
 void WriteGuestThreads(std::ostream& os) {
-    const uint32_t current = ReadGuest32NoThrow(kCurrentThreadPointer).value_or(0);
-    os << "== guest threads (current 0x" << Hex32(current) << ")\n";
+    const auto current = ReadGuest32NoThrow(kCurrentThreadPointer);
+    os << "== guest threads (current " << GuestWordText(current) << ")\n";
     auto thread = ReadGuest32NoThrow(kActiveThreadQueueHead);
     if (!thread) {
         os << "  thread list unreadable\n";
@@ -452,19 +469,21 @@ void WriteGuestThreads(std::ostream& os) {
         }
         const uint32_t base = *thread;
         seen.push_back(base);
-        const auto field = [base](uint32_t offset) { return ReadGuest32NoThrow(base + offset).value_or(0); };
-        const uint32_t stackEnd = field(kThreadStackEnd);
-        const auto guard = stackEnd ? ReadGuest32NoThrow(stackEnd) : std::nullopt;
-        os << "  0x" << Hex32(base) << (base == current ? " (current)" : "")
-           << " state=" << (field(kThreadState) >> 16)
-           << " prio=" << static_cast<int32_t>(field(kThreadPriority))
-           << " suspend=" << static_cast<int32_t>(field(kThreadSuspend))
-           << " stack=0x" << Hex32(stackEnd) << "-0x" << Hex32(field(kThreadStackBase))
+        const auto field = [base](uint32_t offset) { return ReadGuest32NoThrow(base + offset); };
+        const auto stackEnd = field(kThreadStackEnd);
+        const auto guard = stackEnd && *stackEnd != 0 ? ReadGuest32NoThrow(*stackEnd) : std::nullopt;
+        // state is the u16 in the high half of its word.
+        const auto state = field(kThreadState);
+        os << "  0x" << Hex32(base) << (current && base == *current ? " (current)" : "")
+           << " state=" << GuestDecimalText(state ? std::optional<uint32_t>(*state >> 16) : std::nullopt)
+           << " prio=" << GuestDecimalText(field(kThreadPriority))
+           << " suspend=" << GuestDecimalText(field(kThreadSuspend))
+           << " stack=" << GuestWordText(stackEnd) << "-" << GuestWordText(field(kThreadStackBase))
            << " guard=" << (guard ? Hex32(*guard) : std::string("????????"))
            << (guard && *guard == kThreadStackGuard ? "" : " (overwritten or unset)");
-        PrintGuestValue(os, "sp", field(kThreadContextSp));
-        PrintGuestValue(os, "lr", field(kThreadContextLr));
-        PrintGuestValue(os, "srr0", field(kThreadContextSrr0));
+        PrintGuestField(os, "sp", field(kThreadContextSp));
+        PrintGuestField(os, "lr", field(kThreadContextLr));
+        PrintGuestField(os, "srr0", field(kThreadContextSrr0));
         os << '\n';
         thread = ReadGuest32NoThrow(base + kThreadActiveNext);
         if (!thread) {
@@ -642,10 +661,10 @@ void SystemBridge::WriteGuestMemoryExcerpts(std::ostream& os, const CpuContext* 
         if (reg == 1 || reg == 2 || reg == 13 || !IsGuestDataPointer(cpu->gpr[reg])) {
             continue;
         }
+        // A register into the stack block gets no window of its own, but its object is still followed.
         std::string label = "r" + std::to_string(reg);
-        if (windows.Add(cpu->gpr[reg], label, kExcerptMaxWindows)) {
-            registerObjects.emplace_back(std::move(label), cpu->gpr[reg]);
-        }
+        windows.Add(cpu->gpr[reg], label, kExcerptMaxWindows);
+        registerObjects.emplace_back(std::move(label), cpu->gpr[reg]);
     }
     if (stackMapped) {
         for (uint32_t offset = 0; offset < kExcerptStackBytes - (sp - stackStart); offset += 4) {

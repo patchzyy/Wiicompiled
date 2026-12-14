@@ -136,6 +136,8 @@ void TestMemoryExcerpts() {
         pages.Put(0x80301008 + 0x8, 0x80302000);     // a stack slot pointing at an object
         cpu.gpr[5] = 0x80303004;                     // shares a window with r24
         cpu.gpr[7] = 0x80900000;                     // unmapped
+        cpu.gpr[3] = 0x803013F0;                     // inside the stack block; its object runs past it
+        pages.Put(0x803013F0 + 0x20, 0x80306000);
         cpu.gpr[24] = 0x80303000;                    // a list node: next at +0x4
         pages.Put(0x80303000, 0x80303000);
         pages.Put(0x80303004, 0x80304000);
@@ -158,6 +160,8 @@ void TestMemoryExcerpts() {
                 "register windows were not shared");
         Require(text.find("sp+0x8") != std::string::npos, "stack pointer was not followed");
         Require(text.find("[r24+0x4]") != std::string::npos, "register object field was not followed");
+        Require(text.find("from [r3+0x20]") != std::string::npos,
+                "object of a register inside the stack block was not followed");
         Require(text.find("80304000: 4C696E6B") != std::string::npos && text.find("Link") != std::string::npos,
                 "followed object bytes missing");
         Require(text.find("r7") == std::string::npos && text.find("80900000:") == std::string::npos,
@@ -181,11 +185,25 @@ void TestMemoryExcerpts() {
         Require(CountOccurrences(text, "\n== 0x") <= 64, "excerpt exceeded the window limit");
     }
     {
+        GuestPages pages;
+        CpuContext cpu{};
+        pages.Put(0x800000DC, 0x80900000);           // queue head in unmapped memory
+        std::ostringstream out;
+        SystemBridge::WriteGuestMemoryExcerpts(out, &cpu);
+        const std::string text = out.str();
+        Require(text.find("0x80900000 state=unreadable prio=unreadable suspend=unreadable "
+                          "stack=unreadable-unreadable") != std::string::npos &&
+                text.find("sp=unreadable lr=unreadable srr0=unreadable") != std::string::npos &&
+                text.find("next thread link unreadable") != std::string::npos,
+                "unreadable thread fields were reported as values");
+    }
+    {
         CpuContext cpu{};
         cpu.gpr[1] = 0x80301000;
         std::ostringstream out;
         SystemBridge::WriteGuestMemoryExcerpts(out, &cpu);
         Require(out.str().find("is unmapped") != std::string::npos &&
+                out.str().find("current unreadable") != std::string::npos &&
                 out.str().find("thread list unreadable") != std::string::npos,
                 "unmapped state was not reported");
     }
