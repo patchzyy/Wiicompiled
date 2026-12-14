@@ -317,7 +317,8 @@ constexpr uint32_t kExcerptBefore = 0x20u;
 constexpr uint32_t kExcerptAfter = 0x60u;
 constexpr uint32_t kExcerptFollowBytes = 0x40u;
 constexpr size_t kExcerptMaxWindows = 64;
-// Stack pointers stop here so the pointers followed out of register objects keep some room.
+// Stack pointers add no window once this many exist (register windows included), so the
+// pointers followed out of register objects keep some room.
 constexpr size_t kExcerptStackWindowLimit = 44;
 constexpr size_t kExcerptMaxRefs = 8;
 constexpr size_t kExcerptMaxThreads = 24;
