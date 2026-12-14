@@ -55,17 +55,18 @@ internal static class DiscTool
 
             var dolSha = Sha256Of(dolPath);
             var relSha = Sha256Of(relPath);
+            // Worded like the Windows setup, which Wheel Wizard recognizes as an unsupported image.
+            var mismatches = new List<string>();
             if (!string.Equals(dolSha, manifest.DolSha256, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException(
-                    $"main.dol sha256 mismatch: expected {manifest.DolSha256}, got {dolSha}. " +
-                    "This disc revision does not match what this project's manifest is pinned to.");
-            }
+                mismatches.Add($"main.dol has SHA-256 {dolSha} (expected {manifest.DolSha256})");
             if (!string.Equals(relSha, manifest.RelSha256, StringComparison.Ordinal))
+                mismatches.Add($"StaticR.rel has SHA-256 {relSha} (expected {manifest.RelSha256})");
+            if (mismatches.Count > 0)
             {
                 throw new InvalidOperationException(
-                    $"StaticR.rel sha256 mismatch: expected {manifest.RelSha256}, got {relSha}. " +
-                    "This disc revision does not match what this project's manifest is pinned to.");
+                    $"The disc is {manifest.GameId} but its game data does not match the supported clean revision: " +
+                    string.Join("; ", mismatches) + ". " +
+                    "Patched or otherwise modified game code cannot be installed safely.");
             }
 
             File.Copy(dolPath, Path.Combine(staging, "main.dol"));
