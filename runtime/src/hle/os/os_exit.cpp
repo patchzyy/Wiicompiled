@@ -90,7 +90,8 @@ bool StartNewInstance() noexcept {
 
 [[noreturn]] void RestartGame(const char* request) noexcept {
     RT_LOGF(RT_TAG_OS, "%s: starting the game again\n", request);
-    // Saves are committed first so the new instance reads them.
+    // Waits for submitted save commits so the new instance reads them. A file still open for
+    // writing is not published, like a window close; the game finishes its saves before it exits.
     PrepareForAuroraWindowClose();
     if (!StartNewInstance()) {
         RT_LOGF(RT_TAG_OS, "%s: closing the game instead\n", request);
