@@ -205,7 +205,7 @@ public static class FileSystemUtilities
     /// </summary>
     public static void EnsureFreeSpace(string path, long required, string operationDescription)
     {
-        var root = (OperatingSystem.IsWindows() ? Path.GetPathRoot(path) : FindMountPoint(path))
+        var root = (OperatingSystem.IsWindows() ? Path.GetPathRoot(path) : NearestExistingDirectory(path))
                    ?? throw new InvalidOperationException(
                        "The installation directory is not on a local drive.");
         var drive = new DriveInfo(root);
@@ -220,24 +220,16 @@ public static class FileSystemUtilities
     }
 
     /// <summary>
-    /// The mount that holds <paramref name="path"/>. Unix has one root, so the root says nothing about
-    /// the filesystem /home or a Flatpak data folder lives on; the longest mount point prefix does.
+    /// The closest existing directory at or above <paramref name="path"/>. Unix has one root, so the root says
+    /// nothing about the filesystem the folder lives on; DriveInfo queries the filesystem of any existing path,
+    /// following symlinks, so a data folder linked to another drive is measured on that drive.
     /// </summary>
-    private static string? FindMountPoint(string path)
+    private static string NearestExistingDirectory(string path)
     {
-        var fullPath = Path.GetFullPath(path);
-        string? best = null;
-        foreach (var drive in DriveInfo.GetDrives())
-        {
-            string mountPoint;
-            try { mountPoint = drive.RootDirectory.FullName; }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
-            var prefix = mountPoint.EndsWith('/') ? mountPoint : mountPoint + "/";
-            var holdsPath = fullPath == mountPoint || fullPath.StartsWith(prefix, StringComparison.Ordinal);
-            if (holdsPath && (best is null || mountPoint.Length > best.Length))
-                best = mountPoint;
-        }
-        return best ?? Path.GetPathRoot(fullPath);
+        var directory = new DirectoryInfo(Path.GetFullPath(path));
+        while (!directory.Exists && directory.Parent is { } parent)
+            directory = parent;
+        return directory.FullName;
     }
 
     /// <summary>Total size of the regular files under <paramref name="directory"/>, 0 when it does not exist.</summary>
