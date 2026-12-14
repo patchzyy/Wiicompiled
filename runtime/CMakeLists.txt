@@ -70,6 +70,27 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" AND
    NOT MKW_X86_CPU_PROFILE MATCHES "^(v2|v3)$")
     message(FATAL_ERROR "MKW_X86_CPU_PROFILE must be v2 or v3 (got '${MKW_X86_CPU_PROFILE}')")
 endif()
+# Experimental: translated shards alone may target a higher profile than the runtime and the
+# prebuilt archive, which keep MKW_X86_CPU_PROFILE. The startup guard then checks the higher one.
+set(MKW_TRANSLATED_X86_CPU_PROFILE "inherit" CACHE STRING
+    "x86-64 CPU profile for translated shards only (inherit, v2, v3 or v4)")
+set_property(CACHE MKW_TRANSLATED_X86_CPU_PROFILE PROPERTY STRINGS inherit v2 v3 v4)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" AND
+   NOT MKW_TRANSLATED_X86_CPU_PROFILE MATCHES "^(inherit|v2|v3|v4)$")
+    message(FATAL_ERROR
+        "MKW_TRANSLATED_X86_CPU_PROFILE must be inherit, v2, v3 or v4 (got '${MKW_TRANSLATED_X86_CPU_PROFILE}')")
+endif()
+if(MKW_TRANSLATED_X86_CPU_PROFILE STREQUAL "inherit")
+    set(MKW_TRANSLATED_X86_PROFILE "${MKW_X86_CPU_PROFILE}")
+else()
+    set(MKW_TRANSLATED_X86_PROFILE "${MKW_TRANSLATED_X86_CPU_PROFILE}")
+endif()
+# The profile names order lexically, so the guard checks the higher of the two.
+if(MKW_TRANSLATED_X86_PROFILE STRGREATER MKW_X86_CPU_PROFILE)
+    set(MKW_HOST_GUARD_X86_PROFILE "${MKW_TRANSLATED_X86_PROFILE}")
+else()
+    set(MKW_HOST_GUARD_X86_PROFILE "${MKW_X86_CPU_PROFILE}")
+endif()
 
 set(MKW_SETUP_VERSION "" CACHE STRING "WiiCompiled version recorded in the runtime log")
 

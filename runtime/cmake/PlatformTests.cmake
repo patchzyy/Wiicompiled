@@ -476,6 +476,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     target_compile_features(mkw_cpu_baseline_v2_compile PRIVATE cxx_std_17)
     target_compile_definitions(mkw_cpu_baseline_v2_compile PRIVATE MKW_X86_CPU_PROFILE_V2=1)
     target_compile_options(mkw_cpu_baseline_v2_compile PRIVATE -march=x86-64-v2 -w)
+    add_library(mkw_cpu_baseline_v4_compile OBJECT
+        "${MKW_TEST_RUNTIME_DIR}/src/host_cpu_baseline.cpp")
+    target_compile_features(mkw_cpu_baseline_v4_compile PRIVATE cxx_std_17)
+    target_compile_definitions(mkw_cpu_baseline_v4_compile PRIVATE MKW_X86_CPU_PROFILE_V4=1)
+    target_compile_options(mkw_cpu_baseline_v4_compile PRIVATE -w)
 endif()
 
 if(MKW_PLATFORM_MACOS)

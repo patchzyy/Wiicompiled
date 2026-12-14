@@ -68,6 +68,20 @@ if(MKW_TRANSLATED_COMPILE_JOBS GREATER 0)
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS "mkw_translated=${MKW_TRANSLATED_COMPILE_JOBS}")
 endif()
 
+# Translated shards build for MKW_TRANSLATED_X86_PROFILE, which equals the runtime profile unless
+# MKW_TRANSLATED_X86_CPU_PROFILE raises it. Applied where the baseline arch goes, so the default
+# command line is unchanged.
+function(mkw_apply_translated_arch target)
+    if(NOT MKW_HOST_IS_X86_64)
+        mkw_apply_baseline_arch(${target})
+        return()
+    endif()
+    target_compile_options(${target} PRIVATE -march=x86-64-${MKW_TRANSLATED_X86_PROFILE})
+    if(MKW_TRANSLATED_X86_PROFILE STREQUAL "v2")
+        target_compile_definitions(${target} PRIVATE MKW_X86_CPU_PROFILE_V2=1)
+    endif()
+endfunction()
+
 function(mkw_bound_translated_compiles target)
     if(MKW_TRANSLATED_COMPILE_JOBS GREATER 0)
         set_property(TARGET ${target} PROPERTY JOB_POOL_COMPILE mkw_translated)
@@ -120,8 +134,10 @@ if(MKW_HOST_IS_X86_64)
     target_compile_features(mkw_cpu_baseline PRIVATE cxx_std_17)
     set_target_properties(mkw_cpu_baseline PROPERTIES UNITY_BUILD OFF)
     target_compile_options(mkw_cpu_baseline PRIVATE -w)
-    if(MKW_X86_CPU_PROFILE STREQUAL "v2")
+    if(MKW_HOST_GUARD_X86_PROFILE STREQUAL "v2")
         target_compile_definitions(mkw_cpu_baseline PRIVATE MKW_X86_CPU_PROFILE_V2=1)
+    elseif(MKW_HOST_GUARD_X86_PROFILE STREQUAL "v4")
+        target_compile_definitions(mkw_cpu_baseline PRIVATE MKW_X86_CPU_PROFILE_V4=1)
     endif()
 endif()
 
@@ -375,8 +391,15 @@ endif()
 set(MKW_ALL_BUILD_TARGETS
     mkw_game_data mkw_base_shared mkw_base_registration mkw_base_sensitive mkw_retro_sensitive
     mkw_retro_rewind_functions mkw_retro_registration WiiCompiled RetroRewind)
+set(MKW_TRANSLATED_BUILD_TARGETS
+    mkw_base_shared mkw_base_registration mkw_base_sensitive mkw_retro_sensitive
+    mkw_retro_rewind_functions mkw_retro_registration)
 foreach(target IN LISTS MKW_ALL_BUILD_TARGETS)
     if(TARGET ${target})
-        mkw_apply_baseline_arch(${target})
+        if(target IN_LIST MKW_TRANSLATED_BUILD_TARGETS)
+            mkw_apply_translated_arch(${target})
+        else()
+            mkw_apply_baseline_arch(${target})
+        endif()
     endif()
 endforeach()
