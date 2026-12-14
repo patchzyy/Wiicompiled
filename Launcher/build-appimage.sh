@@ -127,7 +127,7 @@ chmod +x "$appdir/usr/bin/translator-cli"
 
 # Resolved via the shared WiiCompiled.Setup.Common.Cli helper (also used by Build-Installer.ps1 on
 # Windows) rather than a second curl/version-pin copy here: it downloads and caches the same way
-# NodToolProvider.cs always does (Launcher/artifacts/nodtool), so there is exactly one place that
+# NodToolProvider.cs always does (Launcher/artifacts/nodtool-<version>), so there is exactly one place that
 # knows the nodtool version/URL/platform-asset mapping.
 echo "Resolving nodtool..."
 nodtool_path=$(dotnet run --project "$workspace/Launcher/WiiCompiled.Setup.Common.Cli" -c Release -- \

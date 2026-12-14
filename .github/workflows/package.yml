@@ -120,11 +120,11 @@ jobs:
         shell: bash
         run: |
           mkdir -p Launcher/artifacts/macos
-          nodtool_version=v2.0.0-alpha.10
+          nodtool_version=v2.0.0-alpha.12
           nodtool_arm64_asset=nodtool-macos-arm64
-          nodtool_arm64_sha256=e23ca466999b720c55e6d29c9683fce8cc74451ba64ead2e543d50129f24528a
+          nodtool_arm64_sha256=524c0b27c0c4289e435df4474d288ea7e63d6a34814cc7c650231688dd1e53b4
           nodtool_x86_64_asset=nodtool-macos-x86_64
-          nodtool_x86_64_sha256=f68f504dc2b72694b468ca78b6a24142c7aa5c8800f77564297f4143682e6575
+          nodtool_x86_64_sha256=d1e7ba904c2e557fafbd3bf2d9b75a7901a2bf1568c0fb3a505fca0f30b0a833
           curl -fsSL --retry 3 \
             "https://github.com/encounter/nod/releases/download/${nodtool_version}/${nodtool_arm64_asset}" \
             -o Launcher/artifacts/macos/nodtool-arm64
