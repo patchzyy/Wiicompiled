@@ -366,8 +366,11 @@ public:
         if (pointer >= skipStart_ && pointer < skipEnd_) {
             return false;
         }
+        const uint32_t start = (pointer - kExcerptBefore) & ~0xFu;
+        const uint32_t end = (pointer + kExcerptAfter + 0xFu) & ~0xFu;
+        // Share a window only when it already holds every byte this pointer would get.
         for (auto& window : windows_) {
-            if (pointer >= window.start && pointer + kExcerptBefore <= window.end) {
+            if (window.start <= start && end <= window.end) {
                 if (window.refs.size() < kExcerptMaxRefs) {
                     window.refs.push_back(std::move(ref));
                 }
@@ -377,8 +380,7 @@ public:
         if (windows_.size() >= limit) {
             return false;
         }
-        windows_.push_back({(pointer - kExcerptBefore) & ~0xFu, (pointer + kExcerptAfter + 0xFu) & ~0xFu,
-                            {std::move(ref)}});
+        windows_.push_back({start, end, {std::move(ref)}});
         return true;
     }
 

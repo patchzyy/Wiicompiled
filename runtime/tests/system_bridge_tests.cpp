@@ -187,6 +187,16 @@ void TestMemoryExcerpts() {
     {
         GuestPages pages;
         CpuContext cpu{};
+        cpu.gpr[3] = 0x80303000;
+        cpu.gpr[4] = 0x80303040;                     // its window must still reach 0x803030A0
+        std::ostringstream out;
+        SystemBridge::WriteGuestMemoryExcerpts(out, &cpu);
+        Require(out.str().find("== 0x80302FE0-0x803030A0 from r3 r4") != std::string::npos,
+                "a pointer near a window's end lost its own bytes");
+    }
+    {
+        GuestPages pages;
+        CpuContext cpu{};
         pages.Put(0x800000DC, 0x80900000);           // queue head in unmapped memory
         std::ostringstream out;
         SystemBridge::WriteGuestMemoryExcerpts(out, &cpu);
