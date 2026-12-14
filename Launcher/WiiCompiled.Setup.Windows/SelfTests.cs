@@ -55,6 +55,7 @@ internal static partial class SelfTests
         Test("Install transaction rollback", TestInstallTransactionRollback, failures);
         Test("Install move transient-lock policy", TestInstallMoveTransientLockPolicy, failures);
         Test("Blocked compiler launch detection", TestBlockedLaunchDetection, failures);
+        Test("Build retries", TestBuildRetries, failures);
         Test("Install scratch recovery", TestInstallScratchRecovery, failures);
         Test("Shortcut cleanup is best effort", TestShortcutCleanupIsBestEffort, failures);
         Test("Canonical Retro Rewind resolution", TestCanonicalRetroRewindResolution, failures);
@@ -1041,6 +1042,47 @@ internal static partial class SelfTests
                 LocalBuildService.UpdateLaunchBlocked(false, "ninja: fatal: CreateProcess: Access is denied."),
                 "ninja: build stopped: subcommand failed."))
             throw new Exception("A blocked launch was forgotten before its attempt ended.");
+    }
+
+    /// <summary>
+    /// A blocked launch is retried once without cleaning, so completed work survives; only another kind
+    /// of failure falls back to a clean build.
+    /// </summary>
+    private static void TestBuildRetries()
+    {
+        List<bool> Run(bool forceClean, params Exception?[] outcomes)
+        {
+            var calls = new List<bool>();
+            ProductRepairService.BuildWithRetriesAsync(forceClean, _ => { }, clean =>
+            {
+                calls.Add(clean);
+                var outcome = outcomes[calls.Count - 1];
+                return outcome is null ? Task.CompletedTask : Task.FromException(outcome);
+            }).GetAwaiter().GetResult();
+            return calls;
+        }
+        static string Describe(List<bool> calls) => string.Join(",", calls);
+        var blocked = new BuildLaunchBlockedException("blocked");
+        var failed = new InvalidOperationException("failed");
+
+        if (Describe(Run(false, blocked, null)) != "False,False")
+            throw new Exception("A blocked launch was not retried without cleaning.");
+        if (Describe(Run(false, blocked, failed, null)) != "False,False,True")
+            throw new Exception("An ordinary failure after a blocked launch did not fall back to a clean build.");
+        if (Describe(Run(false, failed, null)) != "False,True")
+            throw new Exception("An ordinary failure did not fall back to a clean build.");
+        try
+        {
+            Run(false, blocked, blocked, null);
+            throw new Exception("A launch blocked twice was retried again.");
+        }
+        catch (BuildLaunchBlockedException) { }
+        try
+        {
+            Run(true, failed, null);
+            throw new Exception("A forced clean build was retried after an ordinary failure.");
+        }
+        catch (InvalidOperationException ex) when (ex.Message == "failed") { }
     }
 
     private static void TestInstallMoveTransientLockPolicy()

@@ -257,7 +257,7 @@ internal sealed class ProductRepairService
                 retroOutput = Path.Combine(scratchRoot, "retro-output");
                 _reporter.Progress(InstallStages.BuildBase,
                     "Recompiling Mario Kart Wii and Retro Rewind with the installed toolkit...", 5);
-                await BuildWithCleanRetryAsync(forceCleanBuild, clean =>
+                await BuildWithRetriesAsync(forceCleanBuild, _reporter.Diagnostic, clean =>
                     builder.BuildAsync(_installation.Root, BuildProfile.Both, retroOutput,
                         requestedPayloadMode, payloadSnapshot?.Directory, payloadGameId, cancellationToken,
                         toolkitComponents, clean, nativePrebuiltGate,
@@ -276,7 +276,7 @@ internal sealed class ProductRepairService
                 baseOutput = Path.Combine(scratchRoot, "base-output");
                 _reporter.Progress(InstallStages.BuildBase,
                     "Recompiling Mario Kart Wii with the installed toolkit...", 5);
-                await BuildWithCleanRetryAsync(forceCleanBuild, clean =>
+                await BuildWithRetriesAsync(forceCleanBuild, _reporter.Diagnostic, clean =>
                     builder.BuildAsync(_installation.Root, BuildProfile.Base, baseOutput,
                         RetroWfcPayloadMode.NotApplicable, null, null, cancellationToken,
                         toolkitComponents, clean, nativePrebuiltGate,
@@ -291,7 +291,7 @@ internal sealed class ProductRepairService
                 retroOutput = Path.Combine(scratchRoot, "retro-output");
                 _reporter.Progress(InstallStages.BuildRetro,
                     "Recompiling Retro Rewind for the canonical Code.pul...", 5);
-                await BuildWithCleanRetryAsync(forceCleanBuild, clean =>
+                await BuildWithRetriesAsync(forceCleanBuild, _reporter.Diagnostic, clean =>
                     builder.BuildAsync(_installation.Root, BuildProfile.RetroRewind, retroOutput,
                         requestedPayloadMode, payloadSnapshot?.Directory, payloadGameId, cancellationToken,
                         toolkitComponents, clean, nativePrebuiltGate,
@@ -493,16 +493,29 @@ internal sealed class ProductRepairService
         transaction.Commit();
     }
 
-    private async Task BuildWithCleanRetryAsync(bool forceCleanBuild, Func<bool, Task> build)
+    /// <summary>
+    /// A launch that security software refused is often momentary, and every build step resumes from
+    /// completed work, so it is retried once as it was; a second refusal is reported as one. Any other
+    /// failure is retried once with a clean build.
+    /// </summary>
+    internal static async Task BuildWithRetriesAsync(bool forceCleanBuild, Action<string> diagnostic,
+        Func<bool, Task> build)
     {
         try
         {
-            await build(forceCleanBuild);
+            try
+            {
+                await build(forceCleanBuild);
+            }
+            catch (BuildLaunchBlockedException ex)
+            {
+                diagnostic($"{ex.Message} Retrying once without discarding completed work.");
+                await build(forceCleanBuild);
+            }
         }
         catch (InvalidOperationException ex) when (!forceCleanBuild && ex is not BuildLaunchBlockedException)
         {
-            _reporter.Diagnostic(
-                $"Incremental recompilation failed ({ex.Message}); retrying with a clean build.");
+            diagnostic($"Incremental recompilation failed ({ex.Message}); retrying with a clean build.");
             await build(true);
         }
     }
