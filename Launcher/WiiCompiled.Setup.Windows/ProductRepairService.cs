@@ -495,29 +495,36 @@ internal sealed class ProductRepairService
 
     /// <summary>
     /// A launch that security software refused is often momentary, and every build step resumes from
-    /// completed work, so it is retried once without cleaning; a second refusal is reported as one. Any other
-    /// failure is retried once with a clean build.
+    /// completed work, so one refusal per operation is retried without cleaning, whichever build hit
+    /// it; a further refusal is reported as one. Any other failure is retried once with a clean build.
     /// </summary>
     internal static async Task BuildWithRetriesAsync(bool forceCleanBuild, Action<string> diagnostic,
         Func<bool, Task> build)
     {
-        try
+        var blockedLaunchRetried = false;
+        async Task BuildOnceAsync(bool clean)
         {
             try
             {
-                await build(forceCleanBuild);
+                await build(clean);
             }
-            catch (BuildLaunchBlockedException ex)
+            catch (BuildLaunchBlockedException ex) when (!blockedLaunchRetried)
             {
+                blockedLaunchRetried = true;
                 diagnostic($"{ex.Message} Retrying once without discarding completed work.");
-                // Even after a forced clean start, the work on disk is now this operation's own and is kept.
+                // Even after a clean start, the work on disk is now this operation's own and is kept.
                 await build(false);
             }
+        }
+
+        try
+        {
+            await BuildOnceAsync(forceCleanBuild);
         }
         catch (InvalidOperationException ex) when (!forceCleanBuild && ex is not BuildLaunchBlockedException)
         {
             diagnostic($"Incremental recompilation failed ({ex.Message}); retrying with a clean build.");
-            await build(true);
+            await BuildOnceAsync(true);
         }
     }
 
