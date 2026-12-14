@@ -1,4 +1,5 @@
-// Host ISA guard. Product targets build with an explicit x86-64-v2 or x86-64-v3 profile, so an
+// Host ISA guard. Product targets build with an explicit x86-64-v2 or x86-64-v3 profile (translated
+// shards optionally x86-64-v4, which MKW_X86_CPU_PROFILE_V4 then checks), so an
 // unsupported machine would otherwise die on an illegal-instruction fault with no
 // explanation. This TU alone skips that flag (own CMake object library, excluded from unity
 // build/PCH) and runs from a priority-101 C initializer, ahead of every C++ dynamic initializer
@@ -78,6 +79,14 @@ constexpr CpuFeature kV3RequiredFeatures[] = {
 };
 #endif
 
+#if defined(MKW_X86_CPU_PROFILE_V4)
+constexpr CpuFeature kV4RequiredFeatures[] = {
+    {"AVX512F", 7, 0, 1, 16, false}, {"AVX512DQ", 7, 0, 1, 17, false},
+    {"AVX512CD", 7, 0, 1, 28, false}, {"AVX512BW", 7, 0, 1, 30, false},
+    {"AVX512VL", 7, 0, 1, 31, false},
+};
+#endif
+
 // Fixed-capacity text accumulation: no allocation, no exceptions, nothing that
 // could route through code this file is trying to stay ahead of.
 struct TextBuffer {
@@ -149,6 +158,23 @@ bool CollectMissingBaselineFeatures(TextBuffer& missing) {
     }
 #endif
 
+#if defined(MKW_X86_CPU_PROFILE_V4)
+    for (const CpuFeature& feature : kV4RequiredFeatures) {
+        bool present = false;
+        if (feature.leaf <= maxBasic) {
+            unsigned regs[4] = {0, 0, 0, 0};
+            HostCpuId(feature.leaf, feature.subleaf, regs);
+            present = (regs[feature.reg] & (1u << feature.bit)) != 0;
+        }
+        if (present) {
+            continue;
+        }
+        if (!ok) missing.Append(", ");
+        missing.Append(feature.name);
+        ok = false;
+    }
+#endif
+
     // CPUID reporting AVX is not sufficient: the OS also has to have enabled
     // XMM and YMM state saving or every VEX-encoded instruction faults. This is
     // the same guard a compiler's own runtime feature dispatch applies.
@@ -158,6 +184,14 @@ bool CollectMissingBaselineFeatures(TextBuffer& missing) {
             missing.Append("operating system support for AVX register state (XCR0 YMM bits)");
             ok = false;
         }
+#if defined(MKW_X86_CPU_PROFILE_V4)
+        // EVEX code also needs the opmask, ZMM_Hi256 and Hi16_ZMM state enabled.
+        constexpr uint64_t kAvx512State = 0xE6u;
+        if (ok && (ReadXcr0() & kAvx512State) != kAvx512State) {
+            missing.Append("operating system support for AVX-512 register state (XCR0 opmask/ZMM bits)");
+            ok = false;
+        }
+#endif
     }
 
     return ok;
@@ -196,12 +230,16 @@ void WriteStdErrEarly(const char* text) {
     TextBuffer message;
 #if defined(MKW_X86_CPU_PROFILE_V2)
     message.Append("This build needs a processor that supports the x86-64-v2 instruction set.\n\nMissing on this machine: ");
+#elif defined(MKW_X86_CPU_PROFILE_V4)
+    message.Append("This build needs a processor that supports the x86-64-v4 (AVX-512) instruction set.\n\nMissing on this machine: ");
 #else
     message.Append("This build needs a processor that supports the x86-64-v3 instruction set.\n\nMissing on this machine: ");
 #endif
     message.Append(missing);
 #if defined(MKW_X86_CPU_PROFILE_V2)
     message.Append("\n\nx86-64-v2 covers Intel Core processors from Nehalem (2008) onward and AMD processors from Jaguar (2013) onward.");
+#elif defined(MKW_X86_CPU_PROFILE_V4)
+    message.Append("\n\nThis build was made for x86-64-v4 on request; rebuild without it to run on this machine.");
 #else
     message.Append("\n\nx86-64-v3 covers Intel Core processors from Haswell (4th generation, 2013) onward and AMD processors from Excavator (2015) onward.");
 #endif

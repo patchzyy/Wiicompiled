@@ -161,7 +161,8 @@ template <uint32_t W, uint32_t I> static void Check() {
             if (PsqTestMemory::accesses) Require(PsqTestMemory::address == addr && PsqTestMemory::width == width, "load slow address / width");
 
             const bool stack = mode >= 3;
-            const bool direct = mode == 4 || (mode == 0 && type == 0);
+            // Unchecked plain RAM (mode 0) and the direct stack (mode 4) never reach Memory::.
+            const bool direct = mode == 0 || mode == 4;
             if constexpr (W == 1u) {
                 GuestFlat::checked = mode != 0;
                 cpu->gqr[I] = stack ? loadGqr : storeGqr;
@@ -186,8 +187,8 @@ template <uint32_t W, uint32_t I> static void Check() {
                 if (stack) PPC_PsqStStackInline<W, I>(cpu, addr, value);
                 else PPC_PsqStGqrInline<W, I>(cpu, storeGqr, addr, value);
                 Require(PsqTestMemory::bytes == expectedBytes, "single GQR store bytes");
-                Require(PsqTestMemory::accesses == unsigned(mode != 4) &&
-                        (mode == 4 || (PsqTestMemory::address == addr && PsqTestMemory::width == width)),
+                Require(PsqTestMemory::accesses == unsigned(!direct) &&
+                        (direct || (PsqTestMemory::address == addr && PsqTestMemory::width == width)),
                         "single GQR store route");
                 GuestFlat::checked = savedChecked;
             }
@@ -198,7 +199,7 @@ template <uint32_t W, uint32_t I> static void Check() {
                     PsqTestMemory::accesses = 0;
                     PPC_PsqStGqrInline<W, I>(0, addr, value);
                     Require(PsqTestMemory::bytes == expectedBytes, "float GQR store");
-                    Require(PsqTestMemory::accesses == unsigned(W == 1u || checked), "float GQR store route");
+                    Require(PsqTestMemory::accesses == unsigned(checked), "float GQR store route");
                     if (PsqTestMemory::accesses) Require(PsqTestMemory::address == addr && PsqTestMemory::width == width, "float GQR store address / width");
                 }
             }
@@ -576,6 +577,80 @@ static void CheckPsqWriteSlowPathRange() {
             "psq write range boundaries");
 }
 
+// The narrow PSQ helpers take the flat route only when all of their bytes are plain RAM.
+template <uint32_t Size> static void CheckPsqFlatWidthGuard() {
+    const bool saved = GuestFlat::checked;
+    GuestFlat::checked = false;
+    for (uint32_t edge : {0u, 0xCC000000u, 0xCE000000u}) {
+        for (uint32_t offset = 0; offset < 64u; ++offset) {
+            const uint32_t addr = edge - 32u + offset;
+            Require((PpcTryGetPsqFlatHostInline<Size>(addr) == nullptr) ==
+                        MemoryInline::FlatWriteSpanNeedsPolicy(addr, Size),
+                    "psq flat width guard differs from the span policy");
+        }
+    }
+    Require(PpcTryGetPsqFlatHostInline<Size>(0xCC000000u - Size) != nullptr &&
+                PpcTryGetPsqFlatHostInline<Size>(0xCC000001u - Size) == nullptr &&
+                PpcTryGetPsqFlatHostInline<Size>(0xCDFFFFFFu) == nullptr &&
+                PpcTryGetPsqFlatHostInline<Size>(0xCE000000u) != nullptr &&
+                PpcTryGetPsqFlatHostInline<Size>(0u - Size) != nullptr &&
+                (Size == 1 || PpcTryGetPsqFlatHostInline<Size>(1u - Size) == nullptr),
+            "psq flat width guard boundaries");
+    GuestFlat::checked = true;
+    Require(PpcTryGetPsqFlatHostInline<Size>(0x40u) == nullptr, "psq flat width guard ignored checked access");
+    GuestFlat::checked = saved;
+}
+
+static void CheckPsqFlatNarrowAccesses() {
+    CheckPsqFlatWidthGuard<1>();
+    CheckPsqFlatWidthGuard<2>();
+    CheckPsqFlatWidthGuard<4>();
+    CheckPsqFlatWidthGuard<8>();
+    const bool saved = GuestFlat::checked;
+    constexpr uint32_t addr = 0x60u;
+    for (bool checked : {false, true}) {
+        GuestFlat::checked = checked;
+        PsqTestMemory::bytes.fill(0xA5);
+        PsqTestMemory::accesses = 0;
+        PpcWritePairPsqInline<uint8_t>(addr, 0x12u, 0x34u);
+        PpcWriteUnpairedPsqInline<uint16_t>(addr + 2u, 0x5678u);
+        PpcWritePairPsqInline<uint16_t>(addr + 4u, 0x9ABCu, 0xDEF0u);
+        const uint8_t expect[] = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0};
+        Require(std::memcmp(PsqTestMemory::bytes.data() + addr, expect, sizeof(expect)) == 0 &&
+                    PsqTestMemory::bytes[addr - 1] == 0xA5 && PsqTestMemory::bytes[addr + 8] == 0xA5,
+                "psq narrow stores wrote the wrong bytes");
+        const auto u8 = PpcReadPairPsqInline<uint8_t>(addr);
+        const auto u16 = PpcReadPairPsqInline<uint16_t>(addr + 4u);
+        const auto u32 = PpcReadPairPsqInline<uint32_t>(addr);
+        Require(u8.first == 0x12u && u8.second == 0x34u && u16.first == 0x9ABCu && u16.second == 0xDEF0u &&
+                    u32.first == 0x12345678u && u32.second == 0x9ABCDEF0u &&
+                    PpcReadUnpairedPsqInline<uint8_t>(addr + 7u) == 0xF0u &&
+                    PpcReadUnpairedPsqInline<uint16_t>(addr + 2u) == 0x5678u &&
+                    PpcReadUnpairedPsqInline<uint32_t>(addr) == 0x12345678u,
+                "psq narrow loads read the wrong bytes");
+        Require(PsqTestMemory::accesses == (checked ? 9u : 0u), "psq narrow access took the wrong route");
+    }
+    // Stores touching an executable guard page (stub pages are 16 bytes) keep the checked route.
+    GuestFlat::checked = false;
+    PsqTestMemory::executablePage = 7u;
+    PsqTestMemory::accesses = 0;
+    PpcWritePairPsqInline<uint8_t>(0x6Cu, 0x01u, 0x02u);
+    Require(PsqTestMemory::accesses == 0u, "psq store beside an executable page left the flat route");
+    const double pair = PpcMakePairedResultInline(3.0f, 4.0f).d;
+    PpcWritePairPsqInline<uint8_t>(0x6Fu, 0x03u, 0x04u);
+    PpcWriteUnpairedPsqInline<uint32_t>(0x74u, 0x01020304u);
+    PpcStorePairPsqU8Scale0FastInline(0x7Eu, pair);
+    PpcStorePairPsqU8Scale61FastInline(0x7Cu, pair);
+    Require(PsqTestMemory::accesses == 4u && PsqTestMemory::bytes[0x6F] == 0x03 &&
+                PsqTestMemory::bytes[0x70] == 0x04 && PsqTestMemory::bytes[0x7E] == 3 &&
+                PsqTestMemory::bytes[0x7F] == 4,
+            "psq store into an executable guard page took the flat route");
+    Require(PpcReadUnpairedPsqInline<uint32_t>(0x74u) == 0x01020304u && PsqTestMemory::accesses == 4u,
+            "psq load from an executable guard page left the flat route");
+    PsqTestMemory::executablePage = UINT32_MAX;
+    GuestFlat::checked = saved;
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc > 1) {
@@ -593,6 +668,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         CheckPsqWriteSlowPathRange();
+        CheckPsqFlatNarrowAccesses();
         const auto saved = MkwGetHostFpControl();
         CpuContext ctx{};
         for (uint32_t ni : {0u, 4u}) for (uint32_t rounding = 0; rounding < 4; ++rounding) {

@@ -213,20 +213,107 @@ inline double PpcDequantizePairPsqPackedInline(uint32_t packed, uint32_t scale)
 #endif
 }
 
+// Flat host bytes for a Size-byte PSQ access, or null when the host needs checked access or
+// any of the Size bytes wraps past 4 GiB or lands in MMIO. Those keep the Memory:: route;
+// deferred and unmapped pages still trap on the flat access itself.
+template <uint32_t Size>
+MKW_PPC_FORCE_INLINE uint8_t* PpcTryGetPsqFlatHostInline(uint32_t addr)
+{
+    static_assert(Size == 1 || Size == 2 || Size == 4 || Size == 8);
+    if (GuestFlat::RequiresCheckedAccess()) [[unlikely]]
+        return nullptr;
+    if (MemoryInline::FlatWriteSpanNeedsPolicy(addr, Size)) [[unlikely]]
+        return nullptr;
+    return MKW_FLAT_GUEST_BASE + addr;
+}
+
+// Store form of the above: also null when a byte shares a guard page with executable code, since
+// host protection skips the partial edge pages of an executable range and Memory::Write* must
+// route those stores through the executable-write check.
+template <uint32_t Size>
+MKW_PPC_FORCE_INLINE uint8_t* PpcTryGetPsqFlatWritableHostInline(uint32_t addr)
+{
+    uint8_t* host = PpcTryGetPsqFlatHostInline<Size>(addr);
+    if (host != nullptr && MemoryInline::FlatWriteSpanTouchesExecutable(addr, Size)) [[unlikely]]
+        return nullptr;
+    return host;
+}
+
+template <typename T>
+MKW_PPC_FORCE_INLINE T PpcReadPsqHostInline(const uint8_t* host)
+{
+    if constexpr (sizeof(T) == 1)
+        return static_cast<T>(*host);
+    else if constexpr (sizeof(T) == 2)
+        return static_cast<T>(BigEndian::Read16(host));
+    else if constexpr (sizeof(T) == 4)
+        return static_cast<T>(BigEndian::Read32(host));
+    else
+        return static_cast<T>((static_cast<uint64_t>(BigEndian::Read32(host)) << 32) |
+                              BigEndian::Read32(host + 4));
+}
+
+template <typename T>
+MKW_PPC_FORCE_INLINE void PpcWritePsqHostInline(uint8_t* host, T value)
+{
+    if constexpr (sizeof(T) == 1)
+        *host = static_cast<uint8_t>(value);
+    else if constexpr (sizeof(T) == 2)
+        BigEndian::Write16(host, static_cast<uint16_t>(value));
+    else if constexpr (sizeof(T) == 4)
+        BigEndian::Write32(host, static_cast<uint32_t>(value));
+    else
+        BigEndian::Write64(host, static_cast<uint64_t>(value));
+}
+
+// One big-endian guest access of an unsigned 1/2/4/8-byte value, flat when the width guard allows.
+template <typename T>
+MKW_PPC_FORCE_INLINE T PpcReadPsqScalarInline(uint32_t addr)
+{
+    if (const uint8_t* host = PpcTryGetPsqFlatHostInline<sizeof(T)>(addr)) [[likely]]
+        return PpcReadPsqHostInline<T>(host);
+    if constexpr (sizeof(T) == 1)
+        return Memory::Read8(addr);
+    else if constexpr (sizeof(T) == 2)
+        return Memory::Read16(addr);
+    else if constexpr (sizeof(T) == 4)
+        return Memory::Read32(addr);
+    else
+        return Memory::Read64(addr);
+}
+
+template <typename T>
+MKW_PPC_FORCE_INLINE void PpcWritePsqScalarInline(uint32_t addr, T value)
+{
+    if (uint8_t* host = PpcTryGetPsqFlatWritableHostInline<sizeof(T)>(addr)) [[likely]]
+    {
+        PpcWritePsqHostInline<T>(host, value);
+        return;
+    }
+    if constexpr (sizeof(T) == 1)
+        Memory::Write8(addr, value);
+    else if constexpr (sizeof(T) == 2)
+        Memory::Write16(addr, value);
+    else if constexpr (sizeof(T) == 4)
+        Memory::Write32(addr, value);
+    else
+        Memory::Write64(addr, value);
+}
+
 template <typename T>
 inline T PpcReadUnpairedPsqInline(uint32_t addr)
 {
     if constexpr (sizeof(T) == 1)
     {
-        return static_cast<T>(Memory::Read8(addr));
+        return static_cast<T>(PpcReadPsqScalarInline<uint8_t>(addr));
     }
     else if constexpr (sizeof(T) == 2)
     {
-        return static_cast<T>(Memory::Read16(addr));
+        return static_cast<T>(PpcReadPsqScalarInline<uint16_t>(addr));
     }
     else
     {
-        return static_cast<T>(Memory::Read32(addr));
+        return static_cast<T>(PpcReadPsqScalarInline<uint32_t>(addr));
     }
 }
 
@@ -235,17 +322,17 @@ inline std::pair<T, T> PpcReadPairPsqInline(uint32_t addr)
 {
     if constexpr (sizeof(T) == 1)
     {
-        const uint16_t packed = Memory::Read16(addr);
+        const uint16_t packed = PpcReadPsqScalarInline<uint16_t>(addr);
         return { static_cast<T>(packed >> 8), static_cast<T>(packed) };
     }
     else if constexpr (sizeof(T) == 2)
     {
-        const uint32_t packed = Memory::Read32(addr);
+        const uint32_t packed = PpcReadPsqScalarInline<uint32_t>(addr);
         return { static_cast<T>(packed >> 16), static_cast<T>(packed) };
     }
     else
     {
-        const uint64_t packed = Memory::Read64(addr);
+        const uint64_t packed = PpcReadPsqScalarInline<uint64_t>(addr);
         return { static_cast<T>(packed >> 32), static_cast<T>(packed) };
     }
 }
@@ -255,15 +342,15 @@ inline void PpcWriteUnpairedPsqInline(uint32_t addr, T value)
 {
     if constexpr (sizeof(T) == 1)
     {
-        Memory::Write8(addr, static_cast<uint8_t>(value));
+        PpcWritePsqScalarInline<uint8_t>(addr, static_cast<uint8_t>(value));
     }
     else if constexpr (sizeof(T) == 2)
     {
-        Memory::Write16(addr, static_cast<uint16_t>(value));
+        PpcWritePsqScalarInline<uint16_t>(addr, static_cast<uint16_t>(value));
     }
     else
     {
-        Memory::Write32(addr, static_cast<uint32_t>(value));
+        PpcWritePsqScalarInline<uint32_t>(addr, static_cast<uint32_t>(value));
     }
 }
 
@@ -273,17 +360,17 @@ inline void PpcWritePairPsqInline(uint32_t addr, T first, T second)
     if constexpr (sizeof(T) == 1)
     {
         const uint16_t packed = (static_cast<uint16_t>(first) << 8) | static_cast<uint16_t>(second);
-        Memory::Write16(addr, packed);
+        PpcWritePsqScalarInline<uint16_t>(addr, packed);
     }
     else if constexpr (sizeof(T) == 2)
     {
         const uint32_t packed = (static_cast<uint32_t>(first) << 16) | static_cast<uint32_t>(second);
-        Memory::Write32(addr, packed);
+        PpcWritePsqScalarInline<uint32_t>(addr, packed);
     }
     else
     {
         const uint64_t packed = (static_cast<uint64_t>(first) << 32) | static_cast<uint64_t>(second);
-        Memory::Write64(addr, packed);
+        PpcWritePsqScalarInline<uint64_t>(addr, packed);
     }
 }
 
@@ -352,17 +439,17 @@ inline double PpcLoadPairPsqIntegerFastInline(uint32_t addr, uint32_t scale = 0u
 {
     if constexpr (sizeof(ValueType) == 1)
     {
-        const uint16_t packed = Memory::Read16(addr);
+        const uint16_t packed = PpcReadPsqScalarInline<uint16_t>(addr);
         return PpcDequantizePairPsqPackedInline<ValueType>(packed, scale);
     }
     else if constexpr (sizeof(ValueType) == 2)
     {
-        const uint32_t packed = Memory::Read32(addr);
+        const uint32_t packed = PpcReadPsqScalarInline<uint32_t>(addr);
         return PpcDequantizePairPsqPackedInline<ValueType>(packed, scale);
     }
     else
     {
-        const uint64_t packed = Memory::Read64(addr);
+        const uint64_t packed = PpcReadPsqScalarInline<uint64_t>(addr);
         return PpcMakePairedResultInline(
             PpcDequantizePsqInline(static_cast<ValueType>(packed >> 32), scale),
             PpcDequantizePsqInline(static_cast<ValueType>(packed), scale)).d;
@@ -461,8 +548,8 @@ MKW_PPC_NO_INLINE inline void PpcStorePairPsqU8Scale0Fallback(
 MKW_PPC_FORCE_INLINE void PpcStorePairPsqU8Scale0FastInline(
     uint32_t addr, double value)
 {
-    uint8_t* host = nullptr;
-    if (!MemoryInline::TryGetWritablePointerFast(addr, sizeof(uint16_t), host))
+    uint8_t* host = PpcTryGetPsqFlatWritableHostInline<sizeof(uint16_t)>(addr);
+    if (host == nullptr) [[unlikely]]
     {
         PpcStorePairPsqU8Scale0Fallback(addr, value);
         return;
@@ -558,15 +645,14 @@ MKW_PPC_NO_INLINE inline void PpcStorePairPsqU8Scale61Fallback(
     Memory::Write16(addr, packed);
 }
 
-// The full-writable bias is already the runtime proof that this two-byte store
-// is mapped, in range, debug-compatible, and cannot touch executable guest
-// code. Check that proof before doing any conversion work, then perform the
-// endian-aware native store directly. A zero entry takes the exact cold path.
+// The two-byte width guard rules out checked hosts, a 4 GiB wrap, MMIO and executable
+// guard pages before any conversion work; deferred pages still trap on the flat store.
+// A null host takes the exact cold path.
 MKW_PPC_FORCE_INLINE void PpcStorePairPsqU8Scale61FastInline(
     uint32_t addr, double value)
 {
-    uint8_t* host = nullptr;
-    if (!MemoryInline::TryGetWritablePointerFast(addr, sizeof(uint16_t), host))
+    uint8_t* host = PpcTryGetPsqFlatWritableHostInline<sizeof(uint16_t)>(addr);
+    if (host == nullptr) [[unlikely]]
     {
         PpcStorePairPsqU8Scale61Fallback(addr, value);
         return;

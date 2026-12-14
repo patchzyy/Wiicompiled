@@ -43,7 +43,9 @@ static_assert(sizeof(Header) == kHeaderSize);
 constexpr size_t kCapacity = size_t{8} << 20;
 // How long the worker keeps polling before it sleeps; recording arrives in bursts and each wake-up
 // costs the game thread a lock and notify.
-constexpr auto kIdleSpin = std::chrono::microseconds{50};
+constexpr auto kIdleSpin = std::chrono::microseconds{15};
+// Pause batch between clock reads while idle polling.
+constexpr int kIdleSpinBatch = 128;
 constexpr size_t kFifoFlushBytes = 8 * 1024;
 constexpr uint8_t kFifoBurstTag = 0xB0;
 
@@ -222,6 +224,19 @@ void ReplayFifo(void* payload) {
     }
 }
 
+// Stores the tail before reading the wait target; WaitForTail does the reverse, so one side always
+// sees the other.
+void PublishTail(uint64_t tail) {
+    g_tail.store(tail, std::memory_order_seq_cst);
+    if (tail >= g_waitTarget.load(std::memory_order_seq_cst)) {
+        std::lock_guard lock{g_tailMutex};
+#if defined(MKW_GX_WORKER_TESTING)
+        g_testNotifications.fetch_add(1, std::memory_order_relaxed);
+#endif
+        g_tailCv.notify_all();
+    }
+}
+
 void WorkerMain() {
     detail::t_onWorker = true;
     struct SignalExit {
@@ -242,7 +257,7 @@ void WorkerMain() {
         if (head == tail) {
             const auto spinUntil = std::chrono::steady_clock::now() + kIdleSpin;
             while (head == tail) {
-                for (int spin = 0; spin < 64 && head == tail; ++spin) {
+                for (int spin = 0; spin < kIdleSpinBatch && head == tail; ++spin) {
                     CpuRelax();
                     head = g_head.load(std::memory_order_acquire);
                 }
@@ -267,6 +282,7 @@ void WorkerMain() {
         }
         while (tail != head) {
             if (g_abandon.load(std::memory_order_acquire)) {
+                PublishTail(tail);
                 return;
             }
             uint8_t* record = ring + tail % kCapacity;
@@ -281,14 +297,7 @@ void WorkerMain() {
                 }
             }
             tail += header->size;
-            g_tail.store(tail, std::memory_order_seq_cst);
-            if (tail >= g_waitTarget.load(std::memory_order_seq_cst)) {
-                std::lock_guard lock{g_tailMutex};
-#if defined(MKW_GX_WORKER_TESTING)
-                g_testNotifications.fetch_add(1, std::memory_order_relaxed);
-#endif
-                g_tailCv.notify_all();
-            }
+            PublishTail(tail);
 #if defined(MKW_GX_WORKER_TESTING)
             if (g_testAcknowledgeRecord) {
                 g_testAcknowledgeRecord = false;

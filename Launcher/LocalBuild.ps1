@@ -31,7 +31,10 @@ param(
     # corrupted translation or build directory can never contribute to the repaired product.
     [switch]$ForceCleanBuild,
     [int]$Parallel = 0,
-    [ValidateSet('v2', 'v3')] [string]$X86CpuProfile = 'v3'
+    [ValidateSet('v2', 'v3')] [string]$X86CpuProfile = 'v3',
+    # Experimental opt-in: build the translated shards (not the runtime) for x86-64-v4. Only honored
+    # on a host that reports AVX-512; the product's startup guard checks the full v4 feature set.
+    [ValidateSet('inherit', 'v4')] [string]$TranslatedX86CpuProfile = 'inherit'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,6 +52,19 @@ function Write-MkwBuildStep([string]$StepId, [string]$Message) {
     WiiCompiled.Setup/InstallProgress.cs); the trailing sentence is only for the log.
     #>
     Write-Host "MKWCBUILD:STEP:${StepId} $Message"
+}
+
+function Test-MkwHostAvx512 {
+    <#
+    Windows reports AVX-512F only once the OS saves the opmask and ZMM state. The product's startup
+    guard still checks the rest of x86-64-v4 (DQ, CD, BW, VL) and refuses to start without it.
+    #>
+    if (-not ('WiiCompiled.ProcessorFeatures' -as [type])) {
+        Add-Type -Namespace 'WiiCompiled' -Name 'ProcessorFeatures' -MemberDefinition `
+            '[DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint feature);'
+    }
+    # PF_AVX512F_INSTRUCTIONS_AVAILABLE
+    return [WiiCompiled.ProcessorFeatures]::IsProcessorFeaturePresent(41)
 }
 
 function Reset-LocalDirectory([string]$Path) {
@@ -403,12 +419,27 @@ try {
         if ($X86CpuProfile -eq 'v2') {
             Write-Host 'MKWCBUILD: This CPU does not support x86-64-v3; building for x86-64-v2'
         }
+        $translatedV4 = $false
+        if ($TranslatedX86CpuProfile -eq 'v4') {
+            if ($X86CpuProfile -eq 'v3' -and (Test-MkwHostAvx512)) {
+                $translatedV4 = $true
+                Write-Host 'MKWCBUILD: Building the translated code for x86-64-v4 (experimental)'
+            } else {
+                Write-Host 'MKWCBUILD: This CPU does not support x86-64-v4; the translated code keeps the runtime profile'
+            }
+        }
+        $nativeOptions = @("-DMKW_TRANSLATED_COMPILE_JOBS=$translatedJobs", "-DMKW_X86_CPU_PROFILE=$X86CpuProfile",
+            '-DMKW_BUILD_PLATFORM_TESTS=OFF')
+        # Passed only when raised, so the default configure options (and the kept build cache) stay as before.
+        if ($translatedV4) {
+            $nativeOptions += '-DMKW_TRANSLATED_X86_CPU_PROFILE=v4'
+        }
+        $translatedProfileRecord = if ($translatedV4) { 'v4' } else { '' }
         $configure = Get-MkwNativeConfigureArguments `
             -SourceDirectory (Join-Path $Workspace 'runtime') -BuildDirectory $build `
             -Ninja $ninja -CCompiler $cc -CxxCompiler $cxx -ResourceCompiler $windres `
             -DependenciesDirectory $dependencies -NativePrebuiltDirectory $nativePrebuilt `
-            -AdditionalArguments @("-DMKW_TRANSLATED_COMPILE_JOBS=$translatedJobs", "-DMKW_X86_CPU_PROFILE=$X86CpuProfile",
-                '-DMKW_BUILD_PLATFORM_TESTS=OFF')
+            -AdditionalArguments $nativeOptions
 
         # The native-toolchain identity covers the compiler, CMake and its modules, Ninja, and the
         # shipped fixed configure flags. What it cannot see is recorded here beside the cache: the
@@ -443,6 +474,7 @@ try {
                 (Get-RecordedFingerprint $toolchainProvenance 'NativeToolchainFingerprint') -eq $NativeToolchainFingerprint -and
                 (Get-RecordedFingerprint $toolchainProvenance 'ConfigureOptionNames') -ceq $configureOptionNames -and
                 (Get-RecordedFingerprint $toolchainProvenance 'X86CpuProfile') -ceq $X86CpuProfile -and
+                (Get-RecordedFingerprint $toolchainProvenance 'TranslatedX86CpuProfile') -ceq $translatedProfileRecord -and
                 (Test-Path -LiteralPath (Join-Path $build 'CMakeCache.txt') -PathType Leaf)
             if ($keepNativeBuild) {
                 # A moved workspace invalidates every absolute path in the cache; CMake would hard
@@ -471,6 +503,7 @@ try {
                 NativeToolchainFingerprint = $NativeToolchainFingerprint
                 ConfigureOptionNames = $configureOptionNames
                 X86CpuProfile = $X86CpuProfile
+                TranslatedX86CpuProfile = $translatedProfileRecord
             } | ConvertTo-Json | Set-Content -LiteralPath $toolchainProvenance -Encoding UTF8
         }
         $targets = switch ($Profile) {

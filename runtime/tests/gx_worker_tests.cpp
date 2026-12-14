@@ -158,6 +158,61 @@ TEST_F(GxWorkerTest, ReachingTargetNotifiesTheBlockedProducer) {
     GxWorker::g_waitTarget.store(GxWorker::kNotWaiting);
 }
 
+// A completed record's tail must be visible before the worker enters a later blocking record,
+// even when no waiter registered a target ahead of time (prevents ring-full deadlock).
+TEST_F(GxWorkerTest, CompletedRecordPublishesTailBeforeLaterRecordBlocks) {
+    Gate later;
+    GxWorker::Submit([] {});
+    const uint64_t target = GxWorker::g_write;
+    GxWorker::Submit([&] { later.Block(); });
+    GxWorker::Publish();
+    if (!later.WaitEntered()) {
+        later.Open();
+        GxWorker::Sync();
+        FAIL() << "The worker did not enter the later gate";
+    }
+    EXPECT_GE(GxWorker::g_tail.load(std::memory_order_acquire), target);
+    EXPECT_LT(GxWorker::g_tail.load(std::memory_order_acquire), GxWorker::g_write);
+    later.Open();
+    GxWorker::Sync();
+}
+
+// Tail publication must still wake a waiter whose target falls before a later blocking record.
+TEST_F(GxWorkerTest, TargetInsideABatchIsPublishedBeforeLaterRecords) {
+    Gate first;
+    Gate later;
+    GxWorker::Submit([&] { first.Block(); });
+    GxWorker::Submit([] {});
+    GxWorker::Submit([] {});
+    const uint64_t target = GxWorker::g_write;
+    GxWorker::Submit([&] { later.Block(); });
+    GxWorker::Publish();
+    if (!first.WaitEntered()) {
+        first.Open();
+        later.Open();
+        GxWorker::Sync();
+        FAIL() << "The worker did not enter the first gate";
+    }
+    {
+        std::unique_lock lock{GxWorker::g_tailMutex};
+        GxWorker::g_waitTarget.store(target);
+        first.Open();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (GxWorker::g_tail.load() < target) {
+            if (GxWorker::g_tailCv.wait_until(lock, deadline) == std::cv_status::timeout) {
+                ADD_FAILURE() << "The worker did not publish the target inside its batch";
+                break;
+            }
+        }
+        EXPECT_GE(GxWorker::g_tail.load(), target);
+        EXPECT_LT(GxWorker::g_tail.load(), GxWorker::g_write);
+        GxWorker::g_waitTarget.store(GxWorker::kNotWaiting);
+    }
+    EXPECT_TRUE(later.WaitEntered());
+    later.Open();
+    GxWorker::Sync();
+}
+
 TEST_F(GxWorkerTest, RechecksCompletionAfterPublishingTheWaitTarget) {
     Gate gate;
     GxWorker::Submit([&] { gate.Block(); });

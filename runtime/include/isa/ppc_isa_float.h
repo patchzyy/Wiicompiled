@@ -854,12 +854,8 @@ inline double PPC_PsMulNoNiInline(double lhs, double rhs)
 
 #if defined(__x86_64__) && defined(__FMA__)
 template <bool Subtract>
-inline PpcPairVec PpcFusedPairInline(PpcPairVec a, PpcPairVec c, PpcPairVec b)
+inline PpcPairVec PpcFusedPairAsmInline(PpcPairVec a, PpcPairVec multiplier, PpcPairVec result)
 {
-    // FMA3 picks A, C, B. Swap B and C only in NaN lanes to get A, B, C.
-    const PpcPairVec swap = _mm_cmpunord_ps(c, c);
-    const PpcPairVec multiplier = _mm_blendv_ps(c, b, swap);
-    PpcPairVec result = _mm_blendv_ps(b, c, swap);
     if constexpr (Subtract) {
         __asm__ __volatile__("vfmsub231ps {%2, %1, %0|%0, %1, %2}"
                              : "+x"(result) : "x"(a), "x"(multiplier));
@@ -868,6 +864,24 @@ inline PpcPairVec PpcFusedPairInline(PpcPairVec a, PpcPairVec c, PpcPairVec b)
                              : "+x"(result) : "x"(a), "x"(multiplier));
     }
     return result;
+}
+
+// FMA3 picks A, C, B. Swap B and C only in NaN lanes to get A, B, C.
+template <bool Subtract>
+[[gnu::noinline, gnu::cold]] PpcPairVec PpcFusedPairNanMultiplierInline(PpcPairVec a, PpcPairVec c, PpcPairVec b)
+{
+    const PpcPairVec swap = _mm_cmpunord_ps(c, c);
+    return PpcFusedPairAsmInline<Subtract>(a, _mm_blendv_ps(c, b, swap), _mm_blendv_ps(b, c, swap));
+}
+
+template <bool Subtract>
+inline PpcPairVec PpcFusedPairInline(PpcPairVec a, PpcPairVec c, PpcPairVec b)
+{
+    // Only the two paired lanes are defined. Without a NaN multiplier FMA3's own order already matches.
+    if ((_mm_movemask_ps(_mm_cmpunord_ps(c, c)) & 3) != 0) [[unlikely]] {
+        return PpcFusedPairNanMultiplierInline<Subtract>(a, c, b);
+    }
+    return PpcFusedPairAsmInline<Subtract>(a, c, b);
 }
 #endif
 
