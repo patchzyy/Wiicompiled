@@ -89,7 +89,7 @@ internal sealed class ProductRepairService
         if (!_installation.IsPresent)
             throw new InvalidOperationException("WiiCompiled is not installed here.");
         if (!_installation.HasToolkit)
-            throw new InvalidOperationException(
+            throw ToolkitIntegrity.Failure(
                 "The installed recompilation toolkit is missing. Apply the current setup release before repairing products.");
         RunningProductGuard.EnsureProductsNotRunning(_installation.Root);
         var expectedDolSha256 = options.ExpectedDolSha256;
@@ -99,7 +99,7 @@ internal sealed class ProductRepairService
 
         var toolkitFingerprint = _installation.ResolveToolkitFingerprint();
         if (string.IsNullOrWhiteSpace(toolkitFingerprint))
-            throw new InvalidDataException("The installed recompilation toolkit cannot be identified safely.");
+            throw ToolkitIntegrity.Failure("The installed recompilation toolkit cannot be identified safely.");
 
         using var ownedScratch = options.ScratchRoot is null
             ? InstallScratchSpace.CreateInsideInstall(_installation.Root, _reporter)
@@ -561,23 +561,8 @@ internal sealed class ProductRepairService
         string scratchRoot, bool includeBase, bool includeRetro, string toolkitFingerprint,
         CancellationToken cancellationToken)
     {
-        var state = _installation.ReadToolkitState();
-        if (state is not { SchemaVersion: 2 } ||
-            !state.ToolkitFingerprint.Equals(toolkitFingerprint, StringComparison.Ordinal) ||
-            string.IsNullOrWhiteSpace(state.RuntimeAssetsFingerprint))
-        {
-            throw new InvalidDataException(
-                "The installed runtime-asset provenance is missing or does not belong to the current toolkit.");
-        }
-
-        var expectedFingerprint = state.RuntimeAssetsFingerprint;
-        var sourceFingerprint = ToolkitFingerprint.ComputeRuntimeAssets(_installation.Root, cancellationToken);
-        if (!sourceFingerprint.Equals(expectedFingerprint, StringComparison.Ordinal))
-        {
-            throw new InvalidDataException(
-                "The installed BuildWorkspace runtime assets do not match their authoritative toolkit provenance.");
-        }
-
+        var sourceFingerprint = VerifyRuntimeAssetSource(toolkitFingerprint, cancellationToken);
+        var expectedFingerprint = sourceFingerprint;
         var products = new[]
             {
                 (Include: includeBase, Name: "Base", Destination: _installation.BaseDirectory),
@@ -594,6 +579,40 @@ internal sealed class ProductRepairService
         var sourceAfter = ToolkitFingerprint.ComputeRuntimeAssets(_installation.Root, cancellationToken);
         if (!sourceAfter.Equals(sourceFingerprint, StringComparison.Ordinal))
             throw new IOException("The installed BuildWorkspace runtime assets changed while repair was being prepared.");
+    }
+
+    /// <summary>
+    /// The installed runtime assets are the source every product copy is repaired from. Like the
+    /// toolkit itself, only the release can restore them, so a mismatch is a toolkit integrity failure.
+    /// Returns their verified fingerprint.
+    /// </summary>
+    internal string VerifyRuntimeAssetSource(string toolkitFingerprint, CancellationToken cancellationToken)
+    {
+        var state = _installation.ReadToolkitState();
+        if (state is not { SchemaVersion: 2 } ||
+            !state.ToolkitFingerprint.Equals(toolkitFingerprint, StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(state.RuntimeAssetsFingerprint))
+        {
+            throw ToolkitIntegrity.Failure(
+                "The installed runtime-asset provenance is missing or does not belong to the current toolkit.");
+        }
+
+        string sourceFingerprint;
+        try
+        {
+            sourceFingerprint = ToolkitFingerprint.ComputeRuntimeAssets(_installation.Root, cancellationToken);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or FileNotFoundException or DirectoryNotFoundException)
+        {
+            // A missing or invalid authoritative asset is as unrecoverable here as a modified one.
+            throw ToolkitIntegrity.Failure(ex.Message);
+        }
+        if (!sourceFingerprint.Equals(state.RuntimeAssetsFingerprint, StringComparison.Ordinal))
+        {
+            throw ToolkitIntegrity.Failure(
+                "The installed BuildWorkspace runtime assets do not match their authoritative toolkit provenance.");
+        }
+        return sourceFingerprint;
     }
 
     private InstallState BuildUpdatedInstallState(string toolkitFingerprint,
@@ -712,8 +731,8 @@ internal sealed class ProductRepairService
 }
 
 /// <summary>
-/// The installed toolkit's files no longer hash to its recorded identity (for example antivirus
-/// quarantined one). Setup recovers from it by publishing the release's toolkit again; a repair
+/// The installed toolkit is missing, cannot be identified, or its files no longer hash to its recorded
+/// identity (for example antivirus quarantined one). Setup recovers from it by publishing the release's toolkit again; a repair
 /// operation alone cannot. It stays an ordinary <see cref="InvalidDataException"/> for every other
 /// caller, marked so setup can tell it apart.
 /// </summary>
