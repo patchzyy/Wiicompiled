@@ -499,7 +499,7 @@ internal sealed class ProductRepairService
         {
             await build(forceCleanBuild);
         }
-        catch (InvalidOperationException ex) when (!forceCleanBuild)
+        catch (InvalidOperationException ex) when (!forceCleanBuild && ex is not BuildLaunchBlockedException)
         {
             _reporter.Diagnostic(
                 $"Incremental recompilation failed ({ex.Message}); retrying with a clean build.");

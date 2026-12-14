@@ -10,6 +10,12 @@ namespace WiiCompiled.Setup.Windows;
 /// </summary>
 internal enum BuildProfile { Base, RetroRewind, Both }
 
+/// <summary>
+/// The build failed after Windows refused to start a compiler or linker, which is almost always
+/// security software holding the freshly scanned executable. A clean rebuild cannot help.
+/// </summary>
+internal sealed class BuildLaunchBlockedException(string message) : InvalidOperationException(message);
+
 internal sealed class LocalBuildService
 {
     private readonly IInstallReporter _reporter;
@@ -126,9 +132,11 @@ internal sealed class LocalBuildService
                 start.Environment.Remove(inherited);
         }
 
+        var launchBlocked = false;
         void Observe(string line)
         {
             if (string.IsNullOrWhiteSpace(line)) return;
+            launchBlocked = UpdateLaunchBlocked(launchBlocked, line);
             if (progress is not null) progress.Observe(line);
             else _reporter.Diagnostic(line);
         }
@@ -139,6 +147,10 @@ internal sealed class LocalBuildService
             arguments, Observe, cancellationToken, ScrubEnvironment, capture: false,
             ex => _reporter.Diagnostic(
                 "The cancelled build process could not be terminated immediately: " + ex.Message));
+        if (build.ExitCode != 0 && launchBlocked)
+            throw new BuildLaunchBlockedException(
+                "Local recompilation failed because Windows blocked the compiler from starting, usually " +
+                $"because antivirus software was scanning it. Add an antivirus exclusion for {Path.GetFullPath(installStaging)}, then try again.");
         if (build.ExitCode != 0)
             throw new InvalidOperationException($"Local recompilation failed with exit code {build.ExitCode}. See the setup log for the failed translator or compiler command.");
 
@@ -228,4 +240,20 @@ internal sealed class LocalBuildService
         };
         JsonState.Write(Path.Combine(outputDirectory, ProductFingerprint.FileName), fingerprint);
     }
+
+    /// <summary>
+    /// Ninja's own report of a refused process launch, or the llvm-mingw driver failing to start
+    /// the real compiler (for example "...\bin\clang-22: Permission denied").
+    /// </summary>
+    /// <summary>
+    /// Only the step that finally failed counts: the script retries the compile step, so a launch
+    /// blocked by an earlier attempt must not explain a later attempt's ordinary compile error.
+    /// </summary>
+    internal static bool UpdateLaunchBlocked(bool launchBlocked, string line) =>
+        !line.StartsWith("MKWCBUILD:STEP:", StringComparison.Ordinal) && (launchBlocked || IsBlockedLaunch(line));
+
+    internal static bool IsBlockedLaunch(string line) =>
+        line.Contains("CreateProcess: Access is denied", StringComparison.Ordinal) ||
+        (line.TrimEnd().EndsWith(": Permission denied", StringComparison.Ordinal) &&
+         line.Contains("llvm-mingw", StringComparison.OrdinalIgnoreCase));
 }

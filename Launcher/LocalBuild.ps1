@@ -514,7 +514,18 @@ try {
         $buildArguments = @('--build', $build)
         foreach ($target in $targets) { $buildArguments += @('--target', $target) }
         $buildArguments += @('--parallel', $globalJobs)
-        Invoke-Checked $cmake $buildArguments "Compiling $($targets -join ' and ') locally" -StepId 'compile'
+        # Security software can briefly block a compiler or linker from starting. Ninja resumes where it
+        # stopped, so rerunning the same build redoes only the steps that failed.
+        $compileAttempts = 3
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                Invoke-Checked $cmake $buildArguments "Compiling $($targets -join ' and ') locally" -StepId 'compile'
+                break
+            } catch {
+                if ($attempt -ge $compileAttempts) { throw }
+                Write-Host "MKWCBUILD: $($_.Exception.Message) Retrying the steps that did not finish ($attempt of $($compileAttempts - 1))."
+            }
+        }
 
         # Hashed once here; every published product records the same digests.
         $dolSha = Get-MkwFileSha256 (Join-Path $assets 'main.dol')

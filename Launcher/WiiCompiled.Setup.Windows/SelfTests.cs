@@ -54,6 +54,7 @@ internal static partial class SelfTests
         Test("Portable move healing", TestPortableMoveHealing, failures);
         Test("Install transaction rollback", TestInstallTransactionRollback, failures);
         Test("Install move transient-lock policy", TestInstallMoveTransientLockPolicy, failures);
+        Test("Blocked compiler launch detection", TestBlockedLaunchDetection, failures);
         Test("Install scratch recovery", TestInstallScratchRecovery, failures);
         Test("Shortcut cleanup is best effort", TestShortcutCleanupIsBestEffort, failures);
         Test("Canonical Retro Rewind resolution", TestCanonicalRetroRewindResolution, failures);
@@ -1007,6 +1008,34 @@ internal static partial class SelfTests
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
+    }
+
+    private static void TestBlockedLaunchDetection()
+    {
+        // Lines from setup logs where security software kept the compiler or linker from starting.
+        if (!LocalBuildService.IsBlockedLaunch("ninja: fatal: CreateProcess: Access is denied."))
+            throw new Exception("A refused ninja launch was not detected.");
+        if (!LocalBuildService.IsBlockedLaunch(
+                @"C:\Users\u\AppData\Roaming\CT-MKWII\Recomp\Install\Toolkit\llvm-mingw\bin\clang-22: Permission denied "))
+            throw new Exception("A refused clang launch was not detected.");
+        if (LocalBuildService.IsBlockedLaunch(@"C:\work\shard.cpp:12:3: error: use of undeclared identifier 'x'"))
+            throw new Exception("A compile error was taken for a refused launch.");
+        if (LocalBuildService.IsBlockedLaunch("rm: cannot remove 'out': Permission denied"))
+            throw new Exception("An unrelated permission error was taken for a refused compiler launch.");
+
+        var blocked = false;
+        foreach (var line in new[]
+                 {
+                     "MKWCBUILD:STEP:compile Compiling", "ninja: fatal: CreateProcess: Access is denied.",
+                     "MKWCBUILD:STEP:compile Compiling", @"C:\work\shard.cpp:1:1: error: x"
+                 })
+            blocked = LocalBuildService.UpdateLaunchBlocked(blocked, line);
+        if (blocked)
+            throw new Exception("A blocked launch in an earlier attempt explained a later compile error.");
+        if (!LocalBuildService.UpdateLaunchBlocked(
+                LocalBuildService.UpdateLaunchBlocked(false, "ninja: fatal: CreateProcess: Access is denied."),
+                "ninja: build stopped: subcommand failed."))
+            throw new Exception("A blocked launch was forgotten before its attempt ended.");
     }
 
     private static void TestInstallMoveTransientLockPolicy()
