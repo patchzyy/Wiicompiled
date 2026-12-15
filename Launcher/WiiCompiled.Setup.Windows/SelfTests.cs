@@ -1104,10 +1104,10 @@ internal static partial class SelfTests
 
     private static void TestAppControlBlockDetection()
     {
-        foreach (var code in new[] { 4551, 4556, 4559, 4580, 4582 })
-            if (!LocalBuildService.IsAppControlBlock(new System.ComponentModel.Win32Exception(code)))
-                throw new Exception($"App Control refusal {code} was not recognized.");
-        foreach (var code in new[] { 2, 5, 193, 4550, 4552, 4560, 4583 })
+        if (!LocalBuildService.IsAppControlBlock(new System.ComponentModel.Win32Exception(4551)))
+            throw new Exception("An App Control policy refusal was not recognized.");
+        // Malicious/unwanted verdicts and reputation-service outages must not advise turning protection off.
+        foreach (var code in new[] { 2, 5, 193, 4550, 4552, 4556, 4557, 4559, 4560, 4580, 4581, 4582, 4583 })
             if (LocalBuildService.IsAppControlBlock(new System.ComponentModel.Win32Exception(code)))
                 throw new Exception($"Start failure {code} was taken for an App Control refusal.");
         if (LocalBuildService.IsAppControlBlock(new InvalidOperationException("4551")))

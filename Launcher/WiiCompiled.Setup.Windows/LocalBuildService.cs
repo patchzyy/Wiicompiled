@@ -304,17 +304,18 @@ internal sealed class LocalBuildService
                 _ = process.StandardError.ReadToEndAsync();
                 if (!process.WaitForExit(10_000))
                 {
+                    // Kill throws AggregateException when part of the tree survives; the probe is best effort.
                     try { process.Kill(entireProcessTree: true); }
-                    catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                    catch (Exception) { }
                 }
             }
             catch (Exception ex) when (IsAppControlBlock(ex))
             {
                 return tool;
             }
-            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+            catch (Exception)
             {
-                // Any other start failure is not an App Control refusal; the build error stands.
+                // Any other failure is not an App Control refusal; the build error stands.
             }
         }
         return null;
@@ -322,10 +323,12 @@ internal sealed class LocalBuildService
 
     /// <summary>
     /// ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION (4551, "An Application Control policy has blocked this
-    /// file") and the Smart App Control reputation refusals (4556-4559, 4580-4582).
+    /// file"), what Smart App Control and App Control policies return for an unsigned tool. The
+    /// reputation codes are left out on purpose: a malicious or unwanted-software verdict must not lead
+    /// to advice to turn protection off, and an unreachable reputation service is only temporary.
     /// </summary>
     internal static bool IsAppControlBlock(Exception ex) =>
-        ex is System.ComponentModel.Win32Exception { NativeErrorCode: 4551 or (>= 4556 and <= 4559) or (>= 4580 and <= 4582) };
+        ex is System.ComponentModel.Win32Exception { NativeErrorCode: 4551 };
 
     /// <summary>
     /// Only the final compile attempt counts: LocalBuild.ps1 marks each attempt on both streams, so a
