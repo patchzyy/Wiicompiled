@@ -521,7 +521,8 @@ internal sealed class ProductRepairService
         {
             await BuildOnceAsync(forceCleanBuild);
         }
-        catch (InvalidOperationException ex) when (!forceCleanBuild && ex is not BuildLaunchBlockedException)
+        catch (InvalidOperationException ex) when (!forceCleanBuild &&
+                                                   ex is not (BuildLaunchBlockedException or AppControlBlockedException))
         {
             diagnostic($"Incremental recompilation failed ({ex.Message}); retrying with a clean build.");
             await BuildOnceAsync(true);

@@ -56,6 +56,7 @@ internal static partial class SelfTests
         Test("Install move transient-lock policy", TestInstallMoveTransientLockPolicy, failures);
         Test("Blocked compiler launch detection", TestBlockedLaunchDetection, failures);
         Test("Build retries", TestBuildRetries, failures);
+        Test("App Control block detection", TestAppControlBlockDetection, failures);
         Test("Install scratch recovery", TestInstallScratchRecovery, failures);
         Test("Shortcut cleanup is best effort", TestShortcutCleanupIsBestEffort, failures);
         Test("Canonical Retro Rewind resolution", TestCanonicalRetroRewindResolution, failures);
@@ -1093,6 +1094,49 @@ internal static partial class SelfTests
             throw new Exception("A forced clean build was retried after an ordinary failure.");
         }
         catch (InvalidOperationException ex) when (ex.Message == "failed") { }
+        try
+        {
+            Run(false, new AppControlBlockedException("app control"), null);
+            throw new Exception("A build blocked by App Control was retried.");
+        }
+        catch (AppControlBlockedException) { }
+    }
+
+    private static void TestAppControlBlockDetection()
+    {
+        if (!LocalBuildService.IsAppControlBlock(new System.ComponentModel.Win32Exception(4551)))
+            throw new Exception("An App Control policy refusal was not recognized.");
+        // Malicious/unwanted verdicts and reputation-service outages must not advise turning protection off.
+        foreach (var code in new[] { 2, 5, 193, 4550, 4552, 4556, 4557, 4559, 4560, 4580, 4581, 4582, 4583 })
+            if (LocalBuildService.IsAppControlBlock(new System.ComponentModel.Win32Exception(code)))
+                throw new Exception($"Start failure {code} was taken for an App Control refusal.");
+        if (LocalBuildService.IsAppControlBlock(new InvalidOperationException("4551")))
+            throw new Exception("A non-Win32 failure was taken for an App Control refusal.");
+
+        var toolkit = Path.Combine(Path.GetTempPath(), "mkwc-appcontrol-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            if (LocalBuildService.FindAppControlBlockedTool(toolkit) is not null)
+                throw new Exception("A toolkit without tools reported an App Control block.");
+            // A file Windows cannot start at all is an ordinary start failure, not a policy refusal.
+            Directory.CreateDirectory(Path.Combine(toolkit, "Ninja"));
+            File.WriteAllText(Path.Combine(toolkit, "Ninja", "ninja.exe"), "not an executable");
+            if (LocalBuildService.FindAppControlBlockedTool(toolkit) is not null)
+                throw new Exception("An invalid executable was reported as an App Control block.");
+            var bin = Path.Combine(toolkit, "llvm-mingw", "bin");
+            Directory.CreateDirectory(bin);
+            foreach (var name in new[] { "clang-22.exe", "clang-format.exe", "clang-scan-deps.exe", "clang-.exe" })
+                File.WriteAllText(Path.Combine(bin, name), "");
+            var compilers = LocalBuildService.AppControlProbePaths(toolkit)
+                .Where(path => Path.GetFileName(path).StartsWith("clang-", StringComparison.Ordinal)).ToList();
+            if (compilers.Count != 1 || Path.GetFileName(compilers[0]) != "clang-22.exe")
+                throw new Exception("The probe did not pick exactly the real clang compiler: " +
+                                    string.Join(", ", compilers.Select(Path.GetFileName)));
+        }
+        finally
+        {
+            if (Directory.Exists(toolkit)) Directory.Delete(toolkit, recursive: true);
+        }
     }
 
     private static void TestInstallMoveTransientLockPolicy()
