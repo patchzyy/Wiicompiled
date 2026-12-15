@@ -441,7 +441,8 @@ internal sealed class InstallerEngine
             if (!Directory.Exists(source)) continue;
             var destination = Path.Combine(held, cacheDirectory);
             if (Directory.Exists(destination)) Directory.Delete(destination, recursive: true);
-            Directory.Move(source, destination);
+            // Antivirus or the search indexer can still hold files from the last build.
+            InstallTransaction.Move(source, destination, InstallTransactionEntryKind.Directory);
         }
     }
 
@@ -458,7 +459,8 @@ internal sealed class InstallerEngine
             var destination = Path.Combine(installedWorkspace, cacheDirectory);
             try
             {
-                if (Directory.Exists(source) && !Directory.Exists(destination)) Directory.Move(source, destination);
+                if (Directory.Exists(source) && !Directory.Exists(destination))
+                    InstallTransaction.Move(source, destination, InstallTransactionEntryKind.Directory);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {

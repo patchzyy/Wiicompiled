@@ -16,6 +16,12 @@ internal enum BuildProfile { Base, RetroRewind, Both }
 /// </summary>
 internal sealed class BuildLaunchBlockedException(string message) : InvalidOperationException(message);
 
+/// <summary>
+/// The build failed because a Windows App Control policy, usually Smart App Control, does not allow the
+/// toolkit's unsigned tools to run. That refusal is permanent, so no retry can help.
+/// </summary>
+internal sealed class AppControlBlockedException(string message) : InvalidOperationException(message);
+
 internal sealed class LocalBuildService
 {
     private readonly IInstallReporter _reporter;
@@ -161,6 +167,14 @@ internal sealed class LocalBuildService
             ex => _reporter.Diagnostic(
                 "The cancelled build process could not be terminated immediately: " + ex.Message),
             errorOutput: ObserveError);
+        // PowerShell reports the refusal in the user's language without its error code, so start the
+        // tools again here, where the code is visible.
+        if (build.ExitCode != 0 && FindAppControlBlockedTool(toolkit) is { } blockedTool)
+            throw new AppControlBlockedException(
+                $"Local recompilation failed because a Windows App Control policy blocked {Path.GetFileName(blockedTool)}, " +
+                "one of WiiCompiled's build tools. This is usually Smart App Control: turn it off in Windows Security > " +
+                "App & browser control > Smart App Control settings, then try again. On a managed PC, ask its " +
+                "administrator to allow the WiiCompiled folder.");
         if (build.ExitCode != 0 && (outputBlocked || errorBlocked))
             throw new BuildLaunchBlockedException(
                 "Local recompilation failed because Windows blocked the compiler from starting, usually " +
@@ -254,6 +268,64 @@ internal sealed class LocalBuildService
         };
         JsonState.Write(Path.Combine(outputDirectory, ProductFingerprint.FileName), fingerprint);
     }
+
+    /// <summary>The toolkit executables the build starts directly, relative to the toolkit.</summary>
+    private static readonly string[] AppControlProbeTools =
+    [
+        Path.Combine("Translator", "Translator.Cli.exe"),
+        Path.Combine("Ninja", "ninja.exe"),
+        Path.Combine("llvm-mingw", "bin", "x86_64-w64-mingw32-clang.exe"),
+        Path.Combine("llvm-mingw", "bin", "clang.exe"),
+        Path.Combine("llvm-mingw", "bin", "ld.lld.exe"),
+    ];
+
+    /// <summary>
+    /// Starts each build tool with <c>--version</c> and returns the first one Windows refuses to start
+    /// because of an App Control policy, or null when they all start.
+    /// </summary>
+    internal static string? FindAppControlBlockedTool(string toolkit)
+    {
+        foreach (var relative in AppControlProbeTools)
+        {
+            var tool = Path.Combine(toolkit, relative);
+            if (!File.Exists(tool)) continue;
+            try
+            {
+                using var process = Process.Start(new ProcessStartInfo(tool, "--version")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                });
+                if (process is null) continue;
+                // Drained so a chatty tool cannot fill the pipe; the setup's own stdout carries progress JSON.
+                _ = process.StandardOutput.ReadToEndAsync();
+                _ = process.StandardError.ReadToEndAsync();
+                if (!process.WaitForExit(10_000))
+                {
+                    try { process.Kill(entireProcessTree: true); }
+                    catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                }
+            }
+            catch (Exception ex) when (IsAppControlBlock(ex))
+            {
+                return tool;
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                // Any other start failure is not an App Control refusal; the build error stands.
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION (4551, "An Application Control policy has blocked this
+    /// file") and the Smart App Control reputation refusals (4556-4559, 4580-4582).
+    /// </summary>
+    internal static bool IsAppControlBlock(Exception ex) =>
+        ex is System.ComponentModel.Win32Exception { NativeErrorCode: 4551 or (>= 4556 and <= 4559) or (>= 4580 and <= 4582) };
 
     /// <summary>
     /// Only the final compile attempt counts: LocalBuild.ps1 marks each attempt on both streams, so a

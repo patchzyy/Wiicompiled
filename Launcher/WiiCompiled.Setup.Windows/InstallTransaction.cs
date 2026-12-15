@@ -311,7 +311,7 @@ internal sealed class InstallTransaction : IDisposable
     private const int MoveAttempts = 10;
     private static readonly TimeSpan MoveRetryDelay = TimeSpan.FromMilliseconds(500);
 
-    private static void Move(string source, string destination, InstallTransactionEntryKind kind)
+    internal static void Move(string source, string destination, InstallTransactionEntryKind kind)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         for (var attempt = 1; ; attempt++)

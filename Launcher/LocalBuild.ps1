@@ -67,6 +67,26 @@ function Test-MkwHostAvx512 {
     return [WiiCompiled.ProcessorFeatures]::IsProcessorFeaturePresent(41)
 }
 
+function Get-MkwPhysicalMemoryGiB {
+    <#
+    Installed RAM in whole GiB. ComputerInfo asks the kernel directly (GlobalMemoryStatusEx);
+    WMI is only the fallback because its service can be disabled or broken. Without either,
+    8 GiB keeps the job counts moderate.
+    #>
+    try {
+        Add-Type -AssemblyName Microsoft.VisualBasic
+        $bytes = (New-Object Microsoft.VisualBasic.Devices.ComputerInfo).TotalPhysicalMemory
+    } catch {
+        try {
+            $bytes = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
+        } catch {
+            Write-Host "MKWCBUILD: Installed memory could not be read; assuming 8 GiB."
+            return 8
+        }
+    }
+    return [math]::Max(1, [math]::Floor($bytes / 1GB))
+}
+
 function Reset-LocalDirectory([string]$Path) {
     $full = [IO.Path]::GetFullPath($Path)
     $root = [IO.Path]::GetFullPath($Workspace).TrimEnd('\') + '\'
@@ -178,7 +198,7 @@ foreach ($pair in @($TranslationFingerprintsByRelease -split ';')) {
 # (the real RAM guard, capping concurrent clang compiles of memory-hungry translated TUs via the Ninja
 # MKW_TRANSLATED_COMPILE_JOBS pool), and $globalJobs (Ninja's overall parallelism for everything else).
 # An explicit -Parallel pins all three.
-$memoryGiB = [math]::Max(1, [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB))
+$memoryGiB = Get-MkwPhysicalMemoryGiB
 if ($Parallel -gt 0) {
     $translatorThreads = $Parallel
     $translatedJobs = $Parallel
