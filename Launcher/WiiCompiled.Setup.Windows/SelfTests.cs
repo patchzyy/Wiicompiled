@@ -1123,6 +1123,15 @@ internal static partial class SelfTests
             File.WriteAllText(Path.Combine(toolkit, "Ninja", "ninja.exe"), "not an executable");
             if (LocalBuildService.FindAppControlBlockedTool(toolkit) is not null)
                 throw new Exception("An invalid executable was reported as an App Control block.");
+            var bin = Path.Combine(toolkit, "llvm-mingw", "bin");
+            Directory.CreateDirectory(bin);
+            foreach (var name in new[] { "clang-22.exe", "clang-format.exe", "clang-scan-deps.exe", "clang-.exe" })
+                File.WriteAllText(Path.Combine(bin, name), "");
+            var compilers = LocalBuildService.AppControlProbePaths(toolkit)
+                .Where(path => Path.GetFileName(path).StartsWith("clang-", StringComparison.Ordinal)).ToList();
+            if (compilers.Count != 1 || Path.GetFileName(compilers[0]) != "clang-22.exe")
+                throw new Exception("The probe did not pick exactly the real clang compiler: " +
+                                    string.Join(", ", compilers.Select(Path.GetFileName)));
         }
         finally
         {

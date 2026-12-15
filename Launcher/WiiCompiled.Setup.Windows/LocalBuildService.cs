@@ -269,15 +269,40 @@ internal sealed class LocalBuildService
         JsonState.Write(Path.Combine(outputDirectory, ProductFingerprint.FileName), fingerprint);
     }
 
-    /// <summary>The toolkit executables the build starts directly, relative to the toolkit.</summary>
+    /// <summary>The toolkit executables the build starts, relative to the toolkit.</summary>
     private static readonly string[] AppControlProbeTools =
     [
         Path.Combine("Translator", "Translator.Cli.exe"),
+        Path.Combine("CMake", "bin", "cmake.exe"),
         Path.Combine("Ninja", "ninja.exe"),
         Path.Combine("llvm-mingw", "bin", "x86_64-w64-mingw32-clang.exe"),
-        Path.Combine("llvm-mingw", "bin", "clang.exe"),
+        Path.Combine("llvm-mingw", "bin", "x86_64-w64-mingw32-clang++.exe"),
+        Path.Combine("llvm-mingw", "bin", "x86_64-w64-mingw32-windres.exe"),
         Path.Combine("llvm-mingw", "bin", "ld.lld.exe"),
     ];
+
+    /// <summary>
+    /// The probed tools, plus the real compiler behind llvm-mingw's clang wrappers, whose name carries
+    /// the LLVM major version (clang-22.exe). A blocked compiler only makes a wrapper exit with 1.
+    /// </summary>
+    internal static List<string> AppControlProbePaths(string toolkit)
+    {
+        var paths = AppControlProbeTools.Select(relative => Path.Combine(toolkit, relative)).ToList();
+        var bin = Path.Combine(toolkit, "llvm-mingw", "bin");
+        try
+        {
+            if (Directory.Exists(bin))
+                paths.AddRange(Directory.EnumerateFiles(bin, "clang-*.exe")
+                    .Where(path => Path.GetFileNameWithoutExtension(path)["clang-".Length..] is { Length: > 0 } major &&
+                                   major.All(char.IsAsciiDigit))
+                    .Order(StringComparer.OrdinalIgnoreCase));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The fixed list is still probed.
+        }
+        return paths;
+    }
 
     /// <summary>
     /// Starts each build tool with <c>--version</c> and returns the first one Windows refuses to start
@@ -285,9 +310,8 @@ internal sealed class LocalBuildService
     /// </summary>
     internal static string? FindAppControlBlockedTool(string toolkit)
     {
-        foreach (var relative in AppControlProbeTools)
+        foreach (var tool in AppControlProbePaths(toolkit))
         {
-            var tool = Path.Combine(toolkit, relative);
             if (!File.Exists(tool)) continue;
             try
             {
