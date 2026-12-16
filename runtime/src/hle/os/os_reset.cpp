@@ -44,11 +44,16 @@ extern "C" void PPCHalt_8012E5A4()
     // folder gets the same artifact set, and exit non-zero.
     RT_LOGF(RT_TAG_OS, "PPCHalt called, exiting process\n");
     std::fflush(stderr);
-    RuntimeCrash::WriteCrashArtifacts("halt", "The guest executed PPCHalt.");
+    std::string details = "Mario Kart Wii executed PPCHalt, which the console only reaches after an "
+                          "unrecoverable error.";
+    if (!g_layoutPanicControl.empty()) {
+        details = "Mario Kart Wii could not build the interface for " + g_layoutPanicControl +
+                  " (LinkList.h:573). Try starting without custom mods. If the problem persists, "
+                  "verify the game and mod files.";
+    }
+    RuntimeCrash::WriteCrashArtifacts("halt", details);
     SetRuntimeExitCode(EXIT_FAILURE);
-    ShowRuntimeFatalPopup("the guest operating system halted the console",
-                          "Mario Kart Wii executed PPCHalt, which the console only reaches after an "
-                          "unrecoverable error.");
+    ShowRuntimeFatalPopup("the guest operating system halted the console", details);
     MarkFatalErrorReported();
     std::exit(EXIT_FAILURE);
 }

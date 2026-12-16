@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using WiiCompiled.Setup.Common;
 
@@ -277,11 +278,52 @@ internal static class DiscTool
     private static readonly string[] PublishedNames = ["DATA", "main.dol", "StaticR.rel", ExtractionMarker];
 
     // FileShare.None uses the same Unix flock as extract-disc.command.
+    private static FileStream LockAssets(string assetsDirectory) =>
+        new(Path.Combine(assetsDirectory, ".disc-extraction.lock"), FileMode.OpenOrCreate,
+            FileAccess.ReadWrite, FileShare.None);
+
+    public static async Task<FileStream> WaitForAssetsAsync(string assetsDirectory, IInstallReporter reporter,
+        CancellationToken token)
+    {
+        Directory.CreateDirectory(assetsDirectory);
+        var waited = Stopwatch.StartNew();
+        var reported = false;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            FileStream file;
+            try
+            {
+                file = LockAssets(assetsDirectory);
+            }
+            catch (IOException ex) when (IsLockContention(ex))
+            {
+                if (waited.Elapsed >= TimeSpan.FromMinutes(10))
+                    throw new IOException("Disc assets are still in use. Close the game or wait for setup to finish, then retry.", ex);
+                if (!reported)
+                {
+                    reporter.Progress(InstallStages.Validate, "Waiting for setup or the game to release the disc assets", 1);
+                    reported = true;
+                }
+                await Task.Delay(500, token);
+                continue;
+            }
+            return RecoverAssets(assetsDirectory, file);
+        }
+    }
+
+    // Unix flock reports EWOULDBLOCK. Windows reports ERROR_SHARING_VIOLATION.
+    private static bool IsLockContention(IOException error) =>
+        (error.HResult & 0xffff) == (OperatingSystem.IsWindows() ? 32 : OperatingSystem.IsMacOS() ? 35 : 11);
+
     public static FileStream OpenAssets(string assetsDirectory)
     {
         Directory.CreateDirectory(assetsDirectory);
-        var file = new FileStream(Path.Combine(assetsDirectory, ".disc-extraction.lock"), FileMode.OpenOrCreate,
-            FileAccess.ReadWrite, FileShare.None);
+        return RecoverAssets(assetsDirectory, LockAssets(assetsDirectory));
+    }
+
+    private static FileStream RecoverAssets(string assetsDirectory, FileStream file)
+    {
         try
         {
             var entry = Directory.EnumerateDirectories(assetsDirectory, ".previous-extraction-*")

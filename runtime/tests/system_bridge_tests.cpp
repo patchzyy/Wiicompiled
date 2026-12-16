@@ -4,6 +4,7 @@
 #include "recomp_mod_loader.h"
 #include "runtime_product.h"
 
+#include <algorithm>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -57,9 +58,9 @@ const Descriptor& Active() noexcept {
 }
 extern "C" {
 extern const uint8_t kMkwGuestRegion = 0;
-extern const uint32_t kGuestMapSymbolCount = 0;
-extern const uint32_t kGuestMapSymbolAddresses[] = {0};
-extern const char* const kGuestMapSymbolNames[] = {""};
+extern const uint32_t kGuestMapSymbolCount = 2;
+extern const uint32_t kGuestMapSymbolAddresses[] = {0x805C2C60, 0x805E889C};
+extern const char* const kGuestMapSymbolNames[] = {"ControlLoader::Load", "MainLayout::Build"};
 void InitializeDataSections() {
     for (const uint32_t start : {MKW_GADDR(80244DE0), MKW_GADDR(8088f400)}) {
         for (uint32_t i = 0; i < 6; ++i) g_words[start + 4 * i] = kCtorBase + 4 * i;
@@ -126,6 +127,27 @@ size_t CountOccurrences(const std::string& text, const std::string& needle) {
     size_t count = 0;
     for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++count;
     return count;
+}
+
+void TestLayoutPanicControl() {
+    GuestPages pages;
+    CpuContext cpu{};
+    cpu.gpr[1] = 0x80308DC8;
+    pages.Put(0x80308DC8, 0x80308DE8);
+    pages.Put(0x80308DE8, 0x80308E68);
+    pages.Put(0x80308E6C, 0x805E8990);
+    pages.Put(0x80308E68, 0x80308F38);
+    pages.Put(0x80308F3C, 0x805C2D50);
+    const std::string file = "RecognizePadWindow.brctr";
+    std::copy(file.begin(), file.end(), pages.data.begin() + 0x8F40);
+    Require(SystemBridge::LayoutPanicControl(&cpu) == file, "missing layout control");
+    pages.Put(0x80308E6C, 0);
+    Require(SystemBridge::LayoutPanicControl(&cpu).empty(), "unrelated caller identified as a layout");
+    pages.Put(0x80308E6C, 0x805E8990);
+    pages.Put(0x80308F40, 0);
+    Require(SystemBridge::LayoutPanicControl(&cpu).empty(), "empty control name accepted");
+    pages.Put(0x80308DE8, 0x80308DC8);
+    Require(SystemBridge::LayoutPanicControl(&cpu).empty(), "invalid backchain accepted");
 }
 
 void TestMemoryExcerpts() {
@@ -221,6 +243,7 @@ void TestMemoryExcerpts() {
 
 int main() {
     try {
+        TestLayoutPanicControl();
         TestMemoryExcerpts();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

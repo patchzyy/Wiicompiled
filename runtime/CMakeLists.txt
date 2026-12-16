@@ -320,9 +320,44 @@ else()
 
     # MinGW/WSL can choke on SDL precompiled headers; disable PCH for aurora/SDL.
     set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON)
+    if(APPLE)
+        # Some Apple libc++ releases still gate jthread behind the experimental library.
+        set(thread_probe [=[
+            #include <thread>
+            #include <stop_token>
+            int main() {
+                std::jthread worker([](std::stop_token token) {
+                    std::stop_callback wake(token, [] {});
+                });
+                worker.request_stop();
+            }
+        ]=])
+        try_compile(has_jthread SOURCE_FROM_CONTENT probe.cpp "${thread_probe}"
+            CXX_STANDARD 20 NO_CACHE)
+        if(NOT has_jthread)
+            # Test the header-only implementation without requiring a separate libc++experimental.
+            try_compile(has_experimental_jthread SOURCE_FROM_CONTENT probe.cpp "${thread_probe}"
+                CXX_STANDARD 20 COMPILE_DEFINITIONS -D_LIBCPP_ENABLE_EXPERIMENTAL NO_CACHE)
+            if(NOT has_experimental_jthread)
+                message(FATAL_ERROR "Aurora requires C++20 std::jthread and std::stop_token. Update Xcode or the Command Line Tools and select the updated toolchain with xcode-select.")
+            endif()
+        endif()
+    endif()
+
     # Isolate aurora build products to a subdirectory under the main build dir.
     add_subdirectory(${MKW_AURORA_DIR} ${CMAKE_BINARY_DIR}/aurora-build EXCLUDE_FROM_ALL)
     set(CMAKE_DISABLE_PRECOMPILE_HEADERS OFF)
+    if(APPLE AND NOT has_jthread)
+        target_compile_definitions(aurora_core PRIVATE _LIBCPP_ENABLE_EXPERIMENTAL)
+        if(TARGET aurora_gx)
+            target_compile_definitions(aurora_gx PRIVATE _LIBCPP_ENABLE_EXPERIMENTAL)
+        endif()
+        # Aurora tests also compile worker sources directly.
+        if(TARGET render_worker_tests)
+            set_property(DIRECTORY "${MKW_AURORA_DIR}/tests" APPEND PROPERTY
+                COMPILE_DEFINITIONS _LIBCPP_ENABLE_EXPERIMENTAL)
+        endif()
+    endif()
 
     # Keep upstream Aurora split: several sources intentionally use file-local
     # names that collide under this repo's aggressive unity build settings.

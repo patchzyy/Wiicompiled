@@ -414,6 +414,36 @@ public sealed class DiscExtractionTests : IDisposable
     }
 
     [Fact]
+    public async Task InstallWaitsForPreviousLeaseAndRecoversAfterRelease()
+    {
+        Seed(clean: true);
+        var prior = Snapshot();
+        var messages = new List<string>();
+        Task<FileStream> pending;
+        using (DiscTool.OpenAssets(_root))
+        {
+            Interrupt(8, originals: true, committed: false);
+            pending = DiscTool.WaitForAssetsAsync(_root, new DelegatingInstallReporter(messages.Add), CancellationToken.None);
+            Assert.False(pending.IsCompleted);
+        }
+        using var lease = await pending;
+        Assert.Single(messages);
+        Assert.Equal(prior, Snapshot());
+        Assert.Throws<IOException>(() => DiscTool.OpenAssets(_root));
+    }
+
+    [Fact]
+    public async Task CancelledInstallLeavesExistingLeaseAlone()
+    {
+        using var lease = DiscTool.OpenAssets(_root);
+        using var cancel = new CancellationTokenSource();
+        var pending = DiscTool.WaitForAssetsAsync(_root, new DelegatingInstallReporter(_ => { }), cancel.Token);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.Throws<IOException>(() => DiscTool.OpenAssets(_root));
+    }
+
+    [Fact]
     public void LeaseRecoversBeforeConsumptionAndExcludesPublication()
     {
         Seed(clean: true);
