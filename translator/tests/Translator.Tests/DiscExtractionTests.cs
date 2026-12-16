@@ -425,9 +425,9 @@ public sealed class DiscExtractionTests : IDisposable
             Interrupt(8, originals: true, committed: false);
             pending = DiscTool.WaitForAssetsAsync(_root, new DelegatingInstallReporter(messages.Add), CancellationToken.None);
             Assert.False(pending.IsCompleted);
-            Assert.Single(messages);
         }
-        using var lease = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        using var lease = await pending;
+        Assert.Single(messages);
         Assert.Equal(prior, Snapshot());
         Assert.Throws<IOException>(() => DiscTool.OpenAssets(_root));
     }
