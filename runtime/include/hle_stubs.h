@@ -6,6 +6,9 @@
 // std::fprintf / std::snprintf / std::abort through it.
 #include <cstdio>
 #include <cstdlib>
+#include <string>
+
+extern thread_local std::string g_layoutPanicControl;
 
 // VI Utils
 void VI_HLE_ForceRetrace(CpuContext* ctx);

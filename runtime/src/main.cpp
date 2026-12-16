@@ -1004,6 +1004,15 @@ void RuntimeAuroraLogCallback(AuroraLogLevel level, const char* module,
     std::cerr << "[aurora] [" << static_cast<int>(level) << "] [" << moduleView << "] "
               << messageView << std::endl;
     if (level == LOG_FATAL) {
+#if defined(_WIN32)
+        if (messageView.find("VK_ERROR_DEVICE_LOST") != std::string_view::npos ||
+            messageView.find("VK_ERROR_OUT_OF_HOST_MEMORY") != std::string_view::npos) {
+            ShowRuntimeFatalPopup("Aurora reported a fatal renderer error",
+                                  std::string(messageView) + "\nTry switching the graphics API to Direct3D 12 "
+                                  "and restarting the game.");
+            return;
+        }
+#endif
         ShowRuntimeFatalPopup("Aurora reported a fatal renderer error", messageView);
     }
 }

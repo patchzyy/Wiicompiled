@@ -80,6 +80,7 @@ private:
 public:
     static void DumpCpuState(const struct CpuContext* cpu);
     static void DumpCpuState(std::ostream& os, const struct CpuContext* cpu);
+    static std::string LayoutPanicControl(const struct CpuContext* cpu);
 
     // Crash-path helpers shared by the centralized reporter in main.cpp.
     // DumpCrashHeuristics prints plain-language "likely cause" hints derived

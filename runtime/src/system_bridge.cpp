@@ -875,6 +875,29 @@ const Memory::RegionConfig* SystemBridge::FindRegionConfig(const Memory::Config&
     return nullptr;
 }
 
+std::string SystemBridge::LayoutPanicControl(const CpuContext* cpu) {
+    if (!cpu) return {};
+    uint32_t sp = cpu->gpr[1];
+    bool buildingLayout = false;
+    for (int frame = 0; frame < 12 && sp; ++frame) {
+        const auto caller = ReadGuest32NoThrow(sp);
+        if (!caller || *caller <= sp || *caller - sp > 0x20000u) break;
+        sp = *caller;
+        const auto lr = ReadGuest32NoThrow(sp + 4);
+        if (!lr) break;
+        const char* name = GuestMapSymbolFloor(*lr, nullptr);
+        if (buildingLayout && name && std::string_view(name) == "ControlLoader::Load") {
+            // ControlLoader keeps the formatted controller filename at r1 + 8.
+            const auto file = GuestCStringPreview(sp + 8);
+            if (file && file->size() > 6 && file->compare(file->size() - 6, 6, ".brctr") == 0)
+                return *file;
+            break;
+        }
+        buildingLayout = name && std::string_view(name) == "MainLayout::Build";
+    }
+    return {};
+}
+
 void SystemBridge::DumpCpuState(const CpuContext* cpu) {
     DumpCpuState(std::cerr, cpu);
 }

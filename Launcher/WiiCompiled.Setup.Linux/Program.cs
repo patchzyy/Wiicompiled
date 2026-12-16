@@ -104,7 +104,7 @@ internal static class Program
         var assetsDir = Path.Combine(workspace, "Assets");
 
         reporter.Progress(InstallStages.Validate, "Checking prerequisites", 1);
-        using var assetsLease = DiscTool.OpenAssets(assetsDir);
+        using var assetsLease = await DiscTool.WaitForAssetsAsync(assetsDir, reporter, token);
         ProjectManifest release;
         if (flags.TryGetValue("game", out var isoPath) && !string.IsNullOrEmpty(isoPath))
         {
