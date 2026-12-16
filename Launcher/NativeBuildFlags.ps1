@@ -66,18 +66,21 @@ function Get-MkwBuildSafePath([string]$Path, [string]$Kind, [string]$MarkerFile)
         $link = Join-Path (Join-Path $base 'WiiCompiled') $linkName
         try {
             [IO.Directory]::CreateDirectory((Split-Path -Parent $link)) | Out-Null
-            $existing = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
-            if ($null -ne $existing) {
-                # Never trust a directory just because it has the marker: it could point at a
-                # different installation. Nor may we remove a directory we did not create.
-                if ($existing.LinkType -ne 'Junction' -or
-                    @($existing.Target).Count -ne 1 -or
-                    -not [string]::Equals([IO.Path]::GetFullPath(@($existing.Target)[0]),
-                        $full, [StringComparison]::OrdinalIgnoreCase)) {
-                    throw "An existing path is not the expected junction: $link"
+            $junction = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+            if ($null -eq $junction) {
+                # Windows PowerShell expands -Target as a wildcard and consumes backticks.
+                $target = $full
+                if ($PSVersionTable.PSEdition -eq 'Desktop') {
+                    $target = [WildcardPattern]::Escape($full.Replace('`', '``'))
                 }
-            } else {
-                New-Item -ItemType Junction -Path $link -Target $full -ErrorAction Stop | Out-Null
+                $junction = New-Item -ItemType Junction -Path $link -Target $target -ErrorAction Stop
+            }
+            # A different installation can have the same marker. Never replace an unexpected link.
+            if ($junction.LinkType -ne 'Junction' -or
+                @($junction.Target).Count -ne 1 -or
+                -not [string]::Equals([IO.Path]::GetFullPath(@($junction.Target)[0]),
+                    $full, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Path is not the expected junction: $link"
             }
             Assert-File (Join-Path $link $MarkerFile) "$Kind junction marker"
             Write-Host "MKWCBUILD: Building the $Kind through $link, because $full contains characters the native build cannot quote reliably"

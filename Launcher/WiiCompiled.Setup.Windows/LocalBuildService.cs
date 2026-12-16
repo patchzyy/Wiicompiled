@@ -63,76 +63,80 @@ internal sealed class LocalBuildService
                 retroWfcOfflinePayloadDirectory!,
                 retroWfcGameId ?? throw new ArgumentException("The Retro-WFC payload needs its game id."));
 
+        // Windows PowerShell expands wildcards in -File. Resolve the script relative to a literal
+        // directory in that case, keeping all parameter values out of the command text.
+        var literal = script.IndexOfAny(['[', ']', '`']) >= 0;
         var arguments = new List<string>
         {
-            "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
-            "-Workspace", workspace, "-Toolkit", toolkit,
-            "-Profile", profile switch
-            {
-                BuildProfile.Base => "base",
-                BuildProfile.RetroRewind => "retro-rewind",
-                _ => "both"
-            },
-            "-OutputDirectory", outputDirectory,
-            "-X86CpuProfile", HostCpuRequirement.SelectBuildProfile() == X86CpuProfile.V2 ? "v2" : "v3"
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            literal ? "-Command" : "-File",
+            literal ? @"$ErrorActionPreference = 'Stop'; Set-Location -LiteralPath $env:MKW_Workspace; & .\LocalBuild.ps1" : script
         };
-        if (baseOutputDirectory is not null)
+        var values = new Dictionary<string, string>();
+        void AddParameter(string name, string value)
         {
-            arguments.Add("-BaseOutputDirectory");
-            arguments.Add(baseOutputDirectory);
+            arguments.Add(name);
+            if (literal)
+            {
+                var key = "MKW_" + name[1..];
+                values.Add(key, value);
+                arguments.Add("$env:" + key);
+            }
+            else arguments.Add(value);
         }
+
+        AddParameter("-Workspace", workspace);
+        AddParameter("-Toolkit", toolkit);
+        AddParameter("-Profile", profile switch
+        {
+            BuildProfile.Base => "base",
+            BuildProfile.RetroRewind => "retro-rewind",
+            _ => "both"
+        });
+        AddParameter("-OutputDirectory", outputDirectory);
+        AddParameter("-X86CpuProfile", HostCpuRequirement.SelectBuildProfile() == X86CpuProfile.V2 ? "v2" : "v3");
+        if (baseOutputDirectory is not null)
+            AddParameter("-BaseOutputDirectory", baseOutputDirectory);
         // The script is the single owner of every cache-reuse decision; these identities are the
         // evidence it compares against the provenance it recorded with the caches themselves.
         // Without them (or with -ForceCleanBuild) it degrades to a full clean translate and build.
         if (toolkitComponents is not null)
         {
-            arguments.Add("-TranslationFingerprint");
-            arguments.Add(toolkitComponents.Translation);
-            arguments.Add("-NativeToolchainFingerprint");
-            arguments.Add(toolkitComponents.NativeToolchain);
+            AddParameter("-TranslationFingerprint", toolkitComponents.Translation);
+            AddParameter("-NativeToolchainFingerprint", toolkitComponents.NativeToolchain);
             // The script picks the identity of the release it resolves from the extracted disc;
             // one it cannot find falls back to -TranslationFingerprint.
             var byRelease = FormatTranslationFingerprintsByRelease(toolkitComponents.TranslationByRelease);
             if (byRelease.Length > 0)
-            {
-                arguments.Add("-TranslationFingerprintsByRelease");
-                arguments.Add(byRelease);
-            }
+                AddParameter("-TranslationFingerprintsByRelease", byRelease);
             // The compile identity was proved for exactly this toolkit (hashed in full, or verified
             // while this operation installed it), which is what lets the script reuse a recorded,
             // or release-proved, precompiled-package gate result instead of re-proving it.
-            arguments.Add("-VerifiedCompileIdentity");
-            arguments.Add(toolkitComponents.Compile);
+            AddParameter("-VerifiedCompileIdentity", toolkitComponents.Compile);
             if (!string.IsNullOrWhiteSpace(nativePrebuiltGateProvenanceSha256))
-            {
-                arguments.Add("-AcceptedNativePrebuiltProvenanceSha256");
-                arguments.Add(nativePrebuiltGateProvenanceSha256);
-            }
+                AddParameter("-AcceptedNativePrebuiltProvenanceSha256", nativePrebuiltGateProvenanceSha256);
         }
         if (forceCleanBuild)
             arguments.Add("-ForceCleanBuild");
         if (retroRewindPackageDirectory is not null)
-        {
-            arguments.Add("-RetroRewindPackageDirectory");
-            arguments.Add(retroRewindPackageDirectory);
-        }
+            AddParameter("-RetroRewindPackageDirectory", retroRewindPackageDirectory);
         if (retroWfcPayloadMode == RetroWfcPayloadMode.Online)
         {
-            arguments.Add("-RetroWfcOfflineDirectory");
-            arguments.Add(retroWfcOfflinePayloadDirectory!);
-            arguments.Add("-RetroWfcPayloadOrigin");
-            arguments.Add("downloaded");
+            AddParameter("-RetroWfcOfflineDirectory", retroWfcOfflinePayloadDirectory!);
+            AddParameter("-RetroWfcPayloadOrigin", "downloaded");
         }
         else if (retroWfcPayloadMode == RetroWfcPayloadMode.Skipped)
         {
             arguments.Add("-SkipRetroWfcPayload");
         }
+
         // Scrubs the ambient VS environment so the bundled clang-mingw toolchain is the only one visible.
         // The actual search path is set by LocalBuild.ps1's one canonical definition (Get-MkwToolchainPath,
         // shared with Prepare-NativePrebuilt.ps1), not duplicated here, to avoid drift.
         void ScrubEnvironment(ProcessStartInfo start)
         {
             start.WorkingDirectory = workspace;
+            foreach (var (key, value) in values) start.Environment[key] = value;
             foreach (var inherited in new[]
                      { "INCLUDE", "LIB", "LIBPATH", "VSINSTALLDIR", "VCToolsInstallDir", "WindowsSdkDir" })
                 start.Environment.Remove(inherited);

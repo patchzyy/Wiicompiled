@@ -54,6 +54,7 @@ internal static partial class SelfTests
         Test("Portable move healing", TestPortableMoveHealing, failures);
         Test("Install transaction rollback", TestInstallTransactionRollback, failures);
         Test("Install move transient-lock policy", TestInstallMoveTransientLockPolicy, failures);
+        Test("Literal build script path", TestLiteralBuildScriptPath, failures);
         Test("Blocked compiler launch detection", TestBlockedLaunchDetection, failures);
         Test("Build retries", TestBuildRetries, failures);
         Test("App Control block detection", TestAppControlBlockDetection, failures);
@@ -1011,6 +1012,26 @@ internal static partial class SelfTests
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
+
+    private static void TestLiteralBuildScriptPath() => WithTempDirectory("build-path", root =>
+    {
+        var sibling = InstalledLayout.Workspace(Path.Combine(root, "E"));
+        Directory.CreateDirectory(sibling);
+        File.WriteAllText(Path.Combine(sibling, "LocalBuild.ps1"), "throw 'wrong workspace'");
+        var install = Path.Combine(root, "[Emulators]");
+        var workspace = InstalledLayout.Workspace(install);
+        Directory.CreateDirectory(workspace);
+        File.WriteAllText(Path.Combine(workspace, "LocalBuild.ps1"), """
+            param($Workspace, $Toolkit, $Profile, $OutputDirectory, $X86CpuProfile, [switch]$ForceCleanBuild)
+            if ($PSScriptRoot -ne $Workspace -or !$ForceCleanBuild) { throw 'wrong build arguments' }
+            [IO.File]::WriteAllBytes((Join-Path $OutputDirectory 'WiiCompiled.exe'), [byte[]]::new(65536))
+            [IO.File]::WriteAllText((Join-Path $OutputDirectory 'local-build.json'), '{}')
+            """);
+        var output = Directory.CreateDirectory(Path.Combine(install, "O'Brien & $test")).FullName;
+        var service = new LocalBuildService(new DelegatingInstallReporter(_ => { }));
+        service.BuildAsync(install, BuildProfile.Base, output, RetroWfcPayloadMode.NotApplicable,
+            null, null, CancellationToken.None, forceCleanBuild: true).GetAwaiter().GetResult();
+    });
 
     private static void TestBlockedLaunchDetection()
     {
