@@ -540,7 +540,8 @@ exe_linker_flags=""
 if [[ ${#stdcxx_compile_flags[@]} -gt 0 ]]; then
     printf -v cxx_flags '%q ' "${stdcxx_compile_flags[@]}"
     configure_args+=(-DCMAKE_CXX_FLAGS="${CXXFLAGS:+$CXXFLAGS }${cxx_flags% }")
-    printf -v exe_linker_flags '%q ' "${stdcxx_link_flags[@]}"
+    printf -v link_flags '%q ' "${stdcxx_link_flags[@]}"
+    exe_linker_flags="${LDFLAGS:+$LDFLAGS }$link_flags"
 elif [[ -f "$build/CMakeCache.txt" ]] && grep -q '^CMAKE_CXX_FLAGS:.*-stdlib++-isystem' "$build/CMakeCache.txt"; then
     # The system has its own headers now, so drop the cached fallback flags.
     configure_args+=(-UCMAKE_CXX_FLAGS)
