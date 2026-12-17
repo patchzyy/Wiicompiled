@@ -46,6 +46,7 @@ internal static partial class SelfTests
         Test("Runtime configuration quoted keys", TestRuntimeConfigurationQuotedKeys, failures);
         Test("Install location validation", TestInstallLocationValidation, failures);
         Test("Command line contract", TestCommandLineContract, failures);
+        Test("Version probe on an unsupported host", TestVersionProbeOnUnsupportedHost, failures);
         Test("Portable root discovery", TestPortableRootDiscovery, failures);
         Test("Portable install validation failure leaves no marker",
             TestPortableValidationFailureLeavesNoMarker, failures);
@@ -581,6 +582,43 @@ internal static partial class SelfTests
         Rejects("The removed configuration read verb", "--get-config");
         Rejects("The removed configuration write verb", "--set-config", "--install-dir", "fixed");
         Rejects("A bare setting assignment", "--check-products", "video.show_fps=true");
+    }
+
+    /// <summary>
+    /// Wheel Wizard probes --version before it trusts a downloaded setup, so the probe must answer
+    /// even where the setup itself refuses to run.
+    /// </summary>
+    private static void TestVersionProbeOnUnsupportedHost()
+    {
+        var hostChecks = 0;
+        void Unsupported()
+        {
+            hostChecks++;
+            throw new PlatformNotSupportedException("unsupported host");
+        }
+
+        (int Code, string Out, string Error) Invoke(params string[] args)
+        {
+            var (originalOut, originalError) = (Console.Out, Console.Error);
+            var (output, error) = (new StringWriter(), new StringWriter());
+            Console.SetOut(output);
+            Console.SetError(error);
+            try { return (Program.Run(args, Unsupported), output.ToString(), error.ToString()); }
+            finally
+            {
+                Console.SetOut(originalOut);
+                Console.SetError(originalError);
+            }
+        }
+
+        var version = Invoke("--version");
+        if (version.Code != 0 || version.Out.Trim() != ProductInfo.Version)
+            throw new Exception($"--version failed on an unsupported host: {version.Code} {version.Error.Trim()}");
+
+        var install = Invoke("--silent", "--game", "g.iso", "--install-dir",
+            Path.Combine(Path.GetTempPath(), "mkwc-unsupported-" + Guid.NewGuid().ToString("N")));
+        if (install.Code == 0 || hostChecks == 0 || !install.Error.Contains("unsupported host"))
+            throw new Exception("An install ran on an unsupported host.");
     }
 
     /// <summary>
