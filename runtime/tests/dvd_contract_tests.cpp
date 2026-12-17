@@ -82,6 +82,21 @@ void ContentPastTheAddressSpaceStillBoots() {
     DvdFstContract::BuildImage(files);
 }
 
+void FilledSpaceLeavesRoomForMinimalExtents() {
+    constexpr uint64_t kDiscEndNearLimit = kAddressSpace - 64 * 1024;
+    std::vector<RegisteredFile> files{{"pack/big", "/big", 1024 * 1024, 0}};
+    for (int i = 0; i < 1000; ++i) {
+        files.push_back({"pack/f" + std::to_string(i), "/f" + std::to_string(i), 100, 0});
+    }
+    DvdFstContract::AssignSyntheticExtents(files, kDiscEndNearLimit);
+    std::set<uint32_t> starts;
+    for (const RegisteredFile& file : files) {
+        Require(Start(file) >= kDiscEndNearLimit && Start(file) + 32 <= kAddressSpace,
+                "a minimal extent is outside the disc address space");
+        Require(starts.insert(file.discOffsetWords).second, "two files share a start");
+    }
+}
+
 void PlacedFilesKeepTheirOffsets() {
     std::vector<RegisteredFile> files{
         {"disc/a", "/a", 0x40, 0x1000},
@@ -110,6 +125,7 @@ int main() {
     run("shared host file", SharedHostFileSharesOneExtent);
     run("replaced registrations", ReplacedRegistrationsTakeNoSpace);
     run("content past the address space", ContentPastTheAddressSpaceStillBoots);
+    run("filled space", FilledSpaceLeavesRoomForMinimalExtents);
     run("placed files", PlacedFilesKeepTheirOffsets);
     if (failures == 0) std::cout << "dvd contract tests passed\n";
     return failures == 0 ? 0 : 1;

@@ -247,31 +247,41 @@ inline size_t AssignSyntheticExtents(std::vector<RegisteredFile>& files, uint64_
         lastByPath[NormalizeLookupPath(file.dvdPath)] = i;
     }
 
-    std::map<std::pair<std::filesystem::path, uint32_t>, uint32_t> sharedOffsets;
-    size_t minimalExtents = 0;
+    std::map<std::pair<std::filesystem::path, uint32_t>, size_t> ownerByHost;
+    std::vector<size_t> owners;
+    std::vector<std::pair<size_t, size_t>> sharers;
     for (size_t i = 0; i < files.size(); ++i) {
-        RegisteredFile& file = files[i];
+        const RegisteredFile& file = files[i];
         if (file.discOffsetWords != 0 || lastByPath[NormalizeLookupPath(file.dvdPath)] != i) {
             continue;
         }
-        const auto [shared, inserted] = sharedOffsets.try_emplace({file.hostPath, file.size}, 0);
-        if (!inserted) {
-            file.discOffsetWords = shared->second;
-            continue;
+        const auto [owner, inserted] = ownerByHost.try_emplace({file.hostPath, file.size}, i);
+        if (inserted) {
+            owners.push_back(i);
+        } else {
+            sharers.emplace_back(i, owner->second);
         }
+    }
 
-        nextFreeBytes = (nextFreeBytes + kAlignment - 1) & ~(kAlignment - 1);
-        uint64_t span = std::max<uint64_t>(file.size, 4);
-        if (nextFreeBytes + span > kAddressSpaceBytes) {
+    nextFreeBytes = (nextFreeBytes + kAlignment - 1) & ~(kAlignment - 1);
+    size_t minimalExtents = 0;
+    for (size_t n = 0; n < owners.size(); ++n) {
+        RegisteredFile& file = files[owners[n]];
+        // Keep a minimal extent's worth of room for every file still to come.
+        const uint64_t reserved = kAlignment * (owners.size() - n - 1);
+        uint64_t span = (std::max<uint64_t>(file.size, 4) + kAlignment - 1) & ~(kAlignment - 1);
+        if (nextFreeBytes + span + reserved > kAddressSpaceBytes) {
             span = kAlignment;
             ++minimalExtents;
         }
-        if (nextFreeBytes + span > kAddressSpaceBytes) {
+        if (nextFreeBytes + span + reserved > kAddressSpaceBytes) {
             throw std::runtime_error("synthetic disc extents exceed the 32-bit FST word offset range");
         }
         file.discOffsetWords = static_cast<uint32_t>(nextFreeBytes / 4u);
-        shared->second = file.discOffsetWords;
         nextFreeBytes += span;
+    }
+    for (const auto& [sharer, owner] : sharers) {
+        files[sharer].discOffsetWords = files[owner].discOffsetWords;
     }
     return minimalExtents;
 }
