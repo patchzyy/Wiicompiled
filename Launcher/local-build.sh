@@ -264,10 +264,24 @@ if ! "$cc_bin" "${link_probe_flags[@]}" "$link_probe_dir/probe.c" -o "$link_prob
     rm -rf "$link_probe_dir"
     fail "The C compiler cannot link a test program. Linux needs C development files (glibc startup objects and a compiler runtime) in addition to bundled Clang. Install your distribution's development packages, or on SteamOS run WiiCompiled through the Wheel Wizard Flatpak."
 fi
+# Immutable distros such as Bazzite ship the libstdc++ runtime without its headers, so the bundled
+# toolchain carries a header set to fall back to (see prepare-portable-tools.sh).
+stdcxx_compile_flags=()
+stdcxx_link_flags=()
 if ! "$cxx_bin" "${link_probe_flags[@]}" "$link_probe_dir/probe.cpp" -o "$link_probe_dir/probe-cxx" > "$link_probe_dir/error" 2>&1; then
-    cat "$link_probe_dir/error" >&2
-    rm -rf "$link_probe_dir"
-    fail "The C++ compiler cannot link a test program. Install your distribution's C++ development packages, or on SteamOS run WiiCompiled through the Wheel Wizard Flatpak."
+    bundled_stdcxx=""
+    [[ "$cxx_bin" != */* ]] || bundled_stdcxx=$(dirname "$(dirname "$cxx_bin")")/libstdc++
+    if [[ -n "$bundled_stdcxx" && -f "$bundled_stdcxx/lib/libstdc++.so" ]]; then
+        stdcxx_compile_flags=(-stdlib++-isystem "$bundled_stdcxx/include/c++" -stdlib++-isystem "$bundled_stdcxx/include/target")
+        stdcxx_link_flags=(-L"$bundled_stdcxx/lib")
+    fi
+    if [[ ${#stdcxx_compile_flags[@]} -eq 0 ]] || ! "$cxx_bin" "${link_probe_flags[@]}" "${stdcxx_compile_flags[@]}" \
+            "${stdcxx_link_flags[@]}" "$link_probe_dir/probe.cpp" -o "$link_probe_dir/probe-cxx" >> "$link_probe_dir/error" 2>&1; then
+        cat "$link_probe_dir/error" >&2
+        rm -rf "$link_probe_dir"
+        fail "The C++ compiler cannot link a test program. Install your distribution's C++ development packages, or on SteamOS run WiiCompiled through the Wheel Wizard Flatpak."
+    fi
+    echo "MKWCBUILD: This system has no C++ development headers; using the bundled libstdc++ headers"
 fi
 rm -rf "$link_probe_dir"
 
@@ -521,11 +535,20 @@ if [[ "$cc_bin" == */* ]]; then
     [[ -x "$toolchain_bin/ld.lld" ]] && configure_args+=(-DCMAKE_LINKER="$toolchain_bin/ld.lld")
     configure_args+=(-DCMAKE_ASM_COMPILER="$cc_bin")
 fi
-if [[ -n "$fuse_ld_override" ]]; then
-    # CMAKE_EXE_LINKER_FLAGS is one string that CMake pastes into the shell link command.
-    printf -v fuse_ld_quoted '%q' "$fuse_ld_override"
-    configure_args+=(-DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=$fuse_ld_quoted")
+# CMAKE_CXX_FLAGS and CMAKE_EXE_LINKER_FLAGS are strings that CMake pastes into shell commands.
+exe_linker_flags=""
+if [[ ${#stdcxx_compile_flags[@]} -gt 0 ]]; then
+    printf -v cxx_flags '%q ' "${stdcxx_compile_flags[@]}"
+    configure_args+=(-DCMAKE_CXX_FLAGS="${cxx_flags% }")
+    printf -v exe_linker_flags '%q ' "${stdcxx_link_flags[@]}"
+else
+    configure_args+=(-UCMAKE_CXX_FLAGS)
 fi
+if [[ -n "$fuse_ld_override" ]]; then
+    printf -v fuse_ld_quoted '%q' "$fuse_ld_override"
+    exe_linker_flags+="-fuse-ld=$fuse_ld_quoted"
+fi
+[[ -z "$exe_linker_flags" ]] || configure_args+=(-DCMAKE_EXE_LINKER_FLAGS="${exe_linker_flags% }")
 if [[ -n "$native_prebuilt_dir" ]]; then
     configure_args+=(-DMKW_NATIVE_PREBUILT_DIR="$native_prebuilt_dir" -DMKW_AURORA_DIR="$workspace/aurora-main")
 else
