@@ -1,0 +1,116 @@
+#include "hle/dvd_contract.h"
+
+#include <iostream>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using DvdFstContract::RegisteredFile;
+
+constexpr uint64_t kDiscEnd = UINT64_C(0x118240000);
+constexpr uint64_t kAddressSpace = UINT64_C(4) << 32;
+constexpr uint32_t kLarge = 0xF0000000u;
+
+void Require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+uint64_t Start(const RegisteredFile& file) {
+    return static_cast<uint64_t>(file.discOffsetWords) * 4u;
+}
+
+const DvdFstContract::IndexedEntry& Published(const DvdFstContract::Image& image, const std::string& path) {
+    const auto it = image.pathToEntry.find(DvdFstContract::NormalizeLookupPath(path));
+    Require(it != image.pathToEntry.end(), "missing published entry " + path);
+    return image.entries.at(static_cast<size_t>(it->second));
+}
+
+void SharedHostFileSharesOneExtent() {
+    std::vector<RegisteredFile> files;
+    for (int i = 0; i < 8; ++i) {
+        files.push_back({"pack/kart.szs", "/Race/Kart/k" + std::to_string(i) + ".szs", kLarge, 0});
+    }
+    DvdFstContract::AssignSyntheticExtents(files, kDiscEnd);
+    for (const RegisteredFile& file : files) {
+        Require(file.discOffsetWords != 0 && file.discOffsetWords == files[0].discOffsetWords,
+                "registrations of one host file did not share an extent");
+    }
+    const auto image = DvdFstContract::BuildImage(files);
+    Require(Published(image, "/Race/Kart/k7.szs").discOffsetWords == files[0].discOffsetWords,
+            "the shared extent was not published");
+}
+
+void ReplacedRegistrationsTakeNoSpace() {
+    std::vector<RegisteredFile> files;
+    for (int i = 0; i < 8; ++i) {
+        files.push_back({"layer" + std::to_string(i) + "/Course.szs", "/Race/Course/Course.szs", kLarge, 0});
+    }
+    DvdFstContract::AssignSyntheticExtents(files, kDiscEnd);
+    for (size_t i = 0; i + 1 < files.size(); ++i) {
+        Require(files[i].discOffsetWords == 0, "a replaced registration was given an extent");
+    }
+    Require(Start(files.back()) >= kDiscEnd, "the surviving registration has no extent");
+    const auto image = DvdFstContract::BuildImage(files);
+    const auto& entry = Published(image, "/Race/Course/Course.szs");
+    Require(entry.hostPath == "layer7/Course.szs" && entry.discOffsetWords == files.back().discOffsetWords,
+            "the last registration did not win");
+}
+
+void ContentPastTheAddressSpaceStillBoots() {
+    std::vector<RegisteredFile> files;
+    for (int i = 0; i < 8; ++i) {
+        files.push_back({"pack/big" + std::to_string(i), "/patches/big" + std::to_string(i), kLarge, 0});
+    }
+    files.push_back({"pack/small", "/patches/small", 100, 0});
+    const size_t compact = DvdFstContract::AssignSyntheticExtents(files, kDiscEnd);
+    Require(compact > 0, "no file was reported as compacted");
+
+    std::set<uint32_t> starts;
+    uint64_t previousEnd = 0;
+    for (const RegisteredFile& file : files) {
+        const uint64_t start = Start(file);
+        Require(start >= kDiscEnd && start % 32 == 0 && start < kAddressSpace,
+                "a synthetic extent is outside the disc address space");
+        Require(start >= previousEnd, "synthetic extents overlap");
+        Require(starts.insert(file.discOffsetWords).second, "two files share a start");
+        const bool whole = start + file.size <= kAddressSpace;
+        previousEnd = start + (whole ? file.size : 32u);
+    }
+    Require(Start(files[0]) + kLarge <= kAddressSpace, "the first large file was not placed whole");
+    DvdFstContract::BuildImage(files);
+}
+
+void PlacedFilesKeepTheirOffsets() {
+    std::vector<RegisteredFile> files{
+        {"disc/a", "/a", 0x40, 0x1000},
+        {"disc/b", "/b", 0x10, 0},
+        {"disc/c", "/c", 0, 0},
+        {"disc/d", "/d", 0x21, 0},
+    };
+    DvdFstContract::AssignSyntheticExtents(files, 0x2000);
+    Require(files[0].discOffsetWords == 0x1000, "a real disc offset moved");
+    Require(Start(files[1]) == 0x4040, "the first synthetic extent does not follow the placed files");
+    Require(Start(files[2]) == 0x4060, "an empty file did not get its own extent");
+    Require(Start(files[3]) == 0x4080, "synthetic extents are not packed");
+}
+} // namespace
+
+int main() {
+    int failures = 0;
+    const auto run = [&](const char* name, void (*test)()) {
+        try {
+            test();
+        } catch (const std::exception& error) {
+            std::cerr << "FAILED " << name << ": " << error.what() << '\n';
+            ++failures;
+        }
+    };
+    run("shared host file", SharedHostFileSharesOneExtent);
+    run("replaced registrations", ReplacedRegistrationsTakeNoSpace);
+    run("content past the address space", ContentPastTheAddressSpaceStillBoots);
+    run("placed files", PlacedFilesKeepTheirOffsets);
+    if (failures == 0) std::cout << "dvd contract tests passed\n";
+    return failures == 0 ? 0 : 1;
+}

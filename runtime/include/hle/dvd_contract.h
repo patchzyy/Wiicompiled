@@ -227,6 +227,55 @@ inline Image BuildImage(const std::vector<RegisteredFile>& registrations) {
     return image;
 }
 
+// Gives files without a disc offset synthetic extents past the disc and every placed file.
+// Only the registration BuildImage keeps for a path gets one, and registrations of one host
+// file share it. Word offsets end at 16 GiB: a file that no longer fits whole gets a minimal
+// extent, which still opens and reads through its FST entry but not by absolute offsets into
+// its middle. Returns how many files got a minimal extent.
+inline size_t AssignSyntheticExtents(std::vector<RegisteredFile>& files, uint64_t discEndBytes) {
+    constexpr uint64_t kAlignment = 32;
+    constexpr uint64_t kAddressSpaceBytes = UINT64_C(4) << 32;
+
+    uint64_t nextFreeBytes = discEndBytes;
+    std::map<std::string, size_t> lastByPath;
+    for (size_t i = 0; i < files.size(); ++i) {
+        const RegisteredFile& file = files[i];
+        if (file.discOffsetWords != 0) {
+            nextFreeBytes = std::max(nextFreeBytes, static_cast<uint64_t>(file.discOffsetWords) *
+                                                        UINT64_C(4) + file.size);
+        }
+        lastByPath[NormalizeLookupPath(file.dvdPath)] = i;
+    }
+
+    std::map<std::pair<std::filesystem::path, uint32_t>, uint32_t> sharedOffsets;
+    size_t minimalExtents = 0;
+    for (size_t i = 0; i < files.size(); ++i) {
+        RegisteredFile& file = files[i];
+        if (file.discOffsetWords != 0 || lastByPath[NormalizeLookupPath(file.dvdPath)] != i) {
+            continue;
+        }
+        const auto [shared, inserted] = sharedOffsets.try_emplace({file.hostPath, file.size}, 0);
+        if (!inserted) {
+            file.discOffsetWords = shared->second;
+            continue;
+        }
+
+        nextFreeBytes = (nextFreeBytes + kAlignment - 1) & ~(kAlignment - 1);
+        uint64_t span = std::max<uint64_t>(file.size, 4);
+        if (nextFreeBytes + span > kAddressSpaceBytes) {
+            span = kAlignment;
+            ++minimalExtents;
+        }
+        if (nextFreeBytes + span > kAddressSpaceBytes) {
+            throw std::runtime_error("synthetic disc extents exceed the 32-bit FST word offset range");
+        }
+        file.discOffsetWords = static_cast<uint32_t>(nextFreeBytes / 4u);
+        shared->second = file.discOffsetWords;
+        nextFreeBytes += span;
+    }
+    return minimalExtents;
+}
+
 inline std::optional<GuestPlacement> ReserveBelowArena(uint32_t arenaLo,
                                                         uint32_t arenaHi,
                                                         size_t byteCount) {
