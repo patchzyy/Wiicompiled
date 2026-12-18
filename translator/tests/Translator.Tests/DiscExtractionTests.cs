@@ -385,18 +385,147 @@ public sealed class DiscExtractionTests : IDisposable
         Assert.Equal(prior, Snapshot());
     }
 
-    [Theory]
-    [InlineData(".disc-shell-publication")]
-    [InlineData(".extract-stage-123")]
-    [InlineData(".previous-extraction-123-20260101-120000")]
-    public async Task ShellInterruptionBlocksCliInstallAndLaunchLease(string marker)
+    [Fact]
+    public async Task InstallReclaimsInterruptedMacStagesUnderLease()
     {
         Seed(clean: true);
-        Directory.CreateDirectory(Path.Combine(_root, marker));
+        var old = Path.Combine(_root, ".extract-stage-99999999");
+        var current = Path.Combine(_root, ".shell-extract.aBcd1234");
+        var unrelated = Directory.CreateDirectory(Path.Combine(_root, ".shell-extract.personal")).FullName;
+        File.WriteAllText(Path.Combine(unrelated, "keep"), "unrelated");
         var prior = Snapshot();
+        using (DiscTool.OpenAssets(_root))
+        {
+            Directory.CreateDirectory(Path.Combine(old, "DATA"));
+            Directory.CreateDirectory(Path.Combine(current, "DATA"));
+            Assert.Throws<IOException>(() => DiscTool.OpenAssets(_root));
+            Assert.True(Directory.Exists(current));
+        }
+        using (await DiscTool.WaitForAssetsAsync(_root, new DelegatingInstallReporter(_ => { }), CancellationToken.None))
+        {
+            Assert.False(Directory.Exists(old));
+            Assert.False(Directory.Exists(current));
+            Assert.True(Directory.Exists(unrelated));
+        }
+        Assert.Same(Release, SelectExtracted());
+        Assert.Equal(prior, Snapshot());
+    }
+
+    [Fact]
+    public async Task LegacyStageCleanupWaitsForSurvivingNodtool()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var stage = Directory.CreateDirectory(Path.Combine(_root, ".extract-stage-99999999")).FullName;
+        var tool = Path.Combine(_root, "nodtool");
+        File.Copy("/bin/sleep", tool);
+        using var writer = Process.Start(new ProcessStartInfo(tool, "30") { UseShellExecute = false })!;
+        try
+        {
+            using var lease = DiscTool.OpenAssets(_root);
+            Assert.True(Directory.Exists(stage));
+        }
+        finally
+        {
+            writer.Kill();
+            await writer.WaitForExitAsync();
+        }
+        using (DiscTool.OpenAssets(_root)) { }
+        Assert.False(Directory.Exists(stage));
+    }
+
+    [Theory]
+    [InlineData("main.dol")]
+    [InlineData("StaticR.rel")]
+    [InlineData(".data-manifest")]
+    [InlineData("previous/main.dol")]
+    [InlineData("publication/unrelated")]
+    public void ShellStageWithUnexpectedDirectoryIsPreserved(string name)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(_root, ".shell-extract.personal", name));
+        var file = Path.Combine(directory.FullName, "keep");
+        File.WriteAllText(file, "unrelated");
+        using var lease = DiscTool.OpenAssets(_root);
+        Assert.True(File.Exists(file));
+    }
+
+    [Fact]
+    public void LiveMacExtractionBlocksRecovery()
+    {
+        var stage = Directory.CreateDirectory(Path.Combine(_root, $".extract-stage-{Environment.ProcessId}"));
         Assert.Throws<IOException>(() => DiscTool.OpenAssets(_root));
-        Assert.Throws<IOException>(() => SelectExtracted());
-        await Assert.ThrowsAsync<IOException>(() => Extract("success"));
+        Assert.True(Directory.Exists(stage.FullName));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LegacyMacBackupRestoresWithoutMixingReleases(bool publishedData)
+    {
+        Seed(clean: true);
+        var data = Path.Combine(_root, "DATA");
+        var prior = Snapshot();
+        var backup = Directory.CreateDirectory(Path.Combine(_root, ".previous-extraction-99999999-20260101-120000")).FullName;
+        Directory.Move(data, Path.Combine(backup, "DATA"));
+        File.Move(Path.Combine(_root, "main.dol"), Path.Combine(backup, "main.dol"));
+        if (publishedData)
+        {
+            File.Move(Path.Combine(_root, "StaticR.rel"), Path.Combine(backup, "StaticR.rel"));
+            Directory.CreateDirectory(Path.Combine(data, "sys"));
+            File.WriteAllText(Path.Combine(data, "sys", "main.dol"), "other release");
+            File.WriteAllText(Path.Combine(_root, ".data-manifest"), "new");
+        }
+        Assert.Same(Release, SelectExtracted());
+        Assert.Equal(prior, Snapshot());
+        Assert.False(Directory.Exists(backup));
+    }
+
+    [Theory]
+    [InlineData("sys/main.dol")]
+    [InlineData("files/rel/StaticR.rel")]
+    public void DisjointLegacyBackupWithMismatchedBinariesPreservesBothCopies(string binary)
+    {
+        Seed(clean: true);
+        var embedded = Path.Combine(_root, "DATA", binary);
+        Directory.CreateDirectory(Path.GetDirectoryName(embedded)!);
+        File.WriteAllText(embedded, "different");
+        File.WriteAllText(Path.Combine(_root, ".data-manifest"), "restored");
+        var backup = Directory.CreateDirectory(Path.Combine(_root, ".previous-extraction-99999999-20260101-120000")).FullName;
+        foreach (var name in new[] { "main.dol", "StaticR.rel" })
+            File.Move(Path.Combine(_root, name), Path.Combine(backup, name));
+        var prior = Snapshot();
+        var error = Assert.Throws<IOException>(() => SelectExtracted());
+        Assert.Contains(backup, error.Message);
+        Assert.Equal(prior, Snapshot());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InterruptedShellRollbackPreservesRestoredData(bool restoredManifest)
+    {
+        Seed(clean: true);
+        File.WriteAllText(Path.Combine(_root, ".data-manifest"), "original");
+        var prior = Snapshot();
+        var backup = Directory.CreateDirectory(Path.Combine(_root, ".previous-extraction-99999999-20260101-120000")).FullName;
+        foreach (var name in new[] { ".data-manifest", "main.dol", "StaticR.rel" })
+        {
+            if (restoredManifest && name == ".data-manifest") continue;
+            File.Move(Path.Combine(_root, name), Path.Combine(backup, name));
+        }
+        Assert.Same(Release, SelectExtracted());
+        Assert.Equal(prior, Snapshot());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("10x0")]
+    public void InvalidShellJournalBlocksCliWithoutChangingAssets(string? bits)
+    {
+        Seed(clean: true);
+        var journal = Directory.CreateDirectory(Path.Combine(_root, ".disc-shell-publication")).FullName;
+        if (bits is not null) File.WriteAllText(Path.Combine(journal, "originals"), bits);
+        var prior = Snapshot();
+        Assert.Throws<InvalidDataException>(() => SelectExtracted());
         Assert.Equal(prior, Snapshot());
     }
 
@@ -568,10 +697,12 @@ public sealed class DiscExtractionTests : IDisposable
         Assert.Equal(prior, Snapshot());
     }
 
-    [Fact]
-    public async Task ShellRecoversPartialOriginalsAtEveryPublicationBoundary()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ShellJournalRestoresPartialOriginalsAtEveryPublicationBoundary(bool useCli)
     {
-        if (OperatingSystem.IsWindows()) return;
+        if (!useCli && OperatingSystem.IsWindows()) return;
         string[] names = ["DATA", ".data-manifest", "main.dol", "StaticR.rel"];
         File.WriteAllText(Path.Combine(_root, "image"), "disc");
         for (var mask = 0; mask < 16; mask++)
@@ -598,9 +729,7 @@ public sealed class DiscExtractionTests : IDisposable
                 }
                 if (moves > 2 * i + 1) WriteEntry(live, names[i], "new");
             }
-            var result = await RunShell();
-            Assert.NotEqual(0, result.Code);
-            Assert.Contains("nodtool could not read", result.Error);
+            await RecoverShellJournal(useCli);
             Assert.Equal(prior, Snapshot());
         }
 
@@ -634,10 +763,12 @@ public sealed class DiscExtractionTests : IDisposable
         Assert.Equal(prior, Snapshot());
     }
 
-    [Fact]
-    public async Task ShellCommittedJournalRetainsNewAssets()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ShellCommittedJournalRetainsNewAssets(bool useCli)
     {
-        if (OperatingSystem.IsWindows()) return;
+        if (!useCli && OperatingSystem.IsWindows()) return;
         Seed(clean: true);
         File.WriteAllText(Path.Combine(_root, "image"), "disc");
         File.WriteAllText(Path.Combine(_root, ".data-manifest"), "new");
@@ -646,10 +777,23 @@ public sealed class DiscExtractionTests : IDisposable
         File.WriteAllText(Path.Combine(journal, "originals"), "1111");
         File.WriteAllText(Path.Combine(journal, "committed"), "");
         File.WriteAllText(Path.Combine(journal, "main.dol"), "old");
-        var result = await RunShell();
-        Assert.Contains("nodtool could not read", result.Error);
+        await RecoverShellJournal(useCli);
         Assert.Equal("dol", File.ReadAllText(Path.Combine(_root, "main.dol")));
         Assert.False(Directory.Exists(journal));
+    }
+
+    private async Task RecoverShellJournal(bool useCli)
+    {
+        if (useCli)
+        {
+            using var lease = DiscTool.OpenAssets(_root);
+        }
+        else if (!OperatingSystem.IsWindows())
+        {
+            var result = await RunShell();
+            Assert.NotEqual(0, result.Code);
+            Assert.Contains("nodtool could not read", result.Error);
+        }
     }
 
     [UnsupportedOSPlatform("windows")]
