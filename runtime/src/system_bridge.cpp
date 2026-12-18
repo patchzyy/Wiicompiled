@@ -711,11 +711,11 @@ std::string SystemBridge::NullDereferenceNote() {
         return {};
     }
     std::ostringstream note;
-    note << "Before this, the game " << (access.isWrite ? "wrote" : "read")
+    note << "Earlier in this session the game " << (access.isWrite ? "wrote" : "read")
          << " through a NULL pointer (guest address 0x" << std::hex << std::uppercase
          << access.address << " in function 0x" << access.activeFunction << ", LR 0x" << access.lr
-         << "). Real hardware stops there, so a missing object, usually from a failed heap "
-            "allocation or a missing file, is the most likely cause.";
+         << "). Real hardware stops there. It may be unrelated, but a missing object, usually from "
+            "a failed heap allocation or a missing file, is a common cause of crashes like this.";
     return note.str();
 }
 

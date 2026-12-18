@@ -280,11 +280,10 @@ void ReportMissingIndirectJumpTarget(uint32_t target, CpuContext* cpu) {
     std::ostringstream message;
     message << "The game stopped because an indirect jump targeted guest address 0x"
             << std::hex << target
-            << ", but that address is not a registered translated function.\n\n";
+            << ", but that address is not a registered translated function.\n\n"
+            << "The translator may have missed a switch/jump-table target.";
     if (const std::string note = SystemBridge::NullDereferenceNote(); !note.empty()) {
-        message << note;
-    } else {
-        message << "The translator may have missed a switch/jump-table target.";
+        message << "\n\n" << note;
     }
     // Same artifact set as RuntimeCrash::FatalMissingGuestTarget, which is this
     // path's sibling for indirect *calls*: MarkFatalErrorReported below stops the

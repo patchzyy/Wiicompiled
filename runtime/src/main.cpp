@@ -1042,11 +1042,12 @@ void WriteCrashArtifacts(std::string_view reason, std::string_view extraDetails,
             << std::hex << target
             << ", but that function was not translated or registered.\n\n"
             << "Caller LR: 0x" << (cpu ? cpu->lr : 0u);
-    if (const std::string note = SystemBridge::NullDereferenceNote(); !note.empty()) {
-        message << "\n\n" << note;
-    } else if (target == 0) {
+    if (target == 0) {
         message << "\n\nA jump to address 0 usually means a virtual call through a bad "
                    "object pointer; the crash log heuristics have details.";
+    }
+    if (const std::string note = SystemBridge::NullDereferenceNote(); !note.empty()) {
+        message << "\n\n" << note;
     }
     WriteCrashArtifacts("missing_target", message.str(), &target);
     ShowRuntimeFatalPopup("Missing translated function", message.str());
