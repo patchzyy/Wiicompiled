@@ -449,8 +449,10 @@ internal static partial class SelfTests
     private static void TestCancelKillsOrphanedDescendants()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        // The first ping holds cmd for a second, so the orphan starts after cmd is in its job.
+        var ping = Path.Combine(Environment.SystemDirectory, "PING.EXE");
         var run = ProcessRunner.RunAsync(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-            ["/c", "start", "/b", Path.Combine(Environment.SystemDirectory, "PING.EXE"), "-n", "20", "127.0.0.1"],
+            ["/c", ping, "-n", "2", "127.0.0.1", ">nul", "&", "start", "/b", ping, "-n", "20", "127.0.0.1"],
             null, cancel.Token);
         if (!run.ContinueWith(_ => { }).Wait(TimeSpan.FromSeconds(12)))
             throw new Exception("Cancelling left an orphaned child holding the run open.");

@@ -1702,6 +1702,7 @@ int RuntimeMain(int argc, char** argv) {
         std::string backend = RuntimeConfigFile::GraphicsApi("auto");
 #if defined(_WIN32)
         const std::filesystem::path vulkanInitMarker = GraphicsInitMarkerPath();
+        bool keepVulkanInitMarker = false;
         if (backend == "vulkan") {
             std::error_code markerError;
             if (std::filesystem::exists(vulkanInitMarker, markerError)) {
@@ -1709,6 +1710,8 @@ int RuntimeMain(int argc, char** argv) {
                 // This start uses auto even if the setting could not be saved.
                 if (!FallBackFromVulkan("did not finish starting last time")) {
                     RT_LOG(RT_TAG_RUNTIME) << "could not save video.graphics_api=\"auto\"" << std::endl;
+                    // Kept so the next start falls back again instead of retrying Vulkan.
+                    keepVulkanInitMarker = true;
                 }
                 backend = "auto";
             }
@@ -1716,7 +1719,7 @@ int RuntimeMain(int argc, char** argv) {
         if (backend == "vulkan") {
             std::ofstream(vulkanInitMarker, std::ios::out | std::ios::trunc).close();
             g_explicitVulkan.store(true);
-        } else {
+        } else if (!keepVulkanInitMarker) {
             std::error_code markerError;
             std::filesystem::remove(vulkanInitMarker, markerError);
         }
