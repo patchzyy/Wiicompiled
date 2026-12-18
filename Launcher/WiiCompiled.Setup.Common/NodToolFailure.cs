@@ -18,7 +18,12 @@ public static partial class NodToolFailure
     /// A damaged image gets <see cref="DamagedImageMessage"/>, with nodtool's own explanation kept as the
     /// inner exception for the log; anything else is <paramref name="summary"/> followed by that explanation.
     /// </summary>
-    public static InvalidDataException Create(string summary, string output, string imagePath)
+    public static InvalidDataException Create(string summary, string output, string imagePath) =>
+        Create(summary, output, imagePath, (message, inner) => new InvalidDataException(message, inner));
+
+    /// <summary>The same, as the exception type the caller already throws for a failed nodtool run.</summary>
+    public static T Create<T>(string summary, string output, string imagePath, Func<string, Exception?, T> make)
+        where T : Exception
     {
         var detail = Detail(output, imagePath);
         // The file name ("... (compressed).rvz") says nothing about damage.
@@ -26,8 +31,8 @@ public static partial class NodToolFailure
             ? detail
             : detail.Replace(Path.GetFileName(imagePath), "", StringComparison.OrdinalIgnoreCase);
         if (!LooksDamaged(symptoms))
-            return new InvalidDataException($"{summary} {detail}".Trim());
-        var exception = new InvalidDataException(DamagedImageMessage, new IOException("nodtool: " + detail));
+            return make($"{summary} {detail}".Trim(), null);
+        var exception = make(DamagedImageMessage, new IOException("nodtool: " + detail));
         exception.Data[DamagedMarker] = true;
         return exception;
     }
