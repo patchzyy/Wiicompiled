@@ -148,6 +148,20 @@ extern "C" uint32_t OS__ExceptionInit_801a00e0(uint32_t r3, uint32_t r4, uint32_
                   << " r6=" << r6 << " r7=" << r7 << " r8=" << r8 << " r20=" << r20 << std::endl;
         RT_LOG(RT_TAG_OS) << "OSExceptionInit: skipped exception vector setup" << std::endl;
     });
+
+    // The vectors are skipped, but the handler table is still set up so
+    // __OSGetExceptionHandler and __OSSetExceptionHandler use OSExceptionTable.
+    constexpr uint32_t kExceptionTableAddr = 0x80003000u;
+    constexpr uint32_t kExceptionCount = 15;
+    try {
+        const uint32_t defaultHandler = MKW_GADDR(801a0448);
+        for (uint32_t i = 0; i < kExceptionCount; ++i) {
+            ::Memory::Write32(kExceptionTableAddr + i * 4, defaultHandler);
+        }
+        ::Memory::Write32(MKW_GADDR(80386868), kExceptionTableAddr);
+    } catch (const ::Memory::AccessViolation& e) {
+        LogMemoryError(RT_TAG_OS, "OS__ExceptionInit_801a00e0", e);
+    }
     return 0;
 }
 

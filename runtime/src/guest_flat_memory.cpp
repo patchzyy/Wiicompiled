@@ -1,6 +1,7 @@
 #include "guest_flat_memory.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -190,6 +191,15 @@ std::atomic<uint32_t> g_countEfb{0};
 std::atomic<uint32_t> g_countXGuard{0};
 std::atomic<uint32_t> g_countUnmapped{0};
 std::atomic<uint32_t> g_countUnmappedRegions{0};
+std::atomic<uint32_t> g_countNullDereferences{0};
+
+// State of each 4 KiB page of [0, kNullGuardSize) in the guest view. A trapping page is opened on
+// its first fault so the access behaves as before; the first fault overall is kept for crash reports.
+enum class NullGuard : uint8_t { Off, Trapping, Opened };
+std::array<NullGuard, kNullGuardSize / kGuestPageSize> g_nullGuardPages{};
+bool g_nullGuardArmed = false;
+std::atomic<bool> g_haveNullDereference{false};
+NullDereference g_firstNullDereference;
 
 // Full register dumps for the first few committed regions. The one-line record
 // below is emitted for every region regardless; the dump is what the historical
@@ -486,6 +496,24 @@ void ApplyExecutableProtectionLocked() {
     }
 }
 
+// Traps the guest view of the low physical MEM1 pages. Translated code only reaches them through
+// a NULL pointer; native code reads physical memory through the host view, which stays open.
+void ApplyNullGuardLocked() {
+    if (!g_nullGuardArmed || g_base == nullptr || RequiresCheckedAccess()) return;
+    const bool mapped = std::any_of(MappedRegions().begin(), MappedRegions().end(),
+                                    [](const MappedRegion& region) {
+                                        return region.guestBase == 0 &&
+                                               region.mappedSize >= kNullGuardSize;
+                                    });
+    if (!mapped) return;
+    for (size_t page = 0; page < g_nullGuardPages.size(); ++page) {
+        if (g_nullGuardPages[page] == NullGuard::Trapping) continue;
+        if (ProtectGuestRange(page * kHostPageSize, kHostPageSize, kProtNone)) {
+            g_nullGuardPages[page] = NullGuard::Trapping;
+        }
+    }
+}
+
 bool SameLayout(const std::vector<RegionRequest>& lhs, const std::vector<RegionRequest>& rhs) {
     if (lhs.size() != rhs.size()) return false;
     for (size_t index = 0; index < lhs.size(); ++index) {
@@ -578,6 +606,26 @@ void ReportFatalGuestFault(const char* category, uint32_t guestAddress, bool isW
     std::abort();
 }
 
+void ReportNullDereference(uint32_t guestAddress, bool isWrite, bool first) {
+    RT_LOG(RT_TAG_MEMORY) << "WARNING guest NULL pointer dereference: " << (isWrite ? "write" : "read")
+              << " at 0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0')
+              << guestAddress << std::setfill(' ') << " active=0x"
+              << RecompMod::CurrentTranslatedExecutionAddress();
+    if (auto* cpu = TryGetCpuContext()) {
+        std::cerr << " pc=0x" << cpu->pc << " lr=0x" << cpu->lr << " r1=0x" << cpu->gpr[1];
+    }
+    std::cerr << std::dec << std::nouppercase
+              << ". Real hardware stops here; the access was allowed so the game behaves as before."
+              << std::endl;
+    if (first) {
+        if (auto* cpu = TryGetCpuContext()) {
+            RT_LOG(RT_TAG_MEMORY) << "===== DUMPING CPU STATE (NULL dereference) =====" << std::endl;
+            SystemBridge::DumpCpuState(cpu);
+        }
+    }
+    std::cerr.flush();
+}
+
 // Logged once per newly committed 64 KiB block since a silent commit would hide a wild guest pointer bug.
 // Called with StateMutex() released so the register dump (which reads guest memory) can't deadlock against it.
 void ReportUnmappedCommit(uint32_t guestAddress, uint64_t blockBase, bool isWrite,
@@ -636,6 +684,7 @@ void Initialize(const std::vector<RegionRequest>& regions) {
         DeferredRanges().clear();
         ZeroMappedStorage();
         ApplyExecutableProtectionLocked();
+        ApplyNullGuardLocked();
         return;
     }
 
@@ -713,6 +762,7 @@ void Initialize(const std::vector<RegionRequest>& regions) {
     }
 
     ApplyExecutableProtectionLocked();
+    ApplyNullGuardLocked();
 #if defined(_WIN32)
     InstallVectoredHandler();
 #endif
@@ -789,13 +839,31 @@ FaultCounters Counters() {
     counters.xguard = g_countXGuard.load(std::memory_order_relaxed);
     counters.unmapped = g_countUnmapped.load(std::memory_order_relaxed);
     counters.unmappedRegions = g_countUnmappedRegions.load(std::memory_order_relaxed);
+    counters.nullDereferences = g_countNullDereferences.load(std::memory_order_relaxed);
     return counters;
+}
+
+void ArmNullGuard() {
+    std::lock_guard<std::mutex> lock(StateMutex());
+    g_nullGuardArmed = true;
+    ApplyNullGuardLocked();
+}
+
+bool FirstNullDereference(NullDereference& out) noexcept {
+    if (!g_haveNullDereference.load(std::memory_order_acquire)) return false;
+    out = g_firstNullDereference;
+    return true;
 }
 
 void LogFaultSummary() noexcept {
     static std::atomic<bool> reported{false};
     if (reported.exchange(true, std::memory_order_relaxed)) return;
     const FaultCounters counters = Counters();
+    if (counters.nullDereferences != 0) {
+        RT_LOG(RT_TAG_MEMORY) << "WARNING shutdown summary: the game accessed memory through a NULL "
+                  "pointer on " << counters.nullDereferences << " distinct 4 KiB pages; search the "
+                  "log for '[" RT_TAG_MEMORY "] WARNING guest NULL pointer dereference'." << std::endl;
+    }
     if (counters.unmapped == 0) {
         RT_LOG(RT_TAG_MEMORY) << "shutdown summary: no unmapped guest touches (efb="
                   << counters.efb << " xguard=" << counters.xguard << " mmio=" << counters.mmio
@@ -893,7 +961,42 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
         }
     }
 
-    // 3) MMIO. PAGE_NOACCESS makes both directions faults: a write has no backing device (including a GPU
+    // 3) NULL pointer: open the page and let the access through, as it was before the guard.
+    if (guestAddress < kNullGuardSize) {
+        bool opened = false;
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lock(StateMutex());
+            const uint32_t page = guestAddress / kHostPageSize;
+            if (g_nullGuardPages[page] == NullGuard::Opened) {
+                // Another thread opened it between the fault and this lock.
+                return true;
+            }
+            if (g_nullGuardPages[page] == NullGuard::Trapping &&
+                ProtectGuestRange(static_cast<uint64_t>(page) * kHostPageSize, kHostPageSize,
+                                  kProtReadWrite)) {
+                g_nullGuardPages[page] = NullGuard::Opened;
+                opened = true;
+                if (!g_haveNullDereference.load(std::memory_order_relaxed)) {
+                    first = true;
+                    NullDereference record;
+                    record.address = guestAddress;
+                    record.isWrite = isWrite;
+                    record.activeFunction = RecompMod::CurrentTranslatedExecutionAddress();
+                    if (auto* cpu = TryGetCpuContext()) record.lr = cpu->lr;
+                    g_firstNullDereference = record;
+                    g_haveNullDereference.store(true, std::memory_order_release);
+                }
+            }
+        }
+        if (opened) {
+            g_countNullDereferences.fetch_add(1, std::memory_order_relaxed);
+            ReportNullDereference(guestAddress, isWrite, first);
+            return true;
+        }
+    }
+
+    // 4) MMIO. PAGE_NOACCESS makes both directions faults: a write has no backing device (including a GPU
     //    FIFO store the translator failed to lower), and a read would have to invent a register value;
     //    answering zero would turn a missing device into a silent hang, so both are reported instead.
     if (IsMmio(guestAddress)) {
@@ -923,7 +1026,7 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
         return true;
     }
 
-    // 4) Unmapped address: commit the block on demand (reproducing the old zero-fill sparse-map behavior)
+    // 5) Unmapped address: commit the block on demand (reproducing the old zero-fill sparse-map behavior)
     //    and report it, since a commit here means a wild guest pointer that would otherwise walk over silently.
     const uint64_t blockBase = static_cast<uint64_t>(guestAddress) & ~(kAllocationGranularity - 1u);
     g_countUnmapped.fetch_add(1, std::memory_order_relaxed);

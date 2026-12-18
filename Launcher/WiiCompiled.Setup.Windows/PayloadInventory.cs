@@ -192,7 +192,10 @@ internal sealed class PayloadInventory
     {
         if (!relative.StartsWith(InstalledLayout.WorkspaceEntryPrefix, StringComparison.Ordinal)) return false;
         var top = relative[InstalledLayout.WorkspaceEntryPrefix.Length..].Split('/')[0];
-        return WorkspaceCacheDirectories.Contains(top, StringComparer.OrdinalIgnoreCase);
+        // LocalBuild.ps1 renames a cache it cannot delete yet to <cache>.old-<time>.
+        return WorkspaceCacheDirectories.Any(cache =>
+            top.Equals(cache, StringComparison.OrdinalIgnoreCase) ||
+            top.StartsWith(cache + ".old-", StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>

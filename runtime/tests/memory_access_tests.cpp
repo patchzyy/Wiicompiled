@@ -1165,6 +1165,27 @@ void TestWrapUnmapped() {
             "near-MMIO stores bypassed flat memory");
 #endif
 }
+// Runs in its own process: once armed, every translated access below 64 KiB traps first.
+void TestNullGuard() {
+#if !defined(__APPLE__)
+    if (GuestFlat::RequiresCheckedAccess()) return;
+    Memory::Write32(0x38u, 0x97DC0000u);
+    GuestFlat::NullDereference first;
+    Require(!GuestFlat::FirstNullDereference(first), "a NULL dereference was recorded before the guard was armed");
+    GuestFlat::ArmNullGuard();
+    Memory::Write32(0x1004u, 0x11223344u);
+    Require(Memory::Read32(0x1004u) == 0x11223344u, "native access through the host view was trapped");
+    Require(GuestFlat::HandleAccessViolation(MKW_FLAT_GUEST_BASE + 0x38u, false), "a NULL read was not handled");
+    Require(GuestFlat::FirstNullDereference(first) && first.address == 0x38u && !first.isWrite,
+            "the NULL read was not recorded");
+    Require(MemoryInline::FlatRead32(0x38u) == 0x97DC0000u, "the NULL read did not see the memory behind it");
+    Require(GuestFlat::HandleAccessViolation(MKW_FLAT_GUEST_BASE + 0x2008u, true),
+            "a NULL write on another page was not handled");
+    Require(GuestFlat::FirstNullDereference(first) && first.address == 0x38u,
+            "a later NULL dereference replaced the first");
+    Require(GuestFlat::Counters().nullDereferences == 2u, "each trapping page must be reported once");
+#endif
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1180,10 +1201,16 @@ int main(int argc, char** argv) {
             Memory::Reset();
             return 0;
         }
+        if (selection == "null-guard") {
+            Memory::Init(TestConfig());
+            TestNullGuard();
+            Memory::Reset();
+            return 0;
+        }
         Memory::Init(TestConfig());
         Require(selection == "all" || selection == "ranges" || selection == "single-loads" ||
                     selection == "deferred-endpoint" || selection == "stores",
-                "expected all, ranges, single-loads, deferred-endpoint, stores or wrap-unmapped");
+                "expected all, ranges, single-loads, deferred-endpoint, stores, wrap-unmapped or null-guard");
         if (selection == "all" || selection == "ranges") {
             TestStackGprs();
             TestStackReads();

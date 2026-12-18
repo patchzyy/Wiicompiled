@@ -707,6 +707,14 @@ inline bool SetDisplayMode(std::string value) {
     return WriteSetting("video", "display_mode", FormatString(value));
 }
 
+inline bool SetGraphicsApi(std::string value) {
+    if (!IsSupportedGraphicsApi(value)) {
+        return false;
+    }
+    Mutable().graphicsApi = value;
+    return WriteSetting("video", "graphics_api", FormatString(value));
+}
+
 inline bool SetSkipUnreadyPipelines(bool value) {
     Mutable().skipUnreadyPipelines = value;
     return WriteSetting("video", "skip_unready_pipelines", value ? "true" : "false");

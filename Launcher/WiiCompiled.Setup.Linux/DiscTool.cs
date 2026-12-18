@@ -105,8 +105,8 @@ internal static class DiscTool
     {
         var (exitCode, stdout, stderr) = await RunAsync(nodTool, ["info", isoPath], cancellationToken);
         if (exitCode != 0)
-            throw new InvalidOperationException(
-                $"nodtool could not read this disc image (exit {exitCode}): {stderr}{stdout}".Trim());
+            throw NodToolFailure.Create($"nodtool could not read this disc image (exit {exitCode}):",
+                stderr + "\n" + stdout, isoPath);
         return stdout;
     }
 
@@ -160,8 +160,7 @@ internal static class DiscTool
             });
         });
         if (exitCode != 0)
-            throw new InvalidOperationException(
-                $"nodtool extract {isoPath} failed (exit {exitCode}): {stderr}{stdout}");
+            throw NodToolFailure.Create($"nodtool extract failed (exit {exitCode}):", stderr + "\n" + stdout, isoPath);
     }
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> RunAsync(

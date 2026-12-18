@@ -89,6 +89,39 @@ function Get-MkwPhysicalMemoryGiB {
     return [math]::Max(1, [math]::Floor($bytes / 1GB))
 }
 
+function Remove-LocalBuildDirectory([string]$Path) {
+    <#
+    Deletes a build directory that the tools of a just-cancelled build may still hold for a moment.
+    If it stays locked it is renamed aside so this build can go on, and a later run deletes it.
+    The workspace integrity checks skip such <cache>.old-* folders.
+    #>
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $parent = Split-Path -Parent $full
+    $leaf = Split-Path -Leaf $full
+    $stalePattern = '^' + [regex]::Escape($leaf) + '\.old-\d{17}$'
+    foreach ($stale in @(Get-ChildItem -LiteralPath $parent -Directory -Filter "$leaf.old-*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match $stalePattern })) {
+        Remove-Item -LiteralPath $stale.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (-not (Test-Path -LiteralPath $full)) { return }
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop
+            return
+        } catch {
+            if ($attempt -ge 10) { break }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    $aside = "$full.old-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))"
+    try {
+        [IO.Directory]::Move($full, $aside)
+    } catch {
+        throw "Cannot remove $full because another process is still using it. Close any running build tools or restart the PC, then try again. ($($_.Exception.Message))"
+    }
+    Write-Host "MKWCBUILD: $leaf was still in use; moved it aside to delete later"
+}
+
 function Reset-LocalDirectory([string]$Path) {
     $full = [IO.Path]::GetFullPath($Path)
     $root = [IO.Path]::GetFullPath($Workspace).TrimEnd('\') + '\'
@@ -106,7 +139,7 @@ function Reset-LocalDirectory([string]$Path) {
         -not $full.StartsWith($installRoot, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing to reset a directory outside the local build workspace: $full"
     }
-    if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Recurse -Force }
+    Remove-LocalBuildDirectory $full
     [IO.Directory]::CreateDirectory($full) | Out-Null
 }
 
@@ -243,7 +276,7 @@ try {
             Write-Host 'MKWCBUILD: A clean build was requested; discarding every translation and build cache'
             Reset-LocalDirectory $generated
             if (Test-Path -LiteralPath $baseManifestDir) { Remove-Item -LiteralPath $baseManifestDir -Recurse -Force }
-            if (Test-Path -LiteralPath $build) { Remove-Item -LiteralPath $build -Recurse -Force }
+            Remove-LocalBuildDirectory $build
         }
 
         # Reused only when its exact inputs match, its artifacts survived, and (for a modded build) it
@@ -515,7 +548,7 @@ try {
                 Write-Host 'MKWCBUILD: Reusing the incremental native build directory'
             } else {
                 Write-Host 'MKWCBUILD: The native build cache does not belong to this toolchain; rebuilding from scratch'
-                Remove-Item -LiteralPath $build -Recurse -Force
+                Remove-LocalBuildDirectory $build
             }
         }
         Invoke-Checked $cmake $configure 'Configuring the bundled native toolchain' -StepId 'configure-native'
