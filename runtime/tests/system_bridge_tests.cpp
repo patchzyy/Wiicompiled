@@ -1,4 +1,5 @@
 #include "abi_bridge.h"
+#include "guest_flat_memory.h"
 #include "system_bridge.h"
 #include "memory_slow_test_support.h"
 #include "recomp_mod_loader.h"
@@ -42,6 +43,9 @@ uint32_t MemoryInline::Read32Slow(uint32_t address) {
     return found->second;
 }
 void MemoryInline::Write32Slow(uint32_t address, uint32_t value) { g_words[address] = value; }
+
+void GuestFlat::ArmNullGuard() {}
+bool GuestFlat::FirstNullDereference(NullDereference&) noexcept { return false; }
 
 namespace RecompMod {
 const std::vector<MemoryReservation>& MemoryReservations() {
