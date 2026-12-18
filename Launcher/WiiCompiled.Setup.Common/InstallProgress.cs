@@ -105,6 +105,16 @@ public static class InstallFailureCodes
     /// setup again (<c>--silent</c>) repairs it; product repair alone fails the same way every time.
     /// </summary>
     public const string ToolkitIntegrity = "toolkit-integrity";
+
+    /// <summary>
+    /// The selected disc image could not be read or decompressed. Verifying or redumping it fixes this;
+    /// retrying with the same file fails the same way.
+    /// </summary>
+    public const string DamagedDiscImage = "damaged-disc-image";
+
+    /// <summary>The code a failure carries, if it has one.</summary>
+    public static string? For(Exception exception) =>
+        NodToolFailure.IsDamagedImage(exception) ? DamagedDiscImage : null;
 }
 
 /// <summary>Plain-text console reporting for a run without <c>--progress-json</c>.</summary>

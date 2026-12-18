@@ -70,7 +70,8 @@ internal static class Program
         catch (Exception ex)
         {
             Console.Error.WriteLine($"error: {ex.Message}");
-            (reporter as NdjsonInstallReporter)?.Failure(ex.Message);
+            if (ex.InnerException is { } cause) Console.Error.WriteLine($"cause: {cause.Message}");
+            (reporter as NdjsonInstallReporter)?.Failure(ex.Message, InstallFailureCodes.For(ex));
             return 1;
         }
     }

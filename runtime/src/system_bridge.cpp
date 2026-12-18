@@ -20,6 +20,7 @@
 
 
 #include "abi_bridge.h"
+#include "guest_flat_memory.h"
 #include "memory.h"
 #include "ppc_runtime.h"
 #include "recomp_mod_loader.h"
@@ -500,6 +501,7 @@ void WriteGuestThreads(std::ostream& os) {
 void SystemBridge::Initialize() {
     const auto memoryConfig = Memory::Config::WiiDefaults();
     Memory::Init(memoryConfig);
+    GuestFlat::ArmNullGuard();
 
     SeedLowMemDefaults(memoryConfig);
 
@@ -703,8 +705,25 @@ void SystemBridge::WriteGuestMemoryExcerpts(std::ostream& os, const CpuContext* 
     os << "[memory] " << windows.Count() << " windows (limit " << kExcerptMaxWindows << ")" << std::endl;
 }
 
+std::string SystemBridge::NullDereferenceNote() {
+    GuestFlat::NullDereference access;
+    if (!GuestFlat::FirstNullDereference(access)) {
+        return {};
+    }
+    std::ostringstream note;
+    note << "Earlier in this session the game " << (access.isWrite ? "wrote" : "read")
+         << " through a NULL pointer (guest address 0x" << std::hex << std::uppercase
+         << access.address << " in function 0x" << access.activeFunction << ", LR 0x" << access.lr
+         << "). Real hardware stops there. It may be unrelated, but a missing object, usually from "
+            "a failed heap allocation or a missing file, is a common cause of crashes like this.";
+    return note.str();
+}
+
 void SystemBridge::DumpCrashHeuristics(std::ostream& os, const CpuContext* cpu,
                                        const uint32_t* missingGuestTarget) {
+    if (const std::string note = NullDereferenceNote(); !note.empty()) {
+        os << "[runtime] " << note << std::endl;
+    }
     if (!cpu) {
         return;
     }

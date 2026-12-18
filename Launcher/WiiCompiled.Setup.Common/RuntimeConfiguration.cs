@@ -98,7 +98,7 @@ public static class RuntimeConfiguration
 
     private static void SetPath(string configPath, string key, string value)
     {
-        var document = Parse(File.Exists(configPath) ? File.ReadAllText(configPath) : DefaultConfig);
+        var document = TryLoad(configPath) ?? SetAsideUnreadable(configPath);
         var section = new[] { "paths" };
         var newValue = new StringValueSyntax(FormatPathValue(configPath, value));
         if (Find(document, section, key) is { } existing)
@@ -149,6 +149,17 @@ public static class RuntimeConfiguration
     }
 
     private const string DefaultConfig = "# WiiCompiled user configuration\n\n";
+
+    /// <summary>
+    /// A fresh document to replace a missing or unparseable file. An unparseable one (for example
+    /// zero-filled by an unclean shutdown) is kept beside it as <c>.corrupt</c> rather than lost.
+    /// </summary>
+    private static DocumentSyntax SetAsideUnreadable(string configPath)
+    {
+        if (File.Exists(configPath))
+            File.Copy(configPath, configPath + ".corrupt", overwrite: true);
+        return Parse(DefaultConfig);
+    }
 
     private sealed record Entry(
         KeyValueSyntax Item, SyntaxList<KeyValueSyntax> Items, TableSyntax? Table, KeyValueSyntax? Previous);

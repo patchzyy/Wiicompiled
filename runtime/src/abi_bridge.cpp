@@ -282,6 +282,9 @@ void ReportMissingIndirectJumpTarget(uint32_t target, CpuContext* cpu) {
             << std::hex << target
             << ", but that address is not a registered translated function.\n\n"
             << "The translator may have missed a switch/jump-table target.";
+    if (const std::string note = SystemBridge::NullDereferenceNote(); !note.empty()) {
+        message << "\n\n" << note;
+    }
     // Same artifact set as RuntimeCrash::FatalMissingGuestTarget, which is this
     // path's sibling for indirect *calls*: MarkFatalErrorReported below stops the
     // atexit reporter, so the crash log has to be written here.

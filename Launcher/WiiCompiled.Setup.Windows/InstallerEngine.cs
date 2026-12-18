@@ -881,7 +881,7 @@ internal sealed class InstallerEngine
             line => { if (!string.IsNullOrWhiteSpace(line)) _reporter.Diagnostic(line); },
             cancellationToken);
         if (extraction.ExitCode != 0)
-            throw new InvalidDataException("Game extraction failed. " + extraction.CombinedOutput.Trim());
+            throw NodToolFailure.Create("Game extraction failed.", extraction.CombinedOutput, gamePath);
         ValidateExtractedGame(dataRoot, release);
     }
 

@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
-using Tomlyn;
 using WiiCompiled.Setup.Common;
 
 namespace WiiCompiled.Setup.Windows;
@@ -43,6 +42,9 @@ internal static partial class SelfTests
             RuntimeConfiguration.SetRetroRewindRoot, RuntimeConfiguration.RemoveRetroRewindRootIfOwned),
             failures);
         Test("Runtime configuration key matching", TestRuntimeConfigurationKeyMatching, failures);
+        Test("Unreadable runtime configuration", TestUnreadableRuntimeConfiguration, failures);
+        Test("Damaged disc image failure", TestDamagedDiscImageFailure, failures);
+        Test("Cancel kills orphaned descendants", TestCancelKillsOrphanedDescendants, failures);
         Test("Runtime configuration quoted keys", TestRuntimeConfigurationQuotedKeys, failures);
         Test("Install location validation", TestInstallLocationValidation, failures);
         Test("Command line contract", TestCommandLineContract, failures);
@@ -373,6 +375,91 @@ internal static partial class SelfTests
     /// TOML keys are case-sensitive and the runtime compares them exactly, so the host must match
     /// case too, or it silently writes a key the runtime never reads.
     /// </summary>
+    private static void TestUnreadableRuntimeConfiguration()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "mkwc-config-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var config = Path.Combine(directory, RuntimeConfiguration.ConfigFileName);
+            var zeros = new byte[64];
+            File.WriteAllBytes(config, zeros);
+            var dvdRoot = Path.Combine(directory, "DATA");
+            RuntimeConfiguration.SetDvdRoot(config, dvdRoot);
+            if (RuntimeConfiguration.GetPath(config, "dvd_root") != Path.GetFullPath(dvdRoot))
+                throw new Exception("A zero-filled configuration was not replaced.");
+            if (!File.ReadAllBytes(config + ".corrupt").SequenceEqual(zeros))
+                throw new Exception("The unreadable configuration was not kept aside.");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static void TestDamagedDiscImageFailure()
+    {
+        var image = Path.Combine(Path.GetTempPath(), "games", "Mario Kart Wii.rvz");
+        const string esc = "\u001b";
+        var damaged = NodToolFailure.Create("nodtool could not read this disc image.",
+            $"{esc}[32m INFO{esc}[0m Loading {image}\n" +
+            "Failed: Reading partition header 0:2: Invalid Zstandard frame header\n" +
+            "Caused by: Invalid Zstandard frame header", image);
+        if (damaged.Message != NodToolFailure.DamagedImageMessage ||
+            InstallFailureCodes.For(damaged) != InstallFailureCodes.DamagedDiscImage)
+            throw new Exception("A decompression failure was not reported as a damaged image: " + damaged.Message);
+        var detail = damaged.InnerException?.Message ?? "";
+        if (!detail.Contains("Invalid Zstandard frame header", StringComparison.Ordinal) ||
+            detail.Contains(esc, StringComparison.Ordinal) || detail.Contains(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase))
+            throw new Exception("The damaged-image detail is wrong: " + detail);
+
+        var truncated = NodToolFailure.Create("Game extraction failed.",
+            "Failed: Reading block for sector 4096: failed to fill whole buffer", image);
+        if (!NodToolFailure.IsDamagedImage(truncated))
+            throw new Exception("A truncated image was not reported as damaged.");
+
+        var unsupported = NodToolFailure.Create("nodtool could not read this disc image.",
+            $"{esc}[32m INFO{esc}[0m Loading {image}\nFailed: disc format error: Unknown disc format", image);
+        if (NodToolFailure.IsDamagedImage(unsupported) || InstallFailureCodes.For(unsupported) is not null ||
+            unsupported.Message != "nodtool could not read this disc image. Failed: disc format error: Unknown disc format")
+            throw new Exception("An unknown format was misreported: " + unsupported.Message);
+
+        var compressedName = Path.Combine(Path.GetTempPath(), "games", "Mario Kart Wii (compressed).rvz");
+        var denied = NodToolFailure.Create("nodtool could not read this disc image.",
+            $"Failed: Opening {compressedName}\nCaused by: Access is denied. (os error 5)", compressedName);
+        if (NodToolFailure.IsDamagedImage(denied))
+            throw new Exception("A file name was taken for damage: " + denied.Message);
+
+        var relative = Path.Combine("compressed", "game.rvz");
+        var relativeDenied = NodToolFailure.Create("nodtool could not read this disc image.",
+            $"Failed: Opening {relative}\nCaused by: Access is denied. (os error 5)", relative);
+        if (NodToolFailure.IsDamagedImage(relativeDenied))
+            throw new Exception("A relative path was taken for damage: " + relativeDenied.Message);
+
+        var hashMismatch = NodToolFailure.Create("nodtool could not read this disc image.",
+            "Failed: disc format error: WIA/RVZ hash mismatch: expected abc, got def", image);
+        if (!NodToolFailure.IsDamagedImage(hashMismatch))
+            throw new Exception("An RVZ hash mismatch was not reported as damaged.");
+    }
+
+    /// <summary>
+    /// cmd exits at once and leaves ping holding the output pipe, out of reach of a process-tree
+    /// kill. Cancelling must still end the run instead of waiting for the orphan forever.
+    /// </summary>
+    private static void TestCancelKillsOrphanedDescendants()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        // The first ping holds cmd for a second, so the orphan starts after cmd is in its job.
+        var ping = Path.Combine(Environment.SystemDirectory, "PING.EXE");
+        var run = ProcessRunner.RunAsync(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            ["/c", ping, "-n", "2", "127.0.0.1", ">nul", "&", "start", "/b", ping, "-n", "20", "127.0.0.1"],
+            null, cancel.Token);
+        if (!run.ContinueWith(_ => { }).Wait(TimeSpan.FromSeconds(12)))
+            throw new Exception("Cancelling left an orphaned child holding the run open.");
+        if (!run.IsCanceled)
+            throw new Exception("The orphaned child was not cancelled: " + run.Status);
+    }
+
     private static void TestRuntimeConfigurationKeyMatching()
     {
         var root = Path.Combine(Path.GetTempPath(), "mkwc-tomlcase-" + Guid.NewGuid().ToString("N"));
@@ -450,14 +537,11 @@ internal static partial class SelfTests
 
             const string broken = "[paths]\r\ndvd_root = 1\r\ndvd_root = 2\r\n";
             File.WriteAllText(config, broken);
-            try
-            {
-                RuntimeConfiguration.SetDvdRoot(config, owned);
-                throw new Exception("An unparseable config was rewritten.");
-            }
-            catch (TomlException) { }
-            if (File.ReadAllText(config) != broken)
-                throw new Exception("An unparseable config was modified.");
+            RuntimeConfiguration.SetDvdRoot(config, owned);
+            if (RuntimeConfiguration.GetResolvedPath(config, "dvd_root") != fullOwned)
+                throw new Exception("An unparseable config was not replaced.");
+            if (File.ReadAllText(config + ".corrupt") != broken)
+                throw new Exception("An unparseable config was not kept aside unchanged.");
         }
         finally
         {

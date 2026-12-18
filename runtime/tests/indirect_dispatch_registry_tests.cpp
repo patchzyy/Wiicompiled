@@ -3,11 +3,13 @@
 // call options, and the diagnostic execution address. Built twice, plain and with
 // MKW_INDIRECT_DISPATCH_CROSSCHECK, which checks every lookup against the record lookup.
 #include "abi_bridge.h"
+#include "system_bridge.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <string>
 #include <string_view>
 
 // abi_bridge.cpp's links into the rest of the runtime. Every one is a fatal path these tests never take.
@@ -20,6 +22,7 @@ extern "C" void DumpHostStackTraceForRuntimeHelper() {}
 void MarkFatalErrorReported() {}
 void SetRuntimeExitCode(int) {}
 void ShowRuntimeFatalPopup(std::string_view, std::string_view) noexcept { std::abort(); }
+std::string SystemBridge::NullDereferenceNote() { return {}; }
 namespace RuntimeCrash {
 void WriteCrashArtifacts(std::string_view, std::string_view, const uint32_t*) noexcept {}
 void FatalMissingGuestTarget(uint32_t target, CpuContext*) noexcept {

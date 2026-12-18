@@ -179,7 +179,8 @@ public static class FileSystemUtilities
     /// <summary>
     /// Writes a file so that a reader only ever sees the old contents or the new ones: the bytes go
     /// to a sibling temporary and are renamed over the destination, which is atomic on NTFS.
-    /// Interrupting the write leaves the temporary behind, never a truncated document.
+    /// Interrupting the write leaves the temporary behind, never a truncated document. The bytes
+    /// reach the disk before the rename, so a power loss cannot publish a file of zeros.
     /// </summary>
     public static void WriteAtomic(string path, byte[] contents)
     {
@@ -187,7 +188,11 @@ public static class FileSystemUtilities
         var temporary = path + $".tmp-{Guid.NewGuid():N}";
         try
         {
-            File.WriteAllBytes(temporary, contents);
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(contents);
+                stream.Flush(flushToDisk: true);
+            }
             File.Move(temporary, path, overwrite: true);
         }
         finally

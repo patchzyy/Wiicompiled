@@ -96,6 +96,20 @@ fi
 cc_bin=$(xcrun -f clang 2>/dev/null) || fail 'Apple clang not found; install the Xcode Command Line Tools (xcode-select --install)'
 cxx_bin=$(xcrun -f clang++ 2>/dev/null) || fail 'Apple clang++ not found; install the Xcode Command Line Tools (xcode-select --install)'
 for tool in "$cmake_bin" "$ninja_bin" "$cc_bin" "$cxx_bin" shasum; do command -v "$tool" >/dev/null || fail "required tool not found: $tool"; done
+# A damaged Command Line Tools install keeps clang but loses SDK framework headers, which otherwise
+# only shows up deep into the build when SDL's Objective-C sources compile.
+objc_probe_dir=$(mktemp -d)
+printf '#import <Foundation/Foundation.h>\nint main(void) { return [NSString string].length > 0; }\n' > "$objc_probe_dir/probe.m"
+if ! "$cc_bin" -x objective-c -fsyntax-only -isysroot "$macos_sysroot" -arch "$macos_arch" \
+        -mmacosx-version-min="$macos_deployment_target" "$objc_probe_dir/probe.m" > "$objc_probe_dir/error" 2>&1; then
+    cat "$objc_probe_dir/error" >&2
+    rm -rf "$objc_probe_dir"
+    if [[ "$macos_sysroot" == /Library/Developer/CommandLineTools/* ]]; then
+        fail 'The Xcode Command Line Tools are damaged: the macOS SDK cannot compile Objective-C code. Reinstall them with "sudo rm -rf /Library/Developer/CommandLineTools && xcode-select --install", then try again.'
+    fi
+    fail "The macOS SDK at $macos_sysroot cannot compile Objective-C code. Reinstall Xcode or run \"sudo xcode-select --reset\", then try again."
+fi
+rm -rf "$objc_probe_dir"
 
 assets="$workspace/Assets"; generated="$workspace/generated"
 functions="$generated/functions"; metadata="$generated/base_translation_output.json"; manifest_dir="$workspace/build/base"

@@ -31,7 +31,19 @@ struct FaultCounters {
     uint32_t xguard = 0;    // executable-page write trap
     uint32_t unmapped = 0;  // guest touches that landed outside every mapped region
     uint32_t unmappedRegions = 0;  // distinct 64 KiB blocks committed on demand
+    uint32_t nullDereferences = 0;  // guest accesses through a NULL pointer (low physical pages)
 };
+
+// First guest access through a NULL pointer: translated code touching the physical MEM1 alias
+// below kNullGuardSize, which only a NULL (or NULL + offset) pointer reaches. Real hardware
+// faults there; the runtime logs it, lets the access through and keeps the first one for crash reports.
+struct NullDereference {
+    uint32_t address = 0;
+    bool isWrite = false;
+    uint32_t activeFunction = 0;
+    uint32_t lr = 0;
+};
+inline constexpr uint32_t kNullGuardSize = 0x10000;
 
 // True once the reservation exists and translated code may use the flat path.
 bool IsActive();
@@ -58,6 +70,13 @@ void UnprotectDeferredRange(uint32_t address, size_t length);
 void RegisterExecutableRange(uint32_t start, uint32_t end);
 
 FaultCounters Counters();
+
+// Starts trapping translated accesses below kNullGuardSize when that range is mapped (it stays
+// armed across re-initialization). Each trapping page is opened on its first fault.
+void ArmNullGuard();
+
+// The first recorded NULL dereference, if any.
+bool FirstNullDereference(NullDereference& out) noexcept;
 
 // End-of-run report for the counters above. An unmapped touch is a wild guest
 // pointer whose block this module silently committed so execution could go on,
