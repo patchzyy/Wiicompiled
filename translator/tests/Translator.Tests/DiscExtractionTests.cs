@@ -457,17 +457,15 @@ public sealed class DiscExtractionTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public void LegacyMacBackupRestoresWithoutMixingReleases(bool publishedData, bool hadData)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LegacyMacBackupRestoresWithoutMixingReleases(bool publishedData)
     {
         Seed(clean: true);
         var data = Path.Combine(_root, "DATA");
-        if (!hadData) Directory.Delete(data, true);
         var prior = Snapshot();
         var backup = Directory.CreateDirectory(Path.Combine(_root, ".previous-extraction-99999999-20260101-120000")).FullName;
-        if (hadData) Directory.Move(data, Path.Combine(backup, "DATA"));
+        Directory.Move(data, Path.Combine(backup, "DATA"));
         File.Move(Path.Combine(_root, "main.dol"), Path.Combine(backup, "main.dol"));
         if (publishedData)
         {
@@ -479,6 +477,25 @@ public sealed class DiscExtractionTests : IDisposable
         Assert.Same(Release, SelectExtracted());
         Assert.Equal(prior, Snapshot());
         Assert.False(Directory.Exists(backup));
+    }
+
+    [Theory]
+    [InlineData("sys/main.dol")]
+    [InlineData("files/rel/StaticR.rel")]
+    public void DisjointLegacyBackupWithMismatchedBinariesPreservesBothCopies(string binary)
+    {
+        Seed(clean: true);
+        var embedded = Path.Combine(_root, "DATA", binary);
+        Directory.CreateDirectory(Path.GetDirectoryName(embedded)!);
+        File.WriteAllText(embedded, "different");
+        File.WriteAllText(Path.Combine(_root, ".data-manifest"), "restored");
+        var backup = Directory.CreateDirectory(Path.Combine(_root, ".previous-extraction-99999999-20260101-120000")).FullName;
+        foreach (var name in new[] { "main.dol", "StaticR.rel" })
+            File.Move(Path.Combine(_root, name), Path.Combine(backup, name));
+        var prior = Snapshot();
+        var error = Assert.Throws<IOException>(() => SelectExtracted());
+        Assert.Contains(backup, error.Message);
+        Assert.Equal(prior, Snapshot());
     }
 
     [Theory]

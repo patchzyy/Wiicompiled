@@ -388,21 +388,25 @@ internal static class DiscTool
             var live = MacNames.Select((name, i) => HasValidEntry(Path.Combine(assetsDirectory, name), i)).ToArray();
             var saved = MacNames.Select((name, i) => HasValidEntry(Path.Combine(backup, name), i)).ToArray();
             var complete = live.All(present => present);
-            // Both publication and shell rollback move DATA first. Only discard a partial
-            // replacement if entries overlap or the embedded binaries identify a different disc.
-            var data = Path.Combine(assetsDirectory, "DATA");
-            bool Differs(string path)
+            // Only overlapping entries prove a replacement started. Shell rollback also moves DATA first.
+            if (!complete && live.Zip(saved).Any(pair => pair.First && pair.Second))
             {
-                var original = Path.Combine(backup, Path.GetFileName(path));
-                return File.Exists(original) && File.Exists(path) && Sha256Of(path) != Sha256Of(original);
-            }
-            if (!complete && (live.Zip(saved).Any(pair => pair.First && pair.Second) ||
-                Differs(Path.Combine(data, "sys", "main.dol")) || Differs(Path.Combine(data, "files", "rel", "StaticR.rel"))))
-            {
-                // Remove DATA last so a retry can still identify the disc.
-                for (var i = MacNames.Length - 1; i >= 0; i--)
+                // Keep the overlap until all new-only entries are gone, even if cleanup is interrupted.
+                foreach (var i in Enumerable.Range(0, MacNames.Length).Where(i => live[i]).OrderBy(i => saved[i]))
                     DeleteEntry(Path.Combine(assetsDirectory, MacNames[i]), i);
                 Array.Clear(live);
+            }
+            else if (!complete && live[0])
+            {
+                var data = Path.Combine(assetsDirectory, "DATA");
+                bool Differs(string path)
+                {
+                    var original = Path.Combine(backup, Path.GetFileName(path));
+                    return File.Exists(original) && File.Exists(path) && Sha256Of(path) != Sha256Of(original);
+                }
+                if (Differs(Path.Combine(data, "sys", "main.dol")) || Differs(Path.Combine(data, "files", "rel", "StaticR.rel")))
+                    throw new IOException($"The extracted game files don't match the backup at {backup}. " +
+                        "Setup couldn't determine which files to restore. Both copies were kept.");
             }
             FinishPublication(assetsDirectory, backup, MacNames, complete, live.Zip(saved, (a, b) => a || b).ToArray());
         }
