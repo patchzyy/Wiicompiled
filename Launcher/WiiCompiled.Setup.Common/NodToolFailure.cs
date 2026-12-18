@@ -26,10 +26,11 @@ public static partial class NodToolFailure
         where T : Exception
     {
         var detail = Detail(output, imagePath);
-        // The file name ("... (compressed).rvz") says nothing about damage.
+        // The path ("compressed/... (compressed).rvz") says nothing about damage.
         var symptoms = string.IsNullOrEmpty(imagePath)
             ? detail
-            : detail.Replace(Path.GetFileName(imagePath), "", StringComparison.OrdinalIgnoreCase);
+            : detail.Replace(imagePath, "", StringComparison.OrdinalIgnoreCase)
+                .Replace(Path.GetFileName(imagePath), "", StringComparison.OrdinalIgnoreCase);
         if (!LooksDamaged(symptoms))
             return make($"{summary} {detail}".Trim(), null);
         var exception = make(DamagedImageMessage, new IOException("nodtool: " + detail));
@@ -56,7 +57,8 @@ public static partial class NodToolFailure
     // Disc format errors (an unknown or unsupported container) are not damage; read, decompression
     // and hash failures inside a recognised image are.
     private static bool LooksDamaged(string detail) =>
-        !detail.Contains("disc format error", StringComparison.OrdinalIgnoreCase) &&
+        (!detail.Contains("disc format error", StringComparison.OrdinalIgnoreCase) ||
+         detail.Contains("WIA/RVZ hash mismatch", StringComparison.OrdinalIgnoreCase)) &&
         !detail.Contains("unsupported", StringComparison.OrdinalIgnoreCase) &&
         DamageSymptom().IsMatch(detail);
 

@@ -370,6 +370,11 @@ internal static partial class SelfTests
         File.WriteAllText(setAside, "locked");
         Expect(true, "A build cache moved aside was reported as foreign workspace content", "BuildWorkspace/", false);
         Directory.Delete(Path.GetDirectoryName(setAside)!, recursive: true);
+        var notSetAside = Path.Combine(install, "BuildWorkspace", "native-build.old-backup", "a.obj");
+        Directory.CreateDirectory(Path.GetDirectoryName(notSetAside)!);
+        File.WriteAllText(notSetAside, "foreign");
+        Expect(false, "A folder only named like a moved-aside cache was accepted", "BuildWorkspace/", false);
+        Directory.Delete(Path.GetDirectoryName(notSetAside)!, recursive: true);
 
         var foreign = Path.Combine(install, "BuildWorkspace", "runtime", "foreign.txt");
         File.WriteAllText(foreign, "foreign");

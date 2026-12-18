@@ -1706,9 +1706,11 @@ int RuntimeMain(int argc, char** argv) {
             std::error_code markerError;
             if (std::filesystem::exists(vulkanInitMarker, markerError)) {
                 g_explicitVulkan.store(true);
-                if (FallBackFromVulkan("did not finish starting last time")) {
-                    backend = "auto";
+                // This start uses auto even if the setting could not be saved.
+                if (!FallBackFromVulkan("did not finish starting last time")) {
+                    RT_LOG(RT_TAG_RUNTIME) << "could not save video.graphics_api=\"auto\"" << std::endl;
                 }
+                backend = "auto";
             }
         }
         if (backend == "vulkan") {

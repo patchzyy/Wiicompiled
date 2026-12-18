@@ -429,6 +429,17 @@ internal static partial class SelfTests
             $"Failed: Opening {compressedName}\nCaused by: Access is denied. (os error 5)", compressedName);
         if (NodToolFailure.IsDamagedImage(denied))
             throw new Exception("A file name was taken for damage: " + denied.Message);
+
+        var relative = Path.Combine("compressed", "game.rvz");
+        var relativeDenied = NodToolFailure.Create("nodtool could not read this disc image.",
+            $"Failed: Opening {relative}\nCaused by: Access is denied. (os error 5)", relative);
+        if (NodToolFailure.IsDamagedImage(relativeDenied))
+            throw new Exception("A relative path was taken for damage: " + relativeDenied.Message);
+
+        var hashMismatch = NodToolFailure.Create("nodtool could not read this disc image.",
+            "Failed: disc format error: WIA/RVZ hash mismatch: expected abc, got def", image);
+        if (!NodToolFailure.IsDamagedImage(hashMismatch))
+            throw new Exception("An RVZ hash mismatch was not reported as damaged.");
     }
 
     /// <summary>
