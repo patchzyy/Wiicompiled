@@ -412,6 +412,43 @@ public sealed class DiscExtractionTests : IDisposable
     }
 
     [Fact]
+    public async Task LegacyStageCleanupWaitsForSurvivingNodtool()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var stage = Directory.CreateDirectory(Path.Combine(_root, ".extract-stage-99999999")).FullName;
+        var tool = Path.Combine(_root, "nodtool");
+        File.Copy("/bin/sleep", tool);
+        using var writer = Process.Start(new ProcessStartInfo(tool, "30") { UseShellExecute = false })!;
+        try
+        {
+            using var lease = DiscTool.OpenAssets(_root);
+            Assert.True(Directory.Exists(stage));
+        }
+        finally
+        {
+            writer.Kill();
+            await writer.WaitForExitAsync();
+        }
+        using (DiscTool.OpenAssets(_root)) { }
+        Assert.False(Directory.Exists(stage));
+    }
+
+    [Theory]
+    [InlineData("main.dol")]
+    [InlineData("StaticR.rel")]
+    [InlineData(".data-manifest")]
+    [InlineData("previous/main.dol")]
+    [InlineData("publication/unrelated")]
+    public void ShellStageWithUnexpectedDirectoryIsPreserved(string name)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(_root, ".shell-extract.personal", name));
+        var file = Path.Combine(directory.FullName, "keep");
+        File.WriteAllText(file, "unrelated");
+        using var lease = DiscTool.OpenAssets(_root);
+        Assert.True(File.Exists(file));
+    }
+
+    [Fact]
     public void LiveMacExtractionBlocksRecovery()
     {
         var stage = Directory.CreateDirectory(Path.Combine(_root, $".extract-stage-{Environment.ProcessId}"));

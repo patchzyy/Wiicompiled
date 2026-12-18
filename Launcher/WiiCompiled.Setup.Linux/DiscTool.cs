@@ -406,15 +406,20 @@ internal static class DiscTool
             }
             FinishPublication(assetsDirectory, backup, MacNames, complete, live.Zip(saved, (a, b) => a || b).ToArray());
         }
-        foreach (var stage in stages) TryDeleteDirectory(stage);
+        // Legacy nodtool can outlive its parent. Those stages record no child PID.
+        if (stages.Count > 0)
+        {
+            var writers = Process.GetProcessesByName("nodtool");
+            foreach (var writer in writers) writer.Dispose();
+            if (writers.Length == 0)
+                foreach (var stage in stages) TryDeleteDirectory(stage);
+        }
         // Current shell stages and their extracting children hold the same lock as this lease.
         foreach (var stage in Directory.EnumerateDirectories(assetsDirectory, ".shell-extract.*"))
         {
             if (!Regex.IsMatch(Path.GetFileName(stage), @"^\.shell-extract\.[a-zA-Z0-9]{8}\z") ||
                 (File.GetAttributes(stage) & FileAttributes.ReparsePoint) != 0) continue;
-            if (Directory.EnumerateFileSystemEntries(stage).Select(Path.GetFileName)
-                .All(name => name is "publication" or "previous" || MacNames.Contains(name)))
-                TryDeleteDirectory(stage);
+            if (Directory.EnumerateFileSystemEntries(stage).All(IsMacStageEntry)) TryDeleteDirectory(stage);
         }
     }
 
@@ -428,14 +433,25 @@ internal static class DiscTool
         catch (ArgumentException) { return true; }
     }
 
+    private static bool IsMacStageEntry(string path)
+    {
+        if (Path.GetFileName(path) is not ("publication" or "previous")) return IsMacEntry(path, journal: false);
+        return MatchesEntryType(File.GetAttributes(path), directory: true) &&
+               Directory.EnumerateFileSystemEntries(path).All(entry => IsMacEntry(entry, journal: true));
+    }
+
+    private static bool IsMacEntry(string path, bool journal)
+    {
+        var name = Path.GetFileName(path);
+        if (!MacNames.Contains(name) && !(journal && name is "originals" or "committed")) return false;
+        return MatchesEntryType(File.GetAttributes(path), directory: name == "DATA");
+    }
+
     private static void CheckMacContents(string directory, bool journal)
     {
         foreach (var path in Directory.EnumerateFileSystemEntries(directory))
         {
-            var name = Path.GetFileName(path);
-            if (journal && name is "originals" or "committed") continue;
-            var index = Array.IndexOf(MacNames, name);
-            if (index < 0 || !HasValidEntry(path, index))
+            if (!IsMacEntry(path, journal))
                 throw new IOException($"Unrecognized file in interrupted disc extraction: {path}. The folder was preserved.");
         }
     }
@@ -605,13 +621,16 @@ internal static class DiscTool
         TryDeleteDirectory(retired);
     }
 
+    private static bool MatchesEntryType(FileAttributes attributes, bool directory) =>
+        !attributes.HasFlag(FileAttributes.ReparsePoint) && attributes.HasFlag(FileAttributes.Directory) == directory;
+
     private static bool HasValidEntry(string path, int index)
     {
         FileAttributes attributes;
         try { attributes = File.GetAttributes(path); }
         catch (FileNotFoundException) { return false; }
         catch (DirectoryNotFoundException) { return false; }
-        if (attributes.HasFlag(FileAttributes.ReparsePoint) || attributes.HasFlag(FileAttributes.Directory) != (index == 0))
+        if (!MatchesEntryType(attributes, directory: index == 0))
             throw new IOException($"Invalid disc publication entry: {path}");
         return true;
     }
