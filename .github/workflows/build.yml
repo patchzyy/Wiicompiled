@@ -111,6 +111,7 @@ jobs:
           cmake --build build-macos --target \
             mkw_ppc_cr_logical_tests \
             mkw_platform_paths_tests \
+            mkw_settings_scale_tests \
             mkw_controller_mapping_rules_tests \
             mkw_discord_presence_protocol_tests \
             mkw_runtime_config_tests \
