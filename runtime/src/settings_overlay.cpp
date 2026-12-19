@@ -843,9 +843,12 @@ void DrawWheelSettings(uint32_t port) {
         char guid[33] = {};
         SDL_GUIDToString(SDL_GetJoystickGUIDForID(SDL_GetGamepadID(gamepad)), guid, sizeof(guid));
         bool forceWheel = RuntimeConfigFile::FfbForceWheel() && RuntimeConfigFile::FfbWheelGuid() == guid;
-        if (ImGui::Checkbox("Treat this device as a racing wheel", &forceWheel)) {
+        if (ImGui::Checkbox("Treat this device ID as a racing wheel", &forceWheel)) {
             settings.SetFfbWheelGuid(forceWheel ? guid : "");
             wheel_ffb::NotifyControllersChanged();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("This setting follows the device ID. Identical controllers can share an ID.");
         }
         if (forceWheel && !wheel_ffb::IsWheelInstance(SDL_GetGamepadID(gamepad))) {
             ImGui::TextWrapped("Wheel override paused. Disconnect other controllers with the same device ID.");

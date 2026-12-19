@@ -232,6 +232,9 @@ void FinishWizard() {
                               << std::endl;
         return;
     }
+    if (std::find(g_userMappings.begin(), g_userMappings.end(), mapping) == g_userMappings.end()) {
+        g_userMappings.push_back(mapping);
+    }
     // The SDL remapped event may arrive next frame; discard cached pedal bindings now.
     wheel_ffb::NotifyControllersChanged();
     if (!PersistMapping(guid, mapping)) {
@@ -240,7 +243,6 @@ void FinishWizard() {
         RT_LOG(RT_TAG_CONFIG) << "controller wizard: " << g_wizard.status << std::endl;
         return;
     }
-    g_userMappings.push_back(mapping);
     RT_LOG(RT_TAG_CONFIG) << "controller wizard: applied mapping " << mapping << std::endl;
     StopWizard();
 }

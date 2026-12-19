@@ -24,6 +24,8 @@ struct WheelInput {
             rest[axis] = initial;
         }
         RefreshBindings(gamepad);
+        // An initial positive rest is the normal full-range throttle layout.
+        if (axes == 2) restConfirmed = rest[steering[1] ? 0 : 1] >= restZone;
     }
 
     void RefreshBindings(SDL_Gamepad* gamepad) {
@@ -101,13 +103,14 @@ struct WheelInput {
                     stableSince.reset();
                 }
             }
-            // A negative initial sample may be a held combined accelerator.
+            // An early extreme may be either side of a combined pedal.
             // Once the rest is established, moving halfway must never change it.
-            if (!calibrated && !bound[axis] && !restConfirmed && rest[axis] <= -restZone) {
+            if (!calibrated && !bound[axis] && !restConfirmed && std::abs(rest[axis]) >= restZone) {
+                const int travel = rest[axis] < 0 ? value : -value;
                 const bool centered = std::abs(value) < 2000;
-                if (value >= restZone) {
+                if (travel >= restZone) {
                     restConfirmed = true;
-                } else if (!centered && value > -restZone) {
+                } else if (!centered && travel > -restZone) {
                     stableSince.reset();
                 } else {
                     const auto now = SDL_GetTicks();
