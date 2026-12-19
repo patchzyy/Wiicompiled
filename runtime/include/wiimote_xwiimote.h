@@ -37,7 +37,8 @@ public:
     int Read(Report& report, int timeoutMs, unsigned* generation = nullptr);
     int Write(const uint8_t* data, size_t size);
     void ResetProtocol(uint8_t playerLed = 0, unsigned generation = 0); // guest link boundary; keeps current physical input
-    bool ConsumePress() { return m_pressed.exchange(false); }
+    void DiscardPastPresses();
+    bool ConsumePress() { return m_lastPressUs.exchange(-1) > m_disconnectedUs.load(); }
     bool Writable() const { return m_writable; }
     const std::string& Address() const { return m_address; }
     DeviceStats Stats();
@@ -54,7 +55,8 @@ private:
     uint8_t m_originalLeds = 0;
     bool m_appliedRumble = false;
     bool m_trace = false;
-    std::atomic<bool> m_pressed{false};
+    std::atomic<int64_t> m_lastPressUs{-1};
+    std::atomic<int64_t> m_disconnectedUs{-1};
     uint16_t m_buttons = 0;
     std::string m_address;
     DeviceStats m_stats;

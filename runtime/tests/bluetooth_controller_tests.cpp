@@ -273,6 +273,39 @@ void TestBootAndConnection() {
     CHECK(guest.Events().empty());
 }
 
+void TestPendingRequest() {
+    for (int outcome = 0; outcome < 3; ++outcome) {
+        FakeHost host;
+        Controller controller(host);
+        Guest guest{controller};
+        controller.Open(guest.now);
+        host.attached[0] = host.wake[0] = true;
+        guest.Run(0x0C1A, {2});
+        guest.Tick();
+        auto events = guest.Events();
+        CHECK(events.size() == 1 && events[0][0] == 0x04);
+        CHECK(host.states[0] == LinkState::Connecting);
+        const auto addr = Controller::RemoteAddress(0);
+        Bytes response(addr.begin(), addr.end());
+        if (outcome == 0) {
+            host.attached[0] = false;
+            response.push_back(0);
+            events = guest.Run(0x0409, response);
+            CHECK(events.size() == 2 && IsCommandStatusOk(events[0], 0x0409) &&
+                  events[1][0] == 0x03 && events[1][2] == 0x02 && Le16(events[1], 3) == 0);
+        } else if (outcome == 1) {
+            response.push_back(0x0F);
+            events = guest.Run(0x040A, response);
+            CHECK(events.size() == 2 && IsCommandStatusOk(events[0], 0x040A) &&
+                  events[1][0] == 0x03 && events[1][2] == 0x0F);
+        } else {
+            guest.now += 11'000'000;
+            guest.Tick();
+        }
+        CHECK(host.states[0] == LinkState::Down);
+    }
+}
+
 void TestInquiryAndPaging() {
     FakeHost host;
     Controller controller(host);
@@ -428,6 +461,7 @@ void TestNativeProtocolThroughHle() {
 
 int main() {
     TestBootAndConnection();
+    TestPendingRequest();
     TestInquiryAndPaging();
     TestSdp();
     TestNativeProtocolThroughHle();

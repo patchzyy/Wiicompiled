@@ -249,6 +249,9 @@ bool Manager::PopInputReport(size_t slot, std::vector<uint8_t>& report) {
             report[1] &= static_cast<uint8_t>(~(mask >> 8));
             report[2] &= static_cast<uint8_t>(~mask);
         }
+#if defined(MKW_ENABLE_XWIIMOTE)
+        if (remote->native) Native::NeutralizeAccel(report);
+#endif
         remote->extensionState.Neutralize(report);
     }
     return true;
@@ -311,7 +314,7 @@ void Manager::PowerOff(const std::shared_ptr<Remote>& remote) {
     remote->wake = false;
 #if defined(MKW_ENABLE_XWIIMOTE)
     // Only a new physical press can wake the remote, never a queued report.
-    if (remote->native) remote->native->ConsumePress();
+    if (remote->native) remote->native->DiscardPastPresses();
 #endif
     if (!remote->IsNative() && Platform::Query().powerOff && !remote->address.empty()) {
         SetPhase(remote, Phase::PoweringOff);
@@ -656,7 +659,7 @@ void Manager::AssignWaiting() {
         const auto free = [this](size_t i) { return !m_slots[i] && m_links[i] == Bluetooth::LinkState::Down; };
         // A reconnect must not become a different player while its old guest
         // link is still being torn down, even if another player slot is free.
-        if (remote->IsNative() && last != m_lastSlot.end() && !m_slots[last->second] &&
+        if (last != m_lastSlot.end() && !m_slots[last->second] &&
             m_links[last->second] != Bluetooth::LinkState::Down) {
             ++it;
             continue;
@@ -800,17 +803,24 @@ void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
         if (generation != nextGeneration) {
             generation = nextGeneration;
             remote->native->ResetProtocol(playerLed, generation);
+            lastPhase = Phase::Linked; // reapply quiet output even if intermediate phases were skipped
         }
 #endif
         const bool rumbleAllowed = PAD_HLE_RumbleEnabled();
         // Queued just before the game let go of the remote.
         if (phase != Phase::Linked) batch.clear();
         for (Report& report : batch) {
+#if defined(MKW_ENABLE_XWIIMOTE)
+            if (remote->native && (!remote->alive || generation != remote->linkGeneration)) break;
+#endif
             if (report.size() >= 2 && !rumbleAllowed) report[1] &= 0xFE;
             if (!write(report)) break;
             if (report.size() >= 2) appliedRumble = (report[1] & 0x01) != 0;
         }
         if (!remote->alive) break;
+#if defined(MKW_ENABLE_XWIIMOTE)
+        if (remote->native && generation != remote->linkGeneration) continue;
+#endif
 
         const auto now = Clock::now();
         if (phase != lastPhase && phase != Phase::Linked && phase != Phase::PoweringOff) {

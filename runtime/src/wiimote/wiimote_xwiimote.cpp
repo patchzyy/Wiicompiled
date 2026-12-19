@@ -14,9 +14,14 @@
 #include <iostream>
 #include <poll.h>
 #include <sstream>
+#include <sys/time.h>
 
 namespace Wiimote::Native {
 namespace {
+int64_t EventTimeUs(const timeval& time) {
+    return static_cast<int64_t>(time.tv_sec) * 1'000'000 + time.tv_usec;
+}
+
 constexpr unsigned kInputs = XWII_IFACE_CORE | XWII_IFACE_ACCEL;
 // Wii report bytes, not SDL button numbers or GameCube PAD bits. In particular
 // do not rotate the D-pad: WPAD/KPAD handles the game's sideways orientation.
@@ -136,6 +141,13 @@ Device::~Device() {
     xwii_iface_unref(m_iface);
 }
 
+void Device::DiscardPastPresses() {
+    // libxwiimote copies the kernel event time, including for keys still queued.
+    timeval now{};
+    gettimeofday(&now, nullptr);
+    m_disconnectedUs = EventTimeUs(now);
+}
+
 int Device::Read(Report& report, int timeoutMs, unsigned* generation) {
     using Clock = std::chrono::steady_clock;
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
@@ -157,7 +169,9 @@ int Device::Read(Report& report, int timeoutMs, unsigned* generation) {
             if (ret) return ret;
             if (event.type == XWII_EVENT_KEY) {
                 const uint16_t bit = Button(event.v.key.code);
-                if (event.v.key.state == 1 && bit && !(m_buttons & bit)) m_pressed = true;
+                if (event.v.key.state == 1 && bit && !(m_buttons & bit)) {
+                    m_lastPressUs = EventTimeUs(event.time);
+                }
                 if (m_trace && bit && event.v.key.state != 2)
                     std::cerr << "[xwiimote-trace] key=" << event.v.key.code << " state=" << event.v.key.state << '\n';
                 if (bit && event.v.key.state == 1) ++m_stats.keyPresses;

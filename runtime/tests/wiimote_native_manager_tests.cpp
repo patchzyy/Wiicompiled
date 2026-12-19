@@ -6,6 +6,8 @@
 #include <cassert>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <sys/time.h>
 #include <unistd.h>
 
 struct xwii_iface {
@@ -29,12 +31,14 @@ bool WaitFor(Predicate ready) {
 }
 unsigned created = 0, live = 0;
 bool blocked = false;
+std::function<void()> beforeWrite;
 const auto mainThread = std::this_thread::get_id();
 std::atomic<unsigned> mainThreadBatteryReads{0};
 
 void Key(const std::string& path, unsigned key, unsigned value) {
     std::lock_guard<std::mutex> lock(fakeMutex);
     xwii_event event{};
+    gettimeofday(&event.time, nullptr);
     event.type = XWII_EVENT_KEY;
     event.v.key = {key, value};
     pending[path].push_back(event);
@@ -89,7 +93,10 @@ int xwii_iface_dispatch(xwii_iface* device, xwii_event* event, size_t) {
     queue.pop_front();
     return 0;
 }
-bool PAD_HLE_RumbleEnabled() { return true; }
+bool PAD_HLE_RumbleEnabled() {
+    if (beforeWrite) beforeWrite();
+    return true;
+}
 }
 namespace InputBindings { bool InputBlocked() noexcept { return blocked; } }
 namespace Wiimote::Platform {
@@ -104,6 +111,24 @@ std::string Notice() { return {}; }
 }
 namespace Wiimote::HostDetail {
 struct ManagerTestAccess {
+    static void WriteAfterDisconnect(const std::string& path, bool removed) {
+        Manager manager;
+        auto remote = manager.m_slots[0] = std::make_shared<Remote>();
+        std::string error;
+        remote->native = Native::Device::Open(path, error);
+        assert(remote->native);
+        manager.OnLinkStateChanged(0, Bluetooth::LinkState::Ready);
+        const uint8_t rumble[] = {0x10, 1};
+        manager.SendOutputReport(0, rumble, sizeof(rumble));
+        // Disconnect after the writer takes its private batch.
+        beforeWrite = [&] {
+            if (!removed && remote->phase == Phase::Linked) manager.Disconnect(0);
+            else remote->alive = false;
+        };
+        Manager::WriteLoop(remote);
+        beforeWrite = {};
+        assert(remote->native->Stats().rumbleChanges == 0);
+    }
     static void Scan(Manager& manager) { manager.EnumerateNative(); manager.AssignWaiting(); }
     static std::shared_ptr<Remote> Get(Manager& manager, size_t slot) { return manager.At(slot); }
     static void Die(Manager& manager, size_t slot) { manager.m_slots[slot]->alive = false; manager.Reap(); }
@@ -127,6 +152,8 @@ int main() {
     const auto first = Fixture("first", 1), second = Fixture("second", 2);
     const auto reopened = Fixture("second-new-syspath", 2);
     candidates = {first, second};
+    ManagerTestAccess::WriteAfterDisconnect(first, false);
+    ManagerTestAccess::WriteAfterDisconnect(first, true);
     Manager manager;
     ManagerTestAccess::Scan(manager);
     ManagerTestAccess::Scan(manager);
@@ -169,19 +196,28 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     assert(saw[0] && saw[1]);
-    // The overlay clears native HOME/buttons, preserving accelerometer bits.
+    // The overlay blocks buttons and motion, including the packed low bits.
     auto remote = ManagerTestAccess::Get(manager, 0);
     {
         std::lock_guard<std::mutex> lock(remote->inputMutex);
         remote->input.clear();
-        remote->input.push_back({0x31, 0x60, 0xE0, 128, 128, 154});
+        remote->input.push_back({0x31, 0x60, 0xE0, 140, 120, 130});
     }
     blocked = true;
     std::vector<uint8_t> neutral;
     assert(manager.PopInputReport(0, neutral));
-    assert(neutral[1] == 0x60 && neutral[2] == 0x60);
+    assert(neutral == Report({0x31, 0, 0, 128, 128, 154}));
     blocked = false;
-    manager.Disconnect(0);
+    {
+        std::lock_guard<std::mutex> lock(fakeMutex);
+        xwii_event stale{};
+        gettimeofday(&stale.time, nullptr);
+        stale.time.tv_sec -= 1;
+        stale.type = XWII_EVENT_KEY;
+        stale.v.key = {XWII_KEY_B, 1};
+        pending[first].push_back(stale);
+        manager.Disconnect(0);
+    }
     assert(WaitFor([&] {
         std::lock_guard<std::mutex> lock(fakeMutex);
         return leds[first] == 0 && leds[second] == 2;
@@ -192,7 +228,7 @@ int main() {
     assert(!manager.IsAttached(0) && !manager.ConsumeWake(0));
     Key(first, XWII_KEY_A, 1);
     // A quick press must not hide the disconnect from the connected guest.
-    assert(WaitFor([&] { return remote->native->Stats().keyPresses == 2; }));
+    assert(WaitFor([&] { return remote->native->Stats().keyPresses == 3; }));
     assert(!manager.IsAttached(0));
     manager.OnLinkStateChanged(0, Bluetooth::LinkState::Down);
     assert(manager.ConsumeWake(0) && manager.IsAttached(0));

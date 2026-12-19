@@ -25,6 +25,15 @@ uint8_t MemoryError(uint8_t space, uint32_t address) {
 }
 }
 
+void NeutralizeAccel(Report& report) {
+    if (report.size() < 6 || !HasAccel(report[0])) return;
+    // Flat, face up at one g, using the synthetic calibration below.
+    report[1] &= 0x9F;
+    report[2] &= 0x9F;
+    report[3] = report[4] = 128;
+    report[5] = 154;
+}
+
 Protocol::Protocol() {
     // Not a dump of a physical remote: nominal zero=512, +1g=616.
     // Two ten-byte calibration blocks with sum+0x55 checksums.

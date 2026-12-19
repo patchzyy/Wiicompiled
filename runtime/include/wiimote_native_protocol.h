@@ -11,6 +11,8 @@ namespace Wiimote::Native {
 
 using Report = std::vector<uint8_t>;
 
+void NeutralizeAccel(Report& report);
+
 // A deliberately limited, game-facing RVL-CNT-01 command processor. The
 // kernel owns the physical HID protocol; none of these commands reach hidraw.
 // Single-threaded; the transport serializes calls.
