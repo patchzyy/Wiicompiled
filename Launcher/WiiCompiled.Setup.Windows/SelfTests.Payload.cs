@@ -842,14 +842,14 @@ internal static partial class SelfTests
     /// </summary>
     private static void TestFailureResultCode()
     {
-        static JsonElement Result(Action<NdjsonInstallReporter> fail)
+        static JsonElement Result(Action<NdjsonInstallReporter> fail, Action<string>? log = null)
         {
             var original = Console.Out;
             var captured = new StringWriter();
             Console.SetOut(captured);
             try
             {
-                fail(new NdjsonInstallReporter("1.0.0"));
+                fail(new NdjsonInstallReporter("1.0.0", log));
             }
             finally
             {
@@ -865,6 +865,13 @@ internal static partial class SelfTests
             !coded.TryGetProperty("code", out var code) || code.GetString() != "toolkit-integrity")
             throw new Exception("A toolkit-integrity failure did not report its code.");
 
+        var full = Result(reporter =>
+        {
+            reporter.Diagnostic("extracting");
+            reporter.Failure("full", InstallFailureCodes.DiskFull);
+        }, _ => throw new IOException("log volume full"));
+        if (full.GetProperty("code").GetString() != InstallFailureCodes.DiskFull)
+            throw new Exception("A failed log write lost the disk-full result.");
         var plain = Result(reporter => reporter.Failure("other"));
         if (plain.TryGetProperty("code", out _) || plain.GetProperty("error").GetString() != "other")
             throw new Exception("A failure without a code changed the result shape.");

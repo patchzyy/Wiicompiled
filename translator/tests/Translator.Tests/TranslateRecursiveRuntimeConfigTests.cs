@@ -10,6 +10,16 @@ namespace Translator.Tests;
 public sealed class TranslateRecursiveRuntimeConfigTests
 {
     [Fact]
+    public void DetectsMemoryFailuresAcrossTranslationWorkers()
+    {
+        var nested = new AggregateException(new OutOfMemoryException(), new OutOfMemoryException());
+        Assert.True(IndexedParallel.IsOutOfMemory(new OutOfMemoryException()));
+        Assert.True(IndexedParallel.IsOutOfMemory(nested));
+        Assert.True(IndexedParallel.IsOutOfMemory(new AggregateException(new IOException(), nested)));
+        Assert.False(IndexedParallel.IsOutOfMemory(new AggregateException(new IOException(), new InvalidDataException())));
+    }
+
+    [Fact]
     public void BoundedIrMatchesBufferedFilesMetadataAndBundleAcrossThreadCounts()
     {
         var root = Path.Combine(Path.GetTempPath(), $"translator-bounded-ir-{Guid.NewGuid():N}");

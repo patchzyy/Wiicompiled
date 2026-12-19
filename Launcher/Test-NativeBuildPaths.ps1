@@ -10,6 +10,12 @@ $base = [IO.Path]::GetTempPath()
 if ($base -cnotmatch '^[A-Za-z0-9._\\:-]+$') { $base = $public }
 $root = Join-Path $base ('mkw-paths-' + [guid]::NewGuid().ToString('N'))
 try {
+    try {
+        Invoke-Checked "$PSHOME\powershell.exe" @('-NoProfile', '-Command', 'exit 1') 'Testing a failed build tool' -TimeoutSeconds 15
+        throw 'A failing build tool returned success.'
+    } catch {
+        if ($_.Exception.Data['BuildExitCode'] -ne 1) { throw }
+    }
     $env:ProgramData = $root
     $env:PUBLIC = $null
     $marker = 'runtime\CMakeLists.txt'

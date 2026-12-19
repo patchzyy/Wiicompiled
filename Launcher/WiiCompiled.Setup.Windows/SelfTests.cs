@@ -1247,6 +1247,19 @@ internal static partial class SelfTests
 
     private static void TestAppControlBlockDetection()
     {
+        foreach (var code in new[] { 4551, 1260 })
+        {
+            var block = new System.ComponentModel.Win32Exception(code);
+            if (InstallFailureCodes.For(block) != "app-control-blocked" ||
+                InstallFailureCodes.For(new AppControlBlockedException("blocked", block)) != "app-control-blocked")
+                throw new Exception($"App Control failure {code} was not reported to the launcher.");
+        }
+        if (InstallFailureCodes.For(new IOException("full", unchecked((int)0x80070070))) != "disk-full" ||
+            InstallFailureCodes.For(new IOException("locked", unchecked((int)0x80070020))) != null)
+            throw new Exception("Disk-full errors must be distinguished from file locks.");
+        var full = NodToolFailure.Create("extract", "Failed: writing output (os error 112)", "game.rvz");
+        if (InstallFailureCodes.For(full) != "disk-full" || NodToolFailure.IsDamagedImage(full))
+            throw new Exception("A full extraction volume was not recognized.");
         if (!LocalBuildService.IsAppControlBlock(new System.ComponentModel.Win32Exception(4551)))
             throw new Exception("An App Control policy refusal was not recognized.");
         // Malicious/unwanted verdicts and reputation-service outages must not advise turning protection off.
