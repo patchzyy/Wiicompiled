@@ -1918,7 +1918,14 @@ float DrawTopBar() {
     }
     ImGui::End();
     if (!ImGui::BeginMainMenuBar()) return 0.0f;
-    ImGui::SetWindowFontScale(MenuBarScale(viewport->Size.x));
+    const float barScale = MenuBarScale(viewport->Size.x);
+    ImGui::SetWindowFontScale(barScale);
+    const auto beginMenu = [barScale](const char* label) {
+        if (!ImGui::BeginMenu(label)) return false;
+        // Popups inherit the compact bar font but use full-sized controls.
+        ImGui::SetWindowFontScale(1.0f / barScale);
+        return true;
+    };
 
     ImGui::TextUnformatted("WiiCompiled");
     ImGui::Separator();
@@ -1927,7 +1934,7 @@ float DrawTopBar() {
     });
     const char* resolutionLabel = resolutionIt != kResolutions.end() ? resolutionIt->label : "Custom";
     const std::string resolutionMenuLabel = std::string("Resolution: ") + resolutionLabel;
-    if (ImGui::BeginMenu(resolutionMenuLabel.c_str())) {
+    if (beginMenu(resolutionMenuLabel.c_str())) {
         for (const auto& resolution : kResolutions) {
             const bool selected = std::fabs(resolution.scale - g_resolutionScale) < 0.001f;
             const bool disabled = IsHighFrameRateMode() && IsHighResolutionScale(resolution.scale);
@@ -1941,13 +1948,13 @@ float DrawTopBar() {
         ImGui::EndMenu();
     }
 
-    if (ImGui::BeginMenu("Graphics")) {
+    if (beginMenu("Graphics")) {
         DrawGraphicsSettings();
         ImGui::EndMenu();
     }
 
     ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(FLT_MAX, viewport->Size.y * 0.75f));
-    if (ImGui::BeginMenu("Controller settings")) {
+    if (beginMenu("Controller settings")) {
         DrawControllerSettings();
         // Nest capture under this menu so opening/closing the modal preserves
         // the settings popup and its current port and scroll position.
@@ -1962,7 +1969,7 @@ float DrawTopBar() {
     // label. Without the ### suffix, ImGui treats every new percentage as a
     // different menu and closes the popup on the first drag update.
     const std::string audioMenuLabel = audioLabel + "###AudioSettingsMenu";
-    if (ImGui::BeginMenu(audioMenuLabel.c_str())) {
+    if (beginMenu(audioMenuLabel.c_str())) {
         DrawAudioSettings();
         DrawRebindPrompt();
         ImGui::EndMenu();
