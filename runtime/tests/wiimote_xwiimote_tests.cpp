@@ -123,6 +123,9 @@ int main() {
         device->ResetProtocol();
         CHECK(device->Read(report, 0) == 3);
         CHECK(((report[1] << 8) | report[2]) == masks[key]);
+        CHECK(device->ConsumePress() && !device->ConsumePress());
+        device->ResetProtocol();
+        CHECK(device->Read(report, 0) == 3 && !device->ConsumePress());
         event.v.key.state = 0;
         events.push_back(event);
         device->ResetProtocol();
@@ -159,6 +162,7 @@ int main() {
     events.push_back(event);
     CHECK(device->Read(report, 0) == 3 && report[2] == 8);
     CHECK(device->Read(report, 0) == 3 && report[2] == 0); // queued fast tap survives
+    CHECK(device->ConsumePress());
     const auto stats = device->Stats();
     CHECK(stats.keyPresses == 12 && stats.keyReleases == 12 && stats.accelEvents == 1);
     CHECK(stats.rumbleChanges == 1 && stats.ledWrites == 4 && stats.outputErrors == 4);

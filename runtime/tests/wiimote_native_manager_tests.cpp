@@ -189,10 +189,10 @@ int main() {
     Key(first, XWII_KEY_A, 2);
     Key(first, XWII_KEY_A, 0);
     assert(WaitFor([&] { return remote->native->Stats().keyReleases == 1; }));
-    assert(!manager.IsAttached(0) && !remote->wake.load());
+    assert(!manager.IsAttached(0) && !manager.ConsumeWake(0));
     Key(first, XWII_KEY_A, 1);
     // A quick press must not hide the disconnect from the connected guest.
-    assert(WaitFor([&] { return remote->wake.load(); }));
+    assert(WaitFor([&] { return remote->native->Stats().keyPresses == 2; }));
     assert(!manager.IsAttached(0));
     manager.OnLinkStateChanged(0, Bluetooth::LinkState::Down);
     assert(manager.ConsumeWake(0) && manager.IsAttached(0));
@@ -203,6 +203,8 @@ int main() {
         std::lock_guard<std::mutex> lock(fakeMutex);
         return leds[first] == 1 && leds[second] == 2;
     }));
+    std::vector<uint8_t> fresh;
+    while (manager.PopInputReport(0, fresh)) assert(fresh[0] != 0x31);
     // Reconnect waits for the old guest link to end instead of stealing slot 3.
     ManagerTestAccess::Die(manager, 1);
     candidates = {reopened, first};

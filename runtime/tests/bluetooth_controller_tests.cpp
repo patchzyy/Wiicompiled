@@ -50,7 +50,10 @@ struct FakeHost : Bluetooth::RemoteHost {
         output.emplace_back(slot, Bytes(report, report + size));
     }
     void OnLinkStateChanged(size_t slot, LinkState state) override { states[slot] = state; }
-    void OnGuestDisconnect(size_t slot) override { guestDisconnects.push_back(slot); }
+    void OnGuestDisconnect(size_t slot) override {
+        CHECK(states[slot] != LinkState::Down);
+        guestDisconnects.push_back(slot);
+    }
     void OnGuestInquiry(bool active) override { inquiry = active; }
     const char* DeviceName(size_t) const override { return "Nintendo RVL-CNT-01"; }
 };
@@ -417,6 +420,8 @@ void TestNativeProtocolThroughHle() {
     input = reports();
     CHECK(input.size() == 1 && input[0][0] == 0x21 && input[0][3] == 0xF7);
     CHECK(host.states[0] == LinkState::Down && host.states[1] == LinkState::Down);
+    guest.SendL2cap(0x0102, control, {0x15}); // virtual cable unplug
+    CHECK(host.guestDisconnects == std::vector<size_t>{2} && host.states[2] == LinkState::Down);
 }
 
 } // namespace

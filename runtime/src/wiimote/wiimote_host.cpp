@@ -220,10 +220,15 @@ bool Manager::ConsumeWake(size_t slot) {
     if (!remote) return false;
     // Only the idle guest link consumes a wake. Until then a disconnect
     // must remain visible even when the user presses a button immediately.
-    if (remote->IsNative() && remote->phase == Phase::Asleep && remote->wake.exchange(false)) {
-        SetPhase(remote, Phase::Waiting);
-        return true;
+#if defined(MKW_ENABLE_XWIIMOTE)
+    if (remote->native && remote->native->ConsumePress()) {
+        if (remote->phase == Phase::Asleep) SetPhase(remote, Phase::Waiting);
+        if (remote->phase == Phase::Waiting) {
+            remote->wake = false;
+            return true;
+        }
     }
+#endif
     return remote->phase == Phase::Waiting && remote->wake.exchange(false);
 }
 
@@ -285,8 +290,8 @@ void Manager::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
         {
             std::lock_guard<std::mutex> lock(remote->inputMutex);
             remote->input.clear();
+            SetPhase(remote, Phase::Linked, static_cast<uint8_t>(0x10u << slot));
         }
-        SetPhase(remote, Phase::Linked, static_cast<uint8_t>(0x10u << slot));
         RT_LOG(RT_TAG_HLE) << "Wii Remote " << (slot + 1) << " connected to the game" << std::endl;
     } else if (state == Bluetooth::LinkState::Down && remote->phase == Phase::Linked) {
         // Lost without the game asking (e.g. the controller was reset): offer it again.
@@ -304,6 +309,10 @@ void Manager::OnGuestDisconnect(size_t slot) {
 
 void Manager::PowerOff(const std::shared_ptr<Remote>& remote) {
     remote->wake = false;
+#if defined(MKW_ENABLE_XWIIMOTE)
+    // Only a new physical press can wake the remote, never a queued report.
+    if (remote->native) remote->native->ConsumePress();
+#endif
     if (!remote->IsNative() && Platform::Query().powerOff && !remote->address.empty()) {
         SetPhase(remote, Phase::PoweringOff);
         std::thread([remote] {
@@ -674,7 +683,6 @@ void Manager::AssignWaiting() {
 
 void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
     std::array<uint8_t, 32> buffer{};
-    uint16_t previousButtons = 0;
     while (remote->alive) {
         Report report;
         int read;
@@ -710,9 +718,6 @@ void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
             remote->extension = report[11];
         }
 
-        const uint16_t buttons = Buttons(report, remote->IsNative() ? kNativeButtonMask : kButtonMask);
-        const bool wake = remote->IsNative() ? (buttons & ~previousButtons) != 0 : buttons != 0;
-        previousButtons = buttons;
         const Phase phase = remote->phase;
         if (phase == Phase::Linked) {
             std::lock_guard<std::mutex> lock(remote->inputMutex);
@@ -734,8 +739,8 @@ void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
                 }
             }
             remote->input.push_back(std::move(report));
-        } else if (wake) {
-            if (phase == Phase::Asleep && !remote->IsNative()) {
+        } else if (!remote->IsNative() && Buttons(report, kButtonMask) != 0) {
+            if (phase == Phase::Asleep) {
                 remote->phase = Phase::Waiting;
                 remote->writeCv.notify_one();
             }

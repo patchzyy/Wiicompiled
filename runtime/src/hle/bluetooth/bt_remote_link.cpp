@@ -191,13 +191,14 @@ void RemoteLink::OnDisconnected(bool byGuest, uint64_t nowUs) {
     const bool wasReady = m_everReady;
     ClearConnection();
     m_baseband = Baseband::Idle;
-    SetState(LinkState::Down);
     if (byGuest && wasReady) {
         m_connectWanted = false;
         m_controller.Host().OnGuestDisconnect(m_slot);
     } else {
         m_retryAtUs = nowUs + kRetryDelayUs;
     }
+    // Down releases the slot for a replacement controller.
+    SetState(LinkState::Down);
 }
 
 void RemoteLink::DropFromRemote(uint8_t reason) {
@@ -539,12 +540,11 @@ void RemoteLink::HandleHidControl(Channel& channel, const uint8_t* data, size_t 
         return;
     case kHidControl:
         if (param == kHidVirtualCableUnplug) {
-            const bool wasReady = m_everReady;
-            DropFromRemote(kReasonRemoteUserTerminated);
-            if (wasReady) {
+            if (m_everReady) {
                 m_connectWanted = false;
                 m_controller.Host().OnGuestDisconnect(m_slot);
             }
+            DropFromRemote(kReasonRemoteUserTerminated);
         }
         return;
     case kHidSetReport:

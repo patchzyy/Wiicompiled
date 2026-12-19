@@ -157,6 +157,7 @@ int Device::Read(Report& report, int timeoutMs, unsigned* generation) {
             if (ret) return ret;
             if (event.type == XWII_EVENT_KEY) {
                 const uint16_t bit = Button(event.v.key.code);
+                if (event.v.key.state == 1 && bit && !(m_buttons & bit)) m_pressed = true;
                 if (m_trace && bit && event.v.key.state != 2)
                     std::cerr << "[xwiimote-trace] key=" << event.v.key.code << " state=" << event.v.key.state << '\n';
                 if (bit && event.v.key.state == 1) ++m_stats.keyPresses;
