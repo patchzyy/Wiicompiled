@@ -52,8 +52,10 @@ int main() {
                 config.at("paths").at("dvd_root").as_string() == "a/b" && Read(path).find("# keep") != std::string::npos,
                 "config update lost unrelated fields or comments");
 
-        RuntimeConfigFile::WheelSettings wheel;
+        RuntimeUserConfig live;
+        RuntimeConfigFile::WheelSettings wheel(live);
         wheel.SetFfbWheelGuid("test-wheel");
+        Require(live.ffbForceWheel == true && live.ffbWheelGuid == "test-wheel", "wheel override not applied");
         Write(path, original);
         Require(!RuntimeConfigFile::WriteSettingsFile<FailedWrite>(path, wheel.pending) &&
                 Read(path) == original, "wheel override partially saved");
@@ -62,6 +64,7 @@ int main() {
         Require(config.at("ffb").at("force_wheel").as_boolean() &&
                 config.at("ffb").at("force_wheel_guid").as_string() == "test-wheel", "wheel override missing");
         wheel.SetFfbWheelGuid("");
+        Require(live.ffbForceWheel == false && live.ffbWheelGuid == "", "wheel override not cleared");
         Require(RuntimeConfigFile::WriteSettingsFile(path, wheel.pending), "wheel override clear failed");
         config = toml::parse_str(Read(path));
         Require(!config.at("ffb").at("force_wheel").as_boolean() &&

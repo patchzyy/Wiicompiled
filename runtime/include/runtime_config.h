@@ -837,6 +837,9 @@ inline bool SetControllerButton(size_t index, std::string value) {
 }
 
 struct WheelSettings {
+    explicit WheelSettings(RuntimeUserConfig& live) : config(live) {}
+
+    RuntimeUserConfig& config;
     SettingChanges pending;
     bool changed = false;
 
@@ -851,56 +854,56 @@ struct WheelSettings {
     }
 
     void SetFfbEnabled(bool value) {
-        Mutable().ffbEnabled = value;
+        config.ffbEnabled = value;
         Stage("ffb", "enabled", value ? "true" : "false");
     }
 
     void SetFfbWheelGuid(std::string value) {
-        Mutable().ffbWheelGuid = value;
-        Mutable().ffbForceWheel = !value.empty();
+        config.ffbWheelGuid = value;
+        config.ffbForceWheel = !value.empty();
         Stage("ffb", "force_wheel_guid", FormatString(value));
         Stage("ffb", "force_wheel", value.empty() ? "false" : "true");
     }
 
     void SetFfbStrength(int32_t value) {
         value = std::clamp(value, 0, 100);
-        Mutable().ffbStrength = value;
+        config.ffbStrength = value;
         Stage("ffb", "strength", std::to_string(value));
     }
 
     void SetFfbSpring(int32_t value) {
         value = std::clamp(value, 0, 100);
-        Mutable().ffbSpring = value;
+        config.ffbSpring = value;
         Stage("ffb", "spring", std::to_string(value));
     }
 
     void SetAcceleratorAxis(int32_t value) {
         value = value >= 0 && value <= 7 ? value : -1;
-        Mutable().acceleratorAxis = value;
+        config.acceleratorAxis = value;
         Stage("controller", "accelerator_axis", std::to_string(value));
     }
 
     void SetBrakeAxis(int32_t value) {
         value = value >= 0 && value <= 7 ? value : -1;
-        Mutable().brakeAxis = value;
+        config.brakeAxis = value;
         Stage("controller", "brake_axis", std::to_string(value));
     }
 
     void SetPedalInverted(bool accelerator, std::optional<bool> value) {
-        (accelerator ? Mutable().acceleratorInverted : Mutable().brakeInverted) = value;
+        (accelerator ? config.acceleratorInverted : config.brakeInverted) = value;
         Stage("controller", accelerator ? "accelerator_inverted" : "brake_inverted",
                             !value ? R"("auto")" : *value ? "true" : "false");
     }
 
     void SetSteeringSensitivity(int32_t value) {
         value = std::clamp(value, 100, 900);
-        Mutable().steeringSensitivity = value;
+        config.steeringSensitivity = value;
         Stage("controller", "steering_sensitivity", std::to_string(value));
     }
 
     void SetFfbVibration(int32_t value) {
         value = std::clamp(value, 0, 100);
-        Mutable().ffbVibration = value;
+        config.ffbVibration = value;
         Stage("ffb", "vibration", std::to_string(value));
     }
 };

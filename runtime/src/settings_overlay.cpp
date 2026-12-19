@@ -837,7 +837,7 @@ void DrawMotionTrickSettings(uint32_t port) {
 }
 
 void DrawWheelSettings(uint32_t port) {
-    static RuntimeConfigFile::WheelSettings settings;
+    static RuntimeConfigFile::WheelSettings settings(RuntimeConfigFile::Mutable());
     const int selectedIndex = PADGetIndexForPort(port);
     if (auto* gamepad = selectedIndex >= 0 ? PADGetSDLGamepadForIndex(selectedIndex) : nullptr) {
         char guid[33] = {};
