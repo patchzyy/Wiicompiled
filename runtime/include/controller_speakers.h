@@ -51,6 +51,11 @@ inline uint32_t LineMask(const Ports& routes) {
     return lines;
 }
 
+// Keep disconnected lines reserved only while the sound still targets them.
+inline uint32_t ReservedLines(uint32_t previous, uint32_t active, uint32_t output) {
+    return output & (previous | active);
+}
+
 using Samples = std::array<int16_t, 18>; // 3 ms at 6 kHz
 inline constexpr unsigned kFrames = Samples{}.size() * 8; // 48 kHz stereo
 

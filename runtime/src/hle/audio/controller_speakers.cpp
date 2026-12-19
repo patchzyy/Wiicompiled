@@ -64,13 +64,18 @@ extern "C" void SetSpeakerLines(CpuContext* ctx) {
     const uint32_t lines = ctx->gpr[4];
     const uint32_t sony = lines & ActiveLines();
     MKW_GUEST_NEXT(80713C80)(ctx);
-    if (!sony || !handle) return;
+    if (!handle) return;
 
-    // RSARPlayer scales every remote by WPAD volume and skips routing at zero.
-    // Give only the Sony lines unity gain here. Their USB streams apply F10.
     const uint32_t sound = Memory::Read32(handle);
     if (!sound) return;
-    SetSoundLines(sound, sony);
+    if (!sony) {
+        // At zero WPAD volume the game can leave BasicSound::mOutputLineFlag unchanged.
+        SetSoundLines(sound, Memory::Read32(sound + 0xb8));
+        return;
+    }
+
+    // Give only the Sony lines unity gain here. Their USB streams apply F10.
+    SetSoundLines(sound, lines);
     ctx->gpr[3] = sound;
     ctx->gpr[4] = lines;
     MKW_GUEST_FUNC(8008F640)(ctx); // BasicSound::SetOutputLine

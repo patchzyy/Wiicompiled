@@ -231,7 +231,8 @@ void UpdatePads() {
         const auto index = PADGetIndexForPort(port);
         auto* gamepad = index < 0 ? nullptr : PADGetSDLGamepadForIndex(index);
         SDL_JoystickID id = gamepad ? SDL_GetGamepadID(gamepad) : 0;
-        if (state.pads[port].id == id && (!id || volume[state.pads[port].type].load() > 0)) continue;
+        // Keep an open pad on its line at zero gain. Render applies the live volume.
+        if (state.pads[port].id == id) continue;
         const int pid = gamepad ? SDL_GetGamepadProduct(gamepad) : 0;
         const Device type = pid == 0x09cc ? PS4 : PS5;
         const char* path = gamepad ? SDL_GetGamepadPath(gamepad) : nullptr;
@@ -287,8 +288,11 @@ uint32_t OutputLine(uint32_t port) {
 void SetSoundLines(uint32_t sound, uint32_t lines) {
     auto& state = Speakers();
     std::lock_guard lock(state.mutex);
-    if (lines) state.soundLines[sound] = lines;
-    else state.soundLines.erase(sound);
+    const auto it = state.soundLines.find(sound);
+    const uint32_t previous = it == state.soundLines.end() ? 0 : it->second;
+    const uint32_t reserved = ReservedLines(previous, state.lines, lines);
+    if (reserved) state.soundLines[sound] = reserved;
+    else if (it != state.soundLines.end()) state.soundLines.erase(it);
 }
 
 Routes CaptureRoutes() {

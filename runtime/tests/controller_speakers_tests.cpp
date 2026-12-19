@@ -13,6 +13,12 @@ int main() {
     CHECK((mixed == Ports{-1, 3, 1, -1}));
     CHECK(LineMask(mixed) == 0b01100);
     CHECK(LineMask(kUnused) == 0);
+    const uint32_t playing = ReservedLines(0, 0x10, 0x11);
+    CHECK(playing == 0x10);
+    CHECK(ReservedLines(playing, 0, 0x11) == playing);
+    CHECK(ReservedLines(playing, 0, 1) == 0);
+    CHECK(ReservedLines(playing, 0x08, 0x0b) == 0x08);
+    CHECK(ReservedLines(playing, 0x10, 0) == 0);
     CHECK(AssignChannels(mixed, 0, 0) == kUnused);
     CHECK(AssignChannels(mixed, 0xf, 0xf) == kUnused);
     CHECK(AssignChannels(mixed, 0b1010, 0) == mixed);
@@ -80,5 +86,15 @@ int main() {
     CHECK(previous == 1000);
     Render(samples, previous, 0, stereo.data());
     CHECK(std::all_of(stereo.begin(), stereo.end(), [](int s) { return s == 0; }));
+    const Ports original = AssignChannels(kUnused, 1, 0);
+    for (Device device : {PS4, PS5}) {
+        volume[device] = 0;
+        Render(samples, previous, Gain(device), stereo.data());
+        CHECK(std::all_of(stereo.begin(), stereo.end(), [](int s) { return s == 0; }));
+        CHECK(AssignChannels(original, 1, 0, playing >> 1) == original);
+        volume[device] = 1;
+        Render(samples, previous, Gain(device), stereo.data());
+        CHECK(stereo[15] == samples.front() && stereo.back() == samples.back());
+    }
     return 0;
 }
