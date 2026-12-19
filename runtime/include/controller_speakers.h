@@ -73,7 +73,7 @@ struct Route {
 };
 using Routes = std::array<Route, 4>;
 
-struct DisconnectedPad {
+struct LineOwner {
     Route route;
     Device type = PS4;
     std::string serial;
@@ -83,6 +83,19 @@ struct DisconnectedPad {
         // A USB reconnect gets a new SDL instance ID. A port alone is not an identity.
         return route.Matches(current) ||
                (!serial.empty() && serial != "00-00-00-00-00-00" && serial == currentSerial);
+    }
+
+    bool Restore(Ports& routes, unsigned channel, uint32_t playing) const {
+        if (route.port < 0 || routes[channel] >= 0 || !(playing & (2u << channel))) return false;
+        for (unsigned i = 0; i < routes.size(); ++i) {
+            if (routes[i] != route.port) continue;
+            // Let a sound on the temporary line finish before moving the pad back.
+            if (playing & (2u << i)) return false;
+            routes[i] = -1;
+            break;
+        }
+        routes[channel] = route.port;
+        return true;
     }
 };
 

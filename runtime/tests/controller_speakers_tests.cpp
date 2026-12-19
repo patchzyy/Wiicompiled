@@ -41,7 +41,7 @@ int main() {
     CHECK(removed == kUnused);
     CHECK(AssignChannels(removed, 1, 0, playing >> 1)[3] == -1);
 
-    const DisconnectedPad owner{{0, 7}, PS5, "aa-bb-cc-dd-ee-ff"};
+    const LineOwner owner{{0, 7}, PS5, "aa-bb-cc-dd-ee-ff"};
     CHECK(owner.Matches({0, 7}, PS5, ""));
     CHECK(owner.Matches({0, 11}, PS5, owner.serial));
     CHECK(!owner.Matches({1, 11}, PS5, owner.serial));
@@ -49,8 +49,20 @@ int main() {
     CHECK(!owner.Matches({0, 11}, PS5, "aa-bb-cc-dd-ee-00"));
     CHECK(!owner.Matches({0, 11}, PS5, ""));
     CHECK(!owner.Matches({0, 0}, PS5, owner.serial));
-    const DisconnectedPad unknown{{0, 7}, PS4, "00-00-00-00-00-00"};
+    const LineOwner unknown{{0, 7}, PS4, "00-00-00-00-00-00"};
     CHECK(!unknown.Matches({0, 11}, PS4, unknown.serial));
+
+    Ports fallback = AssignChannels(removed, 1, 8, playing >> 1);
+    CHECK((fallback == Ports{-1, -1, 0, -1}));
+    CHECK(!owner.Restore(fallback, 3, 0));
+    CHECK(!owner.Restore(fallback, 3, playing | 0x08));
+    CHECK((fallback == Ports{-1, -1, 0, -1}));
+    CHECK(owner.Restore(fallback, 3, playing));
+    CHECK(fallback == original);
+    CHECK(AssignChannels(fallback, 1, 0, playing >> 1) == original);
+    Ports occupied = {-1, -1, 0, 1};
+    CHECK(!owner.Restore(occupied, 3, playing));
+    CHECK((occupied == Ports{-1, -1, 0, 1}));
 
     for (unsigned wpad = 0; wpad < 16; ++wpad) {
         for (unsigned ready = 0; ready < 16; ++ready) {

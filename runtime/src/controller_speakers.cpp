@@ -18,7 +18,6 @@
 #include <initguid.h>
 #include <devpkey.h>
 
-#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -159,7 +158,7 @@ struct State {
     std::array<Queue, 4> queues{};
     unsigned ready = 0;
     Ports routes = kUnused;
-    std::array<DisconnectedPad, 4> disconnected;
+    std::array<LineOwner, 4> owners;
     std::unordered_map<uint32_t, uint32_t> soundLines;
     std::atomic<uint32_t> lines{0};
 
@@ -252,14 +251,8 @@ void UpdatePads() {
             (pid != 0x09cc && pid != 0x0ce6 && pid != 0x0df2) ||
             SDL_GetGamepadConnectionState(gamepad) == SDL_JOYSTICK_CONNECTION_WIRELESS) id = 0;
         if (state.pads[port].id == id) continue;
-        auto& pad = state.pads[port];
-        for (unsigned channel = 0; channel < state.routes.size(); ++channel) {
-            if (state.routes[channel] == port) {
-                state.disconnected[channel] = {{port, pad.id}, pad.type, pad.serial};
-            }
-        }
         const char* serial = id ? SDL_GetGamepadSerial(gamepad) : nullptr;
-        pad = id ? Pad{id, type, path, serial ? serial : ""} : Pad{};
+        state.pads[port] = id ? Pad{id, type, path, serial ? serial : ""} : Pad{};
         state.ready &= ~(1u << port);
         state.queues[port].size = 0;
         if (!state.worker.joinable()) {
@@ -286,20 +279,16 @@ void UpdatePads() {
     uint32_t playing = 0;
     for (const auto& sound : state.soundLines) playing |= sound.second;
     for (unsigned channel = 0; channel < state.routes.size(); ++channel) {
-        auto& owner = state.disconnected[channel];
+        auto& owner = state.owners[channel];
         const int port = owner.route.port;
         if (port < 0) continue;
         if (!(playing & (2u << channel))) {
             owner = {};
             continue;
         }
-        if (!(state.ready & (1u << port)) || (wpad & (1u << channel))) continue;
+        if (state.routes[channel] >= 0 || !(state.ready & (1u << port)) || (wpad & (1u << channel))) continue;
         const auto& pad = state.pads[port];
-        if (owner.Matches({port, pad.id}, pad.type, pad.serial) &&
-            std::find(state.routes.begin(), state.routes.end(), port) == state.routes.end()) {
-            state.routes[channel] = port;
-            owner = {};
-        }
+        if (owner.Matches({port, pad.id}, pad.type, pad.serial)) owner.Restore(state.routes, channel, playing);
     }
     state.routes = AssignChannels(state.routes, state.ready, wpad, playing >> 1, retrying);
     state.lines = LineMask(state.routes, state.ready);
@@ -326,8 +315,18 @@ void SetSoundLines(uint32_t sound, uint32_t lines) {
     const auto it = state.soundLines.find(sound);
     const uint32_t previous = it == state.soundLines.end() ? 0 : it->second;
     const uint32_t reserved = ReservedLines(previous, state.lines, lines);
-    if (reserved) state.soundLines[sound] = reserved;
-    else if (it != state.soundLines.end()) state.soundLines.erase(it);
+    if (!reserved) {
+        if (it != state.soundLines.end()) state.soundLines.erase(it);
+        return;
+    }
+    state.soundLines[sound] = reserved;
+    // Remember the owner before a disconnect or a Wii Remote displaces the line.
+    for (unsigned channel = 0; channel < state.routes.size(); ++channel) {
+        const int port = state.routes[channel];
+        if (port < 0 || !(reserved & (2u << channel))) continue;
+        const auto& pad = state.pads[port];
+        state.owners[channel] = {{port, pad.id}, pad.type, pad.serial};
+    }
 }
 
 Routes CaptureRoutes() {
