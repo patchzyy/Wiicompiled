@@ -622,7 +622,7 @@ void Draw() {
             const auto mapping = g_wizard.wheel ? BuildMappingString() : std::string{};
             const bool needsSteering = g_wizard.wheel && !controller_mapping_rules::HasSteering(mapping);
             const bool needsPedals = g_wizard.wheel && controller_mapping_rules::IncompletePedals(
-                mapping, g_wizard.bindings[0].has_value(), g_wizard.bindings[1].has_value());
+                mapping, g_wizard.originalMapping, g_wizard.bindings[0] && g_wizard.bindings[1]);
             if (needsSteering) ImGui::TextDisabled("Go back and bind steering before saving.");
             if (needsPedals) ImGui::TextWrapped("Pedal bindings replace automatic pedals. Go back and bind both A and B.");
             ImGui::BeginDisabled(boundCount == 0 || needsSteering || needsPedals);

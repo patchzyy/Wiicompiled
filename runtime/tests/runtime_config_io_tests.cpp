@@ -1,3 +1,27 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <filesystem>
+
+namespace {
+bool denyBackupSearch = false;
+HANDLE TestFindFirstFile(LPCWSTR pattern, LPWIN32_FIND_DATAW data) {
+    if (denyBackupSearch) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    return FindFirstFileW(pattern, data);
+}
+}
+#define FindFirstFileW TestFindFirstFile
+#include "host_file.h"
+#undef FindFirstFileW
+#endif
 #include "runtime_config.h"
 
 #include <iostream>
@@ -67,6 +91,12 @@ int main() {
         const auto fresh = RuntimeConfigFile::ReadConfigFile(path);
         Require(!fresh.ffbEnabled && !fresh.rumbleEnabled, "missing config changed first-run defaults");
 #ifdef _WIN32
+        denyBackupSearch = true;
+        const auto uncertain = RuntimeConfigFile::ReadConfigFile(path);
+        denyBackupSearch = false;
+        Require(uncertain.ffbEnabled == false && uncertain.rumbleEnabled == false, "unreadable backup search enabled effects");
+        const auto newFolder = RuntimeConfigFile::ReadConfigFile(root / "new" / "Config.toml");
+        Require(!newFolder.ffbEnabled && !newFolder.rumbleEnabled, "missing directory changed first-run defaults");
         const auto recovery = root / "Config.toml.tmp-12-34-56.bak";
         std::filesystem::rename(backup, recovery);
         const auto missing = RuntimeConfigFile::ReadConfigFile(path);

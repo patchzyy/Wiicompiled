@@ -613,7 +613,7 @@ inline RuntimeUserConfig ReadConfigFile(const std::filesystem::path& path) {
         return config;
     }
 #ifdef _WIN32
-    if (RuntimeHostFile::HasRecoveryBackup(path, ec)) {
+    if (RuntimeHostFile::HasRecoveryBackup(path, ec) || ec) {
         std::cerr << "[runtime-config] Cannot open " << PathToUtf8(path)
                   << ". Check for a backup before restarting. Force feedback disabled." << std::endl;
         config.rumbleEnabled = false;

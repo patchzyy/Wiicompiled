@@ -99,21 +99,34 @@ inline std::string KeepSkippedBindings(std::string mapping, std::string_view ori
     return mapping + extra;
 }
 
-// An SDL pedal binding takes over both pedals from the raw wheel reader.
-inline bool IncompletePedals(std::string_view mapping, bool editedA, bool editedB) {
-    unsigned buttons = 0;
-    unsigned pedals = 0;
+struct PedalBindings {
+    unsigned controls = 0;
+    unsigned axes = 0;
+};
+
+inline PedalBindings GetPedalBindings(std::string_view mapping) {
+    PedalBindings result;
     for (const auto field : MappingFields(mapping)) {
         const auto key = BindingKey(field);
         if (key != "a" && key != "b") continue;
         const unsigned bit = key == "a" ? 1u : 2u;
-        buttons |= bit;
+        result.controls |= bit;
         auto input = field.substr(field.find(':') + 1);
         if (input.front() == '+' || input.front() == '-') input.remove_prefix(1);
-        if (!input.empty() && input.front() == 'a') pedals |= bit;
+        if (!input.empty() && input.front() == 'a') result.axes |= bit;
     }
-    // Keep deliberate pedal/button pairs, including edits that leave both untouched.
-    return pedals != 0 && pedals != 3 && (buttons != 3 || editedA != editedB);
+    return result;
+}
+
+// An SDL pedal binding takes over both pedals from the raw wheel reader.
+inline bool IncompletePedals(std::string_view mapping, std::string_view original, bool boundBoth) {
+    const auto current = GetPedalBindings(mapping);
+    if (current.axes == 0 || current.axes == 3) return false;
+    if (current.controls != 3) return true;
+    if (boundBoth) return false;
+    // Keep an existing mixed layout when the same control is still a pedal.
+    const auto previous = GetPedalBindings(original);
+    return previous.controls != 3 || previous.axes != current.axes;
 }
 
 inline bool HasSteering(std::string_view mapping) {

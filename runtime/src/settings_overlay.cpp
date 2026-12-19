@@ -753,10 +753,11 @@ void DrawExpressionSettings() {
 }
 
 void DrawRumbleSettings() {
+    static bool saveFailed = false;
     ImGui::Separator();
     if (ImGui::Checkbox("Controller vibration", &g_rumbleEnabled)) {
         PAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
-        RuntimeConfigFile::SetRumbleEnabled(g_rumbleEnabled);
+        saveFailed = !RuntimeConfigFile::SetRumbleEnabled(g_rumbleEnabled);
         wheel_ffb::NotifyControllersChanged();
         if (!g_rumbleEnabled) {
             // Stop whatever is already running: the game will not send another
@@ -769,6 +770,12 @@ void DrawRumbleSettings() {
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Applies to every port.");
+    }
+    if (saveFailed) {
+        ImGui::TextWrapped("Could not confirm the vibration setting was saved. It may change after restart.");
+        if (ImGui::Button("Retry saving vibration")) {
+            saveFailed = !RuntimeConfigFile::SetRumbleEnabled(g_rumbleEnabled);
+        }
     }
 }
 
@@ -897,7 +904,11 @@ void DrawWheelSettings(uint32_t port) {
     if (auto* gamepad = selectedIndex >= 0 ? PADGetSDLGamepadForIndex(selectedIndex) : nullptr) {
         char guid[33] = {};
         SDL_GUIDToString(SDL_GetJoystickGUIDForID(SDL_GetGamepadID(gamepad)), guid, sizeof(guid));
-        bool forceWheel = RuntimeConfigFile::FfbForceWheel() && RuntimeConfigFile::FfbWheelGuid() == guid;
+        const auto wheelGuid = RuntimeConfigFile::FfbWheelGuid();
+        if (RuntimeConfigFile::FfbForceWheel() && wheelGuid.empty()) {
+            ImGui::TextWrapped("The wheel override needs a device ID. Select your wheel's port and enable the option below.");
+        }
+        bool forceWheel = RuntimeConfigFile::FfbForceWheel() && wheelGuid == guid;
         if (ImGui::Checkbox("Treat this device ID as a racing wheel", &forceWheel)) {
             settings.SetFfbWheelGuid(forceWheel ? guid : "");
             wheel_ffb::NotifyControllersChanged();

@@ -35,12 +35,20 @@ void CheckWheelSettings() {
                 "id,Wheel,a:-a4,b:+a4,leftx:a0,", "keep the other half of a split pedal");
     const auto partial = KeepSkippedBindings("id,Wheel,a:-a4,", "id,Wheel,b:b1,leftx:a0,");
     const auto combined = KeepSkippedBindings("id,Wheel,a:-a4,", "id,Wheel,b:+a4,leftx:a0,");
-    Require(IncompletePedals(partial, true, false) && IncompletePedals("id,Wheel,a:b0,b:a3~,", false, true) &&
-            IncompletePedals("id,Wheel,b:+a3,", false, false), "partial wheel mapping dropped a pedal");
-    Require(!IncompletePedals(combined, true, false) && !IncompletePedals(edited, true, true) &&
-            !IncompletePedals("id,Wheel,a:b0,b:b1,", true, false), "complete pair rejected");
-    Require(!IncompletePedals(partial, true, true) && !IncompletePedals(partial, false, false),
+    const auto buttons = "id,Wheel,a:b0,b:b1,";
+    Require(IncompletePedals(partial, buttons, false) && IncompletePedals("id,Wheel,a:b0,b:a3~,", buttons, false) &&
+            IncompletePedals("id,Wheel,b:+a3,", edited, false), "partial wheel mapping dropped a pedal");
+    Require(!IncompletePedals(combined, buttons, false) && !IncompletePedals(edited, buttons, true) &&
+            !IncompletePedals(buttons, edited, false), "complete pair rejected");
+    Require(!IncompletePedals(partial, buttons, true) && !IncompletePedals(partial, partial, false),
             "intentional throttle and button pair rejected");
+    const auto changeButton = KeepSkippedBindings("id,Wheel,b:b2,", partial);
+    const auto changePedal = KeepSkippedBindings("id,Wheel,a:+a3,", partial);
+    Require(!IncompletePedals(changeButton, partial, false) && !IncompletePedals(changePedal, partial, false) &&
+            !IncompletePedals("id,Wheel,a:b2,b:a3~,", "id,Wheel,a:b1,b:+a3,", false),
+            "edit to an existing pedal and button layout rejected");
+    Require(IncompletePedals(changeButton, edited, false) && IncompletePedals("id,Wheel,a:b1,b:-a4,", partial, false),
+            "accidental change to pedal roles accepted");
     Require(HasSteering(edited) && !HasSteering("id,Wheel,a:-a4,b:+a5,"), "steering required");
     Require(PedalActivated(-16384, -40000) && !PedalActivated(5000, -27000) &&
             !PedalActivated(10000, 10000) && PedalActivated(16383, 16383), "pedal activation point");

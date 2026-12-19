@@ -114,7 +114,9 @@ inline bool HasRecoveryBackup(const std::filesystem::path& target, std::error_co
         return true;
     }
     const auto error = GetLastError();
-    if (error != ERROR_FILE_NOT_FOUND) ec = std::error_code(error, std::system_category());
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+        ec = std::error_code(error, std::system_category());
+    }
     return false;
 }
 #endif
