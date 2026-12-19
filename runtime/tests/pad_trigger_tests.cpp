@@ -31,6 +31,10 @@ bool InputBlocked() noexcept { return g_blocked; }
 void Apply(PADStatus*) noexcept {}
 }
 
+namespace ControllerSpeakers {
+void UpdatePads() {}
+}
+
 namespace MotionTrick {
 void Apply(PADStatus*) noexcept {}
 }

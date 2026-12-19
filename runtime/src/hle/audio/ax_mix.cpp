@@ -5,6 +5,7 @@
 #include "abi_bridge.h"
 #include "perf_stats.h"
 #include "audio_backend.h"
+#include "controller_speakers.h"
 #include "ax_mix_kernels.h"
 #include "isa/big_endian.h"
 #include "memory.h"
@@ -1280,9 +1281,13 @@ private:
         const std::array<int*, 4> buffers = {all[kBusWm0Main], all[kBusWm1Main], all[kBusWm2Main],
                                              all[kBusWm3Main]};
         for (uint32_t i = 0; i < buffers.size(); ++i) {
-            for (uint32_t j = 0; j < kAxWiimoteSamplesPerFrame; ++j) {
-                MixWrite16(addresses[i] + j * 2, static_cast<uint16_t>(ClampS16(buffers[i][j])));
+            ControllerSpeakers::Samples samples;
+            static_assert(samples.size() == kAxWiimoteSamplesPerFrame);
+            for (uint32_t j = 0; j < samples.size(); ++j) {
+                samples[j] = ClampS16(buffers[i][j]);
+                MixWrite16(addresses[i] + j * 2, static_cast<uint16_t>(samples[j]));
             }
+            ControllerSpeakers::Submit(i, samples);
         }
     }
 

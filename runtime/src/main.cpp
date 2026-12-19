@@ -69,6 +69,7 @@
 #include "ppc_runtime.h"
 #include "aurora_events.h"
 #include "wiimote_host.h"
+#include "controller_speakers.h"
 #include "discord_presence.h"
 #include "steam_input_layout.h"
 #include "fiber_manager.h"
@@ -1765,6 +1766,9 @@ int RuntimeMain(int argc, char** argv) {
         UpdateMkwDynamicAspectSurface(auroraInfo.windowSize.native_fb_width,
                                       auroraInfo.windowSize.native_fb_height);
         settings_overlay::InitializeRuntimeSettings();
+        if (g_headless) {
+            for (auto& gain : ControllerSpeakers::volume) gain = 0;
+        }
         if (!g_headless) {
             SteamInputLayout::Initialize(RuntimeConfigFile::SteamInputOverrideEnabled(),
                                          RuntimeConfigFile::SteamInputAppId());
@@ -1816,6 +1820,7 @@ int RuntimeMain(int argc, char** argv) {
         // Shutdown fiber system
         Fiber::GuestFiberManager::Shutdown();
         WindowPlacementPersistence::Flush(true);
+        ControllerSpeakers::Shutdown();
         Wiimote::Shutdown();
         SteamInputLayout::Release();
         GxWorker::Stop();
@@ -1838,6 +1843,7 @@ int RuntimeMain(int argc, char** argv) {
         SetRuntimeExitCodeImpl(1);
         Fiber::GuestFiberManager::Shutdown();
         WindowPlacementPersistence::Flush(true);
+        ControllerSpeakers::Shutdown();
         Wiimote::Shutdown();
         GxWorker::Stop();
         aurora_shutdown();
@@ -1853,6 +1859,7 @@ int RuntimeMain(int argc, char** argv) {
         SetRuntimeExitCodeImpl(1);
         Fiber::GuestFiberManager::Shutdown();
         WindowPlacementPersistence::Flush(true);
+        ControllerSpeakers::Shutdown();
         Wiimote::Shutdown();
         GxWorker::Stop();
         aurora_shutdown();

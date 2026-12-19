@@ -1,6 +1,7 @@
 #include "settings_overlay.h"
 #include "gx_worker.h"
 #include "audio_backend.h"
+#include "controller_speakers.h"
 #include "aurora_events.h"
 #include "controller_button_names.h"
 #include "controller_mapping_wizard.h"
@@ -1123,6 +1124,20 @@ void DrawAudioSettings() {
     DrawKeyBinding("Mute shortcut", g_muteHotkey, RebindKind::MuteHotkey, 0,
                    std::max(60.0f, labelColumn - ImGui::GetCursorPosX()));
     ImGui::Separator();
+    constexpr std::array<const char*, ControllerSpeakers::Count> labels{
+        "Wii Remote Speaker", "PS4 Speaker", "PS5 Speaker"};
+    for (size_t i = 0; i < labels.size(); ++i) {
+        int percent = static_cast<int>(std::lround(ControllerSpeakers::volume[i].load() * 100.0f));
+        if (ImGui::SliderInt(labels[i], &percent, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
+            const float volume = percent / 100.0f;
+            ControllerSpeakers::volume[i] = volume;
+            RuntimeConfigFile::SetSpeakerVolume(i, volume);
+        }
+        if (i != ControllerSpeakers::WiiRemote && ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Requires Windows and a USB audio connection to a DualShock 4 v2 or DualSense.");
+        }
+    }
+    ImGui::Separator();
     if (ImGui::Checkbox("Mix audio on a worker thread", &g_audioMixWorker)) {
         // Applies immediately: SetMixWorkerEnabled joins any in-flight mix
         // before switching, so the change never lands mid-frame.
@@ -2045,6 +2060,9 @@ void InitializeRuntimeSettings() noexcept {
     ApplyConfiguredMappings();
     AudioBackend::Instance().SetMasterVolume(static_cast<float>(g_audioVolumePercent) / 100.0f);
     AudioBackend::Instance().SetMuted(g_audioMuted);
+    for (size_t i = 0; i < ControllerSpeakers::Count; ++i) {
+        ControllerSpeakers::volume[i] = RuntimeConfigFile::Get().speakerVolumes[i].value_or(1.0f);
+    }
     MusicAttenuation::SetMusicVolume(static_cast<float>(g_musicVolumePercent) / 100.0f);
     MusicAttenuation::SetSoundEffectsVolume(static_cast<float>(g_soundEffectsVolumePercent) / 100.0f);
     MusicAttenuation::SetUiVolume(static_cast<float>(g_uiVolumePercent) / 100.0f);
@@ -2132,6 +2150,7 @@ void ReleaseControllers() noexcept {
     constexpr std::array<uint32_t, PAD_MAX_CONTROLLERS> stopAll{
         PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD};
     PADControlAllMotors(stopAll.data());
+    ControllerSpeakers::Shutdown();
     Wiimote::Shutdown();
     // SDL hands LED and rumble reports to its own HIDAPI sender thread rather
     // than writing them here, so without this the process dies before the

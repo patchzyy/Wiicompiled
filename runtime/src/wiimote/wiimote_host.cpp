@@ -1,5 +1,6 @@
 #include "wiimote_host.h"
 
+#include "controller_speakers.h"
 #include "input_bindings.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
@@ -48,6 +49,7 @@ constexpr int kReadTimeoutMs = 200;
 constexpr size_t kInputQueueLimit = 32;
 constexpr uint16_t kButtonMask = 0x9F1F;
 constexpr uint8_t kReportSpeakerData = 0x18;
+constexpr uint8_t kReportSpeakerMute = 0x19;
 
 enum class Phase : uint8_t {
     Waiting,    // connected to the PC, offered to the game
@@ -232,13 +234,7 @@ void Manager::SendOutputReport(size_t slot, const uint8_t* report, size_t size) 
     if (!remote || remote->phase != Phase::Linked || size == 0) return;
     remote->extensionState.ObserveOutput(report, size);
     const bool rumble = size >= 2 && (report[1] & 0x01) != 0;
-    const bool rumbleChanged = size >= 2 && remote->gameRumble.exchange(rumble) != rumble;
-    // PC Bluetooth cannot feed the speaker smoothly enough to sound right, but
-    // WPAD may carry a rumble change only on speaker data.
-    if (report[0] == kReportSpeakerData) {
-        if (rumbleChanged) Queue(*remote, {0x10, static_cast<uint8_t>(rumble ? 0x01 : 0x00)});
-        return;
-    }
+    if (size >= 2) remote->gameRumble = rumble;
     Queue(*remote, Report(report, report + size));
 }
 
@@ -610,6 +606,9 @@ void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
 void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
     auto lastWrite = Clock::now();
     auto lastBlink = Clock::time_point{};
+    auto nextPacket = Clock::time_point{};
+    bool guestMuted = true;
+    bool speakerMuted = true;
     bool blinkOn = false;
     bool appliedRumble = false;
     Phase lastPhase = Phase::Linked; // forces the quiet setup on the first pass
@@ -632,10 +631,42 @@ void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
         const bool rumbleAllowed = PAD_HLE_RumbleEnabled();
         const Phase phase = remote->phase;
         // Queued just before the game let go of the remote.
-        if (phase != Phase::Linked) batch.clear();
+        if (phase != Phase::Linked) {
+            batch.clear();
+            guestMuted = speakerMuted = true;
+            nextPacket = {};
+        }
+        const bool mute = ControllerSpeakers::Gain(ControllerSpeakers::WiiRemote) == 0;
+        const bool wantedMute = guestMuted || mute;
+        if (speakerMuted != wantedMute) {
+            const uint8_t control[]{kReportSpeakerMute,
+                                    static_cast<uint8_t>((wantedMute ? 4 : 0) | (appliedRumble && rumbleAllowed))};
+            if (SDL_hid_write(remote->device, control, sizeof(control)) >= 0) speakerMuted = wantedMute;
+        }
+        // WPAD can submit several 40-sample packets in one guest timeslice.
+        // Bound the delay for buttons, rumble and other control reports.
+        int packets = static_cast<int>(std::count_if(batch.begin(), batch.end(),
+            [](const Report& r) { return r[0] == kReportSpeakerData; }));
         for (Report& report : batch) {
             if (report.size() >= 2 && !rumbleAllowed) report[1] &= 0xFE;
-            if (!write(report)) break;
+            if (report[0] == kReportSpeakerMute && report.size() >= 2) {
+                guestMuted = (report[1] & 4) != 0;
+                speakerMuted = guestMuted || mute;
+                if (speakerMuted) report[1] |= 4;
+            }
+            if (report[0] == kReportSpeakerData) {
+                if (--packets >= 4 || report.size() < 2) continue;
+                std::this_thread::sleep_until(nextPacket);
+                if (remote->phase != Phase::Linked || !remote->alive) break;
+                const int samples = (report[1] >> 3) * 2;
+                nextPacket = std::max(nextPacket, Clock::now() - std::chrono::milliseconds(1)) +
+                             std::chrono::microseconds(samples * 1000000 / 6000);
+                // Some adapters reject streaming even when input works.
+                if (SDL_hid_write(remote->device, report.data(), report.size()) < 0) continue;
+                lastWrite = Clock::now();
+            } else if (!write(report)) {
+                break;
+            }
             if (report.size() >= 2) appliedRumble = (report[1] & 0x01) != 0;
         }
         if (!remote->alive) break;

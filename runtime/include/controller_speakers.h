@@ -1,0 +1,75 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+
+namespace ControllerSpeakers {
+
+enum Device { WiiRemote, PS4, PS5, Count };
+inline constexpr std::array<const char*, Count> kKeys{
+    "wii_remote_volume", "ps4_speaker_volume", "ps5_speaker_volume"};
+inline std::array<std::atomic<float>, Count> volume{1.0f, 1.0f, 1.0f};
+
+inline std::atomic<bool> muted{false};
+
+inline float Gain(Device device) {
+    return muted.load() ? 0.0f : volume[device].load();
+}
+
+using Ports = std::array<int, 4>;
+constexpr Ports kUnused{-1, -1, -1, -1};
+
+// PAD ports and WPAD channels are independent. Keep existing assignments
+// stable and leave the lower channels free for newly connected Wii Remotes.
+inline Ports AssignChannels(Ports previous, unsigned ready, unsigned wpad) {
+    Ports result = kUnused;
+    for (int channel = 0; channel < 4; ++channel) {
+        const int port = previous[channel];
+        if (port >= 0 && (ready & (1u << port)) && !(wpad & (1u << channel))) {
+            result[channel] = port;
+            ready &= ~(1u << port);
+        }
+    }
+    for (int port = 0; port < 4; ++port) {
+        if (!(ready & (1u << port))) continue;
+        for (int channel = 3; channel >= 0; --channel) {
+            if (result[channel] < 0 && !(wpad & (1u << channel))) {
+                result[channel] = port;
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+inline uint32_t LineMask(const Ports& routes) {
+    uint32_t lines = 0;
+    for (int channel = 0; channel < 4; ++channel) {
+        if (routes[channel] >= 0) lines |= 2u << channel;
+    }
+    return lines;
+}
+
+using Samples = std::array<int16_t, 18>; // 3 ms at 6 kHz
+inline constexpr unsigned kFrames = Samples{}.size() * 8; // 48 kHz stereo
+
+inline void Render(const Samples& samples, int& previous, float gain, int16_t* dst) {
+    // The internal speaker takes front right. Leave the headset and
+    // DualSense's rear haptic channels silent.
+    for (int sample : samples) {
+        for (int i = 1; i <= 8; ++i) {
+            *dst++ = 0;
+            *dst++ = static_cast<int16_t>((previous * (8 - i) + sample * i) * (gain / 8));
+        }
+        previous = sample;
+    }
+}
+
+void UpdatePads();
+uint32_t ActiveLines();
+uint32_t OutputLine(uint32_t port);
+void Submit(unsigned channel, const Samples& samples);
+void Shutdown();
+
+} // namespace ControllerSpeakers

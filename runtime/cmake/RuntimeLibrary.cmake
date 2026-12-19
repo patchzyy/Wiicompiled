@@ -66,7 +66,7 @@ function(mkw_runtime_link_dependencies target scope)
         aurora::gx aurora::pad aurora::si aurora::vi aurora::mtx)
     target_link_libraries(${target} ${scope} mkw_platform mkw::pugixml mkw::toml11 mkw::cryptopp mkw::mbedtls)
     if(MKW_PLATFORM_WINDOWS)
-        target_link_libraries(${target} ${scope} shell32 windowsapp bthprops advapi32)
+        target_link_libraries(${target} ${scope} shell32 windowsapp bthprops advapi32 cfgmgr32)
     elseif(MKW_PLATFORM_LINUX OR MKW_PLATFORM_MACOS_X86_64)
         # ${CMAKE_DL_LIBS} for music_attenuation.cpp's dlopen of libdbus-1 (MPRIS
         # media monitoring). Empty on platforms where dl* is already in libc/libSystem.
@@ -123,6 +123,9 @@ function(mkw_add_runtime_library target type)
         endif()
         set_source_files_properties("${source}" PROPERTIES UNITY_GROUP "${runtime_group}")
     endforeach()
+    # The USB speaker backend instantiates device property GUIDs locally.
+    set_source_files_properties("${MKW_RUNTIME_SOURCE_DIR}/src/controller_speakers.cpp"
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
     # PPC semantic sources are excluded from unity/PCH and configured in CMakeLists.txt.
     set_target_properties(${target} PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
     target_precompile_headers(${target} PRIVATE "${MKW_RUNTIME_SOURCE_DIR}/include/mkw_pch.h")

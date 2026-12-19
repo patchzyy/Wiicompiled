@@ -1,0 +1,309 @@
+#include "controller_speakers.h"
+
+#ifdef _WIN32
+#include "guest_abi/guest_region.h"
+#include "memory.h"
+#include "runtime_log.h"
+
+#include <SDL3/SDL_gamepad.h>
+#include <SDL3/SDL_hidapi.h>
+#include <dolphin/pad.h>
+
+#include <windows.h>
+#include <audioclient.h>
+#include <cfgmgr32.h>
+#include <mmdeviceapi.h>
+#include <propsys.h>
+#include <wrl/client.h>
+#include <initguid.h>
+#include <devpkey.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace ControllerSpeakers {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+using Clock = std::chrono::steady_clock;
+
+struct Pad {
+    SDL_JoystickID id = 0;
+    Device type = PS4;
+    std::string path;
+};
+
+// The HID and USB audio interfaces share a container, even when multiple
+// controllers have the same friendly name.
+bool Container(const std::string& path, GUID& guid) {
+    DEVPROPTYPE type;
+    WCHAR id[MAX_DEVICE_ID_LEN]{};
+    ULONG size = sizeof(id);
+    std::wstring wide(path.begin(), path.end());
+    if (CM_Get_Device_Interface_PropertyW(wide.c_str(), &DEVPKEY_Device_InstanceId, &type,
+                                         reinterpret_cast<BYTE*>(id), &size, 0) != CR_SUCCESS) return false;
+    DEVINST node;
+    if (CM_Locate_DevNodeW(&node, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) return false;
+    size = sizeof(guid);
+    return CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_ContainerId, &type,
+                                   reinterpret_cast<BYTE*>(&guid), &size, 0) == CR_SUCCESS &&
+           type == DEVPROP_TYPE_GUID && guid != GUID_NULL;
+}
+
+ComPtr<IMMDevice> FindEndpoint(const GUID& container) {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    ComPtr<IMMDeviceCollection> devices;
+    UINT count;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) ||
+        FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices)) ||
+        FAILED(devices->GetCount(&count))) return {};
+    const PROPERTYKEY key{DEVPKEY_Device_ContainerId.fmtid, DEVPKEY_Device_ContainerId.pid};
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<IMMDevice> device;
+        ComPtr<IPropertyStore> properties;
+        PROPVARIANT value{};
+        if (FAILED(devices->Item(i, &device)) || FAILED(device->OpenPropertyStore(STGM_READ, &properties)) ||
+            FAILED(properties->GetValue(key, &value))) continue;
+        const bool match = value.vt == VT_CLSID && *value.puuid == container;
+        PropVariantClear(&value);
+        if (match) return device;
+    }
+    return {};
+}
+
+struct Output {
+    SDL_hid_device* hid = nullptr;
+    Device type = PS4;
+    ComPtr<IAudioClient> client;
+    ComPtr<IAudioRenderClient> render;
+    UINT32 capacity = 0;
+    int previous = 0;
+    bool routed = false;
+
+    bool SelectSpeaker(bool enable) {
+        // Set only the audio validity flags. SDL retains rumble and LED control.
+        if (type == PS4) {
+            if (enable) {
+                uint8_t report[32]{0x05, 0x80};
+                report[22] = 0x4f;
+                report[23] = 0x85;
+                if (SDL_hid_write(hid, report, sizeof(report)) < 0) return false;
+            }
+            const uint8_t route[]{0xe0, 0, static_cast<uint8_t>(enable ? 3 : 0)};
+            return SDL_hid_send_feature_report(hid, route, sizeof(route)) >= 0;
+        }
+        uint8_t report[48]{0x02, 0x80};
+        if (enable) {
+            report[1] |= 0x20;
+            report[6] = 100;
+            report[8] = 0x30;
+        }
+        return SDL_hid_write(hid, report, sizeof(report)) >= 0;
+    }
+
+    bool Open(const Pad& pad) {
+        GUID container;
+        if (!Container(pad.path, container)) return false;
+        auto device = FindEndpoint(container);
+        if (!device || FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                               reinterpret_cast<void**>(client.GetAddressOf())))) return false;
+        WAVEFORMATEX format{WAVE_FORMAT_PCM, 2, 48000, 48000 * 4, 4, 16, 0};
+        if (FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 500000, 0, &format, nullptr)) ||
+            FAILED(client->GetBufferSize(&capacity)) || FAILED(client->GetService(IID_PPV_ARGS(&render)))) return false;
+        type = pad.type;
+        hid = SDL_hid_open_path(pad.path.c_str());
+        if (!hid) return false;
+        const auto* info = SDL_hid_get_device_info(hid);
+        if (!info || info->bus_type != SDL_HID_API_BUS_USB) return false;
+        routed = SelectSpeaker(true);
+        return routed && SUCCEEDED(client->Start());
+    }
+
+    ~Output() {
+        if (client) client->Stop();
+        if (routed) SelectSpeaker(false);
+        if (hid) SDL_hid_close(hid);
+    }
+
+    bool Write(const Samples& samples) {
+        UINT32 padding;
+        if (FAILED(client->GetCurrentPadding(&padding))) return false;
+        if (padding + kFrames > capacity) return true;
+        BYTE* buffer;
+        if (FAILED(render->GetBuffer(kFrames, &buffer))) return false;
+        Render(samples, previous, Gain(type), reinterpret_cast<int16_t*>(buffer));
+        return SUCCEEDED(render->ReleaseBuffer(kFrames, 0));
+    }
+};
+
+struct Queue {
+    std::array<Samples, 12> blocks;
+    size_t size = 0;
+};
+
+struct State {
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::thread worker;
+    bool stopping = false;
+    bool pending = false;
+    std::array<Pad, 4> pads;
+    std::array<Queue, 4> queues{};
+    unsigned ready = 0;
+    Ports routes = kUnused;
+    std::atomic<uint32_t> lines{0};
+};
+
+State& Speakers() {
+    static auto* state = new State;
+    return *state;
+}
+
+void Run(State& state) {
+    std::array<std::unique_ptr<Output>, 4> outputs;
+    std::array<Clock::time_point, 4> retry{};
+    std::array<Pad, 4> pads;
+    while (true) {
+        std::unique_lock lock(state.mutex);
+        state.wake.wait_for(lock, std::chrono::seconds(1), [&] { return state.pending || state.stopping; });
+        if (state.stopping) return;
+        state.pending = false;
+        const auto queues = state.queues;
+        for (auto& queue : state.queues) queue.size = 0;
+        unsigned changed = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (pads[i].id != state.pads[i].id) {
+                pads[i] = state.pads[i];
+                changed |= 1u << i;
+            }
+        }
+        lock.unlock();
+
+        // Release all old routes before reopening a pad on another port.
+        for (int i = 0; i < 4; ++i) {
+            if (changed & (1u << i)) {
+                outputs[i].reset();
+                retry[i] = {};
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            auto& output = outputs[i];
+            const auto& queue = queues[i];
+            if (pads[i].id && !output && Clock::now() >= retry[i]) {
+                output = std::make_unique<Output>();
+                if (!output->Open(pads[i])) {
+                    output.reset();
+                    retry[i] = Clock::now() + std::chrono::seconds(3);
+                } else {
+                    RT_LOGF(RT_TAG_AUDIO, "PS controller speaker ready on PAD port %d\n", i + 1);
+                }
+            }
+            for (size_t j = 0; output && j < queue.size; ++j) {
+                if (!output->Write(queue.blocks[j])) output.reset();
+            }
+            std::lock_guard publish(state.mutex);
+            if (pads[i].id == state.pads[i].id && output) state.ready |= 1u << i;
+            else state.ready &= ~(1u << i);
+        }
+    }
+}
+
+} // namespace
+
+void UpdatePads() {
+    State& state = Speakers();
+    std::lock_guard lock(state.mutex);
+    if (state.stopping) return;
+    for (int port = 0; port < 4; ++port) {
+        const auto index = PADGetIndexForPort(port);
+        auto* gamepad = index < 0 ? nullptr : PADGetSDLGamepadForIndex(index);
+        SDL_JoystickID id = gamepad ? SDL_GetGamepadID(gamepad) : 0;
+        if (state.pads[port].id == id && (!id || volume[state.pads[port].type].load() > 0)) continue;
+        const int pid = gamepad ? SDL_GetGamepadProduct(gamepad) : 0;
+        const Device type = pid == 0x09cc ? PS4 : PS5;
+        const char* path = gamepad ? SDL_GetGamepadPath(gamepad) : nullptr;
+        if (!path || volume[type].load() == 0 || SDL_GetGamepadVendor(gamepad) != 0x054c ||
+            (pid != 0x09cc && pid != 0x0ce6 && pid != 0x0df2) ||
+            SDL_GetGamepadConnectionState(gamepad) == SDL_JOYSTICK_CONNECTION_WIRELESS) id = 0;
+        if (state.pads[port].id == id) continue;
+        state.pads[port] = id ? Pad{id, type, path} : Pad{};
+        state.ready &= ~(1u << port);
+        state.queues[port].size = 0;
+        if (!state.worker.joinable()) {
+            state.worker = std::thread([&state] {
+                if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+                    Run(state);
+                    CoUninitialize();
+                }
+            });
+        }
+        state.pending = true;
+        state.wake.notify_one();
+    }
+    if (!state.ready && !state.lines) return;
+
+    // WPADProbe's per-channel status. A Bluetooth slot need not have the
+    // same index as the channel WPAD assigned to it.
+    unsigned wpad = 0;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t work = Memory::Read32(MKW_GADDR(80350930) + 4 * i);
+        if (work && Memory::Read32(work + 0x8bc) != UINT32_MAX) wpad |= 1u << i;
+    }
+    state.routes = AssignChannels(state.routes, state.ready, wpad);
+    state.lines = LineMask(state.routes);
+}
+
+uint32_t ActiveLines() {
+    return Speakers().lines;
+}
+
+uint32_t OutputLine(uint32_t port) {
+    if (port >= 4) return 0;
+    auto& state = Speakers();
+    std::lock_guard lock(state.mutex);
+    if (!(state.ready & (1u << port))) return 0;
+    for (int channel = 0; channel < 4; ++channel) {
+        if (state.routes[channel] == static_cast<int>(port)) return 2u << channel;
+    }
+    return 0;
+}
+
+void Submit(unsigned channel, const Samples& samples) {
+    if (!(ActiveLines() & (2u << channel))) return;
+    auto& state = Speakers();
+    std::lock_guard lock(state.mutex);
+    const int port = state.routes[channel];
+    if (port < 0 || !(state.ready & (1u << port))) return;
+    auto& queue = state.queues[port];
+    if (queue.size == queue.blocks.size()) queue.size = 0;
+    queue.blocks[queue.size++] = samples;
+    state.pending = true;
+    state.wake.notify_one();
+}
+
+void Shutdown() {
+    auto& state = Speakers();
+    {
+        std::lock_guard lock(state.mutex);
+        state.stopping = true;
+        state.lines = 0;
+        state.wake.notify_one();
+    }
+    if (state.worker.joinable()) state.worker.join();
+}
+
+} // namespace ControllerSpeakers
+#else
+namespace ControllerSpeakers {
+void UpdatePads() {}
+uint32_t ActiveLines() { return 0; }
+uint32_t OutputLine(uint32_t) { return 0; }
+void Submit(unsigned, const Samples&) {}
+void Shutdown() {}
+} // namespace ControllerSpeakers
+#endif
