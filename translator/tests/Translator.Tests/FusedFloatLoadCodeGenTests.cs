@@ -29,7 +29,7 @@ public sealed class FusedFloatLoadCodeGenTests
         void CheckMember(bool isFloat, string member, int offset)
         {
             var value = isFloat
-                ? $"PpcBitCastToDoubleInline(PpcConvertToDoubleBitsInline(resolved_pair.{member}))"
+                ? $"PpcWidenSingleBitsInline(resolved_pair.{member})"
                 : $"resolved_pair.{member}";
             Assert.Contains($"= {value};", code, StringComparison.Ordinal);
             var helper = isFloat ? "ReadResolvedFloat32" : "ReadResolved32";
@@ -50,7 +50,7 @@ public sealed class FusedFloatLoadCodeGenTests
         Assert.Contains($"MemoryInline::ReadResolvedPair{width * 8}(range, 0u)", code, StringComparison.Ordinal);
         Assert.Contains("= resolved_pair.first;", code, StringComparison.Ordinal);
         Assert.Contains("= resolved_pair.second;", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("PpcConvertToDoubleBitsInline(resolved_pair.", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("PpcWidenSingleBitsInline(resolved_pair.", code, StringComparison.Ordinal);
     }
 
     private static string Emit(bool descending, bool firstFloat, bool secondFloat, int width)

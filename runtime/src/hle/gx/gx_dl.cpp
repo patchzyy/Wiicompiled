@@ -1,11 +1,16 @@
 #include "gx_internal.h"
 #include "gx_stream_common.h"
 #include "gx_cp_decode.h"
+#include "gx_vtx_shadow.h"
 #include "gx_dl_cache.h"
 #include "isa/big_endian.h"
 
 #include <cstdlib>
 #include <new>
+#include <optional>
+
+static_assert(GxVtxShadow::kMaxWorkerCachedListBytes == GxDisplayListScanCache::kMaxSourceBytes,
+              "the vertex-table copy compares the lists this cache skips by write generation only");
 
 namespace aurora::gx::fifo {
 bool in_display_list();
@@ -473,17 +478,19 @@ struct DlScanCacheEntry {
     bool flattenOk = false;
 };
 
+// The fields a probe validates come first, next to the cache key, so a probe reads one cache line
+// of the record.
 struct DlScanCacheRecord {
-    DlScanCacheEntry result{};
     uint32_t listAddr = 0;
     uint32_t nbytes = 0;
     uint64_t layoutHash = 0;
-    // Answer of DisplayListMayContainDraw for these bytes
-    bool mayContainDraw = false;
     uint64_t contentDigest = 0;
     uint64_t writeGeneration = GxGuestWrite::kUntracked;
-    std::vector<DlCpWrite> cpWrites{};
+    // Answer of DisplayListMayContainDraw for these bytes
+    bool mayContainDraw = false;
     bool streamIsSource = false;
+    DlScanCacheEntry result{};
+    std::vector<DlCpWrite> cpWrites{};
     std::vector<uint8_t> stream{};
 };
 
@@ -1217,20 +1224,40 @@ extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t addr, uint32_t size) {
     GxGuestWrite::NotifyWrite(addr, size);
 }
 
-extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
+// trackShadow is false when the FIFO parser makes the call, since the shadow already tracked the
+// CALL_DL command in the FIFO bytes.
+static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow) {
     if (nbytes == 0 || listAddr == 0) return;
+    const auto trackListCall = [&] {
+        if (trackShadow && GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
+            GxVtxShadow::g_tracker.CallGuestDisplayList(listAddr, nbytes);
+        }
+    };
     // List bytes and the arrays it indexes are GPU-side reads, so they are read when the worker runs.
     if (GxWorker::ShouldDefer()) {
+        // The frame wait can run guest code that queues its own GX state first; track the list after
+        // it so the copy applies changes in the worker's order.
         EnsureAuroraFrameActive();
+        trackListCall();
         GxWorker::Submit([=] { GX__CallDisplayList_80172f64(listAddr, nbytes); });
         return;
     }
     try {
         const auto* guestList = static_cast<const uint8_t*>(GuestToHostPtr(listAddr, nbytes));
-        if (!guestList) return;
+        if (!guestList) {
+            trackListCall();
+            return;
+        }
 
-        // Frame waits can dispatch guest code before the worker-side snapshot is taken.
+        // Frame waits can dispatch guest code before the worker-side snapshot is taken; track the list
+        // after them, like the deferred path. A FIFO call was already walked from the FIFO bytes, so
+        // the shadow is dropped instead if that wait could have run guest code after the walk.
+        const bool frameWasActive = g_auroraFrameActive.load(std::memory_order_acquire);
         EnsureAuroraFrameActive();
+        trackListCall();
+        if (!trackShadow && !frameWasActive && GxVtxShadow::OnGameThread()) {
+            GxVtxShadow::g_tracker.Invalidate();
+        }
         GxDisplayListScanCache::DisplayListBytes bytes{guestList, nbytes};
         const bool allowScanCache = bytes.CanCache();
         const uint64_t scanLayoutHash = allowScanCache ? HashScanLayoutState() : 0;
@@ -1264,8 +1291,9 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
         bool dlHasArrayStateWrites = false;
         bool dlHasCpWrites = false;
 
-        HleGxVertexStateSnapshot stateBeforeScan;
-        bool haveStateBeforeScan = false;
+        // Most calls hit a cached list without CP writes and never take a snapshot, so it is only
+        // built when captured: default-constructing one writes a few KB of format defaults.
+        std::optional<HleGxVertexStateSnapshot> stateBeforeScan;
 
         bool scanOk = false;
         bool needsFlatten = false;
@@ -1292,7 +1320,6 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
             // lands g_hleGxState exactly where the uncached path would have left it.
             if (dlHasCpWrites) {
                 stateBeforeScan = CaptureGxVertexStateForCpWrites(cached->cpWrites);
-                haveStateBeforeScan = true;
             }
             for (const auto& write : cached->cpWrites) {
                 ApplyCpRegWrite(write.reg, write.value);
@@ -1307,7 +1334,6 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
             // The scan discovers the list's CP writes as it walks, so this path
             // cannot narrow the snapshot the way the cached one does.
             stateBeforeScan = CaptureGxVertexState();
-            haveStateBeforeScan = true;
             scanOk = ScanDisplayListMaxIndices(list, nbytes, maxIdx, sawIdx, maxXfIdx, maxXfBytes, sawXfIdx,
                                                &dlVtxFmt, &dlVtxFmtMixed, &dlHasNestedDl,
                                                &dlHasArrayStateWrites, &dlHasCpWrites, &cpWrites);
@@ -1315,7 +1341,7 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
             bool flattenVerbatim = true;
             auto& flattened = FlattenDisplayListScratch();
             if (needsFlatten) {
-                RestoreGxVertexState(stateBeforeScan);
+                RestoreGxVertexState(*stateBeforeScan);
                 flattened.clear();
                 flattenOk = FlattenDisplayListForAurora(list, nbytes, flattened, dlHasArrayStateWrites,
                                                         &flattenVerbatim);
@@ -1396,8 +1422,8 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
 
         }
 
-        if (haveStateBeforeScan) {
-            RestoreGxVertexState(stateBeforeScan);
+        if (stateBeforeScan) {
+            RestoreGxVertexState(*stateBeforeScan);
         }
         if (!GxWorker::OnWorker() && !g_auroraFrameActive.load(std::memory_order_acquire)) {
             EnsureAuroraFrameForFifo();
@@ -1410,6 +1436,12 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
         InvalidateAppliedAuroraState();
     } catch (...) {}
 }
+
+extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
+    CallDisplayList(listAddr, nbytes, true);
+}
+
+void GxCallDisplayListFromFifo(uint32_t listAddr, uint32_t nbytes) { CallDisplayList(listAddr, nbytes, false); }
 
 PPC_NATIVE_OVERRIDE_VOID(80172F64, GX__CallDisplayList_80172f64, (uint32_t listAddr, uint32_t nbytes), (listAddr, nbytes));
 

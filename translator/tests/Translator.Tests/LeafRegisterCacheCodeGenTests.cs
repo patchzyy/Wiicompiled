@@ -38,6 +38,8 @@ public class LeafRegisterCacheCodeGenTests
                 new IrBasicBlock("entry", new IrInstruction[]
                 {
                     new IrSetCrField(0, IrValue.Register("r3"), IrValue.Register("r4"), false),
+                    // Force a packed read by overwriting a comparison operand.
+                    new IrAssign("r4", IrValue.Imm(0)),
                     new IrBranch("raw", "taken", "exit", "((true) && ((GetCRBit(ctx, 0, 0) == true)))")
                 }),
                 new IrBasicBlock("taken", new IrInstruction[]

@@ -57,9 +57,12 @@ int xwii_iface_set_led(xwii_iface*, unsigned led, bool state) {
 }
 int xwii_iface_get_battery(xwii_iface*, uint8_t* value) { *value = 75; return 0; }
 int xwii_iface_get_fd(xwii_iface*) { return -1; }
-int xwii_iface_dispatch(xwii_iface*, xwii_event* event, size_t) {
+int xwii_iface_dispatch(xwii_iface* device, xwii_event* event, size_t) {
     if (events.empty()) return -EAGAIN;
-    *event = events.front(); events.pop_front(); return 0;
+    *event = events.front();
+    events.pop_front();
+    if (event->type == 0xffff) device->opened = 0;
+    return 0;
 }
 int xwii_iface_rumble(xwii_iface*, bool on) { rumbling = on; return 0; }
 }
@@ -168,6 +171,12 @@ int main() {
     device->Write(on, sizeof(on));
     CHECK(device->Read(report, 0) == 5 && report[4] == 0 && !rumbling);
     CHECK(device->Stats().outputErrors == 1);
+    // Newer libraries may close interfaces with an event unknown to these headers.
+    event.type = 0xffff;
+    events.push_back(event);
+    CHECK(device->Read(report, 0) == -ENODEV);
+    device = Device::Open(devicePath, error);
+    if (!device) return EXIT_FAILURE;
     event.type = XWII_EVENT_WATCH;
     events.push_back(event);
     available = XWII_IFACE_CORE; // lost accelerometer: detach, never send stale motion

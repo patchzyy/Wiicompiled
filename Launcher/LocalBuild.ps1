@@ -18,11 +18,23 @@ param(
     # mismatched identity degrades that cache to a clean rebuild, never the other way around.
     [string]$TranslationFingerprint = '',
     [string]$NativeToolchainFingerprint = '',
+    # 'project=identity;...': the translation identity narrowed to the files each translation
+    # project reads. The entry of the project selected for the extracted disc replaces
+    # -TranslationFingerprint; without one, -TranslationFingerprint applies unchanged.
+    [string]$TranslationFingerprintsByRelease = '',
+    # The compile identity the caller proved for exactly this toolkit (hashed in full, or verified
+    # while installing it). Only with it may a recorded or release-proved precompiled-package gate
+    # verdict stand in for re-running the gate; a development workspace always runs it.
+    [string]$VerifiedCompileIdentity = '',
+    [string]$AcceptedNativePrebuiltProvenanceSha256 = '',
     # Discards every cache first. Used when a product was reported broken/blocked, so a possibly
     # corrupted translation or build directory can never contribute to the repaired product.
     [switch]$ForceCleanBuild,
     [int]$Parallel = 0,
-    [ValidateSet('v2', 'v3')] [string]$X86CpuProfile = 'v3'
+    [ValidateSet('v2', 'v3')] [string]$X86CpuProfile = 'v3',
+    # Experimental opt-in: build the translated shards (not the runtime) for x86-64-v4. Only honored
+    # on a host that reports AVX-512; the product's startup guard checks the full v4 feature set.
+    [ValidateSet('inherit', 'v4')] [string]$TranslatedX86CpuProfile = 'inherit'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,7 +44,9 @@ Set-StrictMode -Version 3.0
 # shared with launcher/Prepare-NativePrebuilt.ps1 so the precompiled aurora/third-party
 # archives and the objects compiled here can never be produced with different settings.
 # See NativeBuildFlags.ps1; Build-Installer.ps1 stages it beside this script.
-. (Join-Path $PSScriptRoot 'NativeBuildFlags.ps1')
+$originalLocation = $PWD.Path
+Set-Location -LiteralPath $PSScriptRoot
+try { . .\NativeBuildFlags.ps1 } finally { Set-Location -LiteralPath $originalLocation }
 
 function Write-MkwBuildStep([string]$StepId, [string]$Message) {
     <#
@@ -40,6 +54,72 @@ function Write-MkwBuildStep([string]$StepId, [string]$Message) {
     WiiCompiled.Setup/InstallProgress.cs); the trailing sentence is only for the log.
     #>
     Write-Host "MKWCBUILD:STEP:${StepId} $Message"
+}
+
+function Test-MkwHostAvx512 {
+    <#
+    Windows reports AVX-512F only once the OS saves the opmask and ZMM state. The product's startup
+    guard still checks the rest of x86-64-v4 (DQ, CD, BW, VL) and refuses to start without it.
+    #>
+    if (-not ('WiiCompiled.ProcessorFeatures' -as [type])) {
+        Add-Type -Namespace 'WiiCompiled' -Name 'ProcessorFeatures' -MemberDefinition `
+            '[DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint feature);'
+    }
+    # PF_AVX512F_INSTRUCTIONS_AVAILABLE
+    return [WiiCompiled.ProcessorFeatures]::IsProcessorFeaturePresent(41)
+}
+
+function Get-MkwPhysicalMemoryGiB {
+    <#
+    Installed RAM in whole GiB. ComputerInfo asks the kernel directly (GlobalMemoryStatusEx);
+    WMI is only the fallback because its service can be disabled or broken. Without either,
+    4 GiB keeps the job counts safe on a small machine.
+    #>
+    try {
+        Add-Type -AssemblyName Microsoft.VisualBasic
+        $bytes = (New-Object Microsoft.VisualBasic.Devices.ComputerInfo).TotalPhysicalMemory
+    } catch {
+        try {
+            $bytes = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
+        } catch {
+            Write-Host "MKWCBUILD: Installed memory could not be read; assuming 4 GiB."
+            return 4
+        }
+    }
+    return [math]::Max(1, [math]::Floor($bytes / 1GB))
+}
+
+function Remove-LocalBuildDirectory([string]$Path) {
+    <#
+    Deletes a build directory that the tools of a just-cancelled build may still hold for a moment.
+    If it stays locked it is renamed aside so this build can go on, and a later run deletes it.
+    The workspace integrity checks skip such <cache>.old-* folders.
+    #>
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $parent = Split-Path -Parent $full
+    $leaf = Split-Path -Leaf $full
+    $stalePattern = '^' + [regex]::Escape($leaf) + '\.old-\d{17}$'
+    foreach ($stale in @(Get-ChildItem -LiteralPath $parent -Directory -Filter "$leaf.old-*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match $stalePattern })) {
+        Remove-Item -LiteralPath $stale.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (-not (Test-Path -LiteralPath $full)) { return }
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop
+            return
+        } catch {
+            if ($attempt -ge 10) { break }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    $aside = "$full.old-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))"
+    try {
+        [IO.Directory]::Move($full, $aside)
+    } catch {
+        throw "Cannot remove $full because another process is still using it. Close any running build tools or restart the PC, then try again. ($($_.Exception.Message))"
+    }
+    Write-Host "MKWCBUILD: $leaf was still in use; moved it aside to delete later"
 }
 
 function Reset-LocalDirectory([string]$Path) {
@@ -59,7 +139,7 @@ function Reset-LocalDirectory([string]$Path) {
         -not $full.StartsWith($installRoot, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing to reset a directory outside the local build workspace: $full"
     }
-    if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Recurse -Force }
+    Remove-LocalBuildDirectory $full
     [IO.Directory]::CreateDirectory($full) | Out-Null
 }
 
@@ -100,10 +180,10 @@ if (-not [string]::IsNullOrWhiteSpace($RetroRewindPackageDirectory) -and
     $RetroRewindPackageDirectory.StartsWith($realWorkspace + '\', [StringComparison]::OrdinalIgnoreCase)) {
     $RetroRewindPackageDirectory = $Workspace + $RetroRewindPackageDirectory.Substring($realWorkspace.Length)
 }
-$translator = Join-Path $Toolkit 'Translator\Translator.Cli.exe'
+$toolchain = Get-MkwBuildSafePath $Toolkit 'toolchain' 'CMake\bin\cmake.exe'
+$translator = Join-Path $toolchain 'Translator\Translator.Cli.exe'
 # A translator step takes 3-19 s on 16 threads; past this it has hung, and failing lets the clean retry run.
 $translatorTimeoutSeconds = 1800
-$toolchain = Get-MkwBuildSafePath $Toolkit 'toolchain' 'CMake\bin\cmake.exe'
 $cmake = Join-Path $toolchain 'CMake\bin\cmake.exe'
 $ninja = Join-Path $toolchain 'Ninja\ninja.exe'
 $toolchainBin = Join-Path $toolchain 'llvm-mingw\bin'
@@ -138,13 +218,22 @@ $selectedProject = Resolve-MkwProjectForAssets $Workspace $assets
 $project = $selectedProject.Path
 $pins = $selectedProject.Pins
 $retroWfcPayloadFile = "binary\payload.$(($pins.RetroWfcPayloadUri -split 'g=')[-1]).bin"
+# The caller derives one translation identity per translation project; the one for the project
+# this disc selects decides base-translation reuse. A malformed list simply falls back.
+$projectName = Split-Path -Leaf (Split-Path -Parent $project)
+foreach ($pair in @($TranslationFingerprintsByRelease -split ';')) {
+    if ($pair -cmatch '^([A-Za-z0-9._-]+)=([0-9a-f]{64})$' -and $Matches[1] -ceq $projectName) {
+        $TranslationFingerprint = $Matches[2]
+        break
+    }
+}
 
 # Three independent knobs: $translatorThreads (the translator's own worker threads; peak memory is
 # one heap that barely moves with thread count, so clamping it only slows translation), $translatedJobs
 # (the real RAM guard, capping concurrent clang compiles of memory-hungry translated TUs via the Ninja
 # MKW_TRANSLATED_COMPILE_JOBS pool), and $globalJobs (Ninja's overall parallelism for everything else).
 # An explicit -Parallel pins all three.
-$memoryGiB = [math]::Max(1, [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB))
+$memoryGiB = Get-MkwPhysicalMemoryGiB
 if ($Parallel -gt 0) {
     $translatorThreads = $Parallel
     $translatedJobs = $Parallel
@@ -162,12 +251,16 @@ $oldDotnet = $env:DOTNET_ROOT
 try {
     $env:PATH = Get-MkwToolchainPath $toolchain
     Remove-Item Env:DOTNET_ROOT -ErrorAction SilentlyContinue
-    Push-Location $Workspace
+    Set-Location -LiteralPath $Workspace
     try {
         # This script is the single owner of every cache-reuse decision: it is what would misbuild.
         # The caller only supplies the identities to compare recorded provenance against.
         $translationProvenance = Join-Path $generated 'translation-provenance.json'
         $toolchainProvenance = Join-Path $build 'toolchain-provenance.json'
+        # Per-step records the translator itself writes and checks (--provenance-file): a step is
+        # skipped only when every input, scanned directory, probed path, output and the translator
+        # binary still match. Kept under generated/, so a forced clean build discards them too.
+        $stepProvenance = Join-Path $generated 'step-provenance'
 
         function Get-RecordedFingerprint([string]$Path, [string]$Property) {
             if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
@@ -183,7 +276,7 @@ try {
             Write-Host 'MKWCBUILD: A clean build was requested; discarding every translation and build cache'
             Reset-LocalDirectory $generated
             if (Test-Path -LiteralPath $baseManifestDir) { Remove-Item -LiteralPath $baseManifestDir -Recurse -Force }
-            if (Test-Path -LiteralPath $build) { Remove-Item -LiteralPath $build -Recurse -Force }
+            Remove-LocalBuildDirectory $build
         }
 
         # Reused only when its exact inputs match, its artifacts survived, and (for a modded build) it
@@ -248,23 +341,35 @@ try {
             }
         }
 
+        # A fresh base-only translation writes the build shards in the same process, from the
+        # sources it just emitted. Reused bases and Retro Rewind builds (whose shards also need
+        # translate-mod's output) keep the separate emit-build-shards step below.
+        $fuseBuildShards = (-not $reuseBase) -and (-not $buildsRetro)
+
         if ($reuseBase) {
             Write-MkwBuildStep 'reuse-base-translation' 'Reusing the completed base translation'
         } else {
             # A failed translation must never leave provenance claiming the old outputs are current.
             if (Test-Path -LiteralPath $translationProvenance) { Remove-Item -LiteralPath $translationProvenance -Force }
+            $shardProvenance = Join-Path $stepProvenance 'emit-build-shards.json'
+            if (Test-Path -LiteralPath $shardProvenance) { Remove-Item -LiteralPath $shardProvenance -Force }
             [IO.Directory]::CreateDirectory($generated) | Out-Null
             [IO.Directory]::CreateDirectory($baseManifestDir) | Out-Null
 
             # No --clean-outdir: shard names are content-addressed and unchanged files keep their
             # bytes and mtimes, which is exactly what lets Ninja skip them. --prune-stale (active
             # only without --clean-outdir) removes everything the new translation no longer emits.
-            Invoke-Checked $translator @(
+            $translateArguments = @(
                 'translate-recursive', $pins.EntryPoint, '--project', $project,
                 '--outdir', $functions, '--output-metadata', $baseMetadata,
                 '--production-source-bundle', (Join-Path $generated 'base_translation_sources.bin'),
                 '--no-function-files', '--prune-stale', '--threads', $translatorThreads
-            ) 'Translating the user-owned base game' -StepId 'translate-base' `
+            )
+            if ($fuseBuildShards) {
+                $translateArguments += @('--emit-build-shards', $shards,
+                    '--native-source-dir', (Join-Path $Workspace 'runtime\src'))
+            }
+            Invoke-Checked $translator $translateArguments 'Translating the user-owned base game' -StepId 'translate-base' `
                 -TimeoutSeconds $translatorTimeoutSeconds
 
             Invoke-Checked $translator @(
@@ -300,26 +405,118 @@ try {
             } else {
                 throw 'Retro Rewind requires either -RetroWfcOfflineDirectory or -SkipRetroWfcPayload.'
             }
+            [IO.Directory]::CreateDirectory($stepProvenance) | Out-Null
+            $translateModArguments += @('--provenance-file', (Join-Path $stepProvenance 'translate-mod.json'))
             Invoke-Checked $translator $translateModArguments 'Translating the selected Retro Rewind Code.pul' `
                 -StepId 'translate-mod' -TimeoutSeconds $translatorTimeoutSeconds
         }
 
-        Invoke-Checked $translator @('generate-data-init', '--project', $project) `
+        [IO.Directory]::CreateDirectory($stepProvenance) | Out-Null
+        Invoke-Checked $translator @('generate-data-init', '--project', $project,
+            '--provenance-file', (Join-Path $stepProvenance 'generate-data-init.json')) `
             'Generating local game data initialization' -StepId 'generate-data-init' `
             -TimeoutSeconds $translatorTimeoutSeconds
 
-        $shardArgs = @(
-            'emit-build-shards', '--project', $project, '--base-metadata', $baseMetadata,
-            '--base-functions-dir', $functions,
-            '--native-source-dir', (Join-Path $Workspace 'runtime\src'), '--out', $shards
-        )
-        if ($buildsRetro) {
-            $retroOut = Join-Path $Workspace 'build\mods\retro_rewind_full_cpp'
-            $shardArgs += @('--resolved-profile', (Join-Path $retroOut 'resolved_dispatch_profile.json'),
-                '--retro-cpp-dir', (Join-Path $retroOut 'cpp'))
+        if ($fuseBuildShards) {
+            Write-MkwBuildStep 'emit-build-shards' 'Local native build shards were prepared during translation'
+        } else {
+            $shardArgs = @(
+                'emit-build-shards', '--project', $project, '--base-metadata', $baseMetadata,
+                '--base-functions-dir', $functions,
+                '--native-source-dir', (Join-Path $Workspace 'runtime\src'), '--out', $shards
+            )
+            if ($buildsRetro) {
+                $retroOut = Join-Path $Workspace 'build\mods\retro_rewind_full_cpp'
+                $shardArgs += @('--resolved-profile', (Join-Path $retroOut 'resolved_dispatch_profile.json'),
+                    '--retro-cpp-dir', (Join-Path $retroOut 'cpp'))
+            }
+            $shardArgs += @('--provenance-file', (Join-Path $stepProvenance 'emit-build-shards.json'))
+            Invoke-Checked $translator $shardArgs 'Preparing local native build shards' -StepId 'emit-build-shards' `
+                -TimeoutSeconds $translatorTimeoutSeconds
         }
-        Invoke-Checked $translator $shardArgs 'Preparing local native build shards' -StepId 'emit-build-shards' `
-            -TimeoutSeconds $translatorTimeoutSeconds
+
+        $dependencies = Join-Path $Workspace 'Dependencies'
+        # The precompiled-package gate re-hashes aurora-main and runtime/third_party under Windows
+        # PowerShell, which takes long. Its verdict depends only on bytes the compile identity
+        # covers (compiler, configure flags, Dawn, aurora-main, runtime/third_party) plus the
+        # package's provenance.json, so for a compile identity the caller verified it is taken from
+        # the release build (which ran this exact gate on this exact toolkit) or from this
+        # workspace's record of a previous run, keyed on both. Anything else runs the full gate.
+        $nativePrebuiltPackage = Join-Path $dependencies 'native_prebuilt'
+        $nativePrebuiltProvenance = Join-Path $nativePrebuiltPackage 'provenance.json'
+        $prebuiltGateRecord = Join-Path $stepProvenance 'native-prebuilt-gate.json'
+        $nativePrebuiltProvenanceSha = if (Test-Path -LiteralPath $nativePrebuiltProvenance -PathType Leaf) {
+            Get-MkwFileSha256 $nativePrebuiltProvenance
+        } else { '' }
+        $nativePrebuilt = $null
+        if ($VerifiedCompileIdentity -cmatch '^[0-9a-f]{64}$' -and $nativePrebuiltProvenanceSha) {
+            $releaseProved = $AcceptedNativePrebuiltProvenanceSha256 -ceq $nativePrebuiltProvenanceSha
+            $recorded = (Get-RecordedFingerprint $prebuiltGateRecord 'CompileIdentity') -ceq $VerifiedCompileIdentity -and
+                (Get-RecordedFingerprint $prebuiltGateRecord 'ProvenanceSha256') -ceq $nativePrebuiltProvenanceSha
+            if ($releaseProved -or $recorded) {
+                Write-Host 'MKWCBUILD: Using the precompiled aurora and third-party libraries (verified for this toolkit)'
+                $nativePrebuilt = $nativePrebuiltPackage
+            }
+        }
+        if ($null -eq $nativePrebuilt) {
+            if (Test-Path -LiteralPath $prebuiltGateRecord) { Remove-Item -LiteralPath $prebuiltGateRecord -Force }
+            $nativePrebuilt = Resolve-MkwNativePrebuiltDirectory $dependencies $toolchainBin `
+                (Join-Path $Workspace 'aurora-main') (Join-Path $Workspace 'runtime\third_party')
+            if ($nativePrebuilt -and $VerifiedCompileIdentity -cmatch '^[0-9a-f]{64}$' -and $nativePrebuiltProvenanceSha) {
+                [IO.Directory]::CreateDirectory($stepProvenance) | Out-Null
+                $gateTemp = "$prebuiltGateRecord.tmp-$PID"
+                [ordered]@{ SchemaVersion = 1; CompileIdentity = $VerifiedCompileIdentity
+                    ProvenanceSha256 = $nativePrebuiltProvenanceSha } |
+                    ConvertTo-Json | Set-Content -LiteralPath $gateTemp -Encoding UTF8
+                Move-Item -LiteralPath $gateTemp -Destination $prebuiltGateRecord -Force
+            }
+        }
+        if ($X86CpuProfile -eq 'v2') {
+            Write-Host 'MKWCBUILD: This CPU does not support x86-64-v3; building for x86-64-v2'
+        }
+        $translatedV4 = $false
+        if ($TranslatedX86CpuProfile -eq 'v4') {
+            if ($X86CpuProfile -eq 'v3' -and (Test-MkwHostAvx512)) {
+                $translatedV4 = $true
+                Write-Host 'MKWCBUILD: Building the translated code for x86-64-v4 (experimental)'
+            } else {
+                Write-Host 'MKWCBUILD: This CPU does not support x86-64-v4; the translated code keeps the runtime profile'
+            }
+        }
+        $nativeOptions = @("-DMKW_TRANSLATED_COMPILE_JOBS=$translatedJobs", "-DMKW_X86_CPU_PROFILE=$X86CpuProfile",
+            '-DMKW_BUILD_PLATFORM_TESTS=OFF')
+        # Passed only when raised, so the default configure options (and the kept build cache) stay as before.
+        if ($translatedV4) {
+            $nativeOptions += '-DMKW_TRANSLATED_X86_CPU_PROFILE=v4'
+        }
+        $translatedProfileRecord = if ($translatedV4) { 'v4' } else { '' }
+        $configure = Get-MkwNativeConfigureArguments `
+            -SourceDirectory (Join-Path $Workspace 'runtime') -BuildDirectory $build `
+            -Ninja $ninja -CCompiler $cc -CxxCompiler $cxx -ResourceCompiler $windres `
+            -DependenciesDirectory $dependencies -NativePrebuiltDirectory $nativePrebuilt `
+            -AdditionalArguments $nativeOptions
+
+        # The native-toolchain identity covers the compiler, CMake and its modules, Ninja, and the
+        # shipped fixed configure flags. What it cannot see is recorded here beside the cache: the
+        # names of every -D option this run passes (values are paths or per-machine settings that
+        # CMake already tracks; a vanished or new option would leave a stale cache entry) and the
+        # CPU profile. MKW_TRANSLATED_COMPILE_JOBS is a per-machine job count and is left out, and
+        # so is MKW_BUILD_PLATFORM_TESTS: it only registers test targets this script never builds.
+        $optionNames = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($argument in $configure) {
+            if ("$argument" -cmatch '^-D([^:=]+)' -and $Matches[1] -cne 'MKW_TRANSLATED_COMPILE_JOBS' -and
+                $Matches[1] -cne 'MKW_BUILD_PLATFORM_TESTS') {
+                [void]$optionNames.Add($Matches[1])
+            }
+        }
+        $configureOptionNames = @($optionNames) -join ','
+
+        $configureFlagsFile = Join-Path $Workspace 'native-configure-flags.txt'
+        $shippedFlagsCurrent = (Test-Path -LiteralPath $configureFlagsFile -PathType Leaf) -and
+            ([IO.File]::ReadAllText($configureFlagsFile) -ceq ((Get-MkwNativeFixedConfigureFlags) -join "`n"))
+        if (-not $shippedFlagsCurrent -and -not [string]::IsNullOrWhiteSpace($NativeToolchainFingerprint)) {
+            Write-Host 'MKWCBUILD: The shipped configure flags do not match the build script; the native build cache cannot be trusted'
+        }
 
         # The build directory is kept whenever the exact toolchain that filled it is the one
         # installed now and its CMake cache still belongs to this workspace path. Object files are
@@ -327,8 +524,12 @@ try {
         # CMake/Ninja exist to track, so a kept directory turns a small runtime or dependency
         # change into a recompile of just the affected objects instead of every shard.
         if (Test-Path -LiteralPath $build) {
-            $keepNativeBuild = -not [string]::IsNullOrWhiteSpace($NativeToolchainFingerprint) -and
+            $keepNativeBuild = $shippedFlagsCurrent -and
+                -not [string]::IsNullOrWhiteSpace($NativeToolchainFingerprint) -and
                 (Get-RecordedFingerprint $toolchainProvenance 'NativeToolchainFingerprint') -eq $NativeToolchainFingerprint -and
+                (Get-RecordedFingerprint $toolchainProvenance 'ConfigureOptionNames') -ceq $configureOptionNames -and
+                (Get-RecordedFingerprint $toolchainProvenance 'X86CpuProfile') -ceq $X86CpuProfile -and
+                (Get-RecordedFingerprint $toolchainProvenance 'TranslatedX86CpuProfile') -ceq $translatedProfileRecord -and
                 (Test-Path -LiteralPath (Join-Path $build 'CMakeCache.txt') -PathType Leaf)
             if ($keepNativeBuild) {
                 # A moved workspace invalidates every absolute path in the cache; CMake would hard
@@ -347,24 +548,18 @@ try {
                 Write-Host 'MKWCBUILD: Reusing the incremental native build directory'
             } else {
                 Write-Host 'MKWCBUILD: The native build cache does not belong to this toolchain; rebuilding from scratch'
-                Remove-Item -LiteralPath $build -Recurse -Force
+                Remove-LocalBuildDirectory $build
             }
         }
-        $dependencies = Join-Path $Workspace 'Dependencies'
-        $nativePrebuilt = Resolve-MkwNativePrebuiltDirectory $dependencies $toolchainBin `
-            (Join-Path $Workspace 'aurora-main') (Join-Path $Workspace 'runtime\third_party')
-        if ($X86CpuProfile -eq 'v2') {
-            Write-Host 'MKWCBUILD: This CPU does not support x86-64-v3; building for x86-64-v2'
-        }
-        $configure = Get-MkwNativeConfigureArguments `
-            -SourceDirectory (Join-Path $Workspace 'runtime') -BuildDirectory $build `
-            -Ninja $ninja -CCompiler $cc -CxxCompiler $cxx -ResourceCompiler $windres `
-            -DependenciesDirectory $dependencies -NativePrebuiltDirectory $nativePrebuilt `
-            -AdditionalArguments @("-DMKW_TRANSLATED_COMPILE_JOBS=$translatedJobs", "-DMKW_X86_CPU_PROFILE=$X86CpuProfile")
         Invoke-Checked $cmake $configure 'Configuring the bundled native toolchain' -StepId 'configure-native'
-        if (-not [string]::IsNullOrWhiteSpace($NativeToolchainFingerprint)) {
-            [ordered]@{ SchemaVersion = 1; NativeToolchainFingerprint = $NativeToolchainFingerprint } |
-                ConvertTo-Json | Set-Content -LiteralPath $toolchainProvenance -Encoding UTF8
+        if ($shippedFlagsCurrent -and -not [string]::IsNullOrWhiteSpace($NativeToolchainFingerprint)) {
+            [ordered]@{
+                SchemaVersion = 2
+                NativeToolchainFingerprint = $NativeToolchainFingerprint
+                ConfigureOptionNames = $configureOptionNames
+                X86CpuProfile = $X86CpuProfile
+                TranslatedX86CpuProfile = $translatedProfileRecord
+            } | ConvertTo-Json | Set-Content -LiteralPath $toolchainProvenance -Encoding UTF8
         }
         $targets = switch ($Profile) {
             'base' { @('WiiCompiled') }
@@ -374,7 +569,22 @@ try {
         $buildArguments = @('--build', $build)
         foreach ($target in $targets) { $buildArguments += @('--target', $target) }
         $buildArguments += @('--parallel', $globalJobs)
-        Invoke-Checked $cmake $buildArguments "Compiling $($targets -join ' and ') locally" -StepId 'compile'
+        # Security software can briefly block a compiler or linker from starting. Ninja resumes where it
+        # stopped, so rerunning the same build redoes only the steps that failed.
+        $compileAttempts = 3
+        for ($attempt = 1; ; $attempt++) {
+            # Marks where this attempt's output starts on both streams. The setup reads stdout and
+            # stderr independently, so this is how it judges a failure by the final attempt alone.
+            Write-Host "MKWCBUILD:ATTEMPT $attempt of $compileAttempts"
+            [Console]::Error.WriteLine("MKWCBUILD:ATTEMPT $attempt of $compileAttempts")
+            try {
+                Invoke-Checked $cmake $buildArguments "Compiling $($targets -join ' and ') locally" -StepId 'compile'
+                break
+            } catch {
+                if ($attempt -ge $compileAttempts) { throw }
+                Write-Host "MKWCBUILD: $($_.Exception.Message) Retrying the steps that did not finish ($attempt of $($compileAttempts - 1))."
+            }
+        }
 
         # Hashed once here; every published product records the same digests.
         $dolSha = Get-MkwFileSha256 (Join-Path $assets 'main.dol')
@@ -386,6 +596,9 @@ try {
             $exe = Join-Path $build "$Target.exe"
             Assert-File $exe 'Locally compiled game executable'
             Copy-Item -LiteralPath $exe -Destination (Join-Path $Destination "$Target.exe")
+            # Symbols for the crash log's host stack trace; dbghelp finds them next to the executable.
+            $pdb = Join-Path $build "$Target.pdb"
+            if (Test-Path -LiteralPath $pdb -PathType Leaf) { Copy-Item -LiteralPath $pdb -Destination $Destination }
             foreach ($name in @('dxcompiler.dll','dxil.dll','libc++.dll','libpng16.dll','libunwind.dll','libz.dll','libzlib1.dll','SDL3.dll','sqlite3.dll','webgpu_dawn.dll','z.dll','noshaders.zip','dsp_coef.bin','initial_pipeline_cache.db')) {
                 $file = Join-Path $build $name
                 if (Test-Path -LiteralPath $file -PathType Leaf) { Copy-Item -LiteralPath $file -Destination $Destination }
@@ -426,7 +639,7 @@ try {
             Publish-BuiltProduct 'WiiCompiled' $OutputDirectory 'base'
         }
         Write-Host "MKWCBUILD:OUTPUT=$OutputDirectory"
-    } finally { Pop-Location }
+    } finally { Set-Location -LiteralPath $originalLocation }
 } finally {
     $env:PATH = $oldPath
     if ($null -ne $oldDotnet) { $env:DOTNET_ROOT = $oldDotnet }

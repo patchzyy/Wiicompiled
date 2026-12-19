@@ -3,6 +3,8 @@
 #include "isa/big_endian.h"
 #include "gx_internal.h"
 
+#include <bit>
+
 // Shared GX command-stream helpers used verbatim by gx_fifo.cpp, gx_dl.cpp and gx_vertex.cpp
 // instead of forked per-file copies; genuine per-caller differences are explicit parameters here.
 // Header-inline throughout: the shipped clang/llvm-mingw build has no LTO across runtime shards,
@@ -44,6 +46,20 @@ void PrepareImmediateDirectDraw();
 inline uint16_t ReadBE16(const uint8_t* ptr) { return BigEndian::Read16(ptr); }
 inline uint32_t ReadBE32(const uint8_t* ptr) { return BigEndian::Read32(ptr); }
 inline float ReadBEF32(const uint8_t* ptr) { return BigEndian::ReadFloat32(ptr); }
+
+// A fixed-size snapshot lets the compiler swap whole matrix rows at once.
+template <size_t Count, size_t Size = Count>
+inline std::array<float, Size> ReadBEF32Array(const void* ptr) {
+    static_assert(Count <= Size);
+    std::array<uint32_t, Size> words{};
+    std::memcpy(words.data(), ptr, Count * sizeof(uint32_t));
+    if constexpr (std::endian::native == std::endian::little) {
+        for (size_t i = 0; i < Count; ++i) {
+            words[i] = __builtin_bswap32(words[i]);
+        }
+    }
+    return std::bit_cast<std::array<float, Size>>(words);
+}
 
 // --- Draw opcodes ---------------------------------------------------------
 

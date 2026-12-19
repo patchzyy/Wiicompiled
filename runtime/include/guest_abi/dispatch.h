@@ -10,12 +10,15 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 
 namespace RuntimeCrash {
 [[noreturn]] void FatalMissingGuestTarget(uint32_t target, struct CpuContext* cpu) noexcept;
 } // namespace RuntimeCrash
 
-inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx);
+class IndirectDispatchSite;
+inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx, IndirectDispatchSite* site = nullptr);
 
 uint32_t FilterScnRendererPathMaskOption(uint32_t pathMask) noexcept;
 
@@ -24,8 +27,15 @@ uint32_t FilterScnRendererPathMaskOption(uint32_t pathMask) noexcept;
 // static calls deliberately bypass InvokeDirectCpu for performance.
 // (used for the path mask filtering in ScnRenderer::createPath: depth of
 // field is always removed, bloom when the user disabled it)
+// The raw dispatch table leaves these targets out, so an indirect call to one
+// always reaches InvokeIndirectCpuSlow, which applies the options; the fast
+// path every other indirect call takes never tests for them.
+inline bool HasRuntimeCallOptions(uint32_t target) {
+    return ::GuestRegion::Is<0x8023BD38u>(target);
+}
+
 inline void ApplyRuntimeCallOptions(uint32_t target, CpuContext* ctx) {
-    if (::GuestRegion::Is<0x8023BD38u>(target)) {
+    if (HasRuntimeCallOptions(target)) {
         // ScnRenderer::createPath receives the post-processing path mask in r4.
         ctx->gpr[4] = FilterScnRendererPathMaskOption(ctx->gpr[4]);
     }
@@ -57,12 +67,53 @@ struct TranslatedFunctionInfo {
     FunctionKind kind = FunctionKind::BaseTranslated;
 };
 
+// A translated function body (see MKW_TRANSLATED_BODY_CALL). Clang compiles every call through
+// this type for the body's convention, so a Win64 host caller saves its own XMM6-XMM15, RSI and
+// RDI around the call and a translated caller saves nothing.
+using MkwTranslatedBodyEntry = void (MKW_TRANSLATED_BODY_CALL*)(CpuContext*);
+
+#define MKW_DECLARE_TRANSLATED_BODY(symbol) \
+    extern "C" MKW_TRANSLATED_BODY_CALL void MKW_TRANSLATED_BODY(symbol)(CpuContext* ctx)
+
+#if MKW_TRANSLATED_BODY_IS_DISTINCT
+// The one Win64 frame that saves XMM6-XMM15, RSI and RDI for a caller entering a System V body.
+// Each public symbol tail calls into it, so a function's Win64 entry costs a few bytes of code.
+MKW_PPC_NO_INLINE inline void MkwEnterTranslatedBody(CpuContext* ctx, MkwTranslatedBodyEntry body) {
+    body(ctx);
+}
+// Defines the Win64 public symbol for a translated body defined in the same translation unit.
+#define MKW_TRANSLATED_ENTRY(symbol)                                                        \
+    MKW_DECLARE_TRANSLATED_BODY(symbol);                                                     \
+    extern "C" void symbol(CpuContext* ctx) {                                                \
+        MkwEnterTranslatedBody(ctx, &MKW_TRANSLATED_BODY(symbol));                           \
+    }
+#define MKW_TRANSLATED_BODY_POINTER(symbol) (&MKW_TRANSLATED_BODY(symbol))
+#else
+#define MKW_TRANSLATED_ENTRY(symbol)
+#define MKW_TRANSLATED_BODY_POINTER(symbol) nullptr
+#endif
+
 struct RawDispatchRecord {
     uint32_t address = 0;
     void (*entry)(CpuContext*) = nullptr;
     uint32_t nonvolatileFprWriteMask = kPpcAllNonvolatileFprMask;
     bool preserveNonvolatileGprs = false;
+    // The translated body behind entry, when the generated table knows it. Calling it skips the
+    // shared Win64 entry frame. Always null where the body is the public symbol itself.
+    MkwTranslatedBodyEntry body = nullptr;
+    // The direct table can call this wrapper without a dynamic FPR guard.
+    MkwTranslatedBodyEntry guardedBody = nullptr;
 };
+
+MKW_PPC_FORCE_INLINE void InvokeRawDispatchRecord(const RawDispatchRecord* record, CpuContext* cpu) {
+#if MKW_TRANSLATED_BODY_IS_DISTINCT
+    if (record->body != nullptr) {
+        record->body(cpu);
+        return;
+    }
+#endif
+    record->entry(cpu);
+}
 
 // Translator-owned indirect dispatch is split by the high address byte and
 // then by 4 KiB guest pages. Each populated segment stores only the contiguous
@@ -149,11 +200,12 @@ public:
         if (!cpu_ || mask_ == 0) {
             return;
         }
-        // Real masks are a single contiguous register run - f14..f31 for the
-        // conservative default and f23..f31 or similar for a measured writer -
-        // so resolve the run once and copy it as one straight-line block instead
-        // of testing 18 mask bits. Any other mask keeps the per-bit loop, which
-        // saves and restores exactly the same registers.
+        // Keep the conservative native guard a fixed-size copy.
+        if (mask_ == kPpcAllNonvolatileFprMask) {
+            std::memcpy(saved_.data(), cpu_->fpr + 14, saved_.size() * sizeof(PPC_FPR));
+            return;
+        }
+        // Other contiguous masks use one copy of the selected run.
         const uint32_t lowest = mask_ & (0u - mask_);
         const uint32_t aboveRun = mask_ + lowest;
         if ((aboveRun & (aboveRun - 1u)) == 0u) {
@@ -161,10 +213,7 @@ public:
             const unsigned end = aboveRun == 0u ? 32u : PpcLowestSetBitIndex(aboveRun);
             firstSlot_ = static_cast<uint8_t>(first - 14u);
             slotCount_ = static_cast<uint8_t>(end - first);
-            const size_t count = slotCount_;
-            for (size_t i = 0; i < count; ++i) {
-                saved_[firstSlot_ + i] = cpu_->fpr[first + i];
-            }
+            std::memcpy(saved_.data(), cpu_->fpr + first, slotCount_ * sizeof(PPC_FPR));
             return;
         }
         for (size_t i = 0; i < saved_.size(); ++i) {
@@ -179,12 +228,13 @@ public:
         if (!cpu_ || mask_ == 0) {
             return;
         }
+        if (mask_ == kPpcAllNonvolatileFprMask) {
+            std::memcpy(cpu_->fpr + 14, saved_.data(), saved_.size() * sizeof(PPC_FPR));
+            return;
+        }
         if (slotCount_ != 0) {
             const unsigned first = 14u + firstSlot_;
-            const size_t count = slotCount_;
-            for (size_t i = 0; i < count; ++i) {
-                cpu_->fpr[first + i] = saved_[firstSlot_ + i];
-            }
+            std::memcpy(cpu_->fpr + first, saved_.data(), slotCount_ * sizeof(PPC_FPR));
             return;
         }
         for (size_t i = 0; i < saved_.size(); ++i) {
@@ -201,8 +251,7 @@ public:
 private:
     CpuContext* cpu_ = nullptr;
     uint32_t mask_ = 0;
-    // Contiguous-run description of mask_. slotCount_ == 0 means the mask is not
-    // a single run, so the destructor mirrors the constructor's per-bit loop.
+    // Partial contiguous masks fill these fields. Sparse masks use the per-bit loop.
     uint8_t firstSlot_ = 0;
     uint8_t slotCount_ = 0;
     // Every element selected by mask_ is written before it is read. Leaving the
@@ -211,6 +260,50 @@ private:
     std::array<PPC_FPR, 18> saved_;
 };
 
+// PpcNonvolatileFprGuard for a mask known at compile time, used by statically lowered calls
+// (MKW_STATIC_TRANSLATED_GUARDED_CALL). Saves and restores exactly the registers in Mask, the
+// same set the dynamic guard selects, as straight-line code with no run or bit tests at run time.
+template <uint32_t Mask>
+class PpcFixedNonvolatileFprGuard {
+    static constexpr uint32_t kMask = Mask & kPpcAllNonvolatileFprMask;
+    static_assert(kMask != 0, "a fixed FPR guard needs at least one nonvolatile FPR");
+
+public:
+    explicit PpcFixedNonvolatileFprGuard(CpuContext* cpu) noexcept : cpu_(cpu) {
+        for (unsigned i = 0; i < 18; ++i) {
+            if ((kMask & (1u << (14u + i))) != 0) {
+                saved_[i] = cpu_->fpr[14u + i];
+            }
+        }
+    }
+
+    ~PpcFixedNonvolatileFprGuard() noexcept {
+        for (unsigned i = 0; i < 18; ++i) {
+            if ((kMask & (1u << (14u + i))) != 0) {
+                cpu_->fpr[14u + i] = saved_[i];
+            }
+        }
+    }
+
+    PpcFixedNonvolatileFprGuard(const PpcFixedNonvolatileFprGuard&) = delete;
+    PpcFixedNonvolatileFprGuard& operator=(const PpcFixedNonvolatileFprGuard&) = delete;
+
+private:
+    CpuContext* cpu_;
+    // Only the slots selected by kMask are written and read.
+    PPC_FPR saved_[18];
+};
+
+template <uint32_t Mask, MkwTranslatedBodyEntry Body>
+MKW_TRANSLATED_BODY_CALL void InvokeFprGuardedBody(CpuContext* cpu) {
+    PpcFixedNonvolatileFprGuard<Mask> guard(cpu);
+    Body(cpu);
+}
+
+#define MKW_GUARDED_INDIRECT_RECORD(address, symbol, mask)                                  \
+    {address, &symbol, mask, false, MKW_TRANSLATED_BODY_POINTER(symbol),                    \
+     &InvokeFprGuardedBody<mask, &MKW_TRANSLATED_BODY(symbol)>}
+
 class PpcNonvolatileGprGuard {
 public:
     explicit PpcNonvolatileGprGuard(CpuContext* cpu, bool enabled = true) noexcept
@@ -218,18 +311,14 @@ public:
         if (!cpu_) {
             return;
         }
-        for (size_t i = 0; i < saved_.size(); ++i) {
-            saved_[i] = cpu_->gpr[14 + i];
-        }
+        std::memcpy(saved_.data(), cpu_->gpr + 14, saved_.size() * sizeof(uint32_t));
     }
 
     ~PpcNonvolatileGprGuard() noexcept {
         if (!cpu_) {
             return;
         }
-        for (size_t i = 0; i < saved_.size(); ++i) {
-            cpu_->gpr[14 + i] = saved_[i];
-        }
+        std::memcpy(cpu_->gpr + 14, saved_.data(), saved_.size() * sizeof(uint32_t));
     }
 
     PpcNonvolatileGprGuard(const PpcNonvolatileGprGuard&) = delete;
@@ -278,6 +367,17 @@ struct KnownTranslatedCpuCall {
         static constexpr void (*Entry)(CpuContext*) = &winner;                            \
     }
 
+// The same trait for a winner the translator emitted, called through its body directly.
+#define MKW_TRANSLATED_BODY_TRAIT(addr, winner, nonvolatile_fpr_write_mask)               \
+    MKW_DECLARE_TRANSLATED_BODY(winner);                                                  \
+    template <>                                                                           \
+    struct KnownTranslatedCpuCall<0x##addr##u> {                                          \
+        static constexpr bool kAvailable = true;                                          \
+        static constexpr uint32_t kNonvolatileFprWriteMask = nonvolatile_fpr_write_mask;  \
+        static constexpr bool kMustRemainDynamicallyDispatchable = false;                 \
+        static constexpr MkwTranslatedBodyEntry Entry = &MKW_TRANSLATED_BODY(winner);     \
+    }
+
 template <uint32_t Target>
 struct KnownNativeCpuCall {
     static constexpr bool kAvailable = false;
@@ -296,6 +396,26 @@ template <typename T>
 struct IsPureTypedNativeCpuCall<T, std::void_t<decltype(T::kPure)>> : std::bool_constant<T::kPure> {};
 
 #include "guest_abi/native_cpu_calls.inc"
+
+// Only the same pure native that wins InvokeDirectCpu may bypass CpuContext.
+template <uint32_t Target, typename... Args>
+inline bool TryInvokeResidentNativeCpu(uint32_t* result, Args... args) {
+    using Native = KnownTypedNativeCpuCall<Target>;
+    if constexpr (!KnownNativeCpuCall<Target>::kAvailable && IsPureTypedNativeCpuCall<Native>::value) {
+        if (HasRuntimeCallOptions(Target)) return false;
+        if constexpr (!std::is_invocable_v<decltype(Native::Entry), Args...>) {
+            return false;
+        } else if constexpr (std::is_void_v<decltype(Native::Entry(args...))>) {
+            if (result != nullptr) return false;
+            Native::Entry(args...);
+        } else {
+            if (result == nullptr) return false;
+            *result = static_cast<uint32_t>(Native::Entry(args...));
+        }
+        return true;
+    }
+    return false;
+}
 
 // Direct-mapped thread-local memo in front of the registry lookup for targets without a raw
 // dispatch record; a miss just re-runs the lookup. 512 entries (12 KiB) covers the per-frame indirect
@@ -329,6 +449,50 @@ struct RawDispatchHashTable {
 
 MKW_PPC_FORCE_INLINE uint32_t RawDispatchHashIndex(const RawDispatchHashTable& table, uint32_t address) {
     return ((address >> 2) * 2654435761u) >> table.shift;
+}
+
+// A direct entry must perform every guard required by the winning record.
+MKW_PPC_FORCE_INLINE MkwTranslatedBodyEntry DirectIndirectDispatchEntryOf(const RawDispatchRecord& record) noexcept {
+    if (!record.entry || record.preserveNonvolatileGprs) {
+        return nullptr;
+    }
+    if (record.nonvolatileFprWriteMask != 0) {
+        return record.guardedBody;
+    }
+#if MKW_TRANSLATED_BODY_IS_DISTINCT
+    return record.body;
+#else
+    return record.entry;
+#endif
+}
+
+// Direct-mapped front of the raw dispatch hash, built by Finalize from the hash's winners. Slot i
+// covers the guest address base + 4 * i and holds the offset from anchor of that record's
+// DirectIndirectDispatchEntryOf, or 0 when the address has no record with such an
+// entry. Rotating (address - base) right by 2 puts an unaligned address's low bits on top, so it
+// lands past span and misses like any address outside [base, base + 4 * span).
+MKW_PPC_FORCE_INLINE uint32_t LookupDirectIndirectDispatchOffset(
+    uint32_t address, uint32_t base, uint32_t span, const uint32_t* slots) noexcept {
+    const uint32_t delta = address - base;
+    const uint32_t index = (delta >> 2) | (delta << 30);
+    return index < span ? slots[index] : 0u;
+}
+
+MKW_PPC_FORCE_INLINE MkwTranslatedBodyEntry DirectIndirectDispatchEntryAt(uintptr_t anchor, uint32_t offset) noexcept {
+    return reinterpret_cast<MkwTranslatedBodyEntry>(anchor + offset);
+}
+
+struct DirectIndirectDispatchTable {
+    uint32_t base = 0;
+    uint32_t span = 0; // 0 = empty, every lookup misses
+    const uint32_t* slots = nullptr;
+    uintptr_t anchor = 0;
+};
+
+inline MkwTranslatedBodyEntry FindDirectIndirectDispatchEntry(const DirectIndirectDispatchTable& table,
+                                                              uint32_t address) noexcept {
+    const uint32_t offset = LookupDirectIndirectDispatchOffset(address, table.base, table.span, table.slots);
+    return offset != 0 ? DirectIndirectDispatchEntryAt(table.anchor, offset) : nullptr;
 }
 
 class TranslatedFunctionRegistry {
@@ -368,6 +532,23 @@ public:
         }
     }
 
+    // The slot of address in the direct table: the offset of the entry the indirect fast path
+    // calls, or 0 for every address whose FindRawByAddressPtr record is missing, has no direct entry or is not
+    // representable in the table. Always 0 before Finalize.
+    static MKW_PPC_FORCE_INLINE uint32_t FindDirectIndirectOffset(uint32_t address) noexcept {
+        // span is published last with release, so acquiring it makes base and slots visible.
+        const uint32_t span = directSpan_.load(std::memory_order_acquire);
+        return LookupDirectIndirectDispatchOffset(address,
+                                                  directBase_.load(std::memory_order_relaxed),
+                                                  span,
+                                                  directSlots_.load(std::memory_order_relaxed));
+    }
+
+    // The entry behind a non-zero FindDirectIndirectOffset result.
+    static MKW_PPC_FORCE_INLINE MkwTranslatedBodyEntry DirectIndirectEntryAt(uint32_t offset) noexcept {
+        return DirectIndirectDispatchEntryAt(directAnchor_.load(std::memory_order_relaxed), offset);
+    }
+
 private:
     static const TranslatedFunctionInfo* FindByAddressPtrSlow(uint32_t address);
     static void BuildRawDispatchTableLocked();
@@ -377,6 +558,12 @@ private:
     // release publication, so a pre-finalization miss can never poison them.
     inline static std::atomic_bool lookupPublished_{false};
     inline static std::atomic<const RawDispatchHashTable*> rawDispatchTable_{nullptr};
+    // The published DirectIndirectDispatchTable, as separate words so a lookup needs no pointer
+    // chase. Written once by Finalize; directSpan_ stays 0 until the rest is in place.
+    inline static std::atomic<uint32_t> directSpan_{0};
+    inline static std::atomic<uint32_t> directBase_{0};
+    inline static std::atomic<const uint32_t*> directSlots_{nullptr};
+    inline static std::atomic<uintptr_t> directAnchor_{0};
 };
 
 // Cold, profile-owned registration data is emitted in compact table shards.
@@ -392,6 +579,9 @@ struct BulkTranslatedFunctionRecord {
     uint32_t priority;
     uint64_t moduleId;
     bool mustRemainDynamicallyDispatchable;
+    // The translated body behind entry, where it is a separate symbol. Registered as the host
+    // address of the function so a host PC inside the body resolves to this function.
+    MkwTranslatedBodyEntry body = nullptr;
 };
 
 void RegisterBulkTranslatedFunctions(const BulkTranslatedFunctionRecord* records, size_t count);
@@ -429,9 +619,9 @@ inline bool TryDispatchRawCpuTarget(const RawDispatchRecord* record, CpuContext*
     PpcNonvolatileFprGuard fprGuard(cpu, record->nonvolatileFprWriteMask);
     if (TryGetCpuContext() != cpu) {
         CpuContextScope scope(cpu);
-        record->entry(cpu);
+        InvokeRawDispatchRecord(record, cpu);
     } else {
-        record->entry(cpu);
+        InvokeRawDispatchRecord(record, cpu);
     }
     return true;
 }
@@ -503,26 +693,29 @@ inline const TranslatedFunctionInfo* ResolveDirectCpuTargetInfoCached() {
     return info;
 }
 
-// Caches the "is the published winner still base translation?" verdict for state-free fast
-// paths guarding tens of thousands of call sites. Same latching rule as above: 0 = unresolved,
-// 1 = negative, 2 = positive, and a verdict computed pre-publication is never stored.
-template <uint32_t Target>
-inline bool IsBaseTranslatedCpuTargetActive() {
-    static std::atomic<uint8_t> cachedVerdict{0};
-    constexpr uint8_t kNegativeVerdict = 1;
-    constexpr uint8_t kPositiveVerdict = 2;
-    const uint8_t cached = cachedVerdict.load(std::memory_order_acquire);
-    if (cached != 0) {
-        return cached == kPositiveVerdict;
-    }
+enum class BaseTranslatedCpuVerdict : uint8_t { Unresolved, Other, Base };
+
+// Share the registry lookup across all state-free sites. Only published winners are stable.
+MKW_PPC_COLD_PRESERVE inline bool ResolveBaseTranslatedCpuTarget(
+    uint32_t target, std::atomic<BaseTranslatedCpuVerdict>& cachedVerdict) {
     const bool publishable = TranslatedFunctionRegistry::IsLookupPublished();
-    const auto* info = ResolveDirectCpuTargetInfo<Target>();
+    const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(target);
     const bool active = info != nullptr && info->kind == FunctionKind::BaseTranslated;
     if (publishable) {
-        cachedVerdict.store(active ? kPositiveVerdict : kNegativeVerdict,
+        cachedVerdict.store(active ? BaseTranslatedCpuVerdict::Base : BaseTranslatedCpuVerdict::Other,
                             std::memory_order_release);
     }
     return active;
+}
+
+template <uint32_t Target>
+inline bool IsBaseTranslatedCpuTargetActive() {
+    static std::atomic<BaseTranslatedCpuVerdict> cachedVerdict{BaseTranslatedCpuVerdict::Unresolved};
+    const auto cached = cachedVerdict.load(std::memory_order_acquire);
+    if (cached == BaseTranslatedCpuVerdict::Unresolved) [[unlikely]] {
+        return ResolveBaseTranslatedCpuTarget(Target, cachedVerdict);
+    }
+    return cached == BaseTranslatedCpuVerdict::Base;
 }
 
 template <uint32_t Target>
@@ -579,16 +772,69 @@ inline void InvokeDirectCpu(CpuContext* ctx) {
 // Cold tail of InvokeIndirectJump: a bctr target that is not a registered function.
 [[noreturn]] MKW_PPC_NO_INLINE MKW_PPC_COLD void ReportMissingIndirectJumpTarget(uint32_t target, CpuContext* cpu);
 
-// The common indirect case: an unguarded record called from its own CpuContext, so the full
-// TryDispatchRawCpuTarget would only set the execution address and call.
-MKW_PPC_FORCE_INLINE bool TryDispatchUnguardedRawCpuTarget(uint32_t target, CpuContext* cpu) {
+#if defined(MKW_INDIRECT_DISPATCH_CROSSCHECK)
+// Debug-only: build with -DMKW_INDIRECT_DISPATCH_CROSSCHECK to check every indirect hit against
+// the record lookup it replaces. A hit with a different entry traps. A miss is always allowed: the
+// table leaves out targets outside its span, beyond the 32-bit entry offset or after a failed
+// allocation, and a miss takes the record path, which is exact.
+[[noreturn]] MKW_PPC_NO_INLINE MKW_PPC_COLD void ReportDirectIndirectDispatchMismatch(
+    uint32_t target, const void* direct, const void* expected);
+
+MKW_PPC_NO_INLINE inline void CrossCheckDirectIndirectEntry(uint32_t target, MkwTranslatedBodyEntry direct) {
     const RawDispatchRecord* record = TranslatedFunctionRegistry::FindRawByAddressPtr(target);
-    if (record == nullptr || record->entry == nullptr || record->preserveNonvolatileGprs ||
-        record->nonvolatileFprWriteMask != 0 || TryGetCpuContext() != cpu) {
+    // An unaligned record has no slot, so its calls miss and take the record path, which is exact.
+    const MkwTranslatedBodyEntry expected =
+        record != nullptr && (target & 3u) == 0
+            ? DirectIndirectDispatchEntryOf(*record)
+            : nullptr;
+    if (direct != nullptr && direct != expected) {
+        ReportDirectIndirectDispatchMismatch(target, reinterpret_cast<const void*>(direct),
+                                             reinterpret_cast<const void*>(expected));
+    }
+}
+#endif
+
+// Each generated call site remembers its last direct-table hit. Finalize publishes
+// that table once. Publish the exact address and offset together so another thread
+// can never combine different winners, and acquires the same immutable anchor.
+class IndirectDispatchSite {
+public:
+    MKW_PPC_FORCE_INLINE uint32_t FindOffset(uint32_t target) noexcept {
+        const uint64_t cached = last_.load(std::memory_order_acquire);
+        if (static_cast<uint32_t>(cached) == target) [[likely]] {
+            return static_cast<uint32_t>(cached >> 32);
+        }
+        const uint32_t offset = TranslatedFunctionRegistry::FindDirectIndirectOffset(target);
+        if (offset != 0) {
+            last_.store((static_cast<uint64_t>(offset) << 32) | target, std::memory_order_release);
+        }
+        return offset;
+    }
+
+private:
+    // An unaligned target always misses the direct table. Address zero is legal.
+    std::atomic<uint64_t> last_{1u};
+};
+
+// The direct entry includes any FPR guard. A different CpuContext still needs the record path.
+MKW_PPC_FORCE_INLINE bool TryDispatchDirectIndirectTarget(uint32_t target, CpuContext* cpu,
+                                                        IndirectDispatchSite* site = nullptr) {
+    const uint32_t offset = site ? site->FindOffset(target) : TranslatedFunctionRegistry::FindDirectIndirectOffset(target);
+#if defined(MKW_INDIRECT_DISPATCH_CROSSCHECK)
+    CrossCheckDirectIndirectEntry(
+        target, offset != 0 ? TranslatedFunctionRegistry::DirectIndirectEntryAt(offset) : nullptr);
+#endif
+    if (offset == 0) [[unlikely]] {
         return false;
     }
-    RecompMod::ScopedTranslatedExecutionAddress translatedExecution(record->address);
-    record->entry(cpu);
+    // Both thread-locals are read before branching on either: Windows TLS lowering recomputes
+    // the thread's TLS block address in every basic block that touches one.
+    const uint32_t currentExecution = RecompMod::g_currentTranslatedExecutionAddress;
+    if (TryGetCpuContext() != cpu) [[unlikely]] {
+        return false;
+    }
+    RecompMod::ScopedTranslatedExecutionAddress translatedExecution(target, currentExecution);
+    TranslatedFunctionRegistry::DirectIndirectEntryAt(offset)(cpu);
     return true;
 }
 
@@ -608,12 +854,12 @@ MKW_PPC_NO_INLINE inline void InvokeIndirectJumpSlow(uint32_t target, CpuContext
 }
 
 // Indirect jump (bctr without link) - used for switch tables.
-inline void InvokeIndirectJump(uint32_t target, CpuContext* ctx) {
+inline void InvokeIndirectJump(uint32_t target, CpuContext* ctx, IndirectDispatchSite* site = nullptr) {
     // Use the caller's context, not the persistent global context!
     // This is essential for tail calls via bctr where the 'this' pointer (r3)
     // must be passed correctly to the target function.
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
-    if (TryDispatchUnguardedRawCpuTarget(target, cpu)) {
+    if (TryDispatchDirectIndirectTarget(target, cpu, site)) {
         return;
     }
     InvokeIndirectJumpSlow(target, cpu);
@@ -623,6 +869,7 @@ MKW_PPC_NO_INLINE inline void InvokeIndirectCpuSlow(uint32_t target, CpuContext*
     if (target == 0) {
         ReportMissingCpuTarget(target, cpu);
     }
+    ApplyRuntimeCallOptions(target, cpu);
     if (TryDispatchRawCpuTarget(TranslatedFunctionRegistry::FindRawByAddressPtr(target), cpu)) {
         return;
     }
@@ -632,10 +879,9 @@ MKW_PPC_NO_INLINE inline void InvokeIndirectCpuSlow(uint32_t target, CpuContext*
     ReportMissingCpuTarget(target, cpu);
 }
 
-inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx) {
+inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx, IndirectDispatchSite* site) {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
-    ApplyRuntimeCallOptions(target, cpu);
-    if (TryDispatchUnguardedRawCpuTarget(target, cpu)) {
+    if (TryDispatchDirectIndirectTarget(target, cpu, site)) {
         return;
     }
     InvokeIndirectCpuSlow(target, cpu);

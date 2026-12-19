@@ -71,13 +71,15 @@ public sealed class NdjsonInstallReporter : IInstallReporter
         }
     }
 
-    public void Failure(string error)
+    /// <param name="code">A stable reason a caller may act on; see <see cref="InstallFailureCodes"/>.</param>
+    public void Failure(string error, string? code = null)
     {
         lock (_gate)
         {
             if (_finished) return;
             _finished = true;
-            WriteLine(new { type = "result", success = false, error });
+            if (code is null) WriteLine(new { type = "result", success = false, error });
+            else WriteLine(new { type = "result", success = false, error, code });
         }
         _log?.Invoke("FAILED: " + error);
     }
@@ -93,6 +95,26 @@ public sealed class NdjsonInstallReporter : IInstallReporter
         Console.Out.WriteLine(JsonSerializer.Serialize(value, Options));
         Console.Out.Flush();
     }
+}
+
+/// <summary>Stable <c>code</c> values of a failed <c>result</c> line.</summary>
+public static class InstallFailureCodes
+{
+    /// <summary>
+    /// The installed toolkit is missing, unidentifiable or modified. Only applying the release's
+    /// setup again (<c>--silent</c>) repairs it; product repair alone fails the same way every time.
+    /// </summary>
+    public const string ToolkitIntegrity = "toolkit-integrity";
+
+    /// <summary>
+    /// The selected disc image could not be read or decompressed. Verifying or redumping it fixes this;
+    /// retrying with the same file fails the same way.
+    /// </summary>
+    public const string DamagedDiscImage = "damaged-disc-image";
+
+    /// <summary>The code a failure carries, if it has one.</summary>
+    public static string? For(Exception exception) =>
+        NodToolFailure.IsDamagedImage(exception) ? DamagedDiscImage : null;
 }
 
 /// <summary>Plain-text console reporting for a run without <c>--progress-json</c>.</summary>

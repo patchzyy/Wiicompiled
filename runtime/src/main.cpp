@@ -65,6 +65,7 @@
 #include "gx_guest_write.h"
 #include "memory.h"
 #include "system_bridge.h"
+#include "os_exit.h"
 #include "ppc_runtime.h"
 #include "aurora_events.h"
 #include "wiimote_host.h"
@@ -596,34 +597,26 @@ void ShutdownProcessTranscript() {
 // and the stderr crash dump - goes through this, so the log and the console see
 // exactly the same frames, including the TranslatedFunctionRegistry fallback for
 // addresses DbgHelp cannot name.
-std::string FormatHostStackTrace(unsigned framesToSkip) {
 #if defined(_WIN32)
+bool EnsureHostSymbols() {
     static std::atomic_bool s_symbolsReady{false};
-    HANDLE process = GetCurrentProcess();
     if (!s_symbolsReady.load(std::memory_order_acquire)) {
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
-        if (SymInitialize(process, nullptr, TRUE)) {
+        if (SymInitialize(GetCurrentProcess(), nullptr, TRUE)) {
             s_symbolsReady.store(true, std::memory_order_release);
         }
     }
-    const bool symbolsReady = s_symbolsReady.load(std::memory_order_acquire);
+    return s_symbolsReady.load(std::memory_order_acquire);
+}
 
-    void* frames[64]{};
-    const USHORT captured = CaptureStackBackTrace(static_cast<DWORD>(framesToSkip),
-                                                  static_cast<DWORD>(std::size(frames)), frames, nullptr);
-    std::ostringstream out;
-    if (captured == 0) {
-        out << "[runtime] host stack trace unavailable (CaptureStackBackTrace returned 0)\n";
-        return out.str();
-    }
-    out << "[runtime] host stack trace (most recent call first):\n";
-    for (USHORT i = 0; i < captured; ++i) {
-        const DWORD64 addr = reinterpret_cast<DWORD64>(frames[i]);
+void AppendHostStackFrame(std::ostringstream& out, unsigned index, DWORD64 addr, bool symbolsReady) {
+    HANDLE process = GetCurrentProcess();
+    {
         HMODULE module = nullptr;
         std::string modulePath = "?";
         DWORD64 moduleBase = 0;
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCWSTR>(frames[i]),
+                               reinterpret_cast<LPCWSTR>(addr),
                                &module) != 0 &&
             module != nullptr) {
             moduleBase = reinterpret_cast<DWORD64>(module);
@@ -678,7 +671,7 @@ std::string FormatHostStackTrace(unsigned framesToSkip) {
         }
 
         out << "  ["
-            << std::setw(2) << std::setfill('0') << static_cast<unsigned>(i)
+            << std::setw(2) << std::setfill('0') << index
             << std::setfill(' ') << "] "
             << modulePath << "!" << symbolName
             << " + 0x" << std::hex << std::uppercase << symbolDisp
@@ -694,6 +687,74 @@ std::string FormatHostStackTrace(unsigned framesToSkip) {
             out << ", " << fileName << ":" << lineNumber;
         }
         out << ")\n";
+    }
+}
+
+#if defined(_M_X64) || defined(__x86_64__)
+// Walks the faulting thread's stack from the exception context. CaptureStackBackTrace inside the
+// handler cannot get past a fault in code without unwind data, such as a call through a NULL
+// function pointer; there the return address is still on top of the stack.
+std::string FormatExceptionStackTrace(const CONTEXT& faultContext) {
+    const bool symbolsReady = EnsureHostSymbols();
+    CONTEXT context = faultContext;
+    std::ostringstream out;
+    out << "[runtime] host stack at the fault (most recent call first):\n";
+    for (unsigned index = 0; index < 64; ++index) {
+        AppendHostStackFrame(out, index, context.Rip, symbolsReady);
+        DWORD64 imageBase = 0;
+        PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+        if (function == nullptr) {
+            DWORD64 returnAddress = 0;
+            SIZE_T read = 0;
+            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(context.Rsp),
+                                   &returnAddress, sizeof(returnAddress), &read) ||
+                read != sizeof(returnAddress)) {
+                break;
+            }
+            context.Rip = returnAddress;
+            context.Rsp += sizeof(returnAddress);
+        } else {
+            PVOID handlerData = nullptr;
+            DWORD64 establisherFrame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context,
+                             &handlerData, &establisherFrame, nullptr);
+        }
+        if (context.Rip == 0) {
+            break;
+        }
+    }
+    return out.str();
+}
+#endif
+
+const char* AccessViolationKind(ULONG_PTR accessType) {
+    switch (accessType) {
+    case 0:
+        return "read";
+    case 1:
+        return "write";
+    case 8:
+        return "execute";
+    default:
+        return "unknown access";
+    }
+}
+#endif
+
+std::string FormatHostStackTrace(unsigned framesToSkip) {
+#if defined(_WIN32)
+    const bool symbolsReady = EnsureHostSymbols();
+    void* frames[64]{};
+    const USHORT captured = CaptureStackBackTrace(static_cast<DWORD>(framesToSkip),
+                                                  static_cast<DWORD>(std::size(frames)), frames, nullptr);
+    std::ostringstream out;
+    if (captured == 0) {
+        out << "[runtime] host stack trace unavailable (CaptureStackBackTrace returned 0)\n";
+        return out.str();
+    }
+    out << "[runtime] host stack trace (most recent call first):\n";
+    for (USHORT i = 0; i < captured; ++i) {
+        AppendHostStackFrame(out, i, reinterpret_cast<DWORD64>(frames[i]), symbolsReady);
     }
     return out.str();
 #else
@@ -740,6 +801,19 @@ void WriteFatalLogImpl(std::string_view reason, std::string_view extraDetails = 
         SystemBridge::DumpCpuState(out, cpu);
     } else {
         out << "[runtime] CPU context unavailable." << std::endl;
+    }
+
+    // The first fatal path sees the state that failed; later ones (e.g. the exit-code report)
+    // would overwrite it with the unwound state.
+    static std::atomic_bool s_memoryExcerptWritten{false};
+    if (cpu && !s_memoryExcerptWritten.exchange(true, std::memory_order_acq_rel)) {
+        std::ofstream excerpt(runDirectory / "crash_memory.txt", std::ios::out | std::ios::trunc);
+        if (excerpt) {
+            SystemBridge::WriteGuestMemoryExcerpts(excerpt, cpu);
+            excerpt.close();
+            out << "[runtime] guest memory excerpts "
+                << (excerpt ? "written to" : "could not be fully written to") << " crash_memory.txt" << std::endl;
+        }
     }
 
     // Guest memory snapshots so the heap/object state can be walked offline.
@@ -793,8 +867,118 @@ void MarkFatalErrorReported() {
     GxWorker::Abandon();
 }
 
+namespace {
+
+constexpr size_t kMaxPopupDetails = 4096;
+
+// Wheel Wizard sets this when it launches the game: it shows its own crash dialog (with the
+// upload option) once the process exits, so the native box would only be a second popup.
+constexpr const char* kNoFatalPopupVariable = "WIICOMPILED_NO_FATAL_POPUP";
+
+bool FatalPopupSuppressedByLauncher() {
+    const char* value = std::getenv(kNoFatalPopupVariable);
+    return value != nullptr && std::string_view(value) == "1";
+}
+
+// Length of the well-formed UTF-8 sequence starting at text[index], or 0 when it is malformed or
+// cut short (details are truncated at a byte count, which can split a character).
+size_t ValidUtf8SequenceLength(std::string_view text, size_t index) {
+    const auto lead = static_cast<unsigned char>(text[index]);
+    size_t length = 0;
+    unsigned char secondMin = 0x80;
+    unsigned char secondMax = 0xBF;
+    if (lead >= 0xC2 && lead <= 0xDF) {
+        length = 2;
+    } else if (lead >= 0xE0 && lead <= 0xEF) {
+        length = 3;
+        if (lead == 0xE0) secondMin = 0xA0; // overlong
+        if (lead == 0xED) secondMax = 0x9F; // UTF-16 surrogates
+    } else if (lead >= 0xF0 && lead <= 0xF4) {
+        length = 4;
+        if (lead == 0xF0) secondMin = 0x90; // overlong
+        if (lead == 0xF4) secondMax = 0x8F; // above U+10FFFF
+    } else {
+        return 0;
+    }
+    if (index + length > text.size()) {
+        return 0;
+    }
+    for (size_t offset = 1; offset < length; ++offset) {
+        const auto continuation = static_cast<unsigned char>(text[index + offset]);
+        const unsigned char min = offset == 1 ? secondMin : 0x80;
+        const unsigned char max = offset == 1 ? secondMax : 0xBF;
+        if (continuation < min || continuation > max) {
+            return 0;
+        }
+    }
+    return length;
+}
+
+void AppendJsonString(std::string& out, std::string_view text) {
+    out.push_back('"');
+    for (size_t index = 0; index < text.size();) {
+        const char c = text[index];
+        const auto byte = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\') {
+            out.push_back('\\');
+            out.push_back(c);
+        } else if (byte < 0x20) {
+            char escaped[8];
+            std::snprintf(escaped, sizeof(escaped), "\\u%04x", byte);
+            out.append(escaped);
+        } else if (byte >= 0x80) {
+            // Keep valid UTF-8 (paths can hold any character); replace only broken bytes so the
+            // file always parses.
+            if (const size_t length = ValidUtf8SequenceLength(text, index); length != 0) {
+                out.append(text.substr(index, length));
+                index += length;
+                continue;
+            }
+            out.push_back('?');
+        } else {
+            out.push_back(c);
+        }
+        ++index;
+    }
+    out.push_back('"');
+}
+
+// Every fatal path funnels through ShowRuntimeFatalPopup, so this is the one place that can tell
+// a launcher for certain that this run crashed, and why. The crash_*.txt logs stay the full record.
+void WriteCrashSummary(std::string_view category, std::string_view details) {
+    const auto timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+    std::string json;
+    json.reserve(details.size() + 256);
+    json.append("{\"schema\":1,\"category\":");
+    AppendJsonString(json, category.empty() ? std::string_view("a fatal error occurred") : category);
+    json.append(",\"details\":");
+    AppendJsonString(json, details.substr(0, std::min(details.size(), kMaxPopupDetails)));
+    json.append(",\"gameId\":");
+    const char* gameId = GuestRegion::CurrentFacts().gameId;
+    AppendJsonString(json, gameId != nullptr ? std::string_view(gameId) : std::string_view());
+    json.append(",\"timestamp\":");
+    json.append(std::to_string(timestamp));
+    json.append("}\n");
+
+    std::ofstream out(GetRunLogDirectory() / "crash_summary.json", std::ios::out | std::ios::trunc | std::ios::binary);
+    out << json;
+}
+
+} // namespace
+
 void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) noexcept {
-    if (g_headless || g_fatalPopupShown.exchange(true, std::memory_order_acq_rel)) {
+    if (g_fatalPopupShown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    try {
+        WriteCrashSummary(category, details);
+    } catch (...) {
+        // Reporting a crash must never throw or mask the original failure.
+    }
+    if (g_headless) {
         return;
     }
 
@@ -807,7 +991,6 @@ void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) 
         if (details.empty()) {
             message.append("No additional details were available.");
         } else {
-            constexpr size_t kMaxPopupDetails = 4096;
             message.append(details.data(), std::min(details.size(), kMaxPopupDetails));
             if (details.size() > kMaxPopupDetails) {
                 message.append("\n\n[Additional details were written to the crash log.]");
@@ -815,8 +998,12 @@ void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) 
         }
         message.append("\n\nSee the WiiCompiled Logs folder for the full diagnostic.");
 #if defined(_WIN32)
-        ::MessageBoxA(nullptr, message.c_str(), "WiiCompiled - Fatal Error",
-                      MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TASKMODAL);
+        if (FatalPopupSuppressedByLauncher()) {
+            RT_LOGF(RT_TAG_RUNTIME, "fatal dialog (shown by the launcher instead): %s\n", message.c_str());
+        } else {
+            ::MessageBoxA(nullptr, message.c_str(), "WiiCompiled - Fatal Error",
+                          MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TASKMODAL);
+        }
 #else
         // The shipped product is Windows-first. Keep non-Windows builds safe
         // and retain the console diagnostic when no native dialog is available.
@@ -859,6 +1046,9 @@ void WriteCrashArtifacts(std::string_view reason, std::string_view extraDetails,
         message << "\n\nA jump to address 0 usually means a virtual call through a bad "
                    "object pointer; the crash log heuristics have details.";
     }
+    if (const std::string note = SystemBridge::NullDereferenceNote(); !note.empty()) {
+        message << "\n\n" << note;
+    }
     WriteCrashArtifacts("missing_target", message.str(), &target);
     ShowRuntimeFatalPopup("Missing translated function", message.str());
     MarkFatalErrorReported();
@@ -870,6 +1060,27 @@ void WriteCrashArtifacts(std::string_view reason, std::string_view extraDetails,
 
 namespace {
 
+#if defined(_WIN32)
+// Set while Vulkan, picked by hand, is the backend. Windows has Direct3D 12 to fall back to, so a
+// Vulkan failure switches the setting back to auto instead of failing the same way every launch.
+std::atomic<bool> g_explicitVulkan{false};
+
+// Present while aurora brings up an explicitly chosen Vulkan backend. Finding it on the next launch
+// means that launch died during graphics startup.
+std::filesystem::path GraphicsInitMarkerPath() {
+    return RuntimeConfigFile::ApplicationDataDirectory() / "vulkan_init.pending";
+}
+
+bool FallBackFromVulkan(std::string_view reason) {
+    if (!g_explicitVulkan.exchange(false)) {
+        return false;
+    }
+    RT_LOG(RT_TAG_RUNTIME) << "graphics_api=\"vulkan\" " << reason
+                           << "; switching video.graphics_api to \"auto\"" << std::endl;
+    return RuntimeConfigFile::SetGraphicsApi("auto");
+}
+#endif
+
 void RuntimeAuroraLogCallback(AuroraLogLevel level, const char* module,
                               const char* message, unsigned int len) {
     const std::string_view moduleView = module != nullptr ? std::string_view(module) : std::string_view{};
@@ -877,6 +1088,18 @@ void RuntimeAuroraLogCallback(AuroraLogLevel level, const char* module,
     std::cerr << "[aurora] [" << static_cast<int>(level) << "] [" << moduleView << "] "
               << messageView << std::endl;
     if (level == LOG_FATAL) {
+#if defined(_WIN32)
+        if (messageView.find("VK_ERROR_") != std::string_view::npos) {
+            const bool switched = FallBackFromVulkan("failed");
+            ShowRuntimeFatalPopup("Aurora reported a fatal renderer error",
+                                  std::string(messageView) +
+                                      (switched ? "\nThe graphics API was switched back to Automatic, "
+                                                  "which uses Direct3D 12. Start the game again."
+                                                : "\nTry switching the graphics API to Direct3D 12 "
+                                                  "and restarting the game."));
+            return;
+        }
+#endif
         ShowRuntimeFatalPopup("Aurora reported a fatal renderer error", messageView);
     }
 }
@@ -996,7 +1219,7 @@ void ReportStructuredException(EXCEPTION_POINTERS* info) {
     if (code == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2) {
         const auto accessType = record->ExceptionInformation[0];
         const auto accessed = record->ExceptionInformation[1];
-        RT_LOG(RT_TAG_RUNTIME) << "Access type: " << (accessType ? "write" : "read")
+        RT_LOG(RT_TAG_RUNTIME) << "Access type: " << AccessViolationKind(accessType)
                   << " at 0x" << std::hex << std::uppercase << accessed << std::dec << std::nouppercase << std::endl;
 
         // Guardrail: flag raw GX gather pipe touches (0xCC00_8xxx) which must be routed through HLE.
@@ -1106,16 +1329,26 @@ LONG ReportFatalSehAndExit(EXCEPTION_POINTERS* info) {
         popupDetails << " while executing " << g_lastEntryLabel;
     }
     if (code == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2) {
-        popupDetails << ".\n\nThe game attempted a "
-                     << (record->ExceptionInformation[0] ? "write" : "read")
+        popupDetails << ".\n\nFaulting access: "
+                     << AccessViolationKind(record->ExceptionInformation[0])
                      << " at host address 0x" << record->ExceptionInformation[1];
     }
     popupDetails << ".\n\nThe process transcript and crash log contain the full CPU and stack diagnostics.";
     SteamInputLayout::Release();
     ShowRuntimeFatalPopup("a native crash occurred", popupDetails.str());
-    DumpHostStackTrace();
+    std::string faultStack;
+#if defined(_M_X64) || defined(__x86_64__)
+    if (info->ContextRecord != nullptr) {
+        faultStack = FormatExceptionStackTrace(*info->ContextRecord);
+    }
+#endif
+    if (faultStack.empty()) {
+        faultStack = FormatHostStackTrace(1);
+    }
+    std::fputs(faultStack.c_str(), stderr);
+    std::fflush(stderr);
 
-    WriteFatalLogImpl("seh");
+    WriteFatalLogImpl("seh", faultStack);
     
     // CRITICAL: Explicitly flush all output to ensure visibility with PowerShell redirection
     std::cerr << '\n';
@@ -1358,6 +1591,7 @@ int RuntimeMain(int argc, char** argv) {
     InstallPosixMemoryFaultHandler();
 #endif
     InitializeProcessTranscript(argc, argv);
+    RememberLaunchArguments(argc, argv);
     std::signal(SIGABRT, AbortSignalHandler);
     // Install exit/terminate handlers to ensure we get crash info
     std::atexit(AtExitHandler);
@@ -1465,7 +1699,31 @@ int RuntimeMain(int argc, char** argv) {
             return "unknown";
         };
 
-        const std::string backend = RuntimeConfigFile::GraphicsApi("auto");
+        std::string backend = RuntimeConfigFile::GraphicsApi("auto");
+#if defined(_WIN32)
+        const std::filesystem::path vulkanInitMarker = GraphicsInitMarkerPath();
+        bool keepVulkanInitMarker = false;
+        if (backend == "vulkan") {
+            std::error_code markerError;
+            if (std::filesystem::exists(vulkanInitMarker, markerError)) {
+                g_explicitVulkan.store(true);
+                // This start uses auto even if the setting could not be saved.
+                if (!FallBackFromVulkan("did not finish starting last time")) {
+                    RT_LOG(RT_TAG_RUNTIME) << "could not save video.graphics_api=\"auto\"" << std::endl;
+                    // Kept so the next start falls back again instead of retrying Vulkan.
+                    keepVulkanInitMarker = true;
+                }
+                backend = "auto";
+            }
+        }
+        if (backend == "vulkan") {
+            std::ofstream(vulkanInitMarker, std::ios::out | std::ios::trunc).close();
+            g_explicitVulkan.store(true);
+        } else if (!keepVulkanInitMarker) {
+            std::error_code markerError;
+            std::filesystem::remove(vulkanInitMarker, markerError);
+        }
+#endif
         for (const auto& entry : kGraphicsBackends) {
             if (backend == entry.configName) {
                 auroraConfig.desiredBackend = entry.backend;
@@ -1479,6 +1737,15 @@ int RuntimeMain(int argc, char** argv) {
         Wiimote::ConfigureSdlHints(RuntimeConfigFile::WiiRemotesEnabled());
 
         const AuroraInfo auroraInfo = aurora_initialize(0, nullptr, &auroraConfig);
+#if defined(_WIN32)
+        if (backend == "vulkan") {
+            std::error_code markerError;
+            std::filesystem::remove(vulkanInitMarker, markerError);
+            if (auroraInfo.backend != BACKEND_VULKAN) {
+                g_explicitVulkan.store(false);
+            }
+        }
+#endif
         if (auroraInfo.initializationStatus != AURORA_INITIALIZATION_SUCCESS) {
             throw std::runtime_error(auroraInfo.initializationError != nullptr
                 ? auroraInfo.initializationError : "No supported graphics backend is available");

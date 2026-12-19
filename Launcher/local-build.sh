@@ -234,6 +234,9 @@ base_manifest=$base_manifest_dir/mkwii_base_manifest.json
 shards=$generated/build_shards
 build=$workspace/native-build
 translation_provenance=$generated/translation-provenance.json
+# Per-step skip records (translator --provenance-file); same layout as LocalBuild.ps1. They live
+# under generated/, so --force-clean-build discards them with everything else.
+step_provenance_dir=$generated/step-provenance
 toolchain_provenance=$build/toolchain-provenance.json
 retro_root=${retro_rewind_package_dir:-$workspace/PulsarPacks/completed/RetroRewind/RetroRewind6}
 
@@ -261,10 +264,24 @@ if ! "$cc_bin" "${link_probe_flags[@]}" "$link_probe_dir/probe.c" -o "$link_prob
     rm -rf "$link_probe_dir"
     fail "The C compiler cannot link a test program. Linux needs C development files (glibc startup objects and a compiler runtime) in addition to bundled Clang. Install your distribution's development packages, or on SteamOS run WiiCompiled through the Wheel Wizard Flatpak."
 fi
+# Immutable distros such as Bazzite ship the libstdc++ runtime without its headers, so the bundled
+# toolchain carries a header set to fall back to (see prepare-portable-tools.sh).
+stdcxx_compile_flags=()
+stdcxx_link_flags=()
 if ! "$cxx_bin" "${link_probe_flags[@]}" "$link_probe_dir/probe.cpp" -o "$link_probe_dir/probe-cxx" > "$link_probe_dir/error" 2>&1; then
-    cat "$link_probe_dir/error" >&2
-    rm -rf "$link_probe_dir"
-    fail "The C++ compiler cannot link a test program. Install your distribution's C++ development packages, or on SteamOS run WiiCompiled through the Wheel Wizard Flatpak."
+    bundled_stdcxx=""
+    [[ "$cxx_bin" != */* ]] || bundled_stdcxx=$(dirname "$(dirname "$cxx_bin")")/libstdc++
+    if [[ -n "$bundled_stdcxx" && -f "$bundled_stdcxx/lib/libstdc++.so" ]]; then
+        stdcxx_compile_flags=(-stdlib++-isystem "$bundled_stdcxx/include/c++" -stdlib++-isystem "$bundled_stdcxx/include/target")
+        stdcxx_link_flags=(-L"$bundled_stdcxx/lib")
+    fi
+    if [[ ${#stdcxx_compile_flags[@]} -eq 0 ]] || ! "$cxx_bin" "${link_probe_flags[@]}" "${stdcxx_compile_flags[@]}" \
+            "${stdcxx_link_flags[@]}" "$link_probe_dir/probe.cpp" -o "$link_probe_dir/probe-cxx" >> "$link_probe_dir/error" 2>&1; then
+        cat "$link_probe_dir/error" >&2
+        rm -rf "$link_probe_dir"
+        fail "The C++ compiler cannot link a test program. Install your distribution's C++ development packages, or on SteamOS run WiiCompiled through the Wheel Wizard Flatpak."
+    fi
+    echo "MKWCBUILD: This system has no C++ development headers; using the bundled libstdc++ headers"
 fi
 rm -rf "$link_probe_dir"
 
@@ -367,17 +384,29 @@ if (( reuse_base )) && (( builds_retro )); then
     fi
 fi
 
+# A fresh base-only translation writes the build shards in the same process, from the sources it
+# just emitted. Reused bases and Retro Rewind builds (whose shards also need translate-mod's
+# output) keep the separate emit-build-shards step below.
+fuse_build_shards=0
+if (( ! reuse_base )) && (( ! builds_retro )); then
+    fuse_build_shards=1
+fi
+
 if (( reuse_base )); then
     log_step reuse-base-translation "Reusing the completed base translation"
 else
-    rm -f "$translation_provenance"
+    rm -f "$translation_provenance" "$step_provenance_dir/emit-build-shards.json"
     mkdir -p "$generated" "$base_manifest_dir"
 
+    translate_args=(translate-recursive "$entry_point" --project "$project"
+        --outdir "$functions" --output-metadata "$base_metadata"
+        --production-source-bundle "$generated/base_translation_sources.bin"
+        --no-function-files --prune-stale --threads "$translator_threads")
+    if (( fuse_build_shards )); then
+        translate_args+=(--emit-build-shards "$shards" --native-source-dir "$workspace/runtime/src")
+    fi
     log_step translate-base "Translating the user-owned base game"
-    translator translate-recursive "$entry_point" --project "$project" \
-        --outdir "$functions" --output-metadata "$base_metadata" \
-        --production-source-bundle "$generated/base_translation_sources.bin" \
-        --no-function-files --prune-stale --threads "$translator_threads"
+    translator "${translate_args[@]}"
 
     log_step emit-base-manifest "Creating the local base translation manifest"
     translator emit-base-manifest --project "$project" --out "$base_manifest_dir" \
@@ -385,6 +414,8 @@ else
 
     mkw_write_identity "$translation_provenance" TranslationFingerprint "$translation_fingerprint"
 fi
+
+mkdir -p "$step_provenance_dir"
 
 if (( builds_retro )); then
     code_pul=$retro_root/Binaries/Code.pul
@@ -394,7 +425,8 @@ if (( builds_retro )); then
         --base-manifest "$base_manifest" --base-translation-output-metadata "$base_metadata"
         --code-pul "$code_pul" --mod-root "$retro_root" --mod-name "Retro Rewind"
         --region "$region" --out "$retro_out" --prefer-cached-inputs --emit-cpp
-        --threads "$translator_threads")
+        --threads "$translator_threads"
+        --provenance-file "$step_provenance_dir/translate-mod.json")
     if (( skip_retro_wfc_payload )); then
         translate_mod_args+=(--skip-retro-wfc)
     else
@@ -408,17 +440,22 @@ if (( builds_retro )); then
 fi
 
 log_step generate-data-init "Generating local game data initialization"
-translator generate-data-init --project "$project"
+translator generate-data-init --project "$project" --provenance-file "$step_provenance_dir/generate-data-init.json"
 
-shard_args=(emit-build-shards --project "$project" --base-metadata "$base_metadata"
-    --base-functions-dir "$functions" --native-source-dir "$workspace/runtime/src" --out "$shards")
-if (( builds_retro )); then
-    retro_out=$workspace/build/mods/retro_rewind_full_cpp
-    shard_args+=(--resolved-profile "$retro_out/resolved_dispatch_profile.json"
-        --retro-cpp-dir "$retro_out/cpp")
+if (( fuse_build_shards )); then
+    log_step emit-build-shards "Local native build shards were prepared during translation"
+else
+    shard_args=(emit-build-shards --project "$project" --base-metadata "$base_metadata"
+        --base-functions-dir "$functions" --native-source-dir "$workspace/runtime/src" --out "$shards"
+        --provenance-file "$step_provenance_dir/emit-build-shards.json")
+    if (( builds_retro )); then
+        retro_out=$workspace/build/mods/retro_rewind_full_cpp
+        shard_args+=(--resolved-profile "$retro_out/resolved_dispatch_profile.json"
+            --retro-cpp-dir "$retro_out/cpp")
+    fi
+    log_step emit-build-shards "Preparing local native build shards"
+    translator "${shard_args[@]}"
 fi
-log_step emit-build-shards "Preparing local native build shards"
-translator "${shard_args[@]}"
 
 # ---------------------------------------------------------------------------
 # Native configure + build. Deliberately not passing -DAURORA_DAWN_PROVIDER=package or
@@ -479,7 +516,8 @@ configure_args=(-S "$workspace/runtime" -B "$build" -G Ninja
     -DCMAKE_MAKE_PROGRAM="$ninja_bin"
     -DMKW_TRANSLATED_COMPILE_JOBS="$translated_jobs"
     -DMKW_SETUP_VERSION="$setup_version"
-    -DMKW_X86_CPU_PROFILE="$x86_cpu_profile")
+    -DMKW_X86_CPU_PROFILE="$x86_cpu_profile"
+    -DMKW_BUILD_PLATFORM_TESTS=OFF)
 # CMAKE_C_COMPILER/CXX_COMPILER stay stable across AppImage runs on their own (they're exactly
 # what's passed via -D above, and AppRun points --cc/--cxx at a symlink it re-targets at the
 # current mount every launch - see build-appimage.sh). CMAKE_AR/RANLIB/LINKER/ASM_COMPILER do NOT
@@ -497,11 +535,23 @@ if [[ "$cc_bin" == */* ]]; then
     [[ -x "$toolchain_bin/ld.lld" ]] && configure_args+=(-DCMAKE_LINKER="$toolchain_bin/ld.lld")
     configure_args+=(-DCMAKE_ASM_COMPILER="$cc_bin")
 fi
-if [[ -n "$fuse_ld_override" ]]; then
-    # CMAKE_EXE_LINKER_FLAGS is one string that CMake pastes into the shell link command.
-    printf -v fuse_ld_quoted '%q' "$fuse_ld_override"
-    configure_args+=(-DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=$fuse_ld_quoted")
+# CMAKE_CXX_FLAGS and CMAKE_EXE_LINKER_FLAGS are strings that CMake pastes into shell commands.
+exe_linker_flags=""
+if [[ ${#stdcxx_compile_flags[@]} -gt 0 ]]; then
+    printf -v cxx_flags '%q ' "${stdcxx_compile_flags[@]}"
+    configure_args+=(-DCMAKE_CXX_FLAGS="${CXXFLAGS:+$CXXFLAGS }${cxx_flags% }")
+    printf -v link_flags '%q ' "${stdcxx_link_flags[@]}"
+    exe_linker_flags="${LDFLAGS:+$LDFLAGS }$link_flags"
+elif [[ -f "$build/CMakeCache.txt" ]] && grep -q '^CMAKE_CXX_FLAGS:.*-stdlib++-isystem' "$build/CMakeCache.txt"; then
+    # The system has its own headers now, so drop the cached fallback flags.
+    configure_args+=(-UCMAKE_CXX_FLAGS)
+    [[ -n "$fuse_ld_override" ]] || configure_args+=(-UCMAKE_EXE_LINKER_FLAGS)
 fi
+if [[ -n "$fuse_ld_override" ]]; then
+    printf -v fuse_ld_quoted '%q' "$fuse_ld_override"
+    exe_linker_flags+="-fuse-ld=$fuse_ld_quoted"
+fi
+[[ -z "$exe_linker_flags" ]] || configure_args+=(-DCMAKE_EXE_LINKER_FLAGS="${exe_linker_flags% }")
 if [[ -n "$native_prebuilt_dir" ]]; then
     configure_args+=(-DMKW_NATIVE_PREBUILT_DIR="$native_prebuilt_dir" -DMKW_AURORA_DIR="$workspace/aurora-main")
 else
@@ -547,11 +597,15 @@ publish_built_product() {
     local exe=$build/$target
     assert_file "$exe" "Locally compiled game executable"
     cp -f "$exe" "$destination/$target"
+    # cp -f keeps an existing destination's mode.
+    chmod 755 "$destination/$target"
     # cacert.pem is the TLS root bundle the mbed TLS path looks up beside the executable
     # (runtime/src/hle/net/network_ssl.cpp); without it HTTPS fails at runtime.
     for name in dsp_coef.bin initial_pipeline_cache.db cacert.pem; do
         [[ -f "$build/$name" ]] && cp -f "$build/$name" "$destination/"
     done
+    # The build only copies the bundle when the executable relinks.
+    [[ -f "$destination/cacert.pem" ]] || cp -f "$workspace/runtime/assets/certs/cacert.pem" "$destination/"
     [[ -d "$build/wii_bootstrap" ]] && cp -rf "$build/wii_bootstrap" "$destination/"
 
     local is_retro=0 code_pul_sha=null

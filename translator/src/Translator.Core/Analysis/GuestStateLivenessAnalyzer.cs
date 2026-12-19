@@ -22,6 +22,9 @@ public readonly record struct GuestStateMask(
 {
     public static GuestStateMask Empty => default;
 
+    public static GuestStateMask Full =>
+        new(uint.MaxValue, uint.MaxValue, byte.MaxValue, true, true, true, true, byte.MaxValue, byte.MaxValue);
+
     public bool IsEmpty =>
         Gpr == 0 && Fpr == 0 && Cr == 0 && !Xer && !Ctr && !Lr && !Fpscr && Gqr == 0 && Hid == 0;
 
@@ -89,6 +92,27 @@ public sealed record GuestStateFreeCallVariant(
     string Symbol,
     GuestAbiContract Contract);
 
+/// <summary>
+/// Settings for a liveness solve that codegen uses to drop call boundary syncs, where an
+/// underestimated live set would leave a stale value in a resident local. Every call or
+/// instruction without a precise contract counts as reading the whole architectural state.
+/// </summary>
+public sealed record GuestStateLivenessOptions
+{
+    /// <summary>Direct call targets whose runtime winner may not match their contract.</summary>
+    public IReadOnlySet<uint> OpaqueCallTargets { get; init; } = new HashSet<uint>();
+
+    /// <summary>Instruction positions the emitter skips, so they neither read nor write.</summary>
+    public Func<string, int, bool>? IsSuppressed { get; init; }
+
+    /// <summary>
+    /// State a block's emitted terminator reads beyond its IR operands, keyed by block label. A fused
+    /// branch compares the operands of a suppressed compare itself, so they are read at the branch.
+    /// </summary>
+    public IReadOnlyDictionary<string, GuestStateMask> TerminatorReads { get; init; } =
+        new Dictionary<string, GuestStateMask>();
+}
+
 public sealed record GuestStateLivenessResult(
     IReadOnlyDictionary<string, GuestStateMask> BlockLiveIn,
     IReadOnlyDictionary<string, GuestStateMask> BlockLiveOut,
@@ -120,7 +144,8 @@ public static class GuestStateLivenessAnalyzer
         {
             // Unknown control-flow targets have no static call-site contract,
             // so the dispatcher must observe a materialized CpuContext.
-            if (instruction is IrIndirectCall or IrIndirectJump or IrJumpTable or IrUndefined)
+            if (instruction is IrIndirectCall or IrIndirectJump or IrJumpTable or IrUndefined ||
+                instruction is IrCall call && GuestHelperEffectCatalog.RequiresMaterializedContext(call.Target))
                 return false;
 
             foreach (var name in IrRegisterDataFlow.Uses(instruction))
@@ -156,11 +181,14 @@ public static class GuestStateLivenessAnalyzer
     public static GuestStateLivenessResult Analyze(
         IrFunction function,
         IReadOnlyDictionary<uint, GuestAbiContract> calleeContracts,
-        GuestStateMask exitLive)
+        GuestStateMask exitLive,
+        GuestStateLivenessOptions? options = null)
     {
         var blockList = function.Blocks;
         var blockCount = blockList.Count;
-        var blocks = blockList.ToDictionary(block => block.Label, StringComparer.Ordinal);
+        // Branch targets resolve to block labels ignoring case, as IrCfg.Build and the emitter do.
+        var labels = new Dictionary<string, string>(blockCount, StringComparer.OrdinalIgnoreCase);
+        foreach (var block in blockList) labels.TryAdd(block.Label, block.Label);
         // Successor labels are resolved once into per-block arrays; the fixpoint
         // below re-reads them on every round and cannot afford the projection.
         var successors = new string[blockCount][];
@@ -171,12 +199,14 @@ public static class GuestStateLivenessAnalyzer
                 index + 1 < blockCount ? blockList[index + 1].Label : null,
                 out var first,
                 out var second);
-            var keepFirst = successorCount >= 1 && blocks.ContainsKey(first);
-            var keepSecond = successorCount == 2 && blocks.ContainsKey(second);
+            string? firstLabel = null;
+            string? secondLabel = null;
+            var keepFirst = successorCount >= 1 && labels.TryGetValue(first, out firstLabel);
+            var keepSecond = successorCount == 2 && labels.TryGetValue(second, out secondLabel);
             successors[index] =
-                keepFirst && keepSecond ? new[] { first, second }
-                : keepFirst ? new[] { first }
-                : keepSecond ? new[] { second }
+                keepFirst && keepSecond ? new[] { firstLabel!, secondLabel! }
+                : keepFirst ? new[] { firstLabel! }
+                : keepSecond ? new[] { secondLabel! }
                 : Array.Empty<string>();
         }
 
@@ -198,7 +228,7 @@ public static class GuestStateLivenessAnalyzer
                     foreach (var label in blockSuccessors) outgoing = outgoing.Union(liveIn[label]);
                 }
 
-                var incoming = TransferBlock(block, outgoing, calleeContracts, calls: null);
+                var incoming = TransferBlock(block, outgoing, calleeContracts, calls: null, options);
                 if (outgoing != liveOut[block.Label] || incoming != liveIn[block.Label])
                 {
                     liveOut[block.Label] = outgoing;
@@ -210,7 +240,7 @@ public static class GuestStateLivenessAnalyzer
 
         var calls = new List<GuestCallSiteStateContract>();
         foreach (var block in function.Blocks)
-            TransferBlock(block, liveOut[block.Label], calleeContracts, calls);
+            TransferBlock(block, liveOut[block.Label], calleeContracts, calls, options);
         calls.Sort(static (left, right) =>
         {
             var block = string.CompareOrdinal(left.BlockLabel, right.BlockLabel);
@@ -232,15 +262,32 @@ public static class GuestStateLivenessAnalyzer
         IrBasicBlock block,
         GuestStateMask live,
         IReadOnlyDictionary<uint, GuestAbiContract> calleeContracts,
-        List<GuestCallSiteStateContract>? calls)
+        List<GuestCallSiteStateContract>? calls,
+        GuestStateLivenessOptions? options)
     {
         for (var index = block.Instructions.Count - 1; index >= 0; --index)
         {
             var instruction = block.Instructions[index];
-            if (instruction is IrCall call &&
-                GuestTargetParser.TryParseAddress(call.Target, out var target) &&
-                calleeContracts.TryGetValue(target, out var contract))
+            if (options?.IsSuppressed?.Invoke(block.Label, index) == true)
+                continue;
+            if (instruction is IrPhi phi && IsCoalescedPhi(phi))
+                continue;
+            if (instruction is IrCall call && GuestTargetParser.TryParseAddress(call.Target, out var target))
             {
+                if (TryTransferInlineThunk(target, options is not null, ref live))
+                    continue;
+                calleeContracts.TryGetValue(target, out var contract);
+                if (options is not null && (contract is null || contract.HasFullSynchronizationFence ||
+                                             options.OpaqueCallTargets.Contains(target)))
+                {
+                    live = GuestStateMask.Full;
+                    continue;
+                }
+                if (contract is null)
+                {
+                    live = live.Except(Writes(call)).Union(Reads(call));
+                    continue;
+                }
                 var inputs = GuestStateMask.FromContractReads(contract);
                 // A no-destination call is a lowered PPC tail branch, which forwards the caller's
                 // incoming LR to the eventual blr even if the callee's ABI summary omits it.
@@ -248,6 +295,9 @@ public static class GuestStateLivenessAnalyzer
                     inputs = inputs.Union(GuestStateMask.Empty with { Lr = true });
                 var possibleWrites = GuestStateMask.FromContractWrites(contract);
                 var definiteWrites = GuestStateMask.FromContractDefiniteWrites(contract);
+                // A scalar write can preserve PS1. Only a proven whole-register overwrite kills both lanes.
+                if (options is not null)
+                    definiteWrites = definiteWrites with { Fpr = contract.DefiniteFullFprWriteMask };
                 var liveAfter = live;
                 calls?.Add(new GuestCallSiteStateContract(
                     block.Label, index, 0, target, inputs, liveAfter.Intersect(possibleWrites), liveAfter));
@@ -260,8 +310,43 @@ public static class GuestStateLivenessAnalyzer
             }
 
             live = live.Except(Writes(instruction)).Union(Reads(instruction));
+            if (options is not null && index == block.Instructions.Count - 1 &&
+                options.TerminatorReads.TryGetValue(block.Label, out var terminatorReads))
+                live = live.Union(terminatorReads);
         }
         return live;
+    }
+
+    private static bool TryTransferInlineThunk(uint target, bool conservative, ref GuestStateMask live)
+    {
+        if (!GuestAbiContractAnalyzer.TryGetInlineThunk(target, out var thunk, out var start))
+            return false;
+
+        var range = uint.MaxValue << start;
+        var frame = GuestStateMask.Empty with { Gpr = (1u << 11) | (conservative ? 1u << 1 : 0u) };
+        live = thunk switch
+        {
+            GuestAbiContractAnalyzer.InlineThunkKind.SaveGpr => live.Union(frame with { Gpr = frame.Gpr | range }),
+            GuestAbiContractAnalyzer.InlineThunkKind.SaveFpr => live.Union(frame with { Fpr = range }),
+            GuestAbiContractAnalyzer.InlineThunkKind.RestGpr =>
+                live.Except(GuestStateMask.Empty with { Gpr = range }).Union(frame),
+            _ => live.Except(GuestStateMask.Empty with { Fpr = range }).Union(frame)
+        };
+        return true;
+    }
+
+    /// <summary>
+    /// State a helper reaches through CpuContext, including fields it may only partially update.
+    /// </summary>
+    private static GuestStateMask HelperInputs(IrCall call)
+    {
+        var effect = GuestHelperEffectCatalog.Analyze(call);
+        if ((effect.BoundaryFlags & GuestCallBoundaryFlags.RequiresCompleteContext) != 0)
+            return GuestStateMask.Full;
+        return new GuestStateMask(
+            effect.GprReadMask | effect.GprWriteMask, effect.FprReadMask | effect.FprWriteMask,
+            (byte)(effect.CrReadMask | effect.CrWriteMask), effect.ReadsXer || effect.WritesXer,
+            effect.ReadsCtr || effect.WritesCtr, effect.ReadsLr || effect.WritesLr, false, 0, 0);
     }
 
     private static GuestStateMask Reads(IrInstruction instruction)
@@ -292,13 +377,11 @@ public static class GuestStateLivenessAnalyzer
                 Add(ref result, value.FirstOriginalAddress.Base); Add(ref result, value.SecondOriginalAddress.Base);
                 AddValue(ref result, value.FirstSource); AddValue(ref result, value.SecondSource);
                 break;
-            case IrCall value: foreach (var argument in value.Arguments) AddValue(ref result, argument); break;
-            case IrIndirectCall value:
-                AddValue(ref result, value.Target);
+            case IrCall value:
                 foreach (var argument in value.Arguments) AddValue(ref result, argument);
-                result = result.Union(FullState);
+                if (!GuestTargetParser.TryParseAddress(value.Target, out _))
+                    result = result.Union(HelperInputs(value));
                 break;
-            case IrIndirectJump value: AddValue(ref result, value.Target); result = result.Union(FullState); break;
             case IrSetCrField value:
                 AddValue(ref result, value.Left);
                 AddValue(ref result, value.Right);
@@ -306,8 +389,11 @@ public static class GuestStateLivenessAnalyzer
                 result = result with { Xer = true };
                 break;
             case IrPhi value: foreach (var source in value.Sources.Values) Add(ref result, source); break;
-            case IrBranch value: Add(ref result, value.ConditionRegister); break;
-            case IrJumpTable value: Add(ref result, value.Selector); break;
+            case IrBranch value:
+                Add(ref result, value.ConditionRegister);
+                result = result.Union(GuestAbiContractAnalyzer.SpecialRegistersInRawExpression(value.ConditionRegister));
+                break;
+            case IrIndirectCall or IrIndirectJump or IrUndefined or IrJumpTable: return GuestStateMask.Full;
             case IrReturn { Value: { } value }: AddValue(ref result, value); break;
         }
         return result;
@@ -329,17 +415,34 @@ public static class GuestStateLivenessAnalyzer
                 Add(ref result, value.SecondDestination);
                 break;
             case IrCall value: Add(ref result, value.Destination); break;
-            case IrIndirectCall value: Add(ref result, value.Destination); result = result.Union(FullState); break;
+            case IrIndirectCall: return GuestStateMask.Full;
             case IrSetCrField value:
                 result = result with { Cr = (byte)(result.Cr | (1 << value.FieldIndex)) };
                 break;
             case IrPhi value: Add(ref result, value.Destination); break;
-            case IrUndefined: result = FullState; break;
+            case IrUndefined: return GuestStateMask.Full;
         }
         return result;
     }
 
     private static void Add(ref GuestStateMask mask, string? name) => mask = mask.Union(Register(name));
+
+    internal static bool IsCoalescedPhi(IrPhi phi)
+    {
+        var destination = RegisterNameUtils.HardwareBase(phi.Destination.AsSpan());
+        foreach (var source in phi.Sources.Values)
+            if (!destination.Equals(RegisterNameUtils.HardwareBase(source.AsSpan()), StringComparison.OrdinalIgnoreCase))
+                return false;
+        return true;
+    }
+
+    /// <summary>The architectural registers these IR operands read.</summary>
+    public static GuestStateMask ValueReads(IEnumerable<IrValue> values)
+    {
+        var result = GuestStateMask.Empty;
+        foreach (var value in values) AddValue(ref result, value);
+        return result;
+    }
 
     private static void AddValue(ref GuestStateMask mask, IrValue value)
     {
@@ -384,7 +487,7 @@ public static class GuestStateLivenessAnalyzer
     /// Returns the number of syntactic successors of <paramref name="block"/>
     /// (0, 1 or 2) and their labels, without allocating an iterator.
     /// </summary>
-    private static int Successors(
+    internal static int Successors(
         IrBasicBlock block,
         string? fallthroughLabel,
         out string first,
@@ -406,7 +509,8 @@ public static class GuestStateLivenessAnalyzer
             return 1;
         }
 
-        if (terminator is not (IrReturn or IrUndefined or IrIndirectJump or IrJumpTable) &&
+        // IrCfg.Build gives an empty block no successor, so the emitter returns from it.
+        if (terminator is not (null or IrReturn or IrUndefined or IrIndirectJump or IrJumpTable) &&
             fallthroughLabel is not null)
         {
             // The canonical IR deliberately leaves ordinary sequential PPC
@@ -421,7 +525,4 @@ public static class GuestStateLivenessAnalyzer
         second = string.Empty;
         return 0;
     }
-
-    private static GuestStateMask FullState =>
-        new(uint.MaxValue, uint.MaxValue, byte.MaxValue, true, true, true, true, byte.MaxValue, byte.MaxValue);
 }

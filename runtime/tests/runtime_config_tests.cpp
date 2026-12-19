@@ -35,6 +35,45 @@ bool SetsOffset(const std::string& original, const char* message) {
 
 int main() {
     {
+        std::istringstream input("[video]\nframe_interpolation_fps = 240\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp240.toml");
+        if (!Require(config.frameInterpolationFps == std::optional<uint32_t>{240u},
+                     "240 FPS frame interpolation setting was not loaded")) return 1;
+    }
+    for (const uint32_t fps : {300u, 360u}) {
+        std::istringstream input("[video]\nframe_interpolation_fps = " + std::to_string(fps) + "\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp_high.toml");
+        if (!Require(config.frameInterpolationFps == std::optional<uint32_t>{fps},
+                     "300/360 FPS frame interpolation setting was not loaded")) return 1;
+    }
+    {
+        // Only the listed targets are valid; anything between them is dropped.
+        std::istringstream input("[video]\nframe_interpolation_fps = 270\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp_bad.toml");
+        if (!Require(!config.frameInterpolationFps, "unsupported frame interpolation rate was accepted")) return 1;
+    }
+    {
+        std::istringstream input("[video]\ndebug_overlay = true\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "debug_overlay.toml");
+        if (!Require(config.debugOverlay == std::optional<bool>{true}, "debug overlay setting was not loaded")) return 1;
+    }
+    {
+        std::istringstream input("[video]\ndebug_overlay = \"yes\"\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "debug_overlay_bad.toml");
+        if (!Require(!config.debugOverlay, "invalid debug overlay setting was accepted")) return 1;
+    }
+    {
+        std::istringstream input("[video]\ndebug_options = true\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "debug_options.toml");
+        if (!Require(config.debugOptions == std::optional<bool>{true}, "debug options flag was not loaded")) return 1;
+    }
+    {
+        // Hidden by default: the flag is absent unless hand-edited in.
+        std::istringstream input("[video]\ndebug_overlay = true\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "debug_options_absent.toml");
+        if (!Require(!config.debugOptions, "debug options flag appeared without being set")) return 1;
+    }
+    {
         std::istringstream input("[video]\nmetalfx_spatial_upscaling = true\n");
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "enabled.toml");
         if (!Require(config.metalFxSpatialUpscaling == std::optional<bool>{true},

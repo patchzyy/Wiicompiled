@@ -29,6 +29,15 @@ internal sealed class ProductRepairService
         /// snapshot lives in operation scratch, so it can never be the durable value.
         /// </summary>
         public string? CanonicalRetroRewindRoot { get; init; }
+
+        /// <summary>
+        /// Identities the caller already proved for exactly the toolkit now installed: an install or
+        /// update verified every file it streamed out of the payload, and stat-checked every file it
+        /// reused, against the release's inventory. A compile then skips re-hashing the toolkit.
+        /// Standalone repair, a re-applied release, and every Broken/Blocked rebuild leave it null
+        /// (or ignore it) and hash the installed toolkit in full.
+        /// </summary>
+        public ToolkitFingerprintComponents? PreverifiedToolkitComponents { get; init; }
     }
 
     internal sealed record ReconciliationResult(
@@ -80,7 +89,7 @@ internal sealed class ProductRepairService
         if (!_installation.IsPresent)
             throw new InvalidOperationException("WiiCompiled is not installed here.");
         if (!_installation.HasToolkit)
-            throw new InvalidOperationException(
+            throw ToolkitIntegrity.Failure(
                 "The installed recompilation toolkit is missing. Apply the current setup release before repairing products.");
         RunningProductGuard.EnsureProductsNotRunning(_installation.Root);
         var expectedDolSha256 = options.ExpectedDolSha256;
@@ -90,7 +99,7 @@ internal sealed class ProductRepairService
 
         var toolkitFingerprint = _installation.ResolveToolkitFingerprint();
         if (string.IsNullOrWhiteSpace(toolkitFingerprint))
-            throw new InvalidDataException("The installed recompilation toolkit cannot be identified safely.");
+            throw ToolkitIntegrity.Failure("The installed recompilation toolkit cannot be identified safely.");
 
         using var ownedScratch = options.ScratchRoot is null
             ? InstallScratchSpace.CreateInsideInstall(_installation.Root, _reporter)
@@ -215,16 +224,26 @@ internal sealed class ProductRepairService
         if (rebuildBase || rebuildRetro)
         {
             EnsureSufficientRepairDiskSpace();
-            _reporter.Progress(InstallStages.PrepareRetro,
-                "Verifying the installed recompilation toolkit...", 4);
-            var toolkitComponents = VerifyToolkitForCompilation(toolkitFingerprint, cancellationToken);
-            RefreshTranslationAssets(expectedDolSha256, expectedRelSha256, cancellationToken);
-
             // A broken or blocked product may mean the caches themselves are damaged, so nothing
             // recorded on disk is allowed to contribute to the repaired product.
             var forceCleanBuild =
                 (rebuildBase && baseState.Status is ProductStatus.Broken or ProductStatus.Blocked) ||
                 (rebuildRetro && retroState.Status is ProductStatus.Broken or ProductStatus.Blocked);
+            // Not even a toolkit identity proved earlier in this operation is trusted then: the
+            // toolkit is hashed in full again. A product that was never produced at all (a fresh
+            // installation reports its missing executable as broken) has nothing that could be
+            // damaged, so the identities this operation proved still stand for it.
+            var damagedProduct =
+                (rebuildBase && baseState.Status is ProductStatus.Broken or ProductStatus.Blocked &&
+                 Directory.Exists(_installation.BaseDirectory)) ||
+                (rebuildRetro && retroState.Status is ProductStatus.Broken or ProductStatus.Blocked &&
+                 Directory.Exists(_installation.RetroDirectory));
+            _reporter.Progress(InstallStages.PrepareRetro,
+                "Verifying the installed recompilation toolkit...", 4);
+            var toolkitComponents = VerifyToolkitForCompilation(toolkitFingerprint, cancellationToken,
+                damagedProduct ? null : options.PreverifiedToolkitComponents);
+            RefreshTranslationAssets(expectedDolSha256, expectedRelSha256, cancellationToken);
+            var nativePrebuiltGate = _installation.ReadToolkitState()?.NativePrebuiltGateProvenanceSha256;
             var (dolSha, relSha) = TranslationInputHashes();
 
             if (rebuildBase && rebuildRetro)
@@ -238,10 +257,10 @@ internal sealed class ProductRepairService
                 retroOutput = Path.Combine(scratchRoot, "retro-output");
                 _reporter.Progress(InstallStages.BuildBase,
                     "Recompiling Mario Kart Wii and Retro Rewind with the installed toolkit...", 5);
-                await BuildWithCleanRetryAsync(forceCleanBuild, clean =>
+                await BuildWithRetriesAsync(forceCleanBuild, _reporter.Diagnostic, clean =>
                     builder.BuildAsync(_installation.Root, BuildProfile.Both, retroOutput,
                         requestedPayloadMode, payloadSnapshot?.Directory, payloadGameId, cancellationToken,
-                        toolkitComponents, clean,
+                        toolkitComponents, clean, nativePrebuiltGate,
                         progress: new BuildProgressWindow(_reporter, InstallStages.BuildBase, 5, 92),
                         retroRewindPackageDirectory: compileInputs.RetroRewindRoot,
                         baseOutputDirectory: baseOutput));
@@ -257,10 +276,10 @@ internal sealed class ProductRepairService
                 baseOutput = Path.Combine(scratchRoot, "base-output");
                 _reporter.Progress(InstallStages.BuildBase,
                     "Recompiling Mario Kart Wii with the installed toolkit...", 5);
-                await BuildWithCleanRetryAsync(forceCleanBuild, clean =>
+                await BuildWithRetriesAsync(forceCleanBuild, _reporter.Diagnostic, clean =>
                     builder.BuildAsync(_installation.Root, BuildProfile.Base, baseOutput,
                         RetroWfcPayloadMode.NotApplicable, null, null, cancellationToken,
-                        toolkitComponents, clean,
+                        toolkitComponents, clean, nativePrebuiltGate,
                         progress: new BuildProgressWindow(_reporter, InstallStages.BuildBase, 5, 92)));
                 LocalBuildService.WriteFingerprint(baseOutput, BuildProfile.Base, toolkitFingerprint,
                     dolSha, relSha, "", RetroWfcPayloadMode.NotApplicable);
@@ -272,10 +291,10 @@ internal sealed class ProductRepairService
                 retroOutput = Path.Combine(scratchRoot, "retro-output");
                 _reporter.Progress(InstallStages.BuildRetro,
                     "Recompiling Retro Rewind for the canonical Code.pul...", 5);
-                await BuildWithCleanRetryAsync(forceCleanBuild, clean =>
+                await BuildWithRetriesAsync(forceCleanBuild, _reporter.Diagnostic, clean =>
                     builder.BuildAsync(_installation.Root, BuildProfile.RetroRewind, retroOutput,
                         requestedPayloadMode, payloadSnapshot?.Directory, payloadGameId, cancellationToken,
-                        toolkitComponents, clean,
+                        toolkitComponents, clean, nativePrebuiltGate,
                         progress: new BuildProgressWindow(_reporter, InstallStages.BuildRetro, 5, 92),
                         retroRewindPackageDirectory: compileInputs.RetroRewindRoot));
                 LocalBuildService.WriteFingerprint(retroOutput, BuildProfile.RetroRewind,
@@ -474,17 +493,39 @@ internal sealed class ProductRepairService
         transaction.Commit();
     }
 
-    private async Task BuildWithCleanRetryAsync(bool forceCleanBuild, Func<bool, Task> build)
+    /// <summary>
+    /// A launch that security software refused is often momentary, and every build step resumes from
+    /// completed work, so one refusal per operation is retried without cleaning, whichever build hit
+    /// it; a further refusal is reported as one. Any other failure is retried once with a clean build.
+    /// </summary>
+    internal static async Task BuildWithRetriesAsync(bool forceCleanBuild, Action<string> diagnostic,
+        Func<bool, Task> build)
     {
+        var blockedLaunchRetried = false;
+        async Task BuildOnceAsync(bool clean)
+        {
+            try
+            {
+                await build(clean);
+            }
+            catch (BuildLaunchBlockedException ex) when (!blockedLaunchRetried)
+            {
+                blockedLaunchRetried = true;
+                diagnostic($"{ex.Message} Retrying once without discarding completed work.");
+                // Even after a clean start, the work on disk is now this operation's own and is kept.
+                await build(false);
+            }
+        }
+
         try
         {
-            await build(forceCleanBuild);
+            await BuildOnceAsync(forceCleanBuild);
         }
-        catch (InvalidOperationException ex) when (!forceCleanBuild)
+        catch (InvalidOperationException ex) when (!forceCleanBuild &&
+                                                   ex is not (BuildLaunchBlockedException or AppControlBlockedException))
         {
-            _reporter.Diagnostic(
-                $"Incremental recompilation failed ({ex.Message}); retrying with a clean build.");
-            await build(true);
+            diagnostic($"Incremental recompilation failed ({ex.Message}); retrying with a clean build.");
+            await BuildOnceAsync(true);
         }
     }
 
@@ -496,8 +537,13 @@ internal sealed class ProductRepairService
             localBuildAllowance + safetyAllowance, "Local recompilation");
     }
 
+    /// <summary>
+    /// The toolkit identities a compile may use. The installed toolkit is hashed in full (a
+    /// standalone repair has no cheaper proof) unless <paramref name="preverified"/> carries
+    /// identities the calling install already proved for exactly this toolkit.
+    /// </summary>
     internal ToolkitFingerprintComponents VerifyToolkitForCompilation(string authoritativeFingerprint,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, ToolkitFingerprintComponents? preverified = null)
     {
         var state = _installation.ReadToolkitState();
         if (state is not { SchemaVersion: 2 } ||
@@ -508,12 +554,28 @@ internal sealed class ProductRepairService
                 "The installed toolkit provenance is missing or does not match this repair operation.");
         }
 
-        var components = ToolkitFingerprint.ComputeComponents(_installation.Root, cancellationToken);
-        if (!components.Compile.Equals(authoritativeFingerprint, StringComparison.Ordinal))
+        if (preverified is not null &&
+            preverified.Compile.Equals(authoritativeFingerprint, StringComparison.Ordinal))
         {
-            throw new InvalidDataException(
-                "The installed recompilation toolkit was modified or is incomplete. Apply the current setup release before compiling products.");
+            _reporter.Diagnostic(
+                "The toolkit was verified while it was installed by this operation; it is not hashed again.");
+            return preverified;
         }
+
+        // Checked before the installed translator is run to list its inputs, so a modified
+        // translator is rejected without being started.
+        void Verify(string compile)
+        {
+            if (!compile.Equals(authoritativeFingerprint, StringComparison.Ordinal))
+            {
+                throw ToolkitIntegrity.Failure(
+                    "The installed recompilation toolkit was modified or is incomplete. Apply the current setup release before compiling products.");
+            }
+        }
+
+        var components = ToolkitFingerprint.ComputeComponents(_installation.Root, cancellationToken,
+            diagnostic: _reporter.Diagnostic, verifyCompile: Verify);
+        Verify(components.Compile);
         return components;
     }
 
@@ -521,23 +583,8 @@ internal sealed class ProductRepairService
         string scratchRoot, bool includeBase, bool includeRetro, string toolkitFingerprint,
         CancellationToken cancellationToken)
     {
-        var state = _installation.ReadToolkitState();
-        if (state is not { SchemaVersion: 2 } ||
-            !state.ToolkitFingerprint.Equals(toolkitFingerprint, StringComparison.Ordinal) ||
-            string.IsNullOrWhiteSpace(state.RuntimeAssetsFingerprint))
-        {
-            throw new InvalidDataException(
-                "The installed runtime-asset provenance is missing or does not belong to the current toolkit.");
-        }
-
-        var expectedFingerprint = state.RuntimeAssetsFingerprint;
-        var sourceFingerprint = ToolkitFingerprint.ComputeRuntimeAssets(_installation.Root, cancellationToken);
-        if (!sourceFingerprint.Equals(expectedFingerprint, StringComparison.Ordinal))
-        {
-            throw new InvalidDataException(
-                "The installed BuildWorkspace runtime assets do not match their authoritative toolkit provenance.");
-        }
-
+        var sourceFingerprint = VerifyRuntimeAssetSource(toolkitFingerprint, cancellationToken);
+        var expectedFingerprint = sourceFingerprint;
         var products = new[]
             {
                 (Include: includeBase, Name: "Base", Destination: _installation.BaseDirectory),
@@ -554,6 +601,40 @@ internal sealed class ProductRepairService
         var sourceAfter = ToolkitFingerprint.ComputeRuntimeAssets(_installation.Root, cancellationToken);
         if (!sourceAfter.Equals(sourceFingerprint, StringComparison.Ordinal))
             throw new IOException("The installed BuildWorkspace runtime assets changed while repair was being prepared.");
+    }
+
+    /// <summary>
+    /// The installed runtime assets are the source every product copy is repaired from. Like the
+    /// toolkit itself, only the release can restore them, so a mismatch is a toolkit integrity failure.
+    /// Returns their verified fingerprint.
+    /// </summary>
+    internal string VerifyRuntimeAssetSource(string toolkitFingerprint, CancellationToken cancellationToken)
+    {
+        var state = _installation.ReadToolkitState();
+        if (state is not { SchemaVersion: 2 } ||
+            !state.ToolkitFingerprint.Equals(toolkitFingerprint, StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(state.RuntimeAssetsFingerprint))
+        {
+            throw ToolkitIntegrity.Failure(
+                "The installed runtime-asset provenance is missing or does not belong to the current toolkit.");
+        }
+
+        string sourceFingerprint;
+        try
+        {
+            sourceFingerprint = ToolkitFingerprint.ComputeRuntimeAssets(_installation.Root, cancellationToken);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or FileNotFoundException or DirectoryNotFoundException)
+        {
+            // A missing or invalid authoritative asset is as unrecoverable here as a modified one.
+            throw ToolkitIntegrity.Failure(ex.Message);
+        }
+        if (!sourceFingerprint.Equals(state.RuntimeAssetsFingerprint, StringComparison.Ordinal))
+        {
+            throw ToolkitIntegrity.Failure(
+                "The installed BuildWorkspace runtime assets do not match their authoritative toolkit provenance.");
+        }
+        return sourceFingerprint;
     }
 
     private InstallState BuildUpdatedInstallState(string toolkitFingerprint,
@@ -669,4 +750,24 @@ internal sealed class ProductRepairService
         if (Directory.Exists(config))
             FileSystemUtilities.CopyDirectory(config, Path.Combine(preparedProduct, "config"));
     }
+}
+
+/// <summary>
+/// The installed toolkit is missing, cannot be identified, or its files no longer hash to its recorded
+/// identity (for example antivirus quarantined one). Setup recovers from it by publishing the release's toolkit again; a repair
+/// operation alone cannot. It stays an ordinary <see cref="InvalidDataException"/> for every other
+/// caller, marked so setup can tell it apart.
+/// </summary>
+internal static class ToolkitIntegrity
+{
+    private const string Marker = "WiiCompiled.ToolkitIntegrityFailure";
+
+    public static InvalidDataException Failure(string message)
+    {
+        var exception = new InvalidDataException(message);
+        exception.Data[Marker] = true;
+        return exception;
+    }
+
+    public static bool IsFailure(Exception exception) => exception.Data[Marker] is true;
 }

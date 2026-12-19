@@ -75,6 +75,10 @@ static constexpr uint32_t DOLPHIN_IOCTL_DISCORD_SET_CLIENT = 0x07;
 static constexpr uint32_t DOLPHIN_IOCTL_DISCORD_SET_PRESENCE = 0x08;
 static constexpr uint32_t DOLPHIN_IOCTL_DISCORD_RESET = 0x09;
 static constexpr uint32_t DOLPHIN_IOCTL_GET_SYSTEM_TIME = 0x0A;
+// WiiCompiled-only Discord invite commands, far above Dolphin's range. Pulsar only sends them after
+// GET_VERSION reported this device, so real Dolphin never sees them.
+static constexpr uint32_t WIICOMPILED_IOCTL_DISCORD_SET_JOIN = 0x100;
+static constexpr uint32_t WIICOMPILED_IOCTL_DISCORD_TAKE_JOIN = 0x101;
 static constexpr uint32_t SHA_IOCTL_INIT = 0;
 static constexpr uint32_t SHA_IOCTL_UPDATE = 1;
 static constexpr uint32_t SHA_IOCTL_FINAL = 2;
@@ -267,6 +271,49 @@ static int32_t HandleDolphinIoctlv(uint32_t cmd, uint32_t numIn, uint32_t numOut
                 DiscordPresence::Reset();
             }
             return ISFS_OK;
+
+        case WIICOMPILED_IOCTL_DISCORD_SET_JOIN: {
+            // in: party id, join secret (an empty secret withdraws the invite)
+            if (numIn != 2 || numOut != 0 || vectorPtr == 0) {
+                return ISFS_EINVAL;
+            }
+            const IosVector partyId = ReadIosVector(vectorPtr, 0);
+            const IosVector secret = ReadIosVector(vectorPtr, 1);
+            if (!IsValidGuestRange(partyId.address, partyId.size) || !IsValidGuestRange(secret.address, secret.size)) {
+                return ISFS_EINVAL;
+            }
+            if (RuntimeConfigFile::DiscordPresenceEnabled()) {
+                DiscordPresence::JoinInfo join;
+                join.partyId = ReadGuestCString(partyId.address, partyId.size);
+                join.secret = ReadGuestCString(secret.address, secret.size);
+                DiscordPresence::SetJoin(std::move(join));
+            }
+            return ISFS_OK;
+        }
+
+        case WIICOMPILED_IOCTL_DISCORD_TAKE_JOIN: {
+            // in: u32 milliseconds the boot query may wait; out: NUL-terminated accepted secret or ""
+            if (numIn != 1 || !singleOut(1u, out)) {
+                return ISFS_EINVAL;
+            }
+            const IosVector wait = ReadIosVector(vectorPtr, 0);
+            if (wait.size < 4 || !Memory::Contains(wait.address, 4)) {
+                return ISFS_EINVAL;
+            }
+            std::string secret;
+            if (RuntimeConfigFile::DiscordPresenceEnabled()) {
+                secret = DiscordPresence::TakeJoinSecret(std::min<uint32_t>(Memory::Read32(wait.address), 10000u));
+            }
+            if (secret.size() >= out.size) {
+                RT_LOG(RT_TAG_RUNTIME) << "Dropping a Discord invite secret too long for the guest buffer" << std::endl;
+                secret.clear();
+            }
+            if (!WriteGuestBytes(out.address, out.size, reinterpret_cast<const uint8_t*>(secret.c_str()),
+                                 secret.size() + 1)) {
+                return ISFS_EINVAL;
+            }
+            return ISFS_OK;
+        }
 
         case DOLPHIN_IOCTL_GET_SYSTEM_TIME: {
             if (!singleOut(8u, out)) {

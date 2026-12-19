@@ -18,13 +18,24 @@
 extern "C" uint32_t SetInterruptMask_801a66e0(uint32_t mask, uint32_t enable);
 
 namespace OsHleInternal {
-std::atomic<bool> g_interrupts_enabled{true};
+// Keep the game thread's frequent stores off the AX worker's ARAM generation cache line.
+alignas(64) std::atomic<bool> g_interrupts_enabled{true};
 std::atomic<uint32_t> g_interrupt_mask{0};
 } // namespace OsHleInternal
 
 namespace {
 std::once_flag interrupt_init_log_once;
 std::once_flag exception_init_log_once;
+
+// The guest's MSR[EE] mirror is only read and written on the game thread: guest threads are
+// fibers on it, and interrupt-like delivery (alarms, retraces, audio) is polled from it. No other
+// thread synchronises through it, so a plain load and store replace the locked exchange.
+inline bool SwapInterruptsEnabled(bool enabled)
+{
+    const bool previous = g_interrupts_enabled.load(std::memory_order_relaxed);
+    g_interrupts_enabled.store(enabled, std::memory_order_relaxed);
+    return previous;
+}
 
 inline void UpdateCurrentContextInterruptFlag(bool enabled)
 {
@@ -52,21 +63,21 @@ inline void UpdateCurrentContextInterruptFlag(bool enabled)
 // Minimal, host-side replacements for early OS interrupt/exception helpers.
 extern "C" int32_t OS__DisableInterrupts_801a65ac()
 {
-    const bool previous = g_interrupts_enabled.exchange(false);
+    const bool previous = SwapInterruptsEnabled(false);
     UpdateCurrentContextInterruptFlag(false);
     return previous ? 1 : 0;
 }
 
 extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level)
 {
-    const bool prev = g_interrupts_enabled.exchange(level != 0);
+    const bool prev = SwapInterruptsEnabled(level != 0);
     UpdateCurrentContextInterruptFlag(level != 0);
     return prev ? 1 : 0;
 }
 
 extern "C" int32_t OS__EnableInterrupts_801a65c0()
 {
-    const bool prev = g_interrupts_enabled.exchange(true);
+    const bool prev = SwapInterruptsEnabled(true);
     UpdateCurrentContextInterruptFlag(true);
     return prev ? 1 : 0;
 }
@@ -137,6 +148,20 @@ extern "C" uint32_t OS__ExceptionInit_801a00e0(uint32_t r3, uint32_t r4, uint32_
                   << " r6=" << r6 << " r7=" << r7 << " r8=" << r8 << " r20=" << r20 << std::endl;
         RT_LOG(RT_TAG_OS) << "OSExceptionInit: skipped exception vector setup" << std::endl;
     });
+
+    // The vectors are skipped, but the handler table is still set up so
+    // __OSGetExceptionHandler and __OSSetExceptionHandler use OSExceptionTable.
+    constexpr uint32_t kExceptionTableAddr = 0x80003000u;
+    constexpr uint32_t kExceptionCount = 15;
+    try {
+        const uint32_t defaultHandler = MKW_GADDR(801a0448);
+        for (uint32_t i = 0; i < kExceptionCount; ++i) {
+            ::Memory::Write32(kExceptionTableAddr + i * 4, defaultHandler);
+        }
+        ::Memory::Write32(MKW_GADDR(80386868), kExceptionTableAddr);
+    } catch (const ::Memory::AccessViolation& e) {
+        LogMemoryError(RT_TAG_OS, "OS__ExceptionInit_801a00e0", e);
+    }
     return 0;
 }
 

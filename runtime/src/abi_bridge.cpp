@@ -1,4 +1,5 @@
 #include "abi_bridge.h"
+#include "direct_indirect_dispatch.h"
 
 #include <algorithm>
 #include <array>
@@ -281,6 +282,9 @@ void ReportMissingIndirectJumpTarget(uint32_t target, CpuContext* cpu) {
             << std::hex << target
             << ", but that address is not a registered translated function.\n\n"
             << "The translator may have missed a switch/jump-table target.";
+    if (const std::string note = SystemBridge::NullDereferenceNote(); !note.empty()) {
+        message << "\n\n" << note;
+    }
     // Same artifact set as RuntimeCrash::FatalMissingGuestTarget, which is this
     // path's sibling for indirect *calls*: MarkFatalErrorReported below stops the
     // atexit reporter, so the crash log has to be written here.
@@ -320,7 +324,9 @@ void RegisterBulkTranslatedFunctions(const BulkTranslatedFunctionRecord* records
         info.nonvolatileFprWriteMask = record.preservesNonvolatileFprs
             ? 0u
             : (record.nonvolatileFprWriteMask & kPpcAllNonvolatileFprMask);
-        info.entryPoint = reinterpret_cast<void*>(record.entry);
+        // entryPoint only maps host PCs back to functions; the body holds the function's code.
+        info.entryPoint = record.body != nullptr ? reinterpret_cast<void*>(record.body)
+                                                 : reinterpret_cast<void*>(record.entry);
         info.rawCpuInvoker = record.entry;
         info.mustRemainDynamicallyDispatchable = record.mustRemainDynamicallyDispatchable;
         info.kind = record.kind;
@@ -489,8 +495,12 @@ void TranslatedFunctionRegistry::BuildRawDispatchTableLocked() {
     slots.assign(size_t{1} << bits, RawDispatchHashSlot{0, nullptr});
     table = {slots.data(), (1u << bits) - 1u, 32u - bits};
     // The first record put at an address wins: the generated table, then the dynamic records in
-    // address order, the precedence the sorted lookups gave.
+    // address order, the precedence the sorted lookups gave. A target with runtime call options
+    // stays out, so its indirect calls take InvokeIndirectCpuSlow (see HasRuntimeCallOptions).
     const auto put = [](const RawDispatchRecord& record) {
+        if (HasRuntimeCallOptions(record.address)) {
+            return;
+        }
         for (uint32_t index = RawDispatchHashIndex(table, record.address);; index = (index + 1) & table.mask) {
             RawDispatchHashSlot& slot = slots[index];
             if (slot.record == nullptr) {
@@ -509,7 +519,36 @@ void TranslatedFunctionRegistry::BuildRawDispatchTableLocked() {
         put(record);
     }
     rawDispatchTable_.store(&table, std::memory_order_release);
+
+    // The direct table inherits the hash's winner for each address.
+    std::vector<const RawDispatchRecord*> winners;
+    winners.reserve(generatedCount + dynamic.size());
+    for (const RawDispatchHashSlot& slot : slots) {
+        if (slot.record != nullptr) {
+            winners.push_back(slot.record);
+        }
+    }
+    static DirectIndirectDispatchStorage direct;
+    direct = BuildDirectIndirectDispatchTable(winners.data(), winners.size());
+    if (direct.excludedCount != 0) {
+        RT_LOG(RT_TAG_RUNTIME) << direct.excludedCount
+                               << " indirect target(s) left out of the direct dispatch table" << std::endl;
+    }
+    directBase_.store(direct.table.base, std::memory_order_relaxed);
+    directSlots_.store(direct.table.slots, std::memory_order_relaxed);
+    directAnchor_.store(direct.table.anchor, std::memory_order_relaxed);
+    directSpan_.store(direct.table.span, std::memory_order_release);
 }
+
+#if defined(MKW_INDIRECT_DISPATCH_CROSSCHECK)
+void ReportDirectIndirectDispatchMismatch(uint32_t target, const void* direct, const void* expected) {
+    std::fprintf(stderr,
+                 "[" RT_TAG_RUNTIME "] FATAL direct indirect dispatch mismatch: target=0x%08X direct=%p expected=%p\n",
+                 target, direct, expected);
+    std::fflush(stderr);
+    __builtin_trap();
+}
+#endif
 
 std::optional<TranslatedFunctionInfo> FindTranslatedFunctionByHostAddress(uintptr_t hostAddr) {
     const bool frozen = RegistryFrozen().load(std::memory_order_acquire);

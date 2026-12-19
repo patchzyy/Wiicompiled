@@ -123,11 +123,24 @@ public static class LeafFunctionInliner
         var allowance = Math.Max(
             policy.MinCallerGrowthInstructions,
             (int)((long)baseline * policy.MaxCallerGrowthPercent / 100));
-        var spent = 0;
+        // Allocate the budget before rewriting so the splices and their labels stay in source order.
+        var selected = new Dictionary<(string Block, int Index), (LeafInlineCandidate Candidate, CallSiteShape Shape)>();
+        foreach (var block in InliningOrder(function.Blocks))
+        {
+            for (var index = 0; index < block.Instructions.Count && allowance > 0; index++)
+            {
+                if (!TryMatchCallSite(block.Instructions, index, out var target, out var shape) ||
+                    candidateProvider(target) is not { } candidate || candidate.SplicedInstructionCount > allowance)
+                    continue;
+                selected.Add((block.Label, index), (candidate, shape));
+                allowance -= candidate.SplicedInstructionCount;
+            }
+        }
+        if (selected.Count == 0) return new LeafInliningResult(function, 0, 0);
+
         var sites = 0;
         var guestInstructions = 0;
         var rewritten = new List<IrBasicBlock>(function.Blocks.Count);
-        var changed = false;
 
         foreach (var block in function.Blocks)
         {
@@ -140,11 +153,9 @@ public static class LeafFunctionInliner
             for (var index = 0; index < source.Count; index++)
             {
                 var instruction = source[index];
-                if (spent < allowance &&
-                    TryMatchCallSite(source, index, out var target, out var shape) &&
-                    candidateProvider(target) is { } candidate &&
-                    spent + candidate.SplicedInstructionCount <= allowance)
+                if (instruction is IrCall && selected.TryGetValue((block.Label, index), out var site))
                 {
+                    var (candidate, shape) = site;
                     output ??= new List<IrInstruction>(source.Take(index));
                     if (shape == CallSiteShape.Linked)
                     {
@@ -177,10 +188,8 @@ public static class LeafFunctionInliner
                         };
                     }
 
-                    spent += candidate.SplicedInstructionCount;
                     sites++;
                     guestInstructions += candidate.GuestInstructionCount;
-                    changed = true;
                     continue;
                 }
 
@@ -190,10 +199,37 @@ public static class LeafFunctionInliner
             rewritten.Add(output is null ? block : new IrBasicBlock(currentLabel, output));
         }
 
-        return changed
-            ? new LeafInliningResult(
-                new IrFunction(function.Name, function.EntryLabel, rewritten), sites, guestInstructions)
-            : new LeafInliningResult(function, 0, 0);
+        return new LeafInliningResult(
+            new IrFunction(function.Name, function.EntryLabel, rewritten), sites, guestInstructions);
+    }
+
+    // A branch back into a straight run of fallthrough blocks repeats every call in that span.
+    // Keep source order within each priority and leave more complex control flow unranked.
+    private static IEnumerable<IrBasicBlock> InliningOrder(IReadOnlyList<IrBasicBlock> blocks)
+    {
+        HashSet<string>? repeated = null;
+        var first = 0;
+        for (var end = 0; end < blocks.Count; end++)
+        {
+            var terminator = blocks[end].Instructions.LastOrDefault();
+            if (terminator is IrBranch branch)
+            {
+                for (var header = first; header <= end; header++)
+                {
+                    var label = blocks[header].Label;
+                    if (!label.Equals(branch.TrueLabel, StringComparison.OrdinalIgnoreCase) &&
+                        !label.Equals(branch.FalseLabel, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    repeated ??= new(StringComparer.OrdinalIgnoreCase);
+                    for (var index = header; index <= end; index++)
+                        repeated.Add(blocks[index].Label);
+                    break;
+                }
+            }
+            if (terminator is null or IrBranch or IrJump or IrReturn or IrIndirectJump or IrJumpTable or IrUndefined)
+                first = end + 1;
+        }
+        return repeated is null ? blocks : blocks.OrderByDescending(block => repeated.Contains(block.Label));
     }
 
     /// <summary>
@@ -347,7 +383,8 @@ public static class LeafFunctionInliner
         LeafInliningPolicy policy,
         out LeafInlineRejection rejection)
     {
-        if (callee.Blocks.Count > policy.MaxCalleeAcyclicBlocks)
+        // A branch can occupy its own decoder block after the compare.
+        if (callee.Blocks.Count > 2L * policy.MaxCalleeAcyclicBlocks)
         {
             rejection = LeafInlineRejection.MultipleBlocks;
             return null;
@@ -511,6 +548,16 @@ public static class LeafFunctionInliner
             }
         }
 
+        if (normalized.Length > policy.MaxCalleeAcyclicBlocks)
+        {
+            normalized = FoldFallthroughBranches(callee.Blocks, normalized, successors);
+            if (normalized.Length > policy.MaxCalleeAcyclicBlocks)
+            {
+                rejection = LeafInlineRejection.MultipleBlocks;
+                return null;
+            }
+        }
+
         var wholeBodyRejection = ClassifyWholeBody(callee);
         if (wholeBodyRejection != LeafInlineRejection.None)
         {
@@ -521,6 +568,34 @@ public static class LeafFunctionInliner
         rejection = LeafInlineRejection.None;
         return new LeafInlineCandidate(
             entryPoint, Array.Empty<IrInstruction>(), guestAddresses.Count, normalized);
+    }
+
+    private static IrBasicBlock[] FoldFallthroughBranches(
+        IReadOnlyList<IrBasicBlock> original, IrBasicBlock[] normalized, int[][] successors)
+    {
+        var predecessors = new int[normalized.Length];
+        foreach (var targets in successors)
+            foreach (var target in targets)
+                ++predecessors[target];
+
+        var blocks = new List<IrBasicBlock>(normalized.Length);
+        for (var index = 0; index < normalized.Length; ++index)
+        {
+            var block = original[index];
+            // Only the normalization pass added this jump. No other edge needs the branch label.
+            if (index + 1 < normalized.Length && predecessors[index + 1] == 1 &&
+                normalized[index].Instructions.Count > block.Instructions.Count &&
+                normalized[index + 1].Instructions is [IrTracePpc, IrBranch])
+            {
+                blocks.Add(new IrBasicBlock(block.Label, [.. block.Instructions, .. normalized[index + 1].Instructions]));
+                ++index;
+            }
+            else
+            {
+                blocks.Add(normalized[index]);
+            }
+        }
+        return blocks.ToArray();
     }
 
     private const byte VisitedInProgress = 1;

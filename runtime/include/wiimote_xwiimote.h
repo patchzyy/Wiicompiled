@@ -33,15 +33,18 @@ public:
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
     // Same framing as SDL HIDAPI: id first, no HID transaction prefix.
-    int Read(Report& report, int timeoutMs);
+    int Read(Report& report, int timeoutMs, unsigned* generation = nullptr);
     int Write(const uint8_t* data, size_t size);
-    void ResetProtocol(); // guest link boundary; keeps current physical input
+    void ResetProtocol(uint8_t playerLed = 0, unsigned generation = 0); // guest link boundary; keeps current physical input
     bool Writable() const { return m_writable; }
     const std::string& Address() const { return m_address; }
     DeviceStats Stats();
 
 private:
     Device() = default;
+    void SetLeds(uint8_t leds);
+    unsigned m_generation = 0;
+    uint8_t m_playerLed = 0;
     xwii_iface* m_iface = nullptr;
     bool m_writable = false;
     bool m_rumbleTouched = false;

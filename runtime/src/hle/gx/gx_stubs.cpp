@@ -1,5 +1,6 @@
 #include "gx_internal.h"
 #include "runtime_log.h"
+#include "hle_stubs.h"
 
 extern "C" void __GXSetSUTexRegs();
 
@@ -7,23 +8,10 @@ extern "C" void __GXSetSUTexRegs();
 // FIFO Write Helpers
 // ============================================================================
 
-static void FifoWrite(u32 val, uint32_t sizeBytes) {
-    if (GxWorker::ShouldDefer()) {
-        EnsureAuroraFrameForFifo();
-        GxWorker::FifoWrite(val, sizeBytes);
-        return;
-    }
-    HleFifoWrite(val, sizeBytes);
-}
-
 extern "C" void GX_HLE_FIFO_WriteFloat(float val) {
     u32 raw; std::memcpy(&raw, &val, 4);
-    try { FifoWrite(raw, 4); } catch (...) { RT_LOGF(RT_TAG_GX, "FIFO write float failed\n"); }
+    try { GX_HLE_FIFO_Write32(raw); } catch (...) { RT_LOGF(RT_TAG_GX, "FIFO write float failed\n"); }
 }
-
-extern "C" void GX_HLE_FIFO_Write32(uint32_t val) { FifoWrite(val, 4); }
-extern "C" void GX_HLE_FIFO_Write16(uint16_t val) { FifoWrite(static_cast<u32>(val), 2); }
-extern "C" void GX_HLE_FIFO_Write8(uint8_t val) { FifoWrite(static_cast<u32>(val), 1); }
 
 extern "C" void GX__SetDrawSync_8016ed08(uint32_t token) {
     (void)token;
@@ -46,7 +34,8 @@ extern "C" void GX__FinishInterruptHandler_8016ed94() {
 PPC_NATIVE_OVERRIDE_VOID(8016ed94, GX__FinishInterruptHandler_8016ed94, (), ());
 
 extern "C" void GX__DrawDone_8016eab0() {
-    GX_SYNC_INLINE();
+    VI_HLE_NoteDrawThread();
+    GX_SYNC_INLINE(PerfStats::WaitSite::GXDrawDone);
     try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
     GXDrawDone(); GX__FinishInterruptHandler_8016ed94();
 }

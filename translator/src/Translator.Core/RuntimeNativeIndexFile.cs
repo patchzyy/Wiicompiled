@@ -16,7 +16,7 @@ public static class RuntimeNativeIndexFile
     public const string Format = "wiicompiled-runtime-native-index";
     public const int FormatVersion = 2;
     // Bump whenever the scanner or the ABI/effect analyzers can produce different output for the same sources.
-    public const int ExtractorVersion = 2;
+    public const int ExtractorVersion = 3;
     public const string DefaultFileName = "native-index.json";
 
     private static readonly JsonSerializerOptions Options = new()
@@ -38,7 +38,7 @@ public static class RuntimeNativeIndexFile
                      .Select(path => (Relative: NativeSourceParsing.RelativePath(root, path), Path: path))
                      .OrderBy(static item => item.Relative, StringComparer.Ordinal))
         {
-            using var stream = File.OpenRead(path);
+            using var stream = TrackedFs.OpenRead(path);
             manifest.Append(Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant())
                 .Append("  ").Append(relative).Append('\n');
         }
@@ -112,7 +112,7 @@ public static class RuntimeNativeIndexFile
         IndexDocument? document;
         try
         {
-            using var parsed = JsonDocument.Parse(File.ReadAllBytes(path));
+            using var parsed = JsonDocument.Parse(TrackedFs.ReadAllBytes(path));
             var root = parsed.RootElement;
             if (root.ValueKind != JsonValueKind.Object ||
                 !root.TryGetProperty("format", out var format) || format.ValueKind != JsonValueKind.String ||
@@ -216,9 +216,10 @@ public static class RuntimeNativeIndexFile
             MayWriteCtr = contract.MayWriteCtr,
             ReadsLrBeforeWrite = contract.ReadsLrBeforeWrite,
             MayWriteLr = contract.MayWriteLr,
-            BoundaryFlags = (int)contract.BoundaryFlags
+            BoundaryFlags = (int)contract.BoundaryFlags,
+            HasNativeGprSignature = contract.HasNativeGprSignature
         };
-        // Native contracts only ever set the positional masks; anything else would be lost on load.
+        // Any unrepresented fields would be lost on load.
         if (!FromDto(dto).Equals(contract))
             throw new InvalidOperationException(
                 $"Native contract for 0x{address:X8} uses fields the native index does not serialize.");
@@ -232,7 +233,10 @@ public static class RuntimeNativeIndexFile
             dto.ReadsXerBeforeWrite, dto.MayWriteXer,
             dto.ReadsCtrBeforeWrite, dto.MayWriteCtr,
             dto.ReadsLrBeforeWrite, dto.MayWriteLr,
-            (GuestCallBoundaryFlags)dto.BoundaryFlags, Array.Empty<uint>());
+            (GuestCallBoundaryFlags)dto.BoundaryFlags, Array.Empty<uint>())
+        {
+            HasNativeGprSignature = dto.HasNativeGprSignature
+        };
 
     private sealed class IndexDocument
     {
@@ -286,5 +290,6 @@ public static class RuntimeNativeIndexFile
         public required bool ReadsLrBeforeWrite { get; init; }
         public required bool MayWriteLr { get; init; }
         public required int BoundaryFlags { get; init; }
+        public required bool HasNativeGprSignature { get; init; }
     }
 }

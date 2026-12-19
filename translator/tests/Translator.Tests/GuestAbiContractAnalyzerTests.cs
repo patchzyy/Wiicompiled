@@ -6,6 +6,57 @@ namespace Translator.Tests;
 public sealed class GuestAbiContractAnalyzerTests
 {
     [Fact]
+    public void FallthroughDoesNotCreateAnExitOrRestoreAnOverwrittenInput()
+    {
+        var function = new IrFunction("fallthrough", "entry",
+        [
+            new IrBasicBlock("entry", [new IrAssign("r3_1", IrValue.Imm(42))]),
+            new IrBasicBlock("next", [new IrJump("EXIT")]),
+            new IrBasicBlock("exit", [new IrAssign("r4_1", IrValue.Register("r3_1")), new IrReturn(null)])
+        ]);
+
+        var contract = GuestAbiContractAnalyzer.Analyze(function);
+        Assert.Equal(0u, contract.GprReadBeforeWriteMask);
+        Assert.Equal((1u << 3) | (1u << 4), contract.GprDefiniteWriteMask);
+    }
+
+    [Fact]
+    public void PhiAtAJoinDoesNotMakeAConditionalWriteDefinite()
+    {
+        var function = new IrFunction("conditional", "entry",
+        [
+            new IrBasicBlock("entry", [new IrBranch("beq", "write", "join")]),
+            new IrBasicBlock("write", [new IrAssign("r3_1", IrValue.Imm(42))]),
+            new IrBasicBlock("join",
+            [
+                new IrPhi("r3_2", new Dictionary<string, string> { ["entry"] = "r3_0", ["write"] = "r3_1" }),
+                new IrReturn(null)
+            ])
+        ]);
+
+        var contract = GuestAbiContractAnalyzer.Analyze(function);
+        Assert.Equal(1u << 3, contract.GprPossibleWriteMask);
+        Assert.Equal(0u, contract.GprReadBeforeWriteMask);
+        Assert.Equal(0u, contract.GprDefiniteWriteMask);
+    }
+
+    [Fact]
+    public void JumpTableEdgeCanReachAReadWithoutTheOtherPredecessorsWrite()
+    {
+        var function = new IrFunction("table", "entry",
+        [
+            new IrBasicBlock("entry", [new IrBranch("beq", "table", "write")]),
+            new IrBasicBlock("table", [new IrJumpTable("r5", [new IrJumpTableCase(0x80000010u, "join")])]),
+            new IrBasicBlock("write", [new IrAssign("r3", IrValue.Imm(42))]),
+            new IrBasicBlock("join", [new IrAssign("r4", IrValue.Register("r3")), new IrReturn(null)])
+        ]);
+
+        var contract = GuestAbiContractAnalyzer.Analyze(function);
+        Assert.NotEqual(0u, contract.GprReadBeforeWriteMask & (1u << 3));
+        Assert.Equal(0u, contract.GprDefiniteWriteMask);
+    }
+
+    [Fact]
     public void TracksResolvedMemoryAddressesSourcesAndDestinations()
     {
         var function = new IrFunction("resolved_contract", "entry", new[]

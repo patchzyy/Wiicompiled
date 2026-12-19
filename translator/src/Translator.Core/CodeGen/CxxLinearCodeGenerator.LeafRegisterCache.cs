@@ -35,19 +35,6 @@ public sealed partial class CxxLinearCodeGenerator
     private sealed record RegisterLiveness(
         Dictionary<string, HashSet<string>> In);
 
-    /// <summary>
-    /// Helpers that touch cached architectural state via CpuContext instead of explicit args.
-    /// The leaf register cache can't see that traffic (e.g. cached_cr would go stale vs PPC_Fcmp),
-    /// so functions calling them are excluded; the residency path syncs them via inline expansion instead.
-    /// </summary>
-    private static readonly HashSet<string> TlsContextStateHelpers = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "PPC_Fcmp", "PPC_PsCmpo0", "PPC_PsCmpo1", "PPC_PsCmpu0", "PPC_PsCmpu1",
-        "PPC_Stwcx", "PPC_Mcrxr", "PPC_Mcrfs",
-        "PPC_Lswi", "PPC_Lswx", "PPC_Stswi", "PPC_Stswx",
-        "OSSystemCall"
-    };
-
     private static bool FunctionEligibleForLeafRegisterCache(IrFunction func)
     {
         foreach (var block in func.Blocks)
@@ -77,7 +64,7 @@ public sealed partial class CxxLinearCodeGenerator
                             return false;
                         }
 
-                        if (TlsContextStateHelpers.Contains(call.Target))
+                        if (GuestHelperEffectCatalog.RequiresMaterializedContext(call.Target))
                         {
                             return false;
                         }
@@ -330,6 +317,7 @@ public sealed partial class CxxLinearCodeGenerator
                 return;
             }
 
+            AddRegister(GprRegisterName(11));
             switch (spec.Kind)
             {
                 case InlineGuestThunkKind.SaveGpr:
@@ -354,6 +342,7 @@ public sealed partial class CxxLinearCodeGenerator
         IrCfg cfg,
         LeafRegisterCache registers,
         IGuestFunctionAbiProvider guestAbiProvider,
+        GuestAbiContract contract,
         IReadOnlyDictionary<uint, GuestAbiContract>? guestAbiContracts = null)
     {
         if (registers.IsEmpty)
@@ -367,10 +356,13 @@ public sealed partial class CxxLinearCodeGenerator
             return LeafRegisterCacheInitializers.Empty;
         }
 
-        var gprs = new SortedSet<int>(registers.Gprs
-            .Where(gpr => entryLive.Contains(GprRegisterName(gpr))));
-        var fprs = new SortedSet<int>(registers.Fprs
-            .Where(fpr => entryLive.Contains(FprRegisterName(fpr))));
+        // A conditional output still returns its input along an unwritten path.
+        var gprs = new SortedSet<int>(registers.Gprs.Where(gpr =>
+            entryLive.Contains(GprRegisterName(gpr)) ||
+            (contract.GprPossibleWriteMask & ~contract.GprDefiniteWriteMask & (1u << gpr)) != 0));
+        var fprs = new SortedSet<int>(registers.Fprs.Where(fpr =>
+            entryLive.Contains(FprRegisterName(fpr)) ||
+            (contract.FprPossibleWriteMask & ~contract.FprDefiniteWriteMask & (1u << fpr)) != 0));
         return new LeafRegisterCacheInitializers(gprs, fprs);
     }
 
@@ -390,6 +382,17 @@ public sealed partial class CxxLinearCodeGenerator
         // Materialized once: Enumerable.Reverse buffers the whole block list on
         // every enumeration, and this loop enumerates it per fixpoint iteration.
         var reversedBlocks = func.Blocks.Reverse().ToArray();
+        // Every non-phi transfer is live = (live - defs) U uses, and a chain of those composes into
+        // the same form, so each maximal run of them is summarized once as (kill, gen) instead of
+        // re-deriving every instruction's defs and uses on every fixpoint iteration. Phis stay
+        // individual: their sources are uses only while the result is live. Built in the same block
+        // and instruction order the first iteration used to visit, so the providers see the same calls.
+        var blockTransfers = new LivenessSegment[reversedBlocks.Length][];
+        for (var blockIndex = 0; blockIndex < reversedBlocks.Length; blockIndex++)
+        {
+            blockTransfers[blockIndex] = SummarizeLivenessTransfers(
+                reversedBlocks[blockIndex].Instructions, registers, guestAbiProvider, guestAbiContracts, comparer);
+        }
         // Scratch sets, so a converged iteration (the common case, and always
         // the last one) allocates nothing at all. A set is only copied into the
         // result maps when it actually differs from the recorded state.
@@ -401,8 +404,9 @@ public sealed partial class CxxLinearCodeGenerator
         {
             changed = false;
 
-            foreach (var block in reversedBlocks)
+            for (var blockIndex = 0; blockIndex < reversedBlocks.Length; blockIndex++)
             {
+                var block = reversedBlocks[blockIndex];
                 newOut.Clear();
                 foreach (var successor in cfg.Successors(block.Label))
                 {
@@ -414,9 +418,15 @@ public sealed partial class CxxLinearCodeGenerator
 
                 newIn.Clear();
                 newIn.UnionWith(newOut);
-                for (var i = block.Instructions.Count - 1; i >= 0; i--)
+                foreach (var segment in blockTransfers[blockIndex])
                 {
-                    ApplyLivenessTransfer(block.Instructions[i], newIn, registers, guestAbiProvider, guestAbiContracts);
+                    if (segment.Phi is { } phi)
+                    {
+                        ApplyLivenessTransfer(phi, newIn, registers, guestAbiProvider, guestAbiContracts);
+                        continue;
+                    }
+                    newIn.ExceptWith(segment.Kill!);
+                    newIn.UnionWith(segment.Gen!);
                 }
 
                 if (!newIn.SetEquals(liveIn[block.Label]))
@@ -460,6 +470,58 @@ public sealed partial class CxxLinearCodeGenerator
         {
             live.Add(use);
         }
+    }
+
+    // One step of a block's backward transfer: either a single phi, or a summarized run of
+    // ordinary instructions applied as live = (live - Kill) U Gen.
+    private readonly record struct LivenessSegment(IrPhi? Phi, HashSet<string>? Kill, HashSet<string>? Gen);
+
+    private static LivenessSegment[] SummarizeLivenessTransfers(
+        IReadOnlyList<IrInstruction> instructions,
+        LeafRegisterCache registers,
+        IGuestFunctionAbiProvider guestAbiProvider,
+        IReadOnlyDictionary<uint, GuestAbiContract>? guestAbiContracts,
+        StringComparer comparer)
+    {
+        var segments = new List<LivenessSegment>();
+        HashSet<string>? kill = null;
+        HashSet<string>? gen = null;
+        for (var i = instructions.Count - 1; i >= 0; i--)
+        {
+            var instruction = instructions[i];
+            if (instruction is IrPhi phi)
+            {
+                if (kill is not null)
+                {
+                    segments.Add(new LivenessSegment(null, kill, gen));
+                    kill = null;
+                    gen = null;
+                }
+                segments.Add(new LivenessSegment(phi, null, null));
+                continue;
+            }
+
+            kill ??= new HashSet<string>(comparer);
+            gen ??= new HashSet<string>(comparer);
+            // Prepending (live - D) U U to (live - K) U G gives (live - (K U D)) U ((G - D) U U).
+            foreach (var def in InstructionRegisterDefsForLiveness(instruction, guestAbiProvider, guestAbiContracts))
+            {
+                gen.Remove(def);
+                kill.Add(def);
+            }
+
+            foreach (var use in InstructionRegisterUsesForLiveness(instruction, registers, guestAbiContracts))
+            {
+                gen.Add(use);
+            }
+        }
+
+        if (kill is not null)
+        {
+            segments.Add(new LivenessSegment(null, kill, gen));
+        }
+
+        return segments.ToArray();
     }
 
     private static IEnumerable<string> InstructionRegisterUsesForLiveness(
@@ -682,10 +744,11 @@ public sealed partial class CxxLinearCodeGenerator
 
                 if (IsGuestCallTarget(call.Target))
                 {
-                    var (_, writeMask) = GuestCallGprEffects(call, guestAbiContracts);
+                    // A conditional result forwards the incoming value on its no-write path.
+                    var (_, writeMask) = GuestCallGprEffects(call, guestAbiContracts, definiteOnly: true);
                     for (var gpr = 0; gpr < 32; ++gpr)
                         if ((writeMask & (1u << gpr)) != 0) yield return GprRegisterName(gpr);
-                    var (_, fprWriteMask) = GuestCallFprEffects(call, guestAbiContracts);
+                    var (_, fprWriteMask) = GuestCallFprEffects(call, guestAbiContracts, definiteOnly: true);
                     for (var fpr = 0; fpr < 32; ++fpr)
                         if ((fprWriteMask & (1u << fpr)) != 0) yield return FprRegisterName(fpr);
                 }
@@ -732,7 +795,8 @@ public sealed partial class CxxLinearCodeGenerator
 
     private static (uint ReadMask, uint WriteMask) GuestCallGprEffects(
         IrCall call,
-        IReadOnlyDictionary<uint, GuestAbiContract>? guestAbiContracts)
+        IReadOnlyDictionary<uint, GuestAbiContract>? guestAbiContracts,
+        bool definiteOnly = false)
     {
         if (TryParseAddress(call.Target, out var address) &&
             TryGetInlineGuestThunkSpec(address, out _))
@@ -742,16 +806,18 @@ public sealed partial class CxxLinearCodeGenerator
             guestAbiContracts is not null &&
             guestAbiContracts.TryGetValue(address, out var contract) &&
             !contract.HasFullSynchronizationFence)
-            return (contract.GprReadBeforeWriteMask, contract.GprPossibleWriteMask);
+            return (contract.GprReadBeforeWriteMask,
+                definiteOnly ? contract.GprDefiniteWriteMask : contract.GprPossibleWriteMask);
 
         // Unknown, indirect-capable, native, or full-context guest boundaries
         // observe and may change the complete architectural GPR file.
-        return (uint.MaxValue, uint.MaxValue);
+        return (uint.MaxValue, definiteOnly ? 0u : uint.MaxValue);
     }
 
     private static (uint ReadMask, uint WriteMask) GuestCallFprEffects(
         IrCall call,
-        IReadOnlyDictionary<uint, GuestAbiContract>? guestAbiContracts)
+        IReadOnlyDictionary<uint, GuestAbiContract>? guestAbiContracts,
+        bool definiteOnly = false)
     {
         if (TryParseAddress(call.Target, out var address) &&
             TryGetInlineGuestThunkSpec(address, out _))
@@ -761,9 +827,10 @@ public sealed partial class CxxLinearCodeGenerator
             guestAbiContracts is not null &&
             guestAbiContracts.TryGetValue(address, out var contract) &&
             !contract.HasFullSynchronizationFence)
-            return (contract.FprReadBeforeWriteMask, contract.FprPossibleWriteMask);
+            return (contract.FprReadBeforeWriteMask,
+                definiteOnly ? contract.DefiniteFullFprWriteMask : contract.FprPossibleWriteMask);
 
-        return (uint.MaxValue, uint.MaxValue);
+        return (uint.MaxValue, definiteOnly ? 0u : uint.MaxValue);
     }
 
     private static IEnumerable<string> InlineGuestThunkRegisterDefs(IrCall call)
@@ -800,6 +867,7 @@ public sealed partial class CxxLinearCodeGenerator
             yield break;
         }
 
+        yield return GprRegisterName(11);
         switch (spec.Kind)
         {
             case InlineGuestThunkKind.SaveGpr:

@@ -56,7 +56,7 @@ public sealed partial class CxxLinearCodeGenerator
             @"PPC_PsqStResolvedInline<(?<w>\d+)u,\s*(?<i>\d+)u>\(ctx,\s*", Options);
 
         public static readonly Regex PsqKnownInline = new(
-            @"(PPC_Psq(?:L|St)Known(?:Resolved|Stack)?Inline<[^>]+>)\(ctx,\s*", Options);
+            @"(PPC_Psq(?:L|St)Known(?:Resolved|Stack)?(?:Scalar)?Inline<[^>]+>)\(ctx,\s*", Options);
 
         public static readonly Regex BareReturn = new(@"\breturn\s*;", Options);
 
@@ -120,12 +120,13 @@ public sealed partial class CxxLinearCodeGenerator
     private static uint StateFreeGprInputMask(GuestAbiContract contract) =>
         contract.GprReadBeforeWriteMask;
 
+    // A scalar write can preserve PS1, even when it reaches every exit.
+    private static uint StateFreeFprInputMask(GuestAbiContract contract) =>
+        contract.FprReadBeforeWriteMask | (contract.FprPossibleWriteMask & ~contract.DefiniteFullFprWriteMask);
+
     private static int StateFreeInputCount(GuestAbiContract contract) =>
         System.Numerics.BitOperations.PopCount(StateFreeGprInputMask(contract)) +
-        // Scalar writes preserve PS1, so every possible FPR output also needs
-        // the incoming packed value at the native boundary.
-        System.Numerics.BitOperations.PopCount(
-            contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask) +
+        System.Numerics.BitOperations.PopCount(StateFreeFprInputMask(contract)) +
         (contract.CrReadBeforeWriteMask != 0 || contract.CrPossibleWriteMask != 0 ? 1 : 0) +
         (contract.ReadsXerBeforeWrite || contract.MayWriteXer ? 1 : 0) +
         (contract.ReadsCtrBeforeWrite || contract.MayWriteCtr ? 1 : 0) +
@@ -136,43 +137,76 @@ public sealed partial class CxxLinearCodeGenerator
         System.Numerics.BitOperations.PopCount(
             (uint)(contract.HidReadBeforeWriteMask | contract.HidPossibleWriteMask));
 
-    private static bool StateFreeFitsNativeRegisterBudget(GuestAbiContract contract) =>
-        StateFreeInputCount(contract) <= 4 && StateFreeOutputCount(contract) <= 2;
+    /// <summary>
+    /// Whether every input and output of a state-free prototype stays in registers under
+    /// <c>MKW_STATE_FREE_CALL</c> (System V on x86-64, AAPCS64 on ARM64): every parameter is a
+    /// 4- or 8-byte integer-class value, six of which fit the System V argument registers, and one
+    /// or two outputs return packed while a larger result struct returns in two registers up to 16 bytes.
+    /// </summary>
+    public static bool StateFreeFitsRegisterBudget(GuestAbiContract contract) =>
+        StateFreeInputCount(contract) <= 6 &&
+        (StateFreeOutputCount(contract) <= 2 || StateFreeResultStructBytes(contract) <= 16);
+
+    // The layout of StateFreeResultType: 4-byte fields with every FPR as an 8-byte aligned union.
+    private static int StateFreeResultStructBytes(GuestAbiContract contract)
+    {
+        var fprs = System.Numerics.BitOperations.PopCount(contract.FprPossibleWriteMask);
+        var gprs = System.Numerics.BitOperations.PopCount(contract.GprPossibleWriteMask);
+        var bytes = gprs * 4;
+        if (fprs != 0) bytes = (bytes + 7) / 8 * 8 + fprs * 8;
+        bytes += (StateFreeOutputCount(contract) - gprs - fprs) * 4;
+        return fprs != 0 ? (bytes + 7) / 8 * 8 : bytes;
+    }
 
     // Do not use Clang's __regcall here: a state-free callee using host r12 as scratch once collided
-    // with a caller that kept the guest-memory page table live in r12, crashing at address 0x4808. The
-    // platform ABI avoids that until regions can be fused before host register allocation.
-    private static string StateFreeCallingConvention(GuestAbiContract contract) => string.Empty;
+    // with a caller that kept the guest-memory page table live in r12, crashing at address 0x4808.
+    // MKW_STATE_FREE_CALL is a standard convention instead (System V on Windows x64), which every
+    // prototype and definition below shares, and state-free bodies are only ever called directly.
+    private static string StateFreeCallingConvention(GuestAbiContract contract) => "MKW_STATE_FREE_CALL ";
 
-    private static string StateFreeResultType(uint address) => $"MkwStateFreeResult_{address:X8}";
+    // Call-site specializations of one root can return different output sets, so the struct name
+    // carries the output shape as well as the address.
+    private static string StateFreeResultType(uint address, GuestAbiContract contract)
+    {
+        var special = (contract.CrPossibleWriteMask != 0 ? 1 : 0) | (contract.MayWriteXer ? 2 : 0) |
+                      (contract.MayWriteCtr ? 4 : 0) | (contract.MayWriteLr ? 8 : 0) |
+                      (contract.MayWriteFpscr ? 16 : 0) | (contract.GqrPossibleWriteMask << 5) |
+                      (contract.HidPossibleWriteMask << 13);
+        return $"MkwStateFreeResult_{address:X8}_{contract.GprPossibleWriteMask:X}_{contract.FprPossibleWriteMask:X}_{special:X}";
+    }
 
     private static string StateFreeAvailabilityCondition(
         uint root,
         IReadOnlyDictionary<uint, GuestAbiContract> contracts,
-        IReadOnlyDictionary<uint, string> symbols)
+        IReadOnlyDictionary<uint, string> symbols,
+        GuestAbiContract selectedRoot)
     {
         var region = new SortedSet<uint>();
+        GuestAbiContract? Contract(uint address) =>
+            address == root ? selectedRoot : contracts.GetValueOrDefault(address);
         void Visit(uint address)
         {
-            if (!region.Add(address) || !contracts.TryGetValue(address, out var contract)) return;
+            if (!region.Add(address) || Contract(address) is not { } contract) return;
             foreach (var target in contract.DirectCallTargets)
                 if (symbols.ContainsKey(target)) Visit(target);
         }
         Visit(root);
-        // Ordinary no-inline native calls: on Windows x64, over four argument slots spill to the stack
-        // and over two results need an sret object, defeating register residency (first hit in the
-        // THP-heavy 0x80054460 region, 36 inputs / 31 outputs). Enable only when the whole transitive
-        // region fits the native register ABI; larger regions need region fusion, not a giant prototype.
+        // Ordinary no-inline native calls: past the register budget arguments spill to the stack and the
+        // result needs an sret object, defeating register residency (first hit in the THP-heavy
+        // 0x80054460 region, 36 inputs / 31 outputs). Enable only when the whole transitive region fits
+        // the register ABI; larger regions need region fusion, not a giant prototype.
         if (region.Any(address =>
-                !contracts.TryGetValue(address, out var contract) ||
-                !StateFreeFitsNativeRegisterBudget(contract)))
+                Contract(address) is not { } contract ||
+                !StateFreeFitsRegisterBudget(contract)))
             return "false";
         // Base shards are shared by base and Retro Rewind; profile-neutral dispatch can still pick a mod
         // translation for any descendant even with compile-time-constant call traits. Every member must
         // resolve to the base body before skipping CpuContext dispatch, or the region silently drops a
-        // Retro Rewind override and corrupts guest state.
+        // Retro Rewind override and corrupts guest state. The clone also bypasses
+        // dispatch's nonvolatile FPR guard, so no member may need that guard.
         return $"MkwStateFreeAbiEnabled(0x{root:X8}u) && " + string.Join(" && ", region.Select(static address =>
             $"KnownTranslatedCpuCall<0x{address:X8}u>::kAvailable && " +
+            $"KnownTranslatedCpuCall<0x{address:X8}u>::kNonvolatileFprWriteMask == 0 && " +
             $"!KnownTranslatedCpuCall<0x{address:X8}u>::kMustRemainDynamicallyDispatchable && " +
             $"IsBaseTranslatedCpuTargetActive<0x{address:X8}u>()"));
     }
@@ -183,16 +217,17 @@ public sealed partial class CxxLinearCodeGenerator
             0 => "void",
             1 => "uint64_t",
             2 => "MkwStateFreeResult2",
-            _ => StateFreeResultType(address)
+            _ => StateFreeResultType(address, contract)
         };
 
     private static void AppendStateFreeResultDeclaration(StringBuilder sb, uint address, GuestAbiContract contract)
     {
         var outputCount = StateFreeOutputCount(contract);
         if (outputCount <= 2) return;
-        sb.AppendLine($"#ifndef MKW_STATE_FREE_RESULT_{address:X8}_DEFINED");
-        sb.AppendLine($"#define MKW_STATE_FREE_RESULT_{address:X8}_DEFINED 1");
-        sb.AppendLine($"struct {StateFreeResultType(address)} {{");
+        var type = StateFreeResultType(address, contract);
+        sb.AppendLine($"#ifndef {type}_DEFINED");
+        sb.AppendLine($"#define {type}_DEFINED 1");
+        sb.AppendLine($"struct {type} {{");
         for (var gpr = 0; gpr < 32; ++gpr)
             if ((contract.GprPossibleWriteMask & (1u << gpr)) != 0) sb.AppendLine($"    uint32_t r{gpr};");
         for (var fpr = 0; fpr < 32; ++fpr)
@@ -224,7 +259,7 @@ public sealed partial class CxxLinearCodeGenerator
             // Scalar writes preserve PS1, so the previous architectural FPR is
             // conservatively an input until representation ownership proves a
             // complete packed overwrite.
-            if (((contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask) & (1u << fpr)) != 0)
+            if ((StateFreeFprInputMask(contract) & (1u << fpr)) != 0)
                 parameters.Add(includeNames ? $"PPC_FPR native_f{fpr}" : "PPC_FPR");
         }
         if (contract.CrReadBeforeWriteMask != 0 || contract.CrPossibleWriteMask != 0)
@@ -256,7 +291,7 @@ public sealed partial class CxxLinearCodeGenerator
                 arguments.Add($"ctx->gpr[{gpr}]");
         }
         for (var fpr = 0; fpr < 32; ++fpr)
-            if (((contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask) & (1u << fpr)) != 0)
+            if ((StateFreeFprInputMask(contract) & (1u << fpr)) != 0)
                 arguments.Add($"ctx->fpr[{fpr}]");
         if (contract.CrReadBeforeWriteMask != 0 || contract.CrPossibleWriteMask != 0) arguments.Add("ctx->cr");
         if (contract.ReadsXerBeforeWrite || contract.MayWriteXer) arguments.Add("ctx->xer");
@@ -288,7 +323,7 @@ public sealed partial class CxxLinearCodeGenerator
                 arguments.Add(residency.Gpr(gpr, written: false));
         }
         for (var fpr = 0; fpr < 32; ++fpr)
-            if (((contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask) & (1u << fpr)) != 0)
+            if ((StateFreeFprInputMask(contract) & (1u << fpr)) != 0)
                 arguments.Add(residency.FprStorage(fpr, written: false));
         if (contract.CrReadBeforeWriteMask != 0 || contract.CrPossibleWriteMask != 0)
             arguments.Add(residency.Cr(written: false));
@@ -379,7 +414,7 @@ public sealed partial class CxxLinearCodeGenerator
         // the state here and the dirty set afterwards is their join.
         residency.BeginAlternatives();
         var inner = pad + "    ";
-        sb.AppendLine($"{pad}if ({StateFreeAvailabilityCondition(address, stateFreeAbiContracts, stateFreeCallSymbols)}) {{");
+        sb.AppendLine($"{pad}if ({StateFreeAvailabilityCondition(address, stateFreeAbiContracts, stateFreeCallSymbols, contract)}) {{");
         var arguments = StateFreeResidentCallArguments(residency, contract, callSiteLr);
         if (StateFreeHasOutputs(contract))
         {
@@ -673,7 +708,7 @@ public sealed partial class CxxLinearCodeGenerator
         {
             if (containsCachedFpr && containsCtxFpr)
                 body = body.Replace($"ctx->fpr[{fpr}] = cached_f{fpr};", string.Empty, StringComparison.Ordinal);
-            if (((contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask) & (1u << fpr)) != 0)
+            if ((StateFreeFprInputMask(contract) & (1u << fpr)) != 0)
             {
                 if (containsCtxFpr)
                     body = body.Replace($"ctx->fpr[{fpr}]", $"native_f{fpr}", StringComparison.Ordinal);

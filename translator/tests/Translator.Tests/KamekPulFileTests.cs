@@ -1,4 +1,7 @@
 using System.Buffers.Binary;
+using System.Text.Json;
+using Translator.Cli.Configuration;
+using Translator.Core.Mods;
 using Translator.Core.Mods.Mkwii;
 using Translator.Core.Parsing.Kamek;
 using Xunit;
@@ -7,6 +10,34 @@ namespace Translator.Tests;
 
 public class KamekPulFileTests
 {
+    [Fact]
+    public void TranslateModWithExplicitInputsWorksWithoutProject()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var pulPath = Path.Combine(root.FullName, "Code.pul");
+            var manifestPath = Path.Combine(root.FullName, "base.json");
+            var output = Path.Combine(root.FullName, "mod");
+            byte[] code = [0x4E, 0x80, 0x00, 0x20];
+            File.WriteAllBytes(pulPath, BuildChunk(0, code, []));
+            var manifest = new BaseManifest("synthetic", 1, "TEST01", "P", "", 0, [], [], "ranges.json");
+            File.WriteAllText(manifestPath, JsonSerializer.Serialize(manifest));
+
+            string[] args = ["translate-mod", "--code-pul", pulPath, "--base-manifest", manifestPath,
+                "--base-translation-output-metadata", Path.Combine(root.FullName, "metadata.json"), "--out", output];
+            var entryPoint = typeof(TranslationProjectConfig).Assembly.EntryPoint!;
+            Assert.Equal(0, Assert.IsType<int>(entryPoint.Invoke(null, [args])));
+            var module = Assert.Single(Directory.GetFiles(Path.Combine(output, "overlay_images"), "*.bin"));
+            Assert.Equal(code, File.ReadAllBytes(module));
+            Assert.True(File.Exists(Path.Combine(output, "cpp", "mod_data_patches.cpp")));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void ParsesRawSingleChunk()
     {

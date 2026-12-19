@@ -288,7 +288,7 @@ extern "C" void OSSetAlarm_HLE_801a0870(CpuContext* ctx)
     try {
         now = ReadSystemTime();
     } catch (const ::Memory::AccessViolation&) {
-        now = (static_cast<uint64_t>(PPC_Mftbu()) << 32) | PPC_Mftb();
+        now = PPC_ReadTimeBase();
     }
 
     const uint64_t offset = (static_cast<uint64_t>(tickHi) << 32) | tickLo;

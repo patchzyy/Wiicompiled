@@ -1,5 +1,6 @@
 #include "gx_test_common.hpp"
 #include "../src/hle/gx/gx_internal.h"
+#include "../src/hle/gx/gx_vtx_shadow.h"
 #include "isa/big_endian.h"
 #include "memory_slow_test_support.h"
 
@@ -13,6 +14,7 @@ namespace {
 constexpr uint32_t kGuestBase = 0x80001000;
 std::array<uint8_t, 4096> g_guestBytes{};
 std::vector<std::vector<uint8_t>> g_deferredBursts;
+std::vector<std::pair<uint32_t, uint32_t>> g_deferredWrites;
 }
 
 // Host seams; the runtime parser and Aurora encoder/decoder are linked unchanged.
@@ -24,10 +26,10 @@ bool g_alphaCompareValid = false;
 
 namespace GxWorker {
 namespace detail {
-std::atomic<bool> g_active{false};
 constinit thread_local bool t_onWorker = false;
 constinit thread_local int t_inlineDepth = 0;
 }
+void FifoWrite(uint32_t value, uint32_t size) { g_deferredWrites.emplace_back(value, size); }
 void FifoBurst(const uint8_t* bytes, uint32_t size) { g_deferredBursts.emplace_back(bytes, bytes + size); }
 }
 
@@ -49,7 +51,8 @@ void* GuestToHostPtr(uint32_t address, size_t length) {
     return Memory::Contains(address, length) ? &g_guestBytes.at(address - kGuestBase) : nullptr;
 }
 void EnsureAuroraFrameActive() {}
-void EnsureAuroraFrameForFifo() {}
+int g_frameBeginAttempts = 0;
+void EnsureAuroraFrameForFifoSlow() { ++g_frameBeginAttempts; }
 void WriteDisplayListData(uint32_t value, uint32_t size) {
     size = size == 0 ? 4 : size;
     for (uint32_t i = 0; i < size; ++i) {
@@ -60,6 +63,7 @@ void WriteDisplayListData(uint32_t value, uint32_t size) {
 extern "C" void GX__CallDisplayList_80172f64(uint32_t address, uint32_t size) {
     GXCallDisplayList(GuestToHostPtr(address, size), size);
 }
+void GxCallDisplayListFromFifo(uint32_t address, uint32_t size) { GX__CallDisplayList_80172f64(address, size); }
 
 extern void GxWorkerReplayFifoBurst(const uint8_t* bytes, uint32_t size);
 
@@ -71,6 +75,7 @@ protected:
         g_hleGxState = {};
         g_dlRecordState = {};
         g_deferredBursts.clear();
+        g_deferredWrites.clear();
         GxWorker::detail::g_active = false;
         GxWorker::detail::t_onWorker = false;
         g_alphaCompareValid = false;
@@ -136,6 +141,51 @@ TEST_F(RuntimeFifoInvalidationTest, DeferredBurstOwnsBytesUntilWorkerReplay) {
     GxWorkerReplayFifoBurst(copy.data(), copy.size());
     EXPECT_EQ(capture_fifo(), (std::vector<uint8_t>{0x48}));
     EXPECT_EQ(g_deferredBursts.size(), 1u);
+}
+
+TEST_F(RuntimeFifoInvalidationTest, DeferredWritesTryToBeginTheFrameOnlyWhileItIsInactive) {
+    GxWorker::detail::g_active = true;
+    g_frameBeginAttempts = 0;
+    g_auroraFrameActive = true;
+    const std::array<uint8_t, 1> first{0x48};
+    GX_HLE_FIFO_WriteBurst(first.data(), first.size());
+    EXPECT_EQ(g_frameBeginAttempts, 0);
+
+    g_auroraFrameActive = false;
+    const std::array<uint8_t, 1> second{0x00};
+    GX_HLE_FIFO_WriteBurst(second.data(), second.size());
+    EXPECT_EQ(g_frameBeginAttempts, 1);
+    // Either way the bytes are recorded once each, in call order.
+    ASSERT_EQ(g_deferredBursts.size(), 2u);
+    EXPECT_EQ(g_deferredBursts[0], (std::vector<uint8_t>{0x48}));
+    EXPECT_EQ(g_deferredBursts[1], (std::vector<uint8_t>{0x00}));
+}
+
+TEST_F(RuntimeFifoInvalidationTest, WholeCommandKeepsEachWriteAndTracksListLoads) {
+    auto& tracker = GxVtxShadow::g_tracker;
+    tracker.Resync(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt, true);
+    GxWorker::detail::g_active = true;
+    g_auroraFrameActive = true;
+    const uint8_t list[]{0x08, 0x50, 0x00, 0x00, 0x7E, 0x00};
+    std::memcpy(GuestToHostPtr(kGuestBase, sizeof(list)), list, sizeof(list));
+    GX_HLE_FIFO_WriteCommand(0x40, kGuestBase, sizeof(list));
+    EXPECT_EQ(g_deferredWrites, (std::vector<std::pair<uint32_t, uint32_t>>{
+        {0x40, 1}, {kGuestBase, 4}, {sizeof(list), 4}}));
+    EXPECT_TRUE(g_deferredBursts.empty());
+    EXPECT_TRUE(tracker.Valid());
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX16);
+    tracker.Invalidate();
+    g_auroraFrameActive = false;
+}
+
+TEST_F(RuntimeFifoInvalidationTest, CommandDuringRecordingIsStoredWithOriginalWidths) {
+    g_dlRecordState = {kGuestBase, 32, kGuestBase, 0, true};
+    GX_HLE_FIFO_WriteCommand(0x40, 0x81234567u, 0x100u);
+    EXPECT_EQ(g_dlRecordState.count, 9u);
+    EXPECT_EQ(g_guestBytes[0], 0x40);
+    EXPECT_EQ(BigEndian::Read32(g_guestBytes.data() + 1), 0x81234567u);
+    EXPECT_EQ(BigEndian::Read32(g_guestBytes.data() + 5), 0x100u);
+    EXPECT_TRUE(g_deferredWrites.empty());
 }
 
 TEST_F(RuntimeFifoInvalidationTest, RecordingDefersInvalidationUntilPlayback) {

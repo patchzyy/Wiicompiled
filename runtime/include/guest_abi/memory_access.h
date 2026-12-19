@@ -2,6 +2,7 @@
 
 #include "guest_abi/exec_guard.h"
 #include "guest_abi/flat_memory.h"
+#include "guest_abi/flat_write_policy.h"
 #include "guest_abi/memory.h"
 #include "isa/ppc_isa_float.h"
 
@@ -15,6 +16,7 @@ extern "C" {
     void GX_HLE_FIFO_Write32(uint32_t val);
     void GX_HLE_FIFO_Write16(uint16_t val);
     void GX_HLE_FIFO_Write8(uint8_t val);
+    void GX_HLE_FIFO_WriteCommand(uint8_t command, uint32_t first, uint32_t second);
     void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes);
 }
 
@@ -107,6 +109,14 @@ MKW_MEMORY_FORCE_INLINE bool FlatWriteNeedsPolicy(uint32_t address) {
     return (address & 0xFE000000u) == 0xCC000000u;  // 0xCC000000..0xCDFFFFFF
 }
 
+// Test the base once for all signed D-form offsets. Near either edge, the
+// plain helper checks the exact effective address before deciding how to write.
+MKW_MEMORY_FORCE_INLINE constexpr bool FlatDispMayWriteMmio(uint32_t base) {
+    constexpr uint32_t first = 0xCC000000u - GuestFlat::kFlatMaxDisplacement;
+    constexpr uint32_t end = 0xCE000000u - GuestFlat::kFlatMinDisplacement;
+    return base >= first && base < end;
+}
+
 // Gekko stfs conversion is a bit-level narrowing operation.  In particular it
 // does not behave like a host double-to-float cast for values which were left
 // in double precision, and it has hardware-tested handling for tiny values.
@@ -132,6 +142,43 @@ MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcDoubleToSingleBits(double value) {
     // undefined; this is the behavior measured on Gekko/Broadway hardware.
     return static_cast<uint32_t>(
         ((bits >> 32) & 0xC0000000ULL) | ((bits >> 29) & 0x3FFFFFFFULL));
+}
+
+// stfs of a value the translator proved to be a rounded single (a single-precision op result,
+// frsp, or a sign/move of one). For any double that survives the float round trip,
+// ConvertPpcDoubleToSingleBits yields exactly that float's bit pattern, so the store is a plain
+// narrowing, folded away entirely when the host compiler can see the value came from a float op
+// (it does not fold for an lfs result, whose widening branches, so those keep the generic store).
+// Whatever does not round-trip bit for bit (a signaling NaN, a double the conversion rounded,
+// or a subnormal the host flush mode changed) takes the general conversion, so this stays
+// exact even for a value that is not single after all. The round trip is compared as bits, not
+// with `!=`: under FPSCR[NI] the host's DAZ makes a double subnormal compare equal to the zero
+// it narrows to.
+MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcKnownSingleToSingleBits(double value) {
+    const float narrowed = static_cast<float>(value);
+    const double widened = static_cast<double>(narrowed);
+    uint64_t valueBits = 0;
+    uint64_t widenedBits = 0;
+    std::memcpy(&valueBits, &value, sizeof(valueBits));
+    std::memcpy(&widenedBits, &widened, sizeof(widenedBits));
+    if (widenedBits != valueBits) [[unlikely]]
+        return ConvertPpcDoubleToSingleBits(value);
+    uint32_t bits = 0;
+    std::memcpy(&bits, &narrowed, sizeof(bits));
+    return bits;
+}
+
+// stfs of an lfs value through its float shadow (PpcWidenSingleBitsInline): a non-NaN shadow is a
+// normal or zero single whose widening is the FPR's double, and ConvertPpcDoubleToSingleBits gives
+// back exactly the loaded bits for every widened single, so the shadow's bits are the stored word.
+// An unknown (NaN) shadow takes the general conversion of the double. The NaN test is an integer
+// compare on the bits (sign shifted out), so no host FP flag can fold it away.
+MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcShadowedSingleToSingleBits(double value, float shadow) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &shadow, sizeof(bits));
+    if ((bits << 1) > (0x7F800000u << 1)) [[unlikely]]
+        return ConvertPpcDoubleToSingleBits(value);
+    return bits;
 }
 
 MKW_MEMORY_FORCE_INLINE float PpcSingleBitsToFloat(uint32_t bits) {
@@ -162,6 +209,16 @@ MKW_MEMORY_FORCE_INLINE bool TryGetPointerFast(uint32_t address, size_t length, 
 inline uint8_t* GetPointerFast(uint32_t address, size_t length) {
     uint8_t* pointer = nullptr;
     return TryGetPointerFast(address, length, pointer) ? pointer : nullptr;
+}
+
+// True when a write of 1..8 bytes at address touches a 4 KiB guard page holding executable bytes.
+// Host page protection only covers pages fully inside an executable range, so a flat store must
+// check this before writing; the span can reach at most two guard pages.
+MKW_MEMORY_FORCE_INLINE bool FlatWriteSpanTouchesExecutable(uint32_t address, uint32_t length) {
+    const uint32_t first = address >> kWritableSubPageShift;
+    const uint32_t last = (address + (length - 1u)) >> kWritableSubPageShift;
+    return (RecompMod::g_executableWriteGuardPages[first].load(std::memory_order_relaxed) |
+            RecompMod::g_executableWriteGuardPages[last].load(std::memory_order_relaxed)) != 0;
 }
 
 MKW_MEMORY_FORCE_INLINE bool TryGetWritablePointerFast(
@@ -231,7 +288,7 @@ MKW_MEMORY_FORCE_INLINE uint8_t* ResolveRangeHost(uint32_t base, int32_t minOffs
                                                  bool needsRead, bool needsWrite) {
     (void)needsRead;
     const uint32_t guestStart = base + static_cast<uint32_t>(minOffset);
-    if (length == 0 || length > kPageSize || guestStart > UINT32_MAX - (length - 1)) return nullptr;
+    if (length == 0 || length > kPageSize) return nullptr;
     if (GuestFlat::RequiresCheckedAccess()) {
         // A host page can cover multiple independently-special Wii pages.
         // Returning null keeps resolved accesses on the checked Memory::*
@@ -239,10 +296,24 @@ MKW_MEMORY_FORCE_INLINE uint8_t* ResolveRangeHost(uint32_t base, int32_t minOffs
         (void)needsWrite;
         return nullptr;
     }
-    if (needsWrite &&
-        (FlatWriteNeedsPolicy(guestStart) || FlatWriteNeedsPolicy(guestStart + (length - 1))))
-        [[unlikely]] return nullptr;
+    // needsWrite is a literal at every call site, so exactly one of these survives.
+    if (needsWrite) {
+        if (FlatWriteSpanNeedsPolicy(guestStart, length)) [[unlikely]] return nullptr;
+    } else if (guestStart > UINT32_MAX - (length - 1)) [[unlikely]] {
+        return nullptr;
+    }
     return MKW_FLAT_GUEST_BASE + guestStart;
+}
+
+// Only hosts with wrap aliases can address a split stack range as one span.
+MKW_MEMORY_FORCE_INLINE uint8_t* ResolveStackRangeHost(uint32_t address, uint32_t length) {
+    constexpr uint32_t window = GuestFlat::kFlatMaxDisplacement - GuestFlat::kFlatMinDisplacement + 1;
+    static_assert(!GuestFlat::kFlatFoldsDisplacement || window <= GuestFlat::kFlatWrapGuardSize);
+    if (GuestFlat::RequiresCheckedAccess() || length == 0 || length > window) return nullptr;
+    if constexpr (!GuestFlat::kFlatFoldsDisplacement) {
+        if (address > UINT32_MAX - (length - 1)) return nullptr;
+    }
+    return MKW_FLAT_GUEST_BASE + address;
 }
 
 // Guest-address byte order. Distinct from isa/big_endian.h, which is the
@@ -292,6 +363,82 @@ struct ResolvedLoadPair {
     uint32_t second = 0;
     bool valid = false;
 };
+
+template <size_t Count>
+struct StackGprBlock {
+    static_assert(Count == 4 || Count == 8);
+    typedef uint32_t Vector __attribute__((vector_size(Count * 4), aligned(1), may_alias));
+    static_assert(alignof(Vector) == 1);
+    uint32_t words[Count];
+};
+
+using StackGprQuad = StackGprBlock<4>;
+
+template <size_t Count>
+MKW_MEMORY_FORCE_INLINE StackGprBlock<Count> SwapStackGprs(StackGprBlock<Count> values) {
+#if defined(__SSSE3__)
+    const auto order = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+#if defined(__AVX2__)
+    if constexpr (Count == 8) {
+        __m256i lanes;
+        std::memcpy(&lanes, values.words, sizeof(lanes));
+        lanes = _mm256_shuffle_epi8(lanes, _mm256_broadcastsi128_si256(order));
+        std::memcpy(values.words, &lanes, sizeof(lanes));
+        return values;
+    }
+#endif
+    for (size_t i = 0; i < Count; i += 4) {
+        __m128i lanes;
+        std::memcpy(&lanes, values.words + i, sizeof(lanes));
+        lanes = _mm_shuffle_epi8(lanes, order);
+        std::memcpy(values.words + i, &lanes, sizeof(lanes));
+    }
+#else
+    for (auto& word : values.words) word = ByteSwap32(word);
+#endif
+    return values;
+}
+
+struct __attribute__((packed, may_alias)) StackGprWord {
+    uint32_t bits;
+};
+
+// A fault on the next page can observe or modify the first page.
+template <size_t Count>
+MKW_MEMORY_FORCE_INLINE bool StackGprsFitPage(const void* ptr) {
+    constexpr size_t page = GuestFlat::kGuestPageSize;
+    return (reinterpret_cast<uintptr_t>(ptr) & (page - 1)) <= page - sizeof(StackGprBlock<Count>);
+}
+
+template <size_t Count = 4>
+MKW_MEMORY_FORCE_INLINE StackGprBlock<Count> ReadStackGprs(const uint8_t* src) {
+    typedef typename StackGprBlock<Count>::Vector Vector;
+    static_assert(alignof(Vector) == 1);
+    StackGprBlock<Count> values;
+    if (StackGprsFitPage<Count>(src)) [[likely]] {
+        const auto lanes = *reinterpret_cast<const volatile Vector*>(src);
+        std::memcpy(values.words, &lanes, sizeof(lanes));
+    } else {
+        for (size_t i = 0; i < Count; ++i)
+            values.words[i] = reinterpret_cast<const volatile StackGprWord*>(src + 4 * i)->bits;
+    }
+    return SwapStackGprs(values);
+}
+
+template <size_t Count = 4>
+MKW_MEMORY_FORCE_INLINE void WriteStackGprs(uint8_t* dst, StackGprBlock<Count> values) {
+    values = SwapStackGprs(values);
+    if (StackGprsFitPage<Count>(dst)) [[likely]] {
+        typedef typename StackGprBlock<Count>::Vector Vector;
+        static_assert(alignof(Vector) == 1);
+        Vector lanes;
+        std::memcpy(&lanes, values.words, sizeof(lanes));
+        *reinterpret_cast<volatile Vector*>(dst) = lanes;
+    } else {
+        for (size_t i = 0; i < Count; ++i)
+            reinterpret_cast<volatile StackGprWord*>(dst + 4 * i)->bits = values.words[i];
+    }
+}
 
 MKW_MEMORY_FORCE_INLINE ResolvedLoadPair ReadResolvedPair16(
     uint8_t* host, uint32_t rangeOffset) {
@@ -398,6 +545,55 @@ MKW_MEMORY_FORCE_INLINE bool TryWriteGuestScalar(uint32_t address, T value) {
     return true;
 }
 
+// The first tier of TryWriteGuestScalar only: the access stays inside one 1 MiB page (which also
+// rules out a 4 GiB wrap) and that page has a writable bias. When this stores, TryWriteGuestScalar
+// would have stored the same bytes at the same host address; otherwise the caller runs the whole
+// TryWriteGuestScalar out of line, so the sparse and small-mapping tiers no longer sit at every site.
+template <typename T>
+MKW_MEMORY_FORCE_INLINE bool TryWriteGuestScalarCoarse(uint32_t address, T value) {
+    static_assert(sizeof(T) >= 1 && sizeof(T) <= kMaxFastScalarSize);
+    if ((address & kPageMask) > kPageSize - static_cast<uint32_t>(sizeof(T))) [[unlikely]]
+        return false;
+    const uintptr_t encodedBias = g_fullWritablePageBias[address >> kPageShift];
+    if (encodedBias == 0) [[unlikely]]
+        return false;
+    auto* ptr = reinterpret_cast<uint8_t*>((encodedBias - 1u) + address);
+    if constexpr (sizeof(T) == 1) {
+        *ptr = static_cast<uint8_t>(value);
+    } else {
+        const T swapped = MaybeByteSwap(value);
+        std::memcpy(ptr, &swapped, sizeof(T));
+    }
+    return true;
+}
+
+MKW_MEMORY_FORCE_INLINE void WriteScalarSlow(uint32_t a, uint8_t v) { Write8Slow(a, v); }
+MKW_MEMORY_FORCE_INLINE void WriteScalarSlow(uint32_t a, uint16_t v) { Write16Slow(a, v); }
+MKW_MEMORY_FORCE_INLINE void WriteScalarSlow(uint32_t a, uint32_t v) { Write32Slow(a, v); }
+MKW_MEMORY_FORCE_INLINE void WriteScalarSlow(uint32_t a, uint64_t v) { Write64Slow(a, v); }
+
+// Everything Memory::Write* did past the coarse tier, unchanged. Not cold: sparse-tier stores
+// (THP buffers sharing a 1 MiB page with .text) take this call every frame.
+template <typename T>
+MKW_MEMORY_NO_INLINE inline void WriteGuestScalarOutlined(uint32_t address, T value) {
+    if (!TryWriteGuestScalar(address, value)) [[unlikely]]
+        WriteScalarSlow(address, value);
+}
+
+MKW_MEMORY_NO_INLINE inline void WriteGuestFloat32Outlined(uint32_t address, double value) {
+    if (TryWriteGuestScalar(address, ConvertPpcDoubleToSingleBits(value)))
+        return;
+    [[unlikely]] WriteFloat32Slow(address, value);
+}
+
+MKW_MEMORY_NO_INLINE inline void WriteGuestFloat64Outlined(uint32_t address, double value) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if (TryWriteGuestScalar(address, bits))
+        return;
+    [[unlikely]] WriteFloat64Slow(address, value);
+}
+
 template <typename T>
 inline bool WriteStackScalarFast(uint32_t address, T value) {
     uint8_t* ptr = nullptr;
@@ -414,64 +610,103 @@ inline bool WriteStackScalarFast(uint32_t address, T value) {
 }
 
 inline uint8_t ReadStack8(uint32_t address) {
-    uint8_t value = 0;
-    return TryReadMappedScalar(address, value) ? value : Memory::Read8(address);
+    return Memory::Read8(address);
 }
 
 inline uint16_t ReadStack16(uint32_t address) {
-    uint16_t value = 0;
-    return TryReadMappedScalar(address, value) ? value : Memory::Read16(address);
+    return Memory::Read16(address);
 }
 
 inline uint32_t ReadStack32(uint32_t address) {
-    uint32_t value = 0;
-    return TryReadMappedScalar(address, value) ? value : Memory::Read32(address);
+    return Memory::Read32(address);
 }
 
 inline uint64_t ReadStack64(uint32_t address) {
-    uint64_t value = 0;
-    return TryReadMappedScalar(address, value) ? value : Memory::Read64(address);
+    return Memory::Read64(address);
 }
 
 
 
-inline void WriteStack8(uint32_t address, uint8_t value) {
+// The first tier of WriteStackScalarFast (TryGetPointerFast's full-page bias, which already
+// covers any access up to 8 bytes). A miss runs the original two tiers and the Memory::Write*
+// fallback out of line, so a stack-form site carries one table load instead of both tiers.
+MKW_MEMORY_FORCE_INLINE bool TryGetPointerCoarse(uint32_t address, uint8_t*& pointer) {
+    const uintptr_t encodedBias = g_fullPageBias[address >> kPageShift];
+    pointer = reinterpret_cast<uint8_t*>((encodedBias - 1u) + address);
+    return encodedBias != 0;
+}
+
+template <typename T>
+MKW_MEMORY_FORCE_INLINE bool TryWriteStackScalarCoarse(uint32_t address, T value) {
+    static_assert(sizeof(T) >= 1 && sizeof(T) <= kMaxFastScalarSize);
+    uint8_t* ptr = nullptr;
+    if (!TryGetPointerCoarse(address, ptr)) [[unlikely]]
+        return false;
+    if constexpr (sizeof(T) == 1) {
+        *ptr = static_cast<uint8_t>(value);
+    } else {
+        const T swapped = MaybeByteSwap(value);
+        std::memcpy(ptr, &swapped, sizeof(T));
+    }
+    return true;
+}
+
+inline void WriteGuestScalar(uint32_t a, uint8_t v) { Memory::Write8(a, v); }
+inline void WriteGuestScalar(uint32_t a, uint16_t v) { Memory::Write16(a, v); }
+inline void WriteGuestScalar(uint32_t a, uint32_t v) { Memory::Write32(a, v); }
+inline void WriteGuestScalar(uint32_t a, uint64_t v) { Memory::Write64(a, v); }
+
+template <typename T>
+MKW_MEMORY_NO_INLINE inline void WriteStackScalarOutlined(uint32_t address, T value) {
     if (!WriteStackScalarFast(address, value)) {
-        Memory::Write8(address, value);
+        WriteGuestScalar(address, value);
     }
 }
 
-inline void WriteStack16(uint32_t address, uint16_t value) {
-    if (!WriteStackScalarFast(address, value)) {
-        Memory::Write16(address, value);
-    }
-}
-
-inline void WriteStack32(uint32_t address, uint32_t value) {
-    if (!WriteStackScalarFast(address, value)) {
-        Memory::Write32(address, value);
-    }
-}
-
-inline void WriteStack64(uint32_t address, uint64_t value) {
-    if (!WriteStackScalarFast(address, value)) {
-        Memory::Write64(address, value);
-    }
-}
-
-inline void WriteStackFloat32(uint32_t address, double value) {
-    const uint32_t bits = ConvertPpcDoubleToSingleBits(value);
-    if (!WriteStackScalarFast(address, bits)) {
+MKW_MEMORY_NO_INLINE inline void WriteStackFloat32Outlined(uint32_t address, double value) {
+    if (!WriteStackScalarFast(address, ConvertPpcDoubleToSingleBits(value))) {
         Memory::WriteFloat32(address, value);
     }
 }
 
-inline void WriteStackFloat64(uint32_t address, double value) {
+MKW_MEMORY_NO_INLINE inline void WriteStackFloat64Outlined(uint32_t address, double value) {
     uint64_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
     if (!WriteStackScalarFast(address, bits)) {
         Memory::WriteFloat64(address, value);
     }
+}
+
+inline void WriteStack8(uint32_t address, uint8_t value) {
+    if (!TryWriteStackScalarCoarse(address, value)) [[unlikely]]
+        WriteStackScalarOutlined(address, value);
+}
+
+inline void WriteStack16(uint32_t address, uint16_t value) {
+    if (!TryWriteStackScalarCoarse(address, value)) [[unlikely]]
+        WriteStackScalarOutlined(address, value);
+}
+
+inline void WriteStack32(uint32_t address, uint32_t value) {
+    if (!TryWriteStackScalarCoarse(address, value)) [[unlikely]]
+        WriteStackScalarOutlined(address, value);
+}
+
+inline void WriteStack64(uint32_t address, uint64_t value) {
+    if (!TryWriteStackScalarCoarse(address, value)) [[unlikely]]
+        WriteStackScalarOutlined(address, value);
+}
+
+inline void WriteStackFloat32(uint32_t address, double value) {
+    if (!TryWriteStackScalarCoarse(address, ConvertPpcDoubleToSingleBits(value))) [[unlikely]]
+        WriteStackFloat32Outlined(address, value);
+}
+
+inline void WriteStackFloat64(uint32_t address, double value) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if (!TryWriteStackScalarCoarse(address, bits)) [[unlikely]]
+        WriteStackFloat64Outlined(address, value);
 }
 
 template <typename T, typename SlowRead>
@@ -494,7 +729,16 @@ MKW_MEMORY_FORCE_INLINE uint64_t ReadResolved64(uint8_t* r, uint32_t o, uint32_t
 MKW_MEMORY_FORCE_INLINE double ReadResolvedFloat32(uint8_t* r, uint32_t o, uint32_t a) {
     uint32_t bits = 0;
     if (!ReadResolvedScalar(r, o, bits)) [[unlikely]] return ReadResolvedFallbackFloat32(a);
-    return PpcBitCastToDoubleInline(PpcConvertToDoubleBitsInline(bits));
+    return PpcWidenSingleBitsInline(bits);
+}
+// The same load that also writes the FPR's float shadow; the out-of-line fallback leaves it unknown.
+MKW_MEMORY_FORCE_INLINE double ReadResolvedFloat32(uint8_t* r, uint32_t o, uint32_t a, float& shadow) {
+    uint32_t bits = 0;
+    if (!ReadResolvedScalar(r, o, bits)) [[unlikely]] {
+        shadow = kPpcUnknownSingleShadow;
+        return ReadResolvedFallbackFloat32(a);
+    }
+    return PpcWidenSingleBitsInline(bits, shadow);
 }
 MKW_MEMORY_FORCE_INLINE double ReadResolvedFloat64(uint8_t* r, uint32_t o, uint32_t a) {
     uint64_t bits = 0;
@@ -502,29 +746,52 @@ MKW_MEMORY_FORCE_INLINE double ReadResolvedFloat64(uint8_t* r, uint32_t o, uint3
     double value; std::memcpy(&value, &bits, sizeof(value)); return value;
 }
 
-template <typename T, typename SlowWrite>
-MKW_MEMORY_FORCE_INLINE void WriteResolved(uint8_t* host, uint32_t rangeOffset, uint32_t address, T value,
-                          SlowWrite slow) {
+// Preserve live guest registers at the rare call site without changing the runtime ABI.
+template <auto Write, typename... Args>
+MKW_PPC_COLD_PRESERVE inline void ColdWrite(uint32_t address, Args... args) {
+    Write(address, args...);
+}
+
+template <typename T>
+MKW_MEMORY_FORCE_INLINE void WriteResolved(uint8_t* host, uint32_t rangeOffset, uint32_t address, T value) {
     if (WriteResolvedScalar(host, rangeOffset, value)) {
         return;
     }
-    [[unlikely]] slow(address, value);
+    [[unlikely]] ColdWrite<WriteResolvedFallback<T>>(address, value);
 }
 
-MKW_MEMORY_FORCE_INLINE void WriteResolved8(uint8_t* r, uint32_t o, uint32_t a, uint8_t v) { WriteResolved(r, o, a, v, WriteResolvedFallback<uint8_t>); }
-MKW_MEMORY_FORCE_INLINE void WriteResolved16(uint8_t* r, uint32_t o, uint32_t a, uint16_t v) { WriteResolved(r, o, a, v, WriteResolvedFallback<uint16_t>); }
-MKW_MEMORY_FORCE_INLINE void WriteResolved32(uint8_t* r, uint32_t o, uint32_t a, uint32_t v) { WriteResolved(r, o, a, v, WriteResolvedFallback<uint32_t>); }
+MKW_MEMORY_FORCE_INLINE void WriteResolved8(uint8_t* r, uint32_t o, uint32_t a, uint8_t v) { WriteResolved(r, o, a, v); }
+MKW_MEMORY_FORCE_INLINE void WriteResolved16(uint8_t* r, uint32_t o, uint32_t a, uint16_t v) { WriteResolved(r, o, a, v); }
+MKW_MEMORY_FORCE_INLINE void WriteResolved32(uint8_t* r, uint32_t o, uint32_t a, uint32_t v) { WriteResolved(r, o, a, v); }
 // Live via isa/ppc_isa_quantized.h, as ReadResolved64 above.
-MKW_MEMORY_FORCE_INLINE void WriteResolved64(uint8_t* r, uint32_t o, uint32_t a, uint64_t v) { WriteResolved(r, o, a, v, WriteResolvedFallback<uint64_t>); }
+MKW_MEMORY_FORCE_INLINE void WriteResolved64(uint8_t* r, uint32_t o, uint32_t a, uint64_t v) { WriteResolved(r, o, a, v); }
 MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat32(uint8_t* r, uint32_t o, uint32_t a, double v) {
     const uint32_t bits = ConvertPpcDoubleToSingleBits(v);
+    if (WriteResolvedScalar(r, o, bits)) return;
+    [[unlikely]] ColdWrite<WriteResolvedFallbackFloat32>(a, v);
+}
+MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat32Native(uint8_t* r, uint32_t o, uint32_t a, float v) {
+    const uint32_t bits = PpcBitCastToU32Inline(v);
+    if (WriteResolvedScalar(r, o, bits)) return;
+    [[unlikely]] ColdWrite<WriteResolvedFallbackFloat32>(a, PpcWidenSingleBitsInline(bits));
+}
+// Known-single stfs forms; see ConvertPpcKnownSingleToSingleBits. Only the narrowing differs
+// from the generic store, so every slow path still receives the double value.
+MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat32KnownSingle(uint8_t* r, uint32_t o, uint32_t a, double v) {
+    const uint32_t bits = ConvertPpcKnownSingleToSingleBits(v);
+    if (WriteResolvedScalar(r, o, bits)) return;
+    [[unlikely]] ColdWrite<WriteResolvedFallbackFloat32>(a, v);
+}
+// stfs of a value with a float shadow; see ConvertPpcShadowedSingleToSingleBits.
+MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat32Shadow(uint8_t* r, uint32_t o, uint32_t a, double v, float s) {
+    const uint32_t bits = ConvertPpcShadowedSingleToSingleBits(v, s);
     if (WriteResolvedScalar(r, o, bits)) return;
     [[unlikely]] WriteResolvedFallbackFloat32(a, v);
 }
 MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat64(uint8_t* r, uint32_t o, uint32_t a, double v) {
     uint64_t bits; std::memcpy(&bits, &v, sizeof(bits));
     if (WriteResolvedScalar(r, o, bits)) return;
-    [[unlikely]] WriteResolvedFallbackFloat64(a, v);
+    [[unlikely]] ColdWrite<WriteResolvedFallbackFloat64>(a, v);
 }
 
 // Flat guest memory (audit item T-MEM): the 4 GiB reservation makes a guest access a byte swap
@@ -566,7 +833,11 @@ MKW_MEMORY_FORCE_INLINE uint32_t FlatRead32(uint32_t address) {
 }
 
 MKW_MEMORY_FORCE_INLINE double FlatReadFloat32(uint32_t address) {
-    return PpcBitCastToDoubleInline(PpcConvertToDoubleBitsInline(FlatRead32(address)));
+    return PpcWidenSingleBitsInline(FlatRead32(address));
+}
+
+MKW_MEMORY_FORCE_INLINE double FlatReadFloat32(uint32_t address, float& shadow) {
+    return PpcWidenSingleBitsInline(FlatRead32(address), shadow);
 }
 
 MKW_MEMORY_FORCE_INLINE double FlatReadFloat64(uint32_t address) {
@@ -579,19 +850,19 @@ MKW_MEMORY_FORCE_INLINE double FlatReadFloat64(uint32_t address) {
 
 MKW_MEMORY_FORCE_INLINE void FlatWrite8(uint32_t address, uint8_t value) {
     if (GuestFlat::RequiresCheckedAccess()) { Memory::Write8(address, value); return; }
-    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { Write8Slow(address, value); return; }
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { ColdWrite<Write8Slow>(address, value); return; }
     FlatStore<uint8_t>(address, value);
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWrite16(uint32_t address, uint16_t value) {
     if (GuestFlat::RequiresCheckedAccess()) { Memory::Write16(address, value); return; }
-    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { Write16Slow(address, value); return; }
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { ColdWrite<Write16Slow>(address, value); return; }
     FlatStore<uint16_t>(address, value);
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWrite32(uint32_t address, uint32_t value) {
     if (GuestFlat::RequiresCheckedAccess()) { Memory::Write32(address, value); return; }
-    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { Write32Slow(address, value); return; }
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { ColdWrite<Write32Slow>(address, value); return; }
     FlatStore<uint32_t>(address, value);
 }
 
@@ -599,6 +870,28 @@ MKW_MEMORY_FORCE_INLINE void FlatWrite32(uint32_t address, uint32_t value) {
 MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32(uint32_t address, double value) {
     if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, value); return; }
     const uint32_t bits = ConvertPpcDoubleToSingleBits(value);
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { ColdWrite<WriteFloat32Slow>(address, value); return; }
+    FlatStore<uint32_t>(address, bits);
+}
+
+// A native single already contains the stfs word, including NaN payloads.
+MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32Native(uint32_t address, float value) {
+    const uint32_t bits = PpcBitCastToU32Inline(value);
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, PpcWidenSingleBitsInline(bits)); return; }
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { ColdWrite<WriteFloat32Slow>(address, PpcWidenSingleBitsInline(bits)); return; }
+    FlatStore<uint32_t>(address, bits);
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32KnownSingle(uint32_t address, double value) {
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, value); return; }
+    const uint32_t bits = ConvertPpcKnownSingleToSingleBits(value);
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { ColdWrite<WriteFloat32Slow>(address, value); return; }
+    FlatStore<uint32_t>(address, bits);
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32Shadow(uint32_t address, double value, float shadow) {
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, value); return; }
+    const uint32_t bits = ConvertPpcShadowedSingleToSingleBits(value, shadow);
     if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat32Slow(address, value); return; }
     FlatStore<uint32_t>(address, bits);
 }
@@ -607,8 +900,80 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteFloat64(uint32_t address, double value) {
     if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat64(address, value); return; }
     uint64_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
-    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat64Slow(address, value); return; }
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { ColdWrite<WriteFloat64Slow>(address, value); return; }
     FlatStore<uint64_t>(address, bits);
+}
+
+// A speculative guard read can precede the frame stores only on disjoint plain RAM.
+MKW_MEMORY_FORCE_INLINE int32_t ProbeStackGuard8(uint32_t address, uint32_t frame, uint32_t length) {
+    if (GuestFlat::RequiresCheckedAccess() || length == 0 || length > kWritableSubPageSize ||
+        (frame & (kWritableSubPageSize - 1u)) > kWritableSubPageSize - length ||
+        IsMmioAddress(address) || IsMmioAddress(frame)) [[unlikely]]
+        return 0;
+    const uintptr_t guardBias = g_fullReadablePageBias[address >> kPageShift];
+    const uintptr_t frameBias = g_fullReadablePageBias[frame >> kPageShift];
+    if (!guardBias || !frameBias ||
+        RecompMod::g_executableWriteGuardPages[frame >> kWritableSubPageShift].load(
+            std::memory_order_relaxed) != 0) [[unlikely]]
+        return 0;
+    // Guest mirrors share one host address. Both encoded biases include the same +1.
+    if ((guardBias + address) - (frameBias + frame) < length) [[unlikely]]
+        return 0;
+    return static_cast<int8_t>(FlatRead8(address));
+}
+
+// Leave the final iteration to the translated loop for its register and flag results.
+template <int Step>
+inline void CopyByteLoopPrefix(uint32_t& src, uint32_t& dst, uint32_t& count) {
+    static_assert(Step == 1 || Step == -1);
+    if (count < 8 || count > kPageSize || GuestFlat::RequiresCheckedAccess()) return;
+
+    const uint32_t from = Step == 1 ? src + 1 : src - count;
+    const uint32_t to = Step == 1 ? dst + 1 : dst - count;
+    // Restrict both ranges to cached RAM to exclude physical and uncached aliases.
+    if ((from >> 29) != 4 || (to >> 29) != 4 ||
+        (from & kPageMask) > kPageSize - count || (to & kPageMask) > kPageSize - count)
+        return;
+    if (Step == 1 ? (to > from && to - from < count) : (from > to && from - to < count))
+        return;
+    if (!g_fullReadablePageBias[from >> kPageShift] || !g_fullWritablePageBias[to >> kPageShift] ||
+        g_deferredReadCoveredPages[to >> kPageShift])
+        return;
+
+    constexpr uint32_t skip = Step == 1 ? 0 : 1;
+    const uint32_t prefix = count - 1;
+    std::memmove(MKW_FLAT_GUEST_BASE + to + skip, MKW_FLAT_GUEST_BASE + from + skip, prefix);
+    src += Step * prefix;
+    dst += Step * prefix;
+    count = 1;
+}
+
+MKW_MEMORY_NO_INLINE MKW_MEMORY_COLD inline void WriteZero32Slow(uint32_t alignedAddress) {
+    // These writes go through the host alias, which bypasses the guest view's
+    // deferred-read trap; materialize first so a later fault cannot overwrite
+    // the zeroed line with the pending copy.
+    if (g_deferredReadCoveredPages[alignedAddress >> kPageShift] != 0)
+        ResolveDeferredReads(alignedAddress, 32u);
+    for (uint32_t offset = 0; offset < 32u; offset += 4u) {
+        Memory::Write32(alignedAddress + offset, 0u);
+    }
+}
+
+// Fast path for dcbz: masking to a 32-byte cache line guarantees the zeroed
+// block cannot wrap 32-bit guest address space or cross a 4 KiB / 1 MiB page
+// boundary. Requiring a mapped, non-executable-guarded coarse page preserves
+// Memory::AccessViolation on unmapped addresses (matching memset_zero_32) while
+// zeroing ordinary mapped guest RAM inline.
+MKW_MEMORY_FORCE_INLINE void FlatZero32(uint32_t address) {
+    const uint32_t aligned = address & ~31u;
+    if (!GuestFlat::RequiresCheckedAccess()) [[likely]] {
+        const uintptr_t encodedBias = g_fullWritablePageBias[aligned >> kPageShift];
+        if (encodedBias != 0 && g_deferredReadCoveredPages[aligned >> kPageShift] == 0) [[likely]] {
+            std::memset(reinterpret_cast<uint8_t*>((encodedBias - 1u) + aligned), 0, 32u);
+            return;
+        }
+    }
+    WriteZero32Slow(aligned);
 }
 
 // Check-free stores: emitted ONLY for addresses the translator proved at translate time are ordinary guest RAM (r1-relative stack slots, ~45%
@@ -632,11 +997,276 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteRam32(uint32_t address, uint32_t value) {
 MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32(uint32_t address, double value) {
     FlatStore<uint32_t>(address, ConvertPpcDoubleToSingleBits(value));
 }
+MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32Native(uint32_t address, float value) {
+    FlatStore<uint32_t>(address, PpcBitCastToU32Inline(value));
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32KnownSingle(uint32_t address, double value) {
+    FlatStore<uint32_t>(address, ConvertPpcKnownSingleToSingleBits(value));
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32Shadow(uint32_t address, double value, float shadow) {
+    FlatStore<uint32_t>(address, ConvertPpcShadowedSingleToSingleBits(value, shadow));
+}
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat64(uint32_t address, double value) {
     uint64_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
     FlatStore<uint64_t>(address, bits);
+}
+
+// Store-after-read family: emitted only for a store whose address expression is identical to
+// that of an integer FlatRead* earlier in the same block, with nothing in between that can change
+// it, and that load wrapped in FlatReadWitness. On the flat path a completed load proves the
+// address is not MMIO: the window is no-access and the fault handler aborts on any MMIO read
+// (guest_flat_memory.cpp). That makes FlatWriteNeedsPolicy(address) false, so the plain store
+// below is exactly the arm FlatWrite* would take. Where a read proves nothing these are FlatWrite*
+// itself: the checked path (Memory::Read32 can answer a GPIO register) and macOS, whose mapping
+// leaves the MMIO window as ordinary zeroed memory that reads without trapping.
+//
+// The witness keeps the compiler from deleting a load whose value is otherwise unused; without
+// it a dead MMIO read would vanish and this store would fault instead of reaching Write*Slow.
+#if defined(__APPLE__)
+inline constexpr bool kFlatMmioReadsTrap = false;
+#else
+inline constexpr bool kFlatMmioReadsTrap = true;
+#endif
+
+template <typename T>
+MKW_MEMORY_FORCE_INLINE void FlatReadWitness(T value) {
+    __asm__ volatile("" : : "r"(value));
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead8(uint32_t address, uint8_t value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite8(address, value); return; }
+    FlatStore<uint8_t>(address, value);
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead16(uint32_t address, uint16_t value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite16(address, value); return; }
+    FlatStore<uint16_t>(address, value);
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead32(uint32_t address, uint32_t value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite32(address, value); return; }
+    FlatStore<uint32_t>(address, value);
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32(uint32_t address, double value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWriteFloat32(address, value); return; }
+    FlatStore<uint32_t>(address, ConvertPpcDoubleToSingleBits(value));
+}
+MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32Native(uint32_t address, float value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWriteFloat32Native(address, value); return; }
+    FlatWriteRamFloat32Native(address, value);
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32KnownSingle(uint32_t address, double value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) {
+        FlatWriteFloat32KnownSingle(address, value);
+        return;
+    }
+    FlatStore<uint32_t>(address, ConvertPpcKnownSingleToSingleBits(value));
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32Shadow(uint32_t address, double value, float shadow) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) {
+        FlatWriteFloat32Shadow(address, value, shadow);
+        return;
+    }
+    FlatStore<uint32_t>(address, ConvertPpcShadowedSingleToSingleBits(value, shadow));
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat64(uint32_t address, double value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWriteFloat64(address, value); return; }
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    FlatStore<uint64_t>(address, bits);
+}
+
+// Displacement forms of the flat families above, emitted for a D-form address `base + D`. Each one
+// is the plain helper applied to the 32-bit guest address base + D, with the same checks and slow
+// paths. Where GuestFlat::kFlatFoldsDisplacement holds, the access itself goes to host base +
+// zext(base) + sext(D) so D folds into the addressing mode (`movbe eax, [rbx + rsi + D]`) instead
+// of costing a separate 32-bit add. That address differs from base + (base + D mod 2^32) only when
+// base + D wraps, and then by exactly 4 GiB into one of the reservation's wrap aliases, which map
+// the same storage, protections and fault handling as the guest block the wrapped address names
+// (see guest_flat_memory.cpp). Every check keeps using the wrapped 32-bit address.
+template <int32_t D>
+MKW_MEMORY_FORCE_INLINE uint32_t FlatDispAddress(uint32_t base) {
+    static_assert(D >= GuestFlat::kFlatMinDisplacement && D <= GuestFlat::kFlatMaxDisplacement,
+                  "flat displacement helpers take a signed 16-bit D-form displacement");
+    return base + static_cast<uint32_t>(D);
+}
+
+template <int32_t D>
+MKW_MEMORY_FORCE_INLINE uint8_t* FlatDispHost(uint32_t base) {
+    if constexpr (GuestFlat::kFlatFoldsDisplacement) {
+        static_assert(D >= GuestFlat::kFlatMinDisplacement && D <= GuestFlat::kFlatMaxDisplacement);
+        return MKW_FLAT_GUEST_BASE + static_cast<uintptr_t>(base) + static_cast<intptr_t>(D);
+    } else {
+        return MKW_FLAT_GUEST_BASE + FlatDispAddress<D>(base);
+    }
+}
+
+template <typename T, int32_t D>
+MKW_MEMORY_FORCE_INLINE T FlatLoadD(uint32_t base) {
+    T value{};
+    std::memcpy(&value, FlatDispHost<D>(base), sizeof(T));
+    return MaybeByteSwap(value);
+}
+
+template <typename T, int32_t D>
+MKW_MEMORY_FORCE_INLINE void FlatStoreD(uint32_t base, T value) {
+    const T swapped = MaybeByteSwap(value);
+    std::memcpy(FlatDispHost<D>(base), &swapped, sizeof(T));
+}
+
+// Recover the common base so displaced pairs can share the MMIO and wrap check.
+template <int32_t D>
+MKW_MEMORY_FORCE_INLINE uint8_t* ResolvePsqPairHostD(uint32_t address) {
+    const uint32_t base = address - static_cast<uint32_t>(D);
+    if (GuestFlat::RequiresCheckedAccess() || PsqPairWindowNeedsPolicy<D>(base)) [[unlikely]]
+        return nullptr;
+    return FlatDispHost<D>(base);
+}
+
+template <int32_t D> MKW_MEMORY_FORCE_INLINE uint8_t FlatRead8D(uint32_t base) {
+    if (GuestFlat::RequiresCheckedAccess()) return Memory::Read8(FlatDispAddress<D>(base));
+    return FlatLoadD<uint8_t, D>(base);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE uint16_t FlatRead16D(uint32_t base) {
+    if (GuestFlat::RequiresCheckedAccess()) return Memory::Read16(FlatDispAddress<D>(base));
+    return FlatLoadD<uint16_t, D>(base);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE uint32_t FlatRead32D(uint32_t base) {
+    if (GuestFlat::RequiresCheckedAccess()) return Memory::Read32(FlatDispAddress<D>(base));
+    return FlatLoadD<uint32_t, D>(base);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE double FlatReadFloat32D(uint32_t base) {
+    return PpcWidenSingleBitsInline(FlatRead32D<D>(base));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE double FlatReadFloat32D(uint32_t base, float& shadow) {
+    return PpcWidenSingleBitsInline(FlatRead32D<D>(base), shadow);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE double FlatReadFloat64D(uint32_t base) {
+    const uint64_t bits = GuestFlat::RequiresCheckedAccess()
+        ? Memory::Read64(FlatDispAddress<D>(base)) : FlatLoadD<uint64_t, D>(base);
+    double value = 0.0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWrite8D(uint32_t base, uint8_t value) {
+    if (GuestFlat::RequiresCheckedAccess() || FlatDispMayWriteMmio(base)) [[unlikely]]
+        return ColdWrite<FlatWrite8>(FlatDispAddress<D>(base), value);
+    FlatStoreD<uint8_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWrite16D(uint32_t base, uint16_t value) {
+    if (GuestFlat::RequiresCheckedAccess() || FlatDispMayWriteMmio(base)) [[unlikely]]
+        return ColdWrite<FlatWrite16>(FlatDispAddress<D>(base), value);
+    FlatStoreD<uint16_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWrite32D(uint32_t base, uint32_t value) {
+    if (GuestFlat::RequiresCheckedAccess() || FlatDispMayWriteMmio(base)) [[unlikely]]
+        return ColdWrite<FlatWrite32>(FlatDispAddress<D>(base), value);
+    FlatStoreD<uint32_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32D(uint32_t base, double value) {
+    if (GuestFlat::RequiresCheckedAccess() || FlatDispMayWriteMmio(base)) [[unlikely]]
+        return ColdWrite<FlatWriteFloat32>(FlatDispAddress<D>(base), value);
+    FlatStoreD<uint32_t, D>(base, ConvertPpcDoubleToSingleBits(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32NativeD(uint32_t base, float value) {
+    if (GuestFlat::RequiresCheckedAccess() || FlatDispMayWriteMmio(base)) [[unlikely]]
+        return ColdWrite<FlatWriteFloat32Native>(FlatDispAddress<D>(base), value);
+    FlatStoreD<uint32_t, D>(base, PpcBitCastToU32Inline(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32KnownSingleD(uint32_t base, double value) {
+    if (GuestFlat::RequiresCheckedAccess() || FlatDispMayWriteMmio(base)) [[unlikely]]
+        return ColdWrite<FlatWriteFloat32KnownSingle>(FlatDispAddress<D>(base), value);
+    FlatStoreD<uint32_t, D>(base, ConvertPpcKnownSingleToSingleBits(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32ShadowD(uint32_t base, double value, float shadow) {
+    if (GuestFlat::RequiresCheckedAccess() || FlatDispMayWriteMmio(base)) [[unlikely]]
+        return ColdWrite<FlatWriteFloat32Shadow>(FlatDispAddress<D>(base), value, shadow);
+    FlatStoreD<uint32_t, D>(base, ConvertPpcShadowedSingleToSingleBits(value, shadow));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteFloat64D(uint32_t base, double value) {
+    if (GuestFlat::RequiresCheckedAccess() || FlatDispMayWriteMmio(base)) [[unlikely]]
+        return ColdWrite<FlatWriteFloat64>(FlatDispAddress<D>(base), value);
+    FlatStoreD<uint64_t, D>(base, PpcBitCastToU64Inline(value));
+}
+
+// Proven-RAM forms; same contract as FlatWriteRam*.
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRam8D(uint32_t base, uint8_t value) {
+    FlatStoreD<uint8_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRam16D(uint32_t base, uint16_t value) {
+    FlatStoreD<uint16_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRam32D(uint32_t base, uint32_t value) {
+    FlatStoreD<uint32_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32D(uint32_t base, double value) {
+    FlatStoreD<uint32_t, D>(base, ConvertPpcDoubleToSingleBits(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32NativeD(uint32_t base, float value) {
+    FlatStoreD<uint32_t, D>(base, PpcBitCastToU32Inline(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32KnownSingleD(uint32_t base, double value) {
+    FlatStoreD<uint32_t, D>(base, ConvertPpcKnownSingleToSingleBits(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32ShadowD(uint32_t base, double value, float shadow) {
+    FlatStoreD<uint32_t, D>(base, ConvertPpcShadowedSingleToSingleBits(value, shadow));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat64D(uint32_t base, double value) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    FlatStoreD<uint64_t, D>(base, bits);
+}
+
+// Store-after-read forms; same contract as FlatWriteAfterRead*. The witness load used the same
+// D-form address, so it touched the same host bytes this store does.
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead8D(uint32_t base, uint8_t value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite8D<D>(base, value); return; }
+    FlatStoreD<uint8_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead16D(uint32_t base, uint16_t value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite16D<D>(base, value); return; }
+    FlatStoreD<uint16_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead32D(uint32_t base, uint32_t value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite32D<D>(base, value); return; }
+    FlatStoreD<uint32_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32D(uint32_t base, double value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWriteFloat32D<D>(base, value); return; }
+    FlatStoreD<uint32_t, D>(base, ConvertPpcDoubleToSingleBits(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32NativeD(uint32_t base, float value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWriteFloat32NativeD<D>(base, value); return; }
+    FlatWriteRamFloat32NativeD<D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32KnownSingleD(uint32_t base, double value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) {
+        FlatWriteFloat32KnownSingleD<D>(base, value);
+        return;
+    }
+    FlatStoreD<uint32_t, D>(base, ConvertPpcKnownSingleToSingleBits(value));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32ShadowD(uint32_t base, double value, float shadow) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) {
+        FlatWriteFloat32ShadowD<D>(base, value, shadow);
+        return;
+    }
+    FlatStoreD<uint32_t, D>(base, ConvertPpcShadowedSingleToSingleBits(value, shadow));
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat64D(uint32_t base, double value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWriteFloat64D<D>(base, value); return; }
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    FlatStoreD<uint64_t, D>(base, bits);
 }
 
 } // namespace MemoryInline
@@ -691,41 +1321,35 @@ inline double Memory::ReadFloat64(uint32_t addr) {
     return value;
 }
 
+// Only the coarse tier is inline; see TryWriteGuestScalarCoarse.
 inline void Memory::Write8(uint32_t addr, uint8_t val) {
-    if (!MemoryInline::TryWriteGuestScalar(addr, val)) [[unlikely]]
-        MemoryInline::Write8Slow(addr, val);
+    if (!MemoryInline::TryWriteGuestScalarCoarse(addr, val)) [[unlikely]]
+        MemoryInline::WriteGuestScalarOutlined(addr, val);
 }
 
 inline void Memory::Write16(uint32_t addr, uint16_t val) {
-    if (!MemoryInline::TryWriteGuestScalar(addr, val)) [[unlikely]]
-        MemoryInline::Write16Slow(addr, val);
+    if (!MemoryInline::TryWriteGuestScalarCoarse(addr, val)) [[unlikely]]
+        MemoryInline::WriteGuestScalarOutlined(addr, val);
 }
 
 inline void Memory::Write32(uint32_t addr, uint32_t val) {
-    if (!MemoryInline::TryWriteGuestScalar(addr, val)) [[unlikely]]
-        MemoryInline::Write32Slow(addr, val);
+    if (!MemoryInline::TryWriteGuestScalarCoarse(addr, val)) [[unlikely]]
+        MemoryInline::WriteGuestScalarOutlined(addr, val);
 }
 
 inline void Memory::Write64(uint32_t addr, uint64_t val) {
-    if (!MemoryInline::TryWriteGuestScalar(addr, val)) [[unlikely]]
-        MemoryInline::Write64Slow(addr, val);
+    if (!MemoryInline::TryWriteGuestScalarCoarse(addr, val)) [[unlikely]]
+        MemoryInline::WriteGuestScalarOutlined(addr, val);
 }
 
 inline void Memory::WriteFloat32(uint32_t addr, double val) {
-    {
-        const uint32_t bits = MemoryInline::ConvertPpcDoubleToSingleBits(val);
-        if (MemoryInline::TryWriteGuestScalar(addr, bits))
-            return;
-    }
-    [[unlikely]] MemoryInline::WriteFloat32Slow(addr, val);
+    if (!MemoryInline::TryWriteGuestScalarCoarse(addr, MemoryInline::ConvertPpcDoubleToSingleBits(val)))
+        [[unlikely]] MemoryInline::WriteGuestFloat32Outlined(addr, val);
 }
 
 inline void Memory::WriteFloat64(uint32_t addr, double val) {
-    {
-        uint64_t bits = 0;
-        std::memcpy(&bits, &val, sizeof(bits));
-        if (MemoryInline::TryWriteGuestScalar(addr, bits))
-            return;
-    }
-    [[unlikely]] MemoryInline::WriteFloat64Slow(addr, val);
+    uint64_t bits = 0;
+    std::memcpy(&bits, &val, sizeof(bits));
+    if (!MemoryInline::TryWriteGuestScalarCoarse(addr, bits)) [[unlikely]]
+        MemoryInline::WriteGuestFloat64Outlined(addr, val);
 }

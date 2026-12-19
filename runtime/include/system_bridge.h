@@ -80,6 +80,7 @@ private:
 public:
     static void DumpCpuState(const struct CpuContext* cpu);
     static void DumpCpuState(std::ostream& os, const struct CpuContext* cpu);
+    static std::string LayoutPanicControl(const struct CpuContext* cpu);
 
     // Crash-path helpers shared by the centralized reporter in main.cpp.
     // DumpCrashHeuristics prints plain-language "likely cause" hints derived
@@ -88,5 +89,11 @@ public:
     // `mem1Path + ".kamek"`, logging outcomes to `os`.
     static void DumpCrashHeuristics(std::ostream& os, const struct CpuContext* cpu,
                                     const uint32_t* missingGuestTarget);
+    // One sentence about the first guest NULL pointer access of the run, or empty when there was none.
+    static std::string NullDereferenceNote();
     static void WriteGuestMemorySnapshot(std::ostream& os, const std::filesystem::path& mem1Path);
+    // Writes a few KB of guest memory small enough to upload with a crash report: the stack at
+    // r1, the bytes around each guest data pointer in the registers and on that stack, one level
+    // of pointers out of the register objects, and the guest thread list.
+    static void WriteGuestMemoryExcerpts(std::ostream& os, const struct CpuContext* cpu);
 };

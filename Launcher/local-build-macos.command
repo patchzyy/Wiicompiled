@@ -96,10 +96,27 @@ fi
 cc_bin=$(xcrun -f clang 2>/dev/null) || fail 'Apple clang not found; install the Xcode Command Line Tools (xcode-select --install)'
 cxx_bin=$(xcrun -f clang++ 2>/dev/null) || fail 'Apple clang++ not found; install the Xcode Command Line Tools (xcode-select --install)'
 for tool in "$cmake_bin" "$ninja_bin" "$cc_bin" "$cxx_bin" shasum; do command -v "$tool" >/dev/null || fail "required tool not found: $tool"; done
+# A damaged Command Line Tools install keeps clang but loses SDK framework headers, which otherwise
+# only shows up deep into the build when SDL's Objective-C sources compile.
+objc_probe_dir=$(mktemp -d)
+printf '#import <Foundation/Foundation.h>\nint main(void) { return [NSString string].length > 0; }\n' > "$objc_probe_dir/probe.m"
+if ! "$cc_bin" -x objective-c -fsyntax-only -isysroot "$macos_sysroot" -arch "$macos_arch" \
+        -mmacosx-version-min="$macos_deployment_target" "$objc_probe_dir/probe.m" > "$objc_probe_dir/error" 2>&1; then
+    cat "$objc_probe_dir/error" >&2
+    rm -rf "$objc_probe_dir"
+    if [[ "$macos_sysroot" == /Library/Developer/CommandLineTools/* ]]; then
+        fail 'The Xcode Command Line Tools are damaged: the macOS SDK cannot compile Objective-C code. Reinstall them with "sudo rm -rf /Library/Developer/CommandLineTools && xcode-select --install", then try again.'
+    fi
+    fail "The macOS SDK at $macos_sysroot cannot compile Objective-C code. Reinstall Xcode or run \"sudo xcode-select --reset\", then try again."
+fi
+rm -rf "$objc_probe_dir"
 
 assets="$workspace/Assets"; generated="$workspace/generated"
 functions="$generated/functions"; metadata="$generated/base_translation_output.json"; manifest_dir="$workspace/build/base"
 manifest="$manifest_dir/mkwii_base_manifest.json"; shards="$generated/build_shards"
+# Per-step skip records (translator --provenance-file); same layout as LocalBuild.ps1. They live
+# under generated/, so --force-clean-build discards them with everything else.
+step_provenance="$generated/step-provenance"
 native_build="$workspace/native-build-macos-$macos_arch"
 x86_cpu_profile=v3
 if [[ "$macos_arch" == x86_64 ]]; then
@@ -129,10 +146,9 @@ if [[ -n "$translator_bin" ]]; then
 else
     command -v "$dotnet_bin" >/dev/null || fail "required tool not found: $dotnet_bin"
     translator_dll="$workspace/translator/src/Translator.Cli/bin/Release/net8.0/Translator.Cli.dll"
-    if [[ ! -f "$translator_dll" ]]; then
-        step build-translator 'Building the translator'
-        "$dotnet_bin" build "$workspace/translator/src/Translator.Cli/Translator.Cli.csproj" -c Release
-    fi
+    step build-translator 'Building the translator'
+    "$dotnet_bin" build "$workspace/translator/src/Translator.Cli/Translator.Cli.csproj" -c Release
+    assert_file "$translator_dll" 'Translator.Cli.dll'
     translator() { "$dotnet_bin" "$translator_dll" "$@"; }
 fi
 
@@ -169,25 +185,35 @@ if (( reuse_base && builds_retro )); then
         reuse_base=0
     fi
 fi
+# A fresh base-only translation writes the build shards in the same process; reused bases and
+# Retro Rewind builds (whose shards also need translate-mod's output) keep the separate step.
+fuse_build_shards=0; if (( ! reuse_base && ! builds_retro )); then fuse_build_shards=1; fi
 if (( reuse_base )); then
     step reuse-base-translation 'Reusing the completed base translation'
 else
-    rm -f "$translation_provenance"; mkdir -p "$functions" "$manifest_dir"
+    rm -f "$translation_provenance" "$step_provenance/emit-build-shards.json"; mkdir -p "$functions" "$manifest_dir"
+    args=(translate-recursive "$entry_point" --project "$project" --outdir "$functions" --output-metadata "$metadata" --production-source-bundle "$generated/base_translation_sources.bin" --no-function-files --prune-stale --threads "$translator_threads")
+    if (( fuse_build_shards )); then args+=(--emit-build-shards "$shards" --native-source-dir "$workspace/runtime/src"); fi
     step translate-base 'Translating the user-owned base game'
-    translator translate-recursive "$entry_point" --project "$project" --outdir "$functions" --output-metadata "$metadata" --production-source-bundle "$generated/base_translation_sources.bin" --no-function-files --prune-stale --threads "$translator_threads"
+    translator "${args[@]}"
     step emit-base-manifest 'Creating the local base translation manifest'
     translator emit-base-manifest --project "$project" --out "$manifest_dir" --functions-dir "$functions" --translation-output-metadata "$metadata" --region "$region"
     mkw_write_identity "$translation_provenance" TranslationFingerprint "$translation_fingerprint"
 fi
+mkdir -p "$step_provenance"
 if (( builds_retro )); then
-    mod_out="$workspace/build/mods/retro_rewind_full_cpp"; args=(translate-mod --project "$project" --profile retro-rewind --base-manifest "$manifest" --base-translation-output-metadata "$metadata" --code-pul "$retro_root/Binaries/Code.pul" --mod-root "$retro_root" --mod-name 'Retro Rewind' --region "$region" --out "$mod_out" --prefer-cached-inputs --emit-cpp --threads "$translator_threads")
+    mod_out="$workspace/build/mods/retro_rewind_full_cpp"; args=(translate-mod --project "$project" --profile retro-rewind --base-manifest "$manifest" --base-translation-output-metadata "$metadata" --code-pul "$retro_root/Binaries/Code.pul" --mod-root "$retro_root" --mod-name 'Retro Rewind' --region "$region" --out "$mod_out" --prefer-cached-inputs --emit-cpp --threads "$translator_threads" --provenance-file "$step_provenance/translate-mod.json")
     if (( skip_retro_wfc )); then args+=(--skip-retro-wfc); else payload_file=$(mkw_retro_wfc_payload_file "$project") || fail "$project pins no Retro-WFC payload"; offline_payload="$retro_wfc/$payload_file"; assert_file "$offline_payload" 'Offline Retro-WFC payload'; args+=(--retro-wfc-payload "$offline_payload"); fi
     step translate-mod 'Translating Retro Rewind'; translator "${args[@]}"
 fi
-step generate-data-init 'Generating local game data initialization'; translator generate-data-init --project "$project"
-args=(emit-build-shards --project "$project" --base-metadata "$metadata" --base-functions-dir "$functions" --native-source-dir "$workspace/runtime/src" --out "$shards")
-if (( builds_retro )); then args+=(--resolved-profile "$mod_out/resolved_dispatch_profile.json" --retro-cpp-dir "$mod_out/cpp"); fi
-step emit-build-shards 'Preparing native build shards'; translator "${args[@]}"
+step generate-data-init 'Generating local game data initialization'; translator generate-data-init --project "$project" --provenance-file "$step_provenance/generate-data-init.json"
+if (( fuse_build_shards )); then
+    step emit-build-shards 'Native build shards were prepared during translation'
+else
+    args=(emit-build-shards --project "$project" --base-metadata "$metadata" --base-functions-dir "$functions" --native-source-dir "$workspace/runtime/src" --out "$shards" --provenance-file "$step_provenance/emit-build-shards.json")
+    if (( builds_retro )); then args+=(--resolved-profile "$mod_out/resolved_dispatch_profile.json" --retro-cpp-dir "$mod_out/cpp"); fi
+    step emit-build-shards 'Preparing native build shards'; translator "${args[@]}"
+fi
 
 toolchain_provenance="$native_build/toolchain-provenance.json"
 toolchain_fingerprint=$(printf '%s\n' "$(mkw_toolchain_identity "$workspace" "$cc_bin" "$cxx_bin" "$cmake_bin" "$ninja_bin")" "$cc_bin" "$cxx_bin" | mkw_sha256)
@@ -206,7 +232,7 @@ step compile "Compiling ${targets[*]} locally"; "$cmake_bin" --build "$native_bu
 write_build_record() {
     local code_pul_sha=null
     [[ "$2" == retro-rewind ]] && code_pul_sha="\"$(mkw_sha256 "$retro_root/Binaries/Code.pul")\""
-    cat > "$1/local-build.json" <<JSON
+    cat > "$1/local-build.json.tmp" <<JSON
 {
   "SchemaVersion": 1,
   "Profile": "$2",
@@ -217,7 +243,17 @@ write_build_record() {
   "Compiler": "$(clang++ --version | head -1)"
 }
 JSON
+    mv -f "$1/local-build.json.tmp" "$1/local-build.json"
 }
-if [[ "$profile" != retro-rewind ]]; then "$script_dir/macos/publish-app.command" --build-dir "$native_build" --product WiiCompiled --output-dir "${base_output_dir:-$output_dir}" --architecture "$macos_arch" --minimum-system-version "$macos_deployment_target"; write_build_record "${base_output_dir:-$output_dir}" base; fi
-if (( builds_retro )); then "$script_dir/macos/publish-app.command" --build-dir "$native_build" --product RetroRewind --output-dir "$output_dir" --architecture "$macos_arch" --minimum-system-version "$macos_deployment_target"; write_build_record "$output_dir" retro-rewind; fi
+
+publish_product() {
+    local destination=$1 product=$2 profile_name=$3
+    # A cancelled update must not leave the previous Code.pul record beside a new app.
+    rm -f "$destination/local-build.json"
+    "$script_dir/macos/publish-app.command" --build-dir "$native_build" --product "$product" \
+        --output-dir "$destination" --architecture "$macos_arch" --minimum-system-version "$macos_deployment_target"
+    write_build_record "$destination" "$profile_name"
+}
+if [[ "$profile" != retro-rewind ]]; then publish_product "${base_output_dir:-$output_dir}" WiiCompiled base; fi
+if (( builds_retro )); then publish_product "$output_dir" RetroRewind retro-rewind; fi
 printf 'MKWCBUILD:OUTPUT=%s\n' "$output_dir"

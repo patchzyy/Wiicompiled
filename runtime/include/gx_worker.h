@@ -1,5 +1,7 @@
 #pragma once
 
+#include "perf_stats.h"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -15,14 +17,20 @@ namespace GxWorker {
 namespace detail {
 inline constexpr size_t kAlign = 16;
 
-extern std::atomic<bool> g_active;
+// Both threads poll these flags. Keep the whole line free of per-command writes.
+struct alignas(64) WorkerFlags {
+    std::atomic<bool> active{false};
+    std::atomic<bool> stop{false};
+    std::atomic<bool> abandon{false};
+    std::atomic<bool> exited{false};
+};
+inline constinit WorkerFlags g_flags;
+inline constexpr auto& g_active = g_flags.active;
 extern constinit thread_local bool t_onWorker;
 extern constinit thread_local int t_inlineDepth;
-extern bool g_fifoPending;
 
 void* Reserve(size_t payloadSize, void (*run)(void*));
 void Commit();
-void FlushFifo();
 } // namespace detail
 
 // Starts the worker unless [video] gx_worker disables it. Call once Aurora is up.
@@ -42,9 +50,6 @@ template <typename F>
 void Submit(F&& fn) {
     using Fn = std::decay_t<F>;
     static_assert(alignof(Fn) <= detail::kAlign, "over-aligned GX command");
-    if (detail::g_fifoPending) {
-        detail::FlushFifo();
-    }
     void* storage = detail::Reserve(sizeof(Fn), [](void* p) {
         struct Destroy {
             Fn* f;
@@ -74,17 +79,17 @@ void FifoBurst(const uint8_t* data, uint32_t sizeBytes);
 // Called about every millisecond while the game thread waits in Sync.
 void SetWaitCallback(void (*callback)());
 
-// Blocks until every recorded command has executed.
-void Sync();
+// Blocks until every recorded command has executed; MKW_PERF_STATS attributes the wait to site.
+void Sync(PerfStats::WaitSite site = PerfStats::WaitSite::Other);
 
 // GX entry points run inline on the game thread while inside (after a Sync), for work whose
 // results the guest needs immediately.
-void BeginInline();
+void BeginInline(PerfStats::WaitSite site = PerfStats::WaitSite::Other);
 void EndInline();
 
 class InlineScope {
 public:
-    InlineScope() { BeginInline(); }
+    explicit InlineScope(PerfStats::WaitSite site = PerfStats::WaitSite::Other) { BeginInline(site); }
     ~InlineScope() { EndInline(); }
     InlineScope(const InlineScope&) = delete;
     InlineScope& operator=(const InlineScope&) = delete;
@@ -110,5 +115,6 @@ public:
         }                                                                                          \
     } while (false)
 
-// Runs the rest of the enclosing function on this thread once the worker has caught up.
-#define GX_SYNC_INLINE() GxWorker::InlineScope gxInlineScope_
+// Runs the rest of the enclosing function on this thread once the worker has caught up. Takes an
+// optional PerfStats::WaitSite for the catch-up wait.
+#define GX_SYNC_INLINE(...) GxWorker::InlineScope gxInlineScope_{__VA_ARGS__}

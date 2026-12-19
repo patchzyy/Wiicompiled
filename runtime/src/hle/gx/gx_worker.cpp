@@ -6,6 +6,7 @@
 
 #include <dolphin/gx/GXAurora.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -13,7 +14,6 @@
 #include <cstring>
 #include <memory>
 #include <thread>
-#include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -27,10 +27,8 @@ void GxWorkerReplayFifoBurst(const uint8_t* data, uint32_t sizeBytes);
 
 namespace GxWorker {
 namespace detail {
-std::atomic<bool> g_active{false};
 constinit thread_local bool t_onWorker = false;
 constinit thread_local int t_inlineDepth = 0;
-bool g_fifoPending = false;
 } // namespace detail
 
 namespace {
@@ -45,28 +43,64 @@ static_assert(sizeof(Header) == kHeaderSize);
 constexpr size_t kCapacity = size_t{8} << 20;
 // How long the worker keeps polling before it sleeps; recording arrives in bursts and each wake-up
 // costs the game thread a lock and notify.
-constexpr auto kIdleSpin = std::chrono::microseconds{50};
+constexpr auto kIdleSpin = std::chrono::microseconds{15};
+// Pause batch between clock reads while idle polling.
+constexpr int kIdleSpinBatch = 128;
 constexpr size_t kFifoFlushBytes = 8 * 1024;
 constexpr uint8_t kFifoBurstTag = 0xB0;
 
-uint8_t* g_ring = nullptr;
-uint64_t g_write = 0;
-std::atomic<uint64_t> g_head{0};
-std::atomic<uint64_t> g_tail{0};
-std::atomic<bool> g_consumerWaiting{false};
 constexpr uint64_t kNotWaiting = ~uint64_t{0};
-// Publish the required tail before rechecking it under g_tailMutex.
-std::atomic<uint64_t> g_waitTarget{kNotWaiting};
-std::mutex g_headMutex;
-std::condition_variable g_headCv;
-std::mutex g_tailMutex;
-std::condition_variable g_tailCv;
+} // namespace
+
+namespace detail {
+// Isolate the producer cursor, worker polling, and wait state on separate cache lines.
+// External linkage keeps the optimizer from splitting the aggregate and reusing its padding.
+struct RingState {
+    // Producer only; the worker reads ring once when it starts.
+    alignas(64) uint8_t* ring = nullptr;
+    uint64_t write = 0;
+    // The last write position handed to the worker. Publishing every record kept the head line
+    // bouncing between the game thread and the polling worker.
+    uint64_t published = 0;
+    // Bytes up to this position are both free and before the next wrap.
+    uint64_t contiguousEnd = kCapacity;
+    // Pending FIFO span in the ring. write stays at its header until FlushFifo.
+    size_t fifoUsed = 0;
+    uint8_t* fifoBytes = nullptr;
+    alignas(64) std::atomic<uint64_t> head{0};
+    alignas(64) std::atomic<uint64_t> tail{0};
+    alignas(64) std::atomic<bool> consumerWaiting{false};
+    // Publish the required tail before rechecking it under tailMutex.
+    alignas(64) std::atomic<uint64_t> waitTarget{kNotWaiting};
+    alignas(64) std::mutex headMutex;
+    std::condition_variable headCv;
+    alignas(64) std::mutex tailMutex;
+    std::condition_variable tailCv;
+};
+
+RingState g_ringState;
+} // namespace detail
+
+namespace {
+constexpr uint8_t*& g_ring = detail::g_ringState.ring;
+constexpr uint64_t& g_write = detail::g_ringState.write;
+constexpr uint64_t& g_published = detail::g_ringState.published;
+constexpr uint64_t& g_contiguousEnd = detail::g_ringState.contiguousEnd;
+constexpr size_t& g_fifoUsed = detail::g_ringState.fifoUsed;
+constexpr uint8_t*& g_fifoBytes = detail::g_ringState.fifoBytes;
+constexpr std::atomic<uint64_t>& g_head = detail::g_ringState.head;
+constexpr std::atomic<uint64_t>& g_tail = detail::g_ringState.tail;
+constexpr std::atomic<bool>& g_consumerWaiting = detail::g_ringState.consumerWaiting;
+constexpr std::atomic<uint64_t>& g_waitTarget = detail::g_ringState.waitTarget;
+constexpr std::mutex& g_headMutex = detail::g_ringState.headMutex;
+constexpr std::condition_variable& g_headCv = detail::g_ringState.headCv;
+constexpr std::mutex& g_tailMutex = detail::g_ringState.tailMutex;
+constexpr std::condition_variable& g_tailCv = detail::g_ringState.tailCv;
 void (*g_waitCallback)() = nullptr;
-std::atomic<bool> g_stop{false};
-std::atomic<bool> g_abandon{false};
-std::atomic<bool> g_exited{false};
+constexpr auto& g_stop = detail::g_flags.stop;
+constexpr auto& g_abandon = detail::g_flags.abandon;
+constexpr auto& g_exited = detail::g_flags.exited;
 std::thread* g_thread = nullptr;
-std::vector<uint8_t> g_fifoBytes;
 
 #if defined(MKW_GX_WORKER_TESTING)
 bool g_testEnabled = true;
@@ -97,12 +131,9 @@ void WaitTailBriefly(std::unique_lock<std::mutex>& lock) {
 #endif
 }
 
-// Producer-only: the last write position handed to the worker. Publishing every record kept the
-// head cache line bouncing between the game thread and the polling worker.
-uint64_t g_published = 0;
 constexpr uint64_t kPublishBytes = 2048;
 
-void Publish() {
+[[gnu::noinline]] void Publish() {
     if (g_published == g_write) {
         return;
     }
@@ -114,20 +145,20 @@ void Publish() {
     }
 }
 
-void WaitForTail(uint64_t minTail, bool service) {
+void WaitForTail(uint64_t minTail, bool service, PerfStats::WaitSite site) {
     if (g_tail.load(std::memory_order_acquire) >= minTail) {
         return;
     }
     Publish();
     {
-        PerfStats::WaitScope wait;
+        PerfStats::WaitScope wait{site};
         for (int spin = 0; spin < 256 && g_tail.load(std::memory_order_acquire) < minTail; ++spin) {
             CpuRelax();
         }
     }
     while (g_tail.load(std::memory_order_acquire) < minTail) {
         {
-            PerfStats::WaitScope wait;
+            PerfStats::WaitScope wait{site};
             std::unique_lock lock{g_tailMutex};
             g_waitTarget.store(minTail, std::memory_order_seq_cst);
 #if defined(MKW_GX_WORKER_TESTING)
@@ -152,20 +183,15 @@ void WaitForTail(uint64_t minTail, bool service) {
     }
 }
 
-// Producer-only copy of a tail already observed; avoids reading the worker-written line per record.
-uint64_t g_tailSeen = 0;
-
-void WaitForSpace(size_t bytes) {
-    if (g_write + bytes > kCapacity) {
-        const uint64_t minTail = g_write + bytes - kCapacity;
-        if (g_tailSeen >= minTail) {
-            return;
-        }
-        g_tailSeen = g_tail.load(std::memory_order_acquire);
-        if (g_tailSeen < minTail) {
-            WaitForTail(minTail, false);
-        }
+// Returns the first position not yet known to be free.
+uint64_t WaitForSpace(size_t bytes) {
+    const uint64_t end = g_write + bytes;
+    const uint64_t freeEnd = g_tail.load(std::memory_order_acquire) + kCapacity;
+    if (freeEnd < end) {
+        WaitForTail(end - kCapacity, false, PerfStats::WaitSite::GxRingBackpressure);
+        return end;
     }
+    return freeEnd;
 }
 
 void ReplayFifo(void* payload) {
@@ -198,6 +224,19 @@ void ReplayFifo(void* payload) {
     }
 }
 
+// Stores the tail before reading the wait target; WaitForTail does the reverse, so one side always
+// sees the other.
+void PublishTail(uint64_t tail) {
+    g_tail.store(tail, std::memory_order_seq_cst);
+    if (tail >= g_waitTarget.load(std::memory_order_seq_cst)) {
+        std::lock_guard lock{g_tailMutex};
+#if defined(MKW_GX_WORKER_TESTING)
+        g_testNotifications.fetch_add(1, std::memory_order_relaxed);
+#endif
+        g_tailCv.notify_all();
+    }
+}
+
 void WorkerMain() {
     detail::t_onWorker = true;
     struct SignalExit {
@@ -211,13 +250,14 @@ void WorkerMain() {
 #if defined(_WIN32)
     SetThreadDescription(GetCurrentThread(), L"GX worker");
 #endif
+    uint8_t* const ring = g_ring;
     uint64_t tail = g_tail.load(std::memory_order_relaxed);
     for (;;) {
         uint64_t head = g_head.load(std::memory_order_acquire);
         if (head == tail) {
             const auto spinUntil = std::chrono::steady_clock::now() + kIdleSpin;
             while (head == tail) {
-                for (int spin = 0; spin < 64 && head == tail; ++spin) {
+                for (int spin = 0; spin < kIdleSpinBatch && head == tail; ++spin) {
                     CpuRelax();
                     head = g_head.load(std::memory_order_acquire);
                 }
@@ -242,9 +282,10 @@ void WorkerMain() {
         }
         while (tail != head) {
             if (g_abandon.load(std::memory_order_acquire)) {
+                PublishTail(tail);
                 return;
             }
-            uint8_t* record = g_ring + tail % kCapacity;
+            uint8_t* record = ring + tail % kCapacity;
             const Header* header = reinterpret_cast<const Header*>(record);
             if (header->run != nullptr) {
                 try {
@@ -256,14 +297,7 @@ void WorkerMain() {
                 }
             }
             tail += header->size;
-            g_tail.store(tail, std::memory_order_seq_cst);
-            if (tail >= g_waitTarget.load(std::memory_order_seq_cst)) {
-                std::lock_guard lock{g_tailMutex};
-#if defined(MKW_GX_WORKER_TESTING)
-                g_testNotifications.fetch_add(1, std::memory_order_relaxed);
-#endif
-                g_tailCv.notify_all();
-            }
+            PublishTail(tail);
 #if defined(MKW_GX_WORKER_TESTING)
             if (g_testAcknowledgeRecord) {
                 g_testAcknowledgeRecord = false;
@@ -276,8 +310,7 @@ void WorkerMain() {
 } // namespace
 
 namespace detail {
-void* Reserve(size_t payloadSize, void (*run)(void*)) {
-    const size_t total = kHeaderSize + AlignUp(payloadSize);
+[[gnu::noinline]] static uint8_t* ReserveSpaceSlow(size_t total) {
     if (total > kCapacity) {
         RT_LOGF(RT_TAG_GX, "GX worker command of %zu bytes exceeds the ring\n", total);
         std::abort();
@@ -294,12 +327,15 @@ void* Reserve(size_t payloadSize, void (*run)(void*)) {
         Commit();
         offset = 0;
     }
-    WaitForSpace(total);
-    auto* header = reinterpret_cast<Header*>(g_ring + offset);
-    header->run = run;
-    header->size = static_cast<uint32_t>(total);
-    g_write += total;
-    return g_ring + offset + kHeaderSize;
+    g_contiguousEnd = std::min(g_write + kCapacity - offset, WaitForSpace(total));
+    return g_ring + offset;
+}
+
+static uint8_t* ReserveSpace(size_t total) {
+    if (total > g_contiguousEnd - g_write) [[unlikely]] {
+        return ReserveSpaceSlow(total);
+    }
+    return g_ring + g_write % kCapacity;
 }
 
 // Anything that waits on the worker publishes first (WaitForTail), so batching here only delays it.
@@ -309,61 +345,91 @@ void Commit() {
     }
 }
 
-void FlushFifo() {
-    g_fifoPending = false;
-    if (g_fifoBytes.empty()) {
+static void BeginFifo(size_t bytes) {
+    // A final scalar (tag + word) can cross the flush threshold by four bytes.
+    const size_t capacity = std::max(bytes, kFifoFlushBytes + sizeof(uint32_t));
+    auto* record = ReserveSpace(kHeaderSize + AlignUp(sizeof(uint32_t) + capacity));
+    g_fifoBytes = record + kHeaderSize + sizeof(uint32_t);
+}
+
+[[gnu::noinline]] static void FlushFifo() {
+    if (g_fifoUsed == 0) {
         return;
     }
-    const uint32_t size = static_cast<uint32_t>(g_fifoBytes.size());
-    void* payload = Reserve(sizeof(size) + size, &ReplayFifo);
+    const uint32_t size = static_cast<uint32_t>(g_fifoUsed);
+    auto* payload = g_fifoBytes - sizeof(size);
+    auto* header = reinterpret_cast<Header*>(payload - kHeaderSize);
+    header->run = &ReplayFifo;
+    header->size = static_cast<uint32_t>(kHeaderSize + AlignUp(sizeof(size) + size));
     std::memcpy(payload, &size, sizeof(size));
-    std::memcpy(static_cast<uint8_t*>(payload) + sizeof(size), g_fifoBytes.data(), size);
-    g_fifoBytes.clear();
+    g_write += header->size;
+    g_fifoUsed = 0;
     Commit();
+}
+
+void* Reserve(size_t payloadSize, void (*run)(void*)) {
+    if (g_fifoUsed != 0) {
+        FlushFifo();
+    }
+    const size_t total = kHeaderSize + AlignUp(payloadSize);
+    auto* record = ReserveSpace(total);
+    auto* header = reinterpret_cast<Header*>(record);
+    header->run = run;
+    header->size = static_cast<uint32_t>(total);
+    g_write += total;
+    return record + kHeaderSize;
 }
 } // namespace detail
 
 void FifoWrite(uint32_t value, uint32_t sizeBytes) {
-    const size_t at = g_fifoBytes.size();
-    g_fifoBytes.resize(at + 1 + sizeof(value));
-    g_fifoBytes[at] = static_cast<uint8_t>(sizeBytes);
-    std::memcpy(g_fifoBytes.data() + at + 1, &value, sizeof(value));
-    detail::g_fifoPending = true;
-    if (g_fifoBytes.size() >= kFifoFlushBytes) {
+    const size_t used = g_fifoUsed;
+    if (used == 0) [[unlikely]] {
+        detail::BeginFifo(0);
+    }
+    uint8_t* out = g_fifoBytes + used;
+    out[0] = static_cast<uint8_t>(sizeBytes);
+    std::memcpy(out + 1, &value, sizeof(value));
+    g_fifoUsed = used + 1 + sizeof(value);
+    if (g_fifoUsed >= kFifoFlushBytes) [[unlikely]] {
         detail::FlushFifo();
     }
 }
 
 void FifoBurst(const uint8_t* data, uint32_t sizeBytes) {
-    const size_t at = g_fifoBytes.size();
-    g_fifoBytes.resize(at + 1 + sizeof(sizeBytes) + sizeBytes);
-    g_fifoBytes[at] = kFifoBurstTag;
-    std::memcpy(g_fifoBytes.data() + at + 1, &sizeBytes, sizeof(sizeBytes));
-    std::memcpy(g_fifoBytes.data() + at + 1 + sizeof(sizeBytes), data, sizeBytes);
-    detail::g_fifoPending = true;
-    if (g_fifoBytes.size() >= kFifoFlushBytes) {
+    const size_t bytes = 1 + sizeof(sizeBytes) + sizeBytes;
+    if (g_fifoUsed + bytes > kFifoFlushBytes) {
+        detail::FlushFifo();
+    }
+    const size_t used = g_fifoUsed;
+    if (used == 0) {
+        detail::BeginFifo(bytes);
+    }
+    uint8_t* out = g_fifoBytes + used;
+    out[0] = kFifoBurstTag;
+    std::memcpy(out + 1, &sizeBytes, sizeof(sizeBytes));
+    std::memcpy(out + 1 + sizeof(sizeBytes), data, sizeBytes);
+    g_fifoUsed = used + bytes;
+    if (g_fifoUsed >= kFifoFlushBytes) {
         detail::FlushFifo();
     }
 }
 
-void Sync() {
+void Sync(PerfStats::WaitSite site) {
     if (!Active() || detail::t_onWorker) {
         return;
     }
     // Guest callbacks serviced while waiting can record more work.
     do {
-        if (detail::g_fifoPending) {
-            detail::FlushFifo();
-        }
-        WaitForTail(g_write, true);
-    } while (detail::g_fifoPending || g_tail.load(std::memory_order_acquire) != g_write);
+        detail::FlushFifo();
+        WaitForTail(g_write, true, site);
+    } while (g_fifoUsed != 0 || g_tail.load(std::memory_order_acquire) != g_write);
 }
 
 void SetWaitCallback(void (*callback)()) { g_waitCallback = callback; }
 
-void BeginInline() {
+void BeginInline(PerfStats::WaitSite site) {
     if (detail::t_inlineDepth == 0 && Active() && !detail::t_onWorker) {
-        Sync();
+        Sync(site);
     }
     ++detail::t_inlineDepth;
 }
@@ -386,7 +452,6 @@ void Start() {
     if (g_ring == nullptr) {
         g_ring = static_cast<uint8_t*>(::operator new(kCapacity, std::align_val_t{64}));
     }
-    g_fifoBytes.reserve(kFifoFlushBytes + 4096);
     g_waitTarget.store(kNotWaiting, std::memory_order_relaxed);
     g_stop.store(false, std::memory_order_relaxed);
     g_abandon.store(false, std::memory_order_relaxed);

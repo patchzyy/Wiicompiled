@@ -39,6 +39,18 @@ while (($#)); do
 done
 [[ "$install_location" == user || "$install_location" == applications ]] || fail '--install-location must be user or applications'
 
+# Keep this inode outside Setup and BuildWorkspace; never unlink it. Darwin's
+# flock is shared by inherited descriptors and released when the last user exits.
+mkdir -p "$HOME/Library/Application Support/WiiCompiled"
+exec 9>>"$HOME/Library/Application Support/WiiCompiled/.setup.lock"
+/usr/bin/perl -MFcntl=:flock -e '
+    open(my $lock, ">&=9") or die "WiiCompiled setup: cannot open lock: $!\n";
+    flock($lock, LOCK_EX | LOCK_NB) or do {
+        print STDERR "WiiCompiled setup: another setup or game is running; try again when it exits.\n";
+        exit 75;
+    };
+'
+
 host_arch=$(uname -m)
 case "$host_arch" in arm64|x86_64) ;; *) fail "unsupported macOS architecture: $host_arch" ;; esac
 # Same x86-64-v2 check as runtime/src/host_cpu_baseline.cpp, before anything is built;
@@ -98,11 +110,12 @@ for tool in "$nodtool" "$translator" "$cmake_bin" "$ninja_bin"; do
 done
 
 mkdir -p "$support_root" "$products"
+# shellcheck source=../build-cache.sh
+source "$workspace_source/Launcher/build-cache.sh"
+mkw_lock_disc_assets "$workspace/Assets"
 "$resources/sync-workspace.command" "$workspace_source" "$workspace"
 
 # The extracted disc decides the release, and with it the region's Retro-WFC payload.
-# shellcheck source=../build-cache.sh
-source "$workspace/Launcher/build-cache.sh"
 "$workspace/Launcher/macos/extract-disc.command" --workspace "$workspace" --game "$game" \
     --assets-dir "$workspace/Assets" --nodtool "$nodtool"
 project=$(mkw_resolve_project "$workspace" "$workspace/Assets") || fail 'the extracted game cannot be built'

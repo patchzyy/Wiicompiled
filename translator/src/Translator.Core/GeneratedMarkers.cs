@@ -109,6 +109,9 @@ public static partial class GeneratedMarkers
     [GeneratedRegex(@"PPC_NATIVE_OVERRIDE(?<void>_VOID)?\s*\(\s*(?<address>[0-9A-Fa-f]{8})\s*,\s*(?<symbol>[A-Za-z_][A-Za-z0-9_]*)\s*,?\s*(?<tail>[^;]*?)\);", RegexOptions.CultureInvariant | RegexOptions.Singleline)]
     public static partial Regex NativeOverrideSignaturePattern();
 
+    [GeneratedRegex(@"^[ \t]*MKW_KNOWN_(?<kind>[A-Z0-9_]+)\(\s*(?<address>[0-9A-Fa-f]{8})\s*,\s*(?<symbol>[A-Za-z_][A-Za-z0-9_]*)\s*(?:,(?<args>[^;\r\n]*))?\);", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
+    public static partial Regex KnownNativeCallPattern();
+
     /// <summary>
     /// The void-stub form read for its declared host parameter list, which is
     /// what the void-stub ABI provider infers argument registers from.

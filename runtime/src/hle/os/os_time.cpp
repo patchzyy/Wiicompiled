@@ -7,33 +7,12 @@
 #include <cstdint>
 #include <iostream>
 
-namespace {
-// Read the 64-bit time base the way the SDK does: retry until the upper word is
-// unchanged across the lower-word read, so a rollover in between is never
-// observed as a jump.
-void ReadTimeBaseRegisters(uint32_t& outHi, uint32_t& outLo)
-{
-    while (true) {
-        const uint32_t hi1 = PPC_Mftbu();
-        const uint32_t lo = PPC_Mftb();
-        const uint32_t hi2 = PPC_Mftbu();
-        if (hi1 == hi2) {
-            outHi = hi1;
-            outLo = lo;
-            return;
-        }
-    }
-}
-} // namespace
-
+// The host time base is one 64-bit value, so a single read is already the consistent pair the
+// SDK's mftbu/mftb/mftbu retry loop produces, without its three clock reads.
 namespace OsHleInternal {
 uint64_t ReadSystemTime()
 {
-    uint32_t hi1 = 0;
-    uint32_t lo = 0;
-    ReadTimeBaseRegisters(hi1, lo);
-
-    const uint64_t timeBase = (static_cast<uint64_t>(hi1) << 32) | lo;
+    const uint64_t timeBase = PPC_ReadTimeBase();
     const uint32_t baseHi = ::Memory::Read32(0x800030D8u);
     const uint32_t baseLo = ::Memory::Read32(0x800030DCu);
     const uint64_t base = (static_cast<uint64_t>(baseHi) << 32) | baseLo;
@@ -48,11 +27,9 @@ extern "C" void OS__GetTime_HLE(CpuContext* ctx)
         return;
     }
 
-    uint32_t hi = 0;
-    uint32_t lo = 0;
-    ReadTimeBaseRegisters(hi, lo);
-    ctx->gpr[3] = hi;
-    ctx->gpr[4] = lo;
+    const uint64_t timeBase = PPC_ReadTimeBase();
+    ctx->gpr[3] = static_cast<uint32_t>(timeBase >> 32);
+    ctx->gpr[4] = static_cast<uint32_t>(timeBase);
 }
 
 PPC_NATIVE_OVERRIDE_VOID(801AAD5C, OS__GetTime_HLE, (CpuContext* ctx), (ctx));
@@ -69,7 +46,7 @@ extern "C" uint32_t OS____GetSystemTime_801aad7c(uint32_t /*r3_hi*/, uint32_t /*
         now = ReadSystemTime();
     } catch (const ::Memory::AccessViolation& e) {
         LogMemoryError(RT_TAG_OS, "OS____GetSystemTime_801aad7c", e);
-        now = (static_cast<uint64_t>(PPC_Mftbu()) << 32) | PPC_Mftb();
+        now = PPC_ReadTimeBase();
     }
     const uint32_t hi = static_cast<uint32_t>(now >> 32);
     const uint32_t lo = static_cast<uint32_t>(now & 0xFFFFFFFFu);

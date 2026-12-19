@@ -168,7 +168,11 @@ public static class RuntimeNativeGuestEffectAnalyzer
             gprRead, gprWrite, gprWrite,
             fprRead, fprWrite, fprWrite,
             0, 0, false, false, false, false, false, false,
-            typedBoundaryFlags, Array.Empty<uint>());
+            typedBoundaryFlags, Array.Empty<uint>())
+        {
+            HasNativeGprSignature = typedBoundaryFlags == GuestCallBoundaryFlags.None &&
+                                    fprRead == 0 && !returnsFloat && gpr <= 11
+        };
         return true;
     }
 

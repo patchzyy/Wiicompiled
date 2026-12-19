@@ -30,7 +30,7 @@ internal static class InputValidation
         var result = await ProcessRunner.RunAsync(nodTool,
             ["info", Path.GetFullPath(gamePath)], null, cancellationToken);
         if (result.ExitCode != 0)
-            throw new InvalidDataException("nodtool could not read this disc image. " + result.CombinedOutput.Trim());
+            throw NodToolFailure.Create("nodtool could not read this disc image.", result.CombinedOutput, gamePath);
 
         var info = NodToolInfoParser.Parse(result.StandardOutput);
         return new DiscHeader
@@ -105,11 +105,13 @@ internal static class ProcessRunner
 {
     /// <summary>Runs a redirected child process to completion. <paramref name="configure"/> sets up a
     /// working directory or scrubbed environment; <paramref name="capture"/> is off for callers that only
-    /// forward output live, so a build's output isn't buffered in memory for nobody to read.</summary>
+    /// forward output live, so a build's output isn't buffered in memory for nobody to read.
+    /// <paramref name="errorOutput"/> receives standard error separately; without it both streams go
+    /// to <paramref name="output"/>. Lines arrive in order within a stream, never across the two.</summary>
     public static async Task<ProcessResult> RunAsync(string executable, IReadOnlyList<string> arguments,
         Action<string>? output, CancellationToken cancellationToken,
         Action<ProcessStartInfo>? configure = null, bool capture = true,
-        Action<Exception>? onTerminationFailure = null)
+        Action<Exception>? onTerminationFailure = null, Action<string>? errorOutput = null)
     {
         var info = new ProcessStartInfo
         {
@@ -126,17 +128,39 @@ internal static class ProcessRunner
         var stdout = new List<string>();
         var stderr = new List<string>();
         process.OutputDataReceived += (_, e) => { if (e.Data is not null) { if (capture) stdout.Add(e.Data); output?.Invoke(e.Data); } };
-        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) { if (capture) stderr.Add(e.Data); output?.Invoke(e.Data); } };
+        errorOutput ??= output;
+        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) { if (capture) stderr.Add(e.Data); errorOutput?.Invoke(e.Data); } };
         if (!process.Start()) throw new InvalidOperationException($"Could not start {executable}.");
+        using var job = TryContain(process);
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
-        await WaitForExitAsync(process, cancellationToken, onTerminationFailure);
+        await WaitForExitAsync(process, cancellationToken, onTerminationFailure, job);
         return new ProcessResult(process.ExitCode, string.Join(Environment.NewLine, stdout),
             string.Join(Environment.NewLine, stderr));
     }
 
+    /// <summary>
+    /// Puts the child in its own kill-on-close job as soon as it starts, so the processes it starts
+    /// die with the run or the setup. Without a job the tree kill on cancel is the only cleanup.
+    /// </summary>
+    private static ProcessJob? TryContain(Process process)
+    {
+        ProcessJob? job = null;
+        try
+        {
+            job = ProcessJob.Create();
+            job.Add(process);
+            return job;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            job?.Dispose();
+            return null;
+        }
+    }
+
     public static async Task WaitForExitAsync(Process process, CancellationToken cancellationToken,
-        Action<Exception>? onTerminationFailure = null)
+        Action<Exception>? onTerminationFailure = null, ProcessJob? job = null)
     {
         try
         {
@@ -147,6 +171,16 @@ internal static class ProcessRunner
             try
             {
                 if (!process.HasExited) process.Kill(entireProcessTree: true);
+            }
+            catch (Exception ex)
+            {
+                onTerminationFailure?.Invoke(ex);
+            }
+            // The tree kill misses descendants whose parent already exited; they can hold the output
+            // pipes open (so the wait below never ends) and keep build files locked.
+            try
+            {
+                job?.Terminate();
             }
             catch (Exception ex)
             {

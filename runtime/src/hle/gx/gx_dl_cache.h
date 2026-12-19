@@ -212,12 +212,12 @@ const Record* Probe(BoundedCache<Record>& cache, DisplayListBytes& list, uint32_
         record->layoutHash != layoutHash) {
         return nullptr;
     }
-    if (record->streamIsSource) {
-        // Submit the owned copy after comparison, even if the guest rewrites the list again.
-        if (list.SourceDigest() != record->contentDigest) return nullptr;
-    } else if (!GxGuestWrite::CanSkipDigest(record->writeGeneration, writeGeneration) &&
-               list.Digest() != record->contentDigest) {
-        return nullptr;
+    // While no write notification has landed on the list since the record was last validated, its
+    // bytes are unchanged and need no digest. A source record compares the live bytes and submits
+    // its owned copy, so a rewrite after the comparison cannot reach the GPU.
+    if (!GxGuestWrite::CanSkipDigest(record->writeGeneration, writeGeneration)) {
+        const uint64_t digest = record->streamIsSource ? list.SourceDigest() : list.Digest();
+        if (digest != record->contentDigest) return nullptr;
     }
     record->writeGeneration = writeGeneration;
     cache.Touch(key);

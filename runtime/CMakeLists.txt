@@ -8,7 +8,10 @@ if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING
         "Minimum macOS version supported by WiiCompiled" FORCE)
 endif()
-project(mkw_recompiled)
+# C is enabled below only where something is actually compiled as C: a Windows build against the
+# precompiled package has no C sources, and detecting the compiler a second time is ~1 s of
+# every fresh install's configure.
+project(mkw_recompiled LANGUAGES CXX)
 
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "WiiCompiled requires a 64-bit Clang toolchain")
@@ -42,6 +45,11 @@ else()
         "WiiCompiled supports 64-bit LLVM-MinGW Clang on Windows, native Linux x86_64/aarch64, or Apple Clang on macOS x86_64/arm64")
 endif()
 
+if(NOT (MKW_PLATFORM_WINDOWS AND MKW_NATIVE_PREBUILT_DIR))
+    # libco (Linux, Intel macOS), and aurora, its dependencies and mbedtls when built from source.
+    enable_language(C)
+endif()
+
 if(MKW_PLATFORM_WINDOWS)
     # CMake and Ninja write response files with Windows quoting, but clang tokenizes them with
     # POSIX rules by default, where a bare apostrophe in a path opens a quoted span.
@@ -62,6 +70,27 @@ set_property(CACHE MKW_X86_CPU_PROFILE PROPERTY STRINGS v2 v3)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" AND
    NOT MKW_X86_CPU_PROFILE MATCHES "^(v2|v3)$")
     message(FATAL_ERROR "MKW_X86_CPU_PROFILE must be v2 or v3 (got '${MKW_X86_CPU_PROFILE}')")
+endif()
+# Experimental: translated shards alone may target a higher profile than the runtime and the
+# prebuilt archive, which keep MKW_X86_CPU_PROFILE. The startup guard then checks the higher one.
+set(MKW_TRANSLATED_X86_CPU_PROFILE "inherit" CACHE STRING
+    "x86-64 CPU profile for translated shards only (inherit, v2, v3 or v4)")
+set_property(CACHE MKW_TRANSLATED_X86_CPU_PROFILE PROPERTY STRINGS inherit v2 v3 v4)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" AND
+   NOT MKW_TRANSLATED_X86_CPU_PROFILE MATCHES "^(inherit|v2|v3|v4)$")
+    message(FATAL_ERROR
+        "MKW_TRANSLATED_X86_CPU_PROFILE must be inherit, v2, v3 or v4 (got '${MKW_TRANSLATED_X86_CPU_PROFILE}')")
+endif()
+if(MKW_TRANSLATED_X86_CPU_PROFILE STREQUAL "inherit")
+    set(MKW_TRANSLATED_X86_PROFILE "${MKW_X86_CPU_PROFILE}")
+else()
+    set(MKW_TRANSLATED_X86_PROFILE "${MKW_TRANSLATED_X86_CPU_PROFILE}")
+endif()
+# The profile names order lexically, so the guard checks the higher of the two.
+if(MKW_TRANSLATED_X86_PROFILE STRGREATER MKW_X86_CPU_PROFILE)
+    set(MKW_HOST_GUARD_X86_PROFILE "${MKW_TRANSLATED_X86_PROFILE}")
+else()
+    set(MKW_HOST_GUARD_X86_PROFILE "${MKW_X86_CPU_PROFILE}")
 endif()
 
 set(MKW_SETUP_VERSION "" CACHE STRING "WiiCompiled version recorded in the runtime log")
@@ -293,9 +322,44 @@ else()
 
     # MinGW/WSL can choke on SDL precompiled headers; disable PCH for aurora/SDL.
     set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON)
+    if(APPLE)
+        # Some Apple libc++ releases still gate jthread behind the experimental library.
+        set(thread_probe [=[
+            #include <thread>
+            #include <stop_token>
+            int main() {
+                std::jthread worker([](std::stop_token token) {
+                    std::stop_callback wake(token, [] {});
+                });
+                worker.request_stop();
+            }
+        ]=])
+        try_compile(has_jthread SOURCE_FROM_CONTENT probe.cpp "${thread_probe}"
+            CXX_STANDARD 20 NO_CACHE)
+        if(NOT has_jthread)
+            # Test the header-only implementation without requiring a separate libc++experimental.
+            try_compile(has_experimental_jthread SOURCE_FROM_CONTENT probe.cpp "${thread_probe}"
+                CXX_STANDARD 20 COMPILE_DEFINITIONS -D_LIBCPP_ENABLE_EXPERIMENTAL NO_CACHE)
+            if(NOT has_experimental_jthread)
+                message(FATAL_ERROR "Aurora requires C++20 std::jthread and std::stop_token. Update Xcode or the Command Line Tools and select the updated toolchain with xcode-select.")
+            endif()
+        endif()
+    endif()
+
     # Isolate aurora build products to a subdirectory under the main build dir.
     add_subdirectory(${MKW_AURORA_DIR} ${CMAKE_BINARY_DIR}/aurora-build EXCLUDE_FROM_ALL)
     set(CMAKE_DISABLE_PRECOMPILE_HEADERS OFF)
+    if(APPLE AND NOT has_jthread)
+        target_compile_definitions(aurora_core PRIVATE _LIBCPP_ENABLE_EXPERIMENTAL)
+        if(TARGET aurora_gx)
+            target_compile_definitions(aurora_gx PRIVATE _LIBCPP_ENABLE_EXPERIMENTAL)
+        endif()
+        # Aurora tests also compile worker sources directly.
+        if(TARGET render_worker_tests)
+            set_property(DIRECTORY "${MKW_AURORA_DIR}/tests" APPEND PROPERTY
+                COMPILE_DEFINITIONS _LIBCPP_ENABLE_EXPERIMENTAL)
+        endif()
+    endif()
 
     # Keep upstream Aurora split: several sources intentionally use file-local
     # names that collide under this repo's aggressive unity build settings.
@@ -374,7 +438,12 @@ set(MKW_CPU_BASELINE_SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/host_cpu_baseline.cpp
 list(REMOVE_ITEM SOURCES ${MKW_BASE_PRODUCT_SOURCE} ${MKW_RETRO_REWIND_PRODUCT_SOURCE}
      ${MKW_CPU_BASELINE_SOURCE} ${MKW_PLATFORM_SOURCE})
 
-include("${CMAKE_CURRENT_LIST_DIR}/cmake/PlatformTests.cmake")
+# The installers only build the products: registering ~25 test executables and running the host
+# x86-64-v3 probe would add configure time to every fresh install for targets nobody builds there.
+option(MKW_BUILD_PLATFORM_TESTS "Register the host-platform tests beside the products" ON)
+if(MKW_BUILD_PLATFORM_TESTS)
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/PlatformTests.cmake")
+endif()
 
 set(MKW_RUNTIME_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/RuntimeLibrary.cmake")

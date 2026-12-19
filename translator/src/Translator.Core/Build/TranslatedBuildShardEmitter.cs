@@ -81,6 +81,12 @@ public static partial class TranslatedBuildShardEmitter
         public required long CompileCostWeight { get; init; }
         public string? SourceText { get; init; }
         public bool ExcludedByNativeOverride { get; set; }
+        /// <summary>
+        /// The source defines its body under <c>MKW_TRANSLATED_BODY(Symbol)</c> beside a public
+        /// <c>MKW_TRANSLATED_ENTRY</c>, so direct calls and the generated indirect table may
+        /// target the body. Sources read only from build metadata come from this translator.
+        /// </summary>
+        public required bool HasTranslatedBody { get; init; }
     }
 
     private sealed record ProfileEntry(
@@ -137,7 +143,7 @@ public static partial class TranslatedBuildShardEmitter
     {
         ValidateOptions(options);
         var outputRoot = Path.GetFullPath(options.OutputDirectory);
-        Directory.CreateDirectory(outputRoot);
+        TrackedFs.CreateDirectory(outputRoot);
 
         var metadata = BaseTranslationOutputMetadataFile.Read(options.BaseMetadataPath);
         metadata.RequireReleaseEligible(options.BaseMetadataPath);
@@ -149,6 +155,35 @@ public static partial class TranslatedBuildShardEmitter
                 : Path.Combine(Path.GetDirectoryName(Path.GetFullPath(options.BaseMetadataPath))!, metadata.SourceBundlePath);
             baseSourceBundle = TranslationSourceBundle.Read(bundlePath);
         }
+        return EmitLoaded(options, outputRoot, metadata, baseSourceBundle);
+    }
+
+    /// <summary>
+    /// Emits the same build graph as <see cref="Emit(TranslatedBuildShardOptions)"/> from a base
+    /// translation still held in memory by the process that just wrote it, instead of re-reading
+    /// and re-parsing <see cref="TranslatedBuildShardOptions.BaseMetadataPath"/> and its source bundle.
+    /// <paramref name="metadata"/> must be what that file now holds and <paramref name="sources"/>
+    /// what its bundle holds (see <see cref="TranslationSourceBundle.FromEncodedEntries"/>); with
+    /// both, every emitted byte is identical to the file-based path.
+    /// </summary>
+    public static TranslatedBuildShardResult Emit(
+        TranslatedBuildShardOptions options,
+        BaseTranslationOutputMetadata metadata,
+        TranslationSourceBundle sources)
+    {
+        ValidateOptions(options);
+        var outputRoot = Path.GetFullPath(options.OutputDirectory);
+        TrackedFs.CreateDirectory(outputRoot);
+        metadata.RequireReleaseEligible(options.BaseMetadataPath);
+        return EmitLoaded(options, outputRoot, metadata, sources);
+    }
+
+    private static TranslatedBuildShardResult EmitLoaded(
+        TranslatedBuildShardOptions options,
+        string outputRoot,
+        BaseTranslationOutputMetadata metadata,
+        TranslationSourceBundle? baseSourceBundle)
+    {
         var nativeOverrides = ReadNativeOverrides(options.NativeSourceDirectory, options.NativeIndex);
         var retroEntries = ReadResolvedProfile(options.RetroResolvedProfilePath);
         var baseRecords = ReadBaseFunctions(metadata, options.BaseFunctionsDirectory, baseSourceBundle);
@@ -209,8 +244,14 @@ public static partial class TranslatedBuildShardEmitter
         var retroSourceBundlePath = options.RetroCppDirectory is { } retroCppDir && !string.IsNullOrWhiteSpace(retroCppDir)
             ? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(retroCppDir))!, "translated_sources.bin")
             : null;
-        if (retroSourceBundlePath is not null && !File.Exists(retroSourceBundlePath)) retroSourceBundlePath = null;
+        if (retroSourceBundlePath is not null && !TrackedFs.FileExists(retroSourceBundlePath)) retroSourceBundlePath = null;
         var modRecords = ReadModFunctions(options.RetroCppDirectory, retroSourceBundlePath);
+        // Winner symbols whose body is directly callable. A hand-written runtime override or
+        // native winner has only its public Win64 symbol and keeps being called through it.
+        var bodySymbols = activeBase.Concat(modRecords)
+            .Where(static record => record.HasTranslatedBody)
+            .Select(static record => record.Symbol)
+            .ToHashSet(StringComparer.Ordinal);
 
         var shards = new List<ShardInfo>();
         // base_common is weighted-sequential, so one function's weight changing would shift every
@@ -219,29 +260,29 @@ public static partial class TranslatedBuildShardEmitter
         var baseCommonBoundaries = ResolveBaseCommonBoundaries(
             outputRoot, portableCommonBase, options.BaseShardCount);
         var baseCommonShards = WriteFunctionShards(
-            outputRoot, "base_common", portableCommonBase, options.BaseShardCount, baseTraits,
+            outputRoot, "base_common", portableCommonBase, options.BaseShardCount, baseTraits, bodySymbols,
             "profile-neutral shared base", weightedSequential: true,
             frozenBoundaries: baseCommonBoundaries?.Table);
         shards.AddRange(baseCommonShards);
         shards.AddRange(WriteFunctionShards(
             outputRoot, "base_portable_sensitive", portableSensitiveBase,
-            Math.Min(24, Math.Max(1, portableSensitiveBase.Length)), baseTraits,
+            Math.Min(24, Math.Max(1, portableSensitiveBase.Length)), baseTraits, bodySymbols,
             "base profile", weightedSequential: false));
         shards.AddRange(WriteFunctionShards(
             outputRoot, "retro_portable_sensitive", portableSensitiveBase,
-            Math.Min(24, Math.Max(1, portableSensitiveBase.Length)), rrTraits,
+            Math.Min(24, Math.Max(1, portableSensitiveBase.Length)), rrTraits, bodySymbols,
             "Retro Rewind profile", weightedSequential: false));
         shards.AddRange(WriteFunctionShards(
-            outputRoot, "retro_mod", modRecords, options.ModShardCount, rrTraits,
+            outputRoot, "retro_mod", modRecords, options.ModShardCount, rrTraits, bodySymbols,
             "Retro Rewind mod", weightedSequential: false));
 
         var baseRegistration = WriteRegistrationShards(
             outputRoot, "base", activeBase, baseTraits, options.RegistrationShardCount).ToList();
-        baseRegistration.Add(WriteIndirectDispatchTable(outputRoot, "base", baseTraits));
+        baseRegistration.Add(WriteIndirectDispatchTable(outputRoot, "base", baseTraits, bodySymbols));
         var rrRegistrationRecords = activeBase.Concat(modRecords).OrderBy(static record => record.Address).ThenBy(static record => record.RegistrationKind, StringComparer.Ordinal).ToArray();
         var rrRegistration = WriteRegistrationShards(
             outputRoot, "retro_rewind", rrRegistrationRecords, rrTraits, options.RegistrationShardCount).ToList();
-        rrRegistration.Add(WriteIndirectDispatchTable(outputRoot, "retro_rewind", rrTraits));
+        rrRegistration.Add(WriteIndirectDispatchTable(outputRoot, "retro_rewind", rrTraits, bodySymbols));
 
         var extraRetroSources = ReadRetroExtraSources(options.RetroCppDirectory, modRecords);
         var cmakeManifestPath = Path.Combine(outputRoot, "shards.cmake");
@@ -286,13 +327,13 @@ public static partial class TranslatedBuildShardEmitter
 
     private static void ValidateOptions(TranslatedBuildShardOptions options)
     {
-        if (!File.Exists(options.BaseMetadataPath))
+        if (!TrackedFs.FileExists(options.BaseMetadataPath))
         {
             throw new FileNotFoundException("Required shard input is missing.", options.BaseMetadataPath);
         }
-        if (!Directory.Exists(options.BaseFunctionsDirectory))
+        if (!TrackedFs.DirectoryExists(options.BaseFunctionsDirectory))
             throw new DirectoryNotFoundException(options.BaseFunctionsDirectory);
-        if (options.NativeIndex is null && !Directory.Exists(options.NativeSourceDirectory))
+        if (options.NativeIndex is null && !TrackedFs.DirectoryExists(options.NativeSourceDirectory))
             throw new DirectoryNotFoundException(options.NativeSourceDirectory);
         if (options.BaseShardCount < 1 || options.ModShardCount < 1 || options.RegistrationShardCount < 1)
         {
@@ -334,7 +375,7 @@ public static partial class TranslatedBuildShardEmitter
             }
             else if (item.Build is null)
             {
-                source = File.ReadAllText(path);
+                source = TrackedFs.ReadAllText(path);
             }
             (uint Address, string Symbol, bool Preserves, uint FprMask) registration = item.Build is null
                 ? ParseBaseRegistration(source!, path)
@@ -355,7 +396,9 @@ public static partial class TranslatedBuildShardEmitter
                 registration.FprMask,
                 source,
                 item.Build?.DirectCallDependencies,
-                item.Build?.EstimatedIrInstructions);
+                item.Build?.EstimatedIrInstructions,
+                // Without the source in hand, only the metadata can say the body exists.
+                hasTranslatedBody: source is null ? item.Build?.HasTranslatedBody == true : null);
             records.Add(record);
         }
         return records;
@@ -364,17 +407,17 @@ public static partial class TranslatedBuildShardEmitter
     private static IReadOnlyList<FunctionRecord> ReadModFunctions(string? cppDirectory, string? sourceBundlePath)
     {
         if (string.IsNullOrWhiteSpace(cppDirectory) ||
-            (!Directory.Exists(cppDirectory) && (string.IsNullOrWhiteSpace(sourceBundlePath) || !File.Exists(sourceBundlePath))))
+            (!TrackedFs.DirectoryExists(cppDirectory) && (string.IsNullOrWhiteSpace(sourceBundlePath) || !TrackedFs.FileExists(sourceBundlePath))))
         {
             return Array.Empty<FunctionRecord>();
         }
         var records = new List<FunctionRecord>();
-        var sources = !string.IsNullOrWhiteSpace(sourceBundlePath) && File.Exists(sourceBundlePath)
+        var sources = !string.IsNullOrWhiteSpace(sourceBundlePath) && TrackedFs.FileExists(sourceBundlePath)
             ? TranslationSourceBundle.Read(sourceBundlePath).Entries
                 .Select(entry => (Path: Path.GetFullPath(Path.Combine(cppDirectory, entry.VirtualPath)), entry.Source))
-            : Directory.EnumerateFiles(cppDirectory, "*.cpp", SearchOption.AllDirectories)
+            : TrackedFs.EnumerateFiles(cppDirectory, "*.cpp", SearchOption.AllDirectories)
                 .Order(StringComparer.OrdinalIgnoreCase)
-                .Select(path => (Path: path, Source: File.ReadAllText(path)));
+                .Select(path => (Path: path, Source: TrackedFs.ReadAllText(path)));
         foreach (var (path, source) in sources)
         {
             var match = ModRegistrationRegex().Match(source);
@@ -417,7 +460,8 @@ public static partial class TranslatedBuildShardEmitter
         uint fprMask,
         string? source,
         IReadOnlyList<uint>? knownCalls = null,
-        int? knownEstimatedIr = null)
+        int? knownEstimatedIr = null,
+        bool? hasTranslatedBody = null)
     {
         var calls = knownCalls?.Distinct().Order().ToArray() ?? DirectCallRegex().Matches(source!).Cast<Match>()
             .Select(match => ParseHexUInt32(match.Groups["address"].Value)).Distinct().Order().ToArray();
@@ -439,9 +483,14 @@ public static partial class TranslatedBuildShardEmitter
             NonvolatileFprWriteMask = fprMask,
             DirectCalls = calls,
             CompileCostWeight = Math.Max(1, weight),
-            SourceText = source
+            SourceText = source,
+            HasTranslatedBody = hasTranslatedBody ?? DefinesTranslatedBody(source!, symbol)
         };
     }
+
+    /// <summary>True when <paramref name="source"/> defines the translated body of <paramref name="symbol"/>.</summary>
+    internal static bool DefinesTranslatedBody(string source, string symbol) =>
+        source.Contains($"MKW_TRANSLATED_ENTRY({symbol})", StringComparison.Ordinal);
 
     private static (uint Address, string Symbol, bool Preserves, uint FprMask) ParseBaseRegistration(string source, string path)
     {
@@ -481,8 +530,8 @@ public static partial class TranslatedBuildShardEmitter
 
     private static IReadOnlyDictionary<uint, ProfileEntry> ReadResolvedProfile(string? path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return new Dictionary<uint, ProfileEntry>();
-        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        if (string.IsNullOrWhiteSpace(path) || !TrackedFs.FileExists(path)) return new Dictionary<uint, ProfileEntry>();
+        using var document = JsonDocument.Parse(TrackedFs.ReadAllText(path));
         return document.RootElement.GetProperty("Entries").EnumerateArray()
             .Select(element => new ProfileEntry(
                 element.GetProperty("Address").GetUInt32(),
@@ -565,6 +614,7 @@ public static partial class TranslatedBuildShardEmitter
 
     private static string BuildTraitsHeader(
         IReadOnlyDictionary<uint, Trait> traits,
+        IReadOnlySet<string> bodySymbols,
         string label)
     {
         var output = new StringBuilder();
@@ -575,9 +625,10 @@ public static partial class TranslatedBuildShardEmitter
             if (!trait.Available || string.IsNullOrWhiteSpace(trait.WinnerSymbol)) continue;
             // Dynamic-dispatch and preserves_nonvolatile_fprs are deliberately not arguments here:
             // direct calls are always non-overridable literal edges, and the macro guard is
-            // selected by the mask alone.
+            // selected by the mask alone. A translator-emitted winner binds its body directly.
+            var macro = bodySymbols.Contains(trait.WinnerSymbol) ? "MKW_TRANSLATED_BODY_TRAIT" : "MKW_TRANSLATED_TRAIT";
             output.AppendLine(
-                $"MKW_TRANSLATED_TRAIT({address:X8}, {trait.WinnerSymbol}, 0x{trait.NonvolatileFprWriteMask:X8}u);");
+                $"{macro}({address:X8}, {trait.WinnerSymbol}, 0x{trait.NonvolatileFprWriteMask:X8}u);");
         }
         return output.ToString();
     }
@@ -588,6 +639,7 @@ public static partial class TranslatedBuildShardEmitter
         IReadOnlyList<FunctionRecord> functions,
         int requestedShardCount,
         IReadOnlyDictionary<uint, Trait> traits,
+        IReadOnlySet<string> bodySymbols,
         string traitsLabel,
         bool weightedSequential,
         ShardBoundaryTable? frozenBoundaries = null)
@@ -606,7 +658,7 @@ public static partial class TranslatedBuildShardEmitter
             .ToList();
 
         var directory = Path.Combine(outputRoot, partition);
-        Directory.CreateDirectory(directory);
+        TrackedFs.CreateDirectory(directory);
         // Groups own disjoint records and distinct files, so they build concurrently; results are
         // collected positionally to keep the emitted list byte-for-byte deterministic. Never widen
         // this parallelism across WriteFunctionShards calls, base and Retro Rewind share records.
@@ -621,7 +673,8 @@ public static partial class TranslatedBuildShardEmitter
                 .Where(traits.ContainsKey)
                 .ToDictionary(address => address, address => traits[address]);
             var traitIdentity = string.Join("\n", dependencyTraits.OrderBy(static pair => pair.Key).Select(pair =>
-                $"{pair.Key:X8}:{pair.Value.Available}:{pair.Value.PreservesNonvolatileFprs}:{pair.Value.NonvolatileFprWriteMask:X8}:{pair.Value.WinnerSymbol}"));
+                $"{pair.Key:X8}:{pair.Value.Available}:{pair.Value.PreservesNonvolatileFprs}:{pair.Value.NonvolatileFprWriteMask:X8}:{pair.Value.WinnerSymbol}" +
+                (pair.Value.WinnerSymbol is { } winner && bodySymbols.Contains(winner) ? ":body" : string.Empty)));
             var identity = string.Join("\n", group.Select(function => $"{function.Address:X8}:{function.SourceFingerprint}")) + "\n" + traitIdentity;
             var hash = ChecksumUtilities.Sha256Hex(Encoding.UTF8.GetBytes($"{partition}\n{identity}"));
             // Membership, not the transient scheduling position, is the shard
@@ -636,13 +689,16 @@ public static partial class TranslatedBuildShardEmitter
             // the shard text free of the emitting machine's absolute paths.
             source.AppendLine($"#include \"{Path.GetFileName(traitsPath)}\"");
             source.AppendLine("#define MKW_STATIC_TRANSLATED_CALL(Target, Entry, Context) do { ApplyRuntimeCallOptions(Target, Context); Entry(Context); } while (false)");
+            // DispatchKnownTranslatedCpuTargetStatic's same-context arm for a callee that writes
+            // nonvolatile FPRs, inlined at the call site: the guard saves and restores the same mask.
+            source.AppendLine("#define MKW_STATIC_TRANSLATED_GUARDED_CALL(Target, Entry, Context, Mask) do { ApplyRuntimeCallOptions(Target, Context); PpcFixedNonvolatileFprGuard<Mask> mkw_static_fpr_guard(Context); Entry(Context); } while (false)");
             foreach (var function in group
                          .OrderBy(static function => function.Address)
                          .ThenBy(static function => function.Symbol, StringComparer.Ordinal))
             {
-                var functionSource = function.SourceText ?? File.ReadAllText(function.SourcePath);
+                var functionSource = function.SourceText ?? TrackedFs.ReadAllText(function.SourcePath);
                 functionSource = RegistrationMarkerRegex().Replace(functionSource, string.Empty);
-                functionSource = LowerStableDirectCalls(functionSource, traits);
+                functionSource = LowerStableDirectCalls(functionSource, traits, bodySymbols);
                 // Diagnostics only; the named file no longer exists on disk (sources live in the
                 // bundle), so only the bare file name is kept, not the emitting machine's path.
                 source.Append($"#line 1 \"{Escape(Path.GetFileName(function.SourcePath))}\"{Environment.NewLine}");
@@ -653,7 +709,8 @@ public static partial class TranslatedBuildShardEmitter
                 }
             }
             source.AppendLine("#undef MKW_STATIC_TRANSLATED_CALL");
-            WriteIfChanged(traitsPath, BuildTraitsHeader(dependencyTraits, traitsLabel));
+            source.AppendLine("#undef MKW_STATIC_TRANSLATED_GUARDED_CALL");
+            WriteIfChanged(traitsPath, BuildTraitsHeader(dependencyTraits, bodySymbols, traitsLabel));
             WriteIfChanged(path, source.ToString());
             emitted[index] = new ShardInfo(
                 partition, path, hash, group.Sum(static function => function.CompileCostWeight), group);
@@ -669,14 +726,17 @@ public static partial class TranslatedBuildShardEmitter
 
     private static string LowerStableDirectCalls(
         string source,
-        IReadOnlyDictionary<uint, Trait> traits)
+        IReadOnlyDictionary<uint, Trait> traits,
+        IReadOnlySet<string> bodySymbols)
     {
         return DirectCallRegex().Replace(source, match =>
         {
             var address = ParseHexUInt32(match.Groups["address"].Value);
             if (!traits.TryGetValue(address, out var trait) ||
                 !trait.Available ||
-                trait.NonvolatileFprWriteMask != 0 ||
+                // Only a measured mask is bound statically; a hand-written override's
+                // all-ones "may write anything" mask keeps the generic call.
+                (trait.NonvolatileFprWriteMask & ~0xFFFFC000u) != 0 ||
                 trait.MustRemainDynamicallyDispatchable ||
                 trait.WinnerSymbol is null ||
                 trait.WinnerKind.Equals("native", StringComparison.OrdinalIgnoreCase) ||
@@ -685,7 +745,16 @@ public static partial class TranslatedBuildShardEmitter
                 return match.Value;
             }
 
-            return $"MKW_STATIC_TRANSLATED_CALL(0x{address:X8}u, {trait.WinnerSymbol}, ctx)";
+            // The traits header declares the winner's body for exactly these symbols.
+            var entry = bodySymbols.Contains(trait.WinnerSymbol)
+                ? $"MKW_TRANSLATED_BODY({trait.WinnerSymbol})"
+                : trait.WinnerSymbol;
+            // A callee that writes nonvolatile FPRs keeps the FPR guard the generic
+            // InvokeDirectCpu path would apply, with the same mask.
+            var guardMask = trait.NonvolatileFprWriteMask;
+            return guardMask != 0
+                ? $"MKW_STATIC_TRANSLATED_GUARDED_CALL(0x{address:X8}u, {entry}, ctx, 0x{guardMask:X8}u)"
+                : $"MKW_STATIC_TRANSLATED_CALL(0x{address:X8}u, {entry}, ctx)";
         });
     }
 
@@ -817,10 +886,10 @@ public static partial class TranslatedBuildShardEmitter
 
     private static ShardBoundaryTable? ReadShardBoundaryTable(string path, int expectedShardCount)
     {
-        if (!File.Exists(path)) return null;
+        if (!TrackedFs.FileExists(path)) return null;
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(path));
+            using var document = JsonDocument.Parse(TrackedFs.ReadAllText(path));
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object ||
                 !root.TryGetProperty("format", out var format) ||
@@ -900,7 +969,7 @@ public static partial class TranslatedBuildShardEmitter
         var count = Math.Min(requestedCount, records.Count);
         var groups = PartitionStableHash(records, count);
         var directory = Path.Combine(outputRoot, $"{profile}_registration");
-        Directory.CreateDirectory(directory);
+        TrackedFs.CreateDirectory(directory);
         var paths = new List<string>();
         for (var index = 0; index < count; index++)
         {
@@ -913,9 +982,15 @@ public static partial class TranslatedBuildShardEmitter
             source.AppendLine("// Translator-owned bulk registration; do not edit.");
             source.AppendLine("#include \"guest_abi/guest_abi.h\"");
             source.AppendLine("#include <cstddef>");
+            var groupBodySymbols = group
+                .Where(static record => record.HasTranslatedBody)
+                .Select(static record => record.Symbol)
+                .ToHashSet(StringComparer.Ordinal);
             foreach (var symbol in group.Select(static record => record.Symbol).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
             {
                 source.AppendLine($"extern \"C\" void {symbol}(CpuContext* ctx);");
+                if (groupBodySymbols.Contains(symbol))
+                    source.AppendLine($"MKW_DECLARE_TRANSLATED_BODY({symbol});");
             }
             source.AppendLine("namespace {");
             source.AppendLine("const BulkTranslatedFunctionRecord kRecords[] = {");
@@ -923,8 +998,10 @@ public static partial class TranslatedBuildShardEmitter
             {
                 var dynamic = traits.TryGetValue(record.Address, out var trait) && trait.MustRemainDynamicallyDispatchable;
                 var kind = record.RegistrationKind == "mod" ? "FunctionKind::ModTranslated" : "FunctionKind::BaseTranslated";
+                // Calls keep the public symbol; the body only names the function's host address.
+                var body = record.HasTranslatedBody ? $", MKW_TRANSLATED_BODY_POINTER({record.Symbol})" : string.Empty;
                 source.AppendLine(
-                    $"    {{0x{record.Address:X8}u, \"{Escape(record.Name)}\", &{record.Symbol}, {kind}, {Bool(record.PreservesNonvolatileFprs)}, 0x{record.NonvolatileFprWriteMask:X8}u, {record.Priority}u, {record.ModuleId}ull, {Bool(dynamic)}}},");
+                    $"    {{0x{record.Address:X8}u, \"{Escape(record.Name)}\", &{record.Symbol}, {kind}, {Bool(record.PreservesNonvolatileFprs)}, 0x{record.NonvolatileFprWriteMask:X8}u, {record.Priority}u, {record.ModuleId}ull, {Bool(dynamic)}{body}}},");
             }
             source.AppendLine("};");
             source.AppendLine("const BulkTranslatedFunctionRegistrar kRegistrar(kRecords, std::size(kRecords));");
@@ -938,7 +1015,8 @@ public static partial class TranslatedBuildShardEmitter
     private static string WriteIndirectDispatchTable(
         string outputRoot,
         string profile,
-        IReadOnlyDictionary<uint, Trait> traits)
+        IReadOnlyDictionary<uint, Trait> traits,
+        IReadOnlySet<string> bodySymbols)
     {
         var entries = traits
             .Where(static pair => pair.Value.Available &&
@@ -949,10 +1027,11 @@ public static partial class TranslatedBuildShardEmitter
         if (entries.Length == 0)
             throw new InvalidDataException($"Profile '{profile}' has no verified translated indirect dispatch entries.");
 
-        var identity = string.Join("\n", entries.Select(static pair =>
+        var identity = string.Join("\n", entries.Select(pair =>
             $"{pair.Key:X8}:{pair.Value.WinnerSymbol}:{pair.Value.WinnerKind}:" +
-            $"{pair.Value.PreservesNonvolatileFprs}:{pair.Value.NonvolatileFprWriteMask:X8}"));
-        var hash = ChecksumUtilities.Sha256Hex(Encoding.UTF8.GetBytes($"{profile}\n{identity}"));
+            $"{pair.Value.PreservesNonvolatileFprs}:{pair.Value.NonvolatileFprWriteMask:X8}" +
+            (bodySymbols.Contains(pair.Value.WinnerSymbol!) ? ":body" : string.Empty)));
+        var hash = ChecksumUtilities.Sha256Hex(Encoding.UTF8.GetBytes($"guarded-v1\n{profile}\n{identity}"));
         var directory = Path.Combine(outputRoot, $"{profile}_dispatch");
         var path = Path.Combine(directory, $"indirect_dispatch_{hash[..16]}.cpp");
         var source = new StringBuilder();
@@ -963,6 +1042,7 @@ public static partial class TranslatedBuildShardEmitter
                      .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
         {
             source.AppendLine($"extern \"C\" void {symbol}(CpuContext* ctx);");
+            if (bodySymbols.Contains(symbol)) source.AppendLine($"MKW_DECLARE_TRANSLATED_BODY({symbol});");
         }
         source.AppendLine("namespace {");
         source.AppendLine("const RawDispatchRecord kEntries[] = {");
@@ -971,8 +1051,19 @@ public static partial class TranslatedBuildShardEmitter
             var mask = trait.PreservesNonvolatileFprs
                 ? 0u
                 : trait.NonvolatileFprWriteMask & 0xFFFFC000u;
+            var hasBody = bodySymbols.Contains(trait.WinnerSymbol!);
+            if (mask != 0 && hasBody)
+            {
+                source.AppendLine(
+                    $"    MKW_GUARDED_INDIRECT_RECORD(0x{address:X8}u, {trait.WinnerSymbol}, 0x{mask:X8}u),");
+                continue;
+            }
+
+            var body = hasBody
+                ? $", MKW_TRANSLATED_BODY_POINTER({trait.WinnerSymbol})"
+                : string.Empty;
             source.AppendLine(
-                $"    {{0x{address:X8}u, &{trait.WinnerSymbol}, 0x{mask:X8}u, false}},");
+                $"    {{0x{address:X8}u, &{trait.WinnerSymbol}, 0x{mask:X8}u, false{body}}},");
         }
         source.AppendLine("};");
 
@@ -986,20 +1077,26 @@ public static partial class TranslatedBuildShardEmitter
         {
             var firstPage = segmentEntries.Min(static pair => (pair.Key >> 12) & 0x0FFFu);
             var lastPage = segmentEntries.Max(static pair => (pair.Key >> 12) & 0x0FFFu);
+            // One pass per segment: each page's lowest address and entry count. Rescanning the
+            // whole segment for each of its up to 4096 pages cost hundreds of milliseconds.
+            var pages = new Dictionary<uint, (uint FirstAddress, int Count)>();
+            foreach (var (address, _) in segmentEntries)
+            {
+                var page = (address >> 12) & 0x0FFFu;
+                pages[page] = pages.TryGetValue(page, out var known)
+                    ? (Math.Min(known.FirstAddress, address), known.Count + 1)
+                    : (address, 1);
+            }
             source.AppendLine($"const StaticIndirectDispatchPage kPages_{segmentNumber:X2}[] = {{");
             for (var page = firstPage; page <= lastPage; ++page)
             {
-                var pageEntries = segmentEntries
-                    .Where(pair => ((pair.Key >> 12) & 0x0FFFu) == page)
-                    .OrderBy(static pair => pair.Key)
-                    .ToArray();
-                if (pageEntries.Length == 0)
+                if (!pages.TryGetValue(page, out var pageEntries))
                 {
                     source.AppendLine("    {0u, 0u, 0u},");
                     continue;
                 }
-                var firstEntry = entryIndices[pageEntries[0].Key];
-                source.AppendLine($"    {{{firstEntry}u, {pageEntries.Length}u, 0u}},");
+                var firstEntry = entryIndices[pageEntries.FirstAddress];
+                source.AppendLine($"    {{{firstEntry}u, {pageEntries.Count}u, 0u}},");
             }
             source.AppendLine("};");
         }
@@ -1028,9 +1125,9 @@ public static partial class TranslatedBuildShardEmitter
 
     private static IReadOnlyList<string> ReadRetroExtraSources(string? cppDirectory, IReadOnlyList<FunctionRecord> modRecords)
     {
-        if (string.IsNullOrWhiteSpace(cppDirectory) || !Directory.Exists(cppDirectory)) return Array.Empty<string>();
+        if (string.IsNullOrWhiteSpace(cppDirectory) || !TrackedFs.DirectoryExists(cppDirectory)) return Array.Empty<string>();
         var functionPaths = modRecords.Select(static record => record.SourcePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return Directory.EnumerateFiles(cppDirectory, "*.*", SearchOption.AllDirectories)
+        return TrackedFs.EnumerateFiles(cppDirectory, "*.*", SearchOption.AllDirectories)
             .Where(path => path.EndsWith(".cpp", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".S", StringComparison.OrdinalIgnoreCase))
             .Select(Path.GetFullPath)
             .Where(path => !functionPaths.Contains(path))
@@ -1107,13 +1204,13 @@ public static partial class TranslatedBuildShardEmitter
             .Concat(rrRegistration)
             .Select(Path.GetFullPath)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var directory in Directory.EnumerateDirectories(outputRoot))
+        foreach (var directory in TrackedFs.EnumerateOutputDirectories(outputRoot))
         {
-            foreach (var file in Directory.EnumerateFiles(directory, "*.*", SearchOption.AllDirectories)
+            foreach (var file in TrackedFs.EnumerateOutputFiles(directory, "*.*", SearchOption.AllDirectories)
                          .Where(static file => file.EndsWith(".cpp", StringComparison.OrdinalIgnoreCase) ||
                                                file.EndsWith(".h", StringComparison.OrdinalIgnoreCase)))
             {
-                if (!keep.Contains(Path.GetFullPath(file))) File.Delete(file);
+                if (!keep.Contains(Path.GetFullPath(file))) TrackedFs.Delete(file);
             }
         }
     }

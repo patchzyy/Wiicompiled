@@ -136,11 +136,12 @@ Device::~Device() {
     xwii_iface_unref(m_iface);
 }
 
-int Device::Read(Report& report, int timeoutMs) {
+int Device::Read(Report& report, int timeoutMs, unsigned* generation) {
     using Clock = std::chrono::steady_clock;
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
     do {
         std::unique_lock<std::mutex> lock(m_mutex);
+        if (generation) *generation = m_generation;
         if (!m_protocol.Healthy()) return -ENOBUFS;
         if (m_protocol.PopReply(report)) {
             if (m_trace) TraceReport("in", report.data(), report.size());
@@ -150,6 +151,8 @@ int Device::Read(Report& report, int timeoutMs) {
         for (unsigned n = 0; n < 64; ++n) {
             xwii_event event{};
             const int ret = xwii_iface_dispatch(m_iface, &event, sizeof(event));
+            // Dispatch may close interfaces even for events unknown to older headers.
+            if ((xwii_iface_opened(m_iface) & kInputs) != kInputs) return -ENODEV;
             if (ret == -EAGAIN) break;
             if (ret) return ret;
             if (event.type == XWII_EVENT_KEY) {
@@ -169,8 +172,7 @@ int Device::Read(Report& report, int timeoutMs) {
                 m_accel = {event.v.abs[0].x, event.v.abs[0].y, event.v.abs[0].z};
                 m_protocol.SetAccel(m_accel[0], m_accel[1], m_accel[2]);
             } else if (event.type == XWII_EVENT_WATCH) {
-                if ((xwii_iface_opened(m_iface) & kInputs) != kInputs ||
-                    (xwii_iface_available(m_iface) & kInputs) != kInputs) return -ENODEV;
+                if ((xwii_iface_available(m_iface) & kInputs) != kInputs) return -ENODEV;
                 if (m_logged.insert(0x10000).second)
                     std::cerr << "[xwiimote] Device change; physical extensions remain hidden from guest\n";
             }
@@ -204,18 +206,7 @@ int Device::Write(const uint8_t* data, size_t size) {
         if (ret && m_logged.insert(0x20000).second)
             std::cerr << "[xwiimote] " << Failure("rumble", ret) << '\n';
     }
-    if (data[0] == 0x11) {
-        for (unsigned i = 1; i <= 4; ++i) {
-            const unsigned mask = 1u << (i + 3);
-            const int ret = xwii_iface_set_led(m_iface, i, (data[1] & mask) != 0);
-            if (ret) {
-                ++m_stats.outputErrors;
-                if (m_logged.insert(0x30000 + i).second)
-                    std::cerr << "[xwiimote] " << Failure("physical LED output", ret)
-                              << "; guest LED state remains emulated\n";
-            } else { m_ledsTouched |= mask; ++m_stats.ledWrites; }
-        }
-    }
+    if (data[0] == 0x11 && !m_playerLed) SetLeds(data[1]);
     if (data[0] == 0x15) {
         uint8_t battery = 0;
         if (xwii_iface_get_battery(m_iface, &battery) == 0) m_protocol.SetBattery(battery);
@@ -232,13 +223,28 @@ int Device::Write(const uint8_t* data, size_t size) {
     return m_protocol.Healthy() ? static_cast<int>(size) : -ENOBUFS;
 }
 
-void Device::ResetProtocol() {
+void Device::SetLeds(uint8_t leds) {
+    for (unsigned i = 1; i <= 4; ++i) {
+        const unsigned mask = 1u << (i + 3);
+        const int ret = xwii_iface_set_led(m_iface, i, (leds & mask) != 0);
+        if (ret) {
+            ++m_stats.outputErrors;
+            if (m_logged.insert(0x30000 + i).second)
+                std::cerr << "[xwiimote] " << Failure("physical LED output", ret)
+                          << "; guest LED state remains emulated\n";
+        } else { m_ledsTouched |= mask; ++m_stats.ledWrites; }
+    }
+}
+
+void Device::ResetProtocol(uint8_t playerLed, unsigned generation) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    // The host slot owns the physical LED while linked. Guest LED state stays virtual.
+    m_generation = generation;
+    m_playerLed = playerLed;
+    if (playerLed) SetLeds(playerLed);
     m_protocol = Protocol{};
     m_protocol.SetButtons(m_buttons);
     m_protocol.SetAccel(m_accel[0], m_accel[1], m_accel[2]);
-    uint8_t battery = 0;
-    if (xwii_iface_get_battery(m_iface, &battery) == 0) m_protocol.SetBattery(battery);
     m_nextSample = {};
 }
 DeviceStats Device::Stats() {

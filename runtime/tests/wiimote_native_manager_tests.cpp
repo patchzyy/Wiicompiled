@@ -17,8 +17,20 @@ namespace {
 std::vector<std::string> candidates;
 std::map<std::string, std::deque<xwii_event>> pending;
 std::mutex fakeMutex;
+std::map<std::string, unsigned> leds;
+template <class Predicate>
+bool WaitFor(Predicate ready) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!ready()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
+}
 unsigned created = 0, live = 0;
 bool blocked = false;
+const auto mainThread = std::this_thread::get_id();
+std::atomic<unsigned> mainThreadBatteryReads{0};
 
 void Key(const std::string& path, unsigned key, unsigned value) {
     std::lock_guard<std::mutex> lock(fakeMutex);
@@ -55,8 +67,18 @@ void xwii_iface_close(xwii_iface* device, unsigned mask) { device->opened &= ~ma
 unsigned xwii_iface_opened(xwii_iface* device) { return device->opened; }
 int xwii_iface_watch(xwii_iface*, bool) { return 0; }
 int xwii_iface_get_led(xwii_iface*, unsigned, bool* value) { *value = false; return 0; }
-int xwii_iface_set_led(xwii_iface*, unsigned, bool) { return 0; }
-int xwii_iface_get_battery(xwii_iface*, uint8_t* value) { *value = 70; return 0; }
+int xwii_iface_set_led(xwii_iface* device, unsigned led, bool on) {
+    std::lock_guard<std::mutex> lock(fakeMutex);
+    const unsigned bit = 1u << (led - 1);
+    if (on) leds[device->path] |= bit;
+    else leds[device->path] &= ~bit;
+    return 0;
+}
+int xwii_iface_get_battery(xwii_iface*, uint8_t* value) {
+    if (std::this_thread::get_id() == mainThread) ++mainThreadBatteryReads;
+    *value = 70;
+    return 0;
+}
 int xwii_iface_rumble(xwii_iface*, bool) { return 0; }
 int xwii_iface_get_fd(xwii_iface*) { return -1; }
 int xwii_iface_dispatch(xwii_iface* device, xwii_event* event, size_t) {
@@ -119,8 +141,11 @@ int main() {
     ManagerTestAccess::Scan(manager);
     assert(!manager.IsAttached(2) && live == 2);
     candidates = {first, second};
+    mainThreadBatteryReads = 0;
     for (size_t slot = 0; slot < 2; ++slot) {
         manager.OnLinkStateChanged(slot, Bluetooth::LinkState::Ready);
+        const uint8_t led[] = {0x11, 0x12};
+        manager.SendOutputReport(slot, led, sizeof(led));
         const uint8_t mode[] = {0x12, 6, 0x31};
         manager.SendOutputReport(slot, mode, sizeof(mode));
     }
@@ -156,6 +181,28 @@ int main() {
     assert(manager.PopInputReport(0, neutral));
     assert(neutral[1] == 0x60 && neutral[2] == 0x60);
     blocked = false;
+    manager.Disconnect(0);
+    assert(WaitFor([&] {
+        std::lock_guard<std::mutex> lock(fakeMutex);
+        return leds[first] == 0 && leds[second] == 2;
+    }));
+    Key(first, XWII_KEY_A, 2);
+    Key(first, XWII_KEY_A, 0);
+    assert(WaitFor([&] { return remote->native->Stats().keyReleases == 1; }));
+    assert(!manager.IsAttached(0) && !remote->wake.load());
+    Key(first, XWII_KEY_A, 1);
+    // A quick press must not hide the disconnect from the connected guest.
+    assert(WaitFor([&] { return remote->wake.load(); }));
+    assert(!manager.IsAttached(0));
+    manager.OnLinkStateChanged(0, Bluetooth::LinkState::Down);
+    assert(manager.ConsumeWake(0) && manager.IsAttached(0));
+    assert(!manager.ConsumeWake(0));
+    assert(mainThreadBatteryReads == 0);
+    manager.OnLinkStateChanged(0, Bluetooth::LinkState::Ready);
+    assert(WaitFor([&] {
+        std::lock_guard<std::mutex> lock(fakeMutex);
+        return leds[first] == 1 && leds[second] == 2;
+    }));
     // Reconnect waits for the old guest link to end instead of stealing slot 3.
     ManagerTestAccess::Die(manager, 1);
     candidates = {reopened, first};

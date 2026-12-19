@@ -259,6 +259,8 @@ static bool ResolveRiivolutionSaveHostPath(const std::string& absoluteWiiPath,
 }
 
 std::filesystem::path TranslateNandPath(const char* wiiPath) {
+    // Every guest path operation comes through here; let pending async closes land first.
+    NandCommit::WaitForPendingCommits();
     std::string wiiPathStr = NormalizeAbsoluteWiiPath(wiiPath);
     if (wiiPathStr.empty()) {
         return {};

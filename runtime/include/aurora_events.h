@@ -5,6 +5,7 @@
 #include "steam_input_layout.h"
 #include "runtime_config.h"
 #include "gx_worker.h"
+#include "nand_commit.h"
 #include "perf_stats.h"
 
 #include <aurora/aurora.h>
@@ -62,10 +63,19 @@ inline void Flush(bool force = false) {
 // fiber re-enters runtime teardown and can fault while the fiber machinery is
 // still active.  A window close is an intentional successful exit, so end the
 // process directly and do not run the crash/atexit paths.
-[[noreturn]] inline void ExitForAuroraWindowClose() noexcept {
+// Saves what a successful exit must keep (window placement, traces, pending NAND
+// writes) and lets go of the controllers, ahead of ending the process directly.
+inline void PrepareForAuroraWindowClose() noexcept {
     settings_overlay::ReleaseControllers();
     SteamInputLayout::Release();
     WindowPlacementPersistence::Flush(true);
+    PerfStats::FlushTrace();
+    // ExitProcess skips the atexit drain.
+    NandCommit::WaitForPendingCommits();
+}
+
+[[noreturn]] inline void ExitForAuroraWindowClose() noexcept {
+    PrepareForAuroraWindowClose();
 #if defined(_WIN32)
     ::ExitProcess(0);
 #else
@@ -144,7 +154,7 @@ void SetAuroraFrameGxBegun(bool begun);
 inline bool BeginAuroraFrame() {
     if (GxWorker::ShouldDefer()) {
         // The window half can touch the surface and render targets the worker draws into.
-        GxWorker::Sync();
+        GxWorker::Sync(PerfStats::WaitSite::BeginFrameSync);
         bool begun = false;
         {
             PerfStats::WaitScope wait;
@@ -171,7 +181,7 @@ inline void EndAuroraFrame() {
     if (GxWorker::ShouldDefer()) {
         AuroraImguiFrame* imgui = aurora_end_frame_window();
         GxWorker::Submit([imgui] { GxWorkerEndFrame(imgui); });
-        GxWorker::Sync();
+        GxWorker::Sync(PerfStats::WaitSite::EndFrameSync);
         return;
     }
     aurora_end_frame();
@@ -180,5 +190,6 @@ inline void EndAuroraFrame() {
 
 // Poll Aurora events and update cached window/framebuffer dimensions.
 inline void UpdateAuroraAndProcessEvents() {
+    PerfStats::WaitScope events{PerfStats::WaitSite::Events};
     ProcessAuroraEvents(aurora_update());
 }

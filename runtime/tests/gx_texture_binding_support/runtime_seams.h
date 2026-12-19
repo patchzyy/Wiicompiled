@@ -69,10 +69,8 @@ void MemoryInline::WriteFloat32Slow(uint32_t address, double value) {
 
 namespace GxWorker {
 namespace detail {
-std::atomic<bool> g_active{false};
 constinit thread_local bool t_onWorker = false;
 constinit thread_local int t_inlineDepth = 0;
-bool g_fifoPending = false;
 
 void* Reserve(size_t size, void (*run)(void*)) {
     auto storage = std::make_unique<std::byte[]>(size);
@@ -81,10 +79,9 @@ void* Reserve(size_t size, void (*run)(void*)) {
     return result;
 }
 void Commit() {}
-void FlushFifo() { g_fifoPending = false; }
 } // namespace detail
 
-void Sync() {
+void Sync(PerfStats::WaitSite) {
     const bool wasWorker = detail::t_onWorker;
     detail::t_onWorker = true;
     while (!TextureBindingTest::commands.empty()) {
@@ -94,7 +91,7 @@ void Sync() {
     }
     detail::t_onWorker = wasWorker;
 }
-void BeginInline() { Sync(); ++detail::t_inlineDepth; }
+void BeginInline(PerfStats::WaitSite site) { Sync(site); ++detail::t_inlineDepth; }
 void EndInline() { --detail::t_inlineDepth; }
 } // namespace GxWorker
 

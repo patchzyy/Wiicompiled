@@ -1,3 +1,4 @@
+using Translator.Core.IO;
 using System.Text.RegularExpressions;
 using Translator.Core.Analysis;
 using Translator.Core.CodeGen;
@@ -56,6 +57,63 @@ public sealed record RuntimeNativeIndex(
         return new RuntimeNativeGuestEffectSet(contracts, precise, conservative);
     }
 
+    public static string NativeCallCatalogPath(string nativeSourceDirectory) =>
+        Path.GetFullPath(Path.Combine(nativeSourceDirectory, "..", "include", "guest_abi", "native_cpu_calls.inc"));
+
+    // The catalog binds PAL addresses before regional remapping. Only a pure, direct
+    // register forwarding entry can replace the PPC body's effects in its callers.
+    public RuntimeNativeIndex WithKnownPureTypedCalls(string nativeSourceDirectory)
+    {
+        var path = NativeCallCatalogPath(nativeSourceDirectory);
+        if (!TrackedFs.FileExists(path)) return this;
+
+        var catalog = NativeSourceParsing.StripCommentsAndLiterals(TrackedFs.ReadAllText(path));
+        // Do not infer platform-dependent registrations from an unevaluated branch.
+        if (Regex.IsMatch(catalog, @"^\s*#\s*(?:if(?!\s+defined\(MKW_TRANSLATED_GUEST_REGION\)\s*$)|elif|else)",
+                RegexOptions.Multiline | RegexOptions.CultureInvariant))
+            return this;
+        var known = GeneratedMarkers.KnownNativeCallPattern().Matches(catalog)
+            .ToLookup(match => GuestTargetParser.ParseHexAddress(match.Groups["address"].Value));
+        var registrations = Registrations.ToLookup(static entry => entry.Address);
+        return this with { Effects = Effects.Select(Refine).ToArray() };
+
+        RuntimeNativeEffectEntry Refine(RuntimeNativeEffectEntry effect)
+        {
+            var contract = effect.Contract;
+            if (!effect.IsPrecise || !contract.HasNativeGprSignature ||
+                contract.BoundaryFlags != GuestCallBoundaryFlags.None ||
+                known[effect.Address].Count() != 1 || registrations[effect.Address].Count() != 1)
+                return effect;
+
+            var entry = known[effect.Address].Single();
+            var registration = registrations[effect.Address].Single();
+            var kind = entry.Groups["kind"].Value;
+            if (kind is not ("PURE_TYPED_NATIVE" or "PURE_TYPED_NATIVE_R3") ||
+                !registration.ExcludesBaseTranslation || registration.IsTranslatedOverride ||
+                registration.ModOverlay != NativeModOverlay.Unspecified ||
+                registration.Symbol != entry.Groups["symbol"].Value ||
+                contract.GprPossibleWriteMask != (kind == "PURE_TYPED_NATIVE_R3" ? 1u << 3 : 0u))
+                return effect;
+
+            uint reads = 0;
+            if (entry.Groups["args"].Success)
+            {
+                var index = 3;
+                foreach (var argument in NativeSourceParsing.SplitArguments(entry.Groups["args"].Value))
+                {
+                    var expected = $"cpu->gpr[{index}]";
+                    var actual = argument.Trim();
+                    if (index > 10 || (actual != expected && actual != $"static_cast<int32_t>({expected})"))
+                        return effect;
+                    reads |= 1u << index++;
+                }
+            }
+            return reads == contract.GprReadBeforeWriteMask
+                ? effect with { Contract = contract with { IsCallbackFreeLeaf = true } }
+                : effect;
+        }
+    }
+
     /// <summary>
     /// The index is keyed by the PAL addresses the runtime sources name; this is the same index
     /// keyed by <paramref name="region"/>'s addresses. Every address must have a counterpart in that region.
@@ -75,10 +133,14 @@ public sealed record RuntimeNativeIndex(
 
 public static class RuntimeNativeIndexBuilder
 {
+    /// <summary>Every source file <see cref="Build"/> and the index digest read under <paramref name="nativeSourceDirectory"/>.</summary>
+    public static IEnumerable<string> EnumerateSourceFiles(string nativeSourceDirectory) =>
+        NativeSourceParsing.EnumerateSourcePaths(Path.GetFullPath(nativeSourceDirectory));
+
     public static RuntimeNativeIndex Build(string nativeSourceDirectory)
     {
         var sourceRoot = Path.GetFullPath(nativeSourceDirectory);
-        if (!Directory.Exists(sourceRoot))
+        if (!TrackedFs.DirectoryExists(sourceRoot))
             return new RuntimeNativeIndex([], [], []);
 
         var sources = NativeSourceParsing.ReadDirectory(sourceRoot);
@@ -107,10 +169,10 @@ public static class RuntimeNativeIndexBuilder
         string nativeSourceDirectory, string? indexPath, TextWriter? diagnostics = null)
     {
         var sourceRoot = Path.GetFullPath(nativeSourceDirectory);
-        if (string.IsNullOrWhiteSpace(indexPath) || !File.Exists(indexPath))
+        if (string.IsNullOrWhiteSpace(indexPath) || !TrackedFs.FileExists(indexPath))
             return Build(sourceRoot);
 
-        var expectedDigest = Directory.Exists(sourceRoot)
+        var expectedDigest = TrackedFs.DirectoryExists(sourceRoot)
             ? RuntimeNativeIndexFile.ComputeSourceDigest(sourceRoot)
             : null;
         if (RuntimeNativeIndexFile.TryLoad(indexPath, expectedDigest, out var index, out var reason))

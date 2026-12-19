@@ -117,7 +117,7 @@ $localBuildService = Read-SourceFile (Join-Path $setup 'LocalBuildService.cs') '
 $parameterBlock = Get-CapturedValue $localBuild '(?sm)^param\((.*?)\r?\n\)' 'The LocalBuild.ps1 param block'
 $scriptParameters = [regex]::Matches($parameterBlock, '\$(\w+)') | ForEach-Object { $_.Groups[1].Value }
 # powershell.exe's own switches travel in the same argument list and are not script parameters.
-$hostSwitches = @('NoLogo', 'NoProfile', 'NonInteractive', 'ExecutionPolicy', 'File')
+$hostSwitches = @('NoLogo', 'NoProfile', 'NonInteractive', 'ExecutionPolicy', 'File', 'Command')
 $passedSwitches = [regex]::Matches($localBuildService, '"-([A-Za-z]\w*)"') |
     ForEach-Object { $_.Groups[1].Value } | Where-Object { $hostSwitches -notcontains $_ } |
     Sort-Object -Unique

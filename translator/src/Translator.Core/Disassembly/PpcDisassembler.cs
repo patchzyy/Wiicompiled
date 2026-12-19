@@ -210,9 +210,10 @@ public sealed class PpcDisassembler : IDisposable
                         orderedCacheCount = instructionMap.Count;
                     }
 
-                    if (JumpTableDetector.TryRecognize(orderedCache, indexByAddressCache, ins.Address, entryPoint, endAddress, image, out var jtTargets))
+                    if (JumpTableDetector.TryRecognize(orderedCache, indexByAddressCache, ins.Address, entryPoint, endAddress, image, out var jtTargets, out var jtBoundGuessed))
                     {
-                        ins = new PpcInstruction(ins.Address, ins.Word, ins.Mnemonic, ins.Operands, jtTargets, isReturn: false, ins.IsCall, ins.IsConditionalBranch);
+                        ins = new PpcInstruction(ins.Address, ins.Word, ins.Mnemonic, ins.Operands, jtTargets, isReturn: false, ins.IsCall,
+                                                 ins.IsConditionalBranch, jtBoundGuessed);
                         instructionMap[ins.Address] = ins;
                         // Same address, so the ordered view's count is unchanged but its content is stale; drop it.
                         orderedCache = null;
@@ -273,6 +274,32 @@ public sealed class PpcDisassembler : IDisposable
         foreach (var address in addresses)
         {
             ordered.Add(instructionMap[address]);
+        }
+
+        // A proven bound was checked against the instructions decoded at that point. Cases
+        // decoded later can branch back into the dispatch, so check again on the whole function.
+        var provenTables = ordered.Where(i => i.BranchTargets.Count > 0 && !i.JumpTableBoundIsGuessed &&
+                                              string.Equals(i.Mnemonic, "bctr", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (provenTables.Count > 0)
+        {
+            var indexByAddress = new Dictionary<uint, int>(ordered.Count);
+            for (var idx = 0; idx < ordered.Count; idx++)
+            {
+                indexByAddress[ordered[idx].Address] = idx;
+            }
+
+            foreach (var table in provenTables)
+            {
+                if (JumpTableDetector.TryRecognize(ordered, indexByAddress, table.Address, entryPoint, endAddress, image, out _, out var stillGuessed) &&
+                    !stillGuessed)
+                {
+                    continue;
+                }
+
+                var index = indexByAddress[table.Address];
+                ordered[index] = new PpcInstruction(table.Address, table.Word, table.Mnemonic, table.Operands, table.BranchTargets,
+                                                    table.IsReturn, table.IsCall, table.IsConditionalBranch, jumpTableBoundIsGuessed: true);
+            }
         }
 
         return ordered;

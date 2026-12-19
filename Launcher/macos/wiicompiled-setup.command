@@ -18,7 +18,14 @@ workspace="$HOME/Library/Application Support/WiiCompiled/BuildWorkspace"
 if [[ "${1:-}" == install ]]; then
     if ! /usr/bin/xcode-select -p >/dev/null 2>&1; then
         /usr/bin/xcode-select --install >/dev/null 2>&1 || true
-        printf "wiicompiled-setup: Xcode Command Line Tools are required to compile WiiCompiled. Finish Apple's installer, then try again.\n" >&2
+        message="Xcode Command Line Tools are required to compile WiiCompiled. Finish Apple's installer, then try again."
+        printf 'wiicompiled-setup: %s\n' "$message" >&2
+        for arg in "$@"; do
+            if [[ "$arg" == --progress-json ]]; then
+                printf '{"type":"result","success":false,"error":"%s"}\n' "$message"
+                break
+            fi
+        done
         exit 1
     fi
     mkdir -p "$(dirname "$workspace")"

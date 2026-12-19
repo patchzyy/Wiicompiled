@@ -146,7 +146,8 @@ public sealed partial class CxxLinearCodeGenerator
 
         if (baseName.Length > 1 && baseName[0] == 'f' && int.TryParse(baseName[1..], out var fpr) && fpr is >= 0 and < 32)
         {
-            return residency is null ? CtxFprScalarName(fpr) : residency.FprScalar(fpr, written: false);
+            var storage = residency is null ? CtxFprScalarName(fpr) : residency.FprScalar(fpr, written: false);
+            return _nativeFprs?.ReadPending(fpr) ?? storage;
         }
 
         if (baseName.Length == 3 && baseName.StartsWith("cr".AsSpan(), StringComparison.OrdinalIgnoreCase) && char.IsDigit(baseName[2]))

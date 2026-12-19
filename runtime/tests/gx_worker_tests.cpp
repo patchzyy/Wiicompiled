@@ -6,10 +6,13 @@
 #include <array>
 #include <functional>
 #include <stdexcept>
+#include <vector>
 
 namespace PerfStats {
-bool Enabled() noexcept { return false; }
-void AddWait(std::chrono::steady_clock::duration) noexcept {}
+bool g_testEnabled = false;
+std::vector<WaitSite> g_testWaitSites;
+bool Enabled() noexcept { return g_testEnabled; }
+void AddWait(WaitSite site, std::chrono::steady_clock::duration) noexcept { g_testWaitSites.push_back(site); }
 } // namespace PerfStats
 
 namespace {
@@ -81,6 +84,34 @@ protected:
     }
 };
 
+// The game thread's producer state must not share a cache line with anything the worker writes or
+// polls, or every FIFO write and record pays a cross-core miss.
+TEST(GxWorkerLayout, SharedRingStateKeepsItsOwnCacheLines) {
+    const auto line = [](const void* p) { return reinterpret_cast<uintptr_t>(p) / 64; };
+    const auto& s = GxWorker::detail::g_ringState;
+    const auto& flags = GxWorker::detail::g_flags;
+    const std::array<uintptr_t, 8> lines{line(&s.ring), line(&s.head), line(&s.tail), line(&s.consumerWaiting),
+                                         line(&s.waitTarget), line(&s.headMutex), line(&s.tailMutex), line(&flags)};
+    for (size_t i = 0; i < lines.size(); ++i) {
+        for (size_t j = i + 1; j < lines.size(); ++j) {
+            EXPECT_NE(lines[i], lines[j]) << i << " and " << j;
+        }
+    }
+    // Every producer field sits on the producer line(s), before the head.
+    for (const void* p : {static_cast<const void*>(&s.write), static_cast<const void*>(&s.published),
+                          static_cast<const void*>(&s.contiguousEnd), static_cast<const void*>(&s.fifoUsed),
+                          static_cast<const void*>(&s.fifoBytes)}) {
+        EXPECT_LT(line(p), line(&s.head));
+    }
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(&s) % 64, 0u);
+    EXPECT_EQ(sizeof(s) % 64, 0u);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(&flags) % 64, 0u);
+    EXPECT_EQ(sizeof(flags), 64u);
+    EXPECT_EQ(&GxWorker::detail::g_active, &flags.active);
+    EXPECT_EQ(&GxWorker::g_tail, &s.tail);
+    EXPECT_EQ(&GxWorker::g_headMutex, &s.headMutex);
+}
+
 TEST_F(GxWorkerTest, DoesNotNotifyBeforeTheRequestedTail) {
     Gate first;
     Gate last;
@@ -127,6 +158,61 @@ TEST_F(GxWorkerTest, ReachingTargetNotifiesTheBlockedProducer) {
     GxWorker::g_waitTarget.store(GxWorker::kNotWaiting);
 }
 
+// A completed record's tail must be visible before the worker enters a later blocking record,
+// even when no waiter registered a target ahead of time (prevents ring-full deadlock).
+TEST_F(GxWorkerTest, CompletedRecordPublishesTailBeforeLaterRecordBlocks) {
+    Gate later;
+    GxWorker::Submit([] {});
+    const uint64_t target = GxWorker::g_write;
+    GxWorker::Submit([&] { later.Block(); });
+    GxWorker::Publish();
+    if (!later.WaitEntered()) {
+        later.Open();
+        GxWorker::Sync();
+        FAIL() << "The worker did not enter the later gate";
+    }
+    EXPECT_GE(GxWorker::g_tail.load(std::memory_order_acquire), target);
+    EXPECT_LT(GxWorker::g_tail.load(std::memory_order_acquire), GxWorker::g_write);
+    later.Open();
+    GxWorker::Sync();
+}
+
+// Tail publication must still wake a waiter whose target falls before a later blocking record.
+TEST_F(GxWorkerTest, TargetInsideABatchIsPublishedBeforeLaterRecords) {
+    Gate first;
+    Gate later;
+    GxWorker::Submit([&] { first.Block(); });
+    GxWorker::Submit([] {});
+    GxWorker::Submit([] {});
+    const uint64_t target = GxWorker::g_write;
+    GxWorker::Submit([&] { later.Block(); });
+    GxWorker::Publish();
+    if (!first.WaitEntered()) {
+        first.Open();
+        later.Open();
+        GxWorker::Sync();
+        FAIL() << "The worker did not enter the first gate";
+    }
+    {
+        std::unique_lock lock{GxWorker::g_tailMutex};
+        GxWorker::g_waitTarget.store(target);
+        first.Open();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (GxWorker::g_tail.load() < target) {
+            if (GxWorker::g_tailCv.wait_until(lock, deadline) == std::cv_status::timeout) {
+                ADD_FAILURE() << "The worker did not publish the target inside its batch";
+                break;
+            }
+        }
+        EXPECT_GE(GxWorker::g_tail.load(), target);
+        EXPECT_LT(GxWorker::g_tail.load(), GxWorker::g_write);
+        GxWorker::g_waitTarget.store(GxWorker::kNotWaiting);
+    }
+    EXPECT_TRUE(later.WaitEntered());
+    later.Open();
+    GxWorker::Sync();
+}
+
 TEST_F(GxWorkerTest, RechecksCompletionAfterPublishingTheWaitTarget) {
     Gate gate;
     GxWorker::Submit([&] { gate.Block(); });
@@ -149,10 +235,12 @@ void CheckWorkSubmittedByCallback(bool syncInsideCallback) {
     g_service = [&] {
         if (++callbacks == 1) {
             GxWorker::Submit([&] { ++completed; });
+            GxWorker::FifoWrite(0x61, 1);
             gate.Open();
             if (syncInsideCallback) {
                 GxWorker::Sync();
                 EXPECT_EQ(completed.load(), 2u);
+                EXPECT_EQ(g_fifoReplay.size(), 1u);
             }
         }
     };
@@ -167,6 +255,7 @@ void CheckWorkSubmittedByCallback(bool syncInsideCallback) {
     watchdog.join();
     EXPECT_GE(callbacks, 1u);
     EXPECT_EQ(completed.load(), 2u);
+    EXPECT_EQ(g_fifoReplay, (std::vector<std::pair<uint32_t, uint32_t>>{{0x61, 1}}));
     GxWorker::SetWaitCallback(nullptr);
     GxWorker::Publish();
     GxWorker::Sync();
@@ -192,6 +281,8 @@ TEST_F(GxWorkerTest, RingBackpressureAndWrapPreserveOrderWithoutServicingGuestCa
     }};
     g_service = [&] { ++callbacks; };
     GxWorker::SetWaitCallback(ServiceWait);
+    PerfStats::g_testEnabled = true;
+    PerfStats::g_testWaitSites.clear();
     for (uint32_t i = 0; i < 160; ++i) {
         std::array<uint8_t, 65536> bytes{};
         bytes.front() = static_cast<uint8_t>(i);
@@ -203,10 +294,38 @@ TEST_F(GxWorkerTest, RingBackpressureAndWrapPreserveOrderWithoutServicingGuestCa
         });
     }
     release.join();
+    PerfStats::g_testEnabled = false;
     EXPECT_EQ(callbacks, 0u);
+    ASSERT_FALSE(PerfStats::g_testWaitSites.empty());
+    for (const PerfStats::WaitSite site : PerfStats::g_testWaitSites) {
+        EXPECT_EQ(site, PerfStats::WaitSite::GxRingBackpressure);
+    }
     GxWorker::SetWaitCallback(nullptr);
     GxWorker::Sync();
     EXPECT_EQ(completed, 160u);
+}
+
+TEST_F(GxWorkerTest, WaitsAreAttributedToTheirSite) {
+    using PerfStats::WaitSite;
+    PerfStats::g_testEnabled = true;
+    PerfStats::g_testWaitSites.clear();
+    Gate gate;
+    GxWorker::Submit([&] { gate.Block(); });
+    std::thread release{[&] {
+        EXPECT_TRUE(WaitUntil([] { return GxWorker::g_waitTarget.load() != GxWorker::kNotWaiting; }));
+        gate.Open();
+    }};
+    {
+        GxWorker::InlineScope scope{WaitSite::GXDrawDone};
+        // Nested scopes are already caught up and do not wait again.
+        GxWorker::InlineScope nested{WaitSite::GXGetVtx};
+    }
+    release.join();
+    PerfStats::g_testEnabled = false;
+    ASSERT_FALSE(PerfStats::g_testWaitSites.empty());
+    for (const WaitSite site : PerfStats::g_testWaitSites) {
+        EXPECT_EQ(site, WaitSite::GXDrawDone);
+    }
 }
 
 TEST_F(GxWorkerTest, FifoFlushInlineAndRestartRetainTheirBoundaries) {
@@ -238,6 +357,81 @@ TEST_F(GxWorkerTest, FifoFlushInlineAndRestartRetainTheirBoundaries) {
     GxWorker::Submit([&] { ran = false; });
     GxWorker::Sync();
     EXPECT_FALSE(ran);
+}
+
+TEST_F(GxWorkerTest, FifoWrapPublishesOnlyCompleteRecords) {
+    using namespace GxWorker;
+    const size_t remaining = kCapacity - g_write % kCapacity;
+    if (remaining > 32) {
+        detail::Reserve(remaining - 32 - kHeaderSize, [](void*) {});
+        detail::Commit();
+    }
+    Sync();
+
+    // Leave one byte before the flush threshold, then cross it with a tagged word.
+    std::vector<uint8_t> burst(kFifoFlushBytes - 6, 0xCD);
+    FifoBurst(burst.data(), static_cast<uint32_t>(burst.size()));
+    Publish();
+    ASSERT_TRUE(WaitUntil([] { return g_tail.load() == g_write; }));
+    EXPECT_TRUE(g_fifoReplay.empty());
+    FifoWrite(0x12345678, 4);
+    FifoWrite(0xAB, 1);
+    FifoBurst(burst.data(), static_cast<uint32_t>(burst.size()));
+    Sync();
+
+    const std::pair<uint32_t, uint32_t> byte{0xCD, 1};
+    std::vector<std::pair<uint32_t, uint32_t>> expected(burst.size(), byte);
+    expected.emplace_back(0x12345678, 4);
+    expected.emplace_back(0xAB, 1);
+    expected.insert(expected.end(), burst.size(), byte);
+    EXPECT_EQ(g_fifoReplay, expected);
+}
+
+TEST_F(GxWorkerTest, FullRingReservationWaitsForWrapBeforeReusingStorage) {
+    using namespace GxWorker;
+    if (g_write % kCapacity == 0) {
+        Submit([] {});
+    }
+    Sync();
+    const uint64_t start = g_write + kCapacity - g_write % kCapacity;
+    constexpr size_t payloadBytes = kCapacity - kHeaderSize;
+    auto* bytes = static_cast<uint8_t*>(detail::Reserve(payloadBytes, [](void* payload) {
+        const auto* data = static_cast<const uint8_t*>(payload);
+        EXPECT_EQ(data[0], 0x12);
+        EXPECT_EQ(data[payloadBytes - 1], 0x34);
+    }));
+    EXPECT_EQ(g_head.load(), start);
+    EXPECT_EQ(g_tail.load(), start);
+    EXPECT_EQ(g_write, start + kCapacity);
+    EXPECT_EQ(g_contiguousEnd, g_write);
+    bytes[0] = 0x12;
+    bytes[payloadBytes - 1] = 0x34;
+    detail::Commit();
+    FifoWrite(0xAB, 1);
+    Sync();
+    EXPECT_EQ(g_fifoReplay, (std::vector<std::pair<uint32_t, uint32_t>>{{0xAB, 1}}));
+}
+
+TEST_F(GxWorkerTest, FifoKeepsOrderAcrossFlushesAndLargeBursts) {
+    std::vector<std::pair<uint32_t, uint32_t>> expected;
+    std::vector<uint8_t> burst(20000);
+    for (size_t i = 0; i < burst.size(); ++i) {
+        burst[i] = static_cast<uint8_t>(i * 7);
+    }
+    for (int round = 0; round < 3; ++round) {
+        for (uint32_t i = 0; i < 3000; ++i) {
+            GxWorker::FifoWrite(i + round, 4);
+            expected.emplace_back(i + round, 4);
+        }
+        GxWorker::FifoBurst(burst.data(), static_cast<uint32_t>(burst.size()));
+        for (uint8_t byte : burst) {
+            expected.emplace_back(byte, 1);
+        }
+        GxWorker::FifoWrite(0xAB, 1);
+        expected.emplace_back(0xAB, 1);
+    }
+    GxWorker::Sync();
+    EXPECT_EQ(g_fifoReplay, expected);
 }
 
 TEST_F(GxWorkerTest, ThrowingCommandsStillCompleteTheirRecordAndReleaseTheirPayload) {

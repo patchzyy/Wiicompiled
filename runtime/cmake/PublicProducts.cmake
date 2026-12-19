@@ -35,9 +35,28 @@ if(MKW_PLATFORM_MACOS)
     find_library(MKW_COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/TranslatedPgo.cmake")
+
+set(MKW_TRANSLATED_VECTOR_OPTIONS -fno-slp-vectorize)
+if(MKW_PLATFORM_WINDOWS AND MKW_HOST_IS_X86_64 AND MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-mllvm -enable-ipra" MKW_SUPPORTS_TRANSLATED_IPRA)
+    if(MKW_SUPPORTS_TRANSLATED_IPRA)
+        # Pack adjacent register copies and keep live values across local helper calls.
+        set(MKW_TRANSLATED_VECTOR_OPTIONS -fslp-vectorize "SHELL:-mllvm -enable-ipra")
+    endif()
+endif()
+
 function(mkw_apply_translated_compile_options target)
     target_compile_options(${target} PRIVATE
-        -O2 ${MKW_TRANSLATED_PPC_FP_OPTIONS} -fno-slp-vectorize -mllvm -hot-cold-split=true -w -pipe)
+        -O2 ${MKW_TRANSLATED_PPC_FP_OPTIONS} ${MKW_TRANSLATED_VECTOR_OPTIONS} -mllvm -hot-cold-split=true -w -pipe)
+    # state-free bodies are System V on Windows, and Windows writes exception frames below RSP
+    if(MKW_PLATFORM_WINDOWS)
+        target_compile_options(${target} PRIVATE -mno-red-zone)
+    endif()
+    if(MKW_TRANSLATED_PGO_COMPILE_OPTIONS)
+        target_compile_options(${target} PRIVATE ${MKW_TRANSLATED_PGO_COMPILE_OPTIONS})
+    endif()
 endfunction()
 
 # Translated shard TUs are the memory-hungry compiles; everything else in the build is
@@ -48,6 +67,20 @@ endfunction()
 if(MKW_TRANSLATED_COMPILE_JOBS GREATER 0)
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS "mkw_translated=${MKW_TRANSLATED_COMPILE_JOBS}")
 endif()
+
+# Translated shards build for MKW_TRANSLATED_X86_PROFILE, which equals the runtime profile unless
+# MKW_TRANSLATED_X86_CPU_PROFILE raises it. Applied where the baseline arch goes, so the default
+# command line is unchanged.
+function(mkw_apply_translated_arch target)
+    if(NOT MKW_HOST_IS_X86_64)
+        mkw_apply_baseline_arch(${target})
+        return()
+    endif()
+    target_compile_options(${target} PRIVATE -march=x86-64-${MKW_TRANSLATED_X86_PROFILE})
+    if(MKW_TRANSLATED_X86_PROFILE STREQUAL "v2")
+        target_compile_definitions(${target} PRIVATE MKW_X86_CPU_PROFILE_V2=1)
+    endif()
+endfunction()
 
 function(mkw_bound_translated_compiles target)
     if(MKW_TRANSLATED_COMPILE_JOBS GREATER 0)
@@ -101,8 +134,10 @@ if(MKW_HOST_IS_X86_64)
     target_compile_features(mkw_cpu_baseline PRIVATE cxx_std_17)
     set_target_properties(mkw_cpu_baseline PROPERTIES UNITY_BUILD OFF)
     target_compile_options(mkw_cpu_baseline PRIVATE -w)
-    if(MKW_X86_CPU_PROFILE STREQUAL "v2")
+    if(MKW_HOST_GUARD_X86_PROFILE STREQUAL "v2")
         target_compile_definitions(mkw_cpu_baseline PRIVATE MKW_X86_CPU_PROFILE_V2=1)
+    elseif(MKW_HOST_GUARD_X86_PROFILE STREQUAL "v4")
+        target_compile_definitions(mkw_cpu_baseline PRIVATE MKW_X86_CPU_PROFILE_V4=1)
     endif()
 endif()
 
@@ -173,6 +208,16 @@ function(mkw_configure_product target)
         set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${MKW_RUNTIME_PREBUILT_STAMP}")
     endif()
     target_sources(${target} PRIVATE $<TARGET_OBJECTS:mkw_game_data>)
+    if(MKW_TRANSLATED_PGO_GENERATE)
+        set(_dumper "${MKW_RUNTIME_SOURCE_DIR}/cmake/translated_pgo_dumper.cpp")
+        target_sources(${target} PRIVATE "${_dumper}")
+        set_source_files_properties("${_dumper}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON SKIP_UNITY_BUILD_INCLUSION ON)
+        target_link_options(${target} PRIVATE -fprofile-generate)
+    elseif(MKW_TRANSLATED_PGO_ORDER)
+        target_link_options(${target} PRIVATE
+            "LINKER:--Xlink=/ignore:4037" "LINKER:--Xlink=/order:@${MKW_TRANSLATED_PGO_ORDER}")
+        set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${MKW_TRANSLATED_PGO_ORDER}")
+    endif()
     # Startup CPU check. Must stay a separate object library so it keeps the
     # plain baseline ISA while everything around it is built for x86-64-v3.
     if(MKW_HOST_IS_X86_64)
@@ -194,6 +239,11 @@ function(mkw_configure_product target)
 
     target_link_libraries(${target} PRIVATE
         aurora::gx aurora::pad aurora::si aurora::vi aurora::mtx)
+    if(MKW_PLATFORM_WINDOWS)
+        # A PDB of public symbols next to the executable lets crash logs name host frames in the runtime,
+        # aurora and translated code. Nothing is compiled with -g, so the generated code is unchanged.
+        target_link_options(${target} PRIVATE "LINKER:--pdb=")
+    endif()
     if(MKW_PLATFORM_MACOS)
         target_link_libraries(${target} PRIVATE
             "${MKW_IOKIT_FRAMEWORK}" "${MKW_COREFOUNDATION_FRAMEWORK}" "${MKW_COREAUDIO_FRAMEWORK}")
@@ -231,17 +281,20 @@ function(mkw_configure_product target)
         target_link_libraries(${target} PRIVATE mkw::libco ${CMAKE_DL_LIBS})
     endif()
     if(MKW_PLATFORM_WINDOWS)
+        # The runtime DLLs the product loads come from the x86_64 target sysroot beside the
+        # compiler's bin directory (llvm-mingw/x86_64-w64-mingw32/bin), resolved from the compiler path
+        # instead of spawning the compiler for each DLL and product. The host compiler's own bin
+        # copies are deliberately never used: they belong to the compiler, not to the target.
+        if(NOT DEFINED MKW_LLVM_MINGW_TARGET_BIN)
+            get_filename_component(mkw_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+            get_filename_component(mkw_llvm_mingw_root "${mkw_compiler_bin}" DIRECTORY)
+            set(MKW_LLVM_MINGW_TARGET_BIN "${mkw_llvm_mingw_root}/x86_64-w64-mingw32/bin")
+        endif()
         foreach(runtime_dll libc++.dll libunwind.dll)
-            execute_process(
-                COMMAND "${CMAKE_CXX_COMPILER}" "--print-file-name=${runtime_dll}"
-                OUTPUT_VARIABLE runtime_dll_path
-                OUTPUT_STRIP_TRAILING_WHITESPACE)
+            set(runtime_dll_path "${MKW_LLVM_MINGW_TARGET_BIN}/${runtime_dll}")
             if(NOT EXISTS "${runtime_dll_path}")
-                get_filename_component(mkw_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
-                set(runtime_dll_path "${mkw_compiler_bin}/${runtime_dll}")
-            endif()
-            if(NOT EXISTS "${runtime_dll_path}")
-                message(FATAL_ERROR "llvm-mingw runtime DLL not found: ${runtime_dll}")
+                message(FATAL_ERROR
+                    "llvm-mingw x86_64 target runtime DLL not found: ${runtime_dll_path}")
             endif()
             add_custom_command(TARGET ${target} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -341,8 +394,15 @@ endif()
 set(MKW_ALL_BUILD_TARGETS
     mkw_game_data mkw_base_shared mkw_base_registration mkw_base_sensitive mkw_retro_sensitive
     mkw_retro_rewind_functions mkw_retro_registration WiiCompiled RetroRewind)
+set(MKW_TRANSLATED_BUILD_TARGETS
+    mkw_base_shared mkw_base_registration mkw_base_sensitive mkw_retro_sensitive
+    mkw_retro_rewind_functions mkw_retro_registration)
 foreach(target IN LISTS MKW_ALL_BUILD_TARGETS)
     if(TARGET ${target})
-        mkw_apply_baseline_arch(${target})
+        if(target IN_LIST MKW_TRANSLATED_BUILD_TARGETS)
+            mkw_apply_translated_arch(${target})
+        else()
+            mkw_apply_baseline_arch(${target})
+        endif()
     endif()
 endforeach()

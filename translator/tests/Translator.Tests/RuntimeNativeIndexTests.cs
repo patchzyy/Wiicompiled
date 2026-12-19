@@ -114,6 +114,48 @@ public sealed class RuntimeNativeIndexTests
     }
 
     [Fact]
+    public void NativeCallCatalogRequiresAnUnambiguousPureForwarder()
+    {
+        var root = CreateFixture();
+        try
+        {
+            var sources = Path.Combine(root, "src");
+            File.WriteAllText(Path.Combine(sources, "calls.cpp"), """
+                extern "C" void Setter(uint32_t a, uint32_t b) { (void)a; (void)b; }
+                PPC_NATIVE_OVERRIDE_VOID(80000300, Setter, (uint32_t a, uint32_t b), (a, b));
+                extern "C" void Escaped(uint32_t a) { CurrentCpuContext()->gpr[6] = a; }
+                PPC_NATIVE_OVERRIDE_VOID(80000304, Escaped, (uint32_t a), (a));
+                """);
+            var index = RuntimeNativeIndexBuilder.Build(sources);
+            var path = RuntimeNativeIndex.NativeCallCatalogPath(sources);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            const string entry = "MKW_KNOWN_PURE_TYPED_NATIVE(80000300, Setter, cpu->gpr[3], cpu->gpr[4]);";
+            bool Pure(uint address) => index.WithKnownPureTypedCalls(sources)
+                .ToGuestEffectSet().Contracts[address].IsCallbackFreeLeaf;
+            Assert.False(Pure(0x80000300));
+            File.WriteAllText(path, entry);
+            Assert.True(Pure(0x80000300));
+            foreach (var invalid in new[]
+            {
+                "// " + entry, entry.Replace("PURE_", ""), entry.Replace("Setter", "Other"),
+                entry.Replace("TYPED_NATIVE", "TYPED_NATIVE_R3"), entry.Replace("[4]", "[3]"),
+                "#if 0\n" + entry + "\n#endif",
+                entry + "\nMKW_KNOWN_NATIVE_CPU_CALL(80000300, ContextWinner);"
+            })
+            {
+                File.WriteAllText(path, invalid);
+                Assert.False(Pure(0x80000300));
+            }
+            File.WriteAllText(path, "MKW_KNOWN_PURE_TYPED_NATIVE(80000304, Escaped, cpu->gpr[3]);");
+            Assert.False(Pure(0x80000304));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void SerializedRepositoryIndexRoundTripsExactly()
     {
         var sources = Path.Combine(ProjectPathsForTests.FindRepositoryRoot(), "runtime", "src");
@@ -123,6 +165,16 @@ public sealed class RuntimeNativeIndexTests
         Assert.Contains(built.Registrations, static entry => entry.ModOverlay == NativeModOverlay.Replacement);
         Assert.NotEmpty(built.VoidStubAbis);
         Assert.NotEmpty(built.Effects);
+
+        var refined = built.WithKnownPureTypedCalls(sources);
+        var table = GuestAddressTable.Load(GuestAddressTable.DefaultPath(sources));
+        foreach (var region in new[] { GuestRegion.Pal, GuestRegion.NtscU, GuestRegion.NtscJ })
+        {
+            var contracts = refined.ForRegion(table, region).ToGuestEffectSet().Contracts;
+            Assert.True(contracts[table.Map(0x8017315C, region)].IsCallbackFreeLeaf);
+            Assert.True(contracts[table.Map(0x801A65D4, region)].IsCallbackFreeLeaf);
+            Assert.False(contracts[table.Map(0x80172F64, region)].IsCallbackFreeLeaf);
+        }
 
         var path = Path.Combine(Path.GetTempPath(), $"mkw-native-index-{Guid.NewGuid():N}.json");
         try

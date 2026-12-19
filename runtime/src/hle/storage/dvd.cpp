@@ -655,38 +655,26 @@ static void BuildAndPublishRuntimeFst() {
         g_fileEntries[mapped->second].discOffsetWords = fstFile.start / 4u;
     }
 
-    // Give runtime-added files unique synthetic disc ranges so reads can find them.
-    uint64_t nextFreeBytes = 0;
-    for (const FstFileEntry& fstFile : g_fstFiles) {
-        nextFreeBytes = std::max(nextFreeBytes, static_cast<uint64_t>(fstFile.end));
-    }
-    for (const DVDFileEntry& entry : g_fileEntries) {
-        if (entry.discOffsetWords != 0) {
-            nextFreeBytes = std::max(
-                nextFreeBytes, static_cast<uint64_t>(entry.discOffsetWords) * UINT64_C(4) +
-                                   static_cast<uint64_t>(entry.size));
-        }
-    }
-    for (DVDFileEntry& entry : g_fileEntries) {
-        if (entry.isDirectory || entry.discOffsetWords != 0) {
-            continue;
-        }
-        nextFreeBytes = (nextFreeBytes + 31ull) & ~31ull;
-        if (nextFreeBytes / 4ull > 0xFFFFFFFFull) {
-            FailRuntimeFst("synthetic disc extents exceed the 32-bit FST word offset range");
-        }
-        entry.discOffsetWords = static_cast<uint32_t>(nextFreeBytes / 4ull);
-        nextFreeBytes += std::max<uint32_t>(entry.size, 4u);
-    }
-
     std::vector<DvdFstContract::RegisteredFile> registrations;
     registrations.reserve(g_fileEntries.size());
     for (const DVDFileEntry& entry : g_fileEntries) {
         registrations.push_back({entry.hostPath, entry.dvdPath, entry.size, entry.discOffsetWords});
     }
 
+    uint64_t discEndBytes = 0;
+    for (const FstFileEntry& fstFile : g_fstFiles) {
+        discEndBytes = std::max(discEndBytes, static_cast<uint64_t>(fstFile.end));
+    }
+
     DvdFstContract::Image image;
     try {
+        // Give runtime-added files synthetic disc ranges so reads can find them.
+        if (const size_t minimal = DvdFstContract::AssignSyntheticExtents(registrations, discEndBytes)) {
+            RT_LOG(RT_TAG_DVD) << "WARNING: " << minimal
+                      << " file(s) do not fit the 16 GiB disc offset range whole; they open and "
+                         "read normally, but not through absolute disc offsets"
+                      << std::endl;
+        }
         image = DvdFstContract::BuildImage(registrations);
     } catch (const std::exception& error) {
         FailRuntimeFst(error.what());

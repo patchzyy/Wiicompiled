@@ -766,6 +766,7 @@ uint32_t MemoryInline::Read32Slow(uint32_t address)
     const uint8_t* p = Memory::GetPointer(address, 4);
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
 }
+void MemoryInline::Write8Slow(uint32_t address, uint8_t value) { *Memory::GetPointer(address, 1) = value; }
 void MemoryInline::Write16Slow(uint32_t address, uint16_t value)
 {
     uint8_t* p = Memory::GetPointer(address, 2);

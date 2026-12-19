@@ -99,6 +99,8 @@ struct Remote {
     SDL_hid_device* device = nullptr;
 #if defined(MKW_ENABLE_XWIIMOTE)
     std::unique_ptr<Native::Device> native;
+    std::atomic<unsigned> linkGeneration{0};
+    uint8_t playerLed = 0; // writeMutex
 #endif
     bool IsNative() const {
 #if defined(MKW_ENABLE_XWIIMOTE)
@@ -161,7 +163,7 @@ private:
     void Reap();
     void AssignWaiting();
     void Open(const SDL_hid_device_info& info);
-    void SetPhase(const std::shared_ptr<Remote>& remote, Phase phase);
+    void SetPhase(const std::shared_ptr<Remote>& remote, Phase phase, uint8_t playerLed = 0);
     void PowerOff(const std::shared_ptr<Remote>& remote);
     static void ReadLoop(std::shared_ptr<Remote> remote);
     static void WriteLoop(std::shared_ptr<Remote> remote);
@@ -215,7 +217,14 @@ bool Manager::IsAttached(size_t slot) const {
 
 bool Manager::ConsumeWake(size_t slot) {
     const auto remote = At(slot);
-    return remote && remote->phase == Phase::Waiting && remote->wake.exchange(false);
+    if (!remote) return false;
+    // Only the idle guest link consumes a wake. Until then a disconnect
+    // must remain visible even when the user presses a button immediately.
+    if (remote->IsNative() && remote->phase == Phase::Asleep && remote->wake.exchange(false)) {
+        SetPhase(remote, Phase::Waiting);
+        return true;
+    }
+    return remote->phase == Phase::Waiting && remote->wake.exchange(false);
 }
 
 bool Manager::PopInputReport(size_t slot, std::vector<uint8_t>& report) {
@@ -272,15 +281,12 @@ void Manager::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
     }
     if (!remote) return;
     if (state == Bluetooth::LinkState::Ready) {
-        if (remote->phase == Phase::PoweringOff) return;
+        if (remote->phase == Phase::PoweringOff || (remote->IsNative() && remote->phase == Phase::Asleep)) return;
         {
             std::lock_guard<std::mutex> lock(remote->inputMutex);
             remote->input.clear();
         }
-        SetPhase(remote, Phase::Linked);
-#if defined(MKW_ENABLE_XWIIMOTE)
-        if (remote->native) remote->native->ResetProtocol();
-#endif
+        SetPhase(remote, Phase::Linked, static_cast<uint8_t>(0x10u << slot));
         RT_LOG(RT_TAG_HLE) << "Wii Remote " << (slot + 1) << " connected to the game" << std::endl;
     } else if (state == Bluetooth::LinkState::Down && remote->phase == Phase::Linked) {
         // Lost without the game asking (e.g. the controller was reset): offer it again.
@@ -318,12 +324,18 @@ void Manager::PowerOff(const std::shared_ptr<Remote>& remote) {
     }
 }
 
-void Manager::SetPhase(const std::shared_ptr<Remote>& remote, Phase phase) {
-    remote->phase = phase;
-    remote->gameRumble = false;
-    if (phase != Phase::Linked) {
+void Manager::SetPhase(const std::shared_ptr<Remote>& remote, Phase phase, [[maybe_unused]] uint8_t playerLed) {
+    {
         std::lock_guard<std::mutex> lock(remote->writeMutex);
-        remote->writes.clear();
+#if defined(MKW_ENABLE_XWIIMOTE)
+        if (remote->native) {
+            remote->playerLed = playerLed;
+            ++remote->linkGeneration;
+        }
+#endif
+        remote->phase = phase;
+        remote->gameRumble = false;
+        if (phase != Phase::Linked || remote->IsNative()) remote->writes.clear();
     }
     remote->writeCv.notify_one();
 }
@@ -662,12 +674,14 @@ void Manager::AssignWaiting() {
 
 void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
     std::array<uint8_t, 32> buffer{};
+    uint16_t previousButtons = 0;
     while (remote->alive) {
         Report report;
         int read;
 #if defined(MKW_ENABLE_XWIIMOTE)
+        unsigned generation = 0;
         if (remote->native) {
-            read = remote->native->Read(report, kReadTimeoutMs);
+            read = remote->native->Read(report, kReadTimeoutMs, &generation);
         } else
 #endif
         {
@@ -696,9 +710,15 @@ void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
             remote->extension = report[11];
         }
 
+        const uint16_t buttons = Buttons(report, remote->IsNative() ? kNativeButtonMask : kButtonMask);
+        const bool wake = remote->IsNative() ? (buttons & ~previousButtons) != 0 : buttons != 0;
+        previousButtons = buttons;
         const Phase phase = remote->phase;
         if (phase == Phase::Linked) {
             std::lock_guard<std::mutex> lock(remote->inputMutex);
+#if defined(MKW_ENABLE_XWIIMOTE)
+            if (remote->native && generation != remote->linkGeneration) continue;
+#endif
             if (remote->input.size() >= kInputQueueLimit) {
                 auto stale = std::find_if(remote->input.begin(), remote->input.end(),
                                           [](const Report& r) { return r[0] >= 0x30; });
@@ -714,8 +734,8 @@ void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
                 }
             }
             remote->input.push_back(std::move(report));
-        } else if (Buttons(report, remote->IsNative() ? kNativeButtonMask : kButtonMask) != 0) {
-            if (phase == Phase::Asleep) {
+        } else if (wake) {
+            if (phase == Phase::Asleep && !remote->IsNative()) {
                 remote->phase = Phase::Waiting;
                 remote->writeCv.notify_one();
             }
@@ -731,6 +751,9 @@ void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
     auto lastBlink = Clock::time_point{};
     bool blinkOn = false;
     bool appliedRumble = false;
+#if defined(MKW_ENABLE_XWIIMOTE)
+    unsigned generation = 0;
+#endif
     Phase lastPhase = Phase::Linked; // forces the quiet setup on the first pass
     const auto write = [&](const Report& report) {
         int result;
@@ -748,14 +771,33 @@ void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
     };
     while (remote->alive) {
         std::deque<Report> batch;
+        Phase phase;
+#if defined(MKW_ENABLE_XWIIMOTE)
+        uint8_t playerLed;
+        unsigned nextGeneration;
+#endif
         {
             std::unique_lock<std::mutex> lock(remote->writeMutex);
-            remote->writeCv.wait_for(lock, std::chrono::milliseconds(100),
-                                     [&] { return !remote->alive || !remote->writes.empty(); });
+            remote->writeCv.wait_for(lock, std::chrono::milliseconds(100), [&] {
+#if defined(MKW_ENABLE_XWIIMOTE)
+                if (remote->linkGeneration != generation) return true;
+#endif
+                return !remote->alive || !remote->writes.empty();
+            });
             batch.swap(remote->writes);
+            phase = remote->phase;
+#if defined(MKW_ENABLE_XWIIMOTE)
+            playerLed = remote->playerLed;
+            nextGeneration = remote->linkGeneration;
+#endif
         }
+#if defined(MKW_ENABLE_XWIIMOTE)
+        if (generation != nextGeneration) {
+            generation = nextGeneration;
+            remote->native->ResetProtocol(playerLed, generation);
+        }
+#endif
         const bool rumbleAllowed = PAD_HLE_RumbleEnabled();
-        const Phase phase = remote->phase;
         // Queued just before the game let go of the remote.
         if (phase != Phase::Linked) batch.clear();
         for (Report& report : batch) {

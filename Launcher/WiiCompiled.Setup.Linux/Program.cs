@@ -50,6 +50,9 @@ internal static class Program
                 case "check-products":
                     CheckProducts();
                     break;
+                case "self-test":
+                    // Not listed in the usage text: a maintainer check of the product-currency logic.
+                    return ProductCurrencySelfTest.Run(flags.GetValueOrDefault("sync-state-workspace"));
                 default:
                     Console.Error.WriteLine($"Unknown command: {command}");
                     PrintUsage();
@@ -67,7 +70,8 @@ internal static class Program
         catch (Exception ex)
         {
             Console.Error.WriteLine($"error: {ex.Message}");
-            (reporter as NdjsonInstallReporter)?.Failure(ex.Message);
+            if (ex.InnerException is { } cause) Console.Error.WriteLine($"cause: {cause.Message}");
+            (reporter as NdjsonInstallReporter)?.Failure(ex.Message, InstallFailureCodes.For(ex));
             return 1;
         }
     }
@@ -101,6 +105,7 @@ internal static class Program
         var assetsDir = Path.Combine(workspace, "Assets");
 
         reporter.Progress(InstallStages.Validate, "Checking prerequisites", 1);
+        using var assetsLease = await DiscTool.WaitForAssetsAsync(assetsDir, reporter, token);
         ProjectManifest release;
         if (flags.TryGetValue("game", out var isoPath) && !string.IsNullOrEmpty(isoPath))
         {
@@ -109,14 +114,6 @@ internal static class Program
         }
         else
         {
-            var dol = Path.Combine(assetsDir, "main.dol");
-            var rel = Path.Combine(assetsDir, "StaticR.rel");
-            if (!File.Exists(dol) || !File.Exists(rel))
-            {
-                throw new InvalidOperationException(
-                    "No --game ISO was given and Assets/main.dol + Assets/StaticR.rel are not already present. " +
-                    "Either pass --game <path-to-iso>, or extract them yourself first (see translator/README.md).");
-            }
             release = DiscTool.SelectExtracted(releases, assetsDir);
         }
 
@@ -126,12 +123,17 @@ internal static class Program
         var profile = installsRetro ? "both" : "base";
         var profiles = installsRetro ? new[] { "base", "retro-rewind" } : new[] { "base" };
         var baseInstallDir = installsRetro ? DefaultInstallDir("base") : null;
-        var installDir = flags.GetValueOrDefault("install-dir") ?? DefaultInstallDir(installsRetro ? "retro-rewind" : "base");
+        // Resolved once against the caller's directory: the build runs from the workspace, while the
+        // currency check, install state and launch would otherwise each resolve a relative path apart.
+        var installDir = Path.GetFullPath(flags.GetValueOrDefault("install-dir") ??
+                                          DefaultInstallDir(installsRetro ? "retro-rewind" : "base"));
 
         string? retroWfcOfflineDir = null;
         if (downloadPayload)
         {
-            var cacheDir = Path.Combine(workspace, "generated", "retro-wfc-payload");
+            // Outside the workspace's generated/ folder, which --force-clean-build deletes before
+            // the build reads the payload.
+            var cacheDir = RetroWfcPayloadCacheDir;
             reporter.Progress(InstallStages.Validate,
                 "Downloading the current Retro-WFC payload", 1);
             try
@@ -156,9 +158,10 @@ internal static class Program
                 catch (Exception cacheFailure) when (cacheFailure is IOException or
                                                      UnauthorizedAccessException or InvalidDataException)
                 {
-                    throw new InvalidOperationException(
-                        "The current Retro-WFC payload could not be downloaded and no valid cached " +
-                        $"payload is available ({cacheFailure.Message.TrimEnd('.')}).", downloadFailure);
+                    if (!TryAdoptLegacyRetroWfcPayload(workspace, cacheDir, release.GameId))
+                        throw new InvalidOperationException(
+                            "The current Retro-WFC payload could not be downloaded and no valid cached " +
+                            $"payload is available ({cacheFailure.Message.TrimEnd('.')}).", downloadFailure);
                 }
 
                 reporter.Diagnostic(
@@ -177,12 +180,14 @@ internal static class Program
             throw new ArgumentException("--sysroot requires a non-empty directory path.");
         }
 
-        await BuildRunner.RunAsync(
-            workspace, profile, installDir, baseInstallDir,
-            retroDir,
-            retroWfcOfflineDir,
-            skipPayload,
-            flags.ContainsKey("force-clean-build"),
+        var forceCleanBuild = flags.ContainsKey("force-clean-build");
+        var products = profiles
+            .Select(p => (Directory: p == "base" ? (baseInstallDir ?? installDir) : installDir,
+                          Executable: p == "base" ? "WiiCompiled" : "RetroRewind"))
+            .ToList();
+        var currency = new ProductCurrencyOptions(
+            workspace, assetsDir, profile, products, installDir, baseInstallDir,
+            retroDir, retroWfcOfflineDir, skipPayload,
             flags.GetValueOrDefault("translator-bin"),
             flags.GetValueOrDefault("cc"),
             flags.GetValueOrDefault("cxx"),
@@ -190,8 +195,50 @@ internal static class Program
             flags.GetValueOrDefault("cmake"),
             flags.GetValueOrDefault("ninja"),
             flags.GetValueOrDefault("native-prebuilt-dir"),
-            sysroot,
-            reporter, token);
+            sysroot);
+
+        // Linux AppImage fast path: skip the build only when the recorded inputs and outputs of the
+        // last fully successful install match exactly. Anything missing or different builds as usual.
+        // A forced clean build never skips, but still records what it built.
+        Dictionary<string, string>? currentInputs = null;
+        var productsCurrent = false;
+        if (OperatingSystem.IsLinux())
+        {
+            currentInputs = ProductCurrencyProbe.TryCollectInputs(currency, out var notTrackedReason);
+            if (currentInputs is null)
+                reporter.Diagnostic($"Building: the installed products cannot be checked ({notTrackedReason}).");
+            else if (!forceCleanBuild)
+                productsCurrent = ProductCurrency.IsCurrent(JsonState.TryRead<ProductProvenanceRecord>(ProvenancePath),
+                                      currentInputs, ProductCurrencyProbe.RequiredOutputs(currency), ProductCurrencyProbe.Observe) &&
+                                  ProductCurrencyProbe.ExecutablesRunnable(currency);
+        }
+
+        if (productsCurrent)
+        {
+            reporter.Progress(InstallStages.Build, "The installed game is already up to date; skipping the build", 96);
+        }
+        else
+        {
+            // Checked before the record goes, so a refused build leaves current products recognised.
+            if (OperatingSystem.IsLinux())
+                EnsureLocalBuildSpace(workspace);
+            ProductCurrencyProbe.DeleteRecord(ProvenancePath, reporter);
+            await BuildRunner.RunAsync(
+                workspace, profile, installDir, baseInstallDir,
+                retroDir,
+                retroWfcOfflineDir,
+                skipPayload,
+                forceCleanBuild,
+                flags.GetValueOrDefault("translator-bin"),
+                flags.GetValueOrDefault("cc"),
+                flags.GetValueOrDefault("cxx"),
+                flags.GetValueOrDefault("fuse-ld"),
+                flags.GetValueOrDefault("cmake"),
+                flags.GetValueOrDefault("ninja"),
+                flags.GetValueOrDefault("native-prebuilt-dir"),
+                sysroot,
+                reporter, token);
+        }
 
         reporter.Progress(InstallStages.Shortcuts, "Creating shortcuts", 98);
         var dolSha = Sha256Of(Path.Combine(assetsDir, "main.dol"));
@@ -204,6 +251,10 @@ internal static class Program
             // macOS builds a .app bundle (publish-app.command); launch/check-products want the binary inside it.
             var exeName = OperatingSystem.IsMacOS() ? $"{product}.app/Contents/MacOS/{product}" : product;
             var displayName = p == "base" ? "WiiCompiled (base game)" : "WiiCompiled (Retro Rewind)";
+            var previous = state.Products.FirstOrDefault(r => r.Profile == p);
+            // A skipped build keeps the time the unchanged product was actually built.
+            var keepBuiltUtc = productsCurrent && previous is not null && previous.InstallDirectory == dir &&
+                               previous.ExecutableName == exeName && !string.IsNullOrEmpty(previous.BuiltUtc);
             state.Products.RemoveAll(r => r.Profile == p);
             state.Products.Add(new ProductInstallRecord
             {
@@ -212,7 +263,7 @@ internal static class Program
                 ExecutableName = exeName,
                 DolSha256 = dolSha,
                 RelSha256 = relSha,
-                BuiltUtc = DateTime.UtcNow.ToString("O"),
+                BuiltUtc = keepBuiltUtc ? previous!.BuiltUtc : DateTime.UtcNow.ToString("O"),
             });
             DesktopEntry.Create(p, displayName, Path.Combine(dir, exeName));
         }
@@ -234,6 +285,10 @@ internal static class Program
             RuntimeConfiguration.SetRetroRewindRoot(configPath, retroDir!);
         }
 
+        // Only now, with the build published and every install step done, may a record vouch for it.
+        if (!productsCurrent && currentInputs is not null)
+            ProductCurrencyProbe.TryRecord(ProvenancePath, currency, currentInputs, reporter);
+
         reporter.Progress(InstallStages.Shortcuts, "Install complete", 99);
     }
 
@@ -253,6 +308,7 @@ internal static class Program
             Console.WriteLine($"Removed {record.Profile} from {record.InstallDirectory}");
         }
         JsonState.Write(StatePath, state);
+        ProductCurrencyProbe.DeleteRecord(ProvenancePath, reporter: null);
     }
 
     private static int Launch(string profile, Dictionary<string, string?> flags)
@@ -273,6 +329,8 @@ internal static class Program
             Console.Error.WriteLine($"Installed executable is missing: {exePath}. Run 'install --profile {profile}' again.");
             return 1;
         }
+        var assetsPath = Path.Combine(state!.Workspace, "Assets");
+        using var assetsLease = Directory.Exists(assetsPath) ? DiscTool.OpenAssets(assetsPath) : null;
         var startInfo = new System.Diagnostics.ProcessStartInfo(exePath)
         {
             WorkingDirectory = record.InstallDirectory,
@@ -292,8 +350,9 @@ internal static class Program
             return;
         }
         var assetsDir = Path.Combine(state.Workspace, "Assets");
-        var currentDol = Sha256IfExists(Path.Combine(assetsDir, "main.dol"));
-        var currentRel = Sha256IfExists(Path.Combine(assetsDir, "StaticR.rel"));
+        using var lease = Directory.Exists(assetsDir) ? DiscTool.OpenAssets(assetsDir) : null;
+        var currentDol = lease is null ? null : Sha256IfExists(Path.Combine(assetsDir, "main.dol"));
+        var currentRel = lease is null ? null : Sha256IfExists(Path.Combine(assetsDir, "StaticR.rel"));
         foreach (var record in state.Products)
         {
             var exePath = Path.Combine(record.InstallDirectory, record.ExecutableName);
@@ -314,6 +373,57 @@ internal static class Program
 
     private static string StatePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WiiCompiled", "install-state.json");
+
+    private static string ProvenancePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WiiCompiled", "product-provenance.json");
+
+    private static string RetroWfcPayloadCacheDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WiiCompiled", "retro-wfc-payload");
+
+    /// <summary>
+    /// Running out of space halfway through the compile leaves a broken build, so refuse it up front with the
+    /// same allowance and message as the Windows setup. A rebuild reuses (or first deletes) the space the
+    /// previous build's generated/ and native-build/ folders already hold.
+    /// </summary>
+    private static void EnsureLocalBuildSpace(string workspace)
+    {
+        const long localBuildAllowance = 14L * 1024 * 1024 * 1024;
+        const long safetyAllowance = 2L * 1024 * 1024 * 1024;
+        var reusable = FileSystemUtilities.DirectorySize(Path.Combine(workspace, "generated")) +
+                       FileSystemUtilities.DirectorySize(Path.Combine(workspace, "native-build"));
+        var required = Math.Max(safetyAllowance, localBuildAllowance + safetyAllowance - reusable);
+        FileSystemUtilities.EnsureFreeSpace(workspace, required, "Local recompilation");
+    }
+
+    /// <summary>
+    /// Earlier setups cached the payload in the workspace's generated/ folder, so an offline
+    /// upgrade may only have that copy. Copies it into the cache when it still verifies.
+    /// </summary>
+    private static bool TryAdoptLegacyRetroWfcPayload(string workspace, string cacheDir, string gameId)
+    {
+        var legacyDir = Path.Combine(workspace, "generated", "retro-wfc-payload");
+        string? temporary = null;
+        try
+        {
+            var legacy = RetroWfcPayload.ResolveRetroWfcPayloadFile(legacyDir, gameId);
+            var destination = Path.Combine(cacheDir, Path.GetRelativePath(Path.GetFullPath(legacyDir), legacy));
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            temporary = destination + $".tmp-{Guid.NewGuid():N}";
+            File.Copy(legacy, temporary);
+            File.Move(temporary, destination, overwrite: true);
+            temporary = null;
+            RetroWfcPayload.ValidateStagedRetroWfcPayloadDirectory(cacheDir, gameId);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (temporary is not null) try { File.Delete(temporary); } catch (IOException) { }
+        }
+    }
 
     private static string DefaultInstallDir(string profile) => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WiiCompiled", "Install",
