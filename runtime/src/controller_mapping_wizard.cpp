@@ -242,8 +242,14 @@ void FinishWizard() {
     // The SDL remapped event may arrive next frame; discard cached pedal bindings now.
     wheel_ffb::NotifyControllersChanged();
     if (!PersistMapping(guid, mapping)) {
-        g_wizard.status =
-            "Failed to save mapping to " + RuntimeConfigFile::PathToUtf8(MappingDbPath());
+        const auto path = MappingDbPath();
+        g_wizard.status = "Failed to save mapping to " + RuntimeConfigFile::PathToUtf8(path);
+#ifdef _WIN32
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec) && !ec && RuntimeHostFile::HasRecoveryBackup(path, ec)) {
+            g_wizard.status += ". Check for a gamecontrollerdb.txt.tmp-*.bak backup and restore your mappings before retrying.";
+        }
+#endif
         RT_LOG(RT_TAG_CONFIG) << "controller wizard: " << g_wizard.status << std::endl;
         return;
     }
@@ -613,9 +619,13 @@ void Draw() {
             ImGui::TextDisabled("Save applies the mapping now and remembers it for future launches.");
             ImGui::PopTextWrapPos();
             ImGui::Spacing();
-            const bool needsSteering = g_wizard.wheel && !controller_mapping_rules::HasSteering(BuildMappingString());
+            const auto mapping = g_wizard.wheel ? BuildMappingString() : std::string{};
+            const bool needsSteering = g_wizard.wheel && !controller_mapping_rules::HasSteering(mapping);
+            const bool needsPedals = g_wizard.wheel && controller_mapping_rules::IncompletePedals(
+                mapping, g_wizard.bindings[0].has_value(), g_wizard.bindings[1].has_value());
             if (needsSteering) ImGui::TextDisabled("Go back and bind steering before saving.");
-            ImGui::BeginDisabled(boundCount == 0 || needsSteering);
+            if (needsPedals) ImGui::TextWrapped("Pedal bindings replace automatic pedals. Go back and bind both A and B.");
+            ImGui::BeginDisabled(boundCount == 0 || needsSteering || needsPedals);
             if (ImGui::Button("Save")) {
                 FinishWizard();
             }
@@ -634,7 +644,9 @@ void Draw() {
         }
         if (!g_wizard.status.empty()) {
             ImGui::Spacing();
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 400.0f);
             ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.3f, 1.0f), "%s", g_wizard.status.c_str());
+            ImGui::PopTextWrapPos();
         }
     }
     ImGui::End();

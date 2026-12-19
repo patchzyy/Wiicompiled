@@ -99,6 +99,23 @@ inline std::string KeepSkippedBindings(std::string mapping, std::string_view ori
     return mapping + extra;
 }
 
+// An SDL pedal binding takes over both pedals from the raw wheel reader.
+inline bool IncompletePedals(std::string_view mapping, bool editedA, bool editedB) {
+    unsigned buttons = 0;
+    unsigned pedals = 0;
+    for (const auto field : MappingFields(mapping)) {
+        const auto key = BindingKey(field);
+        if (key != "a" && key != "b") continue;
+        const unsigned bit = key == "a" ? 1u : 2u;
+        buttons |= bit;
+        auto input = field.substr(field.find(':') + 1);
+        if (input.front() == '+' || input.front() == '-') input.remove_prefix(1);
+        if (!input.empty() && input.front() == 'a') pedals |= bit;
+    }
+    // Keep deliberate pedal/button pairs, including edits that leave both untouched.
+    return pedals != 0 && pedals != 3 && (buttons != 3 || editedA != editedB);
+}
+
 inline bool HasSteering(std::string_view mapping) {
     for (const auto field : MappingFields(mapping)) {
         if (BindingKey(field) == "leftx") return true;

@@ -113,6 +113,9 @@ int main() {
                          config.acceleratorAxis == 4 && config.brakeAxis == 5 && config.steeringSensitivity == 200 &&
                          config.acceleratorInverted == true && !config.brakeInverted,
                      "wheel settings were not loaded independently")) return 1;
+        std::istringstream duplicate("[ffb]\nenabled = false\n[video]\nshow_fps = false\nshow_fps = true\n");
+        if (!Require(RuntimeConfigFile::ParseConfig(duplicate).ffbEnabled == false,
+                     "malformed config re-enabled force feedback")) return 1;
         std::istringstream automatic("[controller]\naccelerator_inverted = 'auto'\nbrake_inverted = false\n");
         const auto directions = RuntimeConfigFile::ParseConfig(automatic, "wheel.toml");
         if (!Require(!directions.acceleratorInverted && directions.brakeInverted == false,

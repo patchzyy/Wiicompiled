@@ -595,16 +595,37 @@ inline RuntimeUserConfig ParseConfig(std::istream& input, std::string sourceName
     try {
         return ParseConfigDocument(toml::parse(input, std::move(sourceName)));
     } catch (const std::exception& exception) {
-        std::cerr << "[runtime-config] Invalid TOML; using built-in defaults: "
+        std::cerr << "[runtime-config] Invalid TOML. Using defaults with force feedback off. "
                   << exception.what() << std::endl;
-        return {};
+        RuntimeUserConfig config;
+        config.ffbEnabled = false;
+        return config;
     }
+}
+
+inline RuntimeUserConfig ReadConfigFile(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (file) return ParseConfig(file, PathToUtf8(path));
+    RuntimeUserConfig config;
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) || ec) {
+        config.ffbEnabled = false;
+        return config;
+    }
+#ifdef _WIN32
+    if (RuntimeHostFile::HasRecoveryBackup(path, ec)) {
+        std::cerr << "[runtime-config] Cannot open " << PathToUtf8(path)
+                  << ". Check for a backup before restarting. Force feedback disabled." << std::endl;
+        config.rumbleEnabled = false;
+        config.ffbEnabled = false;
+    }
+#endif
+    return config;
 }
 
 inline RuntimeUserConfig LoadConfigFile() {
     EnsureConfigFile();
-    std::ifstream file(ResolveConfigPath(), std::ios::binary);
-    return file ? ParseConfig(file, PathToUtf8(ResolveConfigPath())) : RuntimeUserConfig{};
+    return ReadConfigFile(ResolveConfigPath());
 }
 
 inline const RuntimeUserConfig& Get() {

@@ -64,6 +64,16 @@ int main() {
                 Read(path) == original, "wheel override partially saved");
         const auto backup = root / "Config.toml.bak";
         std::filesystem::rename(path, backup);
+        const auto fresh = RuntimeConfigFile::ReadConfigFile(path);
+        Require(!fresh.ffbEnabled && !fresh.rumbleEnabled, "missing config changed first-run defaults");
+#ifdef _WIN32
+        const auto recovery = root / "Config.toml.tmp-12-34-56.bak";
+        std::filesystem::rename(backup, recovery);
+        const auto missing = RuntimeConfigFile::ReadConfigFile(path);
+        Require(missing.ffbEnabled == false && missing.rumbleEnabled == false,
+                "missing config enabled force feedback during recovery");
+        std::filesystem::rename(recovery, backup);
+#endif
         Require(!RuntimeConfigFile::WriteSettingsFile(path, wheel.pending) &&
                 !std::filesystem::exists(path), "wheel retry replaced a missing config with partial settings");
         std::filesystem::rename(backup, path);
@@ -146,8 +156,10 @@ int main() {
         Write(path, original);
         HANDLE locked = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         Require(locked != INVALID_HANDLE_VALUE, "cannot lock config fixture");
+        const auto unavailable = RuntimeConfigFile::ReadConfigFile(path);
         const bool updatedLocked = RuntimeConfigFile::WriteSettingFile(path, "video", "show_fps", "true");
         CloseHandle(locked);
+        Require(unavailable.ffbEnabled == false && !unavailable.rumbleEnabled, "locked config enabled wheel effects");
         Require(!updatedLocked && Read(path) == original, "locked config was replaced from an empty read");
         locked = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         Require(locked != INVALID_HANDLE_VALUE, "cannot lock config replacement");

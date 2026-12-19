@@ -102,6 +102,23 @@ inline std::filesystem::path WriteTarget(const std::filesystem::path& path, std:
     return std::filesystem::weakly_canonical(path, ec);
 }
 
+#ifdef _WIN32
+// Failed restoration can leave the only original under its backup name.
+inline bool HasRecoveryBackup(const std::filesystem::path& target, std::error_code& ec) {
+    ec.clear();
+    WIN32_FIND_DATAW data{};
+    const auto pattern = target.native() + L".tmp-*-*-*.bak";
+    const HANDLE backup = FindFirstFileW(pattern.c_str(), &data);
+    if (backup != INVALID_HANDLE_VALUE) {
+        FindClose(backup);
+        return true;
+    }
+    const auto error = GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND) ec = std::error_code(error, std::system_category());
+    return false;
+}
+#endif
+
 template <class Operations = FileOperations>
 inline bool WriteAtomically(const std::filesystem::path& path, std::string_view contents,
                             bool replace = true) {
@@ -117,15 +134,7 @@ inline bool WriteAtomically(const std::filesystem::path& path, std::string_view 
     if (!GetFileSecurityW(target.c_str(), DACL_SECURITY_INFORMATION, nullptr, 0, &securitySize)) {
         const auto error = GetLastError();
         if (error == ERROR_FILE_NOT_FOUND) {
-            // Failed restoration can leave the only original under its backup name.
-            WIN32_FIND_DATAW data{};
-            const auto pattern = target.native() + L".tmp-*-*-*.bak";
-            const HANDLE backup = FindFirstFileW(pattern.c_str(), &data);
-            if (backup != INVALID_HANDLE_VALUE) {
-                FindClose(backup);
-                return false;
-            }
-            if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+            if (HasRecoveryBackup(target, ec) || ec) return false;
         } else if (error != ERROR_INSUFFICIENT_BUFFER) {
             return false;
         }

@@ -33,6 +33,14 @@ void CheckWheelSettings() {
                 "id,Wheel,a:b7,b:-a4,leftx:a0,", "do not duplicate a reassigned button or pedal");
     Require(KeepSkippedBindings("id,Wheel,a:-a4,", "id,Wheel,b:+a4,leftx:a0,") ==
                 "id,Wheel,a:-a4,b:+a4,leftx:a0,", "keep the other half of a split pedal");
+    const auto partial = KeepSkippedBindings("id,Wheel,a:-a4,", "id,Wheel,b:b1,leftx:a0,");
+    const auto combined = KeepSkippedBindings("id,Wheel,a:-a4,", "id,Wheel,b:+a4,leftx:a0,");
+    Require(IncompletePedals(partial, true, false) && IncompletePedals("id,Wheel,a:b0,b:a3~,", false, true) &&
+            IncompletePedals("id,Wheel,b:+a3,", false, false), "partial wheel mapping dropped a pedal");
+    Require(!IncompletePedals(combined, true, false) && !IncompletePedals(edited, true, true) &&
+            !IncompletePedals("id,Wheel,a:b0,b:b1,", true, false), "complete pair rejected");
+    Require(!IncompletePedals(partial, true, true) && !IncompletePedals(partial, false, false),
+            "intentional throttle and button pair rejected");
     Require(HasSteering(edited) && !HasSteering("id,Wheel,a:-a4,b:+a5,"), "steering required");
     Require(PedalActivated(-16384, -40000) && !PedalActivated(5000, -27000) &&
             !PedalActivated(10000, 10000) && PedalActivated(16383, 16383), "pedal activation point");

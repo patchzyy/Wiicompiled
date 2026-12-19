@@ -865,7 +865,7 @@ void DrawPedalCalibration(const wheel_ffb::PedalSample& sample, RuntimeConfigFil
     if (saved == layouts.end() || !saved->second.calibrated || saved->second.accelerator != sample.axis) {
         ImGui::TextWrapped("Calibrate this wheel to enable its pedal axis.");
         if (sample.hasSpareAxis) {
-            ImGui::TextWrapped("For separate pedals, press and release both first, then click Set released pedal positions.");
+            ImGui::TextWrapped("For separate pedals, select both axes above to show Set released pedal positions.");
         }
     } else {
         ImGui::TextDisabled("%s", saved->second.brake == sample.axis ? "Combined accelerator and brake" : "Single throttle");
@@ -981,13 +981,21 @@ void DrawWheelSettings(uint32_t port) {
             } else if (manual) {
                 ImGui::SameLine();
                 ImGui::PushID(label);
-                bool inverted = direction.value_or(false);
-                if (!direction && axes.accelerator != axes.brake) {
-                    inverted = wheel_ffb::DetectPedalInversion(port, axis).value_or(false);
+                auto currentDirection = direction;
+                if (!currentDirection && axes.accelerator != axes.brake) {
+                    currentDirection = wheel_ffb::DetectPedalInversion(port, axis);
                 }
-                if (ImGui::Checkbox("Invert", &inverted)) {
-                    direction = inverted;
-                    settings.SetPedalLayout(device, axes);
+                if (!currentDirection && axes.accelerator != axes.brake) {
+                    if (ImGui::SmallButton("Normal")) direction = false;
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Invert")) direction = true;
+                    if (direction) settings.SetPedalLayout(device, axes);
+                } else {
+                    bool inverted = currentDirection.value_or(false);
+                    if (ImGui::Checkbox("Invert", &inverted)) {
+                        direction = inverted;
+                        settings.SetPedalLayout(device, axes);
+                    }
                 }
                 ImGui::PopID();
             }
@@ -997,11 +1005,22 @@ void DrawWheelSettings(uint32_t port) {
         pedalCombo("Brake", axes.brake, false);
         if (sample) {
             DrawPedalCalibration(*sample, settings);
-        } else if (ImGui::Button("Set released pedal positions")) {
-            const auto released = wheel_ffb::CalibratePedals(port, axes);
-            if (released.accelerator >= 0 || released.brake >= 0) settings.SetPedalLayout(device, released);
+        } else {
+            if (ImGui::Button("Set released pedal positions")) {
+                const auto released = wheel_ffb::CalibratePedals(port, axes);
+                const bool hasAxis = released.accelerator >= 0 || released.brake >= 0;
+                if (hasAxis) settings.SetPedalLayout(device, released);
+                const bool missingDirection = released.accelerator != released.brake &&
+                    ((released.accelerator >= 0 && !released.invertAccelerator) ||
+                     (released.brake >= 0 && !released.invertBrake));
+                if (!hasAxis || missingDirection) ImGui::OpenPopup("Pedals not detected");
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Press and release both pedals, then click with your feet off.");
+            if (ImGui::BeginPopup("Pedals not detected")) {
+                ImGui::TextUnformatted("Select the pedal axes and choose Normal or Invert for each direction.");
+                ImGui::EndPopup();
+            }
         }
-        if (!sample && ImGui::IsItemHovered()) ImGui::SetTooltip("Press and release both pedals, then click with your feet off.");
         ImGui::EndDisabled();
         if (mappedPedals) {
             ImGui::TextDisabled("Pedals use the SDL layout. Use Customize below to map both pedals.");
