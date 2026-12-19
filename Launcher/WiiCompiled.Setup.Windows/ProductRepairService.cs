@@ -92,6 +92,8 @@ internal sealed class ProductRepairService
             throw ToolkitIntegrity.Failure(
                 "The installed recompilation toolkit is missing. Apply the current setup release before repairing products.");
         RunningProductGuard.EnsureProductsNotRunning(_installation.Root);
+        if (snapshot is not null && RuntimeConfiguration.GetParseError(_installation.ConfigPath) is { } error)
+            throw new InvalidDataException(error);
         var expectedDolSha256 = options.ExpectedDolSha256;
         var expectedRelSha256 = options.ExpectedRelSha256;
         if (string.IsNullOrWhiteSpace(expectedDolSha256) != string.IsNullOrWhiteSpace(expectedRelSha256))

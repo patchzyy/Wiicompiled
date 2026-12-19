@@ -252,7 +252,8 @@ internal sealed class Installation
     internal RetroRewindCompileInputs? ResolveCanonicalCompileInputs(string? explicitDirectory,
         out string? error, CancellationToken cancellationToken = default)
     {
-        error = null;
+        error = RuntimeConfiguration.GetParseError(ConfigPath);
+        if (error is not null) return null;
         var selected = string.IsNullOrWhiteSpace(explicitDirectory)
             ? ConfiguredRetroRewindRoot
             : explicitDirectory;

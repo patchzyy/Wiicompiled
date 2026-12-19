@@ -34,6 +34,33 @@ bool SetsOffset(const std::string& original, const char* message) {
 } // namespace
 
 int main() {
+    for (const auto* text : {"[paths]\ndvd_root = \"D:\\Games\\DATA\"\n",
+                             "[paths]\nnand_root = \"D:\\Games\\NAND\"\n",
+#if defined(_WIN32)
+                             "[paths]\nnand_root = \"D:\\nand\"\n",
+                             "[paths]\ndvd_root = \"D:\\test\"\n",
+#endif
+                             "paths = { retro_rewind_root = 123 }\n", "[paths.retro_rewind_root]\n",
+                             "[paths]\ndvd_root = 'a'\ndvd_root = 'b'\n",
+                             "[paths]\ndvd_root = 1\n", "paths = false\n", "[[paths]]\n"}) {
+        std::istringstream input(text);
+        const auto config = RuntimeConfigFile::ParseConfig(input, "portable/Config.toml");
+        if (!Require(config.loadError.find("portable/Config.toml") != std::string::npos &&
+                         config.loadError.find("line ") != std::string::npos &&
+                         config.loadError.find("column ") != std::string::npos,
+                     "config error did not identify the file and location")) return 1;
+    }
+    {
+        std::istringstream input("[paths]\ndvd_root = \"D:\\\\Games\\\\DATA\"\nnand_root = 'D:\\Games\\NAND'\n");
+        const auto config = RuntimeConfigFile::ParseConfig(input);
+        if (!Require(config.loadError.empty() && config.dvdRoot == "D:\\Games\\DATA" &&
+                         config.nandRoot == "D:\\Games\\NAND", "valid Windows paths were rejected")) return 1;
+    }
+    for (const auto* text : {"", "[video]\nshow_fps = false\n", "[paths]\nnand_root = 'missing'\n"}) {
+        std::istringstream input(text);
+        const auto config = RuntimeConfigFile::ParseConfig(input);
+        if (!Require(config.loadError.empty() && !config.dvdRoot, "missing path treated as bad TOML")) return 1;
+    }
     {
         std::istringstream input("[video]\nframe_interpolation_fps = 240\n");
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp240.toml");

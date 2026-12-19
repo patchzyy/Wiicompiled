@@ -382,6 +382,32 @@ internal static partial class SelfTests
         try
         {
             var config = Path.Combine(directory, RuntimeConfiguration.ConfigFileName);
+            foreach (var invalid in new[] { "[paths]\ndvd_root = \"D:\\Games\\DATA\"\n",
+                         "[paths]\nretro_rewind_root = 123\n", "[paths]\nnand_root = true\n",
+                         "[paths]\nnand_root = \"D:\\nand\"\n",
+                         "# settings\npaths = { retro_rewind_root = 123 }\n",
+                         "# settings\n[paths.retro_rewind_root]\n",
+                         "[paths]\nretro_rewind_root.dir = 'a'\n",
+                         "# settings\npaths = false\n", "# settings\n[[paths]]\n",
+                         "paths.dvd_root = 'a'\npaths.dvd_root = 'b'\n" })
+            {
+                File.WriteAllText(config, invalid);
+                var error = RuntimeConfiguration.GetParseError(config);
+                if (error is null || !error.Contains(config) || !error.Contains("line 2") ||
+                    !error.Contains("column "))
+                    throw new Exception($"Missing or incorrect config diagnostic: {error}");
+                try
+                {
+                    RuntimeConfiguration.SetRetroRewindRoot(config, directory);
+                    throw new Exception("Repair accepted a malformed config.");
+                }
+                catch (InvalidDataException ex) when (ex.Message == error) { }
+                if (File.ReadAllText(config) != invalid || File.Exists(config + ".corrupt"))
+                    throw new Exception("Repair replaced a malformed config.");
+            }
+            File.WriteAllText(config, "[paths]\n");
+            if (RuntimeConfiguration.GetParseError(config) is not null)
+                throw new Exception("A missing path was reported as malformed TOML.");
             var zeros = new byte[64];
             File.WriteAllBytes(config, zeros);
             var dvdRoot = Path.Combine(directory, "DATA");

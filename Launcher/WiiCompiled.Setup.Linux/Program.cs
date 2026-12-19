@@ -265,7 +265,8 @@ internal static class Program
                 RelSha256 = relSha,
                 BuiltUtc = keepBuiltUtc ? previous!.BuiltUtc : DateTime.UtcNow.ToString("O"),
             });
-            DesktopEntry.Create(p, displayName, Path.Combine(dir, exeName));
+            DesktopEntry.Create(p, displayName, Path.Combine(dir, exeName),
+                Path.Combine(workspace, "runtime", "resources", $"{product}.png"));
         }
         JsonState.Write(StatePath, state);
 

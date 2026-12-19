@@ -10,6 +10,7 @@
 #include "hle_stubs.h"
 #include "music_attenuation.h"
 #include "perf_stats.h"
+#include "pacing_warning.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "wiimote_host.h"
@@ -1709,8 +1710,8 @@ void DrawFpsOverlay() {
     const uint32_t targetFps = kFrameInterpolationTargetFps[static_cast<size_t>(g_frameInterpolationMode)];
     const double refreshRate = aurora_get_display_refresh_rate();
     const bool interpolationInactive = targetFps > 60 && !aurora_display_shows_interpolation();
-    const bool unevenPacing =
-        !g_vsync && !interpolationInactive && refreshRate > 0.0 && targetFps > refreshRate + 1.0;
+    static PacingWarning warning;
+    const bool unevenPacing = warning.Visible(targetFps, refreshRate, g_vsync, interpolationInactive, Clock::now());
     PerfStats::SetOverlayEnabled(g_debugOverlay);
     const bool showFps = g_showFps || g_debugOverlay;
     if (!showFps && !unevenPacing && !interpolationInactive) {

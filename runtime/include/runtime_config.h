@@ -35,6 +35,8 @@
 #endif
 
 struct RuntimeUserConfig {
+    // Some settings are read during static initialization, before dialogs are available.
+    std::string loadError;
     std::optional<bool> widescreen;
     std::optional<bool> forceAspect;
     bool legacyForceAspect = false;
@@ -553,12 +555,50 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
 }
 
 inline RuntimeUserConfig ParseConfig(std::istream& input, std::string sourceName = "Config.toml") {
+    auto invalid = [&](std::string reason, std::optional<toml::source_location> location = {}) {
+        RuntimeUserConfig config;
+        std::ostringstream details;
+        details << "Edit " << sourceName;
+        if (location) {
+            details << " at line " << location->first_line_number() << ", column " << location->first_column_number();
+        }
+        details << ".\n\n" << reason
+                << "\n\nFor Windows paths, use forward slashes (\"D:/Games/DATA\") or double each "
+                   "backslash (\"D:\\\\Games\\\\DATA\").";
+        config.loadError = details.str();
+        return config;
+    };
     try {
-        return ParseConfigDocument(toml::parse(input, std::move(sourceName)));
+        const auto document = toml::parse(input, sourceName);
+        if (document.contains("paths")) {
+            const auto& paths = document.at("paths");
+            if (!paths.is_table()) {
+                return invalid("Expected a [paths] table.", paths.location());
+            }
+            for (const auto* key : {"dvd_root", "nand_root", "retro_rewind_root"}) {
+                if (!paths.contains(key)) continue;
+                const auto& value = paths.at(key);
+                if (!value.is_string()) {
+                    return invalid(std::string(key) + " must be a quoted path.", value.location());
+                }
+#if defined(_WIN32)
+                const auto& path = value.as_string();
+                if (std::any_of(path.begin(), path.end(), [](unsigned char c) { return c < 0x20; })) {
+                    return invalid(std::string(key) + " contains a control character.", value.location());
+                }
+#endif
+            }
+        }
+        return ParseConfigDocument(document);
+    } catch (const toml::syntax_error& error) {
+        if (!error.errors().empty()) {
+            const auto& first = error.errors().front();
+            if (first.locations().empty()) return invalid(first.title());
+            return invalid(first.title(), first.locations().front().first);
+        }
+        return invalid("Invalid TOML syntax.");
     } catch (const std::exception& exception) {
-        std::cerr << "[runtime-config] Invalid TOML; using built-in defaults: "
-                  << exception.what() << std::endl;
-        return {};
+        return invalid(exception.what());
     }
 }
 
