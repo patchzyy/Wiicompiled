@@ -3,7 +3,7 @@
 #include "wheel_rules.h"
 
 #include <SDL3/SDL_gamepad.h>
-#include <SDL3/SDL_timer.h>
+#include <string>
 
 namespace wheel_ffb {
 
@@ -17,21 +17,19 @@ struct WheelInput {
         SDL_Joystick* joystick = SDL_GetGamepadJoystick(gamepad);
         const int axes = std::min(SDL_GetNumJoystickAxes(joystick), kMaxTrackedAxes);
         for (int axis = 0; axis < axes; ++axis) {
-            // A driver can initially report zero until the first update.
+            // The current position may already be a held pedal.
             Sint16 initial = 0;
-            if (!SDL_GetJoystickAxisInitialState(joystick, axis, &initial) || initial == 0)
-                initial = SDL_GetJoystickAxis(joystick, axis);
-            rest[axis] = initial;
+            if (SDL_GetJoystickAxisInitialState(joystick, axis, &initial)) rest[axis] = initial;
         }
+        layoutKey = PedalKey(joystick);
         RefreshBindings(gamepad);
-        // An initial positive rest is the normal full-range throttle layout.
-        if (axes == 2) restConfirmed = rest[steering[1] ? 0 : 1] >= restZone;
     }
 
     void RefreshBindings(SDL_Gamepad* gamepad) {
         mappedPedals = false;
+        auto* joystick = SDL_GetGamepadJoystick(gamepad);
+        axisCount = SDL_GetNumJoystickAxes(joystick);
         bound.fill(false);
-        steering.fill(false);
         int count = 0;
         SDL_GamepadBinding** bindings = SDL_GetGamepadBindings(gamepad, &count);
         if (!bindings) {
@@ -45,8 +43,6 @@ struct WheelInput {
             const int axis = binding.input.axis.axis;
             if (axis >= 0 && axis < kMaxTrackedAxes) {
                 bound[axis] = true;
-                if (binding.output_type == SDL_GAMEPAD_BINDTYPE_AXIS &&
-                    binding.output.axis.axis == SDL_GAMEPAD_AXIS_LEFTX) steering[axis] = true;
             }
             if (binding.output_type == SDL_GAMEPAD_BINDTYPE_BUTTON &&
                 (binding.output.button == SDL_GAMEPAD_BUTTON_SOUTH ||
@@ -59,22 +55,81 @@ struct WheelInput {
         if (mappedPedals || !CanSelect(activeBrake)) activeBrake = -1;
     }
 
-    void Calibrate(SDL_Joystick* joystick) {
+    static std::string PedalKey(SDL_Joystick* joystick) {
+        char guid[33]{};
+        SDL_GUIDToString(SDL_GetJoystickGUID(joystick), guid, sizeof(guid));
+        std::string key = guid;
+        // Identical wheels can share a GUID. Prefer a serial that survives USB port changes.
+        if (const char* serial = SDL_GetJoystickSerial(joystick); serial && *serial) {
+            key += "_s" + std::to_string(SDL_crc32(0, serial, SDL_strlen(serial)));
+        } else if (const char* path = SDL_GetJoystickPath(joystick); path && *path) {
+            key += "_p" + std::to_string(SDL_crc32(0, path, SDL_strlen(path)));
+        }
+        return key;
+    }
+
+    // Spare axes can stay at zero indefinitely. Only count axes that have reported travel.
+    std::optional<int> CalibrationAxis(PedalAxes pedals) const {
+        if (mappedPedals) return std::nullopt;
+        if (pedals.calibrated && CanSelect(pedals.accelerator)) return pedals.accelerator;
+        if (CanSelect(pedals.accelerator) || CanSelect(pedals.brake)) return std::nullopt;
+        int candidate = -1;
+        int freeAxis = -1;
+        int available = 0;
+        for (int axis = 0; axis < std::min(axisCount, kMaxTrackedAxes); ++axis) {
+            if (bound[axis]) continue;
+            ++available;
+            freeAxis = axis;
+            if (std::abs(rest[axis]) < restZone) continue;
+            if (candidate >= 0) return std::nullopt;
+            candidate = axis;
+        }
+        if (!available) return std::nullopt;
+        return available == 1 ? freeAxis : candidate;
+    }
+
+    PedalAxes SelectablePedals(PedalAxes pedals) const {
+        if (!CanSelect(pedals.accelerator)) {
+            pedals.accelerator = -1;
+            pedals.invertAccelerator.reset();
+            pedals.calibrated = false;
+        }
+        if (!CanSelect(pedals.brake)) {
+            pedals.brake = -1;
+            pedals.invertBrake.reset();
+        }
+        return pedals;
+    }
+
+    PedalAxes Calibrate(SDL_Joystick* joystick, PedalAxes pedals = {}) {
         const int count = std::min(SDL_GetNumJoystickAxes(joystick), kMaxTrackedAxes);
-        for (int axis = 0; axis < count; ++axis) rest[axis] = SDL_GetJoystickAxis(joystick, axis);
+        std::array<bool, kMaxTrackedAxes> available{};
+        for (int axis = 0; axis < count; ++axis) {
+            rest[axis] = SDL_GetJoystickAxis(joystick, axis);
+            available[axis] = !bound[axis] && std::abs(rest[axis]) >= restZone;
+        }
         activeAccelerator = activeBrake = -1;
-        calibrated = true;
+        unconfirmed.fill(false);
+        restsCalibrated = CalibrationAxis({}) != -1;
+        ambiguous = false;
+        pedals = SelectablePedals(pedals);
+        if (pedals.calibrated) return pedals;
+        const auto resolved = ResolvePedals(pedals, available, count);
+        if (resolved.accelerator >= 0 && resolved.brake >= 0) pedals = resolved;
+        if (pedals.accelerator != pedals.brake) {
+            if (auto direction = DetectInversion(pedals.accelerator)) pedals.invertAccelerator = direction;
+            if (auto direction = DetectInversion(pedals.brake)) pedals.invertBrake = direction;
+        }
+        return pedals;
     }
 
     bool CanSelect(int axis) const {
-        return axis >= 0 && axis < kMaxTrackedAxes && !bound[axis];
+        return axis >= 0 && axis < kMaxTrackedAxes && axis < axisCount && !bound[axis];
     }
 
-    std::optional<bool> DetectInversion(SDL_Joystick* joystick, int axis) const {
-        if (!CanSelect(axis)) return std::nullopt;
-        const auto value = rest[axis] || calibrated || restConfirmed ? rest[axis] : SDL_GetJoystickAxis(joystick, axis);
-        if (std::abs(value) < restZone) return std::nullopt;
-        return value < 0;
+    std::optional<bool> DetectInversion(int axis) const {
+        if (!CanSelect(axis) || unconfirmed[axis] || std::abs(rest[axis]) < restZone) return std::nullopt;
+        return rest[axis] < 0;
     }
 
     PedalState ReadPedals(SDL_Joystick* joystick, PedalAxes pedals) {
@@ -83,54 +138,22 @@ struct WheelInput {
         if (mappedPedals) return {};
         constexpr int threshold = -8000;
         const int count = std::min(SDL_GetNumJoystickAxes(joystick), kMaxTrackedAxes);
-        if (!CanSelect(pedals.accelerator) || pedals.accelerator >= count) {
-            pedals.accelerator = -1;
-        }
-        if (!CanSelect(pedals.brake) || pedals.brake >= count) pedals.brake = -1;
+        const bool needsCalibration = pedals.calibrated && !CanSelect(pedals.accelerator);
+        pedals = SelectablePedals(pedals);
         if (pedals.accelerator >= 0 || pedals.brake == activeAccelerator) activeAccelerator = -1;
         if (pedals.brake >= 0 || pedals.accelerator == activeBrake) activeBrake = -1;
-        if (count == 2 && pedals.accelerator < 0 && pedals.brake < 0) {
-            const int axis = steering[1] ? 0 : 1;
-            const int value = SDL_GetJoystickAxis(joystick, axis);
-            // Zero can be a placeholder while a full-range pedal initializes.
-            if (!calibrated && !bound[axis] && !restConfirmed && rest[axis] == 0) {
-                const auto now = SDL_GetTicks();
-                if (!stableSince) stableSince = now;
-                if (now - *stableSince >= 150 || (value != 0 && std::abs(value) < restZone)) {
-                    restConfirmed = true;
-                } else if (std::abs(value) >= restZone) {
-                    rest[axis] = static_cast<Sint16>(value);
-                    stableSince.reset();
-                }
-            }
-            // An early extreme may be either side of a combined pedal.
-            // Once the rest is established, moving halfway must never change it.
-            if (!calibrated && !bound[axis] && !restConfirmed && std::abs(rest[axis]) >= restZone) {
-                const int travel = rest[axis] < 0 ? value : -value;
-                const bool centered = std::abs(value) < 2000;
-                if (travel >= restZone) {
-                    restConfirmed = true;
-                } else if (!centered && travel > -restZone) {
-                    stableSince.reset();
-                } else {
-                    const auto now = SDL_GetTicks();
-                    if (!stableSince || centered != wasCentered) {
-                        stableSince = now;
-                        wasCentered = centered;
-                    } else if (now - *stableSince >= 150) {
-                        if (centered) rest[axis] = 0;
-                        restConfirmed = true;
-                    }
-                }
-            }
-            if (!bound[axis] && std::abs(rest[axis]) < restZone) {
-                return {value < threshold, value > -threshold};
-            }
+        if (pedals.calibrated && pedals.accelerator >= 0) {
+            const int value = SDL_GetJoystickAxis(joystick, pedals.accelerator);
+            const int travel = pedals.invertAccelerator.value_or(false) ? value : -value;
+            return {travel > -threshold, pedals.brake == pedals.accelerator && travel < threshold};
         }
         const auto learnRest = [&](int axis) {
-            if (calibrated || restConfirmed || rest[axis] != 0) return;
+            if (restsCalibrated || std::abs(rest[axis]) >= restZone) return;
             const Sint16 value = SDL_GetJoystickAxis(joystick, axis);
-            if (std::abs(value) >= restZone) rest[axis] = value;
+            if (std::abs(value) >= restZone) {
+                rest[axis] = value;
+                unconfirmed[axis] = true;
+            }
         };
         std::array<bool, kMaxTrackedAxes> available{};
         // A brake or clutch may wake up after the first two axes have reported.
@@ -141,9 +164,24 @@ struct WheelInput {
                 available[axis] = std::abs(rest[axis]) >= restZone;
             }
         }
+        if (needsCalibration) {
+            ambiguous = true;
+            return {};
+        }
+        // A single raw axis may be a throttle or a combined accelerator and brake.
+        if (const auto axis = CalibrationAxis(pedals)) {
+            ambiguous = *axis >= 0;
+            return {};
+        }
         ambiguous = PedalSelectionAmbiguous(pedals, available, count);
         auto resolved = ResolvePedals(pedals, available, count);
+        // An axis that woke up mid-press has no known released direction.
+        if ((pedals.accelerator < 0 && resolved.accelerator >= 0 && unconfirmed[resolved.accelerator]) ||
+            (pedals.brake < 0 && resolved.brake >= 0 && unconfirmed[resolved.brake])) {
+            ambiguous = true;
+        }
         if (ambiguous) {
+            resolved = pedals;
             // Keep only pedals already used when an extra axis appears.
             if (activeAccelerator >= 0) resolved.accelerator = activeAccelerator;
             if (activeBrake >= 0) resolved.brake = activeBrake;
@@ -152,28 +190,29 @@ struct WheelInput {
             if (activeAccelerator != resolved.accelerator) activeAccelerator = -1;
             if (activeBrake != resolved.brake) activeBrake = -1;
         }
-        const auto direction = [&](int axis, std::optional<bool> saved) {
-            if (axis < 0) return false;
-            if (saved) return *saved;
-            learnRest(axis);
-            return rest[axis] <= -restZone;
+        const auto pressed = [&](int axis, std::optional<bool> direction) {
+            if (axis < 0 || axis >= count) return false;
+            if (!direction) direction = DetectInversion(axis);
+            if (!direction) {
+                ambiguous = true;
+                return false;
+            }
+            const int value = SDL_GetJoystickAxis(joystick, axis);
+            return *direction ? value > -threshold : value < threshold;
         };
         const bool combined = pedals.accelerator >= 0 && pedals.accelerator == pedals.brake;
-        const bool gasPositive = combined ? pedals.invertAccelerator.value_or(false)
-            : direction(resolved.accelerator, pedals.accelerator >= 0 ? pedals.invertAccelerator : std::nullopt);
-        const bool brakePositive = combined ? !gasPositive
-            : direction(resolved.brake, pedals.brake >= 0 ? pedals.invertBrake : std::nullopt);
-        const auto pressed = [&](int axis, bool positive) {
-            if (axis < 0 || axis >= count) return false;
-            const int value = SDL_GetJoystickAxis(joystick, axis);
-            return positive ? value > -threshold : value < threshold;
-        };
-        const PedalState state{pressed(resolved.accelerator, gasPositive), pressed(resolved.brake, brakePositive)};
+        if (combined) {
+            const bool positive = pedals.invertAccelerator.value_or(false);
+            return {pressed(pedals.accelerator, positive), pressed(pedals.brake, !positive)};
+        }
+        const PedalState state{pressed(resolved.accelerator, pedals.invertAccelerator),
+                               pressed(resolved.brake, pedals.invertBrake)};
         if (pedals.accelerator < 0 && state.accelerator) activeAccelerator = resolved.accelerator;
         if (pedals.brake < 0 && state.brake) activeBrake = resolved.brake;
         return state;
     }
 
+    std::string layoutKey;
     bool mappedPedals = false;
     bool ambiguous = false;
 
@@ -181,12 +220,10 @@ private:
     int activeAccelerator = -1;
     int activeBrake = -1;
     static constexpr int restZone = 24000;
-    bool calibrated = false;
-    bool restConfirmed = false;
-    bool wasCentered = false;
-    std::optional<Uint64> stableSince;
-    std::array<bool, kMaxTrackedAxes> steering{};
+    bool restsCalibrated = false;
+    int axisCount = 0;
     std::array<bool, kMaxTrackedAxes> bound{};
+    std::array<bool, kMaxTrackedAxes> unconfirmed{};
     std::array<Sint16, kMaxTrackedAxes> rest{};
 };
 

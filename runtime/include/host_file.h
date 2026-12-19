@@ -116,7 +116,19 @@ inline bool WriteAtomically(const std::filesystem::path& path, std::string_view 
     std::vector<uint8_t> security;
     if (!GetFileSecurityW(target.c_str(), DACL_SECURITY_INFORMATION, nullptr, 0, &securitySize)) {
         const auto error = GetLastError();
-        if (error != ERROR_INSUFFICIENT_BUFFER && error != ERROR_FILE_NOT_FOUND) return false;
+        if (error == ERROR_FILE_NOT_FOUND) {
+            // Failed restoration can leave the only original under its backup name.
+            WIN32_FIND_DATAW data{};
+            const auto pattern = target.native() + L".tmp-*-*-*.bak";
+            const HANDLE backup = FindFirstFileW(pattern.c_str(), &data);
+            if (backup != INVALID_HANDLE_VALUE) {
+                FindClose(backup);
+                return false;
+            }
+            if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+        } else if (error != ERROR_INSUFFICIENT_BUFFER) {
+            return false;
+        }
     }
     if (securitySize != 0) {
         security.resize(securitySize);

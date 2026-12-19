@@ -140,8 +140,6 @@ int g_ffbStrength = RuntimeConfigFile::FfbStrength();
 int g_ffbSpring = RuntimeConfigFile::FfbSpring();
 int g_ffbVibration = RuntimeConfigFile::FfbVibration();
 int g_steeringSensitivity = RuntimeConfigFile::SteeringSensitivity();
-int g_acceleratorAxis = RuntimeConfigFile::AcceleratorAxis();
-int g_brakeAxis = RuntimeConfigFile::BrakeAxis();
 std::array<int32_t, PAD_MAX_CONTROLLERS> g_configuredControllerIndices = [] {
     std::array<int32_t, PAD_MAX_CONTROLLERS> indices{};
     indices.fill(std::numeric_limits<int32_t>::min());
@@ -759,6 +757,7 @@ void DrawRumbleSettings() {
     if (ImGui::Checkbox("Controller vibration", &g_rumbleEnabled)) {
         PAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
         RuntimeConfigFile::SetRumbleEnabled(g_rumbleEnabled);
+        wheel_ffb::NotifyControllersChanged();
         if (!g_rumbleEnabled) {
             // Stop whatever is already running: the game will not send another
             // motor command until its own state machine decides to.
@@ -836,6 +835,62 @@ void DrawMotionTrickSettings(uint32_t port) {
     ImGui::Unindent();
 }
 
+void DrawPedalSetupHint() {
+    if (g_topBarVisible || StartupScreenVisible()) return;
+    const int port = wheel_ffb::PedalSetupPort();
+    if (port < 0) return;
+    const auto* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(viewport->GetCenter().x, viewport->Pos.y + viewport->Size.y - 16),
+                            ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    constexpr auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                           ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize |
+                           ImGuiWindowFlags_NoFocusOnAppearing;
+    if (ImGui::Begin("Wheel calibration", nullptr, flags)) {
+        ImGui::Text("Player %d pedals need setup. Open F10 > Controller settings.", port + 1);
+    }
+    ImGui::End();
+}
+
+void DrawPedalCalibration(const wheel_ffb::PedalSample& sample, RuntimeConfigFile::WheelSettings& settings) {
+    static std::optional<wheel_ffb::PedalSample> pressed;
+    static int lastFrame = -1;
+    const int frame = ImGui::GetFrameCount();
+    if (pressed && (frame != lastFrame + 1 || pressed->instance != sample.instance ||
+                    pressed->key != sample.key || pressed->axis != sample.axis)) {
+        pressed.reset();
+    }
+    lastFrame = frame;
+    const auto& layouts = settings.config.pedalLayouts;
+    const auto saved = layouts.find(sample.key);
+    if (saved == layouts.end() || !saved->second.calibrated || saved->second.accelerator != sample.axis) {
+        ImGui::TextWrapped("Calibrate this wheel to enable its pedal axis.");
+        if (sample.hasSpareAxis) {
+            ImGui::TextWrapped("For separate pedals, press and release both first, then click Set released pedal positions.");
+        }
+    } else {
+        ImGui::TextDisabled("%s", saved->second.brake == sample.axis ? "Combined accelerator and brake" : "Single throttle");
+        if (sample.hasSpareAxis) ImGui::TextWrapped("For a separate brake, select its axis above and set released positions.");
+    }
+    if (!pressed) {
+        ImGui::TextWrapped("Hold the accelerator fully down, then click Capture.");
+        ImGui::BeginDisabled(std::abs(sample.value) < 24000);
+        if (ImGui::Button("Capture accelerator")) pressed = sample;
+        ImGui::EndDisabled();
+    } else {
+        ImGui::TextWrapped("Release all pedals, then save the layout for this wheel.");
+        const auto layout = wheel_ffb::CalibratedLayout(sample.axis, pressed->value, sample.value);
+        const bool throttleOnly = sample.hasSpareAxis && layout && layout->brake < 0;
+        ImGui::BeginDisabled(!layout);
+        if (ImGui::Button(throttleOnly ? "Save without a brake" : "Save pedal layout") && layout) {
+            settings.SetPedalLayout(sample.key, *layout);
+            pressed.reset();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel##pedals")) pressed.reset();
+    }
+}
+
 void DrawWheelSettings(uint32_t port) {
     static RuntimeConfigFile::WheelSettings settings(RuntimeConfigFile::Mutable());
     const int selectedIndex = PADGetIndexForPort(port);
@@ -856,14 +911,16 @@ void DrawWheelSettings(uint32_t port) {
     }
 
     if (wheel_ffb::IsWheelPort(port)) {
-        ImGui::SeparatorText("Wheel settings (all players)");
-        ImGui::TextDisabled("Steering, raw pedals and force feedback are shared.");
+        ImGui::SeparatorText("Wheel settings");
+        ImGui::TextDisabled("Pedals are saved per wheel. Steering and force feedback are shared.");
+        ImGui::BeginDisabled(!g_rumbleEnabled);
         bool ffbEnabled = RuntimeConfigFile::FfbEnabled();
         if (ImGui::Checkbox("Force feedback##ffb", &ffbEnabled)) {
             settings.SetFfbEnabled(ffbEnabled);
             wheel_ffb::NotifyControllersChanged();
         }
-        ImGui::TextDisabled("%s", wheel_ffb::StatusText(port));
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("%s", g_rumbleEnabled ? wheel_ffb::StatusText(port) : "Controller vibration is off");
         ImGui::SetNextItemWidth(190.0f * ImGui::GetIO().FontGlobalScale);
         if (ImGui::SliderInt("Steering sensitivity", &g_steeringSensitivity, 100, 900, "%d%%",
                              ImGuiSliderFlags_AlwaysClamp)) {
@@ -892,59 +949,59 @@ void DrawWheelSettings(uint32_t port) {
         }
         ImGui::ProgressBar((wheel_ffb::SteeringPosition(port) + 1.0f) * 0.5f,
                            ImVec2(190.0f * ImGui::GetIO().FontGlobalScale, 0.0f), "Steering");
-        const auto pedalCombo = [port](const char* label, int& axis, bool accelerator) {
+        const auto device = wheel_ffb::PedalDeviceKey(port);
+        auto axes = RuntimeConfigFile::PedalsForWheel(device);
+        const auto sample = wheel_ffb::SinglePedalSample(port);
+        const bool mappedPedals = wheel_ffb::UsesMappedPedals(port);
+        if (!mappedPedals && axes.calibrated && !wheel_ffb::CanSelectPedal(port, axes.accelerator)) {
+            axes = {};
+            ImGui::TextWrapped("The calibrated axis is unavailable. Set up the pedals again to enable them.");
+        }
+        const auto pedalCombo = [&](const char* label, int& axis, bool accelerator) {
+            auto& direction = accelerator ? axes.invertAccelerator : axes.invertBrake;
+            const char* automatic = axes.calibrated && !accelerator ? "No separate brake" : "Detected automatically";
             ImGui::SetNextItemWidth(190.0f * ImGui::GetIO().FontGlobalScale);
             const bool manual = wheel_ffb::CanSelectPedal(port, axis);
-            const std::string current = manual ? "Axis " + std::to_string(axis) : "Detected automatically";
+            const std::string current = manual ? "Axis " + std::to_string(axis) : automatic;
             if (ImGui::BeginCombo(label, current.c_str())) {
                 for (int value = -1; value < 8; ++value) {
                     if (value >= 0 && !wheel_ffb::CanSelectPedal(port, value)) continue;
                     const std::string name =
-                        value < 0 ? "Detected automatically" : "Axis " + std::to_string(value);
-                    if (ImGui::Selectable(name.c_str(), value == axis)) {
-                        axis = value;
-                        if (axis >= 0) {
-                            settings.SetPedalInverted(accelerator, wheel_ffb::DetectPedalInversion(port, axis));
-                        }
-                        if (accelerator) {
-                            settings.SetAcceleratorAxis(value);
-                        } else {
-                            settings.SetBrakeAxis(value);
-                        }
+                        value < 0 ? automatic : "Axis " + std::to_string(value);
+                    if (ImGui::Selectable(name.c_str(), value == axis) && value != axis) {
+                        axes.SelectAxis(accelerator, value, wheel_ffb::DetectPedalInversion(port, value));
+                        settings.SetPedalLayout(device, axes);
                     }
                 }
                 ImGui::EndCombo();
             }
-            if (manual && !accelerator && axis == g_acceleratorAxis) {
+            if (manual && !accelerator && axis == axes.accelerator) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("Opposite");
             } else if (manual) {
                 ImGui::SameLine();
                 ImGui::PushID(label);
-                const auto saved = RuntimeConfigFile::PedalInverted(accelerator);
-                bool inverted = saved.value_or(false);
-                if (!saved && g_acceleratorAxis != g_brakeAxis) {
+                bool inverted = direction.value_or(false);
+                if (!direction && axes.accelerator != axes.brake) {
                     inverted = wheel_ffb::DetectPedalInversion(port, axis).value_or(false);
                 }
-                if (ImGui::Checkbox("Invert", &inverted)) settings.SetPedalInverted(accelerator, inverted);
+                if (ImGui::Checkbox("Invert", &inverted)) {
+                    direction = inverted;
+                    settings.SetPedalLayout(device, axes);
+                }
                 ImGui::PopID();
             }
         };
-        const bool mappedPedals = wheel_ffb::UsesMappedPedals(port);
         ImGui::BeginDisabled(mappedPedals);
-        pedalCombo("Accelerator", g_acceleratorAxis, true);
-        pedalCombo("Brake", g_brakeAxis, false);
-        if (ImGui::Button("Set released pedal positions")) {
-            wheel_ffb::CalibratePedals(port);
-            for (bool accelerator : {true, false}) {
-                const int axis = accelerator ? g_acceleratorAxis : g_brakeAxis;
-                if (g_acceleratorAxis == g_brakeAxis || !wheel_ffb::CanSelectPedal(port, axis)) continue;
-                if (const auto inverted = wheel_ffb::DetectPedalInversion(port, axis)) {
-                    settings.SetPedalInverted(accelerator, inverted);
-                }
-            }
+        pedalCombo("Accelerator", axes.accelerator, true);
+        pedalCombo("Brake", axes.brake, false);
+        if (sample) {
+            DrawPedalCalibration(*sample, settings);
+        } else if (ImGui::Button("Set released pedal positions")) {
+            const auto released = wheel_ffb::CalibratePedals(port, axes);
+            if (released.accelerator >= 0 || released.brake >= 0) settings.SetPedalLayout(device, released);
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Press and release both pedals, then click with your feet off.");
+        if (!sample && ImGui::IsItemHovered()) ImGui::SetTooltip("Press and release both pedals, then click with your feet off.");
         ImGui::EndDisabled();
         if (mappedPedals) {
             ImGui::TextDisabled("Pedals use the SDL layout. Use Customize below to map both pedals.");
@@ -952,11 +1009,14 @@ void DrawWheelSettings(uint32_t port) {
             ImGui::TextDisabled("Use Customize below to reassign axes already in the SDL layout.");
         }
         ImGui::TextDisabled("Set the rotation range in your wheel driver.");
-        if (wheel_ffb::AmbiguousPedals(port)) ImGui::TextWrapped("Multiple pedal axes detected. Select the accelerator and brake above.");
+        if (!sample && !mappedPedals && wheel_ffb::AmbiguousPedals(port)) {
+            ImGui::TextWrapped("Pedal layout uncertain. Release the pedals and click Set released pedal positions, "
+                               "or select the axes above. For combined pedals, select the same axis for both.");
+        }
     }
     if (settings.changed) settings.Save();
     if (!settings.pending.empty()) {
-        ImGui::TextWrapped("Wheel settings could not be saved. Changes apply only to this session.");
+        ImGui::TextWrapped("Could not confirm the save. Check Config.toml and restore it if missing before retrying.");
         if (ImGui::Button("Retry saving wheel settings")) settings.Save();
     }
 }
@@ -2299,6 +2359,7 @@ void Draw() noexcept {
     DrawRestartPrompt();
     controller_mapping_wizard::Draw();
     ApplyInputBlockState();
+    DrawPedalSetupHint();
     DrawStartupScreen();
 }
 

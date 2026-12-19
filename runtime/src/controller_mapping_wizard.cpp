@@ -201,7 +201,10 @@ std::string BuildMappingString() {
     return mapping;
 }
 
+constexpr std::string_view kWheelLayoutMarker = "# wiicompiled wheel ";
+
 bool PersistMapping(const std::string& guid, const std::string& mapping) {
+    const std::string marker = std::string(kWheelLayoutMarker) + guid;
     const std::filesystem::path path = MappingDbPath();
     std::string contents;
     std::error_code ec;
@@ -210,7 +213,7 @@ bool PersistMapping(const std::string& guid, const std::string& mapping) {
         if (!in) return false;
         std::string line;
         while (std::getline(in, line)) {
-            if (line.rfind(guid + ",", 0) != 0) {
+            if (line.rfind(guid + ",", 0) != 0 && RuntimeConfigFile::Trim(line) != marker) {
                 contents += line;
                 contents += '\n';
             }
@@ -218,6 +221,7 @@ bool PersistMapping(const std::string& guid, const std::string& mapping) {
         if (in.bad() || !in.eof()) return false;
     }
     if (ec) return false;
+    if (g_wizard.wheel && HasBuiltinMapping(guid)) contents += marker + '\n';
     contents += mapping;
     contents += '\n';
     return RuntimeHostFile::WriteAtomically(path, contents);
@@ -395,14 +399,19 @@ void LoadPersistedMappings() {
     }
     std::string line;
     int added = 0;
+    std::string wheelGuid;
     while (std::getline(in, line)) {
         const std::string trimmed = RuntimeConfigFile::Trim(line);
-        if (trimmed.empty() || trimmed[0] == '#') {
+        const auto guid = controller_mapping_rules::MappingGuid(trimmed);
+        const bool customized = !wheelGuid.empty() && guid == wheelGuid;
+        wheelGuid.clear();
+        if (trimmed.starts_with(kWheelLayoutMarker)) {
+            wheelGuid = trimmed.substr(kWheelLayoutMarker.size());
             continue;
         }
-        // Built-in devices are never offered the wizard, so a line for one is
-        // an older wizard mapping; keep the built-in one instead.
-        if (HasBuiltinMapping(controller_mapping_rules::MappingGuid(trimmed))) {
+        if (trimmed.empty() || trimmed[0] == '#') continue;
+        // Keep old adapter mappings suppressed unless saved by the wheel wizard.
+        if (!customized && HasBuiltinMapping(guid)) {
             RT_LOG(RT_TAG_CONFIG) << "gamecontrollerdb.txt: using the built-in mapping instead of: "
                                   << trimmed << std::endl;
             continue;

@@ -23,6 +23,7 @@
 #include <toml.hpp>
 #include "platform/host_platform.h"
 #include "host_file.h"
+#include "wheel_rules.h"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -109,6 +110,7 @@ struct RuntimeUserConfig {
     std::optional<int32_t> brakeAxis;
     std::optional<bool> acceleratorInverted;
     std::optional<bool> brakeInverted;
+    std::map<std::string, wheel_ffb::PedalAxes> pedalLayouts;
     // Per-port overrides of controllerButtons ("a_1" .. "right_4", the suffix is port + 1).
     // A port falls back to the shared controllerButtons entry while its override is unset, so
     // configs written before per-port bindings keep applying to every port unchanged.
@@ -435,6 +437,21 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.brakeAxis = FindConfigInt(document, "controller", "brake_axis");
     config.acceleratorInverted = FindConfigValue<bool>(document, "controller", "accelerator_inverted");
     config.brakeInverted = FindConfigValue<bool>(document, "controller", "brake_inverted");
+    if (document.contains("wheel_pedals") && document.at("wheel_pedals").is_table()) {
+        const auto& layouts = document.at("wheel_pedals");
+        for (const auto& [key, value] : layouts.as_table()) {
+            if (!value.is_table()) continue;
+            const auto gas = FindConfigInt(layouts, key, "accelerator_axis");
+            const auto brake = FindConfigInt(layouts, key, "brake_axis");
+            if (!gas || !brake || *gas < -1 || *brake < -1 || *gas >= wheel_ffb::kMaxTrackedAxes ||
+                *brake >= wheel_ffb::kMaxTrackedAxes) continue;
+            wheel_ffb::PedalAxes axes{*gas, *brake, FindConfigValue<bool>(layouts, key, "accelerator_inverted"),
+                                      FindConfigValue<bool>(layouts, key, "brake_inverted"),
+                                      FindConfigValue<bool>(layouts, key, "calibrated").value_or(false)};
+            if (axes.calibrated && (*gas < 0 || !axes.invertAccelerator.has_value() || (*brake >= 0 && *brake != *gas))) continue;
+            config.pedalLayouts.emplace(key, axes);
+        }
+    }
     config.rumbleEnabled = FindConfigValue<bool>(document, "controller", "rumble");
     config.motionTrick = FindConfigValue<bool>(document, "controller", "motion_trick");
     if (const auto value = FindConfigInt(document, "controller", "motion_trick_sensitivity"); value && *value >= 1 && *value <= 5) {
@@ -608,7 +625,9 @@ inline const std::optional<std::string>& ControllerButton(size_t index) {
     return index < Get().controllerButtons.size() ? Get().controllerButtons[index] : empty;
 }
 
-inline bool FfbEnabled(bool fallback = true) { return Get().ffbEnabled.value_or(fallback); }
+inline bool FfbEnabled() {
+    return Get().rumbleEnabled.value_or(true) && Get().ffbEnabled.value_or(true);
+}
 
 inline int32_t FfbStrength(int32_t fallback = 100) {
     return std::clamp(Get().ffbStrength.value_or(fallback), 0, 100);
@@ -642,6 +661,13 @@ inline int32_t BrakeAxis(int32_t fallback = -1) {
 
 inline std::optional<bool> PedalInverted(bool accelerator) {
     return accelerator ? Get().acceleratorInverted : Get().brakeInverted;
+}
+
+inline wheel_ffb::PedalAxes PedalsForWheel(const std::string& key) {
+    const auto& layouts = Get().pedalLayouts;
+    const auto saved = layouts.find(key);
+    if (saved != layouts.end()) return saved->second;
+    return {AcceleratorAxis(), BrakeAxis(), PedalInverted(true), PedalInverted(false)};
 }
 
 inline int32_t SteeringSensitivity(int32_t fallback = 350) {
@@ -684,7 +710,8 @@ using SettingChanges = std::map<std::pair<std::string, std::string>, std::string
 
 // Commit related F10 edits together. An unparseable file is left untouched.
 template <class Operations = RuntimeHostFile::FileOperations>
-inline bool WriteSettingsFile(const std::filesystem::path& path, const SettingChanges& changes) {
+inline bool WriteSettingsFile(const std::filesystem::path& path, const SettingChanges& changes,
+                              bool allowCreate = false) {
     std::lock_guard<std::mutex> lock(ConfigWriteMutex());
     std::error_code ec;
     const auto target = RuntimeHostFile::WriteTarget(path, ec);
@@ -698,7 +725,7 @@ inline bool WriteSettingsFile(const std::filesystem::path& path, const SettingCh
         const bool read = std::feof(input.get()) && !std::ferror(input.get());
         const bool closed = std::fclose(input.release()) == 0;
         if (!read || !closed) return false;
-    } else if (errno != ENOENT) {
+    } else if (!allowCreate || errno != ENOENT) {
         return false;
     }
     for (const auto& [field, value] : changes) {
@@ -720,7 +747,7 @@ inline bool WriteSettingsFile(const std::filesystem::path& path, const SettingCh
 template <class Operations = RuntimeHostFile::FileOperations>
 inline bool WriteSettingFile(const std::filesystem::path& path, std::string_view section,
                              std::string_view key, std::string_view value) {
-    return WriteSettingsFile<Operations>(path, {{{std::string(section), std::string(key)}, std::string(value)}});
+    return WriteSettingsFile<Operations>(path, {{{std::string(section), std::string(key)}, std::string(value)}}, true);
 }
 
 inline bool WriteSetting(std::string_view section, std::string_view key, std::string_view value) {
@@ -877,22 +904,18 @@ struct WheelSettings {
         Stage("ffb", "spring", std::to_string(value));
     }
 
-    void SetAcceleratorAxis(int32_t value) {
-        value = value >= 0 && value <= 7 ? value : -1;
-        config.acceleratorAxis = value;
-        Stage("controller", "accelerator_axis", std::to_string(value));
-    }
-
-    void SetBrakeAxis(int32_t value) {
-        value = value >= 0 && value <= 7 ? value : -1;
-        config.brakeAxis = value;
-        Stage("controller", "brake_axis", std::to_string(value));
-    }
-
-    void SetPedalInverted(bool accelerator, std::optional<bool> value) {
-        (accelerator ? config.acceleratorInverted : config.brakeInverted) = value;
-        Stage("controller", accelerator ? "accelerator_inverted" : "brake_inverted",
-                            !value ? R"("auto")" : *value ? "true" : "false");
+    void SetPedalLayout(const std::string& key, wheel_ffb::PedalAxes axes) {
+        if (key.empty()) return;
+        config.pedalLayouts.insert_or_assign(key, axes);
+        const std::string section = "wheel_pedals." + key;
+        const auto direction = [](std::optional<bool> value) {
+            return !value ? R"("auto")" : *value ? "true" : "false";
+        };
+        Stage(section.c_str(), "accelerator_axis", std::to_string(axes.accelerator));
+        Stage(section.c_str(), "brake_axis", std::to_string(axes.brake));
+        Stage(section.c_str(), "accelerator_inverted", direction(axes.invertAccelerator));
+        Stage(section.c_str(), "brake_inverted", direction(axes.invertBrake));
+        Stage(section.c_str(), "calibrated", axes.calibrated ? "true" : "false");
     }
 
     void SetSteeringSensitivity(int32_t value) {

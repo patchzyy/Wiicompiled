@@ -10,11 +10,29 @@ namespace wheel_ffb {
 constexpr int kMaxTrackedAxes = 8;
 
 struct PedalAxes {
-    int accelerator;
-    int brake;
+    int accelerator = -1;
+    int brake = -1;
     std::optional<bool> invertAccelerator = {};
     std::optional<bool> invertBrake = {};
+    bool calibrated = false;
+
+    void SelectAxis(bool gas, int axis, std::optional<bool> inverted) {
+        if (gas && calibrated && accelerator == brake) {
+            brake = -1;
+            invertBrake.reset();
+        }
+        (gas ? accelerator : brake) = axis;
+        (gas ? invertAccelerator : invertBrake) = inverted;
+        calibrated = calibrated && !gas && axis < 0;
+    }
 };
+
+inline std::optional<PedalAxes> CalibratedLayout(int axis, int pressed, int released) {
+    if (axis < 0 || axis >= kMaxTrackedAxes || std::abs(pressed) < 24000) return std::nullopt;
+    const bool combined = std::abs(released) <= 4000;
+    if (!combined && (pressed > 0 ? -released : released) < 24000) return std::nullopt;
+    return PedalAxes{axis, combined ? axis : -1, pressed > 0, {}, true};
+}
 
 inline bool PedalSelectionAmbiguous(PedalAxes axes, const std::array<bool, kMaxTrackedAxes>& available, int count) {
     const int missing = (axes.accelerator < 0) + (axes.brake < 0);

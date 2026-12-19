@@ -54,15 +54,41 @@ int main() {
 
         RuntimeUserConfig live;
         RuntimeConfigFile::WheelSettings wheel(live);
+        wheel.SetPedalLayout("wheel_0", {0, -1, true, {}, true});
+        wheel.SetPedalLayout("other_1", {1, 2, true, false});
+        wheel.SetPedalLayout("wheel_0", {1, 1, false, {}, true});
         wheel.SetFfbWheelGuid("test-wheel");
         Require(live.ffbForceWheel == true && live.ffbWheelGuid == "test-wheel", "wheel override not applied");
         Write(path, original);
         Require(!RuntimeConfigFile::WriteSettingsFile<FailedWrite>(path, wheel.pending) &&
                 Read(path) == original, "wheel override partially saved");
+        const auto backup = root / "Config.toml.bak";
+        std::filesystem::rename(path, backup);
+        Require(!RuntimeConfigFile::WriteSettingsFile(path, wheel.pending) &&
+                !std::filesystem::exists(path), "wheel retry replaced a missing config with partial settings");
+        std::filesystem::rename(backup, path);
         Require(RuntimeConfigFile::WriteSettingsFile(path, wheel.pending), "wheel retry failed");
         config = toml::parse_str(Read(path));
-        Require(config.at("ffb").at("force_wheel").as_boolean() &&
+        Require(config.at("paths").at("dvd_root").as_string() == "a/b" &&
+                config.at("ffb").at("force_wheel").as_boolean() &&
                 config.at("ffb").at("force_wheel_guid").as_string() == "test-wheel", "wheel override missing");
+        const auto reloaded = RuntimeConfigFile::ParseConfigDocument(config);
+        const auto& shared = reloaded.pedalLayouts.at("wheel_0");
+        const auto& separate = reloaded.pedalLayouts.at("other_1");
+        Require(reloaded.pedalLayouts.size() == 2 && shared.calibrated && shared.invertAccelerator == false &&
+                shared.accelerator == 1 && shared.brake == 1 && !separate.calibrated && separate.accelerator == 1 &&
+                separate.brake == 2 && separate.invertAccelerator == true && separate.invertBrake == false,
+                "manual settings displaced a different wheel's calibration");
+        const auto malformed = RuntimeConfigFile::ParseConfigDocument(toml::parse_str(
+            "[wheel_pedals]\nbad = 123\n[wheel_pedals.invalid]\naccelerator_axis = 9\nbrake_axis = -1\n"
+            "[wheel_pedals.incomplete]\naccelerator_axis = 1\nbrake_axis = -1\ncalibrated = true\n"
+            "[wheel_pedals.valid]\naccelerator_axis = 0\nbrake_axis = -1\n"));
+        Require(malformed.pedalLayouts.size() == 1 && malformed.pedalLayouts.at("valid").accelerator == 0,
+                "invalid pedal settings affected other devices");
+        Write(path, "wheel_pedals = false\n");
+        Require(!RuntimeConfigFile::WriteSettingsFile(path, wheel.pending) && Read(path) == "wheel_pedals = false\n",
+                "wheel layout replaced a conflicting table");
+        Write(path, original);
         wheel.SetFfbWheelGuid("");
         Require(live.ffbForceWheel == false && live.ffbWheelGuid == "", "wheel override not cleared");
         Require(RuntimeConfigFile::WriteSettingsFile(path, wheel.pending), "wheel override clear failed");

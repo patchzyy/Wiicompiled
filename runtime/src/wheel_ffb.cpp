@@ -83,6 +83,7 @@ struct InputState {
     SDL_JoystickID instance = 0;
     std::optional<WheelInput> wheelInput;
     bool bindingsChanged = false;
+    Clock::time_point setupHintUntil{};
     uint32_t suppressedPedals = 0;
     bool suppressSteering = false;
 };
@@ -633,6 +634,37 @@ bool AmbiguousPedals(uint32_t port) {
     return joystick && InputFor(StateForPort(port, joystick)).ambiguous;
 }
 
+std::string PedalDeviceKey(uint32_t port) {
+    auto* joystick = WheelForPort(port);
+    if (!joystick) return {};
+    return InputFor(StateForPort(port, joystick)).layoutKey;
+}
+
+std::optional<PedalSample> SinglePedalSample(uint32_t port) {
+    auto* joystick = WheelForPort(port);
+    if (!joystick || !SDL_JoystickConnected(joystick)) return std::nullopt;
+    auto& state = StateForPort(port, joystick);
+    const auto& input = InputFor(state);
+    const auto axis = input.CalibrationAxis(RuntimeConfigFile::PedalsForWheel(input.layoutKey));
+    if (!axis || *axis < 0) return std::nullopt;
+    bool spare = false;
+    for (int i = 0; i < kMaxTrackedAxes; ++i) {
+        if (i != *axis && input.CanSelect(i)) spare = true;
+    }
+    return PedalSample{state.instance, input.layoutKey, SDL_GetJoystickAxis(joystick, *axis), *axis, spare};
+}
+
+int PedalSetupPort() {
+    const auto now = Clock::now();
+    for (int port = 0; port < PAD_CHANMAX; ++port) {
+        const auto& state = g_inputStates[port];
+        if (now >= state.setupHintUntil) continue;
+        auto* joystick = WheelForPort(port);
+        if (joystick && SDL_GetJoystickID(joystick) == state.instance) return port;
+    }
+    return -1;
+}
+
 bool CanSelectPedal(uint32_t port, int axis) {
     SDL_Joystick* joystick = WheelForPort(port);
     return joystick && axis < SDL_GetNumJoystickAxes(joystick) &&
@@ -642,13 +674,14 @@ bool CanSelectPedal(uint32_t port, int axis) {
 std::optional<bool> DetectPedalInversion(uint32_t port, int axis) {
     SDL_Joystick* joystick = WheelForPort(port);
     if (!joystick) return std::nullopt;
-    return InputFor(StateForPort(port, joystick)).DetectInversion(joystick, axis);
+    return InputFor(StateForPort(port, joystick)).DetectInversion(axis);
 }
 
-void CalibratePedals(uint32_t port) {
+PedalAxes CalibratePedals(uint32_t port, PedalAxes axes) {
     if (SDL_Joystick* joystick = WheelForPort(port)) {
-        InputFor(StateForPort(port, joystick)).Calibrate(joystick);
+        return InputFor(StateForPort(port, joystick)).Calibrate(joystick, axes);
     }
+    return axes;
 }
 
 uint32_t PedalButtons(uint32_t port) {
@@ -660,9 +693,14 @@ uint32_t PedalButtons(uint32_t port) {
         return 0;
     }
     auto& state = StateForPort(port, joystick);
-    const PedalAxes axes{RuntimeConfigFile::AcceleratorAxis(), RuntimeConfigFile::BrakeAxis(),
-                         RuntimeConfigFile::PedalInverted(true), RuntimeConfigFile::PedalInverted(false)};
-    const auto pedals = InputFor(state).ReadPedals(joystick, axes);
+    auto& input = InputFor(state);
+    const auto axes = RuntimeConfigFile::PedalsForWheel(input.layoutKey);
+    const auto pedals = input.ReadPedals(joystick, axes);
+    if (!input.ambiguous) {
+        state.setupHintUntil = {};
+    } else if (!g_inputBlocked && state.setupHintUntil == Clock::time_point{}) {
+        state.setupHintUntil = Clock::now() + std::chrono::seconds(12);
+    }
     const uint32_t pressed = (pedals.accelerator ? PAD_BUTTON_A : 0) | (pedals.brake ? PAD_BUTTON_B : 0);
     if (g_inputBlocked) {
         state.suppressedPedals = pressed;
