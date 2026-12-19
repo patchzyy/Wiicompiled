@@ -1711,7 +1711,8 @@ void DrawFpsOverlay() {
     const double refreshRate = aurora_get_display_refresh_rate();
     const bool interpolationInactive = targetFps > 60 && !aurora_display_shows_interpolation();
     static PacingWarning warning;
-    const bool unevenPacing = warning.Visible(targetFps, refreshRate, g_vsync, interpolationInactive, Clock::now());
+    const bool unevenPacing = !StartupScreenVisible() &&
+        warning.Visible(targetFps, refreshRate, g_vsync, interpolationInactive, Clock::now());
     PerfStats::SetOverlayEnabled(g_debugOverlay);
     const bool showFps = g_showFps || g_debugOverlay;
     if (!showFps && !unevenPacing && !interpolationInactive) {

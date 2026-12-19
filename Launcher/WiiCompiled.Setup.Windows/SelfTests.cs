@@ -1986,14 +1986,24 @@ internal static partial class SelfTests
 
             Expect(ProductStatus.Current, "A freshly built Retro Rewind");
 
+            PortableRoot.Create(root);
+            var config = Path.Combine(PortableRoot.UserDataDirectory(root), RuntimeConfiguration.ConfigFileName);
+            File.WriteAllText(config, "[paths]\nnand_root = 123\n");
+            if (ConsoleCommands.InspectProducts(installation, canonical).RetroRewind.Status != ProductStatus.Current)
+                throw new Exception("An explicit Retro Rewind folder depended on the stored config.");
+            var blocked = ConsoleCommands.InspectProducts(installation).RetroRewind;
+            if (blocked.Status != ProductStatus.Blocked || !blocked.Detail.Contains(config))
+                throw new Exception("Invalid config did not block inspection of the recorded folder.");
+            File.Delete(config);
+
             // The whole point of the canonical-source model: assets change constantly and the
             // runtime reads them live, so they must never make the backend rebuild anything.
             File.WriteAllText(Path.Combine(canonical, "asset.txt"), "asset-B");
             Directory.CreateDirectory(Path.Combine(canonical, "new-course-directory"));
             Expect(ProductStatus.Current, "An asset-only Retro Rewind update");
 
-            var unreadableCanonical = installation.CheckRetroRewind(fingerprint, null,
-                "The canonical Retro Rewind folder cannot be read: missing.");
+            var unreadableCanonical = ConsoleCommands.InspectProducts(installation,
+                Path.Combine(root, "missing")).RetroRewind;
             if (unreadableCanonical.Status != ProductStatus.InputsMissing ||
                 !unreadableCanonical.ActionRequired)
                 throw new Exception("A missing canonical Retro Rewind folder did not fail closed.");
