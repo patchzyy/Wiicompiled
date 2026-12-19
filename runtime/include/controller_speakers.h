@@ -22,11 +22,15 @@ constexpr Ports kUnused{-1, -1, -1, -1};
 
 // PAD ports and WPAD channels are independent. Keep existing assignments
 // stable and leave the lower channels free for newly connected Wii Remotes.
-inline Ports AssignChannels(Ports previous, unsigned ready, unsigned wpad, unsigned playing = 0) {
+inline Ports AssignChannels(Ports previous, unsigned ready, unsigned wpad, unsigned playing = 0,
+                            unsigned retrying = 0) {
     Ports result = kUnused;
     for (int channel = 0; channel < 4; ++channel) {
         const int port = previous[channel];
-        if (port >= 0 && (ready & (1u << port)) && !(wpad & (1u << channel))) {
+        if (port < 0 || (wpad & (1u << channel))) continue;
+        // A retry can keep a playing line, but cannot claim a new one.
+        const bool keep = (retrying & (1u << port)) && (playing & (1u << channel));
+        if ((ready & (1u << port)) || keep) {
             result[channel] = port;
             ready &= ~(1u << port);
         }
@@ -43,10 +47,10 @@ inline Ports AssignChannels(Ports previous, unsigned ready, unsigned wpad, unsig
     return result;
 }
 
-inline uint32_t LineMask(const Ports& routes) {
+inline uint32_t LineMask(const Ports& routes, unsigned ready = 0xf) {
     uint32_t lines = 0;
     for (int channel = 0; channel < 4; ++channel) {
-        if (routes[channel] >= 0) lines |= 2u << channel;
+        if (routes[channel] >= 0 && (ready & (1u << routes[channel]))) lines |= 2u << channel;
     }
     return lines;
 }

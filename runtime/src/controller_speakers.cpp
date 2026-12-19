@@ -215,8 +215,13 @@ void Run(State& state) {
                 if (!output->Write(queue.blocks[j])) output.reset();
             }
             std::lock_guard publish(state.mutex);
-            if (pads[i].id == state.pads[i].id && output) state.ready |= 1u << i;
-            else state.ready &= ~(1u << i);
+            if (pads[i].id != state.pads[i].id) continue;
+            if (output) {
+                state.ready |= 1u << i;
+            } else {
+                state.ready &= ~(1u << i);
+                state.queues[i].size = 0;
+            }
         }
     }
 }
@@ -227,12 +232,16 @@ void UpdatePads() {
     State& state = Speakers();
     std::lock_guard lock(state.mutex);
     if (state.stopping) return;
+    unsigned retrying = 0;
     for (int port = 0; port < 4; ++port) {
         const auto index = PADGetIndexForPort(port);
         auto* gamepad = index < 0 ? nullptr : PADGetSDLGamepadForIndex(index);
         SDL_JoystickID id = gamepad ? SDL_GetGamepadID(gamepad) : 0;
         // Keep an open pad on its line at zero gain. Render applies the live volume.
-        if (state.pads[port].id == id) continue;
+        if (state.pads[port].id == id) {
+            if (id && !(state.ready & (1u << port))) retrying |= 1u << port;
+            continue;
+        }
         const int pid = gamepad ? SDL_GetGamepadProduct(gamepad) : 0;
         const Device type = pid == 0x09cc ? PS4 : PS5;
         const char* path = gamepad ? SDL_GetGamepadPath(gamepad) : nullptr;
@@ -254,7 +263,7 @@ void UpdatePads() {
         state.pending = true;
         state.wake.notify_one();
     }
-    if (!state.ready && !state.lines) return;
+    if (!state.ready && state.routes == kUnused) return;
 
     // WPADProbe's per-channel status. A Bluetooth slot need not have the
     // same index as the channel WPAD assigned to it.
@@ -266,8 +275,8 @@ void UpdatePads() {
     // A BasicSound keeps its output line until it is rerouted or stopped.
     uint32_t playing = 0;
     for (const auto& sound : state.soundLines) playing |= sound.second;
-    state.routes = AssignChannels(state.routes, state.ready, wpad, playing >> 1);
-    state.lines = LineMask(state.routes);
+    state.routes = AssignChannels(state.routes, state.ready, wpad, playing >> 1, retrying);
+    state.lines = LineMask(state.routes, state.ready);
 }
 
 uint32_t ActiveLines() {

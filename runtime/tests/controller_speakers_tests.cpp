@@ -27,6 +27,20 @@ int main() {
     CHECK((AssignChannels(mixed, 0b1001, 0b1001, 0) == Ports{-1, 3, 0, -1}));
     CHECK((AssignChannels(kUnused, 0b0001, 0, 0b1000) == Ports{-1, -1, 0, -1}));
     CHECK((AssignChannels(mixed, 0b1010, 0b0100) == Ports{-1, 3, -1, 1}));
+
+    const Ports original = AssignChannels(kUnused, 1, 0);
+    const Ports retry = AssignChannels(original, 0, 0, playing >> 1, 1);
+    CHECK(retry == original && LineMask(retry, 0) == 0);
+    CHECK(AssignChannels(retry, 1, 0, playing >> 1) == original);
+    const Ports other = AssignChannels(retry, 2, 0, playing >> 1, 1);
+    CHECK((other == Ports{-1, -1, 1, 0}) && LineMask(other, 2) == 0x08);
+    CHECK(AssignChannels(other, 3, 0, playing >> 1) == other);
+    CHECK(AssignChannels(retry, 0, 0, 0, 1) == kUnused);
+    CHECK(AssignChannels(retry, 0, 8, playing >> 1, 1) == kUnused);
+    const Ports removed = AssignChannels(retry, 0, 0, playing >> 1);
+    CHECK(removed == kUnused);
+    CHECK(AssignChannels(removed, 1, 0, playing >> 1)[3] == -1);
+
     for (unsigned wpad = 0; wpad < 16; ++wpad) {
         for (unsigned ready = 0; ready < 16; ++ready) {
             auto routes = AssignChannels(mixed, ready, wpad);
@@ -86,7 +100,6 @@ int main() {
     CHECK(previous == 1000);
     Render(samples, previous, 0, stereo.data());
     CHECK(std::all_of(stereo.begin(), stereo.end(), [](int s) { return s == 0; }));
-    const Ports original = AssignChannels(kUnused, 1, 0);
     for (Device device : {PS4, PS5}) {
         volume[device] = 0;
         Render(samples, previous, Gain(device), stereo.data());
