@@ -6,6 +6,56 @@ namespace Translator.Tests;
 
 public sealed class GuestAbiInterproceduralAnalyzerTests
 {
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void NativeWinnerStaysVisibleAcrossEveryRound(bool pure, bool typed)
+    {
+        var functions = new Dictionary<uint, IrFunction>
+        {
+            [0x80001000] = Function("caller", new IrCall("lr", "0x80002000", []), new IrReturn(IrValue.Register("r4"))),
+            [0x80002000] = Function("wrapper", new IrCall("lr", "0x80003000", []), new IrReturn(null)),
+            [0x80003000] = Function("replaced", new IrCall("lr", "0x80004000", []), new IrReturn(null)),
+            [0x80004000] = Function("descendant", new IrAssign("r4", IrValue.Register("r9")), new IrReturn(null))
+        };
+        var replacement = GuestAbiContractAnalyzer.Analyze(Function("native", new IrReturn(IrValue.Register("r3"))))
+            with { IsCallbackFreeLeaf = pure, HasNativeGprSignature = typed };
+        var result = GuestAbiInterproceduralAnalyzer.Analyze(functions,
+            new Dictionary<uint, GuestAbiContract> { [0x80003000] = replacement });
+        Assert.Equal(1u << 9, result.Contracts[0x80003000].GprReadBeforeWriteMask);
+        Assert.Equal(1u << 4, result.Contracts[0x80003000].GprDefiniteWriteMask);
+        Assert.Equal(1u << 3, result.Contracts[0x80002000].GprReadBeforeWriteMask);
+        Assert.Equal((1u << 3) | (1u << 4), result.Contracts[0x80001000].GprReadBeforeWriteMask);
+        foreach (var address in new uint[] { 0x80001000, 0x80002000 })
+        {
+            Assert.Equal(0u, result.Contracts[address].GprPossibleWriteMask);
+            Assert.Equal(0u, result.Contracts[address].GprDefiniteWriteMask);
+        }
+    }
+
+    [Fact]
+    public void OpaqueNativeWinnerFencesCallersAndKeepsOverrideEdges()
+    {
+        var functions = new Dictionary<uint, IrFunction>
+        {
+            [0x80001000] = Function("caller", new IrCall("lr", "0x80002000", []), new IrReturn(null)),
+            [0x80002000] = Function("wrapper", new IrCall("lr", "0x80003000", []), new IrReturn(null)),
+            [0x80003000] = Function("replaced", new IrReturn(null))
+        };
+        var native = GuestAbiContractAnalyzer.Analyze(Function("native",
+            new IrIndirectCall("lr", IrValue.Register("ctr"), []), new IrReturn(null)));
+        var contracts = GuestAbiInterproceduralAnalyzer.Analyze(functions,
+            new Dictionary<uint, GuestAbiContract> { [0x80003000] = native }).Contracts;
+
+        Assert.False(contracts[0x80003000].HasFullSynchronizationFence);
+        Assert.True(contracts[0x80002000].HasFullSynchronizationFence);
+        Assert.True(contracts[0x80001000].HasFullSynchronizationFence);
+        var patched = GuestAbiInterproceduralAnalyzer.WithTransitiveCallers(contracts, new HashSet<uint> { 0x80003000 });
+        Assert.True(patched.SetEquals(functions.Keys));
+    }
+
     [Fact]
     public void CallerDefinitionSuppressesCalleeReadAtFunctionEntry()
     {
@@ -82,6 +132,31 @@ public sealed class GuestAbiInterproceduralAnalyzerTests
             result.Contracts[first].GprReadBeforeWriteMask & ((1u << 3) | (1u << 4)));
         Assert.Equal((1u << 3) | (1u << 4),
             result.Contracts[second].GprReadBeforeWriteMask & ((1u << 3) | (1u << 4)));
+    }
+
+    [Fact]
+    public void PatchedFunctionReachesEveryTransitiveCallerButNotItsCallees()
+    {
+        // a calls b, b calls the patched c, c calls d, and e is unrelated.
+        const uint a = 0x80001000u;
+        const uint b = 0x80002000u;
+        const uint c = 0x80003000u;
+        const uint d = 0x80004000u;
+        const uint e = 0x80005000u;
+        var functions = new Dictionary<uint, IrFunction>
+        {
+            [a] = Function("a", new IrCall("lr", "0x80002000", Array.Empty<IrValue>()), new IrReturn(null)),
+            [b] = Function("b", new IrCall("lr", "0x80003000", Array.Empty<IrValue>()), new IrReturn(null)),
+            [c] = Function("c", new IrCall("lr", "0x80004000", Array.Empty<IrValue>()), new IrReturn(null)),
+            [d] = Function("d", new IrReturn(null)),
+            [e] = Function("e", new IrReturn(null))
+        };
+        var contracts = GuestAbiInterproceduralAnalyzer.Analyze(functions).Contracts;
+
+        var reached = GuestAbiInterproceduralAnalyzer.WithTransitiveCallers(contracts, new HashSet<uint> { c });
+
+        Assert.Equal(new[] { a, b, c }, reached.OrderBy(static address => address));
+        Assert.Empty(GuestAbiInterproceduralAnalyzer.WithTransitiveCallers(contracts, new HashSet<uint>()));
     }
 
     [Fact]

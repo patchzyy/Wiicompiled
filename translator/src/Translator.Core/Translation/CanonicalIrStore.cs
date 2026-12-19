@@ -15,7 +15,7 @@ public interface ICanonicalIrProvider
 /// </summary>
 public sealed class CanonicalIrStore : ICanonicalIrProvider
 {
-    public const int FormatVersion = 1;
+    public const int FormatVersion = 2;
     private readonly object _gate = new();
     private readonly Dictionary<uint, byte[]> _entries = new();
 
@@ -27,6 +27,14 @@ public sealed class CanonicalIrStore : ICanonicalIrProvider
         lock (_gate)
         {
             _entries[entryPoint] = encoded;
+        }
+    }
+
+    public void Remove(uint entryPoint)
+    {
+        lock (_gate)
+        {
+            _entries.Remove(entryPoint);
         }
     }
 
@@ -55,12 +63,16 @@ internal static class CanonicalIrBinaryCodec
         IndirectJump, JumpTable, Return, Comment, TracePpc, Undefined
     }
 
+    // Reused per thread so encoding doesn't regrow (and re-fault) a fresh buffer per function.
+    [ThreadStatic] private static MemoryStream? _encodeStream;
+
     public static byte[] Encode(IrFunction function)
     {
         var strings = BuildStringTable(function);
         var ids = strings.Select((value, index) => (value, index))
             .ToDictionary(static pair => pair.value, static pair => pair.index, StringComparer.Ordinal);
-        using var stream = new MemoryStream();
+        var stream = _encodeStream ??= new MemoryStream();
+        stream.SetLength(0);
         using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
         writer.Write(Magic);
         WriteVarUInt(writer, (uint)CanonicalIrStore.FormatVersion);
@@ -85,9 +97,11 @@ internal static class CanonicalIrBinaryCodec
         return stream.ToArray();
     }
 
-    public static IrFunction Decode(ReadOnlySpan<byte> encoded)
+    public static IrFunction Decode(ReadOnlySpan<byte> encoded) => Decode(encoded.ToArray());
+
+    public static IrFunction Decode(byte[] encoded)
     {
-        using var stream = new MemoryStream(encoded.ToArray(), writable: false);
+        using var stream = new MemoryStream(encoded, writable: false);
         using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
         if (!reader.ReadBytes(Magic.Length).SequenceEqual(Magic) ||
             ReadVarUInt(reader) != CanonicalIrStore.FormatVersion)
@@ -181,6 +195,7 @@ internal static class CanonicalIrBinaryCodec
             case IrJumpTable x:
                 writer.Write((byte)Op.JumpTable); Id(x.Selector); WriteVarUInt(writer, checked((uint)x.Cases.Count));
                 foreach (var item in x.Cases) { writer.Write(item.TargetAddress); Id(item.TargetLabel); }
+                writer.Write(x.BoundIsGuessed);
                 break;
             case IrReturn x: writer.Write((byte)Op.Return); writer.Write(x.Value is not null); if (x.Value is not null) Value(x.Value); break;
             case IrComment x: writer.Write((byte)Op.Comment); Id(x.Text); break;
@@ -233,7 +248,7 @@ internal static class CanonicalIrBinaryCodec
         var selector = Id();
         var cases = new IrJumpTableCase[CheckedCount(ReadVarUInt(reader))];
         for (var i = 0; i < cases.Length; i++) cases[i] = new IrJumpTableCase(reader.ReadUInt32(), Id());
-        return new IrJumpTable(selector, cases);
+        return new IrJumpTable(selector, cases, reader.ReadBoolean());
     }
 
     private static IrUndefined ReadUndefined(BinaryReader reader, IReadOnlyList<string> strings)

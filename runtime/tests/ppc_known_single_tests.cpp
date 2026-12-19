@@ -1,0 +1,721 @@
+// Differential checks for the known-single fadds/fsubs/fmuls/fdivs helpers, the single-multiplier
+// fmuls and the known-single stfs narrowing: each must agree bit for bit with the generic form the
+// translator otherwise emits, in both FPSCR[NI] modes, for exactly the operands the translator
+// selects it for (see CxxLinearCodeGenerator.KnownSingleFpr.cs).
+#include "guest_abi/memory_access.h"
+#include "isa/ppc_isa_float.h"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+namespace {
+
+#if defined(__GNUC__)
+#define MKW_TEST_NOINLINE __attribute__((noinline))
+#else
+#define MKW_TEST_NOINLINE
+#endif
+
+// The generic forms, spelled exactly as CxxLinearCodeGenerator emits them.
+MKW_TEST_NOINLINE double GenericFadds(double a, double b) { return static_cast<double>(PpcForceSingleValueInline(a + b)); }
+MKW_TEST_NOINLINE double GenericFsubs(double a, double b) { return static_cast<double>(PpcForceSingleValueInline(a - b)); }
+MKW_TEST_NOINLINE double GenericFmuls(double a, double c) { return PpcFmulsInline(a, c); }
+MKW_TEST_NOINLINE double GenericFdivs(double a, double b) { return static_cast<double>(PpcForceSingleValueInline(a / b)); }
+MKW_TEST_NOINLINE double GenericFrsp(double value) { return static_cast<double>(PpcForceSingleValueInline(value)); }
+
+MKW_TEST_NOINLINE double MultiplierFmuls(double a, double c) { return PpcFmulsSingleMultiplierInline(a, c); }
+
+MKW_TEST_NOINLINE uint32_t GenericSingleBits(double v) { return MemoryInline::ConvertPpcDoubleToSingleBits(v); }
+MKW_TEST_NOINLINE uint32_t KnownSingleBits(double v) { return MemoryInline::ConvertPpcKnownSingleToSingleBits(v); }
+
+using Binary = double (*)(double, double);
+
+// An FPR holding an lfs result, widened exactly as generated code does (no host flush applies).
+MKW_TEST_NOINLINE double LfsOperand(uint32_t bits)
+{
+    return PpcBitCastToDoubleInline(PpcConvertToDoubleBitsInline(bits));
+}
+
+// An FPR holding a single-precision result rounded in the current mode, which is what the
+// translator requires of both operands of a known-single op: frsp of an lfs value. Under NI it
+// flushes single subnormals, as every rounding single op does.
+double RoundedOperand(uint32_t bits)
+{
+    return GenericFrsp(LfsOperand(bits));
+}
+
+bool IsNan(double value) { return value != value; }
+
+uint64_t g_state = 0x9E3779B97F4A7C15ull;
+uint32_t NextRandom()
+{
+    g_state ^= g_state << 13;
+    g_state ^= g_state >> 7;
+    g_state ^= g_state << 17;
+    return static_cast<uint32_t>(g_state >> 16);
+}
+
+std::vector<uint32_t> OperandBits()
+{
+    std::vector<uint32_t> bits = {
+        0x00000000u, 0x00000001u, 0x00000002u, 0x00400000u, 0x007FFFFFu, // zero and subnormals
+        0x00800000u, 0x00800001u, 0x00FFFFFFu, 0x01000000u,             // around FLT_MIN
+        0x1F800000u, 0x1F800001u, 0x1FFFFFFFu, 0x20000000u,             // sqrt(FLT_MIN) neighbourhood
+        // Products just below FLT_MIN that round up to FLT_MIN, which NI's pre-round flush makes
+        // zero: 0x3F7FFFFE * 0x00800001 and 0x1FFFFFFE * 0x20000001.
+        0x1FFFFFFEu, 0x20000001u, 0x3F7FFFFEu,
+        0x33800000u, 0x34000000u, 0x3F7FFFFFu, 0x3F800000u, 0x3F800001u,
+        0x3FC00000u, 0x40400000u, 0x4B7FFFFFu, 0x5F7FFFFFu, 0x5F800000u,
+        0x7F000000u, 0x7F7FFFFEu, 0x7F7FFFFFu,                           // near FLT_MAX
+        0x7F800000u,                                                     // infinity
+        0x7FC00000u, 0x7FD23456u, 0x7F812345u, 0x7FFFFFFFu, 0x7F800001u  // QNaNs and SNaNs
+    };
+    const size_t fixed = bits.size();
+    for (size_t i = 0; i < fixed; ++i)
+        bits.push_back(bits[i] | 0x80000000u);
+    for (int i = 0; i < 160; ++i) {
+        const uint32_t r = NextRandom();
+        bits.push_back(r);                                                        // any class
+        bits.push_back((r & 0x807FFFFFu) | (((r >> 23) % 40u) << 23));           // tiny or subnormal
+        bits.push_back((r & 0x807FFFFFu) | ((50u + (r >> 23) % 40u) << 23));     // products near FLT_MIN
+        bits.push_back((r & 0x807FFFFFu) | ((100u + (r >> 23) % 56u) << 23));    // ordinary magnitudes
+    }
+    return bits;
+}
+
+// Bit-exact except where both operands are NaN: which NaN propagates is then up to the host
+// compiler's operand order for either form, so only NaN-ness is required.
+bool SameResult(double expected, double actual, double a, double b)
+{
+    if (PpcBitCastToU64Inline(expected) == PpcBitCastToU64Inline(actual))
+        return true;
+    return IsNan(a) && IsNan(b) && IsNan(expected) && IsNan(actual);
+}
+
+int Report(int& failures, const char* name, bool niActive, double a, double b, double expected, double actual)
+{
+    if (failures++ < 8)
+        std::fprintf(stderr, "%s NI=%d a=%016llx b=%016llx expected=%016llx actual=%016llx\n",
+                     name, niActive ? 1 : 0,
+                     static_cast<unsigned long long>(PpcBitCastToU64Inline(a)),
+                     static_cast<unsigned long long>(PpcBitCastToU64Inline(b)),
+                     static_cast<unsigned long long>(PpcBitCastToU64Inline(expected)),
+                     static_cast<unsigned long long>(PpcBitCastToU64Inline(actual)));
+    return failures;
+}
+
+// fmuls with only the multiplier known single (an lfs result, subnormals and SNaNs included);
+// the multiplicand is an arbitrary double.
+int CheckSingleMultiplier(const std::vector<double>& loaded, bool niActive)
+{
+    std::vector<double> multiplicands;
+    for (int i = 0; i < 400; ++i) {
+        const uint64_t raw = (static_cast<uint64_t>(NextRandom()) << 32) | NextRandom();
+        multiplicands.push_back(PpcBitCastToDoubleInline(raw));
+        // Keep a share of the multiplicands in a range whose products reach float range.
+        const uint64_t exponent = 1023u - 160u + (NextRandom() % 320u);
+        multiplicands.push_back(PpcBitCastToDoubleInline((raw & 0x800FFFFFFFFFFFFFull) | (exponent << 52)));
+    }
+    for (double s : loaded)
+        multiplicands.push_back(s);
+
+    int failures = 0;
+    for (double a : multiplicands) {
+        for (double c : loaded) {
+            const double expected = GenericFmuls(a, c);
+            const double actual = MultiplierFmuls(a, c);
+            if (!SameResult(expected, actual, a, c))
+                Report(failures, "fmuls single multiplier", niActive, a, c, expected, actual);
+        }
+    }
+    return failures;
+}
+
+// The known-single narrowing must match stfs's general conversion for every value, not only the
+// rounded singles it is selected for: widened float patterns of every exponent (subnormals, NaNs,
+// SNaNs and infinities included), rounded singles, and arbitrary doubles for the round-trip guard.
+int CheckStoreBits(bool niActive)
+{
+    int failures = 0;
+    auto check = [&](double v) {
+        const uint32_t expected = GenericSingleBits(v);
+        const uint32_t actual = KnownSingleBits(v);
+        if (expected != actual && failures++ < 8)
+            std::fprintf(stderr, "stfs NI=%d value=%016llx expected=%08x actual=%08x\n",
+                         niActive ? 1 : 0, static_cast<unsigned long long>(PpcBitCastToU64Inline(v)),
+                         expected, actual);
+    };
+    for (uint32_t sign = 0; sign < 2; ++sign) {
+        for (uint32_t exponent = 0; exponent < 256; ++exponent) {
+            for (uint32_t i = 0; i < 4096; ++i) {
+                const uint32_t fraction = i < 4 ? (i == 3 ? 0x7FFFFFu : i) : (NextRandom() & 0x7FFFFFu);
+                const uint32_t bits = (sign << 31) | (exponent << 23) | fraction;
+                check(LfsOperand(bits));
+                check(RoundedOperand(bits));
+            }
+        }
+    }
+    for (int i = 0; i < 1000000; ++i)
+        check(PpcBitCastToDoubleInline((static_cast<uint64_t>(NextRandom()) << 32) | NextRandom()));
+    return failures;
+}
+
+MKW_TEST_NOINLINE double WidenSingle(uint32_t bits) { return PpcWidenSingleBitsInline(bits); }
+MKW_TEST_NOINLINE double WidenLoadedSingle(float value) { return PpcWidenSingleInline(PpcLoadedSingle{value}); }
+MKW_TEST_NOINLINE bool CanWidenLoadedSingle(float value) { return PpcSingleBitsWidenOnHostInline(PpcBitCastToU32Inline(value)); }
+MKW_TEST_NOINLINE double WidenSingleShadow(uint32_t bits, float& shadow) { return PpcWidenSingleBitsInline(bits, shadow); }
+
+// The float-evaluated forms, given each operand's float: an lfs value's shadow or a rounded value's
+// static_cast<float>, exactly as the translator passes them.
+MKW_TEST_NOINLINE double SingleFadds(double a, double b, float as, float bs) { return PpcFaddsSingleInline(a, b, as, bs); }
+MKW_TEST_NOINLINE double SingleFsubs(double a, double b, float as, float bs) { return PpcFsubsSingleInline(a, b, as, bs); }
+MKW_TEST_NOINLINE double SingleFmuls(double a, double c, float as, float cs) { return PpcFmulsSingleInline(a, c, as, cs); }
+MKW_TEST_NOINLINE double SingleFdivs(double a, double b, float as, float bs) { return PpcFdivsSingleInline(a, b, as, bs); }
+MKW_TEST_NOINLINE uint32_t ShadowSingleBits(double v, float s) { return MemoryInline::ConvertPpcShadowedSingleToSingleBits(v, s); }
+
+using SingleBinary = double (*)(double, double, float, float);
+
+// An FPR value as the translator sees it: the double and the float operand it passes for it.
+struct SingleOperand {
+    double value;
+    float single;
+};
+
+// An lfs result and its shadow, produced by the real load-side widening.
+SingleOperand LfsSingleOperand(uint32_t bits)
+{
+    SingleOperand operand{};
+    operand.value = WidenSingleShadow(bits, operand.single);
+    return operand;
+}
+
+// lfs widening: the host-conversion fast path with its cold exact path must give the all-integer
+// reference PpcConvertToDoubleBitsInline bit for bit, in the FP mode it runs under. Every fraction
+// of both signs is checked for the exponents on either side of the classify boundaries (subnormals
+// and zeros, the smallest normals, 1.0, the largest normals, Inf/NaN with every payload), and every
+// other exponent with sampled fractions.
+int CheckWidening(bool niActive)
+{
+    int failures = 0;
+    for (uint32_t exponent = 0; exponent < 256; ++exponent) {
+        for (uint32_t sign : {0u, 0x80000000u}) {
+            for (uint32_t fraction : {0u, 1u, 0x003FFFFFu, 0x00400000u, 0x007FFFFFu}) {
+                const uint32_t bits = sign | (exponent << 23) | fraction;
+                const bool expected = exponent != 255 && (exponent != 0 || fraction == 0);
+                if (CanWidenLoadedSingle(PpcBitCastToFloatInline(bits)) != expected && failures++ < 8)
+                    std::fprintf(stderr, "widen classification NI=%d bits=%08x expected=%d\n",
+                                 niActive, bits, expected);
+            }
+        }
+    }
+    uint64_t specials = 0;
+    const auto check = [&](uint32_t bits) {
+        const uint64_t expected = PpcConvertToDoubleBitsInline(bits);
+        const uint64_t actual = PpcBitCastToU64Inline(WidenSingle(bits));
+        const uint64_t loaded = PpcBitCastToU64Inline(WidenLoadedSingle(PpcBitCastToFloatInline(bits)));
+        if (expected != loaded && failures++ < 8)
+            std::fprintf(stderr, "loaded widen NI=%d bits=%08x expected=%016llx actual=%016llx\n",
+                         niActive ? 1 : 0, bits, static_cast<unsigned long long>(expected),
+                         static_cast<unsigned long long>(loaded));
+        if (expected != actual && failures++ < 8)
+            std::fprintf(stderr, "widen NI=%d bits=%08x expected=%016llx actual=%016llx\n",
+                         niActive ? 1 : 0, bits, static_cast<unsigned long long>(expected),
+                         static_cast<unsigned long long>(actual));
+        if (!PpcSingleBitsWidenOnHostInline(bits))
+            ++specials;
+    };
+    for (uint32_t exponent : {0u, 1u, 2u, 127u, 253u, 254u, 255u})
+        for (uint32_t low = 0; low < (1u << 24); ++low)
+            check(((low >> 23) << 31) | (exponent << 23) | (low & 0x7FFFFFu));
+    // Exactly the subnormals (2 * (2^23 - 1)) and the Inf/NaN patterns (2 * 2^23) took the cold path.
+    if (specials != 2ull * ((1ull << 23) - 1) + 2ull * (1ull << 23)) {
+        std::fprintf(stderr, "widen NI=%d: %llu patterns took the exact path\n", niActive ? 1 : 0,
+                     static_cast<unsigned long long>(specials));
+        ++failures;
+    }
+    for (uint32_t exponent = 3; exponent < 253; ++exponent)
+        for (int i = 0; i < 65536; ++i)
+            check((NextRandom() & 0x807FFFFFu) | (exponent << 23));
+    return failures;
+}
+
+// The float-evaluated single ops against the generic forms for every operand kind the translator
+// passes them: lfs values with their shadows (subnormals, infinities and NaNs carry an unknown
+// shadow) and values rounded in the current mode with static_cast<float>, in every combination.
+// Fixed edge operands in all pairs, then random operands steered to tiny, subnormal and FLT_MIN
+// results, where FPSCR[NI]'s flush and the host FTZ could disagree.
+int CheckSingleArithmetic(bool niActive)
+{
+    struct SingleCase {
+        const char* name;
+        Binary generic;
+        SingleBinary single;
+    };
+    const SingleCase cases[] = {
+        {"fadds single", GenericFadds, SingleFadds},
+        {"fsubs single", GenericFsubs, SingleFsubs},
+        {"fmuls single", GenericFmuls, SingleFmuls},
+        {"fdivs single", GenericFdivs, SingleFdivs},
+    };
+    const auto rounded = [](uint32_t bits) {
+        const double value = RoundedOperand(bits);
+        return SingleOperand{value, static_cast<float>(value)};
+    };
+    std::vector<SingleOperand> operands;
+    for (uint32_t bits : OperandBits()) {
+        operands.push_back(LfsSingleOperand(bits));
+        operands.push_back(rounded(bits));
+    }
+    int failures = 0;
+    const auto check = [&](const SingleCase& c, const SingleOperand& a, const SingleOperand& b) {
+        const double expected = c.generic(a.value, b.value);
+        const double actual = c.single(a.value, b.value, a.single, b.single);
+        if (!SameResult(expected, actual, a.value, b.value))
+            Report(failures, c.name, niActive, a.value, b.value, expected, actual);
+    };
+    for (const SingleCase& c : cases)
+        for (const SingleOperand& a : operands)
+            for (const SingleOperand& b : operands)
+                check(c, a, b);
+    for (int i = 0; i < 2000000; ++i) {
+        const uint32_t r = NextRandom();
+        const uint32_t sign = r & 0x80000000u;
+        // Exponent pairs whose sums, differences, products and quotients land around 2^-126.
+        const uint32_t ea = 1u + NextRandom() % 254u;
+        uint32_t eb = 0;
+        switch (i & 3) {
+        case 0: eb = ea; break;                                                   // +/- cancellation
+        case 1: eb = (127u + 127u - 126u + 4u - (NextRandom() % 9u)) - ea; break; // product ~2^-126
+        case 2: eb = ea + 126u - 4u + (NextRandom() % 9u); break;                 // quotient ~2^-126
+        default: eb = 1u + NextRandom() % 254u; break;
+        }
+        if (eb < 1u || eb > 254u)
+            eb = 1u + eb % 254u;
+        const uint32_t fa = NextRandom() & 0x7FFFFFu;
+        const uint32_t fb = (i & 4) ? (fa ^ (NextRandom() & 0xFFu)) : (NextRandom() & 0x7FFFFFu);
+        const uint32_t abits = sign | (ea << 23) | fa;
+        const uint32_t bbits = (NextRandom() & 0x80000000u) | (eb << 23) | fb;
+        const SingleOperand a = (i & 8) ? rounded(abits) : LfsSingleOperand(abits);
+        const SingleOperand b = (i & 16) ? rounded(bbits) : LfsSingleOperand(bbits);
+        check(cases[(i >> 5) & 3], a, b);
+    }
+    // Why an lfs subnormal must carry an unknown shadow. MKW sets FPSCR[NI] at boot (OS::Init calls
+    // PPCSetFpNonIEEEMode), and with NI set the host DAZ reads a single subnormal float operand as
+    // zero: 0x00400000 + 0x00C00000 is 2^-127 + 1.5 * 2^-126 = 2^-125, so the generic form gives
+    // 0x01000000 while the float form fed the subnormal as a known float gives 0x00C00000 (above
+    // FLT_MIN, so its result check misses it). The unknown shadow sends it to the generic form.
+    const SingleOperand tiny = LfsSingleOperand(0x00400000u);
+    const SingleOperand normal = LfsSingleOperand(0x00C00000u);
+    if (tiny.single == tiny.single) {
+        std::fprintf(stderr, "an lfs subnormal got a known shadow\n");
+        ++failures;
+    }
+    const double expected = GenericFadds(tiny.value, normal.value);
+    const double withKnownSubnormal =
+        SingleFadds(tiny.value, normal.value, PpcBitCastToFloatInline(0x00400000u), normal.single);
+    const bool hazard = PpcBitCastToU64Inline(withKnownSubnormal) != PpcBitCastToU64Inline(expected);
+    if (hazard != niActive) {
+        std::fprintf(stderr, "NI=%d: a known subnormal float operand %s the generic result\n",
+                     niActive ? 1 : 0, hazard ? "changed" : "kept");
+        ++failures;
+    }
+    return failures;
+}
+
+// stfs through an lfs shadow (and its fneg/fabs copies) must store what the general conversion of
+// the double stores, for every single pattern class.
+int CheckShadowStoreBits(bool niActive)
+{
+    int failures = 0;
+    const auto check = [&](double value, float shadow) {
+        const uint32_t expected = GenericSingleBits(value);
+        const uint32_t actual = ShadowSingleBits(value, shadow);
+        if (expected != actual && failures++ < 8)
+            std::fprintf(stderr, "stfs shadow NI=%d value=%016llx expected=%08x actual=%08x\n",
+                         niActive ? 1 : 0, static_cast<unsigned long long>(PpcBitCastToU64Inline(value)),
+                         expected, actual);
+    };
+    const auto checkBits = [&](uint32_t bits) {
+        const SingleOperand loaded = LfsSingleOperand(bits);
+        check(loaded.value, loaded.single);
+        check(-loaded.value, -loaded.single);
+        check(std::fabs(loaded.value), std::fabs(loaded.single));
+    };
+    for (uint32_t exponent : {0u, 1u, 2u, 127u, 253u, 254u, 255u})
+        for (uint32_t low = 0; low < (1u << 24); low += 3)
+            checkBits(((low >> 23) << 31) | (exponent << 23) | (low & 0x7FFFFFu));
+    for (uint32_t exponent = 3; exponent < 253; ++exponent)
+        for (int i = 0; i < 16384; ++i)
+            checkBits((NextRandom() & 0x807FFFFFu) | (exponent << 23));
+    return failures;
+}
+
+int CheckNativeArithmetic(bool niActive)
+{
+    const auto bits = OperandBits();
+    int failures = 0;
+    if (PpcBitCastToU32Inline(PpcMaddSingleInline<false, false>(-0.0f, 1.0f, -0.0f)) != 0x80000000u ||
+        PpcBitCastToU32Inline(PpcMaddSingleInline<true, false>(-0.0f, 1.0f, 0.0f)) != 0x80000000u ||
+        PpcBitCastToU32Inline(PpcMaddSingleInline<true, true>(0.0f, 1.0f, 0.0f)) != 0x80000000u ||
+        PpcBitCastToU32Inline(PpcMaddSingleInline<false, true>(-0.0f, 1.0f, -0.0f)) != 0u)
+        ++failures;
+    for (const uint32_t raw : {0x7f800123u, 0xff800123u, 0x7fc12345u, 0xffc12345u}) {
+        const PpcLoadedSingle b{PpcBitCastToFloatInline(raw)};
+        const uint32_t expected = raw | 0x00400000u;
+        const double z = LfsOperand(raw);
+        for (const float result : {static_cast<float>(PpcFmsubsInline(2.0, 3.0, z)),
+                                   static_cast<float>(PpcFnmsubsInline(2.0, 3.0, z)),
+                                   PpcMaddSingleInline<true, false>(2.0f, 3.0f, b),
+                                   PpcMaddSingleInline<true, true>(2.0f, 3.0f, b)}) {
+            if (PpcBitCastToU32Inline(result) != expected && failures++ < 8)
+                std::fprintf(stderr, "fmsubs NI=%d subtractor=%08x expected=%08x actual=%08x\n",
+                             niActive, raw, expected, PpcBitCastToU32Inline(result));
+        }
+    }
+    const auto check = [&](auto a, auto c, auto b) {
+        const double x = PpcWidenSingleInline(a);
+        const double y = PpcWidenSingleInline(c);
+        const double z = PpcWidenSingleInline(b);
+        const auto compare = [&](const char* name, double expected, float actual, double addend = 0.0) {
+            for (double operand : {x, addend, y}) {
+                if (!IsNan(operand)) continue;
+                expected = LfsOperand(GenericSingleBits(operand) | 0x00400000u);
+                break;
+            }
+            if (PpcBitCastToU64Inline(expected) != PpcBitCastToU64Inline(actual) && failures++ < 8)
+                std::fprintf(stderr, "%s NI=%d a=%08x c=%08x b=%08x expected=%08x actual=%08x\n",
+                             name, niActive, GenericSingleBits(x), GenericSingleBits(y), GenericSingleBits(addend),
+                             GenericSingleBits(expected), PpcBitCastToU32Inline(actual));
+        };
+        compare("native fadds", GenericFadds(x, y), PpcFaddsSingleInline(a, c));
+        compare("native fsubs", GenericFsubs(x, y), PpcFsubsSingleInline(a, c));
+        compare("native fmuls", GenericFmuls(x, y), PpcFmulsSingleInline(a, c));
+        compare("native fdivs", GenericFdivs(x, y), PpcFdivsSingleInline(a, c));
+        compare("native fmadds", PpcFmaddsInline(x, y, z), PpcMaddSingleInline<false, false>(a, c, b), z);
+        compare("native fmsubs", PpcFmsubsInline(x, y, z), PpcMaddSingleInline<true, false>(a, c, b), z);
+        compare("native fnmadds", PpcFnmaddsInline(x, y, z), PpcMaddSingleInline<false, true>(a, c, b), z);
+        compare("native fnmsubs", PpcFnmsubsInline(x, y, z), PpcMaddSingleInline<true, true>(a, c, b), z);
+    };
+
+    for (const uint32_t x : bits) {
+        const PpcLoadedSingle a{PpcBitCastToFloatInline(x)};
+        if (GenericSingleBits(PpcWidenSingleInline(a)) != x) ++failures;
+        const float rounded = static_cast<float>(RoundedOperand(x));
+        for (const uint32_t y : bits) {
+            const PpcLoadedSingle c{PpcBitCastToFloatInline(y)};
+            const PpcLoadedSingle b{PpcBitCastToFloatInline(bits[NextRandom() % bits.size()])};
+            check(a, c, b);
+            check(rounded, c, b.value);
+            check(a, c.value, rounded);
+            check(rounded, c.value, b.value);
+        }
+    }
+    return failures;
+}
+
+int CheckNativeSubnormalMadd(bool niActive, uint32_t mode)
+{
+    // A double FMA loses the difference just above a midpoint or just below FLT_MIN.
+    const volatile float x = -(3.0f + 3.0f * 0x1p-20f) * 0x1p-75f;
+    const volatile float minNormal = 0x1p-126f;
+    constexpr float c = (1.0f - 0x1p-20f) * 0x1p-75f;
+#if defined(__x86_64__)
+    constexpr uint32_t down = 1, up = 2;
+#elif defined(__aarch64__)
+    constexpr uint32_t down = 2, up = 1;
+#endif
+    int failures = 0;
+    for (bool negative : {false, true}) {
+        const float a = negative ? -x : x;
+        const float b = negative ? -minNormal : minNormal;
+        const bool larger = mode == 0 || mode == (negative ? down : up);
+        const uint32_t sign = negative ? 0x80000000u : 0u;
+        const uint32_t expected = sign | (niActive ? 0u : (larger ? 0x007FFFFFu : 0x007FFFFEu));
+        const auto check = [&](const char* name, float result, uint32_t bits) {
+            if (PpcBitCastToU32Inline(result) != bits && failures++ < 8)
+                std::fprintf(stderr, "%s subnormal NI=%d rounding=%u expected=%08x actual=%08x\n",
+                             name, niActive, mode, bits, PpcBitCastToU32Inline(result));
+        };
+        check("fmadds", PpcMaddSingleInline<false, false>(a, c, b), expected);
+        check("fmsubs", PpcMaddSingleInline<true, false>(a, c, PpcLoadedSingle{-b}), expected);
+        check("fnmadds", PpcMaddSingleInline<false, true>(PpcLoadedSingle{a}, c, b), expected ^ 0x80000000u);
+        check("fnmsubs", PpcMaddSingleInline<true, true>(a, PpcLoadedSingle{c}, -b), expected ^ 0x80000000u);
+        check("generic fmadds", static_cast<float>(PpcFmaddsInline(a, c, b)), expected);
+        check("mixed fmsubs", PpcRoundedMaddInline<true, false, true>(a, c, -b), expected);
+        const PpcLoadedSingle tinyC{PpcBitCastToFloatInline(0x007FFFF8u)};
+        check("fmadds tiny multiplier", PpcMaddSingleInline<false, false>(a * 0x1p51f, tinyC, b), expected);
+        const uint32_t boundary = sign | (niActive ? 0u : (larger ? 0x00800000u : 0x007FFFFFu));
+        const float delta = negative ? 0x1p-100f : -0x1p-100f;
+        check("fmadds below FLT_MIN", PpcMaddSingleInline<false, false>(delta, 0x1p-100f, b), boundary);
+        check("fmadds tiny load", PpcMaddSingleInline<false, false>(
+            PpcLoadedSingle{negative ? 0x1p-149f : -0x1p-149f}, 0x1p-51f, b), boundary);
+        check("generic fmsubs below FLT_MIN", static_cast<float>(PpcFmsubsInline(-b, 0x1p-126, -b)), boundary);
+        check("mixed fmadds below FLT_MIN", PpcRoundedMaddInline<false, false, false>(delta, 0x1p-100, b), boundary);
+    }
+    return failures;
+}
+
+int CheckNativeNanOrder(bool niActive)
+{
+    struct Case { uint32_t a, c, b, binary, fused; };
+    constexpr Case cases[] = {
+        {0xffc15313u, 0x7fc15313u, 0x7f812345u, 0xffc15313u, 0xffc15313u},
+        {0x7f800123u, 0xffc54321u, 0xff812345u, 0x7fc00123u, 0x7fc00123u},
+        {0x3f800000u, 0x7f800123u, 0xffc54321u, 0x7fc00123u, 0xffc54321u},
+        {0x00000001u, 0xff812345u, 0x00000001u, 0xffc12345u, 0xffc12345u},
+        {0x00000001u, 0xffc54321u, 0x7f812345u, 0xffc54321u, 0x7fc12345u},
+    };
+    int failures = 0;
+    for (const Case& test : cases) {
+        const PpcLoadedSingle a{PpcBitCastToFloatInline(test.a)};
+        const PpcLoadedSingle c{PpcBitCastToFloatInline(test.c)};
+        const PpcLoadedSingle b{PpcBitCastToFloatInline(test.b)};
+        const auto check = [&](uint32_t expected, float actual) {
+            if (PpcBitCastToU32Inline(actual) != expected && failures++ < 8)
+                std::fprintf(stderr, "NaN order NI=%d a=%08x c=%08x b=%08x expected=%08x actual=%08x\n",
+                             niActive, test.a, test.c, test.b, expected, PpcBitCastToU32Inline(actual));
+        };
+        check(test.binary, PpcFaddsSingleInline(a, c));
+        check(test.binary, PpcFsubsSingleInline(a, c));
+        check(test.binary, PpcFmulsSingleInline(a, c));
+        check(test.binary, PpcFdivsSingleInline(a, c));
+        check(test.fused, PpcMaddSingleInline<false, false>(a, c, b));
+        check(test.fused, PpcMaddSingleInline<true, false>(a, c, b));
+        check(test.fused, PpcMaddSingleInline<false, true>(a, c, b));
+        check(test.fused, PpcMaddSingleInline<true, true>(a, c, b));
+    }
+    return failures;
+}
+
+using ChainResults = std::array<uint64_t, 3>;
+
+MKW_TEST_NOINLINE ChainResults NativeChain(uint32_t input, uint32_t bias, double pair)
+{
+    const auto lanes = PpcMulPairInline(PpcPsToM128Inline(pair), PpcSplatPairInline(0.5f));
+    const PpcLoadedSingle offset{PpcBitCastToFloatInline(bias)};
+    const float product = PpcFmulsSingleInline(PpcLoadedSingle{PpcBitCastToFloatInline(input)}, PpcGetPs0Inline(lanes));
+    const float diff = PpcFsubsSingleInline(product, offset);
+    const float fused = PpcMaddSingleInline<false, false>(diff, PpcGetPs1Inline(lanes), offset);
+    const float quotient = PpcFdivsSingleInline(fused, PpcGetPs0Inline(lanes));
+    return {PpcBitCastToU64Inline(PpcPackPairedInline(product, diff)),
+            PpcBitCastToU64Inline(PpcPackPairedInline(fused, quotient)),
+            PpcBitCastToU64Inline(PpcM128ToPsInline(PpcNegPairInline(lanes)))};
+}
+
+int CheckMixedChains(bool niActive)
+{
+    const uint32_t saved = MkwGetHostFpControl();
+#if defined(__x86_64__)
+    constexpr unsigned shift = 13;
+#elif defined(__aarch64__)
+    constexpr unsigned shift = 22;
+#endif
+    const auto inputs = OperandBits();
+    int failures = 0;
+    for (uint32_t mode = 0; mode < 4; ++mode) {
+        MkwSetHostFpControl((saved & ~(3u << shift)) | (mode << shift));
+        failures += CheckNativeSubnormalMadd(niActive, mode);
+        failures += CheckNativeNanOrder(niActive);
+        for (uint32_t input : inputs) for (uint32_t bias : {0u, 1u, 0x807fffffu, 0x3eaaaabbu}) {
+            const double b = LfsOperand(bias);
+            const double product = GenericFmuls(LfsOperand(input), 1.125);
+            const double diff = GenericFsubs(product, b);
+            const double fused = PpcFmaddsInline(diff, -0.75, b);
+            const double quotient = GenericFdivs(fused, 1.125);
+            const ChainResults expected{
+                (uint64_t{GenericSingleBits(product)} << 32) | GenericSingleBits(diff),
+                (uint64_t{GenericSingleBits(fused)} << 32) | GenericSingleBits(quotient),
+                0xbf9000003f400000ull};
+            const auto actual = NativeChain(input, bias, PpcPackPairedInline(2.25f, -1.5f));
+            for (size_t i = 0; i < actual.size(); ++i)
+                if (actual[i] != expected[i] && failures++ < 8)
+                    std::fprintf(stderr, "mixed chain NI=%d rounding=%u input=%08x bias=%08x part=%zu expected=%016llx actual=%016llx\n",
+                                 niActive, mode, input, bias, i, static_cast<unsigned long long>(expected[i]),
+                                 static_cast<unsigned long long>(actual[i]));
+        }
+    }
+    MkwRestoreHostMxcsr(saved);
+    return failures;
+}
+
+// frsqrte before its positive-normal fast path, kept as the reference the fast path must match.
+uint64_t ReferenceFrsqrteBits(uint64_t input)
+{
+    constexpr uint64_t kSign = 0x8000000000000000ULL, kExponent = 0x7FF0000000000000ULL;
+    constexpr uint64_t kFraction = 0x000FFFFFFFFFFFFFULL, kQuietBit = 0x0008000000000000ULL;
+    uint64_t mantissa = input & kFraction;
+    const uint64_t sign = input & kSign;
+    int64_t exponent = static_cast<int64_t>(input & kExponent);
+    if (mantissa == 0 && exponent == 0) return sign | kExponent;
+    if (static_cast<uint64_t>(exponent) == kExponent)
+        return mantissa == 0 ? (sign ? kExponent | kQuietBit : 0u) : input | kQuietBit;
+    if (sign != 0) return kExponent | kQuietBit;
+    if (exponent == 0) {
+        do { exponent -= int64_t{1} << 52; mantissa <<= 1; } while ((mantissa & (uint64_t{1} << 52)) == 0);
+        mantissa &= kFraction;
+        exponent += int64_t{1} << 52;
+    }
+    const int64_t exponentLsb = exponent & (int64_t{1} << 52);
+    exponent = ((int64_t{0x3FF} << 52) - ((exponent - (int64_t{0x3FE} << 52)) / 2)) & static_cast<int64_t>(kExponent);
+    const int index = static_cast<int>((static_cast<uint64_t>(exponentLsb) | mantissa) >> 37);
+    const auto& entry = kPpcFrsqrteEstimateInline[static_cast<size_t>(index / 2048)];
+    const int64_t estimate = static_cast<int64_t>(entry.base) + static_cast<int64_t>(entry.decrement) * (index % 2048);
+    return sign | static_cast<uint64_t>(exponent) | (static_cast<uint64_t>(estimate) << 26);
+}
+
+MKW_TEST_NOINLINE uint64_t FrsqrteBits(uint64_t input)
+{
+    return PpcBitCastToU64Inline(PPC_Frsqrte(PpcBitCastToDoubleInline(input)));
+}
+
+MKW_TEST_NOINLINE int CheckMixedMaddNaNs()
+{
+    const double a = PpcBitCastToDoubleInline(0x7FF8200000000000ull);
+    const double b = PpcBitCastToDoubleInline(0xFFF0400000000000ull);
+    int failures = 0;
+    for (uint64_t bits : {0x7FF0000000000001ull, 0x7FFFFFFFFFFFFFFFull,
+                          0xFFF0000000000001ull, 0xFFFFFFFFFFFFFFFFull}) {
+        const double c = PpcBitCastToDoubleInline(bits);
+        const uint32_t expected = (static_cast<uint32_t>(bits >> 32) & 0x80000000u) |
+                                  (static_cast<uint32_t>(bits >> 29) & 0x007FFFFFu) | 0x7FC00000u;
+        auto check = [&](float result, uint32_t wanted) {
+            if (PpcBitCastToU32Inline(result) != wanted && failures++ < 8)
+                std::fprintf(stderr, "mixed NaN c=%016llx expected=%08x actual=%08x\n",
+                             static_cast<unsigned long long>(bits), wanted, PpcBitCastToU32Inline(result));
+        };
+        check(PpcRoundedMaddInline<false, false, false>(1.0, c, 2.0), expected);
+        check(PpcRoundedMaddInline<true, true, false>(1.0, c, 2.0), expected);
+        check(PpcRoundedMaddInline<true, false, false>(1.0, c, b), 0xFFC20000u);
+        check(PpcRoundedMaddInline<false, true, false>(a, c, b), 0x7FC10000u);
+        check(static_cast<float>(PpcFmulsInline(1.0, c)), expected);
+    }
+    return failures;
+}
+
+int CheckForce25Bit()
+{
+    int failures = 0;
+    auto check = [&](uint64_t bits) {
+        uint64_t fraction = bits & 0x000FFFFFFFFFFFFFull;
+        uint64_t round = 1ull << 27;
+        if (!(bits & 0x7FF0000000000000ull) && fraction) {
+            while (!(fraction & (1ull << 52))) {
+                fraction <<= 1;
+                round >>= 1;
+            }
+        }
+        const bool nonfinite = (bits & 0x7FF0000000000000ull) == 0x7FF0000000000000ull;
+        const uint64_t expected = !nonfinite && round ? (bits & ~(round - 1)) + (bits & round) : bits;
+        const uint64_t actual = PpcBitCastToU64Inline(PpcForce25BitInline(PpcBitCastToDoubleInline(bits)));
+        if (actual != expected && failures++ < 8)
+            std::fprintf(stderr, "force25 %016llx\n", static_cast<unsigned long long>(bits));
+    };
+    for (uint64_t top = 0; top < 0x1000; ++top)
+        for (uint64_t low : {0ull, 1ull, 0x7FFFFFFull, 0x8000000ull, 0x8000001ull, 0xFFFFFFFFFFFFFull})
+            check((top << 52) | low);
+    for (unsigned bit = 0; bit < 52; ++bit) {
+        const uint64_t leading = 1ull << bit;
+        for (uint64_t sign : {0ull, 1ull << 63})
+            for (int delta = -1; delta <= 1; ++delta)
+                check(sign | (leading + (leading >> 25) + delta));
+    }
+    return failures;
+}
+
+int CheckNiRecheck()
+{
+    for (uint32_t sign : {0u, 0x80000000u}) {
+        for (uint32_t bits : {0u, 1u, 0x007FFFFFu, 0x00800000u, 0x00800001u,
+                              0x7F800000u, 0x7F800001u, 0x7FFFFFFFu}) {
+            const float value = PpcBitCastToFloatInline(sign | bits);
+            const bool nan = bits > 0x7F800000u;
+            if (PpcSingleIsSubnormalInline(sign | bits) != (bits > 0 && bits < 0x00800000u) ||
+                PpcNeedsNiRecheckInline(value) != (bits > 0 && bits <= 0x00800000u) ||
+                PpcSingleResultNeedsGenericInline<false>(value) != nan ||
+                PpcSingleResultNeedsGenericInline<true>(value) != (nan || bits == 0x00800000u))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+int CheckFrsqrte()
+{
+    int failures = 0;
+    const auto check = [&](uint64_t input) {
+        if (FrsqrteBits(input) != ReferenceFrsqrteBits(input) && failures++ < 8)
+            std::fprintf(stderr, "frsqrte %016llx\n", static_cast<unsigned long long>(input));
+    };
+    // Every exponent and sign with edge and table-boundary mantissas, then random patterns.
+    for (uint64_t top = 0; top < 0x1000; ++top)
+        for (uint64_t mantissa : {0ull, 1ull, 0x000FFFFFFFFFFFFFull, 0x0008000000000000ull,
+                                  0x0000002000000000ull, 0x0000001FFFFFFFFFull, 0x0007FFE000000000ull})
+            check((top << 52) | mantissa);
+    uint64_t state = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < 4000000; ++i) {
+        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+        check(state);
+    }
+    return failures;
+}
+
+int CheckRepeatedArithmeticAcrossNiChange()
+{
+    auto compute = [] {
+        constexpr float min = 0x1p-126f;
+        const float larger = PpcBitCastToFloatInline(0x00800001u);
+        return std::array{PpcFaddsSingleInline(larger, -min), PpcFsubsSingleInline(larger, min),
+                          PpcFmulsSingleInline(min, 0.5f), PpcFdivsSingleInline(min, 2.0f),
+                          PpcMaddSingleInline<false, false>(min, 0.5f, 0.0f),
+                          PpcPairedSumInline(larger, -min)};
+    };
+    MkwApplyHostNiMode(0);
+    const auto standard = compute();
+    MkwApplyHostNiMode(4u);
+    const auto flushed = compute();
+    MkwApplyHostNiMode(0);
+    constexpr uint32_t expected[]{1u, 1u, 0x400000u, 0x400000u, 0x400000u, 1u};
+    int failures = 0;
+    for (size_t i = 0; i < standard.size(); ++i) {
+        if (PpcBitCastToU32Inline(standard[i]) != expected[i] || PpcBitCastToU32Inline(flushed[i]) != 0u) {
+            std::fprintf(stderr, "single operation %zu across NI change returned %08x and %08x\n", i,
+                         PpcBitCastToU32Inline(standard[i]), PpcBitCastToU32Inline(flushed[i]));
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+}  // namespace
+
+int main()
+{
+    const uint32_t savedControl = MkwGetHostFpControl();
+    int failures = CheckRepeatedArithmeticAcrossNiChange();
+    for (bool niActive : {false, true}) {
+        MkwApplyHostNiMode(niActive ? 0x4u : 0u);
+        // The translator drops every known-single fact at an FPSCR write, so operands are
+        // produced in the mode they are consumed in.
+        std::vector<double> loaded;
+        for (uint32_t bits : OperandBits())
+            loaded.push_back(LfsOperand(bits));
+        failures += CheckSingleMultiplier(loaded, niActive);
+        failures += CheckStoreBits(niActive);
+        failures += CheckWidening(niActive);
+        failures += CheckSingleArithmetic(niActive);
+        failures += CheckNativeArithmetic(niActive);
+        failures += CheckMixedChains(niActive);
+        failures += CheckMixedMaddNaNs();
+        failures += CheckNiRecheck();
+        failures += CheckShadowStoreBits(niActive);
+    }
+    MkwRestoreHostMxcsr(savedControl);
+    failures += CheckForce25Bit();
+    failures += CheckFrsqrte();
+
+    if (failures != 0)
+        std::fprintf(stderr, "%d known-single mismatches\n", failures);
+    return failures == 0 ? 0 : 1;
+}

@@ -21,7 +21,26 @@ public sealed class RuntimeNativeGuestEffectAnalyzerTests
         Assert.Equal(1u << 1, contract.FprReadBeforeWriteMask);
         Assert.Equal(1u << 3, contract.GprPossibleWriteMask);
         Assert.False(contract.HasFullSynchronizationFence);
+        Assert.False(contract.HasNativeGprSignature);
         Assert.Contains(0x80001234u, effects.PreciseContracts);
+    }
+
+    [Fact]
+    public void OnlyUnambiguousTypedGprSignaturesCanPassResidentArguments()
+    {
+        using var fixture = new SourceFixture("""
+            extern "C" int32_t Restore(int32_t level) { return level; }
+            PPC_NATIVE_OVERRIDE(80001234, Restore, int32_t, (int32_t level), (level));
+            extern "C" void Set(uint32_t x, uint32_t y) {}
+            PPC_NATIVE_OVERRIDE_VOID(80001238, Set, (uint32_t x, uint32_t y), (x, y));
+            PPC_NATIVE_OVERRIDE_VOID(8000123C, Set, (uint32_t x, uint32_t y), (x, y));
+            PPC_NATIVE_OVERRIDE(8000123C, Restore, int32_t, (int32_t level), (level));
+            """);
+
+        var effects = RuntimeNativeGuestEffectAnalyzer.AnalyzeDirectory(fixture.Directory);
+        Assert.True(effects.Contracts[0x80001234u].HasNativeGprSignature);
+        Assert.True(effects.Contracts[0x80001238u].HasNativeGprSignature);
+        Assert.False(effects.Contracts[0x8000123Cu].HasNativeGprSignature);
     }
 
     [Fact]
@@ -40,6 +59,7 @@ public sealed class RuntimeNativeGuestEffectAnalyzerTests
         Assert.Equal((1u << 3) | (1u << 4), contract.GprReadBeforeWriteMask);
         Assert.Equal(1u << 6, contract.GprPossibleWriteMask);
         Assert.False(contract.HasFullSynchronizationFence);
+        Assert.False(contract.HasNativeGprSignature);
     }
 
     [Fact]

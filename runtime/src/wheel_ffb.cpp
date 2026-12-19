@@ -1,4 +1,5 @@
 #include "wheel_ffb.h"
+#include "wheel_input.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 
@@ -13,7 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
-#include <string_view>
+#include <optional>
 
 namespace wheel_ffb {
 namespace {
@@ -28,7 +29,6 @@ constexpr uint16_t kDrivingForcePids[] = {
 };
 
 constexpr float kVibrationFloor = 2600.0f;
-constexpr int kVibrationEpsilon = 655;
 constexpr uint16_t kSpringDeadband = 0x0CCD;
 constexpr auto kDutyWindow = std::chrono::milliseconds(100);
 constexpr auto kReconcileInterval = std::chrono::seconds(1);
@@ -38,9 +38,6 @@ constexpr uint32_t kSineIterations = 4;
 constexpr auto kSineRefresh = std::chrono::seconds(1);
 constexpr auto kOpenBackoff = std::chrono::seconds(30);
 constexpr uint16_t kWheelStickDeadZone = 600;
-constexpr int16_t kPedalThreshold = -8000;
-constexpr int16_t kPedalRestZone = 24000;
-constexpr int kMaxTrackedAxes = 8;
 constexpr auto kSpringRefresh = std::chrono::seconds(10);
 constexpr uint32_t kSpringLength = 30000;
 
@@ -77,11 +74,10 @@ int g_vibration = RuntimeConfigFile::FfbVibration();
 int g_steering = RuntimeConfigFile::SteeringSensitivity();
 struct InputState {
     SDL_JoystickID instance = 0;
-    std::array<bool, kMaxTrackedAxes> restsHigh{};
+    std::optional<WheelInput> wheelInput;
+    bool bindingsChanged = false;
     uint32_t suppressedPedals = 0;
     bool suppressSteering = false;
-    bool pedalMappingKnown = false;
-    uint32_t mappedPedals = 0;
 };
 
 std::array<InputState, PAD_CHANMAX> g_inputStates{};
@@ -97,35 +93,14 @@ InputState& StateForPort(uint32_t port, SDL_Joystick* joystick) {
     return state;
 }
 
-uint32_t MappedPedals(InputState& state) {
-    if (state.pedalMappingKnown) {
-        return state.mappedPedals;
+WheelInput& InputFor(InputState& state) {
+    if (!state.wheelInput) {
+        state.wheelInput.emplace(SDL_GetGamepadFromID(state.instance));
+    } else if (state.bindingsChanged) {
+        state.wheelInput->RefreshBindings(SDL_GetGamepadFromID(state.instance));
     }
-    state.pedalMappingKnown = true;
-    char* mapping = SDL_GetGamepadMappingForID(state.instance);
-    if (mapping == nullptr) {
-        return 0;
-    }
-    std::string_view remaining(mapping);
-    while (!remaining.empty()) {
-        const size_t end = remaining.find(',');
-        const std::string_view field = remaining.substr(0, end);
-        if (field.size() >= 4 && field[1] == ':' && (field[0] == 'a' || field[0] == 'b')) {
-            std::string_view binding = field.substr(2);
-            if (binding.front() == '+' || binding.front() == '-') {
-                binding.remove_prefix(1);
-            }
-            if (binding.size() >= 2 && binding[0] == 'a' && binding[1] >= '0' && binding[1] <= '9') {
-                state.mappedPedals |= field[0] == 'a' ? PAD_BUTTON_A : PAD_BUTTON_B;
-            }
-        }
-        if (end == std::string_view::npos) {
-            break;
-        }
-        remaining.remove_prefix(end + 1);
-    }
-    SDL_free(mapping);
-    return state.mappedPedals;
+    state.bindingsChanged = false;
+    return *state.wheelInput;
 }
 
 bool IsKnownWheel(SDL_Joystick* joystick) {
@@ -443,8 +418,7 @@ void NotifyControllersChanged() {
     g_dirty = true;
     // Preserve held-input suppression; only the mapping cache needs invalidation.
     for (auto& state : g_inputStates) {
-        state.pedalMappingKnown = false;
-        state.mappedPedals = 0;
+        state.bindingsChanged = true;
     }
 }
 
@@ -505,7 +479,7 @@ void Tick() {
     const bool stale = now - g_session.sineRunStamp >= kSineRefresh;
     bool attempted = false;
     bool ok = true;
-    if (std::abs(target - g_session.sineMagnitude) >= kVibrationEpsilon) {
+    if (UpdateMagnitude(g_session.sineMagnitude, target)) {
         SDL_HapticEffect effect = SineEffect();
         effect.periodic.magnitude = static_cast<int16_t>(target);
         attempted = true;
@@ -602,7 +576,25 @@ void ApplySteeringSensitivity(int percent) {
 
 bool UsesMappedPedals(uint32_t port) {
     SDL_Joystick* joystick = WheelForPort(port);
-    return joystick != nullptr && MappedPedals(StateForPort(port, joystick)) != 0;
+    return joystick != nullptr && InputFor(StateForPort(port, joystick)).mappedPedals;
+}
+
+bool CanSelectPedal(uint32_t port, int axis) {
+    SDL_Joystick* joystick = WheelForPort(port);
+    return joystick && axis < SDL_GetNumJoystickAxes(joystick) &&
+           InputFor(StateForPort(port, joystick)).CanSelect(axis);
+}
+
+std::optional<bool> DetectPedalInversion(uint32_t port, int axis) {
+    SDL_Joystick* joystick = WheelForPort(port);
+    if (!joystick) return std::nullopt;
+    return InputFor(StateForPort(port, joystick)).DetectInversion(joystick, axis);
+}
+
+void CalibratePedals(uint32_t port) {
+    if (SDL_Joystick* joystick = WheelForPort(port)) {
+        InputFor(StateForPort(port, joystick)).Calibrate(joystick);
+    }
 }
 
 uint32_t PedalButtons(uint32_t port) {
@@ -614,51 +606,10 @@ uint32_t PedalButtons(uint32_t port) {
         return 0;
     }
     auto& state = StateForPort(port, joystick);
-    // Once an SDL layout maps either pedal axis, let that layout own both
-    // controls. Mixing a partial mapping with guesses can turn the accelerator
-    // into an automatic brake when its raw axis crosses the opposite extreme.
-    if (MappedPedals(state) != 0) {
-        state.suppressedPedals = 0;
-        return 0;
-    }
-    const int axes = std::min(SDL_GetNumJoystickAxes(joystick), kMaxTrackedAxes);
-    int accel = RuntimeConfigFile::AcceleratorAxis();
-    int brake = RuntimeConfigFile::BrakeAxis();
-    uint32_t pressed = 0;
-    if (axes == 2 && accel < 0 && brake < 0) {
-        const int16_t value = SDL_GetJoystickAxis(joystick, 1);
-        if (value < kPedalThreshold) {
-            pressed |= PAD_BUTTON_A;
-        } else if (value > -kPedalThreshold) {
-            pressed |= PAD_BUTTON_B;
-        }
-    } else {
-        int learned[2] = {-1, -1};
-        int count = 0;
-        for (int axis = 1; axis < axes; ++axis) {
-            if (SDL_GetJoystickAxis(joystick, axis) > kPedalRestZone) {
-                state.restsHigh[axis] = true;
-            }
-            if (state.restsHigh[axis] && count < 2) {
-                learned[count++] = axis;
-            }
-        }
-        if (accel < 0) {
-            accel = count > 0 ? learned[0] : -1;
-        }
-        if (brake < 0) {
-            brake = count > 1 ? learned[1] : -1;
-        }
-        if (brake == accel) {
-            brake = -1;
-        }
-        if (accel >= 0 && accel < axes && SDL_GetJoystickAxis(joystick, accel) < kPedalThreshold) {
-            pressed |= PAD_BUTTON_A;
-        }
-        if (brake >= 0 && brake < axes && SDL_GetJoystickAxis(joystick, brake) < kPedalThreshold) {
-            pressed |= PAD_BUTTON_B;
-        }
-    }
+    const PedalAxes axes{RuntimeConfigFile::AcceleratorAxis(), RuntimeConfigFile::BrakeAxis(),
+                         RuntimeConfigFile::PedalInverted(true), RuntimeConfigFile::PedalInverted(false)};
+    const auto pedals = InputFor(state).ReadPedals(joystick, axes);
+    const uint32_t pressed = (pedals.accelerator ? PAD_BUTTON_A : 0) | (pedals.brake ? PAD_BUTTON_B : 0);
     if (g_inputBlocked) {
         state.suppressedPedals = pressed;
         return 0;

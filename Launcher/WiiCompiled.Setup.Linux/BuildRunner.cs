@@ -17,8 +17,11 @@ internal static class BuildRunner
         IInstallReporter reporter,
         CancellationToken cancellationToken)
     {
-        var script = Path.Combine(workspace, "Launcher", "local-build.sh");
-        if (!File.Exists(script)) throw new FileNotFoundException("local-build.sh is missing", script);
+        // macOS has its own build script (clang from Xcode, .app bundles) that takes the same flags,
+        // minus the Linux-only toolchain overrides below, which it rejects as unknown options.
+        var script = Path.Combine(workspace, "Launcher",
+            OperatingSystem.IsMacOS() ? "local-build-macos.command" : "local-build.sh");
+        if (!File.Exists(script)) throw new FileNotFoundException($"{Path.GetFileName(script)} is missing", script);
 
         var startInfo = new ProcessStartInfo("bash")
         {
@@ -82,12 +85,23 @@ internal static class BuildRunner
         {
             startInfo.ArgumentList.Add("--sysroot"); startInfo.ArgumentList.Add(sysroot);
         }
+        startInfo.ArgumentList.Add("--setup-version"); startInfo.ArgumentList.Add(ProductInfo.Version);
 
         using var process = new Process { StartInfo = startInfo };
         var window = new BuildProgressWindow(reporter, InstallStages.Build, start: 6, end: 96);
 
+        // The scripts report preflight failures as "<script>: error: <reason>"; the last one is the
+        // reason the user needs to see, not just the exit code.
+        var errorPrefix = Path.GetFileName(script) + ": error: ";
+        string? scriptError = null;
         process.OutputDataReceived += (_, e) => { if (e.Data is not null) window.Observe(e.Data); };
-        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) reporter.Diagnostic(e.Data); };
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data is null) return;
+            if (e.Data.StartsWith(errorPrefix, StringComparison.Ordinal))
+                Volatile.Write(ref scriptError, e.Data[errorPrefix.Length..]);
+            reporter.Diagnostic(e.Data);
+        };
 
         process.Start();
         process.BeginOutputReadLine();
@@ -105,7 +119,10 @@ internal static class BuildRunner
 
         if (process.ExitCode != 0)
         {
-            throw new InvalidOperationException($"local-build.sh failed (exit {process.ExitCode}). See diagnostics above.");
+            var failure = $"{Path.GetFileName(script)} failed (exit {process.ExitCode}). See diagnostics above.";
+            throw new InvalidOperationException(Volatile.Read(ref scriptError) is { } reason
+                ? reason + Environment.NewLine + failure
+                : failure);
         }
     }
 

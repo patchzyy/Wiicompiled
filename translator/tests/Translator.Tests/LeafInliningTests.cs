@@ -161,11 +161,11 @@ public class LeafInliningTests
         // the call because the producing compare lives in another function.
         Assert.Contains("InvokeDirectCpu<0x80000100u>(ctx);", reference.CxxCode, StringComparison.Ordinal);
         Assert.Equal(2, CountOccurrences(reference.CxxCode, "cr = ctx->cr;"));
-        // With inlining the compare writes the caller's resident CR directly and
-        // the branch reads it with no context round trip at all.
+        // The fused branch updates the caller's resident CR on both paths.
         Assert.Contains(
-            "SetCRResident(cr, xer, 0, static_cast<int32_t>(r4), static_cast<int32_t>(0));",
+            "SetCRResident(cr, xer, 0, static_cast<int32_t>(r4) < static_cast<int32_t>(0) ? 8u : 4u);",
             inlined.CxxCode, StringComparison.Ordinal);
+        Assert.Contains("SetCRResident(cr, xer, 0, 2u);", inlined.CxxCode, StringComparison.Ordinal);
         Assert.Equal(1, CountOccurrences(inlined.CxxCode, "cr = ctx->cr;"));
     }
 
@@ -643,6 +643,38 @@ public class LeafInliningTests
         Assert.InRange(stingy, 0, 2);
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void TightBudgetPrefersAnEligibleLoopCall(bool repeats, bool blocked)
+    {
+        var words = new List<(uint, uint)>
+        {
+            (Caller, Bl(Caller, Callee)),
+            (Caller + 4, Addi(7, 7, -1)),
+            (Caller + 8, Bl(Caller + 8, Callee2)),
+            (Caller + 12, Cmpwi(0, 7, 0)),
+            (Caller + 16, Bne(Caller + 16, repeats ? Caller + 4 : Caller + 24)),
+            (Caller + 20, Addi(3, 3, 1)),
+            (Caller + 24, Blr())
+        };
+        // Each leaf fits in the minimum budget, but both together exceed it.
+        foreach (var target in new[] { Callee, Callee2 })
+        {
+            for (var index = 0u; index < 14; ++index)
+                words.Add((target + 4 * index, Addi(3, 3, 1)));
+            words.Add((target + 56, Blr()));
+        }
+
+        var image = BuildImage([.. words]);
+        var options = Options(maxGrowthPercent: 0, blocked: blocked ? new HashSet<uint> { Callee2 + 4 } : null);
+        var result = Translate(image, Caller, options);
+        Assert.Equal(1, result.Metrics.InlinedCallSites);
+        var retained = repeats && !blocked ? Callee : Callee2;
+        Assert.Contains($"InvokeDirectCpu<0x{retained:X8}u>(ctx);", result.CxxCode, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ContinuationDispatchDisablesInliningForTheWholeCaller()
     {
@@ -784,6 +816,46 @@ public class LeafInliningTests
         Assert.Equal(1, accepted!.GuestInstructionCount);
         // The terminating return became a fall-through.
         Assert.DoesNotContain(accepted.Body, instruction => instruction is IrReturn);
+    }
+
+    [Fact]
+    public void FallthroughBranchSharesTheCompareBlockOnlyWhenItHasNoOtherPredecessor()
+    {
+        var policy = new LeafInliningPolicy(MaxCalleeAcyclicBlocks: 3);
+        var split = new IrFunction("split", "compare",
+        [
+            new IrBasicBlock("compare",
+            [
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrTracePpc(Callee, "cmpwi r3,0", "0x2C030000")
+            ]),
+            new IrBasicBlock("branch",
+            [
+                new IrTracePpc(Callee + 4, "bne taken", "0x40820008"),
+                new IrBranch("bne", "taken", "other")
+            ]),
+            new IrBasicBlock("other", [new IrTracePpc(Callee + 8, "blr", "0x4E800020"), new IrReturn(null)]),
+            new IrBasicBlock("taken", [new IrTracePpc(Callee + 12, "blr", "0x4E800020"), new IrReturn(null)])
+        ]);
+        var candidate = LeafFunctionInliner.TryCreateCandidate(Callee, split, [], policy, out var rejection);
+        Assert.Equal(LeafInlineRejection.None, rejection);
+        Assert.NotNull(candidate);
+        Assert.Equal(3, candidate.Blocks!.Count);
+        Assert.IsType<IrBranch>(candidate.Blocks[0].Instructions[^1]);
+        Assert.Equal(4, candidate.GuestInstructionCount);
+
+        var shared = new IrFunction("shared", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrTracePpc(Callee - 4, "bne branch", "0x40820008"),
+                new IrBranch("bne", "branch", "compare")
+            ]),
+            .. split.Blocks
+        ]);
+        Assert.Null(LeafFunctionInliner.TryCreateCandidate(
+            Callee - 4, shared, [], policy with { MaxCalleeAcyclicBlocks = 4 }, out var sharedRejection));
+        Assert.Equal(LeafInlineRejection.MultipleBlocks, sharedRejection);
     }
 
     [Fact]

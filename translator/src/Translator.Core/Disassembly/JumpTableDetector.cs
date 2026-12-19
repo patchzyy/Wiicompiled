@@ -18,9 +18,11 @@ internal static class JumpTableDetector
         uint functionStart,
         uint functionEnd,
         ProgramImage image,
-        out IReadOnlyList<uint> targets)
+        out IReadOnlyList<uint> targets,
+        out bool boundIsGuessed)
     {
         targets = Array.Empty<uint>();
+        boundIsGuessed = false;
         if (!indexByAddress.TryGetValue(bctrAddress, out var bctrIndex))
         {
             return false;
@@ -70,7 +72,8 @@ internal static class JumpTableDetector
         }
         entriesAreRelative = HasRelativeEntryAdd(ordered, loadIndex, mtctrIndex, targetRegister, baseReg.Name);
 
-        if (!TryFindUpperBound(ordered, loadIndex, indexReg.Name, out var upperBound) || upperBound < 0 || upperBound >= MaxEntryCount)
+        if (!TryFindUpperBound(ordered, loadIndex, bctrIndex, indexReg, out var upperBound, out var guessed) || upperBound < 0 ||
+            upperBound >= MaxEntryCount)
         {
             return false;
         }
@@ -109,6 +112,7 @@ internal static class JumpTableDetector
         }
 
         targets = dedupList;
+        boundIsGuessed = guessed;
         return true;
     }
 
@@ -381,52 +385,265 @@ internal static class JumpTableDetector
         return false;
     }
 
-    private static bool TryFindUpperBound(IReadOnlyList<PpcInstruction> ordered, int startIndex, string register, out int upperBound)
+    private static bool TryFindUpperBound(IReadOnlyList<PpcInstruction> ordered, int startIndex, int bctrIndex, PpcRegisterOperand register,
+                                          out int upperBound, out bool guessed)
     {
-        // Preferred: compare directly on the same register used for lwzx indexing.
+        guessed = false;
+        // Preferred: the compare on the lwzx index, followed back through the copies and
+        // shifts that derived it. A compare older than the value's definition bounds
+        // something else.
+        var tracked = register.Number;
+        var derivations = new List<PpcInstruction>();
         for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
         {
             var ins = ordered[i];
-            if (ins.Operands.Count < 2 || ins.Operands[0] is not PpcRegisterOperand reg ||
-                !string.Equals(reg.Name, register, StringComparison.OrdinalIgnoreCase) ||
-                ins.Operands[1] is not PpcImmediateOperand imm)
+            if (TryGetCompareImmediate(ins, out var compared, out var bound))
+            {
+                if (compared == tracked)
+                {
+                    // The compare alone does not limit the index. Only a guard branch that
+                    // leaves on greater than proves the compared value is 0..bound, and only
+                    // a derivation that maps that value to entry 0..bound keeps the bound.
+                    upperBound = bound;
+                    guessed = !IsGuardedByBranch(ordered, i, startIndex, bctrIndex) ||
+                              !DerivationKeepsEntryBound(derivations, bound);
+                    return true;
+                }
+                continue;
+            }
+
+            if (ins.IsCall)
+            {
+                break;
+            }
+
+            if (!DefinesGpr(ins, tracked))
             {
                 continue;
             }
 
-            if (ins.Mnemonic is "cmplwi" or "cmpwi")
+            if (IsIndexDerivation(ins) &&
+                ins.Operands[0] is PpcRegisterOperand dest && dest.Number == tracked &&
+                ins.Operands[1] is PpcRegisterOperand source)
             {
-                upperBound = imm.Value;
-                return true;
+                derivations.Add(ins);
+                tracked = source.Number;
+                continue;
             }
+
+            break;
         }
 
         // Fallback: some loops compare a logical counter (e.g. r18) distinct from the byte-offset
         // register (e.g. r30) that feeds lwzx, so the bound check may not target the index register.
         for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
         {
-            var ins = ordered[i];
-            if (ins.Operands.Count < 2 || ins.Operands[1] is not PpcImmediateOperand imm)
+            if (ordered[i].Operands.Count > 0 && ordered[i].Operands[0] is PpcConditionRegisterOperand)
+            {
+                continue;
+            }
+            if (!TryGetCompareImmediate(ordered[i], out _, out var bound) || bound < 0 || bound >= MaxEntryCount)
             {
                 continue;
             }
 
-            if (ins.Mnemonic is not ("cmplwi" or "cmpwi"))
-            {
-                continue;
-            }
-
-            if (imm.Value < 0 || imm.Value >= MaxEntryCount)
-            {
-                continue;
-            }
-
-            upperBound = imm.Value;
+            upperBound = bound;
+            guessed = true;
             return true;
         }
 
         upperBound = 0;
         return false;
+    }
+
+    // The compared value v is 0..bound. The lwzx offset must be exactly one shift left by 2
+    // of it (entry = v), with only copies, masks that cannot grow it, and sign extensions
+    // of a value small enough that they cannot change it. Anything else maps v to some
+    // other entry range. The list runs load to compare, so walk it backwards.
+    private static bool DerivationKeepsEntryBound(List<PpcInstruction> derivations, int bound)
+    {
+        var scaled = 0;
+        long max = bound;
+        for (var i = derivations.Count - 1; i >= 0; i--)
+        {
+            var ins = derivations[i];
+            switch (ins.Mnemonic)
+            {
+                case "mr":
+                    break;
+                case "extsb" when max <= sbyte.MaxValue:
+                case "extsh" when max <= short.MaxValue:
+                    break;
+                case "rlwinm" when ins.Operands[2] is PpcImmediateOperand { Value: 2 }:
+                    scaled++;
+                    max *= 4;
+                    break;
+                case "rlwinm" when ins.Operands[2] is PpcImmediateOperand { Value: 0 }:
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        return scaled == 1;
+    }
+
+    // An unsigned compare followed by "bgt" on the same CR field, with nothing in between
+    // that could rewrite that field. Signed compares let negative indexes through. From the
+    // compare to the bctr the code must be straight-line apart from that bgt, the bgt must
+    // leave that range, and nothing else may branch into it, so every path to the dispatch
+    // passed the guard and every derivation of the index. The disassembler repeats this
+    // check once the whole function is decoded, since later cases can add incoming edges.
+    private static bool IsGuardedByBranch(IReadOnlyList<PpcInstruction> ordered, int compareIndex, int loadIndex, int bctrIndex)
+    {
+        var compare = ordered[compareIndex];
+        if (compare.Mnemonic != "cmplwi")
+        {
+            return false;
+        }
+
+        var rangeStart = compare.EndAddress;
+        var rangeEnd = ordered[bctrIndex].Address;
+        bool InsideRange(uint target) => target >= rangeStart && target <= rangeEnd;
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            if (i > compareIndex && i < bctrIndex)
+            {
+                continue;
+            }
+
+            foreach (var target in ordered[i].BranchTargets)
+            {
+                if (InsideRange(target))
+                {
+                    return false;
+                }
+            }
+        }
+
+        var field = CrFieldOf(compare);
+        var guarded = false;
+        for (var i = compareIndex + 1; i < bctrIndex; i++)
+        {
+            var ins = ordered[i];
+            if (ins.Address != ordered[i - 1].EndAddress ||
+                ins.IsCall || ins.IsReturn || ins.IsUnconditionalBranch)
+            {
+                return false;
+            }
+
+            // The decoder flags compares as conditional too, so look at CR writers first.
+            if (MayWriteCr(ins))
+            {
+                if (i < loadIndex && ins.Mnemonic.StartsWith("cmp", StringComparison.Ordinal) && CrFieldOf(ins) != field)
+                {
+                    continue;
+                }
+
+                return false;
+            }
+
+            if (!ins.IsConditionalBranch && ins.BranchTargets.Count == 0)
+            {
+                continue;
+            }
+
+            if (guarded || i >= loadIndex || ins.Mnemonic != "bgt" || CrFieldOf(ins) != field ||
+                ins.BranchTargets.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (var target in ins.BranchTargets)
+            {
+                if (InsideRange(target))
+                {
+                    return false;
+                }
+            }
+
+            guarded = true;
+        }
+
+        return guarded;
+    }
+
+    private static int CrFieldOf(PpcInstruction ins) =>
+        ins.Operands.Count > 0 && ins.Operands[0] is PpcConditionRegisterOperand cr ? cr.BitIndex / 4 : 0;
+
+    private static bool MayWriteCr(PpcInstruction ins)
+    {
+        var mnemonic = ins.Mnemonic;
+        return mnemonic.EndsWith('.') ||
+               mnemonic.StartsWith("cmp", StringComparison.Ordinal) ||
+               mnemonic.StartsWith("fcmp", StringComparison.Ordinal) ||
+               mnemonic.StartsWith("mtcr", StringComparison.Ordinal) ||
+               mnemonic.StartsWith("mcr", StringComparison.Ordinal) ||
+               mnemonic.StartsWith("cr", StringComparison.Ordinal);
+    }
+
+    // Copies, sign extensions and left shifts (slwi, clrlwi, clrlslwi) keep a bound on
+    // the source a bound on the result's entry index.
+    private static bool IsIndexDerivation(PpcInstruction ins) => ins.Mnemonic switch
+    {
+        "mr" or "extsb" or "extsh" => ins.Operands.Count >= 2,
+        "rlwinm" => ins.Operands.Count == 5 &&
+            ins.Operands[2] is PpcImmediateOperand sh &&
+            ins.Operands[4] is PpcImmediateOperand me &&
+            me.Value == 31 - sh.Value,
+        _ => false,
+    };
+
+    // MayWriteGpr treats both register fields of an X-form as written, which also
+    // counts sources (or, extsb, stwx, cmpw); read the decoded destination instead.
+    private static bool DefinesGpr(PpcInstruction ins, int register)
+    {
+        if (ins.Word >> 26 != 31)
+        {
+            return PpcRegisterEffects.MayWriteGpr(ins.Word, register);
+        }
+
+        var mnemonic = ins.Mnemonic;
+        if (mnemonic.EndsWith("ux", StringComparison.Ordinal) &&
+            ins.Operands.Count > 1 && ins.Operands[1] is PpcRegisterOperand updated && updated.Number == register)
+        {
+            return true;
+        }
+
+        if (mnemonic.StartsWith("st", StringComparison.Ordinal) ||
+            mnemonic.StartsWith("cmp", StringComparison.Ordinal) ||
+            mnemonic.StartsWith("mt", StringComparison.Ordinal) ||
+            mnemonic.StartsWith("dcb", StringComparison.Ordinal) ||
+            mnemonic.StartsWith("icb", StringComparison.Ordinal) ||
+            mnemonic.StartsWith("tw", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return ins.Operands.Count > 0 && ins.Operands[0] is PpcRegisterOperand dest && dest.Number == register;
+    }
+
+    private static bool TryGetCompareImmediate(PpcInstruction ins, out int register, out int immediate)
+    {
+        register = -1;
+        immediate = 0;
+        if (ins.Mnemonic is not ("cmplwi" or "cmpwi"))
+        {
+            return false;
+        }
+
+        var operands = ins.Operands;
+        var first = operands.Count > 0 && operands[0] is PpcConditionRegisterOperand ? 1 : 0;
+        if (operands.Count < first + 2 ||
+            operands[first] is not PpcRegisterOperand reg ||
+            operands[first + 1] is not PpcImmediateOperand imm)
+        {
+            return false;
+        }
+
+        register = reg.Number;
+        immediate = imm.Value;
+        return true;
     }
 
     private static bool TryReadWord(ProgramImage image, uint address, out uint value)

@@ -32,16 +32,49 @@ done
 [[ "$product" == WiiCompiled || "$product" == RetroRewind ]] || fail '--product must be WiiCompiled or RetroRewind'
 [[ "$architecture" == arm64 || "$architecture" == x86_64 ]] || fail '--architecture must be arm64 or x86_64'
 [[ "$minimum_system_version" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || fail '--minimum-system-version must contain two or three period-separated integers'
-for tool in codesign ditto install_name_tool lipo otool; do command -v "$tool" >/dev/null || fail "required macOS tool is unavailable: $tool"; done
+for tool in clang codesign ditto install_name_tool lipo otool; do command -v "$tool" >/dev/null || fail "required macOS tool is unavailable: $tool"; done
 [[ -x "$build_dir/$product" ]] || fail "missing compiled product: $build_dir/$product"
 lipo "$build_dir/$product" -verify_arch "$architecture" || fail "compiled product is not $architecture: $build_dir/$product"
 for asset in dsp_coef.bin initial_pipeline_cache.db cacert.pem wii_bootstrap; do [[ -e "$build_dir/$asset" ]] || fail "missing runtime asset: $build_dir/$asset"; done
 
-app="$output_dir/$product.app"
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+icon="$script_dir/../../runtime/resources/$product.icns"
+[[ -f "$icon" ]] || fail "missing app icon: $icon"
+
+[[ -n "$output_dir" ]] || fail '--output-dir is required'
+mkdir -p "$output_dir"
+destination="$output_dir/$product.app"
+publication="$output_dir/.$product.publish"
+[[ ! -L "$publication" ]] || fail "invalid publication directory: $publication"
+mkdir -p "$publication"
+exec 7>>"$publication/lock"
+/usr/bin/perl -MFcntl=:flock -e 'open(my $lock, ">&=7") or die "Cannot open publication lock: $!\n"; flock($lock, LOCK_EX | LOCK_NB) or die "Another publisher is using this output directory.\n";'
+stage="$publication/stage"
+[[ ! -L "$stage" ]] || fail "invalid publication stage: $stage"
+rm -rf "$stage"
+mkdir "$stage"
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Keep both bundles on one volume; never fall back to a sequence of moves.
+clang -x c -o "$stage/publish-rename" - <<'EOF'
+#include <errno.h>
+#include <stdio.h>
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    if (renamex_np(argv[1], argv[2], RENAME_EXCL) == 0) return 0;
+    if (errno == EEXIST && renamex_np(argv[1], argv[2], RENAME_SWAP) == 0) return 0;
+    perror("publish-app.command: atomic publication failed");
+    return 1;
+}
+EOF
+
+app="$stage/$product.app"
 macos="$app/Contents/MacOS"
 frameworks="$app/Contents/Frameworks"
 resources="$app/Contents/Resources"
-rm -rf "$app"
 mkdir -p "$macos" "$frameworks" "$resources"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -51,6 +84,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key><string>$product</string>
   <key>CFBundleIdentifier</key><string>org.wiicompiled.$product</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleIconFile</key><string>$product.icns</string>
   <key>CFBundleName</key><string>$product</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
@@ -59,6 +93,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 EOF
+ditto "$icon" "$resources/$product.icns"
 ditto "$build_dir/$product" "$macos/$product"
 for asset in dsp_coef.bin initial_pipeline_cache.db cacert.pem wii_bootstrap; do
     ditto "$build_dir/$asset" "$resources/$asset"
@@ -168,4 +203,6 @@ done < <(find "$frameworks" -type f -print; printf '%s\n' "$macos/$product")
 find "$frameworks" -type f -exec codesign --force --sign - {} +
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"
-printf 'MKWCBUILD:APP=%s\n' "$app"
+# After a swap, the previous bundle is in stage and can be safely removed.
+"$stage/publish-rename" "$app" "$destination"
+printf 'MKWCBUILD:APP=%s\n' "$destination"

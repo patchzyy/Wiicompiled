@@ -23,12 +23,23 @@ $publish = Join-Path $workRoot 'publish'
 $payloadRoot = Join-Path $workRoot 'payload'
 $setupProject = Join-Path $PSScriptRoot 'WiiCompiled.Setup.Windows\WiiCompiled.Setup.Windows.csproj'
 $translatorProject = Join-Path $repoRoot 'translator\src\Translator.Cli\Translator.Cli.csproj'
-$projectFile = Join-Path $repoRoot 'projects\mkwii\recomp.yml'
 
-# Everything Mario-Kart-specific in the manifest below is read from the project file rather than
-# restated here, and Test-PinnedFacts.ps1 checks the copies that cannot read it (the C++ entry
-# address, the C# endpoint constant, the lists this script and the installed host both carry).
-$pins = Get-MkwProjectPins $projectFile
+# Every supported release is one projects/<name>/recomp.yml. Everything Mario-Kart-specific in the
+# manifest below is read from those files rather than restated here, and Test-PinnedFacts.ps1
+# checks the copies that cannot read them (the C++ entry address, the C# Retro-WFC table, the
+# lists this script and the installed host both carry).
+$releaseProjects = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'projects') -Directory |
+    Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'recomp.yml') -PathType Leaf } |
+    Sort-Object Name)
+if ($releaseProjects.Count -eq 0) { throw 'No translation project defines a supported release.' }
+$supportedReleases = @(foreach ($releaseProject in $releaseProjects) {
+    $pins = Get-MkwProjectPins (Join-Path $releaseProject.FullName 'recomp.yml')
+    [ordered]@{ GameId = $pins.GameId; DolSha256 = $pins.DolSha256; RelSha256 = $pins.RelSha256 }
+})
+foreach ($key in @('GameId', 'DolSha256')) {
+    $duplicates = @($supportedReleases | Group-Object { $_[$key] } | Where-Object Count -gt 1)
+    if ($duplicates.Count -gt 0) { throw "Two translation projects pin the same $($key): $($duplicates[0].Name)." }
+}
 # The audit reports by throwing, which aborts this run; nothing native has been invoked yet, so
 # there is no exit code to inspect.
 & (Join-Path $PSScriptRoot 'Test-PinnedFacts.ps1') -RepositoryRoot $repoRoot
@@ -73,7 +84,16 @@ function Resolve-VcRuntimeDirectory([string]$RequestedPath) {
 function Copy-Directory([string]$Source, [string]$Destination) {
     Assert-Directory $Source "Source directory"
     [IO.Directory]::CreateDirectory($Destination) | Out-Null
-    Copy-Item -Path (Join-Path $Source '*') -Destination $Destination -Recurse -Force
+    # Source payloads are materialized trees, independent of Git checkout metadata.
+    foreach ($entry in Get-ChildItem -LiteralPath $Source -Force) {
+        if ($entry.Name -eq '.git') { continue }
+        $target = Join-Path $Destination $entry.Name
+        if ($entry.PSIsContainer) {
+            Copy-Directory $entry.FullName $target
+        } else {
+            Copy-Item -LiteralPath $entry.FullName -Destination $target -Force
+        }
+    }
 }
 function Compress-Zip([string]$Source, [string]$Destination, [string[]]$Entries) {
     $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
@@ -94,6 +114,11 @@ if (-not (Test-Path -LiteralPath (Join-Path $portableTools 'llvm-mingw\bin\x86_6
 }
 Assert-File (Join-Path $portableTools 'CMake\bin\cmake.exe') 'Portable CMake'
 Assert-File (Join-Path $portableTools 'Ninja\ninja.exe') 'Portable Ninja'
+# PublicProducts.cmake copies the target runtime DLLs from the x86_64 sysroot, never from the host
+# compiler's own bin directory, and fails configure if they are missing.
+foreach ($runtimeDll in @('libc++.dll', 'libunwind.dll')) {
+    Assert-File (Join-Path $portableTools "llvm-mingw\x86_64-w64-mingw32\bin\$runtimeDll") "x86_64 target runtime $runtimeDll"
+}
 # native_prebuilt carries the aurora/third-party archives the user no longer has
 # to compile (launcher/Prepare-NativePrebuilt.ps1).
 # Kept in step with InstalledLayout.DependencyNames by Test-PinnedFacts.ps1: the installed host
@@ -112,6 +137,20 @@ Assert-Directory $dependencySources 'Pinned offline dependency sources'
 # back to compiling aurora from source, which is what this package exists to
 # avoid - and a mismatched one would be an ABI hazard.
 $portableClangHash = Get-MkwFileSha256 (Join-Path $portableTools 'llvm-mingw\bin\clang-22.exe')
+# The identity the runtime build compares against the package's runtime archive.
+function Get-RuntimeSourceFingerprint([string]$RuntimeDirectory, [string]$DependenciesDirectory) {
+    $arguments = @("-DMKW_RUNTIME_DIR=$(ConvertTo-MkwCMakePath $RuntimeDirectory)")
+    $cppWinRt = Join-Path $DependenciesDirectory 'cppwinrt'
+    if (Test-Path -LiteralPath (Join-Path $cppWinRt 'winrt\base.h') -PathType Leaf) {
+        $arguments += "-DMKW_CPPWINRT_INCLUDE_DIR=$(ConvertTo-MkwCMakePath $cppWinRt)"
+    }
+    $arguments += @('-P', (ConvertTo-MkwCMakePath (Join-Path $RuntimeDirectory 'cmake\RuntimeFingerprint.cmake')))
+    $output = @(& (Join-Path $portableTools 'CMake\bin\cmake.exe') @arguments)
+    if ($LASTEXITCODE -ne 0) { throw "Runtime fingerprinting failed with exit code $LASTEXITCODE." }
+    $line = $output | Where-Object { "$_" -match '^runtime_fingerprint=[0-9a-f]{64}$' } | Select-Object -First 1
+    if (-not $line) { throw "RuntimeFingerprint.cmake printed no fingerprint: $($output -join ' ')" }
+    return "$line".Substring('runtime_fingerprint='.Length)
+}
 function Test-NativePrebuiltCurrent([string]$PackageDirectory) {
     $provenancePath = Join-Path $PackageDirectory 'provenance.json'
     if (-not (Test-Path -LiteralPath $provenancePath -PathType Leaf)) { return $false }
@@ -129,6 +168,9 @@ function Test-NativePrebuiltCurrent([string]$PackageDirectory) {
     # release ships runtime/third_party sources that first-party TUs compile
     # against, so archives harvested before a vendored change are stale.
     $recordedThirdParty = $provenance.PSObject.Properties['ThirdPartySourceFingerprint']
+    # The precompiled runtime archive must be from these runtime sources; a package without one
+    # would make every installation compile the runtime itself.
+    $recordedRuntime = $provenance.PSObject.Properties['RuntimeSourceFingerprint']
     return ($provenance.CompilerSha256 -eq $portableClangHash) -and
            ($provenance.FlagFingerprint -eq (Get-MkwNativeFlagFingerprint)) -and
            ($null -ne $recordedDawn) -and
@@ -136,11 +178,13 @@ function Test-NativePrebuiltCurrent([string]$PackageDirectory) {
            ($null -ne $recordedAurora) -and
            ($recordedAurora.Value -eq (Get-MkwAuroraSourceFingerprint (Join-Path $repoRoot 'aurora-main'))) -and
            ($null -ne $recordedThirdParty) -and
-           ($recordedThirdParty.Value -eq (Get-MkwThirdPartySourceFingerprint (Join-Path $repoRoot 'runtime\third_party')))
+           ($recordedThirdParty.Value -eq (Get-MkwThirdPartySourceFingerprint (Join-Path $repoRoot 'runtime\third_party'))) -and
+           ($null -ne $recordedRuntime) -and
+           ($recordedRuntime.Value -eq (Get-RuntimeSourceFingerprint (Join-Path $repoRoot 'runtime') $dependencySources))
 }
 $nativePrebuiltPackage = Join-Path $dependencySources 'native_prebuilt'
 if (-not (Test-NativePrebuiltCurrent $nativePrebuiltPackage)) {
-    Write-Host '[0/6] Building the precompiled aurora and third-party package...'
+    Write-Host '[0/6] Building the precompiled aurora, third-party and runtime package...'
     & (Join-Path $PSScriptRoot 'Prepare-NativePrebuilt.ps1') `
         -PortableToolsDirectory $portableTools -DependencySourceDirectory $dependencySources
     if ($LASTEXITCODE -ne 0) { throw 'Precompiled aurora package preparation failed.' }
@@ -160,8 +204,10 @@ Write-Host '[1/6] Publishing self-contained CLI host and translator...'
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true `
     -p:DebugType=None -o (Join-Path $publish 'setup')
 if ($LASTEXITCODE -ne 0) { throw "Setup publish failed with exit code $LASTEXITCODE." }
+# The translator only ships inside the deflated payload and runs once per build step: ReadyToRun
+# skips most of each step's JIT warm-up, and an uncompressed bundle is not unpacked on every launch.
 & dotnet publish $translatorProject -c Release -r win-x64 --self-contained true `
-    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true `
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishReadyToRun=true `
     -p:DebugType=None -o (Join-Path $publish 'translator')
 if ($LASTEXITCODE -ne 0) { throw "Translator publish failed with exit code $LASTEXITCODE." }
 $setupHost = Join-Path $publish 'setup\WiiCompiled.Setup.exe'
@@ -171,7 +217,7 @@ Assert-File $translator 'Self-contained translator'
 
 # Resolved via the shared WiiCompiled.Setup.Common.Cli helper (also used by build-appimage.sh on
 # Linux) rather than a separate download/version-pin copy here: it downloads and caches the same way
-# NodToolProvider.cs always does (Launcher/artifacts/nodtool.exe)
+# NodToolProvider.cs always does (Launcher/artifacts/nodtool-<version>.exe)
 $nodToolCliProject = Join-Path $PSScriptRoot 'WiiCompiled.Setup.Common.Cli'
 $nodTool = (& dotnet run --project $nodToolCliProject -c Release -- --workspace $repoRoot | Select-Object -Last 1)
 if ($LASTEXITCODE -ne 0) { throw "nodtool resolution failed with exit code $LASTEXITCODE." }
@@ -186,17 +232,54 @@ $workspace = Join-Path $payloadRoot 'BuildWorkspace'
 Copy-Directory (Join-Path $portableTools 'llvm-mingw') (Join-Path $toolkit 'llvm-mingw')
 Copy-Directory (Join-Path $portableTools 'CMake') (Join-Path $toolkit 'CMake')
 Copy-Directory (Join-Path $portableTools 'Ninja') (Join-Path $toolkit 'Ninja')
-# Debuggers, Python bindings, and the CMake GUI are not part of the local build graph.
-# Leaving them out reduces the attack/dependency surface without removing compiler support files.
-foreach ($unused in @(
-    (Join-Path $toolkit 'llvm-mingw\python'),
-    (Join-Path $toolkit 'CMake\bin\cmake-gui.exe')
-)) {
+# Only what is verified unused by the x86_64 build, with the precompiled package or from source, is
+# left out: debuggers, Python, the CMake GUI/test/packaging tools and HTML/man documentation, the
+# four foreign target sysroots and their cross wrappers, busybox, clangd/clang-tidy, and the
+# sanitizer and non-x86_64 compiler runtimes. Licenses, the x86_64 sysroot, every x86_64 wrapper and
+# config, the compiler/linker/archiver/resource tools and their DLLs, and the builtins runtimes stay.
+# Test-PayloadBoundary.ps1 asserts the license files and target runtimes are still present.
+$llvmMingw = Join-Path $toolkit 'llvm-mingw'
+$cmakeRoot = Join-Path $toolkit 'CMake'
+$unusedPaths = [Collections.Generic.List[string]]::new()
+foreach ($relative in @(
+    'llvm-mingw\python', 'llvm-mingw\busybox',
+    'llvm-mingw\aarch64-w64-mingw32', 'llvm-mingw\arm64ec-w64-mingw32',
+    'llvm-mingw\armv7-w64-mingw32', 'llvm-mingw\i686-w64-mingw32',
+    'CMake\bin\cmake-gui.exe', 'CMake\bin\ctest.exe', 'CMake\bin\cpack.exe', 'CMake\bin\cmcldeps.exe',
+    'CMake\man'
+)) { $unusedPaths.Add((Join-Path $toolkit $relative)) }
+foreach ($docs in @(Get-ChildItem -LiteralPath (Join-Path $cmakeRoot 'doc') -Directory -Filter 'cmake*' -ErrorAction SilentlyContinue)) {
+    foreach ($name in @('html', 'CMake.qch', 'cmake.org.html')) { $unusedPaths.Add((Join-Path $docs.FullName $name)) }
+}
+foreach ($share in @(Get-ChildItem -LiteralPath (Join-Path $cmakeRoot 'share') -Directory -Filter 'cmake-*' -ErrorAction SilentlyContinue)) {
+    $unusedPaths.Add((Join-Path $share.FullName 'Help'))
+}
+foreach ($unused in $unusedPaths) {
     if (Test-Path -LiteralPath $unused) { Remove-Item -LiteralPath $unused -Recurse -Force }
 }
-Get-ChildItem -LiteralPath (Join-Path $toolkit 'llvm-mingw\bin') -File |
-    Where-Object { $_.Name -like 'lldb*' -or $_.Name -like 'liblldb*' } |
+Get-ChildItem -LiteralPath (Join-Path $llvmMingw 'bin') -File |
+    Where-Object {
+        $_.Name -like 'lldb*' -or $_.Name -like 'liblldb*' -or
+        $_.Name -match '^(aarch64|arm64ec|armv7|i686)-' -or
+        $_.Name -in @('clangd.exe', 'clang-tidy.exe') -or
+        $_.Name -like 'libpython*' -or $_.Name -like 'libffi*'
+    } |
     Remove-Item -Force
+# Compiler runtimes: keep every builtins archive and every non-sanitizer x86_64 runtime; the x86_64
+# sysroot is kept whole.
+$x64Sysroot = (Join-Path $llvmMingw 'x86_64-w64-mingw32').TrimEnd('\') + '\'
+Get-ChildItem -LiteralPath $llvmMingw -Recurse -File -Filter 'libclang_rt.*' |
+    Where-Object {
+        -not $_.FullName.StartsWith($x64Sysroot, [StringComparison]::OrdinalIgnoreCase) -and
+        $_.Name -notlike 'libclang_rt.builtins*' -and (
+            $_.Name -match '^libclang_rt\.(asan|hwasan|msan|tsan|ubsan|lsan|dfsan|memprof|cfi|nsan|rtsan|tysan|safestack|scudo|gwp_asan|dd|dyndd)' -or
+            $_.Name -match '-(i386|i686|aarch64|arm64ec|arm64|armhf|armv7|arm)\.'
+        )
+    } |
+    Remove-Item -Force
+foreach ($runtimeDll in @('libc++.dll', 'libunwind.dll')) {
+    Assert-File (Join-Path $llvmMingw "x86_64-w64-mingw32\bin\$runtimeDll") "Staged x86_64 target runtime $runtimeDll"
+}
 [IO.Directory]::CreateDirectory((Join-Path $toolkit 'Translator')) | Out-Null
 Copy-Item -LiteralPath $translator -Destination (Join-Path $toolkit 'Translator\Translator.Cli.exe')
 Copy-Item -LiteralPath $nodTool -Destination (Join-Path $toolkit 'nodtool.exe')
@@ -215,12 +298,56 @@ if (Test-Path -LiteralPath $runtimeDeveloperBuild) {
 }
 $auroraExtern = Join-Path $workspace 'aurora-main\extern'
 Get-ChildItem -LiteralPath $auroraExtern -Directory -Force | Remove-Item -Recurse -Force
-Copy-Directory (Join-Path $repoRoot 'projects\mkwii') (Join-Path $workspace 'projects\mkwii')
+foreach ($releaseProject in $releaseProjects) {
+    Copy-Directory $releaseProject.FullName (Join-Path $workspace "projects\$($releaseProject.Name)")
+}
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LocalBuild.ps1') -Destination (Join-Path $workspace 'LocalBuild.ps1')
 # LocalBuild.ps1 dot-sources the canonical configure flags from this sibling.
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'NativeBuildFlags.ps1') -Destination (Join-Path $workspace 'NativeBuildFlags.ps1')
+# The native-toolchain identity hashes the configure flags themselves rather than the scripts'
+# source text; LocalBuild.ps1 refuses to reuse a build directory when the two ever disagree.
+[IO.File]::WriteAllText((Join-Path $workspace 'native-configure-flags.txt'),
+    ((Get-MkwNativeFixedConfigureFlags) -join "`n"), [Text.UTF8Encoding]::new($false))
 [IO.Directory]::CreateDirectory((Join-Path $workspace 'Dependencies')) | Out-Null
 foreach ($name in $requiredDependencies) { Copy-Directory (Join-Path $dependencySources $name) (Join-Path $workspace "Dependencies\$name") }
+
+# The translation identity covers the runtime's native registrations through this index (see
+# ToolkitFingerprint), so it is extracted from exactly the staged runtime sources.
+$nativeIndex = Join-Path $workspace 'runtime\native-index.json'
+# The payload has no game inputs, so the project file (which validates them) cannot be loaded here.
+& $translator emit-native-index --native-source-dir (Join-Path $workspace 'runtime\src') --out $nativeIndex
+if ($LASTEXITCODE -ne 0) { throw "Native index extraction failed with exit code $LASTEXITCODE." }
+Assert-File $nativeIndex 'Runtime native index'
+# A staged runtime that fingerprints differently from the shipped archive would make every
+# installation silently compile the runtime from source.
+$stagedRuntimeFingerprint = Get-RuntimeSourceFingerprint (Join-Path $workspace 'runtime') (Join-Path $workspace 'Dependencies')
+$packagedRuntimeFingerprint = (Get-Content -LiteralPath (Join-Path $workspace 'Dependencies\native_prebuilt\provenance.json') -Raw |
+    ConvertFrom-Json).RuntimeSourceFingerprint
+if ($stagedRuntimeFingerprint -ne $packagedRuntimeFingerprint) {
+    throw "The staged runtime ($stagedRuntimeFingerprint) does not match the precompiled runtime archive ($packagedRuntimeFingerprint)."
+}
+# Users' builds run LocalBuild.ps1 under Windows PowerShell 5.1, whatever shell built this
+# installer, so the staged package is accepted (or not) exactly the way theirs will be.
+$prebuiltGate = Join-Path $workRoot 'native-prebuilt-gate.ps1'
+@'
+param([string]$Workspace, [string]$Toolkit)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 3.0
+. (Join-Path $Workspace 'NativeBuildFlags.ps1')
+$package = Resolve-MkwNativePrebuiltDirectory (Join-Path $Workspace 'Dependencies') `
+    (Join-Path $Toolkit 'llvm-mingw\bin') (Join-Path $Workspace 'aurora-main') (Join-Path $Workspace 'runtime\third_party')
+if (-not $package) { exit 3 }
+'@ | Set-Content -LiteralPath $prebuiltGate -Encoding UTF8
+& (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoLogo -NoProfile -NonInteractive `
+    -ExecutionPolicy Bypass -File $prebuiltGate -Workspace $workspace -Toolkit $toolkit
+if ($LASTEXITCODE -ne 0) {
+    throw "Windows PowerShell rejects the staged precompiled aurora package (exit $LASTEXITCODE); every installation would build aurora from source."
+}
+Remove-Item -LiteralPath $prebuiltGate -Force
+# The gate's verdict depends only on bytes the compile identity covers (compiler, flags, Dawn,
+# aurora-main, runtime/third_party) plus this provenance document. Recording which document it
+# accepted lets a build whose compile identity was verified to be this release's skip re-proving it.
+$nativePrebuiltGateProvenanceSha256 = Get-MkwFileSha256 (Join-Path $workspace 'Dependencies\native_prebuilt\provenance.json')
 
 [IO.Directory]::CreateDirectory((Join-Path $payloadRoot 'host')) | Out-Null
 Copy-Item $setupHost (Join-Path $payloadRoot 'host\WiiCompiled-Setup.exe')
@@ -269,35 +396,52 @@ Microsoft license terms: https://visualstudio.microsoft.com/license-terms/
 "@ | Set-Content (Join-Path $payloadRoot 'licenses\Microsoft-VC-Runtime.txt') -Encoding UTF8
 # Compute the payload's content identities once, here, with the same code every installed host
 # uses. Shipping them in the manifest is what keeps user machines from re-hashing the toolkit
-# during installation; only --repair-products re-derives content identity locally.
+# during installation; only --repair-products re-derives content identity locally. This also
+# writes payload-inventory.json (every shipped file's size and SHA-256, and the files each
+# translation project reads, as the staged translator lists them) beside the manifest.
 Write-Host 'Computing the payload content identities (hashes the staged toolkit once)...'
 $identityJson = & $setupHost --emit-payload-identities --payload-root $payloadRoot
 if ($LASTEXITCODE -ne 0) { throw "Payload identity computation failed with exit code $LASTEXITCODE." }
 $identities = ($identityJson -join '') | ConvertFrom-Json
 foreach ($required in @('ToolkitFingerprint','TranslationFingerprint','NativeToolchainFingerprint',
-    'ToolkitPackageFingerprint','RuntimeAssetsFingerprint')) {
+    'ToolkitPackageFingerprint','RuntimeAssetsFingerprint','ToolchainPackageFingerprint',
+    'TranslatorPackageFingerprint')) {
     if ([string]::IsNullOrWhiteSpace($identities.$required)) { throw "Payload identity output is missing $required." }
 }
+$translationFingerprintsByRelease = [ordered]@{}
+foreach ($property in $identities.TranslationFingerprintsByRelease.PSObject.Properties) {
+    $translationFingerprintsByRelease[$property.Name] = [string]$property.Value
+}
+foreach ($releaseProject in $releaseProjects) {
+    if (-not $translationFingerprintsByRelease.Contains($releaseProject.Name)) {
+        throw "Payload identity output has no translation identity for the $($releaseProject.Name) project."
+    }
+}
+Assert-File (Join-Path $payloadRoot 'payload-inventory.json') 'Payload file inventory'
 
 $productVersion = ((& $setupHost --version) -join '').Trim()
 if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($productVersion)) { throw 'The setup host did not report its version.' }
 
+# Schema 3 replaced schema 2's single Expected* release fields with SupportedReleases.
 $manifest = [ordered]@{
-    SchemaVersion = 2
+    SchemaVersion = 3
     ProductVersion = $productVersion
-    ExpectedGameId = $pins.GameId
-    ExpectedDolSha256 = $pins.DolSha256
-    ExpectedRelSha256 = $pins.RelSha256
+    SupportedReleases = $supportedReleases
     ToolkitReleaseTag = if ($ToolkitReleaseTag) { $ToolkitReleaseTag } else { '' }
     BuildModel = 'local-translation-and-compilation'
-    RetroWfcPayloadUri = $pins.RetroWfcPayloadUri
     ToolkitFingerprint = $identities.ToolkitFingerprint
     ToolkitPackageFingerprint = $identities.ToolkitPackageFingerprint
     RuntimeAssetsFingerprint = $identities.RuntimeAssetsFingerprint
     TranslationFingerprint = $identities.TranslationFingerprint
     NativeToolchainFingerprint = $identities.NativeToolchainFingerprint
+    # Additive within schema 3: older readers ignore them, and setup falls back to the whole-
+    # toolkit identities above wherever one is absent.
+    ToolchainPackageFingerprint = $identities.ToolchainPackageFingerprint
+    TranslatorPackageFingerprint = $identities.TranslatorPackageFingerprint
+    TranslationFingerprintsByRelease = $translationFingerprintsByRelease
+    NativePrebuiltGateProvenanceSha256 = $nativePrebuiltGateProvenanceSha256
 }
-$manifest | ConvertTo-Json | Set-Content (Join-Path $payloadRoot 'payload-manifest.json') -Encoding UTF8
+$manifest | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $payloadRoot 'payload-manifest.json') -Encoding UTF8
 
 Write-Host '[4/6] Enforcing the copyright and generated-code boundary...'
 # Both audits are PowerShell scripts that throw directly on failure (Test-PayloadBoundary.ps1
@@ -310,7 +454,7 @@ Write-Host '[4/6] Enforcing the copyright and generated-code boundary...'
 Write-Host '[5/6] Creating the canonical installer payload...'
 $payloadZip = Join-Path $workRoot 'payload.zip'
 Compress-Zip $payloadRoot $payloadZip @(
-    'Toolkit','BuildWorkspace','host','licenses','payload-manifest.json')
+    'Toolkit','BuildWorkspace','host','licenses','payload-manifest.json','payload-inventory.json')
 
 Write-Host '[6/6] Producing the single-file setup executable...'
 $outputSetup = Join-Path $outputRoot 'WiiCompiled-Setup.exe'
@@ -328,6 +472,12 @@ try {
         $writer.Write([Int64]$length)
     } finally { $writer.Dispose() }
 } finally { $outputStream.Dispose() }
+
+# Every install rejects a payload that disagrees with payload-inventory.json, so prove the archive
+# tar actually wrote (symlinks, name encoding, files changed after hashing) matches it.
+Write-Host 'Verifying the embedded payload against its inventory...'
+& $outputSetup --verify-payload
+if ($LASTEXITCODE -ne 0) { throw "The embedded payload does not match its inventory (exit code $LASTEXITCODE)." }
 
 $setupItem = Get-Item -LiteralPath $outputSetup
 Write-Host ("{0}: {1} MiB; SHA-256 {2}" -f $setupItem.Name,

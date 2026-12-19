@@ -5,100 +5,6 @@
 
 #include "nand_internal.h"
 
-// Guest callback dispatch: host NAND work completes synchronously, so an "async" call just
-// queues its guest completion callback here and an HLE pump dispatches it later.
-
-struct PendingNandCallback {
-    uint32_t callbackPtr = 0;
-    int32_t result = 0;
-    uint32_t commandBlock = 0;
-};
-
-static std::mutex g_pendingNandCallbackMutex;
-static std::deque<PendingNandCallback> g_pendingNandCallbacks;
-
-static void DispatchNandCallback(CpuContext* cpu, uint32_t callbackPtr, int32_t result, uint32_t commandBlock) {
-    if (callbackPtr == 0) {
-        return;
-    }
-
-    // The callback signature is: void callback(int result, void* commandBlock)
-    // We need to invoke it through the translated function system
-    if (!TranslatedFunctionRegistry::FindByAddressPtr(callbackPtr)) {
-        LogNandError("InvokeNandCallback", "callback 0x%08X not found in registry", callbackPtr);
-        return;
-    }
-
-    if (cpu) {
-        // IOS/NAND completions are asynchronous side calls. Run them on a
-        // scratch guest CPU context so callback argument setup and any
-        // transient LR/CTR/nonvolatile register changes do not corrupt the
-        // interrupted thread that happened to pump the completion queue.
-        CpuContext callbackCpu = *cpu;
-        callbackCpu.gpr[3] = static_cast<uint32_t>(result);
-        callbackCpu.gpr[4] = commandBlock;
-        CpuContextScope callbackScope(&callbackCpu);
-        InvokeIndirectCpu(callbackPtr, &callbackCpu);
-    } else {
-        auto& callbackCpu = GetPersistentCpuContext();
-        callbackCpu.gpr[3] = static_cast<uint32_t>(result);
-        callbackCpu.gpr[4] = commandBlock;
-        InvokeIndirectCpu(callbackPtr, &callbackCpu);
-    }
-}
-
-static void InvokeNandCallback(uint32_t callbackPtr, int32_t result, uint32_t commandBlock) {
-    if (callbackPtr == 0) {
-        return;
-    }
-
-    std::lock_guard<std::mutex> lock(g_pendingNandCallbackMutex);
-    g_pendingNandCallbacks.push_back({callbackPtr, result, commandBlock});
-}
-
-void NandQueueIosCallback(uint32_t callbackPtr, int32_t result, uint32_t callbackArg) {
-    InvokeNandCallback(callbackPtr, result, callbackArg);
-}
-
-// Guest NAND callbacks can re-enter this drain: RFL's hidden-Mii loader chains one async
-// load per Mii as its own completion callback, and a database fattened by online play
-// nested hundreds of frames deep and crashed at boot. Hardware is iterative via the IPC
-// interrupt, so a nested drain refuses here and the outermost loop dispatches the queue flat.
-static thread_local int g_nandCallbackDrainDepth = 0;
-
-bool NandProcessPendingCallbacks(CpuContext* cpu, int maxToProcess) {
-    if (maxToProcess <= 0) {
-        return false;
-    }
-    if (g_nandCallbackDrainDepth != 0) {
-        return false;
-    }
-    struct DrainScope {
-        DrainScope() { ++g_nandCallbackDrainDepth; }
-        ~DrainScope() { --g_nandCallbackDrainDepth; }
-    } drainScope;
-
-    // Host-side NAND work finishes immediately. Drain a generous chunk of the guest
-    // callback queue in one pump so multi-step chains (open -> read -> close -> user cb)
-    // do not get stranded across many retrace ticks and trip the RFL/Mii error path.
-    const size_t maxCallbacksThisPump = std::max<size_t>(static_cast<size_t>(maxToProcess), 64);
-    size_t processed = 0;
-    while (processed < maxCallbacksThisPump) {
-        PendingNandCallback cb{};
-        {
-            std::lock_guard<std::mutex> lock(g_pendingNandCallbackMutex);
-            if (g_pendingNandCallbacks.empty()) {
-                break;
-            }
-            cb = g_pendingNandCallbacks.front();
-            g_pendingNandCallbacks.pop_front();
-        }
-        DispatchNandCallback(cpu, cb.callbackPtr, cb.result, cb.commandBlock);
-        ++processed;
-    }
-    return processed != 0;
-}
-
 // Async NAND entry points run the sync call, queue the guest completion callback, and return.
 // `params`'s last two args must stay named callbackPtr/commandBlockPtr since the macro bodies
 // reference them directly. PPC_NATIVE_OVERRIDE calls stay written out verbatim, not macro-generated,
@@ -108,7 +14,7 @@ bool NandProcessPendingCallbacks(CpuContext* cpu, int maxToProcess) {
 #define NAND_ASYNC_FWD_BODY(Name, Sync, params, sync_args)        \
     extern "C" int32_t Name params {                              \
         int32_t result = Sync sync_args;                          \
-        InvokeNandCallback(callbackPtr, result, commandBlockPtr); \
+        NandQueueIosCallback(callbackPtr, result, commandBlockPtr); \
         return result;                                            \
     }
 
@@ -117,7 +23,7 @@ bool NandProcessPendingCallbacks(CpuContext* cpu, int maxToProcess) {
 #define NAND_ASYNC_FWD_BODY_OKZERO(Name, Sync, params, sync_args) \
     extern "C" int32_t Name params {                              \
         int32_t result = Sync sync_args;                          \
-        InvokeNandCallback(callbackPtr, result, commandBlockPtr); \
+        NandQueueIosCallback(callbackPtr, result, commandBlockPtr); \
         return (result < 0) ? result : NAND_RESULT_OK;            \
     }
 
@@ -128,9 +34,7 @@ PPC_NATIVE_OVERRIDE(8019C918, NANDOpenAsync_HLE, int32_t,
     (uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode, uint32_t callbackPtr, uint32_t commandBlockPtr),
     (pathPtr, fileInfoPtr, mode, callbackPtr, commandBlockPtr));
 
-NAND_ASYNC_FWD_BODY(NANDCloseAsync_HLE, NANDClose_HLE,
-    (uint32_t fileInfoPtr, uint32_t callbackPtr, uint32_t commandBlockPtr),
-    (fileInfoPtr))
+extern "C" int32_t NANDCloseAsync_HLE(uint32_t fileInfoPtr, uint32_t callbackPtr, uint32_t commandBlockPtr);
 PPC_NATIVE_OVERRIDE(8019CAEC, NANDCloseAsync_HLE, int32_t,
     (uint32_t fileInfoPtr, uint32_t callbackPtr, uint32_t commandBlockPtr),
     (fileInfoPtr, callbackPtr, commandBlockPtr));
@@ -186,9 +90,7 @@ PPC_NATIVE_OVERRIDE(8019D104, NANDPrivateSafeOpenAsync_HLE, int32_t,
      uint32_t callbackPtr, uint32_t commandBlockPtr),
     (pathPtr, fileInfoPtr, mode, tempBufferPtr, tempBufferSize, callbackPtr, commandBlockPtr));
 
-NAND_ASYNC_FWD_BODY(NANDSafeCloseAsync_HLE, NANDSafeClose_HLE,
-    (uint32_t fileInfoPtr, uint32_t callbackPtr, uint32_t commandBlockPtr),
-    (fileInfoPtr))
+extern "C" int32_t NANDSafeCloseAsync_HLE(uint32_t fileInfoPtr, uint32_t callbackPtr, uint32_t commandBlockPtr);
 PPC_NATIVE_OVERRIDE(8019D720, NANDSafeCloseAsync_HLE, int32_t,
     (uint32_t fileInfoPtr, uint32_t callbackPtr, uint32_t commandBlockPtr),
     (fileInfoPtr, callbackPtr, commandBlockPtr));
@@ -240,60 +142,6 @@ std::filesystem::path SafeTempPathFor(const std::filesystem::path& hostPath) {
     return tempPath;
 }
 
-// Push the CRT buffer out and then force the OS to put it on the platter, so the data is
-// durable before the rename that publishes it.
-static bool FlushFileToDisk(FILE* file) {
-    if (!file) {
-        return false;
-    }
-    if (std::fflush(file) != 0) {
-        return false;
-    }
-#ifdef _WIN32
-    const int osFd = _fileno(file);
-    if (osFd < 0) {
-        return false;
-    }
-    return _commit(osFd) == 0;
-#else
-    const int osFd = fileno(file);
-    if (osFd < 0) {
-        return false;
-    }
-    return fsync(osFd) == 0;
-#endif
-}
-
-// Replace `targetPath` with `tempPath` in one step. Either the old or the new contents
-// survive a crash; there is no window where the target is truncated or partial.
-static bool AtomicReplaceHostFile(const char* who, const std::filesystem::path& tempPath,
-                                  const std::filesystem::path& targetPath) {
-#ifdef _WIN32
-    if (MoveFileExW(tempPath.c_str(), targetPath.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        return true;
-    }
-    LogNandError(who, "ERROR: MoveFileEx('%s' -> '%s') failed (err=%lu)",
-            HostPathText(tempPath).c_str(), HostPathText(targetPath).c_str(),
-            static_cast<unsigned long>(GetLastError()));
-    return false;
-#else
-    if (!NandRename(tempPath, targetPath)) {
-        LogNandError(who, "ERROR: rename('%s' -> '%s') failed",
-                HostPathText(tempPath).c_str(), HostPathText(targetPath).c_str());
-        return false;
-    }
-    // Durably record the directory entry so the rename itself survives a crash.
-    const std::string directory = targetPath.parent_path().string();
-    const int dirFd = open(directory.c_str(), O_RDONLY);
-    if (dirFd >= 0) {
-        fsync(dirFd);
-        close(dirFd);
-    }
-    return true;
-#endif
-}
-
 // Remove a scratch file left behind by a previous run that died between safe open and
 // safe close. Its contents are worthless: the original was never replaced.
 bool DiscardStaleSafeTemp(const std::filesystem::path& tempPath) {
@@ -314,6 +162,7 @@ bool DiscardStaleSafeTemp(const std::filesystem::path& tempPath) {
 // commit target of a shadow. Used to keep shadow writes from hiding data behind a second
 // handle on the same file.
 bool IsHostPathOpen(const std::filesystem::path& hostPath) {
+    NandCommit::WaitForPendingCommits();
     std::lock_guard<std::mutex> lock(g_fdMutex);
     for (const auto& entry : g_fileHandles) {
         if (entry.second.path == hostPath || entry.second.safeCommitPath == hostPath) {
@@ -323,63 +172,55 @@ bool IsHostPathOpen(const std::filesystem::path& hostPath) {
     return false;
 }
 
+static std::optional<NandCommit::Request> TakeFd(const char* who, int32_t fd) {
+    std::lock_guard<std::mutex> lock(g_fdMutex);
+    auto it = g_fileHandles.find(fd);
+    if (it == g_fileHandles.end()) {
+        return std::nullopt;
+    }
+    NandCommit::Request request;
+    request.who = who;
+    request.file = it->second.file;
+    request.path = it->second.path;
+    request.commitPath = it->second.safeCommitPath;
+    request.writable = !request.commitPath.empty() || it->second.mode >= 2;
+    g_fileHandles.erase(it);
+    return request;
+}
+
 // Retire a handle: flush writable handles all the way to disk and, when the handle is a
 // shadow, atomically publish it over its commit target. On any failure the shadow is
 // dropped and the original is left exactly as it was, and the error is returned so the
 // guest's close call fails instead of silently reporting success.
 int32_t CommitAndCloseFd(const char* who, int32_t fd, bool missingFdIsError) {
-    std::filesystem::path tempPath;
-    std::filesystem::path commitPath;
-    FILE* file = nullptr;
-    int32_t mode = 0;
-
-    {
-        std::lock_guard<std::mutex> lock(g_fdMutex);
-        auto it = g_fileHandles.find(fd);
-        if (it == g_fileHandles.end()) {
-            if (missingFdIsError) {
-                LogNandError(who, "FAILED: unknown fd=%d", fd);
-                return NAND_RESULT_INVALID;
-            }
-            return NAND_RESULT_OK;
-        }
-        tempPath = it->second.path;
-        commitPath = it->second.safeCommitPath;
-        file = it->second.file;
-        mode = it->second.mode;
-        g_fileHandles.erase(it);
-    }
-
-    const bool needsCommit = !commitPath.empty();
-    const bool writable = needsCommit || mode >= 2;
-
-    // Only writable handles get the fsync: _commit/FlushFileBuffers fails on a handle that
-    // was opened read-only.
-    const bool flushed = writable ? FlushFileToDisk(file) : true;
-    if (file) {
-        std::fclose(file);
-    }
-
-    if (!needsCommit) {
-        if (!flushed) {
-            LogNandError(who, "ERROR: flush of '%s' failed", HostPathText(tempPath).c_str());
-            return NAND_RESULT_UNKNOWN;
+    NandCommit::WaitForPendingCommits();
+    const auto request = TakeFd(who, fd);
+    if (!request) {
+        if (missingFdIsError) {
+            LogNandError(who, "FAILED: unknown fd=%d", fd);
+            return NAND_RESULT_INVALID;
         }
         return NAND_RESULT_OK;
     }
+    return NandCommit::CommitNow(*request);
+}
 
-    if (!flushed) {
-        LogNandError(who, "ERROR: flush of '%s' failed, discarding it and leaving '%s' untouched",
-                HostPathText(tempPath).c_str(), HostPathText(commitPath).c_str());
-        NandRemove(tempPath);
-        return NAND_RESULT_UNKNOWN;
+// Retires the fd now; the commit runs on the worker and the callback follows it.
+static int32_t CloseFdAsync(const char* who, int32_t fd, bool missingFdIsError, uint32_t fileInfoPtr,
+                            uint8_t closedFlag, uint32_t callbackPtr, uint32_t commandBlockPtr) {
+    auto request = TakeFd(who, fd);
+    if (!request) {
+        if (missingFdIsError) {
+            LogNandError(who, "FAILED: unknown fd=%d", fd);
+            NandQueueIosCallback(callbackPtr, NAND_RESULT_INVALID, commandBlockPtr);
+            return NAND_RESULT_INVALID;
+        }
+        Memory::Write8(fileInfoPtr + 0x8a, closedFlag);
+        NandQueueIosCallback(callbackPtr, NAND_RESULT_OK, commandBlockPtr);
+        return NAND_RESULT_OK;
     }
-
-    if (!AtomicReplaceHostFile(who, tempPath, commitPath)) {
-        NandRemove(tempPath);
-        return NAND_RESULT_UNKNOWN;
-    }
-
+    NandQueueCommitCallback(callbackPtr, commandBlockPtr, NandCommit::CommitAsync(std::move(*request)),
+                            fileInfoPtr, closedFlag, fd);
     return NAND_RESULT_OK;
 }
 
@@ -521,3 +362,46 @@ extern "C" int32_t NANDSafeClose_HLE(uint32_t fileInfoPtr) {
     return NAND_RESULT_OK;
 }
 PPC_NATIVE_OVERRIDE(8019CF28, NANDSafeClose_HLE, int32_t, (uint32_t fileInfoPtr), (fileInfoPtr));
+
+extern "C" int32_t NANDCloseAsync_HLE(uint32_t fileInfoPtr, uint32_t callbackPtr, uint32_t commandBlockPtr) {
+    int32_t fd = -1;
+    if (const int32_t check = NandPlainClosePrecheck(fileInfoPtr, fd); check != NAND_RESULT_OK) {
+        NandQueueIosCallback(callbackPtr, check, commandBlockPtr);
+        return check;
+    }
+    return CloseFdAsync("NANDClose", fd, /*missingFdIsError=*/false, fileInfoPtr, NAND_OPEN_FLAG_CLOSED,
+                        callbackPtr, commandBlockPtr);
+}
+
+// Same checks as NANDSafeClose_HLE.
+extern "C" int32_t NANDSafeCloseAsync_HLE(uint32_t fileInfoPtr, uint32_t callbackPtr, uint32_t commandBlockPtr) {
+    if (!fileInfoPtr) {
+        NandQueueIosCallback(callbackPtr, NAND_RESULT_INVALID, commandBlockPtr);
+        return NAND_RESULT_INVALID;
+    }
+
+    uint8_t openFlag = 0;
+    try {
+        openFlag = Memory::Read8(fileInfoPtr + 0x8a);
+    } catch (const Memory::AccessViolation&) {
+        LogNandError("NANDSafeClose", "memory access violation while reading open flag");
+        NandQueueIosCallback(callbackPtr, NAND_RESULT_INVALID, commandBlockPtr);
+        return NAND_RESULT_INVALID;
+    }
+
+    if (openFlag == NAND_OPEN_FLAG_OPEN) {
+        LogNandWarning("NANDSafeClose", "WARNING: handle was opened with NANDOpen (flag=%u) -> plain close", openFlag);
+        return NANDCloseAsync_HLE(fileInfoPtr, callbackPtr, commandBlockPtr);
+    }
+
+    if (openFlag != NAND_OPEN_FLAG_SAFE_OPEN && openFlag != NAND_OPEN_FLAG_SAFE_OPEN_ASYNC) {
+        NandQueueIosCallback(callbackPtr, NAND_RESULT_OK, commandBlockPtr);
+        return NAND_RESULT_OK;
+    }
+
+    const int32_t fd = static_cast<int32_t>(Memory::Read32(fileInfoPtr));
+    return CloseFdAsync("NANDSafeClose", fd, /*missingFdIsError=*/true, fileInfoPtr,
+                        (openFlag == NAND_OPEN_FLAG_SAFE_OPEN) ? NAND_OPEN_FLAG_SAFE_CLOSED
+                                                               : NAND_OPEN_FLAG_SAFE_CLOSED_ASYNC,
+                        callbackPtr, commandBlockPtr);
+}

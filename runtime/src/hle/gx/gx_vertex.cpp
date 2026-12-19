@@ -1,6 +1,7 @@
 // gx_vertex.cpp - Vertex Descriptor and Attribute Functions
 #include "gx_internal.h"
 #include "gx_stream_common.h"
+#include "gx_vtx_shadow.h"
 #include "fiber_manager.h"
 #include "guest_interrupt_context.h"
 #include "runtime_log.h"
@@ -12,6 +13,11 @@ namespace {
 uint32_t CanonicalVtxAttr(uint32_t attr) {
     return attr == GX_VA_NBT ? GX_VA_NRM : attr;
 }
+
+// Keep the game thread's GXSetArray mirror off the worker's vertex-state cache lines.
+struct alignas(64) ApiVtxArrays {
+    decltype(HleGxState::vtxArray) byAttr{};
+} g_apiVtxArrays;
 
 // There is deliberately no indexed-aurora path here. The immediate begin path
 // streams vertex data incrementally, and aurora's indexed-array upload must
@@ -25,6 +31,60 @@ void ApplyAuroraVtxStateForBegin(GXVtxFmt fmt) {
                                         /*fmtLoopFirst=*/static_cast<int>(GX_VA_POS),
                                         /*fmtLoopLast=*/static_cast<int>(GX_VA_TEX7)});
 }
+
+// The vertex tables a GXGetVtx* query answers from: the state the worker reaches after the work
+// recorded so far, since display lists and raw FIFO packets change the layout there too. The
+// game-thread copy is that state whenever it is valid; otherwise the worker catches up once and
+// the copy is refreshed. Without deferral (on the worker, inside an inline scope, or with the
+// worker off) g_hleGxState is already current.
+struct VtxTablesForGet {
+    const GXAttrType (&vtxDesc)[26];
+    const VtxAttrFmt (&vtxAttrFmt)[8][26];
+};
+
+VtxTablesForGet CurrentVtxTables() {
+    if (!GxWorker::ShouldDefer()) {
+        return {g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt};
+    }
+    auto& shadow = GxVtxShadow::g_tracker;
+    if (!shadow.Valid()) {
+        GxWorker::Sync(PerfStats::WaitSite::GXGetVtx);
+        shadow.Resync(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt,
+                      !g_hleGxState.inBegin && g_hleGxState.fifoByteCount == 0);
+    }
+    return {shadow.VtxDesc(), shadow.VtxAttrFmts()};
+}
+
+void ClearVtxDescHle() {
+    if (GxVtxShadow::ApplyClearVtxDesc(g_hleGxState.vtxDesc)) g_hleGxState.InvalidateVtxLayoutHash();
+    // GXClearVtxDesc resets descriptors only; array base/stride state persists.
+    GXClearVtxDesc();
+}
+
+void SetVtxDescHle(uint32_t a, uint32_t t) {
+    const uint32_t attr = CanonicalVtxAttr(a);
+    if (attr >= 26) return;
+    if (GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, a, t)) g_hleGxState.InvalidateVtxLayoutHash();
+    if (IsMatrixIndexAttr((GXAttr)attr)) return;
+    GXSetVtxDesc((GXAttr)a, (t==GX_INDEX8||t==GX_INDEX16)?GX_DIRECT:(GXAttrType)t);
+}
+
+void SetVtxAttrFmtHle(uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr) {
+    if (GxVtxShadow::ApplySetVtxAttrFmt(g_hleGxState.vtxAttrFmt, vf, a, c, t, fr)) {
+        g_hleGxState.InvalidateVtxLayoutHash();
+    }
+    if (vf >= GX_MAX_VTXFMT || a < GX_VA_POS || a >= GX_VA_MAX_ATTR) {
+        return;
+    }
+    GXSetVtxAttrFmt((GXVtxFmt)vf, (GXAttr)a, (GXCompCnt)c, (GXCompType)t, (u8)fr);
+}
+}
+
+bool ApiVtxArray(uint32_t attr, uint32_t& base, uint32_t& stride) {
+    if (attr >= std::size(g_apiVtxArrays.byAttr)) return false;
+    base = g_apiVtxArrays.byAttr[attr].base;
+    stride = g_apiVtxArrays.byAttr[attr].stride;
+    return base != 0 && stride != 0;
 }
 
 // ============================================================================
@@ -32,47 +92,43 @@ void ApplyAuroraVtxStateForBegin(GXVtxFmt fmt) {
 // ============================================================================
 
 extern "C" void GX__ClearVtxDesc_8016dc34() {
-    bool changed = false;
-    for(int i=0; i<26; ++i){
-        changed |= g_hleGxState.vtxDesc[i] != GX_NONE;
-        g_hleGxState.vtxDesc[i]=GX_NONE;
-    }
-    if (changed) g_hleGxState.InvalidateVtxLayoutHash();
-    // GXClearVtxDesc resets descriptors only; array base/stride state persists.
-    GXClearVtxDesc();
+    if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.ClearVtxDesc();
+    GX_DEFER_CALL0(ClearVtxDescHle);
+    ClearVtxDescHle();
 }
 PPC_NATIVE_OVERRIDE_VOID(8016dc34, GX__ClearVtxDesc_8016dc34, (), ());
 
 extern "C" void GX__SetVtxDesc_8016d3a4(uint32_t a, uint32_t t) {
-    const uint32_t attr = CanonicalVtxAttr(a);
-    if(attr>=26||attr==GX_VA_NULL) return;
-    const GXAttrType oldType = g_hleGxState.vtxDesc[attr];
-    g_hleGxState.vtxDesc[attr]=(GXAttrType)t;
-    if (a == GX_VA_NBT) {
-        g_hleGxState.vtxDesc[GX_VA_NBT] = GX_NONE;
-    }
-    if (g_hleGxState.vtxDesc[attr] != oldType) g_hleGxState.InvalidateVtxLayoutHash();
-    if(IsMatrixIndexAttr((GXAttr)attr)) return;
-    GXSetVtxDesc((GXAttr)a, (t==GX_INDEX8||t==GX_INDEX16)?GX_DIRECT:(GXAttrType)t);
+    if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.SetVtxDesc(a, t);
+    GX_DEFER_CALL(SetVtxDescHle, a, t);
+    SetVtxDescHle(a, t);
 }
 PPC_NATIVE_OVERRIDE_VOID(8016d3a4, GX__SetVtxDesc_8016d3a4, (uint32_t a, uint32_t t), (a, t));
 
 extern "C" void GX__SetVtxDescv_8016d608(uint32_t la) {
     if(!la) return; uint32_t p=la;
+    std::vector<std::array<uint32_t, 2>> list;
     while(true){
         uint32_t a=Memory::Read32(p);
         if(a==0xFFu) break;
-        GX__SetVtxDesc_8016d3a4(a, Memory::Read32(p+4));
+        list.push_back({a, Memory::Read32(p+4)});
         p+=8;
     }
+    if (GxVtxShadow::OnGameThread()) {
+        for (const auto& [a, t] : list) GxVtxShadow::g_tracker.SetVtxDesc(a, t);
+    }
+    GxWorker::Run([list = std::move(list)] {
+        for (const auto& [a, t] : list) SetVtxDescHle(a, t);
+    });
 }
 PPC_NATIVE_OVERRIDE_VOID(8016d608, GX__SetVtxDescv_8016d608, (uint32_t la), (la));
 
 extern "C" void GX__GetVtxDesc_8016d9f0(uint32_t a, uint32_t tp) {
+    const auto tables = CurrentVtxTables();
     GXAttrType type = GX_NONE;
     const uint32_t attr = CanonicalVtxAttr(a);
     if (attr < GX_VA_MAX_ATTR && attr != GX_VA_NULL) {
-        type = g_hleGxState.vtxDesc[attr];
+        type = tables.vtxDesc[attr];
     }
     if (tp) {
         Memory::Write32(tp, static_cast<uint32_t>(type));
@@ -84,15 +140,16 @@ extern "C" void GX__GetVtxDescv_8016dba4(uint32_t la) {
     if (!la) {
         return;
     }
+    const auto tables = CurrentVtxTables();
 
     uint32_t p = la;
     for (uint32_t a = GX_VA_PNMTXIDX; a <= GX_VA_TEX7; ++a) {
         Memory::Write32(p, a);
-        Memory::Write32(p + 4, static_cast<uint32_t>(g_hleGxState.vtxDesc[a]));
+        Memory::Write32(p + 4, static_cast<uint32_t>(tables.vtxDesc[a]));
         p += 8;
     }
     Memory::Write32(p, GX_VA_NBT);
-    Memory::Write32(p + 4, static_cast<uint32_t>(g_hleGxState.vtxDesc[GX_VA_NRM]));
+    Memory::Write32(p + 4, static_cast<uint32_t>(tables.vtxDesc[GX_VA_NRM]));
     p += 8;
     Memory::Write32(p, GX_VA_NULL);
 }
@@ -103,43 +160,36 @@ PPC_NATIVE_OVERRIDE_VOID(8016dba4, GX__GetVtxDescv_8016dba4, (uint32_t la), (la)
 // ============================================================================
 
 extern "C" void GX__SetVtxAttrFmt_8016dc68(uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr) {
-    const uint32_t attr = CanonicalVtxAttr(a);
-    if(vf<8&&attr<26){
-        const VtxAttrFmt oldFmt = g_hleGxState.vtxAttrFmt[vf][attr];
-        g_hleGxState.vtxAttrFmt[vf][attr].cnt=(GXCompCnt)c;
-        g_hleGxState.vtxAttrFmt[vf][attr].type=(GXCompType)t;
-        g_hleGxState.vtxAttrFmt[vf][attr].frac=(u8)fr;
-        if (a == GX_VA_NBT) {
-            g_hleGxState.vtxAttrFmt[vf][GX_VA_NBT] = {};
-        }
-        const auto& newFmt = g_hleGxState.vtxAttrFmt[vf][attr];
-        if (oldFmt.cnt != newFmt.cnt || oldFmt.type != newFmt.type || oldFmt.frac != newFmt.frac) {
-            g_hleGxState.InvalidateVtxLayoutHash();
-        }
-    }
-    if (vf >= GX_MAX_VTXFMT || a < GX_VA_POS || a >= GX_VA_MAX_ATTR) {
-        return;
-    }
-    GXSetVtxAttrFmt((GXVtxFmt)vf, (GXAttr)a, (GXCompCnt)c, (GXCompType)t, (u8)fr);
+    if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.SetVtxAttrFmt(vf, a, c, t, fr);
+    GX_DEFER_CALL(SetVtxAttrFmtHle, vf, a, c, t, fr);
+    SetVtxAttrFmtHle(vf, a, c, t, fr);
 }
 PPC_NATIVE_OVERRIDE_VOID(8016dc68, GX__SetVtxAttrFmt_8016dc68, (uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr), (vf, a, c, t, fr));
 
 extern "C" void GX__SetVtxAttrFmtv_8016de08(uint32_t vf, uint32_t la) {
     if(!la) return; uint32_t p=la;
+    std::vector<std::array<uint32_t, 4>> list;
     while(true){
         uint32_t a=Memory::Read32(p);
         if(a==0xFFu) break;
-        GX__SetVtxAttrFmt_8016dc68(vf, a, Memory::Read32(p+4), Memory::Read32(p+8), Memory::Read32(p+12)&0xFFu);
+        list.push_back({a, Memory::Read32(p+4), Memory::Read32(p+8), Memory::Read8(p+12)});
         p+=16;
     }
+    if (GxVtxShadow::OnGameThread()) {
+        for (const auto& [a, c, t, fr] : list) GxVtxShadow::g_tracker.SetVtxAttrFmt(vf, a, c, t, fr);
+    }
+    GxWorker::Run([vf, list = std::move(list)] {
+        for (const auto& [a, c, t, fr] : list) SetVtxAttrFmtHle(vf, a, c, t, fr);
+    });
 }
 PPC_NATIVE_OVERRIDE_VOID(8016de08, GX__SetVtxAttrFmtv_8016de08, (uint32_t vf, uint32_t la), (vf, la));
 
 extern "C" void GX__GetVtxAttrFmt_8016e04c(uint32_t vf, uint32_t a, uint32_t cp, uint32_t tp, uint32_t fp) {
+    const auto tables = CurrentVtxTables();
     VtxAttrFmt fmt{};
     const uint32_t attr = CanonicalVtxAttr(a);
     if (vf < 8 && attr < GX_VA_MAX_ATTR && attr != GX_VA_NULL) {
-        fmt = g_hleGxState.vtxAttrFmt[vf][attr];
+        fmt = tables.vtxAttrFmt[vf][attr];
     }
     if (cp) {
         Memory::Write32(cp, static_cast<uint32_t>(fmt.cnt));
@@ -157,12 +207,13 @@ extern "C" void GX__GetVtxAttrFmtv_8016e2b8(uint32_t vf, uint32_t la) {
     if (!la) {
         return;
     }
+    const auto tables = CurrentVtxTables();
 
     uint32_t p = la;
     for (uint32_t a = GX_VA_POS; a <= GX_VA_TEX7; ++a) {
         VtxAttrFmt fmt{};
         if (vf < 8) {
-            fmt = g_hleGxState.vtxAttrFmt[vf][a];
+            fmt = tables.vtxAttrFmt[vf][a];
         }
         Memory::Write32(p, a);
         Memory::Write32(p + 4, static_cast<uint32_t>(fmt.cnt));
@@ -179,6 +230,11 @@ PPC_NATIVE_OVERRIDE_VOID(8016e2b8, GX__GetVtxAttrFmtv_8016e2b8, (uint32_t vf, ui
 // ============================================================================
 
 extern "C" void GX__SetArray_8016e32c(uint32_t a, uint32_t ba, uint32_t str) {
+    if (!GxWorker::OnWorker()) {
+        const uint32_t attr = CanonicalVtxAttr(a);
+        if (attr < std::size(g_apiVtxArrays.byAttr)) g_apiVtxArrays.byAttr[attr] = {ba, str};
+    }
+    GX_DEFER_CALL(GX__SetArray_8016e32c, a, ba, str);
     const uint32_t attr = CanonicalVtxAttr(a);
     if(attr<26){ g_hleGxState.vtxArray[attr].base=ba; g_hleGxState.vtxArray[attr].stride=str; }
 }
@@ -194,11 +250,13 @@ PPC_NATIVE_OVERRIDE_VOID(8016e1c4, GX__SetArray_8016e1c4, (uint32_t a, uint32_t 
 // ============================================================================
 
 extern "C" void GX__SetNumTexGens_8016e5a4(uint32_t n) {
+    GX_DEFER_CALL(GX__SetNumTexGens_8016e5a4, n);
     GXSetNumTexGens((u8)n);
 }
 PPC_NATIVE_OVERRIDE_VOID(8016e5a4, GX__SetNumTexGens_8016e5a4, (uint32_t n), (n));
 
 extern "C" void GX__SetTexCoordGen2_8016e37c(uint32_t dc, uint32_t f, uint32_t sp, uint32_t m, uint32_t n, uint32_t pm) {
+    GX_DEFER_CALL(GX__SetTexCoordGen2_8016e37c, dc, f, sp, m, n, pm);
     if (sp >= static_cast<uint32_t>(GX_MAX_TEXGENSRC)) {
         uint32_t pc = 0;
         uint32_t lr = 0;
@@ -215,6 +273,7 @@ extern "C" void GX__SetTexCoordGen2_8016e37c(uint32_t dc, uint32_t f, uint32_t s
 PPC_NATIVE_OVERRIDE_VOID(8016e37c, GX__SetTexCoordGen2_8016e37c, (uint32_t dc, uint32_t f, uint32_t sp, uint32_t m, uint32_t n, uint32_t pm), (dc, f, sp, m, n, pm));
 
 extern "C" void GX__EnableTexOffsets_8016f37c(uint32_t coord, uint32_t lineEnable, uint32_t pointEnable) {
+    GX_DEFER_CALL(GX__EnableTexOffsets_8016f37c, coord, lineEnable, pointEnable);
     GXEnableTexOffsets(static_cast<GXTexCoordID>(coord),
                        lineEnable ? GX_TRUE : GX_FALSE,
                        pointEnable ? GX_TRUE : GX_FALSE);
@@ -222,11 +281,13 @@ extern "C" void GX__EnableTexOffsets_8016f37c(uint32_t coord, uint32_t lineEnabl
 PPC_NATIVE_OVERRIDE_VOID(8016f37c, GX__EnableTexOffsets_8016f37c, (uint32_t coord, uint32_t lineEnable, uint32_t pointEnable), (coord, lineEnable, pointEnable));
 
 extern "C" void GX__SetLineWidth_8016f314(uint32_t width, uint32_t texOffsets) {
+    GX_DEFER_CALL(GX__SetLineWidth_8016f314, width, texOffsets);
     GXSetLineWidth(static_cast<u8>(width), static_cast<GXTexOffset>(texOffsets));
 }
 PPC_NATIVE_OVERRIDE_VOID(8016f314, GX__SetLineWidth_8016f314, (uint32_t width, uint32_t texOffsets), (width, texOffsets));
 
 extern "C" void GX__SetPointSize_8016f348(uint32_t pointSize, uint32_t texOffsets) {
+    GX_DEFER_CALL(GX__SetPointSize_8016f348, pointSize, texOffsets);
     GXSetPointSize(static_cast<u8>(pointSize), static_cast<GXTexOffset>(texOffsets));
 }
 PPC_NATIVE_OVERRIDE_VOID(8016f348, GX__SetPointSize_8016f348, (uint32_t pointSize, uint32_t texOffsets), (pointSize, texOffsets));
@@ -274,6 +335,8 @@ void ServiceDeferredTimingDuringGxWork() {
 }
 }
 
+static void GxBeginImpl(uint32_t t, uint32_t vf, uint32_t nv);
+
 extern "C" void GX__Begin_8016f0f0(uint32_t t, uint32_t vf, uint32_t nv) {
     if(IsDisplayListActive()){
         WriteDisplayListData((u8)(t|vf), 1);
@@ -281,21 +344,40 @@ extern "C" void GX__Begin_8016f0f0(uint32_t t, uint32_t vf, uint32_t nv) {
         return;
     }
     ServiceDeferredTimingDuringGxWork();
+    if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.Begin(vf, nv);
+    GX_DEFER_CALL(GxBeginImpl, t, vf, nv);
+    GxBeginImpl(t, vf, nv);
+}
+
+static void GxBeginImpl(uint32_t t, uint32_t vf, uint32_t nv) {
     ApplyAuroraVtxStateForBegin(static_cast<GXVtxFmt>(vf));
     g_hleGxState.currentVtxFmt=(GXVtxFmt)vf; g_hleGxState.currentPrim=(GXPrimitive)t;
-    g_hleGxState.vertsRemaining=nv; g_hleGxState.inBegin=true; g_hleGxState.auroraBeginCalled=false;
+    g_hleGxState.vertsRemaining=nv; g_hleGxState.inBegin=nv!=0; g_hleGxState.auroraBeginCalled=false;
     g_hleGxState.fifoReadOffset = 0;
     g_hleGxState.fifoByteCount=0; g_hleGxState.ResetVertex();
+    g_hleGxState.fifoPendingDrawBytes = 0;
+    GxStream::PrepareImmediateDirectDraw();
 }
 PPC_NATIVE_OVERRIDE_VOID(8016f0f0, GX__Begin_8016f0f0, (uint32_t t, uint32_t vf, uint32_t nv), (t, vf, nv));
 
-extern "C" void GX__End_80044b30() { g_hleGxState.inBegin=false; GXEnd(); }
+extern "C" void GX__End_80044b30() {
+    if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.End();
+    GX_DEFER_CALL0(GX__End_80044b30);
+    g_hleGxState.fifoDirectBytesRemaining = 0;
+    g_hleGxState.inBegin=false; GXEnd(); }
 PPC_NATIVE_OVERRIDE_VOID(80044b30, GX__End_80044b30, (), ());
 
 extern "C" void GX__End_80048c30() { GX__End_80044b30(); }
 PPC_NATIVE_OVERRIDE_VOID(80048c30, GX__End_80048c30, (), ());
 
 extern "C" void GX__DrawSphere_80172a30(uint32_t numMajor, uint32_t numMinor) {
+    // It draws through a temporary layout and restores it behind the game-thread setters' back.
+    if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.Invalidate();
+    if (GxWorker::ShouldDefer()) {
+        EnsureAuroraFrameActive();
+        GxWorker::Submit([=] { GX__DrawSphere_80172a30(numMajor, numMinor); });
+        return;
+    }
     constexpr uint32_t kAttrCount = 26;
     constexpr float kSphereRadius = 1.0f;
     constexpr float kPi = 3.14159265358979323846f;

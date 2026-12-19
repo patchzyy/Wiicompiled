@@ -68,7 +68,7 @@ void MarkDspInitialized() {
 void ResetDspTaskGlobals() {
     Memory::TryWrite32(kDspAssertPendingAddr, 0);
     Memory::TryWrite32(kDspAssertTaskAddr, 0);
-    Memory::TryWrite32(0x80386618u, 0);
+    Memory::TryWrite32(MKW_GADDR(80386618), 0);
     Memory::TryWrite32(kDspCurrentTaskAddr, 0);
     Memory::TryWrite32(kDspFirstTaskAddr, 0);
     Memory::TryWrite32(kDspRunningTaskAddr, 0);
@@ -119,7 +119,8 @@ void InvokeAxTaskCallback(uint32_t callbackOffset, bool passTask) {
     InvokeIndirectCpu(callback, cpu);
 }
 
-std::atomic<uint32_t> g_aramWindowGeneration{1};
+// The AX worker checks this on every sample byte. Keep it separate from g_interrupts_enabled.
+alignas(64) std::atomic<uint32_t> g_aramWindowGeneration{1};
 
 namespace {
 

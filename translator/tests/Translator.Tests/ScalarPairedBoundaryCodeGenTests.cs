@@ -70,7 +70,9 @@ public class ScalarPairedBoundaryCodeGenTests
             }),
             new IrCall("f2", target, arguments));
 
-        const string conversion = "PPC_PsToScalarInline(f1.d)";
+        var conversion = target is "PPC_Fadds" or "PPC_Fsubs" or "PPC_Fmuls" or "PPC_Fdivs"
+            ? "PpcGetPs0Inline(fpr_pair_1)"
+            : "PPC_PsToScalarInline(f1.d)";
         Assert.Equal(
             argumentCount,
             code.Split(conversion, StringSplitOptions.None).Length - 1);
@@ -98,7 +100,7 @@ public class ScalarPairedBoundaryCodeGenTests
                 IrValue.Register("r3"), IrValue.Register("f1")
             }),
             new IrCall("f2", "PPC_PsNeg", new[] { IrValue.Register("f1") }));
-        var call = code.IndexOf("InvokeIndirectCpu(ctr, ctx);", StringComparison.Ordinal);
+        var call = code.IndexOf("InvokeIndirectCpu(ctr, ctx, &indirect_site);", StringComparison.Ordinal);
 
         Assert.True(call >= 0, code);
         Assert.DoesNotContain(
@@ -124,7 +126,7 @@ public class ScalarPairedBoundaryCodeGenTests
                 IrValue.Register("r3")
             }),
             new IrCall("f3", "PPC_PsNeg", new[] { IrValue.Register("f2") }));
-        var call = code.IndexOf("InvokeIndirectCpu(ctr, ctx);", StringComparison.Ordinal);
+        var call = code.IndexOf("InvokeIndirectCpu(ctr, ctx, &indirect_site);", StringComparison.Ordinal);
 
         Assert.True(call >= 0, code);
         Assert.Contains(
@@ -147,7 +149,7 @@ public class ScalarPairedBoundaryCodeGenTests
             }),
             new IrSetCrField(0, IrValue.Register("f1"), IrValue.Register("f14"), false),
             new IrCall("f2", "PPC_PsNeg", new[] { IrValue.Register("f1") }));
-        var call = code.IndexOf("InvokeIndirectCpu(ctr, ctx);", StringComparison.Ordinal);
+        var call = code.IndexOf("InvokeIndirectCpu(ctr, ctx, &indirect_site);", StringComparison.Ordinal);
 
         Assert.True(call >= 0, code);
         Assert.Contains(

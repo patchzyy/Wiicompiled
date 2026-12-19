@@ -74,10 +74,23 @@ esac
 output_dir="$workspace/Launcher/dist"
 appimagetool_override=""
 
+# Same guard as Prepare-NativePrebuilt.sh: a value-taking option must not swallow a missing,
+# empty, or option-like value (issue #274).
+require_value() {
+    if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "build-appimage.sh: $1 requires a value" >&2
+        exit 1
+    fi
+    if [[ "$2" == --* || "$2" == -h ]]; then
+        echo "build-appimage.sh: $1 requires a value; \"$2\" looks like another option" >&2
+        exit 1
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --output-dir) output_dir=$2; shift 2 ;;
-        --appimagetool) appimagetool_override=$2; shift 2 ;;
+        --output-dir) require_value "$@"; output_dir=$2; shift 2 ;;
+        --appimagetool) require_value "$@"; appimagetool_override=$2; shift 2 ;;
         -h|--help)
             echo "Usage: build-appimage.sh [--output-dir DIR] [--appimagetool PATH]"
             exit 0
@@ -105,15 +118,16 @@ chmod +x "$appdir/usr/bin/wiicompiled-setup"
 echo "Publishing the translator (self-contained $dotnet_rid)..."
 translator_publish_tmp="$workspace/Launcher/artifacts/appimage-build/publish-translator"
 rm -rf "$translator_publish_tmp"
+# ReadyToRun skips most of each build step's JIT warm-up; the AppImage itself is compressed.
 dotnet publish "$workspace/translator/src/Translator.Cli" -c Release -r "$dotnet_rid" \
-    --self-contained -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
+    --self-contained -p:PublishSingleFile=true -p:PublishReadyToRun=true \
     -o "$translator_publish_tmp"
 cp "$translator_publish_tmp/Translator.Cli" "$appdir/usr/bin/translator-cli"
 chmod +x "$appdir/usr/bin/translator-cli"
 
 # Resolved via the shared WiiCompiled.Setup.Common.Cli helper (also used by Build-Installer.ps1 on
 # Windows) rather than a second curl/version-pin copy here: it downloads and caches the same way
-# NodToolProvider.cs always does (Launcher/artifacts/nodtool), so there is exactly one place that
+# NodToolProvider.cs always does (Launcher/artifacts/nodtool-<version>), so there is exactly one place that
 # knows the nodtool version/URL/platform-asset mapping.
 echo "Resolving nodtool..."
 nodtool_path=$(dotnet run --project "$workspace/Launcher/WiiCompiled.Setup.Common.Cli" -c Release -- \
@@ -127,10 +141,10 @@ mkdir -p "$appdir/usr/toolchain"
 cp -a "$workspace/Launcher/artifacts/portable-tools/toolchain-$appimagetool_arch"/. "$appdir/usr/toolchain/"
 
 # Precompiled aurora + third-party package (see Prepare-NativePrebuilt.sh) so a user's own
-# local-build.sh never has to compile aurora itself (~43% of local build CPU time). Re-harvesting
-# recompiles the aurora/Crypto++/mbed TLS closure with the toolchain above, so this is skipped unless
-# --print-fingerprint-only (a fast, build-free check) says the existing package no longer matches
-# the current compiler, flags, source trees or mbed TLS pin.
+# local-build.sh never has to compile aurora itself (~43% of local build CPU time), nor on x86_64
+# the game-independent runtime. Re-harvesting recompiles that closure with the toolchain above, so
+# this is skipped unless --print-fingerprint-only (a fast, build-free check) says the existing
+# package no longer matches the current compiler, flags, source trees or mbed TLS pin.
 native_prebuilt_dir="$workspace/Launcher/artifacts/native-prebuilt-$appimagetool_arch"
 echo "Checking whether the precompiled aurora + third-party package ($appimagetool_arch) is current..."
 current_fingerprint=$(bash "$script_dir/Prepare-NativePrebuilt.sh" --arch "$appimagetool_arch" --print-fingerprint-only)
@@ -149,6 +163,8 @@ fields = {
     "aurora_fingerprint": "AuroraSourceFingerprint",
     "third_party_fingerprint": "ThirdPartySourceFingerprint",
     "mbedtls_fingerprint": "MbedTlsFingerprint",
+    # Only printed on x86_64, so a package without the runtime archive is stale there.
+    "runtime_fingerprint": "RuntimeSourceFingerprint",
 }
 print(1 if all(provenance.get(v) == current.get(k) for k, v in fields.items()) else 0)
 PY
@@ -167,6 +183,8 @@ echo "Staging the bundled workspace snapshot..."
 for dir in runtime aurora-main projects; do
     cp -r "$workspace/$dir" "$appdir/workspace/$dir"
 done
+# Ship source bytes, never submodule checkout pointers or embedded Git databases.
+find "$appdir/workspace" -name .git -prune -exec rm -rf {} +
 # Mirrors Build-Installer.ps1's own staging exclusions exactly: aurora-main/extern/CMakeLists.txt
 # is the real FetchContent driver and must ship, but any already-fetched dependency *subdirectory*
 # a developer's local checkout accumulated under extern/ is stale/large build output, not a
@@ -174,7 +192,29 @@ done
 # is a plain developer build directory.
 find "$appdir/workspace/aurora-main/extern" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
 rm -rf "$appdir/workspace/runtime/build"
-cp "$workspace/Launcher/local-build.sh" "$appdir/workspace/Launcher/local-build.sh"
+cp "$workspace/Launcher/local-build.sh" "$workspace/Launcher/build-cache.sh" "$appdir/workspace/Launcher/"
+
+# The translation identity (build-cache.sh) covers the runtime's native registrations through this
+# index, so it is extracted from exactly the bundled runtime sources.
+echo "Extracting the runtime native index..."
+"$appdir/usr/bin/translator-cli" emit-native-index \
+    --native-source-dir "$appdir/workspace/runtime/src" \
+    --out "$appdir/workspace/runtime/native-index.json"
+[[ -f "$appdir/workspace/runtime/native-index.json" ]] || { echo "build-appimage.sh: the native index was not written" >&2; exit 1; }
+
+# A bundled runtime that fingerprints differently from the shipped archive would make every
+# installation silently compile the runtime from source.
+if [[ "$appimagetool_arch" == x86_64 ]]; then
+    staged_runtime_fingerprint=$("$workspace/Launcher/artifacts/portable-tools/toolchain-$appimagetool_arch/bin/cmake" \
+        -DMKW_RUNTIME_DIR="$appdir/workspace/runtime" -P "$appdir/workspace/runtime/cmake/RuntimeFingerprint.cmake" |
+        sed -n 's/^runtime_fingerprint=//p')
+    packaged_runtime_fingerprint=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("RuntimeSourceFingerprint", ""))' \
+        "$appdir/native-prebuilt/provenance.json")
+    if [[ -z "$staged_runtime_fingerprint" || "$staged_runtime_fingerprint" != "$packaged_runtime_fingerprint" ]]; then
+        echo "build-appimage.sh: the bundled runtime ($staged_runtime_fingerprint) does not match the precompiled runtime archive ($packaged_runtime_fingerprint)" >&2
+        exit 1
+    fi
+fi
 
 # AppRun re-syncs runtime/aurora-main/projects/local-build.sh into the writable cache only when
 # this changes, so it must change whenever any of those bundled paths actually did - a bare commit
@@ -195,6 +235,14 @@ else
     date -u +%s > "$appdir/workspace/.bundle-version"
 fi
 
+# Content hashes and sizes of the bundled workspace (never mtimes), so AppRun's mkw_sync_tree only
+# compares cache files that may have changed. Written last, once the snapshot is final.
+# shellcheck source=build-cache.sh
+source "$script_dir/build-cache.sh"
+echo "Writing the workspace sync manifest..."
+mkw_write_sync_manifest "$appdir/workspace" ||
+    { echo "build-appimage.sh: the workspace sync manifest could not be written" >&2; exit 1; }
+
 echo "Writing AppRun..."
 cat > "$appdir/AppRun" <<'APPRUN'
 #!/bin/bash
@@ -204,12 +252,9 @@ CACHE="${XDG_DATA_HOME:-$HOME/.local/share}/WiiCompiled/workspace"
 mkdir -p "$CACHE"
 if [ ! -f "$CACHE/.bundle-version" ] || \
    [ "$(cat "$HERE/workspace/.bundle-version")" != "$(cat "$CACHE/.bundle-version")" ]; then
-    mkdir -p "$CACHE/Launcher"
-    for dir in runtime aurora-main projects; do
-        rm -rf "$CACHE/$dir"
-        cp -r "$HERE/workspace/$dir" "$CACHE/$dir"
-    done
-    cp "$HERE/workspace/Launcher/local-build.sh" "$CACHE/Launcher/local-build.sh"
+    # Unchanged files keep their timestamps so the incremental build survives the update.
+    source "$HERE/workspace/Launcher/build-cache.sh"
+    mkw_sync_tree "$HERE/workspace" "$CACHE" runtime aurora-main projects Launcher >&2
     cp "$HERE/workspace/.bundle-version" "$CACHE/.bundle-version"
 fi
 # toolchain/ and native-prebuilt/ are NOT copied into the cache (they're large - ~500 MiB /
@@ -293,6 +338,15 @@ if [[ -z "$appimagetool" ]]; then
             -o "$appimagetool"
         chmod +x "$appimagetool"
     fi
+fi
+
+# The setup's product-currency check identifies this exact toolkit (installer, translator,
+# toolchain, native prebuilt package and workspace snapshot) by this manifest. It must cover the
+# final AppDir, so it is written after everything else is staged. Without it the setup simply
+# always rebuilds, so a third-party file name it cannot represent only costs that fast path.
+echo "Writing the toolkit manifest..."
+if ! mkw_write_sync_manifest "$appdir" .mkw-toolkit-manifest; then
+    echo "build-appimage.sh: warning: the toolkit manifest could not be written; installs will always rebuild" >&2
 fi
 
 mkdir -p "$output_dir"

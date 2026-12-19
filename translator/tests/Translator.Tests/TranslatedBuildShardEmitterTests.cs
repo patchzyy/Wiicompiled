@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Translator.Core;
 using Translator.Core.Build;
 using Translator.Core.Mods;
 using Xunit;
@@ -23,8 +24,10 @@ public sealed class TranslatedBuildShardEmitterTests
         Assert.All(first, group => Assert.InRange(group.Sum(index => weights[index]), 600, 900));
     }
 
-    [Fact]
-    public void EmitsDeterministicSmallTraitShardsWithoutCodeMap()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EmitsDeterministicSmallTraitShardsWithoutCodeMap(bool translatedBody)
     {
         var root = Path.Combine(Path.GetTempPath(), $"translator-build-shards-{Guid.NewGuid():N}");
         var functions = Path.Combine(root, "functions");
@@ -70,7 +73,8 @@ public sealed class TranslatedBuildShardEmitterTests
                 extern "C" void rr_80002000(CpuContext*) {}
                 // RECOMP_REGISTRATION mod 0x80002000 rr_80002000 "rr_80002000" preserves=false fpr_mask=0x00004000 priority=100 module_id=7
                 """;
-            Write(Path.Combine(mod, "rr_80002000.cpp"), modSource);
+            Write(Path.Combine(mod, "rr_80002000.cpp"),
+                translatedBody ? "MKW_TRANSLATED_ENTRY(rr_80002000)\n" + modSource : modSource);
 
             var metadataPath = Path.Combine(root, "base_output.json");
             BaseTranslationOutputMetadataFile.WriteIfChangedAtomic(metadataPath,
@@ -99,8 +103,10 @@ public sealed class TranslatedBuildShardEmitterTests
 
             var options = new TranslatedBuildShardOptions(
                 metadataPath, functions, output, native,
-                resolvedPath, mod, BaseShardCount: 2, ModShardCount: 1, RegistrationShardCount: 1);
+                resolvedPath, mod, BaseShardCount: 2, ModShardCount: 1, RegistrationShardCount: 1,
+                Region: GuestRegion.NtscJ);
             var first = TranslatedBuildShardEmitter.Emit(options);
+            Assert.Contains("set(MKW_TRANSLATED_GUEST_REGION 2)", File.ReadAllText(first.CMakeManifestPath));
             Assert.Equal(1, first.SharedBaseFunctionCount);
             Assert.Equal(1, first.ProfileSensitiveTargetCount);
             Assert.Equal(1, first.ProfileSensitiveCallerCount);
@@ -117,7 +123,15 @@ public sealed class TranslatedBuildShardEmitterTests
             var portableBaseTraits = Directory.GetFiles(Path.Combine(output, "base_portable_sensitive"), "*_traits.h").Single();
             var portableRetroTraits = Directory.GetFiles(Path.Combine(output, "retro_portable_sensitive"), "*_traits.h").Single();
             Assert.Contains("MKW_TRANSLATED_TRAIT(80002000, func_80002000,", File.ReadAllText(portableBaseTraits));
-            Assert.Contains("MKW_TRANSLATED_TRAIT(80002000, rr_80002000,", File.ReadAllText(portableRetroTraits));
+            Assert.Contains(translatedBody
+                ? "MKW_TRANSLATED_BODY_TRAIT(80002000, rr_80002000,"
+                : "MKW_TRANSLATED_TRAIT(80002000, rr_80002000,", File.ReadAllText(portableRetroTraits));
+            // The mod winner writes a nonvolatile FPR but must stay dynamically dispatchable, so
+            // its callers keep the generic call rather than a statically guarded one.
+            var retroShardText = File.ReadAllText(
+                Directory.GetFiles(Path.Combine(output, "retro_portable_sensitive"), "*.cpp").Single());
+            Assert.Contains("InvokeDirectCpu<0x80002000u>(ctx);", retroShardText);
+            Assert.DoesNotContain("MKW_STATIC_TRANSLATED_GUARDED_CALL(0x80002000u", retroShardText);
             var baseDispatch = Directory.GetFiles(Path.Combine(output, "base_dispatch"), "*.cpp").Single();
             var baseDispatchText = File.ReadAllText(baseDispatch);
             Assert.Contains("const StaticIndirectDispatchSegment kSegments[256]", baseDispatchText);
@@ -127,7 +141,9 @@ public sealed class TranslatedBuildShardEmitterTests
             Assert.DoesNotContain("0x80004000u", baseDispatchText);
             var retroDispatch = Directory.GetFiles(Path.Combine(output, "retro_rewind_dispatch"), "*.cpp").Single();
             var retroDispatchText = File.ReadAllText(retroDispatch);
-            Assert.Contains("{0x80002000u, &rr_80002000, 0x00004000u, false}", retroDispatchText);
+            Assert.Contains(translatedBody
+                ? "MKW_GUARDED_INDIRECT_RECORD(0x80002000u, rr_80002000, 0x00004000u)"
+                : "{0x80002000u, &rr_80002000, 0x00004000u, false}", retroDispatchText);
             Assert.DoesNotContain("{0x80002000u, &func_80002000", retroDispatchText);
 
             // A function claimed by a native registration is excluded from the
@@ -242,8 +258,18 @@ public sealed class TranslatedBuildShardEmitterTests
             // Same shard, same winner in both profiles: call the definition in
             // this translation unit so the host optimizer can still inline it.
             Assert.Contains("MKW_STATIC_TRANSLATED_CALL(0x80002000u, func_80002000, ctx);", commonShard);
-            // A nonvolatile-FPR writer keeps the generic dynamically guarded call.
-            Assert.Contains("InvokeDirectCpu<0x80003000u>(ctx);", commonShard);
+            // A nonvolatile-FPR writer is bound the same way but keeps its FPR guard,
+            // with exactly the callee's mask, at the call site.
+            Assert.Contains(
+                "MKW_STATIC_TRANSLATED_GUARDED_CALL(0x80003000u, func_80003000, ctx, 0x00004000u);",
+                commonShard);
+            Assert.DoesNotContain("InvokeDirectCpu<0x80003000u>(ctx);", commonShard);
+            Assert.Contains(
+                "#define MKW_STATIC_TRANSLATED_GUARDED_CALL(Target, Entry, Context, Mask) do { " +
+                "ApplyRuntimeCallOptions(Target, Context); PpcFixedNonvolatileFprGuard<Mask> mkw_static_fpr_guard(Context); " +
+                "Entry(Context); } while (false)",
+                commonShard);
+            Assert.Contains("#undef MKW_STATIC_TRANSLATED_GUARDED_CALL", commonShard);
             var baseSpecific = Directory.GetFiles(Path.Combine(output, "base_portable_sensitive"), "*.cpp")
                 .Select(File.ReadAllText)
                 .Aggregate(string.Concat);
@@ -357,6 +383,62 @@ public sealed class TranslatedBuildShardEmitterTests
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
+    }
+
+    [Fact]
+    public void LoadedNativeIndexEmitsTheSameGraphAsAScan()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"translator-native-index-shards-{Guid.NewGuid():N}");
+        var functions = Path.Combine(root, "functions");
+        var native = Path.Combine(root, "runtime", "src");
+        var output = Path.Combine(root, "out");
+        Directory.CreateDirectory(functions);
+        try
+        {
+            var sources = new Dictionary<uint, string>();
+            foreach (var address in new[] { 0x80001000u, 0x80003000u, 0x80004000u })
+            {
+                sources[address] = $$"""
+                    #include "abi_bridge.h"
+                    extern "C" void func_{{address:X8}}(CpuContext*) {}
+                    // RECOMP_REGISTRATION base 0x{{address:X8}} func_{{address:X8}} preserves=true fpr_mask=0x00000000
+                    """;
+                Write(Path.Combine(functions, $"func_{address:X8}.cpp"), sources[address]);
+            }
+            Write(Path.Combine(native, "hle", "override.cpp"),
+                "REGISTER_TRANSLATED_FUNCTION(0x80003000, RuntimeOverride_80003000);\n" +
+                "REGISTER_NATIVE_FUNCTION(0x80004000, NativeOverride_80004000);\n");
+            var metadataPath = Path.Combine(root, "base_output.json");
+            BaseTranslationOutputMetadataFile.WriteIfChangedAtomic(metadataPath,
+                BaseTranslationOutputMetadata.Create(
+                    sources.Select(item => Metadata($"func_{item.Key:X8}.cpp", item.Key, item.Value)).ToList(),
+                    TranslationQualityMetadata.Clean, "identity"));
+
+            var indexPath = Path.Combine(root, "runtime", RuntimeNativeIndexFile.DefaultFileName);
+            var scanned = RuntimeNativeIndexBuilder.Resolve(native, indexPath);
+            TranslatedBuildShardEmitter.Emit(new TranslatedBuildShardOptions(
+                metadataPath, functions, output, native, BaseShardCount: 2, ModShardCount: 1,
+                RegistrationShardCount: 1, NativeIndex: scanned));
+            var expected = Snapshot(output);
+            Assert.Contains(expected.Values, static text => text.Contains("RuntimeOverride_80003000"));
+
+            RuntimeNativeIndexFile.Write(indexPath, scanned, RuntimeNativeIndexFile.ComputeSourceDigest(native));
+            Directory.Delete(native, recursive: true);
+            Directory.Delete(output, recursive: true);
+            var loaded = RuntimeNativeIndexBuilder.Resolve(native, indexPath);
+            TranslatedBuildShardEmitter.Emit(new TranslatedBuildShardOptions(
+                metadataPath, functions, output, native, BaseShardCount: 2, ModShardCount: 1,
+                RegistrationShardCount: 1, NativeIndex: loaded));
+            Assert.Equal(expected, Snapshot(output));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+
+        static SortedDictionary<string, string> Snapshot(string directory) =>
+            new(Directory.GetFiles(directory, "*", SearchOption.AllDirectories)
+                .ToDictionary(path => Path.GetRelativePath(directory, path), File.ReadAllText), StringComparer.Ordinal);
     }
 
     private static BaseTranslationFunctionMetadata Metadata(string path, uint address, string content)

@@ -121,6 +121,39 @@ public class GpuFifoBurstCodeGenTests
     }
 
     [Fact]
+    public void CommandAndTwoWordsUseTheirOriginalRegisterValues()
+    {
+        var code = Emit(Function("fifo_command",
+            new IrAssign("r0", IrValue.Imm(0x40)), FifoStore("r0", 1),
+            new IrAssign("r0", IrValue.Imm(128)), FifoStore("r3", 4), FifoStore("r0", 4),
+            new IrReturn(null)));
+
+        Assert.Contains("uint32_t mkw_fifo_command_0[3];", code, StringComparison.Ordinal);
+        Assert.Contains("mkw_fifo_command_0[0] = static_cast<uint8_t>(r0);", code, StringComparison.Ordinal);
+        Assert.Contains("mkw_fifo_command_0[1] = static_cast<uint32_t>(r3);", code, StringComparison.Ordinal);
+        Assert.Contains("mkw_fifo_command_0[2] = static_cast<uint32_t>(r0);", code, StringComparison.Ordinal);
+        Assert.Contains("GX_HLE_FIFO_WriteCommand(mkw_fifo_command_0[0], mkw_fifo_command_0[1], mkw_fifo_command_0[2]);", code, StringComparison.Ordinal);
+        Assert.Equal(1, CountOccurrences(code, "GX_HLE_FIFO_Write"));
+        Assert.True(code.IndexOf("mkw_fifo_command_0[0] =", StringComparison.Ordinal) <
+                    code.IndexOf("r0 = 128;", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void CommandDoesNotSpanAGuestLoadOrFloatStore()
+    {
+        foreach (var middle in new IrInstruction[] {
+            new IrLoad("r3", new IrAddress("r4", 0), 4), FifoStore("f1", 4)
+        })
+        {
+            var code = Emit(Function("fifo_command_split",
+                FifoStore("r0", 1), middle, middle is IrLoad ? FifoStore("r3", 4) : new IrComment("gap"),
+                FifoStore("r0", 4), new IrReturn(null)));
+            Assert.DoesNotContain("GX_HLE_FIFO_WriteCommand", code, StringComparison.Ordinal);
+            Assert.Contains("GX_HLE_FIFO_Write8(", code, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public void RunOfThreeIsNotCoalesced()
     {
         var stores = Enumerable.Range(0, 3)
@@ -248,6 +281,47 @@ public class GpuFifoBurstCodeGenTests
 
         Assert.DoesNotContain("GX_HLE_FIFO_Write", code, StringComparison.Ordinal);
         Assert.Contains("MemoryInline::FlatWriteFloat64", code, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResumableBodiesKeepCheckedFifoStores(bool resumable)
+    {
+        // A hook resuming at a later store would otherwise flush burst slots it never wrote,
+        // and a resumed body cannot prove the constant address still holds.
+        var body = new List<IrInstruction>
+        {
+            new IrAssign("lr", IrValue.Imm(0x80001008)),
+            new IrCall(string.Empty, "0x8179AC3C", Array.Empty<IrValue>()),
+            new IrTracePpc(0x80001004u, "bl", "0x48000001")
+        };
+        for (var index = 0; index < 4; index++)
+        {
+            body.Add(FifoStore("r3", 4));
+            body.Add(new IrTracePpc(0x80001008u + (uint)index * 4, "stw", "0x90000000"));
+        }
+        body.Add(new IrReturn(null));
+        var function = Function("burst_resumable", body.ToArray());
+        var registers = Enumerable.Range(0, 12)
+            .ToDictionary(index => $"r{index}", _ => ValueRepresentation.UInt32);
+        registers["lr"] = ValueRepresentation.UInt32;
+
+        var code = new CxxLinearCodeGenerator().Emit(
+            0x80001000u,
+            new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+            new RepresentationEnvironment(registers),
+            lrContinuationCallTargets: resumable ? new HashSet<uint> { 0x8179AC3Cu } : new HashSet<uint>());
+
+        if (!resumable)
+        {
+            Assert.Contains("GX_HLE_FIFO_WriteBurst(", code, StringComparison.Ordinal);
+            return;
+        }
+
+        Assert.DoesNotContain("GX_HLE_FIFO_Write", code, StringComparison.Ordinal);
+        Assert.Equal(4, CountOccurrences(code, "MemoryInline::FlatWrite32"));
     }
 
     private static int CountOccurrences(string text, string value)

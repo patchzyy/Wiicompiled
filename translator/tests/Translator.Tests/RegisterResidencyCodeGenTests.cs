@@ -18,7 +18,8 @@ public class RegisterResidencyCodeGenTests
         RepresentationEnvironment? types = null,
         bool stateFree = false,
         uint entryPoint = 0x80001000u,
-        IReadOnlyDictionary<uint, GuestAbiContract>? guestAbiContracts = null)
+        IReadOnlyDictionary<uint, GuestAbiContract>? guestAbiContracts = null,
+        IReadOnlySet<uint>? lrContinuationCallTargets = null)
     {
         var contract = GuestAbiContractAnalyzer.Analyze(function);
         return new CxxLinearCodeGenerator().Emit(
@@ -27,6 +28,7 @@ public class RegisterResidencyCodeGenTests
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
             types ?? new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
             guestAbiContracts: guestAbiContracts,
+            lrContinuationCallTargets: lrContinuationCallTargets,
             emitStateFreeLeafVariant: stateFree,
             stateFreeAbiContracts: stateFree
                 ? new Dictionary<uint, GuestAbiContract> { [entryPoint] = contract }
@@ -83,7 +85,7 @@ public class RegisterResidencyCodeGenTests
 
     private static string FunctionBody(string code, string name)
     {
-        var declaration = $"extern \"C\" void {name}(CpuContext* MKW_RESTRICT ctx)";
+        var declaration = CxxLinearCodeGenerator.FunctionDefinitionSignature(name);
         var start = code.IndexOf(declaration, StringComparison.Ordinal);
         Assert.True(start >= 0, $"missing definition of {name}");
         var open = code.IndexOf('{', start);
@@ -148,6 +150,27 @@ public class RegisterResidencyCodeGenTests
     }
 
     [Fact]
+    public void IndirectCallsAndTailJumpInOneBlockUseSeparateSites()
+    {
+        var function = new IrFunction("separate_sites", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrIndirectCall(string.Empty, IrValue.Register("r12"), []),
+                new IrIndirectCall(string.Empty, IrValue.Register("r12"), []),
+                new IrIndirectJump(IrValue.Register("r12"))
+            ])
+        ]);
+
+        var body = FunctionBody(Emit(function), "separate_sites");
+        var sites = body.Split("static IndirectDispatchSite indirect_site;", StringSplitOptions.None);
+        Assert.Equal(4, sites.Length);
+        Assert.Contains("InvokeIndirectCpu(r12, ctx, &indirect_site);", sites[1], StringComparison.Ordinal);
+        Assert.Contains("InvokeIndirectCpu(r12, ctx, &indirect_site);", sites[2], StringComparison.Ordinal);
+        Assert.Contains("InvokeIndirectJump(r12, ctx, &indirect_site);", sites[3], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void IndirectJumpFlushesWithoutWritingLocalsBack()
     {
         var function = new IrFunction("resident_tail", "entry", new[]
@@ -161,7 +184,7 @@ public class RegisterResidencyCodeGenTests
 
         var body = FunctionBody(Emit(function), "resident_tail");
         var flush = body.IndexOf("ctx->gpr[3] = r3;", StringComparison.Ordinal);
-        var jump = body.IndexOf("InvokeIndirectJump(r3, ctx);", StringComparison.Ordinal);
+        var jump = body.IndexOf("InvokeIndirectJump(r3, ctx, &indirect_site);", StringComparison.Ordinal);
 
         Assert.True(flush > 0 && jump > flush);
         // Exactly one publication: nothing may be written back after the tail
@@ -306,6 +329,39 @@ public class RegisterResidencyCodeGenTests
         Assert.Contains("    r3 = ctx->gpr[3];", afterCall, StringComparison.Ordinal);
         Assert.DoesNotContain("r4 = ctx->gpr[4];", afterCall, StringComparison.Ordinal);
         Assert.DoesNotContain("r5 = ctx->gpr[5];", afterCall, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BoundaryNarrowingDoesNotApplyToLrContinuationCalls()
+    {
+        // The callee can resume through ctx->lr into code outside its own
+        // contract, which reads every register from the context.
+        var function = new IrFunction("lr_continuation_call", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrBinary("r5", IrValue.Register("r5"), IrValue.Register("r6"), "add"),
+                new IrAssign("lr", IrValue.Imm(0x80001010)),
+                new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()),
+                new IrBinary("r3", IrValue.Register("r3"), IrValue.Register("r5"), "add"),
+                new IrReturn(null)
+            })
+        });
+        var contracts = new Dictionary<uint, GuestAbiContract>
+        {
+            [0x80002000u] = NarrowContract(gprWrite: 1u << 3)
+        };
+
+        var body = FunctionBody(
+            Emit(
+                function,
+                guestAbiContracts: contracts,
+                lrContinuationCallTargets: new HashSet<uint> { 0x80002000u }),
+            "lr_continuation_call");
+        var call = body.IndexOf("InvokeDirectCpu<0x80002000u>(ctx);", StringComparison.Ordinal);
+        Assert.True(call > 0);
+
+        Assert.Contains("ctx->gpr[5] = r5;", body[..call], StringComparison.Ordinal);
     }
 
     [Fact]

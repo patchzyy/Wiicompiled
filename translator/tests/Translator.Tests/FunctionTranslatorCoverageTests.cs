@@ -16,6 +16,30 @@ public class FunctionTranslatorCoverageTests
 {
     private static readonly Type TranslatorType = typeof(FunctionTranslator);
 
+    [Theory]
+    [InlineData(0x8C040001u, 0x9C060001u, 0x34A5FFFFu, 0x4082FFF4u, 1)]
+    [InlineData(0x8C04FFFFu, 0x9C06FFFFu, 0x34A5FFFFu, 0x4082FFF4u, -1)]
+    [InlineData(0x8C040001u, 0x9C06FFFFu, 0x34A5FFFFu, 0x4082FFF4u, 0)]
+    [InlineData(0x8C040001u, 0x9C260001u, 0x34A5FFFFu, 0x4082FFF4u, 0)]
+    [InlineData(0x8C040001u, 0x9C060001u, 0x3484FFFFu, 0x4082FFF4u, 0)]
+    [InlineData(0x8C040001u, 0x9C060001u, 0x34A5FFFEu, 0x4082FFF4u, 0)]
+    [InlineData(0x8C040001u, 0x9C060001u, 0x34A5FFFFu, 0x4182FFF4u, 0)]
+    public void TranslateRecognizesCountedByteCopies(uint load, uint store, uint decrement, uint branch, int step)
+    {
+        uint[] words = [0x4800000C, load, store, decrement, branch, 0x4E800020];
+        var memory = new byte[words.Length * 4];
+        for (var i = 0; i < words.Length; ++i)
+            WriteWord(memory, MemoryLayout.RamBase + (uint)i * 4, words[i]);
+        var range = AddressRange.FromStartAndSize(MemoryLayout.RamBase, (uint)memory.Length);
+        var image = new ProgramImage(memory, range, range, default, "byte-loop");
+        var code = new FunctionTranslator(image).Translate(MemoryLayout.RamBase, TranslationOptions.Default).CxxCode;
+
+        if (step == 0) Assert.DoesNotContain("CopyByteLoopPrefix", code);
+        else Assert.Contains($"CopyByteLoopPrefix<{step}>(r4, r6, r5)", code);
+        Assert.Contains("FlatRead8(", code);
+        Assert.Contains("FlatWrite8(", code);
+    }
+
     private static T InvokePrivate<T>(string name, params object?[] args)
     {
         var method = TranslatorType.GetMethod(name, BindingFlags.NonPublic | BindingFlags.Static);
@@ -43,6 +67,37 @@ public class FunctionTranslatorCoverageTests
         Assert.NotEmpty(discovery.Ssa.Function.Blocks);
         Assert.Equal(TimeSpan.Zero, discovery.Metrics.RepresentationClassification);
         Assert.Equal(TimeSpan.Zero, discovery.Metrics.CodeGen);
+    }
+
+    [Theory]
+    [InlineData(0x4D820021u)] // beqlrl
+    [InlineData(0x4D820421u)] // bcctrl, BO=12 BI=2
+    public void Discover_LinkedConditionalRegisterBranchUpdatesLrWhenNotTaken(uint branchWord)
+    {
+        var memory = new byte[MemoryLayout.RamSize];
+        WriteWord(memory, 0x80001000, branchWord);
+        WriteWord(memory, 0x80001004, 0x7C6802A6); // mflr r3
+        WriteWord(memory, 0x80001008, 0x4E800020); // blr
+
+        var image = new ProgramImage(
+            memory,
+            AddressRange.FromStartAndSize(0x80001000, 0x1004),
+            AddressRange.FromStartAndSize(0x80001000, 0x1004),
+            default,
+            "test");
+        var discovery = new FunctionTranslator(image).Discover(
+            0x80001000,
+            TranslationOptions.Default with { MaxBytes = 0x20, AllowUnsupportedInstructions = true });
+
+        var blocks = discovery.Ssa.Function.Blocks;
+        var branch = Assert.Single(blocks.SelectMany(b => b.Instructions).OfType<IrBranch>());
+        Assert.Equal("link_branch_80001004_80001004", branch.FalseLabel);
+
+        var notTaken = Assert.Single(blocks, b => b.Label == branch.FalseLabel);
+        var lrAssign = Assert.Single(notTaken.Instructions.OfType<IrAssign>());
+        Assert.StartsWith("lr", lrAssign.Destination, StringComparison.Ordinal);
+        Assert.Equal(unchecked((int)0x80001004u), lrAssign.Value.Constant);
+        Assert.Equal("0x80001004", Assert.IsType<IrJump>(notTaken.Instructions[^1]).TargetLabel);
     }
 
     [Fact]
@@ -75,7 +130,7 @@ public class FunctionTranslatorCoverageTests
             });
 
         var callIndex = result.CxxCode.IndexOf("InvokeDirectCpu<0x80002000u>(ctx);", StringComparison.Ordinal);
-        var fallthroughIndex = result.CxxCode.IndexOf("MemoryInline::FlatRead32((r3 + 72))", StringComparison.Ordinal);
+        var fallthroughIndex = result.CxxCode.IndexOf("MemoryInline::FlatRead32D<72>(r3)", StringComparison.Ordinal);
 
         Assert.True(callIndex >= 0, result.CxxCode);
         Assert.True(fallthroughIndex > callIndex);
@@ -138,11 +193,11 @@ public class FunctionTranslatorCoverageTests
 
         // Stores still distinguish the stack fast path (FlatWriteRam skips the MMIO policy check)
         // from the general guarded write (FlatWrite); reads have no such distinction, both spell FlatRead.
-        Assert.Contains("MemoryInline::FlatWriteRam32((r11 + -28)", result.CxxCode,
+        Assert.Contains("MemoryInline::FlatWriteRam32D<-28>(r11", result.CxxCode,
             StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatRead32((r11 + -28)", result.CxxCode,
+        Assert.Contains("MemoryInline::FlatRead32D<-28>(r11", result.CxxCode,
             StringComparison.Ordinal);
-        Assert.DoesNotContain("MemoryInline::FlatWrite32((r11 + -28)", result.CxxCode,
+        Assert.DoesNotContain("MemoryInline::FlatWrite32D<-28>(r11", result.CxxCode,
             StringComparison.Ordinal);
     }
 
@@ -167,9 +222,9 @@ public class FunctionTranslatorCoverageTests
             StringComparison.Ordinal);
         Assert.Contains("MemoryInline::ResolveRangeHost((r11 + -28), 0, 28u, true, false)", result.CxxCode,
             StringComparison.Ordinal);
-        Assert.DoesNotContain("MemoryInline::FlatWrite32((r11 + -28)", result.CxxCode,
+        Assert.DoesNotContain("MemoryInline::FlatWrite32D<-28>(r11", result.CxxCode,
             StringComparison.Ordinal);
-        Assert.DoesNotContain("MemoryInline::FlatRead32((r11 + -28)", result.CxxCode,
+        Assert.DoesNotContain("MemoryInline::FlatRead32D<-28>(r11", result.CxxCode,
             StringComparison.Ordinal);
     }
 
@@ -186,9 +241,9 @@ public class FunctionTranslatorCoverageTests
             entry,
             TranslationOptions.Default with { MaxBytes = 0xC });
 
-        Assert.Contains("MemoryInline::FlatWrite32((r11 + -28)", result.CxxCode,
+        Assert.Contains("MemoryInline::FlatWrite32D<-28>(r11", result.CxxCode,
             StringComparison.Ordinal);
-        Assert.DoesNotContain("MemoryInline::FlatWriteRam32((r11 + -28)", result.CxxCode,
+        Assert.DoesNotContain("MemoryInline::FlatWriteRam32D<-28>(r11", result.CxxCode,
             StringComparison.Ordinal);
     }
 
@@ -354,18 +409,20 @@ public class FunctionTranslatorCoverageTests
         Assert.Equal("f13", abiArgs[^1].RegisterName);
     }
 
+    private static readonly HashSet<string> NoLocalLabels = new();
+
     [Fact]
     public void TryBuildSyntheticBlock_CoversIndirectAndCallForms()
     {
-        var indirectArgs = new object?[] { "indirect_ctr_80001234", null! };
+        var indirectArgs = new object?[] { "indirect_ctr_80001234", NoLocalLabels, null! };
         Assert.True(InvokePrivate<bool>("TryBuildSyntheticBlock", indirectArgs));
-        var indirect = Assert.IsType<IrBasicBlock>(indirectArgs[1]);
+        var indirect = Assert.IsType<IrBasicBlock>(indirectArgs[2]);
         Assert.Equal("indirect_ctr_80001234", indirect.Label);
         Assert.Equal("ctr", Assert.IsType<IrIndirectJump>(Assert.Single(indirect.Instructions)).Target.RegisterName);
 
-        var callCtrArgs = new object?[] { "call_ctr_80001000_80001004", null! };
+        var callCtrArgs = new object?[] { "call_ctr_80001000_80001004", NoLocalLabels, null! };
         Assert.True(InvokePrivate<bool>("TryBuildSyntheticBlock", callCtrArgs));
-        var callCtr = Assert.IsType<IrBasicBlock>(callCtrArgs[1]);
+        var callCtr = Assert.IsType<IrBasicBlock>(callCtrArgs[2]);
         Assert.Collection(
             callCtr.Instructions,
             ins =>
@@ -382,9 +439,9 @@ public class FunctionTranslatorCoverageTests
             },
             ins => Assert.Equal("0x80001004", Assert.IsType<IrJump>(ins).TargetLabel));
 
-        var callLrArgs = new object?[] { "call_lr_80002000_80002004", null! };
+        var callLrArgs = new object?[] { "call_lr_80002000_80002004", NoLocalLabels, null! };
         Assert.True(InvokePrivate<bool>("TryBuildSyntheticBlock", callLrArgs));
-        var callLr = Assert.IsType<IrBasicBlock>(callLrArgs[1]);
+        var callLr = Assert.IsType<IrBasicBlock>(callLrArgs[2]);
         Assert.Collection(
             callLr.Instructions,
             ins =>
@@ -407,9 +464,39 @@ public class FunctionTranslatorCoverageTests
             },
             ins => Assert.Equal("0x80002004", Assert.IsType<IrJump>(ins).TargetLabel));
 
-        var absoluteArgs = new object?[] { "0x800D7FCC", null! };
+        var notTakenArgs = new object?[] { "link_branch_80002004_80002004", NoLocalLabels, null! };
+        Assert.True(InvokePrivate<bool>("TryBuildSyntheticBlock", notTakenArgs));
+        var notTaken = Assert.IsType<IrBasicBlock>(notTakenArgs[2]);
+        Assert.Collection(
+            notTaken.Instructions,
+            ins =>
+            {
+                var assign = Assert.IsType<IrAssign>(ins);
+                Assert.Equal("lr", assign.Destination);
+                Assert.Equal(unchecked((int)0x80002004u), assign.Value.Constant);
+            },
+            ins => Assert.Equal("0x80002004", Assert.IsType<IrJump>(ins).TargetLabel));
+
+        var linkedCallArgs = new object?[] { "link_branch_80002004_800D7FCC", NoLocalLabels, null! };
+        Assert.True(InvokePrivate<bool>("TryBuildSyntheticBlock", linkedCallArgs));
+        var linkedCall = Assert.IsType<IrBasicBlock>(linkedCallArgs[2]);
+        Assert.Collection(
+            linkedCall.Instructions,
+            ins => Assert.Equal(unchecked((int)0x80002004u), Assert.IsType<IrAssign>(ins).Value.Constant),
+            ins => Assert.Equal("0x800D7FCC", Assert.IsType<IrCall>(ins).Target),
+            ins => Assert.Equal("0x80002004", Assert.IsType<IrJump>(ins).TargetLabel));
+
+        var localLinkedArgs = new object?[] { "link_branch_80002004_80002000", new HashSet<string> { "0x80002000" }, null! };
+        Assert.True(InvokePrivate<bool>("TryBuildSyntheticBlock", localLinkedArgs));
+        var localLinked = Assert.IsType<IrBasicBlock>(localLinkedArgs[2]);
+        Assert.Collection(
+            localLinked.Instructions,
+            ins => Assert.Equal(unchecked((int)0x80002004u), Assert.IsType<IrAssign>(ins).Value.Constant),
+            ins => Assert.Equal("0x80002000", Assert.IsType<IrJump>(ins).TargetLabel));
+
+        var absoluteArgs = new object?[] { "0x800D7FCC", NoLocalLabels, null! };
         Assert.True(InvokePrivate<bool>("TryBuildSyntheticBlock", absoluteArgs));
-        var absolute = Assert.IsType<IrBasicBlock>(absoluteArgs[1]);
+        var absolute = Assert.IsType<IrBasicBlock>(absoluteArgs[2]);
         Assert.Equal("0x800D7FCC", absolute.Label);
         Assert.Collection(
             absolute.Instructions,
@@ -421,9 +508,9 @@ public class FunctionTranslatorCoverageTests
             },
             ins => Assert.Null(Assert.IsType<IrReturn>(ins).Value));
 
-        var invalidArgs = new object?[] { "plain_label", null! };
+        var invalidArgs = new object?[] { "plain_label", NoLocalLabels, null! };
         Assert.False(InvokePrivate<bool>("TryBuildSyntheticBlock", invalidArgs));
-        Assert.Null(invalidArgs[1]);
+        Assert.Null(invalidArgs[2]);
     }
 
     [Fact]
@@ -474,5 +561,123 @@ public class FunctionTranslatorCoverageTests
         Assert.Same(signature, result.AbiClassification);
         Assert.Equal("// generated", result.CxxCode);
         Assert.Same(metrics, result.Metrics);
+    }
+
+    [Fact]
+    public void Translate_JumpTableBoundFollowsShiftedIndexPastStaleCompare()
+    {
+        const uint entry = 0x80000000;
+        const uint table = 0x80000100;
+        const uint case0 = entry + 0x20;
+        const uint case1 = entry + 0x28;
+        const uint case2 = entry + 0x30;
+
+        var image = TranslatorCppTestHarness.CreateImage(
+            (entry + 0x00, 0x2C040001), // cmpwi r4, 1
+            (entry + 0x04, 0x28030002), // cmplwi r3, 2
+            (entry + 0x08, 0x5464103A), // slwi r4, r3, 2
+            (entry + 0x0C, 0x3D808000), // lis r12, 0x8000
+            (entry + 0x10, 0x398C0100), // addi r12, r12, 0x100
+            (entry + 0x14, 0x7C0C202E), // lwzx r0, r12, r4
+            (entry + 0x18, 0x7C0903A6), // mtctr r0
+            (entry + 0x1C, 0x4E800420), // bctr
+            (case0 + 0x00, 0x38600007), // li r3, 7
+            (case0 + 0x04, 0x4E800020), // blr
+            (case1 + 0x00, 0x38600009), // li r3, 9
+            (case1 + 0x04, 0x4E800020), // blr
+            (case2 + 0x00, 0x3860000B), // li r3, 11
+            (case2 + 0x04, 0x4E800020), // blr
+            (table + 0x00, case0),
+            (table + 0x04, case1),
+            (table + 0x08, case2));
+        var result = new FunctionTranslator(image).Translate(
+            entry,
+            TranslationOptions.Default with
+            {
+                MaxBytes = 0x80,
+                AllowUnsupportedInstructions = true,
+                KnownFunctionEntryPoints = new HashSet<uint> { entry }
+            });
+
+        Assert.Contains("case 0x80000030u:", result.CxxCode, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Translate_JumpTableBoundSurvivesCopyOfIndex()
+    {
+        const uint entry = 0x80000000;
+        const uint table = 0x80000100;
+        const uint case0 = entry + 0x28;
+        const uint case1 = entry + 0x30;
+        const uint case2 = entry + 0x38;
+
+        var image = TranslatorCppTestHarness.CreateImage(
+            (entry + 0x00, 0x28030002), // cmplwi r3, 2
+            (entry + 0x04, 0x7C7F1B78), // mr r31, r3
+            (entry + 0x08, 0x2C040001), // cmpwi r4, 1
+            (entry + 0x0C, 0x5460103A), // slwi r0, r3, 2
+            (entry + 0x10, 0x3D808000), // lis r12, 0x8000
+            (entry + 0x14, 0x398C0100), // addi r12, r12, 0x100
+            (entry + 0x18, 0x7C0C002E), // lwzx r0, r12, r0
+            (entry + 0x1C, 0x7C0903A6), // mtctr r0
+            (entry + 0x20, 0x4E800420), // bctr
+            (entry + 0x24, 0x4E800020), // blr
+            (case0 + 0x00, 0x38600007), // li r3, 7
+            (case0 + 0x04, 0x4E800020), // blr
+            (case1 + 0x00, 0x38600009), // li r3, 9
+            (case1 + 0x04, 0x4E800020), // blr
+            (case2 + 0x00, 0x3860000B), // li r3, 11
+            (case2 + 0x04, 0x4E800020), // blr
+            (table + 0x00, case0),
+            (table + 0x04, case1),
+            (table + 0x08, case2));
+        var result = new FunctionTranslator(image).Translate(
+            entry,
+            TranslationOptions.Default with
+            {
+                MaxBytes = 0x80,
+                AllowUnsupportedInstructions = true,
+                KnownFunctionEntryPoints = new HashSet<uint> { entry }
+            });
+
+        Assert.Contains("case 0x80000038u:", result.CxxCode, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Translate_JumpTableBoundAcceptsNonCr0Compare()
+    {
+        const uint entry = 0x80000000;
+        const uint table = 0x80000100;
+        const uint case0 = entry + 0x1C;
+        const uint case1 = entry + 0x24;
+        const uint case2 = entry + 0x2C;
+
+        var image = TranslatorCppTestHarness.CreateImage(
+            (entry + 0x00, 0x28830002), // cmplwi cr1, r3, 2
+            (entry + 0x04, 0x5463103A), // slwi r3, r3, 2
+            (entry + 0x08, 0x3D808000), // lis r12, 0x8000
+            (entry + 0x0C, 0x398C0100), // addi r12, r12, 0x100
+            (entry + 0x10, 0x7C0C182E), // lwzx r0, r12, r3
+            (entry + 0x14, 0x7C0903A6), // mtctr r0
+            (entry + 0x18, 0x4E800420), // bctr
+            (case0 + 0x00, 0x38600007), // li r3, 7
+            (case0 + 0x04, 0x4E800020), // blr
+            (case1 + 0x00, 0x38600009), // li r3, 9
+            (case1 + 0x04, 0x4E800020), // blr
+            (case2 + 0x00, 0x3860000B), // li r3, 11
+            (case2 + 0x04, 0x4E800020), // blr
+            (table + 0x00, case0),
+            (table + 0x04, case1),
+            (table + 0x08, case2));
+        var result = new FunctionTranslator(image).Translate(
+            entry,
+            TranslationOptions.Default with
+            {
+                MaxBytes = 0x80,
+                AllowUnsupportedInstructions = true,
+                KnownFunctionEntryPoints = new HashSet<uint> { entry }
+            });
+
+        Assert.Contains("case 0x8000002Cu:", result.CxxCode, StringComparison.Ordinal);
     }
 }

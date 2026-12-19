@@ -6,6 +6,9 @@
 // std::fprintf / std::snprintf / std::abort through it.
 #include <cstdio>
 #include <cstdlib>
+#include <string>
+
+extern thread_local std::string g_layoutPanicControl;
 
 // VI Utils
 void VI_HLE_ForceRetrace(CpuContext* ctx);
@@ -16,6 +19,11 @@ void VI_HLE_WaitForNextRetracePoll();
 // to the VI retrace boundary, pre-warm the next frame). paceToRetrace is true
 // for the GXCopyDisp producer path and false for retrace-context presents.
 void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace);
+// Late tick start (see late_tick_start.h): hold each tick until shortly before the retrace it waits for.
+void VI_HLE_SetLateTickStart(bool enabled);
+// GXDrawDone reports the drawing thread; OSSleepThread reports every guest wait.
+void VI_HLE_NoteDrawThread();
+void VI_HLE_NoteGuestWait();
 bool VI_HLE_IsAdvancingRetrace();
 void VI_HLE_SetXfbReady(uint32_t xfbAddr); // Called by GXCopyDisp to signal EFB→XFB copy
 void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros);
@@ -38,10 +46,12 @@ extern "C" void OS_HLE_EndDeferredGuestCallbacks();
 // renaming requires updating Translator.Cli/Program.cs, RuntimeNativeGuestEffectAnalyzer.cs,
 // TranslatedBuildShardEmitter.cs and RuntimeNativeFunctionAbiProvider.cs together.
 
+// addr_hex is the PAL address (see guest_abi/guest_region.h). The translator reads arg_list as
+// the guest ABI, so the unused wrapper keeps it checked against the implementation.
 #define PPC_NATIVE_OVERRIDE(addr_hex, name, ret_type, arg_list, call_list) \
-    extern "C" ret_type func_##addr_hex arg_list { return name call_list; } \
+    [[maybe_unused]] static ret_type native_signature_##addr_hex arg_list { return name call_list; } \
     REGISTER_NATIVE_FUNCTION(0x##addr_hex, name)
 
 #define PPC_NATIVE_OVERRIDE_VOID(addr_hex, name, arg_list, call_list) \
-    extern "C" void func_##addr_hex arg_list { name call_list; } \
+    [[maybe_unused]] static void native_signature_##addr_hex arg_list { name call_list; } \
     REGISTER_NATIVE_FUNCTION(0x##addr_hex, name)

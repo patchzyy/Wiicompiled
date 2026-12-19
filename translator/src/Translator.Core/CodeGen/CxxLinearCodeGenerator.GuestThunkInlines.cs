@@ -1,6 +1,7 @@
 ﻿using System.Text;
 using Translator.Core.Analysis;
 using Translator.Core.Analysis.Representation;
+using Translator.Core.Ir;
 using Translator.Core.Representation;
 
 namespace Translator.Core.CodeGen;
@@ -81,11 +82,11 @@ public sealed partial class CxxLinearCodeGenerator
             if (isStore)
             {
                 var storedValue = isFloat ? value : $"static_cast<uint32_t>({value})";
-                sb.AppendLine($"{pad}{GuestStoreHelper(helperSize, isFloat)}(({frameBase} + {offset}), {storedValue});");
+                sb.AppendLine($"{pad}{FlatAccessCall(GuestStoreHelper(helperSize, isFloat), new IrAddress("r11", offset), $"({frameBase} + {offset})", types, storedValue)};");
             }
             else
             {
-                sb.AppendLine($"{pad}{value} = {GuestLoadHelper(helperSize, isFloat)}(({frameBase} + {offset}));");
+                sb.AppendLine($"{pad}{value} = {FlatAccessCall(GuestLoadHelper(helperSize, isFloat), new IrAddress("r11", offset), $"({frameBase} + {offset})", types)};");
             }
         }
     }

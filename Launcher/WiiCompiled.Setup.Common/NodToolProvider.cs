@@ -6,7 +6,7 @@ namespace WiiCompiled.Setup.Common;
 /// Resolves the `nodtool` binary both installers use for Wii disc validation/extraction (see
 /// NodToolInfoParser.cs), replacing the earlier dependency on `dolphin-tool`/`DolphinTool.exe`. A
 /// caller can supply one directly; otherwise this downloads the matching prebuilt release binary
-/// from encounter/nod and caches it at Launcher/artifacts/nodtool[.exe].
+/// from encounter/nod and caches it at Launcher/artifacts/nodtool-&lt;Version&gt;[.exe].
 ///
 /// Shared by: WiiCompiled.Setup.Linux/DiscTool.cs (falls back to this at end-user install time on
 /// a plain git checkout), and WiiCompiled.Setup.Common.Cli (invoked once at packaging time by both
@@ -14,11 +14,12 @@ namespace WiiCompiled.Setup.Common;
 /// </summary>
 public static class NodToolProvider
 {
-    public const string Version = "v2.0.0-alpha.10";
+    public const string Version = "v2.0.0-alpha.12";
 
     public static async Task<string> ResolveAsync(string workspace, CancellationToken cancellationToken)
     {
-        var cacheName = OperatingSystem.IsWindows() ? "nodtool.exe" : "nodtool";
+        // Versioned so a copy cached by an older pin is never packaged after a bump.
+        var cacheName = OperatingSystem.IsWindows() ? $"nodtool-{Version}.exe" : $"nodtool-{Version}";
         var cachePath = Path.Combine(workspace, "Launcher", "artifacts", cacheName);
         if (File.Exists(cachePath)) return cachePath;
 
@@ -54,6 +55,15 @@ public static class NodToolProvider
                 Architecture.Arm64 => "nodtool-windows-arm64.exe",
                 Architecture.X86 => "nodtool-windows-x86.exe",
                 var other => throw new PlatformNotSupportedException($"No prebuilt nodtool release for Windows {other}"),
+            };
+        }
+        if (OperatingSystem.IsMacOS())
+        {
+            return RuntimeInformation.OSArchitecture switch
+            {
+                Architecture.X64 => "nodtool-macos-x86_64",
+                Architecture.Arm64 => "nodtool-macos-arm64",
+                var other => throw new PlatformNotSupportedException($"No prebuilt nodtool release for macOS {other}"),
             };
         }
         return RuntimeInformation.OSArchitecture switch

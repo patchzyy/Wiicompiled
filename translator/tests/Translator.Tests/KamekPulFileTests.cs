@@ -1,4 +1,8 @@
 using System.Buffers.Binary;
+using System.Text.Json;
+using Translator.Cli.Configuration;
+using Translator.Core.Mods;
+using Translator.Core.Mods.Mkwii;
 using Translator.Core.Parsing.Kamek;
 using Xunit;
 
@@ -6,6 +10,34 @@ namespace Translator.Tests;
 
 public class KamekPulFileTests
 {
+    [Fact]
+    public void TranslateModWithExplicitInputsWorksWithoutProject()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var pulPath = Path.Combine(root.FullName, "Code.pul");
+            var manifestPath = Path.Combine(root.FullName, "base.json");
+            var output = Path.Combine(root.FullName, "mod");
+            byte[] code = [0x4E, 0x80, 0x00, 0x20];
+            File.WriteAllBytes(pulPath, BuildChunk(0, code, []));
+            var manifest = new BaseManifest("synthetic", 1, "TEST01", "P", "", 0, [], [], "ranges.json");
+            File.WriteAllText(manifestPath, JsonSerializer.Serialize(manifest));
+
+            string[] args = ["translate-mod", "--code-pul", pulPath, "--base-manifest", manifestPath,
+                "--base-translation-output-metadata", Path.Combine(root.FullName, "metadata.json"), "--out", output];
+            var entryPoint = typeof(TranslationProjectConfig).Assembly.EntryPoint!;
+            Assert.Equal(0, Assert.IsType<int>(entryPoint.Invoke(null, [args])));
+            var module = Assert.Single(Directory.GetFiles(Path.Combine(output, "overlay_images"), "*.bin"));
+            Assert.Equal(code, File.ReadAllBytes(module));
+            Assert.True(File.Exists(Path.Combine(output, "cpp", "mod_data_patches.cpp")));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void ParsesRawSingleChunk()
     {
@@ -78,8 +110,11 @@ public class KamekPulFileTests
         Assert.Throws<ArgumentOutOfRangeException>(() => KamekPpcEncoding.EncodeBranch(0x8053369C, 0x8053369D, link: false));
     }
 
-    [Fact]
-    public void ParsesBundledRetroRewindCodePulWhenPresent()
+    [Theory]
+    [InlineData("P", 0x800ED6E8u)]
+    [InlineData("E", 0x800ED648u)]
+    [InlineData("J", 0x800ED608u)]
+    public void ParsesBundledRetroRewindCodePulWhenPresent(string region, uint bootstrapHook)
     {
         var repoRoot = ProjectPathsForTests.FindRepositoryRoot();
         var codePul = Path.Combine(repoRoot, "PulsarPacks", "completed", "RetroRewind", "RetroRewind6", "Binaries", "Code.pul");
@@ -89,7 +124,7 @@ public class KamekPulFileTests
         }
 
         var pul = KamekPulFile.Load(codePul);
-        var chunk = pul.SelectRegion("P");
+        var chunk = pul.SelectRegion(region);
 
         Assert.True(pul.IsCombined);
         Assert.Equal(3, pul.Chunks.Count);
@@ -102,6 +137,9 @@ public class KamekPulFileTests
         Assert.NotEmpty(chunk.Commands);
         Assert.Equal(chunk.Commands.Count, chunk.RelativeCommandCount + chunk.AbsoluteCommandCount);
         Assert.Equal(chunk.Commands.Count, chunk.CommandCounts.Values.Sum());
+        var lowered = RetroWfcBootstrapSuppressor.Suppress(chunk, bootstrapHook);
+        Assert.Equal(chunk.Commands.Count - 1, lowered.Commands.Count);
+        Assert.DoesNotContain(lowered.Commands, command => command.AddressIsAbsolute && command.Address == bootstrapHook);
     }
 
     private static byte[] BuildChunk(uint bssSize, byte[] code, byte[][] commands,

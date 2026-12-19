@@ -83,10 +83,10 @@ extern "C" int32_t NANDInit_HLE(void) {
     ISFS_OpenLib_Initialize(&GetPersistentCpuContext());
 
     // NANDHomeDir is at 0x80346D20 (from ESP_GetDataDir output)
-    WriteGuestNandPath(0x80346D20, CurrentNandDataDir());
+    WriteGuestNandPath(MKW_GADDR(80346D20), CurrentNandDataDir());
 
     // Mark NAND as initialized (0x80386848 = 2)
-    Memory::Write32(0x80386848, 2);
+    Memory::Write32(MKW_GADDR(80386848), 2);
 
     return NAND_RESULT_OK;
 }
@@ -126,6 +126,10 @@ extern "C" int32_t NANDOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t
     }
 
     const std::filesystem::path hostPath = TranslateNandPath(path);
+    if (hostPath.empty()) {
+        LogNandError("NANDOpen", "FAILED to translate path '%s'", path);
+        return NAND_RESULT_INVALID;
+    }
 
     if (const auto result = NandCheckSystemSaveRead("NANDOpen", hostPath, mode))
         return *result;
@@ -206,11 +210,11 @@ extern "C" int32_t NANDOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t
 }
 PPC_NATIVE_OVERRIDE(8019C800, NANDOpen_HLE, int32_t, (uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode), (pathPtr, fileInfoPtr, mode));
 
-extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr) {
+int32_t NandPlainClosePrecheck(uint32_t fileInfoPtr, int32_t& fd) {
     if (!fileInfoPtr) {
         return NAND_RESULT_INVALID;
     }
-    
+
     uint8_t openFlag = Memory::Read8(fileInfoPtr + 0x8a);
     if (openFlag == NAND_OPEN_FLAG_SAFE_OPEN || openFlag == NAND_OPEN_FLAG_SAFE_OPEN_ASYNC) {
         // Console behaviour (nandClose @ 0x8019CA80): only openFlag==1 is accepted, a safe
@@ -223,7 +227,15 @@ extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr) {
         return NAND_RESULT_INVALID;
     }
 
-    int32_t fd = static_cast<int32_t>(Memory::Read32(fileInfoPtr));
+    fd = static_cast<int32_t>(Memory::Read32(fileInfoPtr));
+    return NAND_RESULT_OK;
+}
+
+extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr) {
+    int32_t fd = -1;
+    if (const int32_t check = NandPlainClosePrecheck(fileInfoPtr, fd); check != NAND_RESULT_OK) {
+        return check;
+    }
 
     // Flush, fsync and (for shadowed write handles) atomically publish. A failure here is
     // reported to the guest instead of being swallowed, so NandUtil_close surfaces it as a
@@ -248,10 +260,15 @@ extern "C" int32_t NANDRead_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32
         return NAND_RESULT_INVALID;
     }
 
-    uint8_t* buffer = (uint8_t*)Memory::GetPointer(bufferPtr);
-    if (!buffer) {
+    if (length == 0) {
+        return 0;
+    }
+    // The host pointer is only valid for the range it was resolved with.
+    if (!Memory::Contains(bufferPtr, length)) {
+        LogNandError("NANDRead", "invalid buffer 0x%08X length=%u", bufferPtr, length);
         return NAND_RESULT_INVALID;
     }
+    uint8_t* buffer = Memory::GetPointer(bufferPtr, length);
 
     size_t bytesRead = std::fread(buffer, 1, length, handle->file);
     return static_cast<int32_t>(bytesRead);
@@ -268,10 +285,14 @@ extern "C" int32_t NANDWrite_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint3
         return NAND_RESULT_INVALID;
     }
 
-    const uint8_t* buffer = (const uint8_t*)Memory::GetPointer(bufferPtr);
-    if (!buffer) {
+    if (length == 0) {
+        return 0;
+    }
+    if (!Memory::Contains(bufferPtr, length)) {
+        LogNandError("NANDWrite", "invalid buffer 0x%08X length=%u", bufferPtr, length);
         return NAND_RESULT_INVALID;
     }
+    const uint8_t* buffer = Memory::GetPointer(bufferPtr, length);
 
     size_t bytesWritten = std::fwrite(buffer, 1, length, handle->file);
     std::fflush(handle->file);
@@ -365,6 +386,9 @@ extern "C" int32_t NANDCreateDir_HLE(uint32_t pathPtr, uint32_t perm, uint32_t a
     }
 
     const std::filesystem::path hostPath = TranslateNandPath(path);
+    if (hostPath.empty()) {
+        return NAND_RESULT_INVALID;
+    }
 
     if (PathExists(hostPath)) {
         if (IsDirectory(hostPath)) {

@@ -33,6 +33,10 @@ public static class RetroRewindSource
         return matches.Count switch
         {
             1 => ResolveFinalDirectory(matches[0]),
+            0 when Path.GetFileName(Path.TrimEndingDirectorySeparator(root)).Equals("RetroRewind6", StringComparison.OrdinalIgnoreCase) =>
+                throw new InvalidDataException(
+                    $"Cannot find {Path.Combine(root, "Binaries", "Code.pul")}. " +
+                    "Repair or reinstall Retro Rewind in Wheel Wizard, then retry setup."),
             0 => throw new InvalidDataException(
                 $"{root} does not contain RetroRewind6\\Binaries\\Code.pul. " +
                 "Select the canonical Retro Rewind folder, or the folder that contains it."),

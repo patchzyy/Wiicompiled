@@ -1,5 +1,6 @@
 #include "system_bridge.h"
 
+#include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <iomanip>
@@ -7,6 +8,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -18,6 +20,7 @@
 
 
 #include "abi_bridge.h"
+#include "guest_flat_memory.h"
 #include "memory.h"
 #include "ppc_runtime.h"
 #include "recomp_mod_loader.h"
@@ -57,8 +60,8 @@ std::optional<std::string> PrintableU32(uint32_t value) {
     return out;
 }
 
-std::optional<TranslatedFunctionInfo> FindNearestTranslatedFunction(uint32_t address) {
-    auto best = TranslatedFunctionRegistry::FindNearestByAddress(address);
+std::optional<TranslatedFunctionInfo> FindNearbyTranslatedFunction(uint32_t address) {
+    auto best = FindNearestTranslatedFunction(address);
 
     // Crash-only heuristic: large gaps are usually data/FourCC values, not code offsets.
     if (best && address - best->address < 0x10000u) {
@@ -161,7 +164,7 @@ void PrintGuestValue(std::ostream& os, std::string_view label, uint32_t value) {
         } else {
             os << "<" << exact->name << ">";
         }
-    } else if (auto nearest = FindNearestTranslatedFunction(value)) {
+    } else if (auto nearest = FindNearbyTranslatedFunction(value)) {
         if (mapName && mapStart >= nearest->address) {
             os << "<" << mapName;
             if (value != mapStart) {
@@ -255,7 +258,7 @@ void DumpGuestStackHints(std::ostream& os, const CpuContext* cpu) {
         if (!value) {
             continue;
         }
-        if (!TranslatedFunctionRegistry::FindByAddressPtr(*value) && !FindNearestTranslatedFunction(*value)) {
+        if (!TranslatedFunctionRegistry::FindByAddressPtr(*value) && !FindNearbyTranslatedFunction(*value)) {
             continue;
         }
         if (printed == 0) {
@@ -307,11 +310,198 @@ void DumpGuestCrashHints(std::ostream& os, const CpuContext* cpu) {
     DumpGuestBackchain(os, cpu);
 }
 
+// Crash uploads are capped at 250 KiB of gzip and the full MEM1/MEM2 snapshots stay on the
+// player's disk, so crash_memory.txt keeps only the memory a fault usually hinges on: the stack,
+// the objects the registers and stack point at, and one level of pointers out of those objects.
+constexpr uint32_t kExcerptStackBytes = 0x400u;
+constexpr uint32_t kExcerptBefore = 0x20u;
+constexpr uint32_t kExcerptAfter = 0x60u;
+constexpr uint32_t kExcerptFollowBytes = 0x40u;
+constexpr size_t kExcerptMaxWindows = 64;
+// Stack pointers add no window once this many exist (register windows included), so the
+// pointers followed out of register objects keep some room.
+constexpr size_t kExcerptStackWindowLimit = 44;
+constexpr size_t kExcerptMaxRefs = 8;
+constexpr size_t kExcerptMaxThreads = 24;
+
+// SDK OSThread layout and the low-memory thread globals.
+constexpr uint32_t kActiveThreadQueueHead = 0x800000DCu;
+constexpr uint32_t kCurrentThreadPointer = 0x800000E4u;
+constexpr uint32_t kThreadContextSp = 0x004u;
+constexpr uint32_t kThreadContextLr = 0x084u;
+constexpr uint32_t kThreadContextSrr0 = 0x198u;
+constexpr uint32_t kThreadState = 0x2C8u;
+constexpr uint32_t kThreadSuspend = 0x2CCu;
+constexpr uint32_t kThreadPriority = 0x2D0u;
+constexpr uint32_t kThreadActiveNext = 0x2FCu;
+constexpr uint32_t kThreadStackBase = 0x304u;
+constexpr uint32_t kThreadStackEnd = 0x308u;
+constexpr uint32_t kThreadStackGuard = 0xDEADBABEu;
+
+std::string HexOffset(uint32_t value) {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << std::uppercase << value;
+    return oss.str();
+}
+
+bool IsGuestDataPointer(uint32_t value) {
+    const uint32_t segment = value >> 28;
+    if ((value & 3u) != 0 || (segment != 0x8u && segment != 0x9u) || !ReadGuest32NoThrow(value)) {
+        return false;
+    }
+    return !TranslatedFunctionRegistry::FindByAddressPtr(value) && !FindNearbyTranslatedFunction(value);
+}
+
+struct ExcerptWindow {
+    uint32_t start;
+    uint32_t end;
+    std::vector<std::string> refs;
+};
+
+class ExcerptWindows {
+public:
+    ExcerptWindows(uint32_t skipStart, uint32_t skipEnd) : skipStart_(skipStart), skipEnd_(skipEnd) {}
+
+    // Records the bytes around `pointer`; false once `limit` windows exist.
+    bool Add(uint32_t pointer, std::string ref, size_t limit) {
+        if (pointer >= skipStart_ && pointer < skipEnd_) {
+            return false;
+        }
+        const uint32_t start = (pointer - kExcerptBefore) & ~0xFu;
+        const uint32_t end = (pointer + kExcerptAfter + 0xFu) & ~0xFu;
+        // Share a window only when it already holds every byte this pointer would get.
+        for (auto& window : windows_) {
+            if (window.start <= start && end <= window.end) {
+                if (window.refs.size() < kExcerptMaxRefs) {
+                    window.refs.push_back(std::move(ref));
+                }
+                return true;
+            }
+        }
+        if (windows_.size() >= limit) {
+            return false;
+        }
+        windows_.push_back({start, end, {std::move(ref)}});
+        return true;
+    }
+
+    size_t Count() const { return windows_.size(); }
+
+    // Sorted by address, with overlapping windows merged.
+    std::vector<ExcerptWindow> Merged() const {
+        std::vector<ExcerptWindow> sorted = windows_;
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const ExcerptWindow& a, const ExcerptWindow& b) { return a.start < b.start; });
+        std::vector<ExcerptWindow> merged;
+        for (auto& window : sorted) {
+            if (!merged.empty() && window.start <= merged.back().end) {
+                auto& last = merged.back();
+                last.end = std::max(last.end, window.end);
+                for (auto& ref : window.refs) {
+                    if (last.refs.size() < kExcerptMaxRefs) {
+                        last.refs.push_back(std::move(ref));
+                    }
+                }
+            } else {
+                merged.push_back(std::move(window));
+            }
+        }
+        return merged;
+    }
+
+private:
+    uint32_t skipStart_;
+    uint32_t skipEnd_;
+    std::vector<ExcerptWindow> windows_;
+};
+
+void WriteGuestHexLines(std::ostream& os, uint32_t start, uint32_t end) {
+    for (uint32_t line = start; line < end; line += 16) {
+        os << Hex32(line) << ":";
+        std::string ascii;
+        for (uint32_t word = 0; word < 16; word += 4) {
+            const auto value = ReadGuest32NoThrow(line + word);
+            os << ' ' << (value ? Hex32(*value) : std::string("????????"));
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                const auto ch = value ? static_cast<unsigned char>((*value >> shift) & 0xFFu) : 0u;
+                ascii.push_back(value && std::isprint(ch) ? static_cast<char>(ch) : '.');
+            }
+        }
+        os << "  " << ascii << '\n';
+    }
+}
+
+// A failed read stays distinct from a word that reads as zero.
+std::string GuestWordText(std::optional<uint32_t> value) {
+    return value ? "0x" + Hex32(*value) : std::string("unreadable");
+}
+
+std::string GuestDecimalText(std::optional<uint32_t> value) {
+    return value ? std::to_string(static_cast<int32_t>(*value)) : std::string("unreadable");
+}
+
+void PrintGuestField(std::ostream& os, std::string_view label, std::optional<uint32_t> value) {
+    if (value) {
+        PrintGuestValue(os, label, *value);
+    } else {
+        os << ' ' << label << "=unreadable";
+    }
+}
+
+void WriteGuestThreads(std::ostream& os) {
+    const auto current = ReadGuest32NoThrow(kCurrentThreadPointer);
+    os << "== guest threads (current " << GuestWordText(current) << ")\n";
+    auto thread = ReadGuest32NoThrow(kActiveThreadQueueHead);
+    if (!thread) {
+        os << "  thread list unreadable\n";
+        return;
+    }
+    if (*thread == 0) {
+        os << "  thread list empty\n";
+        return;
+    }
+    std::vector<uint32_t> seen;
+    while (*thread != 0) {
+        if (std::find(seen.begin(), seen.end(), *thread) != seen.end()) {
+            os << "  thread list loops back to 0x" << Hex32(*thread) << '\n';
+            return;
+        }
+        if (seen.size() == kExcerptMaxThreads) {
+            os << "  more threads not listed\n";
+            return;
+        }
+        const uint32_t base = *thread;
+        seen.push_back(base);
+        const auto field = [base](uint32_t offset) { return ReadGuest32NoThrow(base + offset); };
+        const auto stackEnd = field(kThreadStackEnd);
+        const auto guard = stackEnd && *stackEnd != 0 ? ReadGuest32NoThrow(*stackEnd) : std::nullopt;
+        // state is the u16 in the high half of its word.
+        const auto state = field(kThreadState);
+        os << "  0x" << Hex32(base) << (current && base == *current ? " (current)" : "")
+           << " state=" << GuestDecimalText(state ? std::optional<uint32_t>(*state >> 16) : std::nullopt)
+           << " prio=" << GuestDecimalText(field(kThreadPriority))
+           << " suspend=" << GuestDecimalText(field(kThreadSuspend))
+           << " stack=" << GuestWordText(stackEnd) << "-" << GuestWordText(field(kThreadStackBase))
+           << " guard=" << (guard ? Hex32(*guard) : std::string("????????"))
+           << (guard && *guard == kThreadStackGuard ? "" : " (overwritten or unset)");
+        PrintGuestField(os, "sp", field(kThreadContextSp));
+        PrintGuestField(os, "lr", field(kThreadContextLr));
+        PrintGuestField(os, "srr0", field(kThreadContextSrr0));
+        os << '\n';
+        thread = ReadGuest32NoThrow(base + kThreadActiveNext);
+        if (!thread) {
+            os << "  next thread link unreadable\n";
+            return;
+        }
+    }
+}
+
 } // namespace
 
 void SystemBridge::Initialize() {
     const auto memoryConfig = Memory::Config::WiiDefaults();
     Memory::Init(memoryConfig);
+    GuestFlat::ArmNullGuard();
 
     SeedLowMemDefaults(memoryConfig);
 
@@ -334,8 +524,8 @@ void SystemBridge::Initialize() {
     // These set up vtables and other critical infrastructure
     RT_LOG(RT_TAG_RUNTIME) << "Running static constructors for main DOL..." << std::endl;
 
-    const uint32_t dolCtorStart = 0x80244DE0;
-    const uint32_t dolCtorEnd = 0x80244EA0;
+    const uint32_t dolCtorStart = MKW_GADDR(80244DE0);
+    const uint32_t dolCtorEnd = MKW_GADDR(80244EA0);
 
     int dolCount = 0;
     for (uint32_t addr = dolCtorStart; addr < dolCtorEnd; addr += 4) {
@@ -353,8 +543,13 @@ void SystemBridge::Initialize() {
             g_sehJumpTarget = &jumpBuf;
             if (MKW_SETJMP(jumpBuf) == 0) {
                 cpu.gpr[1] = 0x81700000u;
-                InvokeIndirectCpu(funcAddr, &cpu);
-                dolCount++;
+                try {
+                    InvokeIndirectCpu(funcAddr, &cpu);
+                    dolCount++;
+                } catch (...) {
+                    RT_LOG(RT_TAG_RUNTIME) << "C++ exception invoking DOL ctor 0x" << std::hex << funcAddr
+                              << std::dec << " - skipping." << std::endl;
+                }
             } else {
                 RT_LOG(RT_TAG_RUNTIME) << "SEH Exception caught invoking DOL ctor 0x" << std::hex << funcAddr
                           << " code=0x" << g_sehLastExceptionCode
@@ -374,8 +569,8 @@ void SystemBridge::Initialize() {
     RT_LOG(RT_TAG_RUNTIME) << "Running static constructors for StaticR.rel..." << std::endl;
 
     // Define range for StaticR.rel .ctors
-    const uint32_t ctorStart = 0x8088f400;
-    const uint32_t ctorEnd = 0x8088f704;
+    const uint32_t ctorStart = MKW_GADDR(8088f400);
+    const uint32_t ctorEnd = MKW_GADDR(8088f704);
 
     int count = 0;
     for (uint32_t addr = ctorStart; addr < ctorEnd; addr += 4) {
@@ -393,8 +588,13 @@ void SystemBridge::Initialize() {
             g_sehJumpTarget = &jumpBuf;
             if (MKW_SETJMP(jumpBuf) == 0) {
                 cpu.gpr[1] = 0x81700000u;
-                InvokeIndirectCpu(funcAddr, &cpu);
-                count++;
+                try {
+                    InvokeIndirectCpu(funcAddr, &cpu);
+                    count++;
+                } catch (...) {
+                    RT_LOG(RT_TAG_RUNTIME) << "C++ exception invoking ctor 0x" << std::hex << funcAddr
+                              << std::dec << " - skipping." << std::endl;
+                }
             } else {
                 RT_LOG(RT_TAG_RUNTIME) << "SEH Exception caught invoking ctor 0x" << std::hex << funcAddr
                           << " code=0x" << g_sehLastExceptionCode
@@ -413,14 +613,18 @@ void SystemBridge::Initialize() {
 }
 
 void SystemBridge::WriteGuestMemorySnapshot(std::ostream& os, const std::filesystem::path& mem1Path) {
+    auto writeRegion = [&](const char* label, uint32_t base, uint32_t size,
+                           const std::filesystem::path& path) {
+        std::ofstream dump(path, std::ios::binary | std::ios::trunc);
+        dump.write(reinterpret_cast<const char*>(Memory::GetPointer(base, size)), size);
+        os << "[runtime] " << label << " snapshot written to " << RuntimeConfigFile::PathToUtf8(path)
+           << (dump.good() ? "" : " (write failed)") << std::endl;
+    };
+
     constexpr uint32_t kMem1Base = 0x80000000u;
     constexpr uint32_t kMem1Size = 0x01800000u;
     if (Memory::Contains(kMem1Base, kMem1Size)) {
-        std::ofstream dump(mem1Path, std::ios::binary | std::ios::trunc);
-        dump.write(reinterpret_cast<const char*>(Memory::GetPointer(kMem1Base, kMem1Size)),
-                   kMem1Size);
-        os << "[runtime] MEM1 snapshot written to " << RuntimeConfigFile::PathToUtf8(mem1Path)
-           << (dump.good() ? "" : " (write failed)") << std::endl;
+        writeRegion("MEM1", kMem1Base, kMem1Size, mem1Path);
     }
     constexpr uint32_t kMem2Base = 0x90000000u;
     for (uint32_t mem2Size : {0x08000000u, 0x04000000u}) {
@@ -429,17 +633,97 @@ void SystemBridge::WriteGuestMemorySnapshot(std::ostream& os, const std::filesys
         }
         std::filesystem::path mem2Path = mem1Path;
         mem2Path += ".mem2";
-        std::ofstream dump(mem2Path, std::ios::binary | std::ios::trunc);
-        dump.write(reinterpret_cast<const char*>(Memory::GetPointer(kMem2Base, mem2Size)),
-                   mem2Size);
-        os << "[runtime] MEM2 snapshot written to " << RuntimeConfigFile::PathToUtf8(mem2Path)
-           << (dump.good() ? "" : " (write failed)") << std::endl;
+        writeRegion("MEM2", kMem2Base, mem2Size, mem2Path);
         break;
     }
+    constexpr uint32_t kKamekBase = 0x81800000u;
+    constexpr uint32_t kKamekSize = 0x00200000u;
+    if (Memory::Contains(kKamekBase, kKamekSize)) {
+        std::filesystem::path kamekPath = mem1Path;
+        kamekPath += ".kamek";
+        writeRegion("Kamek overlay", kKamekBase, kKamekSize, kamekPath);
+    }
+}
+
+void SystemBridge::WriteGuestMemoryExcerpts(std::ostream& os, const CpuContext* cpu) {
+    if (!cpu) {
+        return;
+    }
+    os << "[memory] guest memory excerpts: big-endian words, 16 bytes a line, ???????? = unmapped.\n"
+       << "[memory] Each block lists what pointed into it: a register, a stack slot (sp+N), or a\n"
+       << "[memory] field of a register's object ([rN+off]).\n";
+
+    const uint32_t sp = cpu->gpr[1];
+    const bool stackMapped = sp != 0 && ReadGuest32NoThrow(sp).has_value();
+    const uint32_t stackStart = sp & ~0xFu;
+    const uint32_t stackEnd = stackMapped ? stackStart + kExcerptStackBytes : stackStart;
+    ExcerptWindows windows(stackStart, stackEnd);
+
+    std::vector<std::pair<std::string, uint32_t>> registerObjects;
+    for (int reg = 0; reg < 32; ++reg) {
+        // r1 is dumped as the stack block; r2 and r13 are the small-data bases.
+        if (reg == 1 || reg == 2 || reg == 13 || !IsGuestDataPointer(cpu->gpr[reg])) {
+            continue;
+        }
+        // A register into the stack block gets no window of its own, but its object is still followed.
+        std::string label = "r" + std::to_string(reg);
+        windows.Add(cpu->gpr[reg], label, kExcerptMaxWindows);
+        registerObjects.emplace_back(std::move(label), cpu->gpr[reg]);
+    }
+    if (stackMapped) {
+        for (uint32_t offset = 0; offset < kExcerptStackBytes - (sp - stackStart); offset += 4) {
+            const auto value = ReadGuest32NoThrow(sp + offset);
+            if (value && IsGuestDataPointer(*value)) {
+                windows.Add(*value, "sp+" + HexOffset(offset), kExcerptStackWindowLimit);
+            }
+        }
+    }
+    for (const auto& [label, object] : registerObjects) {
+        for (uint32_t offset = 0; offset < kExcerptFollowBytes; offset += 4) {
+            const auto value = ReadGuest32NoThrow(object + offset);
+            if (value && IsGuestDataPointer(*value)) {
+                windows.Add(*value, "[" + label + "+" + HexOffset(offset) + "]", kExcerptMaxWindows);
+            }
+        }
+    }
+
+    if (stackMapped) {
+        os << "== stack r1=0x" << Hex32(sp) << '\n';
+        WriteGuestHexLines(os, stackStart, stackEnd);
+    } else {
+        os << "== stack r1=0x" << Hex32(sp) << " is unmapped\n";
+    }
+    for (const auto& window : windows.Merged()) {
+        os << "== 0x" << Hex32(window.start) << "-0x" << Hex32(window.end) << " from";
+        for (const auto& ref : window.refs) {
+            os << ' ' << ref;
+        }
+        os << '\n';
+        WriteGuestHexLines(os, window.start, window.end);
+    }
+    WriteGuestThreads(os);
+    os << "[memory] " << windows.Count() << " windows (limit " << kExcerptMaxWindows << ")" << std::endl;
+}
+
+std::string SystemBridge::NullDereferenceNote() {
+    GuestFlat::NullDereference access;
+    if (!GuestFlat::FirstNullDereference(access)) {
+        return {};
+    }
+    std::ostringstream note;
+    note << "Earlier in this session the game " << (access.isWrite ? "wrote" : "read")
+         << " through a NULL pointer (guest address 0x" << std::hex << std::uppercase
+         << access.address << " in function 0x" << access.activeFunction << ", LR 0x" << access.lr
+         << "). Real hardware stops there. It may be unrelated, but a missing object, usually from "
+            "a failed heap allocation or a missing file, is a common cause of crashes like this.";
+    return note.str();
 }
 
 void SystemBridge::DumpCrashHeuristics(std::ostream& os, const CpuContext* cpu,
                                        const uint32_t* missingGuestTarget) {
+    if (const std::string note = NullDereferenceNote(); !note.empty()) {
+        os << "[runtime] " << note << std::endl;
+    }
     if (!cpu) {
         return;
     }
@@ -484,7 +768,7 @@ void SystemBridge::SeedLowMemDefaults(const Memory::Config& config) {
     };
 
     std::vector<SeedEntry> entries;
-    constexpr uint32_t kMem1ArenaLoDefault = 0x80399180u;
+    const uint32_t kMem1ArenaLoDefault = ::GuestRegion::CurrentFacts().mem1ArenaLo;
     uint32_t mem1ArenaHiDefault = 0x817f0520u;
     constexpr uint32_t kBusClockHz =
         static_cast<uint32_t>(TimeBaseContract::kBusClockHz);
@@ -508,10 +792,10 @@ void SystemBridge::SeedLowMemDefaults(const Memory::Config& config) {
     // Retro Rewind reads the region byte directly from here while building its
     // Retro-WFC payload URL, and OSGetAppGamename reads the app code mirrors
     // at 0x80003180/0x80003194 while building NAS auth fields.
-    entries.push_back({0x80000000u, 0x524D4350u, "Disc game code"}); // RMCP
+    entries.push_back({0x80000000u, ::GuestRegion::CurrentFacts().gameCode, "Disc game code"});
     entries.push_back({0x80000004u, 0x30310100u, "Disc maker/id"});  // 01 + disc 1
-    entries.push_back({0x80003180u, 0x524D4350u, "OS app game code"}); // RMCP
-    entries.push_back({0x80003194u, 0x524D4350u, "OS app gamename"});  // RMCP
+    entries.push_back({0x80003180u, ::GuestRegion::CurrentFacts().gameCode, "OS app game code"});
+    entries.push_back({0x80003194u, ::GuestRegion::CurrentFacts().gameCode, "OS app gamename"});
     if (RuntimeProduct::IsRetroRewind()) {
         entries.push_back({0x800017D8u, 0x00000001u, "Retro Rewind recomp runtime marker", true});
     }
@@ -608,6 +892,29 @@ const Memory::RegionConfig* SystemBridge::FindRegionConfig(const Memory::Config&
         }
     }
     return nullptr;
+}
+
+std::string SystemBridge::LayoutPanicControl(const CpuContext* cpu) {
+    if (!cpu) return {};
+    uint32_t sp = cpu->gpr[1];
+    bool buildingLayout = false;
+    for (int frame = 0; frame < 12 && sp; ++frame) {
+        const auto caller = ReadGuest32NoThrow(sp);
+        if (!caller || *caller <= sp || *caller - sp > 0x20000u) break;
+        sp = *caller;
+        const auto lr = ReadGuest32NoThrow(sp + 4);
+        if (!lr) break;
+        const char* name = GuestMapSymbolFloor(*lr, nullptr);
+        if (buildingLayout && name && std::string_view(name) == "ControlLoader::Load") {
+            // ControlLoader keeps the formatted controller filename at r1 + 8.
+            const auto file = GuestCStringPreview(sp + 8);
+            if (file && file->size() > 6 && file->compare(file->size() - 6, 6, ".brctr") == 0)
+                return *file;
+            break;
+        }
+        buildingLayout = name && std::string_view(name) == "MainLayout::Build";
+    }
+    return {};
 }
 
 void SystemBridge::DumpCpuState(const CpuContext* cpu) {

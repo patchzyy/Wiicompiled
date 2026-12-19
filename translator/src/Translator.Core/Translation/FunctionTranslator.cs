@@ -70,7 +70,14 @@ public sealed record TranslationOptions(
     /// acyclic and every exit is a plain return. Emergency opt-out; the
     /// straight-line shape keeps working with this off.
     /// </summary>
-    bool LeafInliningAllowMultiBlockCallees = true)
+    bool LeafInliningAllowMultiBlockCallees = true,
+    /// <summary>
+    /// Whole-program GQR facts (key to value) that hold at every program point, such as GQR0 == 0.
+    /// Unproven writes to them get a runtime check that stops the program before a different
+    /// value lands (see <see cref="GqrConstantPropagation.EnforceInvariants"/>), and PSQ sites on
+    /// them use the known-GQR forms without an entry guard.
+    /// </summary>
+    IReadOnlyDictionary<string, uint>? GqrInvariants = null)
 {
     public static TranslationOptions Default { get; } = new();
 }
@@ -420,7 +427,7 @@ public sealed class FunctionTranslator
                     continue;
                 }
 
-                if (TryBuildSyntheticBlock(label, out var synth))
+                if (TryBuildSyntheticBlock(label, existingLabels, out var synth))
                 {
                     irBlocks.Add(synth);
                     existingLabels.Add(label);
@@ -746,7 +753,8 @@ public sealed class FunctionTranslator
             gqrCalleeWriteMasks: options.GqrCalleeWriteMasks,
             gqrConstantsRequireRuntimeGuard: options.GqrConstantsRequireRuntimeGuard,
             enableLeafAbiSpillElision: options.EnableLeafAbiSpillElision,
-            modOverridableCallTargets: options.ModOverridableCallTargets);
+            modOverridableCallTargets: options.ModOverridableCallTargets,
+            gqrInvariants: options.GqrInvariants);
     }
 
     private static IrTracePpc CreateTrace(PpcInstruction instruction)
@@ -839,7 +847,7 @@ public sealed class FunctionTranslator
         return rewritten;
     }
 
-    private static bool TryBuildSyntheticBlock(string label, out IrBasicBlock block)
+    private static bool TryBuildSyntheticBlock(string label, IReadOnlySet<string> localLabels, out IrBasicBlock block)
     {
         const string IndirectCtrPrefix = "indirect_ctr_";
         const string CallCtrPrefix = "call_ctr_";
@@ -883,11 +891,18 @@ public sealed class FunctionTranslator
 
         if (TryParseLinkBranchLabel(label, LinkBranchPrefix, out fallthrough, out var target))
         {
-            block = new IrBasicBlock(label, new IrInstruction[]
-            {
-                new IrAssign("lr", IrValue.Imm((int)fallthrough)),
-                new IrJump($"0x{target:X8}")
-            });
+            block = new IrBasicBlock(label, target == fallthrough || localLabels.Contains($"0x{target:X8}")
+                ? new IrInstruction[]
+                {
+                    new IrAssign("lr", IrValue.Imm((int)fallthrough)),
+                    new IrJump($"0x{target:X8}")
+                }
+                : new IrInstruction[]
+                {
+                    new IrAssign("lr", IrValue.Imm((int)fallthrough)),
+                    new IrCall(string.Empty, $"0x{target:X8}", BuildAbiCallArgs()),
+                    new IrJump($"0x{fallthrough:X8}")
+                });
             return true;
         }
 

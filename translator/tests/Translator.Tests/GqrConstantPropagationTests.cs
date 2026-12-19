@@ -92,7 +92,8 @@ public sealed class GqrConstantPropagationTests
         var code = new CxxLinearCodeGenerator().Emit(0x80001000, ssa,
             new FunctionAbiClassification("known_gqr", ValueRepresentation.Void),
             new RepresentationEnvironment());
-        Assert.Contains("PPC_PsqStKnownInline<0u, 2u, 0x3D043D04u>", code, StringComparison.Ordinal);
+        // f1 is held as a scalar here, so the known store takes the scalar-source helper.
+        Assert.Contains("PPC_PsqStKnownScalarInline<0u, 2u, 0x3D043D04u>", code, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -168,6 +169,31 @@ public sealed class GqrConstantPropagationTests
     }
 
     [Fact]
+    public void UnknownEntryRootsDependOnlyOnTheCallGraph()
+    {
+        IrFunction Calls(params uint[] targets) => Function(targets
+            .Select(target => (IrInstruction)new IrCall(string.Empty, $"0x{target:X8}", Array.Empty<IrValue>()))
+            .Append(new IrReturn(null))
+            .ToArray());
+        var functions = new Dictionary<uint, IrFunction>
+        {
+            [0x80001000] = Calls(),
+            [0x80002000] = Calls(0x80003000),
+            [0x80003000] = Calls(),
+            [0x80004000] = Calls(0x80005000),
+            [0x80005000] = Calls(0x80004000)
+        };
+        var summaries = functions.ToDictionary(pair => pair.Key, pair => GqrFunctionSummary.Create(pair.Value));
+        uint[] candidates = [0x80002000, 0x80003000, 0x80004000, 0x80005000];
+
+        var roots = GqrInterproceduralAnalysis.SelectUnknownEntryRoots(summaries, [0x80001000u], candidates);
+        var reversed = GqrInterproceduralAnalysis.SelectUnknownEntryRoots(summaries, [0x80001000u], candidates.Reverse());
+
+        Assert.Equal(new uint[] { 0x80001000, 0x80002000, 0x80004000 }, roots.Order());
+        Assert.Equal(roots.Order(), reversed.Order());
+    }
+
+    [Fact]
     public void InterproceduralAnalysisIntersectsConflictingCallers()
     {
         var functions = new Dictionary<uint, IrFunction>
@@ -227,6 +253,32 @@ public sealed class GqrConstantPropagationTests
         Assert.Contains(specialized.Blocks[0].Instructions,
             instruction => instruction is IrCall { Target: "PPC_PsqL" } call &&
                            call.Arguments[2].Constant == 6);
+    }
+
+    [Fact]
+    public void HelperWrittenSourceRegisterIsNotAKnownGqrValue()
+    {
+        // PPC_Lswi loads r20 through CpuContext without an IR destination; the GQR5 write after it
+        // must not take the constant r20 held before.
+        IrInstruction[] Body(params IrInstruction[] tail) => new IrInstruction[]
+        {
+            new IrAssign("r20", IrValue.Imm(0x00070007)),
+            new IrCall(string.Empty, "PPC_Lswi", new[] { IrValue.Imm(20), IrValue.Register("r4"), IrValue.Imm(4) }),
+            new IrAssign("gqr5", IrValue.Register("r20"))
+        }.Concat(tail).Append(new IrReturn(null)).ToArray();
+
+        var local = GqrConstantPropagation.Specialize(Function(Body(PsqLoad(5))));
+        Assert.Contains(local.Blocks[0].Instructions, instruction => instruction is IrCall { Target: "PPC_PsqL" });
+
+        var functions = new Dictionary<uint, IrFunction>
+        {
+            [0x80001000] = Function(Body(new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()))),
+            [0x80002000] = Function(new IrInstruction[] { PsqLoad(5), new IrReturn(null) })
+        };
+        var result = GqrInterproceduralAnalysis.Analyze(
+            functions.ToDictionary(pair => pair.Key, pair => GqrFunctionSummary.Create(pair.Value)),
+            new[] { 0x80001000u });
+        Assert.False(result.EntryConstants[0x80002000].ContainsKey("gqr5"));
     }
 
     private static IrCall PsqLoad(int index) => new("f1", "PPC_PsqL", new[] { IrValue.Register("r4"), IrValue.Imm(0), IrValue.Imm(index) });

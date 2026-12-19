@@ -1,4 +1,5 @@
 #include "controller_mapping_wizard.h"
+#include "controller_mapping_rules.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "wheel_ffb.h"
@@ -30,7 +31,8 @@ constexpr int16_t kExtremeRestZone = 24000;
 constexpr auto kCaptureDebounce = std::chrono::milliseconds(350);
 
 enum class StepKind {
-    Press,
+    Button,
+    Trigger,
     Stick,
 };
 
@@ -44,19 +46,19 @@ struct Step {
 // right GC controls through pad.cpp's "standard" defaults (Z lives on
 // rightshoulder, L/R on the trigger axes).
 constexpr std::array<Step, 16> kSteps = {{
-    {"a", "Press the button or pedal for A (accelerate / select)", StepKind::Press},
-    {"b", "Press the button or pedal for B (brake / back)", StepKind::Press},
-    {"x", "Press the button for X", StepKind::Press},
-    {"y", "Press the button for Y", StepKind::Press},
-    {"start", "Press the button for pause (Start)", StepKind::Press},
-    {"rightshoulder", "Press the button for rear view (Z)", StepKind::Press},
-    {"lefttrigger", "Press or pull the control for using items (L)", StepKind::Press},
-    {"righttrigger", "Press or pull the control for hop / drift (R)", StepKind::Press},
-    {"dpup", "Press D-pad Up", StepKind::Press},
-    {"dpdown", "Press D-pad Down", StepKind::Press},
-    {"dpleft", "Press D-pad Left", StepKind::Press},
-    {"dpright", "Press D-pad Right", StepKind::Press},
-    {"leftx", "Move the Control Stick LEFT", StepKind::Stick},
+    {"a", "Press the button or pedal for A (accelerate / select)", StepKind::Button},
+    {"b", "Press the button or pedal for B (brake / back)", StepKind::Button},
+    {"x", "Press the button for X", StepKind::Button},
+    {"y", "Press the button for Y", StepKind::Button},
+    {"start", "Press the button for pause (Start)", StepKind::Button},
+    {"rightshoulder", "Press the button for rear view (Z)", StepKind::Button},
+    {"lefttrigger", "Press or pull the control for using items (L)", StepKind::Trigger},
+    {"righttrigger", "Press or pull the control for hop / drift (R)", StepKind::Trigger},
+    {"dpup", "Press D-pad Up", StepKind::Button},
+    {"dpdown", "Press D-pad Down", StepKind::Button},
+    {"dpleft", "Press D-pad Left", StepKind::Button},
+    {"dpright", "Press D-pad Right", StepKind::Button},
+    {"leftx", "Move the wheel or Control Stick LEFT", StepKind::Stick},
     {"lefty", "Move the Control Stick UP", StepKind::Stick},
     {"rightx", "Move the C-Stick LEFT (or Skip)", StepKind::Stick},
     {"righty", "Move the C-Stick UP (or Skip)", StepKind::Stick},
@@ -64,6 +66,7 @@ constexpr std::array<Step, 16> kSteps = {{
 
 struct WizardState {
     bool active = false;
+    bool calibratingWheel = false;
     SDL_JoystickID instance = 0;
     SDL_Joystick* joystick = nullptr;
     bool ownsJoystick = false;
@@ -82,7 +85,31 @@ std::vector<std::string> g_builtinMappedGuids;
 
 constexpr const char* kWheelMappingFields =
     "a:b0,b:b2,x:b1,y:b3,rightshoulder:b7,lefttrigger:b5,righttrigger:b4,start:b9,back:b8,"
-    "dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,leftx:a0,platform:Windows,";
+    "dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,leftx:a0,";
+// Mappings SDL does not ship for this platform, from the community
+// SDL_GameControllerDB. SDL only knows the raphnet Wii Classic adapter on
+// Linux, so elsewhere it went through the wizard, which bound the analog L/R
+// axes as triggers that read half pulled at rest.
+constexpr const char* kBuiltinMappings[] = {
+#if defined(_WIN32)
+    "030000009b2800002b00000000000000,Raphnet Wii Classic Adapter,a:b1,b:b4,back:b2,dpdown:b13,dpleft:b14,dpright:b15,dpup:b12,guide:b10,leftshoulder:b6,lefttrigger:b8,leftx:a0,lefty:a1,rightshoulder:b7,righttrigger:b9,rightx:a3,righty:a4,start:b3,x:b0,y:b5,",
+    "030000009b2800002c00000000000000,Raphnet Wii Classic Adapter,a:b1,b:b4,back:b2,dpdown:b13,dpleft:b14,dpright:b15,dpup:b12,guide:b10,leftshoulder:b6,lefttrigger:b8,leftx:a0,lefty:a1,rightshoulder:b7,righttrigger:b9,rightx:a3,righty:a4,start:b3,x:b0,y:b5,",
+    "030000009b2800008000000000000000,Raphnet Wii Classic Adapter,a:b1,b:b4,back:b2,dpdown:b13,dpleft:b14,dpright:b15,dpup:b12,guide:b10,leftshoulder:b6,lefttrigger:b8,leftx:a0,lefty:a1,rightshoulder:b7,righttrigger:b9,rightx:a3,righty:a4,start:b3,x:b0,y:b5,",
+#elif defined(__APPLE__)
+    "030000009b2800008000000022020000,Raphnet Wii Classic Adapter,a:b1,b:b4,back:b2,dpdown:b13,dpleft:b14,dpright:b15,dpup:b12,guide:b10,leftshoulder:b6,lefttrigger:b8,leftx:a0,lefty:a1,rightshoulder:b7,righttrigger:b9,rightx:a3,righty:a4,start:b3,x:b0,y:b5,",
+#endif
+    nullptr,
+};
+
+bool HasBuiltinMapping(std::string_view guid) {
+    for (const char* mapping : kBuiltinMappings) {
+        if (mapping != nullptr &&
+            controller_mapping_rules::SameDeviceGuid(controller_mapping_rules::MappingGuid(mapping), guid)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 std::filesystem::path MappingDbPath() {
     return RuntimeConfigFile::ApplicationDataDirectory() / "gamecontrollerdb.txt";
@@ -144,7 +171,8 @@ void StartWizard(SDL_JoystickID instance) {
     g_wizard.acceptAfter = Clock::now() + kCaptureDebounce;
     // Keep the resting positions for the whole wizard. Sampling again after a
     // press would treat a held control as neutral and could bind its release.
-    SnapshotAxes();
+    g_wizard.calibratingWheel = wheel_ffb::IsWheelInstance(instance);
+    if (!g_wizard.calibratingWheel) SnapshotAxes();
 }
 
 std::string BuildMappingString() {
@@ -294,8 +322,8 @@ void HandleHatMotion(const SDL_JoyHatEvent& event) {
     AdvanceStep(value);
 }
 
-bool AxisBindingConflicts(const std::string& value, const std::string& axis) {
-    if (value[0] == '+' || value[0] == '-') {
+bool AxisBindingConflicts(const std::string& value, const std::string& axis, bool allowSplit) {
+    if (allowSplit && (value[0] == '+' || value[0] == '-')) {
         return BindingUsed(value) || BindingUsed(axis) || BindingUsed(axis + "~");
     }
     return BindingUsed(axis) || BindingUsed(axis + "~") || BindingUsed("+" + axis) ||
@@ -304,6 +332,8 @@ bool AxisBindingConflicts(const std::string& value, const std::string& axis) {
 
 void HandleAxisMotion(const SDL_JoyAxisEvent& event) {
     const Step& step = kSteps[g_wizard.stepIndex];
+    const bool wheel = wheel_ffb::IsWheelInstance(g_wizard.instance);
+    if (step.kind == StepKind::Button && !wheel) return;
     if (event.axis >= g_wizard.axisBaseline.size()) {
         return;
     }
@@ -314,20 +344,20 @@ void HandleAxisMotion(const SDL_JoyAxisEvent& event) {
         return;
     }
     const bool restsAtExtreme = std::abs(static_cast<int32_t>(baseline)) > kExtremeRestZone;
-    if (step.kind == StepKind::Stick && restsAtExtreme) {
+    if (wheel && step.kind == StepKind::Stick && restsAtExtreme) {
         g_wizard.status = "That control rests at an extreme, like a pedal; use the wheel or a stick";
         return;
     }
     const std::string axis = "a" + std::to_string(event.axis);
     std::string value;
-    if (step.kind == StepKind::Press && !restsAtExtreme) {
-        value = (delta < 0 ? "-" : "+") + axis;
-    } else if (step.kind == StepKind::Stick ? delta > 0 : delta < 0) {
-        value = axis + "~";
+    if (step.kind == StepKind::Stick) {
+        value = delta > 0 ? axis + "~" : axis;
+    } else if (step.kind == StepKind::Trigger) {
+        value = controller_mapping_rules::TriggerAxisBinding(event.axis, baseline, delta);
     } else {
-        value = axis;
+        value = controller_mapping_rules::PedalBinding(event.axis, delta);
     }
-    if (AxisBindingConflicts(value, axis)) {
+    if (AxisBindingConflicts(value, axis, wheel && !restsAtExtreme)) {
         g_wizard.status = "That axis is already bound";
         return;
     }
@@ -338,6 +368,12 @@ void HandleAxisMotion(const SDL_JoyAxisEvent& event) {
 } // namespace
 
 void LoadPersistedMappings() {
+    for (const char* mapping : kBuiltinMappings) {
+        if (mapping != nullptr && SDL_AddGamepadMapping(mapping) < 0) {
+            RT_LOG(RT_TAG_CONFIG) << "controller: rejected built-in mapping: " << mapping << " ("
+                                  << SDL_GetError() << ")" << std::endl;
+        }
+    }
     std::ifstream in(MappingDbPath());
     if (!in) {
         return;
@@ -349,11 +385,15 @@ void LoadPersistedMappings() {
         if (trimmed.empty() || trimmed[0] == '#') {
             continue;
         }
-        const size_t comma = trimmed.find(',');
-        if (comma != std::string::npos) {
-            g_userMappedGuids.push_back(trimmed.substr(0, comma));
+        // Built-in devices are never offered the wizard, so a line for one is
+        // an older wizard mapping; keep the built-in one instead.
+        if (HasBuiltinMapping(controller_mapping_rules::MappingGuid(trimmed))) {
+            RT_LOG(RT_TAG_CONFIG) << "gamecontrollerdb.txt: using the built-in mapping instead of: "
+                                  << trimmed << std::endl;
+            continue;
         }
         if (SDL_AddGamepadMapping(trimmed.c_str()) >= 0) {
+            g_userMappedGuids.emplace_back(controller_mapping_rules::MappingGuid(trimmed));
             ++added;
         } else {
             RT_LOG(RT_TAG_CONFIG) << "gamecontrollerdb.txt: rejected mapping: " << trimmed
@@ -377,8 +417,9 @@ void ApplyBuiltinWheelMappings() {
             continue;
         }
         const std::string guid = GuidString(ids[i]);
-        if (std::find(g_userMappedGuids.begin(), g_userMappedGuids.end(), guid) !=
-                g_userMappedGuids.end() ||
+        if (std::any_of(g_userMappedGuids.begin(), g_userMappedGuids.end(), [&](const auto& saved) {
+                return controller_mapping_rules::SameDeviceGuid(saved, guid);
+            }) ||
             std::find(g_builtinMappedGuids.begin(), g_builtinMappedGuids.end(), guid) !=
                 g_builtinMappedGuids.end()) {
             continue;
@@ -386,7 +427,8 @@ void ApplyBuiltinWheelMappings() {
         const char* rawName = SDL_GetJoystickNameForID(ids[i]);
         std::string name = rawName != nullptr ? rawName : "Racing Wheel";
         std::replace(name.begin(), name.end(), ',', ' ');
-        const std::string mapping = guid + "," + name + "," + kWheelMappingFields;
+        const std::string mapping = guid + "," + name + "," + kWheelMappingFields +
+                                    "platform:" + SDL_GetPlatform() + ",";
         if (SDL_AddGamepadMapping(mapping.c_str()) < 0) {
             RT_LOG(RT_TAG_CONFIG) << "wheel profile: rejected for " << name << ": " << SDL_GetError()
                                   << std::endl;
@@ -416,7 +458,7 @@ void HandleSdlEvent(const SDL_Event& event) {
     if (g_wizard.stepIndex >= kSteps.size()) {
         return;
     }
-    if (Clock::now() < g_wizard.acceptAfter) {
+    if (g_wizard.calibratingWheel || Clock::now() < g_wizard.acceptAfter) {
         return;
     }
     switch (event.type) {
@@ -440,36 +482,43 @@ void HandleSdlEvent(const SDL_Event& event) {
     }
 }
 
+static void DrawSetupCandidate(const SetupCandidate& candidate, const char* action, const char* hint) {
+    ImGui::PushID(static_cast<int>(candidate.id));
+    ImGui::TextUnformatted(candidate.name.c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton(action)) StartWizard(candidate.id);
+    if (hint && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hint);
+    ImGui::PopID();
+}
+
 void DrawSetupList() {
     const std::vector<SetupCandidate> candidates = CollectCandidates();
     if (candidates.empty()) {
         return;
     }
-    ImGui::SeparatorText("Controller setup");
+    bool hasWheels = false;
+    bool needsSetup = false;
+    for (const auto& candidate : candidates) {
+        if (!candidate.wheelLayout) {
+            needsSetup = true;
+            continue;
+        }
+        if (!hasWheels) ImGui::SeparatorText("Racing wheels");
+        hasWheels = true;
+        DrawSetupCandidate(candidate, "Customize", "Center the wheel and release all pedals and buttons before starting.");
+    }
+    if (!needsSetup) return;
+
+    ImGui::SeparatorText("Unrecognized controllers");
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 380.0f);
     ImGui::TextDisabled(
-        "Configure devices without a usable mapping, or customize a wheel layout "
-        "by pressing each control when asked. Center sticks and steering, and release "
-        "buttons and pedals before starting.");
+        "Set up devices without a usable mapping by pressing each control when asked. "
+        "Center sticks and steering, and release buttons and pedals before starting.");
     ImGui::PopTextWrapPos();
     for (const auto& candidate : candidates) {
-        ImGui::PushID(static_cast<int>(candidate.id));
-        ImGui::TextUnformatted(candidate.name.c_str());
-        ImGui::SameLine();
-        const char* action = candidate.wheelLayout          ? "Customize"
-                             : candidate.incompleteMapping ? "Fix mapping"
-                                                           : "Set up";
-        if (ImGui::SmallButton(action)) {
-            StartWizard(candidate.id);
-        }
-        if (ImGui::IsItemHovered()) {
-            if (candidate.wheelLayout) {
-                ImGui::SetTooltip("This wheel has a layout that you can customize");
-            } else if (candidate.incompleteMapping) {
-                ImGui::SetTooltip("SDL matched a mapping without all required stick axes");
-            }
-        }
-        ImGui::PopID();
+        if (candidate.wheelLayout) continue;
+        DrawSetupCandidate(candidate, candidate.incompleteMapping ? "Fix mapping" : "Set up",
+                           candidate.incompleteMapping ? "SDL matched a mapping without all required stick axes" : nullptr);
     }
 }
 
@@ -487,7 +536,16 @@ void Draw() {
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
         ImGui::TextUnformatted(g_wizard.deviceName.c_str());
         ImGui::Separator();
-        if (g_wizard.stepIndex < kSteps.size()) {
+        if (g_wizard.calibratingWheel) {
+            ImGui::TextWrapped("Press and release each pedal. Center the wheel and leave the pedals released.");
+            if (ImGui::Button("Continue")) {
+                SnapshotAxes();
+                g_wizard.calibratingWheel = false;
+                g_wizard.acceptAfter = Clock::now() + kCaptureDebounce;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) open = false;
+        } else if (g_wizard.stepIndex < kSteps.size()) {
             ImGui::Text("Step %d of %d", static_cast<int>(g_wizard.stepIndex + 1),
                         static_cast<int>(kSteps.size()));
             ImGui::Spacing();

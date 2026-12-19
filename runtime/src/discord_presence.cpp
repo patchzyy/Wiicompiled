@@ -1,4 +1,5 @@
 #include "discord_presence.h"
+#include "discord_presence_protocol.h"
 
 #include "runtime_log.h"
 
@@ -11,8 +12,9 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
-#include <sstream>
+#include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,6 +24,7 @@
 #endif
 #include <windows.h>
 #else
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -32,106 +35,34 @@ namespace {
 
 constexpr uint32_t kHandshakeOpcode = 0;
 constexpr uint32_t kFrameOpcode = 1;
+constexpr uint32_t kCloseOpcode = 2;
+constexpr uint32_t kPingOpcode = 3;
+constexpr uint32_t kPongOpcode = 4;
+constexpr uint32_t kMaxFrameSize = 1024 * 1024;
 constexpr size_t kMaxClientIdLength = 32;
 constexpr auto kConnectionRetryCooldown = std::chrono::seconds(1);
+
+// Wheel Wizard sets this when Discord launched it to accept an invite, so the boot-time join
+// query may wait for Discord to deliver the invite instead of finding nothing yet.
+constexpr const char* kLaunchedForJoinVariable = "WIICOMPILED_DISCORD_JOIN";
+constexpr auto kJoinPollInterval = std::chrono::milliseconds(25);
+
+long CurrentProcessId() {
+#if defined(_WIN32)
+    return static_cast<long>(::GetCurrentProcessId());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
+
+bool LaunchedForJoin() {
+    const char* value = std::getenv(kLaunchedForJoinVariable);
+    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
 
 bool IsClientId(std::string_view value) {
     return !value.empty() && value.size() <= kMaxClientIdLength &&
            std::all_of(value.begin(), value.end(), [](unsigned char ch) { return std::isdigit(ch) != 0; });
-}
-
-std::string EscapeJson(std::string_view value) {
-    std::string escaped;
-    escaped.reserve(value.size());
-    for (const unsigned char ch : value) {
-        switch (ch) {
-        case '\\': escaped += "\\\\"; break;
-        case '\"': escaped += "\\\""; break;
-        case '\b': escaped += "\\b"; break;
-        case '\f': escaped += "\\f"; break;
-        case '\n': escaped += "\\n"; break;
-        case '\r': escaped += "\\r"; break;
-        case '\t': escaped += "\\t"; break;
-        default:
-            if (ch < 0x20) {
-                static constexpr char kHex[] = "0123456789abcdef";
-                escaped += "\\u00";
-                escaped += kHex[ch >> 4];
-                escaped += kHex[ch & 0x0f];
-            } else {
-                escaped += static_cast<char>(ch);
-            }
-        }
-    }
-    return escaped;
-}
-
-void AppendJsonString(std::ostringstream& output, bool& hasValue, std::string_view key, std::string_view value) {
-    if (value.empty()) {
-        return;
-    }
-    if (hasValue) {
-        output << ',';
-    }
-    output << '\"' << key << "\":\"" << EscapeJson(value) << '\"';
-    hasValue = true;
-}
-
-std::string BuildActivityPayload(const Activity& activity) {
-    std::ostringstream json;
-    json << "{\"cmd\":\"SET_ACTIVITY\",\"nonce\":\"wiicompiled\",\"args\":{\"pid\":";
-#if defined(_WIN32)
-    json << static_cast<unsigned long>(::GetCurrentProcessId());
-#else
-    json << static_cast<long>(::getpid());
-#endif
-    json << ",\"activity\":{";
-    bool hasActivityField = false;
-    AppendJsonString(json, hasActivityField, "details", activity.details);
-    AppendJsonString(json, hasActivityField, "state", activity.state);
-    const auto appendSection = [&](std::string_view name, const auto& append) {
-        if (hasActivityField) {
-            json << ',';
-        }
-        json << '\"' << name << "\":{";
-        append();
-        json << '}';
-        hasActivityField = true;
-    };
-    const bool hasAssets = !activity.largeImageKey.empty() || !activity.largeImageText.empty() ||
-                           !activity.smallImageKey.empty() || !activity.smallImageText.empty();
-    if (hasAssets) {
-        appendSection("assets", [&] {
-            bool hasAsset = false;
-            AppendJsonString(json, hasAsset, "large_image", activity.largeImageKey);
-            AppendJsonString(json, hasAsset, "large_text", activity.largeImageText);
-            AppendJsonString(json, hasAsset, "small_image", activity.smallImageKey);
-            AppendJsonString(json, hasAsset, "small_text", activity.smallImageText);
-        });
-    }
-    if (activity.startTimestamp > 0 || activity.endTimestamp > 0) {
-        appendSection("timestamps", [&] {
-            if (activity.startTimestamp > 0) {
-                json << "\"start\":" << activity.startTimestamp;
-            }
-            if (activity.endTimestamp > 0) {
-                if (activity.startTimestamp > 0) {
-                    json << ',';
-                }
-                json << "\"end\":" << activity.endTimestamp;
-            }
-        });
-    }
-    if (activity.partySize > 0 && activity.partyMax > 0) {
-        appendSection("party", [&] {
-            json << "\"size\":[" << activity.partySize << ',' << activity.partyMax << ']';
-        });
-    }
-    if (hasActivityField) {
-        json << ',';
-    }
-    json << "\"instance\":false}}}";
-    return json.str();
 }
 
 class Client {
@@ -144,6 +75,7 @@ public:
         basicActivity_.startTimestamp = UnixSeconds();
         customClient_ = false;
         activity_ = basicActivity_;
+        launchedForJoin_ = LaunchedForJoin();
         ReconnectAndSendLocked();
     }
 
@@ -155,6 +87,11 @@ public:
         }
         if (clientId_ == clientId && connected_) {
             return;
+        }
+        if (clientId_ != clientId) {
+            // Invites belong to one Discord application.
+            join_ = {};
+            pendingJoinSecret_.clear();
         }
         customClient_ = true;
         clientId_ = clientId;
@@ -171,10 +108,51 @@ public:
         SendActivityLocked();
     }
 
+    void SetJoin(JoinInfo join) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!join.IsJoinable()) {
+            join = {};
+        }
+        if (!customClient_ || join == join_) {
+            return;
+        }
+        join_ = std::move(join);
+        // Never reconnect for an invite change: the next presence update reconnects and carries it.
+        if (connected_) {
+            SendActivityLocked();
+        }
+    }
+
+    std::string TakeJoinSecret(uint32_t waitMilliseconds) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const bool wait = waitMilliseconds != 0 && launchedForJoin_;
+        // Only the first query after a Discord launch may wait; later polls never stall the game.
+        if (waitMilliseconds != 0) {
+            launchedForJoin_ = false;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMilliseconds);
+        for (;;) {
+            // Only the Discord-launched boot query reconnects; plain polls leave that to the
+            // presence updates so a slow Discord restart never stalls gameplay.
+            if (wait && customClient_ && !connected_) {
+                ReconnectAndSendLocked();
+            }
+            PumpLocked();
+            if (!pendingJoinSecret_.empty() || !wait || std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+            lock.unlock();
+            std::this_thread::sleep_for(kJoinPollInterval);
+            lock.lock();
+        }
+        return std::exchange(pendingJoinSecret_, std::string{});
+    }
+
     void Reset() {
         std::lock_guard<std::mutex> lock(mutex_);
         customClient_ = false;
         clientId_.clear();
+        join_ = {};
         activity_ = basicActivity_;
         CloseLocked();
         ReconnectAndSendLocked();
@@ -222,6 +200,14 @@ private:
             CloseLocked();
             return;
         }
+        // Discord delivers an accepted invite (including the one it launched the game for) only to
+        // a connection of the game's own application that subscribed to it.
+        if (customClient_ &&
+            !WriteFrameLocked(kFrameOpcode, Protocol::BuildSubscribePayload("ACTIVITY_JOIN"))) {
+            RecordFailedConnectionLocked();
+            CloseLocked();
+            return;
+        }
         SendActivityLocked();
     }
 
@@ -233,7 +219,14 @@ private:
         if (ActiveClientIdLocked().empty()) {
             return;
         }
-        if (!WriteFrameLocked(kFrameOpcode, BuildActivityPayload(activity_))) {
+        // Discord answers every command; draining here keeps those replies from filling the pipe.
+        PumpLocked();
+        if (!connected_) {
+            return;
+        }
+        const JoinInfo noJoin;
+        const JoinInfo& join = customClient_ ? join_ : noJoin;
+        if (!WriteFrameLocked(kFrameOpcode, Protocol::BuildActivityPayload(activity_, join, CurrentProcessId()))) {
             RecordFailedConnectionLocked();
             CloseLocked();
         }
@@ -246,6 +239,16 @@ private:
 
     void RecordFailedConnectionLocked() {
         lastFailedConnectionAttempt_ = std::chrono::steady_clock::now();
+    }
+
+    // Polls only read a frame once all of it is buffered, so a sender stalling mid-frame never
+    // blocks the game thread. An oversized frame is let through for ReadFrameLocked to reject.
+    static bool WholeFrameBuffered(const std::array<uint8_t, 8>& header, size_t available) {
+        uint32_t size = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            size |= static_cast<uint32_t>(header[4 + i]) << (i * 8);
+        }
+        return size > kMaxFrameSize || available >= header.size() + size;
     }
 
 #if defined(_WIN32)
@@ -309,6 +312,18 @@ private:
             size -= read;
         }
         return true;
+    }
+
+    // True when a whole frame header is waiting; a broken pipe closes the connection.
+    bool FrameAvailableLocked() {
+        std::array<uint8_t, 8> header{};
+        DWORD peeked = 0;
+        DWORD available = 0;
+        if (!::PeekNamedPipe(handle_, header.data(), static_cast<DWORD>(header.size()), &peeked, &available, nullptr)) {
+            CloseLocked();
+            return false;
+        }
+        return peeked == header.size() && WholeFrameBuffered(header, available);
     }
 
     void CloseLocked() {
@@ -396,6 +411,48 @@ private:
         return true;
     }
 
+    // True when a whole frame is queued, judged by peeking the frame itself. A hung-up socket,
+    // including one that hung up mid-frame, closes the connection.
+    bool FrameAvailableLocked() {
+        pollfd descriptor{};
+        descriptor.fd = fd_;
+        short hangUpEvents = POLLHUP | POLLERR;
+#if defined(POLLRDHUP)
+        hangUpEvents |= POLLRDHUP;  // the peer shut down its write side
+#endif
+        descriptor.events = static_cast<short>(POLLIN | (hangUpEvents & ~(POLLHUP | POLLERR)));
+        if (::poll(&descriptor, 1, 0) <= 0) {
+            return false;
+        }
+        const bool hungUp = (descriptor.revents & hangUpEvents) != 0;
+        if ((descriptor.revents & POLLIN) == 0) {
+            CloseLocked();
+            return false;
+        }
+        std::array<uint8_t, 8> header{};
+        const ssize_t peekedHeader = ::recv(fd_, header.data(), header.size(), MSG_PEEK | MSG_DONTWAIT);
+        bool whole = false;
+        if (peekedHeader == static_cast<ssize_t>(header.size())) {
+            if (WholeFrameBuffered(header, 0)) {
+                whole = true;  // oversized: ReadFrameLocked rejects it
+            } else {
+                uint32_t size = 0;
+                for (size_t i = 0; i < 4; ++i) {
+                    size |= static_cast<uint32_t>(header[4 + i]) << (i * 8);
+                }
+                peekBuffer_.resize(header.size() + size);
+                const ssize_t peeked = ::recv(fd_, peekBuffer_.data(), peekBuffer_.size(), MSG_PEEK | MSG_DONTWAIT);
+                whole = peeked == static_cast<ssize_t>(peekBuffer_.size());
+            }
+        }
+        if (!whole && (hungUp || peekedHeader == 0)) {
+            CloseLocked();
+        }
+        return whole;
+    }
+
+    std::vector<uint8_t> peekBuffer_;
+
     void CloseLocked() {
         if (fd_ >= 0) {
             ::close(fd_);
@@ -407,26 +464,65 @@ private:
     int fd_ = -1;
 #endif
 
-    bool ReadReadyLocked() {
+    bool ReadFrameLocked(uint32_t& opcode, std::string& payload) {
         std::array<uint8_t, 8> header{};
         if (!ReadAllLocked(header.data(), header.size())) {
             return false;
         }
-        uint32_t opcode = 0;
+        opcode = 0;
         uint32_t size = 0;
         for (size_t i = 0; i < 4; ++i) {
             opcode |= static_cast<uint32_t>(header[i]) << (i * 8);
             size |= static_cast<uint32_t>(header[4 + i]) << (i * 8);
         }
-        if (opcode != kFrameOpcode || size > 1024 * 1024) {
+        if (size > kMaxFrameSize) {
             return false;
         }
-        std::vector<uint8_t> payload(size);
-        if (!ReadAllLocked(payload.data(), payload.size())) {
-            return false;
+        payload.assign(size, '\0');
+        return ReadAllLocked(reinterpret_cast<uint8_t*>(payload.data()), payload.size());
+    }
+
+    bool ReadReadyLocked() {
+        uint32_t opcode = 0;
+        std::string payload;
+        return ReadFrameLocked(opcode, payload) && opcode == kFrameOpcode &&
+               payload.find("\"evt\":\"READY\"") != std::string::npos;
+    }
+
+    // Handles everything Discord sent since the last call: command replies, pings, a close and
+    // accepted invites. Never blocks waiting for a frame that has not started arriving.
+    void PumpLocked() {
+        while (connected_ && FrameAvailableLocked()) {
+            uint32_t opcode = 0;
+            std::string payload;
+            if (!ReadFrameLocked(opcode, payload)) {
+                CloseLocked();
+                return;
+            }
+            switch (opcode) {
+            case kFrameOpcode:
+                if (auto secret = Protocol::ExtractActivityJoinSecret(payload)) {
+                    RT_LOG(RT_TAG_RUNTIME) << "Discord invite accepted" << std::endl;
+                    pendingJoinSecret_ = std::move(*secret);
+                } else if (payload.find("\"evt\":\"ERROR\"") != std::string::npos) {
+                    RT_LOG(RT_TAG_RUNTIME) << "Discord RPC error: " << payload.substr(0, 512) << std::endl;
+                }
+                break;
+            case kPingOpcode:
+                if (!WriteFrameLocked(kPongOpcode, payload)) {
+                    CloseLocked();
+                    return;
+                }
+                break;
+            case kCloseOpcode:
+                RT_LOG(RT_TAG_RUNTIME) << "Discord closed the RPC connection: " << payload.substr(0, 512) << std::endl;
+                RecordFailedConnectionLocked();
+                CloseLocked();
+                return;
+            default:
+                break;
+            }
         }
-        const std::string_view json(reinterpret_cast<const char*>(payload.data()), payload.size());
-        return json.find("\"evt\":\"READY\"") != std::string_view::npos;
     }
 
     std::mutex mutex_;
@@ -437,6 +533,9 @@ private:
     std::string clientId_;
     Activity basicActivity_;
     Activity activity_;
+    JoinInfo join_;
+    std::string pendingJoinSecret_;
+    bool launchedForJoin_ = false;
 };
 
 Client g_client;
@@ -453,6 +552,14 @@ void SetClient(const std::string& clientId) {
 
 void SetActivity(Activity activity) {
     g_client.SetActivity(std::move(activity));
+}
+
+void SetJoin(JoinInfo join) {
+    g_client.SetJoin(std::move(join));
+}
+
+std::string TakeJoinSecret(uint32_t waitMilliseconds) {
+    return g_client.TakeJoinSecret(waitMilliseconds);
 }
 
 void Reset() {

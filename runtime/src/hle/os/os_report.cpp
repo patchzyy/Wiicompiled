@@ -17,6 +17,7 @@
 // safely return const char* pointers that remain valid for the duration of a
 // single OSReport call. OS__Report will clear this each time it's invoked.
 static thread_local std::vector<std::string> g_guest_string_cache;
+thread_local std::string g_layoutPanicControl;
 
 // Forward declaration for the helper used by the formatter.
 static const char* GetGuestString(uint32_t guestAddr);
@@ -103,6 +104,9 @@ static void HLE_LogOSReport(CpuContext* cpu, const char* fmt)
         [&state]() { return NextOsReportU64(state); },
         [&state]() { return NextOsReportDouble(state); },
         [](uint32_t address) { return ReadGuestStringForReport(address); });
+
+    if (buffer.find("LinkList.h:573 Panic:") != std::string::npos)
+        g_layoutPanicControl = SystemBridge::LayoutPanicControl(cpu);
 
     // nw4r warnings arrive as "<file>:<line> Warning:" plus a bare newline, so
     // consecutive identical messages never land back to back. Blank lines are

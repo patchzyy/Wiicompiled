@@ -52,6 +52,45 @@ public class GqrPrologueHoistingCodeGenTests
     }
 
     [Fact]
+    public void RepeatedFloatPairsUseOneEntryTestAndKeepTheQuantizedFallback()
+    {
+        var code = Emit(Function("float_pairs",
+            PsqLoad(0), PsqStore(0), PsqLoad(0), new IrReturn(null)));
+
+        Assert.Contains("if (ctx->gqr[0u] == 0x00000000u)", code);
+        Assert.Contains("float_pairs_gqr_impl<true>(ctx);", code);
+        Assert.Contains("float_pairs_gqr_impl<false>(ctx);", code);
+        Assert.Contains("PPC_PsqLKnownInline<0u, 0u, 0x00000000u>", code);
+        Assert.Contains("PPC_PsqStGqrInline<0u, 0u>(ctx, mkw_gqr0,", code);
+    }
+
+    [Fact]
+    public void ChangingGqrZeroPreventsEntrySpecialization()
+    {
+        var code = Emit(Function("changed",
+            PsqLoad(0), PsqLoad(0), PsqStore(0),
+            new IrAssign("gqr0", IrValue.Register("r6")), PsqStore(0), new IrReturn(null)));
+
+        Assert.DoesNotContain("_gqr_impl", code);
+        Assert.Equal(2, CountOccurrences(code, "mkw_gqr0 = ctx->gqr[0];"));
+    }
+
+    [Fact]
+    public void HelperThatCanChangeGqrZeroPreventsEntrySpecialization()
+    {
+        foreach (var helper in new[]
+        {
+            new IrCall(string.Empty, "PPC_WriteSpr", [IrValue.Imm(912), IrValue.Register("r5")]),
+            new IrCall(string.Empty, "Fiber_YieldToScheduler", [])
+        })
+        {
+            var code = Emit(Function("changed", PsqLoad(0), helper, PsqLoad(0), PsqStore(0), new IrReturn(null)));
+            Assert.DoesNotContain("_gqr_impl", code);
+            Assert.Equal(2, CountOccurrences(code, "mkw_gqr0 = ctx->gqr[0];"));
+        }
+    }
+
+    [Fact]
     public void EachUsedIndexGetsItsOwnLocalAndUnusedIndicesGetNone()
     {
         var code = Emit(Function("two_indices",
@@ -252,6 +291,35 @@ public class GqrPrologueHoistingCodeGenTests
 
         Assert.DoesNotContain("_gqr_impl", code, StringComparison.Ordinal);
         Assert.Contains("const bool gqr_entry_5_00070007", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ResolvedPsqAccessesUseHoistedGqrHelpers()
+    {
+        var code = Emit(Function("resolved_hoisted",
+            new IrResolveGuestMemoryRange("guest_range_0", IrValue.Register("r4"), 0, 16, true, true),
+            new IrResolvedPsqLoad("f1", "guest_range_0", IrValue.Register("r4"), 0, 0, 2, null),
+            new IrResolvedPsqStore("guest_range_0", IrValue.Register("r4"), 8, IrValue.Register("f1"), 0, 2, null),
+            new IrReturn(null)));
+
+        Assert.Contains("[[maybe_unused]] uint32_t mkw_gqr2 = ctx->gqr[2];", code, StringComparison.Ordinal);
+        Assert.Equal(1, CountOccurrences(code, "ctx->gqr[2]"));
+        Assert.Contains("PPC_PsqLResolvedGqrInline<0u, 2u>(ctx, mkw_gqr2, guest_range_0, 0u,", code, StringComparison.Ordinal);
+        Assert.Contains("PPC_PsqStResolvedGqrInline<0u, 2u>(ctx, mkw_gqr2, guest_range_0, 8u,", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("PPC_PsqLResolvedInline<", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("PPC_PsqStResolvedInline<", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PsMrDoesNotReloadHoistedGqr()
+    {
+        var code = Emit(Function("ps_mr_pure",
+            PsqLoad(3),
+            new IrCall("f2", "PPC_PsMr", [IrValue.Register("f1")]),
+            PsqLoad(3),
+            new IrReturn(null)));
+
+        Assert.Equal(1, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
     }
 
     private static int CountOccurrences(string text, string value)

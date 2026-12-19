@@ -179,7 +179,8 @@ public static class FileSystemUtilities
     /// <summary>
     /// Writes a file so that a reader only ever sees the old contents or the new ones: the bytes go
     /// to a sibling temporary and are renamed over the destination, which is atomic on NTFS.
-    /// Interrupting the write leaves the temporary behind, never a truncated document.
+    /// Interrupting the write leaves the temporary behind, never a truncated document. The bytes
+    /// reach the disk before the rename, so a power loss cannot publish a file of zeros.
     /// </summary>
     public static void WriteAtomic(string path, byte[] contents)
     {
@@ -187,7 +188,11 @@ public static class FileSystemUtilities
         var temporary = path + $".tmp-{Guid.NewGuid():N}";
         try
         {
-            File.WriteAllBytes(temporary, contents);
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(contents);
+                stream.Flush(flushToDisk: true);
+            }
             File.Move(temporary, path, overwrite: true);
         }
         finally
@@ -205,7 +210,7 @@ public static class FileSystemUtilities
     /// </summary>
     public static void EnsureFreeSpace(string path, long required, string operationDescription)
     {
-        var root = Path.GetPathRoot(path)
+        var root = (OperatingSystem.IsWindows() ? Path.GetPathRoot(path) : NearestExistingDirectory(path))
                    ?? throw new InvalidOperationException(
                        "The installation directory is not on a local drive.");
         var drive = new DriveInfo(root);
@@ -217,6 +222,40 @@ public static class FileSystemUtilities
                 $"Not enough free space on {root}. {operationDescription} needs approximately " +
                 $"{FormatGiB(required)} free, but only {FormatGiB(drive.AvailableFreeSpace)} is available.");
         }
+    }
+
+    /// <summary>
+    /// The closest existing directory at or above <paramref name="path"/>. Unix has one root, so the root says
+    /// nothing about the filesystem the folder lives on; DriveInfo queries the filesystem of any existing path,
+    /// following symlinks, so a data folder linked to another drive is measured on that drive.
+    /// </summary>
+    private static string NearestExistingDirectory(string path)
+    {
+        var directory = new DirectoryInfo(Path.GetFullPath(path));
+        while (!directory.Exists && directory.Parent is { } parent)
+            directory = parent;
+        return directory.FullName;
+    }
+
+    /// <summary>Total size of the regular files under <paramref name="directory"/>, 0 when it does not exist.</summary>
+    public static long DirectorySize(string directory)
+    {
+        // A linked root may sit on another filesystem and a clean build removes only the link.
+        var root = new DirectoryInfo(directory);
+        if (!root.Exists || root.LinkTarget is not null) return 0;
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.ReparsePoint
+        };
+        long total = 0;
+        foreach (var file in root.EnumerateFiles("*", options))
+        {
+            try { total += file.Length; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        return total;
     }
 
     private static string FormatGiB(long bytes) => $"{bytes / (1024d * 1024 * 1024):0.0} GiB";

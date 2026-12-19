@@ -28,6 +28,7 @@ workspace=$(cd "$script_dir/.." && pwd)
 llvm_version=22.1.8
 cmake_version=4.3.3
 ninja_version=1.13.2
+libstdcxx_deb_version=12.3.0-1ubuntu1~22.04.5
 destination="$script_dir/artifacts/portable-tools"
 arch=""
 
@@ -41,10 +42,23 @@ Usage: prepare-portable-tools.sh --arch {x86_64|aarch64} [--destination DIR]
 EOF
 }
 
+# Same guard as Prepare-NativePrebuilt.sh: a value-taking option must not swallow a missing,
+# empty, or option-like value (issue #274).
+require_value() {
+    if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "prepare-portable-tools.sh: $1 requires a value" >&2
+        exit 1
+    fi
+    if [[ "$2" == --* || "$2" == -h ]]; then
+        echo "prepare-portable-tools.sh: $1 requires a value; \"$2\" looks like another option" >&2
+        exit 1
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --arch) arch=$2; shift 2 ;;
-        --destination) destination=$2; shift 2 ;;
+        --arch) require_value "$@"; arch=$2; shift 2 ;;
+        --destination) require_value "$@"; destination=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "prepare-portable-tools.sh: unknown argument: $1" >&2; exit 1 ;;
     esac
@@ -56,13 +70,17 @@ case "$arch" in
             cmake_release_arch=x86_64
             cmake_sha256=927b2368a946c37269c3a66225ab00544e756459cdd0b5d0da438694fb9ff802
             ninja_asset=ninja-linux.zip
-            ninja_sha256=5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6 ;;
+            ninja_sha256=5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6
+            libstdcxx_deb_arch=amd64; multiarch=x86_64-linux-gnu
+            libstdcxx_sha256=78d0de2a1d16c85bd6943e0768881b4569787516fb5b5867c9b60867c43802ea ;;
     aarch64) llvm_release_arch=ARM64; target_triple=aarch64-unknown-linux-gnu
             llvm_release_sha256=d431eff9f064c86ee7c4c94af570a8f74fcccd1f74c6f0da3af32ce34a1e1b05
             cmake_release_arch=aarch64
             cmake_sha256=9ea38356dbd3e32e51029a3e09a0f2f8e117ef4fbcaad7a21ffb36409bbd5cb4
             ninja_asset=ninja-linux-aarch64.zip
-            ninja_sha256=fd2cacc8050a7f12a16a2e48f9e06fca5c14fc4c2bee2babb67b58be17a607fc ;;
+            ninja_sha256=fd2cacc8050a7f12a16a2e48f9e06fca5c14fc4c2bee2babb67b58be17a607fc
+            libstdcxx_deb_arch=arm64; multiarch=aarch64-linux-gnu
+            libstdcxx_sha256=058bd995a957bee576acfe759840bb9addba6667eaf2f3ead8a2edf2837c4832 ;;
     *) echo "prepare-portable-tools.sh: --arch must be x86_64 or aarch64" >&2; usage; exit 1 ;;
 esac
 
@@ -91,7 +109,8 @@ download_verified() {
     mv "$tmp" "$dest"
 }
 
-if [[ -x "$toolchain_dir/bin/clang" && -x "$toolchain_dir/bin/ninja" && -x "$toolchain_dir/bin/cmake" ]]; then
+if [[ -x "$toolchain_dir/bin/clang" && -x "$toolchain_dir/bin/ninja" && -x "$toolchain_dir/bin/cmake" \
+      && -f "$toolchain_dir/libstdc++/lib/libstdc++.so" ]]; then
     echo "prepare-portable-tools.sh: reusing existing toolchain at $toolchain_dir"
     exit 0
 fi
@@ -154,6 +173,25 @@ cp -a "$src/lib/$target_triple"/libc++.so* "$src/lib/$target_triple"/libc++abi.s
 
 rm -rf "$extract_root"
 
+# --- libstdc++ headers, for hosts that ship only the libstdc++ runtime ---
+# Immutable distros such as Bazzite have no libstdc++ development package, and the native prebuilt
+# package is compiled against libstdc++, so libc++ is no substitute there. local-build.sh falls back
+# to these headers (GCC 12 from Ubuntu 22.04, the release the AppImage is built on) and links the
+# host's own libstdc++.so.6 through the linker script below.
+libstdcxx_deb_name="libstdc++-12-dev_${libstdcxx_deb_version}_$libstdcxx_deb_arch.deb"
+libstdcxx_deb="$downloads/$libstdcxx_deb_name"
+download_verified "$libstdcxx_deb" \
+    "https://launchpad.net/ubuntu/+archive/primary/+files/$libstdcxx_deb_name" \
+    "$libstdcxx_sha256"
+libstdcxx_extract_root="$script_dir/artifacts/.extract-libstdcxx-$arch"
+rm -rf "$libstdcxx_extract_root"
+mkdir -p "$libstdcxx_extract_root" "$work/libstdc++/include" "$work/libstdc++/lib"
+ar p "$libstdcxx_deb" data.tar.zst | tar --zstd -x -C "$libstdcxx_extract_root" ./usr/include
+cp -a "$libstdcxx_extract_root/usr/include/c++/12" "$work/libstdc++/include/c++"
+cp -a "$libstdcxx_extract_root/usr/include/$multiarch/c++/12" "$work/libstdc++/include/target"
+printf 'INPUT(libstdc++.so.6)\n' > "$work/libstdc++/lib/libstdc++.so"
+rm -rf "$libstdcxx_extract_root"
+
 # --- cmake, pruned from the official Kitware release ---
 
 cmake_share_version=${cmake_version%.*}
@@ -203,6 +241,10 @@ CMake $cmake_version
 Ninja $ninja_version
   https://github.com/ninja-build/ninja
   Apache License 2.0
+
+libstdc++ headers from GCC 12 (Ubuntu libstdc++-12-dev $libstdcxx_deb_version)
+  https://launchpad.net/ubuntu/+source/gcc-12
+  GNU General Public License v3 with the GCC Runtime Library Exception
 EOF
 
 echo "prepare-portable-tools.sh: testing the toolchain..."
@@ -219,6 +261,9 @@ int main() {
 }
 EOF
 "$work/bin/clang++" -std=c++20 -fuse-ld=lld "$test_dir/t.cpp" -o "$test_dir/t"
+"$test_dir/t"
+"$work/bin/clang++" -std=c++20 -fuse-ld=lld -stdlib++-isystem "$work/libstdc++/include/c++" \
+    -stdlib++-isystem "$work/libstdc++/include/target" -L"$work/libstdc++/lib" "$test_dir/t.cpp" -o "$test_dir/t"
 "$test_dir/t"
 
 # Also exercised together through CMake+Ninja, exactly how local-build.sh drives them - a plain

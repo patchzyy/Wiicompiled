@@ -1,7 +1,9 @@
 #include "runtime_config.h"
 
 #include <iostream>
+#include <optional>
 #include <sstream>
+#include <string>
 
 namespace {
 bool Require(bool value, const char* message) {
@@ -11,9 +13,66 @@ bool Require(bool value, const char* message) {
     }
     return true;
 }
+std::optional<toml::ordered_value> Update(const std::string& original, const char* section, const char* key,
+                                          const char* value, std::string* text = nullptr) {
+    const auto updated = RuntimeConfigFile::UpdateSettingText(original, section, key, value);
+    if (!updated) return std::nullopt;
+    if (text) *text = *updated;
+    return toml::parse_str<toml::ordered_type_config>(*updated);
+}
+bool SetsFps(const std::string& original, const char* message) {
+    const auto document = Update(original, "video", "show_fps", "true");
+    return Require(document && document->at("video").at("show_fps").as_boolean() &&
+                       document->at("video").as_table().size() == 1,
+                   message);
+}
+bool SetsOffset(const std::string& original, const char* message) {
+    const auto document = Update(original, "controller.wii_accel_offsets", "x", "0.5");
+    return Require(document && document->at("controller").at("wii_accel_offsets").at("x").as_floating() == 0.5,
+                   message);
+}
 } // namespace
 
 int main() {
+    {
+        std::istringstream input("[video]\nframe_interpolation_fps = 240\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp240.toml");
+        if (!Require(config.frameInterpolationFps == std::optional<uint32_t>{240u},
+                     "240 FPS frame interpolation setting was not loaded")) return 1;
+    }
+    for (const uint32_t fps : {300u, 360u}) {
+        std::istringstream input("[video]\nframe_interpolation_fps = " + std::to_string(fps) + "\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp_high.toml");
+        if (!Require(config.frameInterpolationFps == std::optional<uint32_t>{fps},
+                     "300/360 FPS frame interpolation setting was not loaded")) return 1;
+    }
+    {
+        // Only the listed targets are valid; anything between them is dropped.
+        std::istringstream input("[video]\nframe_interpolation_fps = 270\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp_bad.toml");
+        if (!Require(!config.frameInterpolationFps, "unsupported frame interpolation rate was accepted")) return 1;
+    }
+    {
+        std::istringstream input("[video]\ndebug_overlay = true\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "debug_overlay.toml");
+        if (!Require(config.debugOverlay == std::optional<bool>{true}, "debug overlay setting was not loaded")) return 1;
+    }
+    {
+        std::istringstream input("[video]\ndebug_overlay = \"yes\"\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "debug_overlay_bad.toml");
+        if (!Require(!config.debugOverlay, "invalid debug overlay setting was accepted")) return 1;
+    }
+    {
+        std::istringstream input("[video]\ndebug_options = true\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "debug_options.toml");
+        if (!Require(config.debugOptions == std::optional<bool>{true}, "debug options flag was not loaded")) return 1;
+    }
+    {
+        // Hidden by default: the flag is absent unless hand-edited in.
+        std::istringstream input("[video]\ndebug_overlay = true\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "debug_options_absent.toml");
+        if (!Require(!config.debugOptions, "debug options flag appeared without being set")) return 1;
+    }
     {
         std::istringstream input("[video]\nmetalfx_spatial_upscaling = true\n");
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "enabled.toml");
@@ -31,5 +90,130 @@ int main() {
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "invalid.toml");
         if (!Require(!config.metalFxSpatialUpscaling, "invalid MetalFX setting was accepted")) return 1;
     }
+    {
+        std::istringstream input("[video]\nwidescreen = false\nforce_16_9 = true\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "legacy.toml");
+        if (!Require(config.forceAspect == std::optional<bool>{true} &&
+                         config.widescreen == std::optional<bool>{true} && config.legacyForceAspect,
+                     "legacy force_16_9 did not force a 16:9 game")) return 1;
+    }
+    {
+        std::istringstream input("[video]\nwidescreen = false\nforce_aspect = true\nforce_16_9 = true\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "migrated.toml");
+        if (!Require(config.forceAspect == std::optional<bool>{true} &&
+                         config.widescreen == std::optional<bool>{false} && !config.legacyForceAspect,
+                     "legacy force_16_9 overrode force_aspect")) return 1;
+    }
+    {
+        std::istringstream input("[ffb]\nenabled = false\nstrength = 42\nspring = 'high'\n"
+                                 "[controller]\naccelerator_axis = 4\nbrake_axis = 5\nsteering_sensitivity = 200\n"
+                                 "accelerator_inverted = true\nbrake_inverted = 1\n");
+        const auto config = RuntimeConfigFile::ParseConfig(input, "wheel.toml");
+        if (!Require(config.ffbEnabled == false && config.ffbStrength == 42 && !config.ffbSpring &&
+                         config.acceleratorAxis == 4 && config.brakeAxis == 5 && config.steeringSensitivity == 200 &&
+                         config.acceleratorInverted == true && !config.brakeInverted,
+                     "wheel settings were not loaded independently")) return 1;
+        std::istringstream automatic("[controller]\naccelerator_inverted = 'auto'\nbrake_inverted = false\n");
+        const auto directions = RuntimeConfigFile::ParseConfig(automatic, "wheel.toml");
+        if (!Require(!directions.acceleratorInverted && directions.brakeInverted == false,
+                     "automatic direction must differ from explicit negative travel")) return 1;
+    }
+    {
+        std::istringstream input("[controller]\nmotion_trick = true\nmotion_trick_sensitivity = 5\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "motion.toml");
+        if (!Require(config.motionTrick == std::optional<bool>{true} &&
+                         config.motionTrickSensitivity == std::optional<int32_t>{5},
+                     "shake to trick settings were not loaded")) return 1;
+    }
+    {
+        std::istringstream input("[controller]\nmotion_trick_sensitivity = 9\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "motion-range.toml");
+        if (!Require(!config.motionTrick && !config.motionTrickSensitivity,
+                     "out of range shake to trick sensitivity was accepted")) return 1;
+    }
+    {
+        std::istringstream input("[controller]\nsteam_input_override = false\nsteam_input_app_id = 1234\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "steam.toml");
+        if (!Require(config.steamInputOverride == std::optional<bool>{false} &&
+                         config.steamInputAppId == std::optional<uint32_t>{1234},
+                     "Steam Input settings were not loaded")) return 1;
+    }
+    {
+        std::istringstream input("[controller]\nsteam_input_app_id = 0\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "steam-zero.toml");
+        if (!Require(!config.steamInputAppId, "zero Steam Input app id was accepted")) return 1;
+    }
+    if (!SetsFps("[video]\nshow_fps = false\n", "bare key was not replaced")) return 1;
+    if (!SetsFps("[video]\n\"show_fps\" = false\n", "basic-quoted key was not replaced")) return 1;
+    if (!SetsFps("[video]\n'show_fps'=false\n", "literal-quoted key was not replaced")) return 1;
+    if (!SetsFps("[video]\n\"show\\u005Ffps\" = false\n", "escaped key was not replaced")) return 1;
+    if (!SetsFps("[\"video\"]\n  show_fps = false\n", "quoted table header was not matched")) return 1;
+    if (!SetsFps("[video]\nshow_fps = [\n  1,\n]\n", "multi-line value was not replaced")) return 1;
+    if (!SetsFps("[video]\n", "missing key was not created")) return 1;
+    if (!SetsFps("", "missing table was not created")) return 1;
+    {
+        std::string text;
+        const auto document = Update("# top\nfoo = 1\n\n[video]\nzzz = 2 # keep\nshow_fps = false # note\naaa = 3\n\n"
+                                     "[audio]\nshow_fps = 1\n",
+                                     "video", "show_fps", "true", &text);
+        if (!Require(document && document->at("foo").as_integer() == 1 &&
+                         document->at("audio").at("show_fps").as_integer() == 1 &&
+                         document->at("video").at("zzz").as_integer() == 2 &&
+                         document->at("video").at("aaa").as_integer() == 3 &&
+                         document->at("video").at("show_fps").as_boolean(),
+                     "unrelated settings were not preserved")) return 1;
+        const size_t zzz = text.find("zzz"), fps = text.find("show_fps"), aaa = text.find("aaa");
+        if (!Require(text.find("# top") != std::string::npos && text.find("# keep") != std::string::npos &&
+                         text.find("# note") != std::string::npos && zzz < fps && fps < aaa,
+                     "comments or key order were not preserved")) return 1;
+    }
+    if (!Require(!RuntimeConfigFile::UpdateSettingText("[video]\nshow_fps = 1\nshow_fps = 2\n", "video", "show_fps", "true"),
+                 "a document with a duplicate key was rewritten")) return 1;
+    if (!Require(!RuntimeConfigFile::UpdateSettingText("[video\nshow_fps = 1\n", "video", "show_fps", "true"),
+                 "an unparseable document was rewritten")) return 1;
+    if (!SetsOffset("[controller]\nrumble = true\n\n[controller.wii_accel_offsets]\nx = 0.1\ny = 2\n",
+                    "key in an existing nested table was not replaced")) return 1;
+    if (!SetsOffset("[controller.wii_accel_offsets]\ny = 2\n", "key was not added to a nested table")) return 1;
+    if (!SetsOffset("[controller]\nrumble = true\n", "missing nested table was not created")) return 1;
+    if (!SetsOffset("[controller.\"wii_accel_offsets\"]\nx = 0.1\n", "quoted nested header was not matched")) return 1;
+    if (!SetsOffset("[controller]\nwii_accel_offsets.y = 2\n", "dotted-key table was not extended")) return 1;
+    if (!SetsOffset("controller.wii_accel_offsets.y = 2\n", "root-level dotted table was not extended")) return 1;
+    if (!Require(!RuntimeConfigFile::UpdateSettingText("controller = \"custom\"\n", "controller.wii_accel_offsets",
+                                                       "x", "0.5"),
+                 "a scalar was replaced by a table")) return 1;
+    {
+        const auto document = Update("[video.advanced]\nfoo = 1\n", "video", "show_fps", "true");
+        if (!Require(document && document->at("video").at("show_fps").as_boolean() &&
+                         document->at("video").at("advanced").at("foo").as_integer() == 1,
+                     "key was not added to an implicit table")) return 1;
+    }
+    {
+        std::istringstream input("[controller]\na_1 = \"south\"\nright_4 = \"east\"\nl_2 = \"west\"\n"
+                                 "a_0 = \"north\"\na_5 = \"north\"\nnotabutton_1 = \"south\"\n"
+                                 "a_x = \"south\"\na_3 = 1\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "ports.toml");
+        if (!Require(config.controllerPortButtons[0][0] == std::optional<std::string>{"south"} &&
+                         config.controllerPortButtons[3][11] == std::optional<std::string>{"east"} &&
+                         config.controllerPortButtons[1][6] == std::optional<std::string>{"west"},
+                     "valid per-port button overrides were not loaded")) return 1;
+        size_t setCount = 0;
+        for (const auto& portButtons : config.controllerPortButtons)
+            for (const auto& button : portButtons)
+                if (button) ++setCount;
+        if (!Require(setCount == 3, "out-of-range, non-string, or unknown per-port keys were accepted")) return 1;
+    }
+    {
+        std::istringstream input("[controller]\na = \"west\"\na_1 = \"south\"\nb_2 = \"east\"\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "ports-fallback.toml");
+        if (!Require(config.controllerButtons[0] == std::optional<std::string>{"west"} &&
+                         config.controllerPortButtons[0][0] == std::optional<std::string>{"south"} &&
+                         config.controllerPortButtons[1][1] == std::optional<std::string>{"east"},
+                     "shared and per-port button bindings were not kept apart")) return 1;
+    }
+    if (!Require(RuntimeConfigFile::PortControllerButtonKey(0, 0) == "a_1" &&
+                     RuntimeConfigFile::PortControllerButtonKey(3, 11) == "right_4" &&
+                     RuntimeConfigFile::PortControllerButtonKey(4, 0).empty() &&
+                     RuntimeConfigFile::PortControllerButtonKey(0, 12).empty(),
+                 "per-port button key layout is wrong")) return 1;
     return 0;
 }

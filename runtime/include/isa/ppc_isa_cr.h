@@ -3,19 +3,21 @@
 #include <cmath>
 #include <cstdint>
 
-inline void SetCRResident(uint32_t& cr, uint32_t xer, int field, int32_t a, int32_t b) noexcept {
-    uint32_t value = (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u) | ((xer >> 31) & 1u);
+inline void SetCRResident(uint32_t& cr, uint32_t xer, int field, uint32_t comparison) noexcept {
+    const uint32_t value = comparison | (xer >> 31);
     const int shift = (7 - field) * 4;
     cr = (cr & ~(0xFu << shift)) | (value << shift);
+}
+inline void SetCRResident(uint32_t& cr, uint32_t xer, int field, int32_t a, int32_t b) noexcept {
+    SetCRResident(cr, xer, field, a < b ? 8u : a > b ? 4u : 2u);
 }
 inline void SetCRResident(uint32_t& cr, uint32_t xer, int field, uint32_t a, uint32_t b) noexcept {
-    uint32_t value = (a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u) | ((xer >> 31) & 1u);
-    const int shift = (7 - field) * 4;
-    cr = (cr & ~(0xFu << shift)) | (value << shift);
+    SetCRResident(cr, xer, field, a < b ? 8u : a > b ? 4u : 2u);
 }
+// Keep all tests in the same operand order so one host compare supplies the flags.
 inline void SetCRFloatResident(uint32_t& cr, int field, double a, double b) noexcept {
-    uint32_t value = (std::isnan(a) || std::isnan(b)) ? 0x1u :
-        ((a < b ? 0x8u : 0u) | (a > b ? 0x4u : 0u) | (a == b ? 0x2u : 0u));
+    const uint32_t value = b >= a ? (b > a ? 0x8u : 0x2u) :
+                                    (__builtin_isunordered(b, a) ? 0x1u : 0x4u);
     const int shift = (7 - field) * 4;
     cr = (cr & ~(0xFu << shift)) | (value << shift);
 }
@@ -46,7 +48,7 @@ inline uint32_t PpcCrLogicalResident(
         case 3: result = ~(a & b) & 1u; break;
         case 4: result = a & b; break;
         case 5: result = ~(a ^ b) & 1u; break;
-        case 6: result = (~a & 1u) | b; break;
+        case 6: result = a | (~b & 1u); break;
         case 7: result = a | b; break;
     }
     return PpcCrSetBitResident(cr, bt, result);

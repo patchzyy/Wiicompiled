@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using Translator.Core.Analysis;
 using Translator.Core.Analysis.Representation;
 using Translator.Core.Analysis.Ssa;
@@ -21,17 +22,27 @@ public sealed partial class CxxLinearCodeGenerator
         LessOrEqual
     }
 
+    internal enum FusedCrMaterializeEdge
+    {
+        None,
+        True,
+        False,
+        Both,
+        Original
+    }
+
     /// <summary>
-    /// A compare whose only consumer is the branch that terminates the same
-    /// block. The branch emits the C++ comparison directly and the CR field is
-    /// never materialized.
+    /// The branch tests the operands directly. A live CR field can be packed
+    /// on the edges that need it or at the original compare.
     /// </summary>
     internal sealed record FusedCompare(
         IrValue Left,
         IrValue Right,
         bool IsUnsigned,
         bool IsFloat,
-        FusedComparison Comparison);
+        FusedComparison Comparison,
+        FusedCrMaterializeEdge MaterializeOn = FusedCrMaterializeEdge.None,
+        IrSetCrField? SourceCompare = null);
 
     /// <summary>
     /// Everything the body emitter needs to drop condition-flag work: the
@@ -40,7 +51,8 @@ public sealed partial class CxxLinearCodeGenerator
     /// </summary>
     internal sealed record FlagElisionPlan(
         IReadOnlySet<(string Block, int Index)> SuppressedInstructions,
-        IReadOnlyDictionary<string, FusedCompare> FusedBranches)
+        IReadOnlyDictionary<string, FusedCompare> FusedBranches,
+        IReadOnlySet<(string Block, int Index)>? SplitCompares = null)
     {
         public static FlagElisionPlan Empty { get; } = new(
             new HashSet<(string, int)>(),
@@ -118,6 +130,7 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         var suppressed = new HashSet<(string Block, int Index)>();
+        HashSet<(string Block, int Index)>? splitCompares = null;
         var fused = new Dictionary<string, FusedCompare>(StringComparer.OrdinalIgnoreCase);
 
         {
@@ -129,13 +142,19 @@ public sealed partial class CxxLinearCodeGenerator
                 foreach (var block in function.Blocks)
                 {
                     if (!TryPlanCompareBranchFusion(
-                            function, cfg, block, liveness.LiveOut[block.Label], types,
+                            function, cfg, block, liveness, types,
                             out var compare, out var compareBlock, out var compareIndex))
                     {
                         continue;
                     }
 
                     fused[block.Label] = compare!;
+                    if (compare!.MaterializeOn == FusedCrMaterializeEdge.Original)
+                    {
+                        continue;
+                    }
+                    if (compare.MaterializeOn == FusedCrMaterializeEdge.Both)
+                        (splitCompares ??= new()).Add((compareBlock!, compareIndex));
                     fusedCompareSites.Add((compareBlock!, compareIndex));
                     suppressed.Add((compareBlock!, compareIndex));
                 }
@@ -201,7 +220,7 @@ public sealed partial class CxxLinearCodeGenerator
             return FlagElisionPlan.Empty;
         }
 
-        return new FlagElisionPlan(suppressed, fused);
+        return new FlagElisionPlan(suppressed, fused, splitCompares);
     }
 
     /// <summary>
@@ -276,14 +295,14 @@ public sealed partial class CxxLinearCodeGenerator
     private const int MaxFusionBlockHops = 4;
 
     /// <summary>
-    /// Finds the compare feeding a block's terminating branch when the branch is its only consumer, searching
+    /// Finds the compare feeding a block's terminating branch, searching
     /// back through a chain of blocks with exactly one predecessor/successor each and no conditional transfer.
     /// </summary>
     private static bool TryPlanCompareBranchFusion(
         IrFunction function,
         IrCfg cfg,
         IrBasicBlock block,
-        GuestFlagState liveOut,
+        GuestFlagLivenessResult liveness,
         RepresentationEnvironment types,
         out FusedCompare? compare,
         out string? compareBlock,
@@ -301,9 +320,22 @@ public sealed partial class CxxLinearCodeGenerator
 
         // The summary-overflow copy is not reconstructible from the compare
         // operands, so a branch on it can never be fused.
-        if (bit == CrBit.SummaryOverflow || liveOut.HasCrField(field))
+        var liveOut = liveness.LiveOut[block.Label];
+        if (bit == CrBit.SummaryOverflow)
         {
             return false;
+        }
+
+        var materializeOn = FusedCrMaterializeEdge.None;
+        if (liveOut.HasCrField(field))
+        {
+            // LiveIn covers all readers, including calls and the return boundary.
+            var liveOnTrue = !liveness.LiveIn.TryGetValue(branch.TrueLabel, out var trueIn) ||
+                             trueIn.HasCrField(field);
+            var liveOnFalse = !liveness.LiveIn.TryGetValue(branch.FalseLabel, out var falseIn) ||
+                              falseIn.HasCrField(field);
+            materializeOn = liveOnTrue == liveOnFalse ? FusedCrMaterializeEdge.Both :
+                liveOnTrue ? FusedCrMaterializeEdge.True : FusedCrMaterializeEdge.False;
         }
 
         // Instructions executed between the compare and the branch. The fused
@@ -326,11 +358,24 @@ public sealed partial class CxxLinearCodeGenerator
                         return false;
                     }
 
-                    var candidate = BuildFusedCompare(setCr, bit, testSet, types);
-                    // Paired-single representation is normalized on CFG edges by
-                    // emitted code that no IR definition describes, so a float
-                    // compare is only re-evaluated inside its own block.
-                    if (candidate is null || (candidate.IsFloat && hop != 0))
+                    if (materializeOn != FusedCrMaterializeEdge.None &&
+                        between.Any(WritesXerSummaryOverflow))
+                    {
+                        return false;
+                    }
+
+                    // Only split a fully live compare when no intervening instruction
+                    // needs to run with the new field already visible.
+                    if (materializeOn == FusedCrMaterializeEdge.Both &&
+                        between.Any(static ins => ins is not (IrTracePpc or IrComment)))
+                        materializeOn = FusedCrMaterializeEdge.Original;
+                    var candidate = BuildFusedCompare(setCr, bit, testSet, types, materializeOn);
+                    // A split immediately before the branch has a single predecessor,
+                    // so the branch inherits its exact outgoing paired-single tags.
+                    // Never move a float comparison across a join or onto an exit edge.
+                    if (candidate is null ||
+                        (candidate.IsFloat && (materializeOn != FusedCrMaterializeEdge.None ||
+                            hop > 1 || hop == 1 && between.Any(static ins => ins is not IrTracePpc))))
                     {
                         return false;
                     }
@@ -412,6 +457,10 @@ public sealed partial class CxxLinearCodeGenerator
             // field being fused; the matching field is resolved by the caller.
             case IrSetCrField other:
                 return (other.FieldIndex & 7) != field;
+            // Carry-only helpers only touch XER.CA (bit 29); they never read or
+            // write CR, XER.SO, or any compare operand register.
+            case IrCall call when GuestFlagLivenessAnalyzer.IsCarryProducingHelper(call.Target):
+                return true;
             case IrCall:
             case IrIndirectCall:
             case IrIndirectJump:
@@ -459,11 +508,31 @@ public sealed partial class CxxLinearCodeGenerator
             RegisterNameUtils.HardwareBase(name).Equals(baseName, StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool WritesXerSummaryOverflow(IrInstruction instruction)
+    {
+        if (instruction is IrCall call &&
+            GuestFlagLivenessAnalyzer.IsCarryProducingHelper(call.Target))
+        {
+            return false;
+        }
+
+        foreach (var definition in IrRegisterDataFlow.Definitions(instruction))
+        {
+            if (RegisterNameUtils.HardwareBase(definition).Equals("xer", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static FusedCompare? BuildFusedCompare(
         IrSetCrField setCr,
         CrBit bit,
         bool testSet,
-        RepresentationEnvironment types)
+        RepresentationEnvironment types,
+        FusedCrMaterializeEdge materializeOn = FusedCrMaterializeEdge.None)
     {
         var comparison = (bit, testSet) switch
         {
@@ -482,7 +551,9 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         var isFloat = IsFloatValue(setCr.Left, types) || IsFloatValue(setCr.Right, types);
-        return new FusedCompare(setCr.Left, setCr.Right, setCr.IsUnsigned, isFloat, comparison.Value);
+        return new FusedCompare(
+            setCr.Left, setCr.Right, setCr.IsUnsigned, isFloat, comparison.Value,
+            materializeOn, materializeOn != FusedCrMaterializeEdge.None ? setCr : null);
     }
 
     /// <summary>
@@ -563,6 +634,44 @@ public sealed partial class CxxLinearCodeGenerator
         System.Text.RegularExpressions.RegexOptions.Compiled |
         System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
+    private static (string Left, string Right) FusedIntegerOperands(
+        FusedCompare compare, RepresentationEnvironment types)
+    {
+        var cast = compare.IsUnsigned ? "uint32_t" : "int32_t";
+        return ($"static_cast<{cast}>({ToExpression(compare.Left, types)})",
+                $"static_cast<{cast}>({ToExpression(compare.Right, types)})");
+    }
+
+    private static void EmitFusedCrEdge(
+        StringBuilder sb, FusedCompare? compare, FusedCrMaterializeEdge edge,
+        RepresentationEnvironment types, Dictionary<string, bool> localPaired)
+    {
+        if (compare is null || compare.MaterializeOn != edge && compare.MaterializeOn != FusedCrMaterializeEdge.Both)
+            return;
+
+        var source = compare.SourceCompare!;
+        if (compare.MaterializeOn != FusedCrMaterializeEdge.Both || _activeResidency is not { } residency)
+        {
+            EmitSetCrField(sb, "        ", source, types, localPaired);
+            return;
+        }
+
+        // A set bit fixes the entire integer result. A clear bit leaves two
+        // possibilities. SetCRResident copies XER.SO on either edge.
+        var (left, right) = FusedIntegerOperands(compare, types);
+        var result = (compare.Comparison, edge == FusedCrMaterializeEdge.True) switch
+        {
+            (FusedComparison.Equal, true) or (FusedComparison.NotEqual, false) => "2u",
+            (FusedComparison.Equal, false) or (FusedComparison.NotEqual, true) => $"{left} < {right} ? 8u : 4u",
+            (FusedComparison.Less, true) or (FusedComparison.GreaterOrEqual, false) => "8u",
+            (FusedComparison.Less, false) or (FusedComparison.GreaterOrEqual, true) => $"{left} > {right} ? 4u : 2u",
+            (FusedComparison.Greater, true) or (FusedComparison.LessOrEqual, false) => "4u",
+            (FusedComparison.Greater, false) or (FusedComparison.LessOrEqual, true) => $"{left} < {right} ? 8u : 2u",
+            _ => throw new InvalidOperationException("Unknown fused comparison.")
+        };
+        sb.AppendLine($"        SetCRResident({residency.Cr(written: true)}, {residency.Xer(written: false)}, {source.FieldIndex}, {result});");
+    }
+
     /// <summary>
     /// Formats a fused comparison. Integer forms keep the natural relational
     /// operator; float forms keep the PowerPC bit semantics instead, where a
@@ -588,9 +697,7 @@ public sealed partial class CxxLinearCodeGenerator
             };
         }
 
-        var cast = compare.IsUnsigned ? "uint32_t" : "int32_t";
-        var left = $"static_cast<{cast}>({ToExpression(compare.Left, types)})";
-        var right = $"static_cast<{cast}>({ToExpression(compare.Right, types)})";
+        var (left, right) = FusedIntegerOperands(compare, types);
         var op = compare.Comparison switch
         {
             FusedComparison.Equal => "==",

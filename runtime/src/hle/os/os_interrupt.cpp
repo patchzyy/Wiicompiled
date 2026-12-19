@@ -18,13 +18,24 @@
 extern "C" uint32_t SetInterruptMask_801a66e0(uint32_t mask, uint32_t enable);
 
 namespace OsHleInternal {
-std::atomic<bool> g_interrupts_enabled{true};
+// Keep the game thread's frequent stores off the AX worker's ARAM generation cache line.
+alignas(64) std::atomic<bool> g_interrupts_enabled{true};
 std::atomic<uint32_t> g_interrupt_mask{0};
 } // namespace OsHleInternal
 
 namespace {
 std::once_flag interrupt_init_log_once;
 std::once_flag exception_init_log_once;
+
+// The guest's MSR[EE] mirror is only read and written on the game thread: guest threads are
+// fibers on it, and interrupt-like delivery (alarms, retraces, audio) is polled from it. No other
+// thread synchronises through it, so a plain load and store replace the locked exchange.
+inline bool SwapInterruptsEnabled(bool enabled)
+{
+    const bool previous = g_interrupts_enabled.load(std::memory_order_relaxed);
+    g_interrupts_enabled.store(enabled, std::memory_order_relaxed);
+    return previous;
+}
 
 inline void UpdateCurrentContextInterruptFlag(bool enabled)
 {
@@ -52,21 +63,21 @@ inline void UpdateCurrentContextInterruptFlag(bool enabled)
 // Minimal, host-side replacements for early OS interrupt/exception helpers.
 extern "C" int32_t OS__DisableInterrupts_801a65ac()
 {
-    const bool previous = g_interrupts_enabled.exchange(false);
+    const bool previous = SwapInterruptsEnabled(false);
     UpdateCurrentContextInterruptFlag(false);
     return previous ? 1 : 0;
 }
 
 extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level)
 {
-    const bool prev = g_interrupts_enabled.exchange(level != 0);
+    const bool prev = SwapInterruptsEnabled(level != 0);
     UpdateCurrentContextInterruptFlag(level != 0);
     return prev ? 1 : 0;
 }
 
 extern "C" int32_t OS__EnableInterrupts_801a65c0()
 {
-    const bool prev = g_interrupts_enabled.exchange(true);
+    const bool prev = SwapInterruptsEnabled(true);
     UpdateCurrentContextInterruptFlag(true);
     return prev ? 1 : 0;
 }
@@ -74,6 +85,12 @@ extern "C" int32_t OS__EnableInterrupts_801a65c0()
 bool OS_HLE_InterruptsEnabled() noexcept
 {
     return g_interrupts_enabled.load(std::memory_order_acquire);
+}
+
+void OS_HLE_RestoreInterruptMirror(bool enabled) noexcept
+{
+    // An idle host frame must not update another guest thread's context flags.
+    g_interrupts_enabled.store(enabled, std::memory_order_release);
 }
 
 extern "C" uint32_t OS____InterruptInit_801a661c(uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8)
@@ -131,6 +148,20 @@ extern "C" uint32_t OS__ExceptionInit_801a00e0(uint32_t r3, uint32_t r4, uint32_
                   << " r6=" << r6 << " r7=" << r7 << " r8=" << r8 << " r20=" << r20 << std::endl;
         RT_LOG(RT_TAG_OS) << "OSExceptionInit: skipped exception vector setup" << std::endl;
     });
+
+    // The vectors are skipped, but the handler table is still set up so
+    // __OSGetExceptionHandler and __OSSetExceptionHandler use OSExceptionTable.
+    constexpr uint32_t kExceptionTableAddr = 0x80003000u;
+    constexpr uint32_t kExceptionCount = 15;
+    try {
+        const uint32_t defaultHandler = MKW_GADDR(801a0448);
+        for (uint32_t i = 0; i < kExceptionCount; ++i) {
+            ::Memory::Write32(kExceptionTableAddr + i * 4, defaultHandler);
+        }
+        ::Memory::Write32(MKW_GADDR(80386868), kExceptionTableAddr);
+    } catch (const ::Memory::AccessViolation& e) {
+        LogMemoryError(RT_TAG_OS, "OS__ExceptionInit_801a00e0", e);
+    }
     return 0;
 }
 
@@ -391,14 +422,12 @@ extern "C" uint32_t OSSetPowerCallback_801ab75c(CpuContext* ctx)
     if (!cpu) return 0;
 
     const uint32_t newCallback = cpu->gpr[3];
-    const uint32_t r13 = cpu->gpr[13];
 
-    // Assembly defines the default callback address as (0x801b0000 - 0x43f4)
-    constexpr uint32_t kDefaultCallbackAddr = 0x801b0000u - 0x43f4u; // 0x801abc0c
-
-    // Offsets from R13 (SDA2)
-    const uint32_t kCallbackPtrAddr = r13 - 0x62b8u;
-    const uint32_t kHandlerActiveAddr = r13 - 0x62c0u;
+    // The SDK's default power callback, the registered callback pointer and the
+    // "event handler registered" flag.
+    const uint32_t kDefaultCallbackAddr = MKW_GADDR(801ABC0C);
+    const uint32_t kCallbackPtrAddr = MKW_GADDR(80386948);
+    const uint32_t kHandlerActiveAddr = MKW_GADDR(80386940);
 
     RT_LOG(RT_TAG_OS) << "OSSetPowerCallback_801ab75c called: newCB=0x"
               << std::hex << newCallback << std::dec << std::endl;
@@ -489,12 +518,13 @@ extern "C" int32_t IPCCltInit_80193478(CpuContext* ctx)
     RT_LOG(RT_TAG_OS) << "IPCCltInit_80193478 called: calling IPCInit for buffer setup" << std::endl;
     
     // Sets 0x803867EC/F0/E8 (IPC buffer lo/hi + init flag) from __OSGetIPCBufferLo/Hi.
-    InvokeIndirectCpu(0x80192F7Cu, ctx);
+    InvokeIndirectCpu(MKW_GADDR(80192F7C), ctx);
 
     // Advance the buffer lo pointer by 0x1000 (iosHeap size), matching real IPCCltInit.
-    uint32_t bufferLo = Memory::Read32(ctx->gpr[13] + -25620); // 0x803867EC at r13-0x6414
+    const uint32_t kIpcBufferLoGlobal = MKW_GADDR(803867EC);
+    uint32_t bufferLo = Memory::Read32(kIpcBufferLoGlobal);
     uint32_t newBufLo = bufferLo + 0x1000; // Advance by 4KB for iosHeap
-    Memory::Write32(ctx->gpr[13] + -25620, newBufLo);
+    Memory::Write32(kIpcBufferLoGlobal, newBufLo);
     
     RT_LOG(RT_TAG_OS) << "IPCCltInit: IPC buffer lo advanced from 0x" << std::hex << bufferLo
               << " to 0x" << newBufLo << std::dec << std::endl;

@@ -1,6 +1,7 @@
 #include "guest_flat_memory.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -50,6 +51,17 @@ constexpr DWORD kMemPreservePlaceholder = 0x00000002;
 #endif
 constexpr size_t kAllocationGranularity = 0x10000;  // 64 KiB
 constexpr size_t kHostPageSize = 0x1000;
+
+// Wrap aliases for displacement-folded accesses (flat_memory.h, kFlatFoldsDisplacement). An access
+// to `base + d` that wraps past 0 or 2^32 lands exactly 4 GiB away from its guest address, inside
+// one of two kWrapGuard aliases at the ends of the reservation: host [g_base - kWrapGuard, g_base)
+// stands for guest [2^32 - kWrapGuard, 2^32) and host [g_base + 4 GiB, + kWrapGuard) for guest
+// [0, kWrapGuard). Each alias maps the same storage as its guest block, mirrors every protection
+// change made to that block, and its faults are handled under the wrapped guest address, so a
+// wrapped access behaves exactly as the 32-bit-wrapped one. Zero where nothing folds.
+constexpr uint64_t kWrapGuard = kFlatFoldsDisplacement ? kFlatWrapGuardSize : 0;
+static_assert(kWrapGuard == 0 || kWrapGuard == kAllocationGranularity,
+              "a wrap alias is exactly one placeholder granule");
 
 // Only hosts that can expose a page larger than 4 KiB need to discover their
 // size at runtime; see RequiresCheckedAccess() in guest_flat_memory.h.
@@ -128,6 +140,7 @@ std::unordered_map<SectionKey, Section, SectionKeyHash>& Sections() {
 }
 
 struct MappedRegion {
+    SectionKey key;
     uint32_t guestBase = 0;
     uint64_t guestSize = 0;      // requested size (page-table authority)
     uint64_t mappedSize = 0;     // rounded to allocation granularity
@@ -142,7 +155,7 @@ std::vector<MappedRegion>& MappedRegions() {
 
 struct GuardedRange {
     uint32_t start = 0;
-    uint32_t end = 0;
+    uint64_t end = 0;
 };
 
 std::vector<GuardedRange>& ExecutableRanges() {
@@ -178,6 +191,15 @@ std::atomic<uint32_t> g_countEfb{0};
 std::atomic<uint32_t> g_countXGuard{0};
 std::atomic<uint32_t> g_countUnmapped{0};
 std::atomic<uint32_t> g_countUnmappedRegions{0};
+std::atomic<uint32_t> g_countNullDereferences{0};
+
+// State of each 4 KiB page of [0, kNullGuardSize) in the guest view. A trapping page is opened on
+// its first fault so the access behaves as before; the first fault overall is kept for crash reports.
+enum class NullGuard : uint8_t { Off, Trapping, Opened };
+std::array<NullGuard, kNullGuardSize / kGuestPageSize> g_nullGuardPages{};
+bool g_nullGuardArmed = false;
+std::atomic<bool> g_haveNullDereference{false};
+NullDereference g_firstNullDereference;
 
 // Full register dumps for the first few committed regions. The one-line record
 // below is emitted for every region regardless; the dump is what the historical
@@ -235,13 +257,15 @@ void EnsureReservation() {
 #if defined(_WIN32)
     ResolvePlacementApi();
 
-    void* requested = reinterpret_cast<void*>(kFixedFlatGuestBase);
+    // The wrap alias below the base (kWrapGuard) is part of the same placeholder.
+    void* requested = reinterpret_cast<void*>(kFixedFlatGuestBase - kWrapGuard);
 
-    // One extra granule stays an uncommitted placeholder so an access that
-    // straddles 0xFFFFFFFF faults instead of corrupting whatever the allocator
-    // happened to place directly after the reservation.
+    // One extra granule past 4 GiB stays a placeholder so an access that straddles
+    // 0xFFFFFFFF faults instead of corrupting whatever the allocator happened to
+    // place directly after the reservation. Where accesses fold their displacement
+    // it doubles as the wrap alias of guest [0, kWrapGuard).
     void* reserved = g_virtualAlloc2(GetCurrentProcess(), requested,
-                                     static_cast<SIZE_T>(kGuestSpaceSize + kAllocationGranularity),
+                                     static_cast<SIZE_T>(kWrapGuard + kGuestSpaceSize + kAllocationGranularity),
                                      MEM_RESERVE | kMemReservePlaceholder, PAGE_NOACCESS,
                                      nullptr, 0);
     if (reserved == nullptr) {
@@ -296,7 +320,7 @@ void EnsureReservation() {
     }
 #endif
 
-    g_base = static_cast<uint8_t*>(reserved);
+    g_base = static_cast<uint8_t*>(reserved) + kWrapGuard;
 }
 
 #if defined(_WIN32)
@@ -308,9 +332,9 @@ void SplitPlaceholder(uint8_t* address, uint64_t size) {
 }
 #endif
 
-void MapGuestView(const Section& section, uint64_t sectionOffset, uint32_t guestBase,
-                  uint64_t mappedSize) {
-    uint8_t* target = g_base + guestBase;
+void MapSectionView(const Section& section, uint64_t sectionOffset, uint8_t* target,
+                    uint64_t mappedSize) {
+    const uint64_t guestBase = static_cast<uint64_t>(target - g_base);
 #if defined(_WIN32)
     SplitPlaceholder(target, mappedSize);
     void* view = g_mapViewOfFile3(section.handle, GetCurrentProcess(), target, sectionOffset,
@@ -318,9 +342,9 @@ void MapGuestView(const Section& section, uint64_t sectionOffset, uint32_t guest
                                   PAGE_READWRITE, nullptr, 0);
     if (view == nullptr) {
         std::ostringstream oss;
-        oss << "Unable to map guest region 0x" << std::hex << guestBase << " (+0x" << mappedSize
-            << ") into the flat reservation" << std::dec << " (GetLastError=" << GetLastError()
-            << ")";
+        oss << "Unable to map guest region 0x" << std::hex << static_cast<int64_t>(guestBase)
+            << " (+0x" << mappedSize << ") into the flat reservation" << std::dec
+            << " (GetLastError=" << GetLastError() << ")";
         throw std::runtime_error(oss.str());
     }
 #else
@@ -332,11 +356,17 @@ void MapGuestView(const Section& section, uint64_t sectionOffset, uint32_t guest
                       MAP_SHARED | MAP_FIXED, section.fd, static_cast<off_t>(sectionOffset));
     if (view == MAP_FAILED) {
         std::ostringstream oss;
-        oss << "Unable to map guest region 0x" << std::hex << guestBase << " (+0x" << mappedSize
-            << ") into the flat reservation" << std::dec << " (" << std::strerror(errno) << ")";
+        oss << "Unable to map guest region 0x" << std::hex << static_cast<int64_t>(guestBase)
+            << " (+0x" << mappedSize << ") into the flat reservation" << std::dec << " ("
+            << std::strerror(errno) << ")";
         throw std::runtime_error(oss.str());
     }
 #endif
+}
+
+void MapGuestView(const Section& section, uint64_t sectionOffset, uint32_t guestBase,
+                  uint64_t mappedSize) {
+    MapSectionView(section, sectionOffset, g_base + guestBase, mappedSize);
 }
 
 // Replaces a placeholder with private committed memory. Used for the MMIO
@@ -361,6 +391,92 @@ bool CommitPlaceholder(uint8_t* address, uint64_t size, ProtectionFlags protecti
 bool IsMmio(uint32_t address) { return MemoryInline::IsMmioAddress(address); }
 bool IsGpuFifo(uint32_t address) { return MemoryInline::IsGpuFifoAddress(address); }
 
+// Host base of the wrap alias of the 64 KiB guest block at blockBase, or null if it has none.
+uint8_t* WrapAliasFor(uint64_t blockBase) {
+    if constexpr (kWrapGuard == 0) {
+        (void)blockBase;
+        return nullptr;
+    } else {
+        if (blockBase == 0) return g_base + kGuestSpaceSize;
+        if (blockBase == kGuestSpaceSize - kWrapGuard) return g_base - kWrapGuard;
+        return nullptr;
+    }
+}
+
+// Whether each alias (index 0: guest block 0, index 1: the top guest block) currently maps its
+// block's storage. Until then it is a no-access placeholder, like the unmapped block itself.
+bool g_wrapAliasMapped[2] = {false, false};
+
+bool& WrapAliasMapped(uint64_t blockBase) {
+    return g_wrapAliasMapped[blockBase == 0 ? 0 : 1];
+}
+
+// Section objects created on demand for wrap blocks no region maps; kept for the process lifetime.
+std::vector<Section>& WrapSections() {
+    static std::vector<Section> sections;
+    return sections;
+}
+
+// ProtectRange for a guest address range, applied to the wrap aliases of any block it covers, so an
+// alias always faults exactly where its guest block does. Caller holds StateMutex().
+bool ProtectGuestRange(uint64_t guestFirst, uint64_t size, ProtectionFlags protection) {
+    // A failed guest change leaves the aliases alone, or an alias could trap a range the
+    // caller never records and nothing would ever lift that trap.
+    if (!ProtectRange(g_base + guestFirst, size, protection)) {
+        return false;
+    }
+    if constexpr (kWrapGuard != 0) {
+        for (const uint64_t blockBase : {uint64_t{0}, kGuestSpaceSize - kWrapGuard}) {
+            if (!WrapAliasMapped(blockBase)) continue;
+            const uint64_t first = std::max(guestFirst, blockBase);
+            const uint64_t last = std::min(guestFirst + size, blockBase + kWrapGuard);
+            if (first >= last) continue;
+            ProtectRange(WrapAliasFor(blockBase) + (first - blockBase), last - first, protection);
+        }
+    }
+    return true;
+}
+
+// Maps the alias of each wrap block a region already covers onto that region's storage.
+void MapWrapAliasesLocked() {
+    if constexpr (kWrapGuard != 0) {
+        for (const uint64_t blockBase : {uint64_t{0}, kGuestSpaceSize - kWrapGuard}) {
+            for (const auto& region : MappedRegions()) {
+                if (blockBase < region.guestBase ||
+                    blockBase + kWrapGuard > region.guestBase + region.mappedSize) {
+                    continue;
+                }
+                const auto& section = Sections()[region.key];
+                MapSectionView(section, region.sectionOffset + (blockBase - region.guestBase),
+                               WrapAliasFor(blockBase), kWrapGuard);
+                WrapAliasMapped(blockBase) = true;
+                break;
+            }
+        }
+    }
+}
+
+#if defined(_WIN32)
+// Commits an unmapped wrap block as shared storage mapped both at the block and at its alias, so
+// the two views stay one memory. Caller holds StateMutex().
+bool CommitWrapBlockLocked(uint64_t blockBase) {
+    Section section;
+    section.size = kWrapGuard;
+    section.handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        static_cast<DWORD>(kWrapGuard), nullptr);
+    if (section.handle == nullptr) return false;
+    try {
+        MapSectionView(section, 0, g_base + blockBase, kWrapGuard);
+        MapSectionView(section, 0, WrapAliasFor(blockBase), kWrapGuard);
+    } catch (const std::exception&) {
+        return false;
+    }
+    WrapSections().push_back(section);
+    WrapAliasMapped(blockBase) = true;
+    return true;
+}
+#endif
+
 void ApplyExecutableProtectionLocked() {
     if (g_base == nullptr || RequiresCheckedAccess()) return;
     auto& protectedPages = ExecutableProtectedPages();
@@ -373,9 +489,27 @@ void ApplyExecutableProtectionLocked() {
         for (uint64_t page = first; page < last; page += kHostPageSize) {
             const uint32_t pageIndex = static_cast<uint32_t>(page >> 12);
             if (protectedPages[pageIndex] != 0) continue;
-            if (ProtectRange(g_base + page, kHostPageSize, kProtRead)) {
+            if (ProtectGuestRange(page, kHostPageSize, kProtRead)) {
                 protectedPages[pageIndex] = 1;
             }
+        }
+    }
+}
+
+// Traps the guest view of the low physical MEM1 pages. Translated code only reaches them through
+// a NULL pointer; native code reads physical memory through the host view, which stays open.
+void ApplyNullGuardLocked() {
+    if (!g_nullGuardArmed || g_base == nullptr || RequiresCheckedAccess()) return;
+    const bool mapped = std::any_of(MappedRegions().begin(), MappedRegions().end(),
+                                    [](const MappedRegion& region) {
+                                        return region.guestBase == 0 &&
+                                               region.mappedSize >= kNullGuardSize;
+                                    });
+    if (!mapped) return;
+    for (size_t page = 0; page < g_nullGuardPages.size(); ++page) {
+        if (g_nullGuardPages[page] == NullGuard::Trapping) continue;
+        if (ProtectGuestRange(page * kHostPageSize, kHostPageSize, kProtNone)) {
+            g_nullGuardPages[page] = NullGuard::Trapping;
         }
     }
 }
@@ -472,6 +606,26 @@ void ReportFatalGuestFault(const char* category, uint32_t guestAddress, bool isW
     std::abort();
 }
 
+void ReportNullDereference(uint32_t guestAddress, bool isWrite, bool first) {
+    RT_LOG(RT_TAG_MEMORY) << "WARNING guest NULL pointer dereference: " << (isWrite ? "write" : "read")
+              << " at 0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0')
+              << guestAddress << std::setfill(' ') << " active=0x"
+              << RecompMod::CurrentTranslatedExecutionAddress();
+    if (auto* cpu = TryGetCpuContext()) {
+        std::cerr << " pc=0x" << cpu->pc << " lr=0x" << cpu->lr << " r1=0x" << cpu->gpr[1];
+    }
+    std::cerr << std::dec << std::nouppercase
+              << ". Real hardware stops here; the access was allowed so the game behaves as before."
+              << std::endl;
+    if (first) {
+        if (auto* cpu = TryGetCpuContext()) {
+            RT_LOG(RT_TAG_MEMORY) << "===== DUMPING CPU STATE (NULL dereference) =====" << std::endl;
+            SystemBridge::DumpCpuState(cpu);
+        }
+    }
+    std::cerr.flush();
+}
+
 // Logged once per newly committed 64 KiB block since a silent commit would hide a wild guest pointer bug.
 // Called with StateMutex() released so the register dump (which reads guest memory) can't deadlock against it.
 void ReportUnmappedCommit(uint32_t guestAddress, uint64_t blockBase, bool isWrite,
@@ -525,11 +679,12 @@ void Initialize(const std::vector<RegionRequest>& regions) {
         for (const auto& range : DeferredRanges()) {
             const uint64_t first = static_cast<uint64_t>(range.start) & ~(kHostPageSize - 1u);
             const uint64_t last = RoundUp(range.end, kHostPageSize);
-            ProtectRange(g_base + first, last - first, kProtReadWrite);
+            ProtectGuestRange(first, last - first, kProtReadWrite);
         }
         DeferredRanges().clear();
         ZeroMappedStorage();
         ApplyExecutableProtectionLocked();
+        ApplyNullGuardLocked();
         return;
     }
 
@@ -595,9 +750,10 @@ void Initialize(const std::vector<RegionRequest>& regions) {
         const uint64_t mappedSize =
             std::min<uint64_t>(RoundUp(region.size, kAllocationGranularity), section.size - offset);
         MapGuestView(section, offset, region.base, mappedSize);
-        MappedRegions().push_back(
-            MappedRegion{region.base, region.size, mappedSize, offset, section.hostView});
+        MappedRegions().push_back(MappedRegion{KeyFor(region), region.base, region.size,
+                                               mappedSize, offset, section.hostView});
     }
+    MapWrapAliasesLocked();
 
     // MMIO stays inaccessible in both directions so the vectored handler can report missing HLE; the old
     // PAGE_READONLY read window that returned zero turned missing devices into silent hangs instead.
@@ -606,6 +762,7 @@ void Initialize(const std::vector<RegionRequest>& regions) {
     }
 
     ApplyExecutableProtectionLocked();
+    ApplyNullGuardLocked();
 #if defined(_WIN32)
     InstallVectoredHandler();
 #endif
@@ -633,32 +790,33 @@ uint8_t* HostPointer(uint32_t guestAddress) {
 
 void ProtectDeferredRange(uint32_t address, size_t length) {
     if (RequiresCheckedAccess() || !g_initialized || length == 0) return;
+    if (length > kGuestSpaceSize - address) return;
     const uint64_t end = static_cast<uint64_t>(address) + length;
-    if (end > kGuestSpaceSize) return;
     std::lock_guard<std::mutex> lock(StateMutex());
     const uint64_t first = static_cast<uint64_t>(address) & ~(kHostPageSize - 1u);
     const uint64_t last = RoundUp(end, kHostPageSize);
-    if (!ProtectRange(g_base + first, last - first, kProtNone)) {
+    if (!ProtectGuestRange(first, last - first, kProtNone)) {
         // An unmapped destination cannot be trapped; the checked path still
         // clears the readable bias, so nothing silently reads stale bytes.
         return;
     }
-    DeferredRanges().push_back(GuardedRange{address, static_cast<uint32_t>(end)});
+    DeferredRanges().push_back(GuardedRange{address, end});
 }
 
 void UnprotectDeferredRange(uint32_t address, size_t length) {
     if (RequiresCheckedAccess() || !g_initialized || length == 0) return;
+    if (length > kGuestSpaceSize - address) return;
     std::lock_guard<std::mutex> lock(StateMutex());
     auto& ranges = DeferredRanges();
     const uint64_t end = static_cast<uint64_t>(address) + length;
     const auto it = std::find_if(ranges.begin(), ranges.end(), [&](const GuardedRange& range) {
-        return range.start == address && range.end == static_cast<uint32_t>(end);
+        return range.start == address && range.end == end;
     });
     if (it == ranges.end()) return;
     ranges.erase(it);
     const uint64_t first = static_cast<uint64_t>(address) & ~(kHostPageSize - 1u);
     const uint64_t last = RoundUp(end, kHostPageSize);
-    ProtectRange(g_base + first, last - first, kProtReadWrite);
+    ProtectGuestRange(first, last - first, kProtReadWrite);
 }
 
 void RegisterExecutableRange(uint32_t start, uint32_t end) {
@@ -681,13 +839,31 @@ FaultCounters Counters() {
     counters.xguard = g_countXGuard.load(std::memory_order_relaxed);
     counters.unmapped = g_countUnmapped.load(std::memory_order_relaxed);
     counters.unmappedRegions = g_countUnmappedRegions.load(std::memory_order_relaxed);
+    counters.nullDereferences = g_countNullDereferences.load(std::memory_order_relaxed);
     return counters;
+}
+
+void ArmNullGuard() {
+    std::lock_guard<std::mutex> lock(StateMutex());
+    g_nullGuardArmed = true;
+    ApplyNullGuardLocked();
+}
+
+bool FirstNullDereference(NullDereference& out) noexcept {
+    if (!g_haveNullDereference.load(std::memory_order_acquire)) return false;
+    out = g_firstNullDereference;
+    return true;
 }
 
 void LogFaultSummary() noexcept {
     static std::atomic<bool> reported{false};
     if (reported.exchange(true, std::memory_order_relaxed)) return;
     const FaultCounters counters = Counters();
+    if (counters.nullDereferences != 0) {
+        RT_LOG(RT_TAG_MEMORY) << "WARNING shutdown summary: the game accessed memory through a NULL "
+                  "pointer on " << counters.nullDereferences << " distinct 4 KiB pages; search the "
+                  "log for '[" RT_TAG_MEMORY "] WARNING guest NULL pointer dereference'." << std::endl;
+    }
     if (counters.unmapped == 0) {
         RT_LOG(RT_TAG_MEMORY) << "shutdown summary: no unmapped guest touches (efb="
                   << counters.efb << " xguard=" << counters.xguard << " mmio=" << counters.mmio
@@ -711,8 +887,10 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
 
     const uintptr_t fault = reinterpret_cast<uintptr_t>(faultAddress);
     const uintptr_t base = reinterpret_cast<uintptr_t>(g_base);
-    if (fault < base || fault - base >= kGuestSpaceSize) return false;
+    const uintptr_t lowest = base - kWrapGuard;
+    if (fault < lowest || fault - lowest >= kGuestSpaceSize + 2u * kWrapGuard) return false;
 
+    // Truncation maps a fault in either wrap alias onto the guest address it stands for.
     const uint32_t guestAddress = static_cast<uint32_t>(fault - base);
 
     // 1) Deferred (EFB) read: materialize the pending copy and drop the trap for the whole 4 KiB page span,
@@ -721,7 +899,7 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
     {
         bool covered = false;
         uint32_t rangeStart = 0;
-        uint32_t rangeEnd = 0;
+        uint64_t rangeEnd = 0;
         uint64_t spanFirst = 0;
         uint64_t spanLast = 0;
         {
@@ -739,7 +917,7 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
                 ranges.erase(it);
                 spanFirst = static_cast<uint64_t>(rangeStart) & ~(kHostPageSize - 1u);
                 spanLast = RoundUp(rangeEnd, kHostPageSize);
-                ProtectRange(g_base + spanFirst, spanLast - spanFirst, kProtReadWrite);
+                ProtectGuestRange(spanFirst, spanLast - spanFirst, kProtReadWrite);
             }
         }
         if (covered) {
@@ -774,8 +952,8 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
                 // Those arrive in bulk, so the page is opened permanently
                 // rather than trapping every relocation.
                 std::lock_guard<std::mutex> lock(StateMutex());
-                if (ProtectRange(g_base + (static_cast<uint64_t>(pageIndex) << 12), kHostPageSize,
-                                 kProtReadWrite)) {
+                if (ProtectGuestRange(static_cast<uint64_t>(pageIndex) << 12, kHostPageSize,
+                                      kProtReadWrite)) {
                     ExecutableProtectedPages()[pageIndex] = 0;
                 }
             }
@@ -783,7 +961,42 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
         }
     }
 
-    // 3) MMIO. PAGE_NOACCESS makes both directions faults: a write has no backing device (including a GPU
+    // 3) NULL pointer: open the page and let the access through, as it was before the guard.
+    if (guestAddress < kNullGuardSize) {
+        bool opened = false;
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lock(StateMutex());
+            const uint32_t page = guestAddress / kHostPageSize;
+            if (g_nullGuardPages[page] == NullGuard::Opened) {
+                // Another thread opened it between the fault and this lock.
+                return true;
+            }
+            if (g_nullGuardPages[page] == NullGuard::Trapping &&
+                ProtectGuestRange(static_cast<uint64_t>(page) * kHostPageSize, kHostPageSize,
+                                  kProtReadWrite)) {
+                g_nullGuardPages[page] = NullGuard::Opened;
+                opened = true;
+                if (!g_haveNullDereference.load(std::memory_order_relaxed)) {
+                    first = true;
+                    NullDereference record;
+                    record.address = guestAddress;
+                    record.isWrite = isWrite;
+                    record.activeFunction = RecompMod::CurrentTranslatedExecutionAddress();
+                    if (auto* cpu = TryGetCpuContext()) record.lr = cpu->lr;
+                    g_firstNullDereference = record;
+                    g_haveNullDereference.store(true, std::memory_order_release);
+                }
+            }
+        }
+        if (opened) {
+            g_countNullDereferences.fetch_add(1, std::memory_order_relaxed);
+            ReportNullDereference(guestAddress, isWrite, first);
+            return true;
+        }
+    }
+
+    // 4) MMIO. PAGE_NOACCESS makes both directions faults: a write has no backing device (including a GPU
     //    FIFO store the translator failed to lower), and a read would have to invent a register value;
     //    answering zero would turn a missing device into a silent hang, so both are reported instead.
     if (IsMmio(guestAddress)) {
@@ -813,7 +1026,7 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
         return true;
     }
 
-    // 4) Unmapped address: commit the block on demand (reproducing the old zero-fill sparse-map behavior)
+    // 5) Unmapped address: commit the block on demand (reproducing the old zero-fill sparse-map behavior)
     //    and report it, since a commit here means a wild guest pointer that would otherwise walk over silently.
     const uint64_t blockBase = static_cast<uint64_t>(guestAddress) & ~(kAllocationGranularity - 1u);
     g_countUnmapped.fetch_add(1, std::memory_order_relaxed);
@@ -823,6 +1036,10 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
 #if defined(_WIN32)
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(g_base + blockBase, &mbi, sizeof(mbi)) == 0) return false;
+        // A fault in a wrap alias whose block is committed but which maps nothing would refault
+        // forever on resume; aliases are mapped together with their block, so this is never ours.
+        const bool viaWrapAlias = fault < base || fault - base >= kGuestSpaceSize;
+        if (viaWrapAlias && mbi.State == MEM_COMMIT && !WrapAliasMapped(blockBase)) return false;
         if (mbi.State == MEM_COMMIT) {
             // Another thread already committed this block: re-running the
             // access succeeds. Any other committed-but-inaccessible state is
@@ -845,6 +1062,11 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
         if (UnmappedCommittedBlocks()[blockIndex] != 0) {
             return true;
         }
+#endif
+#if defined(_WIN32)
+        if (WrapAliasFor(blockBase) != nullptr) {
+            if (!CommitWrapBlockLocked(blockBase)) return false;
+        } else
 #endif
         if (!CommitPlaceholder(g_base + blockBase, kAllocationGranularity, kProtReadWrite)) {
             return false;

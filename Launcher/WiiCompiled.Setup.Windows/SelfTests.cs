@@ -4,7 +4,7 @@ using WiiCompiled.Setup.Common;
 
 namespace WiiCompiled.Setup.Windows;
 
-internal static class SelfTests
+internal static partial class SelfTests
 {
     public static int Run()
     {
@@ -27,32 +27,28 @@ internal static class SelfTests
             }
             finally { File.Delete(path); }
         }, failures);
-        Test("Disc compatibility", () =>
-            InputValidation.EnsureCompatibleDisc(new DiscHeader { GameId = "RMCP01" },
-                new PayloadManifest { ExpectedGameId = "RMCP01" }), failures);
-        Test("Disc rejection", () =>
-        {
-            try
-            {
-                InputValidation.EnsureCompatibleDisc(new DiscHeader { GameId = "RMCJ01" },
-                    new PayloadManifest { ExpectedGameId = "RMCP01" });
-                throw new Exception("Wrong region was accepted.");
-            }
-            catch (InvalidDataException) { }
-        }, failures);
+        Test("Disc compatibility", TestDiscCompatibility, failures);
+        Test("Payload manifest releases", TestPayloadManifestReleases, failures);
+        Test("Extracted game release validation", TestExtractedGameRelease, failures);
         Test("Payload timestamp normalization", TestPayloadTimestampNormalization, failures);
         Test("Workspace timestamp reconciliation", TestWorkspaceTimestampReconciliation, failures);
         Test("Toolkit accompanies the workspace", TestToolkitRefreshDecision, failures);
         Test("Retro-WFC payload snapshot reconciliation", TestRetroWfcPayloadSnapshotReconciliation, failures);
         Test("Retro-WFC transient retry policy", TestRetroWfcTransientRetryPolicy, failures);
+        Test("Host CPU requirement", TestHostCpuRequirement, failures);
         Test("Shared runtime configuration", () => TestPathSettingRoundTrip("dvd_root",
             RuntimeConfiguration.SetDvdRoot, RuntimeConfiguration.RemoveDvdRootIfOwned), failures);
         Test("Canonical Retro Rewind configuration", () => TestPathSettingRoundTrip("retro_rewind_root",
             RuntimeConfiguration.SetRetroRewindRoot, RuntimeConfiguration.RemoveRetroRewindRootIfOwned),
             failures);
         Test("Runtime configuration key matching", TestRuntimeConfigurationKeyMatching, failures);
+        Test("Unreadable runtime configuration", TestUnreadableRuntimeConfiguration, failures);
+        Test("Damaged disc image failure", TestDamagedDiscImageFailure, failures);
+        Test("Cancel kills orphaned descendants", TestCancelKillsOrphanedDescendants, failures);
+        Test("Runtime configuration quoted keys", TestRuntimeConfigurationQuotedKeys, failures);
         Test("Install location validation", TestInstallLocationValidation, failures);
         Test("Command line contract", TestCommandLineContract, failures);
+        Test("Version probe on an unsupported host", TestVersionProbeOnUnsupportedHost, failures);
         Test("Portable root discovery", TestPortableRootDiscovery, failures);
         Test("Portable install validation failure leaves no marker",
             TestPortableValidationFailureLeavesNoMarker, failures);
@@ -61,6 +57,10 @@ internal static class SelfTests
         Test("Portable move healing", TestPortableMoveHealing, failures);
         Test("Install transaction rollback", TestInstallTransactionRollback, failures);
         Test("Install move transient-lock policy", TestInstallMoveTransientLockPolicy, failures);
+        Test("Literal build script path", TestLiteralBuildScriptPath, failures);
+        Test("Blocked compiler launch detection", TestBlockedLaunchDetection, failures);
+        Test("Build retries", TestBuildRetries, failures);
+        Test("App Control block detection", TestAppControlBlockDetection, failures);
         Test("Install scratch recovery", TestInstallScratchRecovery, failures);
         Test("Shortcut cleanup is best effort", TestShortcutCleanupIsBestEffort, failures);
         Test("Canonical Retro Rewind resolution", TestCanonicalRetroRewindResolution, failures);
@@ -71,8 +71,155 @@ internal static class SelfTests
         Test("Toolkit fingerprint", TestToolkitFingerprint, failures);
         Test("Retro Rewind inspection state machine", TestCodePulStateMachine, failures);
         Test("Products report contract", TestProductsReport, failures);
+        RegisterPayloadTests(failures);
         foreach (var failure in failures) Console.Error.WriteLine("FAILED " + failure);
         return failures.Count == 0 ? 0 : 1;
+    }
+
+    private static PayloadManifest MultiReleaseManifest() => new()
+    {
+        SchemaVersion = PayloadManifest.CurrentSchemaVersion,
+        ToolkitFingerprint = "toolkit", ToolkitPackageFingerprint = "package", RuntimeAssetsFingerprint = "assets",
+        SupportedReleases =
+        [
+            new GameRelease { GameId = "RMCP01", DolSha256 = new string('1', 64), RelSha256 = new string('2', 64) },
+            new GameRelease { GameId = "RMCE01", DolSha256 = new string('3', 64), RelSha256 = new string('4', 64) },
+            new GameRelease { GameId = "RMCJ01", DolSha256 = new string('5', 64), RelSha256 = new string('6', 64) }
+        ]
+    };
+
+    private static void TestDiscCompatibility()
+    {
+        var manifest = MultiReleaseManifest();
+        foreach (var release in manifest.SupportedReleases)
+        {
+            var selected = InputValidation.EnsureCompatibleDisc(
+                new DiscHeader { GameId = release.GameId.ToLowerInvariant() }, manifest);
+            if (!ReferenceEquals(selected, release))
+                throw new Exception($"{release.GameId} did not select its own release.");
+        }
+
+        foreach (var unsupported in new[] { "RMCK01", "RMCP02", "RSBE01" })
+        {
+            try
+            {
+                InputValidation.EnsureCompatibleDisc(new DiscHeader { GameId = unsupported }, manifest);
+                throw new Exception($"{unsupported} was accepted.");
+            }
+            catch (InvalidDataException ex) when (ex.Message.Contains("NTSC-U (RMCE01)", StringComparison.Ordinal) &&
+                                                  ex.Message.Contains(unsupported, StringComparison.Ordinal)) { }
+        }
+    }
+
+    private static void TestPayloadManifestReleases()
+    {
+        PayloadArchive.ValidateManifest(MultiReleaseManifest());
+
+        // The shape Build-Installer.ps1 writes (PowerShell's ConvertTo-Json of the ordered manifest).
+        var dol = new string('a', 64);
+        var rel = new string('b', 64);
+        var json = $$"""
+            {
+                "SchemaVersion":  3,
+                "ProductVersion":  "1.0.0",
+                "SupportedReleases":  [
+                    { "GameId":  "RMCP01", "DolSha256":  "{{dol}}", "RelSha256":  "{{rel}}" },
+                    { "GameId":  "RMCE01", "DolSha256":  "{{rel}}", "RelSha256":  "{{dol}}" }
+                ],
+                "ToolkitReleaseTag":  "",
+                "BuildModel":  "local-translation-and-compilation",
+                "ToolkitFingerprint":  "toolkit",
+                "ToolkitPackageFingerprint":  "package",
+                "RuntimeAssetsFingerprint":  "assets",
+                "TranslationFingerprint":  "translation",
+                "NativeToolchainFingerprint":  "native"
+            }
+            """;
+        using (var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json)))
+        {
+            var parsed = PayloadArchive.ParseManifest(stream);
+            if (parsed.SupportedReleases.Count != 2 || parsed.SupportedReleases[1].GameId != "RMCE01" ||
+                parsed.SupportedReleases[1].DolSha256 != rel)
+                throw new Exception("The packaged release list was not read back exactly.");
+        }
+
+        void Reject(string description, Action<PayloadManifest> corrupt)
+        {
+            var manifest = MultiReleaseManifest();
+            corrupt(manifest);
+            try
+            {
+                PayloadArchive.ValidateManifest(manifest);
+                throw new Exception($"A manifest with {description} was accepted.");
+            }
+            catch (InvalidDataException) { }
+        }
+
+        Reject("the previous single-release schema", manifest => manifest.SchemaVersion = 2);
+        Reject("no releases", manifest => manifest.SupportedReleases.Clear());
+        Reject("an unsupported release", manifest => manifest.SupportedReleases[0].GameId = "RMCK01");
+        Reject("a missing input digest", manifest => manifest.SupportedReleases[1].RelSha256 = "");
+        Reject("a duplicated release", manifest =>
+            manifest.SupportedReleases.Add(new GameRelease
+            {
+                GameId = "RMCE01", DolSha256 = new string('7', 64), RelSha256 = new string('8', 64)
+            }));
+    }
+
+    private static void TestExtractedGameRelease()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "mkwc-release-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var data = Path.Combine(root, "GameAssets", "DATA");
+            Directory.CreateDirectory(Path.Combine(data, "sys"));
+            Directory.CreateDirectory(Path.Combine(data, "files", "rel"));
+            File.WriteAllText(Path.Combine(data, "sys", "main.dol"), "ntsc-u dol");
+            File.WriteAllText(Path.Combine(data, "sys", "fst.bin"), "fst");
+            File.WriteAllText(Path.Combine(data, "files", "rel", "StaticR.rel"), "ntsc-u rel");
+            File.WriteAllText(Path.Combine(data, "sys", "boot.bin"), "RMCE01" + new string('\0', 26));
+            var release = new GameRelease
+            {
+                GameId = "RMCE01",
+                DolSha256 = InputValidation.Sha256File(Path.Combine(data, "sys", "main.dol")),
+                RelSha256 = InputValidation.Sha256File(Path.Combine(data, "files", "rel", "StaticR.rel"))
+            };
+
+            InstallerEngine.ValidateExtractedGame(data, release);
+            if (new Installation(root).ReadGameId() != "RMCE01")
+                throw new Exception("The installed game id was not read from the extracted disc header.");
+
+            void Reject(string description, GameRelease expected)
+            {
+                try
+                {
+                    InstallerEngine.ValidateExtractedGame(data, expected);
+                    throw new Exception($"{description} was accepted.");
+                }
+                catch (InvalidDataException) { }
+            }
+
+            Reject("Another release's digests", new GameRelease
+            {
+                GameId = "RMCE01", DolSha256 = new string('1', 64), RelSha256 = release.RelSha256
+            });
+            Reject("A disc header of another region", new GameRelease
+            {
+                GameId = "RMCJ01", DolSha256 = release.DolSha256, RelSha256 = release.RelSha256
+            });
+            File.Delete(Path.Combine(data, "sys", "boot.bin"));
+            Reject("An extraction without a disc header", release);
+            try
+            {
+                _ = new Installation(root).ReadGameId();
+                throw new Exception("A missing disc header produced a game id.");
+            }
+            catch (InvalidDataException) { }
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
     }
 
     private static void TestAcceptedExtension(string extension)
@@ -143,19 +290,46 @@ internal static class SelfTests
 
     private static void TestToolkitRefreshDecision()
     {
-        if (!InstallerEngine.MustRefreshToolkit(sameToolkit: false, samePackageContent: true,
-                nodToolPresent: true))
-            throw new Exception("A republished workspace kept the installed toolkit; the shipped " +
-                                "translator and project file could come from different releases.");
-        if (!InstallerEngine.MustRefreshToolkit(sameToolkit: true, samePackageContent: false,
-                nodToolPresent: true))
+        var statCalls = 0;
+        Func<bool> Stat(bool result) => () => { statCalls++; return result; };
+        ToolkitRefresh Plan(bool inventory, bool sameToolkit, bool samePackage, bool nodTool, bool toolkitStat,
+            bool sameToolchain = false, bool toolchainStat = false) =>
+            InstallerEngine.PlanToolkitRefresh(inventory, sameToolkit, samePackage, nodTool, Stat(toolkitStat),
+                sameToolchain, Stat(toolchainStat));
+
+        // Without a release inventory nothing can be proved cheaply: the original rule applies.
+        if (Plan(inventory: false, sameToolkit: false, samePackage: true, nodTool: true, toolkitStat: true) !=
+            ToolkitRefresh.Full)
+            throw new Exception("Without an inventory, a republished workspace kept an unproven installed toolkit.");
+        if (Plan(false, true, false, true, true) != ToolkitRefresh.Full)
             throw new Exception("Changed toolkit package content was not extracted.");
-        if (!InstallerEngine.MustRefreshToolkit(sameToolkit: true, samePackageContent: true,
-                nodToolPresent: false))
+        if (Plan(false, true, true, false, true) != ToolkitRefresh.Full)
             throw new Exception("A missing nodtool.exe did not force toolkit extraction.");
-        if (InstallerEngine.MustRefreshToolkit(sameToolkit: true, samePackageContent: true,
-                nodToolPresent: true))
+        if (Plan(false, true, true, true, true) != ToolkitRefresh.None)
             throw new Exception("An unchanged toolkit was needlessly re-extracted.");
+
+        // With the inventory, an unchanged package is reused exactly when its files pass the stat
+        // check - whether or not the workspace (sameToolkit) changed with it.
+        if (Plan(true, false, true, true, toolkitStat: true) != ToolkitRefresh.None)
+            throw new Exception("An unchanged, intact toolkit package was re-extracted for a workspace-only update.");
+        if (Plan(true, false, true, true, toolkitStat: false) != ToolkitRefresh.Full)
+            throw new Exception("A toolkit failing its stat check was reused.");
+        if (Plan(true, true, true, true, toolkitStat: false) != ToolkitRefresh.Full)
+            throw new Exception("A same-release toolkit failing its stat check was reused.");
+        if (Plan(true, true, true, nodTool: false, toolkitStat: true) != ToolkitRefresh.Full)
+            throw new Exception("A missing nodtool.exe did not force toolkit extraction.");
+        if (Plan(true, false, false, true, true, sameToolchain: true, toolchainStat: true) !=
+            ToolkitRefresh.TranslatorOnly)
+            throw new Exception("A translator-only update re-extracted the whole toolchain.");
+        if (Plan(true, false, false, true, true, sameToolchain: true, toolchainStat: false) != ToolkitRefresh.Full)
+            throw new Exception("A translator-only update reused a toolchain failing its stat check.");
+        if (Plan(true, false, false, true, true, sameToolchain: false, toolchainStat: true) != ToolkitRefresh.Full)
+            throw new Exception("A changed toolchain was not extracted.");
+        statCalls = 0;
+        Plan(true, false, false, nodTool: false, toolkitStat: true, sameToolchain: true, toolchainStat: true);
+        Plan(false, true, true, true, true);
+        if (statCalls != 0)
+            throw new Exception("The stat check ran although its answer could not change the plan.");
     }
 
     /// <summary>
@@ -201,6 +375,91 @@ internal static class SelfTests
     /// TOML keys are case-sensitive and the runtime compares them exactly, so the host must match
     /// case too, or it silently writes a key the runtime never reads.
     /// </summary>
+    private static void TestUnreadableRuntimeConfiguration()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "mkwc-config-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var config = Path.Combine(directory, RuntimeConfiguration.ConfigFileName);
+            var zeros = new byte[64];
+            File.WriteAllBytes(config, zeros);
+            var dvdRoot = Path.Combine(directory, "DATA");
+            RuntimeConfiguration.SetDvdRoot(config, dvdRoot);
+            if (RuntimeConfiguration.GetPath(config, "dvd_root") != Path.GetFullPath(dvdRoot))
+                throw new Exception("A zero-filled configuration was not replaced.");
+            if (!File.ReadAllBytes(config + ".corrupt").SequenceEqual(zeros))
+                throw new Exception("The unreadable configuration was not kept aside.");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static void TestDamagedDiscImageFailure()
+    {
+        var image = Path.Combine(Path.GetTempPath(), "games", "Mario Kart Wii.rvz");
+        const string esc = "\u001b";
+        var damaged = NodToolFailure.Create("nodtool could not read this disc image.",
+            $"{esc}[32m INFO{esc}[0m Loading {image}\n" +
+            "Failed: Reading partition header 0:2: Invalid Zstandard frame header\n" +
+            "Caused by: Invalid Zstandard frame header", image);
+        if (damaged.Message != NodToolFailure.DamagedImageMessage ||
+            InstallFailureCodes.For(damaged) != InstallFailureCodes.DamagedDiscImage)
+            throw new Exception("A decompression failure was not reported as a damaged image: " + damaged.Message);
+        var detail = damaged.InnerException?.Message ?? "";
+        if (!detail.Contains("Invalid Zstandard frame header", StringComparison.Ordinal) ||
+            detail.Contains(esc, StringComparison.Ordinal) || detail.Contains(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase))
+            throw new Exception("The damaged-image detail is wrong: " + detail);
+
+        var truncated = NodToolFailure.Create("Game extraction failed.",
+            "Failed: Reading block for sector 4096: failed to fill whole buffer", image);
+        if (!NodToolFailure.IsDamagedImage(truncated))
+            throw new Exception("A truncated image was not reported as damaged.");
+
+        var unsupported = NodToolFailure.Create("nodtool could not read this disc image.",
+            $"{esc}[32m INFO{esc}[0m Loading {image}\nFailed: disc format error: Unknown disc format", image);
+        if (NodToolFailure.IsDamagedImage(unsupported) || InstallFailureCodes.For(unsupported) is not null ||
+            unsupported.Message != "nodtool could not read this disc image. Failed: disc format error: Unknown disc format")
+            throw new Exception("An unknown format was misreported: " + unsupported.Message);
+
+        var compressedName = Path.Combine(Path.GetTempPath(), "games", "Mario Kart Wii (compressed).rvz");
+        var denied = NodToolFailure.Create("nodtool could not read this disc image.",
+            $"Failed: Opening {compressedName}\nCaused by: Access is denied. (os error 5)", compressedName);
+        if (NodToolFailure.IsDamagedImage(denied))
+            throw new Exception("A file name was taken for damage: " + denied.Message);
+
+        var relative = Path.Combine("compressed", "game.rvz");
+        var relativeDenied = NodToolFailure.Create("nodtool could not read this disc image.",
+            $"Failed: Opening {relative}\nCaused by: Access is denied. (os error 5)", relative);
+        if (NodToolFailure.IsDamagedImage(relativeDenied))
+            throw new Exception("A relative path was taken for damage: " + relativeDenied.Message);
+
+        var hashMismatch = NodToolFailure.Create("nodtool could not read this disc image.",
+            "Failed: disc format error: WIA/RVZ hash mismatch: expected abc, got def", image);
+        if (!NodToolFailure.IsDamagedImage(hashMismatch))
+            throw new Exception("An RVZ hash mismatch was not reported as damaged.");
+    }
+
+    /// <summary>
+    /// cmd exits at once and leaves ping holding the output pipe, out of reach of a process-tree
+    /// kill. Cancelling must still end the run instead of waiting for the orphan forever.
+    /// </summary>
+    private static void TestCancelKillsOrphanedDescendants()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        // The first ping holds cmd for a second, so the orphan starts after cmd is in its job.
+        var ping = Path.Combine(Environment.SystemDirectory, "PING.EXE");
+        var run = ProcessRunner.RunAsync(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            ["/c", ping, "-n", "2", "127.0.0.1", ">nul", "&", "start", "/b", ping, "-n", "20", "127.0.0.1"],
+            null, cancel.Token);
+        if (!run.ContinueWith(_ => { }).Wait(TimeSpan.FromSeconds(12)))
+            throw new Exception("Cancelling left an orphaned child holding the run open.");
+        if (!run.IsCanceled)
+            throw new Exception("The orphaned child was not cancelled: " + run.Status);
+    }
+
     private static void TestRuntimeConfigurationKeyMatching()
     {
         var root = Path.Combine(Path.GetTempPath(), "mkwc-tomlcase-" + Guid.NewGuid().ToString("N"));
@@ -222,6 +481,67 @@ internal static class SelfTests
             File.WriteAllText(config, "[paths]\r\ndvd_root = \"a\\\"#b\"\r\n");
             if (RuntimeConfiguration.GetPath(config, "dvd_root") != "a\"#b")
                 throw new Exception("A '#' inside an escaped quoted value was treated as a comment.");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Quoted and bare spellings of a key or table are the same TOML key, so rewriting replaces the
+    /// entry in place, keeps everything else byte-identical, and never touches an unparseable file.
+    /// </summary>
+    private static void TestRuntimeConfigurationQuotedKeys()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "mkwc-tomlquoted-" + Guid.NewGuid().ToString("N"));
+        var config = Path.Combine(root, RuntimeConfiguration.ConfigFileName);
+        var owned = Path.Combine(root, "Owned Location");
+        var fullOwned = Path.GetFullPath(owned);
+        try
+        {
+            Directory.CreateDirectory(owned);
+            foreach (var header in new[] { "[\"paths\"]", "[ 'paths' ]", "[paths]" })
+            foreach (var key in new[] { "\"dvd_root\"", "'dvd_root'", "\"dvd\\u005Froot\"", "dvd_root" })
+            {
+                File.WriteAllText(config,
+                    $"# top\r\n[video]\r\nwidescreen = true # keep\r\n\r\n{header}\r\n  {key}=\"D:\\\\Old\" # note\r\nother = 1\r\n");
+                RuntimeConfiguration.SetDvdRoot(config, owned);
+                var text = File.ReadAllText(config);
+                var expected = $"# top\r\n[video]\r\nwidescreen = true # keep\r\n\r\n{header}\r\n  {key}=" +
+                               $"\"{fullOwned.Replace("\\", "\\\\")}\" # note\r\nother = 1\r\n";
+                if (text != expected)
+                    throw new Exception($"{header} {key} was not replaced in place:\r\n{text}");
+                if (RuntimeConfiguration.GetResolvedPath(config, "dvd_root") != fullOwned)
+                    throw new Exception($"The replaced {key} could not be read back.");
+            }
+
+            File.WriteAllText(config, "[paths]\r\nother = 1\r\n\r\n# next\r\n[video]\r\nx = 2");
+            RuntimeConfiguration.SetDvdRoot(config, owned);
+            var appended = File.ReadAllText(config);
+            if (!appended.StartsWith("[paths]\r\nother = 1\r\ndvd_root = ", StringComparison.Ordinal) ||
+                !appended.EndsWith("\r\n\r\n# next\r\n[video]\r\nx = 2", StringComparison.Ordinal))
+                throw new Exception("A missing key was not appended to its section:\r\n" + appended);
+
+            File.WriteAllText(config, "dvd_root = \"D:\\\\Root\"\r\n[video]\r\nx = 2\r\n");
+            RuntimeConfiguration.SetDvdRoot(config, owned);
+            var created = File.ReadAllText(config);
+            if (!created.StartsWith("dvd_root = \"D:\\\\Root\"\r\n[video]\r\nx = 2\r\n\r\n[paths]\r\n", StringComparison.Ordinal) ||
+                RuntimeConfiguration.GetResolvedPath(config, "dvd_root") != fullOwned)
+                throw new Exception("A missing section was not created without touching a same-named root key:\r\n" + created);
+
+            File.Delete(config);
+            RuntimeConfiguration.SetDvdRoot(config, owned);
+            if (RuntimeConfiguration.GetResolvedPath(config, "dvd_root") != fullOwned)
+                throw new Exception("A missing config file was not created.");
+
+            const string broken = "[paths]\r\ndvd_root = 1\r\ndvd_root = 2\r\n";
+            File.WriteAllText(config, broken);
+            RuntimeConfiguration.SetDvdRoot(config, owned);
+            if (RuntimeConfiguration.GetResolvedPath(config, "dvd_root") != fullOwned)
+                throw new Exception("An unparseable config was not replaced.");
+            if (File.ReadAllText(config + ".corrupt") != broken)
+                throw new Exception("An unparseable config was not kept aside unchanged.");
         }
         finally
         {
@@ -346,6 +666,43 @@ internal static class SelfTests
         Rejects("The removed configuration read verb", "--get-config");
         Rejects("The removed configuration write verb", "--set-config", "--install-dir", "fixed");
         Rejects("A bare setting assignment", "--check-products", "video.show_fps=true");
+    }
+
+    /// <summary>
+    /// Wheel Wizard probes --version before it trusts a downloaded setup, so the probe must answer
+    /// even where the setup itself refuses to run.
+    /// </summary>
+    private static void TestVersionProbeOnUnsupportedHost()
+    {
+        var hostChecks = 0;
+        void Unsupported()
+        {
+            hostChecks++;
+            throw new PlatformNotSupportedException("unsupported host");
+        }
+
+        (int Code, string Out, string Error) Invoke(params string[] args)
+        {
+            var (originalOut, originalError) = (Console.Out, Console.Error);
+            var (output, error) = (new StringWriter(), new StringWriter());
+            Console.SetOut(output);
+            Console.SetError(error);
+            try { return (Program.Run(args, Unsupported), output.ToString(), error.ToString()); }
+            finally
+            {
+                Console.SetOut(originalOut);
+                Console.SetError(originalError);
+            }
+        }
+
+        var version = Invoke("--version");
+        if (version.Code != 0 || version.Out.Trim() != ProductInfo.Version)
+            throw new Exception($"--version failed on an unsupported host: {version.Code} {version.Error.Trim()}");
+
+        var install = Invoke("--silent", "--game", "g.iso", "--install-dir",
+            Path.Combine(Path.GetTempPath(), "mkwc-unsupported-" + Guid.NewGuid().ToString("N")));
+        if (install.Code == 0 || hostChecks == 0 || !install.Error.Contains("unsupported host"))
+            throw new Exception("An install ran on an unsupported host.");
     }
 
     /// <summary>
@@ -628,42 +985,91 @@ internal static class SelfTests
 
     private static void TestRetroWfcPayloadSnapshotReconciliation()
     {
-        // The endpoint is pinned in exactly one place; this test must not restate it.
-        const string endpoint = InputValidation.CurrentRetroWfcPayloadUri;
         const string shaB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         var root = Path.Combine(Path.GetTempPath(), "mkwc-wfc-snapshot-" + Guid.NewGuid().ToString("N"));
         try
         {
-            InputValidation.ValidateRetroWfcPayloadUri(endpoint);
+            using var signingRsa = RSA.Create(2048);
+            var signingKey = signingRsa.ExportParameters(includePrivateParameters: false);
+            byte[] SignedPayload(string payloadGame)
+            {
+                var image = new byte[0x150];
+                "WWFC/Payload"u8.CopyTo(image);
+                BinaryPrimitives.WriteUInt32BigEndian(image.AsSpan(0x0C), (uint)image.Length);
+                System.Text.Encoding.ASCII.GetBytes(payloadGame).CopyTo(image, 0x138);
+                image[^1] = 0x5A;
+                signingRsa.SignData(image.AsSpan(0x110), HashAlgorithmName.SHA256,
+                    RSASignaturePadding.Pkcs1).CopyTo(image.AsSpan(0x10));
+                return image;
+            }
+
+            // Every supported release has its own endpoint and staged file, and a payload staged for
+            // one region never validates as another region's.
+            var endpoints = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var gameId in RetroWfcPayload.SupportedGameIds)
+            {
+                var endpoint = RetroWfcPayload.PayloadUri(gameId);
+                InputValidation.ValidateRetroWfcPayloadUri(endpoint);
+                if (!endpoints.Add(endpoint))
+                    throw new Exception($"{gameId} shares another release's Retro-WFC endpoint.");
+                try
+                {
+                    InputValidation.ValidateRetroWfcPayloadUri(endpoint + "&extra=1");
+                    throw new Exception("A non-canonical Retro-WFC endpoint was accepted.");
+                }
+                catch (InvalidDataException) { }
+
+                var regionalRoot = Path.Combine(root, "regional-" + gameId);
+                var regionalPath = Path.Combine(regionalRoot, RetroWfcPayload.PayloadRelativePath(gameId));
+                Directory.CreateDirectory(Path.GetDirectoryName(regionalPath)!);
+                File.WriteAllBytes(regionalPath, SignedPayload(RetroWfcPayload.PayloadGame(gameId)));
+                if (InputValidation.ResolveRetroWfcPayloadFile(regionalRoot, gameId, signingKey) != regionalPath)
+                    throw new Exception($"{gameId} did not resolve its own staged payload file.");
+                foreach (var otherGameId in RetroWfcPayload.SupportedGameIds.Where(other => other != gameId))
+                {
+                    var foreignRoot = Path.Combine(root, $"foreign-{gameId}-{otherGameId}");
+                    var foreignPath = Path.Combine(foreignRoot, RetroWfcPayload.PayloadRelativePath(otherGameId));
+                    Directory.CreateDirectory(Path.GetDirectoryName(foreignPath)!);
+                    File.WriteAllBytes(foreignPath, SignedPayload(RetroWfcPayload.PayloadGame(gameId)));
+                    try
+                    {
+                        _ = InputValidation.ValidateStagedRetroWfcPayloadDirectory(foreignRoot, otherGameId,
+                            signingKey);
+                        throw new Exception($"A {gameId} payload was accepted for {otherGameId}.");
+                    }
+                    catch (InvalidDataException) { }
+                    try
+                    {
+                        _ = InputValidation.ValidateStagedRetroWfcPayloadDirectory(regionalRoot, otherGameId,
+                            signingKey);
+                        throw new Exception($"{otherGameId} accepted a directory staged only for {gameId}.");
+                    }
+                    catch (InvalidDataException) { }
+                }
+            }
             try
             {
-                InputValidation.ValidateRetroWfcPayloadUri(endpoint + "&extra=1");
-                throw new Exception("A non-canonical Retro-WFC endpoint was accepted.");
+                _ = RetroWfcPayload.PayloadUri("RMCK01");
+                throw new Exception("An unsupported release has a Retro-WFC endpoint.");
             }
             catch (InvalidDataException) { }
 
+            const string gameUnderTest = "RMCE01";
             var installation = new Installation(root);
             Directory.CreateDirectory(installation.RetroDirectory);
             var payloadRoot = Path.Combine(root, "download");
-            var payloadPath = Path.Combine(payloadRoot, "binary", "payload.RMCPD00.bin");
+            var payloadPath = Path.Combine(payloadRoot, RetroWfcPayload.PayloadRelativePath(gameUnderTest));
             Directory.CreateDirectory(Path.GetDirectoryName(payloadPath)!);
-            using var signingRsa = RSA.Create(2048);
-            var signingKey = signingRsa.ExportParameters(includePrivateParameters: false);
-            var bytes = new byte[0x140];
-            "WWFC/Payload"u8.CopyTo(bytes);
-            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x0C), (uint)bytes.Length);
-            bytes[^1] = 0x5A;
-            signingRsa.SignData(bytes.AsSpan(0x110), HashAlgorithmName.SHA256,
-                RSASignaturePadding.Pkcs1).CopyTo(bytes.AsSpan(0x10));
+            var bytes = SignedPayload(RetroWfcPayload.PayloadGame(gameUnderTest));
             File.WriteAllBytes(payloadPath, bytes);
-            _ = InputValidation.ValidateStagedRetroWfcPayloadDirectory(payloadRoot, signingKey);
+            _ = InputValidation.ValidateStagedRetroWfcPayloadDirectory(payloadRoot, gameUnderTest, signingKey);
             try
             {
-                _ = InputValidation.ValidateStagedRetroWfcPayloadDirectory(payloadRoot);
+                _ = InputValidation.ValidateStagedRetroWfcPayloadDirectory(payloadRoot, gameUnderTest);
                 throw new Exception("A payload signed by a foreign key passed the pinned production key.");
             }
             catch (InvalidDataException) { }
-            var shaA = InputValidation.ComputeRetroWfcPayloadSha256(payloadRoot, signingKey);
+            var shaA = InputValidation.ComputeRetroWfcPayloadSha256(payloadRoot, gameUnderTest, signingKey);
             var snapshot = new RetroWfcPayloadSnapshot(payloadRoot, shaA, bytes.Length);
             JsonState.Write(Path.Combine(installation.RetroDirectory, ProductFingerprint.FileName),
                 new ProductFingerprint
@@ -698,7 +1104,7 @@ internal static class SelfTests
             File.WriteAllBytes(payloadPath, bytes);
             try
             {
-                _ = InputValidation.ValidateStagedRetroWfcPayloadDirectory(payloadRoot, signingKey);
+                _ = InputValidation.ValidateStagedRetroWfcPayloadDirectory(payloadRoot, gameUnderTest, signingKey);
                 throw new Exception("A payload with a malformed declared length was accepted.");
             }
             catch (InvalidDataException) { }
@@ -708,7 +1114,7 @@ internal static class SelfTests
             File.WriteAllBytes(payloadPath, bytes);
             try
             {
-                _ = InputValidation.ValidateStagedRetroWfcPayloadDirectory(payloadRoot, signingKey);
+                _ = InputValidation.ValidateStagedRetroWfcPayloadDirectory(payloadRoot, gameUnderTest, signingKey);
                 throw new Exception("A payload with tampered signed content was accepted.");
             }
             catch (InvalidDataException) { }
@@ -718,7 +1124,7 @@ internal static class SelfTests
             File.WriteAllBytes(payloadPath, bytes);
             try
             {
-                _ = InputValidation.ValidateStagedRetroWfcPayloadDirectory(payloadRoot, signingKey);
+                _ = InputValidation.ValidateStagedRetroWfcPayloadDirectory(payloadRoot, gameUnderTest, signingKey);
                 throw new Exception("A payload with a malformed header was accepted.");
             }
             catch (InvalidDataException) { }
@@ -726,6 +1132,153 @@ internal static class SelfTests
         finally
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static void TestLiteralBuildScriptPath() => WithTempDirectory("build-path", root =>
+    {
+        var sibling = InstalledLayout.Workspace(Path.Combine(root, "E"));
+        Directory.CreateDirectory(sibling);
+        File.WriteAllText(Path.Combine(sibling, "LocalBuild.ps1"), "throw 'wrong workspace'");
+        var install = Path.Combine(root, "[Emulators]");
+        var workspace = InstalledLayout.Workspace(install);
+        Directory.CreateDirectory(workspace);
+        File.WriteAllText(Path.Combine(workspace, "LocalBuild.ps1"), """
+            param($Workspace, $Toolkit, $Profile, $OutputDirectory, $X86CpuProfile, [switch]$ForceCleanBuild)
+            if ($PSScriptRoot -ne $Workspace -or !$ForceCleanBuild) { throw 'wrong build arguments' }
+            [IO.File]::WriteAllBytes((Join-Path $OutputDirectory 'WiiCompiled.exe'), [byte[]]::new(65536))
+            [IO.File]::WriteAllText((Join-Path $OutputDirectory 'local-build.json'), '{}')
+            """);
+        var output = Directory.CreateDirectory(Path.Combine(install, "O'Brien & $test")).FullName;
+        var service = new LocalBuildService(new DelegatingInstallReporter(_ => { }));
+        service.BuildAsync(install, BuildProfile.Base, output, RetroWfcPayloadMode.NotApplicable,
+            null, null, CancellationToken.None, forceCleanBuild: true).GetAwaiter().GetResult();
+    });
+
+    private static void TestBlockedLaunchDetection()
+    {
+        // Lines from setup logs where security software kept the compiler or linker from starting.
+        if (!LocalBuildService.IsBlockedLaunch("ninja: fatal: CreateProcess: Access is denied."))
+            throw new Exception("A refused ninja launch was not detected.");
+        if (!LocalBuildService.IsBlockedLaunch(
+                @"C:\Users\u\AppData\Roaming\CT-MKWII\Recomp\Install\Toolkit\llvm-mingw\bin\clang-22: Permission denied "))
+            throw new Exception("A refused clang launch was not detected.");
+        // CMake reports a refused Ninja launch with libuv's bare error text, and PowerShell a refused CMake.
+        if (!LocalBuildService.IsBlockedLaunch("operation not permitted"))
+            throw new Exception("A refused Ninja launch was not detected.");
+        if (!LocalBuildService.IsBlockedLaunch("This command cannot be run due to the error: Access is denied."))
+            throw new Exception("A refused CMake launch was not detected.");
+        if (LocalBuildService.IsBlockedLaunch(@"C:\work\shard.cpp:12:3: error: use of undeclared identifier 'x'"))
+            throw new Exception("A compile error was taken for a refused launch.");
+        if (LocalBuildService.IsBlockedLaunch("rm: cannot remove 'out': Permission denied"))
+            throw new Exception("An unrelated permission error was taken for a refused compiler launch.");
+
+        var blocked = false;
+        foreach (var line in new[]
+                 {
+                     "MKWCBUILD:ATTEMPT 1 of 3", "ninja: fatal: CreateProcess: Access is denied.",
+                     "MKWCBUILD:ATTEMPT 2 of 3", @"C:\work\shard.cpp:1:1: error: x"
+                 })
+            blocked = LocalBuildService.UpdateLaunchBlocked(blocked, line);
+        if (blocked)
+            throw new Exception("A blocked launch in an earlier attempt explained a later compile error.");
+        if (!LocalBuildService.UpdateLaunchBlocked(
+                LocalBuildService.UpdateLaunchBlocked(false, "ninja: fatal: CreateProcess: Access is denied."),
+                "ninja: build stopped: subcommand failed."))
+            throw new Exception("A blocked launch was forgotten before its attempt ended.");
+    }
+
+    /// <summary>
+    /// A blocked launch is retried once without cleaning, so completed work survives; only another kind
+    /// of failure falls back to a clean build.
+    /// </summary>
+    private static void TestBuildRetries()
+    {
+        List<bool> Run(bool forceClean, params Exception?[] outcomes)
+        {
+            var calls = new List<bool>();
+            ProductRepairService.BuildWithRetriesAsync(forceClean, _ => { }, clean =>
+            {
+                calls.Add(clean);
+                var outcome = outcomes[calls.Count - 1];
+                return outcome is null ? Task.CompletedTask : Task.FromException(outcome);
+            }).GetAwaiter().GetResult();
+            return calls;
+        }
+        static string Describe(List<bool> calls) => string.Join(",", calls);
+        var blocked = new BuildLaunchBlockedException("blocked");
+        var failed = new InvalidOperationException("failed");
+
+        if (Describe(Run(false, blocked, null)) != "False,False")
+            throw new Exception("A blocked launch was not retried without cleaning.");
+        if (Describe(Run(true, blocked, null)) != "True,False")
+            throw new Exception("A blocked launch after a forced clean start discarded the completed work again.");
+        if (Describe(Run(false, blocked, failed, null)) != "False,False,True")
+            throw new Exception("An ordinary failure after a blocked launch did not fall back to a clean build.");
+        if (Describe(Run(false, failed, blocked, null)) != "False,True,False")
+            throw new Exception("A blocked launch during the clean fallback was not retried.");
+        try
+        {
+            Run(false, blocked, failed, blocked, null);
+            throw new Exception("A second blocked launch in one operation was retried.");
+        }
+        catch (BuildLaunchBlockedException) { }
+        if (Describe(Run(false, failed, null)) != "False,True")
+            throw new Exception("An ordinary failure did not fall back to a clean build.");
+        try
+        {
+            Run(false, blocked, blocked, null);
+            throw new Exception("A launch blocked twice was retried again.");
+        }
+        catch (BuildLaunchBlockedException) { }
+        try
+        {
+            Run(true, failed, null);
+            throw new Exception("A forced clean build was retried after an ordinary failure.");
+        }
+        catch (InvalidOperationException ex) when (ex.Message == "failed") { }
+        try
+        {
+            Run(false, new AppControlBlockedException("app control"), null);
+            throw new Exception("A build blocked by App Control was retried.");
+        }
+        catch (AppControlBlockedException) { }
+    }
+
+    private static void TestAppControlBlockDetection()
+    {
+        if (!LocalBuildService.IsAppControlBlock(new System.ComponentModel.Win32Exception(4551)))
+            throw new Exception("An App Control policy refusal was not recognized.");
+        // Malicious/unwanted verdicts and reputation-service outages must not advise turning protection off.
+        foreach (var code in new[] { 2, 5, 193, 4550, 4552, 4556, 4557, 4559, 4560, 4580, 4581, 4582, 4583 })
+            if (LocalBuildService.IsAppControlBlock(new System.ComponentModel.Win32Exception(code)))
+                throw new Exception($"Start failure {code} was taken for an App Control refusal.");
+        if (LocalBuildService.IsAppControlBlock(new InvalidOperationException("4551")))
+            throw new Exception("A non-Win32 failure was taken for an App Control refusal.");
+
+        var toolkit = Path.Combine(Path.GetTempPath(), "mkwc-appcontrol-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            if (LocalBuildService.FindAppControlBlockedTool(toolkit) is not null)
+                throw new Exception("A toolkit without tools reported an App Control block.");
+            // A file Windows cannot start at all is an ordinary start failure, not a policy refusal.
+            Directory.CreateDirectory(Path.Combine(toolkit, "Ninja"));
+            File.WriteAllText(Path.Combine(toolkit, "Ninja", "ninja.exe"), "not an executable");
+            if (LocalBuildService.FindAppControlBlockedTool(toolkit) is not null)
+                throw new Exception("An invalid executable was reported as an App Control block.");
+            var bin = Path.Combine(toolkit, "llvm-mingw", "bin");
+            Directory.CreateDirectory(bin);
+            foreach (var name in new[] { "clang-22.exe", "clang-format.exe", "clang-scan-deps.exe", "clang-.exe" })
+                File.WriteAllText(Path.Combine(bin, name), "");
+            var compilers = LocalBuildService.AppControlProbePaths(toolkit)
+                .Where(path => Path.GetFileName(path).StartsWith("clang-", StringComparison.Ordinal)).ToList();
+            if (compilers.Count != 1 || Path.GetFileName(compilers[0]) != "clang-22.exe")
+                throw new Exception("The probe did not pick exactly the real clang compiler: " +
+                                    string.Join(", ", compilers.Select(Path.GetFileName)));
+        }
+        finally
+        {
+            if (Directory.Exists(toolkit)) Directory.Delete(toolkit, recursive: true);
         }
     }
 
@@ -741,6 +1294,57 @@ internal static class SelfTests
             throw new Exception("A permanent I/O failure would be retried.");
         if (InstallTransaction.IsTransientLock(new InvalidDataException("bad")))
             throw new Exception("A non-I/O failure would be retried.");
+    }
+
+    private static void TestHostCpuRequirement()
+    {
+        // Leaf 1 ecx, leaf 7 ebx, leaf 0x80000001 ecx of a v2-only and a v3 processor.
+        const uint v2Leaf1 = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
+        const uint v3Leaf1 = v2Leaf1 | (1u << 12) | (1u << 22) | (1u << 27) | (1u << 28) | (1u << 29);
+        const uint v3Leaf7 = (1u << 3) | (1u << 5) | (1u << 8);
+        Func<uint, uint[]> Cpu(uint maxBasic, uint leaf1, uint leaf7, uint extended) => leaf => leaf switch
+        {
+            0 => [maxBasic, 0, 0, 0],
+            1 => [0, 0, leaf1, 0],
+            7 => [0, leaf7, 0, 0],
+            0x80000000u => [0x80000001u, 0, 0, 0],
+            0x80000001u => [0, 0, extended, 0],
+            _ => [0, 0, 0, 0]
+        };
+        var nehalem = Cpu(11, v2Leaf1, 0, 1u);
+        var haswell = Cpu(13, v3Leaf1, v3Leaf7, 1u | (1u << 5));
+
+        void Expect(IReadOnlyList<string> actual, string expected, string what)
+        {
+            if (string.Join(", ", actual) != expected)
+                throw new Exception($"{what}: expected [{expected}], got [{string.Join(", ", actual)}].");
+        }
+
+        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V2, nehalem, false), "",
+            "A v2 processor was rejected for the v2 build");
+        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V3, nehalem, false),
+            "FMA, MOVBE, OSXSAVE, AVX, F16C, BMI1, AVX2, BMI2, LZCNT", "A v2 processor for the v3 build");
+        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V3, haswell, true), "",
+            "A v3 processor was rejected");
+        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V2, haswell, false), "",
+            "A v3 processor was rejected for the v2 build");
+        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V3, haswell, false),
+            "operating system support for AVX register state (XCR0 YMM bits)", "Disabled AVX state");
+        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V3, Cpu(6, v3Leaf1, v3Leaf7, 1u | (1u << 5)), true),
+            "BMI1, AVX2, BMI2", "Unavailable leaf 7");
+        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V2, Cpu(11, v2Leaf1, 0, 0), false),
+            "LAHF-SAHF", "Missing LAHF/SAHF");
+
+        if (HostCpuRequirement.SelectBuildProfile(nehalem, false) != X86CpuProfile.V2)
+            throw new Exception("A v2 processor was not given the v2 build.");
+        if (HostCpuRequirement.SelectBuildProfile(haswell, true) != X86CpuProfile.V3)
+            throw new Exception("A v3 processor was not given the v3 build.");
+        if (HostCpuRequirement.SelectBuildProfile(haswell, false) != X86CpuProfile.V2)
+            throw new Exception("A v3 processor without AVX state was given the v3 build.");
+
+        var message = HostCpuRequirement.Describe(X86CpuProfile.V3, ["AVX2"]);
+        if (!message.Contains("x86-64-v3") || !message.Contains("Missing on this machine: AVX2"))
+            throw new Exception("The unsupported-processor message lost its detail.");
     }
 
     private static void TestRetroWfcTransientRetryPolicy()
@@ -1073,10 +1677,10 @@ internal static class SelfTests
             if (topologyChangedRuntimeAssets == changedRuntimeAssets)
                 throw new Exception("An empty copied runtime-asset directory was omitted from its identity.");
 
-            // Cache-reuse subsets: translator or runtime/src changes (the translator regex-scans it
-            // for native overrides and effect contracts) invalidate translation but not toolchain,
-            // since CMake/Ninja rebuild exactly the affected objects; a compiler change invalidates
-            // only toolchain; a native_prebuilt provenance rewrite invalidates neither.
+            // Cache-reuse subsets: translator or native registration changes invalidate translation
+            // but not toolchain, since CMake/Ninja rebuild exactly the affected objects; a compiler
+            // change invalidates only toolchain; a native_prebuilt provenance rewrite invalidates
+            // neither. Without a current native index, runtime/src itself decides translation.
             var components = ToolkitFingerprint.ComputeComponents(root);
             if (components.Compile != afterPatch)
                 throw new Exception("ComputeComponents disagrees with the compile identity.");
@@ -1087,15 +1691,36 @@ internal static class SelfTests
                 throw new Exception("A new translator did not change the translation identity.");
             if (afterNewTranslator.NativeToolchain != components.NativeToolchain)
                 throw new Exception("A new translator needlessly changed the native toolchain identity.");
-            File.WriteAllText(Path.Combine(root, "BuildWorkspace", "runtime", "src", "main.cpp"),
-                "int main3();");
+            var runtimeMain = Path.Combine(root, "BuildWorkspace", "runtime", "src", "main.cpp");
+            File.WriteAllText(runtimeMain, "int main3();");
+            var afterUnindexedRuntime = ToolkitFingerprint.ComputeComponents(root);
+            if (afterUnindexedRuntime.Translation == afterNewTranslator.Translation)
+                throw new Exception("A runtime source change without a native index did not change the translation identity.");
+
+            File.WriteAllText(runtimeMain, "int main();");
+            if (WriteFakeNativeIndex(root, "\"a\"") !=
+                "50b9779591f4b205751361c8899accd362f96ea5dfd32febed1bedca534c523a")
+                throw new Exception("The native index source digest no longer matches the translator's.");
+            var indexed = ToolkitFingerprint.ComputeComponents(root);
+            File.WriteAllText(runtimeMain, "int main3();");
+            WriteFakeNativeIndex(root, "\"a\"");
             var afterNewRuntime = ToolkitFingerprint.ComputeComponents(root);
-            if (afterNewRuntime.Translation == afterNewTranslator.Translation)
-                throw new Exception("A runtime source change did not change the translation identity.");
-            if (afterNewRuntime.NativeToolchain != afterNewTranslator.NativeToolchain)
+            if (afterNewRuntime.Translation != indexed.Translation)
+                throw new Exception("A runtime source change with unchanged registrations changed the translation identity.");
+            if (afterNewRuntime.NativeToolchain != indexed.NativeToolchain)
                 throw new Exception("A runtime source change needlessly changed the native toolchain identity.");
-            if (afterNewRuntime.Compile == afterNewTranslator.Compile)
+            if (afterNewRuntime.Compile == indexed.Compile)
                 throw new Exception("A runtime source change did not change the compile identity.");
+            File.WriteAllText(runtimeMain, "int main4();");
+            if (ToolkitFingerprint.ComputeComponents(root).Translation == afterNewRuntime.Translation)
+                throw new Exception("A stale native index was trusted for the translation identity.");
+            File.WriteAllText(runtimeMain, "int main3();");
+            WriteFakeNativeIndex(root, "\"a\", \"b\"");
+            afterNewRuntime = ToolkitFingerprint.ComputeComponents(root);
+            if (afterNewRuntime.Translation == indexed.Translation)
+                throw new Exception("A native registration change did not change the translation identity.");
+            if (afterNewRuntime.NativeToolchain != indexed.NativeToolchain)
+                throw new Exception("A native registration change needlessly changed the native toolchain identity.");
             File.WriteAllText(Path.Combine(root, "Toolkit", "llvm-mingw", "bin", "clang-22.exe"),
                 "clang-v2");
             var afterNewCompiler = ToolkitFingerprint.ComputeComponents(root);
@@ -1148,13 +1773,34 @@ internal static class SelfTests
         }
     }
 
+    /// <summary>Writes a native index current for the fake runtime/src; returns its source digest.</summary>
+    private static string WriteFakeNativeIndex(string root, string registrations)
+    {
+        var source = Path.Combine(root, "BuildWorkspace", "runtime", "src");
+        var manifest = new System.Text.StringBuilder();
+        foreach (var (relative, path) in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories)
+                     .Where(path => path.EndsWith(".cpp", StringComparison.OrdinalIgnoreCase) ||
+                                    path.EndsWith(".h", StringComparison.OrdinalIgnoreCase) ||
+                                    path.EndsWith(".hpp", StringComparison.OrdinalIgnoreCase))
+                     .Select(path => (Path.GetRelativePath(source, path).Replace('\\', '/'), path))
+                     .OrderBy(item => item.Item1, StringComparer.Ordinal))
+            manifest.Append(InputValidation.Sha256File(path)).Append("  ").Append(relative).Append('\n');
+        var digest = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(manifest.ToString())))
+            .ToLowerInvariant();
+        File.WriteAllText(Path.Combine(root, "BuildWorkspace", "runtime", "native-index.json"),
+            "{\n  \"format\": \"wiicompiled-runtime-native-index\",\n  \"sourceDigest\": \"" + digest +
+            "\",\n  \"registrations\": [" + registrations + "]\n}\n");
+        return digest;
+    }
+
     private static void CreateFakeToolkit(string root)
     {
         Directory.CreateDirectory(Path.Combine(root, "Toolkit", "Translator"));
         Directory.CreateDirectory(Path.Combine(root, "Toolkit", "CMake", "bin"));
         Directory.CreateDirectory(Path.Combine(root, "Toolkit", "Ninja"));
         Directory.CreateDirectory(Path.Combine(root, "Toolkit", "llvm-mingw", "bin"));
-        Directory.CreateDirectory(Path.Combine(root, "BuildWorkspace", "projects", "mkwii"));
+        foreach (var project in new[] { "mkwii", "mkwii-ntsc-u", "mkwii-ntsc-j" })
+            Directory.CreateDirectory(Path.Combine(root, "BuildWorkspace", "projects", project));
         Directory.CreateDirectory(Path.Combine(root, "BuildWorkspace", "runtime", "src"));
         Directory.CreateDirectory(Path.Combine(root, "BuildWorkspace", "runtime", "assets", "wii", "shared2",
             "wc24"));
@@ -1181,7 +1827,8 @@ internal static class SelfTests
         File.WriteAllText(Path.Combine(root, "Toolkit", "nodtool.exe"), "tool");
         File.WriteAllText(Path.Combine(root, "BuildWorkspace", "LocalBuild.ps1"), "# build");
         File.WriteAllText(Path.Combine(root, "BuildWorkspace", "NativeBuildFlags.ps1"), "# flags");
-        File.WriteAllText(Path.Combine(root, "BuildWorkspace", "projects", "mkwii", "recomp.yml"), "profiles: {}");
+        foreach (var project in new[] { "mkwii", "mkwii-ntsc-u", "mkwii-ntsc-j" })
+            File.WriteAllText(Path.Combine(root, "BuildWorkspace", "projects", project, "recomp.yml"), "profiles: {}");
         File.WriteAllText(Path.Combine(root, "BuildWorkspace", "runtime", "CMakeLists.txt"), "cmake_minimum_required(VERSION 3.20)");
         File.WriteAllText(Path.Combine(root, "BuildWorkspace", "runtime", "src", "main.cpp"), "int main();");
         File.WriteAllText(Path.Combine(root, "BuildWorkspace", "runtime", "assets", "wii", "shared2", "wc24",

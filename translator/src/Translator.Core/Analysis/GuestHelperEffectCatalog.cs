@@ -27,6 +27,15 @@ public sealed record GuestHelperEffect(
 /// </summary>
 public static class GuestHelperEffectCatalog
 {
+    // These helpers still reach registers through the thread's CpuContext.
+    private static readonly FrozenSet<string> ContextHelpers = new[]
+    {
+        "PPC_Stwcx", "PPC_Mcrxr", "PPC_Mcrfs", "PPC_ReadSpr", "PPC_WriteSpr",
+        "PPC_Lswi", "PPC_Lswx", "PPC_Stswi", "PPC_Stswx", "OSSystemCall"
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    internal static bool RequiresMaterializedContext(string target) => ContextHelpers.Contains(target);
+
     // The effects below are constants, so one shared instance per distinct
     // effect is handed out instead of allocating a record per call site.
     // GuestHelperEffect is an immutable record: every member is init-only.
@@ -86,7 +95,7 @@ public static class GuestHelperEffectCatalog
         "PPC_Fres", "PPC_Frsqrte", "PPC_Fsel", "PPC_Fsqrt", "PPC_Fsubs",
         "PPC_PsAbs", "PPC_PsAdd", "PPC_PsDiv", "PPC_PsMadd", "PPC_PsMadds0",
         "PPC_PsMadds1", "PPC_PsMerge00", "PPC_PsMerge01", "PPC_PsMerge10",
-        "PPC_PsMerge11", "PPC_PsMsub", "PPC_PsMul", "PPC_PsMuls0", "PPC_PsMuls1",
+        "PPC_PsMerge11", "PPC_PsMr", "PPC_PsMsub", "PPC_PsMul", "PPC_PsMuls0", "PPC_PsMuls1",
         "PPC_PsNabs", "PPC_PsNeg", "PPC_PsNmadd", "PPC_PsNmsub", "PPC_PsRes",
         "PPC_PsRsqrte", "PPC_PsSel", "PPC_PsSub", "PPC_PsSum0", "PPC_PsSum1",
         "PPC_Mftb", "PPC_Mftbu", "PPC_TrapWord"
@@ -107,7 +116,9 @@ public static class GuestHelperEffectCatalog
     /// </summary>
     private static readonly string[] FpscrAndGqrHelpers =
     {
-        "PPC_Mffs", "PPC_Mtfsb0", "PPC_Mtfsb1", "PPC_Mtfsf", "PPC_Mtfsfi", "PPC_PsqL", "PPC_PsqSt"
+        "PPC_Mffs", "PPC_Mtfsb0", "PPC_Mtfsb1", "PPC_Mtfsf", "PPC_Mtfsfi", "PPC_PsqL", "PPC_PsqSt",
+        // Compares its explicit arguments and either returns or stops the program.
+        "PPC_CheckGqrInvariant"
     };
 
     /// <summary>
