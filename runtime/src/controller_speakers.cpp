@@ -214,6 +214,11 @@ void Run(State& state) {
                 }
             }
             for (size_t j = 0; output && j < queue.size; ++j) {
+                {
+                    // Reassignment clears readiness even for a batch already taken by this worker.
+                    std::lock_guard check(state.mutex);
+                    if (state.stopping || !(state.ready & (1u << i))) break;
+                }
                 if (!output->Write(queue.blocks[j])) output.reset();
             }
             std::lock_guard publish(state.mutex);
