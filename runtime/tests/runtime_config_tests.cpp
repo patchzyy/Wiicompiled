@@ -35,6 +35,19 @@ bool SetsOffset(const std::string& original, const char* message) {
 
 int main() {
     {
+        std::istringstream input("[audio]\nvolume = 0.25\nwii_remote_volume = 0\nps4_speaker_volume = 0.5\n"
+                                 "ps5_speaker_volume = 1\n[controller]\nwii_speaker_volume = 89\n");
+        const auto config = RuntimeConfigFile::ParseConfig(input, "speakers.toml");
+        if (!Require(config.audioVolume == 0.25f && config.wiiSpeakerVolume == 89 &&
+                     config.speakerVolumes[0] == 0.0f && config.speakerVolumes[1] == 0.5f &&
+                     config.speakerVolumes[2] == 1.0f, "speaker gains were not independent")) return 1;
+        std::istringstream bad("[audio]\nwii_remote_volume = -1\nps4_speaker_volume = true\nps5_speaker_volume = 2\n");
+        const auto invalid = RuntimeConfigFile::ParseConfig(bad, "invalid.toml");
+        for (const auto& gain : invalid.speakerVolumes) {
+            if (!Require(!gain, "invalid speaker gain accepted")) return 1;
+        }
+    }
+    {
         std::istringstream input("[video]\nframe_interpolation_fps = 240\n");
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp240.toml");
         if (!Require(config.frameInterpolationFps == std::optional<uint32_t>{240u},

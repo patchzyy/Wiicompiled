@@ -23,6 +23,7 @@
 #include <toml.hpp>
 #include "platform/host_platform.h"
 #include "host_file.h"
+#include "controller_speakers.h"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -65,6 +66,7 @@ struct RuntimeUserConfig {
     std::optional<float> audioSoundEffectsVolume;
     std::optional<float> audioUiVolume;
     std::optional<float> audioVoicesVolume;
+    std::array<std::optional<float>, ControllerSpeakers::Count> speakerVolumes;
     std::optional<bool> audioMuted;
     std::optional<bool> audioMixWorker;
     std::optional<bool> attenuateMusicWhenMediaPlays;
@@ -317,6 +319,9 @@ inline void EnsureConfigFile() {
               "sound_effects_volume = 1.0\n"
               "ui_volume = 1.0\n"
               "voices_volume = 1.0\n"
+              "wii_remote_volume = 1.0\n"
+              "ps4_speaker_volume = 1.0\n"
+              "ps5_speaker_volume = 1.0\n"
               "muted = false\n"
               "attenuate_music_when_media_plays = false\n"
               "# Runs the AX/DSP voice mix on its own thread, joined before the\n"
@@ -511,6 +516,9 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.audioSoundEffectsVolume = readVolume("sound_effects_volume");
     config.audioUiVolume = readVolume("ui_volume");
     config.audioVoicesVolume = readVolume("voices_volume");
+    for (size_t i = 0; i < config.speakerVolumes.size(); ++i) {
+        config.speakerVolumes[i] = readVolume(ControllerSpeakers::kKeys[i]);
+    }
     config.audioMuted = FindConfigValue<bool>(document, "audio", "muted");
     config.audioMixWorker = FindConfigValue<bool>(document, "audio", "mix_worker");
     config.attenuateMusicWhenMediaPlays =
@@ -874,6 +882,12 @@ inline bool SetUiVolume(float value) {
     std::ostringstream formatted;
     formatted << value;
     return WriteSetting("audio", "ui_volume", formatted.str());
+}
+
+inline bool SetSpeakerVolume(size_t device, float value) {
+    value = std::clamp(value, 0.0f, 1.0f);
+    Mutable().speakerVolumes[device] = value;
+    return WriteSetting("audio", ControllerSpeakers::kKeys[device], std::to_string(value));
 }
 
 inline bool SetVoicesVolume(float value) {

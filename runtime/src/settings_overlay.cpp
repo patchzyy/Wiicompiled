@@ -1,6 +1,7 @@
 #include "settings_overlay.h"
 #include "gx_worker.h"
 #include "audio_backend.h"
+#include "controller_speakers.h"
 #include "aurora_events.h"
 #include "controller_button_names.h"
 #include "controller_mapping_wizard.h"
@@ -176,6 +177,9 @@ struct ResolutionItem {
 };
 
 using Clock = std::chrono::steady_clock;
+
+bool g_muteSaveFailed = false;
+Clock::time_point g_muteWarningUntil{};
 
 constexpr auto kCursorAutoHideDelay = std::chrono::seconds(5);
 Clock::time_point g_lastMouseActivity{Clock::now()};
@@ -1087,6 +1091,11 @@ void DrawControllerSettings() {
     DrawRumbleSettings();
 }
 
+void ApplyMute() {
+    AudioBackend::Instance().SetMuted(g_audioMuted);
+    g_muteSaveFailed = !RuntimeConfigFile::SetAudioMuted(g_audioMuted);
+}
+
 void DrawAudioSettings() {
     ImGui::SetNextItemWidth(220.0f);
     if (ImGui::SliderInt("Master", &g_audioVolumePercent, 0, 100, "%d%%")) {
@@ -1115,13 +1124,31 @@ void DrawAudioSettings() {
         RuntimeConfigFile::SetVoicesVolume(volume);
     }
     const float labelColumn = ImGui::GetCursorPosX() + ImGui::CalcItemWidth();
-    if (ImGui::Checkbox("Mute", &g_audioMuted)) {
-        AudioBackend::Instance().SetMuted(g_audioMuted);
-        RuntimeConfigFile::SetAudioMuted(g_audioMuted);
-    }
+    if (ImGui::Checkbox("Mute", &g_audioMuted)) ApplyMute();
     ImGui::SameLine();
     DrawKeyBinding("Mute shortcut", g_muteHotkey, RebindKind::MuteHotkey, 0,
                    std::max(60.0f, labelColumn - ImGui::GetCursorPosX()));
+    if (g_muteSaveFailed) {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "Session only. Could not save mute to Config.toml.");
+    }
+    ImGui::Separator();
+    constexpr std::array<const char*, ControllerSpeakers::Count> labels{
+        "Wii Remote Speaker", "PS4 Speaker", "PS5 Speaker"};
+    static std::array<bool, ControllerSpeakers::Count> saveFailed{};
+    for (size_t i = 0; i < labels.size(); ++i) {
+        int percent = static_cast<int>(std::lround(ControllerSpeakers::volume[i].load() * 100.0f));
+        if (ImGui::SliderInt(labels[i], &percent, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
+            const float volume = percent / 100.0f;
+            ControllerSpeakers::volume[i] = volume;
+            saveFailed[i] = !RuntimeConfigFile::SetSpeakerVolume(i, volume);
+        }
+        if (i != ControllerSpeakers::WiiRemote && ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Requires Windows and a USB audio connection to a DualShock 4 v2 or DualSense.");
+        }
+        if (saveFailed[i]) {
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "Session only. Could not save to Config.toml.");
+        }
+    }
     ImGui::Separator();
     if (ImGui::Checkbox("Mix audio on a worker thread", &g_audioMixWorker)) {
         // Applies immediately: SetMixWorkerEnabled joins any in-flight mix
@@ -2045,6 +2072,9 @@ void InitializeRuntimeSettings() noexcept {
     ApplyConfiguredMappings();
     AudioBackend::Instance().SetMasterVolume(static_cast<float>(g_audioVolumePercent) / 100.0f);
     AudioBackend::Instance().SetMuted(g_audioMuted);
+    for (size_t i = 0; i < ControllerSpeakers::Count; ++i) {
+        ControllerSpeakers::volume[i] = RuntimeConfigFile::Get().speakerVolumes[i].value_or(1.0f);
+    }
     MusicAttenuation::SetMusicVolume(static_cast<float>(g_musicVolumePercent) / 100.0f);
     MusicAttenuation::SetSoundEffectsVolume(static_cast<float>(g_soundEffectsVolumePercent) / 100.0f);
     MusicAttenuation::SetUiVolume(static_cast<float>(g_uiVolumePercent) / 100.0f);
@@ -2096,8 +2126,8 @@ void HandleEvents(const AuroraEvent* events) noexcept {
         if (!g_rebind.active && g_muteHotkey != PAD_KEY_INVALID &&
             IsToggleKey(ev->sdl, static_cast<SDL_Scancode>(g_muteHotkey))) {
             g_audioMuted = !g_audioMuted;
-            AudioBackend::Instance().SetMuted(g_audioMuted);
-            RuntimeConfigFile::SetAudioMuted(g_audioMuted);
+            ApplyMute();
+            if (g_muteSaveFailed) g_muteWarningUntil = Clock::now() + std::chrono::seconds(5);
         }
         if (!g_rebind.active && IsToggleKey(ev->sdl, SDL_SCANCODE_ESCAPE)) {
             if (g_restartPromptOpen) {
@@ -2132,6 +2162,7 @@ void ReleaseControllers() noexcept {
     constexpr std::array<uint32_t, PAD_MAX_CONTROLLERS> stopAll{
         PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD};
     PADControlAllMotors(stopAll.data());
+    ControllerSpeakers::Shutdown();
     Wiimote::Shutdown();
     // SDL hands LED and rumble reports to its own HIDAPI sender thread rather
     // than writing them here, so without this the process dies before the
@@ -2150,6 +2181,16 @@ void Draw() noexcept {
     }
     DrawFpsOverlay();
     DrawTopBar();
+    if (g_muteSaveFailed && Clock::now() < g_muteWarningUntil) {
+        const auto* viewport = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(ImVec2(viewport->GetCenter().x, viewport->WorkPos.y + 12.0f),
+                                ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+        if (ImGui::Begin("Mute warning", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDecoration |
+                         ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings)) {
+            ImGui::TextUnformatted("Session only. Could not save mute to Config.toml.");
+        }
+        ImGui::End();
+    }
     DrawExitPrompt();
     DrawRestartPrompt();
     controller_mapping_wizard::Draw();

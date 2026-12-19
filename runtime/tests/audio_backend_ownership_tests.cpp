@@ -1,4 +1,5 @@
 #include "audio_backend.h"
+#include "controller_speakers.h"
 #include <SDL3/SDL_init.h>
 
 #include <iostream>
@@ -88,7 +89,16 @@ int main() {
             Require(audio.Init(48000, 2) && initCalls == initialized,
                     "retry lost or duplicated subsystem ownership");
         }
+        using namespace ControllerSpeakers;
+        volume[WiiRemote] = 0.5f;
+        volume[PS4] = 0.75f;
+        volume[PS5] = 1.0f;
         audio.SetMasterVolume(0.25f);
+        audio.SetMuted(true);
+        Require(Gain(WiiRemote) == 0 && Gain(PS4) == 0 && Gain(PS5) == 0, "mute left controller audio playing");
+        audio.SetMuted(false);
+        Require(Gain(WiiRemote) == 0.5f && Gain(PS4) == 0.75f && Gain(PS5) == 1.0f,
+                "master volume or mute changed speaker levels");
         audio.SetSilenced(true);
         Require(gain == 0.0f && audio.Init(32000, 2) && gain == 0.0f,
                 "format replacement lost silence");

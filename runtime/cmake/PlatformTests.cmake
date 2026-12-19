@@ -71,6 +71,11 @@ target_include_directories(mkw_discord_presence_protocol_tests PRIVATE "${MKW_TE
 target_compile_features(mkw_discord_presence_protocol_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_discord_presence_protocol_tests COMMAND mkw_discord_presence_protocol_tests)
 
+add_executable(mkw_controller_speakers_tests "${MKW_TEST_RUNTIME_DIR}/tests/controller_speakers_tests.cpp")
+target_include_directories(mkw_controller_speakers_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+target_compile_features(mkw_controller_speakers_tests PRIVATE cxx_std_20)
+add_test(NAME mkw_controller_speakers_tests COMMAND mkw_controller_speakers_tests)
+
 add_executable(mkw_runtime_config_tests "${MKW_TEST_RUNTIME_DIR}/tests/runtime_config_tests.cpp")
 target_include_directories(mkw_runtime_config_tests PRIVATE
     "${MKW_TEST_RUNTIME_DIR}/include"

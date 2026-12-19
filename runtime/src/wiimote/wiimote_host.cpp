@@ -1,9 +1,11 @@
 #include "wiimote_host.h"
 
+#include "controller_speakers.h"
 #include "input_bindings.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "wiimote_extension.h"
+#include "wiimote_output.h"
 #include "wiimote_platform.h"
 
 #include <SDL3/SDL_hidapi.h>
@@ -30,7 +32,6 @@ namespace Wiimote {
 namespace HostDetail {
 
 using Clock = std::chrono::steady_clock;
-using Report = std::vector<uint8_t>;
 
 constexpr uint16_t kNintendoVendor = 0x057E;
 constexpr uint16_t kProductRemote = 0x0306;
@@ -47,7 +48,6 @@ constexpr auto kAutoPairPause = std::chrono::seconds(4);
 constexpr int kReadTimeoutMs = 200;
 constexpr size_t kInputQueueLimit = 32;
 constexpr uint16_t kButtonMask = 0x9F1F;
-constexpr uint8_t kReportSpeakerData = 0x18;
 
 enum class Phase : uint8_t {
     Waiting,    // connected to the PC, offered to the game
@@ -107,6 +107,7 @@ struct Remote {
     std::mutex writeMutex;
     std::condition_variable writeCv;
     std::deque<Report> writes;
+    std::atomic<uint64_t> outputGeneration{0};
     std::mutex inputMutex;
     std::deque<Report> input;
     // Emulation thread only.
@@ -222,7 +223,7 @@ bool Manager::PopInputReport(size_t slot, std::vector<uint8_t>& report) {
 void Manager::Queue(Remote& remote, Report report) {
     {
         std::lock_guard<std::mutex> lock(remote.writeMutex);
-        remote.writes.push_back(std::move(report));
+        QueueOutput(remote.writes, std::move(report));
     }
     remote.writeCv.notify_one();
 }
@@ -232,14 +233,10 @@ void Manager::SendOutputReport(size_t slot, const uint8_t* report, size_t size) 
     if (!remote || remote->phase != Phase::Linked || size == 0) return;
     remote->extensionState.ObserveOutput(report, size);
     const bool rumble = size >= 2 && (report[1] & 0x01) != 0;
-    const bool rumbleChanged = size >= 2 && remote->gameRumble.exchange(rumble) != rumble;
-    // PC Bluetooth cannot feed the speaker smoothly enough to sound right, but
-    // WPAD may carry a rumble change only on speaker data.
-    if (report[0] == kReportSpeakerData) {
-        if (rumbleChanged) Queue(*remote, {0x10, static_cast<uint8_t>(rumble ? 0x01 : 0x00)});
-        return;
-    }
-    Queue(*remote, Report(report, report + size));
+    const bool previousRumble = size >= 2 && remote->gameRumble.exchange(rumble);
+    Report output(report, report + size);
+    if (output[0] == kReportSpeakerData && !PrepareSpeakerData(output, previousRumble)) return;
+    Queue(*remote, std::move(output));
 }
 
 void Manager::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
@@ -258,8 +255,8 @@ void Manager::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
         }
         SetPhase(remote, Phase::Linked);
         RT_LOG(RT_TAG_HLE) << "Wii Remote " << (slot + 1) << " connected to the game" << std::endl;
-    } else if (state == Bluetooth::LinkState::Down && remote->phase == Phase::Linked) {
-        // Lost without the game asking (e.g. the controller was reset): offer it again.
+    } else if (remote->phase == Phase::Linked) {
+        // Either HID channel can close while the baseband stays connected.
         SetPhase(remote, Phase::Waiting);
         remote->wake = true;
     }
@@ -300,6 +297,7 @@ void Manager::SetPhase(const std::shared_ptr<Remote>& remote, Phase phase) {
     if (phase != Phase::Linked) {
         std::lock_guard<std::mutex> lock(remote->writeMutex);
         remote->writes.clear();
+        ++remote->outputGeneration;
     }
     remote->writeCv.notify_one();
 }
@@ -610,8 +608,12 @@ void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
 void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
     auto lastWrite = Clock::now();
     auto lastBlink = Clock::time_point{};
+    auto nextPacket = Clock::time_point{};
+    bool guestMuted = true;
+    bool speakerMuted = true;
     bool blinkOn = false;
     bool appliedRumble = false;
+    uint64_t generation = 0;
     Phase lastPhase = Phase::Linked; // forces the quiet setup on the first pass
     const auto write = [&](const Report& report) {
         if (SDL_hid_write(remote->device, report.data(), report.size()) < 0) {
@@ -626,19 +628,58 @@ void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
         {
             std::unique_lock<std::mutex> lock(remote->writeMutex);
             remote->writeCv.wait_for(lock, std::chrono::milliseconds(100),
-                                     [&] { return !remote->alive || !remote->writes.empty(); });
+                                     [&] { return !remote->alive || !remote->writes.empty() ||
+                                                  generation != remote->outputGeneration; });
+            if (generation != remote->outputGeneration) {
+                generation = remote->outputGeneration;
+                guestMuted = true;
+                nextPacket = {};
+            }
             batch.swap(remote->writes);
         }
         const bool rumbleAllowed = PAD_HLE_RumbleEnabled();
         const Phase phase = remote->phase;
         // Queued just before the game let go of the remote.
-        if (phase != Phase::Linked) batch.clear();
+        if (phase != Phase::Linked) {
+            batch.clear();
+            guestMuted = speakerMuted = true;
+            nextPacket = {};
+        }
+        const bool mute = ControllerSpeakers::Gain(ControllerSpeakers::WiiRemote) == 0;
+        const bool wantedMute = guestMuted || mute;
+        if (speakerMuted != wantedMute) {
+            const uint8_t control[]{kReportSpeakerMute,
+                                    static_cast<uint8_t>((wantedMute ? 4 : 0) | (appliedRumble && rumbleAllowed))};
+            if (SDL_hid_write(remote->device, control, sizeof(control)) >= 0) speakerMuted = wantedMute;
+        }
         for (Report& report : batch) {
+            if (generation != remote->outputGeneration) break;
             if (report.size() >= 2 && !rumbleAllowed) report[1] &= 0xFE;
-            if (!write(report)) break;
+            if (report[0] == kReportSpeakerMute && report.size() >= 2) {
+                guestMuted = (report[1] & 4) != 0;
+                speakerMuted = guestMuted || mute;
+                if (speakerMuted) report[1] |= 4;
+            }
+            if (report[0] == kReportSpeakerData) {
+                std::this_thread::sleep_until(nextPacket);
+                if (remote->phase != Phase::Linked || !remote->alive || generation != remote->outputGeneration) break;
+                // Mute can change during pacing, and the device can reject 0x19.
+                if (!PrepareSpeakerData(report, appliedRumble)) continue;
+            }
+            if (report[0] == kReportSpeakerData) {
+                const int samples = (report[1] >> 3) * 2;
+                nextPacket = std::max(nextPacket, Clock::now() - std::chrono::milliseconds(1)) +
+                             std::chrono::microseconds(samples * 1000000 / 6000);
+                // Some adapters reject streaming even when input works.
+                if (SDL_hid_write(remote->device, report.data(), report.size()) < 0) continue;
+                lastWrite = Clock::now();
+            } else if (!write(report)) {
+                break;
+            }
             if (report.size() >= 2) appliedRumble = (report[1] & 0x01) != 0;
         }
         if (!remote->alive) break;
+        if (generation != remote->outputGeneration) continue;
 
         const auto now = Clock::now();
         if (phase != lastPhase && phase != Phase::Linked && phase != Phase::PoweringOff) {
