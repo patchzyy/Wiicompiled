@@ -218,7 +218,7 @@ public static class FileSystemUtilities
             throw new IOException($"The destination drive {root} is not ready.");
         if (drive.AvailableFreeSpace < required)
         {
-            throw new IOException(
+            throw new InsufficientDiskSpaceException(
                 $"Not enough free space on {root}. {operationDescription} needs approximately " +
                 $"{FormatGiB(required)} free, but only {FormatGiB(drive.AvailableFreeSpace)} is available.");
         }

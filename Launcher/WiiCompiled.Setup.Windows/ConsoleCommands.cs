@@ -167,7 +167,7 @@ internal static class ConsoleCommands
         }
         catch (Exception ex) when (reporter is not null)
         {
-            reporter.Failure(ex.Message);
+            reporter.Failure(ex.Message, InstallFailureCodes.For(ex));
             Console.Error.WriteLine(ex);
             return 1;
         }
@@ -254,7 +254,7 @@ internal static class ConsoleCommands
         }
         catch (Exception ex) when (reporter is not null)
         {
-            reporter.Failure(ex.Message);
+            reporter.Failure(ex.Message, InstallFailureCodes.For(ex));
             Console.Error.WriteLine(ex);
             return 1;
         }

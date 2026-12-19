@@ -8,6 +8,7 @@ namespace WiiCompiled.Setup.Common;
 /// </summary>
 public static partial class NodToolFailure
 {
+    private const string FullMarker = "WiiCompiled.DiskFull";
     private const string DamagedMarker = "WiiCompiled.DamagedDiscImage";
 
     public const string DamagedImageMessage =
@@ -31,12 +32,22 @@ public static partial class NodToolFailure
             ? detail
             : detail.Replace(imagePath, "", StringComparison.OrdinalIgnoreCase)
                 .Replace(Path.GetFileName(imagePath), "", StringComparison.OrdinalIgnoreCase);
+        var diskError = OperatingSystem.IsWindows() ? "(os error 112)" : "(os error 28)";
+        if (symptoms.Contains(diskError, StringComparison.Ordinal))
+        {
+            var full = make("Not enough disk space to extract the game. Free up space and retry in Wheel Wizard.",
+                new IOException("nodtool: " + detail));
+            full.Data[FullMarker] = true;
+            return full;
+        }
         if (!LooksDamaged(symptoms))
             return make($"{summary} {detail}".Trim(), null);
         var exception = make(DamagedImageMessage, new IOException("nodtool: " + detail));
         exception.Data[DamagedMarker] = true;
         return exception;
     }
+
+    internal static bool IsDiskFull(Exception exception) => exception.Data[FullMarker] is true;
 
     public static bool IsDamagedImage(Exception exception) => exception.Data[DamagedMarker] is true;
 

@@ -1273,7 +1273,8 @@ LONG CALLBACK SehLogger(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // First-chance software exceptions belong to their frame handlers.
-    if (info->ExceptionRecord->ExceptionCode == kCppExceptionCodeGcc ||
+    if (info->ExceptionRecord->ExceptionCode == static_cast<DWORD>(RPC_E_DISCONNECTED) ||
+        info->ExceptionRecord->ExceptionCode == kCppExceptionCodeGcc ||
         info->ExceptionRecord->ExceptionCode == kCppExceptionCodeMsvc ||
         (info->ExceptionRecord->ExceptionCode & 0x20000000u) != 0) {
         return EXCEPTION_CONTINUE_SEARCH;
