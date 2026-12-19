@@ -297,33 +297,7 @@ Categories=Game;
 Terminal=true
 DESKTOP
 
-# No WiiCompiled logo/icon asset exists anywhere in this repo yet. appimagetool refuses to package
-# without one, so this is a minimal solid-color placeholder - a one-line swap for real branding
-# later (just replace this generated file with a real wiicompiled-setup.png before packaging).
-python3 - "$appdir/wiicompiled-setup.png" <<'PY'
-import struct
-import sys
-import zlib
-
-path = sys.argv[1]
-
-
-def chunk(tag: bytes, data: bytes) -> bytes:
-    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
-
-
-width = height = 256
-row = b"\x00" + bytes([0x3A, 0x5F, 0x8F, 0xFF]) * width  # filter byte + opaque blue-grey pixels
-raw = row * height
-ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-idat = zlib.compress(raw, 9)
-
-with open(path, "wb") as handle:
-    handle.write(b"\x89PNG\r\n\x1a\n")
-    handle.write(chunk(b"IHDR", ihdr))
-    handle.write(chunk(b"IDAT", idat))
-    handle.write(chunk(b"IEND", b""))
-PY
+cp "$workspace/runtime/resources/WiiCompiled.png" "$appdir/wiicompiled-setup.png"
 
 echo "Resolving appimagetool..."
 appimagetool="$appimagetool_override"
