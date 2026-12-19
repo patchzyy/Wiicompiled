@@ -121,7 +121,10 @@ struct Output {
         hid = SDL_hid_open_path(pad.path.c_str());
         if (!hid) return false;
         const auto* info = SDL_hid_get_device_info(hid);
-        if (!info || info->bus_type != SDL_HID_API_BUS_USB) return false;
+        return info && info->bus_type == SDL_HID_API_BUS_USB;
+    }
+
+    bool Start() {
         routed = SelectSpeaker(true);
         return routed && SUCCEEDED(client->Start());
     }
@@ -146,6 +149,7 @@ struct Output {
 struct Queue {
     std::array<Samples, 12> blocks;
     size_t size = 0;
+    unsigned channel = 0;
 };
 
 struct State {
@@ -205,8 +209,12 @@ void Run(State& state) {
             auto& output = outputs[i];
             const auto& queue = queues[i];
             if (pads[i].id && !output && Clock::now() >= retry[i]) {
+                const auto stillAssigned = [&] {
+                    std::lock_guard check(state.mutex);
+                    return !state.stopping && state.pads[i].id == pads[i].id;
+                };
                 output = std::make_unique<Output>();
-                if (!output->Open(pads[i])) {
+                if (!output->Open(pads[i]) || !stillAssigned() || !output->Start()) {
                     output.reset();
                     retry[i] = Clock::now() + std::chrono::seconds(3);
                 } else {
@@ -215,9 +223,9 @@ void Run(State& state) {
             }
             for (size_t j = 0; output && j < queue.size; ++j) {
                 {
-                    // Reassignment clears readiness even for a batch already taken by this worker.
+                    // Keep device I/O off the input lock. One 3 ms write can finish after a change.
                     std::lock_guard check(state.mutex);
-                    if (state.stopping || !(state.ready & (1u << i))) break;
+                    if (state.RouteFor(queue.channel).port != i) break;
                 }
                 if (!output->Write(queue.blocks[j])) output.reset();
             }
@@ -349,7 +357,8 @@ void Submit(unsigned channel, Route route, const Samples& samples) {
     std::lock_guard lock(state.mutex);
     if (!route.Matches(state.RouteFor(channel))) return;
     auto& queue = state.queues[route.port];
-    if (queue.size == queue.blocks.size()) queue.size = 0;
+    if (queue.channel != channel || queue.size == queue.blocks.size()) queue.size = 0;
+    queue.channel = channel;
     queue.blocks[queue.size++] = samples;
     state.pending = true;
     state.wake.notify_one();
