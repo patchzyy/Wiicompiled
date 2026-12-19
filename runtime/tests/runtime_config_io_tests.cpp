@@ -1,3 +1,27 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <filesystem>
+
+namespace {
+bool denyBackupSearch = false;
+HANDLE TestFindFirstFile(LPCWSTR pattern, LPWIN32_FIND_DATAW data) {
+    if (denyBackupSearch) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    return FindFirstFileW(pattern, data);
+}
+}
+#define FindFirstFileW TestFindFirstFile
+#include "host_file.h"
+#undef FindFirstFileW
+#endif
 #include "runtime_config.h"
 
 #include <iostream>
@@ -52,6 +76,70 @@ int main() {
                 config.at("paths").at("dvd_root").as_string() == "a/b" && Read(path).find("# keep") != std::string::npos,
                 "config update lost unrelated fields or comments");
 
+        RuntimeUserConfig live;
+        RuntimeConfigFile::WheelSettings wheel(live);
+        wheel.SetPedalLayout("wheel_0", {0, -1, true, {}, true});
+        wheel.SetPedalLayout("other_1", {1, 2, true, false});
+        wheel.SetPedalLayout("wheel_0", {1, 1, false, {}, true});
+        wheel.SetFfbWheelGuid("test-wheel");
+        Require(live.ffbForceWheel == true && live.ffbWheelGuid == "test-wheel", "wheel override not applied");
+        Write(path, original);
+        Require(!RuntimeConfigFile::WriteSettingsFile<FailedWrite>(path, wheel.pending) &&
+                Read(path) == original, "wheel override partially saved");
+        const auto backup = root / "Config.toml.bak";
+        std::filesystem::rename(path, backup);
+        const auto fresh = RuntimeConfigFile::ReadConfigFile(path);
+        Require(!fresh.ffbEnabled && !fresh.rumbleEnabled, "missing config changed first-run defaults");
+#ifdef _WIN32
+        denyBackupSearch = true;
+        const auto uncertain = RuntimeConfigFile::ReadConfigFile(path);
+        denyBackupSearch = false;
+        Require(uncertain.ffbEnabled == false && uncertain.rumbleEnabled == false, "unreadable backup search enabled effects");
+        const auto newFolder = RuntimeConfigFile::ReadConfigFile(root / "new" / "Config.toml");
+        Require(!newFolder.ffbEnabled && !newFolder.rumbleEnabled, "missing directory changed first-run defaults");
+        const auto recovery = root / "Config.toml.tmp-12-34-56.bak";
+        std::filesystem::rename(backup, recovery);
+        const auto missing = RuntimeConfigFile::ReadConfigFile(path);
+        Require(missing.ffbEnabled == false && missing.rumbleEnabled == false,
+                "missing config enabled force feedback during recovery");
+        std::filesystem::rename(recovery, backup);
+#endif
+        Require(!RuntimeConfigFile::WriteSettingsFile(path, wheel.pending) &&
+                !std::filesystem::exists(path), "wheel retry replaced a missing config with partial settings");
+        std::filesystem::rename(backup, path);
+        Require(RuntimeConfigFile::WriteSettingsFile(path, wheel.pending), "wheel retry failed");
+        config = toml::parse_str(Read(path));
+        Require(config.at("paths").at("dvd_root").as_string() == "a/b" &&
+                config.at("ffb").at("force_wheel").as_boolean() &&
+                config.at("ffb").at("force_wheel_guid").as_string() == "test-wheel", "wheel override missing");
+        const auto reloaded = RuntimeConfigFile::ParseConfigDocument(config);
+        const auto& shared = reloaded.pedalLayouts.at("wheel_0");
+        const auto& separate = reloaded.pedalLayouts.at("other_1");
+        Require(reloaded.pedalLayouts.size() == 2 && shared.calibrated && shared.invertAccelerator == false &&
+                shared.accelerator == 1 && shared.brake == 1 && !separate.calibrated && separate.accelerator == 1 &&
+                separate.brake == 2 && separate.invertAccelerator == true && separate.invertBrake == false,
+                "manual settings displaced a different wheel's calibration");
+        const auto malformed = RuntimeConfigFile::ParseConfigDocument(toml::parse_str(
+            "[wheel_pedals]\nbad = 123\n[wheel_pedals.invalid]\naccelerator_axis = 9\nbrake_axis = -1\n"
+            "[wheel_pedals.incomplete]\naccelerator_axis = 1\nbrake_axis = -1\ncalibrated = true\n"
+            "[wheel_pedals.valid]\naccelerator_axis = 0\nbrake_axis = -1\n"));
+        Require(malformed.pedalLayouts.size() == 1 && malformed.pedalLayouts.at("valid").accelerator == 0,
+                "invalid pedal settings affected other devices");
+        Write(path, "wheel_pedals = false\n");
+        Require(!RuntimeConfigFile::WriteSettingsFile(path, wheel.pending) && Read(path) == "wheel_pedals = false\n",
+                "wheel layout replaced a conflicting table");
+        Write(path, original);
+        wheel.SetFfbWheelGuid("");
+        Require(live.ffbForceWheel == false && live.ffbWheelGuid == "", "wheel override not cleared");
+        Require(RuntimeConfigFile::WriteSettingsFile(path, wheel.pending), "wheel override clear failed");
+        config = toml::parse_str(Read(path));
+        Require(!config.at("ffb").at("force_wheel").as_boolean() &&
+                config.at("ffb").at("force_wheel_guid").as_string().empty(), "inconsistent wheel override");
+        Write(path, "controller = 2\n");
+        wheel.SetSteeringSensitivity(200);
+        Require(!RuntimeConfigFile::WriteSettingsFile(path, wheel.pending) &&
+                Read(path) == "controller = 2\n", "conflicting wheel setting updated the file");
+
         Reject(path, "[video]\nshow_fps = false\nshow_fps = true\n");
         Reject(path, "[video]\nshow_fps = false\n[video]\n");
         Reject(path, "video = 1\n");
@@ -98,8 +186,10 @@ int main() {
         Write(path, original);
         HANDLE locked = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         Require(locked != INVALID_HANDLE_VALUE, "cannot lock config fixture");
+        const auto unavailable = RuntimeConfigFile::ReadConfigFile(path);
         const bool updatedLocked = RuntimeConfigFile::WriteSettingFile(path, "video", "show_fps", "true");
         CloseHandle(locked);
+        Require(unavailable.ffbEnabled == false && !unavailable.rumbleEnabled, "locked config enabled wheel effects");
         Require(!updatedLocked && Read(path) == original, "locked config was replaced from an empty read");
         locked = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         Require(locked != INVALID_HANDLE_VALUE, "cannot lock config replacement");

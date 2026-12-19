@@ -1,6 +1,7 @@
 #include "hle_stubs.h"
 #include "memory.h"
 #include "hle/controller_status_contract.h"
+#include "wheel_ffb.h"
 #include "input_bindings.h"
 #include "motion_trick.h"
 
@@ -121,6 +122,14 @@ extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
     InputBindings::Apply(statuses);
     MotionTrick::Apply(statuses);
 
+    for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
+        if (statuses[i].err == PAD_ERR_NONE) {
+            statuses[i].stickX =
+                static_cast<int8_t>(wheel_ffb::ShapeSteering(i, statuses[i].stickX));
+            statuses[i].button |= static_cast<uint16_t>(wheel_ffb::PedalButtons(i));
+        }
+    }
+
     try {
         for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
             WritePadStatus(statusPtr + static_cast<uint32_t>(i * PadStatusContract::kGuestStatusSize),
@@ -150,6 +159,9 @@ extern "C" void PAD__ControlMotor_HLE(int32_t chan, uint32_t command)
 {
     if (command == PAD_MOTOR_RUMBLE && !g_rumbleEnabled.load(std::memory_order_relaxed)) {
         command = PAD_MOTOR_STOP;
+    }
+    if (wheel_ffb::OnMotorCommand(chan, command)) {
+        return;
     }
     PADControlMotor(chan, command);
 }

@@ -12,6 +12,7 @@
 #include "perf_stats.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
+#include "wheel_ffb.h"
 #include "wiimote_host.h"
 
 #include <imgui.h>
@@ -135,6 +136,10 @@ bool g_widescreen = RuntimeConfigFile::WidescreenEnabled(true);
 bool g_metalFxSpatialUpscaling = RuntimeConfigFile::MetalFxSpatialUpscaling(false);
 #endif
 uint32_t g_disabledPostProcessingPaths = RuntimeConfigFile::DisabledPostProcessingPaths(0);
+int g_ffbStrength = RuntimeConfigFile::FfbStrength();
+int g_ffbSpring = RuntimeConfigFile::FfbSpring();
+int g_ffbVibration = RuntimeConfigFile::FfbVibration();
+int g_steeringSensitivity = RuntimeConfigFile::SteeringSensitivity();
 std::array<int32_t, PAD_MAX_CONTROLLERS> g_configuredControllerIndices = [] {
     std::array<int32_t, PAD_MAX_CONTROLLERS> indices{};
     indices.fill(std::numeric_limits<int32_t>::min());
@@ -632,6 +637,7 @@ bool KeyboardActive(uint32_t port) {
 void SetKeyboardActive(uint32_t port, bool active) {
     if (KeyboardActive(port) == active) return;
     PADSetKeyboardActive(port, active);
+    wheel_ffb::NotifyControllersChanged();
     PADSerializeMappings();
     uint32_t count = 0;
     auto* buttons = PADGetKeyButtonBindings(port, &count);
@@ -747,10 +753,12 @@ void DrawExpressionSettings() {
 }
 
 void DrawRumbleSettings() {
+    static bool saveFailed = false;
     ImGui::Separator();
     if (ImGui::Checkbox("Controller vibration", &g_rumbleEnabled)) {
         PAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
-        RuntimeConfigFile::SetRumbleEnabled(g_rumbleEnabled);
+        saveFailed = !RuntimeConfigFile::SetRumbleEnabled(g_rumbleEnabled);
+        wheel_ffb::NotifyControllersChanged();
         if (!g_rumbleEnabled) {
             // Stop whatever is already running: the game will not send another
             // motor command until its own state machine decides to.
@@ -762,6 +770,12 @@ void DrawRumbleSettings() {
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Applies to every port.");
+    }
+    if (saveFailed) {
+        ImGui::TextWrapped("Could not confirm the vibration setting was saved. It may change after restart.");
+        if (ImGui::Button("Retry saving vibration")) {
+            saveFailed = !RuntimeConfigFile::SetRumbleEnabled(g_rumbleEnabled);
+        }
     }
 }
 
@@ -826,6 +840,215 @@ void DrawMotionTrickSettings(uint32_t port) {
         ImGui::TextDisabled("Flick to test");
     }
     ImGui::Unindent();
+}
+
+void DrawPedalSetupHint() {
+    if (g_topBarVisible || StartupScreenVisible()) return;
+    const int port = wheel_ffb::PedalSetupPort();
+    if (port < 0) return;
+    const auto* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(viewport->GetCenter().x, viewport->Pos.y + viewport->Size.y - 16),
+                            ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    constexpr auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                           ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize |
+                           ImGuiWindowFlags_NoFocusOnAppearing;
+    if (ImGui::Begin("Wheel calibration", nullptr, flags)) {
+        ImGui::Text("Player %d pedals need setup. Open F10 > Controller settings.", port + 1);
+    }
+    ImGui::End();
+}
+
+void DrawPedalCalibration(const wheel_ffb::PedalSample& sample, RuntimeConfigFile::WheelSettings& settings) {
+    static std::optional<wheel_ffb::PedalSample> pressed;
+    static int lastFrame = -1;
+    const int frame = ImGui::GetFrameCount();
+    if (pressed && (frame != lastFrame + 1 || pressed->instance != sample.instance ||
+                    pressed->key != sample.key || pressed->axis != sample.axis)) {
+        pressed.reset();
+    }
+    lastFrame = frame;
+    const auto& layouts = settings.config.pedalLayouts;
+    const auto saved = layouts.find(sample.key);
+    if (saved == layouts.end() || !saved->second.calibrated || saved->second.accelerator != sample.axis) {
+        ImGui::TextWrapped("Calibrate this wheel to enable its pedal axis.");
+        if (sample.hasSpareAxis) {
+            ImGui::TextWrapped("For separate pedals, select both axes above to show Set released pedal positions.");
+        }
+    } else {
+        ImGui::TextDisabled("%s", saved->second.brake == sample.axis ? "Combined accelerator and brake" : "Single throttle");
+        if (sample.hasSpareAxis) ImGui::TextWrapped("For a separate brake, select its axis above and set released positions.");
+    }
+    if (!pressed) {
+        ImGui::TextWrapped("Hold the accelerator fully down, then click Capture.");
+        ImGui::BeginDisabled(std::abs(sample.value) < 24000);
+        if (ImGui::Button("Capture accelerator")) pressed = sample;
+        ImGui::EndDisabled();
+    } else {
+        ImGui::TextWrapped("Release all pedals, then save the layout for this wheel.");
+        const auto layout = wheel_ffb::CalibratedLayout(sample.axis, pressed->value, sample.value);
+        const bool throttleOnly = sample.hasSpareAxis && layout && layout->brake < 0;
+        ImGui::BeginDisabled(!layout);
+        if (ImGui::Button(throttleOnly ? "Save without a brake" : "Save pedal layout") && layout) {
+            settings.SetPedalLayout(sample.key, *layout);
+            pressed.reset();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel##pedals")) pressed.reset();
+    }
+}
+
+void DrawWheelSettings(uint32_t port) {
+    static RuntimeConfigFile::WheelSettings settings(RuntimeConfigFile::Mutable());
+    const int selectedIndex = PADGetIndexForPort(port);
+    if (auto* gamepad = selectedIndex >= 0 ? PADGetSDLGamepadForIndex(selectedIndex) : nullptr) {
+        char guid[33] = {};
+        SDL_GUIDToString(SDL_GetJoystickGUIDForID(SDL_GetGamepadID(gamepad)), guid, sizeof(guid));
+        const auto wheelGuid = RuntimeConfigFile::FfbWheelGuid();
+        if (RuntimeConfigFile::FfbForceWheel() && wheelGuid.empty()) {
+            ImGui::TextWrapped("The wheel override needs a device ID. Select your wheel's port and enable the option below.");
+        }
+        bool forceWheel = RuntimeConfigFile::FfbForceWheel() && wheelGuid == guid;
+        if (ImGui::Checkbox("Treat this device ID as a racing wheel", &forceWheel)) {
+            settings.SetFfbWheelGuid(forceWheel ? guid : "");
+            wheel_ffb::NotifyControllersChanged();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("This setting follows the device ID. Identical controllers can share an ID.");
+        }
+        if (forceWheel && !wheel_ffb::IsWheelInstance(SDL_GetGamepadID(gamepad))) {
+            ImGui::TextWrapped("Wheel override paused. Disconnect other controllers with the same device ID.");
+        }
+    }
+
+    if (wheel_ffb::IsWheelPort(port)) {
+        ImGui::SeparatorText("Wheel settings");
+        ImGui::TextDisabled("Pedals are saved per wheel. Steering and force feedback are shared.");
+        ImGui::BeginDisabled(!g_rumbleEnabled);
+        bool ffbEnabled = RuntimeConfigFile::FfbEnabled();
+        if (ImGui::Checkbox("Force feedback##ffb", &ffbEnabled)) {
+            settings.SetFfbEnabled(ffbEnabled);
+            wheel_ffb::NotifyControllersChanged();
+        }
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("%s", g_rumbleEnabled ? wheel_ffb::StatusText(port) : "Controller vibration is off");
+        ImGui::SetNextItemWidth(190.0f * ImGui::GetIO().FontGlobalScale);
+        if (ImGui::SliderInt("Steering sensitivity", &g_steeringSensitivity, 100, 900, "%d%%",
+                             ImGuiSliderFlags_AlwaysClamp)) {
+            wheel_ffb::ApplySteeringSensitivity(g_steeringSensitivity);
+            settings.SetSteeringSensitivity(g_steeringSensitivity);
+        }
+        if (ffbEnabled) {
+            ImGui::SetNextItemWidth(190.0f * ImGui::GetIO().FontGlobalScale);
+            if (ImGui::SliderInt("Strength", &g_ffbStrength, 0, 100, "%d%%",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+                wheel_ffb::ApplyStrength(g_ffbStrength);
+                settings.SetFfbStrength(g_ffbStrength);
+            }
+            ImGui::SetNextItemWidth(190.0f * ImGui::GetIO().FontGlobalScale);
+            if (ImGui::SliderInt("Centering spring", &g_ffbSpring, 0, 100, "%d%%",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+                wheel_ffb::ApplySpring(g_ffbSpring);
+                settings.SetFfbSpring(g_ffbSpring);
+            }
+            ImGui::SetNextItemWidth(190.0f * ImGui::GetIO().FontGlobalScale);
+            if (ImGui::SliderInt("Vibration", &g_ffbVibration, 0, 100, "%d%%",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+                wheel_ffb::ApplyVibration(g_ffbVibration);
+                settings.SetFfbVibration(g_ffbVibration);
+            }
+        }
+        ImGui::ProgressBar((wheel_ffb::SteeringPosition(port) + 1.0f) * 0.5f,
+                           ImVec2(190.0f * ImGui::GetIO().FontGlobalScale, 0.0f), "Steering");
+        const auto device = wheel_ffb::PedalDeviceKey(port);
+        auto axes = RuntimeConfigFile::PedalsForWheel(device);
+        const auto sample = wheel_ffb::SinglePedalSample(port);
+        const bool mappedPedals = wheel_ffb::UsesMappedPedals(port);
+        if (!mappedPedals && axes.calibrated && !wheel_ffb::CanSelectPedal(port, axes.accelerator)) {
+            axes = {};
+            ImGui::TextWrapped("The calibrated axis is unavailable. Set up the pedals again to enable them.");
+        }
+        const auto pedalCombo = [&](const char* label, int& axis, bool accelerator) {
+            auto& direction = accelerator ? axes.invertAccelerator : axes.invertBrake;
+            const char* automatic = axes.calibrated && !accelerator ? "No separate brake" : "Detected automatically";
+            ImGui::SetNextItemWidth(190.0f * ImGui::GetIO().FontGlobalScale);
+            const bool manual = wheel_ffb::CanSelectPedal(port, axis);
+            const std::string current = manual ? "Axis " + std::to_string(axis) : automatic;
+            if (ImGui::BeginCombo(label, current.c_str())) {
+                for (int value = -1; value < 8; ++value) {
+                    if (value >= 0 && !wheel_ffb::CanSelectPedal(port, value)) continue;
+                    const std::string name =
+                        value < 0 ? automatic : "Axis " + std::to_string(value);
+                    if (ImGui::Selectable(name.c_str(), value == axis) && value != axis) {
+                        axes.SelectAxis(accelerator, value, wheel_ffb::DetectPedalInversion(port, value));
+                        settings.SetPedalLayout(device, axes);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if (manual && !accelerator && axis == axes.accelerator) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("Opposite");
+            } else if (manual) {
+                ImGui::SameLine();
+                ImGui::PushID(label);
+                auto currentDirection = direction;
+                if (!currentDirection && axes.accelerator != axes.brake) {
+                    currentDirection = wheel_ffb::DetectPedalInversion(port, axis);
+                }
+                if (!currentDirection && axes.accelerator != axes.brake) {
+                    if (ImGui::SmallButton("Normal")) direction = false;
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Invert")) direction = true;
+                    if (direction) settings.SetPedalLayout(device, axes);
+                } else {
+                    bool inverted = currentDirection.value_or(false);
+                    if (ImGui::Checkbox("Invert", &inverted)) {
+                        direction = inverted;
+                        settings.SetPedalLayout(device, axes);
+                    }
+                }
+                ImGui::PopID();
+            }
+        };
+        ImGui::BeginDisabled(mappedPedals);
+        pedalCombo("Accelerator", axes.accelerator, true);
+        pedalCombo("Brake", axes.brake, false);
+        if (sample) {
+            DrawPedalCalibration(*sample, settings);
+        } else {
+            if (ImGui::Button("Set released pedal positions")) {
+                const auto released = wheel_ffb::CalibratePedals(port, axes);
+                const bool hasAxis = released.accelerator >= 0 || released.brake >= 0;
+                if (hasAxis) settings.SetPedalLayout(device, released);
+                const bool missingDirection = released.accelerator != released.brake &&
+                    ((released.accelerator >= 0 && !released.invertAccelerator) ||
+                     (released.brake >= 0 && !released.invertBrake));
+                if (!hasAxis || missingDirection) ImGui::OpenPopup("Pedals not detected");
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Press and release both pedals, then click with your feet off.");
+            if (ImGui::BeginPopup("Pedals not detected")) {
+                ImGui::TextUnformatted("Select the pedal axes and choose Normal or Invert for each direction.");
+                ImGui::EndPopup();
+            }
+        }
+        ImGui::EndDisabled();
+        if (mappedPedals) {
+            ImGui::TextDisabled("Pedals use the SDL layout. Use Customize below to map both pedals.");
+        } else {
+            ImGui::TextDisabled("Use Customize below to reassign axes already in the SDL layout.");
+        }
+        ImGui::TextDisabled("Set the rotation range in your wheel driver.");
+        if (!sample && !mappedPedals && wheel_ffb::AmbiguousPedals(port)) {
+            ImGui::TextWrapped("Pedal layout uncertain. Release the pedals and click Set released pedal positions, "
+                               "or select the axes above. For combined pedals, select the same axis for both.");
+        }
+    }
+    if (settings.changed) settings.Save();
+    if (!settings.pending.empty()) {
+        ImGui::TextWrapped("Could not confirm the save. Check Config.toml and restore it if missing before retrying.");
+        if (ImGui::Button("Retry saving wheel settings")) settings.Save();
+    }
 }
 
 void DrawGamepadMapping(uint32_t port) {
@@ -1011,6 +1234,7 @@ void DrawPlayerRow(uint32_t port) {
         if (ImGui::Selectable("None", !keyboard && assigned < 0)) {
             SetKeyboardActive(port, false);
             PADClearPort(port);
+            wheel_ffb::NotifyControllersChanged();
             g_configuredControllerIndices.fill(std::numeric_limits<int32_t>::min());
         }
         const uint32_t controllerCount = PADCount();
@@ -1026,6 +1250,7 @@ void DrawPlayerRow(uint32_t port) {
             if (ImGui::Selectable(item.c_str(), !keyboard && assigned == static_cast<int32_t>(index))) {
                 SetKeyboardActive(port, false);
                 PADSetPortForIndex(index, port);
+                wheel_ffb::NotifyControllersChanged();
                 g_configuredControllerIndices.fill(std::numeric_limits<int32_t>::min());
                 ApplyConfiguredMappings();
             }
@@ -1070,6 +1295,7 @@ void DrawControllerSettings() {
     } else {
         ImGui::TextUnformatted("Ready to play.");
         DrawMotionTrickSettings(port);
+        DrawWheelSettings(port);
         if (ImGui::CollapsingHeader("Customize buttons")) {
             ImGui::Indent();
             DrawGamepadMapping(port);
@@ -2035,6 +2261,7 @@ void ApplyInputBlockState() {
                          g_exitPromptOpen || g_restartPromptOpen || g_topBarVisible || StartupScreenVisible();
     PADBlockInput(blocked);
     InputBindings::SetInputBlocked(blocked);
+    wheel_ffb::SetInputBlocked(blocked);
 }
 } // namespace
 
@@ -2042,6 +2269,7 @@ void InitializeRuntimeSettings() noexcept {
     PAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
     InputBindings::Reload();
     controller_mapping_wizard::LoadPersistedMappings();
+    controller_mapping_wizard::ApplyBuiltinWheelMappings();
     ApplyConfiguredMappings();
     AudioBackend::Instance().SetMasterVolume(static_cast<float>(g_audioVolumePercent) / 100.0f);
     AudioBackend::Instance().SetMuted(g_audioMuted);
@@ -2070,6 +2298,7 @@ void InitializeRuntimeSettings() noexcept {
     g_bootShaderWaitStart = {};
     PADBlockInput(false);
     InputBindings::SetInputBlocked(false);
+    wheel_ffb::SetInputBlocked(false);
 }
 
 void HandleEvents(const AuroraEvent* events) noexcept {
@@ -2077,8 +2306,13 @@ void HandleEvents(const AuroraEvent* events) noexcept {
         return;
     }
     for (const AuroraEvent* ev = events; ev->type != AURORA_NONE; ++ev) {
+        if (ev->type == AURORA_SDL_EVENT && (ev->sdl.type == SDL_EVENT_GAMEPAD_REMAPPED ||
+            ev->sdl.type == SDL_EVENT_JOYSTICK_ADDED || ev->sdl.type == SDL_EVENT_JOYSTICK_REMOVED)) {
+            wheel_ffb::NotifyControllersChanged();
+        }
         if (ev->type == AURORA_CONTROLLER_ADDED || ev->type == AURORA_CONTROLLER_REMOVED) {
             g_configuredControllerIndices.fill(std::numeric_limits<int32_t>::min());
+            wheel_ffb::NotifyControllersChanged();
         }
         if (ev->type != AURORA_SDL_EVENT) {
             continue;
@@ -2118,6 +2352,7 @@ void HandleEvents(const AuroraEvent* events) noexcept {
 }
 
 void ReleaseControllers() noexcept {
+    wheel_ffb::Shutdown();
     // Aurora drives the LED white on first PADRead and never clears it, and the
     // exit paths terminate the process outright, so do it here.
     bool queued = false;
@@ -2154,6 +2389,7 @@ void Draw() noexcept {
     DrawRestartPrompt();
     controller_mapping_wizard::Draw();
     ApplyInputBlockState();
+    DrawPedalSetupHint();
     DrawStartupScreen();
 }
 

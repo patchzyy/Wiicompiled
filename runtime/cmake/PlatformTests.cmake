@@ -208,6 +208,13 @@ if(MKW_PLATFORM_WINDOWS)
 endif()
 
 if(TARGET SDL3::SDL3)
+    add_executable(mkw_wheel_mapping_tests "${MKW_TEST_RUNTIME_DIR}/tests/wheel_mapping_tests.cpp")
+    target_include_directories(mkw_wheel_mapping_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+    target_compile_features(mkw_wheel_mapping_tests PRIVATE cxx_std_17)
+    target_compile_definitions(mkw_wheel_mapping_tests PRIVATE SDL_MAIN_HANDLED)
+    target_link_libraries(mkw_wheel_mapping_tests PRIVATE SDL3::SDL3)
+    add_test(NAME mkw_wheel_mapping_tests COMMAND mkw_wheel_mapping_tests)
+
     add_executable(mkw_pad_trigger_tests "${MKW_TEST_RUNTIME_DIR}/tests/pad_trigger_tests.cpp")
     target_include_directories(mkw_pad_trigger_tests PRIVATE
         "${MKW_TEST_RUNTIME_DIR}/tests/pad_trigger_support"

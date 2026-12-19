@@ -23,6 +23,7 @@
 #include <toml.hpp>
 #include "platform/host_platform.h"
 #include "host_file.h"
+#include "wheel_rules.h"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -98,6 +99,18 @@ struct RuntimeUserConfig {
     // comma-separated SDL-style physical button names ("south", or
     // "dpad_up,left_shoulder") as values; pressing either bound button counts.
     std::array<std::optional<std::string>, 12> controllerButtons;
+    std::optional<bool> ffbEnabled;
+    std::optional<int32_t> ffbStrength;
+    std::optional<int32_t> ffbSpring;
+    std::optional<int32_t> ffbVibration;
+    std::optional<bool> ffbForceWheel;
+    std::optional<std::string> ffbWheelGuid;
+    std::optional<int32_t> steeringSensitivity;
+    std::optional<int32_t> acceleratorAxis;
+    std::optional<int32_t> brakeAxis;
+    std::optional<bool> acceleratorInverted;
+    std::optional<bool> brakeInverted;
+    std::map<std::string, wheel_ffb::PedalAxes> pedalLayouts;
     // Per-port overrides of controllerButtons ("a_1" .. "right_4", the suffix is port + 1).
     // A port falls back to the shared controllerButtons entry while its override is unset, so
     // configs written before per-port bindings keep applying to every port unchanged.
@@ -413,6 +426,32 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
             FindConfigValue<std::string>(document, "controller", buttonKeys[index]);
     }
 
+    config.ffbEnabled = FindConfigValue<bool>(document, "ffb", "enabled");
+    config.ffbStrength = FindConfigInt(document, "ffb", "strength");
+    config.ffbSpring = FindConfigInt(document, "ffb", "spring");
+    config.ffbVibration = FindConfigInt(document, "ffb", "vibration");
+    config.ffbForceWheel = FindConfigValue<bool>(document, "ffb", "force_wheel");
+    config.ffbWheelGuid = FindConfigValue<std::string>(document, "ffb", "force_wheel_guid");
+    config.steeringSensitivity = FindConfigInt(document, "controller", "steering_sensitivity");
+    config.acceleratorAxis = FindConfigInt(document, "controller", "accelerator_axis");
+    config.brakeAxis = FindConfigInt(document, "controller", "brake_axis");
+    config.acceleratorInverted = FindConfigValue<bool>(document, "controller", "accelerator_inverted");
+    config.brakeInverted = FindConfigValue<bool>(document, "controller", "brake_inverted");
+    if (document.contains("wheel_pedals") && document.at("wheel_pedals").is_table()) {
+        const auto& layouts = document.at("wheel_pedals");
+        for (const auto& [key, value] : layouts.as_table()) {
+            if (!value.is_table()) continue;
+            const auto gas = FindConfigInt(layouts, key, "accelerator_axis");
+            const auto brake = FindConfigInt(layouts, key, "brake_axis");
+            if (!gas || !brake || *gas < -1 || *brake < -1 || *gas >= wheel_ffb::kMaxTrackedAxes ||
+                *brake >= wheel_ffb::kMaxTrackedAxes) continue;
+            wheel_ffb::PedalAxes axes{*gas, *brake, FindConfigValue<bool>(layouts, key, "accelerator_inverted"),
+                                      FindConfigValue<bool>(layouts, key, "brake_inverted"),
+                                      FindConfigValue<bool>(layouts, key, "calibrated").value_or(false)};
+            if (axes.calibrated && (*gas < 0 || !axes.invertAccelerator.has_value() || (*brake >= 0 && *brake != *gas))) continue;
+            config.pedalLayouts.emplace(key, axes);
+        }
+    }
     config.rumbleEnabled = FindConfigValue<bool>(document, "controller", "rumble");
     config.motionTrick = FindConfigValue<bool>(document, "controller", "motion_trick");
     if (const auto value = FindConfigInt(document, "controller", "motion_trick_sensitivity"); value && *value >= 1 && *value <= 5) {
@@ -556,16 +595,37 @@ inline RuntimeUserConfig ParseConfig(std::istream& input, std::string sourceName
     try {
         return ParseConfigDocument(toml::parse(input, std::move(sourceName)));
     } catch (const std::exception& exception) {
-        std::cerr << "[runtime-config] Invalid TOML; using built-in defaults: "
+        std::cerr << "[runtime-config] Invalid TOML. Using defaults with force feedback off. "
                   << exception.what() << std::endl;
-        return {};
+        RuntimeUserConfig config;
+        config.ffbEnabled = false;
+        return config;
     }
+}
+
+inline RuntimeUserConfig ReadConfigFile(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (file) return ParseConfig(file, PathToUtf8(path));
+    RuntimeUserConfig config;
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) || ec) {
+        config.ffbEnabled = false;
+        return config;
+    }
+#ifdef _WIN32
+    if (RuntimeHostFile::HasRecoveryBackup(path, ec) || ec) {
+        std::cerr << "[runtime-config] Cannot open " << PathToUtf8(path)
+                  << ". Check for a backup before restarting. Force feedback disabled." << std::endl;
+        config.rumbleEnabled = false;
+        config.ffbEnabled = false;
+    }
+#endif
+    return config;
 }
 
 inline RuntimeUserConfig LoadConfigFile() {
     EnsureConfigFile();
-    std::ifstream file(ResolveConfigPath(), std::ios::binary);
-    return file ? ParseConfig(file, PathToUtf8(ResolveConfigPath())) : RuntimeUserConfig{};
+    return ReadConfigFile(ResolveConfigPath());
 }
 
 inline const RuntimeUserConfig& Get() {
@@ -584,6 +644,55 @@ inline constexpr std::array<std::string_view, 12> kControllerButtonKeys = {
 inline const std::optional<std::string>& ControllerButton(size_t index) {
     static const std::optional<std::string> empty;
     return index < Get().controllerButtons.size() ? Get().controllerButtons[index] : empty;
+}
+
+inline bool FfbEnabled() {
+    return Get().rumbleEnabled.value_or(true) && Get().ffbEnabled.value_or(true);
+}
+
+inline int32_t FfbStrength(int32_t fallback = 100) {
+    return std::clamp(Get().ffbStrength.value_or(fallback), 0, 100);
+}
+
+inline int32_t FfbSpring(int32_t fallback = 60) {
+    return std::clamp(Get().ffbSpring.value_or(fallback), 0, 100);
+}
+
+inline int32_t FfbVibration(int32_t fallback = 70) {
+    return std::clamp(Get().ffbVibration.value_or(fallback), 0, 100);
+}
+
+inline bool FfbForceWheel(bool fallback = false) {
+    return Get().ffbForceWheel.value_or(fallback);
+}
+
+inline std::string FfbWheelGuid() {
+    return Get().ffbWheelGuid.value_or("");
+}
+
+inline int32_t AcceleratorAxis(int32_t fallback = -1) {
+    const int32_t value = Get().acceleratorAxis.value_or(fallback);
+    return value >= 0 && value <= 7 ? value : -1;
+}
+
+inline int32_t BrakeAxis(int32_t fallback = -1) {
+    const int32_t value = Get().brakeAxis.value_or(fallback);
+    return value >= 0 && value <= 7 ? value : -1;
+}
+
+inline std::optional<bool> PedalInverted(bool accelerator) {
+    return accelerator ? Get().acceleratorInverted : Get().brakeInverted;
+}
+
+inline wheel_ffb::PedalAxes PedalsForWheel(const std::string& key) {
+    const auto& layouts = Get().pedalLayouts;
+    const auto saved = layouts.find(key);
+    if (saved != layouts.end()) return saved->second;
+    return {AcceleratorAxis(), BrakeAxis(), PedalInverted(true), PedalInverted(false)};
+}
+
+inline int32_t SteeringSensitivity(int32_t fallback = 350) {
+    return std::clamp(Get().steeringSensitivity.value_or(fallback), 100, 900);
 }
 
 // Sets section.key (section may be a dotted table path) to a TOML literal, keeping the rest of the
@@ -618,11 +727,12 @@ inline std::optional<std::string> UpdateSettingText(const std::string& text, std
     }
 }
 
-// Update one TOML value without discarding unrelated settings or user-specific paths. This is
-// used by the in-game F10 settings bar. An unparseable file is left untouched.
+using SettingChanges = std::map<std::pair<std::string, std::string>, std::string>;
+
+// Commit related F10 edits together. An unparseable file is left untouched.
 template <class Operations = RuntimeHostFile::FileOperations>
-inline bool WriteSettingFile(const std::filesystem::path& path, std::string_view section,
-                             std::string_view key, std::string_view value) {
+inline bool WriteSettingsFile(const std::filesystem::path& path, const SettingChanges& changes,
+                              bool allowCreate = false) {
     std::lock_guard<std::mutex> lock(ConfigWriteMutex());
     std::error_code ec;
     const auto target = RuntimeHostFile::WriteTarget(path, ec);
@@ -636,20 +746,29 @@ inline bool WriteSettingFile(const std::filesystem::path& path, std::string_view
         const bool read = std::feof(input.get()) && !std::ferror(input.get());
         const bool closed = std::fclose(input.release()) == 0;
         if (!read || !closed) return false;
-    } else if (errno != ENOENT) {
+    } else if (!allowCreate || errno != ENOENT) {
         return false;
     }
-    const auto updated = UpdateSettingText(existing, section, key, value);
-    if (!updated) {
-        std::cerr << "[runtime-config] Not updating invalid " << PathToUtf8(path) << std::endl;
-        return false;
+    for (const auto& [field, value] : changes) {
+        auto updated = UpdateSettingText(existing, field.first, field.second, value);
+        if (!updated) {
+            std::cerr << "[runtime-config] Not updating invalid " << PathToUtf8(path) << std::endl;
+            return false;
+        }
+        existing = std::move(*updated);
     }
 
-    if (!RuntimeHostFile::WriteAtomically<Operations>(target, *updated)) {
+    if (!RuntimeHostFile::WriteAtomically<Operations>(target, existing)) {
         std::cerr << "[runtime-config] Unable to write " << PathToUtf8(path) << std::endl;
         return false;
     }
     return true;
+}
+
+template <class Operations = RuntimeHostFile::FileOperations>
+inline bool WriteSettingFile(const std::filesystem::path& path, std::string_view section,
+                             std::string_view key, std::string_view value) {
+    return WriteSettingsFile<Operations>(path, {{{std::string(section), std::string(key)}, std::string(value)}}, true);
 }
 
 inline bool WriteSetting(std::string_view section, std::string_view key, std::string_view value) {
@@ -764,6 +883,74 @@ inline bool SetControllerButton(size_t index, std::string value) {
     Mutable().controllerButtons[index] = value;
     return WriteSetting("controller", kControllerButtonKeys[index], FormatString(value));
 }
+
+struct WheelSettings {
+    explicit WheelSettings(RuntimeUserConfig& live) : config(live) {}
+
+    RuntimeUserConfig& config;
+    SettingChanges pending;
+    bool changed = false;
+
+    void Stage(const char* section, const char* key, std::string value) {
+        pending[{section, key}] = std::move(value);
+        changed = true;
+    }
+
+    void Save() {
+        changed = false;
+        if (WriteSettingsFile(ResolveConfigPath(), pending)) pending.clear();
+    }
+
+    void SetFfbEnabled(bool value) {
+        config.ffbEnabled = value;
+        Stage("ffb", "enabled", value ? "true" : "false");
+    }
+
+    void SetFfbWheelGuid(std::string value) {
+        config.ffbWheelGuid = value;
+        config.ffbForceWheel = !value.empty();
+        Stage("ffb", "force_wheel_guid", FormatString(value));
+        Stage("ffb", "force_wheel", value.empty() ? "false" : "true");
+    }
+
+    void SetFfbStrength(int32_t value) {
+        value = std::clamp(value, 0, 100);
+        config.ffbStrength = value;
+        Stage("ffb", "strength", std::to_string(value));
+    }
+
+    void SetFfbSpring(int32_t value) {
+        value = std::clamp(value, 0, 100);
+        config.ffbSpring = value;
+        Stage("ffb", "spring", std::to_string(value));
+    }
+
+    void SetPedalLayout(const std::string& key, wheel_ffb::PedalAxes axes) {
+        if (key.empty()) return;
+        config.pedalLayouts.insert_or_assign(key, axes);
+        const std::string section = "wheel_pedals." + key;
+        const auto direction = [](std::optional<bool> value) {
+            return !value ? R"("auto")" : *value ? "true" : "false";
+        };
+        Stage(section.c_str(), "accelerator_axis", std::to_string(axes.accelerator));
+        Stage(section.c_str(), "brake_axis", std::to_string(axes.brake));
+        Stage(section.c_str(), "accelerator_inverted", direction(axes.invertAccelerator));
+        Stage(section.c_str(), "brake_inverted", direction(axes.invertBrake));
+        Stage(section.c_str(), "calibrated", axes.calibrated ? "true" : "false");
+    }
+
+    void SetSteeringSensitivity(int32_t value) {
+        value = std::clamp(value, 100, 900);
+        config.steeringSensitivity = value;
+        Stage("controller", "steering_sensitivity", std::to_string(value));
+    }
+
+    void SetFfbVibration(int32_t value) {
+        value = std::clamp(value, 0, 100);
+        config.ffbVibration = value;
+        Stage("ffb", "vibration", std::to_string(value));
+    }
+};
 
 // Per-port bindings are stored as "[controller] <key>_<port + 1>" (a_1 .. right_4). The shared
 // [controller] bindings remain the fallback for ports that were never rebound individually.

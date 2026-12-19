@@ -31,6 +31,12 @@ bool InputBlocked() noexcept { return g_blocked; }
 void Apply(PADStatus*) noexcept {}
 }
 
+namespace wheel_ffb {
+int32_t ShapeSteering(uint32_t, int32_t stickX) { return stickX; }
+uint32_t PedalButtons(uint32_t) { return 0; }
+bool OnMotorCommand(int32_t, uint32_t) { return false; }
+}
+
 namespace MotionTrick {
 void Apply(PADStatus*) noexcept {}
 }

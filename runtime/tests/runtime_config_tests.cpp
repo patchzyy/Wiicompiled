@@ -105,6 +105,23 @@ int main() {
                      "legacy force_16_9 overrode force_aspect")) return 1;
     }
     {
+        std::istringstream input("[ffb]\nenabled = false\nstrength = 42\nspring = 'high'\n"
+                                 "[controller]\naccelerator_axis = 4\nbrake_axis = 5\nsteering_sensitivity = 200\n"
+                                 "accelerator_inverted = true\nbrake_inverted = 1\n");
+        const auto config = RuntimeConfigFile::ParseConfig(input, "wheel.toml");
+        if (!Require(config.ffbEnabled == false && config.ffbStrength == 42 && !config.ffbSpring &&
+                         config.acceleratorAxis == 4 && config.brakeAxis == 5 && config.steeringSensitivity == 200 &&
+                         config.acceleratorInverted == true && !config.brakeInverted,
+                     "wheel settings were not loaded independently")) return 1;
+        std::istringstream duplicate("[ffb]\nenabled = false\n[video]\nshow_fps = false\nshow_fps = true\n");
+        if (!Require(RuntimeConfigFile::ParseConfig(duplicate).ffbEnabled == false,
+                     "malformed config re-enabled force feedback")) return 1;
+        std::istringstream automatic("[controller]\naccelerator_inverted = 'auto'\nbrake_inverted = false\n");
+        const auto directions = RuntimeConfigFile::ParseConfig(automatic, "wheel.toml");
+        if (!Require(!directions.acceleratorInverted && directions.brakeInverted == false,
+                     "automatic direction must differ from explicit negative travel")) return 1;
+    }
+    {
         std::istringstream input("[controller]\nmotion_trick = true\nmotion_trick_sensitivity = 5\n");
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "motion.toml");
         if (!Require(config.motionTrick == std::optional<bool>{true} &&

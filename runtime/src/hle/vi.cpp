@@ -5,6 +5,7 @@
 #include "ppc_runtime.h"
 #include "aurora_events.h"
 #include "settings_overlay.h"
+#include "wheel_ffb.h"
 #include "fiber_manager.h"
 #include "platform/host_platform.h"
 #include "runtime_log.h"
@@ -678,6 +679,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         }
     }
     settings_overlay::AdvancePresentedFrame();
+    wheel_ffb::Tick();
     PerfStats::OnFramePresented(timing);
     g_auroraFrameActive.store(false, std::memory_order_release);
     g_auroraFrameHadWork.store(false, std::memory_order_release);

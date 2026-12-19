@@ -94,6 +94,17 @@ void CheckPartialFailure(const std::filesystem::path& directory, DWORD error, bo
         Require(Read(target) == "original contents", "original contents were not retained or restored");
         Require(!std::filesystem::exists(g_backup), "restored file left a duplicate backup");
     }
+    if (failRestore && !restoreCollision) {
+        g_failure = 0;
+        g_failRestore = false;
+        const auto original = g_backup;
+        Require(!RuntimeHostFile::WriteAtomically(target, "partial settings"), "retry replaced missing original");
+        Require(!RuntimeHostFile::WriteAtomically(target, "defaults", false), "startup hid missing original");
+        Require(!std::filesystem::exists(target) && Read(original) == "original contents", "retry lost recovery data");
+        Require(RuntimeHostFile::WriteAtomically(directory / "other.txt", "unrelated"), "unrelated file blocked");
+        std::filesystem::rename(original, target);
+        Require(RuntimeHostFile::WriteAtomically(target, "updated"), "restored file could not be updated");
+    }
     std::filesystem::remove_all(directory);
 }
 }
