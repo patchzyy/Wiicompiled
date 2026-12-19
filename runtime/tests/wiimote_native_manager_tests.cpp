@@ -111,6 +111,27 @@ std::string Notice() { return {}; }
 }
 namespace Wiimote::HostDetail {
 struct ManagerTestAccess {
+    static void StaleDispatch(const std::string& path) {
+        Manager manager;
+        auto remote = manager.m_slots[0] = std::make_shared<Remote>();
+        std::string error;
+        remote->native = Native::Device::Open(path, error);
+        assert(remote->native);
+        manager.OnLinkStateChanged(0, Bluetooth::LinkState::Ready);
+        const unsigned linked = remote->linkGeneration;
+        remote->native->ResetProtocol(0x10, linked);
+        manager.Disconnect(0);
+        // The writer passed its queue check before disconnect and only now gets the device lock.
+        const uint8_t on[] = {0x10, 1};
+        remote->native->Write(on, sizeof(on));
+        remote->native->ResetProtocol(0x20, linked);
+        assert(remote->native->Stats().rumbleChanges == 0);
+        assert(leds[path] == 1);
+        remote->native->ResetProtocol(0, remote->linkGeneration);
+        const uint8_t off[] = {0x11, 0};
+        remote->native->Write(off, sizeof(off));
+        assert(leds[path] == 0);
+    }
     static void WriteAfterDisconnect(const std::string& path, bool removed) {
         Manager manager;
         auto remote = manager.m_slots[0] = std::make_shared<Remote>();
@@ -152,6 +173,7 @@ int main() {
     const auto first = Fixture("first", 1), second = Fixture("second", 2);
     const auto reopened = Fixture("second-new-syspath", 2);
     candidates = {first, second};
+    ManagerTestAccess::StaleDispatch(first);
     ManagerTestAccess::WriteAfterDisconnect(first, false);
     ManagerTestAccess::WriteAfterDisconnect(first, true);
     Manager manager;
@@ -208,6 +230,7 @@ int main() {
     assert(manager.PopInputReport(0, neutral));
     assert(neutral == Report({0x31, 0, 0, 128, 128, 154}));
     blocked = false;
+    manager.Disconnect(0);
     {
         std::lock_guard<std::mutex> lock(fakeMutex);
         xwii_event stale{};
@@ -216,7 +239,6 @@ int main() {
         stale.type = XWII_EVENT_KEY;
         stale.v.key = {XWII_KEY_B, 1};
         pending[first].push_back(stale);
-        manager.Disconnect(0);
     }
     assert(WaitFor([&] {
         std::lock_guard<std::mutex> lock(fakeMutex);

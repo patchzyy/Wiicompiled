@@ -36,6 +36,7 @@ public:
     // Same framing as SDL HIDAPI: id first, no HID transaction prefix.
     int Read(Report& report, int timeoutMs, unsigned* generation = nullptr);
     int Write(const uint8_t* data, size_t size);
+    unsigned AdvanceGeneration();
     void ResetProtocol(uint8_t playerLed = 0, unsigned generation = 0); // guest link boundary; keeps current physical input
     void DiscardPastPresses();
     bool ConsumePress() { return m_lastPressUs.exchange(-1) > m_disconnectedUs.load(); }
@@ -46,6 +47,7 @@ public:
 private:
     Device() = default;
     void SetLeds(uint8_t leds);
+    unsigned m_requestedGeneration = 0;
     unsigned m_generation = 0;
     uint8_t m_playerLed = 0;
     xwii_iface* m_iface = nullptr;

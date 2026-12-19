@@ -211,6 +211,8 @@ int Device::Read(Report& report, int timeoutMs, unsigned* generation) {
 
 int Device::Write(const uint8_t* data, size_t size) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    // A queued command may have waited for the device across a link change.
+    if (m_generation != m_requestedGeneration) return 0;
     if (!data || size < 2) return -EINVAL;
     if (m_trace) TraceReport("out", data, size);
     const bool rumble = (data[1] & 1) != 0;
@@ -251,8 +253,14 @@ void Device::SetLeds(uint8_t leds) {
     }
 }
 
+unsigned Device::AdvanceGeneration() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return ++m_requestedGeneration;
+}
+
 void Device::ResetProtocol(uint8_t playerLed, unsigned generation) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (generation != m_requestedGeneration) return;
     // The host slot owns the physical LED while linked. Guest LED state stays virtual.
     m_generation = generation;
     m_playerLed = playerLed;

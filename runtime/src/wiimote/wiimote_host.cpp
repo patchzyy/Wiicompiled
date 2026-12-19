@@ -342,7 +342,7 @@ void Manager::SetPhase(const std::shared_ptr<Remote>& remote, Phase phase, [[may
 #if defined(MKW_ENABLE_XWIIMOTE)
         if (remote->native) {
             remote->playerLed = playerLed;
-            ++remote->linkGeneration;
+            remote->linkGeneration = remote->native->AdvanceGeneration();
         }
 #endif
         remote->phase = phase;
@@ -803,6 +803,7 @@ void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
         if (generation != nextGeneration) {
             generation = nextGeneration;
             remote->native->ResetProtocol(playerLed, generation);
+            lastWrite = {}; // refresh rumble even if a quiet phase was skipped
             lastPhase = Phase::Linked; // reapply quiet output even if intermediate phases were skipped
         }
 #endif
