@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <string>
 
 namespace ControllerSpeakers {
 
@@ -71,6 +72,19 @@ struct Route {
     }
 };
 using Routes = std::array<Route, 4>;
+
+struct DisconnectedPad {
+    Route route;
+    Device type = PS4;
+    std::string serial;
+
+    bool Matches(Route current, Device device, const std::string& currentSerial) const {
+        if (!current.device || route.port != current.port || type != device) return false;
+        // A USB reconnect gets a new SDL instance ID. A port alone is not an identity.
+        return route.Matches(current) ||
+               (!serial.empty() && serial != "00-00-00-00-00-00" && serial == currentSerial);
+    }
+};
 
 inline void Render(const Samples& samples, int& previous, float gain, int16_t* dst) {
     // The internal speaker takes front right. Leave the headset and

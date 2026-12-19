@@ -41,6 +41,17 @@ int main() {
     CHECK(removed == kUnused);
     CHECK(AssignChannels(removed, 1, 0, playing >> 1)[3] == -1);
 
+    const DisconnectedPad owner{{0, 7}, PS5, "aa-bb-cc-dd-ee-ff"};
+    CHECK(owner.Matches({0, 7}, PS5, ""));
+    CHECK(owner.Matches({0, 11}, PS5, owner.serial));
+    CHECK(!owner.Matches({1, 11}, PS5, owner.serial));
+    CHECK(!owner.Matches({0, 11}, PS4, owner.serial));
+    CHECK(!owner.Matches({0, 11}, PS5, "aa-bb-cc-dd-ee-00"));
+    CHECK(!owner.Matches({0, 11}, PS5, ""));
+    CHECK(!owner.Matches({0, 0}, PS5, owner.serial));
+    const DisconnectedPad unknown{{0, 7}, PS4, "00-00-00-00-00-00"};
+    CHECK(!unknown.Matches({0, 11}, PS4, unknown.serial));
+
     for (unsigned wpad = 0; wpad < 16; ++wpad) {
         for (unsigned ready = 0; ready < 16; ++ready) {
             auto routes = AssignChannels(mixed, ready, wpad);

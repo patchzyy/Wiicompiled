@@ -18,6 +18,7 @@
 #include <initguid.h>
 #include <devpkey.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -36,6 +37,7 @@ struct Pad {
     SDL_JoystickID id = 0;
     Device type = PS4;
     std::string path;
+    std::string serial;
 };
 
 // The HID and USB audio interfaces share a container, even when multiple
@@ -157,6 +159,7 @@ struct State {
     std::array<Queue, 4> queues{};
     unsigned ready = 0;
     Ports routes = kUnused;
+    std::array<DisconnectedPad, 4> disconnected;
     std::unordered_map<uint32_t, uint32_t> soundLines;
     std::atomic<uint32_t> lines{0};
 
@@ -249,7 +252,14 @@ void UpdatePads() {
             (pid != 0x09cc && pid != 0x0ce6 && pid != 0x0df2) ||
             SDL_GetGamepadConnectionState(gamepad) == SDL_JOYSTICK_CONNECTION_WIRELESS) id = 0;
         if (state.pads[port].id == id) continue;
-        state.pads[port] = id ? Pad{id, type, path} : Pad{};
+        auto& pad = state.pads[port];
+        for (unsigned channel = 0; channel < state.routes.size(); ++channel) {
+            if (state.routes[channel] == port) {
+                state.disconnected[channel] = {{port, pad.id}, pad.type, pad.serial};
+            }
+        }
+        const char* serial = id ? SDL_GetGamepadSerial(gamepad) : nullptr;
+        pad = id ? Pad{id, type, path, serial ? serial : ""} : Pad{};
         state.ready &= ~(1u << port);
         state.queues[port].size = 0;
         if (!state.worker.joinable()) {
@@ -275,6 +285,22 @@ void UpdatePads() {
     // A BasicSound keeps its output line until it is rerouted or stopped.
     uint32_t playing = 0;
     for (const auto& sound : state.soundLines) playing |= sound.second;
+    for (unsigned channel = 0; channel < state.routes.size(); ++channel) {
+        auto& owner = state.disconnected[channel];
+        const int port = owner.route.port;
+        if (port < 0) continue;
+        if (!(playing & (2u << channel))) {
+            owner = {};
+            continue;
+        }
+        if (!(state.ready & (1u << port)) || (wpad & (1u << channel))) continue;
+        const auto& pad = state.pads[port];
+        if (owner.Matches({port, pad.id}, pad.type, pad.serial) &&
+            std::find(state.routes.begin(), state.routes.end(), port) == state.routes.end()) {
+            state.routes[channel] = port;
+            owner = {};
+        }
+    }
     state.routes = AssignChannels(state.routes, state.ready, wpad, playing >> 1, retrying);
     state.lines = LineMask(state.routes, state.ready);
 }
