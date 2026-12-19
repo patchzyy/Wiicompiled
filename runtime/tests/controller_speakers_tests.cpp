@@ -16,6 +16,10 @@ int main() {
     CHECK(AssignChannels(mixed, 0, 0) == kUnused);
     CHECK(AssignChannels(mixed, 0xf, 0xf) == kUnused);
     CHECK(AssignChannels(mixed, 0b1010, 0) == mixed);
+    CHECK(AssignChannels(mixed, 0b1010, 0, 0b0110) == mixed);
+    CHECK((AssignChannels(mixed, 0b1001, 0b1001, 0b0100) == Ports{-1, 3, -1, -1}));
+    CHECK((AssignChannels(mixed, 0b1001, 0b1001, 0) == Ports{-1, 3, 0, -1}));
+    CHECK((AssignChannels(kUnused, 0b0001, 0, 0b1000) == Ports{-1, -1, 0, -1}));
     CHECK((AssignChannels(mixed, 0b1010, 0b0100) == Ports{-1, 3, -1, 1}));
     for (unsigned wpad = 0; wpad < 16; ++wpad) {
         for (unsigned ready = 0; ready < 16; ++ready) {

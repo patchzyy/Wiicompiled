@@ -22,7 +22,7 @@ constexpr Ports kUnused{-1, -1, -1, -1};
 
 // PAD ports and WPAD channels are independent. Keep existing assignments
 // stable and leave the lower channels free for newly connected Wii Remotes.
-inline Ports AssignChannels(Ports previous, unsigned ready, unsigned wpad) {
+inline Ports AssignChannels(Ports previous, unsigned ready, unsigned wpad, unsigned playing = 0) {
     Ports result = kUnused;
     for (int channel = 0; channel < 4; ++channel) {
         const int port = previous[channel];
@@ -34,7 +34,7 @@ inline Ports AssignChannels(Ports previous, unsigned ready, unsigned wpad) {
     for (int port = 0; port < 4; ++port) {
         if (!(ready & (1u << port))) continue;
         for (int channel = 3; channel >= 0; --channel) {
-            if (result[channel] < 0 && !(wpad & (1u << channel))) {
+            if (result[channel] < 0 && !((wpad | playing) & (1u << channel))) {
                 result[channel] = port;
                 break;
             }
@@ -78,6 +78,7 @@ inline void Render(const Samples& samples, int& previous, float gain, int16_t* d
 void UpdatePads();
 uint32_t ActiveLines();
 uint32_t OutputLine(uint32_t port);
+void SetSoundLines(uint32_t sound, uint32_t lines);
 Routes CaptureRoutes();
 void Submit(unsigned channel, Route route, const Samples& samples);
 void Shutdown();

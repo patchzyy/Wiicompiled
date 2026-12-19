@@ -24,6 +24,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 namespace ControllerSpeakers {
 namespace {
@@ -156,6 +157,7 @@ struct State {
     std::array<Queue, 4> queues{};
     unsigned ready = 0;
     Ports routes = kUnused;
+    std::unordered_map<uint32_t, uint32_t> soundLines;
     std::atomic<uint32_t> lines{0};
 
     Route RouteFor(unsigned channel) const {
@@ -260,7 +262,10 @@ void UpdatePads() {
         const uint32_t work = Memory::Read32(MKW_GADDR(80350930) + 4 * i);
         if (work && Memory::Read32(work + 0x8bc) != UINT32_MAX) wpad |= 1u << i;
     }
-    state.routes = AssignChannels(state.routes, state.ready, wpad);
+    // A BasicSound keeps its output line until it is rerouted or stopped.
+    uint32_t playing = 0;
+    for (const auto& sound : state.soundLines) playing |= sound.second;
+    state.routes = AssignChannels(state.routes, state.ready, wpad, playing >> 1);
     state.lines = LineMask(state.routes);
 }
 
@@ -277,6 +282,13 @@ uint32_t OutputLine(uint32_t port) {
         if (state.routes[channel] == static_cast<int>(port)) return 2u << channel;
     }
     return 0;
+}
+
+void SetSoundLines(uint32_t sound, uint32_t lines) {
+    auto& state = Speakers();
+    std::lock_guard lock(state.mutex);
+    if (lines) state.soundLines[sound] = lines;
+    else state.soundLines.erase(sound);
 }
 
 Routes CaptureRoutes() {
@@ -317,6 +329,7 @@ namespace ControllerSpeakers {
 void UpdatePads() {}
 uint32_t ActiveLines() { return 0; }
 uint32_t OutputLine(uint32_t) { return 0; }
+void SetSoundLines(uint32_t, uint32_t) {}
 Routes CaptureRoutes() { return {}; }
 void Submit(unsigned, Route, const Samples&) {}
 void Shutdown() {}

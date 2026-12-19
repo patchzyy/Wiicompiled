@@ -261,6 +261,18 @@ void TestBootAndConnection() {
     e = guest.Events();
     CHECK(e.size() == 1 && e[0][0] == 0x13 && e[0][2] == 1 && Le16(e[0], 3) == 0x0100 && Le16(e[0], 5) == 2);
 
+    // Losing just one HID channel retires the current output stream.
+    Bytes close;
+    PutLe16(close, interruptCid);
+    PutLe16(close, 0x0042);
+    guest.Signal(0x0100, 0x06, 0x41, close);
+    CHECK(host.states[0] == LinkState::Connecting);
+    const auto response = Signals(guest.Acl());
+    CHECK(response.size() == 1 && response[0].code == 0x07);
+    guest.Tick();
+    CHECK(AcceptRemoteChannel(guest, 0x0100, 0x0013, 0x0043) != 0);
+    CHECK(host.states[0] == LinkState::Ready);
+
     // The game drops the remote: a real one powers off.
     e = guest.Run(0x0406, {0x00, 0x01, 0x13});
     CHECK(e.size() == 2 && IsCommandStatusOk(e[0], 0x0406) && e[1][0] == 0x05 && e[1][5] == 0x16);

@@ -70,6 +70,7 @@ extern "C" void SetSpeakerLines(CpuContext* ctx) {
     // Give only the Sony lines unity gain here. Their USB streams apply F10.
     const uint32_t sound = Memory::Read32(handle);
     if (!sound) return;
+    SetSoundLines(sound, sony);
     ctx->gpr[3] = sound;
     ctx->gpr[4] = lines;
     MKW_GUEST_FUNC(8008F640)(ctx); // BasicSound::SetOutputLine
@@ -82,5 +83,12 @@ extern "C" void SetSpeakerLines(CpuContext* ctx) {
     }
 }
 REGISTER_NATIVE_WRAPPER_AS(0x80713C80, SetSpeakerLines, "SetSpeakerLines");
+
+extern "C" void ShutdownSpeakerSound(CpuContext* ctx) {
+    const uint32_t sound = ctx->gpr[3];
+    MKW_GUEST_NEXT(8008F2C0)(ctx);
+    SetSoundLines(sound, 0);
+}
+REGISTER_NATIVE_WRAPPER_AS(0x8008F2C0, ShutdownSpeakerSound, "ShutdownSpeakerSound");
 
 } // namespace ControllerSpeakers
