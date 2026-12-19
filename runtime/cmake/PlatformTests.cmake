@@ -59,6 +59,11 @@ target_link_libraries(mkw_platform_paths_tests PRIVATE mkw_platform)
 target_compile_features(mkw_platform_paths_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_platform_paths_tests COMMAND mkw_platform_paths_tests)
 
+add_executable(mkw_settings_scale_tests "${MKW_TEST_RUNTIME_DIR}/tests/settings_scale_tests.cpp")
+target_include_directories(mkw_settings_scale_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+target_compile_features(mkw_settings_scale_tests PRIVATE cxx_std_17)
+add_test(NAME mkw_settings_scale_tests COMMAND mkw_settings_scale_tests)
+
 add_executable(mkw_controller_mapping_rules_tests
     "${MKW_TEST_RUNTIME_DIR}/tests/controller_mapping_rules_tests.cpp")
 target_include_directories(mkw_controller_mapping_rules_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
