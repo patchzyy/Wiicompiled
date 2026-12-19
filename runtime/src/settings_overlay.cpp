@@ -1126,15 +1126,19 @@ void DrawAudioSettings() {
     ImGui::Separator();
     constexpr std::array<const char*, ControllerSpeakers::Count> labels{
         "Wii Remote Speaker", "PS4 Speaker", "PS5 Speaker"};
+    static std::array<bool, ControllerSpeakers::Count> saveFailed{};
     for (size_t i = 0; i < labels.size(); ++i) {
         int percent = static_cast<int>(std::lround(ControllerSpeakers::volume[i].load() * 100.0f));
         if (ImGui::SliderInt(labels[i], &percent, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
             const float volume = percent / 100.0f;
             ControllerSpeakers::volume[i] = volume;
-            RuntimeConfigFile::SetSpeakerVolume(i, volume);
+            saveFailed[i] = !RuntimeConfigFile::SetSpeakerVolume(i, volume);
         }
         if (i != ControllerSpeakers::WiiRemote && ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Requires Windows and a USB audio connection to a DualShock 4 v2 or DualSense.");
+        }
+        if (saveFailed[i]) {
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "Session only. Could not save to Config.toml.");
         }
     }
     ImGui::Separator();

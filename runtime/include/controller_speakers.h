@@ -54,6 +54,15 @@ inline uint32_t LineMask(const Ports& routes) {
 using Samples = std::array<int16_t, 18>; // 3 ms at 6 kHz
 inline constexpr unsigned kFrames = Samples{}.size() * 8; // 48 kHz stereo
 
+struct Route {
+    int port = -1;
+    uint32_t device = 0;
+    bool Matches(Route current) const {
+        return port >= 0 && port == current.port && device == current.device;
+    }
+};
+using Routes = std::array<Route, 4>;
+
 inline void Render(const Samples& samples, int& previous, float gain, int16_t* dst) {
     // The internal speaker takes front right. Leave the headset and
     // DualSense's rear haptic channels silent.
@@ -69,7 +78,8 @@ inline void Render(const Samples& samples, int& previous, float gain, int16_t* d
 void UpdatePads();
 uint32_t ActiveLines();
 uint32_t OutputLine(uint32_t port);
-void Submit(unsigned channel, const Samples& samples);
+Routes CaptureRoutes();
+void Submit(unsigned channel, Route route, const Samples& samples);
 void Shutdown();
 
 } // namespace ControllerSpeakers

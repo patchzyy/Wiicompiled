@@ -157,6 +157,12 @@ struct State {
     unsigned ready = 0;
     Ports routes = kUnused;
     std::atomic<uint32_t> lines{0};
+
+    Route RouteFor(unsigned channel) const {
+        const int port = routes[channel];
+        if (port < 0 || !(ready & (1u << port)) || stopping) return {};
+        return {port, pads[port].id};
+    }
 };
 
 State& Speakers() {
@@ -273,13 +279,21 @@ uint32_t OutputLine(uint32_t port) {
     return 0;
 }
 
-void Submit(unsigned channel, const Samples& samples) {
-    if (!(ActiveLines() & (2u << channel))) return;
+Routes CaptureRoutes() {
+    Routes routes{};
+    if (!ActiveLines()) return routes;
     auto& state = Speakers();
     std::lock_guard lock(state.mutex);
-    const int port = state.routes[channel];
-    if (port < 0 || !(state.ready & (1u << port))) return;
-    auto& queue = state.queues[port];
+    for (unsigned i = 0; i < routes.size(); ++i) routes[i] = state.RouteFor(i);
+    return routes;
+}
+
+void Submit(unsigned channel, Route route, const Samples& samples) {
+    if (route.port < 0) return;
+    auto& state = Speakers();
+    std::lock_guard lock(state.mutex);
+    if (!route.Matches(state.RouteFor(channel))) return;
+    auto& queue = state.queues[route.port];
     if (queue.size == queue.blocks.size()) queue.size = 0;
     queue.blocks[queue.size++] = samples;
     state.pending = true;
@@ -303,7 +317,8 @@ namespace ControllerSpeakers {
 void UpdatePads() {}
 uint32_t ActiveLines() { return 0; }
 uint32_t OutputLine(uint32_t) { return 0; }
-void Submit(unsigned, const Samples&) {}
+Routes CaptureRoutes() { return {}; }
+void Submit(unsigned, Route, const Samples&) {}
 void Shutdown() {}
 } // namespace ControllerSpeakers
 #endif

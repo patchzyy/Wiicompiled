@@ -359,6 +359,8 @@ private:
             }
         }
 
+        // PAD polling can reassign a line while the worker mixes this frame.
+        m_mixRoutes = ControllerSpeakers::CaptureRoutes();
         m_mixLayout = layout;
         m_mixCmdListSize = m_cmdListSize;
         if (deferred) {
@@ -1287,7 +1289,7 @@ private:
                 samples[j] = ClampS16(buffers[i][j]);
                 MixWrite16(addresses[i] + j * 2, static_cast<uint16_t>(samples[j]));
             }
-            ControllerSpeakers::Submit(i, samples);
+            ControllerSpeakers::Submit(i, m_mixRoutes[i], samples);
         }
     }
 
@@ -1441,6 +1443,7 @@ private:
     bool m_mixBusy = false;
     bool m_mixWorkerEnabled = false;
     AXCommandLayout m_mixLayout = AXCommandLayout::New;
+    ControllerSpeakers::Routes m_mixRoutes{};
     uint32_t m_mixCmdListSize = 0;
     std::atomic<bool> m_loggedMixWorkerFailure{false};
     std::atomic<bool> m_loggedAuxShadowOverflow{false};

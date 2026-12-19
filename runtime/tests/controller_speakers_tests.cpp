@@ -1,4 +1,5 @@
 #include "controller_speakers.h"
+#include "wiimote_output.h"
 
 #include <algorithm>
 #include <bit>
@@ -31,6 +32,37 @@ int main() {
             CHECK(assigned == ready || std::count(routes.begin(), routes.end(), -1) == std::popcount(wpad));
         }
     }
+
+    const Route pending{1, 12};
+    CHECK(pending.Matches({1, 12}));
+    CHECK(!pending.Matches({3, 12}));
+    CHECK(!pending.Matches({1, 17}));
+    CHECK(!pending.Matches({}));
+    CHECK(!Route{}.Matches({}));
+
+    using namespace Wiimote::HostDetail;
+    std::deque<Report> writes;
+    QueueOutput(writes, {0x11, 0x10});
+    for (uint8_t i = 0; i < 100; ++i) {
+        QueueOutput(writes, {kReportSpeakerData, 0xa0, i});
+        if (i == 97) QueueOutput(writes, {kReportSpeakerMute, 4});
+        CHECK(writes.size() <= 6);
+    }
+    CHECK(writes.size() == 6 && writes.front()[0] == 0x11 && writes[3][0] == kReportSpeakerMute);
+    CHECK(writes[1][2] == 96 && writes[2][2] == 97 && writes[4][2] == 98 && writes[5][2] == 99);
+    Report packet = writes.back();
+    CHECK(PrepareSpeakerData(packet, false));
+    muted = true;
+    CHECK(!PrepareSpeakerData(packet, false));
+    muted = false;
+    volume[WiiRemote] = 0;
+    CHECK(!PrepareSpeakerData(packet, false));
+    CHECK(PrepareSpeakerData(packet, true));
+    CHECK((packet == Report{0x10, 0}));
+    packet = {kReportSpeakerData, 0xa1, 0};
+    CHECK(PrepareSpeakerData(packet, false));
+    CHECK((packet == Report{0x10, 1}));
+    volume[WiiRemote] = 1;
 
     Samples samples{};
     samples[0] = 32767;

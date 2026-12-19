@@ -5,6 +5,7 @@
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "wiimote_extension.h"
+#include "wiimote_output.h"
 #include "wiimote_platform.h"
 
 #include <SDL3/SDL_hidapi.h>
@@ -31,7 +32,6 @@ namespace Wiimote {
 namespace HostDetail {
 
 using Clock = std::chrono::steady_clock;
-using Report = std::vector<uint8_t>;
 
 constexpr uint16_t kNintendoVendor = 0x057E;
 constexpr uint16_t kProductRemote = 0x0306;
@@ -48,8 +48,6 @@ constexpr auto kAutoPairPause = std::chrono::seconds(4);
 constexpr int kReadTimeoutMs = 200;
 constexpr size_t kInputQueueLimit = 32;
 constexpr uint16_t kButtonMask = 0x9F1F;
-constexpr uint8_t kReportSpeakerData = 0x18;
-constexpr uint8_t kReportSpeakerMute = 0x19;
 
 enum class Phase : uint8_t {
     Waiting,    // connected to the PC, offered to the game
@@ -224,7 +222,7 @@ bool Manager::PopInputReport(size_t slot, std::vector<uint8_t>& report) {
 void Manager::Queue(Remote& remote, Report report) {
     {
         std::lock_guard<std::mutex> lock(remote.writeMutex);
-        remote.writes.push_back(std::move(report));
+        QueueOutput(remote.writes, std::move(report));
     }
     remote.writeCv.notify_one();
 }
@@ -234,8 +232,10 @@ void Manager::SendOutputReport(size_t slot, const uint8_t* report, size_t size) 
     if (!remote || remote->phase != Phase::Linked || size == 0) return;
     remote->extensionState.ObserveOutput(report, size);
     const bool rumble = size >= 2 && (report[1] & 0x01) != 0;
-    if (size >= 2) remote->gameRumble = rumble;
-    Queue(*remote, Report(report, report + size));
+    const bool previousRumble = size >= 2 && remote->gameRumble.exchange(rumble);
+    Report output(report, report + size);
+    if (output[0] == kReportSpeakerData && !PrepareSpeakerData(output, previousRumble)) return;
+    Queue(*remote, std::move(output));
 }
 
 void Manager::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
@@ -643,10 +643,6 @@ void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
                                     static_cast<uint8_t>((wantedMute ? 4 : 0) | (appliedRumble && rumbleAllowed))};
             if (SDL_hid_write(remote->device, control, sizeof(control)) >= 0) speakerMuted = wantedMute;
         }
-        // WPAD can submit several 40-sample packets in one guest timeslice.
-        // Bound the delay for buttons, rumble and other control reports.
-        int packets = static_cast<int>(std::count_if(batch.begin(), batch.end(),
-            [](const Report& r) { return r[0] == kReportSpeakerData; }));
         for (Report& report : batch) {
             if (report.size() >= 2 && !rumbleAllowed) report[1] &= 0xFE;
             if (report[0] == kReportSpeakerMute && report.size() >= 2) {
@@ -655,9 +651,12 @@ void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
                 if (speakerMuted) report[1] |= 4;
             }
             if (report[0] == kReportSpeakerData) {
-                if (--packets >= 4 || report.size() < 2) continue;
                 std::this_thread::sleep_until(nextPacket);
                 if (remote->phase != Phase::Linked || !remote->alive) break;
+                // Mute can change during pacing, and the device can reject 0x19.
+                if (!PrepareSpeakerData(report, appliedRumble)) continue;
+            }
+            if (report[0] == kReportSpeakerData) {
                 const int samples = (report[1] >> 3) * 2;
                 nextPacket = std::max(nextPacket, Clock::now() - std::chrono::milliseconds(1)) +
                              std::chrono::microseconds(samples * 1000000 / 6000);
