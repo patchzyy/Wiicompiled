@@ -46,8 +46,8 @@ struct Step {
 // right GC controls through pad.cpp's "standard" defaults (Z lives on
 // rightshoulder, L/R on the trigger axes).
 constexpr std::array<Step, 16> kSteps = {{
-    {"a", "Press the button or pedal for A (accelerate / select)", StepKind::Button},
-    {"b", "Press the button or pedal for B (brake / back)", StepKind::Button},
+    {"a", "Press the button for A (accelerate / select)", StepKind::Button},
+    {"b", "Press the button for B (brake / back)", StepKind::Button},
     {"x", "Press the button for X", StepKind::Button},
     {"y", "Press the button for Y", StepKind::Button},
     {"start", "Press the button for pause (Start)", StepKind::Button},
@@ -58,7 +58,7 @@ constexpr std::array<Step, 16> kSteps = {{
     {"dpdown", "Press D-pad Down", StepKind::Button},
     {"dpleft", "Press D-pad Left", StepKind::Button},
     {"dpright", "Press D-pad Right", StepKind::Button},
-    {"leftx", "Move the wheel or Control Stick LEFT", StepKind::Stick},
+    {"leftx", "Steer LEFT (Control Stick)", StepKind::Stick},
     {"lefty", "Move the Control Stick UP", StepKind::Stick},
     {"rightx", "Move the C-Stick LEFT (or Skip)", StepKind::Stick},
     {"righty", "Move the C-Stick UP (or Skip)", StepKind::Stick},
@@ -66,7 +66,9 @@ constexpr std::array<Step, 16> kSteps = {{
 
 struct WizardState {
     bool active = false;
+    bool wheel = false;
     bool calibratingWheel = false;
+    std::string originalMapping;
     SDL_JoystickID instance = 0;
     SDL_Joystick* joystick = nullptr;
     bool ownsJoystick = false;
@@ -80,7 +82,7 @@ struct WizardState {
 
 WizardState g_wizard;
 
-std::vector<std::string> g_userMappedGuids;
+std::vector<std::string> g_userMappings;
 std::vector<std::string> g_builtinMappedGuids;
 
 constexpr const char* kWheelMappingFields =
@@ -138,6 +140,7 @@ void AdvanceStep(std::optional<std::string> value) {
     g_wizard.bindings[g_wizard.stepIndex] = std::move(value);
     ++g_wizard.stepIndex;
     g_wizard.acceptAfter = Clock::now() + kCaptureDebounce;
+    if (!g_wizard.wheel) SnapshotAxes();
 }
 
 void StopWizard() {
@@ -169,10 +172,17 @@ void StartWizard(SDL_JoystickID instance) {
     const char* name = SDL_GetJoystickNameForID(instance);
     g_wizard.deviceName = name != nullptr ? name : "Controller";
     g_wizard.acceptAfter = Clock::now() + kCaptureDebounce;
-    // Keep the resting positions for the whole wizard. Sampling again after a
-    // press would treat a held control as neutral and could bind its release.
-    g_wizard.calibratingWheel = wheel_ffb::IsWheelInstance(instance);
-    if (!g_wizard.calibratingWheel) SnapshotAxes();
+    // Keep the wheel calibration across steps so releasing a pedal cannot bind it again.
+    g_wizard.wheel = wheel_ffb::IsWheelInstance(instance);
+    g_wizard.calibratingWheel = g_wizard.wheel;
+    if (g_wizard.wheel) {
+        if (char* mapping = SDL_GetGamepadMappingForID(instance)) {
+            g_wizard.originalMapping = mapping;
+            SDL_free(mapping);
+        }
+    } else {
+        SnapshotAxes();
+    }
 }
 
 std::string BuildMappingString() {
@@ -184,34 +194,33 @@ std::string BuildMappingString() {
             mapping += std::string(kSteps[i].mappingKey) + ":" + *g_wizard.bindings[i] + ",";
         }
     }
+    if (g_wizard.wheel) {
+        mapping = controller_mapping_rules::KeepSkippedBindings(std::move(mapping), g_wizard.originalMapping);
+    }
     mapping += std::string("platform:") + SDL_GetPlatform() + ",";
     return mapping;
 }
 
 bool PersistMapping(const std::string& guid, const std::string& mapping) {
     const std::filesystem::path path = MappingDbPath();
-    std::vector<std::string> lines;
-    {
-        std::ifstream in(path);
+    std::string contents;
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec)) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return false;
         std::string line;
         while (std::getline(in, line)) {
             if (line.rfind(guid + ",", 0) != 0) {
-                lines.push_back(line);
+                contents += line;
+                contents += '\n';
             }
         }
+        if (in.bad() || !in.eof()) return false;
     }
-    lines.push_back(mapping);
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    std::ofstream out(path, std::ios::trunc);
-    if (!out) {
-        return false;
-    }
-    for (const auto& line : lines) {
-        out << line << '\n';
-    }
-    out.close();
-    return static_cast<bool>(out);
+    if (ec) return false;
+    contents += mapping;
+    contents += '\n';
+    return RuntimeHostFile::WriteAtomically(path, contents);
 }
 
 void FinishWizard() {
@@ -231,7 +240,7 @@ void FinishWizard() {
         RT_LOG(RT_TAG_CONFIG) << "controller wizard: " << g_wizard.status << std::endl;
         return;
     }
-    g_userMappedGuids.push_back(guid);
+    g_userMappings.push_back(mapping);
     RT_LOG(RT_TAG_CONFIG) << "controller wizard: applied mapping " << mapping << std::endl;
     StopWizard();
 }
@@ -332,7 +341,7 @@ bool AxisBindingConflicts(const std::string& value, const std::string& axis, boo
 
 void HandleAxisMotion(const SDL_JoyAxisEvent& event) {
     const Step& step = kSteps[g_wizard.stepIndex];
-    const bool wheel = wheel_ffb::IsWheelInstance(g_wizard.instance);
+    const bool wheel = g_wizard.wheel;
     if (step.kind == StepKind::Button && !wheel) return;
     if (event.axis >= g_wizard.axisBaseline.size()) {
         return;
@@ -355,6 +364,10 @@ void HandleAxisMotion(const SDL_JoyAxisEvent& event) {
     } else if (step.kind == StepKind::Trigger) {
         value = controller_mapping_rules::TriggerAxisBinding(event.axis, baseline, delta);
     } else {
+        if (!controller_mapping_rules::PedalActivated(event.value, delta)) {
+            g_wizard.status = "Press fully. If it does not register, recalibrate the pedal.";
+            return;
+        }
         value = controller_mapping_rules::PedalBinding(event.axis, delta);
     }
     if (AxisBindingConflicts(value, axis, wheel && !restsAtExtreme)) {
@@ -393,7 +406,7 @@ void LoadPersistedMappings() {
             continue;
         }
         if (SDL_AddGamepadMapping(trimmed.c_str()) >= 0) {
-            g_userMappedGuids.emplace_back(controller_mapping_rules::MappingGuid(trimmed));
+            g_userMappings.push_back(trimmed);
             ++added;
         } else {
             RT_LOG(RT_TAG_CONFIG) << "gamecontrollerdb.txt: rejected mapping: " << trimmed
@@ -417,12 +430,17 @@ void ApplyBuiltinWheelMappings() {
             continue;
         }
         const std::string guid = GuidString(ids[i]);
-        if (std::any_of(g_userMappedGuids.begin(), g_userMappedGuids.end(), [&](const auto& saved) {
-                return controller_mapping_rules::SameDeviceGuid(saved, guid);
-            }) ||
-            std::find(g_builtinMappedGuids.begin(), g_builtinMappedGuids.end(), guid) !=
-                g_builtinMappedGuids.end()) {
-            continue;
+        if (std::find(g_builtinMappedGuids.begin(), g_builtinMappedGuids.end(), guid) !=
+            g_builtinMappedGuids.end()) continue;
+        if (char* active = SDL_GetGamepadMappingForID(ids[i])) {
+            using namespace controller_mapping_rules;
+            const auto fields = MappingFields(active);
+            const bool customized = std::any_of(g_userMappings.begin(), g_userMappings.end(),
+                [&](const auto& saved) {
+                    return SameDeviceGuid(MappingGuid(saved), guid) && MappingFields(saved) == fields;
+                });
+            SDL_free(active);
+            if (customized) continue;
         }
         const char* rawName = SDL_GetJoystickNameForID(ids[i]);
         std::string name = rawName != nullptr ? rawName : "Racing Wheel";
@@ -552,6 +570,9 @@ void Draw() {
             ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 400.0f);
             ImGui::TextUnformatted(kSteps[g_wizard.stepIndex].prompt);
             ImGui::PopTextWrapPos();
+            if (g_wizard.wheel && kSteps[g_wizard.stepIndex].kind == StepKind::Button) {
+                ImGui::TextDisabled("You can also press a pedal for this step.");
+            }
             ImGui::Spacing();
             if (ImGui::Button("Skip")) {
                 g_wizard.status.clear();
@@ -564,6 +585,7 @@ void Draw() {
                 g_wizard.bindings[g_wizard.stepIndex].reset();
                 g_wizard.status.clear();
                 g_wizard.acceptAfter = Clock::now() + kCaptureDebounce;
+                if (!g_wizard.wheel) SnapshotAxes();
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
@@ -580,7 +602,9 @@ void Draw() {
             ImGui::TextDisabled("Save applies the mapping now and remembers it for future launches.");
             ImGui::PopTextWrapPos();
             ImGui::Spacing();
-            ImGui::BeginDisabled(boundCount == 0);
+            const bool needsSteering = g_wizard.wheel && !controller_mapping_rules::HasSteering(BuildMappingString());
+            if (needsSteering) ImGui::TextDisabled("Go back and bind steering before saving.");
+            ImGui::BeginDisabled(boundCount == 0 || needsSteering);
             if (ImGui::Button("Save")) {
                 FinishWizard();
             }
@@ -590,6 +614,7 @@ void Draw() {
                 --g_wizard.stepIndex;
                 g_wizard.bindings[g_wizard.stepIndex].reset();
                 g_wizard.acceptAfter = Clock::now() + kCaptureDebounce;
+                if (!g_wizard.wheel) SnapshotAxes();
             }
             ImGui::SameLine();
             if (ImGui::Button("Cancel")) {

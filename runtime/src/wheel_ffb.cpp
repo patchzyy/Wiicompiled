@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <map>
 #include <optional>
 
 namespace wheel_ffb {
@@ -51,6 +52,7 @@ struct Session {
     SDL_HapticEffectID springId = -1;
     SDL_HapticEffectID sineId = -1;
     bool sineRunning = false;
+    bool autocenter = false;
     int16_t sineMagnitude = 0;
     Clock::time_point sineRunStamp{};
     Clock::time_point springRunStamp{};
@@ -66,7 +68,12 @@ struct Session {
 Session g_session;
 bool g_dirty = true;
 Clock::time_point g_nextReconcile{};
-Clock::time_point g_retryAfter{};
+struct Retry {
+    Clock::time_point after;
+    const char* reason;
+};
+std::map<SDL_JoystickID, Retry> g_retries;
+std::optional<SDL_JoystickID> g_forcedInstance;
 const char* g_status = "No force feedback device found";
 int g_strength = RuntimeConfigFile::FfbStrength();
 int g_spring = RuntimeConfigFile::FfbSpring();
@@ -238,7 +245,10 @@ SDL_HapticEffect SineEffect() {
     return effect;
 }
 
-void CloseSession(const char* status) {
+void CloseSession(const char* status, Clock::duration retry = {}) {
+    if (retry != Clock::duration{} && g_session.instance) {
+        g_retries[g_session.instance] = {Clock::now() + retry, status};
+    }
     if (g_session.haptic != nullptr) {
         SDL_StopHapticEffects(g_session.haptic);
         if ((g_session.features & SDL_HAPTIC_AUTOCENTER) != 0) {
@@ -268,10 +278,36 @@ bool Guard(bool ok, int& failures) {
     }
     RT_LOG(RT_TAG_CONFIG) << "wheel ffb: effect call failed: " << SDL_GetError() << std::endl;
     if (++failures >= kMaxFailures) {
-        CloseSession("Device error, retrying");
-        g_retryAfter = Clock::now() + kRetryDelay;
+        CloseSession("Device error, retrying", kRetryDelay);
     }
     return false;
+}
+
+bool StartSpring() {
+    if (!(g_session.features & SDL_HAPTIC_SPRING)) return false;
+    g_session.springRunStamp = Clock::now();
+    auto effect = SpringEffect(g_spring);
+    auto* haptic = g_session.haptic;
+    const auto id = SDL_CreateHapticEffect(haptic, &effect);
+    if (id < 0) return false;
+    if (!SDL_RunHapticEffect(haptic, id, SDL_HAPTIC_INFINITY)) {
+        SDL_DestroyHapticEffect(haptic, id);
+        return false;
+    }
+    g_session.springId = id;
+    return true;
+}
+
+void StopVibration() {
+    g_session.motorOn = false;
+    g_session.motorAccum = {};
+    g_session.windowStart = Clock::now();
+    g_session.level = 0.0f;
+    if (g_session.sineRunning && Guard(SDL_StopHapticEffect(g_session.haptic, g_session.sineId),
+                                       g_session.sineFailures)) {
+        g_session.sineRunning = false;
+        g_session.sineMagnitude = 0;
+    }
 }
 
 void OpenSession(uint32_t port, SDL_Joystick* joystick) {
@@ -279,8 +315,7 @@ void OpenSession(uint32_t port, SDL_Joystick* joystick) {
     // closes its gamepad during reassignment or removal.
     SDL_Joystick* retained = SDL_OpenJoystick(SDL_GetJoystickID(joystick));
     if (retained == nullptr) {
-        g_status = "Device unavailable, retrying";
-        g_retryAfter = Clock::now() + kRetryDelay;
+        g_retries[SDL_GetJoystickID(joystick)] = {Clock::now() + kRetryDelay, "Device unavailable, retrying"};
         return;
     }
     SDL_Haptic* haptic = OpenMatchingHaptic(joystick);
@@ -291,8 +326,7 @@ void OpenSession(uint32_t port, SDL_Joystick* joystick) {
                                       ? SDL_GetJoystickName(joystick)
                                       : "wheel")
                               << std::endl;
-        g_status = "No force feedback device found";
-        g_retryAfter = Clock::now() + kOpenBackoff;
+        g_retries[SDL_GetJoystickID(joystick)] = {Clock::now() + kOpenBackoff, "No force feedback device found"};
         return;
     }
     g_session.active = true;
@@ -307,22 +341,10 @@ void OpenSession(uint32_t port, SDL_Joystick* joystick) {
         SDL_RumbleGamepad(gamepad, 0, 0, 0);
     }
     if ((g_session.features & SDL_HAPTIC_GAIN) != 0 && !SDL_SetHapticGain(haptic, g_strength)) {
-        CloseSession("Unable to set force strength, retrying");
-        g_retryAfter = Clock::now() + kRetryDelay;
+        CloseSession("Unable to set force strength, retrying", kRetryDelay);
         return;
     }
-    bool springRunning = false;
-    if ((g_session.features & SDL_HAPTIC_SPRING) != 0) {
-        SDL_HapticEffect effect = SpringEffect(g_spring);
-        g_session.springId = SDL_CreateHapticEffect(haptic, &effect);
-        springRunning = g_session.springId >= 0 &&
-                        SDL_RunHapticEffect(haptic, g_session.springId, SDL_HAPTIC_INFINITY);
-        g_session.springRunStamp = Clock::now();
-        if (!springRunning && g_session.springId >= 0) {
-            SDL_DestroyHapticEffect(haptic, g_session.springId);
-            g_session.springId = -1;
-        }
-    }
+    const bool springRunning = StartSpring();
     bool autocenterRunning = false;
     if (!springRunning && (g_session.features & SDL_HAPTIC_AUTOCENTER) != 0) {
         const int strength = (g_session.features & SDL_HAPTIC_GAIN) != 0 ? 100 : g_strength;
@@ -333,10 +355,10 @@ void OpenSession(uint32_t port, SDL_Joystick* joystick) {
         g_session.sineId = SDL_CreateHapticEffect(haptic, &effect);
     }
     if (!springRunning && !autocenterRunning && g_session.sineId < 0) {
-        CloseSession("No usable force feedback effects, retrying");
-        g_retryAfter = Clock::now() + kOpenBackoff;
+        CloseSession("No usable force feedback effects, retrying", kOpenBackoff);
         return;
     }
+    g_session.autocenter = autocenterRunning;
     if (springRunning) {
         g_status = g_session.sineId >= 0 ? "Active" : "Active, no vibration support";
     } else if (autocenterRunning) {
@@ -349,39 +371,51 @@ void OpenSession(uint32_t port, SDL_Joystick* joystick) {
                           << " on port " << port + 1 << " (" << g_status << ")" << std::endl;
 }
 
-void Reconcile() {
-    const bool enabled = RuntimeConfigFile::FfbEnabled();
-    uint32_t wheelPort = UINT32_MAX;
-    SDL_Joystick* joystick = nullptr;
-    if (enabled) {
-        for (uint32_t port = 0; port < PAD_CHANMAX; ++port) {
-            if (SDL_Joystick* candidate = WheelForPort(port)) {
-                wheelPort = port;
-                joystick = candidate;
-                break;
-            }
-        }
-    }
-    if (wheelPort == UINT32_MAX) {
-        const char* status = enabled ? "No force feedback device found" : "Force feedback off";
-        if (g_session.active) {
-            CloseSession(status);
-        } else {
-            g_status = status;
-        }
+void RetireUnassigned() {
+    if (!g_session.active) return;
+    if (!RuntimeConfigFile::FfbEnabled()) {
+        CloseSession("Force feedback off");
         return;
     }
-    if (g_session.active && g_session.port == wheelPort &&
-        g_session.instance == SDL_GetJoystickID(joystick)) {
-        return;
-    }
-    if (g_session.active) {
+    auto* current = WheelForPort(g_session.port);
+    if (!current || SDL_GetJoystickID(current) != g_session.instance || !SDL_JoystickConnected(current)) {
         CloseSession("No force feedback device found");
     }
-    if (Clock::now() < g_retryAfter) {
+}
+
+void Reconcile() {
+    RetireUnassigned();
+    if (!RuntimeConfigFile::FfbEnabled()) {
+        g_status = "Force feedback off";
         return;
     }
-    OpenSession(wheelPort, joystick);
+    if (g_session.active) return;
+    const auto now = Clock::now();
+    std::erase_if(g_retries, [now](const auto& retry) { return now >= retry.second.after; });
+    for (uint32_t port = 0; port < PAD_CHANMAX; ++port) {
+        auto* wheel = WheelForPort(port);
+        if (!wheel || g_retries.count(SDL_GetJoystickID(wheel))) continue;
+        OpenSession(port, wheel);
+        if (g_session.active) return;
+    }
+}
+
+SDL_JoystickID UniqueInstance(const std::string& guid) {
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetJoysticks(&count);
+    SDL_JoystickID match = 0;
+    for (int i = 0; ids && i < count; ++i) {
+        char candidate[33] = {};
+        SDL_GUIDToString(SDL_GetJoystickGUIDForID(ids[i]), candidate, sizeof(candidate));
+        if (guid != candidate) continue;
+        if (match) {
+            match = 0;
+            break;
+        }
+        match = ids[i];
+    }
+    SDL_free(ids);
+    return match;
 }
 
 } // namespace
@@ -391,11 +425,8 @@ bool IsWheelInstance(uint32_t instance) {
         return true;
     }
     if (RuntimeConfigFile::FfbForceWheel()) {
-        char guid[33] = {};
-        SDL_GUIDToString(SDL_GetJoystickGUIDForID(instance), guid, sizeof(guid));
-        if (!RuntimeConfigFile::FfbWheelGuid().empty() && RuntimeConfigFile::FfbWheelGuid() == guid) {
-            return true;
-        }
+        if (!g_forcedInstance) g_forcedInstance = UniqueInstance(RuntimeConfigFile::FfbWheelGuid());
+        if (instance && *g_forcedInstance == instance) return true;
     }
     if (SDL_GetJoystickVendorForID(instance) != kLogitechVid) {
         return false;
@@ -415,6 +446,8 @@ bool HasBuiltinLayout(uint32_t instance) {
 }
 
 void NotifyControllersChanged() {
+    g_forcedInstance.reset();
+    RetireUnassigned();
     g_dirty = true;
     // Preserve held-input suppression; only the mapping cache needs invalidation.
     for (auto& state : g_inputStates) {
@@ -431,6 +464,10 @@ void Tick() {
     }
     if (!g_session.active) {
         return;
+    }
+    if (g_session.springId < 0 && !g_session.autocenter &&
+        now - g_session.springRunStamp >= kSpringRefresh && StartSpring()) {
+        g_status = "Active";
     }
     if (g_session.springId >= 0 && now - g_session.springRunStamp >= kSpringRefresh) {
         g_session.springRunStamp = now;
@@ -506,6 +543,12 @@ bool OnMotorCommand(int32_t chan, uint32_t command) {
         static_cast<uint32_t>(chan) != g_session.port) {
         return false;
     }
+    RetireUnassigned();
+    if (!g_session.active) return false;
+    if (command == PAD_MOTOR_STOP_HARD) {
+        StopVibration();
+        return true;
+    }
     const auto now = Clock::now();
     if (g_session.motorOn) {
         g_session.motorAccum += now - g_session.motorStamp;
@@ -517,7 +560,15 @@ bool OnMotorCommand(int32_t chan, uint32_t command) {
 
 bool IsWheelPort(uint32_t port) { return WheelForPort(port) != nullptr; }
 
-const char* StatusText() { return g_status; }
+const char* StatusText(uint32_t port) {
+    if (!RuntimeConfigFile::FfbEnabled()) return "Force feedback off";
+    if (g_session.active) return port == g_session.port ? g_status : "Force feedback is active on another wheel";
+    if (auto* wheel = WheelForPort(port)) {
+        const auto retry = g_retries.find(SDL_GetJoystickID(wheel));
+        if (retry != g_retries.end()) return retry->second.reason;
+    }
+    return "Checking for force feedback";
+}
 
 float SteeringPosition(uint32_t port) {
     SDL_Joystick* joystick = WheelForPort(port);
@@ -533,8 +584,7 @@ void ApplyStrength(int percent) {
     g_strength = std::clamp(percent, 0, 100);
     if (g_session.active && (g_session.features & SDL_HAPTIC_GAIN) != 0) {
         if (!SDL_SetHapticGain(g_session.haptic, g_strength)) {
-            CloseSession("Unable to set force strength, retrying");
-            g_retryAfter = Clock::now() + kRetryDelay;
+            CloseSession("Unable to set force strength, retrying", kRetryDelay);
         }
     } else if (g_session.active) {
         ApplySpring(g_spring);
@@ -550,14 +600,13 @@ void ApplySpring(int percent) {
         SDL_HapticEffect effect = SpringEffect(g_spring);
         if (!SDL_UpdateHapticEffect(g_session.haptic, g_session.springId, &effect) ||
             !SDL_RunHapticEffect(g_session.haptic, g_session.springId, SDL_HAPTIC_INFINITY)) {
-            CloseSession("Unable to set centering, retrying");
-            g_retryAfter = Clock::now() + kRetryDelay;
+            CloseSession("Unable to set centering, retrying", kRetryDelay);
         }
     } else if ((g_session.features & SDL_HAPTIC_AUTOCENTER) != 0) {
         const int strength = (g_session.features & SDL_HAPTIC_GAIN) != 0 ? 100 : g_strength;
-        if (!SDL_SetHapticAutocenter(g_session.haptic, g_spring * strength / 100)) {
-            CloseSession("Unable to set centering, retrying");
-            g_retryAfter = Clock::now() + kRetryDelay;
+        g_session.autocenter = SDL_SetHapticAutocenter(g_session.haptic, g_spring * strength / 100);
+        if (!g_session.autocenter) {
+            CloseSession("Unable to set centering, retrying", kRetryDelay);
         }
     }
 }
@@ -577,6 +626,11 @@ void ApplySteeringSensitivity(int percent) {
 bool UsesMappedPedals(uint32_t port) {
     SDL_Joystick* joystick = WheelForPort(port);
     return joystick != nullptr && InputFor(StateForPort(port, joystick)).mappedPedals;
+}
+
+bool AmbiguousPedals(uint32_t port) {
+    auto* joystick = WheelForPort(port);
+    return joystick && InputFor(StateForPort(port, joystick)).ambiguous;
 }
 
 bool CanSelectPedal(uint32_t port, int axis) {
@@ -658,15 +712,7 @@ void SetInputBlocked(bool blocked) {
         }
     }
     g_inputBlocked = blocked;
-    if (blocked && g_session.active) {
-        g_session.motorOn = false;
-        g_session.motorAccum = {};
-        g_session.level = 0.0f;
-        if (g_session.sineRunning && Guard(SDL_StopHapticEffect(g_session.haptic, g_session.sineId), g_session.sineFailures)) {
-            g_session.sineRunning = false;
-            g_session.sineMagnitude = 0;
-        }
-    }
+    if (blocked && g_session.active) StopVibration();
 }
 
 } // namespace wheel_ffb

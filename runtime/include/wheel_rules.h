@@ -16,7 +16,18 @@ struct PedalAxes {
     std::optional<bool> invertBrake = {};
 };
 
+inline bool PedalSelectionAmbiguous(PedalAxes axes, const std::array<bool, kMaxTrackedAxes>& available, int count) {
+    const int missing = (axes.accelerator < 0) + (axes.brake < 0);
+    if (!missing) return false;
+    int candidates = 0;
+    for (int axis = 0; axis < count; ++axis) {
+        if (available[axis] && axis != axes.accelerator && axis != axes.brake) ++candidates;
+    }
+    return candidates > missing;
+}
+
 inline PedalAxes ResolvePedals(PedalAxes axes, const std::array<bool, kMaxTrackedAxes>& available, int count) {
+    if (PedalSelectionAmbiguous(axes, available, count)) return axes;
     for (int axis = 0; axis < count; ++axis) {
         if (!available[axis] || axis == axes.accelerator || axis == axes.brake) continue;
         if (axes.accelerator < 0) axes.accelerator = axis;

@@ -680,11 +680,11 @@ inline std::optional<std::string> UpdateSettingText(const std::string& text, std
     }
 }
 
-// Update one TOML value without discarding unrelated settings or user-specific paths. This is
-// used by the in-game F10 settings bar. An unparseable file is left untouched.
+using SettingChanges = std::map<std::pair<std::string, std::string>, std::string>;
+
+// Commit related F10 edits together. An unparseable file is left untouched.
 template <class Operations = RuntimeHostFile::FileOperations>
-inline bool WriteSettingFile(const std::filesystem::path& path, std::string_view section,
-                             std::string_view key, std::string_view value) {
+inline bool WriteSettingsFile(const std::filesystem::path& path, const SettingChanges& changes) {
     std::lock_guard<std::mutex> lock(ConfigWriteMutex());
     std::error_code ec;
     const auto target = RuntimeHostFile::WriteTarget(path, ec);
@@ -701,17 +701,26 @@ inline bool WriteSettingFile(const std::filesystem::path& path, std::string_view
     } else if (errno != ENOENT) {
         return false;
     }
-    const auto updated = UpdateSettingText(existing, section, key, value);
-    if (!updated) {
-        std::cerr << "[runtime-config] Not updating invalid " << PathToUtf8(path) << std::endl;
-        return false;
+    for (const auto& [field, value] : changes) {
+        auto updated = UpdateSettingText(existing, field.first, field.second, value);
+        if (!updated) {
+            std::cerr << "[runtime-config] Not updating invalid " << PathToUtf8(path) << std::endl;
+            return false;
+        }
+        existing = std::move(*updated);
     }
 
-    if (!RuntimeHostFile::WriteAtomically<Operations>(target, *updated)) {
+    if (!RuntimeHostFile::WriteAtomically<Operations>(target, existing)) {
         std::cerr << "[runtime-config] Unable to write " << PathToUtf8(path) << std::endl;
         return false;
     }
     return true;
+}
+
+template <class Operations = RuntimeHostFile::FileOperations>
+inline bool WriteSettingFile(const std::filesystem::path& path, std::string_view section,
+                             std::string_view key, std::string_view value) {
+    return WriteSettingsFile<Operations>(path, {{{std::string(section), std::string(key)}, std::string(value)}});
 }
 
 inline bool WriteSetting(std::string_view section, std::string_view key, std::string_view value) {
@@ -827,60 +836,74 @@ inline bool SetControllerButton(size_t index, std::string value) {
     return WriteSetting("controller", kControllerButtonKeys[index], FormatString(value));
 }
 
-inline bool SetFfbEnabled(bool value) {
-    Mutable().ffbEnabled = value;
-    return WriteSetting("ffb", "enabled", value ? "true" : "false");
-}
+struct WheelSettings {
+    SettingChanges pending;
+    bool changed = false;
 
-inline bool SetFfbWheelGuid(std::string value) {
-    Mutable().ffbWheelGuid = value;
-    Mutable().ffbForceWheel = !value.empty();
-    const bool guidSaved = WriteSetting("ffb", "force_wheel_guid", FormatString(value));
-    const bool enabledSaved = WriteSetting("ffb", "force_wheel", value.empty() ? "false" : "true");
-    return guidSaved && enabledSaved;
-}
+    void Stage(const char* section, const char* key, std::string value) {
+        pending[{section, key}] = std::move(value);
+        changed = true;
+    }
 
-inline bool SetFfbStrength(int32_t value) {
-    value = std::clamp(value, 0, 100);
-    Mutable().ffbStrength = value;
-    return WriteSetting("ffb", "strength", std::to_string(value));
-}
+    void Save() {
+        changed = false;
+        if (WriteSettingsFile(ResolveConfigPath(), pending)) pending.clear();
+    }
 
-inline bool SetFfbSpring(int32_t value) {
-    value = std::clamp(value, 0, 100);
-    Mutable().ffbSpring = value;
-    return WriteSetting("ffb", "spring", std::to_string(value));
-}
+    void SetFfbEnabled(bool value) {
+        Mutable().ffbEnabled = value;
+        Stage("ffb", "enabled", value ? "true" : "false");
+    }
 
-inline bool SetAcceleratorAxis(int32_t value) {
-    value = value >= 0 && value <= 7 ? value : -1;
-    Mutable().acceleratorAxis = value;
-    return WriteSetting("controller", "accelerator_axis", std::to_string(value));
-}
+    void SetFfbWheelGuid(std::string value) {
+        Mutable().ffbWheelGuid = value;
+        Mutable().ffbForceWheel = !value.empty();
+        Stage("ffb", "force_wheel_guid", FormatString(value));
+        Stage("ffb", "force_wheel", value.empty() ? "false" : "true");
+    }
 
-inline bool SetBrakeAxis(int32_t value) {
-    value = value >= 0 && value <= 7 ? value : -1;
-    Mutable().brakeAxis = value;
-    return WriteSetting("controller", "brake_axis", std::to_string(value));
-}
+    void SetFfbStrength(int32_t value) {
+        value = std::clamp(value, 0, 100);
+        Mutable().ffbStrength = value;
+        Stage("ffb", "strength", std::to_string(value));
+    }
 
-inline bool SetPedalInverted(bool accelerator, std::optional<bool> value) {
-    (accelerator ? Mutable().acceleratorInverted : Mutable().brakeInverted) = value;
-    return WriteSetting("controller", accelerator ? "accelerator_inverted" : "brake_inverted",
-                        !value ? R"("auto")" : *value ? "true" : "false");
-}
+    void SetFfbSpring(int32_t value) {
+        value = std::clamp(value, 0, 100);
+        Mutable().ffbSpring = value;
+        Stage("ffb", "spring", std::to_string(value));
+    }
 
-inline bool SetSteeringSensitivity(int32_t value) {
-    value = std::clamp(value, 100, 900);
-    Mutable().steeringSensitivity = value;
-    return WriteSetting("controller", "steering_sensitivity", std::to_string(value));
-}
+    void SetAcceleratorAxis(int32_t value) {
+        value = value >= 0 && value <= 7 ? value : -1;
+        Mutable().acceleratorAxis = value;
+        Stage("controller", "accelerator_axis", std::to_string(value));
+    }
 
-inline bool SetFfbVibration(int32_t value) {
-    value = std::clamp(value, 0, 100);
-    Mutable().ffbVibration = value;
-    return WriteSetting("ffb", "vibration", std::to_string(value));
-}
+    void SetBrakeAxis(int32_t value) {
+        value = value >= 0 && value <= 7 ? value : -1;
+        Mutable().brakeAxis = value;
+        Stage("controller", "brake_axis", std::to_string(value));
+    }
+
+    void SetPedalInverted(bool accelerator, std::optional<bool> value) {
+        (accelerator ? Mutable().acceleratorInverted : Mutable().brakeInverted) = value;
+        Stage("controller", accelerator ? "accelerator_inverted" : "brake_inverted",
+                            !value ? R"("auto")" : *value ? "true" : "false");
+    }
+
+    void SetSteeringSensitivity(int32_t value) {
+        value = std::clamp(value, 100, 900);
+        Mutable().steeringSensitivity = value;
+        Stage("controller", "steering_sensitivity", std::to_string(value));
+    }
+
+    void SetFfbVibration(int32_t value) {
+        value = std::clamp(value, 0, 100);
+        Mutable().ffbVibration = value;
+        Stage("ffb", "vibration", std::to_string(value));
+    }
+};
 
 // Per-port bindings are stored as "[controller] <key>_<port + 1>" (a_1 .. right_4). The shared
 // [controller] bindings remain the fallback for ports that were never rebound individually.

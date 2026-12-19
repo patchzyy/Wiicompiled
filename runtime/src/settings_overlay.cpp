@@ -639,6 +639,7 @@ bool KeyboardActive(uint32_t port) {
 void SetKeyboardActive(uint32_t port, bool active) {
     if (KeyboardActive(port) == active) return;
     PADSetKeyboardActive(port, active);
+    wheel_ffb::NotifyControllersChanged();
     PADSerializeMappings();
     uint32_t count = 0;
     auto* buttons = PADGetKeyButtonBindings(port, &count);
@@ -836,49 +837,54 @@ void DrawMotionTrickSettings(uint32_t port) {
 }
 
 void DrawWheelSettings(uint32_t port) {
+    static RuntimeConfigFile::WheelSettings settings;
     const int selectedIndex = PADGetIndexForPort(port);
     if (auto* gamepad = selectedIndex >= 0 ? PADGetSDLGamepadForIndex(selectedIndex) : nullptr) {
         char guid[33] = {};
         SDL_GUIDToString(SDL_GetJoystickGUIDForID(SDL_GetGamepadID(gamepad)), guid, sizeof(guid));
         bool forceWheel = RuntimeConfigFile::FfbForceWheel() && RuntimeConfigFile::FfbWheelGuid() == guid;
         if (ImGui::Checkbox("Treat this device as a racing wheel", &forceWheel)) {
-            RuntimeConfigFile::SetFfbWheelGuid(forceWheel ? guid : "");
+            settings.SetFfbWheelGuid(forceWheel ? guid : "");
             wheel_ffb::NotifyControllersChanged();
+        }
+        if (forceWheel && !wheel_ffb::IsWheelInstance(SDL_GetGamepadID(gamepad))) {
+            ImGui::TextWrapped("Wheel override paused. Disconnect other controllers with the same device ID.");
         }
     }
 
     if (wheel_ffb::IsWheelPort(port)) {
-        ImGui::SeparatorText("Force feedback");
+        ImGui::SeparatorText("Wheel settings (all players)");
+        ImGui::TextDisabled("Steering, raw pedals and force feedback are shared.");
         bool ffbEnabled = RuntimeConfigFile::FfbEnabled();
-        if (ImGui::Checkbox("Enabled##ffb", &ffbEnabled)) {
-            RuntimeConfigFile::SetFfbEnabled(ffbEnabled);
+        if (ImGui::Checkbox("Force feedback##ffb", &ffbEnabled)) {
+            settings.SetFfbEnabled(ffbEnabled);
             wheel_ffb::NotifyControllersChanged();
         }
-        ImGui::TextDisabled("%s", wheel_ffb::StatusText());
+        ImGui::TextDisabled("%s", wheel_ffb::StatusText(port));
         ImGui::SetNextItemWidth(190.0f * ImGui::GetIO().FontGlobalScale);
         if (ImGui::SliderInt("Steering sensitivity", &g_steeringSensitivity, 100, 900, "%d%%",
                              ImGuiSliderFlags_AlwaysClamp)) {
             wheel_ffb::ApplySteeringSensitivity(g_steeringSensitivity);
-            RuntimeConfigFile::SetSteeringSensitivity(g_steeringSensitivity);
+            settings.SetSteeringSensitivity(g_steeringSensitivity);
         }
         if (ffbEnabled) {
             ImGui::SetNextItemWidth(190.0f * ImGui::GetIO().FontGlobalScale);
             if (ImGui::SliderInt("Strength", &g_ffbStrength, 0, 100, "%d%%",
                                  ImGuiSliderFlags_AlwaysClamp)) {
                 wheel_ffb::ApplyStrength(g_ffbStrength);
-                RuntimeConfigFile::SetFfbStrength(g_ffbStrength);
+                settings.SetFfbStrength(g_ffbStrength);
             }
             ImGui::SetNextItemWidth(190.0f * ImGui::GetIO().FontGlobalScale);
             if (ImGui::SliderInt("Centering spring", &g_ffbSpring, 0, 100, "%d%%",
                                  ImGuiSliderFlags_AlwaysClamp)) {
                 wheel_ffb::ApplySpring(g_ffbSpring);
-                RuntimeConfigFile::SetFfbSpring(g_ffbSpring);
+                settings.SetFfbSpring(g_ffbSpring);
             }
             ImGui::SetNextItemWidth(190.0f * ImGui::GetIO().FontGlobalScale);
             if (ImGui::SliderInt("Vibration", &g_ffbVibration, 0, 100, "%d%%",
                                  ImGuiSliderFlags_AlwaysClamp)) {
                 wheel_ffb::ApplyVibration(g_ffbVibration);
-                RuntimeConfigFile::SetFfbVibration(g_ffbVibration);
+                settings.SetFfbVibration(g_ffbVibration);
             }
         }
         ImGui::ProgressBar((wheel_ffb::SteeringPosition(port) + 1.0f) * 0.5f,
@@ -895,12 +901,12 @@ void DrawWheelSettings(uint32_t port) {
                     if (ImGui::Selectable(name.c_str(), value == axis)) {
                         axis = value;
                         if (axis >= 0) {
-                            RuntimeConfigFile::SetPedalInverted(accelerator, wheel_ffb::DetectPedalInversion(port, axis));
+                            settings.SetPedalInverted(accelerator, wheel_ffb::DetectPedalInversion(port, axis));
                         }
                         if (accelerator) {
-                            RuntimeConfigFile::SetAcceleratorAxis(value);
+                            settings.SetAcceleratorAxis(value);
                         } else {
-                            RuntimeConfigFile::SetBrakeAxis(value);
+                            settings.SetBrakeAxis(value);
                         }
                     }
                 }
@@ -917,7 +923,7 @@ void DrawWheelSettings(uint32_t port) {
                 if (!saved && g_acceleratorAxis != g_brakeAxis) {
                     inverted = wheel_ffb::DetectPedalInversion(port, axis).value_or(false);
                 }
-                if (ImGui::Checkbox("Invert", &inverted)) RuntimeConfigFile::SetPedalInverted(accelerator, inverted);
+                if (ImGui::Checkbox("Invert", &inverted)) settings.SetPedalInverted(accelerator, inverted);
                 ImGui::PopID();
             }
         };
@@ -931,7 +937,7 @@ void DrawWheelSettings(uint32_t port) {
                 const int axis = accelerator ? g_acceleratorAxis : g_brakeAxis;
                 if (g_acceleratorAxis == g_brakeAxis || !wheel_ffb::CanSelectPedal(port, axis)) continue;
                 if (const auto inverted = wheel_ffb::DetectPedalInversion(port, axis)) {
-                    RuntimeConfigFile::SetPedalInverted(accelerator, inverted);
+                    settings.SetPedalInverted(accelerator, inverted);
                 }
             }
         }
@@ -939,8 +945,16 @@ void DrawWheelSettings(uint32_t port) {
         ImGui::EndDisabled();
         if (mappedPedals) {
             ImGui::TextDisabled("Pedals use the SDL layout. Use Customize below to map both pedals.");
+        } else {
+            ImGui::TextDisabled("Use Customize below to reassign axes already in the SDL layout.");
         }
         ImGui::TextDisabled("Set the rotation range in your wheel driver.");
+        if (wheel_ffb::AmbiguousPedals(port)) ImGui::TextWrapped("Multiple pedal axes detected. Select the accelerator and brake above.");
+    }
+    if (settings.changed) settings.Save();
+    if (!settings.pending.empty()) {
+        ImGui::TextWrapped("Wheel settings could not be saved. Changes apply only to this session.");
+        if (ImGui::Button("Retry saving wheel settings")) settings.Save();
     }
 }
 
@@ -2199,7 +2213,8 @@ void HandleEvents(const AuroraEvent* events) noexcept {
         return;
     }
     for (const AuroraEvent* ev = events; ev->type != AURORA_NONE; ++ev) {
-        if (ev->type == AURORA_SDL_EVENT && ev->sdl.type == SDL_EVENT_GAMEPAD_REMAPPED) {
+        if (ev->type == AURORA_SDL_EVENT && (ev->sdl.type == SDL_EVENT_GAMEPAD_REMAPPED ||
+            ev->sdl.type == SDL_EVENT_JOYSTICK_ADDED || ev->sdl.type == SDL_EVENT_JOYSTICK_REMOVED)) {
             wheel_ffb::NotifyControllersChanged();
         }
         if (ev->type == AURORA_CONTROLLER_ADDED || ev->type == AURORA_CONTROLLER_REMOVED) {

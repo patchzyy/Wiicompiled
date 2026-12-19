@@ -52,6 +52,25 @@ int main() {
                 config.at("paths").at("dvd_root").as_string() == "a/b" && Read(path).find("# keep") != std::string::npos,
                 "config update lost unrelated fields or comments");
 
+        RuntimeConfigFile::WheelSettings wheel;
+        wheel.SetFfbWheelGuid("test-wheel");
+        Write(path, original);
+        Require(!RuntimeConfigFile::WriteSettingsFile<FailedWrite>(path, wheel.pending) &&
+                Read(path) == original, "wheel override partially saved");
+        Require(RuntimeConfigFile::WriteSettingsFile(path, wheel.pending), "wheel retry failed");
+        config = toml::parse_str(Read(path));
+        Require(config.at("ffb").at("force_wheel").as_boolean() &&
+                config.at("ffb").at("force_wheel_guid").as_string() == "test-wheel", "wheel override missing");
+        wheel.SetFfbWheelGuid("");
+        Require(RuntimeConfigFile::WriteSettingsFile(path, wheel.pending), "wheel override clear failed");
+        config = toml::parse_str(Read(path));
+        Require(!config.at("ffb").at("force_wheel").as_boolean() &&
+                config.at("ffb").at("force_wheel_guid").as_string().empty(), "inconsistent wheel override");
+        Write(path, "controller = 2\n");
+        wheel.SetSteeringSensitivity(200);
+        Require(!RuntimeConfigFile::WriteSettingsFile(path, wheel.pending) &&
+                Read(path) == "controller = 2\n", "conflicting wheel setting updated the file");
+
         Reject(path, "[video]\nshow_fps = false\nshow_fps = true\n");
         Reject(path, "[video]\nshow_fps = false\n[video]\n");
         Reject(path, "video = 1\n");

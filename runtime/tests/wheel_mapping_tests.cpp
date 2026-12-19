@@ -12,11 +12,43 @@ bool CheckSteering(SDL_Gamepad* gamepad, SDL_Joystick* stick) {
     const bool separate = SDL_GetNumJoystickAxes(stick) > 2;
     wheel_ffb::WheelInput late(gamepad);
     wheel_ffb::WheelInput staggered(gamepad);
+    wheel_ffb::WheelInput withClutch(gamepad);
     wheel_ffb::WheelInput saved(gamepad);
     wheel_ffb::WheelInput legacy(gamepad);
     if (separate) {
+        wheel_ffb::WheelInput firstPedal(gamepad);
+        wheel_ffb::WheelInput brakeFirst(gamepad);
+        if (!SDL_SetJoystickVirtualAxis(stick, 2, 32767)) return false;
+        SDL_UpdateJoysticks();
+        firstPedal.ReadPedals(stick, {-1, -1});
+        if (!SDL_SetJoystickVirtualAxis(stick, 2, -32768)) return false;
+        SDL_UpdateJoysticks();
+        if (!firstPedal.ReadPedals(stick, {-1, -1}).accelerator) return false;
+        firstPedal.RefreshBindings(gamepad);
+        if (!SDL_SetJoystickVirtualAxis(stick, 3, 32767) || !SDL_SetJoystickVirtualAxis(stick, 5, 32767)) return false;
+        SDL_UpdateJoysticks();
+        const auto active = firstPedal.ReadPedals(stick, {-1, -1});
+        if (!firstPedal.ambiguous || !active.accelerator || active.brake) return false;
+        if (!SDL_SetJoystickVirtualAxis(stick, 2, 0) || !SDL_SetJoystickVirtualAxis(stick, 5, 0)) return false;
         if (!SDL_SetJoystickVirtualAxis(stick, 3, -32768)) return false;
         SDL_UpdateJoysticks();
+        // The brake may be the only axis to report until the throttle wakes up.
+        brakeFirst.ReadPedals(stick, {-1, -1});
+        if (!SDL_SetJoystickVirtualAxis(stick, 3, 32767)) return false;
+        SDL_UpdateJoysticks();
+        brakeFirst.ReadPedals(stick, {-1, -1});
+        if (!SDL_SetJoystickVirtualAxis(stick, 2, 32767)) return false;
+        SDL_UpdateJoysticks();
+        const auto reordered = brakeFirst.ReadPedals(stick, {-1, -1});
+        if (reordered.accelerator || !reordered.brake) return false;
+        if (!SDL_SetJoystickVirtualAxis(stick, 5, 32767)) return false;
+        SDL_UpdateJoysticks();
+        const auto retained = brakeFirst.ReadPedals(stick, {-1, -1});
+        if (!brakeFirst.ambiguous || retained.accelerator || !retained.brake) return false;
+        if (!SDL_SetJoystickVirtualAxis(stick, 2, 0) || !SDL_SetJoystickVirtualAxis(stick, 5, 0) ||
+            !SDL_SetJoystickVirtualAxis(stick, 3, -32768)) return false;
+        SDL_UpdateJoysticks();
+        withClutch.ReadPedals(stick, {4, -1});
         const auto early = staggered.ReadPedals(stick, {-1, -1});
         const auto manual = saved.ReadPedals(stick, {3, 2, true, false});
         if (early.accelerator || early.brake || manual.accelerator || manual.brake) return false;
@@ -37,14 +69,73 @@ bool CheckSteering(SDL_Gamepad* gamepad, SDL_Joystick* stick) {
         if (pedals.accelerator || pedals.brake || stale.accelerator || stale.brake) return false;
     }
     if (!separate) {
+        for (int end : {-32768, 32767}) {
+            if (!SDL_SetJoystickVirtualAxis(stick, 0, 0)) return false;
+            SDL_UpdateJoysticks();
+            wheel_ffb::WheelInput delayed(gamepad);
+            delayed.ReadPedals(stick, {-1, -1});
+            if (!SDL_SetJoystickVirtualAxis(stick, 0, static_cast<int16_t>(end))) return false;
+            SDL_UpdateJoysticks();
+            const auto idle = delayed.ReadPedals(stick, {-1, -1});
+            if (idle.accelerator || idle.brake) return false;
+            if (!SDL_SetJoystickVirtualAxis(stick, 0, end < 0 ? 32767 : -32768)) return false;
+            SDL_UpdateJoysticks();
+            const auto pressed = delayed.ReadPedals(stick, {-1, -1});
+            if (!pressed.accelerator || pressed.brake) return false;
+        }
+        if (!SDL_SetJoystickVirtualAxis(stick, 0, -32768)) return false;
+        SDL_UpdateJoysticks();
+        wheel_ffb::WheelInput invertedSingle(gamepad);
+        invertedSingle.ReadPedals(stick, {-1, -1});
+        SDL_Delay(200);
+        invertedSingle.ReadPedals(stick, {-1, -1});
+        wheel_ffb::WheelInput held(gamepad);
+        held.ReadPedals(stick, {-1, -1});
+        if (!SDL_SetJoystickVirtualAxis(stick, 0, 0)) return false;
+        SDL_UpdateJoysticks();
+        held.ReadPedals(stick, {-1, -1});
+        invertedSingle.ReadPedals(stick, {-1, -1});
+        SDL_Delay(200);
+        held.ReadPedals(stick, {-1, -1});
+        invertedSingle.ReadPedals(stick, {-1, -1});
         for (int value : {-32768, 32767, 0}) {
             if (!SDL_SetJoystickVirtualAxis(stick, 0, static_cast<int16_t>(value))) return false;
             SDL_UpdateJoysticks();
             const auto combined = input.ReadPedals(stick, {-1, -1});
+            const auto released = held.ReadPedals(stick, {-1, -1});
+            const auto inverted = invertedSingle.ReadPedals(stick, {-1, -1});
+            if (inverted.accelerator != (value > 0) || inverted.brake) return false;
+            if (released.accelerator != (value < 0) || released.brake != (value > 0)) return false;
             if (combined.accelerator != (value < 0) || combined.brake != (value > 0)) return false;
+        }
+        // Switching one side of a centered pedal to manual must not change its rest.
+        input.ReadPedals(stick, {0, -1});
+        if (!SDL_SetJoystickVirtualAxis(stick, 0, -32768)) return false;
+        SDL_UpdateJoysticks();
+        if (!input.ReadPedals(stick, {0, -1}).accelerator || input.DetectInversion(stick, 0)) return false;
+        if (!SDL_SetJoystickVirtualAxis(stick, 0, 32767)) return false;
+        SDL_UpdateJoysticks();
+        const auto backToAuto = input.ReadPedals(stick, {-1, -1});
+        if (!backToAuto.brake || backToAuto.accelerator) return false;
+        wheel_ffb::WheelInput single(gamepad);
+        for (int value : {32767, 0, 32767, -32768, 0, 32767}) {
+            if (!SDL_SetJoystickVirtualAxis(stick, 0, static_cast<int16_t>(value))) return false;
+            SDL_UpdateJoysticks();
+            if (value == 0) {
+                single.ReadPedals(stick, {-1, -1});
+                SDL_Delay(200);
+            }
+            const auto pedals = single.ReadPedals(stick, {-1, -1});
+            if (pedals.accelerator != (value < 0) || pedals.brake) return false;
         }
     }
     if (separate) {
+        if (!SDL_SetJoystickVirtualAxis(stick, 3, 32767)) return false;
+        SDL_UpdateJoysticks();
+        const auto extra = withClutch.ReadPedals(stick, {4, -1});
+        if (extra.brake || !withClutch.ambiguous) return false;
+        if (!SDL_SetJoystickVirtualAxis(stick, 3, -32768)) return false;
+        SDL_UpdateJoysticks();
         staggered.ReadPedals(stick, {-1, -1});
         legacy.ReadPedals(stick, {3, 2});
         if (!SDL_SetJoystickVirtualAxis(stick, 2, -32768)) return false;
@@ -73,7 +164,40 @@ bool CheckSteering(SDL_Gamepad* gamepad, SDL_Joystick* stick) {
         if (unknown.has_value()) return false;
         if (!SDL_SetJoystickVirtualAxis(stick, 5, -32768)) return false;
         SDL_UpdateJoysticks();
-        input.ReadPedals(stick, {-1, -1});
+        if (!SDL_SetJoystickVirtualAxis(stick, 2, -32768) || !SDL_SetJoystickVirtualAxis(stick, 3, 32767))
+            return false;
+        SDL_UpdateJoysticks();
+        const auto throttleOnly = staggered.ReadPedals(stick, {-1, -1});
+        if (!staggered.ambiguous || !throttleOnly.accelerator || throttleOnly.brake) return false;
+        if (!SDL_SetJoystickVirtualAxis(stick, 2, 32767) || !SDL_SetJoystickVirtualAxis(stick, 3, -32768))
+            return false;
+        SDL_UpdateJoysticks();
+        const auto extraAxis = input.ReadPedals(stick, {-1, -1});
+        if (extraAxis.accelerator || extraAxis.brake || !input.ambiguous) return false;
+        // Late axes must not displace pedals that already worked in this race.
+        late.RefreshBindings(gamepad);
+        for (const bool down : {true, false}) {
+            if (!SDL_SetJoystickVirtualAxis(stick, 2, down ? -32768 : 32767) ||
+                !SDL_SetJoystickVirtualAxis(stick, 3, down ? 32767 : -32768)) return false;
+            SDL_UpdateJoysticks();
+            const auto working = late.ReadPedals(stick, {-1, -1});
+            if (!late.ambiguous || working.accelerator != down || working.brake != down) return false;
+        }
+        if (!SDL_SetJoystickVirtualAxis(stick, 0, 32767)) return false;
+        SDL_UpdateJoysticks();
+        late.ReadPedals(stick, {-1, -1});
+        if (!SDL_SetJoystickVirtualAxis(stick, 0, 0) || !SDL_SetJoystickVirtualAxis(stick, 2, -32768)) return false;
+        SDL_UpdateJoysticks();
+        const auto stillWorking = late.ReadPedals(stick, {-1, -1});
+        if (!stillWorking.accelerator || stillWorking.brake) return false;
+        if (!SDL_SetJoystickVirtualAxis(stick, 2, 32767)) return false;
+        SDL_UpdateJoysticks();
+        late.Calibrate(stick);
+        if (!SDL_SetJoystickVirtualAxis(stick, 2, -32768)) return false;
+        SDL_UpdateJoysticks();
+        if (late.ReadPedals(stick, {-1, -1}).accelerator || !late.ambiguous) return false;
+        if (!SDL_SetJoystickVirtualAxis(stick, 2, 32767)) return false;
+        SDL_UpdateJoysticks();
         const auto direction = input.DetectInversion(stick, 5);
         if (direction != true || input.ReadPedals(stick, {2, 5, false, direction}).brake) return false;
         if (saved.ReadPedals(stick, {2, 5, false, unknown}).brake) return false;
@@ -82,6 +206,8 @@ bool CheckSteering(SDL_Gamepad* gamepad, SDL_Joystick* stick) {
         if (!input.ReadPedals(stick, {2, 5, false, direction}).brake ||
             !saved.ReadPedals(stick, {2, 5, false, unknown}).brake) return false;
         if (!SDL_SetJoystickVirtualAxis(stick, 5, 0)) return false;
+        SDL_UpdateJoysticks();
+        input.Calibrate(stick);
         if (!SDL_SetJoystickVirtualAxis(stick, 0, 32767)) return false;
         SDL_UpdateJoysticks();
         input.ReadPedals(stick, {-1, -1});
@@ -112,7 +238,10 @@ bool CheckSteering(SDL_Gamepad* gamepad, SDL_Joystick* stick) {
         if (!SDL_SetJoystickVirtualAxis(stick, 2, 32767)) return false;
         SDL_UpdateJoysticks();
         held.Calibrate(stick);
-        if (held.ReadPedals(stick, {-1, -1}).accelerator || held.CanSelect(1)) return false;
+        if (held.ReadPedals(stick, {-1, -1}).accelerator || held.CanSelect(1) || !held.ambiguous) return false;
+        if (!SDL_SetJoystickVirtualAxis(stick, 4, 0)) return false;
+        SDL_UpdateJoysticks();
+        held.Calibrate(stick);
         if (!SDL_SetJoystickVirtualAxis(stick, 2, -32768)) return false;
         SDL_UpdateJoysticks();
         if (!held.ReadPedals(stick, {-1, -1}).accelerator) return false;
@@ -129,6 +258,13 @@ bool CheckPedals(SDL_Gamepad* gamepad, SDL_Joystick* stick) {
                SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_EAST) == b;
     };
     if (!wheel_ffb::WheelInput(gamepad).mappedPedals) return false;
+    if (!SDL_SetJoystickVirtualAxis(stick, 0, 20000)) return false;
+    SDL_UpdateJoysticks();
+    if (SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTX) != 20000) return false;
+    using controller_mapping_rules::PedalActivated;
+    for (int value : {16382, 16383, 16384, 16385}) {
+        if (!check(-value, value, PedalActivated(-value, -1), PedalActivated(value, 1))) return false;
+    }
     return check(0, 0, false, false) && check(32767, -32768, false, false) &&
            check(-32768, -32768, true, false) && check(32767, 32767, false, true) &&
            SDL_SetJoystickVirtualButton(stick, 19, true) && check(-32768, 32767, true, true) &&
@@ -149,15 +285,28 @@ bool CheckMapping(int axes, bool steeringOnly) {
     char guid[33] = {};
     SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof(guid));
     using controller_mapping_rules::PedalBinding;
-    const std::string fields = steeringOnly
-        ? "leftx:a1~,a:b0,b:b1,"
-        : "leftx:a0,a:" + PedalBinding(4, -60000) + ",b:" + PedalBinding(5, 60000) + ",x:b19,";
-    const std::string mapping = std::string(guid) + ",Wheel," + fields;
+    const std::string prefix = std::string(guid) + ",Wheel,";
+    const std::string mapping = steeringOnly
+        ? prefix + "leftx:a1~,a:b0,b:b1,"
+        : controller_mapping_rules::KeepSkippedBindings(
+              prefix + "a:" + PedalBinding(4, -60000) + ",b:" + PedalBinding(5, 60000) + ",",
+              prefix + "leftx:a0,a:b0,b:b1,x:b19,");
     if (SDL_AddGamepadMapping(mapping.c_str()) < 0) return false;
+    char* active = SDL_GetGamepadMappingForID(id);
+    const bool selected = active && controller_mapping_rules::MappingFields(active) ==
+                                        controller_mapping_rules::MappingFields(mapping);
+    SDL_free(active);
+    if (!selected) return false;
     SDL_Gamepad* gamepad = SDL_OpenGamepad(id);
     if (!gamepad) return false;
     SDL_Joystick* stick = SDL_GetGamepadJoystick(gamepad);
-    const bool ok = steeringOnly ? CheckSteering(gamepad, stick) : CheckPedals(gamepad, stick);
+    bool ok = steeringOnly ? CheckSteering(gamepad, stick) : CheckPedals(gamepad, stick);
+    if (ok && steeringOnly && axes == 6) {
+        const auto layout = prefix + "leftx:a1~,righttrigger:a4,a:b0,b:b1,";
+        if (SDL_AddGamepadMapping(layout.c_str()) < 0) return false;
+        wheel_ffb::WheelInput mapped(gamepad);
+        ok = !mapped.CanSelect(4) && mapped.CanSelect(3);
+    }
     SDL_CloseGamepad(gamepad);
     SDL_DetachVirtualJoystick(id);
     return ok;
