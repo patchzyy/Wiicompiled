@@ -216,6 +216,11 @@ try
     };
     return commandExitCode;
 }
+catch (Exception ex) when (command == "translate-recursive" && IndexedParallel.IsOutOfMemory(ex))
+{
+    Console.Error.WriteLine("Not enough memory for base translation.");
+    return commandExitCode = 14;
+}
 finally
 {
     provenanceSession?.Finish(commandExitCode);

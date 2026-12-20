@@ -16,12 +16,6 @@ internal enum BuildProfile { Base, RetroRewind, Both }
 /// </summary>
 internal sealed class BuildLaunchBlockedException(string message) : InvalidOperationException(message);
 
-/// <summary>
-/// The build failed because a Windows App Control policy, usually Smart App Control, does not allow the
-/// toolkit's unsigned tools to run. That refusal is permanent, so no retry can help.
-/// </summary>
-internal sealed class AppControlBlockedException(string message) : InvalidOperationException(message);
-
 internal sealed class LocalBuildService
 {
     private readonly IInstallReporter _reporter;
@@ -146,6 +140,7 @@ internal sealed class LocalBuildService
         // lines of the final compile attempt however the two streams interleave.
         var outputBlocked = false;
         var errorBlocked = false;
+        var missingExecutable = false;
         void Forward(string line)
         {
             if (progress is not null) progress.Observe(line);
@@ -161,6 +156,7 @@ internal sealed class LocalBuildService
         {
             if (string.IsNullOrWhiteSpace(line)) return;
             errorBlocked = UpdateLaunchBlocked(errorBlocked, line);
+            missingExecutable |= line is "MKWCBUILD:MISSING-EXE RetroRewind.exe" or "MKWCBUILD:MISSING-EXE WiiCompiled.exe";
             Forward(line);
         }
 
@@ -174,11 +170,10 @@ internal sealed class LocalBuildService
         // PowerShell reports the refusal in the user's language without its error code, so start the
         // tools again here, where the code is visible.
         if (build.ExitCode != 0 && FindAppControlBlockedTool(toolkit) is { } blockedTool)
-            throw new AppControlBlockedException(
-                $"Local recompilation failed because a Windows App Control policy blocked {Path.GetFileName(blockedTool)}, " +
-                "one of WiiCompiled's build tools. This is usually Smart App Control: turn it off in Windows Security > " +
-                "App & browser control > Smart App Control settings, then try again. On a managed PC, ask its " +
-                "administrator to allow the WiiCompiled folder.");
+            throw new AppControlBlockedException(AppControlBlockedException.Describe(blockedTool));
+        if (build.ExitCode != 0 && missingExecutable)
+            throw new InvalidDataException(
+                "The game executable is missing after compilation. Check the protection history in Windows Security, then retry in Wheel Wizard.");
         if (build.ExitCode != 0 && (outputBlocked || errorBlocked))
             throw new BuildLaunchBlockedException(
                 "Local recompilation failed because Windows blocked the compiler from starting, usually " +
@@ -356,7 +351,7 @@ internal sealed class LocalBuildService
     /// to advice to turn protection off, and an unreachable reputation service is only temporary.
     /// </summary>
     internal static bool IsAppControlBlock(Exception ex) =>
-        ex is System.ComponentModel.Win32Exception { NativeErrorCode: 4551 };
+        AppControlBlockedException.IsPolicyBlock(ex);
 
     /// <summary>
     /// Only the final compile attempt counts: LocalBuild.ps1 marks each attempt on both streams, so a

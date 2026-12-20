@@ -205,7 +205,11 @@ function Invoke-Checked([string]$FilePath, [string[]]$Arguments, [string]$Descri
         }
     }
     $global:LASTEXITCODE = $exitCode
-    if ($exitCode -ne 0) { throw "$Description failed with exit code $exitCode." }
+    if ($exitCode -ne 0) {
+        $failure = [InvalidOperationException]::new("$Description failed with exit code $exitCode.")
+        $failure.Data['BuildExitCode'] = $exitCode
+        throw $failure
+    }
 }
 
 function Get-MkwNativeFixedConfigureFlags {

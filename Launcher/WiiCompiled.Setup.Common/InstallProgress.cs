@@ -52,13 +52,13 @@ public sealed class NdjsonInstallReporter : IInstallReporter
             _lastPercent = Math.Clamp(Math.Max(percent, _lastPercent), 0, 99);
             WriteLine(new { type = "progress", stage, message, percent = _lastPercent });
         }
-        _log?.Invoke(message);
+        Log(message);
     }
 
     public void Diagnostic(string line)
     {
         Console.Error.WriteLine(line);
-        _log?.Invoke(line);
+        Log(line);
     }
 
     public void Success(string installDirectory)
@@ -81,7 +81,14 @@ public sealed class NdjsonInstallReporter : IInstallReporter
             if (code is null) WriteLine(new { type = "result", success = false, error });
             else WriteLine(new { type = "result", success = false, error, code });
         }
-        _log?.Invoke("FAILED: " + error);
+        Log("FAILED: " + error);
+    }
+
+    private void Log(string message)
+    {
+        // A log write must not interrupt process output callbacks or the result protocol.
+        try { _log?.Invoke(message); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     /// <summary>
@@ -112,9 +119,33 @@ public static class InstallFailureCodes
     /// </summary>
     public const string DamagedDiscImage = "damaged-disc-image";
 
+    public const string DiskFull = "disk-full";
+    public const string AppControlBlocked = "app-control-blocked";
+
     /// <summary>The code a failure carries, if it has one.</summary>
-    public static string? For(Exception exception) =>
-        NodToolFailure.IsDamagedImage(exception) ? DamagedDiscImage : null;
+    public static string? For(Exception exception) => exception switch
+    {
+        AppControlBlockedException => AppControlBlocked,
+        _ when AppControlBlockedException.IsPolicyBlock(exception) => AppControlBlocked,
+        InsufficientDiskSpaceException => DiskFull,
+        IOException { HResult: unchecked((int)0x80070070) or unchecked((int)0x80070027) } => DiskFull,
+        IOException { HResult: 28 } when !OperatingSystem.IsWindows() => DiskFull,
+        _ when NodToolFailure.IsDiskFull(exception) => DiskFull,
+        _ => NodToolFailure.IsDamagedImage(exception) ? DamagedDiscImage : null
+    };
+}
+
+internal sealed class InsufficientDiskSpaceException(string message) : IOException(message);
+
+public sealed class AppControlBlockedException(string message, Exception? inner = null)
+    : InvalidOperationException(message, inner)
+{
+    public static bool IsPolicyBlock(Exception ex) =>
+        ex is System.ComponentModel.Win32Exception { NativeErrorCode: 4551 or 1260 };
+
+    public static string Describe(string tool) =>
+        $"Windows App Control blocked {Path.GetFileName(tool)}. Check Smart App Control in Windows Security " +
+        "or ask your administrator to allow the tool. You can also choose Dolphin in Wheel Wizard.";
 }
 
 /// <summary>Plain-text console reporting for a run without <c>--progress-json</c>.</summary>

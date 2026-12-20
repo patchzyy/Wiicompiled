@@ -8,6 +8,20 @@ using System.Threading.Tasks;
 /// </summary>
 internal static class IndexedParallel
 {
+    internal static bool IsOutOfMemory(Exception error)
+    {
+        var cause = error.GetBaseException();
+        if (cause is AggregateException workers)
+        {
+            foreach (var failure in workers.InnerExceptions)
+            {
+                if (IsOutOfMemory(failure))
+                    return true;
+            }
+        }
+        return cause is OutOfMemoryException;
+    }
+
     internal static void For(int count, ParallelOptions parallelOptions, Action<int> body)
     {
         if (count <= 0)

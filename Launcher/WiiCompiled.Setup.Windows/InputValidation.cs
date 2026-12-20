@@ -130,7 +130,14 @@ internal static class ProcessRunner
         process.OutputDataReceived += (_, e) => { if (e.Data is not null) { if (capture) stdout.Add(e.Data); output?.Invoke(e.Data); } };
         errorOutput ??= output;
         process.ErrorDataReceived += (_, e) => { if (e.Data is not null) { if (capture) stderr.Add(e.Data); errorOutput?.Invoke(e.Data); } };
-        if (!process.Start()) throw new InvalidOperationException($"Could not start {executable}.");
+        try
+        {
+            if (!process.Start()) throw new InvalidOperationException($"Could not start {executable}.");
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (AppControlBlockedException.IsPolicyBlock(ex))
+        {
+            throw new AppControlBlockedException(AppControlBlockedException.Describe(executable), ex);
+        }
         using var job = TryContain(process);
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();

@@ -369,8 +369,17 @@ try {
                 $translateArguments += @('--emit-build-shards', $shards,
                     '--native-source-dir', (Join-Path $Workspace 'runtime\src'))
             }
-            Invoke-Checked $translator $translateArguments 'Translating the user-owned base game' -StepId 'translate-base' `
-                -TimeoutSeconds $translatorTimeoutSeconds
+            try {
+                Invoke-Checked $translator $translateArguments 'Translating the user-owned base game' -StepId 'translate-base' `
+                    -TimeoutSeconds $translatorTimeoutSeconds
+            } catch {
+                $code = $_.Exception.Data['BuildExitCode']
+                # The fused translator also returns 1 for deterministic shard write failures.
+                if ($code -ne 14 -and ($code -ne 1 -or $fuseBuildShards)) { throw }
+                Write-Host 'MKWCBUILD: Retrying translation with reduced memory usage'
+                Invoke-Checked $translator ($translateArguments + '--bounded-ir') 'Retrying base game translation' `
+                    -StepId 'translate-base' -TimeoutSeconds $translatorTimeoutSeconds
+            }
 
             Invoke-Checked $translator @(
                 'emit-base-manifest', '--project', $project, '--out', $baseManifestDir,
@@ -561,6 +570,11 @@ try {
                 TranslatedX86CpuProfile = $translatedProfileRecord
             } | ConvertTo-Json | Set-Content -LiteralPath $toolchainProvenance -Encoding UTF8
         }
+        # Hashed once here; every published product records the same digests.
+        $dolSha = Get-MkwFileSha256 (Join-Path $assets 'main.dol')
+        $relSha = Get-MkwFileSha256 (Join-Path $assets 'StaticR.rel')
+        $compilerSha = Get-MkwFileSha256 (Join-Path $toolchainBin 'clang-22.exe')
+
         $targets = switch ($Profile) {
             'base' { @('WiiCompiled') }
             'retro-rewind' { @('RetroRewind') }
@@ -579,6 +593,18 @@ try {
             [Console]::Error.WriteLine("MKWCBUILD:ATTEMPT $attempt of $compileAttempts")
             try {
                 Invoke-Checked $cmake $buildArguments "Compiling $($targets -join ' and ') locally" -StepId 'compile'
+                foreach ($target in $targets) {
+                    $destination = if ($Profile -eq 'both' -and $target -eq 'WiiCompiled') { $BaseOutputDirectory } else { $OutputDirectory }
+                    Reset-LocalDirectory $destination
+                    $exe = Join-Path $build "$target.exe"
+                    try {
+                        Copy-Item -LiteralPath $exe -Destination (Join-Path $destination "$target.exe")
+                    } catch {
+                        if (Test-Path -LiteralPath $exe -PathType Leaf) { throw }
+                        if ($attempt -eq $compileAttempts) { [Console]::Error.WriteLine("MKWCBUILD:MISSING-EXE $target.exe") }
+                        throw "$target.exe is missing after linking."
+                    }
+                }
                 break
             } catch {
                 if ($attempt -ge $compileAttempts) { throw }
@@ -586,16 +612,7 @@ try {
             }
         }
 
-        # Hashed once here; every published product records the same digests.
-        $dolSha = Get-MkwFileSha256 (Join-Path $assets 'main.dol')
-        $relSha = Get-MkwFileSha256 (Join-Path $assets 'StaticR.rel')
-        $compilerSha = Get-MkwFileSha256 (Join-Path $toolchainBin 'clang-22.exe')
-
         function Publish-BuiltProduct([string]$Target, [string]$Destination, [string]$ProvenanceProfile) {
-            Reset-LocalDirectory $Destination
-            $exe = Join-Path $build "$Target.exe"
-            Assert-File $exe 'Locally compiled game executable'
-            Copy-Item -LiteralPath $exe -Destination (Join-Path $Destination "$Target.exe")
             # Symbols for the crash log's host stack trace; dbghelp finds them next to the executable.
             $pdb = Join-Path $build "$Target.pdb"
             if (Test-Path -LiteralPath $pdb -PathType Leaf) { Copy-Item -LiteralPath $pdb -Destination $Destination }
