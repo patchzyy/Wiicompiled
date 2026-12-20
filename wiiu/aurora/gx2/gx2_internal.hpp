@@ -14,6 +14,7 @@
 
 #include <webgpu/webgpu_cpp.h>
 
+#include <gx2/context.h>
 #include <gx2/enum.h>
 #include <gx2/sampler.h>
 #include <gx2/shaders.h>
@@ -419,6 +420,8 @@ void bind_render_pipeline(const WGPURenderPipelineImpl& pipeline);
 extern const bool UniformsByteSwapped;
 // GX2 thread state the executor needs from gx2_system.cpp.
 void restore_context_state();
+// The GX2 thread's context state, whose shadow the GPU keeps up to date (draw captures).
+const GX2ContextState* context_state();
 void present_texture(const WGPUTextureImpl& texture);
 
 } // namespace mkw::gx2

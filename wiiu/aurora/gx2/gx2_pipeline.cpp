@@ -519,6 +519,143 @@ std::vector<uint8_t> write_record(GX2ShaderMode mode, const GX2VertexShader& vs,
   return std::move(w.data);
 }
 
+// The control-flow stack a program needs, in entries, counted the way Mesa's r600 driver
+// counts it for R600/R700 (callstack_update_max_depth): a loop takes 4 elements, a push 1,
+// and while any push is live 3 more (2 for the active and continue masks and 1 the hardware
+// needs besides); an entry is 4 elements. CafeGLSL under-counts shaders with a branch inside
+// a loop (it gave them 1 entry where they need 2), and the console's GPU then hangs on
+// draws whose vertices take that branch apart; Cemu ignores the field.
+uint32_t required_stack_entries(const uint8_t* program, uint32_t size) {
+  uint32_t push = 0;
+  uint32_t loop = 0;
+  uint32_t maxElements = 0;
+  for (uint32_t offset = 0; offset + 8 <= size; offset += 8) {
+    uint32_t word1;
+    std::memcpy(&word1, program + offset + 4, sizeof(word1)); // the program is little-endian
+    word1 = __builtin_bswap32(word1);
+    bool end = false;
+    uint32_t pop = 0;
+    if (((word1 >> 28) & 3) >= 2) { // ALU clause: CF_INST in bits 26-29
+      switch ((word1 >> 26) & 0xf) {
+      case 9: ++push; break;  // ALU_PUSH_BEFORE
+      case 10: pop = 1; break; // ALU_POP_AFTER
+      case 11: pop = 2; break; // ALU_POP2_AFTER
+      default: break;
+      }
+    } else {
+      end = (word1 >> 21) & 1;
+      switch ((word1 >> 23) & 0x7f) {
+      case 4: case 6: case 7: ++loop; break; // LOOP_START*
+      case 5: pop = 0; if (loop > 0) { --loop; } break; // LOOP_END
+      case 11: case 12: ++push; break; // PUSH, PUSH_ELSE
+      case 14: pop = word1 & 7; break;  // POP
+      default: break;
+      }
+    }
+    maxElements = std::max(maxElements, loop * 4 + push + (push > 0 ? 3 : 0));
+    push -= std::min(push, pop);
+    if (end) {
+      break;
+    }
+  }
+  return (maxElements + 3) / 4;
+}
+
+// Gives a stage the stack it needs plus StackSpare entries (bits 8-15 of SQ_PGM_RESOURCES):
+// with one spare entry the console still hung on one of the lit title-screen shaders.
+constexpr uint32_t StackSpare = 4;
+void fit_stack(const std::string& label, const char* stage, const uint8_t* program, uint32_t size,
+               uint32_t& resources) {
+  const uint32_t declared = (resources >> 8) & 0xff;
+  const uint32_t required = required_stack_entries(program, size);
+  const uint32_t stack = std::min<uint32_t>(std::max(declared, required) + StackSpare, 0xff);
+  if (required > declared) {
+    log("gx2: pipeline '%s': %s needs %u stack entries, CafeGLSL gave %u", label.c_str(), stage, required, declared);
+  }
+  resources = (resources & ~0xff00u) | (stack << 8);
+}
+
+// Mesa's r600 backend (CafeGLSL) gives ALU results that are only read through PV/PS the
+// destination R123, its "dummy" register, and leaves it out of NUM_GPRS. Nothing documents that
+// the console's GPU drops such writes. With sd:/wiiu/apps/Wiicompiled/gpu_dummy_gpr present,
+// those writes go to R<NUM_GPRS> instead and NUM_GPRS grows by one, within the stage's share of
+// the register file (GX2SetShaderMode's defaults: 48 for vertex, 200 for pixel shaders).
+bool dummy_gpr_enabled() {
+  static const bool enabled = [] {
+    FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/gpu_dummy_gpr", "rb");
+    if (file != nullptr) {
+      std::fclose(file);
+      log("gx2: gpu_dummy_gpr: writes to R123 go to a register within NUM_GPRS");
+    }
+    return file != nullptr;
+  }();
+  return enabled;
+}
+
+// Rewrites the ALU instructions of a little-endian program that write R123 to write `reg`;
+// returns how many there were.
+uint32_t redirect_dummy_gpr(uint8_t* program, uint32_t size, uint32_t reg) {
+  const uint32_t count = size / 4;
+  const auto get = [&](uint32_t i) {
+    uint32_t v;
+    std::memcpy(&v, program + i * 4, 4);
+    return __builtin_bswap32(v);
+  };
+  uint32_t changed = 0;
+  for (uint32_t cf = 0; 2 * cf + 1 < count; ++cf) {
+    const uint32_t w0 = get(2 * cf), w1 = get(2 * cf + 1);
+    if (((w1 >> 28) & 3) < 2) { // not an ALU clause
+      if ((w1 >> 21) & 1) {
+        break; // END_OF_PROGRAM
+      }
+      continue;
+    }
+    uint32_t slot = w0 & 0x3fffff;
+    const uint32_t end = slot + ((w1 >> 18) & 0x7f) + 1;
+    int literals = -1; // highest literal channel the current instruction group reads
+    while (slot < end && 2 * slot + 1 < count) {
+      const uint32_t a0 = get(2 * slot), a1 = get(2 * slot + 1);
+      const bool op3 = ((a1 >> 15) & 7) != 0;
+      const uint32_t sources[3][2] = {{a0 & 0x1ff, (a0 >> 10) & 3}, {(a0 >> 13) & 0x1ff, (a0 >> 23) & 3},
+                                      {op3 ? a1 & 0x1ff : 0, (a1 >> 10) & 3}};
+      for (const auto& src : sources) {
+        if (src[0] == 253) { // ALU_SRC_LITERAL
+          literals = std::max<int>(literals, static_cast<int>(src[1]));
+        }
+      }
+      if ((op3 || ((a1 >> 4) & 1) != 0) && ((a1 >> 21) & 0x7f) == 123) {
+        const uint32_t patched = __builtin_bswap32((a1 & ~(0x7fu << 21)) | (reg << 21));
+        std::memcpy(program + (2 * slot + 1) * 4, &patched, 4);
+        ++changed;
+      }
+      ++slot;
+      if (a0 >> 31) { // last of its group: its literals follow, two per slot
+        if (literals >= 0) {
+          slot += static_cast<uint32_t>(literals) / 2 + 1;
+        }
+        literals = -1;
+      }
+    }
+  }
+  return changed;
+}
+
+void move_dummy_gpr(const std::string& label, const char* stage, void* program, uint32_t size, uint32_t& resources,
+                    uint32_t limit) {
+  const uint32_t gprs = resources & 0xff;
+  if (program == nullptr || !dummy_gpr_enabled() || gprs >= 123) {
+    return;
+  }
+  if (gprs + 1 > limit) {
+    log("gx2: gpu_dummy_gpr: '%s' %s already uses %u GPRs, left as it is", label.c_str(), stage, gprs);
+    return;
+  }
+  if (redirect_dummy_gpr(static_cast<uint8_t*>(program), size, gprs) != 0) {
+    resources = (resources & ~0xffu) | (gprs + 1);
+    DCFlushRange(program, size);
+  }
+}
+
 bool read_record(const std::vector<uint8_t>& record, WGPURenderPipelineImpl& pipeline) {
   BlobReader r{record.data(), record.data() + record.size()};
   auto& vs = pipeline.vertexShader;
@@ -545,8 +682,36 @@ bool read_record(const std::vector<uint8_t>& record, WGPURenderPipelineImpl& pip
   }
   vs.mode = pipeline.shaderMode;
   ps.mode = pipeline.shaderMode;
+  fit_stack(pipeline.label, "vs", vsProgram, vs.size, vs.regs.sq_pgm_resources_vs);
+  fit_stack(pipeline.label, "ps", psProgram, ps.size, ps.regs.sq_pgm_resources_ps);
+  // With sd:/wiiu/apps/Wiicompiled/gpu_ps_gprs holding words <label part>=<n>, those
+  // pipelines' pixel shaders declare n GPRs (bits 0-7) without changing their code, to tell
+  // whether the GPR count itself makes the console's GPU hang.
+  static const std::string psGprs = [] {
+    std::string value;
+    if (FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/gpu_ps_gprs", "rb")) {
+      char buffer[256] = {};
+      value.assign(buffer, std::fread(buffer, 1, sizeof(buffer) - 1, file));
+      std::fclose(file);
+    }
+    return value;
+  }();
+  for (size_t at = 0; at < psGprs.size();) {
+    size_t end = psGprs.find_first_of(" ,;\r\n", at);
+    end = end == std::string::npos ? psGprs.size() : end;
+    const std::string word = psGprs.substr(at, end - at);
+    at = end + 1;
+    const size_t eq = word.find('=');
+    if (eq != std::string::npos && pipeline.label.find(word.substr(0, eq)) != std::string::npos) {
+      const uint32_t gprs = static_cast<uint32_t>(std::strtoul(word.c_str() + eq + 1, nullptr, 10)) & 0xff;
+      ps.regs.sq_pgm_resources_ps = (ps.regs.sq_pgm_resources_ps & ~0xffu) | gprs;
+      log("gx2: gpu_ps_gprs: '%s' pixel shader declares %u GPRs", pipeline.label.c_str(), gprs);
+    }
+  }
   pipeline.vertexProgram = copy_program(vsProgram, vs.size);
   pipeline.pixelProgram = copy_program(psProgram, ps.size);
+  move_dummy_gpr(pipeline.label, "vs", pipeline.vertexProgram, vs.size, vs.regs.sq_pgm_resources_vs, 48);
+  move_dummy_gpr(pipeline.label, "ps", pipeline.pixelProgram, ps.size, ps.regs.sq_pgm_resources_ps, 200);
   vs.program = pipeline.vertexProgram;
   ps.program = pipeline.pixelProgram;
   return pipeline.vertexProgram != nullptr && pipeline.pixelProgram != nullptr;
@@ -835,7 +1000,144 @@ void build_render_pipeline(WGPURenderPipelineImpl& pipeline, const wgpu::RenderP
   }
 
   const std::string vertexSource = lab_override(pipeline.label, "vert", translated.vertex);
-  const std::string fragmentSource = lab_override(pipeline.label, "frag", translated.fragment);
+  std::string fragmentSource = lab_override(pipeline.label, "frag", translated.fragment);
+  // With sd:/wiiu/apps/Wiicompiled/gpu_frag_test, the fragment shaders of the pipelines it
+  // names (parts of their labels) are changed, to find what in them hangs the console's GPU.
+  // Words in the file: flat (a flat magenta shader that samples nothing), rt (sample the
+  // first non-render-target texture in place of every other one), nodiscard, noproj (no
+  // projective division) and nobias (no LOD bias); every other word names pipelines.
+  static const std::vector<std::string> fragTest = [] {
+    std::vector<std::string> words;
+    if (FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/gpu_frag_test", "rb")) {
+      char buffer[256] = {};
+      const std::string text(buffer, std::fread(buffer, 1, sizeof(buffer) - 1, file));
+      std::fclose(file);
+      for (size_t at = 0; at < text.size();) {
+        size_t end = text.find_first_of(" ,;\r\n", at);
+        end = end == std::string::npos ? text.size() : end;
+        if (end > at) {
+          words.push_back(text.substr(at, end - at));
+        }
+        at = end + 1;
+      }
+    }
+    return words;
+  }();
+  const auto fragTestHas = [&](const char* word) {
+    return std::find(fragTest.begin(), fragTest.end(), word) != fragTest.end();
+  };
+  bool fragTestPipeline = false;
+  for (const std::string& word : fragTest) {
+    if (word != "flat" && word != "rt" && word != "nodiscard" && word != "noproj" && word != "nobias" && word.find('=') == std::string::npos &&
+        pipeline.label.find(word) != std::string::npos) {
+      fragTestPipeline = true;
+    }
+  }
+  const auto replace_all = [](std::string& text, const std::string& from, const std::string& to) {
+    for (size_t at = 0; (at = text.find(from, at)) != std::string::npos; at += to.size()) {
+      text.replace(at, from.size(), to);
+    }
+  };
+  if (fragTestPipeline) {
+    if (fragTestHas("flat")) {
+      fragmentSource = "#version 400\n#extension GL_ARB_separate_shader_objects : enable\n"
+                       "layout(location = 0) out vec4 q_o0;\nvoid main() { q_o0 = vec4(1.0, 0.0, 1.0, 1.0); }\n";
+    }
+    if (fragTestHas("rt")) {
+      // Every texture() call samples sampler q_t1_*, the plain texture of these shaders.
+      const size_t decl = fragmentSource.find("uniform sampler2D q_t1_");
+      if (decl != std::string::npos) {
+        const size_t nameAt = decl + std::strlen("uniform sampler2D ");
+        const std::string plain = fragmentSource.substr(nameAt, fragmentSource.find(';', nameAt) - nameAt);
+        for (size_t at = 0; (at = fragmentSource.find("texture(q_t", at)) != std::string::npos;) {
+          const size_t nameStart = at + std::strlen("texture(");
+          const size_t nameEnd = fragmentSource.find(',', nameStart);
+          fragmentSource.replace(nameStart, nameEnd - nameStart, plain);
+          at = nameStart + plain.size();
+        }
+      }
+    }
+    if (fragTestHas("nodiscard")) {
+      replace_all(fragmentSource, "discard;", "q_o0 = vec4(0.0);");
+    }
+    if (fragTestHas("noproj")) {
+      replace_all(fragmentSource, "_uvw.z != 0.0)", "_uvw.z != 0.0 && false)");
+    }
+    if (fragTestHas("nobias")) {
+      for (int n = 0; n < 8; ++n) {
+        replace_all(fragmentSource, ", ubuf.tex" + std::to_string(n) + "_size_bias.z)", ")");
+      }
+    }
+    log("gx2: gpu_frag_test: changed the fragment shader of '%s'", pipeline.label.c_str());
+  }
+  // gpu_frag_test words of the form <label part>=<variant> give that pipeline a reduced
+  // fragment shader built from its own declarations, from parts joined by '+': varyings
+  // (reads the varyings), tex (samples its textures at a constant coordinate), uv (samples
+  // them at the first two- or three-component varying) and ubo (reads its uniform block).
+  // Each pipeline can get its own variant, so one run tests several.
+  for (const std::string& word : fragTest) {
+    const size_t eq = word.find('=');
+    if (eq == std::string::npos || pipeline.label.find(word.substr(0, eq)) == std::string::npos) {
+      continue;
+    }
+    const std::string variant = word.substr(eq + 1);
+    const auto part = [&](const char* name) {
+      return ("+" + variant + "+").find(std::string("+") + name + "+") != std::string::npos;
+    };
+    const bool wantTex = part("tex") || part("uv");
+    std::string coordinate = "vec2(0.5)"; // the uv part replaces it with a varying
+    std::vector<std::string> samplers;
+    const std::string& source = translated.fragment;
+    std::string decls;
+    std::string body;
+    // Copy the struct, uniform block, sampler and input declarations line by line.
+    bool inBlock = false;
+    for (size_t at = 0; at < source.size();) {
+      size_t end = source.find('\n', at);
+      end = end == std::string::npos ? source.size() : end;
+      const std::string line = source.substr(at, end - at);
+      at = end + 1;
+      if (line.rfind("void main", 0) == 0) {
+        break;
+      }
+      const bool starts = line.rfind("struct ", 0) == 0 || line.rfind("layout(std140)", 0) == 0;
+      if (starts || inBlock) {
+        decls += line + "\n";
+        inBlock = line != "};";
+        if (starts && line.back() == ';') {
+          inBlock = false;
+        }
+        continue;
+      }
+      if (line.rfind("uniform sampler", 0) == 0 && wantTex) {
+        const size_t name = line.rfind(' ') + 1;
+        samplers.push_back(line.substr(name, line.size() - name - 1));
+        decls += line + "\n";
+      }
+      if (line.rfind("layout(location = ", 0) == 0 && line.find(") in ") != std::string::npos &&
+          (part("varyings") || part("uv"))) {
+        const size_t name = line.rfind(' ') + 1;
+        const std::string input = line.substr(name, line.size() - name - 1);
+        decls += line + "\n";
+        if (part("varyings")) {
+          body += "  q_o0 += vec4(" + input + ".x);\n";
+        }
+        if (part("uv") && coordinate == "vec2(0.5)" && line.find(" in float ") == std::string::npos &&
+            line.find(" in vec4 ") == std::string::npos) {
+          coordinate = input + ".xy";
+        }
+      }
+    }
+    for (const std::string& sampler : samplers) {
+      body += "  q_o0 += texture(" + sampler + ", " + coordinate + ");\n";
+    }
+    if (part("ubo")) {
+      body += "  q_o0 += ubuf.tevreg1 + ubuf.tex0_size_bias;\n";
+    }
+    fragmentSource = "#version 400\n#extension GL_ARB_separate_shader_objects : enable\n" + decls +
+                     "layout(location = 0) out vec4 q_o0;\nvoid main() {\n  q_o0 = vec4(0.0);\n" + body + "}\n";
+    log("gx2: gpu_frag_test: '%s' gets the '%s' fragment shader", pipeline.label.c_str(), variant.c_str());
+  }
   const uint64_t key = shader_key(vertexSource, fragmentSource);
   std::vector<uint8_t> record = find_cached(key);
   if (record.empty()) {
@@ -850,7 +1152,7 @@ void build_render_pipeline(WGPURenderPipelineImpl& pipeline, const wgpu::RenderP
       // whatever the shader). No real vertex shader is that small, so such a result is
       // compiled again; the compiler recovers after a few more compiles.
       for (attempts = 1; attempts <= MaxCompileAttempts; ++attempts) {
-        infoLog[0] = ' ';
+        infoLog[0] = '\0';
         vs = nullptr;
         ps = nullptr;
         mode = CompileShaderPair(vertexSource.c_str(), fragmentSource.c_str(), GLSL_COMPILE_BLOCK, &vs, &ps,
@@ -899,6 +1201,37 @@ void bind_render_pipeline(const WGPURenderPipelineImpl& pipeline) {
   // called from the worker that built the pipeline it raced the GX2 thread's own commands, and
   // the console's GPU hung (Cemu did not mind).
   if (!pipeline.gpuCachesInvalidated) {
+    // With sd:/wiiu/apps/Wiicompiled/gpu_log_shaders present, each pipeline's register and
+    // stack needs are logged when it is first bound.
+    static const bool logShaders = [] {
+      FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/gpu_log_shaders", "rb");
+      if (file != nullptr) {
+        std::fclose(file);
+      }
+      return file != nullptr;
+    }();
+    if (logShaders) {
+      const uint32_t vs = pipeline.vertexShader.regs.sq_pgm_resources_vs;
+      const uint32_t ps = pipeline.pixelShader.regs.sq_pgm_resources_ps;
+      log("gx2: shader '%s': mode %u, vs %u GPRs stack %u (%u bytes), ps %u GPRs stack %u (%u bytes)",
+          pipeline.label.c_str(), static_cast<unsigned>(pipeline.shaderMode), vs & 0xff, (vs >> 8) & 0xff,
+          pipeline.vertexShader.size, ps & 0xff, (ps >> 8) & 0xff, pipeline.pixelShader.size);
+      const auto& v = pipeline.vertexShader.regs;
+      const auto& p = pipeline.pixelShader.regs;
+      char ids[160] = {};
+      size_t used = 0;
+      for (uint32_t i = 0; i < std::min<uint32_t>(v.num_spi_vs_out_id, 10) && used + 12 < sizeof(ids); ++i) {
+        used += std::snprintf(ids + used, sizeof(ids) - used, " %08x", v.spi_vs_out_id[i]);
+      }
+      char cntls[400] = {};
+      used = 0;
+      for (uint32_t i = 0; i < std::min<uint32_t>(p.num_spi_ps_input_cntl, 32) && used + 12 < sizeof(cntls); ++i) {
+        used += std::snprintf(cntls + used, sizeof(cntls) - used, " %08x", p.spi_ps_input_cntls[i]);
+      }
+      log("gx2: shader '%s': vs out_config %08x ids%s; ps in_control %08x %08x exports %08x z %08x cntls%s",
+          pipeline.label.c_str(), v.spi_vs_out_config, ids, p.spi_ps_in_control_0, p.spi_ps_in_control_1,
+          p.sq_pgm_exports_ps, p.spi_input_z, cntls);
+    }
     GX2Invalidate(GX2_INVALIDATE_MODE_SHADER, pipeline.fetchProgram, pipeline.fetchShader.size);
     GX2Invalidate(GX2_INVALIDATE_MODE_SHADER, pipeline.vertexProgram, pipeline.vertexShader.size);
     GX2Invalidate(GX2_INVALIDATE_MODE_SHADER, pipeline.pixelProgram, pipeline.pixelShader.size);

@@ -1,0 +1,7 @@
+      for (var i = 0u; i < {1}u; i++) {{
+          if ((ubuf.lightState{0}{7} & (1u << i)) == 0u) {{ continue; }}
+          var light = ubuf.lights[i];{5}
+          var attn: f32;{2}
+          var diff = {3};
+          lighting = lighting + {8}(round(attn * diff * light.color{6} * 255.0));
+      }}

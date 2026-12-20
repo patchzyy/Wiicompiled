@@ -424,6 +424,8 @@ void wait_idle() {
 
 void restore_context_state() { GX2SetContextState(g_context); }
 
+const GX2ContextState* context_state() { return g_context; }
+
 void present_texture(const WGPUTextureImpl& texture) {
   if (g_tvScan == nullptr) {
     return;

@@ -45,7 +45,7 @@ foreach(_file IN LISTS _mkw_aurora_lib_files)
     list(FIND _mkw_be_files "${_file}" _be_index)
     list(FIND _mkw_cmpr_files "${_file}" _cmpr_index)
     if(_file STREQUAL "internal.hpp" OR _file STREQUAL "gfx/tex_copy_conv.cpp" OR _file STREQUAL "gfx/resources.hpp"
-       OR _file STREQUAL "gx/texture.hpp"
+       OR _file STREQUAL "gx/texture.hpp" OR _file STREQUAL "gx/shader.cpp"
        OR NOT _be_index EQUAL -1 OR NOT _cmpr_index EQUAL -1)
         file(READ "${_src}" _content)
         if(_file STREQUAL "gfx/resources.hpp")
@@ -86,6 +86,36 @@ foreach(_file IN LISTS _mkw_aurora_lib_files)
                 message(FATAL_ERROR "aurora_wiiu.cmake: ObjectCacheIdleFrames in lib/${_file} changed; update the patch")
             endif()
             string(REPLACE "${_idle_old}" "ObjectCacheIdleFrames = 16;" _content "${_content}")
+        elseif(_file STREQUAL "gx/shader.cpp")
+            # The console's GPU hung on the GX lighting loop (a dynamic ubuf.lights[i] index in a
+            # loop) for some light masks; Cemu did not. The lights are unrolled instead, each with
+            # a constant index. The snippets are in wiiu/aurora/patches/.
+            string(REPLACE "\r\n" "\n" _content "${_content}")
+            set(_patches "${CMAKE_CURRENT_LIST_DIR}/patches")
+            file(READ "${_patches}/light_loop_old.txt" _loop_old)
+            file(READ "${_patches}/light_loop_new.txt" _loop_new)
+            file(READ "${_patches}/light_builder.txt" _builder)
+            string(REPLACE "\r\n" "\n" _loop_old "${_loop_old}")
+            string(REPLACE "\r\n" "\n" _loop_new "${_loop_new}")
+            string(REPLACE "\r\n" "\n" _builder "${_builder}")
+            set(_args_old "alpha ? \"a\"sv : \"\"sv, intType, intZero, intMax, matSrc, outputTarget, outputValue);")
+            foreach(_old IN ITEMS "${_loop_old}" "${_args_old}")
+                string(FIND "${_content}" "${_old}" _at)
+                if(_at EQUAL -1)
+                    message(FATAL_ERROR "aurora_wiiu.cmake: the lighting loop in lib/${_file} changed; update the patch")
+                endif()
+            endforeach()
+            # The builder goes right before the return statement that formats the loop.
+            string(FIND "${_content}" "${_loop_old}" _loop_at)
+            string(SUBSTRING "${_content}" 0 ${_loop_at} _head)
+            string(FIND "${_head}" "  return fmt::format(" _return_at REVERSE)
+            string(SUBSTRING "${_content}" 0 ${_return_at} _before)
+            string(SUBSTRING "${_content}" ${_return_at} -1 _after)
+            set(_content "${_before}${_builder}${_after}")
+            string(REPLACE "${_loop_old}" "${_loop_new}" _content "${_content}")
+            string(REPLACE "${_args_old}"
+                "alpha ? \"a\"sv : \"\"sv, intType, intZero, intMax, matSrc, outputTarget, outputValue, lightLoop);"
+                _content "${_content}")
         elseif(_file STREQUAL "gfx/texture_convert.hpp")
             # CMPR becomes BC1 when the device samples BC1 (compat/cmpr_bc1.hpp).
             string(REPLACE "\r\n" "\n" _content "${_content}")

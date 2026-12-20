@@ -204,6 +204,171 @@ const std::string& traced_pipeline() {
   return text;
 }
 
+// With sd:/wiiu/apps/Wiicompiled/gpu_skip_pipeline holding part of a pipeline label, that
+// pipeline's draws are skipped (for finding what hangs the GPU).
+const std::string& skipped_pipeline() {
+  static const std::string text = [] {
+    std::string value;
+    if (FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/gpu_skip_pipeline", "rb")) {
+      char buffer[64] = {};
+      const size_t n = std::fread(buffer, 1, sizeof(buffer) - 1, file);
+      std::fclose(file);
+      value.assign(buffer, n);
+      while (!value.empty() && (value.back() == 10 || value.back() == 13 || value.back() == 32)) {
+        value.pop_back();
+      }
+      log("gx2: gpu_skip_pipeline: skipping the draws of '%s'", value.c_str());
+    }
+    return value;
+  }();
+  return text;
+}
+
+// --- Draw capture -----------------------------------------------------------------------------
+//
+// With sd:/wiiu/apps/Wiicompiled/gpu_capture holding "<label part> <index count>", the first
+// indexed draw of a matching pipeline with that index count is written to capture.bin next to
+// it: everything the GPU reads for it, as GX2 sees it (shader structs and programs, uniform
+// blocks, textures with their data, samplers, indices, state). wiiu/gx2-repro replays it with
+// bare GX2 calls. Chunks: 4-byte tag, u32 size, bytes.
+
+struct DrawCapture {
+  std::string label;
+  uint32_t indexCount = 0;
+  bool armed = false, active = false, done = false;
+  std::vector<uint8_t> data;
+  // "hang" mode (gpu_sync): every matching draw is captured, and the one the GPU hangs on is written.
+  bool onHang = false, pendingFresh = false;
+  std::vector<uint8_t> pending;
+};
+
+DrawCapture& draw_capture() {
+  static DrawCapture capture = [] {
+    DrawCapture c;
+    if (FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/gpu_capture", "rb")) {
+      char label[64] = {};
+      unsigned count = 0;
+      if (std::fscanf(file, "%63s %u", label, &count) == 2) {
+        c.label = label;
+        c.indexCount = count;
+        c.armed = true;
+        char mode[16] = {};
+        c.onHang = std::fscanf(file, "%15s", mode) == 1 && std::strcmp(mode, "hang") == 0;
+        log("gx2: gpu_capture: will capture %s draw of '%s' with %u indices", c.onHang ? "the hanging" : "a",
+            label, count);
+      }
+      std::fclose(file);
+    }
+    return c;
+  }();
+  return capture;
+}
+
+size_t capture_begin(const char* tag) {
+  auto& d = draw_capture().data;
+  const size_t at = d.size();
+  d.insert(d.end(), tag, tag + 4);
+  d.resize(d.size() + 4);
+  return at;
+}
+void capture_bytes(const void* p, size_t n) {
+  auto& d = draw_capture().data;
+  const auto* b = static_cast<const uint8_t*>(p);
+  d.insert(d.end(), b, b + n);
+}
+void capture_u32(uint32_t v) { capture_bytes(&v, 4); }
+void capture_end(size_t at) {
+  auto& d = draw_capture().data;
+  const uint32_t size = static_cast<uint32_t>(d.size() - at - 8);
+  std::memcpy(d.data() + at + 4, &size, 4);
+}
+
+void capture_write() {
+  auto& c = draw_capture();
+  c.active = false;
+  c.done = true;
+  if (FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/capture.bin", "wb")) {
+    std::fwrite(c.data.data(), 1, c.data.size(), file);
+    std::fclose(file);
+    log("gx2: gpu_capture: wrote capture.bin (%u bytes)", static_cast<unsigned>(c.data.size()));
+  }
+  c.data.clear();
+  c.data.shrink_to_fit();
+}
+
+uint32_t g_nextIndexCount = 0; // set by DrawIndexed for prepare_draw
+
+// gpu_relocate: "<label part> <words>" gives the matching pipelines' draws other memory to read.
+// Words: ublk, tex, idx pick what; copy (fresh, flushed copies of the CPU's view, as the replay
+// app reads) or flush (the same memory, flushed from the CPU cache). Needs gpu_sync, which waits
+// for each draw, so one copy per binding can be reused.
+struct Relocation {
+  std::string label;
+  bool ublk = false, tex = false, idx = false, copy = false, flush = false;
+};
+
+const Relocation& relocation() {
+  static const Relocation r = [] {
+    Relocation v;
+    if (FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/gpu_relocate", "rb")) {
+      char word[64] = {};
+      if (std::fscanf(file, "%63s", word) == 1) {
+        v.label = word;
+      }
+      while (std::fscanf(file, "%63s", word) == 1) {
+        const std::string w = word;
+        v.ublk |= w == "ublk";
+        v.tex |= w == "tex";
+        v.idx |= w == "idx";
+        v.copy |= w == "copy";
+        v.flush |= w == "flush";
+      }
+      std::fclose(file);
+      log("gx2: gpu_relocate: '%s' ublk %d tex %d idx %d copy %d flush %d", v.label.c_str(), v.ublk, v.tex, v.idx,
+          v.copy, v.flush);
+    }
+    return v;
+  }();
+  return r;
+}
+
+bool g_relocateDraw = false; // this draw's pipeline matches gpu_relocate
+
+const void* relocated(const void* data, uint32_t size, uint32_t alignment, uint32_t slot, GX2InvalidateMode mode) {
+  const auto& r = relocation();
+  if (data == nullptr || size == 0) {
+    return data;
+  }
+  if (r.flush) {
+    DCFlushRange(const_cast<void*>(data), size);
+    GX2Invalidate(mode, const_cast<void*>(data), size);
+    return data;
+  }
+  if (!r.copy) {
+    return data;
+  }
+  struct Slot {
+    void* data = nullptr;
+    uint32_t size = 0, alignment = 0;
+  };
+  static Slot slots[160];
+  Slot& s = slots[slot % 160];
+  alignment = std::max<uint32_t>(alignment, 256);
+  if (s.data == nullptr || s.size < size || s.alignment < alignment) {
+    free_gpu(s.data);
+    s.data = alloc_gpu(size, alignment);
+    s.size = size;
+    s.alignment = alignment;
+    if (s.data == nullptr) {
+      return data;
+    }
+  }
+  std::memcpy(s.data, data, size);
+  DCFlushRange(s.data, size);
+  GX2Invalidate(mode, s.data, size);
+  return s.data;
+}
+
 bool g_noteDrawState = false; // this draw's bindings are being collected
 
 void log_traced_draw() {
@@ -214,6 +379,30 @@ void log_traced_draw() {
   ++logged;
   for (const auto& line : g_drawState) {
     log("gx2: traced draw:   %s", line.c_str());
+  }
+}
+
+// gpu_capture "hang" mode: keeps the capture of the draw just recorded until the GPU retires it.
+void capture_keep_pending() {
+  auto& c = draw_capture();
+  c.active = false;
+  c.pending.swap(c.data);
+  c.data.clear();
+  c.pendingFresh = true;
+}
+
+void capture_write_pending() {
+  auto& c = draw_capture();
+  if (!c.pendingFresh) {
+    return;
+  }
+  c.pendingFresh = false;
+  c.done = true;
+  if (FILE* file = std::fopen("/vol/external01/wiiu/apps/Wiicompiled/capture.bin", "wb")) {
+    std::fwrite(c.pending.data(), 1, c.pending.size(), file);
+    std::fclose(file);
+    log("gx2: gpu_capture: wrote the hanging draw to capture.bin (%u bytes)",
+        static_cast<unsigned>(c.pending.size()));
   }
 }
 
@@ -234,11 +423,13 @@ void sync_after_command() {
       for (const auto& line : g_drawState) {
         log("gx2: gpu_sync:   %s", line.c_str());
       }
+      capture_write_pending();
       dump_trace(timestamp);
       reported = true;
     }
     OSSleepTicks(OSMicrosecondsToTicks(20));
   }
+  draw_capture().pendingFresh = false;
 }
 
 // Before the CPU writes memory the GPU may still read: flush what is queued and wait for it.
@@ -580,7 +771,14 @@ struct Executor {
   }
   void operator()(const cmd::DrawIndexed& c) const {
     auto* indices = g_pass.indexBuffer.Get();
-    if (indices == nullptr || !prepare_draw()) {
+    g_nextIndexCount = c.indexCount;
+    const bool ready = indices != nullptr && prepare_draw();
+    g_nextIndexCount = 0;
+    if (!ready) {
+      if (draw_capture().active) {
+        draw_capture().active = false;
+        draw_capture().data.clear();
+      }
       return;
     }
     const bool u32 = g_pass.indexFormat == wgpu::IndexFormat::Uint32;
@@ -590,6 +788,44 @@ struct Executor {
       note_draw_state("index buffer: %u %s indices at %p (buffer %p, %llu bytes), base vertex %d", c.indexCount,
                       u32 ? "u32" : "u16", static_cast<const void*>(base), static_cast<const void*>(indices->data),
                       static_cast<unsigned long long>(indices->size), c.baseVertex);
+    }
+    if (draw_capture().active) {
+      size_t at = capture_begin("INDX");
+      capture_u32(c.indexCount);
+      capture_u32(u32 ? 1 : 0);
+      capture_u32(static_cast<uint32_t>(c.baseVertex));
+      capture_u32(c.instanceCount);
+      capture_bytes(base, uint64_t{c.indexCount} * (u32 ? 4 : 2));
+      capture_end(at);
+      if (!g_pass.colors.empty()) {
+        if (const auto* texture = g_pass.colors[0].Get()->texture.Get()) {
+          at = capture_begin("PASS");
+          capture_u32(texture->surface.width);
+          capture_u32(texture->surface.height);
+          capture_u32(static_cast<uint32_t>(texture->surface.format));
+          capture_u32(g_pass.depth ? 1 : 0);
+          capture_end(at);
+        }
+      }
+      // Every register write so far reaches the GPU, which keeps the context state's shadow
+      // up to date: that copy is the full register state this draw starts from.
+      GX2Flush();
+      GX2DrawDone();
+      if (const GX2ContextState* context = context_state()) {
+        DCInvalidateRange(const_cast<GX2ContextState*>(context), sizeof(GX2ShadowState));
+        at = capture_begin("CTXS");
+        capture_bytes(&context->shadowState, sizeof(GX2ShadowState));
+        capture_end(at);
+      }
+      if (draw_capture().onHang) {
+        capture_keep_pending();
+      } else {
+        capture_write();
+      }
+    }
+    if (g_relocateDraw && relocation().idx) {
+      base = static_cast<const uint8_t*>(relocated(base, c.indexCount * (u32 ? 4 : 2), 256, 128,
+                                                   GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER));
     }
     // Index buffers hold host-endian (big-endian) indices.
     GX2DrawIndexedEx(g_pass.pipeline->primitive, c.indexCount, u32 ? GX2_INDEX_TYPE_U32 : GX2_INDEX_TYPE_U16, base,
@@ -695,6 +931,17 @@ struct Executor {
   }
 
   static void set_uniform_block(bool pixel, uint32_t location, uint32_t size, const void* data) {
+    if (g_relocateDraw && relocation().ublk) {
+      data = relocated(data, size, 256, (pixel ? 16 : 0) + location, GX2_INVALIDATE_MODE_UNIFORM_BLOCK);
+    }
+    if (draw_capture().active) {
+      const size_t at = capture_begin("UBLK");
+      capture_u32(pixel ? 1 : 0);
+      capture_u32(location);
+      capture_u32(size);
+      capture_bytes(data, size);
+      capture_end(at);
+    }
     if (g_noteDrawState) {
       note_draw_state("%s uniform block %u: %u bytes at %p", pixel ? "pixel" : "vertex", location, size, data);
     }
@@ -713,16 +960,86 @@ struct Executor {
       g_counters.skippedDraws.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
+    if (!skipped_pipeline().empty() && pipeline->label.find(skipped_pipeline()) != std::string::npos) {
+      g_counters.skippedDraws.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
     g_noteDrawState = sync_each_command() ||
                       (!traced_pipeline().empty() && pipeline->label.find(traced_pipeline()) != std::string::npos);
     if (g_noteDrawState) {
       g_drawState.clear();
       note_draw_state("pipeline '%s' vs %p (%u regs) ps %p", pipeline->label.c_str(), pipeline->vertexProgram,
                       pipeline->vertexShader.size, pipeline->pixelProgram);
+      const auto& b = pipeline->targets[0];
+      note_draw_state("pipeline state: primitive %u front %u cull %d/%d depth test %d write %d func %u targets %u "
+                      "blend0 %d %u %u %u %u %u %u mask %x; immediates %08x %08x %08x %08x %08x %08x %08x %08x "
+                      "%08x %08x %08x %08x %08x %08x %08x %08x",
+                      static_cast<unsigned>(pipeline->primitive), static_cast<unsigned>(pipeline->frontFace),
+                      pipeline->cullFront, pipeline->cullBack, pipeline->depthTest, pipeline->depthWrite,
+                      static_cast<unsigned>(pipeline->depthCompare), pipeline->targetCount, b.enable,
+                      static_cast<unsigned>(b.colorSrc), static_cast<unsigned>(b.colorDst),
+                      static_cast<unsigned>(b.colorOp), static_cast<unsigned>(b.alphaSrc),
+                      static_cast<unsigned>(b.alphaDst), static_cast<unsigned>(b.alphaOp), b.mask,
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[0],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[1],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[2],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[3],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[4],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[5],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[6],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[7],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[8],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[9],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[10],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[11],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[12],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[13],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[14],
+                      reinterpret_cast<const uint32_t*>(g_pass.immediates)[15]);
     }
     if (g_pass.boundPipeline != pipeline) {
       bind_render_pipeline(*pipeline);
       g_pass.boundPipeline = pipeline;
+    }
+    g_relocateDraw = !relocation().label.empty() && pipeline->label.find(relocation().label) != std::string::npos;
+    if (auto& c = draw_capture(); c.armed && !c.done && g_nextIndexCount != 0 &&
+                                  (c.indexCount == 0 || g_nextIndexCount == c.indexCount) &&
+                                  pipeline->label.find(c.label) != std::string::npos) {
+      c.active = true;
+      size_t at = capture_begin("MODE");
+      capture_u32(static_cast<uint32_t>(pipeline->shaderMode));
+      capture_end(at);
+      at = capture_begin("VSH ");
+      capture_bytes(&pipeline->vertexShader, sizeof(pipeline->vertexShader));
+      capture_end(at);
+      at = capture_begin("VSP ");
+      capture_bytes(pipeline->vertexProgram, pipeline->vertexShader.size);
+      capture_end(at);
+      at = capture_begin("PSH ");
+      capture_bytes(&pipeline->pixelShader, sizeof(pipeline->pixelShader));
+      capture_end(at);
+      at = capture_begin("PSP ");
+      capture_bytes(pipeline->pixelProgram, pipeline->pixelShader.size);
+      capture_end(at);
+      at = capture_begin("FSH ");
+      capture_bytes(&pipeline->fetchShader, sizeof(pipeline->fetchShader));
+      capture_end(at);
+      at = capture_begin("FSP ");
+      capture_bytes(pipeline->fetchProgram, pipeline->fetchShader.size);
+      capture_end(at);
+      at = capture_begin("STAT");
+      const auto& b = pipeline->targets[0];
+      for (uint32_t v : {static_cast<uint32_t>(pipeline->primitive), static_cast<uint32_t>(pipeline->frontFace),
+                         static_cast<uint32_t>(pipeline->cullFront), static_cast<uint32_t>(pipeline->cullBack),
+                         static_cast<uint32_t>(pipeline->depthTest), static_cast<uint32_t>(pipeline->depthWrite),
+                         static_cast<uint32_t>(pipeline->depthCompare), pipeline->targetCount,
+                         static_cast<uint32_t>(b.enable), static_cast<uint32_t>(b.colorSrc),
+                         static_cast<uint32_t>(b.colorDst), static_cast<uint32_t>(b.colorOp),
+                         static_cast<uint32_t>(b.alphaSrc), static_cast<uint32_t>(b.alphaDst),
+                         static_cast<uint32_t>(b.alphaOp), static_cast<uint32_t>(b.mask)}) {
+        capture_u32(v);
+      }
+      capture_end(at);
     }
 
     // Windows rebase their immediate field; the shaders see the patched copy.
@@ -811,6 +1128,9 @@ struct Executor {
                         static_cast<unsigned>(sf.tileMode), sf.swizzle, sf.pitch, sf.alignment, sf.image,
                         sf.imageSize, sf.mipmaps, sf.mipmapSize, t.viewFirstMip, t.viewNumMips, t.viewFirstSlice,
                         t.viewNumSlices, t.compMap);
+        note_draw_state("%s texture %u regs %08x %08x %08x %08x %08x, sampler regs %08x %08x %08x",
+                        binding.pixel ? "pixel" : "vertex", binding.location, t.regs[0], t.regs[1], t.regs[2],
+                        t.regs[3], t.regs[4], sampler->regs[0], sampler->regs[1], sampler->regs[2]);
       }
       if (auto* texture = view->texture.Get(); texture != nullptr && !texture->gpuCachesInvalidated) {
         const auto& surface = texture->surface;
@@ -820,11 +1140,42 @@ struct Executor {
         }
         texture->gpuCachesInvalidated = true;
       }
+      if (draw_capture().active) {
+        const auto& t = view->gx2Texture;
+        const size_t at = capture_begin("TEXT");
+        capture_u32(binding.pixel ? 1 : 0);
+        capture_u32(binding.location);
+        capture_u32(sizeof(t));
+        capture_bytes(&t, sizeof(t));
+        capture_u32(sizeof(*sampler));
+        capture_bytes(sampler, sizeof(*sampler));
+        capture_u32(t.surface.imageSize);
+        capture_bytes(t.surface.image, t.surface.imageSize);
+        capture_u32(t.surface.mipmaps != nullptr ? t.surface.mipmapSize : 0);
+        if (t.surface.mipmaps != nullptr) {
+          capture_bytes(t.surface.mipmaps, t.surface.mipmapSize);
+        }
+        capture_end(at);
+      }
+      const GX2Texture* boundTexture = &view->gx2Texture;
+      if (g_relocateDraw && relocation().tex) {
+        static GX2Texture copies[32];
+        GX2Texture& copy = copies[(binding.pixel ? 16 : 0) + binding.location % 16];
+        copy = view->gx2Texture;
+        auto& sf = copy.surface;
+        sf.image = const_cast<void*>(relocated(sf.image, sf.imageSize, sf.alignment,
+                                               32 + (binding.pixel ? 16 : 0) + binding.location % 16,
+                                               GX2_INVALIDATE_MODE_TEXTURE));
+        sf.mipmaps = const_cast<void*>(relocated(sf.mipmaps, sf.mipmapSize, sf.alignment,
+                                                 64 + (binding.pixel ? 16 : 0) + binding.location % 16,
+                                                 GX2_INVALIDATE_MODE_TEXTURE));
+        boundTexture = &copy;
+      }
       if (binding.pixel) {
-        GX2SetPixelTexture(&view->gx2Texture, binding.location);
+        GX2SetPixelTexture(boundTexture, binding.location);
         GX2SetPixelSampler(sampler, binding.location);
       } else {
-        GX2SetVertexTexture(&view->gx2Texture, binding.location);
+        GX2SetVertexTexture(boundTexture, binding.location);
         GX2SetVertexSampler(sampler, binding.location);
       }
     }

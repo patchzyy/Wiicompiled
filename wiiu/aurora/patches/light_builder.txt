@@ -1,0 +1,14 @@
+  // Wii U: the lights are unrolled, each with a constant index. The GPU hung on the loop
+  // (its dynamic ubuf.lights[i] index) for some light masks; Cemu did not.
+  std::string lightLoop;
+  for (uint32_t l = 0; l < GX::MaxLights; ++l) {
+    lightLoop += fmt::format(R"""(
+      if ((ubuf.lightState{0}{1} & {2}u) != 0u) {{
+          var light = ubuf.lights[{3}];{4}
+          var attn: f32;{5}
+          var diff = {6};
+          lighting = lighting + {7}(round(attn * diff * light.color{8} * 255.0));
+      }})""",
+                             i, alpha ? "a"sv : ""sv, 1u << l, l, lightDirSetup, lightAttnFn, lightDiffFn, intType,
+                             swizzle);
+  }
