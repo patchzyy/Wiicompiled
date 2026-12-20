@@ -14,6 +14,7 @@
 #include <iostream>
 #include <array>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -82,6 +83,13 @@
 #include <aurora/gfx.h>
 #include <dolphin/gx/GXAurora.h>
 #include <dolphin/vi.h>
+#if !defined(_WIN32)
+#include <SDL3/SDL_messagebox.h>
+#endif
+#if defined(__linux__)
+#include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_surface.h>
+#endif
 
 // Defined in `runtime/src/hle/vi.cpp` (used by GX/VI HLE).
 extern std::atomic_bool g_auroraFrameActive;
@@ -1001,7 +1009,9 @@ void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) 
         if (FatalPopupSuppressedByLauncher()) {
             RT_LOGF(RT_TAG_RUNTIME, "fatal dialog (shown by the launcher instead): %s\n", message.c_str());
         } else {
-            ::MessageBoxA(nullptr, message.c_str(), "WiiCompiled - Fatal Error",
+            std::wstring wide(message.size() + 1, L'\0');
+            ::MultiByteToWideChar(CP_UTF8, 0, message.c_str(), -1, wide.data(), static_cast<int>(wide.size()));
+            ::MessageBoxW(nullptr, wide.c_str(), L"WiiCompiled - Fatal Error",
                           MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TASKMODAL);
         }
 #else
@@ -1617,6 +1627,21 @@ int RuntimeMain(int argc, char** argv) {
         if (g_headless) {
             AudioBackend::Instance().SetSilenced(true);
         }
+        if (const auto& error = RuntimeConfigFile::Get().loadError; !error.empty()) {
+            std::cerr << "[runtime-config] " << error << std::endl;
+            RuntimeCrash::WriteCrashArtifacts("config", error);
+            ShowRuntimeFatalPopup("Config.toml is invalid", error);
+#if !defined(_WIN32)
+            // The POSIX fatal handler only logs. Desktop launches may have no terminal.
+            if (!g_headless && !FatalPopupSuppressedByLauncher()) {
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Invalid Config.toml", error.c_str(), nullptr);
+            }
+#endif
+            MarkFatalErrorReported();
+            SetRuntimeExitCode(EXIT_FAILURE);
+            ShutdownProcessTranscript();
+            return EXIT_FAILURE;
+        }
         RuntimeConfigFile::LogLoadedConfig();
         if (!g_headless && RuntimeConfigFile::DiscordPresenceEnabled()) {
             DiscordPresence::Initialize(RuntimeConfigFile::DiscordClientId(), "Mario Kart Wii");
@@ -1629,6 +1654,23 @@ int RuntimeMain(int argc, char** argv) {
         // This is required for GX commands (like texture loading) to work.
         AuroraConfig auroraConfig = {};
         auroraConfig.appName = RuntimeProduct::Active().displayName.data();
+#if defined(__linux__)
+        SDL_SetHintWithPriority(SDL_HINT_APP_ID, RuntimeProduct::IsRetroRewind() ? "wiicompiled-retro-rewind"
+                                                                               : "wiicompiled-base",
+                                SDL_HINT_OVERRIDE);
+        using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
+        Surface icon(nullptr, SDL_DestroySurface);
+        if (!g_headless) {
+            const auto png = RuntimeProduct::IconPng();
+            Surface source(SDL_LoadPNG_IO(SDL_IOFromConstMem(png.data(), png.size()), true), SDL_DestroySurface);
+            if (source) icon.reset(SDL_ConvertSurface(source.get(), SDL_PIXELFORMAT_RGBA32));
+            if (icon) {
+                auroraConfig.iconRGBA8 = icon->pixels;
+                auroraConfig.iconWidth = icon->w;
+                auroraConfig.iconHeight = icon->h;
+            }
+        }
+#endif
         const auto applicationDataDirectory = RuntimeConfigFile::ApplicationDataDirectory();
         const auto rendererCacheDirectory = applicationDataDirectory / "Cache";
         std::error_code rendererPathError;

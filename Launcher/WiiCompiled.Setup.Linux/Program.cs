@@ -105,6 +105,10 @@ internal static class Program
         var assetsDir = Path.Combine(workspace, "Assets");
 
         reporter.Progress(InstallStages.Validate, "Checking prerequisites", 1);
+        var configPath = RuntimeConfiguration.ApplicationDataConfigPath;
+        if (installsRetro && RuntimeConfiguration.GetParseError(configPath) is { } configError)
+            throw new InvalidDataException(configError);
+
         using var assetsLease = await DiscTool.WaitForAssetsAsync(assetsDir, reporter, token);
         ProjectManifest release;
         if (flags.TryGetValue("game", out var isoPath) && !string.IsNullOrEmpty(isoPath))
@@ -265,7 +269,8 @@ internal static class Program
                 RelSha256 = relSha,
                 BuiltUtc = keepBuiltUtc ? previous!.BuiltUtc : DateTime.UtcNow.ToString("O"),
             });
-            DesktopEntry.Create(p, displayName, Path.Combine(dir, exeName));
+            DesktopEntry.Create(p, displayName, Path.Combine(dir, exeName),
+                Path.Combine(workspace, "runtime", "resources", $"{product}.png"));
         }
         JsonState.Write(StatePath, state);
 
@@ -274,7 +279,6 @@ internal static class Program
         // that isn't main.dol/StaticR.rel. Linux has no --portable flag, so this is always the
         // per-user Config.toml (RuntimeConfiguration.ResolveConfigPath's Windows-only portable-root
         // lookup has nothing to find here either way).
-        var configPath = RuntimeConfiguration.ApplicationDataConfigPath;
         var dataDir = Path.Combine(assetsDir, "DATA");
         if (Directory.Exists(dataDir))
         {

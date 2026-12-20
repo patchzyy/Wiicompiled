@@ -52,7 +52,7 @@ public static class RuntimeConfiguration
     }
 
     public static void SetDvdRoot(string configPath, string dvdRoot) =>
-        SetPath(configPath, "dvd_root", dvdRoot);
+        SetPath(configPath, TryLoad(configPath) ?? SetAsideUnreadable(configPath), "dvd_root", dvdRoot);
 
     /// <summary>
     /// Records the one canonical Retro Rewind installation Wheel Wizard owns. The runtime builds its
@@ -60,11 +60,69 @@ public static class RuntimeConfiguration
     /// needs no backend work: the next launch simply reads the new files.
     /// </summary>
     public static void SetRetroRewindRoot(string configPath, string retroRewindRoot) =>
-        SetPath(configPath, "retro_rewind_root", retroRewindRoot);
+        SetPath(configPath, LoadForRepair(configPath), "retro_rewind_root", retroRewindRoot);
 
     /// <summary>The canonical Retro Rewind root, or null when no installation has recorded one.</summary>
     public static string? GetRetroRewindRoot(string configPath) =>
         GetResolvedPath(configPath, "retro_rewind_root");
+
+    public static string? GetParseError(string configPath)
+    {
+        try
+        {
+            LoadForRepair(configPath);
+            return null;
+        }
+        catch (InvalidDataException ex) { return ex.Message; }
+    }
+
+    // A Retro Rewind repair cannot reconstruct the DVD or NAND paths.
+    private static DocumentSyntax LoadForRepair(string configPath)
+    {
+        if (!File.Exists(configPath)) return Parse(DefaultConfig);
+        DocumentSyntax document;
+        try { document = Parse(File.ReadAllText(configPath)); }
+        catch (TomlException ex)
+        {
+            var location = ex.Line is null ? "" : $" at line {ex.Line}, column {ex.Column}";
+            throw new InvalidDataException($"Invalid TOML. Edit {configPath}{location}. {ex.Message}\n" +
+                @"For Windows paths, use forward slashes (D:/Games/DATA) or double each backslash (D:\\Games\\DATA).", ex);
+        }
+
+        InvalidDataException Invalid(SyntaxNode node, string reason) => new(
+            $"Edit {configPath} at line {node.Span.Start.Line + 1}, column {node.Span.Start.Column + 1}. {reason}");
+
+        void Check(string[] name, SyntaxNode value)
+        {
+            if (name is ["paths"])
+            {
+                if (value is InlineTableSyntax inline)
+                {
+                    foreach (var item in inline.Items)
+                        Check(["paths", .. Parts(item.KeyValue!.Key!)], item.KeyValue.Value!);
+                }
+                else if (value is not TableSyntax)
+                    throw Invalid(value, "Expected a [paths] table.");
+            }
+            if (name is not ["paths", "dvd_root" or "nand_root" or "retro_rewind_root", ..]) return;
+            if (name.Length != 2 || value is not StringValueSyntax path)
+                throw Invalid(value, $"{name[1]} must be a quoted path.");
+            if (OperatingSystem.IsWindows() && path.Value!.Any(c => c < ' '))
+                throw Invalid(value, $@"{name[1]} contains a control character. Use forward slashes or double each backslash (D:\\Games\\DATA).");
+        }
+
+        foreach (var item in document.KeyValues)
+            Check(Parts(item.Key!), item.Value!);
+        foreach (var table in document.Tables)
+        {
+            var prefix = Parts(table.Name!);
+            Check(prefix, table);
+            if (prefix is ["paths"])
+                foreach (var item in table.Items)
+                    Check(["paths", .. Parts(item.Key!)], item.Value!);
+        }
+        return document;
+    }
 
     public static void RemoveRetroRewindRootIfOwned(string configPath, string retroRewindRoot) =>
         RemovePathIfOwned(configPath, "retro_rewind_root", retroRewindRoot);
@@ -96,9 +154,8 @@ public static class RuntimeConfiguration
     public static string ResolveAgainstConfig(string configPath, string value) =>
         Path.GetFullPath(value, ConfigDirectory(configPath));
 
-    private static void SetPath(string configPath, string key, string value)
+    private static void SetPath(string configPath, DocumentSyntax document, string key, string value)
     {
-        var document = TryLoad(configPath) ?? SetAsideUnreadable(configPath);
         var section = new[] { "paths" };
         var newValue = new StringValueSyntax(FormatPathValue(configPath, value));
         if (Find(document, section, key) is { } existing)

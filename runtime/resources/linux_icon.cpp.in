@@ -1,0 +1,6 @@
+#include "runtime_product.h"
+
+std::span<const unsigned char> RuntimeProduct::IconPng() noexcept {
+    static constexpr unsigned char icon[] = {@icon_bytes@};
+    return icon;
+}
