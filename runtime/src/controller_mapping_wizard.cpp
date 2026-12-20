@@ -426,7 +426,7 @@ void DrawSetupList() {
         return;
     }
     ImGui::SeparatorText("Unrecognized controllers");
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 380.0f);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 380.0f * ImGui::GetIO().FontGlobalScale);
     ImGui::TextDisabled(
         "These devices have no usable gamepad mapping. Set one up by pressing "
         "each control when asked.");
@@ -452,8 +452,8 @@ void Draw() {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f,
                                    viewport->Pos.y + viewport->Size.y * 0.5f),
-                            ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(420.0f, 0.0f), ImGuiCond_Appearing);
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(420.0f * ImGui::GetIO().FontGlobalScale, 0.0f), ImGuiCond_Always);
     bool open = true;
     if (ImGui::Begin("Controller setup", &open,
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
@@ -463,7 +463,7 @@ void Draw() {
             ImGui::Text("Step %d of %d", static_cast<int>(g_wizard.stepIndex + 1),
                         static_cast<int>(kSteps.size()));
             ImGui::Spacing();
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 400.0f);
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 400.0f * ImGui::GetIO().FontGlobalScale);
             ImGui::TextUnformatted(kSteps[g_wizard.stepIndex].prompt);
             ImGui::PopTextWrapPos();
             ImGui::Spacing();
@@ -491,7 +491,7 @@ void Draw() {
                               [](const std::optional<std::string>& b) { return b.has_value(); });
             ImGui::Text("Captured %d of %d controls.", static_cast<int>(boundCount),
                         static_cast<int>(kSteps.size()));
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 400.0f);
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 400.0f * ImGui::GetIO().FontGlobalScale);
             ImGui::TextDisabled("Save applies the mapping now and remembers it for future launches.");
             ImGui::PopTextWrapPos();
             ImGui::Spacing();
