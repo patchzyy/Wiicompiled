@@ -38,14 +38,27 @@ inline uint32_t PpcStorePsqFloatBitsInline(uint32_t value)
 }
 
 
+#if defined(__x86_64__)
+// Quiet signaling NaNs without converting the payload or flushing subnormals.
+inline __m128i PpcLoadPairPsqFloatBitsLanesInline(__m128i lanes)
+{
+#if defined(__AVX512VL__) && defined(__AVX512DQ__)
+    const __mmask8 signaling = _mm_fpclass_ps_mask(_mm_castsi128_ps(lanes), 0x80);
+    return _mm_mask_or_epi32(lanes, signaling, lanes, _mm_set1_epi32(0x00400000));
+#else
+    const __m128i magnitude = _mm_and_si128(lanes, _mm_set1_epi32(0x7FFFFFFF));
+    const __m128i nanMask = _mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x7F800000));
+    return _mm_or_si128(lanes, _mm_and_si128(nanMask, _mm_set1_epi32(0x00400000)));
+#endif
+}
+
+#endif
+
 inline uint64_t PpcLoadPairPsqFloatBitsPackedInline(uint64_t value)
 {
 #if defined(__x86_64__)
     const __m128i lanes = _mm_cvtsi64_si128(static_cast<long long>(value));
-    const __m128i magnitude = _mm_and_si128(lanes, _mm_set1_epi32(0x7FFFFFFF));
-    const __m128i nanMask = _mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x7F800000));
-    const __m128i result = _mm_or_si128(
-        lanes, _mm_and_si128(nanMask, _mm_set1_epi32(0x00400000)));
+    const __m128i result = PpcLoadPairPsqFloatBitsLanesInline(lanes);
     return static_cast<uint64_t>(_mm_cvtsi128_si64(result));
 #elif defined(__aarch64__)
     // Equivalent to applying PpcLoadPsqFloatBitsInline to each 32-bit lane: the
@@ -61,6 +74,13 @@ inline uint64_t PpcLoadPairPsqFloatBitsPackedInline(uint64_t value)
 template <bool Quiet = false>
 inline __m128i PpcStorePairPsqFloatBitsLanesInline(__m128i lanes)
 {
+#if defined(__AVX512VL__)
+    const __mmask8 tiny = _mm_testn_epi32_mask(lanes, _mm_set1_epi32(0x7F800000));
+    if constexpr (!Quiet) {
+        lanes = PpcLoadPairPsqFloatBitsLanesInline(lanes);
+    }
+    return _mm_mask_and_epi32(lanes, tiny, lanes, _mm_set1_epi32(static_cast<int>(0x80000000u)));
+#else
     const __m128i magnitude = _mm_and_si128(lanes, _mm_set1_epi32(0x7FFFFFFF));
     const __m128i subnormalMask = _mm_cmplt_epi32(magnitude, _mm_set1_epi32(0x00800000));
     if constexpr (!Quiet) {
@@ -68,6 +88,7 @@ inline __m128i PpcStorePairPsqFloatBitsLanesInline(__m128i lanes)
         lanes = _mm_or_si128(lanes, _mm_and_si128(nanMask, _mm_set1_epi32(0x00400000)));
     }
     return _mm_andnot_si128(_mm_and_si128(subnormalMask, magnitude), lanes);
+#endif
 }
 #endif
 
@@ -94,14 +115,6 @@ inline __m128i PpcPsqSwapPairBytesInline(__m128i lanes)
         static_cast<char>(0x80), static_cast<char>(0x80), static_cast<char>(0x80), static_cast<char>(0x80),
         static_cast<char>(0x80), static_cast<char>(0x80), static_cast<char>(0x80), static_cast<char>(0x80));
     return _mm_shuffle_epi8(lanes, order);
-}
-
-// Lane-local sNaN quieting; identical rule to PpcLoadPairPsqFloatBitsPackedInline.
-inline __m128i PpcLoadPairPsqFloatBitsLanesInline(__m128i lanes)
-{
-    const __m128i magnitude = _mm_and_si128(lanes, _mm_set1_epi32(0x7FFFFFFF));
-    const __m128i nanMask = _mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x7F800000));
-    return _mm_or_si128(lanes, _mm_and_si128(nanMask, _mm_set1_epi32(0x00400000)));
 }
 
 #endif // defined(__x86_64__)
@@ -735,7 +748,7 @@ inline std::make_unsigned_t<QuantizedType> PpcQuantizeSinglePsqInline(double val
     float ps0 = PpcGetPs0Inline(value);
     // Keep the clamp after narrowing even under directed rounding.
 #if defined(__x86_64__)
-    __asm__("" : "+x"(ps0));
+    __asm__("" : "+v"(ps0));
 #elif defined(__aarch64__)
     __asm__("" : "+w"(ps0));
 #endif
