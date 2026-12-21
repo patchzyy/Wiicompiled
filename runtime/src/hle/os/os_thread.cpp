@@ -11,6 +11,7 @@
 #include "fiber_manager.h"
 #include "runtime_log.h"
 #include "os_internal.h"
+#include "os_host_call.h"
 
 namespace OsHleInternal {
 void RemoveThreadFromList(uint32_t threadPtr)
@@ -427,6 +428,8 @@ extern "C" void OSCancelThread_HLE_801aa1d4(CpuContext* ctx)
     if (threadPtr == 0) {
         return;
     }
+
+    OsHostCall::RetireForCancel(threadPtr);
 
     const int32_t irqState = OS__DisableInterrupts_801a65ac();
 

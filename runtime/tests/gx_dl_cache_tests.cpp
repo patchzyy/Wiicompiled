@@ -74,6 +74,17 @@ void EntryBudgetAndRecency() {
     Require(!cache.Find(3) && cache.Find(1), "unvalidated probe refreshed recency");
 }
 
+void HotSlotCollisionAndEviction() {
+    Cache cache{2, 8};
+    Require(Store(cache, 1, 4) && Store(cache, 4097, 4), "collision setup failed");
+    auto* a = cache.Find(1);
+    auto* b = cache.Find(4097);
+    Require(a && b && a != b && cache.Find(1) == a, "collision hid a retained entry");
+    Require(Store(cache, 8193, 4) && !cache.Find(1) && cache.Find(4097) == b, "stale hit after eviction");
+    cache.Clear();
+    Require(!cache.Find(4097), "stale hit after clear");
+}
+
 void ByteBudgetAndReplacement() {
     Cache cache{3, 12};
     Require(Store(cache, 1, 4) && Store(cache, 2, 4) && Store(cache, 3, 4), "byte-budget setup failed");
@@ -323,6 +334,44 @@ void SourceRecordsSkipTheDigestUntilAWriteNotification() {
             "untracked source record skipped its digest");
 }
 
+void LayoutHashCoversEveryScanFieldAndNoPadding() {
+    using GxDisplayListScanCache::HashVtxLayout;
+    struct Layout {
+        GXAttrType desc[26];
+        VtxAttrFmt fmt[8][26];
+    };
+    // Struct padding holds garbage here and zeros in the value-initialized copy.
+    alignas(Layout) unsigned char storage[sizeof(Layout)];
+    std::memset(storage, 0xA5, sizeof(storage));
+    auto* dirty = new (storage) Layout;
+    for (auto& type : dirty->desc) type = GX_NONE;
+    for (auto& row : dirty->fmt) {
+        for (auto& fmt : row) {
+            fmt.cnt = GX_POS_XYZ;
+            fmt.type = GX_F32;
+            fmt.frac = 0;
+        }
+    }
+    Layout clean{};
+    const uint64_t base = HashVtxLayout(clean.desc, clean.fmt);
+    Require(HashVtxLayout(dirty->desc, dirty->fmt) == base, "struct padding reached the layout hash");
+
+    const auto differs = [&](auto&& mutate, const char* message) {
+        Layout changed = clean;
+        mutate(changed);
+        Require(HashVtxLayout(changed.desc, changed.fmt) != base, message);
+    };
+    differs([](Layout& l) { l.desc[GX_VA_POS] = GX_INDEX16; }, "vertex descriptor change kept the hash");
+    differs([](Layout& l) { l.desc[GX_VA_TEX7] = GX_DIRECT; }, "last descriptor change kept the hash");
+    differs([](Layout& l) { l.fmt[0][GX_VA_POS].cnt = GX_POS_XY; }, "component count change kept the hash");
+    differs([](Layout& l) { l.fmt[3][GX_VA_CLR0].type = GX_RGBA8; }, "component type change kept the hash");
+    differs([](Layout& l) { l.fmt[7][GX_VA_TEX7].frac = 1; }, "fraction change kept the hash");
+    differs([](Layout& l) { l.fmt[1][GX_VA_POS].frac = 1; }, "format row change kept the hash");
+    // Values wider than a byte still count in full.
+    differs([](Layout& l) { l.desc[0] = static_cast<GXAttrType>(0x100); }, "wide descriptor value was truncated");
+    differs([](Layout& l) { l.fmt[0][0].type = static_cast<GXCompType>(0x100); }, "wide type value was truncated");
+}
+
 struct LegacyCache {
     std::unordered_map<uint64_t, Record> entries;
     size_t storedBytes = 0;
@@ -406,6 +455,7 @@ int main(int argc, char** argv) {
             Benchmarks();
         } else {
             EntryBudgetAndRecency();
+            HotSlotCollisionAndEviction();
             ByteBudgetAndReplacement();
             BytePressureSkipsEmptyRecords();
             AllocationFailurePreservesVictims();
@@ -415,6 +465,7 @@ int main(int argc, char** argv) {
             ClearAndPointerLifetime();
             LiveBytesStillInvalidateRetainedRecords();
             SourceRecordsSkipTheDigestUntilAWriteNotification();
+            LayoutHashCoversEveryScanFieldAndNoPadding();
             std::cout << "display-list scan cache tests passed\n";
         }
         return 0;

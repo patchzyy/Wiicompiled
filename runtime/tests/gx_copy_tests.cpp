@@ -344,5 +344,53 @@ TEST_P(GxCopyTest, DisplayCopyRetainsPresentationAndInlineRenderWorkerJoin) {
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
 }
 
+bool WaitForDrawDones(uint32_t count) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (g_drawDoneCallbacks.load() < count) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return g_drawDoneCallbacks.load() == count;
+}
+
+// The display-list cache hands Aurora its stored prompt-publish answer instead of a rescan.
+TEST_P(GxCopyTest, PromptPublishHintAppliesOnlyToTheNextCallOfItsList) {
+    if (GetParam()) {
+        GTEST_SKIP() << "drives Aurora's FIFO from the test thread";
+    }
+    alignas(32) std::array<u8, 64> drawDoneList{};
+    GXBeginDisplayList(drawDoneList.data(), static_cast<u32>(drawDoneList.size()));
+    GXSetDrawDone();
+    const u32 drawDoneSize = GXEndDisplayList();
+    alignas(32) std::array<u8, 64> plainList{};
+    GXBeginDisplayList(plainList.data(), static_cast<u32>(plainList.size()));
+    GXSetColorUpdate(GX_ENABLE);
+    const u32 plainSize = GXEndDisplayList();
+    ASSERT_TRUE(AuroraDisplayListNeedsPromptPublish(drawDoneList.data(), drawDoneSize));
+    ASSERT_FALSE(AuroraDisplayListNeedsPromptPublish(plainList.data(), plainSize));
+
+    // A hint for another list is ignored: the draw done still publishes at once.
+    AuroraHintDisplayListPromptPublish(plainList.data(), plainSize, false);
+    GXCallDisplayList(drawDoneList.data(), drawDoneSize);
+    ASSERT_TRUE(WaitForDrawDones(1));
+
+    // A hint for this list replaces the scan, so the list batches until the drain.
+    AuroraHintDisplayListPromptPublish(drawDoneList.data(), drawDoneSize, false);
+    GXCallDisplayList(drawDoneList.data(), drawDoneSize);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(g_drawDoneCallbacks.load(), 1u);
+    Drain();
+    EXPECT_EQ(g_drawDoneCallbacks.load(), 2u);
+
+    // Any call consumes the hint, so it cannot reach a later call of its list.
+    AuroraHintDisplayListPromptPublish(drawDoneList.data(), drawDoneSize, false);
+    GXCallDisplayList(plainList.data(), plainSize);
+    GXCallDisplayList(drawDoneList.data(), drawDoneSize);
+    EXPECT_TRUE(WaitForDrawDones(3));
+    Drain();
+}
+
 INSTANTIATE_TEST_SUITE_P(WorkerDisabledAndEnabled, GxCopyTest, ::testing::Bool());
 } // namespace

@@ -252,6 +252,12 @@ PPC_NATIVE_OVERRIDE(80172EB4, GX__EndDisplayList_80172eb4, uint32_t, (), ());
 // ============================================================================
 
 extern "C" void GX__Flush_8016e654() {
+    // EGG flushes right after GXCopyDisp. The frame end already handed the worker every command and
+    // nothing was recorded since, so this flush must not begin the next frame; pending dirty state
+    // goes out with that frame's first draw.
+    if (GxWorker::ShouldDefer() && g_auroraFrameBeginDeferred) {
+        return;
+    }
     GX_DEFER_CALL0(GX__Flush_8016e654);
     GXFlush();
 }

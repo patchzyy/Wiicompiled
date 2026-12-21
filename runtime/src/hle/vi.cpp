@@ -1,4 +1,5 @@
 #include "hle_stubs.h"
+#include "os/os_host_call.h"
 #include "memory.h"
 #include "abi_bridge.h"
 #include "guest_interrupt_context.h"
@@ -330,10 +331,17 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         // Process window events (but don't present - that happens in GXCopyDisp)
         UpdateAuroraAndProcessEvents();
 
-        // Start a new Aurora frame if one isn't already active
+        // Start a new Aurora frame if one isn't already active. A begin deferred behind the worker
+        // only waits for it here when a black present needs the frame.
         if (!g_auroraFrameActive.load(std::memory_order_acquire)) {
-            if (BeginAuroraFrame()) {
-                g_auroraFrameActive.store(true, std::memory_order_release);
+            if (g_auroraFrameBeginDeferred) {
+                if (isBlack) {
+                    BeginDeferredAuroraFrame();
+                } else {
+                    BeginDeferredAuroraFrameIfCaughtUp();
+                }
+            } else {
+                BeginAuroraFrame();
             }
         }
     }
@@ -430,6 +438,9 @@ bool VI_HLE_IsAdvancingRetrace() {
 // Advance every retrace whose interval has already elapsed. Safe to call from
 // busy loops (GX drawing, the scheduler's idle spin) to keep VBlank ticking.
 void VI_HLE_PollRetrace(CpuContext* ctx) {
+    // Idle time: begin a deferred frame as soon as the worker has finished the last one, so the
+    // worker's half of the begin overlaps the wait instead of the next draw.
+    BeginDeferredAuroraFrameIfCaughtUp();
     AdvanceDueRetraces(ctx, 8, true);
 }
 
@@ -459,6 +470,9 @@ void VI_HLE_ProcessRetracesDeferred(int maxToProcess) {
 }
 
 void VI_HLE_WaitForNextRetracePoll() {
+    if (OsHostCall::WaitForPendingCompletion()) {
+        return;
+    }
     Clock::time_point retraceDeadline;
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
@@ -592,6 +606,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     struct SequenceGuard {
         ~SequenceGuard() { s_presentSequenceActive.store(false, std::memory_order_release); }
     } sequenceGuard;
+    OsHostCall::OnPresent();
     const auto sequenceStart = Clock::now();
     Clock::time_point paceDeadline{};
     bool paceThisFrame = false;
@@ -654,7 +669,14 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     }
 
     const auto endFrameStart = Clock::now();
-    EndAuroraFrame();
+    // A paced present is GXCopyDisp's: the guest's next GXDrawDone is where it waits for the GPU.
+    const bool beginDeferred = EndAuroraFrame(/*deferSync=*/paceToRetrace);
+    // Pacing can run guest callbacks that record the next frame.
+    g_auroraFrameActive.store(false, std::memory_order_release);
+    g_auroraFrameHadWork.store(false, std::memory_order_release);
+    if (beginDeferred) {
+        DeferAuroraFrameBegin();
+    }
     timing.endFrameMs = std::chrono::duration<float, std::milli>(Clock::now() - endFrameStart).count();
     timing.paced = paceThisFrame;
     if (paceThisFrame) {
@@ -679,19 +701,20 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     }
     settings_overlay::AdvancePresentedFrame();
     PerfStats::OnFramePresented(timing);
-    g_auroraFrameActive.store(false, std::memory_order_release);
-    g_auroraFrameHadWork.store(false, std::memory_order_release);
     if (presentedXfb) {
         std::lock_guard<std::mutex> lock(g_viMutex);
         g_vi.hasValidXfb = false;
         g_vi.readyXfb = 0;
     }
-    // Pre-warm the next frame so subsequent GX work has a valid frame context.
-    {
-        UpdateAuroraAndProcessEvents();
-        if (BeginAuroraFrame()) {
-            g_auroraFrameActive.store(true, std::memory_order_release);
-        }
+    // Pre-warm the next frame so subsequent GX work has a valid frame context. While the worker is
+    // still finishing this one, the begin waits for the next GX work instead, but the surface policy
+    // (guest writes and callbacks) still runs here, outside any GX call. Armed first, so GX work those
+    // callbacks record still begins the frame ahead of it.
+    UpdateAuroraAndProcessEvents();
+    if (beginDeferred) {
+        ApplyPendingMkwDynamicAspectSurface();
+    } else if (!g_auroraFrameActive.load(std::memory_order_acquire)) {
+        BeginAuroraFrame();
     }
 }
 

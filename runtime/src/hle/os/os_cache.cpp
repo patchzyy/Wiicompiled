@@ -10,6 +10,7 @@
 #include "ppc_runtime.h"
 #include "runtime_log.h"
 #include "hle/gx/gx_internal.h"
+#include "os_host_call.h"
 
 // ============================================================================
 // Data cache maintenance (DCInvalidate/Flush/Store)
@@ -162,7 +163,7 @@ extern "C" void DCZeroRange_HLE_801a16e4(CpuContext* ctx)
     try {
         auto* dst = ::Memory::GetPointer(alignedAddr, alignedLen);
         std::memset(dst, 0, alignedLen);
-        GxNotifyGuestRamDmaWrite(alignedAddr, alignedLen);
+        OsHostCall::NotifyGuestRamDmaWrite(alignedAddr, alignedLen);
     } catch (const ::Memory::AccessViolation& e) {
         RT_LOG(RT_TAG_OS) << "DCZeroRange: memory access failed @0x" << std::hex << e.address()
                   << " len=0x" << alignedLen << std::dec << " (" << e.reason() << ")" << std::endl;
@@ -179,7 +180,7 @@ extern "C" void LCLoadBlocks_HLE_801a1894(CpuContext* ctx)
         // RAM->LC loads are DMA reads on console, but the destination range is
         // still a guest RAM alias as far as the runtime is concerned; notify it
         // the same way LCStoreBlocks below does.
-        GxNotifyGuestRamDmaWrite(dstAddr, len);
+        OsHostCall::NotifyGuestRamDmaWrite(dstAddr, len);
     }
 }
 
@@ -191,7 +192,7 @@ extern "C" void LCStoreBlocks_HLE_801a18b8(CpuContext* ctx)
     const uint32_t len = blocks * kCacheOpLineSize;
     if (CopyGuestRange(dstAddr, srcAddr, len, "LCStoreBlocks")) {
         // LC->RAM stores are DMA writes on console; no flush follows them.
-        GxNotifyGuestRamDmaWrite(dstAddr, len);
+        OsHostCall::NotifyGuestRamDmaWrite(dstAddr, len);
     }
 }
 
@@ -201,7 +202,7 @@ extern "C" uint32_t LCStoreData_HLE_801a18dc(CpuContext* ctx)
     const uint32_t srcAddr = static_cast<uint32_t>(ctx->gpr[4]);
     const uint32_t len = static_cast<uint32_t>(ctx->gpr[5]);
     if (CopyGuestRange(dstAddr, srcAddr, len, "LCStoreData") && len != 0) {
-        GxNotifyGuestRamDmaWrite(dstAddr, len);
+        OsHostCall::NotifyGuestRamDmaWrite(dstAddr, len);
     }
 
     const uint32_t pagesQueued = len == 0 ? 0u : ((len + kLcOpPageSize - 1u) / kLcOpPageSize);

@@ -35,6 +35,12 @@ PPC_NATIVE_OVERRIDE_VOID(8016ed94, GX__FinishInterruptHandler_8016ed94, (), ());
 
 extern "C" void GX__DrawDone_8016eab0() {
     VI_HLE_NoteDrawThread();
+    if (GxWorker::ShouldDefer() && g_auroraFrameBeginDeferred) {
+        // Drain the copy before starting the next frame. Keep the normal
+        // draw-done token and callback even when the frame ended early.
+        GxWorker::Sync(PerfStats::WaitSite::GXDrawDone);
+        BeginDeferredAuroraFrame();
+    }
     GX_SYNC_INLINE(PerfStats::WaitSite::GXDrawDone);
     try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
     GXDrawDone(); GX__FinishInterruptHandler_8016ed94();

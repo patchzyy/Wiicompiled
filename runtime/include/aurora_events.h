@@ -147,14 +147,42 @@ inline void ApplyPendingMkwDynamicAspectSurface() {
     UpdateMkwDynamicAspectSurface(surfaceWidth, surfaceHeight);
 }
 
+extern std::atomic_bool g_auroraFrameActive;
 void GxWorkerBeginFrame();
 void GxWorkerEndFrame(AuroraImguiFrame* imgui);
 void SetAuroraFrameGxBegun(bool begun);
 
+// Set by a frame end that left the GX worker finishing the frame: the next frame begins (and joins
+// the worker) only once the game records GX work, calls GXDrawDone, or idles with the worker done.
+// The surface policy was already applied at the frame end. Game thread only.
+inline bool g_auroraFrameBeginDeferred = false;
+// Begins the deferred frame, if any.
+void BeginDeferredAuroraFrame();
+// The same, from inside the GX call about to record the frame's first work.
+void BeginDeferredAuroraFrameBeforeRecord();
+// Begins a deferred frame only if that cannot wait on the worker.
+inline void BeginDeferredAuroraFrameIfCaughtUp() {
+    if (GxWorker::ShouldDefer() && g_auroraFrameBeginDeferred && GxWorker::CaughtUp()) {
+        BeginDeferredAuroraFrame();
+    }
+}
+
 inline bool BeginAuroraFrame() {
-    if (GxWorker::ShouldDefer()) {
-        // The window half can touch the surface and render targets the worker draws into.
+    // Any begin resumes a deferred one, whose frame end already applied the surface policy.
+    const bool applySurface = !g_auroraFrameBeginDeferred;
+    const bool deferredWorker = GxWorker::ShouldDefer();
+    if (deferredWorker) {
+        // A guest callback can start the deferred frame during this wait.
         GxWorker::Sync(PerfStats::WaitSite::BeginFrameSync);
+        if (g_auroraFrameActive.load(std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    if (g_auroraFrameBeginDeferred) {
+        g_auroraFrameBeginDeferred = false;
+        GxWorker::SetBeforeNextRecord(nullptr);
+    }
+    if (deferredWorker) {
         bool begun = false;
         {
             PerfStats::WaitScope wait;
@@ -164,28 +192,48 @@ inline bool BeginAuroraFrame() {
             return false;
         }
         GxWorker::Submit([] { GxWorkerBeginFrame(); });
-        ApplyPendingMkwDynamicAspectSurface();
+        g_auroraFrameActive.store(true, std::memory_order_release);
+        if (applySurface) {
+            ApplyPendingMkwDynamicAspectSurface();
+        }
         return true;
     }
     if (!aurora_begin_frame()) {
         return false;
     }
     SetAuroraFrameGxBegun(true);
-    ApplyPendingMkwDynamicAspectSurface();
+    g_auroraFrameActive.store(true, std::memory_order_release);
+    if (applySurface) {
+        ApplyPendingMkwDynamicAspectSurface();
+    }
     return true;
 }
 
-// Ends the frame; with the GX worker, the game thread joins it here so the next frame never
-// overlaps guest memory the worker may still read.
-inline void EndAuroraFrame() {
+// Ends the frame. With the GX worker, the game thread joins it here so the next frame never overlaps
+// guest memory the worker may still read, unless deferSync: the worker then finishes the frame while
+// the game runs, the way the GPU still drains the FIFO after GXCopyDisp until the guest's next
+// GXDrawDone. The caller must then defer the next begin (DeferAuroraFrameBegin). Returns whether the
+// join was deferred.
+inline bool EndAuroraFrame(bool deferSync = false) {
     if (GxWorker::ShouldDefer()) {
         AuroraImguiFrame* imgui = aurora_end_frame_window();
         GxWorker::Submit([imgui] { GxWorkerEndFrame(imgui); });
+        if (deferSync) {
+            GxWorker::Kick();
+            return true;
+        }
         GxWorker::Sync(PerfStats::WaitSite::EndFrameSync);
-        return;
+        return false;
     }
     aurora_end_frame();
     SetAuroraFrameGxBegun(false);
+    return false;
+}
+
+// Leaves the next begin to the first GX work recorded, BeginDeferredAuroraFrame, or any other begin.
+inline void DeferAuroraFrameBegin() {
+    g_auroraFrameBeginDeferred = true;
+    GxWorker::SetBeforeNextRecord(BeginDeferredAuroraFrameBeforeRecord);
 }
 
 // Poll Aurora events and update cached window/framebuffer dimensions.

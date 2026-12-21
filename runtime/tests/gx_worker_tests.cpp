@@ -1,5 +1,6 @@
 #define MKW_GX_WORKER_TESTING 1
 #include "../src/hle/gx/gx_worker.cpp"
+#include "aurora_events.h"
 
 #include <gtest/gtest.h>
 
@@ -7,6 +8,17 @@
 #include <functional>
 #include <stdexcept>
 #include <vector>
+
+std::atomic_bool g_auroraFrameActive{false};
+static unsigned g_windowBegins = 0;
+static unsigned g_gxBegins = 0;
+extern "C" bool aurora_begin_frame_window() { ++g_windowBegins; return true; }
+extern "C" bool aurora_begin_frame() { std::abort(); }
+
+void UpdateMkwDynamicAspectSurface(uint32_t, uint32_t) { std::abort(); }
+void SetAuroraFrameGxBegun(bool) { std::abort(); }
+void GxWorkerBeginFrame() { ++g_gxBegins; }
+void BeginDeferredAuroraFrameBeforeRecord() { EXPECT_TRUE(BeginAuroraFrame()); }
 
 namespace PerfStats {
 bool g_testEnabled = false;
@@ -110,6 +122,29 @@ TEST(GxWorkerLayout, SharedRingStateKeepsItsOwnCacheLines) {
     EXPECT_EQ(&GxWorker::detail::g_active, &flags.active);
     EXPECT_EQ(&GxWorker::g_tail, &s.tail);
     EXPECT_EQ(&GxWorker::g_headMutex, &s.headMutex);
+}
+
+TEST_F(GxWorkerTest, GuestRecordDuringDeferredJoinBeginsFrameOnce) {
+    Gate gate;
+    GxWorker::Submit([&] { gate.Block(); });
+    GxWorker::Kick();
+    ASSERT_TRUE(gate.WaitEntered());
+    DeferAuroraFrameBegin();
+    g_windowBegins = g_gxBegins = 0;
+    bool ran = false;
+    g_service = [&] {
+        GxWorker::SetWaitCallback(nullptr);
+        gate.Open();
+        GxWorker::Submit([&] { ran = g_gxBegins == 1; });
+    };
+    GxWorker::SetWaitCallback(ServiceWait);
+    EXPECT_TRUE(BeginAuroraFrame());
+    GxWorker::Sync();
+    EXPECT_TRUE(ran);
+    EXPECT_EQ(g_windowBegins, 1u);
+    EXPECT_EQ(g_gxBegins, 1u);
+    EXPECT_FALSE(g_auroraFrameBeginDeferred);
+    g_auroraFrameActive = false;
 }
 
 TEST_F(GxWorkerTest, DoesNotNotifyBeforeTheRequestedTail) {
@@ -432,6 +467,96 @@ TEST_F(GxWorkerTest, FifoKeepsOrderAcrossFlushesAndLargeBursts) {
     }
     GxWorker::Sync();
     EXPECT_EQ(g_fifoReplay, expected);
+}
+
+std::vector<int> g_recordOrder;
+uint32_t g_beforeRecordRuns = 0;
+
+void RecordAheadOfTheNextRecord() {
+    ++g_beforeRecordRuns;
+    // The hook may record work itself; it lands ahead of the record that triggered it.
+    GxWorker::Submit([] { g_recordOrder.push_back(0); });
+}
+
+TEST_F(GxWorkerTest, BeforeNextRecordRunsOnceAheadOfTheNextSubmit) {
+    g_recordOrder.clear();
+    g_beforeRecordRuns = 0;
+    GxWorker::SetBeforeNextRecord(RecordAheadOfTheNextRecord);
+    EXPECT_TRUE(GxWorker::BeforeNextRecordPending());
+    GxWorker::Submit([] { g_recordOrder.push_back(1); });
+    GxWorker::Submit([] { g_recordOrder.push_back(2); });
+    GxWorker::Sync();
+    EXPECT_EQ(g_beforeRecordRuns, 1u);
+    EXPECT_FALSE(GxWorker::BeforeNextRecordPending());
+    EXPECT_EQ(g_recordOrder, (std::vector<int>{0, 1, 2}));
+}
+
+TEST_F(GxWorkerTest, BeforeNextRecordRunsAheadOfTheFirstFifoWriteOnly) {
+    g_recordOrder.clear();
+    g_beforeRecordRuns = 0;
+    GxWorker::SetBeforeNextRecord(RecordAheadOfTheNextRecord);
+    GxWorker::FifoWrite(0x61, 1);
+    GxWorker::FifoWrite(0x12345678, 4);
+    const std::array<uint8_t, 2> burst{7, 8};
+    GxWorker::FifoBurst(burst.data(), burst.size());
+    GxWorker::Submit([] { g_recordOrder.push_back(static_cast<int>(g_fifoReplay.size())); });
+    GxWorker::Sync();
+    EXPECT_EQ(g_beforeRecordRuns, 1u);
+    // The hook's record ran before any FIFO byte was replayed.
+    EXPECT_EQ(g_recordOrder, (std::vector<int>{0, 4}));
+    EXPECT_EQ(g_fifoReplay, (std::vector<std::pair<uint32_t, uint32_t>>{{0x61, 1}, {0x12345678, 4}, {7, 1}, {8, 1}}));
+}
+
+TEST_F(GxWorkerTest, InlineWorkAndSyncDoNotRunBeforeNextRecord) {
+    g_beforeRecordRuns = 0;
+    g_recordOrder.clear();
+    GxWorker::SetBeforeNextRecord(RecordAheadOfTheNextRecord);
+    GxWorker::Sync();
+    {
+        GxWorker::InlineScope scope;
+        GxWorker::Run([] {});
+    }
+    GxWorker::Kick();
+    EXPECT_EQ(g_beforeRecordRuns, 0u);
+    EXPECT_TRUE(GxWorker::BeforeNextRecordPending());
+    GxWorker::SetBeforeNextRecord(nullptr);
+    GxWorker::Submit([] {});
+    GxWorker::Sync();
+    EXPECT_EQ(g_beforeRecordRuns, 0u);
+}
+
+TEST_F(GxWorkerTest, StopDropsAPendingBeforeNextRecord) {
+    g_beforeRecordRuns = 0;
+    GxWorker::SetBeforeNextRecord(RecordAheadOfTheNextRecord);
+    GxWorker::Stop();
+    EXPECT_FALSE(GxWorker::BeforeNextRecordPending());
+    EXPECT_EQ(g_beforeRecordRuns, 0u);
+    GxWorker::Start();
+}
+
+TEST_F(GxWorkerTest, KickStartsTheWorkerWithoutWaitingAndCaughtUpNeverWaits) {
+    Gate gate;
+    GxWorker::Sync();
+    EXPECT_TRUE(GxWorker::CaughtUp());
+    const uint64_t before = GxWorker::RecordPosition();
+    GxWorker::Submit([&] { gate.Block(); });
+    EXPECT_GT(GxWorker::RecordPosition(), before);
+    // A small record stays below the publish batch until something hands it over.
+    GxWorker::Kick();
+    if (!gate.WaitEntered()) {
+        gate.Open();
+        GxWorker::Sync();
+        FAIL() << "Kick did not hand the record to the worker";
+    }
+    EXPECT_FALSE(GxWorker::CaughtUp());
+    gate.Open();
+    EXPECT_TRUE(WaitUntil([] { return GxWorker::CaughtUp(); }));
+    const uint64_t fifoBefore = GxWorker::RecordPosition();
+    GxWorker::FifoWrite(0x61, 1);
+    EXPECT_GT(GxWorker::RecordPosition(), fifoBefore);
+    EXPECT_FALSE(GxWorker::CaughtUp());
+    GxWorker::Sync();
+    EXPECT_TRUE(GxWorker::CaughtUp());
 }
 
 TEST_F(GxWorkerTest, ThrowingCommandsStillCompleteTheirRecordAndReleaseTheirPayload) {

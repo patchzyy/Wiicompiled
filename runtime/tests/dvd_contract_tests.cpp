@@ -1,5 +1,7 @@
 #include "hle/dvd_contract.h"
+#include "hle/dvd_stream_cache.h"
 
+#include <future>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -110,6 +112,45 @@ void PlacedFilesKeepTheirOffsets() {
     Require(Start(files[2]) == 0x4060, "an empty file did not get its own extent");
     Require(Start(files[3]) == 0x4080, "synthetic extents are not packed");
 }
+#ifdef _WIN32
+void StreamViewsSurviveEviction() {
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("mkw-dvd-stream-" + std::to_string(GetCurrentProcessId()));
+    Require(std::filesystem::create_directory(root), "cannot create stream fixture");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } cleanup{root};
+    const auto first = root / "0.thp";
+    DvdReadContract::StreamCache cache;
+    Require(!cache.Read(first, 4, 0, 4), "missing stream accepted");
+    std::ofstream(first, std::ios::binary) << "abcd";
+    Require(!cache.Read(first, 5, 0, 4), "truncated stream accepted");
+    Require(!cache.Read(first, 4, 3, 2), "short range accepted");
+    Require(!cache.Read(first, 4, UINT32_MAX, 2), "wrapping range accepted");
+    auto view = cache.Read(first, 4, 1, 3);
+    Require(view && *view == 'b' && view.get()[2] == 'd', "wrong stream range");
+    auto hit = cache.Read(first, 4, 2, 1);
+    Require(hit.get() == view.get() + 1, "cache miss for the same file");
+    auto reader = std::async(std::launch::async, [&] {
+        for (int i = 1; i <= 10; ++i) {
+            const auto path = root / (std::to_string(i) + ".thp");
+            std::ofstream(path, std::ios::binary) << "efgh";
+            auto next = cache.Read(path, 4, 0, 4);
+            Require(next && *next == 'e', "wrong stream after eviction");
+        }
+    });
+    reader.get();
+    Require(*view == 'b', "eviction invalidated an active read");
+    hit.reset();
+    view.reset();
+    Require(std::filesystem::remove(first), "evicted handle was retained");
+    Require(!cache.Read(first, 4, 0, 4), "removed stream still readable");
+}
+#endif
 } // namespace
 
 int main() {
@@ -127,6 +168,9 @@ int main() {
     run("content past the address space", ContentPastTheAddressSpaceStillBoots);
     run("filled space", FilledSpaceLeavesRoomForMinimalExtents);
     run("placed files", PlacedFilesKeepTheirOffsets);
+#ifdef _WIN32
+    run("stream cache", StreamViewsSurviveEviction);
+#endif
     if (failures == 0) std::cout << "dvd contract tests passed\n";
     return failures == 0 ? 0 : 1;
 }

@@ -2,6 +2,8 @@
 #include "fiber_manager.h"
 #include "guest_function_imports.h"
 #include "hle/os/os_internal.h"
+#include "hle/os/os_host_call.h"
+#include <thread>
 #include "hle_stubs.h"
 #include "memory_slow_test_support.h"
 
@@ -173,6 +175,73 @@ struct Fixture {
         g_currentCpuContext = nullptr;
     }
 };
+
+std::atomic<bool> g_callEntered{false};
+std::atomic<bool> g_releaseCall{false};
+uint32_t g_parkSp = 0;
+uint32_t g_dmaBytes = 0;
+std::thread::id g_guestId;
+
+void HostEntry(CpuContext* cpu)
+{
+    CHECK(std::this_thread::get_id() != g_guestId);
+    CHECK(TryGetCpuContext() == cpu);
+    CHECK(cpu != &g_cpu);
+    CHECK(cpu->gpr[1] == g_parkSp);
+    OsHostCall::NotifyGuestRamDmaWrite(kOutput, 16);
+    OsHostCall::NotifyGuestRamDmaWrite(kOutput + 16, 16);
+    g_callEntered.store(true);
+    while (!g_releaseCall.load()) std::this_thread::yield();
+    cpu->gpr[3] = kExitValue;
+}
+
+void HostCaller(CpuContext* cpu)
+{
+    g_parkSp = cpu->gpr[1];
+    CHECK(!OsHostCall::Run(cpu, kEntry, HostEntry, 512));
+    CHECK(cpu->gpr[1] == g_parkSp);
+    Memory::Write32(kWorker + 0x304, g_parkSp);
+    Memory::Write32(kWorker + 0x308, g_parkSp - 4096);
+    CHECK(OsHostCall::Run(cpu, kEntry, HostEntry, 512));
+    CHECK(cpu->gpr[1] == g_parkSp);
+    CHECK(cpu->gpr[3] == kExitValue);
+    CHECK(g_dmaBytes == 32);
+    g_stage = 1;
+}
+
+void TestHostCall(bool cancel)
+{
+    Fixture fixture;
+    g_guestId = std::this_thread::get_id();
+    g_callEntered.store(false);
+    g_releaseCall.store(false);
+    g_dmaBytes = 0;
+    Register(kEntry, HostCaller);
+    Create(kWorker, kEntry, 0, 3);
+    Enqueue(kMain);
+    Switch(kWorker, &g_cpu);
+    while (!g_callEntered.load()) std::this_thread::yield();
+    CHECK(g_stage == 0 && g_dmaBytes == 0);
+    CHECK(Memory::Read32(kWorker + kThreadSuspendOffset) == 1);
+    OsHostCall::OnPresent();
+    CHECK(OsHostCall::WaitForPendingCompletion());
+    g_releaseCall.store(true);
+    if (cancel) {
+        g_cpu.gpr[3] = kWorker;
+        OSCancelThread_HLE_801aa1d4(&g_cpu);
+        CHECK(g_stage == 0);
+    } else {
+        while (!g_stage) {
+            OsHostCall::ResumeCompleted(&g_cpu);
+            std::this_thread::yield();
+        }
+    }
+    CHECK(Manager::IsTerminated(kWorker));
+    CHECK(g_dmaBytes == 32);
+    CHECK(!OsHostCall::WaitForPendingCompletion());
+    CHECK(g_cpu.gpr[1] == 0x80100000);
+    g_parkSp = 0;
+}
 
 void ScratchWorker(CpuContext* cpu)
 {
@@ -784,11 +853,27 @@ void MemoryInline::Write32Slow(uint32_t address, uint32_t value)
 
 namespace OsHleInternal {
 std::atomic<bool> g_interrupts_enabled{true};
-bool ProcessSleepTimers(CpuContext*) { return false; }
+bool ProcessSleepTimers(CpuContext* cpu)
+{
+    if (g_parkSp && Memory::Read32(kOSRunningContextAddr) == kWorker &&
+        Memory::Read32(kWorker + kThreadSuspendOffset)) {
+        CHECK(GetPersistentCpuContext().gpr[1] <= g_parkSp - 512);
+        CHECK(TryGetCpuContext()->gpr[1] <= g_parkSp - 512);
+    }
+    OsHostCall::ResumeCompleted(cpu);
+    return false;
+}
 bool ProcessAlarmQueue(CpuContext*, int) { return false; }
 void CancelSleepTimer(uint32_t) {}
 void ClearOutstandingPark(uint32_t) {}
 } // namespace OsHleInternal
+
+extern "C" void GxNotifyGuestRamDmaWrite(uint32_t address, uint32_t size)
+{
+    CHECK(std::this_thread::get_id() == g_guestId);
+    CHECK(address == kOutput);
+    g_dmaBytes += size;
+}
 
 bool OS_HLE_InterruptsEnabled() noexcept { return g_interrupts_enabled.load(); }
 void OS_HLE_RestoreInterruptMirror(bool enabled) noexcept { g_interrupts_enabled.store(enabled); }
@@ -848,4 +933,7 @@ int main()
     TestDisabledSchedulerFallback(false);
     TestDisabledSchedulerFallback(true);
     TestNullAmbientAndSameFiber();
+    TestHostCall(true);
+    TestHostCall(false);
+    OsHostCall::Shutdown();
 }

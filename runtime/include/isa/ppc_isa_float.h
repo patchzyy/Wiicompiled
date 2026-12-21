@@ -146,7 +146,7 @@ inline PpcPairVec PpcNegPairInline(PpcPairVec value)
 #if defined(__x86_64__)
     value = _mm_xor_ps(value, _mm_set1_ps(-0.0f));
     // Keep the sign change before a later multiply, including under directed rounding.
-    __asm__("" : "+x"(value));
+    __asm__("" : "+v"(value));
 #elif defined(__aarch64__)
     value = vneg_f32(value);
     __asm__("" : "+w"(value));
@@ -529,7 +529,7 @@ template <typename T>
 MKW_PPC_FORCE_INLINE T PpcFpModeOperandInline(T value)
 {
 #if defined(__x86_64__)
-    __asm__ __volatile__("" : "+x"(value));
+    __asm__ __volatile__("" : "+v"(value));
 #elif defined(__aarch64__)
     __asm__ __volatile__("" : "+w"(value));
 #endif
@@ -820,14 +820,21 @@ inline PpcPairVec PpcResolveNanLanes3Inline(
 }
 #endif // defined(__aarch64__)
 
+// Pin commutative operands in guest order for NaN payload selection. A shorter
+// VEX encoding can otherwise make the assembler exchange the sources.
+#if defined(__AVX512VL__)
+#define MKW_PPC_ORDERED_ENCODING "%{evex%} "
+#else
+#define MKW_PPC_ORDERED_ENCODING "%{vex3%} "
+#endif
+
 // MXCSR can change between operations with identical operands.
 inline PpcPairVec PpcMulPairInline(PpcPairVec lhs, PpcPairVec rhs)
 {
 #if defined(__x86_64__)
-    // Force VEX3 so the assembler cannot swap operands to shorten the encoding.
 #if defined(__AVX__)
     PpcPairVec result;
-    __asm__ __volatile__("%{vex3%} vmulps {%2, %1, %0|%0, %1, %2}" : "=x"(result) : "x"(lhs), "x"(rhs));
+    __asm__ __volatile__(MKW_PPC_ORDERED_ENCODING "vmulps {%2, %1, %0|%0, %1, %2}" : "=v"(result) : "v"(lhs), "v"(rhs));
     return result;
 #else
     __asm__ __volatile__("mulps {%1, %0|%0, %1}" : "+x"(lhs) : "x"(rhs));
@@ -858,10 +865,10 @@ inline PpcPairVec PpcFusedPairAsmInline(PpcPairVec a, PpcPairVec multiplier, Ppc
 {
     if constexpr (Subtract) {
         __asm__ __volatile__("vfmsub231ps {%2, %1, %0|%0, %1, %2}"
-                             : "+x"(result) : "x"(a), "x"(multiplier));
+                             : "+v"(result) : "v"(a), "v"(multiplier));
     } else {
         __asm__ __volatile__("vfmadd231ps {%2, %1, %0|%0, %1, %2}"
-                             : "+x"(result) : "x"(a), "x"(multiplier));
+                             : "+v"(result) : "v"(a), "v"(multiplier));
     }
     return result;
 }
@@ -961,10 +968,10 @@ inline PpcPairVec PpcFmaddBroadcastInline(PpcPairVec a, PpcPairVec pair, PpcPair
     const float multiplier = _mm_cvtss_f32(c);
     if (__builtin_isunordered(multiplier, multiplier)) [[unlikely]] {
         __asm__ __volatile__("vfmadd213ps {%2, %1, %0|%0, %1, %2}"
-                             : "+x"(b) : "x"(a), "x"(c));
+                             : "+v"(b) : "v"(a), "v"(c));
     } else {
         __asm__ __volatile__("vfmadd231ps {%2, %1, %0|%0, %1, %2}"
-                             : "+x"(b) : "x"(a), "x"(c));
+                             : "+v"(b) : "v"(a), "v"(c));
     }
     return b;
 #else
@@ -1092,10 +1099,9 @@ inline double PPC_PsMerge11Inline(double aValue, double bValue)
 inline PpcPairVec PpcAddPairInline(PpcPairVec lhs, PpcPairVec rhs)
 {
 #if defined(__x86_64__)
-    // Force VEX3 so the assembler cannot swap operands to shorten the encoding.
 #if defined(__AVX__)
     PpcPairVec result;
-    __asm__ __volatile__("%{vex3%} vaddps {%2, %1, %0|%0, %1, %2}" : "=x"(result) : "x"(lhs), "x"(rhs));
+    __asm__ __volatile__(MKW_PPC_ORDERED_ENCODING "vaddps {%2, %1, %0|%0, %1, %2}" : "=v"(result) : "v"(lhs), "v"(rhs));
     return result;
 #else
     __asm__ __volatile__("addps {%1, %0|%0, %1}" : "+x"(lhs) : "x"(rhs));
@@ -1109,12 +1115,14 @@ inline PpcPairVec PpcAddPairInline(PpcPairVec lhs, PpcPairVec rhs)
 #endif
 }
 
+#undef MKW_PPC_ORDERED_ENCODING
+
 inline PpcPairVec PpcSubPairInline(PpcPairVec lhs, PpcPairVec rhs)
 {
 #if defined(__x86_64__)
 #if defined(__AVX__)
     PpcPairVec result;
-    __asm__ __volatile__("vsubps {%2, %1, %0|%0, %1, %2}" : "=x"(result) : "x"(lhs), "x"(rhs));
+    __asm__ __volatile__("vsubps {%2, %1, %0|%0, %1, %2}" : "=v"(result) : "v"(lhs), "v"(rhs));
     return result;
 #else
     __asm__ __volatile__("subps {%1, %0|%0, %1}" : "+x"(lhs) : "x"(rhs));
@@ -1133,7 +1141,7 @@ inline PpcPairVec PpcDivPairInline(PpcPairVec lhs, PpcPairVec rhs)
 #if defined(__x86_64__)
 #if defined(__AVX__)
     PpcPairVec result;
-    __asm__ __volatile__("vdivps {%2, %1, %0|%0, %1, %2}" : "=x"(result) : "x"(lhs), "x"(rhs));
+    __asm__ __volatile__("vdivps {%2, %1, %0|%0, %1, %2}" : "=v"(result) : "v"(lhs), "v"(rhs));
     return result;
 #else
     __asm__ __volatile__("divps {%1, %0|%0, %1}" : "+x"(lhs) : "x"(rhs));
