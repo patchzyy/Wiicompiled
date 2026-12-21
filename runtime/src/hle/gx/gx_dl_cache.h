@@ -32,20 +32,19 @@ public:
     static constexpr size_t kMaxEvictionsPerStore = 64;
 
     BoundedCache(size_t maxEntries, size_t maxBytes)
-        : m_maxEntries(maxEntries), m_maxBytes(maxBytes) {}
+        : m_maxEntries(maxEntries), m_maxBytes(maxBytes) { m_hot.fill(m_entries.end()); }
     BoundedCache(const BoundedCache&) = delete;
     BoundedCache& operator=(const BoundedCache&) = delete;
 
     Value* Find(uint64_t key) {
-        const auto it = m_index.find(key);
-        return it == m_index.end() ? nullptr : &it->second->value;
+        const auto entry = Lookup(key);
+        return entry == m_entries.end() ? nullptr : &entry->value;
     }
 
     // Only validated hits refresh recency.
     void Touch(uint64_t key) {
-        const auto it = m_index.find(key);
-        if (it != m_index.end() && it->second != m_entries.begin()) {
-            const auto entry = it->second;
+        const auto entry = Lookup(key);
+        if (entry != m_entries.end() && entry != m_entries.begin()) {
             UnlinkByteEntry(*entry);
             LinkByteEntry(*entry);
             m_entries.splice(m_entries.begin(), m_entries, entry);
@@ -111,6 +110,7 @@ public:
     void Clear() {
         m_index.clear();
         m_entries.clear();
+        m_hot.fill(m_entries.end());
         m_newestByteEntry = nullptr;
         m_oldestByteEntry = nullptr;
         m_storedBytes = 0;
@@ -120,6 +120,16 @@ public:
     size_t StoredBytes() const { return m_storedBytes; }
 
 private:
+    // Stable list iterators let validated hits and their recency updates skip
+    // the hash table. A collision only displaces the shortcut.
+    Iterator Lookup(uint64_t key) {
+        auto& slot = m_hot[key % m_hot.size()];
+        if (slot != m_entries.end() && slot->key == key) return slot;
+        const auto found = m_index.find(key);
+        if (found == m_index.end()) return m_entries.end();
+        return slot = found->second;
+    }
+
     void LinkByteEntry(Entry& entry) {
         if (entry.bytes == 0) return;
         entry.newerBytes = nullptr;
@@ -153,6 +163,8 @@ private:
         m_storedBytes -= entry.bytes;
         const auto found = m_index.find(entry.key);
         const auto position = found->second;
+        auto& slot = m_hot[entry.key % m_hot.size()];
+        if (slot == position) slot = m_entries.end();
         m_index.erase(found);
         m_entries.erase(position);
     }
@@ -160,6 +172,7 @@ private:
     size_t m_maxEntries;
     size_t m_maxBytes;
     Entries m_entries;
+    std::array<Iterator, 4096> m_hot;
     std::unordered_map<uint64_t, Iterator> m_index;
     Entry* m_newestByteEntry = nullptr;
     Entry* m_oldestByteEntry = nullptr;
@@ -167,6 +180,29 @@ private:
 };
 
 inline constexpr uint32_t kMaxSourceBytes = 64u * 1024u;
+
+// Key of the vertex layout a display-list scan decodes with. Fields are packed one by one so struct
+// padding never reaches the hash.
+inline uint64_t HashVtxLayout(const GXAttrType (&vtxDesc)[26], const VtxAttrFmt (&vtxAttrFmt)[8][26]) {
+    constexpr size_t kFmtBytes = 2 * sizeof(uint32_t) + 1;
+    std::array<uint8_t, 26 * sizeof(uint32_t) + 8 * 26 * kFmtBytes> bytes;
+    uint8_t* out = bytes.data();
+    const auto put32 = [&out](uint32_t value) {
+        std::memcpy(out, &value, sizeof(value));
+        out += sizeof(value);
+    };
+    for (const GXAttrType type : vtxDesc) {
+        put32(static_cast<uint32_t>(type));
+    }
+    for (const auto& row : vtxAttrFmt) {
+        for (const VtxAttrFmt& fmt : row) {
+            put32(static_cast<uint32_t>(fmt.cnt));
+            put32(static_cast<uint32_t>(fmt.type));
+            *out++ = fmt.frac;
+        }
+    }
+    return XXH3_64bits(bytes.data(), bytes.size());
+}
 
 class DisplayListBytes {
 public:
