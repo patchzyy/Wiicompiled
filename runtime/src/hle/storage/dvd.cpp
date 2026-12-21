@@ -1,6 +1,7 @@
 #include "hle_stubs.h"
 #include "isa/big_endian.h"
 #include "hle/dvd_contract.h"
+#include "hle/dvd_stream_cache.h"
 #include "hle/runtime_parse_helpers.h"
 #include "memory.h"
 
@@ -71,6 +72,7 @@ struct DVDFileEntry {
     uint32_t size;
     uint32_t discOffsetWords = 0;
     bool isDirectory = false;
+    bool discStream = false;
 };
 
 struct FstFileEntry {
@@ -122,6 +124,25 @@ static void CopyToGuestAsDma(uint32_t dest, const uint8_t* data, size_t size) {
         done += chunk;
     }
     GxNotifyGuestRamDmaWrite(dest, static_cast<uint32_t>(size));
+}
+
+static bool ReadToGuest(const DVDFileEntry& entry, uint32_t offset, uint32_t length,
+                        uint32_t dest, DvdReadContract::HostReadFailure& failure) {
+#ifdef _WIN32
+    if (entry.discStream) {
+        static DvdReadContract::StreamCache cache;
+        if (auto view = cache.Read(entry.hostPath, entry.size, offset, length)) {
+            CopyToGuestAsDma(dest, view.get(), length);
+            return true;
+        }
+    }
+#endif
+    std::vector<uint8_t> bytes;
+    if (!DvdReadContract::ReadExact(entry.hostPath, offset, length, bytes, failure)) {
+        return false;
+    }
+    CopyToGuestAsDma(dest, bytes.data(), length);
+    return true;
 }
 
 // Host path strings only ever leave this module as UTF-8 display text.
@@ -642,7 +663,7 @@ static fs::path ResolveDvdMappedHostPath(const std::string& dvdPath, const fs::p
     FailDvd("dvd_fst", "DVD file table is unavailable", reason);
 }
 
-static void BuildAndPublishRuntimeFst() {
+static void BuildAndPublishRuntimeFst(size_t vanillaEntryCount) {
     // Preserve real disc offsets where a runtime entry replaces a file from the
     // extracted image. Created Riivolution paths have no physical disc extent;
     // they are opened by their shared FST/SDK entry number instead.
@@ -683,8 +704,12 @@ static void BuildAndPublishRuntimeFst() {
     std::vector<DVDFileEntry> indexedEntries;
     indexedEntries.reserve(image.entries.size());
     for (const DvdFstContract::IndexedEntry& entry : image.entries) {
+        // Keep overlay files replaceable while the game is running.
+        const auto key = NormalizePath(entry.dvdPath);
+        const bool discStream = !entry.isDirectory && (key.ends_with(".thp") || key.ends_with(".brstm")) &&
+                                static_cast<size_t>(g_pathToEntry.at(key)) < vanillaEntryCount;
         indexedEntries.push_back({entry.hostPath, entry.dvdPath, entry.size,
-                                  entry.discOffsetWords, entry.isDirectory});
+                                  entry.discOffsetWords, entry.isDirectory, discStream});
     }
     g_fileEntries = std::move(indexedEntries);
     g_pathToEntry = std::move(image.pathToEntry);
@@ -853,7 +878,7 @@ extern "C" void DVDInit_8015EA1C()
 
     // Load FST mapping so real files keep their physical disc extents.
     LoadFstIndex();
-    BuildAndPublishRuntimeFst();
+    BuildAndPublishRuntimeFst(vanillaEntryCount);
 
     // Initialize the translated DVD filesystem so it can use the published FST.
     const uint32_t kDvdFsInitAddress = MKW_GADDR(8015DF1C);
@@ -918,14 +943,11 @@ extern "C" int32_t DVDReadPrio_8015E834(uint32_t fileInfoPtr, uint32_t bufferPtr
                             "DVD read destination is outside guest memory");
     }
 
-    std::vector<uint8_t> tempBuf;
     DvdReadContract::HostReadFailure failure;
-    if (!DvdReadContract::ReadExact(entry.hostPath, uOffset, uLength, tempBuf, failure)) {
+    if (!ReadToGuest(entry, uOffset, uLength, bufferPtr, failure)) {
         return DvdReadFatal(fileInfoPtr, HostPathText(entry.hostPath), offset, uLength,
                             DvdReadContract::Describe(failure));
     }
-
-    CopyToGuestAsDma(bufferPtr, tempBuf.data(), uLength);
 
     Memory::Write32(fileInfoPtr + DVD_CB_OFFSET_TRANSFERRED, uLength);
     Memory::Write32(fileInfoPtr + DVD_CB_OFFSET_STATE, DVD_STATE_END);
@@ -985,19 +1007,13 @@ extern "C" int32_t DVD__ReadAbsAsyncPrio_HLE_801628cc(uint32_t cmdBlockPtr,
                                      readInfo.fileOffset, requestedLength,
                                      "DVD read destination is outside guest memory");
         } else {
-            std::vector<uint8_t> tempBuf;
             DvdReadContract::HostReadFailure failure;
-            if (!DvdReadContract::ReadExact(readInfo.entry->hostPath,
-                                            readInfo.fileOffset,
-                                            readInfo.readLength,
-                                            tempBuf,
-                                            failure)) {
+            if (!ReadToGuest(*readInfo.entry, readInfo.fileOffset, readInfo.readLength, bufferPtr, failure)) {
                 bytesRead = DvdReadFatal(cmdBlockPtr, HostPathText(readInfo.entry->hostPath),
                                          readInfo.fileOffset, readInfo.readLength,
                                          DvdReadContract::Describe(failure));
             } else {
-                CopyToGuestAsDma(bufferPtr, tempBuf.data(), tempBuf.size());
-                bytesRead = static_cast<int32_t>(tempBuf.size());
+                bytesRead = static_cast<int32_t>(readInfo.readLength);
             }
         }
 
@@ -1116,19 +1132,13 @@ extern "C" int32_t DVDLowRead_80166330(uint32_t buffer, uint32_t length, uint32_
         return finish(false);
     }
 
-    std::vector<uint8_t> tempBuf;
     DvdReadContract::HostReadFailure failure;
-    if (!DvdReadContract::ReadExact(readInfo.entry->hostPath,
-                                    readInfo.fileOffset,
-                                    readInfo.readLength,
-                                    tempBuf,
-                                    failure)) {
+    if (!ReadToGuest(*readInfo.entry, readInfo.fileOffset, readInfo.readLength, buffer, failure)) {
         ReportDvdReadError(HostPathText(readInfo.entry->hostPath), readInfo.fileOffset,
                            readInfo.readLength, DvdReadContract::Describe(failure));
         return finish(false);
     }
 
-    CopyToGuestAsDma(buffer, tempBuf.data(), tempBuf.size());
     return finish(true);
 }
 PPC_NATIVE_OVERRIDE(80166330, DVDLowRead_80166330, int32_t, (uint32_t b, uint32_t l, uint32_t o, uint32_t c), (b, l, o, c));
