@@ -18,6 +18,7 @@
 #include "timebase_contract.h"
 #include "runtime_log.h"
 #include "os_internal.h"
+#include "os_host_call.h"
 
 namespace OsHleInternal {
 std::mutex gSleepTimerMutex;
@@ -77,6 +78,8 @@ void ScheduleSleepTimer(uint32_t threadPtr, uint64_t ticks)
 bool ProcessSleepTimers(CpuContext* cpu)
 {
     using Clock = std::chrono::steady_clock;
+
+    OsHostCall::ResumeCompleted(cpu);
 
     // Pop and process ONE due timer at a time, straight from the shared table. Resuming a
     // sleeper re-enters the scheduler (OSResumeThread -> SelectThread) and can switch fibers

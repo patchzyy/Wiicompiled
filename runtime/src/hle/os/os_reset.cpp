@@ -5,6 +5,7 @@
 #include "ppc_runtime.h"
 #include "runtime_log.h"
 #include "system_bridge.h"
+#include "os_host_call.h"
 
 #include <cstdlib>
 #include <cstdio>
@@ -132,6 +133,7 @@ extern "C" uint32_t OSResetSystem()
     // it must be stopped before those mappings are torn down.
     GxWorker::Stop();
     AxDspHle::ShutdownMixWorker();
+    OsHostCall::Shutdown();
     Memory::Reset();
     SetRuntimeExitCode(0);
     std::exit(EXIT_SUCCESS);

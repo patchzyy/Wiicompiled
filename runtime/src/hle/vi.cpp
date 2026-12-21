@@ -1,4 +1,5 @@
 #include "hle_stubs.h"
+#include "os/os_host_call.h"
 #include "memory.h"
 #include "abi_bridge.h"
 #include "guest_interrupt_context.h"
@@ -459,6 +460,9 @@ void VI_HLE_ProcessRetracesDeferred(int maxToProcess) {
 }
 
 void VI_HLE_WaitForNextRetracePoll() {
+    if (OsHostCall::WaitForPendingCompletion()) {
+        return;
+    }
     Clock::time_point retraceDeadline;
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
@@ -592,6 +596,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     struct SequenceGuard {
         ~SequenceGuard() { s_presentSequenceActive.store(false, std::memory_order_release); }
     } sequenceGuard;
+    OsHostCall::OnPresent();
     const auto sequenceStart = Clock::now();
     Clock::time_point paceDeadline{};
     bool paceThisFrame = false;
