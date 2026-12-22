@@ -74,6 +74,7 @@
 #include "steam_input_layout.h"
 #include "fiber_manager.h"
 #include "gx_worker.h"
+#include "guest_wait.h"
 #include "hle_stubs.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
@@ -101,32 +102,6 @@ namespace {
 
 // Defined below, beside the fatal-log machinery.
 std::string FormatHostStackTrace(unsigned framesToSkip = 0);
-
-// Set only on the thread running guest code, while it runs. Guest fibers switch on this thread.
-constinit thread_local bool t_runningGuest = false;
-
-struct GuestThreadScope {
-    GuestThreadScope() { t_runningGuest = true; }
-    ~GuestThreadScope() { t_runningGuest = false; }
-    GuestThreadScope(const GuestThreadScope&) = delete;
-    GuestThreadScope& operator=(const GuestThreadScope&) = delete;
-};
-
-void ServiceGuestTimingDuringAuroraFrameWait() {
-    // Aurora calls this from any thread that blocks on its render worker, including its FIFO
-    // processor and the GX worker. The pumps below run guest callbacks on the guest stack and
-    // touch the alarm queue and other single-threaded guest state, so only the guest thread may
-    // run them.
-    if (!t_runningGuest) {
-        return;
-    }
-    // Aurora can block inside FIFO drains before control returns to GX HLE, for as long as a
-    // whole display period. Keep VI retraces, alarms and audio moving at wall-clock cadence here
-    // while still suppressing guest rescheduling and recursive Aurora work.
-    VI_HLE_ProcessRetracesDeferred(8);
-    OS_HLE_ProcessAlarmsDeferred(8);
-    Audio_HLE_PollDeferred();
-}
 
 #if defined(_WIN32)
 int __cdecl WindowsCrtReportHook(int reportType, char* message, int* returnValue) {
@@ -1802,7 +1777,7 @@ int RuntimeMain(int argc, char** argv) {
             RT_LOG(RT_TAG_RUNTIME) << "graphics backend: " << backendDisplayName(auroraInfo.backend)
                       << std::endl;
         }
-        aurora_set_frame_worker_wait_callback(ServiceGuestTimingDuringAuroraFrameWait);
+        aurora_set_frame_worker_wait_callback(GuestWait::ServiceGuestTiming);
         Wiimote::Initialize();
         GxGuestWrite::InstallAuroraHooks();
         UpdateMkwDynamicAspectSurface(auroraInfo.windowSize.native_fb_width,
@@ -1827,7 +1802,7 @@ int RuntimeMain(int argc, char** argv) {
                   << (forceAspect ? (configWidescreen ? "16:9" : "4:3") : "surface (dynamic EGG canvas)")
                   << std::endl;
         g_auroraInitialized.store(true, std::memory_order_release);
-        GxWorker::SetWaitCallback(ServiceGuestTimingDuringAuroraFrameWait);
+        GxWorker::SetWaitCallback(GuestWait::ServiceGuestTiming);
         GxWorker::Start();
 
         auto entry = ResolveEntry();
@@ -1850,7 +1825,7 @@ int RuntimeMain(int argc, char** argv) {
         g_lastEntryLabel = currentEntryLabel;
 
         {
-            GuestThreadScope guestThreadScope;
+            GuestWait::GuestThreadScope guestThreadScope;
             InvokeIndirectCpu(entry->address, &cpu);
         }
         const uint32_t result = cpu.gpr[3];
