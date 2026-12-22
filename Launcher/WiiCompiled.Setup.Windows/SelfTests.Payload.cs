@@ -17,6 +17,7 @@ internal static partial class SelfTests
         Test("Parallel extraction of an appended payload", TestParallelAppendedExtraction, failures);
         Test("Payload inventory stat check", TestPayloadInventoryStatCheck, failures);
         Test("Asset-only and translator-only extraction", TestPartialPayloadExtraction, failures);
+        Test("Updates replace only changed parts", TestChangedUnitsPublication, failures);
         Test("Published toolkit retry recovery", TestPublishedToolkitRecovery, failures);
         Test("Workspace caches survive commit and rollback", TestWorkspaceCachesHeldAcrossPublication, failures);
         Test("Preverified toolkit identities", TestPreverifiedToolkitIdentities, failures);
@@ -545,6 +546,94 @@ internal static partial class SelfTests
                 throw new Exception($"The build caches were lost after a {(committed ? "commit" : "rollback")}.");
             if (File.ReadAllText(Path.Combine(installed, "shipped.txt")) != (committed ? "new" : "old"))
                 throw new Exception("The restored caches landed in the wrong workspace.");
+        }
+    });
+
+    /// <summary>
+    /// An update extracts and publishes only the parts whose bytes differ, leaves everything else
+    /// (the build caches included) in place, and restores the previous parts on a rollback.
+    /// </summary>
+    private static void TestChangedUnitsPublication() => WithTempDirectory("units", directory =>
+    {
+        var release = BuildFakeRelease(directory);
+        using var payload = PayloadArchive.OpenZip(release.Zip);
+        var inventory = payload.TryReadInventory(release.Manifest)!;
+
+        foreach (var committed in new[] { true, false })
+        {
+            var install = Path.Combine(directory, $"install-{committed}");
+            ExtractRelease(payload, install);
+            string At(string relative) => Path.Combine(install, relative.Replace('/', Path.DirectorySeparatorChar));
+            List<string> Changed() =>
+            [
+                .. inventory.ChangedUnits(install, "Toolkit/", true, CancellationToken.None)!,
+                .. inventory.ChangedUnits(install, "BuildWorkspace/", false, CancellationToken.None)!
+            ];
+            void Expect(string description, params string[] expected)
+            {
+                var actual = Changed();
+                if (!actual.Order(StringComparer.Ordinal).SequenceEqual(expected.Order(StringComparer.Ordinal)))
+                    throw new Exception($"{description}: {string.Join(", ", actual)}");
+            }
+
+            Expect("An unchanged installation has changed parts");
+            var cache = At("BuildWorkspace/native-build/CMakeCache.txt");
+            Directory.CreateDirectory(Path.GetDirectoryName(cache)!);
+            File.WriteAllText(cache, "kept");
+            Expect("A build cache counted as a changed part");
+
+            // Same sizes, so only the content tells them apart.
+            void Alter(string relative, bool normalize)
+            {
+                var bytes = File.ReadAllBytes(At(relative));
+                bytes[0] ^= 1;
+                File.WriteAllBytes(At(relative), bytes);
+                if (normalize) PayloadArchive.NormalizeExtractedTimestamp(At(relative));
+            }
+            Alter("Toolkit/nodtool.exe", normalize: true);
+            Alter("BuildWorkspace/LocalBuild.ps1", normalize: false);
+            Alter("BuildWorkspace/projects/mkwii/MAP.txt", normalize: false);
+            Directory.Delete(At("BuildWorkspace/Dependencies/zlib"), recursive: true);
+            File.WriteAllText(At("BuildWorkspace/Dependencies/fmt/removed.txt"), "from the previous release");
+            string[] expected =
+            [
+                "Toolkit/nodtool.exe", "BuildWorkspace/LocalBuild.ps1", "BuildWorkspace/projects/",
+                "BuildWorkspace/Dependencies/zlib/", "BuildWorkspace/Dependencies/fmt/"
+            ];
+            Expect("The wrong parts were selected", expected);
+
+            var staging = Path.Combine(install, "staging");
+            var extracted = new Dictionary<string, PayloadFileIdentity>(StringComparer.Ordinal);
+            payload.ExtractUnits(expected, staging, extracted);
+            foreach (var unit in expected) inventory.VerifyExtracted(unit, extracted);
+            var entries = new List<InstallTransactionEntry>();
+            InstallerEngine.AddUnitEntries(entries, expected, staging, install);
+            using (var transaction = InstallTransaction.Begin(install, null, entries.ToArray()))
+            {
+                transaction.Publish();
+                if (committed) transaction.Commit();
+            }
+
+            if (committed) Expect("The parts are not the release's after publication");
+            else Expect("A rollback did not restore the previous parts", expected);
+            if (committed && (inventory.StatCheck(install, "Toolkit/", true).Count != 0 ||
+                              inventory.StatCheck(install, "BuildWorkspace/", false).Count != 0))
+                throw new Exception("The installation is not the release's after a partial publication.");
+            if (File.ReadAllText(cache) != "kept") throw new Exception("A partial publication lost the build caches.");
+
+            void ExpectWhole(string description, string prefix)
+            {
+                if (inventory.ChangedUnits(install, prefix, false, CancellationToken.None) is not null)
+                    throw new Exception(description + " did not fall back to replacing everything.");
+            }
+            File.WriteAllText(At("Toolkit/old.dll"), "no longer shipped");
+            ExpectWhole("A removed toolkit file", "Toolkit/");
+            Directory.CreateDirectory(At("BuildWorkspace/Dependencies/old"));
+            ExpectWhole("A removed dependency", "BuildWorkspace/");
+            Directory.Delete(At("BuildWorkspace/Dependencies/old"));
+            Directory.Delete(At("BuildWorkspace/Dependencies/fmt"), recursive: true);
+            File.WriteAllText(At("BuildWorkspace/Dependencies/fmt"), "a file in place of a directory");
+            ExpectWhole("A file in place of a dependency", "BuildWorkspace/");
         }
     });
 

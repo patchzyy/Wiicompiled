@@ -81,9 +81,10 @@ public static class FileSystemUtilities
     public static void DeleteDirectoryIfExists(string path)
     {
         if (!Directory.Exists(path)) return;
-        foreach (var entry in Directory.EnumerateFileSystemEntries(path, "*", SearchOption.AllDirectories))
+        foreach (var entry in new DirectoryInfo(path).EnumerateFileSystemInfos("*", SearchOption.AllDirectories))
         {
-            try { File.SetAttributes(entry, FileAttributes.Normal); }
+            if ((entry.Attributes & FileAttributes.ReadOnly) == 0) continue;
+            try { entry.Attributes = FileAttributes.Normal; }
             catch { }
         }
         try { File.SetAttributes(path, FileAttributes.Normal); }

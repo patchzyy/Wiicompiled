@@ -168,15 +168,23 @@ internal sealed class PayloadArchive : IDisposable
         return tool;
     }
 
-    public void ExtractEntry(string entryName, string destination)
+    public PayloadFileIdentity ExtractEntry(string entryName, string destination)
     {
         var entry = FindEntry(entryName)
                     ?? throw new InvalidDataException($"Payload entry is missing: {entryName}");
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        using (var input = entry.Open())
-        using (var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
-            input.CopyTo(output);
-        NormalizeExtractedTimestamp(destination);
+        return ExtractHashed(entry, destination);
+    }
+
+    /// <summary>Extracts the given inventory units below <paramref name="staging"/> at their payload paths.</summary>
+    public void ExtractUnits(IEnumerable<string> units, string staging, IDictionary<string, PayloadFileIdentity> identities)
+    {
+        foreach (var unit in units)
+        {
+            var destination = Path.Combine(staging, unit.TrimEnd('/').Replace('/', Path.DirectorySeparatorChar));
+            if (unit.EndsWith('/')) ExtractDirectory(unit, destination, identities);
+            else identities[unit] = ExtractEntry(unit, destination);
+        }
     }
 
     /// <summary>
