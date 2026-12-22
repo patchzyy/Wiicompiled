@@ -188,6 +188,89 @@ internal sealed class PayloadInventory
         return problems;
     }
 
+    /// <summary>
+    /// The independently replaceable parts under <paramref name="prefix"/>: each top-level directory
+    /// (each dependency on its own) as "path/", and each top-level file as its path.
+    /// </summary>
+    private IEnumerable<string> Units(string prefix) => Under(prefix).Select(file =>
+    {
+        var parts = file.Path.Split('/');
+        var depth = file.Path.StartsWith(DependenciesPrefix, StringComparison.Ordinal) ? 3 : 2;
+        return parts.Length <= depth ? file.Path : string.Join('/', parts.Take(depth)) + "/";
+    }).Distinct(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The units under <paramref name="prefix"/> whose installed files are not byte for byte this
+    /// release's. The rest can stay in place instead of being extracted and published again. Null when
+    /// something other than this release's units is installed there, so only replacing it whole is right.
+    /// </summary>
+    public List<string>? ChangedUnits(string root, string prefix, bool requireNormalizedTimestamp,
+        CancellationToken cancellationToken)
+    {
+        var units = Units(prefix).ToHashSet(StringComparer.Ordinal);
+        return HoldsOnlyUnits(root, prefix, units)
+            ? units.Where(unit => !UnitMatches(root, unit, requireNormalizedTimestamp, cancellationToken)).ToList()
+            : null;
+    }
+
+    private static bool HoldsOnlyUnits(string root, string container, HashSet<string> units)
+    {
+        try
+        {
+            var directory = new DirectoryInfo(
+                Path.Combine(root, container.TrimEnd('/').Replace('/', Path.DirectorySeparatorChar)));
+            return directory.Exists && (directory.Attributes & FileAttributes.ReparsePoint) == 0 &&
+                   directory.EnumerateFileSystemInfos().All(entry =>
+                   {
+                       var path = container + entry.Name + (entry is DirectoryInfo ? "/" : "");
+                       return units.Contains(path) || IsWorkspaceCache(path) ||
+                              (path == DependenciesPrefix && HoldsOnlyUnits(root, path, units));
+                   });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private const string DependenciesPrefix = InstalledLayout.WorkspaceEntryPrefix + "Dependencies/";
+
+    private bool UnitMatches(string root, string unit, bool requireNormalizedTimestamp,
+        CancellationToken cancellationToken)
+    {
+        string Installed(string relative) => Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+        if (!unit.EndsWith('/'))
+        {
+            var file = new FileInfo(Installed(unit));
+            if (!file.Exists || (file.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                file.Length != ByPath[unit].Size ||
+                (requireNormalizedTimestamp &&
+                 (file.LastWriteTimeUtc - NormalizedTimestampUtc).Duration() > TimestampTolerance))
+                return false;
+        }
+        else if (StatCheck(root, unit, requireNormalizedTimestamp, cancellationToken: cancellationToken).Count > 0)
+            return false;
+
+        var matches = true;
+        Parallel.ForEach(Under(unit).ToList(),
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8), CancellationToken = cancellationToken },
+            (file, state) =>
+            {
+                try
+                {
+                    if (InputValidation.Sha256File(Installed(file.Path)).Equals(file.Sha256, StringComparison.OrdinalIgnoreCase))
+                        return;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // An unreadable file is replaced like a changed one.
+                }
+                Volatile.Write(ref matches, false);
+                state.Stop();
+            });
+        return matches;
+    }
+
     private static bool IsWorkspaceCache(string relative)
     {
         if (!relative.StartsWith(InstalledLayout.WorkspaceEntryPrefix, StringComparison.Ordinal)) return false;

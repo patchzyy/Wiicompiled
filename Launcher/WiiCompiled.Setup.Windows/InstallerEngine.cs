@@ -96,6 +96,21 @@ internal sealed class InstallerEngine
             : runtimeAssetsCurrent ? WorkspaceExtraction.None
             : WorkspaceExtraction.RuntimeAssetsOnly;
 
+        // An update only replaces the parts that differ from this release; the rest stay in place.
+        // An unchanged but damaged toolkit is still extracted whole.
+        var reusesParts = inventory is not null && existing.IsPresent && !sameToolkit;
+        var toolkitUnits = reusesParts && toolkitRefresh == ToolkitRefresh.Full
+            ? inventory!.ChangedUnits(existing.Root, InstalledLayout.ToolkitEntryPrefix,
+                requireNormalizedTimestamp: true, cancellationToken)
+            : null;
+        var workspaceUnits = reusesParts
+            ? inventory!.ChangedUnits(existing.Root, InstalledLayout.WorkspaceEntryPrefix,
+                requireNormalizedTimestamp: false, cancellationToken)
+            : null;
+        if (toolkitUnits is not null || workspaceUnits is not null)
+            _reporter.Diagnostic("Replacing only the changed parts: " +
+                                 string.Join(", ", (toolkitUnits ?? []).Concat(workspaceUnits ?? [])));
+
         // A full install extracts the disc whatever else happens below, and nodtool shares nothing
         // with the payload, so it runs while the payload is extracted instead of after it. That
         // needs the payload's staging reserved on top; when that does not fit, the payload is
@@ -118,9 +133,20 @@ internal sealed class InstallerEngine
         try
         {
             var extracted = new Dictionary<string, PayloadFileIdentity>(StringComparer.Ordinal);
-            ExtractToolkit(payload, toolkitRefresh, toolkit, extracted);
-            ExtractWorkspace(payload, workspaceExtraction, existing, workspace, extracted, cancellationToken);
-            VerifyExtraction(inventory, toolkitRefresh, workspaceExtraction, extracted);
+            if (toolkitUnits is null) ExtractToolkit(payload, toolkitRefresh, toolkit, extracted);
+            else payload.ExtractUnits(toolkitUnits, staging, extracted);
+            if (workspaceUnits is null)
+                ExtractWorkspace(payload, workspaceExtraction, existing, workspace, extracted, cancellationToken);
+            else
+            {
+                payload.ExtractUnits(workspaceUnits, staging, extracted);
+                WorkspaceTimestamps.MarkChangedFiles(existing.WorkspaceDirectory, workspace, _reporter.Diagnostic,
+                    cancellationToken);
+            }
+            foreach (var unit in (toolkitUnits ?? []).Concat(workspaceUnits ?? []))
+                inventory!.VerifyExtracted(unit, extracted);
+            VerifyExtraction(inventory, toolkitUnits is null ? toolkitRefresh : ToolkitRefresh.None,
+                workspaceUnits is null ? workspaceExtraction : WorkspaceExtraction.None, extracted);
             payload.ExtractEntry("host/WiiCompiled-Setup.exe",
                 Path.Combine(staging, ProductInfo.SetupCopyName));
             payload.ExtractDirectory("licenses", Path.Combine(staging, "licenses"));
@@ -201,7 +227,7 @@ internal sealed class InstallerEngine
             }
 
             await PublishToolkitAndReconcileProductsAsync(install, toolkitRefresh,
-                publishGameAssets: reusableGameAssets is null, cancellationToken);
+                publishGameAssets: reusableGameAssets is null, cancellationToken, toolkitUnits, workspaceUnits);
         }
         finally
         {
@@ -361,6 +387,19 @@ internal sealed class InstallerEngine
             cancellationToken);
     }
 
+    internal static void AddUnitEntries(List<InstallTransactionEntry> entries, IEnumerable<string> units,
+        string staging, string installDirectory)
+    {
+        foreach (var unit in units)
+        {
+            var relative = unit.TrimEnd('/').Replace('/', Path.DirectorySeparatorChar);
+            var (prepared, destination) = (Path.Combine(staging, relative), Path.Combine(installDirectory, relative));
+            entries.Add(unit.EndsWith('/')
+                ? InstallTransactionEntry.Directory(prepared, destination)
+                : InstallTransactionEntry.File(prepared, destination));
+        }
+    }
+
     private static void AddComponent(List<InstallTransactionEntry> entries, string staging,
         string installDirectory, string name) =>
         entries.Add(InstallTransactionEntry.Directory(Path.Combine(staging, name),
@@ -374,7 +413,8 @@ internal sealed class InstallerEngine
     private static readonly string[] WorkspaceCacheDirectories = PayloadInventory.WorkspaceCacheDirectories;
 
     private async Task PublishToolkitAndReconcileProductsAsync(InstallContext install,
-        ToolkitRefresh toolkitRefresh, bool publishGameAssets, CancellationToken cancellationToken)
+        ToolkitRefresh toolkitRefresh, bool publishGameAssets, CancellationToken cancellationToken,
+        IReadOnlyList<string>? toolkitUnits = null, IReadOnlyList<string>? workspaceUnits = null)
     {
         var existing = install.Existing;
         var staging = install.Staging;
@@ -385,8 +425,9 @@ internal sealed class InstallerEngine
         var heldCaches = Path.Combine(staging, HeldCachesDirectoryName);
         try
         {
-            HoldWorkspaceCaches(existing.WorkspaceDirectory, InstalledLayout.Workspace(staging), heldCaches,
-                cancellationToken);
+            if (workspaceUnits is null)
+                HoldWorkspaceCaches(existing.WorkspaceDirectory, InstalledLayout.Workspace(staging), heldCaches,
+                    cancellationToken);
 
             var state = BuildInstallState(install.PreviousState, installDirectory, manifest, release,
                 compileInputs: null, install.CanonicalRetroRoot, install.Options.RetroWfcPayloadMode);
@@ -395,8 +436,11 @@ internal sealed class InstallerEngine
             cancellationToken.ThrowIfCancellationRequested();
             var entries = new List<InstallTransactionEntry>();
 
-            AddToolkitEntries(entries, toolkitRefresh, staging, installDirectory);
-            AddComponent(entries, staging, installDirectory, InstalledLayout.WorkspaceDirectoryName);
+            if (toolkitUnits is null) AddToolkitEntries(entries, toolkitRefresh, staging, installDirectory);
+            else AddUnitEntries(entries, toolkitUnits, staging, installDirectory);
+            if (workspaceUnits is null)
+                AddComponent(entries, staging, installDirectory, InstalledLayout.WorkspaceDirectoryName);
+            else AddUnitEntries(entries, workspaceUnits, staging, installDirectory);
             if (publishGameAssets) AddComponent(entries, staging, installDirectory, "GameAssets");
 
             Publish(staging, installDirectory, install.CanonicalRetroRoot, state,

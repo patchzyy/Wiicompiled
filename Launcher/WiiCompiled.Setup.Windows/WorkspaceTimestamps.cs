@@ -1,3 +1,5 @@
+using System.Runtime.ExceptionServices;
+
 namespace WiiCompiled.Setup.Windows;
 
 
@@ -13,10 +15,8 @@ internal static class WorkspaceTimestamps
         var stampUtc = DateTime.UtcNow;
         var changed = 0;
         var unchanged = 0;
-        foreach (var stagedFile in Directory.EnumerateFiles(stagedWorkspace, "*",
-                     SearchOption.AllDirectories))
+        void Mark(string stagedFile)
         {
-            cancellationToken.ThrowIfCancellationRequested();
             var relative = Path.GetRelativePath(stagedWorkspace, stagedFile);
             var installedFile = Path.Combine(installedWorkspace, relative);
             if (FileUnchanged(installedFile, stagedFile))
@@ -24,11 +24,24 @@ internal static class WorkspaceTimestamps
                 // Clang validates PCH dependency mtimes by equality, so an unchanged file must
                 // keep the exact timestamp the previous build recorded, not the normalized one.
                 InheritTimestamp(installedFile, stagedFile);
-                unchanged++;
-                continue;
+                Interlocked.Increment(ref unchanged);
+                return;
             }
             File.SetLastWriteTimeUtc(stagedFile, stampUtc);
-            changed++;
+            Interlocked.Increment(ref changed);
+        }
+        try
+        {
+            Parallel.ForEach(Directory.EnumerateFiles(stagedWorkspace, "*", SearchOption.AllDirectories),
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8),
+                    CancellationToken = cancellationToken
+                }, Mark);
+        }
+        catch (AggregateException ex)
+        {
+            ExceptionDispatchInfo.Capture(ex.Flatten().InnerExceptions[0]).Throw();
         }
         diagnostic($"Marked {changed} changed workspace file(s) for recompilation; " +
                    $"{unchanged} unchanged file(s) keep the incremental build cache valid.");
