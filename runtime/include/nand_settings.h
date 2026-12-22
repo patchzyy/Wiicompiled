@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <ctime>
 #include <cstdint>
@@ -10,6 +12,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #ifdef _WIN32
@@ -21,18 +24,14 @@
 namespace RuntimeNandSettings {
 
 using Settings = std::map<std::string, std::string>;
+using Bytes = std::array<uint8_t, 256>;
 
 inline std::filesystem::path FilePath(const std::filesystem::path& root) {
     return root / "title/00000001/00000002/data/setting.txt";
 }
 
 // Wii setting.txt is a 256-byte buffer encrypted with a rotating XOR key.
-inline std::optional<Settings> Read(const std::filesystem::path& nandRoot) {
-    std::ifstream input(FilePath(nandRoot), std::ios::binary);
-    std::array<uint8_t, 256> bytes{};
-    if (!input.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
-        return std::nullopt;
-    }
+inline Settings Decode(const Bytes& bytes) {
     uint32_t key = 0x73B5DBFAu;
     std::string decoded;
     for (const uint8_t byte : bytes) {
@@ -61,21 +60,68 @@ inline std::optional<Settings> Read(const std::filesystem::path& nandRoot) {
     return settings;
 }
 
-inline bool HasIdentity(const Settings& settings) {
-    const auto serial = settings.find("SERNO");
-    if (serial == settings.end() || serial->second.empty() || serial->second.size() > 9 ||
-        serial->second.find_first_not_of("0123456789") != std::string::npos ||
-        serial->second.find_first_not_of('0') == std::string::npos) {
-        return false;
-    }
-    for (const auto& field : {std::pair{"CODE", 5u}, {"AREA", 3u}, {"GAME", 2u}}) {
-        const auto value = settings.find(field.first);
-        if (value == settings.end() || value->second.empty() ||
-            value->second.size() > field.second) {
-            return false;
+// Lists the bad identity fields, or returns an empty string when all are valid.
+// This ends up in crash reports: name the problem, never the value.
+inline std::string IdentityProblems(const Settings& settings) {
+    std::string problems;
+    for (const auto& [name, maxSize] : {std::pair{"SERNO", 9u}, {"CODE", 5u}, {"AREA", 3u}, {"GAME", 2u}}) {
+        const auto field = settings.find(name);
+        const bool isSerial = std::string_view(name) == "SERNO";
+        const char* problem = nullptr;
+        if (field == settings.end()) {
+            problem = "missing";
+        } else if (field->second.empty()) {
+            problem = "empty";
+        } else if (field->second.size() > maxSize) {
+            problem = "too long";
+        } else if (isSerial && field->second.find_first_not_of("0123456789") != std::string::npos) {
+            problem = "not a number";
+        } else if (isSerial && field->second.find_first_not_of('0') == std::string::npos) {
+            problem = "all zeros";
+        }
+        if (problem) {
+            problems += (problems.empty() ? "" : ", ") + std::string(name) + " " + problem;
         }
     }
-    return true;
+    return problems;
+}
+
+inline bool HasIdentity(const Settings& settings) {
+    return IdentityProblems(settings).empty();
+}
+
+// Same rule as IdentityProblems: never include anything read from the file.
+inline std::string ContentProblem(const Bytes& bytes) {
+    if (std::all_of(bytes.begin(), bytes.end(), [&](uint8_t byte) { return byte == bytes[0]; })) {
+        return bytes[0] == 0 ? "file is all zeros" : "file is one repeated byte";
+    }
+    if (std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()).find("SERNO=") !=
+        std::string_view::npos) {
+        return "file is not encrypted";
+    }
+    return IdentityProblems(Decode(bytes));
+}
+
+inline std::optional<Settings> Read(const std::filesystem::path& nandRoot, std::string* problem = nullptr) {
+    const auto path = FilePath(nandRoot);
+    errno = 0;
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        if (problem) *problem = "cannot open file, error " + std::to_string(errno);
+        return std::nullopt;
+    }
+    Bytes bytes{};
+    if (!input.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
+        if (problem) {
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(path, ec);
+            *problem = "read " + std::to_string(input.gcount()) + " of 256 bytes, file size " +
+                       (ec ? "unknown" : std::to_string(size));
+        }
+        return std::nullopt;
+    }
+    if (problem) *problem = ContentProblem(bytes);
+    return Decode(bytes);
 }
 
 // Dolphin's normal (non-deterministic) first-boot algorithm. It is independent
@@ -172,11 +218,13 @@ inline bool Ensure(const std::filesystem::path& root, std::string& error,
         return false;
     }
     if (std::filesystem::exists(status)) {
-        const auto existing = Read(root);
+        std::string problem;
+        const auto existing = Read(root, &problem);
         if (existing && HasIdentity(*existing)) {
             return true;
         }
-        error = "Existing NAND setting.txt is unreadable or invalid; restore it from this console's backup";
+        error = "Existing NAND setting.txt is unreadable or invalid (" + problem +
+                "); restore it from this console's backup";
         return false;
     }
 

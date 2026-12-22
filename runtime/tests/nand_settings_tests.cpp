@@ -1,5 +1,6 @@
 #include "nand_settings.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
@@ -114,6 +115,50 @@ int main() {
         const auto damaged = ReadBytes(path);
         Require(!Ensure(root, error, {}, 1800000123), "Do not replace a truncated identity");
         Require(ReadBytes(path) == damaged, "Damaged file must remain untouched");
+        Require(error == "Existing NAND setting.txt is unreadable or invalid (read 128 of 256 bytes, file size 128); "
+                         "restore it from this console's backup", "Truncated file must be explained");
+
+        // The reason is uploaded with crash reports, so it may never contain file contents.
+        const auto encrypt = [](const std::string& text) {
+            Bytes bytes{};
+            uint32_t key = 0x73B5DBFAu;
+            for (size_t i = 0; i < bytes.size(); ++i) {
+                bytes[i] = static_cast<uint8_t>(key) ^ static_cast<uint8_t>(i < text.size() ? text[i] : 0);
+                key = (key << 1) | (key >> 31);
+            }
+            return bytes;
+        };
+        const auto problemOf = [&](const Bytes& bytes) {
+            {
+                std::ofstream output(path, std::ios::binary);
+                output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            }
+            Require(!Ensure(root, error, {}, 1800000123), "Damaged settings must be rejected");
+            const auto start = error.find('(') + 1;
+            return error.substr(start, error.find(')') - start);
+        };
+        Bytes repeated{};
+        Require(problemOf(repeated) == "file is all zeros");
+        repeated.fill(0xFF);
+        Require(problemOf(repeated) == "file is one repeated byte");
+        Bytes unencrypted{};
+        std::copy(plain.begin(), plain.end(), unencrypted.begin());
+        Require(problemOf(unencrypted) == "file is not encrypted");
+        Require(problemOf(encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=98765432A\r\nGAME=US\r\n")) == "SERNO not a number");
+        Require(problemOf(encrypt("AREA=\r\nCODE=LU\r\nSERNO=000000000\r\n")) ==
+                "SERNO all zeros, AREA empty, GAME missing");
+        Require(problemOf(encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=9876543210\r\nGAME=US\r\n")) == "SERNO too long");
+        Require(problemOf(encrypt("AREA USA CODE LU SERNO 987654321")) ==
+                "SERNO missing, CODE missing, AREA missing, GAME missing");
+        for (size_t i = 0; i < fixture.size(); ++i) {
+            for (unsigned value = 0; value < 256; ++value) {
+                auto corrupted = fixture;
+                corrupted[i] = static_cast<uint8_t>(value);
+                const auto problem = ContentProblem(corrupted);
+                Require(problem.find_first_of("0123456789") == std::string::npos &&
+                        problem.find("USA") == std::string::npos, "Problem text must not leak file contents");
+            }
+        }
 
         const auto fresh = root / "fresh";
         Require(Ensure(fresh, error, {}, 1800000123), "Missing setting.txt must initialize");
