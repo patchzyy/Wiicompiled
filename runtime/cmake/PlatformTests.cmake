@@ -267,7 +267,12 @@ if(TARGET gx_fifo_tests)
         "${MKW_AURORA_DIR}/tests/gx_test_stubs.cpp"
         ${_mkw_gx_encoder_sources})
     target_compile_definitions(mkw_gx_sync_tests PRIVATE MKW_GX_COPY_TESTING=1)
-    foreach(_mkw_gx_test IN ITEMS mkw_gx_texture_binding_tests mkw_gx_sync_tests)
+    add_executable(mkw_gx_pure_native_tests
+        "${MKW_TEST_RUNTIME_DIR}/tests/gx_pure_native_tests.cpp"
+        "${MKW_AURORA_DIR}/tests/gx_test_stubs.cpp"
+        ${_mkw_gx_encoder_sources})
+    target_compile_definitions(mkw_gx_pure_native_tests PRIVATE MKW_GX_WORKER_TESTING=1)
+    foreach(_mkw_gx_test IN ITEMS mkw_gx_texture_binding_tests mkw_gx_sync_tests mkw_gx_pure_native_tests)
         target_include_directories(${_mkw_gx_test} PRIVATE
             ${_mkw_gx_includes} "${MKW_TEST_RUNTIME_DIR}/tests")
         target_compile_definitions(${_mkw_gx_test} PRIVATE AURORA TARGET_PC=1)

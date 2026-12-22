@@ -1,5 +1,5 @@
 #include "gx_internal.h"
-#include "gx_vtx_shadow.h"
+#include "guest_wait.h"
 #include "runtime_log.h"
 
 #include <cstdio>
@@ -103,14 +103,8 @@ void BeginDeferredAuroraFrame() {
 }
 
 void BeginDeferredAuroraFrameBeforeRecord() {
-    // The calling GX entry may have updated the vertex shadow already, and guest callbacks serviced by
-    // the wait could record work ahead of its record; the shadow is dropped if any did.
-    const uint64_t recorded = GxWorker::RecordPosition();
-    GxWorker::SetBeforeNextRecord(BeginDeferredAuroraFrameBeforeRecord);
-    GxWorker::Sync(PerfStats::WaitSite::BeginFrameSync);
-    if (GxWorker::RecordPosition() != recorded) {
-        GxVtxShadow::g_tracker.Invalidate();
-    }
+    // The calling GX entry may be a pure native, and may have updated the vertex shadow already.
+    GuestWait::BlockCallbacks block;
     BeginDeferredAuroraFrame();
 }
 
@@ -118,6 +112,7 @@ void EnsureAuroraFrameForFifoSlow() {
     // The game thread can't see where draws start in recorded FIFO bytes, so any write may begin the
     // frame. A failed begin is only retried once the next frame is presented.
     static int s_attemptedFrame = -1;
+    GuestWait::BlockCallbacks block;
     BeginDeferredAuroraFrame();
     if (g_auroraFrameActive.load(std::memory_order_acquire) || s_attemptedFrame == g_gxFrameCount) {
         return;
