@@ -69,4 +69,55 @@ inline float EggHorizontalScale(uint32_t recordWidth) noexcept {
     return kEggFramebufferWidth / static_cast<float>(std::max(recordWidth, 1u));
 }
 
+struct OverlayBounds {
+    float left;
+    float top;
+    float right;
+    float bottom;
+};
+
+// Recovers the visible XY bounds of the active GX orthographic projection vector
+// (GXGetProjectionv layout: [type, m00, m03, m11, m13, m22, m23]). Full-screen
+// 2D overlays (lightning flash, course filter, credits bars) must span these
+// bounds rather than their constructor-cached (0, 0)-(width, height) rect so they
+// cover both Hor+ resize expansions and Vert+ frustum expansions.
+inline OverlayBounds OrthoOverlayBounds(const float projV[7],
+                                        float fallbackWidth,
+                                        float fallbackHeight) noexcept {
+    if (projV != nullptr && projV[0] != 0.0f) {
+        const float sx = projV[1];
+        const float tx = projV[2];
+        const float sy = projV[3];
+        const float ty = projV[4];
+        if (std::isfinite(sx) && std::isfinite(tx) && sx != 0.0f &&
+            std::isfinite(sy) && std::isfinite(ty) && sy != 0.0f) {
+            const float x0 = (-1.0f - tx) / sx;
+            const float x1 = (1.0f - tx) / sx;
+            const float y0 = (-1.0f - ty) / sy;
+            const float y1 = (1.0f - ty) / sy;
+            if (std::isfinite(x0) && std::isfinite(x1) &&
+                std::isfinite(y0) && std::isfinite(y1)) {
+                return {
+                    std::min(x0, x1),
+                    std::min(y0, y1),
+                    std::max(x0, x1),
+                    std::max(y0, y1),
+                };
+            }
+        }
+    }
+    return {0.0f, 0.0f, fallbackWidth, fallbackHeight};
+}
+
+// Matches PowerPC fctiwz + low-byte extraction for [0, 255] overlay alpha floats.
+inline uint8_t OverlayAlphaByte(float alpha) noexcept {
+    if (!(alpha > 0.0f)) {
+        return 0u;
+    }
+    if (alpha >= 255.0f) {
+        return 255u;
+    }
+    return static_cast<uint8_t>(static_cast<int32_t>(alpha));
+}
+
 } // namespace MkwDynamicAspect
