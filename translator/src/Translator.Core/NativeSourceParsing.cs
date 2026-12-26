@@ -6,7 +6,11 @@ using System.Text.RegularExpressions;
 
 namespace Translator.Core;
 
-internal sealed record NativeSourceFile(string FullPath, string RelativePath, string Content);
+internal sealed record NativeSourceFile(string FullPath, string RelativePath, string Content)
+{
+    // games/<first three letters of the game id>/ is only used for that game
+    public string? GameFolder => RelativePath.Split('/') is ["games", var folder, _, ..] ? folder : null;
+}
 
 internal static class NativeSourceParsing
 {

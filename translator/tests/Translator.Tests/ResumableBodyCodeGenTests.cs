@@ -361,7 +361,7 @@ public class ResumableBodyCodeGenTests
     [Fact]
     public void InlineFprRestoreThunkRetagsTheRestoredRegisters()
     {
-        // _rest_fpr_23 reloads f23 as a scalar, so the paired tag from the psq_l is gone.
+        // _restfpr_23 reloads f23 as a scalar, so the paired tag from the psq_l is gone.
         var code = Emit(Body("thunk_restore_resumable",
                 new IrInstruction[]
                 {

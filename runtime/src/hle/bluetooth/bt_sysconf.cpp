@@ -57,7 +57,7 @@ extern "C" void SCGetBtDeviceInfoArray_HLE(CpuContext* ctx) {
         BluetoothSysconf::SetReturn(ctx, 0);
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(SC::GetBtDeviceInfoArray, SCGetBtDeviceInfoArray_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(SCGetBtDeviceInfoArray, SCGetBtDeviceInfoArray_HLE, (CpuContext* ctx), (ctx));
 
 // WUD writes the list back after reconciling it with the controller's link
 // keys, and WPAD whenever a channel's remote changes. The virtual remotes are
@@ -65,7 +65,7 @@ PPC_NATIVE_OVERRIDE_VOID(SC::GetBtDeviceInfoArray, SCGetBtDeviceInfoArray_HLE, (
 extern "C" void SCSetBtDeviceInfoArray_HLE(CpuContext* ctx) {
     BluetoothSysconf::SetReturn(ctx, 1);
 }
-PPC_NATIVE_OVERRIDE_VOID(SC::SetBtDeviceInfoArray, SCSetBtDeviceInfoArray_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(SCSetBtDeviceInfoArray, SCSetBtDeviceInfoArray_HLE, (CpuContext* ctx), (ctx));
 
 // Remotes paired with 1+2 on the game's own sync screens. The virtual remotes
 // are all registered, so the list is always empty.
@@ -78,7 +78,7 @@ extern "C" void SCGetBtCmpDevInfoArray_HLE(CpuContext* ctx) {
         BluetoothSysconf::SetReturn(ctx, 0);
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(SC::GetBtCmpDevInfoArray, SCGetBtCmpDevInfoArray_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(SCGetBtCmpDevInfoArray, SCGetBtCmpDevInfoArray_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void SCSetBtCmpDevInfoArray_HLE(CpuContext* ctx) {
     BluetoothSysconf::SetReturn(ctx, 1);

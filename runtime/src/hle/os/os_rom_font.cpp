@@ -44,7 +44,7 @@ const std::vector<RomFont>& RomFonts() {
 
 } // namespace
 
-// OS::__ReadROM(buffer, length, offset)
+// __OSReadROM(buffer, length, offset)
 extern "C" int32_t OS____ReadROM_HLE(uint32_t buffer, uint32_t length, uint32_t offset) {
     auto* out = Memory::GetPointer(buffer, length);
     std::memset(out, 0, length);
@@ -59,6 +59,6 @@ extern "C" int32_t OS____ReadROM_HLE(uint32_t buffer, uint32_t length, uint32_t 
     return 1;
 }
 
-PPC_NATIVE_OVERRIDE(OS::__ReadROM, OS____ReadROM_HLE, int32_t,
+PPC_NATIVE_OVERRIDE(__OSReadROM, OS____ReadROM_HLE, int32_t,
                     (uint32_t buffer, uint32_t length, uint32_t offset),
                     (buffer, length, offset));

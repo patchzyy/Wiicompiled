@@ -78,6 +78,14 @@ public class JumpTableDetectorTests
     }
 
     [Fact]
+    public void ZeroCheckBeforeAMaskIsNotTheBound()
+    {
+        uint[] words = [0x2C030000u, 0x41820078u, 0x5463177Au, .. GuardedDispatch(0)[3..]]; // cmpwi r3,0 / beq
+        RecognizeDecoded(0x80000000, words, out var targets);
+        Assert.Equal(new uint[] { 0x80000040, 0x80000050 }, targets);
+    }
+
+    [Fact]
     public void BranchAroundMaskKeepsFallbackDispatch()
     {
         uint[] words = [0x70630001u, 0x5463103Au, .. GuardedDispatch(0)[3..], 0x4BFFFFE8u];

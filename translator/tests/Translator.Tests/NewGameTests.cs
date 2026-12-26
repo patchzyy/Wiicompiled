@@ -56,7 +56,7 @@ public sealed class NewGameTests
         Assert.Contains("compressed.REL", run.Error);
         var directory = Path.Combine(workspace.Root, "projects", partitioned ? "the game" : "test01");
         var project = TranslationProjectConfig.Load(Path.Combine(directory, "recomp.yml"));
-        Assert.Equal("Game: #1", project.Identity.DisplayName);
+        Assert.StartsWith("# Game: #1\n", File.ReadAllText(project.SourcePath));
         Assert.Equal("TEST01", project.Identity.GameId);
         Assert.Equal(ChecksumUtilities.Sha256HexOfFile(Path.Combine(sys, "main.dol")), project.Inputs.Dol.Sha256);
         var rel = Assert.Single(project.Inputs.Rels);
@@ -70,6 +70,10 @@ public sealed class NewGameTests
         Assert.Equal(new byte[] { 42 }, File.ReadAllBytes(workspace.Dol));
         Assert.Equal(Path.Combine(directory, "Assets", "main.dol"), project.Inputs.Dol.Path);
         Assert.Equal(module, File.ReadAllBytes(rel.Path));
+
+        workspace.RunChecked(["translate", "--project", project.SourcePath, "--threads", "1"]);
+        foreach (var output in new[] { "build_shards/shards.cmake", "data_sections_init.cpp", "guest_symbols.inc", "RuntimeConfig.h" })
+            Assert.True(File.Exists(Path.Combine(workspace.Root, "generated", output)), output);
 
         var staged = Directory.CreateDirectory(Path.Combine(workspace.Root, "projects", "staged")).FullName;
         var manifest = Path.Combine(staged, "recomp.yml");

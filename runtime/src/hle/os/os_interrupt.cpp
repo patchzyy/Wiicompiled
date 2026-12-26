@@ -152,7 +152,7 @@ extern "C" uint32_t OS__ExceptionInit(uint32_t r3, uint32_t r4, uint32_t r5, uin
     constexpr uint32_t kExceptionTableAddr = 0x80003000u;
     constexpr uint32_t kExceptionCount = 15;
     try {
-        const uint32_t defaultHandler = GUEST_ADDRESS(OS::DefaultExceptionHandler);
+        const uint32_t defaultHandler = GUEST_ADDRESS(OSDefaultExceptionHandler);
         for (uint32_t i = 0; i < kExceptionCount; ++i) {
             ::Memory::Write32(kExceptionTableAddr + i * 4, defaultHandler);
         }
@@ -239,14 +239,14 @@ extern "C" uint32_t SetInterruptMask_HLE(uint32_t mask, uint32_t enable)
     return 0;
 }
 
-PPC_NATIVE_OVERRIDE(OS::DisableInterrupts, OS__DisableInterrupts, int32_t, (), ());
-PPC_NATIVE_OVERRIDE(OS::EnableInterrupts, OS__EnableInterrupts, int32_t, (), ());
-PPC_NATIVE_OVERRIDE(OS::RestoreInterrupts, OS__RestoreInterrupts, int32_t, (int32_t level), (level));
-PPC_NATIVE_OVERRIDE(OS::__InterruptInit, OS____InterruptInit, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8), (r3, r4, r5, r6, r7, r8));
+PPC_NATIVE_OVERRIDE(OSDisableInterrupts, OS__DisableInterrupts, int32_t, (), ());
+PPC_NATIVE_OVERRIDE(OSEnableInterrupts, OS__EnableInterrupts, int32_t, (), ());
+PPC_NATIVE_OVERRIDE(OSRestoreInterrupts, OS__RestoreInterrupts, int32_t, (int32_t level), (level));
+PPC_NATIVE_OVERRIDE(__OSInterruptInit, OS____InterruptInit, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8), (r3, r4, r5, r6, r7, r8));
 PPC_NATIVE_OVERRIDE(SetInterruptMask, SetInterruptMask_HLE, uint32_t, (uint32_t mask, uint32_t enable), (mask, enable));
-PPC_NATIVE_OVERRIDE(OS::ExceptionInit, OS__ExceptionInit, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8, uint32_t r20), (r3, r4, r5, r6, r7, r8, r20));
-REGISTER_NATIVE_FUNCTION(OS::__SetInterruptHandler, __OSSetInterruptHandler_hle);
-REGISTER_NATIVE_FUNCTION(OS::__UnmaskInterrupts, __OSUnmaskInterrupts_hle);
+PPC_NATIVE_OVERRIDE(OSExceptionInit, OS__ExceptionInit, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8, uint32_t r20), (r3, r4, r5, r6, r7, r8, r20));
+REGISTER_NATIVE_FUNCTION(__OSSetInterruptHandler, __OSSetInterruptHandler_hle);
+REGISTER_NATIVE_FUNCTION(__OSUnmaskInterrupts, __OSUnmaskInterrupts_hle);
 
 // OS____MaskInterrupts: stubbed out because its verification loop reads MMIO
 // registers we don't emulate, which would spin forever.
@@ -277,7 +277,7 @@ extern "C" uint32_t OS____MaskInterrupts_HLE(uint32_t mask, uint32_t unmask)
     return old_mask;
 }
 
-PPC_NATIVE_OVERRIDE(OS::__MaskInterrupts, OS____MaskInterrupts_HLE, uint32_t, (uint32_t mask, uint32_t unmask), (mask, unmask));
+PPC_NATIVE_OVERRIDE(__OSMaskInterrupts, OS____MaskInterrupts_HLE, uint32_t, (uint32_t mask, uint32_t unmask), (mask, unmask));
 
 // ----------------------------------------------------------------------------
 // OSSetPowerCallback: sets the power-button callback pointer in the SDA (r13);
@@ -292,7 +292,7 @@ extern "C" uint32_t OSSetPowerCallback_HLE(CpuContext* ctx)
 
     // The SDK's default power callback, the registered callback pointer and the
     // "event handler registered" flag.
-    const uint32_t kDefaultCallbackAddr = GUEST_ADDRESS(OS::__DefaultPowerCallback);
+    const uint32_t kDefaultCallbackAddr = GUEST_ADDRESS(__OSDefaultPowerCallback);
     const uint32_t kCallbackPtrAddr = GUEST_ADDRESS(STM::sPowerCallback);
     const uint32_t kHandlerActiveAddr = GUEST_ADDRESS(STM::sHandlerActive);
 
@@ -337,4 +337,4 @@ extern "C" uint32_t OSSetPowerCallback_HLE(CpuContext* ctx)
 }
 
 // Register the function
-PPC_NATIVE_OVERRIDE(OS::SetPowerCallback, OSSetPowerCallback_HLE, uint32_t, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE(OSSetPowerCallback, OSSetPowerCallback_HLE, uint32_t, (CpuContext* ctx), (ctx));

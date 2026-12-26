@@ -315,7 +315,6 @@ public sealed class TranslateRecursiveRuntimeConfigTests
         var dol = Path.Combine(root, "Assets", "main.dol");
         File.WriteAllLines(Path.Combine(root, "MAP.txt"), [$"{entry:X8} entry", .. GuestSaveRestoreThunkTestDefaults.MapLines]);
         File.WriteAllText(path, $"""
-            name: Recursive Translation Test
             game_id: TESP01
             dol_sha256: {ChecksumUtilities.Sha256HexOfFile(dol)}
             """);

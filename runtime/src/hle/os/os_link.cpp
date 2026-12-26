@@ -106,7 +106,7 @@ extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t /*fixed*/
     return 1;
 }
 // what both OSLink and OSLinkFixed call
-PPC_NATIVE_OVERRIDE(OS::__Link, OSLink_HLE, uint32_t, (uint32_t header, uint32_t bss, uint32_t fixed), (header, bss, fixed));
+PPC_NATIVE_OVERRIDE(Link, OSLink_HLE, uint32_t, (uint32_t header, uint32_t bss, uint32_t fixed), (header, bss, fixed));
 
 // other modules keep pointing at this one's home, so there is nothing to undo in them.
 extern "C" uint32_t OSUnlink_HLE(uint32_t header) {
@@ -122,4 +122,4 @@ extern "C" uint32_t OSUnlink_HLE(uint32_t header) {
     std::memcpy(Memory::GetPointer(header, tableEnd), module.image, tableEnd);
     return 1;
 }
-PPC_NATIVE_OVERRIDE(OS::Unlink, OSUnlink_HLE, uint32_t, (uint32_t header), (header));
+PPC_NATIVE_OVERRIDE(OSUnlink, OSUnlink_HLE, uint32_t, (uint32_t header), (header));

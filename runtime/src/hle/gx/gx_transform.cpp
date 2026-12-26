@@ -35,13 +35,13 @@ extern "C" void GX__SetViewportJitter(float l, float t, float w, float h, float 
     g_viewportState[0]=l; g_viewportState[1]=t; g_viewportState[2]=w; g_viewportState[3]=h; g_viewportState[4]=nz; g_viewportState[5]=fz;
     GxWorker::Run([=] { GXSetViewportJitter(l, t, w, h, nz, fz, f); });
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetViewportJitter, GX__SetViewportJitter, (float l, float t, float w, float h, float nz, float fz, uint32_t f), (l, t, w, h, nz, fz, f));
+PPC_NATIVE_OVERRIDE_VOID(GXSetViewportJitter, GX__SetViewportJitter, (float l, float t, float w, float h, float nz, float fz, uint32_t f), (l, t, w, h, nz, fz, f));
 
 extern "C" void GX__SetViewport(float l, float t, float w, float h, float nz, float fz) {
     g_viewportState[0]=l; g_viewportState[1]=t; g_viewportState[2]=w; g_viewportState[3]=h; g_viewportState[4]=nz; g_viewportState[5]=fz;
     GxWorker::Run([=] { GXSetViewport(l, t, w, h, nz, fz); });
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetViewport, GX__SetViewport, (float l, float t, float w, float h, float nz, float fz), (l, t, w, h, nz, fz));
+PPC_NATIVE_OVERRIDE_VOID(GXSetViewport, GX__SetViewport, (float l, float t, float w, float h, float nz, float fz), (l, t, w, h, nz, fz));
 
 extern "C" void GX__GetViewportv(uint32_t oa) {
     // EGG::StateGX::GXSetViewport reads the current viewport unconditionally, and
@@ -56,7 +56,7 @@ extern "C" void GX__GetViewportv(uint32_t oa) {
     }
     if (!oa) return; for(int i=0; i<6; ++i) WriteGuestFloat(oa + i*4, g_viewportState[i]);
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::GetViewportv, GX__GetViewportv, (uint32_t oa), (oa));
+PPC_NATIVE_OVERRIDE_VOID(GXGetViewportv, GX__GetViewportv, (uint32_t oa), (oa));
 
 extern "C" void GX__SetZScaleOffset(float s, float o) {
     GxWorker::Run([s, o] { GXSetZScaleOffset(s, o); });
@@ -70,7 +70,7 @@ extern "C" void GX__SetZScaleOffset(float s, float o) {
         }
     } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetZScaleOffset, GX__SetZScaleOffset, (float s, float o), (s, o));
+PPC_NATIVE_OVERRIDE_VOID(GXSetZScaleOffset, GX__SetZScaleOffset, (float s, float o), (s, o));
 
 extern "C" void GX__SetScissorBoxOffset(int32_t xo, int32_t yo) {
     GxWorker::Run([xo, yo] { GXSetScissorBoxOffset(xo, yo); });
@@ -79,7 +79,7 @@ extern "C" void GX__SetScissorBoxOffset(int32_t xo, int32_t yo) {
         if (gd) Memory::Write16(gd + 2, 0);
     } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetScissorBoxOffset, GX__SetScissorBoxOffset, (int32_t xo, int32_t yo), (xo, yo));
+PPC_NATIVE_OVERRIDE_VOID(GXSetScissorBoxOffset, GX__SetScissorBoxOffset, (int32_t xo, int32_t yo), (xo, yo));
 
 // ============================================================================
 // Scissor
@@ -99,7 +99,7 @@ extern "C" void GX__SetScissor(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
     // so re-issuing the current viewport would be duplicate work.
     GxWorker::Run([l, t, w, h] { GXSetScissor(l, t, w, h); });
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetScissor, GX__SetScissor, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
+PPC_NATIVE_OVERRIDE_VOID(GXSetScissor, GX__SetScissor, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
 
 // ============================================================================
 // Projection
@@ -110,7 +110,7 @@ extern "C" void GX__SetProjection(uint32_t ma, uint32_t pt) {
     GxWorker::Run([mtx, pt] { GXSetProjection(mtx.data(), static_cast<GXProjectionType>(pt)); });
     UpdateProjectionVectorFromMatrix(mtx.data(), static_cast<GXProjectionType>(pt));
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetProjection, GX__SetProjection, (uint32_t ma, uint32_t pt), (ma, pt));
+PPC_NATIVE_OVERRIDE_VOID(GXSetProjection, GX__SetProjection, (uint32_t ma, uint32_t pt), (ma, pt));
 
 extern "C" void GX__SetProjectionv(uint32_t pa) {
     const auto v = GxStream::ReadBEF32Array<7>(GuestToHostPtr(pa, 28));
@@ -120,7 +120,7 @@ extern "C" void GX__SetProjectionv(uint32_t pa) {
     GxWorker::Run([mtx = std::to_array(m), pt]() mutable { GXSetProjection(mtx.data(), pt); });
     UpdateProjectionVectorFromProjV(v.data());
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetProjectionv, GX__SetProjectionv, (uint32_t pa), (pa));
+PPC_NATIVE_OVERRIDE_VOID(GXSetProjectionv, GX__SetProjectionv, (uint32_t pa), (pa));
 
 extern "C" void GX__GetProjectionv(uint32_t pa) {
     uint8_t* out = static_cast<uint8_t*>(GuestToHostPtr(pa, 28));
@@ -128,7 +128,7 @@ extern "C" void GX__GetProjectionv(uint32_t pa) {
         BigEndian::WriteFloat32(out + i * sizeof(float), g_projectionVector[i]);
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::GetProjectionv, GX__GetProjectionv, (uint32_t pa), (pa));
+PPC_NATIVE_OVERRIDE_VOID(GXGetProjectionv, GX__GetProjectionv, (uint32_t pa), (pa));
 
 // ============================================================================
 // Matrix Loading
@@ -142,7 +142,7 @@ static void LoadPosMtx(const void* raw, uint32_t id) {
 extern "C" void GX__LoadPosMtxImm(uint32_t ma, uint32_t id) {
     LoadPosMtx(GuestToHostPtr(ma), id);
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::LoadPosMtxImm, GX__LoadPosMtxImm, (uint32_t ma, uint32_t id), (ma, id));
+PPC_NATIVE_OVERRIDE_VOID(GXLoadPosMtxImm, GX__LoadPosMtxImm, (uint32_t ma, uint32_t id), (ma, id));
 
 // The matrix is read at load time, as Dolphin does, since the worker can run well behind the game.
 // Returns false only when the game thread doesn't know the array and the worker must resolve it.
@@ -166,13 +166,13 @@ extern "C" void GX__LoadPosMtxIndx(uint32_t mi, uint32_t id) {
         LoadPosMtx(raw, id);
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::LoadPosMtxIndx, GX__LoadPosMtxIndx, (uint32_t mi, uint32_t id), (mi, id));
+PPC_NATIVE_OVERRIDE_VOID(GXLoadPosMtxIndx, GX__LoadPosMtxIndx, (uint32_t mi, uint32_t id), (mi, id));
 
 extern "C" void GX__LoadNrmMtxImm(uint32_t ma, uint32_t id) {
     const auto mtx = GxStream::ReadBEF32Array<12>(GuestToHostPtr(ma, 48));
     GxWorker::Run([mtx, id] { GXLoadNrmMtxImm(mtx.data(), id); });
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::LoadNrmMtxImm, GX__LoadNrmMtxImm, (uint32_t ma, uint32_t id), (ma, id));
+PPC_NATIVE_OVERRIDE_VOID(GXLoadNrmMtxImm, GX__LoadNrmMtxImm, (uint32_t ma, uint32_t id), (ma, id));
 
 extern "C" void GX__LoadNrmMtxIndx3x3(uint32_t mi, uint32_t id) {
     uint32_t base = 0, stride = 0;
@@ -190,7 +190,7 @@ extern "C" void GX__LoadNrmMtxIndx3x3(uint32_t mi, uint32_t id) {
         GxWorker::Run([mtx, id] { GXLoadNrmMtxImm(mtx.data(), id); });
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::LoadNrmMtxIndx3x3, GX__LoadNrmMtxIndx3x3, (uint32_t mi, uint32_t id), (mi, id));
+PPC_NATIVE_OVERRIDE_VOID(GXLoadNrmMtxIndx3x3, GX__LoadNrmMtxIndx3x3, (uint32_t mi, uint32_t id), (mi, id));
 
 extern "C" void GX__LoadTexMtxImm(uint32_t ma, uint32_t id, uint32_t t) {
     const bool threeRows = t == GX_MTX3x4;
@@ -198,10 +198,10 @@ extern "C" void GX__LoadTexMtxImm(uint32_t ma, uint32_t id, uint32_t t) {
     const auto mtx = threeRows ? GxStream::ReadBEF32Array<12>(raw) : GxStream::ReadBEF32Array<8, 12>(raw);
     GxWorker::Run([mtx, id, t] { GXLoadTexMtxImm(mtx.data(), id, static_cast<GXTexMtxType>(t)); });
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::LoadTexMtxImm, GX__LoadTexMtxImm, (uint32_t ma, uint32_t id, uint32_t t), (ma, id, t));
+PPC_NATIVE_OVERRIDE_VOID(GXLoadTexMtxImm, GX__LoadTexMtxImm, (uint32_t ma, uint32_t id, uint32_t t), (ma, id, t));
 
 extern "C" void GX__SetCurrentMtx(uint32_t id) {
     GX_DEFER_CALL(GX__SetCurrentMtx, id);
     GXSetCurrentMtx(id);
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetCurrentMtx, GX__SetCurrentMtx, (uint32_t id), (id));
+PPC_NATIVE_OVERRIDE_VOID(GXSetCurrentMtx, GX__SetCurrentMtx, (uint32_t id), (id));

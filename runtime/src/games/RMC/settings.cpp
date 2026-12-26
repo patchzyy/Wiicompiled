@@ -36,6 +36,12 @@ VolumeSetting g_volumes[] = {
 bool g_muteMusicForMedia = RuntimeConfigFile::AttenuateMusicWhenMediaPlays(false);
 uint32_t g_disabledPostProcessingPaths = RuntimeConfigFile::DisabledPostProcessingPaths(0);
 
+void ApplyPostProcessing() {
+    // depth of field is always off
+    constexpr uint32_t kDepthOfField = 0x20u;
+    RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths | kDepthOfField);
+}
+
 const char* TrickDirectionLabel(MotionTrick::Direction direction) {
     switch (direction) {
     case MotionTrick::Direction::Up: return "up";
@@ -55,7 +61,7 @@ void ApplySettings() {
         volume.apply(static_cast<float>(volume.percent) / 100.0f);
     }
     MusicAttenuation::SetEnabled(g_muteMusicForMedia);
-    RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
+    ApplyPostProcessing();
 }
 
 void DrawControllerSettings(uint32_t port) {
@@ -157,7 +163,7 @@ void DrawGraphicsSettings() {
     bool disabled = (g_disabledPostProcessingPaths & kBloom) != 0;
     if (ImGui::Checkbox("Disable bloom", &disabled)) {
         g_disabledPostProcessingPaths ^= kBloom;
-        RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
+        ApplyPostProcessing();
         RuntimeConfigFile::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
     }
     ImGui::TextDisabled("Applied when the next scene renderer is created.");

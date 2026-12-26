@@ -179,16 +179,15 @@ static bool IsDvdDataRoot(const fs::path& path) {
     if (!path.empty()) {
         std::fprintf(stderr, ": %s", HostPathText(path).c_str());
     }
-    std::fprintf(stderr,
-                 "\n[dvd] Set [paths] dvd_root in Config.toml "
-                 "to the game's extracted DATA directory.\n");
+    const std::string help = "Set [paths] dvd_root in " + HostPathText(RuntimeConfigFile::ResolveConfigPath()) +
+                             " to the game's extracted DATA directory.";
+    std::fprintf(stderr, "\n[dvd] %s\n", help.c_str());
     std::string details = source ? source : "The configured DVD root could not be opened.";
     if (!path.empty()) {
         details += "\n\nPath: ";
         details += HostPathText(path);
     }
-    details += "\n\nSet [paths] dvd_root in Config.toml to the game's extracted "
-               "DATA directory.";
+    details += "\n\n" + help;
     FailDvd("dvd_root", "DVD data is unavailable", details);
 }
 
@@ -943,7 +942,7 @@ extern "C" int32_t DVD__ReadAsyncPrio_HLE(uint32_t fileInfoPtr,
     CompleteDvdCancelState();
     return bytesRead >= 0 ? 1 : 0;
 }
-PPC_NATIVE_OVERRIDE(DVD::ReadAsyncPrio, DVD__ReadAsyncPrio_HLE, int32_t,
+PPC_NATIVE_OVERRIDE(DVDReadAsyncPrio, DVD__ReadAsyncPrio_HLE, int32_t,
          (uint32_t f, uint32_t b, int32_t l, int32_t o, uint32_t cb, int32_t p),
          (f, b, l, o, cb, p));
 
@@ -1002,7 +1001,7 @@ extern "C" int32_t DVD__ReadAbsAsyncPrio_HLE(uint32_t cmdBlockPtr,
     CompleteDvdCancelState();
     return bytesRead >= 0 ? 1 : 0;
 }
-PPC_NATIVE_OVERRIDE(DVD::ReadAbsAsyncPrio, DVD__ReadAbsAsyncPrio_HLE, int32_t,
+PPC_NATIVE_OVERRIDE(DVDReadAbsAsyncPrio, DVD__ReadAbsAsyncPrio_HLE, int32_t,
          (uint32_t cb, uint32_t b, int32_t l, int32_t o, uint32_t cbfn, int32_t p),
          (cb, b, l, o, cbfn, p));
 
@@ -1037,7 +1036,7 @@ extern "C" int32_t DVDLowInquiry_HLE(uint32_t driveInfoPtr, uint32_t callback)
     CompleteDvdCancelState();
     return 1;
 }
-PPC_NATIVE_OVERRIDE(DVD::LowInquiry, DVDLowInquiry_HLE, int32_t, (uint32_t b, uint32_t c), (b, c));
+PPC_NATIVE_OVERRIDE(DVDLowInquiry, DVDLowInquiry_HLE, int32_t, (uint32_t b, uint32_t c), (b, c));
 
 // DVDLowReadDiskID
 extern "C" int32_t DVDLowReadDiskID_HLE(uint32_t diskIdPtr, uint32_t callback) {
@@ -1048,7 +1047,7 @@ extern "C" int32_t DVDLowReadDiskID_HLE(uint32_t diskIdPtr, uint32_t callback) {
     CompleteDvdCancelState();
     return 1; // Success
 }
-PPC_NATIVE_OVERRIDE(DVD::LowReadDiskID, DVDLowReadDiskID_HLE, int32_t, (uint32_t p, uint32_t c), (p, c));
+PPC_NATIVE_OVERRIDE(DVDLowReadDiskID, DVDLowReadDiskID_HLE, int32_t, (uint32_t p, uint32_t c), (p, c));
 
 // Host files need no head positioning.
 extern "C" int32_t DVDLowSeek_HLE(uint32_t offset, uint32_t callback) {
@@ -1057,7 +1056,7 @@ extern "C" int32_t DVDLowSeek_HLE(uint32_t offset, uint32_t callback) {
     CompleteDvdCancelState();
     return 1;
 }
-PPC_NATIVE_OVERRIDE(DVD::LowSeek, DVDLowSeek_HLE, int32_t, (uint32_t o, uint32_t c), (o, c));
+PPC_NATIVE_OVERRIDE(DVDLowSeek, DVDLowSeek_HLE, int32_t, (uint32_t o, uint32_t c), (o, c));
 
 static uint32_t g_driveError = 0;
 
@@ -1135,13 +1134,13 @@ static int32_t LowRead(uint32_t buffer, uint32_t length, uint32_t offset, uint32
 extern "C" int32_t DVDLowRead_HLE(uint32_t buffer, uint32_t length, uint32_t offset, uint32_t callback) {
     return LowRead(buffer, length, offset, callback, false);
 }
-PPC_NATIVE_OVERRIDE(DVD::LowRead, DVDLowRead_HLE, int32_t, (uint32_t b, uint32_t l, uint32_t o, uint32_t c), (b, l, o, c));
+PPC_NATIVE_OVERRIDE(DVDLowRead, DVDLowRead_HLE, int32_t, (uint32_t b, uint32_t l, uint32_t o, uint32_t c), (b, l, o, c));
 
 // UnencryptedRead has the same completion and failure contract as DVDLowRead.
 extern "C" int32_t DVDLowUnencryptedRead_HLE(uint32_t b, uint32_t l, uint32_t o, uint32_t c) {
     return LowRead(b, l, o, c, true);
 }
-PPC_NATIVE_OVERRIDE(DVD::LowUnencryptedRead, DVDLowUnencryptedRead_HLE, int32_t, (uint32_t b, uint32_t l, uint32_t o, uint32_t c), (b, l, o, c));
+PPC_NATIVE_OVERRIDE(DVDLowUnencryptedRead, DVDLowUnencryptedRead_HLE, int32_t, (uint32_t b, uint32_t l, uint32_t o, uint32_t c), (b, l, o, c));
 
 namespace Dvd {
 
@@ -1317,5 +1316,5 @@ extern "C" int32_t DVDLowClearCoverInterrupt_HLE(uint32_t cb) {
     InvokeDvdLowCallback(cb, DvdReadContract::kInterruptTransferComplete);
     return 1;
 }
-PPC_NATIVE_OVERRIDE(DVD::LowClearCoverInterrupt, DVDLowClearCoverInterrupt_HLE, int32_t, (uint32_t cb), (cb));
+PPC_NATIVE_OVERRIDE(DVDLowClearCoverInterrupt, DVDLowClearCoverInterrupt_HLE, int32_t, (uint32_t cb), (cb));
 

@@ -82,8 +82,8 @@ constexpr uint32_t kSavedGprs = kStaleSp - 18 * 4;
 constexpr uint32_t kMatrix = 0x80110000;
 
 constexpr bool TakesMatrixPointer(uint32_t address) {
-    return address == GUEST_ADDRESS(GX::LoadPosMtxImm) || address == GUEST_ADDRESS(GX::LoadNrmMtxImm) ||
-           address == GUEST_ADDRESS(GX::LoadTexMtxImm);
+    return address == GUEST_ADDRESS(GXLoadPosMtxImm) || address == GUEST_ADDRESS(GXLoadNrmMtxImm) ||
+           address == GUEST_ADDRESS(GXLoadTexMtxImm);
 }
 
 CpuContext g_cpu{};
@@ -98,7 +98,7 @@ std::vector<PureNative> PureGxNatives() {
     std::vector<PureNative> natives;
     auto add = [&]<GuestSymbolName Name, uint32_t Address>() {
         using Native = KnownTypedNativeCpuCall<Address>;
-        if constexpr (std::string_view(Name.text).starts_with("GX::") && IsPureTypedNativeCpuCall<Native>::value) {
+        if constexpr (std::string_view(Name.text).starts_with("GX") && IsPureTypedNativeCpuCall<Native>::value) {
             natives.push_back({Address, &Native::Invoke});
         }
     };

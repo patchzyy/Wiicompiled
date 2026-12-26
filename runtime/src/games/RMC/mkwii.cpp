@@ -3,18 +3,19 @@
 #include "boot_race.h"
 #include "friend_code_keyboard.h"
 #include "game_hooks.h"
-#include "game_info.h"
 #include "motion_trick.h"
 #include "music_attenuation.h"
+#include "runtime_product.h"
 
 namespace {
 
 [[maybe_unused]] const bool g_mkwiiHooksInstalled = [] {
-    if (std::string_view(kGame.id, 3) != "RMC") {
-        return false;
-    }
     g_gameHooks = {
         .title = "Mario Kart Wii",
+        .logName = RuntimeProduct::IsRetroRewind() ? "retro_rewind" : "base",
+        .windowTitle = RuntimeProduct::Active().displayName,
+        .frameInterpolationLabel = "Race frame interpolation (experimental)",
+        .keyboardDefaults = "Default: WASD to steer, mouse left to accelerate, Space to brake.",
         .options = "--race[=<course id>] or --race-cpu",
         .parseOption = BootRace::ParseArgument,
         .startsUnattended = BootRace::Requested,

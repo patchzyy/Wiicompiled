@@ -87,10 +87,10 @@ mkw_collect_buildsystem_targets("${_mkw_np_aurora_dir}" _mkw_np_all_targets)
 # the scan above cannot see it; it is appended explicitly. The type and closure
 # checks below still apply to it.
 list(APPEND _mkw_np_all_targets "mkw_cryptopp")
-# The game-independent runtime archive (RuntimeLibrary.cmake). It is outside the
-# probe closure, so it ships only when the harvester builds it explicitly.
+# The game-independent runtime archive and those of the game folders (RuntimeLibrary.cmake).
+# They are outside the probe closure, so they ship only when the harvester builds them explicitly.
 if(TARGET mkw_runtime)
-    list(APPEND _mkw_np_all_targets "mkw_runtime")
+    list(APPEND _mkw_np_all_targets "mkw_runtime" ${MKW_GAME_RUNTIME_TARGETS})
 endif()
 if(NOT MKW_PLATFORM_WINDOWS)
     set(_mkw_np_mbedtls_targets mbedtls mbedx509 mbedcrypto)

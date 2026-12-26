@@ -77,9 +77,9 @@ extern "C" void OS__SetCurrentContext(uint32_t contextAddr)
     }
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::ClearContext, OS__ClearContext, (uint32_t contextAddr), (contextAddr));
-PPC_NATIVE_OVERRIDE_VOID(OS::SetCurrentContext, OS__SetCurrentContext, (uint32_t contextAddr), (contextAddr));
-REGISTER_NATIVE_FUNCTION(OS::GetCurrentThread, OS__GetCurrentThread_hle);
+PPC_NATIVE_OVERRIDE_VOID(OSClearContext, OS__ClearContext, (uint32_t contextAddr), (contextAddr));
+PPC_NATIVE_OVERRIDE_VOID(OSSetCurrentContext, OS__SetCurrentContext, (uint32_t contextAddr), (contextAddr));
+REGISTER_NATIVE_FUNCTION(OSGetCurrentThread, OS__GetCurrentThread_hle);
 
 // OSLoadContext: restores CPU state from a guest OSContext and jumps to SRR0 by hand,
 // since the real function's privileged mtspr/rfi can't be translated.
@@ -164,4 +164,4 @@ extern "C" [[noreturn]] void OS__LoadContext_HLE(CpuContext* ctx)
     std::abort();
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::LoadContext, OS__LoadContext_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSLoadContext, OS__LoadContext_HLE, (CpuContext* ctx), (ctx));

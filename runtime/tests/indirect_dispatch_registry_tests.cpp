@@ -248,7 +248,7 @@ int main() {
         Require(g_ran == 0x4E && g_seenExecution == kNative, "native: runs");
         Require(ctx.gpr[20] == 0x55u, "native: the r14-r31 guard restores r20");
 
-        RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(0x10u);
+        RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(0x30u);
         ctx.gpr[4] = 0xFFu;
         Call(kOptions, &ctx);
         Require(g_ran == 0x0E && ctx.gpr[4] == 0xCFu, "runtime call options apply before the call");

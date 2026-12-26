@@ -19,7 +19,7 @@ inline void SetDisabledPostProcessingPaths(uint32_t disabledMask) noexcept {
 }
 
 inline uint32_t FilterScnRendererPathMask(uint32_t pathMask) noexcept {
-    return pathMask & ~(DisabledPostProcessingPaths() | 0x20u);
+    return pathMask & ~DisabledPostProcessingPaths();
 }
 
 } // namespace RuntimeGameGraphicsOptions

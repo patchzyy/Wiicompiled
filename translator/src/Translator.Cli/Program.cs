@@ -25,7 +25,6 @@ using Translator.Core.Mods;
 using Translator.Core.Mods.Mkwii;
 using Translator.Core.Ir;
 using Translator.Core.IO;
-using Translator.Core.NewGame;
 using Translator.Core.Parsing.Kamek;
 using Translator.Core.Parsing.Dol;
 using Translator.Core.Parsing.Rel;
@@ -76,7 +75,10 @@ TranslationProjectConfig? project;
 ProjectProfile? profile;
 try
 {
-    project = string.IsNullOrWhiteSpace(projectOption) ? null : TranslationProjectConfig.Load(projectOption);
+    // a setup is packaged without disc inputs
+    project = string.IsNullOrWhiteSpace(projectOption) ? null
+        : command == "emit-native-index" ? TranslationProjectConfig.Parse(projectOption)
+        : TranslationProjectConfig.Load(projectOption);
     profile = project?.GetProfile(profileOption);
 }
 catch (InvalidDataException ex)
@@ -199,6 +201,7 @@ try
         "help" or "--help" or "-h" or "-?" => ShowGlobalHelp(),
         "info" or "--info" or "--version" => RunInfo(),
         "generate-data-init" => RunGenerateDataInit(),
+        "translate" => RunTranslate(),
         "translate-recursive" => RunTranslateRecursive(firstCommandArgument),
         "translate-mod" => RunTranslateMod(),
         "emit-build-shards" => RunEmitBuildShards(),
@@ -210,7 +213,7 @@ try
     };
     return commandExitCode;
 }
-catch (Exception ex) when (command == "translate-recursive" && IndexedParallel.IsOutOfMemory(ex))
+catch (Exception ex) when (command is "translate" or "translate-recursive" && IndexedParallel.IsOutOfMemory(ex))
 {
     Console.Error.WriteLine("Not enough memory for base translation.");
     return commandExitCode = 14;
@@ -315,7 +318,7 @@ int RunCheckBaseModAwareness()
 
 // the runtime names the guest functions it replaces; the project's map says where they are.
 RuntimeNativeIndex ResolveNativeIndex(string nativeSourceDirectory, string? indexPath) =>
-    RuntimeNativeIndexBuilder.Resolve(nativeSourceDirectory, indexPath, Console.Error)
+    RuntimeNativeIndexBuilder.Resolve(nativeSourceDirectory, indexPath, Console.Error, RequireProject().Identity.GameId)
         .WithNativeCallCatalog(nativeSourceDirectory)
         .Bind(functionMap);
 
@@ -429,7 +432,7 @@ int RunEmitNativeIndex()
 
     // Digest first: sources edited mid-scan leave a stale digest, which only forces a rescan.
     var digest = RuntimeNativeIndexFile.ComputeSourceDigest(nativeSourcePath);
-    var index = RuntimeNativeIndexBuilder.Build(nativeSourcePath);
+    var index = RuntimeNativeIndexBuilder.Build(nativeSourcePath, RequireProject().Identity.GameId);
     var outputPath = Path.GetFullPath(output);
     var changed = RuntimeNativeIndexFile.Write(outputPath, index, digest);
     Console.WriteLine($"[translator] native index {(changed ? "written" : "unchanged")}: {outputPath}");
@@ -516,7 +519,7 @@ int RunInfo()
     Console.WriteLine($"PowerPC static recompiler (C#)\nVersion : {version}\nRuntime : {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}");
     if (project is not null)
     {
-        Console.WriteLine($"Project : {project.Identity.DisplayName} ({project.Identity.Id})");
+        Console.WriteLine($"Project : {project.Identity.Id} ({project.Identity.GameId})");
         Console.WriteLine($"Memory  : 0x{project.Memory.Base:X8}+0x{project.Memory.Size:X}");
         Console.WriteLine($"DOL     : {project.Inputs.Dol.Path}");
         foreach (var (rel, linked) in project.Inputs.Rels.Zip(rels.Value))
@@ -551,6 +554,18 @@ int RunValidateRetroWfcPayload()
         Console.Error.WriteLine($"[translator] Could not read Retro WFC payload: {ex.Message}");
         return 1;
     }
+}
+
+// everything a game without mods needs before the native build
+int RunTranslate()
+{
+    var generated = RequireProject().Output.Root;
+    optionValues["--output-metadata"] = Path.Combine(generated, "base_translation_output.json");
+    optionValues["--production-source-bundle"] = Path.Combine(generated, "base_translation_sources.bin");
+    optionValues["--emit-build-shards"] = Path.Combine(generated, "build_shards");
+    enabledFlags.UnionWith(["--no-function-files", "--prune-stale"]);
+    var exitCode = RunTranslateRecursive(null);
+    return exitCode != 0 ? exitCode : RunGenerateDataInit();
 }
 
 int RunTranslateRecursive(string? firstCommandArgument)
@@ -2033,7 +2048,7 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     var requestedRetroWfc = !string.IsNullOrWhiteSpace(retroWfcPayloadSpec);
     if (requestedRetroWfc && profile?.RetroWfcPayload is null)
     {
-        Console.Error.WriteLine("[translator] Retro WFC lowering is project-specific and requires a profile with a Retro WFC bootstrap hook.");
+        Console.Error.WriteLine("[translator] Retro WFC lowering is project-specific and requires a profile with retro_wfc: true.");
         return 1;
     }
     var modName = optionValues.GetValueOrDefault("--mod-name")
@@ -2051,7 +2066,7 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     var moduleLinkBaseText = optionValues.GetValueOrDefault("--module-link-base");
     var moduleLinkBase = moduleLinkBaseText is not null
         ? ParseAddress(moduleLinkBaseText)
-        : profile?.ModuleLinkBase ?? moduleGuestBase;
+        : profile is null ? moduleGuestBase : RetroRewindRegionPatches.ModuleLinkBase(BootRegisters.Read(dolFile.Value).StackTop);
     TrackedFs.CreateDirectory(outDir);
 
     var pul = KamekPulFile.Load(codePul);
@@ -3182,7 +3197,7 @@ int RunGenerateDataInit()
         dol,
         rels.Value,
         output,
-        loadedProject.Identity.DisplayName);
+        loadedProject.Identity.Id);
     
     // Emit the guest symbol table for crash-report symbolization. The function
     // map is already the project's authoritative name source; the runtime only
@@ -3871,6 +3886,8 @@ static void WriteUsage(TextWriter writer, IReadOnlyList<string> commands)
 static string[] KnownCommands() => new[]
 {
     "info",
+    "new-game",
+    "translate",
     "generate-data-init",
     "translate-recursive",
     "translate-mod",
@@ -3879,7 +3896,6 @@ static string[] KnownCommands() => new[]
     "emit-native-index",
     "check-base-mod-awareness",
     "validate-retro-wfc-payload",
-    "new-game",
     "make-signatures",
     "project-info",
     "list-translation-inputs"
@@ -3897,6 +3913,10 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
     "generate-data-init" => (null, new CommandOption[]
     {
         new("--provenance-file", "path")
+    }),
+    "translate" => (null, new CommandOption[]
+    {
+        new("--threads", "N")
     }),
     "translate-recursive" => ("[<start_addr>]", new CommandOption[]
     {
@@ -4066,11 +4086,7 @@ void WriteRuntimeConfig(DolFile dol)
     var missing = RuntimeConfigGenerator.WriteGuestSymbols(
         Path.Combine(Path.GetDirectoryName(configPath)!, "guest_symbols.inc"), runtimeNativeIndex.Value, functionMap);
     if (missing.Count > 0)
-    {
-        var shared = missing.Except(SdkSignature.RuntimeNames(loadedProject.Runtime.NativeRegistrationRoot).GameOnly).ToArray();
-        if (shared.Length > 0)
-            Console.WriteLine($"[translator] Runtime symbols this game's map does not have ({shared.Length}): {string.Join(", ", shared)}");
-    }
+        Console.WriteLine($"[translator] Runtime symbols this game's map does not have ({missing.Count}): {string.Join(", ", missing)}");
 }
 
 DolFile LoadDol()
@@ -4082,9 +4098,9 @@ IReadOnlyList<RelImage> LoadRels()
 {
     var inputs = RequireProject().Inputs.Rels;
     if (inputs.Any(rel => rel.LoadAddress is null) &&
-        functionMap?.AddressesOf("OS::__Link") is not [_, ..])
+        functionMap?.AddressesOf("Link") is not [_, ..])
         Console.Error.WriteLine(
-            "[translator] The map does not name OS::__Link, the function OSLink and OSLinkFixed call, so the game crashes when it loads a REL.");
+            "[translator] The map does not name Link, the function OSLink and OSLinkFixed call, so the game crashes when it loads a REL.");
     return RelLinker.Link(inputs.Select(rel => (RelFile.Load(rel.Path, floating: rel.LoadAddress is null), rel.LoadAddress)));
 }
 

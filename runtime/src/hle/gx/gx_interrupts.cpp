@@ -69,10 +69,10 @@ namespace GxInterrupts {
 void Init() {
     std::memset(Memory::GetPointer(kPiRegs, 0x400), 0, 0x400);
     Memory::Write16(kCpStatus, kCpIdle);
-    Memory::TryWrite32(GUEST_ADDRESS(GX::sPiRegs), kPiRegs);
-    Memory::TryWrite32(GUEST_ADDRESS(GX::sCpRegs), kCpRegs);
-    Memory::TryWrite32(GUEST_ADDRESS(GX::sPeRegs), kPeRegs);
-    Memory::TryWrite32(GUEST_ADDRESS(GX::sMemRegs), kMemRegs);
+    Memory::TryWrite32(GUEST_ADDRESS(__piReg), kPiRegs);
+    Memory::TryWrite32(GUEST_ADDRESS(__cpReg), kCpRegs);
+    Memory::TryWrite32(GUEST_ADDRESS(__peReg), kPeRegs);
+    Memory::TryWrite32(GUEST_ADDRESS(__memReg), kMemRegs);
     GXSetDrawDoneCallback([] { Post(std::nullopt); });
 }
 

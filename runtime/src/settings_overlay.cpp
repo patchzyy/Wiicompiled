@@ -644,7 +644,7 @@ void SetKeyboardActive(uint32_t port, bool active) {
 
 void DrawKeyboardSettings(uint32_t port) {
     PushMenuTextWrap();
-    ImGui::TextUnformatted("Default: WASD to steer, mouse left to accelerate, Space to brake.");
+    ImGui::TextUnformatted(g_gameHooks.keyboardDefaults);
     ImGui::PopTextWrapPos();
     if (!ImGui::CollapsingHeader("Customize keys")) return;
     ImGui::Indent();
@@ -1111,9 +1111,7 @@ void DrawGraphicsSettings() {
     const char* currentFrameInterpolationMode =
         kFrameInterpolationModes[static_cast<size_t>(g_frameInterpolationMode)];
     bool frameInterpolationModeChanged = false;
-    const char* interpolationLabel =
-        g_gameHooks.title ? "Race frame interpolation (experimental)" : "Frame interpolation (experimental)";
-    if (ImGui::BeginCombo(interpolationLabel, currentFrameInterpolationMode)) {
+    if (ImGui::BeginCombo(g_gameHooks.frameInterpolationLabel, currentFrameInterpolationMode)) {
         for (int mode = 0; mode < static_cast<int>(kFrameInterpolationModes.size()); ++mode) {
             const bool selected = g_frameInterpolationMode == mode;
             if (ImGui::Selectable(kFrameInterpolationModes[static_cast<size_t>(mode)], selected)) {

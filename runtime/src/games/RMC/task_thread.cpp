@@ -30,10 +30,10 @@ bool ShouldRetryThpPrepareAfterClose(uint32_t callback, uint32_t arg, uint32_t r
     if (state != 0) {
         return false;
     }
-    if (!Memory::Contains(GUEST_ADDRESS(THP::sInitialized), 4) || !Memory::Contains(GUEST_ADDRESS(THP::sWorkBuffer), 4)) {
+    if (!Memory::Contains(GUEST_ADDRESS(Initialized), 4) || !Memory::Contains(GUEST_ADDRESS(THP::sWorkBuffer), 4)) {
         return false;
     }
-    const uint32_t thpInit = Memory::Read32(GUEST_ADDRESS(THP::sInitialized));
+    const uint32_t thpInit = Memory::Read32(GUEST_ADDRESS(Initialized));
     const uint32_t thpOpen = Memory::Read32(GUEST_ADDRESS(THP::sWorkBuffer));
     return thpInit != 0 && thpOpen != 0;
 }
@@ -52,7 +52,7 @@ uint32_t RunMovieManagerPrepareAsync(uint32_t manager, CpuContext* cpu)
         CpuContextScope scope(cpu);
         cpu->gpr[3] = manager + 0x28u;
         cpu->gpr[4] = 0;
-        InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerOpen), cpu);
+        InvokeIndirectCpu(GUEST_ADDRESS(THPPlayerOpen), cpu);
         return cpu->gpr[3];
     };
 
@@ -60,8 +60,8 @@ uint32_t RunMovieManagerPrepareAsync(uint32_t manager, CpuContext* cpu)
     if (openResult == 0 && ShouldRetryThpPrepareAfterClose(GUEST_ADDRESS(MovieManager::PrepareAsync), manager, 0)) {
         {
             CpuContextScope scope(cpu);
-            InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerStop), cpu); // THP__PlayerStop
-            InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerClose), cpu); // THP__PlayerClose
+            InvokeIndirectCpu(GUEST_ADDRESS(THPPlayerStop), cpu); // THP__PlayerStop
+            InvokeIndirectCpu(GUEST_ADDRESS(THPPlayerClose), cpu); // THP__PlayerClose
         }
         if (Memory::Contains(GUEST_ADDRESS(THP::sWorkBuffer), 8) && Memory::Read32(GUEST_ADDRESS(THP::sWorkBuffer)) != 0) {
             Memory::Write32(GUEST_ADDRESS(THP::sWorkBuffer), 0);
@@ -81,8 +81,8 @@ uint32_t RunMovieManagerPrepareAsync(uint32_t manager, CpuContext* cpu)
     {
         CpuContextScope scope(cpu);
         cpu->gpr[3] = manager + 0x10u;
-        InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerGetVideoInfo), cpu); // THP__PlayerGetVideoInfo
-        InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerCalcNeedMemory), cpu); // THP__PlayerCalcNeedMemory
+        InvokeIndirectCpu(GUEST_ADDRESS(THPPlayerGetVideoInfo), cpu); // THP__PlayerGetVideoInfo
+        InvokeIndirectCpu(GUEST_ADDRESS(THPPlayerCalcNeedMemory), cpu); // THP__PlayerCalcNeedMemory
     }
     const uint32_t needMemory = cpu->gpr[3];
     Memory::Write32(manager + 0x20u, needMemory);
@@ -92,7 +92,7 @@ uint32_t RunMovieManagerPrepareAsync(uint32_t manager, CpuContext* cpu)
     {
         CpuContextScope scope(cpu);
         cpu->gpr[3] = setBufferArg;
-        InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerSetBuffer), cpu); // THP__PlayerSetBuffer
+        InvokeIndirectCpu(GUEST_ADDRESS(THPPlayerSetBuffer), cpu); // THP__PlayerSetBuffer
     }
 
     const uint32_t mode = Memory::Read32(manager + 0xA8u);
@@ -103,7 +103,7 @@ uint32_t RunMovieManagerPrepareAsync(uint32_t manager, CpuContext* cpu)
         cpu->gpr[3] = Memory::Read32(manager + 0x24u);
         cpu->gpr[4] = audioSystem;
         cpu->gpr[5] = 0;
-        InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerPrepare), cpu); // THP__PlayerPrepare
+        InvokeIndirectCpu(GUEST_ADDRESS(THPPlayerPrepare), cpu); // THP__PlayerPrepare
         prepareResult = cpu->gpr[3];
     }
     if (prepareResult != 0) {
@@ -162,7 +162,7 @@ extern "C" void TaskThread_run_HLE(CpuContext* ctx) {
             cpu->gpr[3] = taskThread + kTaskMessageQueueOffset;
             cpu->gpr[4] = outMsgPtr;
             cpu->gpr[5] = 1; // OS_MESSAGE_BLOCK
-            InvokeIndirectCpu(GUEST_ADDRESS(OS::ReceiveMessage), cpu); // OSReceiveMessage
+            InvokeIndirectCpu(GUEST_ADDRESS(OSReceiveMessage), cpu); // OSReceiveMessage
         }
 
         const uint32_t job = Memory::Read32(outMsgPtr);
@@ -198,7 +198,7 @@ extern "C" void TaskThread_run_HLE(CpuContext* ctx) {
                     cpu->gpr[3] = doneQueue;
                     cpu->gpr[4] = token;
                     cpu->gpr[5] = 0; // OS_MESSAGE_NOBLOCK
-                    InvokeIndirectCpu(GUEST_ADDRESS(OS::SendMessage), cpu); // OSSendMessage
+                    InvokeIndirectCpu(GUEST_ADDRESS(OSSendMessage), cpu); // OSSendMessage
                 }
             }
         }

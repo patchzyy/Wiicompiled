@@ -90,12 +90,13 @@ mkw_native_source_digest() {
 
 # The native registrations the translator reads from runtime/src. A current native-index.json
 # stands in for the sources (minus its source digest), so runtime edits that leave the
-# registrations alone keep the translation; a missing or stale index falls back to the sources.
-# $1 = workspace.
+# registrations alone keep the translation; a missing or stale index, or one made for another game,
+# falls back to the sources. the caller sets game_id. $1 = workspace.
 mkw_native_index_identity() {
     local index="$1/runtime/native-index.json" recorded
     recorded=$(mkw_read_identity "$index" sourceDigest)
-    if [[ -n "$recorded" && -d "$1/runtime/src" && "$recorded" == "$(mkw_native_source_digest "$1/runtime/src")" ]]; then
+    if [[ -n "$recorded" && "$(mkw_read_identity "$index" gameFolder)" == "${game_id:0:3}" &&
+        -d "$1/runtime/src" && "$recorded" == "$(mkw_native_source_digest "$1/runtime/src")" ]]; then
         printf 'native-index %s\n' "$(grep -v '^[[:space:]]*"sourceDigest"[[:space:]]*:' "$index" | mkw_sha256)"
     else
         mkw_digest_tree "$1" runtime/src
@@ -103,14 +104,14 @@ mkw_native_index_identity() {
 }
 
 # Everything the base translation depends on: game inputs, project, native registrations, the
-# translator itself and the build script that drives it.
+# translator itself and the build script that drives it. the caller sets assets.
 # $1 = workspace, $2 = translator, $3 = build script, $4 = selected project.
 mkw_translation_identity() {
     local workspace=$1 translator=$2 script=$3 directory=$4
     directory=${directory#"$workspace/"}
     {
         printf 'mkw-translation-v3\n'
-        printf 'dol %s\n' "$(mkw_digest_path "$workspace/Assets/main.dol")"
+        printf 'dol %s\n' "$(mkw_digest_path "$assets/main.dol")"
         printf 'translator %s\n' "$(mkw_digest_path "$translator")"
         printf 'script %s\n' "$(mkw_digest_path "$script")"
         printf 'symbols %s\n' "$(mkw_digest_path "$workspace/runtime/include/guest_abi/guest_symbols.h")"
@@ -139,15 +140,18 @@ mkw_toolchain_identity() {
 }
 
 # match by main.dol for a build, or by disc id before the installer extracts it.
-# the caller supplies translator() and cmake_bin, including for a packaged setup.
+# the caller supplies translator() and cmake_bin, including for a packaged setup, and project_name
+# for a project that keeps its own Assets.
 mkw_resolve_project() {
-    local workspace=$1 disc_id=${2:-} dol_sha="" json fields header
+    local workspace=$1 disc_id=${2:-} name=${project_name:-} dol_sha="" json fields header
+    local assets=$workspace/${name:+projects/$name/}Assets
     if [[ -z "$disc_id" ]]; then
-        dol_sha=$(mkw_sha256 "$workspace/Assets/main.dol") || return 1
+        dol_sha=$(mkw_sha256 "$assets/main.dol") || return 1
     fi
     for project in "$workspace"/projects/*/recomp.yml; do
-        [[ -f "$project" ]] || continue
-        json=$(translator project-info --project "$project") || return 1
+        [[ -f "$project" && ( -z "$name" || "$project" == "$workspace/projects/$name/recomp.yml" ) ]] || continue
+        # an unfinished project must not stop the others
+        json=$(translator project-info --project "$project") || continue
         fields=$(PROJECT_INFO="$json" "$cmake_bin" "-DDISC_ID=$disc_id" "-DDOL_SHA=$dol_sha" \
             -P "${BASH_SOURCE[0]%/*}/ProjectInfo.cmake") || return 1
         [[ -n "$fields" ]] || continue
@@ -161,8 +165,8 @@ mkw_resolve_project() {
             IFS= read -r expected_dol_sha256
             IFS= read -r game_id
         } <<< "$fields" || return 1
-        if [[ -z "$disc_id" && -f "$workspace/Assets/DATA/sys/boot.bin" ]]; then
-            header=$(head -c 6 "$workspace/Assets/DATA/sys/boot.bin")
+        if [[ -z "$disc_id" && -f "$assets/DATA/sys/boot.bin" ]]; then
+            header=$(head -c 6 "$assets/DATA/sys/boot.bin")
             if [[ "$header" != "$game_id" ]]; then
                 printf 'The extracted game data is %s but main.dol is %s; extract the game again.\n' "$header" "$game_id" >&2
                 return 1

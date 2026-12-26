@@ -61,8 +61,8 @@ extern "C" void PPCHalt_HLE()
 
 PPC_NATIVE_OVERRIDE_VOID(PPCHalt, PPCHalt_HLE, (), ());
 
-// OS::Panic
-extern "C" void OS__Panic_801A2660_Cpu(CpuContext* ctx)
+// OSPanic
+extern "C" void OS__Panic_HLE(CpuContext* ctx)
 {
     const uint32_t file_ptr = ctx ? ctx->gpr[3] : 0;
     const int line = ctx ? static_cast<int>(ctx->gpr[4]) : 0;
@@ -122,7 +122,7 @@ extern "C" void OS__Panic_801A2660_Cpu(CpuContext* ctx)
     std::exit(EXIT_FAILURE);
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::Panic, OS__Panic_801A2660_Cpu, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSPanic, OS__Panic_HLE, (CpuContext* ctx), (ctx));
 
 // OSResetSystem
 extern "C" uint32_t OSResetSystem()
@@ -140,7 +140,7 @@ extern "C" uint32_t OSResetSystem()
     return 0; // unreachable, but keeps the signature consistent with callers
 }
 
-PPC_NATIVE_OVERRIDE(OS::ResetSystem, OSResetSystem, uint32_t, (), ());
+PPC_NATIVE_OVERRIDE(OSResetSystem, OSResetSystem, uint32_t, (), ());
 
 // exit(int status)
 extern "C" uint32_t Exit_HLE(int status)

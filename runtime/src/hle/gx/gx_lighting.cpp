@@ -68,7 +68,7 @@ extern "C" void GX__LoadLightObjImm(uint32_t la, uint32_t lid) {
     InitializeHostLightFromGuest(host, la);
     GxWorker::Run([host, lid]() mutable { GXLoadLightObjImm(&host, static_cast<GXLightID>(lid)); });
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::LoadLightObjImm, GX__LoadLightObjImm, (uint32_t la, uint32_t lid), (la, lid));
+PPC_NATIVE_OVERRIDE_VOID(GXLoadLightObjImm, GX__LoadLightObjImm, (uint32_t la, uint32_t lid), (la, lid));
 
 // ============================================================================
 // Channel Control
@@ -79,21 +79,21 @@ extern "C" void GX__SetChanAmbColor(uint32_t c, uint32_t cp) {
     GXColor color = DecodeGxColor(Memory::Read32(cp));
     GxWorker::Run([c, color] { GXSetChanAmbColor((GXChannelID)c, color); });
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetChanAmbColor, GX__SetChanAmbColor, (uint32_t c, uint32_t cp), (c, cp));
+PPC_NATIVE_OVERRIDE_VOID(GXSetChanAmbColor, GX__SetChanAmbColor, (uint32_t c, uint32_t cp), (c, cp));
 
 extern "C" void GX__SetChanMatColor(uint32_t c, uint32_t cp) {
     EnsureAuroraFrameActive();
     GXColor color = DecodeGxColor(Memory::Read32(cp));
     GxWorker::Run([c, color] { GXSetChanMatColor((GXChannelID)c, color); });
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetChanMatColor, GX__SetChanMatColor, (uint32_t c, uint32_t cp), (c, cp));
+PPC_NATIVE_OVERRIDE_VOID(GXSetChanMatColor, GX__SetChanMatColor, (uint32_t c, uint32_t cp), (c, cp));
 
 extern "C" void GX__SetNumChans(uint32_t n) {
     GX_DEFER_CALL(GX__SetNumChans, n); GXSetNumChans((u8)n); }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetNumChans, GX__SetNumChans, (uint32_t n), (n));
+PPC_NATIVE_OVERRIDE_VOID(GXSetNumChans, GX__SetNumChans, (uint32_t n), (n));
 
 extern "C" void GX__SetChanCtrl(uint32_t ch, uint32_t en, uint32_t as, uint32_t ms, uint32_t lm, uint32_t df, uint32_t af) {
     GX_DEFER_CALL(GX__SetChanCtrl, ch, en, as, ms, lm, df, af);
     GXSetChanCtrl((GXChannelID)ch, en!=0, (GXColorSrc)as, (GXColorSrc)ms, lm, (GXDiffuseFn)df, (GXAttnFn)af);
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetChanCtrl, GX__SetChanCtrl, (uint32_t ch, uint32_t en, uint32_t as, uint32_t ms, uint32_t lm, uint32_t df, uint32_t af), (ch, en, as, ms, lm, df, af));
+PPC_NATIVE_OVERRIDE_VOID(GXSetChanCtrl, GX__SetChanCtrl, (uint32_t ch, uint32_t en, uint32_t as, uint32_t ms, uint32_t lm, uint32_t df, uint32_t af), (ch, en, as, ms, lm, df, af));

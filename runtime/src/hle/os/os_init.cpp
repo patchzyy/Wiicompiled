@@ -16,12 +16,6 @@
 #include "system_bridge.h"
 #include "guest_function_imports.h"
 
-extern "C" void OSInitAlarm_RecompModLateInit_HLE(CpuContext* ctx) {
-    GUEST_FUNC(OS::__ThreadInit)(ctx);
-}
-
-REGISTER_NATIVE_FUNCTION_AS(OS::__ThreadInit, OSInitAlarm_RecompModLateInit_HLE);
-
 namespace {
 std::string ReadGuestCStringLimited(uint32_t address, size_t limit = 4096) {
     if (address == 0) {
@@ -65,7 +59,7 @@ extern "C" void OSFatal_HLE(CpuContext* ctx) {
     std::exit(EXIT_FAILURE);
 }
 
-REGISTER_NATIVE_FUNCTION_AS(OS::Fatal, OSFatal_HLE);
+REGISTER_NATIVE_FUNCTION_AS(OSFatal, OSFatal_HLE);
 
 // Serial Interface (SI) - GameCube controller ports; stubbed since we don't emulate the MMIO.
 
@@ -93,7 +87,7 @@ extern "C" uint32_t OS____InitMemoryProtection_HLE(uint32_t r3, uint32_t r4, uin
     return 0;
 }
 
-PPC_NATIVE_OVERRIDE(OS::__InitMemoryProtection, OS____InitMemoryProtection_HLE, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8), (r3, r4, r5, r6, r7, r8));
+PPC_NATIVE_OVERRIDE(__OSInitMemoryProtection, OS____InitMemoryProtection_HLE, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8), (r3, r4, r5, r6, r7, r8));
 
 // OSGetConsoleType: standard Wii = 0x12, NDEV (expanded MEM2) = 0x10000012;
 // games can use the NDEV result to enable an extra-memory heap path.
@@ -114,7 +108,7 @@ extern "C" uint32_t OS__GetConsoleType(uint32_t /*r4*/, uint32_t /*r5*/, uint32_
 }
 
 // Register the function
-PPC_NATIVE_OVERRIDE(OS::GetConsoleType, OS__GetConsoleType, uint32_t, (uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8, uint32_t r31), (r4, r5, r6, r7, r8, r31));
+PPC_NATIVE_OVERRIDE(OSGetConsoleType, OS__GetConsoleType, uint32_t, (uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8, uint32_t r31), (r4, r5, r6, r7, r8, r31));
 
 // OSGetResetCode: real version reads MMIO 0xCC003024; we always report
 // Cold Boot (0).
@@ -130,7 +124,7 @@ extern "C" uint32_t OSGetResetCode_HLE()
 }
 
 // Register the function
-PPC_NATIVE_OVERRIDE(OS::GetResetCode, OSGetResetCode_HLE, uint32_t, (), ());
+PPC_NATIVE_OVERRIDE(OSGetResetCode, OSGetResetCode_HLE, uint32_t, (), ());
 
 // __OSInitSTM: real version opens /dev/stm/* handles. we stub it by writing
 // fake handles and the success flag into the SDA (r13) block so OSResetSystem's checks pass.
@@ -152,7 +146,7 @@ extern "C" uint32_t __OSInitSTM_HLE(CpuContext* ctx)
 }
 
 // Register the function
-PPC_NATIVE_OVERRIDE(OS::__InitSTM, __OSInitSTM_HLE, uint32_t, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE(__OSInitSTM, __OSInitSTM_HLE, uint32_t, (CpuContext* ctx), (ctx));
 
 
 extern "C" void OS____PSInit()
@@ -160,7 +154,7 @@ extern "C" void OS____PSInit()
     RT_LOG(RT_TAG_OS) << "OS____PSInit called (stubbed)" << std::endl;
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::__PSInit, OS____PSInit, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__OSPSInit, OS____PSInit, (), ());
 
 
 

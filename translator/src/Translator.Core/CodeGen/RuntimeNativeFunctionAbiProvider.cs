@@ -33,7 +33,7 @@ public sealed class RuntimeNativeFunctionAbiProvider : IGuestFunctionAbiProvider
 
     /// <summary>
     /// Builds the declared-ABI provider, trusting only void stubs whose addresses are in
-    /// <paramref name="includeAddresses"/> (the project's <c>native_abi_directories</c>); stub
+    /// <paramref name="includeAddresses"/> (the gx natives); stub
     /// signatures outside that set are documentation, not ABI contracts.
     /// </summary>
     public static RuntimeNativeFunctionAbiProvider FromIndex(

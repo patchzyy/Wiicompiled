@@ -74,7 +74,7 @@ int32_t ComputeThreadEffectivePriority(uint32_t threadPtr)
 
 bool IsThpVideoDecoderEntry(uint32_t entryFunc)
 {
-    return entryFunc == GUEST_ADDRESS(THP::VideoDecoder) || entryFunc == GUEST_ADDRESS(THP::VideoDecoderOnMemory);
+    return entryFunc == GUEST_ADDRESS(VideoDecoder) || entryFunc == GUEST_ADDRESS(VideoDecoderForOnMemory);
 }
 
 void InsertThreadIntoQueueByPriority(uint32_t queuePtr, uint32_t threadPtr, int32_t priority)
@@ -211,7 +211,7 @@ void UnlockAllThreadMutexes(CpuContext* cpu, uint32_t threadPtr)
     }
     CpuContextScope scope(cpu);
     cpu->gpr[3] = threadPtr;
-    InvokeIndirectCpu(GUEST_ADDRESS(OS::__UnlockAllMutex), cpu); // __OSUnlockAllMutex
+    InvokeIndirectCpu(GUEST_ADDRESS(__OSUnlockAllMutex), cpu); // __OSUnlockAllMutex
 }
 
 // Shared tail of OSExitThread/OSCancelThread: clears context, delists if detached, marks
@@ -306,7 +306,7 @@ extern "C" void OSCreateThread_HLE(CpuContext* ctx)
             cpu->gpr[3] = threadPtr;
             cpu->gpr[4] = entryFunc;
             cpu->gpr[5] = alignedStack - 8;
-            InvokeIndirectCpu(GUEST_ADDRESS(OS::InitContext), cpu); // OSInitContext
+            InvokeIndirectCpu(GUEST_ADDRESS(OSInitContext), cpu); // OSInitContext
         }
 
         if (IsThpVideoDecoderEntry(entryFunc)) {
@@ -320,7 +320,7 @@ extern "C" void OSCreateThread_HLE(CpuContext* ctx)
 
         }
 
-        ::Memory::Write32(threadPtr + 0x84u, GUEST_ADDRESS(RVL::OS::ExitThread)); // LR = OSExitThread
+        ::Memory::Write32(threadPtr + 0x84u, GUEST_ADDRESS(OSExitThread)); // LR = OSExitThread
         ::Memory::Write32(threadPtr + 0x0Cu, entryArg);    // r3 = argument
 
         // Stack info
@@ -336,7 +336,7 @@ extern "C" void OSCreateThread_HLE(CpuContext* ctx)
         // match the original OSCreateThread slow path, which runs once the FPU
         // error handler is installed: both FPR save areas start as NaNs.
         const uint32_t kSchedulerInitFlagAddr = GUEST_ADDRESS(OS::sErrorTable);
-        const uint32_t kThreadAttrSourceAddr = GUEST_ADDRESS(OS::sErrorFpscr);
+        const uint32_t kThreadAttrSourceAddr = GUEST_ADDRESS(__OSFpscrEnableBits);
         if (Memory::Contains(kSchedulerInitFlagAddr, 4) &&
             ::Memory::Read32(kSchedulerInitFlagAddr) != 0) {
             uint32_t srr1 = ::Memory::Read32(threadPtr + 0x19Cu);
@@ -392,7 +392,7 @@ extern "C" void OSCreateThread_HLE(CpuContext* ctx)
         cpu->gpr[3] = 0; // Return failure
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(OS::CreateThread, OSCreateThread_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSCreateThread, OSCreateThread_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void OSExitThread_HLE(CpuContext* ctx)
 {
@@ -418,7 +418,7 @@ extern "C" void OSExitThread_HLE(CpuContext* ctx)
 
     OS__RestoreInterrupts(irqState);
 }
-PPC_NATIVE_OVERRIDE_VOID(RVL::OS::ExitThread, OSExitThread_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSExitThread, OSExitThread_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void OSCancelThread_HLE(CpuContext* ctx)
 {
@@ -462,7 +462,7 @@ extern "C" void OSCancelThread_HLE(CpuContext* ctx)
 
     OS__RestoreInterrupts(irqState);
 }
-PPC_NATIVE_OVERRIDE_VOID(OS::CancelThread, OSCancelThread_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSCancelThread, OSCancelThread_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void OSJoinThread_HLE(CpuContext* ctx)
 {
@@ -521,7 +521,7 @@ extern "C" void OSJoinThread_HLE(CpuContext* ctx)
     OS__RestoreInterrupts(irqState);
     cpu->gpr[3] = result;
 }
-PPC_NATIVE_OVERRIDE_VOID(OS::JoinThread, OSJoinThread_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSJoinThread, OSJoinThread_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void OSDetachThread_HLE(CpuContext* ctx)
 {
@@ -551,7 +551,7 @@ extern "C" void OSDetachThread_HLE(CpuContext* ctx)
 
     OS__RestoreInterrupts(irqState);
 }
-PPC_NATIVE_OVERRIDE_VOID(OS::DetachThread, OSDetachThread_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSDetachThread, OSDetachThread_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void OSSuspendThread_HLE(CpuContext* ctx)
 {
@@ -709,4 +709,4 @@ extern "C" void OSResumeThread_HLE(CpuContext* ctx)
     
     OS__RestoreInterrupts(irqState);
 }
-PPC_NATIVE_OVERRIDE_VOID(OS::ResumeThread, OSResumeThread_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSResumeThread, OSResumeThread_HLE, (CpuContext* ctx), (ctx));

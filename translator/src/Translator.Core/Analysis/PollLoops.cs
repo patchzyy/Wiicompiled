@@ -25,12 +25,12 @@ public sealed class PollLoops
     // functions with effects that a waiting loop may still repeat
     private static readonly Dictionary<string, KnownCallee> KnownCallees = new(StringComparer.Ordinal)
     {
-        ["OS::DisableInterrupts"] = new(),
-        ["OS::EnableInterrupts"] = new(),
-        ["OS::RestoreInterrupts"] = new(GprReads: 1u << 3),
-        ["OS::GetTime"] = new(Effect: Effect.ReadsClock),
-        ["OS::__GetSystemTime"] = new(Effect: Effect.ReadsClock),
-        ["OS::YieldThread"] = new(),
+        ["OSDisableInterrupts"] = new(),
+        ["OSEnableInterrupts"] = new(),
+        ["OSRestoreInterrupts"] = new(GprReads: 1u << 3),
+        ["OSGetTime"] = new(Effect: Effect.ReadsClock),
+        ["__OSGetSystemTime"] = new(Effect: Effect.ReadsClock),
+        ["OSYieldThread"] = new(),
         ["PPCSync"] = new(),
         ["VIGetRetraceCount"] = new(),
         ["VIGetNextField"] = new()

@@ -19,7 +19,7 @@ public sealed record SdkSignature(
         var games = new HashSet<string>();
         foreach (var file in NativeSourceParsing.ReadDirectory(source))
         {
-            var names = file.RelativePath.StartsWith("games/", StringComparison.OrdinalIgnoreCase) ? games : shared;
+            var names = file.GameFolder is null ? shared : games;
             names.UnionWith(RuntimeNativeIndexBuilder.GuestNamesIn(file.Content));
         }
         var index = new RuntimeNativeIndex([], [], [], shared.Order(StringComparer.Ordinal).ToArray());
@@ -130,7 +130,7 @@ public sealed record SdkSignature(
         (name.EndsWith("_switch", StringComparison.Ordinal) || name.Contains("_caseD_", StringComparison.Ordinal));
 
     internal static bool IsThunk(string name) =>
-        name.StartsWith("_save_", StringComparison.Ordinal) || name.StartsWith("_rest_", StringComparison.Ordinal);
+        name.StartsWith("_save", StringComparison.Ordinal) || name.StartsWith("_rest", StringComparison.Ordinal);
 
     internal static uint? ReadPointer(DolFile dol, uint address)
     {

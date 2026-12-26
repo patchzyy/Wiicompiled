@@ -16,6 +16,7 @@ usage() {
 Usage: local-build-macos.command --output-dir DIR [options]
 
   --workspace DIR                 Repository root (default: this script's parent directory)
+  --project NAME                  Folder under projects/ that keeps its own Assets, as new-game writes them
   --profile {base|retro-rewind|both}  Product to build (default: base)
   --output-dir DIR                Output .app directory (required; Retro Rewind for both)
   --base-output-dir DIR           Base .app directory (required with --profile both)
@@ -33,7 +34,7 @@ Usage: local-build-macos.command --output-dir DIR [options]
 EOF
 }
 
-workspace="$default_workspace"; profile=base; output_dir=""; base_output_dir=""
+workspace="$default_workspace"; project_name=""; profile=base; output_dir=""; base_output_dir=""
 game=""; nodtool=""; retro_root=""; retro_wfc=""; skip_retro_wfc=0; force_clean=0
 parallel=0; cmake_bin=cmake; ninja_bin=ninja; dotnet_bin=dotnet; translator_bin=""
 setup_version=""
@@ -54,6 +55,7 @@ while (($#)); do
         --profile) require_value "$@"; profile=$2; shift 2 ;;
         --output-dir) require_value "$@"; output_dir=$2; shift 2 ;;
         --base-output-dir) require_value "$@"; base_output_dir=$2; shift 2 ;;
+        --project) require_value "$@"; project_name=$2; shift 2 ;;
         --game) require_value "$@"; game=$2; shift 2 ;;
         --nodtool) require_value "$@"; nodtool=$2; shift 2 ;;
         --retro-rewind-package-dir) require_value "$@"; retro_root=$2; shift 2 ;;
@@ -111,7 +113,7 @@ if ! "$cc_bin" -x objective-c -fsyntax-only -isysroot "$macos_sysroot" -arch "$m
 fi
 rm -rf "$objc_probe_dir"
 
-assets="$workspace/Assets"; generated="$workspace/generated"
+assets="$workspace/${project_name:+projects/$project_name/}Assets"; generated="$workspace/generated"
 functions="$generated/functions"; metadata="$generated/base_translation_output.json"
 shards="$generated/build_shards"
 # Per-step skip records (translator --provenance-file); same layout as LocalBuild.ps1. They live

@@ -14,7 +14,6 @@ mkdir -p "$directory" "$workspace/Assets"
 dd if=/dev/zero of="$workspace/Assets/main.dol" bs=256 count=1 2>/dev/null
 touch "$directory/MAP.txt"
 cat > "$directory/recomp.yml" <<YAML
-name: Test
 game_id: TEST01
 dol_sha256: $(mkw_sha256 "$workspace/Assets/main.dol")
 YAML
@@ -26,7 +25,7 @@ printf 'rels:\n' >> "$directory/recomp.yml"
 for name in first second; do
     printf '%s' "$name" > "$workspace/Assets/$name.rel"
     cat >> "$directory/recomp.yml" <<YAML
-  - path: Assets/$name.rel
+  - path: $name.rel
     sha256: $(mkw_sha256 "$workspace/Assets/$name.rel")
 YAML
 done

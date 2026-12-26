@@ -13,14 +13,14 @@ internal static class GuestSaveRestoreThunkTestDefaults
     // maps for tests that run the cli in this process need these too, since it installs its own ranges
     internal static readonly string[] MapLines =
     [
-        "800214f8 _save_fpr_23",
-        "8002150c _save_fpr_28",
-        "80021544 _rest_fpr_23",
-        "80021558 _rest_fpr_28",
-        "8002156c _save_gpr_14",
-        "800215a0 _save_gpr_27",
-        "800215b8 _rest_gpr_14",
-        "800215ec _rest_gpr_27"
+        "800214f8 _savefpr_23",
+        "8002150c _savefpr_28",
+        "80021544 _restfpr_23",
+        "80021558 _restfpr_28",
+        "8002156c _savegpr_14",
+        "800215a0 _savegpr_27",
+        "800215b8 _restgpr_14",
+        "800215ec _restgpr_27"
     ];
 
     [ModuleInitializer]

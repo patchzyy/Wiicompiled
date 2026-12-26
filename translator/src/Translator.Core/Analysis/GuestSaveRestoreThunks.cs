@@ -15,7 +15,7 @@ public sealed record GuestSaveRestoreThunkRange(uint BaseAddress, int FirstRegis
 
 /// <summary>
 /// The four CodeWarrior save/restore thunk ranges, derived once from the function map's symbol names
-/// (<c>_save_gpr_14</c>, <c>_rest_gpr_14</c>, <c>_save_fpr_23</c>, <c>_rest_fpr_23</c> ...) and published
+/// (<c>_savegpr_14</c>, <c>_restgpr_14</c>, <c>_savefpr_23</c>, <c>_restfpr_23</c> ...) and published
 /// here instead of threaded as a parameter through the three passes that recognize these thunks.
 /// </summary>
 public sealed class GuestSaveRestoreThunks
@@ -50,10 +50,10 @@ public sealed class GuestSaveRestoreThunks
 
     public static GuestSaveRestoreThunks FromFunctionMap(FunctionMap map) =>
         new(
-            ResolveRange(map, "_save_gpr_"),
-            ResolveRange(map, "_rest_gpr_"),
-            ResolveRange(map, "_save_fpr_"),
-            ResolveRange(map, "_rest_fpr_"));
+            ResolveRange(map, "_savegpr_"),
+            ResolveRange(map, "_restgpr_"),
+            ResolveRange(map, "_savefpr_"),
+            ResolveRange(map, "_restfpr_"));
 
     /// <summary>
     /// Recovers (base, first, last register) from the family's named entries, validating that the

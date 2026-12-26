@@ -1435,11 +1435,11 @@ public class CodeGenTests
         File.WriteAllText(
             Path.Combine(tempDir, "gx_test.cpp"),
             """
-            PPC_NATIVE_OVERRIDE_VOID(GX::SetViewport, GX__SetViewport, (float l, uint32_t t, uint32_t out), (l, t, out));
-            PPC_NATIVE_OVERRIDE_VOID(OS::SetAlarm, OSSetAlarm_HLE, (CpuContext* ctx), (ctx));
+            PPC_NATIVE_OVERRIDE_VOID(GXSetViewport, GX__SetViewport, (float l, uint32_t t, uint32_t out), (l, t, out));
+            PPC_NATIVE_OVERRIDE_VOID(OSSetAlarm, OSSetAlarm_HLE, (CpuContext* ctx), (ctx));
             """);
 
-        var map = FunctionMap.Parse(["801733b4 GX::SetViewport", "801a0870 OS::SetAlarm"], "test-map");
+        var map = FunctionMap.Parse(["801733b4 GXSetViewport", "801a0870 OSSetAlarm"], "test-map");
         var index = RuntimeNativeIndexBuilder.Build(tempDir).Bind(map);
         var provider = RuntimeNativeFunctionAbiProvider.FromIndex(index, map.Addresses.ToHashSet());
 

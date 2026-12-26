@@ -89,7 +89,7 @@ void SeedThread(uint32_t thread, uint32_t priority, uint32_t srr1 = 0x9032)
     Memory::Write32(thread + 4, 0x80100000 - thread % 0x10000);
     Memory::Write32(thread + 8, kGame.sda2Base);
     Memory::Write32(thread + 0x34, kGame.sdaBase);
-    Memory::Write32(thread + 0x84, GUEST_ADDRESS(RVL::OS::ExitThread));
+    Memory::Write32(thread + 0x84, GUEST_ADDRESS(OSExitThread));
     Memory::Write32(thread + 0x19c, srr1);
     Memory::Write32(thread + kThreadPriorityOffset, priority);
     Memory::Write32(thread + kThreadBasePriorityOffset, priority);
@@ -153,7 +153,7 @@ struct Fixture {
         g_cpu.gpr[29] = 0x29292929;
         g_cpu.gpr[31] = 0x31313131;
         g_entries.clear();
-        Register(GUEST_ADDRESS(OS::__UnlockAllMutex), UnlockAll);
+        Register(GUEST_ADDRESS(__OSUnlockAllMutex), UnlockAll);
         g_unlockCalls = 0;
         g_stage = 0;
         g_currentCpuContext = &g_cpu;
@@ -904,7 +904,7 @@ extern "C" void OSSleepThread_HLE(CpuContext*) { std::abort(); }
 namespace GuestFunctions {
 Entry BaseTranslation(uint32_t address)
 {
-    CHECK(address == GUEST_ADDRESS(OS::SaveContext));
+    CHECK(address == GUEST_ADDRESS(OSSaveContext));
     return +[](CpuContext* cpu) { cpu->gpr[3] = 0; };
 }
 } // namespace GuestFunctions

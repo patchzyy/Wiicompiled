@@ -25,8 +25,8 @@ uint32_t FilterScnRendererPathMaskOption(uint32_t pathMask) noexcept;
 // Some game-facing runtime options alter arguments at well-defined ABI
 // boundaries. Keep this independent of the dispatch mechanism: generated
 // static calls deliberately bypass InvokeDirectCpu for performance.
-// (used for the path mask filtering in ScnRenderer::createPath: depth of
-// field is always removed, bloom when the user disabled it)
+// (used for the path mask filtering in ScnRenderer::createPath, which leaves
+// out the post-processing the game's folder or the user disabled)
 // The raw dispatch table leaves these targets out, so an indirect call to one
 // always reaches InvokeIndirectCpuSlow, which applies the options; the fast
 // path every other indirect call takes never tests for them.
@@ -335,7 +335,7 @@ private:
 // the full guest register file instead of returning like a normal ABI call. It
 // can never be guarded.
 inline bool ShouldPreserveNonvolatileGprsForRawCpuCall(const TranslatedFunctionInfo* info) noexcept {
-    return info->kind == FunctionKind::Native && info->address != GUEST_ADDRESS(OS::LoadContext);
+    return info->kind == FunctionKind::Native && info->address != GUEST_ADDRESS(OSLoadContext);
 }
 
 inline uint32_t NonvolatileFprGuardMaskFor(const TranslatedFunctionInfo* info) noexcept {

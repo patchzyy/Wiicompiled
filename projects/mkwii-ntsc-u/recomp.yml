@@ -1,14 +1,13 @@
-name: Mario Kart Wii NTSC-U
+# Mario Kart Wii NTSC-U
 game_id: RMCE01
 dol_sha256: d2beec1b1645fcd134efe9e7e63774b546667764ed8d431029daccd725995694
 rels:
-  - path: Assets/StaticR.rel
+  - path: StaticR.rel
     sha256: 1168107f8fdef27a356df76036db55afe4fbf7752606dbac991726701133a617
     address: 0x8050BF60
 profiles:
   retro-rewind:
     mod_root: PulsarPacks/completed/RetroRewind/RetroRewind6
-    module_link_base: 0x80394F60
     retro_wfc: true
     riivolution:
       xml: xml/RetroRewind6.xml

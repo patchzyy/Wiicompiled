@@ -97,14 +97,30 @@ function(mkw_configure_translated_target target)
     mkw_bound_translated_compiles(${target})
 endfunction()
 
+# the game being built may have its own folder of runtime sources
+set(MKW_RUNTIME_CONFIG "${MKW_RUNTIME_SOURCE_DIR}/../generated/RuntimeConfig.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MKW_RUNTIME_CONFIG}")
+file(READ "${MKW_RUNTIME_CONFIG}" _runtime_config)
+if(NOT _runtime_config MATCHES "GAME_ID\\[\\] = \"(...)")
+    message(FATAL_ERROR "${MKW_RUNTIME_CONFIG} has no game id; run the translator first")
+endif()
+set(MKW_GAME_FOLDER "${CMAKE_MATCH_1}")
+file(GLOB_RECURSE MKW_GAME_SOURCES CONFIGURE_DEPENDS "${MKW_RUNTIME_SOURCE_DIR}/src/games/${MKW_GAME_FOLDER}/*.cpp")
+
 mkw_select_runtime_provider()
 if(MKW_RUNTIME_USE_PREBUILT)
+    set(MKW_RUNTIME_PREBUILT_TARGETS mkw_runtime_prebuilt)
     mkw_import_prebuilt_runtime(mkw_runtime_prebuilt "${MKW_NP_RUNTIME_ARCHIVE_PATH}")
+    if(MKW_GAME_SOURCES)
+        string(REGEX REPLACE "(\\.[a-z]+)$" "_${MKW_GAME_FOLDER}\\1" _game_archive "${MKW_NP_RUNTIME_ARCHIVE_PATH}")
+        mkw_import_prebuilt_runtime(mkw_game_runtime_prebuilt "${_game_archive}")
+        list(APPEND MKW_RUNTIME_PREBUILT_TARGETS mkw_game_runtime_prebuilt)
+    endif()
     # A replacement archive can carry an older mtime than the last link, so relink on fingerprint change.
     set(MKW_RUNTIME_PREBUILT_STAMP "${CMAKE_BINARY_DIR}/mkw_runtime_prebuilt.stamp")
     file(CONFIGURE OUTPUT "${MKW_RUNTIME_PREBUILT_STAMP}" CONTENT "${MKW_NP_RUNTIME_FINGERPRINT}\n")
 else()
-    mkw_add_runtime_library(mkw_runtime_common OBJECT ${SOURCES})
+    mkw_add_runtime_library(mkw_runtime_common OBJECT ${SOURCES} ${MKW_GAME_SOURCES})
 endif()
 
 add_library(mkw_game_data OBJECT ${MKW_GAME_DATA_SOURCES})
@@ -197,7 +213,7 @@ function(mkw_configure_product target)
         # Natives self-register from static constructors, so every archive
         # member must be kept. Listed before mkw_base_shared so single-pass
         # linkers resolve the runtime's references to translated functions.
-        target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,mkw_runtime_prebuilt>")
+        target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${MKW_RUNTIME_PREBUILT_TARGETS}>")
         set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${MKW_RUNTIME_PREBUILT_STAMP}")
     endif()
     target_sources(${target} PRIVATE $<TARGET_OBJECTS:mkw_game_data>)

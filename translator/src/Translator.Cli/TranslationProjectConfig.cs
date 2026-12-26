@@ -61,11 +61,11 @@ internal sealed record TranslationProjectConfig(
         var gameId = Require(dto.GameId, "game_id");
         if (gameId.Length != 6 || !gameId.All(char.IsAsciiLetterOrDigit))
             throw new InvalidDataException("game_id must contain six ASCII letters or digits.");
-        var identity = new ProjectIdentity(Path.GetFileName(directory), Require(dto.Name, "name"), gameId);
-        var inputRoot = TrackedFs.DirectoryExists(Path.Combine(directory, "Assets")) ? directory : root;
-        var dol = new ProjectBinaryInput(Path.Combine(inputRoot, "Assets", "main.dol"), Hash(dto.DolSha256, "dol_sha256"));
+        var identity = new ProjectIdentity(Path.GetFileName(directory), gameId);
+        var assets = Path.Combine(TrackedFs.DirectoryExists(Path.Combine(directory, "Assets")) ? directory : root, "Assets");
+        var dol = new ProjectBinaryInput(Path.Combine(assets, "main.dol"), Hash(dto.DolSha256, "dol_sha256"));
         var rels = (dto.Rels ?? []).Select((rel, i) => new ProjectRelInput(
-            ResolvePath(inputRoot, Require(rel?.Path, $"rels[{i}].path")),
+            ResolvePath(assets, Require(rel?.Path, $"rels[{i}].path")),
             Hash(rel?.Sha256, $"rels[{i}].sha256"),
             ParseOptionalUInt32(rel?.Address, $"rels[{i}].address"))).ToArray();
 
@@ -90,7 +90,6 @@ internal sealed record TranslationProjectConfig(
             var modRoot = ResolvePath(root, Require(profile.ModRoot, $"profiles.{name}.mod_root"));
             profiles.Add(name, new ProjectProfile(
                 name, modRoot, identity.Region,
-                ParseOptionalUInt32(profile.ModuleLinkBase, $"profiles.{name}.module_link_base"),
                 Path.Combine(root, "build", "mods", name.Replace('-', '_') + "_full_cpp"),
                 profile.RetroWfc ? RetroWfcPayload.PayloadUri(gameId) : null,
                 ResolveRiivolution(profile.Riivolution, name)));
@@ -121,17 +120,16 @@ internal sealed record TranslationProjectConfig(
         string? entryPoint = null;
         if (TrackedFs.FileExists(Inputs.Dol.Path))
         {
-            // only the entry word in the dol header is needed
+            // only the entry word in the dol header is needed; a setup still has to replace a cut off file
             using var stream = TrackedFs.OpenRead(Inputs.Dol.Path);
             stream.Position = 0xE0;
             Span<byte> word = stackalloc byte[4];
-            stream.ReadExactly(word);
-            entryPoint = $"0x{BinaryPrimitives.ReadUInt32BigEndian(word):X8}";
+            if (stream.ReadAtLeast(word, word.Length, throwOnEndOfStream: false) == word.Length)
+                entryPoint = $"0x{BinaryPrimitives.ReadUInt32BigEndian(word):X8}";
         }
         return JsonSerializer.Serialize(new
         {
             Identity.Id,
-            Name = Identity.DisplayName,
             Identity.GameId,
             Identity.Region,
             Inputs.Dol,
@@ -272,7 +270,6 @@ internal sealed record TranslationProjectConfig(
 
     private sealed class ProjectDto
     {
-        public string? Name { get; init; }
         public string? GameId { get; init; }
         public string? DolSha256 { get; init; }
         public List<RelInputDto>? Rels { get; init; }
@@ -289,7 +286,6 @@ internal sealed record TranslationProjectConfig(
     private sealed class ProfileDto
     {
         public string? ModRoot { get; init; }
-        public string? ModuleLinkBase { get; init; }
         public bool RetroWfc { get; init; }
         public RiivolutionDto? Riivolution { get; init; }
     }
@@ -308,7 +304,7 @@ internal sealed record TranslationProjectConfig(
     }
 }
 
-internal sealed record ProjectIdentity(string Id, string DisplayName, string GameId)
+internal sealed record ProjectIdentity(string Id, string GameId)
 {
     public string Region => GameId[3].ToString();
     public string BaseManifestStem => GameId.StartsWith("RMC", StringComparison.Ordinal) ? "mkwii_base" : "base";
@@ -329,7 +325,6 @@ internal sealed record ProjectProfile(
     string Name,
     string ModRoot,
     string Region,
-    uint? ModuleLinkBase,
     string Output,
     string? RetroWfcPayload,
     ProjectRiivolution? Riivolution)

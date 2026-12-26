@@ -449,11 +449,11 @@ internal static class JumpTableDetector
                     // The compare alone does not limit the index. Only a guard branch that
                     // leaves on greater than proves the compared value is 0..bound, and only
                     // a derivation that maps that value to entry 0..bound keeps the bound.
-                    if (maskBound >= 0 && (bound > maskBound || bound < 0))
-                        break;
-                    upperBound = bound;
                     guessed = !IsBoundedDispatch(ordered, i, startIndex, bctrIndex) ||
                               !DerivationKeepsEntryBound(derivations, bound, stride);
+                    if (maskBound >= 0 && (guessed || bound > maskBound || bound < 0))
+                        break;
+                    upperBound = bound;
                     return true;
                 }
                 continue;

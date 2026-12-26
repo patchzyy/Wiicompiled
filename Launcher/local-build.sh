@@ -50,6 +50,7 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=build-cache.sh
 source "$script_dir/build-cache.sh"
 workspace=$(cd "$script_dir/.." && pwd)
+project_name=""
 profile=base
 output_dir=""
 base_output_dir=""
@@ -76,6 +77,7 @@ usage() {
 Usage: local-build.sh --output-dir DIR [options]
 
   --workspace DIR                 Repository root (default: this script's parent directory)
+  --project NAME                  Folder under projects/ that keeps its own Assets, as new-game writes them
   --profile {base|retro-rewind|both}   Build profile (default: base)
   --output-dir DIR                Where the built product is published (required)
   --base-output-dir DIR           Second output directory; required with --profile both
@@ -115,6 +117,7 @@ require_value() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --workspace) require_value "$@"; workspace=$(cd "$2" && pwd); shift 2 ;;
+        --project) require_value "$@"; project_name=$2; shift 2 ;;
         --profile) require_value "$@"; profile=$2; shift 2 ;;
         --output-dir) require_value "$@"; output_dir=$2; shift 2 ;;
         --base-output-dir) require_value "$@"; base_output_dir=$2; shift 2 ;;
@@ -225,7 +228,7 @@ if [[ "$x86_cpu_profile" == "auto" ]]; then
     fi
 fi
 
-assets=$workspace/Assets
+assets=$workspace/${project_name:+projects/$project_name/}Assets
 generated=$workspace/generated
 functions=$generated/functions
 base_metadata=$generated/base_translation_output.json

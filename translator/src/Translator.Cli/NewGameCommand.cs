@@ -113,17 +113,16 @@ internal static class NewGameCommand
 
         var manifest = new Dictionary<string, object>
         {
-            ["name"] = title,
             ["game_id"] = id,
             ["dol_sha256"] = ChecksumUtilities.Sha256HexOfFile(dolPath)
         };
         if (modules.Count > 0)
             manifest["rels"] = modules.Select(module => new
             {
-                path = "Assets/" + module.Key.Replace('\\', '/'),
+                path = module.Key.Replace('\\', '/'),
                 sha256 = ChecksumUtilities.Sha256Hex(module.Value)
             }).ToArray();
-        var yaml = new SerializerBuilder().WithQuotingNecessaryStrings().Build().Serialize(manifest);
+        var yaml = $"# {title}\n" + new SerializerBuilder().WithQuotingNecessaryStrings().Build().Serialize(manifest);
         var rels = RelLinker.Link(modules.Select(module =>
             (RelFile.Parse(module.Key, module.Value, floating: true), (uint?)null)));
         var lines = SdkMatcher.CreateMap(dol, SdkSignature.Read(catalog), rels).ToArray();
@@ -145,13 +144,19 @@ internal static class NewGameCommand
         WriteNew(config, yaml);
         Console.WriteLine($"Created projects/{name} with main.dol, {rels.Count} RELs, recomp.yml and MAP.txt.");
         Console.WriteLine($"Found {runtime.Count(symbol => map.AddressesOf(symbol).Count != 0)} of {runtime.Length} runtime symbols.");
-        string[] boot = ["OS::__ThreadInit", "OS::CreateThread", "OS::ResumeThread", "OS::DisableInterrupts",
-            "OS::RestoreInterrupts", "DVD::Init", "DVD::LowInit", "DVD::LowRead", "IOS::Open", "VIInit", "GX::Init"];
-        if (rels.Count > 0) boot = [.. boot, "OS::__Link", "OS::Unlink"];
+        string[] boot = ["OSCreateThread", "OSResumeThread", "OSDisableInterrupts",
+            "OSRestoreInterrupts", "DVDLowRead", "IOS_Open", "VIInit", "GXInit"];
+        if (rels.Count > 0) boot = [.. boot, "Link", "OSUnlink"];
         var missing = boot.Where(symbol => runtime.Contains(symbol) && map.AddressesOf(symbol).Count == 0).ToArray();
         if (missing.Length != 0)
             Console.WriteLine($"Check these boot functions in MAP.txt: {string.Join(", ", missing)}.");
-        Console.WriteLine($"dotnet run --project translator/src/Translator.Cli -c Release -- translate-recursive --project \"projects/{name}/recomp.yml\"");
+        Console.WriteLine($"""
+            Next:
+              dotnet run --project translator/src/Translator.Cli -c Release -- translate --project "projects/{name}/recomp.yml"
+              cmake -S runtime -B native-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+              cmake --build native-build --target WiiCompiled
+            The first start writes Config.toml; set its dvd_root to "{disc}".
+            """);
     }
 
     private static void WriteNew(string path, string content)
@@ -173,6 +178,6 @@ internal static class NewGameCommand
         if (end >= 0) title = title[..end];
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         var text = Encoding.GetEncoding(id[3] == 'J' ? 932 : 1252).GetString(title).Trim();
-        return (id, text.Length > 0 ? text : id);
+        return (id, text.Length > 0 ? text.ReplaceLineEndings(" ") : id);
     }
 }

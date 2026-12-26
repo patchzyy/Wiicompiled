@@ -28,7 +28,7 @@ internal sealed class StepProvenanceWorkspace : IDisposable
     public string Project => Path.Combine(Root, "recomp.yml");
     public string Dol => Path.Combine(Root, "Assets", "main.dol");
     public string CodePul => Path.Combine(Root, "mod", "Binaries", "Code.pul");
-    public string Rel => Path.Combine(Root, "empty.rel");
+    public string Rel => Path.Combine(Root, "Assets", "empty.rel");
     public string ProvenanceDirectory => Path.Combine(Root, "generated", "step-provenance");
     public string ModOutput => Path.Combine(Root, "build", "mods", "mod_cpp");
 
@@ -82,7 +82,7 @@ internal sealed class StepProvenanceWorkspace : IDisposable
                 "--base-manifest", Path.Combine(Root, "base.json"),
                 "--base-translation-output-metadata", Path.Combine(Root, "generated", "base_translation_output.json"),
                 "--code-pul", CodePul, "--mod-root", Path.Combine(Root, "mod"),
-                "--module-guest-base", $"0x{Module:X8}",
+                "--module-guest-base", $"0x{Module:X8}", "--module-link-base", $"0x{Module:X8}",
                 "--mod-name", "Provenance Test", "--region", "P", "--out", ModOutput,
                 "--prefer-cached-inputs", "--emit-cpp", "--threads", threads, "--skip-retro-wfc"
             },
@@ -178,7 +178,6 @@ internal sealed class StepProvenanceWorkspace : IDisposable
         File.WriteAllBytes(CodePul, pul);
 
         File.WriteAllText(Project, $"""
-            name: Provenance Test
             game_id: TESP01
             dol_sha256: {ChecksumUtilities.Sha256HexOfFile(Dol)}
             rels:
@@ -188,7 +187,6 @@ internal sealed class StepProvenanceWorkspace : IDisposable
             profiles:
               mod:
                 mod_root: mod
-                module_link_base: 0x{Module:X8}
 
             """);
     }

@@ -89,7 +89,7 @@ extern "C" uint32_t GX__Init(uint32_t fifoBase, uint32_t fifoSize)
 
     return kFifoObjAddr;
 }
-PPC_NATIVE_OVERRIDE(GX::Init, GX__Init, uint32_t, (uint32_t fifoBase, uint32_t fifoSize), (fifoBase, fifoSize));
+PPC_NATIVE_OVERRIDE(GXInit, GX__Init, uint32_t, (uint32_t fifoBase, uint32_t fifoSize), (fifoBase, fifoSize));
 
 // ============================================================================
 // FIFO Management
@@ -98,22 +98,22 @@ PPC_NATIVE_OVERRIDE(GX::Init, GX__Init, uint32_t, (uint32_t fifoBase, uint32_t f
 extern "C" void GX__InitFifoBase(uint32_t fa, uint32_t ba, uint32_t s) { GXInitFifoBase((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj)), GuestToHostPtr(ba, s), s); }
 
 extern "C" void GX__SetCPUFifo(uint32_t fa) { GX_SYNC_INLINE(); GXSetCPUFifo((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj))); }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetCPUFifo, GX__SetCPUFifo, (uint32_t fa), (fa));
+PPC_NATIVE_OVERRIDE_VOID(GXSetCPUFifo, GX__SetCPUFifo, (uint32_t fa), (fa));
 
 extern "C" void GX__SetGPFifo(uint32_t fa) { GX_SYNC_INLINE(); GXSetGPFifo((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj))); }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetGPFifo, GX__SetGPFifo, (uint32_t fa), (fa));
+PPC_NATIVE_OVERRIDE_VOID(GXSetGPFifo, GX__SetGPFifo, (uint32_t fa), (fa));
 
 extern "C" void __GX__SaveFifo(uint32_t fa) { GX_SYNC_INLINE(); GXSaveCPUFifo((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj))); }
-PPC_NATIVE_OVERRIDE_VOID(__GX::SaveFifo, __GX__SaveFifo, (uint32_t fa), (fa));
+PPC_NATIVE_OVERRIDE_VOID(__GXSaveFifo, __GX__SaveFifo, (uint32_t fa), (fa));
 
 extern "C" void GX__GetCPUFifo(uint32_t fa) { GX_SYNC_INLINE(); auto* d=(GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj)); auto* s=GXGetCPUFifo(); if(d&&s) std::memcpy(d,s,sizeof(GXFifoObj)); }
-PPC_NATIVE_OVERRIDE_VOID(GX::GetCPUFifo, GX__GetCPUFifo, (uint32_t fa), (fa));
+PPC_NATIVE_OVERRIDE_VOID(GXGetCPUFifo, GX__GetCPUFifo, (uint32_t fa), (fa));
 
 extern "C" void __GX__FifoInit()
 {
     constexpr uint32_t kCpInterruptId = 0x11u;
     constexpr uint32_t kCpInterruptMask = 0x4000u;
-    const uint32_t kCpInterruptHandlerAddr = GUEST_ADDRESS(GX::CPInterruptHandler);
+    const uint32_t kCpInterruptHandlerAddr = GUEST_ADDRESS(GXCPInterruptHandler);
     const uint32_t kGxCurrentThreadPtrAddr = GUEST_ADDRESS(GX::sCurrentThread);
     const uint32_t kGxThreadQueueAddr = GUEST_ADDRESS(GX::sFifoThreadQueue);
     const uint32_t kCpuFifoObjAddr = GUEST_ADDRESS(GX::sCPUFifo);
@@ -150,8 +150,8 @@ extern "C" void __GX__PEInit()
     constexpr uint32_t kPeFinishInterruptId = 0x13u;
     constexpr uint32_t kPeTokenInterruptMask = 0x1000u;
     constexpr uint32_t kPeFinishInterruptMask = 0x2000u;
-    const uint32_t kPeTokenHandlerAddr = GUEST_ADDRESS(GX::TokenInterruptHandler);
-    const uint32_t kPeFinishHandlerAddr = GUEST_ADDRESS(GX::FinishInterruptHandler);
+    const uint32_t kPeTokenHandlerAddr = GUEST_ADDRESS(GXTokenInterruptHandler);
+    const uint32_t kPeFinishHandlerAddr = GUEST_ADDRESS(GXFinishInterruptHandler);
     const uint32_t kPeThreadQueueAddr = GUEST_ADDRESS(GX::sFinishQueue);
 
     if (IsGuestSymbolKnown(kPeTokenHandlerAddr)) {
@@ -172,7 +172,7 @@ extern "C" void __GX__PEInit()
         }
     } catch (const ::Memory::AccessViolation&) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(__GX::PEInit, __GX__PEInit, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__GXPEInit, __GX__PEInit, (), ());
 
 // ============================================================================
 // Display List Recording
@@ -208,7 +208,7 @@ extern "C" void GX__BeginDisplayList(uint32_t la, uint32_t s) {
         GX__SetCPUFifo(GUEST_ADDRESS(GX::sDisplayListFifo));
     } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::BeginDisplayList, GX__BeginDisplayList, (uint32_t la, uint32_t s), (la, s));
+PPC_NATIVE_OVERRIDE_VOID(GXBeginDisplayList, GX__BeginDisplayList, (uint32_t la, uint32_t s), (la, s));
 
 static void EndDisplayListInline() {
     if (g_dlInline) {
@@ -254,7 +254,7 @@ extern "C" uint32_t GX__EndDisplayList() {
         return 0;
     }
 }
-PPC_NATIVE_OVERRIDE(GX::EndDisplayList, GX__EndDisplayList, uint32_t, (), ());
+PPC_NATIVE_OVERRIDE(GXEndDisplayList, GX__EndDisplayList, uint32_t, (), ());
 
 // ============================================================================
 // Flush
@@ -270,4 +270,4 @@ extern "C" void GX__Flush() {
     GX_DEFER_CALL0(GX__Flush);
     GXFlush();
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::Flush, GX__Flush, (), ());
+PPC_NATIVE_OVERRIDE_VOID(GXFlush, GX__Flush, (), ());

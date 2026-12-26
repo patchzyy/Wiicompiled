@@ -50,8 +50,8 @@ public sealed class ExitRestoredStackPointerThunkTests
     {
         var previous = GuestSaveRestoreThunks.Current;
         GuestSaveRestoreThunks.Current = GuestSaveRestoreThunks.FromFunctionMap(FunctionMap.Parse(
-            ["80030000 _save_gpr_30", "80030004 _save_gpr_31",
-             "80030100 _rest_gpr_30", "80030104 _rest_gpr_31"],
+            ["80030000 _savegpr_30", "80030004 _savegpr_31",
+             "80030100 _restgpr_30", "80030104 _restgpr_31"],
             "compact-gpr-thunks"));
         try
         {
@@ -93,7 +93,7 @@ public sealed class ExitRestoredStackPointerThunkTests
     {
         var previous = GuestSaveRestoreThunks.Current;
         GuestSaveRestoreThunks.Current = GuestSaveRestoreThunks.FromFunctionMap(FunctionMap.Parse(
-            [$"{RestGprBase:x8} _rest_gpr_1", $"{RestGprBase + 30 * 4:x8} _rest_gpr_31"],
+            [$"{RestGprBase:x8} _restgpr_1", $"{RestGprBase + 30 * 4:x8} _restgpr_31"],
             "rest-gpr-from-r1"));
         try
         {

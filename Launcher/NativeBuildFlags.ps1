@@ -119,12 +119,14 @@ function Get-MkwReleases([string]$Translator, [string]$Workspace) {
     }
 }
 
-function Resolve-ProjectForAssets([string]$Translator, [string]$Workspace, [string]$AssetsDirectory) {
+function Resolve-ProjectForAssets([string]$Translator, [string]$Workspace, [string]$AssetsDirectory, [string]$Name) {
     $dolSha = Get-MkwFileSha256 (Join-Path $AssetsDirectory 'main.dol')
     foreach ($directory in Get-ChildItem -LiteralPath (Join-Path $Workspace 'projects') -Directory) {
         $file = Join-Path $directory.FullName 'recomp.yml'
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
-        $info = Get-TranslationProject $Translator $file
+        if ($Name -and $directory.Name -ne $Name) { continue }
+        # an unfinished project must not stop the others
+        try { $info = Get-TranslationProject $Translator $file } catch { Write-Warning $_; continue }
         if ($info.dol.sha256 -ne $dolSha) { continue }
         foreach ($rel in $info.rels) {
             if ((Get-MkwFileSha256 $rel.path) -ne $rel.sha256) {

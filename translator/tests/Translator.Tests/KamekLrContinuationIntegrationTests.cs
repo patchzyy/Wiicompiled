@@ -175,7 +175,7 @@ public sealed class KamekLrContinuationIntegrationTests
             ]));
             File.WriteAllBytes(Path.Combine(root, "base.bin"), baseBytes);
             // translate-mod requires a REL; this fixture has no REL code or relocations.
-            var rel = Path.Combine(root, "empty.rel");
+            var rel = Path.Combine(root, "Assets", "empty.rel");
             File.WriteAllBytes(rel, new byte[0x48]);
             var functions = new List<BaseFunctionRangeMetadata>
             {
@@ -195,7 +195,6 @@ public sealed class KamekLrContinuationIntegrationTests
             Directory.CreateDirectory(Path.Combine(root, "generated", "functions"));
             File.WriteAllLines(Path.Combine(root, "MAP.txt"), [$"{Caller:X8} caller", .. GuestSaveRestoreThunkTestDefaults.MapLines]);
             File.WriteAllText(projectPath, $"""
-                name: Kamek LR Test
                 game_id: TESP01
                 dol_sha256: {ChecksumUtilities.Sha256HexOfFile(dol)}
                 rels:

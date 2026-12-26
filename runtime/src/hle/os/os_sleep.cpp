@@ -331,7 +331,7 @@ extern "C" void OS__SleepTicks_HLE(CpuContext* ctx)
 
     OS__RestoreInterrupts(irqState);
 }
-REGISTER_NATIVE_FUNCTION(OS::SleepTicks, OS__SleepTicks_HLE);
+REGISTER_NATIVE_FUNCTION(OSSleepTicks, OS__SleepTicks_HLE);
 
 namespace {
 // OSSleepThread must reach SelectThread with the scheduler-disable count at zero, or the thread
@@ -493,4 +493,4 @@ extern "C" void OSSleepThread_HLE(CpuContext* ctx)
     
     OS__RestoreInterrupts(irqState);
 }
-PPC_NATIVE_OVERRIDE_VOID(OS::SleepThread, OSSleepThread_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSSleepThread, OSSleepThread_HLE, (CpuContext* ctx), (ctx));

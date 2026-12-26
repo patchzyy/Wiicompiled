@@ -457,8 +457,8 @@ add_test(NAME mkw_input_expr_tests COMMAND mkw_input_expr_tests)
 
 add_executable(mkw_motion_trick_tests
     "${MKW_TEST_RUNTIME_DIR}/tests/motion_trick_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/motion_trick_detector.cpp")
-target_include_directories(mkw_motion_trick_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+    "${MKW_TEST_RUNTIME_DIR}/src/games/RMC/motion_trick_detector.cpp")
+target_include_directories(mkw_motion_trick_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/src/games/RMC")
 target_compile_features(mkw_motion_trick_tests PRIVATE cxx_std_17)
 # Match the runtime's float model so the bad-data guard is tested as shipped.
 target_compile_options(mkw_motion_trick_tests PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffast-math>)
@@ -628,8 +628,8 @@ if(MKW_PLATFORM_MACOS)
 
     add_executable(mkw_macos_external_audio_tests
         "${MKW_TEST_RUNTIME_DIR}/tests/macos_external_audio_tests.cpp"
-        "${MKW_TEST_RUNTIME_DIR}/src/external_audio_macos.cpp")
-    target_include_directories(mkw_macos_external_audio_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+        "${MKW_TEST_RUNTIME_DIR}/src/games/RMC/external_audio_macos.cpp")
+    target_include_directories(mkw_macos_external_audio_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/src/games/RMC")
     target_compile_features(mkw_macos_external_audio_tests PRIVATE cxx_std_17)
     add_test(NAME mkw_macos_external_audio_tests COMMAND mkw_macos_external_audio_tests)
 endif()

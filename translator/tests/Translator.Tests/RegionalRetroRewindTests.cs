@@ -12,11 +12,11 @@ namespace Translator.Tests;
 public sealed class RegionalRetroRewindTests
 {
     [Theory]
-    [InlineData("mkwii", "RMCP01", "P", 0x800ED6E8u, 0x80601C60u, 0x4BD977A4u)]
-    [InlineData("mkwii-ntsc-u", "RMCE01", "E", 0x800ED648u, 0x805DD380u, 0x4BDB7D04u)]
-    [InlineData("mkwii-ntsc-j", "RMCJ01", "J", 0x800ED608u, 0x806013D4u, 0x4BD979B0u)]
+    [InlineData("mkwii", "RMCP01", "P", 0x800ED6E8u, 0x80399180u, 0x80601C60u, 0x4BD977A4u)]
+    [InlineData("mkwii-ntsc-u", "RMCE01", "E", 0x800ED648u, 0x80394E00u, 0x805DD380u, 0x4BDB7D04u)]
+    [InlineData("mkwii-ntsc-j", "RMCJ01", "J", 0x800ED608u, 0x80398B00u, 0x806013D4u, 0x4BD979B0u)]
     public void RetailProfileUsesMatchingRegionAndSuppressesItsBootstrap(
-        string directory, string gameId, string region, uint hook, uint integritySite, uint expectedBranch)
+        string directory, string gameId, string region, uint hook, uint stackTop, uint integritySite, uint expectedBranch)
     {
         var root = ProjectPathsForTests.FindRepositoryRoot();
         var project = TranslationProjectConfig.Parse(Path.Combine(root, "projects", directory, "recomp.yml"));
@@ -32,7 +32,7 @@ public sealed class RegionalRetroRewindTests
         // Its hook is module offset 0x124. A PAL link base in an NTSC profile translates
         // successfully but fails this check at boot, so pin the actual expected opcode.
         Assert.Equal(expectedBranch, KamekPpcEncoding.EncodeBranch(
-            integritySite, profile.ModuleLinkBase!.Value + 0x124u, link: false));
+            integritySite, RetroRewindRegionPatches.ModuleLinkBase(stackTop) + 0x124u, link: false));
 
         // A combined pack has a different absolute hook in each regional chunk.
         // Selecting a region and suppressing a PAL hook in it must not succeed.

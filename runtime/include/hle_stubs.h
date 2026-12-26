@@ -40,7 +40,7 @@ extern "C" void OS_HLE_EndDeferredGuestCallbacks();
 
 // Defines and registers a faithful native reimplementation that REPLACES the translated function
 // of that name in the game's MAP.txt:
-//   PPC_NATIVE_OVERRIDE(OS::DisableInterrupts, OS__DisableInterrupts, int32_t, (), ());
+//   PPC_NATIVE_OVERRIDE(OSDisableInterrupts, OS__DisableInterrupts, int32_t, (), ());
 // The translator regex-parses these macros to skip the function at build time (the spellings live
 // in Translator.Core/GeneratedMarkers.cs) and reads arg_list as the guest ABI, so the unused
 // wrapper keeps it checked against the implementation.

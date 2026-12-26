@@ -24,7 +24,6 @@ public sealed class GenericProjectTests
             File.WriteAllText(map, "80001000 entry\n");
             var path = Path.Combine(directory, "recomp.yml");
             File.WriteAllText(path, $"""
-                name: Test Game
                 game_id: TEST01
                 dol_sha256: {ChecksumUtilities.Sha256HexOfFile(dol)}
                 """);
@@ -32,7 +31,6 @@ public sealed class GenericProjectTests
             var project = TranslationProjectConfig.Load(path);
             Assert.Equal(root, project.WorkspaceRoot);
             Assert.Equal("test-game", project.Identity.Id);
-            Assert.Equal("Test Game", project.Identity.DisplayName);
             Assert.Equal("T", project.Identity.Region);
             Assert.Equal(dol, project.Inputs.Dol.Path);
             Assert.Empty(project.Inputs.Rels);
@@ -56,14 +54,14 @@ public sealed class GenericProjectTests
     [InlineData("allow_unsupported_instructions: true", "allow_unsupported_instructions")]
     [InlineData("rels: [{path: game.rel, load_address: 0x80008000}]", "load_address")]
     [InlineData("profiles: {mod: {enabled: true}}", "enabled")]
-    [InlineData("name: Duplicate", "name")]
+    [InlineData("game_id: GAME02", "game_id")]
     public void UnknownAndDuplicateKeysNameTheOffendingField(string extra, string key)
     {
         var root = CreateTempDirectory();
         try
         {
             var path = Path.Combine(root, "recomp.yml");
-            File.WriteAllText(path, $"name: Example\ngame_id: GAME01\ndol_sha256: {new string('a', 64)}\n{extra}\n");
+            File.WriteAllText(path, $"game_id: GAME01\ndol_sha256: {new string('a', 64)}\n{extra}\n");
             var error = Assert.Throws<InvalidDataException>(() => TranslationProjectConfig.Parse(path));
             Assert.Contains(key, error.Message, StringComparison.OrdinalIgnoreCase);
         }
@@ -79,7 +77,6 @@ public sealed class GenericProjectTests
         using var workspace = StepProvenanceWorkspace.Create(prepare: false);
         var hash = ChecksumUtilities.Sha256HexOfFile(workspace.Rel);
         File.WriteAllText(workspace.Project, $"""
-            name: Test Game
             game_id: TESP01
             dol_sha256: {ChecksumUtilities.Sha256HexOfFile(workspace.Dol)}
             rels:
@@ -92,7 +89,7 @@ public sealed class GenericProjectTests
               test-mod:
                 mod_root: pack
             """);
-        var second = Path.Combine(workspace.Root, "second.rel");
+        var second = Path.Combine(workspace.Root, "Assets", "second.rel");
         File.Copy(workspace.Rel, second);
         var project = TranslationProjectConfig.Load(workspace.Project);
         Assert.Null(project.Inputs.Rels[1].LoadAddress);
@@ -109,7 +106,6 @@ public sealed class GenericProjectTests
         using var missing = JsonDocument.Parse(workspace.RunChecked(args).Output);
         var info = missing.RootElement;
         Assert.Equal(Path.GetFileName(workspace.Root), info.GetProperty("id").GetString());
-        Assert.Equal("Test Game", info.GetProperty("name").GetString());
         Assert.Equal("TESP01", info.GetProperty("gameId").GetString());
         Assert.Equal("P", info.GetProperty("region").GetString());
         Assert.Equal(workspace.Dol, info.GetProperty("dol").GetProperty("path").GetString());

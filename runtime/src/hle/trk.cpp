@@ -11,4 +11,4 @@ extern "C" uint32_t Stub_HLE(uint32_t ctx, int code)
     return 0;
 }
 
-PPC_NATIVE_OVERRIDE(TRK::StubInit, Stub_HLE, uint32_t, (uint32_t ctx, int code), (ctx, code));
+PPC_NATIVE_OVERRIDE(TRKPostInterruptEvent, Stub_HLE, uint32_t, (uint32_t ctx, int code), (ctx, code));

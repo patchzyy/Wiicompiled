@@ -46,12 +46,14 @@ public sealed record RuntimeNativeEffectEntry(
 /// this index once and shares it across all consumers. Only emit-native-index
 /// persists it (<see cref="RuntimeNativeIndexFile"/>). The runtime names guest functions and data by
 /// symbol; addresses exist only after <see cref="Bind"/> looked them up in one game's map.
+/// <paramref name="GameFolder"/> is the one folder under games/ it covers.
 /// </summary>
 public sealed record RuntimeNativeIndex(
     RuntimeNativeRegistration[] Registrations,
     RuntimeNativeAbiEntry[] VoidStubAbis,
     RuntimeNativeEffectEntry[] Effects,
-    string[] GuestNames)
+    string[] GuestNames,
+    string? GameFolder = null)
 {
     public RuntimeNativeGuestEffectSet ToGuestEffectSet()
     {
@@ -160,13 +162,16 @@ public static class RuntimeNativeIndexBuilder
     public static IEnumerable<string> EnumerateSourceFiles(string nativeSourceDirectory) =>
         NativeSourceParsing.EnumerateSourcePaths(Path.GetFullPath(nativeSourceDirectory));
 
-    public static RuntimeNativeIndex Build(string nativeSourceDirectory)
+    /// <summary>Scans the shared sources and, when a game id is given, that game's own folder.</summary>
+    public static RuntimeNativeIndex Build(string nativeSourceDirectory, string? gameId = null)
     {
+        var gameFolder = gameId?[..3];
         var sourceRoot = Path.GetFullPath(nativeSourceDirectory);
         if (!TrackedFs.DirectoryExists(sourceRoot))
-            return new RuntimeNativeIndex([], [], [], []);
+            return new RuntimeNativeIndex([], [], [], [], gameFolder);
 
-        var sources = NativeSourceParsing.ReadDirectory(sourceRoot);
+        var sources = NativeSourceParsing.ReadDirectory(sourceRoot)
+            .Where(source => source.GameFolder is null || source.GameFolder == gameFolder).ToArray();
         var effects = RuntimeNativeGuestEffectAnalyzer.AnalyzeSources(sources);
         var abis = RuntimeNativeFunctionAbiProvider.AnalyzeVoidStubAbis(sources);
         return new RuntimeNativeIndex(
@@ -180,32 +185,33 @@ public static class RuntimeNativeIndexBuilder
             effects.OrderBy(static item => item.Key, StringComparer.Ordinal)
                 .Select(static item => new RuntimeNativeEffectEntry(item.Key, item.Value.Contract, item.Value.IsPrecise))
                 .ToArray(),
-            sources.SelectMany(static source => GuestNamesIn(source.Content)).Distinct().Order(StringComparer.Ordinal).ToArray());
+            sources.SelectMany(static source => GuestNamesIn(source.Content)).Distinct().Order(StringComparer.Ordinal).ToArray(),
+            gameFolder);
     }
 
     /// <summary>
     /// The index for <paramref name="nativeSourceDirectory"/>: the serialized index at
-    /// <paramref name="indexPath"/> when it matches the sources (or the sources are absent),
+    /// <paramref name="indexPath"/> when it matches the game and the sources (or the sources are absent),
     /// otherwise a fresh scan.
     /// </summary>
     public static RuntimeNativeIndex Resolve(
-        string nativeSourceDirectory, string? indexPath, TextWriter? diagnostics = null)
+        string nativeSourceDirectory, string? indexPath, TextWriter? diagnostics = null, string? gameId = null)
     {
         var sourceRoot = Path.GetFullPath(nativeSourceDirectory);
         if (string.IsNullOrWhiteSpace(indexPath) || !TrackedFs.FileExists(indexPath))
-            return Build(sourceRoot);
+            return Build(sourceRoot, gameId);
 
         var expectedDigest = TrackedFs.DirectoryExists(sourceRoot)
             ? RuntimeNativeIndexFile.ComputeSourceDigest(sourceRoot)
             : null;
-        if (RuntimeNativeIndexFile.TryLoad(indexPath, expectedDigest, out var index, out var reason))
+        if (RuntimeNativeIndexFile.TryLoad(indexPath, expectedDigest, gameId?[..3], out var index, out var reason))
             return index;
         if (expectedDigest is null)
             throw new InvalidOperationException(
                 $"The native index {indexPath} is unusable ({reason}) and the native sources it describes are missing: {sourceRoot}");
 
         diagnostics?.WriteLine($"[translator] ignoring native index {indexPath} ({reason}); scanning {sourceRoot}");
-        return Build(sourceRoot);
+        return Build(sourceRoot, gameId);
     }
 
     private static IEnumerable<RuntimeNativeRegistration> ScanRegistrations(

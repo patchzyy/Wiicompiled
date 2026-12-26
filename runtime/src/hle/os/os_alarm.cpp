@@ -355,7 +355,7 @@ extern "C" void OSSetAlarm_HLE(CpuContext* ctx)
 
     OS__RestoreInterrupts(level);
 }
-PPC_NATIVE_OVERRIDE_VOID(OS::SetAlarm, OSSetAlarm_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSSetAlarm, OSSetAlarm_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void OS_HLE_ProcessAlarms(int maxToProcess)
 {
@@ -427,9 +427,12 @@ extern "C" void OS_HLE_ServicePollLoop(uint32_t mayIdle)
     OS_HLE_ProcessAlarmsDeferred(8);
     Audio_HLE_PollDeferred();
 
-    // like the end of an interrupt handler: only a higher priority thread takes over
-    cpu->gpr[3] = 0;
-    SelectThread_HLE(cpu);
+    // like the end of an interrupt handler: only a higher priority thread takes over. a game whose
+    // map does not name the scheduler's globals switches threads in its own code.
+    if (IsGuestSymbolKnown(kSchedulerIdleFlagAddr) && IsGuestSymbolKnown(kSchedulerPendingFlagAddr)) {
+        cpu->gpr[3] = 0;
+        SelectThread_HLE(cpu);
+    }
     lastSpin = std::chrono::steady_clock::now();
 }
 
@@ -468,7 +471,7 @@ extern "C" void OS__SetPeriodicAlarm(CpuContext* ctx)
 
     cpu->gpr[3] = startHi;
     cpu->gpr[4] = startLo;
-    GUEST_FUNC(OS::__TimeToSystemTime)(cpu);
+    GUEST_FUNC(__OSTimeToSystemTime)(cpu);
     Memory::Write32(alarm + 0x20u, cpu->gpr[3]);
     Memory::Write32(alarm + 0x24u, cpu->gpr[4]);
 
@@ -482,4 +485,4 @@ extern "C" void OS__SetPeriodicAlarm(CpuContext* ctx)
 }
 
 // Register the function
-PPC_NATIVE_OVERRIDE_VOID(OS::SetPeriodicAlarm, OS__SetPeriodicAlarm, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSSetPeriodicAlarm, OS__SetPeriodicAlarm, (CpuContext* ctx), (ctx));

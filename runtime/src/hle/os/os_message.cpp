@@ -39,7 +39,7 @@ extern "C" void OS__InitMessageQueue_HLE(CpuContext* ctx)
         LogMemoryError(RT_TAG_OS, "OS__InitMessageQueue", e);
     }
 }
-REGISTER_NATIVE_FUNCTION(OS::InitMessageQueue, OS__InitMessageQueue_HLE);
+REGISTER_NATIVE_FUNCTION(OSInitMessageQueue, OS__InitMessageQueue_HLE);
 
 static bool MsgQueueIsFull(uint32_t queuePtr)
 {
@@ -165,7 +165,7 @@ extern "C" int32_t OS__SendMessage_HLE(CpuContext* ctx)
         [msg](uint32_t queue) { MsgQueueEnqueue(queue, msg); },
         kMsgQueueRecvOffset, kMsgQueueSendOffset);
 }
-REGISTER_NATIVE_FUNCTION(OS::SendMessage, OS__SendMessage_HLE);
+REGISTER_NATIVE_FUNCTION(OSSendMessage, OS__SendMessage_HLE);
 
 extern "C" int32_t OS__ReceiveMessage_HLE(CpuContext* ctx)
 {
@@ -193,7 +193,7 @@ extern "C" int32_t OS__ReceiveMessage_HLE(CpuContext* ctx)
         },
         kMsgQueueSendOffset, kMsgQueueRecvOffset);
 }
-REGISTER_NATIVE_FUNCTION(OS::ReceiveMessage, OS__ReceiveMessage_HLE);
+REGISTER_NATIVE_FUNCTION(OSReceiveMessage, OS__ReceiveMessage_HLE);
 
 extern "C" int32_t OS__JamMessage_HLE(CpuContext* ctx)
 {
@@ -215,4 +215,4 @@ extern "C" int32_t OS__JamMessage_HLE(CpuContext* ctx)
         [msg](uint32_t queue) { MsgQueueJam(queue, msg); },
         kMsgQueueRecvOffset, kMsgQueueSendOffset);
 }
-REGISTER_NATIVE_FUNCTION(OS::JamMessage, OS__JamMessage_HLE);
+REGISTER_NATIVE_FUNCTION(OSJamMessage, OS__JamMessage_HLE);

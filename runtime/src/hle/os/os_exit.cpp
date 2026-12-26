@@ -124,14 +124,14 @@ extern "C" void OSReturnToMenu_HLE() {
     CloseGame("OSReturnToMenu");
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::ReturnToMenu, OSReturnToMenu_HLE, (), ());
+PPC_NATIVE_OVERRIDE_VOID(OSReturnToMenu, OSReturnToMenu_HLE, (), ());
 
 // OSShutdownSystem (the power button)
 extern "C" void OSShutdownSystem_HLE() {
     CloseGame("OSShutdownSystem");
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::ShutdownSystem, OSShutdownSystem_HLE, (), ());
+PPC_NATIVE_OVERRIDE_VOID(OSShutdownSystem, OSShutdownSystem_HLE, (), ());
 
 // OSRestart(resetCode) (HOME Menu "Reset")
 extern "C" void OSRestart_HLE(uint32_t resetCode) {
@@ -139,7 +139,7 @@ extern "C" void OSRestart_HLE(uint32_t resetCode) {
     RestartGame("OSRestart");
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::Restart, OSRestart_HLE, (uint32_t resetCode), (resetCode));
+PPC_NATIVE_OVERRIDE_VOID(OSRestart, OSRestart_HLE, (uint32_t resetCode), (resetCode));
 
 // OSLaunchTitlel(titleIdHigh, titleIdLow, launchCode, ...) (the channel installer)
 extern "C" void OSLaunchTitlel_HLE(CpuContext* ctx) {
@@ -148,7 +148,7 @@ extern "C" void OSLaunchTitlel_HLE(CpuContext* ctx) {
     RestartGame("OSLaunchTitlel");
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::LaunchTitle, OSLaunchTitlel_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSLaunchTitlel, OSLaunchTitlel_HLE, (CpuContext* ctx), (ctx));
 
 // OSLaunchDiskl(diskId, launchCode, ...) (the channel installer)
 extern "C" void OSLaunchDiskl_HLE(CpuContext* ctx) {
@@ -156,4 +156,4 @@ extern "C" void OSLaunchDiskl_HLE(CpuContext* ctx) {
     RestartGame("OSLaunchDiskl");
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::LaunchDiskl, OSLaunchDiskl_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSLaunchDiskl, OSLaunchDiskl_HLE, (CpuContext* ctx), (ctx));

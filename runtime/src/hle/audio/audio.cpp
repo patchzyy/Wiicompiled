@@ -138,7 +138,7 @@ extern "C" void OSInitAudioSystem_HLE()
     }
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::__InitAudioSystem, OSInitAudioSystem_HLE, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__OSInitAudioSystem, OSInitAudioSystem_HLE, (), ());
 
 extern "C" void OSStopAudioSystem_HLE()
 {
@@ -152,7 +152,7 @@ extern "C" void OSStopAudioSystem_HLE()
     AxDspHle::Stop();
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::__StopAudioSystem, OSStopAudioSystem_HLE, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__OSStopAudioSystem, OSStopAudioSystem_HLE, (), ());
 
 
 
@@ -313,13 +313,13 @@ extern "C" uint32_t DSPCheckMailFromDSP_HLE()
 {
     return AxDspHle::CheckMailFromDSP();
 }
-REGISTER_NATIVE_FUNCTION(RVL::DSPCheckMailFromDSP, DSPCheckMailFromDSP_HLE);
+REGISTER_NATIVE_FUNCTION(DSPCheckMailFromDSP, DSPCheckMailFromDSP_HLE);
 
 extern "C" uint32_t DSPReadMailFromDSP_HLE()
 {
     return AxDspHle::ReadMailFromDSP();
 }
-REGISTER_NATIVE_FUNCTION(RVL::DSPReadMailFromDSP, DSPReadMailFromDSP_HLE);
+REGISTER_NATIVE_FUNCTION(DSPReadMailFromDSP, DSPReadMailFromDSP_HLE);
 
 extern "C" uint32_t DSPAssertTask_HLE(uint32_t taskPtr)
 {

@@ -187,7 +187,7 @@ public sealed class RuntimeNativeIndexTests
     public void SerializedRepositoryIndexRoundTripsExactly()
     {
         var sources = Path.Combine(ProjectPathsForTests.FindRepositoryRoot(), "runtime", "src");
-        var built = RuntimeNativeIndexBuilder.Build(sources);
+        var built = RuntimeNativeIndexBuilder.Build(sources, "RMCP01");
         Assert.NotEmpty(built.Registrations);
         Assert.Contains(built.Registrations, static entry => entry.ModOverlay == NativeModOverlay.Wrapper);
         Assert.Contains(built.Registrations, static entry => entry.ModOverlay == NativeModOverlay.Replacement);
@@ -196,16 +196,16 @@ public sealed class RuntimeNativeIndexTests
 
         var refined = built.WithNativeCallCatalog(sources);
         bool Pure(string name) => refined.Effects.Single(effect => effect.GuestName == name).Contract.IsCallbackFreeLeaf;
-        Assert.True(Pure("GX::LoadPosMtxIndx"));
-        Assert.True(Pure("OS::RestoreInterrupts"));
-        Assert.False(Pure("GX::CallDisplayList"));
+        Assert.True(Pure("GXLoadPosMtxIndx"));
+        Assert.True(Pure("OSRestoreInterrupts"));
+        Assert.False(Pure("GXCallDisplayList"));
 
         var path = Path.Combine(Path.GetTempPath(), $"mkw-native-index-{Guid.NewGuid():N}.json");
         try
         {
             var bytes = RuntimeNativeIndexFile.Serialize(built, "digest");
             File.WriteAllBytes(path, bytes);
-            Assert.True(RuntimeNativeIndexFile.TryLoad(path, "digest", out var loaded, out var reason), reason);
+            Assert.True(RuntimeNativeIndexFile.TryLoad(path, "digest", "RMC", out var loaded, out var reason), reason);
             AssertIndexEqual(built, loaded);
             Assert.Equal(bytes, RuntimeNativeIndexFile.Serialize(loaded, "digest"));
         }
@@ -220,7 +220,7 @@ public sealed class RuntimeNativeIndexTests
     public void RepositoryWrapperNativesCallThroughToTheNextTranslation()
     {
         var sources = Path.Combine(ProjectPathsForTests.FindRepositoryRoot(), "runtime", "src");
-        var wrappers = RuntimeNativeIndexBuilder.Build(sources).Registrations
+        var wrappers = RuntimeNativeIndexBuilder.Build(sources, "RMCP01").Registrations
             .Where(static entry => entry.ModOverlay == NativeModOverlay.Wrapper)
             .ToArray();
         Assert.NotEmpty(wrappers);
@@ -262,6 +262,47 @@ public sealed class RuntimeNativeIndexTests
             File.WriteAllText(indexPath, "{}");
             Assert.Throws<InvalidOperationException>(
                 () => RuntimeNativeIndexBuilder.Resolve(sources, indexPath, diagnostics));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AGameFolderOnlyAppliesToItsGame()
+    {
+        var root = CreateFixture();
+        try
+        {
+            var sources = Path.Combine(root, "src");
+            var folder = Directory.CreateDirectory(Path.Combine(sources, "games", "ABC")).FullName;
+            File.WriteAllText(Path.Combine(folder, "hook.cpp"), """
+                extern "C" void Hook(uint32_t a) { (void)a; }
+                PPC_NATIVE_OVERRIDE_VOID(Engine::Update, Hook, (uint32_t a), (a));
+                """);
+
+            var own = RuntimeNativeIndexBuilder.Build(sources, "ABCE01");
+            Assert.Contains(own.Registrations, static entry => entry.GuestName == "Engine::Update");
+            Assert.Contains(own.VoidStubAbis, static entry => entry.GuestName == "Engine::Update");
+            Assert.Contains(own.Effects, static entry => entry.GuestName == "Engine::Update");
+            Assert.Contains("Engine::Update", own.GuestNames);
+
+            var other = RuntimeNativeIndexBuilder.Build(sources, "XYZE01");
+            Assert.NotEmpty(other.Registrations);
+            AssertIndexEqual(RuntimeNativeIndexBuilder.Build(sources), other);
+            Assert.DoesNotContain(other.Registrations, static entry => entry.GuestName == "Engine::Update");
+            Assert.DoesNotContain(other.VoidStubAbis, static entry => entry.GuestName == "Engine::Update");
+            Assert.DoesNotContain(other.Effects, static entry => entry.GuestName == "Engine::Update");
+            Assert.DoesNotContain("Engine::Update", other.GuestNames);
+
+            var indexPath = Path.Combine(root, RuntimeNativeIndexFile.DefaultFileName);
+            RuntimeNativeIndexFile.Write(indexPath, own, RuntimeNativeIndexFile.ComputeSourceDigest(sources));
+            var diagnostics = new StringWriter();
+            AssertIndexEqual(own, RuntimeNativeIndexBuilder.Resolve(sources, indexPath, diagnostics, "ABCP01"));
+            Assert.Equal("", diagnostics.ToString());
+            AssertIndexEqual(other, RuntimeNativeIndexBuilder.Resolve(sources, indexPath, diagnostics, "XYZE01"));
+            Assert.Contains("made for another game", diagnostics.ToString());
         }
         finally
         {

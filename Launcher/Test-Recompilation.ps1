@@ -48,6 +48,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not enumerate runtime sources.' }
 $auroraFiles = @(& git -C $auroraRoot -c core.quotepath=false ls-files --cached --others --exclude-standard)
 if ($LASTEXITCODE -ne 0) { throw 'Could not enumerate Aurora sources.' }
 $sourceFiles += @($auroraFiles | ForEach-Object { "aurora-main/$_" })
+# the platform tests name guest symbols from this map
+$sourceFiles += 'projects/mkwii/MAP.txt'
 foreach ($relative in $sourceFiles | Sort-Object -Unique) {
     $destination = Join-Path $stage $relative
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
@@ -92,7 +94,6 @@ $dolPath = Join-Path $assets 'main.dol'
 [IO.File]::WriteAllText((Join-Path $project 'MAP.txt'), ('{0:X8} start' -f $entry))
 $manifest = Join-Path $project 'recomp.yml'
 [IO.File]::WriteAllText($manifest, @"
-name: CI Synthetic DOL
 game_id: TEST01
 dol_sha256: $(Get-MkwFileSha256 $dolPath)
 "@)
@@ -127,7 +128,7 @@ try {
         -Ninja $ninja -CCompiler (Join-Path $compilerBin 'x86_64-w64-mingw32-clang.exe') `
         -CxxCompiler (Join-Path $compilerBin 'x86_64-w64-mingw32-clang++.exe') `
         -ResourceCompiler (Join-Path $compilerBin 'x86_64-w64-mingw32-windres.exe') `
-        -DependenciesDirectory $dependencies -AdditionalArguments @('-DMKW_BUILD_PRODUCTS=ON', '-DMKW_BUILD_PLATFORM_TESTS=OFF', "-DMKW_X86_CPU_PROFILE=$X86CpuProfile")
+        -DependenciesDirectory $dependencies -AdditionalArguments @('-DMKW_BUILD_PRODUCTS=ON', "-DMKW_X86_CPU_PROFILE=$X86CpuProfile")
     Invoke-Checked $cmake $configure 'Configuring the production Windows runtime' `
         -WaitForProcessTree $false
     Invoke-Checked $cmake @('--build', $nativeBuild, '--target', 'WiiCompiled', '--parallel', "$Parallel") `

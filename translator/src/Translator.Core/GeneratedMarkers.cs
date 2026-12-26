@@ -82,7 +82,7 @@ public static partial class GeneratedMarkers
     // ---------------------------------------------------------------------
 
     /// <summary>
-    /// <c>REGISTER_NATIVE_FUNCTION(OS::Init, symbol)</c> and its <c>_AS</c> alias form;
+    /// <c>REGISTER_NATIVE_FUNCTION(OSInit, symbol)</c> and its <c>_AS</c> alias form;
     /// the <c>as</c> group tells the two apart. <c>REGISTER_NATIVE_WRAPPER_AS</c> and
     /// <c>REGISTER_NATIVE_REPLACEMENT_AS</c> are alias forms too, named by the
     /// <c>modOverlay</c> group.

@@ -409,6 +409,9 @@ endif()
 # a registration file is silently never compiled and never errors. The stale-glob
 # failure mode is worth far more than the milliseconds.
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS "src/*.cpp")
+# src/games/<first three letters of the game id>/ only goes into that game, see PublicProducts.cmake
+file(GLOB_RECURSE MKW_ALL_GAME_SOURCES CONFIGURE_DEPENDS "src/games/*.cpp")
+list(REMOVE_ITEM SOURCES ${MKW_ALL_GAME_SOURCES})
 if(MKW_PLATFORM_MACOS)
     list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/guest_flat_memory.cpp")
     if(MKW_PLATFORM_MACOS_ARM64)
@@ -449,6 +452,16 @@ if(MKW_NATIVE_PREBUILT_EXPORT_DIR AND NOT MKW_NATIVE_PREBUILT_DIR)
     if(MKW_HOST_IS_X86_64)
         mkw_add_runtime_library(mkw_runtime STATIC ${SOURCES})
         set_target_properties(mkw_runtime PROPERTIES EXCLUDE_FROM_ALL ON)
+        # every game folder gets its own archive beside it
+        set(MKW_GAME_RUNTIME_TARGETS "")
+        file(GLOB _game_folders RELATIVE "${CMAKE_CURRENT_LIST_DIR}/src/games" "src/games/???")
+        foreach(_game IN LISTS _game_folders)
+            file(GLOB_RECURSE _game_sources "src/games/${_game}/*.cpp")
+            mkw_add_runtime_library(mkw_runtime_${_game} STATIC ${_game_sources})
+            set_target_properties(mkw_runtime_${_game} PROPERTIES EXCLUDE_FROM_ALL ON)
+            add_dependencies(mkw_runtime mkw_runtime_${_game})
+            list(APPEND MKW_GAME_RUNTIME_TARGETS mkw_runtime_${_game})
+        endforeach()
     endif()
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/NativePrebuiltExport.cmake")
 endif()
@@ -483,8 +496,8 @@ else()
     if(MKW_PLATFORM_MACOS)
         # Compile-only audit of native runtime sources. It deliberately avoids
         # translated products until their host dependencies are portable.
-        # runtime/src is game-independent; per-game glue lives in runtime/game.
-        add_library(mkw_macos_native_compile OBJECT ${SOURCES})
+        # runtime/src builds without a translation; the glue that needs one lives in runtime/game.
+        add_library(mkw_macos_native_compile OBJECT ${SOURCES} ${MKW_ALL_GAME_SOURCES})
         target_include_directories(mkw_macos_native_compile PRIVATE
             "${CMAKE_CURRENT_LIST_DIR}/include" "${CMAKE_CURRENT_LIST_DIR}/src"
             "${CMAKE_CURRENT_LIST_DIR}/.." "${MKW_AURORA_DIR}/include")

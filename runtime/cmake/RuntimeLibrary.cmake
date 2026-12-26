@@ -1,7 +1,7 @@
-# The game-independent native runtime (runtime/src). One definition serves
-# three uses: the OBJECT library the products link from source, the STATIC
-# archive the native prebuilt export ships (mkw_runtime), and that archive
-# imported in place of compiling it (mkw_runtime_prebuilt).
+# The native runtime (runtime/src). One definition serves three uses: the OBJECT
+# library the products link from source, the STATIC archives the native prebuilt
+# export ships (mkw_runtime and one mkw_runtime_<folder> per src/games folder), and
+# those archives imported in place of compiling them (mkw_runtime_prebuilt).
 
 include("${CMAKE_CURRENT_LIST_DIR}/RuntimeFingerprint.cmake")
 

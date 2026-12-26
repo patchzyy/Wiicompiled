@@ -243,7 +243,7 @@ const std::filesystem::path& GetRunLogDirectory() {
 #endif
 
         std::ostringstream name;
-        name << (RuntimeProduct::IsRetroRewind() ? "retro_rewind" : g_gameHooks.title ? "base" : kGame.id)
+        name << (g_gameHooks.logName ? g_gameHooks.logName : kGame.id)
              << "_" << secs << "_pid" << pid;
         const std::filesystem::path directory = logRoot / name.str();
         std::filesystem::create_directories(directory, ec);
@@ -1654,7 +1654,7 @@ int RuntimeMain(int argc, char** argv) {
         // This is required for GX commands (like texture loading) to work.
         AuroraConfig auroraConfig = {};
         const std::string windowTitle =
-            g_gameHooks.title ? std::string(RuntimeProduct::Active().displayName) : DiscInfo::Title();
+            g_gameHooks.windowTitle.empty() ? DiscInfo::Title() : std::string(g_gameHooks.windowTitle);
         auroraConfig.appName = windowTitle.c_str();
 #if defined(__linux__)
         SDL_SetHintWithPriority(SDL_HINT_APP_ID, RuntimeProduct::IsRetroRewind() ? "wiicompiled-retro-rewind"

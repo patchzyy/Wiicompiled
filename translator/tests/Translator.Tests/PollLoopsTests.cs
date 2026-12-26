@@ -236,8 +236,8 @@ public sealed class PollLoopsTests
             static address => address is DisableInterrupts or RestoreInterrupts,
             static name => name switch
             {
-                "OS::DisableInterrupts" => [DisableInterrupts],
-                "OS::RestoreInterrupts" => [RestoreInterrupts],
+                "OSDisableInterrupts" => [DisableInterrupts],
+                "OSRestoreInterrupts" => [RestoreInterrupts],
                 _ => []
             });
         return loops.AddServiceCalls(Entry, out count);

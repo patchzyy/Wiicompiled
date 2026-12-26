@@ -28,7 +28,7 @@ void Require(bool condition, const char* message) {
 
 void Token(CpuContext* cpu) {
     Require(cpu->gpr[3] == 0x12 && cpu->gpr[4] == kContext, "wrong token interrupt arguments");
-    const auto pe = Memory::Read32(GUEST_ADDRESS(GX::sPeRegs));
+    const auto pe = Memory::Read32(GUEST_ADDRESS(__peReg));
     g_calls.push_back(Memory::Read16(pe + 0x0E));
 }
 

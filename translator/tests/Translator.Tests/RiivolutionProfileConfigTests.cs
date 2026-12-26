@@ -100,7 +100,6 @@ public sealed class RiivolutionProfileConfigTests
     {
         var lines = new List<string>
         {
-            "name: Riivolution Test",
             "game_id: TESP01",
             $"dol_sha256: {new string('a', 64)}",
             "profiles:",

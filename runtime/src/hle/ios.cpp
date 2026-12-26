@@ -111,7 +111,7 @@ extern "C" void IOS_IoctlAsync_HLE(CpuContext* ctx)
     const int32_t result = NAND_IOS_Ioctl_HLE(fd, cmd, inBuf, inLen, outBuf, outLen);
     CompleteAsync(ctx, callback, result, callbackArg); // Success
 }
-PPC_NATIVE_OVERRIDE_VOID(IOS::IoctlAsync, IOS_IoctlAsync_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(IOS_IoctlAsync, IOS_IoctlAsync_HLE, (CpuContext* ctx), (ctx));
 
 // IOS_OpenAsync
 extern "C" void IOS_OpenAsync_HLE(CpuContext* ctx) {
@@ -133,7 +133,7 @@ extern "C" void IOS_OpenAsync_HLE(CpuContext* ctx) {
     const int32_t result = NAND_IOS_Open_HLE(pathPtr, mode);
     CompleteAsync(ctx, callback, result, callbackArg); // Queued successfully
 }
-PPC_NATIVE_OVERRIDE_VOID(IOS::OpenAsync, IOS_OpenAsync_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(IOS_OpenAsync, IOS_OpenAsync_HLE, (CpuContext* ctx), (ctx));
 
 // IOS_CloseAsync
 extern "C" void IOS_CloseAsync_HLE(CpuContext* ctx) {
@@ -153,19 +153,19 @@ extern "C" void IOS_CloseAsync_HLE(CpuContext* ctx) {
     const int32_t result = NAND_IOS_Close_HLE(fd);
     CompleteAsync(ctx, callback, result, callbackArg);
 }
-PPC_NATIVE_OVERRIDE_VOID(IOS::CloseAsync, IOS_CloseAsync_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(IOS_CloseAsync, IOS_CloseAsync_HLE, (CpuContext* ctx), (ctx));
 
 // IOS_ReadAsync
 extern "C" void IOS_ReadAsync_HLE(CpuContext* ctx) {
     IosBufferAsync(ctx, NAND_IOS_Read_HLE);
 }
-PPC_NATIVE_OVERRIDE_VOID(IOS::ReadAsync, IOS_ReadAsync_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(IOS_ReadAsync, IOS_ReadAsync_HLE, (CpuContext* ctx), (ctx));
 
 // IOS_WriteAsync
 extern "C" void IOS_WriteAsync_HLE(CpuContext* ctx) {
     IosBufferAsync(ctx, NAND_IOS_Write_HLE);
 }
-PPC_NATIVE_OVERRIDE_VOID(IOS::WriteAsync, IOS_WriteAsync_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(IOS_WriteAsync, IOS_WriteAsync_HLE, (CpuContext* ctx), (ctx));
 
 // IOS_SeekAsync
 extern "C" void IOS_SeekAsync_HLE(CpuContext* ctx) {
@@ -177,7 +177,7 @@ extern "C" void IOS_SeekAsync_HLE(CpuContext* ctx) {
     const int32_t result = NAND_IOS_Seek_HLE(fd, offset, whence);
     CompleteAsync(ctx, callback, result, callbackArg);
 }
-PPC_NATIVE_OVERRIDE_VOID(IOS::SeekAsync, IOS_SeekAsync_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(IOS_SeekAsync, IOS_SeekAsync_HLE, (CpuContext* ctx), (ctx));
 
 // IOS_IoctlvAsync
 extern "C" void IOS_IoctlvAsync_HLE(CpuContext* ctx)
@@ -211,4 +211,4 @@ extern "C" void IOS_IoctlvAsync_HLE(CpuContext* ctx)
     const int32_t result = NAND_IOS_Ioctlv_HLE(fd, cmd, numIn, numOut, vectorPtr);
     CompleteAsync(ctx, callback, result, callbackArg);
 }
-PPC_NATIVE_OVERRIDE_VOID(IOS::IoctlvAsync, IOS_IoctlvAsync_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(IOS_IoctlvAsync, IOS_IoctlvAsync_HLE, (CpuContext* ctx), (ctx));

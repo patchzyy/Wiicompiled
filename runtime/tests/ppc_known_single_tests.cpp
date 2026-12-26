@@ -301,7 +301,7 @@ int CheckSingleArithmetic(bool niActive)
         const SingleOperand b = (i & 16) ? rounded(bbits) : LfsSingleOperand(bbits);
         check(cases[(i >> 5) & 3], a, b);
     }
-    // Why an lfs subnormal must carry an unknown shadow. MKW sets FPSCR[NI] at boot (OS::Init calls
+    // Why an lfs subnormal must carry an unknown shadow. MKW sets FPSCR[NI] at boot (OSInit calls
     // PPCSetFpNonIEEEMode), and with NI set the host DAZ reads a single subnormal float operand as
     // zero: 0x00400000 + 0x00C00000 is 2^-127 + 1.5 * 2^-126 = 2^-125, so the generic form gives
     // 0x01000000 while the float form fed the subnormal as a known float gives 0x00C00000 (above

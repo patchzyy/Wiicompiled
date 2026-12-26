@@ -28,14 +28,14 @@ extern "C" void GX__SetDrawSync(uint32_t token) {
     } } catch (...) {}
 }
 
-PPC_NATIVE_OVERRIDE_VOID(GX::SetDrawSync, GX__SetDrawSync, (uint32_t token), (token));
+PPC_NATIVE_OVERRIDE_VOID(GXSetDrawSync, GX__SetDrawSync, (uint32_t token), (token));
 
 extern "C" uint32_t GX__ReadDrawSync() {
     // a guest polling the token may not submit any more work.
     GxWorker::Kick();
     return GxInterrupts::LastToken();
 }
-PPC_NATIVE_OVERRIDE(GX::ReadDrawSync, GX__ReadDrawSync, uint32_t, (), ());
+PPC_NATIVE_OVERRIDE(GXReadDrawSync, GX__ReadDrawSync, uint32_t, (), ());
 
 extern "C" void GX__DrawDone() {
     VI_HLE_NoteDrawThread();
@@ -51,20 +51,20 @@ extern "C" void GX__DrawDone() {
     GxInterrupts::FinishDraw();
     try { Memory::Write8(kGxDrawDoneFlagAddr, 1); } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::DrawDone, GX__DrawDone, (), ());
+PPC_NATIVE_OVERRIDE_VOID(GXDrawDone, GX__DrawDone, (), ());
 
 extern "C" void GX__PixModeSync() {
     try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
     GxWorker::Run([] { GXPixModeSync(); });
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::PixModeSync, GX__PixModeSync, (), ());
+PPC_NATIVE_OVERRIDE_VOID(GXPixModeSync, GX__PixModeSync, (), ());
 
 // ============================================================================
 // Hardware Revision / Thread Query - No-ops
 // ============================================================================
 
 extern "C" void __GX__InitRevisionBits() {}
-PPC_NATIVE_OVERRIDE_VOID(__GX::InitRevisionBits, __GX__InitRevisionBits, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__GXInitRevisionBits, __GX__InitRevisionBits, (), ());
 
 // ============================================================================
 // Texture State Management - Aurora handles internally
@@ -74,19 +74,19 @@ extern "C" void __GX__SetSUTexRegs() {
     GxWorker::Run([] { __GXSetSUTexRegs(); });
     try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(__GX::SetSUTexRegs, __GX__SetSUTexRegs, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__GXSetSUTexRegs, __GX__SetSUTexRegs, (), ());
 
 extern "C" void __GX__SetTmemConfig(uint32_t mode) {
     // TMEM layout configuration - Aurora manages internally
     (void)mode;
 }
-PPC_NATIVE_OVERRIDE_VOID(__GX::SetTmemConfig, __GX__SetTmemConfig, (uint32_t mode), (mode));
+PPC_NATIVE_OVERRIDE_VOID(__GXSetTmemConfig, __GX__SetTmemConfig, (uint32_t mode), (mode));
 
 extern "C" void __GX__FlushTextureState() {
     // BP texture state flush - Aurora handles via API
     try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(__GX::FlushTextureState, __GX__FlushTextureState, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__GXFlushTextureState, __GX__FlushTextureState, (), ());
 
 // ============================================================================
 // Copy Configuration - No-ops for features Aurora doesn't use
@@ -102,7 +102,7 @@ extern "C" void GX__SetDispCopyFrame2Field(uint32_t f) {
         }
     } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetDispCopyFrame2Field, GX__SetDispCopyFrame2Field, (uint32_t f), (f));
+PPC_NATIVE_OVERRIDE_VOID(GXSetDispCopyFrame2Field, GX__SetDispCopyFrame2Field, (uint32_t f), (f));
 
 extern "C" void GX__SetCopyClamp(uint32_t c) {
     GxWorker::Run([c] { GXSetCopyClamp(static_cast<GXFBClamp>(c)); });
@@ -115,7 +115,7 @@ extern "C" void GX__SetCopyClamp(uint32_t c) {
         }
     } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::SetCopyClamp, GX__SetCopyClamp, (uint32_t c), (c));
+PPC_NATIVE_OVERRIDE_VOID(GXSetCopyClamp, GX__SetCopyClamp, (uint32_t c), (c));
 
 extern "C" void GX__ClearBoundingBox() {
     GxWorker::Run([] { GXClearBoundingBox(); });
@@ -124,7 +124,7 @@ extern "C" void GX__ClearBoundingBox() {
         if (gd) Memory::Write16(gd + 2, 0);
     } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::ClearBoundingBox, GX__ClearBoundingBox, (), ());
+PPC_NATIVE_OVERRIDE_VOID(GXClearBoundingBox, GX__ClearBoundingBox, (), ());
 
 // ============================================================================
 // FIFO/State Management - No-ops
@@ -133,9 +133,9 @@ PPC_NATIVE_OVERRIDE_VOID(GX::ClearBoundingBox, GX__ClearBoundingBox, (), ());
 extern "C" void GX__SetDirtyState() {
     try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write32(gd + 0x5FCu, 0); } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(__GX::SetDirtyState, GX__SetDirtyState, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__GXSetDirtyState, GX__SetDirtyState, (), ());
 
 extern "C" void GX__ResetWriteGatherPipe() {
     // WPAR reset - not needed on host
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::ResetWriteGatherPipe, GX__ResetWriteGatherPipe, (), ());
+PPC_NATIVE_OVERRIDE_VOID(GXResetWriteGatherPipe, GX__ResetWriteGatherPipe, (), ());

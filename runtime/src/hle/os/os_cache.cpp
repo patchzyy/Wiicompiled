@@ -234,4 +234,4 @@ PPC_NATIVE_OVERRIDE_VOID(LCStoreBlocks, LCStoreBlocks_HLE, (CpuContext* ctx), (c
 PPC_NATIVE_OVERRIDE(LCStoreData, LCStoreData_HLE, uint32_t, (CpuContext* ctx), (ctx)); // LCStoreData
 PPC_NATIVE_OVERRIDE(LCQueueLength, LCQueueLength_HLE, uint32_t, (CpuContext* ctx), (ctx)); // LCQueueLength
 PPC_NATIVE_OVERRIDE_VOID(LCQueueWait, LCQueueWait_HLE, (CpuContext* ctx), (ctx)); // LCQueueWait
-PPC_NATIVE_OVERRIDE_VOID(OS::__CacheInit, Cache_Maintenance_Stub, (), ()); // OS____CacheInit
+PPC_NATIVE_OVERRIDE_VOID(__OSCacheInit, Cache_Maintenance_Stub, (), ()); // OS____CacheInit

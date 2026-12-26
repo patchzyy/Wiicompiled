@@ -56,7 +56,7 @@ bool is_offscreen() noexcept;
 }
 
 // --- Constants ---
-const uint32_t kGXDataPtrAddr = GUEST_ADDRESS(GX::sDataPtr);
+const uint32_t kGXDataPtrAddr = GUEST_ADDRESS(__GXData);
 const uint32_t kDlFifoAddr = GUEST_ADDRESS(GX::sDisplayListFifo);
 const uint32_t kDlWritePtrAddr = (GUEST_ADDRESS(GX::sDisplayListFifo) + 0x14u);
 const uint32_t kDlCountAddr = (GUEST_ADDRESS(GX::sDisplayListFifo) + 0x1Cu);

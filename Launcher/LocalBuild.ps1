@@ -8,6 +8,8 @@ param(
     # retro-aware shard emission changes the content identity of every base_common shard.
     [Parameter(Mandatory)] [ValidateSet('base', 'retro-rewind', 'both')] [string]$Profile,
     [Parameter(Mandatory)] [string]$OutputDirectory,
+    # a folder under projects/ that keeps its own Assets, as new-game writes them.
+    [string]$ProjectName,
     [string]$BaseOutputDirectory,
     [string]$RetroRewindPackageDirectory,
     [string]$RetroWfcOfflineDirectory,
@@ -190,7 +192,7 @@ $toolchainBin = Join-Path $toolchain 'llvm-mingw\bin'
 $cc = Join-Path $toolchainBin 'x86_64-w64-mingw32-clang.exe'
 $cxx = Join-Path $toolchainBin 'x86_64-w64-mingw32-clang++.exe'
 $windres = Join-Path $toolchainBin 'x86_64-w64-mingw32-windres.exe'
-$assets = Join-Path $Workspace 'Assets'
+$assets = Join-Path $Workspace $(if ($ProjectName) { "projects\$ProjectName\Assets" } else { 'Assets' })
 $build = Join-Path $Workspace 'native-build'
 
 foreach ($required in @(
@@ -199,7 +201,7 @@ foreach ($required in @(
     @((Join-Path $assets 'main.dol'), 'Extracted main.dol')
 )) { Assert-File $required[0] $required[1] }
 
-$info = Resolve-ProjectForAssets $translator $Workspace $assets
+$info = Resolve-ProjectForAssets $translator $Workspace $assets $ProjectName
 $project = $info.Project
 $generated = $info.output.root
 $functions = $info.output.functions
@@ -220,9 +222,8 @@ if ($buildsRetro) {
 }
 # The caller derives one translation identity per translation project; the one for the project
 # this disc selects decides base-translation reuse. A malformed list simply falls back.
-$projectName = $info.id
 foreach ($pair in @($TranslationFingerprintsByRelease -split ';')) {
-    if ($pair -cmatch '^([A-Za-z0-9._-]+)=([0-9a-f]{64})$' -and $Matches[1] -ceq $projectName) {
+    if ($pair -cmatch '^([A-Za-z0-9._-]+)=([0-9a-f]{64})$' -and $Matches[1] -ceq $info.id) {
         $TranslationFingerprint = $Matches[2]
         break
     }

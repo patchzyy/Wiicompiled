@@ -17,6 +17,9 @@ public static class RetroRewindRegionPatches
         0x3C608000, 0x88030003, 0x2C000045, 0x4C820020, 0x3C804800, 0x3C608060, 0x3804001C, 0x90034094, 0x4E800020
     ];
 
+    // a console loads the pack's code into the first heap, this far past the boot stack in every region
+    public static uint ModuleLinkBase(uint stackTop) => stackTop + 0x160;
+
     /// <summary>
     /// Translated code cannot be rewritten at run time, so the pack's NTSC-U ESRB skip becomes a
     /// static patch and its run-time store a nop.

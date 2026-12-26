@@ -8,8 +8,8 @@ using Translator.Core.IO;
 namespace Translator.Core;
 
 /// <summary>
-/// On-disk form of <see cref="RuntimeNativeIndex"/>. It is only trusted while its
-/// source digest matches the native sources it was extracted from.
+/// On-disk form of <see cref="RuntimeNativeIndex"/>. It is only trusted for the game it was made
+/// for and while its source digest matches the native sources it was extracted from.
 /// </summary>
 public static class RuntimeNativeIndexFile
 {
@@ -53,6 +53,7 @@ public static class RuntimeNativeIndexFile
             FormatVersion = FormatVersion,
             ExtractorVersion = ExtractorVersion,
             SourceDigest = sourceDigest,
+            GameFolder = index.GameFolder,
             Registrations = index.Registrations
                 .OrderBy(static registration => registration.GuestName, StringComparer.Ordinal)
                 .ThenBy(static registration => registration.Symbol, StringComparer.Ordinal)
@@ -100,12 +101,13 @@ public static class RuntimeNativeIndexFile
         FileOutput.WriteBytesIfChanged(path, Serialize(index, sourceDigest));
 
     /// <summary>
-    /// Loads the index at <paramref name="path"/> when it was produced by this extractor and, unless
+    /// Loads the index at <paramref name="path"/> when it was produced by this extractor for this game and, unless
     /// <paramref name="expectedSourceDigest"/> is null, from exactly those sources.
     /// </summary>
     public static bool TryLoad(
         string path,
         string? expectedSourceDigest,
+        string? gameFolder,
         out RuntimeNativeIndex index,
         out string reason)
     {
@@ -153,6 +155,11 @@ public static class RuntimeNativeIndexFile
             reason = "native sources changed";
             return false;
         }
+        if (document.GameFolder != gameFolder)
+        {
+            reason = "made for another game";
+            return false;
+        }
 
         try
         {
@@ -176,7 +183,8 @@ public static class RuntimeNativeIndexFile
                     .Select(static entry => new RuntimeNativeEffectEntry(
                         Present(entry.GuestName, "guestName"), FromDto(Present(entry.Contract, "contract")), entry.IsPrecise))
                     .ToArray(),
-                Present(document.GuestNames, "guestNames").Select(static name => Present(name, "guestName")).ToArray());
+                Present(document.GuestNames, "guestNames").Select(static name => Present(name, "guestName")).ToArray(),
+                document.GameFolder);
         }
         catch (FormatException ex)
         {
@@ -242,6 +250,7 @@ public static class RuntimeNativeIndexFile
         public required int FormatVersion { get; init; }
         public required int ExtractorVersion { get; init; }
         public required string SourceDigest { get; init; }
+        public required string? GameFolder { get; init; }
         public required List<RegistrationDto> Registrations { get; init; }
         public required List<AbiDto> VoidStubAbis { get; init; }
         public required List<EffectDto> Effects { get; init; }

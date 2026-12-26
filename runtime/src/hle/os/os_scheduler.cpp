@@ -202,7 +202,7 @@ extern "C" void SelectThread_HLE(CpuContext* ctx)
             const uint16_t modeFlags = ::Memory::Read16(runningContext + 0x1A2u);
             if ((modeFlags & 0x0002u) == 0) {
                 cpu->gpr[3] = runningContext;
-                GUEST_FUNC(OS::SaveContext)(cpu);
+                GUEST_FUNC(OSSaveContext)(cpu);
                 if (cpu->gpr[3] != 0) {
                     cpu->gpr[3] = 0;
                     return;
@@ -469,7 +469,7 @@ void OS_HLE_WakeupThreadNoReschedule(CpuContext* ctx, uint32_t waitQueue)
     cpu->gpr[3] = savedR3;
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::WakeupThread, OSWakeupThread_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSWakeupThread, OSWakeupThread_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void OSSleepThread_HLE(CpuContext* ctx);
 
@@ -521,7 +521,7 @@ extern "C" void OSLockMutex_HLE(CpuContext* ctx)
 
     OS__RestoreInterrupts(irqState);
 }
-PPC_NATIVE_OVERRIDE_VOID(OS::LockMutex, OSLockMutex_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSLockMutex, OSLockMutex_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void OSUnlockMutex_HLE(CpuContext* ctx)
 {
@@ -567,5 +567,5 @@ extern "C" void OSUnlockMutex_HLE(CpuContext* ctx)
 
     OS__RestoreInterrupts(irqState);
 }
-PPC_NATIVE_OVERRIDE_VOID(OS::UnlockMutex, OSUnlockMutex_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSUnlockMutex, OSUnlockMutex_HLE, (CpuContext* ctx), (ctx));
 

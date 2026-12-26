@@ -6,11 +6,20 @@
 struct AuroraEvent;
 struct PADStatus;
 
-// what a game's folder under src/games plugs into the runtime. the folder fills this in during
-// static initialization when kGame is its game; a game without one runs on the defaults.
+// what a game's folder under src/games plugs into the runtime. only the game being built has its
+// folder compiled in, which fills this in during static initialization; a game without one runs on
+// the defaults.
 struct GameHooks {
     // used instead of the title on the disc.
     const char* title = nullptr;
+
+    // how the log folders start instead of with the game id, and what the window shows instead of the title.
+    const char* logName = nullptr;
+    std::string_view windowTitle;
+
+    // texts in the settings menu.
+    const char* frameInterpolationLabel = "Frame interpolation (experimental)";
+    const char* keyboardDefaults = "Default: WASD for the stick, mouse left for A, Space for B.";
 
     // command-line options of the game: how they are listed in an error, whether an argument was
     // one of them, and whether they start the game without a player (what --headless needs).

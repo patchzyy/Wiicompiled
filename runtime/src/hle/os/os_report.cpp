@@ -206,4 +206,4 @@ extern "C" void OS__Report_HLE(CpuContext* ctx)
     HLE_LogOSReport(ctx, fmt_str);
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OS::Report, OS__Report_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OSReport, OS__Report_HLE, (CpuContext* ctx), (ctx));
