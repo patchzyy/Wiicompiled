@@ -7,13 +7,14 @@
 static LinuxGraphicsRetry retry;
 
 static int FailedExec(char** argv) {
+    if (unsetenv(LinuxGraphicsRetry::Marker) || unsetenv(LinuxGraphicsRetry::Layers)) return 10;
     // a single oversized argument forces execve to return e2big
     std::string oversized(3 * 1024 * 1024, 'x');
     char* args[] = {argv[0], oversized.data(), nullptr};
     int pipeFds[2];
-    if (pipe(pipeFds) || dup2(pipeFds[1], STDOUT_FILENO) < 0 ||
-        dup2(pipeFds[1], STDERR_FILENO) < 0) return 5;
-    retry.Arm(args, {STDIN_FILENO, pipeFds[1]}, {STDIN_FILENO, pipeFds[1]});
+    if (pipe(pipeFds)) return 5;
+    // start on the original streams so a skipped retry cannot pass the restoration check
+    retry.Arm(args, {STDOUT_FILENO, pipeFds[1]}, {STDERR_FILENO, pipeFds[1]});
     retry.OnFault(SIGSEGV);
     struct stat expected{}, out{}, err{};
     if (fstat(pipeFds[1], &expected) || fstat(STDOUT_FILENO, &out) || fstat(STDERR_FILENO, &err)) return 6;

@@ -282,8 +282,10 @@ void WriteProcessTranscriptChunk(ProcessTranscriptState& state, int mirrorFd, st
 
     {
         std::lock_guard<std::mutex> lock(state.fileMutex);
-        state.file << chunk;
-        state.file.flush();
+        if (state.file) {
+            state.file << chunk;
+            state.file.flush();
+        }
     }
     while (mirrorFd >= 0 && !chunk.empty()) {
 #if defined(_WIN32)
@@ -456,24 +458,16 @@ void InitializeProcessTranscript(int argc, char** argv) {
     const char* retry = std::getenv(LinuxGraphicsRetry::Marker);
     if (retry) mode = std::ios::app;
 #endif
+    // keep filtering the console even if the log directory is unwritable
     state.file.open(path, std::ios::out | mode | std::ios::binary);
-    if (!state.file) {
-        return;
-    }
-
-    state.enabled = true;
-    state.path = path;
-
+    if (state.file) {
+        state.path = path;
 #if defined(_WIN32)
-    const unsigned long pid = ::GetCurrentProcessId();
+        const unsigned long pid = ::GetCurrentProcessId();
 #else
-    const auto pid = static_cast<unsigned long>(::getpid());
+        const auto pid = static_cast<unsigned long>(::getpid());
 #endif
-
-    const std::string setupVersion = ReadInstalledSetupVersion();
-
-    {
-        std::lock_guard<std::mutex> lock(state.fileMutex);
+        const std::string setupVersion = ReadInstalledSetupVersion();
 #if defined(__linux__)
         if (retry) {
             const auto* signal = std::strchr(retry, ':');
@@ -535,8 +529,7 @@ void InitializeProcessTranscript(int argc, char** argv) {
             CloseFileDescriptor(state.savedStderrFd);
             state.savedStderrFd = -1;
         }
-        state.enabled = false;
-        state.file.close();
+        if (state.file.is_open()) state.file.close();
     };
 
     if (!InstallTranscriptPipe(state.stdoutPipeReadFd, state.stdoutPipeWriteFd, GetFileDescriptor(stdout)) ||
@@ -545,6 +538,7 @@ void InitializeProcessTranscript(int argc, char** argv) {
         return;
     }
 
+    state.enabled = true;
     state.stdoutThread = std::thread([&state]() {
         PumpTranscriptPipe(state, state.stdoutPipeReadFd, state.savedStdoutFd);
     });
@@ -604,12 +598,10 @@ void ShutdownProcessTranscript() {
         state.savedStderrFd = -1;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(state.fileMutex);
+    if (state.file.is_open()) {
         state.file << "\n[runtime] process transcript ended\n";
-        state.file.flush();
+        state.file.close();
     }
-    state.file.close();
     state.enabled = false;
 }
 

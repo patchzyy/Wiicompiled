@@ -16,6 +16,7 @@ int main() {
     windows.AddHome(R"(C:\Users\Alice Smith)");
     windows.AddHome(R"(C:\Users\ALICES~1)");
     Check(windows, R"(C:\Users\Alice Smith-Games\foo)", R"(C:\Users\Alice Smith-Games\foo)");
+    Check(windows, R"(C:\Users\Alice Smith, retrying)", "%USERPROFILE%, retrying");
     Check(windows, R"(C:/users/ALICE smith/Logs C:\Users\ALICES~1\Temp)", R"(%USERPROFILE%/Logs %USERPROFILE%\Temp)");
     Check(windows, R"(C:\\Users\\Alice Smith\\AppData)", R"(%USERPROFILE%\\AppData)");
     Check(windows, R"(D:\dev\Alice Smith\file.cpp)", "D:\\dev/<user>/file.cpp");
@@ -23,6 +24,7 @@ int main() {
     unixPaths.AddHome("/home/alice/");
     Check(unixPaths, "/home/alice-games/DATA", "/home/alice-games/DATA");
     Check(unixPaths, "/home/alice.bak/DATA", "/home/alice.bak/DATA");
+    Check(unixPaths, "failed to load /home/alice, retrying", "failed to load ~, retrying");
     Check(unixPaths, "/home/alice", "~");
     Check(unixPaths, "\"/home/alice\"\n/home/alice\n", "\"~\"\n~\n");
     unixPaths.AddHome("/root");

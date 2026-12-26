@@ -48,7 +48,7 @@ public:
                 }
                 if (count < rule.path.size()) continue;
                 if (home && count < rest.size() && !Separator(rest[count]) &&
-                    std::string_view(" \t\r\n\"':;)]}").find(rest[count]) == std::string_view::npos) continue;
+                    std::string_view(" \t\r\n\"':;,)]}").find(rest[count]) == std::string_view::npos) continue;
                 result += rule.replacement;
                 pos += count;
                 matched = true;
