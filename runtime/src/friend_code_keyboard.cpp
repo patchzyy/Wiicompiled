@@ -1,7 +1,7 @@
 #include "friend_code_keyboard.h"
 
 #include "abi_bridge.h"
-#include "guest_abi/guest_region.h"
+#include "guest_abi/guest_symbols.h"
 #include "guest_function_imports.h"
 #include "input_bindings.h"
 #include "memory.h"
@@ -79,7 +79,7 @@ std::optional<int> KeyValue(const SDL_KeyboardEvent& key) {
 bool IsFocusedRegisterFriendPage(uint32_t page) {
     try {
         const uint32_t vtable = Memory::Read32(page);
-        return Memory::Read32(vtable + kVtableGetTypeInfoOffset) == MKW_GADDR(8061E804) &&
+        return Memory::Read32(vtable + kVtableGetTypeInfoOffset) == GUEST_ADDRESS(Pages::RegisterFriend::GetRuntimeTypeInfo) &&
                Memory::Read32(page + kPageStateOffset) == kPageStateActive;
     } catch (const Memory::AccessViolation&) {
         return false;
@@ -99,7 +99,7 @@ std::optional<uint32_t> DigitButton(uint32_t page, int digit) {
 void Type(CpuContext* ctx, uint32_t page, int key) {
     if (key == kBackspace) {
         ctx->gpr[3] = page;
-        MKW_GUEST_FUNC(8061E3B4)(ctx);
+        GUEST_FUNC(Pages::RegisterFriend::OnBackSpaceClick)(ctx);
         return;
     }
     const std::optional<uint32_t> button = DigitButton(page, key);
@@ -109,7 +109,7 @@ void Type(CpuContext* ctx, uint32_t page, int key) {
     ctx->gpr[3] = page;
     ctx->gpr[4] = *button;
     ctx->gpr[5] = 0;
-    MKW_GUEST_FUNC(8061E348)(ctx);
+    GUEST_FUNC(Pages::RegisterFriend::OnDigitClick)(ctx);
 }
 
 } // namespace
@@ -146,9 +146,9 @@ void HandleEvents(const AuroraEvent* events) noexcept {
 } // namespace FriendCodeKeyboard
 
 // Page::CheckActions, only ever called for the topmost page.
-extern "C" void Page_CheckActions_80601c64(CpuContext* ctx) {
+extern "C" void Page_CheckActions(CpuContext* ctx) {
     const uint32_t page = ctx->gpr[3];
-    MKW_GUEST_FUNC(80601C64)(ctx);
+    GUEST_FUNC(Page::CheckActions)(ctx);
 
     const bool focused = RuntimeProduct::IsRetroRewind() && IsFocusedRegisterFriendPage(page);
     g_pageFocused.store(focused, std::memory_order_release);
@@ -165,4 +165,4 @@ extern "C" void Page_CheckActions_80601c64(CpuContext* ctx) {
     }
 }
 
-REGISTER_NATIVE_FUNCTION_AS(0x80601C64, Page_CheckActions_80601c64, "Page_CheckActions_80601c64");
+REGISTER_NATIVE_FUNCTION_AS(Page::CheckActions, Page_CheckActions);

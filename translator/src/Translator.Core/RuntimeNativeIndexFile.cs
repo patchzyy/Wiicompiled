@@ -14,9 +14,9 @@ namespace Translator.Core;
 public static class RuntimeNativeIndexFile
 {
     public const string Format = "wiicompiled-runtime-native-index";
-    public const int FormatVersion = 2;
+    public const int FormatVersion = 3;
     // Bump whenever the scanner or the ABI/effect analyzers can produce different output for the same sources.
-    public const int ExtractorVersion = 3;
+    public const int ExtractorVersion = 4;
     public const string DefaultFileName = "native-index.json";
 
     private static readonly JsonSerializerOptions Options = new()
@@ -54,7 +54,7 @@ public static class RuntimeNativeIndexFile
             ExtractorVersion = ExtractorVersion,
             SourceDigest = sourceDigest,
             Registrations = index.Registrations
-                .OrderBy(static registration => registration.Address)
+                .OrderBy(static registration => registration.GuestName, StringComparer.Ordinal)
                 .ThenBy(static registration => registration.Symbol, StringComparer.Ordinal)
                 .ThenBy(static registration => registration.SourceFile, StringComparer.Ordinal)
                 .ThenBy(static registration => registration.IsTranslatedOverride)
@@ -62,7 +62,7 @@ public static class RuntimeNativeIndexFile
                 .ThenBy(static registration => registration.ModOverlay)
                 .Select(static registration => new RegistrationDto
                 {
-                    Address = FormatAddress(registration.Address),
+                    GuestName = registration.GuestName,
                     Symbol = registration.Symbol,
                     SourceFile = registration.SourceFile,
                     IsTranslatedOverride = registration.IsTranslatedOverride,
@@ -71,23 +71,24 @@ public static class RuntimeNativeIndexFile
                 })
                 .ToList(),
             VoidStubAbis = index.VoidStubAbis
-                .OrderBy(static entry => entry.Address)
+                .OrderBy(static entry => entry.GuestName, StringComparer.Ordinal)
                 .Select(static entry => new AbiDto
                 {
-                    Address = FormatAddress(entry.Address),
+                    GuestName = entry.GuestName,
                     ArgumentRegisters = entry.ArgumentRegisters.ToList(),
                     ScalarFloatArgumentRegisters = entry.ScalarFloatArgumentRegisters.ToList()
                 })
                 .ToList(),
             Effects = index.Effects
-                .OrderBy(static entry => entry.Address)
+                .OrderBy(static entry => entry.GuestName, StringComparer.Ordinal)
                 .Select(static entry => new EffectDto
                 {
-                    Address = FormatAddress(entry.Address),
+                    GuestName = entry.GuestName,
                     IsPrecise = entry.IsPrecise,
-                    Contract = ToDto(entry.Address, entry.Contract)
+                    Contract = ToDto(entry.GuestName, entry.Contract)
                 })
-                .ToList()
+                .ToList(),
+            GuestNames = index.GuestNames.ToList()
         };
 
         // Indented output uses the platform newline on net8; pin it so the bytes are identical everywhere.
@@ -108,7 +109,7 @@ public static class RuntimeNativeIndexFile
         out RuntimeNativeIndex index,
         out string reason)
     {
-        index = new RuntimeNativeIndex([], [], []);
+        index = new RuntimeNativeIndex([], [], [], []);
         IndexDocument? document;
         try
         {
@@ -158,7 +159,7 @@ public static class RuntimeNativeIndexFile
             index = new RuntimeNativeIndex(
                 Present(document.Registrations, "registrations")
                     .Select(static registration => new RuntimeNativeRegistration(
-                        ParseAddress(registration.Address),
+                        Present(registration.GuestName, "guestName"),
                         Present(registration.Symbol, "symbol"),
                         Present(registration.SourceFile, "sourceFile"),
                         registration.IsTranslatedOverride,
@@ -167,14 +168,15 @@ public static class RuntimeNativeIndexFile
                     .ToArray(),
                 Present(document.VoidStubAbis, "voidStubAbis")
                     .Select(static entry => new RuntimeNativeAbiEntry(
-                        ParseAddress(entry.Address),
+                        Present(entry.GuestName, "guestName"),
                         Present(entry.ArgumentRegisters, "argumentRegisters").Select(static r => Present(r, "register")).ToArray(),
                         Present(entry.ScalarFloatArgumentRegisters, "scalarFloatArgumentRegisters").Select(static r => Present(r, "register")).ToArray()))
                     .ToArray(),
                 Present(document.Effects, "effects")
                     .Select(static entry => new RuntimeNativeEffectEntry(
-                        ParseAddress(entry.Address), FromDto(Present(entry.Contract, "contract")), entry.IsPrecise))
-                    .ToArray());
+                        Present(entry.GuestName, "guestName"), FromDto(Present(entry.Contract, "contract")), entry.IsPrecise))
+                    .ToArray(),
+                Present(document.GuestNames, "guestNames").Select(static name => Present(name, "guestName")).ToArray());
         }
         catch (FormatException ex)
         {
@@ -186,19 +188,15 @@ public static class RuntimeNativeIndexFile
         return true;
     }
 
-    private static string FormatAddress(uint address) => $"0x{address:X8}";
-
     private static NativeModOverlay ParseModOverlay(string text) =>
         Enum.TryParse<NativeModOverlay>(text, ignoreCase: false, out var value) && Enum.IsDefined(value)
             ? value
             : throw new FormatException($"Unknown modOverlay '{text}'.");
 
-    private static uint ParseAddress(string text) => GuestTargetParser.ParseHexAddress(text);
-
     private static T Present<T>(T? value, string name) where T : class =>
         value ?? throw new FormatException($"'{name}' is null.");
 
-    private static ContractDto ToDto(uint address, GuestAbiContract contract)
+    private static ContractDto ToDto(string guestName, GuestAbiContract contract)
     {
         var dto = new ContractDto
         {
@@ -222,7 +220,7 @@ public static class RuntimeNativeIndexFile
         // Any unrepresented fields would be lost on load.
         if (!FromDto(dto).Equals(contract))
             throw new InvalidOperationException(
-                $"Native contract for 0x{address:X8} uses fields the native index does not serialize.");
+                $"Native contract for {guestName} uses fields the native index does not serialize.");
         return dto;
     }
 
@@ -247,11 +245,12 @@ public static class RuntimeNativeIndexFile
         public required List<RegistrationDto> Registrations { get; init; }
         public required List<AbiDto> VoidStubAbis { get; init; }
         public required List<EffectDto> Effects { get; init; }
+        public required List<string> GuestNames { get; init; }
     }
 
     private sealed class RegistrationDto
     {
-        public required string Address { get; init; }
+        public required string GuestName { get; init; }
         public required string Symbol { get; init; }
         public required string SourceFile { get; init; }
         public required bool IsTranslatedOverride { get; init; }
@@ -261,14 +260,14 @@ public static class RuntimeNativeIndexFile
 
     private sealed class AbiDto
     {
-        public required string Address { get; init; }
+        public required string GuestName { get; init; }
         public required List<string> ArgumentRegisters { get; init; }
         public required List<string> ScalarFloatArgumentRegisters { get; init; }
     }
 
     private sealed class EffectDto
     {
-        public required string Address { get; init; }
+        public required string GuestName { get; init; }
         public required bool IsPrecise { get; init; }
         public required ContractDto Contract { get; init; }
     }

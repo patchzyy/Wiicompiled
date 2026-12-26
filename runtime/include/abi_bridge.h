@@ -35,30 +35,17 @@ class AbiTrampoline<Ret(Args...)> {
 public:
     using TargetFn = Ret (*)(Args...);
 
-    AbiTrampoline(uint32_t address,
-                  const char* name,
-                  TargetFn target,
-                  FunctionKind kind = FunctionKind::BaseTranslated,
-                  bool preservesNonvolatileFprs = false,
-                  uint32_t nonvolatileFprWriteMask = kPpcAllNonvolatileFprMask,
-                  uint32_t priority = 0,
-                  uint64_t moduleId = 0,
-                  void (*rawCpuInvoker)(CpuContext*) = nullptr,
-                  bool mustRemainDynamicallyDispatchable = true)
+    AbiTrampoline(const char* symbol, uint32_t address, TargetFn target, FunctionKind kind,
+                  void (*rawCpuInvoker)(CpuContext*))
     {
         TranslatedFunctionInfo info;
         info.address = address;
-        info.name = name ? name : "";
-        info.moduleId = moduleId;
-        info.priority = priority;
-        const bool effectivePreservesNonvolatileFprs =
-            preservesNonvolatileFprs || kind == FunctionKind::Native;
-        info.nonvolatileFprWriteMask = effectivePreservesNonvolatileFprs ? 0 : (nonvolatileFprWriteMask & kPpcAllNonvolatileFprMask);
+        info.name = symbol;
+        info.nonvolatileFprWriteMask = kind == FunctionKind::Native ? 0 : kPpcAllNonvolatileFprMask;
         info.entryPoint = reinterpret_cast<void*>(target);
         info.rawCpuInvoker = rawCpuInvoker;
-        info.mustRemainDynamicallyDispatchable = mustRemainDynamicallyDispatchable;
         info.kind = kind;
-        TranslatedFunctionRegistry::Register(std::move(info));
+        TranslatedFunctionRegistry::RegisterSymbol(std::move(info));
     }
 
     static std::tuple<Args...> BuildArgs(CpuContext* cpu) {
@@ -124,53 +111,41 @@ class AbiTrampoline<Ret(CpuContext*)> {
 public:
     using TargetFn = Ret (*)(CpuContext*);
 
-    AbiTrampoline(uint32_t address,
-                  const char* name,
-                  TargetFn target,
-                  FunctionKind kind = FunctionKind::BaseTranslated,
-                  bool preservesNonvolatileFprs = false,
-                  uint32_t nonvolatileFprWriteMask = kPpcAllNonvolatileFprMask,
-                  uint32_t priority = 0,
-                  uint64_t moduleId = 0,
-                  void (*rawCpuInvoker)(CpuContext*) = nullptr,
-                  bool mustRemainDynamicallyDispatchable = true)
+    AbiTrampoline(const char* symbol, uint32_t address, TargetFn target, FunctionKind kind,
+                  void (*rawCpuInvoker)(CpuContext*))
     {
         TranslatedFunctionInfo info;
         info.address = address;
-        info.name = name ? name : "";
-        info.moduleId = moduleId;
-        info.priority = priority;
-        // Deliberately *not* mirroring the typed specialization's
-        // `|| kind == FunctionKind::Native`. A CpuContext* native receives the
-        // whole guest register file and can legitimately write f14-f31 through
-        // it, so it stays conservative until the individual address has been
-        // measured clean and its registration opts out below.
-        info.nonvolatileFprWriteMask = preservesNonvolatileFprs ? 0 : (nonvolatileFprWriteMask & kPpcAllNonvolatileFprMask);
+        info.name = symbol;
+        // a CpuContext* native gets the whole register file and may write f14-f31 through it
+        info.nonvolatileFprWriteMask = kPpcAllNonvolatileFprMask;
         info.entryPoint = reinterpret_cast<void*>(target);
-        info.rawCpuInvoker = rawCpuInvoker ? rawCpuInvoker : reinterpret_cast<void (*)(CpuContext*)>(target);
-        info.mustRemainDynamicallyDispatchable = mustRemainDynamicallyDispatchable;
+        info.rawCpuInvoker = rawCpuInvoker;
         info.kind = kind;
-        TranslatedFunctionRegistry::Register(std::move(info));
+        TranslatedFunctionRegistry::RegisterSymbol(std::move(info));
     }
 };
 
 #define MKW_DETAIL_CAT(a, b) a##b
 #define MKW_DETAIL_MAKE_UNIQUE(a, b) MKW_DETAIL_CAT(a, b)
 
-// Hand-written registration macros, given the PAL address. Generated code never registers
-// per function; every translated function reaches the registry via the bulk
+// Hand-written registration macros. Each names the guest function by its MAP.txt symbol; when the
+// running game's map has no such symbol the native is simply not registered. Generated code never
+// registers per function; every translated function reaches the registry via the bulk
 // BulkTranslatedFunctionRecord tables in the translator's *_registration TUs.
-#define REGISTER_TRANSLATED_FUNCTION(address, fn) \
-    static AbiTrampoline<decltype(fn)> MKW_DETAIL_MAKE_UNIQUE(_abi_trampoline_, __COUNTER__)(::GuestRegion::Translate(address), #fn, fn, FunctionKind::BaseTranslated, false, kPpcAllNonvolatileFprMask, 0, 0, nullptr, KnownTranslatedCpuCall<address>::kMustRemainDynamicallyDispatchable)
+#define MKW_DETAIL_REGISTER(name, fn, kind) \
+    static AbiTrampoline<decltype(fn)> MKW_DETAIL_MAKE_UNIQUE(_abi_trampoline_, __COUNTER__)(name, GUEST_ADDRESS_OF(name), fn, kind, &AbiRawCpuThunk<&fn>::Invoke)
 
-#define REGISTER_NATIVE_FUNCTION(address, fn) \
-    static AbiTrampoline<decltype(fn)> MKW_DETAIL_MAKE_UNIQUE(_abi_native_trampoline_, __COUNTER__)(::GuestRegion::Translate(address), #fn, fn, FunctionKind::Native, false, kPpcAllNonvolatileFprMask, 0, 0, &AbiRawCpuThunk<&fn>::Invoke)
+#define REGISTER_TRANSLATED_FUNCTION(symbol, fn) MKW_DETAIL_REGISTER(#symbol, fn, FunctionKind::BaseTranslated)
 
-#define REGISTER_NATIVE_FUNCTION_AS(address, fn, pretty_name) \
-    static AbiTrampoline<decltype(fn)> MKW_DETAIL_MAKE_UNIQUE(_abi_native_trampoline_named_, __COUNTER__)(::GuestRegion::Translate(address), pretty_name, fn, FunctionKind::Native, false, kPpcAllNonvolatileFprMask, 0, 0, &AbiRawCpuThunk<&fn>::Invoke)
+// A native that takes the place of the translated function.
+#define REGISTER_NATIVE_FUNCTION(symbol, fn) MKW_DETAIL_REGISTER(#symbol, fn, FunctionKind::Native)
 
-// A native that calls through with MKW_GUEST_NEXT, so a mod overlay at its address still runs.
-#define REGISTER_NATIVE_WRAPPER_AS(address, fn, pretty_name) REGISTER_NATIVE_FUNCTION_AS(address, fn, pretty_name)
+// A native that runs in front of the translated function and calls it with GUEST_FUNC.
+#define REGISTER_NATIVE_FUNCTION_AS(symbol, fn) MKW_DETAIL_REGISTER(#symbol, fn, FunctionKind::Native)
+
+// Same, but it calls through with GUEST_NEXT, so a mod overlay at its address still runs.
+#define REGISTER_NATIVE_WRAPPER_AS(symbol, fn) MKW_DETAIL_REGISTER(#symbol, fn, FunctionKind::Native)
 
 // A native that deliberately takes over its address from any mod overlay there.
-#define REGISTER_NATIVE_REPLACEMENT_AS(address, fn, pretty_name) REGISTER_NATIVE_FUNCTION_AS(address, fn, pretty_name)
+#define REGISTER_NATIVE_REPLACEMENT_AS(symbol, fn) MKW_DETAIL_REGISTER(#symbol, fn, FunctionKind::Native)

@@ -247,7 +247,7 @@ bool Run(CpuContext* cpu, uint32_t address, GuestFunctions::Entry entry, uint32_
     g_cv.notify_all();
 
     cpu->gpr[3] = thread;
-    OSSuspendThread_HLE_801aa6a8(cpu);
+    OSSuspendThread_HLE(cpu);
 
     bool resumedByPump = false;
     {
@@ -314,7 +314,7 @@ void ResumeCompleted(CpuContext* cpu)
         g_resumedByPump = true;
     }
     cpu->gpr[3] = thread;
-    OSResumeThread_HLE_801aa58c(cpu);
+    OSResumeThread_HLE(cpu);
 }
 
 void OnPresent()

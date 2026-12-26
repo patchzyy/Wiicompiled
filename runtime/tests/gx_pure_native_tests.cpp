@@ -1,6 +1,6 @@
 // Translated code calls the pure GX natives without publishing r1 or guarding r14-r31. An
 // interrupt callback run inside one would build its frame over the caller's saved registers.
-#define MKW_TRANSLATED_GUEST_REGION 0
+#define MKW_TRANSLATED_CODE 1
 
 #include "gx_test_common.hpp"
 #include "../src/hle/gx/gx_internal.h"
@@ -86,8 +86,8 @@ constexpr uint32_t kSavedGprs = kStaleSp - 18 * 4;
 constexpr uint32_t kMatrix = 0x80110000;
 
 constexpr bool TakesMatrixPointer(uint32_t address) {
-    return address == MKW_GADDR_CT(8017310C) || address == MKW_GADDR_CT(80173188) ||
-           address == MKW_GADDR_CT(80173234);
+    return address == GUEST_ADDRESS(GX::LoadPosMtxImm) || address == GUEST_ADDRESS(GX::LoadNrmMtxImm) ||
+           address == GUEST_ADDRESS(GX::LoadTexMtxImm);
 }
 
 CpuContext g_cpu{};

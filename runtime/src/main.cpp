@@ -58,10 +58,11 @@
 #include <unistd.h>
 #endif
 
+#include "game_info.h"
 #include "abi_bridge.h"
 #include "audio_backend.h"
 #include "boot_race.h"
-#include "guest_abi/guest_region.h"
+#include "guest_abi/guest_symbols.h"
 #include "guest_flat_memory.h"
 #include "gx_guest_write.h"
 #include "memory.h"
@@ -798,7 +799,7 @@ void WriteFatalLogImpl(std::string_view reason, std::string_view extraDetails = 
     out << "[runtime] fatal log" << std::endl;
     out << "[runtime] reason: " << reason << std::endl;
     out << "[runtime] timestamp(seconds): " << nowSecs << std::endl;
-    out << "[runtime] game: " << GuestRegion::CurrentFacts().gameId << std::endl;
+    out << "[runtime] game: " << kGame.id << std::endl;
     out << "[runtime] entry: " << (g_lastEntryLabel.empty() ? "<unknown>" : g_lastEntryLabel) << std::endl;
     if (!extraDetails.empty()) {
         out << "[runtime] details: " << LogFilter().Clean(extraDetails) << std::endl;
@@ -974,8 +975,7 @@ void WriteCrashSummary(std::string_view category, std::string_view details) {
     json.append(",\"details\":");
     AppendJsonString(json, LogFilter().Clean(details).substr(0, kMaxPopupDetails));
     json.append(",\"gameId\":");
-    const char* gameId = GuestRegion::CurrentFacts().gameId;
-    AppendJsonString(json, gameId != nullptr ? std::string_view(gameId) : std::string_view());
+    AppendJsonString(json, kGame.id);
     json.append(",\"timestamp\":");
     json.append(std::to_string(timestamp));
     json.append("}\n");
@@ -1125,10 +1125,10 @@ void RuntimeAuroraLogCallback(AuroraLogLevel level, const char* module,
 }
 
 const TranslatedFunctionInfo* ResolveEntry() {
-    const auto* entry = TranslatedFunctionRegistry::FindByAddressPtr(kDefaultEntryAddress);
+    const auto* entry = TranslatedFunctionRegistry::FindByAddressPtr(kGame.entryPoint);
     if (!entry) {
         std::ostringstream oss;
-        oss << "No translated function registered at address 0x" << std::hex << kDefaultEntryAddress;
+        oss << "No translated function registered at address 0x" << std::hex << kGame.entryPoint;
         throw std::runtime_error(oss.str());
     }
     return entry;

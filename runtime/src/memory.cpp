@@ -432,7 +432,7 @@ Region& ResolveRegion(uint32_t address, size_t length) {
 }
 
 GuestFlat::Backing ClassifyBacking(uint32_t baseAddress) {
-    // MEM1: physical (0x00000000), cached (0x80000000), uncached (0xC0000000)
+    // MEM1: physical (0x00000000), cached, uncached (0xC0000000)
     if ((baseAddress >= Memory::kMem1PhysicalBase &&
          baseAddress < Memory::kMem1PhysicalBase + Memory::kMem1Size) ||
         (baseAddress >= Memory::kMem1CachedBase &&

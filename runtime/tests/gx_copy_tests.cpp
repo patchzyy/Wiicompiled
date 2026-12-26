@@ -33,7 +33,6 @@ void observe_copy(TextureHandle target, ClipRect rect, bool clearColor, bool cle
 } // namespace aurora::gfx
 
 extern "C" {
-const uint8_t kMkwGuestRegion = 0;
 int g_gxFrameCount = 0;
 }
 TexCopyState g_texCopyState;
@@ -137,9 +136,9 @@ protected:
         });
     }
     void Copy(uint32_t address, GXBool clear, GXTexFmt format = GX_TF_RGBA8, u16 width = 8, u16 height = 8) {
-        GX__SetTexCopySrc_8016f478(2, 4, width, height);
-        GX__SetTexCopyDst_8016f4dc(width, height, format, GX_FALSE);
-        GX__CopyTex_8016fd74(address, clear);
+        GX__SetTexCopySrc(2, 4, width, height);
+        GX__SetTexCopyDst(width, height, format, GX_FALSE);
+        GX__CopyTex(address, clear);
     }
     void WarmCopy(u16 width, u16 height) {
         for (u32 frame = 0; frame <= kCopyWarmupFrames; ++frame) {
@@ -242,8 +241,8 @@ TEST_P(GxCopyTest, CopyIsRecordedBehindABusyWorkerWithItsCallTimeState) {
     Copy(kGuestBase, GX_TRUE);
     const bool returnedWhileBlocked = !release.load(std::memory_order_acquire);
     // Later setters must not leak into the queued copy.
-    GX__SetTexCopySrc_8016f478(0, 0, 16, 16);
-    GX__SetTexCopyDst_8016f4dc(16, 16, GX_TF_RGBA8, GX_FALSE);
+    GX__SetTexCopySrc(0, 0, 16, 16);
+    GX__SetTexCopyDst(16, 16, GX_TF_RGBA8, GX_FALSE);
     Draw();
     Copy(kGuestBase + 1024, GX_FALSE, GX_TF_RGBA8, 4, 4);
     EXPECT_TRUE(returnedWhileBlocked);
@@ -333,7 +332,7 @@ TEST_P(GxCopyTest, DisplayCopyRetainsPresentationAndInlineRenderWorkerJoin) {
         GXSetDispCopySrc(0, 0, 640, 480);
         GXSetDispCopyDst(640, 480);
     });
-    GX__CopyDisp_8016fc38(kGuestBase, GX_TRUE);
+    GX__CopyDisp(kGuestBase, GX_TRUE);
     ASSERT_EQ(stub::copyObservations.size(), 1u);
     EXPECT_EQ(stub::copyObservations.front().draws, 1u);
     EXPECT_EQ(g_readyXfb, kGuestBase);

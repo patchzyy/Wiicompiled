@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 #include "guest_function_imports.h"
-#include "guest_small_data.h"
+#include "game_info.h"
 #include "runtime_log.h"
 
 // Nothing reads CpuContext by offset; these asserts just canary accidental field reordering
@@ -334,6 +334,20 @@ void RegisterBulkTranslatedFunctions(const BulkTranslatedFunctionRecord* records
     }
 }
 
+void TranslatedFunctionRegistry::RegisterSymbol(TranslatedFunctionInfo info) {
+    if (!IsGuestSymbolKnown(info.address)) {
+        return;
+    }
+    for (const GuestSymbolCopy& copy : GuestSymbolCopies()) {
+        if (std::string_view(copy.name) == info.name) {
+            TranslatedFunctionInfo duplicate = info;
+            duplicate.address = copy.address;
+            Register(std::move(duplicate));
+        }
+    }
+    Register(std::move(info));
+}
+
 void TranslatedFunctionRegistry::Register(TranslatedFunctionInfo info) {
     std::lock_guard<std::mutex> lock(RegistryMutex());
     if (RegistryFrozen().load(std::memory_order_acquire)) {
@@ -625,10 +639,10 @@ void InitializePersistentCpuContext() {
     // seed the PowerPC ABI environmental registers if no one has yet:
     // r2 = _SDA2_BASE_ (read-only small data), r13 = _SDA_BASE_.
     if (g_persistentCpu.gpr[2] == 0) {
-        g_persistentCpu.gpr[2] = GuestSmallData::kSda2Base;
+        g_persistentCpu.gpr[2] = kGame.sda2Base;
     }
     if (g_persistentCpu.gpr[13] == 0) {
-        g_persistentCpu.gpr[13] = GuestSmallData::kSda1Base;
+        g_persistentCpu.gpr[13] = kGame.sdaBase;
     }
 }
 

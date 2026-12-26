@@ -62,13 +62,13 @@ protected:
 
     void Init(uint32_t object = kObject, uint32_t pixels = kPixels, uint32_t format = GX_TF_RGBA8) {
         if (IsPaletteTexFormat(format)) {
-            GX__InitTexObjCI_80170a04(object, pixels, 8, 8, format, GX_REPEAT, GX_CLAMP, 0, 0);
+            GX__InitTexObjCI(object, pixels, 8, 8, format, GX_REPEAT, GX_CLAMP, 0, 0);
         } else {
-            GX__InitTexObj_801707f8(object, pixels, 8, 8, format, GX_REPEAT, GX_CLAMP, 0);
+            GX__InitTexObj(object, pixels, 8, 8, format, GX_REPEAT, GX_CLAMP, 0);
         }
     }
 
-    void Load(uint32_t object = kObject, uint32_t map = 0) { GX__LoadTexObj_80170f2c(object, map); }
+    void Load(uint32_t object = kObject, uint32_t map = 0) { GX__LoadTexObj(object, map); }
 
     void Warm(uint32_t object = kObject, uint32_t map = 0) {
         Load(object, map);
@@ -168,7 +168,7 @@ TEST_F(RuntimeTextureBindingTest, GetterShadowCannotValidateAnotherSnapshot) {
     auto newer = CaptureTexObjBytes(kObject);
     newer[0x1C] ^= 1;
     Memory::Write8(kObject + 0x1C, newer[0x1C]);
-    GX__GetTexObjAll_80170bf8(kObject, 0, 0, 0, 0, 0, 0, 0);
+    GX__GetTexObjAll(kObject, 0, 0, 0, 0, 0, 0, 0);
     // This getter refreshes the decode shadow without doing a full texture load.
     ExpectFull();
     Warm();
@@ -178,7 +178,7 @@ TEST_F(RuntimeTextureBindingTest, GetterShadowCannotValidateAnotherSnapshot) {
 TEST_F(RuntimeTextureBindingTest, ValidatedLoadRestoresClampedLodAfterGetterRefresh) {
     constexpr uint32_t lodOutput = kGuestGxData + 0x600;
     const auto getMaxLod = [&] {
-        GX__GetTexObjLODAll_80170cbc(kObject, 0, 0, 0, lodOutput, 0, 0, 0, 0);
+        GX__GetTexObjLODAll(kObject, 0, 0, 0, lodOutput, 0, 0, 0, 0);
         return std::bit_cast<float>(Memory::Read32(lodOutput));
     };
 
@@ -219,22 +219,22 @@ TEST_F(RuntimeTextureBindingTest, ProducerBacklogUsesExecutedBytes) {
 TEST_F(RuntimeTextureBindingTest, MetadataAndHostWritersRequireFullLoad) {
     Init();
     Warm();
-    GX__InitTexObjLOD_80170a4c(kObject, GX_NEAR, GX_LINEAR, 0, 0, 0.5f, 1, 0, GX_ANISO_2);
+    GX__InitTexObjLOD(kObject, GX_NEAR, GX_LINEAR, 0, 0, 0.5f, 1, 0, GX_ANISO_2);
     ExpectFull();
     Warm();
-    GX__InitTexObjWrapMode_80170b50(kObject, GX_MIRROR, GX_REPEAT);
+    GX__InitTexObjWrapMode(kObject, GX_MIRROR, GX_REPEAT);
     ExpectFull();
     Warm();
-    GX__InitTexObjTlut_80170b64(kObject, 3);
+    GX__InitTexObjTlut(kObject, 3);
     ExpectFull();
     Warm();
-    GX__InitTexObjFilter_80170b6c(kObject, GX_LINEAR, GX_NEAR);
+    GX__InitTexObjFilter(kObject, GX_LINEAR, GX_NEAR);
     ExpectFull();
     Warm();
-    GX__InitTexObjLODBias_80170b94(kObject, -0.5f);
+    GX__InitTexObjLODBias(kObject, -0.5f);
     ExpectFull();
     Warm();
-    GX__InitTexObjUserData_80170be8(kObject, kOtherPixels);
+    GX__InitTexObjUserData(kObject, kOtherPixels);
     ExpectFull();
     Warm();
     // Even an identical descriptor receives a new host texture identity.
@@ -348,7 +348,7 @@ TEST_F(RuntimeTextureBindingTest, DirtyAliasesAndAddressReuseUploadBeforeRebindi
 
 TEST_F(RuntimeTextureBindingTest, PaletteDescriptorIsVisibleBeforeWorkerRuns) {
     GxWorker::detail::g_active = true;
-    GX__InitTlutObj_80170f80(kObject, kPixels, GX_TL_RGB565, 16);
+    GX__InitTlutObj(kObject, kPixels, GX_TL_RGB565, 16);
     EXPECT_EQ(Memory::Read32(kObject), GX_TL_RGB565 << 10);
     EXPECT_EQ(Memory::Read32(kObject + 4), 0x64000800u);
     EXPECT_EQ(Memory::Read16(kObject + 8), 16);
@@ -356,7 +356,7 @@ TEST_F(RuntimeTextureBindingTest, PaletteDescriptorIsVisibleBeforeWorkerRuns) {
     for (uint32_t offset = 0; offset < 12; offset += 4) {
         Memory::Write32(kOtherObject + offset, Memory::Read32(kObject + offset));
     }
-    GX__LoadTlut_80170fa8(kOtherObject, 0);
+    GX__LoadTlut(kOtherObject, 0);
     EXPECT_EQ(Memory::Read32(kOtherObject), (GX_TL_RGB565 << 10) | 0x200u);
     Memory::Write32(kOtherObject + 4, 0x64000880u);
     GxWorker::Sync();
@@ -365,8 +365,8 @@ TEST_F(RuntimeTextureBindingTest, PaletteDescriptorIsVisibleBeforeWorkerRuns) {
 
     Memory::Write32(kOtherObject, GX_TL_RGB5A3 << 10);
     Memory::Write16(kOtherObject + 8, 32);
-    GX__LoadTlut_80170fa8(kOtherObject, 0);
-    GX__LoadTlut_80170fa8(kOtherObject, 19);
+    GX__LoadTlut(kOtherObject, 0);
+    GX__LoadTlut(kOtherObject, 19);
     EXPECT_EQ(Memory::Read32(kOtherObject), (GX_TL_RGB5A3 << 10) | 0x3c0u);
     GxWorker::Sync();
     const auto& meta = g_TlutObjMeta.at(kOtherObject);
@@ -376,15 +376,15 @@ TEST_F(RuntimeTextureBindingTest, PaletteDescriptorIsVisibleBeforeWorkerRuns) {
 }
 
 TEST_F(RuntimeTextureBindingTest, InvalidPaletteRewriteDoesNotLoadStaleData) {
-    GX__InitTlutObj_80170f80(kObject, kPixels, GX_TL_RGB565, 16);
-    GX__LoadTlut_80170fa8(kObject, 0);
+    GX__InitTlutObj(kObject, kPixels, GX_TL_RGB565, 16);
+    GX__LoadTlut(kObject, 0);
     ASSERT_FALSE(capture_fifo().empty());
     Memory::Write16(kObject + 8, 0);
-    GX__LoadTlut_80170fa8(kObject, 0);
+    GX__LoadTlut(kObject, 0);
     EXPECT_TRUE(capture_fifo().empty());
     Memory::Write16(kObject + 8, 16);
     Memory::Write32(kObject + 4, 0x64020000u);
-    GX__LoadTlut_80170fa8(kObject, 0);
+    GX__LoadTlut(kObject, 0);
     EXPECT_TRUE(capture_fifo().empty());
 }
 
@@ -393,10 +393,10 @@ TEST_F(RuntimeTextureBindingTest, PaletteFormatsAlwaysKeepFullPathAcrossTlutChan
         Init(kObject, kPixels, format);
         Warm();
         ExpectFull();
-        GX__InitTlutObj_80170f80(kOtherObject, kOtherPixels, GX_TL_RGB565, 16);
-        GX__LoadTlut_80170fa8(kOtherObject, 0);
+        GX__InitTlutObj(kOtherObject, kOtherPixels, GX_TL_RGB565, 16);
+        GX__LoadTlut(kOtherObject, 0);
         MarkTlutObjsDirtyForRange(kOtherPixels, 32);
-        GX__LoadTlut_80170fa8(kOtherObject, 0);
+        GX__LoadTlut(kOtherObject, 0);
         ExpectFull();
     }
 }
@@ -409,7 +409,7 @@ TEST_F(RuntimeTextureBindingTest, InvalidationAndCopyEvictionPreserveMetadataVal
     ASSERT_FALSE(bind.empty());
     decode_fifo(bind);
     ASSERT_EQ(gxState().loadedTextures[0].data, GuestToHostPtr(kPixels));
-    GX__InvalidateTexAll_80171110();
+    GX__InvalidateTexAll();
     auto invalidate = capture_fifo();
     ASSERT_FALSE(invalidate.empty());
     decode_fifo(invalidate);

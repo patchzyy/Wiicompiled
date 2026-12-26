@@ -100,6 +100,8 @@ if (unrecognizedOption is not null)
     return 2;
 }
 var preferCachedInputs = enabledFlags.Contains("--prefer-cached-inputs");
+var runtimeNativeIndex = new Lazy<RuntimeNativeIndex>(() => ResolveNativeIndex(
+    RequireProject().Runtime.NativeRegistrationRoot, RequireProject().Runtime.NativeIndex));
 var dolFile = new Lazy<DolFile>(LoadDol);
 var relFile = new Lazy<RelFile?>(LoadRel);
 var image = new Lazy<ProgramImage>(LoadImage);
@@ -108,8 +110,6 @@ var canonicalIrStore = new CanonicalIrStore();
 // recursive ABI cache in one stable pass, exactly like translate-mod does.
 var inferredGuestAbi = new Lazy<InferredGuestFunctionAbiProvider>(() =>
     new InferredGuestFunctionAbiProvider(image.Value, canonicalIrStore));
-var runtimeNativeIndex = new Lazy<RuntimeNativeIndex>(() => ResolveRegionalNativeIndex(
-    RequireProject().Runtime.NativeRegistrationRoot, RequireProject().Runtime.NativeIndex));
 // Void-stub signatures are only trusted as declared guest ABIs when the stub
 // lives under runtime.native_abi_directories (the vetted set); everywhere else
 // the C++ signature is documentation and the inferred ABI stays authoritative.
@@ -321,22 +321,15 @@ int RunCheckBaseModAwareness()
     return 0;
 }
 
-// The runtime registers natives by PAL address; translated code needs the project region's.
-RuntimeNativeIndex ResolveRegionalNativeIndex(string nativeSourceDirectory, string? indexPath)
-{
-    var index = RuntimeNativeIndexBuilder.Resolve(nativeSourceDirectory, indexPath, Console.Error)
-        .WithKnownPureTypedCalls(nativeSourceDirectory);
-    var region = GuestRegions.FromGameId(RequireProject().Identity.GameId);
-    var tablePath = GuestAddressTable.DefaultPath(nativeSourceDirectory);
-    // A runtime without a table can only be built for PAL.
-    if (region == GuestRegion.Pal && !TrackedFs.FileExists(tablePath))
-        return index;
-    return index.ForRegion(GuestAddressTable.Load(tablePath), region);
-}
+// The runtime names the guest functions it replaces; the project's map says where they are.
+RuntimeNativeIndex ResolveNativeIndex(string nativeSourceDirectory, string? indexPath) =>
+    RuntimeNativeIndexBuilder.Resolve(nativeSourceDirectory, indexPath, Console.Error)
+        .WithNativeCallCatalog(nativeSourceDirectory)
+        .Bind(functionMap);
 
 int RunEmitBuildShards()
 {
-    // The project decides the guest region the shards are built for.
+    // The project's map decides where the natives are.
     if (project is null)
     {
         Console.Error.WriteLine("emit-build-shards requires --project <path>.");
@@ -358,8 +351,7 @@ int RunEmitBuildShards()
             nativeSourcePath,
             string.IsNullOrWhiteSpace(resolvedProfile) ? null : Path.GetFullPath(resolvedProfile),
             string.IsNullOrWhiteSpace(retroCpp) ? null : Path.GetFullPath(retroCpp),
-            NativeIndex: nativeIndex,
-            Region: GuestRegions.FromGameId(project.Identity.GameId)));
+            NativeIndex: nativeIndex));
         ReportBuildShards(result);
         return 0;
     }
@@ -392,7 +384,7 @@ int RunEmitBuildShards()
     {
         return (nativeSourcePath, runtimeNativeIndex.Value);
     }
-    return (nativeSourcePath, ResolveRegionalNativeIndex(nativeSourcePath, nativeIndexPath));
+    return (nativeSourcePath, ResolveNativeIndex(nativeSourcePath, nativeIndexPath));
 
     static bool PathsEqual(string left, string right) => string.Equals(
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)),
@@ -1830,8 +1822,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                         Path.GetFullPath(outDir),
                         Path.GetFullPath(buildShardsOutput),
                         nativeSourcePath,
-                        NativeIndex: nativeIndex,
-                        Region: GuestRegions.FromGameId(RequireProject().Identity.GameId)),
+                        NativeIndex: nativeIndex),
                     completedOutputMetadata,
                     TranslationSourceBundle.FromEncodedEntries(completedShardSources));
                 ReportBuildShards(shardResult);
@@ -3171,16 +3162,11 @@ int RunGenerateDataInit()
 {
     var loadedProject = RequireProject();
     var output = loadedProject.Output.DataInitializer;
-    var runtimeConfigOutput = loadedProject.Output.RuntimeConfig;
     var dolPath = loadedProject.Inputs.Dol.Path;
     string? relPath = loadedProject.Inputs.Rel?.Path;
 
     var dol = DolFile.Load(dolPath);
-    
-    // Generate runtime configuration header with the manifest's SDA base pointers
-    var (dataInitSda1Base, dataInitSda2Base) = loadedProject.RequireSdaBases();
-    RuntimeConfigGenerator.GenerateConfigHeader(
-        dataInitSda1Base, dataInitSda2Base, runtimeConfigOutput, loadedProject.Identity.DisplayName);
+    WriteRuntimeConfig(dol);
 
     // Load the REL file for runtime embedding (apply relocations since runtime does not OSLink)
     RelImage? relImage = null;
@@ -4092,20 +4078,26 @@ ProgramImage LoadImage()
 {
     var loadedProject = RequireProject();
     var dol = dolFile.Value;
-
-    // Generate runtime configuration header with the manifest's SDA base pointers
-    var (sda1Base, sda2Base) = loadedProject.RequireSdaBases();
-    RuntimeConfigGenerator.GenerateConfigHeader(
-        sda1Base,
-        sda2Base,
-        loadedProject.Output.RuntimeConfig,
-        loadedProject.Identity.DisplayName);
-    Console.WriteLine(
-        $"[translator] SDA bases: r13 (_SDA_BASE_) 0x{sda1Base:X8}, r2 (_SDA2_BASE_) 0x{sda2Base:X8} " +
-        $"(entry 0x{dol.EntryPoint:X8}).");
-
+    WriteRuntimeConfig(dol);
     var relImage = relFile.Value?.BuildImage(loadedProject.Inputs.Rel!.LoadAddress);
     return new ProgramImageBuilder().Build(dol, relImage, loadedProject.Memory.Base, loadedProject.Memory.Size);
+}
+
+// Everything the runtime has to know about this game, next to each other in generated/.
+void WriteRuntimeConfig(DolFile dol)
+{
+    var loadedProject = RequireProject();
+    var configPath = loadedProject.Output.RuntimeConfig;
+    var registers = BootRegisters.Read(dol);
+    RuntimeConfigGenerator.WriteConfigHeader(configPath, loadedProject.Identity.GameId, dol.EntryPoint, registers);
+    Console.WriteLine(
+        $"[translator] Entry 0x{dol.EntryPoint:X8}, stack 0x{registers.StackTop:X8}, " +
+        $"r13 0x{registers.SdaBase:X8}, r2 0x{registers.Sda2Base:X8}");
+
+    var missing = RuntimeConfigGenerator.WriteGuestSymbols(
+        Path.Combine(Path.GetDirectoryName(configPath)!, "guest_symbols.inc"), runtimeNativeIndex.Value, functionMap);
+    if (missing.Count > 0)
+        Console.WriteLine($"[translator] Runtime symbols this game's map does not have ({missing.Count}): {string.Join(", ", missing)}");
 }
 
 DolFile LoadDol()

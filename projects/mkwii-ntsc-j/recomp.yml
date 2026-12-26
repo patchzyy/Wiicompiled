@@ -16,8 +16,6 @@ project:
 memory:
   base: 0x80000000
   size: 0x01A00000
-  sda_base: 0x8038C580
-  sda2_base: 0x8038E920
 
 inputs:
   dol:

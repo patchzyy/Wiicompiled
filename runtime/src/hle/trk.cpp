@@ -3,12 +3,12 @@
 #include <cstdint>
 #include <cstdio>
 
-extern "C" uint32_t Stub_8002001C(uint32_t ctx, int code)
+extern "C" uint32_t Stub_HLE(uint32_t ctx, int code)
 {
-    RT_LOGF(RT_TAG_HLE, "Stub_8002001C(0x%08x, %d)\n", ctx, code);
+    RT_LOGF(RT_TAG_HLE, "Stub_HLE(0x%08x, %d)\n", ctx, code);
     (void)ctx;
     (void)code;
     return 0;
 }
 
-PPC_NATIVE_OVERRIDE(8002001C, Stub_8002001C, uint32_t, (uint32_t ctx, int code), (ctx, code));
+PPC_NATIVE_OVERRIDE(TRK::StubInit, Stub_HLE, uint32_t, (uint32_t ctx, int code), (ctx, code));

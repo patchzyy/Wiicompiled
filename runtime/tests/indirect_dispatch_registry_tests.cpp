@@ -13,7 +13,6 @@
 #include <string_view>
 
 // abi_bridge.cpp's links into the rest of the runtime. Every one is a fatal path these tests never take.
-extern "C" const uint8_t kMkwGuestRegion = 0;
 namespace GuestSmallData {
 extern const uint32_t kSda1Base = 0;
 extern const uint32_t kSda2Base = 0;

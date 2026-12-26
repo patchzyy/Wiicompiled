@@ -34,13 +34,13 @@
 #include <aurora/aurora.h>
 
 // Forward declaration for OSWakeupThread - used to wake threads on VI retrace queue
-extern "C" void OSWakeupThread_HLE_801aaaa4(CpuContext* ctx);
+extern "C" void OSWakeupThread_HLE(CpuContext* ctx);
 
 // Forward declaration for OSSleepThread - used by VIWaitForRetrace HLE
-extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* cpu);
+extern "C" void OSSleepThread_HLE(CpuContext* cpu);
 extern "C" int g_gxFrameCount;
-extern "C" int32_t OS__DisableInterrupts_801a65ac();
-extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level);
+extern "C" int32_t OS__DisableInterrupts();
+extern "C" int32_t OS__RestoreInterrupts(int32_t level);
 
 // Aurora frame cycle tracking - needs external linkage for the GX HLE
 // (declared in gx_internal.h, consumed by gx_frame.cpp). We need to call
@@ -138,22 +138,22 @@ ViState g_vi;
 
 
 // Guest-side state addresses used by the SDK's VI globals.
-const uint32_t kViInitializedFlagAddr   = MKW_GADDR(80386b38);
-const uint32_t kViTvFormatAddr          = MKW_GADDR(80386ba8);
-const uint32_t kViRenderWidthAddr       = MKW_GADDR(80350864);
-const uint32_t kViRenderHeightAddr      = MKW_GADDR(80350866);
-const uint32_t kViXfbWidthAddr          = MKW_GADDR(80350872);
-const uint32_t kViXfbHeightAddr         = MKW_GADDR(8035087c);
-const uint32_t kViRetraceCountAddr      = MKW_GADDR(80386be4); // matches VIWaitForRetrace/handler
-const uint32_t kViTimingGuardAddr       = MKW_GADDR(80386b44);
-const uint32_t kViPreRetraceCallback    = MKW_GADDR(80386bb8);
-const uint32_t kViPostRetraceCallback   = MKW_GADDR(80386bb4);
-const uint32_t kViNextFrameBufferAddr   = MKW_GADDR(80386ba0);
-const uint32_t kViNextFrameBufferHwAddr = MKW_GADDR(80350890);
-const uint32_t kViRetraceQueueAddr      = MKW_GADDR(80386bc0); // Thread queue for VIWaitForRetrace
+const uint32_t kViInitializedFlagAddr   = GUEST_ADDRESS(VI::sInitialized);
+const uint32_t kViTvFormatAddr          = GUEST_ADDRESS(VI::sTvFormat);
+const uint32_t kViRenderWidthAddr       = GUEST_ADDRESS(VI::sHorVer);
+const uint32_t kViRenderHeightAddr      = (GUEST_ADDRESS(VI::sHorVer) + 0x2u);
+const uint32_t kViXfbWidthAddr          = (GUEST_ADDRESS(VI::sHorVer) + 0xEu);
+const uint32_t kViXfbHeightAddr         = (GUEST_ADDRESS(VI::sHorVer) + 0x18u);
+const uint32_t kViRetraceCountAddr      = GUEST_ADDRESS(VI::sRetraceCount); // matches VIWaitForRetrace/handler
+const uint32_t kViTimingGuardAddr       = GUEST_ADDRESS(VI::sFlushFlag);
+const uint32_t kViPreRetraceCallback    = GUEST_ADDRESS(VI::sPreRetraceCallback);
+const uint32_t kViPostRetraceCallback   = GUEST_ADDRESS(VI::sPostRetraceCallback);
+const uint32_t kViNextFrameBufferAddr   = GUEST_ADDRESS(VI::sNextFrameBuffer);
+const uint32_t kViNextFrameBufferHwAddr = GUEST_ADDRESS(VI::sNextFrameRegs);
+const uint32_t kViRetraceQueueAddr      = GUEST_ADDRESS(VI::sRetraceQueue); // Thread queue for VIWaitForRetrace
 
 // EGG::BaseSystem::sSystem pointer - must be non-null before post-retrace callback is valid
-const uint32_t kEggSSystemAddr = MKW_GADDR(80386F60);
+const uint32_t kEggSSystemAddr = GUEST_ADDRESS(EGG::BaseSystem::sSystem);
 
 std::chrono::microseconds IntervalForFormat(uint32_t tvFormat) {
     // NTSC-ish defaults to 60 Hz; PAL uses 50 Hz.
@@ -324,7 +324,7 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
     // The retrace count has been incremented and written to guest memory.
     if (ctx) {
         ctx->gpr[3] = kViRetraceQueueAddr;
-        OSWakeupThread_HLE_801aaaa4(ctx);
+        OSWakeupThread_HLE(ctx);
     }
 
     if (serviceAurora) {
@@ -737,7 +737,7 @@ void VI_HLE_SetXfbReady(uint32_t xfbAddr) {
     }
 }
 
-// VIInit (0x801B94A4) and its lower-level helper __VIInit (0x801B9294) both
+// VIInit and its lower-level helper __VIInit both
 // program MMIO at 0xCC0020xx on hardware. We skip all hardware access and seed
 // the same defaults instead, so the two entry points share one body.
 static void SeedViStateForInit(CpuContext* ctx, const char* who)
@@ -750,47 +750,22 @@ static void SeedViStateForInit(CpuContext* ctx, const char* who)
     ViSetR3(ctx, 0);
 }
 
-extern "C" void VIInit_HLE_801b94a4(CpuContext* ctx)
+extern "C" void VIInit_HLE(CpuContext* ctx)
 {
-    SeedViStateForInit(ctx, "VIInit_801b94a4");
+    SeedViStateForInit(ctx, "VIInit");
 }
-PPC_NATIVE_OVERRIDE_VOID(801B94A4, VIInit_HLE_801b94a4, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VIInit, VIInit_HLE, (CpuContext* ctx), (ctx));
 
-extern "C" void __VIInit_HLE_801b9294(CpuContext* ctx)
+extern "C" void __VIInit_HLE(CpuContext* ctx)
 {
-    SeedViStateForInit(ctx, "__VIInit_801b9294");
+    SeedViStateForInit(ctx, "__VIInit");
 }
-PPC_NATIVE_OVERRIDE_VOID(801B9294, __VIInit_HLE_801b9294, (CpuContext* ctx), (ctx));
-
-// -----------------------------------------------------------------------------
-// Helper stubs referenced by VIInit switch cases (case D variants).
-// These are hardware-specific; treat as no-ops to keep control flow intact.
-// -----------------------------------------------------------------------------
-extern "C" void VIInit_caseD_0_HLE_801b9934(CpuContext* ctx)
-{
-    (void)ctx;
-    RT_LOG(RT_TAG_VI) << "VIInit_caseD_0_801b9934 stubbed" << std::endl;
-}
-PPC_NATIVE_OVERRIDE_VOID(801B9934, VIInit_caseD_0_HLE_801b9934, (CpuContext* ctx), (ctx));
-
-extern "C" void VIInit_caseD_1_HLE_801b993c(CpuContext* ctx)
-{
-    (void)ctx;
-    RT_LOG(RT_TAG_VI) << "VIInit_caseD_1_801b993c stubbed" << std::endl;
-}
-PPC_NATIVE_OVERRIDE_VOID(801B993C, VIInit_caseD_1_HLE_801b993c, (CpuContext* ctx), (ctx));
-
-extern "C" void VIInit_caseD_2_HLE_801b9944(CpuContext* ctx)
-{
-    (void)ctx;
-    RT_LOG(RT_TAG_VI) << "VIInit_caseD_2_801b9944 stubbed" << std::endl;
-}
-PPC_NATIVE_OVERRIDE_VOID(801B9944, VIInit_caseD_2_HLE_801b9944, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(__VIInit, __VIInit_HLE, (CpuContext* ctx), (ctx));
 
 // -----------------------------------------------------------------------------
-// VISetPreRetraceCallback (0x801B90F4)
+// VISetPreRetraceCallback
 // -----------------------------------------------------------------------------
-extern "C" void VISetPreRetraceCallback_HLE_801b90f4(CpuContext* ctx)
+extern "C" void VISetPreRetraceCallback_HLE(CpuContext* ctx)
 {
     const uint32_t newCb = ctx ? ctx->gpr[3] : 0;
     uint32_t prev = 0;
@@ -803,12 +778,12 @@ extern "C" void VISetPreRetraceCallback_HLE_801b90f4(CpuContext* ctx)
     }
     ViSetR3(ctx, prev);
 }
-PPC_NATIVE_OVERRIDE_VOID(801B90F4, VISetPreRetraceCallback_HLE_801b90f4, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VISetPreRetraceCallback, VISetPreRetraceCallback_HLE, (CpuContext* ctx), (ctx));
 
 // -----------------------------------------------------------------------------
-// VISetPostRetraceCallback (0x801B9138)
+// VISetPostRetraceCallback
 // -----------------------------------------------------------------------------
-extern "C" void VISetPostRetraceCallback_HLE_801b9138(CpuContext* ctx)
+extern "C" void VISetPostRetraceCallback_HLE(CpuContext* ctx)
 {
     const uint32_t newCb = ctx ? ctx->gpr[3] : 0;
     uint32_t prev = 0;
@@ -821,22 +796,22 @@ extern "C" void VISetPostRetraceCallback_HLE_801b9138(CpuContext* ctx)
     }
     ViSetR3(ctx, prev);
 }
-PPC_NATIVE_OVERRIDE_VOID(801B9138, VISetPostRetraceCallback_HLE_801b9138, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VISetPostRetraceCallback, VISetPostRetraceCallback_HLE, (CpuContext* ctx), (ctx));
 
 // -----------------------------------------------------------------------------
-// VIGetDTVStatus (0x801BAD38)
+// VIGetDTVStatus
 // Reads DTV status from VI hardware (MMIO 0xCC00206E). Stub to "not ready".
 // -----------------------------------------------------------------------------
-extern "C" void VIGetDTVStatus_HLE_801bad38(CpuContext* ctx)
+extern "C" void VIGetDTVStatus_HLE(CpuContext* ctx)
 {
     ViSetR3(ctx, 0); // return 0 -> not ready / disabled
 }
-PPC_NATIVE_OVERRIDE_VOID(801BAD38, VIGetDTVStatus_HLE_801bad38, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VIGetDTVStatus, VIGetDTVStatus_HLE, (CpuContext* ctx), (ctx));
 
 // -----------------------------------------------------------------------------
 // VIConfigure & related helpers: translate GXRenderModeObj into guest globals.
 // -----------------------------------------------------------------------------
-extern "C" void VIConfigure_HLE_801b9f6c(CpuContext* ctx)
+extern "C" void VIConfigure_HLE(CpuContext* ctx)
 {
     // One read of the guest GXRenderModeObj serves both the VI pending state and
     // aurora, rather than unpacking the same 0x39 bytes twice.
@@ -876,9 +851,9 @@ extern "C" void VIConfigure_HLE_801b9f6c(CpuContext* ctx)
 
     ViSetR3(ctx, 0);
 }
-PPC_NATIVE_OVERRIDE_VOID(801B9F6C, VIConfigure_HLE_801b9f6c, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VIConfigure, VIConfigure_HLE, (CpuContext* ctx), (ctx));
 
-extern "C" void VIFlush_HLE_801ba9a4(CpuContext* ctx)
+extern "C" void VIFlush_HLE(CpuContext* ctx)
 {
     uint32_t guestNextFb = 0;
     {
@@ -913,9 +888,9 @@ extern "C" void VIFlush_HLE_801ba9a4(CpuContext* ctx)
 
     ViSetR3(ctx, 0);
 }
-PPC_NATIVE_OVERRIDE_VOID(801BA9A4, VIFlush_HLE_801ba9a4, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VIFlush, VIFlush_HLE, (CpuContext* ctx), (ctx));
 
-extern "C" void VISetNextFrameBuffer_HLE_801baab8(CpuContext* ctx)
+extern "C" void VISetNextFrameBuffer_HLE(CpuContext* ctx)
 {
     const uint32_t fbPtr = ctx ? ctx->gpr[3] : 0;
     {
@@ -928,9 +903,9 @@ extern "C" void VISetNextFrameBuffer_HLE_801baab8(CpuContext* ctx)
     }
     ViSetR3(ctx, 0);
 }
-PPC_NATIVE_OVERRIDE_VOID(801BAAB8, VISetNextFrameBuffer_HLE_801baab8, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VISetNextFrameBuffer, VISetNextFrameBuffer_HLE, (CpuContext* ctx), (ctx));
 
-extern "C" void VIGetNextFrameBuffer_HLE_801bab24(CpuContext* ctx)
+extern "C" void VIGetNextFrameBuffer_HLE(CpuContext* ctx)
 {
     uint32_t fb = 0;
     {
@@ -942,9 +917,9 @@ extern "C" void VIGetNextFrameBuffer_HLE_801bab24(CpuContext* ctx)
     ViSetR3(ctx, fb);
     VI_HLE_PollRetrace(ctx);
 }
-PPC_NATIVE_OVERRIDE_VOID(801BAB24, VIGetNextFrameBuffer_HLE_801bab24, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VIGetNextFrameBuffer, VIGetNextFrameBuffer_HLE, (CpuContext* ctx), (ctx));
 
-extern "C" void VISetBlack_HLE_801bab2c(CpuContext* ctx)
+extern "C" void VISetBlack_HLE(CpuContext* ctx)
 {
     const bool makeBlack = ctx ? (ctx->gpr[3] != 0) : false;
     {
@@ -955,9 +930,9 @@ extern "C" void VISetBlack_HLE_801bab2c(CpuContext* ctx)
     }
     ViSetR3(ctx, 0);
 }
-PPC_NATIVE_OVERRIDE_VOID(801BAB2C, VISetBlack_HLE_801bab2c, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VISetBlack, VISetBlack_HLE, (CpuContext* ctx), (ctx));
 
-extern "C" void VIGetRetraceCount_HLE_801baba4(CpuContext* ctx)
+extern "C" void VIGetRetraceCount_HLE(CpuContext* ctx)
 {
     uint32_t count = 0;
     {
@@ -968,9 +943,9 @@ extern "C" void VIGetRetraceCount_HLE_801baba4(CpuContext* ctx)
     ViSetR3(ctx, count);
     VI_HLE_PollRetrace(ctx);
 }
-PPC_NATIVE_OVERRIDE_VOID(801BABA4, VIGetRetraceCount_HLE_801baba4, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VIGetRetraceCount, VIGetRetraceCount_HLE, (CpuContext* ctx), (ctx));
 
-extern "C" void VIGetNextField_HLE_801babac(CpuContext* ctx)
+extern "C" void VIGetNextField_HLE(CpuContext* ctx)
 {
     bool fieldOdd = false;
     {
@@ -981,9 +956,9 @@ extern "C" void VIGetNextField_HLE_801babac(CpuContext* ctx)
     ViSetR3(ctx, fieldOdd ? 1 : 0);
     VI_HLE_PollRetrace(ctx);
 }
-PPC_NATIVE_OVERRIDE_VOID(801BABAC, VIGetNextField_HLE_801babac, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VIGetNextField, VIGetNextField_HLE, (CpuContext* ctx), (ctx));
 
-extern "C" void VIGetCurrentLine_HLE_801bac48(CpuContext* ctx)
+extern "C" void VIGetCurrentLine_HLE(CpuContext* ctx)
 {
     uint32_t height = 480;
     std::chrono::microseconds interval{16666us};
@@ -1004,14 +979,14 @@ extern "C" void VIGetCurrentLine_HLE_801bac48(CpuContext* ctx)
     }
     ViSetR3(ctx, line);
 }
-PPC_NATIVE_OVERRIDE_VOID(801BAC48, VIGetCurrentLine_HLE_801bac48, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VIGetCurrentLine, VIGetCurrentLine_HLE, (CpuContext* ctx), (ctx));
 
-extern "C" void VIWaitForRetrace_HLE_801b99ec(CpuContext* ctx)
+extern "C" void VIWaitForRetrace_HLE(CpuContext* ctx)
 {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     
     if (Fiber::GuestFiberManager::IsInitialized()) {
-        const int32_t irqState = OS__DisableInterrupts_801a65ac();
+        const int32_t irqState = OS__DisableInterrupts();
         uint32_t retraceCount = 0;
         {
             std::lock_guard<std::mutex> lock(g_viMutex);
@@ -1021,7 +996,7 @@ extern "C" void VIWaitForRetrace_HLE_801b99ec(CpuContext* ctx)
 
         do {
             cpu->gpr[3] = kViRetraceQueueAddr;
-            OSSleepThread_HLE_801aa9b8(cpu);
+            OSSleepThread_HLE(cpu);
 
             {
                 std::lock_guard<std::mutex> lock(g_viMutex);
@@ -1032,7 +1007,7 @@ extern "C" void VIWaitForRetrace_HLE_801b99ec(CpuContext* ctx)
             }
         } while (true);
 
-        OS__RestoreInterrupts_801a65d4(irqState);
+        OS__RestoreInterrupts(irqState);
     } else {
         std::chrono::microseconds interval{16666us};
         Clock::time_point target;
@@ -1051,4 +1026,4 @@ extern "C" void VIWaitForRetrace_HLE_801b99ec(CpuContext* ctx)
     }
     ViSetR3(cpu, 0);
 }
-PPC_NATIVE_OVERRIDE_VOID(801B99EC, VIWaitForRetrace_HLE_801b99ec, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(VIWaitForRetrace, VIWaitForRetrace_HLE, (CpuContext* ctx), (ctx));

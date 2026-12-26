@@ -2,7 +2,7 @@
 
 // Test dispatch seam; the scheduler and fiber implementations are compiled unchanged.
 #include "ppc_runtime.h"
-#include "guest_abi/guest_region.h"
+#include "guest_abi/guest_symbols.h"
 
 #include <cstring>
 

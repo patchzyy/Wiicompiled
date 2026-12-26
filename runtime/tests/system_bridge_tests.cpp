@@ -61,12 +61,11 @@ const Descriptor& Active() noexcept {
 }
 }
 extern "C" {
-extern const uint8_t kMkwGuestRegion = 0;
 extern const uint32_t kGuestMapSymbolCount = 2;
 extern const uint32_t kGuestMapSymbolAddresses[] = {0x805C2C60, 0x805E889C};
 extern const char* const kGuestMapSymbolNames[] = {"ControlLoader::Load", "MainLayout::Build"};
 void InitializeDataSections() {
-    for (const uint32_t start : {MKW_GADDR(80244DE0), MKW_GADDR(8088f400)}) {
+    for (const uint32_t start : {GUEST_ADDRESS(_ctors), GUEST_ADDRESS(StaticR::_ctors)}) {
         for (uint32_t i = 0; i < 6; ++i) g_words[start + 4 * i] = kCtorBase + 4 * i;
         g_words[start + 24] = 0;
         g_words[start + 28] = 0xffffffff;

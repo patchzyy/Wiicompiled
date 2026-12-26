@@ -2,7 +2,7 @@
 
 #include "guest_abi/cpu_context.h"
 #include "guest_abi/exec_guard.h"
-#include "guest_abi/guest_region.h"
+#include "guest_abi/guest_symbols.h"
 #include "isa/ppc_isa_config.h"
 #include "isa/ppc_isa_cr.h"
 
@@ -31,7 +31,7 @@ uint32_t FilterScnRendererPathMaskOption(uint32_t pathMask) noexcept;
 // always reaches InvokeIndirectCpuSlow, which applies the options; the fast
 // path every other indirect call takes never tests for them.
 inline bool HasRuntimeCallOptions(uint32_t target) {
-    return ::GuestRegion::Is<0x8023BD38u>(target);
+    return target == GUEST_ADDRESS(EGG::ScnRenderer::CreatePath);
 }
 
 inline void ApplyRuntimeCallOptions(uint32_t target, CpuContext* ctx) {
@@ -335,7 +335,7 @@ private:
 // the full guest register file instead of returning like a normal ABI call. It
 // can never be guarded.
 inline bool ShouldPreserveNonvolatileGprsForRawCpuCall(const TranslatedFunctionInfo* info) noexcept {
-    return info->kind == FunctionKind::Native && info->address != MKW_GADDR(801A1F58);
+    return info->kind == FunctionKind::Native && info->address != GUEST_ADDRESS(OS::LoadContext);
 }
 
 inline uint32_t NonvolatileFprGuardMaskFor(const TranslatedFunctionInfo* info) noexcept {
@@ -498,6 +498,8 @@ inline MkwTranslatedBodyEntry FindDirectIndirectDispatchEntry(const DirectIndire
 class TranslatedFunctionRegistry {
 public:
     static void Register(TranslatedFunctionInfo info);
+    // Registers a hand-written function at every copy of its symbol; does nothing without one.
+    static void RegisterSymbol(TranslatedFunctionInfo info);
     static void Finalize();
     static inline bool IsLookupPublished() noexcept {
         return lookupPublished_.load(std::memory_order_acquire);

@@ -2,18 +2,20 @@ using Translator.Core.IO;
 using System.Text.RegularExpressions;
 using Translator.Core.Analysis;
 using Translator.Core.CodeGen;
+using Translator.Core.Loading;
 
 namespace Translator.Core;
 
 // todo: the entire reading of cpp/h files using regex is a bit fragile, but it works for now. 
 // however this does eventually need to be replaced with another solution.
 public sealed record RuntimeNativeRegistration(
-    uint Address,
+    string GuestName,
     string Symbol,
     string SourceFile,
     bool IsTranslatedOverride,
     bool ExcludesBaseTranslation,
-    NativeModOverlay ModOverlay = NativeModOverlay.Unspecified);
+    NativeModOverlay ModOverlay = NativeModOverlay.Unspecified,
+    uint Address = 0);
 
 /// <summary>What happens to a mod overlay at a native's address.</summary>
 public enum NativeModOverlay
@@ -27,25 +29,29 @@ public enum NativeModOverlay
 }
 
 public sealed record RuntimeNativeAbiEntry(
-    uint Address,
+    string GuestName,
     string[] ArgumentRegisters,
-    string[] ScalarFloatArgumentRegisters);
+    string[] ScalarFloatArgumentRegisters,
+    uint Address = 0);
 
 public sealed record RuntimeNativeEffectEntry(
-    uint Address,
+    string GuestName,
     GuestAbiContract Contract,
-    bool IsPrecise);
+    bool IsPrecise,
+    uint Address = 0);
 
 /// <summary>
 /// One process-local view of the runtime's native registrations and their guest
 /// ABI contracts. C++ remains the only source of truth: the translator builds
 /// this index once and shares it across all consumers. Only emit-native-index
-/// persists it (<see cref="RuntimeNativeIndexFile"/>).
+/// persists it (<see cref="RuntimeNativeIndexFile"/>). The runtime names guest functions and data by
+/// symbol; addresses exist only after <see cref="Bind"/> looked them up in one game's map.
 /// </summary>
 public sealed record RuntimeNativeIndex(
     RuntimeNativeRegistration[] Registrations,
     RuntimeNativeAbiEntry[] VoidStubAbis,
-    RuntimeNativeEffectEntry[] Effects)
+    RuntimeNativeEffectEntry[] Effects,
+    string[] GuestNames)
 {
     public RuntimeNativeGuestEffectSet ToGuestEffectSet()
     {
@@ -60,33 +66,39 @@ public sealed record RuntimeNativeIndex(
     public static string NativeCallCatalogPath(string nativeSourceDirectory) =>
         Path.GetFullPath(Path.Combine(nativeSourceDirectory, "..", "include", "guest_abi", "native_cpu_calls.inc"));
 
-    // The catalog binds PAL addresses before regional remapping. Only a pure, direct
-    // register forwarding entry can replace the PPC body's effects in its callers.
-    public RuntimeNativeIndex WithKnownPureTypedCalls(string nativeSourceDirectory)
+    /// <summary>
+    /// Adds what the header of directly called natives says. Only a pure, direct register
+    /// forwarding entry can replace the PPC body's effects in its callers.
+    /// </summary>
+    public RuntimeNativeIndex WithNativeCallCatalog(string nativeSourceDirectory)
     {
         var path = NativeCallCatalogPath(nativeSourceDirectory);
         if (!TrackedFs.FileExists(path)) return this;
 
         var catalog = NativeSourceParsing.StripCommentsAndLiterals(TrackedFs.ReadAllText(path));
+        var named = this with
+        {
+            GuestNames = GuestNames.Union(RuntimeNativeIndexBuilder.GuestNamesIn(catalog)).Order(StringComparer.Ordinal).ToArray()
+        };
         // Do not infer platform-dependent registrations from an unevaluated branch.
-        if (Regex.IsMatch(catalog, @"^\s*#\s*(?:if(?!\s+defined\(MKW_TRANSLATED_GUEST_REGION\)\s*$)|elif|else)",
+        if (Regex.IsMatch(catalog, @"^\s*#\s*(?:if(?!\s+defined\(MKW_TRANSLATED_CODE\)\s*$)|elif|else)",
                 RegexOptions.Multiline | RegexOptions.CultureInvariant))
-            return this;
+            return named;
         var known = GeneratedMarkers.KnownNativeCallPattern().Matches(catalog)
-            .ToLookup(match => GuestTargetParser.ParseHexAddress(match.Groups["address"].Value));
-        var registrations = Registrations.ToLookup(static entry => entry.Address);
-        return this with { Effects = Effects.Select(Refine).ToArray() };
+            .ToLookup(static match => match.Groups["guest"].Value);
+        var registrations = Registrations.ToLookup(static entry => entry.GuestName);
+        return named with { Effects = Effects.Select(Refine).ToArray() };
 
         RuntimeNativeEffectEntry Refine(RuntimeNativeEffectEntry effect)
         {
             var contract = effect.Contract;
             if (!effect.IsPrecise || !contract.HasNativeGprSignature ||
                 contract.BoundaryFlags != GuestCallBoundaryFlags.None ||
-                known[effect.Address].Count() != 1 || registrations[effect.Address].Count() != 1)
+                known[effect.GuestName].Count() != 1 || registrations[effect.GuestName].Count() != 1)
                 return effect;
 
-            var entry = known[effect.Address].Single();
-            var registration = registrations[effect.Address].Single();
+            var entry = known[effect.GuestName].Single();
+            var registration = registrations[effect.GuestName].Single();
             var kind = entry.Groups["kind"].Value;
             if (kind is not ("PURE_TYPED_NATIVE" or "PURE_TYPED_NATIVE_R3") ||
                 !registration.ExcludesBaseTranslation || registration.IsTranslatedOverride ||
@@ -115,20 +127,22 @@ public sealed record RuntimeNativeIndex(
     }
 
     /// <summary>
-    /// The index is keyed by the PAL addresses the runtime sources name; this is the same index
-    /// keyed by <paramref name="region"/>'s addresses. Every address must have a counterpart in that region.
+    /// This index with the addresses one game's map gives the guest names. A native whose symbol the
+    /// map does not have drops out, so that game keeps its own translated function.
     /// </summary>
-    public RuntimeNativeIndex ForRegion(GuestAddressTable table, GuestRegion region) => new(
-        Registrations.Select(entry => entry with { Address = table.Map(entry.Address, region) }).ToArray(),
-        VoidStubAbis.Select(entry => entry with { Address = table.Map(entry.Address, region) }).ToArray(),
-        Effects.Select(entry => entry with
+    public RuntimeNativeIndex Bind(FunctionMap? map)
+    {
+        return this with
         {
-            Address = table.Map(entry.Address, region),
-            Contract = entry.Contract with
-            {
-                DirectCallTargets = entry.Contract.DirectCallTargets.Select(target => table.Map(target, region)).ToArray()
-            }
-        }).ToArray());
+            Registrations = Bound(Registrations, static entry => entry.GuestName, static (entry, address) => entry with { Address = address }),
+            VoidStubAbis = Bound(VoidStubAbis, static entry => entry.GuestName, static (entry, address) => entry with { Address = address }),
+            Effects = Bound(Effects, static entry => entry.GuestName, static (entry, address) => entry with { Address = address })
+        };
+
+        T[] Bound<T>(T[] entries, Func<T, string> name, Func<T, uint, T> at) => map is null
+            ? []
+            : entries.SelectMany(entry => map.AddressesOf(name(entry)).Select(address => at(entry, address))).ToArray();
+    }
 }
 
 public static class RuntimeNativeIndexBuilder
@@ -141,23 +155,23 @@ public static class RuntimeNativeIndexBuilder
     {
         var sourceRoot = Path.GetFullPath(nativeSourceDirectory);
         if (!TrackedFs.DirectoryExists(sourceRoot))
-            return new RuntimeNativeIndex([], [], []);
+            return new RuntimeNativeIndex([], [], [], []);
 
         var sources = NativeSourceParsing.ReadDirectory(sourceRoot);
         var effects = RuntimeNativeGuestEffectAnalyzer.AnalyzeSources(sources);
         var abis = RuntimeNativeFunctionAbiProvider.AnalyzeVoidStubAbis(sources);
         return new RuntimeNativeIndex(
             ScanRegistrations(sources).ToArray(),
-            abis.OrderBy(static item => item.Key)
+            abis.OrderBy(static item => item.Key, StringComparer.Ordinal)
                 .Select(static item => new RuntimeNativeAbiEntry(
                     item.Key,
                     item.Value.ArgumentRegisters.Order(StringComparer.OrdinalIgnoreCase).ToArray(),
                     item.Value.ScalarFloatArgumentRegisters.Order(StringComparer.OrdinalIgnoreCase).ToArray()))
                 .ToArray(),
-            effects.Contracts.OrderBy(static item => item.Key)
-                .Select(item => new RuntimeNativeEffectEntry(
-                    item.Key, item.Value, effects.PreciseContracts.Contains(item.Key)))
-                .ToArray());
+            effects.OrderBy(static item => item.Key, StringComparer.Ordinal)
+                .Select(static item => new RuntimeNativeEffectEntry(item.Key, item.Value.Contract, item.Value.IsPrecise))
+                .ToArray(),
+            sources.SelectMany(static source => GuestNamesIn(source.Content)).Distinct().Order(StringComparer.Ordinal).ToArray());
     }
 
     /// <summary>
@@ -208,19 +222,17 @@ public static class RuntimeNativeIndexBuilder
                 Add(match, match.Groups["symbol"].Value, true, true);
             foreach (Match match in GeneratedMarkers.NativeOverridePattern().Matches(source))
                 Add(match, match.Groups["symbol"].Value, false, true);
-            foreach (Match match in GeneratedMarkers.FatalStubPattern().Matches(source))
-                Add(match, $"GX_FATAL_STUB_{match.Groups["address"].Value}", false, true);
 
             void Add(Match match, string symbol, bool translated, bool excludesBase,
                 NativeModOverlay modOverlay = NativeModOverlay.Unspecified) =>
                 registrations.Add(new RuntimeNativeRegistration(
-                    ParseAddress(match.Groups["address"].Value), symbol, sourceFile.RelativePath,
+                    match.Groups["guest"].Value, symbol, sourceFile.RelativePath,
                     translated, excludesBase, modOverlay));
         }
 
         return registrations
             .Distinct()
-            .OrderBy(static registration => registration.Address)
+            .OrderBy(static registration => registration.GuestName, StringComparer.Ordinal)
             .ThenBy(static registration => registration.Symbol, StringComparer.Ordinal)
             .ThenBy(static registration => registration.SourceFile, StringComparer.Ordinal)
             .ThenBy(static registration => registration.IsTranslatedOverride)
@@ -228,5 +240,13 @@ public static class RuntimeNativeIndexBuilder
             .ThenBy(static registration => registration.ModOverlay);
     }
 
-    private static uint ParseAddress(string value) => GuestTargetParser.ParseHexAddress(value);
+    /// <summary>Every guest symbol a runtime source mentions, whether it hooks, calls or reads it.</summary>
+    public static IEnumerable<string> GuestNamesIn(string source) => new[]
+        {
+            GeneratedMarkers.NativeOverridePattern(), GeneratedMarkers.NativeFunctionRegistrationPattern(),
+            GeneratedMarkers.TranslatedFunctionRegistrationPattern(), GeneratedMarkers.KnownNativeCallPattern(),
+            GeneratedMarkers.GuestSymbolReferencePattern()
+        }
+        .SelectMany(pattern => pattern.Matches(source))
+        .Select(static match => match.Groups["guest"].Value);
 }

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "runtime_config.h"
-#include "guest_abi/guest_region.h"
+#include "game_info.h"
 #include "nand_settings.h"
 #include "runtime_log.h"
 #include "system_bridge.h"
@@ -185,9 +185,9 @@ inline std::filesystem::path DiscoverNandRootPath() {
     static const auto root = [] {
         const auto resolved = ResolveNandRootPath();
         std::string error;
-        const auto& facts = ::GuestRegion::CurrentFacts();
+        const ConsoleRegion console = ConsoleRegionOf(kGame.RegionLetter());
         if (!RuntimeNandSettings::Ensure(resolved, error,
-                {facts.area, facts.model, facts.productCode, facts.video, facts.gameRegion})) {
+                {console.area, console.model, console.productCode, console.video, console.gameRegion})) {
             FailNandRoot(error.c_str(), RuntimeNandSettings::FilePath(resolved));
         }
         return resolved;

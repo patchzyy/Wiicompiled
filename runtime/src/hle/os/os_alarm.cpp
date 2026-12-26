@@ -12,7 +12,7 @@
 #include "runtime_log.h"
 #include "hle/bluetooth_hle.h"
 #include "hle/net/network.h"
-#include "guest_small_data.h"
+#include "game_info.h"
 #include "os_internal.h"
 #include "guest_function_imports.h"
 
@@ -40,7 +40,7 @@ struct AlarmProcessScope {
 // the other call sites have never logged.
 void EnsureSda1Base(CpuContext* cpu, bool logOnce = false)
 {
-    if (cpu->gpr[13] == GuestSmallData::kSda1Base) {
+    if (cpu->gpr[13] == kGame.sdaBase) {
         return;
     }
 
@@ -50,7 +50,7 @@ void EnsureSda1Base(CpuContext* cpu, bool logOnce = false)
             RT_LOG(RT_TAG_OS) << "OS_HLE_ProcessAlarms: fixing r13 to SDA1 base" << std::endl;
         });
     }
-    cpu->gpr[13] = GuestSmallData::kSda1Base;
+    cpu->gpr[13] = kGame.sdaBase;
 }
 
 void IncrementSchedulerDisableCount()
@@ -89,7 +89,7 @@ void RunDeferredReschedule(CpuContext* cpu)
     }
 
     cpu->gpr[3] = 0;
-    SelectThread_801a9c08(cpu);
+    SelectThread_HLE(cpu);
 }
 
 void SanitizeAlarmQueue(CpuContext* cpu)
@@ -207,7 +207,7 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
                     cpu->gpr[5] = 0;
                     cpu->gpr[6] = 0;
                     cpu->gpr[7] = handler;
-                    MKW_GUEST_FUNC(801A0620)(cpu);
+                    GUEST_FUNC(InsertAlarm)(cpu);
                 }
 
                 if (handler != 0) {
@@ -253,7 +253,7 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
 }
 } // namespace OsHleInternal
 
-extern "C" void OSSetAlarm_HLE_801a0870(CpuContext* ctx)
+extern "C" void OSSetAlarm_HLE(CpuContext* ctx)
 {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     if (!cpu) {
@@ -281,7 +281,7 @@ extern "C" void OSSetAlarm_HLE_801a0870(CpuContext* ctx)
         return;
     }
 
-    const int32_t level = OS__DisableInterrupts_801a65ac();
+    const int32_t level = OS__DisableInterrupts();
     SanitizeAlarmQueue(cpu);
 
     uint64_t now = 0;
@@ -303,7 +303,7 @@ extern "C" void OSSetAlarm_HLE_801a0870(CpuContext* ctx)
         ::Memory::Write32(alarm + kAlarmNextOffset, 0);
         ::Memory::Write32(alarm + kAlarmPrevOffset, 0);
     } catch (const ::Memory::AccessViolation&) {
-        OS__RestoreInterrupts_801a65d4(level);
+        OS__RestoreInterrupts(level);
         return;
     }
 
@@ -346,9 +346,9 @@ extern "C" void OSSetAlarm_HLE_801a0870(CpuContext* ctx)
     } catch (const ::Memory::AccessViolation&) {
     }
 
-    OS__RestoreInterrupts_801a65d4(level);
+    OS__RestoreInterrupts(level);
 }
-PPC_NATIVE_OVERRIDE_VOID(801A0870, OSSetAlarm_HLE_801a0870, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OS::SetAlarm, OSSetAlarm_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void OS_HLE_ProcessAlarms(int maxToProcess)
 {
@@ -402,7 +402,7 @@ extern "C" void OS_HLE_EndDeferredGuestCallbacks()
 
 // HLE implementation replacing the translated version. Keeps the original
 // field writes and InsertAlarm call but avoids the bad self-linked queue state.
-extern "C" void OS__SetPeriodicAlarm_801a08e0(CpuContext* ctx)
+extern "C" void OS__SetPeriodicAlarm(CpuContext* ctx)
 {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     if (!cpu) {
@@ -418,14 +418,14 @@ extern "C" void OS__SetPeriodicAlarm_801a08e0(CpuContext* ctx)
     const uint32_t periodLo = cpu->gpr[8];
     const uint32_t handler = cpu->gpr[9];
 
-    const int32_t level = OS__DisableInterrupts_801a65ac();
+    const int32_t level = OS__DisableInterrupts();
 
     Memory::Write32(alarm + kAlarmPeriodLoOffset, periodLo);
     Memory::Write32(alarm + kAlarmPeriodHiOffset, periodHi);
 
     cpu->gpr[3] = startHi;
     cpu->gpr[4] = startLo;
-    MKW_GUEST_FUNC(801AADE0)(cpu);
+    GUEST_FUNC(OS::__TimeToSystemTime)(cpu);
     Memory::Write32(alarm + 0x20u, cpu->gpr[3]);
     Memory::Write32(alarm + 0x24u, cpu->gpr[4]);
 
@@ -433,20 +433,20 @@ extern "C" void OS__SetPeriodicAlarm_801a08e0(CpuContext* ctx)
     cpu->gpr[5] = 0;
     cpu->gpr[6] = 0;
     cpu->gpr[7] = handler;
-    MKW_GUEST_FUNC(801A0620)(cpu);
+    GUEST_FUNC(InsertAlarm)(cpu);
 
-    cpu->gpr[3] = static_cast<uint32_t>(OS__RestoreInterrupts_801a65d4(level));
+    cpu->gpr[3] = static_cast<uint32_t>(OS__RestoreInterrupts(level));
 }
 
 // Register the function
-PPC_NATIVE_OVERRIDE_VOID(801A08E0, OS__SetPeriodicAlarm_801a08e0, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OS::SetPeriodicAlarm, OS__SetPeriodicAlarm, (CpuContext* ctx), (ctx));
 
 // RFLiIsWorking (RFL, the Mii library) lives here because its whole job is to
 // pump this file's alarm queue: RFLInitRes spins on it waiting for async RFL
 // work that only completes when the interrupt-driven alarmCheckCb_ fires.
 // Original at 0x800BD860 reads the "working" flag at RFL manager + 0x1B34,
-// returning 0 when the manager pointer (0x80386298) is null.
-extern "C" uint32_t RFLiIsWorking_HLE_800bd860()
+// returning 0 when the manager pointer is null.
+extern "C" uint32_t RFLiIsWorking_HLE()
 {
     // Alarm callbacks interrupt the caller; keep their register writes private.
     GuestInterruptCallbackContext interrupt;
@@ -462,7 +462,7 @@ extern "C" uint32_t RFLiIsWorking_HLE_800bd860()
     DecrementSchedulerDisableCount();
 
     // Now return the actual "working" status
-    const uint32_t kRflManagerPtrAddr = MKW_GADDR(80386298);
+    const uint32_t kRflManagerPtrAddr = GUEST_ADDRESS(RFL::sManager);
     constexpr uint32_t kWorkingFlagOffset = 0x1b34u;
 
     try {
@@ -476,4 +476,4 @@ extern "C" uint32_t RFLiIsWorking_HLE_800bd860()
         return 0;
     }
 }
-PPC_NATIVE_OVERRIDE(800BD860, RFLiIsWorking_HLE_800bd860, uint32_t, (), ());
+PPC_NATIVE_OVERRIDE(RFL::IsWorking, RFLiIsWorking_HLE, uint32_t, (), ());

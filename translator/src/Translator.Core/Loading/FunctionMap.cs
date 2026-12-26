@@ -8,21 +8,21 @@ using System.Linq;
 namespace Translator.Core.Loading;
 
 /// <summary>
-/// The authoritative list of function entry points and, where known, symbol names: one
-/// <c>hexaddr name</c> line each (unnamed entries repeat the address). Replaces the old heuristic
-/// discovery seeders and the hand-maintained force-translate list that patched their misses.
+/// The game's MAP.txt: function entry points and data symbols with, where known, their names, one
+/// <c>hexaddr name</c> line each (unnamed entries repeat the address). It seeds function discovery,
+/// and it is the only thing that tells the runtime where this game keeps the symbols it names.
 /// </summary>
 public sealed class FunctionMap
 {
     private readonly uint[] _addresses;
     private readonly Dictionary<uint, string> _namesByAddress;
-    private readonly Dictionary<string, uint> _addressesByName;
+    private readonly ILookup<string, uint> _addressesByName;
 
     private FunctionMap(
         string sourcePath,
         uint[] addresses,
         Dictionary<uint, string> namesByAddress,
-        Dictionary<string, uint> addressesByName)
+        ILookup<string, uint> addressesByName)
     {
         SourcePath = sourcePath;
         _addresses = addresses;
@@ -45,9 +45,17 @@ public sealed class FunctionMap
     public string? NameOf(uint address) =>
         _namesByAddress.TryGetValue(address, out var name) ? name : null;
 
-    /// <summary>Resolves a symbol name to its address.</summary>
-    public bool TryGetAddress(string symbol, out uint address) =>
-        _addressesByName.TryGetValue(symbol, out address);
+    /// <summary>
+    /// Every address <paramref name="symbol"/> has, lowest first: usually one, none when the map lacks it,
+    /// several when the linker kept copies of an inline function. <c>name+0x4</c> points into a function.
+    /// </summary>
+    public IReadOnlyList<uint> AddressesOf(string symbol)
+    {
+        var plus = symbol.LastIndexOf("+0x", StringComparison.Ordinal);
+        if (plus < 0) return _addressesByName[symbol].Order().ToArray();
+        var offset = Convert.ToUInt32(symbol[(plus + 3)..], 16);
+        return AddressesOf(symbol[..plus]).Select(address => address + offset).ToArray();
+    }
 
     /// <summary>
     /// Named entries matching "<paramref name="prefix"/>{int}", keyed by that integer. Recovers CodeWarrior
@@ -81,7 +89,6 @@ public sealed class FunctionMap
     public static FunctionMap Parse(IEnumerable<string> lines, string sourcePath)
     {
         var namesByAddress = new Dictionary<uint, string>();
-        var addressesByName = new Dictionary<string, uint>(StringComparer.Ordinal);
         var addresses = new HashSet<uint>();
         var lineNumber = 0;
 
@@ -110,12 +117,6 @@ public sealed class FunctionMap
             }
 
             namesByAddress[address] = name;
-            // A symbol can legitimately repeat (static functions in different
-            // translation units); the lowest address wins so lookups are stable.
-            if (!addressesByName.TryGetValue(name, out var existing) || address < existing)
-            {
-                addressesByName[name] = address;
-            }
         }
 
         if (addresses.Count == 0)
@@ -125,7 +126,8 @@ public sealed class FunctionMap
 
         var sorted = addresses.ToArray();
         Array.Sort(sorted);
-        return new FunctionMap(sourcePath, sorted, namesByAddress, addressesByName);
+        return new FunctionMap(sourcePath, sorted, namesByAddress,
+            namesByAddress.ToLookup(static entry => entry.Value, static entry => entry.Key, StringComparer.Ordinal));
     }
 
     private int IndexOf(uint address) => Array.BinarySearch(_addresses, address);

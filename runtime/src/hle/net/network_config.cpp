@@ -10,7 +10,7 @@ static uint32_t GetNHttpSystemInfo(CpuContext* ctx, uint32_t& savedR3, uint32_t&
     savedR3 = ctx->gpr[3];
     savedR4 = ctx->gpr[4];
     savedR5 = ctx->gpr[5];
-    MKW_GUEST_FUNC(801D9E94)(ctx);
+    GUEST_FUNC(NHTTPi_GetSystemInfoP)(ctx);
     const uint32_t systemInfo = ctx->gpr[3];
     ctx->gpr[3] = savedR3;
     ctx->gpr[4] = savedR4;
@@ -18,7 +18,7 @@ static uint32_t GetNHttpSystemInfo(CpuContext* ctx, uint32_t& savedR3, uint32_t&
     return systemInfo;
 }
 
-extern "C" void NHTTPStartup_Reentrant_HLE_801d8d30(CpuContext* ctx) {
+extern "C" void NHTTPStartup_Reentrant_HLE(CpuContext* ctx) {
     if (!ctx) {
         return;
     }
@@ -45,7 +45,7 @@ extern "C" void NHTTPStartup_Reentrant_HLE_801d8d30(CpuContext* ctx) {
     ctx->gpr[3] = savedR3;
     ctx->gpr[4] = savedR4;
     ctx->gpr[5] = savedR5;
-    MKW_GUEST_FUNC(801D8D30)(ctx);
+    GUEST_FUNC(NHTTPStartup)(ctx);
 
     const int32_t result = static_cast<int32_t>(ctx->gpr[3]);
     if (result < 0) {
@@ -61,7 +61,7 @@ extern "C" void NHTTPStartup_Reentrant_HLE_801d8d30(CpuContext* ctx) {
     }
 }
 
-REGISTER_NATIVE_FUNCTION_AS(0x801D8D30, NHTTPStartup_Reentrant_HLE_801d8d30, "NHTTPStartup_Reentrant_HLE_801d8d30");
+REGISTER_NATIVE_FUNCTION_AS(NHTTPStartup, NHTTPStartup_Reentrant_HLE);
 
 static void WriteNcdConfig(uint32_t addr, uint32_t len) {
     if (!addr || len == 0) {

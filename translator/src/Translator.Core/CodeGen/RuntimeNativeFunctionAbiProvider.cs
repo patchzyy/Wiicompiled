@@ -31,11 +31,6 @@ public sealed class RuntimeNativeFunctionAbiProvider : IGuestFunctionAbiProvider
         return _abis.TryGetValue(target, out abi!);
     }
 
-    public static RuntimeNativeFunctionAbiProvider LoadVoidStubAbisFromDirectory(string directory)
-    {
-        return new RuntimeNativeFunctionAbiProvider(AnalyzeVoidStubAbisFromDirectory(directory));
-    }
-
     /// <summary>
     /// Builds the declared-ABI provider, trusting only void stubs whose addresses are in
     /// <paramref name="includeAddresses"/> (the project's <c>native_abi_directories</c>); stub
@@ -57,13 +52,10 @@ public sealed class RuntimeNativeFunctionAbiProvider : IGuestFunctionAbiProvider
         return new RuntimeNativeFunctionAbiProvider(abis);
     }
 
-    public static IReadOnlyDictionary<uint, GuestFunctionAbi> AnalyzeVoidStubAbisFromDirectory(string directory)
-        => AnalyzeVoidStubAbis(NativeSourceParsing.ReadDirectory(directory));
-
-    internal static IReadOnlyDictionary<uint, GuestFunctionAbi> AnalyzeVoidStubAbis(
+    internal static IReadOnlyDictionary<string, GuestFunctionAbi> AnalyzeVoidStubAbis(
         IReadOnlyList<NativeSourceFile> sources)
     {
-        var abis = new Dictionary<uint, GuestFunctionAbi>();
+        var abis = new Dictionary<string, GuestFunctionAbi>(StringComparer.Ordinal);
 
         foreach (var sourceFile in sources.Where(static source =>
                      source.FullPath.EndsWith(".cpp", StringComparison.OrdinalIgnoreCase)))
@@ -77,13 +69,8 @@ public sealed class RuntimeNativeFunctionAbiProvider : IGuestFunctionAbiProvider
                     continue;
                 }
 
-                if (!GuestTargetParser.TryParseHexAddress(match.Groups["addr"].Value, out var address))
-                {
-                    continue;
-                }
-
                 var argumentRegisters = InferArgumentRegisters(args);
-                abis[address] = new GuestFunctionAbi(
+                abis[match.Groups["guest"].Value] = new GuestFunctionAbi(
                     argumentRegisters: argumentRegisters,
                     preservesVolatileContext: true,
                     writesGprReturnRegister: false,

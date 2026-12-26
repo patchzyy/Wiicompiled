@@ -23,29 +23,29 @@ uint32_t g_lastEggWidth169 = 0;
 
 // EGG::Screen's static canvas records (PAL). See gx_dynamic_aspect.h for the
 // record layout and the anamorphic presentation model.
-const uint32_t kEggScreenRecord43 = MKW_GADDR(802A3EE8);
-const uint32_t kEggScreenRecord169 = MKW_GADDR(802A3EF4);
-const uint32_t kEggActiveScreenPtr = MKW_GADDR(80386F14);
+const uint32_t kEggScreenRecord43 = GUEST_ADDRESS(EGG::Screen::sTVModeInfo);
+const uint32_t kEggScreenRecord169 = (GUEST_ADDRESS(EGG::Screen::sTVModeInfo) + 0xCu);
+const uint32_t kEggActiveScreenPtr = GUEST_ADDRESS(EGG::Screen::sActive);
 
-const uint32_t kEggScreenProjScaleX = MKW_GADDR(80386F20);
-const uint32_t kEggScreenProjScaleY = MKW_GADDR(80386F24);
+const uint32_t kEggScreenProjScaleX = GUEST_ADDRESS(EGG::Screen::sProjScaleX);
+const uint32_t kEggScreenProjScaleY = GUEST_ADDRESS(EGG::Screen::sProjScaleY);
 
-const uint32_t kEggScreenAspectHandler = MKW_GADDR(8023E53C);
+const uint32_t kEggScreenAspectHandler = GUEST_ADDRESS(EGG::Screen::SetTVModeDefault);
 
-const uint32_t kMkwUpdateAllScreens = MKW_GADDR(805653D0);
-const uint32_t kMkwGfxDrawList = MKW_GADDR(809C1830);
-const uint32_t kSystemManagerInstance = MKW_GADDR(80386000);
+const uint32_t kMkwUpdateAllScreens = GUEST_ADDRESS(GameScreen::UpdateAll);
+const uint32_t kMkwGfxDrawList = GUEST_ADDRESS(GfxManager::sDrawList);
+const uint32_t kSystemManagerInstance = GUEST_ADDRESS(SystemManager::sInstance);
 
 // The draw list is an nw4r::ut::List: +0x00 head, +0x04 tail, +0x08 u16 count,
 // +0x0A u16 link offset, with next = *(node + linkOffset + 4) (List_GetNext,
 // 0x800AF180).
 constexpr uint32_t kMkwGfxDrawListLinkOffset = 0x0Au;
 
-const uint32_t kMkwGfxOffscreenList = MKW_GADDR(809C183C);
+const uint32_t kMkwGfxOffscreenList = GUEST_ADDRESS(GfxManager::sOffscreenList);
 constexpr uint32_t kMkwGfxOffscreenNodeScreenSlot = 0x10u;
 constexpr uint32_t kEggScreenVTableOffset = 0x38u;
-const uint32_t kEggScreenVTable = MKW_GADDR(802A3F0C);
-const uint32_t kMkwScreenVTable = MKW_GADDR(808B4C20);
+const uint32_t kEggScreenVTable = GUEST_ADDRESS(EGG::Screen::__vtable);
+const uint32_t kMkwScreenVTable = GUEST_ADDRESS(GameScreen::__vtable);
 constexpr uint32_t kEggScreenFlagsOffset = 0x34u;
 constexpr uint16_t kEggScreenFlagFramebufferCanvas = 0x0008u;
 constexpr uint16_t kEggScreenFlagKeepFrustumScale = 0x0040u;

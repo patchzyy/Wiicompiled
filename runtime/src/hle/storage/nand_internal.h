@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "game_info.h"
 #include "hle_stubs.h"
 #include "nand_check_contract.h"
 #include "nand_commit.h"
@@ -46,7 +47,7 @@
 // Mario Kart Wii Title ID
 namespace {
 constexpr uint32_t kNandTitleIdHi = 0x00010004;
-inline uint32_t NandTitleIdLo() { return ::GuestRegion::CurrentFacts().gameCode; }
+inline uint32_t NandTitleIdLo() { return kGame.Code(); }
 } // anonymous namespace
 
 // ============================================================================
@@ -161,7 +162,7 @@ enum NANDResult {
 
 // NANDFileInfo::openFlag (offset 0x8a). The RVL NAND library uses distinct values for
 // plain and safe handles so NANDClose/NANDSafeClose can reject the wrong pairing
-// (see nandOpen/nandClose/nandSafeOpen/nandSafeClose at 0x8019C800..0x8019CF30).
+// (see nandOpen/nandClose/nandSafeOpen/nandSafeClose).
 enum NANDOpenFlag {
     NAND_OPEN_FLAG_NONE = 0,
     NAND_OPEN_FLAG_OPEN = 1,               // NANDOpen

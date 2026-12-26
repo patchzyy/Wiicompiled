@@ -119,41 +119,41 @@ void RememberLaunchArguments(int argc, char** argv) {
     g_launchArguments.assign(argv + 1, argv + argc);
 }
 
-// 0x801A8858 -> OSReturnToMenu (HOME Menu "Wii Menu" and the game's exit-to-menu sections)
+// OSReturnToMenu (HOME Menu "Wii Menu" and the game's exit-to-menu sections)
 extern "C" void OSReturnToMenu_HLE() {
     CloseGame("OSReturnToMenu");
 }
 
-PPC_NATIVE_OVERRIDE_VOID(801A8858, OSReturnToMenu_HLE, (), ());
+PPC_NATIVE_OVERRIDE_VOID(OS::ReturnToMenu, OSReturnToMenu_HLE, (), ());
 
-// 0x801A856C -> OSShutdownSystem (the power button)
+// OSShutdownSystem (the power button)
 extern "C" void OSShutdownSystem_HLE() {
     CloseGame("OSShutdownSystem");
 }
 
-PPC_NATIVE_OVERRIDE_VOID(801A856C, OSShutdownSystem_HLE, (), ());
+PPC_NATIVE_OVERRIDE_VOID(OS::ShutdownSystem, OSShutdownSystem_HLE, (), ());
 
-// 0x801A8688 -> OSRestart(resetCode) (HOME Menu "Reset")
+// OSRestart(resetCode) (HOME Menu "Reset")
 extern "C" void OSRestart_HLE(uint32_t resetCode) {
     RT_LOGF(RT_TAG_OS, "OSRestart(resetCode=0x%08X)\n", resetCode);
     RestartGame("OSRestart");
 }
 
-PPC_NATIVE_OVERRIDE_VOID(801A8688, OSRestart_HLE, (uint32_t resetCode), (resetCode));
+PPC_NATIVE_OVERRIDE_VOID(OS::Restart, OSRestart_HLE, (uint32_t resetCode), (resetCode));
 
-// 0x801ADF60 -> OSLaunchTitlel(titleIdHigh, titleIdLow, launchCode, ...) (the channel installer)
+// OSLaunchTitlel(titleIdHigh, titleIdLow, launchCode, ...) (the channel installer)
 extern "C" void OSLaunchTitlel_HLE(CpuContext* ctx) {
     RT_LOGF(RT_TAG_OS, "OSLaunchTitlel(title=%08X-%08X, launchCode=0x%08X)\n", ctx->gpr[3], ctx->gpr[4],
             ctx->gpr[5]);
     RestartGame("OSLaunchTitlel");
 }
 
-PPC_NATIVE_OVERRIDE_VOID(801ADF60, OSLaunchTitlel_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OS::LaunchTitle, OSLaunchTitlel_HLE, (CpuContext* ctx), (ctx));
 
-// 0x801A3CEC -> OSLaunchDiskl(diskId, launchCode, ...) (the channel installer)
+// OSLaunchDiskl(diskId, launchCode, ...) (the channel installer)
 extern "C" void OSLaunchDiskl_HLE(CpuContext* ctx) {
     RT_LOGF(RT_TAG_OS, "OSLaunchDiskl(launchCode=0x%08X)\n", ctx->gpr[4]);
     RestartGame("OSLaunchDiskl");
 }
 
-PPC_NATIVE_OVERRIDE_VOID(801A3CEC, OSLaunchDiskl_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(OS::LaunchDiskl, OSLaunchDiskl_HLE, (CpuContext* ctx), (ctx));

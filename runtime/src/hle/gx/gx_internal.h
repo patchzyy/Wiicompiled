@@ -1,7 +1,7 @@
 #pragma once
 
 #include "hle_stubs.h"
-#include "guest_abi/guest_region.h"
+#include "guest_abi/guest_symbols.h"
 #include "memory.h"
 #include "gx_guest_write.h"
 #include "ppc_runtime.h"
@@ -56,24 +56,24 @@ bool is_offscreen() noexcept;
 }
 
 // --- Constants ---
-const uint32_t kGXDataPtrAddr = MKW_GADDR(803886C8);
-const uint32_t kDlFifoAddr = MKW_GADDR(80344090);
-const uint32_t kDlWritePtrAddr = MKW_GADDR(803440A4);
-const uint32_t kDlCountAddr = MKW_GADDR(803440AC);
+const uint32_t kGXDataPtrAddr = GUEST_ADDRESS(GX::sDataPtr);
+const uint32_t kDlFifoAddr = GUEST_ADDRESS(GX::sDisplayListFifo);
+const uint32_t kDlWritePtrAddr = (GUEST_ADDRESS(GX::sDisplayListFifo) + 0x14u);
+const uint32_t kDlCountAddr = (GUEST_ADDRESS(GX::sDisplayListFifo) + 0x1Cu);
 constexpr uint32_t kDlWrapFlagOffset = 0x20;
 constexpr uint32_t kMaxTluts = 20;
-const uint32_t kGxDrawDoneFlagAddr = MKW_GADDR(803867d8);
+const uint32_t kGxDrawDoneFlagAddr = GUEST_ADDRESS(GX::sDrawDone);
 
 // --- External Declarations ---
 extern "C" void GXInitTexObjTlut(GXTexObj* obj, u32 tlut);
-extern "C" int32_t OS__DisableInterrupts_801a65ac();
-extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level);
-extern "C" uint32_t __OSSetInterruptHandler_801a65f8_hle(uint32_t interrupt, uint32_t handler);
-extern "C" uint32_t __OSUnmaskInterrupts_801a69bc_hle(uint32_t mask);
-extern "C" uint32_t OS__GetCurrentThread_801a98b0_hle();
-extern "C" void GX__SetCPUFifo_8016c94c(uint32_t fifoAddr);
-extern "C" void GX__SetDirtyState_8016ee78();
-extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes);
+extern "C" int32_t OS__DisableInterrupts();
+extern "C" int32_t OS__RestoreInterrupts(int32_t level);
+extern "C" uint32_t __OSSetInterruptHandler_hle(uint32_t interrupt, uint32_t handler);
+extern "C" uint32_t __OSUnmaskInterrupts_hle(uint32_t mask);
+extern "C" uint32_t OS__GetCurrentThread_hle();
+extern "C" void GX__SetCPUFifo(uint32_t fifoAddr);
+extern "C" void GX__SetDirtyState();
+extern "C" void GX__CallDisplayList(uint32_t listAddr, uint32_t nbytes);
 // The FIFO parser's CALL_DL, which the vertex shadow already tracked from the FIFO bytes.
 void GxCallDisplayListFromFifo(uint32_t listAddr, uint32_t nbytes);
 
@@ -305,7 +305,7 @@ extern GxDisplayListState g_dlRecordState;
 
 inline bool IsDisplayListActive() noexcept { return g_dlRecordState.active; }
 
-// Mirrors GX__BeginDisplayList_80172e00's guest-side initialization.
+// Mirrors GX__BeginDisplayList's guest-side initialization.
 void BeginDisplayListRecording(uint32_t listAddr, uint32_t sizeBytes);
 // Flushes the shadow cursor/count back into guest memory and stops recording.
 void EndDisplayListRecording();

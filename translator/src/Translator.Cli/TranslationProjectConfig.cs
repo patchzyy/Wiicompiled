@@ -53,10 +53,7 @@ internal sealed class TranslationProjectConfig
     /// from the pinned disc inputs (inputs.dol / inputs.rel), which are never opened here: the
     /// manifest, its function map, each profile's Code.pul (the base translation blocks leaf
     /// inlining at every address a profile patches), the runtime native index, every native
-    /// source the runtime scan reads, and the guest address map. The sibling regional metadata
-    /// (region_port.json, data_addresses.txt) is not read by translation; it is listed anyway
-    /// because it documents where the regional function map came from. Absolute,
-    /// de-duplicated, ordinal order.
+    /// source the runtime scan reads. Absolute, de-duplicated, ordinal order.
     /// </summary>
     public static IReadOnlyList<string> ListTranslationInputs(string path)
     {
@@ -69,17 +66,13 @@ internal sealed class TranslationProjectConfig
             if (TrackedFs.FileExists(full)) files.Add(full);
         }
 
-        var manifestDirectory = Path.GetDirectoryName(config.SourcePath)!;
         Add(config.SourcePath);
         Add(config.Translation.FunctionMapPath);
-        Add(Path.Combine(manifestDirectory, "region_port.json"));
-        Add(Path.Combine(manifestDirectory, "data_addresses.txt"));
         foreach (var profile in config.Profiles.Values)
             Add(profile.CodePul);
         Add(config.Runtime.NativeIndex);
         foreach (var source in RuntimeNativeIndexBuilder.EnumerateSourceFiles(config.Runtime.NativeRegistrationRoot))
             Add(source);
-        Add(GuestAddressTable.DefaultPath(config.Runtime.NativeRegistrationRoot));
         Add(RuntimeNativeIndex.NativeCallCatalogPath(config.Runtime.NativeRegistrationRoot));
         return files.ToArray();
     }
@@ -107,15 +100,13 @@ internal sealed class TranslationProjectConfig
         var identity = new ProjectIdentity(
             Require(dto.Project?.Id, "project.id"),
             dto.Project?.DisplayName ?? dto.Project?.Id!,
-            dto.Project?.GameId,
+            Require(dto.Project?.GameId, "project.game_id"),
             dto.Project?.Region,
             dto.Project?.BaseManifestFormat ?? "recomp-base-manifest",
             dto.Project?.BaseManifestStem ?? "base");
         var memory = new ProjectMemory(
             ParseUInt32(dto.Memory?.Base, MemoryLayout.RamBase, "memory.base"),
-            ParseInt32(dto.Memory?.Size, MemoryLayout.RamSize, "memory.size"),
-            ParseOptionalUInt32(dto.Memory?.SdaBase, "memory.sda_base"),
-            ParseOptionalUInt32(dto.Memory?.Sda2Base, "memory.sda2_base"));
+            ParseInt32(dto.Memory?.Size, MemoryLayout.RamSize, "memory.size"));
 
         var dolDto = dto.Inputs?.Dol ?? throw new InvalidDataException("Translation project requires inputs.dol.");
         var dol = ResolveInput(workspaceRoot, dolDto, "inputs.dol");
@@ -227,24 +218,6 @@ internal sealed class TranslationProjectConfig
         {
             throw new InvalidDataException($"Profile '{profile.Name}' enables Retro WFC but has no payload.");
         }
-    }
-
-    /// <summary>The pinned Small Data Area bases (r13/r2), or a diagnostic naming which manifest keys are missing.</summary>
-    public (uint Sda1Base, uint Sda2Base) RequireSdaBases()
-    {
-        if (Memory.SdaBase is { } sda1 && Memory.Sda2Base is { } sda2)
-        {
-            return (sda1, sda2);
-        }
-
-        var missing = Memory.SdaBase is null
-            ? Memory.Sda2Base is null ? "memory.sda_base and memory.sda2_base" : "memory.sda_base"
-            : "memory.sda2_base";
-        throw new InvalidDataException(
-            $"Translation project '{Identity.Id}' is missing {missing} in {SourcePath}. " +
-            "These are the r13/r2 Small Data Area bases the boot code installs (_SDA_BASE_ and _SDA2_BASE_); " +
-            "read them from the lis/ori pair in __init_registers of the pinned DOL and add them as hex strings " +
-            "under the manifest's memory: section.");
     }
 
     private void ValidateInputs()
@@ -421,8 +394,6 @@ internal sealed class TranslationProjectConfig
     {
         public string? Base { get; init; }
         public string? Size { get; init; }
-        public string? SdaBase { get; init; }
-        public string? Sda2Base { get; init; }
     }
 
     private sealed class InputsDto
@@ -507,11 +478,11 @@ internal sealed class TranslationProjectConfig
 internal sealed record ProjectIdentity(
     string Id,
     string DisplayName,
-    string? GameId,
+    string GameId,
     string? Region,
     string BaseManifestFormat,
     string BaseManifestStem);
-internal sealed record ProjectMemory(uint Base, int Size, uint? SdaBase = null, uint? Sda2Base = null);
+internal sealed record ProjectMemory(uint Base, int Size);
 internal record ProjectBinaryInput(string Path, string? Sha256);
 internal sealed record ProjectRelInput(string Path, string? Sha256, uint LoadAddress) : ProjectBinaryInput(Path, Sha256);
 internal sealed record ProjectInputs(ProjectBinaryInput Dol, ProjectRelInput? Rel);

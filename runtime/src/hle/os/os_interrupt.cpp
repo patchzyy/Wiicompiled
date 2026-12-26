@@ -15,7 +15,7 @@
 #include "runtime_log.h"
 #include "os_internal.h"
 
-extern "C" uint32_t SetInterruptMask_801a66e0(uint32_t mask, uint32_t enable);
+extern "C" uint32_t SetInterruptMask_HLE(uint32_t mask, uint32_t enable);
 
 namespace OsHleInternal {
 // Keep the game thread's frequent stores off the AX worker's ARAM generation cache line.
@@ -61,21 +61,21 @@ inline void UpdateCurrentContextInterruptFlag(bool enabled)
 } // namespace
 
 // Minimal, host-side replacements for early OS interrupt/exception helpers.
-extern "C" int32_t OS__DisableInterrupts_801a65ac()
+extern "C" int32_t OS__DisableInterrupts()
 {
     const bool previous = SwapInterruptsEnabled(false);
     UpdateCurrentContextInterruptFlag(false);
     return previous ? 1 : 0;
 }
 
-extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level)
+extern "C" int32_t OS__RestoreInterrupts(int32_t level)
 {
     const bool prev = SwapInterruptsEnabled(level != 0);
     UpdateCurrentContextInterruptFlag(level != 0);
     return prev ? 1 : 0;
 }
 
-extern "C" int32_t OS__EnableInterrupts_801a65c0()
+extern "C" int32_t OS__EnableInterrupts()
 {
     const bool prev = SwapInterruptsEnabled(true);
     UpdateCurrentContextInterruptFlag(true);
@@ -93,7 +93,7 @@ void OS_HLE_RestoreInterruptMirror(bool enabled) noexcept
     g_interrupts_enabled.store(enabled, std::memory_order_release);
 }
 
-extern "C" uint32_t OS____InterruptInit_801a661c(uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8)
+extern "C" uint32_t OS____InterruptInit(uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8)
 {
     (void)r3;
     (void)r4;
@@ -103,7 +103,7 @@ extern "C" uint32_t OS____InterruptInit_801a661c(uint32_t r3, uint32_t r4, uint3
     (void)r8;
 
     std::call_once(interrupt_init_log_once, [&]() {
-        RT_LOG(RT_TAG_OS) << "OS____InterruptInit_801a661c called: r3=" << r3 << " r4=" << r4 << " r5=" << r5
+        RT_LOG(RT_TAG_OS) << "OS____InterruptInit called: r3=" << r3 << " r4=" << r4 << " r5=" << r5
                   << " r6=" << r6 << " r7=" << r7 << " r8=" << r8 << std::endl;
         RT_LOG(RT_TAG_OS) << "OSInterruptInit: skipped hardware MMIO setup; marking interrupts initialized" << std::endl;
     });
@@ -127,13 +127,13 @@ extern "C" uint32_t OS____InterruptInit_801a661c(uint32_t r3, uint32_t r4, uint3
         ::Memory::Write32(kInterruptMaskHiAddr, 0);
         g_interrupt_mask.store(0);
     } catch (const ::Memory::AccessViolation& e) {
-        LogMemoryError(RT_TAG_OS, "OS____InterruptInit_801a661c", e);
+        LogMemoryError(RT_TAG_OS, "OS____InterruptInit", e);
     }
 
     return 0;
 }
 
-extern "C" uint32_t OS__ExceptionInit_801a00e0(uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8, uint32_t r20)
+extern "C" uint32_t OS__ExceptionInit(uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8, uint32_t r20)
 {
     (void)r3;
     (void)r4;
@@ -144,7 +144,7 @@ extern "C" uint32_t OS__ExceptionInit_801a00e0(uint32_t r3, uint32_t r4, uint32_
     (void)r20;
 
     std::call_once(exception_init_log_once, [&]() {
-        RT_LOG(RT_TAG_OS) << "OS__ExceptionInit_801a00e0 called: r3=" << r3 << " r4=" << r4 << " r5=" << r5
+        RT_LOG(RT_TAG_OS) << "OS__ExceptionInit called: r3=" << r3 << " r4=" << r4 << " r5=" << r5
                   << " r6=" << r6 << " r7=" << r7 << " r8=" << r8 << " r20=" << r20 << std::endl;
         RT_LOG(RT_TAG_OS) << "OSExceptionInit: skipped exception vector setup" << std::endl;
     });
@@ -154,18 +154,18 @@ extern "C" uint32_t OS__ExceptionInit_801a00e0(uint32_t r3, uint32_t r4, uint32_
     constexpr uint32_t kExceptionTableAddr = 0x80003000u;
     constexpr uint32_t kExceptionCount = 15;
     try {
-        const uint32_t defaultHandler = MKW_GADDR(801a0448);
+        const uint32_t defaultHandler = GUEST_ADDRESS(OS::DefaultExceptionHandler);
         for (uint32_t i = 0; i < kExceptionCount; ++i) {
             ::Memory::Write32(kExceptionTableAddr + i * 4, defaultHandler);
         }
-        ::Memory::Write32(MKW_GADDR(80386868), kExceptionTableAddr);
+        ::Memory::Write32(GUEST_ADDRESS(OS::sExceptionTable), kExceptionTableAddr);
     } catch (const ::Memory::AccessViolation& e) {
-        LogMemoryError(RT_TAG_OS, "OS__ExceptionInit_801a00e0", e);
+        LogMemoryError(RT_TAG_OS, "OS__ExceptionInit", e);
     }
     return 0;
 }
 
-extern "C" uint32_t __OSSetInterruptHandler_801a65f8_hle(uint32_t interrupt, uint32_t handler)
+extern "C" uint32_t __OSSetInterruptHandler_hle(uint32_t interrupt, uint32_t handler)
 {
     constexpr uint32_t kMaxInterrupts = 32;
 
@@ -195,15 +195,15 @@ extern "C" uint32_t __OSSetInterruptHandler_801a65f8_hle(uint32_t interrupt, uin
         previous = ::Memory::Read32(entryAddr);
         ::Memory::Write32(entryAddr, handler);
     } catch (const ::Memory::AccessViolation& e) {
-        LogMemoryError(RT_TAG_OS, "__OSSetInterruptHandler_801a65f8", e);
+        LogMemoryError(RT_TAG_OS, "__OSSetInterruptHandler_HLE", e);
     }
 
     return previous;
 }
 
-extern "C" uint32_t __OSUnmaskInterrupts_801a69bc_hle(uint32_t mask)
+extern "C" uint32_t __OSUnmaskInterrupts_hle(uint32_t mask)
 {
-    const int32_t level = OS__DisableInterrupts_801a65ac();
+    const int32_t level = OS__DisableInterrupts();
 
     uint32_t previous = 0;
     try {
@@ -217,20 +217,20 @@ extern "C" uint32_t __OSUnmaskInterrupts_801a69bc_hle(uint32_t mask)
 
         const uint32_t combinedBefore = loMask | hiMask;
         const uint32_t combinedAfter = newLo | hiMask;
-        for (uint32_t pending = mask & combinedBefore; pending != 0; pending = SetInterruptMask_801a66e0(pending, combinedAfter)) {
+        for (uint32_t pending = mask & combinedBefore; pending != 0; pending = SetInterruptMask_HLE(pending, combinedAfter)) {
         }
     } catch (const ::Memory::AccessViolation& e) {
-        LogMemoryError(RT_TAG_OS, "__OSUnmaskInterrupts_801a69bc", e);
+        LogMemoryError(RT_TAG_OS, "__OSUnmaskInterrupts_HLE", e);
     }
 
-    OS__RestoreInterrupts_801a65d4(level);
+    OS__RestoreInterrupts(level);
     return previous;
 }
 
 // EXI: early hardware init touches Hollywood registers (0xCD00xxxx). Provide a no-op stub.
-extern "C" uint32_t EXIInit_80168fa0()
+extern "C" uint32_t EXIInit_HLE()
 {
-    RT_LOG(RT_TAG_OS) << "EXIInit_80168fa0 called: skipping MMIO register setup" << std::endl;
+    RT_LOG(RT_TAG_OS) << "EXIInit_HLE called: skipping MMIO register setup" << std::endl;
     return 0;
 }
 
@@ -238,9 +238,9 @@ extern "C" uint32_t EXIInit_80168fa0()
 // Interrupt Controller - Mask/Unmask Hardware Interrupts
 // ----------------------------------------------------------------------------
 
-// SetInterruptMask (0x801a66e0): stub for Hollywood interrupt controller MMIO we don't emulate.
+// SetInterruptMask: stub for Hollywood interrupt controller MMIO we don't emulate.
 // Callers loop on this until it returns 0, so always return 0 to break the loop.
-extern "C" uint32_t SetInterruptMask_801a66e0(uint32_t mask, uint32_t enable)
+extern "C" uint32_t SetInterruptMask_HLE(uint32_t mask, uint32_t enable)
 {
     // Keep the state tracking (useful for debugging)
     static std::atomic<int> call_count{0};
@@ -257,32 +257,32 @@ extern "C" uint32_t SetInterruptMask_801a66e0(uint32_t mask, uint32_t enable)
 
     // Log occasionally
     if (prev_count < 8 || (prev_count & 0x3FF) == 0) {
-        RT_LOG(RT_TAG_OS) << "SetInterruptMask_801a66e0 called: mask=0x" << std::hex << mask << std::dec
+        RT_LOG(RT_TAG_OS) << "SetInterruptMask_HLE called: mask=0x" << std::hex << mask << std::dec
                   << " enable=" << enable
                   << " (forcing return 0 to break loop)" << std::endl;
     }
     return 0;
 }
 
-PPC_NATIVE_OVERRIDE(801A65AC, OS__DisableInterrupts_801a65ac, int32_t, (), ());
-PPC_NATIVE_OVERRIDE(801A65C0, OS__EnableInterrupts_801a65c0, int32_t, (), ());
-PPC_NATIVE_OVERRIDE(801A65D4, OS__RestoreInterrupts_801a65d4, int32_t, (int32_t level), (level));
-PPC_NATIVE_OVERRIDE(801A661C, OS____InterruptInit_801a661c, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8), (r3, r4, r5, r6, r7, r8));
-PPC_NATIVE_OVERRIDE(801A66E0, SetInterruptMask_801a66e0, uint32_t, (uint32_t mask, uint32_t enable), (mask, enable));
-PPC_NATIVE_OVERRIDE(801A00E0, OS__ExceptionInit_801a00e0, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8, uint32_t r20), (r3, r4, r5, r6, r7, r8, r20));
-PPC_NATIVE_OVERRIDE(80168FA0, EXIInit_80168fa0, uint32_t, (), ());
-REGISTER_NATIVE_FUNCTION(0x801A65F8, __OSSetInterruptHandler_801a65f8_hle);
-REGISTER_NATIVE_FUNCTION(0x801A69BC, __OSUnmaskInterrupts_801a69bc_hle);
+PPC_NATIVE_OVERRIDE(OS::DisableInterrupts, OS__DisableInterrupts, int32_t, (), ());
+PPC_NATIVE_OVERRIDE(OS::EnableInterrupts, OS__EnableInterrupts, int32_t, (), ());
+PPC_NATIVE_OVERRIDE(OS::RestoreInterrupts, OS__RestoreInterrupts, int32_t, (int32_t level), (level));
+PPC_NATIVE_OVERRIDE(OS::__InterruptInit, OS____InterruptInit, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8), (r3, r4, r5, r6, r7, r8));
+PPC_NATIVE_OVERRIDE(SetInterruptMask, SetInterruptMask_HLE, uint32_t, (uint32_t mask, uint32_t enable), (mask, enable));
+PPC_NATIVE_OVERRIDE(OS::ExceptionInit, OS__ExceptionInit, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8, uint32_t r20), (r3, r4, r5, r6, r7, r8, r20));
+PPC_NATIVE_OVERRIDE(EXIInit, EXIInit_HLE, uint32_t, (), ());
+REGISTER_NATIVE_FUNCTION(OS::__SetInterruptHandler, __OSSetInterruptHandler_hle);
+REGISTER_NATIVE_FUNCTION(OS::__UnmaskInterrupts, __OSUnmaskInterrupts_hle);
 
-// OS____MaskInterrupts (0x801a693c): stubbed out because its verification loop reads MMIO
+// OS____MaskInterrupts: stubbed out because its verification loop reads MMIO
 // registers we don't emulate, which would spin forever.
-extern "C" uint32_t OS____MaskInterrupts_801a693c(uint32_t mask, uint32_t unmask)
+extern "C" uint32_t OS____MaskInterrupts_HLE(uint32_t mask, uint32_t unmask)
 {
     static std::atomic<int> call_count{0};
     const int count = call_count.fetch_add(1);
     
     if (count < 5) {
-        RT_LOG(RT_TAG_OS) << "OS____MaskInterrupts_801a693c called: mask=0x" << std::hex << mask
+        RT_LOG(RT_TAG_OS) << "OS____MaskInterrupts_HLE called: mask=0x" << std::hex << mask
                   << " unmask=0x" << unmask << std::dec 
                   << " (stubbed to prevent MMIO verification loop)" << std::endl;
     }
@@ -303,19 +303,19 @@ extern "C" uint32_t OS____MaskInterrupts_801a693c(uint32_t mask, uint32_t unmask
     return old_mask;
 }
 
-PPC_NATIVE_OVERRIDE(801A693C, OS____MaskInterrupts_801a693c, uint32_t, (uint32_t mask, uint32_t unmask), (mask, unmask));
+PPC_NATIVE_OVERRIDE(OS::__MaskInterrupts, OS____MaskInterrupts_HLE, uint32_t, (uint32_t mask, uint32_t unmask), (mask, unmask));
 
 // ----------------------------------------------------------------------------
-// EXISelect / EXIDeselect - HLE Stubs (0x801689d0 / 0x80168b00)
+// EXISelect / EXIDeselect - HLE Stubs
 // Real implementation touches MMIO at 0xCD0068xx; stub returns 1 (success).
 // ----------------------------------------------------------------------------
 
-extern "C" uint32_t EXISelect_801689d0(uint32_t channel, uint32_t device, uint32_t frequency)
+extern "C" uint32_t EXISelect_HLE(uint32_t channel, uint32_t device, uint32_t frequency)
 {
     // Log occasionally to avoid spam if polled frequently
     static int log_counter = 0;
     if (log_counter++ < 10) {
-        RT_LOG(RT_TAG_OS) << "EXISelect_801689d0 called: channel=" << channel
+        RT_LOG(RT_TAG_OS) << "EXISelect_HLE called: channel=" << channel
                   << " device=" << device << " freq=" << frequency 
                   << " (stubbed success)" << std::endl;
     }
@@ -337,16 +337,16 @@ extern "C" uint32_t EXISelect_801689d0(uint32_t channel, uint32_t device, uint32
         return 1;                                                         \
     }
 
-EXI_CHANNEL_STUB(EXIDeselect_80168b00, 10, "channel=")
+EXI_CHANNEL_STUB(EXIDeselect_HLE, 10, "channel=")
 
 // Register the functions
-PPC_NATIVE_OVERRIDE(801689D0, EXISelect_801689d0, uint32_t, (uint32_t channel, uint32_t device, uint32_t frequency), (channel, device, frequency));
-PPC_NATIVE_OVERRIDE(80168B00, EXIDeselect_80168b00, uint32_t, (uint32_t channel), (channel));
+PPC_NATIVE_OVERRIDE(RVL::EXISelect, EXISelect_HLE, uint32_t, (uint32_t channel, uint32_t device, uint32_t frequency), (channel, device, frequency));
+PPC_NATIVE_OVERRIDE(RVL::EXIDeselect, EXIDeselect_HLE, uint32_t, (uint32_t channel), (channel));
 
 // ----------------------------------------------------------------------------
-// SetExiInterruptMask (0x80167e78): stubbed no-op, our fake EXI devices need no interrupt masking.
+// SetExiInterruptMask: stubbed no-op, our fake EXI devices need no interrupt masking.
 // ----------------------------------------------------------------------------
-extern "C" void SetExiInterruptMask_80167e78(uint32_t channel, uint32_t exi_struct_ptr)
+extern "C" void SetExiInterruptMask_HLE(uint32_t channel, uint32_t exi_struct_ptr)
 {
     // channel: r3 (0, 1, 2)
     // exi_struct_ptr: r4
@@ -355,17 +355,16 @@ extern "C" void SetExiInterruptMask_80167e78(uint32_t channel, uint32_t exi_stru
 }
 
 // Register the function
-PPC_NATIVE_OVERRIDE_VOID(80167E78, SetExiInterruptMask_80167e78, (uint32_t channel, uint32_t exi_struct_ptr), (channel, exi_struct_ptr));
+PPC_NATIVE_OVERRIDE_VOID(SetExiInterruptMask, SetExiInterruptMask_HLE, (uint32_t channel, uint32_t exi_struct_ptr), (channel, exi_struct_ptr));
 
 // ----------------------------------------------------------------------------
 // EXI Transaction Stubs (Imm, Dma, Sync, Unlock)
 // ----------------------------------------------------------------------------
 
 // RVL__EXIImm / EXIImm
-// Address: 0x80167f68
 // Behavior: Performs an Immediate transfer (1-4 bytes) over EXI.
 //           Stub: Return 1 (success). If it's a read, we clear the buffer.
-extern "C" uint32_t EXIImm_80167f68(uint32_t channel, uint32_t buffer, uint32_t length, uint32_t type, uint32_t callback)
+extern "C" uint32_t EXIImm_HLE(uint32_t channel, uint32_t buffer, uint32_t length, uint32_t type, uint32_t callback)
 {
     // type: 0=Read, 1=Write, 2=RW
     // If reading, clear the destination buffer to 0 to be safe.
@@ -382,41 +381,38 @@ extern "C" uint32_t EXIImm_80167f68(uint32_t channel, uint32_t buffer, uint32_t 
     // Log only occasionally
     static int log_count = 0;
     if (log_count++ < 5) {
-        RT_LOG(RT_TAG_OS) << "EXIImm_80167f68 called: chan=" << channel << " len=" << length << " type=" << type << " (stubbed success)" << std::endl;
+        RT_LOG(RT_TAG_OS) << "EXIImm_HLE called: chan=" << channel << " len=" << length << " type=" << type << " (stubbed success)" << std::endl;
     }
     return 1; // Success
 }
 
 // RVL__EXIDma / EXIDma
-// Address: 0x80168288
 // Behavior: Performs a DMA transfer over EXI.
 //           Stub: Return 1 (success).
-extern "C" uint32_t EXIDma_80168288(uint32_t channel, uint32_t buffer, uint32_t length, uint32_t type, uint32_t callback)
+extern "C" uint32_t EXIDma_HLE(uint32_t channel, uint32_t buffer, uint32_t length, uint32_t type, uint32_t callback)
 {
     static int log_count = 0;
     if (log_count++ < 5) {
-        RT_LOG(RT_TAG_OS) << "EXIDma_80168288 called: chan=" << channel << " len=" << length << " (stubbed success)" << std::endl;
+        RT_LOG(RT_TAG_OS) << "EXIDma_HLE called: chan=" << channel << " len=" << length << " (stubbed success)" << std::endl;
     }
     return 1; // Success
 }
 
 // RVL__EXISync / EXISync
-// Address: 0x80168380
 // Behavior: Waits for the current EXI transfer to complete.
 //           Stub: Return 1 (success) immediately.
-EXI_CHANNEL_STUB(EXISync_80168380, 5, "chan=")
+EXI_CHANNEL_STUB(EXISync_HLE, 5, "chan=")
 
 // RVL__EXIUnlock / EXIUnlock
-// Address: 0x80169260
 // Behavior: Unlocks the EXI channel and triggers any pending callbacks.
 //           Stub: Return 1 (success) to bypass internal callback logic that causes the 0x0 crash.
-EXI_CHANNEL_STUB(EXIUnlock_80169260, 5, "chan=")
+EXI_CHANNEL_STUB(EXIUnlock_HLE, 5, "chan=")
 
 // ----------------------------------------------------------------------------
-// OSSetPowerCallback (0x801AB75C): sets the power-button callback pointer in the SDA (r13);
+// OSSetPowerCallback: sets the power-button callback pointer in the SDA (r13);
 // the real STM/IOS registration is stubbed.
 // ----------------------------------------------------------------------------
-extern "C" uint32_t OSSetPowerCallback_801ab75c(CpuContext* ctx)
+extern "C" uint32_t OSSetPowerCallback_HLE(CpuContext* ctx)
 {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     if (!cpu) return 0;
@@ -425,15 +421,15 @@ extern "C" uint32_t OSSetPowerCallback_801ab75c(CpuContext* ctx)
 
     // The SDK's default power callback, the registered callback pointer and the
     // "event handler registered" flag.
-    const uint32_t kDefaultCallbackAddr = MKW_GADDR(801ABC0C);
-    const uint32_t kCallbackPtrAddr = MKW_GADDR(80386948);
-    const uint32_t kHandlerActiveAddr = MKW_GADDR(80386940);
+    const uint32_t kDefaultCallbackAddr = GUEST_ADDRESS(OS::__DefaultPowerCallback);
+    const uint32_t kCallbackPtrAddr = GUEST_ADDRESS(STM::sPowerCallback);
+    const uint32_t kHandlerActiveAddr = GUEST_ADDRESS(STM::sHandlerActive);
 
-    RT_LOG(RT_TAG_OS) << "OSSetPowerCallback_801ab75c called: newCB=0x"
+    RT_LOG(RT_TAG_OS) << "OSSetPowerCallback_HLE called: newCB=0x"
               << std::hex << newCallback << std::dec << std::endl;
 
     // 1. Disable Interrupts (Preserve atomicity as per SDK)
-    int32_t oldLevel = OS__DisableInterrupts_801a65ac();
+    int32_t oldLevel = OS__DisableInterrupts();
 
     uint32_t oldCallback = kDefaultCallbackAddr;
 
@@ -460,7 +456,7 @@ extern "C" uint32_t OSSetPowerCallback_801ab75c(CpuContext* ctx)
     }
 
     // 5. Restore Interrupts
-    OS__RestoreInterrupts_801a65d4(oldLevel);
+    OS__RestoreInterrupts(oldLevel);
 
     // 6. Return logic: If old callback was default, return NULL. Otherwise return old address.
     if (oldCallback == kDefaultCallbackAddr) {
@@ -470,58 +466,58 @@ extern "C" uint32_t OSSetPowerCallback_801ab75c(CpuContext* ctx)
 }
 
 // Register the function
-PPC_NATIVE_OVERRIDE(801AB75C, OSSetPowerCallback_801ab75c, uint32_t, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE(OS::SetPowerCallback, OSSetPowerCallback_HLE, uint32_t, (CpuContext* ctx), (ctx));
 
-PPC_NATIVE_OVERRIDE(80167F68, EXIImm_80167f68, uint32_t, (uint32_t channel, uint32_t buffer, uint32_t length, uint32_t type, uint32_t callback), (channel, buffer, length, type, callback));
-PPC_NATIVE_OVERRIDE(80168288, EXIDma_80168288, uint32_t, (uint32_t channel, uint32_t buffer, uint32_t length, uint32_t type, uint32_t callback), (channel, buffer, length, type, callback));
-PPC_NATIVE_OVERRIDE(80168380, EXISync_80168380, uint32_t, (uint32_t channel), (channel));
-PPC_NATIVE_OVERRIDE(80169260, EXIUnlock_80169260, uint32_t, (uint32_t channel), (channel));
+PPC_NATIVE_OVERRIDE(RVL::EXIImm, EXIImm_HLE, uint32_t, (uint32_t channel, uint32_t buffer, uint32_t length, uint32_t type, uint32_t callback), (channel, buffer, length, type, callback));
+PPC_NATIVE_OVERRIDE(RVL::EXIDma, EXIDma_HLE, uint32_t, (uint32_t channel, uint32_t buffer, uint32_t length, uint32_t type, uint32_t callback), (channel, buffer, length, type, callback));
+PPC_NATIVE_OVERRIDE(RVL::EXISync, EXISync_HLE, uint32_t, (uint32_t channel), (channel));
+PPC_NATIVE_OVERRIDE(RVL::EXIUnlock, EXIUnlock_HLE, uint32_t, (uint32_t channel), (channel));
 
 // ----------------------------------------------------------------------------
-// IPC Register Access Stubs (0x80193020 write / 0x80193010 read): Broadway-IOS MMIO,
+// IPC Register Access Stubs: Broadway-IOS MMIO,
 // unmapped here, so abort loudly instead of crashing silently.
 // ----------------------------------------------------------------------------
 
-extern "C" void IPCWriteReg_80193020(uint32_t index, uint32_t value)
+extern "C" void IPCWriteReg_HLE(uint32_t index, uint32_t value)
 {
     // index: Register index (0=Command, 1=Result, 2=Control, etc.)
     // value: 32-bit value to write
     // CRASH: We need to identify callers and stub them at a higher level
-    RT_LOG(RT_TAG_OS) << "IPCWriteReg_80193020 called: idx=" << index
+    RT_LOG(RT_TAG_OS) << "IPCWriteReg_HLE called: idx=" << index
               << " val=0x" << std::hex << value << std::dec << std::endl;
     RT_LOG(RT_TAG_OS) << "IPC hardware access detected - stub the caller instead!" << std::endl;
     std::fflush(stderr);
     std::abort();
 }
 
-extern "C" uint32_t IPCReadReg_80193010(uint32_t index)
+extern "C" uint32_t IPCReadReg_HLE(uint32_t index)
 {
     // index: Register index
     // CRASH: We need to identify callers and stub them at a higher level
-    RT_LOG(RT_TAG_OS) << "IPCReadReg_80193010 called: idx=" << index << std::endl;
+    RT_LOG(RT_TAG_OS) << "IPCReadReg_HLE called: idx=" << index << std::endl;
     RT_LOG(RT_TAG_OS) << "IPC hardware access detected - stub the caller instead!" << std::endl;
     std::fflush(stderr);
     std::abort();
 }
 
 // Register the functions
-PPC_NATIVE_OVERRIDE_VOID(80193020, IPCWriteReg_80193020, (uint32_t index, uint32_t value), (index, value));
-PPC_NATIVE_OVERRIDE(80193010, IPCReadReg_80193010, uint32_t, (uint32_t index), (index));
+PPC_NATIVE_OVERRIDE_VOID(IPCWriteReg, IPCWriteReg_HLE, (uint32_t index, uint32_t value), (index, value));
+PPC_NATIVE_OVERRIDE(IPCReadReg, IPCReadReg_HLE, uint32_t, (uint32_t index), (index));
 
 // ----------------------------------------------------------------------------
-// IPCCltInit (0x80193478): hardware parts (interrupt handler, MMIO) are stubbed, but we still
-// call translated IPCInit (0x80192F7C) to init the IPC buffer globals; skip it and
+// IPCCltInit: hardware parts (interrupt handler, MMIO) are stubbed, but we still
+// call translated IPCInit to init the IPC buffer globals; skip it and
 // IPCGetBufferLo/Hi return 0, so ISFS_OpenLib fails with "APP ERROR: Not enough IPC arena".
 // ----------------------------------------------------------------------------
-extern "C" int32_t IPCCltInit_80193478(CpuContext* ctx)
+extern "C" int32_t IPCCltInit_HLE(CpuContext* ctx)
 {
-    RT_LOG(RT_TAG_OS) << "IPCCltInit_80193478 called: calling IPCInit for buffer setup" << std::endl;
+    RT_LOG(RT_TAG_OS) << "IPCCltInit_HLE called: calling IPCInit for buffer setup" << std::endl;
     
-    // Sets 0x803867EC/F0/E8 (IPC buffer lo/hi + init flag) from __OSGetIPCBufferLo/Hi.
-    InvokeIndirectCpu(MKW_GADDR(80192F7C), ctx);
+    // Sets the IPC buffer lo/hi and init flag from __OSGetIPCBufferLo/Hi.
+    InvokeIndirectCpu(GUEST_ADDRESS(IPCInit), ctx);
 
     // Advance the buffer lo pointer by 0x1000 (iosHeap size), matching real IPCCltInit.
-    const uint32_t kIpcBufferLoGlobal = MKW_GADDR(803867EC);
+    const uint32_t kIpcBufferLoGlobal = GUEST_ADDRESS(IPC::sBufferLo);
     uint32_t bufferLo = Memory::Read32(kIpcBufferLoGlobal);
     uint32_t newBufLo = bufferLo + 0x1000; // Advance by 4KB for iosHeap
     Memory::Write32(kIpcBufferLoGlobal, newBufLo);
@@ -533,4 +529,4 @@ extern "C" int32_t IPCCltInit_80193478(CpuContext* ctx)
     return 0; // Success
 }
 
-PPC_NATIVE_OVERRIDE(80193478, IPCCltInit_80193478, int32_t, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE(IPCCltInit, IPCCltInit_HLE, int32_t, (CpuContext* ctx), (ctx));

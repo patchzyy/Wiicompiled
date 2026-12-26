@@ -110,36 +110,36 @@ void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size) {
 // Display Copy Source/Destination
 // ============================================================================
 
-extern "C" void GX__SetDispCopySrc_8016f438(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
-    GX_DEFER_CALL(GX__SetDispCopySrc_8016f438, l, t, w, h);
+extern "C" void GX__SetDispCopySrc(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
+    GX_DEFER_CALL(GX__SetDispCopySrc, l, t, w, h);
     GXSetDispCopySrc((u16)l, (u16)t, (u16)w, (u16)h);
 }
-PPC_NATIVE_OVERRIDE_VOID(8016f438, GX__SetDispCopySrc_8016f438, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
+PPC_NATIVE_OVERRIDE_VOID(GX::SetDispCopySrc, GX__SetDispCopySrc, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
 
-extern "C" void GX__SetDispCopyDst_8016f4b8(uint32_t w, uint32_t h) {
+extern "C" void GX__SetDispCopyDst(uint32_t w, uint32_t h) {
     GxWorker::Run([w, h] { GXSetDispCopyDst((u16)w, (u16)h); });
 }
-PPC_NATIVE_OVERRIDE_VOID(8016f4b8, GX__SetDispCopyDst_8016f4b8, (uint32_t w, uint32_t h), (w, h));
+PPC_NATIVE_OVERRIDE_VOID(GX::SetDispCopyDst, GX__SetDispCopyDst, (uint32_t w, uint32_t h), (w, h));
 
 // ============================================================================
 // Texture Copy Source/Destination
 // ============================================================================
 
-extern "C" void GX__SetTexCopySrc_8016f478(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
+extern "C" void GX__SetTexCopySrc(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
     GxWorker::Run([l, t, w, h] { GXSetTexCopySrc((u16)l, (u16)t, (u16)w, (u16)h); });
     g_texCopyState.srcLeft=(u16)l; g_texCopyState.srcTop=(u16)t;
     g_texCopyState.srcWidth=(u16)w; g_texCopyState.srcHeight=(u16)h;
 }
-PPC_NATIVE_OVERRIDE_VOID(8016f478, GX__SetTexCopySrc_8016f478, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
+PPC_NATIVE_OVERRIDE_VOID(GX::SetTexCopySrc, GX__SetTexCopySrc, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
 
-extern "C" void GX__SetTexCopyDst_8016f4dc(uint32_t w, uint32_t h, uint32_t f, uint32_t m) {
+extern "C" void GX__SetTexCopyDst(uint32_t w, uint32_t h, uint32_t f, uint32_t m) {
     GxWorker::Run([w, h, f, m] { GXSetTexCopyDst((u16)w, (u16)h, (GXTexFmt)f, (GXBool)m); });
     g_texCopyState.dstWidth=(u16)w; g_texCopyState.dstHeight=(u16)h;
     g_texCopyState.dstFormat=f; g_texCopyState.dstMipmap=m;
 }
-PPC_NATIVE_OVERRIDE_VOID(8016f4dc, GX__SetTexCopyDst_8016f4dc, (uint32_t w, uint32_t h, uint32_t f, uint32_t m), (w, h, f, m));
+PPC_NATIVE_OVERRIDE_VOID(GX::SetTexCopyDst, GX__SetTexCopyDst, (uint32_t w, uint32_t h, uint32_t f, uint32_t m), (w, h, f, m));
 
-extern "C" void GX__SetCopyFilter_8016fa40(uint32_t aa, uint32_t spa, uint32_t vf, uint32_t vfa) {
+extern "C" void GX__SetCopyFilter(uint32_t aa, uint32_t spa, uint32_t vf, uint32_t vfa) {
     uint8_t sp[12][2]={}, vfb[7]={};
     if(spa) std::memcpy(sp, GuestToHostPtr(spa, 24), 24);
     if(vfa) std::memcpy(vfb, GuestToHostPtr(vfa, 7), 7);
@@ -151,18 +151,18 @@ extern "C" void GX__SetCopyFilter_8016fa40(uint32_t aa, uint32_t spa, uint32_t v
         GXSetCopyFilter((GXBool)aa, reinterpret_cast<u8(*)[2]>(spCopy.data()), (GXBool)vf, vfCopy.data());
     });
 }
-PPC_NATIVE_OVERRIDE_VOID(8016fa40, GX__SetCopyFilter_8016fa40, (uint32_t aa, uint32_t spa, uint32_t vf, uint32_t vfa), (aa, spa, vf, vfa));
+PPC_NATIVE_OVERRIDE_VOID(GX::SetCopyFilter, GX__SetCopyFilter, (uint32_t aa, uint32_t spa, uint32_t vf, uint32_t vfa), (aa, spa, vf, vfa));
 
-extern "C" void GX__SetDispCopyGamma_8016fc24(uint32_t g) {
+extern "C" void GX__SetDispCopyGamma(uint32_t g) {
     GxWorker::Run([g] { GXSetDispCopyGamma((GXGamma)g); });
 }
-PPC_NATIVE_OVERRIDE_VOID(8016fc24, GX__SetDispCopyGamma_8016fc24, (uint32_t g), (g));
+PPC_NATIVE_OVERRIDE_VOID(GX::SetDispCopyGamma, GX__SetDispCopyGamma, (uint32_t g), (g));
 
 // ============================================================================
 // Copy Execution
 // ============================================================================
 
-extern "C" void GX__CopyDisp_8016fc38(uint32_t da, uint32_t c) {
+extern "C" void GX__CopyDisp(uint32_t da, uint32_t c) {
     EnsureAuroraFrameActive();
     if (GxWorker::ShouldDefer()) {
         // The copy is ordered with draws in Aurora's FIFO; frame end drains it.
@@ -182,7 +182,7 @@ extern "C" void GX__CopyDisp_8016fc38(uint32_t da, uint32_t c) {
     VI_HLE_PresentFrame(/*presentedXfb=*/true, /*paceToRetrace=*/true);
 }
 
-PPC_NATIVE_OVERRIDE_VOID(8016fc38, GX__CopyDisp_8016fc38, (uint32_t da, uint32_t c), (da, c));
+PPC_NATIVE_OVERRIDE_VOID(GX::CopyDisp, GX__CopyDisp, (uint32_t da, uint32_t c), (da, c));
 
 
 namespace {
@@ -204,7 +204,7 @@ void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy) {
 }
 } // namespace
 
-extern "C" void GX__CopyTex_8016fd74(uint32_t da, uint32_t c) {
+extern "C" void GX__CopyTex(uint32_t da, uint32_t c) {
     // Begin the frame first so a deferred begin reaches the worker before the copy.
     EnsureAuroraFrameActive();
     // Nothing on the game thread reads the copy back, so it is recorded like a draw: the worker
@@ -214,4 +214,4 @@ extern "C" void GX__CopyTex_8016fd74(uint32_t da, uint32_t c) {
     const TexCopyState copy = g_texCopyState;
     GxWorker::Run([da, c, copy] { ExecuteCopyTex(da, c, copy); });
 }
-PPC_NATIVE_OVERRIDE_VOID(8016fd74, GX__CopyTex_8016fd74, (uint32_t da, uint32_t c), (da, c));
+PPC_NATIVE_OVERRIDE_VOID(GX::CopyTex, GX__CopyTex, (uint32_t da, uint32_t c), (da, c));

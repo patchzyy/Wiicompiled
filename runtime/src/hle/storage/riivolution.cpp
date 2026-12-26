@@ -6,7 +6,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "hle/storage/riivolution.h"
-#include "guest_abi/guest_region.h"
+#include "game_info.h"
+#include "guest_abi/guest_symbols.h"
 
 #include "hle/riivolution_contract.h"
 #include "hle/runtime_parse_helpers.h"
@@ -49,7 +50,7 @@ std::optional<std::string> RiivoReadFile(const fs::path& path) {
 
 // Six-character game ID from guest low memory, falling back to the translated game's.
 std::string RiivoGameId() {
-    const uint32_t code = RuntimeHle::CurrentGameCode(::GuestRegion::CurrentFacts().gameCode);
+    const uint32_t code = RuntimeHle::CurrentGameCode(kGame.Code());
     std::string id(6, '\0');
     id[0] = static_cast<char>((code >> 24) & 0xffu);
     id[1] = static_cast<char>((code >> 16) & 0xffu);

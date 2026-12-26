@@ -21,83 +21,67 @@ public static class RuntimeNativeGuestEffectAnalyzer
 {
     private static readonly Regex StubRegex = GeneratedMarkers.NativeOverrideSignaturePattern();
     private static readonly Regex RegistrationRegex = GeneratedMarkers.NativeFunctionRegistrationPattern();
-    private static readonly Regex FatalRegex = GeneratedMarkers.FatalStubPattern();
 
-    public static RuntimeNativeGuestEffectSet AnalyzeDirectory(string directory)
+    public static IReadOnlyDictionary<string, (GuestAbiContract Contract, bool IsPrecise)> AnalyzeDirectory(string directory)
         => AnalyzeSources(NativeSourceParsing.ReadDirectory(directory));
 
-    internal static RuntimeNativeGuestEffectSet AnalyzeSources(
+    internal static IReadOnlyDictionary<string, (GuestAbiContract Contract, bool IsPrecise)> AnalyzeSources(
         IReadOnlyList<NativeSourceFile> sources)
     {
-        var contracts = new Dictionary<uint, GuestAbiContract>();
-        var precise = new HashSet<uint>();
-        var conservative = new HashSet<uint>();
+        var effects = new Dictionary<string, (GuestAbiContract Contract, bool IsPrecise)>(StringComparer.Ordinal);
 
         foreach (var sourceFile in sources)
         {
             var source = sourceFile.Content;
-            var stubAddresses = new HashSet<uint>();
+            var overrides = new HashSet<string>(StringComparer.Ordinal);
             foreach (Match match in StubRegex.Matches(source))
             {
-                var address = ParseAddress(match.Groups["address"].Value);
-                stubAddresses.Add(address);
+                var guest = match.Groups["guest"].Value;
+                overrides.Add(guest);
                 var symbol = match.Groups["symbol"].Value;
                 var tail = match.Groups["tail"].Value;
                 var isVoid = match.Groups["void"].Success;
                 if (TryParseStubTail(tail, isVoid, out var returnType, out var arguments) &&
                     TryAnalyzeRegisteredFunction(source, symbol, returnType, arguments, out var contract))
                 {
-                    Add(address, contract, !contract.HasFullSynchronizationFence);
+                    Add(guest, contract, !contract.HasFullSynchronizationFence);
                 }
                 else
                 {
-                    Add(address, CompleteContextContract(), false);
+                    Add(guest, CompleteContextContract(), false);
                 }
             }
 
             foreach (Match match in RegistrationRegex.Matches(source))
             {
-                var address = ParseAddress(match.Groups["address"].Value);
-                if (stubAddresses.Contains(address))
+                var guest = match.Groups["guest"].Value;
+                if (overrides.Contains(guest))
                     continue;
                 var symbol = match.Groups["symbol"].Value;
                 if (TryExtractFunction(source, symbol, out var definition) &&
                     TryAnalyzeRegisteredFunction(source, symbol, definition.ReturnRepresentation, definition.Arguments, out var contract))
                 {
-                    Add(address, contract, !contract.HasFullSynchronizationFence);
+                    Add(guest, contract, !contract.HasFullSynchronizationFence);
                 }
                 else
                 {
-                    Add(address, CompleteContextContract(), false);
+                    Add(guest, CompleteContextContract(), false);
                 }
             }
-
-            foreach (Match match in FatalRegex.Matches(source))
-                Add(ParseAddress(match.Groups["address"].Value), CompleteContextContract(), false);
         }
 
-        return new RuntimeNativeGuestEffectSet(contracts, precise, conservative);
+        return effects;
 
-        void Add(uint address, GuestAbiContract contract, bool isPrecise)
+        void Add(string guest, GuestAbiContract contract, bool isPrecise)
         {
-            // Multiple registrations for one address are safe only at the
+            // Multiple registrations for one function are safe only at the
             // intersection of their precision. A conservative contender wins.
-            if (contracts.TryGetValue(address, out var previous))
+            if (effects.TryGetValue(guest, out var previous))
             {
-                contract = MergeAlternativeContracts(previous, contract);
-                isPrecise = precise.Contains(address) && isPrecise && !contract.HasFullSynchronizationFence;
+                contract = MergeAlternativeContracts(previous.Contract, contract);
+                isPrecise = previous.IsPrecise && isPrecise && !contract.HasFullSynchronizationFence;
             }
-            contracts[address] = contract;
-            if (isPrecise)
-            {
-                precise.Add(address);
-                conservative.Remove(address);
-            }
-            else
-            {
-                precise.Remove(address);
-                conservative.Add(address);
-            }
+            effects[guest] = (contract, isPrecise);
         }
     }
 
@@ -252,7 +236,7 @@ public static class RuntimeNativeGuestEffectAnalyzer
         var flags = GuestCallBoundaryFlags.None;
         // A typed stub's contract comes from its C++ signature alone, so a body that reaches for
         // CpuContext can touch architectural state the signature never mentions. Real case:
-        // 0x801AAD7C (__OSGetSystemTime) is `uint32_t (...)` but writes r3 and r4 via
+        // __OSGetSystemTime is `uint32_t (...)` but writes r3 and r4 via
         // CurrentCpuContext(); a narrowed boundary left r4 stale and wedged RFL's loader.
         if (Regex.IsMatch(body,
                 @"\b(CurrentCpuContext|TryGetCpuContext|GetPersistentCpuContext|CpuContextScope)\b",
@@ -366,7 +350,4 @@ public static class RuntimeNativeGuestEffectAnalyzer
         }
         return -1;
     }
-
-    private static uint ParseAddress(string value) => GuestTargetParser.ParseHexAddress(value);
-
 }

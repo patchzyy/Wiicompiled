@@ -8,7 +8,6 @@
 #include <cstdio>
 #include <vector>
 
-extern "C" const uint8_t kMkwGuestRegion = 0;
 
 template <> struct KnownTypedNativeCpuCall<0x80001100u> {
     static constexpr bool kPure = true;

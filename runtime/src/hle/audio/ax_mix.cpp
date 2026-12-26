@@ -1479,13 +1479,13 @@ void InitForAXOut(CpuContext* ctx) {
     Memory::Write32(g_axTaskPtr + 0x34u, kAxRequestCallback);
     // __AXOutInitDSP's ucode length and DSP init/resume vectors, then its two flags.
     (void)ctx;
-    Memory::Write32(g_axTaskPtr + 0x10u, Memory::Read16(MKW_GADDR(80385804)));
-    Memory::Write16(g_axTaskPtr + 0x24u, Memory::Read16(MKW_GADDR(80385800)));
-    Memory::Write16(g_axTaskPtr + 0x26u, Memory::Read16(MKW_GADDR(80385802)));
+    Memory::Write32(g_axTaskPtr + 0x10u, Memory::Read16(GUEST_ADDRESS(AX::sDspIramLength)));
+    Memory::Write16(g_axTaskPtr + 0x24u, Memory::Read16(GUEST_ADDRESS(AX::sDspInitVector)));
+    Memory::Write16(g_axTaskPtr + 0x26u, Memory::Read16(GUEST_ADDRESS(AX::sDspResumeVector)));
     Instance().ConfigureFromTask(g_axTaskPtr);
     LinkSingleDspTask(g_axTaskPtr);
-    Memory::Write32(MKW_GADDR(80386528), 1);
-    Memory::Write32(MKW_GADDR(80386524), 0);
+    Memory::Write32(GUEST_ADDRESS(AX::sDspTaskReady), 1);
+    Memory::Write32(GUEST_ADDRESS(AX::sDspTaskDone), 0);
 }
 
 void Stop() {

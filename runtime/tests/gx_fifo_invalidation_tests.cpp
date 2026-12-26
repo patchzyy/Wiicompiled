@@ -18,7 +18,6 @@ std::vector<std::pair<uint32_t, uint32_t>> g_deferredWrites;
 }
 
 // Host seams; the runtime parser and Aurora encoder/decoder are linked unchanged.
-extern "C" const uint8_t kMkwGuestRegion = 0;
 GxDisplayListState g_dlRecordState;
 std::atomic_bool g_auroraFrameActive{false};
 std::atomic_bool g_auroraFrameHadWork{false};
@@ -60,10 +59,10 @@ void WriteDisplayListData(uint32_t value, uint32_t size) {
         ++g_dlRecordState.count;
     }
 }
-extern "C" void GX__CallDisplayList_80172f64(uint32_t address, uint32_t size) {
+extern "C" void GX__CallDisplayList(uint32_t address, uint32_t size) {
     GXCallDisplayList(GuestToHostPtr(address, size), size);
 }
-void GxCallDisplayListFromFifo(uint32_t address, uint32_t size) { GX__CallDisplayList_80172f64(address, size); }
+void GxCallDisplayListFromFifo(uint32_t address, uint32_t size) { GX__CallDisplayList(address, size); }
 
 extern void GxWorkerReplayFifoBurst(const uint8_t* bytes, uint32_t size);
 

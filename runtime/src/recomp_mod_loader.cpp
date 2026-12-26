@@ -1,5 +1,5 @@
 #include "recomp_mod_loader.h"
-#include "guest_abi/guest_region.h"
+#include "guest_abi/guest_symbols.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -199,8 +199,8 @@ bool IsKnownBaseRelLoaderWrite(const ExecutableRange& range) {
 
     // The game copies and relocates REL sections before executing them. Those
     // writes are normal loading/linking, not runtime code patches.
-    return (cpu->lr >= MKW_GADDR(8000A000) && cpu->lr < MKW_GADDR(8000A400)) ||
-           (cpu->lr >= MKW_GADDR(801A6000) && cpu->lr < MKW_GADDR(801A7000));
+    return (cpu->lr >= GUEST_ADDRESS(ModuleLinker::Create) && cpu->lr < GUEST_ADDRESS(ModuleLinker::Report)) ||
+           (cpu->lr >= GUEST_ADDRESS(OS::NotifyLink) && cpu->lr < GUEST_ADDRESS(Link));
 }
 
 } // namespace

@@ -18,14 +18,13 @@
 #include <unordered_map>
 #include <unordered_set>
 
-extern "C" void OSExitThread_HLE_801aa0f0(CpuContext*);
-extern "C" void OSCancelThread_HLE_801aa1d4(CpuContext*);
-extern "C" void OSJoinThread_HLE_801aa3ac(CpuContext*);
+extern "C" void OSExitThread_HLE(CpuContext*);
+extern "C" void OSCancelThread_HLE(CpuContext*);
+extern "C" void OSJoinThread_HLE(CpuContext*);
 void NandQueueIosCallback(uint32_t, int32_t, uint32_t);
 bool NandProcessPendingCallbacks(CpuContext*, int);
 void LogNandError(const char*, const char*, ...) { std::abort(); }
 
-extern "C" const uint8_t kMkwGuestRegion = 0;
 extern "C" uint32_t PPC_Cntlzw(uint32_t value) { return PPC_CntlzwInline(value); }
 
 namespace {
@@ -136,7 +135,7 @@ void UnlockAll(CpuContext* cpu)
         Memory::Write32(mutex + kMutexOwnerOffset, 0);
         Memory::Write32(mutex + kMutexCountOffset, 0);
         cpu->gpr[3] = mutex;
-        OSWakeupThread_HLE_801aaaa4(cpu);
+        OSWakeupThread_HLE(cpu);
         mutex = next;
     }
     Memory::Write32(thread + kThreadMutexQueueOffset, 0);
@@ -228,7 +227,7 @@ void TestHostCall(bool cancel)
     g_releaseCall.store(true);
     if (cancel) {
         g_cpu.gpr[3] = kWorker;
-        OSCancelThread_HLE_801aa1d4(&g_cpu);
+        OSCancelThread_HLE(&g_cpu);
         CHECK(g_stage == 0);
     } else {
         while (!g_stage) {
@@ -258,7 +257,7 @@ void ScratchWorker(CpuContext* cpu)
         scratch.gpr[29] = 0xcafe0029;
         scratch.fpscr = 0;
         CpuContextScope scope(&scratch);
-        OS__DisableInterrupts_801a65ac();
+        OS__DisableInterrupts();
         Switch(kMain, &scratch);
         CHECK(TryGetCpuContext() == &scratch);
         CHECK(scratch.gpr[29] == 0xcafe0029);
@@ -288,7 +287,7 @@ void TestNestedScratch()
             inner.gpr[29] = 0xbbbb0029;
             inner.fpscr = 0;
             CpuContextScope innerScope(&inner);
-            OS__DisableInterrupts_801a65ac();
+            OS__DisableInterrupts();
             Switch(kWorker, &inner);
             CHECK(TryGetCpuContext() == &inner);
             CHECK(inner.gpr[29] == 0xbbbb0029);
@@ -304,7 +303,7 @@ void TestNestedScratch()
     }
     CHECK(TryGetCpuContext() == &g_cpu);
     CHECK(!g_mkwHostNiActive);
-    OS__RestoreInterrupts_801a65d4(1);
+    OS__RestoreInterrupts(1);
     Enqueue(kMain);
     Switch(kWorker, &g_cpu);
     CHECK(TryGetCpuContext() == &g_cpu);
@@ -397,7 +396,7 @@ void TestExitSchedulingAndCleanup()
     CHECK(g_liveStacks.empty());
     g_cpu.gpr[3] = kWorker;
     g_cpu.gpr[4] = kOutput;
-    OSJoinThread_HLE_801aa3ac(&g_cpu);
+    OSJoinThread_HLE(&g_cpu);
     CHECK(g_cpu.gpr[3] == 1);
     CHECK(Memory::Read32(kOutput) == kExitValue);
     CHECK(Memory::Read16(kWorker + kThreadStateOffset) == 0);
@@ -468,7 +467,7 @@ void TestCancelOtherPreemptsDuringCleanup()
     Memory::Write32(kWorker + kThreadExitValueOffset, 0x5678);
     g_stage = 1;
     g_cpu.gpr[3] = kWorker;
-    OSCancelThread_HLE_801aa1d4(&g_cpu);
+    OSCancelThread_HLE(&g_cpu);
     CHECK(g_stage == 2);
     CHECK(g_unlockCalls == 2);
     CHECK(Memory::Read32(kSecondMutex + kMutexOwnerOffset) == 0);
@@ -485,7 +484,7 @@ void TestCancelOtherPreemptsDuringCleanup()
 void ExplicitExit(CpuContext* cpu)
 {
     cpu->gpr[3] = kExitValue;
-    OSExitThread_HLE_801aa0f0(cpu);
+    OSExitThread_HLE(cpu);
     CHECK(false);
 }
 
@@ -520,7 +519,7 @@ void TestInactiveReplacementAndCancel()
     CHECK(g_liveStacks.size() == 1);
     Memory::Write32(kSchedulerIdleFlagAddr, 3);
     g_cpu.gpr[3] = kWorker;
-    OSCancelThread_HLE_801aa1d4(&g_cpu);
+    OSCancelThread_HLE(&g_cpu);
     CHECK(g_destroyed == before + 2);
     CHECK(g_liveStacks.empty());
     CHECK(Manager::IsTerminated(kWorker));
@@ -535,7 +534,7 @@ void ExitInsideCallback(CpuContext* cpu)
     scratch.gpr[29] = 0xdead0029;
     scratch.gpr[3] = kExitValue;
     CpuContextScope scope(&scratch);
-    OSExitThread_HLE_801aa0f0(&scratch);
+    OSExitThread_HLE(&scratch);
     CHECK(false);
 }
 
@@ -700,7 +699,7 @@ void TestDirectSchedulerYield()
     Fixture fixture;
     Register(0x8024373c, DeferredEntry);
     Create(kWorker, 0x8024373c, kObject, 3);
-    OS__DisableInterrupts_801a65ac();
+    OS__DisableInterrupts();
     Switch(kWorker, &g_cpu);
     CHECK(g_stage == 0);
     CHECK(TryGetCpuContext() == &g_cpu);
@@ -727,7 +726,7 @@ void DisabledSchedulerEntry(CpuContext* cpu)
 void DisabledSchedulerExplicitEntry(CpuContext* cpu)
 {
     DisabledSchedulerEntry(cpu);
-    OSExitThread_HLE_801aa0f0(cpu);
+    OSExitThread_HLE(cpu);
 }
 
 void TestDisabledSchedulerFallback(bool explicitExit)
@@ -877,7 +876,7 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t address, uint32_t size)
 
 bool OS_HLE_InterruptsEnabled() noexcept { return g_interrupts_enabled.load(); }
 void OS_HLE_RestoreInterruptMirror(bool enabled) noexcept { g_interrupts_enabled.store(enabled); }
-extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level)
+extern "C" int32_t OS__RestoreInterrupts(int32_t level)
 {
     const bool previous = g_interrupts_enabled.exchange(level != 0);
     const uint32_t current = Memory::Read32(kOSCurrentContextAddr);
@@ -887,19 +886,19 @@ extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level)
     }
     return previous ? 1 : 0;
 }
-extern "C" int32_t OS__DisableInterrupts_801a65ac() { return OS__RestoreInterrupts_801a65d4(0); }
-extern "C" int32_t OS__EnableInterrupts_801a65c0() { return OS__RestoreInterrupts_801a65d4(1); }
-extern "C" void OS__SetCurrentContext_801a1e70(uint32_t context)
+extern "C" int32_t OS__DisableInterrupts() { return OS__RestoreInterrupts(0); }
+extern "C" int32_t OS__EnableInterrupts() { return OS__RestoreInterrupts(1); }
+extern "C" void OS__SetCurrentContext(uint32_t context)
 {
     Memory::Write32(kOSCurrentContextAddr, context);
 }
-extern "C" void OS__ClearContext_801a2098(uint32_t context)
+extern "C" void OS__ClearContext(uint32_t context)
 {
     Memory::Write16(context + 0x1a0, 0);
     Memory::Write16(context + 0x1a2, 0);
 }
-extern "C" [[noreturn]] void OS__LoadContext_801a1f58(CpuContext*) { std::abort(); }
-extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext*) { std::abort(); }
+extern "C" [[noreturn]] void OS__LoadContext_HLE(CpuContext*) { std::abort(); }
+extern "C" void OSSleepThread_HLE(CpuContext*) { std::abort(); }
 
 namespace GuestFunctions {
 Entry BaseTranslation(uint32_t address)

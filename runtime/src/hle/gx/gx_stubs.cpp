@@ -13,27 +13,26 @@ extern "C" void GX_HLE_FIFO_WriteFloat(float val) {
     try { GX_HLE_FIFO_Write32(raw); } catch (...) { RT_LOGF(RT_TAG_GX, "FIFO write float failed\n"); }
 }
 
-extern "C" void GX__SetDrawSync_8016ed08(uint32_t token) {
+extern "C" void GX__SetDrawSync(uint32_t token) {
     (void)token;
     try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) {
-        if (Memory::Read32(gd + 0x5FCu)) GX__SetDirtyState_8016ee78();
+        if (Memory::Read32(gd + 0x5FCu)) GX__SetDirtyState();
         Memory::Write16(gd + 2, 0);
     } } catch (...) {}
 }
 
-extern "C" void GX__SetDrawSync_8016e9fc(uint32_t token) { GX__SetDrawSync_8016ed08(token); }
-PPC_NATIVE_OVERRIDE_VOID(8016e9fc, GX__SetDrawSync_8016e9fc, (uint32_t token), (token));
+PPC_NATIVE_OVERRIDE_VOID(GX::SetDrawSync, GX__SetDrawSync, (uint32_t token), (token));
 
-extern "C" void GX__FinishInterruptHandler_8016ed94() {
+extern "C" void GX__FinishInterruptHandler() {
     try {
         uint32_t gd = Memory::Read32(kGXDataPtrAddr);
         if (gd) Memory::Write16(gd + 0x0Au, static_cast<uint16_t>(Memory::Read16(gd + 0x0Au) | 0x0008u));
         Memory::Write8(kGxDrawDoneFlagAddr, 1);
     } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(8016ed94, GX__FinishInterruptHandler_8016ed94, (), ());
+PPC_NATIVE_OVERRIDE_VOID(GX::FinishInterruptHandler, GX__FinishInterruptHandler, (), ());
 
-extern "C" void GX__DrawDone_8016eab0() {
+extern "C" void GX__DrawDone() {
     VI_HLE_NoteDrawThread();
     if (GxWorker::ShouldDefer() && g_auroraFrameBeginDeferred) {
         // Drain the copy before starting the next frame. Keep the normal
@@ -43,50 +42,50 @@ extern "C" void GX__DrawDone_8016eab0() {
     }
     GX_SYNC_INLINE(PerfStats::WaitSite::GXDrawDone);
     try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
-    GXDrawDone(); GX__FinishInterruptHandler_8016ed94();
+    GXDrawDone(); GX__FinishInterruptHandler();
 }
-PPC_NATIVE_OVERRIDE_VOID(8016eab0, GX__DrawDone_8016eab0, (), ());
+PPC_NATIVE_OVERRIDE_VOID(GX::DrawDone, GX__DrawDone, (), ());
 
-extern "C" void GX__PixModeSync_8016eb70() {
+extern "C" void GX__PixModeSync() {
     try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
     GxWorker::Run([] { GXPixModeSync(); });
 }
-PPC_NATIVE_OVERRIDE_VOID(8016eb70, GX__PixModeSync_8016eb70, (), ());
+PPC_NATIVE_OVERRIDE_VOID(GX::PixModeSync, GX__PixModeSync, (), ());
 
 // ============================================================================
 // Hardware Revision / Thread Query - No-ops
 // ============================================================================
 
-extern "C" void __GX__InitRevisionBits_8016b720() {}
-PPC_NATIVE_OVERRIDE_VOID(8016b720, __GX__InitRevisionBits_8016b720, (), ());
+extern "C" void __GX__InitRevisionBits() {}
+PPC_NATIVE_OVERRIDE_VOID(__GX::InitRevisionBits, __GX__InitRevisionBits, (), ());
 
 // ============================================================================
 // Texture State Management - Aurora handles internally
 // ============================================================================
 
-extern "C" void __GX__SetSUTexRegs_801712f0() {
+extern "C" void __GX__SetSUTexRegs() {
     GxWorker::Run([] { __GXSetSUTexRegs(); });
     try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(801712f0, __GX__SetSUTexRegs_801712f0, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__GX::SetSUTexRegs, __GX__SetSUTexRegs, (), ());
 
-extern "C" void __GX__SetTmemConfig_80171458(uint32_t mode) {
+extern "C" void __GX__SetTmemConfig(uint32_t mode) {
     // TMEM layout configuration - Aurora manages internally
     (void)mode;
 }
-PPC_NATIVE_OVERRIDE_VOID(80171458, __GX__SetTmemConfig_80171458, (uint32_t mode), (mode));
+PPC_NATIVE_OVERRIDE_VOID(__GX::SetTmemConfig, __GX__SetTmemConfig, (uint32_t mode), (mode));
 
-extern "C" void __GX__FlushTextureState_80171c28() {
+extern "C" void __GX__FlushTextureState() {
     // BP texture state flush - Aurora handles via API
     try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(80171c28, __GX__FlushTextureState_80171c28, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__GX::FlushTextureState, __GX__FlushTextureState, (), ());
 
 // ============================================================================
 // Copy Configuration - No-ops for features Aurora doesn't use
 // ============================================================================
 
-extern "C" void GX__SetDispCopyFrame2Field_8016f5f8(uint32_t f) {
+extern "C" void GX__SetDispCopyFrame2Field(uint32_t f) {
     GxWorker::Run([f] { GXSetDispCopyFrame2Field(f); });
     try {
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
@@ -96,9 +95,9 @@ extern "C" void GX__SetDispCopyFrame2Field_8016f5f8(uint32_t f) {
         }
     } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(8016f5f8, GX__SetDispCopyFrame2Field_8016f5f8, (uint32_t f), (f));
+PPC_NATIVE_OVERRIDE_VOID(GX::SetDispCopyFrame2Field, GX__SetDispCopyFrame2Field, (uint32_t f), (f));
 
-extern "C" void GX__SetCopyClamp_8016f618(uint32_t c) {
+extern "C" void GX__SetCopyClamp(uint32_t c) {
     GxWorker::Run([c] { GXSetCopyClamp(static_cast<GXFBClamp>(c)); });
     try {
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
@@ -109,27 +108,27 @@ extern "C" void GX__SetCopyClamp_8016f618(uint32_t c) {
         }
     } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(8016f618, GX__SetCopyClamp_8016f618, (uint32_t c), (c));
+PPC_NATIVE_OVERRIDE_VOID(GX::SetCopyClamp, GX__SetCopyClamp, (uint32_t c), (c));
 
-extern "C" void GX__ClearBoundingBox_8016fecc() {
+extern "C" void GX__ClearBoundingBox() {
     GxWorker::Run([] { GXClearBoundingBox(); });
     try {
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
         if (gd) Memory::Write16(gd + 2, 0);
     } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(8016fecc, GX__ClearBoundingBox_8016fecc, (), ());
+PPC_NATIVE_OVERRIDE_VOID(GX::ClearBoundingBox, GX__ClearBoundingBox, (), ());
 
 // ============================================================================
 // FIFO/State Management - No-ops
 // ============================================================================
 
-extern "C" void GX__SetDirtyState_8016ee78() {
+extern "C" void GX__SetDirtyState() {
     try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write32(gd + 0x5FCu, 0); } catch (...) {}
 }
-PPC_NATIVE_OVERRIDE_VOID(8016ee78, GX__SetDirtyState_8016ee78, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__GX::SetDirtyState, GX__SetDirtyState, (), ());
 
-extern "C" void GX__ResetWriteGatherPipe_8016e6b0() {
+extern "C" void GX__ResetWriteGatherPipe() {
     // WPAR reset - not needed on host
 }
-PPC_NATIVE_OVERRIDE_VOID(8016e6b0, GX__ResetWriteGatherPipe_8016e6b0, (), ());
+PPC_NATIVE_OVERRIDE_VOID(GX::ResetWriteGatherPipe, GX__ResetWriteGatherPipe, (), ());

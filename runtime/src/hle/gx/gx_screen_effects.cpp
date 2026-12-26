@@ -15,18 +15,18 @@ void StretchOverlayCanvas() {
 } // namespace
 
 // course tint and credits bars draw right after this setup
-extern "C" void FilterEffectMgr_SetupGX_8054daa4(CpuContext* ctx) {
-    MKW_GUEST_NEXT(8054DAA4)(ctx);
+extern "C" void FilterEffectMgr_SetupGX(CpuContext* ctx) {
+    GUEST_NEXT(FilterEffectMgr::SetupGX)(ctx);
     StretchOverlayCanvas();
 }
-REGISTER_NATIVE_WRAPPER_AS(0x8054DAA4, FilterEffectMgr_SetupGX_8054daa4, "FilterEffectMgr_SetupGX_8054daa4");
+REGISTER_NATIVE_WRAPPER_AS(FilterEffectMgr::SetupGX, FilterEffectMgr_SetupGX);
 
 // only the lightning flash asks for the top-left canvas (mode 1)
-extern "C" void GameScreen_SetOrtho_80565cb8(CpuContext* ctx) {
+extern "C" void GameScreen_SetOrtho(CpuContext* ctx) {
     const bool topLeftCanvas = ctx->gpr[4] == 1;
-    MKW_GUEST_NEXT(80565CB8)(ctx);
+    GUEST_NEXT(GameScreen::SetOrtho)(ctx);
     if (topLeftCanvas) {
         StretchOverlayCanvas();
     }
 }
-REGISTER_NATIVE_WRAPPER_AS(0x80565CB8, GameScreen_SetOrtho_80565cb8, "GameScreen_SetOrtho_80565cb8");
+REGISTER_NATIVE_WRAPPER_AS(GameScreen::SetOrtho, GameScreen_SetOrtho);

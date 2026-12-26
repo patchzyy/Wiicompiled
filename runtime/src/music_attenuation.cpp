@@ -1,5 +1,5 @@
 #include "music_attenuation.h"
-#include "guest_abi/guest_region.h"
+#include "guest_abi/guest_symbols.h"
 
 #include "memory.h"
 
@@ -29,7 +29,7 @@
 namespace MusicAttenuation {
 namespace {
 
-const uint32_t kSoundManagerPointer = MKW_GADDR(809C2898);
+const uint32_t kSoundManagerPointer = GUEST_ADDRESS(RaceSoundManager::sInstance);
 constexpr uint32_t kArchivePlayerOffset = 0x5BCu;
 constexpr uint32_t kSoundPlayersOffset = 0x34u;
 constexpr uint32_t kSoundPlayerVolumeOffset = 0x2Cu;

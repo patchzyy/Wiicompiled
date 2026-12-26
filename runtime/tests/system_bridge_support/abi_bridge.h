@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ppc_runtime.h"
-#include "guest_abi/guest_region.h"
+#include "guest_abi/guest_symbols.h"
 #include <optional>
 
 struct TranslatedFunctionInfo {

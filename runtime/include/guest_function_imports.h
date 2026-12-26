@@ -1,13 +1,13 @@
 #pragma once
 
-// Base translations the runtime calls directly, named by PAL identity and resolved through the
+// Base translations the runtime calls directly, named by MAP.txt symbol and resolved through the
 // function registry on first use.
-//   MKW_GUEST_FUNC(801A0620)(ctx);
-// A native registered with REGISTER_NATIVE_WRAPPER_AS calls through with MKW_GUEST_NEXT instead,
+//   GUEST_FUNC(InsertAlarm)(ctx);
+// A native registered with REGISTER_NATIVE_WRAPPER_AS calls through with GUEST_NEXT instead,
 // so a mod overlay at the same address still runs.
 
 #include "guest_abi/cpu_context.h"
-#include "guest_abi/guest_region.h"
+#include "guest_abi/guest_symbols.h"
 
 namespace GuestFunctions {
 using Entry = void (*)(CpuContext*);
@@ -20,14 +20,14 @@ Entry BaseTranslation(uint32_t address);
 Entry NextTranslation(uint32_t address);
 } // namespace GuestFunctions
 
-#define MKW_GUEST_FUNC(pal)                                                                        \
+#define GUEST_FUNC(symbol)                                                                          \
     (*[] {                                                                                         \
-        static const ::GuestFunctions::Entry entry = ::GuestFunctions::BaseTranslation(MKW_GADDR(pal)); \
+        static const auto entry = ::GuestFunctions::BaseTranslation(GUEST_ADDRESS_OF(#symbol));   \
         return entry;                                                                              \
     }())
 
-#define MKW_GUEST_NEXT(pal)                                                                        \
+#define GUEST_NEXT(symbol)                                                                          \
     (*[] {                                                                                         \
-        static const ::GuestFunctions::Entry entry = ::GuestFunctions::NextTranslation(MKW_GADDR(pal)); \
+        static const auto entry = ::GuestFunctions::NextTranslation(GUEST_ADDRESS_OF(#symbol));   \
         return entry;                                                                              \
     }())

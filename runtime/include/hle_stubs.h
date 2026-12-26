@@ -2,8 +2,6 @@
 
 #include "abi_bridge.h"
 
-// hle/gx/gx_fatal_stubs.cpp includes nothing but this header and reaches
-// std::fprintf / std::snprintf / std::abort through it.
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -41,17 +39,14 @@ extern "C" void OS_HLE_EndDeferredGuestCallbacks();
 
 
 // Defines and registers a faithful native reimplementation that REPLACES the translated function
-// at a PPC address (not a stub; genuine not-yet-implemented entries live in hle/gx/gx_fatal_stubs.cpp
-// and abort). The translator regex-parses these macro names to skip that address at build time, so
-// renaming requires updating Translator.Cli/Program.cs, RuntimeNativeGuestEffectAnalyzer.cs,
-// TranslatedBuildShardEmitter.cs and RuntimeNativeFunctionAbiProvider.cs together.
+// of that name in the game's MAP.txt:
+//   PPC_NATIVE_OVERRIDE(OS::DisableInterrupts, OS__DisableInterrupts, int32_t, (), ());
+// The translator regex-parses these macros to skip the function at build time (the spellings live
+// in Translator.Core/GeneratedMarkers.cs) and reads arg_list as the guest ABI, so the unused
+// wrapper keeps it checked against the implementation.
+#define PPC_NATIVE_OVERRIDE(symbol, name, ret_type, arg_list, call_list) \
+    [[maybe_unused]] static ret_type MKW_DETAIL_MAKE_UNIQUE(native_signature_, __COUNTER__) arg_list { return name call_list; } \
+    REGISTER_NATIVE_FUNCTION(symbol, name)
 
-// addr_hex is the PAL address (see guest_abi/guest_region.h). The translator reads arg_list as
-// the guest ABI, so the unused wrapper keeps it checked against the implementation.
-#define PPC_NATIVE_OVERRIDE(addr_hex, name, ret_type, arg_list, call_list) \
-    [[maybe_unused]] static ret_type native_signature_##addr_hex arg_list { return name call_list; } \
-    REGISTER_NATIVE_FUNCTION(0x##addr_hex, name)
-
-#define PPC_NATIVE_OVERRIDE_VOID(addr_hex, name, arg_list, call_list) \
-    [[maybe_unused]] static void native_signature_##addr_hex arg_list { name call_list; } \
-    REGISTER_NATIVE_FUNCTION(0x##addr_hex, name)
+#define PPC_NATIVE_OVERRIDE_VOID(symbol, name, arg_list, call_list) \
+    PPC_NATIVE_OVERRIDE(symbol, name, void, arg_list, call_list)

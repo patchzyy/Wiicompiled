@@ -6,7 +6,7 @@
 // decoder's tiles move to a private window first. MKW_THP_HOST_DECODE=0 keeps it inline.
 
 #include "abi_bridge.h"
-#include "guest_abi/guest_region.h"
+#include "guest_abi/guest_symbols.h"
 #include "guest_function_imports.h"
 #include "memory.h"
 #include "hle/os/os_host_call.h"
@@ -40,12 +40,12 @@ struct LockedCachePointer {
 std::array<LockedCachePointer, 6> LockedCachePointers()
 {
     return {{
-        {MKW_GADDR(80350638), 0x0000u},
-        {MKW_GADDR(8035063C), 0x2000u},
-        {MKW_GADDR(80350640), 0x2800u},
-        {MKW_GADDR(80350760), 0x0000u},
-        {MKW_GADDR(80350764), 0x2A00u},
-        {MKW_GADDR(80350768), 0x3480u},
+        {GUEST_ADDRESS(THP::sLockedCacheY), 0x0000u},
+        {(GUEST_ADDRESS(THP::sLockedCacheY) + 0x4u), 0x2000u},
+        {(GUEST_ADDRESS(THP::sLockedCacheY) + 0x8u), 0x2800u},
+        {GUEST_ADDRESS(THP::sLockedCacheU), 0x0000u},
+        {(GUEST_ADDRESS(THP::sLockedCacheU) + 0x4u), 0x2A00u},
+        {(GUEST_ADDRESS(THP::sLockedCacheU) + 0x8u), 0x3480u},
     }};
 }
 
@@ -71,14 +71,14 @@ bool DecodeTreeIsBase()
     if (!TranslatedFunctionRegistry::IsLookupPublished()) {
         return false;
     }
-    bool base = GuestFunctions::NextTranslation(MKW_GADDR(801B3BAC)) ==
-                GuestFunctions::BaseTranslation(MKW_GADDR(801B3BAC));
+    bool base = GuestFunctions::NextTranslation(GUEST_ADDRESS(THPVideoDecode)) ==
+                GuestFunctions::BaseTranslation(GUEST_ADDRESS(THPVideoDecode));
     const uint32_t callees[] = {
-        MKW_GADDR(801B3E6C), MKW_GADDR(801B3FA0), MKW_GADDR(801B40B4), MKW_GADDR(801B444C),
-        MKW_GADDR(801B4810), MKW_GADDR(801B4A58), MKW_GADDR(801B4B5C), MKW_GADDR(801B4DA8),
-        MKW_GADDR(801B5234), MKW_GADDR(801B56C8), MKW_GADDR(801B5918), MKW_GADDR(801B5B74),
-        MKW_GADDR(801B61D0), MKW_GADDR(801B6858), MKW_GADDR(801A16E4), MKW_GADDR(801A18DC),
-        MKW_GADDR(801A18B8), MKW_GADDR(801A1988), MKW_GADDR(8012E630),
+        GUEST_ADDRESS(__THPReadFrameHeader), GUEST_ADDRESS(__THPReadScaneHeader), GUEST_ADDRESS(__THPReadQuantizationTable), GUEST_ADDRESS(__THPReadHuffmanTableSpecification),
+        GUEST_ADDRESS(__THPPrepBitStream), GUEST_ADDRESS(__THPDecompressYUV), GUEST_ADDRESS(__THPDecompressiMCURow512x448), GUEST_ADDRESS(__THPInverseDCTNoYPos),
+        GUEST_ADDRESS(__THPInverseDCTY8), GUEST_ADDRESS(__THPDecompressiMCURow640x480), GUEST_ADDRESS(__THPDecompressiMCURowNxN), GUEST_ADDRESS(__THPHuffDecodeDCTCompY),
+        GUEST_ADDRESS(__THPHuffDecodeDCTCompU), GUEST_ADDRESS(__THPHuffDecodeDCTCompV), GUEST_ADDRESS(DCZeroRange), GUEST_ADDRESS(LCStoreData),
+        GUEST_ADDRESS(LCStoreBlocks), GUEST_ADDRESS(LCQueueWait), GUEST_ADDRESS(PPCMfhid2),
     };
     for (const uint32_t callee : callees) {
         const TranslatedFunctionInfo* info = TranslatedFunctionRegistry::FindByAddressPtr(callee);
@@ -117,7 +117,7 @@ void DecodeWithPrivateCache(CpuContext* cpu)
     for (const auto& pointer : pointers) {
         Memory::Write32(pointer.addr, kPrivateLockedCacheBase + pointer.offset);
     }
-    MKW_GUEST_NEXT(801B3BAC)(cpu);
+    GUEST_NEXT(THPVideoDecode)(cpu);
 }
 
 bool CanDecodeOnHost()
@@ -127,7 +127,7 @@ bool CanDecodeOnHost()
     }
     try {
         // The VideoDecode thread THPPlayer creates; nothing else calls THPVideoDecode in MKW.
-        return Memory::Read32(kRunningThreadAddr) == MKW_GADDR(809C04B8) && CanUsePrivateLockedCache();
+        return Memory::Read32(kRunningThreadAddr) == GUEST_ADDRESS(THP::sVideoDecodeThread) && CanUsePrivateLockedCache();
     } catch (const Memory::AccessViolation&) {
         return false;
     }
@@ -136,12 +136,12 @@ bool CanDecodeOnHost()
 } // namespace
 
 // THPVideoDecode(file, tileY, tileU, tileV, work) from the THP VideoDecode thread.
-extern "C" void THPVideoDecode_801b3bac(CpuContext* ctx)
+extern "C" void THPVideoDecode_HLE(CpuContext* ctx)
 {
-    const GuestFunctions::Entry decode = &MKW_GUEST_NEXT(801B3BAC);
+    const GuestFunctions::Entry decode = &GUEST_NEXT(THPVideoDecode);
     if (!CanDecodeOnHost() ||
-        !OsHostCall::Run(ctx, MKW_GADDR(801B3BAC), DecodeWithPrivateCache, kDecodeStackReserve)) {
+        !OsHostCall::Run(ctx, GUEST_ADDRESS(THPVideoDecode), DecodeWithPrivateCache, kDecodeStackReserve)) {
         decode(ctx);
     }
 }
-REGISTER_NATIVE_WRAPPER_AS(0x801B3BAC, THPVideoDecode_801b3bac, "THPVideoDecode_801b3bac");
+REGISTER_NATIVE_WRAPPER_AS(THPVideoDecode, THPVideoDecode_HLE);

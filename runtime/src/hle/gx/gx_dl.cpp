@@ -1229,7 +1229,7 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
         // it so the copy applies changes in the worker's order.
         EnsureAuroraFrameActive();
         trackListCall();
-        GxWorker::Submit([=] { GX__CallDisplayList_80172f64(listAddr, nbytes); });
+        GxWorker::Submit([=] { GX__CallDisplayList(listAddr, nbytes); });
         return;
     }
     try {
@@ -1439,15 +1439,15 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
     } catch (...) {}
 }
 
-extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
+extern "C" void GX__CallDisplayList(uint32_t listAddr, uint32_t nbytes) {
     CallDisplayList(listAddr, nbytes, true);
 }
 
 void GxCallDisplayListFromFifo(uint32_t listAddr, uint32_t nbytes) { CallDisplayList(listAddr, nbytes, false); }
 
-PPC_NATIVE_OVERRIDE_VOID(80172F64, GX__CallDisplayList_80172f64, (uint32_t listAddr, uint32_t nbytes), (listAddr, nbytes));
+PPC_NATIVE_OVERRIDE_VOID(GX::CallDisplayList, GX__CallDisplayList, (uint32_t listAddr, uint32_t nbytes), (listAddr, nbytes));
 
-extern "C" void nw4r__lyt__detail__DrawQuad_800847c0(CpuContext* ctx) {
+extern "C" void nw4r__lyt__detail__DrawQuad(CpuContext* ctx) {
     uint32_t colors[4];
     const uint32_t colorAddr = ctx->gpr[7];
     const uint32_t* colorPtr = nullptr;
@@ -1462,9 +1462,9 @@ extern "C" void nw4r__lyt__detail__DrawQuad_800847c0(CpuContext* ctx) {
     EmitLytDrawQuad(ctx->gpr[3], ctx->gpr[4], static_cast<int32_t>(ctx->gpr[5]), ctx->gpr[6], colorPtr);
 }
 
-REGISTER_NATIVE_FUNCTION(0x800847C0, nw4r__lyt__detail__DrawQuad_800847c0);
+REGISTER_NATIVE_FUNCTION(nw4r::lyt::detail::DrawQuad, nw4r__lyt__detail__DrawQuad);
 
-extern "C" void nw4r__lyt__detail__DrawQuad_80084d20(CpuContext* ctx) {
+extern "C" void nw4r__lyt__detail__DrawQuadMultiTex(CpuContext* ctx) {
     uint32_t colors[4];
     const uint32_t colorAddr = ctx->gpr[7];
     const uint32_t* colorPtr = nullptr;
@@ -1480,4 +1480,4 @@ extern "C" void nw4r__lyt__detail__DrawQuad_80084d20(CpuContext* ctx) {
     EmitLytDrawQuad(ctx->gpr[3], ctx->gpr[4], static_cast<int32_t>(ctx->gpr[5]), ctx->gpr[6], colorPtr);
 }
 
-REGISTER_NATIVE_FUNCTION(0x80084D20, nw4r__lyt__detail__DrawQuad_80084d20);
+REGISTER_NATIVE_FUNCTION(nw4r::lyt::detail::DrawQuadMultiTex, nw4r__lyt__detail__DrawQuadMultiTex);

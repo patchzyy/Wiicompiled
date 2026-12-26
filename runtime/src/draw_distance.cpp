@@ -30,7 +30,7 @@ constexpr uint32_t kDriverIsFarOffset = 0xB4;
 } // namespace
 
 // ClipInfoMgr::Update
-extern "C" void ClipInfoMgr_Update_80787774(CpuContext* ctx) {
+extern "C" void ClipInfoMgr_Update(CpuContext* ctx) {
     const uint32_t mgr = ctx->gpr[3];
     const uint32_t clipInfos = Memory::Read32(mgr + kClipInfoArrayOffset);
     const uint32_t count = Memory::Read32(mgr + kClipInfoCountOffset);
@@ -38,12 +38,12 @@ extern "C" void ClipInfoMgr_Update_80787774(CpuContext* ctx) {
         Memory::WriteFloat32(clipInfos + i * kClipInfoSize + kClipInfoFarSquaredOffset,
                              std::numeric_limits<float>::max());
     }
-    MKW_GUEST_NEXT(80787774)(ctx);
+    GUEST_NEXT(ClipInfoMgr::Update)(ctx);
 }
-REGISTER_NATIVE_WRAPPER_AS(0x80787774, ClipInfoMgr_Update_80787774, "ClipInfoMgr_Update_80787774");
+REGISTER_NATIVE_WRAPPER_AS(ClipInfoMgr::Update, ClipInfoMgr_Update);
 
 // ModelDirector, picks the screens a model is hidden on because of its distance
-extern "C" void ModelDirector_UpdateLod_8055d2f4(CpuContext* ctx) {
+extern "C" void ModelDirector_UpdateLod(CpuContext* ctx) {
     const uint32_t director = ctx->gpr[3];
     const uint32_t flags = Memory::Read32(director + kDirectorFlagsOffset);
     if ((flags & (kFlagHidesWhenFar | kFlagHighPoly | kFlagLowPoly)) == 0) {
@@ -55,12 +55,12 @@ extern "C" void ModelDirector_UpdateLod_8055d2f4(CpuContext* ctx) {
     Memory::Write16(hiddenScreens, static_cast<uint16_t>((flags & kFlagLowPoly) != 0 ? hidden | screen
                                                                                      : hidden & ~screen));
 }
-REGISTER_NATIVE_REPLACEMENT_AS(0x8055D2F4, ModelDirector_UpdateLod_8055d2f4, "ModelDirector_UpdateLod_8055d2f4");
+REGISTER_NATIVE_REPLACEMENT_AS(ModelDirector::UpdateLod, ModelDirector_UpdateLod);
 
 // DriverController, far drivers skip most of their animations
-extern "C" void DriverController_UpdateState_807cb198(CpuContext* ctx) {
+extern "C" void DriverController_UpdateState(CpuContext* ctx) {
     const uint32_t driver = ctx->gpr[3];
-    MKW_GUEST_NEXT(807CB198)(ctx);
+    GUEST_NEXT(DriverController::UpdateState)(ctx);
     Memory::Write8(driver + kDriverIsFarOffset, 0);
 }
-REGISTER_NATIVE_WRAPPER_AS(0x807CB198, DriverController_UpdateState_807cb198, "DriverController_UpdateState_807cb198");
+REGISTER_NATIVE_WRAPPER_AS(DriverController::UpdateState, DriverController_UpdateState);

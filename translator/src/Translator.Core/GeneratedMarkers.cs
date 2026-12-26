@@ -82,23 +82,23 @@ public static partial class GeneratedMarkers
     // ---------------------------------------------------------------------
 
     /// <summary>
-    /// <c>REGISTER_NATIVE_FUNCTION(0x…, symbol)</c> and its <c>_AS</c> alias form;
+    /// <c>REGISTER_NATIVE_FUNCTION(OS::Init, symbol)</c> and its <c>_AS</c> alias form;
     /// the <c>as</c> group tells the two apart. <c>REGISTER_NATIVE_WRAPPER_AS</c> and
     /// <c>REGISTER_NATIVE_REPLACEMENT_AS</c> are alias forms too, named by the
     /// <c>modOverlay</c> group.
     /// </summary>
-    [GeneratedRegex(@"REGISTER_NATIVE_(?:FUNCTION(?<as>_AS)?|(?<modOverlay>WRAPPER|REPLACEMENT)_AS)\s*\(\s*0x(?<address>[0-9A-Fa-f]{8})\s*,\s*(?<symbol>[A-Za-z_][A-Za-z0-9_]*)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"REGISTER_NATIVE_(?:FUNCTION(?<as>_AS)?|(?<modOverlay>WRAPPER|REPLACEMENT)_AS)\s*\(\s*(?<guest>[\w:~+]+)\s*,\s*(?<symbol>[A-Za-z_][A-Za-z0-9_]*)", RegexOptions.CultureInvariant)]
     public static partial Regex NativeFunctionRegistrationPattern();
 
-    [GeneratedRegex(@"REGISTER_TRANSLATED_FUNCTION\s*\(\s*0x(?<address>[0-9A-Fa-f]{8})\s*,\s*(?<symbol>[A-Za-z_][A-Za-z0-9_]*)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"REGISTER_TRANSLATED_FUNCTION\s*\(\s*(?<guest>[\w:~+]+)\s*,\s*(?<symbol>[A-Za-z_][A-Za-z0-9_]*)", RegexOptions.CultureInvariant)]
     public static partial Regex TranslatedFunctionRegistrationPattern();
 
     /// <summary>
-    /// The registration half of <c>PPC_NATIVE_OVERRIDE</c>: address and symbol
+    /// The registration half of <c>PPC_NATIVE_OVERRIDE</c>: guest name and symbol
     /// only. Deliberately a prefix match, so an override whose argument list
     /// contains a semicolon still registers.
     /// </summary>
-    [GeneratedRegex(@"PPC_NATIVE_OVERRIDE(?:_VOID)?\s*\(\s*(?<address>[0-9A-Fa-f]{8})\s*,\s*(?<symbol>[A-Za-z_][A-Za-z0-9_]*)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"PPC_NATIVE_OVERRIDE(?:_VOID)?\s*\(\s*(?<guest>[\w:~+]+)\s*,\s*(?<symbol>[A-Za-z_][A-Za-z0-9_]*)", RegexOptions.CultureInvariant)]
     public static partial Regex NativeOverridePattern();
 
     /// <summary>
@@ -106,19 +106,20 @@ public static partial class GeneratedMarkers
     /// effect analyzer needs the argument list, which only the full
     /// statement-terminated form can capture.
     /// </summary>
-    [GeneratedRegex(@"PPC_NATIVE_OVERRIDE(?<void>_VOID)?\s*\(\s*(?<address>[0-9A-Fa-f]{8})\s*,\s*(?<symbol>[A-Za-z_][A-Za-z0-9_]*)\s*,?\s*(?<tail>[^;]*?)\);", RegexOptions.CultureInvariant | RegexOptions.Singleline)]
+    [GeneratedRegex(@"PPC_NATIVE_OVERRIDE(?<void>_VOID)?\s*\(\s*(?<guest>[\w:~+]+)\s*,\s*(?<symbol>[A-Za-z_][A-Za-z0-9_]*)\s*,?\s*(?<tail>[^;]*?)\);", RegexOptions.CultureInvariant | RegexOptions.Singleline)]
     public static partial Regex NativeOverrideSignaturePattern();
 
-    [GeneratedRegex(@"^[ \t]*MKW_KNOWN_(?<kind>[A-Z0-9_]+)\(\s*(?<address>[0-9A-Fa-f]{8})\s*,\s*(?<symbol>[A-Za-z_][A-Za-z0-9_]*)\s*(?:,(?<args>[^;\r\n]*))?\);", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^[ \t]*MKW_KNOWN_(?<kind>[A-Z0-9_]+)\(\s*(?<guest>[\w:~+]+)\s*,\s*(?<symbol>[A-Za-z_][A-Za-z0-9_]*)\s*(?:,(?<args>[^;\r\n]*))?\);", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
     public static partial Regex KnownNativeCallPattern();
 
     /// <summary>
     /// The void-stub form read for its declared host parameter list, which is
     /// what the void-stub ABI provider infers argument registers from.
     /// </summary>
-    [GeneratedRegex(@"PPC_NATIVE_OVERRIDE_VOID\s*\(\s*(?<addr>[0-9A-Fa-f]+)\s*,\s*[^,]+,\s*\((?<args>[^)]*)\)\s*,", RegexOptions.CultureInvariant | RegexOptions.Singleline)]
+    [GeneratedRegex(@"PPC_NATIVE_OVERRIDE_VOID\s*\(\s*(?<guest>[\w:~+]+)\s*,\s*[^,]+,\s*\((?<args>[^)]*)\)\s*,", RegexOptions.CultureInvariant | RegexOptions.Singleline)]
     public static partial Regex NativeOverrideVoidArgumentsPattern();
 
-    [GeneratedRegex(@"GX_FATAL_STUB\s*\(\s*(?<address>[0-9A-Fa-f]{8})", RegexOptions.CultureInvariant)]
-    public static partial Regex FatalStubPattern();
+    /// <summary>Every other mention of a guest symbol, which is all <c>#define</c>s spell as <c>symbol</c>.</summary>
+    [GeneratedRegex(@"\bGUEST_(?:ADDRESS|FUNC|NEXT)\s*\(\s*(?<guest>[\w:~+]+)\s*\)", RegexOptions.CultureInvariant)]
+    public static partial Regex GuestSymbolReferencePattern();
 }

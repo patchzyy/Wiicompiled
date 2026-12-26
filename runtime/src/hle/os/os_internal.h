@@ -24,7 +24,7 @@ extern std::atomic<bool> g_interrupts_enabled;
 // observable state, not just bookkeeping.
 extern std::atomic<uint32_t> g_interrupt_mask;
 
-const uint32_t kInterruptHandlerTablePtrAddr = MKW_GADDR(803868f8);
+const uint32_t kInterruptHandlerTablePtrAddr = GUEST_ADDRESS(OS::sInterruptHandlerTable);
 constexpr uint32_t kInterruptHandlerTableAddr = 0x80003040u;
 constexpr size_t kInterruptHandlerTableBytes = 0x80u;
 constexpr uint32_t kInterruptMaskLoAddr = 0x800000c4u;
@@ -36,17 +36,17 @@ constexpr uint32_t kThreadListHeadAddr = 0x800000dcu;    // First thread in thre
 constexpr uint32_t kThreadListTailAddr = 0x800000e0u;    // Last added thread (tail of thread list)
 constexpr uint32_t kOSRunningContextAddr = 0x800000e4u;  // Currently running thread context
 
-const uint32_t kDefaultThreadContextAddr = MKW_GADDR(80347498);
-const uint32_t kIdleThreadContextAddr = MKW_GADDR(803478b0);
-const uint32_t kThreadQueueArrayAddr = MKW_GADDR(803477b0);
+const uint32_t kDefaultThreadContextAddr = GUEST_ADDRESS(OS::sDefaultThread);
+const uint32_t kIdleThreadContextAddr = GUEST_ADDRESS(OS::sIdleThread);
+const uint32_t kThreadQueueArrayAddr = GUEST_ADDRESS(OS::sRunQueue);
 constexpr size_t kThreadQueueArrayBytes = 0x100u;
-const uint32_t kSwitchThreadCallbackPtrAddr = MKW_GADDR(80385ae0);
-const uint32_t kSchedulerReschedCounterAddr = MKW_GADDR(8038691c);
-const uint32_t kSchedulerPendingFlagAddr = MKW_GADDR(80386920);
+const uint32_t kSwitchThreadCallbackPtrAddr = GUEST_ADDRESS(OS::sSwitchThreadCallback);
+const uint32_t kSchedulerReschedCounterAddr = GUEST_ADDRESS(OS::sRunQueueHint);
+const uint32_t kSchedulerPendingFlagAddr = GUEST_ADDRESS(OS::sReschedule);
 // RVL OS uses this as the OSDisableScheduler/OSEnableScheduler nesting count.
 // SelectThread exits early while the count is non-zero.
-const uint32_t kSchedulerIdleFlagAddr = MKW_GADDR(80386918);
-const uint32_t kAlarmQueueAddr = MKW_GADDR(803868A0);
+const uint32_t kSchedulerIdleFlagAddr = GUEST_ADDRESS(OS::sRunQueueBits);
+const uint32_t kAlarmQueueAddr = GUEST_ADDRESS(OS::sAlarmQueue);
 
 constexpr uint32_t kThreadStateOffset = 0x2C8u;
 constexpr uint32_t kThreadAttrOffset = 0x2CAu;
@@ -145,14 +145,14 @@ using namespace OsHleInternal;
 // Cross-file HLE entry points, declared here for the same reason they were
 // declared at the top of the old single OS translation unit: the OS subsystems
 // call into each other.
-extern "C" int32_t OS__DisableInterrupts_801a65ac();
-extern "C" int32_t OS__EnableInterrupts_801a65c0();
-extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level);
-extern "C" void OS__ClearContext_801a2098(uint32_t contextAddr);
-extern "C" void OS__SetCurrentContext_801a1e70(uint32_t contextAddr);
-extern "C" [[noreturn]] void OS__LoadContext_801a1f58(CpuContext* ctx);
-extern "C" void OSSuspendThread_HLE_801aa6a8(CpuContext* ctx);
-extern "C" void OSResumeThread_HLE_801aa58c(CpuContext* ctx);
-extern "C" void OSWakeupThread_HLE_801aaaa4(CpuContext* ctx);
-extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* ctx);
-extern "C" void SelectThread_801a9c08(CpuContext* ctx);
+extern "C" int32_t OS__DisableInterrupts();
+extern "C" int32_t OS__EnableInterrupts();
+extern "C" int32_t OS__RestoreInterrupts(int32_t level);
+extern "C" void OS__ClearContext(uint32_t contextAddr);
+extern "C" void OS__SetCurrentContext(uint32_t contextAddr);
+extern "C" [[noreturn]] void OS__LoadContext_HLE(CpuContext* ctx);
+extern "C" void OSSuspendThread_HLE(CpuContext* ctx);
+extern "C" void OSResumeThread_HLE(CpuContext* ctx);
+extern "C" void OSWakeupThread_HLE(CpuContext* ctx);
+extern "C" void OSSleepThread_HLE(CpuContext* ctx);
+extern "C" void SelectThread_HLE(CpuContext* ctx);

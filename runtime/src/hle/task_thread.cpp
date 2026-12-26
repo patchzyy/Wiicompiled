@@ -20,7 +20,7 @@ constexpr uint32_t kJobSize = 0x18u;
 
 bool ShouldRetryThpPrepareAfterClose(uint32_t callback, uint32_t arg, uint32_t result)
 {
-    if (callback != MKW_GADDR(80529D68) || result != 0) {
+    if (callback != GUEST_ADDRESS(MovieManager::PrepareAsync) || result != 0) {
         return false;
     }
     if (arg == 0 || !Memory::Contains(arg + 0xACu, 4)) {
@@ -30,11 +30,11 @@ bool ShouldRetryThpPrepareAfterClose(uint32_t callback, uint32_t arg, uint32_t r
     if (state != 0) {
         return false;
     }
-    if (!Memory::Contains(MKW_GADDR(809BECF0), 4) || !Memory::Contains(MKW_GADDR(809BEBA0), 4)) {
+    if (!Memory::Contains(GUEST_ADDRESS(THP::sInitialized), 4) || !Memory::Contains(GUEST_ADDRESS(THP::sWorkBuffer), 4)) {
         return false;
     }
-    const uint32_t thpInit = Memory::Read32(MKW_GADDR(809BECF0));
-    const uint32_t thpOpen = Memory::Read32(MKW_GADDR(809BEBA0));
+    const uint32_t thpInit = Memory::Read32(GUEST_ADDRESS(THP::sInitialized));
+    const uint32_t thpOpen = Memory::Read32(GUEST_ADDRESS(THP::sWorkBuffer));
     return thpInit != 0 && thpOpen != 0;
 }
 
@@ -52,23 +52,23 @@ uint32_t RunMovieManagerPrepareAsync(uint32_t manager, CpuContext* cpu)
         CpuContextScope scope(cpu);
         cpu->gpr[3] = manager + 0x28u;
         cpu->gpr[4] = 0;
-        InvokeIndirectCpu(MKW_GADDR(80550CC0), cpu);
+        InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerOpen), cpu);
         return cpu->gpr[3];
     };
 
     uint32_t openResult = callThpPlayerOpen();
-    if (openResult == 0 && ShouldRetryThpPrepareAfterClose(MKW_GADDR(80529D68), manager, 0)) {
+    if (openResult == 0 && ShouldRetryThpPrepareAfterClose(GUEST_ADDRESS(MovieManager::PrepareAsync), manager, 0)) {
         {
             CpuContextScope scope(cpu);
-            InvokeIndirectCpu(MKW_GADDR(80551658), cpu); // THP__PlayerStop
-            InvokeIndirectCpu(MKW_GADDR(80550F48), cpu); // THP__PlayerClose
+            InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerStop), cpu); // THP__PlayerStop
+            InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerClose), cpu); // THP__PlayerClose
         }
-        if (Memory::Contains(MKW_GADDR(809BEBA0), 8) && Memory::Read32(MKW_GADDR(809BEBA0)) != 0) {
-            Memory::Write32(MKW_GADDR(809BEBA0), 0);
-            Memory::Write8(MKW_GADDR(809BEBA4), 0);
-            Memory::Write8(MKW_GADDR(809BEBA5), 0);
-            Memory::Write8(MKW_GADDR(809BEBA6), 0);
-            Memory::Write8(MKW_GADDR(809BEBA7), 0);
+        if (Memory::Contains(GUEST_ADDRESS(THP::sWorkBuffer), 8) && Memory::Read32(GUEST_ADDRESS(THP::sWorkBuffer)) != 0) {
+            Memory::Write32(GUEST_ADDRESS(THP::sWorkBuffer), 0);
+            Memory::Write8((GUEST_ADDRESS(THP::sWorkBuffer) + 0x4u), 0);
+            Memory::Write8((GUEST_ADDRESS(THP::sWorkBuffer) + 0x5u), 0);
+            Memory::Write8((GUEST_ADDRESS(THP::sWorkBuffer) + 0x6u), 0);
+            Memory::Write8((GUEST_ADDRESS(THP::sWorkBuffer) + 0x7u), 0);
         }
         openResult = callThpPlayerOpen();
     }
@@ -81,8 +81,8 @@ uint32_t RunMovieManagerPrepareAsync(uint32_t manager, CpuContext* cpu)
     {
         CpuContextScope scope(cpu);
         cpu->gpr[3] = manager + 0x10u;
-        InvokeIndirectCpu(MKW_GADDR(80551D38), cpu); // THP__PlayerGetVideoInfo
-        InvokeIndirectCpu(MKW_GADDR(80550F9C), cpu); // THP__PlayerCalcNeedMemory
+        InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerGetVideoInfo), cpu); // THP__PlayerGetVideoInfo
+        InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerCalcNeedMemory), cpu); // THP__PlayerCalcNeedMemory
     }
     const uint32_t needMemory = cpu->gpr[3];
     Memory::Write32(manager + 0x20u, needMemory);
@@ -92,18 +92,18 @@ uint32_t RunMovieManagerPrepareAsync(uint32_t manager, CpuContext* cpu)
     {
         CpuContextScope scope(cpu);
         cpu->gpr[3] = setBufferArg;
-        InvokeIndirectCpu(MKW_GADDR(80551054), cpu); // THP__PlayerSetBuffer
+        InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerSetBuffer), cpu); // THP__PlayerSetBuffer
     }
 
     const uint32_t mode = Memory::Read32(manager + 0xA8u);
-    const uint32_t audioSystem = Memory::Read32(MKW_GADDR(8088FDB8) + (mode << 2));
+    const uint32_t audioSystem = Memory::Read32(GUEST_ADDRESS(MovieManager::sAudioSystem) + (mode << 2));
     uint32_t prepareResult = 0;
     {
         CpuContextScope scope(cpu);
         cpu->gpr[3] = Memory::Read32(manager + 0x24u);
         cpu->gpr[4] = audioSystem;
         cpu->gpr[5] = 0;
-        InvokeIndirectCpu(MKW_GADDR(80551378), cpu); // THP__PlayerPrepare
+        InvokeIndirectCpu(GUEST_ADDRESS(THP::PlayerPrepare), cpu); // THP__PlayerPrepare
         prepareResult = cpu->gpr[3];
     }
     if (prepareResult != 0) {
@@ -130,10 +130,10 @@ void ClearTaskJob(uint32_t taskThread, uint32_t job)
 
 } // namespace
 
-// HLE override for TaskThread_run (0x80242D7C).
+// HLE override for TaskThread_run.
 // This mirrors the worker loop from the original implementation so job slots
 // are retired exactly when the callback has finished.
-extern "C" void TaskThread_run_HLE_80242d7c(CpuContext* ctx) {
+extern "C" void TaskThread_run_HLE(CpuContext* ctx) {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     const uint32_t taskThread = cpu->gpr[3];
     if (!Memory::Contains(taskThread + kTaskMessageQueueOffset, 0x4Cu)) {
@@ -162,7 +162,7 @@ extern "C" void TaskThread_run_HLE_80242d7c(CpuContext* ctx) {
             cpu->gpr[3] = taskThread + kTaskMessageQueueOffset;
             cpu->gpr[4] = outMsgPtr;
             cpu->gpr[5] = 1; // OS_MESSAGE_BLOCK
-            InvokeIndirectCpu(MKW_GADDR(801A7424), cpu); // OSReceiveMessage
+            InvokeIndirectCpu(GUEST_ADDRESS(OS::ReceiveMessage), cpu); // OSReceiveMessage
         }
 
         const uint32_t job = Memory::Read32(outMsgPtr);
@@ -176,7 +176,7 @@ extern "C" void TaskThread_run_HLE_80242d7c(CpuContext* ctx) {
 
             if (callback != 0) {
                 CpuContextScope scope(cpu);
-                if (callback == MKW_GADDR(80529D68)) {
+                if (callback == GUEST_ADDRESS(MovieManager::PrepareAsync)) {
                     RunMovieManagerPrepareAsync(arg, cpu);
                 } else {
                     cpu->gpr[3] = arg;
@@ -198,7 +198,7 @@ extern "C" void TaskThread_run_HLE_80242d7c(CpuContext* ctx) {
                     cpu->gpr[3] = doneQueue;
                     cpu->gpr[4] = token;
                     cpu->gpr[5] = 0; // OS_MESSAGE_NOBLOCK
-                    InvokeIndirectCpu(MKW_GADDR(801A735C), cpu); // OSSendMessage
+                    InvokeIndirectCpu(GUEST_ADDRESS(OS::SendMessage), cpu); // OSSendMessage
                 }
             }
         }
@@ -206,4 +206,4 @@ extern "C" void TaskThread_run_HLE_80242d7c(CpuContext* ctx) {
         ClearTaskJob(taskThread, job);
     }
 }
-PPC_NATIVE_OVERRIDE_VOID(80242D7C, TaskThread_run_HLE_80242d7c, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(EGG::TaskThread::Run, TaskThread_run_HLE, (CpuContext* ctx), (ctx));

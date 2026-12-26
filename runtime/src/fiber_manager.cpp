@@ -6,8 +6,8 @@
 #include "guest_callback_state.h"
 #include "runtime_log.h"
 
-extern "C" void OSExitThread_HLE_801aa0f0(CpuContext* ctx);
-extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level);
+extern "C" void OSExitThread_HLE(CpuContext* ctx);
+extern "C" int32_t OS__RestoreInterrupts(int32_t level);
 void OS_HLE_RestoreInterruptMirror(bool enabled) noexcept;
 
 #include <algorithm>
@@ -73,10 +73,10 @@ std::atomic<uint32_t> g_viRetracePendingCount{0};
 namespace {
 constexpr uint32_t kOSCurrentContextAddr = 0x800000d4u;
 constexpr uint32_t kOSRunningContextAddr = 0x800000e4u;  // OSGetCurrentThread reads this
-const uint32_t kThreadQueueArrayAddr = MKW_GADDR(803477b0);
-const uint32_t kSchedulerPendingFlagAddr = MKW_GADDR(80386920);
-const uint32_t kSchedulerReschedCounterAddr = MKW_GADDR(8038691c);
-const uint32_t kSchedulerIdleFlagAddr = MKW_GADDR(80386918);
+const uint32_t kThreadQueueArrayAddr = GUEST_ADDRESS(OS::sRunQueue);
+const uint32_t kSchedulerPendingFlagAddr = GUEST_ADDRESS(OS::sReschedule);
+const uint32_t kSchedulerReschedCounterAddr = GUEST_ADDRESS(OS::sRunQueueHint);
+const uint32_t kSchedulerIdleFlagAddr = GUEST_ADDRESS(OS::sRunQueueBits);
 
 // OSThread structure offsets
 constexpr uint32_t kThreadStateOffset = 0x2C8u;
@@ -506,7 +506,7 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
         }
     }
     if (resumedPreviousThread) {
-        OS__RestoreInterrupts_801a65d4(interruptsEnabledAtSwitch ? 1 : 0);
+        OS__RestoreInterrupts(interruptsEnabledAtSwitch ? 1 : 0);
     } else {
         OS_HLE_RestoreInterruptMirror(interruptsEnabledAtSwitch);
     }
@@ -534,7 +534,7 @@ void GuestFiberManager::SwitchToScheduler() {
         MkwApplyHostNiMode(cpu->fpscr);
     }
     s_currentGuestThread = previousThread;
-    OS__RestoreInterrupts_801a65d4(interruptsEnabledAtSwitch ? 1 : 0);
+    OS__RestoreInterrupts(interruptsEnabledAtSwitch ? 1 : 0);
     PurgePendingFibers();
 }
 
@@ -681,11 +681,11 @@ void GuestFiberManager::FiberProc(void* param)
     g_currentCpuContext = nullptr;
     GuestCallbacks::nandDraining = false;
     CpuContextScope scope(cpu);
-    OS__RestoreInterrupts_801a65d4((cpu->srr1 & 0x8000u) != 0 ? 1 : 0);
+    OS__RestoreInterrupts((cpu->srr1 & 0x8000u) != 0 ? 1 : 0);
     PurgePendingFibers();
     
     int startDeferAttempts = 0;
-    while (entryPoint == MKW_GADDR(8024373c)) { // EGG::Thread::start
+    while (entryPoint == GUEST_ADDRESS(EGG::Thread::Run)) { // EGG::Thread::start
         uint32_t vtable = 0;
         uint32_t startFn = 0;
         try {
@@ -748,7 +748,7 @@ void GuestFiberManager::FiberProc(void* param)
         }
     }
     if (isRunningThread) {
-        OSExitThread_HLE_801aa0f0(cpu);
+        OSExitThread_HLE(cpu);
     }
 
     try {
