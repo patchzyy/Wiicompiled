@@ -42,13 +42,19 @@ public:
                 if (!std::equal(rest.begin(), rest.begin() + count, rule.path.begin(),
                                 [this](char a, char b) { return Fold(a) == b; })) continue;
                 const bool home = rule.path.back() != '/';
-                if (!end && count == rest.size() && (home || count < rule.path.size())) {
+                auto tail = rest.substr(count);
+                const bool partial = count < rule.path.size();
+                if (!end && (partial || (home && (tail.empty() || tail == ",")))) {
                     pending.erase(0, pos);
                     return result;
                 }
-                if (count < rule.path.size()) continue;
-                if (home && count < rest.size() && !Separator(rest[count]) &&
-                    std::string_view(" \t\r\n\"':;,)]}").find(rest[count]) == std::string_view::npos) continue;
+                if (partial) continue;
+                if (home && !tail.empty() && !Separator(tail.front())) {
+                    // a comma can be punctuation or part of a sibling directory name
+                    if (tail.front() == ',') tail.remove_prefix(1);
+                    constexpr std::string_view delimiters = " \t\r\n\"':;)]}";
+                    if (!tail.empty() && delimiters.find(tail.front()) == std::string_view::npos) continue;
+                }
                 result += rule.replacement;
                 pos += count;
                 matched = true;

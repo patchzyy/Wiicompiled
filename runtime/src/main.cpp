@@ -245,6 +245,12 @@ const std::filesystem::path& GetRunLogDirectory() {
              << "_" << secs << "_pid" << pid;
         const std::filesystem::path directory = logRoot / name.str();
         std::filesystem::create_directories(directory, ec);
+#if defined(__linux__)
+        // keep the first attempt's error separate from a terminal crash in the retried process
+        if (std::getenv(LinuxGraphicsRetry::Marker)) {
+            std::filesystem::rename(directory / "crash_summary.json", directory / "graphics_retry.json", ec);
+        }
+#endif
         return directory;
     }();
     return runDirectory;
