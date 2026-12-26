@@ -11,6 +11,9 @@
 #include "platform/host_platform.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
+#if defined(__linux__)
+#include "linux_graphics_retry.h"
+#endif
 
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_process.h>
@@ -58,6 +61,17 @@ bool StartNewInstance() noexcept {
     SDL_Environment* environment = SDL_CreateEnvironment(true);
     if (environment != nullptr) {
         SDL_UnsetEnvironmentVariable(environment, "WIICOMPILED_NO_FATAL_POPUP");
+#if defined(__linux__)
+        if (SDL_GetEnvironmentVariable(environment, LinuxGraphicsRetry::Marker)) {
+            SDL_UnsetEnvironmentVariable(environment, LinuxGraphicsRetry::Marker);
+            const auto key = LinuxGraphicsRetry::Layers;
+            if (const char* layers = SDL_GetEnvironmentVariable(environment, key)) {
+                const auto original = LinuxGraphicsRetry::OriginalLayers(layers);
+                if (original.empty()) SDL_UnsetEnvironmentVariable(environment, key);
+                else SDL_SetEnvironmentVariable(environment, key, original.c_str(), true);
+            }
+        }
+#endif
     }
     const SDL_PropertiesID props = SDL_CreateProperties();
     if (props == 0) {

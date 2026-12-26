@@ -138,7 +138,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_features(mkw_linux_graphics_retry_tests PRIVATE cxx_std_17)
     add_test(NAME mkw_linux_graphics_retry_tests COMMAND mkw_linux_graphics_retry_tests --test)
     add_test(NAME mkw_linux_graphics_retry_abort COMMAND mkw_linux_graphics_retry_tests --abort)
-    set_tests_properties(mkw_linux_graphics_retry_tests mkw_linux_graphics_retry_abort PROPERTIES TIMEOUT 10)
+    add_test(NAME mkw_linux_graphics_retry_failed_exec COMMAND mkw_linux_graphics_retry_tests --failed-exec)
+    set_tests_properties(mkw_linux_graphics_retry_tests mkw_linux_graphics_retry_abort
+                         mkw_linux_graphics_retry_failed_exec PROPERTIES TIMEOUT 10)
 endif()
 
 add_executable(mkw_log_paths_tests "${MKW_TEST_RUNTIME_DIR}/tests/log_paths_tests.cpp")

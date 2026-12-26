@@ -14,7 +14,7 @@ public:
     void AddHome(std::string path) {
         while (!path.empty() && Separator(path.back())) path.pop_back();
         const auto cut = path.find_last_of(windows_ ? "/\\" : "/");
-        if (cut == std::string::npos || cut == 0) return;
+        if (cut == std::string::npos) return;
         const std::string name = path.substr(cut + 1);
         Add(path, windows_ ? "%USERPROFILE%" : "~");
         Add("/" + name + "/", "/<user>/");
@@ -41,11 +41,14 @@ public:
                 const size_t count = std::min(rest.size(), rule.path.size());
                 if (!std::equal(rest.begin(), rest.begin() + count, rule.path.begin(),
                                 [this](char a, char b) { return Fold(a) == b; })) continue;
-                if (count < rule.path.size()) {
-                    if (end) continue;
+                const bool home = rule.path.back() != '/';
+                if (!end && count == rest.size() && (home || count < rule.path.size())) {
                     pending.erase(0, pos);
                     return result;
                 }
+                if (count < rule.path.size()) continue;
+                if (home && count < rest.size() && !Separator(rest[count]) &&
+                    std::string_view(" \t\r\n\"':;)]}").find(rest[count]) == std::string_view::npos) continue;
                 result += rule.replacement;
                 pos += count;
                 matched = true;

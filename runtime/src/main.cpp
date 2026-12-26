@@ -233,8 +233,12 @@ const std::filesystem::path& GetRunLogDirectory() {
 #else
         const auto pid = static_cast<unsigned long>(::getpid());
 #endif
+#if defined(__linux__)
+        const auto secs = LinuxGraphicsRetry::RunStart();
+#else
         const auto now = std::chrono::system_clock::now();
         const auto secs = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+#endif
 
         std::ostringstream name;
         name << (RuntimeProduct::IsRetroRewind() ? "retro_rewind" : "base")
@@ -444,8 +448,15 @@ void InitializeProcessTranscript(int argc, char** argv) {
         return;
     }
 
+    // initialize before registering the exit handler, which also filters fatal diagnostics
+    const auto& filter = LogFilter();
     const std::filesystem::path path = GetRunLogDirectory() / "console.log";
-    state.file.open(path, std::ios::out | std::ios::trunc | std::ios::binary);
+    auto mode = std::ios::trunc;
+#if defined(__linux__)
+    const char* retry = std::getenv(LinuxGraphicsRetry::Marker);
+    if (retry) mode = std::ios::app;
+#endif
+    state.file.open(path, std::ios::out | mode | std::ios::binary);
     if (!state.file) {
         return;
     }
@@ -463,6 +474,14 @@ void InitializeProcessTranscript(int argc, char** argv) {
 
     {
         std::lock_guard<std::mutex> lock(state.fileMutex);
+#if defined(__linux__)
+        if (retry) {
+            const auto* signal = std::strchr(retry, ':');
+            state.file << "\n[runtime] graphics startup failed";
+            if (signal) state.file << " with " << filter.Clean(signal + 1);
+            state.file << ", retrying without implicit Vulkan layers\n";
+        }
+#endif
         state.file << "[runtime] WiiCompiled "
                    << (setupVersion.empty() ? "version unknown" : setupVersion) << "\n";
         state.file << "[runtime] process transcript started\n";
@@ -473,7 +492,7 @@ void InitializeProcessTranscript(int argc, char** argv) {
             if (i != 1) {
                 state.file << ' ';
             }
-            state.file << LogFilter().Clean(argv[i]);
+            state.file << filter.Clean(argv[i]);
         }
         state.file << "\n";
         state.file.flush();
@@ -828,7 +847,7 @@ void WriteFatalLogImpl(std::string_view reason, std::string_view extraDetails = 
 
     out.flush();
     RT_LOG(RT_TAG_RUNTIME) << "crash artifacts written to "
-                           << RuntimeConfigFile::PathToUtf8(runDirectory) << std::endl;
+                           << LogFilter().Clean(RuntimeConfigFile::PathToUtf8(runDirectory)) << std::endl;
 }
 
 void SetRuntimeExitCodeImpl(int code) {
@@ -1435,7 +1454,7 @@ void PosixMemoryFaultHandler(int sig, siginfo_t* info, void* ucontextVoid) {
     }
 
 #if defined(__linux__)
-    g_graphicsRetry.OnFault();
+    g_graphicsRetry.OnFault(sig);
 #endif
 
     // Guard against re-entrancy: if we crash while reporting, don't recurse.
@@ -1484,7 +1503,7 @@ void InstallPosixMemoryFaultHandler() {
 
 void AbortSignalHandler(int signum) {
 #if defined(__linux__)
-    g_graphicsRetry.OnFault();
+    g_graphicsRetry.OnFault(signum);
 #endif
     // Guard against re-entrancy if multiple aborts are raised in quick succession
     if (g_abortSignalHandled.test_and_set()) {
@@ -1555,6 +1574,9 @@ static void AtExitHandler() {
 
 // Global terminate handler for uncaught exceptions
 static void TerminateHandler() {
+#if defined(__linux__)
+    g_graphicsRetry.Disarm();
+#endif
     SteamInputLayout::Release();
     // Skip detailed dump if already reported
     if (g_fatalErrorReported.load(std::memory_order_acquire)) {
@@ -1784,12 +1806,9 @@ int RuntimeMain(int argc, char** argv) {
         Wiimote::ConfigureSdlHints(RuntimeConfigFile::WiiRemotesEnabled());
 
 #if defined(__linux__)
-        if (std::getenv("WIICOMPILED_GRAPHICS_RETRY")) {
-            RT_LOG(RT_TAG_RUNTIME) << "retrying graphics startup without implicit Vulkan layers" << std::endl;
-        } else {
-            auto& transcript = GetProcessTranscriptState();
-            g_graphicsRetry.Arm(argv, transcript.savedStdoutFd, transcript.savedStderrFd);
-        }
+        auto& transcript = GetProcessTranscriptState();
+        g_graphicsRetry.Arm(argv, {transcript.savedStdoutFd, transcript.stdoutPipeWriteFd},
+                            {transcript.savedStderrFd, transcript.stderrPipeWriteFd});
 #endif
         const AuroraInfo auroraInfo = aurora_initialize(0, nullptr, &auroraConfig);
 #if defined(__linux__)
