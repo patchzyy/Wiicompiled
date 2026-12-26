@@ -1166,7 +1166,7 @@ extern "C" void TaskThread_request_FastDvd_80242C18(CpuContext* ctx) {
     static const uint32_t s_loadDvdTask = MKW_GADDR(8000B53C);
     if (ctx && ctx->gpr[4] == s_loadDvdTask) {
         ctx->gpr[3] = ctx->gpr[5];
-        MKW_GUEST_FUNC(8000B53C)(ctx);
+        InvokeIndirectCpu(s_loadDvdTask, ctx);
         Audio_HLE_PollDeferred();
         ctx->gpr[3] = 1u;
         return;
