@@ -1,4 +1,5 @@
 #include "gx_internal.h"
+#include "gx_interrupts.h"
 #include "runtime_log.h"
 #include "hle_stubs.h"
 
@@ -14,7 +15,13 @@ extern "C" void GX_HLE_FIFO_WriteFloat(float val) {
 }
 
 extern "C" void GX__SetDrawSync(uint32_t token) {
-    (void)token;
+    // no frame is needed for this: a token after the last draw of one has nothing left to wait for
+    GxWorker::Run([token] {
+        AuroraGXSync();
+        GxInterrupts::PostToken(static_cast<uint16_t>(token));
+    });
+    // the guest may only wait for the interrupt from here
+    GxWorker::Kick();
     try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) {
         if (Memory::Read32(gd + 0x5FCu)) GX__SetDirtyState();
         Memory::Write16(gd + 2, 0);
@@ -23,14 +30,12 @@ extern "C" void GX__SetDrawSync(uint32_t token) {
 
 PPC_NATIVE_OVERRIDE_VOID(GX::SetDrawSync, GX__SetDrawSync, (uint32_t token), (token));
 
-extern "C" void GX__FinishInterruptHandler() {
-    try {
-        uint32_t gd = Memory::Read32(kGXDataPtrAddr);
-        if (gd) Memory::Write16(gd + 0x0Au, static_cast<uint16_t>(Memory::Read16(gd + 0x0Au) | 0x0008u));
-        Memory::Write8(kGxDrawDoneFlagAddr, 1);
-    } catch (...) {}
+extern "C" uint32_t GX__ReadDrawSync() {
+    // a guest polling the token may not submit any more work.
+    GxWorker::Kick();
+    return GxInterrupts::LastToken();
 }
-PPC_NATIVE_OVERRIDE_VOID(GX::FinishInterruptHandler, GX__FinishInterruptHandler, (), ());
+PPC_NATIVE_OVERRIDE(GX::ReadDrawSync, GX__ReadDrawSync, uint32_t, (), ());
 
 extern "C" void GX__DrawDone() {
     VI_HLE_NoteDrawThread();
@@ -42,7 +47,9 @@ extern "C" void GX__DrawDone() {
     }
     GX_SYNC_INLINE(PerfStats::WaitSite::GXDrawDone);
     try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
-    GXDrawDone(); GX__FinishInterruptHandler();
+    GXDrawDone();
+    GxInterrupts::FinishDraw();
+    try { Memory::Write8(kGxDrawDoneFlagAddr, 1); } catch (...) {}
 }
 PPC_NATIVE_OVERRIDE_VOID(GX::DrawDone, GX__DrawDone, (), ());
 

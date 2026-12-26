@@ -42,10 +42,10 @@ const uint32_t kThreadQueueArrayAddr = GUEST_ADDRESS(OS::sRunQueue);
 constexpr size_t kThreadQueueArrayBytes = 0x100u;
 const uint32_t kSwitchThreadCallbackPtrAddr = GUEST_ADDRESS(OS::sSwitchThreadCallback);
 const uint32_t kSchedulerReschedCounterAddr = GUEST_ADDRESS(OS::sRunQueueHint);
-const uint32_t kSchedulerPendingFlagAddr = GUEST_ADDRESS(OS::sReschedule);
+const uint32_t kSchedulerPendingFlagAddr = GUEST_ADDRESS(OS::sRunQueueBits);
 // RVL OS uses this as the OSDisableScheduler/OSEnableScheduler nesting count.
 // SelectThread exits early while the count is non-zero.
-const uint32_t kSchedulerIdleFlagAddr = GUEST_ADDRESS(OS::sRunQueueBits);
+const uint32_t kSchedulerIdleFlagAddr = GUEST_ADDRESS(OS::sReschedule);
 const uint32_t kAlarmQueueAddr = GUEST_ADDRESS(OS::sAlarmQueue);
 
 constexpr uint32_t kThreadStateOffset = 0x2C8u;

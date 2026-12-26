@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 #include <toml.hpp>
+#include "game_info.h"
 #include "platform/host_platform.h"
 #include "host_file.h"
 #ifdef _WIN32
@@ -127,7 +128,12 @@ inline std::filesystem::path PathFromUtf8(std::string_view text) {
 }
 
 inline constexpr const char* kConfigFileName = "Config.toml";
-inline constexpr const char* kApplicationDirectoryName = "WiiCompiled";
+
+// every game has its own settings, disc and saves. Mario Kart Wii was here first and keeps the plain name.
+inline std::string ApplicationDirectoryName() {
+    const std::string id = kGame.id;
+    return id.starts_with("RMC") ? "WiiCompiled" : "WiiCompiled-" + id;
+}
 
 // Portable layout. A directory holding kPortableMarkerFileName is a portable root; every piece of
 // runtime user state (Config.toml, NAND, Cache, Logs) lives in <root>/UserData instead of
@@ -252,23 +258,23 @@ inline std::filesystem::path ApplicationDataDirectory() {
 #ifdef _WIN32
     PWSTR rawPath = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &rawPath)) && rawPath) {
-        const std::filesystem::path directory = std::filesystem::path(rawPath) / kApplicationDirectoryName;
+        const std::filesystem::path directory = std::filesystem::path(rawPath) / ApplicationDirectoryName();
         CoTaskMemFree(rawPath);
         return directory;
     }
 #elif defined(__APPLE__)
-    return RuntimePlatform::ApplicationDataDirectory(kApplicationDirectoryName);
+    return RuntimePlatform::ApplicationDataDirectory(ApplicationDirectoryName());
 #else
     // XDG Base Directory spec equivalent of FOLDERID_LocalAppData: $XDG_DATA_HOME if set and
     // non-empty, otherwise its default of $HOME/.local/share.
     if (const char* xdgDataHome = std::getenv("XDG_DATA_HOME"); xdgDataHome && *xdgDataHome) {
-        return std::filesystem::path(xdgDataHome) / kApplicationDirectoryName;
+        return std::filesystem::path(xdgDataHome) / ApplicationDirectoryName();
     }
     if (const char* home = std::getenv("HOME"); home && *home) {
-        return std::filesystem::path(home) / ".local" / "share" / kApplicationDirectoryName;
+        return std::filesystem::path(home) / ".local" / "share" / ApplicationDirectoryName();
     }
 #endif
-    return std::filesystem::current_path() / kApplicationDirectoryName;
+    return std::filesystem::current_path() / ApplicationDirectoryName();
 }
 
 inline std::filesystem::path ResolveConfigPath() {
@@ -291,7 +297,7 @@ inline void EnsureConfigFile() {
 
     std::ostringstream output;
     output << "# WiiCompiled user configuration\n"
-              "# Set paths.dvd_root to an extracted Mario Kart Wii DATA directory.\n\n"
+              "# Set paths.dvd_root to an extracted DATA directory of the game.\n\n"
               "[video]\n"
               "widescreen = true\n"
               "force_aspect = false\n"
@@ -337,7 +343,7 @@ inline void EnsureConfigFile() {
               "enabled = true\n"
               "# client_id = \"123456789012345678\"\n\n"
               "[paths]\n"
-              "# dvd_root = \"D:\\\\MarioKartWii\\\\DATA\"\n"
+              "# dvd_root = \"D:\\\\Game\\\\DATA\"\n"
               "# nand_root = \"D:\\\\WiiNand\"\n"
               "# retro_rewind_root = \"D:\\\\RetroRewind\\\\RetroRewind6\"\n"
               "# overlay_roots = [\"D:\\\\RetroRewind\"]\n";

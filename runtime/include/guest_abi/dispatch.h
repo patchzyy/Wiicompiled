@@ -498,7 +498,7 @@ inline MkwTranslatedBodyEntry FindDirectIndirectDispatchEntry(const DirectIndire
 class TranslatedFunctionRegistry {
 public:
     static void Register(TranslatedFunctionInfo info);
-    // Registers a hand-written function at every copy of its symbol; does nothing without one.
+    // registers a hand-written function at every copy of its symbol; does nothing without one.
     static void RegisterSymbol(TranslatedFunctionInfo info);
     static void Finalize();
     static inline bool IsLookupPublished() noexcept {

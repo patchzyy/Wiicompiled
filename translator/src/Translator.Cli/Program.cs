@@ -25,6 +25,7 @@ using Translator.Core.Mods;
 using Translator.Core.Mods.Mkwii;
 using Translator.Core.Ir;
 using Translator.Core.IO;
+using Translator.Core.NewGame;
 using Translator.Core.Parsing.Kamek;
 using Translator.Core.Parsing.Dol;
 using Translator.Core.Parsing.Rel;
@@ -39,10 +40,10 @@ CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.InvariantCulture;
 var command = args.Length > 0 ? args[0] : "info";
 var (optionValues, enabledFlags, firstCommandArgument, helpRequested, unrecognizedOption) =
     ParseCommandLineOptions(command, args);
-// Static: it must work where the disc pins do not exist, so it runs before the project
-// (and its pinned DOL/REL) is loaded and validated.
-if (command == "list-translation-inputs")
-    return RunListTranslationInputs(optionValues.GetValueOrDefault("--project"), helpRequested, unrecognizedOption);
+if (command is "new-game" or "make-signatures") return helpRequested ? ShowCommandHelp(command) : NewGameCommand.Run(args, CommandUsage(command));
+// these queries also run in workspaces without disc inputs
+if (command is "list-translation-inputs" or "project-info")
+    return RunProjectQuery(command, optionValues.GetValueOrDefault("--project"), helpRequested, unrecognizedOption);
 // Opt-in skip gate. Started before the project is loaded, so the project file, function map
 // and pinned inputs are read under the recorder like everything else the step touches.
 StepProvenanceSession? provenanceSession = null;
@@ -71,19 +72,24 @@ if (!helpRequested && unrecognizedOption is null)
 }
 var projectOption = optionValues.GetValueOrDefault("--project");
 var profileOption = optionValues.GetValueOrDefault("--profile");
-var project = !string.IsNullOrWhiteSpace(projectOption)
-    ? TranslationProjectConfig.Load(projectOption)
-    : null;
-var profile = project?.GetProfile(profileOption);
-if (profile is not null)
+TranslationProjectConfig? project;
+ProjectProfile? profile;
+try
 {
-    project!.ValidateProfile(profile);
+    project = string.IsNullOrWhiteSpace(projectOption) ? null : TranslationProjectConfig.Load(projectOption);
+    profile = project?.GetProfile(profileOption);
+}
+catch (InvalidDataException ex)
+{
+    Console.Error.WriteLine(ex.Message);
+    provenanceSession?.Finish(1);
+    return 1;
 }
 // The function map is the project's function-start oracle. Loading it here
 // also publishes the CodeWarrior save/restore thunk ranges, which three static
 // passes (guest ABI contracts, inline-thunk emission, inferred ABI) look up by
 // symbol name instead of carrying the same four literal addresses each.
-var functionMap = project?.Translation.FunctionMapPath is { } functionMapPath
+var functionMap = project?.FunctionMapPath is { } functionMapPath
     ? FunctionMap.Load(functionMapPath)
     : null;
 if (functionMap is not null)
@@ -103,32 +109,19 @@ var preferCachedInputs = enabledFlags.Contains("--prefer-cached-inputs");
 var runtimeNativeIndex = new Lazy<RuntimeNativeIndex>(() => ResolveNativeIndex(
     RequireProject().Runtime.NativeRegistrationRoot, RequireProject().Runtime.NativeIndex));
 var dolFile = new Lazy<DolFile>(LoadDol);
-var relFile = new Lazy<RelFile?>(LoadRel);
+var rels = new Lazy<IReadOnlyList<RelImage>>(LoadRels);
 var image = new Lazy<ProgramImage>(LoadImage);
 var canonicalIrStore = new CanonicalIrStore();
 // Hoisted out of the translator factory so the base pipeline can prewarm the
 // recursive ABI cache in one stable pass, exactly like translate-mod does.
 var inferredGuestAbi = new Lazy<InferredGuestFunctionAbiProvider>(() =>
     new InferredGuestFunctionAbiProvider(image.Value, canonicalIrStore));
-// Void-stub signatures are only trusted as declared guest ABIs when the stub
-// lives under runtime.native_abi_directories (the vetted set); everywhere else
-// the C++ signature is documentation and the inferred ABI stays authoritative.
+// only gx void stubs declare a trusted guest abi
 var declaredNativeAbi = new Lazy<RuntimeNativeFunctionAbiProvider?>(() =>
 {
-    var runtime = RequireProject().Runtime;
-    if (runtime.NativeAbiDirectories.Count == 0)
-        return null;
-    var root = Path.GetFullPath(runtime.NativeRegistrationRoot);
-    var prefixes = runtime.NativeAbiDirectories
-        .Select(directory =>
-        {
-            var relative = Path.GetRelativePath(root, Path.GetFullPath(directory)).Replace('\\', '/');
-            return relative == "." ? "" : relative.TrimEnd('/') + "/";
-        })
-        .ToArray();
+    const string nativeAbiDirectory = "hle/gx/";
     var scopedAddresses = runtimeNativeIndex.Value.Registrations
-        .Where(registration => prefixes.Any(prefix =>
-            registration.SourceFile.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+        .Where(registration => registration.SourceFile.StartsWith(nativeAbiDirectory, StringComparison.OrdinalIgnoreCase))
         .Select(static registration => registration.Address)
         .ToHashSet();
     return RuntimeNativeFunctionAbiProvider.FromIndex(runtimeNativeIndex.Value, scopedAddresses);
@@ -152,12 +145,15 @@ var baseTranslationExclusions = new Lazy<IReadOnlySet<uint>>(() =>
         .Where(static registration => registration.ExcludesBaseTranslation)
         .Select(static registration => registration.Address)
         .ToHashSet());
-// The base translation is shared across products, so mod-safety decisions must cover every enabled
+// the base translation is shared across products, so mod-safety decisions must cover every
 // profile's patch set, not just --profile. The launcher reuses one profile-less base for both vanilla
 // and Retro Rewind; keying on --profile alone let mod-patched callees get leaf-inlined into base
 // callers, baking vanilla code into the modded product (character-select corruption, LinkList panics).
 var modPatchProfiles = new Lazy<IReadOnlyList<Translator.Cli.Configuration.ProjectProfile>>(
-    () => CollectModPatchProfiles(project, profile));
+    () => RequireProject().Profiles.Values
+        .Where(p => TrackedFs.FileExists(p.CodePul))
+        .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
+        .ToArray());
 var modPatchedAddresses = new Lazy<IReadOnlySet<uint>>(() =>
     BuildModPatchedAddresses(modPatchProfiles.Value));
 var leafInliningBlockedTargets = new Lazy<IReadOnlySet<uint>>(() =>
@@ -168,11 +164,9 @@ var leafInliningBlockedTargets = new Lazy<IReadOnlySet<uint>>(() =>
 // canonical graph the emission wave lowers is already inlined and every
 // discovery entry point has to agree on it. The emission-time counterpart is
 // WithProjectCodegenPolicy.
-TranslationOptions WithProjectFrontEndPolicy(
-    TranslationOptions options, ProjectTranslation translation) =>
+TranslationOptions WithProjectFrontEndPolicy(TranslationOptions options) =>
     options with
     {
-        AllowUnsupportedInstructions = translation.AllowUnsupportedInstructions,
         // Splicing a body whose runtime winner is a native registration, a
         // dropped translation or a Kamek overlay would silently keep executing
         // the original bytes.
@@ -226,40 +220,38 @@ finally
     provenanceSession?.Finish(commandExitCode);
 }
 
-/// <summary>
-/// Every existing file a translation of the project at <paramref name="projectPath"/> reads,
-/// except the pinned disc inputs: one absolute path per line on stdout, ordinal order.
-/// Static - nothing is translated and the DOL/REL are neither opened nor required.
-/// </summary>
-static int RunListTranslationInputs(string? projectPath, bool helpRequested, string? unrecognizedOption)
+static int RunProjectQuery(string command, string? projectPath, bool helpRequested, string? unrecognizedOption)
 {
-    if (helpRequested) return ShowCommandHelp("list-translation-inputs");
+    if (helpRequested) return ShowCommandHelp(command);
     if (unrecognizedOption is not null)
     {
-        Console.Error.WriteLine($"Unrecognized option '{unrecognizedOption}' for command 'list-translation-inputs'.");
-        WriteUsage(Console.Error, new[] { "list-translation-inputs" });
+        Console.Error.WriteLine($"Unrecognized option '{unrecognizedOption}' for command '{command}'.");
+        WriteUsage(Console.Error, new[] { command });
         return 2;
     }
     if (string.IsNullOrWhiteSpace(projectPath))
     {
-        Console.Error.WriteLine("list-translation-inputs requires --project <recomp.yml>.");
+        Console.Error.WriteLine($"{command} requires --project <recomp.yml>.");
         return 2;
     }
-    IReadOnlyList<string> inputs;
     try
     {
-        inputs = TranslationProjectConfig.ListTranslationInputs(projectPath);
+        var config = TranslationProjectConfig.Parse(projectPath);
+        if (command == "project-info")
+            Console.WriteLine(config.ProjectInfoJson());
+        else
+        {
+            var output = new StringBuilder();
+            foreach (var input in config.ListTranslationInputs()) output.Append(input).Append('\n');
+            Console.Write(output);
+        }
+        return 0;
     }
     catch (Exception ex)
     {
-        Console.Error.WriteLine($"list-translation-inputs failed: {ex.Message}");
+        Console.Error.WriteLine($"{command} failed: {ex.Message}");
         return 1;
     }
-    var output = new StringBuilder();
-    foreach (var input in inputs) output.Append(input).Append('\n');
-    Console.Out.Write(output.ToString());
-    Console.Out.Flush();
-    return 0;
 }
 
 static int? EffectiveThreadCount(string? threadsText)
@@ -321,7 +313,7 @@ int RunCheckBaseModAwareness()
     return 0;
 }
 
-// The runtime names the guest functions it replaces; the project's map says where they are.
+// the runtime names the guest functions it replaces; the project's map says where they are.
 RuntimeNativeIndex ResolveNativeIndex(string nativeSourceDirectory, string? indexPath) =>
     RuntimeNativeIndexBuilder.Resolve(nativeSourceDirectory, indexPath, Console.Error)
         .WithNativeCallCatalog(nativeSourceDirectory)
@@ -329,7 +321,7 @@ RuntimeNativeIndex ResolveNativeIndex(string nativeSourceDirectory, string? inde
 
 int RunEmitBuildShards()
 {
-    // The project's map decides where the natives are.
+    // the project's map decides where the natives are.
     if (project is null)
     {
         Console.Error.WriteLine("emit-build-shards requires --project <path>.");
@@ -527,9 +519,8 @@ int RunInfo()
         Console.WriteLine($"Project : {project.Identity.DisplayName} ({project.Identity.Id})");
         Console.WriteLine($"Memory  : 0x{project.Memory.Base:X8}+0x{project.Memory.Size:X}");
         Console.WriteLine($"DOL     : {project.Inputs.Dol.Path}");
-        Console.WriteLine(project.Inputs.Rel is null
-            ? "REL     : none"
-            : $"REL     : {project.Inputs.Rel.Path} @ 0x{project.Inputs.Rel.LoadAddress:X8}");
+        foreach (var (rel, linked) in project.Inputs.Rels.Zip(rels.Value))
+            Console.WriteLine($"REL     : {rel.Path} @ 0x{linked.BaseAddress:X8}");
     }
     return 0;
 }
@@ -564,14 +555,7 @@ int RunValidateRetroWfcPayload()
 
 int RunTranslateRecursive(string? firstCommandArgument)
 {
-    if (firstCommandArgument is null || firstCommandArgument.StartsWith("--", StringComparison.Ordinal))
-    {
-        Console.Error.WriteLine("Usage: translator translate-recursive <start_addr> [--outdir path] [--output-metadata path] [--threads N] [--prune-stale] [--emit-build-shards path]");
-        return 1;
-    }
-
-    var startAddr = ParseAddress(firstCommandArgument);
-    var allowUnsupportedInstructions = RequireProject().Translation.AllowUnsupportedInstructions;
+    var startAddr = firstCommandArgument is null ? dolFile.Value.EntryPoint : ParseAddress(firstCommandArgument);
     var outDir = optionValues.GetValueOrDefault("--outdir") ?? RequireProject().Output.Functions;
     var outputMetadataPath = optionValues.GetValueOrDefault("--output-metadata");
     var productionSourceBundlePath = optionValues.GetValueOrDefault("--production-source-bundle");
@@ -626,13 +610,14 @@ int RunTranslateRecursive(string? firstCommandArgument)
         // fall-through interior-entry detection for the base manifest.
         var translatedFlowCoverage = new Dictionary<uint, uint[]>();
         var translatedFunctionEnds = new Dictionary<uint, uint>();
-        // Every map entry is a function start, so the whole boundary set is known
-        // before the first decode instead of accumulating as discovery proceeds.
+        // the map, the modules' entry points and code pointers in data give most function starts before
+        // the first decode; the walk finds the rest.
+        var knownStarts = FunctionSeeds.Collect(
+                image.Value, startAddr, functionMap, BuildExecutableRanges(), CollectDataSectionFunctionPointerTargets())
+            .Concat(rels.Value.SelectMany(static rel => rel.EntryPoints)).Distinct().ToArray();
         var knownBaseFunctionEntryPoints = BuildKnownBaseFunctionEntryPoints(
             outDir,
-            RequireProject().Translation.EntryPoints
-                .Append(startAddr)
-                .Concat(functionMap?.Addresses ?? Array.Empty<uint>()),
+            knownStarts,
             includeGeneratedHistory: false);
         Console.WriteLine($"[translator] Loaded {knownBaseFunctionEntryPoints.Count:N0} known base function start(s) for tail-call boundary detection.");
         if (functionMap is not null)
@@ -659,7 +644,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
         // on a decode or lift failure they are skipped with a count instead of
         // failing the run: unlike a walked call target, nothing proves the map
         // entry is really code, and one noisy line must not block a release.
-        var speculativeSeeds = new Queue<uint>(functionMap?.Addresses ?? Array.Empty<uint>());
+        var speculativeSeeds = new Queue<uint>(knownStarts);
         var speculativeSkips = new List<(uint Address, string Reason)>();
 
         var count = 0;
@@ -673,8 +658,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
             string Name,
             string Path,
             int MaxInstructions,
-            int MaxBytes,
-            bool AllowUnsupported)>();
+            int MaxBytes)>();
         var baseOutputPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         BaseTranslationOutputMetadata? completedOutputMetadata = null;
         BaseTranslationModAwareness? completedModAwareness = null;
@@ -906,8 +890,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
         {
             var options = WithProjectFrontEndPolicy(new TranslationOptions(
                 work.Name,
-                KnownFunctionEntryPoints: knownBaseFunctionEntryPoints),
-                RequireProject().Translation);
+                KnownFunctionEntryPoints: knownBaseFunctionEntryPoints));
             return translator.Value.Discover(work.Address, options);
         }
 
@@ -952,8 +935,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 work.Name,
                 outputPath,
                 TranslationOptions.Default.MaxInstructions,
-                TranslationOptions.Default.MaxBytes,
-                allowUnsupportedInstructions);
+                TranslationOptions.Default.MaxBytes);
         }
 
         // The call-graph walk from the entry point, then everything the configured map
@@ -965,21 +947,16 @@ int RunTranslateRecursive(string? firstCommandArgument)
         var walkReachable = count;
         var walkTranslated = translated.ToHashSet();
         ProcessSpeculativeSeeds();
-        if (functionMap is not null)
+        Console.WriteLine(
+            $"[translator] Function starts: {walkReachable:N0} reached by the call-graph walk, " +
+            $"{count - walkReachable:N0} added from the map and code pointers.");
+        if (speculativeSkips.Count != 0)
         {
-            Console.WriteLine(
-                $"[translator] Function starts: {walkReachable:N0} reached by the call-graph walk, " +
-                $"{count - walkReachable:N0} added speculatively from the map.");
-            if (speculativeSkips.Count != 0)
+            foreach (var (address, reason) in speculativeSkips.OrderBy(static skip => skip.Address).Take(20))
             {
-                foreach (var (address, reason) in speculativeSkips.OrderBy(static skip => skip.Address).Take(20))
-                {
-                    Console.WriteLine($"[translator]   skipped map entry 0x{address:X8}: {reason}");
-                }
-                Console.WriteLine(
-                    $"[translator] Skipped {speculativeSkips.Count:N0} map entry/entries that did not translate; " +
-                    "these are seeded only by the map and are never reached by a call.");
+                Console.WriteLine($"[translator]   skipped 0x{address:X8}: {reason}");
             }
+            Console.WriteLine($"[translator] Skipped {speculativeSkips.Count:N0} start(s) that did not translate; no call reaches them.");
         }
 
         if (baseSummaries.Count > 0)
@@ -1018,9 +995,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                         work.Name,
                         MaxInstructions: work.MaxInstructions,
                         MaxBytes: work.MaxBytes,
-                        AllowUnsupportedInstructions: work.AllowUnsupported,
-                        KnownFunctionEntryPoints: knownBaseFunctionEntryPoints),
-                        RequireProject().Translation));
+                        KnownFunctionEntryPoints: knownBaseFunctionEntryPoints)));
                     repairedSummaries[i] = GqrFunctionSummary.Create(repaired.Ssa.Function);
                     canonicalIrStore.Put(address, repaired.Ssa.Function);
                     repairedEnds[i] = GetFunctionInstructionEnd(repaired);
@@ -1059,7 +1034,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
             var gqrUnknownEntryRoots = GqrInterproceduralAnalysis.SelectUnknownEntryRoots(
                 baseSummaries,
                 [startAddr],
-                (functionMap?.Addresses ?? Array.Empty<uint>()).Where(address => !walkTranslated.Contains(address)));
+                knownStarts.Where(address => !walkTranslated.Contains(address)));
             var gqrAnalysis = GqrInterproceduralAnalysis.Analyze(
                 baseSummaries,
                 gqrUnknownEntryRoots);
@@ -1173,6 +1148,42 @@ int RunTranslateRecursive(string? firstCommandArgument)
             foreach (var pair in nativeGuestEffects.Contracts)
                 guestAbiContracts[pair.Key] = pair.Value;
 
+            var pollLoops = new PollLoops(
+                canonicalGuestFunctions,
+                address => residentTranslationExclusions.Contains(address) ||
+                           nativeGuestEffects.Contracts.ContainsKey(address),
+                name => functionMap?.AddressesOf(name) ?? []);
+            var pollingByIndex = new IrFunction?[emissionAddresses.Length];
+            var pollLoopCounts = new int[emissionAddresses.Length];
+            IndexedParallel.For(emissionAddresses.Length, parallelOptions, i =>
+                pollingByIndex[i] = pollLoops.AddServiceCalls(emissionAddresses[i], out pollLoopCounts[i]));
+            var pollingFunctions = new HashSet<uint>();
+            for (var i = 0; i < emissionAddresses.Length; i++)
+            {
+                if (pollingByIndex[i] is not { } polling) continue;
+                var address = emissionAddresses[i];
+                canonicalIrStore.Put(address, polling);
+                if (bufferedGuestFunctions is not null) bufferedGuestFunctions[address] = polling;
+                pollingFunctions.Add(address);
+            }
+            // the service call can run guest callbacks and other threads, below whatever called the loop.
+            foreach (var address in GuestAbiInterproceduralAnalyzer.WithTransitiveCallers(guestAbiContracts, pollingFunctions))
+            {
+                var contract = guestAbiContracts[address];
+                guestAbiContracts[address] = contract with
+                {
+                    GprReadBeforeWriteMask = contract.GprReadBeforeWriteMask | (1u << 1),
+                    BoundaryFlags = contract.BoundaryFlags |
+                                    GuestCallBoundaryFlags.InvokesGuestCode | GuestCallBoundaryFlags.CanSwitchThreads
+                };
+            }
+            Console.WriteLine(
+                $"[translator] Poll loops: {pollLoopCounts.Sum():N0} in {pollingFunctions.Count:N0} function(s)" +
+                string.Concat(pollingFunctions.Order().Select((address, index) =>
+                    $"{(index == 0 ? ": " : ", ")}0x{address:X8} {functionMap?.NameOf(address)}".TrimEnd())) + ".");
+
+            LogPhase("poll loops");
+
             // Determine the state that is actually consumed after each direct
             // call. Public CpuContext wrappers retain the complete architectural
             // behavior; native internal entries return only this union of
@@ -1216,9 +1227,6 @@ int RunTranslateRecursive(string? firstCommandArgument)
 
             LogPhase("guest state liveness");
 
-            // Residency, boundary narrowing and the stack elisions all come from
-            // WithProjectCodegenPolicy below, which every emitting path shares.
-            var residentPolicy = RequireProject().Translation;
             // A Kamek write into a translated function makes a mod overlay its runtime winner, with
             // effects this liveness pass never computed, so callers need the full residency fence.
             // Every function that reaches one through direct calls has a contract built from the base
@@ -1349,7 +1357,6 @@ int RunTranslateRecursive(string? firstCommandArgument)
                         work.Name,
                         MaxInstructions: work.MaxInstructions,
                         MaxBytes: work.MaxBytes,
-                        AllowUnsupportedInstructions: work.AllowUnsupported,
                         KnownFunctionEntryPoints: knownBaseFunctionEntryPoints,
                         GqrEntryConstants: selectedGqrConstants,
                         GqrCalleeWriteMasks: gqrAnalysis.WriteMasks,
@@ -1362,9 +1369,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                         StateFreeCallSymbols: stateFreeCallSymbols,
                         StateFreeCallSiteVariants: stateFreeCallSiteVariantsByCaller.GetValueOrDefault(address),
                          StateFreeEntryVariants: stateFreeEntryVariantsByTarget.GetValueOrDefault(address),
-                         ModOverridableCallTargets: modOverridableCallTargets),
-                    residentPolicy,
-                    address);
+                         ModOverridableCallTargets: modOverridableCallTargets));
             }
 
             // Populate the recursive ABI inference cache once, in stable global order, before
@@ -1458,11 +1463,21 @@ int RunTranslateRecursive(string? firstCommandArgument)
                     if (++refinementPass > 64)
                         throw new InvalidOperationException($"State-free ABI signatures did not converge for component {componentIndex}.");
                     changed = false;
-                    foreach (var address in members)
+                    foreach (var address in members.Where(stateFreeAbiFunctions.Contains))
                     {
-                        var refined = RefineStateFreeContract(address);
-                        if (stateFreeAbiContracts[address] == refined) continue;
-                        stateFreeAbiContracts[address] = refined;
+                        try
+                        {
+                            var refined = RefineStateFreeContract(address);
+                            if (stateFreeAbiContracts[address] == refined) continue;
+                            stateFreeAbiContracts[address] = refined;
+                        }
+                        catch (StateFreeContextException)
+                        {
+                            // its callers have not been refined yet, so they still get the ordinary call.
+                            stateFreeAbiFunctions.Remove(address);
+                            stateFreeAbiContracts.Remove(address);
+                            stateFreeCallSymbols.Remove(address);
+                        }
                         changed = true;
                     }
                 }
@@ -1582,8 +1597,8 @@ int RunTranslateRecursive(string? firstCommandArgument)
             foreach (var (caller, variants) in mutableCallSiteVariants)
                 stateFreeCallSiteVariantsByCaller[caller] = variants;
 
-            if (stateFreeInterfaceLeaves.Length != 0)
-                Console.WriteLine($"[translator] Derived {stateFreeInterfaceLeaves.Length:N0} state-free interfaces and " +
+            if (stateFreeAbiContracts.Count != 0)
+                Console.WriteLine($"[translator] Derived {stateFreeAbiContracts.Count:N0} state-free interfaces and " +
                                   $"{compactVariantCount:N0} compact call-site specialization(s) from liveness.");
             LogPhase("state-free refinement");
 
@@ -1780,8 +1795,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
         if (unsupportedInstructionCount > 0)
         {
             Console.WriteLine(
-                $"[translator] DEVELOPER OUTPUT: preserved {unsupportedInstructionCount:N0} unsupported instruction(s) " +
-                "as runtime traps; release metadata will reject this translation.");
+                $"[translator] {unsupportedInstructionCount:N0} unsupported instruction(s) became traps that stop the game when reached.");
         }
         if (pruneStale && emittedPaths is not null)
         {
@@ -2001,7 +2015,7 @@ int RunTranslateModCore(string? outputDirectoryOverride)
                 $"awareness of this mod's Code.pul (sha256 {codePulSha256}). Its leaf-inlining and residency " +
                 "decisions may bypass the mod's patches, which silently breaks the modded product. " +
                 "Retranslate the base with this mod's Code.pul present (it is picked up automatically from " +
-                "every enabled project profile), then re-run translate-mod.");
+                "every project profile), then re-run translate-mod.");
             return 1;
         }
     }
@@ -2015,17 +2029,16 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     var explicitRetroWfcPayloadSpec = optionValues.GetValueOrDefault("--retro-wfc-payload");
     var retroWfcPayloadSpec = skipRetroWfc
         ? null
-        : explicitRetroWfcPayloadSpec ??
-          (profile?.EnableRetroWfc == true ? profile.RetroWfcPayload : null);
+        : explicitRetroWfcPayloadSpec ?? profile?.RetroWfcPayload;
     var requestedRetroWfc = !string.IsNullOrWhiteSpace(retroWfcPayloadSpec);
-    if (requestedRetroWfc && profile?.EnableRetroWfc != true)
+    if (requestedRetroWfc && profile?.RetroWfcPayload is null)
     {
-        Console.Error.WriteLine("[translator] Retro WFC lowering is project-specific and requires a profile with enable_retro_wfc: true.");
+        Console.Error.WriteLine("[translator] Retro WFC lowering is project-specific and requires a profile with a Retro WFC bootstrap hook.");
         return 1;
     }
     var modName = optionValues.GetValueOrDefault("--mod-name")
         ?? (!string.IsNullOrWhiteSpace(modRoot) ? Path.GetFileName(Path.GetFullPath(modRoot)) : "Pulsar Mod");
-    var region = optionValues.GetValueOrDefault("--region") ?? profile?.Region ?? "P";
+    var region = optionValues.GetValueOrDefault("--region") ?? project?.Identity.Region ?? "P";
     if (project?.Identity.Region is { } projectRegion &&
         !string.Equals(region, projectRegion, StringComparison.OrdinalIgnoreCase))
     {
@@ -2034,11 +2047,11 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     }
     var moduleGuestBase = optionValues.GetValueOrDefault("--module-guest-base") is { } moduleBaseText
         ? ParseAddress(moduleBaseText)
-        : profile?.ModuleGuestBase ?? 0x81700000u;
+        : MemoryLayout.RamBase + (uint)MemoryLayout.RamSize;
     var moduleLinkBaseText = optionValues.GetValueOrDefault("--module-link-base");
     var moduleLinkBase = moduleLinkBaseText is not null
         ? ParseAddress(moduleLinkBaseText)
-        : profile?.ModuleLinkBase ?? 0x803992E0u;
+        : profile?.ModuleLinkBase ?? moduleGuestBase;
     TrackedFs.CreateDirectory(outDir);
 
     var pul = KamekPulFile.Load(codePul);
@@ -2052,8 +2065,11 @@ int RunTranslateModCore(string? outputDirectoryOverride)
             Console.WriteLine("[translator] Applied Retro Rewind's NTSC-U ESRB skip statically at 0x80604094.");
         selected = esrb;
     }
-    if (requestedRetroWfc && profile?.RetroWfcLegacyBootstrapHook is { } legacyBootstrapHook)
+    if (requestedRetroWfc && profile?.RetroWfcPayload is not null)
     {
+        const string hook = RetroWfcBootstrapSuppressor.HookedFunction;
+        if (functionMap?.AddressesOf(hook) is not [var legacyBootstrapHook])
+            throw new InvalidDataException($"Retro WFC needs one address for {hook} in MAP.txt.");
         selected = RetroWfcBootstrapSuppressor.Suppress(selected, legacyBootstrapHook);
         Console.WriteLine(
             $"[translator] Suppressed legacy Retro WFC payload bootstrap hook at 0x{legacyBootstrapHook:X8}; " +
@@ -2098,7 +2114,7 @@ int RunTranslateModCore(string? outputDirectoryOverride)
         Console.WriteLine($"[translator] Retro WFC shared payload validated: {retroWfcLoweringPlan.StaticBytePatches.Count:N0} static byte patch(es), {retroWfcLoweringPlan.ExecutableHooks.Count:N0} executable hook(s), {retroWfcLoweringPlan.StaticPointers.Count:N0} static pointer(s).");
     }
 
-    var relFileSize = project is null ? 0u : relFile.Value?.FileSize ?? 0u;
+    var relFileSize = project is not null && rels.Value is [var rel] ? rel.Module.FileSize : 0u;
     var patchPlan = KamekPatchPlanner.Build(selected, baseManifest, moduleGuestBase, relFileSize);
     var continuationPlan = ContinuationPlanner.Build(selected, baseManifest, moduleGuestBase);
 
@@ -2804,9 +2820,7 @@ int EmitModCpp(
                 LrContinuationCallTargets: lrContinuationCallTargets,
                 LinkedCallFallthroughLrOverrides: linkedCallFallthroughLrOverrides,
                 KnownFunctionEntryPoints: knownFunctionEntryPoints,
-                GqrInvariants: modGqrInvariants),
-            RequireProject().Translation,
-            continuation.Address);
+                GqrInvariants: modGqrInvariants));
         return new ModTranslationWork(
             continuation.Address,
             options,
@@ -2835,9 +2849,7 @@ int EmitModCpp(
                 LrContinuationCallTargets: lrContinuationCallTargets,
                 LinkedCallFallthroughLrOverrides: linkedCallFallthroughLrOverrides,
                 KnownFunctionEntryPoints: knownFunctionEntryPoints,
-                GqrInvariants: modGqrInvariants),
-            RequireProject().Translation,
-            overlay.Start);
+                GqrInvariants: modGqrInvariants));
         return new ModTranslationWork(
             overlay.Start,
             options,
@@ -2897,9 +2909,7 @@ int EmitModCpp(
                     ModuleLinkBase: moduleLinkBase,
                     ModuleGuestBase: overlayBuild.ModuleGuestBase,
                     ModuleLinkedCodeSize: moduleLinkedCodeSize,
-                    GqrInvariants: modGqrInvariants),
-                RequireProject().Translation,
-                start.Address);
+                    GqrInvariants: modGqrInvariants));
             wave.Add(new ModTranslationWork(
                 start.Address,
                 options,
@@ -2988,10 +2998,7 @@ static string ModuleFunctionName(uint address)
 
 ProgramImage BuildSyntheticModProgramImage(string outDir, OverlayBuildResult overlayBuild)
 {
-    var loadedProject = RequireProject();
-    var rel = relFile.Value ?? throw new InvalidOperationException("Kamek mod translation currently requires the project's single configured REL.");
-    var relImage = rel.BuildImage(loadedProject.Inputs.Rel!.LoadAddress);
-    var baseImage = new ProgramImageBuilder().Build(dolFile.Value, relImage, loadedProject.Memory.Base, loadedProject.Memory.Size);
+    var baseImage = image.Value;
     var memory = baseImage.Memory.ToArray();
 
     CopyFileToGuest(
@@ -3129,26 +3136,26 @@ int RunEmitBaseManifest()
         ? null
         : BaseTranslationOutputMetadataFile.Read(outputMetadataPath);
     outputMetadata?.RequireReleaseEligible(outputMetadataPath!);
-    var region = optionValues.GetValueOrDefault("--region") ?? loadedProject.Identity.Region ?? "unknown";
+    var region = optionValues.GetValueOrDefault("--region") ?? loadedProject.Identity.Region;
 
-    var rel = relFile.Value ?? throw new InvalidOperationException("Base mod manifest generation currently requires the project's single configured REL.");
-    var relImage = rel.BuildImage(loadedProject.Inputs.Rel!.LoadAddress);
-    var baseImage = new ProgramImageBuilder().Build(dolFile.Value, relImage, loadedProject.Memory.Base, loadedProject.Memory.Size);
+    if (loadedProject.Inputs.Rels is not [{ LoadAddress: not null, Path: var relPath }] || rels.Value is not [var rel])
+        throw new InvalidOperationException("Base mod manifest generation requires one REL with a fixed address.");
+    var baseImage = new ProgramImageBuilder().Build(dolFile.Value, rels.Value, loadedProject.Memory.Base, loadedProject.Memory.Size);
     var result = BaseManifestBuilder.BuildAndWrite(
         dolFile.Value,
+        rel.Module,
         rel,
-        relImage,
         baseImage,
         functionsDir,
         outDir,
-        loadedProject.Identity.BaseManifestFormat,
-        loadedProject.Identity.GameId ?? loadedProject.Identity.Id,
+        "recomp-base-manifest",
+        loadedProject.Identity.GameId,
         region,
         loadedProject.Identity.BaseManifestStem,
         loadedProject.Memory.Base,
         dolFile.Value.MemoryRange.Start,
         Path.GetFileName(loadedProject.Inputs.Dol.Path),
-        Path.GetFileName(loadedProject.Inputs.Rel.Path),
+        Path.GetFileName(relPath),
         outputMetadata);
 
     Console.WriteLine($"[translator] Wrote base manifest: {result.ManifestPath}");
@@ -3162,21 +3169,9 @@ int RunGenerateDataInit()
 {
     var loadedProject = RequireProject();
     var output = loadedProject.Output.DataInitializer;
-    var dolPath = loadedProject.Inputs.Dol.Path;
-    string? relPath = loadedProject.Inputs.Rel?.Path;
-
-    var dol = DolFile.Load(dolPath);
+    var dol = dolFile.Value;
     WriteRuntimeConfig(dol);
 
-    // Load the REL file for runtime embedding (apply relocations since runtime does not OSLink)
-    RelImage? relImage = null;
-    if (!string.IsNullOrWhiteSpace(relPath) && loadedProject.Inputs.Rel is { } configuredRel && TrackedFs.FileExists(relPath))
-    {
-        relImage = RelFile.Load(relPath).BuildImage(
-            configuredRel.LoadAddress,
-            applyRelocations: true);
-    }
-    
     // Generate the data section initializer
     var outputDir = Path.GetDirectoryName(output);
     if (!string.IsNullOrEmpty(outputDir))
@@ -3185,10 +3180,9 @@ int RunGenerateDataInit()
     }
     DataSectionGenerator.Generate(
         dol,
-        relImage,
+        rels.Value,
         output,
-        loadedProject.Identity.DisplayName,
-        relPath is null ? "rel_module" : Path.GetFileNameWithoutExtension(relPath));
+        loadedProject.Identity.DisplayName);
     
     // Emit the guest symbol table for crash-report symbolization. The function
     // map is already the project's authoritative name source; the runtime only
@@ -3198,7 +3192,7 @@ int RunGenerateDataInit()
 
     // Calculate total size
     var dolDataSize = dol.Sections.Where(s => s.HasData).Sum(s => s.Size);
-    var relDataSize = relImage?.Data.Length ?? 0;
+    var relDataSize = rels.Value.Sum(rel => rel.Data.Length);
     var totalSize = dolDataSize + relDataSize;
 
     Console.WriteLine($"[translator] Generated data section initializer: {output}");
@@ -3744,24 +3738,10 @@ HashSet<uint> CollectDataSectionFunctionPointerTargets()
     }
 
     // Scan REL data sections (non-executable) using the relocated image bytes.
-    var rel = relFile.Value;
-    if (rel is null)
+    foreach (var rel in rels.Value)
+    foreach (var section in rel.Module.Sections.Where(s => !s.Executable && s.FileOffset != 0))
     {
-        return candidates;
-    }
-    var relBase = image.Value.RelRange.Start;
-    var memory = image.Value.Memory;
-
-    foreach (var section in rel.Sections.Where(s => !s.Executable && s.FileOffset != 0 && s.Size >= 4))
-    {
-        var absStart = relBase + section.FileOffset;
-        if (!image.Value.Contains(absStart, checked((int)section.Size)))
-        {
-            continue;
-        }
-        var memOffset = image.Value.GetOffset(absStart, checked((int)section.Size));
-
-        var span = memory.AsSpan(memOffset, (int)section.Size);
+        var span = rel.Data.AsSpan((int)section.FileOffset, (int)section.Size);
         for (var offset = 0; offset + 4 <= span.Length; offset += 4)
         {
             var value = BinaryPrimitives.ReadUInt32BigEndian(span.Slice(offset, 4));
@@ -3807,16 +3787,9 @@ HashSet<uint> CollectDataSectionFunctionPointerTargets()
                         }
                     }
 
-                    if (relFile.IsValueCreated && relFile.Value is not null && image.IsValueCreated)
+                    if (rels.IsValueCreated)
                     {
-                        var relBase = image.Value.RelRange.Start;
-                        foreach (var s in relFile.Value.Sections)
-                        {
-                            if (s.Executable && s.Size > 0 && s.FileOffset != 0)
-                            {
-                                ranges.Add(AddressRange.FromStartAndSize(relBase + s.FileOffset, s.Size));
-                            }
-                        }
+                        ranges.AddRange(rels.Value.SelectMany(rel => rel.ExecutableRanges));
                     }
 
                     Volatile.Write(ref _executableRanges, ranges);
@@ -3858,13 +3831,7 @@ List<AddressRange> BuildExecutableRanges()
     var ranges = new List<AddressRange>();
     ranges.AddRange(dolFile.Value.Sections.Where(s => s.IsExecutable).Select(s => s.Range));
 
-    if (relFile.Value is { } rel)
-    {
-        var relBase = image.Value.RelRange.Start;
-        ranges.AddRange(rel.Sections
-            .Where(s => s.Executable && s.FileOffset != 0 && s.Size > 0)
-            .Select(s => AddressRange.FromStartAndSize(relBase + s.FileOffset, s.Size)));
-    }
+    ranges.AddRange(rels.Value.SelectMany(rel => rel.ExecutableRanges));
 
     return ranges;
 }
@@ -3912,6 +3879,9 @@ static string[] KnownCommands() => new[]
     "emit-native-index",
     "check-base-mod-awareness",
     "validate-retro-wfc-payload",
+    "new-game",
+    "make-signatures",
+    "project-info",
     "list-translation-inputs"
 };
 
@@ -3928,7 +3898,7 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
     {
         new("--provenance-file", "path")
     }),
-    "translate-recursive" => ("<start_addr>", new CommandOption[]
+    "translate-recursive" => ("[<start_addr>]", new CommandOption[]
     {
         new("--outdir", "path"),
         new("--output-metadata", "path"),
@@ -3950,8 +3920,8 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
         new("--mod-name", "name"),
         new("--base-translation-output-metadata", "path"),
         new("--region", "P"),
-        new("--module-guest-base", "0x81700000"),
-        new("--module-link-base", "0x803992E0"),
+        new("--module-guest-base", "address"),
+        new("--module-link-base", "address"),
         new("--threads", "N"),
         new("--retro-wfc-payload", "path-or-url"),
         new("--skip-retro-wfc"),
@@ -3986,7 +3956,8 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
         new("--out", "generated/build_shards"),
         new("--provenance-file", "path")
     }),
-    "list-translation-inputs" => (null, new CommandOption[]
+    "new-game" => ("<extracted disc folder>", new CommandOption[] { new("--name", "<folder name>") }),
+    "make-signatures" or "list-translation-inputs" or "project-info" => (null, new CommandOption[]
     {
         new("--project", "path/to/recomp.yml", Required: true)
     }),
@@ -4040,9 +4011,6 @@ static (Dictionary<string, string> Values, HashSet<string> Flags, string? FirstC
         var token = args[index];
         // The first --project and --profile pairs can precede the command's positional argument.
         var firstGlobalValue = (token is "--project" or "--profile") && !values.ContainsKey(token);
-        if (!firstGlobalValue)
-            firstCommandArgument ??= token;
-
         if (valueNames.Contains(token))
         {
             if (index + 1 == args.Length)
@@ -4066,6 +4034,8 @@ static (Dictionary<string, string> Values, HashSet<string> Flags, string? FirstC
             helpRequested = true;
         else if (token.StartsWith('-'))
             unrecognizedOption ??= token;
+        else
+            firstCommandArgument ??= token;
     }
 
     return (values, flags, firstCommandArgument, spec is not null && helpRequested,
@@ -4079,11 +4049,10 @@ ProgramImage LoadImage()
     var loadedProject = RequireProject();
     var dol = dolFile.Value;
     WriteRuntimeConfig(dol);
-    var relImage = relFile.Value?.BuildImage(loadedProject.Inputs.Rel!.LoadAddress);
-    return new ProgramImageBuilder().Build(dol, relImage, loadedProject.Memory.Base, loadedProject.Memory.Size);
+    return new ProgramImageBuilder().Build(dol, rels.Value, loadedProject.Memory.Base, loadedProject.Memory.Size);
 }
 
-// Everything the runtime has to know about this game, next to each other in generated/.
+// everything the runtime has to know about this game, next to each other in generated/.
 void WriteRuntimeConfig(DolFile dol)
 {
     var loadedProject = RequireProject();
@@ -4097,7 +4066,11 @@ void WriteRuntimeConfig(DolFile dol)
     var missing = RuntimeConfigGenerator.WriteGuestSymbols(
         Path.Combine(Path.GetDirectoryName(configPath)!, "guest_symbols.inc"), runtimeNativeIndex.Value, functionMap);
     if (missing.Count > 0)
-        Console.WriteLine($"[translator] Runtime symbols this game's map does not have ({missing.Count}): {string.Join(", ", missing)}");
+    {
+        var shared = missing.Except(SdkSignature.RuntimeNames(loadedProject.Runtime.NativeRegistrationRoot).GameOnly).ToArray();
+        if (shared.Length > 0)
+            Console.WriteLine($"[translator] Runtime symbols this game's map does not have ({shared.Length}): {string.Join(", ", shared)}");
+    }
 }
 
 DolFile LoadDol()
@@ -4105,9 +4078,14 @@ DolFile LoadDol()
     return DolFile.Load(RequireProject().Inputs.Dol.Path);
 }
 
-RelFile? LoadRel()
+IReadOnlyList<RelImage> LoadRels()
 {
-    return RequireProject().Inputs.Rel is { } rel ? RelFile.Load(rel.Path) : null;
+    var inputs = RequireProject().Inputs.Rels;
+    if (inputs.Any(rel => rel.LoadAddress is null) &&
+        functionMap?.AddressesOf("OS::__Link") is not [_, ..])
+        Console.Error.WriteLine(
+            "[translator] The map does not name OS::__Link, the function OSLink and OSLinkFixed call, so the game crashes when it loads a REL.");
+    return RelLinker.Link(inputs.Select(rel => (RelFile.Load(rel.Path, floating: rel.LoadAddress is null), rel.LoadAddress)));
 }
 
 static uint ParseAddress(string text) => GuestTargetParser.ParseHexAddress(text);
@@ -4204,39 +4182,6 @@ static IReadOnlySet<uint> BuildLeafInliningBlockedTargets(
 }
 
 /// <summary>
-/// Every enabled project profile with a Code.pul on disk, ordered by name. Enumerating all
-/// of them (not just the selected one) keeps a profile-less base translation valid downstream.
-/// </summary>
-static IReadOnlyList<Translator.Cli.Configuration.ProjectProfile> CollectModPatchProfiles(
-    Translator.Cli.Configuration.TranslationProjectConfig? project,
-    Translator.Cli.Configuration.ProjectProfile? selectedProfile)
-{
-    var profiles = new Dictionary<string, Translator.Cli.Configuration.ProjectProfile>(StringComparer.OrdinalIgnoreCase);
-    if (project is not null)
-    {
-        foreach (var candidate in project.Profiles.Values)
-        {
-            if (candidate.Enabled &&
-                !string.IsNullOrWhiteSpace(candidate.CodePul) &&
-                TrackedFs.FileExists(candidate.CodePul))
-            {
-                profiles[candidate.Name] = candidate;
-            }
-        }
-    }
-    // An explicitly selected profile always participates, even if a future
-    // caller selects one that is marked disabled in the project file.
-    if (selectedProfile is not null &&
-        !string.IsNullOrWhiteSpace(selectedProfile.CodePul) &&
-        TrackedFs.FileExists(selectedProfile.CodePul))
-    {
-        profiles[selectedProfile.Name] = selectedProfile;
-    }
-
-    return profiles.Values.OrderBy(static p => p.Name, StringComparer.OrdinalIgnoreCase).ToArray();
-}
-
-/// <summary>
 /// The mod-patch awareness stamp recorded into the base translation output
 /// metadata: one entry per profile whose patch set shaped this translation.
 /// translate-mod refuses a base tree whose stamp does not cover its Code.pul.
@@ -4246,7 +4191,7 @@ static IReadOnlyList<BaseTranslationModPatchAwareness> BuildModPatchAwareness(
     patchProfiles
         .Select(static patchProfile => new BaseTranslationModPatchAwareness(
             patchProfile.Name,
-            ChecksumUtilities.Sha256HexOfFile(patchProfile.CodePul!)))
+            ChecksumUtilities.Sha256HexOfFile(patchProfile.CodePul)))
         .ToArray();
 
 /// <summary>
@@ -4259,10 +4204,10 @@ static IReadOnlyList<(string Profile, string Region, string CodePulSha256, IRead
     patchProfiles
         .Select(static patchProfile => (
             Profile: patchProfile.Name,
-            Region: patchProfile.Region ?? string.Empty,
-            CodePulSha256: ChecksumUtilities.Sha256HexOfFile(patchProfile.CodePul!),
+            Region: patchProfile.Region,
+            CodePulSha256: ChecksumUtilities.Sha256HexOfFile(patchProfile.CodePul),
             PatchedAddresses: BaseTranslationModAwareness.PatchedAddresses(
-                patchProfile.CodePul!, patchProfile.Region ?? string.Empty)))
+                patchProfile.CodePul, patchProfile.Region)))
         .ToArray();
 
 /// <summary>
@@ -4276,7 +4221,7 @@ static IReadOnlySet<uint> BuildModPatchedAddresses(
     foreach (var patchProfile in patchProfiles)
     {
         patched.UnionWith(BaseTranslationModAwareness.PatchedAddresses(
-            patchProfile.CodePul!, patchProfile.Region ?? string.Empty));
+            patchProfile.CodePul, patchProfile.Region));
     }
 
     return patched;
@@ -4287,13 +4232,9 @@ static IReadOnlySet<uint> BuildModPatchedAddresses(
 // independently and silently shipped pre-residency codegen. Leaf inlining stays out of here since it
 // rewrites IR before SSA and belongs to discovery (WithProjectFrontEndPolicy); mod, overlay and
 // payload builds use a different image and stay un-inlined.
-static TranslationOptions WithProjectCodegenPolicy(
-    TranslationOptions options,
-    ProjectTranslation translation,
-    uint entryPoint) =>
+static TranslationOptions WithProjectCodegenPolicy(TranslationOptions options) =>
     options with
     {
-        AllowUnsupportedInstructions = translation.AllowUnsupportedInstructions,
         // Leaf ABI spill elision is structurally self-guarding: it requires a
         // matched save/restore pair inside the emitted body of a single-return
         // leaf, so a partial mod chunk that only carries one half of an ABI

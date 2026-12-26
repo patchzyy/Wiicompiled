@@ -1,5 +1,6 @@
 // gx_transform.cpp - Viewport, Projection, and Matrix Functions
 #include "gx_stream_common.h"
+#include "game_hooks.h"
 
 namespace {
     static void UpdateProjectionVectorFromMatrix(const float* mtxRowMajor, GXProjectionType projType) {
@@ -49,9 +50,9 @@ extern "C" void GX__GetViewportv(uint32_t oa) {
     // RaceScene::createSubsystems's frame-boundary-less ones. Gated to one walk per GX frame to
     // skip the cross-TU call on repeats, while the first viewport read of each frame stays unthrottled.
     static int lastBypassFrame = -1;
-    if (lastBypassFrame != g_gxFrameCount) {
+    if (g_gameHooks.beforeOffscreenDraw && lastBypassFrame != g_gxFrameCount) {
         lastBypassFrame = g_gxFrameCount;
-        AssertMkwOffscreenScreenBypass();
+        g_gameHooks.beforeOffscreenDraw();
     }
     if (!oa) return; for(int i=0; i<6; ++i) WriteGuestFloat(oa + i*4, g_viewportState[i]);
 }

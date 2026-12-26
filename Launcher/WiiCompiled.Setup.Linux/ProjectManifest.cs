@@ -1,13 +1,8 @@
-using System.Text.RegularExpressions;
+using System.Diagnostics;
+using System.Text.Json;
 
 namespace WiiCompiled.Setup.Linux;
 
-/// <summary>
-/// The handful of facts this tool needs out of a projects/*/recomp.yml. Parsed literally line by
-/// line - the same approach Launcher/NativeBuildFlags.ps1's Get-MkwProjectPins and
-/// Launcher/local-build.sh already use - rather than pulling in a YAML library, since the manifest
-/// is machine-written with a fixed shape.
-/// </summary>
 internal sealed class ProjectManifest
 {
     public required string GameId { get; init; }
@@ -15,70 +10,64 @@ internal sealed class ProjectManifest
     public required string DolSha256 { get; init; }
     public required string RelSha256 { get; init; }
 
-    public static ProjectManifest Load(string path)
+    internal static ProjectManifest FromProjectInfo(string json)
     {
-        if (!File.Exists(path)) throw new FileNotFoundException("Translation project file is missing", path);
-
-        string? gameId = null, region = null, dolSha = null, relSha = null;
-        string section = "";
-        string inputKey = "";
-
-        foreach (var raw in File.ReadLines(path))
+        using var document = JsonDocument.Parse(json);
+        var project = document.RootElement;
+        var rel = project.GetProperty("rels").EnumerateArray().Single();
+        if (Path.GetFileName(rel.GetProperty("path").GetString()) != "StaticR.rel")
+            throw new InvalidDataException("The Mario Kart Wii installer requires StaticR.rel.");
+        return new ProjectManifest
         {
-            var line = Regex.Replace(raw, "#.*$", "");
-            if (string.IsNullOrWhiteSpace(line)) continue;
-
-            var sectionMatch = Regex.Match(line, "^([A-Za-z0-9_]+):");
-            if (sectionMatch.Success)
-            {
-                section = sectionMatch.Groups[1].Value;
-                inputKey = "";
-                continue;
-            }
-
-            if (section == "inputs")
-            {
-                var keyMatch = Regex.Match(line, @"^\s{2}([A-Za-z0-9_]+):\s*$");
-                if (keyMatch.Success) { inputKey = keyMatch.Groups[1].Value; continue; }
-
-                var shaMatch = Regex.Match(line, @"^\s*sha256:\s*([0-9a-fA-F]{64})\s*$");
-                if (shaMatch.Success)
-                {
-                    var value = shaMatch.Groups[1].Value.ToLowerInvariant();
-                    if (inputKey == "dol") dolSha = value;
-                    else if (inputKey == "rel") relSha = value;
-                }
-            }
-            else if (section == "project")
-            {
-                var idMatch = Regex.Match(line, @"^\s*game_id:\s*(\S+)\s*$");
-                if (idMatch.Success) gameId = idMatch.Groups[1].Value;
-
-                var regionMatch = Regex.Match(line, @"^\s*region:\s*(\S+)\s*$");
-                if (regionMatch.Success) region = regionMatch.Groups[1].Value;
-            }
-        }
-
-        if (gameId is null || region is null || dolSha is null || relSha is null)
-        {
-            throw new InvalidDataException(
-                $"{path} does not pin game_id/region/dol.sha256/rel.sha256; the project file is not the shape this tool expects.");
-        }
-
-        return new ProjectManifest { GameId = gameId, Region = region, DolSha256 = dolSha, RelSha256 = relSha };
+            GameId = project.GetProperty("gameId").GetString()!,
+            Region = project.GetProperty("region").GetString()!,
+            DolSha256 = project.GetProperty("dol").GetProperty("sha256").GetString()!,
+            RelSha256 = rel.GetProperty("sha256").GetString()!
+        };
     }
 
-    /// <summary>Every supported release: one per projects/*/recomp.yml, as local-build.sh selects them.</summary>
-    public static IReadOnlyList<ProjectManifest> LoadAll(string workspace)
+    private static ProjectManifest Load(string workspace, string path, string? translator)
     {
-        var projects = Directory.EnumerateDirectories(Path.Combine(workspace, "projects"))
-            .Select(directory => Path.Combine(directory, "recomp.yml"))
+        if (string.IsNullOrEmpty(translator))
+        {
+            // in a source checkout, disc extraction precedes the first translator build.
+            var lines = File.ReadAllLines(path);
+            string Pin(string key) => lines.Select(line => line.TrimStart())
+                .Single(line => line.StartsWith(key + ":", StringComparison.Ordinal))
+                .Split('#')[0][(key.Length + 1)..].Trim().Trim('"', '\'');
+            var id = Pin("game_id");
+            return new ProjectManifest
+            {
+                GameId = id,
+                Region = id[3].ToString(),
+                DolSha256 = Pin("dol_sha256").ToLowerInvariant(),
+                RelSha256 = Pin("sha256").ToLowerInvariant()
+            };
+        }
+
+        var start = new ProcessStartInfo(translator)
+        {
+            WorkingDirectory = workspace,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            ArgumentList = { "project-info", "--project", path }
+        };
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the translator.");
+        var json = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+        if (process.ExitCode != 0) throw new InvalidDataException($"Could not read translation project {path}.");
+        return FromProjectInfo(json);
+    }
+
+    public static IReadOnlyList<ProjectManifest> LoadAll(string workspace, string? translator)
+    {
+        string[] releases = ["mkwii", "mkwii-ntsc-j", "mkwii-ntsc-u"];
+        var projects = releases.Select(name => Path.GetFullPath(Path.Combine(workspace, "projects", name, "recomp.yml")))
             .Where(File.Exists)
-            .Order(StringComparer.Ordinal)
-            .Select(Load)
-            .ToList();
-        if (projects.Count == 0)
-            throw new InvalidOperationException($"No projects/*/recomp.yml was found under {workspace}.");
+            .Select(path => Load(workspace, path, translator))
+            .ToArray();
+        if (projects.Length == 0)
+            throw new InvalidOperationException($"No Mario Kart Wii projects were found under {workspace}.");
         return projects;
     }
 

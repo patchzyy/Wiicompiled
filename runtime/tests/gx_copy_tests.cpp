@@ -11,7 +11,7 @@
 
 // Exercise the wrappers without registering guest ABI entry points in the host fixture.
 #undef REGISTER_NATIVE_FUNCTION
-#define REGISTER_NATIVE_FUNCTION(address, fn)
+#define REGISTER_NATIVE_FUNCTION(symbol, fn)
 #include "../src/hle/gx/gx_copy.cpp"
 
 extern "C" void AuroraResetCopyProbesForTesting();

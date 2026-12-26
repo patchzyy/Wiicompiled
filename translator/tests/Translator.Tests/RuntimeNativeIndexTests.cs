@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Translator.Core;
 using Translator.Core.CodeGen;
+using Translator.Core.Loading;
 using Xunit;
 
 namespace Translator.Tests;
@@ -35,42 +36,68 @@ public sealed class RuntimeNativeIndexTests
         try
         {
             File.WriteAllText(Path.Combine(directory, "registrations.cpp"), """
-                REGISTER_NATIVE_FUNCTION(0x80000010, Direct);
-                REGISTER_NATIVE_FUNCTION_AS(0x80000020, Aliased, "alias");
-                REGISTER_TRANSLATED_FUNCTION(0x80000030, Translated);
-                PPC_NATIVE_OVERRIDE_VOID(80000040, Stub, (void), ());
-                GX_FATAL_STUB(80000050, "Fatal")
-                // REGISTER_NATIVE_FUNCTION(0x80000060, CommentedOut);
-                REGISTER_NATIVE_WRAPPER_AS(0x80000070, Wrapper, "wrapper");
-                REGISTER_NATIVE_REPLACEMENT_AS(0x80000080, Replacement, "replacement");
+                REGISTER_NATIVE_FUNCTION(Test::Direct, Direct);
+                REGISTER_NATIVE_FUNCTION_AS(Test::Alias, Aliased);
+                REGISTER_TRANSLATED_FUNCTION(Test::Translated, Translated);
+                PPC_NATIVE_OVERRIDE_VOID(Test::Stub, Stub, (void), ());
+                // REGISTER_NATIVE_FUNCTION(Test::Ignored, CommentedOut);
+                REGISTER_NATIVE_WRAPPER_AS(Test::Wrapper, Wrapper);
+                REGISTER_NATIVE_REPLACEMENT_AS(Test::Replacement, Replacement);
                 """);
 
             var registrations = RuntimeNativeIndexBuilder.Build(directory).Registrations;
-            Assert.Equal(7, registrations.Length);
+            Assert.Equal(6, registrations.Length);
             Assert.Contains(registrations, static entry =>
-                entry.Address == 0x80000010u && entry.ExcludesBaseTranslation &&
+                entry.GuestName == "Test::Direct" && entry.ExcludesBaseTranslation &&
                 entry.ModOverlay == NativeModOverlay.Unspecified);
             Assert.Contains(registrations, static entry =>
-                entry.Address == 0x80000020u && !entry.ExcludesBaseTranslation &&
+                entry.GuestName == "Test::Alias" && !entry.ExcludesBaseTranslation &&
                 entry.ModOverlay == NativeModOverlay.Unspecified);
             Assert.Contains(registrations, static entry =>
-                entry.Address == 0x80000070u && entry.Symbol == "Wrapper" && !entry.ExcludesBaseTranslation &&
+                entry.GuestName == "Test::Wrapper" && entry.Symbol == "Wrapper" && !entry.ExcludesBaseTranslation &&
                 entry.ModOverlay == NativeModOverlay.Wrapper);
             Assert.Contains(registrations, static entry =>
-                entry.Address == 0x80000080u && entry.Symbol == "Replacement" && !entry.ExcludesBaseTranslation &&
+                entry.GuestName == "Test::Replacement" && entry.Symbol == "Replacement" && !entry.ExcludesBaseTranslation &&
                 entry.ModOverlay == NativeModOverlay.Replacement);
             Assert.Contains(registrations, static entry =>
-                entry.Address == 0x80000030u && entry.IsTranslatedOverride);
+                entry.GuestName == "Test::Translated" && entry.IsTranslatedOverride);
             Assert.Contains(registrations, static entry =>
-                entry.Address == 0x80000040u && entry.Symbol == "Stub");
-            Assert.Contains(registrations, static entry =>
-                entry.Address == 0x80000050u && entry.Symbol == "GX_FATAL_STUB_80000050");
-            Assert.DoesNotContain(registrations, static entry => entry.Address == 0x80000060u);
+                entry.GuestName == "Test::Stub" && entry.Symbol == "Stub");
+            Assert.DoesNotContain(registrations, static entry => entry.GuestName == "Test::Ignored");
         }
         finally
         {
             if (Directory.Exists(directory))
                 Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void BindExpandsCopiesAppliesOffsetsAndOmitsUnknownNatives()
+    {
+        var root = CreateFixture();
+        try
+        {
+            var index = RuntimeNativeIndexBuilder.Build(Path.Combine(root, "src"));
+            var map = FunctionMap.Parse(
+                ["80003000 Test::Typed", "80002000 Test::Typed", "80001000 Test::Direct"], "test-map");
+            var bound = index.Bind(map);
+
+            uint[] addresses = [0x80001004u, 0x80002000u, 0x80003000u];
+            Assert.Equal(addresses, bound.Registrations.Select(r => r.Address));
+            Assert.Equal(addresses, bound.Effects.Select(e => e.Address));
+            Assert.Equal(new[] { 0x80002000u, 0x80003000u }, bound.VoidStubAbis.Select(a => a.Address));
+            Assert.Contains("Test::Declared", bound.GuestNames);
+            Assert.DoesNotContain(bound.Registrations, r => r.GuestName == "Test::Declared");
+
+            var unbound = index.Bind(null);
+            Assert.Empty(unbound.Registrations);
+            Assert.Empty(unbound.VoidStubAbis);
+            Assert.Empty(unbound.Effects);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
         }
     }
 
@@ -84,10 +111,11 @@ public sealed class RuntimeNativeIndexTests
         {
             File.WriteAllText(sourcePath, """
                 extern "C" void Typed(float value, uint32_t count) { (void)value; (void)count; }
-                PPC_NATIVE_OVERRIDE_VOID(80001234, Typed, (float value, uint32_t count), (value, count));
+                PPC_NATIVE_OVERRIDE_VOID(Test::Typed, Typed, (float value, uint32_t count), (value, count));
                 """);
 
-            var index = RuntimeNativeIndexBuilder.Build(directory);
+            var map = FunctionMap.Parse(["80001234 Test::Typed"], "test-map");
+            var index = RuntimeNativeIndexBuilder.Build(directory).Bind(map);
             Assert.Single(index.Registrations);
             Assert.Single(index.VoidStubAbis);
             Assert.Single(index.Effects);
@@ -122,32 +150,32 @@ public sealed class RuntimeNativeIndexTests
             var sources = Path.Combine(root, "src");
             File.WriteAllText(Path.Combine(sources, "calls.cpp"), """
                 extern "C" void Setter(uint32_t a, uint32_t b) { (void)a; (void)b; }
-                PPC_NATIVE_OVERRIDE_VOID(80000300, Setter, (uint32_t a, uint32_t b), (a, b));
+                PPC_NATIVE_OVERRIDE_VOID(Test::Set, Setter, (uint32_t a, uint32_t b), (a, b));
                 extern "C" void Escaped(uint32_t a) { CurrentCpuContext()->gpr[6] = a; }
-                PPC_NATIVE_OVERRIDE_VOID(80000304, Escaped, (uint32_t a), (a));
+                PPC_NATIVE_OVERRIDE_VOID(Test::Escape, Escaped, (uint32_t a), (a));
                 """);
             var index = RuntimeNativeIndexBuilder.Build(sources);
             var path = RuntimeNativeIndex.NativeCallCatalogPath(sources);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            const string entry = "MKW_KNOWN_PURE_TYPED_NATIVE(80000300, Setter, cpu->gpr[3], cpu->gpr[4]);";
-            bool Pure(uint address) => index.WithKnownPureTypedCalls(sources)
-                .ToGuestEffectSet().Contracts[address].IsCallbackFreeLeaf;
-            Assert.False(Pure(0x80000300));
+            const string entry = "MKW_KNOWN_PURE_TYPED_NATIVE(Test::Set, Setter, cpu->gpr[3], cpu->gpr[4]);";
+            bool Pure(string name) => index.WithNativeCallCatalog(sources)
+                .Effects.Single(effect => effect.GuestName == name).Contract.IsCallbackFreeLeaf;
+            Assert.False(Pure("Test::Set"));
             File.WriteAllText(path, entry);
-            Assert.True(Pure(0x80000300));
+            Assert.True(Pure("Test::Set"));
             foreach (var invalid in new[]
             {
                 "// " + entry, entry.Replace("PURE_", ""), entry.Replace("Setter", "Other"),
                 entry.Replace("TYPED_NATIVE", "TYPED_NATIVE_R3"), entry.Replace("[4]", "[3]"),
                 "#if 0\n" + entry + "\n#endif",
-                entry + "\nMKW_KNOWN_NATIVE_CPU_CALL(80000300, ContextWinner);"
+                entry + "\nMKW_KNOWN_NATIVE_CPU_CALL(Test::Set, ContextWinner);"
             })
             {
                 File.WriteAllText(path, invalid);
-                Assert.False(Pure(0x80000300));
+                Assert.False(Pure("Test::Set"));
             }
-            File.WriteAllText(path, "MKW_KNOWN_PURE_TYPED_NATIVE(80000304, Escaped, cpu->gpr[3]);");
-            Assert.False(Pure(0x80000304));
+            File.WriteAllText(path, "MKW_KNOWN_PURE_TYPED_NATIVE(Test::Escape, Escaped, cpu->gpr[3]);");
+            Assert.False(Pure("Test::Escape"));
         }
         finally
         {
@@ -166,15 +194,11 @@ public sealed class RuntimeNativeIndexTests
         Assert.NotEmpty(built.VoidStubAbis);
         Assert.NotEmpty(built.Effects);
 
-        var refined = built.WithKnownPureTypedCalls(sources);
-        var table = GuestAddressTable.Load(GuestAddressTable.DefaultPath(sources));
-        foreach (var region in new[] { GuestRegion.Pal, GuestRegion.NtscU, GuestRegion.NtscJ })
-        {
-            var contracts = refined.ForRegion(table, region).ToGuestEffectSet().Contracts;
-            Assert.True(contracts[table.Map(0x8017315C, region)].IsCallbackFreeLeaf);
-            Assert.True(contracts[table.Map(0x801A65D4, region)].IsCallbackFreeLeaf);
-            Assert.False(contracts[table.Map(0x80172F64, region)].IsCallbackFreeLeaf);
-        }
+        var refined = built.WithNativeCallCatalog(sources);
+        bool Pure(string name) => refined.Effects.Single(effect => effect.GuestName == name).Contract.IsCallbackFreeLeaf;
+        Assert.True(Pure("GX::LoadPosMtxIndx"));
+        Assert.True(Pure("OS::RestoreInterrupts"));
+        Assert.False(Pure("GX::CallDisplayList"));
 
         var path = Path.Combine(Path.GetTempPath(), $"mkw-native-index-{Guid.NewGuid():N}.json");
         try
@@ -191,7 +215,7 @@ public sealed class RuntimeNativeIndexTests
         }
     }
 
-    // A wrapper that calls through with MKW_GUEST_FUNC would silently drop the mod overlay it promises to run.
+    // calling the base function directly would skip the mod overlay
     [Fact]
     public void RepositoryWrapperNativesCallThroughToTheNextTranslation()
     {
@@ -203,11 +227,11 @@ public sealed class RuntimeNativeIndexTests
         foreach (var wrapper in wrappers)
         {
             var source = File.ReadAllText(Path.Combine(sources, wrapper.SourceFile));
-            var pal = $"{wrapper.Address:X8}";
-            Assert.True(Regex.IsMatch(source, $@"MKW_GUEST_NEXT\(\s*{pal}\s*\)", RegexOptions.IgnoreCase),
-                $"{wrapper.Symbol} is a wrapper but never calls MKW_GUEST_NEXT({pal})");
-            Assert.False(Regex.IsMatch(source, $@"MKW_GUEST_FUNC\(\s*{pal}\s*\)", RegexOptions.IgnoreCase),
-                $"{wrapper.Symbol} is a wrapper but calls MKW_GUEST_FUNC({pal})");
+            var name = Regex.Escape(wrapper.GuestName);
+            Assert.True(Regex.IsMatch(source, $@"GUEST_NEXT\(\s*{name}\s*\)"),
+                $"{wrapper.Symbol} is a wrapper but never calls GUEST_NEXT({name})");
+            Assert.False(Regex.IsMatch(source, $@"GUEST_FUNC\(\s*{name}\s*\)"),
+                $"{wrapper.Symbol} is a wrapper but calls GUEST_FUNC({name})");
         }
     }
 
@@ -256,10 +280,10 @@ public sealed class RuntimeNativeIndexTests
             RuntimeNativeIndexFile.Write(
                 indexPath, RuntimeNativeIndexBuilder.Build(sources), RuntimeNativeIndexFile.ComputeSourceDigest(sources));
 
-            File.AppendAllText(Path.Combine(sources, "natives.cpp"), "\nREGISTER_NATIVE_FUNCTION(0x80009990, Added);\n");
+            File.AppendAllText(Path.Combine(sources, "natives.cpp"), "\nREGISTER_NATIVE_FUNCTION(Test::Added, Added);\n");
             var diagnostics = new StringWriter();
             var resolved = RuntimeNativeIndexBuilder.Resolve(sources, indexPath, diagnostics);
-            Assert.Contains(resolved.Registrations, static entry => entry.Address == 0x80009990u);
+            Assert.Contains(resolved.Registrations, static entry => entry.GuestName == "Test::Added");
             var current = RuntimeNativeIndexBuilder.Build(sources);
             AssertIndexEqual(current, resolved);
             Assert.Contains("native sources changed", diagnostics.ToString());
@@ -323,7 +347,7 @@ public sealed class RuntimeNativeIndexTests
         }
     }
 
-    internal static string CreateFixture()
+    private static string CreateFixture()
     {
         var root = Path.Combine(Path.GetTempPath(), $"mkw-native-fixture-{Guid.NewGuid():N}");
         var sources = Path.Combine(root, "src");
@@ -332,28 +356,29 @@ public sealed class RuntimeNativeIndexTests
         File.WriteAllText(Path.Combine(sources, "natives.cpp"), """
             extern "C" void Precise(CpuContext* ctx) { ctx->gpr[3] = ctx->gpr[4]; ctx->lr = 0; }
             extern "C" void Complete(CpuContext* ctx) { Helper(ctx); }
-            REGISTER_NATIVE_FUNCTION(0x80000010, Precise);
-            REGISTER_NATIVE_FUNCTION_AS(0x80000020, Complete, "alias");
-            REGISTER_TRANSLATED_FUNCTION(0x80000030, Translated);
-            GX_FATAL_STUB(80000050, "Fatal")
+            REGISTER_NATIVE_FUNCTION(Test::Direct+0x4, Precise);
+            REGISTER_NATIVE_FUNCTION_AS(Test::Alias, Complete);
+            REGISTER_TRANSLATED_FUNCTION(Test::Translated, Translated);
             """);
         File.WriteAllText(Path.Combine(sources, "hle", "gx", "stubs.cpp"), """
             extern "C" void Typed(float value, uint32_t count) { (void)value; (void)count; }
-            PPC_NATIVE_OVERRIDE_VOID(80001234, Typed, (float value, uint32_t count), (value, count));
+            PPC_NATIVE_OVERRIDE_VOID(Test::Typed, Typed, (float value, uint32_t count), (value, count));
             """);
         File.WriteAllText(Path.Combine(sources, "include", "decl.h"), """
-            REGISTER_NATIVE_FUNCTION(0x80000060, Declared);
+            REGISTER_NATIVE_FUNCTION(Test::Declared, Declared);
             """);
         return root;
     }
 
-    internal static void AssertIndexEqual(RuntimeNativeIndex expected, RuntimeNativeIndex actual)
+    private static void AssertIndexEqual(RuntimeNativeIndex expected, RuntimeNativeIndex actual)
     {
+        Assert.Equal(expected.GuestNames, actual.GuestNames);
         Assert.Equal(expected.Registrations, actual.Registrations);
         Assert.Equal(expected.Effects, actual.Effects);
         Assert.Equal(expected.VoidStubAbis.Length, actual.VoidStubAbis.Length);
         foreach (var (left, right) in expected.VoidStubAbis.Zip(actual.VoidStubAbis))
         {
+            Assert.Equal(left.GuestName, right.GuestName);
             Assert.Equal(left.Address, right.Address);
             Assert.Equal(left.ArgumentRegisters, right.ArgumentRegisters);
             Assert.Equal(left.ScalarFloatArgumentRegisters, right.ScalarFloatArgumentRegisters);

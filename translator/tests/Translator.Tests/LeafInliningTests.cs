@@ -66,7 +66,6 @@ public class LeafInliningTests
         bool multiBlock = true) =>
         TranslationOptions.Default with
         {
-            AllowUnsupportedInstructions = true,
             KnownFunctionEntryPoints = new HashSet<uint> { Caller, Callee, Callee2 },
             EnableLeafInlining = inlining,
             LeafInliningBlockedTargets = blocked,

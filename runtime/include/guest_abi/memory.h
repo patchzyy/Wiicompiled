@@ -80,6 +80,9 @@ public:
     // result; they are deliberately not MemoryInline::Try*GuestScalar, which is
     // the translated-code fast path over the page table.
     static bool TryRead32(uint32_t addr, uint32_t& value) noexcept {
+        if (!Contains(addr, sizeof(value))) {
+            return false;
+        }
         try {
             value = Read32(addr);
             return true;
@@ -89,6 +92,9 @@ public:
     }
 
     static bool TryWrite32(uint32_t addr, uint32_t value) noexcept {
+        if (!Contains(addr, sizeof(value))) {
+            return false;
+        }
         try {
             Write32(addr, value);
             return true;

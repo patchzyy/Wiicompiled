@@ -11,7 +11,7 @@
 
 // Hardware boundary used by the translated MetroWerks stdio implementation.
 // The original routine forwards completed FILE-buffer writes to UART/EXI or TRK.
-// Keep __FileWrite, __fwrite, and fwide translated so their buffering,
+// keep __FileWrite, __fwrite, and fwide translated so their buffering,
 // orientation, short-write, and return-value semantics remain guest-owned.
 extern "C" uint32_t ConsoleWrite_HLE(
     uint32_t handle, uint32_t bufferAddr, uint32_t lengthPtr, uint32_t refCon)

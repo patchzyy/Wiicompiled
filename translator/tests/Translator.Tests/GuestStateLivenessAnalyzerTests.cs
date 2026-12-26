@@ -34,6 +34,7 @@ public sealed class GuestStateLivenessAnalyzerTests
     [InlineData("PPC_Stswi")]
     [InlineData("PPC_Stswx")]
     [InlineData("OSSystemCall")]
+    [InlineData("OS_HLE_ServicePollLoop")]
     public void ImplicitContextHelpersStayOutsideStateFreeRegions(string helper)
     {
         var function = Function(new IrCall(string.Empty, helper, [IrValue.Imm(0)]), new IrReturn(null));

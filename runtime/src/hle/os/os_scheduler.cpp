@@ -97,8 +97,8 @@ extern "C" void OSSleepThread_HLE(CpuContext* ctx);
 static void TryInvokeSwitchCallback(uint32_t oldCtx, uint32_t newCtx, CpuContext* cpu)
 {
     try {
-        const uint32_t callbackAddr = ::Memory::Read32(kSwitchThreadCallbackPtrAddr);
-        if (callbackAddr == 0) {
+        uint32_t callbackAddr = 0;
+        if (!::Memory::TryRead32(kSwitchThreadCallbackPtrAddr, callbackAddr) || callbackAddr == 0) {
             return;
         }
 
@@ -349,10 +349,17 @@ extern "C" void SelectThread_HLE(CpuContext* ctx)
             currentGuestThread = runningContext;
         }
         
-        // Check if target thread has a fiber
-        if (!Fiber::GuestFiberManager::HasFiber(nextThread)) {
-            // No fiber for target thread - this can happen if the thread was created
-            // by translated code that didn't go through our HLE. Just continue.
+        const bool hasFiber = Fiber::GuestFiberManager::HasFiber(nextThread);
+        if (!hasFiber && nextThread != kDefaultThreadContextAddr) {
+            // the game's own OSCreateThread made this thread, so start it from its saved context
+            Fiber::GuestFiberManager::CreateGuestFiber(nextThread, ::Memory::Read32(nextThread + 0x198u),
+                                                       ::Memory::Read32(nextThread + 0x0Cu),
+                                                       ::Memory::Read32(nextThread + 0x04u));
+            if (auto* created = Fiber::GuestFiberManager::GetFiber(nextThread)) {
+                created->cpuContext.hid2 = cpu->hid2 != 0 ? cpu->hid2 : 0x10000000u;
+            }
+            Fiber::GuestFiberManager::ResumeGuestThread(nextThread);
+        } else if (!hasFiber) {
             cpu->gpr[3] = nextThread;
             OS__LoadContext_HLE(cpu);
             return;

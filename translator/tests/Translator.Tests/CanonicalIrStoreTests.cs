@@ -22,8 +22,7 @@ public sealed class CanonicalIrStoreTests
         var translator = new FunctionTranslator(image);
         var options = TranslationOptions.Default with
         {
-            PreferredName = "canonical_test",
-            AllowUnsupportedInstructions = true
+            PreferredName = "canonical_test"
         };
         var direct = translator.Translate(MemoryLayout.RamBase, options);
         var discovery = translator.Discover(MemoryLayout.RamBase, options);

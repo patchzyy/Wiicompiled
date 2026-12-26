@@ -8,8 +8,8 @@ namespace Translator.Core.Disassembly;
 
 internal static class JumpTableDetector
 {
-    private const int MaxBacktrackInstructions = 192;
-    private const int MaxEntryCount = 512;
+    private const int MaxBacktrackInstructions = 512;
+    private const int MaxEntryCount = ushort.MaxValue + 1;
 
     public static bool TryRecognize(
         IReadOnlyList<PpcInstruction> ordered,
@@ -47,48 +47,42 @@ internal static class JumpTableDetector
         }
 
         var load = ordered[loadIndex];
-        if (!string.Equals(load.Mnemonic, "lwzx", StringComparison.OrdinalIgnoreCase))
-        {
-            return false; // Only handle lwzx-based tables for now.
-        }
-
-        if (load.Operands.Count < 3 || load.Operands[0] is not PpcRegisterOperand dest ||
-            load.Operands[1] is not PpcRegisterOperand baseReg ||
-            load.Operands[2] is not PpcRegisterOperand indexReg)
-        {
+        var stride = load.Mnemonic switch { "lbzx" => 1, "lhzx" or "lhax" => 2, "lwzx" => 4, _ => 0 };
+        if (stride == 0 || !TryResolveTable(ordered, loadIndex, image, out var tableBase, out var indexReg))
             return false;
-        }
 
-        if (!string.Equals(dest.Name, targetRegister, StringComparison.OrdinalIgnoreCase))
-        {
+        var baseReg = (PpcRegisterOperand)load.Operands[1];
+        if (!TryResolveOffset(ordered, loadIndex, mtctrIndex, ctrOperand.Number, baseReg.Number, out var relative, out var shift) ||
+            (stride < 4 && !relative))
             return false;
-        }
 
-        var entriesAreRelative = false;
-        if (!TryResolveLisAddiConstant(ordered, loadIndex, baseReg.Name, out var tableBase) &&
-            !TryResolvePcRelativeLoadedConstant(ordered, loadIndex, baseReg.Name, image, out tableBase))
+        // some switches remap selectors through a compact table before indexing the word table
+        var indexLoad = stride == 4 ? FindIndexLoad(ordered, loadIndex, indexReg.Number) : -1;
+        var indexBase = 0u;
+        var indexStride = stride;
+        if (indexLoad >= 0)
         {
-            return false;
-        }
-        entriesAreRelative = HasRelativeEntryAdd(ordered, loadIndex, mtctrIndex, targetRegister, baseReg.Name);
-
-        if (!TryFindUpperBound(ordered, loadIndex, bctrIndex, indexReg, out var upperBound, out var guessed) || upperBound < 0 ||
-            upperBound >= MaxEntryCount)
-        {
-            return false;
+            if (!TryResolveTable(ordered, indexLoad, image, out indexBase, out indexReg))
+                return false;
+            indexStride = ordered[indexLoad].Mnemonic == "lbzx" ? 1 : 2;
         }
 
-        var entryCount = upperBound + 1;
+        if (!TryFindUpperBound(ordered, indexLoad >= 0 ? indexLoad : loadIndex, bctrIndex, indexReg,
+                indexStride, out var upperBound, out var guessed) || upperBound < 0 || upperBound >= MaxEntryCount)
+            return false;
+
         var dedupList = new List<uint>();
         var seen = new HashSet<uint>();
-        for (var i = 0; i < entryCount; i++)
+        for (var i = 0; i <= upperBound; i++)
         {
-            var entryAddress = unchecked(tableBase + (uint)(i * 4));
-            if (!TryReadWord(image, entryAddress, out var entry))
-            {
+            var slot = (uint)i;
+            if (indexLoad >= 0 && !TryReadEntry(image, indexBase, slot, indexStride, out slot))
                 return false;
-            }
-            var target = entriesAreRelative ? unchecked(tableBase + entry) : entry;
+            if (!TryReadEntry(image, tableBase, slot, stride, out var entry))
+                return false;
+            if (load.Mnemonic == "lhax")
+                entry = unchecked((uint)(short)entry);
+            var target = relative ? unchecked(tableBase + (entry << shift)) : entry;
 
             if (!indexByAddress.ContainsKey(target))
             {
@@ -116,6 +110,85 @@ internal static class JumpTableDetector
         return true;
     }
 
+    private static bool TryResolveTable(IReadOnlyList<PpcInstruction> ordered, int loadIndex,
+        ProgramImage image, out uint tableBase, out PpcRegisterOperand index)
+    {
+        tableBase = 0;
+        index = null!;
+        if (ordered[loadIndex].Operands is not [_, PpcRegisterOperand baseReg, PpcRegisterOperand indexReg])
+            return false;
+
+        index = indexReg;
+        return TryResolveLisAddiConstant(ordered, loadIndex, baseReg.Name, out tableBase) ||
+               TryResolvePcRelativeLoadedConstant(ordered, loadIndex, baseReg.Name, image, out tableBase);
+    }
+
+    private static bool TryReadEntry(ProgramImage image, uint table, uint slot, int stride, out uint value)
+    {
+        value = 0;
+        var address = (ulong)table + slot * (uint)stride;
+        if (address > uint.MaxValue || !image.Contains((uint)address, stride))
+            return false;
+
+        var bytes = image.Memory.AsSpan(image.GetOffset((uint)address, stride), stride);
+        value = stride switch
+        {
+            1 => bytes[0],
+            2 => BinaryPrimitives.ReadUInt16BigEndian(bytes),
+            _ => BinaryPrimitives.ReadUInt32BigEndian(bytes)
+        };
+        return true;
+    }
+
+    private static bool TryResolveOffset(IReadOnlyList<PpcInstruction> ordered, int load, int mtctr,
+        int register, int tableBase, out bool relative, out int shift)
+    {
+        relative = false;
+        shift = 0;
+        for (var i = load + 1; i < mtctr; i++)
+        {
+            var ins = ordered[i];
+            if (ins.IsCall || DefinesGpr(ins, tableBase))
+                return false;
+            if (ins.Operands.Count == 0 || ins.Operands[0] is not PpcRegisterOperand dest || dest.Number != register)
+                continue;
+            if (!relative && ins.Mnemonic == "add" &&
+                ins.Operands is [_, PpcRegisterOperand left, PpcRegisterOperand right] &&
+                ((left.Number == register && right.Number == tableBase) ||
+                 (right.Number == register && left.Number == tableBase)))
+                relative = true;
+            else if (!relative && shift == 0 && ins.Mnemonic == "rlwinm" &&
+                     ins.Operands is [_, PpcRegisterOperand src, PpcImmediateOperand { Value: 2 },
+                         PpcImmediateOperand { Value: 0 }, PpcImmediateOperand { Value: 29 }] && src.Number == register)
+                shift = 2;
+            else if (DefinesGpr(ins, register))
+                return false;
+        }
+        return relative || shift == 0;
+    }
+
+    private static int FindIndexLoad(IReadOnlyList<PpcInstruction> ordered, int load, int tracked)
+    {
+        var scaled = false;
+        for (var i = load - 1; i >= 0 && load - i <= MaxBacktrackInstructions; i--)
+        {
+            var ins = ordered[i];
+            if (ins.IsCall || (TryGetCompareImmediate(ins, out var compared, out _) && compared == tracked))
+                break;
+            if (!DefinesGpr(ins, tracked))
+                continue;
+            if (scaled && ins.Mnemonic is ("lbzx" or "lhzx"))
+                return i;
+            if (scaled || ins.Mnemonic != "rlwinm" ||
+                ins.Operands is not [_, PpcRegisterOperand src, PpcImmediateOperand { Value: 2 },
+                    PpcImmediateOperand { Value: <= 14 }, PpcImmediateOperand { Value: 29 }])
+                break;
+            tracked = src.Number;
+            scaled = true;
+        }
+        return -1;
+    }
+
     private static int FindPrevious(IReadOnlyList<PpcInstruction> ordered, int startIndex, string mnemonic, int limit)
     {
         for (var i = startIndex - 1; i >= 0 && startIndex - i <= limit; i--)
@@ -128,36 +201,6 @@ internal static class JumpTableDetector
             }
         }
         return -1;
-    }
-
-    private static bool HasRelativeEntryAdd(
-        IReadOnlyList<PpcInstruction> ordered,
-        int loadIndex,
-        int mtctrIndex,
-        string targetRegister,
-        string tableBaseRegister)
-    {
-        for (var i = loadIndex + 1; i < mtctrIndex; i++)
-        {
-            var ins = ordered[i];
-            if (!string.Equals(ins.Mnemonic, "add", StringComparison.OrdinalIgnoreCase) ||
-                ins.Operands.Count < 3 ||
-                ins.Operands[0] is not PpcRegisterOperand dest ||
-                ins.Operands[1] is not PpcRegisterOperand left ||
-                ins.Operands[2] is not PpcRegisterOperand right ||
-                !RegistersEqual(dest.Name, targetRegister))
-            {
-                continue;
-            }
-
-            if ((RegistersEqual(left.Name, targetRegister) && RegistersEqual(right.Name, tableBaseRegister)) ||
-                (RegistersEqual(right.Name, targetRegister) && RegistersEqual(left.Name, tableBaseRegister)))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private static int FindPreviousLoad(IReadOnlyList<PpcInstruction> ordered, int startIndex, string register)
@@ -176,7 +219,7 @@ internal static class JumpTableDetector
             }
 
             // Decoder mnemonics are lowercase by construction.
-            if (ins.Mnemonic is "lwzx" or "lwz")
+            if (ins.Mnemonic is "lwzx" or "lwz" or "lbzx" or "lhzx" or "lhax")
             {
                 return i;
             }
@@ -386,7 +429,7 @@ internal static class JumpTableDetector
     }
 
     private static bool TryFindUpperBound(IReadOnlyList<PpcInstruction> ordered, int startIndex, int bctrIndex, PpcRegisterOperand register,
-                                          out int upperBound, out bool guessed)
+                                          int stride, out int upperBound, out bool guessed)
     {
         guessed = false;
         // Preferred: the compare on the lwzx index, followed back through the copies and
@@ -394,6 +437,8 @@ internal static class JumpTableDetector
         // something else.
         var tracked = register.Number;
         var derivations = new List<PpcInstruction>();
+        var maskBound = -1;
+        var maskIndex = -1;
         for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
         {
             var ins = ordered[i];
@@ -404,9 +449,11 @@ internal static class JumpTableDetector
                     // The compare alone does not limit the index. Only a guard branch that
                     // leaves on greater than proves the compared value is 0..bound, and only
                     // a derivation that maps that value to entry 0..bound keeps the bound.
+                    if (maskBound >= 0 && (bound > maskBound || bound < 0))
+                        break;
                     upperBound = bound;
-                    guessed = !IsGuardedByBranch(ordered, i, startIndex, bctrIndex) ||
-                              !DerivationKeepsEntryBound(derivations, bound);
+                    guessed = !IsBoundedDispatch(ordered, i, startIndex, bctrIndex) ||
+                              !DerivationKeepsEntryBound(derivations, bound, stride);
                     return true;
                 }
                 continue;
@@ -422,6 +469,12 @@ internal static class JumpTableDetector
                 continue;
             }
 
+            if (TryMaskBound(ins, derivations, stride, out var masked) && (maskBound < 0 || masked < maskBound))
+            {
+                maskBound = masked;
+                maskIndex = i;
+            }
+
             if (IsIndexDerivation(ins) &&
                 ins.Operands[0] is PpcRegisterOperand dest && dest.Number == tracked &&
                 ins.Operands[1] is PpcRegisterOperand source)
@@ -432,6 +485,13 @@ internal static class JumpTableDetector
             }
 
             break;
+        }
+
+        if (maskIndex >= 0)
+        {
+            upperBound = maskBound;
+            guessed = !IsBoundedDispatch(ordered, maskIndex, startIndex, bctrIndex, masked: true);
+            return true;
         }
 
         // Fallback: some loops compare a logical counter (e.g. r18) distinct from the byte-offset
@@ -456,13 +516,33 @@ internal static class JumpTableDetector
         return false;
     }
 
-    // The compared value v is 0..bound. The lwzx offset must be exactly one shift left by 2
-    // of it (entry = v), with only copies, masks that cannot grow it, and sign extensions
-    // of a value small enough that they cannot change it. Anything else maps v to some
-    // other entry range. The list runs load to compare, so walk it backwards.
-    private static bool DerivationKeepsEntryBound(List<PpcInstruction> derivations, int bound)
+    private static bool TryMaskBound(PpcInstruction ins, List<PpcInstruction> derivations, int stride, out int bound)
     {
-        var scaled = 0;
+        bound = 0;
+        uint mask;
+        if (ins.Mnemonic == "andi." && ins.Operands is [_, _, PpcImmediateOperand imm])
+            mask = (uint)imm.Value;
+        else if (ins.Mnemonic is ("rlwinm" or "rlwinm.") &&
+                 ins.Operands is [_, _, _, PpcImmediateOperand mb, PpcImmediateOperand me] && mb.Value <= me.Value)
+            mask = (uint.MaxValue >> mb.Value) & (uint.MaxValue << (31 - me.Value));
+        else
+            return false;
+
+        if (mask >= MaxEntryCount * stride)
+            return false;
+        if (DerivationKeepsEntryBound(derivations, (int)mask, stride))
+            bound = (int)mask;
+        else if ((mask & (stride - 1)) == 0 && DerivationKeepsEntryBound(derivations, (int)mask, 1))
+            bound = (int)mask / stride;
+        else
+            return false;
+        return bound < MaxEntryCount;
+    }
+
+    // walk from the bounded selector to the byte offset, allowing exactly the table stride
+    private static bool DerivationKeepsEntryBound(List<PpcInstruction> derivations, int bound, int stride)
+    {
+        var scale = 1;
         long max = bound;
         for (var i = derivations.Count - 1; i >= 0; i--)
         {
@@ -474,18 +554,18 @@ internal static class JumpTableDetector
                 case "extsb" when max <= sbyte.MaxValue:
                 case "extsh" when max <= short.MaxValue:
                     break;
-                case "rlwinm" when ins.Operands[2] is PpcImmediateOperand { Value: 2 }:
-                    scaled++;
-                    max *= 4;
-                    break;
-                case "rlwinm" when ins.Operands[2] is PpcImmediateOperand { Value: 0 }:
+                case "rlwinm" when ins.Operands[2] is PpcImmediateOperand { Value: <= 2 } shift:
+                    scale <<= shift.Value;
+                    max <<= shift.Value;
+                    if (scale > stride)
+                        return false;
                     break;
                 default:
                     return false;
             }
         }
 
-        return scaled == 1;
+        return scale == stride;
     }
 
     // An unsigned compare followed by "bgt" on the same CR field, with nothing in between
@@ -494,10 +574,10 @@ internal static class JumpTableDetector
     // leave that range, and nothing else may branch into it, so every path to the dispatch
     // passed the guard and every derivation of the index. The disassembler repeats this
     // check once the whole function is decoded, since later cases can add incoming edges.
-    private static bool IsGuardedByBranch(IReadOnlyList<PpcInstruction> ordered, int compareIndex, int loadIndex, int bctrIndex)
+    private static bool IsBoundedDispatch(IReadOnlyList<PpcInstruction> ordered, int compareIndex, int loadIndex, int bctrIndex, bool masked = false)
     {
         var compare = ordered[compareIndex];
-        if (compare.Mnemonic != "cmplwi")
+        if (!masked && compare.Mnemonic != "cmplwi")
         {
             return false;
         }
@@ -530,6 +610,13 @@ internal static class JumpTableDetector
                 ins.IsCall || ins.IsReturn || ins.IsUnconditionalBranch)
             {
                 return false;
+            }
+
+            if (masked)
+            {
+                if (ins.BranchTargets.Count > 0)
+                    return false;
+                continue;
             }
 
             // The decoder flags compares as conditional too, so look at CR writers first.
@@ -565,7 +652,7 @@ internal static class JumpTableDetector
             guarded = true;
         }
 
-        return guarded;
+        return masked || guarded;
     }
 
     private static int CrFieldOf(PpcInstruction ins) =>
@@ -598,6 +685,9 @@ internal static class JumpTableDetector
     // counts sources (or, extsb, stwx, cmpw); read the decoded destination instead.
     private static bool DefinesGpr(PpcInstruction ins, int register)
     {
+        if (ins.Mnemonic is "rlwinm" or "rlwinm." or "andi." or "lbzx" or "lhzx")
+            return ins.Operands.Count > 0 && ins.Operands[0] is PpcRegisterOperand target && target.Number == register;
+
         if (ins.Word >> 26 != 31)
         {
             return PpcRegisterEffects.MayWriteGpr(ins.Word, register);
@@ -646,18 +736,8 @@ internal static class JumpTableDetector
         return true;
     }
 
-    private static bool TryReadWord(ProgramImage image, uint address, out uint value)
-    {
-        if (!image.Contains(address, sizeof(uint)))
-        {
-            value = 0;
-            return false;
-        }
-
-        var span = image.Memory.AsSpan(image.GetOffset(address, sizeof(uint)), sizeof(uint));
-        value = BinaryPrimitives.ReadUInt32BigEndian(span);
-        return true;
-    }
+    private static bool TryReadWord(ProgramImage image, uint address, out uint value) =>
+        TryReadEntry(image, address, 0, sizeof(uint), out value);
 
     private static bool RegistersEqual(string left, string right) =>
         string.Equals(left, right, StringComparison.OrdinalIgnoreCase);

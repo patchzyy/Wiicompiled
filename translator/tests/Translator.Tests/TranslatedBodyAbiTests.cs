@@ -10,6 +10,7 @@ using Translator.Core.Analysis.Ssa;
 using Translator.Core.Build;
 using Translator.Core.CodeGen;
 using Translator.Core.Ir;
+using Translator.Core.Loading;
 using Translator.Core.Mods;
 using Translator.Core.Representation;
 using Xunit;
@@ -130,7 +131,7 @@ public class TranslatedBodyAbiTests
             Write(Path.Combine(functions, "func_80003000.cpp"), runtimeOverridden);
             Write(Path.Combine(functions, "func_80005000.cpp"), legacyTarget);
             Write(Path.Combine(native, "override.cpp"),
-                "REGISTER_TRANSLATED_FUNCTION(0x80003000, RuntimeOverride_80003000);\n");
+                "REGISTER_TRANSLATED_FUNCTION(Overridden, RuntimeOverride_80003000);\n");
             const string modSource = """
                 #include "guest_abi/guest_abi.h"
                 MKW_TRANSLATED_ENTRY(rr_80002000)
@@ -156,7 +157,8 @@ public class TranslatedBodyAbiTests
 
             var options = new TranslatedBuildShardOptions(
                 metadataPath, functions, output, native,
-                resolvedPath, mod, BaseShardCount: 1, ModShardCount: 1, RegistrationShardCount: 1);
+                resolvedPath, mod, BaseShardCount: 1, ModShardCount: 1, RegistrationShardCount: 1,
+                NativeIndex: RuntimeNativeIndexBuilder.Build(native).Bind(FunctionMap.Parse(["80003000 Overridden"], "test")));
             TranslatedBuildShardEmitter.Emit(options);
 
             // The caller binds a different 0x80002000 winner per profile.

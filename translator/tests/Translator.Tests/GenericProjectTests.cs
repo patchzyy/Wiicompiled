@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Translator.Cli.Configuration;
 using Translator.Core.Loading;
 using Translator.Core.Parsing.Dol;
@@ -9,128 +10,129 @@ namespace Translator.Tests;
 public sealed class GenericProjectTests
 {
     [Fact]
-    public void FunctionMapIsPathOnlyWhileBinaryHashesRemainEnforced()
+    public void ThreeFieldsResolveProjectPathsAndValidateTheDol()
     {
-        var temp = CreateTempDirectory();
+        var root = CreateTempDirectory();
         try
         {
-            File.WriteAllBytes(Path.Combine(temp, "main.dol"), new byte[0x100]);
-            var mapPath = Path.Combine(temp, "MAP.txt");
-            File.WriteAllText(mapPath, "80001000 entry\n");
-            var projectPath = Path.Combine(temp, "recomp.yml");
-            const string manifest = """
-                schema_version: 1
-                workspace_root: .
-                project:
-                  id: map-config-test
-                inputs:
-                  dol:
-                    path: main.dol
-                """;
-
-            File.WriteAllText(
-                projectPath,
-                manifest + Environment.NewLine + """
-                translation:
-                  function_map:
-                    path: MAP.txt
+            var directory = Directory.CreateDirectory(Path.Combine(root, "projects", "test-game")).FullName;
+            Directory.CreateDirectory(Path.Combine(root, "translator"));
+            Directory.CreateDirectory(Path.Combine(root, "Assets"));
+            var dol = Path.Combine(root, "Assets", "main.dol");
+            File.WriteAllBytes(dol, new byte[0x100]);
+            var map = Path.Combine(directory, "MAP.txt");
+            File.WriteAllText(map, "80001000 entry\n");
+            var path = Path.Combine(directory, "recomp.yml");
+            File.WriteAllText(path, $"""
+                name: Test Game
+                game_id: TEST01
+                dol_sha256: {ChecksumUtilities.Sha256HexOfFile(dol)}
                 """);
 
-            var project = TranslationProjectConfig.Load(projectPath);
-            Assert.Equal(mapPath, project.Translation.FunctionMapPath);
-            Assert.Equal(0x80001000u, Assert.Single(FunctionMap.Load(project.Translation.FunctionMapPath!).Addresses));
+            var project = TranslationProjectConfig.Load(path);
+            Assert.Equal(root, project.WorkspaceRoot);
+            Assert.Equal("test-game", project.Identity.Id);
+            Assert.Equal("Test Game", project.Identity.DisplayName);
+            Assert.Equal("T", project.Identity.Region);
+            Assert.Equal(dol, project.Inputs.Dol.Path);
+            Assert.Empty(project.Inputs.Rels);
+            Assert.Empty(project.Profiles);
+            Assert.Equal(map, project.FunctionMapPath);
+            Assert.Equal(Path.Combine(root, "generated", "functions"), project.Output.Functions);
 
-            File.WriteAllText(
-                projectPath,
-                manifest + Environment.NewLine + """
-                translation:
-                  function_map:
-                    path: MAP.txt
-                    sha256: deliberately-rejected-legacy-key
-                """);
-
-            // The function map binds by path alone; the legacy sha256 key is an
-            // unknown property and rejects the whole manifest.
-            var mapHashError = Assert.ThrowsAny<Exception>(() => TranslationProjectConfig.Load(projectPath));
-            Assert.Contains("sha256", mapHashError.Message, StringComparison.Ordinal);
-
-            File.WriteAllText(
-                projectPath,
-                manifest.Replace(
-                    "    path: main.dol",
-                    "    path: main.dol\n    sha256: deliberately-wrong",
-                    StringComparison.Ordinal));
-
-            var dolError = Assert.Throws<InvalidDataException>(() => TranslationProjectConfig.Load(projectPath));
-
-            Assert.Contains("Configured DOL SHA-256 does not match", dolError.Message, StringComparison.Ordinal);
-
-            File.WriteAllText(
-                projectPath,
-                manifest + Environment.NewLine + """
-                translation:
-                  function_map:
-                    sha256: rejected-and-not-a-path
-                """);
-
-            var mapError = Assert.ThrowsAny<Exception>(() => TranslationProjectConfig.Load(projectPath));
-
-            Assert.Contains("sha256", mapError.Message, StringComparison.Ordinal);
+            File.WriteAllBytes(dol, [1]);
+            var error = Assert.Throws<InvalidDataException>(() => TranslationProjectConfig.Load(path));
+            Assert.Contains("Configured DOL SHA-256 does not match", error.Message);
         }
         finally
         {
-            Directory.Delete(temp, recursive: true);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("workspace_root: .", "workspace_root")]
+    [InlineData("translation: {}", "translation")]
+    [InlineData("allow_unsupported_instructions: true", "allow_unsupported_instructions")]
+    [InlineData("rels: [{path: game.rel, load_address: 0x80008000}]", "load_address")]
+    [InlineData("profiles: {mod: {enabled: true}}", "enabled")]
+    [InlineData("name: Duplicate", "name")]
+    public void UnknownAndDuplicateKeysNameTheOffendingField(string extra, string key)
+    {
+        var root = CreateTempDirectory();
+        try
+        {
+            var path = Path.Combine(root, "recomp.yml");
+            File.WriteAllText(path, $"name: Example\ngame_id: GAME01\ndol_sha256: {new string('a', 64)}\n{extra}\n");
+            var error = Assert.Throws<InvalidDataException>(() => TranslationProjectConfig.Parse(path));
+            Assert.Contains(key, error.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
         }
     }
 
     [Fact]
-    public void DolOnlyProjectLoadsAndTranslatesItsConfiguredEntryPoint()
+    public void ProjectInfoWorksWithoutDiscFilesAndReportsOptionalRelAddresses()
     {
-        var temp = CreateTempDirectory();
-        try
-        {
-            const uint entry = 0x80001000u;
-            var dolPath = Path.Combine(temp, "main.dol");
-            File.WriteAllBytes(
-                dolPath,
-                SyntheticDolFactory.CreateBytes(
-                    entry,
-                    sections: [SyntheticDolFactory.Text(0, entry, 0x38630001u, 0x4E800020u)]));
-            var projectPath = Path.Combine(temp, "recomp.yml");
-            File.WriteAllText(
-                projectPath,
-                """
-                schema_version: 1
-                project:
-                  id: synthetic-dol
-                  display_name: Synthetic DOL
-                inputs:
-                  dol:
-                    path: main.dol
-                translation:
-                  entry_points: [0x80001000]
-                  allow_unsupported_instructions: true
-                output:
-                  root: out
-                """);
+        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        var hash = ChecksumUtilities.Sha256HexOfFile(workspace.Rel);
+        File.WriteAllText(workspace.Project, $"""
+            name: Test Game
+            game_id: TESP01
+            dol_sha256: {ChecksumUtilities.Sha256HexOfFile(workspace.Dol)}
+            rels:
+              - path: empty.rel
+                sha256: {hash}
+                address: 0x8000abcd
+              - path: second.rel
+                sha256: {hash}
+            profiles:
+              test-mod:
+                mod_root: pack
+            """);
+        var second = Path.Combine(workspace.Root, "second.rel");
+        File.Copy(workspace.Rel, second);
+        var project = TranslationProjectConfig.Load(workspace.Project);
+        Assert.Null(project.Inputs.Rels[1].LoadAddress);
+        File.WriteAllBytes(second, [1]);
+        var error = Assert.Throws<InvalidDataException>(() => TranslationProjectConfig.Load(workspace.Project));
+        Assert.Contains("Configured REL SHA-256 does not match", error.Message);
 
-            var project = TranslationProjectConfig.Load(projectPath);
-            Assert.Null(project.Inputs.Rel);
-            Assert.Equal(entry, Assert.Single(project.Translation.EntryPoints));
-
-            var dol = DolFile.Load(project.Inputs.Dol.Path);
-            var image = new ProgramImageBuilder().Build(dol, ramBase: project.Memory.Base, ramSize: project.Memory.Size);
-            var result = new FunctionTranslator(image).Translate(
-                entry,
-                new TranslationOptions(AllowUnsupportedInstructions: true));
-
-            Assert.Equal(2, result.Metrics.PpcInstructionCount);
-            Assert.Contains("func_80001000", result.CxxCode, StringComparison.Ordinal);
-        }
-        finally
-        {
-            Directory.Delete(temp, recursive: true);
-        }
+        string[] args = ["project-info", "--project", workspace.Project];
+        using var present = JsonDocument.Parse(workspace.RunChecked(args).Output);
+        Assert.Equal($"0x{DolFile.Load(workspace.Dol).EntryPoint:X8}", present.RootElement.GetProperty("entryPoint").GetString());
+        File.Delete(workspace.Dol);
+        File.Delete(workspace.Rel);
+        File.Delete(project.FunctionMapPath);
+        using var missing = JsonDocument.Parse(workspace.RunChecked(args).Output);
+        var info = missing.RootElement;
+        Assert.Equal(Path.GetFileName(workspace.Root), info.GetProperty("id").GetString());
+        Assert.Equal("Test Game", info.GetProperty("name").GetString());
+        Assert.Equal("TESP01", info.GetProperty("gameId").GetString());
+        Assert.Equal("P", info.GetProperty("region").GetString());
+        Assert.Equal(workspace.Dol, info.GetProperty("dol").GetProperty("path").GetString());
+        Assert.Equal(project.Inputs.Dol.Sha256, info.GetProperty("dol").GetProperty("sha256").GetString());
+        Assert.Equal(JsonValueKind.Null, info.GetProperty("entryPoint").ValueKind);
+        Assert.Equal(project.FunctionMapPath, info.GetProperty("functionMap").GetString());
+        var rels = info.GetProperty("rels");
+        Assert.Equal("0x8000ABCD", rels[0].GetProperty("address").GetString());
+        Assert.Equal(second, rels[1].GetProperty("path").GetString());
+        Assert.Equal(hash, rels[1].GetProperty("sha256").GetString());
+        Assert.Equal(JsonValueKind.Null, rels[1].GetProperty("address").ValueKind);
+        var profile = info.GetProperty("profiles").GetProperty("test-mod");
+        var pack = Path.Combine(workspace.Root, "pack");
+        Assert.Equal(pack, profile.GetProperty("modRoot").GetString());
+        Assert.Equal(Path.Combine(pack, "Binaries", "Code.pul"), profile.GetProperty("codePul").GetString());
+        Assert.Equal(JsonValueKind.Null, profile.GetProperty("wfcPayload").ValueKind);
+        Assert.Equal(Path.Combine(workspace.Root, "build", "mods", "test_mod_full_cpp"), profile.GetProperty("output").GetString());
+        var output = info.GetProperty("output");
+        Assert.Equal(project.Output.Root, output.GetProperty("root").GetString());
+        Assert.Equal(project.Output.Functions, output.GetProperty("functions").GetString());
+        Assert.Equal(project.Output.RuntimeConfig, output.GetProperty("runtimeConfig").GetString());
+        Assert.Equal(project.Output.DataInitializer, output.GetProperty("dataInitializer").GetString());
+        Assert.Equal(project.Output.BaseManifest, output.GetProperty("baseManifest").GetString());
     }
 
     [Fact]
@@ -148,8 +150,7 @@ public sealed class GenericProjectTests
             dol.EntryPoint,
             new TranslationOptions(
                 MaxInstructions: 2048,
-                MaxBytes: 0x10000,
-                AllowUnsupportedInstructions: true));
+                MaxBytes: 0x10000));
 
         Assert.NotEmpty(dol.ExecutableSections);
         Assert.NotEmpty(result.CxxCode);

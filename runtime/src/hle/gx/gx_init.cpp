@@ -1,5 +1,6 @@
 // gx_init.cpp - GX Initialization and FIFO Management
 #include "gx_internal.h"
+#include "gx_interrupts.h"
 #include "gx_vtx_shadow.h"
 #include "runtime_log.h"
 
@@ -32,6 +33,8 @@ extern "C" uint32_t GX__Init(uint32_t fifoBase, uint32_t fifoSize)
     constexpr uint32_t kGXDataSize = 0x600u;
 
     GXInit(GuestToHostPtr(fifoBase, fifoSize), fifoSize);
+    GxInterrupts::Init();
+    g_alphaCompareValid = true;
     InvalidateTexObjLoads();
 
     // Initialize GXData structure in guest memory
@@ -119,8 +122,10 @@ extern "C" void __GX__FifoInit()
     const uint32_t kFifoWrapFlagAddr = GUEST_ADDRESS(GX::sFifoWrapped);
     const uint32_t kFifoWrapFlag2Addr = (GUEST_ADDRESS(GX::sFifoWrapped) + 0x1u);
 
-    __OSSetInterruptHandler_hle(kCpInterruptId, kCpInterruptHandlerAddr);
-    __OSUnmaskInterrupts_hle(kCpInterruptMask);
+    if (IsGuestSymbolKnown(kCpInterruptHandlerAddr)) {
+        __OSSetInterruptHandler_hle(kCpInterruptId, kCpInterruptHandlerAddr);
+        __OSUnmaskInterrupts_hle(kCpInterruptMask);
+    }
 
     try { Memory::Write32(kGxCurrentThreadPtrAddr, OS__GetCurrentThread_hle()); } catch (const ::Memory::AccessViolation&) {}
     try { Memory::Write32(kGxThreadQueueAddr, 0); } catch (const ::Memory::AccessViolation&) {}
@@ -149,10 +154,14 @@ extern "C" void __GX__PEInit()
     const uint32_t kPeFinishHandlerAddr = GUEST_ADDRESS(GX::FinishInterruptHandler);
     const uint32_t kPeThreadQueueAddr = GUEST_ADDRESS(GX::sFinishQueue);
 
-    __OSSetInterruptHandler_hle(kPeTokenInterruptId, kPeTokenHandlerAddr);
-    __OSSetInterruptHandler_hle(kPeFinishInterruptId, kPeFinishHandlerAddr);
-    __OSUnmaskInterrupts_hle(kPeTokenInterruptMask);
-    __OSUnmaskInterrupts_hle(kPeFinishInterruptMask);
+    if (IsGuestSymbolKnown(kPeTokenHandlerAddr)) {
+        __OSSetInterruptHandler_hle(kPeTokenInterruptId, kPeTokenHandlerAddr);
+        __OSUnmaskInterrupts_hle(kPeTokenInterruptMask);
+    }
+    if (IsGuestSymbolKnown(kPeFinishHandlerAddr)) {
+        __OSSetInterruptHandler_hle(kPeFinishInterruptId, kPeFinishHandlerAddr);
+        __OSUnmaskInterrupts_hle(kPeFinishInterruptMask);
+    }
 
     try { Memory::Write32(kPeThreadQueueAddr, 0); } catch (const ::Memory::AccessViolation&) {}
     try {

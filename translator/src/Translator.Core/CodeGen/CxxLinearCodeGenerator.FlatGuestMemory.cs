@@ -208,7 +208,7 @@ public sealed partial class CxxLinearCodeGenerator
             int count,
             bool[]? suppressed,
             RepresentationEnvironment types,
-            IReadOnlyDictionary<string, uint> knownConstants,
+            AddressFacts addresses,
             StackAddressFacts stackFacts)
         {
             FlatReadStoreProofs? proofs = null;
@@ -221,7 +221,7 @@ public sealed partial class CxxLinearCodeGenerator
                 {
                     case IrStore store when emitted:
                         if (active.TryGetValue((store.Address.Base, store.Address.Offset), out var witness) &&
-                            !TryGetKnownEffectiveAddress(store.Address, knownConstants, out _) &&
+                            !TryGetKnownEffectiveAddress(store.Address, addresses.Constants, out _) &&
                             !stackFacts.TryResolve(store.Address, out _))
                         {
                             proofs ??= new FlatReadStoreProofs();
@@ -232,8 +232,9 @@ public sealed partial class CxxLinearCodeGenerator
                     case IrLoad load when emitted:
                         var isFloatDest = (types.Get(load.Destination) is ValueRepresentation pt && pt.IsFloat) ||
                                           IsFloatRegister(load.Destination);
-                        // A known-constant address may take the checked MMIO load, which can succeed.
-                        if (!isFloatDest && !TryGetKnownEffectiveAddress(load.Address, knownConstants, out _))
+                        // checked reads can succeed on hardware, so they prove nothing about a later store
+                        if (!isFloatDest && !addresses.Constants.ContainsKey(load.Address.Base) &&
+                            !addresses.IndexedMmio.Contains(load.Address.Base))
                             active[(load.Address.Base, load.Address.Offset)] = load;
                         break;
                     case IrLoad or IrStore or IrAssign or IrBinary or IrSetCrField or IrComment or IrTracePpc or

@@ -57,7 +57,12 @@ public sealed class PpcInstruction
 
     public uint EndAddress => checked(Address + 4u);
 
-    public bool IsUnconditionalBranch => BranchTargets.Count > 0 && !IsConditionalBranch && !IsCall && !IsReturn;
+    internal uint? ExternalBranchTarget =>
+        BranchTargets.Count == 0 && Operands.Count > 0 && Operands[^1] is PpcBranchTargetOperand target
+            ? target.TargetAddress : null;
+
+    public bool IsUnconditionalBranch =>
+        !IsConditionalBranch && !IsCall && !IsReturn && (BranchTargets.Count > 0 || ExternalBranchTarget.HasValue);
 
     public override string ToString() => $"0x{Address:X8}: {Mnemonic} {OperandText}".Trim();
 

@@ -66,6 +66,74 @@ public class JumpTableDetectorTests
     private static uint[] GuardedDispatch(uint shift, uint guard = 0x4181007Cu) =>
         [0x28030002u, guard, shift, 0x3D808000u, 0x398C0100u, 0x7C0C182Eu, 0x7C0903A6u, 0x4E800420u];
 
+    [Theory]
+    [InlineData(0x5463177Au, 0x60000000u)] // rlwinm r3,r3,2,29,29
+    [InlineData(0x70630001u, 0x5463103Au)] // andi. r3,r3,1 then slwi
+    [InlineData(0x70630004u, 0x60000000u)] // mask the byte offset directly
+    public void MaskBoundsIndexWithoutCompare(uint mask, uint scale)
+    {
+        uint[] words = [mask, scale, .. GuardedDispatch(0)[3..]];
+        Assert.False(RecognizeDecoded(0x80000000, words, out var targets));
+        Assert.Equal(new uint[] { 0x80000040, 0x80000050 }, targets);
+    }
+
+    [Fact]
+    public void BranchAroundMaskKeepsFallbackDispatch()
+    {
+        uint[] words = [0x70630001u, 0x5463103Au, .. GuardedDispatch(0)[3..], 0x4BFFFFE8u];
+        Assert.True(RecognizeDecoded(0x80000000, words, out _));
+    }
+
+    [Theory]
+    [InlineData(0x60000000u, 0x7C6B18AEu, 0x02000000u)] // lbzx r3,r11,r3
+    [InlineData(0x5463083Cu, 0x7C6B1A2Eu, 0x00020000u)] // slwi then lhzx
+    public void RemapsSelectorsThroughCompactIndexTable(uint scale, uint load, uint indices)
+    {
+        const uint entry = 0x80000000;
+        uint[] words = [0x28030001, 0x4181007C, 0x3D608000, 0x396B0200, scale, load, .. GuardedDispatch(0x5463103A)[2..]];
+        var ordered = words.Select((word, i) => PpcDecoder.Decode(entry + (uint)i * 4, word)).ToArray();
+        var image = TranslatorCppTestHarness.CreateImage(
+            (entry + 0x100, entry + 0x40), (entry + 0x108, entry + 0x60), (entry + 0x200, indices));
+
+        Assert.True(JumpTableDetector.TryRecognize(ordered, BuildIndex(ordered), ordered[^1].Address,
+            entry, entry + 0x100, image, out var targets, out var guessed));
+        Assert.False(guessed);
+        Assert.Equal(new uint[] { entry + 0x60, entry + 0x40 }, targets);
+    }
+
+    [Theory]
+    [InlineData(0x60000000u, 0x7C0C18AEu, 0x10140000u)]
+    [InlineData(0x5463083Cu, 0x7C0C1A2Eu, 0x00100014u)]
+    public void ReadsCompactRelativeOffsetsInInstructionUnits(uint scale, uint load, uint offsets)
+    {
+        const uint entry = 0x80000000;
+        uint[] words = [0x28030001, 0x4181007C, scale, 0x3D808000, 0x398C0100, load,
+            0x5400103A, 0x7C006214, 0x7C0903A6, 0x4E800420];
+        var ordered = words.Select((word, i) => PpcDecoder.Decode(entry + (uint)i * 4, word)).ToArray();
+        var image = TranslatorCppTestHarness.CreateImage((entry + 0x100, offsets));
+
+        Assert.True(JumpTableDetector.TryRecognize(ordered, BuildIndex(ordered), ordered[^1].Address,
+            entry, entry + 0x200, image, out var targets, out var guessed));
+        Assert.False(guessed);
+        Assert.Equal(new uint[] { entry + 0x140, entry + 0x150 }, targets);
+    }
+
+    [Fact]
+    public void RecognizesLargeGuardedTableWithRepeatedCases()
+    {
+        const uint entry = 0x80000000;
+        var words = GuardedDispatch(0x5463103A);
+        words[0] = 0x28030200;
+        var ordered = words.Select((word, i) => PpcDecoder.Decode(entry + (uint)i * 4, word)).ToArray();
+        var image = TranslatorCppTestHarness.CreateImage(Enumerable.Range(0, 513)
+            .Select(i => (entry + 0x100 + (uint)i * 4, i == 512 ? entry + 0x60 : entry + 0x40)).ToArray());
+
+        Assert.True(JumpTableDetector.TryRecognize(ordered, BuildIndex(ordered), ordered[^1].Address,
+            entry, entry + 0x100, image, out var targets, out var guessed));
+        Assert.False(guessed);
+        Assert.Equal(new uint[] { entry + 0x40, entry + 0x60 }, targets);
+    }
+
     [Fact]
     public void GuardedShiftByTwoIsProvenBound()
     {

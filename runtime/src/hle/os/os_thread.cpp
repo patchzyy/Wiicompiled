@@ -333,9 +333,8 @@ extern "C" void OSCreateThread_HLE(CpuContext* ctx)
         ::Memory::Write32(threadPtr + 0x310u, 0);
         ::Memory::Write32(threadPtr + 0x314u, 0);
 
-        // Match the original OSCreateThread slow-path initialization that runs
-        // once scheduler globals are live. THP worker threads depend on these
-        // queue/list blocks being fully zeroed.
+        // match the original OSCreateThread slow path, which runs once the FPU
+        // error handler is installed: both FPR save areas start as NaNs.
         const uint32_t kSchedulerInitFlagAddr = GUEST_ADDRESS(OS::sErrorTable);
         const uint32_t kThreadAttrSourceAddr = GUEST_ADDRESS(OS::sErrorFpscr);
         if (Memory::Contains(kSchedulerInitFlagAddr, 4) &&
@@ -353,9 +352,9 @@ extern "C" void OSCreateThread_HLE(CpuContext* ctx)
                 ::Memory::Write32(threadPtr + 0x194u, attr);
             }
 
-            for (uint32_t offset = 0; offset < 0x80u; offset += 4u) {
-                ::Memory::Write32(threadPtr + 0x90u + offset, 0);
-                ::Memory::Write32(threadPtr + 0x1C8u + offset, 0);
+            for (uint32_t offset = 0; offset < 0x100u; offset += 4u) {
+                ::Memory::Write32(threadPtr + 0x90u + offset, 0xFFFFFFFFu);
+                ::Memory::Write32(threadPtr + 0x1C8u + offset, 0xFFFFFFFFu);
             }
         }
 

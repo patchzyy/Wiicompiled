@@ -3,10 +3,16 @@
 // Shared state and helpers live in nand_internal.h.
 
 #include "nand_internal.h"
+#include "dvd.h"
 #include "host_file.h"
 
+#include "disc_info.h"
 #include "discord_presence.h"
+#include "isa/big_endian.h"
 #include "runtime_log.h"
+
+#include <array>
+#include <span>
 
 extern "C" void OSSleepThread_HLE(CpuContext* ctx);
 
@@ -59,12 +65,24 @@ struct ISFSFileStats {
 
 // Special FD for /dev/fs (the ISFS device)
 static constexpr int32_t ISFS_DEV_FD = 1;
+static constexpr int32_t DI_DEV_FD = 2;
 static constexpr int32_t ES_DEV_FD = 3;
 static constexpr int32_t DOLPHIN_DEV_FD = 4;
 static constexpr uint32_t ES_IOCTL_GETDEVICEID = 0x07;
+static constexpr uint32_t ES_IOCTL_GETCONTENTCOUNT = 0x10;
+static constexpr uint32_t ES_IOCTL_GETCONTENTS = 0x11;
+static constexpr uint32_t ES_IOCTL_GETTICKETVIEWCOUNT = 0x12;
+static constexpr uint32_t ES_IOCTL_GETTICKETVIEWS = 0x13;
+static constexpr uint32_t ES_IOCTL_GETTMDVIEWSIZE = 0x14;
+static constexpr uint32_t ES_IOCTL_GETTMDVIEW = 0x15;
+static constexpr uint32_t ES_IOCTL_GETCONSUMPTION = 0x16;
+static constexpr uint32_t ES_IOCTL_DIGETTICKETVIEW = 0x1B;
+static constexpr uint32_t ES_IOCTL_GETDATADIR = 0x1D;
 static constexpr uint32_t ES_IOCTL_GETDEVICECERT = 0x1E;
 static constexpr uint32_t ES_IOCTL_GETTITLEID = 0x20;
 static constexpr uint32_t ES_IOCTL_SIGN = 0x30;
+static constexpr uint32_t ES_IOCTL_DIGETTMDSIZE = 0x39;
+static constexpr uint32_t ES_IOCTL_DIGETTMD = 0x3A;
 static constexpr uint32_t DOLPHIN_IOCTL_GET_ELAPSED_TIME = 0x01;
 static constexpr uint32_t DOLPHIN_IOCTL_GET_VERSION = 0x02;
 static constexpr uint32_t DOLPHIN_IOCTL_GET_SPEED_LIMIT = 0x03;
@@ -111,11 +129,6 @@ using RuntimeHle::ReadIoVector;
 
 static IosVector ReadIosVector(uint32_t vectorPtr, uint32_t index) {
     return ReadIoVector(vectorPtr, index);
-}
-
-static uint64_t CurrentMkwTitleId() {
-    uint32_t low = CurrentMkwTitleIdLo();
-    return (static_cast<uint64_t>(kNandTitleIdHi) << 32) | low;
 }
 
 static bool WriteGuestBytes(uint32_t address, uint32_t size, const uint8_t* data, size_t dataSize) {
@@ -192,7 +205,7 @@ static int32_t HandleDolphinIoctlv(uint32_t cmd, uint32_t numIn, uint32_t numOut
                 return ISFS_EINVAL;
             }
             char productCode[8] = {};
-            uint32_t discId = Memory::Contains(0x80000000u, 4u) ? Memory::Read32(0x80000000u) : NandTitleIdLo();
+            uint32_t discId = Memory::Contains(0x80000000u, 4u) ? Memory::Read32(0x80000000u) : kGame.Code();
             productCode[0] = static_cast<char>((discId >> 24) & 0xffu);
             productCode[1] = static_cast<char>((discId >> 16) & 0xffu);
             productCode[2] = static_cast<char>((discId >> 8) & 0xffu);
@@ -418,7 +431,12 @@ extern "C" int32_t NAND_IOS_Open_HLE(uint32_t pathPtr, uint32_t mode) {
     // Handle special device paths
     if (std::strncmp(path, "/dev/", 5) == 0) {
         if (std::strcmp(path, "/dev/fs") == 0) {
+            CreateDirectoryPath(GetNandBasePath() / CurrentNandDataDir().substr(1));
             return ISFS_DEV_FD;
+        }
+        if (std::strcmp(path, "/dev/di") == 0) {
+            Dvd::EnsureDiscIndex();
+            return DI_DEV_FD;
         }
         if (std::strcmp(path, "/dev/es") == 0) {
             return ES_DEV_FD;
@@ -491,13 +509,7 @@ extern "C" void NAND_IOS_OpenBody_HLE(CpuContext* ctx) {
 REGISTER_NATIVE_REPLACEMENT_AS(IOS::Open+0x4, NAND_IOS_OpenBody_HLE);
 
 extern "C" int32_t NAND_IOS_Close_HLE(uint32_t fd) {
-    if (fd == ISFS_DEV_FD) {
-        return ISFS_OK;
-    }
-    if (fd == ES_DEV_FD) {
-        return ISFS_OK;
-    }
-    if (fd == DOLPHIN_DEV_FD) {
+    if (fd == ISFS_DEV_FD || fd == DI_DEV_FD || fd == ES_DEV_FD || fd == DOLPHIN_DEV_FD) {
         return ISFS_OK;
     }
     if (GetShaHandle(static_cast<int32_t>(fd))) {
@@ -617,6 +629,9 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
     uint32_t outBufPtr, uint32_t outLen)
 {
 
+    if (fd == DI_DEV_FD) {
+        return Dvd::Ioctl(cmd, inBufPtr, inLen, outBufPtr, outLen);
+    }
     if (Network_HLE_IsFd(fd)) {
         return Network_HLE_Ioctl(fd, cmd, inBufPtr, inLen, outBufPtr, outLen);
     }
@@ -889,122 +904,6 @@ extern "C" void NAND_IOS_Ioctl_Entry_HLE(CpuContext* ctx) {
 PPC_NATIVE_OVERRIDE_VOID(IOS::Ioctl, NAND_IOS_Ioctl_Entry_HLE, (CpuContext* ctx), (ctx));
 
 // ============================================================================
-// ISFS_OpenLib - Initialize ISFS
-// ============================================================================
-
-// Global state for ISFS initialization
-static bool g_isfsInitialized = false;
-
-// The ISFS/IPC globals ISFS_OpenLib touches, as negative r13 (SDA1) offsets.
-// These are address-exact: they name the SDK's own variables, so the numbers are
-// load-bearing and must not be "tidied". Names come from the RVL IPC/ISFS
-// sources; only the naming changed here, never a value.
-namespace {
-// The ISFS client's small-data globals.
-const uint32_t kIsfsFdGlobal = GUEST_ADDRESS(ISFS::sFd);            // __ISFS_fd
-const uint32_t kIsfsPathGlobal = GUEST_ADDRESS(ISFS::sDevicePath);          // __ISFS_path ("/dev/fs")
-const uint32_t kIpcBufferLoGlobal = GUEST_ADDRESS(IPC::sBufferLo);       // IPC buffer window, low
-const uint32_t kIpcBufferHiGlobal = GUEST_ADDRESS(IPC::sBufferHi);       // IPC buffer window, high
-const uint32_t kIpcArenaLoGlobal = GUEST_ADDRESS(IPC::sArenaLo);        // __IPCArenaLo
-const uint32_t kIpcArenaHiGlobal = GUEST_ADDRESS(IPC::sArenaHi);        // __IPCArenaHi
-const uint32_t kIsfsHeapHandleGlobal = GUEST_ADDRESS(ISFS::sHeapHandle);    // ISFS heap handle
-const uint32_t kIsfsHeapBaseGlobal = GUEST_ADDRESS(ISFS::sHeapBase);      // ISFS heap base address
-const uint32_t kIsfsHeapInitializedGlobal = GUEST_ADDRESS(ISFS::sHeapInitialized);  // ISFS heap created flag
-} // namespace
-
-static void WriteGuestString(uint32_t address, const char* value) {
-    if (!value) {
-        return;
-    }
-    const size_t length = std::strlen(value) + 1;
-    if (!Memory::Contains(address, length)) {
-        return;
-    }
-    for (size_t i = 0; i < length; ++i) {
-        Memory::Write8(address + static_cast<uint32_t>(i), static_cast<uint8_t>(value[i]));
-    }
-}
-
-int32_t ISFS_OpenLib_Initialize(CpuContext* ctx) {
-    g_isfsInitialized = true;
-    
-    // Create the title data directory if it doesn't exist
-    char titleId[32];
-    std::snprintf(titleId, sizeof(titleId), "%08x", kNandTitleIdHi);
-    char gameId[32];
-    std::snprintf(gameId, sizeof(gameId), "%08x", CurrentMkwTitleIdLo());
-    CreateDirectoryPath(GetNandBasePath() / "title" / titleId / gameId / "data");
-
-    if (!ctx) {
-        return ISFS_OK;
-    }
-
-    WriteGuestString(kIsfsPathGlobal, "/dev/fs");
-
-    if (Memory::Contains(kIsfsFdGlobal, 4)) {
-        Memory::Write32(kIsfsFdGlobal, static_cast<uint32_t>(ISFS_DEV_FD));
-    }
-
-    // The heap bring-up below reads and writes all seven IPC globals, so it only
-    // runs when every one of them is inside guest memory.
-    for (const uint32_t global : {kIpcBufferLoGlobal, kIpcBufferHiGlobal, kIpcArenaLoGlobal,
-                                  kIpcArenaHiGlobal, kIsfsHeapHandleGlobal, kIsfsHeapBaseGlobal,
-                                  kIsfsHeapInitializedGlobal}) {
-        if (!Memory::Contains(global, 4)) {
-            return ISFS_OK;
-        }
-    }
-
-    uint32_t ipcLo = Memory::Read32(kIpcBufferLoGlobal);
-    uint32_t ipcHi = Memory::Read32(kIpcBufferHiGlobal);
-    if (ipcLo == 0 || ipcHi == 0 || ipcLo >= ipcHi) {
-        return ISFS_OK;
-    }
-
-    if (Memory::Read32(kIsfsHeapInitializedGlobal) == 0) {
-        Memory::Write32(kIpcArenaLoGlobal, ipcLo);
-        Memory::Write32(kIpcArenaHiGlobal, ipcHi);
-
-        const uint32_t heapBase = (ipcLo + 31u) & ~31u;
-        const uint32_t heapSize = 5440u;
-        if (heapBase + heapSize <= ipcHi) {
-            Memory::Write32(kIsfsHeapBaseGlobal, heapBase);
-
-            const uint32_t savedR3 = ctx->gpr[3];
-            const uint32_t savedR4 = ctx->gpr[4];
-            const uint32_t savedR5 = ctx->gpr[5];
-            const uint32_t savedLr = ctx->lr;
-
-            ctx->gpr[3] = heapBase;
-            ctx->gpr[4] = heapSize;
-            ctx->lr = GUEST_ADDRESS(ISFS::OpenLib);
-            InvokeIndirectCpu(GUEST_ADDRESS(iosCreateHeap), ctx);
-            const uint32_t heapHandle = ctx->gpr[3];
-
-            ctx->gpr[3] = heapBase + heapSize;
-            ctx->lr = GUEST_ADDRESS(ISFS::OpenLib);
-            InvokeIndirectCpu(GUEST_ADDRESS(IPCSetBufferLo), ctx);
-
-            ctx->gpr[3] = savedR3;
-            ctx->gpr[4] = savedR4;
-            ctx->gpr[5] = savedR5;
-            ctx->lr = savedLr;
-
-            Memory::Write32(kIsfsHeapHandleGlobal, heapHandle);
-            Memory::Write32(kIsfsHeapInitializedGlobal, 1u);
-        }
-    }
-
-    return ISFS_OK;
-}
-
-extern "C" void ISFS_OpenLib_HLE(CpuContext* ctx) {
-    ctx->gpr[3] = static_cast<uint32_t>(ISFS_OpenLib_Initialize(ctx));
-}
-
-REGISTER_NATIVE_FUNCTION_AS(ISFS::OpenLib, ISFS_OpenLib_HLE);
-
-// ============================================================================
 // IOS_Ioctlv HLE - Vector Ioctl for complex ISFS operations
 // ============================================================================
 
@@ -1076,6 +975,92 @@ static int32_t HandleIsfsReadDir(uint32_t numIn, uint32_t numOut, uint32_t vecto
     return ISFS_OK;
 }
 
+static bool HasBytes(IosVector vec, size_t size) {
+    return vec.size >= size && vec.address != 0 && Memory::Contains(vec.address, size);
+}
+
+static int32_t WriteEsCount(IosVector out, uint32_t count) {
+    if (!HasBytes(out, 4)) {
+        return ISFS_EINVAL;
+    }
+    Memory::Write32(out.address, count);
+    return ISFS_OK;
+}
+
+static int32_t WriteTicketView(IosVector out, std::span<const uint8_t> ticket) {
+    if (ticket.size() != 0x2a4) {
+        return ISFS_ENOENT;
+    }
+    // view index followed by the public fields starting at the ticket id
+    std::array<uint8_t, 0xd8> view{};
+    std::copy(ticket.begin() + 0x1d0, ticket.end(), view.begin() + 4);
+    return WriteGuestBytes(out.address, out.size, view.data(), view.size()) ? ISFS_OK : ISFS_EINVAL;
+}
+
+static int32_t HandleEsTitleQuery(uint32_t cmd, uint32_t numIn, uint32_t numOut, uint32_t vectorPtr) {
+    const bool querySize = cmd == ES_IOCTL_GETCONTENTCOUNT || cmd == ES_IOCTL_GETTICKETVIEWCOUNT ||
+                           cmd == ES_IOCTL_GETTMDVIEWSIZE;
+    if (numIn != (querySize ? 1u : 2u) || numOut != 1) {
+        return ISFS_EINVAL;
+    }
+    const auto title = ReadIosVector(vectorPtr, 0);
+    const auto out = ReadIosVector(vectorPtr, numIn);
+    if (!HasBytes(title, 8)) {
+        return ISFS_EINVAL;
+    }
+    uint32_t capacity = 0;
+    if (!querySize) {
+        const auto limit = ReadIosVector(vectorPtr, 1);
+        if (!HasBytes(limit, 4)) {
+            return ISFS_EINVAL;
+        }
+        capacity = Memory::Read32(limit.address);
+    }
+
+    const bool current = Memory::Read64(title.address) == DiscInfo::TitleId();
+    if (cmd == ES_IOCTL_GETTICKETVIEWCOUNT || cmd == ES_IOCTL_GETTICKETVIEWS) {
+        const auto ticket = DiscInfo::Ticket();
+        const bool available = current && !ticket.empty();
+        if (querySize) {
+            return WriteEsCount(out, available ? 1 : 0);
+        }
+        if (!available) {
+            return ISFS_ENOENT;
+        }
+        return capacity ? WriteTicketView(out, ticket) : ISFS_EINVAL;
+    }
+
+    const auto tmd = DiscInfo::Tmd();
+    if (!current || tmd.size() < 0x1e4) {
+        return ISFS_ENOENT;
+    }
+    const uint32_t count = BigEndian::Read16(tmd.data() + 0x1de);
+    if (!count || tmd.size() < 0x1e4 + count * 0x24) {
+        return ISFS_ECORRUPT;
+    }
+    const bool contents = cmd == ES_IOCTL_GETCONTENTCOUNT || cmd == ES_IOCTL_GETCONTENTS;
+    const uint32_t size = contents ? count * 4 : 0x5c + count * 0x10;
+    const uint32_t required = contents ? count : size;
+    if (querySize) {
+        return WriteEsCount(out, required);
+    }
+    if (capacity < required || !HasBytes(out, size)) {
+        return ISFS_EINVAL;
+    }
+    uint8_t* dst = Memory::GetPointer(out.address, size);
+    if (!contents) {
+        // the view omits the signature, issuer, access rights and content hashes
+        std::memcpy(dst, tmd.data() + 0x180, 0x58);
+        std::memcpy(dst + 0x58, tmd.data() + 0x1dc, 4);
+        dst += 0x5c;
+    }
+    const uint32_t stride = contents ? 4 : 0x10;
+    for (uint32_t i = 0; i < count; ++i) {
+        std::memcpy(dst + i * stride, tmd.data() + 0x1e4 + i * 0x24, stride);
+    }
+    return ISFS_OK;
+}
+
 extern "C" int32_t NAND_IOS_Ioctlv_HLE(
     uint32_t fd,
     uint32_t cmd,
@@ -1084,6 +1069,9 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
     uint32_t vectorPtr)
 {
 
+    if (fd == DI_DEV_FD) {
+        return Dvd::Ioctlv(cmd, numIn, numOut, vectorPtr);
+    }
     if (Network_HLE_IsFd(fd)) {
         return Network_HLE_Ioctlv(fd, cmd, numIn, numOut, vectorPtr);
     }
@@ -1110,7 +1098,7 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
     }
 
     if (fd == ES_DEV_FD) {
-        if (!vectorPtr || !Memory::Contains(vectorPtr, static_cast<size_t>(numIn + numOut) * 8u)) {
+        if (!vectorPtr || !Memory::Contains(vectorPtr, (static_cast<size_t>(numIn) + numOut) * 8u)) {
             return ISFS_EINVAL;
         }
 
@@ -1120,7 +1108,7 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
                     return ISFS_EINVAL;
                 }
                 const IosVector out = ReadIosVector(vectorPtr, 0);
-                if (out.size < 4 || out.address == 0 || !Memory::Contains(out.address, 4)) {
+                if (!HasBytes(out, 4)) {
                     return ISFS_EINVAL;
                 }
                 const WiiEsCrypto::Identity& identity = WiiEsCrypto::CurrentIdentity();
@@ -1140,17 +1128,85 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
                 return ISFS_OK;
             }
 
+            case ES_IOCTL_GETCONTENTCOUNT:
+            case ES_IOCTL_GETCONTENTS:
+            case ES_IOCTL_GETTICKETVIEWCOUNT:
+            case ES_IOCTL_GETTICKETVIEWS:
+            case ES_IOCTL_GETTMDVIEWSIZE:
+            case ES_IOCTL_GETTMDVIEW:
+                return HandleEsTitleQuery(cmd, numIn, numOut, vectorPtr);
+
+            case ES_IOCTL_GETCONSUMPTION: {
+                if (numIn != 1 || numOut != 2 || !HasBytes(ReadIosVector(vectorPtr, 0), 8)) {
+                    return ISFS_EINVAL;
+                }
+                // no play time has been charged to the ticket
+                return WriteEsCount(ReadIosVector(vectorPtr, 2), 0);
+            }
+
+            case ES_IOCTL_DIGETTICKETVIEW: {
+                if (numIn != 1 || numOut != 1) {
+                    return ISFS_EINVAL;
+                }
+                const auto in = ReadIosVector(vectorPtr, 0);
+                const auto out = ReadIosVector(vectorPtr, 1);
+                if (in.size == 0) {
+                    return WriteTicketView(out, DiscInfo::Ticket());
+                }
+                if (in.size != 0x2a4 || !HasBytes(in, in.size)) {
+                    return ISFS_EINVAL;
+                }
+                return WriteTicketView(out, {Memory::GetPointer(in.address, in.size), in.size});
+            }
+
+            case ES_IOCTL_DIGETTMDSIZE:
+            case ES_IOCTL_DIGETTMD: {
+                const bool querySize = cmd == ES_IOCTL_DIGETTMDSIZE;
+                if (numIn != (querySize ? 0u : 1u) || numOut != 1) {
+                    return ISFS_EINVAL;
+                }
+                const auto tmd = DiscInfo::Tmd();
+                if (tmd.size() < 0x1e4) {
+                    return ISFS_ENOENT;
+                }
+                const auto out = ReadIosVector(vectorPtr, numIn);
+                if (querySize) {
+                    return WriteEsCount(out, static_cast<uint32_t>(tmd.size()));
+                }
+                const auto limit = ReadIosVector(vectorPtr, 0);
+                if (!HasBytes(limit, 4) || Memory::Read32(limit.address) < tmd.size() ||
+                    !WriteGuestBytes(out.address, out.size, tmd.data(), tmd.size())) {
+                    return ISFS_EINVAL;
+                }
+                return ISFS_OK;
+            }
+
+            case ES_IOCTL_GETDATADIR: {
+                if (numIn != 1 || numOut != 1) {
+                    return ISFS_EINVAL;
+                }
+                const IosVector title = ReadIosVector(vectorPtr, 0);
+                const IosVector out = ReadIosVector(vectorPtr, 1);
+                if (!HasBytes(title, 8)) {
+                    return ISFS_EINVAL;
+                }
+                const std::string path = NandDataDir(Memory::Read64(title.address));
+                if (!WriteGuestBytes(out.address, out.size, reinterpret_cast<const uint8_t*>(path.c_str()),
+                                     path.size() + 1)) {
+                    return ISFS_EINVAL;
+                }
+                return ISFS_OK;
+            }
+
             case ES_IOCTL_GETTITLEID: {
                 if (numIn != 0 || numOut != 1) {
                     return ISFS_EINVAL;
                 }
                 const IosVector out = ReadIosVector(vectorPtr, 0);
-                if (out.size < 8 || out.address == 0 || !Memory::Contains(out.address, 8)) {
+                if (!HasBytes(out, 8)) {
                     return ISFS_EINVAL;
                 }
-                const uint64_t titleId = CurrentMkwTitleId();
-                Memory::Write32(out.address, static_cast<uint32_t>(titleId >> 32));
-                Memory::Write32(out.address + 4u, static_cast<uint32_t>(titleId));
+                Memory::Write64(out.address, DiscInfo::TitleId());
                 return ISFS_OK;
             }
 
@@ -1167,7 +1223,7 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
                 const uint8_t* input = Memory::GetPointer(in.address, in.size);
                 WiiEsCrypto::EcSignature signature{};
                 WiiEsCrypto::EccCert cert{};
-                WiiEsCrypto::Sign(CurrentMkwTitleId(), input, in.size, signature, cert);
+                WiiEsCrypto::Sign(DiscInfo::TitleId(), input, in.size, signature, cert);
                 if (!WriteGuestBytes(sigOut.address, sigOut.size, signature.data(), signature.size()) ||
                     !WriteGuestBytes(certOut.address, certOut.size, cert.data(), cert.size())) {
                     return ISFS_EINVAL;

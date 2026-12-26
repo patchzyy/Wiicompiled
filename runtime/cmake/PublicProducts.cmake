@@ -1,12 +1,6 @@
-# Public WiiCompiled product graph.
-#
-# The translator owns the translated build graph. Mario Kart's profile-neutral
-# functions are compiled once into mkw_base_shared; only callers whose direct
-# ABI differs between profiles receive small base/RR variants.
-
-# Per-game data the runtime reads but does not own. Kept out of the runtime
-# library so that library stays game-independent (and can be precompiled).
-set(MKW_GAME_DATA_SOURCES "")
+# the runtime archive is shared across games. only game glue and translated
+# code include the project-specific guest symbol bindings.
+set(MKW_GAME_DATA_SOURCES "${MKW_RUNTIME_SOURCE_DIR}/../generated/guest_symbols.inc")
 set(DATA_INIT_FILE "${MKW_RUNTIME_SOURCE_DIR}/../generated/data_sections_init.cpp")
 set(DATA_INIT_BLOB_ASM "${MKW_RUNTIME_SOURCE_DIR}/../generated/data_sections_init_blobs.S")
 if(EXISTS "${DATA_INIT_FILE}")
@@ -97,6 +91,7 @@ endfunction()
 
 function(mkw_configure_translated_target target)
     mkw_configure_object_target(${target})
+    target_compile_features(${target} PRIVATE cxx_std_20)
     target_compile_definitions(${target} PRIVATE MKW_TRANSLATED_CODE=1)
     mkw_apply_translated_compile_options(${target})
     mkw_bound_translated_compiles(${target})

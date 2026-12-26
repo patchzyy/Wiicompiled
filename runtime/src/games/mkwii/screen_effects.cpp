@@ -1,7 +1,7 @@
-// gx_screen_effects.cpp - keeps full-screen race overlays covering the dynamic aspect canvas
-#include "gx_dynamic_aspect.h"
-#include "gx_internal.h"
+// keeps full-screen race overlays covering the dynamic aspect canvas
 #include "guest_function_imports.h"
+#include "hle/gx/gx_dynamic_aspect.h"
+#include "hle/gx/gx_internal.h"
 
 namespace {
 

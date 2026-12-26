@@ -1,0 +1,48 @@
+#include "guest_abi/memory.h"
+
+#include <array>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+extern "C" int32_t OS____ReadROM_HLE(uint32_t buffer, uint32_t length, uint32_t offset);
+
+namespace {
+constexpr uint32_t kBuffer = 0x80004000u;
+using Bytes = std::array<uint8_t, 16>;
+Bytes g_output;
+
+void CheckRead(uint32_t offset, const Bytes& expected) {
+    g_output.fill(0xCC);
+    if (OS____ReadROM_HLE(kBuffer, g_output.size(), offset) != 1 || g_output != expected) {
+        throw std::runtime_error("unexpected ROM read at offset " + std::to_string(offset));
+    }
+}
+
+void CheckFont(const char* path, uint32_t offset) {
+    std::ifstream file(path, std::ios::binary);
+    Bytes expected{};
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+    file.read(reinterpret_cast<char*>(expected.data() + 4), expected.size() - 4);
+    CheckRead(offset - 4, expected);
+    file.read(reinterpret_cast<char*>(expected.data()), expected.size());
+    CheckRead(offset + expected.size() - 4, expected);
+}
+} // namespace
+
+uint8_t* Memory::GetPointer(uint32_t address, size_t length) {
+    if (address != kBuffer || length > g_output.size()) throw std::runtime_error("invalid ROM buffer");
+    return g_output.data();
+}
+
+int main() {
+    try {
+        CheckFont("fonts/font_japanese.bin", 0x1AFF00u);
+        CheckFont("fonts/font_western.bin", 0x1FCF00u);
+        CheckRead(0x1000u, {});
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

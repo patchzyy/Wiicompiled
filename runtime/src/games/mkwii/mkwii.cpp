@@ -1,0 +1,36 @@
+#include "mkwii.h"
+
+#include "boot_race.h"
+#include "friend_code_keyboard.h"
+#include "game_hooks.h"
+#include "game_info.h"
+#include "motion_trick.h"
+#include "music_attenuation.h"
+
+namespace {
+
+[[maybe_unused]] const bool g_mkwiiHooksInstalled = [] {
+    if (std::string_view(kGame.id, 3) != "RMC") {
+        return false;
+    }
+    g_gameHooks = {
+        .title = "Mario Kart Wii",
+        .options = "--race[=<course id>] or --race-cpu",
+        .parseOption = BootRace::ParseArgument,
+        .startsUnattended = BootRace::Requested,
+        .fitCanvas = Mkwii::FitCanvas,
+        .beforeOffscreenDraw = Mkwii::KeepOffscreenScale,
+        .handleEvents = FriendCodeKeyboard::HandleEvents,
+        .adjustPads = MotionTrick::Apply,
+        .tickAudio = MusicAttenuation::TickGuest,
+        .endsStartupScreen = true,
+        .applySettings = Mkwii::ApplySettings,
+        .drawControllerSettings = Mkwii::DrawControllerSettings,
+        .drawVolumeSettings = Mkwii::DrawVolumeSettings,
+        .drawAudioSettings = Mkwii::DrawAudioSettings,
+        .drawGraphicsSettings = Mkwii::DrawGraphicsSettings,
+    };
+    return true;
+}();
+
+} // namespace

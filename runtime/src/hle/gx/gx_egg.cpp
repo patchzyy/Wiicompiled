@@ -56,14 +56,3 @@ extern "C" void EGG__LightTexture__SetupTevFinish_HLE(CpuContext* ctx) {
     Memory::Write8(self + 0x74, 2);
 }
 PPC_NATIVE_OVERRIDE_VOID(EGG::LightTexture::SetupTevFinish, EGG__LightTexture__SetupTevFinish_HLE, (CpuContext* ctx), (ctx));
-
-// ============================================================================
-// EGG::AsyncDisplay
-// ============================================================================
-
-extern "C" void EGG__AsyncDisplay__endRender_HLE(CpuContext* ctx) {
-    uint32_t p = ctx->gpr[3]; ctx->gpr[3] = p; ctx->lr = GUEST_ADDRESS(EGG::AsyncDisplay::endRender);
-    InvokeIndirectCpu(GUEST_ADDRESS(EGG::Display::copyEFBtoXFB), ctx);
-    InvokeIndirectCpu(GUEST_ADDRESS(GX::SetDrawDoneCallback), ctx);
-}
-PPC_NATIVE_OVERRIDE_VOID(EGG::AsyncDisplay::endRender, EGG__AsyncDisplay__endRender_HLE, (CpuContext* ctx), (ctx));

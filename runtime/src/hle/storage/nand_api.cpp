@@ -78,20 +78,6 @@ static bool RenameNoReplace(const std::filesystem::path& from,
 #endif
 }
 
-extern "C" int32_t NANDInit_HLE(void) {
-    // Initialize ISFS
-    ISFS_OpenLib_Initialize(&GetPersistentCpuContext());
-
-    // NANDHomeDir comes from ESP_GetDataDir
-    WriteGuestNandPath(GUEST_ADDRESS(NAND::sHomeDir), CurrentNandDataDir());
-
-    // Mark NAND as initialized
-    Memory::Write32(GUEST_ADDRESS(NAND::sInitState), 2);
-
-    return NAND_RESULT_OK;
-}
-PPC_NATIVE_OVERRIDE(NAND::Init, NANDInit_HLE, int32_t, (void), ());
-
 extern "C" int32_t NANDGetCurrentDir_HLE(uint32_t outPathPtr) {
     return WriteNandDataDir(outPathPtr);
 }
@@ -217,7 +203,7 @@ int32_t NandPlainClosePrecheck(uint32_t fileInfoPtr, int32_t& fd) {
 
     uint8_t openFlag = Memory::Read8(fileInfoPtr + 0x8a);
     if (openFlag == NAND_OPEN_FLAG_SAFE_OPEN || openFlag == NAND_OPEN_FLAG_SAFE_OPEN_ASYNC) {
-        // Console behaviour (nandClose): only openFlag==1 is accepted, a safe
+        // console behaviour (nandClose): only openFlag==1 is accepted, a safe
         // handle falls through to -8. It is neither closed nor committed here.
         LogNandWarning("NANDClose", "WARNING: refusing safe-open handle (flag=%u), NANDSafeClose is required", openFlag);
         return NAND_RESULT_INVALID;

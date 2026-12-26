@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Translator.Core.Analysis;
 
@@ -36,3 +37,6 @@ public sealed record CxxEmissionResult(
     IReadOnlyList<uint> EmittedLocalLabelAddresses,
     GuestStateFreeEmissionFacts? StateFree,
     IReadOnlyList<GuestStateFreeEmissionFacts> StateFreeEntryVariants);
+
+/// <summary>A body still needs the full CpuContext, so it cannot have a state-free interface.</summary>
+public sealed class StateFreeContextException(string message) : InvalidOperationException(message);

@@ -1,0 +1,259 @@
+using Translator.Core.Analysis;
+using Translator.Core.Analysis.Ssa;
+using Translator.Core.Ir;
+using Translator.Core.Translation;
+using Xunit;
+
+namespace Translator.Tests;
+
+public sealed class PollLoopsTests
+{
+    private const uint Entry = 0x80004000;
+    private const uint Callee = 0x80004100;
+    private const uint SecondCallee = 0x80004200;
+    private const uint DisableInterrupts = 0x80004300;
+    private const uint RestoreInterrupts = 0x80004400;
+
+    private static readonly uint[] LeafLoop =
+    [
+        0x3C808040, // lis r4, 0x8040
+        0x80040000, // loop: lwz r0, 0(r4)
+        0x2C000000, // cmpwi r0, 0
+        0x4182FFF8, // beq loop
+        0x4E800020  // blr
+    ];
+
+    // while (flag == 0) callee(); (*pointer)();
+    private static readonly uint[] CallingLoop =
+    [
+        0x9421FFF0, // stwu r1, -16(r1)
+        0x7C0802A6, // mflr r0
+        0x90010014, // stw r0, 20(r1)
+        0x48000008, // b check
+        0x480000F1, // loop: bl Callee
+        0x3C808040, // check: lis r4, 0x8040
+        0x80040000, // lwz r0, 0(r4)
+        0x2C000000, // cmpwi r0, 0
+        0x4182FFF0, // beq loop
+        0x81840008, // lwz r12, 8(r4)
+        0x7D8903A6, // mtctr r12
+        0x4E800421, // bctrl
+        0x80010014, // lwz r0, 20(r1)
+        0x7C0803A6, // mtlr r0
+        0x38210010, // addi r1, r1, 16
+        0x4E800020  // blr
+    ];
+
+    [Fact]
+    public void FlagLoopIsServicedOnItsBackEdge()
+    {
+        var function = Service(out var count, (Entry, LeafLoop));
+
+        Assert.Equal(1, count);
+        var service = Assert.Single(function!.Blocks, static block => block.Instructions.Any(IsService));
+        Assert.Equal(1, Mode(function));
+        var jump = Assert.IsType<IrJump>(service.Instructions[^1]);
+        Assert.Contains(function.Blocks.Single(block => block.Label == jump.TargetLabel).Instructions, static i => i is IrLoad);
+        Validate(function);
+    }
+
+    [Fact]
+    public void ServiceCallReachesTheGeneratedCode()
+    {
+        var translator = new FunctionTranslator(TranslatorCppTestHarness.CreateImage(Words((Entry, LeafLoop))));
+        var function = Service(out _, (Entry, LeafLoop));
+
+        Assert.Contains(PollLoops.ServiceHelper + "(", translator.LowerCanonical(Entry, function!, Options).CxxCode);
+    }
+
+    [Fact]
+    public void LoopMayCallAnEmptyFunction()
+    {
+        var function = Service(out var count, (Entry, CallingLoop), (Callee, [0x4E800020]));
+
+        Assert.Equal(1, count);
+        Assert.Equal(1, Mode(function!));
+        Validate(function!);
+    }
+
+    [Fact]
+    public void LoopMayNotCallAFunctionThatStores()
+    {
+        Assert.Null(Service(out _, (Entry, CallingLoop), (Callee,
+        [
+            0x3C808040, // lis r4, 0x8040
+            0x90040004, // stw r0, 4(r4)
+            0x4E800020  // blr
+        ])));
+    }
+
+    [Fact]
+    public void LoopMayCallThroughATailCallThatMasksInterrupts()
+    {
+        var function = Service(out var count,
+            (Entry,
+            [
+                0x9421FFF0, // stwu r1, -16(r1)
+                0x7C0802A6, // mflr r0
+                0x90010014, // stw r0, 20(r1)
+                0x480000F5, // loop: bl Callee
+                0x2C030003, // cmpwi r3, 3
+                0x4082FFF8, // bne loop
+                0x80010014, // lwz r0, 20(r1)
+                0x7C0803A6, // mtlr r0
+                0x38210010, // addi r1, r1, 16
+                0x4E800020  // blr
+            ]),
+            (Callee, [0x48000100]), // b SecondCallee
+            (SecondCallee,
+            [
+                0x9421FFF0, // stwu r1, -16(r1)
+                0x7C0802A6, // mflr r0
+                0x90010014, // stw r0, 20(r1)
+                0x93E1000C, // stw r31, 12(r1)
+                0x480000F1, // bl DisableInterrupts
+                0x3C808040, // lis r4, 0x8040
+                0x8BE40000, // lbz r31, 0(r4)
+                0x480001E5, // bl RestoreInterrupts
+                0x7FE3FB78, // mr r3, r31
+                0x80010014, // lwz r0, 20(r1)
+                0x83E1000C, // lwz r31, 12(r1)
+                0x7C0803A6, // mtlr r0
+                0x38210010, // addi r1, r1, 16
+                0x4E800020  // blr
+            ]));
+
+        Assert.Equal(1, count);
+        Assert.Equal(1, Mode(function!));
+    }
+
+    [Fact]
+    public void LoopMayWriteAStackSlotItReadsBackInTheSameIteration()
+    {
+        Service(out var count, (Entry,
+        [
+            0x3C808040, // lis r4, 0x8040
+            0x80040000, // loop: lwz r0, 0(r4)
+            0x90010008, // stw r0, 8(r1)
+            0x80010008, // lwz r0, 8(r1)
+            0x2C000006, // cmpwi r0, 6
+            0x4182FFF0, // beq loop
+            0x4E800020  // blr
+        ]));
+
+        Assert.Equal(1, count);
+    }
+
+    [Fact]
+    public void LoopThatReadsTheClockMayNotIdle()
+    {
+        var function = Service(out var count, (Entry,
+        [
+            0x3C808040, // lis r4, 0x8040
+            0x80640000, // loop: lwz r3, 0(r4)
+            0x7C0C42E6, // mftb r0
+            0x7C001840, // cmplw r0, r3
+            0x4180FFF4, // blt loop
+            0x4E800020  // blr
+        ]));
+
+        Assert.Equal(1, count);
+        Assert.Equal(0, Mode(function!));
+    }
+
+    public static TheoryData<string, uint[]> LoopsWithProgress => new()
+    {
+        { "counter", [
+            0x38600064, // li r3, 100
+            0x3863FFFF, // loop: addi r3, r3, -1
+            0x2C030000, // cmpwi r3, 0
+            0x4082FFF8, // bne loop
+            0x4E800020] },
+        { "ctr", [
+            0x38600064, // li r3, 100
+            0x7C6903A6, // mtctr r3
+            0x42000000, // loop: bdnz loop
+            0x4E800020] },
+        { "flag or timeout", [
+            0x3C808040, // lis r4, 0x8040
+            0x80040000, // loop: lwz r0, 0(r4)
+            0x2C000000, // cmpwi r0, 0
+            0x4C820020, // bnelr
+            0x3863FFFF, // addi r3, r3, -1
+            0x2C030000, // cmpwi r3, 0
+            0x4082FFEC, // bne loop
+            0x4E800020] },
+        { "store", [
+            0x3C808040, // lis r4, 0x8040
+            0x80040000, // loop: lwz r0, 0(r4)
+            0x90040004, // stw r0, 4(r4)
+            0x2C000000, // cmpwi r0, 0
+            0x4182FFF4, // beq loop
+            0x4E800020] },
+        { "array search", [
+            0x3C808040, // lis r4, 0x8040
+            0x84040004, // loop: lwzu r0, 4(r4)
+            0x2C000000, // cmpwi r0, 0
+            0x4082FFF8, // bne loop
+            0x4E800020] },
+        { "list search", [
+            0x3C808040, // lis r4, 0x8040
+            0x80840000, // loop: lwz r4, 0(r4)
+            0x2C040000, // cmpwi r4, 0
+            0x4082FFF8, // bne loop
+            0x4E800020] },
+        { "counter on the stack", [
+            0x3C808040, // lis r4, 0x8040
+            0x80A10008, // loop: lwz r5, 8(r1)
+            0x38A50001, // addi r5, r5, 1
+            0x90A10008, // stw r5, 8(r1)
+            0x80040000, // lwz r0, 0(r4)
+            0x2C000000, // cmpwi r0, 0
+            0x4182FFEC, // beq loop
+            0x4E800020] }
+    };
+
+    [Theory]
+    [MemberData(nameof(LoopsWithProgress))]
+    public void LoopsThatMakeProgressAreLeftAlone(string kind, uint[] code)
+    {
+        Assert.True(Service(out var count, (Entry, code)) is null, kind);
+        Assert.Equal(0, count);
+    }
+
+    // the callees have to stay calls
+    private static readonly TranslationOptions Options = TranslationOptions.Default with { EnableLeafInlining = false };
+
+    private static IrFunction? Service(out int count, params (uint Address, uint[] Code)[] functions)
+    {
+        var translator = new FunctionTranslator(TranslatorCppTestHarness.CreateImage(
+            [.. Words(functions), (DisableInterrupts, 0x4E800020), (RestoreInterrupts, 0x4E800020)]));
+        var bodies = functions.ToDictionary(
+            static function => function.Address,
+            function => translator.Discover(function.Address, Options).Ssa.Function);
+        var loops = new PollLoops(
+            bodies,
+            static address => address is DisableInterrupts or RestoreInterrupts,
+            static name => name switch
+            {
+                "OS::DisableInterrupts" => [DisableInterrupts],
+                "OS::RestoreInterrupts" => [RestoreInterrupts],
+                _ => []
+            });
+        return loops.AddServiceCalls(Entry, out count);
+    }
+
+    private static (uint Address, uint Value)[] Words(params (uint Address, uint[] Code)[] functions) => functions
+        .SelectMany(static function => function.Code.Select((word, index) => (function.Address + (uint)index * 4, word)))
+        .ToArray();
+
+    private static void Validate(IrFunction function) => new SsaResult(function, IrCfg.Build(function)).ValidateUseDef();
+
+    private static bool IsService(IrInstruction instruction) => instruction is IrCall { Target: PollLoops.ServiceHelper };
+
+    private static long? Mode(IrFunction function) => function.Blocks
+        .SelectMany(static block => block.Instructions)
+        .OfType<IrCall>()
+        .Single(IsService)
+        .Arguments[0].Constant;
+}

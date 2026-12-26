@@ -799,7 +799,7 @@ public sealed partial class CxxLinearCodeGenerator
                 .Split(new[] { "\r\n", "\n" }, StringSplitOptions.None)
                 .Where(static line => StateFreePatterns.ContextWord.IsMatch(line))
                 .Select(static line => line.Trim()));
-            throw new InvalidOperationException(
+            throw new StateFreeContextException(
                 $"State-free ABI at 0x{entryPoint:X8} retained CpuContext access: {retained}");
         }
 

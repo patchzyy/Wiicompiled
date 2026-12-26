@@ -568,17 +568,14 @@ parseBufferedPackets:
 
         if (cmd == GX_LOAD_BP_REG_CMD) {
             if (g_hleGxState.fifoByteCount < 5) break;
-            const uint32_t bpWord = ReadBE32(data + 1);
-            GXApplyBPReg(static_cast<uint8_t>(bpWord >> 24), bpWord & 0x00FFFFFFu);
+            ExecuteBpPacket(data);
             if (!consumeBytes(5, sink)) break;
             continue;
         }
 
         if (opcode == GX_LOAD_CP_REG_CMD) {
             if (g_hleGxState.fifoByteCount < 6) break;
-            const uint8_t reg = data[1];
-            const uint32_t cpValue = ReadBE32(data + 2);
-            GxCpDecode::ApplyCpRegWrite(reg, cpValue);
+            GxCpDecode::ExecuteCpPacket(data);
             if (!consumeBytes(6, sink)) break;
             continue;
         }
@@ -596,10 +593,7 @@ parseBufferedPackets:
 
         if (opcode >= GX_LOAD_INDX_A_CMD && opcode <= GX_LOAD_INDX_D_CMD) {
             if (g_hleGxState.fifoByteCount < 5) break;
-            const uint32_t xfValue = ReadBE32(data + 1);
-            ApplyIndexedXfArrayForPacket(cmd, xfValue);
-            GXCallDisplayList(data, 5);
-            GXMarkFrameWork();
+            ExecuteIndexedXfPacket(data, cmd, ReadBE32(data + 1));
             if (!consumeBytes(5, sink)) break;
             continue;
         }
@@ -840,19 +834,14 @@ static uint32_t ApplyFifoPacketsDirect(const uint8_t* data, uint32_t sizeBytes) 
 
         if (cmd == GX_LOAD_BP_REG_CMD) {
             if (avail < 5u) break;
-            const uint32_t bpWord = ReadBE32(packet + 1);
-            GXApplyBPReg(static_cast<uint8_t>(bpWord >> 24), bpWord & 0x00FFFFFFu);
+            ExecuteBpPacket(packet);
             offset += 5u;
             continue;
         }
 
         if (opcode == GX_LOAD_CP_REG_CMD) {
             if (avail < 6u) break;
-            const uint8_t reg = packet[1];
-            const uint32_t cpValue = ReadBE32(packet + 2);
-            // Same function the parser calls, so the CP registers it does not
-            // decode (0x30/0x40 among them) are dropped here identically.
-            GxCpDecode::ApplyCpRegWrite(reg, cpValue);
+            GxCpDecode::ExecuteCpPacket(packet);
             offset += 6u;
             continue;
         }

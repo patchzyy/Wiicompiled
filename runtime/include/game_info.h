@@ -3,10 +3,10 @@
 #include <cstdint>
 #include <string_view>
 
-// What the runtime knows about the translated game. The translator reads all of it from the disc's
+// what the runtime knows about the translated game. the translator reads all of it from the disc's
 // own files; runtime/game defines it per game, so the runtime itself stays game-independent.
 struct GameInfo {
-    char id[7];          // six-letter disc id
+    const char* id;      // six-letter disc id
     uint32_t entryPoint;
     uint32_t stackTop;   // initial r1; the MEM1 arena starts right after the stack
     uint32_t sdaBase;    // _SDA_BASE_, loaded into r13
@@ -14,7 +14,7 @@ struct GameInfo {
 
     constexpr char RegionLetter() const { return id[3]; }
 
-    // The first four letters as the big-endian word the SDK keeps in low memory.
+    // the first four letters as the big-endian word the SDK keeps in low memory.
     constexpr uint32_t Code() const {
         uint32_t code = 0;
         for (const char letter : std::string_view(id, 4)) {
@@ -29,7 +29,7 @@ struct GameInfo {
 
 extern const GameInfo kGame;
 
-// The console a game's region belongs to: its TV format and the setting.txt of a new NAND.
+// the console a game's region belongs to: its TV format and the setting.txt of a new NAND.
 struct ConsoleRegion {
     uint32_t tvFormat; // VITVFormat
     const char* area;

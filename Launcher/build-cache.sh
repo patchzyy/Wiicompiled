@@ -104,18 +104,18 @@ mkw_native_index_identity() {
 
 # Everything the base translation depends on: game inputs, project, native registrations, the
 # translator itself and the build script that drives it.
-# $1 = workspace, $2 = translator file or directory, $3 = build script.
+# $1 = workspace, $2 = translator, $3 = build script, $4 = selected project.
 mkw_translation_identity() {
-    local workspace=$1 translator=$2 script=$3
+    local workspace=$1 translator=$2 script=$3 directory=$4
+    directory=${directory#"$workspace/"}
     {
-        printf 'mkw-translation-v2\n'
+        printf 'mkw-translation-v3\n'
         printf 'dol %s\n' "$(mkw_digest_path "$workspace/Assets/main.dol")"
-        printf 'rel %s\n' "$(mkw_digest_path "$workspace/Assets/StaticR.rel")"
         printf 'translator %s\n' "$(mkw_digest_path "$translator")"
         printf 'script %s\n' "$(mkw_digest_path "$script")"
-        printf 'regions %s\n' "$(mkw_digest_path "$workspace/runtime/include/guest_abi/guest_versions.inc")"
+        printf 'symbols %s\n' "$(mkw_digest_path "$workspace/runtime/include/guest_abi/guest_symbols.h")"
         printf 'calls %s\n' "$(mkw_digest_path "$workspace/runtime/include/guest_abi/native_cpu_calls.inc")"
-        mkw_digest_tree "$workspace" projects
+        mkw_digest_tree "$workspace" "$directory"
         mkw_native_index_identity "$workspace"
     } | mkw_sha256
 }
@@ -138,65 +138,45 @@ mkw_toolchain_identity() {
     } | mkw_sha256
 }
 
-# Prints one fact a projects/*/recomp.yml pins: game_id, region, dol, rel or retro_wfc_payload.
-# Literal line matching against the fixed shape, like NativeBuildFlags.ps1's Get-MkwProjectPins.
-# $1 = recomp.yml, $2 = fact.
-mkw_project_pin() {
-    awk -v want="$2" '
-        { sub(/\r$/, ""); sub(/#.*/, "") }
-        /^[A-Za-z0-9_]+:/ { section = $1; sub(/:.*/, "", section); input = ""; next }
-        section == "inputs" && /^  [A-Za-z0-9_]+:[[:space:]]*$/ { input = $1; sub(/:$/, "", input); next }
-        section == "project" && $1 == (want ":") { print $2; exit }
-        section == "inputs" && input == want && $1 == "sha256:" { print tolower($2); exit }
-        want == "retro_wfc_payload" && $1 == "retro_wfc_payload:" { print $2; exit }
-    ' "$1"
-}
-
-# Prints the recomp.yml of the supported release whose game id is $2. $1 = workspace.
-mkw_project_for_game() {
-    local project
-    for project in "$1"/projects/*/recomp.yml; do
-        if [[ -f "$project" && "$(mkw_project_pin "$project" game_id)" == "$2" ]]; then
-            printf '%s\n' "$project"
-            return 0
-        fi
-    done
-    return 1
-}
-
-# Prints the recomp.yml pinned to $2/main.dol after checking StaticR.rel and any extracted disc
-# header against it, like NativeBuildFlags.ps1's Resolve-MkwProjectForAssets.
-# $1 = workspace, $2 = assets directory.
+# match by main.dol for a build, or by disc id before the installer extracts it.
+# the caller supplies translator() and cmake_bin, including for a packaged setup.
 mkw_resolve_project() {
-    local project dol_sha game_id disc_id
-    dol_sha=$(mkw_sha256 "$2/main.dol")
-    for project in "$1"/projects/*/recomp.yml; do
-        [[ -f "$project" && "$(mkw_project_pin "$project" dol)" == "$dol_sha" ]] || continue
-        game_id=$(mkw_project_pin "$project" game_id)
-        if [[ "$(mkw_sha256 "$2/StaticR.rel")" != "$(mkw_project_pin "$project" rel)" ]]; then
-            printf 'StaticR.rel does not match the clean %s release of main.dol.\n' "$game_id" >&2
-            return 1
-        fi
-        if [[ -f "$2/DATA/sys/boot.bin" ]]; then
-            disc_id=$(head -c 6 "$2/DATA/sys/boot.bin")
-            if [[ "$disc_id" != "$game_id" ]]; then
-                printf 'The extracted game data is %s but main.dol is %s; extract the game again.\n' "$disc_id" "$game_id" >&2
+    local workspace=$1 disc_id=${2:-} dol_sha="" json fields header
+    if [[ -z "$disc_id" ]]; then
+        dol_sha=$(mkw_sha256 "$workspace/Assets/main.dol") || return 1
+    fi
+    for project in "$workspace"/projects/*/recomp.yml; do
+        [[ -f "$project" ]] || continue
+        json=$(translator project-info --project "$project") || return 1
+        fields=$(PROJECT_INFO="$json" "$cmake_bin" "-DDISC_ID=$disc_id" "-DDOL_SHA=$dol_sha" \
+            -P "${BASH_SOURCE[0]%/*}/ProjectInfo.cmake") || return 1
+        [[ -n "$fields" ]] || continue
+        {
+            IFS= read -r rel_sha
+            IFS= read -r mod_root
+            IFS= read -r mod_out
+            IFS= read -r payload_uri
+            IFS= read -r region
+            IFS= read -r base_manifest
+            IFS= read -r expected_dol_sha256
+            IFS= read -r game_id
+        } <<< "$fields" || return 1
+        if [[ -z "$disc_id" && -f "$workspace/Assets/DATA/sys/boot.bin" ]]; then
+            header=$(head -c 6 "$workspace/Assets/DATA/sys/boot.bin")
+            if [[ "$header" != "$game_id" ]]; then
+                printf 'The extracted game data is %s but main.dol is %s; extract the game again.\n' "$header" "$game_id" >&2
                 return 1
             fi
         fi
-        printf '%s\n' "$project"
         return 0
     done
-    printf 'main.dol (sha256 %s) is not a supported clean Mario Kart Wii release.\n' "$dol_sha" >&2
+    printf 'No project matches %s.\n' "${disc_id:-main.dol (sha256 $dol_sha)}" >&2
     return 1
 }
 
-# The offline file name the translator expects for a release's Retro-WFC payload. $1 = recomp.yml.
 mkw_retro_wfc_payload_file() {
-    local uri
-    uri=$(mkw_project_pin "$1" retro_wfc_payload)
-    [[ -n "$uri" ]] || return 1
-    printf 'binary/payload.%s.bin\n' "${uri##*g=}"
+    [[ -n "$payload_uri" ]] || return 1
+    printf 'binary/payload.%s.bin\n' "${payload_uri##*g=}"
 }
 
 # $1 = JSON file, $2 = key. Prints the recorded string value, or nothing.

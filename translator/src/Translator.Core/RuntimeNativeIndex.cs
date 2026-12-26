@@ -66,6 +66,10 @@ public sealed record RuntimeNativeIndex(
     public static string NativeCallCatalogPath(string nativeSourceDirectory) =>
         Path.GetFullPath(Path.Combine(nativeSourceDirectory, "..", "include", "guest_abi", "native_cpu_calls.inc"));
 
+    // the one other guest abi header that names guest functions
+    public static string DispatchHeaderPath(string nativeSourceDirectory) =>
+        Path.Combine(Path.GetDirectoryName(NativeCallCatalogPath(nativeSourceDirectory))!, "dispatch.h");
+
     /// <summary>
     /// Adds what the header of directly called natives says. Only a pure, direct register
     /// forwarding entry can replace the PPC body's effects in its callers.
@@ -76,9 +80,14 @@ public sealed record RuntimeNativeIndex(
         if (!TrackedFs.FileExists(path)) return this;
 
         var catalog = NativeSourceParsing.StripCommentsAndLiterals(TrackedFs.ReadAllText(path));
+        var dispatchPath = DispatchHeaderPath(nativeSourceDirectory);
+        var dispatch = TrackedFs.FileExists(dispatchPath)
+            ? NativeSourceParsing.StripCommentsAndLiterals(TrackedFs.ReadAllText(dispatchPath))
+            : string.Empty;
         var named = this with
         {
-            GuestNames = GuestNames.Union(RuntimeNativeIndexBuilder.GuestNamesIn(catalog)).Order(StringComparer.Ordinal).ToArray()
+            GuestNames = GuestNames.Union(RuntimeNativeIndexBuilder.GuestNamesIn(catalog + dispatch))
+                .Order(StringComparer.Ordinal).ToArray()
         };
         // Do not infer platform-dependent registrations from an unevaluated branch.
         if (Regex.IsMatch(catalog, @"^\s*#\s*(?:if(?!\s+defined\(MKW_TRANSLATED_CODE\)\s*$)|elif|else)",

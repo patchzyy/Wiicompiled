@@ -1,6 +1,6 @@
 #pragma once
 
-// Base translations the runtime calls directly, named by MAP.txt symbol and resolved through the
+// base translations the runtime calls directly, named by MAP.txt symbol and resolved through the
 // function registry on first use.
 //   GUEST_FUNC(InsertAlarm)(ctx);
 // A native registered with REGISTER_NATIVE_WRAPPER_AS calls through with GUEST_NEXT instead,

@@ -229,8 +229,6 @@ assets=$workspace/Assets
 generated=$workspace/generated
 functions=$generated/functions
 base_metadata=$generated/base_translation_output.json
-base_manifest_dir=$workspace/build/base
-base_manifest=$base_manifest_dir/mkwii_base_manifest.json
 shards=$generated/build_shards
 build=$workspace/native-build
 translation_provenance=$generated/translation-provenance.json
@@ -238,14 +236,7 @@ translation_provenance=$generated/translation-provenance.json
 # under generated/, so --force-clean-build discards them with everything else.
 step_provenance_dir=$generated/step-provenance
 toolchain_provenance=$build/toolchain-provenance.json
-retro_root=${retro_rewind_package_dir:-$workspace/PulsarPacks/completed/RetroRewind/RetroRewind6}
-
 assert_file "$assets/main.dol" "Extracted main.dol (see translator/README.md - owning the game is required)"
-assert_file "$assets/StaticR.rel" "Extracted StaticR.rel (see translator/README.md - owning the game is required)"
-# The translation project is the one pinned to the extracted main.dol, which decides the region.
-project=$(mkw_resolve_project "$workspace" "$assets") || fail "the extracted game cannot be translated"
-region=$(mkw_project_pin "$project" region)
-[[ -n "$region" ]] || fail "Could not find the region of $project"
 
 # The AppImage bundles Clang, but Linux startup objects and the C/C++ link runtimes
 # still come from the host. Check them before the expensive translation so a missing
@@ -285,17 +276,6 @@ if ! "$cxx_bin" "${link_probe_flags[@]}" "$link_probe_dir/probe.cpp" -o "$link_p
 fi
 rm -rf "$link_probe_dir"
 
-# Literal line matching against the manifest's fixed shape, not a YAML dependency - the same
-# approach NativeBuildFlags.ps1's Get-MkwProjectPins uses on Windows, kept here only for the one
-# field this script actually needs from the manifest.
-entry_point=$(awk '
-    /^translation:/ { in_translation = 1 }
-    in_translation && /^[[:space:]]*-[[:space:]]*0[xX][0-9a-fA-F]+[[:space:]]*$/ {
-        gsub(/^[[:space:]]*-[[:space:]]*/, ""); gsub(/[[:space:]]*$/, ""); print; exit
-    }
-' "$project")
-[[ -n "$entry_point" ]] || fail "Could not find a translation entry point in $project"
-
 translator_bin=$translator_bin_override
 translator_dll=$translator_dll_override
 if [[ -n "$translator_bin" ]]; then
@@ -309,6 +289,13 @@ else
     fi
     assert_file "$translator_dll" "Translator.Cli.dll"
     translator() { "$dotnet_bin" "$translator_dll" "$@"; }
+fi
+
+mkw_resolve_project "$workspace" || fail "the extracted game cannot be translated"
+base_manifest_dir=$(dirname "$base_manifest")
+if (( builds_retro )); then
+    [[ -n "$mod_root" ]] || fail "$project has no retro-rewind profile"
+    retro_root=${retro_rewind_package_dir:-$mod_root}
 fi
 
 # ---------------------------------------------------------------------------
@@ -344,14 +331,15 @@ fi
 
 if (( force_clean_build )); then
     log_step force-clean "A clean build was requested; discarding every translation and build cache"
-    rm -rf "$generated" "$base_manifest_dir" "$build"
+    rm -rf "$generated" "$workspace/build/base" "$build"
 fi
 
 translator_identity_input=${translator_bin:-$(dirname "$translator_dll")}
-translation_fingerprint=$(mkw_translation_identity "$workspace" "$translator_identity_input" "$script_dir/local-build.sh")
+translation_fingerprint=$(mkw_translation_identity "$workspace" "$translator_identity_input" "$script_dir/local-build.sh" "${project%/recomp.yml}")
 reuse_base=0
 if [[ "$(mkw_read_identity "$translation_provenance" TranslationFingerprint)" == "$translation_fingerprint" \
-      && -f "$base_metadata" && -f "$base_manifest" ]]; then
+      && -f "$base_metadata" && -f "$generated/base_translation_sources.bin" \
+      && ( -z "$mod_root" || -f "$base_manifest" ) ]]; then
     reuse_base=1
 fi
 
@@ -361,7 +349,7 @@ if (( builds_retro )); then
     # patches - so the selected Code.pul must sit at the profile's mod_root before either leg runs.
     source_pul=$retro_root/Binaries/Code.pul
     assert_file "$source_pul" "Retro Rewind Code.pul"
-    staged_binaries=$workspace/PulsarPacks/completed/RetroRewind/RetroRewind6/Binaries
+    staged_binaries=$mod_root/Binaries
     mkdir -p "$staged_binaries"
     staged_pul=$staged_binaries/Code.pul
     if [[ "$(cd "$(dirname "$source_pul")" && pwd)/$(basename "$source_pul")" != "$(cd "$(dirname "$staged_pul")" && pwd)/$(basename "$staged_pul")" ]]; then
@@ -396,9 +384,9 @@ if (( reuse_base )); then
     log_step reuse-base-translation "Reusing the completed base translation"
 else
     rm -f "$translation_provenance" "$step_provenance_dir/emit-build-shards.json"
-    mkdir -p "$generated" "$base_manifest_dir"
+    mkdir -p "$generated"
 
-    translate_args=(translate-recursive "$entry_point" --project "$project"
+    translate_args=(translate-recursive --project "$project"
         --outdir "$functions" --output-metadata "$base_metadata"
         --production-source-bundle "$generated/base_translation_sources.bin"
         --no-function-files --prune-stale --threads "$translator_threads")
@@ -408,9 +396,12 @@ else
     log_step translate-base "Translating the user-owned base game"
     translator "${translate_args[@]}"
 
-    log_step emit-base-manifest "Creating the local base translation manifest"
-    translator emit-base-manifest --project "$project" --out "$base_manifest_dir" \
-        --functions-dir "$functions" --translation-output-metadata "$base_metadata" --region "$region"
+    if [[ -n "$mod_root" ]]; then
+        mkdir -p "$base_manifest_dir"
+        log_step emit-base-manifest "Creating the local base translation manifest"
+        translator emit-base-manifest --project "$project" --out "$base_manifest_dir" \
+            --functions-dir "$functions" --translation-output-metadata "$base_metadata" --region "$region"
+    fi
 
     mkw_write_identity "$translation_provenance" TranslationFingerprint "$translation_fingerprint"
 fi
@@ -420,17 +411,16 @@ mkdir -p "$step_provenance_dir"
 if (( builds_retro )); then
     code_pul=$retro_root/Binaries/Code.pul
     assert_file "$code_pul" "Retro Rewind Code.pul"
-    retro_out=$workspace/build/mods/retro_rewind_full_cpp
     translate_mod_args=(translate-mod --project "$project" --profile retro-rewind
         --base-manifest "$base_manifest" --base-translation-output-metadata "$base_metadata"
         --code-pul "$code_pul" --mod-root "$retro_root" --mod-name "Retro Rewind"
-        --region "$region" --out "$retro_out" --prefer-cached-inputs --emit-cpp
+        --region "$region" --out "$mod_out" --prefer-cached-inputs --emit-cpp
         --threads "$translator_threads"
         --provenance-file "$step_provenance_dir/translate-mod.json")
     if (( skip_retro_wfc_payload )); then
         translate_mod_args+=(--skip-retro-wfc)
     else
-        payload_file=$(mkw_retro_wfc_payload_file "$project") || fail "$project pins no Retro-WFC payload"
+        payload_file=$(mkw_retro_wfc_payload_file) || fail "$project pins no Retro-WFC payload"
         offline_payload=$retro_wfc_offline_dir/$payload_file
         assert_file "$offline_payload" "Offline Retro-WFC shared payload"
         translate_mod_args+=(--retro-wfc-payload "$offline_payload")
@@ -449,9 +439,8 @@ else
         --base-functions-dir "$functions" --native-source-dir "$workspace/runtime/src" --out "$shards"
         --provenance-file "$step_provenance_dir/emit-build-shards.json")
     if (( builds_retro )); then
-        retro_out=$workspace/build/mods/retro_rewind_full_cpp
-        shard_args+=(--resolved-profile "$retro_out/resolved_dispatch_profile.json"
-            --retro-cpp-dir "$retro_out/cpp")
+        shard_args+=(--resolved-profile "$mod_out/resolved_dispatch_profile.json"
+            --retro-cpp-dir "$mod_out/cpp")
     fi
     log_step emit-build-shards "Preparing local native build shards"
     translator "${shard_args[@]}"
@@ -588,7 +577,6 @@ log_step compile "Compiling ${targets[*]} locally"
 # ---------------------------------------------------------------------------
 
 dol_sha=$(sha256_of "$assets/main.dol")
-rel_sha=$(sha256_of "$assets/StaticR.rel")
 compiler_version=$("$cxx_bin" --version | head -1)
 
 publish_built_product() {

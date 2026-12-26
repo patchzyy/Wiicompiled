@@ -11,12 +11,12 @@ public sealed class ProgramImageBuilder
     {
         var dol = DolFile.Load(dolPath);
         var rel = RelFile.Load(relPath).BuildImage(relBaseAddress);
-        return Build(dol, rel);
+        return Build(dol, [rel]);
     }
 
     public ProgramImage Build(
         DolFile dol,
-        RelImage? rel = null,
+        IReadOnlyList<RelImage>? rels = null,
         uint ramBase = MemoryLayout.RamBase,
         int ramSize = MemoryLayout.RamSize)
     {
@@ -25,7 +25,10 @@ public sealed class ProgramImageBuilder
             throw new ArgumentOutOfRangeException(nameof(ramSize));
         }
 
-        var ram = new byte[ramSize];
+        // modules without an address of their own live past the end of ram
+        rels ??= [];
+        var imageEnd = rels.Select(rel => rel.Range.End).Append(checked(ramBase + (uint)ramSize)).Max();
+        var ram = new byte[checked((int)(imageEnd - ramBase))];
 
         // Some DOL headers report a coarse BSS span that overlaps initialized small-data sections.
         // Clear first so the bytes that exist in the file win when ranges overlap.
@@ -58,21 +61,18 @@ public sealed class ProgramImageBuilder
             section.Data.Span.CopyTo(ram.AsSpan(offset, (int)section.Size));
         }
 
-        var relRange = new AddressRange(0, 0);
-        if (rel is not null)
+        foreach (var rel in rels)
         {
-            var relOffset = checked((int)(rel.BaseAddress - ramBase));
-            var relEnd = relOffset + rel.Data.Length;
-            if (relOffset < 0 || relEnd > ram.Length)
+            if (rel.BaseAddress < ramBase)
             {
-                throw new InvalidOperationException($"REL image spills outside RAM window (offset {relOffset}, end {relEnd})");
+                throw new InvalidOperationException($"{rel.Module.Name} is below RAM at 0x{rel.BaseAddress:X8}");
             }
 
-            rel.Data.CopyTo(ram, relOffset);
-            relRange = rel.Range;
+            rel.Data.CopyTo(ram, rel.BaseAddress - ramBase);
         }
 
-        var usedRange = rel is null ? dol.MemoryRange : AddressRange.Union(dol.MemoryRange, rel.Range);
+        var relRange = rels.Select(rel => rel.Range).DefaultIfEmpty().Aggregate(AddressRange.Union);
+        var usedRange = rels.Count == 0 ? dol.MemoryRange : AddressRange.Union(dol.MemoryRange, relRange);
 
         var sha = ChecksumUtilities.Sha256Hex(ram);
         return new ProgramImage(ram, usedRange, dol.MemoryRange, relRange, sha, ramBase);

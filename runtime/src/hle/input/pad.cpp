@@ -1,8 +1,8 @@
 #include "hle_stubs.h"
 #include "memory.h"
 #include "hle/controller_status_contract.h"
+#include "game_hooks.h"
 #include "input_bindings.h"
-#include "motion_trick.h"
 
 #include <algorithm>
 #include <atomic>
@@ -119,7 +119,9 @@ extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
 
     FillTriggersHeldByButtons(statuses);
     InputBindings::Apply(statuses);
-    MotionTrick::Apply(statuses);
+    if (g_gameHooks.adjustPads) {
+        g_gameHooks.adjustPads(statuses);
+    }
 
     try {
         for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {

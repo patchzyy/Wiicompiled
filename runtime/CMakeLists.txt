@@ -11,7 +11,7 @@ endif()
 # C is enabled below only where something is actually compiled as C: a Windows build against the
 # precompiled package has no C sources, and detecting the compiler a second time is ~1 s of
 # every fresh install's configure.
-project(mkw_recompiled LANGUAGES CXX)
+project(WiiCompiled LANGUAGES CXX)
 
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "WiiCompiled requires a 64-bit Clang toolchain")

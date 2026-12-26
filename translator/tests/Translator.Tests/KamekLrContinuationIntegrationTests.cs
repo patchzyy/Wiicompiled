@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Text.Json;
 using Translator.Cli.Configuration;
+using Translator.Core.Loading;
 using Translator.Core.Build;
 using Translator.Core.Mods;
 using Translator.Core.Parsing.Kamek;
@@ -164,11 +165,18 @@ public sealed class KamekLrContinuationIntegrationTests
             caller.CopyTo(baseWords, 0);
             if (hasSecondCaller) caller.CopyTo(baseWords, 16);
             var baseBytes = Words(baseWords);
-            File.WriteAllBytes(Path.Combine(root, "main.dol"), SyntheticDolFactory.CreateBytes(
-                Caller, sections: [SyntheticDolFactory.Text(0, Caller, baseWords)]));
+            Directory.CreateDirectory(Path.Combine(root, "Assets"));
+            var dol = Path.Combine(root, "Assets", "main.dol");
+            const uint boot = 0x80003000;
+            File.WriteAllBytes(dol, SyntheticDolFactory.CreateBytes(boot, sections:
+            [
+                SyntheticDolFactory.Text(0, boot, 0x3C208001u, 0x3C408000u, 0x3DA08000u, 0x4E800020u),
+                SyntheticDolFactory.Text(1, Caller, baseWords)
+            ]));
             File.WriteAllBytes(Path.Combine(root, "base.bin"), baseBytes);
             // translate-mod requires a REL; this fixture has no REL code or relocations.
-            File.WriteAllBytes(Path.Combine(root, "empty.rel"), new byte[0x48]);
+            var rel = Path.Combine(root, "empty.rel");
+            File.WriteAllBytes(rel, new byte[0x48]);
             var functions = new List<BaseFunctionRangeMetadata>
             {
                 new(Caller, Caller + 32, "caller", ".text", 0, "synthetic", ["Executable"])
@@ -176,34 +184,24 @@ public sealed class KamekLrContinuationIntegrationTests
             if (hasSecondCaller)
                 functions.Add(new(Caller + 0x40, Caller + 0x60, "second_caller", ".text", 0x40,
                     "synthetic", ["Executable"]));
-            var manifest = new BaseManifest("synthetic", 1, "TEST01", "P", "", 0,
+            var manifest = new BaseManifest("synthetic", 1, "TESP01", "P", "", 0,
                 [new BaseSectionMetadata(".text", "main.dol", Caller, Caller + (uint)baseBytes.Length,
                     true, false, "base.bin", 0)],
                 functions, "ranges.json");
             var manifestPath = Path.Combine(root, "base.json");
             File.WriteAllText(manifestPath, JsonSerializer.Serialize(manifest));
             var projectPath = Path.Combine(root, "recomp.yml");
-            Directory.CreateDirectory(Path.Combine(root, "native"));
+            Directory.CreateDirectory(Path.Combine(root, "runtime", "src"));
             Directory.CreateDirectory(Path.Combine(root, "generated", "functions"));
-            File.WriteAllText(projectPath, """
-                schema_version: 1
-                project:
-                  id: kamek-lr-test
-                memory:
-                  base: 0x80000000
-                  size: 0x00020000
-                  sda_base: 0x80002000
-                  sda2_base: 0x80003000
-                inputs:
-                  dol:
-                    path: main.dol
-                  rel:
-                    path: empty.rel
-                    load_address: 0x80008000
-                runtime:
-                  native_registration_root: native
-                output:
-                  root: generated
+            File.WriteAllLines(Path.Combine(root, "MAP.txt"), [$"{Caller:X8} caller", .. GuestSaveRestoreThunkTestDefaults.MapLines]);
+            File.WriteAllText(projectPath, $"""
+                name: Kamek LR Test
+                game_id: TESP01
+                dol_sha256: {ChecksumUtilities.Sha256HexOfFile(dol)}
+                rels:
+                  - path: empty.rel
+                    sha256: {ChecksumUtilities.Sha256HexOfFile(rel)}
+                    address: 0x80008000
                 """);
 
             var moduleSize = companionBody is null ? 0x40 * (tailDepth + 1) + body.Length * 4

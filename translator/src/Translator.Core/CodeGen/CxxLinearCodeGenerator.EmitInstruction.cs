@@ -15,7 +15,7 @@ public sealed partial class CxxLinearCodeGenerator
     private static void EmitInstruction(string currentLabel, int directCallOrdinal, IrInstruction ins, StringBuilder sb, int bufferBaseLength, int indent,
         IrCfg cfg, Dictionary<string, string> labelNames, RepresentationEnvironment types, FunctionAbiClassification signature,
         Dictionary<string, bool> localPaired, IGuestFunctionAbiProvider guestAbiProvider,
-        IReadOnlyDictionary<string, uint> knownConstants,
+        AddressFacts addresses,
         IReadOnlyDictionary<string, uint> localConstants,
         LinkedAddressRemap? linkedAddressRemap,
         IReadOnlySet<uint> nonReturningCallTargets,
@@ -127,8 +127,7 @@ public sealed partial class CxxLinearCodeGenerator
                     {
                         sb.AppendLine($"{pad}{dest} = {FlatAccessCall(GuestLoadHelper(8, isFloat: true), load.Address, RemapAddress(load.Address, types, localConstants, linkedAddressRemap), types)};");
                     }
-                    else if (TryGetKnownEffectiveAddress(load.Address, knownConstants, out var knownLoadAddress) &&
-                             FlatWriteNeedsPolicy(knownLoadAddress))
+                    else if (addresses.IsHardwareAccess(load.Address))
                     {
                         // The flat view maps the MMIO window no-access, so a hardware register read would fault
                         // without knowing its width. The checked read reaches the runtime's register HLE.
@@ -168,7 +167,7 @@ public sealed partial class CxxLinearCodeGenerator
                     // A resumed body may not have run that def. The checked MMIO load
                     // above still reads the runtime address, so it stays.
                     var single = isFloatStore && store.SizeBytes == 4 ? _nativeFprs?.Read(store.Source, paired: false) : null;
-                    if (!resumableBody && TryEmitKnownGpuFifoStore(store, single ?? srcExpr, isFloatStore, sb, pad, knownConstants))
+                    if (!resumableBody && TryEmitKnownGpuFifoStore(store, single ?? srcExpr, isFloatStore, sb, pad, addresses.Constants))
                     {
                         break;
                     }
@@ -176,7 +175,7 @@ public sealed partial class CxxLinearCodeGenerator
                     // A translate-time-constant address outside the MMIO window (gather-pipe already handled
                     // above) always takes the flat helper's plain-store arm, so the runtime MMIO test is provably dead.
                     var provenRamStore = !resumableBody &&
-                        TryGetKnownEffectiveAddress(store.Address, knownConstants, out var knownStoreAddress) &&
+                        TryGetKnownEffectiveAddress(store.Address, addresses.Constants, out var knownStoreAddress) &&
                         IsProvenRamStore(knownStoreAddress, store.SizeBytes);
                     // An earlier flat load of the identical address in this block rules out MMIO.
                     var afterReadStore = !provenRamStore && _flatReadStoreProofs?.IsProven(store) == true;

@@ -35,7 +35,6 @@ public sealed class ModTranslationWaveRunnerTests
             {
                 PreferredName = $"wave_{address:X8}",
                 MaxBytes = 8,
-                AllowUnsupportedInstructions = true,
                 KnownFunctionEntryPoints = knownEntries
             },
             $"{address:X8}.cpp");

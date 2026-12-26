@@ -318,7 +318,7 @@ public static class GuestAbiContractAnalyzer
     /// Classifies both write flavours of an instruction in one pass: <paramref name="definite"/> is
     /// guaranteed, <paramref name="possible"/> is what it may write. Only call cases differ.
     /// </summary>
-    private static void Writes(
+    internal static void Writes(
         IrInstruction instruction,
         IReadOnlyDictionary<uint, GuestAbiContract>? calleeContracts,
         out RegisterSet possible,

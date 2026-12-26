@@ -1,5 +1,39 @@
 get_filename_component(MKW_TEST_RUNTIME_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
+# host tests use the same symbol definitions as a translated game, without needing a dol
+function(mkw_test_guest_symbols output)
+    set(names)
+    set(map "${MKW_TEST_RUNTIME_DIR}/../projects/mkwii/MAP.txt")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${map}")
+    foreach(source IN ITEMS
+            include/guest_abi/dispatch.h include/guest_abi/native_cpu_calls.inc
+            src/fiber_manager.cpp src/system_bridge.cpp src/hle/gx/gx_internal.h src/hle/gx/gx_interrupts.cpp
+            src/hle/os/os_internal.h src/hle/os/os_scheduler.cpp src/hle/os/os_thread.cpp
+            src/hle/net/network_deferred.cpp tests/system_bridge_tests.cpp)
+        set(path "${MKW_TEST_RUNTIME_DIR}/${source}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+        file(READ "${path}" contents)
+        string(REGEX MATCHALL "(GUEST_(ADDRESS|FUNC|NEXT)|MKW_KNOWN_[A-Z0-9_]+)\\([A-Za-z0-9_:]+" refs "${contents}")
+        list(TRANSFORM refs REPLACE "^.*\\(" "")
+        list(APPEND names ${refs})
+    endforeach()
+    list(REMOVE_DUPLICATES names)
+    list(JOIN names "|" pattern)
+    file(STRINGS "${map}" entries REGEX "^[0-9a-fA-F]+[ \t]+(${pattern})$")
+    list(TRANSFORM entries REPLACE "^([0-9a-fA-F]+)[ \t]+(.+)$" "GUEST_SYMBOL(\\2, 0x\\1u)")
+    list(APPEND entries "GUEST_SYMBOL(Test::Missing, 0xF0000000u)")
+    list(JOIN entries "\n" symbols)
+    file(CONFIGURE OUTPUT "${output}" CONTENT "${symbols}\n" @ONLY)
+endfunction()
+
+set(MKW_TEST_GAME_DIR "${CMAKE_CURRENT_BINARY_DIR}/test_game")
+mkw_test_guest_symbols("${MKW_TEST_GAME_DIR}/generated/guest_symbols.inc")
+add_library(mkw_test_game STATIC
+    "${MKW_TEST_RUNTIME_DIR}/game/guest_symbols.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/tests/test_game.cpp")
+target_include_directories(mkw_test_game PRIVATE "${MKW_TEST_RUNTIME_DIR}/include" PUBLIC "${MKW_TEST_GAME_DIR}")
+target_compile_features(mkw_test_game PUBLIC cxx_std_20)
+
 # Keep these independent from Aurora's BUILD_TESTING option: they validate the
 # project's host-platform contracts, not Aurora's third-party test suite.
 enable_testing()
@@ -151,7 +185,7 @@ add_test(NAME mkw_log_paths_tests COMMAND mkw_log_paths_tests)
 add_executable(mkw_nand_settings_tests "${MKW_TEST_RUNTIME_DIR}/tests/nand_settings_tests.cpp")
 find_package(Threads REQUIRED)
 target_link_libraries(mkw_memory_access_tests PRIVATE Threads::Threads)
-target_link_libraries(mkw_runtime_config_tests PRIVATE Threads::Threads)
+target_link_libraries(mkw_runtime_config_tests PRIVATE mkw_test_game Threads::Threads)
 
 add_executable(mkw_host_file_tests "${MKW_TEST_RUNTIME_DIR}/tests/host_file_tests.cpp")
 target_include_directories(mkw_host_file_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
@@ -166,9 +200,30 @@ target_include_directories(mkw_system_bridge_tests BEFORE PRIVATE
     "${MKW_TEST_RUNTIME_DIR}/tests/system_bridge_support"
     "${MKW_TEST_RUNTIME_DIR}/include"
     "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
-target_compile_features(mkw_system_bridge_tests PRIVATE cxx_std_20)
+target_link_libraries(mkw_system_bridge_tests PRIVATE mkw_test_game)
 set_target_properties(mkw_system_bridge_tests PROPERTIES UNITY_BUILD OFF)
 add_test(NAME mkw_system_bridge_tests COMMAND mkw_system_bridge_tests)
+add_executable(mkw_os_link_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/os_link_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/hle/os/os_link.cpp")
+target_include_directories(mkw_os_link_tests BEFORE PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/tests/os_link_support"
+    "${MKW_TEST_RUNTIME_DIR}/include")
+target_compile_features(mkw_os_link_tests PRIVATE cxx_std_20)
+set_target_properties(mkw_os_link_tests PROPERTIES UNITY_BUILD OFF)
+add_test(NAME mkw_os_link_tests COMMAND mkw_os_link_tests)
+
+add_executable(mkw_os_rom_font_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/os_rom_font_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/hle/os/os_rom_font.cpp")
+target_include_directories(mkw_os_rom_font_tests BEFORE PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/tests/os_link_support"
+    "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
+target_link_libraries(mkw_os_rom_font_tests PRIVATE mkw_platform mkw_test_game)
+set_target_properties(mkw_os_rom_font_tests PROPERTIES UNITY_BUILD OFF)
+add_test(NAME mkw_os_rom_font_tests COMMAND mkw_os_rom_font_tests
+    WORKING_DIRECTORY "${MKW_TEST_RUNTIME_DIR}/assets/wii")
+
 if(MKW_PLATFORM_WINDOWS)
     add_executable(mkw_host_file_recovery_tests "${MKW_TEST_RUNTIME_DIR}/tests/host_file_recovery_tests.cpp")
     target_include_directories(mkw_host_file_recovery_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
@@ -177,7 +232,7 @@ if(MKW_PLATFORM_WINDOWS)
     add_test(NAME mkw_host_file_recovery_tests COMMAND mkw_host_file_recovery_tests)
     add_executable(mkw_state_free_abi_tests "${MKW_TEST_RUNTIME_DIR}/tests/state_free_abi_tests.cpp")
     target_include_directories(mkw_state_free_abi_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-    target_compile_features(mkw_state_free_abi_tests PRIVATE cxx_std_17)
+    target_link_libraries(mkw_state_free_abi_tests PRIVATE mkw_test_game)
     target_compile_options(mkw_state_free_abi_tests PRIVATE -O2 -mno-red-zone)
     add_test(NAME mkw_state_free_abi_tests COMMAND mkw_state_free_abi_tests)
 endif()
@@ -185,12 +240,12 @@ endif()
 add_executable(mkw_direct_indirect_dispatch_tests "${MKW_TEST_RUNTIME_DIR}/tests/direct_indirect_dispatch_tests.cpp")
 target_include_directories(mkw_direct_indirect_dispatch_tests PRIVATE
     "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_compile_features(mkw_direct_indirect_dispatch_tests PRIVATE cxx_std_17)
+target_link_libraries(mkw_direct_indirect_dispatch_tests PRIVATE mkw_test_game)
 add_test(NAME mkw_direct_indirect_dispatch_tests COMMAND mkw_direct_indirect_dispatch_tests)
 
 add_executable(mkw_fpr_guard_tests "${MKW_TEST_RUNTIME_DIR}/tests/fpr_guard_tests.cpp")
 target_include_directories(mkw_fpr_guard_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_fpr_guard_tests PRIVATE cxx_std_17)
+target_link_libraries(mkw_fpr_guard_tests PRIVATE mkw_test_game)
 add_test(NAME mkw_fpr_guard_tests COMMAND mkw_fpr_guard_tests)
 
 add_executable(mkw_indirect_dispatch_registry_tests
@@ -198,7 +253,7 @@ add_executable(mkw_indirect_dispatch_registry_tests
     "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
 target_include_directories(mkw_indirect_dispatch_registry_tests PRIVATE
     "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_compile_features(mkw_indirect_dispatch_registry_tests PRIVATE cxx_std_17)
+target_link_libraries(mkw_indirect_dispatch_registry_tests PRIVATE mkw_test_game)
 set_target_properties(mkw_indirect_dispatch_registry_tests PROPERTIES UNITY_BUILD OFF)
 add_test(NAME mkw_indirect_dispatch_registry_tests COMMAND mkw_indirect_dispatch_registry_tests)
 add_executable(mkw_indirect_dispatch_registry_crosscheck_tests
@@ -206,7 +261,7 @@ add_executable(mkw_indirect_dispatch_registry_crosscheck_tests
     "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
 target_include_directories(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE
     "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_compile_features(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE cxx_std_17)
+target_link_libraries(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE mkw_test_game)
 target_compile_definitions(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE MKW_INDIRECT_DISPATCH_CROSSCHECK)
 set_target_properties(mkw_indirect_dispatch_registry_crosscheck_tests PROPERTIES UNITY_BUILD OFF)
 add_test(NAME mkw_indirect_dispatch_registry_crosscheck_tests COMMAND mkw_indirect_dispatch_registry_crosscheck_tests)
@@ -225,7 +280,7 @@ add_executable(mkw_runtime_config_io_tests "${MKW_TEST_RUNTIME_DIR}/tests/runtim
 target_include_directories(mkw_runtime_config_io_tests PRIVATE
     "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
 target_compile_features(mkw_runtime_config_io_tests PRIVATE cxx_std_20)
-target_link_libraries(mkw_runtime_config_io_tests PRIVATE Threads::Threads)
+target_link_libraries(mkw_runtime_config_io_tests PRIVATE mkw_test_game Threads::Threads)
 add_test(NAME mkw_runtime_config_io_tests COMMAND mkw_runtime_config_io_tests)
 if(MKW_PLATFORM_WINDOWS)
     target_link_libraries(mkw_runtime_config_tests PRIVATE advapi32)
@@ -245,6 +300,20 @@ if(TARGET SDL3::SDL3)
     add_test(NAME mkw_pad_trigger_tests COMMAND mkw_pad_trigger_tests)
 endif()
 
+if(TARGET "${AURORA_SDL3_TARGET}")
+    add_executable(mkw_gx_interrupts_tests
+        "${MKW_TEST_RUNTIME_DIR}/tests/gx_interrupts_tests.cpp"
+        "${MKW_TEST_RUNTIME_DIR}/src/hle/gx/gx_interrupts.cpp")
+    target_include_directories(mkw_gx_interrupts_tests PRIVATE
+        "${MKW_TEST_RUNTIME_DIR}/include"
+        "${MKW_TEST_RUNTIME_DIR}/third_party/toml11"
+        "${MKW_AURORA_DIR}/include")
+    target_compile_definitions(mkw_gx_interrupts_tests PRIVATE AURORA TARGET_PC=1 NOMINMAX)
+    target_link_libraries(mkw_gx_interrupts_tests PRIVATE mkw_test_game Threads::Threads ${AURORA_SDL3_TARGET})
+    set_target_properties(mkw_gx_interrupts_tests PROPERTIES UNITY_BUILD OFF)
+    add_test(NAME mkw_gx_interrupts_tests COMMAND mkw_gx_interrupts_tests)
+endif()
+
 if(TARGET gx_fifo_tests)
     target_sources(gx_fifo_tests PRIVATE
         "${MKW_TEST_RUNTIME_DIR}/tests/gx_fifo_invalidation_tests.cpp"
@@ -254,7 +323,7 @@ if(TARGET gx_fifo_tests)
     target_include_directories(gx_fifo_tests PRIVATE
         "${MKW_AURORA_DIR}/tests" "${MKW_TEST_RUNTIME_DIR}/include"
         "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
-    target_compile_features(gx_fifo_tests PRIVATE cxx_std_20)
+    target_link_libraries(gx_fifo_tests PRIVATE mkw_test_game)
     set_target_properties(gx_fifo_tests PROPERTIES UNITY_BUILD OFF)
     if(MKW_PLATFORM_WINDOWS)
         target_link_libraries(gx_fifo_tests PRIVATE advapi32)
@@ -305,9 +374,8 @@ if(TARGET gx_fifo_tests)
         "${MKW_TEST_RUNTIME_DIR}/include"
         "${MKW_TEST_RUNTIME_DIR}/third_party/toml11"
         "${MKW_AURORA_DIR}/include")
-    target_compile_features(mkw_gx_dl_cache_tests PRIVATE cxx_std_20)
     target_compile_definitions(mkw_gx_dl_cache_tests PRIVATE AURORA TARGET_PC=1 NOMINMAX)
-    target_link_libraries(mkw_gx_dl_cache_tests PRIVATE xxHash::xxhash ${AURORA_SDL3_TARGET})
+    target_link_libraries(mkw_gx_dl_cache_tests PRIVATE mkw_test_game xxHash::xxhash ${AURORA_SDL3_TARGET})
     set_target_properties(mkw_gx_dl_cache_tests PROPERTIES UNITY_BUILD OFF)
     add_test(NAME mkw_gx_dl_cache_tests COMMAND mkw_gx_dl_cache_tests)
 endif()
@@ -343,7 +411,7 @@ target_include_directories(mkw_fiber_manager_tests PRIVATE
   "${MKW_TEST_RUNTIME_DIR}/third_party"
   "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
 target_compile_features(mkw_fiber_manager_tests PRIVATE cxx_std_20)
-target_link_libraries(mkw_fiber_manager_tests PRIVATE Threads::Threads)
+target_link_libraries(mkw_fiber_manager_tests PRIVATE mkw_test_game Threads::Threads)
 if(MKW_PLATFORM_MACOS_ARM64)
   enable_language(ASM)
   target_sources(mkw_fiber_manager_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/src/platform/macos/co_switch.S")
@@ -359,7 +427,7 @@ add_test(NAME mkw_audio_backend_ownership_tests COMMAND mkw_audio_backend_owners
 add_executable(mkw_network_receive_tests "${MKW_TEST_RUNTIME_DIR}/tests/network_receive_tests.cpp")
 target_include_directories(mkw_network_receive_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
 target_compile_features(mkw_network_receive_tests PRIVATE cxx_std_20)
-target_link_libraries(mkw_network_receive_tests PRIVATE Threads::Threads)
+target_link_libraries(mkw_network_receive_tests PRIVATE mkw_test_game Threads::Threads)
 if(MKW_PLATFORM_WINDOWS)
   target_link_libraries(mkw_network_receive_tests PRIVATE ws2_32)
 endif()

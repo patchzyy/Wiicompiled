@@ -326,37 +326,71 @@ inline bool PackIndexedAttrData(const uint8_t* srcBase, uint32_t stride, uint32_
     return true;
 }
 
+struct AppliedArrayState {
+    const void* data = nullptr;
+    uint32_t size = 0;
+    uint8_t stride = 0;
+    bool valid = false;
+};
+
+inline std::array<AppliedArrayState, GX_VA_MAX_ATTR> s_appliedArrays{};
+
+inline void ApplyAuroraArrayIfChanged(GXAttr attr, const void* data, uint32_t size, uint8_t stride) {
+    auto& applied = s_appliedArrays[attr];
+    if (applied.valid && applied.data == data && applied.size == size && applied.stride == stride) {
+        return;
+    }
+    GXSetArray(attr, data, size, stride);
+    applied.data = data;
+    applied.size = size;
+    applied.stride = stride;
+    applied.valid = true;
+}
+
 // Binds the guest XF array (position/normal matrices, lights) a GX_LOAD_INDX_*
 // packet indexes into, so aurora can resolve the index itself.
-inline bool ApplyIndexedXfArrayForPacket(uint8_t cmd, uint32_t value) {
+inline void ExecuteIndexedXfPacket(const uint8_t* packet, uint8_t cmd, uint32_t value) {
     const int attr = GX_POS_MTX_ARRAY +
                      (((cmd & GxCmd::GX_OPCODE_MASK_CMD) - GxCmd::GX_LOAD_INDX_A_CMD) / 0x08);
     if (attr < GX_POS_MTX_ARRAY || attr > GX_LIGHT_ARRAY) {
-        return false;
+        return;
     }
 
     const uint32_t index = value >> 16;
     const uint32_t bytes = (((value >> 12) & 0x0fu) + 1u) * 4u;
     const auto& arr = g_hleGxState.vtxArray[attr];
     if (arr.base == 0 || arr.stride == 0 || arr.stride > 0xffu || bytes == 0) {
-        return false;
+        return;
     }
 
     const uint32_t span = index * arr.stride + bytes;
     if (!Memory::Contains(arr.base, span)) {
-        return false;
+        return;
     }
 
     const auto* hostPtr = static_cast<const uint8_t*>(GuestToHostPtr(arr.base, span));
     if (!hostPtr) {
-        return false;
+        return;
     }
 
-    GXSetArray(static_cast<GXAttr>(attr), hostPtr, span, static_cast<uint8_t>(arr.stride));
-    return true;
+    ApplyAuroraArrayIfChanged(static_cast<GXAttr>(attr), hostPtr, span, static_cast<uint8_t>(arr.stride));
+    GXCallDisplayList(packet, 5);
+    GXMarkFrameWork();
 }
 
 // --- Render state ---------------------------------------------------------
+
+inline void ExecuteBpPacket(const uint8_t* packet) {
+    const uint8_t reg = packet[1];
+    if (reg == 0x48) {
+        // aurora processes the draw sync token in fifo order.
+        GXCallDisplayList(packet, 5);
+        GXMarkFrameWork();
+        return;
+    }
+    if (reg == 0xF3) g_alphaCompareValid = true;
+    GXApplyBPReg(reg, ReadBE32(packet + 1) & 0x00FFFFFFu);
+}
 
 // Draw paths that bypass the guest's own GXSetAlphaCompare (raw FIFO packets,
 // synthesized lyt quads) must not inherit whatever aurora happened to hold.

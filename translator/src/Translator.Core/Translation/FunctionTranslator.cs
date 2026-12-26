@@ -25,9 +25,8 @@ namespace Translator.Core.Translation;
 /// </summary>
 public sealed record TranslationOptions(
     string? PreferredName = null,
-    int MaxInstructions = 8192,
-    int MaxBytes = 0x10000,
-    bool AllowUnsupportedInstructions = false,
+    int MaxInstructions = 65536,
+    int MaxBytes = 0x40000,
     bool EmitModRegistration = false,
     uint ModRegistrationPriority = 100,
     ulong ModRegistrationModuleId = 1,
@@ -178,8 +177,7 @@ public sealed class FunctionTranslator
         bool AllowAcyclicMultiBlockCallees,
         int MaxCalleeAcyclicBlocks,
         int MaxInstructions,
-        int MaxBytes,
-        bool AllowUnsupportedInstructions);
+        int MaxBytes);
 
     /// <summary>
     /// A memoized decision plus the boundary questions it was derived from.
@@ -290,7 +288,7 @@ public sealed class FunctionTranslator
         var liftSw = Stopwatch.StartNew();
         var lifted = lifter.Lift(
             instructions,
-            options.AllowUnsupportedInstructions,
+            allowUnsupported: true,
             entryPoint,
             options.KnownFunctionEntryPoints);
         if (metrics is not null)
@@ -517,8 +515,7 @@ public sealed class FunctionTranslator
             policy.AllowAcyclicMultiBlockCallees,
             policy.MaxCalleeAcyclicBlocks,
             options.MaxInstructions,
-            options.MaxBytes,
-            options.AllowUnsupportedInstructions);
+            options.MaxBytes);
         var candidates = _leafInlineMemo.GetOrAdd(memoContext, static _ => new ConcurrentDictionary<uint, LeafInlineMemoEntry>());
         var knownEntryPoints = options.KnownFunctionEntryPoints;
 
@@ -692,7 +689,9 @@ public sealed class FunctionTranslator
         var metrics = new TranslationMetrics
         {
             IrInstructionCount = canonicalSsa.Blocks.Sum(static block => block.Instructions.Count),
-            IrBlockCount = canonicalSsa.Blocks.Count
+            IrBlockCount = canonicalSsa.Blocks.Count,
+            UnsupportedInstructionCount = canonicalSsa.Blocks.Sum(static block =>
+                block.Instructions.Count(static ins => ins is IrUndefined))
         };
         var total = Stopwatch.StartNew();
         var ssa = new SsaResult(canonicalSsa, IrCfg.Build(canonicalSsa));
@@ -853,6 +852,22 @@ public sealed class FunctionTranslator
         const string CallCtrPrefix = "call_ctr_";
         const string CallLrPrefix = "call_lr_";
         const string LinkBranchPrefix = "link_branch_";
+
+        if (TryParseCallLabel(label, "external_call_", out var externalTarget, out var continuation))
+        {
+            block = new IrBasicBlock(label, new IrInstruction[]
+            {
+                new IrIndirectCall(string.Empty, IrValue.Imm((int)externalTarget), BuildAbiCallArgs()),
+                new IrJump($"0x{continuation:X8}")
+            });
+            return true;
+        }
+
+        if (TryParseCallLabel(label, "external_jump_", out externalTarget, out _))
+        {
+            block = new IrBasicBlock(label, new IrInstruction[] { new IrIndirectJump(IrValue.Imm((int)externalTarget)) });
+            return true;
+        }
 
         if (label.StartsWith(IndirectCtrPrefix, StringComparison.OrdinalIgnoreCase))
         {

@@ -322,6 +322,13 @@ inline constexpr LowReadCompletion CompletionFor(bool succeeded) noexcept {
                      : LowReadCompletion{0, kInterruptDriveError};
 }
 
+// the drive transfers whole 32-byte blocks, even at the end of a file.
+inline constexpr bool FitsDmaRead(uint32_t offset, uint32_t length, uint32_t fileSize) {
+    if (offset > fileSize) return false;
+    const uint64_t remaining = fileSize - offset;
+    return length <= remaining || length == ((remaining + 31) & ~uint64_t{31});
+}
+
 enum class HostReadFailure : uint8_t {
     None,
     MissingFile,

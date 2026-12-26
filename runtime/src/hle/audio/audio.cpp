@@ -4,7 +4,7 @@
 #include "ppc_runtime.h"
 #include "audio_backend.h"
 #include "ax_dsp.h"
-#include "music_attenuation.h"
+#include "game_hooks.h"
 #include "runtime_log.h"
 
 #include <algorithm>
@@ -15,16 +15,13 @@
 #include <cstdlib>
 #include <string>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace {
 constexpr uint32_t kDefaultSampleRate = 32000u;
 constexpr uint32_t kAudioChannels = 2u;
 constexpr uint32_t kBytesPerSample = 2u;
-const uint32_t kAIInitializedAddr = GUEST_ADDRESS(AI::sInitialized);
-const uint32_t kAICallbackBusyAddr = GUEST_ADDRESS(AI::sCallbackBusy);
-const uint32_t kAICallbackStackSwitchAddr = GUEST_ADDRESS(AI::sCallbackStack);
-const uint32_t kAIDmaCallbackAddr = GUEST_ADDRESS(AI::sDmaCallback);
 
 // Max completed 3 ms DMA blocks delivered per tick. Draining several at once catches up
 // backlog from a long frame without letting a large stall spiral into an unbounded loop.
@@ -38,6 +35,7 @@ constexpr std::chrono::microseconds kMaxCatchUp{100'000};
 
 struct AIDmaState {
     std::mutex mutex;
+    bool initialized = false;
     uint32_t startAddr = 0;
     uint32_t registerStartAddr = 0;
     uint32_t length = 0;
@@ -158,29 +156,22 @@ PPC_NATIVE_OVERRIDE_VOID(OS::__StopAudioSystem, OSStopAudioSystem_HLE, (), ());
 
 
 
-// Do NOT stub Audio__Manager__Init / Audio__Manager__InitSelf: they must
+// do NOT stub Audio__Manager__Init / Audio__Manager__InitSelf: they must
 // run translated to init AudioHandleHolder::sInstance, or createSceneSoundManager NULL-vtable crashes.
 
 
-extern "C" void AIInit_HLE(uint32_t callback_stack_switch)
+extern "C" void AIInit_HLE(uint32_t /*callback_stack_switch*/)
 {
     const uint32_t rate = kDefaultSampleRate;
-    uint32_t initialized = 0;
-    const bool alreadyInitialized = Memory::TryRead32(kAIInitializedAddr, initialized) && initialized == 1u;
     {
         std::lock_guard<std::mutex> lock(g_ai.mutex);
         g_ai.sampleRate = rate;
-        if (!alreadyInitialized) {
+        if (!g_ai.initialized) {
+            g_ai.initialized = true;
             g_ai.callback = 0;
             g_ai.loggedMissingCallback = false;
             g_ai.loggedAccessFailure = false;
         }
-    }
-    if (!alreadyInitialized) {
-        Memory::TryWrite32(kAIDmaCallbackAddr, 0);
-        Memory::TryWrite32(kAICallbackBusyAddr, 0);
-        Memory::TryWrite32(kAICallbackStackSwitchAddr, callback_stack_switch);
-        Memory::TryWrite32(kAIInitializedAddr, 1);
     }
     if (!EnsureAudioBackend(rate)) {
         ReportAudioProblem("AIInit", "audio backend init failed");
@@ -191,11 +182,14 @@ extern "C" void AIInit_HLE(uint32_t callback_stack_switch)
 
 PPC_NATIVE_OVERRIDE_VOID(AIInit, AIInit_HLE, (uint32_t callback_stack_switch), (callback_stack_switch));
 
+// times the sample counter of the audio hardware, which does not exist here.
+extern "C" void AI_SRC_INIT_HLE() {}
+PPC_NATIVE_OVERRIDE_VOID(__AI_SRC_INIT, AI_SRC_INIT_HLE, (), ());
+
 extern "C" uint32_t AICheckInit_HLE()
 {
-    uint32_t initialized = 0;
-    Memory::TryRead32(kAIInitializedAddr, initialized);
-    return initialized;
+    std::lock_guard<std::mutex> lock(g_ai.mutex);
+    return g_ai.initialized ? 1u : 0u;
 }
 REGISTER_NATIVE_FUNCTION(AICheckInit, AICheckInit_HLE);
 
@@ -215,30 +209,23 @@ extern "C" uint32_t DSPCheckInit_HLE()
 }
 REGISTER_NATIVE_FUNCTION(DSPCheckInit, DSPCheckInit_HLE);
 
-extern "C" uint32_t DSPAddTask_HLE(uint32_t task_ptr)
+extern "C" void DSPAddTask_HLE(CpuContext* ctx)
 {
-    return AxDspHle::AddTask(task_ptr);
+    const uint32_t task_ptr = ctx->gpr[3];
+    AxDspHle::AddTask(task_ptr);
+    ctx->gpr[3] = task_ptr;
 }
-REGISTER_NATIVE_FUNCTION(DSPAddTask, DSPAddTask_HLE);
+PPC_NATIVE_OVERRIDE_VOID(DSPAddTask, DSPAddTask_HLE, (CpuContext* ctx), (ctx));
 
-extern "C" void __DSP_boot_task_HLE(uint32_t task_ptr)
+extern "C" void __DSP_boot_task_HLE(CpuContext* ctx)
 {
-    AxDspHle::AssertTask(task_ptr);
+    const uint32_t task_ptr = ctx->gpr[3];
+    AxDspHle::BootTask(task_ptr);
     RT_LOG(RT_TAG_AUDIO) << "__DSP_boot_task called: booted DSP task at 0x"
               << std::hex << task_ptr << std::dec << std::endl;
 }
 
-PPC_NATIVE_OVERRIDE_VOID(__DSP_boot_task, __DSP_boot_task_HLE, (uint32_t task_ptr), (task_ptr));
-
-
-extern "C" void __AXOutInitDSP_HLE(CpuContext* ctx)
-{
-    AxDspHle::InitForAXOut(ctx);
-    RT_LOG(RT_TAG_AUDIO) << "__AXOutInitDSP called: native AX/DSP HLE initialized." << std::endl;
-}
-
-PPC_NATIVE_OVERRIDE_VOID(__AXOutInitDSP, __AXOutInitDSP_HLE, (CpuContext* ctx), (ctx));
-
+PPC_NATIVE_OVERRIDE_VOID(__DSP_boot_task, __DSP_boot_task_HLE, (CpuContext* ctx), (ctx));
 
 
 extern "C" void AIInitDMA_HLE(uint32_t start_addr, uint32_t length)
@@ -254,19 +241,12 @@ PPC_NATIVE_OVERRIDE_VOID(AIInitDMA, AIInitDMA_HLE, (uint32_t start_addr, uint32_
 
 
 
-// AIRegisterDMACallback stores the callback in a guest global.
 // Returns the old callback pointer.
 extern "C" uint32_t AIRegisterDMACallback_HLE(uint32_t callback)
 {
-    uint32_t old_callback = 0;
-    Memory::TryRead32(kAIDmaCallbackAddr, old_callback);
-    Memory::TryWrite32(kAIDmaCallbackAddr, callback);
-    {
-        std::lock_guard<std::mutex> lock(g_ai.mutex);
-        g_ai.callback = callback;
-        g_ai.loggedMissingCallback = false;
-    }
-    return old_callback;
+    std::lock_guard<std::mutex> lock(g_ai.mutex);
+    g_ai.loggedMissingCallback = false;
+    return std::exchange(g_ai.callback, callback);
 }
 PPC_NATIVE_OVERRIDE(AIRegisterDMACallback, AIRegisterDMACallback_HLE, uint32_t, (uint32_t callback), (callback));
 
@@ -322,14 +302,6 @@ extern "C" void DSPSendMailToDSP_HLE(uint32_t mail)
     AxDspHle::SendMailToDSP(mail);
 }
 PPC_NATIVE_OVERRIDE_VOID(DSPSendMailToDSP, DSPSendMailToDSP_HLE, (uint32_t mail), (mail));
-
-extern "C" void SoundPlayerSetVolume(uint32_t soundPlayer, float volume)
-{
-    MusicAttenuation::SetSoundPlayerVolume(soundPlayer, volume);
-}
-
-PPC_NATIVE_OVERRIDE_VOID(nw4r::snd::SoundPlayer::SetVolume, SoundPlayerSetVolume,
-              (uint32_t soundPlayer, float volume), (soundPlayer, volume));
 
 extern "C" uint32_t DSPCheckMailToDSP_HLE()
 {
@@ -468,9 +440,7 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
                     ReportAudioProblem("Audio", "AI DMA callback not registered; skipping");
                 }
             } else {
-                Memory::TryWrite32(kAICallbackBusyAddr, 1);
                 InvokeIndirectCpu(callback, cpu);
-                Memory::TryWrite32(kAICallbackBusyAddr, 0);
                 AxDspHle::ServiceDeferredCallbacks();
             }
         }
@@ -530,7 +500,9 @@ int64_t ConsumeAudioPollDeltaMicros()
 
 void Audio_HLE_Poll(CpuContext* ctx)
 {
-    MusicAttenuation::TickGuest();
+    if (g_gameHooks.tickAudio) {
+        g_gameHooks.tickAudio();
+    }
     Audio_HLE_Tick(ctx, static_cast<uint32_t>(ConsumeAudioPollDeltaMicros()));
 }
 

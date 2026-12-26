@@ -4,7 +4,6 @@
 // Hot accessors stay header-inline because the shipped build links runtime shards without LTO.
 
 #include "isa/big_endian.h"
-#include "guest_abi/guest_symbols.h"
 #include "memory.h"
 
 #include <algorithm>
@@ -32,21 +31,6 @@ constexpr uint32_t kMailReset = kTaskMailToDsp | 0x0002u;
 constexpr size_t kResamplingCoefficientCount = 0x800;
 constexpr uint32_t kMailContinue = kTaskMailToDsp | 0x0003u;
 constexpr uint32_t kAxSamplesPerFrame = 96u;
-const uint32_t kAxDspTaskAddr = GUEST_ADDRESS(AX::sDspTask);
-const uint32_t kDspInitializedAddr = GUEST_ADDRESS(DSP::sInitialized);
-const uint32_t kDspAssertPendingAddr = GUEST_ADDRESS(DSP::sRudeTaskPending);
-const uint32_t kDspAssertTaskAddr = GUEST_ADDRESS(DSP::sRudeTask);
-const uint32_t kDspCurrentTaskAddr = GUEST_ADDRESS(DSP::sCurrentTask);
-const uint32_t kDspFirstTaskAddr = GUEST_ADDRESS(DSP::sFirstTask);
-const uint32_t kDspRunningTaskAddr = GUEST_ADDRESS(DSP::sRunningTask);
-const uint32_t kAxIramMmemAddr = GUEST_ADDRESS(AX::sDspProgram);
-const uint32_t kAxDramMmemAddr = GUEST_ADDRESS(AX::sDspDramImage);
-constexpr uint32_t kAxDramLength = 64u;
-constexpr uint32_t kAxDramDspAddr = 3282u;
-const uint32_t kAxInitCallback = GUEST_ADDRESS(__AXDSPInitCallback);
-const uint32_t kAxResumeCallback = GUEST_ADDRESS(__AXDSPResumeCallback);
-const uint32_t kAxDoneCallback = GUEST_ADDRESS(__AXDSPRequestCallback);
-const uint32_t kAxRequestCallback = GUEST_ADDRESS(__AXDSPDoneCallback);
 
 extern uint32_t g_axTaskPtr;
 
@@ -170,12 +154,6 @@ inline bool MixContains(uint32_t addr, size_t bytes) {
 }
 
 uint32_t ReadGuestU32OrZero(uint32_t addr);
-
-void MarkDspInitialized();
-
-void ResetDspTaskGlobals();
-
-void LinkSingleDspTask(uint32_t taskPtr);
 
 uint32_t HashEctorGuest(uint32_t addr, uint32_t length);
 

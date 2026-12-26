@@ -1,0 +1,314 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Frozen;
+using System.Collections.Generic;
+using System.Linq;
+using Translator.Core.Analysis.Ssa;
+using Translator.Core.Ir;
+
+namespace Translator.Core.Analysis;
+
+/// <summary>
+/// Finds loops that carry nothing from one iteration to the next. Nothing inside them can end them, so
+/// they wait for an interrupt or another thread. Their back edge gets a call that lets the runtime
+/// deliver those.
+/// </summary>
+public sealed class PollLoops
+{
+    public const string ServiceHelper = "OS_HLE_ServicePollLoop";
+
+    // ordered, so the effect of several instructions is their maximum
+    private enum Effect { None, ReadsClock, Harmful }
+
+    private sealed record KnownCallee(uint GprReads = 0, Effect Effect = Effect.None);
+
+    // functions with effects that a waiting loop may still repeat
+    private static readonly Dictionary<string, KnownCallee> KnownCallees = new(StringComparer.Ordinal)
+    {
+        ["OS::DisableInterrupts"] = new(),
+        ["OS::EnableInterrupts"] = new(),
+        ["OS::RestoreInterrupts"] = new(GprReads: 1u << 3),
+        ["OS::GetTime"] = new(Effect: Effect.ReadsClock),
+        ["OS::__GetSystemTime"] = new(Effect: Effect.ReadsClock),
+        ["OS::YieldThread"] = new(),
+        ["PPCSync"] = new(),
+        ["VIGetRetraceCount"] = new(),
+        ["VIGetNextField"] = new()
+    };
+
+    private static readonly FrozenSet<string> HarmlessHelpers = new[]
+    {
+        "PPC_Cntlzw", "PPC_GetCarry", "PPC_UpdateCarryAdd", "PPC_UpdateCarrySub", "PPC_UpdateCarryShiftRight",
+        "PPC_CrLogical", "PPC_CrSetBit", "PPC_Mcrf", "PPC_Fcmp", "PPC_ReadSpr",
+        "PPC_LoadHalfwordByteReverse", "PPC_LoadWordByteReverse"
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    // what a call may change under the EABI: r0, r3-r12, f0-f13, CR0, CR1, CR5-CR7, XER, CTR, LR, FPSCR
+    private static readonly GuestStateMask Volatile =
+        new(0x00001FF9u, 0x00003FFFu, 0xE3, Xer: true, Ctr: true, Lr: true, Fpscr: true, Gqr: 0, Hid: 0);
+
+    private readonly IReadOnlyDictionary<uint, IrFunction> _functions;
+    private readonly Func<uint, bool> _isNative;
+    private readonly ConcurrentDictionary<uint, Effect> _callEffects = new();
+    // of the callees that are not harmful
+    private readonly ConcurrentDictionary<uint, GuestAbiContract> _contracts = new();
+
+    /// <param name="isNative">Addresses whose guest body is not what runs.</param>
+    /// <param name="addressesOf">Addresses of a symbol in the game's function map.</param>
+    public PollLoops(
+        IReadOnlyDictionary<uint, IrFunction> functions,
+        Func<uint, bool> isNative,
+        Func<string, IReadOnlyList<uint>> addressesOf)
+    {
+        _functions = functions;
+        _isNative = isNative;
+        foreach (var (name, callee) in KnownCallees)
+        {
+            foreach (var address in addressesOf(name))
+            {
+                _callEffects[address] = callee.Effect;
+                _contracts[address] = AsCompilerSees(new GuestAbiContract(
+                    callee.GprReads, 0, 0, 0, 0, 0, 0, 0, false, false, false, false, false, false,
+                    GuestCallBoundaryFlags.None, Array.Empty<uint>()));
+            }
+        }
+    }
+
+    /// <summary>
+    /// The function with a service call on the back edge of each of its poll loops, or null when it has
+    /// none. Safe to call from several threads.
+    /// </summary>
+    public IrFunction? AddServiceCalls(uint address, out int loopCount)
+    {
+        loopCount = 0;
+        if (_isNative(address)) return null;
+
+        var function = _functions[address];
+        var cfg = IrCfg.Build(function);
+        var blockEffects = new Dictionary<string, Effect>(StringComparer.Ordinal);
+        Effect EffectOf(string label)
+        {
+            if (!blockEffects.TryGetValue(label, out var effect))
+                blockEffects[label] = effect = InstructionsEffect(cfg.Blocks[label].Instructions, new HashSet<uint> { address });
+            return effect;
+        }
+
+        var result = function;
+        foreach (var latch in function.Blocks)
+        {
+            if (latch.Instructions.LastOrDefault() is IrJumpTable) continue;
+            foreach (var header in cfg.Successors(latch.Label).Distinct())
+            {
+                if (LoopBody(cfg, latch.Label, header, EffectOf, out var effect) is not { } labels) continue;
+                var body = function.Blocks.Where(block => labels.Contains(block.Label)).ToArray();
+                if (IsClockRead(body) || CarriesRegister(function, body, header) || CarriesStackSlot(body))
+                    continue;
+
+                result = InsertOnEdge(result, latch.Label, header,
+                    new IrCall(string.Empty, ServiceHelper, [IrValue.Imm(effect == Effect.ReadsClock ? 0 : 1)]));
+                ++loopCount;
+            }
+        }
+
+        return loopCount == 0 ? null : result;
+    }
+
+    /// <summary>
+    /// The blocks of the edge's natural loop, or null when the edge closes no loop or the loop does something
+    /// that its next iteration or anyone else can see.
+    /// </summary>
+    private static HashSet<string>? LoopBody(
+        IrCfg cfg, string latch, string header, Func<string, Effect> effectOf, out Effect effect)
+    {
+        effect = effectOf(header);
+        if (effect == Effect.Harmful) return null;
+
+        var body = new HashSet<string>(StringComparer.Ordinal) { header };
+        var pending = new Stack<string>([latch]);
+        while (pending.TryPop(out var label))
+        {
+            if (!body.Add(label)) continue;
+            var predecessors = cfg.Predecessors(label);
+            // reached from outside without passing the header
+            if (predecessors.Count == 0 || label.Equals(cfg.Entry, StringComparison.OrdinalIgnoreCase)) return null;
+            effect = Max(effect, effectOf(label));
+            if (effect == Effect.Harmful) return null;
+            foreach (var predecessor in predecessors) pending.Push(predecessor);
+        }
+
+        return body;
+    }
+
+    // mftbu; mftb; mftbu again until both upper halves agree. it ends by itself.
+    private static bool IsClockRead(IReadOnlyList<IrBasicBlock> body) =>
+        body.Count == 1 && body[0].Instructions.Any(static instruction => instruction is IrCall { Target: "PPC_Mftbu" });
+
+    /// <summary>Whether an iteration may read a register that an earlier one wrote.</summary>
+    private bool CarriesRegister(IrFunction function, IReadOnlyList<IrBasicBlock> body, string header)
+    {
+        var writes = GuestStateMask.Empty;
+        foreach (var instruction in body.SelectMany(static block => block.Instructions))
+        {
+            GuestAbiContractAnalyzer.Writes(instruction, _contracts, out var possible, out _);
+            writes = writes.Union(possible);
+        }
+
+        // only the loop itself, what is read after it does not keep it going
+        var reads = GuestStateLivenessAnalyzer.Analyze(
+            new IrFunction(function.Name, header, body), _contracts, GuestStateMask.Empty).BlockLiveIn[header];
+        // every compare counts as a read of XER.SO, and compilers keep nothing in XER or FPSCR across a loop
+        return !(writes.Intersect(reads) with { Xer = false, Fpscr = false }).IsEmpty;
+    }
+
+    /// <summary>Whether an iteration may read a stack slot that an earlier one wrote.</summary>
+    private static bool CarriesStackSlot(IReadOnlyList<IrBasicBlock> body)
+    {
+        var stores = body.SelectMany(static block => block.Instructions).OfType<IrStore>().ToArray();
+        if (stores.Length == 0) return false;
+
+        foreach (var block in body)
+        {
+            var written = new HashSet<(int Offset, int Size)>();
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction is IrStore store)
+                    written.Add((store.Address.Offset, store.SizeBytes));
+                else if (instruction is IrLoad load && IsStackSlot(load.Address) &&
+                         !written.Contains((load.Address.Offset, load.SizeBytes)) &&
+                         stores.Any(other => other.Address.Offset < load.Address.Offset + load.SizeBytes &&
+                                             load.Address.Offset < other.Address.Offset + other.SizeBytes))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private Effect InstructionsEffect(IEnumerable<IrInstruction> instructions, HashSet<uint> active)
+    {
+        var effect = Effect.None;
+        foreach (var instruction in instructions)
+        {
+            effect = Max(effect, InstructionEffect(instruction, active));
+            if (effect == Effect.Harmful) break;
+        }
+
+        return effect;
+    }
+
+    private Effect InstructionEffect(IrInstruction instruction, HashSet<uint> active) => instruction switch
+    {
+        IrAssign or IrBinary or IrLoad or IrSetCrField or IrPhi or IrBranch or IrJump or IrReturn or
+            IrComment or IrTracePpc => Effect.None,
+        IrStore store when IsStackSlot(store.Address) => Effect.None,
+        IrCall call when GuestTargetParser.TryParseAddress(call.Target, out var target) => CallEffect(target, active),
+        IrCall { Target: "PPC_Mftb" or "PPC_Mftbu" } => Effect.ReadsClock,
+        IrCall call when HarmlessHelpers.Contains(call.Target) => Effect.None,
+        _ => Effect.Harmful
+    };
+
+    private Effect CallEffect(uint target, HashSet<uint> active)
+    {
+        if (_callEffects.TryGetValue(target, out var effect)) return effect;
+        if (GuestAbiContractAnalyzer.TryGetInlineThunk(target, out _, out _)) return Effect.None;
+        // recursion counts as harmful, whichever member of the cycle is looked at first
+        if (_isNative(target) || !_functions.TryGetValue(target, out var function) || !active.Add(target))
+            return Effect.Harmful;
+
+        effect = InstructionsEffect(function.Blocks.SelectMany(static block => block.Instructions), active);
+        active.Remove(target);
+        if (effect != Effect.Harmful)
+            _contracts[target] = AsCompilerSees(GuestAbiContractAnalyzer.Analyze(function, _contracts));
+        _callEffects[target] = effect;
+        return effect;
+    }
+
+    // a computed address keeps its register's name with a suffix, so only the version number is dropped
+    private static bool IsStackSlot(IrAddress address) => RegisterNameUtils.StripNumericSuffix(address.Base) == "r1";
+
+    private static Effect Max(Effect left, Effect right) => left > right ? left : right;
+
+    /// <summary>
+    /// The contract a compiler assumes at a call: volatile registers are lost and the others are kept.
+    /// The callee may save CR and LR, that does not make them an input.
+    /// </summary>
+    private static GuestAbiContract AsCompilerSees(GuestAbiContract contract) => contract with
+    {
+        CrReadBeforeWriteMask = (byte)(contract.CrReadBeforeWriteMask & ~Volatile.Cr),
+        ReadsXerBeforeWrite = false,
+        ReadsCtrBeforeWrite = false,
+        ReadsLrBeforeWrite = false,
+        ReadsFpscrBeforeWrite = false,
+        GprPossibleWriteMask = Volatile.Gpr,
+        GprDefiniteWriteMask = Volatile.Gpr,
+        FprPossibleWriteMask = Volatile.Fpr,
+        FprDefiniteWriteMask = Volatile.Fpr,
+        CrPossibleWriteMask = Volatile.Cr,
+        CrDefiniteWriteMask = Volatile.Cr,
+        MayWriteXer = true,
+        DefinitelyWritesXer = true,
+        MayWriteCtr = true,
+        DefinitelyWritesCtr = true,
+        MayWriteLr = true,
+        DefinitelyWritesLr = true,
+        MayWriteFpscr = true,
+        DefinitelyWritesFpscr = true,
+        GqrPossibleWriteMask = 0,
+        GqrDefiniteWriteMask = 0,
+        HidPossibleWriteMask = 0,
+        HidDefiniteWriteMask = 0
+    };
+
+    private static IrFunction InsertOnEdge(IrFunction function, string from, string to, IrCall call)
+    {
+        static bool Is(string label, string other) => label.Equals(other, StringComparison.OrdinalIgnoreCase);
+
+        var blocks = new List<IrBasicBlock>(function.Blocks.Count + 1);
+        var latch = function.Blocks.First(block => Is(block.Label, from));
+        if (latch.Instructions[^1] is not IrBranch branch)
+        {
+            // the header is the only successor, so the end of the block is the edge
+            var instructions = latch.Instructions.ToList();
+            instructions.Insert(instructions[^1] is IrJump ? instructions.Count - 1 : instructions.Count, call);
+            return function with
+            {
+                Blocks = function.Blocks
+                    .Select(block => ReferenceEquals(block, latch) ? block with { Instructions = instructions } : block)
+                    .ToArray()
+            };
+        }
+
+        var edgeLabel = $"poll_{from}_{to}";
+        foreach (var block in function.Blocks)
+        {
+            var instructions = block.Instructions;
+            if (Is(block.Label, to))
+            {
+                instructions = instructions.Select(instruction => instruction is IrPhi phi
+                    ? phi with
+                    {
+                        Sources = phi.Sources.ToDictionary(
+                            source => Is(source.Key, from) ? edgeLabel : source.Key, static source => source.Value)
+                    }
+                    : instruction).ToArray();
+            }
+            if (!ReferenceEquals(block, latch))
+            {
+                blocks.Add(block with { Instructions = instructions });
+                continue;
+            }
+
+            blocks.Add(block with
+            {
+                Instructions = instructions.SkipLast(1).Append(branch with
+                {
+                    TrueLabel = Is(branch.TrueLabel, to) ? edgeLabel : branch.TrueLabel,
+                    FalseLabel = Is(branch.FalseLabel, to) ? edgeLabel : branch.FalseLabel
+                }).ToArray()
+            });
+            blocks.Add(new IrBasicBlock(edgeLabel, [call, new IrJump(to)]));
+        }
+
+        return function with { Blocks = blocks };
+    }
+}

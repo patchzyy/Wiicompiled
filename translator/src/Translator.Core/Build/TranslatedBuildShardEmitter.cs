@@ -737,8 +737,7 @@ public static partial class TranslatedBuildShardEmitter
                 (trait.NonvolatileFprWriteMask & ~0xFFFFC000u) != 0 ||
                 trait.MustRemainDynamicallyDispatchable ||
                 trait.WinnerSymbol is null ||
-                trait.WinnerKind.Equals("native", StringComparison.OrdinalIgnoreCase) ||
-                RequiresGenericDirectCall(address))
+                trait.WinnerKind.Equals("native", StringComparison.OrdinalIgnoreCase))
             {
                 return match.Value;
             }
@@ -755,17 +754,6 @@ public static partial class TranslatedBuildShardEmitter
                 : $"MKW_STATIC_TRANSLATED_CALL(0x{address:X8}u, {entry}, ctx)";
         });
     }
-
-    private static bool RequiresGenericDirectCall(uint address) => address switch
-    {
-        // Runtime-toggle diagnostics and phase tracing intentionally remain on
-        // the generic cold path. Ordinary calls have no runtime branch.
-        0x80008EF0 or 0x80008FB4 or 0x80009194 or 0x80243D18 or 0x80243D6C or 0x808897F0 or
-        0x802226D8 or 0x805C3218 or 0x805E7460 or 0x8063C470 or 0x8063C4D4 or 0x8063C560 or 0x8063C714 or
-        0x80198CA8 or 0x80199038 or 0x801992A8 or 0x801998A4 or 0x80226C78 or 0x80226EBC or 0x80229814 or 0x80229C5C or 0x80229DCC or 0x80229DD8 or
-        0x801A7424 or 0x80672CC8 => true,
-        _ => false
-    };
 
     private static IReadOnlyList<List<FunctionRecord>> PartitionWeightedSequential(IReadOnlyList<FunctionRecord> functions, int count)
     {
@@ -857,7 +845,7 @@ public static partial class TranslatedBuildShardEmitter
         // drift, so the recorded table is replaced instead of silently
         // overriding what the caller asked for.
         var existing = ReadShardBoundaryTable(path, shardCount);
-        if (existing is not null)
+        if (existing is not null && FitsFunctions(existing, functions))
         {
             // Content-gated, so an unchanged table keeps its modification time.
             WriteShardBoundaryTable(path, "base_common", existing);
@@ -880,6 +868,14 @@ public static partial class TranslatedBuildShardEmitter
         var table = new ShardBoundaryTable(packed.Select(static group => group[0].Address).ToArray());
         WriteShardBoundaryTable(path, "base_common", table);
         return new ShardBoundaryResolution(table, path, Reused: false);
+    }
+
+    // a table left behind by another game would pile most functions into its last shard.
+    private static bool FitsFunctions(ShardBoundaryTable table, IReadOnlyList<FunctionRecord> functions)
+    {
+        var average = functions.Sum(static function => function.CompileCostWeight) / table.StartAddresses.Count;
+        return PartitionFrozenBoundaries(functions, table)
+            .All(shard => shard.Count < 2 || shard.Sum(static function => function.CompileCostWeight) <= 4 * average);
     }
 
     private static ShardBoundaryTable? ReadShardBoundaryTable(string path, int expectedShardCount)

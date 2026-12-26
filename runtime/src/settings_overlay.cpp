@@ -6,10 +6,8 @@
 #include "controller_button_names.h"
 #include "controller_mapping_wizard.h"
 #include "input_bindings.h"
-#include "motion_trick.h"
-#include "game_graphics_options.h"
+#include "game_hooks.h"
 #include "hle_stubs.h"
-#include "music_attenuation.h"
 #include "perf_stats.h"
 #include "pacing_warning.h"
 #include "runtime_config.h"
@@ -86,15 +84,9 @@ bool g_rumbleEnabled = RuntimeConfigFile::RumbleEnabled(true);
 int g_controllerPort = 0;
 float g_resolutionScale = RuntimeConfigFile::ResolutionMultiplier(1.0f);
 int g_audioVolumePercent = static_cast<int>(std::lround(RuntimeConfigFile::AudioVolume(1.0f) * 100.0f));
-int g_musicVolumePercent = static_cast<int>(std::lround(RuntimeConfigFile::MusicVolume(1.0f) * 100.0f));
-int g_soundEffectsVolumePercent =
-    static_cast<int>(std::lround(RuntimeConfigFile::SoundEffectsVolume(1.0f) * 100.0f));
-int g_uiVolumePercent = static_cast<int>(std::lround(RuntimeConfigFile::UiVolume(1.0f) * 100.0f));
-int g_voicesVolumePercent = static_cast<int>(std::lround(RuntimeConfigFile::VoicesVolume(1.0f) * 100.0f));
 bool g_audioMuted = RuntimeConfigFile::AudioMuted(false);
 int32_t g_muteHotkey = RuntimeConfigFile::MuteHotkey(SDL_SCANCODE_BACKSLASH);
 bool g_audioMixWorker = RuntimeConfigFile::AudioMixWorkerEnabled(true);
-bool g_attenuateMusicWhenMediaPlays = RuntimeConfigFile::AttenuateMusicWhenMediaPlays(false);
 int g_frameInterpolationMode = [] {
     switch (RuntimeConfigFile::FrameInterpolationFps(0)) {
     case 120:
@@ -136,7 +128,6 @@ bool g_widescreen = RuntimeConfigFile::WidescreenEnabled(true);
 #if defined(__APPLE__)
 bool g_metalFxSpatialUpscaling = RuntimeConfigFile::MetalFxSpatialUpscaling(false);
 #endif
-uint32_t g_disabledPostProcessingPaths = RuntimeConfigFile::DisabledPostProcessingPaths(0);
 std::array<int32_t, PAD_MAX_CONTROLLERS> g_configuredControllerIndices = [] {
     std::array<int32_t, PAD_MAX_CONTROLLERS> indices{};
     indices.fill(std::numeric_limits<int32_t>::min());
@@ -774,69 +765,6 @@ void DrawRumbleSettings() {
     }
 }
 
-const char* TrickDirectionLabel(MotionTrick::Direction direction) {
-    switch (direction) {
-    case MotionTrick::Direction::Up: return "up";
-    case MotionTrick::Direction::Down: return "down";
-    case MotionTrick::Direction::Left: return "left";
-    case MotionTrick::Direction::Right: return "right";
-    default: return "";
-    }
-}
-
-void DrawMotionTrickSettings(uint32_t port) {
-    const MotionTrick::PortStatus status = MotionTrick::Status(port);
-    const bool hasMotion = MotionTrick::PortHasMotion(port) && !status.sensorsUnavailable;
-    bool enabled = MotionTrick::Enabled();
-    ImGui::BeginDisabled(!hasMotion && !enabled);
-    if (ImGui::Checkbox("Shake to trick", &enabled)) {
-        MotionTrick::SetEnabled(enabled);
-    }
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip(hasMotion
-            ? "Flick the controller to trick off ramps, or to wheelie on a bike, like shaking a Wii Remote.\n"
-              "The flick direction picks the trick. The D-pad keeps working. Applies to every player."
-            : "Steam Input can hide a controller's motion sensor; turn it off for this game to use it here.");
-    }
-    if (!hasMotion) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("(no motion sensor)");
-        return;
-    }
-    if (!enabled) {
-        return;
-    }
-
-    ImGui::Indent();
-    int sensitivity = MotionTrick::Sensitivity();
-    ImGui::SetNextItemWidth(Scaled(160.0f));
-    if (ImGui::SliderInt("Sensitivity##motion", &sensitivity, MotionTrick::kMinSensitivity,
-                         MotionTrick::kMaxSensitivity, "%d", ImGuiSliderFlags_AlwaysClamp)) {
-        MotionTrick::SetSensitivity(sensitivity);
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Higher reacts to smaller flicks. Lower it if you trick or wheelie by accident while steering.");
-    }
-
-    constexpr float kMeterScale = 1.5f;
-    const ImVec2 meterPos = ImGui::GetCursorScreenPos();
-    const ImVec2 meterSize(Scaled(160.0f), ImGui::GetFrameHeight() * 0.6f);
-    ImGui::ProgressBar(std::min(status.intensity / kMeterScale, 1.0f), meterSize, "");
-    const float thresholdX = meterPos.x + meterSize.x / kMeterScale;
-    ImGui::GetWindowDrawList()->AddLine(ImVec2(thresholdX, meterPos.y), ImVec2(thresholdX, meterPos.y + meterSize.y),
-                                        ImGui::GetColorU32(ImGuiCol_Text), 2.0f);
-    ImGui::SameLine();
-    const bool recent = status.lastTrick != MotionTrick::Direction::None &&
-                        MotionTrick::NowUs() - status.lastTrickUs < 700'000;
-    if (recent) {
-        ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.4f, 1.0f), "Trick! (%s)", TrickDirectionLabel(status.lastTrick));
-    } else {
-        ImGui::TextDisabled("Flick to test");
-    }
-    ImGui::Unindent();
-}
-
 void DrawGamepadMapping(uint32_t port) {
     uint32_t mappingCount = 0;
     PADButtonMapping* mappings = PADGetButtonMappings(port, &mappingCount);
@@ -1078,7 +1006,9 @@ void DrawControllerSettings() {
         }
     } else {
         ImGui::TextUnformatted("Ready to play.");
-        DrawMotionTrickSettings(port);
+        if (g_gameHooks.drawControllerSettings) {
+            g_gameHooks.drawControllerSettings(port);
+        }
         if (ImGui::CollapsingHeader("Customize buttons")) {
             ImGui::Indent();
             DrawGamepadMapping(port);
@@ -1103,25 +1033,8 @@ void DrawAudioSettings() {
         AudioBackend::Instance().SetMasterVolume(volume);
         RuntimeConfigFile::SetAudioVolume(volume);
     }
-    if (ImGui::SliderInt("Music", &g_musicVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_musicVolumePercent) / 100.0f;
-        MusicAttenuation::SetMusicVolume(volume);
-        RuntimeConfigFile::SetMusicVolume(volume);
-    }
-    if (ImGui::SliderInt("Sound Effects", &g_soundEffectsVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_soundEffectsVolumePercent) / 100.0f;
-        MusicAttenuation::SetSoundEffectsVolume(volume);
-        RuntimeConfigFile::SetSoundEffectsVolume(volume);
-    }
-    if (ImGui::SliderInt("UI", &g_uiVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_uiVolumePercent) / 100.0f;
-        MusicAttenuation::SetUiVolume(volume);
-        RuntimeConfigFile::SetUiVolume(volume);
-    }
-    if (ImGui::SliderInt("Voices", &g_voicesVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_voicesVolumePercent) / 100.0f;
-        MusicAttenuation::SetVoicesVolume(volume);
-        RuntimeConfigFile::SetVoicesVolume(volume);
+    if (g_gameHooks.drawVolumeSettings) {
+        g_gameHooks.drawVolumeSettings();
     }
     const float labelColumn = ImGui::GetCursorPosX() + ImGui::CalcItemWidth();
     if (ImGui::Checkbox("Mute", &g_audioMuted)) {
@@ -1143,33 +1056,8 @@ void DrawAudioSettings() {
             "Runs the AX/DSP voice mix off the game thread. Turn this off if you "
             "suspect an audio problem; the mix then runs inline as it used to.");
     }
-    ImGui::Separator();
-    if (ImGui::Checkbox("Mute game music while external media is playing",
-                        &g_attenuateMusicWhenMediaPlays)) {
-        MusicAttenuation::SetEnabled(g_attenuateMusicWhenMediaPlays);
-        RuntimeConfigFile::SetAttenuateMusicWhenMediaPlays(g_attenuateMusicWhenMediaPlays);
-    }
-#if defined(__APPLE__)
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip(
-            "Detects other apps with active audio output on macOS 14.2 or later. "
-            "Apps that keep an output stream running silently may keep game music muted.");
-    }
-#endif
-    if (g_attenuateMusicWhenMediaPlays) {
-        if (MusicAttenuation::IsExternalMediaPlaying()) {
-            ImGui::TextDisabled("External media is playing; game music is muted.");
-        } else if (!MusicAttenuation::IsMediaControlInitializationComplete()) {
-            ImGui::TextDisabled("Checking external audio...");
-        } else if (!MusicAttenuation::IsMediaControlAvailable()) {
-#if defined(__APPLE__)
-            ImGui::TextDisabled("External audio detection unavailable (requires macOS 14.2 or later).");
-#else
-            ImGui::TextDisabled("Media controls are unavailable.");
-#endif
-        } else {
-            ImGui::TextDisabled("No external media is currently playing.");
-        }
+    if (g_gameHooks.drawAudioSettings) {
+        g_gameHooks.drawAudioSettings();
     }
 }
 
@@ -1186,34 +1074,17 @@ void DrawGraphicsSettings() {
         }
         ImGui::EndCombo();
     }
-    if (ImGui::Checkbox("Force aspect ratio", &g_forceAspect)) {
-        SetMkwForceAspect(g_forceAspect);
-        RuntimeConfigFile::SetForceAspect(g_forceAspect);
-    }
-    ImGui::TextDisabled("Keep the current aspect ratio with black bars when the window has another shape.");
-    ImGui::Separator();
-    struct EffectFlag {
-        const char* label;
-        uint32_t flag;
-    };
-    static constexpr std::array<EffectFlag, 1> kEffectFlags = {{
-        {"Disable bloom", 0x10u},
-    }};
-
-    for (const auto& effect : kEffectFlags) {
-        bool disabled = (g_disabledPostProcessingPaths & effect.flag) != 0;
-        if (ImGui::Checkbox(effect.label, &disabled)) {
-            if (disabled) {
-                g_disabledPostProcessingPaths |= effect.flag;
-            } else {
-                g_disabledPostProcessingPaths &= ~effect.flag;
-            }
-            RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
-            RuntimeConfigFile::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
+    if (g_gameHooks.fitCanvas) {
+        if (ImGui::Checkbox("Force aspect ratio", &g_forceAspect)) {
+            SetMkwForceAspect(g_forceAspect);
+            RuntimeConfigFile::SetForceAspect(g_forceAspect);
         }
+        ImGui::TextDisabled("Keep the current aspect ratio with black bars when the window has another shape.");
     }
-    ImGui::TextDisabled("Applied when the next scene renderer is created.");
     ImGui::Separator();
+    if (g_gameHooks.drawGraphicsSettings) {
+        g_gameHooks.drawGraphicsSettings();
+    }
     static constexpr const char* kDisplayModes[] = {
         "Windowed",
         "Borderless fullscreen",
@@ -1240,7 +1111,9 @@ void DrawGraphicsSettings() {
     const char* currentFrameInterpolationMode =
         kFrameInterpolationModes[static_cast<size_t>(g_frameInterpolationMode)];
     bool frameInterpolationModeChanged = false;
-    if (ImGui::BeginCombo("Race frame interpolation (experimental)", currentFrameInterpolationMode)) {
+    const char* interpolationLabel =
+        g_gameHooks.title ? "Race frame interpolation (experimental)" : "Frame interpolation (experimental)";
+    if (ImGui::BeginCombo(interpolationLabel, currentFrameInterpolationMode)) {
         for (int mode = 0; mode < static_cast<int>(kFrameInterpolationModes.size()); ++mode) {
             const bool selected = g_frameInterpolationMode == mode;
             if (ImGui::Selectable(kFrameInterpolationModes[static_cast<size_t>(mode)], selected)) {
@@ -2067,12 +1940,9 @@ void InitializeRuntimeSettings() noexcept {
     ApplyConfiguredMappings();
     AudioBackend::Instance().SetMasterVolume(static_cast<float>(g_audioVolumePercent) / 100.0f);
     AudioBackend::Instance().SetMuted(g_audioMuted);
-    MusicAttenuation::SetMusicVolume(static_cast<float>(g_musicVolumePercent) / 100.0f);
-    MusicAttenuation::SetSoundEffectsVolume(static_cast<float>(g_soundEffectsVolumePercent) / 100.0f);
-    MusicAttenuation::SetUiVolume(static_cast<float>(g_uiVolumePercent) / 100.0f);
-    MusicAttenuation::SetVoicesVolume(static_cast<float>(g_voicesVolumePercent) / 100.0f);
-    MusicAttenuation::SetEnabled(g_attenuateMusicWhenMediaPlays);
-    RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
+    if (g_gameHooks.applySettings) {
+        g_gameHooks.applySettings();
+    }
 #if defined(__APPLE__)
     aurora_set_metalfx_spatial(g_metalFxSpatialUpscaling);
 #endif
@@ -2085,8 +1955,8 @@ void InitializeRuntimeSettings() noexcept {
     aurora_set_skip_unready_pipelines(g_skipUnreadyPipelines);
     VI_HLE_SetLateTickStart(g_lateTickStart);
     aurora_set_vblank_paced_presents(g_vblankPacedPresents);
-    g_strapInputAccepted.store(false, std::memory_order_relaxed);
-    g_startupDismissFrame.store(UINT64_MAX, std::memory_order_relaxed);
+    g_strapInputAccepted.store(!g_gameHooks.endsStartupScreen, std::memory_order_relaxed);
+    g_startupDismissFrame.store(g_gameHooks.endsStartupScreen ? UINT64_MAX : 0, std::memory_order_relaxed);
     g_bootShadersReady.store(false, std::memory_order_relaxed);
     g_bootShaderNotice = false;
     g_bootShaderWaitStart = {};

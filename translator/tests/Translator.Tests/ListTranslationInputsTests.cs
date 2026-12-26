@@ -31,15 +31,14 @@ public sealed class ListTranslationInputsTests
         Assert.DoesNotContain(workspace.Dol, listed);
         Assert.DoesNotContain(workspace.Rel, listed);
         // The project graph itself: manifest, function map, the profile's Code.pul, the runtime
-        // index, the native sources and the guest address map.
+        // index, the native sources and the native call catalog.
         foreach (var expected in new[]
                  {
                      workspace.Project,
                      Path.Combine(workspace.Root, "MAP.txt"),
-                     Path.Combine(workspace.Root, "Code.pul"),
+                     workspace.CodePul,
                      Path.Combine(workspace.Root, "runtime", "native-index.json"),
                      Path.Combine(workspace.Root, "runtime", "src", "hle", "stub.cpp"),
-                     Path.Combine(workspace.Root, "runtime", "include", "guest_abi", "guest_versions.inc"),
                      catalog
                  })
         {
@@ -73,16 +72,15 @@ public sealed class ListTranslationInputsTests
     }
 
     [Fact]
-    public void RegionalProjectListsItsPortMetadataWithoutGameFiles()
+    public void RegionalProjectListsItsMapAndNativeInputsWithoutGameFiles()
     {
         var repository = ProjectPathsForTests.FindRepositoryRoot();
         var project = Path.Combine(repository, "projects", "mkwii-ntsc-u", "recomp.yml");
         var run = CliRun.Invoke(repository, ["list-translation-inputs", "--project", project]);
         Assert.True(run.ExitCode == 0, run.Error);
         var lines = run.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(static line => line.TrimEnd('\r')).ToArray();
-        foreach (var name in new[] { "recomp.yml", "MAP.txt", "region_port.json", "data_addresses.txt" })
+        foreach (var name in new[] { "recomp.yml", "MAP.txt" })
             Assert.Contains(Path.Combine(repository, "projects", "mkwii-ntsc-u", name), lines);
-        Assert.Contains(Path.Combine(repository, "runtime", "include", "guest_abi", "guest_versions.inc"), lines);
         Assert.Contains(Path.Combine(repository, "runtime", "include", "guest_abi", "native_cpu_calls.inc"), lines);
         Assert.Contains(lines, line => line.StartsWith(Path.Combine(repository, "runtime", "src") + Path.DirectorySeparatorChar, StringComparison.Ordinal));
         Assert.DoesNotContain(lines, line => line.EndsWith("main.dol", StringComparison.OrdinalIgnoreCase) ||
@@ -104,9 +102,10 @@ public sealed class ListTranslationInputsTests
         File.WriteAllText(workspace.Project, "schema_version: 2\n");
         var unsupported = workspace.Run(["list-translation-inputs", "--project", workspace.Project]);
         Assert.NotEqual(0, unsupported.ExitCode);
+        Assert.Contains("schema_version", unsupported.Error);
         Assert.Equal(string.Empty, unsupported.Output);
 
-        File.WriteAllText(workspace.Project, "schema_version: [1\n  bad: yaml");
+        File.WriteAllText(workspace.Project, "rels: [1\n  bad: yaml");
         var unreadable = workspace.Run(["list-translation-inputs", "--project", workspace.Project]);
         Assert.NotEqual(0, unreadable.ExitCode);
         Assert.Equal(string.Empty, unreadable.Output);

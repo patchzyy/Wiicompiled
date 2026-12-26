@@ -17,39 +17,27 @@ public static class GuestMemoryRangeLowering
 {
     private const int MaxRangeLength = 4096;
 
-    // Hardware register window (gather pipe, CP/PE/PI registers, EFB aperture below 0xCE000000).
-    // Nothing here is backed by a host mapping, so hoisting it would only feed the cold unresolved
-    // chain, and it would also rewrite gather-pipe stores out of the IrStore shape that
-    // TryEmitKnownGpuFifoStore needs for its direct GX_HLE_FIFO_Write* fast path. Keep it unhoisted.
-    private const uint HardwareRegisterWindowStart = 0xCC000000u;
-    private const uint HardwareRegisterWindowEnd = 0xCE000000u;
-
     public static IrFunction Lower(IrFunction function, int minimumAccesses = 8,
         bool ignoreDisabledPcTraces = false,
         bool scalarOnly = false, bool packStackGprs = false)
     {
         var nextRange = 0;
-        var hardwareConstants = CxxLinearCodeGenerator.BuildKnownUIntConstants(function);
+        var addressFacts = CxxLinearCodeGenerator.BuildAddressFacts(function);
         function = LowerFunctionLiveInRanges(
             function, ref nextRange, minimumAccesses, ignoreDisabledPcTraces,
-            hardwareConstants);
+            addressFacts);
         var blocks = function.Blocks.Select(block =>
             block with { Instructions = CombineAdjacentLoads(
                 LowerBlock(block.Instructions, ref nextRange, minimumAccesses,
-                    scalarOnly, packStackGprs, ignoreDisabledPcTraces, hardwareConstants),
+                    scalarOnly, packStackGprs, ignoreDisabledPcTraces, addressFacts),
                 ignoreDisabledPcTraces) }).ToArray();
         return function with { Blocks = blocks };
     }
 
-    /// <summary>
-    /// True when the instruction's effective address is a compile-time constant inside the
-    /// hardware register window. Must use the same constant map as <see cref="CxxLinearCodeGenerator.BuildKnownUIntConstants"/>
-    /// so every gather-pipe write the emitter would classify is excluded here too.
-    /// </summary>
-    internal static bool IsProvenHardwareRegisterAccess(
-        IrInstruction instruction, IReadOnlyDictionary<string, uint>? constants)
+    private static bool IsHardwareRegisterAccess(
+        IrInstruction instruction, CxxLinearCodeGenerator.AddressFacts? addresses)
     {
-        if (constants is null || constants.Count == 0)
+        if (addresses is null)
             return false;
         var address = instruction switch
         {
@@ -60,10 +48,7 @@ public static class GuestMemoryRangeLowering
                 new IrAddress(psqBase, 0),
             _ => null
         };
-        if (address is null || !constants.TryGetValue(address.Base, out var baseAddress))
-            return false;
-        var effective = unchecked(baseAddress + (uint)address.Offset);
-        return effective >= HardwareRegisterWindowStart && effective < HardwareRegisterWindowEnd;
+        return address is not null && addresses.IsHardwareAccess(address);
     }
 
     /// <summary>
@@ -73,7 +58,7 @@ public static class GuestMemoryRangeLowering
     private static IrFunction LowerFunctionLiveInRanges(
         IrFunction function, ref int nextRange, int minimumAccesses,
         bool ignoreDisabledPcTraces,
-        IReadOnlyDictionary<string, uint>? hardwareConstants = null)
+        CxxLinearCodeGenerator.AddressFacts? addressFacts = null)
     {
         var definitions = new Dictionary<string, List<DefinitionSite>>(StringComparer.OrdinalIgnoreCase);
         for (var blockIndex = 0; blockIndex < function.Blocks.Count; blockIndex++)
@@ -93,7 +78,7 @@ public static class GuestMemoryRangeLowering
         for (var blockIndex = 0; blockIndex < function.Blocks.Count; blockIndex++)
         {
             foreach (var access in BuildAccesses(function.Blocks[blockIndex].Instructions,
-                         normalizeArchitecturalRegisters: false, hardwareConstants))
+                         normalizeArchitecturalRegisters: false, addressFacts))
                 if (access.Psq is null)
                     candidates.Add(new FunctionAccess(blockIndex, access));
         }
@@ -205,7 +190,7 @@ public static class GuestMemoryRangeLowering
         for (var blockIndex = 0; blockIndex < function.Blocks.Count; blockIndex++)
         {
             var source = function.Blocks[blockIndex].Instructions;
-            var accessMap = BuildAccesses(source, normalizeArchitecturalRegisters: false, hardwareConstants)
+            var accessMap = BuildAccesses(source, normalizeArchitecturalRegisters: false, addressFacts)
                 .ToDictionary(static access => access.Index);
             resolves.TryGetValue(blockIndex, out var blockResolves);
             var output = new List<IrInstruction>(source.Count + (blockResolves?.Count ?? 0));
@@ -526,7 +511,7 @@ public static class GuestMemoryRangeLowering
         bool scalarOnly,
         bool packStackGprs,
         bool ignoreDisabledPcTraces,
-        IReadOnlyDictionary<string, uint>? hardwareConstants = null)
+        CxxLinearCodeGenerator.AddressFacts? addressFacts = null)
     {
         var result = new List<IrInstruction>(instructions.Count);
         var segment = new List<IrInstruction>();
@@ -536,7 +521,7 @@ public static class GuestMemoryRangeLowering
         {
             if (segment.Count == 0) return;
             LowerSegment(segment, result, ref rangeCounter, minimumAccesses,
-                scalarOnly, packStackGprs, ignoreDisabledPcTraces, hardwareConstants);
+                scalarOnly, packStackGprs, ignoreDisabledPcTraces, addressFacts);
             segment.Clear();
         }
 
@@ -565,10 +550,10 @@ public static class GuestMemoryRangeLowering
         bool scalarOnly,
         bool packStackGprs,
         bool ignoreDisabledPcTraces,
-        IReadOnlyDictionary<string, uint>? hardwareConstants = null)
+        CxxLinearCodeGenerator.AddressFacts? addressFacts = null)
     {
         var accesses = BuildAccesses(segment,
-                normalizeArchitecturalRegisters: true, hardwareConstants)
+                normalizeArchitecturalRegisters: true, addressFacts)
             .Where(access => !scalarOnly || access.Psq is null)
             .ToArray();
         var accessesByIndex = accesses.ToDictionary(static access => access.Index);
@@ -704,7 +689,7 @@ public static class GuestMemoryRangeLowering
 
     private static IEnumerable<Access> BuildAccesses(IReadOnlyList<IrInstruction> segment,
         bool normalizeArchitecturalRegisters = true,
-        IReadOnlyDictionary<string, uint>? hardwareConstants = null)
+        CxxLinearCodeGenerator.AddressFacts? addressFacts = null)
     {
         var affine = new Dictionary<string, (string Root, int Offset)>(StringComparer.OrdinalIgnoreCase);
         // psq_stu/stwu-style pointer walks redefine the architectural base on
@@ -749,7 +734,7 @@ public static class GuestMemoryRangeLowering
             // A hardware-register access is deliberately not an access at all
             // as far as range proofs are concerned; the affine tracker below
             // still observes the instruction's register writes.
-            var raw = IsProvenHardwareRegisterAccess(instruction, hardwareConstants)
+            var raw = IsHardwareRegisterAccess(instruction, addressFacts)
                 ? null
                 : Access.TryCreate(instruction, index);
             if (raw is not null)

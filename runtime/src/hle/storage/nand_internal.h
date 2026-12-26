@@ -44,12 +44,6 @@
 #include <unistd.h>
 #endif
 
-// Mario Kart Wii Title ID
-namespace {
-constexpr uint32_t kNandTitleIdHi = 0x00010004;
-inline uint32_t NandTitleIdLo() { return kGame.Code(); }
-} // anonymous namespace
-
 // ============================================================================
 // Logging
 // ============================================================================
@@ -97,7 +91,7 @@ void CloseFd(int32_t fd);
 // Path Translation
 // ============================================================================
 
-uint32_t CurrentMkwTitleIdLo();
+std::string NandDataDir(uint64_t titleId);
 std::string CurrentNandDataDir();
 const std::filesystem::path& GetNandBasePath();
 std::filesystem::path TranslateNandPath(const char* wiiPath);
@@ -189,12 +183,6 @@ enum ISFSResult {
     ISFS_EIO = -114,         // I/O error
     ISFS_MAXFD = -22,        // Max file descriptors
 };
-
-// ============================================================================
-// ISFS library initialization (defined in nand_isfs.cpp)
-// ============================================================================
-
-int32_t ISFS_OpenLib_Initialize(CpuContext* ctx);
 
 // Shadow-write machinery, defined with the NANDSafeOpen/NANDSafeClose section below.
 std::filesystem::path SafeTempPathFor(const std::filesystem::path& hostPath);

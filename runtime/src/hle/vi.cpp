@@ -150,9 +150,11 @@ const uint32_t kViPreRetraceCallback    = GUEST_ADDRESS(VI::sPreRetraceCallback)
 const uint32_t kViPostRetraceCallback   = GUEST_ADDRESS(VI::sPostRetraceCallback);
 const uint32_t kViNextFrameBufferAddr   = GUEST_ADDRESS(VI::sNextFrameBuffer);
 const uint32_t kViNextFrameBufferHwAddr = GUEST_ADDRESS(VI::sNextFrameRegs);
-const uint32_t kViRetraceQueueAddr      = GUEST_ADDRESS(VI::sRetraceQueue); // Thread queue for VIWaitForRetrace
+// thread queue for VIWaitForRetrace. without the SDK's own one, use free memory above the exception vectors.
+const uint32_t kViRetraceQueueAddr      = IsGuestSymbolKnown(GUEST_ADDRESS(VI::sRetraceQueue))
+                                              ? GUEST_ADDRESS(VI::sRetraceQueue) : 0x80001800u;
 
-// EGG::BaseSystem::sSystem pointer - must be non-null before post-retrace callback is valid
+// EGG::BaseSystem::sSystem pointer - must be non-null before an EGG game's post-retrace callback is valid
 const uint32_t kEggSSystemAddr = GUEST_ADDRESS(EGG::BaseSystem::sSystem);
 
 std::chrono::microseconds IntervalForFormat(uint32_t tvFormat) {
@@ -224,21 +226,29 @@ void ViSetR3(CpuContext* ctx, uint32_t value)
     }
 }
 
+// not every game's map names all of the SDK's VI globals
+template <auto Write>
+void WriteKnown(uint32_t address, uint32_t value) {
+    if (IsGuestSymbolKnown(address)) {
+        Write(address, value);
+    }
+}
+
 void WriteGuestStateLocked() {
     try {
-        Memory::Write8(kViInitializedFlagAddr, 1);
-        Memory::Write8(kViTimingGuardAddr, 1);
-        Memory::Write32(kViTvFormatAddr, g_vi.tvFormat);
-        Memory::Write16(kViRenderWidthAddr, static_cast<uint16_t>(g_vi.renderWidth));
-        Memory::Write16(kViRenderHeightAddr, static_cast<uint16_t>(g_vi.renderHeight));
-        Memory::Write16(kViXfbWidthAddr, static_cast<uint16_t>(g_vi.xfbWidth));
-        Memory::Write16(kViXfbHeightAddr, static_cast<uint16_t>(g_vi.xfbHeight));
-        Memory::Write32(kViRetraceCountAddr, g_vi.retraceCount);
-        Memory::Write32(kViPreRetraceCallback, g_vi.preRetraceCallback);
-        Memory::Write32(kViPostRetraceCallback, g_vi.postRetraceCallback);
+        WriteKnown<Memory::Write8>(kViInitializedFlagAddr, 1);
+        WriteKnown<Memory::Write8>(kViTimingGuardAddr, 1);
+        WriteKnown<Memory::Write32>(kViTvFormatAddr, g_vi.tvFormat);
+        WriteKnown<Memory::Write16>(kViRenderWidthAddr, static_cast<uint16_t>(g_vi.renderWidth));
+        WriteKnown<Memory::Write16>(kViRenderHeightAddr, static_cast<uint16_t>(g_vi.renderHeight));
+        WriteKnown<Memory::Write16>(kViXfbWidthAddr, static_cast<uint16_t>(g_vi.xfbWidth));
+        WriteKnown<Memory::Write16>(kViXfbHeightAddr, static_cast<uint16_t>(g_vi.xfbHeight));
+        WriteKnown<Memory::Write32>(kViRetraceCountAddr, g_vi.retraceCount);
+        WriteKnown<Memory::Write32>(kViPreRetraceCallback, g_vi.preRetraceCallback);
+        WriteKnown<Memory::Write32>(kViPostRetraceCallback, g_vi.postRetraceCallback);
         // Write PENDING frame buffer to guest memory so SDK code sees the queued value
-        Memory::Write32(kViNextFrameBufferAddr, g_vi.pendingNextFrameBuffer);
-        Memory::Write32(kViNextFrameBufferHwAddr, g_vi.pendingNextFrameBuffer);
+        WriteKnown<Memory::Write32>(kViNextFrameBufferAddr, g_vi.pendingNextFrameBuffer);
+        WriteKnown<Memory::Write32>(kViNextFrameBufferHwAddr, g_vi.pendingNextFrameBuffer);
     } catch (const ::Memory::AccessViolation& e) {
         LogMemoryError(RT_TAG_VI, "WriteGuestStateLocked", e);
     }
@@ -353,9 +363,8 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         }
         if (postCb) {
             // Guard: only invoke callback if sSystem is initialized
-            // The callback dereferences sSystem which must be non-null
-            uint32_t sSystemPtr = Memory::Read32(kEggSSystemAddr);
-            if (sSystemPtr != 0) {
+            // EGG's callback dereferences sSystem which must be non-null
+            if (!IsGuestSymbolKnown(kEggSSystemAddr) || Memory::Read32(kEggSSystemAddr) != 0) {
                 InvokeIndirectCpu(postCb, ctx);
             }
         }

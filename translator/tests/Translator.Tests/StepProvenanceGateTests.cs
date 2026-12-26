@@ -90,6 +90,12 @@ public sealed class StepProvenanceGateTests
         Assert.NotEmpty(record.Outputs);
         Assert.Contains(record.Inputs, input => input.Path == workspace.Project);
         Assert.Contains(record.Outputs, output => output.Path == StepProvenanceScenarios.KnownOutput(workspace, step));
+        if (step == StepProvenanceWorkspace.GenerateDataInit)
+        {
+            var symbols = Path.Combine(workspace.Root, "generated", "guest_symbols.inc");
+            Assert.Contains(record.Outputs, output => output.Path == symbols);
+            Assert.Contains("GUEST_SYMBOL(caller, 0x80004000u)", File.ReadAllText(symbols));
+        }
         Assert.Equal(workspace.StepArguments(step), record.Arguments);
         var recordBytes = File.ReadAllBytes(workspace.RecordPath(step));
         var outputs = StepProvenanceWorkspace.Capture(record.Outputs.Select(static output => output.Path));
@@ -212,10 +218,8 @@ public sealed class StepProvenanceInvalidationTests
             Assert.False(File.Exists(added), "the rerun prunes the stale blob it was invalidated by");
     }
 
-    // generate-data-init probes no optional file, so it has no such case.
     [Theory]
-    [InlineData(StepProvenanceWorkspace.TranslateMod)]
-    [InlineData(StepProvenanceWorkspace.EmitBuildShards)]
+    [MemberData(nameof(Steps))]
     public void CreatingAFileTheStepFoundMissingReruns(string step)
     {
         using var workspace = StepProvenanceWorkspace.Create();
@@ -314,7 +318,7 @@ public sealed class StepProvenanceSafetyTests
                 File.WriteAllText(Path.Combine(workspace.Root, "base.json"), "{ truncated");
                 break;
             case StepProvenanceWorkspace.GenerateDataInit:
-                File.WriteAllBytes(workspace.Dol, [0x00, 0x01, 0x02]);
+                File.AppendAllText(Path.Combine(workspace.Root, "MAP.txt"), "80004004 caller\n");
                 break;
             default:
                 File.WriteAllBytes(Path.Combine(workspace.Root, "generated", "base_translation_sources.bin"), [0x42, 0x42, 0x42, 0x42]);
@@ -341,8 +345,7 @@ public sealed class StepProvenanceSafetyTests
         const string step = StepProvenanceWorkspace.GenerateDataInit;
         StepProvenanceScenarios.RunAndRecord(workspace, step);
         // A stale record that no longer matches is gone even when the step dies before finishing.
-        File.AppendAllText(Path.Combine(workspace.Root, "MAP.txt"), "\n");
-        File.WriteAllBytes(workspace.Dol, [0x00]);
+        File.AppendAllText(Path.Combine(workspace.Root, "MAP.txt"), "80004004 caller\n");
         var run = workspace.RunStep(step);
         Assert.NotEqual(0, run.ExitCode);
         Assert.Contains($"[translator] {step} must run:", run.Error, StringComparison.Ordinal);

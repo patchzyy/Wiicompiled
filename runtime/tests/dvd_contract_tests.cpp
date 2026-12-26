@@ -60,6 +60,16 @@ void ReplacedRegistrationsTakeNoSpace() {
             "the last registration did not win");
 }
 
+void DiscReadsAllowOnlyFinalBlockPadding() {
+    using DvdReadContract::FitsDmaRead;
+    Require(FitsDmaRead(4, 32, 35), "rounded transfer rejected");
+    Require(FitsDmaRead(4, 31, 35), "exact transfer rejected");
+    Require(!FitsDmaRead(4, 64, 35), "read crossed into another block");
+    Require(!FitsDmaRead(36, 0, 35), "offset beyond end accepted");
+    Require(!FitsDmaRead(32, UINT32_MAX, 40), "wrapping read accepted");
+    Require(FitsDmaRead(0, UINT32_MAX, UINT32_MAX), "large file rejected");
+}
+
 void ContentPastTheAddressSpaceStillBoots() {
     std::vector<RegisteredFile> files;
     for (int i = 0; i < 8; ++i) {
@@ -163,6 +173,7 @@ int main() {
             ++failures;
         }
     };
+    run("disc read padding", DiscReadsAllowOnlyFinalBlockPadding);
     run("shared host file", SharedHostFileSharesOneExtent);
     run("replaced registrations", ReplacedRegistrationsTakeNoSpace);
     run("content past the address space", ContentPastTheAddressSpaceStillBoots);

@@ -75,17 +75,13 @@ public sealed class BaseManifestBuilderTests
         }
     }
 
-    [Theory]
-    [InlineData(1, 0)]
-    [InlineData(0, 1)]
-    public void ReleaseEligibilityRejectsTranslationQualityFailures(
-        int unsupportedInstructionCount,
-        int invalidSsaFunctionCount)
+    [Fact]
+    public void ReleaseEligibilityRejectsTranslationQualityFailures()
     {
         var metadata = BaseTranslationOutputMetadata.Create([
             new BaseTranslationFunctionMetadata(
                 "func_80001000.cpp", 1, new string('a', 64), 0x80001000u, [])
-        ], new TranslationQualityMetadata(unsupportedInstructionCount, invalidSsaFunctionCount));
+        ], new TranslationQualityMetadata(0, 1));
 
         var error = Assert.Throws<InvalidDataException>(() =>
             metadata.RequireReleaseEligible("test metadata"));

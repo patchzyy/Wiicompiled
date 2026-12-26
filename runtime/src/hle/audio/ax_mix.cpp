@@ -55,6 +55,8 @@ std::filesystem::path FindDspCoefficientRom() {
     throw std::runtime_error("Missing bundled Wii DSP coefficient ROM (dsp_coef.bin)");
 }
 
+bool g_dspInitialized = false;
+
 class AXWii {
 public:
     AXWii() {
@@ -71,8 +73,7 @@ public:
         RefreshMixMemoryMap();
         std::lock_guard<std::mutex> lock(m_mutex);
         m_mixWorkerEnabled = RuntimeConfigFile::AudioMixWorkerEnabled(true);
-        MarkDspInitialized();
-        ResetDspTaskGlobals();
+        g_dspInitialized = true;
         m_mailState = MailState::WaitingForCmdListSize;
         m_cmdListSize = 0;
         m_toDspBusy = false;
@@ -1463,62 +1464,33 @@ void Init() {
     Instance().Initialize();
 }
 
-void InitForAXOut(CpuContext* ctx) {
-    Init();
-    g_axTaskPtr = kAxDspTaskAddr;
-    Memory::Write32(g_axTaskPtr + 0x00u, 1);
-    Memory::Write32(g_axTaskPtr + 0x04u, 0);
-    Memory::Write32(g_axTaskPtr + 0x0cu, kAxIramMmemAddr);
-    Memory::Write32(g_axTaskPtr + 0x14u, 0);
-    Memory::Write32(g_axTaskPtr + 0x18u, kAxDramMmemAddr);
-    Memory::Write32(g_axTaskPtr + 0x1cu, kAxDramLength);
-    Memory::Write32(g_axTaskPtr + 0x20u, kAxDramDspAddr);
-    Memory::Write32(g_axTaskPtr + 0x28u, kAxInitCallback);
-    Memory::Write32(g_axTaskPtr + 0x2cu, kAxResumeCallback);
-    Memory::Write32(g_axTaskPtr + 0x30u, kAxDoneCallback);
-    Memory::Write32(g_axTaskPtr + 0x34u, kAxRequestCallback);
-    // __AXOutInitDSP's ucode length and DSP init/resume vectors, then its two flags.
-    (void)ctx;
-    Memory::Write32(g_axTaskPtr + 0x10u, Memory::Read16(GUEST_ADDRESS(AX::sDspIramLength)));
-    Memory::Write16(g_axTaskPtr + 0x24u, Memory::Read16(GUEST_ADDRESS(AX::sDspInitVector)));
-    Memory::Write16(g_axTaskPtr + 0x26u, Memory::Read16(GUEST_ADDRESS(AX::sDspResumeVector)));
-    Instance().ConfigureFromTask(g_axTaskPtr);
-    LinkSingleDspTask(g_axTaskPtr);
-    Memory::Write32(GUEST_ADDRESS(AX::sDspTaskReady), 1);
-    Memory::Write32(GUEST_ADDRESS(AX::sDspTaskDone), 0);
-}
-
 void Stop() {
     Instance().Stop();
 }
 
 uint32_t CheckInit() {
-    return ReadGuestU32OrZero(kDspInitializedAddr);
+    return g_dspInitialized ? 1u : 0u;
 }
 
-uint32_t AddTask(uint32_t taskPtr) {
-    if (taskPtr == 0) {
-        return 0;
-    }
-
-    MarkDspInitialized();
+void BootTask(uint32_t taskPtr) {
+    Init();
     Instance().ConfigureFromTask(taskPtr);
-    const uint32_t firstTask = ReadGuestU32OrZero(kDspFirstTaskAddr);
-    if (firstTask == 0) {
-        LinkSingleDspTask(taskPtr);
-    } else {
-        const uint32_t oldCurrent = ReadGuestU32OrZero(kDspCurrentTaskAddr);
-        Memory::TryWrite32(oldCurrent + 0x38u, taskPtr);
-        Memory::TryWrite32(taskPtr + 0x38u, 0);
-        Memory::TryWrite32(taskPtr + 0x3cu, oldCurrent);
-        Memory::TryWrite32(kDspCurrentTaskAddr, taskPtr);
+    g_axTaskPtr = taskPtr;
+    Memory::Write32(taskPtr + 0x00u, 1);
+    Memory::Write32(taskPtr + 0x08u, 1);
+    Memory::Write32(taskPtr + 0x38u, 0);
+    Memory::Write32(taskPtr + 0x3cu, 0);
+    InvokeAxTaskCallback(0x28u, true);
+}
+
+void AddTask(uint32_t taskPtr) {
+    if (g_axTaskPtr != 0 && g_axTaskPtr != taskPtr) {
+        // there is one mixer and no DSP core, so another program cannot run next to AX
+        RT_LOG(RT_TAG_AUDIO) << "DSPAddTask: ignored a second DSP task at 0x" << std::hex << taskPtr << std::dec
+                             << std::endl;
+        return;
     }
-    Memory::TryWrite32(taskPtr + 0x00u, 0);
-    Memory::TryWrite32(taskPtr + 0x08u, 1);
-    if (taskPtr == ReadGuestU32OrZero(kDspFirstTaskAddr)) {
-        AssertTask(taskPtr);
-    }
-    return taskPtr;
+    BootTask(taskPtr);
 }
 
 void SendMailToDSP(uint32_t mail) {
@@ -1540,9 +1512,6 @@ uint32_t ReadMailFromDSP() {
 uint32_t AssertTask(uint32_t taskPtr) {
     if (taskPtr != 0) {
         g_axTaskPtr = taskPtr;
-        Memory::TryWrite32(kDspAssertPendingAddr, 1);
-        Memory::TryWrite32(kDspAssertTaskAddr, taskPtr);
-        Memory::TryWrite32(kDspRunningTaskAddr, taskPtr);
         Memory::Write32(taskPtr, 1);
         Instance().QueueResumeCallback();
     }

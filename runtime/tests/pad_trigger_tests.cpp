@@ -31,10 +31,6 @@ bool InputBlocked() noexcept { return g_blocked; }
 void Apply(PADStatus*) noexcept {}
 }
 
-namespace MotionTrick {
-void Apply(PADStatus*) noexcept {}
-}
-
 BOOL PADInit() { return TRUE; }
 BOOL PADReset(u32) { return TRUE; }
 BOOL PADRecalibrate(u32) { return TRUE; }

@@ -101,7 +101,6 @@ internal static class Program
         if (installsRetro) retroDir = RetroRewindSource.ResolveRetroRewind6(retroDir!);
 
         var workspace = flags.GetValueOrDefault("workspace") ?? WorkspaceLocator.FindFrom(AppContext.BaseDirectory);
-        var releases = ProjectManifest.LoadAll(workspace);
         var assetsDir = Path.Combine(workspace, "Assets");
 
         reporter.Progress(InstallStages.Validate, "Checking prerequisites", 1);
@@ -110,6 +109,7 @@ internal static class Program
             throw new InvalidDataException(configError);
 
         using var assetsLease = await DiscTool.WaitForAssetsAsync(assetsDir, reporter, token);
+        var releases = ProjectManifest.LoadAll(workspace, flags.GetValueOrDefault("translator-bin"));
         ProjectManifest release;
         if (flags.TryGetValue("game", out var isoPath) && !string.IsNullOrEmpty(isoPath))
         {

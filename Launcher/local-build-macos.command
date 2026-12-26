@@ -112,8 +112,8 @@ fi
 rm -rf "$objc_probe_dir"
 
 assets="$workspace/Assets"; generated="$workspace/generated"
-functions="$generated/functions"; metadata="$generated/base_translation_output.json"; manifest_dir="$workspace/build/base"
-manifest="$manifest_dir/mkwii_base_manifest.json"; shards="$generated/build_shards"
+functions="$generated/functions"; metadata="$generated/base_translation_output.json"
+shards="$generated/build_shards"
 # Per-step skip records (translator --provenance-file); same layout as LocalBuild.ps1. They live
 # under generated/, so --force-clean-build discards them with everything else.
 step_provenance="$generated/step-provenance"
@@ -129,16 +129,11 @@ if [[ "$macos_arch" == x86_64 ]]; then
         fi
     done
 fi
-if [[ -n "$game" ]]; then "$script_dir/macos/extract-disc.command" --workspace "$workspace" --game "$game" --assets-dir "$assets" --nodtool "$nodtool"; fi
-assert_file "$assets/main.dol" 'extracted main.dol'; assert_file "$assets/StaticR.rel" 'extracted StaticR.rel'
-# The translation project is the one pinned to the extracted main.dol, which decides the region.
-project=$(mkw_resolve_project "$workspace" "$assets") || fail 'the extracted game cannot be translated'
-region=$(mkw_project_pin "$project" region); [[ -n "$region" ]] || fail "could not find the region of $project"
-
-if (( force_clean )); then
-    step force-clean 'Discarding translation and native build caches'
-    rm -rf "$generated" "$manifest_dir" "$native_build"
+if [[ -n "$game" ]]; then
+    "$script_dir/macos/extract-disc.command" --workspace "$workspace" --game "$game" --assets-dir "$assets" \
+        --nodtool "$nodtool" --translator-bin "$translator_bin" --cmake "$cmake_bin"
 fi
+assert_file "$assets/main.dol" 'extracted main.dol'
 
 if [[ -n "$translator_bin" ]]; then
     assert_file "$translator_bin" 'Translator.Cli executable'
@@ -152,19 +147,25 @@ else
     translator() { "$dotnet_bin" "$translator_dll" "$@"; }
 fi
 
-entry_point=$(awk '/^translation:/{inside=1} inside && /^[[:space:]]*-[[:space:]]*0[xX][0-9a-fA-F]+[[:space:]]*$/{gsub(/^[[:space:]]*-[[:space:]]*/, ""); print; exit}' "$project")
-[[ -n "$entry_point" ]] || fail 'could not find the translation entry point'
+mkw_resolve_project "$workspace" || fail 'the extracted game cannot be translated'
+manifest_dir=$(dirname "$base_manifest")
+if (( force_clean )); then
+    step force-clean 'Discarding translation and native build caches'
+    rm -rf "$generated" "$workspace/build/base" "$native_build"
+fi
+
 cpu=$(sysctl -n hw.ncpu); mem_gib=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 )); (( mem_gib < 1 )) && mem_gib=1
 if (( parallel > 0 )); then translator_threads=$parallel; translated_jobs=$parallel; global_jobs=$parallel
 else translator_threads=$(( cpu < 16 ? cpu : 16 )); translated_jobs=$(( cpu < mem_gib / 2 ? cpu : mem_gib / 2 )); (( translated_jobs < 1 )) && translated_jobs=1; global_jobs=$cpu; fi
 
 if (( builds_retro )); then
+    [[ -n "$mod_root" ]] || fail "$project has no retro-rewind profile"
     retro_root=$(cd "$retro_root" && pwd)
     if [[ ! -f "$retro_root/Binaries/Code.pul" && -f "$retro_root/RetroRewind6/Binaries/Code.pul" ]]; then
         retro_root="$retro_root/RetroRewind6"
     fi
     assert_file "$retro_root/Binaries/Code.pul" 'Retro Rewind Code.pul'
-    stage="$workspace/PulsarPacks/completed/RetroRewind/RetroRewind6/Binaries"
+    stage="$mod_root/Binaries"
     mkdir -p "$stage"
     if [[ ! "$retro_root/Binaries/Code.pul" -ef "$stage/Code.pul" ]]; then
         cp -f "$retro_root/Binaries/Code.pul" "$stage/Code.pul"
@@ -172,9 +173,11 @@ if (( builds_retro )); then
 fi
 
 translation_provenance="$generated/translation-provenance.json"
-translation_fingerprint=$(mkw_translation_identity "$workspace" "${translator_bin:-$(dirname "${translator_dll:-}")}" "$script_dir/local-build-macos.command")
+translation_fingerprint=$(mkw_translation_identity "$workspace" "${translator_bin:-$(dirname "${translator_dll:-}")}" "$script_dir/local-build-macos.command" "${project%/recomp.yml}")
 reuse_base=0
-if [[ "$(mkw_read_identity "$translation_provenance" TranslationFingerprint)" == "$translation_fingerprint" && -f "$metadata" && -f "$manifest" ]]; then
+if [[ "$(mkw_read_identity "$translation_provenance" TranslationFingerprint)" == "$translation_fingerprint" \
+      && -f "$metadata" && -f "$generated/base_translation_sources.bin" \
+      && ( -z "$mod_root" || -f "$base_manifest" ) ]]; then
     reuse_base=1
 fi
 if (( reuse_base && builds_retro )); then
@@ -191,19 +194,22 @@ fuse_build_shards=0; if (( ! reuse_base && ! builds_retro )); then fuse_build_sh
 if (( reuse_base )); then
     step reuse-base-translation 'Reusing the completed base translation'
 else
-    rm -f "$translation_provenance" "$step_provenance/emit-build-shards.json"; mkdir -p "$functions" "$manifest_dir"
-    args=(translate-recursive "$entry_point" --project "$project" --outdir "$functions" --output-metadata "$metadata" --production-source-bundle "$generated/base_translation_sources.bin" --no-function-files --prune-stale --threads "$translator_threads")
+    rm -f "$translation_provenance" "$step_provenance/emit-build-shards.json"; mkdir -p "$functions"
+    args=(translate-recursive --project "$project" --outdir "$functions" --output-metadata "$metadata" --production-source-bundle "$generated/base_translation_sources.bin" --no-function-files --prune-stale --threads "$translator_threads")
     if (( fuse_build_shards )); then args+=(--emit-build-shards "$shards" --native-source-dir "$workspace/runtime/src"); fi
     step translate-base 'Translating the user-owned base game'
     translator "${args[@]}"
-    step emit-base-manifest 'Creating the local base translation manifest'
-    translator emit-base-manifest --project "$project" --out "$manifest_dir" --functions-dir "$functions" --translation-output-metadata "$metadata" --region "$region"
+    if [[ -n "$mod_root" ]]; then
+        mkdir -p "$manifest_dir"
+        step emit-base-manifest 'Creating the local base translation manifest'
+        translator emit-base-manifest --project "$project" --out "$manifest_dir" --functions-dir "$functions" --translation-output-metadata "$metadata" --region "$region"
+    fi
     mkw_write_identity "$translation_provenance" TranslationFingerprint "$translation_fingerprint"
 fi
 mkdir -p "$step_provenance"
 if (( builds_retro )); then
-    mod_out="$workspace/build/mods/retro_rewind_full_cpp"; args=(translate-mod --project "$project" --profile retro-rewind --base-manifest "$manifest" --base-translation-output-metadata "$metadata" --code-pul "$retro_root/Binaries/Code.pul" --mod-root "$retro_root" --mod-name 'Retro Rewind' --region "$region" --out "$mod_out" --prefer-cached-inputs --emit-cpp --threads "$translator_threads" --provenance-file "$step_provenance/translate-mod.json")
-    if (( skip_retro_wfc )); then args+=(--skip-retro-wfc); else payload_file=$(mkw_retro_wfc_payload_file "$project") || fail "$project pins no Retro-WFC payload"; offline_payload="$retro_wfc/$payload_file"; assert_file "$offline_payload" 'Offline Retro-WFC payload'; args+=(--retro-wfc-payload "$offline_payload"); fi
+    args=(translate-mod --project "$project" --profile retro-rewind --base-manifest "$base_manifest" --base-translation-output-metadata "$metadata" --code-pul "$retro_root/Binaries/Code.pul" --mod-root "$retro_root" --mod-name 'Retro Rewind' --region "$region" --out "$mod_out" --prefer-cached-inputs --emit-cpp --threads "$translator_threads" --provenance-file "$step_provenance/translate-mod.json")
+    if (( skip_retro_wfc )); then args+=(--skip-retro-wfc); else payload_file=$(mkw_retro_wfc_payload_file) || fail "$project pins no Retro-WFC payload"; offline_payload="$retro_wfc/$payload_file"; assert_file "$offline_payload" 'Offline Retro-WFC payload'; args+=(--retro-wfc-payload "$offline_payload"); fi
     step translate-mod 'Translating Retro Rewind'; translator "${args[@]}"
 fi
 step generate-data-init 'Generating local game data initialization'; translator generate-data-init --project "$project" --provenance-file "$step_provenance/generate-data-init.json"
@@ -238,7 +244,7 @@ write_build_record() {
   "Profile": "$2",
   "BuiltUtc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "DolSha256": "$(mkw_sha256 "$assets/main.dol")",
-  "RelSha256": "$(mkw_sha256 "$assets/StaticR.rel")",
+  "RelSha256": "$rel_sha",
   "CodePulSha256": $code_pul_sha,
   "Compiler": "$(clang++ --version | head -1)"
 }

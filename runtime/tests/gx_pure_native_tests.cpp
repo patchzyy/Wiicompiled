@@ -25,7 +25,7 @@
 #include "gx_texture_binding_support/guest_memory.h"
 
 #include <bit>
-#include <utility>
+#include <string_view>
 
 // Everything outside the GX natives, the worker and the frame begin.
 HleGxState g_hleGxState{};
@@ -37,14 +37,12 @@ void GxWorkerReplayFifoWrite(uint32_t, uint32_t) {}
 void GxWorkerReplayFifoBurst(const uint8_t*, uint32_t) {}
 void InvalidateEfbCopyDestinationsForRange(uint32_t, uint32_t) {}
 extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t, uint32_t) {}
-void AssertMkwOffscreenScreenBypass() {}
 void UpdateMkwDynamicAspectSurface(uint32_t, uint32_t) {}
 void VI_HLE_PollRetrace(CpuContext*) {}
 void Audio_HLE_PollDeferred() {}
 extern "C" void OS_HLE_ProcessAlarmsDeferred(int) {}
 bool Fiber::GuestFiberManager::IsInitialized() { return false; }
 void NandCommit::WaitForPendingCommits() noexcept {}
-void FriendCodeKeyboard::HandleEvents(const AuroraEvent*) noexcept {}
 void SteamInputLayout::HandleEvents(const AuroraEvent*) {}
 void SteamInputLayout::Release() noexcept {}
 void settings_overlay::HandleEvents(const AuroraEvent*) noexcept {}
@@ -79,8 +77,6 @@ void aurora_end_frame_gx(AuroraImguiFrame*) {}
 void aurora_release_imgui_frame(AuroraImguiFrame*) {}
 
 namespace {
-constexpr uint32_t kGxBegin = 0x8016D000;
-constexpr uint32_t kGxEnd = 0x80174000;
 constexpr uint32_t kStaleSp = 0x80101000;
 constexpr uint32_t kSavedGprs = kStaleSp - 18 * 4;
 constexpr uint32_t kMatrix = 0x80110000;
@@ -98,23 +94,17 @@ struct PureNative {
     void (*invoke)(CpuContext*);
 };
 
-template <uint32_t Address>
-constexpr PureNative PureNativeAt() {
-    using Native = KnownTypedNativeCpuCall<Address>;
-    if constexpr (IsPureTypedNativeCpuCall<Native>::value) {
-        return {Address, &Native::Invoke};
-    } else {
-        return {};
-    }
-}
-
-// Reads the catalog itself, so natives added to it later are covered too.
-template <size_t... I>
-std::vector<PureNative> PureGxNatives(std::index_sequence<I...>) {
-    static constexpr PureNative kCatalog[] = {PureNativeAt<kGxBegin + static_cast<uint32_t>(I) * 4>()...};
+std::vector<PureNative> PureGxNatives() {
     std::vector<PureNative> natives;
-    std::copy_if(std::begin(kCatalog), std::end(kCatalog), std::back_inserter(natives),
-                 [](const PureNative& native) { return native.invoke != nullptr; });
+    auto add = [&]<GuestSymbolName Name, uint32_t Address>() {
+        using Native = KnownTypedNativeCpuCall<Address>;
+        if constexpr (std::string_view(Name.text).starts_with("GX::") && IsPureTypedNativeCpuCall<Native>::value) {
+            natives.push_back({Address, &Native::Invoke});
+        }
+    };
+#define GUEST_SYMBOL(name, value) add.operator()<#name, value>();
+#include "generated/guest_symbols.inc"
+#undef GUEST_SYMBOL
     return natives;
 }
 } // namespace
@@ -191,7 +181,7 @@ protected:
 };
 
 TEST_F(GxPureNativeTest, FirstCallOfAFrameKeepsTheCallersSavedGprs) {
-    const auto natives = PureGxNatives(std::make_index_sequence<(kGxEnd - kGxBegin) / 4>{});
+    const auto natives = PureGxNatives();
     ASSERT_FALSE(natives.empty());
     for (const bool presentable : {true, false}) {
         g_presentable = presentable;

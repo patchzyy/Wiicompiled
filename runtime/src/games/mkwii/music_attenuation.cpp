@@ -1,5 +1,6 @@
 #include "music_attenuation.h"
 #include "guest_abi/guest_symbols.h"
+#include "hle_stubs.h"
 
 #include "memory.h"
 
@@ -594,3 +595,11 @@ void SetSoundPlayerVolume(uint32_t soundPlayer, float requestedVolume) {
 }
 
 } // namespace MusicAttenuation
+
+extern "C" void SoundPlayerSetVolume(uint32_t soundPlayer, float volume)
+{
+    MusicAttenuation::SetSoundPlayerVolume(soundPlayer, volume);
+}
+
+PPC_NATIVE_OVERRIDE_VOID(nw4r::snd::SoundPlayer::SetVolume, SoundPlayerSetVolume,
+              (uint32_t soundPlayer, float volume), (soundPlayer, volume));

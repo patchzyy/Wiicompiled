@@ -180,7 +180,8 @@ mkdir -p "$appdir/native-prebuilt"
 cp -a "$native_prebuilt_dir/." "$appdir/native-prebuilt/"
 
 echo "Staging the bundled workspace snapshot..."
-for dir in runtime aurora-main projects; do
+mkdir -p "$appdir/workspace/projects"
+for dir in runtime aurora-main projects/mkwii projects/mkwii-ntsc-j projects/mkwii-ntsc-u; do
     cp -r "$workspace/$dir" "$appdir/workspace/$dir"
 done
 # Ship source bytes, never submodule checkout pointers or embedded Git databases.
@@ -192,7 +193,7 @@ find "$appdir/workspace" -name .git -prune -exec rm -rf {} +
 # is a plain developer build directory.
 find "$appdir/workspace/aurora-main/extern" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
 rm -rf "$appdir/workspace/runtime/build"
-cp "$workspace/Launcher/local-build.sh" "$workspace/Launcher/build-cache.sh" "$appdir/workspace/Launcher/"
+cp "$workspace/Launcher/local-build.sh" "$workspace/Launcher/build-cache.sh" "$workspace/Launcher/ProjectInfo.cmake" "$appdir/workspace/Launcher/"
 
 # The translation identity (build-cache.sh) covers the runtime's native registrations through this
 # index, so it is extracted from exactly the bundled runtime sources.

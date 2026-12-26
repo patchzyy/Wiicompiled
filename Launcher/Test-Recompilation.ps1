@@ -54,11 +54,11 @@ foreach ($relative in $sourceFiles | Sort-Object -Unique) {
     Copy-Item -LiteralPath (Join-Path $repoRoot $relative) -Destination $destination
 }
 
-# One synthetic text section: li r3,40; addi r3,r3,2; nop; blr.
+# load the boot registers, return 42.
 # Guest functions the runtime calls directly resolve through the registry at run time, so the
 # product links without any game code.
 [uint32]$entry = 0x80001000L
-$textSize = 0x10
+$textSize = 0x18
 $dataOffset = 0x100 + $textSize
 $dol = [byte[]]::new($dataOffset + 4)
 function Write-BigEndian32([int]$Offset, [uint32]$Value) {
@@ -76,47 +76,36 @@ Write-BigEndian32 0xAC 4           # data[0] length
 Write-BigEndian32 0xD8 0x80601000L # BSS address
 Write-BigEndian32 0xDC 32          # BSS length
 Write-BigEndian32 0xE0 $entry      # entry point
-Write-BigEndian32 0x100 0x38600028 # li r3,40
-Write-BigEndian32 0x104 0x38630002 # addi r3,r3,2
-Write-BigEndian32 0x108 0x60000000 # nop
-Write-BigEndian32 0x10C 0x4E800020 # blr
+Write-BigEndian32 0x100 0x3C208070 # lis r1,0x8070
+Write-BigEndian32 0x104 0x3C408060 # lis r2,0x8060
+Write-BigEndian32 0x108 0x3DA08060 # lis r13,0x8060
+Write-BigEndian32 0x10C 0x38600028 # li r3,40
+Write-BigEndian32 0x110 0x38630002 # addi r3,r3,2
+Write-BigEndian32 0x114 0x4E800020 # blr
 Write-BigEndian32 $dataOffset 0x12345678
-[IO.File]::WriteAllBytes((Join-Path $stage 'synthetic.dol'), $dol)
-$entryPoints = '0x{0:X8}' -f $entry
-$functionMap = '{0:X8} func_{0:X8}' -f $entry
-[IO.File]::WriteAllText((Join-Path $stage 'synthetic-functions.txt'), $functionMap)
-$manifest = Join-Path $stage 'recomp.yml'
+$assets = Join-Path $stage 'Assets'
+$project = Join-Path $stage 'projects/ci-synthetic-dol'
+[IO.Directory]::CreateDirectory($assets) | Out-Null
+[IO.Directory]::CreateDirectory($project) | Out-Null
+$dolPath = Join-Path $assets 'main.dol'
+[IO.File]::WriteAllBytes($dolPath, $dol)
+[IO.File]::WriteAllText((Join-Path $project 'MAP.txt'), ('{0:X8} start' -f $entry))
+$manifest = Join-Path $project 'recomp.yml'
 [IO.File]::WriteAllText($manifest, @"
-schema_version: 1
-workspace_root: .
-project:
-  id: ci-synthetic-dol
-  display_name: CI Synthetic DOL
-memory:
-  base: 0x80000000
-  size: 0x01800000
-  sda_base: 0x80600000
-  sda2_base: 0x80600000
-inputs:
-  dol:
-    path: synthetic.dol
-translation:
-  entry_points: [$entryPoints]
-  function_map:
-    path: synthetic-functions.txt
-  allow_unsupported_instructions: false
-runtime:
-  native_abi_directories: []
-  native_registration_root: runtime/src
-output:
-  root: generated
+name: CI Synthetic DOL
+game_id: TEST01
+dol_sha256: $(Get-MkwFileSha256 $dolPath)
 "@)
 
 $translatorProject = Join-Path $repoRoot 'translator/src/Translator.Cli/Translator.Cli.csproj'
 Invoke-Checked $dotnet @('build', $translatorProject, '-c', 'Release', '--disable-build-servers') 'Building the translator'
 $translator = Join-Path $repoRoot 'translator/src/Translator.Cli/bin/Release/net8.0/Translator.Cli.dll'
+$info = Resolve-ProjectForAssets ([IO.Path]::ChangeExtension($translator, '.exe')) $stage $assets
+if ($info.id -ne 'ci-synthetic-dol' -or $info.entryPoint -ne ('0x{0:X8}' -f $entry) -or $info.rels.Count -ne 0) {
+    throw 'The DOL-only project was not resolved correctly.'
+}
 $metadata = Join-Path $stage 'generated/base_translation_output.json'
-Invoke-Checked $dotnet @($translator, 'translate-recursive', '0x80001000', '--project', $manifest,
+Invoke-Checked $dotnet @($translator, 'translate-recursive', '--project', $manifest,
     '--output-metadata', $metadata, '--threads', "$Parallel") `
     'Translating the synthetic DOL'
 # Function-map seeds can be skipped by discovery; do not accept a partial fixture.
@@ -127,6 +116,7 @@ foreach ($address in @($entry)) {
     }
 }
 Invoke-Checked $dotnet @($translator, 'generate-data-init', '--project', $manifest) 'Generating synthetic data and runtime configuration'
+Assert-File (Join-Path $stage 'generated/guest_symbols.inc') 'Generated guest symbol bindings'
 Invoke-Checked $dotnet @($translator, 'emit-build-shards', '--project', $manifest) 'Emitting the production build graph'
 
 $nativeBuild = Join-Path $stage 'native-build'
@@ -137,7 +127,7 @@ try {
         -Ninja $ninja -CCompiler (Join-Path $compilerBin 'x86_64-w64-mingw32-clang.exe') `
         -CxxCompiler (Join-Path $compilerBin 'x86_64-w64-mingw32-clang++.exe') `
         -ResourceCompiler (Join-Path $compilerBin 'x86_64-w64-mingw32-windres.exe') `
-        -DependenciesDirectory $dependencies -AdditionalArguments @('-DMKW_BUILD_PRODUCTS=ON', "-DMKW_X86_CPU_PROFILE=$X86CpuProfile")
+        -DependenciesDirectory $dependencies -AdditionalArguments @('-DMKW_BUILD_PRODUCTS=ON', '-DMKW_BUILD_PLATFORM_TESTS=OFF', "-DMKW_X86_CPU_PROFILE=$X86CpuProfile")
     Invoke-Checked $cmake $configure 'Configuring the production Windows runtime' `
         -WaitForProcessTree $false
     Invoke-Checked $cmake @('--build', $nativeBuild, '--target', 'WiiCompiled', '--parallel', "$Parallel") `

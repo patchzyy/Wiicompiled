@@ -1,0 +1,112 @@
+#include "../src/hle/gx/gx_interrupts.h"
+#include "abi_bridge.h"
+#include "memory_slow_test_support.h"
+
+#include <dolphin/gx/GXManage.h>
+
+#include <array>
+#include <cstdlib>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace {
+constexpr uint32_t kHandlers = 0x80003040u;
+constexpr uint32_t kContext = 0x80005000u;
+constexpr uint32_t kTokenHandler = 0x80006000u;
+constexpr uint32_t kFinishHandler = 0x80006004u;
+std::array<uint8_t, Memory::kMem1Size> g_memory{};
+GXDrawDoneCallback g_drawDone = nullptr;
+using Events = std::vector<std::optional<uint16_t>>;
+Events g_calls;
+
+void Require(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+void Token(CpuContext* cpu) {
+    Require(cpu->gpr[3] == 0x12 && cpu->gpr[4] == kContext, "wrong token interrupt arguments");
+    const auto pe = Memory::Read32(GUEST_ADDRESS(GX::sPeRegs));
+    g_calls.push_back(Memory::Read16(pe + 0x0E));
+}
+
+void Finish(CpuContext* cpu) {
+    Require(cpu->gpr[3] == 0x13 && cpu->gpr[4] == kContext, "wrong finish interrupt arguments");
+    g_calls.push_back(std::nullopt);
+}
+} // namespace
+
+GXDrawDoneCallback GXSetDrawDoneCallback(GXDrawDoneCallback callback) {
+    return std::exchange(g_drawDone, callback);
+}
+
+const TranslatedFunctionInfo* TranslatedFunctionRegistry::FindByAddressPtrSlow(uint32_t address) {
+    static const TranslatedFunctionInfo token{.address = kTokenHandler, .rawCpuInvoker = Token};
+    static const TranslatedFunctionInfo finish{.address = kFinishHandler, .rawCpuInvoker = Finish};
+    if (address == kTokenHandler) return &token;
+    if (address == kFinishHandler) return &finish;
+    return nullptr;
+}
+
+CpuContext& GetPersistentCpuContext() {
+    static CpuContext cpu{};
+    return cpu;
+}
+uint32_t FilterScnRendererPathMaskOption(uint32_t mask) noexcept { return mask; }
+void RuntimeCrash::FatalMissingGuestTarget(uint32_t, CpuContext*) noexcept { std::abort(); }
+
+bool Memory::Contains(uint32_t address, size_t length) {
+    const auto offset = address - kMem1CachedBase;
+    return offset < g_memory.size() && length <= g_memory.size() - offset;
+}
+
+uint8_t* Memory::GetPointer(uint32_t address, size_t length) {
+    Require(Contains(address, length), "unmapped guest address");
+    return g_memory.data() + (address - kMem1CachedBase);
+}
+
+uint16_t MemoryInline::Read16Slow(uint32_t addr) { return BigEndian::Read16(Memory::GetPointer(addr, 2)); }
+uint32_t MemoryInline::Read32Slow(uint32_t addr) { return BigEndian::Read32(Memory::GetPointer(addr, 4)); }
+void MemoryInline::Write16Slow(uint32_t addr, uint16_t value) { BigEndian::Write16(Memory::GetPointer(addr, 2), value); }
+void MemoryInline::Write32Slow(uint32_t addr, uint32_t value) { BigEndian::Write32(Memory::GetPointer(addr, 4), value); }
+
+int main() {
+    try {
+        CpuContext cpu{};
+        GxInterrupts::Init();
+        Require(g_drawDone && !GxInterrupts::Process(&cpu), "expected an idle queue and a draw-done callback");
+
+        GxInterrupts::PostToken(1);
+        g_drawDone();
+        GxInterrupts::Process(&cpu);
+        Require(g_calls.empty() && !GxInterrupts::Process(&cpu), "unhandled interrupts were not discarded");
+
+        Memory::Write32(0x800000D4u, kContext);
+        Memory::Write32(kHandlers + 4 * 0x12, kTokenHandler);
+        Memory::Write32(kHandlers + 4 * 0x13, kFinishHandler);
+        GxInterrupts::PostToken(0xABCD);
+        g_drawDone();
+        GxInterrupts::PostToken(0);
+        Require(GxInterrupts::Process(&cpu), "pending interrupts were missed");
+        Require(g_calls == Events{0xABCD, std::nullopt, 0}, "wrong tokens or interrupt order");
+        Require(!GxInterrupts::Process(&cpu), "queue was not drained");
+
+        g_calls.clear();
+        GxInterrupts::PostToken(7);
+        GxInterrupts::FinishDraw();
+        Require(g_calls == Events{7, std::nullopt}, "expected one finish after the token");
+        Require(!GxInterrupts::Process(&cpu), "synthesized finish still pending");
+
+        g_calls.clear();
+        g_drawDone();
+        GxInterrupts::PostToken(8);
+        GxInterrupts::FinishDraw();
+        Require(g_calls == Events{std::nullopt, 8}, "queued finish was lost, repeated or reordered");
+        Require(!GxInterrupts::Process(&cpu), "queued finish still pending");
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

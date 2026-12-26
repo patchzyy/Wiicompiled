@@ -21,7 +21,7 @@ public sealed class RiivolutionProfileConfigTests
                 "          choice: 1",
                 "        - option: Extra");
 
-            var profile = TranslationProjectConfig.Load(projectPath).Profiles["retro-rewind"];
+            var profile = TranslationProjectConfig.Parse(projectPath).Profiles["retro-rewind"];
 
             Assert.NotNull(profile.Riivolution);
             Assert.Equal("xml/RetroRewind6.xml", profile.Riivolution!.Xml);
@@ -43,7 +43,7 @@ public sealed class RiivolutionProfileConfigTests
         try
         {
             var projectPath = WriteProject(root);
-            Assert.Null(TranslationProjectConfig.Load(projectPath).Profiles["retro-rewind"].Riivolution);
+            Assert.Null(TranslationProjectConfig.Parse(projectPath).Profiles["retro-rewind"].Riivolution);
         }
         finally
         {
@@ -64,7 +64,7 @@ public sealed class RiivolutionProfileConfigTests
                 "        - option: Pack",
                 "          choice: 1");
 
-            var error = Assert.Throws<InvalidDataException>(() => TranslationProjectConfig.Load(projectPath));
+            var error = Assert.Throws<InvalidDataException>(() => TranslationProjectConfig.Parse(projectPath));
             Assert.Contains("profiles.retro-rewind.riivolution.xml", error.Message, StringComparison.Ordinal);
         }
         finally
@@ -87,7 +87,7 @@ public sealed class RiivolutionProfileConfigTests
                 "        - section: Retro Rewind",
                 "          choice: 1");
 
-            var error = Assert.Throws<InvalidDataException>(() => TranslationProjectConfig.Load(projectPath));
+            var error = Assert.Throws<InvalidDataException>(() => TranslationProjectConfig.Parse(projectPath));
             Assert.Contains("riivolution.options[0].option", error.Message, StringComparison.Ordinal);
         }
         finally
@@ -98,26 +98,14 @@ public sealed class RiivolutionProfileConfigTests
 
     private static string WriteProject(string root, params string[] profileLines)
     {
-        File.WriteAllBytes(Path.Combine(root, "main.dol"), new byte[0x100]);
         var lines = new List<string>
         {
-            "schema_version: 1",
-            "workspace_root: .",
-            "",
-            "project:",
-            "  id: riivolution-test",
-            "",
-            "inputs:",
-            "  dol:",
-            "    path: main.dol",
-            "",
-            "translation:",
-            "  entry_points:",
-            "    - 0x80001000",
-            "",
+            "name: Riivolution Test",
+            "game_id: TESP01",
+            $"dol_sha256: {new string('a', 64)}",
             "profiles:",
             "  retro-rewind:",
-            "    enabled: true",
+            "    mod_root: pack",
         };
         lines.AddRange(profileLines);
 

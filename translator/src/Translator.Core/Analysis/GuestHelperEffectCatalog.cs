@@ -31,7 +31,8 @@ public static class GuestHelperEffectCatalog
     private static readonly FrozenSet<string> ContextHelpers = new[]
     {
         "PPC_Stwcx", "PPC_Mcrxr", "PPC_Mcrfs", "PPC_ReadSpr", "PPC_WriteSpr",
-        "PPC_Lswi", "PPC_Lswx", "PPC_Stswi", "PPC_Stswx", "OSSystemCall"
+        "PPC_Lswi", "PPC_Lswx", "PPC_Stswi", "PPC_Stswx", "OSSystemCall",
+        PollLoops.ServiceHelper
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     internal static bool RequiresMaterializedContext(string target) => ContextHelpers.Contains(target);
@@ -137,6 +138,10 @@ public static class GuestHelperEffectCatalog
         foreach (var helper in FpscrAndGqrHelpers) entries.Add(helper, NoEffect);
         entries.Add("PPC_GetCarry", CarryRead);
         entries.Add("OSSystemCall", SystemCallBoundary);
+        // guest callbacks run on a copy of the registers, with their frames below the caller's r1
+        entries.Add(PollLoops.ServiceHelper, new GuestHelperEffect(
+            GprReadMask: 1u << 1,
+            BoundaryFlags: GuestCallBoundaryFlags.InvokesGuestCode | GuestCallBoundaryFlags.CanSwitchThreads));
         entries.Add("PPC_Lswx", UnboundedStringLoad);
         entries.Add("PPC_Stswx", UnboundedStringStore);
         entries.Add("PPC_Stwcx", ConditionalStore);

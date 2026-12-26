@@ -7861,7 +7861,7 @@
 801a6c94 OS::NotifyPreLink
 801a6c98 OS::NotifyPostLink
 801a6c9c Relocate
-801a6f5c Link
+801a6f5c OS::__Link
 801a723c OS::Link
 801a7244 OS::__ModuleInit
 801a725c OS::InitMessageQueue
@@ -10782,6 +10782,10 @@
 803823fc IPC::sArenaLo
 80382400 IPC::sArenaHi
 80382404 ISFS::sHeapHandle
+80382408 GX::sPiRegs
+8038240c GX::sCpRegs
+80382410 GX::sPeRegs
+80382414 GX::sMemRegs
 80382430 GX::sFifoWrapped
 80382440 GX::sFifoThreadQueue
 80382444 GX::sCurrentThread
@@ -10793,9 +10797,9 @@
 803824e8 OS::sExceptionTable
 80382520 OS::sAlarmQueue
 80382578 OS::sInterruptHandlerTable
-80382598 OS::sRunQueueBits
+80382598 OS::sReschedule
 8038259c OS::sRunQueueHint
-803825a0 OS::sReschedule
+803825a0 OS::sRunQueueBits
 803825b4 STM::sInitialized
 803825b8 STM::sImmediateHandle
 803825bc STM::sEventHookHandle

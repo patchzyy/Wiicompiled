@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text.Json;
 using Translator.Cli.Configuration;
+using Translator.Core.Loading;
 using Translator.Core.Mods;
 using Translator.Core.Parsing.Kamek;
 
@@ -25,7 +26,8 @@ internal sealed class StepProvenanceWorkspace : IDisposable
 
     public string Root { get; }
     public string Project => Path.Combine(Root, "recomp.yml");
-    public string Dol => Path.Combine(Root, "main.dol");
+    public string Dol => Path.Combine(Root, "Assets", "main.dol");
+    public string CodePul => Path.Combine(Root, "mod", "Binaries", "Code.pul");
     public string Rel => Path.Combine(Root, "empty.rel");
     public string ProvenanceDirectory => Path.Combine(Root, "generated", "step-provenance");
     public string ModOutput => Path.Combine(Root, "build", "mods", "mod_cpp");
@@ -79,7 +81,8 @@ internal sealed class StepProvenanceWorkspace : IDisposable
                 "translate-mod", "--project", Project, "--profile", "mod",
                 "--base-manifest", Path.Combine(Root, "base.json"),
                 "--base-translation-output-metadata", Path.Combine(Root, "generated", "base_translation_output.json"),
-                "--code-pul", Path.Combine(Root, "Code.pul"), "--mod-root", Path.Combine(Root, "mod"),
+                "--code-pul", CodePul, "--mod-root", Path.Combine(Root, "mod"),
+                "--module-guest-base", $"0x{Module:X8}",
                 "--mod-name", "Provenance Test", "--region", "P", "--out", ModOutput,
                 "--prefer-cached-inputs", "--emit-cpp", "--threads", threads, "--skip-retro-wfc"
             },
@@ -125,9 +128,9 @@ internal sealed class StepProvenanceWorkspace : IDisposable
 
     private void WriteSources()
     {
-        Directory.CreateDirectory(Root);
+        Directory.CreateDirectory(Path.Combine(Root, "Assets"));
         // Caller + 24 holds a real instruction so the hook's continuation has somewhere to resume.
-        uint[] caller = [0x60000000u, 0x38630001u, 0x38630001u, 0x38630001u,
+        uint[] caller = [0x60000000u, 0x3C208001u, 0x3C408000u, 0x3DA08000u,
             0x38630001u, 0x38630001u, 0x38630002u, 0x4E800020u];
         var baseWords = Enumerable.Repeat(0x4E800020u, 8).ToArray();
         caller.CopyTo(baseWords, 0);
@@ -142,20 +145,19 @@ internal sealed class StepProvenanceWorkspace : IDisposable
         File.WriteAllBytes(Path.Combine(Root, "base.bin"), baseBytes);
         // translate-mod needs a REL; this one has no code and no relocations.
         File.WriteAllBytes(Rel, new byte[0x48]);
-        File.WriteAllText(Path.Combine(Root, "MAP.txt"), $"{Caller:X8} caller\n");
+        File.WriteAllLines(Path.Combine(Root, "MAP.txt"), [$"{Caller:X8} caller", .. GuestSaveRestoreThunkTestDefaults.MapLines]);
 
-        var manifest = new BaseManifest("synthetic", 1, "TEST01", "P", "", 0,
+        var manifest = new BaseManifest("synthetic", 1, "TESP01", "P", "", 0,
             [new BaseSectionMetadata(".text", "main.dol", Caller, Caller + (uint)baseBytes.Length, true, false, "base.bin", 0)],
             [new BaseFunctionRangeMetadata(Caller, Caller + 32, "caller", ".text", 0, "synthetic", ["Executable"])],
             "ranges.json");
         File.WriteAllText(Path.Combine(Root, "base.json"), JsonSerializer.Serialize(manifest));
 
         Directory.CreateDirectory(Path.Combine(Root, "runtime", "src", "hle"));
-        File.WriteAllText(Path.Combine(Root, "runtime", "src", "hle", "stub.cpp"), "// native sources the runtime scan reads\nint stub() { return 0; }\n");
+        File.WriteAllText(Path.Combine(Root, "runtime", "src", "hle", "stub.cpp"),
+            "auto stub() { return GUEST_ADDRESS(caller); }\n");
         File.WriteAllText(Path.Combine(Root, "runtime", "src", "notes.txt"), "not a native source\n");
         Directory.CreateDirectory(Path.Combine(Root, "runtime", "include", "guest_abi"));
-        File.WriteAllText(Path.Combine(Root, "runtime", "include", "guest_abi", "guest_versions.inc"),
-            "// one regional range\nMKW_REGION_RANGE(NtscU, 80000000, 8001FFFF, +0x0)\n");
         Directory.CreateDirectory(Path.Combine(Root, "mod", "files"));
         File.WriteAllText(Path.Combine(Root, "mod", "files", "readme.txt"), "pack contents\n");
 
@@ -172,43 +174,22 @@ internal sealed class StepProvenanceWorkspace : IDisposable
         WriteWord(pul, 24, (uint)pul.Length);
         code.CopyTo(pul, KamekChunk.HeaderSize);
         commandBytes.CopyTo(pul, KamekChunk.HeaderSize + code.Length);
-        File.WriteAllBytes(Path.Combine(Root, "Code.pul"), pul);
+        Directory.CreateDirectory(Path.GetDirectoryName(CodePul)!);
+        File.WriteAllBytes(CodePul, pul);
 
         File.WriteAllText(Project, $"""
-            schema_version: 1
-            project:
-              id: provenance-test
-            memory:
-              base: 0x80000000
-              size: 0x00020000
-              sda_base: 0x80002000
-              sda2_base: 0x80003000
-            inputs:
-              dol:
-                path: main.dol
-              rel:
-                path: empty.rel
-                load_address: 0x80008000
-            translation:
-              entry_points:
-                - 0x{Caller:X8}
-              function_map:
-                path: MAP.txt
-            runtime:
-              native_registration_root: runtime/src
-              native_abi_directories:
-                - runtime/src/hle
-            output:
-              root: generated
+            name: Provenance Test
+            game_id: TESP01
+            dol_sha256: {ChecksumUtilities.Sha256HexOfFile(Dol)}
+            rels:
+              - path: empty.rel
+                sha256: {ChecksumUtilities.Sha256HexOfFile(Rel)}
+                address: 0x80008000
             profiles:
               mod:
-                enabled: true
-                code_pul: Code.pul
                 mod_root: mod
-                region: P
-                module_guest_base: 0x{Module:X8}
                 module_link_base: 0x{Module:X8}
-                output: build/mods/mod_cpp
+
             """);
     }
 

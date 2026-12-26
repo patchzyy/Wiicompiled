@@ -29,38 +29,20 @@ internal static partial class SelfTests
 
     private static readonly string[] FakeProjects = ["mkwii", "mkwii-ntsc-u", "mkwii-ntsc-j"];
 
-    /// <summary>
-    /// Stands in for <c>Translator.Cli list-translation-inputs</c>: the regional projects port from
-    /// the PAL project, and one lists runtime files the native registrations already cover.
-    /// </summary>
     private static IReadOnlyList<string> FakeTranslationInputs(string translator, string project,
         CancellationToken cancellationToken)
     {
         var directory = Path.GetDirectoryName(project)!;
         var projects = Path.GetDirectoryName(directory)!;
         var workspace = Path.GetDirectoryName(projects)!;
-        var pal = Path.Combine(projects, "mkwii");
-        return Path.GetFileName(directory) switch
-        {
-            "mkwii" =>
-            [
-                project, Path.Combine(directory, "MAP.txt"),
-                // A profile's staged Code.pul: user-owned, only present on an installed workspace.
-                Path.Combine(workspace, "PulsarPacks", "completed", "RetroRewind", "Code.pul")
-            ],
-            "mkwii-ntsc-u" =>
-            [
-                project, Path.Combine(directory, "region_port.json"), Path.Combine(pal, "recomp.yml"),
-                Path.Combine(pal, "MAP.txt")
-            ],
-            _ =>
-            [
-                project, Path.Combine(workspace, "runtime", "include", "guest_abi", "guest_versions.inc"),
-                Path.Combine(workspace, "runtime", "include", "guest_abi", "native_cpu_calls.inc"),
-                Path.Combine(workspace, "runtime", "src", "main.cpp"),
-                Path.Combine(workspace, "runtime", "native-index.json")
-            ]
-        };
+        return
+        [
+            project, Path.Combine(directory, "MAP.txt"),
+            Path.Combine(workspace, "PulsarPacks", "completed", "RetroRewind", "Code.pul"),
+            Path.Combine(workspace, "runtime", "include", "guest_abi", "native_cpu_calls.inc"),
+            Path.Combine(workspace, "runtime", "src", "main.cpp"),
+            Path.Combine(workspace, "runtime", "native-index.json")
+        ];
     }
 
     /// <summary>The fake toolkit plus every file class the identities treat specially.</summary>
@@ -73,15 +55,15 @@ internal static partial class SelfTests
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllText(path, content);
         }
-        Write("BuildWorkspace/projects/mkwii/MAP.txt", "map");
-        Write("BuildWorkspace/projects/mkwii-ntsc-u/region_port.json", "{}");
+        foreach (var project in FakeProjects) Write($"BuildWorkspace/projects/{project}/MAP.txt", "map");
         Write("BuildWorkspace/aurora-main/docs/notes.md", "notes");
         Write("BuildWorkspace/aurora-main/.github/workflow.yml", "ci");
         Write("BuildWorkspace/aurora-main/.clang-format", "style");
         Write("BuildWorkspace/aurora-main/extern/README", "extern");
         Write("BuildWorkspace/runtime/third_party/cryptopp/LICENSE", "license");
         Write("BuildWorkspace/runtime/third_party/.hidden/state.bin", "hidden");
-        Write("BuildWorkspace/runtime/include/guest_abi/guest_versions.inc", "versions");
+        Write("BuildWorkspace/runtime/game/guest_symbols.cpp", "bindings");
+        Write("BuildWorkspace/runtime/include/guest_abi/guest_symbols.h", "symbols");
         Write("BuildWorkspace/runtime/include/guest_abi/native_cpu_calls.inc", "native calls");
         Write("BuildWorkspace/" + ToolkitFingerprint.NativeConfigureFlagsFileName, "-DCMAKE_BUILD_TYPE=Release");
         Write("BuildWorkspace/Dependencies/native_prebuilt/provenance.json", "{\"BuiltUtc\":\"1\"}");
@@ -762,6 +744,8 @@ internal static partial class SelfTests
                 throw new Exception(description);
         }
 
+        Change("BuildWorkspace/runtime/game/guest_symbols.cpp", compile: true, translation: false, native: false,
+            "The game-specific symbol definitions should only affect the native product.");
         Change("BuildWorkspace/LocalBuild.ps1", compile: true, translation: true, native: false,
             "The build script's source text decided the native-toolchain identity.");
         Change("BuildWorkspace/NativeBuildFlags.ps1", compile: true, translation: false, native: false,
@@ -812,8 +796,11 @@ internal static partial class SelfTests
 
         ChangeRelease("BuildWorkspace/projects/mkwii-ntsc-j/recomp.yml", ["mkwii-ntsc-j"],
             "One release's project change invalidated another release's translation.");
-        ChangeRelease("BuildWorkspace/projects/mkwii/MAP.txt", ["mkwii", "mkwii-ntsc-u"],
-            "A PAL map change did not follow the regional project that ports from it.");
+        foreach (var project in FakeProjects)
+            ChangeRelease($"BuildWorkspace/projects/{project}/MAP.txt", [project],
+                "A map change should invalidate only the project that owns it.");
+        ChangeRelease("BuildWorkspace/runtime/include/guest_abi/guest_symbols.h", FakeProjects,
+            "A guest symbol contract change kept a release translation.");
         ChangeRelease("BuildWorkspace/runtime/include/guest_abi/native_cpu_calls.inc", FakeProjects,
             "A native call contract change kept a release translation.");
         var registrations = Components();

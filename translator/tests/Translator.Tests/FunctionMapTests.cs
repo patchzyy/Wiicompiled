@@ -38,9 +38,17 @@ public sealed class FunctionMapTests
         Assert.Null(map.NameOf(0x800018A8u));
         Assert.Null(map.NameOf(0x80009999u));
 
-        Assert.True(map.TryGetAddress("__start", out var start));
-        Assert.Equal(0x800060A4u, start);
-        Assert.False(map.TryGetAddress("0x800018a8", out _));
+        Assert.Equal(0x800060A4u, Assert.Single(map.AddressesOf("__start")));
+        Assert.Empty(map.AddressesOf("0x800018a8"));
+    }
+
+    [Fact]
+    public void LooksUpAllCopiesAndTheirOffsetsInAddressOrder()
+    {
+        var map = Parse("80002000 OS::Run", "80001000 OS::Run", "80001000 OS::Run");
+        Assert.Equal(new[] { 0x80001000u, 0x80002000u }, map.AddressesOf("OS::Run"));
+        Assert.Equal(new[] { 0x80001004u, 0x80002004u }, map.AddressesOf("OS::Run+0x4"));
+        Assert.Empty(map.AddressesOf("missing+0x4"));
     }
 
     [Fact]

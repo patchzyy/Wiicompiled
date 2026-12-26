@@ -19,4 +19,4 @@ CpuContext& GetPersistentCpuContext();
 void InvokeIndirectCpu(uint32_t address, CpuContext* cpu);
 [[noreturn]] void InvokeIndirectJump(uint32_t address, CpuContext* cpu);
 
-#define REGISTER_NATIVE_FUNCTION(address, fn)
+#define REGISTER_NATIVE_FUNCTION(symbol, fn)

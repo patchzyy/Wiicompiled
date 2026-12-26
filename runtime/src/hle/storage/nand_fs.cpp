@@ -3,6 +3,7 @@
 
 #include "nand_internal.h"
 
+#include "disc_info.h"
 #include "isa/big_endian.h"
 #include "hle/storage/riivolution.h"
 #include "nand_guest_path.h"
@@ -80,15 +81,15 @@ void CloseFd(int32_t fd) {
 // Path Translation
 // ============================================================================
 
-uint32_t CurrentMkwTitleIdLo() {
-    return RuntimeHle::CurrentGameCode(NandTitleIdLo());
+std::string NandDataDir(uint64_t titleId) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/title/%08x/%08x/data",
+                  static_cast<uint32_t>(titleId >> 32), static_cast<uint32_t>(titleId));
+    return path;
 }
 
 std::string CurrentNandDataDir() {
-    char path[64];
-    std::snprintf(path, sizeof(path), "/title/%08x/%08x/data",
-                  kNandTitleIdHi, CurrentMkwTitleIdLo());
-    return path;
+    return NandDataDir(DiscInfo::TitleId());
 }
 
 const std::filesystem::path& GetNandBasePath() {

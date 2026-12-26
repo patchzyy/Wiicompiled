@@ -54,7 +54,7 @@ public sealed partial class CxxLinearCodeGenerator
         // What a guest callback may leave changed in CpuContext under the PowerPC EABI (r0, r3-r12,
         // f0-f13, CR, CTR, XER), plus r13, which OS_HLE_ProcessAlarms resets to the SDA base. A runtime
         // native can run guest handlers on the caller's live context behind a contract that declares no
-        // writes (OS_HLE_ProcessAlarms from GKI_delay / PPCMtdec), so after any boundary these stay dirty
+        // writes (OS_HLE_ProcessAlarms from PPCMtdec), so after any boundary these stay dirty
         // unless it reloaded them; the callbacks preserve the rest.
         private static readonly DirtySet CallbackClobberable = new()
         {

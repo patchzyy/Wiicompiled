@@ -17,6 +17,7 @@ inline uint32_t PpcRotl32Inline(uint32_t value, uint32_t shift)
 extern "C" uint32_t OSSystemCall();
 extern "C" int32_t memset_zero_32(int32_t address);
 extern "C" void OS_HLE_ProcessAlarms(int maxToProcess);
+extern "C" void OS_HLE_ServicePollLoop(uint32_t mayIdle);
 
 extern "C" uint32_t PPC_Mcrxr(uint32_t crField);
 extern "C" uint32_t PPC_ReadSpr(uint32_t spr);

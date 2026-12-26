@@ -382,12 +382,12 @@ public sealed partial class CxxLinearCodeGenerator
             : ComputeKnownSingleFprFacts(func, cfg);
         var (nativeSingles, nativePairs) = CollectNativeFprs(func, knownSingleFacts);
         var nextBlockLabels = BuildNextBlockLabelMap(func);
-        var knownConstants = BuildKnownUIntConstants(func);
+        var addresses = BuildAddressFacts(func);
         // Burst coalescing is planned once against the final IR so every
         // emission of this body sees the same runs and the same buffer names. A
         // resume into the middle of a burst would flush slots it never wrote.
         var gpuFifoBurstPlan = BuildGpuFifoBurstPlan(
-            func, knownConstants, enableGpuFifoBurstCoalescing && !needsInstructionContinuationLabels);
+            func, addresses.Constants, enableGpuFifoBurstCoalescing && !needsInstructionContinuationLabels);
         // The state-free clone is derived by rewriting this body's text, and it
         // rewrites the ctx-carrying PSQ helper spellings into the explicit-state
         // ones. Hoisting changes those spellings, so leave it off for the bodies
@@ -528,7 +528,7 @@ public sealed partial class CxxLinearCodeGenerator
                     continuationLabelStarts.TryGetValue(block.Label, out var continuationLabelsByStart);
                     // A resumed body can enter mid-block, after the proving load.
                     _flatReadStoreProofs = resumeLabelPairedStates is null
-                        ? FlatReadStoreProofs.Build(block.Instructions, nonTerminatorCount, blockSuppressed, types, knownConstants, stackFacts)
+                        ? FlatReadStoreProofs.Build(block.Instructions, nonTerminatorCount, blockSuppressed, types, addresses, stackFacts)
                         : null;
 
                     var stackFallbackEnd = -1;
@@ -602,7 +602,7 @@ public sealed partial class CxxLinearCodeGenerator
                                 };
                             }
                             var depth = i <= stackFallbackEnd ? 2 : 1;
-                            EmitInstruction(block.Label, directCallOrdinal, block.Instructions[i], body, bufferBaseLength, depth, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, knownConstants, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase, localFallthroughLr, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, resumeLabelPairedStates, stackRanges,
+                            EmitInstruction(block.Label, directCallOrdinal, block.Instructions[i], body, bufferBaseLength, depth, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, addresses, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase, localFallthroughLr, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, resumeLabelPairedStates, stackRanges,
                                 i > 0 ? block.Instructions[i - 1] as IrBinary : null);
                         }
                         finally
@@ -628,7 +628,7 @@ public sealed partial class CxxLinearCodeGenerator
                     switch (term)
                     {
                         case IrUndefined undef:
-                            EmitInstruction(block.Label, -1, undef, body, bufferBaseLength, 1, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, knownConstants, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase: false, localFallthroughLr: null, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, resumeLabelPairedStates);
+                            EmitInstruction(block.Label, -1, undef, body, bufferBaseLength, 1, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, addresses, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase: false, localFallthroughLr: null, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, resumeLabelPairedStates);
                             AppendExitFlush(body, "    ");
                             body.AppendLine("    return;");
                             break;
@@ -974,13 +974,20 @@ public sealed partial class CxxLinearCodeGenerator
         return unchecked((uint)lrValue);
     }
 
-    // Shared with GuestMemoryRangeLowering: the range hoister has to decide
-    // whether a store is one the emitter will turn into a direct
-    // GX_HLE_FIFO_Write*, and the only way to guarantee that decision agrees is
-    // to consult the exact same constant map the emitter consults.
-    internal static Dictionary<string, uint> BuildKnownUIntConstants(IrFunction func)
+    internal sealed record AddressFacts(Dictionary<string, uint> Constants, HashSet<string> IndexedMmio)
+    {
+        public bool IsHardwareAccess(IrAddress address) =>
+            TryGetKnownEffectiveAddress(address, Constants, out var value)
+                ? FlatWriteNeedsPolicy(value)
+                : IndexedMmio.Contains(address.Base);
+    }
+
+    internal static AddressFacts BuildAddressFacts(IrFunction func)
     {
         var constants = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
+        var indexed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var facts = new AddressFacts(constants, indexed);
+        var hasHardwareLiteral = false;
 
         foreach (var block in func.Blocks)
         {
@@ -995,11 +1002,59 @@ public sealed partial class CxxLinearCodeGenerator
                     case IrBinary binary when TryEvaluateUIntBinary(binary, constants, out var value):
                         constants[binary.Destination] = value;
                         break;
+
+                    case IrBinary { Op: "add" } add:
+                        hasHardwareLiteral |= IsHardwareLiteral(add.Left) || IsHardwareLiteral(add.Right);
+                        break;
                 }
             }
         }
 
-        return constants;
+        if (!hasHardwareLiteral && !constants.Values.Any(FlatWriteNeedsPolicy))
+            return facts;
+
+        // indexed bases need checked reads but cannot prove fifo or ram stores
+        static bool IsHardwareLiteral(IrValue value) =>
+            value.Constant is { } literal && FlatWriteNeedsPolicy(unchecked((uint)literal));
+        bool IsHardwareBase(string name) => constants.TryGetValue(name, out var value)
+            ? FlatWriteNeedsPolicy(value) : indexed.Contains(name);
+        bool IsHardware(IrValue value) => value.RegisterName is { } name
+            ? IsHardwareBase(name) : IsHardwareLiteral(value);
+
+        // seed loop phis from their entry edges, then discard any with a non-hardware input
+        void Propagate(bool prune)
+        {
+            bool changed;
+            do
+            {
+                changed = false;
+                foreach (var block in func.Blocks)
+                foreach (var instruction in block.Instructions)
+                {
+                    var (destination, hardware) = instruction switch
+                    {
+                        IrAssign a => (a.Destination, IsHardware(a.Value)),
+                        IrBinary { Op: "add" } b => (b.Destination, IsHardware(b.Left) || IsHardware(b.Right)),
+                        IrBinary { Op: "or", Right.Constant: not null } b => (b.Destination, IsHardware(b.Left)),
+                        IrPhi phi => (phi.Destination, prune
+                            ? phi.Sources.Values.All(IsHardwareBase)
+                            : phi.Sources.Values.Any(IsHardwareBase)),
+                        _ => (null, false)
+                    };
+                    if (destination is null || constants.ContainsKey(destination))
+                        continue;
+                    if (prune && !hardware)
+                        changed |= indexed.Remove(destination);
+                    else if (!prune && hardware)
+                        changed |= indexed.Add(destination);
+                }
+            } while (changed);
+        }
+
+        Propagate(prune: false);
+        if (indexed.Count != 0)
+            Propagate(prune: true);
+        return facts;
     }
 
     private static void UpdateKnownUIntConstants(IrInstruction instruction, Dictionary<string, uint> constants)

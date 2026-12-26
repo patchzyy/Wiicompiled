@@ -129,23 +129,25 @@ public:
 #define MKW_DETAIL_CAT(a, b) a##b
 #define MKW_DETAIL_MAKE_UNIQUE(a, b) MKW_DETAIL_CAT(a, b)
 
-// Hand-written registration macros. Each names the guest function by its MAP.txt symbol; when the
-// running game's map has no such symbol the native is simply not registered. Generated code never
+// hand-written registration macros. each names the guest function by its MAP.txt symbol; when the
+// running game's map has no such symbol the native is simply not registered. generated code never
 // registers per function; every translated function reaches the registry via the bulk
 // BulkTranslatedFunctionRecord tables in the translator's *_registration TUs.
-#define MKW_DETAIL_REGISTER(name, fn, kind) \
-    static AbiTrampoline<decltype(fn)> MKW_DETAIL_MAKE_UNIQUE(_abi_trampoline_, __COUNTER__)(name, GUEST_ADDRESS_OF(name), fn, kind, &AbiRawCpuThunk<&fn>::Invoke)
+#define MKW_DETAIL_REGISTER(name, fn, kind, invoker) \
+    static AbiTrampoline<decltype(fn)> MKW_DETAIL_MAKE_UNIQUE(_abi_trampoline_, __COUNTER__)(name, GUEST_ADDRESS_OF(name), fn, kind, invoker)
 
-#define REGISTER_TRANSLATED_FUNCTION(symbol, fn) MKW_DETAIL_REGISTER(#symbol, fn, FunctionKind::BaseTranslated)
+// stands in for the translated function itself, so generated dispatch tables point straight at fn.
+#define REGISTER_TRANSLATED_FUNCTION(symbol, fn) MKW_DETAIL_REGISTER(#symbol, fn, FunctionKind::BaseTranslated, &fn)
 
 // A native that takes the place of the translated function.
-#define REGISTER_NATIVE_FUNCTION(symbol, fn) MKW_DETAIL_REGISTER(#symbol, fn, FunctionKind::Native)
+#define REGISTER_NATIVE_FUNCTION(symbol, fn) \
+    MKW_DETAIL_REGISTER(#symbol, fn, FunctionKind::Native, &AbiRawCpuThunk<&fn>::Invoke)
 
 // A native that runs in front of the translated function and calls it with GUEST_FUNC.
-#define REGISTER_NATIVE_FUNCTION_AS(symbol, fn) MKW_DETAIL_REGISTER(#symbol, fn, FunctionKind::Native)
+#define REGISTER_NATIVE_FUNCTION_AS(symbol, fn) REGISTER_NATIVE_FUNCTION(symbol, fn)
 
-// Same, but it calls through with GUEST_NEXT, so a mod overlay at its address still runs.
-#define REGISTER_NATIVE_WRAPPER_AS(symbol, fn) MKW_DETAIL_REGISTER(#symbol, fn, FunctionKind::Native)
+// same, but it calls through with GUEST_NEXT, so a mod overlay at its address still runs.
+#define REGISTER_NATIVE_WRAPPER_AS(symbol, fn) REGISTER_NATIVE_FUNCTION(symbol, fn)
 
 // A native that deliberately takes over its address from any mod overlay there.
-#define REGISTER_NATIVE_REPLACEMENT_AS(symbol, fn) MKW_DETAIL_REGISTER(#symbol, fn, FunctionKind::Native)
+#define REGISTER_NATIVE_REPLACEMENT_AS(symbol, fn) REGISTER_NATIVE_FUNCTION(symbol, fn)

@@ -2,6 +2,7 @@
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Reflection;
+using Translator.Core.Analysis;
 using Translator.Core.Analysis.Ssa;
 using Translator.Core.Analysis.Representation;
 using Translator.Core.Ir;
@@ -48,6 +49,76 @@ public class FunctionTranslatorCoverageTests
     }
 
     [Fact]
+    public void SeedsIncludeUnnamedCodeAndCallbacksButExcludeData()
+    {
+        const uint entry = 0x80000000;
+        var image = TranslatorCppTestHarness.CreateImage(
+            (entry, 0x4E800020), (entry + 0x10, 0x4E800020), (entry + 0x20, 0x4E800020),
+            (entry + 0x24, 0x38600001), (entry + 0x28, 0x38600002), (entry + 0x30, 0x4E800020),
+            (entry + 0x90, 0x4E800020));
+        var map = FunctionMap.Parse(["80000010", "80000020 Named", "80000040 literal", "80000090 data"], "test");
+        AddressRange[] text = [new(entry, entry + 0x60)];
+        uint[] pointers = [entry + 0x28, entry + 0x30, entry + 0x30, entry + 0x31, entry + 0x40, entry + 0x90];
+        Assert.Equal(new uint[] { entry, entry + 0x10, entry + 0x20, entry + 0x30 },
+            FunctionSeeds.Collect(image, entry, map, text, pointers));
+        Assert.Equal(new uint[] { entry, entry + 0x30 },
+            FunctionSeeds.Collect(image, entry, null, text, pointers));
+    }
+
+    [Fact]
+    public void DiscoveryAcceptsLargeStraightLineFunction()
+    {
+        const uint entry = 0x80000000;
+        var image = TranslatorCppTestHarness.CreateImage(Enumerable.Range(0, 9001)
+            .Select(i => (entry + (uint)i * 4, i == 9000 ? 0x4E800020u : 0x60000000u)).ToArray());
+        var result = new FunctionTranslator(image).Discover(entry);
+        Assert.Equal(9001, result.Instructions.Count);
+    }
+
+    [Theory]
+    [InlineData(0x48000063u, true)]
+    [InlineData(0x48000062u, false)]
+    [InlineData(0x41820063u, true)]
+    [InlineData(0x41820062u, false)]
+    public void BranchOutsideImageUsesRuntimeDispatch(uint branch, bool linked)
+    {
+        const uint entry = 0x80000000;
+        var image = TranslatorCppTestHarness.CreateImage((entry, branch), (entry + 4, 0x4E800020));
+        var result = new FunctionTranslator(image).Translate(entry);
+        Assert.Empty(result.Instructions[0].BranchTargets);
+        Assert.Contains(linked ? "InvokeIndirectCpu(" : "InvokeIndirectJump(", result.CxxCode);
+        Assert.DoesNotContain("InvokeDirectCpu<", result.CxxCode);
+        var ir = result.LinearIr.Blocks.SelectMany(block => block.Instructions).ToArray();
+        if (linked)
+        {
+            Assert.Equal(0x60, Assert.Single(ir.OfType<IrIndirectCall>()).Target.Constant);
+            Assert.Contains(ir.OfType<IrAssign>(), assign => assign.Destination == "lr");
+        }
+        else
+            Assert.Equal(0x60, Assert.Single(ir.OfType<IrIndirectJump>()).Target.Constant);
+    }
+
+    [Theory]
+    [InlineData(0x00000000u, "opc_0")]
+    [InlineData(0x04000000u, "opc_1")]
+    [InlineData(0xEC000036u, "opc_59")]
+    [InlineData(0x10000012u, "opc_4_9")]
+    [InlineData(0x84000000u, "lwzu")]
+    public void UnsupportedOpcodesBecomeAddressedRuntimeTraps(uint word, string mnemonic)
+    {
+        const uint entry = 0x80000000;
+        var image = TranslatorCppTestHarness.CreateImage((entry, word), (entry + 4, 0x4E800020));
+        var translator = new FunctionTranslator(image);
+        var discovery = translator.Discover(entry);
+        Assert.Equal(1, discovery.Metrics.UnsupportedInstructionCount);
+        var lowered = translator.LowerCanonical(entry, discovery.Ssa.Function, TranslationOptions.Default);
+        Assert.Equal(1, lowered.Metrics.UnsupportedInstructionCount);
+        var result = translator.Translate(entry);
+        Assert.Equal(1, result.Metrics.UnsupportedInstructionCount);
+        Assert.Contains($"UNDEFINED(0x{entry:X8}u, 0x{word:X8}u, \"{mnemonic}", result.CxxCode);
+    }
+
+    [Fact]
     public void DiscoverStopsAfterSsaWithoutTypingOrCodeGeneration()
     {
         var memory = new byte[4];
@@ -61,7 +132,7 @@ public class FunctionTranslatorCoverageTests
 
         var discovery = new FunctionTranslator(image).Discover(
             MemoryLayout.RamBase,
-            TranslationOptions.Default with { AllowUnsupportedInstructions = true });
+            TranslationOptions.Default);
 
         Assert.Single(discovery.Instructions);
         Assert.NotEmpty(discovery.Ssa.Function.Blocks);
@@ -87,7 +158,7 @@ public class FunctionTranslatorCoverageTests
             "test");
         var discovery = new FunctionTranslator(image).Discover(
             0x80001000,
-            TranslationOptions.Default with { MaxBytes = 0x20, AllowUnsupportedInstructions = true });
+            TranslationOptions.Default with { MaxBytes = 0x20 });
 
         var blocks = discovery.Ssa.Function.Blocks;
         var branch = Assert.Single(blocks.SelectMany(b => b.Instructions).OfType<IrBranch>());
@@ -125,7 +196,6 @@ public class FunctionTranslatorCoverageTests
             TranslationOptions.Default with
             {
                 MaxBytes = 0x20,
-                AllowUnsupportedInstructions = true,
                 EnableLeafInlining = false
             });
 
@@ -161,7 +231,6 @@ public class FunctionTranslatorCoverageTests
             TranslationOptions.Default with
             {
                 MaxBytes = 0x40,
-                AllowUnsupportedInstructions = true,
                 KnownFunctionEntryPoints = new HashSet<uint> { 0x80001000u, 0x80001020u },
                 EnableLeafInlining = false
             });
@@ -212,7 +281,8 @@ public class FunctionTranslatorCoverageTests
             (entry + 0x0C, 0x39610040), // addi r11, r1, 64
             (entry + 0x10, EncodeB(entry + 0x10, 0x800215E4, link: true)), // _restgpr_25
             (entry + 0x14, 0x38210040), // addi r1, r1, 64
-            (entry + 0x18, 0x4E800020)); // blr
+            (entry + 0x18, 0x4E800020), // blr
+            (0x80021600, 0x4E800020)); // end of _restgpr
 
         var result = new FunctionTranslator(image).Translate(
             entry,
@@ -235,7 +305,8 @@ public class FunctionTranslatorCoverageTests
         var image = TranslatorCppTestHarness.CreateImage(
             (entry + 0x00, 0x39630000), // addi r11, r3, 0
             (entry + 0x04, EncodeB(entry + 0x04, 0x80021598, link: true)), // _savegpr_25
-            (entry + 0x08, 0x4E800020)); // blr
+            (entry + 0x08, 0x4E800020), // blr
+            (0x800215B4, 0x4E800020)); // end of _savegpr
 
         var result = new FunctionTranslator(image).Translate(
             entry,
@@ -266,7 +337,6 @@ public class FunctionTranslatorCoverageTests
             TranslationOptions.Default with
             {
                 MaxBytes = 0x8,
-                AllowUnsupportedInstructions = true,
                 KnownFunctionEntryPoints = new HashSet<uint> { 0x80001000u, 0x80001008u }
             });
 
@@ -296,7 +366,6 @@ public class FunctionTranslatorCoverageTests
             TranslationOptions.Default with
             {
                 MaxBytes = 0x40,
-                AllowUnsupportedInstructions = true,
                 KnownFunctionEntryPoints = new HashSet<uint> { 0x80001000u, 0x80001014u }
             });
 
@@ -334,7 +403,6 @@ public class FunctionTranslatorCoverageTests
             TranslationOptions.Default with
             {
                 MaxBytes = 0x80,
-                AllowUnsupportedInstructions = true,
                 KnownFunctionEntryPoints = new HashSet<uint> { entry, case0, case1, common }
             });
 
@@ -357,7 +425,7 @@ public class FunctionTranslatorCoverageTests
             "test");
         var result = new FunctionTranslator(image).Translate(
             0x80001000,
-            TranslationOptions.Default with { MaxBytes = 0x8, AllowUnsupportedInstructions = true });
+            TranslationOptions.Default with { MaxBytes = 0x8 });
 
         Assert.Contains("InvokeDirectCpu<0x80002000u>(ctx);", result.CxxCode, StringComparison.Ordinal);
         Assert.DoesNotContain("synthetic missing target", result.CxxCode, StringComparison.Ordinal);
@@ -595,7 +663,6 @@ public class FunctionTranslatorCoverageTests
             TranslationOptions.Default with
             {
                 MaxBytes = 0x80,
-                AllowUnsupportedInstructions = true,
                 KnownFunctionEntryPoints = new HashSet<uint> { entry }
             });
 
@@ -636,7 +703,6 @@ public class FunctionTranslatorCoverageTests
             TranslationOptions.Default with
             {
                 MaxBytes = 0x80,
-                AllowUnsupportedInstructions = true,
                 KnownFunctionEntryPoints = new HashSet<uint> { entry }
             });
 
@@ -674,7 +740,6 @@ public class FunctionTranslatorCoverageTests
             TranslationOptions.Default with
             {
                 MaxBytes = 0x80,
-                AllowUnsupportedInstructions = true,
                 KnownFunctionEntryPoints = new HashSet<uint> { entry }
             });
 

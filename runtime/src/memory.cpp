@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "guest_abi/guest_symbols.h"
 #include "hle/hollywood_gpio.h"
 
 #include <algorithm>
@@ -346,6 +347,9 @@ Region& ResolveRegion(uint32_t address, size_t length) {
     if (Region* region = TryResolveRegion(address, length)) {
         return *region;
     }
+    if (const char* symbol = MissingGuestSymbolName(address)) {
+        RT_LOG(RT_TAG_MEMORY) << "MAP.txt does not have " << symbol << ", which the runtime needs here" << std::endl;
+    }
     // Emit extra context to help diagnose early-boot accesses that miss the map.
     if (auto* cpu = TryGetCpuContext()) {
         const uint32_t active = RecompMod::CurrentTranslatedExecutionAddress();
@@ -639,10 +643,26 @@ namespace {
            << RecompMod::CurrentTranslatedExecutionAddress() << std::dec << std::nouppercase << ")";
     throw Memory::AccessViolation(addr, length, reason.str());
 }
+
+template <typename T>
+void WriteMmioSubword(uint32_t addr, T value) {
+    const uint32_t base = addr & ~3u;
+    constexpr uint32_t last = 4 - sizeof(T);
+    constexpr uint32_t mask = sizeof(T) == 1 ? 0xFFu : 0xFFFFu;
+    const uint32_t shift = (last - (addr & last)) * 8u;
+    uint32_t word = 0;
+    if (!HollywoodGpio_Read32(base, word) ||
+        !HollywoodGpio_Write32(base, (word & ~(mask << shift)) | (uint32_t{value} << shift))) {
+        throw Memory::AccessViolation(addr, sizeof(value), "MMIO write blocked (non-GPU)");
+    }
+}
 } // namespace
 
 uint8_t MemoryInline::Read8Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
+        if (uint32_t word = 0; HollywoodGpio_Read32(addr & ~3u, word)) {
+            return static_cast<uint8_t>(word >> ((3u - (addr & 3u)) * 8u));
+        }
         ThrowMmioReadBlocked(addr, sizeof(uint8_t));
     }
     ResolveDeferredReads(addr, sizeof(uint8_t));
@@ -651,6 +671,9 @@ uint8_t MemoryInline::Read8Slow(uint32_t addr) {
 
 uint16_t MemoryInline::Read16Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
+        if (uint32_t word = 0; HollywoodGpio_Read32(addr & ~3u, word)) {
+            return static_cast<uint16_t>((addr & 2u) ? word : word >> 16);
+        }
         ThrowMmioReadBlocked(addr, sizeof(uint16_t));
     }
     ResolveDeferredReads(addr, sizeof(uint16_t));
@@ -705,7 +728,7 @@ void MemoryInline::Write8Slow(uint32_t addr, uint8_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
+        return WriteMmioSubword(addr, val);
     }
     WriteScalar(addr, val);
 }
@@ -716,7 +739,7 @@ void MemoryInline::Write16Slow(uint32_t addr, uint16_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
+        return WriteMmioSubword(addr, val);
     }
     WriteScalar(addr, val);
 }

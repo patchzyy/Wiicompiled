@@ -20,7 +20,7 @@ std::atomic<bool> g_loggedMixAddressOutOfRange{false};
 
 } // namespace
 
-uint32_t g_axTaskPtr = kAxDspTaskAddr;
+uint32_t g_axTaskPtr = 0;
 
 // The state the worker-safe accessors in ax_internal.h resolve against; the
 // invariant they preserve is documented there.
@@ -59,31 +59,6 @@ uint32_t ReadGuestU32OrZero(uint32_t addr) {
     uint32_t value = 0;
     Memory::TryRead32(addr, value);
     return value;
-}
-
-void MarkDspInitialized() {
-    Memory::TryWrite32(kDspInitializedAddr, 1);
-}
-
-void ResetDspTaskGlobals() {
-    Memory::TryWrite32(kDspAssertPendingAddr, 0);
-    Memory::TryWrite32(kDspAssertTaskAddr, 0);
-    Memory::TryWrite32(GUEST_ADDRESS(DSP::sLastTask), 0);
-    Memory::TryWrite32(kDspCurrentTaskAddr, 0);
-    Memory::TryWrite32(kDspFirstTaskAddr, 0);
-    Memory::TryWrite32(kDspRunningTaskAddr, 0);
-}
-
-void LinkSingleDspTask(uint32_t taskPtr) {
-    if (taskPtr == 0) {
-        return;
-    }
-    g_axTaskPtr = taskPtr;
-    Memory::TryWrite32(kDspCurrentTaskAddr, taskPtr);
-    Memory::TryWrite32(kDspFirstTaskAddr, taskPtr);
-    Memory::TryWrite32(kDspRunningTaskAddr, taskPtr);
-    Memory::TryWrite32(taskPtr + 0x38u, 0);
-    Memory::TryWrite32(taskPtr + 0x3cu, 0);
 }
 
 uint32_t HashEctorGuest(uint32_t addr, uint32_t length) {

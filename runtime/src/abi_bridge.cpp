@@ -13,6 +13,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <vector>
+#include "guest_abi/guest_symbols.h"
 #include "guest_function_imports.h"
 #include "game_info.h"
 #include "runtime_log.h"
@@ -423,6 +424,21 @@ void TranslatedFunctionRegistry::Finalize() {
     if (!validationError.empty()) {
         throw std::runtime_error("[" RT_TAG_RUNTIME "] " + validationError);
     }
+
+    // every missing symbol sits at the start of its own 64 KiB, and past the last one its name repeats
+    std::string missing;
+    const char* last = nullptr;
+    for (uint32_t address = kMissingGuestSymbols; const char* name = MissingGuestSymbolName(address);
+         address += 0x10000u) {
+        if (name == last) {
+            break;
+        }
+        missing.append(" ").append(name);
+        last = name;
+    }
+    if (last) {
+        RT_LOG(RT_TAG_RUNTIME) << "MAP.txt does not have these symbols the runtime knows:" << missing << std::endl;
+    }
 }
 
 const TranslatedFunctionInfo* TranslatedFunctionRegistry::FindByAddressPtrSlow(uint32_t address) {
@@ -447,11 +463,14 @@ const TranslatedFunctionInfo* TranslatedFunctionRegistry::FindByAddressPtrSlow(u
 namespace {
 
 [[noreturn]] void ReportMissingGuestFunction(uint32_t address) {
-    RT_LOG(RT_TAG_RUNTIME) << "ERROR: no translation registered at 0x" << std::hex << address << std::dec
-                           << std::endl;
     std::ostringstream message;
-    message << "The runtime calls the translated function at guest address 0x" << std::hex << address
-            << ", but it was not translated.";
+    if (const char* symbol = MissingGuestSymbolName(address)) {
+        message << "The runtime calls the game's function " << symbol << ", but MAP.txt does not have it.";
+    } else {
+        message << "The runtime calls the translated function at guest address 0x" << std::hex << address
+                << ", but it was not translated.";
+    }
+    RT_LOG(RT_TAG_RUNTIME) << "ERROR: " << message.str() << std::endl;
     RuntimeCrash::WriteCrashArtifacts("missing_guest_function", message.str(), &address);
     SetRuntimeExitCode(EXIT_FAILURE);
     ShowRuntimeFatalPopup("Missing translated function", message.str());

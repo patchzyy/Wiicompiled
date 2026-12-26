@@ -102,9 +102,9 @@ public:
 private:
     // The fiber entry point wrapper
 #if defined(_WIN32)
-    static void CALLBACK FiberProc(void* param);
+    static void CALLBACK FiberProc(void* param) noexcept;
 #else
-    static void FiberProc(void* param);
+    static void FiberProc(void* param) noexcept;
 #endif
     // Yield to the scheduler while preserving this host frame's registers and ambient state.
     static void SwitchToScheduler();

@@ -90,6 +90,9 @@ jobs:
       - name: Test Unix disc extraction
         run: dotnet test translator/tests/Translator.Tests -c Release --filter FullyQualifiedName~DiscExtractionTests
 
+      - name: Test Unix project selection
+        run: bash Launcher/Test-ProjectInfo.sh
+
       - name: Test macOS app dependency packaging
         shell: bash
         run: |
@@ -123,10 +126,13 @@ jobs:
             mkw_log_paths_tests \
             mkw_host_file_tests \
             mkw_system_bridge_tests \
+            mkw_os_link_tests \
+            mkw_os_rom_font_tests \
             mkw_u8_archive_tests \
             mkw_dvd_contract_tests \
             mkw_runtime_config_io_tests \
             mkw_pad_trigger_tests \
+            mkw_gx_interrupts_tests \
             mkw_fiber_manager_tests \
             mkw_audio_backend_ownership_tests \
             mkw_network_receive_tests \

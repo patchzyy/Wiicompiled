@@ -22,9 +22,7 @@ namespace ReverbStd {
 constexpr uint32_t kSamplesPerFrame = 96;
 constexpr uint32_t kChannels = 3;
 
-// .sdata2 constants the guest function loads through r2.
-const uint32_t kOneConstantAddr = GUEST_ADDRESS(AXFX::sReverbOne);   // 1.0f
-const uint32_t kScaleConstantAddr = GUEST_ADDRESS(AXFX::sReverbSendScale); // 0.6f send pre-scale
+constexpr float kSendScale = 0.6f;
 
 // AXFX_REVERBSTD_EXP field offsets (byte offsets into the struct in r4).
 constexpr uint32_t kFieldPreDelayCoef = 0x18;
@@ -205,12 +203,10 @@ bool BuildFrame(uint32_t buffersAddr, uint32_t stateAddr, Frame& frame) {
         }
     }
 
-    const float sendScale = Memory::ReadFloat32(kScaleConstantAddr);
-    const float one = Memory::ReadFloat32(kOneConstantAddr);
     frame.damping = Memory::ReadFloat32(stateAddr + kFieldDamping);
-    frame.oneMinusDamping = one - frame.damping;
-    frame.dryScale = sendScale * Memory::ReadFloat32(stateAddr + kFieldDryPreScale);
-    frame.wetScale = sendScale * Memory::ReadFloat32(stateAddr + kFieldWetPreScale);
+    frame.oneMinusDamping = 1.0f - frame.damping;
+    frame.dryScale = kSendScale * Memory::ReadFloat32(stateAddr + kFieldDryPreScale);
+    frame.wetScale = kSendScale * Memory::ReadFloat32(stateAddr + kFieldWetPreScale);
     frame.preDelayCoef = Memory::ReadFloat32(stateAddr + kFieldPreDelayCoef);
     frame.comb1Coef = Memory::ReadFloat32(stateAddr + kFieldComb1Coef);
     frame.comb2Coef = Memory::ReadFloat32(stateAddr + kFieldComb2Coef);

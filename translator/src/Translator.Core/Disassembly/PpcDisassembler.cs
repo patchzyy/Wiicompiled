@@ -186,6 +186,12 @@ public sealed class PpcDisassembler : IDisposable
                     var cursorOffset = image.GetOffset(cursor, sizeof(uint));
                     var word = BinaryPrimitives.ReadUInt32BigEndian(image.Memory.AsSpan(cursorOffset, 4));
                     ins = PpcDecoder.Decode(cursor, word);
+                    if (ins.BranchTargets.Count == 1 && !image.Contains(ins.BranchTargets[0], sizeof(uint)))
+                    {
+                        // keep the absolute operand for runtime dispatch, but never queue it as guest code
+                        ins = new PpcInstruction(ins.Address, ins.Word, ins.Mnemonic, ins.Operands, Array.Empty<uint>(),
+                            ins.IsReturn, ins.IsCall, ins.IsConditionalBranch);
+                    }
                     instructionMap[cursor] = ins;
                 }
 
@@ -258,7 +264,8 @@ public sealed class PpcDisassembler : IDisposable
                     break; // no fallthrough
                 }
 
-                if (ins.IsReturn)
+                // an unassigned primary opcode traps, so padding cannot extend a function
+                if (ins.IsReturn || (ins.Mnemonic.StartsWith("opc_", StringComparison.Ordinal) && ins.Word >> 26 is not (4 or 59)))
                 {
                     break;
                 }

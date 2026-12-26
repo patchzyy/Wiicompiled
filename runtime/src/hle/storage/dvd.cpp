@@ -1,3 +1,5 @@
+#include "dvd.h"
+#include "disc_info.h"
 #include "game_info.h"
 #include "hle_stubs.h"
 #include "isa/big_endian.h"
@@ -17,6 +19,7 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 #include "runtime_log.h"
 #include "runtime_product.h"
 
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -77,8 +80,8 @@ struct DVDFileEntry {
 };
 
 struct FstFileEntry {
-    uint32_t start;
-    uint32_t end;
+    uint64_t start;
+    uint64_t end;
     uint32_t size;
     std::string dvdPath;
     fs::path hostPath;
@@ -95,12 +98,13 @@ struct PublishedExtent {
 };
 static std::vector<PublishedExtent> g_publishedExtents;
 static bool g_dvdInitialized = false;
+static bool g_partitionOpen = true;
+static std::array<uint8_t, 0x440> g_bootHeader{};
+static uint32_t g_fstSize = 0;
 static std::vector<FstFileEntry> g_fstFiles;
 static bool g_fstLoaded = false;
 static std::unordered_set<std::string> g_loggedReadErrors;
 static constexpr int32_t kDvdFatalError = -3;
-
-extern "C" void DVDInit_HLE();
 
 // This MEM2 region is reserved at startup for the published FST.
 extern "C" uint32_t g_dvdFstReservedBase;
@@ -177,14 +181,14 @@ static bool IsDvdDataRoot(const fs::path& path) {
     }
     std::fprintf(stderr,
                  "\n[dvd] Set [paths] dvd_root in Config.toml "
-                 "to your extracted Mario Kart Wii DATA directory.\n");
+                 "to the game's extracted DATA directory.\n");
     std::string details = source ? source : "The configured DVD root could not be opened.";
     if (!path.empty()) {
         details += "\n\nPath: ";
         details += HostPathText(path);
     }
-    details += "\n\nSet [paths] dvd_root in Config.toml to the extracted "
-               "Mario Kart Wii DATA directory.";
+    details += "\n\nSet [paths] dvd_root in Config.toml to the game's extracted "
+               "DATA directory.";
     FailDvd("dvd_root", "DVD data is unavailable", details);
 }
 
@@ -369,16 +373,9 @@ static void LoadFstIndex() {
         }
         relPath += name;
 
-        const uint64_t startBytes64 = static_cast<uint64_t>(fileOffset) * 4ull;
-        if (startBytes64 > 0xFFFFFFFFu) {
-            continue;
-        }
-        const uint32_t startBytes = static_cast<uint32_t>(startBytes64);
-        const uint32_t endBytes = startBytes + fileSize;
-
         FstFileEntry entry;
-        entry.start = startBytes;
-        entry.end = endBytes;
+        entry.start = static_cast<uint64_t>(fileOffset) * 4;
+        entry.end = entry.start + fileSize;
         entry.size = fileSize;
         entry.dvdPath = "/" + relPath;
         const fs::path baseHostPath = GetDvdRoot() / "files" / fs::path(relPath);
@@ -415,19 +412,16 @@ struct AbsReadResult {
     uint32_t readLength = 0;
 };
 
-static bool ResolveAbsRead(uint32_t offset, uint32_t length, AbsReadResult& out) {
-    // The extent table is available after DVDInit publishes the FST.
-    DVDInit_HLE();
-    const PublishedExtent* extent = FindPublishedExtentForByteOffset(offset);
-    uint64_t effectiveOffset = offset;
+enum class DiscOffset { BytesOrWords, Words };
 
-    if (!extent) {
-        // Accept both byte offsets and the FST's four-byte word offsets.
-        const uint64_t scaledOffset = static_cast<uint64_t>(offset) * 4ull;
-        extent = FindPublishedExtentForByteOffset(scaledOffset);
-        if (extent) {
-            effectiveOffset = scaledOffset;
-        }
+static bool ResolveAbsRead(uint32_t offset, uint32_t length, AbsReadResult& out,
+                           DiscOffset unit = DiscOffset::BytesOrWords) {
+    Dvd::EnsureDiscIndex();
+    uint64_t effectiveOffset = unit == DiscOffset::Words ? uint64_t{offset} * 4 : offset;
+    const PublishedExtent* extent = FindPublishedExtentForByteOffset(effectiveOffset);
+    if (!extent && unit == DiscOffset::BytesOrWords) {
+        effectiveOffset = uint64_t{offset} * 4;
+        extent = FindPublishedExtentForByteOffset(effectiveOffset);
     }
 
     if (!extent) {
@@ -437,7 +431,7 @@ static bool ResolveAbsRead(uint32_t offset, uint32_t length, AbsReadResult& out)
     const DVDFileEntry& entry = g_fileEntries[extent->entryIndex];
     const uint32_t fileOffset = static_cast<uint32_t>(effectiveOffset - extent->startBytes);
     uint32_t readLength = length;
-    if (readLength == 0 || fileOffset + readLength > entry.size) {
+    if (readLength == 0 || readLength > entry.size - fileOffset) {
         readLength = entry.size - fileOffset;
     }
 
@@ -674,7 +668,7 @@ static void BuildAndPublishRuntimeFst(size_t vanillaEntryCount) {
             mapped->second >= static_cast<int32_t>(g_fileEntries.size())) {
             continue;
         }
-        g_fileEntries[mapped->second].discOffsetWords = fstFile.start / 4u;
+        g_fileEntries[mapped->second].discOffsetWords = static_cast<uint32_t>(fstFile.start / 4u);
     }
 
     std::vector<DvdFstContract::RegisteredFile> registrations;
@@ -685,7 +679,7 @@ static void BuildAndPublishRuntimeFst(size_t vanillaEntryCount) {
 
     uint64_t discEndBytes = 0;
     for (const FstFileEntry& fstFile : g_fstFiles) {
-        discEndBytes = std::max(discEndBytes, static_cast<uint64_t>(fstFile.end));
+        discEndBytes = std::max(discEndBytes, fstFile.end);
     }
 
     DvdFstContract::Image image;
@@ -742,13 +736,19 @@ static void BuildAndPublishRuntimeFst(size_t vanillaEntryCount) {
         FailRuntimeFst(reason.str());
     }
 
+    // the sdk can reload the published fst after reopening the partition.
+    std::ifstream boot(GetDvdRoot() / "sys" / "boot.bin", std::ios::binary);
+    boot.read(reinterpret_cast<char*>(g_bootHeader.data()), g_bootHeader.size());
+    g_fstSize = static_cast<uint32_t>(image.bytes.size());
+    BigEndian::Write32(g_bootHeader.data() + 0x428, (g_fstSize + 3) / 4);
+    BigEndian::Write32(g_bootHeader.data() + 0x42c, g_dvdFstReservedSize / 4);
     const uint32_t fstAddress = g_dvdFstReservedBase;
     for (size_t i = 0; i < image.bytes.size(); ++i) {
         Memory::Write8(fstAddress + static_cast<uint32_t>(i), image.bytes[i]);
     }
 
     Memory::Write32(0x80000038u, fstAddress);
-    Memory::Write32(0x8000003Cu, static_cast<uint32_t>(image.bytes.size()));
+    Memory::Write32(0x8000003Cu, g_fstSize);
 
     RT_LOG(RT_TAG_DVD) << "published " << image.entries.size() << " FST entries ("
               << image.bytes.size() << " bytes) at 0x" << std::hex << fstAddress
@@ -771,7 +771,7 @@ extern "C" const char* DVDResolveHostPathForTest(const char* dvdPath)
         return nullptr;
     }
 
-    DVDInit_HLE();
+    Dvd::EnsureDiscIndex();
     const std::string normalized = NormalizePath(dvdPath);
     const auto it = g_pathToEntry.find(normalized);
     if (it == g_pathToEntry.end() ||
@@ -794,8 +794,8 @@ static void InitDvdWaitingQueues()
     const uint32_t kQueueBase = GUEST_ADDRESS(DVD::sWaitingQueue);
     for (uint32_t i = 0; i < 4; ++i) {
         const uint32_t queue = kQueueBase + (i * 8);
-        Memory::Write32(queue + 0, queue);
-        Memory::Write32(queue + 4, queue);
+        Memory::TryWrite32(queue + 0, queue);
+        Memory::TryWrite32(queue + 4, queue);
     }
 }
 
@@ -805,50 +805,27 @@ static void CompleteDvdCancelState()
 
     // These are the SDK DVD globals used by DVDCancelAll/__DVDPrepareReset.
     // The actual drive work is HLE'd, so complete pending cancel/reset waits.
-    Memory::Write32(GUEST_ADDRESS(DVD::sPauseFlag), 0); // Canceling
-    Memory::Write32(GUEST_ADDRESS(DVD::sResumeFromHere), 0); // ResumeFromHere
-    Memory::Write32(GUEST_ADDRESS(DVD::sPausingFlag), 0); // PausingFlag
-    Memory::Write32(GUEST_ADDRESS(DVD::sCancelAllDone), 1); // CancelAllSync complete
-    Memory::Write32(GUEST_ADDRESS(DVD::sPrepareResetDone), 1); // PrepareReset complete
-    Memory::Write32(GUEST_ADDRESS(DVD::sExecuting), 0); // executing command block
+    Memory::TryWrite32(GUEST_ADDRESS(DVD::sPauseFlag), 0); // Canceling
+    Memory::TryWrite32(GUEST_ADDRESS(DVD::sResumeFromHere), 0); // ResumeFromHere
+    Memory::TryWrite32(GUEST_ADDRESS(DVD::sPausingFlag), 0); // PausingFlag
+    Memory::TryWrite32(GUEST_ADDRESS(DVD::sCancelAllDone), 1); // CancelAllSync complete
+    Memory::TryWrite32(GUEST_ADDRESS(DVD::sPrepareResetDone), 1); // PrepareReset complete
+    Memory::TryWrite32(GUEST_ADDRESS(DVD::sExecuting), 0); // executing command block
 }
 
-// DVDInit
-extern "C" void DVDInit_HLE()
+// the sdk opens /dev/di before it initializes its filesystem from low memory.
+void Dvd::EnsureDiscIndex()
 {
-    if (g_dvdInitialized) return;
-    // The scan below builds g_fileEntries incrementally, so a re-entrant call
-    // must not start a second scan on top of a half-built index and duplicate
-    // every entry.
     static bool initializing = false;
-    if (initializing) return;
+    if (g_dvdInitialized || initializing) return;
     initializing = true;
 
-
-    // 1. Initialize Global Flags (Emulate OS state)
-    // These addresses are standard OS globals for DVD context
-    Memory::Write8(GUEST_ADDRESS(DVD::sLowContextReady), 1);   // Contexts initialized
-    Memory::Write8(GUEST_ADDRESS(DVD::sLowInitialized), 1);   // LowInit called
-    Memory::Write32(GUEST_ADDRESS(DVD::sLowContextIndex), 0);  // Current context index
-    Memory::Write8(GUEST_ADDRESS(DVD::sInitialized), 1);   // DVDInit called flag
     CompleteDvdCancelState();
-
-    // 2. Initialize DVD Context structures (prevent crashes in callbacks)
-    const uint32_t kContextBase = GUEST_ADDRESS(DVD::sLowContext);
-    constexpr uint32_t kMagicValue = 0xFEEBDAED;
-    for (int i = 0; i < 4; i++) {
-        uint32_t ctx = kContextBase + i * 0x20;
-        Memory::Write32(ctx + 0x0C, kMagicValue);
-        Memory::Write32(ctx + 0x10, i);
-    }
-
-    // 3. Set Low Memory Globals (The "Magic" Identification)
-    // This tells the game "Yes, I am Mario Kart Wii"
     uint32_t diskHeader = 0x80000000;
     Memory::Write32(diskHeader + 0x00, CurrentDiscGameCode());
-    Memory::Write16(diskHeader + 0x04, 0x3031);     // '01' (Maker)
+    Memory::Write16(diskHeader + 0x04, static_cast<uint16_t>(kGame.MakerCode()));
     Memory::Write8(diskHeader + 0x06, 0x01);        // Disk #1
-    // 4. Scan Files
+
     const fs::path& rootPath = GetDvdRoot();
     
     // Map "<dvd_root>/files" -> "/"
@@ -881,16 +858,9 @@ extern "C" void DVDInit_HLE()
     LoadFstIndex();
     BuildAndPublishRuntimeFst(vanillaEntryCount);
 
-    // Initialize the translated DVD filesystem so it can use the published FST.
-    const uint32_t kDvdFsInitAddress = GUEST_ADDRESS(__DVDFSInit);
-    if (TranslatedFunctionRegistry::FindByAddressPtr(kDvdFsInitAddress)) {
-        InvokeIndirectCpu(kDvdFsInitAddress, &GetPersistentCpuContext());
-    }
-
     g_dvdInitialized = true;
     initializing = false;
 }
-PPC_NATIVE_OVERRIDE_VOID(DVD::Init, DVDInit_HLE, (), ());
 
 // FST-only DVD functions run translated so mods can override them safely.
 
@@ -1041,21 +1011,27 @@ PPC_NATIVE_OVERRIDE(DVD::ReadAbsAsyncPrio, DVD__ReadAbsAsyncPrio_HLE, int32_t,
 // Low-Level / Core DVD (The "Magic" Handlers)
 // ============================================================================
 
-// DVDLowInit
-extern "C" int32_t DVDLowInit_HLE() {
-    // Just ensure init is done
-    DVDInit_HLE(); 
-    return 1;
+static void WriteDriveInfo(uint32_t address) {
+    std::array<uint8_t, 0x20> info{};
+    BigEndian::Write32(info.data(), 2);
+    BigEndian::Write32(info.data() + 4, 0x20060526);
+    BigEndian::Write32(info.data() + 8, 0x41000000);
+    CopyToGuestAsDma(address, info.data(), info.size());
 }
-PPC_NATIVE_OVERRIDE(DVD::LowInit, DVDLowInit_HLE, int32_t, (), ());
 
-// DVDLowInquiry(DVDDriveInfo* info, DVDLowCallback cb); reports a retail drive.
+static void WriteDiscId(uint32_t address) {
+    std::array<uint8_t, 0x20> id{};
+    BigEndian::Write32(id.data(), CurrentDiscGameCode());
+    BigEndian::Write16(id.data() + 4, static_cast<uint16_t>(kGame.MakerCode()));
+    id[6] = 1;
+    BigEndian::Write32(id.data() + 0x18, 0x5D1C9EA3);
+    CopyToGuestAsDma(address, id.data(), id.size());
+}
+
 extern "C" int32_t DVDLowInquiry_HLE(uint32_t driveInfoPtr, uint32_t callback)
 {
     if (driveInfoPtr && Memory::Contains(driveInfoPtr, 0x20)) {
-        Memory::Write32(driveInfoPtr + 0x0, 0x00000002); // revision level, device code
-        Memory::Write32(driveInfoPtr + 0x4, 0x20060526); // release date
-        Memory::Write32(driveInfoPtr + 0x8, 0x41000000);
+        WriteDriveInfo(driveInfoPtr);
     }
     InvokeDvdLowCallback(callback, DvdReadContract::kInterruptTransferComplete);
     CompleteDvdCancelState();
@@ -1066,13 +1042,7 @@ PPC_NATIVE_OVERRIDE(DVD::LowInquiry, DVDLowInquiry_HLE, int32_t, (uint32_t b, ui
 // DVDLowReadDiskID
 extern "C" int32_t DVDLowReadDiskID_HLE(uint32_t diskIdPtr, uint32_t callback) {
     if (diskIdPtr && Memory::Contains(diskIdPtr, 0x20)) {
-        for (uint32_t i = 0x07; i < 0x20; ++i) {
-            Memory::Write8(diskIdPtr + i, 0);
-        }
-        Memory::Write32(diskIdPtr + 0x00, CurrentDiscGameCode());
-        Memory::Write16(diskIdPtr + 0x04, 0x3031);
-        Memory::Write8 (diskIdPtr + 0x06, 0x01);
-        Memory::Write32(diskIdPtr + 0x18, 0x5D1C9EA3); // Wii disc magic
+        WriteDiscId(diskIdPtr);
     }
     InvokeDvdLowCallback(callback, DvdReadContract::kInterruptTransferComplete);
     CompleteDvdCancelState();
@@ -1089,66 +1059,252 @@ extern "C" int32_t DVDLowSeek_HLE(uint32_t offset, uint32_t callback) {
 }
 PPC_NATIVE_OVERRIDE(DVD::LowSeek, DVDLowSeek_HLE, int32_t, (uint32_t o, uint32_t c), (o, c));
 
-// DVDLowRead (and DVDLowUnencryptedRead)
-// The game calls this to read the Disk Header (offset 0) or raw data.
-extern "C" int32_t DVDLowRead_HLE(uint32_t buffer, uint32_t length, uint32_t offset, uint32_t callback)
-{
-    const auto finish = [callback](bool succeeded) {
-        const auto completion = DvdReadContract::CompletionFor(succeeded);
-        InvokeDvdLowCallback(callback, completion.callbackResult);
-        CompleteDvdCancelState();
-        return completion.returnValue;
-    };
+static uint32_t g_driveError = 0;
 
-    if (length == 0) {
-        return finish(true);
+static bool ReadDisc(uint32_t buffer, uint32_t length, uint32_t offset, bool raw, DiscOffset unit) {
+    if (length == 0) return true;
+    if (!buffer || !Memory::Contains(buffer, length)) return false;
+    if (!raw && !g_partitionOpen) return false;
+
+    Dvd::EnsureDiscIndex();
+    const uint64_t bytes = uint64_t{offset} * 4;
+    if (bytes + length <= g_bootHeader.size()) {
+        CopyToGuestAsDma(buffer, g_bootHeader.data() + bytes, length);
+        if (!offset && length >= 0x20) WriteDiscId(buffer);
+        return true;
     }
 
-    if (offset == 0 && length >= 0x20) {
-        if (!Memory::Contains(buffer, length)) {
-            ReportDvdReadError("<synthetic disc header>", offset, length,
-                               "DVD read destination is outside guest memory");
-            return finish(false);
+    // an extracted data directory represents a single game partition.
+    if (raw && (offset == 0x10000 || offset == 0x10008) && length == 0x20) {
+        std::array<uint8_t, 0x20> table{};
+        if (offset == 0x10000) {
+            BigEndian::Write32(table.data(), 1);
+            BigEndian::Write32(table.data() + 4, 0x10008);
+        } else {
+            BigEndian::Write32(table.data(), 0x50000 / 4);
         }
-        Memory::Write32(buffer + 0x00, CurrentDiscGameCode());
-        Memory::Write16(buffer + 0x04, 0x3031);     // 01
+        CopyToGuestAsDma(buffer, table.data(), table.size());
+        return true;
+    }
+    if (raw && offset == 0x13800 && length == 0x20) {
+        DVDFileEntry region{GetDvdRoot() / "disc" / "region.bin", {}, 0x20};
+        DvdReadContract::HostReadFailure failure;
+        return ReadToGuest(region, 0, length, buffer, failure);
+    }
+    if (!raw && offset != 0 && offset == BigEndian::Read32(g_bootHeader.data() + 0x424) &&
+        length <= g_dvdFstReservedSize && DvdReadContract::FitsDmaRead(0, length, g_fstSize)) {
+        std::memmove(Memory::GetPointer(buffer, length), Memory::GetPointer(g_dvdFstReservedBase, length), length);
         GxNotifyGuestRamDmaWrite(buffer, length);
-        return finish(true);
+        return true;
     }
 
     AbsReadResult readInfo;
-    if (!ResolveAbsRead(offset, length, readInfo)) {
+    if (!ResolveAbsRead(offset, length, readInfo, unit)) {
         ReportDvdReadError("<unmapped DVD offset>", offset, length,
                            "absolute DVD read offset is not mapped to a host file");
-        return finish(false);
+        return false;
     }
-    if (readInfo.readLength != length) {
+    if (!DvdReadContract::FitsDmaRead(readInfo.fileOffset, length, readInfo.entry->size)) {
         ReportDvdReadError(HostPathText(readInfo.entry->hostPath), readInfo.fileOffset, length,
                            "requested range extends beyond the indexed DVD file");
-        return finish(false);
-    }
-    if (!Memory::Contains(buffer, length)) {
-        ReportDvdReadError(HostPathText(readInfo.entry->hostPath), readInfo.fileOffset, length,
-                           "DVD read destination is outside guest memory");
-        return finish(false);
+        return false;
     }
 
     DvdReadContract::HostReadFailure failure;
     if (!ReadToGuest(*readInfo.entry, readInfo.fileOffset, readInfo.readLength, buffer, failure)) {
         ReportDvdReadError(HostPathText(readInfo.entry->hostPath), readInfo.fileOffset,
                            readInfo.readLength, DvdReadContract::Describe(failure));
-        return finish(false);
+        return false;
     }
+    if (readInfo.readLength < length) {
+        static constexpr uint8_t padding[32]{};
+        CopyToGuestAsDma(buffer + readInfo.readLength, padding, length - readInfo.readLength);
+    }
+    return true;
+}
 
-    return finish(true);
+static int32_t LowRead(uint32_t buffer, uint32_t length, uint32_t offset, uint32_t callback, bool raw) {
+    const bool success = ReadDisc(buffer, length, offset, raw, DiscOffset::BytesOrWords);
+    if (!success) g_driveError = 0x052100;
+    const auto completion = DvdReadContract::CompletionFor(success);
+    InvokeDvdLowCallback(callback, completion.callbackResult);
+    CompleteDvdCancelState();
+    return completion.returnValue;
+}
+
+extern "C" int32_t DVDLowRead_HLE(uint32_t buffer, uint32_t length, uint32_t offset, uint32_t callback) {
+    return LowRead(buffer, length, offset, callback, false);
 }
 PPC_NATIVE_OVERRIDE(DVD::LowRead, DVDLowRead_HLE, int32_t, (uint32_t b, uint32_t l, uint32_t o, uint32_t c), (b, l, o, c));
 
 // UnencryptedRead has the same completion and failure contract as DVDLowRead.
 extern "C" int32_t DVDLowUnencryptedRead_HLE(uint32_t b, uint32_t l, uint32_t o, uint32_t c) {
-    return DVDLowRead_HLE(b, l, o, c);
+    return LowRead(b, l, o, c, true);
 }
 PPC_NATIVE_OVERRIDE(DVD::LowUnencryptedRead, DVDLowUnencryptedRead_HLE, int32_t, (uint32_t b, uint32_t l, uint32_t o, uint32_t c), (b, l, o, c));
+
+namespace Dvd {
+
+using DvdReadContract::kInterruptTransferComplete;
+using DvdReadContract::kInterruptDriveError;
+using RuntimeHle::IoVector;
+
+static int32_t DriveError(uint32_t error) {
+    g_driveError = error;
+    return kInterruptDriveError;
+}
+
+static int32_t UnknownCommand(uint32_t cmd) {
+    static std::unordered_set<uint32_t> logged;
+    if (logged.insert(cmd).second) {
+        RT_LOGF(RT_TAG_DVD, "unsupported /dev/di command 0x%x\n", cmd);
+    }
+    return DriveError(0x052000);
+}
+
+static bool HasBytes(IoVector buffer, size_t count) {
+    return buffer.address && buffer.size >= count && Memory::Contains(buffer.address, count);
+}
+
+int32_t Ioctl(uint32_t cmd, uint32_t input, uint32_t inputSize, uint32_t output, uint32_t outputSize) {
+    const IoVector out{output, outputSize};
+    switch (cmd) {
+    case 0x12:
+        if (!HasBytes(out, 0x20)) return -4;
+        WriteDriveInfo(output);
+        break;
+    case 0x70:
+        if (!HasBytes(out, 0x20)) return -4;
+        WriteDiscId(output);
+        break;
+    case 0x71: // read
+    case 0x8d: { // unencrypted read
+        if (!HasBytes({input, inputSize}, 0x20)) return -4;
+        const uint32_t length = Memory::Read32(input + 4);
+        const uint32_t offset = Memory::Read32(input + 8);
+        if (length && !HasBytes(out, length)) return -4;
+        if (!ReadDisc(output, length, offset, cmd == 0x8d, DiscOffset::Words)) {
+            return DriveError(0x052100);
+        }
+        break;
+    }
+    case 0x7a: // cover closed
+    case 0x95: // status
+    case 0x96: // control
+    case 0xe0: // request error
+    case 0xe3: // stop motor
+    case 0xe4: // audio buffer config
+        if (!HasBytes(out, 4)) return -4;
+        Memory::Write32(output, cmd == 0xe0 ? std::exchange(g_driveError, 0u) : 0);
+        break;
+    case 0x8a: // reset
+        g_driveError = 0;
+        break;
+    case 0x8c: // close partition
+        g_partitionOpen = false;
+        break;
+    case 0x86: // clear cover interrupt
+    case 0xab: // seek
+    case 0xdd: // set maximum rotation
+        break;
+    case 0xa4: // report key is unsupported on a game disc
+        return DriveError(0x053100);
+    case 0xda: { // burst cutting area
+        if (!HasBytes(out, 0x40)) return -4;
+        std::array<uint8_t, 0x40> bca{};
+        std::ifstream file(GetDvdRoot() / "disc" / "bca.bin", std::ios::binary);
+        if (!file.read(reinterpret_cast<char*>(bca.data()), bca.size())) {
+            bca.fill(0);
+            bca[0x33] = 1;
+        }
+        CopyToGuestAsDma(output, bca.data(), bca.size());
+        break;
+    }
+    default:
+        return UnknownCommand(cmd);
+    }
+    return kInterruptTransferComplete;
+}
+
+static int32_t PartitionParameters(uint32_t cmd, const std::array<IoVector, 10>& vec) {
+    const auto tmd = DiscInfo::Tmd();
+    const auto ticket = DiscInfo::Ticket();
+    const auto certPath = GetDvdRoot() / "cert.bin";
+    std::error_code ec;
+    const auto certSize = fs::file_size(certPath, ec);
+    if (ec || certSize > UINT32_MAX || tmd.empty() || ticket.empty()) return DriveError(0x031100);
+
+    if (cmd == 0x92) {
+        if (!HasBytes(vec[1], 4) || !HasBytes(vec[2], 4)) return -4;
+        Memory::Write32(vec[1].address, static_cast<uint32_t>(tmd.size()));
+        Memory::Write32(vec[2].address, static_cast<uint32_t>(certSize));
+        return kInterruptTransferComplete;
+    }
+
+    if (!HasBytes(vec[1], 4) || !HasBytes(vec[2], 4) ||
+        Memory::Read32(vec[1].address) < tmd.size() || Memory::Read32(vec[2].address) < certSize ||
+        !HasBytes(vec[3], ticket.size()) || !HasBytes(vec[4], 4) || !HasBytes(vec[5], tmd.size()) ||
+        !HasBytes(vec[6], 4) || !HasBytes(vec[7], certSize) || !HasBytes(vec[8], 4) ||
+        !HasBytes(vec[9], 0x18000)) return -4;
+
+    DvdReadContract::HostReadFailure failure;
+    std::vector<uint8_t> certs, hashes;
+    if (!DvdReadContract::ReadExact(certPath, 0, static_cast<uint32_t>(certSize), certs, failure) ||
+        !DvdReadContract::ReadExact(GetDvdRoot() / "h3.bin", 0, 0x18000, hashes, failure)) {
+        return DriveError(0x031100);
+    }
+    CopyToGuestAsDma(vec[3].address, ticket.data(), ticket.size());
+    Memory::Write32(vec[4].address, static_cast<uint32_t>(tmd.size()));
+    CopyToGuestAsDma(vec[5].address, tmd.data(), tmd.size());
+    Memory::Write32(vec[6].address, static_cast<uint32_t>(certs.size()));
+    CopyToGuestAsDma(vec[7].address, certs.data(), certs.size());
+    Memory::Write32(vec[8].address, 0x20000 / 4);
+    CopyToGuestAsDma(vec[9].address, hashes.data(), hashes.size());
+    return kInterruptTransferComplete;
+}
+
+int32_t Ioctlv(uint32_t cmd, uint32_t numIn, uint32_t numOut, uint32_t vectors) {
+    switch (cmd) {
+    case 0x8b: // open partition
+        if (numIn != 3 || numOut != 2) return -4;
+        break;
+    case 0x94: // open with tmd and ticket view
+        if (numIn != 4 || numOut != 1) return -4;
+        break;
+    case 0x92: // partition buffer sizes
+        if (numIn != 1 || numOut != 2) return -4;
+        break;
+    case 0x90: // partition parameters
+        if (numIn != 3 || numOut != 7) return -4;
+        break;
+    default:
+        return UnknownCommand(cmd);
+    }
+
+    if (!vectors || !Memory::Contains(vectors, (numIn + numOut) * 8)) return -4;
+    std::array<IoVector, 10> vec{};
+    for (uint32_t i = 0; i < numIn + numOut; ++i) {
+        vec[i] = RuntimeHle::ReadIoVector(vectors, i);
+    }
+    if (!HasBytes(vec[0], 0x20)) return -4;
+    if (cmd == 0x92 || cmd == 0x90) return PartitionParameters(cmd, vec);
+
+    if (!HasBytes(vec[4], 4)) return -4;
+    for (uint32_t i = 1; i < numIn; ++i) {
+        if (vec[i].size && !HasBytes(vec[i], vec[i].size)) return -4;
+    }
+    if (cmd == 0x8b) {
+        const auto tmd = DiscInfo::Tmd();
+        if (tmd.empty()) return DriveError(0x031100);
+        if (!HasBytes(vec[3], tmd.size())) return -4;
+        CopyToGuestAsDma(vec[3].address, tmd.data(), tmd.size());
+    }
+    g_partitionOpen = true;
+    Memory::Write32(vec[4].address, 0);
+    return kInterruptTransferComplete;
+}
+
+}
 
 // ============================================================================
 // Other Necessary Stubs
@@ -1157,6 +1313,9 @@ PPC_NATIVE_OVERRIDE(DVD::LowUnencryptedRead, DVDLowUnencryptedRead_HLE, int32_t,
 extern "C" int32_t DVDCheckDevice_HLE() { return 1; } // Ready
 PPC_NATIVE_OVERRIDE(__DVDCheckDevice, DVDCheckDevice_HLE, int32_t, (), ());
 
-extern "C" int32_t DVDLowClearCoverInterrupt_HLE(uint32_t cb) { return 1; }
+extern "C" int32_t DVDLowClearCoverInterrupt_HLE(uint32_t cb) {
+    InvokeDvdLowCallback(cb, DvdReadContract::kInterruptTransferComplete);
+    return 1;
+}
 PPC_NATIVE_OVERRIDE(DVD::LowClearCoverInterrupt, DVDLowClearCoverInterrupt_HLE, int32_t, (uint32_t cb), (cb));
 

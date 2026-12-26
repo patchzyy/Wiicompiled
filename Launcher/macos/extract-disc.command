@@ -26,6 +26,8 @@ EOF
 game=""
 assets_dir=""
 nodtool=""
+translator_bin=""
+cmake_bin=cmake
 workspace=$(cd "$script_dir/../.." && pwd)
 while (($#)); do
     case "$1" in
@@ -33,6 +35,8 @@ while (($#)); do
         --game) game=${2:-}; shift 2 ;;
         --assets-dir) assets_dir=${2:-}; shift 2 ;;
         --nodtool) nodtool=${2:-}; shift 2 ;;
+        --translator-bin) translator_bin=${2:-}; shift 2 ;;
+        --cmake) cmake_bin=${2:-}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) fail "unknown option: $1" ;;
     esac
@@ -153,10 +157,27 @@ printf 'MKWCBUILD:STEP:validate-disc Checking the selected disc image\n'
 disc_info=$("$nodtool" info "$game") || fail 'nodtool could not read the disc image'
 game_id=$(awk '/^Game ID: / { print $3; exit }' <<<"$disc_info")
 [[ -n "$game_id" ]] || fail 'nodtool did not report the disc game ID'
-project=$(mkw_project_for_game "$workspace" "$game_id") || fail "disc $game_id is not a supported Mario Kart Wii release"
-expected_dol_sha256=$(mkw_project_pin "$project" dol)
-expected_rel_sha256=$(mkw_project_pin "$project" rel)
-[[ -n "$expected_dol_sha256" && -n "$expected_rel_sha256" ]] || fail "$project does not pin the clean $game_id digests"
+if [[ -n "$translator_bin" ]]; then
+    translator() { "$translator_bin" "$@"; }
+    mkw_resolve_project "$workspace" "$game_id" || fail "unsupported disc $game_id"
+    expected_rel_sha256=$rel_sha
+else
+    # standalone extraction can precede the first translator build.
+    expected_dol_sha256=""; expected_rel_sha256=""
+    for project in "$workspace"/projects/{mkwii,mkwii-ntsc-j,mkwii-ntsc-u}/recomp.yml; do
+        [[ -f "$project" ]] || continue
+        read -r id dol rel <<< "$(awk '
+            /^game_id:/ {id=$2}
+            /^dol_sha256:/ {dol=$2}
+            $1 == "sha256:" && !rel {rel=$2}
+            END {print id, tolower(dol), tolower(rel)}
+        ' "$project")"
+        [[ "$id" == "$game_id" ]] || continue
+        expected_dol_sha256=$dol; expected_rel_sha256=$rel
+        break
+    done
+fi
+[[ -n "$expected_dol_sha256" && -n "$expected_rel_sha256" ]] || fail "disc $game_id is not a supported Mario Kart Wii release"
 
 # Sorted "<size> <path>" of every extracted file; recorded at extraction, compared on reuse.
 data_manifest() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 stat -f '%z %N'); }

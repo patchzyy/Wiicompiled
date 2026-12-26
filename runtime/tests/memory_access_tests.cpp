@@ -28,8 +28,19 @@ bool HandleExecutableWrite(uint32_t, size_t, uint64_t) { return false; }
 
 void SystemBridge::DumpCpuState(const CpuContext*) {}
 void ShowRuntimeFatalPopup(std::string_view, std::string_view) noexcept { std::abort(); }
-bool HollywoodGpio_Read32(uint32_t, uint32_t&) { return false; }
-bool HollywoodGpio_Write32(uint32_t, uint32_t) { return false; }
+const char* MissingGuestSymbolName(uint32_t) { return nullptr; }
+
+static uint32_t gpioWord;
+bool HollywoodGpio_Read32(uint32_t address, uint32_t& value) {
+    if (address != kHollywoodGpioBOut) return false;
+    value = gpioWord;
+    return true;
+}
+bool HollywoodGpio_Write32(uint32_t address, uint32_t value) {
+    if (address != kHollywoodGpioBOut) return false;
+    gpioWord = value;
+    return true;
+}
 static std::vector<uint32_t>* fifoFloats;
 extern "C" void GX_HLE_FIFO_WriteFloat(float value) {
     if (!fifoFloats) std::abort();
@@ -1029,6 +1040,20 @@ void CheckDisplacementRoundTrip(uint32_t base, uint32_t seed) {
             "FlatWriteAfterReadFloat32D/KnownSingleD wrote the wrong bytes");
 }
 
+void TestHardwareRegisterLanes() {
+    constexpr uint32_t base = kHollywoodGpioBOut;
+    MemoryInline::FlatWrite32(base, 0x12345678u);
+    Require(Memory::Read8(base) == 0x12 && Memory::Read8(base + 1) == 0x34 &&
+                Memory::Read8(base + 2) == 0x56 && Memory::Read8(base + 3) == 0x78,
+            "hardware byte order");
+    MemoryInline::FlatWrite8D<1>(base, 0xAB);
+    MemoryInline::FlatWrite8(base + 3, 0xCD);
+    Require(Memory::Read16(base) == 0x12AB && Memory::Read16(base + 2) == 0x56CD,
+            "hardware byte writes changed adjacent bytes");
+    MemoryInline::FlatWrite16D<2>(base, 0xFEDC);
+    Require(Memory::Read32(base) == 0x12ABFEDCu, "hardware halfword write changed adjacent bytes");
+}
+
 void TestDisplacementForms() {
     for (int32_t d = GuestFlat::kFlatMinDisplacement; d <= GuestFlat::kFlatMaxDisplacement; ++d) {
         Require(MemoryInline::FlatDispMayWriteMmio(0xCC000000u - static_cast<uint32_t>(d)) &&
@@ -1230,6 +1255,7 @@ int main(int argc, char** argv) {
             TestSplitStores();
             TestFlatWriteAfterRead();
             TestNativeSingleStores();
+            TestHardwareRegisterLanes();
             TestDisplacementForms();
         }
         if (selection == "all" || selection == "single-loads") TestSingleLoads();

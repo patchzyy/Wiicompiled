@@ -1,8 +1,8 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using Translator.Cli.Configuration;
+using Translator.Core.Loading;
 using Translator.Core.Mods.Mkwii;
 using Translator.Core.Parsing.Kamek;
 using PayloadFiles = WiiCompiled.Setup.Common.RetroWfcPayload;
@@ -19,34 +19,14 @@ public sealed class RegionalRetroRewindTests
         string directory, string gameId, string region, uint hook, uint integritySite, uint expectedBranch)
     {
         var root = ProjectPathsForTests.FindRepositoryRoot();
-        var source = File.ReadAllText(Path.Combine(root, "projects", directory, "recomp.yml"));
-        var expectedDolHash = Regex.Match(source, @"sha256: ([0-9a-f]{64})").Groups[1].Value;
-        var scratch = Path.Combine(Path.GetTempPath(), $"retro-profile-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(scratch);
-        TranslationProjectConfig project;
-        try
-        {
-            // Keep this suite binary-free: substitute only the retail input paths and hashes.
-            // The profile block, including its original compatibility pins, is read unchanged.
-            var input = Path.Combine(scratch, "input.bin");
-            File.WriteAllBytes(input, new byte[0x100]);
-            var hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(input))).ToLowerInvariant();
-            source = source.Replace("workspace_root: ../..", $"workspace_root: {root}")
-                .Replace("path: Assets/main.dol", $"path: {input}")
-                .Replace("path: Assets/StaticR.rel", $"path: {input}");
-            source = Regex.Replace(source, @"(?m)^    sha256: [0-9a-f]{64}\r?$", $"    sha256: {hash}");
-            var manifest = Path.Combine(scratch, "recomp.yml");
-            File.WriteAllText(manifest, source);
-            project = TranslationProjectConfig.Load(manifest);
-        }
-        finally { Directory.Delete(scratch, true); }
+        var project = TranslationProjectConfig.Parse(Path.Combine(root, "projects", directory, "recomp.yml"));
         var profile = project.Profiles["retro-rewind"];
-        Assert.True(profile.Enabled);
-        Assert.Equal(gameId, profile.RequiresGameId);
-        Assert.Equal(expectedDolHash, profile.RequiresDolSha256);
+        Assert.Equal(gameId, project.Identity.GameId);
         Assert.Equal(region, profile.Region);
         Assert.Equal(PayloadFiles.PayloadUri(gameId), profile.RetroWfcPayload);
-        Assert.Equal(hook, profile.RetroWfcLegacyBootstrapHook);
+        var map = FunctionMap.Load(project.FunctionMapPath);
+        var bootstrapAddress = Assert.Single(map.AddressesOf(RetroWfcBootstrapSuppressor.HookedFunction));
+        Assert.Equal(hook, bootstrapAddress);
 
         // The pack checks the static branch bytes at Page::IncrementDuration + 0x18.
         // Its hook is module offset 0x124. A PAL link base in an NTSC profile translates
@@ -58,7 +38,7 @@ public sealed class RegionalRetroRewindTests
         // Selecting a region and suppressing a PAL hook in it must not succeed.
         var bootstrap = new KamekCommand(0, 0, KamekCommandId.Branch, true, hook, [0x100u]);
         var chunk = new KamekChunk(0, 0, 0, 4, 0, 0, 4, new byte[4], [bootstrap]);
-        Assert.Empty(RetroWfcBootstrapSuppressor.Suppress(chunk, profile.RetroWfcLegacyBootstrapHook!.Value).Commands);
+        Assert.Empty(RetroWfcBootstrapSuppressor.Suppress(chunk, bootstrapAddress).Commands);
         if (region != "P")
             Assert.Throws<InvalidDataException>(() => RetroWfcBootstrapSuppressor.Suppress(chunk, 0x800ED6E8u));
     }

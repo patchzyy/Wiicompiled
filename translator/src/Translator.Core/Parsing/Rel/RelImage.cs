@@ -2,16 +2,17 @@ using Translator.Core.Loading;
 
 namespace Translator.Core.Parsing.Rel;
 
-public sealed class RelImage
+/// <summary>A module linked at the address its translated code runs from.</summary>
+public sealed class RelImage(RelFile file, uint baseAddress)
 {
-    public RelImage(byte[] data, uint baseAddress)
-    {
-        Data = data;
-        BaseAddress = baseAddress;
-        Range = AddressRange.FromStartAndSize(baseAddress, (uint)data.Length);
-    }
+    public RelFile Module { get; } = file;
+    public byte[] Data { get; } = file.BuildMemory();
+    public uint BaseAddress { get; } = baseAddress;
+    public AddressRange Range { get; } = AddressRange.FromStartAndSize(baseAddress, file.Size);
 
-    public byte[] Data { get; }
-    public uint BaseAddress { get; }
-    public AddressRange Range { get; }
+    public IEnumerable<uint> EntryPoints => Module.EntryPoints.Select(offset => BaseAddress + offset);
+
+    public IEnumerable<AddressRange> ExecutableRanges => Module.Sections
+        .Where(section => section is { Executable: true, FileOffset: not 0, Size: > 0 })
+        .Select(section => AddressRange.FromStartAndSize(BaseAddress + section.FileOffset, section.Size));
 }

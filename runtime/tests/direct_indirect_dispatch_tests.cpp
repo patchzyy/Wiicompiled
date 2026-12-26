@@ -1,13 +1,13 @@
 // The direct-mapped indirect dispatch table must answer exactly what the record lookup it fronts
 // would let the fast path call: the winning record's entry for an unguarded, aligned record, and a
 // miss (the record path) for every other address.
+#define MKW_TRANSLATED_CODE 1
 #include "guest_abi/guest_abi.h"
 #include "direct_indirect_dispatch.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <vector>
-
 
 template <> struct KnownTypedNativeCpuCall<0x80001100u> {
     static constexpr bool kPure = true;
@@ -24,7 +24,8 @@ template <> struct KnownTypedNativeCpuCall<0x80001108u> : KnownTypedNativeCpuCal
 template <> struct KnownNativeCpuCall<0x80001108u> {
     static constexpr bool kAvailable = true;
 };
-template <> struct KnownTypedNativeCpuCall<0x8023BD38u> : KnownTypedNativeCpuCall<0x80001100u> {};
+constexpr uint32_t kOptions = GUEST_ADDRESS(EGG::ScnRenderer::CreatePath);
+template <> struct KnownTypedNativeCpuCall<kOptions> : KnownTypedNativeCpuCall<0x80001100u> {};
 
 namespace {
 
@@ -47,7 +48,7 @@ void TestResidentNativeDispatch() {
     Require(!TryInvokeResidentNativeCpu<0x80001100u>(&r3, r3, 0u), "wrong argument count keeps dispatch");
     Require(!TryInvokeResidentNativeCpu<0x80001108u>(&r3, r3), "context native takes precedence");
     Require(!TryInvokeResidentNativeCpu<0x8000110Cu>(&r3, r3), "unknown call falls back");
-    Require(!TryInvokeResidentNativeCpu<0x8023BD38u>(&r3, r3), "runtime call options keep dispatch");
+    Require(!TryInvokeResidentNativeCpu<kOptions>(&r3, r3), "runtime call options keep dispatch");
     Require(r3 == 0xFFFFFFFEu, "fallback leaves the input untouched");
 }
 

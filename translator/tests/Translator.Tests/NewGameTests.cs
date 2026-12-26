@@ -1,0 +1,220 @@
+using System.Buffers.Binary;
+using System.Text;
+using Translator.Cli.Configuration;
+using Translator.Core.Loading;
+using Translator.Core.NewGame;
+using Translator.Core.Parsing.Dol;
+using Xunit;
+
+namespace Translator.Tests;
+
+public sealed class NewGameTests
+{
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BuildsAProjectFromDiscFilesWithoutReplacingAssets(bool partitioned)
+    {
+        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        workspace.RunChecked(["make-signatures", "--project", workspace.Project]);
+        workspace.RunChecked(["make-signatures", "--project", workspace.Project]);
+        var catalog = Path.Combine(workspace.Root, "translator", "src", "Translator.Core", "NewGame", "Signatures.jsonl");
+        Assert.Equal("caller", Assert.Single(SdkSignature.Read(catalog)).Name);
+
+        var disc = Path.Combine(workspace.Root, "disc");
+        var data = partitioned ? Path.Combine(disc, "DATA") : disc;
+        var sys = Directory.CreateDirectory(Path.Combine(data, "sys")).FullName;
+        var header = new byte[0x60];
+        "TEST01"u8.CopyTo(header);
+        Encoding.ASCII.GetBytes("Game: #1").CopyTo(header, 0x20);
+        File.WriteAllBytes(Path.Combine(sys, "boot.bin"), header);
+        File.Copy(workspace.Dol, Path.Combine(sys, "main.dol"));
+        File.WriteAllBytes(workspace.Dol, [42]);
+        var files = Directory.CreateDirectory(Path.Combine(data, "files", "modules")).FullName;
+        var module = new byte[0x60];
+        void Word(int offset, uint word) => BinaryPrimitives.WriteUInt32BigEndian(module.AsSpan(offset), word);
+        Word(0, 1);
+        Word(0x0C, 2);
+        Word(0x10, 0x48);
+        module[0x30] = 1;
+        Word(0x34, 4);
+        Word(0x50, 0x59);
+        Word(0x54, 8);
+        Word(0x58, 0x60000000);
+        Word(0x5C, 0x4E800020);
+        var compressed = new List<byte> { 0x11, (byte)module.Length, 0, 0 };
+        foreach (var group in module.Chunk(8))
+        {
+            compressed.Add(0);
+            compressed.AddRange(group);
+        }
+        File.WriteAllBytes(Path.Combine(files, "engine.rel.LZ"), compressed.ToArray());
+        File.WriteAllBytes(Path.Combine(files, "compressed.REL"), "Yay0"u8.ToArray());
+
+        string[] args = partitioned ? ["new-game", disc, "--name", "the game"] : ["new-game", disc];
+        var run = workspace.RunChecked(args);
+        Assert.Contains("compressed.REL", run.Error);
+        var directory = Path.Combine(workspace.Root, "projects", partitioned ? "the game" : "test01");
+        var project = TranslationProjectConfig.Load(Path.Combine(directory, "recomp.yml"));
+        Assert.Equal("Game: #1", project.Identity.DisplayName);
+        Assert.Equal("TEST01", project.Identity.GameId);
+        Assert.Equal(ChecksumUtilities.Sha256HexOfFile(Path.Combine(sys, "main.dol")), project.Inputs.Dol.Sha256);
+        var rel = Assert.Single(project.Inputs.Rels);
+        Assert.Equal(Path.Combine(directory, "Assets", "modules", "engine.rel"), rel.Path);
+        Assert.Null(rel.LoadAddress);
+        Assert.Equal(ChecksumUtilities.Sha256Hex(module), rel.Sha256);
+        var map = FunctionMap.Load(project.FunctionMapPath);
+        Assert.Equal("caller", map.NameOf(0x80004000));
+        Assert.True(map.Contains(MemoryLayout.RelHomes + 0x5C));
+        Assert.Equal(2, Directory.GetFiles(directory).Length);
+        Assert.Equal(new byte[] { 42 }, File.ReadAllBytes(workspace.Dol));
+        Assert.Equal(Path.Combine(directory, "Assets", "main.dol"), project.Inputs.Dol.Path);
+        Assert.Equal(module, File.ReadAllBytes(rel.Path));
+
+        var staged = Directory.CreateDirectory(Path.Combine(workspace.Root, "projects", "staged")).FullName;
+        var manifest = Path.Combine(staged, "recomp.yml");
+        File.Copy(project.SourcePath, manifest);
+        var fallback = TranslationProjectConfig.Parse(manifest);
+        Assert.Equal(workspace.Dol, fallback.Inputs.Dol.Path);
+        Assert.Equal(Path.Combine(workspace.Root, "Assets", "modules", "engine.rel"), Assert.Single(fallback.Inputs.Rels).Path);
+        Assert.NotEqual(0, workspace.Run(args).ExitCode);
+        Assert.NotEqual(0, workspace.Run(["new-game", disc, "--name", "../outside"]).ExitCode);
+    }
+
+    [Fact]
+    public void DecodesOverlappingRunsAndRejectsBadDistancesAndLengths()
+    {
+        byte[] abc = "abcabcabc"u8.ToArray();
+        Assert.Equal(abc, RelCompression.Decode([0x10, 9, 0, 0, 0x10, 97, 98, 99, 0x30, 2]));
+        Assert.Equal(abc, RelCompression.Decode([0x11, 9, 0, 0, 0x10, 97, 98, 99, 0x50, 2]));
+        Assert.Equal(abc, RelCompression.Decode([.. "Yaz0"u8, 0, 0, 0, 9, .. new byte[8], 0xE0, 97, 98, 99, 0x40, 2]));
+        Assert.Equal(new byte[18], RelCompression.Decode([0x11, 18, 0, 0, 0x40, 0, 0, 0, 0]));
+        Assert.Equal(new byte[274], RelCompression.Decode([0x11, 18, 1, 0, 0x40, 0, 0x10, 0, 0, 0]));
+        Assert.Throws<InvalidDataException>(() => RelCompression.Decode([0x10, 4, 0, 0, 0x80, 0, 0]));
+        Assert.Throws<InvalidDataException>(() => RelCompression.Decode([0x11, 2, 0, 0, 0x40, 0, 0x20, 0]));
+        Assert.Throws<InvalidDataException>(() => RelCompression.Decode([0x11, 3, 0, 0, 0, 1]));
+    }
+
+    [Fact]
+    public void RecoversRelocatedDataAndUsesTheCallerToChooseBetweenEqualBodies()
+    {
+        var map = FunctionMap.Parse([
+            "80004000 start", "80004010 caller", "80004034 leaf", "8000403c other",
+            "80010010 first", "80010014 second", "80010018 third", "8001001c fourth", "80010020 fifth"
+        ], "source");
+        var source = Image(1, 0x10, 0x48000009);
+        var signatures = SdkSignature.Generate(source, map, ["caller", "leaf"], []).ToArray();
+        var result = FunctionMap.Parse(SdkMatcher.CreateMap(Image(2, 0x30, 0x48000011), signatures), "target");
+
+        Assert.Equal("caller", result.NameOf(0x80004010));
+        Assert.Equal("leaf", result.NameOf(0x8000403c));
+        Assert.Null(result.NameOf(0x80004034));
+        Assert.Equal("first", result.NameOf(0x80020030));
+        Assert.Equal("second", result.NameOf(0x80020034));
+        Assert.Equal("third", result.NameOf(0x80020038));
+        Assert.Equal("fourth", result.NameOf(0x8002003c));
+        Assert.Equal("fifth", result.NameOf(0x80020040));
+        Assert.True(result.Contains(0x80004044));
+    }
+
+    [Fact]
+    public void LeavesAmbiguousFunctionsAndTheirDataUnnamed()
+    {
+        var image = Image(1, 0x10, 0x48000009);
+        var source = FunctionMap.Parse(["80004034 leaf", "8000403c copy", "80010010 global"], "source");
+        var signatures = SdkSignature.Generate(image, source, ["leaf"], []);
+        var result = FunctionMap.Parse(SdkMatcher.CreateMap(image, signatures), "target");
+        Assert.Empty(result.AddressesOf("leaf"));
+        Assert.Empty(result.AddressesOf("global"));
+        Assert.True(result.Contains(0x80004034));
+        Assert.True(result.Contains(0x8000403c));
+    }
+
+    [Fact]
+    public void ASharedGlobalDisambiguatesLeafFunctionsWithoutACallEdge()
+    {
+        var map = FunctionMap.Parse([
+            "80004010 reader", "80004034 leaf", "8000403c copy", "80010010 global"
+        ], "source");
+        var signatures = SdkSignature.Generate(Image(1, 0x10, 0x48000201), map, ["reader", "leaf"], []);
+        var lines = SdkMatcher.CreateMap(Image(2, 0x30, 0x48000301, 4), signatures);
+        var result = FunctionMap.Parse(lines, "target");
+        Assert.Equal("global", result.NameOf(0x80020030));
+        Assert.Equal("leaf", result.NameOf(0x80004034));
+        Assert.Null(result.NameOf(0x8000403c));
+    }
+
+    [Fact]
+    public void ConflictingNamesForOneHashAndAddressStayUnresolved()
+    {
+        var image = Image(1, 0x10, 0x48000009);
+        var map = FunctionMap.Parse(["80004010 reader", "80004034 0x80004034"], "source");
+        var signature = Assert.Single(SdkSignature.Generate(image, map, ["reader"], []));
+        var lines = SdkMatcher.CreateMap(image, [signature, signature with { Name = "other" }]);
+        var result = FunctionMap.Parse(lines, "target");
+        Assert.Empty(result.AddressesOf("reader"));
+        Assert.Empty(result.AddressesOf("other"));
+    }
+
+    [Fact]
+    public void IgnoresGameOnlyReferencesAndTheirCallers()
+    {
+        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        var source = Path.Combine(workspace.Root, "runtime", "src");
+        var games = Directory.CreateDirectory(Path.Combine(source, "games", "test")).FullName;
+        File.WriteAllText(Path.Combine(games, "hook.cpp"), "GUEST_ADDRESS(Game::Update) GUEST_ADDRESS(caller)");
+        var (shared, excluded) = SdkSignature.RuntimeNames(source);
+        Assert.Contains("caller", shared);
+        Assert.DoesNotContain("Game::Update", shared);
+        var map = FunctionMap.Parse(["80004010 caller", "80004034 Game::Update"], "source");
+        var signatures = SdkSignature.Generate(Image(1, 0x10, 0x48000009), map, shared, [], excluded);
+        Assert.Empty(Assert.Single(signatures).Calls);
+    }
+
+    [Fact]
+    public void ShortIdenticalFunctionsNeedMatchingCodeOnBothSides()
+    {
+        static DolFile Program(uint after) => SyntheticDolFactory.Create(0x80004000, 0, 0,
+            SyntheticDolFactory.Text(0, 0x80004000,
+                0x3C208001, 0x3C408002, 0x3DA08003, 0x60000000,
+                0x38600001, 0x38800002, 0x38A00003, 0x4E800020,
+                0x90830018, 0x4E800020,
+                after, 0x38800005, 0x38A00006, 0x60000000,
+                0x38600007, 0x38800008, 0x38A00009, 0x4E800020,
+                0x90830018, 0x4E800020));
+        var source = Program(0x38600004);
+        var map = FunctionMap.Parse(["80004020 setter", "80004028 0x80004028"], "source");
+        var signatures = SdkSignature.Generate(source, map, ["setter"], []).ToArray();
+        var result = FunctionMap.Parse(SdkMatcher.CreateMap(source, signatures), "target");
+        Assert.Equal("setter", result.NameOf(0x80004020));
+        Assert.Null(result.NameOf(0x80004048));
+        var changed = FunctionMap.Parse(SdkMatcher.CreateMap(Program(0x38600005), signatures), "target");
+        Assert.Empty(changed.AddressesOf("setter"));
+    }
+
+    [Fact]
+    public void TracksNonvolatileBasesAcrossCallsAndDelayedStackFrames()
+    {
+        static DolFile Program(uint high, uint low) => SyntheticDolFactory.Create(0x80004000,
+            0x80000000 + (high << 16), 0x100, SyntheticDolFactory.Text(0, 0x80004000,
+            0x3C208001, 0x3C408002, 0x3DA08003, 0x4E800020,
+            0x3FE08000 + high, 0x9421FFF0, 0x48000101, 0x3BFF0000 + low,
+            0x48000201, 0x387F0008, 0x38210010, 0x4E800020));
+        var map = FunctionMap.Parse(["80004010 reader", "80010010 first", "80010018 second"], "source");
+        var signatures = SdkSignature.Generate(Program(1, 0x10), map, ["reader"], []);
+        var result = FunctionMap.Parse(SdkMatcher.CreateMap(Program(2, 0x30), signatures), "target");
+        Assert.Equal("reader", result.NameOf(0x80004010));
+        Assert.Equal("first", result.NameOf(0x80020030));
+        Assert.Equal("second", result.NameOf(0x80020038));
+    }
+
+    private static DolFile Image(uint high, uint low, uint call, uint copyOffset = 0) =>
+        SyntheticDolFactory.Create(0x80004000, 0x80000000 + (high << 16), 0x100,
+            SyntheticDolFactory.Text(0, 0x80004000,
+                0x3C208001, 0x3C408000 + high, 0x3DA08000 + high, 0x4E800020,
+                0x3C608000 + high, 0x38830000 + low, 0x60650004 + low, 0x80C30008 + low,
+                0x80ED000C + low, 0x81020010 + low, 0x60000000, call, 0x4E800020,
+                0x806D0000 + low, 0x4E800020, 0x806D0000 + low + copyOffset, 0x4E800020,
+                0x9421FFF0, 0x4E800020),
+            SyntheticDolFactory.Data(2, 0x80005000, 0x80, 0, 0x40, 0x3c, 0, 0, 0, 0));
+}

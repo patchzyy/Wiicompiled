@@ -2,16 +2,14 @@
 
 #include <cstdint>
 
-struct CpuContext;
-
 namespace AxDspHle {
 
 void Init();
-void InitForAXOut(CpuContext* ctx);
 void Stop();
 
 uint32_t CheckInit();
-uint32_t AddTask(uint32_t taskPtr);
+void BootTask(uint32_t taskPtr);
+void AddTask(uint32_t taskPtr);
 void SendMailToDSP(uint32_t mail);
 uint32_t CheckMailToDSP();
 uint32_t CheckMailFromDSP();

@@ -2,20 +2,16 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
-#include <thread>
 
-#include "game_info.h"
 #include "abi_bridge.h"
 #include "memory.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
-#include "recomp_mod_loader.h"
 #include "runtime_log.h"
 #include "system_bridge.h"
 #include "guest_function_imports.h"
@@ -25,14 +21,6 @@ extern "C" void OSInitAlarm_RecompModLateInit_HLE(CpuContext* ctx) {
 }
 
 REGISTER_NATIVE_FUNCTION_AS(OS::__ThreadInit, OSInitAlarm_RecompModLateInit_HLE);
-
-extern "C" void StaticRProlog_RecompModInit(CpuContext* ctx) {
-    RecompMod::RunMemoryInitializers();
-    GUEST_FUNC(RelProlog)(ctx);
-    RecompMod::RunPostRelInitializers();
-}
-
-REGISTER_NATIVE_FUNCTION_AS(RelProlog, StaticRProlog_RecompModInit);
 
 namespace {
 std::string ReadGuestCStringLimited(uint32_t address, size_t limit = 4096) {
@@ -79,17 +67,6 @@ extern "C" void OSFatal_HLE(CpuContext* ctx) {
 
 REGISTER_NATIVE_FUNCTION_AS(OS::Fatal, OSFatal_HLE);
 
-extern "C" void GKI_delay_HLE()
-{
-    // The guest's GKI_delay is empty: BTA_Init spins on it while the Bluetooth
-    // module answers through IPC interrupts and the 2 ms BTU alarm. Service both
-    // here and let the wall clock advance.
-    OS_HLE_ProcessAlarms(32);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-}
-
-PPC_NATIVE_OVERRIDE_VOID(GKI_delay, GKI_delay_HLE, (), ());
-
 // Serial Interface (SI) - GameCube controller ports; stubbed since we don't emulate the MMIO.
 
 // SIInit: skips MMIO setup at 0xCD006434 and controller detection.
@@ -102,18 +79,6 @@ extern "C" void SIInit_HLE()
 extern "C" void HLE_SISetSamplingRate(uint32_t msec)
 {
     RT_LOG(RT_TAG_OS) << "HLE_SISetSamplingRate called: msec=" << msec << ": Stubbed success." << std::endl;
-}
-
-// Video Interface (VI) - TV output.
-
-// VIGetTvFormat: CRITICAL, must report the game's own TV format or it
-// misbehaves/panics.
-extern "C" uint32_t HLE_VIGetTvFormat()
-{
-    // VI_NTSC = 0, VI_PAL = 1, VI_MPAL = 2
-    RT_LOG(RT_TAG_OS) << "HLE_VIGetTvFormat called: returning " << ConsoleRegionOf(kGame.RegionLetter()).tvFormat
-                      << std::endl;
-    return ConsoleRegionOf(kGame.RegionLetter()).tvFormat;
 }
 
 REGISTER_NATIVE_FUNCTION(SIInit, SIInit_HLE);
@@ -131,7 +96,7 @@ extern "C" uint32_t OS____InitMemoryProtection_HLE(uint32_t r3, uint32_t r4, uin
 PPC_NATIVE_OVERRIDE(OS::__InitMemoryProtection, OS____InitMemoryProtection_HLE, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8), (r3, r4, r5, r6, r7, r8));
 
 // OSGetConsoleType: standard Wii = 0x12, NDEV (expanded MEM2) = 0x10000012;
-// MKWii uses the NDEV result to enable its extra-memory heap path.
+// games can use the NDEV result to enable an extra-memory heap path.
 extern "C" uint32_t OS__GetConsoleType(uint32_t /*r4*/, uint32_t /*r5*/, uint32_t /*r6*/,
                                                 uint32_t /*r7*/, uint32_t /*r8*/, uint32_t /*r31*/)
 {
@@ -167,7 +132,7 @@ extern "C" uint32_t OSGetResetCode_HLE()
 // Register the function
 PPC_NATIVE_OVERRIDE(OS::GetResetCode, OSGetResetCode_HLE, uint32_t, (), ());
 
-// __OSInitSTM: real version opens /dev/stm/* handles. We stub it by writing
+// __OSInitSTM: real version opens /dev/stm/* handles. we stub it by writing
 // fake handles and the success flag into the SDA (r13) block so OSResetSystem's checks pass.
 extern "C" uint32_t __OSInitSTM_HLE(CpuContext* ctx)
 {
@@ -176,26 +141,11 @@ extern "C" uint32_t __OSInitSTM_HLE(CpuContext* ctx)
 
     RT_LOG(RT_TAG_OS) << "__OSInitSTM_HLE called: initializing STM state" << std::endl;
 
-    // STM_Initialized, /dev/stm/immediate and /dev/stm/eventhook.
-    const uint32_t kStmInitializedAddr = GUEST_ADDRESS(STM::sInitialized);
-    const uint32_t kStmImmediateHandleAddr = GUEST_ADDRESS(STM::sImmediateHandle);
-    const uint32_t kStmEventHookHandleAddr = GUEST_ADDRESS(STM::sEventHookHandle);
-
-    try {
-        // Mark STM as initialized
-        ::Memory::Write32(kStmInitializedAddr, 1);
-
-        // Fake non-zero handles so callers' zero-checks pass.
-        ::Memory::Write32(kStmImmediateHandleAddr, 0x00535401); // "ST\x01"
-        ::Memory::Write32(kStmEventHookHandleAddr, 0x00535402); // "ST\x02"
-
-        // Default Power/Reset callback pointers are left unset; safe since we never fire
-        // the STM hardware interrupt that would invoke them.
-    } catch (const ::Memory::AccessViolation& e) {
-        RT_LOG(RT_TAG_OS) << "__OSInitSTM: Failed to write STM state to SDA @ 0x"
-                  << std::hex << e.address() << std::dec << " (" << e.reason() << ")" << std::endl;
-        return 0; // Return failure
-    }
+    // fake non-zero handles so callers' zero-checks pass. the Power/Reset callback pointers are left
+    // unset; safe since we never fire the STM hardware interrupt that would invoke them.
+    ::Memory::TryWrite32(GUEST_ADDRESS(STM::sInitialized), 1);
+    ::Memory::TryWrite32(GUEST_ADDRESS(STM::sImmediateHandle), 0x00535401); // "ST\x01"
+    ::Memory::TryWrite32(GUEST_ADDRESS(STM::sEventHookHandle), 0x00535402); // "ST\x02"
 
     // Return 1 (success)
     return 1;

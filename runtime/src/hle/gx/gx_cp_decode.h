@@ -139,11 +139,7 @@ inline bool ApplyVtxTableCpReg(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][26]
     return false;
 }
 
-// Applies one CP register write, wherever it came from: a GX_LOAD_CP_REG packet
-// in the raw FIFO stream, the same packet inside a display list, or a replay of
-// a display list's recorded CP writes on a scan-cache hit. Registers this does
-// not decode (0x30 draw-sync/matrix-index config and 0x40 among them) are
-// dropped, identically for every caller.
+// scans and cache replays only update the hle vertex tables.
 inline void ApplyCpRegWrite(uint8_t reg, uint32_t value) {
     if (IsVtxTableCpReg(reg)) {
         if (ApplyVtxTableCpReg(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt, reg, value)) {
@@ -161,10 +157,21 @@ inline void ApplyCpRegWrite(uint8_t reg, uint32_t value) {
     if (reg >= 0xB0 && reg <= 0xBF) {
         const int attr = (reg - 0xB0) + GX_VA_POS;
         if (attr >= 0 && attr < 26) {
-            g_hleGxState.vtxArray[attr].stride = value;
+            g_hleGxState.vtxArray[attr].stride = static_cast<uint8_t>(value);
         }
         return;
     }
+}
+
+inline void ExecuteCpPacket(const uint8_t* packet) {
+    const uint8_t reg = packet[1];
+    if (reg == 0x30 || reg == 0x40) {
+        // matrix indices are consumed by aurora, not the vertex layout decoder.
+        GXCallDisplayList(packet, 6);
+        GXMarkFrameWork();
+        return;
+    }
+    ApplyCpRegWrite(reg, GxStream::ReadBE32(packet + 2));
 }
 
 } // namespace GxCpDecode

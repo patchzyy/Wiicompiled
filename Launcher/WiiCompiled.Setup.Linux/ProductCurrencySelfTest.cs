@@ -18,6 +18,12 @@ internal static class ProductCurrencySelfTest
     public static int Run(string? syncStateWorkspace)
     {
         _failures = _passes = 0;
+        var release = ProjectManifest.FromProjectInfo($$"""
+            {"gameId":"RMCE01","region":"E","dol":{"sha256":"{{ShaA}}"},
+             "rels":[{"path":"/workspace/Assets/StaticR.rel","sha256":"{{ShaB}}"}],"entryPoint":null}
+            """);
+        Check("project-info: installer pins before extraction",
+            release is { GameId: "RMCE01", Region: "E", DolSha256: ShaA, RelSha256: ShaB });
         InputsMatchCases();
         IsCurrentCases();
         SyncStateCases();

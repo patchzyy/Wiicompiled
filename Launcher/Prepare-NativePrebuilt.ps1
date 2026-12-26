@@ -85,7 +85,7 @@ try {
     $configure = Get-MkwNativeConfigureArguments -SourceDirectory $runtimeSource -BuildDirectory $stage `
         -Ninja $ninja -CCompiler $cc -CxxCompiler $cxx -ResourceCompiler $windres `
         -DependenciesDirectory $dependencies `
-        -AdditionalArguments @("-DMKW_NATIVE_PREBUILT_EXPORT_DIR=$(ConvertTo-MkwCMakePath $exportDirectory)")
+        -AdditionalArguments @('-DMKW_BUILD_PRODUCTS=OFF', "-DMKW_NATIVE_PREBUILT_EXPORT_DIR=$(ConvertTo-MkwCMakePath $exportDirectory)")
     Invoke-Checked $cmake $configure 'Configuring the aurora/third-party staging build' -LogPrefix 'MKWNP'
 
     $metaPath = Join-Path $exportDirectory 'meta.txt'

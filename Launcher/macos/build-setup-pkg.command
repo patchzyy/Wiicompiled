@@ -152,9 +152,9 @@ copy_clean "$script_dir/setup.command" "$resources/setup.command"; chmod +x "$re
 copy_clean "$script_dir/sync-workspace.command" "$resources/sync-workspace.command"; chmod +x "$resources/sync-workspace.command"
 # Copy only the build inputs. This deliberately avoids a maintainer's ignored
 # output directories, local disc extraction, and developer-only packaging.
-mkdir -p "$resources/workspace"
+mkdir -p "$resources/workspace/projects"
 # No translator/ sources: setup.command and wiicompiled-setup both run the bundled Translator.Cli.
-for source in aurora-main projects runtime; do
+for source in aurora-main projects/mkwii projects/mkwii-ntsc-j projects/mkwii-ntsc-u runtime; do
     [[ -d "$workspace/$source" ]] || fail "required workspace directory is missing: $source"
     [[ "$source" != aurora-main || -f "$workspace/$source/CMakeLists.txt" ]] ||
         fail "aurora-main is empty; run git submodule update --init --recursive"
@@ -171,6 +171,7 @@ if [[ "$host_arch" == arm64 ]]; then host_translator=$translator_arm64; else hos
 mkdir -p "$resources/workspace/Launcher/macos"
 copy_clean "$workspace/Launcher/Directory.Build.props" "$resources/workspace/Launcher/Directory.Build.props"
 copy_clean "$workspace/Launcher/local-build-macos.command" "$resources/workspace/Launcher/local-build-macos.command"
+copy_clean "$workspace/Launcher/ProjectInfo.cmake" "$resources/workspace/Launcher/ProjectInfo.cmake"
 copy_clean "$workspace/Launcher/build-cache.sh" "$resources/workspace/Launcher/build-cache.sh"
 copy_clean "$workspace/Launcher/macos/extract-disc.command" "$resources/workspace/Launcher/macos/extract-disc.command"
 copy_clean "$workspace/Launcher/macos/publish-app.command" "$resources/workspace/Launcher/macos/publish-app.command"

@@ -1,336 +1,136 @@
-using System;
 using System.Buffers.Binary;
-using System.Collections.Generic;
-using System.Collections.ObjectModel;
-using System.IO;
-using System.Linq;
+using System.Numerics;
 using Translator.Core.IO;
-using Translator.Core.Loading;
 
 namespace Translator.Core.Parsing.Rel;
+
+public readonly record struct RelRelocation(
+    uint ModuleId, RelocationType Type, int Section, uint Offset, int SymbolSection, uint Addend);
 
 public sealed class RelFile
 {
     private readonly byte[] _raw;
+    private readonly List<RelImportEntry> _imports = [];
 
-    private RelFile(byte[] raw,
-        IReadOnlyList<RelSection> sections,
-        IReadOnlyList<RelImportEntry> imports,
-        uint totalSize)
+    private RelFile(string path, byte[] raw, bool floating)
     {
         _raw = raw;
-        Sections = sections;
-        _imports = imports;
-        _totalSize = totalSize;
+        Name = Path.GetFileNameWithoutExtension(path);
+
+        const int headerSize = 0x48; // version 2; version 3 adds one more field
+        if (raw.Length < headerSize)
+            throw NotARel("it is too small");
+
+        Id = Word(0x00);
+        var sectionCount = Word(0x0C);
+        var sectionTable = Word(0x10);
+        var importTable = Word(0x28);
+        var importSize = Word(0x2C);
+        if (!InFile(sectionTable, sectionCount * 8ul) || !InFile(importTable, importSize))
+            throw NotARel("its tables are outside the file");
+
+        // sections the game fills itself have no file offset
+        var bssSize = Word(0x20);
+        var dataEnd = sectionTable + sectionCount * 8;
+        var sections = new List<RelSection>();
+        for (var i = 0; i < sectionCount; i++)
+        {
+            var entry = sectionTable + (uint)i * 8;
+            var offset = Word(entry) & ~1u;
+            var size = Word(entry + 4);
+            if (offset != 0 && !InFile(offset, size))
+                throw NotARel($"section {i} is outside the file");
+            if (offset == 0 && size > bssSize)
+                throw NotARel($"section {i} is larger than its bss");
+            if (offset != 0)
+                dataEnd = Math.Max(dataEnd, offset + size);
+            sections.Add(new RelSection(i, offset, size, (Word(entry) & 1) != 0));
+        }
+
+        for (var entry = importTable; entry < importTable + importSize; entry += 8)
+            _imports.Add(new RelImportEntry(Word(entry), Word(entry + 4)));
+
+        // a game that loads a module at a known address keeps the whole file there and puts bss in
+        // the next 32-byte heap block. a floating module needs neither the relocations nor the gap.
+        var fileEnd = floating ? dataEnd : AlignUp(checked(FileSize + 0x20), 0x20);
+        var bssAlign = Word(0x1C) >= 2 ? Word(0x44) : 0;
+        BssOffset = AlignUp(fileEnd, bssAlign == 0 ? 0x20 : bssAlign);
+        Size = checked(BssOffset + bssSize);
+        Sections = sections
+            .Select(s => s.FileOffset == 0 && s.Size != 0 ? new RelSection(s.Index, BssOffset, s.Size, s.Executable) : s)
+            .ToArray();
+
+        // prolog, epilog and unresolved
+        EntryPoints = Enumerable.Range(0, 3)
+            .Where(i => raw[0x30 + i] != 0)
+            .Select(i => Sections[raw[0x30 + i]].FileOffset + Word(0x34 + (uint)i * 4))
+            .ToArray();
     }
 
-    private readonly IReadOnlyList<RelImportEntry> _imports;
-    private readonly uint _totalSize;
-
+    public string Name { get; }
+    public uint Id { get; }
     public uint FileSize => (uint)_raw.Length;
+
+    /// <summary>Bytes the module takes in memory, bss included.</summary>
+    public uint Size { get; }
+    public uint BssOffset { get; }
     public IReadOnlyList<RelSection> Sections { get; }
 
-    public static RelFile Load(string path)
+    /// <summary>Functions only the module header points to, as offsets into the module.</summary>
+    public IReadOnlyList<uint> EntryPoints { get; }
+
+    /// <param name="path">The decompressed .rel file.</param>
+    /// <param name="floating">The game may load the module anywhere, so the translator picks its place.</param>
+    public static RelFile Parse(string path, byte[] raw, bool floating = false) => new(path, raw, floating);
+
+    public static RelFile Load(string path, bool floating = false) =>
+        new(path, TrackedFs.ReadAllBytes(path), floating);
+
+    public RelImage BuildImage(uint baseAddress) => RelLinker.Link([(this, baseAddress)])[0];
+
+    /// <summary>The module's memory before relocation, with bss zeroed.</summary>
+    internal byte[] BuildMemory()
     {
-        var raw = TrackedFs.ReadAllBytes(path);
-        using var stream = new MemoryStream(raw, writable: false);
-        using var reader = new BigEndianBinaryReader(stream, leaveOpen: true);
-
-        reader.Seek(0x0C, SeekOrigin.Begin);
-        var sectionCount = reader.ReadUInt32();
-        var sectionTableOffset = reader.ReadUInt32();
-
-        reader.Seek(0x1C, SeekOrigin.Begin);
-        _ = reader.ReadUInt32(); // version (unused for now)
-        var bssSize = reader.ReadUInt32();
-
-        reader.Seek(0x28, SeekOrigin.Begin);
-        var importTableOffset = reader.ReadUInt32();
-        var importTableSize = reader.ReadUInt32();
-
-        _ = reader.ReadByte(); // prolog section (0x30)
-        _ = reader.ReadByte(); // epilog section (0x31)
-        _ = reader.ReadByte(); // unresolved section (0x32)
-        var bssSectionIndex = reader.ReadByte(); // 0x33
-
-        // Offsets used by the runtime loader (kept for debugging / layout checks)
-        _ = reader.ReadUInt32(); // prolog offset within prolog section (0x34)
-        _ = reader.ReadUInt32(); // epilog offset within epilog section (0x38)
-        _ = reader.ReadUInt32(); // unresolved offset within unresolved section (0x3C)
-
-        _ = reader.ReadUInt32(); // align (0x40)
-        var bssAlign = reader.ReadUInt32(); // 0x44
-
-        // Basic validation
-        if (sectionTableOffset + sectionCount * 8 > raw.Length)
-        {
-            throw new InvalidDataException("Section table extends beyond REL bounds");
-        }
-
-        if (importTableOffset + importTableSize > raw.Length)
-        {
-            throw new InvalidDataException("Import table extends beyond REL bounds");
-        }
-
-        var sections = ParseSections(raw, sectionTableOffset, sectionCount);
-        if (bssAlign == 0)
-        {
-            bssAlign = 0x20;
-        }
-        var bssOffset = AlignUp(CalculateBssOffset(raw.Length), bssAlign);
-        var totalSize = checked(bssOffset + bssSize);
-        var adjustedSections = ApplyBssLayout(sections, bssSectionIndex, bssOffset, bssSize);
-        var imports = ParseImports(raw, importTableOffset, importTableSize);
-
-        return new RelFile(
-            raw,
-            new ReadOnlyCollection<RelSection>(adjustedSections),
-            new ReadOnlyCollection<RelImportEntry>(imports),
-            totalSize);
+        var memory = new byte[Size];
+        _raw.AsSpan(0, (int)Math.Min(FileSize, BssOffset)).CopyTo(memory);
+        return memory;
     }
 
-    private static List<RelSection> ParseSections(byte[] raw, uint offset, uint count)
-    {
-        var sections = new List<RelSection>((int)count);
-        for (var i = 0; i < count; i++)
-        {
-            var entryOffset = checked((int)(offset + (uint)(i * 8)));
-            var offRaw = ReadUInt32(raw, entryOffset);
-            var size = ReadUInt32(raw, entryOffset + 4);
-            var executable = (offRaw & 1) != 0;
-            var fileOffset = offRaw & ~1u;
-            sections.Add(new RelSection(i, fileOffset, size, executable));
-        }
-        return sections;
-    }
-
-    private static List<RelSection> ApplyBssLayout(List<RelSection> sections, byte bssSectionIndex, uint bssOffset, uint bssSize)
-    {
-        // REL BSS sections have fileOffset==0; the runtime loader fills the real address in at load
-        // time. We place BSS right after the loaded REL bytes in our flat image so relocations that
-        // target or write into BSS resolve in-bounds.
-        var bssCursor = bssOffset;
-        var bssEnd = checked(bssOffset + bssSize);
-
-        var adjusted = new List<RelSection>(sections.Count);
-        foreach (var section in sections)
-        {
-            var isBss = section.FileOffset == 0 && (section.Size != 0 || section.Index == bssSectionIndex);
-            if (!isBss)
-            {
-                adjusted.Add(section);
-                continue;
-            }
-
-            if (bssCursor > bssEnd)
-            {
-                throw new InvalidDataException("BSS layout exceeded declared BSS size");
-            }
-
-            adjusted.Add(new RelSection(section.Index, bssCursor, section.Size, section.Executable));
-            bssCursor = checked(bssCursor + section.Size);
-        }
-
-        if (bssCursor > bssEnd)
-        {
-            throw new InvalidDataException($"BSS section sizes exceed header bssSize (cursor=0x{bssCursor:X8}, end=0x{bssEnd:X8})");
-        }
-
-        return adjusted;
-    }
-
-    private static List<RelImportEntry> ParseImports(byte[] raw, uint offset, uint size)
-    {
-        var imports = new List<RelImportEntry>((int)(size / 8));
-        for (var cursor = offset; cursor < offset + size; cursor += 8)
-        {
-            var moduleId = ReadUInt32(raw, (int)cursor);
-            var relocationOffset = ReadUInt32(raw, (int)cursor + 4);
-            imports.Add(new RelImportEntry(moduleId, relocationOffset));
-        }
-        return imports;
-    }
-
-    private static uint CalculateBssOffset(int fileSize)
-    {
-        // BSS placement must be deterministic for offline relocation. We assume the common
-        // OSAllocFromHeap layout, alignUp(size + 0x20 header, 0x20) = (size + 0x20 + 0x1F) & ~0x1F,
-        // and place BSS right after the heap-rounded REL allocation; a future REL consumer with a
-        // different allocator would need its own placement policy.
-        const uint heapAlign = 0x20;
-        const uint heapHeaderSize = 0x20;
-        return AlignUp(checked((uint)fileSize + heapHeaderSize), heapAlign);
-    }
-
-    private static uint AlignUp(uint value, uint alignment)
-    {
-        if (alignment == 0)
-        {
-            return value;
-        }
-
-        if ((alignment & (alignment - 1)) != 0)
-        {
-            throw new InvalidDataException($"Alignment must be a power of two (got 0x{alignment:X})");
-        }
-
-        var mask = alignment - 1;
-        return checked((value + mask) & ~mask);
-    }
-
-    public RelImage BuildImage(uint baseAddress,
-        uint dolBaseAddress = MemoryLayout.DolBaseAddress,
-        bool applyRelocations = true)
-    {
-        var buffer = new byte[checked((int)_totalSize)];
-        Buffer.BlockCopy(_raw, 0, buffer, 0, _raw.Length);
-
-        if (applyRelocations)
-        {
-            ApplyRelocations(buffer, baseAddress, dolBaseAddress);
-        }
-
-        return new RelImage(buffer, baseAddress);
-    }
-    
-    private void ApplyRelocations(byte[] memory, uint baseAddress, uint dolBaseAddress)
+    internal IEnumerable<RelRelocation> ReadRelocations()
     {
         foreach (var import in _imports)
         {
-            uint currentOffset = 0;
-            byte currentSection = 0;
-            var cursor = import.RelocationOffset;
-
-            while (true)
+            var section = 0;
+            var offset = 0u;
+            for (var entry = import.RelocationOffset; ; entry += 8)
             {
-                var delta = ReadUInt16(_raw, (int)cursor);
-                var type = (RelocationType)_raw[cursor + 2];
-                var symbolSection = _raw[cursor + 3];
-                var addend = ReadUInt32(_raw, (int)cursor + 4);
-                cursor += 8;
-
+                var delta = Word(entry) >> 16;
+                var type = (RelocationType)_raw[entry + 2];
+                var symbolSection = _raw[entry + 3];
                 if (type == RelocationType.R_RVL_STOP)
-                {
                     break;
-                }
-
                 if (type == RelocationType.R_RVL_SECT)
                 {
-                    currentSection = symbolSection;
-                    currentOffset = 0;
+                    section = symbolSection;
+                    offset = 0;
                     continue;
                 }
 
-                currentOffset = checked(currentOffset + delta);
-                if (currentSection >= Sections.Count)
-                {
-                    throw new InvalidDataException($"Relocation referenced unknown section index {currentSection}");
-                }
-
-                var dstSection = Sections[currentSection];
-                var dst = baseAddress + dstSection.FileOffset + currentOffset;
-
-                uint target;
-                if (import.ModuleId == 0)
-                {
-                    target = addend;
-                    if (target < MemoryLayout.RamBase)
-                    {
-                        target = dolBaseAddress + target;
-                    }
-                }
-                else
-                {
-                    if (symbolSection >= Sections.Count)
-                    {
-                        throw new InvalidDataException($"Relocation referenced unknown symbol section {symbolSection}");
-                    }
-
-                    var symbol = Sections[symbolSection];
-                    target = baseAddress + symbol.FileOffset + addend;
-                }
-
-                var memIndex = checked((int)(dst - baseAddress));
-                var orig = ReadUInt32(memory, memIndex);
-
-                switch (type)
-                {
-                    // StaticR.rel uses exactly these five relocation types; any
-                    // other encoding reaches the default arm and fails loudly.
-                    case RelocationType.R_RVL_NONE:
-                        break;
-                    case RelocationType.R_PPC_ADDR32:
-                        WriteUInt32(memory, memIndex, target);
-                        break;
-                    case RelocationType.R_PPC_ADDR16_LO:
-                        WriteUInt16(memory, memIndex, (ushort)(target & 0xFFFF));
-                        break;
-                    case RelocationType.R_PPC_ADDR16_HA:
-                        WriteUInt16(memory, memIndex, (ushort)(((target + 0x8000) >> 16) & 0xFFFF));
-                        break;
-                    case RelocationType.R_PPC_REL24:
-                        {
-                            var disp = (target - dst) & 0x03FFFFFC;
-                            var patched = (orig & 0xFC000003) | disp;
-                            WriteUInt32(memory, memIndex, patched);
-                            break;
-                        }
-                    default:
-                        throw new NotSupportedException($"Unhandled relocation type {type} at 0x{dst:X8}");
-                }
+                offset += delta;
+                if (type is not (RelocationType.R_PPC_NONE or RelocationType.R_RVL_NONE))
+                    yield return new(import.ModuleId, type, section, offset, symbolSection, Word(entry + 4));
             }
         }
     }
 
-    private static ushort ReadUInt16(IReadOnlyList<byte> data, int offset)
-    {
-        if (offset + 2 > data.Count)
-        {
-            throw new InvalidDataException("Attempted to read past end of REL payload");
-        }
-        Span<byte> buffer = stackalloc byte[2];
-        buffer[0] = data[offset];
-        buffer[1] = data[offset + 1];
-        return BinaryPrimitives.ReadUInt16BigEndian(buffer);
-    }
+    internal static uint AlignUp(uint value, uint alignment) => BitOperations.IsPow2(alignment)
+        ? checked((value + alignment - 1) & ~(alignment - 1))
+        : throw new InvalidDataException($"Alignment must be a power of two (got 0x{alignment:X})");
 
-    private static uint ReadUInt32(IReadOnlyList<byte> data, int offset)
-    {
-        if (offset + 4 > data.Count)
-        {
-            throw new InvalidDataException("Attempted to read past end of REL payload");
-        }
-        Span<byte> buffer = stackalloc byte[4];
-        buffer[0] = data[offset];
-        buffer[1] = data[offset + 1];
-        buffer[2] = data[offset + 2];
-        buffer[3] = data[offset + 3];
-        return BinaryPrimitives.ReadUInt32BigEndian(buffer);
-    }
+    private uint Word(uint offset) => BinaryPrimitives.ReadUInt32BigEndian(_raw.AsSpan(checked((int)offset)));
 
-    private static void WriteUInt16(IList<byte> data, int offset, ushort value)
-    {
-        if (offset < 0 || offset + 2 > data.Count)
-        {
-            throw new InvalidDataException("Attempted to write past end of REL memory");
-        }
-        Span<byte> buffer = stackalloc byte[2];
-        BinaryPrimitives.WriteUInt16BigEndian(buffer, value);
-        data[offset] = buffer[0];
-        data[offset + 1] = buffer[1];
-    }
+    private bool InFile(uint offset, ulong size) => offset + size <= FileSize;
 
-    private static void WriteUInt32(IList<byte> data, int offset, uint value)
-    {
-        if (offset < 0 || offset + 4 > data.Count)
-        {
-            throw new InvalidDataException("Attempted to write past end of REL memory");
-        }
-        Span<byte> buffer = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(buffer, value);
-        data[offset] = buffer[0];
-        data[offset + 1] = buffer[1];
-        data[offset + 2] = buffer[2];
-        data[offset + 3] = buffer[3];
-    }
+    private InvalidDataException NotARel(string why) =>
+        new($"{Name} is not a usable .rel file: {why}. Compressed modules have to be decompressed first.");
 }

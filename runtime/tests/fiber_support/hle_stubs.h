@@ -9,4 +9,4 @@ bool VI_HLE_IsAdvancingRetrace();
 void Audio_HLE_Poll(CpuContext*);
 bool OS_HLE_InterruptsEnabled() noexcept;
 
-#define PPC_NATIVE_OVERRIDE_VOID(address, name, args, call)
+#define PPC_NATIVE_OVERRIDE_VOID(symbol, name, args, call)

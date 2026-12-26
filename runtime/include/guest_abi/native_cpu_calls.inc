@@ -1,4 +1,4 @@
-// Native call catalog used by InvokeDirectCpu, by MAP.txt symbol; dispatch.h contains only the generic ABI machinery.
+// native call catalog used by InvokeDirectCpu, by MAP.txt symbol; dispatch.h contains only the generic ABI machinery.
 // Part of the guest ABI: translated shards bind these calls at compile time.
 //
 // This is a .inc, not a header: it has no includes of its own and references
@@ -59,7 +59,7 @@ extern "C" int32_t OS__DisableInterrupts();
 extern "C" int32_t OS__EnableInterrupts();
 extern "C" int32_t OS__RestoreInterrupts(int32_t level);
 
-// Keyed by the game's own addresses, so only translated code sees them;
+// keyed by the game's own addresses, so only translated code sees them;
 // runtime calls resolve through the registry.
 #if defined(MKW_TRANSLATED_CODE)
 

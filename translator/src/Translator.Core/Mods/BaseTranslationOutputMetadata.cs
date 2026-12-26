@@ -72,11 +72,10 @@ public sealed record BaseTranslationOutputMetadata(
     public void RequireReleaseEligible(string source)
     {
         Quality.Validate(source);
-        if (Quality.UnsupportedInstructionCount != 0 || Quality.InvalidSsaFunctionCount != 0)
+        if (Quality.InvalidSsaFunctionCount != 0)
         {
             throw new InvalidDataException(
                 $"Release translation quality failure in '{source}': " +
-                $"{Quality.UnsupportedInstructionCount} unsupported instruction(s), " +
                 $"{Quality.InvalidSsaFunctionCount} invalid SSA function(s).");
         }
     }

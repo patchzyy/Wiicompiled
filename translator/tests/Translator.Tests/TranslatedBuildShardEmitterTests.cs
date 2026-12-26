@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Translator.Core;
 using Translator.Core.Build;
+using Translator.Core.Loading;
 using Translator.Core.Mods;
 using Xunit;
 
@@ -10,6 +11,9 @@ namespace Translator.Tests;
 
 public sealed class TranslatedBuildShardEmitterTests
 {
+    private static readonly FunctionMap OverrideMap = FunctionMap.Parse(
+        ["80003000 Test::Translated", "80004000 Test::Native"], "test-map");
+
     [Fact]
     public void RemainingWeightPartitionDoesNotCreateOversizedTailBin()
     {
@@ -66,8 +70,8 @@ public sealed class TranslatedBuildShardEmitterTests
             Write(Path.Combine(functions, "func_80003000.cpp"), runtimeOverridden);
             Write(Path.Combine(functions, "func_80004000.cpp"), nativeOverridden);
             Write(Path.Combine(native, "override.cpp"),
-                "REGISTER_TRANSLATED_FUNCTION(0x80003000, RuntimeOverride_80003000);\n" +
-                "REGISTER_NATIVE_FUNCTION(0x80004000, NativeOverride_80004000);\n");
+                "REGISTER_TRANSLATED_FUNCTION(Test::Translated, RuntimeOverride_80003000);\n" +
+                "REGISTER_NATIVE_FUNCTION(Test::Native, NativeOverride_80004000);\n");
             const string modSource = """
                 #include "abi_bridge.h"
                 extern "C" void rr_80002000(CpuContext*) {}
@@ -104,9 +108,8 @@ public sealed class TranslatedBuildShardEmitterTests
             var options = new TranslatedBuildShardOptions(
                 metadataPath, functions, output, native,
                 resolvedPath, mod, BaseShardCount: 2, ModShardCount: 1, RegistrationShardCount: 1,
-                Region: GuestRegion.NtscJ);
+                NativeIndex: RuntimeNativeIndexBuilder.Build(native).Bind(OverrideMap));
             var first = TranslatedBuildShardEmitter.Emit(options);
-            Assert.Contains("set(MKW_TRANSLATED_GUEST_REGION 2)", File.ReadAllText(first.CMakeManifestPath));
             Assert.Equal(1, first.SharedBaseFunctionCount);
             Assert.Equal(1, first.ProfileSensitiveTargetCount);
             Assert.Equal(1, first.ProfileSensitiveCallerCount);
@@ -386,6 +389,48 @@ public sealed class TranslatedBuildShardEmitterTests
     }
 
     [Fact]
+    public void BoundariesOfAnotherGameAreRepacked()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"translator-stale-shards-{Guid.NewGuid():N}");
+        var functions = Path.Combine(root, "functions");
+        var native = Path.Combine(root, "runtime", "src");
+        Directory.CreateDirectory(functions);
+        Directory.CreateDirectory(native);
+        try
+        {
+            var metadataPath = Path.Combine(root, "base_output.json");
+            var options = new TranslatedBuildShardOptions(
+                metadataPath, functions, Path.Combine(root, "out"), native,
+                BaseShardCount: 8, ModShardCount: 1, RegistrationShardCount: 1);
+
+            TranslatedBuildShardResult EmitGame(uint firstAddress)
+            {
+                var entries = new List<BaseTranslationFunctionMetadata>();
+                for (var address = firstAddress; address < firstAddress + 16 * 0x1000; address += 0x1000)
+                {
+                    var relative = $"func_{address:X8}.cpp";
+                    var source = $"extern \"C\" void func_{address:X8}(CpuContext*) {{}}\n" +
+                                 $"// RECOMP_REGISTRATION base 0x{address:X8} func_{address:X8} preserves=true fpr_mask=0x00000000\n";
+                    Write(Path.Combine(functions, relative), source);
+                    entries.Add(Metadata(relative, address, source));
+                }
+                BaseTranslationOutputMetadataFile.WriteIfChangedAtomic(
+                    metadataPath, BaseTranslationOutputMetadata.Create(
+                        entries, TranslationQualityMetadata.Clean, "identity"));
+                return TranslatedBuildShardEmitter.Emit(options);
+            }
+
+            EmitGame(0x80001000);
+            Assert.True(EmitGame(0x80001000).BaseCommonBoundariesReused);
+            Assert.False(EmitGame(0x81000000).BaseCommonBoundariesReused);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void LoadedNativeIndexEmitsTheSameGraphAsAScan()
     {
         var root = Path.Combine(Path.GetTempPath(), $"translator-native-index-shards-{Guid.NewGuid():N}");
@@ -406,8 +451,8 @@ public sealed class TranslatedBuildShardEmitterTests
                 Write(Path.Combine(functions, $"func_{address:X8}.cpp"), sources[address]);
             }
             Write(Path.Combine(native, "hle", "override.cpp"),
-                "REGISTER_TRANSLATED_FUNCTION(0x80003000, RuntimeOverride_80003000);\n" +
-                "REGISTER_NATIVE_FUNCTION(0x80004000, NativeOverride_80004000);\n");
+                "REGISTER_TRANSLATED_FUNCTION(Test::Translated, RuntimeOverride_80003000);\n" +
+                "REGISTER_NATIVE_FUNCTION(Test::Native, NativeOverride_80004000);\n");
             var metadataPath = Path.Combine(root, "base_output.json");
             BaseTranslationOutputMetadataFile.WriteIfChangedAtomic(metadataPath,
                 BaseTranslationOutputMetadata.Create(
@@ -418,7 +463,7 @@ public sealed class TranslatedBuildShardEmitterTests
             var scanned = RuntimeNativeIndexBuilder.Resolve(native, indexPath);
             TranslatedBuildShardEmitter.Emit(new TranslatedBuildShardOptions(
                 metadataPath, functions, output, native, BaseShardCount: 2, ModShardCount: 1,
-                RegistrationShardCount: 1, NativeIndex: scanned));
+                RegistrationShardCount: 1, NativeIndex: scanned.Bind(OverrideMap)));
             var expected = Snapshot(output);
             Assert.Contains(expected.Values, static text => text.Contains("RuntimeOverride_80003000"));
 
@@ -428,7 +473,7 @@ public sealed class TranslatedBuildShardEmitterTests
             var loaded = RuntimeNativeIndexBuilder.Resolve(native, indexPath);
             TranslatedBuildShardEmitter.Emit(new TranslatedBuildShardOptions(
                 metadataPath, functions, output, native, BaseShardCount: 2, ModShardCount: 1,
-                RegistrationShardCount: 1, NativeIndex: loaded));
+                RegistrationShardCount: 1, NativeIndex: loaded.Bind(OverrideMap)));
             Assert.Equal(expected, Snapshot(output));
         }
         finally

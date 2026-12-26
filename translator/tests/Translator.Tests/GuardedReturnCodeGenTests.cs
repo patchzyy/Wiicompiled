@@ -39,7 +39,7 @@ public sealed class GuardedReturnCodeGenTests
             0x4E800020  // blr
         ];
         if (replace >= 0) words[replace] = word;
-        var memory = new byte[words.Length * 4];
+        var memory = new byte[0x100];
         for (var i = 0; i < words.Length; ++i)
             BinaryPrimitives.WriteUInt32BigEndian(memory.AsSpan(i * 4), words[i]);
         var range = AddressRange.FromStartAndSize(Callee, (uint)memory.Length);

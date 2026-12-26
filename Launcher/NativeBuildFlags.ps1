@@ -94,69 +94,53 @@ function Get-MkwBuildSafePath([string]$Path, [string]$Kind, [string]$MarkerFile)
         'letters, digits and spaces, or make a safe junction location available.')
 }
 
-function Get-MkwProjectPins([string]$ProjectFile) {
-    <#
-    The Mario Kart Wii facts pinned by a projects/*/recomp.yml (game identity, clean input
-    digests, translation entry point, Retro-WFC endpoint), read from one place instead of being
-    restated; Test-PinnedFacts.ps1 checks the copies that can't read YAML (C++ header, C#
-    constants) against these values. Parsing is literal, not a YAML dependency, since the file is
-    machine-written with a fixed shape.
-    #>
+function Get-TranslationProject([string]$Translator, [string]$ProjectFile) {
     Assert-File $ProjectFile 'Translation project file'
-    $pins = [ordered]@{
-        GameId = ''; Region = ''; DolSha256 = ''; RelSha256 = ''; EntryPoint = ''; RetroWfcPayloadUri = ''
-    }
-    $section = ''
-    $inputKey = ''
-    foreach ($raw in [IO.File]::ReadAllLines($ProjectFile)) {
-        $line = ($raw -replace '#.*$', '')
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        if ($line -match '^([A-Za-z0-9_]+):') { $section = $Matches[1]; $inputKey = ''; continue }
-        if ($section -eq 'inputs' -and $line -match '^\s{2}([A-Za-z0-9_]+):\s*$') { $inputKey = $Matches[1]; continue }
-        if ($section -eq 'project' -and $line -match '^\s*game_id:\s*(\S+)\s*$') {
-            $pins.GameId = $Matches[1]
-        } elseif ($section -eq 'project' -and $line -match '^\s*region:\s*(\S+)\s*$') {
-            $pins.Region = $Matches[1]
-        } elseif ($section -eq 'inputs' -and $line -match '^\s*sha256:\s*([0-9a-fA-F]{64})\s*$') {
-            if ($inputKey -eq 'dol') { $pins.DolSha256 = $Matches[1].ToLowerInvariant() }
-            elseif ($inputKey -eq 'rel') { $pins.RelSha256 = $Matches[1].ToLowerInvariant() }
-        } elseif ($section -eq 'translation' -and $pins.EntryPoint -eq '' -and
-                  $line -match '^\s*-\s*(0[xX][0-9a-fA-F]+)\s*$') {
-            $pins.EntryPoint = $Matches[1].ToLowerInvariant()
-        } elseif ($line -match '^\s*retro_wfc_payload:\s*(\S+)\s*$') {
-            $pins.RetroWfcPayloadUri = $Matches[1]
-        }
-    }
-    foreach ($name in @($pins.Keys)) {
-        if ([string]::IsNullOrWhiteSpace($pins[$name])) {
-            throw "$ProjectFile does not pin $name; the project file is not the shape this build expects."
-        }
-    }
-    return $pins
+    $json = & $Translator project-info --project $ProjectFile
+    if ($LASTEXITCODE -ne 0) { throw "Could not read translation project $ProjectFile." }
+    $info = ($json -join "`n") | ConvertFrom-Json
+    $info | Add-Member -NotePropertyName Project -NotePropertyValue $ProjectFile
+    return $info
 }
 
-function Resolve-MkwProjectForAssets([string]$Workspace, [string]$AssetsDirectory) {
-    <#
-    The translation project pinned to the main.dol in AssetsDirectory, after checking that
-    StaticR.rel and any extracted disc data belong to the same release.
-    #>
+function Get-MkwReleases([string]$Translator, [string]$Workspace) {
+    foreach ($name in @('mkwii', 'mkwii-ntsc-j', 'mkwii-ntsc-u')) {
+        $info = Get-TranslationProject $Translator (Join-Path $Workspace "projects\$name\recomp.yml")
+        if ($info.rels.Count -ne 1 -or [IO.Path]::GetFileName($info.rels[0].path) -ne 'StaticR.rel') {
+            throw "$name must specify the clean StaticR.rel for disc extraction."
+        }
+        [pscustomobject]@{
+            Project = $info.Project
+            GameId = $info.gameId
+            DolSha256 = $info.dol.sha256
+            RelSha256 = $info.rels[0].sha256
+            RetroWfcPayloadUri = $info.profiles.'retro-rewind'.wfcPayload
+        }
+    }
+}
+
+function Resolve-ProjectForAssets([string]$Translator, [string]$Workspace, [string]$AssetsDirectory) {
     $dolSha = Get-MkwFileSha256 (Join-Path $AssetsDirectory 'main.dol')
-    foreach ($file in Get-ChildItem -LiteralPath (Join-Path $Workspace 'projects') -Filter 'recomp.yml' -Recurse -File) {
-        $pins = Get-MkwProjectPins $file.FullName
-        if ($pins.DolSha256 -ne $dolSha) { continue }
-        if ((Get-MkwFileSha256 (Join-Path $AssetsDirectory 'StaticR.rel')) -ne $pins.RelSha256) {
-            throw "StaticR.rel does not match the clean $($pins.GameId) release of main.dol."
+    foreach ($directory in Get-ChildItem -LiteralPath (Join-Path $Workspace 'projects') -Directory) {
+        $file = Join-Path $directory.FullName 'recomp.yml'
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        $info = Get-TranslationProject $Translator $file
+        if ($info.dol.sha256 -ne $dolSha) { continue }
+        foreach ($rel in $info.rels) {
+            if ((Get-MkwFileSha256 $rel.path) -ne $rel.sha256) {
+                throw "$($rel.path) does not match the clean $($info.gameId) release of main.dol."
+            }
         }
         $bootBin = Join-Path $AssetsDirectory 'DATA\sys\boot.bin'
         if (Test-Path -LiteralPath $bootBin -PathType Leaf) {
             $discId = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($bootBin), 0, 6)
-            if ($discId -ne $pins.GameId) {
-                throw "The extracted game data is $discId but main.dol is $($pins.GameId); extract the game again."
+            if ($discId -ne $info.gameId) {
+                throw "The extracted game data is $discId but main.dol is $($info.gameId); extract the game again."
             }
         }
-        return [pscustomobject]@{ Path = $file.FullName; Pins = $pins }
+        return $info
     }
-    throw "main.dol (sha256 $dolSha) is not a supported clean Mario Kart Wii release."
+    throw "No project matches main.dol (sha256 $dolSha)."
 }
 
 function Invoke-Checked([string]$FilePath, [string[]]$Arguments, [string]$Description,

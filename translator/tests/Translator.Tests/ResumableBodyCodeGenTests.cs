@@ -144,6 +144,27 @@ public class ResumableBodyCodeGenTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void IndexedHardwareLoadChecksTheRuntimeAddress(bool resumable)
+    {
+        var code = Emit(Body("indexed_mmio",
+                new IrInstruction[] { new IrAssign("r4", IrValue.Imm(0xCD006800)) },
+                new IrInstruction[] { new IrBinary("r4", IrValue.Register("r4"), IrValue.Register("r3"), "add") },
+                new IrInstruction[] { new IrLoad("r5", new IrAddress("r4", 0), 4) }),
+            resumable,
+            new Dictionary<string, ValueRepresentation>
+            {
+                ["lr"] = ValueRepresentation.UInt32,
+                ["r3"] = ValueRepresentation.UInt32,
+                ["r4"] = ValueRepresentation.UInt32,
+                ["r5"] = ValueRepresentation.UInt32
+            });
+
+        Assert.Contains("Memory::Read32(", resumable ? ResumedAt(code, Entry + 12) : code, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void ConstantRamStoreKeepsTheRuntimeMmioCheck(bool resumable)
     {
         var code = Emit(Body("ram_store_resumable",

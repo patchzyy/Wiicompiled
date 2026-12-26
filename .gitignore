@@ -1,6 +1,7 @@
 /generated/
 /runtime/native-index.json
 /Assets/
+/projects/*/Assets/
 /assets/
 /PulsarPacks/
 *.dol

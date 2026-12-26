@@ -58,10 +58,11 @@
 #include <unistd.h>
 #endif
 
+#include "game_hooks.h"
 #include "game_info.h"
 #include "abi_bridge.h"
 #include "audio_backend.h"
-#include "boot_race.h"
+#include "disc_info.h"
 #include "guest_abi/guest_symbols.h"
 #include "guest_flat_memory.h"
 #include "gx_guest_write.h"
@@ -242,7 +243,7 @@ const std::filesystem::path& GetRunLogDirectory() {
 #endif
 
         std::ostringstream name;
-        name << (RuntimeProduct::IsRetroRewind() ? "retro_rewind" : "base")
+        name << (RuntimeProduct::IsRetroRewind() ? "retro_rewind" : g_gameHooks.title ? "base" : kGame.id)
              << "_" << secs << "_pid" << pid;
         const std::filesystem::path directory = logRoot / name.str();
         std::filesystem::create_directories(directory, ec);
@@ -1299,20 +1300,6 @@ LONG CALLBACK SehLogger(EXCEPTION_POINTERS* info) {
         (info->ExceptionRecord->ExceptionCode & 0x20000000u) != 0) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    if (g_suppressSehReporting && g_sehJumpTarget) {
-        g_sehLastExceptionCode = info->ExceptionRecord->ExceptionCode;
-        g_sehLastExceptionAddress = reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress);
-        g_sehLastAccessType = 0;
-        g_sehLastAccessedAddress = 0;
-        if (g_sehLastExceptionCode == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2) {
-            g_sehLastAccessType = static_cast<uint32_t>(info->ExceptionRecord->ExceptionInformation[0]);
-            g_sehLastAccessedAddress = static_cast<uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]);
-        }
-        longjmp(*g_sehJumpTarget, 1);
-    }
-    if (g_suppressSehReporting) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
     if (info->ExceptionRecord->ExceptionCode == 0x40010006 || // DBG_PRINTEXCEPTION_C
         info->ExceptionRecord->ExceptionCode == 0x4001000A || // DBG_PRINTEXCEPTION_WIDE_C (OutputDebugStringW)
         info->ExceptionRecord->ExceptionCode == 0x406D1388 || // SetThreadName
@@ -1433,21 +1420,6 @@ void PosixMemoryFaultHandler(int sig, siginfo_t* info, void* ucontextVoid) {
     // the executable-write guard, unmapped pages). Resolving one here means resuming the
     // faulting instruction, which just returning from the handler does.
     if (faultAddress != nullptr && GuestFlat::HandleAccessViolation(faultAddress, isWrite)) {
-        return;
-    }
-
-    if (g_suppressSehReporting && g_sehJumpTarget) {
-        g_sehLastExceptionCode = static_cast<uint32_t>(sig);
-        g_sehLastExceptionAddress = reinterpret_cast<uintptr_t>(faultAddress);
-        g_sehLastAccessType = isWrite ? 1u : 0u;
-        g_sehLastAccessedAddress = reinterpret_cast<uintptr_t>(faultAddress);
-        siglongjmp(*g_sehJumpTarget, 1);
-    }
-    if (g_suppressSehReporting) {
-        // Reporting suppressed but nobody armed a recovery jump: restore the default disposition
-        // and re-raise so the process still terminates, instead of returning into the same fault.
-        signal(sig, SIG_DFL);
-        raise(sig);
         return;
     }
 
@@ -1634,19 +1606,23 @@ int RuntimeMain(int argc, char** argv) {
     
     std::string currentEntryLabel;
 
-    // `--headless`: with a boot race, run without a window, sound or dialogs.
+    // `--headless`: run without a window, sound or dialogs.
     g_headless = std::any_of(argv + 1, argv + argc,
                              [](const char* arg) { return std::string_view(arg) == "--headless"; });
 
     try {
         for (int i = 1; i < argc; ++i) {
-            if (std::string_view(argv[i]) != "--headless" && !BootRace::ParseArgument(argv[i])) {
+            if (std::string_view(argv[i]) != "--headless" &&
+                !(g_gameHooks.parseOption && g_gameHooks.parseOption(argv[i]))) {
                 throw std::invalid_argument(std::string("Unknown command-line option '") + argv[i] +
-                                            "'; the game runtime only accepts --race[=<course id>], --race-cpu and --headless, use Config.toml through the installed host.");
+                                            "'; the game runtime only accepts --headless" +
+                                            (g_gameHooks.options ? std::string(", ") + g_gameHooks.options : "") +
+                                            ", use Config.toml through the installed host.");
             }
         }
-        if (g_headless && !BootRace::Requested()) {
-            throw std::invalid_argument("--headless needs --race[=<course id>] or --race-cpu");
+        const bool unattended = g_gameHooks.startsUnattended && g_gameHooks.startsUnattended();
+        if (g_headless && g_gameHooks.startsUnattended && !unattended) {
+            throw std::invalid_argument(std::string("--headless needs ") + g_gameHooks.options);
         }
         if (g_headless) {
             AudioBackend::Instance().SetSilenced(true);
@@ -1668,7 +1644,7 @@ int RuntimeMain(int argc, char** argv) {
         }
         RuntimeConfigFile::LogLoadedConfig();
         if (!g_headless && RuntimeConfigFile::DiscordPresenceEnabled()) {
-            DiscordPresence::Initialize(RuntimeConfigFile::DiscordClientId(), "Mario Kart Wii");
+            DiscordPresence::Initialize(RuntimeConfigFile::DiscordClientId(), DiscInfo::Title());
         }
         SystemBridge::Initialize();
         TranslatedFunctionRegistry::Finalize();
@@ -1677,7 +1653,9 @@ int RuntimeMain(int argc, char** argv) {
         // We use auto backend (or specific if needed) and set a default window size.
         // This is required for GX commands (like texture loading) to work.
         AuroraConfig auroraConfig = {};
-        auroraConfig.appName = RuntimeProduct::Active().displayName.data();
+        const std::string windowTitle =
+            g_gameHooks.title ? std::string(RuntimeProduct::Active().displayName) : DiscInfo::Title();
+        auroraConfig.appName = windowTitle.c_str();
 #if defined(__linux__)
         SDL_SetHintWithPriority(SDL_HINT_APP_ID, RuntimeProduct::IsRetroRewind() ? "wiicompiled-retro-rewind"
                                                                                : "wiicompiled-base",
@@ -1712,7 +1690,7 @@ int RuntimeMain(int argc, char** argv) {
         auroraConfig.logLevel = LOG_DEBUG;
         RuntimeConfigFile::MigrateLegacyForceAspect();
         const bool configWidescreen = RuntimeConfigFile::WidescreenEnabled(true);
-        const bool forceAspect = RuntimeConfigFile::ForceAspectEnabled();
+        const bool forceAspect = RuntimeConfigFile::ForceAspectEnabled() || !g_gameHooks.fitCanvas;
         auroraConfig.windowWidth = configWidescreen ? 854 : 640;
         auroraConfig.windowHeight = 480;
         auroraConfig.windowWidth = RuntimeConfigFile::WindowWidth(auroraConfig.windowWidth);
@@ -1844,7 +1822,7 @@ int RuntimeMain(int argc, char** argv) {
             SteamInputLayout::Initialize(RuntimeConfigFile::SteamInputOverrideEnabled(),
                                          RuntimeConfigFile::SteamInputAppId());
         }
-        if (BootRace::Requested()) {
+        if (unattended) {
             aurora_set_skip_unready_pipelines(false);
         }
         RT_LOG(RT_TAG_CONFIG) << "video.widescreen=" << (configWidescreen ? "true" : "false")
@@ -1940,4 +1918,3 @@ int RuntimeMain(int argc, char** argv) {
 int main(int argc, char** argv) {
     return RuntimeMain(argc, argv);
 }
-extern "C" bool g_dynamicAspectRatioEnabled = false;

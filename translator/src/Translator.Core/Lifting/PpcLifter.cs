@@ -97,20 +97,25 @@ public sealed partial class PpcLifter
         // above should be used for anything that needs values, not parsing these strings.
         var operands = ops.Select(o => NormalizeRegister(o.ToOperandString())).ToList();
 
-        var pairedSingle = TryLiftPairedSingle(ins, mnemonic, ops, operands);
-        if (pairedSingle != null)
+        if (ins.ExternalBranchTarget is { } external)
         {
-            return pairedSingle;
-        }
-
-        var floating = TryLiftFloating(ins, mnemonic, ops, operands);
-        if (floating != null)
-        {
-            return floating;
+            return LiftExternalBranch(ins, external);
         }
 
         try
         {
+            var pairedSingle = TryLiftPairedSingle(ins, mnemonic, ops, operands);
+            if (pairedSingle != null)
+            {
+                return pairedSingle;
+            }
+
+            var floating = TryLiftFloating(ins, mnemonic, ops, operands);
+            if (floating != null)
+            {
+                return floating;
+            }
+
             switch (mnemonic)
             {
             case "nop" when ops.Count == 0:
@@ -2487,18 +2492,12 @@ public sealed partial class PpcLifter
             // Catch-all for misidentified Double Precision instructions (Opcode 63)
             // The disassembler often labels these as fp_{Value}, where Value = (rC << 5) | XO.
             case "nop":
-            case "opc_0":
                 return new[] { new IrComment("nop") };
         }
         }
-        catch (NotImplementedException ex)
+        catch (Exception ex) when (allowUnsupported && ex is NotImplementedException or InvalidOperationException or FormatException)
         {
-            if (allowUnsupported)
-            {
-                return LiftUndefined(ins, ex.Message);
-            }
-
-            throw;
+            return LiftUndefined(ins, ex.Message);
         }
 
         // BitConverter.ToString over the big-endian bytes produced exactly this
@@ -2511,6 +2510,30 @@ public sealed partial class PpcLifter
         }
 
         throw new InvalidOperationException(message);
+    }
+
+    private static IReadOnlyList<IrInstruction> LiftExternalBranch(PpcInstruction ins, uint target)
+    {
+        var address = IrValue.Imm((int)target);
+        var link = new IrAssign("lr", IrValue.Imm((int)ins.EndAddress));
+        if (!ins.IsConditionalBranch)
+        {
+            return ins.IsCall
+                ? new IrInstruction[] { link, new IrIndirectCall(string.Empty, address, AbiCallArguments) }
+                : new IrInstruction[] { new IrIndirectJump(address) };
+        }
+
+        var bo = (int)(ins.Word >> 21) & 31;
+        var bi = (int)(ins.Word >> 16) & 31;
+        var ir = new List<IrInstruction>();
+        if ((bo & 4) == 0)
+            ir.Add(new IrBinary("ctr", IrValue.Register("ctr"), IrValue.Imm(-1), "add"));
+        if (ins.IsCall)
+            ir.Add(link);
+        var kind = ins.IsCall ? "call" : "jump";
+        ir.Add(new IrBranch("raw", $"external_{kind}_{target:X8}_{ins.EndAddress:X8}",
+            $"0x{ins.EndAddress:X8}", BuildBoConditionExpression(bo, bi, allowCtr: true)));
+        return ir;
     }
 
     private static IReadOnlyList<IrInstruction> LiftUndefined(PpcInstruction ins, string reason)

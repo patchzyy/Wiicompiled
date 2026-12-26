@@ -21,10 +21,7 @@ public static class RetroWfcPayload
     private static readonly TimeSpan RetroWfcDownloadTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan RetroWfcRetryDelay = TimeSpan.FromSeconds(1);
 
-    /// <summary>
-    /// Base game id to Retro-WFC payload game. Test-PinnedFacts.ps1 checks this table against the
-    /// retro_wfc_payload every projects/*/recomp.yml pins.
-    /// </summary>
+    // the installer and translator share one payload id per supported release.
     private static readonly Dictionary<string, string> PayloadGames = new(StringComparer.Ordinal)
     {
         ["RMCP01"] = "RMCPD00",

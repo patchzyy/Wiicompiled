@@ -24,26 +24,6 @@ $payloadRoot = Join-Path $workRoot 'payload'
 $setupProject = Join-Path $PSScriptRoot 'WiiCompiled.Setup.Windows\WiiCompiled.Setup.Windows.csproj'
 $translatorProject = Join-Path $repoRoot 'translator\src\Translator.Cli\Translator.Cli.csproj'
 
-# Every supported release is one projects/<name>/recomp.yml. Everything Mario-Kart-specific in the
-# manifest below is read from those files rather than restated here, and Test-PinnedFacts.ps1
-# checks the copies that cannot read them (the C++ entry address, the C# Retro-WFC table, the
-# lists this script and the installed host both carry).
-$releaseProjects = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'projects') -Directory |
-    Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'recomp.yml') -PathType Leaf } |
-    Sort-Object Name)
-if ($releaseProjects.Count -eq 0) { throw 'No translation project defines a supported release.' }
-$supportedReleases = @(foreach ($releaseProject in $releaseProjects) {
-    $pins = Get-MkwProjectPins (Join-Path $releaseProject.FullName 'recomp.yml')
-    [ordered]@{ GameId = $pins.GameId; DolSha256 = $pins.DolSha256; RelSha256 = $pins.RelSha256 }
-})
-foreach ($key in @('GameId', 'DolSha256')) {
-    $duplicates = @($supportedReleases | Group-Object { $_[$key] } | Where-Object Count -gt 1)
-    if ($duplicates.Count -gt 0) { throw "Two translation projects pin the same $($key): $($duplicates[0].Name)." }
-}
-# The audit reports by throwing, which aborts this run; nothing native has been invoked yet, so
-# there is no exit code to inspect.
-& (Join-Path $PSScriptRoot 'Test-PinnedFacts.ps1') -RepositoryRoot $repoRoot
-
 function Reset-Directory([string]$Path) {
     $full = [IO.Path]::GetFullPath($Path)
     $allowed = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'artifacts')).TrimEnd('\') + '\'
@@ -214,6 +194,13 @@ $setupHost = Join-Path $publish 'setup\WiiCompiled.Setup.exe'
 $translator = Join-Path $publish 'translator\Translator.Cli.exe'
 Assert-File $setupHost 'Published setup host'
 Assert-File $translator 'Self-contained translator'
+
+$releases = @(Get-MkwReleases $translator $repoRoot)
+& (Join-Path $PSScriptRoot 'Test-PinnedFacts.ps1') -RepositoryRoot $repoRoot -Releases $releases
+$releaseProjects = foreach ($release in $releases) {
+    Get-Item -LiteralPath (Split-Path -Parent $release.Project)
+}
+$supportedReleases = @($releases | Select-Object GameId, DolSha256, RelSha256)
 
 # Resolved via the shared WiiCompiled.Setup.Common.Cli helper (also used by build-appimage.sh on
 # Linux) rather than a separate download/version-pin copy here: it downloads and caches the same way

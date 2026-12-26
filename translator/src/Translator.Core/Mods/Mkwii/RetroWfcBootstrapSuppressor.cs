@@ -4,6 +4,9 @@ namespace Translator.Core.Mods.Mkwii;
 
 public static class RetroWfcBootstrapSuppressor
 {
+    /// <summary>The game function a pack hooks to download and start its WFC payload.</summary>
+    public const string HookedFunction = "DWCi_Auth_SendRequest";
+
     public static KamekChunk Suppress(KamekChunk chunk, uint hookAddress)
     {
         ArgumentNullException.ThrowIfNull(chunk);

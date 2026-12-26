@@ -725,15 +725,19 @@ public sealed class GuestMemoryRangeLoweringTests
             .OfType<IrStore>().Count());
     }
 
-    [Fact]
-    public void KeepsProvenHardwareRegisterLoadsOutOfResolvedRanges()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void KeepsHardwareRegisterLoadsOutOfResolvedRanges(bool indexed)
     {
         var instructions = new List<IrInstruction>
         {
-            new IrAssign("r10", IrValue.Imm(unchecked((int)0xCD000000)))
+            new IrAssign("r11", IrValue.Imm(unchecked((int)0xCD000000)))
         };
+        if (indexed)
+            instructions.Add(new IrBinary("r12", IrValue.Register("r11"), IrValue.Register("r3"), "add"));
         for (var index = 0; index < 8; index++)
-            instructions.Add(new IrLoad($"r{index + 3}", new IrAddress("r10", index * 4), 4));
+            instructions.Add(new IrLoad($"r{index + 3}", new IrAddress(indexed ? "r12" : "r11", index * 4), 4));
         instructions.Add(new IrReturn(null));
         var function = new IrFunction("hardware_reads", "entry",
             [new IrBasicBlock("entry", instructions)]);

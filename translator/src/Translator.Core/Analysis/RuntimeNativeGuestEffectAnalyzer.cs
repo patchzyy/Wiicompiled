@@ -74,7 +74,7 @@ public static class RuntimeNativeGuestEffectAnalyzer
 
         void Add(string guest, GuestAbiContract contract, bool isPrecise)
         {
-            // Multiple registrations for one function are safe only at the
+            // multiple registrations for one function are safe only at the
             // intersection of their precision. A conservative contender wins.
             if (effects.TryGetValue(guest, out var previous))
             {

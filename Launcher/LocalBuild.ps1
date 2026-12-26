@@ -191,36 +191,36 @@ $cc = Join-Path $toolchainBin 'x86_64-w64-mingw32-clang.exe'
 $cxx = Join-Path $toolchainBin 'x86_64-w64-mingw32-clang++.exe'
 $windres = Join-Path $toolchainBin 'x86_64-w64-mingw32-windres.exe'
 $assets = Join-Path $Workspace 'Assets'
-$generated = Join-Path $Workspace 'generated'
-$functions = Join-Path $generated 'functions'
-$baseMetadata = Join-Path $generated 'base_translation_output.json'
-$baseManifestDir = Join-Path $Workspace 'build\base'
-$baseManifest = Join-Path $baseManifestDir 'mkwii_base_manifest.json'
-$shards = Join-Path $generated 'build_shards'
 $build = Join-Path $Workspace 'native-build'
-$retroRoot = if ([string]::IsNullOrWhiteSpace($RetroRewindPackageDirectory)) {
-    Join-Path $Workspace 'PulsarPacks\completed\RetroRewind\RetroRewind6'
-} else {
-    $RetroRewindPackageDirectory
-}
 
 foreach ($required in @(
     @($translator, 'Bundled translator'), @($cmake, 'Bundled CMake'), @($ninja, 'Bundled Ninja'),
     @($cc, 'Bundled C compiler'), @($cxx, 'Bundled C++ compiler'), @($windres, 'Bundled resource compiler'),
-    @((Join-Path $assets 'main.dol'), 'Extracted main.dol'), @((Join-Path $assets 'StaticR.rel'), 'Extracted StaticR.rel')
+    @((Join-Path $assets 'main.dol'), 'Extracted main.dol')
 )) { Assert-File $required[0] $required[1] }
 
-# Everything Mario-Kart-specific this script needs is read from the project file rather than
-# restated here: the translation entry point below, and (through the retro-rewind profile the
-# translator loads itself) the module guest/link bases the mod translation uses. The project is
-# the one pinned to the extracted main.dol, which decides the region.
-$selectedProject = Resolve-MkwProjectForAssets $Workspace $assets
-$project = $selectedProject.Path
-$pins = $selectedProject.Pins
-$retroWfcPayloadFile = "binary\payload.$(($pins.RetroWfcPayloadUri -split 'g=')[-1]).bin"
+$info = Resolve-ProjectForAssets $translator $Workspace $assets
+$project = $info.Project
+$generated = $info.output.root
+$functions = $info.output.functions
+$baseMetadata = Join-Path $generated 'base_translation_output.json'
+$baseManifest = $info.output.baseManifest
+$baseManifestDir = Split-Path -Parent $baseManifest
+$shards = Join-Path $generated 'build_shards'
+$hasRetro = $null -ne $info.profiles.PSObject.Properties['retro-rewind']
+if ($buildsRetro) {
+    if (-not $hasRetro) { throw "$project has no retro-rewind profile." }
+    $retro = $info.profiles.'retro-rewind'
+    $retroRoot = if ($RetroRewindPackageDirectory) { $RetroRewindPackageDirectory } else { $retro.modRoot }
+    $retroOut = $retro.output
+    if (-not $SkipRetroWfcPayload) {
+        if (-not $retro.wfcPayload) { throw "$project pins no Retro-WFC payload." }
+        $retroWfcPayloadFile = "binary\payload.$(($retro.wfcPayload -split 'g=')[-1]).bin"
+    }
+}
 # The caller derives one translation identity per translation project; the one for the project
 # this disc selects decides base-translation reuse. A malformed list simply falls back.
-$projectName = Split-Path -Leaf (Split-Path -Parent $project)
+$projectName = $info.id
 foreach ($pair in @($TranslationFingerprintsByRelease -split ';')) {
     if ($pair -cmatch '^([A-Za-z0-9._-]+)=([0-9a-f]{64})$' -and $Matches[1] -ceq $projectName) {
         $TranslationFingerprint = $Matches[2]
@@ -274,8 +274,9 @@ try {
 
         if ($ForceCleanBuild) {
             Write-Host 'MKWCBUILD: A clean build was requested; discarding every translation and build cache'
-            Reset-LocalDirectory $generated
-            if (Test-Path -LiteralPath $baseManifestDir) { Remove-Item -LiteralPath $baseManifestDir -Recurse -Force }
+            Reset-LocalDirectory (Join-Path $Workspace 'generated')
+            $manifestCache = Join-Path $Workspace 'build\base'
+            if (Test-Path -LiteralPath $manifestCache) { Remove-Item -LiteralPath $manifestCache -Recurse -Force }
             Remove-LocalBuildDirectory $build
         }
 
@@ -285,9 +286,10 @@ try {
         $reuseBase = $false
         if (-not $ForceCleanBuild -and -not [string]::IsNullOrWhiteSpace($TranslationFingerprint) -and
             (Get-RecordedFingerprint $translationProvenance 'TranslationFingerprint') -eq $TranslationFingerprint -and
-            (Get-RecordedFingerprint $translationProvenance 'DolSha256') -eq $pins.DolSha256) {
-            $artifacts = @($baseMetadata, $baseManifest, (Join-Path $generated 'base_translation_sources.bin'),
+            (Get-RecordedFingerprint $translationProvenance 'DolSha256') -eq $info.dol.sha256) {
+            $artifacts = @($baseMetadata, (Join-Path $generated 'base_translation_sources.bin'),
                 (Join-Path $generated 'base_translation_mod_awareness.json'))
+            if ($hasRetro) { $artifacts += $baseManifest }
             $reuseBase = -not ($artifacts | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
         }
         if ($buildsRetro) {
@@ -296,11 +298,11 @@ try {
             # profiles patch. A staged install workspace ships without any mod payload, so the
             # selected Retro Rewind Code.pul must sit at the profile's mod_root before either leg
             # runs - and it must be this build's pul, not the one a previous build left behind.
-            $awarenessBinaries = Join-Path $Workspace 'PulsarPacks\completed\RetroRewind\RetroRewind6\Binaries'
+            $awarenessBinaries = Split-Path -Parent $retro.codePul
             $sourcePul = Join-Path $retroRoot 'Binaries\Code.pul'
             Assert-File $sourcePul 'Retro Rewind Code.pul'
             [IO.Directory]::CreateDirectory($awarenessBinaries) | Out-Null
-            $stagedPul = Join-Path $awarenessBinaries 'Code.pul'
+            $stagedPul = $retro.codePul
             if (-not $stagedPul.Equals($sourcePul, [StringComparison]::OrdinalIgnoreCase)) {
                 Copy-Item -LiteralPath $sourcePul -Destination $stagedPul -Force
             }
@@ -354,13 +356,12 @@ try {
             $shardProvenance = Join-Path $stepProvenance 'emit-build-shards.json'
             if (Test-Path -LiteralPath $shardProvenance) { Remove-Item -LiteralPath $shardProvenance -Force }
             [IO.Directory]::CreateDirectory($generated) | Out-Null
-            [IO.Directory]::CreateDirectory($baseManifestDir) | Out-Null
 
             # No --clean-outdir: shard names are content-addressed and unchanged files keep their
             # bytes and mtimes, which is exactly what lets Ninja skip them. --prune-stale (active
             # only without --clean-outdir) removes everything the new translation no longer emits.
             $translateArguments = @(
-                'translate-recursive', $pins.EntryPoint, '--project', $project,
+                'translate-recursive', '--project', $project,
                 '--outdir', $functions, '--output-metadata', $baseMetadata,
                 '--production-source-bundle', (Join-Path $generated 'base_translation_sources.bin'),
                 '--no-function-files', '--prune-stale', '--threads', $translatorThreads
@@ -381,14 +382,17 @@ try {
                     -StepId 'translate-base' -TimeoutSeconds $translatorTimeoutSeconds
             }
 
-            Invoke-Checked $translator @(
-                'emit-base-manifest', '--project', $project, '--out', $baseManifestDir,
-                '--functions-dir', $functions, '--translation-output-metadata', $baseMetadata, '--region', $pins.Region
-            ) 'Creating the local base translation manifest' -StepId 'emit-base-manifest' `
-                -TimeoutSeconds $translatorTimeoutSeconds
+            if ($hasRetro) {
+                [IO.Directory]::CreateDirectory($baseManifestDir) | Out-Null
+                Invoke-Checked $translator @(
+                    'emit-base-manifest', '--project', $project, '--out', $baseManifestDir,
+                    '--functions-dir', $functions, '--translation-output-metadata', $baseMetadata, '--region', $info.region
+                ) 'Creating the local base translation manifest' -StepId 'emit-base-manifest' `
+                    -TimeoutSeconds $translatorTimeoutSeconds
+            }
 
             if (-not [string]::IsNullOrWhiteSpace($TranslationFingerprint)) {
-                [ordered]@{ SchemaVersion = 1; TranslationFingerprint = $TranslationFingerprint; DolSha256 = $pins.DolSha256 } |
+                [ordered]@{ SchemaVersion = 1; TranslationFingerprint = $TranslationFingerprint; DolSha256 = $info.dol.sha256 } |
                     ConvertTo-Json | Set-Content -LiteralPath $translationProvenance -Encoding UTF8
             }
         }
@@ -396,12 +400,11 @@ try {
         if ($buildsRetro) {
             $codePul = Join-Path $retroRoot 'Binaries\Code.pul'
             Assert-File $codePul 'Retro Rewind Code.pul'
-            $retroOut = Join-Path $Workspace 'build\mods\retro_rewind_full_cpp'
             $translateModArguments = @(
                 'translate-mod', '--project', $project, '--profile', 'retro-rewind',
                 '--base-manifest', $baseManifest, '--base-translation-output-metadata', $baseMetadata,
                 '--code-pul', $codePul, '--mod-root', $retroRoot, '--mod-name', 'Retro Rewind',
-                '--region', $pins.Region, '--out', $retroOut, '--prefer-cached-inputs', '--emit-cpp',
+                '--region', $info.region, '--out', $retroOut, '--prefer-cached-inputs', '--emit-cpp',
                 '--threads', $translatorThreads
             )
             if ($SkipRetroWfcPayload) {
@@ -435,7 +438,6 @@ try {
                 '--native-source-dir', (Join-Path $Workspace 'runtime\src'), '--out', $shards
             )
             if ($buildsRetro) {
-                $retroOut = Join-Path $Workspace 'build\mods\retro_rewind_full_cpp'
                 $shardArgs += @('--resolved-profile', (Join-Path $retroOut 'resolved_dispatch_profile.json'),
                     '--retro-cpp-dir', (Join-Path $retroOut 'cpp'))
             }
@@ -572,7 +574,7 @@ try {
         }
         # Hashed once here; every published product records the same digests.
         $dolSha = Get-MkwFileSha256 (Join-Path $assets 'main.dol')
-        $relSha = Get-MkwFileSha256 (Join-Path $assets 'StaticR.rel')
+        $relSha = if ($info.rels.Count -eq 1) { $info.rels[0].sha256 } else { $null }
         $compilerSha = Get-MkwFileSha256 (Join-Path $toolchainBin 'clang-22.exe')
 
         $targets = switch ($Profile) {

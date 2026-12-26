@@ -146,6 +146,7 @@ internal static class TranslatorCppTestHarness
             void MarkFatalErrorReported() {}
             extern "C" void DumpHostStackTraceForRuntimeHelper() {}
             extern "C" void OS_HLE_ProcessAlarms(int) {}
+            extern "C" void OS_HLE_ServicePollLoop(uint32_t) {}
             void ShowRuntimeFatalPopup(std::string_view, std::string_view) noexcept
             {
                 std::abort();

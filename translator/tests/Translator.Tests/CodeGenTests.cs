@@ -5,9 +5,11 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using Translator.Core;
 using Translator.Core.Analysis.Ssa;
 using Translator.Core.CodeGen;
 using Translator.Core.Ir;
+using Translator.Core.Loading;
 using Translator.Core.Analysis.Representation;
 using Translator.Core.Representation;
 using Xunit;
@@ -1433,11 +1435,13 @@ public class CodeGenTests
         File.WriteAllText(
             Path.Combine(tempDir, "gx_test.cpp"),
             """
-            PPC_NATIVE_OVERRIDE_VOID(801733b4, GX__SetViewport_801733b4, (float l, uint32_t t, uint32_t out), (l, t, out));
-            PPC_NATIVE_OVERRIDE_VOID(801A0870, OSSetAlarm_HLE_801a0870, (CpuContext* ctx), (ctx));
+            PPC_NATIVE_OVERRIDE_VOID(GX::SetViewport, GX__SetViewport, (float l, uint32_t t, uint32_t out), (l, t, out));
+            PPC_NATIVE_OVERRIDE_VOID(OS::SetAlarm, OSSetAlarm_HLE, (CpuContext* ctx), (ctx));
             """);
 
-        var provider = RuntimeNativeFunctionAbiProvider.LoadVoidStubAbisFromDirectory(tempDir);
+        var map = FunctionMap.Parse(["801733b4 GX::SetViewport", "801a0870 OS::SetAlarm"], "test-map");
+        var index = RuntimeNativeIndexBuilder.Build(tempDir).Bind(map);
+        var provider = RuntimeNativeFunctionAbiProvider.FromIndex(index, map.Addresses.ToHashSet());
 
         Assert.True(provider.TryGetGuestFunctionAbi("func_801733B4", out var abi));
         Assert.True(abi.PreservesVolatileContext);

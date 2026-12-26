@@ -92,7 +92,7 @@ public class MtxIntegrationTests
         var dol = DolFile.Load(Path.Combine(root, "assets", "main.dol"));
         var rel = RelFile.Load(Path.Combine(root, "assets", "StaticR.rel"))
             .BuildImage(0x805102E0);
-        var image = new ProgramImageBuilder().Build(dol, rel);
+        var image = new ProgramImageBuilder().Build(dol, [rel]);
         return new FunctionTranslator(image);
     }
 
@@ -185,8 +185,6 @@ public class MtxIntegrationTests
         harness.AppendLine("extern \"C\" void GX_HLE_FIFO_Write16(uint16_t) {}");
         harness.AppendLine("extern \"C\" void GX_HLE_FIFO_Write32(uint32_t) {}");
         harness.AppendLine("extern \"C\" void GX_HLE_FIFO_WriteFloat(float) {}");
-        harness.AppendLine("extern \"C\" void InsertAlarm_801a0620(CpuContext*) {}");
-        harness.AppendLine("extern \"C\" void OS____TimeToSystemTime_801aade0(CpuContext*) {}");
         harness.AppendLine("void VI_HLE_SimulateRetrace(CpuContext*) {}");
         harness.AppendLine("void DumpRecentPcTrace(size_t) {}");
         harness.AppendLine("void MarkFatalErrorReported() {}");
@@ -391,9 +389,9 @@ public class MtxIntegrationTests
         harness.AppendLine("    Memory::Init(0x02000000);");
         harness.AppendLine("    InitializeDataSections();");
         harness.AppendLine("    CpuContext g_cpu{};");
-        harness.AppendLine("    g_cpu.gpr[1] = 0x81700000;");
+        harness.AppendLine("    g_cpu.gpr[1] = RuntimeConfig::STACK_TOP;");
         harness.AppendLine("    g_cpu.gpr[2] = RuntimeConfig::SDA2_BASE;");
-        harness.AppendLine("    g_cpu.gpr[13] = RuntimeConfig::SDA1_BASE;");
+        harness.AppendLine("    g_cpu.gpr[13] = RuntimeConfig::SDA_BASE;");
         harness.AppendLine("    CpuContextScope cpuScope(&g_cpu);");
         harness.AppendLine("    const uint32_t base = 0x80000000;");
         harness.AppendLine("    const uint32_t matA = base + 0x100;");
@@ -668,10 +666,7 @@ public class MtxIntegrationTests
     public void LeafInliningRejectsStackFramedMatrixPrimitives()
     {
         var translator = BuildTranslator();
-        var options = TranslationOptions.Default with
-        {
-            AllowUnsupportedInstructions = true
-        };
+        var options = TranslationOptions.Default;
 
         LeafInlineCandidate? Classify(uint address, LeafInliningPolicy policy, out LeafInlineRejection rejection)
         {
@@ -710,10 +705,7 @@ public class MtxIntegrationTests
     public void LeafInliningAdmitsAnAcyclicMultiBlockListWalker()
     {
         var translator = BuildTranslator();
-        var options = TranslationOptions.Default with
-        {
-            AllowUnsupportedInstructions = true
-        };
+        var options = TranslationOptions.Default;
         var translation = translator.Translate(0x800AF180u, options);
 
         var candidate = LeafFunctionInliner.TryCreateCandidate(
@@ -755,10 +747,7 @@ public class MtxIntegrationTests
     public void EggMathSqrtIsNotALeafAndStaysRefused()
     {
         var translator = BuildTranslator();
-        var options = TranslationOptions.Default with
-        {
-            AllowUnsupportedInstructions = true
-        };
+        var options = TranslationOptions.Default;
         var translation = translator.Translate(0x8022F80Cu, options);
 
         LeafFunctionInliner.TryCreateCandidate(

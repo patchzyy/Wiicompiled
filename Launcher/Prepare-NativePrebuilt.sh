@@ -234,7 +234,7 @@ echo "Prepare-NativePrebuilt.sh: configuring the aurora/third-party staging buil
     -DCMAKE_MAKE_PROGRAM="$ninja_bin" \
     -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
     -DMKW_AURORA_DIR="$aurora_source" \
-    -DMKW_NATIVE_PREBUILT_EXPORT_DIR="$export_dir"
+    -DMKW_BUILD_PRODUCTS=OFF -DMKW_NATIVE_PREBUILT_EXPORT_DIR="$export_dir"
 
 meta_path="$export_dir/meta.txt"
 assert_file "$meta_path" "Native prebuilt export metadata"

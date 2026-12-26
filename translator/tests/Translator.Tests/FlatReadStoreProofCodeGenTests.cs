@@ -156,6 +156,92 @@ public class FlatReadStoreProofCodeGenTests
         Assert.DoesNotContain("FlatWriteAfterRead", code, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void IndexedMmioReadsDoNotProveStoresSafe(int size)
+    {
+        var code = Emit(
+            new IrAssign("r4", IrValue.Imm(0xCD000000)),
+            new IrBinary("r4", IrValue.Register("r4"), IrValue.Imm(0x6800), "add"),
+            new IrBinary("r4", IrValue.Register("r3"), IrValue.Register("r4"), "add"),
+            new IrLoad("r5", new IrAddress("r4", 12), size),
+            new IrStore(new IrAddress("r4", 12), IrValue.Register("r5"), size),
+            new IrReturn(null));
+
+        Assert.Contains($"Memory::Read{size * 8}(", code, StringComparison.Ordinal);
+        Assert.Contains($"MemoryInline::FlatWrite{size * 8}D<12>(", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("FlatReadWitness", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void IndexedUpdateKeepsTheHardwareBaseOnTheLoopBackEdge()
+    {
+        var code = Emit(new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrAssign("r4", IrValue.Imm(0xCD006800)),
+                new IrJump("loop")
+            }),
+            new IrBasicBlock("loop", new IrInstruction[]
+            {
+                new IrBinary("r4_addr", IrValue.Register("r4"), IrValue.Register("r3"), "add"),
+                new IrLoad("r5", new IrAddress("r4_addr", 0), 4),
+                new IrAssign("r4", IrValue.Register("r4_addr")),
+                new IrBranch("beq", "loop", "exit")
+            }),
+            new IrBasicBlock("exit", new IrInstruction[] { new IrReturn(null) })
+        });
+
+        Assert.Contains("Memory::Read32(", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void IndexedRamReadsStillProveStoresSafe()
+    {
+        var code = Emit(
+            new IrAssign("r4", IrValue.Imm(0x80400000)),
+            new IrBinary("r4", IrValue.Register("r4"), IrValue.Register("r3"), "add"),
+            new IrLoad("r5", new IrAddress("r4", 0), 4),
+            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4),
+            new IrReturn(null));
+
+        Assert.Contains("MemoryInline::FlatRead32(", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteAfterRead32(", code, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(0xCC002000u, "Memory::Read32(")]
+    [InlineData(0x80400000u, "MemoryInline::FlatRead32(")]
+    public void OnlyHardwareInputsCarryAnIndexedBaseAcrossAPhi(uint otherBase, string helper)
+    {
+        var code = Emit(new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[] { new IrBranch("beq", "a", "b") }),
+            new IrBasicBlock("a", new IrInstruction[]
+            {
+                new IrBinary("r4", IrValue.Imm(0xCD000000), IrValue.Register("r3"), "add"),
+                new IrJump("join")
+            }),
+            new IrBasicBlock("b", new IrInstruction[]
+            {
+                new IrAssign("r4", IrValue.Imm(otherBase)),
+                new IrJump("join")
+            }),
+            new IrBasicBlock("join", new IrInstruction[]
+            {
+                new IrAssign("r5", IrValue.Register("r4")),
+                new IrBinary("r4", IrValue.Register("r5"), IrValue.Imm(4), "or"),
+                new IrLoad("r3", new IrAddress("r4", 0), 4),
+                new IrReturn(null)
+            })
+        });
+
+        Assert.Contains(helper, code, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AKnownMmioAddressKeepsTheCheckedLoadAndTheGuardedStore()
     {

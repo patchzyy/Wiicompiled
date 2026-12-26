@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using System.Threading.Tasks;
 using Translator.Cli.Configuration;
+using Translator.Core.Loading;
 using Translator.Core.Mods;
 using Xunit;
 
@@ -23,17 +24,18 @@ public sealed class TranslateRecursiveRuntimeConfigTests
     public void BoundedIrMatchesBufferedFilesMetadataAndBundleAcrossThreadCounts()
     {
         var root = Path.Combine(Path.GetTempPath(), $"translator-bounded-ir-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(Path.Combine(root, "Assets"));
         try
         {
             const uint entry = 0x80001000u;
-            File.WriteAllBytes(Path.Combine(root, "main.dol"), SyntheticDolFactory.CreateBytes(entry,
+            File.WriteAllBytes(Path.Combine(root, "Assets", "main.dol"), SyntheticDolFactory.CreateBytes(entry,
                 sections:
                 [
                     SyntheticDolFactory.Text(0, entry,
                         0x38A30001u, // addi r5,r3,1
                         0x4800001Du, // bl 0x80001020
                         0x38650001u, // addi r3,r5,1
+                        0x3C208001u, 0x3C408000u, 0x3DA08000u, // lis r1, r2 and r13
                         0x4E800020u),
                     SyntheticDolFactory.Text(1, entry + 0x20,
                         0x38C40001u, // addi r6,r4,1
@@ -41,23 +43,7 @@ public sealed class TranslateRecursiveRuntimeConfigTests
                         0x38660001u, // addi r3,r6,1
                         0x4E800020u)
                 ]));
-            var projectPath = Path.Combine(root, "recomp.yml");
-            File.WriteAllText(projectPath,
-                """
-                schema_version: 1
-                project:
-                  id: bounded-ir-test
-                memory:
-                  sda_base: 0x80002000
-                  sda2_base: 0x80003000
-                inputs:
-                  dol:
-                    path: main.dol
-                translation:
-                  entry_points: [0x80001000, 0x80001020]
-                output:
-                  root: generated
-                """);
+            var projectPath = WriteProject(root, entry);
 
             (Dictionary<string, string> Sources, byte[] Metadata, byte[] Bundle) Translate(
                 string name, int threads, bool bounded, bool emitFiles = true)
@@ -138,56 +124,76 @@ public sealed class TranslateRecursiveRuntimeConfigTests
     {
         var run = InvokeCliProcess(Path.GetTempPath(), "translate-recursive", option, help);
         Assert.Equal(0, run.ExitCode);
-        Assert.Contains("translator translate-recursive <start_addr>", run.Output, StringComparison.Ordinal);
+        Assert.Contains("translator translate-recursive [<start_addr>]", run.Output, StringComparison.Ordinal);
         Assert.Contains("[--bounded-ir]", run.Output, StringComparison.Ordinal);
         Assert.Empty(run.Error);
     }
 
     [Fact]
-    public void UnsupportedOpcodeFailsStrictTranslation()
+    public void FunctionsThatNeedTheContextKeepTheOrdinaryCall()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"translator-context-call-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(root, "Assets"));
+        try
+        {
+            const uint entry = 0x80001000u;
+            File.WriteAllBytes(Path.Combine(root, "Assets", "main.dol"), SyntheticDolFactory.CreateBytes(entry,
+                sections:
+                [
+                    SyntheticDolFactory.Text(0, entry,
+                        0x9421FFF0u, 0x7C0802A6u, 0x90010014u, // stwu r1,-16(r1); mflr r0; stw r0,20(r1)
+                        0x4800003Du, // bl 0x80001048
+                        0x48000019u, // bl 0x80001028
+                        0x2C030000u, // cmpwi r3,0
+                        0x80010014u, 0x7C0803A6u, 0x38210010u, 0x4E800020u,
+                        0x48000009u, 0x4E800020u, // bl 0x80001030; blr
+                        0x4800000Du, 0x2C000000u, 0x4E800020u, // bl 0x8000103c; cmpwi r0,0; blr
+                        0x9421FFF0u, 0x806D0000u, 0x4E800020u, // stwu r1,-16(r1); lwz r3,0(r13); blr
+                        0x3C208001u, 0x3C408000u, 0x3DA08000u, 0x4E800020u) // lis r1, r2 and r13
+                ]));
+            var run = InvokeCliProcess(root, "translate-recursive", $"0x{entry:X8}", "--project",
+                WriteProject(root, entry), "--outdir", "out", "--output-metadata", "metadata.json");
+            Assert.True(run.ExitCode == 0, run.Output + run.Error);
+            Assert.Contains("InvokeDirectCpu<0x80001030u>(ctx);",
+                File.ReadAllText(Path.Combine(root, "out", "func_80001028.cpp")), StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void UnsupportedOpcodeBecomesAnAddressedTrap()
     {
         var root = Path.Combine(Path.GetTempPath(), $"translator-unsupported-opcode-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(Path.Combine(root, "Assets"));
         try
         {
             const uint entry = 0x80001000u;
             File.WriteAllBytes(
-                Path.Combine(root, "main.dol"),
+                Path.Combine(root, "Assets", "main.dol"),
                 SyntheticDolFactory.CreateBytes(
                     entry,
                     sections: [SyntheticDolFactory.Text(
                         0,
                         entry,
+                        0x3C208001u, 0x3C408000u, 0x3DA08000u,
                         0x04000000u, // unassigned primary opcode; deliberately unsupported by the lifter
                         0x4E800020u)])); // blr
-            var projectPath = Path.Combine(root, "recomp.yml");
-            File.WriteAllText(
-                projectPath,
-                """
-                schema_version: 1
-                project:
-                  id: unsupported-opcode-test
-                memory:
-                  sda_base: 0x80002000
-                  sda2_base: 0x80003000
-                inputs:
-                  dol:
-                    path: main.dol
-                translation:
-                  entry_points: [0x80001000]
-                output:
-                  root: generated
-                """);
-            Assert.False(TranslationProjectConfig.Load(projectPath).Translation.AllowUnsupportedInstructions);
+            var projectPath = WriteProject(root, entry);
 
-            var strictError = Assert.Throws<TargetInvocationException>(() => InvokeCli(
+            var functions = Path.Combine(root, "functions");
+            InvokeCli(
                 "translate-recursive",
                 $"0x{entry:X8}",
                 "--project", projectPath,
-                "--outdir", Path.Combine(root, "strict", "functions"),
-                "--output-metadata", Path.Combine(root, "strict", "metadata.json"),
-                "--threads", "1"));
-            Assert.Contains("UNIMPLEMENTED", strictError.InnerException?.ToString(), StringComparison.Ordinal);
+                "--outdir", functions,
+                "--output-metadata", Path.Combine(root, "metadata.json"),
+                "--threads", "1");
+            Assert.Contains(
+                Directory.EnumerateFiles(functions, "*.cpp", SearchOption.AllDirectories),
+                path => File.ReadAllText(path).Contains("UNIMPLEMENTED 0x8000100C", StringComparison.Ordinal));
         }
         finally
         {
@@ -199,45 +205,26 @@ public sealed class TranslateRecursiveRuntimeConfigTests
     public void RepeatedRunsReuseUnchangedOutputsAndPruneStaleFiles()
     {
         var root = Path.Combine(Path.GetTempPath(), $"translator-recursive-prune-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(Path.Combine(root, "Assets"));
         try
         {
             const uint entry = 0x80001000u;
             File.WriteAllBytes(
-                Path.Combine(root, "main.dol"),
+                Path.Combine(root, "Assets", "main.dol"),
                 SyntheticDolFactory.CreateBytes(
                     entry,
                     sections: [SyntheticDolFactory.Text(
                         0,
                         entry,
-                        0x60000000u, // nop
+                        0x3C208001u, 0x3C408000u, 0x3DA08000u,
                         0x60000000u, // nop
                         0x4E800020u)])); // blr
-            var projectPath = Path.Combine(root, "recomp.yml");
-            File.WriteAllText(
-                projectPath,
-                """
-                schema_version: 1
-                project:
-                  id: recursive-prune-test
-                  display_name: Recursive Prune Test
-                memory:
-                  sda_base: 0x80002000
-                  sda2_base: 0x80003000
-                inputs:
-                  dol:
-                    path: main.dol
-                translation:
-                  entry_points: [0x80001000]
-                output:
-                  root: generated
-                """);
+            var projectPath = WriteProject(root, entry);
 
             var stagedFunctions = Path.Combine(root, "staging", "functions");
             var stagedOutputMetadata = Path.Combine(root, "staging", "functions_metadata.json");
             var exitCode = InvokeCli(
                 "translate-recursive",
-                $"0x{entry:X8}",
                 "--project",
                 projectPath,
                 "--outdir",
@@ -320,6 +307,19 @@ public sealed class TranslateRecursiveRuntimeConfigTests
                 Directory.Delete(root, recursive: true);
             }
         }
+    }
+
+    private static string WriteProject(string root, uint entry)
+    {
+        var path = Path.Combine(root, "recomp.yml");
+        var dol = Path.Combine(root, "Assets", "main.dol");
+        File.WriteAllLines(Path.Combine(root, "MAP.txt"), [$"{entry:X8} entry", .. GuestSaveRestoreThunkTestDefaults.MapLines]);
+        File.WriteAllText(path, $"""
+            name: Recursive Translation Test
+            game_id: TESP01
+            dol_sha256: {ChecksumUtilities.Sha256HexOfFile(dol)}
+            """);
+        return path;
     }
 
     private static (int ExitCode, string Output, string Error) InvokeCliProcess(string workingDirectory, params string[] args)

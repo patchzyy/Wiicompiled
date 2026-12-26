@@ -117,8 +117,7 @@ mkw_lock_disc_assets "$workspace/Assets"
 
 # The extracted disc decides the release, and with it the region's Retro-WFC payload.
 "$workspace/Launcher/macos/extract-disc.command" --workspace "$workspace" --game "$game" \
-    --assets-dir "$workspace/Assets" --nodtool "$nodtool"
-project=$(mkw_resolve_project "$workspace" "$workspace/Assets") || fail 'the extracted game cannot be built'
+    --assets-dir "$workspace/Assets" --nodtool "$nodtool" --translator-bin "$translator" --cmake "$cmake_bin"
 
 profile=base
 build_args=(--workspace "$workspace" --output-dir "$products")
@@ -127,9 +126,9 @@ if [[ -n "$retro_dir" ]]; then
     # Online play needs the shared Retro-WFC payload. Keep it in the per-user
     # support directory rather than the packaged app or build workspace, then
     # verify its pinned signature before publishing it into the local cache.
-    game_id=$(mkw_project_pin "$project" game_id)
-    payload_uri=$(mkw_project_pin "$project" retro_wfc_payload)
-    payload_file=$(mkw_retro_wfc_payload_file "$project") || fail "$project pins no Retro-WFC payload"
+    translator() { "$translator" "$@"; }
+    mkw_resolve_project "$workspace" || fail 'the extracted game cannot be built'
+    payload_file=$(mkw_retro_wfc_payload_file) || fail "$project pins no Retro-WFC payload"
     retro_wfc_dir="$support_root/RetroWfcPayload"
     retro_wfc_payload="$retro_wfc_dir/$payload_file"
     cached_payload_valid=0

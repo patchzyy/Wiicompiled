@@ -187,22 +187,6 @@ std::optional<ExecutableRange> FindExecutableRange(uint32_t address, size_t leng
     return std::nullopt;
 }
 
-bool IsKnownBaseRelLoaderWrite(const ExecutableRange& range) {
-    if (range.name.find("StaticR.rel") == std::string::npos) {
-        return false;
-    }
-
-    const auto* cpu = TryGetCpuContext();
-    if (!cpu) {
-        return false;
-    }
-
-    // The game copies and relocates REL sections before executing them. Those
-    // writes are normal loading/linking, not runtime code patches.
-    return (cpu->lr >= GUEST_ADDRESS(ModuleLinker::Create) && cpu->lr < GUEST_ADDRESS(ModuleLinker::Report)) ||
-           (cpu->lr >= GUEST_ADDRESS(OS::NotifyLink) && cpu->lr < GUEST_ADDRESS(Link));
-}
-
 } // namespace
 
 namespace RecompMod {
@@ -391,10 +375,6 @@ bool HandleExecutableWrite(uint32_t address, size_t length, uint64_t value) {
 
     const auto hit = FindExecutableRange(address, length);
     if (!hit.has_value()) {
-        return false;
-    }
-
-    if (IsKnownBaseRelLoaderWrite(*hit)) {
         return false;
     }
 

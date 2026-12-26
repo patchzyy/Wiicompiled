@@ -74,9 +74,9 @@ namespace {
 constexpr uint32_t kOSCurrentContextAddr = 0x800000d4u;
 constexpr uint32_t kOSRunningContextAddr = 0x800000e4u;  // OSGetCurrentThread reads this
 const uint32_t kThreadQueueArrayAddr = GUEST_ADDRESS(OS::sRunQueue);
-const uint32_t kSchedulerPendingFlagAddr = GUEST_ADDRESS(OS::sReschedule);
+const uint32_t kSchedulerPendingFlagAddr = GUEST_ADDRESS(OS::sRunQueueBits);
 const uint32_t kSchedulerReschedCounterAddr = GUEST_ADDRESS(OS::sRunQueueHint);
-const uint32_t kSchedulerIdleFlagAddr = GUEST_ADDRESS(OS::sRunQueueBits);
+const uint32_t kSchedulerIdleFlagAddr = GUEST_ADDRESS(OS::sReschedule);
 
 // OSThread structure offsets
 constexpr uint32_t kThreadStateOffset = 0x2C8u;
@@ -621,9 +621,9 @@ void GuestFiberManager::ProcessTimerEvents(CpuContext* cpu) {
 }
 
 #if defined(_WIN32)
-void CALLBACK GuestFiberManager::FiberProc(void* param)
+void CALLBACK GuestFiberManager::FiberProc(void* param) noexcept
 #else
-void GuestFiberManager::FiberProc(void* param)
+void GuestFiberManager::FiberProc(void* param) noexcept
 #endif
 {
     uint32_t guestThreadAddr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param));

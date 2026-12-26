@@ -1,5 +1,6 @@
 #include "abi_bridge.h"
 #include "fiber_manager.h"
+#include "game_info.h"
 #include "guest_function_imports.h"
 #include "hle/os/os_internal.h"
 #include "hle/os/os_host_call.h"
@@ -86,9 +87,9 @@ void SeedThread(uint32_t thread, uint32_t priority, uint32_t srr1 = 0x9032)
 {
     std::memset(Memory::GetPointer(thread, 0x318), 0, 0x318);
     Memory::Write32(thread + 4, 0x80100000 - thread % 0x10000);
-    Memory::Write32(thread + 8, 0x8038efa0);
-    Memory::Write32(thread + 0x34, 0x8038cc00);
-    Memory::Write32(thread + 0x84, 0x801aa0f0);
+    Memory::Write32(thread + 8, kGame.sda2Base);
+    Memory::Write32(thread + 0x34, kGame.sdaBase);
+    Memory::Write32(thread + 0x84, GUEST_ADDRESS(RVL::OS::ExitThread));
     Memory::Write32(thread + 0x19c, srr1);
     Memory::Write32(thread + kThreadPriorityOffset, priority);
     Memory::Write32(thread + kThreadBasePriorityOffset, priority);
@@ -152,7 +153,7 @@ struct Fixture {
         g_cpu.gpr[29] = 0x29292929;
         g_cpu.gpr[31] = 0x31313131;
         g_entries.clear();
-        Register(0x801a8088, UnlockAll);
+        Register(GUEST_ADDRESS(OS::__UnlockAllMutex), UnlockAll);
         g_unlockCalls = 0;
         g_stage = 0;
         g_currentCpuContext = &g_cpu;
@@ -697,8 +698,8 @@ void DeferredEntry(CpuContext* cpu)
 void TestDirectSchedulerYield()
 {
     Fixture fixture;
-    Register(0x8024373c, DeferredEntry);
-    Create(kWorker, 0x8024373c, kObject, 3);
+    Register(GUEST_ADDRESS(EGG::Thread::Run), DeferredEntry);
+    Create(kWorker, GUEST_ADDRESS(EGG::Thread::Run), kObject, 3);
     OS__DisableInterrupts();
     Switch(kWorker, &g_cpu);
     CHECK(g_stage == 0);
@@ -903,7 +904,7 @@ extern "C" void OSSleepThread_HLE(CpuContext*) { std::abort(); }
 namespace GuestFunctions {
 Entry BaseTranslation(uint32_t address)
 {
-    CHECK(address == 0x801a1ed8);
+    CHECK(address == GUEST_ADDRESS(OS::SaveContext));
     return +[](CpuContext* cpu) { cpu->gpr[3] = 0; };
 }
 } // namespace GuestFunctions

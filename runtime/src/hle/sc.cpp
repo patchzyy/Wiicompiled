@@ -114,8 +114,8 @@ extern "C" uint32_t SCGetProductGameRegion_HLE()
 
 PPC_NATIVE_OVERRIDE(SCGetProductGameRegion, SCGetProductGameRegion_HLE, uint32_t, (), ());
 
-// These stubs make the game think all titles are installed; otherwise it checks title ID
-// 0x00010004524d4350 ("RMCP", Mario Kart Wii PAL) and reports error code 5.
+// these stubs make the game think all titles are installed; otherwise one that installs its own
+// channel, like Mario Kart Wii, reports error code 5.
 
 // OS__IsTitleInstalled(titleIdHi, titleIdLo)
 // Returns: 1 = installed, 0 = not installed

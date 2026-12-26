@@ -13,10 +13,6 @@
 #include <string_view>
 
 // abi_bridge.cpp's links into the rest of the runtime. Every one is a fatal path these tests never take.
-namespace GuestSmallData {
-extern const uint32_t kSda1Base = 0;
-extern const uint32_t kSda2Base = 0;
-} // namespace GuestSmallData
 extern "C" void DumpHostStackTraceForRuntimeHelper() {}
 void MarkFatalErrorReported() {}
 void SetRuntimeExitCode(int) {}
@@ -57,7 +53,7 @@ constexpr uint32_t kC = 0x568u;
 constexpr uint32_t kD = 0x56Cu;
 constexpr uint32_t kHigh = 0x81234560u;
 constexpr uint32_t kNative = 0x81234570u;
-constexpr uint32_t kOptions = 0x8023BD38u; // HasRuntimeCallOptions
+const uint32_t kOptions = GUEST_ADDRESS(EGG::ScnRenderer::CreatePath);
 IndirectDispatchSite g_site;
 
 } // namespace
@@ -103,6 +99,8 @@ extern "C" void fn_native(CpuContext* ctx) {
     ctx->gpr[20] = 0xDEADDEADu; // natives run behind the r14-r31 guard
 }
 
+REGISTER_NATIVE_FUNCTION(Test::Missing, fn_native);
+
 namespace {
 
 const BulkTranslatedFunctionRecord kBase =
@@ -145,7 +143,7 @@ void Call(uint32_t target, CpuContext* ctx) {
 
 int main() {
     kSegments[0] = {kPages00, 0u, 1u};
-    kSegments[0x80] = {kPages80, 0x23Bu, 1u};
+    kSegments[kOptions >> 24] = {kPages80, static_cast<uint16_t>((kOptions >> 12) & 0xFFF), 1u};
     kSegments[0x81] = {kPages81, 0x234u, 1u};
     RegisterStaticIndirectDispatchTable(&kTable);
     RegisterBulkTranslatedFunctions(&kBase, 1);
@@ -165,7 +163,7 @@ int main() {
         native.kind = FunctionKind::Native;
         native.entryPoint = reinterpret_cast<void*>(&fn_native);
         native.rawCpuInvoker = &fn_native;
-        TranslatedFunctionRegistry::Register(native);
+        TranslatedFunctionRegistry::RegisterSymbol(native);
     }
 
     Require(TranslatedFunctionRegistry::FindDirectIndirectOffset(kA) == 0, "before Finalize the direct table is empty");
@@ -176,6 +174,10 @@ int main() {
     }
 
     TranslatedFunctionRegistry::Finalize();
+    const uint32_t missing = GUEST_ADDRESS(Test::Missing);
+    Require(!IsGuestSymbolKnown(missing), "the missing symbol has a poison address");
+    Require(TranslatedFunctionRegistry::FindByAddressPtr(missing) == nullptr,
+            "a native missing from the map is not registered");
     for (int pass = 0; pass < 2; ++pass) {
         Require(IsBaseTranslatedCpuTargetActive<kA>() && !IsBaseTranslatedCpuTargetActive<kB>() &&
                 !IsBaseTranslatedCpuTargetActive<kNative>() && !IsBaseTranslatedCpuTargetActive<kA + 1u>(),
