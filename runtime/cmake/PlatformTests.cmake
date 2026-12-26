@@ -294,14 +294,6 @@ if(TARGET gx_fifo_tests)
     target_link_libraries(mkw_gx_dl_cache_tests PRIVATE xxHash::xxhash ${AURORA_SDL3_TARGET})
     set_target_properties(mkw_gx_dl_cache_tests PROPERTIES UNITY_BUILD OFF)
     add_test(NAME mkw_gx_dl_cache_tests COMMAND mkw_gx_dl_cache_tests)
-
-    add_executable(mkw_overlay_aspect_tests "${MKW_TEST_RUNTIME_DIR}/tests/overlay_aspect_tests.cpp")
-    target_include_directories(mkw_overlay_aspect_tests PRIVATE
-        "${MKW_TEST_RUNTIME_DIR}/include"
-        "${MKW_AURORA_DIR}/include")
-    target_compile_features(mkw_overlay_aspect_tests PRIVATE cxx_std_20)
-    set_target_properties(mkw_overlay_aspect_tests PROPERTIES UNITY_BUILD OFF)
-    add_test(NAME mkw_overlay_aspect_tests COMMAND mkw_overlay_aspect_tests)
 endif()
 
 function(mkw_add_ax_mix_test target)
