@@ -346,6 +346,48 @@ TEST_F(RuntimeTextureBindingTest, DirtyAliasesAndAddressReuseUploadBeforeRebindi
     EXPECT_EQ(gxState().loadedTextures[0].data, GuestToHostPtr(kOtherPixels));
 }
 
+TEST_F(RuntimeTextureBindingTest, PaletteDescriptorIsVisibleBeforeWorkerRuns) {
+    GxWorker::detail::g_active = true;
+    GX__InitTlutObj_80170f80(kObject, kPixels, GX_TL_RGB565, 16);
+    EXPECT_EQ(Memory::Read32(kObject), GX_TL_RGB565 << 10);
+    EXPECT_EQ(Memory::Read32(kObject + 4), 0x64000800u);
+    EXPECT_EQ(Memory::Read16(kObject + 8), 16);
+
+    for (uint32_t offset = 0; offset < 12; offset += 4) {
+        Memory::Write32(kOtherObject + offset, Memory::Read32(kObject + offset));
+    }
+    GX__LoadTlut_80170fa8(kOtherObject, 0);
+    EXPECT_EQ(Memory::Read32(kOtherObject), (GX_TL_RGB565 << 10) | 0x200u);
+    Memory::Write32(kOtherObject + 4, 0x64000880u);
+    GxWorker::Sync();
+    ASSERT_TRUE(g_TlutObjMeta.contains(kOtherObject));
+    EXPECT_EQ(g_TlutObjMeta.at(kOtherObject).dataAddr, CanonicalizeGxMainRamAddress(kPixels));
+
+    Memory::Write32(kOtherObject, GX_TL_RGB5A3 << 10);
+    Memory::Write16(kOtherObject + 8, 32);
+    GX__LoadTlut_80170fa8(kOtherObject, 0);
+    GX__LoadTlut_80170fa8(kOtherObject, 19);
+    EXPECT_EQ(Memory::Read32(kOtherObject), (GX_TL_RGB5A3 << 10) | 0x3c0u);
+    GxWorker::Sync();
+    const auto& meta = g_TlutObjMeta.at(kOtherObject);
+    EXPECT_EQ(meta.dataAddr, CanonicalizeGxMainRamAddress(kOtherPixels));
+    EXPECT_EQ(meta.entries, 32);
+    EXPECT_EQ(meta.format, GX_TL_RGB5A3);
+}
+
+TEST_F(RuntimeTextureBindingTest, InvalidPaletteRewriteDoesNotLoadStaleData) {
+    GX__InitTlutObj_80170f80(kObject, kPixels, GX_TL_RGB565, 16);
+    GX__LoadTlut_80170fa8(kObject, 0);
+    ASSERT_FALSE(capture_fifo().empty());
+    Memory::Write16(kObject + 8, 0);
+    GX__LoadTlut_80170fa8(kObject, 0);
+    EXPECT_TRUE(capture_fifo().empty());
+    Memory::Write16(kObject + 8, 16);
+    Memory::Write32(kObject + 4, 0x64020000u);
+    GX__LoadTlut_80170fa8(kObject, 0);
+    EXPECT_TRUE(capture_fifo().empty());
+}
+
 TEST_F(RuntimeTextureBindingTest, PaletteFormatsAlwaysKeepFullPathAcrossTlutChanges) {
     for (uint32_t format : {GX_TF_C4, GX_TF_C8, GX_TF_C14X2}) {
         Init(kObject, kPixels, format);
