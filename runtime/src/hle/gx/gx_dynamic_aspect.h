@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <aurora/render_size_limits.hpp>
 #include <cmath>
 #include <cstdint>
@@ -67,6 +68,22 @@ inline uint32_t EggRecordWidth(uint32_t baseWidth, uint32_t surfaceWidth, uint32
 
 inline float EggHorizontalScale(uint32_t recordWidth) noexcept {
     return kEggFramebufferWidth / static_cast<float>(std::max(recordWidth, 1u));
+}
+
+// stretches a top-left overlay canvas over everything the ortho projection shows
+// overlays cache their width at scene load, so scale from the narrowest canvas and let
+// clipping eat the rest
+inline std::array<float, 12> OverlayCanvasMatrix(const float (&projection)[7]) noexcept {
+    const float scaleX = projection[1], offsetX = projection[2];
+    const float scaleY = projection[3], offsetY = projection[4];
+    if (projection[0] == 0.0f || scaleX == 0.0f || scaleY == 0.0f) {
+        return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    }
+    return {
+        2.0f / scaleX / static_cast<float>(kEggRecordWidth43), 0, 0, (-1.0f - offsetX) / scaleX,
+        0, -2.0f / scaleY / static_cast<float>(kEggScreenHeight), 0, (1.0f - offsetY) / scaleY,
+        0, 0, 1, 0,
+    };
 }
 
 } // namespace MkwDynamicAspect
