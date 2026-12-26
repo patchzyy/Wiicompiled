@@ -122,6 +122,17 @@ public sealed class NewGameTests
     }
 
     [Fact]
+    public void AMatchedCallerNamesACalleeWithDifferentCode()
+    {
+        var source = Image(1, 0x10, 0x48000009);
+        var map = FunctionMap.Parse(["80004010 caller", "80004034 leaf", "8000403c other"], "source");
+        var signatures = SdkSignature.Generate(source, map, ["caller", "leaf"], []).ToArray();
+        var changed = signatures.Select(s => s.Name == "leaf" ? s with { Hash = new string('0', 32) } : s);
+        var result = FunctionMap.Parse(SdkMatcher.CreateMap(source, changed), "target");
+        Assert.Equal("leaf", result.NameOf(0x80004034));
+    }
+
+    [Fact]
     public void LeavesAmbiguousFunctionsAndTheirDataUnnamed()
     {
         var image = Image(1, 0x10, 0x48000009);

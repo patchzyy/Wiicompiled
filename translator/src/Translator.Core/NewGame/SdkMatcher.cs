@@ -164,7 +164,9 @@ public static class SdkMatcher
             var matched = candidates.Where(c => confirmed.Contains(c.Function)).ToArray();
             var symbols = Unambiguous(matched.Select(c => c.Function).Concat(matched.SelectMany(c => c.Data)));
             var calls = Unambiguous(matched.SelectMany(c => c.Calls));
-            if (known.SetEquals(symbols) && targets.SetEquals(calls)) return symbols;
+            // a matched caller names its callee even when another sdk version compiled it differently
+            if (known.SetEquals(symbols) && targets.SetEquals(calls))
+                return symbols.Concat(calls.Where(call => !symbols.Any(s => s.Name == call.Name || s.Address == call.Address)));
             known = symbols;
             targets = calls;
 
