@@ -1163,8 +1163,11 @@ PPC_NATIVE_OVERRIDE(80166964, DVDLowClearCoverInterrupt_80166964, int32_t, (uint
 
 // Run System::LoadDvdFile's worker callback synchronously to skip per-file frame loops.
 extern "C" void TaskThread_request_FastDvd_80242C18(CpuContext* ctx) {
+    static const uint32_t s_requestAddr = MKW_GADDR(80242C18);
+    static const bool s_requestOverridden =
+        GuestFunctions::NextTranslation(s_requestAddr) != GuestFunctions::BaseTranslation(s_requestAddr);
     static const uint32_t s_loadDvdTask = MKW_GADDR(8000B53C);
-    if (ctx && ctx->gpr[4] == s_loadDvdTask) {
+    if (!s_requestOverridden && ctx && ctx->gpr[4] == s_loadDvdTask) {
         ctx->gpr[3] = ctx->gpr[5];
         InvokeIndirectCpu(s_loadDvdTask, ctx);
         Audio_HLE_PollDeferred();
