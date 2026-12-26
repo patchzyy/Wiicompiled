@@ -9,11 +9,11 @@
 namespace LateTickStart {
 
 // How long before the next retrace the tick should start: the slowest recent work before the wait,
-// plus a 2 ms margin and any miss penalty; at least 3 ms, at most the interval less 2 ms.
+// plus a 0.5 ms margin and any miss penalty; at least 1 ms, at most the interval less 2 ms.
 // 0 = don't hold.
 uint64_t LeadNanos(double workP99Ms, double missPenaltyMs, uint64_t intervalNanos);
 
-// A frame that missed its retrace adds 2 ms of room (up to 8); every frame on time takes 0.05 off.
+// A frame that missed its retrace adds 1 ms of room (up to 6); every frame on time takes 0.1 off.
 double NextMissPenalty(double currentMs, bool missedRetrace);
 
 // Tick start -> the drawing thread's first wait, over the last 60 ticks.

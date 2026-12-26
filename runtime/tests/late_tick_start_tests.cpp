@@ -22,19 +22,19 @@ bool Near(double actual, double expected) { return std::abs(actual - expected) <
 
 void LeadCoversTheWorkWithAMargin() {
     using LateTickStart::LeadNanos;
-    Check(LeadNanos(1.2, 0.0, kInterval) == 3'200 * kUs, "lead = work + 2 ms");
-    Check(LeadNanos(0.1, 0.0, kInterval) == 3'000 * kUs, "lead floor is 3 ms");
+    Check(LeadNanos(1.2, 0.0, kInterval) == 1'700 * kUs, "lead = work + 0.5 ms");
+    Check(LeadNanos(0.1, 0.0, kInterval) == 1'000 * kUs, "lead floor is 1 ms");
     Check(LeadNanos(20.0, 0.0, kInterval) == kInterval - 2'000 * kUs, "lead ceiling is the interval less 2 ms");
-    Check(LeadNanos(1.2, 2.0, kInterval) == 5'200 * kUs, "a miss penalty widens the lead");
+    Check(LeadNanos(1.2, 1.0, kInterval) == 2'700 * kUs, "a miss penalty widens the lead");
     Check(LeadNanos(1.0, 0.0, 0) == 0, "no interval, no hold");
 }
 
 void MissPenaltyGrowsFastAndDecaysSlowly() {
     using LateTickStart::NextMissPenalty;
-    Check(Near(NextMissPenalty(0.0, true), 2.0), "a missed retrace adds 2 ms");
-    Check(Near(NextMissPenalty(7.0, true), 8.0), "the penalty stops at 8 ms");
-    Check(Near(NextMissPenalty(2.0, false), 1.95), "each frame on time takes 0.05 ms off");
-    Check(Near(NextMissPenalty(0.01, false), 0.0), "it never goes negative");
+    Check(Near(NextMissPenalty(0.0, true), 1.0), "a missed retrace adds 1 ms");
+    Check(Near(NextMissPenalty(5.5, true), 6.0), "the penalty stops at 6 ms");
+    Check(Near(NextMissPenalty(2.0, false), 1.9), "each frame on time takes 0.1 ms off");
+    Check(Near(NextMissPenalty(0.05, false), 0.0), "it never goes negative");
 }
 
 void MeterTimesTickStartToTheFirstWait() {
