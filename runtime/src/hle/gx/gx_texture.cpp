@@ -769,23 +769,66 @@ PPC_NATIVE_OVERRIDE_VOID(80170cbc, GX__GetTexObjLODAll_80170cbc, (uint32_t oa, u
 // TLUT (Texture Lookup Table)
 // ============================================================================
 
-extern "C" void GX__InitTlutObj_80170f80(uint32_t oa, uint32_t da, uint32_t f, uint32_t e) {
-    GX_DEFER_CALL(GX__InitTlutObj_80170f80, oa, da, f, e);
-    std::lock_guard<std::mutex> guard(g_tlutObjMutex); GXTlutObj* obj = CreateHostTlutObj(oa); TlutObjMeta& meta = GetTlutObjMeta(oa);
-    meta.dataAddr=CanonicalizeGxMainRamAddress(da); meta.format=f; meta.entries=(u16)e; meta.dirty=false;
-    // Leave the object unconstructed on a bad descriptor. A later GXLoadTlut
-    // then takes GetHostTlutObj's soft-fail path and gets a fresh empty object
-    // instead of aurora reading entries*2 bytes off an unvalidated pointer.
-    if (!ValidateTlutData(oa, meta)) return;
-    GXInitTlutObj(obj, GuestToHostPtr(da), (GXTlutFmt)f, (u16)e); MarkHostTlutObjConstructed(oa);
+static constexpr uint32_t kTlutLoadRegister = 0x64000000u;
+
+extern "C" void GX__InitTlutObj_80170f80(uint32_t object, uint32_t data, uint32_t format, uint32_t entries) {
+    // nw4r copies and compares these words before loading a palette
+    try {
+        Memory::Write32(object, (format & 3u) << 10);
+        Memory::Write32(object + 4, kTlutLoadRegister | ((data >> 5) & 0x00ffffffu));
+        Memory::Write16(object + 8, static_cast<uint16_t>(entries));
+        GxWorker::Run([object] {
+            std::lock_guard guard(g_tlutObjMutex);
+            if (auto it = g_TlutObjMeta.find(object); it != g_TlutObjMeta.end()) {
+                it->second.dirty = true;
+            }
+        });
+    } catch (const Memory::AccessViolation& e) {
+        LogMemoryError(RT_TAG_GX, "GXInitTlutObj", e);
+    }
 }
 PPC_NATIVE_OVERRIDE_VOID(80170f80, GX__InitTlutObj_80170f80, (uint32_t oa, uint32_t da, uint32_t f, uint32_t e), (oa, da, f, e));
 
-static void LoadTlutImpl(uint32_t oa, uint32_t tl) { std::lock_guard<std::mutex> guard(g_tlutObjMutex); if (tl >= kMaxTluts) { RT_LOGF(RT_TAG_GX, "GXLoadTlut: invalid TLUT index %u (oa=0x%08X)\n", tl, oa); return; } auto metaIt = g_TlutObjMeta.find(oa); if (metaIt != g_TlutObjMeta.end() && metaIt->second.dirty) { if (ValidateTlutData(oa, metaIt->second)) { GXTlutObj* rebuild = CreateHostTlutObj(oa); GXInitTlutObj(rebuild, GuestToHostPtr(metaIt->second.dataAddr), (GXTlutFmt)metaIt->second.format, metaIt->second.entries); MarkHostTlutObjConstructed(oa); } metaIt->second.dirty = false; } GXTlutObj* obj = GetHostTlutObj(oa); GXLoadTlut(obj, (GXTlut)tl); }
+static void LoadTlutImpl(uint32_t object, uint32_t slot, const TlutObjMeta& palette) {
+    std::lock_guard guard(g_tlutObjMutex);
+    const auto it = g_TlutObjMeta.find(object);
+    if (it == g_TlutObjMeta.end() || it->second.dirty ||
+        it->second.dataAddr != palette.dataAddr || it->second.entries != palette.entries ||
+        it->second.format != palette.format) {
+        if (!ValidateTlutData(object, palette)) return;
+        auto* host = CreateHostTlutObj(object);
+        GXInitTlutObj(host, GuestToHostPtr(palette.dataAddr), static_cast<GXTlutFmt>(palette.format), palette.entries);
+        MarkHostTlutObjConstructed(object);
+        GetTlutObjMeta(object) = palette;
+    }
+    GXLoadTlut(GetHostTlutObj(object), static_cast<GXTlut>(slot));
+}
 
-extern "C" void GX__LoadTlut_80170fa8(uint32_t oa, uint32_t tl) {
-    GxWorker::Run([oa, tl] { LoadTlutImpl(oa, tl); });
-    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
+extern "C" void GX__LoadTlut_80170fa8(uint32_t object, uint32_t slot) {
+    if (slot >= kMaxTluts) {
+        RT_LOGF(RT_TAG_GX, "GXLoadTlut: invalid TLUT index %u (oa=0x%08X)\n", slot, object);
+        return;
+    }
+    try {
+        // the guest may reuse this descriptor before the worker gets to it
+        const uint32_t source = Memory::Read32(object + 4);
+        if ((source & 0xff000000u) != kTlutLoadRegister) return;
+        // default gx regions start at 0xc0000 and 0xe0000, in 512-byte units above 0x80000
+        const uint32_t region = slot < 16 ? 0x200u + slot * 16 : 0x300u + (slot - 16) * 64;
+        const uint32_t control = Memory::Read32(object);
+        Memory::Write32(object, (control & ~0x3ffu) | region);
+        const TlutObjMeta palette{
+            .dataAddr = (source & 0x00ffffffu) << 5,
+            .entries = Memory::Read16(object + 8),
+            .format = (control >> 10) & 3u,
+            .dirty = false,
+        };
+        GxWorker::Run([object, slot, palette] { LoadTlutImpl(object, slot, palette); });
+        const uint32_t gxData = Memory::Read32(kGXDataPtrAddr);
+        if (gxData) Memory::Write16(gxData + 2, 0);
+    } catch (const Memory::AccessViolation& e) {
+        LogMemoryError(RT_TAG_GX, "GXLoadTlut", e);
+    }
 }
 PPC_NATIVE_OVERRIDE_VOID(80170fa8, GX__LoadTlut_80170fa8, (uint32_t oa, uint32_t tl), (oa, tl));
 

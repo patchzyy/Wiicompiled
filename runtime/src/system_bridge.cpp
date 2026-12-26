@@ -617,7 +617,7 @@ void SystemBridge::WriteGuestMemorySnapshot(std::ostream& os, const std::filesys
                            const std::filesystem::path& path) {
         std::ofstream dump(path, std::ios::binary | std::ios::trunc);
         dump.write(reinterpret_cast<const char*>(Memory::GetPointer(base, size)), size);
-        os << "[runtime] " << label << " snapshot written to " << RuntimeConfigFile::PathToUtf8(path)
+        os << "[runtime] " << label << " snapshot written to " << RuntimeConfigFile::PathToUtf8(path.filename())
            << (dump.good() ? "" : " (write failed)") << std::endl;
     };
 
