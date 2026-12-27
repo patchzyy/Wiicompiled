@@ -66,6 +66,24 @@ public class FunctionTranslatorCoverageTests
     }
 
     [Fact]
+    public void SeedsIncludeConstantCtrCallsAndTailBranchesOnlyInExecutableCode()
+    {
+        const uint entry = 0x80000000;
+        var image = TranslatorCppTestHarness.CreateImage(
+            (entry, 0x3C608001), (entry + 4, 0x39838000), (entry + 8, 0x7D8903A6), (entry + 12, 0x4E800421),
+            (entry + 16, 0x3D608000), (entry + 20, 0x616C8010), (entry + 24, 0x7D8903A6), (entry + 28, 0x4E800420),
+            (entry + 32, 0x3C608001), (entry + 36, 0x39838020), (entry + 40, 0x7D6903A6), (entry + 44, 0x4E800421),
+            (entry + 48, 0x3C608001), (entry + 52, 0x39838030), (entry + 56, 0x7D8903A6), (entry + 60, 0x4E800421),
+            (entry + 64, 0x3C608001), (entry + 68, 0x39838040), (entry + 72, 0x7D8903A6), (entry + 76, 0x4E800421),
+            (entry + 0x8000, 0x806DE7F8), (entry + 0x8004, 0x4E800020),
+            (entry + 0x8010, 0x4E800020), (entry + 0x8020, 0x4E800020),
+            (entry + 0x8030, 0x4E800020), (entry + 0x8040, 0x4E800020));
+        AddressRange[] text = [new(entry, entry + 64), new(entry + 0x8000, entry + 0x8024), new(entry + 0x8040, entry + 0x8044)];
+        Assert.Equal(new uint[] { entry, entry + 0x8000, entry + 0x8010 },
+            FunctionSeeds.Collect(image, entry, null, text, []));
+    }
+
+    [Fact]
     public void DiscoveryAcceptsLargeStraightLineFunction()
     {
         const uint entry = 0x80000000;
