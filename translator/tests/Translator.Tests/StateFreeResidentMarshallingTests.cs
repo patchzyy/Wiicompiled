@@ -117,7 +117,7 @@ public class StateFreeResidentMarshallingTests
         var body = code[start..code.IndexOf("\n}", start, StringComparison.Ordinal)];
         Assert.DoesNotContain(helper + "(", body, StringComparison.Ordinal);
         Assert.Contains("SetCRFloatResident(cached_cr,", body, StringComparison.Ordinal);
-        if (lane is not null) Assert.Contains(lane + "(", body, StringComparison.Ordinal);
+        if (lane is not null) Assert.Contains($"PpcWidenLaneInline({lane}(", body, StringComparison.Ordinal);
         Assert.Contains("cached_cr & 0x20000000u", body, StringComparison.Ordinal);
     }
 

@@ -157,7 +157,7 @@ struct TexObjSlot : TexObjMeta {
     // with plain, unflushed CPU stores, so a generation-counter scheme can
     // miss writes; an earlier "freeze after two loads" version caused stale
     // texture binds on track reload. Re-comparing bytes per load is correct.
-    uint64_t guestShadow[4] = {0, 0, 0, 0};
+    uint8_t guestShadow[32]{};
     bool hasGuestShadow = false;
 
     GxTextureBindingContract::ValidatedLoad validatedLoad;
@@ -303,6 +303,12 @@ struct GxDisplayListState {
     uint32_t writePtr = 0;
     uint32_t count = 0;
     bool active = false;
+    bool overflow = false;
+    bool descDirty = false;
+    uint8_t dirtyFormats = 0;
+    GXAttrType vtxDesc[26]{};
+    bool nbtSelected = false;
+    VtxAttrFmt vtxAttrFmt[8][26]{};
 };
 extern GxDisplayListState g_dlRecordState;
 
@@ -311,10 +317,16 @@ inline bool IsDisplayListActive() noexcept { return g_dlRecordState.active; }
 // mirrors GX__BeginDisplayList's guest-side initialization.
 void BeginDisplayListRecording(uint32_t listAddr, uint32_t sizeBytes);
 // Flushes the shadow cursor/count back into guest memory and stops recording.
-void EndDisplayListRecording();
+void EndDisplayListRecording(bool saveContext = true);
+void FlushDisplayListLayout();
 
 // --- Helper Functions ---
 void WriteDisplayListData(uint32_t val, uint32_t sizeBytes);
+inline void RecordCpRegister(uint8_t reg, uint32_t value) {
+    WriteDisplayListData(0x08, 1);
+    WriteDisplayListData(reg, 1);
+    WriteDisplayListData(value, 4);
+}
 void BeginNextAuroraFrameWithRetry(std::chrono::milliseconds timeout = std::chrono::milliseconds(100));
 void EnsureAuroraFrameActive();
 void ServiceDeferredTimingDuringGxWork();
@@ -370,7 +382,6 @@ TexObjMeta& GetTexObjMeta(uint32_t addr);
 TexObjMeta ExtractTexObjMetaFromGuest(uint32_t addr);
 bool TryGetOrExtractTexObjMeta(uint32_t addr, TexObjMeta& outMeta);
 // Lookup and publication require g_texObjMutex; reset acquires it itself.
-void RefreshTexObjDecodeShadow(TexObjSlot& slot) noexcept;
 TexObjSlot* TryGetValidatedTexObjSlot(uint32_t addr);
 void MarkTexObjLoadValidated(uint32_t addr);
 void InvalidateTexObjLoads();
@@ -386,7 +397,6 @@ struct TexObjSnapshotScope {
     TexObjSnapshotScope& operator=(const TexObjSnapshotScope&) = delete;
 };
 TlutObjMeta& GetTlutObjMeta(uint32_t addr);
-GXTexObj* GetHostTexObj(uint32_t addr);
 GXTexObj* TryGetHostTexObj(uint32_t addr);
 GXTexObj* CreateHostTexObj(uint32_t addr);
 void MarkHostTexObjConstructed(uint32_t addr);

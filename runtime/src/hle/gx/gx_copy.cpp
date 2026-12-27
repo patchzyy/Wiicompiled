@@ -1,11 +1,13 @@
 // gx_copy.cpp - Framebuffer Copy Operations
 #include "gx_internal.h"
+#include "isa/big_endian.h"
 
 #include "settings_overlay.h"
 
-#include <dolphin/gx/GXAurora.h>
+#include <dolphin/gx.h>
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -79,12 +81,13 @@ bool AnyEfbCopyBucketLocked(uint64_t start, uint32_t size) {
     return false;
 }
 
-void RememberEfbCopyDestination(uint32_t addr, EfbCopyRange range) {
+void RememberEfbCopyDestination(uint32_t addr, const TexCopyState& copy) {
+    const EfbCopyRange range = CopyRange(copy);
     const uint32_t size = range.span;
     if (size == 0) {
         return;
     }
-    std::lock_guard<std::mutex> guard(g_efbCopyDestinationsMutex);
+    std::unique_lock guard(g_efbCopyDestinationsMutex);
     const uint32_t canonical = CanonicalizeGxMainRamAddress(addr);
     const auto [it, inserted] = g_efbCopyDestinations.try_emplace(canonical, range);
     if (inserted) {
@@ -100,6 +103,27 @@ void RememberEfbCopyDestination(uint32_t addr, EfbCopyRange range) {
     // the only map interval that could overlap instead of walking every copy
     // destination on every DCStoreRange.
     g_largestEfbCopyDestination = std::max(g_largestEfbCopyDestination, size);
+
+    // only a contiguous, unscaled color copy guarantees every tile in this span was written
+    if (copy.dstMipmap || copy.dstFormat > GX_TF_RGBA8 ||
+        copy.srcWidth != copy.dstWidth || copy.srcHeight != copy.dstHeight) {
+        return;
+    }
+    const uint64_t end = uint64_t(canonical) + size;
+    std::vector<uint32_t> retired;
+    for (auto old = std::next(it); old != g_efbCopyDestinations.end() && old->first < end;) {
+        if (old->second.span > end - old->first) {
+            ++old;
+            continue;
+        }
+        retired.push_back(old->first);
+        CountEfbCopyBucketsLocked(old->first, old->second.span, -1);
+        old = g_efbCopyDestinations.erase(old);
+    }
+    guard.unlock();
+    for (const uint32_t copyAddr : retired) {
+        GXDestroyCopyTex(GuestToHostPtr(copyAddr));
+    }
 }
 
 } // namespace
@@ -139,6 +163,16 @@ void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size) {
     }
 }
 
+extern "C" void GX__PeekZ(uint32_t x, uint32_t y, uint32_t out) {
+    auto* dest = static_cast<uint8_t*>(GuestToHostPtr(out, sizeof(uint32_t)));
+    if (!dest) return;
+    // aurora returns the latest completed snapshot and requests the next one asynchronously
+    uint32_t z = 0;
+    GXPeekZ(x & 0x3ffu, y & 0x3ffu, &z);
+    BigEndian::Write32(dest, z);
+}
+PPC_NATIVE_OVERRIDE_VOID(GXPeekZ, GX__PeekZ, (uint32_t x, uint32_t y, uint32_t out), (x, y, out));
+
 // ============================================================================
 // Display Copy Source/Destination
 // ============================================================================
@@ -153,6 +187,13 @@ extern "C" void GX__SetDispCopyDst(uint32_t w, uint32_t h) {
     GxWorker::Run([w, h] { GXSetDispCopyDst((u16)w, (u16)h); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetDispCopyDst, GX__SetDispCopyDst, (uint32_t w, uint32_t h), (w, h));
+
+extern "C" uint32_t GX__SetDispCopyYScale(float scale) {
+    // the return value uses the source height set by the preceding fifo commands
+    GX_SYNC_INLINE();
+    return GXSetDispCopyYScale(scale);
+}
+PPC_NATIVE_OVERRIDE(GXSetDispCopyYScale, GX__SetDispCopyYScale, uint32_t, (float scale), (scale));
 
 // ============================================================================
 // Texture Copy Source/Destination
@@ -173,15 +214,13 @@ extern "C" void GX__SetTexCopyDst(uint32_t w, uint32_t h, uint32_t f, uint32_t m
 PPC_NATIVE_OVERRIDE_VOID(GXSetTexCopyDst, GX__SetTexCopyDst, (uint32_t w, uint32_t h, uint32_t f, uint32_t m), (w, h, f, m));
 
 extern "C" void GX__SetCopyFilter(uint32_t aa, uint32_t spa, uint32_t vf, uint32_t vfa) {
-    uint8_t sp[12][2]={}, vfb[7]={};
-    if(spa) std::memcpy(sp, GuestToHostPtr(spa, 24), 24);
-    if(vfa) std::memcpy(vfb, GuestToHostPtr(vfa, 7), 7);
-    std::array<uint8_t, 24> spCopy{};
-    std::array<uint8_t, 7> vfCopy{};
-    std::memcpy(spCopy.data(), sp, 24);
-    std::memcpy(vfCopy.data(), vfb, 7);
-    GxWorker::Run([aa, vf, spCopy, vfCopy]() mutable {
-        GXSetCopyFilter((GXBool)aa, reinterpret_cast<u8(*)[2]>(spCopy.data()), (GXBool)vf, vfCopy.data());
+    u8 samples[12][2]{}, taps[7]{};
+    const auto* pattern = aa && spa ? GuestToHostPtr(spa, sizeof(samples)) : nullptr;
+    const auto* filter = vf && vfa ? GuestToHostPtr(vfa, sizeof(taps)) : nullptr;
+    if (pattern) std::memcpy(samples, pattern, sizeof(samples));
+    if (filter) std::memcpy(taps, filter, sizeof(taps));
+    GxWorker::Run([samples, taps, useSamples = pattern != nullptr, useTaps = filter != nullptr]() mutable {
+        GXSetCopyFilter(useSamples, samples, useTaps, taps);
     });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetCopyFilter, GX__SetCopyFilter, (uint32_t aa, uint32_t spa, uint32_t vf, uint32_t vfa), (aa, spa, vf, vfa));
@@ -236,7 +275,7 @@ void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy) {
     // auto-downloaded, so guest reads see stale RAM; call aurora_flush_efb_copies_to_ram if a
     // copy needs reading back.
     GXCopyTex(GuestToHostPtr(da), (GXBool)c);
-    RememberEfbCopyDestination(da, CopyRange(copy));
+    RememberEfbCopyDestination(da, copy);
     GXSetTexCopySrc(copy.srcLeft, copy.srcTop, copy.srcWidth, copy.srcHeight);
 }
 } // namespace

@@ -111,7 +111,8 @@ PPC_NATIVE_OVERRIDE(PADInit, PAD__Init_HLE, uint32_t, (), ());
 // PADRead: gathers every GameCube pad source for the frame and writes the statuses to guest memory.
 extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
 {
-    if (statusPtr == 0) {
+    // the guest can run its own init even when we handle reads. aurora's init is idempotent.
+    if (statusPtr == 0 || !PADInit()) {
         return 0;
     }
 

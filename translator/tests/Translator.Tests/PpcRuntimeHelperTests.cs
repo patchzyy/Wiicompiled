@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using Translator.Core.Loading;
+using Translator.Core.Translation;
 using Xunit;
 
 namespace Translator.Tests;
@@ -116,13 +117,21 @@ public class PpcRuntimeHelperTests
     }
 
     [Fact]
-    public void FselAndPsSelMatchDolphinForNaNAndSignedZeroControls()
+    public void RegisterHelpersMatchBroadwayForSelectXerAndFpscr()
     {
         var root = ProjectPaths.FindRepositoryRoot();
         var tempRoot = Path.Combine(root, "test_output", "ppc_runtime_helpers");
         Directory.CreateDirectory(tempRoot);
 
+        const uint entry = 0x80001000u;
+        var image = TranslatorCppTestHarness.CreateImage(
+            (entry,      0xFCE0004Du), // mtfsb1. 7
+            (entry + 4,  0xFC00008Cu), // mtfsb0 0
+            (entry + 8,  0x7C600026u), // mfcr r3
+            (entry + 12, 0x4E800020u)); // blr
+        var record = new FunctionTranslator(image).Translate(entry, new TranslationOptions("RecordFpscr"));
         var harness = new StringBuilder();
+        harness.AppendLine(record.CxxCode);
         harness.AppendLine("#include <cmath>");
         harness.AppendLine("#include <cstdint>");
         harness.AppendLine("#include <cstring>");
@@ -150,6 +159,26 @@ public class PpcRuntimeHelperTests
         harness.AppendLine("    out.d = PPC_PsSel(lhs.d, control.d, rhs.d);");
         harness.AppendLine("    if (out.paired.ps0 != lhs.paired.ps0) return 7;");
         harness.AppendLine("    if (out.paired.ps1 != rhs.paired.ps1) return 8;");
+        harness.AppendLine("""
+                CpuContext cpu{};
+                CpuContextScope scope(&cpu);
+                PPC_WriteSpr(1, 0xFFFFFFFFu);
+                if (cpu.xer != 0xE000FF7Fu) return 9;
+                cpu.xer = 0xFFFFFFFFu;
+                if (PPC_ReadSpr(1) != 0xE000FF7Fu) return 10;
+                cpu.cr = 0x12345678u;
+                if (PPC_Mcrxr(2) != 0x12E45678u || cpu.xer != 0xFF7Fu) return 11;
+                PPC_Mtfsf(0xFFu, PpcBitCastToDoubleInline(0x01000880ull));
+                if (PpcBitCastToU64Inline(PPC_Mffs()) != 0xFFF8000061000080ull) return 12;
+                if (PPC_Mcrfs(4, 1) != 0x12E41678u || cpu.fpscr != 0x80u) return 13;
+                PPC_Mtfsfi(7, 4);
+                const double tiny = PpcPackPairedBitsInline(0x00000001u, 0x80000001u);
+                PPC_PsCmpu0(0, tiny, 0.0);
+                PPC_PsCmpo1(1, tiny, 0.0);
+                if (cpu.cr != 0x48E41678u) return 14;
+                RecordFpscr(&cpu);
+                if (cpu.gpr[3] != 0x4EE41678u || cpu.fpscr != 0x61000084u) return 15;
+            """);
         harness.AppendLine("    std::cout << \"ok\";");
         harness.AppendLine("    return 0;");
         harness.AppendLine("}");
@@ -405,7 +434,29 @@ public class PpcRuntimeHelperTests
         var tempRoot = Path.Combine(root, "test_output", "ppc_runtime_ps_arithmetic");
         Directory.CreateDirectory(tempRoot);
 
+        const uint entry = 0x80001000u;
+        var image = TranslatorCppTestHarness.CreateImage(
+            (entry,      0xC8230000u), // lfd f1,0(r3)
+            (entry + 4,  0xEC400830u), // fres f2,f1
+            (entry + 8,  0xD0430008u), // stfs f2,8(r3)
+            (entry + 12, 0x4E800020u)); // blr
+        var fres = new FunctionTranslator(image).Translate(entry, new TranslationOptions("FresFromDouble"));
+        Assert.Contains("PpcFresScalarInline(", fres.CxxCode, StringComparison.Ordinal);
+        Assert.DoesNotContain("PPC_PsFromScalarInline(", fres.CxxCode, StringComparison.Ordinal);
+
+        var pairedInput = TranslatorCppTestHarness.CreateImage(
+            (entry,      0xE0230000u), // psq_l f1,0(r3),0,0
+            (entry + 4,  0xC0430008u), // lfs f2,8(r3)
+            (entry + 8,  0xEC2100B2u), // fmuls f1,f1,f2
+            (entry + 12, 0xD023000Cu), // stfs f1,12(r3)
+            (entry + 16, 0x10601090u), // ps_mr f3,f2
+            (entry + 20, 0xF0630010u), // psq_st f3,16(r3),0,0
+            (entry + 24, 0x4E800020u)); // blr
+        var multiply = new FunctionTranslator(pairedInput).Translate(entry, new TranslationOptions("MultiplyPs0"));
+
         var harness = new StringBuilder();
+        harness.AppendLine(fres.CxxCode);
+        harness.AppendLine(multiply.CxxCode);
         harness.AppendLine("#include <cmath>");
         harness.AppendLine("#include <cstdint>");
         harness.AppendLine("#include <iostream>");
@@ -503,6 +554,31 @@ public class PpcRuntimeHelperTests
         harness.AppendLine("      if (PpcBitCastToU32Inline(PpcForceSingleValueInline(0x1p-149)) != 0u) return 47;");
         harness.AppendLine("      if (PpcBitCastToU32Inline(PpcForceSingleValueInline(-0x1p-149)) != 0x80000000u) return 48;");
         harness.AppendLine("    }");
+        harness.AppendLine("""
+                Memory::Init(Memory::Config::WiiDefaults());
+                for (uint32_t ni : {0u, 4u}) {
+                    CpuContext cpu{};
+                    cpu.fpscr = ni;
+                    CpuContextScope scope(&cpu);
+                    constexpr uint32_t base = 0x80010000u;
+                    const auto estimate = [&](double input) {
+                        cpu.gpr[3] = base;
+                        Memory::Write64(base, Bits(input));
+                        Memory::Write32(base + 8, 0xDEADBEEFu);
+                        FresFromDouble(&cpu);
+                        return Memory::Read32(base + 8);
+                    };
+                    if (estimate(0x1p128) != (ni ? 0u : 0x001FFF00u)) return 49;
+                    if (estimate(1.0 - 0x1p-26) != 0x3F800083u) return 50;
+                    if (estimate(-0x1p-150) != 0xFF7FFFFFu) return 51;
+                    cpu.gpr[3] = base;
+                    Memory::Write64(base, 0x000000013F800000ull);
+                    Memory::Write32(base + 8, 0x7F000000u);
+                    MultiplyPs0(&cpu);
+                    if (Memory::Read32(base + 12) != 0x34800000u) return 52;
+                    if (Memory::Read64(base + 16) != 0x7F0000007F000000ull) return 53;
+                }
+            """);
         harness.AppendLine("    std::cout << \"ok\";");
         harness.AppendLine("    return 0;");
         harness.AppendLine("}");

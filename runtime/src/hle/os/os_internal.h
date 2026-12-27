@@ -13,22 +13,17 @@
 
 #include "abi_bridge.h"
 #include "memory.h"
+#include "os_interrupt.h"
 #include "runtime_log.h"
 
 namespace OsHleInternal {
 
 extern std::atomic<bool> g_interrupts_enabled;
-// Tracks the current interrupt mask bits; stored as a 32-bit value for MMIO
-// tracking on the guest side. Default to 0 (no bits masked on startup).
-// OS____MaskInterrupts returns the pre-call value to the guest, so this is
-// observable state, not just bookkeeping.
-extern std::atomic<uint32_t> g_interrupt_mask;
-
 const uint32_t kInterruptHandlerTablePtrAddr = GUEST_ADDRESS(OS::sInterruptHandlerTable);
 constexpr uint32_t kInterruptHandlerTableAddr = 0x80003040u;
 constexpr size_t kInterruptHandlerTableBytes = 0x80u;
-constexpr uint32_t kInterruptMaskLoAddr = 0x800000c4u;
-constexpr uint32_t kInterruptMaskHiAddr = 0x800000c8u;
+constexpr uint32_t kGlobalInterruptMaskAddr = 0x800000c4u;
+constexpr uint32_t kLocalInterruptMaskAddr = 0x800000c8u;
 constexpr uint32_t kOSPhysicalContextAddr = 0x800000c0u;
 constexpr uint32_t kOSCurrentContextAddr = 0x800000d4u;
 constexpr uint32_t kOSExceptionContextAddr = 0x800000d8u;
@@ -48,6 +43,12 @@ const uint32_t kSchedulerPendingFlagAddr = GUEST_ADDRESS(OS::sRunQueueBits);
 const uint32_t kSchedulerIdleFlagAddr = GUEST_ADDRESS(OS::sReschedule);
 const uint32_t kAlarmQueueAddr = GUEST_ADDRESS(OS::sAlarmQueue);
 
+static inline bool HasSchedulerGlobals()
+{
+    return IsGuestSymbolKnown(kSchedulerIdleFlagAddr) && IsGuestSymbolKnown(kSchedulerPendingFlagAddr) &&
+           IsGuestSymbolKnown(kSchedulerReschedCounterAddr) && IsGuestSymbolKnown(kThreadQueueArrayAddr);
+}
+
 constexpr uint32_t kThreadStateOffset = 0x2C8u;
 constexpr uint32_t kThreadAttrOffset = 0x2CAu;
 constexpr uint32_t kThreadSuspendOffset = 0x2CCu;
@@ -63,6 +64,8 @@ constexpr uint32_t kThreadMutexQueueOffset = 0x2F4u;
 constexpr uint32_t kThreadMutexTailOffset = 0x2F8u;
 constexpr uint32_t kThreadListNextOffset = 0x2FCu;
 constexpr uint32_t kThreadListPrevOffset = 0x300u;
+constexpr uint32_t kThreadStackBaseOffset = 0x304u;
+constexpr uint32_t kThreadStackEndOffset = 0x308u;
 
 constexpr uint16_t kThreadStateReady = 1u;
 constexpr uint16_t kThreadStateRunning = 2u;
@@ -136,6 +139,7 @@ bool ProcessSleepTimers(CpuContext* cpu);
 bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess);
 
 // Defined in os_time.cpp.
+uint64_t TimeToSystemTime(uint64_t ticks);
 uint64_t ReadSystemTime();
 
 } // namespace OsHleInternal
@@ -145,9 +149,6 @@ using namespace OsHleInternal;
 // Cross-file HLE entry points, declared here for the same reason they were
 // declared at the top of the old single OS translation unit: the OS subsystems
 // call into each other.
-extern "C" int32_t OS__DisableInterrupts();
-extern "C" int32_t OS__EnableInterrupts();
-extern "C" int32_t OS__RestoreInterrupts(int32_t level);
 extern "C" void OS__ClearContext(uint32_t contextAddr);
 extern "C" void OS__SetCurrentContext(uint32_t contextAddr);
 extern "C" [[noreturn]] void OS__LoadContext_HLE(CpuContext* ctx);

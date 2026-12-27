@@ -13,6 +13,7 @@ public sealed class PollLoopsTests
     private const uint SecondCallee = 0x80004200;
     private const uint DisableInterrupts = 0x80004300;
     private const uint RestoreInterrupts = 0x80004400;
+    private const uint WakeupThread = 0x80004500;
 
     private static readonly uint[] LeafLoop =
     [
@@ -64,6 +65,24 @@ public sealed class PollLoopsTests
         var function = Service(out _, (Entry, LeafLoop));
 
         Assert.Contains(PollLoops.ServiceHelper + "(", translator.LowerCanonical(Entry, function!, Options).CxxCode);
+    }
+
+    [Fact]
+    public void RepeatedWakeupOfTheSameQueueServicesInterrupts()
+    {
+        var function = Service(out var count, (Entry,
+        [
+            0x9421FFF0, // stwu r1, -16(r1)
+            0x7C0802A6, // mflr r0
+            0x90010014, // stw r0, 20(r1)
+            0x386DFFE0, // loop: addi r3, r13, -32
+            0x480004F1, // bl OSWakeupThread
+            0x4BFFFFF8  // b loop
+        ]));
+
+        Assert.Equal(1, count);
+        Assert.Equal(1, Mode(function!));
+        Validate(function!);
     }
 
     [Fact]
@@ -189,6 +208,11 @@ public sealed class PollLoopsTests
 
     public static TheoryData<string, uint[]> LoopsWithProgress => new()
     {
+        { "wake successive queues", [
+            0x387F0000, // loop: addi r3, r31, 0
+            0x480004FD, // bl OSWakeupThread
+            0x3BFF0008, // addi r31, r31, 8
+            0x4BFFFFF4] }, // b loop
         { "counter", [
             0x38600064, // li r3, 100
             0x3863FFFF, // loop: addi r3, r3, -1
@@ -263,17 +287,18 @@ public sealed class PollLoopsTests
     private static IrFunction? Service(out int count, params (uint Address, uint[] Code)[] functions)
     {
         var translator = new FunctionTranslator(TranslatorCppTestHarness.CreateImage(
-            [.. Words(functions), (DisableInterrupts, 0x4E800020), (RestoreInterrupts, 0x4E800020)]));
+            [.. Words(functions), (DisableInterrupts, 0x4E800020), (RestoreInterrupts, 0x4E800020), (WakeupThread, 0x4E800020)]));
         var bodies = functions.ToDictionary(
             static function => function.Address,
             function => translator.Discover(function.Address, Options).Ssa.Function);
         var loops = new PollLoops(
             bodies,
-            static address => address is DisableInterrupts or RestoreInterrupts,
+            static address => address is DisableInterrupts or RestoreInterrupts or WakeupThread,
             static name => name switch
             {
                 "OSDisableInterrupts" => [DisableInterrupts],
                 "OSRestoreInterrupts" => [RestoreInterrupts],
+                "OSWakeupThread" => [WakeupThread],
                 _ => []
             });
         return loops.AddServiceCalls(Entry, out count);

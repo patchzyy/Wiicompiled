@@ -318,15 +318,15 @@ struct LowReadCompletion {
 };
 
 inline constexpr LowReadCompletion CompletionFor(bool succeeded) noexcept {
-    return succeeded ? LowReadCompletion{1, kInterruptTransferComplete}
-                     : LowReadCompletion{0, kInterruptDriveError};
+    // submission succeeded. the interrupt reports the outcome of the transfer.
+    return {1, succeeded ? kInterruptTransferComplete : kInterruptDriveError};
 }
 
-// the drive transfers whole 32-byte blocks, even at the end of a file.
+// the sdk allows up to 31 trailing bytes. raw dma alignment is checked separately.
 inline constexpr bool FitsDmaRead(uint32_t offset, uint32_t length, uint32_t fileSize) {
     if (offset > fileSize) return false;
     const uint64_t remaining = fileSize - offset;
-    return length <= remaining || length == ((remaining + 31) & ~uint64_t{31});
+    return length < remaining + 32;
 }
 
 enum class HostReadFailure : uint8_t {

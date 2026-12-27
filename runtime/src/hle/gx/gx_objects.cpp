@@ -128,12 +128,6 @@ uint8_t ReadTexObj8(uint32_t addr, uint32_t offset) {
     return Memory::Read8(addr + offset);
 }
 
-uint64_t ReadTexObj64(uint32_t addr, uint32_t offset) {
-    if (const uint8_t* bytes = TexObjSnapshotFor(addr)) {
-        return (static_cast<uint64_t>(BigEndian::Read32(bytes + offset)) << 32) | BigEndian::Read32(bytes + offset + 4);
-    }
-    return Memory::Read64(addr + offset);
-}
 } // namespace
 
 TexObjBytes CaptureTexObjBytes(uint32_t addr) {
@@ -192,7 +186,7 @@ TexObjMeta ExtractTexObjMetaFromGuest(uint32_t addr) {
         meta.minLod = (float)(word1 & 0xFF) / 16.0f;
         meta.maxLod = (float)((word1 >> 8) & 0xFF) / 16.0f;
         
-        // lodBias from bits [17:9] as signed 8-bit, scaled by 1/32
+        // lod bias is a signed byte in bits 9-16
         int8_t biasRaw = (int8_t)((word0 >> 9) & 0xFF);
         meta.lodBias = (float)biasRaw / 32.0f;
         
@@ -464,61 +458,7 @@ bool TexObjBackingDiffers(const TexObjMeta& lhs, const TexObjMeta& rhs) {
            lhs.maxLod != rhs.maxLod;
 }
 
-bool TexObjMetaDiffers(const TexObjMeta& lhs, const TexObjMeta& rhs) {
-    return CanonicalizeGxMainRamAddress(lhs.dataAddr) != CanonicalizeGxMainRamAddress(rhs.dataAddr) ||
-           lhs.width != rhs.width ||
-           lhs.height != rhs.height ||
-           lhs.format != rhs.format ||
-           lhs.wrapS != rhs.wrapS ||
-           lhs.wrapT != rhs.wrapT ||
-           lhs.mipmap != rhs.mipmap ||
-           lhs.minFilter != rhs.minFilter ||
-           lhs.magFilter != rhs.magFilter ||
-           lhs.minLod != rhs.minLod ||
-           lhs.maxLod != rhs.maxLod ||
-           lhs.lodBias != rhs.lodBias ||
-           lhs.biasClamp != rhs.biasClamp ||
-           lhs.edgeLod != rhs.edgeLod ||
-           lhs.maxAniso != rhs.maxAniso ||
-           lhs.tlut != rhs.tlut ||
-           lhs.userData != rhs.userData;
-}
-
-TexObjMeta MergeGuestTexObjMeta(const TexObjMeta& cached, const TexObjMeta& guest) {
-    TexObjMeta merged = guest;
-    merged.needsUpload = cached.needsUpload;
-    if (TexObjBackingDiffers(cached, guest)) {
-        merged.needsUpload = true;
-    }
-    return merged;
-}
-
-// Reads the raw 32 guest bytes of a GXTexObj struct. Returns false (and the
-// caller must treat the shadow as absent) when the address is unreadable.
-bool ReadTexObjShadow(uint32_t addr, uint64_t (&out)[4]) noexcept {
-    try {
-        out[0] = ReadTexObj64(addr, 0x00);
-        out[1] = ReadTexObj64(addr, 0x08);
-        out[2] = ReadTexObj64(addr, 0x10);
-        out[3] = ReadTexObj64(addr, 0x18);
-    } catch (...) {
-        return false;
-    }
-    return true;
-}
-
-bool ShadowEquals(const uint64_t (&a)[4], const uint64_t (&b)[4]) noexcept {
-    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
-}
-
 } // namespace
-
-// Captures the current guest bytes as the slot's shadow so the cache is marked in sync. HLE
-// GXInitTexObj* callers fetch the meta reference before rewriting guest memory, so their capture
-// is intentionally stale; the next lookup just re-decodes once, which is the safe direction.
-void RefreshTexObjDecodeShadow(TexObjSlot& slot) noexcept {
-    slot.hasGuestShadow = ReadTexObjShadow(slot.objAddr, slot.guestShadow);
-}
 
 TexObjSlot* TryGetValidatedTexObjSlot(uint32_t addr) {
     TexObjSlot* slot = FindTexObjSlot(addr);
@@ -536,10 +476,13 @@ TexObjSlot* TryGetValidatedTexObjSlot(uint32_t addr) {
 
 void MarkTexObjLoadValidated(uint32_t addr) {
     TexObjSlot* slot = FindTexObjSlot(addr);
-    if (slot != nullptr && !slot->needsUpload && slot->host && slot->host->constructed &&
+    if (!slot) return;
+    const auto* snapshot = TexObjSnapshotFor(addr);
+    slot->hasGuestShadow = snapshot != nullptr;
+    if (snapshot) std::memcpy(slot->guestShadow, snapshot, sizeof(slot->guestShadow));
+    if (!slot->needsUpload && slot->host && slot->host->constructed &&
         !IsPaletteTexFormat(slot->format)) {
-        // Only call-time bytes may identify a completed load, never newer producer memory.
-        slot->validatedLoad.Record(TexObjSnapshotFor(addr));
+        slot->validatedLoad.Record(snapshot);
     }
 }
 
@@ -552,64 +495,29 @@ void InvalidateTexObjLoads() {
 }
 
 bool TryGetOrExtractTexObjMeta(uint32_t addr, TexObjMeta& outMeta) {
-    TexObjSlot* slot = FindTexObjSlot(addr);
-    if (slot != nullptr) {
-        const bool cachedUsable = IsUsableTexObjMeta(*slot);
-        if (cachedUsable) {
-            // Fast path: guest bytes are byte-identical to what the cache was decoded from. The
-            // full 32-byte compare (not a generation stamp) is what catches plain guest stores
-            // over the struct that never issue a cache op; see TexObjSlot::guestShadow.
-            uint64_t shadow[4];
-            if (ReadTexObjShadow(addr, shadow) && slot->hasGuestShadow &&
-                ShadowEquals(slot->guestShadow, shadow)) {
-                outMeta = *slot;
-                return true;
-            }
-
-            const TexObjMeta extracted = ExtractTexObjMetaFromGuest(addr);
-            if (IsUsableTexObjMeta(extracted) && TexObjMetaDiffers(*slot, extracted)) {
-                // The caller writes the merged result back through
-                // GetTexObjMeta, which is what re-establishes the sync.
-                outMeta = MergeGuestTexObjMeta(*slot, extracted);
-                return true;
-            }
-            RefreshTexObjDecodeShadow(*slot);
-            outMeta = *slot;
-            return true;
-        }
-        // Cached metadata can be created early (e.g., by LOD/filter calls) before
-        // full InitTexObj has populated dimensions/address. Re-extract from guest
-        // memory in that case instead of propagating the stale zeroed entry.
-        TexObjMeta extracted = ExtractTexObjMetaFromGuest(addr);
-        const bool extractedUsable = IsUsableTexObjMeta(extracted);
-        if (extractedUsable) {
-            QueueTexObjIntervalUpdate(*slot);
-            slot->validatedLoad.Invalidate();
-            static_cast<TexObjMeta&>(*slot) = extracted;
-            RefreshTexObjDecodeShadow(*slot);
-            outMeta = extracted;
-            return true;
-        }
-        // Keep legacy behavior for callers that still want to inspect invalid meta.
+    const TexObjSlot* slot = FindTexObjSlot(addr);
+    const auto* snapshot = TexObjSnapshotFor(addr);
+    const bool cached = slot && IsUsableTexObjMeta(*slot);
+    // an unreadable descriptor can fall back to the cache, but never validate a load
+    if (cached && (!snapshot || (slot->hasGuestShadow &&
+        std::memcmp(slot->guestShadow, snapshot, sizeof(slot->guestShadow)) == 0))) {
         outMeta = *slot;
         return true;
     }
-    // No slot yet: decode the guest struct without creating one, exactly as
-    // before. The first GXLoadTexObj writeback is what materialises the slot.
+    if (!snapshot) return false;
+
     outMeta = ExtractTexObjMetaFromGuest(addr);
-    if (outMeta.width > 0 && outMeta.height > 0) {
-        return true;
-    }
-    return false;
+    if (!IsUsableTexObjMeta(outMeta)) return false;
+    outMeta.needsUpload = !cached || slot->needsUpload || TexObjBackingDiffers(*slot, outMeta);
+    return true;
 }
 
-// Single choke point for texobj metadata writes: callers mutate the returned reference, so this
-// queues the interval-index patch and re-captures the guest shadow before that happens.
+// a setter can leave its own field unchanged after guest code replaced other fields
 TexObjMeta& GetTexObjMeta(uint32_t addr) {
     TexObjSlot& slot = FindOrCreateTexObjSlot(addr);
     slot.validatedLoad.Invalidate();
     QueueTexObjIntervalUpdate(slot);
-    RefreshTexObjDecodeShadow(slot);
+    slot.hasGuestShadow = false;
     return slot;
 }
 
@@ -620,29 +528,9 @@ TlutObjMeta& GetTlutObjMeta(uint32_t addr) {
     return g_TlutObjMeta[addr];
 }
 
-GXTexObj* GetHostTexObj(uint32_t addr) {
-    TexObjSlot* slot = FindTexObjSlot(addr);
-    if (slot == nullptr || !slot->host || !slot->host->constructed) {
-        const CpuContext* cpu = TryGetCpuContext();
-        RT_LOGF(RT_TAG_GX,
-                "GXTex: invalid GXTexObj @0x%08X (PC=0x%08X, LR=0x%08X, CTR=0x%08X)\n",
-                addr, cpu ? cpu->pc : 0u, cpu ? cpu->lr : 0u, cpu ? cpu->ctr : 0u);
-        std::fflush(stderr);
-        GXTexObj* obj = CreateHostTexObj(addr);
-        MarkHostTexObjConstructed(addr);
-        return obj;
-    }
-    return slot->host->PublicPtr();
-}
-
 GXTexObj* CreateHostTexObj(uint32_t addr) {
     TexObjSlot& slot = FindOrCreateTexObjSlot(addr);
     slot.validatedLoad.Invalidate();
-    // GXInitTexObj/GXInitTexObjCI land here and rewrite the entire guest struct,
-    // resetting the LOD/filter words the HLE does not mirror into this cache.
-    // The shadow captured before that rewrite mismatches afterwards, so the
-    // next lookup takes exactly one guest re-decode and picks those defaults
-    // (and the computed mipmap maxLod) up.
     if (!slot.host) {
         slot.host = std::make_unique<HleTexObj>();
     } else {

@@ -33,6 +33,11 @@ inline int32_t AddWrap32(int32_t value, uint32_t addend) {
     return result;
 }
 
+inline void MixMonoToLR(int32_t& left, int32_t& right, uint32_t sample, bool subtractLeft) {
+    left = AddWrap32(left, subtractLeft ? 0u - sample : sample);
+    right = AddWrap32(right, sample);
+}
+
 inline int16_t ClampToS16(int32_t value) {
     if (value < -0x8000) {
         return static_cast<int16_t>(-0x8000);

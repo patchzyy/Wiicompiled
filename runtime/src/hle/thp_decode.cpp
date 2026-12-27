@@ -94,7 +94,8 @@ bool CanUsePrivateLockedCache()
         return false;
     }
     for (const auto& pointer : LockedCachePointers()) {
-        if (Memory::Read32(pointer.addr) != kLockedCacheBase + pointer.offset) {
+        uint32_t tile;
+        if (!Memory::TryRead32(pointer.addr, tile) || tile != kLockedCacheBase + pointer.offset) {
             return false;
         }
     }
@@ -125,12 +126,9 @@ bool CanDecodeOnHost()
     if (!HostDecodeEnabled() || !DecodeTreeIsBase()) {
         return false;
     }
-    try {
-        // The VideoDecode thread THPPlayer creates; nothing else calls THPVideoDecode in MKW.
-        return Memory::Read32(kRunningThreadAddr) == GUEST_ADDRESS(THP::sVideoDecodeThread) && CanUsePrivateLockedCache();
-    } catch (const Memory::AccessViolation&) {
-        return false;
-    }
+    uint32_t thread;
+    return Memory::TryRead32(kRunningThreadAddr, thread) &&
+           thread == GUEST_ADDRESS(THP::sVideoDecodeThread) && CanUsePrivateLockedCache();
 }
 
 } // namespace

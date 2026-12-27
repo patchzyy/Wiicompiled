@@ -62,7 +62,6 @@ public sealed partial class PpcLifter
                 return new[] { new IrCall(Reg(0), "PPC_PsSub", new[] { IrValue.Register(Reg(1)), IrValue.Register(Reg(2)) }) };
 
             case "ps_div" when ops.Count == 3:
-            case "ps_div." when ops.Count == 3:
                 return new[] { new IrCall(Reg(0), "PPC_PsDiv", new[] { IrValue.Register(Reg(1)), IrValue.Register(Reg(2)) }) };
 
             case "ps_mul" when ops.Count == 3:
@@ -81,31 +80,25 @@ public sealed partial class PpcLifter
                 return new[] { new IrCall(Reg(0), "PPC_PsNmadd", new[] { IrValue.Register(Reg(1)), IrValue.Register(Reg(2)), IrValue.Register(Reg(3)) }) };
 
             case "ps_madds0" when ops.Count == 4:
-            case "ps_madds0." when ops.Count == 4:
                 return new[] { new IrCall(Reg(0), "PPC_PsMadds0", new[] { IrValue.Register(Reg(1)), IrValue.Register(Reg(2)), IrValue.Register(Reg(3)) }) };
 
             case "ps_madds1" when ops.Count == 4:
-            case "ps_madds1." when ops.Count == 4:
                 return new[] { new IrCall(Reg(0), "PPC_PsMadds1", new[] { IrValue.Register(Reg(1)), IrValue.Register(Reg(2)), IrValue.Register(Reg(3)) }) };
 
             case "ps_sum0" when ops.Count == 4:
-            case "ps_sum0." when ops.Count == 4:
                 // Decoder outputs (D, A, C, B) per IBM syntax, but PPC_PsSum0 expects (frA, frB, frC)
                 // So we pass Reg(1)=frA, Reg(3)=frB, Reg(2)=frC
                 return new[] { new IrCall(Reg(0), "PPC_PsSum0", new[] { IrValue.Register(Reg(1)), IrValue.Register(Reg(3)), IrValue.Register(Reg(2)) }) };
 
             case "ps_sum1" when ops.Count == 4:
-            case "ps_sum1." when ops.Count == 4:
                 // Decoder outputs (D, A, C, B) per IBM syntax, but PPC_PsSum1 expects (frA, frB, frC)
                 // So we pass Reg(1)=frA, Reg(3)=frB, Reg(2)=frC
                 return new[] { new IrCall(Reg(0), "PPC_PsSum1", new[] { IrValue.Register(Reg(1)), IrValue.Register(Reg(3)), IrValue.Register(Reg(2)) }) };
 
             case "ps_muls0" when ops.Count == 3:
-            case "ps_muls0." when ops.Count == 3:
                 return new[] { new IrCall(Reg(0), "PPC_PsMuls0", new[] { IrValue.Register(Reg(1)), IrValue.Register(Reg(2)) }) };
 
             case "ps_muls1" when ops.Count == 3:
-            case "ps_muls1." when ops.Count == 3:
                 return new[] { new IrCall(Reg(0), "PPC_PsMuls1", new[] { IrValue.Register(Reg(1)), IrValue.Register(Reg(2)) }) };
 
             case "ps_sel" when ops.Count == 4:
@@ -134,15 +127,12 @@ public sealed partial class PpcLifter
                 return new[] { new IrCall(Reg(0), "PPC_PsRsqrte", new[] { IrValue.Register(Reg(1)) }) };
 
             case "ps_neg":
-            case "ps_neg.":
                 return new[] { new IrCall(Reg(0), "PPC_PsNeg", new[] { IrValue.Register(Reg(1)) }) };
 
             case "ps_abs":
-            case "ps_abs.":
                 return new[] { new IrCall(Reg(0), "PPC_PsAbs", new[] { IrValue.Register(Reg(1)) }) };
 
             case "ps_nabs":
-            case "ps_nabs.":
                 return new[] { new IrCall(Reg(0), "PPC_PsNabs", new[] { IrValue.Register(Reg(1)) }) };
 
             case "ps_merge00" when ops.Count == 3:
@@ -158,13 +148,11 @@ public sealed partial class PpcLifter
                 return new[] { new IrCall(Reg(0), "PPC_PsMerge11", new[] { IrValue.Register(Reg(1)), IrValue.Register(Reg(2)) }) };
 
             case "ps_mr" when ops.Count == 2:
-            case "ps_mr." when ops.Count == 2:
                 // ps_mr copies both lanes, unlike scalar fmr which writes only PS0
                 // and preserves the destination's existing PS1 lane.
                 return new[] { new IrCall(Reg(0), "PPC_PsMr", new[] { IrValue.Register(Reg(1)) }) };
 
             case "ps_cmpo0" when ops.Count == 3:
-            case "ps_cmpo0." when ops.Count == 3: // Dot form doesn't really exist for compare but just in case
                 {
                     var dest = operands[0]; // cr field
                     var crField = ParseCrFieldName(dest);
@@ -173,7 +161,6 @@ public sealed partial class PpcLifter
                 }
 
             case "ps_cmpu0" when ops.Count == 3:
-            case "ps_cmpu0." when ops.Count == 3:
                 {
                     var dest = operands[0];
                     var crField = ParseCrFieldName(dest);
@@ -181,7 +168,6 @@ public sealed partial class PpcLifter
                 }
 
             case "ps_cmpo1" when ops.Count == 3:
-            case "ps_cmpo1." when ops.Count == 3:
                 {
                     var dest = operands[0];
                     var crField = ParseCrFieldName(dest);
@@ -189,7 +175,6 @@ public sealed partial class PpcLifter
                 }
 
             case "ps_cmpu1" when ops.Count == 3:
-            case "ps_cmpu1." when ops.Count == 3:
                 {
                     var dest = operands[0];
                     var crField = ParseCrFieldName(dest);

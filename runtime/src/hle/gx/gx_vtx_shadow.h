@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -59,9 +60,10 @@ inline bool ApplySetVtxDesc(GXAttrType (&desc)[26], bool& nbtSelected, uint32_t 
 inline bool ApplyClearVtxDesc(GXAttrType (&desc)[26], bool& nbtSelected) {
     bool changed = nbtSelected;
     nbtSelected = false;
-    for (auto& type : desc) {
-        changed |= type != GX_NONE;
-        type = GX_NONE;
+    for (uint32_t attr = 0; attr < std::size(desc); ++attr) {
+        const auto type = attr == GX_VA_POS ? GX_DIRECT : GX_NONE;
+        changed |= desc[attr] != type;
+        desc[attr] = type;
     }
     return changed;
 }
@@ -77,6 +79,8 @@ inline bool ApplySetVtxAttrFmt(VtxAttrFmt (&fmts)[8][26], uint32_t vf, uint32_t 
     fmt.cnt = static_cast<GXCompCnt>(c);
     fmt.type = static_cast<GXCompType>(t);
     fmt.frac = static_cast<u8>(fr);
+    if (attr == GX_VA_NRM) fmt.frac = GxStream::NormalFracBits(fmt.type);
+    if (attr == GX_VA_CLR0 || attr == GX_VA_CLR1) fmt.frac = 0;
     bool changed = !GxCpDecode::SameVtxAttrFmt(old, fmt);
     if (a == GX_VA_NBT) {
         constexpr VtxAttrFmt kReset{};

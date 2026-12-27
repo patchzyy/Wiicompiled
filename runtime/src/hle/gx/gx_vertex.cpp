@@ -36,6 +36,9 @@ struct VtxTablesForGet {
 };
 
 VtxTablesForGet CurrentVtxTables() {
+    if (IsDisplayListActive()) {
+        return {g_dlRecordState.vtxDesc, g_dlRecordState.vtxAttrFmt, g_dlRecordState.nbtSelected};
+    }
     if (!GxWorker::ShouldDefer()) {
         return {g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt, g_hleGxState.nbtSelected};
     }
@@ -49,6 +52,11 @@ VtxTablesForGet CurrentVtxTables() {
 }
 
 void ClearVtxDescHle() {
+    if (IsDisplayListActive()) {
+        GxVtxShadow::ApplyClearVtxDesc(g_dlRecordState.vtxDesc, g_dlRecordState.nbtSelected);
+        g_dlRecordState.descDirty = true;
+        return;
+    }
     auto& g = g_hleGxState;
     if (GxVtxShadow::ApplyClearVtxDesc(g.vtxDesc, g.nbtSelected)) g.InvalidateVtxLayoutHash();
     // GXClearVtxDesc resets descriptors only; array base/stride state persists.
@@ -58,6 +66,11 @@ void ClearVtxDescHle() {
 void SetVtxDescHle(uint32_t a, uint32_t t) {
     const uint32_t attr = CanonicalVtxAttr(a);
     if (attr >= 26) return;
+    if (IsDisplayListActive()) {
+        GxVtxShadow::ApplySetVtxDesc(g_dlRecordState.vtxDesc, g_dlRecordState.nbtSelected, a, t);
+        g_dlRecordState.descDirty = true;
+        return;
+    }
     auto& g = g_hleGxState;
     if (GxVtxShadow::ApplySetVtxDesc(g.vtxDesc, g.nbtSelected, a, t)) g.InvalidateVtxLayoutHash();
     if (IsMatrixIndexAttr((GXAttr)attr)) return;
@@ -65,6 +78,13 @@ void SetVtxDescHle(uint32_t a, uint32_t t) {
 }
 
 void SetVtxAttrFmtHle(uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr) {
+    if (IsDisplayListActive()) {
+        if (vf < GX_MAX_VTXFMT && a >= GX_VA_POS && a < GX_VA_MAX_ATTR) {
+            GxVtxShadow::ApplySetVtxAttrFmt(g_dlRecordState.vtxAttrFmt, vf, a, c, t, fr);
+            g_dlRecordState.dirtyFormats |= 1u << vf;
+        }
+        return;
+    }
     if (GxVtxShadow::ApplySetVtxAttrFmt(g_hleGxState.vtxAttrFmt, vf, a, c, t, fr)) {
         g_hleGxState.InvalidateVtxLayoutHash();
     }
@@ -87,14 +107,14 @@ bool ApiVtxArray(uint32_t attr, uint32_t& base, uint32_t& stride) {
 // ============================================================================
 
 extern "C" void GX__ClearVtxDesc() {
-    if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.ClearVtxDesc();
+    if (!IsDisplayListActive() && GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.ClearVtxDesc();
     GX_DEFER_CALL0(ClearVtxDescHle);
     ClearVtxDescHle();
 }
 PPC_NATIVE_OVERRIDE_VOID(GXClearVtxDesc, GX__ClearVtxDesc, (), ());
 
 extern "C" void GX__SetVtxDesc(uint32_t a, uint32_t t) {
-    if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.SetVtxDesc(a, t);
+    if (!IsDisplayListActive() && GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.SetVtxDesc(a, t);
     GX_DEFER_CALL(SetVtxDescHle, a, t);
     SetVtxDescHle(a, t);
 }
@@ -109,7 +129,7 @@ extern "C" void GX__SetVtxDescv(uint32_t la) {
         list.push_back({a, Memory::Read32(p+4)});
         p+=8;
     }
-    if (GxVtxShadow::OnGameThread()) {
+    if (!IsDisplayListActive() && GxVtxShadow::OnGameThread()) {
         for (const auto& [a, t] : list) GxVtxShadow::g_tracker.SetVtxDesc(a, t);
     }
     GxWorker::Run([list = std::move(list)] {
@@ -151,7 +171,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXGetVtxDescv, GX__GetVtxDescv, (uint32_t la), (la));
 // ============================================================================
 
 extern "C" void GX__SetVtxAttrFmt(uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr) {
-    if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.SetVtxAttrFmt(vf, a, c, t, fr);
+    if (!IsDisplayListActive() && GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.SetVtxAttrFmt(vf, a, c, t, fr);
     GX_DEFER_CALL(SetVtxAttrFmtHle, vf, a, c, t, fr);
     SetVtxAttrFmtHle(vf, a, c, t, fr);
 }
@@ -166,7 +186,7 @@ extern "C" void GX__SetVtxAttrFmtv(uint32_t vf, uint32_t la) {
         list.push_back({a, Memory::Read32(p+4), Memory::Read32(p+8), Memory::Read8(p+12)});
         p+=16;
     }
-    if (GxVtxShadow::OnGameThread()) {
+    if (!IsDisplayListActive() && GxVtxShadow::OnGameThread()) {
         for (const auto& [a, c, t, fr] : list) GxVtxShadow::g_tracker.SetVtxAttrFmt(vf, a, c, t, fr);
     }
     GxWorker::Run([vf, list = std::move(list)] {
@@ -221,12 +241,19 @@ PPC_NATIVE_OVERRIDE_VOID(GXGetVtxAttrFmtv, GX__GetVtxAttrFmtv, (uint32_t vf, uin
 // ============================================================================
 
 extern "C" void GX__SetArray(uint32_t a, uint32_t ba, uint32_t str) {
+    const uint32_t attr = CanonicalVtxAttr(a);
+    if (IsDisplayListActive()) {
+        const uint32_t index = attr - GX_VA_POS;
+        if (index < 16) {
+            RecordCpRegister(0xA0 + index, ba & 0x1fffffff);
+            RecordCpRegister(0xB0 + index, str & 0xff);
+        }
+        return;
+    }
     if (!GxWorker::OnWorker()) {
-        const uint32_t attr = CanonicalVtxAttr(a);
         if (attr < std::size(g_apiVtxArrays.byAttr)) g_apiVtxArrays.byAttr[attr] = {ba, str};
     }
     GX_DEFER_CALL(GX__SetArray, a, ba, str);
-    const uint32_t attr = CanonicalVtxAttr(a);
     if(attr<26){ g_hleGxState.vtxArray[attr].base=ba; g_hleGxState.vtxArray[attr].stride=str; }
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetArray, GX__SetArray, (uint32_t a, uint32_t ba, uint32_t str), (a, ba, str));
@@ -325,6 +352,7 @@ static void GxBeginImpl(uint32_t t, uint32_t vf, uint32_t nv);
 
 extern "C" void GX__Begin_HLE(uint32_t t, uint32_t vf, uint32_t nv) {
     if(IsDisplayListActive()){
+        FlushDisplayListLayout();
         WriteDisplayListData((u8)(t|vf), 1);
         WriteDisplayListData((u16)nv, 2);
         return;
@@ -347,6 +375,7 @@ static void GxBeginImpl(uint32_t t, uint32_t vf, uint32_t nv) {
 PPC_NATIVE_OVERRIDE_VOID(GXBegin, GX__Begin_HLE, (uint32_t t, uint32_t vf, uint32_t nv), (t, vf, nv));
 
 extern "C" void GX__End_HLE() {
+    if (IsDisplayListActive()) return;
     if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.End();
     GX_DEFER_CALL0(GX__End_HLE);
     g_hleGxState.fifoDirectBytesRemaining = 0;
@@ -447,7 +476,7 @@ extern "C" void GX__DrawSphere(uint32_t numMajor, uint32_t numMinor) {
     ClearVtxDescHle();
     for (uint32_t attr = 0; attr < kAttrCount; ++attr) {
         const GXAttrType type = savedVtxDesc[attr];
-        if (type != GX_NONE) {
+        if (type != GX_NONE || attr == GX_VA_POS) {
             GX__SetVtxDesc(attr, static_cast<uint32_t>(type));
         }
     }

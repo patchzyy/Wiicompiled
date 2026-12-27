@@ -2,6 +2,7 @@
 // ppc_runtime.h re-exports the rest of the ISA package; the CR tier is pulled in
 // by abi_bridge.h for generated code, so this TU asks for it directly.
 #include "isa/ppc_isa_cr.h"
+#include "isa/ppc_isa_fpscr.h"
 #include "memory.h"
 #include "runtime_log.h"
 #include "timebase_contract.h"
@@ -35,6 +36,7 @@ extern "C" void PPC_TrapWord(uint32_t trapOptions, uint32_t lhs, uint32_t rhs)
 namespace {
 
 constexpr uint32_t kBroadwayPvr = 0x00087200u; // Known PVR value for Wii's Broadway CPU.
+constexpr uint32_t kBroadwayXerMask = 0xE000FF7Fu; // so, ov, ca, byte compare and byte count
 
 // One warning per (SPR, direction). A bitset rather than bool arrays: an
 // unhandled SPR is a real translation gap worth reporting once per SPR, but the
@@ -90,33 +92,6 @@ uint64_t GetTimeBase() {
     return g_timeBaseOrigin + TimeBaseContract::NanosecondsToTicks(static_cast<uint64_t>(nanoseconds));
 }
 
-constexpr uint32_t kFpscrFx = 1u << 31;
-constexpr uint32_t kFpscrFex = 1u << 30;
-constexpr uint32_t kFpscrVx = 1u << 29;
-constexpr uint32_t kFpscrOx = 1u << 28;
-constexpr uint32_t kFpscrUx = 1u << 27;
-constexpr uint32_t kFpscrZx = 1u << 26;
-constexpr uint32_t kFpscrXx = 1u << 25;
-constexpr uint32_t kFpscrVxSnan = 1u << 24;
-constexpr uint32_t kFpscrVxIsi = 1u << 23;
-constexpr uint32_t kFpscrVxIdi = 1u << 22;
-constexpr uint32_t kFpscrVxZdz = 1u << 21;
-constexpr uint32_t kFpscrVxImz = 1u << 20;
-constexpr uint32_t kFpscrVxVc = 1u << 19;
-constexpr uint32_t kFpscrVxSoft = 1u << 10;
-constexpr uint32_t kFpscrVxSqrt = 1u << 9;
-constexpr uint32_t kFpscrVxCvi = 1u << 8;
-constexpr uint32_t kFpscrVe = 1u << 7;
-constexpr uint32_t kFpscrOe = 1u << 6;
-constexpr uint32_t kFpscrUe = 1u << 5;
-constexpr uint32_t kFpscrZe = 1u << 4;
-constexpr uint32_t kFpscrXe = 1u << 3;
-constexpr uint32_t kFpscrVxAny =
-    kFpscrVxSnan | kFpscrVxIsi | kFpscrVxIdi | kFpscrVxZdz | kFpscrVxImz |
-    kFpscrVxVc | kFpscrVxSoft | kFpscrVxSqrt | kFpscrVxCvi;
-constexpr uint32_t kFpscrAnyX = kFpscrOx | kFpscrUx | kFpscrZx | kFpscrXx | kFpscrVxAny;
-constexpr uint32_t kFpscrAnyE = kFpscrVe | kFpscrOe | kFpscrUe | kFpscrZe | kFpscrXe;
-
 template <size_t N>
 inline void WarnOnce(std::bitset<N>& warned, uint32_t spr, const char* op)
 {
@@ -129,34 +104,6 @@ inline void WarnOnce(std::bitset<N>& warned, uint32_t spr, const char* op)
         warned.set(spr);
     }
     RT_LOG(RT_TAG_RUNTIME) << "PPC_" << op << " unhandled SPR " << spr << " (defaulting to 0)" << std::endl;
-}
-
-
-
-inline void UpdateFpscrSummary(CpuContext* cpu)
-{
-    if (!cpu)
-    {
-        return;
-    }
-
-    if ((cpu->fpscr & kFpscrVxAny) != 0)
-    {
-        cpu->fpscr |= kFpscrVx;
-    }
-    else
-    {
-        cpu->fpscr &= ~kFpscrVx;
-    }
-
-    if (((cpu->fpscr >> 22) & (cpu->fpscr & kFpscrAnyE)) != 0)
-    {
-        cpu->fpscr |= kFpscrFex;
-    }
-    else
-    {
-        cpu->fpscr &= ~kFpscrFex;
-    }
 }
 
 } // namespace
@@ -430,8 +377,8 @@ extern "C" uint32_t PPC_Mcrfs(uint32_t dstField, uint32_t srcField)
     const uint32_t src = srcField & 7u;
     const uint32_t value = (cpu->fpscr >> ((7u - src) * 4u)) & 0xFu;
     cpu->cr = (cpu->cr & ~(0xFu << ((7u - dst) * 4u))) | (value << ((7u - dst) * 4u));
-    cpu->fpscr &= ~((0xFu << ((7u - src) * 4u)) & (kFpscrFx | kFpscrAnyX));
-    UpdateFpscrSummary(cpu);
+    cpu->fpscr &= ~((0xFu << ((7u - src) * 4u)) & (PpcFpscr::kFx | PpcFpscr::kExceptions));
+    cpu->fpscr = PpcFpscr::UpdateSummary(cpu->fpscr);
     return cpu->cr;
 }
 
@@ -477,10 +424,10 @@ extern "C" uint32_t PPC_Mcrxr(uint32_t crField)
     }
 
     const uint32_t field = crField & 7u;
-    const uint32_t value = (cpu->xer >> 28) & 0xFu;
+    const uint32_t value = (cpu->xer & kBroadwayXerMask) >> 28;
     const uint32_t shift = (7u - field) * 4u;
     cpu->cr = (cpu->cr & ~(0xFu << shift)) | (value << shift);
-    cpu->xer &= ~0xF0000000u;
+    cpu->xer &= kBroadwayXerMask & ~0xF0000000u;
     return cpu->cr;
 }
 
@@ -507,7 +454,7 @@ extern "C" uint32_t PPC_ReadSpr(uint32_t spr)
     {
         case 8: return cpu ? cpu->lr : 0u;
         case 9: return cpu ? cpu->ctr : 0u;
-        case 1: return cpu ? cpu->xer : 0u;
+        case 1: return cpu ? cpu->xer & kBroadwayXerMask : 0u;
         case 22: return shadowValue(); // DEC - emulate as latched value
         case 26: return cpu ? cpu->srr0 : 0u;
         case 27: return cpu ? cpu->srr1 : 0u;
@@ -549,7 +496,7 @@ extern "C" void PPC_WriteSpr(uint32_t spr, uint32_t value)
     {
         case 8: if (cpu) cpu->lr = value; return;
         case 9: if (cpu) cpu->ctr = value; return;
-        case 1: if (cpu) cpu->xer = value; return;
+        case 1: if (cpu) cpu->xer = value & kBroadwayXerMask; return;
         case 22: break; // DEC - fallthrough to shadow
         case 26: if (cpu) cpu->srr0 = value; return;
         case 27: if (cpu) cpu->srr1 = value; return;
@@ -705,11 +652,8 @@ extern "C" double PPC_PsSel(double lhs, double control, double rhs)
 
 extern "C" double PPC_PsRsqrte(double value)
 {
-    return PpcPackPairedInline(
-        static_cast<float>(PpcApproximateReciprocalSquareRootInline(
-            static_cast<double>(PpcGetPs0Inline(value)))),
-        static_cast<float>(PpcApproximateReciprocalSquareRootInline(
-            static_cast<double>(PpcGetPs1Inline(value)))));
+    return PpcPackPairedBitsInline(PpcPsRsqrteLaneBitsInline(PpcGetPs0Inline(value)),
+                                   PpcPsRsqrteLaneBitsInline(PpcGetPs1Inline(value)));
 }
 
 extern "C" double PPC_PsFromScalar(double value)
@@ -772,12 +716,6 @@ extern "C" double PPC_Fsqrt(double value)
     return std::sqrt(value);
 }
 
-// PPC_Fres, PPC_Frsqrte and PPC_Fsel are now defined inline in ppc_runtime.h:
-// they are emitted at ~1,100 translated sites between them and an out-of-line
-// definition made each one a full caller-saved register barrier (there is no
-// LTO in this build). The bodies moved verbatim; ApproximateReciprocalSquareRoot
-// below is retained because PPC_PsRsqrte still uses it.
-
 extern "C" double PPC_Fmadd(double multiplicand, double multiplier, double addend)
 {
     return PpcFmaddInline(multiplicand, multiplier, addend);
@@ -804,13 +742,13 @@ extern "C" double PPC_Fnmsub(double multiplicand, double multiplier, double subt
 // critical low bits (e.g., integer->float via 0x4330 trick), yielding zeros.
 extern "C" double PPC_Fadds(double a, double b)
 {
-    const float res = PpcForceSingleValueInline(a + b);
+    const float res = PpcForceSingleValueInline(PpcFaddInline(a, b));
     return static_cast<double>(res);
 }
 
 extern "C" double PPC_Fsubs(double a, double b)
 {
-    const float res = PpcForceSingleValueInline(a - b);
+    const float res = PpcForceSingleValueInline(PpcFsubInline(a, b));
     return static_cast<double>(res);
 }
 
@@ -821,7 +759,7 @@ extern "C" double PPC_Fmuls(double a, double b)
 
 extern "C" double PPC_Fdivs(double a, double b)
 {
-    const float res = PpcForceSingleValueInline(a / b);
+    const float res = PpcForceSingleValueInline(PpcFdivInline(a, b));
     return static_cast<double>(res);
 }
 
@@ -954,7 +892,7 @@ extern "C" void PPC_PsCmpo0(uint32_t crField, double a, double b)
     if (!cpu) {
         return;
     }
-    SetCRFloat(cpu, crField & 7, PpcGetPs0Inline(a), PpcGetPs0Inline(b));
+    SetCRFloat(cpu, crField & 7, PPC_PsToScalarInline(a), PPC_PsToScalarInline(b));
 }
 
 extern "C" void PPC_PsCmpu0(uint32_t crField, double a, double b)
@@ -968,7 +906,7 @@ extern "C" void PPC_PsCmpo1(uint32_t crField, double a, double b)
     if (!cpu) {
         return;
     }
-    SetCRFloat(cpu, crField & 7, PpcGetPs1Inline(a), PpcGetPs1Inline(b));
+    SetCRFloat(cpu, crField & 7, PpcWidenLaneInline(PpcGetPs1Inline(a)), PpcWidenLaneInline(PpcGetPs1Inline(b)));
 }
 
 extern "C" void PPC_PsCmpu1(uint32_t crField, double a, double b)

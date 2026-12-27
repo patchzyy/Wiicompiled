@@ -32,14 +32,18 @@ namespace {
 // exactly once inside gx::map_logical_viewport/map_logical_scissor. A prior VI origin/scale
 // transform double-transformed menu viewports and broke 640x480 overscan, so it was removed.
 extern "C" void GX__SetViewportJitter(float l, float t, float w, float h, float nz, float fz, uint32_t f) {
-    g_viewportState[0]=l; g_viewportState[1]=t; g_viewportState[2]=w; g_viewportState[3]=h; g_viewportState[4]=nz; g_viewportState[5]=fz;
+    g_viewportState[0] = l;
+    g_viewportState[1] = f == 0 ? t - 0.5f : t;
+    g_viewportState[2] = w;
+    g_viewportState[3] = h;
+    g_viewportState[4] = nz;
+    g_viewportState[5] = fz;
     GxWorker::Run([=] { GXSetViewportJitter(l, t, w, h, nz, fz, f); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetViewportJitter, GX__SetViewportJitter, (float l, float t, float w, float h, float nz, float fz, uint32_t f), (l, t, w, h, nz, fz, f));
 
 extern "C" void GX__SetViewport(float l, float t, float w, float h, float nz, float fz) {
-    g_viewportState[0]=l; g_viewportState[1]=t; g_viewportState[2]=w; g_viewportState[3]=h; g_viewportState[4]=nz; g_viewportState[5]=fz;
-    GxWorker::Run([=] { GXSetViewport(l, t, w, h, nz, fz); });
+    GX__SetViewportJitter(l, t, w, h, nz, fz, 1);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetViewport, GX__SetViewport, (float l, float t, float w, float h, float nz, float fz), (l, t, w, h, nz, fz));
 

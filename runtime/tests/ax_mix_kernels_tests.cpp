@@ -1,4 +1,5 @@
 #include "ax_mix_kernels.h"
+#include "ax_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,15 @@
 #if defined(MKW_AX_MIX_REQUIRE_NEON) && !MKW_AX_MIX_NEON
 #error The ARM kernel fixture must select NEON
 #endif
+
+namespace AxDspHle {
+std::atomic<uint32_t> g_aramWindowGeneration{1};
+bool ResolveAramWindow(uint32_t, AramWindow&) { return false; }
+uint8_t ReadAramByteSlow(uint32_t addr) {
+    if (addr != 1) throw std::runtime_error("read beyond adpcm sample pair");
+    return 0x87;
+}
+}
 
 namespace {
 
@@ -55,6 +65,92 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     if (g_case[0]) std::fprintf(stderr, "%s: ", g_case);
     throw std::runtime_error(message);
+}
+
+void TestMonoMix() {
+    int32_t left = 10;
+    int32_t right = -20;
+    AxMixKernels::MixMonoToLR(left, right, 30, true);
+    Require(left == -20 && right == 10, "surround signal lost its opposite polarity");
+    AxMixKernels::MixMonoToLR(left, right, 0xfffffff6u, false);
+    Require(left == -30 && right == 0, "mono signal changed polarity");
+    AxMixKernels::MixMonoToLR(left, right, 0x80000000u, true);
+    Require(left == 0x7fffffe2 && right == INT32_MIN, "surround accumulator did not wrap");
+}
+
+void TestAdpcmSaturation() {
+    AxDspHle::AXPBWii pb{};
+    pb.running = 1;
+    pb.audio_addr.cur_addr_lo = 2;
+    pb.audio_addr.end_addr_lo = 3;
+    pb.adpcm.pred_scale = 13;
+    AxDspHle::Accelerator accel;
+    accel.Setup(&pb);
+    Require(accel.ReadSample() == -32768, "negative adpcm saturation lost one bit");
+    Require(accel.ReadSample() == 32767, "positive adpcm saturation failed");
+    Require(pb.adpcm.yn2 == -32768 && pb.adpcm.yn1 == 32767, "adpcm history lost clipped samples");
+    Require(!pb.running && accel.ReadSample() == 0, "voice read past the inclusive end");
+}
+
+void TestDspMailbox() {
+    using namespace AxDspHle;
+    DspMailbox box;
+    box.Reset(kDspRomReady);
+    Require(box.Read() == 0x8071feed && box.Read() == 0x0071feed, "wrong dsp rom handshake");
+    box.Reset(kDspInit);
+    Require(TaskCallbackForMail(box.Read(), 1) == DspCallback::Init && box.pending.empty(),
+            "task init left a stale mailbox word");
+    for (int i = 0; i < 1000; ++i) {
+        box.pending.push_back(kDspSync);
+        box.pending.push_back(kDspYield);
+        Require(TaskCallbackForMail(box.Read(), 1) == DspCallback::Request &&
+                TaskCallbackForMail(box.Read(), 1) == DspCallback::Resume && box.pending.empty(),
+                "dsp task lost a callback or accumulated mail");
+    }
+    Require(TaskCallbackForMail(box.Read(), 1) == DspCallback::None, "empty mailbox repeated a callback");
+    Require(TaskCallbackForMail(kDspYield, 3) == DspCallback::Done &&
+            TaskCallbackForMail(kDspSync, 3) == DspCallback::Request, "task cancellation fired at the wrong mail");
+    box.HandleTaskMail(kMailContinue);
+    Require(box.pending.empty(), "continue incorrectly acknowledged");
+    box.HandleTaskMail(0);
+    Require(box.HasTaskMail() && box.Read() == kDspResume, "missing resume without a task prefix");
+    box.HandleTaskMail(kMailReset);
+    Require(!box.HasTaskMail() && box.Read() == kDspRomReady, "reset did not return to the polled boot rom");
+}
+
+void TestVoiceDepop() {
+    AxDspHle::AXPBWii pb{};
+    pb.dpop.auxC_surround = 12;
+    pb.remote_dpop.main0 = -4;
+    Require(!AxDspHle::BeginVoiceMix(pb) && pb.dpop.auxC_surround == 12 && pb.remote_dpop.main0 == -4,
+            "stopped voice lost its last de-pop samples");
+    pb.running = 1;
+    Require(AxDspHle::BeginVoiceMix(pb) && pb.dpop.auxC_surround == 0 && pb.remote_dpop.main0 == 0,
+            "inactive buses kept stale de-pop samples");
+}
+
+void TestVoiceUpdates() {
+    using namespace AxDspHle;
+    AXPBWii pb{};
+    pb.updates.data_lo = 0xfff8;
+    pb.updates.num_updates[0] = 1;
+    pb.updates.num_updates[2] = 1;
+    const std::array<PBUpdate, 2> updates{{{7, 2}, {6, 1}}};
+    std::array<uint32_t, 3> controls{};
+    size_t ms = 0;
+    MixUpdatedVoice(pb, [&](uint32_t addr) {
+        return updates.at((addr - 0xfff8u) / sizeof(PBUpdate));
+    }, [&](uint32_t control) { controls.at(ms++) = control; });
+    Require(controls == std::array<uint32_t, 3>{2, 2, 0x10002}, "stale routing after ax voice update");
+
+    pb.updates.num_updates[1] = 32;
+    ms = 0;
+    size_t reads = 0;
+    MixUpdatedVoice(pb, [&](uint32_t) {
+        ++reads;
+        return PBUpdate{7, 3};
+    }, [&](uint32_t control) { controls.at(ms++) = control; });
+    Require(reads == 1 && ms == 3 && controls[2] == 0x10003, "partially applied an oversized ax update list");
 }
 
 int32_t Wrap32(int64_t value) {
@@ -318,6 +414,11 @@ int main(int argc, char** argv) {
             RunBenchmarks(iterations);
         } else {
             Require(argc == 1, "usage: ax_mix_kernels_tests [--benchmark [iterations]]");
+            TestMonoMix();
+            TestDspMailbox();
+            TestVoiceDepop();
+            TestVoiceUpdates();
+            TestAdpcmSaturation();
             g_random = 0x12345678u;
             TestBackend(kScalar);
             g_random = 0x12345678u;

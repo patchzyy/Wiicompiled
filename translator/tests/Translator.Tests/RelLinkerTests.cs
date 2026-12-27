@@ -67,6 +67,133 @@ public sealed class RelLinkerTests
     }
 
     [Fact]
+    public void SkipsLongGapsAndResetsTheOffsetAtEachSection()
+    {
+        var rel = Load(1, [Blr], new uint[0x4001], relocations:
+        [
+            new(0, R_RVL_NONE, Data, 0xFFFF, 0, 0),
+            new(0, R_PPC_ADDR32, Data, 0x10000, 0, 0x80201234),
+            new(0, R_PPC_ADDR16_LO, Code, 2, 0, 0x80205678)
+        ]);
+        var image = rel.BuildImage(0x80500000);
+        Assert.Equal(0x80201234u, Word(image, CodeOffset + 4 + 0x10000));
+        Assert.Equal(0x4E805678u, Word(image, CodeOffset));
+    }
+
+    [Theory]
+    [InlineData(0x1C, 4u)] // unknown header version
+    [InlineData(0x2C, 7u)] // partial import
+    [InlineData(0x30, 0xFF000000u)] // missing entry section
+    [InlineData(0x34, 4u)] // prolog one past text
+    [InlineData(0x4C, 0x80u)] // reserved section zero
+    [InlineData(0x54, 0x59u)] // text overlaps the section table
+    [InlineData(0x5C, 0u)] // second bss section
+    [InlineData(0x8C, uint.MaxValue)] // bad stream offset
+    [InlineData(0x90, 0x0000CAFFu)] // missing patch section
+    [InlineData(0x90, 0x0000C900u)] // no section selected
+    [InlineData(0x98, 0x00020102u)] // word spills into the next section
+    [InlineData(0x98, 0x00030402u)] // halfword spills into the next section
+    [InlineData(0x98, 0x000001FFu)] // missing symbol section
+    [InlineData(0xA0, 0u)] // no stop record
+    public void InvalidRelocationsAndLayoutsReportTheModule(int offset, uint value)
+    {
+        var bytes = CreateBytes(1, [Blr], [0], 0x20, new RelRelocation(1, R_PPC_ADDR32, Code, 0, Data, 0));
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(offset), value);
+        var error = Assert.Throws<InvalidDataException>(() =>
+            RelFile.Parse("broken.rel", bytes, floating: true).BuildImage(0x80500000));
+        Assert.Contains("broken", error.Message);
+    }
+
+    [Fact]
+    public void RequiresACompleteVersionedHeaderAndStopRecord()
+    {
+        var header = new byte[0x48];
+        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(0x1C), 3);
+        Assert.Throws<InvalidDataException>(() => RelFile.Parse("truncated.rel", header));
+        var bytes = CreateBytes(1, [Blr], [0], 0, new RelRelocation(0, R_PPC_ADDR32, Data, 0, 0, 0));
+        Assert.Throws<InvalidDataException>(() => RelFile.Parse("truncated.rel", bytes[..^1]).BuildImage(0x80500000));
+    }
+
+    [Theory]
+    [InlineData(1u, 0x40u)]
+    [InlineData(2u, 0x48u)]
+    public void OlderModulesEndTheRelocationsBeforeTheImportTable(uint version, uint table)
+    {
+        var bytes = CreateBytes(1, [Blr], [0], 0, new RelRelocation(0, R_PPC_ADDR32, Data, 0, 0, 0x80004000));
+        bytes.AsSpan(0x4C, 32).CopyTo(bytes.AsSpan((int)table));
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x10), table);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x1C), version);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x28), 0xA0);
+        bytes.AsSpan(0x90, 24).CopyTo(bytes.AsSpan(0x88));
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0xA0), 0);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0xA4), 0x88);
+        var image = RelFile.Parse("older.rel", bytes).BuildImage(0x80500000);
+        Assert.Equal(0x80004000u, Word(image, CodeOffset + 4));
+
+        // this import id has the same bytes as a stop record.
+        bytes.AsSpan(0x90, 16).Clear();
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0xA0), 0x0000CB00);
+        var broken = RelFile.Parse("older.rel", bytes);
+        Assert.Contains("unterminated", Assert.Throws<InvalidDataException>(() => broken.BuildImage(0x80500000)).Message);
+    }
+
+    [Fact]
+    public void OneImportCannotUseTheNextImportsStopRecord()
+    {
+        var bytes = CreateBytes(1, [Blr], [0], 0,
+            new RelRelocation(0, R_PPC_ADDR32, Data, 0, 0, 0x80004000),
+            new RelRelocation(1, R_PPC_ADDR32, Data, 0, Code, 0));
+        var secondStream = BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(0x94));
+        bytes.AsSpan(secondStream - 8, 8).Clear();
+        var rel = RelFile.Parse("two.rel", bytes);
+        Assert.Contains("unterminated", Assert.Throws<InvalidDataException>(() => rel.BuildImage(0x80500000)).Message);
+    }
+
+    [Theory]
+    [InlineData(0x800u, 0x20u)]
+    [InlineData(0x20u, 0x800u)]
+    public void HomeRespectsBothModuleAndBssAlignment(uint align, uint bssAlign)
+    {
+        var bytes = CreateBytes(2, [Blr], [0], 0x20, new RelRelocation(2, R_PPC_ADDR32, Data, 0, Bss, 0));
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x40), align);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x44), bssAlign);
+        var module = RelFile.Parse("aligned.rel", bytes, floating: true);
+        var image = RelLinker.Link([(Load(1, [Blr], [0]), null), (module, null)])[1];
+        Assert.Equal(MemoryLayout.RelHomes + 0x800, image.BaseAddress);
+        Assert.Equal(image.BaseAddress + module.BssOffset, Word(image, CodeOffset + 4));
+        Assert.Equal(0u, Word(image, CodeOffset + 4) % bssAlign);
+    }
+
+    [Fact]
+    public void FixedBssAlignmentUsesTheActualLoadAddress()
+    {
+        var bytes = CreateBytes(1, [Blr], [0], 0x20, new RelRelocation(1, R_PPC_ADDR32, Data, 0, Bss, 0));
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x44), 0x800);
+        var module = RelFile.Parse("fixed.rel", bytes);
+        var image = module.BuildImage(0x80500100);
+        Assert.Equal(0x700u, image.Module.BssOffset);
+        Assert.Equal(0x80500800u, Word(image, CodeOffset + 4));
+        Assert.Equal(0x800u, module.BssOffset);
+        Assert.Throws<InvalidDataException>(() => module.BuildImage(0x80500004));
+    }
+
+    [Fact]
+    public void BranchTableAccountsForAlignmentPaddingItIntroduces()
+    {
+        var padding = Load(1, [Blr], [0], bssSize: 0x604000 - 0xA0);
+        var bytes = CreateBytes(2, [Bl, Bl], [0], 0,
+            new RelRelocation(0, R_PPC_REL24, Code, 0, 0, 0x80004000),
+            new RelRelocation(0, R_PPC_REL24, Code, 4, 0, 0x80004400));
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x40), 0x1000);
+        var module = RelFile.Parse("aligned.rel", bytes, floating: true);
+        var caller = RelLinker.Link([(padding, null), (module, null)])[1];
+        Assert.Equal(0x82005000u, caller.BaseAddress);
+        for (uint offset = CodeOffset; offset < CodeOffset + 8; offset += 4)
+            Assert.Equal(MemoryLayout.RelHomes + offset - CodeOffset,
+                SignatureCode.BranchTarget(caller.BaseAddress + offset, Word(caller, offset)));
+    }
+
+    [Fact]
     public void ModuleAtAKnownAddressKeepsTheLayoutOfItsHeapBlock()
     {
         RelRelocation[] relocations = [new(1, R_PPC_ADDR32, Data, 0, Bss, 0)];

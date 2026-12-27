@@ -47,7 +47,9 @@ constexpr uint8_t kStatusUnknownConnection = 0x02;
 constexpr uint8_t kStatusPageTimeout = 0x04;
 constexpr uint8_t kStatusAuthenticationFailure = 0x05;
 constexpr uint8_t kStatusKeyMissing = 0x06;
+constexpr uint8_t kStatusCommandDisallowed = 0x0C;
 constexpr uint8_t kStatusUnsupportedFeature = 0x11;
+constexpr uint8_t kStatusInvalidParameters = 0x12;
 constexpr uint8_t kReasonLocalHostTerminated = 0x16;
 
 // What a Wii's BCM2045 reports (the version makes WUD apply its usual patch).
@@ -134,14 +136,7 @@ void Controller::Close() {
 }
 
 void Controller::ResetState(bool keepStoredKeys) {
-    for (size_t slot = 0; slot < kRemoteSlots; ++slot) {
-        RemoteLink& link = *m_links[slot];
-        // A reset drops the radio links: the remotes lose their connection.
-        if (link.State() == LinkState::Ready) {
-            m_host.OnGuestDisconnect(slot);
-        }
-        link.Reset();
-    }
+    for (auto& link : m_links) link->Reset();
     if (!keepStoredKeys) {
         m_storedKeys.clear();
     }
@@ -152,6 +147,7 @@ void Controller::ResetState(bool keepStoredKeys) {
     m_inquiry = {};
     m_scanEnable = 0;
     m_pageTimeoutSlots = 0x2000;
+    m_defaultPolicy = 0;
     m_inquiryMode = 0;
     m_classOfDevice = {};
     m_localName = {};
@@ -195,6 +191,19 @@ void Controller::QueueEvent(std::vector<uint8_t> event) {
     m_events.push_back(std::move(event));
 }
 
+void Controller::CompleteDisconnection(size_t slot, uint8_t reason) {
+    const uint16_t handle = ConnectionHandle(slot);
+    // the handle can be reused as soon as the guest sees the disconnect
+    DiscardAcl(handle);
+    m_completedPackets[slot] = 0;
+    m_reassembly[slot] = {};
+    m_authPending[slot] = false;
+    std::vector<uint8_t> body = {kStatusSuccess};
+    PutLe16(body, handle);
+    body.push_back(reason);
+    QueueEvent(Event(kEventDisconnectionComplete, body));
+}
+
 void Controller::QueueAcl(uint16_t handle, const std::vector<uint8_t>& l2capFrame) {
     std::vector<uint8_t> packet;
     packet.reserve(4 + l2capFrame.size());
@@ -203,6 +212,13 @@ void Controller::QueueAcl(uint16_t handle, const std::vector<uint8_t>& l2capFram
     PutLe16(packet, static_cast<uint16_t>(l2capFrame.size()));
     packet.insert(packet.end(), l2capFrame.begin(), l2capFrame.end());
     m_acl.push_back(std::move(packet));
+}
+
+void Controller::DiscardAcl(uint16_t handle, uint16_t cid) {
+    std::erase_if(m_acl, [=](const auto& packet) {
+        return (Le16(packet.data()) & 0x0FFF) == handle &&
+               (!cid || (packet.size() >= 8 && Le16(packet.data() + 6) == cid));
+    });
 }
 
 bool Controller::PopEvent(std::vector<uint8_t>& event) {
@@ -291,6 +307,7 @@ void Controller::HandleLinkControl(uint16_t opcode, const uint8_t* p, size_t n, 
         CommandStatus(opcode, kStatusSuccess);
         const int slot = SlotForAddress(addr);
         if (slot >= 0 && m_links[slot]->OnPaged(nowUs)) {
+            m_linkPolicy[slot] = {m_defaultPolicy};
             std::vector<uint8_t> body = {kStatusSuccess};
             PutLe16(body, ConnectionHandle(slot));
             PutAddr(body, addr);
@@ -311,13 +328,7 @@ void Controller::HandleLinkControl(uint16_t opcode, const uint8_t* p, size_t n, 
             return;
         }
         CommandStatus(opcode, kStatusSuccess);
-        std::vector<uint8_t> body = {kStatusSuccess};
-        PutLe16(body, ConnectionHandle(slot));
-        body.push_back(kReasonLocalHostTerminated);
-        QueueEvent(Event(kEventDisconnectionComplete, body));
-        m_completedPackets[slot] = 0;
-        m_reassembly[slot] = {};
-        m_authPending[slot] = false;
+        CompleteDisconnection(slot, kReasonLocalHostTerminated);
         m_links[slot]->OnDisconnected(true, nowUs);
         return;
     }
@@ -343,6 +354,10 @@ void Controller::HandleLinkControl(uint16_t opcode, const uint8_t* p, size_t n, 
         if (n < 7) break;
         const BdAddr addr = ReadAddr(p);
         const uint8_t role = p[6];
+        if (role > 1) {
+            CommandStatus(opcode, kStatusInvalidParameters);
+            return;
+        }
         const int slot = SlotForAddress(addr);
         if (slot < 0 || !m_links[slot]->IsRequesting()) {
             CommandStatus(opcode, kStatusUnknownConnection);
@@ -362,7 +377,8 @@ void Controller::HandleLinkControl(uint16_t opcode, const uint8_t* p, size_t n, 
         QueueEvent(Event(kEventConnectionComplete, body));
         m_completedPackets[slot] = 0;
         m_reassembly[slot] = {};
-        m_links[slot]->OnAccepted(role);
+        m_linkPolicy[slot] = {m_defaultPolicy, role};
+        m_links[slot]->OnAccepted();
         return;
     }
     case 0x000A: { // Reject Connection Request
@@ -595,6 +611,8 @@ void Controller::HandleLinkPolicy(uint16_t opcode, const uint8_t* p, size_t n) {
             return;
         }
         CommandStatus(opcode, kStatusSuccess);
+        m_linkPolicy[slot].sniff = mode == 0x02;
+        m_host.OnSniffInterval(slot, mode == 0x02 ? interval : 0);
         std::vector<uint8_t> body = {kStatusSuccess};
         PutLe16(body, ConnectionHandle(static_cast<size_t>(slot)));
         body.push_back(mode);
@@ -613,19 +631,52 @@ void Controller::HandleLinkPolicy(uint16_t opcode, const uint8_t* p, size_t n) {
     case 0x0004: modeChange(0x00, 0); return;                        // Exit Sniff Mode
     case 0x0005: modeChange(0x03, n >= 4 ? Le16(p + 2) : 0); return; // Park State
     case 0x0006: modeChange(0x00, 0); return;                        // Exit Park State
-    case 0x0009: handleReply({0x00}); return;                        // Role Discovery
+    case 0x0009: // role discovery
+        handleReply({slot < 0 ? uint8_t{} : m_linkPolicy[slot].role});
+        return;
     case 0x000B: { // Switch Role
-        if (n < 7) break;
+        if (n < 7 || p[6] > 1) {
+            CommandStatus(opcode, kStatusInvalidParameters);
+            return;
+        }
+        const int target = SlotForAddress(ReadAddr(p));
+        if (target < 0 || m_links[target]->BasebandState() != RemoteLink::Baseband::Connected) {
+            CommandStatus(opcode, kStatusUnknownConnection);
+            return;
+        }
+        if (m_linkPolicy[target].sniff) {
+            CommandStatus(opcode, kStatusCommandDisallowed);
+            return;
+        }
+        m_linkPolicy[target].role = p[6];
         CommandStatus(opcode, kStatusSuccess);
         std::vector<uint8_t> body = {kStatusSuccess};
         body.insert(body.end(), p, p + 7);
         QueueEvent(Event(kEventRoleChange, body));
         return;
     }
-    case 0x000C: handleReply({0x05, 0x00}); return; // Read Link Policy Settings
-    case 0x000D: handleReply({}); return;           // Write Link Policy Settings
-    case 0x000E: CommandComplete(opcode, {kStatusSuccess, 0x05, 0x00}); return; // Read Default Link Policy
-    case 0x000F: CommandComplete(opcode, {kStatusSuccess}); return;            // Write Default Link Policy
+    case 0x000C: {
+        std::vector<uint8_t> policy;
+        PutLe16(policy, slot < 0 ? 0 : m_linkPolicy[slot].settings);
+        handleReply(policy);
+        return;
+    }
+    case 0x000D:
+        if (n < 4) break;
+        if (slot >= 0) m_linkPolicy[slot].settings = Le16(p + 2);
+        handleReply({});
+        return;
+    case 0x000E: {
+        std::vector<uint8_t> body = {kStatusSuccess};
+        PutLe16(body, m_defaultPolicy);
+        CommandComplete(opcode, body);
+        return;
+    }
+    case 0x000F:
+        if (n < 2) break;
+        m_defaultPolicy = Le16(p);
+        CommandComplete(opcode, {kStatusSuccess});
+        return;
     default:
         UnknownCommand(opcode);
         return;
@@ -839,7 +890,6 @@ void Controller::HandleVendor(uint16_t opcode, const uint8_t* p, size_t n) {
 }
 
 void Controller::ReceiveAcl(const uint8_t* packet, size_t size, uint64_t nowUs) {
-    (void)nowUs;
     if (size < 4) return;
     const uint16_t header = Le16(packet);
     const uint16_t length = Le16(packet + 2);
@@ -863,7 +913,7 @@ void Controller::ReceiveAcl(const uint8_t* packet, size_t size, uint64_t nowUs) 
     if (r.expected != 0 && r.frame.size() >= r.expected) {
         const std::vector<uint8_t> frame(r.frame.begin(), r.frame.begin() + static_cast<std::ptrdiff_t>(r.expected));
         r = {};
-        m_links[slot]->ReceiveL2cap(frame.data(), frame.size());
+        m_links[slot]->ReceiveL2cap(frame.data(), frame.size(), nowUs);
     }
 }
 

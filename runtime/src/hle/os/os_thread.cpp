@@ -268,11 +268,6 @@ extern "C" void OSCreateThread_HLE(CpuContext* ctx)
     // Create the guest fiber
     if (Fiber::GuestFiberManager::IsInitialized()) {
         Fiber::GuestFiberManager::CreateGuestFiber(threadPtr, entryFunc, entryArg, stackTop);
-
-        if (Fiber::GuestFiberManager::GetFiber(threadPtr) != nullptr) {
-            const uint32_t hid2 = cpu->hid2 != 0 ? cpu->hid2 : 0x10000000u;
-            Fiber::GuestFiberManager::GetFiber(threadPtr)->cpuContext.hid2 = hid2;
-        }
     }
     
     // Initialize guest thread structure (matching original SDK behavior)
@@ -443,11 +438,18 @@ extern "C" void OSCancelThread_HLE(CpuContext* ctx)
             const int32_t suspend = static_cast<int32_t>(::Memory::Read32(threadPtr + kThreadSuspendOffset));
             if (suspend < 1) {
                 RemoveThreadFromQueue(threadPtr);
+            } else {
+                // the thread address can be reused while its sleep timer is still armed
+                CancelSleepTimer(threadPtr);
+                ClearOutstandingPark(threadPtr);
             }
         } else if (state == kThreadStateRunning) {
             ::Memory::Write32(kSchedulerReschedCounterAddr, 1);
         } else if (state == kThreadStateWaiting) {
             RemoveThreadFromQueue(threadPtr);
+            if (static_cast<int32_t>(::Memory::Read32(threadPtr + kThreadSuspendOffset)) <= 0) {
+                PropagateMutexOwnerPriority(::Memory::Read32(threadPtr + kThreadMutexOffset));
+            }
         }
 
         TerminateThreadCommon(cpu, threadPtr, false, 0);
@@ -498,7 +500,7 @@ extern "C" void OSJoinThread_HLE(CpuContext* ctx)
                 }
             }
 
-            if (!foundInList && state != kThreadStateMoribund) {
+            if (!foundInList) {
                 OS__RestoreInterrupts(irqState);
                 cpu->gpr[3] = 0;
                 return;

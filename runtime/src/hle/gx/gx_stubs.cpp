@@ -135,6 +135,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXClearBoundingBox, GX__ClearBoundingBox, (), ());
 // ============================================================================
 
 extern "C" void GX__SetDirtyState() {
+    if (IsDisplayListActive()) FlushDisplayListLayout();
     try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write32(gd + 0x5FCu, 0); } catch (...) {}
 }
 PPC_NATIVE_OVERRIDE_VOID(__GXSetDirtyState, GX__SetDirtyState, (), ());

@@ -6,6 +6,8 @@
 #include "perf_stats.h"
 #include "audio_backend.h"
 #include "ax_mix_kernels.h"
+#include "hle/os/os_interrupt.h"
+#include "hle_stubs.h"
 #include "isa/big_endian.h"
 #include "memory.h"
 #include "ppc_runtime.h"
@@ -22,7 +24,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -56,33 +57,24 @@ std::filesystem::path FindDspCoefficientRom() {
 }
 
 bool g_dspInitialized = false;
+uint32_t g_axTaskPtr = 0;
 
 class AXWii {
 public:
-    AXWii() {
-        m_lastMainVolume = 0x8000;
-        m_lastAuxVolumes.fill(0x8000);
-    }
-
     ~AXWii() { ShutdownMixWorker(); }
 
-    void Initialize() {
-        // Every entry point that resets or reconfigures mix state joins the
-        // worker first: the mix owns those members outright while it runs.
-        JoinMix();
-        RefreshMixMemoryMap();
+    void Initialize(uint32_t taskPtr) {
+        InitAram();
         std::lock_guard<std::mutex> lock(m_mutex);
         m_mixWorkerEnabled = RuntimeConfigFile::AudioMixWorkerEnabled(true);
-        g_dspInitialized = true;
         m_mailState = MailState::WaitingForCmdListSize;
         m_cmdListSize = 0;
         m_toDspBusy = false;
-        m_cpuMails.clear();
+        m_mailbox.Reset(taskPtr ? kDspInit : kDspRomReady);
         m_compressorPos = 0;
-        m_deferredResumeCallbacks = 0;
-        // Both layouts are re-derived from the ucode CRC by ConfigureFromTask;
-        // until one arrives, the PB layout is detected per parameter block and
-        // the command layout is probed per command list.
+        m_lastMainVolume = 0x8000;
+        m_lastAuxVolumes.fill(0x8000);
+        // probe the layouts until the task identifies its ucode.
         m_pbLayout = PBLayout::Unknown;
         m_commandLayout = AXCommandLayout::Auto;
         m_ucodeCrc = 0;
@@ -90,7 +82,8 @@ public:
         m_auxInCount = 0;
         m_deferredAux = false;
         LoadResamplingCoefficients();
-        PushMail(kDspInit);
+        ConfigureFromTaskLocked(taskPtr);
+        g_dspInitialized = true;
     }
 
     void Stop() {
@@ -99,19 +92,9 @@ public:
         m_mailState = MailState::WaitingForCmdListSize;
         m_cmdListSize = 0;
         m_toDspBusy = false;
-        m_cpuMails.clear();
-        m_lastCpuMail = 0;
+        m_mailbox.Reset();
         m_compressorPos = 0;
-        m_deferredResumeCallbacks = 0;
         m_ucodeCrc = 0;
-    }
-
-    void ConfigureFromTask(uint32_t taskPtr) {
-        // ConfigureFromTaskLocked rewrites the ucode CRC and the PB/command
-        // layouts, all of which the mix reads.
-        JoinMix();
-        std::lock_guard<std::mutex> lock(m_mutex);
-        ConfigureFromTaskLocked(taskPtr);
     }
 
     bool MixBusy() {
@@ -154,24 +137,6 @@ public:
         m_toDspBusy = false;
     }
 
-    void QueueResumeCallback() {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        ++m_deferredResumeCallbacks;
-    }
-
-    void ServiceDeferredCallbacks() {
-        while (true) {
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (m_deferredResumeCallbacks == 0) {
-                    return;
-                }
-                --m_deferredResumeCallbacks;
-            }
-            InvokeAxTaskCallback(0x2cu, false);
-        }
-    }
-
     uint32_t CheckMailToDSP() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_toDspBusy ? 1u : 0u;
@@ -179,23 +144,24 @@ public:
 
     uint32_t CheckMailFromDSP() const {
         std::lock_guard<std::mutex> lock(m_mutex);
-        return m_cpuMails.empty() ? 0u : 1u;
+        return m_mailbox.pending.empty() ? 0u : 1u;
+    }
+
+    bool HasTaskMail() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_mailbox.HasTaskMail();
     }
 
     uint32_t ReadMailFromDSP() {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_cpuMails.empty()) {
-            return m_lastCpuMail & 0x7fffffffu;
-        }
-        m_lastCpuMail = m_cpuMails.front();
-        m_cpuMails.pop_front();
-        return m_lastCpuMail;
+        return m_mailbox.Read();
     }
 
 private:
     // What DispatchCommandList has to know about a command list before it is
     // allowed to leave the guest thread.
     struct CommandListScan {
+        uint32_t completeWords = 0;
         uint32_t outputCommands = 0;
         uint32_t auxInputCount = 0;
         // Three blocks per MIX_AUX* (x3) plus four per UPL_AUX* (x2) = 17.
@@ -210,7 +176,7 @@ private:
     enum Cmd : uint16_t {
         CMD_SETUP = 0x00,
         CMD_ADD_TO_LR = 0x01,
-        CMD_SUB_TO_LR = 0x02,
+        CMD_SUB_ADD_TO_LR = 0x02,
         CMD_ADD_SUB_TO_LR = 0x03,
         CMD_PROCESS = 0x04,
         CMD_MIX_AUXA = 0x05,
@@ -256,7 +222,7 @@ private:
     }
 
     void PushMail(uint32_t mail) {
-        m_cpuMails.push_back(mail);
+        m_mailbox.pending.push_back(mail);
     }
 
     void HandleMail(uint32_t mail) {
@@ -273,12 +239,10 @@ private:
             // The previous mix owns m_cmdList, the mix buses and the PB chain
             // until it finishes. In practice this join is free
             JoinMix();
-            CopyCmdList(mail, m_cmdListSize);
+            CopyCmdList(mail);
             DispatchCommandList();
             m_cmdListSize = 0;
-            //  yield mail and the deferred resume callback are still raised synchronously at mail time,
             PushMail(kDspYield);
-            ++m_deferredResumeCallbacks;
             m_mailState = MailState::WaitingForNextTask;
             break;
         case MailState::WaitingForNextTask:
@@ -293,37 +257,22 @@ private:
     }
 
     void HandleTaskMail(uint32_t mail) {
-        switch (mail) {
-        case kMailResume:
-            PushMail(kDspResume);
-            m_mailState = MailState::WaitingForCmdListSize;
-            break;
-        case kMailNewUCode:
-        case kMailContinue:
-            m_mailState = MailState::WaitingForCmdListSize;
-            break;
-        case kMailReset:
-            PushMail(kDspDone);
-            m_mailState = MailState::WaitingForCmdListSize;
-            break;
-        default:
-            m_mailState = MailState::WaitingForCmdListSize;
-            break;
-        }
+        m_mailbox.HandleTaskMail(mail);
+        m_mailState = MailState::WaitingForCmdListSize;
     }
 
-    void CopyCmdList(uint32_t addr, uint32_t sizeWords) {
-        if (sizeWords > m_cmdList.size()) {
+    void CopyCmdList(uint32_t addr) {
+        if (m_cmdListSize > m_cmdList.size()) {
             // Truncating a command list drops whole commands
             if (!m_loggedCmdListTruncated.exchange(true, std::memory_order_relaxed)) {
                 RT_LOGF(RT_TAG_AUDIO,
                              "command list of %u words exceeds the %zu-word buffer; truncating\n",
-                             sizeWords, m_cmdList.size());
+                             m_cmdListSize, m_cmdList.size());
                 std::fflush(stderr);
             }
-            sizeWords = static_cast<uint32_t>(m_cmdList.size());
+            m_cmdListSize = static_cast<uint32_t>(m_cmdList.size());
         }
-        for (uint32_t i = 0; i < sizeWords; ++i) {
+        for (uint32_t i = 0; i < m_cmdListSize; ++i) {
             m_cmdList[i] = Memory::Read16(addr + i * 2);
         }
     }
@@ -343,7 +292,10 @@ private:
         }
 
         CommandListScan scan{};
-        ScanCommandList(layout, &scan);
+        if (!ScanCommandList(layout, &scan) && scan.completeWords < m_cmdListSize) {
+            ReportInvalidCommand(m_cmdList[scan.completeWords], scan.completeWords);
+            m_cmdListSize = scan.completeWords;
+        }
         for (uint32_t i = 0; i < scan.outputCommands; ++i) {
             PushMail(kDspSync);
         }
@@ -398,6 +350,7 @@ private:
         };
 
         while (!end) {
+            if (scan) scan->completeWords = idx;
             if (!CanReadWords(idx, 1)) {
                 return false;
             }
@@ -420,7 +373,7 @@ private:
             switch (decoded.cmd) {
             case CMD_SETUP:
             case CMD_ADD_TO_LR:
-            case CMD_SUB_TO_LR:
+            case CMD_SUB_ADD_TO_LR:
             case CMD_ADD_SUB_TO_LR:
                 if (!skip(2)) return false;
                 break;
@@ -488,9 +441,9 @@ private:
                 SetupProcessing(addr);
                 break;
             case CMD_ADD_TO_LR:
-            case CMD_SUB_TO_LR:
+            case CMD_SUB_ADD_TO_LR:
                 addr = ReadAddress(idx);
-                AddToLR(addr, decoded.cmd == CMD_SUB_TO_LR);
+                AddToLR(addr, decoded.cmd == CMD_SUB_ADD_TO_LR);
                 break;
             case CMD_ADD_SUB_TO_LR:
                 addr = ReadAddress(idx);
@@ -547,19 +500,19 @@ private:
                 end = true;
                 break;
             default:
-                ReportUnknownCommand(cmd, idx - 1);
+                ReportInvalidCommand(cmd, idx - 1);
                 end = true;
                 break;
             }
         }
     }
 
-    void ReportUnknownCommand(uint16_t cmd, uint32_t word) {
+    void ReportInvalidCommand(uint16_t cmd, uint32_t word) {
         if (m_loggedUnknownCommand.exchange(true, std::memory_order_relaxed)) {
             return;
         }
         RT_LOGF(RT_TAG_AUDIO,
-                     "unknown AX command 0x%04X at word %u; abandoning the command list\n",
+                     "unknown or incomplete AX command 0x%04X at word %u; abandoning the command list\n",
                      cmd, word);
         std::fflush(stderr);
     }
@@ -595,29 +548,27 @@ private:
             } else {
                 const int32_t start = static_cast<int32_t>(value);
                 for (int j = 0; j < count; ++j) {
-                    buffers[i][j] = start + j * delta;
+                    buffers[i][j] = AxMixKernels::AddWrap32(start, static_cast<uint32_t>(j * delta));
                 }
             }
         }
     }
 
-    void AddToLR(uint32_t addr, bool neg) {
+    void AddToLR(uint32_t addr, bool subtractLeft) {
         for (uint32_t i = 0; i < kAxSamplesPerFrame; ++i) {
-            int32_t value = static_cast<int32_t>(MixRead32(addr + i * 4));
-            if (neg) {
-                value = -value;
-            }
-            m_bus[kBusMainL][i] += value;
-            m_bus[kBusMainR][i] += value;
+            AxMixKernels::MixMonoToLR(m_bus[kBusMainL][i], m_bus[kBusMainR][i],
+                                      MixRead32(addr + i * 4), subtractLeft);
         }
     }
 
     void AddSubToLR(uint32_t addr) {
         for (uint32_t i = 0; i < kAxSamplesPerFrame; ++i) {
-            m_bus[kBusMainL][i] += static_cast<int32_t>(MixRead32(addr + i * 4));
+            auto& left = m_bus[kBusMainL][i];
+            left = AxMixKernels::AddWrap32(left, MixRead32(addr + i * 4));
         }
         for (uint32_t i = 0; i < kAxSamplesPerFrame; ++i) {
-            m_bus[kBusMainR][i] -= static_cast<int32_t>(MixRead32(addr + (kAxSamplesPerFrame + i) * 4));
+            auto& right = m_bus[kBusMainR][i];
+            right = AxMixKernels::AddWrap32(right, 0u - MixRead32(addr + (kAxSamplesPerFrame + i) * 4));
         }
     }
 
@@ -661,15 +612,15 @@ private:
             AXPBWii pb{};
             ReadPB(pbAddr, pb);
             AXBuffers buffers = MixBuffers();
-            const AXMixControl control = ConvertMixerControl(Hilo(pb.mixer_control_hi, pb.mixer_control_lo));
             if (oldAxLayout && (pb.updates.num_updates[0] | pb.updates.num_updates[1] | pb.updates.num_updates[2]) != 0) {
-                const auto updates = LoadPBUpdates(pb);
-                for (uint32_t ms = 0; ms < 3; ++ms) {
-                    ApplyPBUpdatesForMs(pb, updates, ms);
-                    ProcessVoice(pb, buffers, 32, control, BaseCoefficients(), newFilter);
+                MixUpdatedVoice(pb, [](uint32_t addr) {
+                    return PBUpdate{MixRead16(addr), MixRead16(addr + 2)};
+                }, [&](uint32_t control) {
+                    ProcessVoice(pb, buffers, 32, ConvertMixerControl(control), BaseCoefficients(), newFilter);
                     AdvanceBuffers(buffers, 32, 6);
-                }
+                });
             } else {
+                const AXMixControl control = ConvertMixerControl(Hilo(pb.mixer_control_hi, pb.mixer_control_lo));
                 ProcessVoice(pb, buffers, kAxSamplesPerFrame, control, BaseCoefficients(), newFilter);
             }
             WritePB(pbAddr, pb);
@@ -698,10 +649,9 @@ private:
     }
 
     void LoadResamplingCoefficients() {
-        if (m_triedLoadCoeffs) {
+        if (m_hasCoeffs) {
             return;
         }
-        m_triedLoadCoeffs = true;
 
         const auto path = FindDspCoefficientRom();
         std::ifstream stream(path, std::ios::binary | std::ios::ate);
@@ -721,35 +671,6 @@ private:
             m_coeffs[i] = static_cast<int16_t>(word);
         }
         m_hasCoeffs = true;
-    }
-
-    static std::array<PBUpdate, 32> LoadPBUpdates(const AXPBWii& pb) {
-        std::array<PBUpdate, 32> updates{};
-        const uint32_t addr = Hilo(pb.updates.data_hi, pb.updates.data_lo);
-        if (addr == 0) {
-            return updates;
-        }
-        for (size_t i = 0; i < updates.size(); ++i) {
-            updates[i].pb_offset = MixRead16(addr + static_cast<uint32_t>(i * sizeof(PBUpdate)));
-            updates[i].new_value = MixRead16(addr + static_cast<uint32_t>(i * sizeof(PBUpdate) + sizeof(uint16_t)));
-        }
-        return updates;
-    }
-
-    void ApplyPBUpdatesForMs(AXPBWii& pb, const std::array<PBUpdate, 32>& updates, uint32_t ms) {
-        uint32_t start = 0;
-        for (uint32_t i = 0; i < ms; ++i) {
-            start += pb.updates.num_updates[i];
-        }
-        const uint32_t count = pb.updates.num_updates[ms];
-        uint16_t* words = reinterpret_cast<uint16_t*>(&pb);
-        constexpr uint32_t wordCount = sizeof(AXPBWii) / sizeof(uint16_t);
-        for (uint32_t i = start; i < start + count && i < updates.size(); ++i) {
-            if (updates[i].pb_offset >= wordCount) {
-                continue;
-            }
-            words[updates[i].pb_offset] = updates[i].new_value;
-        }
     }
 
     static void AdvanceBuffers(AXBuffers& buffers, uint32_t regular, uint32_t wiimote) {
@@ -1002,7 +923,7 @@ private:
 
     void ProcessVoice(AXPBWii& pb, const AXBuffers& buffers, uint32_t count, AXMixControl control,
                       const int16_t* coeffs, bool newFilter) {
-        if (pb.running != 1) {
+        if (!BeginVoiceMix(pb)) {
             return;
         }
         Accelerator accel;
@@ -1410,14 +1331,11 @@ private:
     bool m_toDspBusy = false;
     uint32_t m_cmdListSize = 0;
     std::array<uint16_t, 512> m_cmdList{};
-    std::deque<uint32_t> m_cpuMails;
-    uint32_t m_lastCpuMail = 0;
+    DspMailbox m_mailbox;
     uint32_t m_compressorPos = 0;
-    uint32_t m_deferredResumeCallbacks = 0;
     uint32_t m_ucodeCrc = 0;
     PBLayout m_pbLayout = PBLayout::Unknown;
     AXCommandLayout m_commandLayout = AXCommandLayout::Auto;
-    bool m_triedLoadCoeffs = false;
     bool m_hasCoeffs = false;
     std::array<int16_t, 0x800> m_coeffs{};
     // Indexed by AxBus. The wiimote buses live in their own array because they
@@ -1457,15 +1375,26 @@ AXWii& Instance() {
     return ax;
 }
 
+void SetCurrentTask(uint32_t task) {
+    // translated sdk code also reads the single-task list.
+    g_axTaskPtr = task;
+    Memory::TryWrite32(GUEST_ADDRESS(__DSP_curr_task), task);
+    Memory::TryWrite32(GUEST_ADDRESS(__DSP_first_task), task);
+    Memory::TryWrite32(GUEST_ADDRESS(__DSP_last_task), task);
+}
+
 } // namespace
 
 void Init() {
-    InitAram();
-    Instance().Initialize();
+    Instance().Initialize(0);
+    SetCurrentTask(0);
+    Memory::TryWrite32(GUEST_ADDRESS(__DSP_tmp_task), 0);
 }
 
 void Stop() {
     Instance().Stop();
+    SetCurrentTask(0);
+    g_dspInitialized = false;
 }
 
 uint32_t CheckInit() {
@@ -1473,14 +1402,14 @@ uint32_t CheckInit() {
 }
 
 void BootTask(uint32_t taskPtr) {
-    Init();
-    Instance().ConfigureFromTask(taskPtr);
-    g_axTaskPtr = taskPtr;
-    Memory::Write32(taskPtr + 0x00u, 1);
+    if (!taskPtr) return;
+    Instance().Initialize(taskPtr);
+    SetCurrentTask(taskPtr);
+    Memory::Write32(taskPtr, 0);
     Memory::Write32(taskPtr + 0x08u, 1);
     Memory::Write32(taskPtr + 0x38u, 0);
     Memory::Write32(taskPtr + 0x3cu, 0);
-    InvokeAxTaskCallback(0x28u, true);
+    ServiceDeferredCallbacks();
 }
 
 void AddTask(uint32_t taskPtr) {
@@ -1510,16 +1439,33 @@ uint32_t ReadMailFromDSP() {
 }
 
 uint32_t AssertTask(uint32_t taskPtr) {
-    if (taskPtr != 0) {
-        g_axTaskPtr = taskPtr;
-        Memory::Write32(taskPtr, 1);
-        Instance().QueueResumeCallback();
-    }
-    return taskPtr;
+    // the sole active task already resumes on its next yield.
+    return taskPtr == g_axTaskPtr ? taskPtr : 0;
+}
+
+bool HasDeferredCallbacks() {
+    return g_axTaskPtr && Instance().HasTaskMail() && OS_HLE_InterruptsEnabled() &&
+           !OS_HLE_InterruptMasked(kInterruptMaskDspDsp);
 }
 
 void ServiceDeferredCallbacks() {
-    Instance().ServiceDeferredCallbacks();
+    const uint32_t task = g_axTaskPtr;
+    while (task == g_axTaskPtr && HasDeferredCallbacks()) {
+        const uint32_t mail = ReadMailFromDSP();
+        const uint32_t flags = mail == kDspYield ? Memory::Read32(task + 8) : 0;
+        const DspCallback callback = TaskCallbackForMail(mail, flags);
+        if (callback == DspCallback::None) return;
+        if (mail == kDspInit || mail == kDspResume) Memory::Write32(task, 1);
+        InvokeAxTaskCallback(task, callback);
+        if (callback == DspCallback::Done && task == g_axTaskPtr) {
+            SendMailToDSP(kMailReset);
+            Memory::Write32(task + 8, 0);
+            Memory::Write32(task, 3);
+            SetCurrentTask(0);
+        }
+        // a resume callback can submit another mix. leave its mail for the next poll.
+        if (callback != DspCallback::Request || MixWorkerBusy()) return;
+    }
 }
 
 void InitAram() {

@@ -4,6 +4,7 @@
 #include "hle_stubs.h"
 #include "host_context.h"
 #include "guest_callback_state.h"
+#include "hle/os/os_context.h"
 #include "runtime_log.h"
 
 extern "C" void OSExitThread_HLE(CpuContext* ctx);
@@ -436,7 +437,7 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
         it->second.state = ThreadState::RUNNING;
 
         if (cpu) {
-            targetContext = it->second.cpuContext;
+            OsHleInternal::RestoreThreadContext(targetContext, it->second.cpuContext, *cpu);
             haveTargetContext = true;
         }
     }
@@ -463,7 +464,7 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
     SwitchKeepingAmbientContext(fiberHandle);
 
     if (fromScratch) {
-        *threadFile = interruptedFile;
+        OsHleInternal::RestoreThreadContext(*threadFile, interruptedFile, *threadFile);
     }
 
     // When we return here, the fiber that issued SwitchToThread has resumed.
@@ -491,7 +492,7 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
             auto it = s_fibers.find(previousThread);
             if (it != s_fibers.end()) {
                 if (cpu) {
-                    *cpu = it->second.cpuContext;
+                    OsHleInternal::RestoreThreadContext(*cpu, it->second.cpuContext, *threadFile);
                     MkwApplyHostNiMode(cpu->fpscr);
                 }
                 it->second.state = ThreadState::RUNNING;
@@ -499,7 +500,7 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
             s_currentGuestThread = previousThread;
         } else {
             if (cpu && haveCallerContext) {
-                *cpu = callerContext;
+                OsHleInternal::RestoreThreadContext(*cpu, callerContext, *threadFile);
                 MkwApplyHostNiMode(cpu->fpscr);
             }
             s_currentGuestThread = 0;
@@ -528,9 +529,9 @@ void GuestFiberManager::SwitchToScheduler() {
 
     SwitchKeepingAmbientContext(s_schedulerFiber);
 
-    *threadFile = savedThreadFile;
+    OsHleInternal::RestoreThreadContext(*threadFile, savedThreadFile, *threadFile);
     if (cpu) {
-        *cpu = savedContext;
+        OsHleInternal::RestoreThreadContext(*cpu, savedContext, *threadFile);
         MkwApplyHostNiMode(cpu->fpscr);
     }
     s_currentGuestThread = previousThread;

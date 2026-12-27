@@ -1,49 +1,29 @@
 #include "hle_stubs.h"
 
 #include "console_identity.h"
-#include "sc_serial_contract.h"
-#include <cstdlib>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
+#include "game_info.h"
 #include "memory.h"
 #include "runtime_config.h"
-#include "aurora_events.h"
 #include "runtime_log.h"
+#include "sc_serial_contract.h"
+#include "sc_settings.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string>
 
 namespace {
 
-// Use the SDK's own value tables, including its unknown-region result.
-uint32_t LookupProductRegion(uint32_t table, uint32_t stride, uint32_t count,
-                             const std::string& value) {
-    for (uint32_t index = 0; index < count; ++index) {
-        const uint32_t entry = table + index * stride;
-        if (!Memory::Contains(entry, stride)) {
-            break;
-        }
-        const auto* bytes = static_cast<const uint8_t*>(Memory::GetPointer(entry, stride));
-        if (bytes[0] == 0xFF) {
-            break;
-        }
-        if (value.size() < stride - 1 &&
-            std::memcmp(bytes + 1, value.c_str(), value.size() + 1) == 0) {
-            return bytes[0];
-        }
-    }
-    return 0xFFFFFFFFu;
+const uint8_t* ReadRegionEntry(uint32_t address, uint32_t size) {
+    return Memory::Contains(address, size) ? Memory::GetPointer(address, size) : nullptr;
 }
 
 } // namespace
 
-// SCCheckStatus is polled in OSInit's busy loop (while(SCCheckStatus()==1) waits on async SYSCONF
-// load via NAND IPC); we have no async IPC callbacks, so return 0 (SUCCESS) immediately.
-
-// SCCheckStatus()
-// Returns: 0 = success, 1 = busy, 2 = error
+// let os init finish without waiting for the asynchronous sysconf load.
 extern "C" uint32_t SCCheckStatus_HLE()
 {
-    // Return 0 (success) immediately to avoid infinite busy-wait in OSInit
     return 0;
 }
 
@@ -58,14 +38,9 @@ extern "C" uint32_t SCGetAspectRatio_HLE()
 
 PPC_NATIVE_OVERRIDE(SCGetAspectRatio, SCGetAspectRatio_HLE, uint32_t, (), ());
 
-// SCGetEuRgb60Mode()
-// Returns: 0 = PAL50, 1 = PAL60/RGB60
 extern "C" uint32_t SCGetEuRgb60Mode_HLE()
 {
-    // Default to PAL60 so PAL builds do not fall back to the half-rate PAL50
-    // sync path on modern displays. Actual texture/cache correctness is handled
-    // elsewhere; this only exposes the intended SYSCONF setting.
-    return 1;
+    return RuntimeSc::EuRgb60Mode(kGame.RegionLetter());
 }
 
 PPC_NATIVE_OVERRIDE(SCGetEuRgb60Mode, SCGetEuRgb60Mode_HLE, uint32_t, (), ());
@@ -74,8 +49,10 @@ PPC_NATIVE_OVERRIDE(SCGetEuRgb60Mode, SCGetEuRgb60Mode_HLE, uint32_t, (), ());
 
 extern "C" uint32_t SCGetProductArea_HLE()
 {
-    return LookupProductRegion(GUEST_ADDRESS(SC::sProductAreaTable), 5, 13,
-                               RuntimeConsoleIdentity::Current().area);
+    const auto table = GUEST_ADDRESS(SC::sProductAreaTable);
+    const auto& area = RuntimeConsoleIdentity::Current().area;
+    if (!IsGuestSymbolKnown(table)) return RuntimeSc::kProductArea.WithoutTable(area);
+    return RuntimeSc::kProductArea.Lookup(table, area, ReadRegionEntry);
 }
 
 PPC_NATIVE_OVERRIDE(SCGetProductArea, SCGetProductArea_HLE, uint32_t, (), ());
@@ -108,17 +85,15 @@ PPC_NATIVE_OVERRIDE(SCGetProductSN, SCGetProductSN_HLE, uint32_t, (uint32_t seri
 
 extern "C" uint32_t SCGetProductGameRegion_HLE()
 {
-    return LookupProductRegion(GUEST_ADDRESS(SC::sProductGameRegionTable), 4, 4,
-                               RuntimeConsoleIdentity::Current().gameRegion);
+    const auto table = GUEST_ADDRESS(SC::sProductGameRegionTable);
+    const auto& region = RuntimeConsoleIdentity::Current().gameRegion;
+    if (!IsGuestSymbolKnown(table)) return RuntimeSc::kProductGameRegion.WithoutTable(region);
+    return RuntimeSc::kProductGameRegion.Lookup(table, region, ReadRegionEntry);
 }
 
 PPC_NATIVE_OVERRIDE(SCGetProductGameRegion, SCGetProductGameRegion_HLE, uint32_t, (), ());
 
-// these stubs make the game think all titles are installed; otherwise one that installs its own
-// channel, like Mario Kart Wii, reports error code 5.
-
-// OS__IsTitleInstalled(titleIdHi, titleIdLo)
-// Returns: 1 = installed, 0 = not installed
+// report channels as installed so games skip the system installer.
 extern "C" uint32_t OS__IsTitleInstalled(uint32_t titleIdHi, uint32_t titleIdLo)
 {
     RT_LOGF(RT_TAG_HLE, "CINS: OSIsTitleInstalled(0x%08X%08X) -> 1 (stubbed as installed)\n",
@@ -128,17 +103,13 @@ extern "C" uint32_t OS__IsTitleInstalled(uint32_t titleIdHi, uint32_t titleIdLo)
 
 PPC_NATIVE_OVERRIDE(OSIsTitleInstalled, OS__IsTitleInstalled, uint32_t, (uint32_t titleIdHi, uint32_t titleIdLo), (titleIdHi, titleIdLo));
 
-// OS__CheckInstall(requiredBlocks, titleIdHi, titleIdLo, outFlagsPtr): returns 0 with
-// outFlagsPtr = 0x3 (bit0 has data, bit1 has update; bit2 would be needs-blocks) i.e. fully installed.
-extern "C" uint32_t OS__CheckInstall(uint32_t requiredBlocks, uint32_t titleIdHi, 
-                                      uint32_t titleIdLo, uint32_t outFlagsPtr)
+extern "C" int32_t OS__CheckInstall(uint32_t channels, uint32_t blocks, uint32_t inodes, uint32_t answer)
 {
-    RT_LOGF(RT_TAG_HLE, "OS__CheckInstall(blocks=%u, 0x%08X%08X) -> success (stubbed)\n",
-            requiredBlocks, titleIdHi, titleIdLo);
-    if (outFlagsPtr != 0) {
-        Memory::Write32(outFlagsPtr, 0x3); // has data + has update = fully installed
-    }
-    return 0; // Success
+    RT_LOGF(RT_TAG_HLE, "OS__CheckInstall(channels=%u, blocks=%u, inodes=%u) -> success (stubbed)\n",
+            channels, blocks, inodes);
+    return RuntimeSc::ReportInstallSpace(answer, Memory::Write32);
 }
 
-PPC_NATIVE_OVERRIDE(OSCheckInstall, OS__CheckInstall, uint32_t, (uint32_t requiredBlocks, uint32_t titleIdHi, uint32_t titleIdLo, uint32_t outFlagsPtr), (requiredBlocks, titleIdHi, titleIdLo, outFlagsPtr));
+PPC_NATIVE_OVERRIDE(OSCheckInstall, OS__CheckInstall, int32_t,
+    (uint32_t channels, uint32_t blocks, uint32_t inodes, uint32_t answer),
+    (channels, blocks, inodes, answer));

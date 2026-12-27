@@ -53,6 +53,27 @@ public class FloatingLifterTests
     }
 
     [Theory]
+    [InlineData(583, "PPC_Mffs")]
+    [InlineData(711, "PPC_Mtfsf")]
+    [InlineData(134, "PPC_Mtfsfi")]
+    [InlineData(38, "PPC_Mtfsb1")]
+    [InlineData(70, "PPC_Mtfsb0")]
+    public void DottedFpscrMovesRecordTheUpdatedSummary(int xo, string helper)
+    {
+        var ins = PpcDecoder.Decode(0x80000000, (63u << 26) | ((uint)xo << 1) | 1u);
+        var ir = Assert.Single(new PpcLifter().Lift(new[] { ins })).Ir;
+        Assert.Collection(ir,
+            first => Assert.Equal(helper, Assert.IsType<IrCall>(first).Target),
+            second =>
+            {
+                var record = Assert.IsType<IrCall>(second);
+                Assert.Equal("PPC_RecordFpscr", record.Target);
+                Assert.Equal("cr", record.Destination);
+                Assert.Equal("cr", Assert.Single(record.Arguments).RegisterName);
+            });
+    }
+
+    [Theory]
     [InlineData("fadd", "add")]
     [InlineData("fsub", "sub")]
     [InlineData("fmul", "mul")]

@@ -26,10 +26,14 @@ constexpr uint32_t kSectionTable = 0x10u;
 constexpr uint32_t kName = 0x14u;
 constexpr uint32_t kVersion = 0x1Cu;
 constexpr uint32_t kBssSize = 0x20u;
+constexpr uint32_t kRelocations = 0x24u;
+constexpr uint32_t kImports = 0x28u;
+constexpr uint32_t kImportSize = 0x2Cu;
 constexpr uint32_t kEntrySections = 0x30u;  // prolog, epilog and unresolved, a byte each
 constexpr uint32_t kBssSection = 0x33u;
 constexpr uint32_t kEntryPoints = 0x34u;
 constexpr uint32_t kAlign = 0x40u;
+constexpr uint32_t kBssAlign = 0x44u;
 constexpr uint32_t kFixSize = 0x48u;
 
 void Rebase(uint32_t address, uint32_t base) { Memory::Write32(address, base + Memory::Read32(address)); }
@@ -51,18 +55,44 @@ const RelModule& FindModule(uint32_t header) {
     Fail(header, "which is not listed under rels in recomp.yml.");
 }
 
-constexpr uint32_t kRsoHeader = 0x58;
-
-uint8_t* RsoRange(uint32_t base, uint32_t offset, uint32_t size) {
+uint8_t* ModuleRange(uint32_t base, uint32_t offset, uint32_t size) {
     if (!base || offset > UINT32_MAX - base || size > UINT32_MAX - (base + offset) ||
         !Memory::Contains(base + offset, size)) {
-        throw std::runtime_error("RSO range outside guest memory.");
+        throw std::runtime_error("Module range outside guest memory.");
     }
     return Memory::GetPointer(base + offset, size);
 }
 
+uint32_t SectionTableEnd(const RelModule& module) {
+    const uint32_t table = BigEndian::Read32(module.image + kSectionTable);
+    const uint32_t count = BigEndian::Read32(module.image + kSectionCount);
+    const uint32_t size = module.bss - module.home;
+    if (table < kAlign || table > size || count > (size - table) / 8)
+        throw std::runtime_error("Invalid REL section table.");
+    return table + count * 8;
+}
+
+void RebaseImports(const RelModule& module, uint32_t header, uint32_t delta, bool fixed) {
+    // the whole import table survives a fixed link, even when the last streams do not.
+    const uint32_t size = BigEndian::Read32(module.image + kImportSize);
+    if (!size) return;
+    if (size % 8) Fail(header, "with a partial import entry.");
+    auto* imports = ModuleRange(header, BigEndian::Read32(module.image + kImports), size);
+    for (uint32_t pos = 0; pos < size; pos += 8) {
+        const uint32_t id = BigEndian::Read32(imports + pos);
+        if (fixed && (id == 0 || id == module.id)) {
+            Memory::Write32(header + kImportSize, pos);
+            fixed = false;
+        }
+        auto* offset = imports + pos + 4;
+        BigEndian::Write32(offset, BigEndian::Read32(offset) + delta);
+    }
+}
+
+constexpr uint32_t kRsoHeader = 0x58;
+
 const RelModule& FindRso(uint32_t header) {
-    const auto* raw = RsoRange(header, 0, kRsoHeader);
+    const auto* raw = ModuleRange(header, 0, kRsoHeader);
     const uint32_t count = BigEndian::Read32(raw + 8);
     const uint32_t table = BigEndian::Read32(raw + 0x0C);
     const RelModule* match = nullptr;
@@ -72,9 +102,9 @@ const RelModule& FindRso(uint32_t header) {
         const uint32_t size = module.bss - module.home;
         if (table < kRsoHeader || table > size || !count || count > (size - table) / 8 ||
             std::memcmp(raw + 8, module.image + 8, kRsoHeader - 8) != 0 ||
-            std::memcmp(RsoRange(header, table, count * 8), module.image + table, count * 8) != 0) continue;
+            std::memcmp(ModuleRange(header, table, count * 8), module.image + table, count * 8) != 0) continue;
         if (module.rsoSize < kRsoHeader) continue;
-        const auto* file = RsoRange(header, 0, module.rsoSize);
+        const auto* file = ModuleRange(header, 0, module.rsoSize);
         uint32_t id = 2166136261u;
         for (uint32_t i = 8; i < module.rsoSize; ++i) id = (id ^ file[i]) * 16777619u;
         if (id != module.id) continue;
@@ -96,8 +126,8 @@ extern "C" uint32_t RSOLocateObject_HLE(uint32_t header, uint32_t bss, uint32_t 
     const uint32_t imageSize = module.bss - module.home;
     const uint32_t bssSize = word(0x1C);
     if (bssSize != module.end - module.bss) throw std::runtime_error("Invalid RSO bss size.");
-    auto* home = RsoRange(module.home, 0, module.end - module.home);
-    auto* guestBss = mode < 2 && bssSize ? RsoRange(bss, 0, bssSize) : nullptr;
+    auto* home = ModuleRange(module.home, 0, module.end - module.home);
+    auto* guestBss = mode < 2 && bssSize ? ModuleRange(bss, 0, bssSize) : nullptr;
 
     // metadata stays in the original allocation for the guest's cross-module linker.
     const auto records = [&](uint32_t field, uint32_t stride) -> std::span<uint8_t> {
@@ -106,7 +136,7 @@ extern "C" uint32_t RSOLocateObject_HLE(uint32_t header, uint32_t bss, uint32_t 
         if (!size) return {};
         if (offset < table + count * 8 || size % stride || offset > module.rsoSize || size > module.rsoSize - offset)
             throw std::runtime_error("Invalid RSO table.");
-        return {RsoRange(header, offset, size), size};
+        return {ModuleRange(header, offset, size), size};
     };
     records(0x10, 1);
     records(0x40, 16);
@@ -115,7 +145,8 @@ extern "C" uint32_t RSOLocateObject_HLE(uint32_t header, uint32_t bss, uint32_t 
     const auto imports = records(0x4C, 12);
     constexpr uint32_t pointers[] = {0x0C, 0x10, 0x30, 0x38, 0x40, 0x48, 0x4C, 0x54};
     for (uint32_t field : pointers) {
-        if (word(field)) RsoRange(header, word(field), 1);
+        // an empty table can start exactly at the end of the mapped file.
+        if (word(field) > module.rsoSize) throw std::runtime_error("Invalid RSO table offset.");
     }
     for (uint32_t i = 1; i < count; ++i) {
         const uint32_t offset = word(table + i * 8);
@@ -140,7 +171,10 @@ extern "C" uint32_t RSOLocateObject_HLE(uint32_t header, uint32_t bss, uint32_t 
         for (size_t pos = 0; pos < relocations.size(); pos += 12) {
             const uint32_t offset = BigEndian::Read32(relocations.data() + pos);
             const uint8_t type = relocations[pos + 7];
-            if (offset >= imageSize || (type && !inSection(offset, type >= 3 && type <= 6 ? 2 : 4)))
+            if (!type) continue;  // r_ppc_none has no patch target
+            // sda21 can point to any byte in the instruction.
+            const uint32_t patch = type == 109 ? offset & ~3u : offset;
+            if (!inSection(patch, type >= 3 && type <= 6 ? 2 : 4))
                 throw std::runtime_error("Invalid RSO relocation target.");
         }
     }
@@ -188,16 +222,27 @@ extern "C" uint32_t RSOLocateObject_HLE(uint32_t header, uint32_t bss, uint32_t 
 PPC_NATIVE_OVERRIDE(RSOLocateObject, RSOLocateObject_HLE, uint32_t, (uint32_t header, uint32_t bss, uint32_t mode),
                     (header, bss, mode));
 
-extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t /*fixed*/) {
+extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t fixed) {
+    const uint32_t version = Memory::Read32(header + kVersion);
+    if (version > 3 || (fixed && version < 3)) return 0;
+    if (version >= 2) {
+        const uint32_t align = Memory::Read32(header + kAlign);
+        const uint32_t bssAlign = Memory::Read32(header + kBssAlign);
+        if ((align && header % align) || (bssAlign && bss % bssAlign)) return 0;
+    }
+
     const RelModule& module = FindModule(header);
-    if (std::memcmp(Memory::GetPointer(header + kSectionCount, kAlign - kSectionCount),
-                    module.image + kSectionCount, kAlign - kSectionCount) != 0) {
+    const uint32_t tableEnd = SectionTableEnd(module);
+    if (std::memcmp(ModuleRange(header, kSectionCount, tableEnd - kSectionCount),
+                    module.image + kSectionCount, tableEnd - kSectionCount) != 0) {
         Fail(header, "but it is not the file recomp.yml names, or it is already linked.");
     }
-    if (!module.Floating() &&
-        (header != module.home || (Memory::Read32(header + kBssSize) != 0 && bss != module.bss))) {
+    const uint32_t bssSize = Memory::Read32(header + kBssSize);
+    if (!module.Floating() && (header != module.home || (bssSize && bss != module.bss))) {
         Fail(header, "not where recomp.yml says. Remove the module's address there and translate again.");
     }
+    auto* guestBss = bssSize && bss != module.bss ? ModuleRange(bss, 0, bssSize) : nullptr;
+    RebaseImports(module, header, header, fixed != 0);
 
     const uint32_t last = Memory::Read32(kModuleListTail);
     Memory::Write32(last != 0 ? last + kNext : kModuleListHead, header);
@@ -206,6 +251,9 @@ extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t /*fixed*/
     Memory::Write32(header + kPrev, last);
 
     Rebase(header + kSectionTable, header);
+    Rebase(header + kRelocations, header);
+    Rebase(header + kImports, header);
+    Memory::Write8(header + kBssSection, 0);
     const uint32_t sections = Memory::Read32(header + kSectionTable);
     for (uint32_t i = 1; i < Memory::Read32(header + kSectionCount); ++i) {
         const uint32_t section = sections + i * 8;
@@ -219,9 +267,6 @@ extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t /*fixed*/
             Memory::Write32(section, module.bss);
         }
     }
-    if (module.end != module.bss) {
-        std::memset(Memory::GetPointer(module.bss, module.end - module.bss), 0, module.end - module.bss);
-    }
 
     for (uint32_t i = 0; i < 3; ++i) {
         if (const uint8_t section = Memory::Read8(header + kEntrySections + i)) {
@@ -231,11 +276,12 @@ extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t /*fixed*/
     if (const uint32_t names = Memory::Read32(kStringTable)) {
         Rebase(header + kName, names);
     }
-    // OSLinkFixed callers free everything after this address. the relocation tables keep their
-    // file offsets, only the sdk's own linker reads them.
-    if (Memory::Read32(header + kVersion) >= 3) {
+    if (version >= 3) {
         Rebase(header + kFixSize, header);
     }
+    // fixed links can reuse the discarded relocation streams for bss.
+    if (bssSize) std::memset(Memory::GetPointer(module.bss, bssSize), 0, bssSize);
+    if (guestBss) std::memset(guestBss, 0, bssSize);
 
     RT_LOG(RT_TAG_OS) << "Linked REL module " << module.id << " from 0x" << std::hex << header << " at 0x"
                       << module.home << std::dec << std::endl;
@@ -247,14 +293,17 @@ PPC_NATIVE_OVERRIDE(Link, OSLink_HLE, uint32_t, (uint32_t header, uint32_t bss, 
 // other modules keep pointing at this one's home, so there is nothing to undo in them.
 extern "C" uint32_t OSUnlink_HLE(uint32_t header) {
     const RelModule& module = FindModule(header);
+    if (Memory::Read32(header + kSectionTable) != header + BigEndian::Read32(module.image + kSectionTable)) {
+        Fail(header, "but it is not linked.");
+    }
+    RebaseImports(module, header, 0u - header, false);
     const uint32_t next = Memory::Read32(header + kNext);
     const uint32_t prev = Memory::Read32(header + kPrev);
     Memory::Write32(prev != 0 ? prev + kNext : kModuleListHead, next);
     Memory::Write32(next != 0 ? next + kPrev : kModuleListTail, prev);
 
     // back to file offsets, so the game can link the same copy again
-    const uint32_t tableEnd =
-        Memory::Read32(header + kSectionTable) - header + Memory::Read32(header + kSectionCount) * 8;
+    const uint32_t tableEnd = SectionTableEnd(module);
     std::memcpy(Memory::GetPointer(header, tableEnd), module.image, tableEnd);
     return 1;
 }

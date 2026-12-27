@@ -19,6 +19,7 @@ CpuContext g_cpu{};
 std::unordered_map<uint32_t, uint32_t> g_words;
 bool g_dataInitialized = false;
 bool g_lowMemoryMapped = false;
+std::unordered_map<uint32_t, uint32_t> g_initialWords;
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -26,7 +27,7 @@ void Require(bool condition, const char* message) {
 }
 
 Memory::Config Memory::Config::WiiDefaults() { return {}; }
-void Memory::Init(const Config&) { g_words.clear(); }
+void Memory::Init(const Config&) { g_words = g_initialWords; }
 Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::string_view reason)
     : std::runtime_error(std::string(reason)), address_(address), length_(length), reason_(reason) {}
 bool Memory::Contains(uint32_t address, size_t) { return g_lowMemoryMapped && address >> 16 == 0x8000; }
@@ -221,8 +222,20 @@ int main() {
         SystemBridge::Initialize();
         Require(g_dataInitialized, "the game image was not loaded");
         Require(g_words[0x80000000] == kGame.Code(), "low memory does not name the disc");
+        Require(g_words.at(0x800000CC) == 1, "the PAL test disc must boot with PAL in low memory");
+        Require(g_words.at(0x80003184) == 0x80000000, "OSGetAppType must see a disc boot");
+        Require(Memory::Read32(0x80003194) == 0 && g_words.at(0x80003180) == kGame.Code(),
+                "the game code must be available without replacing the data partition type");
         Require(g_words[0x80003140] == 0x00150E18 && g_words[0x80003188] == 0x00150E18,
                 "the running and the expected ios differ from the disc's");
+        g_initialWords = {{0x800000CC, 2}, {0x80003184, 0x81000040}, {0x80003194, 2}};
+        SystemBridge::Initialize();
+        Require(g_words.at(0x800000CC) == 2, "boot defaults must preserve a preloaded MPAL format");
+        Require(g_words.at(0x80003184) == 0x81000040, "boot defaults must preserve an existing app type");
+        Require(g_words.at(0x80003194) == 2, "boot defaults must preserve a supplied partition type");
+        g_initialWords = {{0x80003184, 0x00123456}};
+        SystemBridge::Initialize();
+        Require(g_words.at(0x80003184) == 0x80123456, "the disc type must leave adjacent bytes intact");
     } catch (const std::exception& error) {
         std::cerr.rdbuf(saved);
         std::cerr << error.what() << '\n' << log.str();

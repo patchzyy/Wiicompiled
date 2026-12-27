@@ -5,7 +5,18 @@ namespace Translator.Core.Parsing.Rel;
 
 public static class SelSections
 {
+    internal const uint ExtabIndex = 0xf1;
+
     public static IReadOnlyDictionary<uint, uint> Resolve(DolFile dol)
+    {
+        var sections = ResolveSdkSections(dol);
+        // this special export id is outside the sdk's section switch.
+        if (dol.Sections.FirstOrDefault(s => s.Name == "extabindex") is { } index)
+            sections[ExtabIndex] = index.VirtualAddress;
+        return sections;
+    }
+
+    private static Dictionary<uint, uint> ResolveSdkSections(DolFile dol)
     {
         foreach (var text in dol.ExecutableSections)
         {

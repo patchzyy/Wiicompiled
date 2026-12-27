@@ -3,6 +3,7 @@
 #include "memory.h"
 #include "abi_bridge.h"
 #include "guest_interrupt_context.h"
+#include "gx/gx_display_copy.h"
 #include "ppc_runtime.h"
 #include "aurora_events.h"
 #include "settings_overlay.h"
@@ -93,47 +94,14 @@ bool ReadGuestRenderModeObj(uint32_t guestPtr, GXRenderModeObj& out) {
 
 struct ViState {
     bool initialized = false;
-    uint32_t tvFormat = 0; // VIGetTvFormat returns VI_NTSC before VIInit
-    uint32_t nextFrameBuffer = 0;
-    uint32_t currentFrameBuffer = 0;
     uint32_t retraceCount = 0;
     ViFrameCadence cadence;
-    bool black = false;
     uint32_t preRetraceCallback = 0;
     uint32_t postRetraceCallback = 0;
-    uint32_t renderWidth = 640;
-    uint32_t renderHeight = 480;
-    uint32_t viXOrigin = 0;
-    uint32_t viYOrigin = 0;
-    uint32_t xfbWidth = 640;
-    uint32_t xfbHeight = 480;
-    bool fieldOdd = false;
+    bool secondField = false;
     Clock::time_point lastRetrace = Clock::now();
     std::chrono::microseconds retraceInterval{16666us}; // ~60 Hz
-    ViDisplayBuffer display;
-    bool pendingSelection = false;
-
-    // VIConfigure/VISetNextFrameBuffer/VISetBlack only write pending values below; VIFlush arms them but
-    // the commit happens at the next retrace, matching real VI hardware. A VIFlush called from a
-    // pre-retrace callback therefore misses the imminent field and lands one field late.
-
-    // Pending values (written by VISetNextFrameBuffer, VISetBlack, VIConfigure)
-    uint32_t pendingNextFrameBuffer = 0;
-    bool pendingBlack = false;
-    // Matches the active-state default (NTSC before VIInit) and the pending
-    // 16666us interval below; a flush before any VIConfigure must not commit
-    // PAL timing onto an NTSC-interval state.
-    uint32_t pendingTvFormat = 0;
-    uint32_t pendingRenderWidth = 640;
-    uint32_t pendingRenderHeight = 480;
-    uint32_t pendingViXOrigin = 0;
-    uint32_t pendingViYOrigin = 0;
-    uint32_t pendingXfbWidth = 640;
-    uint32_t pendingXfbHeight = 480;
-    std::chrono::microseconds pendingRetraceInterval{16666us};
-    
-    // Set by VIFlush(); cleared after commit in AdvanceRetrace
-    bool flushArmed = false;
+    GxDisplayCopy output;
 };
 
 std::mutex g_viMutex;
@@ -141,6 +109,7 @@ ViState g_vi;
 
 
 // Guest-side state addresses used by the SDK's VI globals.
+constexpr uint32_t kBootTvFormatAddr = 0x800000CCu;
 const uint32_t kViInitializedFlagAddr   = GUEST_ADDRESS(VI::sInitialized);
 const uint32_t kViTvFormatAddr          = GUEST_ADDRESS(VI::sTvFormat);
 const uint32_t kViRenderWidthAddr       = GUEST_ADDRESS(VI::sHorVer);
@@ -159,11 +128,6 @@ const uint32_t kViRetraceQueueAddr      = IsGuestSymbolKnown(GUEST_ADDRESS(VI::s
 
 // EGG::BaseSystem::sSystem pointer - must be non-null before an EGG game's post-retrace callback is valid
 const uint32_t kEggSSystemAddr = GUEST_ADDRESS(EGG::BaseSystem::sSystem);
-
-std::chrono::microseconds IntervalForFormat(uint32_t tvFormat) {
-    // NTSC-ish defaults to 60 Hz; PAL uses 50 Hz.
-    return tvFormat == 1 ? 20000us : 16666us;
-}
 
 // Shared busy-wait budget for deadline-precise sleeps (matches Aurora's
 // presenter spin window). Larger windows burn a core for no visible gain.
@@ -241,36 +205,34 @@ void WriteGuestStateLocked() {
     try {
         WriteKnown<Memory::Write8>(kViInitializedFlagAddr, 1);
         WriteKnown<Memory::Write8>(kViTimingGuardAddr, 1);
-        WriteKnown<Memory::Write32>(kViTvFormatAddr, g_vi.tvFormat);
-        WriteKnown<Memory::Write16>(kViRenderWidthAddr, static_cast<uint16_t>(g_vi.renderWidth));
-        WriteKnown<Memory::Write16>(kViRenderHeightAddr, static_cast<uint16_t>(g_vi.renderHeight));
-        WriteKnown<Memory::Write16>(kViXfbWidthAddr, static_cast<uint16_t>(g_vi.xfbWidth));
-        WriteKnown<Memory::Write16>(kViXfbHeightAddr, static_cast<uint16_t>(g_vi.xfbHeight));
+        WriteKnown<Memory::Write32>(kViTvFormatAddr, g_vi.output.current.tvFormat);
+        WriteKnown<Memory::Write16>(kViRenderWidthAddr, static_cast<uint16_t>(g_vi.output.current.renderWidth));
+        WriteKnown<Memory::Write16>(kViRenderHeightAddr, static_cast<uint16_t>(g_vi.output.current.renderHeight));
+        WriteKnown<Memory::Write16>(kViXfbWidthAddr, static_cast<uint16_t>(g_vi.output.current.xfbWidth));
+        WriteKnown<Memory::Write16>(kViXfbHeightAddr, static_cast<uint16_t>(g_vi.output.current.xfbHeight));
         WriteKnown<Memory::Write32>(kViRetraceCountAddr, g_vi.retraceCount);
         WriteKnown<Memory::Write32>(kViPreRetraceCallback, g_vi.preRetraceCallback);
         WriteKnown<Memory::Write32>(kViPostRetraceCallback, g_vi.postRetraceCallback);
-        // Write PENDING frame buffer to guest memory so SDK code sees the queued value
-        WriteKnown<Memory::Write32>(kViNextFrameBufferAddr, g_vi.pendingNextFrameBuffer);
-        WriteKnown<Memory::Write32>(kViNextFrameBufferHwAddr, g_vi.pendingNextFrameBuffer);
+        WriteKnown<Memory::Write32>(kViNextFrameBufferAddr, g_vi.output.flushed.frameBuffer);
+        WriteKnown<Memory::Write32>(kViNextFrameBufferHwAddr, g_vi.output.pending.frameBuffer);
     } catch (const ::Memory::AccessViolation& e) {
         LogMemoryError(RT_TAG_VI, "WriteGuestStateLocked", e);
     }
 }
 
-void EnsureInitializedLocked() {
-    if (g_vi.initialized) {
-        return;
-    }
+void InitModeLocked(uint32_t mode) {
+    g_vi.output.InitMode(mode);
+    g_vi.secondField = false;
     g_vi.initialized = true;
-    g_vi.retraceInterval = IntervalForFormat(g_vi.tvFormat);
+    g_vi.retraceInterval = g_vi.output.current.Interval();
     g_vi.lastRetrace = Clock::now();
     WriteGuestStateLocked();
 }
 
-// GXRenderModeObj::viTVmode encodes the output family (0 NTSC, 1 PAL, 2 MPAL,
-// 5 EURGB60) in bits [4:2].
-uint32_t ExtractTvFormat(uint32_t tvMode) {
-    return (tvMode >> 2) & 0x7;
+void EnsureInitializedLocked() {
+    if (!g_vi.initialized) {
+        InitModeLocked(VI_TVMODE(Memory::Read32(kBootTvFormatAddr), VI_INTERLACE));
+    }
 }
 
 // Re-entry guard to prevent AdvanceRetrace calling itself via OSWakeupThread -> SelectThread
@@ -288,55 +250,41 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
     if (s_inAdvanceRetrace.exchange(true)) {
         return;
     }
-    
+    struct RetraceGuard {
+        ~RetraceGuard() { s_inAdvanceRetrace.store(false, std::memory_order_release); }
+    } guard;
+
     uint32_t preCb = 0;
     uint32_t postCb = 0;
     uint32_t retraceValue = 0;
-    uint32_t readyXfb = 0;
-    uint32_t currentFb = 0;
+    bool xfbMatches = false;
+    bool holdXfb = false;
     bool isBlack = false;
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
         EnsureInitializedLocked();
-        
-        // Commit pending state if VIFlush armed it (see ViState).
-        if (g_vi.flushArmed) {
-            // Commit pending -> active
-            g_vi.nextFrameBuffer = g_vi.pendingNextFrameBuffer;
-            g_vi.black = g_vi.pendingBlack;
-            g_vi.tvFormat = g_vi.pendingTvFormat;
-            g_vi.renderWidth = g_vi.pendingRenderWidth;
-            g_vi.renderHeight = g_vi.pendingRenderHeight;
-            g_vi.viXOrigin = g_vi.pendingViXOrigin;
-            g_vi.viYOrigin = g_vi.pendingViYOrigin;
-            g_vi.xfbWidth = g_vi.pendingXfbWidth;
-            g_vi.xfbHeight = g_vi.pendingXfbHeight;
-            if (g_vi.retraceInterval != g_vi.pendingRetraceInterval) g_vi.cadence = {};
-            g_vi.retraceInterval = g_vi.pendingRetraceInterval;
-            
-            // Clear flush armed flag
-            g_vi.flushArmed = false;
-            
-        }
-        
         g_vi.retraceCount++;
-        g_vi.fieldOdd = !g_vi.fieldOdd;
-        g_vi.currentFrameBuffer = g_vi.nextFrameBuffer;
-        currentFb = g_vi.currentFrameBuffer;
+        g_vi.secondField = !g_vi.secondField;
         g_vi.lastRetrace = retraceStamp;
         retraceValue = g_vi.retraceCount;
         preCb = g_vi.preRetraceCallback;
-        postCb = g_vi.postRetraceCallback;
-        readyXfb = g_vi.display.ready;
-        isBlack = g_vi.black;
-        WriteGuestStateLocked();
+        if (ctx && preCb) WriteGuestStateLocked();
     }
 
-    // Wake up threads sleeping on the VI retrace queue (VIWaitForRetrace).
-    // The retrace count has been incremented and written to guest memory.
-    if (ctx) {
-        ctx->gpr[3] = kViRetraceQueueAddr;
-        OSWakeupThread_HLE(ctx);
+    if (ctx && preCb) {
+        InvokeViInterrupt(*ctx, retraceValue, [preCb](CpuContext* cpu) { InvokeIndirectCpu(preCb, cpu); });
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_viMutex);
+        xfbMatches = g_vi.output.Latch(g_vi.secondField);
+        holdXfb = g_vi.output.waitForFirstField && g_vi.output.display.ready;
+        const auto interval = g_vi.output.current.Interval();
+        if (g_vi.retraceInterval != interval) g_vi.cadence = {};
+        g_vi.retraceInterval = interval;
+        postCb = g_vi.postRetraceCallback;
+        isBlack = g_vi.output.current.black;
+        WriteGuestStateLocked();
     }
 
     if (serviceAurora) {
@@ -359,17 +307,14 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
     }
 
     if (ctx) {
-        ctx->gpr[3] = retraceValue;
-        if (preCb) {
-            InvokeIndirectCpu(preCb, ctx);
-        }
         if (postCb) {
             // Guard: only invoke callback if sSystem is initialized
             // EGG's callback dereferences sSystem which must be non-null
             if (!IsGuestSymbolKnown(kEggSSystemAddr) || Memory::Read32(kEggSSystemAddr) != 0) {
-                InvokeIndirectCpu(postCb, ctx);
+                InvokeViInterrupt(*ctx, retraceValue, [postCb](CpuContext* cpu) { InvokeIndirectCpu(postCb, cpu); });
             }
         }
+        InvokeViInterrupt(*ctx, kViRetraceQueueAddr, OSWakeupThread_HLE);
     }
 
     // VISetBlack(TRUE) keeps frame submission running but shows only the clear color: GX render work is
@@ -377,9 +322,8 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
     // pixels go black" behavior. When not black, submission waits for the selected buffer to be ready.
     if (serviceAurora && !s_presentSequenceActive.load(std::memory_order_acquire)) {
         const bool frameActive = g_auroraFrameActive.load(std::memory_order_acquire);
-        const bool xfbMatches = (readyXfb != 0 && readyXfb == currentFb);
         const bool shouldPresentXfb = !isBlack && xfbMatches;
-        const bool shouldPresentBlack = isBlack && frameActive;
+        const bool shouldPresentBlack = isBlack && frameActive && !holdXfb;
         const bool shouldSubmit = frameActive && (shouldPresentXfb || shouldPresentBlack);
 
         if (shouldSubmit) {
@@ -396,9 +340,6 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
             UpdateAuroraAndProcessEvents();
         }
     }
-
-    // Clear re-entry guard
-    s_inAdvanceRetrace.store(false);
 }
 
 bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)
@@ -449,6 +390,7 @@ bool VI_HLE_IsAdvancingRetrace() {
 // Advance every retrace whose interval has already elapsed. Safe to call from
 // busy loops (GX drawing, the scheduler's idle spin) to keep VBlank ticking.
 void VI_HLE_PollRetrace(CpuContext* ctx) {
+    if (VI_HLE_IsAdvancingRetrace()) return;
     // Idle time: begin a deferred frame as soon as the worker has finished the last one, so the
     // worker's half of the begin overlaps the wait instead of the next draw.
     BeginDeferredAuroraFrameIfCaughtUp();
@@ -712,7 +654,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     PerfStats::OnFramePresented(timing);
     if (presentedXfb) {
         std::lock_guard<std::mutex> lock(g_viMutex);
-        g_vi.display.ready = 0;
+        g_vi.output.display.ready = 0;
     }
     // Pre-warm the next frame so subsequent GX work has a valid frame context. While the worker is
     // still finishing this one, the begin waits for the next GX work instead, but the surface policy
@@ -732,45 +674,27 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
 // -----------------------------------------------------------------------------
 bool VI_HLE_SetXfbReady(uint32_t xfbAddr) {
     std::lock_guard<std::mutex> lock(g_viMutex);
-    const bool present = g_vi.display.Copy(xfbAddr);
-    if (g_vi.display.selected || g_vi.pendingSelection) {
-        return present && !g_vi.pendingSelection;
-    }
-    // keep the implicit swap for games without explicit vi selection.
-    if (g_vi.currentFrameBuffer == 0 && g_vi.nextFrameBuffer == 0) {
-        g_vi.currentFrameBuffer = xfbAddr;
-        g_vi.nextFrameBuffer = xfbAddr;
-        g_vi.pendingNextFrameBuffer = xfbAddr;
-        WriteGuestStateLocked();
-    } else if (g_vi.nextFrameBuffer != xfbAddr) {
-        g_vi.nextFrameBuffer = xfbAddr;
-        g_vi.pendingNextFrameBuffer = xfbAddr;
-    }
-    return true;
-}
-
-// VIInit and its lower-level helper __VIInit both
-// program MMIO at 0xCC0020xx on hardware. We skip all hardware access and seed
-// the same defaults instead, so the two entry points share one body.
-static void SeedViStateForInit(CpuContext* ctx, const char* who)
-{
-    RT_LOG(RT_TAG_VI) << who << " called: seeding VI state (HLE)" << std::endl;
-    {
-        std::lock_guard<std::mutex> lock(g_viMutex);
-        EnsureInitializedLocked();
-    }
-    ViSetR3(ctx, 0);
+    const auto previous = g_vi.output.flushed.frameBuffer;
+    const bool present = g_vi.output.Copy(xfbAddr);
+    if (previous != g_vi.output.flushed.frameBuffer) WriteGuestStateLocked();
+    return present;
 }
 
 extern "C" void VIInit_HLE(CpuContext* ctx)
 {
-    SeedViStateForInit(ctx, "VIInit");
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    EnsureInitializedLocked();
+    ViSetR3(ctx, 0);
 }
 PPC_NATIVE_OVERRIDE_VOID(VIInit, VIInit_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void __VIInit_HLE(CpuContext* ctx)
 {
-    SeedViStateForInit(ctx, "__VIInit");
+    const uint32_t mode = ctx ? ctx->gpr[3] : VI_TVMODE_NTSC_INT;
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    Memory::Write32(kBootTvFormatAddr, mode >> 2);
+    InitModeLocked(mode);
+    ViSetR3(ctx, 0);
 }
 PPC_NATIVE_OVERRIDE_VOID(__VIInit, __VIInit_HLE, (CpuContext* ctx), (ctx));
 
@@ -836,23 +760,20 @@ extern "C" void VIConfigure_HLE(CpuContext* ctx)
         return;
     }
 
-    const uint32_t decodedTvFormat =
-        ExtractTvFormat(static_cast<uint32_t>(renderMode.viTVmode));
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
         EnsureInitializedLocked();
 
         // Write to PENDING state - will be committed on next retrace after VIFlush
-        g_vi.pendingTvFormat = decodedTvFormat;
-        g_vi.pendingRetraceInterval = IntervalForFormat(g_vi.pendingTvFormat);
-        g_vi.pendingRenderWidth =
+        g_vi.output.ConfigureMode(renderMode.viTVmode, Memory::Read32(kBootTvFormatAddr));
+        g_vi.output.pending.renderWidth =
             renderMode.viWidth != 0 ? renderMode.viWidth : renderMode.fbWidth;
-        g_vi.pendingRenderHeight =
+        g_vi.output.pending.renderHeight =
             renderMode.viHeight != 0 ? renderMode.viHeight : renderMode.xfbHeight;
-        g_vi.pendingViXOrigin = renderMode.viXOrigin;
-        g_vi.pendingViYOrigin = renderMode.viYOrigin;
-        g_vi.pendingXfbWidth = renderMode.fbWidth;
-        g_vi.pendingXfbHeight =
+        g_vi.output.pending.viXOrigin = renderMode.viXOrigin;
+        g_vi.output.pending.viYOrigin = renderMode.viYOrigin;
+        g_vi.output.pending.xfbWidth = renderMode.fbWidth;
+        g_vi.output.pending.xfbHeight =
             renderMode.xfbHeight != 0 ? renderMode.xfbHeight : renderMode.efbHeight;
     }
 
@@ -868,35 +789,21 @@ PPC_NATIVE_OVERRIDE_VOID(VIConfigure, VIConfigure_HLE, (CpuContext* ctx), (ctx))
 extern "C" void VIFlush_HLE(CpuContext* ctx)
 {
     bool present = false;
-    uint32_t guestNextFb = 0;
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
         EnsureInitializedLocked();
 
-        if (g_vi.pendingNextFrameBuffer == 0) {
-            try {
-                guestNextFb = Memory::Read32(kViNextFrameBufferAddr);
-            } catch (const Memory::AccessViolation&) {
-                guestNextFb = 0;
-            }
-            if (guestNextFb == 0) {
-                try {
-                    guestNextFb = Memory::Read32(kViNextFrameBufferHwAddr);
-                } catch (const Memory::AccessViolation&) {
-                    guestNextFb = 0;
-                }
-            }
-            if (guestNextFb != 0) {
-                g_vi.pendingNextFrameBuffer = guestNextFb;
+        if (!g_vi.output.pendingSelection && g_vi.output.pending.frameBuffer == 0) {
+            for (const auto addr : {kViNextFrameBufferAddr, kViNextFrameBufferHwAddr}) {
+                if (!IsGuestSymbolKnown(addr) || !Memory::Contains(addr, sizeof(uint32_t))) continue;
+                g_vi.output.pending.frameBuffer = Memory::Read32(addr);
+                if (g_vi.output.pending.frameBuffer) break;
             }
         }
-        
-        // Arm only; the commit happens at the next retrace (see ViState).
-        g_vi.flushArmed = true;
-        if (g_vi.pendingSelection) {
-            g_vi.pendingSelection = false;
-            present = g_vi.display.Flush(g_vi.pendingNextFrameBuffer);
-        }
+
+        const auto previous = g_vi.output.flushed.frameBuffer;
+        present = g_vi.output.Flush();
+        if (previous != g_vi.output.flushed.frameBuffer) WriteGuestStateLocked();
     }
 
     // a retrace callback must leave submission to the retrace path.
@@ -915,8 +822,7 @@ extern "C" void VISetNextFrameBuffer_HLE(CpuContext* ctx)
         std::lock_guard<std::mutex> lock(g_viMutex);
         EnsureInitializedLocked();
         // Write to PENDING state - will be committed on next retrace after VIFlush
-        g_vi.pendingNextFrameBuffer = fbPtr;
-        g_vi.pendingSelection = true;
+        g_vi.output.Select(fbPtr);
         // Also update guest memory for SDK code that reads this directly
         WriteGuestStateLocked();
     }
@@ -926,17 +832,38 @@ PPC_NATIVE_OVERRIDE_VOID(VISetNextFrameBuffer, VISetNextFrameBuffer_HLE, (CpuCon
 
 extern "C" void VIGetNextFrameBuffer_HLE(CpuContext* ctx)
 {
+    VI_HLE_PollRetrace(ctx);
     uint32_t fb = 0;
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
         EnsureInitializedLocked();
-        // Return PENDING value - what was set by VISetNextFrameBuffer
-        fb = g_vi.pendingNextFrameBuffer;
+        fb = g_vi.output.flushed.frameBuffer;
     }
     ViSetR3(ctx, fb);
-    VI_HLE_PollRetrace(ctx);
 }
 PPC_NATIVE_OVERRIDE_VOID(VIGetNextFrameBuffer, VIGetNextFrameBuffer_HLE, (CpuContext* ctx), (ctx));
+
+static GxDisplayCopy::Output CurrentViOutput(CpuContext* ctx) {
+    VI_HLE_PollRetrace(ctx);
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    EnsureInitializedLocked();
+    return g_vi.output.current;
+}
+
+extern "C" void VIGetCurrentFrameBuffer_HLE(CpuContext* ctx) {
+    ViSetR3(ctx, CurrentViOutput(ctx).frameBuffer);
+}
+PPC_NATIVE_OVERRIDE_VOID(VIGetCurrentFrameBuffer, VIGetCurrentFrameBuffer_HLE, (CpuContext* ctx), (ctx));
+
+extern "C" void VIGetTvFormat_HLE(CpuContext* ctx) {
+    ViSetR3(ctx, CurrentViOutput(ctx).TvFormat());
+}
+PPC_NATIVE_OVERRIDE_VOID(VIGetTvFormat, VIGetTvFormat_HLE, (CpuContext* ctx), (ctx));
+
+extern "C" void VIGetScanMode_HLE(CpuContext* ctx) {
+    ViSetR3(ctx, CurrentViOutput(ctx).ScanMode());
+}
+PPC_NATIVE_OVERRIDE_VOID(VIGetScanMode, VIGetScanMode_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void VISetBlack_HLE(CpuContext* ctx)
 {
@@ -945,7 +872,7 @@ extern "C" void VISetBlack_HLE(CpuContext* ctx)
         std::lock_guard<std::mutex> lock(g_viMutex);
         EnsureInitializedLocked();
         // Write to PENDING state - will be committed on next retrace after VIFlush
-        g_vi.pendingBlack = makeBlack;
+        g_vi.output.pending.black = makeBlack;
     }
     ViSetR3(ctx, 0);
 }
@@ -953,6 +880,7 @@ PPC_NATIVE_OVERRIDE_VOID(VISetBlack, VISetBlack_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void VIGetRetraceCount_HLE(CpuContext* ctx)
 {
+    VI_HLE_PollRetrace(ctx);
     uint32_t count = 0;
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
@@ -961,43 +889,28 @@ extern "C" void VIGetRetraceCount_HLE(CpuContext* ctx)
         if (!VI_HLE_IsAdvancingRetrace()) g_vi.cadence.Observe(CurrentGuestThread(), count);
     }
     ViSetR3(ctx, count);
-    VI_HLE_PollRetrace(ctx);
 }
 PPC_NATIVE_OVERRIDE_VOID(VIGetRetraceCount, VIGetRetraceCount_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void VIGetNextField_HLE(CpuContext* ctx)
 {
+    VI_HLE_PollRetrace(ctx);
     bool fieldOdd = false;
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
         EnsureInitializedLocked();
-        fieldOdd = g_vi.fieldOdd;
+        fieldOdd = g_vi.output.pending.NextField(g_vi.secondField);
     }
     ViSetR3(ctx, fieldOdd ? 1 : 0);
-    VI_HLE_PollRetrace(ctx);
 }
 PPC_NATIVE_OVERRIDE_VOID(VIGetNextField, VIGetNextField_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void VIGetCurrentLine_HLE(CpuContext* ctx)
 {
-    uint32_t height = 480;
-    std::chrono::microseconds interval{16666us};
-    Clock::time_point last;
-    {
-        std::lock_guard<std::mutex> lock(g_viMutex);
-        EnsureInitializedLocked();
-        height = g_vi.xfbHeight;
-        interval = g_vi.retraceInterval;
-        last = g_vi.lastRetrace;
-    }
-    const auto now = Clock::now();
-    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - last);
-    uint32_t line = 0;
-    if (interval.count() > 0 && height > 0) {
-        const uint64_t scaled = static_cast<uint64_t>(elapsed.count()) * height;
-        line = static_cast<uint32_t>(std::min<uint64_t>(height - 1, scaled / interval.count()));
-    }
-    ViSetR3(ctx, line);
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    EnsureInitializedLocked();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - g_vi.lastRetrace);
+    ViSetR3(ctx, g_vi.output.current.CurrentLine(elapsed));
 }
 PPC_NATIVE_OVERRIDE_VOID(VIGetCurrentLine, VIGetCurrentLine_HLE, (CpuContext* ctx), (ctx));
 

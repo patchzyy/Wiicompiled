@@ -1,9 +1,12 @@
 #include "hle/dvd_contract.h"
 #include "hle/dvd_stream_cache.h"
+#include "../src/hle/storage/dvd_read.h"
+#include "../src/hle/storage/es_view.h"
 
 #include <future>
 #include <iostream>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -61,13 +64,175 @@ void ReplacedRegistrationsTakeNoSpace() {
 }
 
 void DiscReadsAllowOnlyFinalBlockPadding() {
+    Require(Dvd::FitsFileWindow(4, 32, 5), "allowed final sector rounding rejected");
+    Require(!Dvd::FitsFileWindow(4, 33, 5), "read exceeded open subfile by a full block");
+    Require(!Dvd::FitsFileWindow(6, 0, 5), "empty read beyond subfile accepted");
+    Require(!Dvd::FitsFileWindow(0, -1, 5), "negative length accepted");
+    Require(!Dvd::FitsFileWindow(INT32_MAX, INT32_MAX, INT32_MAX), "signed read overflow accepted");
     using DvdReadContract::FitsDmaRead;
+    Require(FitsDmaRead(0, 104, 100), "non-aligned final padding rejected");
+    Require(FitsDmaRead(100, 31, 100), "padding-only read rejected");
+    Require(!FitsDmaRead(100, 32, 100) && !FitsDmaRead(0, 132, 100), "extra block accepted");
+    Require(FitsDmaRead(UINT32_MAX, 31, UINT32_MAX), "padding near 4 GiB wrapped");
+    Require(!FitsDmaRead(UINT32_MAX, 32, UINT32_MAX), "excess padding near 4 GiB accepted");
     Require(FitsDmaRead(4, 32, 35), "rounded transfer rejected");
     Require(FitsDmaRead(4, 31, 35), "exact transfer rejected");
     Require(!FitsDmaRead(4, 64, 35), "read crossed into another block");
     Require(!FitsDmaRead(36, 0, 35), "offset beyond end accepted");
     Require(!FitsDmaRead(32, UINT32_MAX, 40), "wrapping read accepted");
     Require(FitsDmaRead(0, UINT32_MAX, UINT32_MAX), "large file rejected");
+}
+
+void DmaFailuresReturnDriveInterrupts() {
+    const auto success = DvdReadContract::CompletionFor(true);
+    Require(success.returnValue == 1 && success.callbackResult == 1,
+            "successful read did not report transfer complete");
+    const auto failure = DvdReadContract::CompletionFor(false);
+    Require(failure.returnValue == 1 && failure.callbackResult == 2,
+            "accepted drive error reported as submission failure");
+    Require(Dvd::DmaResult(0x80001000, 64, 32) == 1, "valid dma rejected");
+    Require(Dvd::DmaResult(0x80001000, 31, 32) == 16, "short dma buffer did not time out");
+    Require(Dvd::DmaResult(0x80001004, 32, 32) == 128, "unaligned dma address accepted");
+    Require(Dvd::DmaResult(0x80001000, 32, 31) == 128, "unaligned dma length accepted");
+    Require(Dvd::DmaResult(0, 32, 32) == 128, "missing dma destination accepted");
+    Require(Dvd::RawReadAllowed(0x13ff8, 32) && !Dvd::RawReadAllowed(0x13ff9, 32),
+            "raw read must stay within the system area");
+    Require(!Dvd::RawReadAllowed(UINT32_MAX, 32), "raw read wrapped into system area");
+    for (uint32_t probe : {0x460a0000u, 0x7ed40000u}) {
+        Require(Dvd::RawReadAllowed(probe, 32) && !Dvd::RawReadAllowed(probe, 64) &&
+                !Dvd::RawReadAllowed(probe - 1, 32), "wrong raw drive probe window");
+    }
+}
+
+void DriveRegisterReads() {
+    Dvd::DriveRegisters drive;
+    drive.BeginTransfer(32);
+    drive.error = 0x052100;
+    Require(drive.RequestError() == 0x052100 && drive.immediate == 0x052100 && drive.lastLength == 32,
+            "request error lost drive result or transfer length");
+    Require(drive.RequestError() == 0 && drive.immediate == 0, "drive error was not consumed");
+    drive.error = 0x052000;
+    drive.BeginTransfer(64, 0x1234);
+    Require(drive.lastLength == 0x1234 && drive.RequestError() == 0, "stale error or wrong partition length");
+    drive.BeginTransfer(64, 0);
+    Require(drive.lastLength == 0, "zero partition offset was treated as a raw read");
+}
+
+void DiscIdPreservesRevisionAndStreamingFlags() {
+    Dvd::BootArea boot{};
+    boot[7] = 3;
+    boot[8] = 1;
+    boot[0x60] = boot[0x61] = 1;
+    boot[0x420] = 7;
+    std::istringstream missing, missingRegion;
+    const auto fallback = Dvd::BuildSystemArea(boot, missing, missingRegion);
+    Require(fallback[6] == 0 && fallback[7] == 3 && fallback[8] == 1, "boot disc id lost");
+    Require(!fallback[0x60] && !fallback[0x61] && !fallback[0x420], "partition metadata leaked into raw header");
+    Require(BigEndian::Read32(fallback.data() + 0x4e000) == 0xff && fallback[0x4e01f] == 0x80,
+            "missing region data was not marked unknown");
+    std::istringstream header("AAAA01\x01\x02");
+    std::istringstream region(std::string("\0\0\0\x02", 4));
+    const auto id = Dvd::BuildSystemArea(boot, header, region);
+    Require(id[6] == 1 && id[7] == 2 && id[8] == 1, "partial outer header lost disc metadata");
+    Require(id.size() == 0x50000 && BigEndian::Read32(id.data() + 0x40000) == 1 &&
+            BigEndian::Read32(id.data() + 0x40004) == 0x10008 &&
+            BigEndian::Read32(id.data() + 0x40020) == 0x14000 &&
+            BigEndian::Read32(id.data() + 0x40024) == 0, "wrong data partition table");
+    Require(BigEndian::Read32(id.data() + 0x4e000) == 2 && id[0x4e010] == 0x80,
+            "partial region record lost region or fallback age ratings");
+}
+
+void DiscMetadataViews() {
+    std::array<uint8_t, 0x1e4 + 2 * 0x24> tmd{};
+    BigEndian::Write32(tmd.data(), 0x10001);
+    BigEndian::Write32(tmd.data() + 0x18c, 0x10000);
+    BigEndian::Write32(tmd.data() + 0x1d8, 0xdeadbeef);
+    BigEndian::Write32(tmd.data() + 0x1dc, 0x00030002);
+    BigEndian::Write32(tmd.data() + 0x1e4, 0x11223344);
+    BigEndian::Write32(tmd.data() + 0x1e4 + 0x10, 0xdeadbeef);
+    BigEndian::Write32(tmd.data() + 0x1e4 + 0x24, 0x55667788);
+    const auto view = EsMetadata::TmdView::Parse(tmd.data(), tmd.size());
+    Require(view && view->count == 2 && view->Size() == 0x7c, "wrong disc metadata view size");
+    Require(view->ContentIdsToWrite(0, 0) == 0 && view->ContentIdsToWrite(1, 4) == 1 &&
+            view->ContentIdsToWrite(3, 12) == 2 && !view->ContentIdsToWrite(2, 4) &&
+            !view->ContentIdsToWrite(0x40000001, 4), "content id limit or output size ignored");
+    const auto bytes = view->Bytes();
+    Require(BigEndian::Read32(bytes.data() + 0x0c) == 0x10000 &&
+            BigEndian::Read32(bytes.data() + 0x58) == 0x00030002 &&
+            BigEndian::Read32(bytes.data() + 0x5c) == 0x11223344 &&
+            BigEndian::Read32(bytes.data() + 0x6c) == 0x55667788, "wrong public metadata fields");
+    Require(!EsMetadata::TmdView::Parse(tmd.data(), tmd.size() - 1) &&
+            !EsMetadata::TmdView::Parse(tmd.data(), 0x1e3) &&
+            !EsMetadata::TmdView::Parse(tmd.data(), 0x400000), "invalid metadata length accepted");
+    BigEndian::Write32(tmd.data(), 0);
+    Require(!EsMetadata::TmdView::Parse(tmd.data(), tmd.size()), "invalid metadata type accepted");
+
+    std::array<uint8_t, 0x2a4> ticket{};
+    ticket[0x1bc] = 1;
+    ticket[0x1d0] = 42;
+    ticket.back() = 99;
+    const auto fields = EsMetadata::TicketView(ticket.data());
+    Require(fields[0] == 1 && fields[1] == 0 && fields[4] == 42 && fields.back() == 99,
+            "ticket view lost version or public fields");
+}
+
+void BootFilesUsePartitionAddresses() {
+    Dvd::BootArea boot{};
+    Require(boot.size() == 0x2440 && Dvd::kBi2Address == 0x440, "wrong boot area layout");
+    Require(!Dvd::FstReadOffset(boot, 64, 0, 32), "absent fst mapped at disc start");
+    BigEndian::Write32(boot.data() + 0x420, 0x10000);
+    BigEndian::Write32(boot.data() + 0x424, 0x40000000);
+    Require(Dvd::BootFileOffset(boot, "/sys/apploader.img") == 0x2440 / 4 &&
+            Dvd::BootFileOffset(boot, "/sys/main.dol") == 0x10000 &&
+            Dvd::BootFileOffset(boot, "/other/main.dol") == 0, "wrong boot file placement");
+    Require(Dvd::FstReadOffset(boot, 64, 0x40000000, 64) == 0 &&
+            Dvd::FstReadOffset(boot, 64, 0x40000008, 32) == 32, "partial fst read failed");
+    Require(!Dvd::FstReadOffset(boot, 64, 0x3fffffff, 32) &&
+            !Dvd::FstReadOffset(boot, 64, 0x40000009, 32) &&
+            !Dvd::FstReadOffset(boot, 64, UINT32_MAX, 32), "fst range wrapped or crossed boundary");
+}
+
+void FstNamesStayWithinTheStringTable() {
+    constexpr std::string_view names("one\0two\0end", 11);
+    Require(Dvd::FstName(names, 0) == "one" && Dvd::FstName(names, 4) == "two",
+            "valid fst names missing");
+    Require(Dvd::FstName(names, 8).empty(), "unterminated fst name accepted");
+    Require(Dvd::FstName(names, 11).empty() && Dvd::FstName(names, 0xffffff).empty(),
+            "invalid fst name offset accepted");
+}
+
+void WiiReadsUseWordOffsetsAndByteLengths() {
+    const std::vector<Dvd::PublishedExtent> extents{
+        {0x1000, 0x1100, 1}, {0x4000, 0x4023, 2}, {0x4100, 0x4100, 3},
+        {UINT64_C(0x100000000), UINT64_C(0x100000040), 4},
+    };
+    const auto whole = Dvd::ResolveFileRead(extents, 0x1000, 0, 64);
+    Require(whole && whole->entryIndex == 2 && whole->offset == 0 && whole->dataLength == 35,
+            "word offset selected the wrong file or read padding from the host");
+    const auto partial = Dvd::ResolveFileRead(extents, 0x1001, 4, 32);
+    Require(partial && partial->offset == 8 && partial->dataLength == 27,
+            "file handle bias and byte offset were not combined");
+    constexpr std::string_view data = "0123456789abcdef";
+    for (uint32_t offset : {1u, 3u, 4u, 7u}) {
+        const auto read = Dvd::ResolveFileRead(extents, 0x1000, offset, 4);
+        Require(read && read->commandWords == (offset < 4 ? 0x1000u : 0x1001u) &&
+                data.substr(read->offset, read->dataLength) == (offset < 4 ? "0123" : "4567"),
+                "word-addressed command and transferred data disagree");
+    }
+    Require(!Dvd::ResolveFileRead(extents, 0x1000, 35, 32), "alignment hid out-of-bounds padding");
+    const auto high = Dvd::ResolveFileRead(extents, 0x40000000, 0, 32);
+    Require(high && high->entryIndex == 4, "disc byte offset wrapped at 4 GiB");
+    Require(!Dvd::ResolveFileRead(extents, 0x1000, 0, 96), "excess transfer accepted");
+    Require(!Dvd::ResolveFileRead(extents, 0x1001, UINT32_MAX, 0), "file offset overflow accepted");
+    Require(!Dvd::ResolveFileRead(extents, 0x1009, 0, 4), "gap mapped as file data");
+    const auto empty = Dvd::ResolveFileRead(extents, 0x1000, 0, 0);
+    Require(empty && empty->dataLength == 0, "zero length expanded to end of file");
+    Require(Dvd::ResolveFileRead(extents, 0x1000, 35, 0).has_value(), "zero length at eof rejected");
+    Require(Dvd::ResolveFileRead(extents, 0x1040, 0, 0).has_value(), "empty file rejected");
+    const auto padding = Dvd::ResolveFileRead(extents, 0x1040, 0, 31);
+    Require(padding && !padding->dataLength, "padding-only read attempted host io");
+    const auto shortTail = Dvd::ResolveFileRead(extents, 0x1000, 0, 39);
+    Require(shortTail && shortTail->dataLength == 35, "non-aligned padded read has wrong host length");
 }
 
 void ContentPastTheAddressSpaceStillBoots() {
@@ -174,6 +339,13 @@ int main() {
         }
     };
     run("disc read padding", DiscReadsAllowOnlyFinalBlockPadding);
+    run("dma result", DmaFailuresReturnDriveInterrupts);
+    run("drive register reads", DriveRegisterReads);
+    run("disc id", DiscIdPreservesRevisionAndStreamingFlags);
+    run("disc metadata views", DiscMetadataViews);
+    run("boot file placement", BootFilesUsePartitionAddresses);
+    run("fst name bounds", FstNamesStayWithinTheStringTable);
+    run("wii disc offsets", WiiReadsUseWordOffsetsAndByteLengths);
     run("shared host file", SharedHostFileSharesOneExtent);
     run("replaced registrations", ReplacedRegistrationsTakeNoSpace);
     run("content past the address space", ContentPastTheAddressSpaceStillBoots);

@@ -271,6 +271,30 @@ public class PairedSingleLifterTests
         Assert.Equal("f7", Assert.Single(moveCall.Arguments).RegisterName);
     }
 
+    private static IrCall RecordedOperation(IReadOnlyList<IrInstruction> ir)
+    {
+        Assert.Collection(ir,
+            first => Assert.IsType<IrCall>(first),
+            second => Assert.Equal("PPC_RecordFpscr", Assert.IsType<IrCall>(second).Target));
+        return (IrCall)ir[0];
+    }
+
+    [Theory]
+    [InlineData(21, "PPC_PsAdd")]
+    [InlineData(20, "PPC_PsSub")]
+    [InlineData(25, "PPC_PsMul")]
+    [InlineData(29, "PPC_PsMadd")]
+    [InlineData(23, "PPC_PsSel")]
+    [InlineData(24, "PPC_PsRes")]
+    [InlineData(26, "PPC_PsRsqrte")]
+    [InlineData(528, "PPC_PsMerge00")]
+    public void DecodesAndRecordsPairedResults(int xo, string helper)
+    {
+        var ins = PpcDecoder.Decode(0x80000000, (4u << 26) | ((uint)xo << 1) | 1u);
+        var ir = Assert.Single(new PpcLifter().Lift(new[] { ins })).Ir;
+        Assert.Equal(helper, RecordedOperation(ir).Target);
+    }
+
     [Fact]
     public void LiftsDotVariantsForPairedSingleArithmetic()
     {
@@ -280,7 +304,7 @@ public class PairedSingleLifterTests
             "ps_div.",
             new PpcOperand[] { Fpr(1), Fpr(2), Fpr(3) });
         var divIr = Assert.Single(new PpcLifter().Lift(new[] { div })).Ir;
-        var divCall = Assert.IsType<IrCall>(Assert.Single(divIr));
+        var divCall = RecordedOperation(divIr);
         Assert.Equal("PPC_PsDiv", divCall.Target);
         Assert.Equal(new[] { "f2", "f3" }, divCall.Arguments.Select(a => a.RegisterName));
 
@@ -290,7 +314,7 @@ public class PairedSingleLifterTests
             "ps_madds0.",
             new PpcOperand[] { Fpr(1), Fpr(2), Fpr(3), Fpr(4) });
         var madds0Ir = Assert.Single(new PpcLifter().Lift(new[] { madds0 })).Ir;
-        Assert.Equal("PPC_PsMadds0", Assert.IsType<IrCall>(Assert.Single(madds0Ir)).Target);
+        Assert.Equal("PPC_PsMadds0", RecordedOperation(madds0Ir).Target);
 
         var madds1 = PpcInstruction.Synthetic(
             0x80000004,
@@ -298,7 +322,7 @@ public class PairedSingleLifterTests
             "ps_madds1.",
             new PpcOperand[] { Fpr(1), Fpr(2), Fpr(3), Fpr(4) });
         var madds1Ir = Assert.Single(new PpcLifter().Lift(new[] { madds1 })).Ir;
-        var madds1Call = Assert.IsType<IrCall>(Assert.Single(madds1Ir));
+        var madds1Call = RecordedOperation(madds1Ir);
         Assert.Equal("PPC_PsMadds1", madds1Call.Target);
         Assert.Equal(new[] { "f2", "f3", "f4" }, madds1Call.Arguments.Select(a => a.RegisterName));
 
@@ -308,7 +332,7 @@ public class PairedSingleLifterTests
             "ps_sum0.",
             new PpcOperand[] { Fpr(5), Fpr(6), Fpr(7), Fpr(8) });
         var sum0Ir = Assert.Single(new PpcLifter().Lift(new[] { sum0 })).Ir;
-        var sum0Call = Assert.IsType<IrCall>(Assert.Single(sum0Ir));
+        var sum0Call = RecordedOperation(sum0Ir);
         Assert.Equal("PPC_PsSum0", sum0Call.Target);
         Assert.Equal(new[] { "f6", "f8", "f7" }, sum0Call.Arguments.Select(a => a.RegisterName));
 
@@ -318,7 +342,7 @@ public class PairedSingleLifterTests
             "ps_sum1.",
             new PpcOperand[] { Fpr(5), Fpr(6), Fpr(7), Fpr(8) });
         var sum1Ir = Assert.Single(new PpcLifter().Lift(new[] { sum1 })).Ir;
-        var sum1Call = Assert.IsType<IrCall>(Assert.Single(sum1Ir));
+        var sum1Call = RecordedOperation(sum1Ir);
         Assert.Equal("PPC_PsSum1", sum1Call.Target);
         Assert.Equal(new[] { "f6", "f8", "f7" }, sum1Call.Arguments.Select(a => a.RegisterName));
 
@@ -328,7 +352,7 @@ public class PairedSingleLifterTests
             "ps_muls0.",
             new PpcOperand[] { Fpr(9), Fpr(10), Fpr(11) });
         var muls0Ir = Assert.Single(new PpcLifter().Lift(new[] { muls0 })).Ir;
-        Assert.Equal("PPC_PsMuls0", Assert.IsType<IrCall>(Assert.Single(muls0Ir)).Target);
+        Assert.Equal("PPC_PsMuls0", RecordedOperation(muls0Ir).Target);
 
         var muls1 = PpcInstruction.Synthetic(
             0x8000000C,
@@ -336,7 +360,7 @@ public class PairedSingleLifterTests
             "ps_muls1.",
             new PpcOperand[] { Fpr(12), Fpr(13), Fpr(14) });
         var muls1Ir = Assert.Single(new PpcLifter().Lift(new[] { muls1 })).Ir;
-        Assert.Equal("PPC_PsMuls1", Assert.IsType<IrCall>(Assert.Single(muls1Ir)).Target);
+        Assert.Equal("PPC_PsMuls1", RecordedOperation(muls1Ir).Target);
     }
 
     [Fact]
@@ -356,7 +380,7 @@ public class PairedSingleLifterTests
             "ps_abs.",
             new PpcOperand[] { Fpr(3), Fpr(4) });
         var absIr = Assert.Single(new PpcLifter().Lift(new[] { abs })).Ir;
-        Assert.Equal("PPC_PsAbs", Assert.IsType<IrCall>(Assert.Single(absIr)).Target);
+        Assert.Equal("PPC_PsAbs", RecordedOperation(absIr).Target);
 
         var mr = PpcInstruction.Synthetic(
             0x80000008,
@@ -376,7 +400,7 @@ public class PairedSingleLifterTests
             new PpcOperand[] { Fpr(5), Fpr(6) });
         Assert.Equal(
             "PPC_PsMr",
-            Assert.IsType<IrCall>(Assert.Single(Assert.Single(new PpcLifter().Lift(new[] { mrDot })).Ir)).Target);
+            RecordedOperation(Assert.Single(new PpcLifter().Lift(new[] { mrDot })).Ir).Target);
 
         var cmpo0 = PpcInstruction.Synthetic(
             0x8000000C,

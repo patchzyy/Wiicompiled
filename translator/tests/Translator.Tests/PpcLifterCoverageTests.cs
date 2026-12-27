@@ -431,16 +431,24 @@ public class PpcLifterCoverageTests
             Assert.Equal(0, Assert.IsType<IrAssign>(Assert.Single(ir)).Value.Constant);
         }
 
-        var mtxer = Instruction(0, "mtxer", Gpr(6));
-        Assert.Equal("xer", Assert.IsType<IrAssign>(Assert.Single(Assert.Single(lifter.Lift(new[] { mtxer })).Ir)).Destination);
-
-        var mfxer = Instruction(0, "mfxer", Gpr(7));
-        Assert.Equal("xer", Assert.IsType<IrAssign>(Assert.Single(Assert.Single(lifter.Lift(new[] { mfxer })).Ir)).Value.RegisterName);
-
         var divw = Instruction(0, "divw.", Gpr(10), Gpr(11), Gpr(12));
         var divwIr = Assert.Single(lifter.Lift(new[] { divw })).Ir;
         Assert.Equal("div", Assert.IsType<IrBinary>(divwIr[0]).Op);
         Assert.IsType<IrSetCrField>(divwIr[1]);
+    }
+
+    [Fact]
+    public void XerMovesKeepOnlyBroadwayFields()
+    {
+        var lifter = new PpcLifter();
+        IrInstruction Lift(PpcInstruction instruction) => Assert.Single(Assert.Single(lifter.Lift(new[] { instruction })).Ir);
+        var mask = IrValue.Imm(0xE000FF7Fu);
+        var write = new IrBinary("xer", IrValue.Register("r6"), mask, "and");
+        var read = new IrBinary("r7", IrValue.Register("xer"), mask, "and");
+        Assert.Equal(write, Lift(Instruction(0, "mtxer", Gpr(6))));
+        Assert.Equal(write, Lift(Instruction(0, "mtspr", new PpcImmediateOperand(1), Gpr(6))));
+        Assert.Equal(read, Lift(Instruction(0, "mfxer", Gpr(7))));
+        Assert.Equal(read, Lift(Instruction(0, "mfspr", Gpr(7), new PpcImmediateOperand(1))));
     }
 
     [Fact]

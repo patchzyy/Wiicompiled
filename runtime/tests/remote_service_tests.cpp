@@ -29,6 +29,7 @@ using Bytes = std::vector<uint8_t>;
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
+#include <iterator>
 #include <mutex>
 
 namespace {
@@ -75,16 +76,36 @@ int SDLCALL SDL_hid_close(SDL_hid_device*) {
 
 int SDLCALL SDL_hid_write(SDL_hid_device*, const unsigned char* data, size_t size) {
     std::lock_guard lock(mutex);
+    static const Bytes ids[] = {
+        {0, 0, 0xA4, 0x20, 0, 0}, {0, 0, 0xA4, 0x20, 1, 1},
+        {1, 0, 0xA4, 0x20, 3, 1}, {0, 0, 0xA4, 0x20, 1, 3},
+    };
+    static size_t nextId = 0;
+    static bool unplug = false, stopped = false;
     if (data[0] == 0x15) {
+        unplug = nextId == std::size(ids);
+        reports.push_back({0x20, 0, 0, static_cast<uint8_t>(unplug ? 2 : 0), 0, 0, 0x60});
+    } else if (data[0] == 0x10 && std::exchange(unplug, false)) {
+        // unplug while asleep. the next button press needs a fresh reporting mode.
         reports.push_back({0x20, 0, 0, 0, 0, 0, 0x60});
+        stopped = true;
+        nextId = 0;
+    } else if (data[0] == 0x12 && size >= 3 && data[2] == 0x30 && std::exchange(stopped, false)) {
+        reports.push_back({0x30, 0, 8});
     } else if (data[0] == 0x11 && data[1] == 0x12) {
-        // acknowledge the game, then report a nunchuk and lower battery
+        // acknowledge the game, then report an extension and lower battery
         reports.push_back({0x22, 0x10, 0x08, 0x11, 0});
         reports.push_back({0x20, 0, 0, 2, 0, 0, 0x46});
+        nextId = 0;
+    } else if (data[0] == 0x17) {
+        CHECK(nextId < std::size(ids));
+        const auto& id = ids[nextId++];
         Bytes extension(22);
         extension[0] = 0x21;
-        extension[3] = 0x50;
-        extension[5] = 0xfa;
+        CHECK(size >= 7 && (data[6] == 6 || data[6] == 16));
+        extension[3] = static_cast<uint8_t>((data[6] - 1) << 4);
+        extension[5] = data[4];
+        std::copy(id.begin(), id.end(), extension.begin() + data[6]);
         reports.push_back(std::move(extension));
     }
     ready.notify_one();
@@ -140,14 +161,24 @@ int main(int argc, char** argv) {
         CHECK(WaitUntil([&] { return client->PopInputReport(0, input) && input[0] == 0x22; }));
         CHECK(input == Bytes({0x22, 0x10, 0x08, 0x11, 0}));
     };
+    auto expectExtension = [&](std::string_view name, uint8_t length = 6) {
+        const uint8_t readId[] = {0x17, 4, 0xA4, 0, static_cast<uint8_t>(0x100 - length), 0, length};
+        client->SendOutputReport(0, readId, sizeof(readId));
+        CHECK(WaitUntil([&] { return client->Slot(0).extension == name; }));
+    };
     exchangeReport();
-    CHECK(WaitUntil([&] { return client->Slot(0).extension == "Nunchuk"; }));
+    expectExtension("Nunchuk");
     CHECK(std::getchar() == '\n');
     if (mode == "crash") std::_Exit(0);
     if (mode == "launcher-exit") exchangeReport();
     if (mode == "close") {
+        expectExtension("Classic Controller");
+        expectExtension("Classic Controller Pro", 16);
+        expectExtension("Extension");
         client->OnGuestDisconnect(0);
         CHECK(WaitUntil([&] { return client->Slot(0).asleep; }));
+        CHECK(WaitUntil([&] { return client->ConsumeWake(0); }));
+        CHECK(client->Slot(0).extension.empty());
     }
     Wiimote::DisconnectRemoteService();
     CHECK(!client->IsAttached(0));

@@ -7,6 +7,12 @@
 
 namespace RuntimeNandGuestPath {
 
+inline std::string_view WorkingDirectory(std::string_view buffer) {
+    const auto end = buffer.find('\0');
+    if (end == std::string_view::npos || !end || buffer.front() != '/') return {};
+    return buffer.substr(0, end);
+}
+
 // A guest path component may only ever name an entry directly inside the directory it is
 // appended to. ':' is refused on every host so a profile behaves the same everywhere: on
 // Windows it forms a drive prefix ("C:"), which std::filesystem appends by *replacing* the

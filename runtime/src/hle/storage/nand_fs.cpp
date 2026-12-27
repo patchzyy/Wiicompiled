@@ -7,7 +7,7 @@
 #include "isa/big_endian.h"
 #include "hle/storage/riivolution.h"
 #include "nand_guest_path.h"
-#include "host_file.h"
+#include "platform/host_platform.h"
 #include "runtime_log.h"
 #include "u8_archive.h"
 
@@ -47,34 +47,16 @@ void LogNandWarning(const char* func, const char* fmt, ...) {
 // File Descriptor Management
 // ============================================================================
 
-std::map<int32_t, FileHandle> g_fileHandles;
-static int32_t g_nextFd = 100; // Start at 100 to avoid confusion with stdio fds
+NandFile::Table g_fileHandles;
 std::mutex g_fdMutex;
 
-int32_t AllocateFd(const std::filesystem::path& path, FILE* file, int32_t mode) {
+int32_t OpenFd(const std::filesystem::path& path, int32_t mode, NandFile::OpenKind kind) {
     std::lock_guard<std::mutex> lock(g_fdMutex);
-    int32_t fd = g_nextFd++;
-    g_fileHandles[fd] = {file, path, mode, 0};
-    return fd;
+    return g_fileHandles.Open(path, mode, kind);
 }
 
 FileHandle* GetHandle(int32_t fd) {
-    auto it = g_fileHandles.find(fd);
-    if (it == g_fileHandles.end()) {
-        return nullptr;
-    }
-    return &it->second;
-}
-
-void CloseFd(int32_t fd) {
-    std::lock_guard<std::mutex> lock(g_fdMutex);
-    auto it = g_fileHandles.find(fd);
-    if (it != g_fileHandles.end()) {
-        if (it->second.file) {
-            std::fclose(it->second.file);
-        }
-        g_fileHandles.erase(it);
-    }
+    return g_fileHandles.Get(fd);
 }
 
 // ============================================================================
@@ -92,6 +74,18 @@ std::string CurrentNandDataDir() {
     return NandDataDir(DiscInfo::TitleId());
 }
 
+std::string NandWorkingDirectory() {
+    // the sdk can change directories in translated code between host calls.
+    const uint32_t address = GUEST_ADDRESS(NAND::sCurrentDir);
+    constexpr size_t capacity = 64;
+    if (IsGuestSymbolKnown(address) && Memory::Contains(address, capacity)) {
+        const auto* path = reinterpret_cast<const char*>(Memory::GetPointer(address, capacity));
+        const auto cwd = RuntimeNandGuestPath::WorkingDirectory({path, capacity});
+        if (!cwd.empty()) return std::string(cwd);
+    }
+    return CurrentNandDataDir();
+}
+
 const std::filesystem::path& GetNandBasePath() {
     std::call_once(g_dolphinWiiBaseOnce, []() {
         g_dolphinWiiBase = RuntimeNandPath::DiscoverNandRootPath();
@@ -104,25 +98,43 @@ std::string HostPathText(const std::filesystem::path& path) {
     return RuntimeConfigFile::PathToUtf8(path);
 }
 
-FILE* NandFopen(const std::filesystem::path& path, const char* mode) {
-    return RuntimeHostFile::Open(path, mode);
-}
-
 bool NandRemove(const std::filesystem::path& path) {
     std::error_code ec;
     return std::filesystem::remove(path, ec) && !ec;
 }
 
-bool NandRename(const std::filesystem::path& from, const std::filesystem::path& to) {
-    std::error_code ec;
-    std::filesystem::rename(from, to, ec);
-    return !ec;
-}
+// ios starts with an empty /tmp. keep other games' staging files outside this launch's view.
+struct NandSessionTemp {
+    std::filesystem::path path;
+
+    NandSessionTemp() {
+        std::error_code ec;
+        const auto parent = GetNandBasePath() / "tmp";
+        std::filesystem::create_directories(parent, ec);
+        if (!ec) {
+            const auto scratch = RuntimeNandSettings::CreateScratchDirectory(
+                parent, std::to_string(RuntimePlatform::CurrentProcessId()), ec, ".wiicompiled-");
+            if (scratch) path = *scratch;
+        }
+        if (ec) LogNandError("tmp", "could not create session directory: %s", ec.message().c_str());
+    }
+    ~NandSessionTemp() {
+        // only remove empty directories. interrupted writes may still be recoverable.
+        std::error_code ec;
+        if (!path.empty()) std::filesystem::remove(path, ec);
+    }
+};
 
 // Guest paths are absolute and already lexically resolved against the NAND root, so
 // they are appended as relative components instead of replacing the root. Empty when a
 // component could leave the root (see nand_guest_path.h).
 static std::filesystem::path BuildHostNandPath(const std::string& wiiPathStr) {
+    if (wiiPathStr == "/tmp" || wiiPathStr.starts_with("/tmp/")) {
+        static const NandSessionTemp session;
+        if (session.path.empty()) return {};
+        return RuntimeNandGuestPath::AppendBelowRoot(session.path, std::string_view(wiiPathStr).substr(4))
+            .value_or(std::filesystem::path{});
+    }
     auto hostPath = RuntimeNandGuestPath::AppendBelowRoot(GetNandBasePath(), wiiPathStr);
     return hostPath ? std::move(*hostPath) : std::filesystem::path{};
 }
@@ -165,7 +177,7 @@ static std::string NormalizeAbsoluteWiiPath(const char* wiiPath) {
     std::string path = wiiPath;
     std::replace(path.begin(), path.end(), '\\', '/');
     if (path[0] != '/') {
-        std::string cwd = CurrentNandDataDir();
+        std::string cwd = NandWorkingDirectory();
         if (!cwd.empty() && cwd.back() != '/') {
             cwd.push_back('/');
         }
@@ -395,17 +407,11 @@ bool CreateParentDirectories(const std::filesystem::path& path) {
 // stdio helpers shared by the NAND* library and the IOS_* device layer
 // ============================================================================
 
-int NandSeekOrigin(int32_t whence) {
-    if (whence == 1) return SEEK_CUR;
-    if (whence == 2) return SEEK_END;
-    return SEEK_SET;
-}
-
 NandFileExtent NandProbeFileExtent(FILE* file) {
     NandFileExtent extent;
     extent.position = std::ftell(file);
-    std::fseek(file, 0, SEEK_END);
+    if (extent.position < 0 || std::fseek(file, 0, SEEK_END) != 0) return {-1, -1};
     extent.size = std::ftell(file);
-    std::fseek(file, extent.position, SEEK_SET);
+    if (std::fseek(file, extent.position, SEEK_SET) != 0) return {-1, -1};
     return extent;
 }

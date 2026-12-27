@@ -9,7 +9,6 @@
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
-#include "hle/gx/gx_internal.h"
 #include "os_host_call.h"
 
 // ============================================================================
@@ -65,7 +64,7 @@ void DcRangeOp(const char* label, uint32_t addr, uint32_t length)
         return;
     }
 
-    GxNotifyGuestRamDmaWrite(range.start, range.size);
+    OsHostCall::NotifyGuestRamDmaWrite(range.start, range.size);
 }
 } // namespace
 
@@ -113,6 +112,8 @@ namespace {
 constexpr uint32_t kCacheOpLineSize = 32u;
 constexpr uint32_t kLcOpPageSize = 4096u;
 constexpr uint32_t kLcOpMaxBlocksPerTransfer = 128u;
+constexpr uint32_t kHid2LockedCacheEnable = 0x10000000u;
+constexpr uint32_t kHid2DmaErrorEnables = 0x000f0000u;
 
 uint32_t AlignDown32(uint32_t value)
 {
@@ -170,6 +171,16 @@ extern "C" void DCZeroRange_HLE(CpuContext* ctx)
     }
 }
 
+extern "C" void LCEnable_HLE(CpuContext* ctx)
+{
+    ctx->hid2 |= kHid2LockedCacheEnable | kHid2DmaErrorEnables;
+}
+
+extern "C" void LCDisable_HLE(CpuContext* ctx)
+{
+    ctx->hid2 &= ~kHid2LockedCacheEnable;
+}
+
 extern "C" void LCLoadBlocks_HLE(CpuContext* ctx)
 {
     const uint32_t dstAddr = static_cast<uint32_t>(ctx->gpr[3]);
@@ -200,17 +211,18 @@ extern "C" uint32_t LCStoreData_HLE(CpuContext* ctx)
 {
     const uint32_t dstAddr = static_cast<uint32_t>(ctx->gpr[3]);
     const uint32_t srcAddr = static_cast<uint32_t>(ctx->gpr[4]);
-    const uint32_t len = static_cast<uint32_t>(ctx->gpr[5]);
+    // locked cache dma transfers whole lines, including the final partial line
+    const uint32_t len = AlignUp32(ctx->gpr[5]);
     if (CopyGuestRange(dstAddr, srcAddr, len, "LCStoreData") && len != 0) {
         OsHostCall::NotifyGuestRamDmaWrite(dstAddr, len);
     }
 
-    const uint32_t pagesQueued = len == 0 ? 0u : ((len + kLcOpPageSize - 1u) / kLcOpPageSize);
+    const uint32_t pagesQueued = len == 0 ? 0u : 1u + (len - 1u) / kLcOpPageSize;
     ctx->gpr[3] = pagesQueued;
     return pagesQueued;
 }
 
-extern "C" uint32_t LCQueueLength_HLE(CpuContext*)
+extern "C" uint32_t LCQueueLength_HLE()
 {
     // We execute LC transfers synchronously, so the DMA queue is always drained.
     return 0;
@@ -221,17 +233,33 @@ extern "C" void LCQueueWait_HLE(CpuContext*)
     // Synchronous HLE copy completes immediately.
 }
 
-PPC_NATIVE_OVERRIDE_VOID(DCEnable, Cache_Maintenance_Stub, (), ()); // DCEnable
+extern "C" void DCEnable_HLE(CpuContext* cpu)
+{
+    cpu->hid0 |= 0x4000u;
+}
+
+extern "C" void ICEnable_HLE(CpuContext* cpu)
+{
+    cpu->hid0 |= 0x8000u;
+}
+
+extern "C" void OS____CacheInit(CpuContext* cpu)
+{
+    ICEnable_HLE(cpu);
+    DCEnable_HLE(cpu);
+}
+
+PPC_NATIVE_OVERRIDE_VOID(DCEnable, DCEnable_HLE, (CpuContext* cpu), (cpu));
 PPC_NATIVE_OVERRIDE_VOID(DCZeroRange, DCZeroRange_HLE, (CpuContext* ctx), (ctx)); // DCZeroRange
 PPC_NATIVE_OVERRIDE_VOID(ICInvalidateRange, Cache_Maintenance_Stub, (), ()); // ICInvalidateRange
 PPC_NATIVE_OVERRIDE_VOID(ICFlashInvalidate, Cache_Maintenance_Stub, (), ()); // ICFlashInvalidate
-PPC_NATIVE_OVERRIDE_VOID(ICEnable, Cache_Maintenance_Stub, (), ()); // ICEnable
-PPC_NATIVE_OVERRIDE_VOID(__LCEnable, Cache_Maintenance_Stub, (), ()); // __LCEnable
-PPC_NATIVE_OVERRIDE_VOID(LCEnable, Cache_Maintenance_Stub, (), ()); // LCEnable
-PPC_NATIVE_OVERRIDE_VOID(LCDisable, Cache_Maintenance_Stub, (), ()); // LCDisable
+PPC_NATIVE_OVERRIDE_VOID(ICEnable, ICEnable_HLE, (CpuContext* cpu), (cpu));
+PPC_NATIVE_OVERRIDE_VOID(__LCEnable, LCEnable_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(LCEnable, LCEnable_HLE, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE_VOID(LCDisable, LCDisable_HLE, (CpuContext* ctx), (ctx));
 PPC_NATIVE_OVERRIDE_VOID(LCLoadBlocks, LCLoadBlocks_HLE, (CpuContext* ctx), (ctx)); // LCLoadBlocks
 PPC_NATIVE_OVERRIDE_VOID(LCStoreBlocks, LCStoreBlocks_HLE, (CpuContext* ctx), (ctx)); // LCStoreBlocks
 PPC_NATIVE_OVERRIDE(LCStoreData, LCStoreData_HLE, uint32_t, (CpuContext* ctx), (ctx)); // LCStoreData
-PPC_NATIVE_OVERRIDE(LCQueueLength, LCQueueLength_HLE, uint32_t, (CpuContext* ctx), (ctx)); // LCQueueLength
+PPC_NATIVE_OVERRIDE(LCQueueLength, LCQueueLength_HLE, uint32_t, (), ());
 PPC_NATIVE_OVERRIDE_VOID(LCQueueWait, LCQueueWait_HLE, (CpuContext* ctx), (ctx)); // LCQueueWait
-PPC_NATIVE_OVERRIDE_VOID(__OSCacheInit, Cache_Maintenance_Stub, (), ()); // OS____CacheInit
+PPC_NATIVE_OVERRIDE_VOID(__OSCacheInit, OS____CacheInit, (CpuContext* cpu), (cpu));

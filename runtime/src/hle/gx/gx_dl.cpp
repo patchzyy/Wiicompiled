@@ -1054,12 +1054,8 @@ static void ApplyAuroraVtxDesc() {
     s_appliedVtxDescValid = true;
 }
 
-// Size of one element of the guest array an indexed attribute reads from. An
-// NBT3 normal is indexed per 3-component group, not per 9-component triple.
+// even with separate nbt indices, the last index can address the tangent at components 6-8
 static uint32_t GetIndexedAttrElementSizeBytes(GXAttr attr, const VtxAttrFmt& fmt) {
-    if (attr == GX_VA_NRM && fmt.cnt == GX_NRM_NBT3) {
-        return 3u * static_cast<uint32_t>(GetCompSizeBytes(fmt.type));
-    }
     return DirectAttrByteSize(attr, fmt, /*matrixAttrIsOneByte=*/false, /*fallbackComps=*/0u);
 }
 

@@ -51,6 +51,12 @@ int main() {
         const auto occupiedFile = scratchParent / ".setting-init-fixed-1";
         { std::ofstream output(occupiedFile); output << "leave this file alone"; }
         std::error_code scratchError;
+        const auto first = CreateScratchDirectory(scratchParent, "boot", scratchError, ".wiicompiled-");
+        Require(first.has_value(), "The first boot must own a new temporary directory");
+        { std::ofstream output(*first / "banner.bin"); output << "interrupted"; }
+        const auto second = CreateScratchDirectory(scratchParent, "boot", scratchError, ".wiicompiled-");
+        Require(second && std::filesystem::is_empty(*second) && ReadBytes(*first / "banner.bin") == "interrupted",
+                "Reused process ids must not expose or overwrite old temporary saves");
         const auto claimed = CreateScratchDirectory(scratchParent, "fixed", scratchError);
         Require(claimed && *claimed == scratchParent / ".setting-init-fixed-2" && !scratchError,
                 "Retry collisions with both existing directories and files");

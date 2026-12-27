@@ -33,7 +33,7 @@ public:
 
     // Guest accepted / rejected this remote's Connection Request.
     bool IsRequesting() const { return m_baseband == Baseband::Requesting; }
-    void OnAccepted(uint8_t role);
+    void OnAccepted();
     void OnRejected(uint8_t reason, uint64_t nowUs);
     // Guest paged this remote. Returns false when the remote cannot answer.
     bool OnPaged(uint64_t nowUs);
@@ -42,7 +42,7 @@ public:
     // The physical remote vanished while connected: tells the guest.
     void DropFromRemote(uint8_t reason);
 
-    void ReceiveL2cap(const uint8_t* frame, size_t size);
+    void ReceiveL2cap(const uint8_t* frame, size_t size, uint64_t nowUs);
 
     Baseband BasebandState() const { return m_baseband; }
     LinkState State() const { return m_state; }
@@ -55,18 +55,21 @@ private:
         uint16_t remoteMtu = 672;
         bool weInitiated = false;
         bool connected = false;        // connection response success seen/sent
-        bool configSent = false;       // our Configuration Request is out
+        bool pending = false;          // the peer requested more time
         bool localConfigured = false;  // the guest accepted our configuration
         bool remoteConfigured = false; // we accepted the guest's configuration
         uint8_t connectIdent = 0;
         uint8_t configIdent = 0;
-        uint64_t requestUs = 0;
+        uint64_t deadlineUs = 0;
+        uint64_t configDeadlineUs = 0;
         std::vector<uint8_t> pendingOptions; // continued Configuration Request
         bool Open() const { return connected && localConfigured && remoteConfigured; }
+        void StartTimer(uint64_t nowUs, bool extended = false);
     };
 
     Channel* FindByLocal(uint16_t cid);
     Channel* FindByPsm(uint16_t psm);
+    bool RemoteCidAvailable(uint16_t cid) const;
     uint16_t AllocateCid() const;
     uint8_t NextIdent();
 
@@ -80,14 +83,14 @@ private:
     void HandleConfigurationRequest(uint8_t ident, const uint8_t* p, size_t n);
     void HandleConfigurationResponse(uint8_t ident, const uint8_t* p, size_t n);
     void HandleDisconnectionRequest(uint8_t ident, const uint8_t* p, size_t n);
-    void HandleDisconnectionResponse(const uint8_t* p, size_t n);
+    void RejectInvalidCid(uint8_t ident, uint16_t dcid, uint16_t scid);
     void HandleChannelData(Channel& channel, const uint8_t* data, size_t size);
     void HandleHidControl(Channel& channel, const uint8_t* data, size_t size);
     void UpdateState();
     void SetState(LinkState state);
     void ForwardInput();
     void SendInput(const Channel& interrupt, const std::vector<uint8_t>& report);
-    void ClearConnection();
+    void ClearConnection(bool byGuest);
 
     Controller& m_controller;
     size_t m_slot;

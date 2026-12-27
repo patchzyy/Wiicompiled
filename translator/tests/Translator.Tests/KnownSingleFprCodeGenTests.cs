@@ -309,7 +309,7 @@ public sealed class KnownSingleFprCodeGenTests
             Stfs("f2"),
             new IrReturn(null))));
 
-        Assert.Contains("f3.d = static_cast<double>(PpcForceSingleValueInline(f1.d + f2.d));", code, StringComparison.Ordinal);
+        Assert.Contains("f3.d = static_cast<double>(PpcForceSingleValueInline(PpcFaddInline(f1.d, f2.d)));", code, StringComparison.Ordinal);
         Assert.Contains("f4.d = PpcFmulsInline(f1.d, f2.d);", code, StringComparison.Ordinal);
         Assert.Contains("MemoryInline::FlatWriteFloat32(r4, f2.d);", code, StringComparison.Ordinal);
         Assert.DoesNotContain("KnownSingle", code, StringComparison.Ordinal);
@@ -327,7 +327,7 @@ public sealed class KnownSingleFprCodeGenTests
 
         Assert.Contains("f3.d = PpcFmulsSingleMultiplierInline(f1.d, f2.d);", code, StringComparison.Ordinal);
         Assert.Contains("f4.d = PpcFmulsInline(f2.d, f1.d);", code, StringComparison.Ordinal);
-        Assert.Contains("f5.d = static_cast<double>(PpcForceSingleValueInline(f1.d + f2.d));", code, StringComparison.Ordinal);
+        Assert.Contains("f5.d = static_cast<double>(PpcForceSingleValueInline(PpcFaddInline(f1.d, f2.d)));", code, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -340,7 +340,7 @@ public sealed class KnownSingleFprCodeGenTests
             Single("PPC_FmulsNoNi", "f4", "f1", "f2"),
             new IrReturn(null))));
 
-        Assert.Contains("f3.d = static_cast<double>(static_cast<float>(f1.d + f2.d));", code, StringComparison.Ordinal);
+        Assert.Contains("f3.d = static_cast<double>(static_cast<float>(PpcFaddInline(f1.d, f2.d)));", code, StringComparison.Ordinal);
         Assert.Contains("f4.d = PpcFmulsNoNiInline(f1.d, f2.d);", code, StringComparison.Ordinal);
     }
 
@@ -357,7 +357,7 @@ public sealed class KnownSingleFprCodeGenTests
             new IrReturn(null))));
 
         Assert.Contains("f3.d = PpcFmulsInline(f1.d, f2.d);", code, StringComparison.Ordinal);
-        Assert.Contains("f3.d = static_cast<double>(PpcForceSingleValueInline(f1.d + f1.d));", code, StringComparison.Ordinal);
+        Assert.Contains("f3.d = static_cast<double>(PpcForceSingleValueInline(PpcFaddInline(f1.d, f1.d)));", code, StringComparison.Ordinal);
         Assert.DoesNotContain("KnownSingle", code, StringComparison.Ordinal);
         Assert.DoesNotContain("SingleMultiplier", code, StringComparison.Ordinal);
     }
@@ -374,7 +374,7 @@ public sealed class KnownSingleFprCodeGenTests
                 Single("PPC_Fadds", "f4", "f1", "f1"),
                 new IrReturn(null))));
 
-        Assert.Contains("f3.d = static_cast<double>(PpcForceSingleValueInline(static_cast<double>(fpr_single_1) + f2.d));", code, StringComparison.Ordinal);
+        Assert.Contains("f3.d = static_cast<double>(PpcForceSingleValueInline(PpcFaddInline(static_cast<double>(fpr_single_1), f2.d)));", code, StringComparison.Ordinal);
         Assert.Contains("f4.d = static_cast<double>(PpcFaddsSingleInline(fpr_single_1, fpr_single_1));", code, StringComparison.Ordinal);
     }
 
@@ -495,6 +495,20 @@ public sealed class KnownSingleFprCodeGenTests
         Assert.Contains("fpr_single_2 = PpcFmulsSingleInline(PpcGetPs0Inline(fpr_pair_2), PpcGetPs0Inline(fpr_pair_3));", code, StringComparison.Ordinal);
         Assert.DoesNotContain("PpcM128ToPsInline(fpr_pair_2)", code, StringComparison.Ordinal);
         Assert.Contains("f3.d = PpcM128ToPsInline(fpr_pair_3);", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ScalarArithmeticAcceptsRawPs0FromMoves()
+    {
+        var code = Emit(Function(Block("entry",
+            Single("PPC_PsMerge00", "f2", "f5", "f6"),
+            Lfs("f3"),
+            Single("PPC_Fmuls", "f2", "f2", "f3"),
+            Stfs("f2"),
+            new IrReturn(null))));
+
+        Assert.Contains("PpcFmulsSingleInline(PpcLoadedSingle{PpcGetPs0Inline(fpr_pair_2)}, PpcLoadedSingle{fpr_single_3})",
+            code, StringComparison.Ordinal);
     }
 
     [Fact]

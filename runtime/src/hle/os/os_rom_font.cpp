@@ -46,6 +46,8 @@ const std::vector<RomFont>& RomFonts() {
 
 // __OSReadROM(buffer, length, offset)
 extern "C" int32_t OS____ReadROM_HLE(uint32_t buffer, uint32_t length, uint32_t offset) {
+    // the sdk shifts the offset left six bits into a 32-bit exi command.
+    offset &= 0x03FFFFFFu;
     auto* out = Memory::GetPointer(buffer, length);
     std::memset(out, 0, length);
     for (const RomFont& font : RomFonts()) {

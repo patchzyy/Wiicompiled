@@ -6,6 +6,14 @@
 
 #include <algorithm>
 
+#undef REGISTER_NATIVE_FUNCTION
+#define REGISTER_NATIVE_FUNCTION(symbol, fn)
+#include "../src/hle/gx/gx_dl.cpp"
+
+namespace aurora::gfx {
+extern uint32_t g_testDrawCount;
+}
+
 namespace aurora::gfx::testing {
 extern std::vector<uint8_t> storageData;
 }
@@ -27,6 +35,8 @@ namespace GxWorker {
 namespace detail {
 constinit thread_local bool t_onWorker = false;
 constinit thread_local int t_inlineDepth = 0;
+void* Reserve(size_t, void (*)(void*)) { throw std::logic_error("unexpected deferred command"); }
+void Commit() {}
 }
 void FifoWrite(uint32_t value, uint32_t size) { g_deferredWrites.emplace_back(value, size); }
 void FifoBurst(const uint8_t* bytes, uint32_t size) { g_deferredBursts.emplace_back(bytes, bytes + size); }
@@ -39,6 +49,7 @@ bool Memory::Contains(uint32_t address, size_t length) {
 uint8_t MemoryInline::Read8Slow(uint32_t address) { return g_guestBytes.at(address - kGuestBase); }
 uint16_t MemoryInline::Read16Slow(uint32_t address) { return BigEndian::Read16(&g_guestBytes.at(address - kGuestBase)); }
 uint32_t MemoryInline::Read32Slow(uint32_t address) { return BigEndian::Read32(&g_guestBytes.at(address - kGuestBase)); }
+float MemoryInline::ReadFloat32Slow(uint32_t address) { return std::bit_cast<float>(Read32Slow(address)); }
 void MemoryInline::Write8Slow(uint32_t address, uint8_t value) { g_guestBytes.at(address - kGuestBase) = value; }
 void MemoryInline::Write16Slow(uint32_t address, uint16_t value) {
     BigEndian::Write16(&g_guestBytes.at(address - kGuestBase), value);
@@ -59,10 +70,6 @@ void WriteDisplayListData(uint32_t value, uint32_t size) {
         ++g_dlRecordState.count;
     }
 }
-extern "C" void GX__CallDisplayList(uint32_t address, uint32_t size) {
-    GXCallDisplayList(GuestToHostPtr(address, size), size);
-}
-void GxCallDisplayListFromFifo(uint32_t address, uint32_t size) { GX__CallDisplayList(address, size); }
 
 extern void GxWorkerReplayFifoBurst(const uint8_t* bytes, uint32_t size);
 
@@ -78,6 +85,8 @@ protected:
         GxWorker::detail::g_active = false;
         GxWorker::detail::t_onWorker = false;
         g_alphaCompareValid = false;
+        DlScanCache().Clear();
+        InvalidateAppliedAuroraState();
     }
 
     void TearDown() override {
@@ -207,6 +216,39 @@ TEST_F(RuntimeFifoInvalidationTest, CallPacketForwardsChildInvalidation) {
     seed_cache();
     decode_fifo(capture_fifo());
     expect_invalidated();
+}
+
+TEST_F(RuntimeFifoInvalidationTest, FlattenedNormalDrawKeepsFollowingBpWriteOnCachedReplay) {
+    const uint8_t list[]{
+        0x08, 0xa1, 0, 0, 0x11, 0, // normal array at 0x80001100
+        0x08, 0xb1, 0, 0, 0, 3,
+        0x08, 0x50, 0, 0, 0x1a, 0,
+        0x08, 0x60, 0, 0, 0, 0,
+        0x08, 0x70, 0x80, 0, 4, 1, // normalindex3 without nbt
+        GX_TRIANGLES, 0, 3,
+        0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 2,
+        0x61, 0x41, 0x12, 0x34, 0x56,
+    };
+    std::memcpy(g_guestBytes.data(), list, sizeof(list));
+    std::fill_n(g_guestBytes.begin() + 0x100, 9, 1);
+    GxNotifyDisplayListMemoryWrite(kGuestBase, sizeof(list));
+    const auto key = GxDisplayListScanCache::MakeIdentityKey(kGuestBase, sizeof(list), HashScanLayoutState());
+    for (int pass = 0; pass < 2; ++pass) {
+        g_hleGxState = {};
+        decode_fifo({0x61, 0x41, 0, 0, 0});
+        const auto before = aurora::gfx::g_testDrawCount;
+        GX__CallDisplayList(kGuestBase, sizeof(list));
+        decode_fifo(capture_fifo());
+        EXPECT_EQ(aurora::gfx::g_testDrawCount, before + 1);
+        EXPECT_EQ(gxState().vtxFmts[0].attrs[GX_VA_NRM].cnt, GX_NRM_XYZ);
+        EXPECT_EQ(gxState().bpRegCache[0x41], 0x41123456u);
+        const auto* record = DlScanCache().Find(key);
+        ASSERT_NE(record, nullptr);
+        EXPECT_FALSE(record->streamIsSource);
+        EXPECT_EQ(record->stream.size(), sizeof(list) - 12);
+        // without a cache flush the next call must still use the captured bp command
+        g_guestBytes[sizeof(list) - 1] = 0;
+    }
 }
 
 TEST_F(RuntimeFifoInvalidationTest, SameAddressUploadsNewVerticesAfterInvalidation) {

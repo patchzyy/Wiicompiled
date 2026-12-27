@@ -127,9 +127,11 @@ jobs:
             mkw_host_file_tests \
             mkw_system_bridge_tests \
             mkw_os_link_tests \
+            mkw_os_hle_tests \
             mkw_os_rom_font_tests \
             mkw_u8_archive_tests \
             mkw_dvd_contract_tests \
+            mkw_thp_decode_tests \
             mkw_runtime_config_io_tests \
             mkw_pad_trigger_tests \
             mkw_gx_interrupts_tests \
@@ -141,6 +143,7 @@ jobs:
             mkw_input_expr_tests \
             mkw_motion_trick_tests \
             mkw_bluetooth_controller_tests \
+            virtual_remote_tests \
             mkw_late_tick_start_tests \
             mkw_macos_native_compile \
             mkw_macos_context_abi_tests \

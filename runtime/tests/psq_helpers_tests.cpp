@@ -1,5 +1,6 @@
 #include "isa/ppc_isa_quantized.h"
 
+#include <algorithm>
 #include <array>
 #include <csignal>
 #include <cmath>
@@ -30,14 +31,20 @@ template <typename T> static double ReferenceIntegerLoad(uint32_t scale, uint32_
     return PpcMakePairedResultInline(ps0, 1.0f).d;
 }
 
-template <typename T> static void ReferenceIntegerStore(uint32_t scale, uint32_t addr, double value) {
+template <typename T, uint32_t W> static void ReferenceIntegerStore(uint32_t scale, uint32_t addr, double value) {
     const int exponent = scale < 32 ? int(scale) : int(scale) - 64;
-    const float ps0 = PpcBitCastToFloatInline(static_cast<uint32_t>(PpcBitCastToU64Inline(value) >> 32));
-    const float scaled = scale == 0 ? ps0 : ps0 * std::ldexp(1.0f, exponent);
-    constexpr T lo = std::numeric_limits<T>::min();
-    constexpr T hi = std::numeric_limits<T>::max();
-    const T result = scaled <= lo ? lo : scaled < hi ? static_cast<T>(scaled) : hi;
-    PsqTestMemory::Write(addr, static_cast<std::make_unsigned_t<T>>(result));
+    const auto quantize = [exponent](uint32_t bits) {
+        constexpr T lo = std::numeric_limits<T>::min();
+        constexpr T hi = std::numeric_limits<T>::max();
+        const float lane = PpcBitCastToFloatInline(bits);
+        const T result = std::isnan(lane) ? (std::signbit(lane) ? lo : hi)
+                                         : static_cast<T>(std::clamp<float>(std::ldexp(lane, exponent), lo, hi));
+        return static_cast<std::make_unsigned_t<T>>(result);
+    };
+    const uint64_t pair = PpcBitCastToU64Inline(value);
+    PsqTestMemory::Write(addr, quantize(static_cast<uint32_t>(pair >> 32)));
+    if constexpr (W == 0u)
+        PsqTestMemory::Write(addr + sizeof(T), quantize(static_cast<uint32_t>(pair)));
 }
 
 template <uint32_t I, typename T> static void CheckSingleStoreRounding() {
@@ -67,7 +74,7 @@ template <uint32_t I, typename T> static void CheckSingleStoreRounding() {
 template <uint32_t W> static double ReferenceLoad(uint32_t type, uint32_t scale, uint32_t addr) {
     if constexpr (W == 0u) {
         switch (type) {
-        case 0: return PpcLoadPairPsqFloatFastInline(addr);
+        case 0: return PpcBitCastToDoubleInline(Memory::Read64(addr));
         case 4: return PpcLoadPairPsqIntegerFastInline<uint8_t>(addr, scale);
         case 5: return PpcLoadPairPsqIntegerFastInline<uint16_t>(addr, scale);
         case 6: return PpcLoadPairPsqIntegerFastInline<int8_t>(addr, scale);
@@ -75,7 +82,7 @@ template <uint32_t W> static double ReferenceLoad(uint32_t type, uint32_t scale,
         }
     } else {
         switch (type) {
-        case 0: return PpcLoadSinglePsqFloatFastInline(addr);
+        case 0: return PpcBitCastToDoubleInline((uint64_t{Memory::Read32(addr)} << 32) | 0x3F800000u);
         case 4: return ReferenceIntegerLoad<uint8_t>(scale, addr);
         case 5: return ReferenceIntegerLoad<uint16_t>(scale, addr);
         case 6: return ReferenceIntegerLoad<int8_t>(scale, addr);
@@ -85,25 +92,23 @@ template <uint32_t W> static double ReferenceLoad(uint32_t type, uint32_t scale,
     std::abort();
 }
 template <uint32_t W> static void ReferenceStore(uint32_t type, uint32_t scale, uint32_t addr, double value) {
-    if constexpr (W == 0u) {
-        switch (type) {
-        case 0: PpcStorePairPsqFloatFastInline(addr, value); return;
-        case 4: PpcStorePairPsqQuantizedFastInline<uint8_t>(addr, value, scale); return;
-        case 5: PpcStorePairPsqQuantizedFastInline<uint16_t>(addr, value, scale); return;
-        case 6: PpcStorePairPsqQuantizedFastInline<int8_t>(addr, value, scale); return;
-        case 7: PpcStorePairPsqQuantizedFastInline<int16_t>(addr, value, scale); return;
-        }
-    } else {
-        switch (type) {
-        case 0:
-            Memory::Write32(addr, PpcConvertToSingleFTZInline(
-                PpcBitCastToU64Inline(static_cast<double>(PpcGetPs0Inline(value)))));
-            return;
-        case 4: ReferenceIntegerStore<uint8_t>(scale, addr, value); return;
-        case 5: ReferenceIntegerStore<uint16_t>(scale, addr, value); return;
-        case 6: ReferenceIntegerStore<int8_t>(scale, addr, value); return;
-        case 7: ReferenceIntegerStore<int16_t>(scale, addr, value); return;
-        }
+    if (type == 0) {
+        const auto storeBits = [](uint32_t bits) {
+            return PpcConvertToSingleFTZInline(PpcConvertToDoubleBitsInline(bits));
+        };
+        const uint64_t pair = PpcBitCastToU64Inline(value);
+        const uint32_t first = storeBits(static_cast<uint32_t>(pair >> 32));
+        if constexpr (W == 0u)
+            Memory::Write64(addr, (uint64_t{first} << 32) | storeBits(static_cast<uint32_t>(pair)));
+        else
+            Memory::Write32(addr, first);
+        return;
+    }
+    switch (type) {
+    case 4: ReferenceIntegerStore<uint8_t, W>(scale, addr, value); return;
+    case 5: ReferenceIntegerStore<uint16_t, W>(scale, addr, value); return;
+    case 6: ReferenceIntegerStore<int8_t, W>(scale, addr, value); return;
+    case 7: ReferenceIntegerStore<int16_t, W>(scale, addr, value); return;
     }
     std::abort();
 }
@@ -113,7 +118,7 @@ template <uint32_t W, uint32_t I> static void Check() {
         0, 0x80000000u, 1, 0x80000001u, 0x007FFFFFu, 0x00800000u,
         0x3F000000u, 0xBF000000u, 0x3F800000u, 0xBF800000u,
         0x437F0000u, 0x477FFF00u, 0xC7000000u, 0x7F7FFFFFu,
-        0x7F800000u, 0xFF800000u, 0x7F800001u, 0x7FC01234u, 0xFFC01234u
+        0x7F800000u, 0xFF800000u, 0x7F800001u, 0xFF812345u, 0x7FC01234u, 0xFFC01234u
     };
     auto* cpu = TryGetCpuContext();
     const auto savedGqr = cpu->gqr[I];
@@ -233,7 +238,8 @@ static void CheckU8Scale0LiteralBytes() {
         uint8_t expect1;
     };
     constexpr Case cases[] = {
-        {0x7FC01234u, 0xFFC01234u, 255u, 255u}, // +qNaN, -qNaN -> positive saturation (Gekko §2.3.4)
+        {0x7FC01234u, 0xFFC01234u, 255u, 0u},
+        {0xFF812345u, 0x7F800001u, 0u, 255u},
         {0x7F800001u, 0xFF800000u, 255u, 0u},   // +sNaN, -Inf
         {0x7F800000u, 0x80000000u, 255u, 0u},   // +Inf, -0.0f
         {0xBF800000u, 0x3F000000u, 0u, 0u},     // -1.0f, 0.5f
@@ -335,7 +341,9 @@ template <uint32_t Scale> static void CheckU8PairStore(float ps0, float ps1) {
     constexpr uint32_t addr = 96u;
     constexpr uint32_t offset = 17u;
     const auto quantize = [](float lane) {
-        return Scale == 0u ? PpcQuantizePsqU8Scale0Inline(lane) : PpcQuantizePsqU8Scale61Inline(lane);
+        const float scaled = Scale == 0u ? lane : lane / 8.0f;
+        if (std::isnan(lane)) return std::signbit(lane) ? uint8_t{0} : uint8_t{255};
+        return static_cast<uint8_t>(std::clamp(scaled, 0.0f, 255.0f));
     };
     const uint8_t expect0 = quantize(ps0);
     const uint8_t expect1 = quantize(ps1);
@@ -463,7 +471,8 @@ static void CheckStackFprs() {
         0ull, 0x8000000000000000ull, 1ull, 0x8000000000000001ull, 0x36A0000000000001ull,
         0xB80FFFFFFFFFFFFFull, 0x3810000000000000ull, 0x3FF0000010000000ull, 0x47EFFFFFF0000000ull,
         0xC7F0000000000000ull, 0x7FF0000000000000ull, 0xFFF0000000000000ull,
-        0x7FF0000000000001ull, 0xFFF4000000000000ull, 0x7FF8123456789ABCull, 0xFFF8000000000000ull
+        0x7FF0000000000001ull, 0x7FF0000020000000ull, 0xFFF4000000000000ull, 0x7FF8123456789ABCull,
+        0xFFF8000000000000ull
     };
     uint64_t state = 0x9E3779B97F4A7C15ull;
     for (size_t i = 0; i < 8192; ++i) {
@@ -527,16 +536,23 @@ static void CheckQuietPairStores() {
 }
 
 static void CheckScalarPairStores() {
+    for (uint32_t bits : {0x7F800001u, 0xFF812345u, 0x7FC12345u}) {
+        const double scalar = PpcWidenSingleBitsInline(bits);
+        const uint64_t expected = (uint64_t{bits} << 32) | bits;
+        Require(PpcBitCastToU64Inline(PPC_PsFromScalarInline(scalar)) == expected, "scalar nan to paired bits");
+        Require(PpcScalarPairPsqFloatStoreBytesInline(scalar) == __builtin_bswap64(expected),
+                "scalar nan to psq_st bytes");
+    }
     auto fromBits = [](uint64_t bits) { double d; std::memcpy(&d, &bits, 8); return d; };
-    auto fromFloatBits = [](uint32_t bits) { float f; std::memcpy(&f, &bits, 4); return static_cast<double>(f); };
     // Single-precision classes (exact widenings): zeros, denormals, normals, infinities, quiet and
     // signaling NaNs, both signs, and a stride over every pattern.
     for (uint32_t bits : {0x00000000u, 0x80000000u, 0x00000001u, 0x807FFFFFu, 0x00800000u, 0x3F800000u,
                           0x7F7FFFFFu, 0x7F800000u, 0xFF800000u, 0x7F800001u, 0x7FBFFFFFu, 0x7FC00000u,
                           0xFFC00001u, 0xFF800001u}) {
-        CheckScalarPairStoreOne(fromFloatBits(bits));
+        CheckScalarPairStoreOne(PpcWidenSingleBitsInline(bits));
     }
-    for (uint64_t bits = 0; bits <= 0xFFFFFFFFull; bits += 65537u) CheckScalarPairStoreOne(fromFloatBits(static_cast<uint32_t>(bits)));
+    for (uint64_t bits = 0; bits <= 0xFFFFFFFFull; bits += 65537u)
+        CheckScalarPairStoreOne(PpcWidenSingleBitsInline(static_cast<uint32_t>(bits)));
     // Doubles the narrowing rounds: past FLT_MAX, below the single denormal range, single-denormal
     // results, signaling double NaNs, and random patterns.
     for (uint64_t bits : {0x47EFFFFFF0000000ull, 0x47F0000000000000ull, 0x3690000000000000ull, 0x36A0000000000001ull,

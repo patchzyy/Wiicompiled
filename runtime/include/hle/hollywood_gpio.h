@@ -6,6 +6,19 @@
 // sensor bar; there is nothing behind it on a PC, so the register only latches.
 inline constexpr uint32_t kHollywoodGpioBOut = 0xCD0000C0u;
 
+inline constexpr uint32_t kViDisplayControlWord = 0xCC002000u;
+
+constexpr uint32_t HollywoodGpio_InitialValue(uint32_t address, char region, uint32_t bootFormat) {
+    if (address == kViDisplayControlWord) {
+        // viinit resets the boot format to ntsc if the display is disabled.
+        // eurgb60 uses the ntsc register format and a separate boot word.
+        const uint32_t format = bootFormat <= 3 ? bootFormat : 0;
+        return (format << 8) | 1u;
+    }
+    // osgetfontencode checks the ntsc-j bit in the low halfword at 0xcc00206e.
+    return address == 0xCC00206Cu && region == 'J' ? 2u : 0u;
+}
+
 // aligned access to the hardware registers that only latch. false for every other register.
 bool HollywoodGpio_Read32(uint32_t address, uint32_t& value);
 bool HollywoodGpio_Write32(uint32_t address, uint32_t value);

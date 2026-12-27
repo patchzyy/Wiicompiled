@@ -10,13 +10,14 @@
 // The host time base is one 64-bit value, so a single read is already the consistent pair the
 // SDK's mftbu/mftb/mftbu retry loop produces, without its three clock reads.
 namespace OsHleInternal {
+uint64_t TimeToSystemTime(uint64_t ticks)
+{
+    return ticks + ::Memory::Read64(0x800030D8u);
+}
+
 uint64_t ReadSystemTime()
 {
-    const uint64_t timeBase = PPC_ReadTimeBase();
-    const uint32_t baseHi = ::Memory::Read32(0x800030D8u);
-    const uint32_t baseLo = ::Memory::Read32(0x800030DCu);
-    const uint64_t base = (static_cast<uint64_t>(baseHi) << 32) | baseLo;
-    return base + timeBase;
+    return TimeToSystemTime(PPC_ReadTimeBase());
 }
 } // namespace OsHleInternal
 
@@ -35,12 +36,9 @@ extern "C" void OS__GetTime_HLE(CpuContext* ctx)
 PPC_NATIVE_OVERRIDE_VOID(OSGetTime, OS__GetTime_HLE, (CpuContext* ctx), (ctx));
 
 
-// ----------------------------------------------------------------------------
-// OSGetSystemTime HLE - map system time structure to a 64-bit return
-extern "C" uint32_t OS____GetSystemTime(uint32_t /*r3_hi*/, uint32_t /*r4_lo*/, uint32_t /*r5*/, int32_t /*r6*/, uint32_t /*r7*/, uint32_t /*r8*/) {
-    // Save/disable interrupts (mirrors the original implementation).
-    int saved_level = OS__DisableInterrupts();
-
+extern "C" void OS____GetSystemTime(CpuContext* ctx)
+{
+    const int32_t level = OS__DisableInterrupts();
     uint64_t now = 0;
     try {
         now = ReadSystemTime();
@@ -48,15 +46,9 @@ extern "C" uint32_t OS____GetSystemTime(uint32_t /*r3_hi*/, uint32_t /*r4_lo*/, 
         LogMemoryError(RT_TAG_OS, "OS____GetSystemTime", e);
         now = PPC_ReadTimeBase();
     }
-    const uint32_t hi = static_cast<uint32_t>(now >> 32);
-    const uint32_t lo = static_cast<uint32_t>(now & 0xFFFFFFFFu);
-    OS__RestoreInterrupts(saved_level);
-
-    if (CpuContext* ctx = CurrentCpuContext()) {
-        ctx->gpr[3] = hi;
-        ctx->gpr[4] = lo;
-    }
-    return hi;
+    OS__RestoreInterrupts(level);
+    ctx->gpr[3] = static_cast<uint32_t>(now >> 32);
+    ctx->gpr[4] = static_cast<uint32_t>(now);
 }
 
-PPC_NATIVE_OVERRIDE(__OSGetSystemTime, OS____GetSystemTime, uint32_t, (uint32_t r3_low, uint32_t r4_high, uint32_t r5_unused, int32_t r6_unused, uint32_t r7_unused, uint32_t r8_unused), (r3_low, r4_high, r5_unused, r6_unused, r7_unused, r8_unused));
+PPC_NATIVE_OVERRIDE_VOID(__OSGetSystemTime, OS____GetSystemTime, (CpuContext* ctx), (ctx));

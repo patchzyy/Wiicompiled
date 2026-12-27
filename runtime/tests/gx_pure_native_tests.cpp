@@ -184,6 +184,86 @@ protected:
     size_t began = 0;
 };
 
+TEST_F(GxPureNativeTest, RecordedLayoutAppliesOnlyOnReplay) {
+    GxWorker::BeginInline();
+    GX__ClearVtxDesc();
+    GX__SetVtxDesc(GX_VA_TEX0, GX_DIRECT);
+    GX__SetVtxAttrFmt(0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    GX__SetVtxAttrFmt(0, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
+    BeginDisplayListRecording(kMatrix, 128);
+    GX__ClearVtxDesc();
+    GX__SetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GX__SetVtxAttrFmt(0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    EndDisplayListRecording();
+    GxWorker::EndInline();
+
+    auto& g = g_hleGxState;
+    EXPECT_EQ(GxVtxShadow::FifoVertexBytes(g.vtxDesc, g.vtxAttrFmt[0]), 20u);
+    ASSERT_EQ(g_dlRecordState.count, 64u);
+    const auto* list = TextureBindingTest::Pointer(kMatrix, 64);
+    for (size_t offset : {0, 6, 21, 27, 33}) {
+        ASSERT_EQ(list[offset], 0x08);
+        GxCpDecode::ApplyCpRegWrite(list[offset + 1], GxStream::ReadBE32(list + offset + 2));
+    }
+    EXPECT_EQ(GxVtxShadow::FifoVertexBytes(g.vtxDesc, g.vtxAttrFmt[0]), 12u);
+}
+
+TEST_F(GxPureNativeTest, RecordedArraysRebindOnEachReplay) {
+    GxWorker::BeginInline();
+    GX__SetArray(GX_VA_POS, kMatrix + 128, 12);
+    BeginDisplayListRecording(kMatrix, 64);
+    GX__SetArray(GX_VA_POS, kMatrix + 64, 8);
+    GX__ClearVtxDesc();
+    GX__SetVtxDesc(GX_VA_POS, GX_INDEX8);
+    EndDisplayListRecording(false);
+    auto& g = g_hleGxState;
+    EXPECT_EQ(g.vtxDesc[GX_VA_POS], GX_INDEX8);
+    auto& pos = g.vtxArray[GX_VA_POS];
+    EXPECT_EQ(pos.base, kMatrix + 128);
+    const auto* list = TextureBindingTest::Pointer(kMatrix, 64);
+    for (int i = 0; i < 2; ++i) {
+        GX__SetArray(GX_VA_POS, kMatrix + 128, 12);
+        for (size_t offset : {0, 6}) {
+            EXPECT_EQ(list[offset], 0x08);
+            GxCpDecode::ApplyCpRegWrite(list[offset + 1], GxStream::ReadBE32(list + offset + 2));
+        }
+        EXPECT_EQ(pos.base, DecodeCpArrayBaseGuestAddress(kMatrix + 64));
+        EXPECT_EQ(pos.stride, 8u);
+    }
+    GxWorker::EndInline();
+}
+
+TEST_F(GxPureNativeTest, RecordedLayoutDoesNotOverwriteTheNextList) {
+    Memory::Write32(kMatrix + 32, 0x12345678);
+    GxWorker::BeginInline();
+    BeginDisplayListRecording(kMatrix, 32);
+    GX__ClearVtxDesc();
+    GX__SetVtxAttrFmt(0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    EndDisplayListRecording();
+    EXPECT_TRUE(g_dlRecordState.overflow);
+    EXPECT_LE(g_dlRecordState.count, 32u);
+    EXPECT_EQ(Memory::Read32(kMatrix + 32), 0x12345678u);
+    BeginDisplayListRecording(kMatrix, 32);
+    GX__ClearVtxDesc();
+    EndDisplayListRecording();
+    GxWorker::EndInline();
+    EXPECT_FALSE(g_dlRecordState.overflow);
+    EXPECT_EQ(g_dlRecordState.count, 32u);
+    EXPECT_EQ(Memory::Read32(kMatrix + 32), 0x12345678u);
+}
+
+TEST_F(GxPureNativeTest, ViewportGetterIncludesTheFieldOffset) {
+    for (uint32_t field : {0u, 1u}) {
+        GX__SetViewportJitter(6, 4, 640, 240, 0, 1, field);
+        GX__GetViewportv(kMatrix);
+        EXPECT_EQ(Memory::ReadFloat32(kMatrix + 4), field ? 4.0f : 3.5f);
+        EXPECT_EQ(Memory::ReadFloat32(kMatrix + 12), 240.0f);
+    }
+    GX__SetViewport(6, 4, 640, 480, 0, 1);
+    GX__GetViewportv(kMatrix);
+    EXPECT_EQ(Memory::ReadFloat32(kMatrix + 4), 4.0f);
+}
+
 TEST_F(GxPureNativeTest, FirstCallOfAFrameKeepsTheCallersSavedGprs) {
     const auto natives = PureGxNatives();
     ASSERT_FALSE(natives.empty());

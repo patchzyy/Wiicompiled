@@ -77,6 +77,10 @@ public sealed partial class PpcLifter
         return args;
     }
 
+    // broadway implements the byte compare field (bits 16-23) alongside so, ov, ca and byte count.
+    private static IrBinary MoveXer(string destination, string source) =>
+        new(destination, IrValue.Register(source), IrValue.Imm(0xE000FF7Fu), "and");
+
     private static IReadOnlyList<IrInstruction> LiftInstruction(
         PpcInstruction ins,
         HashSet<uint> validAddresses,
@@ -104,9 +108,12 @@ public sealed partial class PpcLifter
 
         try
         {
-            var pairedSingle = TryLiftPairedSingle(ins, mnemonic, ops, operands);
+            var pairedRecord = mnemonic.EndsWith('.') && mnemonic.StartsWith("ps_", StringComparison.Ordinal);
+            var pairedSingle = TryLiftPairedSingle(ins, pairedRecord ? mnemonic[..^1] : mnemonic, ops, operands);
             if (pairedSingle != null)
             {
+                if (pairedRecord && pairedSingle is [IrCall operation] && !string.IsNullOrEmpty(operation.Destination))
+                    return RecordFpscr(operation);
                 return pairedSingle;
             }
 
@@ -898,10 +905,10 @@ public sealed partial class PpcLifter
                 return new[] { new IrAssign(operands[0], IrValue.Imm(0)) };
 
             case "mtxer" when operands.Count == 1:
-                return new[] { new IrAssign("xer", IrValue.Register(operands[0])) };
+                return new[] { MoveXer("xer", operands[0]) };
 
             case "mfxer" when operands.Count == 1:
-                return new[] { new IrAssign(operands[0], IrValue.Register("xer")) };
+                return new[] { MoveXer(operands[0], "xer") };
 
             case "divw" when operands.Count == 3:
             case "divw." when operands.Count == 3:
@@ -1479,7 +1486,7 @@ public sealed partial class PpcLifter
                     {
                         case 8: return new[] { new IrAssign(dest, IrValue.Register("lr")) };
                         case 9: return new[] { new IrAssign(dest, IrValue.Register("ctr")) };
-                        case 1: return new[] { new IrAssign(dest, IrValue.Register("xer")) };
+                        case 1: return new[] { MoveXer(dest, "xer") };
                         case >= 912 and <= 919: return new[] { new IrAssign(dest, IrValue.Register($"gqr{spr - 912}")) };
                         case 920: return new[] { new IrAssign(dest, IrValue.Register("hid2")) };
                         case 1008: return new[] { new IrAssign(dest, IrValue.Register("hid0")) };
@@ -1504,7 +1511,7 @@ public sealed partial class PpcLifter
                     {
                         case 8: return new[] { new IrAssign("lr", IrValue.Register(src)) };
                         case 9: return new[] { new IrAssign("ctr", IrValue.Register(src)) };
-                        case 1: return new[] { new IrAssign("xer", IrValue.Register(src)) };
+                        case 1: return new[] { MoveXer("xer", src) };
                         case >= 912 and <= 919: return new[] { new IrAssign($"gqr{spr - 912}", IrValue.Register(src)) };
                         case 26: return new[] { new IrAssign("srr0", IrValue.Register(src)) };
                         case 27: return new[] { new IrAssign("srr1", IrValue.Register(src)) };
@@ -2548,12 +2555,18 @@ public sealed partial class PpcLifter
 
     private static uint ReadRawInstruction(PpcInstruction ins) => ins.Word;
 
+    private static IReadOnlyList<IrInstruction> RecordFpscr(IrCall operation) =>
+        new[] { operation, new IrCall("cr", "PPC_RecordFpscr", new[] { IrValue.Register("cr") }) };
+
+    private static IReadOnlyList<IrInstruction> LiftFpscrMove(PpcInstruction ins, IrCall move) =>
+        (ins.Word & 1) != 0 || ins.Mnemonic.EndsWith('.') ? RecordFpscr(move) : new[] { move };
+
     private static IReadOnlyList<IrInstruction> LiftMtfsf(PpcInstruction ins)
     {
         var raw = ReadRawInstruction(ins);
         var flm = (int)((raw >> 17) & 0xFF);
         var frb = (int)((raw >> 11) & 0x1F);
-        return new[] { new IrCall(string.Empty, "PPC_Mtfsf", new[] { IrValue.Imm(flm), IrValue.Register($"f{frb}") }) };
+        return LiftFpscrMove(ins, new IrCall(string.Empty, "PPC_Mtfsf", new[] { IrValue.Imm(flm), IrValue.Register($"f{frb}") }));
     }
 
     private static IReadOnlyList<IrInstruction> LiftMtfsfi(PpcInstruction ins)
@@ -2561,28 +2574,28 @@ public sealed partial class PpcLifter
         var raw = ReadRawInstruction(ins);
         var field = (int)((raw >> 23) & 0x7);
         var value = (int)((raw >> 12) & 0xF);
-        return new[] { new IrCall(string.Empty, "PPC_Mtfsfi", new[] { IrValue.Imm(field), IrValue.Imm(value) }) };
+        return LiftFpscrMove(ins, new IrCall(string.Empty, "PPC_Mtfsfi", new[] { IrValue.Imm(field), IrValue.Imm(value) }));
     }
 
     private static IReadOnlyList<IrInstruction> LiftMtfsb1(PpcInstruction ins)
     {
         var raw = ReadRawInstruction(ins);
         var bt = (int)((raw >> 21) & 0x1F);
-        return new[] { new IrCall(string.Empty, "PPC_Mtfsb1", new[] { IrValue.Imm(bt) }) };
+        return LiftFpscrMove(ins, new IrCall(string.Empty, "PPC_Mtfsb1", new[] { IrValue.Imm(bt) }));
     }
 
     private static IReadOnlyList<IrInstruction> LiftMtfsb0(PpcInstruction ins)
     {
         var raw = ReadRawInstruction(ins);
         var bt = (int)((raw >> 21) & 0x1F);
-        return new[] { new IrCall(string.Empty, "PPC_Mtfsb0", new[] { IrValue.Imm(bt) }) };
+        return LiftFpscrMove(ins, new IrCall(string.Empty, "PPC_Mtfsb0", new[] { IrValue.Imm(bt) }));
     }
 
     private static IReadOnlyList<IrInstruction> LiftMffs(PpcInstruction ins)
     {
         var raw = ReadRawInstruction(ins);
         var fD = (int)((raw >> 21) & 0x1F);
-        return new[] { new IrCall($"f{fD}", "PPC_Mffs", Array.Empty<IrValue>()) };
+        return LiftFpscrMove(ins, new IrCall($"f{fD}", "PPC_Mffs", Array.Empty<IrValue>()));
     }
 
     private static IReadOnlyList<IrInstruction> LiftCompare(string destination, IrValue left, IrValue right, string op, bool isUnsigned)

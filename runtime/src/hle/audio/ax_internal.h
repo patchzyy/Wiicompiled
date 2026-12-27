@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <type_traits>
 
 namespace AxDspHle {
@@ -20,6 +21,7 @@ constexpr uint32_t kMailCmdList = 0xBABE0000u;
 constexpr uint32_t kMailCmdListMask = 0xFFFF0000u;
 constexpr uint32_t kTaskMailToCpu = 0xDCD10000u;
 constexpr uint32_t kTaskMailToDsp = 0xCDD10000u;
+constexpr uint32_t kDspRomReady = 0x8071feedu;
 constexpr uint32_t kDspInit = kTaskMailToCpu | 0x0000u;
 constexpr uint32_t kDspResume = kTaskMailToCpu | 0x0001u;
 constexpr uint32_t kDspYield = kTaskMailToCpu | 0x0002u;
@@ -32,7 +34,52 @@ constexpr size_t kResamplingCoefficientCount = 0x800;
 constexpr uint32_t kMailContinue = kTaskMailToDsp | 0x0003u;
 constexpr uint32_t kAxSamplesPerFrame = 96u;
 
-extern uint32_t g_axTaskPtr;
+struct DspMailbox {
+    std::deque<uint32_t> pending;
+    uint32_t last = 0;
+
+    void Reset(uint32_t ready = 0) {
+        pending.clear();
+        last = 0;
+        if (ready) pending.push_back(ready);
+    }
+
+    bool HasTaskMail() const {
+        // the boot rom handshake is polled and does not raise a task interrupt.
+        return !pending.empty() && pending.front() != kDspRomReady;
+    }
+
+    void HandleTaskMail(uint32_t mail) {
+        // ax checks the low word of a task command.
+        switch (kTaskMailToDsp | (mail & 0xffffu)) {
+        case kMailResume: pending.push_back(kDspResume); break;
+        case kMailReset: Reset(kDspRomReady); break;
+        case kMailNewUCode:
+        case kMailContinue: break;
+        }
+    }
+
+    uint32_t Read() {
+        if (pending.empty()) return last & 0x7fffffffu;
+        last = pending.front();
+        pending.pop_front();
+        return last;
+    }
+};
+
+enum class DspCallback : uint32_t { None = 0, Init = 0x28, Resume = 0x2c, Done = 0x30, Request = 0x34 };
+
+inline DspCallback TaskCallbackForMail(uint32_t mail, uint32_t flags) {
+    constexpr uint32_t canceled = 2;
+    switch (mail) {
+    case kDspInit: return DspCallback::Init;
+    case kDspResume: return DspCallback::Resume;
+    case kDspYield: return flags & canceled ? DspCallback::Done : DspCallback::Resume;
+    case kDspDone: return DspCallback::Done;
+    case kDspSync: return DspCallback::Request;
+    default: return DspCallback::None;
+    }
+}
 
 // The mix worker must resolve guest addresses only via the MEM1/MEM2 region bases below, never
 // via MemoryInline::GetPointerFast or the flat guest view: GX deferred (EFB) reads rewrite the
@@ -157,7 +204,7 @@ uint32_t ReadGuestU32OrZero(uint32_t addr);
 
 uint32_t HashEctorGuest(uint32_t addr, uint32_t length);
 
-void InvokeAxTaskCallback(uint32_t callbackOffset, bool passTask);
+void InvokeAxTaskCallback(uint32_t task, DspCallback which);
 
 // Voice sample fetch walks a contiguous guest range one byte at a time, so the
 // enclosing guest page is resolved once per window and reused.
@@ -450,8 +497,32 @@ inline int16_t ClampS16(int64_t sample) {
     return static_cast<int16_t>(std::clamp<int64_t>(sample, -0x8000, 0x7fff));
 }
 
-inline int16_t ClampAdpcmS16(int64_t sample) {
-    return static_cast<int16_t>(std::clamp<int64_t>(sample, -0x7fff, 0x7fff));
+inline bool BeginVoiceMix(AXPBWii& pb) {
+    if (pb.running != 1) return false;
+    // only buses mixed in this pass contribute to de-pop.
+    pb.dpop = {};
+    pb.remote_dpop = {};
+    return true;
+}
+
+template <typename ReadUpdate, typename Mix>
+inline void MixUpdatedVoice(AXPBWii& pb, ReadUpdate readUpdate, Mix mix) {
+    const uint32_t addr = Hilo(pb.updates.data_hi, pb.updates.data_lo);
+    constexpr uint32_t maxUpdates = 32;
+    uint32_t end = 0;
+    for (const uint16_t count : pb.updates.num_updates) {
+        const uint32_t first = end;
+        end += count;
+        for (uint32_t index = first; addr && end <= maxUpdates && index < end; ++index) {
+            const PBUpdate update = readUpdate(addr + static_cast<uint32_t>(index * sizeof(PBUpdate)));
+            const size_t offset = update.pb_offset * sizeof(uint16_t);
+            if (offset < sizeof(pb)) {
+                std::memcpy(reinterpret_cast<char*>(&pb) + offset, &update.new_value, sizeof(uint16_t));
+            }
+        }
+        // a millisecond update can change the active mix buses.
+        mix(Hilo(pb.mixer_control_hi, pb.mixer_control_lo));
+    }
 }
 
 enum class PBLayout {
@@ -532,7 +603,7 @@ public:
             const int32_t coef2 = m_pb->adpcm.coefs[coef_idx * 2 + 1];
             const int32_t scale = 1 << (m_pred_scale & 0xf);
             const int32_t decoded = scale * nibble + ((0x400 + coef1 * m_yn1 + coef2 * m_yn2) >> 11);
-            value = ClampAdpcmS16(decoded);
+            value = ClampS16(decoded);
             m_yn2 = m_yn1;
             m_yn1 = value;
             ++m_current;

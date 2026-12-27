@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Translator.Core.Disassembly;
 using Translator.Core.Loading;
 using Translator.Core.Parsing.Dol;
 using Translator.Core.Parsing.Rel;
@@ -17,6 +18,7 @@ internal sealed class SignatureLayout(DolFile dol, IReadOnlyList<RelImage> rels)
 internal sealed class SignatureCode
 {
     private readonly byte[] _masked;
+    private readonly int _firstMaskedLis = int.MaxValue;
     public Dictionary<int, uint> References { get; } = new();
 
     public SignatureCode(ReadOnlySpan<uint> words, uint start, SignatureLayout layout)
@@ -27,9 +29,10 @@ internal sealed class SignatureCode
         for (var i = 0; i < words.Length; i++)
         {
             var word = words[i];
-            var op = word >> 26;
-            var first = (int)(word >> 21 & 31);
-            var second = (int)(word >> 16 & 31);
+            var fields = new PpcWordFields(word);
+            var op = fields.PrimaryOpcode;
+            var first = fields.GprField0;
+            var second = fields.GprField1;
             var low = word & 0xFFFF;
             var masked = word;
             uint result = 0;
@@ -42,7 +45,11 @@ internal sealed class SignatureCode
             {
                 var address = low is >= 0x8000 and <= 0x8200 || layout.FarAddressHighHalves.Contains(start + (uint)i * 4 + 2);
                 bases[first] = second == 0 && address ? low << 16 : 0;
-                if (bases[first] != 0) masked &= 0xFFFF0000;
+                if (bases[first] != 0)
+                {
+                    _firstMaskedLis = Math.Min(_firstMaskedLis, i);
+                    masked &= 0xFFFF0000;
+                }
             }
             else if (op is 12 or 13 or 14 or 24 or >= 32 and <= 55)
             {
@@ -53,9 +60,8 @@ internal sealed class SignatureCode
                     basis = source switch { 2 => layout.Boot.Sda2Base, 13 => layout.Boot.SdaBase, _ => 0 };
                 if ((source != 0 || op is 12 or 13 or 24) && basis != 0)
                 {
-                    var address = op == 24 ? basis | low : basis + (uint)(short)low;
-                    References[i] = address;
-                    if (op is 14 or 24) result = address;
+                    result = op == 24 ? basis | low : basis + (uint)(short)low;
+                    References[i] = result;
                     // retain offsets within a structure, mask only relocated operands
                     if (source is 2 or 13 || (basis & 0xFFFF) == 0) masked &= 0xFFFF0000;
                 }
@@ -67,18 +73,31 @@ internal sealed class SignatureCode
                 if (op == 16 || (word & 1) != 0) bases[..14].Clear();
                 else bases.Clear();
             }
-            if (op is 20 or 21 or 23 or >= 24 and <= 29 or 31 or 33 or 35 or 37 or 39 or 41 or 43 or 45 or 49 or 51 or 53 or 55)
-                bases[second] = 0;
-            if (op is 7 or 8 or 12 or 13 or 14 or 31 or >= 32 and <= 35 or >= 40 and <= 43)
-                bases[first] = 0;
-            if (op == 14) bases[first] = result;
+            else if (op == 46) bases[first..].Clear();
+            else if (op == 31 && fields.ExtendedOpcode == 533) bases.Clear(); // lswx takes its count from xer
+            else if (op == 31 && fields.ExtendedOpcode == 597) // lswi
+            {
+                var count = fields.GprField2 == 0 ? 32 : fields.GprField2;
+                for (var offset = 0; offset < count; offset += 4) bases[(first + offset / 4) & 31] = 0;
+            }
+            else if (op != 15)
+            {
+                if (bases[first] != 0 && PpcRegisterEffects.MayWriteGpr(word, first)) bases[first] = 0;
+                // psq_lux and psq_stux also update ra
+                var indexedUpdate = op == 4 && (fields.ExtendedOpcode & 0x3F) is 38 or 39;
+                if (bases[second] != 0 && (indexedUpdate || PpcRegisterEffects.MayWriteGpr(word, second)))
+                    bases[second] = 0;
+            }
+            if (op is 12 or 13 or 14) bases[first] = result;
             if (op == 24) bases[second] = result;
-            if (op == 46) bases[first..].Clear();
             BinaryPrimitives.WriteUInt32BigEndian(_masked.AsSpan(i * 4), masked);
         }
     }
 
     public string Hash(int length) => ChecksumUtilities.Sha256Hex(_masked.AsSpan(0, length * 4))[..32];
+
+    // lis can lose its immediate without a following instruction forming a full address
+    public bool HasRelocation(int length) => _firstMaskedLis < length || References.Keys.Any(i => i < length);
 
     // ignore linker padding, but require an exact match on both sides of a short function
     public static string? Context(ReadOnlySpan<uint> words, int start, int length, uint sectionAddress, SignatureLayout layout)

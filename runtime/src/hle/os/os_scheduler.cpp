@@ -94,7 +94,7 @@ void PromoteThreadPriority(uint32_t threadPtr, int32_t priority)
 extern "C" void OSWakeupThread_HLE(CpuContext* ctx);
 extern "C" void OSSleepThread_HLE(CpuContext* ctx);
 
-static void TryInvokeSwitchCallback(uint32_t oldCtx, uint32_t newCtx, CpuContext* cpu)
+static void TryInvokeSwitchCallback(uint32_t newCtx, CpuContext* cpu)
 {
     try {
         uint32_t callbackAddr = 0;
@@ -105,7 +105,8 @@ static void TryInvokeSwitchCallback(uint32_t oldCtx, uint32_t newCtx, CpuContext
         if (TranslatedFunctionRegistry::FindByAddressPtr(callbackAddr)) {
             const CpuContext* live = cpu ? cpu : &GetPersistentCpuContext();
             CpuContext callbackCpu = *live;
-            callbackCpu.gpr[3] = oldCtx;
+            // the previous thread is null when leaving idle
+            callbackCpu.gpr[3] = ::Memory::Read32(kOSRunningContextAddr);
             callbackCpu.gpr[4] = newCtx;
             CpuContextScope scope(&callbackCpu);
             InvokeIndirectCpu(callbackAddr, &callbackCpu);
@@ -218,7 +219,7 @@ extern "C" void SelectThread_HLE(CpuContext* ctx)
     uint32_t reschedPending = ::Memory::Read32(kSchedulerPendingFlagAddr);
     if (reschedPending == 0) {
         // No threads to run - enter idle loop
-        TryInvokeSwitchCallback(runningContext, 0, cpu);
+        TryInvokeSwitchCallback(0, cpu);
         ::Memory::Write32(kOSRunningContextAddr, 0);
         
         // Set current context to idle thread context
@@ -325,8 +326,7 @@ extern "C" void SelectThread_HLE(CpuContext* ctx)
     // Set thread to RUNNING state
     ::Memory::Write16(nextThread + 0x2C8u, 2);
 
-    // Invoke switch callback
-    TryInvokeSwitchCallback(runningContext, nextThread, cpu);
+    TryInvokeSwitchCallback(nextThread, cpu);
 
     // Update running context
     ::Memory::Write32(kOSRunningContextAddr, nextThread);
@@ -355,9 +355,6 @@ extern "C" void SelectThread_HLE(CpuContext* ctx)
             Fiber::GuestFiberManager::CreateGuestFiber(nextThread, ::Memory::Read32(nextThread + 0x198u),
                                                        ::Memory::Read32(nextThread + 0x0Cu),
                                                        ::Memory::Read32(nextThread + 0x04u));
-            if (auto* created = Fiber::GuestFiberManager::GetFiber(nextThread)) {
-                created->cpuContext.hid2 = cpu->hid2 != 0 ? cpu->hid2 : 0x10000000u;
-            }
             Fiber::GuestFiberManager::ResumeGuestThread(nextThread);
         } else if (!hasFiber) {
             cpu->gpr[3] = nextThread;
@@ -413,29 +410,27 @@ static void WakeupThreadQueue(CpuContext* ctx, bool allowImmediateReschedule)
     }
 
     const int32_t irqState = OS__DisableInterrupts();
-    bool resched = false;
-    constexpr int kMaxWake = 256;
-    int woke = 0;
-
-    while (woke < kMaxWake) {
-        const uint32_t thread = ::Memory::Read32(queueAddr);
-        if (thread == 0) {
+    while (const uint32_t thread = ::Memory::Read32(queueAddr)) {
+        const uint16_t state = ::Memory::Read16(thread + kThreadStateOffset);
+        // a cycle leads back to a waiter already moved to ready
+        if (state == kThreadStateReady) {
+            RT_LOG(RT_TAG_OS) << "OSWakeupThread: ready thread on wait queue 0x"
+                              << std::hex << queueAddr << std::dec << std::endl;
+            ::Memory::Write32(queueAddr, 0);
+            ::Memory::Write32(queueAddr + 4, 0);
             break;
         }
 
         PopThreadQueueHead(queueAddr, thread);
 
-        const uint16_t state = ::Memory::Read16(thread + kThreadStateOffset);
         if (ThreadStateIsTerminated(state) || Fiber::GuestFiberManager::IsTerminated(thread)) {
             ::Memory::Write32(thread + kThreadQueueOffset, 0);
             ::Memory::Write32(thread + kThreadNextOffset, 0);
             ::Memory::Write32(thread + kThreadPrevOffset, 0);
-            woke++;
             continue;
         }
 
-        // Mark READY
-        ::Memory::Write16(thread + 0x2C8u, 1);
+        ::Memory::Write16(thread + kThreadStateOffset, kThreadStateReady);
 
         const int32_t suspend = static_cast<int32_t>(::Memory::Read32(thread + 0x2CCu));
         if (suspend < 1) {
@@ -452,18 +447,12 @@ static void WakeupThreadQueue(CpuContext* ctx, bool allowImmediateReschedule)
             }
 
             MarkRunQueuePending(prio);
-            resched = true;
         }
-
-        woke++;
     }
 
-    if (woke >= kMaxWake) {
-        RT_LOG(RT_TAG_OS) << "OSWakeupThread: hit safety limit, possible queue cycle at 0x"
-                  << std::hex << queueAddr << std::dec << std::endl;
-    }
-
-    if (allowImmediateReschedule && resched && !VI_HLE_IsAdvancingRetrace()) {
+    // an earlier wakeup may have left a reschedule pending even if this queue was empty
+    if (allowImmediateReschedule && HasSchedulerGlobals() &&
+        ::Memory::Read32(kSchedulerReschedCounterAddr) != 0 && !VI_HLE_IsAdvancingRetrace()) {
         cpu->gpr[3] = 0;
         SelectThread_HLE(cpu);
     }

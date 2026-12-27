@@ -121,6 +121,33 @@ TEST_F(RuntimeTextureBindingTest, AlternatingObjectsAndMapsStillEmitRequiredBind
     EXPECT_EQ(gxState().loadedTextures[0].data, GuestToHostPtr(kOtherPixels));
 }
 
+TEST_F(RuntimeTextureBindingTest, LoadsStampGuestRegistersBeforeTheWorkerAndKeepMapChangesFast) {
+    Init();
+    const auto initial = CaptureTexObjBytes(kObject);
+    Warm();
+    Memory::Write32(kOtherObject, 0x00123456u);
+    Memory::Write32(kOtherObject + 4, 0x00654321u);
+    GxWorker::detail::g_active = true;
+    const auto checks = TextureBindingTest::rangeChecks;
+    GX__LoadTexObjPreLoaded(kObject, kOtherObject, 7);
+    auto expected = initial;
+    expected[0] = 0xa3;
+    expected[4] = 0xa7;
+    expected[8] = 0xab;
+    expected[12] = 0xb7;
+    EXPECT_EQ(CaptureTexObjBytes(kObject), expected);
+    EXPECT_EQ(Memory::Read32(kOtherObject), 0xaf123456u);
+    EXPECT_EQ(Memory::Read32(kOtherObject + 4), 0xb3654321u);
+    EXPECT_EQ(Memory::Read32(kGuestGxData + 0x564 + 7 * 4), Memory::Read32(kObject + 8));
+    EXPECT_EQ(Memory::Read32(kGuestGxData + 0x584 + 7 * 4), Memory::Read32(kObject));
+    GxWorker::Sync();
+    EXPECT_EQ(TextureBindingTest::rangeChecks, checks);
+    ExpectFast(kObject, 1);
+    EXPECT_EQ(Memory::Read8(kObject + 12), 0x95u);
+    EXPECT_EQ(Memory::Read32(kGuestGxData + 0x564 + 4), Memory::Read32(kObject + 8));
+    EXPECT_EQ(Memory::Read32(kGuestGxData + 0x584 + 4), Memory::Read32(kObject));
+}
+
 TEST_F(RuntimeTextureBindingTest, BindOnlyAndFullPathsEmitIdenticalPackets) {
     for (uint32_t format : {GX_TF_I4, GX_TF_RGBA8, GX_TF_CMPR, GX_TF_Z8, GX_TF_Z16, GX_TF_Z24X8}) {
         Init(kObject, kPixels, format);
@@ -162,20 +189,33 @@ TEST_F(RuntimeTextureBindingTest, EverySnapshotByteParticipatesInValidation) {
     }
 }
 
-TEST_F(RuntimeTextureBindingTest, GetterShadowCannotValidateAnotherSnapshot) {
+TEST_F(RuntimeTextureBindingTest, GetterCannotValidateAnotherSnapshot) {
     Init();
     Warm();
     auto newer = CaptureTexObjBytes(kObject);
     newer[0x1C] ^= 1;
     Memory::Write8(kObject + 0x1C, newer[0x1C]);
     GX__GetTexObjAll(kObject, 0, 0, 0, 0, 0, 0, 0);
-    // This getter refreshes the decode shadow without doing a full texture load.
     ExpectFull();
     Warm();
     ExpectFast();
 }
 
-TEST_F(RuntimeTextureBindingTest, ValidatedLoadRestoresClampedLodAfterGetterRefresh) {
+TEST_F(RuntimeTextureBindingTest, LodSetterClampsEachFieldBeforePacking) {
+    Init();
+    Memory::Write32(kObject, Memory::Read32(kObject) | 0x60000u);
+    GX__InitTexObjLOD(kObject, GX_LINEAR, GX_LINEAR, 12.0f, 1.5f, 4.0f, 1, 1, GX_ANISO_2);
+    EXPECT_EQ(Memory::Read32(kObject + 4), 0x18a0u);
+    EXPECT_EQ(Memory::Read32(kObject), 0x280091u | (127u << 9));
+
+    GX__InitTexObjLOD(kObject, GX_NEAR, GX_NEAR, -1.0f, 12.0f, -5.0f, 0, 0, GX_ANISO_1);
+    EXPECT_EQ(Memory::Read32(kObject + 4), 0xa000u);
+    EXPECT_EQ(Memory::Read32(kObject), 0x101u | (128u << 9));
+    GX__InitTexObjLODBias(kObject, 4.0f);
+    EXPECT_EQ(Memory::Read32(kObject), 0x101u | (127u << 9));
+}
+
+TEST_F(RuntimeTextureBindingTest, GetterReadsGuestLodWithoutChangingClampedHostSampler) {
     constexpr uint32_t lodOutput = kGuestGxData + 0x600;
     const auto getMaxLod = [&] {
         GX__GetTexObjLODAll(kObject, 0, 0, 0, lodOutput, 0, 0, 0, 0);
@@ -185,14 +225,16 @@ TEST_F(RuntimeTextureBindingTest, ValidatedLoadRestoresClampedLodAfterGetterRefr
     Init();
     Memory::Write32(kObject + 4, 0x5000);
     Warm();
-    ASSERT_EQ(getMaxLod(), 3.0f);
+    ASSERT_EQ(g_TexObjMeta.at(kObject).maxLod, 3.0f);
+    ASSERT_EQ(getMaxLod(), 5.0f);
     Memory::Write32(kObject + 4, 0x3000);
     ASSERT_EQ(getMaxLod(), 3.0f);
     Memory::Write32(kObject + 4, 0x5000);
 
     ExpectFast();
     EXPECT_TRUE(capture_fifo().empty());
-    EXPECT_EQ(getMaxLod(), 3.0f);
+    EXPECT_EQ(getMaxLod(), 5.0f);
+    EXPECT_EQ(g_TexObjMeta.at(kObject).maxLod, 3.0f);
 }
 
 TEST_F(RuntimeTextureBindingTest, ProducerBacklogUsesExecutedBytes) {
@@ -346,6 +388,47 @@ TEST_F(RuntimeTextureBindingTest, DirtyAliasesAndAddressReuseUploadBeforeRebindi
     EXPECT_EQ(gxState().loadedTextures[0].data, GuestToHostPtr(kOtherPixels));
 }
 
+TEST_F(RuntimeTextureBindingTest, RepeatingASetterCannotHideAGuestImageChange) {
+    Init();
+    Warm();
+    for (bool defer : {false, true}) {
+        GxWorker::detail::g_active = defer;
+        const auto pixels = defer ? kPixels : kOtherPixels;
+        Memory::Write32(kObject + 0x0c, CanonicalizeGxMainRamAddress(pixels) >> 5);
+        GX__InitTexObjWrapMode(kObject, GX_REPEAT, GX_CLAMP);
+        ExpectFull();
+        const auto bytes = capture_fifo();
+        ASSERT_FALSE(bytes.empty());
+        decode_fifo(bytes);
+        EXPECT_EQ(gxState().loadedTextures[0].data, GuestToHostPtr(pixels));
+    }
+}
+
+TEST_F(RuntimeTextureBindingTest, SetterBeforeFirstLoadPreservesCopiedDescriptor) {
+    WriteGuestTexObj(kObject, kPixels, 16, 8, GX_TF_RGB565, GX_REPEAT, GX_CLAMP, false, false, 0);
+    GX__InitTexObjWrapMode(kObject, GX_MIRROR, GX_REPEAT);
+    ExpectFull();
+    decode_fifo(capture_fifo());
+    const auto& loaded = gxState().loadedTextures[0];
+    EXPECT_EQ(loaded.width(), 16u);
+    EXPECT_EQ(loaded.height(), 8u);
+    EXPECT_EQ(loaded.format(), GX_TF_RGB565);
+    EXPECT_EQ(loaded.data, GuestToHostPtr(kPixels));
+}
+
+TEST_F(RuntimeTextureBindingTest, ClearingImageAddressCannotReuseTheOldBinding) {
+    Init();
+    Warm();
+    Memory::Write32(kObject + 0x0c, 0);
+    Load();
+    const auto bytes = capture_fifo();
+    ASSERT_FALSE(bytes.empty());
+    decode_fifo(bytes);
+    EXPECT_EQ(gxState().loadedTextures[0].width(), 1u);
+    EXPECT_EQ(g_boundTexMaps[0].objAddr, 0u);
+    EXPECT_FALSE(g_TexObjMeta.at(kObject).validatedLoad.valid);
+}
+
 TEST_F(RuntimeTextureBindingTest, PaletteDescriptorIsVisibleBeforeWorkerRuns) {
     GxWorker::detail::g_active = true;
     GX__InitTlutObj(kObject, kPixels, GX_TL_RGB565, 16);
@@ -446,6 +529,14 @@ TEST_F(RuntimeTextureBindingTest, UnreadableSnapshotDoesNotBecomeValidated) {
     TextureBindingTest::unreadableObject = 0;
     ExpectFull();
     EXPECT_TRUE(g_TexObjMeta.at(kObject).validatedLoad.valid);
+}
+
+TEST_F(RuntimeTextureBindingTest, NullDescriptorDoesNotStampRegistersOverBootMemory) {
+    Memory::Write32(0x80000000, 0x41424344);
+    const auto boot = CaptureTexObjBytes(0x80000000);
+    Load(0, 7);
+    GxWorker::Sync();
+    EXPECT_EQ(CaptureTexObjBytes(0x80000000), boot);
 }
 
 TEST_F(RuntimeTextureBindingTest, InvalidMapDoesNotCaptureOrValidateDescriptor) {

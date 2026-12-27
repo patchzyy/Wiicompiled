@@ -1,4 +1,5 @@
 #include "guest_abi/memory.h"
+#include "hle/hollywood_gpio.h"
 
 #include <array>
 #include <fstream>
@@ -9,8 +10,18 @@
 extern "C" int32_t OS____ReadROM_HLE(uint32_t buffer, uint32_t length, uint32_t offset);
 
 namespace {
+static_assert(HollywoodGpio_InitialValue(0xCC002000u, 'E', 0) == 1u);
+static_assert(HollywoodGpio_InitialValue(0xCC002000u, 'P', 1) == 0x101u);
+static_assert(HollywoodGpio_InitialValue(0xCC002000u, 'E', 2) == 0x201u);
+static_assert(HollywoodGpio_InitialValue(0xCC002000u, 'P', 5) == 1u);
+static_assert(HollywoodGpio_InitialValue(0xCC00206Cu, 'J', 0) == 2u);
+static_assert(HollywoodGpio_InitialValue(0xCC00206Cu, 'E', 0) == 0u);
+static_assert(HollywoodGpio_InitialValue(0xCC00206Cu, 'K', 0) == 0u);
+static_assert(HollywoodGpio_InitialValue(0xCC00206Cu, 'P', 1) == 0u);
+static_assert(HollywoodGpio_InitialValue(0xCC002068u, 'J', 0) == 0u);
+
 constexpr uint32_t kBuffer = 0x80004000u;
-using Bytes = std::array<uint8_t, 16>;
+using Bytes = std::array<uint8_t, 256>;
 Bytes g_output;
 
 void CheckRead(uint32_t offset, const Bytes& expected) {
@@ -28,6 +39,11 @@ void CheckFont(const char* path, uint32_t offset) {
     CheckRead(offset - 4, expected);
     file.read(reinterpret_cast<char*>(expected.data()), expected.size());
     CheckRead(offset + expected.size() - 4, expected);
+    file.seekg(0);
+    file.read(reinterpret_cast<char*>(expected.data()), expected.size());
+    CheckRead(offset, expected);
+    CheckRead(0x80000000u | offset, expected);
+    CheckRead(0xFC000000u | offset, expected);
 }
 } // namespace
 

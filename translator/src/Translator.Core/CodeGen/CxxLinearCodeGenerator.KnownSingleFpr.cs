@@ -604,7 +604,10 @@ public sealed partial class CxxLinearCodeGenerator
         if (IsPairedFloatValue(value, localPaired))
         {
             var pair = _nativeFprs?.Read(value, paired: true);
-            return pair is null ? null : $"PpcGetPs0Inline({pair})";
+            if (pair is null) return null;
+            // only arithmetic pairs have rounded both lanes. a loaded or moved ps0 may be subnormal.
+            var ps0 = $"PpcGetPs0Inline({pair})";
+            return _nativeFprs!.QuietPair(value) is null ? $"PpcLoadedSingle{{{ps0}}}" : ps0;
         }
 
         if (_nativeFprs?.Read(value, paired: false) is { } single)

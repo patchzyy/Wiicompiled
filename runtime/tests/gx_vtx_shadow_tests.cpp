@@ -326,6 +326,64 @@ TEST_F(RuntimeVtxShadowTest, ListCpLoadsAreAppliedWhenTheListIsCalled) {
     EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_POS].frac, 5u);
 }
 
+TEST_F(RuntimeVtxShadowTest, ThreeNormalIndicesRequireTheNbtComponentCount) {
+    auto& g = g_hleGxState;
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}},
+                         {GX_VA_NRM, GX_INDEX16, {GX_NRM_XYZ, GX_S8, 0}}});
+    constexpr uint32_t vat = 1u | (GX_S8 << 10) | (1u << 31);
+    GxCpDecode::ApplyCpRegWrite(0x70, vat);
+    EXPECT_EQ(g.vtxAttrFmt[0][GX_VA_NRM].cnt, GX_NRM_XYZ);
+    EXPECT_EQ(GxVtxShadow::FifoVertexBytes(g.vtxDesc, g.vtxAttrFmt[0]), 5u);
+    GxCpDecode::ApplyCpRegWrite(0x70, vat | (1u << 9));
+    EXPECT_EQ(g.vtxAttrFmt[0][GX_VA_NRM].cnt, GX_NRM_NBT3);
+    EXPECT_EQ(GxVtxShadow::FifoVertexBytes(g.vtxDesc, g.vtxAttrFmt[0]), 9u);
+}
+
+TEST_F(RuntimeVtxShadowTest, SeparateNormalIndicesSelectTheirOwnVectorWithinEachRecord) {
+    auto draw = [&](GXAttrType type, const std::vector<u8>& vertex) {
+        reset_runtime();
+        program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}},
+                             {GX_VA_NBT, type, {GX_NRM_NBT3, GX_S8, 0}}});
+        g_hleGxState.vtxArray[GX_VA_NRM] = {kDlBase, 12};
+        for (u32 i = 0; i < 36; ++i) Memory::Write8(kDlBase + i, static_cast<u8>(i + 1));
+        begin(GX_VTXFMT0, 1);
+        GX_HLE_FIFO_WriteBurst(vertex.data(), static_cast<u32>(vertex.size()));
+        EXPECT_FALSE(g_hleGxState.inBegin);
+        return capture_fifo();
+    };
+    const auto direct = draw(GX_DIRECT, {1, 2, 3, 13, 14, 15, 4, 5, 6, 31, 32, 33});
+    ASSERT_FALSE(direct.empty());
+    EXPECT_EQ(draw(GX_INDEX8, {1, 2, 3, 1, 0, 2}), direct);
+    EXPECT_EQ(draw(GX_INDEX16, {1, 2, 3, 0, 1, 0, 0, 0, 2}), direct);
+}
+
+TEST_F(RuntimeVtxShadowTest, NormalAndColorFormatsIgnoreTheSuppliedShift) {
+    program(GX_VTXFMT0, {{GX_VA_NBT, GX_INDEX16, {GX_NRM_NBT, GX_S16, 0}},
+                         {GX_VA_CLR0, GX_DIRECT, {GX_CLR_RGBA, GX_RGBA8, 5}}});
+    const auto& attrs = g_hleGxState.vtxAttrFmt[0];
+    EXPECT_EQ(attrs[GX_VA_NRM].frac, 14u);
+    EXPECT_EQ(attrs[GX_VA_CLR0].frac, 0u);
+}
+
+TEST_F(RuntimeVtxShadowTest, ClearRestoresDirectPositionsWithoutChangingTheFormat) {
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_INDEX16, {GX_POS_XYZ, GX_F32, 0}},
+                         {GX_VA_TEX0, GX_DIRECT, {GX_TEX_ST, GX_F32, 0}}});
+    Tracker tracker;
+    resync(tracker);
+    tracker.ClearVtxDesc();
+    auto& g = g_hleGxState;
+    EXPECT_TRUE(GxVtxShadow::ApplyClearVtxDesc(g.vtxDesc, g.nbtSelected));
+    EXPECT_FALSE(GxVtxShadow::ApplyClearVtxDesc(g.vtxDesc, g.nbtSelected));
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_DIRECT);
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_TEX0], GX_NONE);
+    tracker.Begin(GX_VTXFMT0, 4);
+    begin(GX_VTXFMT0, 4);
+    ASSERT_EQ(g.fifoDirectBytesRemaining, 48u);
+    fifo_bytes(tracker, cp_lookalike(48), 4);
+    EXPECT_FALSE(g.inBegin);
+    expect_matches_worker(tracker);
+}
+
 TEST_F(RuntimeVtxShadowTest, SettersKeepTheCopyEqualToTheWorker) {
     Tracker tracker;
     resync(tracker);
@@ -712,13 +770,10 @@ TEST_F(RuntimeVtxShadowTest, GatherPipeListCallsAreCheckedLikeDirectCalls) {
     fifo(tracker, 0x61, 1);
     fifo(tracker, 0x41000000, 4);
     expect_matches_worker(tracker);
-    // The shape list's VCD load is applied, as the worker does when it calls the list (the fixture
-    // forwards list calls to Aurora only, so the test applies it on the worker side).
     fifo(tracker, 0x47, 1);
     fifo(tracker, shapeAddr >> 16, 2);
     fifo(tracker, shapeAddr & 0xFFFF, 2);
     fifo(tracker, static_cast<u32>(shape.size()), 4);
-    GxCpDecode::ApplyCpRegWrite(0x50, 0x00001A00);
     expect_matches_worker(tracker);
     EXPECT_EQ(tracker.VtxDesc()[GX_VA_NRM], GX_INDEX16);
     burst(tracker, CallDlPacket(shapeAddr, static_cast<u32>(shape.size())));
@@ -901,7 +956,6 @@ TEST_F(RuntimeVtxShadowTest, GatherPipeListIsReadWhenTheLengthArrives) {
     load.resize(size, 0);
     PlaceList(0x800, load);
     fifo(tracker, size, 4);
-    GxCpDecode::ApplyCpRegWrite(0x50, static_cast<u32>(GX_INDEX16) << 9);
     expect_matches_worker(tracker);
     EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX16);
 }

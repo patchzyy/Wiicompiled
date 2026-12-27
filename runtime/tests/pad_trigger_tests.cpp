@@ -15,6 +15,7 @@ struct TestPort {
 };
 std::array<TestPort, PAD_CHANMAX> g_ports;
 bool g_blocked = false;
+bool g_initialized = false;
 
 bool TestGamepadButton(SDL_Gamepad* gamepad, SDL_GamepadButton button) {
     const auto port = reinterpret_cast<uintptr_t>(gamepad) - 1;
@@ -35,11 +36,12 @@ bool InputBlocked() noexcept { return g_blocked; }
 void Apply(PADStatus*) noexcept {}
 }
 
-BOOL PADInit() { return TRUE; }
+BOOL PADInit() { g_initialized = true; return TRUE; }
 BOOL PADReset(u32) { return TRUE; }
 BOOL PADRecalibrate(u32) { return TRUE; }
 void PADControlMotor(u32, u32) {}
 u32 PADRead(PADStatus* pads) {
+    if (!g_initialized) return 0;
     pads[0].button = pads[1].button = PAD_BUTTON_A;
     return PAD_CHAN0_BIT | PAD_CHAN1_BIT;
 }
@@ -80,6 +82,9 @@ std::array<PADStatus, PAD_CHANMAX> ReadTriggers() {
 }
 
 int main() {
+    Check(PAD__Read_HLE(0) == 0 && !g_initialized, "null reads leave the host pad alone");
+    Check(PAD__Read_HLE(1) == PAD_CHAN0_BIT && g_initialized, "first read initializes the host pad without a guest init hook");
+    Check(PAD__Init_HLE() == 1, "explicit init still succeeds after a read");
     Check(PAD__Read_HLE(1) == PAD_CHAN0_BIT, "remote input does not advertise gamecube rumble");
     auto* pads = Memory::GetPointer(1, 2 * PadStatusContract::kGuestStatusSize);
     Check(pads[0] == 1 && pads[10] == 0, "unrelated gamecube pad remains active");

@@ -43,8 +43,16 @@ void AudioBackend::SetSilenced(bool silenced) {
 }
 
 bool AudioBackend::EnsureInitializedLocked(uint32_t sampleRate, uint32_t channels) {
-    if (m_stream && m_initialized && m_sampleRate == sampleRate && m_channels == channels) {
-        return true;
+    if (m_stream && m_initialized && m_channels == channels) {
+        if (m_sampleRate == sampleRate) return true;
+        // sdl retains the input rate of samples already in the queue.
+        SDL_AudioSpec next = m_spec;
+        next.freq = static_cast<int>(sampleRate);
+        if (SDL_SetAudioStreamFormat(m_stream, &next, nullptr)) {
+            m_spec = next;
+            m_sampleRate = sampleRate;
+            return true;
+        }
     }
 
     if (m_stream) {
@@ -133,9 +141,20 @@ bool AudioBackend::QueueHasCapacityLocked(int incomingBytes) {
     if (!m_stream) {
         return false;
     }
-    const int queued = SDL_GetAudioStreamQueued(m_stream);
-    if (queued < 0) {
-        return true;
+    // input bytes can span several rates. measure playback time in current input bytes.
+    const int available = SDL_GetAudioStreamAvailable(m_stream);
+    SDL_AudioSpec output{};
+    // unplayable resampler padding needs more input to drain.
+    uint64_t queued = 0;
+    if (available > 0 && SDL_GetAudioStreamFormat(m_stream, nullptr, &output) &&
+        output.freq > 0 && SDL_AUDIO_FRAMESIZE(output) != 0) {
+        const uint64_t outputRate = static_cast<uint64_t>(output.freq) * SDL_AUDIO_FRAMESIZE(output);
+        const uint64_t inputRate = static_cast<uint64_t>(m_spec.freq) * SDL_AUDIO_FRAMESIZE(m_spec);
+        queued = (static_cast<uint64_t>(available) * inputRate + outputRate - 1) / outputRate;
+    } else if (available != 0) {
+        const int bytes = SDL_GetAudioStreamQueued(m_stream);
+        if (bytes < 0) return true;
+        queued = static_cast<uint64_t>(bytes);
     }
     const uint32_t maxQueued = QueueLimitBytesLocked();
     // ease out device clock drift before it forces a whole block to be dropped.
@@ -145,7 +164,8 @@ bool AudioBackend::QueueHasCapacityLocked(int incomingBytes) {
     if (ratio != m_playbackRatio && SDL_SetAudioStreamFrequencyRatio(m_stream, ratio))
         m_playbackRatio = ratio;
 
-    if (static_cast<uint64_t>(queued) + static_cast<uint64_t>(std::max(incomingBytes, 0)) > maxQueued) {
+    // a single dma transfer can span more than the queue limit. admit it only to an empty stream.
+    if (queued > 0 && queued + static_cast<uint64_t>(std::max(incomingBytes, 0)) > maxQueued) {
         // Match Dolphin's FIFO overflow behavior: preserve the continuous audio
         // already queued and discard the new block.  Clearing SDL's entire
         // stream creates an audible discontinuity (the severe crackle seen when

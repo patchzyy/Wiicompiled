@@ -5,66 +5,116 @@ using Translator.Core.IO;
 namespace Translator.Core.Parsing.Rel;
 
 public readonly record struct RelRelocation(
-    uint ModuleId, RelocationType Type, int Section, uint Offset, int SymbolSection, uint Addend);
+    uint ModuleId, RelocationType Type, int Section, uint Offset, int SymbolSection, uint Addend)
+{
+    internal uint? SdaBase { get; init; }
+
+    // rso patch offsets are file-relative, rel offsets are section-relative.
+    internal uint ImageOffset(RelFile file) => file.IsRso ? Offset : file.Sections[Section].FileOffset + Offset;
+}
 
 public sealed class RelFile
 {
     private readonly byte[] _raw;
+    private readonly bool _floating;
     private readonly List<RelImportEntry> _imports = [];
 
-    private RelFile(string path, byte[] raw, bool floating)
+    private RelFile(string name, byte[] raw, bool floating, uint address = 0)
     {
         _raw = raw;
-        Name = Path.GetFileNameWithoutExtension(path);
+        _floating = floating;
+        Name = name;
 
-        const int headerSize = 0x48; // version 2; version 3 adds one more field
-        if (raw.Length < headerSize)
+        if (raw.Length < 0x40)
             throw NotARel("it is too small");
+
+        var version = Word(0x1C);
+        var headerSize = version switch
+        {
+            < 2 => 0x40u,
+            2 => 0x48u,
+            3 => 0x4Cu,
+            _ => throw NotARel($"unsupported version {version}")
+        };
+        if (raw.Length < headerSize)
+            throw NotARel("its header is truncated");
 
         Id = Word(0x00);
         var sectionCount = Word(0x0C);
         var sectionTable = Word(0x10);
         var importTable = Word(0x28);
         var importSize = Word(0x2C);
-        if (!InFile(sectionTable, sectionCount * 8ul) || !InFile(importTable, importSize))
-            throw NotARel("its tables are outside the file");
+        if (!InFile(sectionTable, sectionCount * 8ul) || sectionCount != 0 && sectionTable < headerSize)
+            throw NotARel("invalid section table");
+        var tableEnd = Math.Max(headerSize, sectionTable + sectionCount * 8);
+        if (!InFile(importTable, importSize) || importSize != 0 && importTable < tableEnd)
+            throw NotARel("invalid import table");
+        if (importSize % 8 != 0)
+            throw NotARel("partial import entry");
 
-        // sections the game fills itself have no file offset
+        // the sdk records a single bss section in the header.
         var bssSize = Word(0x20);
-        var dataEnd = sectionTable + sectionCount * 8;
+        var hasBss = false;
+        var dataEnd = tableEnd;
         var sections = new List<RelSection>();
         for (var i = 0; i < sectionCount; i++)
         {
             var entry = sectionTable + (uint)i * 8;
-            var offset = Word(entry) & ~1u;
+            var offsetAndFlags = Word(entry);
+            var offset = offsetAndFlags & ~1u;
             var size = Word(entry + 4);
-            if (offset != 0 && !InFile(offset, size))
-                throw NotARel($"section {i} is outside the file");
-            if (offset == 0 && size > bssSize)
-                throw NotARel($"section {i} is larger than its bss");
+            if (i == 0 && (offsetAndFlags != 0 || size != 0))
+                throw NotARel("section zero must be empty");
             if (offset != 0)
+            {
+                if (!InFile(offset, size) || size != 0 && offset < tableEnd)
+                    throw NotARel($"invalid file range for section {i}");
                 dataEnd = Math.Max(dataEnd, offset + size);
-            sections.Add(new RelSection(i, offset, size, (Word(entry) & 1) != 0));
+            }
+            else if (size != 0)
+            {
+                if (hasBss || size > bssSize)
+                    throw NotARel("expected a single section within the declared bss");
+                hasBss = true;
+            }
+            sections.Add(new RelSection(i, offset, size, (offsetAndFlags & 1) != 0));
         }
 
         for (var entry = importTable; entry < importTable + importSize; entry += 8)
-            _imports.Add(new RelImportEntry(Word(entry), Word(entry + 4)));
+        {
+            var start = Word(entry + 4);
+            if (start < tableEnd || !InFile(start, 8) || start < importTable + importSize && start + 8 > importTable)
+                throw NotARel("invalid relocation stream offset");
+            _imports.Add(new RelImportEntry(Word(entry), start));
+        }
 
         // a game that loads a module at a known address keeps the whole file there and puts bss in
         // the next 32-byte heap block. a floating module needs neither the relocations nor the gap.
         var fileEnd = floating ? dataEnd : AlignUp(checked(FileSize + 0x20), 0x20);
-        var bssAlign = Word(0x1C) >= 2 ? Word(0x44) : 0;
-        BssOffset = AlignUp(fileEnd, bssAlign == 0 ? 0x20 : bssAlign);
+        var align = version >= 2 ? Word(0x40) : 0;
+        var bssAlign = version >= 2 ? Word(0x44) : 0;
+        if (align != 0 && !BitOperations.IsPow2(align))
+            throw NotARel($"invalid module alignment 0x{align:X}");
+        Alignment = Math.Max(align, bssSize == 0 ? 0 : bssAlign);
+        BssOffset = AlignUp(checked(address + fileEnd), bssAlign == 0 ? 0x20 : bssAlign) - address;
         Size = checked(BssOffset + bssSize);
         Sections = sections
             .Select(s => s.FileOffset == 0 && s.Size != 0 ? new RelSection(s.Index, BssOffset, s.Size, s.Executable) : s)
             .ToArray();
 
         // prolog, epilog and unresolved
-        EntryPoints = Enumerable.Range(0, 3)
-            .Where(i => raw[0x30 + i] != 0)
-            .Select(i => Sections[raw[0x30 + i]].FileOffset + Word(0x34 + (uint)i * 4))
-            .ToArray();
+        var entries = new List<uint>(3);
+        for (var i = 0; i < 3; i++)
+        {
+            var index = raw[0x30 + i];
+            if (index == 0) continue;
+            var offset = Word(0x34 + (uint)i * 4);
+            if (index >= sections.Count || sections[index].FileOffset == 0 ||
+                offset + 4ul > sections[index].Size || offset % 4 != 0)
+                throw NotARel("entry point outside its section");
+            entries.Add(sections[index].FileOffset + offset);
+        }
+        EntryPoints = entries;
     }
 
     internal RelFile(RsoFile rso, uint id)
@@ -91,6 +141,7 @@ public sealed class RelFile
 
     /// <summary>Bytes the module takes in memory, bss included.</summary>
     public uint Size { get; }
+    internal uint Alignment { get; }
     public uint BssOffset { get; }
     public IReadOnlyList<RelSection> Sections { get; }
 
@@ -99,10 +150,22 @@ public sealed class RelFile
 
     /// <param name="path">The decompressed .rel file.</param>
     /// <param name="floating">The game may load the module anywhere, so the translator picks its place.</param>
-    public static RelFile Parse(string path, byte[] raw, bool floating = false) => new(path, raw, floating);
+    public static RelFile Parse(string path, byte[] raw, bool floating = false) =>
+        new(Path.GetFileNameWithoutExtension(path), raw, floating);
 
     public static RelFile Load(string path, bool floating = false) =>
-        new(path, TrackedFs.ReadAllBytes(path), floating);
+        Parse(path, TrackedFs.ReadAllBytes(path), floating);
+
+    internal RelFile AtAddress(uint address)
+    {
+        if (IsRso || Word(0x1C) < 2) return this;
+        var align = Word(0x40);
+        if (align != 0 && address % align != 0)
+            throw new InvalidDataException($"{Name} requires a load address aligned to 0x{align:X}.");
+        var bssAlign = Word(0x44);
+        return bssAlign != 0 && Size != BssOffset && (address + BssOffset) % bssAlign != 0
+            ? new RelFile(Name, _raw, _floating, address) : this;
+    }
 
     public RelImage BuildImage(uint baseAddress) => RelLinker.Link([(this, baseAddress)])[0];
 
@@ -116,12 +179,19 @@ public sealed class RelFile
 
     internal IEnumerable<RelRelocation> ReadRelocations()
     {
+        if (_imports.Count == 0) yield break;
+        // older modules can put the import table after the relocation streams.
+        var boundaries = _imports.Select(i => i.RelocationOffset)
+            .Append(Word(0x28)).Append(FileSize).Distinct().Order().ToArray();
         foreach (var import in _imports)
         {
+            var end = boundaries[Array.BinarySearch(boundaries, import.RelocationOffset) + 1];
             var section = 0;
-            var offset = 0u;
+            var offset = 0ul;
             for (var entry = import.RelocationOffset; ; entry += 8)
             {
+                if (entry + 8 > end)
+                    throw NotARel($"unterminated relocation stream for module {import.ModuleId}");
                 var delta = Word(entry) >> 16;
                 var type = (RelocationType)_raw[entry + 2];
                 var symbolSection = _raw[entry + 3];
@@ -129,14 +199,19 @@ public sealed class RelFile
                     break;
                 if (type == RelocationType.R_RVL_SECT)
                 {
+                    if (symbolSection >= Sections.Count)
+                        throw NotARel($"invalid relocation section {symbolSection}");
                     section = symbolSection;
                     offset = 0;
                     continue;
                 }
 
                 offset += delta;
-                if (type is not (RelocationType.R_PPC_NONE or RelocationType.R_RVL_NONE))
-                    yield return new(import.ModuleId, type, section, offset, symbolSection, Word(entry + 4));
+                if (type is RelocationType.R_PPC_NONE or RelocationType.R_RVL_NONE)
+                    continue;
+                if (section == 0 || offset + RelLinker.PatchWidth(type) > Sections[section].Size)
+                    throw NotARel($"relocation outside section {section} at 0x{offset:X}");
+                yield return new(import.ModuleId, type, section, (uint)offset, symbolSection, Word(entry + 4));
             }
         }
     }

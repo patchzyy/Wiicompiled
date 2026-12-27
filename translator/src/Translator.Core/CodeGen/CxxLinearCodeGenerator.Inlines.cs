@@ -300,23 +300,28 @@ public sealed partial class CxxLinearCodeGenerator
                     return string.Join(", ", singles);
                 }
 
+                // capture the source lanes before an aliased destination changes their rounding facts.
+                var floats = FloatArguments();
                 var native = _nativeFprs?.Destination(call.Destination!, paired: false);
                 var knownMultiplier = arguments.Length >= 2 && Argument(1) is { } multiplier &&
                     IsKnownSingleOperand(multiplier, localPaired);
                 var returnsFloat = true;
                 string expression;
-                if (FloatArguments() is { } floats)
+                if (floats is not null)
                     expression = $"{scalarSpec.KnownSingleHelper}({floats})";
                 else if (scalarSpec.Kind == ScalarInlineKind.FusedSingle)
                     expression = $"PpcRoundedMaddInline<{scalarSpec.Helper}, {(knownMultiplier ? "true" : "false")}>({string.Join(", ", arguments)})";
                 else if (scalarSpec.Kind == ScalarInlineKind.RoundedBinary)
+                {
+                    var result = $"{scalarSpec.Helper}({arguments[0]}, {arguments[1]})";
                     expression = scalarSpec.NoNiVariant
-                        ? $"static_cast<float>({arguments[0]} {scalarSpec.Operator} {arguments[1]})"
-                        : $"PpcForceSingleValueInline({arguments[0]} {scalarSpec.Operator} {arguments[1]})";
+                        ? $"static_cast<float>({result})"
+                        : $"PpcForceSingleValueInline({result})";
+                }
                 else if (native is not null && scalarSpec.SingleMultiplierHelper is not null)
                 {
                     var c = knownMultiplier ? arguments[1] : $"PpcForce25BitInline({arguments[1]})";
-                    expression = $"PpcForceSingleValueInline({arguments[0]} * {c})";
+                    expression = $"PpcForceSingleValueInline(PpcFmulInline({arguments[0]}, {c}))";
                 }
                 else
                 {
@@ -414,6 +419,10 @@ public sealed partial class CxxLinearCodeGenerator
                 sb.AppendLine($"{pad}}}");
                 return true;
 
+            case "PPC_FRES":
+                EmitPairedResult($"PpcFresScalarInline({WrapForScalar(0)})");
+                return true;
+
             case "PPC_PSFROMSCALAR":
                 // PPC_PsFromScalar(value): Pack scalar float into both ps0 and ps1
                 if (hasDest)
@@ -433,10 +442,10 @@ public sealed partial class CxxLinearCodeGenerator
                 return true;
 
             case "PPC_PSMR":
-                // ps_mr owns both lanes; do not lower it through the scalar
-                // IrAssign path used by fmr.
+                // a known single holds both lanes as one scalar. incoming pairs must stay packed.
                 if (hasDest)
-                    EmitPairedResult(GetArg(0));
+                    EmitPairedResult(call.Arguments is [var source] && _knownSingleFprsBefore.IsSingle(source)
+                        ? WrapForPaired(0) : GetArg(0));
                 return true;
 
             case "PPC_PSCMPO0":
@@ -450,7 +459,7 @@ public sealed partial class CxxLinearCodeGenerator
                     var left = WrapForPaired(1);
                     var right = WrapForPaired(2);
                     EmitFloatCompare(sb, pad, $"static_cast<uint32_t>({GetArg(0)}) & 7u",
-                        $"{laneHelper}({left})", $"{laneHelper}({right})", dest);
+                        $"PpcWidenLaneInline({laneHelper}({left}))", $"PpcWidenLaneInline({laneHelper}({right}))", dest);
                     return true;
                 }
 
@@ -553,8 +562,7 @@ public sealed partial class CxxLinearCodeGenerator
     /// </param>
     private readonly record struct ScalarInlineSpec(
         ScalarInlineKind Kind,
-        string? Helper,
-        string? Operator,
+        string Helper,
         bool NoNiVariant,
         int[] ArgumentOrder,
         string? KnownSingleHelper = null,
@@ -647,7 +655,6 @@ public sealed partial class CxxLinearCodeGenerator
                 new ScalarInlineSpec(
                     ScalarInlineKind.HelperCall,
                     helper,
-                    Operator: null,
                     NoNiVariant: false,
                     ArgumentOrder: argumentOrder));
 
@@ -665,7 +672,6 @@ public sealed partial class CxxLinearCodeGenerator
                 new ScalarInlineSpec(
                     ScalarInlineKind.HelperCall,
                     noNiHelper,
-                    Operator: null,
                     NoNiVariant: true,
                     ArgumentOrder: argumentOrder));
         }
@@ -674,24 +680,11 @@ public sealed partial class CxxLinearCodeGenerator
             Dictionary<string, ScalarInlineSpec> destination,
             string target,
             string noNiTarget,
-            string @operator)
+            string helper)
         {
-            destination.Add(
-                target,
-                new ScalarInlineSpec(
-                    ScalarInlineKind.RoundedBinary,
-                    Helper: null,
-                    Operator: @operator,
-                    NoNiVariant: false,
-                    ArgumentOrder: new[] { 0, 1 }));
-            destination.Add(
-                noNiTarget,
-                new ScalarInlineSpec(
-                    ScalarInlineKind.RoundedBinary,
-                    Helper: null,
-                    Operator: @operator,
-                    NoNiVariant: true,
-                    ArgumentOrder: new[] { 0, 1 }));
+            var spec = new ScalarInlineSpec(ScalarInlineKind.RoundedBinary, helper, false, new[] { 0, 1 });
+            destination.Add(target, spec);
+            destination.Add(noNiTarget, spec with { NoNiVariant = true });
         }
 
         // Known-single forms (ppc_isa_float.h). Only the NI entries get them: the lifter never
@@ -707,19 +700,19 @@ public sealed partial class CxxLinearCodeGenerator
                 SingleMultiplierHelper = singleMultiplierHelper
             };
 
-        AddRoundedBinary(specs, "PPC_FADDS", "PPC_FADDSNONI", "+");
-        AddRoundedBinary(specs, "PPC_FSUBS", "PPC_FSUBSNONI", "-");
+        AddRoundedBinary(specs, "PPC_FADDS", "PPC_FADDSNONI", "PpcFaddInline");
+        AddRoundedBinary(specs, "PPC_FSUBS", "PPC_FSUBSNONI", "PpcFsubInline");
         AddHelperNoNi(
             specs, "PPC_FMULS", "PPC_FMULSNONI",
             "PpcFmulsInline", "PpcFmulsNoNiInline", 0, 1);
-        AddRoundedBinary(specs, "PPC_FDIVS", "PPC_FDIVSNONI", "/");
+        AddRoundedBinary(specs, "PPC_FDIVS", "PPC_FDIVSNONI", "PpcFdivInline");
         AddKnownSingle(specs, "PPC_FADDS", "PpcFaddsSingleInline", null);
         AddKnownSingle(specs, "PPC_FSUBS", "PpcFsubsSingleInline", null);
         AddKnownSingle(specs, "PPC_FMULS", "PpcFmulsSingleInline", "PpcFmulsSingleMultiplierInline");
         AddKnownSingle(specs, "PPC_FDIVS", "PpcFdivsSingleInline", null);
 
         void AddFusedSingle(string target, string flags) =>
-            specs.Add(target, new ScalarInlineSpec(ScalarInlineKind.FusedSingle, flags, null, false,
+            specs.Add(target, new ScalarInlineSpec(ScalarInlineKind.FusedSingle, flags, false,
                 new[] { 0, 1, 2 }, $"PpcMaddSingleInline<{flags}>"));
 
         AddFusedSingle("PPC_FMADDS", "false, false");
@@ -743,7 +736,7 @@ public sealed partial class CxxLinearCodeGenerator
     private static readonly HashSet<string> InlineExpandedHelperTargets = new(StringComparer.OrdinalIgnoreCase)
     {
         "MEMSET_ZERO_32",
-        "PPC_FCMP", "PPC_CRSETBIT", "PPC_CRLOGICAL", "PPC_MCRF", "PPC_CNTLZW", "PPC_GETCARRY",
+        "PPC_FCMP", "PPC_FRES", "PPC_CRSETBIT", "PPC_CRLOGICAL", "PPC_MCRF", "PPC_CNTLZW", "PPC_GETCARRY",
         "PPC_UPDATECARRYSUB", "PPC_UPDATECARRYADD", "PPC_UPDATECARRYSHIFTRIGHT", "PPC_PSFROMSCALAR",
         "PPC_PSTOSCALAR", "PPC_PSMR", "PPC_PSCMPO0", "PPC_PSCMPU0", "PPC_PSCMPO1", "PPC_PSCMPU1",
         "PPC_PSQL", "PPC_PSQST"

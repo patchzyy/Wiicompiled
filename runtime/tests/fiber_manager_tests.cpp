@@ -24,7 +24,8 @@ extern "C" void OSExitThread_HLE(CpuContext*);
 extern "C" void OSCancelThread_HLE(CpuContext*);
 extern "C" void OSJoinThread_HLE(CpuContext*);
 extern "C" void OSYieldThread_HLE(CpuContext*);
-void NandQueueCommandCallback(uint32_t, int32_t, uint32_t);
+void OS_HLE_WakeupThreadNoReschedule(CpuContext*, uint32_t);
+int32_t NandQueueCommandCallback(uint32_t, int32_t, uint32_t);
 void NandQueueCommitCallback(uint32_t, uint32_t, std::shared_ptr<NandCommit::Pending>, uint32_t, uint8_t, int32_t);
 void NandQueueIosCallback(uint32_t, int32_t, uint32_t);
 bool NandProcessPendingCallbacks(CpuContext*, int);
@@ -50,6 +51,10 @@ CpuContext g_cpu{};
 std::unordered_map<uint32_t, TranslatedFunctionInfo> g_entries;
 int g_unlockCalls = 0;
 int g_stage = 0;
+uint32_t g_sleepTimer = 0;
+uint32_t g_outstandingPark = 0;
+bool g_advancingRetrace = false;
+void (*g_onSleep)(CpuContext*) = nullptr;
 bool g_reuseReturns = false;
 
 constexpr uint32_t kMain = 0x80010000;
@@ -213,6 +218,19 @@ void HostCaller(CpuContext* cpu)
     g_stage = 1;
 }
 
+void TestHostCallStackBoundary()
+{
+    Fixture fixture;
+    constexpr uint32_t sp = 0x80007ff8;
+    g_cpu.gpr[1] = sp;
+    Memory::Write32(kMain + kThreadStackBaseOffset, sp + 8);
+    Memory::Write32(kMain + kThreadStackEndOffset, sp - 0xa00);
+    for (uint32_t reserve : {0x200u, 0xffffffffu}) {
+        CHECK(!OsHostCall::Run(&g_cpu, kEntry, [](CpuContext*) { std::abort(); }, reserve));
+        CHECK(g_cpu.gpr[1] == sp && Memory::Read32(kMain + kThreadSuspendOffset) == 0);
+    }
+}
+
 void TestHostCall(bool cancel)
 {
     Fixture fixture;
@@ -252,6 +270,7 @@ void ScratchWorker(CpuContext* cpu)
     CHECK(cpu == &GetPersistentCpuContext());
     CHECK(TryGetCpuContext() == cpu);
     CHECK(cpu->gpr[3] == 73);
+    CHECK(cpu->hid0 == 0x8000 && cpu->hid1 == 0x100 && cpu->hid2 == 0xb00f0000);
     CHECK(OS_HLE_InterruptsEnabled());
     CHECK((Memory::Read16(kWorker + 0x1a2) & 2) != 0);
     cpu->gpr[29] = 0xabcdef29;
@@ -260,12 +279,16 @@ void ScratchWorker(CpuContext* cpu)
     {
         CpuContext scratch = *cpu;
         scratch.gpr[29] = 0xcafe0029;
+        scratch.hid0 = 0xc000;
+        scratch.hid1 = 0x200;
+        scratch.hid2 = 0xa00f0000;
         scratch.fpscr = 0;
         CpuContextScope scope(&scratch);
         OS__DisableInterrupts();
         Switch(kMain, &scratch);
         CHECK(TryGetCpuContext() == &scratch);
         CHECK(scratch.gpr[29] == 0xcafe0029);
+        CHECK(scratch.hid2 == 0 && cpu->hid2 == 0);
         CHECK(cpu->gpr[29] == 0xabcdef29);
         CHECK(!OS_HLE_InterruptsEnabled());
         CHECK(!g_mkwHostNiActive);
@@ -282,6 +305,9 @@ void TestNestedScratch()
     Fixture fixture;
     Register(kEntry, ScratchWorker);
     Create(kWorker, kEntry, 73, 3);
+    g_cpu.hid0 = 0x8000;
+    g_cpu.hid1 = 0x100;
+    g_cpu.hid2 = 0xb00f0000;
     {
         CpuContext outer = g_cpu;
         outer.gpr[29] = 0xaaaa0029;
@@ -296,6 +322,8 @@ void TestNestedScratch()
             Switch(kWorker, &inner);
             CHECK(TryGetCpuContext() == &inner);
             CHECK(inner.gpr[29] == 0xbbbb0029);
+            CHECK(inner.hid0 == 0xc000 && g_cpu.hid1 == 0x200);
+            CHECK(inner.hid2 == 0xa00f0000 && g_cpu.hid2 == 0xa00f0000);
             CHECK(g_cpu.gpr[29] == 0x29292929);
             CHECK(g_cpu.gpr[31] == 0x31313131);
             CHECK(!OS_HLE_InterruptsEnabled());
@@ -309,6 +337,7 @@ void TestNestedScratch()
     CHECK(TryGetCpuContext() == &g_cpu);
     CHECK(!g_mkwHostNiActive);
     OS__RestoreInterrupts(1);
+    g_cpu.hid2 = 0;
     Enqueue(kMain);
     Switch(kWorker, &g_cpu);
     CHECK(TryGetCpuContext() == &g_cpu);
@@ -486,6 +515,147 @@ void TestCancelOtherPreemptsDuringCleanup()
     CHECK(g_liveStacks.empty());
 }
 
+void TestCancelMutexWaiter()
+{
+    Fixture fixture;
+    SeedThread(kWorker, 8);
+    SeedThread(kMutexWaiter, 2);
+    WaitOn(kMutexWaiter, kMutex);
+    WaitOn(kWorker, kSecondMutex);
+    Memory::Write32(kMutexWaiter + kThreadSuspendOffset, 0);
+    Memory::Write32(kWorker + kThreadSuspendOffset, 0);
+    Memory::Write32(kMutexWaiter + kThreadMutexOffset, kMutex);
+    Memory::Write32(kWorker + kThreadMutexOffset, kSecondMutex);
+    Memory::Write32(kMutex + kMutexOwnerOffset, kWorker);
+    Memory::Write32(kSecondMutex + kMutexOwnerOffset, kMain);
+    Memory::Write32(kWorker + kThreadMutexQueueOffset, kMutex);
+    Memory::Write32(kMain + kThreadMutexQueueOffset, kSecondMutex);
+    Memory::Write32(kWorker + kThreadPriorityOffset, 2);
+    Memory::Write32(kMain + kThreadPriorityOffset, 2);
+
+    g_cpu.gpr[3] = kMutexWaiter;
+    OSCancelThread_HLE(&g_cpu);
+    CHECK(Memory::Read32(kMutex) == 0);
+    CHECK(Memory::Read32(kSecondMutex) == kWorker);
+    CHECK(Memory::Read32(kWorker + kThreadPriorityOffset) == 8);
+    CHECK(Memory::Read32(kMain + kThreadPriorityOffset) == 8);
+}
+
+void TestCancelSleepingThread()
+{
+    Fixture fixture;
+    SeedThread(kWorker, 3);
+    Memory::Write32(kWorker + kThreadSuspendOffset, 1);
+    g_sleepTimer = g_outstandingPark = kWorker;
+    g_cpu.gpr[3] = kWorker;
+    OSCancelThread_HLE(&g_cpu);
+    CHECK(g_sleepTimer == 0 && g_outstandingPark == 0);
+    CHECK(Memory::Read16(kWorker + kThreadStateOffset) == kThreadStateMoribund);
+}
+
+void TestJoinRechecksActiveList()
+{
+    Fixture fixture;
+    SeedThread(kWorker, 3);
+    Memory::Write32(kThreadListHeadAddr, kMain);
+    Memory::Write32(kThreadListTailAddr, kWorker);
+    Memory::Write32(kMain + kThreadListNextOffset, kWorker);
+    Memory::Write32(kWorker + kThreadListPrevOffset, kMain);
+    g_onSleep = [](CpuContext* cpu) {
+        CHECK(cpu->gpr[3] == kWorker + kThreadJoinQueueOffset);
+        CHECK(!OS_HLE_InterruptsEnabled());
+        // storage was released and reused while the joiner slept
+        Memory::Write32(kThreadListTailAddr, kMain);
+        Memory::Write32(kMain + kThreadListNextOffset, 0);
+        Memory::Write32(kWorker + kThreadListPrevOffset, 0);
+        Memory::Write16(kWorker + kThreadStateOffset, kThreadStateMoribund);
+        Memory::Write32(kWorker + kThreadExitValueOffset, kExitValue);
+    };
+    g_cpu.gpr[3] = kWorker;
+    g_cpu.gpr[4] = kOutput;
+    OSJoinThread_HLE(&g_cpu);
+    g_onSleep = nullptr;
+    CHECK(!g_cpu.gpr[3] && !Memory::Read32(kOutput));
+    CHECK(Memory::Read32(kThreadListHeadAddr) == kMain && Memory::Read32(kThreadListTailAddr) == kMain);
+    CHECK(OS_HLE_InterruptsEnabled());
+}
+
+void TestWakeAllWaiters()
+{
+    Fixture fixture;
+    constexpr uint32_t first = 0x80110000;
+    constexpr uint32_t stride = 0x400;
+    constexpr uint32_t last = first + 256 * stride;
+    for (uint32_t thread = first; thread <= last; thread += stride) {
+        Memory::Write16(thread + kThreadStateOffset, kThreadStateWaiting);
+        Memory::Write32(thread + kThreadSuspendOffset, 1);
+        Memory::Write32(thread + kThreadQueueOffset, kMutex);
+        Memory::Write32(thread + kThreadPrevOffset, thread == first ? 0 : thread - stride);
+        Memory::Write32(thread + kThreadNextOffset, thread == last ? 0 : thread + stride);
+    }
+    Memory::Write32(kMutex, first);
+    Memory::Write32(kMutex + 4, last);
+    g_cpu.gpr[3] = kMutex;
+    OSWakeupThread_HLE(&g_cpu);
+    CHECK(!Memory::Read32(kMutex) && !Memory::Read32(kMutex + 4));
+    CHECK(Memory::Read16(last + kThreadStateOffset) == kThreadStateReady);
+    CHECK(!Memory::Read32(kSchedulerPendingFlagAddr));
+
+    WaitOn(kWorker, kMutex);
+    Memory::Write32(kWorker + kThreadNextOffset, kWorker);
+    g_cpu.gpr[3] = kMutex;
+    OSWakeupThread_HLE(&g_cpu);
+    CHECK(!Memory::Read32(kMutex) && !Memory::Read32(kMutex + 4));
+}
+
+void TestEmptyWakeupHonorsPendingSwitch()
+{
+    Fixture fixture;
+    Register(kEntry, ReturningWorker);
+    Create(kWorker, kEntry, 41, 3);
+    WaitOn(kWorker, kMutex);
+    Memory::Write32(kWorker + kThreadSuspendOffset, 0);
+    OS_HLE_WakeupThreadNoReschedule(&g_cpu, kMutex);
+    CHECK(g_stage == 0 && Memory::Read32(kMutex) == 0);
+    Memory::Write32(kSchedulerIdleFlagAddr, 1);
+    g_cpu.gpr[3] = kMutex;
+    OSWakeupThread_HLE(&g_cpu);
+    CHECK(g_stage == 0 && Memory::Read32(kSchedulerReschedCounterAddr) == 1);
+    Memory::Write32(kSchedulerIdleFlagAddr, 0);
+    g_advancingRetrace = true;
+    g_cpu.gpr[3] = kMutex;
+    OSWakeupThread_HLE(&g_cpu);
+    CHECK(g_stage == 0 && Memory::Read32(kSchedulerReschedCounterAddr) == 1);
+    g_advancingRetrace = false;
+    g_cpu.gpr[3] = kMutex;
+    OSWakeupThread_HLE(&g_cpu);
+    CHECK(g_stage == 1);
+    CHECK(Manager::GetCurrentGuestThread() == kMain);
+    CHECK(OS_HLE_InterruptsEnabled());
+}
+
+void TestIdleSwitchCallback()
+{
+    Fixture fixture;
+    Register(kCallback, [](CpuContext* cpu) {
+        CHECK(cpu->gpr[3] == Memory::Read32(kOSRunningContextAddr));
+        if (g_stage == 0) {
+            CHECK(cpu->gpr[3] == kMain && cpu->gpr[4] == 0);
+            Enqueue(kMain);
+        } else {
+            CHECK(cpu->gpr[3] == 0 && cpu->gpr[4] == kMain);
+        }
+        ++g_stage;
+    });
+    Memory::Write32(kSwitchThreadCallbackPtrAddr, kCallback);
+    Memory::Write16(kMain + kThreadStateOffset, kThreadStateWaiting);
+    const auto level = OS__DisableInterrupts();
+    SelectThread_HLE(&g_cpu);
+    OS__RestoreInterrupts(level);
+    CHECK(g_stage == 2);
+    CHECK(Memory::Read32(kOSRunningContextAddr) == kMain);
+}
+
 void ExplicitExit(CpuContext* cpu)
 {
     cpu->gpr[3] = kExitValue;
@@ -561,6 +731,26 @@ void RecordNandCallback(CpuContext* cpu)
     CHECK(cpu->gpr[3] == 23 && cpu->gpr[4] == 42);
     CHECK(!NandProcessPendingCallbacks(cpu, 1));
     ++g_stage;
+}
+
+void TestNandSubmissionAndCompletion()
+{
+    Fixture fixture;
+    Register(kCallback, [](CpuContext* cpu) {
+        CHECK(cpu->gpr[4] == kObject);
+        constexpr int32_t results[] = {-12, 17, -8};
+        CHECK(g_stage < 3 && static_cast<int32_t>(cpu->gpr[3]) == results[g_stage]);
+        ++g_stage;
+    });
+    for (int32_t result : {-12, 17, -8}) {
+        CHECK(NandQueueCommandCallback(kCallback, result, kObject) == 0);
+        CHECK(NandProcessPendingCallbacks(&g_cpu, 8));
+        CHECK(!NandProcessPendingCallbacks(&g_cpu, 8));
+    }
+    CHECK(g_stage == 3);
+    CHECK(NandQueueCommandCallback(0, -8, kObject) == -8);
+    CHECK(NandQueueCommandCallback(kCallback, 0, 0) == -8);
+    CHECK(!NandProcessPendingCallbacks(&g_cpu, 8));
 }
 
 void TestNandCommandReuse()
@@ -766,6 +956,8 @@ void TestActiveReuse(bool returnFromEntry)
 
 void DeferredEntry(CpuContext* cpu)
 {
+    CHECK(cpu->hid2 == 0xb00f0000);
+    cpu->hid2 = 0xa00f0000;
     CHECK(cpu == &GetPersistentCpuContext());
     CHECK(TryGetCpuContext() == cpu);
     CHECK(cpu->gpr[3] == kObject);
@@ -790,7 +982,9 @@ void TestDirectSchedulerYield()
     Memory::Write32(kVtable + 0xc, kEntry);
     SetIdentity(kMain);
     Enqueue(kMain);
+    g_cpu.hid2 = 0xb00f0000;
     Switch(kWorker, &g_cpu);
+    CHECK(g_cpu.hid2 == 0xa00f0000);
     CHECK(g_stage == 1);
     CHECK(!OS_HLE_InterruptsEnabled());
     CHECK(TryGetCpuContext() == &g_cpu);
@@ -945,8 +1139,8 @@ bool ProcessSleepTimers(CpuContext* cpu)
     return false;
 }
 bool ProcessAlarmQueue(CpuContext*, int) { return false; }
-void CancelSleepTimer(uint32_t) {}
-void ClearOutstandingPark(uint32_t) {}
+void CancelSleepTimer(uint32_t thread) { if (g_sleepTimer == thread) g_sleepTimer = 0; }
+void ClearOutstandingPark(uint32_t thread) { if (g_outstandingPark == thread) g_outstandingPark = 0; }
 } // namespace OsHleInternal
 
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t address, uint32_t size)
@@ -980,7 +1174,11 @@ extern "C" void OS__ClearContext(uint32_t context)
     Memory::Write16(context + 0x1a2, 0);
 }
 extern "C" [[noreturn]] void OS__LoadContext_HLE(CpuContext*) { std::abort(); }
-extern "C" void OSSleepThread_HLE(CpuContext*) { std::abort(); }
+extern "C" void OSSleepThread_HLE(CpuContext* cpu)
+{
+    CHECK(g_onSleep != nullptr);
+    g_onSleep(cpu);
+}
 
 namespace GuestFunctions {
 Entry BaseTranslation(uint32_t address)
@@ -998,7 +1196,7 @@ extern "C" void OS_HLE_ProcessAlarmsDeferred(int limit)
 void VI_HLE_ForceRetrace(CpuContext*) {}
 void VI_HLE_PollRetrace(CpuContext*) {}
 void VI_HLE_WaitForNextRetracePoll() { std::abort(); }
-bool VI_HLE_IsAdvancingRetrace() { return false; }
+bool VI_HLE_IsAdvancingRetrace() { return g_advancingRetrace; }
 void Audio_HLE_Poll(CpuContext*) {}
 void Audio_HLE_PollDeferred() { CHECK(OS_HLE_InterruptsEnabled()); }
 
@@ -1010,9 +1208,16 @@ int main()
     TestExitSchedulingAndCleanup();
     TestExitPreemptsAtFirstWakeup();
     TestCancelOtherPreemptsDuringCleanup();
+    TestCancelMutexWaiter();
+    TestCancelSleepingThread();
+    TestJoinRechecksActiveList();
+    TestWakeAllWaiters();
+    TestEmptyWakeupHonorsPendingSwitch();
+    TestIdleSwitchCallback();
     TestRepeatedExplicitExits();
     TestInactiveReplacementAndCancel();
     TestCallbackOwnerExit();
+    TestNandSubmissionAndCompletion();
     TestNandCommandReuse();
     TestSupersededNandClose();
     TestYieldCompletesNandWrite();
@@ -1024,6 +1229,7 @@ int main()
     TestDisabledSchedulerFallback(false);
     TestDisabledSchedulerFallback(true);
     TestNullAmbientAndSameFiber();
+    TestHostCallStackBoundary();
     TestHostCall(true);
     TestHostCall(false);
     OsHostCall::Shutdown();

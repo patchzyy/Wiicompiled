@@ -15,6 +15,7 @@
 #include "hle/net/network.h"
 #include "game_info.h"
 #include "os_internal.h"
+#include "os_interrupt.h"
 #include "fiber_manager.h"
 #include "guest_function_imports.h"
 
@@ -34,6 +35,11 @@ thread_local int g_alarmProcessDepth = 0;
 struct AlarmProcessScope {
     AlarmProcessScope() { ++g_alarmProcessDepth; }
     ~AlarmProcessScope() { --g_alarmProcessDepth; }
+};
+
+struct AlarmInterruptScope {
+    const int32_t level = OS__DisableInterrupts();
+    ~AlarmInterruptScope() { OS__RestoreInterrupts(level); }
 };
 
 // Translated code can leave r13 pointing somewhere else, and the alarm queue is
@@ -57,12 +63,18 @@ void EnsureSda1Base(CpuContext* cpu, bool logOnce = false)
 
 void IncrementSchedulerDisableCount()
 {
+    if (!IsGuestSymbolKnown(kSchedulerIdleFlagAddr)) {
+        return;
+    }
     const uint32_t count = ::Memory::Read32(kSchedulerIdleFlagAddr);
     ::Memory::Write32(kSchedulerIdleFlagAddr, count + 1u);
 }
 
 void DecrementSchedulerDisableCount()
 {
+    if (!IsGuestSymbolKnown(kSchedulerIdleFlagAddr)) {
+        return;
+    }
     const uint32_t count = ::Memory::Read32(kSchedulerIdleFlagAddr);
     if (count == 0) {
         RT_LOG(RT_TAG_OS) << "scheduler disable count underflow during alarm callback" << std::endl;
@@ -71,9 +83,14 @@ void DecrementSchedulerDisableCount()
     ::Memory::Write32(kSchedulerIdleFlagAddr, count - 1u);
 }
 
+struct SchedulerDisableScope {
+    SchedulerDisableScope() { IncrementSchedulerDisableCount(); }
+    ~SchedulerDisableScope() { DecrementSchedulerDisableCount(); }
+};
+
 void RunDeferredReschedule(CpuContext* cpu)
 {
-    if (!cpu) {
+    if (!cpu || !HasSchedulerGlobals()) {
         return;
     }
 
@@ -96,7 +113,7 @@ void RunDeferredReschedule(CpuContext* cpu)
 
 void SanitizeAlarmQueue(CpuContext* cpu)
 {
-    if (!cpu) {
+    if (!cpu || !IsGuestSymbolKnown(kAlarmQueueAddr)) {
         return;
     }
 
@@ -126,10 +143,56 @@ void SanitizeAlarmQueue(CpuContext* cpu)
 }
 
 constexpr uint32_t kAlarmHandlerOffset = 0x00u;
-constexpr uint32_t kAlarmFireTimeHiOffset = 0x08u;
-constexpr uint32_t kAlarmFireTimeLoOffset = 0x0Cu;
-constexpr uint32_t kAlarmPeriodHiOffset = 0x18u;
-constexpr uint32_t kAlarmPeriodLoOffset = 0x1Cu;
+constexpr uint32_t kAlarmFireTimeOffset = 0x08u;
+constexpr uint32_t kAlarmPeriodOffset = 0x18u;
+constexpr uint32_t kAlarmStartOffset = 0x20u;
+
+int64_t AlarmFireTime(uint32_t alarm)
+{
+    return static_cast<int64_t>(::Memory::Read64(alarm + kAlarmFireTimeOffset));
+}
+
+void LinkAlarm(uint32_t alarm, uint64_t fireTime, uint32_t handler)
+{
+    uint32_t prev = 0;
+    uint32_t next = Memory::Read32(kAlarmQueueAddr);
+    while (next && AlarmFireTime(next) <= static_cast<int64_t>(fireTime)) {
+        prev = next;
+        next = Memory::Read32(next + kAlarmNextOffset);
+    }
+
+    Memory::Write32(alarm + kAlarmHandlerOffset, handler);
+    Memory::Write64(alarm + kAlarmFireTimeOffset, fireTime);
+    Memory::Write32(alarm + kAlarmPrevOffset, prev);
+    Memory::Write32(alarm + kAlarmNextOffset, next);
+    Memory::Write32(prev ? prev + kAlarmNextOffset : kAlarmQueueAddr, alarm);
+    Memory::Write32(next ? next + kAlarmPrevOffset : kAlarmQueueAddr + 4u, alarm);
+}
+
+void InsertPeriodicAlarm(CpuContext* cpu, uint32_t alarm, uint32_t handler)
+{
+    if (IsGuestSymbolKnown(GUEST_ADDRESS(InsertAlarm))) {
+        cpu->gpr[3] = alarm;
+        cpu->gpr[5] = 0;
+        cpu->gpr[6] = 0;
+        cpu->gpr[7] = handler;
+        GUEST_FUNC(InsertAlarm)(cpu);
+        return;
+    }
+
+    // the private helper can be unnamed even when the sdk queue is mapped
+    const uint64_t period = Memory::Read64(alarm + kAlarmPeriodOffset);
+    const uint64_t now = ReadSystemTime();
+    uint64_t fire = 0;
+    if (static_cast<int64_t>(period) > 0) {
+        fire = Memory::Read64(alarm + kAlarmStartOffset);
+        if (static_cast<int64_t>(fire) < static_cast<int64_t>(now)) {
+            fire = now + (period - (now - fire) % period);
+        }
+    }
+    LinkAlarm(alarm, fire, handler);
+    if (Memory::Read32(kAlarmQueueAddr) == alarm) PPCMtdec_HLE();
+}
 
 bool IsLikelyCodeAddress(uint32_t addr)
 {
@@ -166,7 +229,7 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
     // completion may wake and immediately switch into a guest fiber; carrying
     // g_alarmProcessDepth across that switch would make the resumed fiber skip
     // all alarm/network/callback pumping until this host frame ran again.
-    {
+    if (IsGuestSymbolKnown(kAlarmQueueAddr)) {
         AlarmProcessScope alarmProcessScope;
         SanitizeAlarmQueue(cpu);
         const uint32_t queueBase = kAlarmQueueAddr;
@@ -178,17 +241,14 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
                     break;
                 }
 
-                const uint64_t now = ReadSystemTime();
-                const uint32_t fireHi = ::Memory::Read32(alarm + kAlarmFireTimeHiOffset);
-                const uint32_t fireLo = ::Memory::Read32(alarm + kAlarmFireTimeLoOffset);
-                const uint64_t fireTime = (static_cast<uint64_t>(fireHi) << 32) | fireLo;
-                const uint32_t handler = ::Memory::Read32(alarm + kAlarmHandlerOffset);
-                if (now < fireTime) {
+                if (static_cast<int64_t>(ReadSystemTime()) < AlarmFireTime(alarm)) {
                     break;
                 }
 
                 handledAny = true;
 
+                AlarmInterruptScope interrupt;
+                const uint32_t handler = ::Memory::Read32(alarm + kAlarmHandlerOffset);
                 const uint32_t next = ::Memory::Read32(alarm + kAlarmNextOffset);
 
                 ::Memory::Write32(queueBase, next);
@@ -202,27 +262,16 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
                 ::Memory::Write32(alarm + kAlarmPrevOffset, 0);
                 ::Memory::Write32(alarm + kAlarmHandlerOffset, 0);
 
-                const uint32_t periodHi = ::Memory::Read32(alarm + kAlarmPeriodHiOffset);
-                const uint32_t periodLo = ::Memory::Read32(alarm + kAlarmPeriodLoOffset);
-                if ((periodHi | periodLo) != 0) {
-                    cpu->gpr[3] = alarm;
-                    cpu->gpr[5] = 0;
-                    cpu->gpr[6] = 0;
-                    cpu->gpr[7] = handler;
-                    GUEST_FUNC(InsertAlarm)(cpu);
+                if (static_cast<int64_t>(::Memory::Read64(alarm + kAlarmPeriodOffset)) > 0) {
+                    InsertPeriodicAlarm(cpu, alarm, handler);
                 }
 
                 if (handler != 0) {
-                    IncrementSchedulerDisableCount();
-                    try {
-                        cpu->gpr[3] = alarm;
-                        cpu->gpr[4] = ::Memory::Read32(kOSCurrentContextAddr);
-                        InvokeIndirectCpu(handler, cpu);
-                    } catch (...) {
-                        DecrementSchedulerDisableCount();
-                        throw;
-                    }
-                    DecrementSchedulerDisableCount();
+                    SchedulerDisableScope scheduler;
+                    GuestOSInterruptContext context(cpu);
+                    cpu->gpr[3] = alarm;
+                    cpu->gpr[4] = context.interrupted();
+                    InvokeIndirectCpu(handler, cpu);
                 }
             }
         } catch (const ::Memory::AccessViolation& e) {
@@ -230,30 +279,16 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
         }
     }
 
-    // Host DNS workers never touch guest memory. Commit their output here on
-    // the scheduler thread, waking synchronous IOS waiters or queuing async IOS
-    // callbacks before the callback drain below.
-    bool completionNeedsReschedule = handledAny;
-    IncrementSchedulerDisableCount();
-    if (GxInterrupts::Process(cpu)) {
-        handledAny = true;
-        completionNeedsReschedule = true;
-    }
-    DecrementSchedulerDisableCount();
-    if (Network_HLE_ProcessCompletions(cpu)) {
-        handledAny = true;
-        completionNeedsReschedule = true;
-    }
-    if (Bluetooth_HLE_ProcessCompletions(cpu)) {
-        handledAny = true;
-        completionNeedsReschedule = true;
+    {
+        SchedulerDisableScope scheduler;
+        handledAny |= GxInterrupts::Process(cpu);
     }
 
-    if (NandProcessPendingCallbacks(cpu, maxToProcess)) {
-        handledAny = true;
-        completionNeedsReschedule = true;
-    }
-    if (completionNeedsReschedule) {
+    // commit worker output before draining queued ios callbacks on the scheduler thread
+    handledAny |= Network_HLE_ProcessCompletions(cpu);
+    handledAny |= Bluetooth_HLE_ProcessCompletions(cpu);
+    handledAny |= NandProcessPendingCallbacks(cpu, maxToProcess);
+    if (handledAny) {
         RunDeferredReschedule(cpu);
     }
 
@@ -276,8 +311,6 @@ extern "C" void OSSetAlarm_HLE(CpuContext* ctx)
     const uint32_t altTickHi = cpu->gpr[4];
     const uint32_t altTickLo = cpu->gpr[5];
     const uint32_t altHandler = cpu->gpr[6];
-
-    // Log all OSSetAlarm calls for debugging RFL alarm issues
 
     if (!IsLikelyCodeAddress(handler) && IsLikelyCodeAddress(altHandler)) {
         handler = altHandler;
@@ -303,54 +336,8 @@ extern "C" void OSSetAlarm_HLE(CpuContext* ctx)
     const uint64_t fireTime = now + offset;
 
     try {
-        ::Memory::Write32(alarm + kAlarmPeriodLoOffset, 0);
-        ::Memory::Write32(alarm + kAlarmPeriodHiOffset, 0);
-        ::Memory::Write32(alarm + kAlarmHandlerOffset, handler);
-        ::Memory::Write32(alarm + kAlarmFireTimeHiOffset, static_cast<uint32_t>(fireTime >> 32));
-        ::Memory::Write32(alarm + kAlarmFireTimeLoOffset, static_cast<uint32_t>(fireTime & 0xFFFFFFFFu));
-        ::Memory::Write32(alarm + kAlarmNextOffset, 0);
-        ::Memory::Write32(alarm + kAlarmPrevOffset, 0);
-    } catch (const ::Memory::AccessViolation&) {
-        OS__RestoreInterrupts(level);
-        return;
-    }
-
-    const uint32_t queueBase = kAlarmQueueAddr;
-    try {
-        const uint32_t head = ::Memory::Read32(queueBase);
-        if (head == 0) {
-            ::Memory::Write32(queueBase, alarm);
-            ::Memory::Write32(queueBase + 4u, alarm);
-        } else {
-            uint32_t cur = head;
-            uint32_t prev = 0;
-              while (cur != 0) {
-                  const uint32_t curHi = ::Memory::Read32(cur + kAlarmFireTimeHiOffset);
-                  const uint32_t curLo = ::Memory::Read32(cur + kAlarmFireTimeLoOffset);
-                  const uint64_t curFire = (static_cast<uint64_t>(curHi) << 32) | curLo;
-                  if (static_cast<int64_t>(fireTime) < static_cast<int64_t>(curFire)) {
-                      break;
-                  }
-                  prev = cur;
-                  cur = ::Memory::Read32(cur + kAlarmNextOffset);
-              }
-
-
-            if (prev == 0) {
-                ::Memory::Write32(alarm + kAlarmNextOffset, head);
-                ::Memory::Write32(head + kAlarmPrevOffset, alarm);
-                ::Memory::Write32(queueBase, alarm);
-            } else {
-                ::Memory::Write32(alarm + kAlarmPrevOffset, prev);
-                ::Memory::Write32(alarm + kAlarmNextOffset, cur);
-                ::Memory::Write32(prev + kAlarmNextOffset, alarm);
-                if (cur != 0) {
-                    ::Memory::Write32(cur + kAlarmPrevOffset, alarm);
-                } else {
-                    ::Memory::Write32(queueBase + 4u, alarm);
-                }
-            }
-        }
+        ::Memory::Write64(alarm + kAlarmPeriodOffset, 0);
+        LinkAlarm(alarm, fireTime, handler);
     } catch (const ::Memory::AccessViolation&) {
     }
 
@@ -388,21 +375,13 @@ extern "C" void OS_HLE_ProcessAlarmsDeferred(int maxToProcess)
     // the timed wait boundary, but keep any resulting guest thread switch
     // deferred until the native GX call has unwound and renderer ownership is
     // safe again.
-    IncrementSchedulerDisableCount();
-    try {
-        ProcessAlarmQueue(cpu, maxToProcess);
-    } catch (...) {
-        DecrementSchedulerDisableCount();
-        throw;
-    }
-    DecrementSchedulerDisableCount();
+    SchedulerDisableScope scheduler;
+    ProcessAlarmQueue(cpu, maxToProcess);
 }
 
 void OS_HLE_RescheduleAfterWait()
 {
-    if (!OS_HLE_InterruptsEnabled() || !Fiber::GuestFiberManager::IsInitialized() ||
-        !IsGuestSymbolKnown(kSchedulerIdleFlagAddr) || !IsGuestSymbolKnown(kSchedulerPendingFlagAddr) ||
-        !IsGuestSymbolKnown(kSchedulerReschedCounterAddr) || !IsGuestSymbolKnown(kThreadQueueArrayAddr)) {
+    if (!OS_HLE_InterruptsEnabled() || !Fiber::GuestFiberManager::IsInitialized() || !HasSchedulerGlobals()) {
         return;
     }
 
@@ -448,7 +427,7 @@ extern "C" void OS_HLE_ServicePollLoop(uint32_t mayIdle)
 
     // like the end of an interrupt handler: only a higher priority thread takes over. a game whose
     // map does not name the scheduler's globals switches threads in its own code.
-    if (IsGuestSymbolKnown(kSchedulerIdleFlagAddr) && IsGuestSymbolKnown(kSchedulerPendingFlagAddr)) {
+    if (HasSchedulerGlobals()) {
         cpu->gpr[3] = 0;
         SelectThread_HLE(cpu);
     }
@@ -465,8 +444,6 @@ extern "C" void OS_HLE_EndDeferredGuestCallbacks()
     DecrementSchedulerDisableCount();
 }
 
-// HLE implementation replacing the translated version. Keeps the original
-// field writes and InsertAlarm call but avoids the bad self-linked queue state.
 extern "C" void OS__SetPeriodicAlarm(CpuContext* ctx)
 {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
@@ -474,31 +451,22 @@ extern "C" void OS__SetPeriodicAlarm(CpuContext* ctx)
         return;
     }
 
-    SanitizeAlarmQueue(cpu);
-
     const uint32_t alarm = cpu->gpr[3];
-    const uint32_t startHi = cpu->gpr[5];
-    const uint32_t startLo = cpu->gpr[6];
-    const uint32_t periodHi = cpu->gpr[7];
-    const uint32_t periodLo = cpu->gpr[8];
+    const uint64_t start = (static_cast<uint64_t>(cpu->gpr[5]) << 32) | cpu->gpr[6];
+    const uint64_t period = (static_cast<uint64_t>(cpu->gpr[7]) << 32) | cpu->gpr[8];
     const uint32_t handler = cpu->gpr[9];
 
     const int32_t level = OS__DisableInterrupts();
 
-    Memory::Write32(alarm + kAlarmPeriodLoOffset, periodLo);
-    Memory::Write32(alarm + kAlarmPeriodHiOffset, periodHi);
-
-    cpu->gpr[3] = startHi;
-    cpu->gpr[4] = startLo;
-    GUEST_FUNC(__OSTimeToSystemTime)(cpu);
-    Memory::Write32(alarm + 0x20u, cpu->gpr[3]);
-    Memory::Write32(alarm + 0x24u, cpu->gpr[4]);
-
-    cpu->gpr[3] = alarm;
-    cpu->gpr[5] = 0;
-    cpu->gpr[6] = 0;
-    cpu->gpr[7] = handler;
-    GUEST_FUNC(InsertAlarm)(cpu);
+    try {
+        SanitizeAlarmQueue(cpu);
+        Memory::Write64(alarm + kAlarmPeriodOffset, period);
+        Memory::Write64(alarm + kAlarmStartOffset, TimeToSystemTime(start));
+        InsertPeriodicAlarm(cpu, alarm, handler);
+    } catch (...) {
+        OS__RestoreInterrupts(level);
+        throw;
+    }
 
     cpu->gpr[3] = static_cast<uint32_t>(OS__RestoreInterrupts(level));
 }

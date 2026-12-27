@@ -1,4 +1,6 @@
 #include "nand_commit.h"
+#include "../src/hle/storage/nand_file.h"
+#include "../src/hle/storage/nand_usage.h"
 
 #include <chrono>
 #include <cstdarg>
@@ -6,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -35,6 +38,246 @@ static std::string ReadFile(const fs::path& path) {
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
+static void FileAccessModes(const fs::path& root) {
+    const auto path = root / "test.dat";
+    Require(!NandFile::ValidCreatePermissions(0) && !NandFile::ValidCreatePermissions(0x20) &&
+            NandFile::ValidCreatePermissions(0x10) && NandFile::ValidCreatePermissions(0x30),
+            "nand creation requires owner read access");
+    Require(NandFile::Includes(root / "a", root / "a" / "save") &&
+            NandFile::Includes(root / "a", root / "a") &&
+            !NandFile::Includes(root / "a", root / "ab" / "save") &&
+            !NandFile::Includes(root / "a", root) && !NandFile::Includes(root / "a", {}),
+            "open file and directory containment must use complete path components");
+    using File = std::unique_ptr<FILE, decltype(&std::fclose)>;
+    for (uint32_t mode : {1u, 2u, 3u}) {
+        File file(NandFile::OpenExisting(path, mode), std::fclose);
+        Require(!file && !fs::exists(path), "open created a missing file");
+    }
+    WriteFile(path, "abcd");
+    for (uint32_t mode : {1u, 2u, 3u}) {
+        File file(NandFile::OpenExisting(path / "child", mode), std::fclose);
+        Require(!file && NandFile::Missing(errno), "non-directory parent did not report missing");
+    }
+    Require(RuntimeHostFile::CreateExclusive(path) == EEXIST && ReadFile(path) == "abcd",
+            "duplicate create replaced the save");
+    char buffer[8]{};
+    {
+        File file(NandFile::OpenExisting(path, 2), std::fclose);
+        Require(file && !NandFile::Read(file.get(), 2, buffer, 1), "write-only handle allowed a read");
+        Require(NandFile::Write(file.get(), 2, "x", 1) == 1, "write failed");
+    }
+    Require(ReadFile(path) == "xbcd", "write open truncated the save or a rejected read moved the cursor");
+    {
+        File file(NandFile::OpenExisting(path, 1), std::fclose);
+        Require(file && !NandFile::Write(file.get(), 1, "y", 1), "read-only handle allowed a write");
+        Require(NandFile::Read(file.get(), 1, buffer, sizeof(buffer)) == 4, "short read at eof failed");
+        Require(NandFile::Read(file.get(), 1, buffer, 1) == 0, "eof must return zero");
+    }
+    {
+        File file(NandFile::OpenExisting(path, 3), std::fclose);
+        Require(file && NandFile::Read(file.get(), 3, buffer, 1) == 1, "read/write open failed");
+        Require(NandFile::Write(file.get(), 3, "z", 1) == 1, "write after read failed");
+        Require(NandFile::Read(file.get(), 3, buffer, 1) == 1 && buffer[0] == 'c',
+                "read after write lost the update stream position");
+    }
+    Require(ReadFile(path) == "xzcd", "read/write cursor lost");
+}
+
+static void DirectoryUsage(const fs::path& root) {
+    const auto nand = root / "usage";
+    const auto data = nand / "data";
+    fs::create_directories(data / "sub");
+    WriteFile(nand / "host.bin", "host");
+    WriteFile(data / "empty", "");
+    WriteFile(data / "small", "a");
+    WriteFile(data / "sub" / "exact", std::string(0x4000, 'b'));
+    WriteFile(data / "sub" / "large", std::string(0x4001, 'c'));
+    WriteFile(data / "large.nandsafe.tmp", "scratch");
+    const auto usage = NandUsage::Measure(data, false);
+    Require(usage && usage->clusters == 4 && usage->inodes == 6, "wrong directory usage");
+    const auto total = NandUsage::Measure(nand, true);
+    Require(total && total->Stats() == std::array<uint32_t, 7>{0x4000, 0x7bbc, 4, 0, 0x300, 0x17f8, 7},
+            "wrong nand stats or host-only files counted");
+    Require(!NandUsage::Measure(nand / "missing", false), "missing directory treated as empty");
+    Require(!NandUsage::Measure(data / "small", false), "file treated as a directory");
+    const auto session = nand / "tmp" / ".wiicompiled-test";
+    fs::create_directories(session);
+    WriteFile(nand / "tmp" / "old", "previous boot");
+    WriteFile(session / "banner.bin", std::string(0x4001, 'd'));
+    const auto current = NandUsage::Measure(nand, true, session);
+    Require(current && current->clusters == 6 && current->inodes == 9, "wrong session temp usage");
+}
+
+static void ConcurrentSaveHandles(const fs::path& root) {
+    using NandFile::OpenKind;
+    for (uint8_t mark = 0; mark <= 6; ++mark) {
+        for (uint8_t mode = 0; mode <= 4; ++mode) {
+            const auto closed = NandFile::SafeClosedFlag(mark, mode);
+            const bool valid = mark == 3 && mode >= 1 && mode <= 3;
+            Require(valid ? closed == 4 : !closed, "wrong safe close mark or access mode");
+        }
+    }
+    const auto target = root / "shared";
+    const auto other = root / "other";
+    NandFile::Table table;
+    WriteFile(other, "untouched");
+    for (bool reverse : {false, true}) {
+        WriteFile(target, "abcd");
+        int first = table.Open(target, 3, OpenKind::Plain);
+        int second = table.Open(target, 2, OpenKind::Plain);
+        Require(first >= 0 && second >= 0 && first != second, "concurrent opens failed");
+        auto* a = table.Get(first)->file;
+        auto* b = table.Get(second)->file;
+        Require(std::fseek(b, 2, SEEK_SET) == 0 && NandFile::Write(b, 2, "Y", 1) == 1 &&
+                NandFile::Write(a, 3, "X", 1) == 1, "independent writes failed");
+        char bytes[3]{};
+        Require(std::ftell(a) == 1 && std::ftell(b) == 3, "writers lost independent cursors");
+        Require(NandFile::Read(a, 3, bytes, 3) == 3, "short read after write");
+        Require(std::string(bytes, 3) == "bYd", "read missed a concurrent write");
+        Require(table.Open(target, 3, OpenKind::Safe) == NAND_RESULT_OPENFD, "safe open stole plain shadow");
+        Require(table.Rename(other, target) == NAND_RESULT_OPENFD && ReadFile(other) == "untouched",
+                "rename replaced an active save");
+        if (reverse) std::swap(first, second);
+        const auto pending = table.CloseAsync("test", first);
+        Require(pending && table.Close("test", second) == NAND_RESULT_OK && pending->done.load() &&
+                pending->result == NAND_RESULT_OK, "shared save failed to close");
+        Require(ReadFile(target) == "XbYd", "one writer replaced the other's changes");
+    }
+    const int safe = table.Open(target, 3, OpenKind::Safe);
+    Require(safe >= 0 && NandFile::Write(table.Get(safe)->file, 3, "S", 1) == 1, "safe write failed");
+    for (auto kind : {OpenKind::Plain, OpenKind::Safe, OpenKind::Ios}) {
+        Require(table.Open(target, 2, kind) == NAND_RESULT_OPENFD, "conflicting writer accepted");
+    }
+    Require(table.Close("test", safe) == NAND_RESULT_OK && ReadFile(target) == "SbYd",
+            "overlapping open damaged live scratch");
+
+    const int writer = table.Open(target, 3, OpenKind::Plain);
+    const int ios = table.Open(target, 2, OpenKind::Ios);
+    Require(writer >= 0 && ios >= 0 && NandFile::Write(table.Get(ios)->file, 2, "I", 1) == 1,
+            "ios did not join a plain write");
+    auto* reader = table.Get(writer)->file;
+    auto* appender = table.Get(ios)->file;
+    char byte = 0;
+    Require(std::fseek(reader, 0, SEEK_END) == 0 && NandFile::Read(reader, 3, &byte, 1) == 0 &&
+            std::fseek(appender, 0, SEEK_END) == 0 && NandFile::Write(appender, 2, "!", 1) == 1 &&
+            NandFile::Read(reader, 3, &byte, 1) == 1 && byte == '!', "eof hid an appended byte");
+    const auto a = table.CloseAsync("test", writer);
+    const auto b = table.CloseAsync("test", ios);
+    NandCommit::WaitForPendingCommits();
+    Require(a && b && a->result == 0 && b->result == 0 && ReadFile(target) == "IbYd!",
+            "queued closes lost an ios write");
+}
+
+static void PublishWithReaderOpen(const fs::path& root) {
+    using NandFile::OpenKind;
+    NandFile::Table table;
+    const auto target = root / "reader";
+    for (bool async : {false, true}) {
+        WriteFile(target, "old");
+        const int writer = table.Open(target, 2, OpenKind::Plain);
+        const int reader = table.Open(target, 1, async ? OpenKind::Ios : OpenKind::Plain);
+        const int metadata = table.Open(target, 0, OpenKind::Ios);
+        Require(writer >= 0 && reader >= 0 && metadata >= 0 &&
+                NandFile::Write(table.Get(writer)->file, 2, "new", 3) == 3,
+                "reader setup failed");
+        char bytes[3]{};
+        Require(NandFile::Read(table.Get(reader)->file, 1, bytes, 1) == 1 && bytes[0] == 'n',
+                "reader missed the pending write");
+        if (async) {
+            const auto pending = table.CloseAsync("test", writer);
+            NandCommit::WaitForPendingCommits();
+            Require(pending && pending->result == 0, "async close failed with active reader");
+        } else {
+            Require(table.Close("test", writer) == 0, "sync close failed with active reader");
+        }
+        Require(ReadFile(target) == "new" && !fs::exists(root / "reader.nandsafe.tmp"),
+                "writer reported success without publishing");
+        Require(table.InUse(target) && NandFile::Read(table.Get(reader)->file, 1, bytes + 1, 2) == 2 &&
+                std::string(bytes, 3) == "new", "publication invalidated the reader or its position");
+        Require(table.Close("test", metadata) == 0 && table.Close("test", reader) == 0 &&
+                !table.InUse(target), "reader close failed");
+    }
+}
+
+static void RenameRules(const fs::path& root) {
+    NandFile::Table table;
+    const auto src = root / "first";
+    const auto dst = root / "second";
+    fs::create_directories(src);
+    fs::create_directories(dst);
+    WriteFile(src / "save", "data");
+    const int reader = table.Open(src / "save", 1, NandFile::OpenKind::Plain);
+    Require(reader >= 0 && table.InUse(src / ".") && !table.InUse(dst / "."),
+            "directory alias missed a live descendant or matched its sibling");
+    Require(table.Close("test", reader) == NAND_RESULT_OK, "rename reader close failed");
+    Require(table.Rename(src / "save", dst / "other") == NAND_RESULT_INVALID &&
+            !fs::exists(dst / "other"), "file rename changed the basename");
+    Require(table.Rename(src / "save", dst / "save") == NAND_RESULT_OK &&
+            ReadFile(dst / "save") == "data", "same-name file move failed");
+    fs::create_directory(src / "save");
+    Require(table.Rename(dst / "save", src / "save") == NAND_RESULT_INVALID,
+            "file replaced a directory");
+    Require(table.Rename(src / "save", src / "renamed") == NAND_RESULT_OK,
+            "directory rename was rejected");
+}
+
+static void ScratchCollisions(const fs::path& root) {
+    using NandFile::OpenKind;
+    NandFile::Table owner, other;
+    const auto target = root / "collision";
+    const auto scratch = root / "collision.nandsafe.tmp";
+    WriteFile(target, "old");
+    WriteFile(scratch, "unrelated");
+    for (auto kind : {OpenKind::Plain, OpenKind::Safe}) {
+        Require(other.Open(target, 3, kind) < 0 && ReadFile(scratch) == "unrelated" &&
+                ReadFile(target) == "old", "open replaced an existing file at the scratch path");
+    }
+
+    const auto active = root / "active";
+    WriteFile(active, "old");
+    const int fd = owner.Open(active, 3, OpenKind::Safe);
+    Require(fd >= 0 && NandFile::Write(owner.Get(fd)->file, 3, "new", 3) == 3, "safe write failed");
+    Require(other.Open(active, 2, OpenKind::Plain) < 0 && other.Open(active, 3, OpenKind::Safe) < 0,
+            "a second descriptor table claimed a live shadow");
+    Require(owner.Close("test", fd) == 0 && ReadFile(active) == "new", "live shadow was lost");
+}
+
+static void FailedCloseCannotBeRetriedAsSuccess(const fs::path& root) {
+    NandFile::Table table;
+    for (bool async : {false, true}) {
+        const auto target = root / (async ? "async" : "sync");
+        auto backup = target;
+        backup += ".old";
+        WriteFile(target, "old");
+        const int fd = table.Open(target, 2, NandFile::OpenKind::Plain);
+        Require(fd >= 0 && NandFile::Write(table.Get(fd)->file, 2, "new", 3) == 3, "shadow setup failed");
+        // a file cannot atomically replace a directory.
+        fs::rename(target, backup);
+        fs::create_directory(target);
+        if (async) {
+            const auto pending = table.CloseAsync("test", fd);
+            NandCommit::WaitForPendingCommits();
+            Require(pending && pending->done.load() && pending->result < 0, "failed async publication succeeded");
+        } else {
+            Require(table.Close("test", fd) < 0, "failed sync publication succeeded");
+        }
+        Require(!table.Get(fd) && table.Close("test", fd) == NAND_RESULT_INVALID && !table.CloseAsync("test", fd),
+                "retired descriptor reported a successful retry");
+        Require(ReadFile(backup) == "old" && fs::is_directory(target), "publication changed the original");
+    }
+}
+
+static void FileSeekBounds() {
+    using NandFile::SeekTarget;
+    Require(SeekTarget(2, 4, 4, 0) == 4, "seek to eof rejected");
+    Require(SeekTarget(2, 4, -2, 1) == 0, "relative seek to start rejected");
+    Require(SeekTarget(2, 4, -1, 2) == 3, "seek from end rejected");
+    Require(!SeekTarget(2, 4, 0, 3), "unknown whence accepted");
+    Require(!SeekTarget(2, 4, -3, 1), "seek before start accepted");
+    Require(!SeekTarget(2, 4, 1, 2), "seek past eof accepted");
+    Require(!SeekTarget(INT32_MAX, INT32_MAX, 1, 1), "overflowing seek accepted");
+}
+
 // An unflushed write-mode shadow of `target` holding `bytes`, as NANDOpen builds it.
 static NandCommit::Request ShadowClose(const fs::path& target, const std::string& bytes) {
     WriteFile(target, "old");
@@ -59,6 +302,35 @@ static void AsyncCloseThenReopen(const fs::path& root) {
     Require(pending->done.load(std::memory_order_acquire) && pending->result == 0, "result delivered");
     Require(ReadFile(target) == payload, "reopen sees the committed data");
 }
+
+#ifndef _WIN32
+static void FailedWriteKeepsOriginal(const fs::path& root) {
+    auto request = ShadowClose(root / "original", "partial");
+    Require(std::fclose(request.file) == 0, "scratch close failed");
+    request.file = std::fopen(request.path.c_str(), "rb");
+    Require(request.file && !NandFile::Write(request.file, 2, "x", 1) && std::ferror(request.file),
+            "failed to induce a write error");
+    Require(NandCommit::CommitNow(request) < 0, "failed write committed");
+    Require(ReadFile(request.commitPath) == "old", "failed write replaced original");
+
+    NandFile::Table table;
+    const auto target = root / "shared-error";
+    WriteFile(target, "old");
+    const int first = table.Open(target, 2, NandFile::OpenKind::Plain);
+    const int last = table.Open(target, 2, NandFile::OpenKind::Plain);
+    Require(first >= 0 && last >= 0 && NandFile::Write(table.Get(last)->file, 2, "new", 3) == 3,
+            "shared error setup failed");
+    auto* stream = table.Get(first);
+    stream->file = std::freopen(stream->path.c_str(), "rb", stream->file);
+    Require(stream->file && !NandFile::Write(stream->file, 2, "x", 1) && std::ferror(stream->file),
+            "failed to induce a shared write error");
+    const auto failed = table.CloseAsync("test", first);
+    const auto final = table.CloseAsync("test", last);
+    NandCommit::WaitForPendingCommits();
+    Require(failed && final && failed->result < 0 && final->result < 0 && ReadFile(target) == "old",
+            "last close published a previously failed write");
+}
+#endif
 
 // Commits queued right before exit() still land (durability as with the old synchronous close).
 static int ExitChild(const fs::path& root) {
@@ -88,7 +360,18 @@ int main(int argc, char** argv) {
     int status = 0;
     try {
         fs::create_directories(root);
+        FileAccessModes(root);
+        ConcurrentSaveHandles(root);
+        PublishWithReaderOpen(root);
+        RenameRules(root);
+        ScratchCollisions(root);
+        FailedCloseCannotBeRetriedAsSuccess(root);
+        FileSeekBounds();
+        DirectoryUsage(root);
         AsyncCloseThenReopen(root);
+#ifndef _WIN32
+        FailedWriteKeepsOriginal(root);
+#endif
         DrainOnExit(argv[0], root);
         std::cout << "nand commit tests passed\n";
     } catch (const std::exception& error) {

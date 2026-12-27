@@ -302,11 +302,11 @@ inline void SubmitIndexedNormalNBT3(const uint32_t indices[3], const VtxAttrFmt&
     float comps[9]{};
     u32 rawComps[9]{};
     for (uint32_t group = 0; group < 3; ++group) {
-        uint32_t addr = arr.base + indices[group] * arr.stride;
+        uint32_t addr = arr.base + indices[group] * arr.stride + group * 3u * step;
         for (uint32_t component = 0; component < 3; ++component, addr += step) {
             const uint32_t out = group * 3u + component;
-            comps[out] = ReadArrayComp(addr, fmt.type, fmt.frac);
             rawComps[out] = ReadArrayRawComp(addr, fmt.type);
+            comps[out] = ConvertCompToFloat(rawComps[out], fmt.type, fmt.frac);
         }
     }
     SubmitAttribute(GX_VA_NRM, comps, fmt, rawComps);

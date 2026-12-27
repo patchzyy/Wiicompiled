@@ -33,7 +33,8 @@ float ReferencePairedFma(float a, float c, float b)
         if ((bits & 0x7FFFFFFFu) > 0x7F800000u)
             return PpcBitCastToFloatInline(bits | 0x00400000u);
     }
-    return std::fma(a, c, b);
+    const float result = std::fma(a, c, b);
+    return std::isnan(result) ? PpcBitCastToFloatInline(0x7FC00000u) : result;
 }
 
 bool CheckPair(double actual, float a0, float a1, float c0, float c1, float b0, float b1,
@@ -101,6 +102,10 @@ bool CheckPairedSpecialCases()
     // Quiet and signaling NaNs: verify negated ops preserve NaN sign bits.
     ok &= CheckPairedFamily(posQNaN, 2.0f, 3.0f, -4.0f, 1.0f, negQNaN);
     ok &= CheckPairedFamily(sNaN, 1.0f, 2.0f, 3.0f, 4.0f, sNaN);
+    const float inf = std::numeric_limits<float>::infinity();
+    ok &= CheckPairedFamily(inf, 2.0f, 0.0f, -4.0f, 1.0f, 3.0f);
+    ok &= CheckPairedFamily(inf, -inf, 1.0f, 1.0f, -inf, -inf);
+    ok &= CheckPairedFamily(inf, 2.0f, 0.0f, sNaN, negQNaN, posQNaN);
     return ok;
 }
 
@@ -540,6 +545,16 @@ MKW_PPC_NO_INLINE bool CheckNanOrder(double a, double c, double b, double first,
 
 bool CheckPairedNanOrder()
 {
+    const double inf = PpcPackPairedBitsInline(0x7F800000u, 0xFFC00000u);
+    const double invalid = PpcPackPairedBitsInline(0x7FC00000u, 0xFFC00000u);
+    if (!SameBits(PPC_PsAddInline(inf, PpcPackPairedBitsInline(0xFF800000u, 0)), invalid) ||
+        !SameBits(PPC_PsSubInline(inf, inf), invalid) ||
+        !SameBits(PPC_PsMulInline(inf, 0.0), invalid) ||
+        !SameBits(PPC_PsDivInline(inf, inf), invalid) ||
+        !SameBits(PPC_PsDivInline(0.0, 0.0), PpcPackPairedBitsInline(0x7FC00000u, 0x7FC00000u))) {
+        std::fprintf(stderr, "paired invalid operation changed the default nan or an input nan\n");
+        return false;
+    }
     const double a = PpcPackPairedBitsInline(0x7FC00001u, 0x3F800000u);
     const double b = PpcPackPairedBitsInline(0xFFC00002u, 0xFF800003u);
     const double c = PpcPackPairedBitsInline(0x7F800004u, 0x7FC00005u);
@@ -576,18 +591,18 @@ bool CheckPairedSums()
             const double z = PpcPackPairedBitsInline(c, c ^ 0x80000000u);
             const float ref = PpcForceSingleValueInline(
                 static_cast<double>(PpcGetPs0Inline(x)) + PpcGetPs1Inline(y));
-            const uint32_t pass = ni && (c & 0x7FFFFFFFu) < 0x00800000u ? c & 0x80000000u : c;
             const double sum0 = PPC_PsSum0Inline(x, y, z);
             const double sum1 = PPC_PsSum1Inline(x, y, z);
             const auto matches = [&](float result) {
                 const uint32_t expected = (a & 0x7FFFFFFFu) > 0x7F800000u ? a | 0x00400000u :
                                           (b & 0x7FFFFFFFu) > 0x7F800000u ? b | 0x00400000u :
+                                          std::isnan(ref) ? 0x7FC00000u :
                                           PpcBitCastToU32Inline(ref);
                 return PpcBitCastToU32Inline(result) == expected;
             };
             if (!matches(PpcGetPs0Inline(sum0)) || !matches(PpcGetPs1Inline(sum1)) ||
-                PpcBitCastToU32Inline(PpcGetPs1Inline(sum0)) != (pass ^ 0x80000000u) ||
-                PpcBitCastToU32Inline(PpcGetPs0Inline(sum1)) != pass) {
+                PpcBitCastToU32Inline(PpcGetPs1Inline(sum0)) != (c ^ 0x80000000u) ||
+                PpcBitCastToU32Inline(PpcGetPs0Inline(sum1)) != c) {
                 std::fprintf(stderr, "ps_sum mismatch for %08x %08x %08x, ni=%u\n", a, b, c, ni);
                 ok = false;
                 break;

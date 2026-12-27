@@ -1,9 +1,7 @@
 #include "ax_internal.h"
 
-#include "abi_bridge.h"
 #include "ax_mix_kernels.h"
 #include "memory.h"
-#include "ppc_runtime.h"
 #include "runtime_log.h"
 
 #include <algorithm>
@@ -19,8 +17,6 @@ namespace {
 std::atomic<bool> g_loggedMixAddressOutOfRange{false};
 
 } // namespace
-
-uint32_t g_axTaskPtr = 0;
 
 // The state the worker-safe accessors in ax_internal.h resolve against; the
 // invariant they preserve is documented there.
@@ -72,26 +68,6 @@ uint32_t HashEctorGuest(uint32_t addr, uint32_t length) {
         crc = (crc << 3) | (crc >> 29);
     }
     return crc;
-}
-
-void InvokeAxTaskCallback(uint32_t callbackOffset, bool passTask) {
-    if (g_axTaskPtr == 0) {
-        return;
-    }
-    const uint32_t callback = Memory::Read32(g_axTaskPtr + callbackOffset);
-    if (callback == 0) {
-        return;
-    }
-
-    CpuContext* cpu = TryGetCpuContext();
-    if (!cpu) {
-        cpu = &GetPersistentCpuContext();
-    }
-    CpuContextScope scope(cpu);
-    if (passTask) {
-        cpu->gpr[3] = g_axTaskPtr;
-    }
-    InvokeIndirectCpu(callback, cpu);
 }
 
 // The AX worker checks this on every sample byte. Keep it separate from g_interrupts_enabled.

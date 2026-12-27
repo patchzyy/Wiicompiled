@@ -30,6 +30,7 @@ struct FakeHost : Bluetooth::RemoteHost {
     std::array<std::deque<Bytes>, Bluetooth::kRemoteSlots> input;
     std::vector<std::pair<size_t, Bytes>> output;
     std::array<LinkState, Bluetooth::kRemoteSlots> states{};
+    std::array<uint16_t, Bluetooth::kRemoteSlots> sniffSlots{};
     std::vector<size_t> guestDisconnects;
     bool inquiry = false;
 
@@ -49,7 +50,11 @@ struct FakeHost : Bluetooth::RemoteHost {
         output.emplace_back(slot, Bytes(report, report + size));
     }
     void OnLinkStateChanged(size_t slot, LinkState state) override { states[slot] = state; }
-    void OnGuestDisconnect(size_t slot) override { guestDisconnects.push_back(slot); }
+    void OnSniffInterval(size_t slot, uint16_t slots) override { sniffSlots[slot] = slots; }
+    void OnGuestDisconnect(size_t slot) override {
+        CHECK(states[slot] != LinkState::Down);
+        guestDisconnects.push_back(slot);
+    }
     void OnGuestInquiry(bool active) override { inquiry = active; }
     const char* DeviceName(size_t) const override { return "Nintendo RVL-CNT-01"; }
 };
@@ -239,6 +244,12 @@ void TestBootAndConnection() {
     CHECK(controlCid != 0 && interruptCid != 0);
     CHECK(host.states[0] == LinkState::Ready);
 
+    e = guest.Run(0x0803, {0, 1, 8, 0, 8, 0, 1, 0, 0, 0});
+    CHECK(e.size() == 2 && IsCommandStatusOk(e[0], 0x0803) && e[1] == Bytes({0x14, 6, 0, 0, 1, 2, 8, 0}));
+    CHECK(host.sniffSlots[0] == 8);
+    e = guest.Run(0x0804, {0, 1});
+    CHECK(e.size() == 2 && IsCommandStatusOk(e[0], 0x0804) && host.sniffSlots[0] == 0);
+
     // Input passthrough.
     host.input[0].push_back({0x30, 0x00, 0x08});
     guest.Tick();
@@ -262,11 +273,168 @@ void TestBootAndConnection() {
     CHECK(e.size() == 1 && e[0][0] == 0x13 && e[0][2] == 1 && Le16(e[0], 3) == 0x0100 && Le16(e[0], 5) == 2);
 
     // The game drops the remote: a real one powers off.
+    host.input[0].push_back({0x30, 0, 0});
+    guest.Tick();
+    CHECK(controller.AclQueued() == 1);
     e = guest.Run(0x0406, {0x00, 0x01, 0x13});
     CHECK(e.size() == 2 && IsCommandStatusOk(e[0], 0x0406) && e[1][0] == 0x05 && e[1][5] == 0x16);
     CHECK(host.guestDisconnects.size() == 1 && host.states[0] == LinkState::Down);
+    CHECK(guest.Acl().empty());
     guest.Tick();
     CHECK(guest.Events().empty());
+}
+
+void TestLinkPolicy() {
+    FakeHost host;
+    Controller controller(host);
+    Guest guest{controller};
+    controller.Open(guest.now);
+    guest.Run(0x080F, {4, 0});
+    guest.Run(0x0C1A, {2});
+    host.attached[0] = host.wake[0] = true;
+    guest.Tick();
+    guest.Events();
+    const auto addr = Controller::RemoteAddress(0);
+    Bytes role(addr.begin(), addr.end());
+    role.push_back(1);
+    guest.Run(0x0409, role);
+    auto checkLink = [&](uint8_t currentRole, uint16_t policy) {
+        auto e = guest.Run(0x0809, {0, 1});
+        CHECK(e.size() == 1 && IsCommandComplete(e[0], 0x0809) && e[0].size() == 9 && e[0][8] == currentRole);
+        e = guest.Run(0x080C, {0, 1});
+        CHECK(e.size() == 1 && IsCommandComplete(e[0], 0x080C) && e[0].size() == 10 && Le16(e[0], 8) == policy);
+    };
+    guest.Run(0x080F, {5, 0});
+    checkLink(1, 4);
+    guest.Run(0x080D, {0, 1, 1, 0});
+    role.back() = 0;
+    guest.Run(0x0803, {0, 1, 8, 0, 8, 0, 1, 0, 0, 0});
+    auto e = guest.Run(0x080B, role);
+    CHECK(e.size() == 1 && e[0][0] == 0x0F && e[0][2] == 0x0C);
+    checkLink(1, 1);
+    guest.Run(0x0804, {0, 1});
+    e = guest.Run(0x080B, role);
+    CHECK(e.size() == 2 && IsCommandStatusOk(e[0], 0x080B) && e[1][0] == 0x12);
+    checkLink(0, 1);
+
+    guest.Run(0x0406, {0, 1, 0x13});
+    e = guest.Run(0x080B, role);
+    CHECK(e.size() == 1 && e[0][0] == 0x0F && e[0][2] == 2);
+    Bytes page(addr.begin(), addr.end());
+    page.insert(page.end(), {0x18, 0xCC, 1, 0, 0, 0, 0});
+    guest.Run(0x0405, page);
+    checkLink(0, 5);
+    guest.Run(0x0C03);
+    e = guest.Run(0x080E);
+    CHECK(e.size() == 1 && IsCommandComplete(e[0], 0x080E) && e[0].size() == 8 && Le16(e[0], 6) == 0);
+}
+
+void TestGuestClosesHidChannels() {
+    FakeHost host;
+    Controller controller(host);
+    Guest guest{controller};
+    controller.Open(guest.now);
+    auto connect = [&] {
+        guest.Run(0x0C1A, {0x02});
+        host.attached[0] = host.wake[0] = true;
+        guest.Tick();
+        guest.Events();
+        const auto addr = Controller::RemoteAddress(0);
+        Bytes accept(addr.begin(), addr.end());
+        accept.push_back(0);
+        guest.Run(0x0409, accept);
+        guest.Tick();
+    };
+    connect();
+    const auto control = AcceptRemoteChannel(guest, 0x0100, 0x0011, 0x0041);
+    guest.Tick();
+    const auto interrupt = AcceptRemoteChannel(guest, 0x0100, 0x0013, 0x0042);
+    CHECK(host.states[0] == LinkState::Ready);
+
+    Bytes stale;
+    PutLe16(stale, interrupt);
+    PutLe16(stale, control);
+    guest.Signal(0x0100, 0x06, 0x41, stale);
+    guest.Signal(0x0100, 0x07, 0x41, stale);
+    CHECK(guest.Acl().empty() && host.states[0] == LinkState::Ready);
+
+    host.input[0].push_back({0x30, 0, 8});
+    guest.Tick();
+    guest.Events();
+    CHECK(controller.AclQueued() == 1);
+    auto closeChannel = [&](uint16_t remoteCid, uint16_t guestCid) {
+        Bytes ids;
+        PutLe16(ids, remoteCid);
+        PutLe16(ids, guestCid);
+        guest.Signal(0x0100, 0x06, 0x42, ids);
+        guest.Tick();
+        guest.Events();
+        const auto acl = guest.Acl();
+        const auto signals = Signals(acl);
+        CHECK(acl.size() == 1 && signals.size() == 1 && signals[0].code == 0x07 && signals[0].data == ids);
+    };
+    closeChannel(interrupt, 0x0042);
+    closeChannel(control, 0x0041);
+    guest.Signal(0x0100, 0x06, 0x43, {0x55, 0, 0x66, 0});
+    const auto reject = Signals(guest.Acl());
+    CHECK(reject.size() == 1 && reject[0].code == 1 && reject[0].data == Bytes({2, 0, 0x55, 0, 0x66, 0}));
+    CHECK(host.guestDisconnects.empty());
+    guest.Run(0x0C03);
+    CHECK(host.guestDisconnects == std::vector<size_t>{0} && host.states[0] == LinkState::Down);
+
+    connect();
+    const auto unplug = AcceptRemoteChannel(guest, 0x0100, 0x0011, 0x0041);
+    guest.Tick();
+    AcceptRemoteChannel(guest, 0x0100, 0x0013, 0x0042);
+    guest.SendL2cap(0x0100, unplug, {0x15});
+    CHECK(host.guestDisconnects.size() == 2 && host.states[0] == LinkState::Down);
+    guest.Events();
+
+    // a refused channel drops the link before the next command in the same frame
+    connect();
+    const auto requests = Signals(guest.Acl());
+    CHECK(requests.size() == 1);
+    if (requests.size() != 1) return;
+    const auto id = requests[0].ident;
+    const auto cid = Le16(requests[0].data, 2);
+    Bytes invalid{1, 0};
+    PutLe16(invalid, cid);
+    invalid.insert(invalid.end(), {0, 0, 0, 0});
+    guest.Signal(0x0100, 0x03, id, invalid);
+    CHECK(guest.Acl().empty());
+    guest.Signal(0x0100, 0x03, id, {0, 0, 0, 0, 1, 0, 1, 0});
+    guest.now += 15'000'000;
+    guest.Tick();
+    guest.Events();
+    CHECK(host.states[0] == LinkState::Connecting && guest.Acl().empty());
+    Bytes refusal{0x03, id, 8, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0x08, 0x44, 0, 0};
+    guest.SendL2cap(0x0100, 1, refusal);
+    CHECK(host.states[0] == LinkState::Down && guest.Acl().empty());
+}
+
+void TestDetachWithPendingPackets() {
+    FakeHost host;
+    Controller controller(host);
+    Guest guest{controller};
+    controller.Open(guest.now);
+    for (size_t slot : {0, 1}) {
+        host.attached[slot] = host.wake[slot] = true;
+        guest.Tick();
+        const auto addr = Controller::RemoteAddress(slot);
+        Bytes create(addr.begin(), addr.end());
+        create.insert(create.end(), {0x18, 0xCC, 0x01, 0, 0, 0, 0});
+        guest.Run(0x0405, create);
+    }
+    guest.Signal(0x0100, 0x08, 1, {0x11});
+    guest.Signal(0x0101, 0x08, 2, {0x22});
+    CHECK(controller.AclQueued() == 2);
+    host.attached[0] = false;
+    guest.Tick();
+    const auto events = guest.Events();
+    CHECK(events.size() == 2 && events[0] == Bytes({0x05, 4, 0, 0, 1, 0x13}) &&
+          events[1] == Bytes({0x13, 5, 1, 1, 1, 1, 0}));
+    const auto acl = guest.Acl();
+    CHECK(acl.size() == 1 && Le16(acl[0], 0) == 0x2101 && acl[0].back() == 0x22);
 }
 
 void TestInquiryAndPaging() {
@@ -313,6 +481,64 @@ void TestInquiryAndPaging() {
     guest.Signal(0x0101, 0x02, 0x07, sdpReq);
     const auto rsp = Signals(guest.Acl());
     CHECK(rsp.size() == 2 && rsp[0].code == 0x03 && Le16(rsp[0].data, 4) == 0 && rsp[1].code == 0x04);
+    if (rsp.size() != 2) return;
+
+    guest.Signal(0x0101, 0x02, 0x08, {0x11, 0, 0x50, 0});
+    const auto duplicate = Signals(guest.Acl());
+    CHECK(duplicate.size() == 1 && duplicate[0].code == 1 && duplicate[0].data == Bytes({2, 0, 0, 0, 0x50, 0}));
+
+    Bytes config;
+    PutLe16(config, Le16(rsp[0].data, 0));
+    config.insert(config.end(), {1, 0, 0, 0});
+    guest.now += 9'900'000;
+    guest.Signal(0x0101, 0x05, rsp[1].ident, config);
+    const auto next = Signals(guest.Acl());
+    CHECK(next.size() == 1 && next[0].code == 0x04 && next[0].data == Bytes({0x50, 0, 0, 0}));
+    if (next.empty()) return;
+    guest.now += 199'000;
+    guest.Tick();
+    CHECK(host.states[1] == LinkState::Connecting);
+    config[2] = 0;
+    config[4] = 4;
+    guest.Signal(0x0101, 0x05, next[0].ident, config);
+    guest.now += 59'000'000;
+    guest.Tick();
+    guest.Events();
+    CHECK(host.states[1] == LinkState::Connecting && guest.Acl().empty());
+    config[4] = 0;
+    guest.Signal(0x0101, 0x05, next[0].ident, config);
+    guest.Tick();
+    guest.Events();
+    CHECK(host.states[1] == LinkState::Connecting);
+
+    // the final response ends the extended timer, but the other half still has to open
+    guest.now += 11'000'000;
+    guest.Tick();
+    e = guest.Events();
+    CHECK(e.size() == 1 && e[0][0] == 0x05 && Le16(e[0], 3) == 0x0101);
+    CHECK(host.states[1] == LinkState::Down && host.guestDisconnects.empty());
+
+    // continuation polls cannot keep the configuration open beyond two minutes
+    guest.Run(0x0405, create);
+    guest.Signal(0x0101, 0x02, 0x08, sdpReq);
+    auto signals = Signals(guest.Acl());
+    CHECK(signals.size() == 2);
+    if (signals.size() != 2) return;
+    config = {signals[0].data[0], signals[0].data[1], 1, 0, 0, 0};
+    for (int i = 0; i < 13; ++i) {
+        guest.now += 8'999'000;
+        guest.Tick();
+        // hci events take priority over acl packets
+        const auto completed = guest.Events();
+        CHECK(completed.size() == 1 && completed[0][0] == 0x13);
+        guest.Signal(0x0101, 0x05, signals.back().ident, config);
+        signals = Signals(guest.Acl());
+        CHECK(signals.size() == 1 && signals[0].code == 0x04);
+        if (signals.empty()) return;
+    }
+    guest.now += 3'000'000;
+    guest.Tick();
+    CHECK(host.states[1] == LinkState::Down);
 }
 
 void TestSdp() {
@@ -357,6 +583,9 @@ void TestSdp() {
 
 int main() {
     TestBootAndConnection();
+    TestLinkPolicy();
+    TestGuestClosesHidChannels();
+    TestDetachWithPendingPackets();
     TestInquiryAndPaging();
     TestSdp();
     if (g_failures != 0) {

@@ -1,5 +1,6 @@
 ﻿// gx_texture.cpp - Texture Object and TLUT Functions
 #include "gx_internal.h"
+#include "isa/big_endian.h"
 #include "runtime_log.h"
 
 // Aurora's source layout supplies the identity carried by GXLoadTexObj.
@@ -111,9 +112,9 @@ static void WriteGuestTexObjLOD(uint32_t addr, uint32_t minFilt, uint32_t magFil
     uint32_t minFiltBits = (minFilt < 6u) ? kGxToHwMinFilter[minFilt] : 4;
     word0 = (word0 & ~0xF0) | ((magFilt & 1) << 4) | ((minFiltBits & 7) << 5);
     
-    // bits [8] = edgeLod (inverted), bits [17:9] = lodBias (signed, scaled by 32)
+    // edge lod is inverted, bias occupies bits 9-16 and bits 17-18 reset
     int8_t biasScaled = (int8_t)(lodBias * 32.0f);
-    word0 = (word0 & ~0x3FF00) | ((edgeLod ? 0 : 1) << 8) | ((uint32_t)(uint8_t)biasScaled << 9);
+    word0 = (word0 & ~0x7FF00u) | ((edgeLod ? 0 : 1) << 8) | ((uint32_t)(uint8_t)biasScaled << 9);
     
     // bits [20:19] = maxAniso, bit [21] = biasClamp
     word0 = (word0 & ~0x380000) | ((maxAniso & 0x3) << 19) | ((biasClamp ? 1 : 0) << 21);
@@ -214,7 +215,7 @@ static float SanitizeLodValue(float lod, float fallback) noexcept {
     if (!std::isfinite(lod)) {
         return fallback;
     }
-    return std::max(0.0f, lod);
+    return std::clamp(lod, 0.0f, 10.0f);
 }
 
 static float SanitizeLodBias(float lodBias) noexcept {
@@ -245,29 +246,11 @@ static uint32_t ComputeMaxMipLevel(uint16_t width, uint16_t height) noexcept {
     return levels;
 }
 
-// GXInitTexObj* writes the guest struct synchronously; the host half runs on the GX worker with the
-// struct bytes from before that write, which is what an inline call's shadow capture sees.
+// setters update guest bytes synchronously and queue only their host arguments
 template <typename Hle, typename Guest>
-static void InitTexObjSplit(uint32_t oa, Hle&& hle, Guest&& guest) {
-    if (!GxWorker::ShouldDefer()) {
-        hle();
-        guest();
-        return;
-    }
-    std::optional<TexObjBytes> before;
-    try {
-        before = CaptureTexObjBytes(oa);
-    } catch (...) {
-    }
+static void InitTexObjSplit(Hle&& hle, Guest&& guest) {
     guest();
-    GxWorker::Submit([oa, before, hle = std::forward<Hle>(hle)] {
-        if (before) {
-            TexObjSnapshotScope snapshot(oa, *before);
-            hle();
-        } else {
-            hle();
-        }
-    });
+    GxWorker::Run(std::forward<Hle>(hle));
 }
 
 extern "C" void GX__InitTexObj(uint32_t oa, uint32_t da, uint32_t w, uint32_t h, uint32_t f, uint32_t ws, uint32_t wt, uint32_t m) {
@@ -278,7 +261,7 @@ extern "C" void GX__InitTexObj(uint32_t oa, uint32_t da, uint32_t w, uint32_t h,
                 oa, da, w, h, f, ws, wt, m, cpu ? cpu->pc : 0u, cpu ? cpu->lr : 0u);
     }
     const uint32_t canonicalDataAddr = CanonicalizeGxMainRamAddress(da);
-    InitTexObjSplit(oa, [=] {
+    InitTexObjSplit([=] {
         std::lock_guard<std::mutex> guard(g_texObjMutex); GXTexObj* obj = CreateHostTexObj(oa); TexObjMeta& meta = GetTexObjMeta(oa);
         meta.dataAddr=canonicalDataAddr; meta.width=(u16)w; meta.height=(u16)h; meta.format=f; meta.wrapS=ws; meta.wrapT=wt; meta.mipmap=(m!=0); meta.userData=0; meta.needsUpload=true;
         GXInitTexObj(obj, GuestToHostPtr(da), (u16)w, (u16)h, (GXTexFmt)f, (GXTexWrapMode)ws, (GXTexWrapMode)wt, (GXBool)m); MarkHostTexObjConstructed(oa);
@@ -301,7 +284,7 @@ extern "C" void GX__InitTexObjCI(uint32_t oa, uint32_t da, uint32_t w, uint32_t 
                 oa, da, w, h, f, ws, wt, m, tl, cpu ? cpu->pc : 0u, cpu ? cpu->lr : 0u);
     }
     const uint32_t canonicalDataAddr = CanonicalizeGxMainRamAddress(da);
-    InitTexObjSplit(oa, [=] {
+    InitTexObjSplit([=] {
         std::lock_guard<std::mutex> guard(g_texObjMutex); GXTexObj* obj = CreateHostTexObj(oa); TexObjMeta& meta = GetTexObjMeta(oa);
         meta.dataAddr=canonicalDataAddr; meta.width=(u16)w; meta.height=(u16)h; meta.format=f; meta.wrapS=ws; meta.wrapT=wt; meta.mipmap=(m!=0); meta.tlut=tl; meta.userData=0; meta.needsUpload=true;
         GXInitTexObjCI(obj, GuestToHostPtr(da), (u16)w, (u16)h, (GXCITexFmt)f, (GXTexWrapMode)ws, (GXTexWrapMode)wt, (GXBool)m, tl); MarkHostTexObjConstructed(oa);
@@ -319,11 +302,16 @@ extern "C" void GX__InitTexObjCI(uint32_t oa, uint32_t da, uint32_t w, uint32_t 
 PPC_NATIVE_OVERRIDE_VOID(GXInitTexObjCI, GX__InitTexObjCI, (uint32_t oa, uint32_t da, uint32_t w, uint32_t h, uint32_t f, uint32_t ws, uint32_t wt, uint32_t m, uint32_t tl), (oa, da, w, h, f, ws, wt, m, tl));
 
 extern "C" void GX__InitTexObjLOD(uint32_t oa, uint32_t mif, uint32_t maf, float mil, float mal, float lb, uint32_t bc, uint32_t el, uint32_t ma) {
-    const float fmal = std::isfinite(mal) && mal >= 0.f ? mal : 0.f, fmil = std::isfinite(mil) && mil >= 0.f ? std::min(mil, fmal) : 0.f;
-    InitTexObjSplit(oa, [=] {
-        std::lock_guard<std::mutex> guard(g_texObjMutex); GXTexObj* obj = GetHostTexObj(oa); TexObjMeta& meta = GetTexObjMeta(oa);
+    const float fmil = SanitizeLodValue(mil, 0.0f);
+    const float fmal = SanitizeLodValue(mal, 0.0f);
+    lb = SanitizeLodBias(lb);
+    InitTexObjSplit([=] {
+        std::lock_guard<std::mutex> guard(g_texObjMutex);
+        TexObjMeta& meta = GetTexObjMeta(oa);
         meta.minFilter=mif; meta.magFilter=maf; meta.minLod=fmil; meta.maxLod=fmal; meta.lodBias=lb; meta.biasClamp=(bc!=0); meta.edgeLod=(el!=0); meta.maxAniso=ma;
-        GXInitTexObjLOD(obj, (GXTexFilter)mif, (GXTexFilter)maf, fmil, fmal, lb, (GXBool)bc, (GXBool)el, (GXAnisotropy)ma);
+        if (GXTexObj* obj = TryGetHostTexObj(oa)) {
+            ApplyHostTexObjLod(obj, meta, (GXTexFilter)mif, (GXTexFilter)maf, lb, (GXAnisotropy)ma);
+        }
     }, [=] {
         WriteGuestTexObjLOD(oa, mif, maf, fmil, fmal, lb, bc != 0, el != 0, ma);
     });
@@ -332,13 +320,14 @@ extern "C" void GX__InitTexObjLOD(uint32_t oa, uint32_t mif, uint32_t maf, float
 PPC_NATIVE_OVERRIDE_VOID(GXInitTexObjLOD, GX__InitTexObjLOD, (uint32_t oa, uint32_t mif, uint32_t maf, float mil, float mal, float lb, uint32_t bc, uint32_t el, uint32_t ma), (oa, mif, maf, mil, mal, lb, bc, el, ma));
 
 extern "C" void GX__InitTexObjWrapMode(uint32_t oa, uint32_t ws, uint32_t wt) {
-    InitTexObjSplit(oa, [=] {
+    InitTexObjSplit([=] {
         std::lock_guard<std::mutex> guard(g_texObjMutex);
-        GXTexObj* obj = GetHostTexObj(oa);
         TexObjMeta& meta = GetTexObjMeta(oa);
         meta.wrapS = ws;
         meta.wrapT = wt;
-        GXInitTexObjWrapMode(obj, (GXTexWrapMode)ws, (GXTexWrapMode)wt);
+        if (GXTexObj* obj = TryGetHostTexObj(oa)) {
+            GXInitTexObjWrapMode(obj, (GXTexWrapMode)ws, (GXTexWrapMode)wt);
+        }
     }, [=] {
         try {
             uint32_t word0 = Memory::Read32(oa + 0x00);
@@ -352,12 +341,13 @@ extern "C" void GX__InitTexObjWrapMode(uint32_t oa, uint32_t ws, uint32_t wt) {
 PPC_NATIVE_OVERRIDE_VOID(GXInitTexObjWrapMode, GX__InitTexObjWrapMode, (uint32_t oa, uint32_t ws, uint32_t wt), (oa, ws, wt));
 
 extern "C" void GX__InitTexObjTlut(uint32_t oa, uint32_t tl) {
-    InitTexObjSplit(oa, [=] {
+    InitTexObjSplit([=] {
         std::lock_guard<std::mutex> guard(g_texObjMutex);
-        GXTexObj* obj = GetHostTexObj(oa);
         TexObjMeta& meta = GetTexObjMeta(oa);
         meta.tlut = tl;
-        GXInitTexObjTlut(obj, tl);
+        if (GXTexObj* obj = TryGetHostTexObj(oa)) {
+            GXInitTexObjTlut(obj, tl);
+        }
     }, [=] {
         // Keep guest GXTexObj coherent for later GXLoadTexObj from memory.
         try {
@@ -371,7 +361,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXInitTexObjTlut, GX__InitTexObjTlut, (uint32_t oa, uin
 
 // GXInitTexObjFilter - sets mag/min filter modes
 extern "C" void GX__InitTexObjFilter(uint32_t oa, uint32_t minFilter, uint32_t magFilter) {
-    InitTexObjSplit(oa, [=] {
+    InitTexObjSplit([=] {
         std::lock_guard<std::mutex> guard(g_texObjMutex);
         TexObjMeta& meta = GetTexObjMeta(oa);
         meta.minFilter = minFilter;
@@ -401,14 +391,9 @@ PPC_NATIVE_OVERRIDE_VOID(GXInitTexObjFilter, GX__InitTexObjFilter, (uint32_t oa,
 
 // GXInitTexObjLODBias - sets LOD bias value
 extern "C" void GX__InitTexObjLODBias(uint32_t oa, float bias) {
-    // Clamp bias to [-4.0, 3.99...] range as per SDK
-    constexpr float kMinBias = -4.0f;
-    constexpr float kMaxBias = 3.99f; // Actually ~3.990000009536743
-    float clampedBias = bias;
-    if (clampedBias < kMinBias) clampedBias = kMinBias;
-    if (clampedBias >= 4.0f) clampedBias = kMaxBias;
+    const float clampedBias = SanitizeLodBias(bias);
 
-    InitTexObjSplit(oa, [=] {
+    InitTexObjSplit([=] {
         std::lock_guard<std::mutex> guard(g_texObjMutex);
         TexObjMeta& meta = GetTexObjMeta(oa);
         meta.lodBias = clampedBias;
@@ -431,7 +416,7 @@ extern "C" void GX__InitTexObjLODBias(uint32_t oa, float bias) {
 PPC_NATIVE_OVERRIDE_VOID(GXInitTexObjLODBias, GX__InitTexObjLODBias, (uint32_t oa, float bias), (oa, bias));
 
 extern "C" void GX__InitTexObjUserData(uint32_t oa, uint32_t userData) {
-    InitTexObjSplit(oa, [=] {
+    InitTexObjSplit([=] {
         std::lock_guard<std::mutex> guard(g_texObjMutex);
         TexObjMeta& meta = GetTexObjMeta(oa);
         meta.userData = userData;
@@ -508,7 +493,6 @@ static void LoadTexObjImpl(uint32_t oa, uint32_t tid) {
     if (TexObjSlot* slot = TryGetValidatedTexObjSlot(oa)) {
         try {
             BindHostTexObj(oa, tid, slot->host->PublicPtr(), *slot);
-            RefreshTexObjDecodeShadow(*slot);
         } catch (const std::exception& ex) {
             slot->validatedLoad.Invalidate();
             if (s_hostExceptionLogCount++ < 64) {
@@ -682,12 +666,23 @@ static void LoadTexObjImpl(uint32_t oa, uint32_t tid) {
     }
 }
 
-extern "C" void GX__LoadTexObj(uint32_t oa, uint32_t tid) {
-    // Inline and deferred loads use the same complete call-time snapshot.
+static void LoadTexObj(uint32_t oa, uint32_t region, uint32_t tid) {
     std::optional<TexObjBytes> bytes;
-    if (tid < g_boundTexMaps.size()) {
+    const uint32_t bank = (tid & 3u) | ((tid & 4u) << 3);
+    if (oa != 0 && tid < g_boundTexMaps.size()) {
         try {
             bytes = CaptureTexObjBytes(oa);
+            // the sdk overwrites the register ids. keep the worker's sampler key independent of the map.
+            constexpr uint8_t ids[] = {0x80, 0x84, 0x88, 0x94};
+            for (uint32_t i = 0; i < std::size(ids); ++i) {
+                auto& id = (*bytes)[4 * i];
+                if (id != (ids[i] | bank)) Memory::Write8(oa + 4 * i, ids[i] | bank);
+                id = ids[i];
+            }
+            if (region) {
+                Memory::Write8(region, 0x8c | bank);
+                Memory::Write8(region + 4, 0x90 | bank);
+            }
         } catch (...) {
         }
     }
@@ -699,13 +694,27 @@ extern "C" void GX__LoadTexObj(uint32_t oa, uint32_t tid) {
             LoadTexObjImpl(oa, tid);
         }
     });
-    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) { Memory::Write32(gd + 0x5FCu, Memory::Read32(gd + 0x5FCu) | 1u); Memory::Write16(gd + 2, 0); } } catch (...) {}
+    try {
+        const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
+        if (gd) {
+            if (bytes) {
+                // automatic texture coordinate scaling reads these two register shadows
+                Memory::Write32(gd + 0x564u + tid * 4, BigEndian::Read32(bytes->data() + 8) | (bank << 24));
+                Memory::Write32(gd + 0x584u + tid * 4, BigEndian::Read32(bytes->data()) | (bank << 24));
+            }
+            Memory::Write32(gd + 0x5FCu, Memory::Read32(gd + 0x5FCu) | 1u);
+            Memory::Write16(gd + 2, 0);
+        }
+    } catch (...) {}
+}
+
+extern "C" void GX__LoadTexObj(uint32_t oa, uint32_t tid) {
+    LoadTexObj(oa, 0, tid);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXLoadTexObj, GX__LoadTexObj, (uint32_t oa, uint32_t tid), (oa, tid));
 
 extern "C" void GX__LoadTexObjPreLoaded(uint32_t oa, uint32_t region, uint32_t tid) {
-    (void)region;
-    GX__LoadTexObj(oa, tid);
+    LoadTexObj(oa, region, tid);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXLoadTexObjPreLoaded, GX__LoadTexObjPreLoaded, (uint32_t oa, uint32_t region, uint32_t tid), (oa, region, tid));
 
@@ -714,33 +723,28 @@ PPC_NATIVE_OVERRIDE_VOID(GXLoadTexObjPreLoaded, GX__LoadTexObjPreLoaded, (uint32
 // ============================================================================
 
 extern "C" void GX__GetTexObjAll(uint32_t oa, uint32_t dp, uint32_t wp, uint32_t hp, uint32_t fp, uint32_t wsp, uint32_t wtp, uint32_t mp) {
-    GX_SYNC_INLINE();
-    std::lock_guard<std::mutex> guard(g_texObjMutex);
-    TexObjMeta meta;
-    if (!TryGetOrExtractTexObjMeta(oa, meta)) {
-        RT_LOGF(RT_TAG_GX, "GXGetTexObjAll: failed to get metadata for GXTexObj @0x%08X\n", oa);
-        // Return zeros on failure
-        if (dp) Memory::Write32(dp, 0); if (wp) Memory::Write16(wp, 0); if (hp) Memory::Write16(hp, 0); 
-        if (fp) Memory::Write32(fp, 0); if (wsp) Memory::Write32(wsp, 0); if (wtp) Memory::Write32(wtp, 0); if (mp) Memory::Write8(mp, 0);
-        return;
-    }
-    if (dp) Memory::Write32(dp, meta.dataAddr); if (wp) Memory::Write16(wp, meta.width); if (hp) Memory::Write16(hp, meta.height); if (fp) Memory::Write32(fp, meta.format); if (wsp) Memory::Write32(wsp, meta.wrapS); if (wtp) Memory::Write32(wtp, meta.wrapT); if (mp) Memory::Write8(mp, meta.mipmap ? 1 : 0);
+    const auto meta = ExtractTexObjMetaFromGuest(oa);
+    if (dp) Memory::Write32(dp, meta.dataAddr);
+    if (wp) Memory::Write16(wp, meta.width);
+    if (hp) Memory::Write16(hp, meta.height);
+    if (fp) Memory::Write32(fp, meta.format);
+    if (wsp) Memory::Write32(wsp, meta.wrapS);
+    if (wtp) Memory::Write32(wtp, meta.wrapT);
+    if (mp) Memory::Write8(mp, meta.mipmap ? 1 : 0);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXGetTexObjAll, GX__GetTexObjAll, (uint32_t oa, uint32_t dp, uint32_t wp, uint32_t hp, uint32_t fp, uint32_t wsp, uint32_t wtp, uint32_t mp), (oa, dp, wp, hp, fp, wsp, wtp, mp));
 
 extern "C" void GX__GetTexObjLODAll(uint32_t oa, uint32_t mifp, uint32_t mafp, uint32_t milp, uint32_t malp, uint32_t lbp, uint32_t bcp, uint32_t elp, uint32_t map) {
-    GX_SYNC_INLINE();
-    std::lock_guard<std::mutex> guard(g_texObjMutex);
-    TexObjMeta meta;
-    if (!TryGetOrExtractTexObjMeta(oa, meta)) {
-        RT_LOGF(RT_TAG_GX, "GXGetTexObjLODAll: failed to get metadata for GXTexObj @0x%08X\n", oa);
-        // Return zeros on failure
-        if (mifp) Memory::Write32(mifp, 0); if (mafp) Memory::Write32(mafp, 0); if (milp) Memory::WriteFloat32(milp, 0.0f);
-        if (malp) Memory::WriteFloat32(malp, 0.0f); if (lbp) Memory::WriteFloat32(lbp, 0.0f); if (bcp) Memory::Write8(bcp, 0);
-        if (elp) Memory::Write8(elp, 0); if (map) Memory::Write32(map, 0);
-        return;
-    }
-    if (mifp) Memory::Write32(mifp, meta.minFilter); if (mafp) Memory::Write32(mafp, meta.magFilter); if (milp) Memory::WriteFloat32(milp, meta.minLod); if (malp) Memory::WriteFloat32(malp, meta.maxLod); if (lbp) Memory::WriteFloat32(lbp, meta.lodBias); if (bcp) Memory::Write8(bcp, meta.biasClamp ? 1 : 0); if (elp) Memory::Write8(elp, meta.edgeLod ? 1 : 0); if (map) Memory::Write32(map, meta.maxAniso);
+    // the renderer may have clamped the sampler to the available mip levels
+    const auto meta = ExtractTexObjMetaFromGuest(oa);
+    if (mifp) Memory::Write32(mifp, meta.minFilter);
+    if (mafp) Memory::Write32(mafp, meta.magFilter);
+    if (milp) Memory::WriteFloat32(milp, meta.minLod);
+    if (malp) Memory::WriteFloat32(malp, meta.maxLod);
+    if (lbp) Memory::WriteFloat32(lbp, meta.lodBias);
+    if (bcp) Memory::Write8(bcp, meta.biasClamp ? 1 : 0);
+    if (elp) Memory::Write8(elp, meta.edgeLod ? 1 : 0);
+    if (map) Memory::Write32(map, meta.maxAniso);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXGetTexObjLODAll, GX__GetTexObjLODAll, (uint32_t oa, uint32_t mifp, uint32_t mafp, uint32_t milp, uint32_t malp, uint32_t lbp, uint32_t bcp, uint32_t elp, uint32_t map), (oa, mifp, mafp, milp, malp, lbp, bcp, elp, map));
 

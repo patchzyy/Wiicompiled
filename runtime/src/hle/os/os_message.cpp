@@ -43,9 +43,9 @@ REGISTER_NATIVE_FUNCTION(OSInitMessageQueue, OS__InitMessageQueue_HLE);
 
 static bool MsgQueueIsFull(uint32_t queuePtr)
 {
-    const uint32_t used = ::Memory::Read32(queuePtr + kMsgQueueUsedOffset);
-    const uint32_t count = ::Memory::Read32(queuePtr + kMsgQueueCountOffset);
-    return count != 0 && used >= count;
+    const auto used = static_cast<int32_t>(::Memory::Read32(queuePtr + kMsgQueueUsedOffset));
+    const auto count = static_cast<int32_t>(::Memory::Read32(queuePtr + kMsgQueueCountOffset));
+    return used >= count;
 }
 
 static bool MsgQueueIsEmpty(uint32_t queuePtr)
@@ -87,22 +87,23 @@ static void MsgQueueJam(uint32_t queuePtr, uint32_t msg)
     ::Memory::Write32(queuePtr + kMsgQueueUsedOffset, used + 1u);
 }
 
-static uint32_t MsgQueueDequeue(uint32_t queuePtr)
+static void MsgQueueDequeue(uint32_t queuePtr, uint32_t outMsgPtr)
 {
-    const uint32_t arrayPtr = ::Memory::Read32(queuePtr + kMsgQueueArrayOffset);
     const uint32_t count = ::Memory::Read32(queuePtr + kMsgQueueCountOffset);
     uint32_t first = ::Memory::Read32(queuePtr + kMsgQueueFirstOffset);
     uint32_t used = ::Memory::Read32(queuePtr + kMsgQueueUsedOffset);
 
     if (count == 0 || used == 0) {
-        return 0;
+        return;
     }
 
-    const uint32_t msg = ::Memory::Read32(arrayPtr + first * 4u);
+    if (outMsgPtr != 0) {
+        const uint32_t arrayPtr = ::Memory::Read32(queuePtr + kMsgQueueArrayOffset);
+        ::Memory::Write32(outMsgPtr, ::Memory::Read32(arrayPtr + first * 4u));
+    }
     first = (first + 1u) % count;
     ::Memory::Write32(queuePtr + kMsgQueueFirstOffset, first);
     ::Memory::Write32(queuePtr + kMsgQueueUsedOffset, used - 1u);
-    return msg;
 }
 
 namespace {
@@ -185,12 +186,7 @@ extern "C" int32_t OS__ReceiveMessage_HLE(CpuContext* ctx)
     return MsgQueueOp(
         cpu, "OS__ReceiveMessage", queuePtr, block,
         [](uint32_t queue) { return !MsgQueueIsEmpty(queue); },
-        [outMsgPtr](uint32_t queue) {
-            const uint32_t msg = MsgQueueDequeue(queue);
-            if (outMsgPtr != 0) {
-                ::Memory::Write32(outMsgPtr, msg);
-            }
-        },
+        [outMsgPtr](uint32_t queue) { MsgQueueDequeue(queue, outMsgPtr); },
         kMsgQueueSendOffset, kMsgQueueRecvOffset);
 }
 REGISTER_NATIVE_FUNCTION(OSReceiveMessage, OS__ReceiveMessage_HLE);

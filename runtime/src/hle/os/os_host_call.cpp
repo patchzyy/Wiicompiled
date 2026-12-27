@@ -21,14 +21,13 @@
 #include "memory.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
+#include "os_context.h"
 #include "os_internal.h"
 
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 
 namespace {
 
-constexpr uint32_t kThreadStackBaseOffset = 0x304u;
-constexpr uint32_t kThreadStackEndOffset = 0x308u;
 // Guest stack left below the park stack for the scheduler and the callbacks it runs there.
 constexpr uint32_t kParkStackHeadroom = 0x800u;
 
@@ -159,8 +158,12 @@ bool EnsureWorker()
 
 // The current guest thread may park here only when it could block in OSSleepThread, and its
 // stack has room for the call below r1 plus the park stack below that.
-bool CanPark(const CpuContext* cpu, uint32_t stackReserve, uint32_t& thread)
+bool CanPark(const CpuContext* cpu, uint32_t stackReserve, uint32_t& thread, uint32_t& parkSp)
 {
+    if (!HasSchedulerGlobals() || !IsGuestSymbolKnown(kIdleThreadContextAddr) ||
+        !IsGuestSymbolKnown(GUEST_ADDRESS(OSSaveContext))) {
+        return false;
+    }
     try {
         thread = ::Memory::Read32(kOSRunningContextAddr);
         if (thread == 0 || Fiber::GuestFiberManager::GetCurrentGuestThread() != thread ||
@@ -173,8 +176,11 @@ bool CanPark(const CpuContext* cpu, uint32_t stackReserve, uint32_t& thread)
         const uint32_t sp = cpu->gpr[1];
         const uint32_t stackBase = ::Memory::Read32(thread + kThreadStackBaseOffset);
         const uint32_t stackEnd = ::Memory::Read32(thread + kThreadStackEndOffset);
-        return stackEnd < stackBase && sp <= stackBase && sp >= stackEnd &&
-               sp - stackEnd >= stackReserve + kParkStackHeadroom;
+        if (sp > stackBase || sp < stackReserve) {
+            return false;
+        }
+        parkSp = (sp - stackReserve) & ~0xfu;
+        return parkSp >= stackEnd && parkSp - stackEnd >= kParkStackHeadroom;
     } catch (const ::Memory::AccessViolation&) {
         return false;
     }
@@ -216,9 +222,10 @@ namespace OsHostCall {
 bool Run(CpuContext* cpu, uint32_t address, GuestFunctions::Entry entry, uint32_t stackReserve)
 {
     uint32_t thread = 0;
+    uint32_t parkSp = 0;
     if (cpu != &GetPersistentCpuContext() || cpu != TryGetCpuContext() || entry == nullptr ||
         !Fiber::GuestFiberManager::IsInitialized() ||
-        !CanPark(cpu, stackReserve, thread) || !EnsureWorker()) {
+        !CanPark(cpu, stackReserve, thread, parkSp) || !EnsureWorker()) {
         return false;
     }
 
@@ -230,7 +237,7 @@ bool Run(CpuContext* cpu, uint32_t address, GuestFunctions::Entry entry, uint32_
         g_call.cpu = *cpu;
         // Interrupts and window callbacks can seed their stack from either the
         // ambient CPU or the persistent one. Keep both below the worker stack.
-        cpu->gpr[1] = (cpu->gpr[1] - stackReserve) & ~0xFu;
+        cpu->gpr[1] = parkSp;
         g_call.entry = entry;
         g_call.address = address;
         g_call.hostFpControl = MkwGetHostFpControl();
@@ -272,7 +279,7 @@ bool Run(CpuContext* cpu, uint32_t address, GuestFunctions::Entry entry, uint32_
     {
         std::unique_lock<std::mutex> lock(g_mutex);
         g_cv.wait(lock, [] { return !g_running; });
-        *cpu = g_call.cpu;
+        RestoreThreadContext(*cpu, g_call.cpu, *cpu);
         error = std::exchange(g_call.error, nullptr);
         writes.swap(g_call.dmaWrites);
         g_owner = 0;

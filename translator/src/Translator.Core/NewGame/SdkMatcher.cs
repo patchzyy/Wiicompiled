@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Translator.Core.Loading;
 using Translator.Core.Parsing.Dol;
 using Translator.Core.Parsing.Rel;
@@ -17,7 +18,9 @@ public static class SdkMatcher
         var index = signatures.ToLookup(s => (s.Length, s.Hash));
         var lengths = index.Select(group => group.Key.Length).Distinct().Order().ToArray();
         var sections = SdkSignature.CodeSections(dol, rels);
-        bool IsCode(uint address) => (address & 3) == 0 && sections.Any(s => s.Range.Contains(address));
+        Func<uint, bool> isCode = address => (address & 3) == 0 && sections.Any(s =>
+            s.Range.Contains(address) && s.Range.End - address >= 4 &&
+            BinaryPrimitives.ReadUInt32BigEndian(s.Data.Span[(int)(address - s.VirtualAddress)..]) != 0);
 
         var starts = new HashSet<uint> { dol.EntryPoint };
         var pointers = new HashSet<uint>();
@@ -27,9 +30,9 @@ public static class SdkMatcher
         foreach (var section in dol.Sections.Where(s => !s.IsExecutable && s.HasData))
         {
             var words = SignatureCode.Words(section.Data.Span);
-            pointers.UnionWith(words.Where(IsCode));
-            if (section.Name == ".ctors" && words.Length > 0 && IsCode(words[0]) &&
-                words.SkipWhile(IsCode).All(word => word == 0))
+            pointers.UnionWith(words.Where(isCode));
+            if (section.Name == ".ctors" && words.Length > 0 && isCode(words[0]) &&
+                words.SkipWhile(isCode).All(word => word == 0))
             {
                 symbols[section.VirtualAddress] = "_ctors";
                 symbols[section.Range.End] = "_ctors_end";
@@ -38,11 +41,11 @@ public static class SdkMatcher
 
         foreach (var image in rels)
         {
-            starts.UnionWith(image.EntryPoints.Where(IsCode));
+            starts.UnionWith(image.EntryPoints.Where(isCode));
             foreach (var section in image.Module.Sections.Where(s => !s.Executable && s.FileOffset != 0 && s.Size != 0))
             {
                 var bytes = image.Data.AsSpan((int)section.FileOffset, (int)section.Size);
-                pointers.UnionWith(SignatureCode.Words(bytes).Where(IsCode));
+                pointers.UnionWith(SignatureCode.Words(bytes).Where(isCode));
             }
         }
 
@@ -57,7 +60,9 @@ public static class SdkMatcher
                 if ((word & 0xFC000001) == 0x48000001)
                 {
                     var target = SignatureCode.BranchTarget(pc, word, layout.BranchTargets);
-                    if (IsCode(target)) starts.Add(target);
+                    // bl .+4 followed by mflr reads the pc
+                    var readsPc = target == pc + 4 && i + 1 < words.Length && (words[i + 1] & 0xFC1FFFFF) == 0x7C0802A6;
+                    if (!readsPc && isCode(target)) starts.Add(target);
                 }
                 if ((word & 0xFFFF8000) == 0x94218000)
                     frames.Add(i > 0 && words[i - 1] == 0x7C0802A6 ? pc - 4 : pc);
@@ -79,13 +84,14 @@ public static class SdkMatcher
         var hasRso = rels.Any(image => image.Module.IsRso);
         foreach (var section in sections)
         {
+            var scanLoader = hasRso && dol.Sections.Contains(section);
             var words = SignatureCode.Words(section.Data.Span);
             var end = words.Length;
             for (var i = words.Length - 1; i >= 0; i--)
             {
                 var pc = section.VirtualAddress + (uint)i * 4;
-                if (hasRso && dol.MemoryRange.Contains(pc) && frames.Contains(pc) && starts.Contains(pc) &&
-                    IsRsoLocate(words.AsSpan(i)))
+                if (scanLoader && frames.Contains(pc) && starts.Contains(pc) &&
+                    IsRsoLocate(words.AsSpan(i, end - i)))
                     locate.Add(pc);
                 if (words[i] != 0 && possible.Contains(pc) && lengths.Length != 0)
                 {
@@ -98,7 +104,7 @@ public static class SdkMatcher
                             continue;
                         foreach (var signature in index[(length, code.Hash(length))])
                         {
-                            if (Match(dol, rels, signature, code.References, pc) is not { } hit) continue;
+                            if (Match(dol, rels, signature, code, pc, isCode) is not { } hit) continue;
                             candidates.Add(hit);
                             if (signature.Context != null && signature.Context == SignatureCode.Context(words, i, length, section.VirtualAddress, layout))
                                 contextual.Add(hit.Function);
@@ -144,27 +150,37 @@ public static class SdkMatcher
     }
 
     private static Candidate? Match(DolFile dol, IReadOnlyList<RelImage> rels,
-        SdkSignature signature, Dictionary<int, uint> references, uint pc)
+        SdkSignature signature, SignatureCode code, uint pc, Func<uint, bool> isCode)
     {
         var calls = new List<Symbol>();
         var data = new List<Symbol>();
         foreach (var (index, name) in signature.Calls)
         {
-            if (!references.TryGetValue(index, out var address)) return null;
+            if (!code.References.TryGetValue(index, out var address) || !isCode(address) ||
+                address >= pc && (address - pc) / 4 < signature.Length) return null;
             calls.Add(new Symbol(name, address));
         }
         foreach (var (index, name) in signature.Data)
         {
-            if (!references.TryGetValue(index, out var address) || !IsData(address)) return null;
-            data.Add(new Symbol(name, address));
+            if (!code.References.TryGetValue(index, out var address) || !IsData(address) ||
+                !AddData(new Symbol(name, address))) return null;
             if (signature.Pointers.TryGetValue(index, out var label) &&
-                SdkSignature.ReadPointer(dol, address) is uint pointee && IsData(pointee))
-                data.Add(new Symbol(label, pointee));
+                SdkSignature.ReadPointer(dol, rels, address) is uint pointee && IsData(pointee) &&
+                !AddData(new Symbol(label, pointee))) return null;
         }
 
         var weak = signature.Length < 5 && !SdkSignature.IsThunk(signature.Name) &&
-            (signature.Length == 1 || references.Keys.Any(i => i < signature.Length));
+            (signature.Length == 1 || code.HasRelocation(signature.Length));
         return new Candidate(new Symbol(signature.Name, pc), weak, calls.ToArray(), data.ToArray());
+
+        // relocation must preserve which accesses share a global
+        bool AddData(Symbol symbol)
+        {
+            foreach (var other in data)
+                if (other.Name == symbol.Name || other.Address == symbol.Address) return other == symbol;
+            data.Add(symbol);
+            return true;
+        }
 
         bool IsData(uint address) => dol.Sections.Any(s => !s.IsExecutable && s.Range.Contains(address)) ||
             rels.Any(image => image.Range.Contains(address) && image.Module.Sections.Any(section =>
@@ -196,19 +212,35 @@ public static class SdkMatcher
             }
             var matched = candidates.Where(c => confirmed.Contains(c.Function)).ToArray();
             var symbols = Unambiguous(matched.Select(c => c.Function).Concat(matched.SelectMany(c => c.Data)));
+
+            // discard contradictory callers before their targets can displace known functions
+            var names = symbols.Select(s => s.Name).ToHashSet();
+            var addresses = symbols.Select(s => s.Address).ToHashSet();
+            bool Conflicts(Symbol s) => !symbols.Contains(s) && (names.Contains(s.Name) || addresses.Contains(s.Address));
+            var rejected = matched.Where(c => c.Calls.Any(Conflicts)).ToHashSet();
+            if (rejected.Count != 0)
+            {
+                candidates.RemoveAll(rejected.Contains);
+                continue;
+            }
+
             var calls = Unambiguous(matched.SelectMany(c => c.Calls));
             // a matched caller names its callee even when another sdk version compiled it differently
             if (known.SetEquals(symbols) && targets.SetEquals(calls))
-                return symbols.Concat(calls.Where(call => !symbols.Any(s => s.Name == call.Name || s.Address == call.Address)));
+                return symbols.Union(calls);
             known = symbols;
             targets = calls;
 
-            // a known caller constrains its callee, and known callees and globals constrain callers
-            var names = known.Select(s => s.Name).ToHashSet();
-            var addresses = known.Select(s => s.Address).ToHashSet();
             Prefer(targets);
-            bool Conflicts(Symbol s) => !known.Contains(s) && (names.Contains(s.Name) || addresses.Contains(s.Address));
             candidates.RemoveAll(c => c.Calls.Any(Conflicts) || c.Data.Any(Conflicts));
+
+            // only use an inferred name when a wrapper explicitly agrees on that target
+            var supported = new HashSet<(uint Caller, uint Callee)>();
+            foreach (var candidate in candidates)
+                foreach (var call in candidate.Calls)
+                    if (targets.Contains(call)) supported.Add((candidate.Function.Address, call.Address));
+            candidates.RemoveAll(c => c.Calls.Any(s =>
+                !targets.Contains(s) && supported.Contains((c.Function.Address, s.Address))));
 
             // a known global distinguishes otherwise identical getters and callback setters
             Prefer(Unambiguous(candidates.Where(c => c.Data.Any(known.Contains)).Select(c => c.Function)));

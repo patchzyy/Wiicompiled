@@ -3,6 +3,7 @@
 // Shared state and helpers live in nand_internal.h.
 
 #include "nand_internal.h"
+#include "nand_file.h"
 
 #include <atomic>
 #include <cerrno>
@@ -16,6 +17,17 @@
 // Local helpers
 // ============================================================================
 
+const char* ReadGuestNandPath(uint32_t address) {
+    if (!address || !Memory::Contains(address, 1)) return nullptr;
+    // a short string can end just before the end of a guest memory region.
+    for (size_t size = 64; size; --size) {
+        if (!Memory::Contains(address, size)) continue;
+        const auto* path = reinterpret_cast<const char*>(Memory::GetPointer(address, size));
+        return path[0] && std::memchr(path, '\0', size) ? path : nullptr;
+    }
+    return nullptr;
+}
+
 // Unchecked NUL-terminated write into guest memory. The RVL NAND library hands
 // out fixed-size caller buffers and never tells us how big they are, so this
 // deliberately matches the library's own unbounded copy.
@@ -26,20 +38,12 @@ static void WriteGuestNandPath(uint32_t address, const std::string& value) {
     Memory::Write8(address + static_cast<uint32_t>(value.size()), 0);
 }
 
-// NANDGetHomeDir and NANDGetCurrentDir both answer with the title's data
-// directory; the SDK keeps no separate working directory for us to track.
-static int32_t WriteNandDataDir(uint32_t outPathPtr) {
-    if (!outPathPtr) {
-        return NAND_RESULT_INVALID;
-    }
-    WriteGuestNandPath(outPathPtr, CurrentNandDataDir());
-    return NAND_RESULT_OK;
-}
-
 // fileInfoPtr -> fd -> live handle. Logs and returns null when the guest hands
 // us a descriptor that was never opened (or was already closed).
 static FileHandle* ResolveNandFileHandle(const char* who, uint32_t fileInfoPtr) {
-    const int32_t fd = static_cast<int32_t>(Memory::Read32(fileInfoPtr));
+    uint32_t descriptor;
+    if (!Memory::TryRead32(fileInfoPtr, descriptor)) return nullptr;
+    const int32_t fd = static_cast<int32_t>(descriptor);
     FileHandle* handle = GetHandle(fd);
     if (!handle || !handle->file) {
         LogNandError(who, "invalid fd=%d", fd);
@@ -79,7 +83,9 @@ static bool RenameNoReplace(const std::filesystem::path& from,
 }
 
 extern "C" int32_t NANDGetCurrentDir_HLE(uint32_t outPathPtr) {
-    return WriteNandDataDir(outPathPtr);
+    if (!outPathPtr) return NAND_RESULT_INVALID;
+    WriteGuestNandPath(outPathPtr, NandWorkingDirectory());
+    return NAND_RESULT_OK;
 }
 PPC_NATIVE_OVERRIDE(NANDGetCurrentDir, NANDGetCurrentDir_HLE, int32_t, (uint32_t outPathPtr), (outPathPtr));
 
@@ -105,8 +111,8 @@ extern "C" int32_t NANDCheck_HLE(uint32_t blockSize, uint32_t blockCount, uint32
 PPC_NATIVE_OVERRIDE(NANDCheck, NANDCheck_HLE, int32_t, (uint32_t blockSize, uint32_t blockCount, uint32_t outResults), (blockSize, blockCount, outResults));
 
 extern "C" int32_t NANDOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode) {
-    const char* path = pathPtr ? (const char*)Memory::GetPointer(pathPtr) : nullptr;
-    if (!path || !fileInfoPtr) {
+    const char* path = ReadGuestNandPath(pathPtr);
+    if (!path || !fileInfoPtr || !Memory::Contains(fileInfoPtr, 0x8b)) {
         LogNandError("NANDOpen", "invalid params: path=%p fileInfo=0x%08X", path, fileInfoPtr);
         return NAND_RESULT_INVALID;
     }
@@ -117,79 +123,17 @@ extern "C" int32_t NANDOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t
         return NAND_RESULT_INVALID;
     }
 
+    if (mode > 3) mode = 0;
     if (const auto result = NandCheckSystemSaveRead("NANDOpen", hostPath, mode))
         return *result;
 
-    // Existing-file write opens go through a shadow copy seeded from the original, so a
-    // crash between NANDWrite and NANDClose cannot leave a torn file (the game patches
-    // sub-ranges, e.g. ghost saves at a non-zero offset). New files still create in place.
-    if ((mode == 2 || mode == 3) && PathExists(hostPath) && !IsDirectory(hostPath)) {
-        if (IsHostPathOpen(hostPath)) {
-            // Another live handle already refers to this file. A shadow would hide the
-            // writes from that handle, so stay in place for this open.
-            LogNandWarning("NANDOpen", "WARNING: '%s' already has a live handle, writing in place",
-                           HostPathText(hostPath).c_str());
-        } else {
-            const std::filesystem::path tempPath = SafeTempPathFor(hostPath);
-            if (DiscardStaleSafeTemp(tempPath)) {
-                std::error_code ec;
-                std::filesystem::copy_file(hostPath, tempPath,
-                                           std::filesystem::copy_options::overwrite_existing, ec);
-                if (ec) {
-                    LogNandWarning("NANDOpen", "WARNING: could not seed shadow '%s' (%s), writing in place",
-                                   HostPathText(tempPath).c_str(), ec.message().c_str());
-                    NandRemove(tempPath);
-                } else {
-                    FILE* shadow = NandFopen(tempPath, "r+b");
-                    if (!shadow) {
-                        LogNandWarning("NANDOpen", "WARNING: could not open shadow '%s', writing in place",
-                                       HostPathText(tempPath).c_str());
-                        NandRemove(tempPath);
-                    } else {
-                        const int32_t shadowFd = AllocateFd(tempPath, shadow, static_cast<int32_t>(mode));
-                        {
-                            std::lock_guard<std::mutex> lock(g_fdMutex);
-                            auto it = g_fileHandles.find(shadowFd);
-                            if (it != g_fileHandles.end()) {
-                                it->second.safeCommitPath = hostPath;
-                            }
-                        }
-                        Memory::Write32(fileInfoPtr, static_cast<uint32_t>(shadowFd));
-                        Memory::Write8(fileInfoPtr + 0x8a, NAND_OPEN_FLAG_OPEN);
-                        return NAND_RESULT_OK;
-                    }
-                }
-            }
-        }
+    if (IsDirectory(hostPath)) return NAND_RESULT_INVALID;
+    if (!PathExists(hostPath) && IsFaceLibResourcePath(path)) {
+        SeedFaceLibResource(hostPath);
     }
 
-    const char* fopenMode = "rb";
-    if (mode == 1) fopenMode = "rb";
-    else if (mode == 2) fopenMode = "r+b";
-    else if (mode == 3) fopenMode = "r+b";
-    
-    FILE* file = NandFopen(hostPath, fopenMode);
-    if (!file && mode >= 2) {
-        // Try creating for write modes
-        file = NandFopen(hostPath, "w+b");
-    }
-    
-    // Create parent directories and retry
-    if (!file && CreateParentDirectories(hostPath)) {
-        file = NandFopen(hostPath, mode >= 2 ? "w+b" : "rb");
-    }
-
-    if (!file) {
-        if (IsFaceLibResourcePath(path) && SeedFaceLibResource(hostPath)) {
-            file = NandFopen(hostPath, fopenMode);
-        }
-        if (!file) {
-            LogNandError("NANDOpen", "FAILED to open");
-            return NAND_RESULT_NOEXISTS;
-        }
-    }
-
-    int32_t fd = AllocateFd(hostPath, file, mode);
+    const int32_t fd = OpenFd(hostPath, mode, NandFile::OpenKind::Plain);
+    if (fd < 0) return fd;
     Memory::Write32(fileInfoPtr, static_cast<uint32_t>(fd));
     Memory::Write8(fileInfoPtr + 0x8a, NAND_OPEN_FLAG_OPEN);
     return NAND_RESULT_OK;
@@ -197,12 +141,12 @@ extern "C" int32_t NANDOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t
 PPC_NATIVE_OVERRIDE(NANDOpen, NANDOpen_HLE, int32_t, (uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode), (pathPtr, fileInfoPtr, mode));
 
 int32_t NandPlainClosePrecheck(uint32_t fileInfoPtr, int32_t& fd) {
-    if (!fileInfoPtr) {
+    if (!fileInfoPtr || !Memory::Contains(fileInfoPtr, 0x8b)) {
         return NAND_RESULT_INVALID;
     }
 
     uint8_t openFlag = Memory::Read8(fileInfoPtr + 0x8a);
-    if (openFlag == NAND_OPEN_FLAG_SAFE_OPEN || openFlag == NAND_OPEN_FLAG_SAFE_OPEN_ASYNC) {
+    if (openFlag == NAND_OPEN_FLAG_SAFE_OPEN) {
         // console behaviour (nandClose): only openFlag==1 is accepted, a safe
         // handle falls through to -8. It is neither closed nor committed here.
         LogNandWarning("NANDClose", "WARNING: refusing safe-open handle (flag=%u), NANDSafeClose is required", openFlag);
@@ -226,7 +170,7 @@ extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr) {
     // Flush, fsync and (for shadowed write handles) atomically publish. A failure here is
     // reported to the guest instead of being swallowed, so NandUtil_close surfaces it as a
     // save error rather than a silent success on top of a half-written file.
-    const int32_t result = CommitAndCloseFd("NANDClose", fd, /*missingFdIsError=*/false);
+    const int32_t result = CommitAndCloseFd("NANDClose", fd);
     if (result != NAND_RESULT_OK) {
         return result;
     }
@@ -241,23 +185,18 @@ extern "C" int32_t NANDRead_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32
         return NAND_RESULT_INVALID;
     }
 
+    std::lock_guard<std::mutex> lock(g_fdMutex);
     FileHandle* handle = ResolveNandFileHandle("NANDRead", fileInfoPtr);
     if (!handle) {
         return NAND_RESULT_INVALID;
     }
 
-    if (length == 0) {
-        return 0;
-    }
-    // The host pointer is only valid for the range it was resolved with.
-    if (!Memory::Contains(bufferPtr, length)) {
+    if (length && (!bufferPtr || !Memory::Contains(bufferPtr, length))) {
         LogNandError("NANDRead", "invalid buffer 0x%08X length=%u", bufferPtr, length);
         return NAND_RESULT_INVALID;
     }
-    uint8_t* buffer = Memory::GetPointer(bufferPtr, length);
-
-    size_t bytesRead = std::fread(buffer, 1, length, handle->file);
-    return static_cast<int32_t>(bytesRead);
+    auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
+    return NandFile::Read(handle->file, handle->mode, buffer, length).value_or(NAND_RESULT_ACCESS);
 }
 PPC_NATIVE_OVERRIDE(NANDRead, NANDRead_HLE, int32_t, (uint32_t fileInfoPtr, uint32_t bufferPtr, uint32_t length), (fileInfoPtr, bufferPtr, length));
 
@@ -266,23 +205,18 @@ extern "C" int32_t NANDWrite_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint3
         return NAND_RESULT_INVALID;
     }
 
+    std::lock_guard<std::mutex> lock(g_fdMutex);
     FileHandle* handle = ResolveNandFileHandle("NANDWrite", fileInfoPtr);
     if (!handle) {
         return NAND_RESULT_INVALID;
     }
 
-    if (length == 0) {
-        return 0;
-    }
-    if (!Memory::Contains(bufferPtr, length)) {
+    if (length && (!bufferPtr || !Memory::Contains(bufferPtr, length))) {
         LogNandError("NANDWrite", "invalid buffer 0x%08X length=%u", bufferPtr, length);
         return NAND_RESULT_INVALID;
     }
-    const uint8_t* buffer = Memory::GetPointer(bufferPtr, length);
-
-    size_t bytesWritten = std::fwrite(buffer, 1, length, handle->file);
-    std::fflush(handle->file);
-    return static_cast<int32_t>(bytesWritten);
+    const auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
+    return NandFile::Write(handle->file, handle->mode, buffer, length).value_or(NAND_RESULT_ACCESS);
 }
 PPC_NATIVE_OVERRIDE(NANDWrite, NANDWrite_HLE, int32_t, (uint32_t fileInfoPtr, uint32_t bufferPtr, uint32_t length), (fileInfoPtr, bufferPtr, length));
 
@@ -291,72 +225,68 @@ extern "C" int32_t NANDSeek_HLE(uint32_t fileInfoPtr, int32_t offset, int32_t wh
         return NAND_RESULT_INVALID;
     }
 
+    std::lock_guard<std::mutex> lock(g_fdMutex);
     FileHandle* handle = ResolveNandFileHandle("NANDSeek", fileInfoPtr);
     if (!handle) {
         return NAND_RESULT_INVALID;
     }
 
-    if (std::fseek(handle->file, offset, NandSeekOrigin(whence)) != 0) {
-        return NAND_RESULT_UNKNOWN;
-    }
-
-    return static_cast<int32_t>(std::ftell(handle->file));
+    const auto extent = NandProbeFileExtent(handle->file);
+    const auto target = NandFile::SeekTarget(extent.position, extent.size, offset, whence);
+    if (!target) return NAND_RESULT_INVALID;
+    if (std::fseek(handle->file, *target, SEEK_SET) != 0) return NAND_RESULT_UNKNOWN;
+    return *target;
 }
 PPC_NATIVE_OVERRIDE(NANDSeek, NANDSeek_HLE, int32_t, (uint32_t fileInfoPtr, int32_t offset, int32_t whence), (fileInfoPtr, offset, whence));
 
 extern "C" int32_t NANDGetLength_HLE(uint32_t fileInfoPtr, uint32_t outLengthPtr) {
-    if (!fileInfoPtr || !outLengthPtr) {
+    if (!fileInfoPtr || !outLengthPtr || !Memory::Contains(outLengthPtr, 4)) {
         return NAND_RESULT_INVALID;
     }
 
+    std::lock_guard<std::mutex> lock(g_fdMutex);
     FileHandle* handle = ResolveNandFileHandle("NANDGetLength", fileInfoPtr);
     if (!handle) {
         return NAND_RESULT_INVALID;
     }
 
     const NandFileExtent extent = NandProbeFileExtent(handle->file);
+    if (extent.size < 0) return NAND_RESULT_UNKNOWN;
     Memory::Write32(outLengthPtr, static_cast<uint32_t>(extent.size));
     return NAND_RESULT_OK;
 }
 PPC_NATIVE_OVERRIDE(NANDGetLength, NANDGetLength_HLE, int32_t, (uint32_t fileInfoPtr, uint32_t outLengthPtr), (fileInfoPtr, outLengthPtr));
 
 extern "C" int32_t NANDCreate_HLE(uint32_t pathPtr, uint32_t perm, uint32_t attr) {
-    const char* path = pathPtr ? (const char*)Memory::GetPointer(pathPtr) : nullptr;
+    if (!NandFile::ValidCreatePermissions(perm)) return NAND_RESULT_INVALID;
+    const char* path = ReadGuestNandPath(pathPtr);
     if (!path) {
         return NAND_RESULT_INVALID;
     }
     
     const std::filesystem::path hostPath = TranslateNandPath(path);
+    if (hostPath.empty()) return NAND_RESULT_INVALID;
     CreateParentDirectories(hostPath);
-
-    // Check if file already exists
-    if (PathExists(hostPath)) {
-        return NAND_RESULT_EXISTS;
-    }
-    
-    // Create empty file
-    FILE* f = NandFopen(hostPath, "wb");
-    if (!f) {
-        return NAND_RESULT_UNKNOWN;
-    }
-    std::fclose(f);
-    
-    return NAND_RESULT_OK;
+    const int result = RuntimeHostFile::CreateExclusive(hostPath);
+    if (result == EEXIST || (result != 0 && PathExists(hostPath))) return NAND_RESULT_EXISTS;
+    return result == 0 ? NAND_RESULT_OK : NAND_RESULT_UNKNOWN;
 }
 PPC_NATIVE_OVERRIDE(NANDCreate, NANDCreate_HLE, int32_t, (uint32_t pathPtr, uint32_t perm, uint32_t attr), (pathPtr, perm, attr));
 
 extern "C" int32_t NANDDelete_HLE(uint32_t pathPtr) {
-    const char* path = pathPtr ? (const char*)Memory::GetPointer(pathPtr) : nullptr;
+    const char* path = ReadGuestNandPath(pathPtr);
     if (!path) {
         return NAND_RESULT_INVALID;
     }
 
     const std::filesystem::path hostPath = TranslateNandPath(path);
+    if (hostPath.empty() || hostPath == GetNandBasePath()) return NAND_RESULT_INVALID;
 
     if (!PathExists(hostPath)) {
         return NAND_RESULT_NOEXISTS;
     }
     
+    if (IsHostPathOpen(hostPath)) return NAND_RESULT_OPENFD;
     if (NandRemove(hostPath)) {
         return NAND_RESULT_OK;
     }
@@ -366,7 +296,8 @@ extern "C" int32_t NANDDelete_HLE(uint32_t pathPtr) {
 PPC_NATIVE_OVERRIDE(NANDDelete, NANDDelete_HLE, int32_t, (uint32_t pathPtr), (pathPtr));
 
 extern "C" int32_t NANDCreateDir_HLE(uint32_t pathPtr, uint32_t perm, uint32_t attr) {
-    const char* path = pathPtr ? (const char*)Memory::GetPointer(pathPtr) : nullptr;
+    if (!NandFile::ValidCreatePermissions(perm)) return NAND_RESULT_INVALID;
+    const char* path = ReadGuestNandPath(pathPtr);
     if (!path) {
         return NAND_RESULT_INVALID;
     }
@@ -376,13 +307,8 @@ extern "C" int32_t NANDCreateDir_HLE(uint32_t pathPtr, uint32_t perm, uint32_t a
         return NAND_RESULT_INVALID;
     }
 
-    if (PathExists(hostPath)) {
-        if (IsDirectory(hostPath)) {
-            return NAND_RESULT_OK; // Already exists
-        }
-        return NAND_RESULT_EXISTS;
-    }
-    
+    if (PathExists(hostPath)) return NAND_RESULT_EXISTS;
+
     if (CreateDirectoryPath(hostPath)) {
         return NAND_RESULT_OK;
     }
@@ -397,8 +323,8 @@ extern "C" int32_t NANDMove_HLE(uint32_t srcPathPtr, uint32_t dstPathPtr) {
     static std::mutex moveMutex;
     std::lock_guard<std::mutex> lock(moveMutex);
 
-    const char* srcPath = srcPathPtr ? (const char*)Memory::GetPointer(srcPathPtr) : nullptr;
-    const char* dstPath = dstPathPtr ? (const char*)Memory::GetPointer(dstPathPtr) : nullptr;
+    const char* srcPath = ReadGuestNandPath(srcPathPtr);
+    const char* dstPath = ReadGuestNandPath(dstPathPtr);
     
     if (!srcPath || !dstPath) {
         return NAND_RESULT_INVALID;
@@ -422,6 +348,7 @@ extern "C" int32_t NANDMove_HLE(uint32_t srcPathPtr, uint32_t dstPathPtr) {
     if (!IsDirectory(dstDirectoryHost)) {
         return NAND_RESULT_NOEXISTS;
     }
+    if (IsHostPathOpen(srcHost)) return NAND_RESULT_OPENFD;
     if (PathExists(dstHost)) {
         return NAND_RESULT_EXISTS;
     }
@@ -544,7 +471,7 @@ extern "C" int32_t NANDMove_HLE(uint32_t srcPathPtr, uint32_t dstPathPtr) {
 PPC_NATIVE_OVERRIDE(NANDMove, NANDMove_HLE, int32_t, (uint32_t srcPathPtr, uint32_t dstPathPtr), (srcPathPtr, dstPathPtr));
 
 extern "C" int32_t NANDGetStatus_HLE(uint32_t pathPtr, uint32_t outStatusPtr) {
-    const char* path = pathPtr ? (const char*)Memory::GetPointer(pathPtr) : nullptr;
+    const char* path = ReadGuestNandPath(pathPtr);
     if (!path || !outStatusPtr) {
         return NAND_RESULT_INVALID;
     }
@@ -555,18 +482,18 @@ extern "C" int32_t NANDGetStatus_HLE(uint32_t pathPtr, uint32_t outStatusPtr) {
         return NAND_RESULT_NOEXISTS;
     }
     
-    // NANDStatus structure - fill with fake values
-    // This is typically used to check permissions and file type
-    Memory::Write32(outStatusPtr, 0);      // Magic/type
-    Memory::Write32(outStatusPtr + 4, 0);  // Permissions  
+    if (!Memory::Contains(outStatusPtr, 8)) return NAND_RESULT_INVALID;
+    // pack the same read/write access for owner, group and others as isfs getattr.
+    Memory::Write32(outStatusPtr, 0);
+    Memory::Write32(outStatusPtr + 4, 0x3f);
     
     return NAND_RESULT_OK;
 }
 PPC_NATIVE_OVERRIDE(NANDGetStatus, NANDGetStatus_HLE, int32_t, (uint32_t pathPtr, uint32_t outStatusPtr), (pathPtr, outStatusPtr));
 
 extern "C" int32_t NANDGetType_HLE(uint32_t pathPtr, uint32_t outTypePtr) {
-    const char* path = pathPtr ? (const char*)Memory::GetPointer(pathPtr) : nullptr;
-    if (!path || !outTypePtr) {
+    const char* path = ReadGuestNandPath(pathPtr);
+    if (!path || !outTypePtr || !Memory::Contains(outTypePtr, 1)) {
         return NAND_RESULT_INVALID;
     }
     

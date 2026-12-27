@@ -19,74 +19,31 @@
 #include <utility>
 
 
+// type 0 transfers raw single bits, including signaling nans. only stores flush denormals.
 inline uint32_t PpcLoadPsqFloatBitsInline(uint32_t value)
 {
-    const uint32_t magnitude = value & 0x7FFFFFFFu;
-    if (magnitude > 0x7F800000u)
-        return value | 0x00400000u;
+    return value;
+}
+
+inline uint64_t PpcLoadPairPsqFloatBitsPackedInline(uint64_t value)
+{
     return value;
 }
 
 inline uint32_t PpcStorePsqFloatBitsInline(uint32_t value)
 {
-    const uint32_t magnitude = value & 0x7FFFFFFFu;
-    if (magnitude < 0x00800000u)
-        return value & 0x80000000u;
-    if (magnitude > 0x7F800000u)
-        return value | 0x00400000u;
-    return value;
-}
-
-
-#if defined(__x86_64__)
-// Quiet signaling NaNs without converting the payload or flushing subnormals.
-inline __m128i PpcLoadPairPsqFloatBitsLanesInline(__m128i lanes)
-{
-#if defined(__AVX512VL__) && defined(__AVX512DQ__)
-    const __mmask8 signaling = _mm_fpclass_ps_mask(_mm_castsi128_ps(lanes), 0x80);
-    return _mm_mask_or_epi32(lanes, signaling, lanes, _mm_set1_epi32(0x00400000));
-#else
-    const __m128i magnitude = _mm_and_si128(lanes, _mm_set1_epi32(0x7FFFFFFF));
-    const __m128i nanMask = _mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x7F800000));
-    return _mm_or_si128(lanes, _mm_and_si128(nanMask, _mm_set1_epi32(0x00400000)));
-#endif
-}
-
-#endif
-
-inline uint64_t PpcLoadPairPsqFloatBitsPackedInline(uint64_t value)
-{
-#if defined(__x86_64__)
-    const __m128i lanes = _mm_cvtsi64_si128(static_cast<long long>(value));
-    const __m128i result = PpcLoadPairPsqFloatBitsLanesInline(lanes);
-    return static_cast<uint64_t>(_mm_cvtsi128_si64(result));
-#elif defined(__aarch64__)
-    // Equivalent to applying PpcLoadPsqFloatBitsInline to each 32-bit lane: the
-    // x86 body above only ever acts on these same two lanes (the upper 64 bits
-    // _mm_cvtsi64_si128 zero-fills never survive the final truncating extract).
-    const uint32_t lo = PpcLoadPsqFloatBitsInline(static_cast<uint32_t>(value));
-    const uint32_t hi = PpcLoadPsqFloatBitsInline(static_cast<uint32_t>(value >> 32));
-    return (static_cast<uint64_t>(hi) << 32) | lo;
-#endif
+    return (value & 0x7F800000u) == 0 ? value & 0x80000000u : value;
 }
 
 #if defined(__x86_64__)
-template <bool Quiet = false>
 inline __m128i PpcStorePairPsqFloatBitsLanesInline(__m128i lanes)
 {
 #if defined(__AVX512VL__)
     const __mmask8 tiny = _mm_testn_epi32_mask(lanes, _mm_set1_epi32(0x7F800000));
-    if constexpr (!Quiet) {
-        lanes = PpcLoadPairPsqFloatBitsLanesInline(lanes);
-    }
     return _mm_mask_and_epi32(lanes, tiny, lanes, _mm_set1_epi32(static_cast<int>(0x80000000u)));
 #else
     const __m128i magnitude = _mm_and_si128(lanes, _mm_set1_epi32(0x7FFFFFFF));
     const __m128i subnormalMask = _mm_cmplt_epi32(magnitude, _mm_set1_epi32(0x00800000));
-    if constexpr (!Quiet) {
-        const __m128i nanMask = _mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x7F800000));
-        lanes = _mm_or_si128(lanes, _mm_and_si128(nanMask, _mm_set1_epi32(0x00400000)));
-    }
     return _mm_andnot_si128(_mm_and_si128(subnormalMask, magnitude), lanes);
 #endif
 }
@@ -98,8 +55,6 @@ inline uint64_t PpcStorePairPsqFloatBitsPackedInline(uint64_t value)
     const __m128i lanes = _mm_cvtsi64_si128(static_cast<long long>(value));
     return static_cast<uint64_t>(_mm_cvtsi128_si64(PpcStorePairPsqFloatBitsLanesInline(lanes)));
 #elif defined(__aarch64__)
-    // Equivalent to applying PpcStorePsqFloatBitsInline to each 32-bit lane;
-    // same reasoning as the load-side port above.
     const uint32_t lo = PpcStorePsqFloatBitsInline(static_cast<uint32_t>(value));
     const uint32_t hi = PpcStorePsqFloatBitsInline(static_cast<uint32_t>(value >> 32));
     return (static_cast<uint64_t>(hi) << 32) | lo;
@@ -124,8 +79,7 @@ inline double PpcLoadPairPsqFloatFromHostInline(const uint8_t* host)
 {
 #if defined(__x86_64__)
     const __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(host));
-    return PpcM128ToPsInline(_mm_castsi128_ps(
-        PpcLoadPairPsqFloatBitsLanesInline(PpcPsqSwapPairBytesInline(raw))));
+    return PpcM128ToPsInline(_mm_castsi128_ps(PpcPsqSwapPairBytesInline(raw)));
 #elif defined(__aarch64__)
     // The x86 path's full 8-byte pshufb reversal plus a same-endian load is,
     // taken together, exactly a 64-bit byteswap of a plain little-endian load:
@@ -147,10 +101,8 @@ inline void PpcStorePairPsqFloatToHostInline(uint8_t* host, double value)
         _mm_castps_si128(PpcPsToM128Inline(value)));
     _mm_storel_epi64(reinterpret_cast<__m128i*>(host), PpcPsqSwapPairBytesInline(lanes));
 #elif defined(__aarch64__)
-    // Inverse of the load path above: bswap64 is its own inverse, so applying
-    // it to the quieted packed value reproduces the on-disk big-endian bytes.
-    const uint64_t quieted = PpcStorePairPsqFloatBitsPackedInline(PpcBitCastToU64Inline(value));
-    const uint64_t swapped = __builtin_bswap64(quieted);
+    const uint64_t bits = PpcStorePairPsqFloatBitsPackedInline(PpcBitCastToU64Inline(value));
+    const uint64_t swapped = __builtin_bswap64(bits);
     std::memcpy(host, &swapped, sizeof(swapped));
 #endif
 }
@@ -170,14 +122,14 @@ inline SignedType PpcScaleAndClampPsqInline(float value, uint32_t scale)
     constexpr float kMin = static_cast<float>(std::numeric_limits<SignedType>::min());
     constexpr float kMax = static_cast<float>(std::numeric_limits<SignedType>::max());
     const float scaled = scale == 0u ? value : value * PpcPsqScaleFactorInline<false>(scale);
-    // Per IBM Gekko Manual §2.3.4, NaN saturates positively to the integer max.
     if (scaled <= kMin)
     {
         return std::numeric_limits<SignedType>::min();
     }
     if (!(scaled < kMax))
     {
-        return std::numeric_limits<SignedType>::max();
+        // broadway uses the input sign for nan saturation.
+        return std::signbit(value) ? std::numeric_limits<SignedType>::min() : std::numeric_limits<SignedType>::max();
     }
     return static_cast<SignedType>(scaled);
 }
@@ -491,29 +443,21 @@ inline void PpcStorePairPsqFloatFastInline(uint32_t addr, double value)
 
 inline uint8_t PpcQuantizePsqU8Scale0Inline(float value)
 {
-    // Per IBM Gekko Manual §2.3.4, NaN saturates positively to 255 for U8.
-    if (value <= 0.0f)
-    {
-        return 0;
-    }
-    if (!(value < 255.0f))
-    {
-        return 255;
-    }
-    return static_cast<uint8_t>(value);
+    return PpcScaleAndClampPsqInline<uint8_t>(value, 0u);
 }
 
-// GQR U8 scale 0 is the hot pixel-output path (e.g. THP IDCT Y/U/V stores).
-// Quantize both lanes branchlessly in one vector; MINPS with 255 as the second
-// operand maps NaN lanes to 255 before MAXPS clamps negative values to 0,
-// matching PpcQuantizePsqU8Scale0Inline and IBM Gekko §2.3.4.
 #if defined(__x86_64__)
-// Native lanes 0 (ps1) and 1 (ps0), each already an integer in [0, 255].
+inline __m128i PpcQuantizePairPsqU8LanesInline(__m128 scaled)
+{
+    // minps caps both nan signs. clear negative lanes by sign bit, including negative nans.
+    const __m128 capped = _mm_min_ps(scaled, _mm_set1_ps(255.0f));
+    const __m128i negative = _mm_srai_epi32(_mm_castps_si128(scaled), 31);
+    return _mm_cvttps_epi32(_mm_andnot_ps(_mm_castsi128_ps(negative), capped));
+}
+
 inline __m128i PpcQuantizePairPsqU8Scale0LanesInline(double value)
 {
-    const __m128 capped = _mm_min_ps(PpcPsToM128Inline(value), _mm_set1_ps(255.0f));
-    const __m128 clamped = _mm_max_ps(capped, _mm_setzero_ps());
-    return _mm_cvttps_epi32(clamped);
+    return PpcQuantizePairPsqU8LanesInline(PpcPsToM128Inline(value));
 }
 
 // Stores U8-quantized lanes in guest order: byte 0 is ps0 (lane 1), byte 1 is ps1 (lane 0). The lanes are already
@@ -595,30 +539,14 @@ MKW_PPC_FORCE_INLINE void PpcStorePairPsqU8Scale0ResolvedInline(
 
 inline uint8_t PpcQuantizePsqU8Scale61Inline(float value)
 {
-    const float scaled = value * 0.125f;
-    if (!(scaled > 0.0f))
-    {
-        return 0;
-    }
-    if (scaled >= 255.0f)
-    {
-        return 255;
-    }
-    return static_cast<uint8_t>(scaled);
+    return PpcScaleAndClampPsqInline<uint8_t>(value, 61u);
 }
 
-// GQR U8 scale 61 is common in paired stores. Quantize both payload lanes as
-// one native vector so the normal finite path does not branch once per lane.
-// MAXPS with zero as the second operand also maps either NaN lane to zero,
-// matching PpcQuantizePsqU8Scale61Inline's !(scaled > 0) rule.
 #if defined(__x86_64__)
-// Native lanes 0 (ps1) and 1 (ps0), each already an integer in [0, 255].
 inline __m128i PpcQuantizePairPsqU8Scale61LanesInline(double value)
 {
     const __m128 scaled = _mm_mul_ps(PpcPsToM128Inline(value), _mm_set1_ps(0.125f));
-    const __m128 nonNegative = _mm_max_ps(scaled, _mm_setzero_ps());
-    const __m128 clamped = _mm_min_ps(nonNegative, _mm_set1_ps(255.0f));
-    return _mm_cvttps_epi32(clamped);
+    return PpcQuantizePairPsqU8LanesInline(scaled);
 }
 #endif
 
@@ -632,10 +560,6 @@ inline uint16_t PpcQuantizePairPsqU8Scale61PackedInline(double value)
     // therefore produces the guest-order numeric value (ps0 << 8) | ps1.
     return static_cast<uint16_t>(_mm_cvtsi128_si32(lanes8));
 #elif defined(__aarch64__)
-    // Equivalent to two calls of the already-portable scalar quantizer above
-    // (its own !(scaled > 0) rule maps NaN to 0, matching what MAXPS-with-zero
-    // does on the x86 path per the comment there), packed the same way the
-    // fallback path just below already does for the non-SIMD case.
     PPC_FPR fpr{};
     fpr.d = value;
     const uint8_t q0 = PpcQuantizePsqU8Scale61Inline(fpr.paired.ps0);
@@ -733,7 +657,6 @@ inline void PpcStorePairPsqQuantizedFastInline(uint32_t addr, double value, uint
 
 inline uint32_t PpcStoreSinglePsqFloatBitsInline(double value)
 {
-    // W=1 applies the same quieting and signed flush as the first lane of W=0.
     return PpcStorePsqFloatBitsInline(PpcBitCastToU32Inline(PpcGetPs0Inline(value)));
 }
 
@@ -989,12 +912,12 @@ inline void PpcStorePairPsqFloatStackInline(uint32_t addr, double value)
 inline uint64_t PpcScalarPairPsqFloatStoreBytesInline(double scalar)
 {
 #if defined(__x86_64__)
-    const __m128 single = _mm_set_ss(static_cast<float>(scalar));
+    const __m128 single = _mm_set_ss(PpcNarrowPairedOperandInline(scalar));
     const __m128i lanes = PpcStorePairPsqFloatBitsLanesInline(_mm_castps_si128(single));
     const __m128i order = _mm_setr_epi8(3, 2, 1, 0, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     return static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_shuffle_epi8(lanes, order)));
 #else
-    const uint32_t lane = PpcStorePsqFloatBitsInline(PpcBitCastToU32Inline(static_cast<float>(scalar)));
+    const uint32_t lane = PpcStorePsqFloatBitsInline(PpcBitCastToU32Inline(PpcNarrowPairedOperandInline(scalar)));
     const uint64_t word = __builtin_bswap32(lane);
     return (word << 32) | word;
 #endif
@@ -1045,6 +968,12 @@ MKW_PPC_FORCE_INLINE void PpcSaveStackFprsInline(uint8_t* doubles, uint8_t* pair
     {
         const __m128i highPairs = _mm_shuffle_epi8(lanes, _mm_setr_epi8(11, 10, 9, 8, 11, 10, 9, 8, 15, 14, 13, 12, 15, 14, 13, 12));
         std::memcpy(paired + 2, &highPairs, (Count - 2) * sizeof(uint64_t));
+    }
+    // cvtpd2ps quiets signaling nans. recover their original payloads.
+    if (_mm_movemask_ps(_mm_cmpunord_ps(singles, singles)) != 0) [[unlikely]] {
+        for (size_t i = 0; i < Count; ++i)
+            if (std::isnan(values[i]))
+                paired[i] = PpcScalarPairPsqFloatStoreBytesInline(values[i]);
     }
 #else
     for (size_t i = 0; i < Count; ++i)
@@ -1552,7 +1481,7 @@ MKW_PPC_FORCE_INLINE void PpcStoreQuietPairPsqFloatInline(uint32_t addr, PpcPair
 {
     if (uint8_t* host = MemoryInline::ResolvePsqPairHostD<D>(addr)) [[likely]] {
 #if defined(__x86_64__)
-        const __m128i lanes = PpcStorePairPsqFloatBitsLanesInline<true>(_mm_castps_si128(value));
+        const __m128i lanes = PpcStorePairPsqFloatBitsLanesInline(_mm_castps_si128(value));
         _mm_storel_epi64(reinterpret_cast<__m128i*>(host), PpcPsqSwapPairBytesInline(lanes));
 #elif defined(__aarch64__)
         const uint32x2_t bits = vreinterpret_u32_f32(value);

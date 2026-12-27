@@ -36,11 +36,6 @@ public static class PpcFloatCallSemantics
             return false;
         }
 
-        if (target.Equals("PPC_Fres", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
         return target.StartsWith("PPC_Ps", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_LoadPairedSingle", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_PsqSt", StringComparison.OrdinalIgnoreCase);
@@ -61,6 +56,7 @@ public static class PpcFloatCallSemantics
     public static bool IsScalarFloatConsumerTarget(string target)
     {
         return target.Equals("PPC_Fctiwz", StringComparison.OrdinalIgnoreCase) ||
+               target.Equals("PPC_Fres", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_Fsqrt", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_Frsqrte", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_Fsel", StringComparison.OrdinalIgnoreCase) ||

@@ -1,5 +1,6 @@
 #include "audio_backend.h"
 #include "audio_dma_clock.h"
+#include "hle/audio/ai_dma.h"
 #include <SDL3/SDL_init.h>
 
 #include <iostream>
@@ -15,11 +16,14 @@ int streams = 0;
 int opens = 0;
 bool failInit = false;
 bool failOpen = false;
+bool failFormat = false;
 bool failResume = false;
 bool failGain = false;
 float gain = 1.0f;
 float speed = 1.0f;
 int queuedBytes = 0;
+int availableBytes = 0;
+int inputRate = 0;
 int pushed = 0;
 
 void Require(bool condition, const char* message) {
@@ -41,11 +45,13 @@ extern "C" SDL_AudioStream* SDL_OpenAudioDeviceStream(
     ++opens;
     Require(references == 2 && spec->channels == 2, "stream must own an audio reference");
     if (failOpen) return nullptr;
+    inputRate = spec->freq;
     ++streams;
     return new SDL_AudioStream{opens};
 }
 extern "C" void SDL_DestroyAudioStream(SDL_AudioStream* stream) {
     Require(stream && streams == 1, "stream destroyed twice");
+    queuedBytes = availableBytes = 0;
     --streams;
     delete stream;
 }
@@ -58,6 +64,17 @@ extern "C" bool SDL_SetAudioStreamFrequencyRatio(SDL_AudioStream*, float ratio) 
     speed = ratio;
     return true;
 }
+extern "C" bool SDL_SetAudioStreamFormat(SDL_AudioStream*, const SDL_AudioSpec* input, const SDL_AudioSpec* output) {
+    Require(input && input->format == SDL_AUDIO_S16LE && input->channels == 2 && !output, "changed playback format");
+    if (failFormat) return false;
+    inputRate = input->freq;
+    return true;
+}
+extern "C" bool SDL_GetAudioStreamFormat(SDL_AudioStream*, SDL_AudioSpec*, SDL_AudioSpec* output) {
+    *output = {SDL_AUDIO_F32LE, 2, 48000};
+    return true;
+}
+extern "C" int SDL_GetAudioStreamAvailable(SDL_AudioStream*) { return availableBytes; }
 extern "C" int SDL_GetAudioStreamQueued(SDL_AudioStream*) { return queuedBytes; }
 extern "C" bool SDL_PutAudioStreamData(SDL_AudioStream*, const void*, int) { ++pushed; return true; }
 
@@ -66,18 +83,157 @@ static void TestOutputDrift(AudioBackend& audio) {
     double bytes = 0;
     for (int i = 0; i < 60000; ++i) {
         queuedBytes = static_cast<int>(bytes);
+        availableBytes = 3 * queuedBytes; // 32 khz s16 to 48 khz f32
         Require(audio.PushSamplesLE16(block, 192), "failed to submit audio");
         Require(speed >= 1.0f && speed <= 1.003f, "excessive clock correction");
         bytes += sizeof(block) * (1.0 - 0.999 * speed);
     }
     Require(pushed == 60000 && speed > 1.0f && bytes < 12800, "device drift caused audio loss");
-    queuedBytes = 0;
+    queuedBytes = availableBytes = 0;
     for (int i = 0; i < 100; ++i) audio.PushSamplesLE16(block, 192);
     Require(speed == 1.0f, "normal playback stayed accelerated");
 }
 
-static void TestFrameSpacedDma() {
-    constexpr double block = 0.003;
+static void TestLongTransfer(AudioBackend& audio) {
+    uint8_t block[16000]{}; // 125 ms of stereo at 32 khz
+    const int before = pushed;
+    queuedBytes = 0;
+    Require(audio.PushWiiAiSamplesBE16(block, sizeof(block)) && pushed == before + 1,
+            "an empty queue dropped a long dma transfer");
+    queuedBytes = sizeof(block);
+    availableBytes = -1;
+    Require(audio.PushWiiAiSamplesBE16(block, 32) && pushed == before + 1,
+            "audio accumulated behind a long dma transfer");
+    queuedBytes = 4;
+    availableBytes = 8;
+    Require(audio.PushWiiAiSamplesBE16(block, sizeof(block)) && pushed == before + 1,
+            "a long dma transfer bypassed backpressure");
+    availableBytes = 0;
+    Require(audio.PushWiiAiSamplesBE16(block, sizeof(block)) && pushed == before + 2,
+            "resampler padding blocked the next transfer");
+}
+
+static void TestRateSwitch(AudioBackend& audio) {
+    const int opened = opens;
+    const int before = pushed;
+    uint8_t block[3840]{};
+    queuedBytes = 14080; // 110 ms at 32 khz
+    availableBytes = 42240;
+    Require(audio.Init(48000, 2) && inputRate == 48000 && opens == opened && queuedBytes == 14080,
+            "rate increase discarded the queued stream");
+    Require(audio.PushWiiAiSamplesBE16(block, sizeof(block)) && pushed == before,
+            "rate increase admitted more than 120 ms");
+    queuedBytes = 19200; // 100 ms at 48 khz
+    availableBytes = 38400;
+    Require(audio.Init(32000, 2) && inputRate == 32000 && opens == opened && queuedBytes == 19200,
+            "rate decrease discarded the queued stream");
+    Require(audio.PushWiiAiSamplesBE16(block, 2560) && pushed == before + 1,
+            "rate decrease dropped a block that fit");
+    queuedBytes = availableBytes = 0;
+}
+
+static void TestDmaRegisters() {
+    AIDma dma;
+    Require(AIDma::InitialControl(0x17) == 0x62, "ai init did not preserve the stream rate and reset playback");
+    dma.Configure(0xd012345fu, 0x10019fu);
+    Require(dma.programmed.startAddr == 0x10123440u && dma.programmed.length == 384, "dma ignored register masks");
+    Require(!dma.Poll(3000, false, false) && dma.BytesLeft() == 0, "dma advanced before enable");
+    dma.Start();
+    Require(dma.BytesLeft() == 352, "initial burst count was not zero-based");
+    Require(!dma.Poll(0, false, false), "dma interrupted synchronously at enable");
+    const auto initial = dma.Poll(249, false, false);
+    Require(initial && initial->length == 0 && dma.BytesLeft() == 352, "initial interrupt consumed samples");
+    Require(!dma.Poll(1, false, false) && dma.BytesLeft() == 320, "first burst did not complete");
+    Require(!dma.Poll(2500, false, false) && dma.BytesLeft() == 0, "last burst never reached zero");
+    Require(dma.Poll(250, false, false) && dma.BytesLeft() == 352, "dma failed to reload");
+    Require(!dma.Poll(1500, false, false), "dma completed early");
+    dma.Stop();
+    Require(!dma.enabled && !dma.Poll(5000, false, false), "disabled dma kept running");
+    dma.SetControl(0x02);
+    Require(dma.BytesLeft() == 160, "stopping dma cleared the remaining burst count");
+    dma.Start();
+    Require(dma.BytesLeft() == 352, "restarting dma did not reload the transfer");
+    Require(dma.Poll(1000, false, false) && dma.BytesLeft() == 160, "restart retained stale progress");
+    Require(dma.Poll(1000, false, false).has_value(), "48 kHz dma used the wrong period");
+    Require(!dma.Poll(1000, false, false), "dma completed before rate switch");
+    dma.SetControl(0x42);
+    Require(dma.BytesLeft() == 160, "rate switch changed the number of frames in flight");
+    Require(dma.Poll(1500, false, false).has_value(), "48 to 32 kHz switch lost dma progress");
+    Require(!dma.Poll(1500, false, false), "dma completed before reverse rate switch");
+    dma.SetControl(0);
+    Require(dma.BytesLeft() == 160 && dma.Poll(1000, false, false), "32 to 48 kHz switch lost dma progress");
+    dma.Advance(2000, false, false);
+    Require(dma.BytesLeft() == 352, "register poll did not reload silently");
+    dma.Configure(0x80002001u, 32);
+    Require(dma.Poll(0, false, false) && !dma.Poll(0, false, false), "register poll lost or repeated a callback");
+    dma.Start();
+    Require(dma.programmed.startAddr == 0x2000 && dma.BytesLeft() == 352, "write replaced the active transfer");
+    const auto old = dma.Poll(2000, false, false);
+    Require(old && old->startAddr == 0x10123440u && old->length == 384, "dma submitted the wrong buffer");
+    Require(dma.BytesLeft() == 0, "single-burst dma count underflowed");
+    dma.Configure(0x80002000u, 31);
+    const auto last = dma.Poll(2167, false, false);
+    Require(last && last->startAddr == 0x2000 && last->length == 32, "short write cancelled the last burst");
+    Require(!dma.Poll(3000, false, false) && dma.BytesLeft() == 0, "short dma wrapped to a full block");
+    dma.Configure(0x3000, 384);
+    Require(!dma.Poll(1999, false, false) && dma.Poll(1, false, false),
+            "time without a buffer advanced the next transfer");
+}
+
+static void TestPendingDmaRate() {
+    AIDma dma;
+    dma.Start();
+    const auto startup = dma.Poll(1, false, false);
+    Require(startup && !startup->length && dma.TakeInterrupt(false), "empty startup lost its load interrupt");
+    dma.Configure(0x1000, 384);
+    dma.Advance(3000, false, false);
+    dma.SetControl(0);
+    const auto first = dma.Poll(0, false, false);
+    const auto second = dma.Poll(2000, false, false);
+    Require(first && first->sampleRate == 32000 && second && second->sampleRate == 48000,
+            "rate switch retimed a completed dma block");
+}
+
+static void TestMaskedDma() {
+    AIDmaCallback callback;
+    Require(callback.Initialize(0x80003000) == 0x04000000, "ai init unmasked the wrong device");
+    callback.address = 0x80004000;
+    Require(!callback.Initialize(0) && callback.address == 0x80004000 && callback.stack == 0x80003000,
+            "repeated ai init changed the mask or callback");
+
+    AIDma dma;
+    dma.Configure(0x1000, 384);
+    dma.Start();
+    Require(dma.Poll(250, false, false) && !dma.TakeInterrupt(true), "masked startup interrupt escaped");
+    dma.Configure(0x2000, 384);
+    const auto first = dma.Poll(2750, false, false);
+    Require(first && first->startAddr == 0x1000 && !dma.TakeInterrupt(true), "masked dma stopped or interrupted");
+    const auto second = dma.Poll(3250, false, false);
+    Require(second && second->startAddr == 0x2000 && dma.BytesLeft() == 320 && !dma.TakeInterrupt(true),
+            "masked dma failed to reload");
+    Require(dma.TakeInterrupt(false) && !dma.TakeInterrupt(false), "unmask lost or duplicated the pending interrupt");
+    dma.Poll(2750, false, false);
+    dma.Stop();
+    Require(!dma.TakeInterrupt(false), "stopped dma kept a pending interrupt");
+}
+
+static void TestNestedDmaPoll() {
+    AIDma dma;
+    dma.Configure(0x1000, 384);
+    dma.Start();
+    const auto initial = dma.Poll(6000, false, false);
+    Require(initial && initial->length == 0, "late startup skipped the initial interrupt");
+    Require(!dma.Poll(0, false, true), "nested poll entered the next callback");
+    dma.Configure(0x2000, 384);
+    const auto first = dma.Poll(0, false, false);
+    Require(first && first->startAddr == 0x1000, "reprogramming changed the playing buffer");
+    dma.Configure(0x3000, 384);
+    const auto second = dma.Poll(0, false, false);
+    Require(second && second->startAddr == 0x2000, "nested poll reloaded the previous buffer");
+}
+
+static void TestFrameSpacedDma(unsigned blockUs) {
+    const double block = blockUs / 1'000'000.0;
     for (unsigned interval : {20'000u, 33'333u, 40'000u}) {
         for (bool mixing : {false, true}) {
             AudioDmaClock clock;
@@ -87,8 +243,8 @@ static void TestFrameSpacedDma() {
                 if (clock.Poll(interval, block, mixing)) ++blocks;
                 while (clock.Poll(0, block, mixing)) ++blocks;
                 const unsigned elapsed = frame * interval;
-                Require(blocks * 3000 <= elapsed, "dma ran ahead of the guest clock");
-                Require(elapsed - blocks * 3000 <= (mixing ? 6000u : 3000u), "frame-spaced dma fell behind");
+                Require(blocks * blockUs <= elapsed, "dma ran ahead of the guest clock");
+                Require(elapsed - blocks * blockUs <= blockUs * (mixing ? 2u : 1u), "frame-spaced dma fell behind");
             }
         }
     }
@@ -147,7 +303,11 @@ static void TestDmaCatchUp() {
 
 int main() {
     try {
-        TestFrameSpacedDma();
+        TestDmaRegisters();
+        TestPendingDmaRate();
+        TestMaskedDma();
+        TestNestedDmaPoll();
+        for (unsigned blockUs : {3'000u, 60'000u, 125'000u}) TestFrameSpacedDma(blockUs);
         TestDmaNotificationBacklog();
         TestDmaCatchUp();
         auto& audio = AudioBackend::Instance();
@@ -166,11 +326,14 @@ int main() {
         failOpen = false;
         Require(audio.Init(32000, 2), "initial stream failed");
         TestOutputDrift(audio);
+        TestLongTransfer(audio);
+        TestRateSwitch(audio);
         const int initialized = initCalls;
         const int opened = opens;
         Require(audio.Init(32000, 2) && opens == opened, "same format reopened stream");
-        Require(audio.Init(48000, 2) && initCalls == initialized && streams == 1,
-                "format replacement acquired another subsystem reference");
+        failFormat = true;
+        Require(audio.Init(48000, 2) && initCalls == initialized && streams == 1 && opens == opened + 1,
+                "failed format change did not reopen the stream");
         failOpen = true;
         Require(!audio.Init(32000, 2) && streams == 0, "failed replacement retained a stream");
         Require(!audio.PushSamplesLE16(samples, 2), "failed replacement stayed ready");
@@ -184,6 +347,7 @@ int main() {
             Require(audio.Init(48000, 2) && initCalls == initialized,
                     "retry lost or duplicated subsystem ownership");
         }
+        failFormat = false;
         audio.SetMasterVolume(0.25f);
         audio.SetSilenced(true);
         Require(gain == 0.0f && audio.Init(32000, 2) && gain == 0.0f,

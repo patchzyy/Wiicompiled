@@ -55,6 +55,7 @@ public class ScalarPairedBoundaryCodeGenTests
     [InlineData("PPC_Fmuls", 2)]
     [InlineData("PPC_Fdivs", 2)]
     [InlineData("PPC_Fsqrt", 1)]
+    [InlineData("PPC_Fres", 1)]
     [InlineData("PPC_Frsqrte", 1)]
     [InlineData("PPC_Fmadd", 3)]
     [InlineData("PPC_Fmsub", 3)]
@@ -191,6 +192,16 @@ public class ScalarPairedBoundaryCodeGenTests
             "PPC_PsNegInline(PPC_PsFromScalarInline(7))",
             code,
             StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PairedMoveReplicatesSingleLoad()
+    {
+        var code = Emit(
+            new IrLoad("f1", new IrAddress("r3", 0), 4),
+            new IrCall("f2", "PPC_PsMr", new[] { IrValue.Register("f1") }));
+
+        Assert.Contains("PpcSetPairedFprInline(f2, PPC_PsFromScalarInline(f1.d));", code, StringComparison.Ordinal);
     }
 
     [Fact]

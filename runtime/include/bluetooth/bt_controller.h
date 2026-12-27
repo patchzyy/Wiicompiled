@@ -41,6 +41,8 @@ public:
     // Output report from the game (report id first, no HID header).
     virtual void SendOutputReport(size_t slot, const uint8_t* report, size_t size) = 0;
     virtual void OnLinkStateChanged(size_t slot, LinkState state) = 0;
+    // virtual remotes follow the negotiated interval. physical devices supply their own timing.
+    virtual void OnSniffInterval(size_t, uint16_t) {}
     // The game ended a working connection; a real remote powers off here.
     virtual void OnGuestDisconnect(size_t slot) = 0;
     // The game is searching for remotes (its 1+2 / reconnect screens).
@@ -88,6 +90,8 @@ public:
     // Used by RemoteLink.
     void QueueEvent(std::vector<uint8_t> event);
     void QueueAcl(uint16_t handle, const std::vector<uint8_t>& l2capFrame);
+    void DiscardAcl(uint16_t handle, uint16_t cid = 0);
+    void CompleteDisconnection(size_t slot, uint8_t reason);
     RemoteHost& Host() { return m_host; }
     uint32_t PageTimeoutUs() const { return static_cast<uint32_t>(m_pageTimeoutSlots) * 625u; }
 
@@ -106,6 +110,11 @@ private:
     struct Reassembly {
         std::vector<uint8_t> frame;
         size_t expected = 0;
+    };
+    struct LinkPolicy {
+        uint16_t settings = 0;
+        uint8_t role = 0;
+        bool sniff = false;
     };
     // A reply the controller sends after a delay (page / name request timeouts).
     struct PendingEvent {
@@ -142,6 +151,8 @@ private:
     bool m_hostInquiryNotified = false;
     std::vector<StoredKey> m_storedKeys;
     std::array<std::unique_ptr<RemoteLink>, kRemoteSlots> m_links;
+    uint16_t m_defaultPolicy = 0;
+    std::array<LinkPolicy, kRemoteSlots> m_linkPolicy{};
     std::array<uint16_t, kRemoteSlots> m_completedPackets{};
     std::array<Reassembly, kRemoteSlots> m_reassembly;
     std::array<bool, kRemoteSlots> m_authPending{};

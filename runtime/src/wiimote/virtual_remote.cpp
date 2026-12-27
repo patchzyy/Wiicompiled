@@ -12,6 +12,8 @@ namespace VirtualDetail {
 constexpr uint8_t kAttached = 0x02;
 constexpr uint8_t kSpeaker = 0x04;
 constexpr uint8_t kCamera = 0x08;
+constexpr uint8_t kCameraData = 0x37;
+constexpr uint8_t kBasic = 1, kExtended = 3, kFull = 5;
 
 // wpad checks the sum and falls back to the second copy.
 void Calibration(uint8_t* dst, std::initializer_list<uint8_t> data, bool extension = false) {
@@ -47,37 +49,50 @@ void FullIr(uint8_t* out, const uint8_t* ir) {
     out[8] = (ir[2] & 15) * 17;
 }
 
+bool ValidMode(uint8_t mode) {
+    return (mode >= 0x30 && mode <= 0x37) || (mode >= 0x3D && mode <= 0x3F);
+}
+
 bool HasIr(uint8_t mode) {
     return mode == 0x33 || mode == 0x36 || mode == 0x37 || mode == 0x3E || mode == 0x3F;
 }
 
-void WriteIr(std::vector<uint8_t>& report, IrPointer pointer) {
+void EncodeIr(std::array<uint8_t, 256>& camera, bool enabled, IrPointer pointer) {
+    auto* data = camera.data() + kCameraData;
+    std::fill_n(data, 36, 0xFF);
+    if (!enabled || camera[0x30] != 0x08 || pointer.x < 0) return;
     std::array<uint8_t, 12> dots;
     dots.fill(0xFF);
-    if (pointer.x >= 0) {
-        for (int i = 0; i < 2; ++i) {
-            const int light = pointer.x + (i ? 84 : -84);
-            dots[i*3] = static_cast<uint8_t>(light);
-            dots[i*3+1] = static_cast<uint8_t>(pointer.y);
-            dots[i*3+2] = static_cast<uint8_t>(((pointer.y >> 8) << 6) | ((light >> 8) << 4) | 3);
-        }
+    for (int i = 0; i < 2; ++i) {
+        const int light = pointer.x + (i ? 84 : -84);
+        if (light < 0 || light >= 1024 || pointer.y < 0 || pointer.y >= 768) continue;
+        dots[i*3] = static_cast<uint8_t>(light);
+        dots[i*3+1] = static_cast<uint8_t>(pointer.y);
+        dots[i*3+2] = static_cast<uint8_t>(((pointer.y >> 8) << 6) | ((light >> 8) << 4) | 3);
     }
+    // the camera chooses the format, the report id selects a slice
+    switch (camera[0x33]) {
+    case kBasic: BasicIr(data, dots.data()); break;
+    case kExtended: std::copy(dots.begin(), dots.end(), data); break;
+    case kFull:
+        FullIr(data, dots.data());
+        FullIr(data + 9, dots.data() + 3);
+        break;
+    }
+}
 
+void CopyIr(std::vector<uint8_t>& report, const uint8_t* data) {
     switch (report[0]) {
     case 0x33:
-        std::copy(dots.begin(), dots.end(), report.begin() + 6);
+        std::copy_n(data, 12, report.begin() + 6);
         break;
     case 0x36:
     case 0x37:
-        BasicIr(report.data() + (report[0] == 0x36 ? 3 : 6), dots.data());
+        std::copy_n(data, 10, report.begin() + (report[0] == 0x36 ? 3 : 6));
         break;
     case 0x3E:
     case 0x3F:
-        std::fill_n(report.begin() + 4, 18, 0xFF);
-        if (report[0] == 0x3E) {
-            FullIr(report.data() + 4, dots.data());
-            FullIr(report.data() + 13, dots.data() + 3);
-        }
+        std::copy_n(data + (report[0] == 0x3F ? 18 : 0), 18, report.begin() + 4);
         break;
     }
 }
@@ -113,17 +128,32 @@ bool ReportChanges::PopPending(std::vector<uint8_t>& report) {
     return true;
 }
 
+void MouseIrReports::ObserveOutput(const uint8_t* data, size_t size) {
+    if (size < 2) return;
+    if (data[0] == 0x13) m_cameraEnabled = (data[1] & 4) != 0;
+    if (!m_cameraEnabled || data[0] != 0x16 || size < 7) return;
+    const auto space = data[1] & 0x0C;
+    if ((space != 4 && space != 8) || (data[2] & 0xFE) != 0xB0) return;
+    const size_t length = data[5];
+    if (length > 16 || length > size - 6 || data[4] + length > m_camera.size()) return;
+    std::copy_n(data + 6, length, m_camera.begin() + data[4]);
+}
+
 uint8_t MouseIrReports::ReportFlags(uint8_t mode, uint8_t flags) {
+    if (!VirtualDetail::ValidMode(mode)) return flags;
     // a stationary remote can't detect mouse movement. request a stream, then filter it for the game.
-    *this = {};
+    m_first.clear();
+    m_changes = {};
     m_changesOnly = VirtualDetail::HasIr(mode) && !(flags & 4);
     return m_changesOnly ? flags | 4 : flags;
 }
 
 bool MouseIrReports::Apply(std::vector<uint8_t>& report, IrPointer pointer) {
-    if (report.empty() || !VirtualDetail::HasIr(report[0]) || report.size() < (report[0] == 0x33 ? 18 : 22))
+    using namespace VirtualDetail;
+    if (report.empty() || !HasIr(report[0]) || report.size() < (report[0] == 0x33 ? 18 : 22))
         return true;
-    VirtualDetail::WriteIr(report, pointer);
+    EncodeIr(m_camera, m_cameraEnabled, pointer);
+    CopyIr(report, m_camera.data() + kCameraData);
     if (!m_changesOnly) return true;
     if (report[0] == 0x3E || report[0] == 0x3F) {
         // either half can change. publish the pair together, including the unchanged half.
@@ -139,11 +169,18 @@ bool MouseIrReports::Apply(std::vector<uint8_t>& report, IrPointer pointer) {
     return m_changes.Accept(report);
 }
 
-void VirtualRemote::Reset(Extension extension) {
+VirtualRemote::VirtualRemote() {
     using namespace VirtualDetail;
-    *this = {};
     Calibration(m_eeprom.data(), {127, 93, 0x03, 128, 93, 128, 162, 0xB8, 127, 162});
     Calibration(m_eeprom.data() + 0x16, {128, 128, 128, 0, 154, 154, 154, 0, 0});
+}
+
+void VirtualRemote::Reset(Extension extension) {
+    using namespace VirtualDetail;
+    // a reconnect resets the protocol but keeps the remote's eeprom
+    const auto eeprom = m_eeprom;
+    *this = {};
+    m_eeprom = eeprom;
     if (extension == Extension::None) return;
 
     m_status = kAttached;
@@ -151,14 +188,38 @@ void VirtualRemote::Reset(Extension extension) {
     m_extension[0xFD] = 0x20;
     auto* cal = m_extension.data() + 0x20;
     if (extension == Extension::Nunchuk) {
-        Calibration(cal, {128, 128, 128, 0, 154, 154, 154, 0, 228, 28, 128, 228, 28, 128}, true);
+        Calibration(cal, {128, 128, 128, 0, kNunchukOneG, kNunchukOneG, kNunchukOneG, 0,
+                          228, 28, 128, 228, 28, 128}, true);
     } else {
         m_extension[0xFE] = m_extension[0xFF] = 1;
         Calibration(cal, {228, 28, 128, 228, 28, 128, 228, 28, 128, 228, 28, 128, 0, 0}, true);
     }
 }
 
-void VirtualRemote::Output(const uint8_t* data, size_t size) {
+void VirtualRemote::SetSniffInterval(uint16_t slots) {
+    // wud requests eight 625 us slots for 200 hz input
+    const auto interval = slots ? std::max(5'000u, slots * 625u) : kActiveIntervalUs;
+    if (m_nextUs) m_nextUs = m_nextUs - m_intervalUs + interval;
+    m_intervalUs = interval;
+}
+
+void VirtualRemote::UpdateInput(const RemoteInput& input) {
+    using namespace VirtualDetail;
+    const auto format = m_extension[0xFE];
+    if (m_extension[0xFF] == 1 && (format == 2 || format == 3)) {
+        // format 3 omits the byte containing the two low bits of each stick axis
+        auto next = std::copy_n(input.classicAnalog.begin(), format == 2 ? 5 : 4, m_extension.begin());
+        next = std::copy_n(input.classicAnalog.begin() + 5, 2, next);
+        next = std::copy_n(input.extension.begin() + 4, 2, next);
+        std::fill(next, m_extension.begin() + 9, 0);
+    } else {
+        std::copy(input.extension.begin(), input.extension.end(), m_extension.begin());
+        std::fill(m_extension.begin() + 6, m_extension.begin() + 9, 0);
+    }
+    EncodeIr(m_camera, (m_status & kCamera) != 0, input.pointer);
+}
+
+void VirtualRemote::Output(const uint8_t* data, size_t size, const RemoteInput& input) {
     using namespace VirtualDetail;
     if (size < 2) return;
     const uint8_t flags = data[1];
@@ -167,7 +228,7 @@ void VirtualRemote::Output(const uint8_t* data, size_t size) {
         m_status = (m_status & 0x0F) | (flags & 0xF0);
         break;
     case 0x12:
-        if (size < 3 || data[2] < 0x30 || (data[2] > 0x37 && data[2] < 0x3D) || data[2] > 0x3F) return;
+        if (size < 3 || !ValidMode(data[2])) return;
         m_mode = data[2];
         m_continuous = (flags & 4) != 0;
         m_nextUs = 0;
@@ -185,6 +246,7 @@ void VirtualRemote::Output(const uint8_t* data, size_t size) {
         return;
     case 0x16:
     case 0x17:
+        if (data[0] == 0x17) UpdateInput(input);
         Memory(data, size);
         return;
     case 0x19:
@@ -258,21 +320,26 @@ void VirtualRemote::Format(std::vector<uint8_t>& report, const RemoteInput& inpu
     report.assign({mode, hi, lo});
     if (mode == 0x3E || mode == 0x3F) {
         const bool second = mode == 0x3F;
-        const int z = input.accel[2] >> (second ? 0 : 4);
+        const int z = input.accel[2] >> (second ? 2 : 6);
         report[1] |= (z & 3) << 5;
         report[2] |= (z & 12) << 3;
-        report.push_back(input.accel[second ? 1 : 0]);
+        report.push_back(static_cast<uint8_t>(input.accel[second ? 1 : 0] >> 2));
         report.resize(22, 0xFF);
-        WriteIr(report, input.pointer);
+        CopyIr(report, m_camera.data() + kCameraData);
         m_mode ^= 1;
         return;
     }
     if (mode == 0x3D) report.resize(1);
-    else if (mode & 1) report.insert(report.end(), input.accel.begin(), input.accel.end());
+    else if (mode & 1) {
+        // core buttons carry two extra bits of x and one each of y and z
+        report[1] |= (input.accel[0] & 3) << 5;
+        report[2] |= ((input.accel[1] & 2) << 4) | ((input.accel[2] & 2) << 5);
+        for (auto axis : input.accel) report.push_back(static_cast<uint8_t>(axis >> 2));
+    }
     if (mode == 0x30 || mode == 0x31) return;
     if (HasIr(mode)) {
         report.resize(report.size() + (mode == 0x33 ? 12 : 10));
-        WriteIr(report, input.pointer);
+        CopyIr(report, m_camera.data() + kCameraData);
         if (mode == 0x33) return;
     }
     const size_t offset = report.size();
@@ -285,7 +352,6 @@ void VirtualRemote::Format(std::vector<uint8_t>& report, const RemoteInput& inpu
 }
 
 bool VirtualRemote::Pop(std::vector<uint8_t>& report, const RemoteInput& input, uint64_t nowUs) {
-    std::copy(input.extension.begin(), input.extension.end(), m_extension.begin());
     if (!m_replies.empty()) {
         report = std::move(m_replies.front());
         m_replies.pop_front();
@@ -294,8 +360,9 @@ bool VirtualRemote::Pop(std::vector<uint8_t>& report, const RemoteInput& input, 
         return true;
     }
     if (nowUs < m_nextUs) return false;
-    m_nextUs = nowUs + 10000;
+    m_nextUs = nowUs + m_intervalUs;
     if (m_changes.PopPending(report)) return true;
+    UpdateInput(input);
     Format(report, input);
     if (m_continuous) return true;
     if (report[0] == 0x3E || report[0] == 0x3F) {

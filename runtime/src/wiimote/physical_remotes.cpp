@@ -75,6 +75,21 @@ uint16_t Buttons(const Report& report) {
     return static_cast<uint16_t>(((report[1] << 8) | report[2]) & kButtonMask);
 }
 
+const char* ExtensionName(const Report& report) {
+    if (report[0] != 0x21 || (report[3] & 0x0F) || report[4] != 0) return nullptr;
+    // wpad reads the id alone. libogc also reads it at the end of a calibration block.
+    const int offset = 0xFA - report[5];
+    if (offset < 0 || offset + 6 > (report[3] >> 4) + 1) return nullptr;
+    const auto* id = report.data() + 6 + offset;
+    if (id[1] != 0 || id[2] != 0xA4 || id[3] != 0x20) return nullptr;
+    if (id[4] == 0 && id[5] == 0) return "Nunchuk";
+    if (id[4] >= 1 && id[4] <= 3 && id[5] == 1) {
+        if (id[0] == 0) return "Classic Controller";
+        if (id[0] == 1) return "Classic Controller Pro";
+    }
+    return "Extension";
+}
+
 // wpad status report thresholds
 int BatteryBars(uint8_t level) {
     if (level < 0x03) return 0;
@@ -103,7 +118,7 @@ struct Remote {
     std::thread writer;
     std::atomic<bool> alive{true};
     int battery = -1;
-    int extension = -1; // -1 none, else the extension id byte
+    const char* extension = "Extension";
     bool extensionAttached = false;
     std::mutex mutex;
     std::condition_variable writeCv;
@@ -114,6 +129,7 @@ struct Remote {
     bool gameRumble = false;
     uint8_t leds = 0;
     bool park = true;
+    bool resumeButtons = false;
     Clock::time_point statusUntil{};
 };
 
@@ -247,6 +263,7 @@ void Manager::SendOutputReport(size_t slot, const uint8_t* report, size_t size) 
 // caller holds the remote mutex
 void Manager::SetPhase(Remote& remote, Phase phase) {
     remote.phase = phase;
+    remote.resumeButtons = false;
     remote.wake = phase == Phase::Waiting;
     remote.gameRumble = false;
     remote.input.clear();
@@ -646,8 +663,15 @@ void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
         std::lock_guard lock(remote->mutex);
         if (report[0] == 0x20) {
             remote->battery = BatteryBars(report[6]);
-            remote->extensionAttached = (report[3] & 0x02) != 0;
-            if (!remote->extensionAttached) remote->extension = -1;
+            const bool attached = (report[3] & 0x02) != 0;
+            // extension changes stop data reports. only the guest sets the mode while linked.
+            if (attached != remote->extensionAttached &&
+                (remote->phase == Phase::Waiting || remote->phase == Phase::Asleep)) {
+                remote->resumeButtons = true;
+                remote->writeCv.notify_one();
+            }
+            remote->extensionAttached = attached;
+            if (!attached) remote->extension = "Extension";
         }
         // drain reports from the previous game through the host's status request
         if (remote->park || remote->statusUntil == Clock::time_point::max()) continue;
@@ -659,11 +683,7 @@ void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
             continue;
         }
         if (remote->phase == Phase::Linked) {
-            if (report[0] == 0x21 && (report[3] & 0x0F) == 0 && report[4] == 0x00 && report[5] == 0xFA &&
-                (report[3] >> 4) >= 5) {
-                // extension id at 0xa400fa before encryption
-                remote->extension = report[11];
-            }
+            if (const auto* name = ExtensionName(report)) remote->extension = name;
             if (remote->input.size() >= kInputQueueLimit) {
                 auto stale = std::find_if(remote->input.begin(), remote->input.end(),
                                           [](const Report& r) { return r[0] >= 0x30; });
@@ -696,7 +716,7 @@ void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
     std::unique_lock lock(remote->mutex);
     while (remote->alive) {
         remote->writeCv.wait_for(lock, std::chrono::milliseconds(100), [&] {
-            return !remote->alive || remote->phase == Phase::PoweringOff || remote->park ||
+            return !remote->alive || remote->phase == Phase::PoweringOff || remote->park || remote->resumeButtons ||
                    (!remote->writes.empty() && Clock::now() >= remote->statusUntil);
         });
         if (!remote->alive) break;
@@ -752,6 +772,8 @@ void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
                     report = {0x10, static_cast<uint8_t>(wanted ? 0x01 : 0x00)};
                 }
             }
+        } else if (std::exchange(remote->resumeButtons, false)) {
+            report = {0x12, 0x00, 0x30};
         } else if (!m_shared && phase == Phase::Waiting && now - lastBlink >= kBlinkInterval) {
             blinkOn = !blinkOn;
             lastBlink = now;
@@ -826,14 +848,7 @@ SlotInfo Manager::Slot(size_t slot) {
     info.attached = true;
     info.asleep = remote->phase == Phase::Asleep;
     info.model = remote->plus ? "Wii Remote Plus" : "Wii Remote";
-    if (remote->extensionAttached) {
-        switch (remote->extension) {
-        case 0x00: info.extension = "Nunchuk"; break;
-        case 0x01: info.extension = "Classic Controller"; break;
-        case 0x03: info.extension = "Classic Controller Pro"; break;
-        default: info.extension = "Extension"; break;
-        }
-    }
+    if (remote->extensionAttached) info.extension = remote->extension;
     info.battery = remote->battery;
     return info;
 }

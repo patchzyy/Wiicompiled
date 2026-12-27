@@ -1,5 +1,7 @@
 #include "hle/hollywood_gpio.h"
 
+#include "game_info.h"
+#include "memory.h"
 #include "runtime_log.h"
 
 #include <map>
@@ -24,8 +26,7 @@ constexpr bool InRange(uint32_t address, uint32_t begin, uint32_t end) {
 }
 
 // setup registers that only have to remember their value, so SDK init code that has no native can
-// run. anything that needs a device behind it (IOS messages, DSP, DI) stays an error. the VI
-// natives own the display, so what reads its registers directly only sees no component cable.
+// run. anything that needs a device behind it (IOS messages, DSP, DI) stays an error.
 constexpr bool IsLatched(uint32_t address) {
     return address == kIpcControl ||
            InRange(address, 0xCC002000u, 0xCC002080u) || // video interface
@@ -68,8 +69,12 @@ bool HollywoodGpio_Read32(uint32_t address, uint32_t& value) {
     if (!IsLatched(address)) {
         return false;
     }
-    const auto it = g_registers.find(address);
-    value = it != g_registers.end() ? it->second : 0;
+    if (const auto it = g_registers.find(address); it != g_registers.end()) {
+        value = it->second;
+    } else {
+        const uint32_t bootFormat = address == kViDisplayControlWord ? Memory::Read32(0x800000CCu) : 0;
+        value = HollywoodGpio_InitialValue(address, kGame.RegionLetter(), bootFormat);
+    }
     return true;
 }
 

@@ -4,13 +4,37 @@
 // selects it for (see CxxLinearCodeGenerator.KnownSingleFpr.cs).
 #include "guest_abi/memory_access.h"
 #include "isa/ppc_isa_float.h"
+#include "isa/ppc_isa_fpscr.h"
 
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace {
+
+// field writes restore fx as supplied, but vx and fex always follow their causes.
+static_assert(PpcFpscr::WriteField(0, 0, 6) == 0);
+static_assert(PpcFpscr::WriteFields(0, 0xFF, 0x01000087) == 0x61000087);
+static_assert(PpcFpscr::WriteFields(0x61000087, 0x40, 0) == 0x87);
+static_assert(PpcFpscr::WriteFields(0x61000087, 0xFF, 0x60000000) == 0);
+static_assert(PpcFpscr::WriteField(0x20000104, 6, 8) == 0x60000184);
+static_assert(PpcFpscr::WriteField(0x60000184, 5, 0) == 0x84);
+static_assert(PpcFpscr::WriteBit(0x60000184, 1, false) == 0x60000184);
+static_assert(PpcFpscr::WriteBit(0x60000184, 2, false) == 0x60000184);
+static_assert(PpcFpscr::WriteBit(0, 2, true) == 0);
+static_assert(PpcFpscr::WriteBit(0, 20, true) == 0);
+static_assert(PpcFpscr::WriteField(0, 5, 8) == 0);
+static_assert(PpcFpscr::WriteFields(0, 0xFF, 0x800) == 0);
+static_assert(PpcFpscr::WriteFields(0x80, 0x04, 0xF00) == 0x60000780);
+
+// setting an already sticky exception after clearing fx leaves fx clear.
+static_assert(PpcFpscr::WriteBit(0x10, 5, true) == 0xC4000010);
+static_assert(PpcFpscr::WriteBit(0xC4000010, 0, false) == 0x44000010);
+static_assert(PpcFpscr::WriteBit(0x44000010, 5, true) == 0x44000010);
+static_assert(PpcFpscr::WriteBit(0x44000010, 5, false) == 0x10);
+static_assert(PpcFpscr::WriteBit(0x08, 5, true) == 0x84000008);
 
 #if defined(__GNUC__)
 #define MKW_TEST_NOINLINE __attribute__((noinline))
@@ -19,10 +43,10 @@ namespace {
 #endif
 
 // The generic forms, spelled exactly as CxxLinearCodeGenerator emits them.
-MKW_TEST_NOINLINE double GenericFadds(double a, double b) { return static_cast<double>(PpcForceSingleValueInline(a + b)); }
-MKW_TEST_NOINLINE double GenericFsubs(double a, double b) { return static_cast<double>(PpcForceSingleValueInline(a - b)); }
+MKW_TEST_NOINLINE double GenericFadds(double a, double b) { return PpcForceSingleValueInline(PpcFaddInline(a, b)); }
+MKW_TEST_NOINLINE double GenericFsubs(double a, double b) { return PpcForceSingleValueInline(PpcFsubInline(a, b)); }
 MKW_TEST_NOINLINE double GenericFmuls(double a, double c) { return PpcFmulsInline(a, c); }
-MKW_TEST_NOINLINE double GenericFdivs(double a, double b) { return static_cast<double>(PpcForceSingleValueInline(a / b)); }
+MKW_TEST_NOINLINE double GenericFdivs(double a, double b) { return PpcForceSingleValueInline(PpcFdivInline(a, b)); }
 MKW_TEST_NOINLINE double GenericFrsp(double value) { return static_cast<double>(PpcForceSingleValueInline(value)); }
 
 MKW_TEST_NOINLINE double MultiplierFmuls(double a, double c) { return PpcFmulsSingleMultiplierInline(a, c); }
@@ -85,15 +109,6 @@ std::vector<uint32_t> OperandBits()
     return bits;
 }
 
-// Bit-exact except where both operands are NaN: which NaN propagates is then up to the host
-// compiler's operand order for either form, so only NaN-ness is required.
-bool SameResult(double expected, double actual, double a, double b)
-{
-    if (PpcBitCastToU64Inline(expected) == PpcBitCastToU64Inline(actual))
-        return true;
-    return IsNan(a) && IsNan(b) && IsNan(expected) && IsNan(actual);
-}
-
 int Report(int& failures, const char* name, bool niActive, double a, double b, double expected, double actual)
 {
     if (failures++ < 8)
@@ -126,7 +141,7 @@ int CheckSingleMultiplier(const std::vector<double>& loaded, bool niActive)
         for (double c : loaded) {
             const double expected = GenericFmuls(a, c);
             const double actual = MultiplierFmuls(a, c);
-            if (!SameResult(expected, actual, a, c))
+            if (PpcBitCastToU64Inline(expected) != PpcBitCastToU64Inline(actual))
                 Report(failures, "fmuls single multiplier", niActive, a, c, expected, actual);
         }
     }
@@ -204,6 +219,15 @@ int CheckWidening(bool niActive)
             for (uint32_t fraction : {0u, 1u, 0x003FFFFFu, 0x00400000u, 0x007FFFFFu}) {
                 const uint32_t bits = sign | (exponent << 23) | fraction;
                 const bool expected = exponent != 255 && (exponent != 0 || fraction == 0);
+                const double pair = PpcPackPairedBitsInline(bits, 0x3F800000u);
+                if (PpcBitCastToU64Inline(PPC_PsToScalarInline(pair)) != PpcConvertToDoubleBitsInline(bits) &&
+                    failures++ < 8)
+                    std::fprintf(stderr, "paired widen NI=%d bits=%08x\n", niActive, bits);
+                const double scalar = PpcWidenSingleBitsInline(bits);
+                const uint64_t replicated = (uint64_t{bits} << 32) | bits;
+                if ((PpcBitCastToU64Inline(PPC_PsFromScalarInline(scalar)) != replicated ||
+                     PpcBitCastToU64Inline(PPC_PsFromScalarNoNiInline(scalar)) != replicated) && failures++ < 8)
+                    std::fprintf(stderr, "paired narrow NI=%d bits=%08x\n", niActive, bits);
                 if (CanWidenLoadedSingle(PpcBitCastToFloatInline(bits)) != expected && failures++ < 8)
                     std::fprintf(stderr, "widen classification NI=%d bits=%08x expected=%d\n",
                                  niActive, bits, expected);
@@ -272,7 +296,7 @@ int CheckSingleArithmetic(bool niActive)
     const auto check = [&](const SingleCase& c, const SingleOperand& a, const SingleOperand& b) {
         const double expected = c.generic(a.value, b.value);
         const double actual = c.single(a.value, b.value, a.single, b.single);
-        if (!SameResult(expected, actual, a.value, b.value))
+        if (PpcBitCastToU64Inline(expected) != PpcBitCastToU64Inline(actual))
             Report(failures, c.name, niActive, a.value, b.value, expected, actual);
     };
     for (const SingleCase& c : cases)
@@ -594,6 +618,81 @@ MKW_TEST_NOINLINE int CheckMixedMaddNaNs()
     return failures;
 }
 
+int CheckScalarNaNs()
+{
+    const double a = PpcBitCastToDoubleInline(0x7FF0000100000000ull);
+    const double b = PpcBitCastToDoubleInline(0xFFF8000200000000ull);
+    const double c = PpcBitCastToDoubleInline(0x7FF8000300000000ull);
+    const double inf = std::numeric_limits<double>::infinity();
+    int failures = 0;
+    for (auto op : {GenericFadds, GenericFsubs, GenericFmuls, GenericFdivs}) {
+        if (PpcBitCastToU64Inline(op(a, b)) != 0x7FF8000100000000ull ||
+            PpcBitCastToU64Inline(op(b, a)) != 0xFFF8000200000000ull)
+            ++failures;
+    }
+    for (double invalid : {GenericFadds(inf, -inf), GenericFsubs(inf, inf),
+                           GenericFmuls(inf, 0.0), GenericFdivs(0.0, 0.0)}) {
+        if (PpcBitCastToU64Inline(invalid) != 0x7FF8000000000000ull)
+            ++failures;
+    }
+    for (auto op : {PpcFmaddInline, PpcFmsubInline, PpcFnmaddInline, PpcFnmsubInline,
+                    PpcFmaddsInline, PpcFmsubsInline, PpcFnmaddsInline, PpcFnmsubsInline}) {
+        if (PpcBitCastToU64Inline(op(a, c, b)) != 0x7FF8000100000000ull ||
+            PpcBitCastToU64Inline(op(1.0, c, b)) != 0xFFF8000200000000ull ||
+            PpcBitCastToU64Inline(op(inf, 0.0, b)) != 0xFFF8000200000000ull ||
+            PpcBitCastToU64Inline(op(inf, 0.0, 1.0)) != 0x7FF8000000000000ull) {
+            std::fprintf(stderr, "scalar fused nan selection\n");
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+int CheckIntegerConversions(bool niActive)
+{
+    struct Case {
+        double input;
+        uint64_t expected[4]; // nearest even, toward zero, ceiling, floor
+    };
+    constexpr uint64_t zero = 0xFFF8000000000000ull;
+    constexpr uint64_t negZero = 0xFFF8000100000000ull;
+    constexpr uint64_t negOne = 0xFFF80000FFFFFFFFull;
+    constexpr uint64_t min = 0xFFF8000080000000ull;
+    constexpr uint64_t max = 0xFFF800007FFFFFFFull;
+    const Case cases[] = {
+        {0.0, {zero, zero, zero, zero}},
+        {-0.0, {negZero, negZero, negZero, negZero}},
+        {0x1p-149, {zero, zero, zero + 1, zero}},
+        {-0x1p-149, {negZero, negZero, negZero, negOne}},
+        {0.5, {zero, zero, zero + 1, zero}},
+        {-0.5, {negZero, negZero, negZero, negOne}},
+        {-0x1.0000000000001p-1, {negOne, negZero, negZero, negOne}},
+        {-1.5, {negOne - 1, negOne, negOne, negOne - 1}},
+        {2.5, {zero + 2, zero + 2, zero + 3, zero + 2}},
+        {3.5, {zero + 4, zero + 3, zero + 4, zero + 3}},
+        {2147483646.5, {max - 1, max - 1, max, max - 1}},
+        {2147483648.0, {max, max, max, max}},
+        {-2147483648.5, {min, min, min, min}},
+        {std::numeric_limits<double>::infinity(), {max, max, max, max}},
+        {-std::numeric_limits<double>::infinity(), {min, min, min, min}},
+        {PpcBitCastToDoubleInline(0x7FF0000000000001ull), {min, min, min, min}},
+        {PpcBitCastToDoubleInline(0xFFF8000000000123ull), {min, min, min, min}},
+    };
+    int failures = 0;
+    for (const auto& c : cases) {
+        for (uint32_t rn = 0; rn < 4; ++rn) {
+            const double input = PpcFpModeOperandInline(c.input);
+            const double result = PpcFctiwInline(input, (niActive ? 0x80000004u : 0x80000000u) | rn);
+            if (PpcBitCastToU64Inline(result) != c.expected[rn] ||
+                (rn == 1 && PpcBitCastToU64Inline(PPC_Fctiwz(input)) != c.expected[rn])) {
+                std::fprintf(stderr, "integer conversion %a rn=%u ni=%d\n", input, rn, niActive);
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 int CheckForce25Bit()
 {
     int failures = 0;
@@ -639,6 +738,53 @@ int CheckNiRecheck()
         }
     }
     return 0;
+}
+
+int CheckSelect(bool ni)
+{
+    const double positive = PpcPackPairedBitsInline(0x7F800001u, 0x80000000u);
+    const double negative = PpcPackPairedBitsInline(0x80000001u, 0xFFC00001u);
+    const auto select = [&](uint32_t a, uint32_t b) {
+        const double control = PpcFpModeOperandInline(PpcPackPairedBitsInline(a, b));
+        return PpcBitCastToU64Inline(PPC_PsSelInline(positive, control, negative));
+    };
+    const double tiny = PpcFpModeOperandInline(PpcBitCastToDoubleInline(0x8000000000000001ull));
+    if (select(0x80000001u, 0x80000000u) != 0x8000000180000000ull ||
+        select(0x7F800000u, 0x7F800001u) != 0x7F800001FFC00001ull ||
+        PPC_Fsel(tiny, -1.0, 1.0) != -1.0 ||
+        PPC_Fsel(-0.0, -1.0, 1.0) != 1.0) {
+        std::fprintf(stderr, "select NI=%d\n", ni);
+        return 1;
+    }
+    return 0;
+}
+
+int CheckPairedEstimates(bool ni)
+{
+    int failures = 0;
+    const auto check = [&](uint64_t input, uint64_t expected) {
+        const double pair = PpcFpModeOperandInline(PpcBitCastToDoubleInline(input));
+        const uint64_t replicated = (expected & 0xFFFFFFFF00000000ull) | (expected >> 32);
+        if (PpcBitCastToU64Inline(PPC_PsRes(pair)) != expected ||
+            PpcBitCastToU64Inline(PPC_Fres(pair)) != replicated ||
+            PpcBitCastToU64Inline(PPC_Fres(PPC_PsFromScalarInline(PPC_PsToScalarInline(pair)))) != replicated) {
+            std::fprintf(stderr, "reciprocal NI=%d input=%016llx\n", ni, static_cast<unsigned long long>(input));
+            ++failures;
+        }
+    };
+    check(0x0000000180000001ull, 0x7F7FFFFFFF7FFFFFull);
+    check(0x800000003F800000ull, 0xFF8000003F7FF800ull);
+    check(0x7E800000FF000000ull, ni ? 0x0000000080000000ull : 0x007FFC00803FFE00ull);
+    check(0xFF8123457F800000ull, 0xFFC1234500000000ull);
+
+    // the low three estimate bits are discarded even at an odd halfway point.
+    if (PpcPsRsqrteLaneBitsInline(PpcBitCastToFloatInline(0x3F800100u)) != 0x3F7FF30Bu ||
+        PpcPsRsqrteLaneBitsInline(PpcBitCastToFloatInline(1u)) != 0x64B4FD00u ||
+        PpcPsRsqrteLaneBitsInline(PpcBitCastToFloatInline(0x80000001u)) != 0x7FC00000u) {
+        std::fprintf(stderr, "paired reciprocal square root NI=%d\n", ni);
+        ++failures;
+    }
+    return failures;
 }
 
 int CheckFrsqrte()
@@ -704,10 +850,14 @@ int main()
         failures += CheckSingleMultiplier(loaded, niActive);
         failures += CheckStoreBits(niActive);
         failures += CheckWidening(niActive);
+        failures += CheckIntegerConversions(niActive);
+        failures += CheckSelect(niActive);
+        failures += CheckPairedEstimates(niActive);
         failures += CheckSingleArithmetic(niActive);
         failures += CheckNativeArithmetic(niActive);
         failures += CheckMixedChains(niActive);
         failures += CheckMixedMaddNaNs();
+        failures += CheckScalarNaNs();
         failures += CheckNiRecheck();
         failures += CheckShadowStoreBits(niActive);
     }

@@ -213,6 +213,17 @@ target_compile_features(mkw_os_link_tests PRIVATE cxx_std_20)
 set_target_properties(mkw_os_link_tests PROPERTIES UNITY_BUILD OFF)
 add_test(NAME mkw_os_link_tests COMMAND mkw_os_link_tests)
 
+add_executable(mkw_os_hle_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/os_hle_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
+target_include_directories(mkw_os_hle_tests PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
+target_link_libraries(mkw_os_hle_tests PRIVATE mkw_test_game Threads::Threads)
+set_target_properties(mkw_os_hle_tests PROPERTIES UNITY_BUILD OFF)
+add_test(NAME mkw_os_hle_tests COMMAND mkw_os_hle_tests)
+add_test(NAME mkw_os_missing_symbols_tests COMMAND mkw_os_hle_tests)
+set_tests_properties(mkw_os_missing_symbols_tests PROPERTIES ENVIRONMENT "MKW_TEST_MISSING_OS_SYMBOLS=1")
+
 add_executable(mkw_os_rom_font_tests
     "${MKW_TEST_RUNTIME_DIR}/tests/os_rom_font_tests.cpp"
     "${MKW_TEST_RUNTIME_DIR}/src/hle/os/os_rom_font.cpp")
@@ -275,6 +286,20 @@ add_executable(mkw_dvd_contract_tests "${MKW_TEST_RUNTIME_DIR}/tests/dvd_contrac
 target_include_directories(mkw_dvd_contract_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
 target_compile_features(mkw_dvd_contract_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_dvd_contract_tests COMMAND mkw_dvd_contract_tests)
+
+add_executable(mkw_thp_decode_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/thp_decode_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/hle/os/os_host_call.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
+target_include_directories(mkw_thp_decode_tests PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
+target_link_libraries(mkw_thp_decode_tests PRIVATE mkw_test_game Threads::Threads)
+set_target_properties(mkw_thp_decode_tests PROPERTIES UNITY_BUILD OFF)
+add_test(NAME mkw_thp_decode_tests COMMAND mkw_thp_decode_tests)
+add_test(NAME mkw_thp_missing_helper_tests COMMAND mkw_thp_decode_tests missing)
+add_test(NAME mkw_thp_mod_helper_tests COMMAND mkw_thp_decode_tests mod)
+set_tests_properties(mkw_thp_decode_tests mkw_thp_missing_helper_tests mkw_thp_mod_helper_tests
+    PROPERTIES ENVIRONMENT "MKW_THP_HOST_DECODE=1" TIMEOUT 30)
 
 add_executable(mkw_runtime_config_io_tests "${MKW_TEST_RUNTIME_DIR}/tests/runtime_config_io_tests.cpp")
 target_include_directories(mkw_runtime_config_io_tests PRIVATE
@@ -500,6 +525,7 @@ add_test(NAME mkw_bluetooth_controller_tests COMMAND mkw_bluetooth_controller_te
 add_executable(virtual_remote_tests
     "${MKW_TEST_RUNTIME_DIR}/tests/virtual_remote_tests.cpp"
     "${MKW_TEST_RUNTIME_DIR}/src/wiimote/virtual_remote.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/wiimote/wiimote_extension.cpp"
     "${MKW_TEST_RUNTIME_DIR}/src/wiimote/wiimote_ext_crypto.cpp")
 target_include_directories(virtual_remote_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
 target_compile_features(virtual_remote_tests PRIVATE cxx_std_20)

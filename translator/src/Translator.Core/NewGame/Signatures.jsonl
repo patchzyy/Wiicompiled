@@ -7,6 +7,7 @@
 {"Name":"AIInitDMA","Length":31,"Hash":"37ce062f04a4608b0349a76cca73dea2","Calls":{"7":"OSDisableInterrupts","24":"OSRestoreInterrupts"},"Data":{},"Pointers":{},"Context":"178adc295c7bfe6a5d3bc1627591943f"}
 {"Name":"AIRegisterDMACallback","Length":17,"Hash":"a295eeef65cb658830a6640b76fc1243","Calls":{"7":"OSDisableInterrupts","9":"OSRestoreInterrupts"},"Data":{"6":"AI::sDmaCallback","8":"AI::sDmaCallback"},"Pointers":{},"Context":"9ca2b7f437239a8a6704763c3d6e019c"}
 {"Name":"AIStartDMA","Length":5,"Hash":"b6cf9bc94b5f5b7176640b13a3fd35aa","Calls":{},"Data":{},"Pointers":{},"Context":"562c4caa88f4a5437417c2b994dd03d3"}
+{"Name":"AIStopDMA","Length":5,"Hash":"c9e19a13a293b450a92b65c30b383cf2","Calls":{},"Data":{},"Pointers":{},"Context":"42460d6c744848d37417c2b994dd03d3"}
 {"Name":"ARCFastOpen","Length":20,"Hash":"6ab16a4bf919fc1100a7e1ec5cbaf9cf","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"AXFXReverbStdExpCallback","Length":219,"Hash":"379aa3e96ea153ca3e3c9a299197b6d9","Calls":{"4":"_savegpr_24","214":"_restgpr_24"},"Data":{"35":"AXFX::sReverbOne","39":"AXFX::sReverbSendScale"},"Pointers":{}}
 {"Name":"AXRegisterCallback","Length":17,"Hash":"a295eeef65cb658830a6640b76fc1243","Calls":{"7":"OSDisableInterrupts","9":"OSRestoreInterrupts"},"Data":{},"Pointers":{}}
@@ -256,6 +257,7 @@
 {"Name":"GXLoadTlut","Length":37,"Hash":"64ee39bf16bb260625a08956a09877bd","Calls":{"12":"__GXFlushTextureState","21":"__GXFlushTextureState"},"Data":{"2":"__GXData"},"Pointers":{"2":"GX::sData"},"Context":"b24e4b65796de596d537678f50c22124"}
 {"Name":"GXLoadTlut","Length":37,"Hash":"64ee39bf16bb260625a08956a09877bd","Calls":{"12":"__GXFlushTextureState","21":"__GXFlushTextureState"},"Data":{"2":"__GXData"},"Pointers":{"2":"GX::sData"}}
 {"Name":"GXLoadTlut","Length":37,"Hash":"ccfcdeebe989e509585c8cb2c00d9990","Calls":{"12":"__GXFlushTextureState","21":"__GXFlushTextureState"},"Data":{"2":"__GXData"},"Pointers":{"2":"GX::sData"}}
+{"Name":"GXPeekZ","Length":8,"Hash":"56cff3084e103550ecf0997db8d47e2a","Calls":{},"Data":{},"Pointers":{},"Context":"d9493bb04a2f44063be6303d73ec0d64"}
 {"Name":"GXPixModeSync","Length":9,"Hash":"a279a3fc17de4fea2507e469e374a280","Calls":{},"Data":{"4":"__GXData"},"Pointers":{"4":"GX::sData"},"Context":"f897c4e421e2ddf48a52ee8429cfa183"}
 {"Name":"GXPokeAlphaMode","Length":4,"Hash":"79fcfbee0bb4bbfe013c442e2cd1c09a","Calls":{},"Data":{"0":"__peReg"},"Pointers":{}}
 {"Name":"GXPokeAlphaRead","Length":6,"Hash":"7e6f5fc30a6bdc998b0db7ec3a062ece","Calls":{},"Data":{"1":"__peReg"},"Pointers":{}}
@@ -677,6 +679,7 @@
 {"Name":"PADRead","Length":303,"Hash":"af4c78b89e2731d871557ac10670c5c5","Calls":{"4":"_savegpr_16","8":"OSDisableInterrupts","27":"PADReset","32":"memset","44":"memset","53":"memset","56":"SIIsChanBusy","63":"memset","66":"SIGetStatus","71":"SIGetResponse","79":"memset","87":"SIGetTypeAsync","89":"OSDisableInterrupts","92":"SIDisablePolling","111":"OSSetWirelessID","113":"OSRestoreInterrupts","118":"memset","121":"SIGetType","127":"SIGetResponse","134":"memset","143":"memset","260":"__VIResetSIIdle","264":"memcpy","272":"memset","281":"SITransfer","295":"OSRestoreInterrupts","298":"_restgpr_16"},"Data":{},"Pointers":{}}
 {"Name":"PADRead","Length":303,"Hash":"e414ebef541cb3a8b21f8c5d83884803","Calls":{"4":"_savegpr_16","8":"OSDisableInterrupts","27":"PADReset","32":"memset","44":"memset","53":"memset","56":"SIIsChanBusy","63":"memset","66":"SIGetStatus","71":"SIGetResponse","79":"memset","87":"SIGetTypeAsync","89":"OSDisableInterrupts","92":"SIDisablePolling","111":"OSSetWirelessID","113":"OSRestoreInterrupts","118":"memset","121":"SIGetType","127":"SIGetResponse","134":"memset","143":"memset","260":"__VIResetSIIdle","264":"memcpy","272":"memset","281":"SITransfer","295":"OSRestoreInterrupts","298":"_restgpr_16"},"Data":{},"Pointers":{}}
 {"Name":"PADRead","Length":304,"Hash":"a610ce98a1dd4e97c7437a6e2cfd3c35","Calls":{"114":"OSRestoreInterrupts","296":"OSRestoreInterrupts"},"Data":{},"Pointers":{}}
+{"Name":"PADRead","Length":303,"Hash":"2dd8ba7231eb0623c6a7107777d13ba8","Calls":{"4":"_savegpr_16","8":"OSDisableInterrupts","27":"PADReset","32":"memset","44":"memset","53":"memset","56":"SIIsChanBusy","63":"memset","66":"SIGetStatus","71":"SIGetResponse","79":"memset","87":"SIGetTypeAsync","89":"OSDisableInterrupts","92":"SIDisablePolling","111":"OSSetWirelessID","113":"OSRestoreInterrupts","118":"memset","121":"SIGetType","127":"SIGetResponse","134":"memset","143":"memset","264":"memcpy","272":"memset","281":"SITransfer","295":"OSRestoreInterrupts","298":"_restgpr_16"},"Data":{},"Pointers":{}}
 {"Name":"PADRecalibrate","Length":67,"Hash":"50a428eac91d63982432d22b12c2ec3f","Calls":{"6":"OSDisableInterrupts","34":"SIDisablePolling","53":"memset","56":"PADTypeAndStatusCallback","57":"SIGetTypeAsync","59":"OSRestoreInterrupts"},"Data":{},"Pointers":{}}
 {"Name":"PADRecalibrate","Length":67,"Hash":"c8bc78dade6a21320181c9a01af1d7e0","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"PADReset","Length":66,"Hash":"00750b005ccaa34506087519c8f753f8","Calls":{"6":"OSDisableInterrupts","33":"SIDisablePolling","52":"memset","55":"PADTypeAndStatusCallback","56":"SIGetTypeAsync","58":"OSRestoreInterrupts"},"Data":{},"Pointers":{}}
@@ -1092,7 +1095,7 @@
 {"Name":"nandConvertErrorCode","Length":88,"Hash":"88167d74473613d1c74c17d212ed7b6e","Calls":{"67":"OSReport"},"Data":{},"Pointers":{}}
 {"Name":"nandCreate","Length":74,"Hash":"aa98583f686d06f5cc1d26639b86f9c6","Calls":{"4":"_savegpr_27","32":"nandGenerateAbsPath","36":"nandIsPrivatePath","59":"nandCallback","69":"_restgpr_27"},"Data":{},"Pointers":{}}
 {"Name":"nandCreateDir","Length":75,"Hash":"84bb1182b96606cc94b8e01a50a946be","Calls":{"4":"_savegpr_27","29":"nandGenerateAbsPath","33":"nandIsPrivatePath","60":"nandCallback","70":"_restgpr_27"},"Data":{},"Pointers":{}}
-{"Name":"nandGenerateAbsPath","Length":50,"Hash":"1a4997ed8bc1218729aa75463adba18b","Calls":{"13":"strcpy","31":"strcpy"},"Data":{},"Pointers":{}}
+{"Name":"nandGenerateAbsPath","Length":50,"Hash":"1a4997ed8bc1218729aa75463adba18b","Calls":{"13":"strcpy","31":"strcpy"},"Data":{"26":"NAND::sCurrentDir"},"Pointers":{}}
 {"Name":"nandGetFileStatusAsyncCallback","Length":29,"Hash":"0794fb614b766e11cb9d31453839b075","Calls":{"19":"nandConvertErrorCode"},"Data":{},"Pointers":{}}
 {"Name":"nandGetHomeDir","Length":3,"Hash":"4e0d0c82b70486ea1cf76f73112b19ab","Calls":{},"Data":{"1":"NAND::sHomeDir"},"Pointers":{}}
 {"Name":"nandGetStatus","Length":85,"Hash":"05a9dac9189f096f10279dc401d85027","Calls":{"30":"nandGenerateAbsPath"},"Data":{},"Pointers":{}}

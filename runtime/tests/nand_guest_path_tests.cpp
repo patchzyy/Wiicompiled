@@ -23,6 +23,13 @@ static bool IsBelow(const fs::path& root, const fs::path& path) {
 
 int main() {
     try {
+        using RuntimeNandGuestPath::WorkingDirectory;
+        using namespace std::string_view_literals;
+        Require(WorkingDirectory("/tmp\0leftover"sv) == "/tmp", "Use the active SDK directory");
+        Require(WorkingDirectory("/\0"sv) == "/", "The NAND root is a valid working directory");
+        Require(WorkingDirectory("\0"sv).empty(), "An uninitialized directory must fall back to home");
+        Require(WorkingDirectory("tmp\0"sv).empty(), "A relative working directory is invalid");
+        Require(WorkingDirectory("/tmp"sv).empty(), "The SDK buffer must contain a terminator");
 #ifdef _WIN32
         const fs::path root = "C:/Users/player/NAND";
 #else

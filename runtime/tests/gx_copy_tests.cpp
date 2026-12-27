@@ -1,5 +1,6 @@
 #include "gx_test_common.hpp"
 #include "../src/hle/gx/gx_internal.h"
+#include "../src/hle/gx/gx_display_copy.h"
 #include "gx_sync_support/copy_observation.h"
 #include "gx/readback.hpp"
 #include "gx/texture.hpp"
@@ -7,6 +8,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <stdexcept>
 #include <thread>
 
 // Exercise the wrappers without registering guest ABI entry points in the host fixture.
@@ -149,6 +151,44 @@ protected:
     }
 };
 
+TEST_P(GxCopyTest, CopyFilterOnlyReadsEnabledArraysAtCallTime) {
+    constexpr uint32_t unmapped = kGuestBase + 4096;
+    const auto& regs = aurora::gx::g_gxState.bpRegCache;
+    std::fill_n(g_guestBytes.begin(), 24, 3);
+    GX__SetCopyFilter(GX_TRUE, kGuestBase, GX_FALSE, unmapped);
+    std::fill_n(g_guestBytes.begin(), 7, 8);
+    Drain();
+    EXPECT_EQ(regs[0x01] & 0xffffffu, 0x333333u);
+    EXPECT_EQ(regs[0x53] & 0xffffffu, (21u << 12) | (22u << 18));
+    EXPECT_EQ(regs[0x54] & 0xffffffu, 21u);
+
+    GX__SetCopyFilter(GX_FALSE, unmapped, GX_TRUE, kGuestBase);
+    std::fill_n(g_guestBytes.begin(), 7, 0);
+    Drain();
+    EXPECT_EQ(regs[0x01] & 0xffffffu, 0x666666u);
+    EXPECT_EQ(regs[0x53] & 0xffffffu, 8u | (8u << 6) | (8u << 12) | (8u << 18));
+    EXPECT_EQ(regs[0x54] & 0xffffffu, 8u | (8u << 6) | (8u << 12));
+}
+
+TEST_P(GxCopyTest, PeekZReturnsCompletedDepthInGuestOrderAndRequestsAnotherSnapshot) {
+    namespace peek = aurora::gfx::depth_peek::testing;
+    g_guestBytes.fill(0x55);
+    GX__PeekZ(0, 0, kGuestBase + 4);
+    EXPECT_TRUE(peek::snapshot_requested());
+    EXPECT_EQ(BigEndian::Read32(g_guestBytes.data() + 4), 0u);
+    peek::reset();
+    peek::set_latest(2, 2, {1, 2, 3, 0xff123456});
+    GX__PeekZ(0x401, 0x801, kGuestBase + 4);
+    EXPECT_TRUE(peek::snapshot_requested());
+    EXPECT_EQ(BigEndian::Read32(g_guestBytes.data() + 4), 0x00123456u);
+    EXPECT_EQ(g_guestBytes[3], 0x55u);
+    EXPECT_EQ(g_guestBytes[8], 0x55u);
+    GX__PeekZ(2, 1, kGuestBase + 4);
+    EXPECT_EQ(BigEndian::Read32(g_guestBytes.data() + 4), 0u);
+    EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
+    EXPECT_EQ(g_frameJoins, 0u);
+}
+
 TEST_P(GxCopyTest, InterleavedDrawsClearsAndReusedDestinationsNeedNoCompletionTokens) {
     Draw();
     Copy(kGuestBase, GX_TRUE);
@@ -164,6 +204,7 @@ TEST_P(GxCopyTest, InterleavedDrawsClearsAndReusedDestinationsNeedNoCompletionTo
     EXPECT_TRUE(first.clearColor);
     EXPECT_TRUE(first.clearAlpha);
     EXPECT_TRUE(first.clearDepth);
+    EXPECT_FALSE(first.options.captureDepthSnapshot);
     EXPECT_EQ(first.rect.x, 2);
     EXPECT_EQ(first.rect.y, 4);
     EXPECT_EQ(first.rect.width, 8);
@@ -239,6 +280,7 @@ TEST_P(GxCopyTest, CopyIsRecordedBehindABusyWorkerWithItsCallTimeState) {
     });
     Draw();
     Copy(kGuestBase, GX_TRUE);
+    GX__PeekZ(0, 0, kGuestBase + 2048);
     const bool returnedWhileBlocked = !release.load(std::memory_order_acquire);
     // Later setters must not leak into the queued copy.
     GX__SetTexCopySrc(0, 0, 16, 16);
@@ -279,6 +321,25 @@ TEST_P(GxCopyTest, CopyAfterAnInvalidationRegistersTheDestinationAgain) {
     ASSERT_EQ(g_efbCopyDestinations.size(), 1u);
     EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase)).span,
               GXGetTexBufferSize(4, 4, GX_TF_RGBA8, GX_FALSE, 0));
+}
+
+TEST_P(GxCopyTest, FullCopyRetiresOnlyCompletelyOverwrittenDestinations) {
+    Copy(kGuestBase + 64, GX_FALSE, GX_TF_RGBA8, 4, 4);
+    Copy(kGuestBase + 192, GX_FALSE, GX_TF_RGBA8, 4, 8);
+    Copy(kGuestBase + 320, GX_FALSE, GX_TF_RGBA8, 4, 4);
+    Copy(0xc0001000, GX_FALSE, GX_TF_RGBA8, 8, 8);
+    Drain();
+    const auto& copies = aurora::gx::g_gxState.copyTextures;
+    EXPECT_TRUE(copies.contains(GuestToHostPtr(kGuestBase)));
+    EXPECT_FALSE(copies.contains(GuestToHostPtr(kGuestBase + 64)));
+    EXPECT_TRUE(copies.contains(GuestToHostPtr(kGuestBase + 192)));
+    EXPECT_TRUE(copies.contains(GuestToHostPtr(kGuestBase + 320)));
+    EXPECT_EQ(g_efbCopyDestinations.size(), 3u);
+    InvalidateInOrder(kGuestBase, 384);
+    Drain();
+    std::lock_guard guard(g_efbCopyDestinationsMutex);
+    EXPECT_TRUE(g_efbCopyDestinations.empty());
+    EXPECT_FALSE(AnyEfbCopyBucketLocked(CanonicalizeGxMainRamAddress(kGuestBase), 384));
 }
 
 TEST_P(GxCopyTest, StridedCopyIgnoresUnwrittenRowsAndAdjacentTiles) {
@@ -364,6 +425,169 @@ TEST_P(GxCopyTest, DepthProbeStaysNonpersistentWithoutTheWait) {
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
 }
 
+TEST(GxDisplayCopyTest, RetraceCallbacksAndWakeupEachSeeTheInterruptedRegisterFile) {
+    CpuContext caller{};
+    caller.gpr[1] = 0x81000000;
+    caller.gpr[3] = 0x1234;
+    caller.gpr[29] = 0x5678;
+    caller.lr = 0x80001020;
+    CpuContextScope outer(&caller);
+    for (uint32_t argument : {42u, 42u, 0x80001800u}) {
+        InvokeViInterrupt(caller, argument, [&](CpuContext* cpu) {
+            EXPECT_EQ(TryGetCpuContext(), cpu);
+            EXPECT_NE(cpu, &caller);
+            EXPECT_EQ(cpu->gpr[1], 0x81000000u);
+            EXPECT_EQ(cpu->gpr[3], argument);
+            EXPECT_EQ(cpu->gpr[29], 0x5678u);
+            EXPECT_EQ(cpu->lr, 0x80001020u);
+            cpu->gpr[1] = cpu->gpr[3] = cpu->gpr[29] = cpu->lr = 0;
+        });
+        EXPECT_EQ(TryGetCpuContext(), &caller);
+        EXPECT_EQ(caller.gpr[3], 0x1234u);
+        EXPECT_EQ(caller.gpr[29], 0x5678u);
+    }
+}
+
+TEST(GxDisplayCopyTest, RetraceExceptionRestoresTheAmbientContext) {
+    CpuContext caller{};
+    CpuContextScope outer(&caller);
+    EXPECT_THROW(InvokeViInterrupt(caller, 7, [](CpuContext*) { throw std::runtime_error("callback"); }),
+                 std::runtime_error);
+    EXPECT_EQ(TryGetCpuContext(), &caller);
+}
+
+TEST(GxDisplayCopyTest, BootFormatAndConfiguredScanModeLatchTogether) {
+    using namespace std::chrono_literals;
+    GxDisplayCopy state;
+    state.InitMode(VI_TVMODE_PAL_INT);
+    EXPECT_EQ(state.current.Interval(), 20000us);
+    state.Latch(true);
+    EXPECT_EQ(state.current.TvFormat(), VI_PAL);
+    state.ConfigureMode(VI_TVMODE(VI_EURGB60, VI_PROGRESSIVE), VI_PAL);
+    state.Flush();
+    EXPECT_EQ(state.current.TvFormat(), VI_PAL);
+    EXPECT_EQ(state.current.ScanMode(), VI_INTERLACE);
+    state.Latch(false);
+    EXPECT_EQ(state.current.TvFormat(), VI_EURGB60);
+    EXPECT_EQ(state.current.ScanMode(), VI_PROGRESSIVE);
+    EXPECT_EQ(state.current.Interval(), 16666us);
+}
+
+TEST(GxDisplayCopyTest, ScanSwitchHoldsTheEntireFlushUntilFirstField) {
+    GxDisplayCopy state;
+    state.ConfigureMode(VI_TVMODE_NTSC_PROG, VI_NTSC);
+    state.pending.viYOrigin = 1;
+    state.pending.black = true;
+    state.Select(kGuestBase);
+    EXPECT_FALSE(state.Copy(kGuestBase));
+    EXPECT_FALSE(state.Flush());
+    EXPECT_FALSE(state.Flush());
+    EXPECT_FALSE(state.Copy(kGuestBase));
+    EXPECT_FALSE(state.Latch(true));
+    EXPECT_EQ(state.current.ScanMode(), VI_INTERLACE);
+    EXPECT_FALSE(state.current.black);
+    EXPECT_EQ(state.current.frameBuffer, 0u);
+    EXPECT_EQ(state.flushed.frameBuffer, kGuestBase);
+    EXPECT_TRUE(state.Latch(false));
+    EXPECT_EQ(state.current.ScanMode(), VI_PROGRESSIVE);
+    EXPECT_TRUE(state.current.black);
+    EXPECT_EQ(state.current.frameBuffer, kGuestBase);
+}
+
+TEST(GxDisplayCopyTest, TvFormatAloneCanSwitchOnEitherField) {
+    GxDisplayCopy state;
+    state.InitMode(VI_TVMODE_PAL_INT);
+    state.ConfigureMode(VI_TVMODE_EURGB60_INT, VI_PAL);
+    state.Flush();
+    state.Latch(true);
+    EXPECT_EQ(state.current.TvFormat(), VI_EURGB60);
+}
+
+TEST(GxDisplayCopyTest, NtscAndMpalUseTheBootSignalAndDebugFormatsReportTheirFamily) {
+    GxDisplayCopy state;
+    const auto& mode = state.pending;
+    state.ConfigureMode(VI_TVMODE_NTSC_DS, VI_MPAL);
+    EXPECT_EQ(mode.TvFormat(), VI_MPAL);
+    EXPECT_EQ(mode.ScanMode(), VI_NON_INTERLACE);
+    state.ConfigureMode(VI_TVMODE_MPAL_INT, VI_NTSC);
+    EXPECT_EQ(mode.TvFormat(), VI_NTSC);
+    state.ConfigureMode(VI_TVMODE_DEBUG_PAL_INT, VI_PAL);
+    EXPECT_EQ(mode.TvFormat(), VI_PAL);
+    state.ConfigureMode(VI_TVMODE(8, VI_PROGRESSIVE), VI_NTSC);
+    EXPECT_EQ(mode.TvFormat(), VI_NTSC);
+    EXPECT_EQ(mode.ScanMode(), VI_NON_INTERLACE);
+}
+
+TEST(GxDisplayCopyTest, LineCounterUsesTheScanModeAndWrapsAtRetrace) {
+    using namespace std::chrono_literals;
+    GxDisplayCopy::Output mode;
+    mode.xfbHeight = 240;
+    EXPECT_EQ(mode.CurrentLine(-1us), 0u);
+    EXPECT_EQ(mode.CurrentLine(8333us), 131u);
+    EXPECT_EQ(mode.CurrentLine(16665us), 262u);
+    EXPECT_EQ(mode.CurrentLine(16666us), 0u);
+    mode.scanMode = VI_PROGRESSIVE;
+    EXPECT_EQ(mode.CurrentLine(16665us), 524u);
+    mode.tvFormat = VI_PAL;
+    EXPECT_EQ(mode.CurrentLine(19999us), 624u);
+    mode.scanMode = VI_INTERLACE;
+    EXPECT_EQ(mode.CurrentLine(19999us), 312u);
+    mode.viYOrigin = 1;
+    EXPECT_TRUE(mode.NextField(false));
+    mode.scanMode = VI_NON_INTERLACE;
+    EXPECT_EQ(mode.CurrentLine(19999us), 311u);
+    EXPECT_FALSE(mode.NextField(false));
+    mode.tvFormat = VI_EURGB60;
+    EXPECT_EQ(mode.CurrentLine(16665us), 262u);
+}
+
+TEST(GxDisplayCopyTest, OnlyTheFlushedSelectionAndModeLatchAtRetrace) {
+    GxDisplayCopy state;
+    state.Select(kGuestBase);
+    state.pending.xfbHeight = 528;
+    EXPECT_FALSE(state.Copy(kGuestBase));
+    EXPECT_EQ(state.flushed.frameBuffer, 0u);
+    EXPECT_TRUE(state.Flush());
+    state.Select(kGuestBase + 512);
+    state.pending.black = true;
+    state.pending.xfbHeight = 480;
+    EXPECT_EQ(state.current.frameBuffer, 0u);
+    EXPECT_TRUE(state.Latch(true));
+    EXPECT_EQ(state.current.frameBuffer, kGuestBase);
+    EXPECT_EQ(state.current.xfbHeight, 528u);
+    EXPECT_FALSE(state.current.black);
+
+    EXPECT_FALSE(state.Flush());
+    EXPECT_FALSE(state.Latch(false));
+    EXPECT_EQ(state.current.frameBuffer, kGuestBase + 512);
+    EXPECT_EQ(state.current.xfbHeight, 480u);
+    EXPECT_TRUE(state.current.black);
+}
+
+TEST(GxDisplayCopyTest, CachedAndUncachedBufferAliasesKeepGuestPointerIdentity) {
+    GxDisplayCopy state;
+    state.Select(0xc0001000);
+    EXPECT_FALSE(state.Flush());
+    EXPECT_TRUE(state.Copy(kGuestBase));
+    EXPECT_TRUE(state.Latch(true));
+    EXPECT_EQ(state.current.frameBuffer, 0xc0001000u);
+    EXPECT_FALSE(state.Copy(0x90002000));
+    state.Select(0xd0002000);
+    EXPECT_TRUE(state.Flush());
+    EXPECT_TRUE(state.Latch(false));
+    EXPECT_EQ(state.current.frameBuffer, 0xd0002000u);
+}
+
+TEST_P(GxCopyTest, DisplayScaleUsesTheLastDisplaySourceHeight) {
+    GX__SetDispCopySrc(0, 0, 640, 480);
+    EXPECT_EQ(GX__SetDispCopyYScale(1.0f), 480u);
+    GX__SetDispCopySrc(0, 8, 640, 240);
+    GX__SetTexCopySrc(0, 0, 16, 16);
+    EXPECT_EQ(GX__SetDispCopyYScale(2.0f), 479u);
+    Drain();
+    EXPECT_EQ(aurora::gx::g_gxState.bpRegCache[0x4e] & 0x1ffu, 128u);
+}
+
 TEST_P(GxCopyTest, DisplayCopyRetainsPresentationAndInlineRenderWorkerJoin) {
     Draw();
     GxWorker::Run([] {
@@ -372,6 +596,8 @@ TEST_P(GxCopyTest, DisplayCopyRetainsPresentationAndInlineRenderWorkerJoin) {
     });
     GX__CopyDisp(kGuestBase, GX_TRUE);
     ASSERT_EQ(stub::copyObservations.size(), 1u);
+    EXPECT_TRUE(stub::copyObservations.front().options.captureDepthSnapshot);
+    EXPECT_TRUE(stub::copyObservations.front().clearDepth);
     EXPECT_EQ(stub::copyObservations.front().draws, 1u);
     EXPECT_EQ(g_readyXfb, kGuestBase);
     EXPECT_EQ(g_presents, 1u);

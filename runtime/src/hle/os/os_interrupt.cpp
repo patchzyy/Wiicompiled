@@ -7,23 +7,70 @@
 #include <mutex>
 
 #include "abi_bridge.h"
+#include "guest_interrupt_context.h"
 #include "memory.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
 #include "os_internal.h"
-
-extern "C" uint32_t SetInterruptMask_HLE(uint32_t mask, uint32_t enable);
+#include "os_interrupt.h"
 
 namespace OsHleInternal {
 // Keep the game thread's frequent stores off the AX worker's ARAM generation cache line.
 alignas(64) std::atomic<bool> g_interrupts_enabled{true};
-std::atomic<uint32_t> g_interrupt_mask{0};
 } // namespace OsHleInternal
 
+bool OS_HLE_InterruptMasked(uint32_t mask)
+{
+    return ((Memory::Read32(kGlobalInterruptMaskAddr) | Memory::Read32(kLocalInterruptMaskAddr)) & mask) != 0;
+}
+
+GuestOSInterruptContext::GuestOSInterruptContext(CpuContext* cpu)
+    : cpu_(cpu), stack_(cpu->gpr[1]), interrupted_(Memory::Read32(kOSCurrentContextAddr))
+{
+    // the context spans the start of an osthread up to its state field
+    constexpr uint32_t frameSize = 8u + kThreadStateOffset;
+    if (stack_ < frameSize) return;
+    const uint32_t frame = (stack_ - frameSize) & ~7u;
+    if (!Memory::Contains(frame, stack_ - frame)) return;
+
+    const uint32_t thread = Memory::Read32(kOSRunningContextAddr);
+    uint32_t end = 0, base = 0;
+    if (thread && Memory::TryRead32(thread + kThreadStackEndOffset, end) &&
+        Memory::TryRead32(thread + kThreadStackBaseOffset, base) &&
+        end <= stack_ && stack_ <= base && frame <= end) {
+        return;
+    }
+
+    Memory::Write32(frame, stack_);
+    temporary_ = frame + 8;
+    cpu_->gpr[1] = frame;
+    OS__ClearContext(temporary_);
+    OS__SetCurrentContext(temporary_);
+}
+
+GuestOSInterruptContext::~GuestOSInterruptContext()
+{
+    if (temporary_) {
+        OS__ClearContext(temporary_);
+        OS__SetCurrentContext(interrupted_);
+        cpu_->gpr[1] = stack_;
+    }
+}
+
 namespace {
+constexpr uint32_t kExceptionTableAddr = 0x80003000u;
+constexpr uint32_t kExternalInterruptException = 4;
 std::once_flag interrupt_init_log_once;
 std::once_flag exception_init_log_once;
+thread_local bool pendingDecrementer = false;
+
+void ServiceDecrementer()
+{
+    pendingDecrementer = false;
+    GuestInterruptCallbackContext interrupt;
+    OS_HLE_ProcessAlarms(32);
+}
 
 // The guest's MSR[EE] mirror is only read and written on the game thread: guest threads are
 // fibers on it, and interrupt-like delivery (alarms, retraces, audio) is polled from it. No other
@@ -32,6 +79,10 @@ inline bool SwapInterruptsEnabled(bool enabled)
 {
     const bool previous = g_interrupts_enabled.load(std::memory_order_relaxed);
     g_interrupts_enabled.store(enabled, std::memory_order_relaxed);
+    // translated mfmsr reads the register file directly
+    if (CpuContext* cpu = TryGetCpuContext()) {
+        cpu->msr = enabled ? cpu->msr | 0x8000u : cpu->msr & ~0x8000u;
+    }
     return previous;
 }
 
@@ -58,6 +109,17 @@ inline void UpdateCurrentContextInterruptFlag(bool enabled)
 }
 } // namespace
 
+extern "C" void PPCMtdec_HLE()
+{
+    // the sdk sets the decrementer while editing the alarm queue with interrupts off
+    if (OS_HLE_InterruptsEnabled()) {
+        ServiceDecrementer();
+    } else {
+        pendingDecrementer = true;
+    }
+}
+PPC_NATIVE_OVERRIDE_VOID(PPCMtdec, PPCMtdec_HLE, (), ());
+
 // Minimal, host-side replacements for early OS interrupt/exception helpers.
 extern "C" int32_t OS__DisableInterrupts()
 {
@@ -70,14 +132,15 @@ extern "C" int32_t OS__RestoreInterrupts(int32_t level)
 {
     const bool prev = SwapInterruptsEnabled(level != 0);
     UpdateCurrentContextInterruptFlag(level != 0);
+    if (level && pendingDecrementer) {
+        ServiceDecrementer();
+    }
     return prev ? 1 : 0;
 }
 
 extern "C" int32_t OS__EnableInterrupts()
 {
-    const bool prev = SwapInterruptsEnabled(true);
-    UpdateCurrentContextInterruptFlag(true);
-    return prev ? 1 : 0;
+    return OS__RestoreInterrupts(1);
 }
 
 bool OS_HLE_InterruptsEnabled() noexcept
@@ -106,9 +169,6 @@ extern "C" uint32_t OS____InterruptInit(uint32_t r3, uint32_t r4, uint32_t r5, u
         RT_LOG(RT_TAG_OS) << "OSInterruptInit: skipped hardware MMIO setup; marking interrupts initialized" << std::endl;
     });
 
-    // Keep interrupts disabled until RestoreInterrupts decides otherwise.
-    g_interrupts_enabled.store(false);
-
     try {
         // Initialize interrupt vector table pointer and clear the table (0x20 entries).
         ::Memory::TryWrite32(kInterruptHandlerTablePtrAddr, kInterruptHandlerTableAddr);
@@ -120,10 +180,13 @@ extern "C" uint32_t OS____InterruptInit(uint32_t r3, uint32_t r4, uint32_t r5, u
             }
         }
 
-        // Reset interrupt mask state tracked in guest memory and our host mirror.
-        ::Memory::Write32(kInterruptMaskLoAddr, 0);
-        ::Memory::Write32(kInterruptMaskHiAddr, 0);
-        g_interrupt_mask.store(0);
+        // mask all device interrupts, from mem 0 through pi acr (0..27)
+        ::Memory::Write32(kGlobalInterruptMaskAddr, 0xfffffff0u);
+        ::Memory::Write32(kLocalInterruptMaskAddr, 0);
+        const uint32_t externalHandler = GUEST_ADDRESS(ExternalInterruptHandler);
+        if (IsGuestSymbolKnown(externalHandler)) {
+            ::Memory::Write32(kExceptionTableAddr + 4 * kExternalInterruptException, externalHandler);
+        }
     } catch (const ::Memory::AccessViolation& e) {
         LogMemoryError(RT_TAG_OS, "OS____InterruptInit", e);
     }
@@ -149,14 +212,15 @@ extern "C" uint32_t OS__ExceptionInit(uint32_t r3, uint32_t r4, uint32_t r5, uin
 
     // The vectors are skipped, but the handler table is still set up so
     // __OSGetExceptionHandler and __OSSetExceptionHandler use OSExceptionTable.
-    constexpr uint32_t kExceptionTableAddr = 0x80003000u;
     constexpr uint32_t kExceptionCount = 15;
     try {
         const uint32_t defaultHandler = GUEST_ADDRESS(OSDefaultExceptionHandler);
-        for (uint32_t i = 0; i < kExceptionCount; ++i) {
-            ::Memory::Write32(kExceptionTableAddr + i * 4, defaultHandler);
+        if (IsGuestSymbolKnown(defaultHandler)) {
+            for (uint32_t i = 0; i < kExceptionCount; ++i) {
+                ::Memory::Write32(kExceptionTableAddr + i * 4, defaultHandler);
+            }
         }
-        ::Memory::Write32(GUEST_ADDRESS(OS::sExceptionTable), kExceptionTableAddr);
+        ::Memory::TryWrite32(GUEST_ADDRESS(OS::sExceptionTable), kExceptionTableAddr);
     } catch (const ::Memory::AccessViolation& e) {
         LogMemoryError(RT_TAG_OS, "OS__ExceptionInit", e);
     }
@@ -183,59 +247,34 @@ extern "C" uint32_t __OSSetInterruptHandler_hle(uint32_t interrupt, uint32_t han
     return previous;
 }
 
-extern "C" uint32_t __OSUnmaskInterrupts_hle(uint32_t mask)
+static uint32_t UpdateGlobalInterruptMask(uint32_t mask, bool masked)
 {
     const int32_t level = OS__DisableInterrupts();
-
     uint32_t previous = 0;
     try {
-        const uint32_t loMask = ::Memory::Read32(kInterruptMaskLoAddr);
-        const uint32_t hiMask = ::Memory::Read32(kInterruptMaskHiAddr);
-        previous = loMask;
-
-        const uint32_t newLo = loMask & ~mask;
-        ::Memory::Write32(kInterruptMaskLoAddr, newLo);
-        g_interrupt_mask.store(newLo);
-
-        const uint32_t combinedBefore = loMask | hiMask;
-        const uint32_t combinedAfter = newLo | hiMask;
-        for (uint32_t pending = mask & combinedBefore; pending != 0; pending = SetInterruptMask_HLE(pending, combinedAfter)) {
-        }
+        previous = ::Memory::Read32(kGlobalInterruptMaskAddr);
+        ::Memory::Write32(kGlobalInterruptMaskAddr, masked ? previous | mask : previous & ~mask);
     } catch (const ::Memory::AccessViolation& e) {
-        LogMemoryError(RT_TAG_OS, "__OSUnmaskInterrupts_HLE", e);
+        LogMemoryError(RT_TAG_OS, "UpdateGlobalInterruptMask", e);
     }
 
     OS__RestoreInterrupts(level);
     return previous;
 }
 
-// ----------------------------------------------------------------------------
-// Interrupt Controller - Mask/Unmask Hardware Interrupts
-// ----------------------------------------------------------------------------
-
-// SetInterruptMask: stub for Hollywood interrupt controller MMIO we don't emulate.
-// Callers loop on this until it returns 0, so always return 0 to break the loop.
-extern "C" uint32_t SetInterruptMask_HLE(uint32_t mask, uint32_t enable)
+extern "C" uint32_t OS____MaskInterrupts_HLE(uint32_t mask)
 {
-    // Keep the state tracking (useful for debugging)
-    static std::atomic<int> call_count{0};
-    const int prev_count = call_count.fetch_add(1);
+    return UpdateGlobalInterruptMask(mask, true);
+}
 
-    uint32_t old_mask = g_interrupt_mask.load();
-    uint32_t new_mask = old_mask;
-    if (enable) {
-        new_mask = old_mask | mask;
-    } else {
-        new_mask = old_mask & ~mask;
-    }
-    g_interrupt_mask.store(new_mask);
+extern "C" uint32_t __OSUnmaskInterrupts_hle(uint32_t mask)
+{
+    return UpdateGlobalInterruptMask(mask, false);
+}
 
-    // Log occasionally
-    if (prev_count < 8 || (prev_count & 0x3FF) == 0) {
-        RT_LOG(RT_TAG_OS) << "SetInterruptMask_HLE called: mask=0x" << std::hex << mask << std::dec
-                  << " enable=" << enable
-                  << " (forcing return 0 to break loop)" << std::endl;
-    }
+// only the hardware register writes are stubbed. zero means no devices remain to update.
+extern "C" uint32_t SetInterruptMask_HLE(uint32_t, uint32_t)
+{
     return 0;
 }
 
@@ -243,98 +282,37 @@ PPC_NATIVE_OVERRIDE(OSDisableInterrupts, OS__DisableInterrupts, int32_t, (), ())
 PPC_NATIVE_OVERRIDE(OSEnableInterrupts, OS__EnableInterrupts, int32_t, (), ());
 PPC_NATIVE_OVERRIDE(OSRestoreInterrupts, OS__RestoreInterrupts, int32_t, (int32_t level), (level));
 PPC_NATIVE_OVERRIDE(__OSInterruptInit, OS____InterruptInit, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8), (r3, r4, r5, r6, r7, r8));
-PPC_NATIVE_OVERRIDE(SetInterruptMask, SetInterruptMask_HLE, uint32_t, (uint32_t mask, uint32_t enable), (mask, enable));
+PPC_NATIVE_OVERRIDE(SetInterruptMask, SetInterruptMask_HLE, uint32_t, (uint32_t pending, uint32_t mask), (pending, mask));
 PPC_NATIVE_OVERRIDE(OSExceptionInit, OS__ExceptionInit, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8, uint32_t r20), (r3, r4, r5, r6, r7, r8, r20));
 REGISTER_NATIVE_FUNCTION(__OSSetInterruptHandler, __OSSetInterruptHandler_hle);
 REGISTER_NATIVE_FUNCTION(__OSUnmaskInterrupts, __OSUnmaskInterrupts_hle);
 
-// OS____MaskInterrupts: stubbed out because its verification loop reads MMIO
-// registers we don't emulate, which would spin forever.
-extern "C" uint32_t OS____MaskInterrupts_HLE(uint32_t mask, uint32_t unmask)
-{
-    static std::atomic<int> call_count{0};
-    const int count = call_count.fetch_add(1);
-    
-    if (count < 5) {
-        RT_LOG(RT_TAG_OS) << "OS____MaskInterrupts_HLE called: mask=0x" << std::hex << mask
-                  << " unmask=0x" << unmask << std::dec 
-                  << " (stubbed to prevent MMIO verification loop)" << std::endl;
-    }
-    
-    // Update our internal mask state
-    uint32_t old_mask = g_interrupt_mask.load();
-    uint32_t new_mask = old_mask;
-    
-    if (unmask) {
-        new_mask = old_mask & ~mask;  // Clear bits
-    } else {
-        new_mask = old_mask | mask;   // Set bits
-    }
-    
-    g_interrupt_mask.store(new_mask);
-    
-    // Return the previous mask state
-    return old_mask;
-}
-
-PPC_NATIVE_OVERRIDE(__OSMaskInterrupts, OS____MaskInterrupts_HLE, uint32_t, (uint32_t mask, uint32_t unmask), (mask, unmask));
+PPC_NATIVE_OVERRIDE(__OSMaskInterrupts, OS____MaskInterrupts_HLE, uint32_t, (uint32_t mask), (mask));
 
 // ----------------------------------------------------------------------------
 // OSSetPowerCallback: sets the power-button callback pointer in the SDA (r13);
 // the real STM/IOS registration is stubbed.
 // ----------------------------------------------------------------------------
-extern "C" uint32_t OSSetPowerCallback_HLE(CpuContext* ctx)
+extern "C" uint32_t OSSetPowerCallback_HLE(uint32_t newCallback)
 {
-    CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
-    if (!cpu) return 0;
-
-    const uint32_t newCallback = cpu->gpr[3];
-
-    // The SDK's default power callback, the registered callback pointer and the
-    // "event handler registered" flag.
-    const uint32_t kDefaultCallbackAddr = GUEST_ADDRESS(__OSDefaultPowerCallback);
-    const uint32_t kCallbackPtrAddr = GUEST_ADDRESS(STM::sPowerCallback);
-    const uint32_t kHandlerActiveAddr = GUEST_ADDRESS(STM::sHandlerActive);
+    const uint32_t defaultPower = GUEST_ADDRESS(__OSDefaultPowerCallback);
+    const uint32_t callbackPtr = GUEST_ADDRESS(STM::sPowerCallback);
 
     RT_LOG(RT_TAG_OS) << "OSSetPowerCallback_HLE called: newCB=0x"
               << std::hex << newCallback << std::dec << std::endl;
 
-    // 1. Disable Interrupts (Preserve atomicity as per SDK)
-    int32_t oldLevel = OS__DisableInterrupts();
-
-    uint32_t oldCallback = kDefaultCallbackAddr;
-
-    try {
-        // 2. Read the current callback
-        if (::Memory::Contains(kCallbackPtrAddr, 4)) {
-            oldCallback = ::Memory::Read32(kCallbackPtrAddr);
+    const int32_t oldLevel = OS__DisableInterrupts();
+    uint32_t oldCallback = 0;
+    if (::Memory::TryRead32(callbackPtr, oldCallback)) {
+        if (newCallback == 0 && IsGuestSymbolKnown(defaultPower)) {
+            newCallback = defaultPower;
         }
-
-        // 3. Update to the new callback (or reset to default if nullptr passed)
-        uint32_t callbackToWrite = (newCallback != 0) ? newCallback : kDefaultCallbackAddr;
-        ::Memory::Write32(kCallbackPtrAddr, callbackToWrite);
-
-        // 4. Simulate STM Event Handler Registration
-        // Real code calls IOS_IoctlAsync here. We just set the flag to 1 
-        // to pretend the event handler was successfully registered.
-        uint32_t isActive = ::Memory::Read32(kHandlerActiveAddr);
-        if (isActive == 0) {
-            ::Memory::Write32(kHandlerActiveAddr, 1);
-        }
-
-    } catch (const ::Memory::AccessViolation& e) {
-        LogMemoryError(RT_TAG_OS, "OSSetPowerCallback", e);
+        ::Memory::TryWrite32(callbackPtr, newCallback);
+        ::Memory::TryWrite32(GUEST_ADDRESS(STM::sHandlerActive), 1);
     }
-
-    // 5. Restore Interrupts
     OS__RestoreInterrupts(oldLevel);
-
-    // 6. Return logic: If old callback was default, return NULL. Otherwise return old address.
-    if (oldCallback == kDefaultCallbackAddr) {
-        return 0;
-    }
-    return oldCallback;
+    return oldCallback == defaultPower ? 0 : oldCallback;
 }
 
 // Register the function
-PPC_NATIVE_OVERRIDE(OSSetPowerCallback, OSSetPowerCallback_HLE, uint32_t, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE(OSSetPowerCallback, OSSetPowerCallback_HLE, uint32_t, (uint32_t callback), (callback));

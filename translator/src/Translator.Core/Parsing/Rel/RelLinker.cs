@@ -11,29 +11,37 @@ public static class RelLinker
 {
     private const uint HomeAlignment = 0x100;
     private const int BranchReach = 0x02000000;
+    private readonly record struct Input(RelFile File, uint? Address, IEnumerable<RelRelocation> Relocations);
 
     /// <summary>Modules without an address get one after <see cref="MemoryLayout.RelHomes"/>, in the given order.</summary>
-    public static IReadOnlyList<RelImage> Link(IEnumerable<(RelFile File, uint? Address)> rels)
+    public static IReadOnlyList<RelImage> Link(IEnumerable<(RelFile File, uint? Address)> rels) => Link(rels, []);
+
+    internal static IReadOnlyList<RelImage> Link(IEnumerable<(RelFile File, uint? Address)> rels,
+        IEnumerable<(RelFile File, IEnumerable<RelRelocation> Relocations)> rsos)
     {
         var images = new List<RelImage>();
         var modules = new Dictionary<uint, RelImage>();
-        var inputs = rels.ToArray();
+        var inputs = rels.Select(r => new Input(r.File, r.Address, r.File.ReadRelocations()))
+            .Concat(rsos.Select(r => new Input(r.File, null, r.Relocations))).ToArray();
         var slots = PlanBranches(inputs);
         var home = MemoryLayout.RelHomes;
         uint island = 0;
-        foreach (var (file, address) in inputs)
+        foreach (var (input, address, _) in inputs)
         {
+            var file = address is uint fixedAddress ? input.AtAddress(fixedAddress) : input;
             var previous = island;
-            if (address is null && slots.Count != 0 && (island == 0 || (long)home + file.Size - island > BranchReach))
+            var alignment = Math.Max(HomeAlignment, file.Alignment);
+            var start = address ?? RelFile.AlignUp(home, alignment);
+            if (address is null && slots.Count != 0 && (island == 0 || (long)start + file.Size - island > BranchReach))
             {
                 if (previous != 0 && home - previous > BranchReach)
                     throw new InvalidDataException($"The preceding REL is too large to reach the branch table for {file.Name}.");
                 island = home;
-                home = RelFile.AlignUp(checked(home + (uint)slots.Count * 4), HomeAlignment);
+                start = RelFile.AlignUp(checked(home + (uint)slots.Count * 4), alignment);
             }
-            if (address is null && (long)home + file.Size > MemoryLayout.RelHomesEnd)
+            if (address is null && (long)start + file.Size > MemoryLayout.RelHomesEnd)
                 throw new InvalidDataException($"{file.Name} exceeds the REL memory region before MEM2.");
-            var image = new RelImage(file, address ?? home);
+            var image = new RelImage(file, start);
             if (island != previous)
                 WriteIsland(image, slots, island, previous);
             if (address is null)
@@ -56,7 +64,7 @@ public static class RelLinker
         {
             if (images[i].BranchIsland.Length != 0)
                 island = images[i].IslandRange.Start;
-            Relocate(images[i], modules, slots, inputs[i].Address is null ? island : 0);
+            Relocate(images[i], inputs[i].Relocations, modules, slots, inputs[i].Address is null ? island : 0);
         }
         return images;
     }
@@ -76,21 +84,24 @@ public static class RelLinker
         }
     }
 
-    private static Dictionary<uint, uint> PlanBranches((RelFile File, uint? Address)[] inputs)
+    private static Dictionary<uint, uint> PlanBranches(Input[] inputs)
     {
-        var floating = inputs.Where(input => input.Address is null).Select(input => input.File).ToArray();
-        if (MemoryLayout.RelHomes + floating.Sum(file => (long)RelFile.AlignUp(file.Size, HomeAlignment))
+        var floating = inputs.Where(input => input.Address is null).ToArray();
+        var maxAlignment = floating.Aggregate(HomeAlignment, (max, input) => Math.Max(max, input.File.Alignment));
+        if (maxAlignment == HomeAlignment &&
+            MemoryLayout.RelHomes + floating.Sum(input => (long)RelFile.AlignUp(input.File.Size, HomeAlignment))
             <= MemoryLayout.RamBase + BranchReach)
             return [];
 
         var distances = new Dictionary<uint, uint>();
         var home = MemoryLayout.RelHomes;
-        foreach (var file in floating)
+        foreach (var (file, _, relocations) in floating)
         {
-            foreach (var r in file.ReadRelocations())
+            home = RelFile.AlignUp(home, Math.Max(HomeAlignment, file.Alignment));
+            foreach (var r in relocations)
             {
                 if (r.ModuleId != 0 || r.Type != RelocationType.R_PPC_REL24) continue;
-                var pc = checked(home + file.Sections[r.Section].FileOffset + r.Offset);
+                var pc = checked(home + r.ImageOffset(file));
                 if (pc > r.Addend)
                     distances[r.Addend] = Math.Max(distances.GetValueOrDefault(r.Addend), pc - r.Addend);
             }
@@ -103,7 +114,7 @@ public static class RelLinker
         foreach (var (target, distance) in distances.OrderByDescending(pair => pair.Value))
         {
             var size = (uint)slots.Count * 4;
-            var shift = RelFile.AlignUp(size, HomeAlignment);
+            var shift = RelFile.AlignUp(size, maxAlignment);
             if ((long)distance + shift <= BranchReach && (size == 0 || (long)home + shift - MemoryLayout.RelHomes <= BranchReach))
                 break;
             slots.Add(target, size);
@@ -111,12 +122,12 @@ public static class RelLinker
         return slots;
     }
 
-    private static void Relocate(RelImage image, IReadOnlyDictionary<uint, RelImage> modules,
-        IReadOnlyDictionary<uint, uint> slots, uint island)
+    private static void Relocate(RelImage image, IEnumerable<RelRelocation> relocations,
+        IReadOnlyDictionary<uint, RelImage> modules, IReadOnlyDictionary<uint, uint> slots, uint island)
     {
-        foreach (var relocation in image.Module.ReadRelocations())
+        foreach (var relocation in relocations)
         {
-            var offset = image.Module.Sections[relocation.Section].FileOffset + relocation.Offset;
+            var offset = relocation.ImageOffset(image.Module);
 
             // module 0 is the dol, whose relocations carry the whole address
             var target = relocation.Addend;
@@ -125,6 +136,9 @@ public static class RelLinker
                 if (!modules.TryGetValue(relocation.ModuleId, out var module))
                     throw new InvalidDataException(
                         $"{image.Module.Name} needs module {relocation.ModuleId}, which is not one of the project's rels.");
+                if (relocation.SymbolSection >= module.Module.Sections.Count)
+                    throw new InvalidDataException(
+                        $"{image.Module.Name} references missing section {relocation.SymbolSection} in {module.Module.Name}.");
                 var section = module.Module.Sections[relocation.SymbolSection];
                 if (section.FileOffset != 0)
                     target += module.BaseAddress + section.FileOffset;
@@ -134,12 +148,17 @@ public static class RelLinker
             {
                 target = island + slot;
             }
-            Patch(image, offset, relocation.Type, target);
+            Patch(image, offset, relocation, target);
         }
     }
 
-    internal static void Patch(RelImage image, uint offset, RelocationType type, uint target)
+    internal static uint PatchWidth(RelocationType type) =>
+        type is RelocationType.R_PPC_ADDR16 or RelocationType.R_PPC_ADDR16_LO
+            or RelocationType.R_PPC_ADDR16_HI or RelocationType.R_PPC_ADDR16_HA ? 2u : 4u;
+
+    private static void Patch(RelImage image, uint offset, RelRelocation relocation, uint target)
     {
+        var type = relocation.Type;
         var place = image.BaseAddress + offset;
         var word = image.Data.AsSpan(checked((int)offset));
         switch (type)
@@ -160,6 +179,19 @@ public static class RelLinker
                 break;
             case RelocationType.R_PPC_ADDR24:
                 WriteField(word, 0x03FFFFFC, target);
+                break;
+            case RelocationType.R_PPC_EMB_SDA21 when image.Module.IsRso:
+                var register = relocation.SymbolSection switch
+                {
+                    8 or 11 => 13u,
+                    9 or 12 => 2u,
+                    10 or 13 => 0u,
+                    _ => throw new InvalidDataException($"{image.Module.Name}: invalid SDA21 section {relocation.SymbolSection}.")
+                };
+                // without the exporter's base the sdk changes only the register.
+                WriteField(word, 0x001F0000, register << 16);
+                if (relocation.SdaBase is uint origin)
+                    BinaryPrimitives.WriteUInt16BigEndian(word[2..], unchecked((ushort)(target - origin)));
                 break;
             case RelocationType.R_PPC_ADDR14:
             case RelocationType.R_PPC_ADDR14_BRTAKEN:

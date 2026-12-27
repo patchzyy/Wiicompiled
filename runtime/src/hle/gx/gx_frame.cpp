@@ -1,24 +1,81 @@
 #include "gx_internal.h"
+#include "gx_vtx_shadow.h"
 #include "guest_wait.h"
 #include "runtime_log.h"
+#include <dolphin/gd/GDGeometry.h>
 
 #include <cstdio>
 
 GxDisplayListState g_dlRecordState{};
 
 void BeginDisplayListRecording(uint32_t listAddr, uint32_t sizeBytes) {
-    g_dlRecordState.base = listAddr;
-    g_dlRecordState.size = sizeBytes;
-    g_dlRecordState.writePtr = listAddr;
-    g_dlRecordState.count = 0;
-    g_dlRecordState.active = listAddr != 0 && sizeBytes != 0;
+    auto& dl = g_dlRecordState;
+    dl.base = dl.writePtr = listAddr;
+    dl.size = sizeBytes;
+    dl.count = 0;
+    dl.active = listAddr != 0 && sizeBytes != 0;
+    dl.overflow = dl.descDirty = false;
+    dl.dirtyFormats = 0;
+    dl.nbtSelected = g_hleGxState.nbtSelected;
+    std::memcpy(dl.vtxDesc, g_hleGxState.vtxDesc, sizeof(dl.vtxDesc));
+    std::memcpy(dl.vtxAttrFmt, g_hleGxState.vtxAttrFmt, sizeof(dl.vtxAttrFmt));
 }
 
-void EndDisplayListRecording() {
+// record sdk state changes even when the live layout already matches.
+void FlushDisplayListLayout() {
+    auto& dl = g_dlRecordState;
+    constexpr auto cp = RecordCpRegister;
+    if (dl.descDirty) {
+        const auto& d = dl.vtxDesc;
+        uint32_t matrices = 0, textures = 0;
+        for (int i = 0; i < 8; ++i) {
+            matrices |= (d[GX_VA_TEX0MTXIDX + i] != GX_NONE) << i;
+            textures += d[GX_VA_TEX0 + i] != GX_NONE;
+        }
+        cp(CP_REG_VCD_LO_ID, CP_REG_VCD_LO(d[GX_VA_PNMTXIDX], matrices, d[GX_VA_POS],
+                                           d[GX_VA_NRM], d[GX_VA_CLR0], d[GX_VA_CLR1]));
+        const auto* t = d + GX_VA_TEX0;
+        cp(CP_REG_VCD_HI_ID, CP_REG_VCD_HI(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]));
+        const auto colors = (d[GX_VA_CLR0] != GX_NONE) + (d[GX_VA_CLR1] != GX_NONE);
+        const auto normals = dl.nbtSelected ? 2 : (d[GX_VA_NRM] != GX_NONE);
+        WriteDisplayListData(0x10, 1);
+        WriteDisplayListData(XF_REG_INVERTEXSPEC_ID, 4);
+        WriteDisplayListData(XF_REG_INVTXSPEC(colors, normals, textures), 4);
+        dl.descDirty = false;
+    }
+    for (unsigned i = 0; i < GX_MAX_VTXFMT; ++i) {
+        if (!(dl.dirtyFormats & (1u << i))) continue;
+        const auto& attrs = dl.vtxAttrFmt[i];
+        const auto& p = attrs[GX_VA_POS];
+        const auto& n = attrs[GX_VA_NRM];
+        const auto* c = attrs + GX_VA_CLR0;
+        const auto* t = attrs + GX_VA_TEX0;
+        cp(CP_REG_VAT_GRP0_ID + i, CP_REG_VAT_GRP0(p.cnt, p.type, p.frac, n.cnt != GX_NRM_XYZ,
+            n.type, c[0].cnt, c[0].type, c[1].cnt, c[1].type, t[0].cnt, t[0].type, t[0].frac,
+            1u, n.cnt == GX_NRM_NBT3));
+        cp(CP_REG_VAT_GRP1_ID + i, CP_REG_VAT_GRP1(t[1].cnt, t[1].type, t[1].frac, t[2].cnt,
+            t[2].type, t[2].frac, t[3].cnt, t[3].type, t[3].frac, t[4].cnt, t[4].type, 1u));
+        cp(CP_REG_VAT_GRP2_ID + i, CP_REG_VAT_GRP2(t[4].frac, t[5].cnt, t[5].type, t[5].frac,
+            t[6].cnt, t[6].type, t[6].frac, t[7].cnt, t[7].type, t[7].frac));
+    }
+    dl.dirtyFormats = 0;
+}
+
+void EndDisplayListRecording(bool saveContext) {
     if (!g_dlRecordState.active) {
         return;
     }
+    FlushDisplayListLayout();
+    while (!g_dlRecordState.overflow && (g_dlRecordState.count & 31u)) WriteDisplayListData(0, 1);
     g_dlRecordState.active = false;
+    if (!saveContext) {
+        auto& g = g_hleGxState;
+        std::memcpy(g.vtxDesc, g_dlRecordState.vtxDesc, sizeof(g.vtxDesc));
+        std::memcpy(g.vtxAttrFmt, g_dlRecordState.vtxAttrFmt, sizeof(g.vtxAttrFmt));
+        g.nbtSelected = g_dlRecordState.nbtSelected;
+        g.InvalidateVtxLayoutHash();
+        GxVtxShadow::g_tracker.Invalidate();
+    }
     // The list was written straight into guest RAM, past the DC notifications the display-list
     // cache keys its write-generation skip on, so re-recording a list in place must bump them.
     GxGuestWrite::NotifyWrite(g_dlRecordState.base, g_dlRecordState.size);
@@ -34,10 +91,16 @@ void EndDisplayListRecording() {
 
 void WriteDisplayListData(uint32_t val, uint32_t sizeBytes) {
     GxDisplayListState& dl = g_dlRecordState;
-    if (!dl.active || dl.base == 0 || dl.size == 0 || dl.writePtr == 0) {
+    if (!dl.active || dl.overflow) {
         return;
     }
     try {
+        if (sizeBytes != 1 && sizeBytes != 2) sizeBytes = 4;
+        if (sizeBytes > dl.size - dl.count || dl.writePtr > UINT32_MAX - sizeBytes) {
+            dl.overflow = true;
+            Memory::Write8(kDlFifoAddr + kDlWrapFlagOffset, 1);
+            return;
+        }
         const uint32_t writePtr = dl.writePtr;
         switch (sizeBytes) {
         case 1:
@@ -48,23 +111,13 @@ void WriteDisplayListData(uint32_t val, uint32_t sizeBytes) {
             break;
         default:
             Memory::Write32(writePtr, val);
-            sizeBytes = 4;
             break;
         }
 
-        uint32_t nextPtr = writePtr + sizeBytes;
-        const uint32_t end = dl.base + dl.size;
-        if (nextPtr > end) {
-            // The wrap flag is read straight out of guest memory by
-            // GX__EndDisplayList, so keep writing it through. wrapping
-            // is a once-per-overflow event, not a per-write cost.
-            Memory::Write8(kDlFifoAddr + kDlWrapFlagOffset, 1);
-            nextPtr = dl.base + (nextPtr - end);
-        }
-
-        dl.writePtr = nextPtr;
+        dl.writePtr += sizeBytes;
         dl.count += sizeBytes;
     } catch (const Memory::AccessViolation&) {
+        dl.overflow = true;
     }
 }
 

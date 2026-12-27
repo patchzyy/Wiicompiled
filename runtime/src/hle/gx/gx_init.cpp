@@ -221,6 +221,7 @@ extern "C" void GX__BeginDisplayList(uint32_t la, uint32_t s) {
         if (Memory::Read8(gd + 0x5F9u)) std::memcpy(Memory::GetPointer(GUEST_ADDRESS(GX::sDisplayListSavedData), 0x600), Memory::GetPointer(gd, 0x600), 0x600);
         Memory::Write32((GUEST_ADDRESS(GX::sDisplayListFifo) + 0x4u), la + s - 4u);
         Memory::Write32((GUEST_ADDRESS(GX::sDisplayListFifo) + 0x1Cu), 0);
+        Memory::Write8(kDlFifoAddr + kDlWrapFlagOffset, 0);
         Memory::Write32(GUEST_ADDRESS(GX::sDisplayListFifo), la);
         Memory::Write32((GUEST_ADDRESS(GX::sDisplayListFifo) + 0x8u), s);
         Memory::Write32((GUEST_ADDRESS(GX::sDisplayListFifo) + 0x14u), la);
@@ -247,12 +248,12 @@ extern "C" uint32_t GX__EndDisplayList() {
     try {
         GXFlush();
         GX__GetCPUFifo(GUEST_ADDRESS(GX::sDisplayListFifo));
-        const uint8_t wrapped = Memory::Read8(kDlFifoAddr + kDlWrapFlagOffset);
         GX__SetCPUFifo(GUEST_ADDRESS(GX::sDisplayListOldCpuFifo));
 
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
+        const bool saveContext = !gd || Memory::Read8(gd + 0x5F9u) != 0;
         if (gd) {
-            if (Memory::Read8(gd + 0x5F9u) != 0) {
+            if (saveContext) {
                 const int32_t interruptLevel = OS__DisableInterrupts();
                 const uint32_t savedWord8 = Memory::Read32(gd + 0x08u);
                 std::memcpy(Memory::GetPointer(gd, 0x600),
@@ -268,10 +269,11 @@ extern "C" uint32_t GX__EndDisplayList() {
         // Done unconditionally: the original read of GXData+0x5F8 returned
         // "inactive" whenever the GXData pointer was null, so recording must
         // stop here even on the gd == 0 path.
-        EndDisplayListRecording();
+        EndDisplayListRecording(saveContext);
         EndDisplayListInline();
 
-        return wrapped == 0 ? Memory::Read32(kDlCountAddr) : 0;
+        if (g_dlRecordState.overflow || Memory::Read8(kDlFifoAddr + kDlWrapFlagOffset)) return 0;
+        return Memory::Read32(kDlCountAddr);
     } catch (...) {
         // Leaving the shadow active would silently swallow every subsequent
         // FIFO write into a dead list.
@@ -287,6 +289,10 @@ PPC_NATIVE_OVERRIDE(GXEndDisplayList, GX__EndDisplayList, uint32_t, (), ());
 // ============================================================================
 
 extern "C" void GX__Flush() {
+    if (IsDisplayListActive()) {
+        FlushDisplayListLayout();
+        return;
+    }
     // EGG flushes right after GXCopyDisp. The frame end already handed the worker every command and
     // nothing was recorded since, so this flush must not begin the next frame; pending dirty state
     // goes out with that frame's first draw.

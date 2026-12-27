@@ -921,6 +921,7 @@ static uint32_t ApplyFifoPacketsDirect(const uint8_t* data, uint32_t sizeBytes) 
 // would wrap falls back to the per-write path instead. Returns false to signal that fallback.
 static bool WriteDisplayListBurst(const uint8_t* data, uint32_t sizeBytes) {
     GxDisplayListState& dl = g_dlRecordState;
+    if (dl.overflow) return true;
     if (!dl.active || dl.base == 0 || dl.size == 0 || dl.writePtr == 0) {
         // Same guard WriteDisplayListData applies; let the per-write path
         // reproduce its (silent) drop.
@@ -955,6 +956,7 @@ static bool WriteDisplayListBurst(const uint8_t* data, uint32_t sizeBytes) {
             dl.count += 1u;
         }
     } catch (const Memory::AccessViolation&) {
+        dl.overflow = true;
     }
     return true;
 }

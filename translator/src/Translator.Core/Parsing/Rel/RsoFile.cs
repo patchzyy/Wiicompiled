@@ -8,6 +8,8 @@ public readonly record struct RsoRelocation(uint Offset, uint Index, RelocationT
 
 public sealed class RsoFile
 {
+    private readonly uint _metadataStart;
+
     public string Path { get; }
     public byte[] Raw { get; }
     public IReadOnlyList<RelSection> Sections { get; }
@@ -25,10 +27,15 @@ public sealed class RsoFile
         Raw = raw;
         if (raw.Length < 0x58)
             throw Invalid("truncated header");
+        var version = Word(0x18);
+        if (version > 1)
+            throw Invalid($"unsupported version {version}");
 
         var count = Word(8);
         var table = Word(0x0c);
         CheckRange(table, count * 8ul, "section table");
+        _metadataStart = sel ? 0x58u : table + count * 8;
+        CheckRange(Word(0x10), Word(0x14), "module name", _metadataStart);
         BssSize = Word(0x1c);
         if (BssSize > 128 * 1024 * 1024)
             throw Invalid("bss exceeds the runtime's mem2 size");
@@ -41,6 +48,8 @@ public sealed class RsoFile
             var entry = table + (uint)i * 8;
             var offset = Word(entry);
             var size = Word(entry + 4);
+            if (i == 0 && (offset != 0 || size != 0))
+                throw Invalid("section zero must be empty");
             if (offset == 0 && size != 0)
             {
                 if (hasBss || size > BssSize)
@@ -90,6 +99,7 @@ public sealed class RsoFile
         var stride = exports ? 16u : 12u;
         var (start, size) = Table(header, stride);
         var names = Word(header + 8);
+        CheckRange(names, 0, "symbol names");
         var limit = (uint)Raw.Length;
         foreach (var other in new uint[] { 0x30, 0x38, 0x40, 0x48, 0x4c, 0x54 })
         {
@@ -118,7 +128,7 @@ public sealed class RsoFile
             // debug builds retain names for stripped dwarf sections.
             if (exports && !sel && section < Sections.Count && Sections[(int)section].Size == 0 &&
                 bytes[..length].StartsWith(".dwarf"u8)) continue;
-            if (exports && section != 0xfff1 &&
+            if (exports && section != 0xfff1 && !(sel && section == SelSections.ExtabIndex) &&
                 (section >= Sections.Count || (!sel && value > Sections[(int)section].Size)))
                 throw Invalid("export outside its section");
             symbols.Add(new RsoSymbol(Encoding.Latin1.GetString(bytes[..length]), value, section));
@@ -129,20 +139,31 @@ public sealed class RsoFile
     private void ReadRelocations(uint header, bool external, List<RsoRelocation> result)
     {
         var (start, size) = Table(header, 12);
+        uint previous = uint.MaxValue, groupStart = 0;
         for (var entry = start; entry < start + size; entry += 12)
         {
             var offset = Word(entry);
             var key = Word(entry + 4);
             var index = key >> 8;
             var type = (RelocationType)(byte)key;
+            if (index != previous) groupStart = entry - start;
+            previous = index;
             if (type == RelocationType.R_PPC_NONE)
                 continue;
             if (external ? index >= Imports.Count : index != 0xfff1 && index >= Sections.Count)
                 throw Invalid("invalid relocation index");
-            var width = type is RelocationType.R_PPC_ADDR16 or RelocationType.R_PPC_ADDR16_LO
-                or RelocationType.R_PPC_ADDR16_HI or RelocationType.R_PPC_ADDR16_HA ? 2ul : 4ul;
-            if (!ContainsPatch(offset, width))
+            if (external)
+            {
+                // the sdk walks from the import's offset until the index changes.
+                var first = Imports[(int)index].Section;
+                if (first < groupStart || first > entry - start)
+                    throw Invalid("relocation outside its import list");
+            }
+            // sda21 can name any byte of the instruction.
+            if (type == RelocationType.R_PPC_EMB_SDA21) offset &= ~3u;
+            if (!ContainsPatch(offset, RelLinker.PatchWidth(type)))
                 throw Invalid("relocation outside a file-backed section");
+            if (!external && type == RelocationType.R_PPC_EMB_SDA21) continue;
             result.Add(new RsoRelocation(offset, index, type, Word(entry + 8), external));
         }
     }
@@ -162,15 +183,17 @@ public sealed class RsoFile
     {
         var start = Word(header);
         var size = Word(header + 4);
-        CheckRange(start, size, "table");
+        CheckRange(start, size, "table", _metadataStart);
         if (size % stride != 0)
             throw Invalid("partial table entry");
         return (start, size);
     }
 
-    private void CheckRange(uint offset, ulong size, string field)
+    private void CheckRange(uint offset, ulong size, string field, uint minimum = 0x58)
     {
-        if ((size > 0 && offset < 0x58) || offset + size > (ulong)Raw.Length)
+        if (size > 0 && offset < minimum)
+            throw Invalid($"{field} overlaps module metadata");
+        if (offset + size > (ulong)Raw.Length)
             throw Invalid($"{field} outside the file");
     }
 

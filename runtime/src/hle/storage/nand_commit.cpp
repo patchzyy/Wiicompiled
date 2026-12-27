@@ -25,7 +25,7 @@ std::string HostPathText(const std::filesystem::path& path);
 namespace NandCommit {
 namespace {
 
-// NANDResult values (nand_internal.h).
+// NANDResult values (nand_file.h).
 constexpr int32_t kResultOk = 0;
 constexpr int32_t kResultUnknown = -64;
 
@@ -37,7 +37,8 @@ bool RemoveFile(const std::filesystem::path& path) {
 // Push the CRT buffer out and then force the OS to put it on the platter, so the data is
 // durable before the rename that publishes it.
 bool FlushFileToDisk(FILE* file) {
-    if (!file) {
+    // a previous write or flush may already have failed with the buffer now empty.
+    if (!file || std::ferror(file)) {
         return false;
     }
     if (std::fflush(file) != 0) {
@@ -150,20 +151,20 @@ int32_t CommitNow(const Request& request) noexcept {
 
     // Only writable handles get the fsync: _commit/FlushFileBuffers fails on a handle that
     // was opened read-only.
-    const bool flushed = request.writable ? FlushFileToDisk(request.file) : true;
-    if (request.file) {
-        std::fclose(request.file);
-    }
+    const bool flushed = !request.writable || FlushFileToDisk(request.file);
+    const bool closed = request.file && std::fclose(request.file) == 0;
+    if ((!flushed || !closed) && request.failed) request.failed->store(true);
+    const bool failed = !flushed || !closed || (request.failed && request.failed->load());
 
     if (!needsCommit) {
-        if (!flushed) {
+        if (failed) {
             LogNandError(request.who, "ERROR: flush of '%s' failed", HostPathText(request.path).c_str());
             return kResultUnknown;
         }
         return kResultOk;
     }
 
-    if (!flushed) {
+    if (failed) {
         LogNandError(request.who, "ERROR: flush of '%s' failed, discarding it and leaving '%s' untouched",
                 HostPathText(request.path).c_str(), HostPathText(request.commitPath).c_str());
         RemoveFile(request.path);

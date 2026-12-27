@@ -40,6 +40,8 @@ Image MakeImage(uint32_t id) {
     put(0x30, 0x01010200);
     put(0x38, 4);
     put(0x3C, 8);
+    put(0x40, 0x20);
+    put(0x44, 0x20);
     put(0x48, kBss);
     put(kSections + 0x08, 0x81);
     put(kSections + 0x0C, 0x10);
@@ -85,6 +87,15 @@ Image MakeRso(uint32_t nameLength) {
 
 const Image kImages[] = {MakeImage(7), MakeImage(9), MakeImage(11), MakeRso(4)};
 
+const Image kWithImports = [] {
+    auto image = MakeImage(13);
+    BigEndian::Write32(image.data() + 0x24, 0xB8);
+    BigEndian::Write32(image.data() + 0x28, 0xA0);
+    BigEndian::Write32(image.data() + 0x2C, 24);
+    BigEndian::Write32(image.data() + 0x48, 0xC0);
+    return image;
+}();
+
 using RsoBytes = std::array<uint8_t, 0xFC>;
 RsoBytes DiscRso(uint8_t fill) {
     RsoBytes raw{};
@@ -98,7 +109,25 @@ RsoBytes DiscRso(uint8_t fill) {
 }
 
 const auto kDiscA = DiscRso(0xEE);
-const auto kDiscB = DiscRso(0xBB);
+const auto kDiscB = [] {
+    auto raw = DiscRso(0xBB);
+    BigEndian::Write32(raw.data() + 0xD0, 0x8F);
+    BigEndian::Write32(raw.data() + 0xD4, 109);
+    BigEndian::Write32(raw.data() + 0xF0, kBss);
+    BigEndian::Write32(raw.data() + 0xF4, 0x100);  // r_ppc_none
+    return raw;
+}();
+const auto kCrossSection = [] {
+    auto raw = DiscRso(0xEE);
+    BigEndian::Write32(raw.data() + 0xD0, 0x8E);
+    return raw;
+}();
+const auto kEmptyInternal = [] {
+    auto raw = DiscRso(0x22);
+    BigEndian::Write32(raw.data() + 0x30, sizeof(RsoBytes));
+    BigEndian::Write32(raw.data() + 0x34, 0);
+    return raw;
+}();
 uint32_t ModuleId(const RsoBytes& raw) {
     uint32_t id = 2166136261u;
     for (size_t i = 8; i < raw.size(); ++i) id = (id ^ raw[i]) * 16777619u;
@@ -109,8 +138,12 @@ const RelModule kModules[] = {
     {7, kRelHomes, kRelHomes + kBss, kRelHomes + kSize, kImages[0].data()},
     {9, kRelHomes + 0x100, kRelHomes + 0x100 + kBss, kRelHomes + 0x100 + kSize, kImages[1].data()},
     {11, kFixedHome, kFixedHome + kBss, kFixedHome + kSize, kImages[2].data()},
+    {13, kRelHomes + 0x200, kRelHomes + 0x200 + kBss, kRelHomes + 0x200 + kSize, kWithImports.data()},
     {ModuleId(kDiscA), kRsoHome, kRsoHome + kBss, kRsoHome + kSize, kImages[3].data(), sizeof(RsoBytes)},
     {ModuleId(kDiscB), kRsoHome + 0x100, kRsoHome + 0x100 + kBss, kRsoHome + 0x100 + kSize, kImages[3].data(), sizeof(RsoBytes)},
+    {ModuleId(kCrossSection), kRsoHome + 0x200, kRsoHome + 0x200 + kBss, kRsoHome + 0x200 + kSize, kImages[3].data(), sizeof(RsoBytes)},
+    {ModuleId(kEmptyInternal), kRsoHome + 0x300, kRsoHome + 0x300 + kBss, kRsoHome + 0x300 + kSize,
+     kEmptyInternal.data(), sizeof(RsoBytes)},
 };
 
 std::map<uint32_t, std::vector<uint8_t>> g_memory;
@@ -178,6 +211,8 @@ void TestLinkAndUnlink() {
             Memory::Read32(kHeapB + 8) == 0, "module was not taken off the list");
     Require(std::equal(kImages[0].begin(), kImages[0].begin() + kTableEnd, Host(kHeapA, kTableEnd)),
             "header was not restored");
+    RequireThrows([] { OSUnlink_HLE(kHeapA); }, "unlinked a module twice");
+    Require(Memory::Read32(kHead) == kHeapB && Memory::Read32(kTail) == kHeapB, "double unlink lost another module");
 
     // the game's writes are gone after the same copy is linked again
     std::fill_n(Host(kRelHomes + 0x90, 0x30), 0x30, uint8_t{0x77});
@@ -188,6 +223,52 @@ void TestLinkAndUnlink() {
     OSUnlink_HLE(kHeapA);
     OSUnlink_HLE(kHeapB);
     Require(Memory::Read32(kHead) == 0 && Memory::Read32(kTail) == 0, "module list is not empty");
+}
+
+void TestLinkImports() {
+    LoadFile(kHeapA, kWithImports);
+    // the import table and relocation streams are only present in the guest copy.
+    constexpr uint32_t ids[] = {9, 13, 0};
+    std::fill_n(Host(kHeapA + 0xC0, 0x21), 0x21, uint8_t{0x77});
+    std::fill_n(Host(kHeapA + 0x800, 0x21), 0x21, uint8_t{0x77});
+    for (uint32_t i = 0; i < 3; ++i) {
+        Memory::Write32(kHeapA + 0xA0 + 8 * i, ids[i]);
+        Memory::Write32(kHeapA + 0xA4 + 8 * i, 0xB8 + 8 * i);
+        Memory::Write32(kHeapA + 0xB8 + 8 * i, 0x0000CB00);
+    }
+    for (uint32_t fixed : {0u, 1u}) {
+        const uint32_t bss = kHeapA + (fixed ? 0xC0 : 0x800);
+        Require(OSLink_HLE(kHeapA, bss, fixed) == 1, "link with imports failed");
+        Require(Memory::Read32(kHeapA + 0x24) == kHeapA + 0xB8 && Memory::Read32(kHeapA + 0x28) == kHeapA + 0xA0,
+                "relocation metadata does not point into the guest copy");
+        Require(Memory::Read32(kHeapA + 0x2C) == (fixed ? 8 : 24), "wrong import size");
+        Require(Memory::Read32(kHeapA + 0xA4) == kHeapA + 0xB8 && Memory::Read32(kHeapA + 0xB8) == 0x0000CB00,
+                "external relocation stream is not available");
+        Require(Filled(bss, 0x20, 0) && Memory::Read8(bss + 0x20) == 0x77, "wrong guest bss clear");
+        Require(OSUnlink_HLE(kHeapA) == 1, "unlink with imports failed");
+        Require(std::equal(kWithImports.begin(), kWithImports.begin() + kTableEnd, Host(kHeapA, kTableEnd)),
+                "unlink did not restore the original import header");
+        Require(Memory::Read32(kHeapA + 0xA4) == 0xB8 && Memory::Read32(kHeapA + 0xAC) == 0xC0 &&
+                Memory::Read32(kHeapA + 0xB4) == 0xC8, "import offsets not restored");
+        Require(Filled(bss, 0x20, 0), "unlink modified reused relocation storage");
+    }
+}
+
+void TestLinkRequirements() {
+    LoadFile(kHeapA + 4, kImages[0]);
+    Require(OSLink_HLE(kHeapA + 4, kHeapA + 0x800) == 0, "misaligned module was linked");
+    LoadFile(kHeapA, kImages[0]);
+    Require(OSLink_HLE(kHeapA, kHeapA + 0x804) == 0, "misaligned bss was accepted");
+    RequireThrows([] { OSLink_HLE(kHeapA, 0); }, "missing bss was accepted");
+    Memory::Write32(kHeapA + 0x1C, 4);
+    Require(OSLink_HLE(kHeapA, kHeapA + 0x800) == 0, "unsupported version was accepted");
+    Memory::Write32(kHeapA + 0x1C, 2);
+    Require(OSLink_HLE(kHeapA, kHeapA + 0x800, 1) == 0, "fixed link requires version 3");
+    Memory::Write32(kHeapA + 0x1C, 3);
+    Memory::Write32(kHeapA + kSections + 8, 0x85);
+    RequireThrows([] { OSLink_HLE(kHeapA, kHeapA + 0x800); }, "changed section layout was accepted");
+    Require(Memory::Read32(kHead) == 0 && Memory::Read32(kTail) == 0 && Memory::Read32(kHeapA + 0x10) == kSections,
+            "failed link changed module state");
 }
 
 void TestFixedAddress() {
@@ -243,19 +324,27 @@ void TestRso() {
     LoadRso(kHeapA);
     Require(RSOLocateObject_HLE(kHeapA, kHeapA + 0xF0, 1) == 1 && Filled(kHeapA + 0xF0, 0x20, 0),
             "rso bss could not reuse internal relocations");
+
+    constexpr uint32_t buffer = 0x80504000;
+    g_memory[buffer].resize(kEmptyInternal.size());
+    LoadRso(buffer, kEmptyInternal);
+    Require(RSOLocateObject_HLE(buffer, kHeapA + 0x100, 0) == 1 &&
+            Memory::Read32(buffer + 0x30) == buffer + kEmptyInternal.size(), "empty table at end of rso");
 }
 
 void TestInvalidRso() {
     LoadRso(kHeapA, kDiscB);
     Require(RSOLocateObject_HLE(kHeapA, kHeapA + 0x100, 1) == 1, "same-layout rso not recognized");
     Require(Memory::Read32(kHeapA + 0x24) == kRsoHome + 0x180, "wrong same-layout rso");
+    Require(Memory::Read32(kHeapA + 0xD0) == kRsoHome + 0x18F, "sda21 byte offset was not preserved");
+    Require(Memory::Read32(kHeapA + 0xF0) == kRsoHome + 0x100 + kBss, "no-op record was not rebased");
     LoadRso(kHeapA, DiscRso(0xAA));
     const auto locate = [] { RSOLocateObject_HLE(kHeapA, kHeapA + 0x100, 1); };
     RequireThrows(locate, "unrecognized rso was accepted");
     LoadRso(kHeapA);
     Require(RSOLocateObject_HLE(kHeapA, 0, 3) == 0, "bad rso mode was accepted");
     RequireThrows([] { RSOLocateObject_HLE(kHeapA, 0, 1); }, "missing rso bss was accepted");
-    Memory::Write32(kHeapA + 0xD0, 0x8E);
+    LoadRso(kHeapA, kCrossSection);
     RequireThrows(locate, "rso relocation crossed a section boundary");
     for (const uint32_t field : {0x08u, 0x0Cu, 0x60u, 0xD0u, 0xE4u, 0xF0u}) {
         LoadRso(kHeapA);
@@ -286,6 +375,8 @@ int main() {
     try {
         Memory::Write32(kStringTable, 0x80400000u);
         TestLinkAndUnlink();
+        TestLinkImports();
+        TestLinkRequirements();
         TestFixedAddress();
         TestUnknownModules();
         TestRso();

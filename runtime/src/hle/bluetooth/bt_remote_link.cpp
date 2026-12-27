@@ -32,6 +32,7 @@ constexpr uint16_t kResultSuccess = 0x0000;
 constexpr uint16_t kResultPending = 0x0001;
 constexpr uint16_t kResultPsmNotSupported = 0x0002;
 constexpr uint16_t kResultNoResources = 0x0004;
+constexpr uint16_t kConfigPending = 0x0004;
 
 constexpr uint8_t kOptionMtu = 0x01;
 constexpr uint8_t kOptionFlushTimeout = 0x02;
@@ -49,6 +50,8 @@ constexpr uint8_t kHidVirtualCableUnplug = 0x5;
 constexpr uint8_t kHidDataInput = 0xA1;
 
 constexpr uint64_t kRequestTimeoutUs = 10'000'000;
+constexpr uint64_t kExtendedTimeoutUs = 60'000'000;
+constexpr uint64_t kConfigurationTimeoutUs = 120'000'000;
 constexpr uint64_t kRetryDelayUs = 3'000'000;
 constexpr uint8_t kReasonRemoteUserTerminated = 0x13;
 // Output reports carry at most 21 payload bytes; anything longer is not a Wii Remote report.
@@ -61,17 +64,28 @@ using namespace L2capDetail;
 
 RemoteLink::RemoteLink(Controller& controller, size_t slot) : m_controller(controller), m_slot(slot) {}
 
+void RemoteLink::Channel::StartTimer(uint64_t nowUs, bool extended) {
+    if (extended && pending) return;
+    pending = extended;
+    deadlineUs = nowUs + (extended ? kExtendedTimeoutUs : kRequestTimeoutUs);
+}
+
 void RemoteLink::Reset() {
-    ClearConnection();
-    m_baseband = Baseband::Idle;
-    SetState(LinkState::Down);
+    ClearConnection(true);
     m_retryAtUs = 0;
 }
 
-void RemoteLink::ClearConnection() {
+void RemoteLink::ClearConnection(bool byGuest) {
+    // going down releases the slot for reassignment, so park its current owner first
+    if (byGuest && m_everReady) {
+        m_connectWanted = false;
+        m_controller.Host().OnGuestDisconnect(m_slot);
+    }
     m_channels.clear();
     m_guestInitiated = false;
     m_everReady = false;
+    m_baseband = Baseband::Idle;
+    SetState(LinkState::Down);
 }
 
 bool RemoteLink::Discoverable() const {
@@ -110,7 +124,8 @@ void RemoteLink::Tick(uint64_t nowUs) {
             m_connectWanted = false;
             return;
         }
-        if (!m_guestInitiated) {
+        // once linked, leave channels closed by the guest alone
+        if (!m_guestInitiated && !m_everReady) {
             const Channel* control = FindByPsm(kPsmHidControl);
             if (control == nullptr) {
                 RequestChannel(kPsmHidControl, nowUs);
@@ -119,9 +134,8 @@ void RemoteLink::Tick(uint64_t nowUs) {
             }
         }
         for (const Channel& channel : m_channels) {
-            const bool waiting = (channel.weInitiated && !channel.connected) ||
-                                 (channel.configSent && !channel.localConfigured);
-            if (waiting && nowUs - channel.requestUs > kRequestTimeoutUs) {
+            const bool configExpired = channel.connected && nowUs >= channel.configDeadlineUs;
+            if (!channel.Open() && (nowUs >= channel.deadlineUs || configExpired)) {
                 std::cerr << "[bluetooth] Wii Remote " << (m_slot + 1) << ": L2CAP channel 0x" << std::hex
                           << channel.psm << std::dec << " did not open, dropping the connection" << std::endl;
                 DropFromRemote(kReasonRemoteUserTerminated);
@@ -158,8 +172,7 @@ void RemoteLink::SendInput(const Channel& interrupt, const std::vector<uint8_t>&
 }
 
 
-void RemoteLink::OnAccepted(uint8_t role) {
-    (void)role;
+void RemoteLink::OnAccepted() {
     m_baseband = Baseband::Connected;
     m_guestInitiated = false;
     m_everReady = false;
@@ -188,26 +201,13 @@ bool RemoteLink::OnPaged(uint64_t nowUs) {
 }
 
 void RemoteLink::OnDisconnected(bool byGuest, uint64_t nowUs) {
-    const bool wasReady = m_everReady;
-    ClearConnection();
-    m_baseband = Baseband::Idle;
-    SetState(LinkState::Down);
-    if (byGuest && wasReady) {
-        m_connectWanted = false;
-        m_controller.Host().OnGuestDisconnect(m_slot);
-    } else {
-        m_retryAtUs = nowUs + kRetryDelayUs;
-    }
+    if (!byGuest || !m_everReady) m_retryAtUs = nowUs + kRetryDelayUs;
+    ClearConnection(byGuest);
 }
 
 void RemoteLink::DropFromRemote(uint8_t reason) {
-    std::vector<uint8_t> event = {0x05, 4, 0x00};
-    PutLe16(event, Controller::ConnectionHandle(m_slot));
-    event.push_back(reason);
-    m_controller.QueueEvent(std::move(event));
-    ClearConnection();
-    m_baseband = Baseband::Idle;
-    SetState(LinkState::Down);
+    m_controller.CompleteDisconnection(m_slot, reason);
+    ClearConnection(false);
 }
 
 void RemoteLink::SetState(LinkState state) {
@@ -243,6 +243,11 @@ RemoteLink::Channel* RemoteLink::FindByPsm(uint16_t psm) {
         if (channel.psm == psm) return &channel;
     }
     return nullptr;
+}
+
+bool RemoteLink::RemoteCidAvailable(uint16_t cid) const {
+    return cid >= kFirstDynamicCid && std::none_of(m_channels.begin(), m_channels.end(),
+        [cid](const Channel& channel) { return channel.remoteCid == cid; });
 }
 
 uint16_t RemoteLink::AllocateCid() const {
@@ -286,7 +291,7 @@ void RemoteLink::RequestChannel(uint16_t psm, uint64_t nowUs) {
     channel.localCid = AllocateCid();
     channel.weInitiated = true;
     channel.connectIdent = NextIdent();
-    channel.requestUs = nowUs;
+    channel.StartTimer(nowUs);
     std::vector<uint8_t> data;
     PutLe16(data, psm);
     PutLe16(data, channel.localCid);
@@ -295,9 +300,9 @@ void RemoteLink::RequestChannel(uint16_t psm, uint64_t nowUs) {
 }
 
 void RemoteLink::SendConfigRequest(Channel& channel) {
-    channel.configSent = true;
+    channel.configDeadlineUs = m_nowUs + kConfigurationTimeoutUs;
     channel.configIdent = NextIdent();
-    channel.requestUs = m_nowUs;
+    channel.StartTimer(m_nowUs);
     std::vector<uint8_t> data;
     PutLe16(data, channel.remoteCid);
     PutLe16(data, 0);
@@ -307,8 +312,9 @@ void RemoteLink::SendConfigRequest(Channel& channel) {
     SendSignal(kConfigurationRequest, channel.configIdent, data);
 }
 
-void RemoteLink::ReceiveL2cap(const uint8_t* frame, size_t size) {
+void RemoteLink::ReceiveL2cap(const uint8_t* frame, size_t size, uint64_t nowUs) {
     if (m_baseband != Baseband::Connected || size < 4) return;
+    m_nowUs = nowUs;
     const uint16_t length = Le16(frame);
     const uint16_t cid = Le16(frame + 2);
     if (length != size - 4) {
@@ -323,7 +329,7 @@ void RemoteLink::ReceiveL2cap(const uint8_t* frame, size_t size) {
 }
 
 void RemoteLink::HandleSignalling(const uint8_t* data, size_t size) {
-    while (size >= 4) {
+    while (size >= 4 && m_baseband == Baseband::Connected) {
         const uint8_t code = data[0];
         const uint8_t ident = data[1];
         const uint16_t length = Le16(data + 2);
@@ -337,7 +343,7 @@ void RemoteLink::HandleSignalling(const uint8_t* data, size_t size) {
         case kConfigurationRequest: HandleConfigurationRequest(ident, p, length); break;
         case kConfigurationResponse: HandleConfigurationResponse(ident, p, length); break;
         case kDisconnectionRequest: HandleDisconnectionRequest(ident, p, length); break;
-        case kDisconnectionResponse: HandleDisconnectionResponse(p, length); break;
+        case kDisconnectionResponse: break; // only the guest sends disconnection requests
         case kEchoRequest: SendSignal(kEchoResponse, ident, std::vector<uint8_t>(p, p + length)); break;
         case kInformationRequest: {
             if (length >= 2) {
@@ -371,6 +377,10 @@ void RemoteLink::HandleConnectionRequest(uint8_t ident, const uint8_t* p, size_t
     if (n < 4) return;
     const uint16_t psm = Le16(p);
     const uint16_t scid = Le16(p + 2);
+    if (!RemoteCidAvailable(scid)) {
+        RejectInvalidCid(ident, 0, scid);
+        return;
+    }
     uint16_t result = kResultSuccess;
     uint16_t dcid = 0;
     if (psm != kPsmSdp && psm != kPsmHidControl && psm != kPsmHidInterrupt) {
@@ -403,16 +413,18 @@ void RemoteLink::HandleConnectionResponse(uint8_t ident, const uint8_t* p, size_
     const uint16_t dcid = Le16(p);
     const uint16_t scid = Le16(p + 2);
     const uint16_t result = Le16(p + 4);
-    Channel* channel = FindByLocal(scid);
-    if (channel == nullptr || !channel->weInitiated || channel->connected || channel->connectIdent != ident) {
-        return;
-    }
+    // pending and refused responses need not contain valid channel ids
+    auto channel = std::find_if(m_channels.begin(), m_channels.end(), [ident](const Channel& c) {
+        return c.weInitiated && !c.connected && c.connectIdent == ident;
+    });
+    if (channel == m_channels.end()) return;
     if (result == kResultSuccess) {
+        if (channel->localCid != scid || !RemoteCidAvailable(dcid)) return;
         channel->remoteCid = dcid;
         channel->connected = true;
         SendConfigRequest(*channel);
     } else if (result == kResultPending) {
-        channel->requestUs = m_nowUs;
+        channel->StartTimer(m_nowUs, true);
     } else {
         std::cerr << "[bluetooth] Wii Remote " << (m_slot + 1) << ": the game refused L2CAP PSM 0x" << std::hex
                   << channel->psm << " (result 0x" << result << ")" << std::dec << std::endl;
@@ -421,23 +433,28 @@ void RemoteLink::HandleConnectionResponse(uint8_t ident, const uint8_t* p, size_
     }
 }
 
+void RemoteLink::RejectInvalidCid(uint8_t ident, uint16_t dcid, uint16_t scid) {
+    std::vector<uint8_t> reply;
+    PutLe16(reply, 0x0002);
+    PutLe16(reply, dcid);
+    PutLe16(reply, scid);
+    SendSignal(kCommandReject, ident, reply);
+}
+
 void RemoteLink::HandleConfigurationRequest(uint8_t ident, const uint8_t* p, size_t n) {
     if (n < 4) return;
     const uint16_t dcid = Le16(p);
     const uint16_t flags = Le16(p + 2);
     Channel* channel = FindByLocal(dcid);
     if (channel == nullptr) {
-        std::vector<uint8_t> reply;
-        PutLe16(reply, 0x0002); // invalid CID
-        PutLe16(reply, dcid);
-        PutLe16(reply, 0);
-        SendSignal(kCommandReject, ident, reply);
+        RejectInvalidCid(ident, dcid, 0);
         return;
     }
     channel->pendingOptions.insert(channel->pendingOptions.end(), p + 4, p + n);
     std::vector<uint8_t> reply;
     PutLe16(reply, channel->remoteCid);
     if (flags & 1) {
+        if (channel->localConfigured) channel->StartTimer(m_nowUs);
         PutLe16(reply, 1);
         PutLe16(reply, kResultSuccess);
         SendSignal(kConfigurationResponse, ident, reply);
@@ -472,18 +489,16 @@ void RemoteLink::HandleConfigurationResponse(uint8_t ident, const uint8_t* p, si
     const uint16_t flags = Le16(p + 2);
     const uint16_t result = Le16(p + 4);
     Channel* channel = FindByLocal(scid);
-    if (channel == nullptr || !channel->configSent || channel->configIdent != ident) return;
-    if (flags & 1) {
-        return;
-    }
-    if (result == kResultSuccess) {
+    if (!channel || !channel->connected || channel->configIdent != ident || channel->localConfigured) return;
+    channel->StartTimer(m_nowUs, result == kConfigPending);
+    if (result == kConfigPending) return;
+    if (!(flags & 1) && result == kResultSuccess) {
         channel->localConfigured = true;
         UpdateState();
         return;
     }
-    // Our only option is the MTU; offer the default instead.
+    // an empty request fetches any remaining options or retries with the default mtu
     channel->configIdent = NextIdent();
-    channel->requestUs = m_nowUs;
     std::vector<uint8_t> data;
     PutLe16(data, channel->remoteCid);
     PutLe16(data, 0);
@@ -494,22 +509,15 @@ void RemoteLink::HandleDisconnectionRequest(uint8_t ident, const uint8_t* p, siz
     if (n < 4) return;
     const uint16_t dcid = Le16(p);
     const uint16_t scid = Le16(p + 2);
-    std::vector<uint8_t> reply;
-    PutLe16(reply, dcid);
-    PutLe16(reply, scid);
-    SendSignal(kDisconnectionResponse, ident, reply);
-    m_channels.erase(std::remove_if(m_channels.begin(), m_channels.end(),
-                                    [&](const Channel& c) { return c.localCid == dcid; }),
-                     m_channels.end());
-    UpdateState();
-}
-
-void RemoteLink::HandleDisconnectionResponse(const uint8_t* p, size_t n) {
-    if (n < 4) return;
-    const uint16_t scid = Le16(p + 2);
-    m_channels.erase(std::remove_if(m_channels.begin(), m_channels.end(),
-                                    [&](const Channel& c) { return c.localCid == scid; }),
-                     m_channels.end());
+    const auto* channel = FindByLocal(dcid);
+    if (!channel) {
+        RejectInvalidCid(ident, dcid, scid);
+        return;
+    }
+    if (!scid || channel->remoteCid != scid) return;
+    m_controller.DiscardAcl(Controller::ConnectionHandle(m_slot), scid);
+    SendSignal(kDisconnectionResponse, ident, std::vector<uint8_t>(p, p + 4));
+    std::erase_if(m_channels, [dcid](const Channel& c) { return c.localCid == dcid; });
     UpdateState();
 }
 
@@ -539,12 +547,8 @@ void RemoteLink::HandleHidControl(Channel& channel, const uint8_t* data, size_t 
         return;
     case kHidControl:
         if (param == kHidVirtualCableUnplug) {
-            const bool wasReady = m_everReady;
-            DropFromRemote(kReasonRemoteUserTerminated);
-            if (wasReady) {
-                m_connectWanted = false;
-                m_controller.Host().OnGuestDisconnect(m_slot);
-            }
+            m_controller.CompleteDisconnection(m_slot, kReasonRemoteUserTerminated);
+            ClearConnection(true);
         }
         return;
     case kHidSetReport:

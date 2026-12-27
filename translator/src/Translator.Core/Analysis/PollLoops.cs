@@ -31,6 +31,7 @@ public sealed class PollLoops
         ["OSGetTime"] = new(Effect: Effect.ReadsClock),
         ["__OSGetSystemTime"] = new(Effect: Effect.ReadsClock),
         ["OSYieldThread"] = new(),
+        ["OSWakeupThread"] = new(GprReads: 1u << 3),
         ["PPCSync"] = new(),
         ["VIGetRetraceCount"] = new(),
         ["VIGetNextField"] = new()

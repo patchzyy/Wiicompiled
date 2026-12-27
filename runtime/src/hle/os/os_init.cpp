@@ -128,15 +128,14 @@ PPC_NATIVE_OVERRIDE(OSGetResetCode, OSGetResetCode_HLE, uint32_t, (), ());
 
 // __OSInitSTM: real version opens /dev/stm/* handles. we stub it by writing
 // fake handles and the success flag into the SDA (r13) block so OSResetSystem's checks pass.
-extern "C" uint32_t __OSInitSTM_HLE(CpuContext* ctx)
+extern "C" uint32_t __OSInitSTM_HLE()
 {
-    CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
-    if (!cpu) return 0;
-
     RT_LOG(RT_TAG_OS) << "__OSInitSTM_HLE called: initializing STM state" << std::endl;
 
-    // fake non-zero handles so callers' zero-checks pass. the Power/Reset callback pointers are left
-    // unset; safe since we never fire the STM hardware interrupt that would invoke them.
+    // the sdk resets the callback even when the handles were already open
+    const uint32_t defaultPower = GUEST_ADDRESS(__OSDefaultPowerCallback);
+    ::Memory::TryWrite32(GUEST_ADDRESS(STM::sPowerCallback), IsGuestSymbolKnown(defaultPower) ? defaultPower : 0);
+    ::Memory::TryWrite32(GUEST_ADDRESS(STM::sHandlerActive), 1);
     ::Memory::TryWrite32(GUEST_ADDRESS(STM::sInitialized), 1);
     ::Memory::TryWrite32(GUEST_ADDRESS(STM::sImmediateHandle), 0x00535401); // "ST\x01"
     ::Memory::TryWrite32(GUEST_ADDRESS(STM::sEventHookHandle), 0x00535402); // "ST\x02"
@@ -146,52 +145,51 @@ extern "C" uint32_t __OSInitSTM_HLE(CpuContext* ctx)
 }
 
 // Register the function
-PPC_NATIVE_OVERRIDE(__OSInitSTM, __OSInitSTM_HLE, uint32_t, (CpuContext* ctx), (ctx));
+PPC_NATIVE_OVERRIDE(__OSInitSTM, __OSInitSTM_HLE, uint32_t, (), ());
 
 
-extern "C" void OS____PSInit()
+extern "C" void OS____PSInit(CpuContext* cpu)
 {
-    RT_LOG(RT_TAG_OS) << "OS____PSInit called (stubbed)" << std::endl;
+    // enable paired singles and quantized loads and stores
+    cpu->hid2 |= 0xa0000000u;
+    std::memset(cpu->gqr, 0, sizeof(cpu->gqr));
 }
 
-PPC_NATIVE_OVERRIDE_VOID(__OSPSInit, OS____PSInit, (), ());
+extern "C" void OS____CacheInit(CpuContext* cpu);
 
-
-
-extern "C" void __init_hardware()
+extern "C" void InitHardware_HLE(CpuContext* cpu)
 {
-    RT_LOG(RT_TAG_OS) << "__init_hardware called (stubbed)" << std::endl;
+    OS____PSInit(cpu);
+    OS____CacheInit(cpu);
 }
 
-PPC_NATIVE_OVERRIDE_VOID(__init_hardware,__init_hardware, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__OSPSInit, OS____PSInit, (CpuContext* cpu), (cpu));
+PPC_NATIVE_OVERRIDE_VOID(__init_hardware, InitHardware_HLE, (CpuContext* cpu), (cpu));
 
 
-// PPC SPR (Special Purpose Register) access stubs; these registers don't exist on x86 so
-// each one just logs and no-ops.
+extern "C" void PPCMfhid0_HLE(CpuContext* cpu)
+{
+    cpu->gpr[3] = cpu->hid0;
+}
+PPC_NATIVE_OVERRIDE_VOID(PPCMfhid0, PPCMfhid0_HLE, (CpuContext* cpu), (cpu));
+
+extern "C" void PPCMthid0_HLE(CpuContext* cpu)
+{
+    // the instruction cache flush bit clears on completion
+    cpu->hid0 = cpu->gpr[3] & ~0x800u;
+}
+PPC_NATIVE_OVERRIDE_VOID(PPCMthid0, PPCMthid0_HLE, (CpuContext* cpu), (cpu));
+
+extern "C" void PPCDisableSpeculation_HLE(CpuContext* cpu)
+{
+    cpu->hid0 |= 0x200u;
+}
+PPC_NATIVE_OVERRIDE_VOID(PPCDisableSpeculation, PPCDisableSpeculation_HLE, (CpuContext* cpu), (cpu));
 
 // Each PPC_NATIVE_OVERRIDE_VOID line stays written out per stub (not looped) because the
 // translator text-scans them to decide which addresses to skip translating.
 #define PPC_SPR_STUB_BODY(name, message) \
     extern "C" void name() { RT_LOG(RT_TAG_OS) << message << std::endl; }
-
-PPC_SPR_STUB_BODY(PPCMfhid0_HLE, "PPCMfhid0 called (stubbed) - Move From HID0")
-PPC_NATIVE_OVERRIDE_VOID(PPCMfhid0, PPCMfhid0_HLE, (), ());
-
-PPC_SPR_STUB_BODY(PPCMthid0_HLE, "PPCMthid0 called (stubbed) - Move To HID0")
-PPC_NATIVE_OVERRIDE_VOID(PPCMthid0, PPCMthid0_HLE, (), ());
-
-extern "C" void PPCMtdec_HLE()
-{
-    static std::atomic<int> logCount{0};
-    if (logCount.fetch_add(1) < 4) {
-        RT_LOG(RT_TAG_OS) << "PPCMtdec called (stubbed) - Move To Decrementer" << std::endl;
-    }
-    // We don't simulate decrementer exceptions, so pump due alarms here instead. Capped at
-    // 32, not 1: a single alarm let unrelated periodic alarms backlog and delay
-    // AsyncDisplay's pacing alarm by multiple retraces.
-    OS_HLE_ProcessAlarms(32);
-}
-PPC_NATIVE_OVERRIDE_VOID(PPCMtdec, PPCMtdec_HLE, (), ());
 
 extern "C" void PPCSync()
 {
@@ -219,20 +217,9 @@ PPC_NATIVE_OVERRIDE_VOID(PPCMtpmc3, PPCMtpmc3_HLE, (), ());
 PPC_SPR_STUB_BODY(PPCMtpmc4_HLE, "PPCMtpmc4 called (stubbed) - Move To PMC4")
 PPC_NATIVE_OVERRIDE_VOID(PPCMtpmc4, PPCMtpmc4_HLE, (), ());
 
-extern "C" uint32_t PPCMfhid2_impl()
-{
-    if (CpuContext* cpu = TryGetCpuContext()) {
-        if (cpu->hid2 == 0) {
-            cpu->hid2 = 0x10000000u;
-        }
-        return cpu->hid2;
-    }
-    return 0x10000000u;
-}
-// Register the function using a return-value stub
 extern "C" void PPCMfhid2_HLE(CpuContext* ctx)
 {
-    ctx->gpr[3] = PPCMfhid2_impl();
+    ctx->gpr[3] = ctx->hid2;
 }
 REGISTER_TRANSLATED_FUNCTION(PPCMfhid2, PPCMfhid2_HLE);
 
@@ -255,9 +242,6 @@ PPC_NATIVE_OVERRIDE_VOID(PPCMfwpar, PPCMfwpar_HLE, (), ());
 PPC_SPR_STUB_BODY(PPCMtwpar_HLE,
                   "PPCMtwpar called (stubbed) - Move To Write Pipe Address Register")
 PPC_NATIVE_OVERRIDE_VOID(PPCMtwpar, PPCMtwpar_HLE, (), ());
-
-PPC_SPR_STUB_BODY(PPCDisableSpeculation_HLE, "PPCDisableSpeculation called (stubbed)")
-PPC_NATIVE_OVERRIDE_VOID(PPCDisableSpeculation, PPCDisableSpeculation_HLE, (), ());
 
 PPC_SPR_STUB_BODY(PPCMthid4_HLE, "PPCMthid4 called (stubbed) - Move To HID4")
 PPC_NATIVE_OVERRIDE_VOID(PPCMthid4, PPCMthid4_HLE, (), ());

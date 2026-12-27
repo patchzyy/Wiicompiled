@@ -1050,17 +1050,9 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
         }
     }
 
-    private static bool IsScalarHelperConsumer(string target)
-    {
-        if (target.Equals("PPC_Fres", StringComparison.OrdinalIgnoreCase) ||
-            target.Equals("PPC_Frsqrte", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        return !PpcFloatCallSemantics.IsPairedConsumerTarget(target) &&
-               PpcFloatCallSemantics.IsScalarFloatConsumerTarget(target);
-    }
+    private static bool IsScalarHelperConsumer(string target) =>
+        !PpcFloatCallSemantics.IsPairedConsumerTarget(target) &&
+        PpcFloatCallSemantics.IsScalarFloatConsumerTarget(target);
 
     private static bool InferReturnsPairedScalarFloat(
         IrFunction function,

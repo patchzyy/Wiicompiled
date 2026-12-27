@@ -90,8 +90,11 @@ static void QueueNandCommand(PendingNandCallback cb) {
     g_pendingNandCallbacks.push_back(std::move(cb));
 }
 
-void NandQueueCommandCallback(uint32_t callbackPtr, int32_t result, uint32_t commandBlock) {
+int32_t NandQueueCommandCallback(uint32_t callbackPtr, int32_t result, uint32_t commandBlock) {
+    // callers release the request on an immediate error. only accepted requests get a completion.
+    if (!NandValidAsyncCommand(callbackPtr, commandBlock)) return NAND_RESULT_INVALID;
     QueueNandCommand({callbackPtr, result, commandBlock});
+    return NAND_RESULT_OK;
 }
 
 void NandQueueCommitCallback(uint32_t callbackPtr, uint32_t callbackArg,

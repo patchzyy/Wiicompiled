@@ -1,6 +1,7 @@
 #include "wiimote_host.h"
 
 #include "controller_button_names.h"
+#include "hle/hollywood_gpio.h"
 #include "input_bindings.h"
 #include "physical_remotes.h"
 #include "remote_client.h"
@@ -49,6 +50,14 @@ std::atomic<bool> g_autoPair{true};
 RemoteBackend* client = nullptr;
 
 RemoteBackend& Backend() { return client ? *client : PhysicalRemotes(); }
+
+// only the guest thread can read the latched sensor bar power
+IrPointer SensorBarPointer(IrPointer pointer) {
+    if (pointer.x < 0) return {};
+    uint32_t gpio = 0;
+    HollywoodGpio_Read32(kHollywoodGpioBOut, gpio);
+    return (gpio & (1u << 8)) ? pointer : IrPointer{};
+}
 
 IrPointer MousePointer() {
     auto* window = aurora_get_window();
@@ -137,6 +146,12 @@ struct MappedRemote {
         return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
     }
 
+    RemoteInput GuestInput() const {
+        auto sample = input;
+        sample.pointer = SensorBarPointer(input.pointer);
+        return sample;
+    }
+
     Extension extension;
     std::string device, deviceId;
     bool exclusive = false;
@@ -165,6 +180,7 @@ public:
     bool PopInputReport(size_t slot, std::vector<uint8_t>& report) override;
     void SendOutputReport(size_t slot, const uint8_t* report, size_t size) override;
     void OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) override;
+    void OnSniffInterval(size_t slot, uint16_t slots) override;
     void OnGuestDisconnect(size_t slot) override;
     void OnGuestInquiry(bool active) override;
     const char* DeviceName(size_t slot) const override;
@@ -220,12 +236,12 @@ bool GameHost::PopInputReport(size_t slot, std::vector<uint8_t>& report) {
     if (auto* pad = Mapped(slot)) {
         std::lock_guard lock(pad->mutex);
         return pad->link == Bluetooth::LinkState::Ready && pad->connected && !pad->asleep &&
-               pad->protocol.Pop(report, pad->input, MappedRemote::NowUs());
+               pad->protocol.Pop(report, pad->GuestInput(), MappedRemote::NowUs());
     }
     if (slot >= m_extensions.size()) return false;
     if (slot != 0 || !g_useMouse) return ReadPhysical(slot, report);
     auto read = [this](std::vector<uint8_t>& next) { return ReadPhysical(0, next); };
-    return m_mouseReports.Pop(report, InputBindings::InputBlocked() ? IrPointer{} : g_mouse.load(), read);
+    return m_mouseReports.Pop(report, InputBindings::InputBlocked() ? IrPointer{} : SensorBarPointer(g_mouse.load()), read);
 }
 
 bool GameHost::ReadPhysical(size_t slot, std::vector<uint8_t>& report) {
@@ -246,15 +262,18 @@ bool GameHost::ReadPhysical(size_t slot, std::vector<uint8_t>& report) {
 void GameHost::SendOutputReport(size_t slot, const uint8_t* report, size_t size) {
     if (auto* pad = Mapped(slot)) {
         std::lock_guard lock(pad->mutex);
-        if (pad->link == Bluetooth::LinkState::Ready) pad->protocol.Output(report, size);
+        if (pad->link == Bluetooth::LinkState::Ready) pad->protocol.Output(report, size, pad->GuestInput());
         return;
     }
     if (slot >= m_extensions.size() || size == 0) return;
     m_extensions[slot].ObserveOutput(report, size);
-    if (slot == 0 && g_useMouse && size >= 3 && report[0] == 0x12) {
-        std::vector<uint8_t> mode(report, report + size);
-        mode[1] = m_mouseReports.ReportFlags(mode[2], mode[1]);
-        return Backend().SendOutputReport(slot, mode.data(), size);
+    if (slot == 0 && g_useMouse) {
+        m_mouseReports.ObserveOutput(report, size);
+        if (size >= 3 && report[0] == 0x12) {
+            std::vector<uint8_t> mode(report, report + size);
+            mode[1] = m_mouseReports.ReportFlags(mode[2], mode[1]);
+            return Backend().SendOutputReport(slot, mode.data(), size);
+        }
     }
     Backend().SendOutputReport(slot, report, size);
 }
@@ -269,7 +288,7 @@ void GameHost::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
         if (mapped->active) {
             if (state == Bluetooth::LinkState::Down) {
                 mapped->protocol.Reset(mapped->extension);
-                mapped->wake = true;
+                mapped->wake = !mapped->asleep;
             } else if (state == Bluetooth::LinkState::Ready) {
                 RT_LOG(RT_TAG_HLE) << "Mapped Wii Remote connected to the game" << std::endl;
             }
@@ -281,6 +300,13 @@ void GameHost::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
         if (slot == 0) m_mouseReports = {};
     }
     Backend().OnLinkStateChanged(slot, state);
+}
+
+void GameHost::OnSniffInterval(size_t slot, uint16_t slots) {
+    if (auto* pad = Mapped(slot)) {
+        std::lock_guard lock(pad->mutex);
+        pad->protocol.SetSniffInterval(slots);
+    }
 }
 
 void GameHost::OnGuestDisconnect(size_t slot) {

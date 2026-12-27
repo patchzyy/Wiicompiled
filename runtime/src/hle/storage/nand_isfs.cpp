@@ -4,7 +4,9 @@
 
 #include "nand_internal.h"
 #include "dvd.h"
-#include "host_file.h"
+#include "es_view.h"
+#include "nand_file.h"
+#include "nand_usage.h"
 
 #include "disc_info.h"
 #include "discord_presence.h"
@@ -68,6 +70,7 @@ static constexpr int32_t ISFS_DEV_FD = 1;
 static constexpr int32_t DI_DEV_FD = 2;
 static constexpr int32_t ES_DEV_FD = 3;
 static constexpr int32_t DOLPHIN_DEV_FD = 4;
+static constexpr int32_t ES_EINVAL = -1017;
 static constexpr uint32_t ES_IOCTL_GETDEVICEID = 0x07;
 static constexpr uint32_t ES_IOCTL_GETCONTENTCOUNT = 0x10;
 static constexpr uint32_t ES_IOCTL_GETCONTENTS = 0x11;
@@ -76,11 +79,15 @@ static constexpr uint32_t ES_IOCTL_GETTICKETVIEWS = 0x13;
 static constexpr uint32_t ES_IOCTL_GETTMDVIEWSIZE = 0x14;
 static constexpr uint32_t ES_IOCTL_GETTMDVIEW = 0x15;
 static constexpr uint32_t ES_IOCTL_GETCONSUMPTION = 0x16;
+static constexpr uint32_t ES_IOCTL_DIGETTMDVIEWSIZE = 0x19;
+static constexpr uint32_t ES_IOCTL_DIGETTMDVIEW = 0x1A;
 static constexpr uint32_t ES_IOCTL_DIGETTICKETVIEW = 0x1B;
 static constexpr uint32_t ES_IOCTL_GETDATADIR = 0x1D;
 static constexpr uint32_t ES_IOCTL_GETDEVICECERT = 0x1E;
 static constexpr uint32_t ES_IOCTL_GETTITLEID = 0x20;
 static constexpr uint32_t ES_IOCTL_SIGN = 0x30;
+static constexpr uint32_t ES_IOCTL_GETSTOREDTMDSIZE = 0x34;
+static constexpr uint32_t ES_IOCTL_GETSTOREDTMD = 0x35;
 static constexpr uint32_t ES_IOCTL_DIGETTMDSIZE = 0x39;
 static constexpr uint32_t ES_IOCTL_DIGETTMD = 0x3A;
 static constexpr uint32_t DOLPHIN_IOCTL_GET_ELAPSED_TIME = 0x01;
@@ -432,6 +439,7 @@ extern "C" int32_t NAND_IOS_Open_HLE(uint32_t pathPtr, uint32_t mode) {
     if (std::strncmp(path, "/dev/", 5) == 0) {
         if (std::strcmp(path, "/dev/fs") == 0) {
             CreateDirectoryPath(GetNandBasePath() / CurrentNandDataDir().substr(1));
+            CreateDirectoryPath(GetNandBasePath() / "tmp");
             return ISFS_DEV_FD;
         }
         if (std::strcmp(path, "/dev/di") == 0) {
@@ -458,7 +466,8 @@ extern "C" int32_t NAND_IOS_Open_HLE(uint32_t pathPtr, uint32_t mode) {
         return ISFS_ENOENT;
     }
     
-    // It's a NAND file path
+    if (pathStorage.size() >= 64 || !Memory::Contains(pathPtr, pathStorage.size() + 1)) return ISFS_EINVAL;
+    mode &= 3;
     const std::filesystem::path hostPath = TranslateNandPath(path);
     if (hostPath.empty()) {
         LogNandError("IOS_Open", "FAILED to translate path '%s'", path);
@@ -474,30 +483,11 @@ extern "C" int32_t NAND_IOS_Open_HLE(uint32_t pathPtr, uint32_t mode) {
         SeedFaceLibResource(hostPath);
     }
 
-    // Determine file mode. IOS never creates files on open - creation happens
-    // exclusively through ISFS CreateFile (which we implement). The previous
-    // create-on-open fallback ("w+b") silently materialized 0-byte files (for
-    // example /shared2/sys/net/02/config.dat) that later reads treated as
-    // valid, poisoning persistent state across sessions.
-    const char* fopenMode = "rb";
-    if (mode == 2 || mode == 3) {
-        if (!PathExists(hostPath)) {
-            LogNandWarning("IOS_Open", "'%s' does not exist; open mode %u never creates it",
-                    HostPathText(hostPath).c_str(), mode);
-            return ISFS_ENOENT;
-        }
-        fopenMode = "r+b";      // Write-only opens still need read for seeks
-    }
-
-    FILE* file = NandFopen(hostPath, fopenMode);
-
-    if (!file) {
-        LogNandError("IOS_Open", "FAILED to open '%s'", HostPathText(hostPath).c_str());
-        return ISFS_ENOENT;
-    }
-    
-    int32_t fd = AllocateFd(hostPath, file, mode);
-    return fd;
+    if (IsDirectory(hostPath)) return ISFS_EINVAL;
+    const int32_t fd = OpenFd(hostPath, mode, NandFile::OpenKind::Ios);
+    if (fd == NAND_RESULT_NOEXISTS) return ISFS_ENOENT;
+    if (fd == NAND_RESULT_OPENFD) return ISFS_EFDOPEN;
+    return fd < 0 ? ISFS_EACCESS : fd;
 }
 PPC_NATIVE_OVERRIDE(IOS_Open, NAND_IOS_Open_HLE, int32_t, (uint32_t pathPtr, uint32_t mode), (pathPtr, mode));
 
@@ -516,81 +506,59 @@ extern "C" int32_t NAND_IOS_Close_HLE(uint32_t fd) {
         return Bluetooth_HLE_Close(fd);
     }
     
-    auto* handle = GetHandle(fd);
-    if (!handle) {
-        LogNandError("IOS_Close", "invalid fd=%d", fd);
-        return ISFS_EINVAL;
-    }
-    
-    CloseFd(fd);
-    return ISFS_OK;
+    const int32_t result = CommitAndCloseFd("IOS_Close", fd);
+    if (result == NAND_RESULT_INVALID) return ISFS_EINVAL;
+    return result == NAND_RESULT_OK ? ISFS_OK : ISFS_EIO;
 }
 PPC_NATIVE_OVERRIDE(IOS_Close, NAND_IOS_Close_HLE, int32_t, (uint32_t fd), (fd));
 
 extern "C" int32_t NAND_IOS_Read_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t length) {
+    std::lock_guard<std::mutex> lock(g_fdMutex);
     auto* handle = GetHandle(fd);
     if (!handle || !handle->file) {
         LogNandError("IOS_Read", "invalid fd=%d", fd);
         return ISFS_EINVAL;
     }
     
-    if (!bufferPtr || length == 0) {
-        return 0;
-    }
-    
-    // The host pointer is only valid for the range it was resolved with.
-    if (!Memory::Contains(bufferPtr, length)) {
+    if (!IsValidGuestRange(bufferPtr, length)) {
         LogNandError("IOS_Read", "invalid buffer 0x%08X length=%u", bufferPtr, length);
         return ISFS_EINVAL;
     }
-    uint8_t* buffer = Memory::GetPointer(bufferPtr, length);
-    
-    size_t bytesRead = std::fread(buffer, 1, length, handle->file);
-    handle->position += static_cast<uint32_t>(bytesRead);
-    
-    return static_cast<int32_t>(bytesRead);
+    auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
+    return NandFile::Read(handle->file, handle->mode, buffer, length).value_or(ISFS_EACCESS);
 }
 PPC_NATIVE_OVERRIDE(IOS_Read, NAND_IOS_Read_HLE, int32_t, (uint32_t fd, uint32_t bufferPtr, uint32_t length), (fd, bufferPtr, length));
 
 extern "C" int32_t NAND_IOS_Write_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t length) {
+    std::lock_guard<std::mutex> lock(g_fdMutex);
     auto* handle = GetHandle(fd);
     if (!handle || !handle->file) {
         LogNandError("IOS_Write", "invalid fd=%d", fd);
         return ISFS_EINVAL;
     }
     
-    if (!bufferPtr || length == 0) {
-        return 0;
-    }
-    
-    if (!Memory::Contains(bufferPtr, length)) {
+    if (!IsValidGuestRange(bufferPtr, length)) {
         LogNandError("IOS_Write", "invalid buffer 0x%08X length=%u", bufferPtr, length);
         return ISFS_EINVAL;
     }
-    const uint8_t* buffer = Memory::GetPointer(bufferPtr, length);
-    
-    size_t bytesWritten = std::fwrite(buffer, 1, length, handle->file);
-    std::fflush(handle->file);
-    handle->position += static_cast<uint32_t>(bytesWritten);
-    
-    return static_cast<int32_t>(bytesWritten);
+    const auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
+    return NandFile::Write(handle->file, handle->mode, buffer, length).value_or(ISFS_EACCESS);
 }
 PPC_NATIVE_OVERRIDE(IOS_Write, NAND_IOS_Write_HLE, int32_t, (uint32_t fd, uint32_t bufferPtr, uint32_t length), (fd, bufferPtr, length));
 
 extern "C" int32_t NAND_IOS_Seek_HLE(uint32_t fd, int32_t offset, int32_t whence) {
+    std::lock_guard<std::mutex> lock(g_fdMutex);
     auto* handle = GetHandle(fd);
     if (!handle || !handle->file) {
         LogNandError("IOS_Seek", "invalid fd=%d", fd);
         return ISFS_EINVAL;
     }
     
-    if (std::fseek(handle->file, offset, NandSeekOrigin(whence)) != 0) {
-        LogNandError("IOS_Seek", "fd=%d offset=%d whence=%d FAILED", fd, offset, whence);
-        return ISFS_EIO;
-    }
-    
-    handle->position = static_cast<uint32_t>(std::ftell(handle->file));
-    return static_cast<int32_t>(handle->position);
+    const auto extent = NandProbeFileExtent(handle->file);
+    const auto target = NandFile::SeekTarget(extent.position, extent.size, offset, whence);
+    if (!target) return ISFS_EINVAL;
+    if (std::fseek(handle->file, *target, SEEK_SET) != 0) return ISFS_EIO;
+    return *target;
 }
 PPC_NATIVE_OVERRIDE(IOS_Seek, NAND_IOS_Seek_HLE, int32_t, (uint32_t fd, int32_t offset, int32_t whence), (fd, offset, whence));
 
@@ -614,6 +582,13 @@ enum ISFSCommand {
     ISFS_IOCTL_GETUSAGE = 12,
     ISFS_IOCTL_SHUTDOWN = 13,
 };
+
+static std::filesystem::path IsfsPath(uint32_t address, uint32_t length, uint32_t offset = 0) {
+    if (!address || length < offset + 64 || !Memory::Contains(address, offset + 64)) return {};
+    const auto* path = reinterpret_cast<const char*>(Memory::GetPointer(address + offset, 64));
+    if (!std::memchr(path, '\0', 64)) return {};
+    return TranslateNandPath(path);
+}
 
 extern "C" int32_t NAND_IOS_Ioctl_HLE(
     uint32_t fd,
@@ -645,86 +620,49 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
     // Handle /dev/fs ISFS commands
     if (fd == ISFS_DEV_FD) {
         switch (cmd) {
-            case ISFS_IOCTL_CREATEDIR: {
-                // Input buffer: path + attributes
-                if (!inBufPtr || inLen < 0x4c) {
-                    return ISFS_EINVAL;
-                }
-                const char* path = (const char*)Memory::GetPointer(inBufPtr + 6);
-                const std::filesystem::path hostPath = TranslateNandPath(path);
-                if (hostPath.empty()) {
-                    return ISFS_EINVAL;
-                }
-
-                if (CreateDirectoryPath(hostPath)) {
-                    return ISFS_OK;
-                }
-                return ISFS_EIO;
-            }
-            
-            case ISFS_IOCTL_DELETE: {
-                if (!inBufPtr || inLen < 0x40) {
-                    return ISFS_EINVAL;
-                }
-                const char* path = (const char*)Memory::GetPointer(inBufPtr);
-                const std::filesystem::path hostPath = TranslateNandPath(path);
-                
-                // fs::remove refuses a non-empty directory, matching rmdir.
-                if (NandRemove(hostPath)) {
-                    return ISFS_OK;
-                }
-                return ISFS_ENOENT;
-            }
-            
-            case ISFS_IOCTL_GETATTR: {
-                if (!inBufPtr || !outBufPtr) {
-                    return ISFS_EINVAL;
-                }
-                const char* path = (const char*)Memory::GetPointer(inBufPtr);
-                const std::filesystem::path hostPath = TranslateNandPath(path);
-                
-                if (!PathExists(hostPath)) {
-                    return ISFS_ENOENT;
-                }
-                
-                // Return fake attributes (owner UID, group ID, permissions)
-                // Format: u32 ownerID, u16 groupID, u8 ownerPerm, u8 groupPerm, u8 otherPerm, u8 attrs
-                if (outLen >= 0x4c) {
-                    if (!Memory::Contains(outBufPtr, outLen)) {
-                        return ISFS_EINVAL;
-                    }
-                    std::memset(Memory::GetPointer(outBufPtr, outLen), 0, outLen);
-                    // Owner UID = 0
-                    Memory::Write32(outBufPtr, 0);
-                    // Group ID = 0
-                    Memory::Write16(outBufPtr + 4, 0);
-                    // Permissions: 3 = read/write for all
-                    Memory::Write8(outBufPtr + 0x49, 3); // owner perm
-                    Memory::Write8(outBufPtr + 0x46, 3); // group perm
-                    Memory::Write8(outBufPtr + 0x47, 3); // other perm
-                    Memory::Write8(outBufPtr + 0x48, IsDirectory(hostPath) ? 2 : 1); // attrs (2=dir, 1=file)
-                }
+            case ISFS_IOCTL_FORMAT:
+                return ISFS_EACCESS;
+            case ISFS_IOCTL_SHUTDOWN:
+                NandCommit::WaitForPendingCommits();
                 return ISFS_OK;
-            }
-            
-            case ISFS_IOCTL_CREATEFILE: {
-                if (!inBufPtr || inLen < 0x4c || !Memory::Contains(inBufPtr, 0x4c)) {
-                    return ISFS_EINVAL;
-                }
-                const char* path = (const char*)Memory::GetPointer(inBufPtr + 6);
-                if (!std::memchr(path, '\0', 64)) {
-                    return ISFS_EINVAL;
-                }
-                const std::filesystem::path hostPath = TranslateNandPath(path);
-                if (hostPath.empty()) {
-                    return ISFS_EINVAL;
-                }
-                CreateParentDirectories(hostPath);
+            case ISFS_IOCTL_SETFILEVERCTRL:
+                return inBufPtr && inLen >= 0x4a && Memory::Contains(inBufPtr, 0x4a) ? ISFS_OK : ISFS_EINVAL;
+            case ISFS_IOCTL_CREATEDIR:
+            case ISFS_IOCTL_CREATEFILE:
+            case ISFS_IOCTL_SETATTR: {
+                if (!inBufPtr || inLen < 0x4a || !Memory::Contains(inBufPtr, 0x4a)) return ISFS_EINVAL;
+                const auto hostPath = IsfsPath(inBufPtr, inLen, 6);
+                if (hostPath.empty()) return ISFS_EINVAL;
+                if (cmd == ISFS_IOCTL_SETATTR) return PathExists(hostPath) ? ISFS_OK : ISFS_ENOENT;
+                if (PathExists(hostPath)) return ISFS_EEXIST;
+                if (cmd == ISFS_IOCTL_CREATEDIR) return CreateDirectoryPath(hostPath) ? ISFS_OK : ISFS_EIO;
 
+                CreateParentDirectories(hostPath);
                 const int result = RuntimeHostFile::CreateExclusive(hostPath);
                 return result == 0 ? ISFS_OK : result == EEXIST ? ISFS_EEXIST : ISFS_EIO;
             }
-            
+
+            case ISFS_IOCTL_DELETE: {
+                const auto hostPath = IsfsPath(inBufPtr, inLen);
+                if (hostPath.empty() || hostPath == GetNandBasePath()) return ISFS_EINVAL;
+                if (IsHostPathOpen(hostPath)) return ISFS_EFDOPEN;
+                if (NandRemove(hostPath)) return ISFS_OK;
+                return ISFS_ENOENT;
+            }
+
+            case ISFS_IOCTL_GETATTR: {
+                const auto hostPath = IsfsPath(inBufPtr, inLen);
+                if (hostPath.empty() || !outBufPtr || outLen < 0x4a || !Memory::Contains(outBufPtr, 0x4a)) {
+                    return ISFS_EINVAL;
+                }
+                if (!PathExists(hostPath)) return ISFS_ENOENT;
+
+                // uid, gid, path, three access modes, then the attribute byte.
+                std::array<uint8_t, 0x4a> attributes{};
+                attributes[0x46] = attributes[0x47] = attributes[0x48] = 3;
+                return WriteGuestBytes(outBufPtr, outLen, attributes.data(), attributes.size()) ? ISFS_OK : ISFS_EINVAL;
+            }
+
             case ISFS_IOCTL_GETFILESTATS: {
                 // GETFILESTATS is addressed to a file fd, never to /dev/fs.
                 LogNandWarning("IOS_Ioctl", "GETFILESTATS on ISFS device - unexpected");
@@ -732,81 +670,50 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
             }
             
             case ISFS_IOCTL_RENAME: {
-                if (!inBufPtr || inLen < 0x80) {
-                    return ISFS_EINVAL;
-                }
-                const char* srcPath = (const char*)Memory::GetPointer(inBufPtr);
-                const char* dstPath = (const char*)Memory::GetPointer(inBufPtr + 0x40);
-                const std::filesystem::path srcHost = TranslateNandPath(srcPath);
-                const std::filesystem::path dstHost = TranslateNandPath(dstPath);
-                
-                if (NandRename(srcHost, dstHost)) {
-                    return ISFS_OK;
-                }
-                return ISFS_EIO;
+                if (!inBufPtr || inLen < 0x80 || !Memory::Contains(inBufPtr, 0x80)) return ISFS_EINVAL;
+                const auto srcHost = IsfsPath(inBufPtr, inLen);
+                const auto dstHost = IsfsPath(inBufPtr, inLen, 0x40);
+                if (srcHost.empty() || dstHost.empty() || srcHost == GetNandBasePath() ||
+                    dstHost == GetNandBasePath()) return ISFS_EINVAL;
+                if (!PathExists(srcHost) || !IsDirectory(dstHost.parent_path())) return ISFS_ENOENT;
+                std::lock_guard<std::mutex> lock(g_fdMutex);
+                const auto result = g_fileHandles.Rename(srcHost, dstHost);
+                if (result == NAND_RESULT_OPENFD) return ISFS_EFDOPEN;
+                if (result == NAND_RESULT_INVALID) return ISFS_EINVAL;
+                return result == NAND_RESULT_OK ? ISFS_OK : ISFS_EIO;
             }
-            
+
             case ISFS_IOCTL_GETSTATS: {
-                // Return filesystem stats (fake values)
-                if (outBufPtr && outLen >= 0x1c) {
-                    Memory::Write32(outBufPtr + 0x00, 0x200000);  // Total blocks
-                    Memory::Write32(outBufPtr + 0x04, 0x100000);  // Free blocks
-                    Memory::Write32(outBufPtr + 0x08, 0);         // Used blocks
-                    Memory::Write32(outBufPtr + 0x0C, 0);         // Bad blocks
-                    Memory::Write32(outBufPtr + 0x10, 0);         // Reserved blocks
-                    Memory::Write32(outBufPtr + 0x14, 0x20);      // Block size
-                    Memory::Write32(outBufPtr + 0x18, 0);         // Free inodes
+                if (!outBufPtr || outLen < 0x1c || !Memory::Contains(outBufPtr, 0x1c)) return ISFS_EINVAL;
+                const auto usage = NandUsage::Measure(TranslateNandPath("/"), true, TranslateNandPath("/tmp"));
+                if (!usage) return ISFS_EIO;
+                const auto words = usage->Stats();
+                for (uint32_t i = 0; i < words.size(); ++i) {
+                    Memory::Write32(outBufPtr + i * 4, words[i]);
                 }
                 return ISFS_OK;
             }
-            
-            case ISFS_IOCTL_SETATTR: {
-                // Ignore attribute changes - we don't implement file permissions
-                return ISFS_OK;
-            }
-            
-            case ISFS_IOCTL_GETUSAGE: {
-                // Return usage info (fake values)
-                if (outBufPtr && outLen >= 8) {
-                    Memory::Write32(outBufPtr + 0, 100);   // Files
-                    Memory::Write32(outBufPtr + 4, 10000); // Blocks used
-                }
-                return ISFS_OK;
-            }
-            
-            case ISFS_IOCTL_READDIR: {
-                // Read directory listing
-                // This is complex - return empty for now
-                if (outBufPtr && outLen >= 4) {
-                    Memory::Write32(outBufPtr, 0); // 0 entries
-                }
-                return ISFS_OK;
-            }
-            
+
+            case ISFS_IOCTL_GETUSAGE:
+            case ISFS_IOCTL_READDIR:
+                return ISFS_EINVAL; // vector commands
+
             default:
                 LogNandWarning("IOS_Ioctl", "unknown ISFS cmd=%u", cmd);
-                return ISFS_OK;
-        }
-    }
-    
-    // Handle file-specific commands
-    auto* handle = GetHandle(fd);
-    if (handle && handle->file) {
-        if (cmd == ISFS_IOCTL_GETFILESTATS) {
-            // Get file stats
-            if (!outBufPtr || outLen < 8) {
                 return ISFS_EINVAL;
-            }
-            
-            const NandFileExtent extent = NandProbeFileExtent(handle->file);
-            Memory::Write32(outBufPtr, static_cast<uint32_t>(extent.size));
-            Memory::Write32(outBufPtr + 4, static_cast<uint32_t>(extent.position));
-            
-            return ISFS_OK;
         }
     }
     
-    // Unknown command - return success to not block game
+    if (cmd != ISFS_IOCTL_GETFILESTATS || !outBufPtr || outLen < 8 || !Memory::Contains(outBufPtr, 8)) {
+        return ISFS_EINVAL;
+    }
+    std::lock_guard<std::mutex> lock(g_fdMutex);
+    auto* handle = GetHandle(fd);
+    if (!handle || !handle->file) return ISFS_EINVAL;
+    const NandFileExtent extent = NandProbeFileExtent(handle->file);
+    if (extent.size < 0) return ISFS_EIO;
+    Memory::Write32(outBufPtr, static_cast<uint32_t>(extent.size));
+    Memory::Write32(outBufPtr + 4, static_cast<uint32_t>(extent.position));
     return ISFS_OK;
 }
 
@@ -909,32 +816,29 @@ static int32_t HandleIsfsReadDir(uint32_t numIn, uint32_t numOut, uint32_t vecto
     }
 
     const IosVector pathVec = ReadIosVector(vectorPtr, 0);
-    const std::string wiiPath = ReadGuestCString(pathVec.address, 64);
-    if (wiiPath.empty()) {
-        return ISFS_EINVAL;
-    }
-    const std::filesystem::path hostPath = TranslateNandPath(wiiPath.c_str());
+    if (pathVec.size != 64) return ISFS_EINVAL;
+    const auto hostPath = IsfsPath(pathVec.address, pathVec.size);
+    if (hostPath.empty()) return ISFS_EINVAL;
     if (!IsDirectory(hostPath)) {
         return PathExists(hostPath) ? ISFS_EINVAL : ISFS_ENOENT;
     }
 
-    // NAND names are at most 12 characters; longer host names cannot exist on
-    // a real NAND (this also hides *.nandsafe.tmp write shadows).
-    constexpr size_t kMaxNandNameLength = 12;
+    const bool root = hostPath == GetNandBasePath();
     std::vector<std::string> names;
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(hostPath, ec)) {
-        std::string name = HostPathText(entry.path().filename());
-        if (name.empty() || name.size() > kMaxNandNameLength) {
-            continue;
-        }
-        names.push_back(std::move(name));
+    std::filesystem::directory_iterator it(hostPath, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        const auto status = it->symlink_status(ec);
+        if (ec) return ISFS_EIO;
+        std::string name = HostPathText(it->path().filename());
+        if (NandUsage::Visible(status, name.size(), root)) names.push_back(std::move(name));
     }
+    if (ec) return ISFS_EIO;
     std::sort(names.begin(), names.end());
 
     if (countOnly) {
         const IosVector countOut = ReadIosVector(vectorPtr, 1);
-        if (countOut.size < 4 || !Memory::Contains(countOut.address, 4)) {
+        if (!countOut.address || countOut.size != 4 || !Memory::Contains(countOut.address, 4)) {
             return ISFS_EINVAL;
         }
         Memory::Write32(countOut.address, static_cast<uint32_t>(names.size()));
@@ -944,14 +848,15 @@ static int32_t HandleIsfsReadDir(uint32_t numIn, uint32_t numOut, uint32_t vecto
     const IosVector maxVec = ReadIosVector(vectorPtr, 1);
     const IosVector namesOut = ReadIosVector(vectorPtr, 2);
     const IosVector countOut = ReadIosVector(vectorPtr, 3);
-    if (maxVec.size < 4 || !Memory::Contains(maxVec.address, 4) ||
-        countOut.size < 4 || !Memory::Contains(countOut.address, 4) ||
+    if (!maxVec.address || maxVec.size != 4 || !Memory::Contains(maxVec.address, 4) ||
+        !countOut.address || countOut.size != 4 || !Memory::Contains(countOut.address, 4) ||
         !IsValidGuestRange(namesOut.address, namesOut.size)) {
         return ISFS_EINVAL;
     }
     const uint32_t maxCount = Memory::Read32(maxVec.address);
 
-    constexpr uint32_t kEntryWindow = 13; // 12 chars + terminator
+    constexpr uint32_t kEntryWindow = NandUsage::kMaxNameLength + 1;
+    if (uint64_t{maxCount} * kEntryWindow != namesOut.size) return ISFS_EINVAL;
     uint32_t cursor = 0;
     uint32_t written = 0;
     for (const std::string& name : names) {
@@ -973,8 +878,8 @@ static bool HasBytes(IosVector vec, size_t size) {
 }
 
 static int32_t WriteEsCount(IosVector out, uint32_t count) {
-    if (!HasBytes(out, 4)) {
-        return ISFS_EINVAL;
+    if (out.size != 4 || !HasBytes(out, 4)) {
+        return ES_EINVAL;
     }
     Memory::Write32(out.address, count);
     return ISFS_OK;
@@ -984,28 +889,33 @@ static int32_t WriteTicketView(IosVector out, std::span<const uint8_t> ticket) {
     if (ticket.size() != 0x2a4) {
         return ISFS_ENOENT;
     }
-    // view index followed by the public fields starting at the ticket id
-    std::array<uint8_t, 0xd8> view{};
-    std::copy(ticket.begin() + 0x1d0, ticket.end(), view.begin() + 4);
-    return WriteGuestBytes(out.address, out.size, view.data(), view.size()) ? ISFS_OK : ISFS_EINVAL;
+    const auto view = EsMetadata::TicketView(ticket.data());
+    return WriteGuestBytes(out.address, out.size, view.data(), view.size()) ? ISFS_OK : ES_EINVAL;
+}
+
+static int32_t WriteTmdView(IosVector out, uint32_t capacity, const EsMetadata::TmdView& view) {
+    if (capacity != out.size || !HasBytes(out, view.Size())) return ES_EINVAL;
+    // stage the view since a supplied tmd and output buffer may overlap.
+    const auto bytes = view.Bytes();
+    return WriteGuestBytes(out.address, out.size, bytes.data(), bytes.size()) ? ISFS_OK : ES_EINVAL;
 }
 
 static int32_t HandleEsTitleQuery(uint32_t cmd, uint32_t numIn, uint32_t numOut, uint32_t vectorPtr) {
     const bool querySize = cmd == ES_IOCTL_GETCONTENTCOUNT || cmd == ES_IOCTL_GETTICKETVIEWCOUNT ||
-                           cmd == ES_IOCTL_GETTMDVIEWSIZE;
+                           cmd == ES_IOCTL_GETTMDVIEWSIZE || cmd == ES_IOCTL_GETSTOREDTMDSIZE;
     if (numIn != (querySize ? 1u : 2u) || numOut != 1) {
-        return ISFS_EINVAL;
+        return ES_EINVAL;
     }
     const auto title = ReadIosVector(vectorPtr, 0);
     const auto out = ReadIosVector(vectorPtr, numIn);
-    if (!HasBytes(title, 8)) {
-        return ISFS_EINVAL;
+    if (title.size != 8 || !HasBytes(title, 8)) {
+        return ES_EINVAL;
     }
     uint32_t capacity = 0;
     if (!querySize) {
         const auto limit = ReadIosVector(vectorPtr, 1);
-        if (!HasBytes(limit, 4)) {
-            return ISFS_EINVAL;
+        if (limit.size != 4 || !HasBytes(limit, 4)) {
+            return ES_EINVAL;
         }
         capacity = Memory::Read32(limit.address);
     }
@@ -1020,36 +930,27 @@ static int32_t HandleEsTitleQuery(uint32_t cmd, uint32_t numIn, uint32_t numOut,
         if (!available) {
             return ISFS_ENOENT;
         }
-        return capacity ? WriteTicketView(out, ticket) : ISFS_EINVAL;
+        return capacity ? WriteTicketView(out, ticket) : ES_EINVAL;
     }
 
     const auto tmd = DiscInfo::Tmd();
-    if (!current || tmd.size() < 0x1e4) {
-        return ISFS_ENOENT;
+    if (!current || tmd.size() < 0x1e4) return ISFS_ENOENT;
+    const auto view = EsMetadata::TmdView::Parse(tmd.data(), tmd.size());
+    if (!view) return ISFS_ENOENT;
+    // the disc's tmd is the active title's installed metadata at launch.
+    if (cmd == ES_IOCTL_GETSTOREDTMDSIZE) return WriteEsCount(out, static_cast<uint32_t>(tmd.size()));
+    if (cmd == ES_IOCTL_GETSTOREDTMD) {
+        if (capacity != out.size || out.size != tmd.size()) return ES_EINVAL;
+        return WriteGuestBytes(out.address, out.size, tmd.data(), tmd.size()) ? ISFS_OK : ES_EINVAL;
     }
-    const uint32_t count = BigEndian::Read16(tmd.data() + 0x1de);
-    if (!count || tmd.size() < 0x1e4 + count * 0x24) {
-        return ISFS_ECORRUPT;
-    }
-    const bool contents = cmd == ES_IOCTL_GETCONTENTCOUNT || cmd == ES_IOCTL_GETCONTENTS;
-    const uint32_t size = contents ? count * 4 : 0x5c + count * 0x10;
-    const uint32_t required = contents ? count : size;
-    if (querySize) {
-        return WriteEsCount(out, required);
-    }
-    if (capacity < required || !HasBytes(out, size)) {
-        return ISFS_EINVAL;
-    }
-    uint8_t* dst = Memory::GetPointer(out.address, size);
-    if (!contents) {
-        // the view omits the signature, issuer, access rights and content hashes
-        std::memcpy(dst, tmd.data() + 0x180, 0x58);
-        std::memcpy(dst + 0x58, tmd.data() + 0x1dc, 4);
-        dst += 0x5c;
-    }
-    const uint32_t stride = contents ? 4 : 0x10;
-    for (uint32_t i = 0; i < count; ++i) {
-        std::memcpy(dst + i * stride, tmd.data() + 0x1e4 + i * 0x24, stride);
+    if (cmd == ES_IOCTL_GETTMDVIEWSIZE) return WriteEsCount(out, view->Size());
+    if (cmd == ES_IOCTL_GETTMDVIEW) return WriteTmdView(out, capacity, *view);
+
+    if (querySize) return WriteEsCount(out, view->count);
+    const auto count = view->ContentIdsToWrite(capacity, out.size);
+    if (!count || (*count && !HasBytes(out, *count * 4))) return ES_EINVAL;
+    for (uint32_t i = 0; i < *count; ++i) {
+        Memory::Write32(out.address + i * 4, BigEndian::Read32(view->Content(i)));
     }
     return ISFS_OK;
 }
@@ -1081,18 +982,35 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
     }
 
     if (fd == ISFS_DEV_FD) {
-        if (!vectorPtr || !Memory::Contains(vectorPtr, static_cast<size_t>(numIn + numOut) * 8u)) {
+        if (!vectorPtr || numIn > 2 || numOut > 2 || !Memory::Contains(vectorPtr, (numIn + numOut) * 8u)) {
             return ISFS_EINVAL;
         }
         if (cmd == ISFS_IOCTL_READDIR) {
             return HandleIsfsReadDir(numIn, numOut, vectorPtr);
         }
-        return ISFS_OK;
+        if (cmd == ISFS_IOCTL_GETUSAGE && numIn == 1 && numOut == 2) {
+            const auto path = ReadIosVector(vectorPtr, 0);
+            const auto clusters = ReadIosVector(vectorPtr, 1);
+            const auto inodes = ReadIosVector(vectorPtr, 2);
+            if (path.size != 64 || clusters.size != 4 || inodes.size != 4 ||
+                !HasBytes(clusters, 4) || !HasBytes(inodes, 4)) return ISFS_EINVAL;
+            const auto directory = IsfsPath(path.address, path.size);
+            if (directory.empty()) return ISFS_EINVAL;
+            if (!IsDirectory(directory)) return PathExists(directory) ? ISFS_EINVAL : ISFS_ENOENT;
+            const bool root = directory == GetNandBasePath();
+            const auto usage = root ? NandUsage::Measure(directory, true, TranslateNandPath("/tmp"))
+                                    : NandUsage::Measure(directory, false);
+            if (!usage) return ISFS_EIO;
+            Memory::Write32(clusters.address, usage->clusters);
+            Memory::Write32(inodes.address, usage->inodes);
+            return ISFS_OK;
+        }
+        return ISFS_EINVAL;
     }
 
     if (fd == ES_DEV_FD) {
         if (!vectorPtr || !Memory::Contains(vectorPtr, (static_cast<size_t>(numIn) + numOut) * 8u)) {
-            return ISFS_EINVAL;
+            return ES_EINVAL;
         }
 
         switch (cmd) {
@@ -1127,6 +1045,8 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
             case ES_IOCTL_GETTICKETVIEWS:
             case ES_IOCTL_GETTMDVIEWSIZE:
             case ES_IOCTL_GETTMDVIEW:
+            case ES_IOCTL_GETSTOREDTMDSIZE:
+            case ES_IOCTL_GETSTOREDTMD:
                 return HandleEsTitleQuery(cmd, numIn, numOut, vectorPtr);
 
             case ES_IOCTL_GETCONSUMPTION: {
@@ -1137,17 +1057,38 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
                 return WriteEsCount(ReadIosVector(vectorPtr, 2), 0);
             }
 
+            case ES_IOCTL_DIGETTMDVIEWSIZE:
+            case ES_IOCTL_DIGETTMDVIEW: {
+                const bool querySize = cmd == ES_IOCTL_DIGETTMDVIEWSIZE;
+                if (numIn != (querySize ? 1u : 2u) || numOut != 1) return ES_EINVAL;
+                const auto in = ReadIosVector(vectorPtr, 0);
+                auto tmd = DiscInfo::Tmd();
+                if (in.size) {
+                    if (in.size >= 0x400000 || !HasBytes(in, in.size)) return ES_EINVAL;
+                    tmd = {Memory::GetPointer(in.address, in.size), in.size};
+                }
+                const auto view = EsMetadata::TmdView::Parse(tmd.data(), tmd.size());
+                if (!view) return ES_EINVAL;
+                const auto out = ReadIosVector(vectorPtr, numIn);
+                if (querySize) return WriteEsCount(out, view->Size());
+                const auto limit = ReadIosVector(vectorPtr, 1);
+                if (limit.size != 4 || !HasBytes(limit, 4)) return ES_EINVAL;
+                return WriteTmdView(out, Memory::Read32(limit.address), *view);
+            }
+
             case ES_IOCTL_DIGETTICKETVIEW: {
                 if (numIn != 1 || numOut != 1) {
-                    return ISFS_EINVAL;
+                    return ES_EINVAL;
                 }
                 const auto in = ReadIosVector(vectorPtr, 0);
                 const auto out = ReadIosVector(vectorPtr, 1);
+                if (out.size != 0xd8) return ES_EINVAL;
                 if (in.size == 0) {
+                    if (DiscInfo::Ticket().empty()) return ES_EINVAL;
                     return WriteTicketView(out, DiscInfo::Ticket());
                 }
                 if (in.size != 0x2a4 || !HasBytes(in, in.size)) {
-                    return ISFS_EINVAL;
+                    return ES_EINVAL;
                 }
                 return WriteTicketView(out, {Memory::GetPointer(in.address, in.size), in.size});
             }
@@ -1156,20 +1097,20 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
             case ES_IOCTL_DIGETTMD: {
                 const bool querySize = cmd == ES_IOCTL_DIGETTMDSIZE;
                 if (numIn != (querySize ? 0u : 1u) || numOut != 1) {
-                    return ISFS_EINVAL;
+                    return ES_EINVAL;
                 }
                 const auto tmd = DiscInfo::Tmd();
                 if (tmd.size() < 0x1e4) {
-                    return ISFS_ENOENT;
+                    return ES_EINVAL;
                 }
                 const auto out = ReadIosVector(vectorPtr, numIn);
                 if (querySize) {
                     return WriteEsCount(out, static_cast<uint32_t>(tmd.size()));
                 }
                 const auto limit = ReadIosVector(vectorPtr, 0);
-                if (!HasBytes(limit, 4) || Memory::Read32(limit.address) < tmd.size() ||
+                if (limit.size != 4 || !HasBytes(limit, 4) || Memory::Read32(limit.address) != out.size ||
                     !WriteGuestBytes(out.address, out.size, tmd.data(), tmd.size())) {
-                    return ISFS_EINVAL;
+                    return ES_EINVAL;
                 }
                 return ISFS_OK;
             }
@@ -1230,8 +1171,7 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
         }
     }
     
-    // Non-device ioctlv has no ISFS command we need to service.
-    return ISFS_OK;
+    return ISFS_EINVAL;
 }
 
 extern "C" void NAND_IOS_Ioctlv_Entry_HLE(CpuContext* ctx) {

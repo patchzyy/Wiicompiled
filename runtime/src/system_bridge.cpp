@@ -674,6 +674,7 @@ void SystemBridge::SeedLowMemDefaults(const Memory::Config& config) {
         uint32_t value;
         const char* label;
         bool force = false;
+        uint32_t mask = 0xFFFFFFFFu;
     };
 
     std::vector<SeedEntry> entries;
@@ -697,18 +698,17 @@ void SystemBridge::SeedLowMemDefaults(const Memory::Config& config) {
     constexpr uint32_t kIPCArenaSize = 0x20000u;
     constexpr uint32_t kIosReservedSize = 0x20000u;
 
-    // The boot code exposes the current disc ID in low memory before DVDInit.
-    // Retro Rewind reads the region byte directly from here while building its
-    // Retro-WFC payload URL, and OSGetAppGamename reads the app code mirrors
-    // at 0x80003180/0x80003194 while building NAS auth fields.
+    // the disc id is available before dvd init. the data partition type at
+    // 0x80003194 stays zero, so osgetappgamename reads the code at 0x80003180.
     entries.push_back({0x80000000u, kGame.Code(), "Disc game code"});
     entries.push_back({0x80000004u, kGame.MakerCode() << 16 | 0x0100u, "Disc maker/id"});  // disc 1
     entries.push_back({0x80000018u, 0x5D1C9EA3u, "Wii disc magic"});
     entries.push_back({0x80000020u, 0x0D15EA5Eu, "Booted from disc"});
     entries.push_back({0x80000024u, 0x00000001u, "Boot info version"});
     entries.push_back({0x8000002Cu, 0x00000001u, "Console type"});
+    entries.push_back({0x800000CCu, ConsoleRegionOf(kGame.RegionLetter()).tvFormat, "Boot TV format"});
     entries.push_back({0x80003180u, kGame.Code(), "OS app game code"});
-    entries.push_back({0x80003194u, kGame.Code(), "OS app gamename"});
+    entries.push_back({0x80003184u, 0x80000000u, "Disc application type", false, 0xFF000000u});
     if (RuntimeProduct::IsRetroRewind()) {
         entries.push_back({0x800017D8u, 0x00000001u, "Retro Rewind recomp runtime marker", true});
     }
@@ -777,10 +777,10 @@ void SystemBridge::SeedLowMemDefaults(const Memory::Config& config) {
         // Only patch if the address is mapped
         if (!Memory::Contains(entry.address, sizeof(uint32_t))) continue;
 
-        // Only patch if currently zero (don't overwrite if OS already initialized)
-        if (!entry.force && Memory::Read32(entry.address) != 0) continue;
-        
-        Memory::Write32(entry.address, entry.value);
+        // preserve initialized fields and unrelated bytes in the same word.
+        const uint32_t previous = entry.force ? 0 : Memory::Read32(entry.address);
+        if (previous & entry.mask) continue;
+        Memory::Write32(entry.address, previous | entry.value);
         patchedAny = true;
         ++seededCount;
     }

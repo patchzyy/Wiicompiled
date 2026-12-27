@@ -32,9 +32,8 @@ private:
     bool m_encrypted = false;
     std::array<uint8_t, 16> m_key{};
     std::optional<ExtCrypto::Tables> m_tables;
-    std::array<uint8_t, 16> m_calibration{};
-    bool m_haveCalibration = false;
-    uint32_t m_readAddress = 0;
+    std::array<std::optional<uint8_t>, 32> m_calibration{};
+    bool m_readingExtension = false;
 };
 
 } // namespace Wiimote

@@ -194,9 +194,10 @@ inline std::optional<std::array<uint8_t, 256>> EncodeNew(
 // Atomically claim our own scratch directory. A collision belongs to another
 // launch (or a previous crashed launch); leave it untouched and try another name.
 inline std::optional<std::filesystem::path> CreateScratchDirectory(
-    const std::filesystem::path& parent, const std::string& token, std::error_code& ec) {
+    const std::filesystem::path& parent, const std::string& token, std::error_code& ec,
+    const char* prefix = ".setting-init-") {
     for (unsigned attempt = 0; attempt < 128; ++attempt) {
-        const auto candidate = parent / (".setting-init-" + token + "-" + std::to_string(attempt));
+        const auto candidate = parent / (prefix + token + "-" + std::to_string(attempt));
         ec.clear();
         if (std::filesystem::create_directory(candidate, ec)) return candidate;
         if (ec && ec != std::errc::file_exists) return std::nullopt;

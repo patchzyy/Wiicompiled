@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Translator.Core.IO;
@@ -24,9 +25,10 @@ public sealed record SdkSignature(
         }
         var index = new RuntimeNativeIndex([], [], [], shared.Order(StringComparer.Ordinal).ToArray());
         var runtime = index.WithNativeCallCatalog(source).GuestNames;
-        games.ExceptWith(runtime);
-        return (runtime, games);
+        return (runtime, games.Select(BaseName).Except(runtime.Select(BaseName)).ToHashSet());
     }
+
+    private static string BaseName(string name) => name.Split("+0x", 2)[0];
 
     public static IEnumerable<SdkSignature> Read(string path) =>
         TrackedFs.ReadLines(path).Select(line => JsonSerializer.Deserialize<SdkSignature>(line)
@@ -45,7 +47,7 @@ public sealed record SdkSignature(
         IReadOnlyList<RelImage> rels, IReadOnlySet<string>? gameOnly = null)
     {
         var layout = new SignatureLayout(dol, rels);
-        var required = runtimeNames.Select(name => name.Split('+')[0]).ToHashSet();
+        var required = runtimeNames.Select(BaseName).ToHashSet();
         var libraries = required.Select(Library).ToHashSet();
         var repeated = map.Addresses.Select(map.NameOf).OfType<string>()
             .GroupBy(name => name).Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet();
@@ -57,7 +59,8 @@ public sealed record SdkSignature(
             var start = section.VirtualAddress;
             var sectionWords = SignatureCode.Words(section.Data.Span);
             var end = section.Range.End;
-            var starts = map.Addresses.Where(a => a >= start && a < end && !LocalLabel(map.NameOf(a))).Append(end).ToArray();
+            var starts = map.Addresses.Where(a => a >= start && a < end && (a & 3) == 0 &&
+                !LocalLabel(map.NameOf(a))).Append(end).ToArray();
             for (var i = 0; i + 1 < starts.Length; i++)
             {
                 var address = starts[i];
@@ -75,8 +78,7 @@ public sealed record SdkSignature(
                 if (required.Contains(name) || IsThunk(name)) needed.Add(address);
                 foreach (var (index, target) in code.References)
                 {
-                    if (target == address || map.NameOf(target) is not { } label || LocalLabel(label)) continue;
-                    if (repeated.Contains(label) || gameOnly?.Contains(label) == true) continue;
+                    if (target == address || map.NameOf(target) is not { } label || !CanName(label)) continue;
                     if (IsCode(target))
                     {
                         signature.Calls.Add(index, label);
@@ -85,11 +87,13 @@ public sealed record SdkSignature(
                     else
                     {
                         if (required.Contains(label) && InLibrary(name)) needed.Add(address);
-                        if (label.StartsWith("switchdataD_", StringComparison.Ordinal)) continue;
                         signature.Data.Add(index, label);
-                        if (ReadPointer(dol, target) is uint pointee && !IsCode(pointee) &&
-                            map.NameOf(pointee) is { } dataName && gameOnly?.Contains(dataName) != true)
+                        if (ReadPointer(dol, rels, target) is uint pointee && !IsCode(pointee) &&
+                            map.NameOf(pointee) is { } dataName && CanName(dataName))
+                        {
                             signature.Pointers.Add(index, dataName);
+                            if (required.Contains(dataName) && InLibrary(name)) needed.Add(address);
+                        }
                     }
                 }
             }
@@ -107,6 +111,8 @@ public sealed record SdkSignature(
         return entries;
 
         static string Library(string name) => name.Split("::", 2)[0].TrimStart('_');
+        bool CanName(string name) => !LocalLabel(name) && !name.StartsWith("switchdataD_", StringComparison.Ordinal) &&
+            !repeated.Contains(name) && gameOnly?.Contains(name) != true;
         bool InLibrary(string name) => !name.Contains("::") || libraries.Contains(Library(name));
         bool IsCode(uint address) => sections.Any(section => section.Range.Contains(address));
     }
@@ -129,16 +135,29 @@ public sealed record SdkSignature(
     private static bool LocalLabel(string? name) => name is not null &&
         (name.EndsWith("_switch", StringComparison.Ordinal) || name.Contains("_caseD_", StringComparison.Ordinal));
 
-    internal static bool IsThunk(string name) =>
-        name.StartsWith("_save", StringComparison.Ordinal) || name.StartsWith("_rest", StringComparison.Ordinal);
-
-    internal static uint? ReadPointer(DolFile dol, uint address)
+    internal static bool IsThunk(string name)
     {
+        var split = name.LastIndexOf('_');
+        return split > 0 && name.AsSpan(0, split) is "_savegpr" or "_restgpr" or "_savefpr" or "_restfpr" &&
+            uint.TryParse(name.AsSpan(split + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var register) &&
+            register < 32;
+    }
+
+    internal static uint? ReadPointer(DolFile dol, IReadOnlyList<RelImage> rels, uint address)
+    {
+        if ((address & 3) != 0) return null;
         foreach (var section in dol.Sections)
         {
             if (!section.HasData || section.IsExecutable || !section.Range.Contains(address) ||
-                section.Range.End - address < 4 || (address & 3) != 0) continue;
+                section.Range.End - address < 4) continue;
             return BinaryPrimitives.ReadUInt32BigEndian(section.Data.Span[(int)(address - section.VirtualAddress)..]);
+        }
+        foreach (var image in rels)
+        {
+            if (!image.Range.Contains(address)) continue;
+            var offset = address - image.BaseAddress;
+            if (image.Module.Sections.Any(s => !s.Executable && s.Range.Contains(offset) && s.Range.End - offset >= 4))
+                return BinaryPrimitives.ReadUInt32BigEndian(image.Data.AsSpan((int)offset));
         }
         return null;
     }

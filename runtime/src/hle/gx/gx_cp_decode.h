@@ -56,9 +56,8 @@ inline bool VatA(VtxAttrFmt (&attrs)[26], uint32_t value) {
 
     auto& nrm = attrs[GX_VA_NRM];
     nrm.type = static_cast<GXCompType>((value >> 10) & 7u);
-    nrm.cnt = (value & 0x80000000u)
-        ? GX_NRM_NBT3
-        : (((value >> 9) & 1u) ? GX_NRM_NBT : GX_NRM_XYZ);
+    nrm.cnt = (value & (1u << 9)) == 0 ? GX_NRM_XYZ
+        : (value & (1u << 31)) ? GX_NRM_NBT3 : GX_NRM_NBT;
     nrm.frac = GxStream::NormalFracBits(nrm.type);
 
     auto& clr0 = attrs[GX_VA_CLR0];
