@@ -1,10 +1,12 @@
 ﻿using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
 using Translator.Core.Analysis.Ssa;
 using Translator.Core.Analysis.Representation;
 using Translator.Core.CodeGen;
 using Translator.Core.Ir;
+using Translator.Core.Loading;
 using Translator.Core.Representation;
 using Xunit;
 
@@ -12,6 +14,50 @@ namespace Translator.Tests;
 
 public class ScalarPairedBoundaryCodeGenTests
 {
+    [Theory]
+    [InlineData(0x10020058u, "f1")]    // ps_muls0 f0, f2, f1
+    [InlineData(0x1002185cu, "f1")]    // ps_madds0 f0, f2, f1, f3
+    [InlineData(0x1002005au, "")]      // ps_muls1
+    [InlineData(0x1002185eu, "")]      // ps_madds1
+    [InlineData(0x10011420u, "f1,f2")] // ps_merge00 f0, f1, f2
+    [InlineData(0x10011460u, "f1")]    // ps_merge01
+    [InlineData(0x100114a0u, "f2")]    // ps_merge10
+    [InlineData(0x100114e0u, "")]      // ps_merge11
+    [InlineData(0x100110d4u, "f1")]    // ps_sum0 f0, f1, f3, f2
+    [InlineData(0x100110d6u, "f1,f3")] // ps_sum1
+    [InlineData(0x10011000u, "f1,f2")] // ps_cmpu0 cr0, f1, f2
+    [InlineData(0x10011040u, "f1,f2")] // ps_cmpo0
+    [InlineData(0x10011080u, "")]      // ps_cmpu1
+    [InlineData(0x100110c0u, "")]      // ps_cmpo1
+    [InlineData(0xf0238000u, "f1")]    // psq_st f1, 0(r3), 1, 0
+    [InlineData(0xf0230000u, "")]      // psq_st f1, 0(r3), 0, 0
+    public void PairedCallNormalizesOnlyLaneZeroInputs(uint instruction, string expected)
+    {
+        var memory = new byte[8];
+        BinaryPrimitives.WriteUInt32BigEndian(memory, instruction);
+        BinaryPrimitives.WriteUInt32BigEndian(memory.AsSpan(4), 0x4e800020);
+        var range = AddressRange.FromStartAndSize(MemoryLayout.RamBase, (uint)memory.Length);
+        var image = new ProgramImage(memory, range, range, default, "paired-call");
+        var provider = new InferredGuestFunctionAbiProvider(image);
+        var target = $"func_{MemoryLayout.RamBase:X8}";
+        Assert.True(provider.TryGetGuestFunctionAbi(target, out var abi));
+        Assert.Equal(expected, string.Join(",", abi.ScalarFloatArgumentRegisters.Order()));
+
+        var inputs = new[] { IrValue.Register("f4"), IrValue.Register("f5"), IrValue.Register("f6") };
+        var code = EmitWithProvider(provider,
+            new IrCall("f1", "PPC_PsSum0", inputs),
+            new IrCall("f2", "PPC_PsSum0", inputs),
+            new IrCall("f3", "PPC_PsSum0", inputs),
+            new IrCall(string.Empty, target, [IrValue.Register("f1"), IrValue.Register("f2"), IrValue.Register("f3")]));
+        var call = code.IndexOf($"InvokeDirectCpu<0x{MemoryLayout.RamBase:X8}u>", StringComparison.Ordinal);
+        Assert.True(call >= 0, code);
+        for (int i = 1; i <= 3; ++i)
+        {
+            var conversion = $"PPC_PsToScalarInline(ctx->fpr[{i}].d)";
+            Assert.Equal(expected.Contains($"f{i}"), code[..call].Contains(conversion));
+        }
+    }
+
     [Theory]
     [InlineData("add", true)]
     [InlineData("sub", true)]
@@ -254,7 +300,9 @@ public class ScalarPairedBoundaryCodeGenTests
         Assert.Contains("PpcForceSingleValueInline(", code, StringComparison.Ordinal);
     }
 
-    private static string Emit(params IrInstruction[] instructions)
+    private static string Emit(params IrInstruction[] instructions) => EmitWithProvider(null, instructions);
+
+    private static string EmitWithProvider(IGuestFunctionAbiProvider? provider, params IrInstruction[] instructions)
     {
         var body = instructions.Concat(new[] { new IrReturn(null) }).ToArray();
         var function = new IrFunction(
@@ -267,7 +315,7 @@ public class ScalarPairedBoundaryCodeGenTests
             StringComparer.OrdinalIgnoreCase);
         types["r3"] = ValueRepresentation.UInt32;
         types["ctr"] = ValueRepresentation.UInt32;
-        return new CxxLinearCodeGenerator().Emit(
+        return new CxxLinearCodeGenerator(provider).Emit(
             0x80006200,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(

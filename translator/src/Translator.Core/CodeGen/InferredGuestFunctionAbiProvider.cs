@@ -1039,14 +1039,24 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
             return;
         }
 
-        if (!IsScalarHelperConsumer(target))
+        // paired helpers can read just lane zero of one operand and both lanes of another.
+        var allScalar = IsScalarHelperConsumer(target);
+        for (var i = 0; i < arguments.Count; ++i)
         {
-            return;
-        }
-
-        foreach (var arg in arguments)
-        {
-            MarkScalarUse(arg, keys, aliases, scalarArgs);
+            var scalar = allScalar || target switch
+            {
+                "PPC_PsMuls0" or "PPC_PsMadds0" or "PPC_PsMerge10" => i == 1,
+                "PPC_PsMerge01" or "PPC_PsSum0" => i == 0,
+                "PPC_PsSum1" => i is 0 or 2,
+                "PPC_PsMerge00" => true,
+                "PPC_PsCmpo0" or "PPC_PsCmpu0" => i is 1 or 2,
+                "PPC_PsqSt" => i == 1 && arguments.Count > 2 && arguments[2].Constant == 1,
+                _ => false
+            };
+            if (scalar)
+            {
+                MarkScalarUse(arguments[i], keys, aliases, scalarArgs);
+            }
         }
     }
 

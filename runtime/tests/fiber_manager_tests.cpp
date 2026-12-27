@@ -24,6 +24,8 @@ extern "C" void OSExitThread_HLE(CpuContext*);
 extern "C" void OSCancelThread_HLE(CpuContext*);
 extern "C" void OSJoinThread_HLE(CpuContext*);
 extern "C" void OSYieldThread_HLE(CpuContext*);
+extern "C" void OSLockMutex_HLE(CpuContext*);
+extern "C" void OSUnlockMutex_HLE(CpuContext*);
 void OS_HLE_WakeupThreadNoReschedule(CpuContext*, uint32_t);
 int32_t NandQueueCommandCallback(uint32_t, int32_t, uint32_t);
 void NandQueueCommitCallback(uint32_t, uint32_t, std::shared_ptr<NandCommit::Pending>, uint32_t, uint8_t, int32_t);
@@ -606,6 +608,37 @@ void TestWakeAllWaiters()
     g_cpu.gpr[3] = kMutex;
     OSWakeupThread_HLE(&g_cpu);
     CHECK(!Memory::Read32(kMutex) && !Memory::Read32(kMutex + 4));
+}
+
+void TestMutexPollWakesRetraceWaiter()
+{
+    Fixture fixture;
+    Register(kEntry, ReturningWorker);
+    Create(kWorker, kEntry, 41, 3);
+    WaitOn(kWorker, kSecondMutex);
+    Memory::Write32(kWorker + kThreadSuspendOffset, 0);
+    auto poll = [] {
+        for (int i = 0; i < 4096 && !g_stage; ++i) {
+            g_cpu.gpr[3] = kMutex;
+            OSLockMutex_HLE(&g_cpu);
+            g_cpu.gpr[3] = kMutex;
+            OSUnlockMutex_HLE(&g_cpu);
+        }
+    };
+    OS__DisableInterrupts();
+    poll();
+    CHECK(!g_stage && !OS_HLE_InterruptsEnabled());
+    OS__RestoreInterrupts(1);
+    Memory::Write32(kSchedulerIdleFlagAddr, 1);
+    poll();
+    Memory::Write32(kSchedulerIdleFlagAddr, 0);
+    g_advancingRetrace = true;
+    poll();
+    g_advancingRetrace = false;
+    CHECK(!g_stage && Memory::Read32(kSecondMutex) == kWorker);
+    poll();
+    CHECK(g_stage == 1 && Manager::GetCurrentGuestThread() == kMain);
+    CHECK(g_cpu.gpr[29] == 0x29292929 && OS_HLE_InterruptsEnabled());
 }
 
 void TestEmptyWakeupHonorsPendingSwitch()
@@ -1195,6 +1228,18 @@ extern "C" void OS_HLE_ProcessAlarmsDeferred(int limit)
 
 void VI_HLE_ForceRetrace(CpuContext*) {}
 void VI_HLE_PollRetrace(CpuContext*) {}
+void VI_HLE_ProcessRetracesDeferred(int)
+{
+    CHECK(OS_HLE_InterruptsEnabled() && !g_advancingRetrace);
+    CHECK(!Memory::Read32(kSchedulerIdleFlagAddr));
+    CHECK(!Memory::Read32(kMutex + kMutexOwnerOffset));
+    OS_HLE_WakeupThreadNoReschedule(&g_cpu, kSecondMutex);
+}
+void OS_HLE_RescheduleAfterWait()
+{
+    g_cpu.gpr[3] = 0;
+    SelectThread_HLE(&g_cpu);
+}
 void VI_HLE_WaitForNextRetracePoll() { std::abort(); }
 bool VI_HLE_IsAdvancingRetrace() { return g_advancingRetrace; }
 void Audio_HLE_Poll(CpuContext*) {}
@@ -1213,6 +1258,7 @@ int main()
     TestJoinRechecksActiveList();
     TestWakeAllWaiters();
     TestEmptyWakeupHonorsPendingSwitch();
+    TestMutexPollWakesRetraceWaiter();
     TestIdleSwitchCallback();
     TestRepeatedExplicitExits();
     TestInactiveReplacementAndCancel();

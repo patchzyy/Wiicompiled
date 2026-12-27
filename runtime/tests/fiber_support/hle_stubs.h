@@ -4,6 +4,8 @@
 
 void VI_HLE_ForceRetrace(CpuContext*);
 void VI_HLE_PollRetrace(CpuContext*);
+void VI_HLE_ProcessRetracesDeferred(int);
+void OS_HLE_RescheduleAfterWait();
 void VI_HLE_WaitForNextRetracePoll();
 bool VI_HLE_IsAdvancingRetrace();
 void Audio_HLE_Poll(CpuContext*);

@@ -1,5 +1,6 @@
 // SelectThread scheduler, OSWakeupThread and the OSMutex primitives.
 
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 
@@ -13,6 +14,24 @@
 #include "guest_function_imports.h"
 
 namespace {
+// a thread polling shared state under a mutex may never yield to the idle loop.
+void ServiceMutexPoll()
+{
+    using Clock = std::chrono::steady_clock;
+    static thread_local Clock::time_point nextPoll{};
+    const auto now = Clock::now();
+    if (now < nextPoll || VI_HLE_IsAdvancingRetrace() || !HasSchedulerGlobals() ||
+        !Fiber::GuestFiberManager::IsInitialized() || Memory::Read32(kSchedulerIdleFlagAddr) != 0 ||
+        Memory::Read32(kOSCurrentContextAddr) != Memory::Read32(kOSRunningContextAddr)) {
+        return;
+    }
+    nextPoll = now + std::chrono::milliseconds(1);
+    VI_HLE_ProcessRetracesDeferred(8);
+    OS_HLE_ProcessAlarmsDeferred(8);
+    Audio_HLE_PollDeferred();
+    OS_HLE_RescheduleAfterWait();
+}
+
 void LinkMutexToThread(uint32_t threadPtr, uint32_t mutexPtr)
 {
     const uint32_t tail = ::Memory::Read32(threadPtr + kThreadMutexTailOffset);
@@ -537,6 +556,7 @@ extern "C" void OSUnlockMutex_HLE(CpuContext* ctx)
     }
 
     const int32_t irqState = OS__DisableInterrupts();
+    bool released = false;
 
     try {
         const uint32_t currentThread = ::Memory::Read32(kOSRunningContextAddr);
@@ -564,6 +584,7 @@ extern "C" void OSUnlockMutex_HLE(CpuContext* ctx)
 
                 cpu->gpr[3] = mutexPtr;
                 OSWakeupThread_HLE(cpu);
+                released = true;
             }
         }
     } catch (const ::Memory::AccessViolation& e) {
@@ -571,6 +592,7 @@ extern "C" void OSUnlockMutex_HLE(CpuContext* ctx)
     }
 
     OS__RestoreInterrupts(irqState);
+    if (released && irqState) ServiceMutexPoll();
 }
 PPC_NATIVE_OVERRIDE_VOID(OSUnlockMutex, OSUnlockMutex_HLE, (CpuContext* ctx), (ctx));
 
