@@ -648,6 +648,52 @@ int CheckScalarNaNs()
     return failures;
 }
 
+int CheckMultiplyUnderflow(bool niActive)
+{
+    constexpr uint64_t tiny = 1;
+    constexpr uint64_t minNormal = 0x0010000000000000ull;
+    constexpr uint64_t maxFinite = 0x7FEFFFFFFFFFFFFFull;
+    constexpr uint64_t infinity = 0x7FF0000000000000ull;
+    constexpr uint64_t one = 0x3FF0000000000000ull;
+    constexpr uint64_t sign = 1ull << 63;
+    struct Case {
+        uint64_t a, c, expected;
+    };
+    const Case cases[] = {
+        {tiny, maxFinite, 0x3CCFFFFFFFFFFFFFull},
+        {minNormal, one - 1, niActive ? 0 : minNormal},
+        {minNormal, one, minNormal},
+        {tiny, 0x4330000000000000ull, minNormal},
+        {minNormal - 1, 0x4000000000000000ull, 2 * (minNormal - 1)},
+        {tiny, one, niActive ? 0 : tiny},
+        {tiny, tiny, 0},
+        {tiny, infinity, infinity},
+        {tiny, 0, 0},
+    };
+    int failures = 0;
+    const auto check = [&](uint64_t lhs, uint64_t rhs, uint64_t expected) {
+        const double a = PpcFpModeOperandInline(PpcBitCastToDoubleInline(lhs));
+        const double c = PpcFpModeOperandInline(PpcBitCastToDoubleInline(rhs));
+        const double result = PpcFmulInline(a, c);
+        if (PpcBitCastToU64Inline(result) != expected)
+            Report(failures, "fmul underflow", niActive, a, c, PpcBitCastToDoubleInline(expected), result);
+    };
+    for (const auto& test : cases) {
+        for (auto sa : {uint64_t{0}, sign}) {
+            for (auto sc : {uint64_t{0}, sign}) {
+                check(test.a | sa, test.c | sc, test.expected ^ sa ^ sc);
+                check(test.c | sc, test.a | sa, test.expected ^ sa ^ sc);
+            }
+        }
+    }
+    const double multiplicand = PpcBitCastToDoubleInline(maxFinite);
+    const double multiplier = PpcBitCastToDoubleInline(tiny);
+    const double single = GenericFmuls(multiplicand, multiplier);
+    if (single != 0x1p-50)
+        Report(failures, "fmuls subnormal multiplier", niActive, multiplicand, multiplier, 0x1p-50, single);
+    return failures;
+}
+
 int CheckIntegerConversions(bool niActive)
 {
     struct Case {
@@ -850,6 +896,7 @@ int main()
         failures += CheckSingleMultiplier(loaded, niActive);
         failures += CheckStoreBits(niActive);
         failures += CheckWidening(niActive);
+        failures += CheckMultiplyUnderflow(niActive);
         failures += CheckIntegerConversions(niActive);
         failures += CheckSelect(niActive);
         failures += CheckPairedEstimates(niActive);

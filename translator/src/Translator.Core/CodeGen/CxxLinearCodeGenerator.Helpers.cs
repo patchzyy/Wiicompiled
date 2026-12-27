@@ -184,11 +184,13 @@ public sealed partial class CxxLinearCodeGenerator
         bool fpscrNiDisabled = false)
     {
         var expression = ToExpression(value, types);
-        return IsPairedFloatValue(value, localPaired)
-            ? expression
-            : fpscrNiDisabled
-                ? $"PPC_PsFromScalarNoNiInline({expression})"
-                : $"PPC_PsFromScalarInline({expression})";
+        if (IsPairedFloatValue(value, localPaired))
+            return expression;
+        if (HasSeparatePs1(value))
+            return $"PpcPackPairedInline(PpcNarrowPairedOperandInline({expression}), {Ps1Name(KnownSingleFprBit(value.RegisterName))})";
+        return fpscrNiDisabled
+            ? $"PPC_PsFromScalarNoNiInline({expression})"
+            : $"PPC_PsFromScalarInline({expression})";
     }
 
     private static string FprStorageExpression(string register)

@@ -46,7 +46,7 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         var fpr = KnownSingleFprBit(source.RegisterName);
-        if (fpr < 14 || source.Kind != "register" || IsPairedFloatValue(source, localPaired) ||
+        if (fpr < 14 || source.Kind != "register" || IsPairedFloatValue(source, localPaired) || HasSeparatePs1(source) ||
             _nativeFprs?.ReadPending(fpr) is not null || GetRegisterBaseName(address.Base) != "r1" ||
             address.Offset is < FlatMinDisplacement or > FlatMaxDisplacement - 15)
             return false;

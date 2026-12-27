@@ -56,6 +56,8 @@ public static class PpcFloatCallSemantics
     public static bool IsScalarFloatConsumerTarget(string target)
     {
         return target.Equals("PPC_Fctiwz", StringComparison.OrdinalIgnoreCase) ||
+               target.Equals("PPC_Stfiwx", StringComparison.OrdinalIgnoreCase) ||
+               target.Equals("PPC_Mtfsf", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_Fres", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_Fsqrt", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_Frsqrte", StringComparison.OrdinalIgnoreCase) ||

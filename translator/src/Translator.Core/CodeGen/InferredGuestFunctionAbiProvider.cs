@@ -349,7 +349,7 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
                 : new SsaTransformer().Convert(linear);
             ssa.ValidateUseDef();
             var types = new RepresentationClassifier().Classify(ssa.Function);
-            var signature = new FunctionAbiClassifier().Classify($"func_{entryPoint:X8}", ssa.Function, types);
+            var signature = new FunctionAbiClassifier().Classify($"func_{entryPoint:X8}", WithoutThunkCalls(ssa.Function), types);
             writesFloatReturnRegister = signature.ReturnRepresentation is ValueRepresentation { IsFloat: true };
 
             if (writesFloatReturnRegister)
@@ -373,6 +373,14 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
             writesFloatReturnRegister,
             argumentRegisters: argumentRegisters);
     }
+
+    // register save and restore thunks are expanded in place, so they don't end a float return epilogue.
+    private static IrFunction WithoutThunkCalls(IrFunction function) =>
+        new(function.Name, function.EntryLabel, function.Blocks
+            .Select(static block => new IrBasicBlock(block.Label, block.Instructions
+                .Where(static ins => ins is not IrCall call || !IsInlineThunk(call.Target, out _))
+                .ToList()))
+            .ToList());
 
     private IrFunction BuildLinearIr(uint entryPoint)
     {
@@ -570,7 +578,7 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
                 break;
 
             case IrCall call:
-                if (IsInlineSaveThunk(call))
+                if (IsInlineThunk(call.Target, out _))
                 {
                     break;
                 }
@@ -664,7 +672,7 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
                 {
                     yield return def;
                 }
-                if (IsGuestCallTarget(call.Target))
+                if (IsGuestCallTarget(call.Target) && !IsInlineThunk(call.Target, out _))
                 {
                     yield return "r3";
                     yield return "r4";
@@ -716,15 +724,27 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
         }
     }
 
-    // The three thunk-aware passes share one set of ranges from the project's function map. This site is
-    // the odd one out: it feeds (FirstRegister, LastRegister) into params IsInlineThunkRange reads as
-    // (index bound, register base), so it accepts a shorter run and reports different start registers
-    // than the other two callers. Preserved verbatim since every shipped translation used it, but it's
-    // almost certainly a latent bug, not a design.
-    private static bool IsInlineSaveThunk(IrCall call) =>
-        GuestTargetParser.TryParseAddress(call.Target, out var address) &&
-        (IsInlineThunkRange(address, GuestSaveRestoreThunks.Current.SaveGpr) ||
-         IsInlineThunkRange(address, GuestSaveRestoreThunks.Current.SaveFpr));
+    /// <summary>Recognizes every save and restore thunk. <paramref name="firstRestoredFloat"/> is 32
+    /// unless the thunk reloads float registers.</summary>
+    private static bool IsInlineThunk(string target, out int firstRestoredFloat)
+    {
+        firstRestoredFloat = 32;
+        if (!GuestTargetParser.TryParseAddress(target, out var address))
+        {
+            return false;
+        }
+
+        var thunks = GuestSaveRestoreThunks.Current;
+        if (IsInlineThunkRange(address, thunks.RestFpr, out var register))
+        {
+            firstRestoredFloat = register;
+            return true;
+        }
+
+        return IsInlineThunkRange(address, thunks.SaveFpr, out _) ||
+               IsInlineThunkRange(address, thunks.SaveGpr, out _) ||
+               IsInlineThunkRange(address, thunks.RestGpr, out _);
+    }
 
     private static IEnumerable<string> InlineThunkDefs(IrCall call)
     {
@@ -751,40 +771,25 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
         }
     }
 
-    private static bool IsInlineThunkRange(uint address, GuestSaveRestoreThunkRange? range) =>
-        IsInlineThunkRange(address, range, out _);
-
     private static bool IsInlineThunkRange(
         uint address,
         GuestSaveRestoreThunkRange? range,
         out int startRegister)
     {
         startRegister = 0;
-        if (range is null)
+        if (range is null || address < range.BaseAddress || ((address - range.BaseAddress) & 3) != 0)
         {
             return false;
         }
 
-        var (baseAddress, count, baseRegister) = range;
-        if (address < baseAddress)
+        var index = (address - range.BaseAddress) / 4;
+        if (index > (uint)(range.LastRegister - range.FirstRegister))
         {
             return false;
         }
 
-        var delta = address - baseAddress;
-        if ((delta % 4) != 0)
-        {
-            return false;
-        }
-
-        var index = (int)(delta / 4);
-        if (index < 0 || index > count)
-        {
-            return false;
-        }
-
-        startRegister = baseRegister + index;
-        return startRegister <= 31;
+        startRegister = range.FirstRegister + (int)index;
+        return true;
     }
 
     private HashSet<string> InferScalarFloatArguments(IrFunction function, IrCfg cfg)
@@ -824,22 +829,14 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
             changed = false;
             for (var b = 0; b < blockCount; b++)
             {
-                int[] newIn;
-                if (isEntry[b])
+                var newIn = isEntry[b] ? (int[])initial.Clone() : keys.EmptyState();
+                foreach (var predecessor in predecessors[b])
                 {
-                    newIn = (int[])initial.Clone();
-                }
-                else
-                {
-                    newIn = keys.EmptyState();
-                    foreach (var predecessor in predecessors[b])
+                    var predState = outMap[predecessor];
+                    for (var key = 0; key < newIn.Length; key++)
                     {
-                        var predState = outMap[predecessor];
-                        for (var key = 0; key < newIn.Length; key++)
-                        {
-                            if (predState[key] < 0) continue;
-                            newIn[key] = newIn[key] < 0 ? predState[key] : newIn[key] | predState[key];
-                        }
+                        if (predState[key] < 0) continue;
+                        newIn[key] = newIn[key] < 0 ? predState[key] : newIn[key] | predState[key];
                     }
                 }
 
@@ -1000,7 +997,7 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
                 break;
 
             case IrPhi phi:
-                KillFloatAlias(phi.Destination, keys, aliases);
+                MergePhiAlias(phi, keys, aliases);
                 break;
         }
     }
@@ -1015,6 +1012,15 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
         int[] aliases,
         HashSet<string> scalarArgs)
     {
+        if (IsInlineThunk(target, out var firstRestoredFloat))
+        {
+            for (var reg = firstRestoredFloat; reg <= 31; reg++)
+            {
+                KillFloatAlias($"f{reg}", keys, aliases);
+            }
+            return;
+        }
+
         if (IsGuestCallTarget(target))
         {
             var writesFloatReturnRegister = true;
@@ -1064,7 +1070,7 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
         !PpcFloatCallSemantics.IsPairedConsumerTarget(target) &&
         PpcFloatCallSemantics.IsScalarFloatConsumerTarget(target);
 
-    private static bool InferReturnsPairedScalarFloat(
+    private bool InferReturnsPairedScalarFloat(
         IrFunction function,
         IrCfg cfg,
         FunctionAbiClassification signature)
@@ -1074,6 +1080,7 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
             return false;
         }
 
+        var roots = SsaTransformer.FindRoots(cfg);
         var allFloatRegisters = Enumerable.Range(0, 32)
             .Select(static i => $"f{i}")
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -1096,9 +1103,11 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
             changed = false;
             foreach (var block in function.Blocks)
             {
-                var preds = cfg.Predecessors(block.Label).Where(p => !p.Equals(block.Label, StringComparison.OrdinalIgnoreCase)).ToList();
+                var preds = cfg.Predecessors(block.Label);
                 HashSet<string> newIn;
-                if (preds.Count == 0)
+                // the caller also reaches the entry block, always with scalar registers.
+                var isEntry = roots.Contains(block.Label);
+                if (isEntry || preds.Count == 0)
                 {
                     newIn = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 }
@@ -1114,6 +1123,7 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
                 var newOut = new HashSet<string>(newIn, StringComparer.OrdinalIgnoreCase);
                 foreach (var ins in block.Instructions)
                 {
+                    if (isEntry && ins is IrPhi) continue;
                     ProcessReturnPairedInstruction(ins, outMap, newOut);
                 }
 
@@ -1138,7 +1148,7 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
                returnBlocks.All(b => outMap.TryGetValue(b.Label, out var state) && state.Contains("f1"));
     }
 
-    private static void ProcessReturnPairedInstruction(
+    private void ProcessReturnPairedInstruction(
         IrInstruction ins,
         IReadOnlyDictionary<string, HashSet<string>> blockOut,
         HashSet<string> pairedSet)
@@ -1178,8 +1188,22 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
                 }
 
             case IrCall call:
+                if (IsInlineThunk(call.Target, out var firstRestoredFloat))
+                {
+                    for (var reg = firstRestoredFloat; reg <= 31; reg++)
+                    {
+                        pairedSet.Remove($"f{reg}");
+                    }
+                    break;
+                }
+
                 if (IsGuestCallTarget(call.Target))
                 {
+                    // the caller unpacks scalar arguments before the call and leaves them that way.
+                    if (TryGetGuestFunctionAbi(call.Target, out var abi))
+                    {
+                        pairedSet.ExceptWith(abi.ScalarFloatArgumentRegisters);
+                    }
                     pairedSet.Remove("f1");
                 }
 
@@ -1285,6 +1309,25 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
         {
             aliases[destKey] = -1;
         }
+    }
+
+    // block state is keyed by base name, so it already holds the union of every predecessor.
+    private static void MergePhiAlias(IrPhi phi, AliasKeys keys, int[] aliases)
+    {
+        if (!keys.TryGet(Base(phi.Destination), out var destKey))
+        {
+            return;
+        }
+
+        var merged = -1;
+        foreach (var source in phi.Sources.Values)
+        {
+            if (keys.TryGet(Base(source), out var key) && aliases[key] >= 0)
+            {
+                merged = merged < 0 ? aliases[key] : merged | aliases[key];
+            }
+        }
+        aliases[destKey] = merged;
     }
 
     private static void KillFloatAlias(string destination, AliasKeys keys, int[] aliases)

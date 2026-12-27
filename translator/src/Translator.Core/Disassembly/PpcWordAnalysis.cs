@@ -270,6 +270,13 @@ internal static class PpcRegisterEffects
             33 or 35 or 41 or 43 => rt == register || ra == register,
             // D-form logical and rotate: destination is RA, not RS.
             20 or 21 or 23 or 24 or 25 or 26 or 27 or 28 or 29 => ra == register,
+            // psq_lux and psq_stux write the ra base back
+            4 => (fields.ExtendedOpcode & 0x3F) is 38 or 39 && ra == register,
+            // lswx takes its byte count from xer, so it can reach any register
+            31 when fields.ExtendedOpcode == 533 => true,
+            // lswi loads four bytes per register from rt, wrapping past r31. a count of 0 means 32
+            31 when fields.ExtendedOpcode == 597 =>
+                ((register - rt) & 31) * 4 < (fields.GprField2 == 0 ? 32 : fields.GprField2) || ra == register,
             // X-form: not worth splitting by sub-opcode, so treat RT or RA as clobbered.
             31 => rt == register || ra == register,
             // Store with update writes the RA base back.

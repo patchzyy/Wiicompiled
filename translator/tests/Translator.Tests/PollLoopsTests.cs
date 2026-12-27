@@ -190,13 +190,45 @@ public sealed class PollLoopsTests
     }
 
     [Fact]
-    public void LoopThatReadsTheClockMayNotIdle()
+    public void CounterReadOnlyByCalleeIsStillCarried()
+    {
+        Assert.Null(Service(out _,
+            (Entry,
+            [
+                0x9421FFF0, 0x7C0802A6, 0x90010014,
+                0x3BE00064, // li r31, 100
+                0x480000F1, // loop: bl callee
+                0x7C7F1B78, // mr r31, r3
+                0x2C1F0000, 0x4082FFF4,
+                0x80010014, 0x7C0803A6, 0x38210010, 0x4E800020
+            ]),
+            (Callee, [0x387FFFFF, 0x4E800020]))); // addi r3, r31, -1
+    }
+
+    [Fact]
+    public void CounterReloadedThroughStackAliasIsStillCarried()
+    {
+        Assert.Null(Service(out _, (Entry,
+        [
+            0x9421FFF0, 0x38810008, 0x38A00064, 0x90A10008,
+            0x80C40000, // loop: lwz r6, 0(r4) where r4 is r1 + 8
+            0x2C060000, 0x41820020, 0x38A6FFFF,
+            0x90A10008, // stw r5, 8(r1)
+            0x2C050000, 0x41820010, 0x80C10008, 0x2C060001,
+            0x4082FFDC, 0x38210010, 0x4E800020
+        ])));
+    }
+
+    [Theory]
+    [InlineData(0x7C0C42E6u)] // mftb r0
+    [InlineData(0x7C0C42A6u)] // mfspr r0, 268
+    public void LoopThatReadsTheClockMayNotIdle(uint readClock)
     {
         var function = Service(out var count, (Entry,
         [
             0x3C808040, // lis r4, 0x8040
             0x80640000, // loop: lwz r3, 0(r4)
-            0x7C0C42E6, // mftb r0
+            readClock,
             0x7C001840, // cmplw r0, r3
             0x4180FFF4, // blt loop
             0x4E800020  // blr

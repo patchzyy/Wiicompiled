@@ -688,7 +688,8 @@ internal static class JumpTableDetector
         if (ins.Mnemonic is "rlwinm" or "rlwinm." or "andi." or "lbzx" or "lhzx")
             return ins.Operands.Count > 0 && ins.Operands[0] is PpcRegisterOperand target && target.Number == register;
 
-        if (ins.Word >> 26 != 31)
+        // string loads write a run of registers, not just the first operand
+        if (ins.Word >> 26 != 31 || ins.Mnemonic is "lswi" or "lswx")
         {
             return PpcRegisterEffects.MayWriteGpr(ins.Word, register);
         }

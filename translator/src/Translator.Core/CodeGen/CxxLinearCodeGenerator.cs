@@ -341,8 +341,7 @@ public sealed partial class CxxLinearCodeGenerator
             continuationLabelStarts.ToDictionary(
                 static pair => pair.Key,
                 static pair => (IReadOnlySet<int>)pair.Value.Keys.ToHashSet(),
-                StringComparer.OrdinalIgnoreCase),
-            inlineGuestThunksKeepTags: resumableBody);
+                StringComparer.OrdinalIgnoreCase));
         var pairedIn = pairedFlow.In;
         var pairedOut = pairedFlow.Out;
         var pairedEdgeLiveness = ComputeRegisterLiveness(
@@ -379,8 +378,9 @@ public sealed partial class CxxLinearCodeGenerator
         // be resumed mid-block (or has instruction continuation labels) gets none.
         var knownSingleFacts = resumableBody || needsInstructionContinuationLabels
             ? KnownSingleFprFacts.None
-            : ComputeKnownSingleFprFacts(func, cfg);
-        var (nativeSingles, nativePairs) = CollectNativeFprs(func, knownSingleFacts);
+            : ComputeKnownSingleFprFacts(func, cfg, guestAbiContracts, modOverridableCallTargets);
+        var (nativeSingles, nativePairs, savedPs1) =
+            CollectNativeFprs(func, knownSingleFacts, pairedFlow.PackedMoveDestinations);
         var nextBlockLabels = BuildNextBlockLabelMap(func);
         var addresses = BuildAddressFacts(func);
         // Burst coalescing is planned once against the final IR so every
@@ -461,6 +461,8 @@ public sealed partial class CxxLinearCodeGenerator
                         body.AppendLine($"    float {SingleName(fpr)}{{}};");
                     if ((nativePairs & (1u << fpr)) != 0)
                         body.AppendLine($"    PpcPairVec {PairName(fpr)}{{}};");
+                    if ((savedPs1 & (1u << fpr)) != 0)
+                        body.AppendLine($"    float {Ps1Name(fpr)}{{}};");
                 }
                 foreach (var guard in gqrEntryGuards)
                 {
@@ -503,7 +505,7 @@ public sealed partial class CxxLinearCodeGenerator
                     body.AppendLine("{");
                     if (!resumableBody && !emitStateFreeLeafVariant && linkedAddressRemap is null)
                         EmitByteCopyPrefix(func.Blocks, blockIndex, body, types);
-                    var knownSingleFprs = knownSingleFacts.In(block.Label);
+                    var fprState = knownSingleFacts.StateIn(block.Label);
                     var localPaired = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                     if (pairedIn.TryGetValue(block.Label, out var pairedAtEntry))
                     {
@@ -553,8 +555,8 @@ public sealed partial class CxxLinearCodeGenerator
 
                         // Advanced for every position, suppressed ones included, so it
                         // tracks the same transfer the analysis applied.
-                        var knownSingleBefore = knownSingleFprs;
-                        knownSingleFprs = knownSingleFacts.Transfer(block.Instructions[i], knownSingleFprs);
+                        var before = fprState;
+                        fprState = knownSingleFacts.Transfer(block.Instructions[i], fprState);
 
                         var directCallOrdinal = -1;
                         if (block.Instructions[i] is IrCall ordinalCall)
@@ -569,7 +571,8 @@ public sealed partial class CxxLinearCodeGenerator
                             // Provably dead condition-flag or link-register
                             // traffic. The constant tracker still observes it so
                             // address folding is unchanged.
-                            UpdateKnownUIntConstants(block.Instructions[i], localConstants);
+                            if (linkedAddressRemap is not null)
+                                UpdateKnownUIntConstants(block.Instructions[i], localConstants);
                             continue;
                         }
 
@@ -580,8 +583,10 @@ public sealed partial class CxxLinearCodeGenerator
                         var inlineGuestThunkStackBase = block.Instructions[i] is IrCall &&
                             HasLocallyProvenStackFrameBase(block.Instructions, i, stackFacts);
                         _activeGpuFifoBurstSlot = gpuFifoBurstPlan.Slot(block.Label, i);
-                        _knownSingleFprsBefore = knownSingleBefore;
-                        _nativeFprs?.BeginInstruction(body, block.Instructions[i], knownSingleFprs);
+                        _knownSingleFprsBefore = before.Values;
+                        _ps1Before = (before.DefinedPs0 | before.DefinedPs1,
+                            before.DefinedPs1 & savedPs1, before.SeparatePs1 & savedPs1);
+                        _nativeFprs?.BeginInstruction(body, block.Instructions[i], fprState.Values);
                         _directCallLiveAfter = directCallLiveAfter is not null &&
                                                directCallLiveAfter.TryGetValue((block.Label, i), out var liveAfterCall)
                             ? liveAfterCall
@@ -604,15 +609,22 @@ public sealed partial class CxxLinearCodeGenerator
                             var depth = i <= stackFallbackEnd ? 2 : 1;
                             EmitInstruction(block.Label, directCallOrdinal, block.Instructions[i], body, bufferBaseLength, depth, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, addresses, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase, localFallthroughLr, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, resumeLabelPairedStates, stackRanges,
                                 i > 0 ? block.Instructions[i - 1] as IrBinary : null);
+                            if (savedPs1 != 0)
+                            {
+                                var writes = LaneWrites(block.Instructions[i], guestAbiContracts, modOverridableCallTargets).Both;
+                                EmitPs1Writes(body, writes & savedPs1, fprState.Values, nativeSingles, nativePairs);
+                            }
                         }
                         finally
                         {
                             _activeGpuFifoBurstSlot = null;
                             _nativeFprs?.EndInstruction();
                             _knownSingleFprsBefore = KnownSingleFprs.None;
+                            _ps1Before = default;
                             _directCallLiveAfter = null;
                         }
-                        UpdateKnownUIntConstants(block.Instructions[i], localConstants);
+                        if (linkedAddressRemap is not null)
+                            UpdateKnownUIntConstants(block.Instructions[i], localConstants);
                         if (i == stackFallbackEnd) body.AppendLine("    }");
                         if (gpuFifoBurstPlan.Completion(block.Label, i) is { } completedBurst)
                         {
@@ -624,7 +636,7 @@ public sealed partial class CxxLinearCodeGenerator
                         EmitHoistedGqrReloads(body, "    ", block.Instructions[i], hoistedGqrIndices, gqrCalleeWriteMasks);
                     }
 
-                    _nativeFprs?.EndBlock(body, blockIndex, knownSingleFprs);
+                    _nativeFprs?.EndBlock(body, blockIndex, fprState.Values);
                     switch (term)
                     {
                         case IrUndefined undef:
@@ -1003,21 +1015,23 @@ public sealed partial class CxxLinearCodeGenerator
                         constants[binary.Destination] = value;
                         break;
 
-                    case IrBinary { Op: "add" } add:
+                    case IrBinary { Op: "add" or "or" } add:
                         hasHardwareLiteral |= IsHardwareLiteral(add.Left) || IsHardwareLiteral(add.Right);
                         break;
                 }
             }
         }
 
-        if (!hasHardwareLiteral && !constants.Values.Any(FlatWriteNeedsPolicy))
+        // a signed displacement can move the final access across either edge
+        static bool NearHardware(uint address) => address is >= 0xCBFF8000u and < 0xCE008000u;
+        if (!hasHardwareLiteral && constants.Count == 0)
             return facts;
 
         // indexed bases need checked reads but cannot prove fifo or ram stores
         static bool IsHardwareLiteral(IrValue value) =>
-            value.Constant is { } literal && FlatWriteNeedsPolicy(unchecked((uint)literal));
+            value.Constant is { } literal && NearHardware(unchecked((uint)literal));
         bool IsHardwareBase(string name) => constants.TryGetValue(name, out var value)
-            ? FlatWriteNeedsPolicy(value) : indexed.Contains(name);
+            ? NearHardware(value) : indexed.Contains(name);
         bool IsHardware(IrValue value) => value.RegisterName is { } name
             ? IsHardwareBase(name) : IsHardwareLiteral(value);
 
@@ -1034,8 +1048,8 @@ public sealed partial class CxxLinearCodeGenerator
                     var (destination, hardware) = instruction switch
                     {
                         IrAssign a => (a.Destination, IsHardware(a.Value)),
-                        IrBinary { Op: "add" } b => (b.Destination, IsHardware(b.Left) || IsHardware(b.Right)),
-                        IrBinary { Op: "or", Right.Constant: not null } b => (b.Destination, IsHardware(b.Left)),
+                        IrBinary { Op: "add" or "or" or "sub" or "and" or "xor" or "shl" or "shr" or "rotl" } b =>
+                            (b.Destination, IsHardware(b.Left) || IsHardware(b.Right)),
                         IrPhi phi => (phi.Destination, prune
                             ? phi.Sources.Values.All(IsHardwareBase)
                             : phi.Sources.Values.Any(IsHardwareBase)),
@@ -1051,44 +1065,101 @@ public sealed partial class CxxLinearCodeGenerator
             } while (changed);
         }
 
-        Propagate(prune: false);
-        if (indexed.Count != 0)
-            Propagate(prune: true);
+        // arithmetic on a hidden former constant can form a hardware address
+        // even when neither operand was in the hardware window.
+        uint derivedGprs = 0;
+        foreach (var op in func.Blocks.SelectMany(static b => b.Instructions).Where(static op => op is IrBinary or IrAssign or IrPhi))
+            foreach (var use in IrRegisterDataFlow.Uses(op))
+                if (TryParseGprRegisterIndex(use, out var index))
+                    derivedGprs |= 1u << index;
+        var cfg = IrCfg.Build(func);
+        var defined = func.Blocks.SelectMany(static block => block.Instructions)
+            .SelectMany(IrRegisterDataFlow.Definitions)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // a version nothing defines hides what reached it, so follow the guest register there instead.
+        // calls keep the bit, being wrong only costs a checked read
+        bool AddUndefinedBases()
+        {
+            var added = false;
+            void AddUse(string name, uint hardware)
+            {
+                if (TryParseGprRegisterIndex(name, out var gpr) && (hardware & (1u << gpr)) != 0 &&
+                    !defined.Contains(name))
+                    added |= indexed.Add(name);
+            }
+
+            var entry = func.Blocks.ToDictionary(static block => block.Label, static _ => 0u,
+                StringComparer.OrdinalIgnoreCase);
+            var work = new Queue<string>(entry.Keys);
+            while (work.TryDequeue(out var label))
+            {
+                var hardware = entry[label];
+                foreach (var instruction in cfg.Blocks[label].Instructions)
+                {
+                    // phi inputs are read on the incoming edges below
+                    if (instruction is not IrPhi)
+                        foreach (var use in IrRegisterDataFlow.Uses(instruction))
+                            AddUse(use, hardware);
+                    foreach (var definition in IrRegisterDataFlow.Definitions(instruction))
+                        if (TryParseGprRegisterIndex(definition, out var gpr))
+                            hardware = IsHardwareBase(definition) || (constants.ContainsKey(definition) && (derivedGprs & (1u << gpr)) != 0)
+                                ? hardware | (1u << gpr) : hardware & ~(1u << gpr);
+                }
+
+                foreach (var successor in cfg.Successors(label))
+                {
+                    foreach (var phi in cfg.Blocks[successor].Instructions.OfType<IrPhi>())
+                        if (phi.Sources.TryGetValue(label, out var source))
+                            AddUse(source, hardware);
+                    if ((hardware & ~entry[successor]) == 0)
+                        continue;
+                    entry[successor] |= hardware;
+                    work.Enqueue(successor);
+                }
+            }
+
+            return added;
+        }
+
+        do
+        {
+            Propagate(prune: false);
+            if (indexed.Count != 0)
+                Propagate(prune: true);
+        } while (AddUndefinedBases());
         return facts;
     }
 
     private static void UpdateKnownUIntConstants(IrInstruction instruction, Dictionary<string, uint> constants)
     {
-        string? destination = instruction switch
+        if (instruction is IrAssign assign && TryGetUIntConstant(assign.Value, constants, out var assigned))
         {
-            IrAssign assign => assign.Destination,
-            IrBinary binary => binary.Destination,
-            IrLoad load => load.Destination,
-            IrCall call => call.Destination,
-            IrIndirectCall call => call.Destination,
-            _ => null
-        };
-
-        if (destination is null)
+            constants[assign.Destination] = assigned;
+            constants[GetRegisterBaseName(assign.Destination)] = assigned;
+            return;
+        }
+        if (instruction is IrBinary binary && TryEvaluateUIntBinary(binary, constants, out var calculated))
         {
+            constants[binary.Destination] = calculated;
+            constants[GetRegisterBaseName(binary.Destination)] = calculated;
             return;
         }
 
-        if (instruction is IrAssign constantAssign && TryGetUIntConstant(constantAssign.Value, constants, out var assigned))
-        {
-            constants[destination] = assigned;
-            constants[GetRegisterBaseName(destination)] = assigned;
-        }
-        else if (instruction is IrBinary constantBinary && TryEvaluateUIntBinary(constantBinary, constants, out var calculated))
-        {
-            constants[destination] = calculated;
-            constants[GetRegisterBaseName(destination)] = calculated;
-        }
-        else
+        if (constants.Count == 0) return;
+        foreach (var destination in IrRegisterDataFlow.Definitions(instruction))
         {
             constants.Remove(destination);
             constants.Remove(GetRegisterBaseName(destination));
         }
+
+        var writes = SsaTransformer.CallClobberedGprs(instruction);
+        if (writes == 0) return;
+
+        // remapping can look up either the ssa name or the bare register.
+        foreach (var name in constants.Keys)
+            if (TryParseGprRegisterIndex(name, out var index) && (writes & (1u << index)) != 0)
+                constants.Remove(name);
     }
 
     // GuardAgainstResume: the constant behind a remap may come from an

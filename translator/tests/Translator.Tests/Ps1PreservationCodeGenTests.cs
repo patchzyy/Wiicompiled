@@ -1,0 +1,265 @@
+using Translator.Core.Analysis;
+using Translator.Core.Analysis.Representation;
+using Translator.Core.Analysis.Ssa;
+using Translator.Core.CodeGen;
+using Translator.Core.Ir;
+using Translator.Core.Representation;
+using Translator.Core.Translation;
+using Xunit;
+
+namespace Translator.Tests;
+
+public sealed class Ps1PreservationCodeGenTests
+{
+    private static IrValue F(int register) => IrValue.Register($"f{register}");
+
+    private static IrCall Pair(int destination) =>
+        new($"f{destination}", "PPC_PsMerge00", [F(8), F(9)]);
+
+    private static IrCall ReadPair(int source) => new("f7", "PPC_PsMr", [F(source)]);
+
+    private static string Repacked(int fpr) =>
+        $"PpcPackPairedInline(PpcNarrowPairedOperandInline(f{fpr}.d), fpr_ps1_{fpr})";
+
+    private static string Emit(params IrInstruction[] instructions) =>
+        EmitBlocks([new IrBasicBlock("entry", [.. instructions, new IrReturn(null)])]);
+
+    private static string EmitBlocks(IrBasicBlock[] blocks, bool elideSpills = false)
+    {
+        var function = new IrFunction("mixed_fpr", "entry", blocks);
+        var types = Enumerable.Range(0, 32).ToDictionary(i => $"f{i}", _ => (ValueRepresentation)ValueRepresentation.Float64);
+        return new CxxLinearCodeGenerator().Emit(0x80001000, new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+            new RepresentationEnvironment(types), enableLeafAbiSpillElision: elideSpills);
+    }
+
+    [Fact]
+    public void TranslatedMovesDistinguishDestinationLaneFromSourceLane()
+    {
+        const uint entry = 0x80001000u;
+        var image = TranslatorCppTestHarness.CreateImage(
+            (entry,      0xe0230000u), // psq_l f1,0(r3),0,0
+            (entry + 4,  0xe0430008u), // psq_l f2,8(r3),0,0
+            (entry + 8,  0xfc201090u), // fmr f1,f2
+            (entry + 12, 0xd8230010u), // stfd f1,16(r3)
+            (entry + 16, 0xf0230018u), // psq_st f1,24(r3),0,0
+            (entry + 20, 0xc8230020u), // lfd f1,32(r3)
+            (entry + 24, 0xfc200850u), // fneg f1,f1
+            (entry + 28, 0x10800890u), // ps_mr f4,f1
+            (entry + 32, 0xf0830028u), // psq_st f4,40(r3),0,0
+            (entry + 36, 0xd8230030u), // stfd f1,48(r3)
+            (entry + 40, 0x4e800020u));
+        var code = new FunctionTranslator(image).Translate(entry, new TranslationOptions("mixed_fpr")).CxxCode;
+
+        Assert.Contains("fpr_ps1_1 = PpcGetPs1Inline(", code);
+        Assert.Contains("PpcPackPairedInline(PpcGetPs0Inline(", code);
+        Assert.Contains("PPC_PsToScalarInline(", code);
+        Assert.Contains("PpcPackPairedInline(PpcNarrowPairedOperandInline(", code);
+        Assert.DoesNotContain("fpr_ps1_2", code);
+    }
+
+    [Theory]
+    [InlineData("fmr")]
+    [InlineData("fneg")]
+    [InlineData("fabs")]
+    [InlineData("fsel")]
+    [InlineData("add")]
+    [InlineData("fdiv")]
+    [InlineData("fmadd")]
+    [InlineData("frsqrte")]
+    [InlineData("lfd")]
+    public void ScalarWritesKeepDestinationPs1AndLeaveScalarConsumersAtFullPrecision(string op)
+    {
+        IrInstruction write = op switch
+        {
+            "fmr" => new IrAssign("f5", F(3)),
+            "fsel" => new IrCall("f5", "PPC_Fsel", [F(1), F(2), F(3)]),
+            "fmadd" => new IrCall("f5", "PPC_Fmadd", [F(1), F(2), F(3)]),
+            "frsqrte" => new IrCall("f5", "PPC_Frsqrte", [F(1)]),
+            "lfd" => new IrLoad("f5", new IrAddress("r3", 0), 8),
+            _ => new IrBinary("f5", F(5), op is "fneg" or "fabs" ? IrValue.Imm(0) : F(2), op)
+        };
+        var code = Emit(Pair(5), write, ReadPair(5), new IrBinary("f6", F(5), F(2), "add"));
+
+        Assert.Contains("fpr_ps1_5 = PpcGetPs1Inline(f5.d);", code);
+        Assert.Contains($"PpcSetPairedFprInline(f7, {Repacked(5)});", code);
+        Assert.Contains("f6.d = (f5.d + f2.d);", code);
+        Assert.Equal(1, code.Split("fpr_ps1_5 = ").Length - 1);
+    }
+
+    [Fact]
+    public void PackedMoveUsesTheOriginalDestinationLaneEvenWithNativePairLocals()
+    {
+        var code = Emit(Pair(5), Pair(6), new IrAssign("f5", F(6)),
+            new IrCall("f7", "PPC_PsAdd", [F(5), F(6)]));
+
+        Assert.Contains("fpr_ps1_5 = PpcGetPs1Inline(fpr_pair_5);", code);
+        Assert.Contains("PpcPackPairedInline(PpcGetPs0Inline(PpcM128ToPsInline(fpr_pair_6)), fpr_ps1_5)", code);
+        Assert.DoesNotContain("fpr_pair_5 = fpr_pair_6;", code);
+    }
+
+    [Fact]
+    public void NativeRoundedSignChangeCannotSplatTheNewSignIntoBothLanes()
+    {
+        var code = Emit(new IrBinary("f5", F(1), IrValue.Imm(0), "frsp"),
+            new IrBinary("f5", F(5), IrValue.Imm(0), "fneg"),
+            new IrCall("f7", "PPC_PsAdd", [F(5), F(3)]));
+
+        Assert.Contains("fpr_ps1_5 = fpr_single_5;", code);
+        Assert.Contains("PpcPackPairedInline(PpcNarrowPairedOperandInline(static_cast<double>(fpr_single_5)), fpr_ps1_5)", code);
+        Assert.DoesNotContain("PpcSplatPairInline(fpr_single_5)", code);
+    }
+
+    [Fact]
+    public void SingleAndPairedOverwritesEndThePreviousLaneLifetime()
+    {
+        foreach (var full in new IrInstruction[]
+                 {
+                     new IrLoad("f5", new IrAddress("r3", 0), 4),
+                     new IrBinary("f5", F(5), IrValue.Imm(0), "frsp"),
+                     new IrCall("f5", "PPC_Fadds", [F(3), F(4)]),
+                     new IrCall("f5", "PPC_Fres", [F(3)]),
+                     new IrCall("f5", "PPC_PsMr", [F(3)])
+                 })
+        {
+            var code = Emit(Pair(5), new IrLoad("f5", new IrAddress("r4", 0), 8), full, ReadPair(5));
+            Assert.DoesNotContain("fpr_ps1_5", code);
+        }
+    }
+
+    [Fact]
+    public void DifferentDefinitionsMeetAcrossBothArmsWithoutSplattingAtTheJoin()
+    {
+        var code = EmitBlocks([
+            new IrBasicBlock("entry", [new IrBranch("beq", "pair", "single")]),
+            new IrBasicBlock("pair", [Pair(5), new IrJump("merge")]),
+            new IrBasicBlock("single", [new IrLoad("f5", new IrAddress("r3", 0), 4), new IrJump("merge")]),
+            new IrBasicBlock("merge", [ReadPair(5), new IrReturn(null)])
+        ]);
+
+        Assert.Contains("fpr_ps1_5 = PpcGetPs1Inline(f5.d);", code);
+        Assert.Contains("fpr_ps1_5 = PpcNarrowPairedOperandInline(f5.d);", code);
+        Assert.Contains(Repacked(5), code);
+    }
+
+    [Fact]
+    public void SelfLoopDoesNotNarrowADoubleOnTheBackedge()
+    {
+        var code = EmitBlocks([
+            new IrBasicBlock("entry", [Pair(5), new IrJump("loop")]),
+            new IrBasicBlock("loop", [ReadPair(5), new IrLoad("f5", new IrAddress("r3", 0), 8),
+                new IrBranch("beq", "loop", "exit")]),
+            new IrBasicBlock("exit", [new IrReturn(null)])
+        ]);
+        Assert.Contains(Repacked(5), code);
+        Assert.DoesNotContain("f5.d = PPC_PsFromScalarInline(f5.d);", code);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NonvolatilePs1SurvivesCallsButUnknownVolatileLanesDoNot(bool indirect)
+    {
+        IrInstruction call = indirect ? new IrIndirectCall("", IrValue.Register("ctr"), [])
+            : new IrCall("", "func_80002000", []);
+        var code = Emit(Pair(5), Pair(15), call, new IrAssign("f5", F(3)),
+            new IrAssign("f15", F(3)), ReadPair(5), ReadPair(15));
+        Assert.Contains(Repacked(15), code);
+        Assert.DoesNotContain("fpr_ps1_5", code);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStackPairFollowedByLfdStillDefinesTheObservedPs1(bool elideSpills)
+    {
+        var code = EmitBlocks([new IrBasicBlock("entry", [
+            new IrStore(new IrAddress("r1", 56), F(31), 8),
+            new IrBinary("save", IrValue.Register("r1"), IrValue.Imm(64), "add"),
+            new IrCall("", "PPC_PsqSt", [IrValue.Register("save"), F(31), IrValue.Imm(0), IrValue.Imm(0)]),
+            new IrBinary("restore", IrValue.Register("r1"), IrValue.Imm(64), "add"),
+            new IrCall("f31", "PPC_PsqL", [IrValue.Register("restore"), IrValue.Imm(0), IrValue.Imm(0)]),
+            new IrLoad("f31", new IrAddress("r1", 56), 8),
+            ReadPair(31), new IrReturn(null)
+        ])], elideSpills);
+
+        Assert.Contains("fpr_ps1_31 = PpcGetPs1Inline(f31.d);", code);
+        Assert.Contains(Repacked(31), code);
+    }
+
+    [Fact]
+    public void DoubleLoadIsNotAnIncomingPackedArgument()
+    {
+        var code = Emit(new IrLoad("f5", new IrAddress("r3", 0), 8), ReadPair(5),
+            new IrBinary("f6", F(5), F(2), "add"));
+        Assert.Contains("PpcSetPairedFprInline(f7, PPC_PsFromScalarInline(f5.d));", code);
+        Assert.Contains("f6.d = (f5.d + f2.d);", code);
+        Assert.DoesNotContain("fpr_ps1_5", code);
+    }
+
+    [Theory]
+    [InlineData("PPC_Stfiwx")]
+    [InlineData("PPC_Mtfsf")]
+    public void LowWordReadsUsePs0BitsAndLeaveBothLanesAvailable(string target)
+    {
+        var code = Emit(Pair(5), new IrCall("", target, [IrValue.Imm(0), F(5)]), ReadPair(5));
+        Assert.Contains($"{target}(0, PPC_PsToScalarInline(f5.d));", code);
+        Assert.Contains("PpcSetPairedFprInline(f7, f5.d);", code);
+    }
+
+    [Fact]
+    public void MixedJoinRetainsTheDoubleUntilAPairedRead()
+    {
+        var code = EmitBlocks([
+            new IrBasicBlock("entry", [Pair(5), new IrBranch("beq", "overwrite", "merge")]),
+            new IrBasicBlock("overwrite", [new IrLoad("f5", new IrAddress("r3", 0), 8), new IrJump("merge")]),
+            new IrBasicBlock("merge", [ReadPair(5), new IrBinary("f6", F(5), F(2), "add"), new IrReturn(null)])
+        ]);
+
+        Assert.Contains("f5.d = PPC_PsToScalarInline(f5.d);", code);
+        Assert.Contains(Repacked(5), code);
+        Assert.Contains("f6.d = (f5.d + f2.d);", code);
+        Assert.DoesNotContain("f5.d = PPC_PsFromScalarInline(", code);
+    }
+
+    [Fact]
+    public void KnownQuantizedStoreCannotUseAScalarShortcutAfterPartialOverwrite()
+    {
+        var code = Emit(Pair(5), new IrLoad("f5", new IrAddress("r3", 0), 8),
+            new IrCall("", "PPC_PsqStKnown_00000000", [IrValue.Register("r4"), F(5), IrValue.Imm(0), IrValue.Imm(0)]));
+        Assert.Contains(Repacked(5), code);
+        Assert.DoesNotContain("PPC_PsqStKnownScalarInline", code);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DirectCallNeedsProofThatItCannotClobberAVolatileLane(bool overridable)
+    {
+        const uint address = 0x80002000u;
+        var callee = new IrFunction("callee", "entry", [new IrBasicBlock("entry", [new IrReturn(null)])]);
+        var contracts = new Dictionary<uint, GuestAbiContract> { [address] = GuestAbiContractAnalyzer.Analyze(callee) };
+        var function = new IrFunction("caller", "entry", [new IrBasicBlock("entry", [
+            Pair(5), new IrLoad("f5", new IrAddress("r3", 0), 8),
+            new IrCall("", "func_80002000", []), ReadPair(5), new IrReturn(null)
+        ])]);
+        var code = new CxxLinearCodeGenerator().Emit(0x80001000, new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void), new RepresentationEnvironment(),
+            guestAbiContracts: contracts, modOverridableCallTargets: overridable ? new HashSet<uint> { address } : null);
+        Assert.Equal(!overridable, code.Contains(Repacked(5)));
+    }
+
+    [Fact]
+    public void ResolvedStoresUseTheRequiredLanes()
+    {
+        var address = new IrAddress("r3", 0);
+        var code = Emit(new IrResolveGuestMemoryRange("range", IrValue.Register("r3"), 0, 24, true, true),
+            new IrResolvedPsqLoad("f5", "range", IrValue.Register("r3"), 0, 0, 0, 0),
+            new IrResolvedStore("range", address, 0, F(5), 8),
+            new IrResolvedLoad("f5", "range", address, 0, 8),
+            new IrResolvedPsqStore("range", IrValue.Register("r3"), 0, F(5), 0, 0, 0));
+
+        Assert.Contains("WriteResolvedFloat64(range, 0u, r3, PPC_PsToScalarInline(f5.d))", code);
+        Assert.Contains(Repacked(5), code);
+    }
+}

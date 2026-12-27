@@ -1,4 +1,5 @@
 #include "isa/ppc_isa_quantized.h"
+#include "psq_explicit_gqr_tests.h"
 
 #include <algorithm>
 #include <array>
@@ -12,9 +13,9 @@
 #include <type_traits>
 #include <vector>
 
-// Valid float encodings must never reach the reserved-type handlers.
-extern "C" double PPC_PsqL(uint32_t, uint32_t, uint32_t) { std::abort(); }
-extern "C" void PPC_PsqSt(uint32_t, double, uint32_t, uint32_t) { std::abort(); }
+// distinguish an ambient gqr lookup from a reserved-type abort.
+extern "C" double PPC_PsqL(uint32_t, uint32_t, uint32_t) { throw std::runtime_error("unexpected ambient GQR load"); }
+extern "C" void PPC_PsqSt(uint32_t, double, uint32_t, uint32_t) { throw std::runtime_error("unexpected ambient GQR store"); }
 
 static uint64_t checksum = 0;
 static unsigned checks = 0;
@@ -673,18 +674,15 @@ int main(int argc, char** argv) {
             std::signal(SIGABRT, [](int) { std::_Exit(86); });
             const uint32_t type = static_cast<uint32_t>(std::stoul(argv[2]));
             const bool single = std::string(argv[3]) == "1";
-            uint8_t* host = std::string(argv[4]) == "resolved" ? PsqTestMemory::bytes.data() : nullptr;
-            if (std::string(argv[1]) == "load") {
-                if (single) PPC_PsqLResolvedStateInline<1, 7>(type << 16, host, 0, 0);
-                else PPC_PsqLResolvedStateInline<0, 7>(type << 16, host, 0, 0);
-            } else {
-                if (single) PPC_PsqStResolvedStateInline<1, 7>(type, host, 0, 0, 0);
-                else PPC_PsqStResolvedStateInline<0, 7>(type, host, 0, 0, 0);
-            }
+            const bool load = std::string(argv[1]) == "load";
+            if (single) CheckReservedGqr<1>(type, load, argv[4]);
+            else CheckReservedGqr<0>(type, load, argv[4]);
             return 0;
         }
         CheckPsqWriteSlowPathRange();
         CheckPsqFlatNarrowAccesses();
+        CheckExplicitPairGqr<0>();
+        CheckExplicitPairGqr<7>();
         const auto saved = MkwGetHostFpControl();
         CpuContext ctx{};
         for (uint32_t ni : {0u, 4u}) for (uint32_t rounding = 0; rounding < 4; ++rounding) {

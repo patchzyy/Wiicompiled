@@ -189,7 +189,8 @@ public sealed partial class CxxLinearCodeGenerator
                     // which puts one single in both lanes; the Scalar helpers take the double and
                     // store that same pair without building it (prologue saves of f14..f31).
                     var knownHelperCall = $"{helper}<{knownW}u, {knownI}u, 0x{knownGqr:X8}u>(ctx, {address}, {value})";
-                    if (call.Arguments.Count > 1 && !IsPairedFloatValue(call.Arguments[1], localPaired))
+                    if (call.Arguments.Count > 1 && !IsPairedFloatValue(call.Arguments[1], localPaired) &&
+                        !HasSeparatePs1(call.Arguments[1]))
                     {
                         if (stack && !guardedKnown && knownW == 0 && knownI == 0 && knownGqr == 0 &&
                             call.Arguments[0].RegisterName is { } temporary && !IsCpuRegister(temporary) &&
@@ -233,7 +234,7 @@ public sealed partial class CxxLinearCodeGenerator
                         arguments[i] = pair;
                         nativeInputs |= 1 << i;
                     }
-                    else if (value is not null && _knownSingleFprsBefore.IsRounded(value) &&
+                    else if (value is not null && !HasSeparatePs1(value) && _knownSingleFprsBefore.IsRounded(value) &&
                              _nativeFprs?.Read(value, paired: false) is { } single)
                     {
                         arguments[i] = $"PpcSplatPairInline({single})";
@@ -442,9 +443,9 @@ public sealed partial class CxxLinearCodeGenerator
                 return true;
 
             case "PPC_PSMR":
-                // a known single holds both lanes as one scalar. incoming pairs must stay packed.
+                // only unclassified live-ins use the raw packed calling convention.
                 if (hasDest)
-                    EmitPairedResult(call.Arguments is [var source] && _knownSingleFprsBefore.IsSingle(source)
+                    EmitPairedResult(call.Arguments is [var source] && (_ps1Before.Local & FprBit(source.RegisterName)) != 0
                         ? WrapForPaired(0) : GetArg(0));
                 return true;
 

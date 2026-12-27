@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Translator.Core.Analysis.Representation;
@@ -27,17 +27,17 @@ public class GpuFifoBurstCodeGenTests
             0x80001000u,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(Enumerable.Range(0, 12)
+            new RepresentationEnvironment(Enumerable.Range(0, 15)
                 .ToDictionary(index => $"r{index}", _ => ValueRepresentation.UInt32)));
 
     private static IrStore FifoStore(string source, int sizeBytes) =>
-        new(new IrAddress("r10", GatherPipeDisplacement), IrValue.Register(source), sizeBytes);
+        new(new IrAddress("r14", GatherPipeDisplacement), IrValue.Register(source), sizeBytes);
 
     private static IrFunction Function(string name, params IrInstruction[] body) =>
         new(name, "entry",
         [
             new IrBasicBlock("entry",
-                new IrInstruction[] { new IrAssign("r10", IrValue.Imm(GatherPipeBase)) }
+                new IrInstruction[] { new IrAssign("r14", IrValue.Imm(GatherPipeBase)) }
                     .Concat(body).ToArray())
         ]);
 
@@ -91,7 +91,7 @@ public class GpuFifoBurstCodeGenTests
     {
         var stores = Enumerable.Range(0, 4)
             .Select(_ => (IrInstruction)new IrStore(
-                new IrAddress("r10", GatherPipeDisplacement), IrValue.Register("f1"), 4))
+                new IrAddress("r14", GatherPipeDisplacement), IrValue.Register("f1"), 4))
             .Append(new IrReturn(null))
             .ToArray();
 
@@ -226,7 +226,7 @@ public class GpuFifoBurstCodeGenTests
         var function = new IrFunction("split_by_branch", "entry",
         [
             new IrBasicBlock("entry",
-                new IrInstruction[] { new IrAssign("r10", IrValue.Imm(GatherPipeBase)) }
+                new IrInstruction[] { new IrAssign("r14", IrValue.Imm(GatherPipeBase)) }
                     .Concat(Stores(4, new IrBranch("ne", "left", "right"))).ToArray()),
             new IrBasicBlock("left", Stores(4, new IrReturn(null))),
             // Three stores on this side stay individual: below the run minimum.
@@ -274,7 +274,7 @@ public class GpuFifoBurstCodeGenTests
         var code = Emit(Function(
             "fifo_float_width8",
             new IrStore(
-                new IrAddress("r10", GatherPipeDisplacement),
+                new IrAddress("r14", GatherPipeDisplacement),
                 IrValue.Register("f1"),
                 8),
             new IrReturn(null)));
@@ -303,7 +303,7 @@ public class GpuFifoBurstCodeGenTests
         }
         body.Add(new IrReturn(null));
         var function = Function("burst_resumable", body.ToArray());
-        var registers = Enumerable.Range(0, 12)
+        var registers = Enumerable.Range(0, 15)
             .ToDictionary(index => $"r{index}", _ => ValueRepresentation.UInt32);
         registers["lr"] = ValueRepresentation.UInt32;
 

@@ -1,4 +1,5 @@
 ﻿using System.Text;
+using System.Collections.Generic;
 using Translator.Core.Analysis;
 using Translator.Core.Analysis.Representation;
 using Translator.Core.Ir;
@@ -13,7 +14,8 @@ public sealed partial class CxxLinearCodeGenerator
         StringBuilder sb,
         string pad,
         RepresentationEnvironment types,
-        bool frameBaseIsStack)
+        bool frameBaseIsStack,
+        IReadOnlyDictionary<string, bool> localPaired)
     {
         if (!TryGetInlineGuestThunkSpec(address, out var spec))
         {
@@ -23,7 +25,7 @@ public sealed partial class CxxLinearCodeGenerator
         var frameBase = RegisterToReadExpression("r11", types);
         var isFloat = spec.Kind is InlineGuestThunkKind.SaveFpr or InlineGuestThunkKind.RestFpr;
         var isStore = spec.Kind is InlineGuestThunkKind.SaveGpr or InlineGuestThunkKind.SaveFpr;
-        EmitInlineGuestThunkRange(spec, frameBase, sb, pad, types, frameBaseIsStack, isFloat, isStore);
+        EmitInlineGuestThunkRange(spec, frameBase, sb, pad, types, frameBaseIsStack, isFloat, isStore, localPaired);
         return true;
     }
 
@@ -35,10 +37,20 @@ public sealed partial class CxxLinearCodeGenerator
         RepresentationEnvironment types,
         bool frameBaseIsStack,
         bool isFloat,
-        bool isStore)
+        bool isStore,
+        IReadOnlyDictionary<string, bool> localPaired)
     {
         var bytesPerRegister = isFloat ? 8 : 4;
         var helperSize = bytesPerRegister;
+
+        string Register(int reg)
+        {
+            var name = isFloat ? FprRegisterName(reg) : GprRegisterName(reg);
+            if (!isStore)
+                return RegisterToWriteExpression(name, types);
+            return isFloat ? ToScalarFloatExpression(IrValue.Register(name), types, localPaired)
+                : RegisterToReadExpression(name, types);
+        }
 
         if (frameBaseIsStack)
         {
@@ -52,10 +64,7 @@ public sealed partial class CxxLinearCodeGenerator
             {
                 var offset = (reg - 32) * bytesPerRegister;
                 var rangeOffset = offset - firstOffset;
-                var registerName = isFloat ? FprRegisterName(reg) : GprRegisterName(reg);
-                var value = isStore
-                    ? RegisterToReadExpression(registerName, types)
-                    : RegisterToWriteExpression(registerName, types);
+                var value = Register(reg);
                 if (isStore)
                 {
                     var storedValue = isFloat ? value : $"static_cast<uint32_t>({value})";
@@ -75,10 +84,7 @@ public sealed partial class CxxLinearCodeGenerator
         for (var reg = spec.StartRegister; reg <= 31; reg++)
         {
             var offset = (reg - 32) * bytesPerRegister;
-            var registerName = isFloat ? FprRegisterName(reg) : GprRegisterName(reg);
-            var value = isStore
-                ? RegisterToReadExpression(registerName, types)
-                : RegisterToWriteExpression(registerName, types);
+            var value = Register(reg);
             if (isStore)
             {
                 var storedValue = isFloat ? value : $"static_cast<uint32_t>({value})";

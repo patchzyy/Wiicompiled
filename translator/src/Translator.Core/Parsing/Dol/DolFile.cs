@@ -109,6 +109,15 @@ public sealed class DolFile
                 data: ReadOnlyMemory<byte>.Empty));
         }
 
+        foreach (var section in sections)
+        {
+            if (section.Size > uint.MaxValue - section.VirtualAddress)
+            {
+                throw new InvalidDataException(
+                    $"DOL section {section.Name} at 0x{section.VirtualAddress:X8} with size 0x{section.Size:X} exceeds the address space.");
+            }
+        }
+
         return new DolFile(new ReadOnlyCollection<DolSection>(sections), entryPoint, bssAddress, bssSize);
     }
 
@@ -163,20 +172,16 @@ public sealed class DolFile
             return ReadOnlyMemory<byte>.Empty;
         }
 
-        var length = checked((int)size);
-        var data = new byte[length];
-        stream.Seek(offset, SeekOrigin.Begin);
-        try
-        {
-            stream.ReadExactly(data);
-        }
-        catch (EndOfStreamException exception)
+        // check before allocating, a broken header can ask for gigabytes
+        if ((long)offset + size > stream.Length)
         {
             throw new InvalidDataException(
-                $"Section at file offset 0x{offset:X} is truncated; expected {data.Length} bytes.",
-                exception);
+                $"Section at file offset 0x{offset:X} is truncated; expected {size} bytes.");
         }
 
+        var data = new byte[checked((int)size)];
+        stream.Seek(offset, SeekOrigin.Begin);
+        stream.ReadExactly(data);
         return data;
     }
 }

@@ -346,7 +346,8 @@ public static class GuestStateLivenessAnalyzer
         return new GuestStateMask(
             effect.GprReadMask | effect.GprWriteMask, effect.FprReadMask | effect.FprWriteMask,
             (byte)(effect.CrReadMask | effect.CrWriteMask), effect.ReadsXer || effect.WritesXer,
-            effect.ReadsCtr || effect.WritesCtr, effect.ReadsLr || effect.WritesLr, false, 0, 0);
+            effect.ReadsCtr || effect.WritesCtr, effect.ReadsLr || effect.WritesLr, false,
+            IrRegisterDataFlow.PsqGqrReadMask(call), 0);
     }
 
     private static GuestStateMask Reads(IrInstruction instruction)
@@ -429,9 +430,9 @@ public static class GuestStateLivenessAnalyzer
 
     internal static bool IsCoalescedPhi(IrPhi phi)
     {
-        var destination = RegisterNameUtils.HardwareBase(phi.Destination.AsSpan());
+        var destination = RegisterNameUtils.StripNumericSuffixSpan(phi.Destination.AsSpan());
         foreach (var source in phi.Sources.Values)
-            if (!destination.Equals(RegisterNameUtils.HardwareBase(source.AsSpan()), StringComparison.OrdinalIgnoreCase))
+            if (!destination.Equals(RegisterNameUtils.StripNumericSuffixSpan(source.AsSpan()), StringComparison.OrdinalIgnoreCase))
                 return false;
         return true;
     }
@@ -459,7 +460,8 @@ public static class GuestStateLivenessAnalyzer
     private static GuestStateMask Register(string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return GuestStateMask.Empty;
-        var baseName = RegisterNameUtils.HardwareBase(name.AsSpan());
+        // lifter temporaries like r3_mrot and f1_ea have their own storage.
+        var baseName = RegisterNameUtils.StripNumericSuffixSpan(name.AsSpan());
         if (baseName.Length >= 2 && baseName[0] == 'r' && int.TryParse(baseName[1..], out var gpr) && gpr is >= 0 and < 32)
             return GuestStateMask.Empty with { Gpr = 1u << gpr };
         if (baseName.Length >= 2 && baseName[0] == 'f' && int.TryParse(baseName[1..], out var fpr) && fpr is >= 0 and < 32)

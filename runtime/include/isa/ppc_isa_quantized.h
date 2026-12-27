@@ -1114,6 +1114,23 @@ MKW_PPC_FORCE_INLINE void PPC_PsqStKnownInline(CpuContext*, uint32_t addr, doubl
 template <uint32_t W, uint32_t I, uint32_t GQR>
 MKW_PPC_FORCE_INLINE void PPC_PsqStKnownStackInline(CpuContext*, uint32_t addr, double value);
 
+// a hoisted gqr can differ from the current context, even on the cold path.
+template <uint32_t W, bool Stack>
+MKW_PPC_NO_INLINE MKW_PPC_COLD double PPC_PsqLStateFallback(uint32_t gqr, uint32_t addr);
+
+extern template double PPC_PsqLStateFallback<0u, false>(uint32_t, uint32_t);
+extern template double PPC_PsqLStateFallback<0u, true>(uint32_t, uint32_t);
+extern template double PPC_PsqLStateFallback<1u, false>(uint32_t, uint32_t);
+extern template double PPC_PsqLStateFallback<1u, true>(uint32_t, uint32_t);
+
+template <uint32_t W, bool Stack>
+MKW_PPC_NO_INLINE MKW_PPC_COLD void PPC_PsqStStateFallback(uint32_t gqr, uint32_t addr, double value);
+
+extern template void PPC_PsqStStateFallback<0u, false>(uint32_t, uint32_t, double);
+extern template void PPC_PsqStStateFallback<0u, true>(uint32_t, uint32_t, double);
+extern template void PPC_PsqStStateFallback<1u, false>(uint32_t, uint32_t, double);
+extern template void PPC_PsqStStateFallback<1u, true>(uint32_t, uint32_t, double);
+
 // Cold generic body for psq_l. The complete quantization switch lives in one
 // out-of-line copy so PPC_PsqLInline's float fast path can be force-inlined at
 // guest call sites without spilling live registers around a call.
@@ -1161,7 +1178,7 @@ return PpcLoadSinglePsqQuantizedFastInline<int16_t>(addr, scale);
         }
     }
 
-    return PPC_PsqL(addr, W, I);
+    return PPC_PsqLStateFallback<W, false>(gqr, addr);
 }
 
 // Keep the full dispatch out of the common GQR0 float path.
@@ -1269,7 +1286,7 @@ if constexpr (W == 0u) return PpcLoadPairPsqIntegerFastInline<int16_t>(addr, sca
     }
     else
     {
-        return PPC_PsqL(addr, W, I);
+        std::abort();
     }
 }
 
@@ -1321,7 +1338,7 @@ return PpcLoadSinglePsqQuantizedStackInline<int16_t>(addr, scale);
         }
     }
 
-    return PPC_PsqL(addr, W, I);
+    return PPC_PsqLStateFallback<W, true>(gqr, addr);
 }
 
 // Check the common encoding for this slot before the full dispatch.
@@ -1403,7 +1420,7 @@ if constexpr (W == 0u) return PpcLoadPairPsqIntegerStackInline<int16_t>(addr, sc
     }
     else
     {
-        return PPC_PsqL(addr, W, I);
+        std::abort();
     }
 }
 
@@ -1466,7 +1483,7 @@ PpcStoreSinglePsqQuantizedFastInline<int16_t>(addr, value, scale);
         }
     }
 
-    PPC_PsqSt(addr, value, W, I);
+    PPC_PsqStStateFallback<W, false>(gqr, addr, value);
 }
 
 template <uint32_t W>
@@ -1596,7 +1613,7 @@ if constexpr (W == 0u) PpcStorePairPsqQuantizedFastInline<int16_t>(addr, value, 
     }
     else
     {
-        PPC_PsqSt(addr, value, W, I);
+        std::abort();
     }
 }
 
@@ -1669,7 +1686,7 @@ PpcStoreSinglePsqQuantizedStackInline<int16_t>(addr, value, scale);
         }
     }
 
-    PPC_PsqSt(addr, value, W, I);
+    PPC_PsqStStateFallback<W, true>(gqr, addr, value);
 }
 
 // As for stack loads, a different GQR setup takes the full dispatch.
@@ -1719,17 +1736,6 @@ MKW_PPC_FORCE_INLINE void PPC_PsqStStackInline(uint32_t addr, double value)
     PPC_PsqStStackInline<W, I>(TryGetCpuContext(), addr, value);
 }
 
-// Context-free PSQ entries for translated regions which own GQR state as an
-// ordinary native value. All architecturally valid quantization encodings are
-// handled directly; reserved encodings retain the generic helper's abort.
-template <uint32_t W, bool Stack>
-MKW_PPC_NO_INLINE MKW_PPC_COLD double PPC_PsqLStateFallback(uint32_t gqr, uint32_t addr);
-
-extern template double PPC_PsqLStateFallback<0u, false>(uint32_t, uint32_t);
-extern template double PPC_PsqLStateFallback<0u, true>(uint32_t, uint32_t);
-extern template double PPC_PsqLStateFallback<1u, false>(uint32_t, uint32_t);
-extern template double PPC_PsqLStateFallback<1u, true>(uint32_t, uint32_t);
-
 // Keep the normal explicit-state path small and directly optimizable. Exact
 // unscaled encodings cover the SDK's common GQR setup; scaled and reserved
 // encodings retain the complete implementation in one cold outlined body.
@@ -1758,14 +1764,6 @@ MKW_PPC_FORCE_INLINE double PPC_PsqLStateInline(uint32_t gqr, uint32_t addr)
         return PPC_PsqLStateFallback<W, Stack>(gqr, addr);
     }
 }
-
-template <uint32_t W, bool Stack>
-MKW_PPC_NO_INLINE MKW_PPC_COLD void PPC_PsqStStateFallback(uint32_t gqr, uint32_t addr, double value);
-
-extern template void PPC_PsqStStateFallback<0u, false>(uint32_t, uint32_t, double);
-extern template void PPC_PsqStStateFallback<0u, true>(uint32_t, uint32_t, double);
-extern template void PPC_PsqStStateFallback<1u, false>(uint32_t, uint32_t, double);
-extern template void PPC_PsqStStateFallback<1u, true>(uint32_t, uint32_t, double);
 
 template <uint32_t W, uint32_t I, bool Stack>
 MKW_PPC_FORCE_INLINE void PPC_PsqStStateInline(uint32_t gqr, uint32_t addr, double value)
@@ -1931,7 +1929,7 @@ if constexpr (W == 0u) PpcStorePairPsqQuantizedStackInline<int16_t>(addr, value,
     }
     else
     {
-        PPC_PsqSt(addr, value, W, I);
+        std::abort();
     }
 }
 
@@ -1944,9 +1942,6 @@ MKW_PPC_FORCE_INLINE void PPC_PsqStKnownStackScalarInline(CpuContext* ctx, uint3
     else PPC_PsqStKnownStackInline<W, I, GQR>(ctx, addr, PPC_PsFromScalarInline(scalar));
 }
 
-// Cold generic body for the resolved-host psq_l. Only reached with a non-null
-// resolvedHost; the null case keeps its original PPC_PsqL behaviour in the
-// force-inlined wrapper below.
 template <uint32_t W, uint32_t I>
 MKW_PPC_NO_INLINE MKW_PPC_COLD inline double PPC_PsqLResolvedGeneric(
     uint32_t gqr, uint8_t* resolvedHost, uint32_t offset, uint32_t addr)
@@ -1958,7 +1953,7 @@ MKW_PPC_NO_INLINE MKW_PPC_COLD inline double PPC_PsqLResolvedGeneric(
         case 0x00050000u: return PpcLoadPairPsqIntegerResolvedInline<uint16_t>(resolvedHost, offset, addr);
         case 0x00060000u: return PpcLoadPairPsqIntegerResolvedInline<int8_t>(resolvedHost, offset, addr);
         case 0x00070000u: return PpcLoadPairPsqIntegerResolvedInline<int16_t>(resolvedHost, offset, addr);
-        default: return PPC_PsqL(addr, W, I);
+        default: return PPC_PsqLResolvedStateFallback<W>(gqr, resolvedHost, offset, addr);
         }
     } else {
         const uint32_t type = (gqr >> 16) & 7u;
@@ -1969,7 +1964,7 @@ MKW_PPC_NO_INLINE MKW_PPC_COLD inline double PPC_PsqLResolvedGeneric(
         case 5u: return PpcLoadSinglePsqQuantizedResolvedInline<uint16_t>(resolvedHost, offset, addr, scale);
         case 6u: return PpcLoadSinglePsqQuantizedResolvedInline<int8_t>(resolvedHost, offset, addr, scale);
         case 7u: return PpcLoadSinglePsqQuantizedResolvedInline<int16_t>(resolvedHost, offset, addr, scale);
-        default: return PPC_PsqL(addr, W, I);
+        default: return PPC_PsqLResolvedStateFallback<W>(gqr, resolvedHost, offset, addr);
         }
     }
 }
@@ -2005,7 +2000,7 @@ template <uint32_t W, uint32_t I>
 MKW_PPC_FORCE_INLINE double PPC_PsqLResolvedInline(CpuContext* cpu, uint8_t* resolvedHost,
                                                    uint32_t offset, uint32_t addr)
 {
-    if (!resolvedHost) [[unlikely]] return PPC_PsqL(addr, W, I);
+    if (!cpu) [[unlikely]] return PPC_PsqL(addr, W, I);
     return PPC_PsqLResolvedGqrInline<W, I>(cpu, cpu->gqr[I], resolvedHost, offset, addr);
 }
 
@@ -2052,13 +2047,10 @@ if constexpr (W == 0u) return PpcLoadPairPsqIntegerResolvedInline<int16_t>(resol
     }
     else
     {
-        return PPC_PsqL(addr, W, I);
+        std::abort();
     }
 }
 
-// Cold generic body for the resolved-host psq_st. Only reached with a non-null
-// resolvedHost; the null case keeps its original PPC_PsqSt behaviour in the
-// force-inlined wrapper below.
 template <uint32_t W, uint32_t I>
 MKW_PPC_NO_INLINE MKW_PPC_COLD inline void PPC_PsqStResolvedGeneric(
     uint32_t gqr, uint8_t* resolvedHost, uint32_t offset, uint32_t addr, double value)
@@ -2071,7 +2063,7 @@ MKW_PPC_NO_INLINE MKW_PPC_COLD inline void PPC_PsqStResolvedGeneric(
         case 0x0006u: PpcStorePairPsqQuantizedResolvedInline<int8_t>(resolvedHost, offset, addr, value, 0u); return;
         case 0x0007u: PpcStorePairPsqQuantizedResolvedInline<int16_t>(resolvedHost, offset, addr, value, 0u); return;
         case 0x3D04u: PpcStorePairPsqQuantizedResolvedInline<uint8_t>(resolvedHost, offset, addr, value, 61u); return;
-        default: PPC_PsqSt(addr, value, W, I); return;
+        default: PPC_PsqStResolvedStateFallback<W>(gqr, resolvedHost, offset, addr, value); return;
         }
     } else {
         const uint32_t type = gqr & 7u;
@@ -2082,7 +2074,7 @@ MKW_PPC_NO_INLINE MKW_PPC_COLD inline void PPC_PsqStResolvedGeneric(
         case 5u: PpcStoreSinglePsqQuantizedResolvedInline<uint16_t>(resolvedHost, offset, addr, value, scale); return;
         case 6u: PpcStoreSinglePsqQuantizedResolvedInline<int8_t>(resolvedHost, offset, addr, value, scale); return;
         case 7u: PpcStoreSinglePsqQuantizedResolvedInline<int16_t>(resolvedHost, offset, addr, value, scale); return;
-        default: PPC_PsqSt(addr, value, W, I); return;
+        default: PPC_PsqStResolvedStateFallback<W>(gqr, resolvedHost, offset, addr, value); return;
         }
     }
 }
@@ -2124,7 +2116,7 @@ template <uint32_t W, uint32_t I>
 MKW_PPC_FORCE_INLINE void PPC_PsqStResolvedInline(CpuContext* cpu, uint8_t* resolvedHost,
                                                   uint32_t offset, uint32_t addr, double value)
 {
-    if (!resolvedHost) [[unlikely]] { PPC_PsqSt(addr, value, W, I); return; }
+    if (!cpu) [[unlikely]] { PPC_PsqSt(addr, value, W, I); return; }
     PPC_PsqStResolvedGqrInline<W, I>(cpu, cpu->gqr[I], resolvedHost, offset, addr, value);
 }
 
@@ -2180,6 +2172,6 @@ if constexpr (W == 0u) PpcStorePairPsqQuantizedResolvedInline<int16_t>(resolvedH
     }
     else
     {
-        PPC_PsqSt(addr, value, W, I);
+        std::abort();
     }
 }

@@ -1285,7 +1285,7 @@ public class CodeGenTests
             signature,
             types);
 
-        Assert.Contains("MemoryInline::FlatWriteRamFloat64((cached_r1 + 40), cached_f31);", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteRamFloat64((cached_r1 + 40), PPC_PsToScalarInline(cached_f31));", code, StringComparison.Ordinal);
         Assert.Contains("MemoryInline::FlatReadFloat64((cached_r1 + 40))", code, StringComparison.Ordinal);
         Assert.DoesNotContain("leaf_stack_saved_f31_entry", code, StringComparison.Ordinal);
     }

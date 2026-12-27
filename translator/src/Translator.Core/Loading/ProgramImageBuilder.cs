@@ -34,14 +34,7 @@ public sealed class ProgramImageBuilder
         // Clear first so the bytes that exist in the file win when ranges overlap.
         foreach (var bss in dol.Sections.Where(s => s.Kind == SectionKind.Bss))
         {
-            var offset = checked((int)(bss.VirtualAddress - ramBase));
-            var end = offset + (int)bss.Size;
-            if (offset < 0 || end > ram.Length)
-            {
-                throw new InvalidOperationException($"BSS section spills outside RAM window (offset {offset}, end {end})");
-            }
-
-            ram.AsSpan(offset, (int)bss.Size).Clear();
+            SectionMemory(ram, bss, ramBase).Clear();
         }
 
         foreach (var section in dol.Sections)
@@ -51,14 +44,7 @@ public sealed class ProgramImageBuilder
                 continue;
             }
 
-            var offset = checked((int)(section.VirtualAddress - ramBase));
-            var end = offset + (int)section.Size;
-            if (offset < 0 || end > ram.Length)
-            {
-                throw new InvalidOperationException($"DOL section {section.Name} spills outside RAM window (offset {offset}, end {end})");
-            }
-
-            section.Data.Span.CopyTo(ram.AsSpan(offset, (int)section.Size));
+            section.Data.Span.CopyTo(SectionMemory(ram, section, ramBase));
         }
 
         foreach (var rel in rels)
@@ -79,5 +65,17 @@ public sealed class ProgramImageBuilder
 
         var sha = ChecksumUtilities.Sha256Hex(ram);
         return new ProgramImage(ram, usedRange, dol.MemoryRange, relRange, sha, ramBase);
+    }
+
+    private static Span<byte> SectionMemory(byte[] ram, DolSection section, uint ramBase)
+    {
+        var offset = (long)section.VirtualAddress - ramBase;
+        if (offset < 0 || offset + section.Size > ram.Length)
+        {
+            throw new InvalidOperationException(
+                $"DOL section {section.Name} spills outside RAM window (0x{section.VirtualAddress:X8}, size 0x{section.Size:X})");
+        }
+
+        return ram.AsSpan((int)offset, (int)section.Size);
     }
 }

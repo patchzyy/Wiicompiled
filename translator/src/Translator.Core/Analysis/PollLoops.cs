@@ -209,6 +209,7 @@ public sealed class PollLoops
         IrStore store when IsStackSlot(store.Address) => Effect.None,
         IrCall call when GuestTargetParser.TryParseAddress(call.Target, out var target) => CallEffect(target, active),
         IrCall { Target: "PPC_Mftb" or "PPC_Mftbu" } => Effect.ReadsClock,
+        IrCall { Target: "PPC_ReadSpr", Arguments: [{ Constant: 268 or 269 }] } => Effect.ReadsClock,
         IrCall call when HarmlessHelpers.Contains(call.Target) => Effect.None,
         _ => Effect.Harmful
     };

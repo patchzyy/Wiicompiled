@@ -47,6 +47,16 @@ public sealed partial class CxxLinearCodeGenerator
                 {
                     var dest = ToDestination(assign.Destination, types);
                     var src = ToRegisterAssignmentExpression(assign.Destination, assign.Value, types);
+                    var paired = IsPairedFloatValue(assign.Value, localPaired);
+                    if (paired && (_ps1Before.Saved & FprBit(assign.Destination)) != 0)
+                    {
+                        // fmr copies ps0 only. keep the packed return convention for a packed source.
+                        var lane = Ps1Name(KnownSingleFprBit(assign.Destination));
+                        var merged = $"PpcPackPairedInline(PpcGetPs0Inline({src}), {lane})";
+                        sb.AppendLine($"{pad}{PairedAssignment(assign.Destination, merged, types)}");
+                        localPaired[GetRegisterBaseName(assign.Destination)] = true;
+                        break;
+                    }
                     var copyPair = _knownSingleFprsBefore.IsPaired(assign.Value);
                     if (_nativeFprs?.Destination(assign.Destination, copyPair) is { } native)
                     {
@@ -59,14 +69,6 @@ public sealed partial class CxxLinearCodeGenerator
                     sb.AppendLine($"{pad}{dest} = {src};");
                     if (IsFloatRegister(assign.Destination))
                     {
-                        var paired = false;
-                        if (assign.Value.Kind == "register" &&
-                            assign.Value.RegisterName != null &&
-                            IsFloatRegister(assign.Value.RegisterName))
-                        {
-                            var srcBase = GetRegisterBaseName(assign.Value.RegisterName);
-                            paired = localPaired.TryGetValue(srcBase, out var isPaired) && isPaired;
-                        }
                         localPaired[GetRegisterBaseName(assign.Destination)] = paired;
                     }
                 }
@@ -149,18 +151,10 @@ public sealed partial class CxxLinearCodeGenerator
                 break;
             case IrStore store:
                 {
-                    var srcExpr = ToExpression(store.Source, types);
+                    var srcExpr = ToScalarFloatExpression(store.Source, types, localPaired);
                     var isFloatStore = store.Source.Kind == "register" && 
                                        store.Source.RegisterName != null &&
                                        IsFloatRegister(store.Source.RegisterName);
-                    if (isFloatStore &&
-                        store.SizeBytes == 4 &&
-                        store.Source.RegisterName != null &&
-                        localPaired.TryGetValue(GetRegisterBaseName(store.Source.RegisterName), out var sourceIsPaired) &&
-                        sourceIsPaired)
-                    {
-                        srcExpr = $"PPC_PsToScalarInline({srcExpr})";
-                    }
 
                     // Both forms below trust the constant a static def produced: the
                     // FIFO form drops the address and the RAM form skips the MMIO test.
@@ -245,12 +239,9 @@ public sealed partial class CxxLinearCodeGenerator
                 break;
             case IrResolvedStore store:
                 {
-                    var srcExpr = ToExpression(store.Source, types);
+                    var srcExpr = ToScalarFloatExpression(store.Source, types, localPaired);
                     var isFloatStore = store.Source.Kind == "register" && store.Source.RegisterName is not null &&
                                        IsFloatRegister(store.Source.RegisterName);
-                    if (isFloatStore && store.SizeBytes == 4 && store.Source.RegisterName is not null &&
-                        localPaired.TryGetValue(GetRegisterBaseName(store.Source.RegisterName), out var sourceIsPaired) && sourceIsPaired)
-                        srcExpr = $"PPC_PsToScalarInline({srcExpr})";
                     var address = RemapAddress(store.OriginalAddress, types, localConstants, linkedAddressRemap);
                     var helper = isFloatStore ? $"Float{Bits(store.SizeBytes)}" : Bits(store.SizeBytes).ToString();
                     if (isFloatStore && store.SizeBytes == 4 && _nativeFprs?.Read(store.Source, paired: false) is { } native)
@@ -386,13 +377,12 @@ public sealed partial class CxxLinearCodeGenerator
             case IrCall call:
                 if (TryParseAddress(call.Target, out var addr))
                 {
-                    if (TryEmitInlineGuestThunk(addr, sb, pad, types, inlineGuestThunkStackBase))
+                    if (TryEmitInlineGuestThunk(addr, sb, pad, types, inlineGuestThunkStackBase, localPaired))
                     {
                         // A restore replaces those FPRs with scalar stack values.
                         // A resumable body relies on its tags matching the flow,
                         // which models the same reset.
-                        if (resumableBody &&
-                            TryGetInlineGuestThunkSpec(addr, out var thunkSpec) &&
+                        if (TryGetInlineGuestThunkSpec(addr, out var thunkSpec) &&
                             thunkSpec.Kind == InlineGuestThunkKind.RestFpr)
                         {
                             for (var reg = thunkSpec.StartRegister; reg <= 31; reg++)

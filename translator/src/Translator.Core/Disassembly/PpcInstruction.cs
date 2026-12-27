@@ -93,7 +93,8 @@ public sealed class PpcInstruction
                !lower.Contains("lrl", StringComparison.Ordinal));
         var call = lower is "bl" or "bcl" or "blrl" || lower.Contains("bctrl") || lower.Contains("bclrl");
         var cond = lower.StartsWith("bc") || lower.StartsWith("bge") || lower.StartsWith("ble") || lower.StartsWith("beq") ||
-                   lower.StartsWith("bne") || lower.StartsWith("bgt") || lower.StartsWith("blt") || lower.StartsWith("bd");
+                   lower.StartsWith("bne") || lower.StartsWith("bgt") || lower.StartsWith("blt") ||
+                   lower.StartsWith("bso") || lower.StartsWith("bns") || lower.StartsWith("bd");
         return (ret, call, cond);
     }
 }

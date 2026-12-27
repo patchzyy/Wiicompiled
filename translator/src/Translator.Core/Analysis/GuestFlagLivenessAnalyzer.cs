@@ -188,7 +188,7 @@ public static class GuestFlagLivenessAnalyzer
         // whose IR destination is xer.
         foreach (var definition in IrRegisterDataFlow.Definitions(instruction))
         {
-            if (RegisterNameUtils.HardwareBase(definition.AsSpan()).Equals("xer", StringComparison.OrdinalIgnoreCase))
+            if (RegisterNameUtils.StripNumericSuffixSpan(definition.AsSpan()).Equals("xer", StringComparison.OrdinalIgnoreCase))
             {
                 return GuestFlagState.CarryOnly;
             }
@@ -331,7 +331,7 @@ public static class GuestFlagLivenessAnalyzer
             return GuestFlagState.None;
         }
 
-        var baseName = RegisterNameUtils.HardwareBase(name.AsSpan());
+        var baseName = RegisterNameUtils.StripNumericSuffixSpan(name.AsSpan());
         if (baseName.Length == 3 && baseName.StartsWith("cr", StringComparison.OrdinalIgnoreCase) &&
             baseName[2] is >= '0' and <= '7')
         {

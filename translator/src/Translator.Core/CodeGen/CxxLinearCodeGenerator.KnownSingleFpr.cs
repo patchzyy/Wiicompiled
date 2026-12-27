@@ -70,16 +70,21 @@ public sealed partial class CxxLinearCodeGenerator
     /// Settled known-single facts at each block entry. <see cref="None"/> disables the analysis
     /// for a body: every block starts unknown and nothing is learned inside one either.
     /// </summary>
-    internal sealed record KnownSingleFprFacts(IReadOnlyDictionary<string, KnownSingleFprs> BlockIn, bool Enabled = true)
+    internal sealed record KnownSingleFprFacts(
+        IReadOnlyDictionary<string, FprState> BlockIn,
+        IReadOnlyDictionary<uint, GuestAbiContract>? Contracts = null,
+        IReadOnlySet<uint>? Overridable = null,
+        bool Enabled = true)
     {
-        public static readonly KnownSingleFprFacts None = new(new Dictionary<string, KnownSingleFprs>(), Enabled: false);
+        public static readonly KnownSingleFprFacts None = new(new Dictionary<string, FprState>(), Enabled: false);
 
-        public KnownSingleFprs In(string blockLabel) =>
-            BlockIn.TryGetValue(blockLabel, out var facts) ? facts : KnownSingleFprs.None;
+        public FprState StateIn(string blockLabel) => BlockIn.GetValueOrDefault(blockLabel);
+
+        public KnownSingleFprs In(string blockLabel) => StateIn(blockLabel).Values;
 
         /// <summary>The facts after <paramref name="ins"/>; always empty when disabled.</summary>
-        public KnownSingleFprs Transfer(IrInstruction ins, KnownSingleFprs facts) =>
-            Enabled ? TransferKnownSingleFprs(ins, facts) : KnownSingleFprs.None;
+        public FprState Transfer(IrInstruction ins, FprState facts) =>
+            Enabled ? facts.Transfer(ins, Contracts, Overridable) : default;
     }
 
     /// <summary>
@@ -116,7 +121,9 @@ public sealed partial class CxxLinearCodeGenerator
     /// helpers that may write FPRs through the context make everything (or what they write)
     /// unknown, and a join keeps only what every predecessor (self edges included) agrees on.
     /// </summary>
-    internal static KnownSingleFprFacts ComputeKnownSingleFprFacts(IrFunction func, IrCfg cfg)
+    internal static KnownSingleFprFacts ComputeKnownSingleFprFacts(
+        IrFunction func, IrCfg cfg, IReadOnlyDictionary<uint, GuestAbiContract>? contracts = null,
+        IReadOnlySet<uint>? overridable = null)
     {
         var comparer = StringComparer.OrdinalIgnoreCase;
         var blocks = func.Blocks;
@@ -166,12 +173,13 @@ public sealed partial class CxxLinearCodeGenerator
             !reachable[b] || b == entryIndex || predecessors[b].Count == 0;
 
         // Optimistic start for the greatest fixpoint, so a loop can keep a fact the body preserves.
-        var all = new KnownSingleFprs(uint.MaxValue, uint.MaxValue, uint.MaxValue);
-        var inFacts = new KnownSingleFprs[blockCount];
-        var outFacts = new KnownSingleFprs[blockCount];
+        var all = new FprState(new(uint.MaxValue, uint.MaxValue, uint.MaxValue),
+            uint.MaxValue, uint.MaxValue, uint.MaxValue);
+        var inFacts = new FprState[blockCount];
+        var outFacts = new FprState[blockCount];
         for (var i = 0; i < blockCount; i++)
         {
-            inFacts[i] = outFacts[i] = StartsUnknown(i) ? KnownSingleFprs.None : all;
+            inFacts[i] = outFacts[i] = StartsUnknown(i) ? default : all;
         }
 
         var changed = true;
@@ -180,7 +188,7 @@ public sealed partial class CxxLinearCodeGenerator
             changed = false;
             for (var b = 0; b < blockCount; b++)
             {
-                var newIn = KnownSingleFprs.None;
+                var newIn = default(FprState);
                 if (!StartsUnknown(b))
                 {
                     newIn = all;
@@ -193,7 +201,7 @@ public sealed partial class CxxLinearCodeGenerator
                 var newOut = newIn;
                 foreach (var ins in blocks[b].Instructions)
                 {
-                    newOut = TransferKnownSingleFprs(ins, newOut);
+                    newOut = newOut.Transfer(ins, contracts, overridable);
                 }
 
                 if (newIn != inFacts[b] || newOut != outFacts[b])
@@ -205,13 +213,13 @@ public sealed partial class CxxLinearCodeGenerator
             }
         }
 
-        var blockIn = new Dictionary<string, KnownSingleFprs>(blockCount, comparer);
+        var blockIn = new Dictionary<string, FprState>(blockCount, comparer);
         for (var i = 0; i < blockCount; i++)
         {
             blockIn.TryAdd(blocks[i].Label, inFacts[i]);
         }
 
-        return new KnownSingleFprFacts(blockIn);
+        return new KnownSingleFprFacts(blockIn, contracts, overridable);
     }
 
     /// <summary>One instruction's effect on the known-single facts.</summary>
@@ -249,7 +257,8 @@ public sealed partial class CxxLinearCodeGenerator
 
                     // The scalar arithmetic table is always expanded inline with no context
                     // sync, so those targets only redefine their destination.
-                    if (!InlineScalarCallSpecs.ContainsKey(call.Target) && !InlinePairedCallSpecs.ContainsKey(call.Target))
+                    if (!InlineScalarCallSpecs.ContainsKey(call.Target) && !InlinePairedCallSpecs.ContainsKey(call.Target) &&
+                        InlineHelperSwitchKey(call.Target) is not ("PPC_PSFROMSCALAR" or "PPC_PSTOSCALAR"))
                     {
                         var effect = AnalyzeGuestHelperEffect(call);
                         if (effect.BoundaryFlags != GuestCallBoundaryFlags.None)
@@ -310,20 +319,24 @@ public sealed partial class CxxLinearCodeGenerator
     private static uint FprBit(string? name) => KnownSingleFprBit(name) is var bit and >= 0 ? 1u << bit : 0u;
 
     // Only keep native locals that feed a single, paired or store instruction.
-    private static (uint Singles, uint Pairs) CollectNativeFprs(IrFunction func, KnownSingleFprFacts analysis)
+    private static (uint Singles, uint Pairs, uint SavedPs1) CollectNativeFprs(
+        IrFunction func, KnownSingleFprFacts analysis, uint packedMoveDestinations)
     {
         if (!analysis.Enabled) return default;
-        uint singles = 0, pairs = 0;
+        uint singles = 0, pairs = 0, savedPs1 = 0;
         var copies = new List<(uint Destination, uint Source)>();
         foreach (var block in func.Blocks)
         {
-            var facts = analysis.In(block.Label);
+            var state = analysis.StateIn(block.Label);
             foreach (var ins in block.Instructions)
             {
+                var facts = state.Values;
+                savedPs1 |= state.SeparatePs1 & PairedInputs(ins);
                 switch (ins)
                 {
                     case IrAssign assign when FprBit(assign.Destination) != 0:
                         copies.Add((FprBit(assign.Destination), FprBit(assign.Value.RegisterName)));
+                        savedPs1 |= packedMoveDestinations & state.DefinedPs1 & FprBit(assign.Destination);
                         break;
                     case IrBinary { Op: "fneg" or "fabs" } bin:
                         copies.Add((FprBit(bin.Destination), FprBit(bin.Left.RegisterName)));
@@ -354,7 +367,7 @@ public sealed partial class CxxLinearCodeGenerator
                         }
                         break;
                 }
-                facts = analysis.Transfer(ins, facts);
+                state = analysis.Transfer(ins, state);
             }
         }
 
@@ -369,7 +382,7 @@ public sealed partial class CxxLinearCodeGenerator
             changed = previous != (singles, pairs);
         }
 
-        return (singles, pairs);
+        return (singles, pairs, savedPs1);
     }
 
     [ThreadStatic]

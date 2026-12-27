@@ -22,17 +22,49 @@ public sealed class SsaTransformer
         }
 
         var cfg = IrCfg.Build(function);
-        var dominators = ComputeDominators(cfg);
+        var roots = FindRoots(cfg);
+        var dominators = ComputeDominators(cfg, roots);
         var idom = ComputeImmediateDominators(dominators);
-        var dominanceFrontier = ComputeDominanceFrontier(cfg, dominators, idom);
+        var dominanceFrontier = ComputeDominanceFrontier(cfg, dominators, idom, roots);
 
         // Insert minimal phi nodes based on dominance frontier of definitions.
-        var withPhis = InsertPhiNodes(function, cfg, dominanceFrontier);
+        var withPhis = InsertPhiNodes(function, dominanceFrontier, roots, out var unknownAtEntry);
 
         // Rename to SSA.
-        var renamed = RenameToSsa(withPhis, cfg, idom);
+        var renamed = RenameToSsa(withPhis, cfg, idom, unknownAtEntry);
 
         return new SsaResult(renamed, cfg);
+    }
+
+    /// <summary>
+    /// The entry plus one block for every region the CFG can't reach from it. All of them have an
+    /// incoming edge the CFG doesn't list, so nothing is known about registers there.
+    /// </summary>
+    internal static HashSet<string> FindRoots(IrCfg cfg)
+    {
+        var comparer = StringComparer.OrdinalIgnoreCase;
+        var roots = new HashSet<string>(comparer);
+        var reached = new HashSet<string>(comparer);
+        var work = new Stack<string>();
+
+        void AddRoot(string root)
+        {
+            if (reached.Contains(root)) return;
+            roots.Add(root);
+            work.Push(root);
+            while (work.TryPop(out var label))
+            {
+                if (!reached.Add(label)) continue;
+                foreach (var successor in cfg.Successors(label)) work.Push(successor);
+            }
+        }
+
+        AddRoot(cfg.Entry);
+        foreach (var label in cfg.Blocks.Keys)
+            if (cfg.Predecessors(label).Count == 0) AddRoot(label);
+        // only unreachable cycles are left
+        foreach (var label in cfg.Blocks.Keys) AddRoot(label);
+        return roots;
     }
 
     /// <summary>
@@ -72,7 +104,7 @@ public sealed class SsaTransformer
             word == Words - 1 ? Bits[block][word] & LastWordMask : Bits[block][word];
     }
 
-    private static DominatorBits ComputeDominators(IrCfg cfg)
+    private static DominatorBits ComputeDominators(IrCfg cfg, HashSet<string> roots)
     {
         // Use a more efficient worklist-based approach
         var comparer = StringComparer.OrdinalIgnoreCase;
@@ -93,10 +125,13 @@ public sealed class SsaTransformer
             }
         }
         
-        // Entry dominates only itself
-        var entryIdx = blockIndex[cfg.Entry];
-        Array.Clear(domBits[entryIdx]);
-        domBits[entryIdx][entryIdx / 64] = 1UL << (entryIdx % 64);
+        // Only a root itself dominates it
+        foreach (var root in roots)
+        {
+            var rootIdx = blockIndex[root];
+            Array.Clear(domBits[rootIdx]);
+            domBits[rootIdx][rootIdx / 64] = 1UL << (rootIdx % 64);
+        }
 
         var changed = true;
         var temp = new ulong[wordsNeeded];
@@ -106,34 +141,13 @@ public sealed class SsaTransformer
             for (var i = 0; i < n; i++)
             {
                 var block = blockList[i];
-                if (comparer.Equals(block, cfg.Entry))
+                if (roots.Contains(block))
                 {
                     continue;
                 }
 
+                // Every other block is reachable from a root, so it has a predecessor.
                 var preds = cfg.Predecessors(block);
-                if (preds.Count == 0)
-                {
-                    // Unreachable block - it only dominates itself. Only report
-                    // a change until the bitset reaches that fixed point.
-                    var differsFromSelfOnly = false;
-                    for (var w = 0; w < wordsNeeded; w++)
-                    {
-                        var expected = w == i / 64 ? 1UL << (i % 64) : 0UL;
-                        if (domBits[i][w] != expected)
-                        {
-                            differsFromSelfOnly = true;
-                            break;
-                        }
-                    }
-                    if (differsFromSelfOnly)
-                    {
-                        Array.Clear(domBits[i]);
-                        domBits[i][i / 64] |= 1UL << (i % 64);
-                        changed = true;
-                    }
-                    continue;
-                }
 
                 // Compute intersection of all predecessors
                 var firstPredIdx = blockIndex[preds[0]];
@@ -299,7 +313,7 @@ public sealed class SsaTransformer
         return -1;
     }
 
-    private static Dictionary<string, HashSet<string>> ComputeDominanceFrontier(IrCfg cfg, DominatorBits dominators, Dictionary<string, string?> idom)
+    private static Dictionary<string, HashSet<string>> ComputeDominanceFrontier(IrCfg cfg, DominatorBits dominators, Dictionary<string, string?> idom, HashSet<string> roots)
     {
         var comparer = StringComparer.OrdinalIgnoreCase;
         var df = cfg.Blocks.Keys.ToDictionary(label => label, _ => new HashSet<string>(comparer), comparer);
@@ -320,7 +334,8 @@ public sealed class SsaTransformer
         {
             var block = blocks[i];
             var preds = cfg.Predecessors(block);
-            if (preds.Count < 2)
+            // A root also joins the edge the CFG does not list.
+            if (preds.Count + (roots.Contains(block) ? 1 : 0) < 2)
             {
                 continue;
             }
@@ -345,7 +360,8 @@ public sealed class SsaTransformer
         return df;
     }
 
-    private static IrFunction InsertPhiNodes(IrFunction function, IrCfg cfg, Dictionary<string, HashSet<string>> dominanceFrontier)
+    private static IrFunction InsertPhiNodes(IrFunction function, Dictionary<string, HashSet<string>> dominanceFrontier,
+        HashSet<string> roots, out Dictionary<string, List<string>> unknownAtEntry)
     {
         var comparer = StringComparer.OrdinalIgnoreCase;
         // Map variable name -> blocks containing definitions.
@@ -368,46 +384,87 @@ public sealed class SsaTransformer
             }
         }
 
+        // Registers a call may overwrite -> blocks containing such calls.
+        var clobberSites = new Dictionary<string, HashSet<string>>(comparer);
+        foreach (var block in function.Blocks)
+        {
+            var clobbered = 0u;
+            foreach (var ins in block.Instructions)
+            {
+                clobbered |= CallClobberedGprs(ins);
+            }
+
+            for (; clobbered != 0; clobbered &= clobbered - 1)
+            {
+                var register = GprName(clobbered);
+                if (!clobberSites.TryGetValue(register, out var set))
+                {
+                    set = new HashSet<string>(comparer);
+                    clobberSites[register] = set;
+                }
+                set.Add(block.Label);
+            }
+        }
+
         var newBlocks = function.Blocks.ToDictionary(b => b.Label, b => b.Instructions.ToList(), comparer);
         // Phis are always inserted at index 0; collecting them per block and prepending once
         // avoids the O(n) memmove every Insert(0, ...) would cost.
         var pendingPhis = new Dictionary<string, List<IrPhi>>(comparer);
 
+        // Joins that get a fresh version without a phi, because no instruction or predecessor
+        // names the incoming value.
+        var unknown = new Dictionary<string, List<string>>(comparer);
+        void AddUnknown(string label, string variable)
+        {
+            if (!unknown.TryGetValue(label, out var variables))
+            {
+                variables = new List<string>();
+                unknown[label] = variables;
+            }
+            variables.Add(variable);
+        }
+
         foreach (var (variable, defBlocks) in defSites)
         {
-            var worklist = new Queue<string>(defBlocks);
-            // The variable is fixed for this loop, so only the block has to be tracked.
-            var hasAlready = new HashSet<string>(StringComparer.Ordinal);
-
-            while (worklist.Count > 0)
+            var joins = IteratedFrontier(defBlocks, dominanceFrontier);
+            foreach (var y in joins)
             {
-                var x = worklist.Dequeue();
-                if (!dominanceFrontier.TryGetValue(x, out var dfSet))
+                if (roots.Contains(y))
                 {
+                    AddUnknown(y, variable);
                     continue;
                 }
-                foreach (var y in dfSet)
+
+                // Insert phi at start of block.
+                if (!pendingPhis.TryGetValue(y, out var phis))
                 {
-                    if (!hasAlready.Add(y))
-                    {
-                        continue;
-                    }
+                    phis = new List<IrPhi>();
+                    pendingPhis[y] = phis;
+                }
+                phis.Add(new IrPhi(variable, new Dictionary<string, string>()));
+            }
 
-                    // Insert phi at start of block.
-                    if (!pendingPhis.TryGetValue(y, out var phis))
+            if (clobberSites.Remove(variable, out var clobberBlocks))
+            {
+                foreach (var y in IteratedFrontier(defBlocks.Concat(clobberBlocks), dominanceFrontier))
+                {
+                    if (!joins.Contains(y))
                     {
-                        phis = new List<IrPhi>();
-                        pendingPhis[y] = phis;
-                    }
-                    phis.Add(new IrPhi(variable, new Dictionary<string, string>()));
-
-                    if (!defBlocks.Contains(y))
-                    {
-                        worklist.Enqueue(y);
+                        AddUnknown(y, variable);
                     }
                 }
             }
         }
+
+        foreach (var (variable, clobberBlocks) in clobberSites)
+        {
+            foreach (var y in IteratedFrontier(clobberBlocks, dominanceFrontier))
+            {
+                AddUnknown(y, variable);
+            }
+        }
+
+        unknownAtEntry = unknown;
 
         foreach (var (label, phis) in pendingPhis)
         {
@@ -425,6 +482,57 @@ public sealed class SsaTransformer
         var rebuilt = newBlocks.Select(kv => new IrBasicBlock(kv.Key, kv.Value)).ToList();
         return new IrFunction(function.Name, function.EntryLabel, rebuilt);
     }
+
+    /// <summary>Every block where definitions from the given blocks can meet another value.</summary>
+    private static HashSet<string> IteratedFrontier(
+        IEnumerable<string> definitions, Dictionary<string, HashSet<string>> dominanceFrontier)
+    {
+        var joins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var work = new Queue<string>(definitions);
+        while (work.TryDequeue(out var block))
+        {
+            if (!dominanceFrontier.TryGetValue(block, out var frontier))
+            {
+                continue;
+            }
+
+            foreach (var join in frontier)
+            {
+                if (joins.Add(join))
+                {
+                    work.Enqueue(join);
+                }
+            }
+        }
+
+        return joins;
+    }
+
+    // r0 and r3-r12, which the EABI lets any callee overwrite
+    private const uint VolatileGprs = 0x1FF9;
+
+    /// <summary>GPRs a call may overwrite without the IR naming them as its destination.</summary>
+    internal static uint CallClobberedGprs(IrInstruction instruction)
+    {
+        switch (instruction)
+        {
+            case IrIndirectCall:
+                return VolatileGprs;
+            case IrCall call when GuestTargetParser.TryParseAddress(call.Target, out var target):
+                if (!GuestAbiContractAnalyzer.TryGetInlineThunk(target, out var thunk, out var start))
+                {
+                    return VolatileGprs;
+                }
+
+                return thunk == GuestAbiContractAnalyzer.InlineThunkKind.RestGpr ? uint.MaxValue << start : 0;
+            case IrCall call:
+                return GuestHelperEffectCatalog.Analyze(call).GprWriteMask;
+            default:
+                return 0;
+        }
+    }
+
+    private static string GprName(uint mask) => $"r{BitOperations.TrailingZeroCount(mask)}";
 
     private static IEnumerable<string> DefinitionsIn(IrBasicBlock block)
     {
@@ -458,7 +566,8 @@ public sealed class SsaTransformer
         name.StartsWith("addr_", StringComparison.OrdinalIgnoreCase) &&
         name.EndsWith("_loc", StringComparison.OrdinalIgnoreCase);
 
-    private static IrFunction RenameToSsa(IrFunction withPhis, IrCfg cfg, Dictionary<string, string?> idom)
+    private static IrFunction RenameToSsa(IrFunction withPhis, IrCfg cfg, Dictionary<string, string?> idom,
+        Dictionary<string, List<string>> unknownAtEntry)
     {
         // Precompute dominated children using idom
         var comparer = StringComparer.OrdinalIgnoreCase;
@@ -502,6 +611,14 @@ public sealed class SsaTransformer
         // Explicit work stack instead of recursion, since large functions' dominator trees can
         // overflow the CLR stack. A frame with a non-null pop list is the post-order half of a visit.
         var work = new Stack<(string Label, List<(string variable, string version)>? Pops)>();
+        // A block joining several roots has no immediate dominator either, so it starts its own walk.
+        foreach (var (block, immediateD) in idom)
+        {
+            if (immediateD == null && !comparer.Equals(block, cfg.Entry))
+            {
+                work.Push((block, null));
+            }
+        }
         work.Push((cfg.Entry, null));
 
         while (work.Count > 0)
@@ -526,6 +643,14 @@ public sealed class SsaTransformer
 
             var instructions = workingBlocks[label];
             var definedHere = new List<(string variable, string version)>();
+
+            if (unknownAtEntry.TryGetValue(label, out var unknown))
+            {
+                foreach (var variable in unknown)
+                {
+                    Register(NewVersion(variable, stacks, nextVersions), definedHere);
+                }
+            }
 
             // Rename phi definitions first.
             if (phiPositions.TryGetValue(label, out var phiIndices))
@@ -591,16 +716,6 @@ public sealed class SsaTransformer
             }
         }
 
-        // Some blocks may be unreachable due to conservative CFG pruning; keep their original
-        // instruction lists so consumers don't fail lookups.
-        foreach (var block in withPhis.Blocks)
-        {
-            if (!renamedBlocks.ContainsKey(block.Label))
-            {
-                renamedBlocks[block.Label] = block.Instructions.ToList();
-            }
-        }
-
         // Preserve the original block order so later structuring keeps fallthrough semantics.
         var rebuilt = withPhis.Blocks
             .Select(b => new IrBasicBlock(b.Label, renamedBlocks[b.Label]))
@@ -644,6 +759,7 @@ public sealed class SsaTransformer
 
             case IrCall call:
                 var args = call.Arguments.Select(a => RenameValue(a, stacks, nextVersions)).ToList();
+                RenameCallClobbers(call, stacks, nextVersions, definedHere);
                 var dest = string.IsNullOrWhiteSpace(call.Destination)
                     ? string.Empty
                     : Register(NewVersion(call.Destination, stacks, nextVersions), definedHere);
@@ -656,6 +772,7 @@ public sealed class SsaTransformer
                 // assigned version, leading to null/garbage indirect calls in generated code.
                 var icallTarget = RenameValue(icall.Target, stacks, nextVersions);
                 var icallArgs = icall.Arguments.Select(a => RenameValue(a, stacks, nextVersions)).ToList();
+                RenameCallClobbers(icall, stacks, nextVersions, definedHere);
                 var icallDest = string.IsNullOrWhiteSpace(icall.Destination)
                     ? string.Empty
                     : Register(NewVersion(icall.Destination, stacks, nextVersions), definedHere);
@@ -691,6 +808,19 @@ public sealed class SsaTransformer
 
             default:
                 return ins;
+        }
+    }
+
+    /// <summary>
+    /// Later uses must not resolve to the value a register had before the call. The new versions have
+    /// no definition in the IR, so consumers treat them like any other live-in.
+    /// </summary>
+    private static void RenameCallClobbers(IrInstruction call, Dictionary<string, Stack<string>> stacks,
+        Dictionary<string, int> nextVersions, List<(string variable, string version)> definedHere)
+    {
+        for (var clobbered = CallClobberedGprs(call); clobbered != 0; clobbered &= clobbered - 1)
+        {
+            Register(NewVersion(GprName(clobbered), stacks, nextVersions), definedHere);
         }
     }
 

@@ -44,7 +44,7 @@ public sealed partial class CxxLinearCodeGenerator
                 IrAssign or IrBinary or IrLoad or IrSetCrField or IrPhi or IrBranch or IrJump or
                     IrReturn or IrComment or IrTracePpc or IrResolvedLoad or IrResolvedLoadPair or
                     IrResolvedPsqLoad or IrResolveGuestMemoryRange => true,
-                IrStore store => RegisterNameUtils.HardwareBase(store.Address.Base.AsSpan())
+                IrStore store => RegisterNameUtils.StripNumericSuffixSpan(store.Address.Base.AsSpan())
                     .Equals("r1", StringComparison.Ordinal),
                 IrCall call => call.Target is "PPC_Cntlzw" or "PPC_GetCarry" or "PPC_UpdateCarryAdd" or
                     "PPC_UpdateCarrySub" or "PPC_UpdateCarryShiftRight" ||

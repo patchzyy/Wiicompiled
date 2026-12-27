@@ -283,7 +283,7 @@ public static class GuestAbiContractAnalyzer
                 else if (!GuestTargetParser.TryParseAddress(value.Target, out _))
                 {
                     foreach (var argument in value.Arguments) AddValue(ref result, argument);
-                    result = result.Union(HiddenReads(GuestHelperEffectCatalog.Analyze(value)));
+                    result = result.Union(HiddenReads(value));
                 }
                 else
                 {
@@ -409,9 +409,12 @@ public static class GuestAbiContractAnalyzer
         if (index <= 7) set = set with { Gqr = (byte)(set.Gqr | (1 << (int)index)) };
     }
 
-    private static RegisterSet HiddenReads(GuestHelperEffect effect) =>
-        new(effect.GprReadMask, effect.FprReadMask, effect.CrReadMask,
-            effect.ReadsXer, effect.ReadsCtr, effect.ReadsLr, false, 0, 0);
+    private static RegisterSet HiddenReads(IrCall call)
+    {
+        var effect = GuestHelperEffectCatalog.Analyze(call);
+        return new RegisterSet(effect.GprReadMask, effect.FprReadMask, effect.CrReadMask,
+            effect.ReadsXer, effect.ReadsCtr, effect.ReadsLr, false, IrRegisterDataFlow.PsqGqrReadMask(call), 0);
+    }
 
     private static RegisterSet HiddenWrites(GuestHelperEffect effect) =>
         new(effect.GprWriteMask, effect.FprWriteMask, effect.CrWriteMask,

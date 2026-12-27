@@ -78,7 +78,7 @@ public sealed class LocalCodeGenOptimizationTests
         var code = Emit(function, PairedRestoreTypes(), 0x80008020);
 
         Assert.Contains("PPC_PsqLStackInline<0u, 0u>", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWriteRamFloat64D<40>(r1, f31.d)", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteRamFloat64D<40>(r1, PPC_PsToScalarInline(f31.d))", code, StringComparison.Ordinal);
     }
 
     private static IrFunction FctiwFunction(bool includeGuestCallAfterLoad)

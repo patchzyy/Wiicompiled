@@ -329,6 +329,10 @@ public sealed class CallSiteSpillElisionCodeGenTests
             })).After;
         Assert.DoesNotContain("ctx->gpr[3] = r3;", After(read), StringComparison.Ordinal);
         Assert.Contains("ctx->gpr[3] = r3;", After(write), StringComparison.Ordinal);
+        var indexed = Function("indexed",
+            new IrBinary("r1_addr_0", IrValue.Register("r1"), IrValue.Register("r5"), "add"),
+            new IrStore(new IrAddress("r1_addr_0", 0), IrValue.Register("r4"), 4), new IrReturn(null));
+        Assert.False(CxxLinearCodeGenerator.WithLeafCallFacts(indexed, GuestAbiContractAnalyzer.Analyze(indexed)).IsCallbackFreeLeaf);
     }
 
     [Fact]

@@ -15,6 +15,21 @@ public class ResumableBodyCodeGenTests
     private const uint Entry = 0x80001000u;
     private const uint Hook = 0x8179AC3Cu;
 
+    [Fact]
+    public void ResumeIntoOrphanLoopKeepsIncomingDoubles()
+    {
+        var body = Body("orphan");
+        var function = body with { Blocks = [.. body.Blocks,
+            new IrBasicBlock("0x80001010", [
+                new IrStore(new IrAddress("r3", 0), IrValue.Register("f5"), 8),
+                new IrTracePpc(0x80001010, "stfd", "0xD8A30000"),
+                new IrBranch("ne", "0x80001010", "0x80001018")]),
+            new IrBasicBlock("0x80001018", [new IrReturn(null)])] };
+        var code = Emit(function, true, new() { ["f5"] = ValueRepresentation.Float64 });
+        Assert.Contains("FlatWriteFloat64", code);
+        Assert.DoesNotContain("PPC_PsFromScalarInline", code);
+    }
+
     // The hook call comes first, so every later guest instruction is a resume target.
     private static IrFunction Body(string name, params IrInstruction[][] guestInstructions)
     {

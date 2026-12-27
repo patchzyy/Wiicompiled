@@ -110,7 +110,9 @@ public sealed partial class CxxLinearCodeGenerator
                     !psqLoad.BlockLabel.Equals(returnSite.BlockLabel, StringComparison.OrdinalIgnoreCase) ||
                     !(directStore.Order < psqStore.Order && psqStore.Order < psqLoad.Order &&
                       psqLoad.Order < directLoad.Order) ||
-                    HasFprAccessBetween(fpr, psqLoad.Order, directLoad.Order))
+                    HasFprAccessBetween(fpr, directStore.Order, psqStore.Order) ||
+                    HasFprAccessBetween(fpr, psqLoad.Order, directLoad.Order) ||
+                    !Ps1DeadInEpilogue(directLoad, fpr))
                 {
                     continue;
                 }
@@ -189,6 +191,10 @@ public sealed partial class CxxLinearCodeGenerator
             return orderedInstructions.Any(item => item.Site.Order > after && item.Site.Order < before &&
                 (InstructionUsesRegister(item.Instruction, name) || InstructionDefinesRegister(item.Instruction, name)));
         }
+
+        bool Ps1DeadInEpilogue(InstructionSite site, int fpr) =>
+            Ps1DeadAfterRestore(func.Blocks.Single(block => block.Label == site.BlockLabel).Instructions,
+                site.Index, fpr);
 
         void RemoveSingleUsePsqAddressTemporary(InstructionKey psqKey)
         {
@@ -308,6 +314,23 @@ public sealed partial class CxxLinearCodeGenerator
         return new IrFunction(func.Name, func.EntryLabel, rewrittenBlocks);
     }
 
+    // lfd restores ps0 only. the preceding psq_l still supplies ps1 until a full write or return.
+    private static bool Ps1DeadAfterRestore(IReadOnlyList<IrInstruction> instructions, int index, int fpr)
+    {
+        var mask = 1u << fpr;
+        for (var i = index + 1; i < instructions.Count; ++i)
+        {
+            var ins = instructions[i];
+            if (ins is IrReturn) return true;
+            if ((PairedInputs(ins) & mask) != 0) return false;
+            if ((LaneWrites(ins, null, null).Both & mask) != 0) return true;
+            if (ins is IrIndirectCall or IrBranch or IrJump or IrJumpTable or IrIndirectJump ||
+                ins is IrCall call && IsGuestCallTarget(call.Target))
+                return false;
+        }
+        return false;
+    }
+
     private static bool TryFindOverwritingScalarFprLoad(
         IReadOnlyList<IrInstruction> instructions,
         int psqLoadIndex,
@@ -331,7 +354,7 @@ public sealed partial class CxxLinearCodeGenerator
                          stackFacts.TryResolve(candidate.Address, out var loadOffset) &&
                          loadOffset == psq.Offset - 8:
                     load = candidate;
-                    return true;
+                    return Ps1DeadAfterRestore(instructions, index, psq.Fpr);
 
                 case IrCall:
                 case IrIndirectCall:

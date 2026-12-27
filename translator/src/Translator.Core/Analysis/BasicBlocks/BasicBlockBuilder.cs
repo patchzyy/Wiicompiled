@@ -123,7 +123,7 @@ public static class BasicBlockBuilder
         foreach (var block in blocks)
         {
             var term = block.Terminator;
-            if (term.IsConditionalBranch)
+            if (term.IsConditionalBranch || term.IsCall)
             {
                 foreach (var target in term.BranchTargets)
                 {
@@ -132,7 +132,7 @@ public static class BasicBlockBuilder
 
                 AddEdge(block, lookup, term.EndAddress);
             }
-            else if (term.IsUnconditionalBranch || term.IsCall)
+            else if (term.IsUnconditionalBranch)
             {
                 foreach (var target in term.BranchTargets)
                 {

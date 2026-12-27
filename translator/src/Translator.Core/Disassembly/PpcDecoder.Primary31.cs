@@ -7,10 +7,11 @@ public static partial class PpcDecoder
     private static void DecodePrimary31(uint address, uint word, List<PpcOperand> operands, List<uint> branches,
         ref string mnemonic, ref bool isReturn, ref bool isCall, ref bool isCond)
     {
-        // For XO-form arithmetic instructions, bit 21 (our bit 10) is the OE bit.
-        // We extract both the full 10-bit XO and the 9-bit XO with separate OE.
-        var xo10 = GetField(word, 1, 10);  // Full 10-bit XO for X-form instructions
-        var xo = GetField(word, 1, 9);     // 9-bit XO for XO-form instructions
+        // only xo-form arithmetic has an oe bit (bit 21, our bit 10), every other form matches all 10 bits
+        var xo10 = GetField(word, 1, 10);
+        var xo = GetField(word, 1, 9);
+        if (xo is not (8 or 10 or 11 or 40 or 75 or 104 or 136 or 138 or 200 or 202 or 232 or 234 or 235 or 266 or 459 or 491))
+            xo = xo10;
         var oe = ((word >> 10) & 1) != 0;  // OE bit (bit 21)
         var rc = (word & 1) != 0;
         var rs = GetField(word, 21);
@@ -24,13 +25,6 @@ public static partial class PpcDecoder
         {
             case 0: // cmp (cmpw)
             {
-                if (xo10 == 512)
-                {
-                    mnemonic = "mcrxr";
-                    operands.Add(CrField(rs / 4));
-                    break;
-                }
-
                 var crfD = GetField(word, 23, 3);
                 var lBit = GetField(word, 21, 1);
                 if (lBit != 0)
@@ -44,6 +38,11 @@ public static partial class PpcDecoder
                 isCond = true;
                 break;
             }
+
+            case 512: // mcrxr crfD
+                mnemonic = "mcrxr";
+                operands.Add(CrField(rs / 4));
+                break;
 
             case 4: // tw
                 mnemonic = "tw";
@@ -117,17 +116,14 @@ public static partial class PpcDecoder
 
 
             case 83: // mfmsr rD
-                if (xo10 == 595)
-                {
-                    mnemonic = "mfsr";
-                    operands.Add(Reg(rs));
-                    operands.Add(new PpcImmediateOperand(ra & 0xF));
-                }
-                else
-                {
-                    mnemonic = "mfmsr";
-                    operands.Add(Reg(rs));
-                }
+                mnemonic = "mfmsr";
+                operands.Add(Reg(rs));
+                break;
+
+            case 595: // mfsr rD,SR
+                mnemonic = "mfsr";
+                operands.Add(Reg(rs));
+                operands.Add(new PpcImmediateOperand(ra & 0xF));
                 break;
 
             case 146: // mtmsr rS
@@ -188,6 +184,19 @@ public static partial class PpcDecoder
 
 
 
+
+            case 138: // adde rD,rA,rB
+                mnemonic = ArithMnemonic("adde");
+                operands.Add(Reg(rs));
+                operands.Add(Reg(ra));
+                operands.Add(Reg(rb));
+                break;
+
+            case 200: // subfze rD,rA
+                mnemonic = ArithMnemonic("subfze");
+                operands.Add(Reg(rs));
+                operands.Add(Reg(ra));
+                break;
 
             case 202: // addze rD,rA
                 mnemonic = ArithMnemonic("addze");
@@ -375,6 +384,13 @@ public static partial class PpcDecoder
 
                     case 87: // lbzx rD,rA,rB
                         mnemonic = "lbzx";
+                        operands.Add(Reg(rs));
+                        operands.Add(Reg(ra));
+                        operands.Add(Reg(rb));
+                        break;
+
+                    case 119: // lbzux rD,rA,rB
+                        mnemonic = "lbzux";
                         operands.Add(Reg(rs));
                         operands.Add(Reg(ra));
                         operands.Add(Reg(rb));

@@ -208,7 +208,8 @@ public sealed partial class CxxLinearCodeGenerator
     private sealed record PairedFlowStateMaps(
         Dictionary<string, HashSet<string>> In,
         Dictionary<string, HashSet<string>> Out,
-        Dictionary<(string Block, int Index), HashSet<string>> Before);
+        Dictionary<(string Block, int Index), HashSet<string>> Before,
+        uint PackedMoveDestinations);
 
     private static HashSet<string> CollectNonRegisterLocals(IrFunction function)
     {
@@ -298,8 +299,7 @@ public sealed partial class CxxLinearCodeGenerator
         IrFunction func,
         IrCfg cfg,
         IGuestFunctionAbiProvider guestAbiProvider,
-        IReadOnlyDictionary<string, IReadOnlySet<int>>? recordStatesBefore = null,
-        bool inlineGuestThunksKeepTags = false)
+        IReadOnlyDictionary<string, IReadOnlySet<int>>? recordStatesBefore = null)
     {
         var comparer = StringComparer.OrdinalIgnoreCase;
         // f0..f31 occupy bits 0..31. The fixpoint used to seed a fresh
@@ -317,28 +317,19 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         var isEntryBlock = new bool[blockCount];
+        var roots = SsaTransformer.FindRoots(cfg);
         var inMasks = new uint[blockCount];
         var outMasks = new uint[blockCount];
         // This is a forward must-analysis: non-entry blocks start at top so loop latches
         // can converge on paired registers that are preserved through the cycle.
         for (var i = 0; i < blockCount; i++)
         {
-            isEntryBlock[i] = blocks[i].Label.Equals(func.EntryLabel, StringComparison.OrdinalIgnoreCase);
+            isEntryBlock[i] = roots.Contains(blocks[i].Label);
             inMasks[i] = isEntryBlock[i] ? 0u : allFloatRegisters;
             outMasks[i] = isEntryBlock[i] ? 0u : allFloatRegisters;
         }
 
-        // The CFG is immutable for the whole fixpoint, so the filtered
-        // predecessor lists are built once instead of once per iteration.
-        var predecessors = new List<string>[blockCount];
-        for (var i = 0; i < blockCount; i++)
-        {
-            var label = blocks[i].Label;
-            predecessors[i] = cfg.Predecessors(label)
-                .Where(p => !p.Equals(label, StringComparison.OrdinalIgnoreCase))
-                .ToList();
-        }
-
+        uint packedMoveDestinations = 0;
         // One instruction's effect on the paired mask. The phi case reads the
         // predecessors' current out masks, so it is only exact once they settle.
         uint TransferPairedMask(IrInstruction ins, uint newOut)
@@ -386,8 +377,7 @@ public sealed partial class CxxLinearCodeGenerator
                         // The emitter expands save/restore thunks in place. Only
                         // a restore changes tags, to scalar for what it reloads. A
                         // resume label's recorded state has to match the emitter.
-                        if (inlineGuestThunksKeepTags &&
-                            TryParseAddress(call.Target, out var thunkAddress) &&
+                        if (TryParseAddress(call.Target, out var thunkAddress) &&
                             TryGetInlineGuestThunkSpec(thunkAddress, out var thunkSpec))
                         {
                             if (thunkSpec.Kind == InlineGuestThunkKind.RestFpr)
@@ -454,6 +444,8 @@ public sealed partial class CxxLinearCodeGenerator
                             var srcBit = PairedFloatRegisterBit(assign.Value.RegisterName);
                             if (srcBit >= 0 && (newOut & (1u << srcBit)) != 0)
                             {
+                                if (srcBit != destBit)
+                                    packedMoveDestinations |= 1u << destBit;
                                 newOut |= 1u << destBit;
                             }
                             else
@@ -504,10 +496,11 @@ public sealed partial class CxxLinearCodeGenerator
         while (changed)
         {
             changed = false;
+            packedMoveDestinations = 0;
             for (var b = 0; b < blockCount; b++)
             {
                 var block = blocks[b];
-                var preds = predecessors[b];
+                var preds = cfg.Predecessors(block.Label);
                 uint newIn;
                 // A translated entry can have CFG backedges, but it also has an external
                 // predecessor whose live FPRs use the scalar CpuContext representation.
@@ -577,7 +570,7 @@ public sealed partial class CxxLinearCodeGenerator
             }
         }
 
-        return new PairedFlowStateMaps(inMap, outMap, beforeMap);
+        return new PairedFlowStateMaps(inMap, outMap, beforeMap, packedMoveDestinations);
     }
 
     private static uint ClearPairedGuestScalarFloatArguments(

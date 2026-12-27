@@ -24,6 +24,7 @@
 #include "ppc_isa_config.h"
 #include "guest_abi/cpu_context.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -646,8 +647,39 @@ inline double PpcBinaryResultInline(double result, double a, double b)
 
 inline double PpcFaddInline(double a, double b) { return PpcBinaryResultInline(a + b, a, b); }
 inline double PpcFsubInline(double a, double b) { return PpcBinaryResultInline(a - b, a, b); }
-inline double PpcFmulInline(double a, double c) { return PpcBinaryResultInline(a * c, a, c); }
 inline double PpcFdivInline(double a, double b) { return PpcBinaryResultInline(a / b, a, b); }
+
+MKW_PPC_COLD_PRESERVE inline double PpcFmulExceptional(double a, double c, double result)
+{
+    const uint64_t aBits = PpcBitCastToU64Inline(a);
+    const uint64_t cBits = PpcBitCastToU64Inline(c);
+    constexpr uint64_t magnitudeMask = 0x7FFFFFFFFFFFFFFFULL;
+    const auto [smallerBits, largerBits] = std::minmax({aBits & magnitudeMask, cBits & magnitudeMask});
+    if (!MkwHostNiActiveInline() || smallerBits == 0 || largerBits > 0x7FF0000000000000ULL)
+        return PpcBinaryResultInline(result, a, c);
+
+    // ni preserves inputs. scale the smaller operand by 2^128, rebuilding
+    // a subnormal from its fraction so host daz cannot discard it.
+    const double x = smallerBits < 0x0010000000000000ULL
+        ? static_cast<double>(smallerBits) * 0x1p-946
+        : PpcBitCastToDoubleInline(smallerBits) * 0x1p128;
+    const double y = PpcBitCastToDoubleInline(largerBits);
+    const double sign = PpcBitCastToDoubleInline(aBits ^ cBits);
+    // check the exact product against 2^-1022 before rounding, at the same scale.
+    if (std::fma(x, y, -0x1p-894) < 0.0)
+        return std::copysign(0.0, sign);
+    return (std::copysign(x, sign) * y) * 0x1p-128;
+}
+
+inline double PpcFmulInline(double a, double c)
+{
+    const double result = PpcFpModeOperandInline(a) * c;
+    const uint64_t magnitude = PpcBitCastToU64Inline(result) & 0x7FFFFFFFFFFFFFFFULL;
+    if (magnitude <= 0x0010000000000000ULL || magnitude > 0x7FF0000000000000ULL) [[unlikely]] {
+        return PpcFmulExceptional(a, c, result);
+    }
+    return result;
+}
 
 template <bool Subtract, bool SingleMultiplier = false>
 inline double PpcAccurateSingleMaddIntermediateInline(double a, double c, double b)

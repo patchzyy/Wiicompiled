@@ -255,6 +255,14 @@ public sealed partial class PpcLifter
                     var startReg = ParseRegisterNumber(operands[0]);
                     var (offset, baseReg) = ParseDisplacement(operands[1]);
                     var instructions = new List<IrInstruction>();
+                    // the effective address is fixed before the first register changes
+                    if (ops[1] is PpcDisplacementOperand d && d.BaseRegisterNumber is > 0 and < 31 &&
+                        d.BaseRegisterNumber >= startReg)
+                    {
+                        var saved = $"addr_lmw_{ins.Address:X8}_loc";
+                        instructions.Add(new IrAssign(saved, IrValue.Register(baseReg)));
+                        baseReg = saved;
+                    }
                     for (int i = startReg; i <= 31; i++)
                     {
                         instructions.AddRange(DFormLoad($"r{i}", baseReg, offset + (i - startReg) * 4, 4));
@@ -1770,10 +1778,10 @@ public sealed partial class PpcLifter
                     return instructions;
                 }
 
-            case "bdnz" when operands.Count == 1:
-            case "bdz" when operands.Count == 1:
+            case "bdnz" when operands.Count > 0:
+            case "bdz" when operands.Count > 0:
                 {
-                    var target = operands[0];
+                    var target = operands[^1];
                     var fallthrough = $"0x{ins.EndAddress:X8}";
                     return new IrInstruction[]
                     {
@@ -1793,7 +1801,8 @@ public sealed partial class PpcLifter
                 return new[] { new IrAssign("lr", IrValue.Register(operands[0])) };
 
             case "srwi" when operands.Count == 3:
-                return new[] { new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(ParseImmediate(operands[2])), "shr") };
+            case "srwi." when operands.Count == 3:
+                return BinWithCrFlag(Reg(0), IrValue.Register(Reg(1)), IrValue.Imm(Imm(2)), "shr", mnemonic.EndsWith('.'));
 
             case "slw" when operands.Count == 3:
             case "slw." when operands.Count == 3:
@@ -2037,6 +2046,8 @@ public sealed partial class PpcLifter
             case "bgt":
             case "ble":
             case "bge":
+            case "bso":
+            case "bns":
                 {
                     // Extract CR field from operand if present (for cr1-cr7), otherwise default to cr0
                     var crField = "cr0";
@@ -2057,7 +2068,7 @@ public sealed partial class PpcLifter
                         var bi = biOp.Value;
                         var crFieldIdx = bi / 4;
                         var crBitIdx = bi % 4;
-                        var target = operands[2];
+                        var target = operands[^1];
                         var fallthrough = $"0x{ins.EndAddress:X8}";
 
                         var instructions = new List<IrInstruction>();

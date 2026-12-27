@@ -55,6 +55,9 @@ internal static class IrRegisterDataFlow
             case IrCall call:
                 foreach (var argument in call.Arguments)
                     if (TryRegister(argument, out var name)) yield return name;
+                var gqrs = PsqGqrReadMask(call);
+                for (var i = 0; gqrs != 0; ++i, gqrs >>= 1)
+                    if ((gqrs & 1) != 0) yield return $"gqr{i}";
                 break;
             case IrIndirectCall call:
                 if (TryRegister(call.Target, out var target)) yield return target;
@@ -82,6 +85,26 @@ internal static class IrRegisterDataFlow
                 yield return table.Selector;
                 break;
         }
+    }
+
+    internal static byte PsqGqrReadMask(IrCall call)
+    {
+        // guarded helpers fall back to the runtime gqr on a mismatch.
+        var target = call.Target;
+        if (!target.StartsWith("PPC_Psq", StringComparison.OrdinalIgnoreCase)) return 0;
+        int index;
+        if (target.Equals("PPC_PsqL", StringComparison.OrdinalIgnoreCase) ||
+            target.StartsWith("PPC_PsqLKnownGuarded_", StringComparison.OrdinalIgnoreCase))
+            index = 2;
+        else if (target.Equals("PPC_PsqSt", StringComparison.OrdinalIgnoreCase) ||
+                 target.StartsWith("PPC_PsqStKnownGuarded_", StringComparison.OrdinalIgnoreCase))
+            index = 3;
+        else
+            return 0;
+
+        return call.Arguments.Count > index && call.Arguments[index].Constant is long i
+            ? (byte)(1 << (int)(i & 7))
+            : byte.MaxValue;
     }
 
     public static IEnumerable<string> Definitions(IrInstruction instruction)

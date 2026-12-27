@@ -87,7 +87,8 @@ public static class DataSectionGenerator
         var sb = new StringBuilder();
         foreach (var c in name)
         {
-            if (char.IsLetterOrDigit(c))
+            // these names become assembler symbols, which are ascii only
+            if (char.IsAsciiLetterOrDigit(c))
             {
                 sb.Append(c);
             }
