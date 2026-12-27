@@ -9,8 +9,9 @@
 #include <stdexcept>
 #include <vector>
 
-extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss);
+extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t fixed = 0);
 extern "C" uint32_t OSUnlink_HLE(uint32_t header);
+extern "C" uint32_t RSOLocateObject_HLE(uint32_t header, uint32_t bss, uint32_t mode);
 
 namespace {
 constexpr uint32_t kHead = 0x800030C8u;
@@ -49,11 +50,67 @@ Image MakeImage(uint32_t id) {
     return image;
 }
 
-const Image kImages[] = {MakeImage(7), MakeImage(9), MakeImage(11)};
+constexpr uint32_t kRsoHome = kRelHomes + 0x300;
+
+Image MakeRso(uint32_t nameLength) {
+    Image image{};
+    const auto put = [&](uint32_t offset, uint32_t value) { BigEndian::Write32(image.data() + offset, value); };
+    put(0x08, 4);
+    put(0x0C, 0x58);
+    put(0x10, 0xA0);
+    put(0x14, nameLength);
+    put(0x18, 1);
+    put(0x1C, kSize - kBss);
+    put(0x20, 0x01010200);
+    put(0x28, 4);
+    put(0x2C, 8);
+    put(0x30, 0xF0);
+    put(0x34, 12);
+    put(0x38, 0xD0);
+    put(0x3C, 12);
+    put(0x40, 0xB0);
+    put(0x44, 16);
+    put(0x48, 0xC0);
+    put(0x4C, 0xDC);
+    put(0x50, 12);
+    put(0x54, 0xE8);
+    put(0x60, 0x80);
+    put(0x64, 0x10);
+    put(0x68, 0x90);
+    put(0x6C, 0x10);
+    put(0x74, kSize - kBss);
+    std::fill(image.begin() + 0x80, image.begin() + kBss, uint8_t{0x22});
+    return image;
+}
+
+const Image kImages[] = {MakeImage(7), MakeImage(9), MakeImage(11), MakeRso(4)};
+
+using RsoBytes = std::array<uint8_t, 0xFC>;
+RsoBytes DiscRso(uint8_t fill) {
+    RsoBytes raw{};
+    std::copy(kImages[3].begin(), kImages[3].end(), raw.begin());
+    std::fill(raw.begin() + 0x80, raw.begin() + kBss, fill);
+    BigEndian::Write32(raw.data() + 0xF0, 0x84);
+    BigEndian::Write32(raw.data() + 0xF4, 0x101);
+    BigEndian::Write32(raw.data() + 0xD0, 0x94);
+    BigEndian::Write32(raw.data() + 0xD4, 1);
+    return raw;
+}
+
+const auto kDiscA = DiscRso(0xEE);
+const auto kDiscB = DiscRso(0xBB);
+uint32_t ModuleId(const RsoBytes& raw) {
+    uint32_t id = 2166136261u;
+    for (size_t i = 8; i < raw.size(); ++i) id = (id ^ raw[i]) * 16777619u;
+    return id;
+}
+
 const RelModule kModules[] = {
     {7, kRelHomes, kRelHomes + kBss, kRelHomes + kSize, kImages[0].data()},
     {9, kRelHomes + 0x100, kRelHomes + 0x100 + kBss, kRelHomes + 0x100 + kSize, kImages[1].data()},
     {11, kFixedHome, kFixedHome + kBss, kFixedHome + kSize, kImages[2].data()},
+    {ModuleId(kDiscA), kRsoHome, kRsoHome + kBss, kRsoHome + kSize, kImages[3].data(), sizeof(RsoBytes)},
+    {ModuleId(kDiscB), kRsoHome + 0x100, kRsoHome + 0x100 + kBss, kRsoHome + 0x100 + kSize, kImages[3].data(), sizeof(RsoBytes)},
 };
 
 std::map<uint32_t, std::vector<uint8_t>> g_memory;
@@ -151,11 +208,72 @@ void TestUnknownModules() {
     RequireThrows([] { OSLink_HLE(kHeapA, 0); }, "a module the translator never saw was accepted");
     Require(Memory::Read32(kHead) == 0, "a rejected module is on the list");
 }
+
+void LoadRso(uint32_t address, const RsoBytes& raw = kDiscA) {
+    std::copy(raw.begin(), raw.end(), Host(address, raw.size()));
+    Memory::Write32(address, 0x1234);
+    Memory::Write32(address + 4, 0x5678);
+}
+
+void TestRso() {
+    for (uint32_t mode : {0u, 1u, 2u}) {
+        const uint32_t header = mode == 1 ? kHeapB : kHeapA;
+        const uint32_t bss = header + 0x100;
+        LoadRso(header);
+        std::fill_n(Host(bss, 0x20), 0x20, uint8_t{0x77});
+        std::fill_n(Host(kRsoHome, kSize), kSize, uint8_t{0x77});
+        Require(RSOLocateObject_HLE(header, bss, mode) == 1, "rso locate failed");
+        Require(Memory::Read32(header) == 0x1234 && Memory::Read32(header + 4) == 0x5678, "list links changed");
+        for (uint32_t field : {0x0Cu, 0x10u, 0x30u, 0x38u, 0x40u, 0x48u, 0x4Cu, 0x54u})
+            Require(Memory::Read32(header + field) == header + BigEndian::Read32(kImages[3].data() + field),
+                    "rso metadata not relative to the loaded file");
+        Require(Memory::Read32(header + 0x60) == kRsoHome + 0x80 && Memory::Read32(header + 0x68) == kRsoHome + 0x90 &&
+                Memory::Read32(header + 0x70) == kRsoHome + kBss && Memory::Read8(header + 0x23) == 3, "rso sections");
+        Require(Memory::Read32(header + 0x24) == kRsoHome + 0x80 && Memory::Read32(header + 0x28) == kRsoHome + 0x84 &&
+                Memory::Read32(header + 0x2C) == kRsoHome + 0x98, "rso entry points");
+        Require(Memory::Read32(header + 0xF0) == kRsoHome + 0x84 && Memory::Read32(header + 0xD0) == kRsoHome + 0x94,
+                "rso relocation target");
+        Require(Memory::Read32(header + 0xE0) == kRsoHome + 0x98, "rso unresolved import");
+        Require(Memory::Read32(header + 0x34) == (mode ? 0u : 12u) && Memory::Read32(header + 0x3C) == 12,
+                "rso relocation table discarded at wrong time");
+        Require(Filled(kRsoHome + 0x80, 0x20, 0x22) && Filled(header + 0x80, 0x20, 0xEE), "rso linked data");
+        Require(Filled(kRsoHome + kBss, 0x20, 0) && Filled(bss, 0x20, mode == 2 ? 0x77 : 0), "rso bss");
+        RequireThrows([=] { RSOLocateObject_HLE(header, bss, mode); }, "rso located twice");
+    }
+    LoadRso(kHeapA);
+    Require(RSOLocateObject_HLE(kHeapA, kHeapA + 0xF0, 1) == 1 && Filled(kHeapA + 0xF0, 0x20, 0),
+            "rso bss could not reuse internal relocations");
+}
+
+void TestInvalidRso() {
+    LoadRso(kHeapA, kDiscB);
+    Require(RSOLocateObject_HLE(kHeapA, kHeapA + 0x100, 1) == 1, "same-layout rso not recognized");
+    Require(Memory::Read32(kHeapA + 0x24) == kRsoHome + 0x180, "wrong same-layout rso");
+    LoadRso(kHeapA, DiscRso(0xAA));
+    const auto locate = [] { RSOLocateObject_HLE(kHeapA, kHeapA + 0x100, 1); };
+    RequireThrows(locate, "unrecognized rso was accepted");
+    LoadRso(kHeapA);
+    Require(RSOLocateObject_HLE(kHeapA, 0, 3) == 0, "bad rso mode was accepted");
+    RequireThrows([] { RSOLocateObject_HLE(kHeapA, 0, 1); }, "missing rso bss was accepted");
+    Memory::Write32(kHeapA + 0xD0, 0x8E);
+    RequireThrows(locate, "rso relocation crossed a section boundary");
+    for (const uint32_t field : {0x08u, 0x0Cu, 0x60u, 0xD0u, 0xE4u, 0xF0u}) {
+        LoadRso(kHeapA);
+        Memory::Write32(kHeapA + field, 0xFFFFFFFCu);
+        RequireThrows(locate, "bad rso offset was accepted");
+        Require(Memory::Read32(kHeapA + 0x10) == 0xA0, "bad rso was partially linked");
+    }
+}
 } // namespace
 
 std::span<const RelModule> RelModules() { return kModules; }
 
 uint8_t* Memory::GetPointer(uint32_t address, size_t length) { return Host(address, length); }
+bool Memory::Contains(uint32_t address, size_t length) {
+    for (const auto& [start, bytes] : g_memory)
+        if (address >= start && address - start + length <= bytes.size()) return true;
+    return false;
+}
 uint8_t MemoryInline::Read8Slow(uint32_t address) { return *Host(address, 1); }
 uint32_t MemoryInline::Read32Slow(uint32_t address) { return BigEndian::Read32(Host(address, 4)); }
 void MemoryInline::Write8Slow(uint32_t address, uint8_t value) { *Host(address, 1) = value; }
@@ -170,6 +288,8 @@ int main() {
         TestLinkAndUnlink();
         TestFixedAddress();
         TestUnknownModules();
+        TestRso();
+        TestInvalidRso();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

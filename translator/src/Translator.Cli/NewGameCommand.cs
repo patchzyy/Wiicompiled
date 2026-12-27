@@ -49,13 +49,29 @@ internal static class NewGameCommand
     {
         var dol = DolFile.Load(project.Inputs.Dol.Path);
         var map = FunctionMap.Load(project.FunctionMapPath);
-        var rels = RelLinker.Link(project.Inputs.Rels.Select(rel =>
-            (RelFile.Load(rel.Path, floating: rel.LoadAddress is null), rel.LoadAddress)));
+        var rels = project.Inputs.Link(dol);
         var (shared, games) = RuntimeNames(project.WorkspaceRoot);
         var entries = SdkSignature.Generate(dol, map, shared, rels, games).ToArray();
         var path = Catalog(project.WorkspaceRoot);
         SdkSignature.Merge(path, entries);
         Console.WriteLine($"Merged {entries.Length} signatures from {project.Identity.GameId} into {path}.");
+    }
+
+    private static bool PreferReferenced(DolFile dol, Dictionary<string, byte[]> files)
+    {
+        if (files.Count < 2) return false;
+        var unused = files.Keys.Where(path =>
+        {
+            var name = Encoding.UTF8.GetBytes(Path.GetFileName(ProjectInputs.UnwrappedPath(path)) + "\0");
+            return !dol.Sections.Any(s => s.HasData && s.Data.Span.IndexOf(name) >= 0);
+        }).ToArray();
+        if (unused.Length == 0 || unused.Length == files.Count) return false;
+        foreach (var path in unused)
+        {
+            Console.WriteLine($"Skipping unreferenced module variant: {path}");
+            files.Remove(path);
+        }
+        return true;
     }
 
     private static void Create(string folder, string? name)
@@ -83,32 +99,77 @@ internal static class NewGameCommand
         var dolPath = Path.Combine(disc, "sys", "main.dol");
         var dol = DolFile.Load(dolPath);
         var files = Path.Combine(disc, "files");
-        var modules = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        var relFiles = new Dictionary<string, byte[]>();
+        var rsoFiles = new Dictionary<string, byte[]>();
+        var selFiles = new Dictionary<string, byte[]>();
         if (TrackedFs.DirectoryExists(files))
         {
-            foreach (var path in TrackedFs.EnumerateFiles(files, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
+            var paths = TrackedFs.EnumerateFiles(files, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal).ToArray();
+            foreach (var archive in paths.Where(p => p.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase)))
+            {
+                foreach (var (moduleName, data) in CpkModules.Read(archive))
+                {
+                    var modules = moduleName.EndsWith(".rso", StringComparison.OrdinalIgnoreCase) ? rsoFiles : selFiles;
+                    var asset = Path.Combine(Path.GetRelativePath(files, archive), moduleName);
+                    if (!modules.TryAdd(asset, data))
+                        throw new InvalidDataException($"Duplicate module path: {asset}.");
+                }
+            }
+            var hasRsos = rsoFiles.Count > 0 || paths.Any(path => ProjectInputs.UnwrappedPath(path).EndsWith(".rso", StringComparison.OrdinalIgnoreCase));
+            var seen = new HashSet<string>(rsoFiles.Keys.Concat(selFiles.Keys), StringComparer.OrdinalIgnoreCase);
+            foreach (var path in paths)
             {
                 var relative = Path.GetRelativePath(files, path);
-                var extension = Path.GetExtension(relative);
-                if (extension.Equals(".lz", StringComparison.OrdinalIgnoreCase) ||
-                    extension.Equals(".szs", StringComparison.OrdinalIgnoreCase))
-                    relative = relative[..^extension.Length];
-                if (!relative.EndsWith(".rel", StringComparison.OrdinalIgnoreCase))
+                var unwrapped = ProjectInputs.UnwrappedPath(relative);
+                var extension = Path.GetExtension(unwrapped).ToLowerInvariant();
+                if (extension is not (".rel" or ".rso" or ".sel"))
                 {
-                    if (Path.GetFileName(relative).Contains(".rel.", StringComparison.OrdinalIgnoreCase))
+                    var file = Path.GetFileName(unwrapped);
+                    if (file.Contains(".rso.", StringComparison.OrdinalIgnoreCase) ||
+                        hasRsos && file.Contains(".sel.", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException($"Unsupported RSO or SEL wrapper: {path}");
+                    if (file.Contains(".rel.", StringComparison.OrdinalIgnoreCase))
                         Console.Error.WriteLine($"Skipping unsupported REL wrapper: {path}");
                     continue;
                 }
+                if (extension == ".sel" && !hasRsos)
+                    continue;
                 var bytes = TrackedFs.ReadAllBytes(path);
                 if (bytes.AsSpan().StartsWith("Yay0"u8) || bytes.AsSpan().StartsWith("BZh"u8) ||
                     bytes is [0x1F, 0x8B, ..])
                 {
+                    if (extension != ".rel")
+                        throw new InvalidDataException($"Unsupported RSO or SEL wrapper: {path}");
                     Console.Error.WriteLine($"Skipping unsupported REL wrapper: {path}");
                     continue;
                 }
-                if (!modules.TryAdd(relative, RelCompression.Decode(bytes)))
-                    throw new InvalidDataException($"Duplicate module path: {relative}.");
+                if (!seen.Add(unwrapped))
+                    throw new InvalidDataException($"Duplicate module path: {unwrapped}.");
+                if (extension == ".rel")
+                    relFiles.Add(unwrapped, RelCompression.Decode(bytes));
+                else
+                    (extension == ".rso" ? rsoFiles : selFiles).Add(relative, bytes);
             }
+        }
+
+        if (rsoFiles.Count == 0) selFiles.Clear();
+        var copies = new HashSet<string>();
+        foreach (var (path, data) in rsoFiles.ToArray())
+            if (!copies.Add(ChecksumUtilities.Sha256Hex(RelCompression.Decode(data)))) rsoFiles.Remove(path);
+
+        IReadOnlyList<RelImage> Link() => RsoLinker.Link(dol, relFiles.Select(module =>
+            (RelFile.Parse(module.Key, module.Value, floating: true), (uint?)null)),
+            rsoFiles.Select(module => ProjectInputs.Decode(module.Key, module.Value)),
+            selFiles.Select(module => ProjectInputs.Decode(module.Key, module.Value)));
+
+        // some discs contain competing debug and retail symbol tables. prefer a set named by the dol.
+        IReadOnlyList<RelImage> rels;
+        try { rels = Link(); }
+        catch (InvalidDataException) when (selFiles.Count > 1)
+        {
+            if (!PreferReferenced(dol, selFiles)) throw;
+            PreferReferenced(dol, rsoFiles);
+            rels = Link();
         }
 
         var manifest = new Dictionary<string, object>
@@ -116,22 +177,26 @@ internal static class NewGameCommand
             ["game_id"] = id,
             ["dol_sha256"] = ChecksumUtilities.Sha256HexOfFile(dolPath)
         };
-        if (modules.Count > 0)
-            manifest["rels"] = modules.Select(module => new
+        void AddInputs(string field, Dictionary<string, byte[]> modules)
+        {
+            if (modules.Count == 0) return;
+            manifest[field] = modules.Select(module => new
             {
                 path = module.Key.Replace('\\', '/'),
                 sha256 = ChecksumUtilities.Sha256Hex(module.Value)
             }).ToArray();
+        }
+        AddInputs("rels", relFiles);
+        AddInputs("rsos", rsoFiles);
+        AddInputs("sels", selFiles);
         var yaml = $"# {title}\n" + new SerializerBuilder().WithQuotingNecessaryStrings().Build().Serialize(manifest);
-        var rels = RelLinker.Link(modules.Select(module =>
-            (RelFile.Parse(module.Key, module.Value, floating: true), (uint?)null)));
         var lines = SdkMatcher.CreateMap(dol, SdkSignature.Read(catalog), rels).ToArray();
         var map = FunctionMap.Parse(lines, project);
         var runtime = RuntimeNames(root).Shared;
         var assets = Path.Combine(project, "Assets");
         TrackedFs.CreateDirectory(assets);
         TrackedFs.Copy(dolPath, Path.Combine(assets, "main.dol"), overwrite: false);
-        foreach (var (relative, bytes) in modules)
+        foreach (var (relative, bytes) in relFiles.Concat(rsoFiles).Concat(selFiles))
         {
             var path = Path.Combine(assets, relative);
             TrackedFs.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -142,11 +207,12 @@ internal static class NewGameCommand
         WriteNew(Path.Combine(project, "MAP.txt"), string.Join(Environment.NewLine, lines) + Environment.NewLine);
         var config = Path.Combine(project, "recomp.yml");
         WriteNew(config, yaml);
-        Console.WriteLine($"Created projects/{name} with main.dol, {rels.Count} RELs, recomp.yml and MAP.txt.");
+        var extras = rsoFiles.Count > 0 ? $", {rsoFiles.Count} RSOs, {selFiles.Count} SELs" : "";
+        Console.WriteLine($"Created projects/{name} with main.dol, {relFiles.Count} RELs{extras}, recomp.yml and MAP.txt.");
         Console.WriteLine($"Found {runtime.Count(symbol => map.AddressesOf(symbol).Count != 0)} of {runtime.Length} runtime symbols.");
         string[] boot = ["OSCreateThread", "OSResumeThread", "OSDisableInterrupts",
             "OSRestoreInterrupts", "DVDLowRead", "IOS_Open", "VIInit", "GXInit"];
-        if (rels.Count > 0) boot = [.. boot, "Link", "OSUnlink"];
+        if (relFiles.Count > 0) boot = [.. boot, "Link", "OSUnlink"];
         var missing = boot.Where(symbol => runtime.Contains(symbol) && map.AddressesOf(symbol).Count == 0).ToArray();
         if (missing.Length != 0)
             Console.WriteLine($"Check these boot functions in MAP.txt: {string.Join(", ", missing)}.");

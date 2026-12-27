@@ -524,6 +524,10 @@ int RunInfo()
         Console.WriteLine($"DOL     : {project.Inputs.Dol.Path}");
         foreach (var (rel, linked) in project.Inputs.Rels.Zip(rels.Value))
             Console.WriteLine($"REL     : {rel.Path} @ 0x{linked.BaseAddress:X8}");
+        foreach (var (rso, linked) in project.Inputs.Rsos.Zip(rels.Value.Skip(project.Inputs.Rels.Count)))
+            Console.WriteLine($"RSO     : {rso.Path} @ 0x{linked.BaseAddress:X8}");
+        foreach (var sel in project.Inputs.Sels)
+            Console.WriteLine($"SEL     : {sel.Path}");
     }
     return 0;
 }
@@ -4096,12 +4100,15 @@ DolFile LoadDol()
 
 IReadOnlyList<RelImage> LoadRels()
 {
-    var inputs = RequireProject().Inputs.Rels;
-    if (inputs.Any(rel => rel.LoadAddress is null) &&
+    var inputs = RequireProject().Inputs;
+    if (command is "translate" or "translate-recursive" && inputs.Rsos.Count != 0 &&
+        functionMap?.AddressesOf("RSOLocateObject") is not [_, ..])
+        throw new InvalidDataException("RSO translation requires RSOLocateObject in the function map. Regenerate the map or add the loader address.");
+    if (inputs.Rels.Any(rel => rel.LoadAddress is null) &&
         functionMap?.AddressesOf("Link") is not [_, ..])
         Console.Error.WriteLine(
             "[translator] The map does not name Link, the function OSLink and OSLinkFixed call, so the game crashes when it loads a REL.");
-    return RelLinker.Link(inputs.Select(rel => (RelFile.Load(rel.Path, floating: rel.LoadAddress is null), rel.LoadAddress)));
+    return inputs.Link(dolFile.Value);
 }
 
 static uint ParseAddress(string text) => GuestTargetParser.ParseHexAddress(text);

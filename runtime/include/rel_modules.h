@@ -16,6 +16,8 @@ struct RelModule {
     uint32_t end;
     const uint8_t* image;  // the linked module, from home to end
 
+    uint32_t rsoSize = 0;
+
     // false when recomp.yml says where the game loads it.
     constexpr bool Floating() const { return home >= kRelHomes && home < 0x90000000u; }
 };

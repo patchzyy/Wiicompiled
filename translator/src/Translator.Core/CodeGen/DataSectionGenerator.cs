@@ -55,7 +55,8 @@ public static class DataSectionGenerator
                 Address: rel.BaseAddress,
                 Data: rel.Data,
                 Source: "REL"));
-            modules.Append($"REL_MODULE({rel.Module.Id}u, 0x{rel.BaseAddress:X8}u, 0x{rel.BaseAddress + rel.Module.BssOffset:X8}u, 0x{rel.Range.End:X8}u, kData_{name})\n");
+            var macro = rel.Module.IsRso ? $"RSO_MODULE({rel.Module.FileSize}u, " : "REL_MODULE(";
+            modules.Append($"{macro}{rel.Module.Id}u, 0x{rel.BaseAddress:X8}u, 0x{rel.BaseAddress + rel.Module.BssOffset:X8}u, 0x{rel.Range.End:X8}u, kData_{name})\n");
         }
         FileOutput.WriteTextIfChanged(
             Path.Combine(Path.GetDirectoryName(outputPath) ?? ".", "rel_modules.inc"), modules.ToString());

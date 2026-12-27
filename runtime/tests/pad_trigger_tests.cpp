@@ -26,6 +26,10 @@ bool TestGamepadButton(SDL_Gamepad* gamepad, SDL_GamepadButton button) {
 #include "../src/hle/input/pad.cpp"
 #undef SDL_GetGamepadButton
 
+namespace Wiimote {
+bool OwnsGamepad(uint32_t port) { return port == 1; }
+}
+
 namespace InputBindings {
 bool InputBlocked() noexcept { return g_blocked; }
 void Apply(PADStatus*) noexcept {}
@@ -35,7 +39,10 @@ BOOL PADInit() { return TRUE; }
 BOOL PADReset(u32) { return TRUE; }
 BOOL PADRecalibrate(u32) { return TRUE; }
 void PADControlMotor(u32, u32) {}
-u32 PADRead(PADStatus*) { return 0; }
+u32 PADRead(PADStatus* pads) {
+    pads[0].button = pads[1].button = PAD_BUTTON_A;
+    return PAD_CHAN0_BIT | PAD_CHAN1_BIT;
+}
 s32 PADGetIndexForPort(u32 port) { return g_ports.at(port).assigned ? static_cast<s32>(port) : -1; }
 SDL_Gamepad* PADGetSDLGamepadForIndex(u32 index) {
     return g_ports.at(index).connected ? reinterpret_cast<SDL_Gamepad*>(static_cast<uintptr_t>(index) + 1) : nullptr;
@@ -50,9 +57,9 @@ PADButtonMapping* PADGetAltButtonMappings(u32 port, u32* count) {
     *count = static_cast<u32>(mappings.size());
     return mappings.empty() ? nullptr : mappings.data();
 }
-uint8_t* Memory::GetPointer(uint32_t, size_t) {
+uint8_t* Memory::GetPointer(uint32_t address, size_t) {
     static std::array<uint8_t, PAD_CHANMAX * PadStatusContract::kGuestStatusSize> bytes{};
-    return bytes.data();
+    return bytes.data() + (address - 1);
 }
 
 namespace {
@@ -73,6 +80,12 @@ std::array<PADStatus, PAD_CHANMAX> ReadTriggers() {
 }
 
 int main() {
+    Check(PAD__Read_HLE(1) == PAD_CHAN0_BIT, "remote input does not advertise gamecube rumble");
+    auto* pads = Memory::GetPointer(1, 2 * PadStatusContract::kGuestStatusSize);
+    Check(pads[0] == 1 && pads[10] == 0, "unrelated gamecube pad remains active");
+    auto* hidden = pads + PadStatusContract::kGuestStatusSize;
+    Check(hidden[0] == 0 && hidden[10] == 0xff, "virtual remote does not also submit gamecube input");
+
     g_ports[0].primary = {{SDL_GAMEPAD_BUTTON_SOUTH, PAD_BUTTON_A},
                           {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, PAD_TRIGGER_L}};
     g_ports[0].alternate = {{SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PAD_TRIGGER_R}};

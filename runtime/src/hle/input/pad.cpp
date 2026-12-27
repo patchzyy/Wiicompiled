@@ -3,6 +3,7 @@
 #include "hle/controller_status_contract.h"
 #include "game_hooks.h"
 #include "input_bindings.h"
+#include "wiimote_host.h"
 
 #include <algorithm>
 #include <atomic>
@@ -125,6 +126,11 @@ extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
 
     try {
         for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
+            if (Wiimote::OwnsGamepad(i)) {
+                statuses[i] = {};
+                statuses[i].err = PAD_ERR_NO_CONTROLLER;
+                rumbleMask &= ~(PAD_CHAN0_BIT >> i);
+            }
             WritePadStatus(statusPtr + static_cast<uint32_t>(i * PadStatusContract::kGuestStatusSize),
                            statuses[i]);
         }

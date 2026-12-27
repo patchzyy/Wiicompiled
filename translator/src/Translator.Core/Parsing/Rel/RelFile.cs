@@ -67,6 +67,24 @@ public sealed class RelFile
             .ToArray();
     }
 
+    internal RelFile(RsoFile rso, uint id)
+    {
+        Name = Path.GetFileNameWithoutExtension(rso.Path);
+        _raw = rso.Raw;
+        Id = id;
+        IsRso = true;
+        var end = rso.Sections.Max(s => s.FileOffset == 0 ? 0u : s.Range.End);
+        BssOffset = AlignUp(Math.Max(end, checked(Word(0x0C) + Word(8) * 8)), 32);
+        Size = checked(BssOffset + rso.BssSize);
+        Sections = rso.Sections.Select(s => s.FileOffset == 0 && s.Size != 0
+            ? new RelSection(s.Index, BssOffset, s.Size, false) : s).ToArray();
+        EntryPoints = rso.EntryPoints.Concat(rso.Exports
+            .Where(s => s.Section < Sections.Count && Sections[(int)s.Section].Executable &&
+                        s.Value < Sections[(int)s.Section].Size && (s.Value & 3) == 0)
+            .Select(s => Sections[(int)s.Section].FileOffset + s.Value)).Distinct().ToArray();
+    }
+
+    public bool IsRso { get; }
     public string Name { get; }
     public uint Id { get; }
     public uint FileSize => (uint)_raw.Length;

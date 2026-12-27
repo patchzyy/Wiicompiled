@@ -94,15 +94,7 @@ double ReadInput(SDL_Gamepad* gamepad, const std::string& name) {
     // Fall back to this project's own positional names, so a binding written
     // here does not have to use Dolphin vocabulary.
     if (const auto* native = ControllerNames::FindNativeButton(name)) {
-        if (PADIsAxisButton(native->nativeButton)) {
-            const auto axis = static_cast<SDL_GamepadAxis>(PADAxisButtonAxis(native->nativeButton));
-            const double sign = PADAxisButtonNegative(native->nativeButton) ? -1.0 : 1.0;
-            return std::clamp(SDL_GetGamepadAxis(gamepad, axis) / 32767.0 * sign, 0.0, 1.0);
-        }
-        if (native->nativeButton < SDL_GAMEPAD_BUTTON_COUNT) {
-            return SDL_GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(native->nativeButton)) ? 1.0
-                                                                                                      : 0.0;
-        }
+        return ReadNative(gamepad, native->nativeButton);
     }
     return 0.0;
 }
@@ -142,6 +134,16 @@ std::string ConfigKey(uint32_t port, size_t control) {
 }
 
 } // namespace
+
+float ReadNative(SDL_Gamepad* gamepad, uint32_t button) noexcept {
+    if (!gamepad || button == PAD_NATIVE_BUTTON_INVALID || button == PAD_NATIVE_BUTTON_DISABLED) return 0;
+    if (PADIsAxisButton(button)) {
+        const auto axis = static_cast<SDL_GamepadAxis>(PADAxisButtonAxis(button));
+        const float sign = PADAxisButtonNegative(button) ? -1.f : 1.f;
+        return std::clamp(SDL_GetGamepadAxis(gamepad, axis) / 32767.f * sign, 0.f, 1.f);
+    }
+    return button < SDL_GAMEPAD_BUTTON_COUNT && SDL_GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(button));
+}
 
 void SetInputBlocked(bool blocked) noexcept {
     std::lock_guard<std::mutex> lock(g_mutex);

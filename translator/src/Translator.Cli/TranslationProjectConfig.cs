@@ -4,6 +4,9 @@ using System.Text.Json;
 using Translator.Core;
 using Translator.Core.IO;
 using Translator.Core.Loading;
+using Translator.Core.NewGame;
+using Translator.Core.Parsing.Dol;
+using Translator.Core.Parsing.Rel;
 using WiiCompiled.Setup.Common;
 using YamlDotNet.Core;
 using YamlDotNet.Serialization;
@@ -30,6 +33,10 @@ internal sealed record TranslationProjectConfig(
         ValidateInput(config.Inputs.Dol, "DOL");
         foreach (var rel in config.Inputs.Rels)
             ValidateInput(rel, "REL");
+        foreach (var rso in config.Inputs.Rsos)
+            ValidateInput(rso, "RSO");
+        foreach (var sel in config.Inputs.Sels)
+            ValidateInput(sel, "SEL");
         if (!TrackedFs.FileExists(config.FunctionMapPath))
             throw new FileNotFoundException("Project MAP.txt was not found.", config.FunctionMapPath);
         return config;
@@ -68,6 +75,19 @@ internal sealed record TranslationProjectConfig(
             ResolvePath(assets, Require(rel?.Path, $"rels[{i}].path")),
             Hash(rel?.Sha256, $"rels[{i}].sha256"),
             ParseOptionalUInt32(rel?.Address, $"rels[{i}].address"))).ToArray();
+        var modulePaths = new HashSet<string>(rels.Select(rel => rel.Path), StringComparer.OrdinalIgnoreCase) { dol.Path };
+        ProjectBinaryInput[] ReadModules(List<BinaryInputDto>? entries, string field) =>
+            (entries ?? []).Select((entry, i) =>
+            {
+                var path = ResolvePath(assets, Require(entry?.Path, $"{field}[{i}].path"));
+                if (!modulePaths.Add(ProjectInputs.UnwrappedPath(path)))
+                    throw new InvalidDataException($"Duplicate module path in {field}[{i}]: {path}.");
+                return new ProjectBinaryInput(path, Hash(entry?.Sha256, $"{field}[{i}].sha256"));
+            }).ToArray();
+        var rsos = ReadModules(dto.Rsos, "rsos");
+        var sels = ReadModules(dto.Sels, "sels");
+        if (sels.Length > 0 && rsos.Length == 0)
+            throw new InvalidDataException("A project with sels requires at least one entry in rsos.");
 
         var runtime = new ProjectRuntime(Path.Combine(root, "runtime", "src"),
             Path.Combine(root, "runtime", RuntimeNativeIndexFile.DefaultFileName));
@@ -95,7 +115,7 @@ internal sealed record TranslationProjectConfig(
                 ResolveRiivolution(profile.Riivolution, name)));
         }
 
-        return new TranslationProjectConfig(sourcePath, root, identity, new ProjectInputs(dol, rels),
+        return new TranslationProjectConfig(sourcePath, root, identity, new ProjectInputs(dol, rels, rsos, sels),
             Path.Combine(directory, "MAP.txt"), runtime, output, profiles);
     }
 
@@ -140,6 +160,8 @@ internal sealed record TranslationProjectConfig(
                 rel.Sha256,
                 Address = rel.LoadAddress is uint address ? $"0x{address:X8}" : null
             }),
+            Inputs.Rsos,
+            Inputs.Sels,
             FunctionMap = FunctionMapPath,
             Output,
             Profiles = Profiles.Values.ToDictionary(p => p.Name, p => new
@@ -273,13 +295,19 @@ internal sealed record TranslationProjectConfig(
         public string? GameId { get; init; }
         public string? DolSha256 { get; init; }
         public List<RelInputDto>? Rels { get; init; }
+        public List<BinaryInputDto>? Rsos { get; init; }
+        public List<BinaryInputDto>? Sels { get; init; }
         public Dictionary<string, ProfileDto>? Profiles { get; init; }
     }
 
-    private sealed class RelInputDto
+    private class BinaryInputDto
     {
         public string? Path { get; init; }
         public string? Sha256 { get; init; }
+    }
+
+    private sealed class RelInputDto : BinaryInputDto
+    {
         public string? Address { get; init; }
     }
 
@@ -313,7 +341,26 @@ internal sealed record ProjectIdentity(string Id, string GameId)
 internal sealed record ProjectMemory(uint Base, int Size);
 internal record ProjectBinaryInput(string Path, string Sha256);
 internal sealed record ProjectRelInput(string Path, string Sha256, uint? LoadAddress) : ProjectBinaryInput(Path, Sha256);
-internal sealed record ProjectInputs(ProjectBinaryInput Dol, IReadOnlyList<ProjectRelInput> Rels);
+internal sealed record ProjectInputs(ProjectBinaryInput Dol, IReadOnlyList<ProjectRelInput> Rels,
+    IReadOnlyList<ProjectBinaryInput> Rsos, IReadOnlyList<ProjectBinaryInput> Sels)
+{
+    public static string UnwrappedPath(string path)
+    {
+        var extension = Path.GetExtension(path);
+        return extension.Equals(".lz", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".szs", StringComparison.OrdinalIgnoreCase) ? path[..^extension.Length] : path;
+    }
+
+    public static (string Path, byte[] Data) Decode(string path, byte[] data) =>
+        (UnwrappedPath(path), RelCompression.Decode(data));
+
+    public IReadOnlyList<RelImage> Link(DolFile dol)
+    {
+        static (string Path, byte[] Data) Read(ProjectBinaryInput input) => Decode(input.Path, TrackedFs.ReadAllBytes(input.Path));
+        return RsoLinker.Link(dol, Rels.Select(rel =>
+            (RelFile.Load(rel.Path, floating: rel.LoadAddress is null), rel.LoadAddress)), Rsos.Select(Read), Sels.Select(Read));
+    }
+}
 internal sealed record ProjectRuntime(string NativeRegistrationRoot, string NativeIndex);
 internal sealed record ProjectOutput(
     string Root,

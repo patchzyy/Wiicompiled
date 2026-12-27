@@ -497,6 +497,14 @@ target_include_directories(mkw_bluetooth_controller_tests PRIVATE "${MKW_TEST_RU
 target_compile_features(mkw_bluetooth_controller_tests PRIVATE cxx_std_20)
 add_test(NAME mkw_bluetooth_controller_tests COMMAND mkw_bluetooth_controller_tests)
 
+add_executable(virtual_remote_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/virtual_remote_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/wiimote/virtual_remote.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/wiimote/wiimote_ext_crypto.cpp")
+target_include_directories(virtual_remote_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+target_compile_features(virtual_remote_tests PRIVATE cxx_std_20)
+add_test(NAME virtual_remote_tests COMMAND virtual_remote_tests)
+
 # HostContext deliberately keeps the platform-specific context primitive out
 # of fiber_manager.cpp. Exercise the Linux libco handoff directly so future
 # refactors cannot silently remove its headers, implementation, or link edge.

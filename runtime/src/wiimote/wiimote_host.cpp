@@ -1,6 +1,8 @@
 #include "wiimote_host.h"
 
 #include "input_bindings.h"
+#include "controller_button_names.h"
+#include "virtual_remote.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "wiimote_extension.h"
@@ -113,10 +115,90 @@ struct Remote {
     ExtensionState extensionState;
 };
 
+// match duplicate models in sdl connection order, independent of aurora's map order
+int GamepadIndex(const std::string& id, const std::string& name = {}) {
+    if (id.empty() && name.empty()) {
+        const int index = PADGetIndexForPort(0);
+        return index < 0 && PADCount() ? 0 : index;
+    }
+    const auto count = PADCount();
+    auto matches = [&](SDL_Gamepad* pad) {
+        if (id.empty()) {
+            const char* label = SDL_GetGamepadName(pad);
+            return label && name == label;
+        }
+        char guid[33]{};
+        SDL_GUIDToString(SDL_GetGamepadGUIDForID(SDL_GetGamepadID(pad)), guid, sizeof(guid));
+        return id.compare(0, 32, guid) == 0;
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+        auto* pad = PADGetSDLGamepadForIndex(i);
+        if (!pad || !matches(pad)) continue;
+        int ordinal = 1;
+        for (uint32_t j = 0; j < count; ++j) {
+            auto* other = PADGetSDLGamepadForIndex(j);
+            if (other && SDL_GetGamepadID(other) < SDL_GetGamepadID(pad) && matches(other)) ++ordinal;
+        }
+        if (id.empty() || (ordinal == 1 ? id.size() == 32 : id.substr(32) == ":" + std::to_string(ordinal)))
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+// sample on the event thread, so no borrowed sdl handle survives hotplug
+struct MappedRemote {
+    explicit MappedRemote(Extension type) : extension(type) { protocol.Reset(type); }
+
+    void Sample(SDL_Gamepad* pad) {
+        const bool blocked = InputBindings::InputBlocked();
+        bool pressed = false;
+        auto value = [&](const char* key) {
+            const auto it = bindings.find(key);
+            if (blocked || it == bindings.end()) return 0.f;
+            const auto& [first, second] = it->second;
+            const auto v = std::max(InputBindings::ReadNative(pad, first), InputBindings::ReadNative(pad, second));
+            pressed |= v > 0.5f;
+            return v < 0.12f ? 0.f : v;
+        };
+        const auto next = MapRemoteInput(extension, value, pointer && !blocked, NowUs());
+        std::lock_guard lock(mutex);
+        if (pad && (!connected || (pressed && !held && asleep))) {
+            asleep = false;
+            wake = true;
+        }
+        connected = pad != nullptr;
+        held = pressed;
+        input = next;
+    }
+
+    static uint64_t NowUs() {
+        return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+    }
+
+    Extension extension;
+    std::string device, deviceId;
+    bool exclusive = false;
+    std::atomic<bool> active{false};
+    std::atomic<int> exclusivePort{-1};
+    bool pointer = false;
+    std::map<std::string, std::array<uint32_t, 2>, std::less<>> bindings;
+    std::mutex mutex;
+    RemoteInput input;
+    VirtualRemote protocol;
+    Bluetooth::LinkState link = Bluetooth::LinkState::Down;
+    bool connected = false, asleep = false, held = false, wake = false;
+};
+
+// the launcher configures player one. other slots remain available for physical remotes
+std::unique_ptr<MappedRemote> mapped;
+
+MappedRemote* Mapped(size_t slot) { return slot == 0 && mapped && mapped->active ? mapped.get() : nullptr; }
+
 class Manager final : public Bluetooth::RemoteHost {
 public:
     void Start();
     void Stop();
+    void Sample();
 
     bool IsAttached(size_t slot) const override;
     bool ConsumeWake(size_t slot) override;
@@ -186,7 +268,27 @@ std::shared_ptr<Remote> Manager::At(size_t slot) const {
     return slot < m_slots.size() ? m_slots[slot] : nullptr;
 }
 
+void Manager::Sample() {
+    const int index = GamepadIndex(mapped->deviceId, mapped->device);
+    auto* pad = index < 0 ? nullptr : PADGetSDLGamepadForIndex(index);
+    mapped->Sample(pad);
+    int port = -1;
+    if (mapped->exclusive && pad) {
+        for (int i = 0; i < PAD_CHANMAX; ++i)
+            if (PADGetIndexForPort(i) == index) port = i;
+    }
+    // never displace a physical remote, or change hosts mid-connection
+    std::scoped_lock lock(m_mutex, mapped->mutex);
+    if (!m_slots[0] && m_links[0] == Bluetooth::LinkState::Down && mapped->link == Bluetooth::LinkState::Down)
+        mapped->active = mapped->connected;
+    mapped->exclusivePort = mapped->active ? port : -1;
+}
+
 bool Manager::IsAttached(size_t slot) const {
+    if (auto* pad = Mapped(slot)) {
+        std::lock_guard lock(pad->mutex);
+        return pad->connected && !pad->asleep;
+    }
     const auto remote = At(slot);
     if (!remote || !remote->alive) return false;
     const Phase phase = remote->phase;
@@ -194,11 +296,22 @@ bool Manager::IsAttached(size_t slot) const {
 }
 
 bool Manager::ConsumeWake(size_t slot) {
+    if (auto* pad = Mapped(slot)) {
+        std::lock_guard lock(pad->mutex);
+        if (!pad->connected || pad->asleep || !pad->wake) return false;
+        pad->wake = false;
+        return true;
+    }
     const auto remote = At(slot);
     return remote && remote->phase == Phase::Waiting && remote->wake.exchange(false);
 }
 
 bool Manager::PopInputReport(size_t slot, std::vector<uint8_t>& report) {
+    if (auto* pad = Mapped(slot)) {
+        std::lock_guard lock(pad->mutex);
+        return pad->link == Bluetooth::LinkState::Ready && pad->connected && !pad->asleep &&
+               pad->protocol.Pop(report, pad->input, MappedRemote::NowUs());
+    }
     const auto remote = At(slot);
     if (!remote) return false;
     {
@@ -228,6 +341,11 @@ void Manager::Queue(Remote& remote, Report report) {
 }
 
 void Manager::SendOutputReport(size_t slot, const uint8_t* report, size_t size) {
+    if (auto* pad = Mapped(slot)) {
+        std::lock_guard lock(pad->mutex);
+        if (pad->link == Bluetooth::LinkState::Ready) pad->protocol.Output(report, size);
+        return;
+    }
     const auto remote = At(slot);
     if (!remote || remote->phase != Phase::Linked || size == 0) return;
     remote->extensionState.ObserveOutput(report, size);
@@ -243,6 +361,17 @@ void Manager::SendOutputReport(size_t slot, const uint8_t* report, size_t size) 
 }
 
 void Manager::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
+    if (auto* pad = Mapped(slot)) {
+        std::lock_guard lock(pad->mutex);
+        pad->link = state;
+        if (state == Bluetooth::LinkState::Down) {
+            pad->protocol.Reset(pad->extension);
+            pad->wake = true;
+        } else if (state == Bluetooth::LinkState::Ready) {
+            RT_LOG(RT_TAG_HLE) << "Mapped Wii Remote connected to the game" << std::endl;
+        }
+        return;
+    }
     std::shared_ptr<Remote> remote;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -266,6 +395,7 @@ void Manager::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
 }
 
 void Manager::OnGuestDisconnect(size_t slot) {
+    if (Mapped(slot)) return Disconnect(slot);
     const auto remote = At(slot);
     if (!remote) return;
     RT_LOG(RT_TAG_HLE) << "Wii Remote " << (slot + 1) << " disconnected by the game" << std::endl;
@@ -428,7 +558,7 @@ void Manager::Enumerate() {
     bool anyRemote = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        fullSlots = std::all_of(m_slots.begin(), m_slots.end(), [](const auto& remote) { return remote != nullptr; });
+        fullSlots = std::all_of(m_slots.begin() + (Mapped(0) ? 1 : 0), m_slots.end(), [](const auto& remote) { return remote != nullptr; });
         anyRemote = !m_waiting.empty() ||
                     std::any_of(m_slots.begin(), m_slots.end(), [](const auto& remote) { return remote != nullptr; });
     }
@@ -543,7 +673,7 @@ void Manager::AssignWaiting() {
         size_t slot = Bluetooth::kRemoteSlots;
         const auto last = m_lastSlot.find(key);
         // A slot is free once the game has seen its previous remote go.
-        const auto free = [this](size_t i) { return !m_slots[i] && m_links[i] == Bluetooth::LinkState::Down; };
+        const auto free = [this](size_t i) { return !Mapped(i) && !m_slots[i] && m_links[i] == Bluetooth::LinkState::Down; };
         if (last != m_lastSlot.end() && free(last->second)) {
             slot = last->second;
         } else {
@@ -712,6 +842,16 @@ void Manager::DiscoveryLoop() {
 
 SlotInfo Manager::Slot(size_t slot) {
     SlotInfo info;
+    if (auto* pad = Mapped(slot)) {
+        std::lock_guard lock(pad->mutex);
+        info.attached = pad->connected;
+        info.asleep = pad->asleep;
+        info.link = pad->link;
+        info.model = "Mapped Wii Remote";
+        if (pad->extension == Extension::Nunchuk) info.extension = "Nunchuk";
+        if (pad->extension == Extension::Classic) info.extension = "Classic Controller";
+        return info;
+    }
     std::shared_ptr<Remote> remote;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -757,6 +897,12 @@ void Manager::StartPairing() {
 }
 
 void Manager::Disconnect(size_t slot) {
+    if (auto* pad = Mapped(slot)) {
+        std::lock_guard lock(pad->mutex);
+        pad->asleep = true;
+        pad->wake = false;
+        return;
+    }
     if (const auto remote = At(slot)) {
         PowerOff(remote);
     }
@@ -787,7 +933,48 @@ void ConfigureSdlHints(bool enabled) {
     }
 }
 
+void SampleGamepad() {
+    const auto& gamecube = RuntimeConfigFile::Get().gamecubeDevice;
+    if (gamecube && !gamecube->empty()) {
+        // apply the preference on connect, leaving later in-game changes alone
+        static SDL_JoystickID previous = 0;
+        const int index = GamepadIndex(*gamecube);
+        auto* pad = index < 0 ? nullptr : PADGetSDLGamepadForIndex(index);
+        const auto id = pad ? SDL_GetGamepadID(pad) : 0;
+        if (id && id != previous && PADGetIndexForPort(0) != index) PADSetPortForIndex(index, 0);
+        previous = id;
+    }
+    if (mapped) TheManager().Sample();
+}
+
+bool OwnsGamepad(uint32_t port) {
+    return mapped && mapped->exclusivePort == static_cast<int>(port);
+}
+
 void Initialize() {
+    const auto& config = RuntimeConfigFile::Get().virtualRemote;
+    auto type = config.find("extension");
+    if (type != config.end() && (type->second == "remote" || type->second == "nunchuk" || type->second == "classic")) {
+        const auto extension = type->second == "classic" ? Extension::Classic :
+                               type->second == "nunchuk" ? Extension::Nunchuk : Extension::None;
+        mapped = std::make_unique<MappedRemote>(extension);
+        for (const auto& [key, sources] : config) {
+            if (key == "extension") continue;
+            if (key == "device_id") { mapped->deviceId = sources; continue; }
+            if (key == "exclusive") { mapped->exclusive = sources == "true"; continue; }
+            if (key == "device") { mapped->device = sources; continue; }
+            const auto comma = sources.find(',');
+            auto button = [](std::string_view name) {
+                const auto* entry = ControllerNames::FindNativeButton(name);
+                return entry ? entry->nativeButton : uint32_t(PAD_NATIVE_BUTTON_INVALID);
+            };
+            const std::string_view names(sources);
+            mapped->bindings[key] = {button(names.substr(0, comma)),
+                                     button(comma == std::string::npos ? "" : names.substr(comma + 1))};
+            mapped->pointer |= key.starts_with("point_");
+        }
+    }
+    SampleGamepad();
     if (g_enabled) {
         TheManager().Start();
     }

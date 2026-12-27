@@ -111,6 +111,8 @@ struct RuntimeUserConfig {
     std::optional<int32_t> motionTrickSensitivity;
     std::optional<int32_t> muteHotkey;
     std::map<std::string, std::string> controllerExpressions;
+    std::map<std::string, std::string> virtualRemote;
+    std::optional<std::string> gamecubeDevice;
 };
 
 namespace RuntimeConfigFile {
@@ -421,6 +423,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
             FindConfigValue<std::string>(document, "controller", buttonKeys[index]);
     }
 
+    config.gamecubeDevice = FindConfigValue<std::string>(document, "controller", "gc_device_id_1");
     config.rumbleEnabled = FindConfigValue<bool>(document, "controller", "rumble");
     config.motionTrick = FindConfigValue<bool>(document, "controller", "motion_trick");
     if (const auto value = FindConfigInt(document, "controller", "motion_trick_sensitivity"); value && *value >= 1 && *value <= 5) {
@@ -433,6 +436,10 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     if (const auto* section = document.contains("controller") ? &document.at("controller") : nullptr;
         section != nullptr && section->is_table()) {
         for (const auto& [key, value] : section->as_table()) {
+            if (key.starts_with("wii_") && key.ends_with("_1") && key.size() > 6 && value.is_string()) {
+                config.virtualRemote[key.substr(4, key.size() - 6)] = value.as_string();
+                continue;
+            }
             if (key.rfind("expr_", 0) == 0 && value.is_string()) {
                 config.controllerExpressions[key] = value.as_string();
                 continue;

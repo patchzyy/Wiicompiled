@@ -75,6 +75,8 @@ public static class SdkMatcher
         possible.UnionWith(starts);
         var candidates = new List<Candidate>();
         var contextual = new HashSet<Symbol>();
+        var locate = new List<uint>();
+        var hasRso = rels.Any(image => image.Module.IsRso);
         foreach (var section in sections)
         {
             var words = SignatureCode.Words(section.Data.Span);
@@ -82,6 +84,9 @@ public static class SdkMatcher
             for (var i = words.Length - 1; i >= 0; i--)
             {
                 var pc = section.VirtualAddress + (uint)i * 4;
+                if (hasRso && dol.MemoryRange.Contains(pc) && frames.Contains(pc) && starts.Contains(pc) &&
+                    IsRsoLocate(words.AsSpan(i)))
+                    locate.Add(pc);
                 if (words[i] != 0 && possible.Contains(pc) && lengths.Length != 0)
                 {
                     var size = Math.Min(end - i, lengths[^1]);
@@ -104,10 +109,38 @@ public static class SdkMatcher
             }
         }
 
+        if (hasRso)
+        {
+            if (locate.Count != 1)
+                throw new InvalidDataException($"Expected one RSO object loader in the DOL, found {locate.Count}.");
+            symbols[locate[0]] = "RSOLocateObject";
+        }
+
         foreach (var symbol in Resolve(candidates, Unambiguous(contextual)))
             symbols.TryAdd(symbol.Address, symbol.Name);
         return starts.Concat(pointers).Concat(symbols.Keys).Distinct().Order()
             .Select(address => $"{address:x8} {symbols.GetValueOrDefault(address) ?? $"0x{address:x8}"}");
+    }
+
+    // the sdk rebases eight tables and three entry points on the object in r3.
+    // the similar sel initializer has no module entry points.
+    internal static bool IsRsoLocate(ReadOnlySpan<uint> words)
+    {
+        const uint tables = (1u << 3) | (1u << 4) | (1u << 12) | (1u << 14) |
+            (1u << 16) | (1u << 18) | (1u << 19) | (1u << 21);
+        const uint entries = (1u << 9) | (1u << 10) | (1u << 11);
+        uint loads = 0, stores = 0;
+        var bss = false;
+        foreach (var op in words[..Math.Min(words.Length, 128)])
+        {
+            if (op == 0x4E800020) break;
+            if ((op & 0xFC1FFFFF) == 0x98030023) bss = true;
+            if ((op & 0x001F0003) != 0x00030000 || (ushort)op > 0x54) continue;
+            var bit = 1u << ((ushort)op / 4);
+            if (op >> 26 == 32) loads |= bit;
+            if (op >> 26 == 36) stores |= bit;
+        }
+        return bss && (loads & stores & (tables | entries)) == (tables | entries);
     }
 
     private static Candidate? Match(DolFile dol, IReadOnlyList<RelImage> rels,

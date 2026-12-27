@@ -3,6 +3,7 @@
 #include "game_hooks.h"
 #include "settings_overlay.h"
 #include "steam_input_layout.h"
+#include "wiimote_host.h"
 #include "runtime_config.h"
 #include "gx_worker.h"
 #include "nand_commit.h"
@@ -237,4 +238,5 @@ inline void DeferAuroraFrameBegin() {
 inline void UpdateAuroraAndProcessEvents() {
     PerfStats::WaitScope events{PerfStats::WaitSite::Events};
     ProcessAuroraEvents(aurora_update());
+    Wiimote::SampleGamepad();
 }

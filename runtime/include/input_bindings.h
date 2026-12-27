@@ -9,7 +9,11 @@
 
 #include <dolphin/pad.h>
 
+struct SDL_Gamepad;
+
 namespace InputBindings {
+
+float ReadNative(SDL_Gamepad* gamepad, uint32_t button) noexcept;
 
 // The controls an expression can drive, in Dolphin's own naming so an
 // imported config maps across without translation.

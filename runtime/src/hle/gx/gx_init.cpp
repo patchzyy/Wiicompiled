@@ -8,6 +8,7 @@
 
 // Forward declarations for HLE functions used by GXInit
 extern "C" void __GX__FifoInit();
+extern "C" void GX__SetArray(uint32_t attr, uint32_t base, uint32_t stride);
 extern "C" void __GX__PEInit();
 extern "C" void __GX__SetTmemConfig(uint32_t mode);
 extern "C" void GX__InitFifoBase(uint32_t fa, uint32_t ba, uint32_t s);
@@ -33,6 +34,10 @@ extern "C" uint32_t GX__Init(uint32_t fifoBase, uint32_t fifoSize)
     constexpr uint32_t kGXDataSize = 0x600u;
 
     GXInit(GuestToHostPtr(fifoBase, fifoSize), fifoSize);
+    g_hleGxState.ResetForInit();
+    for (uint32_t attr = GX_VA_POS; attr <= GX_LIGHT_ARRAY; ++attr) {
+        GX__SetArray(attr, kGXDataAddr, 0);
+    }
     GxInterrupts::Init();
     g_alphaCompareValid = true;
     InvalidateTexObjLoads();
@@ -95,7 +100,18 @@ PPC_NATIVE_OVERRIDE(GXInit, GX__Init, uint32_t, (uint32_t fifoBase, uint32_t fif
 // FIFO Management
 // ============================================================================
 
-extern "C" void GX__InitFifoBase(uint32_t fa, uint32_t ba, uint32_t s) { GXInitFifoBase((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj)), GuestToHostPtr(ba, s), s); }
+extern "C" void GX__InitFifoBase(uint32_t fa, uint32_t base, uint32_t size) {
+    // the sdk exposes guest addresses even when the host uses a different fifo
+    Memory::Write32(fa, base);
+    Memory::Write32(fa + 4, base + size - 4);
+    Memory::Write32(fa + 8, size);
+    Memory::Write32(fa + 0x0c, size - 0x4000);
+    Memory::Write32(fa + 0x10, (size >> 1) & ~31u);
+    Memory::Write32(fa + 0x14, base);
+    Memory::Write32(fa + 0x18, base);
+    Memory::Write32(fa + 0x1c, 0);
+    GXInitFifoBase(static_cast<GXFifoObj*>(GuestToHostPtr(fa, sizeof(GXFifoObj))), GuestToHostPtr(base, size), size);
+}
 
 extern "C" void GX__SetCPUFifo(uint32_t fa) { GX_SYNC_INLINE(); GXSetCPUFifo((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj))); }
 PPC_NATIVE_OVERRIDE_VOID(GXSetCPUFifo, GX__SetCPUFifo, (uint32_t fa), (fa));
@@ -106,8 +122,18 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetGPFifo, GX__SetGPFifo, (uint32_t fa), (fa));
 extern "C" void __GX__SaveFifo(uint32_t fa) { GX_SYNC_INLINE(); GXSaveCPUFifo((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj))); }
 PPC_NATIVE_OVERRIDE_VOID(__GXSaveFifo, __GX__SaveFifo, (uint32_t fa), (fa));
 
-extern "C" void GX__GetCPUFifo(uint32_t fa) { GX_SYNC_INLINE(); auto* d=(GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj)); auto* s=GXGetCPUFifo(); if(d&&s) std::memcpy(d,s,sizeof(GXFifoObj)); }
-PPC_NATIVE_OVERRIDE_VOID(GXGetCPUFifo, GX__GetCPUFifo, (uint32_t fa), (fa));
+extern "C" uint32_t GX__GetCPUFifo(uint32_t fa) {
+    GX_SYNC_INLINE();
+    auto* fifo = GXGetCPUFifo();
+    if (!fifo) return 0;
+    // gxgetcpufifo copies the nine sdk words, excluding opaque object padding
+    constexpr size_t stateBytes = 0x24;
+    auto* dest = GuestToHostPtr(fa, stateBytes);
+    if (!dest) return 0;
+    std::memmove(dest, fifo, stateBytes);
+    return 1;
+}
+PPC_NATIVE_OVERRIDE(GXGetCPUFifo, GX__GetCPUFifo, uint32_t, (uint32_t fa), (fa));
 
 extern "C" void __GX__FifoInit()
 {

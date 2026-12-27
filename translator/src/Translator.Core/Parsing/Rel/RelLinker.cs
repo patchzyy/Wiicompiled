@@ -45,8 +45,6 @@ public static class RelLinker
         foreach (var relocation in image.Module.ReadRelocations())
         {
             var offset = image.Module.Sections[relocation.Section].FileOffset + relocation.Offset;
-            var place = image.BaseAddress + offset;
-            var word = image.Data.AsSpan(checked((int)offset));
 
             // module 0 is the dol, whose relocations carry the whole address
             var target = relocation.Addend;
@@ -60,49 +58,56 @@ public static class RelLinker
                     target += module.BaseAddress + section.FileOffset;
             }
 
-            switch (relocation.Type)
-            {
-                case RelocationType.R_PPC_ADDR32:
-                    BinaryPrimitives.WriteUInt32BigEndian(word, target);
-                    break;
-                case RelocationType.R_PPC_ADDR16:
-                case RelocationType.R_PPC_ADDR16_LO:
-                    BinaryPrimitives.WriteUInt16BigEndian(word, (ushort)target);
-                    break;
-                case RelocationType.R_PPC_ADDR16_HI:
-                    BinaryPrimitives.WriteUInt16BigEndian(word, (ushort)(target >> 16));
-                    break;
-                case RelocationType.R_PPC_ADDR16_HA:
-                    BinaryPrimitives.WriteUInt16BigEndian(word, (ushort)((target + 0x8000) >> 16));
-                    break;
-                case RelocationType.R_PPC_ADDR24:
-                    WriteField(word, 0x03FFFFFC, target);
-                    break;
-                case RelocationType.R_PPC_ADDR14:
-                case RelocationType.R_PPC_ADDR14_BRTAKEN:
-                case RelocationType.R_PPC_ADDR14_BRNTAKEN:
-                    WriteField(word, 0x0000FFFC, target);
-                    break;
-                case RelocationType.R_PPC_REL24:
-                    WriteField(word, 0x03FFFFFC, Displacement(0x02000000));
-                    break;
-                case RelocationType.R_PPC_REL14:
-                case RelocationType.R_PPC_REL14_BRTAKEN:
-                case RelocationType.R_PPC_REL14_BRNTAKEN:
-                    WriteField(word, 0x0000FFFC, Displacement(0x8000));
-                    break;
-                default:
-                    throw new NotSupportedException($"{image.Module.Name} has unknown relocation type {relocation.Type} at 0x{place:X8}.");
-            }
+            Patch(image, offset, relocation.Type, target);
+        }
+    }
 
-            uint Displacement(int reach)
-            {
-                var distance = (int)(target - place);
-                return distance >= -reach && distance < reach
-                    ? (uint)distance
-                    : throw new InvalidDataException(
-                        $"{image.Module.Name}: the branch at 0x{place:X8} cannot reach 0x{target:X8}. The project's modules take up too much room.");
-            }
+    internal static void Patch(RelImage image, uint offset, RelocationType type, uint target)
+    {
+        var place = image.BaseAddress + offset;
+        var word = image.Data.AsSpan(checked((int)offset));
+        switch (type)
+        {
+            case RelocationType.R_PPC_ADDR32:
+                BinaryPrimitives.WriteUInt32BigEndian(word, target);
+                break;
+            case RelocationType.R_PPC_ADDR16:
+            case RelocationType.R_PPC_ADDR16_LO:
+                BinaryPrimitives.WriteUInt16BigEndian(word, (ushort)target);
+                break;
+            case RelocationType.R_PPC_ADDR16_HI:
+                BinaryPrimitives.WriteUInt16BigEndian(word, (ushort)(target >> 16));
+                break;
+            case RelocationType.R_PPC_ADDR16_HA:
+                BinaryPrimitives.WriteUInt16BigEndian(word, (ushort)((target + 0x8000) >> 16));
+                break;
+            case RelocationType.R_PPC_ADDR24:
+                WriteField(word, 0x03FFFFFC, target);
+                break;
+            case RelocationType.R_PPC_ADDR14:
+            case RelocationType.R_PPC_ADDR14_BRTAKEN:
+            case RelocationType.R_PPC_ADDR14_BRNTAKEN:
+                WriteField(word, 0x0000FFFC, target);
+                break;
+            case RelocationType.R_PPC_REL24:
+                WriteField(word, 0x03FFFFFC, Displacement(0x02000000));
+                break;
+            case RelocationType.R_PPC_REL14:
+            case RelocationType.R_PPC_REL14_BRTAKEN:
+            case RelocationType.R_PPC_REL14_BRNTAKEN:
+                WriteField(word, 0x0000FFFC, Displacement(0x8000));
+                break;
+            default:
+                throw new NotSupportedException($"{image.Module.Name} has unknown relocation type {type} at 0x{place:X8}.");
+        }
+
+        uint Displacement(int reach)
+        {
+            var distance = (int)(target - place);
+            return distance >= -reach && distance < reach
+                ? (uint)distance
+                : throw new InvalidDataException(
+                    $"{image.Module.Name}: the branch at 0x{place:X8} cannot reach 0x{target:X8}. The project's modules take up too much room.");
         }
     }
 

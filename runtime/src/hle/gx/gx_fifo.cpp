@@ -19,6 +19,22 @@ bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, ui
 void write_raw_draw_data(const uint8_t* data, uint32_t length);
 }
 
+void HleGxState::ResetForInit() {
+    // keep the generation distinct from any cached display list layout
+    const auto nextGeneration = vtxStateGeneration + 1;
+    *this = {};
+    vtxStateGeneration = nextGeneration;
+    vtxDesc[GX_VA_POS] = GX_DIRECT;
+    for (auto& table : vtxAttrFmt) {
+        table[GX_VA_POS] = {GX_POS_XYZ, GX_F32, 0};
+        table[GX_VA_NRM] = {GX_NRM_XYZ, GX_F32, 0};
+        table[GX_VA_CLR0] = table[GX_VA_CLR1] = {GX_CLR_RGBA, GX_RGBA8, 0};
+        for (int i = GX_VA_TEX0; i <= GX_VA_TEX7; ++i) {
+            table[i] = {GX_TEX_ST, GX_F32, 0};
+        }
+    }
+}
+
 void HleGxState::ResetVertex() {
     currentAttr = NextEnabledAttr(GX_VA_PNMTXIDX - 1);
     currentComp = 0;

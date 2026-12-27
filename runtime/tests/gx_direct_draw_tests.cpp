@@ -90,6 +90,37 @@ protected:
     }
 };
 
+TEST_F(RuntimeDirectDrawTest, ReinitRestoresAllVertexFormatsAndDropsPartialDraws) {
+    auto& g = g_hleGxState;
+    position(GX_POS_XYZ, GX_S16, 8);
+    g.vtxDesc[GX_VA_CLR0] = g.vtxDesc[GX_VA_TEX0] = GX_DIRECT;
+    g.vtxAttrFmt[0][GX_VA_CLR0] = {GX_CLR_RGBA, GX_RGBA8, 0};
+    g.vtxAttrFmt[0][GX_VA_TEX0] = {GX_TEX_ST, GX_S16, 13};
+    begin(4);
+    ASSERT_EQ(g.fifoDirectBytesRemaining, 56u);
+    const auto generation = g.vtxStateGeneration;
+    GXInit(nullptr, 0);
+    g.ResetForInit();
+    EXPECT_NE(g.vtxStateGeneration, generation);
+    EXPECT_FALSE(g.inBegin);
+    EXPECT_EQ(g.fifoDirectBytesRemaining, 0u);
+    EXPECT_EQ(g.vtxDesc[GX_VA_POS], GX_DIRECT);
+    EXPECT_EQ(g.vtxDesc[GX_VA_TEX0], GX_NONE);
+    for (const auto& table : g.vtxAttrFmt) {
+        EXPECT_EQ(table[GX_VA_NRM].cnt, GX_NRM_XYZ);
+        EXPECT_EQ(table[GX_VA_CLR1].type, GX_RGBA8);
+        EXPECT_EQ(table[GX_VA_TEX7].cnt, GX_TEX_ST);
+    }
+    g.vtxDesc[GX_VA_CLR0] = g.vtxDesc[GX_VA_TEX0] = GX_DIRECT;
+    begin(4);
+    ASSERT_EQ(g.fifoDirectBytesRemaining, 96u);
+    std::vector<u8> quad(96);
+    for (size_t i = 8; i < quad.size(); i += 24) BigEndian::WriteFloat32(quad.data() + i, -1.0f);
+    write(quad, 4);
+    EXPECT_FALSE(g.inBegin);
+    EXPECT_EQ(g.fifoByteCount, 0u);
+}
+
 TEST_F(RuntimeDirectDrawTest, DirectNumericPayloadMatchesIncrementalForEveryWriteWidth) {
     for (GXCompType type : {GX_U8, GX_S8, GX_U16, GX_S16, GX_F32}) {
         for (GXCompCnt cnt : {GX_POS_XY, GX_POS_XYZ}) {

@@ -34,6 +34,15 @@ bool SetsOffset(const std::string& original, const char* message) {
 } // namespace
 
 int main() {
+    {
+        std::istringstream input("[controller]\nwii_extension_1='nunchuk'\nwii_a_1='east,south'\n"
+                                 "wii_point_left_1='left_stick_left'\nwii_b_1=45\nwii_b_2='west'\n"
+                                 "gc_device_id_1='pad'\na_1='north'\nwii_remotes=true\n");
+        const auto config = RuntimeConfigFile::ParseConfig(input);
+        if (!Require(config.gamecubeDevice == "pad" && config.virtualRemote.size() == 3 && config.virtualRemote.at("extension") == "nunchuk" &&
+                     config.virtualRemote.at("a") == "east,south" && config.virtualRemote.at("point_left") == "left_stick_left" &&
+                     config.controllerPortButtons[0][0] == "north", "virtual and gamecube bindings overlapped")) return 1;
+    }
     for (const auto* text : {"[paths]\ndvd_root = \"D:\\Games\\DATA\"\n",
                              "[paths]\nnand_root = \"D:\\Games\\NAND\"\n",
 #if defined(_WIN32)

@@ -269,6 +269,7 @@ struct HleGxState {
     uint32_t fifoDirectBytesRemaining = 0;
     uint32_t fifoDirectVertexSize = 0;
 
+    void ResetForInit();
     void ResetVertex();
     void InvalidateVtxLayoutHash() noexcept {
         vtxLayoutHashDirty = true;

@@ -33,6 +33,8 @@ struct PairingInfo {
 void ConfigureSdlHints(bool enabled);
 // Starts device scanning when Wii Remotes are enabled.
 void Initialize();
+void SampleGamepad();
+bool OwnsGamepad(uint32_t port);
 // Powers the remotes off, like a console shutting down, and stops the threads.
 void Shutdown();
 
