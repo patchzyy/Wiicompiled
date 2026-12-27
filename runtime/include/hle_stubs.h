@@ -34,6 +34,7 @@ void Audio_HLE_Poll(CpuContext* ctx);
 void Audio_HLE_PollDeferred();
 bool OS_HLE_InterruptsEnabled() noexcept;
 extern "C" void OS_HLE_ProcessAlarmsDeferred(int maxToProcess);
+void OS_HLE_RescheduleAfterWait();
 extern "C" void OS_HLE_BeginDeferredGuestCallbacks();
 extern "C" void OS_HLE_EndDeferredGuestCallbacks();
 

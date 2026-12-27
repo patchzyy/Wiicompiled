@@ -101,7 +101,7 @@ public sealed class PollLoops
             {
                 if (LoopBody(cfg, latch.Label, header, EffectOf, out var effect) is not { } labels) continue;
                 var body = function.Blocks.Where(block => labels.Contains(block.Label)).ToArray();
-                if (IsClockRead(body) || CarriesRegister(function, body, header) || CarriesStackSlot(body))
+                if (IsClockRead(body) || CarriesRegister(function, body, header) || CarriesStackSlot(body, header))
                     continue;
 
                 result = InsertOnEdge(result, latch.Label, header,
@@ -161,11 +161,15 @@ public sealed class PollLoops
     }
 
     /// <summary>Whether an iteration may read a stack slot that an earlier one wrote.</summary>
-    private static bool CarriesStackSlot(IReadOnlyList<IrBasicBlock> body)
+    private static bool CarriesStackSlot(IReadOnlyList<IrBasicBlock> body, string header)
     {
         var stores = body.SelectMany(static block => block.Instructions).OfType<IrStore>().ToArray();
         if (stores.Length == 0) return false;
 
+        // the header runs before every other block on each iteration. a spill there
+        // is available after an exit check, unlike a store on just one branch.
+        var headerStores = body.Single(block => block.Label == header).Instructions.OfType<IrStore>()
+            .Select(static store => (store.Address.Offset, store.SizeBytes)).ToHashSet();
         foreach (var block in body)
         {
             var written = new HashSet<(int Offset, int Size)>();
@@ -175,6 +179,7 @@ public sealed class PollLoops
                     written.Add((store.Address.Offset, store.SizeBytes));
                 else if (instruction is IrLoad load && IsStackSlot(load.Address) &&
                          !written.Contains((load.Address.Offset, load.SizeBytes)) &&
+                         (block.Label == header || !headerStores.Contains((load.Address.Offset, load.SizeBytes))) &&
                          stores.Any(other => other.Address.Offset < load.Address.Offset + load.SizeBytes &&
                                              load.Address.Offset < other.Address.Offset + other.SizeBytes))
                     return true;

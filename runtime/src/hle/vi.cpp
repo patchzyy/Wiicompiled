@@ -531,6 +531,8 @@ void HoldUntil(Clock::time_point deadline) {
             // the wait are all delivered at once when the guest next reaches
             // idle, which the guest observes as AI slack jitter.
             Audio_HLE_PollDeferred();
+            // the frame is sealed. let the sound thread run before the next dma block.
+            OS_HLE_RescheduleAfterWait();
             continue;
         }
         SleepPreciselyUntil(deadline, true, kFinalSpinWindow);

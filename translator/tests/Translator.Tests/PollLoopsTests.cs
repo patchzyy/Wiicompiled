@@ -145,6 +145,32 @@ public sealed class PollLoopsTests
     }
 
     [Fact]
+    public void RetraceCountSpilledInTheHeaderCanBeReadAfterAnExitCheck()
+    {
+        var function = Service(out var count, (Entry,
+        [
+            0x9421FFE0, // stwu r1, -32(r1)
+            0x480000FD, // loop: bl callee
+            0x90610008, // stw r3, 8(r1)
+            0x801F000C, // lwz r0, 12(r31)
+            0x80610008, // lwz r3, 8(r1)
+            0x7C030040, // cmplw r3, r0
+            0x41800018, // blt done
+            0x807F000C, // lwz r3, 12(r31)
+            0x80010008, // lwz r0, 8(r1)
+            0x7C030050, // subf r0, r3, r0
+            0x7C00F040, // cmplw r0, r30
+            0x4180FFD8, // blt loop
+            0x38210020, // done: addi r1, r1, 32
+            0x4E800020  // blr
+        ]), (Callee, [0x4E800020]));
+
+        Assert.Equal(1, count);
+        Assert.Equal(1, Mode(function!));
+        Validate(function!);
+    }
+
+    [Fact]
     public void LoopThatReadsTheClockMayNotIdle()
     {
         var function = Service(out var count, (Entry,
@@ -201,6 +227,16 @@ public sealed class PollLoopsTests
             0x80840000, // loop: lwz r4, 0(r4)
             0x2C040000, // cmpwi r4, 0
             0x4082FFF8, // bne loop
+            0x4E800020] },
+        { "conditional stack write", [
+            0x3C808040, // lis r4, 0x8040
+            0x80040000, // loop: lwz r0, 0(r4)
+            0x2C000000, // cmpwi r0, 0
+            0x41820008, // beq check
+            0x90010008, // stw r0, 8(r1)
+            0x80A10008, // check: lwz r5, 8(r1)
+            0x2C050000, // cmpwi r5, 0
+            0x4182FFE8, // beq loop
             0x4E800020] },
         { "counter on the stack", [
             0x3C808040, // lis r4, 0x8040

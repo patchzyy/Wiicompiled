@@ -15,6 +15,7 @@
 #include "hle/net/network.h"
 #include "game_info.h"
 #include "os_internal.h"
+#include "fiber_manager.h"
 #include "guest_function_imports.h"
 
 // ============================================================================
@@ -395,6 +396,24 @@ extern "C" void OS_HLE_ProcessAlarmsDeferred(int maxToProcess)
         throw;
     }
     DecrementSchedulerDisableCount();
+}
+
+void OS_HLE_RescheduleAfterWait()
+{
+    if (!OS_HLE_InterruptsEnabled() || !Fiber::GuestFiberManager::IsInitialized() ||
+        !IsGuestSymbolKnown(kSchedulerIdleFlagAddr) || !IsGuestSymbolKnown(kSchedulerPendingFlagAddr) ||
+        !IsGuestSymbolKnown(kSchedulerReschedCounterAddr) || !IsGuestSymbolKnown(kThreadQueueArrayAddr)) {
+        return;
+    }
+
+    const auto thread = Fiber::GuestFiberManager::GetCurrentGuestThread();
+    if (!thread || thread != ::Memory::Read32(kOSRunningContextAddr) ||
+        ::Memory::Read16(thread + kThreadStateOffset) != kThreadStateRunning) {
+        return;
+    }
+
+    GuestInterruptCallbackContext interrupt;
+    RunDeferredReschedule(interrupt.get());
 }
 
 // the translator calls this on the back edge of guest loops that only poll. on a console an interrupt
