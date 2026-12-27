@@ -47,7 +47,97 @@ void FullIr(uint8_t* out, const uint8_t* ir) {
     out[8] = (ir[2] & 15) * 17;
 }
 
+bool HasIr(uint8_t mode) {
+    return mode == 0x33 || mode == 0x36 || mode == 0x37 || mode == 0x3E || mode == 0x3F;
+}
+
+void WriteIr(std::vector<uint8_t>& report, IrPointer pointer) {
+    std::array<uint8_t, 12> dots;
+    dots.fill(0xFF);
+    if (pointer.x >= 0) {
+        for (int i = 0; i < 2; ++i) {
+            const int light = pointer.x + (i ? 84 : -84);
+            dots[i*3] = static_cast<uint8_t>(light);
+            dots[i*3+1] = static_cast<uint8_t>(pointer.y);
+            dots[i*3+2] = static_cast<uint8_t>(((pointer.y >> 8) << 6) | ((light >> 8) << 4) | 3);
+        }
+    }
+
+    switch (report[0]) {
+    case 0x33:
+        std::copy(dots.begin(), dots.end(), report.begin() + 6);
+        break;
+    case 0x36:
+    case 0x37:
+        BasicIr(report.data() + (report[0] == 0x36 ? 3 : 6), dots.data());
+        break;
+    case 0x3E:
+    case 0x3F:
+        std::fill_n(report.begin() + 4, 18, 0xFF);
+        if (report[0] == 0x3E) {
+            FullIr(report.data() + 4, dots.data());
+            FullIr(report.data() + 13, dots.data() + 3);
+        }
+        break;
+    }
+}
+
 } // namespace VirtualDetail
+
+IrPointer IrPointer::FromSurface(float x, float y, uint32_t width, uint32_t height, float aspect) {
+    if (!width || !height || !(aspect > 0)) return {};
+    // match aurora's pixel rounding and centered presentation, including odd-sized borders
+    auto fit = [](double pixels, uint32_t limit) {
+        return static_cast<uint32_t>(std::clamp(std::round(pixels), 1., static_cast<double>(limit)));
+    };
+    const auto h = fit(static_cast<double>(width) / aspect, height);
+    const auto w = h == height ? fit(static_cast<double>(height) * aspect, width) : width;
+    x -= (width - w) / 2;
+    y -= (height - h) / 2;
+    if (!(x >= 0 && x < w && y >= 0 && y < h)) return {};
+    return FromScreen(2 * x / w - 1, 2 * y / h - 1);
+}
+
+bool ReportChanges::Accept(const std::vector<uint8_t>& first, const std::vector<uint8_t>& second) {
+    if (first == m_last && second == m_lastSecond) return false;
+    m_last = first;
+    m_lastSecond = second;
+    m_pending = !second.empty();
+    return true;
+}
+
+bool ReportChanges::PopPending(std::vector<uint8_t>& report) {
+    if (!m_pending) return false;
+    m_pending = false;
+    report = m_lastSecond;
+    return true;
+}
+
+uint8_t MouseIrReports::ReportFlags(uint8_t mode, uint8_t flags) {
+    // a stationary remote can't detect mouse movement. request a stream, then filter it for the game.
+    *this = {};
+    m_changesOnly = VirtualDetail::HasIr(mode) && !(flags & 4);
+    return m_changesOnly ? flags | 4 : flags;
+}
+
+bool MouseIrReports::Apply(std::vector<uint8_t>& report, IrPointer pointer) {
+    if (report.empty() || !VirtualDetail::HasIr(report[0]) || report.size() < (report[0] == 0x33 ? 18 : 22))
+        return true;
+    VirtualDetail::WriteIr(report, pointer);
+    if (!m_changesOnly) return true;
+    if (report[0] == 0x3E || report[0] == 0x3F) {
+        // either half can change. publish the pair together, including the unchanged half.
+        if (m_first.empty() || m_first[0] == report[0]) {
+            m_first = report;
+            return false;
+        }
+        const bool changed = m_changes.Accept(m_first, report);
+        report.swap(m_first);
+        m_first.clear();
+        return changed;
+    }
+    return m_changes.Accept(report);
+}
 
 void VirtualRemote::Reset(Extension extension) {
     using namespace VirtualDetail;
@@ -81,7 +171,7 @@ void VirtualRemote::Output(const uint8_t* data, size_t size) {
         m_mode = data[2];
         m_continuous = (flags & 4) != 0;
         m_nextUs = 0;
-        m_last.clear();
+        m_changes = {};
         break;
     case 0x13:
     case 0x14: {
@@ -173,22 +263,17 @@ void VirtualRemote::Format(std::vector<uint8_t>& report, const RemoteInput& inpu
         report[2] |= (z & 12) << 3;
         report.push_back(input.accel[second ? 1 : 0]);
         report.resize(22, 0xFF);
-        const auto* dots = input.ir.data() + (second ? 6 : 0);
-        FullIr(report.data() + 4, dots);
-        FullIr(report.data() + 13, dots + 3);
+        WriteIr(report, input.pointer);
         m_mode ^= 1;
         return;
     }
     if (mode == 0x3D) report.resize(1);
     else if (mode & 1) report.insert(report.end(), input.accel.begin(), input.accel.end());
     if (mode == 0x30 || mode == 0x31) return;
-    if (mode == 0x33) {
-        report.insert(report.end(), input.ir.begin(), input.ir.end());
-        return;
-    }
-    if (mode == 0x36 || mode == 0x37) {
-        report.resize(report.size() + 10);
-        BasicIr(report.data() + report.size() - 10, input.ir.data());
+    if (HasIr(mode)) {
+        report.resize(report.size() + (mode == 0x33 ? 12 : 10));
+        WriteIr(report, input.pointer);
+        if (mode == 0x33) return;
     }
     const size_t offset = report.size();
     report.resize(mode == 0x32 ? 11 : 22, 0xFF);
@@ -210,11 +295,15 @@ bool VirtualRemote::Pop(std::vector<uint8_t>& report, const RemoteInput& input, 
     }
     if (nowUs < m_nextUs) return false;
     m_nextUs = nowUs + 10000;
+    if (m_changes.PopPending(report)) return true;
     Format(report, input);
     if (m_continuous) return true;
-    if (m_last == report) return false;
-    m_last = report;
-    return true;
+    if (report[0] == 0x3E || report[0] == 0x3F) {
+        std::vector<uint8_t> second;
+        Format(second, input);
+        return m_changes.Accept(report, second);
+    }
+    return m_changes.Accept(report);
 }
 
 } // namespace Wiimote

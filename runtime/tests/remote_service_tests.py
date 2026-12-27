@@ -76,8 +76,9 @@ def main(service, client):
         expect_line(lines, idle)
         host.stdin.write("launch\n")
         host.stdin.close()
-        time.sleep(0.1)
-        subprocess.run([client, "launcher-exit"], env=env, input="\n", text=True, check=True, timeout=5)
+        for _ in range(2):
+            time.sleep(0.1)
+            subprocess.run([client, "launcher-exit"], env=env, input="\n", text=True, check=True, timeout=5)
 
 
 if __name__ == "__main__":

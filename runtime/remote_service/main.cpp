@@ -202,6 +202,8 @@ class Service {
         connected = false;
         if (!playing) return;
         playing = false;
+        // a game can reboot after the launcher has closed
+        if (!launcher) launchUntil = Clock::now() + 3s;
 #if defined(_WIN32)
         timeEndPeriod(1);
 #endif

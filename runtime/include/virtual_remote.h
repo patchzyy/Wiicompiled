@@ -7,10 +7,44 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <initializer_list>
 #include <optional>
 #include <vector>
 
 namespace Wiimote {
+
+class ReportChanges {
+public:
+    ReportChanges() = default;
+    ReportChanges(std::initializer_list<uint8_t> initial) : m_last(initial) {}
+    bool Accept(const std::vector<uint8_t>& first, const std::vector<uint8_t>& second = {});
+    bool PopPending(std::vector<uint8_t>& report);
+
+private:
+    std::vector<uint8_t> m_last, m_lastSecond;
+    bool m_pending = false;
+};
+
+class MouseIrReports {
+public:
+    uint8_t ReportFlags(uint8_t mode, uint8_t flags);
+    bool Apply(std::vector<uint8_t>& report, IrPointer pointer);
+
+    template<class Read>
+    bool Pop(std::vector<uint8_t>& report, IrPointer pointer, Read read) {
+        if (m_changes.PopPending(report)) return true;
+        // drain up to one backend queue, even if the device keeps streaming
+        for (size_t i = 0; i < 32 && read(report); ++i) {
+            if (Apply(report, pointer)) return true;
+        }
+        return false;
+    }
+
+private:
+    bool m_changesOnly = false;
+    std::vector<uint8_t> m_first;
+    ReportChanges m_changes;
+};
 
 class VirtualRemote {
 public:
@@ -26,7 +60,7 @@ private:
     uint8_t m_mode = 0x30;
     bool m_continuous = false;
     uint64_t m_nextUs = 0;
-    std::vector<uint8_t> m_last{0x30, 0, 0};
+    ReportChanges m_changes{0x30, 0, 0};
     std::deque<std::vector<uint8_t>> m_replies;
     std::array<uint8_t, 0x1700> m_eeprom{};
     std::array<uint8_t, 256> m_speaker{}, m_camera{}, m_extension{};

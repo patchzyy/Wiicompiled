@@ -10,6 +10,7 @@
 #include "os_exit.h"
 #include "platform/host_platform.h"
 #include "ppc_runtime.h"
+#include "runtime_config.h"
 #include "runtime_log.h"
 #if defined(__linux__)
 #include "linux_graphics_retry.h"
@@ -20,9 +21,12 @@
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_stdinc.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -38,6 +42,24 @@ std::vector<std::string> g_launchArguments;
 #else
     std::_Exit(EXIT_SUCCESS);
 #endif
+}
+
+bool ReportRestart(const char* session, SDL_Process* process, int64_t started) noexcept {
+    try {
+        const auto pid = SDL_GetNumberProperty(SDL_GetProcessProperties(process), SDL_PROP_PROCESS_PID_NUMBER, 0);
+        if (pid <= 0) return false;
+        const auto root = RuntimeConfigFile::ApplicationDataDirectory();
+        const auto temporary = root / (std::string(session) + ".restart");
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        out << "{\"token\":\"" << session << "\",\"pid\":" << pid << ",\"started\":" << started << "}\n";
+        out.close();
+        if (!out) return false;
+        std::filesystem::rename(temporary, root / "wiiwizard-restart.json");
+        return true;
+    } catch (...) {
+        RT_LOGF(RT_TAG_OS, "Could not report the new game process to the launcher\n");
+    }
+    return false;
 }
 
 bool StartNewInstance() noexcept {
@@ -56,11 +78,12 @@ bool StartNewInstance() noexcept {
     }
     args.push_back(nullptr);
 
-    // Wheel Wizard sets this for the instance it launched and shows its own crash dialog once that
-    // one exits. Nothing watches the new instance, so it keeps the game's own dialog.
+    // only a launcher following the new instance can report its crashes
+    const char* session = std::getenv("WIICOMPILED_PLAY_SESSION");
+    const bool managed = session && std::strlen(session) == 32 && std::strspn(session, "0123456789abcdef") == 32;
     SDL_Environment* environment = SDL_CreateEnvironment(true);
     if (environment != nullptr) {
-        SDL_UnsetEnvironmentVariable(environment, "WIICOMPILED_NO_FATAL_POPUP");
+        if (!managed) SDL_UnsetEnvironmentVariable(environment, "WIICOMPILED_NO_FATAL_POPUP");
 #if defined(__linux__)
         if (SDL_GetEnvironmentVariable(environment, LinuxGraphicsRetry::Marker)) {
             SDL_UnsetEnvironmentVariable(environment, LinuxGraphicsRetry::Marker);
@@ -83,14 +106,23 @@ bool StartNewInstance() noexcept {
     if (environment != nullptr) {
         SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ENVIRONMENT_POINTER, environment);
     }
-    // Detached, so the new instance outlives this one.
-    SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true);
+    // background spawning can lose the child's pid across fork on macos
+    SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, !managed);
+    const auto started = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
     SDL_Process* process = SDL_CreateProcessWithProperties(props);
     SDL_DestroyProperties(props);
     SDL_DestroyEnvironment(environment);
     if (process == nullptr) {
         RT_LOGF(RT_TAG_OS, "Could not start the game again: %s\n", SDL_GetError());
         return false;
+    }
+    if (managed && !ReportRestart(session, process, started)) {
+        // retain the launcher lease if the new pid could not be published
+        int code = 1;
+        SDL_WaitProcess(process, true, &code);
+        SDL_DestroyProcess(process);
+        std::_Exit(code);
     }
     SDL_DestroyProcess(process);
     return true;

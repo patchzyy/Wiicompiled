@@ -10,6 +10,10 @@
 #include "wiimote_extension.h"
 
 #include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_keyboard.h>
+#include <SDL3/SDL_mouse.h>
+#include <SDL3/SDL_video.h>
+#include <aurora/aurora.h>
 
 #include <algorithm>
 #include <array>
@@ -25,16 +29,44 @@
 
 extern "C" bool PAD_HLE_RumbleEnabled();
 
+namespace aurora::window {
+bool get_present_aspect_ratio(float& aspect) noexcept;
+}
+
+namespace aurora::gamepad {
+bool get_mouse_pointer(float* x, float* y) noexcept;
+}
+
 namespace Wiimote {
 namespace HostDetail {
 
 using Clock = std::chrono::steady_clock;
 
 bool g_enabled = false;
+bool g_useMouse = false;
+std::atomic<IrPointer> g_mouse{};
 std::atomic<bool> g_autoPair{true};
 RemoteBackend* client = nullptr;
 
 RemoteBackend& Backend() { return client ? *client : PhysicalRemotes(); }
+
+IrPointer MousePointer() {
+    auto* window = aurora_get_window();
+    if (!window || InputBindings::InputBlocked() || SDL_GetMouseFocus() != window ||
+        SDL_GetKeyboardFocus() != window || SDL_GetWindowRelativeMouseMode(window) ||
+        (SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) return {};
+
+    float x, y, aspect;
+    // aurora's default pointer uses the source texture. a forced aspect overrides that fit.
+    if (!aurora::window::get_present_aspect_ratio(aspect)) {
+        return aurora::gamepad::get_mouse_pointer(&x, &y) ? IrPointer::FromScreen(x, y) : IrPointer{};
+    }
+    const auto size = aurora_get_window_size();
+    if (!size.width || !size.height) return {};
+    SDL_GetMouseState(&x, &y);
+    return IrPointer::FromSurface(x * size.native_fb_width / size.width, y * size.native_fb_height / size.height,
+                                  size.native_fb_width, size.native_fb_height, aspect);
+}
 
 // match duplicate models in sdl connection order, independent of aurora's map order
 int GamepadIndex(const std::string& id, const std::string& name = {}) {
@@ -81,13 +113,22 @@ struct MappedRemote {
             pressed |= v > 0.5f;
             return v < 0.12f ? 0.f : v;
         };
-        const auto next = MapRemoteInput(extension, value, pointer && !blocked, NowUs());
+        auto next = MapRemoteInput(extension, value, pointer && !blocked && !g_useMouse, NowUs());
+        if (g_useMouse && !blocked) next.pointer = g_mouse.load();
+        const bool mouseOnly = g_useMouse && !g_enabled && !pad && device.empty() && deviceId.empty();
+        if (mouseOnly && next.pointer.x >= 0) {
+            const auto buttons = SDL_GetMouseState(nullptr, nullptr);
+            if (buttons & SDL_BUTTON_LMASK) next.buttons |= 0x08;
+            if (buttons & SDL_BUTTON_RMASK) next.buttons |= 0x04;
+            pressed = next.buttons != 0;
+        }
+        const bool present = pad || mouseOnly;
         std::lock_guard lock(mutex);
-        if (pad && (!connected || (pressed && !held && asleep))) {
+        if (present && (!connected || (pressed && !held && asleep))) {
             asleep = false;
             wake = true;
         }
-        connected = pad != nullptr;
+        connected = present;
         held = pressed;
         input = next;
     }
@@ -99,6 +140,7 @@ struct MappedRemote {
     Extension extension;
     std::string device, deviceId;
     bool exclusive = false;
+    bool preferPad = false;
     std::atomic<bool> reserved{false};
     std::atomic<bool> active{false};
     std::atomic<int> exclusivePort{-1};
@@ -128,7 +170,9 @@ public:
     const char* DeviceName(size_t slot) const override;
 
 private:
+    bool ReadPhysical(size_t slot, std::vector<uint8_t>& report);
     std::array<ExtensionState, Bluetooth::kRemoteSlots> m_extensions{};
+    MouseIrReports m_mouseReports;
 };
 
 void SampleMapped() {
@@ -144,7 +188,7 @@ void SampleMapped() {
     if (mapped->link == Bluetooth::LinkState::Down && mapped->connected != mapped->active) {
         // reserve before checking so the standalone scanner can't claim the slot in between
         mapped->reserved = mapped->connected;
-        if (mapped->connected && Backend().Slot(0).attached) {
+        if (mapped->connected && !mapped->preferPad && Backend().Slot(0).attached) {
             mapped->reserved = false;
         } else {
             mapped->active = mapped->connected;
@@ -178,7 +222,14 @@ bool GameHost::PopInputReport(size_t slot, std::vector<uint8_t>& report) {
         return pad->link == Bluetooth::LinkState::Ready && pad->connected && !pad->asleep &&
                pad->protocol.Pop(report, pad->input, MappedRemote::NowUs());
     }
-    if (slot >= m_extensions.size() || !Backend().PopInputReport(slot, report)) return false;
+    if (slot >= m_extensions.size()) return false;
+    if (slot != 0 || !g_useMouse) return ReadPhysical(slot, report);
+    auto read = [this](std::vector<uint8_t>& next) { return ReadPhysical(0, next); };
+    return m_mouseReports.Pop(report, InputBindings::InputBlocked() ? IrPointer{} : g_mouse.load(), read);
+}
+
+bool GameHost::ReadPhysical(size_t slot, std::vector<uint8_t>& report) {
+    if (!Backend().PopInputReport(slot, report)) return false;
     auto& extension = m_extensions[slot];
     extension.ObserveInput(report.data(), report.size());
     if (InputBindings::InputBlocked()) {
@@ -200,6 +251,11 @@ void GameHost::SendOutputReport(size_t slot, const uint8_t* report, size_t size)
     }
     if (slot >= m_extensions.size() || size == 0) return;
     m_extensions[slot].ObserveOutput(report, size);
+    if (slot == 0 && g_useMouse && size >= 3 && report[0] == 0x12) {
+        std::vector<uint8_t> mode(report, report + size);
+        mode[1] = m_mouseReports.ReportFlags(mode[2], mode[1]);
+        return Backend().SendOutputReport(slot, mode.data(), size);
+    }
     Backend().SendOutputReport(slot, report, size);
 }
 
@@ -220,7 +276,10 @@ void GameHost::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
             return;
         }
     }
-    if (state == Bluetooth::LinkState::Down) m_extensions[slot] = {};
+    if (state == Bluetooth::LinkState::Down) {
+        m_extensions[slot] = {};
+        if (slot == 0) m_mouseReports = {};
+    }
     Backend().OnLinkStateChanged(slot, state);
 }
 
@@ -257,6 +316,7 @@ void ConfigureSdlHints(bool enabled) {
 }
 
 void SampleGamepad() {
+    if (g_useMouse) g_mouse = MousePointer();
     g_autoPair = RuntimeConfigFile::WiiAutoPairEnabled();
     const auto& gamecube = RuntimeConfigFile::Get().gamecubeDevice;
     if (gamecube && !gamecube->empty()) {
@@ -277,13 +337,17 @@ bool OwnsGamepad(uint32_t port) {
 
 void Initialize() {
     const auto& config = RuntimeConfigFile::Get().virtualRemote;
+    const auto pointer = config.find("pointer");
+    g_useMouse = pointer != config.end() && pointer->second == "mouse";
     auto type = config.find("extension");
-    if (type != config.end() && (type->second == "remote" || type->second == "nunchuk" || type->second == "classic")) {
+    const bool physical = pointer != config.end() && pointer->second == "bar";
+    if (!physical && type != config.end() && (type->second == "remote" || type->second == "nunchuk" || type->second == "classic")) {
         const auto extension = type->second == "classic" ? Extension::Classic :
                                type->second == "nunchuk" ? Extension::Nunchuk : Extension::None;
         mapped = std::make_unique<MappedRemote>(extension);
+        mapped->preferPad = pointer != config.end() && pointer->second == "stick";
         for (const auto& [key, sources] : config) {
-            if (key == "extension") continue;
+            if (key == "extension" || key == "pointer") continue;
             if (key == "device_id") { mapped->deviceId = sources; continue; }
             if (key == "exclusive") { mapped->exclusive = sources == "true"; continue; }
             if (key == "device") { mapped->device = sources; continue; }

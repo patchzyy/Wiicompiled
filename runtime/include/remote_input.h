@@ -10,11 +10,23 @@ namespace Wiimote {
 
 enum class Extension { None, Nunchuk, Classic };
 
+struct IrPointer {
+    int16_t x = -1, y = -1;
+
+    // screen edges are -1 and 1, with the sensor bar mirrored in the camera
+    static IrPointer FromScreen(float x, float y) {
+        return {static_cast<int16_t>(512 - std::lround(410 * x)),
+                static_cast<int16_t>(384 - std::lround(350 * y))};
+    }
+
+    static IrPointer FromSurface(float x, float y, uint32_t width, uint32_t height, float aspect);
+};
+
 struct RemoteInput {
     uint16_t buttons{};
     std::array<uint8_t, 3> accel{128, 128, 154};
     std::array<uint8_t, 6> extension{};
-    std::array<uint8_t, 12> ir{};
+    IrPointer pointer;
 };
 
 // values are unsigned magnitudes, including each half of a stick
@@ -43,18 +55,10 @@ RemoteInput MapRemoteInput(Extension extension, Read value, bool pointer, uint64
                  sample(128 + 26*y + 65*(value("swing_forward") - value("swing_back"))),
                  sample(128 + 26*z + 65*(value("swing_up") - value("swing_down")) + shake*value("shake"))};
 
-    out.ir.fill(0xff);
     if (pointer) {
-        // two sensor bar lights in the remote camera's mirrored view
-        const bool center = down("point_center");
-        const int px = center ? 512 : 512 + std::lround(410*(value("point_left") - value("point_right")));
-        const int py = center ? 384 : 384 + std::lround(350*(value("point_up") - value("point_down")));
-        for (int i = 0; i < 2; ++i) {
-            const int light = px + (i ? 84 : -84);
-            out.ir[i*3] = static_cast<uint8_t>(light);
-            out.ir[i*3+1] = static_cast<uint8_t>(py);
-            out.ir[i*3+2] = static_cast<uint8_t>(((py >> 8) << 6) | ((light >> 8) << 4) | 3);
-        }
+        out.pointer = down("point_center") ? IrPointer::FromScreen(0, 0)
+            : IrPointer::FromScreen(value("point_right") - value("point_left"),
+                                    value("point_down") - value("point_up"));
     }
 
     auto stick = [&](const char* positive, const char* negative) {
