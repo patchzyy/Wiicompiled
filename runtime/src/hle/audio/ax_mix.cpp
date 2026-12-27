@@ -6,6 +6,7 @@
 #include "perf_stats.h"
 #include "audio_backend.h"
 #include "ax_mix_kernels.h"
+#include "dsp_task.h"
 #include "hle/os/os_interrupt.h"
 #include "hle_stubs.h"
 #include "isa/big_endian.h"
@@ -26,8 +27,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace AxDspHle {
@@ -54,6 +57,26 @@ std::filesystem::path FindDspCoefficientRom() {
     }
 
     throw std::runtime_error("Missing bundled Wii DSP coefficient ROM (dsp_coef.bin)");
+}
+
+template <typename Word>
+void LoadDspCoefficients(std::array<Word, kResamplingCoefficientCount>& words) {
+    static_assert(sizeof(Word) == sizeof(uint16_t));
+    const auto path = FindDspCoefficientRom();
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    std::array<uint8_t, kResamplingCoefficientCount * 2> bytes{};
+    if (!stream || stream.tellg() != static_cast<std::streamoff>(bytes.size())) {
+        throw std::runtime_error("Bundled Wii DSP coefficient ROM has an invalid size: " +
+                                 RuntimeConfigFile::PathToUtf8(path));
+    }
+    stream.seekg(0);
+    if (!stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
+        throw std::runtime_error("Failed to read bundled Wii DSP coefficient ROM: " +
+                                 RuntimeConfigFile::PathToUtf8(path));
+    }
+    for (size_t i = 0; i < words.size(); ++i) {
+        words[i] = static_cast<Word>(static_cast<uint16_t>(bytes[i * 2] << 8 | bytes[i * 2 + 1]));
+    }
 }
 
 bool g_dspInitialized = false;
@@ -653,23 +676,7 @@ private:
             return;
         }
 
-        const auto path = FindDspCoefficientRom();
-        std::ifstream stream(path, std::ios::binary | std::ios::ate);
-        if (!stream || stream.tellg() != static_cast<std::streamoff>(m_coeffs.size() * 2)) {
-            throw std::runtime_error("Bundled Wii DSP coefficient ROM has an invalid size: " +
-                                     RuntimeConfigFile::PathToUtf8(path));
-        }
-        stream.seekg(0);
-        std::array<uint8_t, kResamplingCoefficientCount * 2> bytes{};
-        if (!stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
-            throw std::runtime_error("Failed to read bundled Wii DSP coefficient ROM: " +
-                                     RuntimeConfigFile::PathToUtf8(path));
-        }
-        for (size_t i = 0; i < m_coeffs.size(); ++i) {
-            const uint16_t word = static_cast<uint16_t>(bytes[i * 2]) << 8 |
-                                  static_cast<uint16_t>(bytes[i * 2 + 1]);
-            m_coeffs[i] = static_cast<int16_t>(word);
-        }
+        LoadDspCoefficients(m_coeffs);
         m_hasCoeffs = true;
     }
 
@@ -1375,6 +1382,80 @@ AXWii& Instance() {
     return ax;
 }
 
+// one 3 ms audio frame at the 121.5 MHz dsp clock, the most a single wait may emulate.
+constexpr unsigned kDspFrameBudget = 364'500;
+// what one mailbox access or audio poll may emulate, so the work spreads out between them.
+constexpr unsigned kDspPollBudget = 4'096;
+
+// runs the game's own dsp program. the caller owns callbacks and guest interrupt state.
+class NativeDsp final : public DspTask {
+public:
+    NativeDsp() {
+        LoadDspCoefficients(m_core.coef);
+        Stop();
+    }
+
+    bool BootGuestTask(uint32_t task) {
+        const uint32_t program = ReadGuestU32OrZero(task + 0x0cu);
+        const uint32_t length = ReadGuestU32OrZero(task + 0x10u);
+        const uint32_t iramAddress = ReadGuestU32OrZero(task + 0x14u);
+        if (MixResolveRange(program, length) && Boot(program, length, iramAddress, Memory::Read16(task + 0x24u))) {
+            return true;
+        }
+        RT_LOGF(RT_TAG_AUDIO, "invalid DSP task 0x%08X: program 0x%08X, %u bytes at iram 0x%04X\n",
+                task, program, length, iramAddress);
+        std::fflush(stderr);
+        return false;
+    }
+
+private:
+    uint8_t Read(uint32_t physical) override {
+        if (const uint8_t* host = MixResolveRange(physical, 1)) return *host;
+        ReportMixAddressOutOfRange(physical, 1);
+        return 0;
+    }
+
+    void Write(uint32_t physical, uint8_t value) override {
+        if (uint8_t* host = MixResolveRange(physical, 1)) {
+            *host = value;
+        } else {
+            ReportMixAddressOutOfRange(physical, 1);
+        }
+    }
+
+    void Program(uint32_t image, bool compiled) override {
+        RT_LOGF(RT_TAG_AUDIO, "DSP program %08X started with %s\n", image,
+                compiled ? "compiled code" : "the interpreter");
+    }
+
+    // the core decides whether it can continue.
+    void Fault(const char* message) override {
+        if (m_loggedFaults >= 8) return;
+        ++m_loggedFaults;
+        RT_LOGF(RT_TAG_AUDIO, "DSP fault near pc 0x%04X: %s\n", m_core.pc, message);
+        std::fflush(stderr);
+    }
+
+    unsigned m_loggedFaults = 0;
+};
+
+// null unless WIICOMPILED_DSP=native asks for the real dsp program instead of the hle mixer.
+NativeDsp* Native() {
+    static const std::unique_ptr<NativeDsp> dsp = []() -> std::unique_ptr<NativeDsp> {
+        const char* mode = std::getenv("WIICOMPILED_DSP");
+        if (!mode || std::string_view(mode) != "native") return nullptr;
+        return std::make_unique<NativeDsp>();
+    }();
+    return dsp.get();
+}
+
+bool TaskCallbackReady() {
+    if (!g_axTaskPtr) return false;
+    const NativeDsp* native = Native();
+    return (native ? native->InterruptReady() : Instance().HasTaskMail()) && OS_HLE_InterruptsEnabled() &&
+           !OS_HLE_InterruptMasked(kInterruptMaskDspDsp);
+}
+
 void SetCurrentTask(uint32_t task) {
     // translated sdk code also reads the single-task list.
     g_axTaskPtr = task;
@@ -1386,12 +1467,19 @@ void SetCurrentTask(uint32_t task) {
 } // namespace
 
 void Init() {
-    Instance().Initialize(0);
+    if (NativeDsp* native = Native()) {
+        InitAram();
+        native->Reset();
+        g_dspInitialized = true;
+    } else {
+        Instance().Initialize(0);
+    }
     SetCurrentTask(0);
     Memory::TryWrite32(GUEST_ADDRESS(__DSP_tmp_task), 0);
 }
 
 void Stop() {
+    if (NativeDsp* native = Native()) native->Stop();
     Instance().Stop();
     SetCurrentTask(0);
     g_dspInitialized = false;
@@ -1403,7 +1491,13 @@ uint32_t CheckInit() {
 
 void BootTask(uint32_t taskPtr) {
     if (!taskPtr) return;
-    Instance().Initialize(taskPtr);
+    if (NativeDsp* native = Native()) {
+        InitAram();
+        if (!native->BootGuestTask(taskPtr)) return;
+        g_dspInitialized = true;
+    } else {
+        Instance().Initialize(taskPtr);
+    }
     SetCurrentTask(taskPtr);
     Memory::Write32(taskPtr, 0);
     Memory::Write32(taskPtr + 0x08u, 1);
@@ -1414,7 +1508,7 @@ void BootTask(uint32_t taskPtr) {
 
 void AddTask(uint32_t taskPtr) {
     if (g_axTaskPtr != 0 && g_axTaskPtr != taskPtr) {
-        // there is one mixer and no DSP core, so another program cannot run next to AX
+        // nothing here switches tasks, so another program cannot run next to AX
         RT_LOG(RT_TAG_AUDIO) << "DSPAddTask: ignored a second DSP task at 0x" << std::hex << taskPtr << std::dec
                              << std::endl;
         return;
@@ -1423,19 +1517,36 @@ void AddTask(uint32_t taskPtr) {
 }
 
 void SendMailToDSP(uint32_t mail) {
-    Instance().SendMail(mail);
+    NativeDsp* native = Native();
+    if (!native) {
+        Instance().SendMail(mail);
+        return;
+    }
+    // a second mail would overwrite one the dsp has not taken yet.
+    native->RunUntilMailTaken(kDspFrameBudget);
+    native->SendMail(mail);
+    native->RunUntilMailTaken(kDspPollBudget);
 }
 
 uint32_t CheckMailToDSP() {
-    return Instance().CheckMailToDSP();
+    NativeDsp* native = Native();
+    if (!native) return Instance().CheckMailToDSP();
+    native->RunUntilMailTaken(kDspPollBudget);
+    // the dsp can be waiting for its own mail to be handled while the guest spins here.
+    if (native->CpuMailFull() && TaskCallbackReady()) Audio_HLE_PollDeferred();
+    return native->CpuMailFull() ? 1u : 0u;
 }
 
 uint32_t CheckMailFromDSP() {
-    return Instance().CheckMailFromDSP();
+    NativeDsp* native = Native();
+    if (!native) return Instance().CheckMailFromDSP();
+    if (!native->HasMail()) native->Run(kDspPollBudget);
+    return native->HasMail() ? 1u : 0u;
 }
 
 uint32_t ReadMailFromDSP() {
-    return Instance().ReadMailFromDSP();
+    NativeDsp* native = Native();
+    return native ? native->ReadMail() : Instance().ReadMailFromDSP();
 }
 
 uint32_t AssertTask(uint32_t taskPtr) {
@@ -1443,28 +1554,44 @@ uint32_t AssertTask(uint32_t taskPtr) {
     return taskPtr == g_axTaskPtr ? taskPtr : 0;
 }
 
+bool UsesDspProgram() { return Native() != nullptr; }
+
 bool HasDeferredCallbacks() {
-    return g_axTaskPtr && Instance().HasTaskMail() && OS_HLE_InterruptsEnabled() &&
-           !OS_HLE_InterruptMasked(kInterruptMaskDspDsp);
+    // every audio poll comes through here, even with the guest's interrupts off.
+    if (NativeDsp* native = Native()) native->Run(kDspPollBudget);
+    return TaskCallbackReady();
 }
 
 void ServiceDeferredCallbacks() {
+    NativeDsp* native = Native();
+    unsigned budget = kDspFrameBudget;
     const uint32_t task = g_axTaskPtr;
     while (task == g_axTaskPtr && HasDeferredCallbacks()) {
+        if (native) native->AcknowledgeInterrupt();
         const uint32_t mail = ReadMailFromDSP();
         const uint32_t flags = mail == kDspYield ? Memory::Read32(task + 8) : 0;
         const DspCallback callback = TaskCallbackForMail(mail, flags);
         if (callback == DspCallback::None) return;
         if (mail == kDspInit || mail == kDspResume) Memory::Write32(task, 1);
-        InvokeAxTaskCallback(task, callback);
-        if (callback == DspCallback::Done && task == g_axTaskPtr) {
+        // a real program stays in its yield until the sdk tells it to continue.
+        if (native && mail == kDspYield && callback == DspCallback::Resume) SendMailToDSP(kMailContinue);
+        const auto finish = [task] {
             SendMailToDSP(kMailReset);
             Memory::Write32(task + 8, 0);
             Memory::Write32(task, 3);
             SetCurrentTask(0);
-        }
+        };
+        // the done callback can install a new program using the same descriptor.
+        if (native && callback == DspCallback::Done) finish();
+        InvokeAxTaskCallback(task, callback);
+        if (!native && callback == DspCallback::Done && task == g_axTaskPtr) finish();
         // a resume callback can submit another mix. leave its mail for the next poll.
         if (callback != DspCallback::Request || MixWorkerBusy()) return;
+        if (native) {
+            // the rest of the command list only runs once its sync mail was read.
+            budget -= native->Run(budget);
+            if (!budget) return;
+        }
     }
 }
 
@@ -1478,6 +1605,11 @@ void InitAram() {
 }
 
 void JoinMixWorker() {
+    if (NativeDsp* native = Native()) {
+        native->Run(kDspFrameBudget);
+        if (TaskCallbackReady()) ServiceDeferredCallbacks();
+        return;
+    }
     Instance().JoinMix();
 }
 
@@ -1486,6 +1618,7 @@ bool MixWorkerBusy() {
 }
 
 void ShutdownMixWorker() {
+    if (NativeDsp* native = Native()) native->Stop();
     Instance().ShutdownMixWorker();
 }
 

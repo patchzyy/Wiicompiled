@@ -1,6 +1,12 @@
 # the runtime archive is shared across games. only game glue and translated
 # code include the project-specific guest symbol bindings.
 set(MKW_GAME_DATA_SOURCES "${MKW_RUNTIME_SOURCE_DIR}/../generated/guest_symbols.inc")
+set(DSP_PROGRAMS_FILE "${MKW_RUNTIME_SOURCE_DIR}/../generated/dsp_programs.cpp")
+if(EXISTS "${DSP_PROGRAMS_FILE}")
+    list(APPEND MKW_GAME_DATA_SOURCES "${DSP_PROGRAMS_FILE}")
+else()
+    list(APPEND MKW_GAME_DATA_SOURCES "${MKW_RUNTIME_SOURCE_DIR}/cmake/dsp_programs_stub.cpp")
+endif()
 set(DATA_INIT_FILE "${MKW_RUNTIME_SOURCE_DIR}/../generated/data_sections_init.cpp")
 set(DATA_INIT_BLOB_ASM "${MKW_RUNTIME_SOURCE_DIR}/../generated/data_sections_init_blobs.S")
 if(EXISTS "${DATA_INIT_FILE}")

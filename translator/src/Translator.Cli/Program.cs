@@ -201,6 +201,7 @@ try
         "help" or "--help" or "-h" or "-?" => ShowGlobalHelp(),
         "info" or "--info" or "--version" => RunInfo(),
         "generate-data-init" => RunGenerateDataInit(),
+        "generate-dsp" => RunGenerateDsp(),
         "translate" => RunTranslate(),
         "translate-recursive" => RunTranslateRecursive(firstCommandArgument),
         "translate-mod" => RunTranslateMod(),
@@ -3184,6 +3185,35 @@ int RunEmitBaseManifest()
     return 0;
 }
 
+int RunGenerateDsp()
+{
+    var dol = optionValues.GetValueOrDefault("--dol");
+    var outputDir = optionValues.GetValueOrDefault("--outdir");
+    if (string.IsNullOrWhiteSpace(dol) || string.IsNullOrWhiteSpace(outputDir))
+    {
+        Console.Error.WriteLine(CommandUsage("generate-dsp"));
+        return 2;
+    }
+
+    try
+    {
+        WriteDspPrograms(DolFile.Load(dol), [], outputDir);
+        return 0;
+    }
+    catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"generate-dsp failed: {ex.Message}");
+        return 1;
+    }
+}
+
+static void WriteDspPrograms(DolFile dol, IReadOnlyList<RelImage> modules, string outputDir)
+{
+    var path = Path.Combine(outputDir, "dsp_programs.cpp");
+    var count = DspProgramGenerator.Generate(dol, modules, path);
+    Console.WriteLine($"[translator] DSP programs: {count} -> {path}");
+}
+
 int RunGenerateDataInit()
 {
     var loadedProject = RequireProject();
@@ -3202,6 +3232,7 @@ int RunGenerateDataInit()
         rels.Value,
         output,
         loadedProject.Identity.Id);
+    WriteDspPrograms(dol, rels.Value, outputDir ?? ".");
     
     // Emit the guest symbol table for crash-report symbolization. The function
     // map is already the project's authoritative name source; the runtime only
@@ -3893,6 +3924,7 @@ static string[] KnownCommands() => new[]
     "new-game",
     "translate",
     "generate-data-init",
+    "generate-dsp",
     "translate-recursive",
     "translate-mod",
     "emit-base-manifest",
@@ -3917,6 +3949,11 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
     "generate-data-init" => (null, new CommandOption[]
     {
         new("--provenance-file", "path")
+    }),
+    "generate-dsp" => (null, new CommandOption[]
+    {
+        new("--dol", "path", Required: true),
+        new("--outdir", "path", Required: true)
     }),
     "translate" => (null, new CommandOption[]
     {

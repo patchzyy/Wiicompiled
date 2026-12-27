@@ -438,7 +438,7 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
     }
 
     // finish the previous dsp task before the next ai callback submits more work.
-    if (dspPending) AxDspHle::ServiceDeferredCallbacks();
+    if (dspPending && !AxDspHle::UsesDspProgram()) AxDspHle::ServiceDeferredCallbacks();
     uint32_t callback, callbackStack;
     {
         std::lock_guard<std::mutex> lock(g_ai.mutex);

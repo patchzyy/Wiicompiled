@@ -16,6 +16,7 @@ uint32_t CheckMailFromDSP();
 uint32_t ReadMailFromDSP();
 uint32_t AssertTask(uint32_t taskPtr);
 bool HasDeferredCallbacks();
+bool UsesDspProgram();
 void ServiceDeferredCallbacks();
 
 // INVARIANT: no guest code may observe mix output before this returns. Called from

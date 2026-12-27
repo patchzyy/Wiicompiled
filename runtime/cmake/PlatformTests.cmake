@@ -405,6 +405,14 @@ if(TARGET gx_fifo_tests)
     add_test(NAME mkw_gx_dl_cache_tests COMMAND mkw_gx_dl_cache_tests)
 endif()
 
+add_executable(mkw_dsp_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/dsp_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/hle/audio/dsp_io.cpp")
+target_include_directories(mkw_dsp_tests PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src/hle/audio")
+target_compile_features(mkw_dsp_tests PRIVATE cxx_std_20)
+add_test(NAME mkw_dsp_tests COMMAND mkw_dsp_tests)
+
 function(mkw_add_ax_mix_test target)
     add_executable(${target} "${MKW_TEST_RUNTIME_DIR}/tests/ax_mix_kernels_tests.cpp")
     target_include_directories(${target} PRIVATE

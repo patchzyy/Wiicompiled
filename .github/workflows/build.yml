@@ -150,6 +150,7 @@ jobs:
             mkw_macos_host_context_tests \
             mkw_macos_guest_flat_memory_tests \
             mkw_macos_external_audio_tests \
+            mkw_dsp_tests \
             mkw_ax_mix_kernels_tests \
             mkw_ppc_known_single_tests \
             mkw_direct_indirect_dispatch_tests \
