@@ -29,13 +29,24 @@ struct PairingInfo {
     std::string status;     // last pairing outcome, for the overlay
 };
 
+// lifecycle and overlay controls shared by local and launcher-managed remotes
+class RemoteBackend : public Bluetooth::RemoteHost {
+public:
+    virtual SlotInfo Slot(size_t slot) = 0;
+    virtual PairingInfo Pairing() = 0;
+    virtual void StartPairing() = 0;
+    virtual void Disconnect(size_t slot) = 0;
+    virtual size_t Waiting() = 0;
+    virtual std::string Notice() = 0;
+};
+
 // Must run before SDL's joystick subsystem starts (aurora_initialize).
 void ConfigureSdlHints(bool enabled);
 // Starts device scanning when Wii Remotes are enabled.
 void Initialize();
 void SampleGamepad();
 bool OwnsGamepad(uint32_t port);
-// Powers the remotes off, like a console shutting down, and stops the threads.
+// release the service connection or power off locally owned remotes
 void Shutdown();
 
 Bluetooth::RemoteHost& Host();

@@ -505,6 +505,8 @@ target_include_directories(virtual_remote_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}
 target_compile_features(virtual_remote_tests PRIVATE cxx_std_20)
 add_test(NAME virtual_remote_tests COMMAND virtual_remote_tests)
 
+include("${CMAKE_CURRENT_LIST_DIR}/RemoteServiceTests.cmake")
+
 # HostContext deliberately keeps the platform-specific context primitive out
 # of fiber_manager.cpp. Exercise the Linux libco handoff directly so future
 # refactors cannot silently remove its headers, implementation, or link edge.

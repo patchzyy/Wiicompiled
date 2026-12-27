@@ -1,0 +1,892 @@
+#include "physical_remotes.h"
+
+#include "wiimote_platform.h"
+
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_hidapi.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace Wiimote {
+namespace PhysicalDetail {
+
+using Clock = std::chrono::steady_clock;
+using Report = std::vector<uint8_t>;
+
+constexpr uint16_t kNintendoVendor = 0x057E;
+constexpr uint16_t kProductRemote = 0x0306;
+constexpr uint16_t kProductRemotePlus = 0x0330;
+
+constexpr auto kScanInterval = std::chrono::milliseconds(500);
+constexpr auto kEnumerateInterval = std::chrono::seconds(1);
+constexpr auto kProbeCooldown = std::chrono::seconds(3);
+constexpr auto kKeepAlive = std::chrono::seconds(1);
+constexpr auto kBlinkInterval = std::chrono::milliseconds(500);
+constexpr auto kStatusInterval = std::chrono::seconds(30);
+constexpr auto kStatusTimeout = std::chrono::milliseconds(250);
+constexpr auto kPairingWindow = std::chrono::seconds(60);
+constexpr auto kGuestSearchTail = std::chrono::seconds(10);
+constexpr auto kAutoPairPause = std::chrono::seconds(4);
+constexpr int kReadTimeoutMs = 200;
+constexpr size_t kInputQueueLimit = 32;
+constexpr uint8_t kReportSpeakerData = 0x18;
+
+enum class Phase : uint8_t {
+    Waiting,    // available to the game
+    Linked,     // the game's hid channels are open
+    Asleep,     // parked until a button press or a new game
+    PoweringOff,
+};
+
+// windows pads every report to the longest input size
+size_t ReportSize(uint8_t id, size_t read) {
+    size_t size = 0;
+    switch (id) {
+    case 0x20: size = 7; break;
+    case 0x21: size = 22; break;
+    case 0x22: size = 5; break;
+    case 0x30: size = 3; break;
+    case 0x31: size = 6; break;
+    case 0x32: size = 11; break;
+    case 0x33: size = 18; break;
+    case 0x34: case 0x35: case 0x36: case 0x37: case 0x3D: case 0x3E: case 0x3F: size = 22; break;
+    default: return 0;
+    }
+    return size <= read ? size : 0;
+}
+
+uint16_t Buttons(const Report& report) {
+    if (report.size() < 3 || report[0] < 0x20 || report[0] == 0x3D) return 0;
+    return static_cast<uint16_t>(((report[1] << 8) | report[2]) & kButtonMask);
+}
+
+// wpad status report thresholds
+int BatteryBars(uint8_t level) {
+    if (level < 0x03) return 0;
+    if (level < 0x33) return 1;
+    if (level < 0x44) return 2;
+    if (level < 0x55) return 3;
+    return 4;
+}
+
+// stop streaming, rumble, speaker and both ir enables before a new game
+bool Park(SDL_hid_device* device, uint8_t leds, bool shared) {
+    const auto write = [device](const Report& report) {
+        return SDL_hid_write(device, report.data(), report.size()) >= 0;
+    };
+    if (!write({0x12, 0x00, 0x30}) || !write({0x11, leds})) return false;
+    return !shared || (write({0x19, 0x04}) && write({0x14, 0x00}) &&
+                       write({0x13, 0x00}) && write({0x1A, 0x00}));
+}
+
+struct Remote {
+    std::string path;
+    std::string address;
+    bool plus = false;
+    SDL_hid_device* device = nullptr;
+    std::thread reader;
+    std::thread writer;
+    std::atomic<bool> alive{true};
+    int battery = -1;
+    int extension = -1; // -1 none, else the extension id byte
+    bool extensionAttached = false;
+    std::mutex mutex;
+    std::condition_variable writeCv;
+    std::deque<Report> writes;
+    std::deque<Report> input;
+    Phase phase = Phase::Waiting;
+    bool wake = true;
+    bool gameRumble = false;
+    uint8_t leds = 0;
+    bool park = true;
+    Clock::time_point statusUntil{};
+};
+
+class Manager final : public RemoteBackend {
+public:
+    void Start(bool shared, bool (*autoPair)(), bool (*rumble)(), bool (*reserveFirst)());
+    void Stop(bool releaseOnly);
+    void ResetSession();
+    void RefreshReservation();
+
+    bool IsAttached(size_t slot) const override;
+    bool ConsumeWake(size_t slot) override;
+    bool PopInputReport(size_t slot, std::vector<uint8_t>& report) override;
+    void SendOutputReport(size_t slot, const uint8_t* report, size_t size) override;
+    void OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) override;
+    void OnGuestDisconnect(size_t slot) override;
+    void OnGuestInquiry(bool active) override;
+    const char* DeviceName(size_t slot) const override;
+
+    SlotInfo Slot(size_t slot) override;
+    PairingInfo Pairing() override;
+    void StartPairing() override;
+    void Disconnect(size_t slot) override;
+    size_t Waiting() override;
+    std::string Notice() override { return Platform::Notice(); }
+
+private:
+    std::shared_ptr<Remote> At(size_t slot) const;
+    void ScanLoop();
+    void DiscoveryLoop();
+    void Enumerate();
+    void Reap();
+    void AssignWaiting();
+    void Assign(size_t slot, const std::shared_ptr<Remote>& remote);
+    void QueueFirstSlot();
+    void Open(const SDL_hid_device_info& info);
+    static void SetPhase(Remote& remote, Phase phase);
+    void PowerOff(const std::shared_ptr<Remote>& remote);
+    static void ReadLoop(std::shared_ptr<Remote> remote);
+    void WriteLoop(std::shared_ptr<Remote> remote);
+
+    bool m_shared = false;
+    bool (*m_autoPair)() = nullptr;
+    bool (*m_rumble)() = nullptr;
+    bool (*m_reserveFirst)() = nullptr;
+    std::weak_ptr<Remote> m_displaced;
+
+    mutable std::mutex m_mutex;
+    std::array<std::shared_ptr<Remote>, Bluetooth::kRemoteSlots> m_slots;
+    std::array<Bluetooth::LinkState, Bluetooth::kRemoteSlots> m_links{};
+    std::vector<std::shared_ptr<Remote>> m_waiting;
+    std::map<std::string, size_t> m_lastSlot;
+    std::map<std::string, Clock::time_point> m_cooldown;
+    std::set<std::string> m_refusedLogged;
+    // devices paired but switched off when last seen
+    std::map<std::string, std::string> m_dormant;
+    Clock::time_point m_lastEnumerate{};
+    uint32_t m_deviceChanges = 0;
+
+    std::atomic<bool> m_running{false};
+    std::thread m_scanner;
+    std::mutex m_scanMutex;
+    std::condition_variable m_scanCv;
+
+    std::thread m_discovery;
+    std::mutex m_discoveryMutex;
+    std::condition_variable m_discoveryCv;
+    std::atomic<bool> m_cancelDiscovery{false};
+    std::atomic<bool> m_searching{false};
+    bool m_guestSearching = false;
+    Clock::time_point m_guestSearchUntil{};
+    Clock::time_point m_pairingUntil{};
+    std::string m_pairingStatus;
+};
+
+// a standalone inquiry can outlive static destruction
+Manager& TheManager() {
+    static Manager* manager = new Manager();
+    return *manager;
+}
+
+std::shared_ptr<Remote> Manager::At(size_t slot) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return slot < m_slots.size() ? m_slots[slot] : nullptr;
+}
+
+bool Manager::IsAttached(size_t slot) const {
+    const auto remote = At(slot);
+    if (!remote || !remote->alive) return false;
+    std::lock_guard lock(remote->mutex);
+    return remote->phase == Phase::Waiting || remote->phase == Phase::Linked;
+}
+
+bool Manager::ConsumeWake(size_t slot) {
+    const auto remote = At(slot);
+    if (!remote || !remote->alive) return false;
+    std::lock_guard lock(remote->mutex);
+    if (remote->phase != Phase::Waiting || !remote->wake) return false;
+    remote->wake = false;
+    return true;
+}
+
+bool Manager::PopInputReport(size_t slot, Report& report) {
+    const auto remote = At(slot);
+    if (!remote || !remote->alive) return false;
+    std::lock_guard lock(remote->mutex);
+    if (remote->input.empty()) return false;
+    report = std::move(remote->input.front());
+    remote->input.pop_front();
+    return true;
+}
+
+void Manager::SendOutputReport(size_t slot, const uint8_t* report, size_t size) {
+    const auto remote = At(slot);
+    if (!remote || !remote->alive || size < 2) return;
+    std::lock_guard lock(remote->mutex);
+    if (remote->phase != Phase::Linked) return;
+    const bool rumble = (report[1] & 0x01) != 0;
+    const bool rumbleChanged = remote->gameRumble != rumble;
+    remote->gameRumble = rumble;
+    // speaker data still carries rumble changes even when we skip the audio
+    if (report[0] == kReportSpeakerData) {
+        if (!rumbleChanged) return;
+        remote->writes.push_back({0x10, static_cast<uint8_t>(rumble ? 0x01 : 0x00)});
+    } else {
+        remote->writes.emplace_back(report, report + size);
+    }
+    remote->writeCv.notify_one();
+}
+
+// caller holds the remote mutex
+void Manager::SetPhase(Remote& remote, Phase phase) {
+    remote.phase = phase;
+    remote.wake = phase == Phase::Waiting;
+    remote.gameRumble = false;
+    remote.input.clear();
+    remote.writes.clear();
+    if (phase != Phase::Linked) remote.park = phase != Phase::PoweringOff;
+    remote.writeCv.notify_one();
+}
+
+void Manager::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
+    std::lock_guard lock(m_mutex);
+    if (slot >= m_slots.size()) return;
+    m_links[slot] = state;
+    const auto& remote = m_slots[slot];
+    if (!remote) return;
+    std::lock_guard remoteLock(remote->mutex);
+    if (state == Bluetooth::LinkState::Ready && remote->phase == Phase::Waiting) {
+        SetPhase(*remote, Phase::Linked);
+        std::cerr << "Wii Remote " << (slot + 1) << " connected to the game" << std::endl;
+    } else if (state == Bluetooth::LinkState::Down && remote->phase == Phase::Linked) {
+        SetPhase(*remote, Phase::Waiting);
+    }
+}
+
+void Manager::OnGuestDisconnect(size_t slot) {
+    const auto remote = At(slot);
+    if (!remote) return;
+    std::cerr << "Wii Remote " << (slot + 1) << " disconnected by the game" << std::endl;
+    if (!m_shared) return PowerOff(remote);
+    std::lock_guard lock(remote->mutex);
+    if (remote->phase != Phase::PoweringOff) SetPhase(*remote, Phase::Asleep);
+}
+
+void Manager::PowerOff(const std::shared_ptr<Remote>& remote) {
+    const bool supported = !remote->address.empty() && Platform::Query().powerOff;
+    std::lock_guard lock(remote->mutex);
+    if (!remote->alive || remote->phase == Phase::PoweringOff) return;
+    SetPhase(*remote, supported ? Phase::PoweringOff : Phase::Asleep);
+}
+
+void Manager::OnGuestInquiry(bool active) {
+    {
+        std::lock_guard lock(m_discoveryMutex);
+        m_guestSearching = active;
+        if (!active) m_guestSearchUntil = Clock::now() + kGuestSearchTail;
+    }
+    m_discoveryCv.notify_all();
+}
+
+const char* Manager::DeviceName(size_t slot) const {
+    const auto remote = At(slot);
+    return remote && remote->plus ? "Nintendo RVL-CNT-01-TR" : "Nintendo RVL-CNT-01";
+}
+
+void Manager::Start(bool shared, bool (*autoPair)(), bool (*rumble)(), bool (*reserveFirst)()) {
+    if (m_running.exchange(true)) return;
+    m_shared = shared;
+    m_autoPair = autoPair;
+    m_rumble = rumble;
+    m_reserveFirst = reserveFirst;
+    m_cancelDiscovery = false;
+    if (SDL_hid_init() != 0) {
+        std::cerr << "Wii Remotes: HID access unavailable: " << SDL_GetError() << std::endl;
+        m_running = false;
+        return;
+    }
+    m_scanner = std::thread([this] { ScanLoop(); });
+    m_discovery = std::thread([this] { DiscoveryLoop(); });
+    const std::string notice = Platform::Notice();
+    if (!notice.empty()) {
+        std::cerr << "Wii Remotes: " << notice << std::endl;
+    }
+}
+
+void Manager::Stop(bool releaseOnly) {
+    if (!m_running.exchange(false)) return;
+    m_cancelDiscovery = true;
+    m_scanCv.notify_all();
+    m_discoveryCv.notify_all();
+    if (m_scanner.joinable()) m_scanner.join();
+    if (m_discovery.joinable()) {
+        // a shared host may restart after another process releases the remotes
+        if (m_shared) m_discovery.join();
+        else m_discovery.detach();
+    }
+    if (m_shared) {
+        std::lock_guard lock(m_discoveryMutex);
+        m_guestSearching = false;
+        m_guestSearchUntil = {};
+        m_pairingUntil = {};
+        m_pairingStatus.clear();
+    }
+
+    std::vector<std::shared_ptr<Remote>> remotes;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto& remote : m_slots) {
+            if (remote) remotes.push_back(remote);
+            remote.reset();
+        }
+        remotes.insert(remotes.end(), m_waiting.begin(), m_waiting.end());
+        m_waiting.clear();
+        m_displaced.reset();
+        m_links.fill(Bluetooth::LinkState::Down);
+        m_lastEnumerate = {};
+        m_cooldown.clear();
+        m_dormant.clear();
+    }
+    for (const auto& remote : remotes) {
+        std::lock_guard lock(remote->mutex);
+        remote->alive = false;
+        remote->writeCv.notify_all();
+    }
+    for (const auto& remote : remotes) {
+        if (remote->writer.joinable()) remote->writer.join();
+        if (remote->reader.joinable()) remote->reader.join();
+        if (remote->device != nullptr) {
+            Park(remote->device, 0, m_shared);
+            SDL_hid_close(remote->device);
+            remote->device = nullptr;
+        }
+        if (!releaseOnly && Platform::Query().powerOff && !remote->address.empty()) {
+            Platform::PowerOff(remote->address);
+        }
+    }
+    if (m_shared) SDL_hid_exit();
+}
+
+void Manager::ScanLoop() {
+    while (m_running) {
+        Reap();
+        Enumerate();
+        AssignWaiting();
+        std::unique_lock<std::mutex> lock(m_scanMutex);
+        m_scanCv.wait_for(lock, kScanInterval, [this] { return !m_running; });
+    }
+}
+
+void Manager::Reap() {
+    std::vector<std::shared_ptr<Remote>> dead;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto& remote : m_slots) {
+            if (remote && !remote->alive) {
+                dead.push_back(remote);
+                remote.reset();
+            }
+        }
+        for (auto it = m_waiting.begin(); it != m_waiting.end();) {
+            if (!(*it)->alive) {
+                dead.push_back(*it);
+                it = m_waiting.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto& remote : dead) {
+        remote->writeCv.notify_all();
+        if (remote->writer.joinable()) remote->writer.join();
+        if (remote->reader.joinable()) remote->reader.join();
+        if (remote->device != nullptr) SDL_hid_close(remote->device);
+        remote->device = nullptr;
+        std::cerr << "Wii Remote " << (remote->address.empty() ? remote->path : remote->address)
+                  << " disconnected from the PC" << std::endl;
+        m_cooldown[remote->path] = Clock::now() + std::chrono::seconds(1);
+        if (!remote->address.empty()) m_dormant[remote->path] = remote->address;
+    }
+}
+
+void Manager::Enumerate() {
+    const Uint32 changes = SDL_hid_device_change_count();
+    const auto now = Clock::now();
+    bool fullSlots = false;
+    bool anyRemote = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        fullSlots = std::all_of(m_slots.begin() + (m_reserveFirst() ? 1 : 0), m_slots.end(),
+                                [](const auto& remote) { return remote != nullptr; });
+        anyRemote = !m_waiting.empty() ||
+                    std::any_of(m_slots.begin(), m_slots.end(), [](const auto& remote) { return remote != nullptr; });
+    }
+    bool pairing = false;
+    {
+        std::lock_guard<std::mutex> lock(m_discoveryMutex);
+        pairing = m_guestSearching || now < m_guestSearchUntil || now < m_pairingUntil;
+    }
+    if (fullSlots) return;
+    if (changes == m_deviceChanges) {
+        if (now - m_lastEnumerate < kEnumerateInterval) return;
+        // skip enumeration unless pairing or a known remote came back
+        if (anyRemote && !pairing &&
+            std::none_of(m_dormant.begin(), m_dormant.end(),
+                         [](const auto& entry) { return Platform::MaybeConnected(entry.second); })) {
+            m_lastEnumerate = now;
+            return;
+        }
+    }
+    m_deviceChanges = changes;
+    m_lastEnumerate = now;
+
+    std::set<std::string> open;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& remote : m_slots) {
+            if (remote) open.insert(remote->path);
+        }
+        for (const auto& remote : m_waiting) open.insert(remote->path);
+    }
+    std::set<std::string> listed;
+    SDL_hid_device_info* list = SDL_hid_enumerate(kNintendoVendor, 0);
+    for (const SDL_hid_device_info* info = list; info != nullptr; info = info->next) {
+        if (info->path == nullptr || (info->product_id != kProductRemote && info->product_id != kProductRemotePlus)) {
+            continue;
+        }
+        listed.insert(info->path);
+        if (open.count(info->path) != 0) continue;
+        const auto cooldown = m_cooldown.find(info->path);
+        if (cooldown != m_cooldown.end() && now < cooldown->second) continue;
+        open.insert(info->path);
+        Open(*info);
+    }
+    SDL_hid_free_enumeration(list);
+    for (auto it = m_dormant.begin(); it != m_dormant.end();) {
+        it = listed.count(it->first) != 0 ? std::next(it) : m_dormant.erase(it);
+    }
+}
+
+void Manager::Open(const SDL_hid_device_info& info) {
+    const std::string path = info.path;
+    const std::string address = Platform::AddressFor(info);
+    const std::string name = Platform::NameFor(address, info);
+    // other devices can share the same product id
+    if (name.find("-UC") != std::string::npos || name.find("RVL-WBC") != std::string::npos) {
+        m_cooldown[path] = Clock::time_point::max();
+        return;
+    }
+    if (!address.empty() && !Platform::MaybeConnected(address)) {
+        // a button press can reconnect this device
+        m_cooldown[path] = Clock::now() + kScanInterval;
+        m_dormant[path] = address;
+        return;
+    }
+    if (!Platform::Usable(info)) {
+        if (m_refusedLogged.insert(path).second) {
+            std::cerr << "Wii Remote " << address << " is held by the system driver: " << Platform::Notice()
+                      << std::endl;
+        }
+        m_cooldown[path] = Clock::now() + std::chrono::seconds(10);
+        return;
+    }
+    SDL_hid_device* device = SDL_hid_open_path(path.c_str());
+    if (device == nullptr) {
+        m_cooldown[path] = Clock::now() + kProbeCooldown;
+        return;
+    }
+    // a paired device can have a hid handle even when powered off
+    const uint8_t status[] = {0x15, 0x00};
+    if (SDL_hid_write(device, status, sizeof(status)) < 0) {
+        SDL_hid_close(device);
+        m_cooldown[path] = Clock::now() + kProbeCooldown;
+        if (!address.empty()) m_dormant[path] = address;
+        return;
+    }
+    m_dormant.erase(path);
+
+    auto remote = std::make_shared<Remote>();
+    remote->path = path;
+    remote->address = address;
+    remote->plus = info.product_id == kProductRemotePlus;
+    remote->device = device;
+    remote->reader = std::thread(ReadLoop, remote);
+    std::cerr << (remote->plus ? "Wii Remote Plus " : "Wii Remote ")
+              << (address.empty() ? path : address) << " connected to the PC" << std::endl;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_waiting.push_back(remote);
+    }
+    AssignWaiting();
+    remote->writer = std::thread(&Manager::WriteLoop, this, remote);
+}
+
+void Manager::Assign(size_t slot, const std::shared_ptr<Remote>& remote) {
+    m_slots[slot] = remote;
+    if (m_shared) {
+        std::lock_guard lock(remote->mutex);
+        remote->leds = static_cast<uint8_t>(0x10 << slot);
+        if (remote->phase != Phase::PoweringOff) SetPhase(*remote, Phase::Waiting);
+    }
+}
+
+void Manager::QueueFirstSlot() {
+    if (!m_slots[0]) return;
+    auto remote = std::move(m_slots[0]);
+    m_waiting.insert(m_waiting.begin(), remote);
+    std::lock_guard lock(remote->mutex);
+    remote->leds = 0;
+    if (remote->phase != Phase::PoweringOff) SetPhase(*remote, Phase::Waiting);
+}
+
+void Manager::RefreshReservation() {
+    if (!m_shared) return;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_links[0] != Bluetooth::LinkState::Down) return;
+        if (m_reserveFirst()) {
+            if (!m_slots[0]) return;
+            m_displaced = m_slots[0];
+            QueueFirstSlot();
+        } else {
+            const auto remote = m_displaced.lock();
+            if (!remote || !remote->alive) return;
+            if (m_slots[0] == remote) {
+                m_displaced.reset();
+                return;
+            }
+            for (size_t i = 1; i < m_slots.size(); ++i) {
+                if (m_slots[i] != remote) continue;
+                if (m_links[i] != Bluetooth::LinkState::Down) return;
+                m_slots[i].reset();
+            }
+            auto it = std::find(m_waiting.begin(), m_waiting.end(), remote);
+            if (it != m_waiting.end()) m_waiting.erase(it);
+            QueueFirstSlot();
+            Assign(0, remote);
+            m_displaced.reset();
+        }
+    }
+    AssignWaiting();
+}
+
+void Manager::ResetSession() {
+    {
+        std::lock_guard lock(m_discoveryMutex);
+        m_guestSearching = false;
+        m_guestSearchUntil = {};
+    }
+    {
+        std::lock_guard lock(m_mutex);
+        m_links.fill(Bluetooth::LinkState::Down);
+        const auto reset = [](const std::shared_ptr<Remote>& remote) {
+            if (!remote) return;
+            std::lock_guard remoteLock(remote->mutex);
+            if (remote->phase != Phase::PoweringOff) SetPhase(*remote, Phase::Waiting);
+        };
+        for (const auto& remote : m_slots) reset(remote);
+        for (const auto& remote : m_waiting) reset(remote);
+    }
+    RefreshReservation();
+}
+
+void Manager::AssignWaiting() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto it = m_waiting.begin(); it != m_waiting.end();) {
+        const std::shared_ptr<Remote>& remote = *it;
+        const auto& key = remote->address.empty() ? remote->path : remote->address;
+        size_t slot = Bluetooth::kRemoteSlots;
+        const auto last = m_lastSlot.find(key);
+        // wait for the guest to notice the old remote went away
+        const auto free = [this](size_t i) {
+            return (i != 0 || !m_reserveFirst()) && !m_slots[i] && m_links[i] == Bluetooth::LinkState::Down;
+        };
+        if (last != m_lastSlot.end() && free(last->second)) {
+            slot = last->second;
+        } else {
+            for (size_t i = 0; i < m_slots.size(); ++i) {
+                if (free(i)) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (slot == Bluetooth::kRemoteSlots) return;
+        // remember player one across a disconnect while the mapped controller has the slot
+        if (m_shared && m_reserveFirst() && last != m_lastSlot.end() && last->second == 0 &&
+            m_displaced.expired()) m_displaced = remote;
+        Assign(slot, remote);
+        if (m_displaced.lock() != remote) m_lastSlot[key] = slot;
+        it = m_waiting.erase(it);
+    }
+}
+
+void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
+    std::array<uint8_t, 32> buffer{};
+    while (remote->alive) {
+        const int read = SDL_hid_read_timeout(remote->device, buffer.data(), buffer.size(), kReadTimeoutMs);
+        if (read < 0) {
+            std::lock_guard lock(remote->mutex);
+            remote->alive = false;
+            remote->writeCv.notify_all();
+            break;
+        }
+        if (read == 0) continue;
+        const size_t size = ReportSize(buffer[0], static_cast<size_t>(read));
+        if (size == 0) continue;
+        Report report(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(size));
+
+        std::lock_guard lock(remote->mutex);
+        if (report[0] == 0x20) {
+            remote->battery = BatteryBars(report[6]);
+            remote->extensionAttached = (report[3] & 0x02) != 0;
+            if (!remote->extensionAttached) remote->extension = -1;
+        }
+        // drain reports from the previous game through the host's status request
+        if (remote->park || remote->statusUntil == Clock::time_point::max()) continue;
+        if (Clock::now() < remote->statusUntil) {
+            if (report[0] == 0x20) {
+                remote->statusUntil = {};
+                remote->writeCv.notify_one();
+            }
+            continue;
+        }
+        if (remote->phase == Phase::Linked) {
+            if (report[0] == 0x21 && (report[3] & 0x0F) == 0 && report[4] == 0x00 && report[5] == 0xFA &&
+                (report[3] >> 4) >= 5) {
+                // extension id at 0xa400fa before encryption
+                remote->extension = report[11];
+            }
+            if (remote->input.size() >= kInputQueueLimit) {
+                auto stale = std::find_if(remote->input.begin(), remote->input.end(),
+                                          [](const Report& r) { return r[0] >= 0x30; });
+                if (stale == remote->input.end() && report[0] >= 0x30) continue;
+                remote->input.erase(stale != remote->input.end() ? stale : remote->input.begin());
+            }
+            remote->input.push_back(std::move(report));
+        } else if (Buttons(report) != 0) {
+            if (remote->phase == Phase::Asleep) SetPhase(*remote, Phase::Waiting);
+            if (remote->phase == Phase::Waiting) remote->wake = true;
+        }
+    }
+}
+
+void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
+    auto lastWrite = Clock::now();
+    auto lastBlink = Clock::time_point{};
+    auto lastStatus = Clock::time_point{};
+    bool blinkOn = false;
+    bool appliedRumble = false;
+    const auto write = [&](const Report& report) {
+        if (SDL_hid_write(remote->device, report.data(), report.size()) < 0) {
+            remote->alive = false;
+            return false;
+        }
+        lastWrite = Clock::now();
+        appliedRumble = (report[1] & 0x01) != 0;
+        return true;
+    };
+    std::unique_lock lock(remote->mutex);
+    while (remote->alive) {
+        remote->writeCv.wait_for(lock, std::chrono::milliseconds(100), [&] {
+            return !remote->alive || remote->phase == Phase::PoweringOff || remote->park ||
+                   (!remote->writes.empty() && Clock::now() >= remote->statusUntil);
+        });
+        if (!remote->alive) break;
+        const auto phase = remote->phase;
+        if (phase == Phase::PoweringOff) {
+            lock.unlock();
+            const bool requested = Platform::PowerOff(remote->address);
+            lock.lock();
+            if (requested) {
+                remote->writeCv.wait_for(lock, std::chrono::seconds(5), [&] { return !remote->alive; });
+            }
+            // if the os couldn't disconnect it, a button press can wake it
+            if (remote->alive) SetPhase(*remote, Phase::Asleep);
+            continue;
+        }
+
+        const auto now = Clock::now();
+        if (remote->park) {
+            const uint8_t leds = remote->leds;
+            remote->park = false;
+            if (m_shared) remote->statusUntil = Clock::time_point::max();
+            lock.unlock();
+            if (!Park(remote->device, leds, m_shared)) {
+                remote->alive = false;
+                break;
+            }
+            appliedRumble = false;
+            lastWrite = Clock::now();
+            if (m_shared) {
+                lock.lock();
+                remote->statusUntil = Clock::now() + kStatusTimeout;
+                lock.unlock();
+                if (!write({0x15, 0x00})) break;
+                lastStatus = now;
+            }
+            blinkOn = false;
+            lastBlink = now;
+            lock.lock();
+            continue;
+        }
+
+        Report report;
+        if (phase == Phase::Linked) {
+            if (now < remote->statusUntil) continue;
+            const bool rumbleAllowed = m_rumble();
+            if (!remote->writes.empty()) {
+                report = std::move(remote->writes.front());
+                remote->writes.pop_front();
+                if (!rumbleAllowed) report[1] &= 0xFE;
+            } else {
+                const bool wanted = remote->gameRumble && rumbleAllowed;
+                if (wanted != appliedRumble || now - lastWrite >= kKeepAlive) {
+                    report = {0x10, static_cast<uint8_t>(wanted ? 0x01 : 0x00)};
+                }
+            }
+        } else if (!m_shared && phase == Phase::Waiting && now - lastBlink >= kBlinkInterval) {
+            blinkOn = !blinkOn;
+            lastBlink = now;
+            report = {0x11, static_cast<uint8_t>(blinkOn ? 0xF0 : 0x00)};
+        } else if (m_shared && now - lastStatus >= kStatusInterval) {
+            lastStatus = now;
+            remote->statusUntil = now + kStatusTimeout;
+            report = {0x15, 0x00};
+        } else if (now - lastWrite >= kKeepAlive) {
+            // also how windows notices a remote that went away
+            report = {0x10, 0x00};
+        }
+        if (!report.empty()) {
+            lock.unlock();
+            if (!write(report)) break;
+            lock.lock();
+        }
+    }
+    remote->writeCv.notify_all();
+}
+
+void Manager::DiscoveryLoop() {
+    while (m_running) {
+        const bool available = Platform::Query().pairing;
+        bool automatic = false;
+        {
+            std::unique_lock<std::mutex> lock(m_discoveryMutex);
+            const auto now = Clock::now();
+            bool anyRemote = false;
+            {
+                std::lock_guard<std::mutex> slotLock(m_mutex);
+                for (const auto& remote : m_slots) anyRemote |= remote != nullptr;
+                anyRemote |= !m_waiting.empty();
+            }
+            const bool requested = m_guestSearching || now < m_guestSearchUntil || now < m_pairingUntil;
+            automatic = !requested && !anyRemote && m_autoPair();
+            if (!available || !(requested || automatic)) {
+                m_searching = false;
+                m_discoveryCv.wait_for(lock, std::chrono::seconds(1));
+                continue;
+            }
+        }
+        m_searching = true;
+        std::string status;
+        const int connected = Platform::DiscoverAndPair(m_cancelDiscovery, status);
+        {
+            std::lock_guard<std::mutex> lock(m_discoveryMutex);
+            if (!status.empty()) m_pairingStatus = status;
+            if (connected > 0) {
+                m_scanCv.notify_all();
+            }
+        }
+        if (automatic && connected == 0) {
+            std::unique_lock<std::mutex> lock(m_discoveryMutex);
+            m_discoveryCv.wait_for(lock, kAutoPairPause, [this] {
+                return !m_running || m_guestSearching || Clock::now() < m_pairingUntil;
+            });
+        }
+    }
+    m_searching = false;
+}
+
+SlotInfo Manager::Slot(size_t slot) {
+    SlotInfo info;
+    std::lock_guard lock(m_mutex);
+    if (slot >= m_slots.size()) return info;
+    info.link = m_links[slot];
+    const auto& remote = m_slots[slot];
+    if (!remote || !remote->alive) return info;
+    std::lock_guard remoteLock(remote->mutex);
+    if (remote->phase == Phase::PoweringOff) return info;
+    info.attached = true;
+    info.asleep = remote->phase == Phase::Asleep;
+    info.model = remote->plus ? "Wii Remote Plus" : "Wii Remote";
+    if (remote->extensionAttached) {
+        switch (remote->extension) {
+        case 0x00: info.extension = "Nunchuk"; break;
+        case 0x01: info.extension = "Classic Controller"; break;
+        case 0x03: info.extension = "Classic Controller Pro"; break;
+        default: info.extension = "Extension"; break;
+        }
+    }
+    info.battery = remote->battery;
+    return info;
+}
+
+PairingInfo Manager::Pairing() {
+    PairingInfo info;
+    info.supported = Platform::Query().pairing && m_running;
+    info.searching = m_searching;
+    std::lock_guard<std::mutex> lock(m_discoveryMutex);
+    info.status = m_pairingStatus;
+    return info;
+}
+
+void Manager::StartPairing() {
+    {
+        std::lock_guard<std::mutex> lock(m_discoveryMutex);
+        m_pairingUntil = Clock::now() + kPairingWindow;
+        m_pairingStatus = "Press the red SYNC button (or 1 and 2) on the Wii Remote.";
+    }
+    m_discoveryCv.notify_all();
+}
+
+void Manager::Disconnect(size_t slot) {
+    if (const auto remote = At(slot)) {
+        PowerOff(remote);
+    }
+}
+
+size_t Manager::Waiting() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_waiting.size();
+}
+
+} // namespace PhysicalDetail
+
+RemoteBackend& PhysicalRemotes() {
+    return PhysicalDetail::TheManager();
+}
+
+void StartPhysical(bool shared, bool (*autoPair)(), bool (*rumble)(), bool (*reserveFirst)()) {
+    PhysicalDetail::TheManager().Start(shared, autoPair, rumble, reserveFirst);
+}
+
+void StopPhysical(bool releaseOnly) {
+    PhysicalDetail::TheManager().Stop(releaseOnly);
+}
+
+void ResetPhysicalSession() {
+    PhysicalDetail::TheManager().ResetSession();
+}
+
+void RefreshPhysicalReservation() {
+    PhysicalDetail::TheManager().RefreshReservation();
+}
+
+} // namespace Wiimote

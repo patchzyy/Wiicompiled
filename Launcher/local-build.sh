@@ -592,7 +592,7 @@ publish_built_product() {
     chmod 755 "$destination/$target"
     # cacert.pem is the TLS root bundle the mbed TLS path looks up beside the executable
     # (runtime/src/hle/net/network_ssl.cpp); without it HTTPS fails at runtime.
-    for name in dsp_coef.bin initial_pipeline_cache.db cacert.pem; do
+    for name in dsp_coef.bin initial_pipeline_cache.db cacert.pem wiimote-service-v1; do
         [[ -f "$build/$name" ]] && cp -f "$build/$name" "$destination/"
     done
     # The build only copies the bundle when the executable relinks.

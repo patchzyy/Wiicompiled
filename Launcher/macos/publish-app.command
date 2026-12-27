@@ -95,6 +95,10 @@ cat > "$app/Contents/Info.plist" <<EOF
 EOF
 ditto "$icon" "$resources/$product.icns"
 ditto "$build_dir/$product" "$macos/$product"
+if [[ -f "$build_dir/wiimote-service-v1" ]]; then
+    ditto "$build_dir/wiimote-service-v1" "$resources/wiimote-service-v1"
+    ln -s "../Resources/wiimote-service-v1" "$macos/wiimote-service-v1"
+fi
 for asset in dsp_coef.bin initial_pipeline_cache.db cacert.pem wii_bootstrap; do
     ditto "$build_dir/$asset" "$resources/$asset"
     ln -s "../Resources/$asset" "$macos/$asset"

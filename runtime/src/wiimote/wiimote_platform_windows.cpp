@@ -2,7 +2,7 @@
 
 #include "wiimote_platform.h"
 
-#include "runtime_log.h"
+#include <iostream>
 
 #include <SDL3/SDL_hidapi.h>
 
@@ -214,11 +214,11 @@ int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status) {
                 MarkPaired(address);
                 status = permanent ? "Wii Remote paired. It reconnects with any button from now on."
                                    : "Wii Remote connected for this session (press SYNC to pair it for good).";
-                RT_LOG(RT_TAG_HLE) << "Wii Remote " << address << (permanent ? " paired (SYNC)" : " connected (1+2)")
+                std::cerr << "[hle] Wii Remote " << address << (permanent ? " paired (SYNC)" : " connected (1+2)")
                                    << std::endl;
             } else {
                 status = "Could not pair the Wii Remote. Press its red SYNC button and try again.";
-                RT_LOG(RT_TAG_HLE) << "Wii Remote " << address << ": pairing failed (" << result << ", " << service
+                std::cerr << "[hle] Wii Remote " << address << ": pairing failed (" << result << ", " << service
                                    << ")" << std::endl;
             }
         }

@@ -1,0 +1,84 @@
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+
+
+@contextmanager
+def child(*args, **kwargs):
+    with subprocess.Popen(args, stdin=subprocess.PIPE, text=True, **kwargs) as process:
+        try:
+            yield process
+            if process.wait(timeout=5) != 0:
+                raise subprocess.CalledProcessError(process.returncode, args)
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def read_status(stream, lines):
+    for line in stream:
+        lines.put(line.rstrip("\n"))
+    lines.put(None)
+
+
+def expect_line(lines, expected):
+    deadline = time.monotonic() + 5
+    last = None
+    while True:
+        try:
+            last = lines.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        if last is None or time.monotonic() >= deadline:
+            break
+        if last == expected:
+            return
+    raise AssertionError(f"expected {expected!r}, last service line was {last!r}")
+
+
+def main(service, client):
+    env = os.environ.copy()
+    env.pop("WIICOMPILED_REMOTE_SESSION", None)
+    env.pop("WIICOMPILED_REMOTE_MANAGED", None)
+    subprocess.run([client, "standalone"], env=env, check=True, timeout=5)
+
+    env["WIICOMPILED_REMOTE_SESSION"] = uuid.uuid4().hex
+    subprocess.run([client, "unavailable"], env=env, check=True, timeout=5)
+    with child(service, env=env, stdout=subprocess.PIPE, encoding="utf-8") as host:
+        lines = queue.Queue()
+        threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()
+        idle = "v1\t0\t0\t0\t\t1,4,0\t-\t-\t-"
+        playing = "v1\t0\t0\t1\t\t1,3,1\t-\t-\t-"
+        expect_line(lines, idle)
+        for mode in ("close", "crash", "close", "launcher-exit"):
+            host.stdin.write("launch\n")
+            host.stdin.flush()
+            expect_line(lines, "launched")
+            with child(client, mode, env=env) as game:
+                expect_line(lines, playing)
+                if mode == "launcher-exit":
+                    host.stdin.write("release\n")
+                    host.stdin.close()
+                    expect_line(lines, "busy")
+                game.communicate("\n", timeout=5)
+            if mode != "launcher-exit":
+                expect_line(lines, idle)
+
+    # launcher exits after starting a game but before the runtime connects
+    with child(service, env=env, stdout=subprocess.PIPE, encoding="utf-8") as host:
+        lines = queue.Queue()
+        threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()
+        expect_line(lines, idle)
+        host.stdin.write("launch\n")
+        host.stdin.close()
+        time.sleep(0.1)
+        subprocess.run([client, "launcher-exit"], env=env, input="\n", text=True, check=True, timeout=5)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

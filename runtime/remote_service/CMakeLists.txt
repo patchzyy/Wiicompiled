@@ -1,0 +1,37 @@
+cmake_minimum_required(VERSION 3.22)
+project(WiiRemoteService LANGUAGES CXX)
+find_package(Threads REQUIRED)
+find_package(SDL3 CONFIG REQUIRED)
+include(CTest)
+
+add_executable(WiiRemoteService main.cpp
+    ../src/wiimote/physical_remotes.cpp
+    ../src/wiimote/remote_channel.cpp
+    ../src/wiimote/wiimote_platform_windows.cpp
+    ../src/wiimote/wiimote_platform_unix.cpp)
+target_include_directories(WiiRemoteService PRIVATE ../include)
+target_compile_features(WiiRemoteService PRIVATE cxx_std_20)
+target_compile_definitions(WiiRemoteService PRIVATE NOMINMAX SDL_MAIN_HANDLED)
+target_link_libraries(WiiRemoteService PRIVATE Threads::Threads SDL3::SDL3 ${CMAKE_DL_LIBS})
+if(MINGW)
+    target_link_options(WiiRemoteService PRIVATE -static)
+endif()
+if(WIN32)
+    target_link_libraries(WiiRemoteService PRIVATE advapi32 bthprops winmm)
+endif()
+
+install(TARGETS WiiRemoteService RUNTIME DESTINATION .)
+if(TARGET SDL3::SDL3-shared)
+    if(WIN32 OR APPLE)
+        install(FILES "$<TARGET_FILE:SDL3::SDL3-shared>" DESTINATION .)
+    endif()
+    if(APPLE)
+        set_target_properties(WiiRemoteService PROPERTIES INSTALL_RPATH "@loader_path")
+    elseif(UNIX)
+        install(FILES "$<TARGET_FILE:SDL3::SDL3-shared>" DESTINATION . RENAME "$<TARGET_SONAME_FILE_NAME:SDL3::SDL3-shared>")
+        set_target_properties(WiiRemoteService PROPERTIES INSTALL_RPATH "$ORIGIN")
+    endif()
+endif()
+if(BUILD_TESTING)
+    include(../cmake/RemoteServiceTests.cmake)
+endif()
