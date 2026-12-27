@@ -602,7 +602,10 @@ public sealed partial class CxxLinearCodeGenerator
                     {
                         AppendFlush(sb, pad, helperSync);
                     }
-                    var callExpr = $"{FormatSymbol(call.Target)}({string.Join(", ", args)})";
+                    // pass the restricted context explicitly so an inlined retry loop observes the cr0 write
+                    var callExpr = call.Target == "PPC_Stwcx"
+                        ? $"PPC_StwcxWithContext(ctx, {string.Join(", ", args)})"
+                        : $"{FormatSymbol(call.Target)}({string.Join(", ", args)})";
                     if (!string.IsNullOrWhiteSpace(call.Destination))
                     {
                         sb.AppendLine(IsPairedProducerTarget(call.Target)

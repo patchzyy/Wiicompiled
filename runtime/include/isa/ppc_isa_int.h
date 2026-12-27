@@ -68,6 +68,7 @@ extern "C" void PPC_Stswi(uint32_t rS, uint32_t addr, uint32_t byteCount);
 extern "C" void PPC_Stswx(uint32_t rS, uint32_t addr);
 extern "C" uint32_t PPC_Lwarx(uint32_t addr);
 extern "C" uint32_t PPC_Stwcx(uint32_t addr, uint32_t value);
+extern "C" uint32_t PPC_StwcxWithContext(struct CpuContext* cpu, uint32_t addr, uint32_t value);
 extern "C" uint32_t PPC_Mcrfs(uint32_t dstField, uint32_t srcField);
 extern "C" uint32_t PPC_Eciwx(uint32_t addr);
 extern "C" void PPC_Ecowx(uint32_t addr, uint32_t value);

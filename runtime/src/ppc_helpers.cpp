@@ -398,7 +398,11 @@ extern "C" uint32_t PPC_Lwarx(uint32_t addr)
 
 extern "C" uint32_t PPC_Stwcx(uint32_t addr, uint32_t value)
 {
-    CpuContext* cpu = TryGetCpuContext();
+    return PPC_StwcxWithContext(TryGetCpuContext(), addr, value);
+}
+
+extern "C" uint32_t PPC_StwcxWithContext(CpuContext* cpu, uint32_t addr, uint32_t value)
+{
     const bool success = g_hasReservation && g_reservationAddr == addr;
     g_hasReservation = false;
     if (success)

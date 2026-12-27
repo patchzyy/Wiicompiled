@@ -32,6 +32,13 @@ public sealed class PpcLogicalCorrectnessTests
         var store = Assert.Single(lifted.OfType<IrCall>());
         Assert.Equal("PPC_Stwcx", store.Target);
         Assert.Equal(IrValue.Register("r3"), store.Arguments[1]);
+
+        var retry = new IrFunction("store_conditional", "entry",
+        [
+            new IrBasicBlock("entry", lifted.Append<IrInstruction>(new IrBranch("bne", "entry", "exit")).ToArray()),
+            new IrBasicBlock("exit", [new IrReturn(null)])
+        ]);
+        Assert.Contains("PPC_StwcxWithContext(ctx, ", Emit(retry), StringComparison.Ordinal);
     }
 
     [Theory]
