@@ -124,7 +124,7 @@ public static class ModDataPatchWriter
         sb.AppendLine("}");
         sb.AppendLine();
         sb.AppendLine("void ApplyExecutableBasePatches() {");
-        foreach (var patch in patchPlan.ExecutablePatches.OrderBy(p => p.CommandAddress))
+        foreach (var patch in patchPlan.ExecutablePatches)
         {
             EmitBaseExecutablePatch(sb, patch, moduleLinkBase);
         }

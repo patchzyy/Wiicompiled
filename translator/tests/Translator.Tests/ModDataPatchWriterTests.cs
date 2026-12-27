@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using Translator.Core.Mods;
+using Translator.Core.Parsing.Kamek;
 
 namespace Translator.Tests;
 
@@ -116,6 +118,108 @@ public sealed class ModDataPatchWriterTests
 
             Assert.NotEqual(before, after);
             Assert.Contains("sha256=", after, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void WritePreservesCommandStreamOrderForOverlappingExecutablePatches()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "mkw-mod-data-order-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var baseDir = Path.Combine(root, "base");
+            var overlayOutDir = Path.Combine(root, "overlay");
+            var cppPath = Path.Combine(root, "cpp", "mod_data_patches.cpp");
+            Directory.CreateDirectory(baseDir);
+            Directory.CreateDirectory(overlayOutDir);
+
+            var baseImage = new byte[0x10];
+            File.WriteAllBytes(Path.Combine(baseDir, "base_text.bin"), baseImage);
+
+            const uint moduleBase = 0x81200000u;
+            var chunk = new KamekChunk(
+                0,
+                0,
+                0,
+                0x10,
+                0,
+                0,
+                0x30,
+                new byte[0x10],
+                [
+                    // Earlier Write16 at +2 must be overwritten by the later Write32 at +0.
+                    new KamekCommand(0, 0, KamekCommandId.Write16, true, 0x80001006u, [0x7530u]),
+                    new KamekCommand(4, 0, KamekCommandId.Write32, true, 0x80001004u, [0x7C601B78u])
+                ]);
+
+            var manifest = new BaseManifest(
+                "test",
+                1,
+                "RMCP01",
+                "P",
+                "hash",
+                0,
+                [
+                    new BaseSectionMetadata(".text", "main.dol", 0x80001000u, 0x80001010u, true, false, "base_text.bin", 0)
+                ],
+                [
+                    new BaseFunctionRangeMetadata(0x80001000u, 0x80001010u, "func_80001000", ".text", 0, "test", ["Executable"])
+                ],
+                "ranges.json");
+
+            var plan = KamekPatchPlanner.Build(chunk, manifest, moduleBase);
+            var overlayResult = OverlayFunctionBuilder.BuildAndWrite(chunk, manifest, plan, baseDir, overlayOutDir);
+            var overlay = Assert.Single(overlayResult.OverlayFunctions);
+            var overlayImage = File.ReadAllBytes(Path.Combine(overlayOutDir, "overlay_images", overlay.ImageFile));
+
+            ModDataPatchWriter.Write(
+                cppPath,
+                plan,
+                0x803992E0u,
+                manifest,
+                [],
+                new byte[0x10],
+                null,
+                null,
+                0x10u,
+                0x40u,
+                moduleBase,
+                moduleBase,
+                false);
+
+            var cpp = File.ReadAllText(cppPath);
+            var applyStart = cpp.IndexOf("void ApplyExecutableBasePatches() {", StringComparison.Ordinal);
+            Assert.True(applyStart >= 0, "Expected ApplyExecutableBasePatches() in emitted C++.");
+            var applyEnd = cpp.IndexOf('}', applyStart);
+            var applyBody = cpp[applyStart..applyEnd];
+
+            var write16Index = applyBody.IndexOf("PatchGuestU16(0x80001006u, 0x7530u);", StringComparison.Ordinal);
+            var write32Index = applyBody.IndexOf("PatchGuestU32(0x80001004u, 0x7C601B78u);", StringComparison.Ordinal);
+            Assert.True(write16Index >= 0, "Expected PatchGuestU16 call in ApplyExecutableBasePatches().");
+            Assert.True(write32Index >= 0, "Expected PatchGuestU32 call in ApplyExecutableBasePatches().");
+            Assert.True(write16Index < write32Index, "Expected Write16 at +2 to be emitted before Write32 at +0.");
+
+            var simulatedGuest = new byte[0x10];
+            foreach (var line in applyBody.Split('\n'))
+            {
+                if (line.Contains("PatchGuestU16(0x80001006u, 0x7530u);", StringComparison.Ordinal))
+                {
+                    BinaryPrimitives.WriteUInt16BigEndian(simulatedGuest.AsSpan(6, 2), (ushort)0x7530u);
+                }
+                else if (line.Contains("PatchGuestU32(0x80001004u, 0x7C601B78u);", StringComparison.Ordinal))
+                {
+                    BinaryPrimitives.WriteUInt32BigEndian(simulatedGuest.AsSpan(4, 4), 0x7C601B78u);
+                }
+            }
+
+            Assert.Equal(overlayImage, simulatedGuest);
         }
         finally
         {
