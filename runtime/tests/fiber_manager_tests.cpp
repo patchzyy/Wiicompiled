@@ -7,6 +7,7 @@
 #include <thread>
 #include "hle_stubs.h"
 #include "memory_slow_test_support.h"
+#include "nand_commit.h"
 
 // Count native stack lifetimes while exercising the platform's real handoff.
 #define HostContext FiberTestBackend
@@ -23,6 +24,8 @@ extern "C" void OSExitThread_HLE(CpuContext*);
 extern "C" void OSCancelThread_HLE(CpuContext*);
 extern "C" void OSJoinThread_HLE(CpuContext*);
 extern "C" void OSYieldThread_HLE(CpuContext*);
+void NandQueueCommandCallback(uint32_t, int32_t, uint32_t);
+void NandQueueCommitCallback(uint32_t, uint32_t, std::shared_ptr<NandCommit::Pending>, uint32_t, uint8_t, int32_t);
 void NandQueueIosCallback(uint32_t, int32_t, uint32_t);
 bool NandProcessPendingCallbacks(CpuContext*, int);
 void LogNandError(const char*, const char*, ...) { std::abort(); }
@@ -560,6 +563,64 @@ void RecordNandCallback(CpuContext* cpu)
     ++g_stage;
 }
 
+void TestNandCommandReuse()
+{
+    Fixture fixture;
+    Register(kCallback, [](CpuContext*) { CHECK(false); });
+    Register(kCallback + 4, [](CpuContext* cpu) {
+        CHECK(cpu->gpr[3] == 0 && cpu->gpr[4] == (g_stage == 0 ? kObject : kOutput));
+        ++g_stage;
+    });
+    NandQueueCommandCallback(kCallback, 0, kObject);
+    CHECK(Memory::Read32(kObject + 4) == kCallback);
+    NandQueueCommandCallback(kCallback + 4, 17, kObject + 0x40000000u);
+    NandQueueCommandCallback(kCallback + 4, 0, kObject);
+    NandQueueCommandCallback(kCallback, 0, kOutput);
+    Memory::Write32(kOutput + 4, 0);
+    CHECK(NandProcessPendingCallbacks(&g_cpu, 8));
+    CHECK(g_stage == 1);
+    NandQueueIosCallback(kCallback + 4, 0, kOutput);
+    CHECK(Memory::Read32(kOutput + 4) == 0);
+    CHECK(NandProcessPendingCallbacks(&g_cpu, 8));
+    CHECK(g_stage == 2);
+    NandQueueCommandCallback(kCallback, -1, 0xfffffffcu);
+    NandQueueCommandCallback(kCallback, -1, 0x80000000u + static_cast<uint32_t>(g_memory.size()) - 4);
+    CHECK(!NandProcessPendingCallbacks(&g_cpu, 8));
+}
+
+void TestSupersededNandClose()
+{
+    Fixture fixture;
+    Register(kCallback, [](CpuContext* cpu) {
+        CHECK(cpu->gpr[3] == (g_stage == 0 ? 11u : 22u) && cpu->gpr[4] == kObject);
+        ++g_stage;
+    });
+    constexpr uint32_t openFlag = kOutput + 0x8a;
+    Memory::Write32(kOutput, 7);
+    Memory::Write8(openFlag, 1);
+    auto close = std::make_shared<NandCommit::Pending>();
+    NandQueueCommitCallback(kCallback, kObject, close, kOutput, 2, 7);
+    NandQueueIosCallback(kCallback, 11, kObject);
+    NandQueueCommandCallback(kCallback, 22, kObject);
+    CHECK(NandProcessPendingCallbacks(&g_cpu, 8));
+    CHECK(g_stage == 2 && Memory::Read8(openFlag) == 1);
+    close->done.store(true);
+    CHECK(NandProcessPendingCallbacks(&g_cpu, 8));
+    CHECK(g_stage == 2 && Memory::Read8(openFlag) == 2);
+
+    for (uint32_t fd : {8u, 9u}) {
+        Memory::Write32(kOutput, 8);
+        Memory::Write8(openFlag, 1);
+        close = std::make_shared<NandCommit::Pending>();
+        NandQueueCommitCallback(kCallback, kObject, close, kOutput, 2, 8);
+        Memory::Write32(kObject + 4, 0);
+        Memory::Write32(kOutput, fd);
+        close->done.store(true);
+        CHECK(NandProcessPendingCallbacks(&g_cpu, 8));
+        CHECK(g_stage == 2 && Memory::Read8(openFlag) == (fd == 8 ? 2 : 1));
+    }
+}
+
 void TestYieldCompletesNandWrite()
 {
     Fixture fixture;
@@ -834,15 +895,17 @@ Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::s
     : std::runtime_error(std::string(reason)), address_(address), length_(length), reason_(reason) {}
 bool Memory::Contains(uint32_t address, size_t length)
 {
+    address &= ~0x40000000u;
     return address >= 0x80000000 && address - 0x80000000 < g_memory.size() &&
            length <= g_memory.size() - (address - 0x80000000);
 }
 uint8_t* Memory::GetPointer(uint32_t address, size_t length)
 {
     if (!Contains(address, length)) throw AccessViolation(address, length, "test memory bounds");
-    return g_memory.data() + address - 0x80000000;
+    return g_memory.data() + ((address & ~0x40000000u) - 0x80000000);
 }
 uint8_t* Memory::GetPointer(uint32_t address) { return GetPointer(address, 1); }
+uint8_t MemoryInline::Read8Slow(uint32_t address) { return *Memory::GetPointer(address, 1); }
 uint16_t MemoryInline::Read16Slow(uint32_t address)
 {
     const uint8_t* p = Memory::GetPointer(address, 2);
@@ -937,6 +1000,7 @@ void VI_HLE_PollRetrace(CpuContext*) {}
 void VI_HLE_WaitForNextRetracePoll() { std::abort(); }
 bool VI_HLE_IsAdvancingRetrace() { return false; }
 void Audio_HLE_Poll(CpuContext*) {}
+void Audio_HLE_PollDeferred() { CHECK(OS_HLE_InterruptsEnabled()); }
 
 int main()
 {
@@ -949,6 +1013,8 @@ int main()
     TestRepeatedExplicitExits();
     TestInactiveReplacementAndCancel();
     TestCallbackOwnerExit();
+    TestNandCommandReuse();
+    TestSupersededNandClose();
     TestYieldCompletesNandWrite();
     TestNandCallbackOwnerExit();
     TestYieldingNandCallback();

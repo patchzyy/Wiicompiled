@@ -18,6 +18,9 @@ bool failOpen = false;
 bool failResume = false;
 bool failGain = false;
 float gain = 1.0f;
+float speed = 1.0f;
+int queuedBytes = 0;
+int pushed = 0;
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -51,16 +54,76 @@ extern "C" bool SDL_SetAudioStreamGain(SDL_AudioStream*, float value) {
     gain = value;
     return !failGain;
 }
-extern "C" int SDL_GetAudioStreamQueued(SDL_AudioStream*) { return 0; }
-extern "C" bool SDL_PutAudioStreamData(SDL_AudioStream*, const void*, int) { return true; }
+extern "C" bool SDL_SetAudioStreamFrequencyRatio(SDL_AudioStream*, float ratio) {
+    speed = ratio;
+    return true;
+}
+extern "C" int SDL_GetAudioStreamQueued(SDL_AudioStream*) { return queuedBytes; }
+extern "C" bool SDL_PutAudioStreamData(SDL_AudioStream*, const void*, int) { ++pushed; return true; }
+
+static void TestOutputDrift(AudioBackend& audio) {
+    int16_t block[192]{};
+    double bytes = 0;
+    for (int i = 0; i < 60000; ++i) {
+        queuedBytes = static_cast<int>(bytes);
+        Require(audio.PushSamplesLE16(block, 192), "failed to submit audio");
+        Require(speed >= 1.0f && speed <= 1.003f, "excessive clock correction");
+        bytes += sizeof(block) * (1.0 - 0.999 * speed);
+    }
+    Require(pushed == 60000 && speed > 1.0f && bytes < 12800, "device drift caused audio loss");
+    queuedBytes = 0;
+    for (int i = 0; i < 100; ++i) audio.PushSamplesLE16(block, 192);
+    Require(speed == 1.0f, "normal playback stayed accelerated");
+}
+
+static void TestFrameSpacedDma() {
+    constexpr double block = 0.003;
+    for (unsigned interval : {20'000u, 33'333u, 40'000u}) {
+        for (bool mixing : {false, true}) {
+            AudioDmaClock clock;
+            unsigned blocks = 0;
+            for (unsigned frame = 1; frame <= 300; ++frame) {
+                // each notification wakes the consumer, which can return to idle immediately.
+                if (clock.Poll(interval, block, mixing)) ++blocks;
+                while (clock.Poll(0, block, mixing)) ++blocks;
+                const unsigned elapsed = frame * interval;
+                Require(blocks * 3000 <= elapsed, "dma ran ahead of the guest clock");
+                Require(elapsed - blocks * 3000 <= (mixing ? 6000u : 3000u), "frame-spaced dma fell behind");
+            }
+        }
+    }
+}
+
+static void TestDmaNotificationBacklog() {
+    constexpr double block = 0.003;
+    AudioDmaClock clock;
+    int queued = 0;
+    int consumed = 0;
+    for (int poll = 0; poll < 32; ++poll) {
+        if (clock.Poll(poll == 0 ? 40'000 : 1'000, block, false)) {
+            Require(queued < 4, "dma overflowed the sound thread queue");
+            ++queued;
+        }
+        // the consumer only runs at a safe scheduling point after the poll.
+        if (poll % 4 == 3) {
+            consumed += queued;
+            queued = 0;
+        }
+    }
+    Require(consumed == 23 && clock.Pending() < block, "dma lost the outstanding blocks");
+    clock = {};
+    Require(!clock.Poll(40'000, block, false, true), "nested poll delivered a dma block");
+    Require(clock.Poll(0, block, false) && clock.Pending() > 0.036, "idle poll consumed multiple dma blocks");
+    for (int i = 0; i < 12; ++i) Require(clock.Poll(0, block, false), "idle poll lost a queued block");
+    Require(!clock.Poll(0, block, false), "idle poll delivered an extra block");
+}
 
 static void TestDmaCatchUp() {
     AudioDmaClock clock;
     constexpr double block = 0.003;
     int blocks = 0;
     auto poll = [&](unsigned us) {
-        clock.Advance(us, block);
-        for (int i = 0; i < 4 && clock.Consume(block, false); ++i) ++blocks;
+        if (clock.Poll(us, block, false)) ++blocks;
     };
 
     for (int i = 0; i < 300; ++i) poll(1000);
@@ -75,18 +138,17 @@ static void TestDmaCatchUp() {
     }
     Require(blocks == 353, "catch-up lost or duplicated samples");
     clock = {};
-    clock.Advance(3000, block);
-    Require(!clock.Consume(block, true), "mix worker should be allowed one block of slack");
-    clock.Advance(3000, block);
-    Require(clock.Consume(block, true) && clock.Consume(block, false), "deferred mix did not drain");
+    Require(!clock.Poll(3000, block, true), "mix worker should be allowed one block of slack");
+    Require(clock.Poll(3000, block, true) && clock.Poll(0, block, false), "deferred mix did not drain");
     clock = {};
-    clock.Advance(100000, 0.125);
-    clock.Advance(25000, 0.125);
-    Require(clock.Consume(0.125, false), "a long dma transfer must still finish");
+    Require(!clock.Poll(100000, 0.125, false), "a long dma transfer completed early");
+    Require(clock.Poll(25000, 0.125, false), "a long dma transfer must still finish");
 }
 
 int main() {
     try {
+        TestFrameSpacedDma();
+        TestDmaNotificationBacklog();
         TestDmaCatchUp();
         auto& audio = AudioBackend::Instance();
         const int16_t samples[] = {1, 2};
@@ -103,6 +165,7 @@ int main() {
         Require(references == 1 && quitCalls == 1, "failed open leaked subsystem reference");
         failOpen = false;
         Require(audio.Init(32000, 2), "initial stream failed");
+        TestOutputDrift(audio);
         const int initialized = initCalls;
         const int opened = opens;
         Require(audio.Init(32000, 2) && opens == opened, "same format reopened stream");

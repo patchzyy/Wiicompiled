@@ -95,6 +95,7 @@ static bool TryGetRawDirectFifoVertexSize(GXVtxFmt fmt, uint32_t& vertexSize) {
 
 void GxStream::PrepareImmediateDirectDraw() {
     auto& g = g_hleGxState;
+    g.fifoPackedIndices = false;
     g.fifoDirectBytesRemaining = 0;
     g.fifoDirectVertexSize = 0;
     g.fifoPendingDrawGeneration = g.vtxStateGeneration;
@@ -199,6 +200,28 @@ static void DecodeColorFromArray(uint32_t addr, GXCompType type, GXCompCnt cnt, 
     DecodeColorBytes(bytes, type, cnt, out);
 }
 
+// keep this in sync with the integer paths in submitattribute.
+static bool SubmitAttributeReadsFloatComps(GXAttr attr, const VtxAttrFmt& fmt) {
+    switch (attr) {
+    case GX_VA_POS:
+    case GX_VA_NRM:
+    case GX_VA_TEX0: case GX_VA_TEX1: case GX_VA_TEX2: case GX_VA_TEX3:
+    case GX_VA_TEX4: case GX_VA_TEX5: case GX_VA_TEX6: case GX_VA_TEX7:
+        break;
+    default:
+        return true;
+    }
+    switch (fmt.type) {
+    case GX_U8:
+    case GX_S8:
+    case GX_U16:
+    case GX_S16:
+        return false;
+    default:
+        return true;
+    }
+}
+
 void SubmitIndexedAttribute(GXAttr attr, uint32_t index) {
     const auto& fmt = g_hleGxState.vtxAttrFmt[g_hleGxState.currentVtxFmt][attr];
     const auto& arr = g_hleGxState.vtxArray[attr];
@@ -234,28 +257,6 @@ void SubmitIndexedAttribute(GXAttr attr, uint32_t index) {
     float comps[9]{};
     u32 rawComps[9]{};
     switch (attr) {
-    case GX_VA_POS: {
-        const int count = static_cast<int>(AttrCompCount(GX_VA_POS, fmt, 0u));
-        const int step = GetCompSizeBytes(fmt.type);
-        uint32_t addr = baseAddr;
-        for (int i = 0; i < count; ++i, addr += step) {
-            comps[i] = ReadArrayComp(addr, fmt.type, fmt.frac);
-            rawComps[i] = ReadArrayRawComp(addr, fmt.type);
-        }
-        SubmitAttribute(attr, comps, fmt, rawComps);
-        break;
-    }
-    case GX_VA_NRM: {
-        const int count = static_cast<int>(AttrCompCount(GX_VA_NRM, fmt, 0u));
-        const int step = GetCompSizeBytes(fmt.type);
-        uint32_t addr = baseAddr;
-        for (int i = 0; i < count; ++i, addr += step) {
-            comps[i] = ReadArrayComp(addr, fmt.type, fmt.frac);
-            rawComps[i] = ReadArrayRawComp(addr, fmt.type);
-        }
-        SubmitAttribute(attr, comps, fmt, rawComps);
-        break;
-    }
     case GX_VA_CLR0:
     case GX_VA_CLR1: {
         GXColor color{};
@@ -267,46 +268,24 @@ void SubmitIndexedAttribute(GXAttr attr, uint32_t index) {
         }
         break;
     }
+    case GX_VA_POS:
+    case GX_VA_NRM:
     case GX_VA_TEX0: case GX_VA_TEX1: case GX_VA_TEX2: case GX_VA_TEX3:
     case GX_VA_TEX4: case GX_VA_TEX5: case GX_VA_TEX6: case GX_VA_TEX7: {
-        // Every GX_VA_TEXn shares one component layout, so the constant here is
-        // exact for whichever of them `attr` is.
-        const int count = static_cast<int>(AttrCompCount(GX_VA_TEX0, fmt, 0u));
-        const int step = GetCompSizeBytes(fmt.type);
-        uint32_t addr = baseAddr;
-        for (int i = 0; i < count; ++i, addr += step) {
-            comps[i] = ReadArrayComp(addr, fmt.type, fmt.frac);
-            rawComps[i] = ReadArrayRawComp(addr, fmt.type);
+        const auto count = AttrCompCount(attr, fmt, 0u);
+        const auto step = GetCompSizeBytes(fmt.type);
+        const bool needFloats = SubmitAttributeReadsFloatComps(attr, fmt);
+        for (uint32_t i = 0; i < count; ++i) {
+            rawComps[i] = ReadArrayRawComp(baseAddr + i * step, fmt.type);
+            if (needFloats) {
+                comps[i] = ConvertCompToFloat(rawComps[i], fmt.type, fmt.frac);
+            }
         }
         SubmitAttribute(attr, comps, fmt, rawComps);
         break;
     }
     default:
         break;
-    }
-}
-
-// Mirrors the raw-integer fast paths in SubmitAttribute below: for those
-// (attr, type) pairs the float component buffer is never read, so the direct
-// FIFO path can skip building it.
-static bool SubmitAttributeReadsFloatComps(GXAttr attr, const VtxAttrFmt& fmt) {
-    switch (attr) {
-    case GX_VA_POS:
-    case GX_VA_NRM:
-    case GX_VA_TEX0: case GX_VA_TEX1: case GX_VA_TEX2: case GX_VA_TEX3:
-    case GX_VA_TEX4: case GX_VA_TEX5: case GX_VA_TEX6: case GX_VA_TEX7:
-        break;
-    default:
-        return true;
-    }
-    switch (fmt.type) {
-    case GX_U8:
-    case GX_S8:
-    case GX_U16:
-    case GX_S16:
-        return false;
-    default:
-        return true;
     }
 }
 
@@ -441,11 +420,82 @@ static bool TryAppendIncompleteXfWord(u32 value) {
     return true;
 }
 
+// use one writer for the entire draw. the typed writer tracks its own texture slot.
+static bool CanCopyIndexedDraw() {
+    const auto& g = g_hleGxState;
+    if (g.currentAttr != GX_VA_POS || g.vtxDesc[GX_VA_POS] == GX_NONE) return false;
+    for (int attr = 0; attr < 26; ++attr) {
+        const auto type = g.vtxDesc[attr];
+        if (type == GX_NONE) continue;
+        if (type != GX_INDEX8 && type != GX_INDEX16) return false;
+        if (attr != GX_VA_POS && (attr < GX_VA_TEX0 || attr > GX_VA_TEX7)) return false;
+        const auto& fmt = g.vtxAttrFmt[g.currentVtxFmt][attr];
+        if (static_cast<uint32_t>(fmt.type) > GX_F32 || static_cast<uint32_t>(fmt.cnt) > 1u ||
+            fmt.frac > 31 || !g.vtxArray[attr].base || !g.vtxArray[attr].stride) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void CopyIndexedAttribute(GXAttr attr, uint32_t index) {
+    const auto& g = g_hleGxState;
+    const auto& arr = g.vtxArray[attr];
+    const auto& fmt = g.vtxAttrFmt[g.currentVtxFmt][attr];
+    const auto length = GetDirectAttrByteSizeForFifo(attr, fmt);
+    const auto address = arr.base + index * arr.stride;
+    // the guest array and the direct fifo use the same big-endian layout.
+    if (arr.base && arr.stride) {
+        if (const auto* data = MemoryInline::GetPointerFast(address, length)) {
+            aurora::gx::fifo::write_raw_draw_data(data, length);
+            return;
+        }
+    }
+
+    // keep the original access widths when the range spans guest mappings.
+    uint8_t bytes[3 * sizeof(float)]{};
+    if (arr.base && arr.stride) {
+        const auto step = GetCompSizeBytes(fmt.type);
+        for (uint32_t i = 0; i < length; i += step) {
+            const auto value = ReadArrayRawComp(address + i, fmt.type);
+            if (step == 4) BigEndian::Write32(bytes + i, value);
+            else if (step == 2) BigEndian::Write16(bytes + i, static_cast<u16>(value));
+            else bytes[i] = static_cast<u8>(value);
+        }
+    }
+    aurora::gx::fifo::write_raw_draw_data(bytes, length);
+}
+
+static void FinishFifoAttribute(GXAttr attr) {
+    auto& g = g_hleGxState;
+    g.currentAttr = g.NextEnabledAttr(attr);
+    g.currentComp = 0;
+    if (g.currentAttr == GX_VA_NULL) {
+        g.ResetVertex();
+        if (g.vertsRemaining > 0 && --g.vertsRemaining == 0) {
+            g.inBegin = false;
+            g.auroraBeginCalled = false;
+            g.fifoPackedIndices = false;
+            GXEnd();
+        }
+    }
+}
+
 static MKW_PPC_NO_INLINE void HleFifoWriteGeneral(u32 val, uint32_t sizeBytes);
 
 // `val` is a raw big-endian bit pattern: the FIFO stream is type-agnostic, and
 // the float entry point converts before it gets here.
 void HleFifoWrite(u32 val, uint32_t sizeBytes) {
+    auto& g = g_hleGxState;
+    if (g.fifoPackedIndices && g.inBegin && g.auroraBeginCalled && !g.fifoByteCount &&
+        g.fifoPendingDrawGeneration == g.vtxStateGeneration && !IsDisplayListActive()) {
+        const auto attr = g.currentAttr;
+        if (sizeBytes == (g.vtxDesc[attr] == GX_INDEX16 ? 2u : 1u)) {
+            CopyIndexedAttribute(attr, sizeBytes == 2 ? static_cast<u16>(val) : static_cast<u8>(val));
+            FinishFifoAttribute(attr);
+            return;
+        }
+    }
     if (!IsDisplayListActive() && g_hleGxState.fifoDirectBytesRemaining != 0) {
         const uint32_t count = sizeBytes == 0 || sizeBytes > 4 ? 4u : sizeBytes;
         uint8_t bytes[4];
@@ -665,27 +715,11 @@ parseBufferedPackets:
         PublishAuroraVtxState(g_hleGxState.currentVtxFmt);
         EnsureDefaultGxAlphaCompare();
         GXBegin(g_hleGxState.currentPrim, g_hleGxState.currentVtxFmt, static_cast<u16>(g_hleGxState.vertsRemaining));
+        g_hleGxState.fifoPackedIndices = CanCopyIndexedDraw();
+        g_hleGxState.fifoPendingDrawGeneration = g_hleGxState.vtxStateGeneration;
         g_hleGxState.auroraBeginCalled = true;
         GXMarkFrameWork();
     }
-
-    auto finishVertexIfNeeded = [&](GXAttr prevAttr) {
-        g_hleGxState.currentAttr = g_hleGxState.NextEnabledAttr(prevAttr);
-        g_hleGxState.currentComp = 0;
-        if (g_hleGxState.currentAttr == GX_VA_NULL) {
-            g_hleGxState.ResetVertex();
-            if (g_hleGxState.vertsRemaining > 0) {
-                g_hleGxState.vertsRemaining--;
-                if (g_hleGxState.vertsRemaining == 0) {
-                    g_hleGxState.inBegin = false;
-                    g_hleGxState.auroraBeginCalled = false;
-                    if (!recordOnly) {
-                        GXEnd();
-                    }
-                }
-            }
-        }
-    };
 
     while (true) {
         if (!g_hleGxState.inBegin) {
@@ -707,7 +741,7 @@ parseBufferedPackets:
             if (!recordOnly) {
                 GXMatrixIndex1u8(attr, static_cast<u8>(raw));
             }
-            finishVertexIfNeeded(attr);
+            FinishFifoAttribute(attr);
             continue;
         }
 
@@ -738,7 +772,7 @@ parseBufferedPackets:
                         GXColor4u8(color.r, color.g, color.b, color.a);
                     }
                 }
-                finishVertexIfNeeded(attr);
+                FinishFifoAttribute(attr);
                 continue;
             }
             
@@ -760,7 +794,7 @@ parseBufferedPackets:
                 if (!recordOnly) {
                     SubmitAttribute(attr, g_hleGxState.compBuffer, fmt, g_hleGxState.rawCompBuffer);
                 }
-                finishVertexIfNeeded(attr);
+                FinishFifoAttribute(attr);
             }
             continue;
         }
@@ -774,13 +808,16 @@ parseBufferedPackets:
                 if (!consumeBytes(idxSize, raw[i])) break;
             }
             if (!recordOnly) {
-                if (attr == GX_VA_NRM && indexCount == 3u) {
+                if (g_hleGxState.fifoPackedIndices &&
+                    g_hleGxState.fifoPendingDrawGeneration == g_hleGxState.vtxStateGeneration) {
+                    CopyIndexedAttribute(attr, raw[0]);
+                } else if (attr == GX_VA_NRM && indexCount == 3u) {
                     SubmitIndexedNormalNBT3(raw, fmt);
                 } else {
                     SubmitIndexedAttribute(attr, raw[0]);
                 }
             }
-            finishVertexIfNeeded(attr);
+            FinishFifoAttribute(attr);
             continue;
         }
 

@@ -39,7 +39,11 @@ void InvalidateEfbCopyDestinationsForRange(uint32_t, uint32_t) {}
 extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t, uint32_t) {}
 void UpdateMkwDynamicAspectSurface(uint32_t, uint32_t) {}
 void VI_HLE_PollRetrace(CpuContext*) {}
+namespace Wiimote {
+void SampleGamepad() {}
+}
 void Audio_HLE_PollDeferred() {}
+void OS_HLE_RescheduleAfterWait() {}
 extern "C" void OS_HLE_ProcessAlarmsDeferred(int) {}
 bool Fiber::GuestFiberManager::IsInitialized() { return false; }
 void NandCommit::WaitForPendingCommits() noexcept {}

@@ -39,6 +39,7 @@ PPC_NATIVE_OVERRIDE(GXReadDrawSync, GX__ReadDrawSync, uint32_t, (), ());
 
 extern "C" void GX__DrawDone() {
     VI_HLE_NoteDrawThread();
+    ServiceDeferredTimingDuringGxWork();
     if (GxWorker::ShouldDefer() && g_auroraFrameBeginDeferred) {
         // Drain the copy before starting the next frame. Keep the normal
         // draw-done token and callback even when the frame ended early.
@@ -47,7 +48,10 @@ extern "C" void GX__DrawDone() {
     }
     GX_SYNC_INLINE(PerfStats::WaitSite::GXDrawDone);
     try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
-    GXDrawDone();
+    {
+        PerfStats::WaitScope wait{PerfStats::WaitSite::GXDrawDone};
+        GXDrawDone();
+    }
     GxInterrupts::FinishDraw();
     try { Memory::Write8(kGxDrawDoneFlagAddr, 1); } catch (...) {}
 }

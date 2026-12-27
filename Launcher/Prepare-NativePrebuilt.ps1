@@ -10,6 +10,7 @@ param(
     [string]$OutputDirectory,
     [string]$StageDirectory = 'build/native-prebuilt-stage',
     [switch]$KeepStage,
+    [switch]$SkipPlatformTests,
     # Maintainer iteration aid: keep an already configured staging build so a
     # re-harvest does not recompile aurora from scratch.
     [switch]$ReuseStage,
@@ -86,6 +87,7 @@ try {
         -Ninja $ninja -CCompiler $cc -CxxCompiler $cxx -ResourceCompiler $windres `
         -DependenciesDirectory $dependencies `
         -AdditionalArguments @('-DMKW_BUILD_PRODUCTS=OFF', "-DMKW_NATIVE_PREBUILT_EXPORT_DIR=$(ConvertTo-MkwCMakePath $exportDirectory)")
+    if ($SkipPlatformTests) { $configure += '-DMKW_BUILD_PLATFORM_TESTS=OFF' }
     Invoke-Checked $cmake $configure 'Configuring the aurora/third-party staging build' -LogPrefix 'MKWNP'
 
     $metaPath = Join-Path $exportDirectory 'meta.txt'
@@ -144,7 +146,10 @@ function Get-NinjaValue($Variables, [string]$Name) {
 }
 function Split-NinjaList([string]$Value) {
     if ([string]::IsNullOrWhiteSpace($Value)) { return , [string[]]@() }
-    return , [string[]]@($Value -split '\s+' | Where-Object { $_ })
+    # keep quoted windows paths together, including -I"path with spaces".
+    return , [string[]]@([regex]::Matches($Value, '(?:[^\s"]+|"[^"]*")+') | ForEach-Object {
+        $_.Value -replace '(?<!\\)"', ''
+    })
 }
 function Subtract-Ordered([string[]]$All, [string[]]$Remove) {
     if ($null -eq $All) { return [string[]]@() }

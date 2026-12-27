@@ -50,6 +50,9 @@ public sealed class NewGameTests
         }
         File.WriteAllBytes(Path.Combine(files, "engine.rel.LZ"), compressed.ToArray());
         File.WriteAllBytes(Path.Combine(files, "compressed.REL"), "Yay0"u8.ToArray());
+        var resource = Path.Combine(files, "menu.rel");
+        byte[] chunk = [.. "RELO"u8, 0, 0, 0, 64, 0, 0, 0, 12, 0x44, 0x33, 0x22, 0x11, .. "INFO"u8, .. new byte[44]];
+        File.WriteAllBytes(resource, [.. chunk, .. chunk]);
 
         string[] args = partitioned ? ["new-game", disc, "--name", "the game"] : ["new-game", disc];
         var run = workspace.RunChecked(args);
@@ -70,6 +73,12 @@ public sealed class NewGameTests
         Assert.Equal(new byte[] { 42 }, File.ReadAllBytes(workspace.Dol));
         Assert.Equal(Path.Combine(directory, "Assets", "main.dol"), project.Inputs.Dol.Path);
         Assert.Equal(module, File.ReadAllBytes(rel.Path));
+        Assert.False(File.Exists(Path.Combine(directory, "Assets", "modules", "menu.rel")));
+
+        File.WriteAllBytes(resource, [.. chunk, .. chunk[..^1]]);
+        var malformed = workspace.Run(["new-game", disc, "--name", "malformed"]);
+        Assert.NotEqual(0, malformed.ExitCode);
+        Assert.Contains("not a usable .rel", malformed.Error);
 
         workspace.RunChecked(["translate", "--project", project.SourcePath, "--threads", "1"]);
         foreach (var output in new[] { "build_shards/shards.cmake", "data_sections_init.cpp", "guest_symbols.inc", "RuntimeConfig.h" })

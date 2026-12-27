@@ -89,6 +89,7 @@ bool AudioBackend::EnsureInitializedLocked(uint32_t sampleRate, uint32_t channel
     }
 
     m_stream = stream;
+    m_playbackRatio = 1.0f;
     m_spec = spec;
     m_sampleRate = sampleRate;
     m_channels = channels;
@@ -137,6 +138,13 @@ bool AudioBackend::QueueHasCapacityLocked(int incomingBytes) {
         return true;
     }
     const uint32_t maxQueued = QueueLimitBytesLocked();
+    // ease out device clock drift before it forces a whole block to be dropped.
+    const float fill = static_cast<float>(queued) / maxQueued;
+    const float target = 1.0f + std::clamp((fill - 0.5f) * 0.012f, 0.0f, 0.003f);
+    const float ratio = std::clamp(target, m_playbackRatio - 0.00005f, m_playbackRatio + 0.00005f);
+    if (ratio != m_playbackRatio && SDL_SetAudioStreamFrequencyRatio(m_stream, ratio))
+        m_playbackRatio = ratio;
+
     if (static_cast<uint64_t>(queued) + static_cast<uint64_t>(std::max(incomingBytes, 0)) > maxQueued) {
         // Match Dolphin's FIFO overflow behavior: preserve the continuous audio
         // already queued and discard the new block.  Clearing SDL's entire

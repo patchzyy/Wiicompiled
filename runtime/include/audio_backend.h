@@ -48,5 +48,6 @@ private:
     bool m_muted = false;
     bool m_silenced = false;
     bool m_reportedDroppedBlock = false;
+    float m_playbackRatio = 1.0f;
     std::vector<int16_t> m_convertBuffer;
 };

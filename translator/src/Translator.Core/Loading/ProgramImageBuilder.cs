@@ -68,10 +68,13 @@ public sealed class ProgramImageBuilder
                 throw new InvalidOperationException($"{rel.Module.Name} is below RAM at 0x{rel.BaseAddress:X8}");
             }
 
+            if (rel.BranchIsland.Length != 0)
+                rel.BranchIsland.CopyTo(ram, checked(rel.IslandRange.Start - ramBase));
             rel.Data.CopyTo(ram, rel.BaseAddress - ramBase);
         }
 
-        var relRange = rels.Select(rel => rel.Range).DefaultIfEmpty().Aggregate(AddressRange.Union);
+        var relRange = rels.Select(rel => rel.BranchIsland.Length == 0 ? rel.Range : AddressRange.Union(rel.Range, rel.IslandRange))
+            .DefaultIfEmpty().Aggregate(AddressRange.Union);
         var usedRange = rels.Count == 0 ? dol.MemoryRange : AddressRange.Union(dol.MemoryRange, relRange);
 
         var sha = ChecksumUtilities.Sha256Hex(ram);

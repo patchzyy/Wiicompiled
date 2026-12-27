@@ -14,7 +14,7 @@
 #define NAND_ASYNC_FWD_BODY(Name, Sync, params, sync_args)        \
     extern "C" int32_t Name params {                              \
         int32_t result = Sync sync_args;                          \
-        NandQueueIosCallback(callbackPtr, result, commandBlockPtr); \
+        NandQueueCommandCallback(callbackPtr, result, commandBlockPtr); \
         return result;                                            \
     }
 
@@ -23,7 +23,7 @@
 #define NAND_ASYNC_FWD_BODY_OKZERO(Name, Sync, params, sync_args) \
     extern "C" int32_t Name params {                              \
         int32_t result = Sync sync_args;                          \
-        NandQueueIosCallback(callbackPtr, result, commandBlockPtr); \
+        NandQueueCommandCallback(callbackPtr, result, commandBlockPtr); \
         return (result < 0) ? result : NAND_RESULT_OK;            \
     }
 
@@ -212,11 +212,11 @@ static int32_t CloseFdAsync(const char* who, int32_t fd, bool missingFdIsError, 
     if (!request) {
         if (missingFdIsError) {
             LogNandError(who, "FAILED: unknown fd=%d", fd);
-            NandQueueIosCallback(callbackPtr, NAND_RESULT_INVALID, commandBlockPtr);
+            NandQueueCommandCallback(callbackPtr, NAND_RESULT_INVALID, commandBlockPtr);
             return NAND_RESULT_INVALID;
         }
         Memory::Write8(fileInfoPtr + 0x8a, closedFlag);
-        NandQueueIosCallback(callbackPtr, NAND_RESULT_OK, commandBlockPtr);
+        NandQueueCommandCallback(callbackPtr, NAND_RESULT_OK, commandBlockPtr);
         return NAND_RESULT_OK;
     }
     NandQueueCommitCallback(callbackPtr, commandBlockPtr, NandCommit::CommitAsync(std::move(*request)),
@@ -366,7 +366,7 @@ PPC_NATIVE_OVERRIDE(NANDSafeClose, NANDSafeClose_HLE, int32_t, (uint32_t fileInf
 extern "C" int32_t NANDCloseAsync_HLE(uint32_t fileInfoPtr, uint32_t callbackPtr, uint32_t commandBlockPtr) {
     int32_t fd = -1;
     if (const int32_t check = NandPlainClosePrecheck(fileInfoPtr, fd); check != NAND_RESULT_OK) {
-        NandQueueIosCallback(callbackPtr, check, commandBlockPtr);
+        NandQueueCommandCallback(callbackPtr, check, commandBlockPtr);
         return check;
     }
     return CloseFdAsync("NANDClose", fd, /*missingFdIsError=*/false, fileInfoPtr, NAND_OPEN_FLAG_CLOSED,
@@ -376,7 +376,7 @@ extern "C" int32_t NANDCloseAsync_HLE(uint32_t fileInfoPtr, uint32_t callbackPtr
 // Same checks as NANDSafeClose_HLE.
 extern "C" int32_t NANDSafeCloseAsync_HLE(uint32_t fileInfoPtr, uint32_t callbackPtr, uint32_t commandBlockPtr) {
     if (!fileInfoPtr) {
-        NandQueueIosCallback(callbackPtr, NAND_RESULT_INVALID, commandBlockPtr);
+        NandQueueCommandCallback(callbackPtr, NAND_RESULT_INVALID, commandBlockPtr);
         return NAND_RESULT_INVALID;
     }
 
@@ -385,7 +385,7 @@ extern "C" int32_t NANDSafeCloseAsync_HLE(uint32_t fileInfoPtr, uint32_t callbac
         openFlag = Memory::Read8(fileInfoPtr + 0x8a);
     } catch (const Memory::AccessViolation&) {
         LogNandError("NANDSafeClose", "memory access violation while reading open flag");
-        NandQueueIosCallback(callbackPtr, NAND_RESULT_INVALID, commandBlockPtr);
+        NandQueueCommandCallback(callbackPtr, NAND_RESULT_INVALID, commandBlockPtr);
         return NAND_RESULT_INVALID;
     }
 
@@ -395,7 +395,7 @@ extern "C" int32_t NANDSafeCloseAsync_HLE(uint32_t fileInfoPtr, uint32_t callbac
     }
 
     if (openFlag != NAND_OPEN_FLAG_SAFE_OPEN && openFlag != NAND_OPEN_FLAG_SAFE_OPEN_ASYNC) {
-        NandQueueIosCallback(callbackPtr, NAND_RESULT_OK, commandBlockPtr);
+        NandQueueCommandCallback(callbackPtr, NAND_RESULT_OK, commandBlockPtr);
         return NAND_RESULT_OK;
     }
 

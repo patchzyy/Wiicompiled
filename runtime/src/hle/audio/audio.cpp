@@ -24,9 +24,6 @@ constexpr uint32_t kDefaultSampleRate = 32000u;
 constexpr uint32_t kAudioChannels = 2u;
 constexpr uint32_t kBytesPerSample = 2u;
 
-// Max completed 3 ms DMA blocks delivered per tick. Draining several at once catches up
-// backlog from a long frame without letting a large stall spiral into an unbounded loop.
-constexpr int kMaxBlocksPerTick = 4;
 constexpr std::chrono::microseconds kMaxCatchUp{AudioDmaClock::MaxCatchUpUs};
 
 struct AIDmaState {
@@ -47,6 +44,12 @@ struct AIDmaState {
 };
 
 AIDmaState g_ai{};
+
+void UpdateDmaBytesLeftLocked()
+{
+    const double bytes = g_ai.clock.Pending() * g_ai.sampleRate * kAudioChannels * kBytesPerSample;
+    g_ai.bytesLeft = bytes < g_ai.length ? g_ai.length - static_cast<uint32_t>(bytes) : g_ai.length;
+}
 
 // Audio degradation is invisible to the player except as silence, so every
 // notice below reaches stderr unconditionally. The ones that sit on the
@@ -323,142 +326,76 @@ extern "C" uint32_t DSPAssertTask_HLE(uint32_t taskPtr)
 }
 PPC_NATIVE_OVERRIDE(DSPAssertTask, DSPAssertTask_HLE, uint32_t, (uint32_t taskPtr), (taskPtr));
 
-// Each delivered block runs the AI DMA callback and deferred AX task callbacks before the
-// next block, preserving the SoundThread/DSP interleave order real hardware provides.
 void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
 {
-    uint32_t startAddr = 0;
-    uint32_t length = 0;
-    uint32_t callback = 0;
-    uint32_t sampleRate = kDefaultSampleRate;
-    bool enabled = false;
-    double blockDuration = 0.0;
-
+    uint32_t startAddr, length, callback, sampleRate;
+    const bool mixing = AxDspHle::MixWorkerBusy();
     {
         std::lock_guard<std::mutex> lock(g_ai.mutex);
-        enabled = g_ai.enabled;
+        if (!g_ai.enabled || !g_ai.startAddr || !g_ai.length || !g_ai.sampleRate) {
+            return;
+        }
         startAddr = g_ai.startAddr;
         length = g_ai.length;
         callback = g_ai.callback;
         sampleRate = g_ai.sampleRate;
-
-        if (enabled && startAddr != 0 && length != 0 && sampleRate != 0) {
-            const double bytesPerSecond = static_cast<double>(sampleRate) * kAudioChannels * kBytesPerSample;
-            blockDuration = static_cast<double>(length) / bytesPerSecond;
-            // SoundThread can hit the idle scheduler before the outer AXOut frame finishes;
-            // retain elapsed time here rather than recursively entering the singleton AI/AX device.
-            g_ai.clock.Advance(deltaMicros, blockDuration);
-            if (g_ai.tickActive) {
-                return;
-            }
-            g_ai.tickActive = true;
+        const double bytesPerSecond = static_cast<double>(sampleRate) * kAudioChannels * kBytesPerSample;
+        const double blockDuration = length / bytesPerSecond;
+        // nested polls accrue time without reentering the active mix.
+        if (!g_ai.clock.Poll(deltaMicros, blockDuration, mixing, g_ai.tickActive)) {
+            if (!g_ai.tickActive) UpdateDmaBytesLeftLocked();
+            return;
         }
+        g_ai.tickActive = true;
+        g_ai.bytesLeft = 0;
     }
 
-    if (!enabled || startAddr == 0 || length == 0 || sampleRate == 0) {
-        return;
-    }
-
-    // Resets tickActive on early return; the normal exit path disarms this and clears the
-    // flag itself while already holding the mutex, avoiding a redundant lock acquisition.
     struct ActiveTickReset {
-        bool armed = true;
         ~ActiveTickReset()
         {
-            if (!armed) {
-                return;
-            }
             std::lock_guard<std::mutex> lock(g_ai.mutex);
             g_ai.tickActive = false;
+            if (g_ai.enabled) UpdateDmaBytesLeftLocked();
         }
     } activeTickReset;
-
-    if (blockDuration <= 0.0) {
-        return;
-    }
 
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     CpuContextScope scope(cpu);
 
-    int blocksCompleted = 0;
-    while (true) {
-        // A block due while the previous mix is still running would block on it; leave it for the
-        // next service point unless the backlog is getting long.
-        const bool deferWhileMixing = AxDspHle::MixWorkerBusy();
-        // Claim the block in one critical section; sample-then-consume separately gains
-        // nothing since the callback below (the only reentrancy point) runs mutex-released.
-        {
+    // publish the mix and aux buffers before the backend or guest callback reads them.
+    AxDspHle::JoinMixWorker();
+
+    if (!EnsureAudioBackend(sampleRate)) {
+        std::lock_guard<std::mutex> lock(g_ai.mutex);
+        if (!g_ai.loggedBackendFailure) {
+            g_ai.loggedBackendFailure = true;
+            ReportAudioProblem("Audio", "audio backend unavailable; dropping samples");
+        }
+    } else {
+        const bool pushed = PushAudioBlock(startAddr, length);
+        if (!pushed) {
             std::lock_guard<std::mutex> lock(g_ai.mutex);
-            if (!g_ai.clock.Consume(blockDuration, deferWhileMixing)) {
-                break;
+            if (!g_ai.loggedAccessFailure) {
+                g_ai.loggedAccessFailure = true;
+                ReportAudioProblem("Audio", "failed to read DMA buffer; disabling audio DMA");
             }
-            g_ai.bytesLeft = 0;
-        }
-
-        // Everything below reads what the AX mix wrote (PushAudioBlock) or runs guest code
-        // that reads its PB write-back and aux buffers (__AXOutNewFrame via the AI DMA
-        // callback), so the mix worker must finish first; the join also publishes its
-        // aux-out shadow.
-        AxDspHle::JoinMixWorker();
-
-        if (!EnsureAudioBackend(sampleRate)) {
-            std::lock_guard<std::mutex> lock(g_ai.mutex);
-            if (!g_ai.loggedBackendFailure) {
-                g_ai.loggedBackendFailure = true;
-                ReportAudioProblem("Audio", "audio backend unavailable; dropping samples");
-            }
-        } else {
-            const bool pushed = PushAudioBlock(startAddr, length);
-            if (!pushed) {
-                std::lock_guard<std::mutex> lock(g_ai.mutex);
-                if (!g_ai.loggedAccessFailure) {
-                    g_ai.loggedAccessFailure = true;
-                    ReportAudioProblem("Audio", "failed to read DMA buffer; disabling audio DMA");
-                }
-                g_ai.enabled = false;
-                return;
-            }
-        }
-
-        if (callback != 0) {
-            // Pointer lookup avoids copying the registry record per audio block.
-            const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(callback);
-            if (!info || !info->rawCpuInvoker) {
-                std::lock_guard<std::mutex> lock(g_ai.mutex);
-                if (!g_ai.loggedMissingCallback) {
-                    g_ai.loggedMissingCallback = true;
-                    ReportAudioProblem("Audio", "AI DMA callback not registered; skipping");
-                }
-            } else {
-                InvokeIndirectCpu(callback, cpu);
-                AxDspHle::ServiceDeferredCallbacks();
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(g_ai.mutex);
-            startAddr = g_ai.startAddr;
-            length = g_ai.length;
-            callback = g_ai.callback;
-            sampleRate = g_ai.sampleRate;
-            g_ai.bytesLeft = g_ai.length;
-        }
-
-        if (++blocksCompleted >= kMaxBlocksPerTick) {
-            break;
+            g_ai.enabled = false;
+            return;
         }
     }
 
-    {
-        std::lock_guard<std::mutex> lock(g_ai.mutex);
-        if (g_ai.length != 0) {
-            const double bytesRemaining = g_ai.length * (g_ai.clock.Pending() / blockDuration);
-            if (bytesRemaining < static_cast<double>(g_ai.length)) {
-                g_ai.bytesLeft = g_ai.length - static_cast<uint32_t>(bytesRemaining);
+    if (callback != 0) {
+        const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(callback);
+        if (!info || !info->rawCpuInvoker) {
+            std::lock_guard<std::mutex> lock(g_ai.mutex);
+            if (!g_ai.loggedMissingCallback) {
+                g_ai.loggedMissingCallback = true;
+                ReportAudioProblem("Audio", "AI DMA callback not registered; skipping");
             }
+        } else {
+            InvokeIndirectCpu(callback, cpu);
+            AxDspHle::ServiceDeferredCallbacks();
         }
-        g_ai.tickActive = false;
-        activeTickReset.armed = false;
     }
 }
 
@@ -472,9 +409,7 @@ int64_t ConsumeAudioPollDeltaMicros()
     using Clock = std::chrono::steady_clock;
     static thread_local Clock::time_point lastPoll = Clock::now();
 
-    // Cap the catch-up interval (kMaxCatchUp); backlog drains via kMaxBlocksPerTick per pass.
-    // Never return early on a zero delta: two scheduler passes can land in the same
-    // microsecond and the backlog still needs servicing.
+    // even a zero delta can service a block left over from an earlier poll.
     const Clock::time_point now = Clock::now();
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - lastPoll);
     if (elapsed.count() < 0 || elapsed > kMaxCatchUp) {

@@ -3,6 +3,7 @@
 #include "gx_stream_common.h"
 #include "gx_vtx_shadow.h"
 #include "fiber_manager.h"
+#include "hle_stubs.h"
 #include "guest_interrupt_context.h"
 #include "runtime_log.h"
 
@@ -284,6 +285,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetPointSize, GX__SetPointSize, (uint32_t pointSize, 
 namespace {
 thread_local bool g_inGxBeginOrFifo = false;
 thread_local std::chrono::steady_clock::time_point g_nextDeferredTimingPoll{};
+}
 
 void ServiceDeferredTimingDuringGxWork() {
     if (g_inGxBeginOrFifo) {
@@ -299,12 +301,10 @@ void ServiceDeferredTimingDuringGxWork() {
     g_inGxBeginOrFifo = true;
     try {
         if (Fiber::GuestFiberManager::IsInitialized()) {
-            // VI callbacks are what advance EGG::AsyncDisplay on NTSC/PAL60;
-            // PAL50 uses an OS alarm. Keep both clocks moving while a slow
-            // host frame is still being submitted, but defer fiber switches
-            // and Aurora work until the native GX call has unwound.
+            // keep both guest clocks moving during long draws. reschedule after callbacks unwind.
             VI_HLE_ProcessRetracesDeferred(8);
             OS_HLE_ProcessAlarmsDeferred(8);
+            Audio_HLE_PollDeferred();
         } else if (TryGetCpuContext() != nullptr) {
             // Same interrupt isolation as the deferred paths above: this GX call
             // is mid-execution of a translated function, so the retrace
@@ -317,7 +317,8 @@ void ServiceDeferredTimingDuringGxWork() {
         throw;
     }
     g_inGxBeginOrFifo = false;
-}
+    // let the sound thread consume the dma notification between draws.
+    OS_HLE_RescheduleAfterWait();
 }
 
 static void GxBeginImpl(uint32_t t, uint32_t vf, uint32_t nv);

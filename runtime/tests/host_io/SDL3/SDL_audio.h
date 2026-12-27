@@ -21,6 +21,7 @@ SDL_AudioStream* SDL_OpenAudioDeviceStream(SDL_AudioDeviceID, const SDL_AudioSpe
 void SDL_DestroyAudioStream(SDL_AudioStream*);
 bool SDL_ResumeAudioStreamDevice(SDL_AudioStream*);
 bool SDL_SetAudioStreamGain(SDL_AudioStream*, float);
+bool SDL_SetAudioStreamFrequencyRatio(SDL_AudioStream*, float);
 int SDL_GetAudioStreamQueued(SDL_AudioStream*);
 bool SDL_PutAudioStreamData(SDL_AudioStream*, const void*, int);
 }

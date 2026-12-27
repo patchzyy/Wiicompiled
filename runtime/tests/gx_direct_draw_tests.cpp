@@ -194,6 +194,113 @@ TEST_F(RuntimeDirectDrawTest, MixedMatrixColorsAndAllTextureCoordinatesMatchIncr
     }
 }
 
+TEST_F(RuntimeDirectDrawTest, IndexedArraysMatchDirectBytesAcrossSplitAndPairedWrites) {
+    auto& g = g_hleGxState;
+    auto layout = [&](GXAttrType type) {
+        position(GX_POS_XYZ, GX_F32);
+        g.vtxDesc[GX_VA_POS] = g.vtxDesc[GX_VA_TEX0] = g.vtxDesc[GX_VA_TEX1] = type;
+        g.vtxAttrFmt[0][GX_VA_TEX0] = {GX_TEX_ST, GX_S16, 7};
+        g.vtxAttrFmt[0][GX_VA_TEX1] = {GX_TEX_S, GX_U8, 0};
+    };
+    std::array<u8, 80> data{};
+    std::iota(data.begin(), data.end(), u8{103});
+    for (u32 i = 0; i < 3; ++i) {
+        for (u32 j = 0; j < 3; ++j) {
+            BigEndian::WriteFloat32(data.data() + 1 + i * 16 + j * 4, static_cast<float>(i * 3 + j) - 2.5f);
+        }
+    }
+    const std::vector<u8> indices{2, 1, 0, 0, 2, 1, 1, 0, 2};
+    std::vector<u8> payload;
+    for (size_t i = 0; i < indices.size(); i += 3) {
+        const auto* pos = data.data() + 1 + indices[i] * 16;
+        const auto* tex = data.data() + 49 + indices[i + 1] * 6;
+        payload.insert(payload.end(), pos, pos + 12);
+        payload.insert(payload.end(), tex, tex + 4);
+        payload.push_back(data[68 + indices[i + 2]]);
+    }
+    layout(GX_DIRECT);
+    begin(3, false);
+    write(payload, 1);
+    const auto reference = capture_fifo();
+
+    constexpr u32 base = 0x80300000;
+    auto& page = MemoryInline::g_pageTable[base >> MemoryInline::kPageShift];
+    struct RestorePage {
+        MemoryInline::PageEntry& entry;
+        MemoryInline::PageEntry saved;
+        ~RestorePage() { entry = saved; }
+    } restore{page, page};
+    page = {data.data(), static_cast<u32>(data.size())};
+    for (auto type : {GX_INDEX8, GX_INDEX16}) {
+        std::vector<u8> stream;
+        for (auto index : indices) {
+            if (type == GX_INDEX16) stream.push_back(0);
+            stream.push_back(index);
+        }
+        for (u32 width : {1u, 2u, 4u}) {
+            reset_runtime();
+            layout(type);
+            g.vtxArray[GX_VA_POS] = {base + 1, 16};
+            g.vtxArray[GX_VA_TEX0] = {base + 49, 6};
+            g.vtxArray[GX_VA_TEX1] = {base + 68, 1};
+            begin(3);
+            write(stream, width);
+            EXPECT_EQ(capture_fifo(), reference) << "type=" << type << " width=" << width;
+            EXPECT_FALSE(g.inBegin);
+            EXPECT_EQ(g.vertsRemaining, 0u);
+            EXPECT_EQ(g.fifoByteCount, 0u);
+        }
+    }
+}
+
+TEST_F(RuntimeDirectDrawTest, RepeatedIndicesReadGuestBytesWhenIndexCompletes) {
+    position(GX_POS_XY, GX_U8);
+    begin(3, false);
+    write({1, 2, 3, 4, 5, 6}, 2);
+    const auto reference = capture_fifo();
+
+    reset_runtime();
+    position(GX_POS_XY, GX_U8);
+    auto& g = g_hleGxState;
+    g.vtxDesc[GX_VA_POS] = GX_INDEX16;
+    g.vtxArray[GX_VA_POS] = {0x80001000, 2};
+    begin(3);
+    Memory::Write16(0x80001000, 0x0102);
+    HleFifoWrite(0, 2);
+    EXPECT_TRUE(g.fifoPackedIndices);
+    HleFifoWrite(0, 1);
+    Memory::Write16(0x80001000, 0x0304);
+    HleFifoWrite(0, 1);
+    Memory::Write16(0x80001000, 0x0506);
+    HleFifoWrite(0, 2);
+    EXPECT_EQ(capture_fifo(), reference);
+    EXPECT_FALSE(g.fifoPackedIndices);
+}
+
+TEST_F(RuntimeDirectDrawTest, MixedIndexedAndDirectDrawKeepsTypedWriter) {
+    auto& g = g_hleGxState;
+    position(GX_POS_XY, GX_S16, 5);
+    g.vtxDesc[GX_VA_TEX0] = GX_DIRECT;
+    g.vtxAttrFmt[0][GX_VA_TEX0] = {GX_TEX_ST, GX_U8, 0};
+    begin(1, false);
+    write({0xff, 0x80, 0, 7, 3, 5}, 2);
+    const auto reference = capture_fifo();
+
+    reset_runtime();
+    position(GX_POS_XY, GX_S16, 5);
+    g.vtxDesc[GX_VA_POS] = GX_INDEX16;
+    g.vtxArray[GX_VA_POS] = {0x80001000, 4};
+    Memory::Write32(0x80001000, 0xff800007);
+    begin(1);
+    g.vtxDesc[GX_VA_TEX0] = GX_DIRECT;
+    g.vtxAttrFmt[0][GX_VA_TEX0] = {GX_TEX_ST, GX_U8, 0};
+    g.InvalidateVtxLayoutHash();
+    HleFifoWrite(0, 2);
+    EXPECT_FALSE(g.fifoPackedIndices);
+    HleFifoWrite(0x0305, 2);
+    EXPECT_EQ(capture_fifo(), reference);
+}
+
 TEST_F(RuntimeDirectDrawTest, FifoPreservesNormalFormatThroughDecode) {
     for (auto cnt : {GX_NRM_XYZ, GX_NRM_NBT, GX_NRM_NBT3}) {
         for (auto type : {GX_F32, GX_S16}) {

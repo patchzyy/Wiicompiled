@@ -28,6 +28,8 @@ inline constinit WorkerFlags g_flags;
 inline constexpr auto& g_active = g_flags.active;
 extern constinit thread_local bool t_onWorker;
 extern constinit thread_local int t_inlineDepth;
+inline constexpr unsigned kInlineAfterDrawWaits = 8;
+inline constinit thread_local unsigned t_drawWaits = 0;
 // Recording thread only.
 extern void (*g_beforeNextRecord)();
 
@@ -35,6 +37,9 @@ void* Reserve(size_t payloadSize, void (*run)(void*));
 void Commit();
 void RunBeforeNextRecord();
 } // namespace detail
+
+// resume recording at the frame boundary after a run of synchronous draws.
+inline void ResetDrawWaits() noexcept { detail::t_drawWaits = 0; }
 
 // Starts the worker unless [video] gx_worker disables it. Call once Aurora is up.
 void Start();
@@ -46,7 +51,8 @@ inline bool Active() noexcept { return detail::g_active.load(std::memory_order_r
 inline bool OnWorker() noexcept { return detail::t_onWorker; }
 // True when a GX entry point on this thread must be recorded instead of executed.
 inline bool ShouldDefer() noexcept {
-    return Active() && !detail::t_onWorker && detail::t_inlineDepth == 0;
+    return Active() && !detail::t_onWorker && detail::t_inlineDepth == 0 &&
+           detail::t_drawWaits < detail::kInlineAfterDrawWaits;
 }
 
 template <typename F>

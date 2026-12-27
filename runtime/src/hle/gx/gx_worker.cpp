@@ -491,8 +491,13 @@ bool CaughtUp() {
 }
 
 void BeginInline(PerfStats::WaitSite site) {
-    if (detail::t_inlineDepth == 0 && Active() && !detail::t_onWorker) {
+    if (ShouldDefer()) {
+        const bool drawWait = site == PerfStats::WaitSite::GXDrawDone && !CaughtUp();
         Sync(site);
+        // repeated tiny batches cost more to hand off than to run on the producer.
+        if (drawWait && !BeforeNextRecordPending()) {
+            ++detail::t_drawWaits;
+        }
     }
     ++detail::t_inlineDepth;
 }
@@ -515,6 +520,7 @@ void Start() {
     if (g_ring == nullptr) {
         g_ring = static_cast<uint8_t*>(::operator new(kCapacity, std::align_val_t{64}));
     }
+    ResetDrawWaits();
     g_waitTarget.store(kNotWaiting, std::memory_order_relaxed);
     g_stop.store(false, std::memory_order_relaxed);
     g_abandon.store(false, std::memory_order_relaxed);

@@ -10,16 +10,32 @@ namespace Translator.Core.Parsing.Rel;
 public static class RelLinker
 {
     private const uint HomeAlignment = 0x100;
+    private const int BranchReach = 0x02000000;
 
     /// <summary>Modules without an address get one after <see cref="MemoryLayout.RelHomes"/>, in the given order.</summary>
     public static IReadOnlyList<RelImage> Link(IEnumerable<(RelFile File, uint? Address)> rels)
     {
         var images = new List<RelImage>();
         var modules = new Dictionary<uint, RelImage>();
+        var inputs = rels.ToArray();
+        var slots = PlanBranches(inputs);
         var home = MemoryLayout.RelHomes;
-        foreach (var (file, address) in rels)
+        uint island = 0;
+        foreach (var (file, address) in inputs)
         {
+            var previous = island;
+            if (address is null && slots.Count != 0 && (island == 0 || (long)home + file.Size - island > BranchReach))
+            {
+                if (previous != 0 && home - previous > BranchReach)
+                    throw new InvalidDataException($"The preceding REL is too large to reach the branch table for {file.Name}.");
+                island = home;
+                home = RelFile.AlignUp(checked(home + (uint)slots.Count * 4), HomeAlignment);
+            }
+            if (address is null && (long)home + file.Size > MemoryLayout.RelHomesEnd)
+                throw new InvalidDataException($"{file.Name} exceeds the REL memory region before MEM2.");
             var image = new RelImage(file, address ?? home);
+            if (island != previous)
+                WriteIsland(image, slots, island, previous);
             if (address is null)
                 home = RelFile.AlignUp(image.Range.End, HomeAlignment);
             if (!modules.TryAdd(file.Id, image))
@@ -27,20 +43,76 @@ public static class RelLinker
             images.Add(image);
         }
 
-        var ordered = images.OrderBy(image => image.BaseAddress).ToArray();
+        var ordered = images.OrderBy(image => image.LayoutStart).ToArray();
         foreach (var (first, second) in ordered.Zip(ordered.Skip(1)))
         {
-            if (first.Range.End > second.BaseAddress)
+            if (first.Range.End > second.LayoutStart)
                 throw new InvalidDataException(
-                    $"{first.Module.Name} and {second.Module.Name} overlap at 0x{second.BaseAddress:X8}. Leave out the address of modules the game does not always load at the same place.");
+                    $"{first.Module.Name} and {second.Module.Name} overlap at 0x{second.LayoutStart:X8}. Leave out the address of modules the game does not always load at the same place.");
         }
 
-        foreach (var image in images)
-            Relocate(image, modules);
+        island = 0;
+        for (var i = 0; i < images.Count; i++)
+        {
+            if (images[i].BranchIsland.Length != 0)
+                island = images[i].IslandRange.Start;
+            Relocate(images[i], modules, slots, inputs[i].Address is null ? island : 0);
+        }
         return images;
     }
 
-    private static void Relocate(RelImage image, IReadOnlyDictionary<uint, RelImage> modules)
+    private static void WriteIsland(RelImage image, Dictionary<uint, uint> slots, uint island, uint previous)
+    {
+        image.IslandStart = island;
+        image.BranchIsland = new byte[slots.Count * 4];
+        image.BranchTargets = new uint[slots.Count];
+        foreach (var (target, offset) in slots)
+        {
+            // chain matching slots with b, never bl. only the original instruction owns lr.
+            var next = previous == 0 ? target : previous + offset;
+            var displacement = Displacement("REL branch island", island + offset, next, BranchReach);
+            BinaryPrimitives.WriteUInt32BigEndian(image.BranchIsland.AsSpan((int)offset), 0x48000000 | (displacement & 0x03FFFFFC));
+            image.BranchTargets[offset / 4] = target;
+        }
+    }
+
+    private static Dictionary<uint, uint> PlanBranches((RelFile File, uint? Address)[] inputs)
+    {
+        var floating = inputs.Where(input => input.Address is null).Select(input => input.File).ToArray();
+        if (MemoryLayout.RelHomes + floating.Sum(file => (long)RelFile.AlignUp(file.Size, HomeAlignment))
+            <= MemoryLayout.RamBase + BranchReach)
+            return [];
+
+        var distances = new Dictionary<uint, uint>();
+        var home = MemoryLayout.RelHomes;
+        foreach (var file in floating)
+        {
+            foreach (var r in file.ReadRelocations())
+            {
+                if (r.ModuleId != 0 || r.Type != RelocationType.R_PPC_REL24) continue;
+                var pc = checked(home + file.Sections[r.Section].FileOffset + r.Offset);
+                if (pc > r.Addend)
+                    distances[r.Addend] = Math.Max(distances.GetValueOrDefault(r.Addend), pc - r.Addend);
+            }
+            home = RelFile.AlignUp(checked(home + file.Size), HomeAlignment);
+        }
+
+        // each table shifts the following calls. reserve a common slot for every destination
+        // when the modules span multiple tables and their boundaries can move.
+        var slots = new Dictionary<uint, uint>();
+        foreach (var (target, distance) in distances.OrderByDescending(pair => pair.Value))
+        {
+            var size = (uint)slots.Count * 4;
+            var shift = RelFile.AlignUp(size, HomeAlignment);
+            if ((long)distance + shift <= BranchReach && (size == 0 || (long)home + shift - MemoryLayout.RelHomes <= BranchReach))
+                break;
+            slots.Add(target, size);
+        }
+        return slots;
+    }
+
+    private static void Relocate(RelImage image, IReadOnlyDictionary<uint, RelImage> modules,
+        IReadOnlyDictionary<uint, uint> slots, uint island)
     {
         foreach (var relocation in image.Module.ReadRelocations())
         {
@@ -57,7 +129,11 @@ public static class RelLinker
                 if (section.FileOffset != 0)
                     target += module.BaseAddress + section.FileOffset;
             }
-
+            else if (relocation.Type == RelocationType.R_PPC_REL24 && island != 0 &&
+                     (long)image.BaseAddress + offset - target > BranchReach && slots.TryGetValue(target, out var slot))
+            {
+                target = island + slot;
+            }
             Patch(image, offset, relocation.Type, target);
         }
     }
@@ -76,10 +152,11 @@ public static class RelLinker
                 BinaryPrimitives.WriteUInt16BigEndian(word, (ushort)target);
                 break;
             case RelocationType.R_PPC_ADDR16_HI:
-                BinaryPrimitives.WriteUInt16BigEndian(word, (ushort)(target >> 16));
-                break;
             case RelocationType.R_PPC_ADDR16_HA:
-                BinaryPrimitives.WriteUInt16BigEndian(word, (ushort)((target + 0x8000) >> 16));
+                var high = (target + (type == RelocationType.R_PPC_ADDR16_HA ? 0x8000u : 0u)) >> 16;
+                BinaryPrimitives.WriteUInt16BigEndian(word, (ushort)high);
+                if (high > 0x8200 && target < 0x90000000)
+                    image.FarAddressHighHalves.Add(place);
                 break;
             case RelocationType.R_PPC_ADDR24:
                 WriteField(word, 0x03FFFFFC, target);
@@ -90,25 +167,24 @@ public static class RelLinker
                 WriteField(word, 0x0000FFFC, target);
                 break;
             case RelocationType.R_PPC_REL24:
-                WriteField(word, 0x03FFFFFC, Displacement(0x02000000));
+                WriteField(word, 0x03FFFFFC, Displacement(image.Module.Name, place, target, BranchReach));
                 break;
             case RelocationType.R_PPC_REL14:
             case RelocationType.R_PPC_REL14_BRTAKEN:
             case RelocationType.R_PPC_REL14_BRNTAKEN:
-                WriteField(word, 0x0000FFFC, Displacement(0x8000));
+                WriteField(word, 0x0000FFFC, Displacement(image.Module.Name, place, target, 0x8000));
                 break;
             default:
                 throw new NotSupportedException($"{image.Module.Name} has unknown relocation type {type} at 0x{place:X8}.");
         }
+    }
 
-        uint Displacement(int reach)
-        {
-            var distance = (int)(target - place);
-            return distance >= -reach && distance < reach
-                ? (uint)distance
-                : throw new InvalidDataException(
-                    $"{image.Module.Name}: the branch at 0x{place:X8} cannot reach 0x{target:X8}. The project's modules take up too much room.");
-        }
+    private static uint Displacement(string name, uint place, uint target, int reach)
+    {
+        var distance = (int)(target - place);
+        return (distance & 3) == 0 && distance >= -reach && distance < reach
+            ? (uint)distance
+            : throw new InvalidDataException($"{name}: the branch at 0x{place:X8} cannot reach 0x{target:X8}.");
     }
 
     private static void WriteField(Span<byte> word, uint mask, uint value) => BinaryPrimitives.WriteUInt32BigEndian(

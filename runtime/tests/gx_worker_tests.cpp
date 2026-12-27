@@ -97,6 +97,27 @@ protected:
     }
 };
 
+TEST_F(GxWorkerTest, RepeatedDrawWaitsStayOrderedAndOnlyInlineTheCurrentFrame) {
+    unsigned count = 0;
+    for (unsigned i = 0; i < 32; ++i) {
+        GxWorker::InlineScope empty{PerfStats::WaitSite::GXDrawDone};
+    }
+    ASSERT_TRUE(GxWorker::ShouldDefer());
+    for (unsigned i = 0; i < GxWorker::detail::kInlineAfterDrawWaits; ++i) {
+        ASSERT_TRUE(GxWorker::ShouldDefer());
+        GxWorker::Run([&] { ++count; });
+        GxWorker::InlineScope wait{PerfStats::WaitSite::GXDrawDone};
+        EXPECT_EQ(count, i + 1);
+    }
+    EXPECT_FALSE(GxWorker::ShouldDefer());
+    EXPECT_TRUE(GxWorker::CaughtUp());
+    GxWorker::Run([] { EXPECT_FALSE(GxWorker::OnWorker()); });
+    GxWorker::ResetDrawWaits();
+    EXPECT_TRUE(GxWorker::ShouldDefer());
+    GxWorker::Run([] { EXPECT_TRUE(GxWorker::OnWorker()); });
+    GxWorker::Sync();
+}
+
 // The game thread's producer state must not share a cache line with anything the worker writes or
 // polls, or every FIFO write and record pays a cross-core miss.
 TEST(GxWorkerLayout, SharedRingStateKeepsItsOwnCacheLines) {

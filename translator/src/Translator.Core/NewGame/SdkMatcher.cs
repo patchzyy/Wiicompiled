@@ -13,7 +13,7 @@ public static class SdkMatcher
         DolFile dol, IEnumerable<SdkSignature> signatures, IReadOnlyList<RelImage>? modules = null)
     {
         var rels = modules ?? [];
-        var boot = BootRegisters.Read(dol);
+        var layout = new SignatureLayout(dol, rels);
         var index = signatures.ToLookup(s => (s.Length, s.Hash));
         var lengths = index.Select(group => group.Key.Length).Distinct().Order().ToArray();
         var sections = SdkSignature.CodeSections(dol, rels);
@@ -56,7 +56,7 @@ public static class SdkMatcher
                 var word = words[i];
                 if ((word & 0xFC000001) == 0x48000001)
                 {
-                    var target = SignatureCode.BranchTarget(pc, word);
+                    var target = SignatureCode.BranchTarget(pc, word, layout.BranchTargets);
                     if (IsCode(target)) starts.Add(target);
                 }
                 if ((word & 0xFFFF8000) == 0x94218000)
@@ -90,7 +90,7 @@ public static class SdkMatcher
                 if (words[i] != 0 && possible.Contains(pc) && lengths.Length != 0)
                 {
                     var size = Math.Min(end - i, lengths[^1]);
-                    var code = new SignatureCode(words.AsSpan(i, size), pc, boot);
+                    var code = new SignatureCode(words.AsSpan(i, size), pc, layout);
                     foreach (var length in lengths)
                     {
                         if (length > size) break;
@@ -100,7 +100,7 @@ public static class SdkMatcher
                         {
                             if (Match(dol, rels, signature, code.References, pc) is not { } hit) continue;
                             candidates.Add(hit);
-                            if (signature.Context != null && signature.Context == SignatureCode.Context(words, i, length, boot))
+                            if (signature.Context != null && signature.Context == SignatureCode.Context(words, i, length, section.VirtualAddress, layout))
                                 contextual.Add(hit.Function);
                         }
                     }

@@ -255,6 +255,7 @@ struct HleGxState {
     u32 vertsRemaining = 0;
     bool inBegin = false;
     bool auroraBeginCalled = false;
+    bool fifoPackedIndices = false;
     bool dirty = false;
 
     GXAttr currentAttr = GX_VA_NULL;
@@ -316,6 +317,7 @@ void EndDisplayListRecording();
 void WriteDisplayListData(uint32_t val, uint32_t sizeBytes);
 void BeginNextAuroraFrameWithRetry(std::chrono::milliseconds timeout = std::chrono::milliseconds(100));
 void EnsureAuroraFrameActive();
+void ServiceDeferredTimingDuringGxWork();
 void EnsureAuroraFrameForFifoSlow();
 // Runs before every recorded FIFO write; the frame is almost always active already.
 inline void EnsureAuroraFrameForFifo() {

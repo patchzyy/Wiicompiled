@@ -53,6 +53,7 @@
 // - never by inspecting the format string - and both levels print the same way;
 // the split records intent and is the single place to add filtering later.
 void LogNandError(const char* func, const char* fmt, ...);
+void NandQueueCommandCallback(uint32_t callbackPtr, int32_t result, uint32_t commandBlock);
 void NandQueueIosCallback(uint32_t callbackPtr, int32_t result, uint32_t callbackArg);
 // Async close completion: runs once `commit` is done, with its result.
 void NandQueueCommitCallback(uint32_t callbackPtr, uint32_t callbackArg,

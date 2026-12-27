@@ -44,7 +44,7 @@ public sealed record SdkSignature(
         DolFile dol, FunctionMap map, IEnumerable<string> runtimeNames,
         IReadOnlyList<RelImage> rels, IReadOnlySet<string>? gameOnly = null)
     {
-        var boot = BootRegisters.Read(dol);
+        var layout = new SignatureLayout(dol, rels);
         var required = runtimeNames.Select(name => name.Split('+')[0]).ToHashSet();
         var libraries = required.Select(Library).ToHashSet();
         var repeated = map.Addresses.Select(map.NameOf).OfType<string>()
@@ -68,8 +68,8 @@ public sealed record SdkSignature(
                 while (length > 0 && words[length - 1] == 0) length--;
                 if (length == 0) continue;
 
-                var code = new SignatureCode(words[..length], address, boot);
-                var context = required.Contains(name) ? SignatureCode.Context(sectionWords, offset, length, boot) : null;
+                var code = new SignatureCode(words[..length], address, layout);
+                var context = required.Contains(name) ? SignatureCode.Context(sectionWords, offset, length, section.VirtualAddress, layout) : null;
                 var signature = new SdkSignature(name, length, code.Hash(length), [], [], [], context);
                 functions.Add(address, signature);
                 if (required.Contains(name) || IsThunk(name)) needed.Add(address);
@@ -116,7 +116,7 @@ public sealed record SdkSignature(
         var sections = dol.ExecutableSections.ToList();
         foreach (var image in rels)
         {
-            foreach (var range in image.ExecutableRanges)
+            foreach (var range in image.ModuleCode)
             {
                 var offset = range.Start - image.BaseAddress;
                 sections.Add(new DolSection(sections.Count, image.Module.Name, SectionKind.Text, offset,

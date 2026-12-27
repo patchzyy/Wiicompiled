@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Text;
 using Translator.Cli.Configuration;
 using Translator.Core;
@@ -74,6 +75,19 @@ internal static class NewGameCommand
         return true;
     }
 
+    // some resource files also use .rel. their endian marker occupies the module's section count.
+    private static bool IsReloResource(ReadOnlySpan<byte> data)
+    {
+        while (data.Length >= 20 && data.StartsWith("RELO"u8) && BinaryPrimitives.ReadUInt32BigEndian(data[12..]) == 0x44332211)
+        {
+            var size = BinaryPrimitives.ReadInt32BigEndian(data[4..]);
+            if (size < 20 || size > data.Length) return false;
+            if (size == data.Length) return true;
+            data = data[size..];
+        }
+        return false;
+    }
+
     private static void Create(string folder, string? name)
     {
         var root = TrackedFs.GetCurrentDirectory();
@@ -100,6 +114,7 @@ internal static class NewGameCommand
         var dol = DolFile.Load(dolPath);
         var files = Path.Combine(disc, "files");
         var relFiles = new Dictionary<string, byte[]>();
+        var modulesById = new Dictionary<uint, (string Path, RelFile File)>();
         var rsoFiles = new Dictionary<string, byte[]>();
         var selFiles = new Dictionary<string, byte[]>();
         if (TrackedFs.DirectoryExists(files))
@@ -117,11 +132,53 @@ internal static class NewGameCommand
             }
             var hasRsos = rsoFiles.Count > 0 || paths.Any(path => ProjectInputs.UnwrappedPath(path).EndsWith(".rso", StringComparison.OrdinalIgnoreCase));
             var seen = new HashSet<string>(rsoFiles.Keys.Concat(selFiles.Keys), StringComparer.OrdinalIgnoreCase);
+            void AddRel(string asset, byte[] raw)
+            {
+                var (path, data) = ProjectInputs.Decode(asset, raw);
+                if (IsReloResource(data))
+                {
+                    Console.WriteLine($"Skipping RELO resource: {asset}");
+                    return;
+                }
+                var file = RelFile.Parse(path, data, floating: true);
+                if (!modulesById.TryAdd(file.Id, (path, file)))
+                {
+                    var first = modulesById[file.Id].Path;
+                    if (!data.AsSpan().SequenceEqual(relFiles[first]))
+                        throw new InvalidDataException($"{first} and {path} both have module id {file.Id} but different contents.");
+                    Console.WriteLine($"Skipping identical REL copy: {asset}");
+                    return;
+                }
+                if (!seen.Add(path))
+                    throw new InvalidDataException($"Duplicate module path: {path}.");
+                relFiles.Add(path, data);
+            }
+
+            // the motionplus movie player has a separate dol and its own module ids.
+            var hasPlayer = dol.Sections.Any(s =>
+            {
+                var data = s.Data.Span;
+                return data.StartsWith("sys/mpls_movie/player.dol\0"u8) || data.StartsWith("/sys/mpls_movie/player.dol\0"u8) ||
+                    data.IndexOf("\0sys/mpls_movie/player.dol\0"u8) >= 0 || data.IndexOf("\0/sys/mpls_movie/player.dol\0"u8) >= 0;
+            });
             foreach (var path in paths)
             {
                 var relative = Path.GetRelativePath(files, path);
                 var unwrapped = ProjectInputs.UnwrappedPath(relative);
                 var extension = Path.GetExtension(unwrapped).ToLowerInvariant();
+                var archive = Path.GetFileName(unwrapped).Equals("rels.arc", StringComparison.OrdinalIgnoreCase);
+                if ((extension == ".rel" || archive) && hasPlayer &&
+                    relative.Replace('\\', '/').StartsWith("sys/mpls_movie/", StringComparison.OrdinalIgnoreCase))
+                {
+                    Console.WriteLine($"Skipping module for sys/mpls_movie/player.dol: {relative}");
+                    continue;
+                }
+                if (archive)
+                {
+                    foreach (var (member, data) in RelArchive.Read(path))
+                        AddRel(Path.Combine(relative, member.Replace('/', Path.DirectorySeparatorChar)), data);
+                    continue;
+                }
                 if (extension is not (".rel" or ".rso" or ".sel"))
                 {
                     var file = Path.GetFileName(unwrapped);
@@ -143,12 +200,14 @@ internal static class NewGameCommand
                     Console.Error.WriteLine($"Skipping unsupported REL wrapper: {path}");
                     continue;
                 }
+                if (extension == ".rel")
+                {
+                    AddRel(relative, bytes);
+                    continue;
+                }
                 if (!seen.Add(unwrapped))
                     throw new InvalidDataException($"Duplicate module path: {unwrapped}.");
-                if (extension == ".rel")
-                    relFiles.Add(unwrapped, RelCompression.Decode(bytes));
-                else
-                    (extension == ".rso" ? rsoFiles : selFiles).Add(relative, bytes);
+                (extension == ".rso" ? rsoFiles : selFiles).Add(relative, bytes);
             }
         }
 
@@ -157,8 +216,7 @@ internal static class NewGameCommand
         foreach (var (path, data) in rsoFiles.ToArray())
             if (!copies.Add(ChecksumUtilities.Sha256Hex(RelCompression.Decode(data)))) rsoFiles.Remove(path);
 
-        IReadOnlyList<RelImage> Link() => RsoLinker.Link(dol, relFiles.Select(module =>
-            (RelFile.Parse(module.Key, module.Value, floating: true), (uint?)null)),
+        IReadOnlyList<RelImage> Link() => RsoLinker.Link(dol, modulesById.Values.Select(module => (module.File, (uint?)null)),
             rsoFiles.Select(module => ProjectInputs.Decode(module.Key, module.Value)),
             selFiles.Select(module => ProjectInputs.Decode(module.Key, module.Value)));
 
@@ -193,6 +251,13 @@ internal static class NewGameCommand
         var lines = SdkMatcher.CreateMap(dol, SdkSignature.Read(catalog), rels).ToArray();
         var map = FunctionMap.Parse(lines, project);
         var runtime = RuntimeNames(root).Shared;
+        var outputs = relFiles.Keys.Concat(rsoFiles.Keys).Concat(selFiles.Keys).Append("main.dol")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in outputs)
+            for (var parent = Path.GetDirectoryName(path); !string.IsNullOrEmpty(parent); parent = Path.GetDirectoryName(parent))
+                if (outputs.Contains(parent))
+                    throw new InvalidDataException($"Asset path conflict: {parent} is also a file.");
+
         var assets = Path.Combine(project, "Assets");
         TrackedFs.CreateDirectory(assets);
         TrackedFs.Copy(dolPath, Path.Combine(assets, "main.dol"), overwrite: false);

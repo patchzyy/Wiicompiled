@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
+using Translator.Core.CodeGen;
 using Translator.Core.Loading;
+using Translator.Core.NewGame;
 using Translator.Core.Parsing.Rel;
 using static Translator.Core.Parsing.Rel.RelocationType;
 using static Translator.Tests.SyntheticRelFactory;
@@ -95,16 +97,154 @@ public sealed class RelLinkerTests
     }
 
     [Fact]
+    public void DistantDolCallsAndTailBranchesShareReachableNonLinkingBranches()
+    {
+        const uint island = MemoryLayout.RelHomes;
+        const uint target = 0x80004000;
+        var first = Load(1, [Bl, Blr], [0], bssSize: 0x604000 - 0xA0, name: "rel_branches_2",
+            relocations: [new(0, R_PPC_REL24, Code, 0, 0, target)]);
+        var second = Load(2, [Bl, 0x48000000, Bl, Bl], [0], name: "REL_BRANCHES", relocations:
+        [
+            new(0, R_PPC_REL24, Code, 0, 0, target),
+            new(0, R_PPC_REL24, Code, 4, 0, target),
+            // originally in range until reserving the first branch moved the module.
+            new(0, R_PPC_REL24, Code, 8, 0, target + 0x88),
+            new(0, R_PPC_REL24, Code, 12, 0, target + 0x18C)
+        ]);
+        var images = RelLinker.Link([(first, null), (second, null)]);
+        var caller = images[1];
+        Assert.Equal(0x82004100u, caller.BaseAddress);
+        Assert.Equal(new AddressRange(island, island + 8), images[0].ExecutableRanges.First());
+        Assert.Contains(island + 4, images[0].EntryPoints);
+        Assert.Contains(target + 0x88, images[0].EntryPoints);
+        Assert.Equal(target, Branch(images[0], 0, true));
+        Assert.Equal(island, Branch(caller, 0, true));
+        Assert.Equal(island, Branch(caller, 4, false));
+        Assert.Equal(island + 4, Branch(caller, 8, true));
+        Assert.Equal(target + 0x18C, Branch(caller, 12, true));
+
+        var dol = SyntheticDolFactory.Create(target, sections: [SyntheticDolFactory.Text(0, target, Blr)]);
+        var image = new ProgramImageBuilder().Build(dol, images);
+        Assert.Equal(island, image.RelRange.Start);
+        var code = image.Memory.AsSpan(image.GetOffset(island), 8).ToArray();
+        foreach (var offset in new[] { 0, 4 })
+        {
+            var word = BinaryPrimitives.ReadUInt32BigEndian(code.AsSpan(offset));
+            Assert.Equal(0x48000000u, word & 0xFC000003);
+            Assert.Equal(offset == 0 ? target : target + 0x88, SignatureCode.BranchTarget(island + (uint)offset, word));
+        }
+
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            DataSectionGenerator.Generate(dol, images, Path.Combine(dir.FullName, "data.cpp"));
+            Assert.Equal(code, File.ReadAllBytes(Path.Combine(dir.FullName, "data_blobs", "rel_branches.bin")));
+            Assert.True(File.Exists(Path.Combine(dir.FullName, "data_blobs", "rel_branches_2.bin")));
+            Assert.True(File.Exists(Path.Combine(dir.FullName, "data_blobs", "REL_BRANCHES_2_2.bin")));
+            Assert.Equal(2, File.ReadLines(Path.Combine(dir.FullName, "rel_modules.inc")).Count(l => l.StartsWith("REL_MODULE(")));
+        }
+        finally { dir.Delete(recursive: true); }
+
+        static uint Branch(RelImage rel, uint offset, bool link)
+        {
+            var word = Word(rel, CodeOffset + offset);
+            Assert.Equal(link ? Bl : 0x48000000u, word & 0xFC000003);
+            return SignatureCode.BranchTarget(rel.BaseAddress + CodeOffset + offset, word);
+        }
+    }
+
+    [Fact]
+    public void DistantCallsChainThroughEveryIslandWithoutChangingLr()
+    {
+        const uint target = 0x80004000;
+        const uint reach = 0x02000000;
+        RelFile Padding(uint id) => Load(id, [Blr], [0], bssSize: reach - 0x100 - 0xA0);
+        var caller = Load(3, [Bl, 0x48000000], [0], relocations:
+        [
+            new(0, R_PPC_REL24, Code, 0, 0, target),
+            new(0, R_PPC_REL24, Code, 4, 0, target + 4)
+        ]);
+        var images = RelLinker.Link([(Padding(1), null), (Padding(2), null), (caller, null)]);
+        var dol = SyntheticDolFactory.Create(target, sections: [SyntheticDolFactory.Text(0, target,
+            0x3C208001, 0x3C408002, 0x3DA08003, Blr)]);
+        var layout = new SignatureLayout(dol, images);
+        for (uint offset = 0; offset < 8; offset += 4)
+        {
+            var pc = images[2].BaseAddress + CodeOffset + offset;
+            var word = Word(images[2], CodeOffset + offset);
+            Assert.Equal(offset == 0 ? Bl : 0x48000000u, word & 0xFC000003);
+            Assert.Equal(target + offset, SignatureCode.BranchTarget(pc, word, layout.BranchTargets));
+            foreach (var owner in images.Reverse())
+            {
+                pc = SignatureCode.BranchTarget(pc, word);
+                Assert.Equal(MemoryLayout.RelHomes + (owner.Module.Id - 1) * reach + offset, pc);
+                Assert.Contains(pc, owner.EntryPoints);
+                Assert.Equal(new AddressRange(owner.IslandStart, owner.IslandStart + 8), owner.ExecutableRanges.First());
+                word = BinaryPrimitives.ReadUInt32BigEndian(owner.BranchIsland.AsSpan((int)offset));
+                Assert.Equal(0x48000000u, word & 0xFC000003);
+            }
+            Assert.Equal(target + offset, SignatureCode.BranchTarget(pc, word));
+        }
+    }
+
+    [Fact]
+    public void SdkCallsAndGlobalsMatchAcrossNearAndDistantModules()
+    {
+        const uint callee = 0x80004010;
+        var dol = SyntheticDolFactory.Create(0x80004000, sections: [SyntheticDolFactory.Text(0, 0x80004000,
+            0x3C208001, 0x3C408002, 0x3DA08003, Blr, 0x38600007, Blr)]);
+        var padding = Load(1, [Blr], [0], bssSize: 0x607F00 - 0xA0);
+        // the second lis/addi pair has the same bits as the far address but no relocation.
+        var module = Load(2, [0x3C600000, 0x38630000, 0x3C808201, 0x38848098, Bl, Blr], [0], relocations:
+        [
+            new(2, R_PPC_ADDR16_HA, Code, 2, Data, 0),
+            new(2, R_PPC_ADDR16_LO, Code, 6, Data, 0),
+            new(0, R_PPC_REL24, Code, 16, 0, callee)
+        ]);
+        var near = RelLinker.Link([(module, null)]);
+        var far = RelLinker.Link([(padding, null), (module, null)]);
+        Assert.Equal(0x82008000u, far[1].BaseAddress);
+
+        SdkSignature Caller(IReadOnlyList<RelImage> images)
+        {
+            var start = images[^1].BaseAddress + CodeOffset;
+            var map = FunctionMap.Parse(["80004010 callee", $"{start:x8} caller", $"{start + 24:x8} global"], "test");
+            var signatures = SdkSignature.Generate(dol, map, ["caller"], images).ToArray();
+            Assert.Contains(signatures, signature => signature.Name == "callee");
+            var caller = Assert.Single(signatures, signature => signature.Name == "caller");
+            Assert.Equal("callee", caller.Calls[4]);
+            Assert.Equal("global", caller.Data[1]);
+            Assert.False(caller.Data.ContainsKey(3));
+            return caller;
+        }
+
+        var signature = Caller(near);
+        Assert.Equal(signature.Hash, Caller(far).Hash);
+        var result = FunctionMap.Parse(SdkMatcher.CreateMap(dol, [signature], far), "target");
+        Assert.Equal("caller", result.NameOf(0x82008080));
+        Assert.Equal("global", result.NameOf(0x82008098));
+        Assert.Equal("callee", result.NameOf(callee));
+        Assert.Null(result.NameOf(MemoryLayout.RelHomes));
+    }
+
+    [Fact]
     public void RejectsModulesThatCannotBeLinked()
     {
         RelFile Plain(uint id) => Load(id, [Blr], [0]);
 
+        var oversized = Load(1, [Blr], [0], bssSize: MemoryLayout.RelHomesEnd - MemoryLayout.RelHomes - 0xA0 + 1);
+        Assert.Contains("before MEM2", Fails((oversized, null)));
+        var wide = Load(1, [Blr], [0], bssSize: 0x02000000 - 0xA0);
+        var far = Load(2, [Bl], [0], relocations: [new(0, R_PPC_REL24, Code, 0, 0, 0x80004000)]);
+        Assert.Contains("too large to reach", Fails((wide, null), (far, null)));
         Assert.Contains("module id 1", Fails((Plain(1), null), (Plain(1), null)));
         Assert.Contains("overlap at 0x80500040", Fails((Plain(1), 0x80500000), (Plain(2), 0x80500040)));
         Assert.Contains("needs module 9", Fails(
             (Load(1, [Blr], [0], relocations: [new(9, R_PPC_ADDR32, Data, 0, Data, 0)]), null)));
         Assert.Contains("cannot reach 0x80004000", Fails(
             (Load(1, [Bl], [0], relocations: [new(0, R_PPC_REL24, Code, 0, 0, 0x80004000)]), 0x82004000)));
+        Assert.Contains("cannot reach 0x80004001", Fails(
+            (Load(1, [Bl], [0], relocations: [new(0, R_PPC_REL24, Code, 0, 0, 0x80004001)]), null)));
         var unknown = Load(1, [Blr], [0], relocations: [new(0, (RelocationType)42, Data, 0, 0, 0)]);
         Assert.Throws<NotSupportedException>(() => unknown.BuildImage(0x80500000));
 

@@ -90,6 +90,17 @@ jobs:
         shell: pwsh
         run: ./Launcher/Build-Installer.ps1
 
+      - name: Package Windows SDK
+        shell: pwsh
+        run: ./Launcher/Package-Sdk.ps1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: WiiCompiled-SDK-win-x64
+          path: Launcher/dist/WiiCompiled-SDK-win-x64.zip
+          if-no-files-found: error
+          archive: false
+
       - uses: actions/upload-artifact@v7
         with:
           name: WiiCompiled-Setup-windows-x64
@@ -312,11 +323,16 @@ jobs:
             [ -n "$found" ] && [ -s "$found" ] || { echo "::error::missing release asset $name"; exit 1; }
             assets+=("$found")
           done
-          # A re-run of a tag whose release already exists only refreshes the assets.
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          sdk="$(find artifacts -type f -name WiiCompiled-SDK-win-x64.zip | head -n 1)"
+          [ -s "$sdk" ] || { echo "::error::missing SDK"; exit 1; }
+          # an approved sdk must keep the same hash when a release job is retried.
+          if existing=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); then
+            if ! grep -Fxq "$(basename "$sdk")" <<< "$existing"; then
+              gh release upload "$TAG" "$sdk" --repo "$GITHUB_REPOSITORY"
+            fi
             gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" "${assets[@]}" \
+            gh release create "$TAG" "$sdk" "${assets[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               --title "$TAG" \
               --verify-tag \

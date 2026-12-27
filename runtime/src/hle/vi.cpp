@@ -689,6 +689,11 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         std::lock_guard<std::mutex> lock(g_viMutex);
         g_vi.cadence.Begin(g_vi.retraceCount);
     }
+    if (paceToRetrace && !paceThisFrame) {
+        // late frames skip the wait loop that normally services audio.
+        Audio_HLE_PollDeferred();
+        OS_HLE_RescheduleAfterWait();
+    }
     if (paceToRetrace && s_lateTickStart.load(std::memory_order_relaxed)) {
         HoldForLateTickStart(timing.missedRetrace);
     }

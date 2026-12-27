@@ -213,6 +213,7 @@ inline bool BeginAuroraFrame() {
 // GXDrawDone. The caller must then defer the next begin (DeferAuroraFrameBegin). Returns whether the
 // join was deferred.
 inline bool EndAuroraFrame(bool deferSync = false) {
+    GxWorker::ResetDrawWaits();
     if (GxWorker::ShouldDefer()) {
         AuroraImguiFrame* imgui = aurora_end_frame_window();
         GxWorker::Submit([imgui] { GxWorkerEndFrame(imgui); });
