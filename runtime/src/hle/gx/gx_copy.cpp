@@ -17,8 +17,39 @@ namespace {
 // allocation can retire the stale GPU texture before it is considered by a
 // subsequent GXLoadTexObj. There is at most one live range per destination;
 // rewriting the destination replaces its previous extent.
+struct EfbCopyRange {
+    uint32_t span;
+    uint32_t stride = 0;
+    uint32_t rowBytes = 0;
+
+    bool Overlaps(uint64_t start, uint64_t dirtyStart, uint64_t dirtyEnd) const {
+        if (dirtyEnd <= start || dirtyStart >= start + span) {
+            return false;
+        }
+        if (!stride || dirtyStart <= start) {
+            return true;
+        }
+        // a write starting in padding must reach the next tile row
+        const auto column = (dirtyStart - start) % stride;
+        return column < rowBytes || dirtyEnd - dirtyStart > stride - column;
+    }
+};
+
+EfbCopyRange CopyRange(const TexCopyState& copy) {
+    const auto fmt = copy.dstFormat;
+    if ((fmt == GX_TF_RGB5A3 || fmt == GX_TF_RGB565 || fmt == GX_TF_RGBA8) &&
+        copy.srcWidth && copy.srcHeight && copy.srcWidth < copy.dstWidth && copy.srcHeight <= copy.dstHeight) {
+        // the destination width gives the pitch, even for a single tile
+        const auto stride = GXGetTexBufferSize(copy.dstWidth, 1, fmt, GX_FALSE, 0);
+        const auto rowBytes = GXGetTexBufferSize(copy.srcWidth, 1, fmt, GX_FALSE, 0);
+        const auto padded = GXGetTexBufferSize(copy.dstWidth, copy.srcHeight, fmt, GX_FALSE, 0);
+        return {padded - stride + rowBytes, stride, rowBytes};
+    }
+    return {GXGetTexBufferSize(copy.dstWidth, copy.dstHeight, fmt, GX_FALSE, 0)};
+}
+
 std::mutex g_efbCopyDestinationsMutex;
-std::map<uint32_t, uint32_t> g_efbCopyDestinations;
+std::map<uint32_t, EfbCopyRange> g_efbCopyDestinations;
 uint32_t g_largestEfbCopyDestination = 0;
 
 // How many destinations touch each 64 KiB bucket of guest RAM. Nearly every DCStoreRange misses all
@@ -48,19 +79,22 @@ bool AnyEfbCopyBucketLocked(uint64_t start, uint32_t size) {
     return false;
 }
 
-void RememberEfbCopyDestination(uint32_t addr, uint32_t size) {
+void RememberEfbCopyDestination(uint32_t addr, EfbCopyRange range) {
+    const uint32_t size = range.span;
     if (size == 0) {
         return;
     }
     std::lock_guard<std::mutex> guard(g_efbCopyDestinationsMutex);
     const uint32_t canonical = CanonicalizeGxMainRamAddress(addr);
-    const auto [it, inserted] = g_efbCopyDestinations.try_emplace(canonical, size);
+    const auto [it, inserted] = g_efbCopyDestinations.try_emplace(canonical, range);
     if (inserted) {
         CountEfbCopyBucketsLocked(canonical, size, +1);
-    } else if (it->second != size) {
-        CountEfbCopyBucketsLocked(canonical, it->second, -1);
-        CountEfbCopyBucketsLocked(canonical, size, +1);
-        it->second = size;
+    } else {
+        if (it->second.span != size) {
+            CountEfbCopyBucketsLocked(canonical, it->second.span, -1);
+            CountEfbCopyBucketsLocked(canonical, size, +1);
+        }
+        it->second = range;
     }
     // A conservative monotonic maximum lets invalidation jump directly to
     // the only map interval that could overlap instead of walking every copy
@@ -88,13 +122,12 @@ void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size) {
         for (auto it = g_efbCopyDestinations.lower_bound(static_cast<uint32_t>(earliestCandidate));
              it != g_efbCopyDestinations.end() && static_cast<uint64_t>(it->first) < dirtyEnd;) {
             const uint64_t copyStart = it->first;
-            const uint64_t copyEnd = copyStart + it->second;
-            if (dirtyEnd <= copyStart || dirtyStart >= copyEnd) {
+            if (!it->second.Overlaps(copyStart, dirtyStart, dirtyEnd)) {
                 ++it;
                 continue;
             }
             retired.push_back(it->first);
-            CountEfbCopyBucketsLocked(it->first, it->second, -1);
+            CountEfbCopyBucketsLocked(it->first, it->second.span, -1);
             it = g_efbCopyDestinations.erase(it);
         }
     }
@@ -198,8 +231,7 @@ void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy) {
     // auto-downloaded, so guest reads see stale RAM; call aurora_flush_efb_copies_to_ram if a
     // copy needs reading back.
     GXCopyTex(GuestToHostPtr(da), (GXBool)c);
-    RememberEfbCopyDestination(
-        da, GXGetTexBufferSize(copy.dstWidth, copy.dstHeight, copy.dstFormat, GX_FALSE, 0));
+    RememberEfbCopyDestination(da, CopyRange(copy));
     GXSetTexCopySrc(copy.srcLeft, copy.srcTop, copy.srcWidth, copy.srcHeight);
 }
 } // namespace

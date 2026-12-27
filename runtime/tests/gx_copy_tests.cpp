@@ -263,9 +263,9 @@ TEST_P(GxCopyTest, CopyIsRecordedBehindABusyWorkerWithItsCallTimeState) {
     EXPECT_EQ(second.rect.width, 4);
     EXPECT_EQ(second.rect.height, 4);
     ASSERT_EQ(g_efbCopyDestinations.size(), 2u);
-    EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase)),
+    EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase)).span,
               GXGetTexBufferSize(8, 8, GX_TF_RGBA8, GX_FALSE, 0));
-    EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase + 1024)),
+    EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase + 1024)).span,
               GXGetTexBufferSize(4, 4, GX_TF_RGBA8, GX_FALSE, 0));
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
 }
@@ -277,8 +277,46 @@ TEST_P(GxCopyTest, CopyAfterAnInvalidationRegistersTheDestinationAgain) {
     Drain();
     EXPECT_TRUE(aurora::gx::g_gxState.copyTextures.contains(GuestToHostPtr(kGuestBase)));
     ASSERT_EQ(g_efbCopyDestinations.size(), 1u);
-    EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase)),
+    EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase)).span,
               GXGetTexBufferSize(4, 4, GX_TF_RGBA8, GX_FALSE, 0));
+}
+
+TEST_P(GxCopyTest, StridedCopyIgnoresUnwrittenRowsAndAdjacentTiles) {
+    constexpr uint32_t stride = 8192;
+    constexpr uint32_t rowBytes = 256;
+    constexpr uint32_t second = kGuestBase + rowBytes;
+    GX__SetTexCopySrc(0, 0, 32, 32);
+    GX__SetTexCopyDst(1024, 1024, GX_TF_RGB5A3, GX_FALSE);
+    GX__CopyTex(kGuestBase, GX_FALSE);
+    GX__CopyTex(second, GX_FALSE);
+    InvalidateInOrder(kGuestBase + 255 * stride, 64);
+    InvalidateInOrder(second + 7 * stride + rowBytes, 32);
+    InvalidateInOrder(second + rowBytes, stride - 2 * rowBytes);
+    Drain();
+    EXPECT_EQ(g_efbCopyDestinations.size(), 2u);
+
+    InvalidateInOrder(second + 7 * stride - 1, 1);
+    Drain();
+    EXPECT_FALSE(g_efbCopyDestinations.contains(CanonicalizeGxMainRamAddress(kGuestBase)));
+    EXPECT_TRUE(g_efbCopyDestinations.contains(CanonicalizeGxMainRamAddress(second)));
+
+    InvalidateInOrder(kGuestBase + stride, rowBytes + 1);
+    Drain();
+    EXPECT_TRUE(g_efbCopyDestinations.empty());
+}
+
+TEST_P(GxCopyTest, ReusingSameSpanReplacesRowLayout) {
+    GX__SetTexCopySrc(0, 0, 4, 8);
+    GX__SetTexCopyDst(12, 8, GX_TF_RGBA8, GX_FALSE);
+    GX__CopyTex(kGuestBase, GX_FALSE);
+    InvalidateInOrder(kGuestBase + 64, 128);
+    Drain();
+    EXPECT_EQ(g_efbCopyDestinations.size(), 1u);
+
+    Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 8, 8);
+    InvalidateInOrder(kGuestBase + 64, 128);
+    Drain();
+    EXPECT_TRUE(g_efbCopyDestinations.empty());
 }
 
 TEST_P(GxCopyTest, InvalidationRetiresTheQueuedCopyBeforeLaterConsumers) {
