@@ -84,6 +84,7 @@ protected:
         GxWorker::g_testWakeEachRecord = false;
         GxWorker::g_testNotifications = 0;
         GxWorker::g_testWaits = 0;
+        GxWorker::g_testHeavyFences = 0;
         g_fifoReplay.clear();
         GxWorker::Start();
     }
@@ -259,6 +260,7 @@ TEST_F(GxWorkerTest, RechecksCompletionAfterPublishingTheWaitTarget) {
     GxWorker::g_testBeforeTailRecheck = BeforeRecheck;
     GxWorker::Sync();
     EXPECT_EQ(GxWorker::g_testWaits.load(), 0u);
+    EXPECT_EQ(GxWorker::g_testHeavyFences, 0u);
     EXPECT_EQ(GxWorker::g_waitTarget.load(), GxWorker::kNotWaiting);
 }
 
@@ -331,6 +333,7 @@ TEST_F(GxWorkerTest, RingBackpressureAndWrapPreserveOrderWithoutServicingGuestCa
     release.join();
     PerfStats::g_testEnabled = false;
     EXPECT_EQ(callbacks, 0u);
+    EXPECT_GT(GxWorker::g_testHeavyFences, 0u);
     ASSERT_FALSE(PerfStats::g_testWaitSites.empty());
     for (const PerfStats::WaitSite site : PerfStats::g_testWaitSites) {
         EXPECT_EQ(site, PerfStats::WaitSite::GxRingBackpressure);
@@ -338,6 +341,19 @@ TEST_F(GxWorkerTest, RingBackpressureAndWrapPreserveOrderWithoutServicingGuestCa
     GxWorker::SetWaitCallback(nullptr);
     GxWorker::Sync();
     EXPECT_EQ(completed, 160u);
+}
+
+TEST_F(GxWorkerTest, RepeatedDrawBarriersKeepWorkerOrderAndAvoidProcessFences) {
+    uint32_t completed = 0;
+    for (uint32_t i = 0; i < 512; ++i) {
+        GxWorker::Submit([&, i] {
+            EXPECT_TRUE(GxWorker::OnWorker());
+            EXPECT_EQ(completed++, i);
+        });
+        GxWorker::Sync(PerfStats::WaitSite::GXDrawDone);
+        EXPECT_EQ(completed, i + 1);
+    }
+    EXPECT_EQ(GxWorker::g_testHeavyFences, 0u);
 }
 
 TEST_F(GxWorkerTest, WaitsAreAttributedToTheirSite) {

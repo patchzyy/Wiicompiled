@@ -337,9 +337,7 @@ static void ApplyAuroraVtxStateForDlBegin(GXVtxFmt fmt) {
     // immediate-mode sites have already done it by the time they publish.
     g_hleGxState.currentVtxFmt = fmt;
 
-    PublishAuroraVtxState(fmt, AuroraVtxPublishOptions{/*includeNbt=*/false,
-                                                       /*fmtLoopFirst=*/0,
-                                                       /*fmtLoopLast=*/25});
+    PublishAuroraVtxState(fmt);
 }
 
 
@@ -1011,6 +1009,9 @@ static void SyncAppliedVtxStateFromHleReal() {
     static_assert(sizeof(s_appliedVtxDesc) == sizeof(g_hleGxState.vtxDesc));
     static_assert(sizeof(s_appliedVtxAttrFmt) == sizeof(g_hleGxState.vtxAttrFmt));
     std::memcpy(s_appliedVtxDesc.data(), g_hleGxState.vtxDesc, sizeof(g_hleGxState.vtxDesc));
+    if (g_hleGxState.nbtSelected) {
+        std::swap(s_appliedVtxDesc[GX_VA_NRM], s_appliedVtxDesc[GX_VA_NBT]);
+    }
     s_appliedVtxDescValid = true;
 
     std::memcpy(s_appliedVtxAttrFmt, g_hleGxState.vtxAttrFmt, sizeof(g_hleGxState.vtxAttrFmt));
@@ -1038,14 +1039,11 @@ static void ApplyAuroraVtxDesc() {
         s_appliedVtxStateMatchesHle = false;
     }
     for (int attr = 0; attr < 26; ++attr) {
-        if (attr == GX_VA_NBT) continue;
         const GXAttr gxAttr = static_cast<GXAttr>(attr);
-        const GXAttrType type = g_hleGxState.vtxDesc[attr];
+        const GXAttrType type = GxStream::DescriptorType(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, attr);
         bool needsPublish = !hadValidState || s_appliedVtxDesc[attr] != type;
-        // GXGetVtxDesc only decodes GX_VA_PNMTXIDX..GX_VA_TEX7; the XF array
-        // pseudo-attributes above GX_VA_TEX7 have no CP descriptor bits, so
-        // probing them would always report GX_NONE and republish a no-op.
-        if (!needsPublish && gxAttr <= GX_VA_TEX7) {
+        // xf array pseudo-attributes have no cp descriptor bits.
+        if (!needsPublish && (gxAttr <= GX_VA_TEX7 || gxAttr == GX_VA_NBT)) {
             needsPublish = !AuroraVtxDescMatchesLive(gxAttr, type);
         }
         if (needsPublish) {

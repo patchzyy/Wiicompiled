@@ -7,6 +7,10 @@
 #include <cstdio>
 #include <numeric>
 
+namespace aurora::gfx {
+extern uint32_t g_testDrawCount;
+}
+
 namespace {
 template <size_t Count, size_t Size = Count>
 void CheckMatrixSnapshot() {
@@ -57,7 +61,7 @@ protected:
 
     void begin(u16 count, bool direct = true) {
         auto& g = g_hleGxState;
-        GxStream::PublishAuroraVtxState(GX_VTXFMT0, {false, GX_VA_POS, GX_VA_TEX7});
+        GxStream::PublishAuroraVtxState(GX_VTXFMT0);
         g.currentVtxFmt = GX_VTXFMT0;
         g.currentPrim = GX_TRIANGLES;
         g.vertsRemaining = count;
@@ -186,6 +190,34 @@ TEST_F(RuntimeDirectDrawTest, MixedMatrixColorsAndAllTextureCoordinatesMatchIncr
             reference = capture_fifo();
         } else {
             EXPECT_EQ(capture_fifo(), reference);
+        }
+    }
+}
+
+TEST_F(RuntimeDirectDrawTest, FifoPreservesNormalFormatThroughDecode) {
+    for (auto cnt : {GX_NRM_XYZ, GX_NRM_NBT, GX_NRM_NBT3}) {
+        for (auto type : {GX_F32, GX_S16}) {
+            for (bool raw : {false, true}) {
+                reset_runtime();
+                reset_gx_state();
+                auto& g = g_hleGxState;
+                position(GX_POS_XYZ, GX_S16);
+                g.vtxDesc[GX_VA_NRM] = g.vtxDesc[GX_VA_TEX0] = GX_DIRECT;
+                g.vtxAttrFmt[0][GX_VA_NRM] = {cnt, type, static_cast<u8>(type == GX_S16 ? 14 : 0)};
+                g.vtxAttrFmt[0][GX_VA_TEX0] = {GX_TEX_ST, GX_S16, 0};
+                const unsigned stride = 6 + (cnt == GX_NRM_XYZ ? 3 : 9) * (type == GX_F32 ? 4 : 2) + 4;
+                std::vector<u8> bytes;
+                if (raw) bytes = {GX_TRIANGLES, 0, 6};
+                else begin(6);
+                bytes.resize(bytes.size() + stride * 6);
+                const auto before = aurora::gfx::g_testDrawCount;
+                GX_HLE_FIFO_WriteBurst(bytes.data(), static_cast<u32>(bytes.size()));
+                decode_fifo(capture_fifo());
+                const auto& normal = gxState().vtxFmts[0].attrs[GX_VA_NRM];
+                EXPECT_EQ(normal.cnt, cnt);
+                EXPECT_EQ(normal.type, type);
+                EXPECT_EQ(aurora::gfx::g_testDrawCount, before + 1);
+            }
         }
     }
 }

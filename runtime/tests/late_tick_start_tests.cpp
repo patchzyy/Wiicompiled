@@ -1,4 +1,5 @@
 #include "late_tick_start.h"
+#include "vi_frame_cadence.h"
 
 #include <cmath>
 #include <cstdio>
@@ -98,9 +99,79 @@ void DiscardedTickRecordsNothing() {
     Check(meter.P99(p99) && Near(p99, 3.0), "the next paced tick is measured again");
 }
 
+void DetectGuestCadence() {
+    ViFrameCadence cadence;
+    uint32_t tick = ~5u;
+    cadence.Present(1, tick);
+    auto draw = [&](uint32_t elapsed, uint32_t waiter, int polls) {
+        for (uint32_t i = 0; i < elapsed; ++i) {
+            for (int j = 0; j < polls; ++j) cadence.Observe(waiter, tick + i);
+            if (polls < 0) cadence.Observe(waiter, tick + i, true);
+        }
+        tick += elapsed;
+        return cadence.Present(1, tick);
+    };
+
+    for (int i = 0; i < 3; ++i)
+        Check(draw(2, 1, 8).Late() == (i < 2), "confirm repeated two-retrace polls across counter wrap");
+    Check(draw(2, 1, 8).periods == 2, "half-rate gameplay");
+    Check(draw(1, 1, 8).periods == 1, "full-rate menu resumes immediately");
+    for (int i = 0; i < 8; ++i) {
+        Check(draw(2, 1, 0).Late(), "render stalls are late");
+        Check(draw(2, 1, 1).Late(), "one read is not a poll");
+        Check(draw(2, 2, 8).Late(), "another thread cannot set the cadence");
+    }
+    for (int i = 0; i < 3; ++i) {
+        cadence.Observe(1, tick + 1, true);
+        Check(draw(2, 1, 0).Late(), "missing one boundary then waiting is still late");
+    }
+    for (int i = 0; i < 3; ++i) draw(2, 1, -1);
+    cadence.Observe(1, tick + 1, true);
+    Check(!draw(2, 1, 0).Late(), "blocking waits establish the same cadence");
+    Check(draw(3, 1, 8).Late(), "a third retrace misses the half-rate budget");
+    Check(!draw(0, 1, 0).Late(), "early frames are paced by the runtime");
+    cadence.Begin(++tick);
+    Check(draw(1, 1, 0).elapsed == 1, "exclude host pacing from the next draw");
+    for (int i = 0; i < 6; ++i) {
+        cadence.Observe(1, tick, true);
+        cadence.Observe(1, tick + 1);
+        Check(draw(2, 1, 0).Late() == (i < 2), "wait for first tick then sample the second before presenting");
+    }
+    cadence.Observe(1, tick, true);
+    Check(!draw(2, 1, 0).Late(), "an occasional missing read does not break a confirmed cadence");
+    Check(draw(3, 1, 0).Late(), "genuine overruns still drop the frame");
+    cadence.Observe(1, tick, true);
+    Check(!draw(2, 1, 0).Late(), "one overrun does not lose the cadence");
+    Check(draw(1, 1, 0).periods == 1, "immediate return to full rate");
+    for (int i = 0; i < 6; ++i) {
+        cadence.Observe(1, tick, true);
+        Check(draw(2, 1, 0).Late(), "waiting once with no second observation is not enough to lock");
+    }
+    for (int i = 0; i < 3; ++i) draw(2, 1, 8);
+    for (int i = 0; i < 4; ++i) {
+        Check(draw(2, 1, 0).Late() == (i == 3), "sustained stalls lose the half-rate lock");
+    }
+    for (int i = 0; i < 3; ++i) draw(2, 1, 8);
+    Check(cadence.Present(2, tick + 2).periods == 1, "a different presenter starts a fresh cadence");
+}
+
+void DisplayOnlySelectedBuffer() {
+    ViDisplayBuffer display;
+    Check(display.Copy(1), "implicit display copy");
+    display.ready = 0;
+    Check(!display.Flush(1), "selecting an already presented buffer does not present twice");
+    Check(!display.Copy(2) && !display.Copy(2), "multiple back buffer writes stay offscreen");
+    Check(!display.Flush(1), "flushing the other buffer does not expose a back buffer");
+    Check(display.Flush(2), "flipping presents the final copy");
+    display.ready = 0;
+    Check(display.Copy(2), "single buffering still presents on copy");
+}
+
 } // namespace
 
 int main() {
+    DisplayOnlySelectedBuffer();
+    DetectGuestCadence();
     LeadCoversTheWorkWithAMargin();
     MissPenaltyGrowsFastAndDecaysSlowly();
     MeterTimesTickStartToTheFirstWait();

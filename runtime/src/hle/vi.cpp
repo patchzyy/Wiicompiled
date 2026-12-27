@@ -11,6 +11,7 @@
 #include "runtime_log.h"
 #include "perf_stats.h"
 #include "late_tick_start.h"
+#include "vi_frame_cadence.h"
 
 #include <dolphin/vi.h>
 
@@ -32,6 +33,7 @@
 #endif
 
 #include <aurora/aurora.h>
+#include <aurora/gfx.h>
 
 // Forward declaration for OSWakeupThread - used to wake threads on VI retrace queue
 extern "C" void OSWakeupThread_HLE(CpuContext* ctx);
@@ -95,6 +97,7 @@ struct ViState {
     uint32_t nextFrameBuffer = 0;
     uint32_t currentFrameBuffer = 0;
     uint32_t retraceCount = 0;
+    ViFrameCadence cadence;
     bool black = false;
     uint32_t preRetraceCallback = 0;
     uint32_t postRetraceCallback = 0;
@@ -107,8 +110,8 @@ struct ViState {
     bool fieldOdd = false;
     Clock::time_point lastRetrace = Clock::now();
     std::chrono::microseconds retraceInterval{16666us}; // ~60 Hz
-    bool hasValidXfb = false; // True once we've received at least one GXCopyDisp
-    uint32_t readyXfb = 0;    // XFB address from the most recent GXCopyDisp
+    ViDisplayBuffer display;
+    bool pendingSelection = false;
 
     // VIConfigure/VISetNextFrameBuffer/VISetBlack only write pending values below; VIFlush arms them but
     // the commit happens at the next retrace, matching real VI hardware. A VIFlush called from a
@@ -275,7 +278,7 @@ static std::atomic<bool> s_inAdvanceRetrace{false};
 
 // Set while VI_HLE_PresentFrame runs its seal/pace/pre-warm sequence. Guest callbacks
 // serviced during that window (pace-loop alarms, GX timing polls) still see the stale
-// hasValidXfb/g_auroraFrameActive flags; a retrace-context present fired from them would
+// ready xfb and g_auroraFrameActive flags; a retrace-context present fired from them would
 // end the freshly pre-warmed empty frame and show it as a black frame group.
 static std::atomic<bool> s_presentSequenceActive{false};
 
@@ -289,7 +292,6 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
     uint32_t preCb = 0;
     uint32_t postCb = 0;
     uint32_t retraceValue = 0;
-    bool hasXfbReady = false;
     uint32_t readyXfb = 0;
     uint32_t currentFb = 0;
     bool isBlack = false;
@@ -309,6 +311,7 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
             g_vi.viYOrigin = g_vi.pendingViYOrigin;
             g_vi.xfbWidth = g_vi.pendingXfbWidth;
             g_vi.xfbHeight = g_vi.pendingXfbHeight;
+            if (g_vi.retraceInterval != g_vi.pendingRetraceInterval) g_vi.cadence = {};
             g_vi.retraceInterval = g_vi.pendingRetraceInterval;
             
             // Clear flush armed flag
@@ -324,8 +327,7 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         retraceValue = g_vi.retraceCount;
         preCb = g_vi.preRetraceCallback;
         postCb = g_vi.postRetraceCallback;
-        hasXfbReady = g_vi.hasValidXfb;
-        readyXfb = g_vi.readyXfb;
+        readyXfb = g_vi.display.ready;
         isBlack = g_vi.black;
         WriteGuestStateLocked();
     }
@@ -372,11 +374,11 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
 
     // VISetBlack(TRUE) keeps frame submission running but shows only the clear color: GX render work is
     // skipped and Aurora's end_frame() clears to black, matching the hardware manual's "signal continues,
-    // pixels go black" behavior. When not black, submission waits for hasXfbReady (GXCopyDisp done).
+    // pixels go black" behavior. When not black, submission waits for the selected buffer to be ready.
     if (serviceAurora && !s_presentSequenceActive.load(std::memory_order_acquire)) {
         const bool frameActive = g_auroraFrameActive.load(std::memory_order_acquire);
         const bool xfbMatches = (readyXfb != 0 && readyXfb == currentFb);
-        const bool shouldPresentXfb = hasXfbReady && !isBlack && xfbMatches;
+        const bool shouldPresentXfb = !isBlack && xfbMatches;
         const bool shouldPresentBlack = isBlack && frameActive;
         const bool shouldSubmit = frameActive && (shouldPresentXfb || shouldPresentBlack);
 
@@ -503,14 +505,9 @@ void VI_HLE_WaitForNextRetracePoll() {
 
 namespace {
 
-// Retrace count consumed by the most recent paced present. This is a slot memo
-// against the VI timeline, not a second clock: it only answers "did a retrace
-// already elapse while this frame was being produced?". Producer-thread only.
-uint32_t s_lastPacedRetraceCount = ~0u;
-
 // Last presentation anchor handed to Aurora, in nanoseconds on the VI retrace
 // grid. Guarantees consecutive sealed frames never share an anchor (see the
-// comment at the stamping site). Producer-thread only, like the memo above.
+// comment at the stamping site). Producer-thread only.
 uint64_t s_lastPresentAnchorNanos = 0;
 
 // Sleeps to the same VI retrace boundary VIWaitForRetrace targets, servicing alarms every 1 ms so audio
@@ -562,12 +559,12 @@ uint32_t CurrentGuestThread() {
 
 // Starts the next tick late enough that its controller read lands shortly before the retrace the
 // game will wait for. `retracesElapsed` describes the frame just sealed.
-void HoldForLateTickStart(uint32_t retracesElapsed) {
+void HoldForLateTickStart(bool missedRetrace) {
     double workP99Ms = 0.0;
     bool haveWork = false;
     {
         std::lock_guard<std::mutex> lock(s_lateTickMutex);
-        s_lateTickMissPenaltyMs = LateTickStart::NextMissPenalty(s_lateTickMissPenaltyMs, retracesElapsed >= 2);
+        s_lateTickMissPenaltyMs = LateTickStart::NextMissPenalty(s_lateTickMissPenaltyMs, missedRetrace);
         haveWork = s_lateTickWork.P99(workP99Ms);
     }
     if (!haveWork) {
@@ -622,16 +619,15 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     Clock::time_point paceDeadline{};
     bool paceThisFrame = false;
     PerfStats::FrameTiming timing;
-    uint32_t retracesElapsed = 0;
     if (paceToRetrace) {
         uint64_t baseNanos = 0;
         uint64_t intervalNanos = 0;
-        uint32_t retraceCount = 0;
+        ViFrameCadence::Frame frame;
         {
             std::lock_guard<std::mutex> lock(g_viMutex);
             EnsureInitializedLocked();
             paceDeadline = g_vi.lastRetrace + g_vi.retraceInterval;
-            retraceCount = g_vi.retraceCount;
+            frame = g_vi.cadence.Present(CurrentGuestThread(), g_vi.retraceCount);
             baseNanos = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     g_vi.lastRetrace.time_since_epoch())
@@ -640,23 +636,12 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
                 std::chrono::duration_cast<std::chrono::nanoseconds>(g_vi.retraceInterval)
                     .count());
         }
-        // Hold the frame to its boundary only when no retrace elapsed during
-        // its production. A frame that missed its boundary presents
-        // immediately: hardware would quantize down to the next vblank here,
-        // but free-running late frames matches the previous pacer and keeps a
-        // heavy scene at e.g. 50 fps instead of hard 30.
-        retracesElapsed = retraceCount - s_lastPacedRetraceCount;
-        paceThisFrame = retracesElapsed == 0;
-        s_lastPacedRetraceCount = retraceCount;
-        // aurora_report_producer_paced needs a different signal than the pace-wait above: the guest
-        // self-paces via VIWaitForRetrace, so one retrace per produced frame is the healthy locked-60
-        // cadence, and zero only happens when production outruns VI. "Kept up" means <=1 retrace
-        // elapsed; 2+ means a boundary was missed, so Aurora seals that frame without its interpolated
-        // slots (a windowed backstop lowers the slot target only under sustained overload).
-        timing.missedRetrace = retracesElapsed > 1;
-        timing.retracesElapsed = retracesElapsed;
+        // pace only frames that outran vi. a game can deliberately wait for two
+        // retraces per draw without missing its own deadline.
+        paceThisFrame = frame.elapsed == 0;
+        timing.missedRetrace = frame.Late();
+        timing.retracesElapsed = frame.elapsed;
         timing.slackMs = std::chrono::duration<float, std::milli>(paceDeadline - sequenceStart).count();
-        aurora_report_producer_paced(!timing.missedRetrace);
         // Stamp the sealed frame's presentation schedule so Aurora paces interpolated slots against
         // this same VI timeline. Anchor to the NEXT retrace boundary, not the period just produced,
         // since slots anchored to the current period would already be expired by seal time. Encoding
@@ -669,13 +654,21 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
             anchorNanos = s_lastPresentAnchorNanos + intervalNanos;
         }
         s_lastPresentAnchorNanos = anchorNanos;
-        aurora_set_present_schedule(anchorNanos, intervalNanos);
+        // keep the first deadline on the next vi tick. spread replays across
+        // the whole guest frame without moving the guest clock.
+        const auto periods = aurora_get_frame_interpolation_fps() ? frame.periods : 1u;
+        aurora_set_present_schedule(anchorNanos, intervalNanos * periods);
+        aurora_report_producer_paced(!timing.missedRetrace);
     } else {
         // Retrace-context presents (VI black, boot) have no display period of
         // their own to subdivide; present as soon as the frame is ready. The
         // schedule grid is gone, so the anchor cursor must not constrain the
         // next paced frame.
         s_lastPresentAnchorNanos = 0;
+        {
+            std::lock_guard lock(g_viMutex);
+            g_vi.cadence = {};
+        }
         aurora_set_present_schedule(0, 0);
     }
 
@@ -694,10 +687,10 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         PaceToRetraceBoundary(paceDeadline);
         timing.paceLateMs = std::chrono::duration<float, std::milli>(Clock::now() - paceDeadline).count();
         std::lock_guard<std::mutex> lock(g_viMutex);
-        s_lastPacedRetraceCount = g_vi.retraceCount;
+        g_vi.cadence.Begin(g_vi.retraceCount);
     }
     if (paceToRetrace && s_lateTickStart.load(std::memory_order_relaxed)) {
-        HoldForLateTickStart(retracesElapsed);
+        HoldForLateTickStart(timing.missedRetrace);
     }
     {
         std::lock_guard<std::mutex> lock(s_lateTickMutex);
@@ -714,8 +707,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     PerfStats::OnFramePresented(timing);
     if (presentedXfb) {
         std::lock_guard<std::mutex> lock(g_viMutex);
-        g_vi.hasValidXfb = false;
-        g_vi.readyXfb = 0;
+        g_vi.display.ready = 0;
     }
     // Pre-warm the next frame so subsequent GX work has a valid frame context. While the worker is
     // still finishing this one, the begin waits for the next GX work instead, but the surface policy
@@ -733,10 +725,13 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
 // VI_HLE_SetXfbReady - Called by GXCopyDisp to signal EFB->XFB copy completed.
 // This marks that we now have valid framebuffer data to present.
 // -----------------------------------------------------------------------------
-void VI_HLE_SetXfbReady(uint32_t xfbAddr) {
+bool VI_HLE_SetXfbReady(uint32_t xfbAddr) {
     std::lock_guard<std::mutex> lock(g_viMutex);
-    g_vi.hasValidXfb = true;
-    g_vi.readyXfb = xfbAddr;
+    const bool present = g_vi.display.Copy(xfbAddr);
+    if (g_vi.display.selected || g_vi.pendingSelection) {
+        return present && !g_vi.pendingSelection;
+    }
+    // keep the implicit swap for games without explicit vi selection.
     if (g_vi.currentFrameBuffer == 0 && g_vi.nextFrameBuffer == 0) {
         g_vi.currentFrameBuffer = xfbAddr;
         g_vi.nextFrameBuffer = xfbAddr;
@@ -746,6 +741,7 @@ void VI_HLE_SetXfbReady(uint32_t xfbAddr) {
         g_vi.nextFrameBuffer = xfbAddr;
         g_vi.pendingNextFrameBuffer = xfbAddr;
     }
+    return true;
 }
 
 // VIInit and its lower-level helper __VIInit both
@@ -866,6 +862,7 @@ PPC_NATIVE_OVERRIDE_VOID(VIConfigure, VIConfigure_HLE, (CpuContext* ctx), (ctx))
 
 extern "C" void VIFlush_HLE(CpuContext* ctx)
 {
+    bool present = false;
     uint32_t guestNextFb = 0;
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
@@ -891,11 +888,16 @@ extern "C" void VIFlush_HLE(CpuContext* ctx)
         
         // Arm only; the commit happens at the next retrace (see ViState).
         g_vi.flushArmed = true;
+        if (g_vi.pendingSelection) {
+            g_vi.pendingSelection = false;
+            present = g_vi.display.Flush(g_vi.pendingNextFrameBuffer);
+        }
     }
 
-    // NOTE: We do NOT set hasValidXfb here. Frame readiness is signaled ONLY by
-    // GXCopyDisp (which sets hasValidXfb = true), as that's when the EFB->XFB
-    // copy is complete and we have a valid frame to present.
+    // a retrace callback must leave submission to the retrace path.
+    if (present && !VI_HLE_IsAdvancingRetrace()) {
+        GX_HLE_PresentDisplayCopy();
+    }
 
     ViSetR3(ctx, 0);
 }
@@ -909,6 +911,7 @@ extern "C" void VISetNextFrameBuffer_HLE(CpuContext* ctx)
         EnsureInitializedLocked();
         // Write to PENDING state - will be committed on next retrace after VIFlush
         g_vi.pendingNextFrameBuffer = fbPtr;
+        g_vi.pendingSelection = true;
         // Also update guest memory for SDK code that reads this directly
         WriteGuestStateLocked();
     }
@@ -950,6 +953,7 @@ extern "C" void VIGetRetraceCount_HLE(CpuContext* ctx)
         std::lock_guard<std::mutex> lock(g_viMutex);
         EnsureInitializedLocked();
         count = g_vi.retraceCount;
+        if (!VI_HLE_IsAdvancingRetrace()) g_vi.cadence.Observe(CurrentGuestThread(), count);
     }
     ViSetR3(ctx, count);
     VI_HLE_PollRetrace(ctx);
@@ -1003,6 +1007,7 @@ extern "C" void VIWaitForRetrace_HLE(CpuContext* ctx)
             std::lock_guard<std::mutex> lock(g_viMutex);
             EnsureInitializedLocked();
             retraceCount = g_vi.retraceCount;
+            g_vi.cadence.Observe(CurrentGuestThread(), retraceCount, true);
         }
 
         do {
@@ -1027,6 +1032,7 @@ extern "C" void VIWaitForRetrace_HLE(CpuContext* ctx)
             EnsureInitializedLocked();
             interval = g_vi.retraceInterval;
             target = g_vi.lastRetrace + interval;
+            g_vi.cadence.Observe(CurrentGuestThread(), g_vi.retraceCount, true);
         }
 
         const auto now = Clock::now();

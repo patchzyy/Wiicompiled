@@ -233,6 +233,7 @@ struct VtxAttrFmt {
 
 struct HleGxState {
     GXAttrType vtxDesc[26]{};
+    bool nbtSelected = false;
     VtxAttrFmt vtxAttrFmt[8][26]{};
     // Display-list scans key their decoded index bounds by the active vertex
     // layout. Most display lists reuse that layout, so recompute its content

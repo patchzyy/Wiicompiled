@@ -8,5 +8,6 @@ void VI_HLE_WaitForNextRetracePoll();
 bool VI_HLE_IsAdvancingRetrace();
 void Audio_HLE_Poll(CpuContext*);
 bool OS_HLE_InterruptsEnabled() noexcept;
+extern "C" void OS_HLE_ProcessAlarmsDeferred(int maxToProcess);
 
 #define PPC_NATIVE_OVERRIDE_VOID(symbol, name, args, call)

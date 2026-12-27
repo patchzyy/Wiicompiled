@@ -13,6 +13,10 @@
 #include <thread>
 #include <utility>
 
+#if defined(_WIN32) && defined(_LIBCPP_VERSION)
+#include <windows.h>
+#endif
+
 namespace Wiimote {
 namespace ClientDetail {
 
@@ -248,8 +252,15 @@ private:
         for (;;) {
             {
                 std::unique_lock lock(m_mutex);
-                if (!initial)
-                    m_changed.wait_for(lock, 1ms, [this] { return !m_output.empty() || m_state != State::Online; });
+                if (!initial && m_output.empty() && m_state == State::Online) {
+#if defined(_WIN32) && defined(_LIBCPP_VERSION)
+                    // libc++ rounds the remaining fraction of a millisecond down to a zero-time wait.
+                    SleepConditionVariableSRW(reinterpret_cast<PCONDITION_VARIABLE>(m_changed.native_handle()),
+                                              reinterpret_cast<PSRWLOCK>(m_mutex.native_handle()), 1, 0);
+#else
+                    m_changed.wait_for(lock, 1ms);
+#endif
+                }
                 if (m_state != State::Online) return;
                 batch.swap(m_output);
             }

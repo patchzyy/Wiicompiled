@@ -207,8 +207,13 @@ extern "C" void GX__CopyDisp(uint32_t da, uint32_t c) {
         // ImGui draw lists remain owned by the render worker until encoding completes.
         aurora_wait_for_frame_worker();
     }
+    if (VI_HLE_SetXfbReady(da)) {
+        GX_HLE_PresentDisplayCopy();
+    }
+}
+
+void GX_HLE_PresentDisplayCopy() {
     ++g_gxFrameCount;
-    VI_HLE_SetXfbReady(da);
     settings_overlay::Draw();
     // Seal, pace to the VI retrace boundary (Aurora renders the sealed frame
     // during the wait), and pre-warm the next frame.

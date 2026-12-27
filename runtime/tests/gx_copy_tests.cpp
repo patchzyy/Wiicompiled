@@ -59,7 +59,7 @@ void* GuestToHostPtr(uint32_t address, size_t length) {
     return g_guestBytes.data() + (canonical - base);
 }
 void EnsureAuroraFrameActive() {}
-void VI_HLE_SetXfbReady(uint32_t address) { g_readyXfb = address; }
+bool VI_HLE_SetXfbReady(uint32_t address) { g_readyXfb = address; return true; }
 void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     EXPECT_TRUE(presentedXfb);
     EXPECT_TRUE(paceToRetrace);

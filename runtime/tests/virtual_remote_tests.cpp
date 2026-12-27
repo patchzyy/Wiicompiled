@@ -134,7 +134,10 @@ void TestPointer() {
     CHECK(IrPointer::FromSurface(239, 540, 1920, 1080, 4.f / 3.f).x < 0);
     CHECK(IrPointer::FromSurface(1680, 540, 1920, 1080, 4.f / 3.f).x < 0);
     const auto corner = IrPointer::FromSurface(0, 96, 1024, 768, 16.f / 9.f);
-    CHECK(corner.x == 922 && corner.y == 734);
+    CHECK(corner.x == 922 && corner.y == 34);
+    const auto bottom = IrPointer::FromSurface(0, 671, 1024, 768, 16.f / 9.f);
+    CHECK(bottom.y > center.y && center.y > corner.y);
+    CHECK(IrPointer::FromScreen(0, 1).y == 734);
     CHECK(IrPointer::FromSurface(512, 95, 1024, 768, 16.f / 9.f).x < 0);
     CHECK(IrPointer::FromSurface(512, 672, 1024, 768, 16.f / 9.f).x < 0);
     CHECK(IrPointer::FromSurface(512, 100, 1024, 0, 1).x < 0);

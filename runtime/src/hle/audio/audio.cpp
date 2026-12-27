@@ -3,6 +3,7 @@
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "audio_backend.h"
+#include "audio_dma_clock.h"
 #include "ax_dsp.h"
 #include "game_hooks.h"
 #include "runtime_log.h"
@@ -26,12 +27,7 @@ constexpr uint32_t kBytesPerSample = 2u;
 // Max completed 3 ms DMA blocks delivered per tick. Draining several at once catches up
 // backlog from a long frame without letting a large stall spiral into an unbounded loop.
 constexpr int kMaxBlocksPerTick = 4;
-// Backlog (in blocks) tolerated before a catch-up block waits on an in-flight mix.
-constexpr double kMaxDeferredBlocks = 2.0;
-// Most wall-clock time the AI catches up after a host stall or debugger pause. It bounds each
-// poll and the total backlog: a stall that lands while an earlier one is still draining adds to
-// what is owed, and owing more than the 120 ms output queue holds only drops the surplus there.
-constexpr std::chrono::microseconds kMaxCatchUp{100'000};
+constexpr std::chrono::microseconds kMaxCatchUp{AudioDmaClock::MaxCatchUpUs};
 
 struct AIDmaState {
     std::mutex mutex;
@@ -43,7 +39,7 @@ struct AIDmaState {
     bool enabled = false;
     uint32_t sampleRate = kDefaultSampleRate;
     uint32_t bytesLeft = 0;
-    double accumulatorSeconds = 0.0;
+    AudioDmaClock clock;
     bool tickActive = false;
     bool loggedBackendFailure = false;
     bool loggedMissingCallback = false;
@@ -147,7 +143,7 @@ extern "C" void OSStopAudioSystem_HLE()
         g_ai.enabled = false;
         g_ai.registerStartAddr = 0;
         g_ai.bytesLeft = 0;
-        g_ai.accumulatorSeconds = 0.0;
+        g_ai.clock = {};
     }
     AxDspHle::Stop();
 }
@@ -351,11 +347,7 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
             blockDuration = static_cast<double>(length) / bytesPerSecond;
             // SoundThread can hit the idle scheduler before the outer AXOut frame finishes;
             // retain elapsed time here rather than recursively entering the singleton AI/AX device.
-            // The cap never drops below one block, so a DMA block longer than kMaxCatchUp can
-            // still accumulate enough time to complete.
-            g_ai.accumulatorSeconds = std::min(
-                g_ai.accumulatorSeconds + static_cast<double>(deltaMicros) / 1'000'000.0,
-                std::max(std::chrono::duration<double>(kMaxCatchUp).count(), blockDuration));
+            g_ai.clock.Advance(deltaMicros, blockDuration);
             if (g_ai.tickActive) {
                 return;
             }
@@ -397,11 +389,9 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
         // nothing since the callback below (the only reentrancy point) runs mutex-released.
         {
             std::lock_guard<std::mutex> lock(g_ai.mutex);
-            if (g_ai.accumulatorSeconds < blockDuration ||
-                (deferWhileMixing && g_ai.accumulatorSeconds < blockDuration * kMaxDeferredBlocks)) {
+            if (!g_ai.clock.Consume(blockDuration, deferWhileMixing)) {
                 break;
             }
-            g_ai.accumulatorSeconds -= blockDuration;
             g_ai.bytesLeft = 0;
         }
 
@@ -462,7 +452,7 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
     {
         std::lock_guard<std::mutex> lock(g_ai.mutex);
         if (g_ai.length != 0) {
-            const double bytesRemaining = g_ai.length * (g_ai.accumulatorSeconds / blockDuration);
+            const double bytesRemaining = g_ai.length * (g_ai.clock.Pending() / blockDuration);
             if (bytesRemaining < static_cast<double>(g_ai.length)) {
                 g_ai.bytesLeft = g_ai.length - static_cast<uint32_t>(bytesRemaining);
             }

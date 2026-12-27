@@ -115,6 +115,7 @@ bool g_testEnabled = true;
 bool g_testWakeEachRecord = false;
 std::atomic<uint64_t> g_testNotifications{0};
 std::atomic<uint64_t> g_testWaits{0};
+uint64_t g_testHeavyFences = 0;
 bool g_testAcknowledgeRecord = false; // Worker only.
 std::atomic<uint64_t> g_testAccountedTail{0};
 void (*g_testBeforeTailRecheck)() = nullptr;
@@ -141,9 +142,11 @@ void WaitTailBriefly(std::unique_lock<std::mutex>& lock) {
 
 constexpr uint64_t kPublishBytes = 2048;
 
-// Pairs with PublishTail: makes the worker's last tail store visible and orders its next wait target
-// load after the waiter's store, so the worker needs no fence of its own per record.
+// ring backpressure can wait on a record in the middle of a batch.
 inline void HeavyFence() {
+#if defined(MKW_GX_WORKER_TESTING)
+    ++g_testHeavyFences;
+#endif
 #if MKW_GX_ASYMMETRIC_FENCE
     FlushProcessWriteBuffers();
 #endif
@@ -168,7 +171,9 @@ void WaitForTail(uint64_t minTail, bool service, PerfStats::WaitSite site) {
     Publish();
     {
         PerfStats::WaitScope wait{site};
-        for (int spin = 0; spin < 256 && g_tail.load(std::memory_order_acquire) < minTail; ++spin) {
+        // short draw barriers often finish before a sleep and wake would complete.
+        const int spins = site == PerfStats::WaitSite::GXDrawDone ? 1024 : 256;
+        for (int spin = 0; spin < spins && g_tail.load(std::memory_order_acquire) < minTail; ++spin) {
             CpuRelax();
         }
     }
@@ -177,7 +182,10 @@ void WaitForTail(uint64_t minTail, bool service, PerfStats::WaitSite site) {
             PerfStats::WaitScope wait{site};
             std::unique_lock lock{g_tailMutex};
             g_waitTarget.store(minTail, std::memory_order_seq_cst);
-            HeavyFence();
+            // the published head ends a batch while this producer waits.
+            if (minTail != g_published) {
+                HeavyFence();
+            }
 #if defined(MKW_GX_WORKER_TESTING)
             if (g_testWakeEachRecord) {
                 g_waitTarget.store(0, std::memory_order_seq_cst);
@@ -241,18 +249,16 @@ void ReplayFifo(void* payload) {
     }
 }
 
-// Stores the tail before reading the wait target; WaitForTail does the reverse, so one side always
-// sees the other. Where the waiter can fence both threads (HeavyFence), the per-record side is a plain
-// store and load.
-void PublishTail(uint64_t tail) {
-#if MKW_GX_ASYMMETRIC_FENCE
-    g_tail.store(tail, std::memory_order_release);
-    std::atomic_signal_fence(std::memory_order_seq_cst);
-    if (tail >= g_waitTarget.load(std::memory_order_relaxed)) {
-#else
-    g_tail.store(tail, std::memory_order_seq_cst);
+// pair the last record with the waiter's store and recheck. earlier records
+// still release space individually, with the backpressure waiter fencing both sides.
+void PublishTail(uint64_t tail, bool batchEnd) {
+    if (MKW_GX_ASYMMETRIC_FENCE && !batchEnd) {
+        g_tail.store(tail, std::memory_order_release);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+    } else {
+        g_tail.store(tail, std::memory_order_seq_cst);
+    }
     if (tail >= g_waitTarget.load(std::memory_order_seq_cst)) {
-#endif
         std::lock_guard lock{g_tailMutex};
 #if defined(MKW_GX_WORKER_TESTING)
         g_testNotifications.fetch_add(1, std::memory_order_relaxed);
@@ -306,7 +312,7 @@ void WorkerMain() {
         }
         while (tail != head) {
             if (g_abandon.load(std::memory_order_acquire)) {
-                PublishTail(tail);
+                PublishTail(tail, true);
                 return;
             }
             uint8_t* record = ring + tail % kCapacity;
@@ -321,7 +327,7 @@ void WorkerMain() {
                 }
             }
             tail += header->size;
-            PublishTail(tail);
+            PublishTail(tail, tail == head);
 #if defined(MKW_GX_WORKER_TESTING)
             if (g_testAcknowledgeRecord) {
                 g_testAcknowledgeRecord = false;

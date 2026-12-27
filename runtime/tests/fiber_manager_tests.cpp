@@ -22,6 +22,7 @@
 extern "C" void OSExitThread_HLE(CpuContext*);
 extern "C" void OSCancelThread_HLE(CpuContext*);
 extern "C" void OSJoinThread_HLE(CpuContext*);
+extern "C" void OSYieldThread_HLE(CpuContext*);
 void NandQueueIosCallback(uint32_t, int32_t, uint32_t);
 bool NandProcessPendingCallbacks(CpuContext*, int);
 void LogNandError(const char*, const char*, ...) { std::abort(); }
@@ -559,6 +560,23 @@ void RecordNandCallback(CpuContext* cpu)
     ++g_stage;
 }
 
+void TestYieldCompletesNandWrite()
+{
+    Fixture fixture;
+    Register(kCallback, RecordNandCallback);
+    NandQueueIosCallback(kCallback, 23, 42);
+    OS__DisableInterrupts();
+    OSYieldThread_HLE(&g_cpu);
+    CHECK(!OS_HLE_InterruptsEnabled() && g_stage == 0);
+    OS__RestoreInterrupts(1);
+    OSYieldThread_HLE(&g_cpu);
+    CHECK(OS_HLE_InterruptsEnabled() && g_stage == 1);
+    CHECK(!NandProcessPendingCallbacks(&g_cpu, 1));
+    CHECK(Manager::GetCurrentGuestThread() == kMain);
+    CHECK(Memory::Read32(kSchedulerPendingFlagAddr) == 0);
+    CHECK(g_cpu.gpr[31] == 0x31313131);
+}
+
 void DrainNandAndExit(CpuContext* cpu)
 {
     NandProcessPendingCallbacks(cpu, 1);
@@ -908,6 +926,12 @@ Entry BaseTranslation(uint32_t address)
     return +[](CpuContext* cpu) { cpu->gpr[3] = 0; };
 }
 } // namespace GuestFunctions
+extern "C" void OS_HLE_ProcessAlarmsDeferred(int limit)
+{
+    CHECK(OS_HLE_InterruptsEnabled());
+    NandProcessPendingCallbacks(TryGetCpuContext(), limit);
+}
+
 void VI_HLE_ForceRetrace(CpuContext*) {}
 void VI_HLE_PollRetrace(CpuContext*) {}
 void VI_HLE_WaitForNextRetracePoll() { std::abort(); }
@@ -925,6 +949,7 @@ int main()
     TestRepeatedExplicitExits();
     TestInactiveReplacementAndCancel();
     TestCallbackOwnerExit();
+    TestYieldCompletesNandWrite();
     TestNandCallbackOwnerExit();
     TestYieldingNandCallback();
     TestActiveReuse(false);

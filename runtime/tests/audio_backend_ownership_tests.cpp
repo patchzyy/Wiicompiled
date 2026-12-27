@@ -1,4 +1,5 @@
 #include "audio_backend.h"
+#include "audio_dma_clock.h"
 #include <SDL3/SDL_init.h>
 
 #include <iostream>
@@ -53,8 +54,40 @@ extern "C" bool SDL_SetAudioStreamGain(SDL_AudioStream*, float value) {
 extern "C" int SDL_GetAudioStreamQueued(SDL_AudioStream*) { return 0; }
 extern "C" bool SDL_PutAudioStreamData(SDL_AudioStream*, const void*, int) { return true; }
 
+static void TestDmaCatchUp() {
+    AudioDmaClock clock;
+    constexpr double block = 0.003;
+    int blocks = 0;
+    auto poll = [&](unsigned us) {
+        clock.Advance(us, block);
+        for (int i = 0; i < 4 && clock.Consume(block, false); ++i) ++blocks;
+    };
+
+    for (int i = 0; i < 300; ++i) poll(1000);
+    Require(blocks == 100, "normal playback lost time");
+    poll(100000);
+    for (int i = 0; i < 50; ++i) poll(0);
+    Require((blocks - 100) * 96 < 2048, "successive polls skipped an entire stream half");
+    for (int frame = 0; frame < 20; ++frame) {
+        const int before = blocks;
+        for (int i = 0; i < 33; ++i) poll(1000);
+        Require((blocks - before) * 96 < 2048, "catch-up skipped a refill interval");
+    }
+    Require(blocks == 353, "catch-up lost or duplicated samples");
+    clock = {};
+    clock.Advance(3000, block);
+    Require(!clock.Consume(block, true), "mix worker should be allowed one block of slack");
+    clock.Advance(3000, block);
+    Require(clock.Consume(block, true) && clock.Consume(block, false), "deferred mix did not drain");
+    clock = {};
+    clock.Advance(100000, 0.125);
+    clock.Advance(25000, 0.125);
+    Require(clock.Consume(0.125, false), "a long dma transfer must still finish");
+}
+
 int main() {
     try {
+        TestDmaCatchUp();
         auto& audio = AudioBackend::Instance();
         const int16_t samples[] = {1, 2};
         audio.Shutdown();

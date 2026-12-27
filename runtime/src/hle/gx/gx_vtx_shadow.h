@@ -36,23 +36,29 @@ namespace GxVtxShadow {
 // Each returns whether the table changed.
 inline uint32_t CanonicalAttr(uint32_t attr) { return attr == GX_VA_NBT ? GX_VA_NRM : attr; }
 
-inline bool ApplySetVtxDesc(GXAttrType (&desc)[26], uint32_t a, uint32_t t) {
+inline bool ApplySetVtxDesc(GXAttrType (&desc)[26], bool& nbtSelected, uint32_t a, uint32_t t) {
     const uint32_t attr = CanonicalAttr(a);
     if (attr >= 26) {
         return false;
     }
-    const GXAttrType old = desc[attr];
-    desc[attr] = static_cast<GXAttrType>(t);
-    bool changed = desc[attr] != old;
-    if (a == GX_VA_NBT) {
-        changed |= desc[GX_VA_NBT] != GX_NONE;
-        desc[GX_VA_NBT] = GX_NONE;
+    bool changed = false;
+    if (attr == GX_VA_NRM) {
+        // disabling the other selector leaves the active normal stream intact.
+        if (t == GX_NONE && nbtSelected != (a == GX_VA_NBT)) {
+            return false;
+        }
+        const bool next = a == GX_VA_NBT && t != GX_NONE;
+        changed = nbtSelected != next;
+        nbtSelected = next;
     }
+    changed |= desc[attr] != t;
+    desc[attr] = static_cast<GXAttrType>(t);
     return changed;
 }
 
-inline bool ApplyClearVtxDesc(GXAttrType (&desc)[26]) {
-    bool changed = false;
+inline bool ApplyClearVtxDesc(GXAttrType (&desc)[26], bool& nbtSelected) {
+    bool changed = nbtSelected;
+    nbtSelected = false;
     for (auto& type : desc) {
         changed |= type != GX_NONE;
         type = GX_NONE;
@@ -425,12 +431,15 @@ private:
 class Tracker {
 public:
     bool Valid() const { return m_valid; }
+    bool NbtSelected() const { return m_nbtSelected; }
     const GXAttrType (&VtxDesc() const)[26] { return m_vtxDesc; }
     const VtxAttrFmt (&VtxAttrFmts() const)[8][26] { return m_vtxAttrFmt; }
 
     // Called once the worker has caught up, with its tables and whether its FIFO parser is idle:
     // outside a primitive with nothing buffered.
-    void Resync(const GXAttrType (&desc)[26], const VtxAttrFmt (&fmts)[8][26], bool parserIdle) {
+    void Resync(const GXAttrType (&desc)[26], const VtxAttrFmt (&fmts)[8][26], bool parserIdle,
+                bool nbtSelected = false) {
+        m_nbtSelected = nbtSelected;
         std::memcpy(m_vtxDesc, desc, sizeof(m_vtxDesc));
         std::memcpy(m_vtxAttrFmt, fmts, sizeof(m_vtxAttrFmt));
         m_valid = true;
@@ -445,10 +454,10 @@ public:
     }
 
     void SetVtxDesc(uint32_t a, uint32_t t) {
-        LayoutChanged(ApplySetVtxDesc(m_vtxDesc, a, t) ? kDescRow : 0u);
+        LayoutChanged(ApplySetVtxDesc(m_vtxDesc, m_nbtSelected, a, t) ? kDescRow : 0u);
     }
     void ClearVtxDesc() {
-        LayoutChanged(ApplyClearVtxDesc(m_vtxDesc) ? kDescRow : 0u);
+        LayoutChanged(ApplyClearVtxDesc(m_vtxDesc, m_nbtSelected) ? kDescRow : 0u);
     }
     void SetVtxAttrFmt(uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr) {
         LayoutChanged(ApplySetVtxAttrFmt(m_vtxAttrFmt, vf, a, c, t, fr) ? FormatRow(vf) : 0u);
@@ -860,6 +869,7 @@ private:
     }
 
     GXAttrType m_vtxDesc[26]{};
+    bool m_nbtSelected = false;
     VtxAttrFmt m_vtxAttrFmt[8][26]{};
     bool m_valid = false;
     // Remaining vertex bytes of the open GXBegin or raw draw.

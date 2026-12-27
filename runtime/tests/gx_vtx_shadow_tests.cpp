@@ -50,10 +50,10 @@ protected:
     // the neighbouring format so a row mix-up changes the payload size.
     static void program(GXVtxFmt vf, const std::vector<Attr>& attrs) {
         auto& g = g_hleGxState;
-        GxVtxShadow::ApplyClearVtxDesc(g.vtxDesc);
+        GxVtxShadow::ApplyClearVtxDesc(g.vtxDesc, g.nbtSelected);
         GxVtxShadow::ApplySetVtxAttrFmt(g.vtxAttrFmt, (vf + 1) % 8, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
         for (const auto& [attr, type, fmt] : attrs) {
-            GxVtxShadow::ApplySetVtxDesc(g.vtxDesc, attr, type);
+            GxVtxShadow::ApplySetVtxDesc(g.vtxDesc, g.nbtSelected, attr, type);
             GxVtxShadow::ApplySetVtxAttrFmt(g.vtxAttrFmt, vf, attr, fmt.cnt, fmt.type, fmt.frac);
         }
         g.InvalidateVtxLayoutHash();
@@ -62,13 +62,13 @@ protected:
     // What CurrentVtxTables does once the worker has caught up.
     static void resync(Tracker& tracker) {
         tracker.Resync(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt,
-                       !g_hleGxState.inBegin && g_hleGxState.fifoByteCount == 0);
+                       !g_hleGxState.inBegin && g_hleGxState.fifoByteCount == 0, g_hleGxState.nbtSelected);
     }
 
     // What GxBeginImpl does on the worker.
     static void begin(GXVtxFmt vf, u32 count) {
         auto& g = g_hleGxState;
-        GxStream::PublishAuroraVtxState(vf, {false, GX_VA_POS, GX_VA_TEX7});
+        GxStream::PublishAuroraVtxState(vf);
         g.currentVtxFmt = vf;
         g.currentPrim = GX_TRIANGLES;
         g.vertsRemaining = count;
@@ -172,6 +172,51 @@ TEST(GxVtxShadow, ListSizesSurviveOnlyUnrelatedFormatChanges) {
     }
 }
 
+TEST_F(RuntimeVtxShadowTest, DisablingOrdinaryNormalsKeepsTheNbtPayload) {
+    Tracker tracker;
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_INDEX16, {GX_POS_XYZ, GX_F32, 0}},
+                         {GX_VA_NBT, GX_DIRECT, {GX_NRM_NBT, GX_S8, 0}},
+                         {GX_VA_CLR0, GX_DIRECT, {GX_CLR_RGBA, GX_RGBA8, 0}},
+                         {GX_VA_CLR1, GX_DIRECT, {GX_CLR_RGBA, GX_RGBA8, 0}},
+                         {GX_VA_TEX0, GX_INDEX16, {GX_TEX_ST, GX_F32, 0}}});
+    resync(tracker);
+    tracker.SetVtxDesc(GX_VA_NRM, GX_NONE);
+    GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, GX_VA_NRM, GX_NONE);
+    constexpr u32 count = 2044;
+    tracker.Begin(GX_VTXFMT0, count);
+    ASSERT_EQ(tracker.PayloadBytes(), count * 21u);
+    EXPECT_EQ(GxStream::DescriptorType(tracker.VtxDesc(), tracker.NbtSelected(), GX_VA_NRM), GX_NONE);
+    EXPECT_EQ(GxStream::DescriptorType(tracker.VtxDesc(), tracker.NbtSelected(), GX_VA_NBT), GX_DIRECT);
+    begin(GX_VTXFMT0, count);
+    g_hleGxState.currentPrim = GX_TRIANGLESTRIP;
+    GXAttrType type{};
+    GXGetVtxDesc(GX_VA_NBT, &type);
+    EXPECT_EQ(type, GX_DIRECT);
+    GXGetVtxDesc(GX_VA_NRM, &type);
+    EXPECT_EQ(type, GX_NONE);
+    burst(tracker, cp_lookalike(count * 21u - 1));
+    ASSERT_TRUE(g_hleGxState.inBegin);
+    EXPECT_EQ(g_hleGxState.vertsRemaining, 1u);
+    fifo(tracker, 0, 1);
+    EXPECT_FALSE(g_hleGxState.inBegin);
+    EXPECT_EQ(tracker.PayloadBytes(), 0u);
+    expect_matches_worker(tracker);
+}
+
+TEST_F(RuntimeVtxShadowTest, OnlyTheSelectedNormalDescriptorCanDisableNormals) {
+    Tracker tracker;
+    resync(tracker);
+    tracker.SetVtxDesc(GX_VA_NBT, GX_DIRECT);
+    tracker.SetVtxDesc(GX_VA_NRM, GX_INDEX16);
+    tracker.SetVtxDesc(GX_VA_NBT, GX_NONE);
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_NRM], GX_INDEX16);
+    tracker.SetVtxDesc(GX_VA_NRM, GX_NONE);
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_NRM], GX_NONE);
+    tracker.SetVtxDesc(GX_VA_NBT, GX_DIRECT);
+    tracker.SetVtxDesc(GX_VA_NBT, GX_NONE);
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_NRM], GX_NONE);
+}
+
 TEST_F(RuntimeVtxShadowTest, PayloadEndsExactlyWhereTheParserLeavesTheBegin) {
     for (size_t layout = 0; layout < kLayouts.size(); ++layout) {
         for (u32 count : {1u, 3u}) {
@@ -204,7 +249,7 @@ TEST_F(RuntimeVtxShadowTest, AttributeWithAnInvalidTypeLeavesThePayloadUnsized) 
     // data there, so the copy stops vouching at the first byte.
     Tracker tracker;
     program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
-    GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_TEX0, 7);
+    GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, GX_VA_TEX0, 7);
     resync(tracker);
     begin(GX_VTXFMT0, 2);
     tracker.Begin(GX_VTXFMT0, 2);
@@ -219,7 +264,7 @@ TEST_F(RuntimeVtxShadowTest, AttributeWithAnInvalidTypeLeavesThePayloadUnsized) 
     reset_runtime();
     program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}},
                          {GX_VA_CLR0, GX_DIRECT, {GX_CLR_RGBA, GX_RGBA8, 0}}});
-    GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_NRM, 5);
+    GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, GX_VA_NRM, 5);
     Tracker raw;
     resync(raw);
     fifo_bytes(raw, {GxCmd::GX_DRAW_QUADS_CMD, 0x00, 0x01}, 1);
@@ -285,13 +330,13 @@ TEST_F(RuntimeVtxShadowTest, SettersKeepTheCopyEqualToTheWorker) {
     Tracker tracker;
     resync(tracker);
     const std::vector<std::function<void(GXAttrType(&)[26], VtxAttrFmt(&)[8][26])>> steps{
-        [](auto& desc, auto&) { GxVtxShadow::ApplySetVtxDesc(desc, GX_VA_POS, GX_INDEX16); },
-        [](auto& desc, auto&) { GxVtxShadow::ApplySetVtxDesc(desc, GX_VA_NBT, GX_INDEX8); },
+        [](auto& desc, auto&) { GxVtxShadow::ApplySetVtxDesc(desc, g_hleGxState.nbtSelected, GX_VA_POS, GX_INDEX16); },
+        [](auto& desc, auto&) { GxVtxShadow::ApplySetVtxDesc(desc, g_hleGxState.nbtSelected, GX_VA_NBT, GX_INDEX8); },
         [](auto&, auto& fmts) { GxVtxShadow::ApplySetVtxAttrFmt(fmts, 3, GX_VA_NBT, GX_NRM_NBT3, GX_S8, 6); },
         [](auto&, auto& fmts) { GxVtxShadow::ApplySetVtxAttrFmt(fmts, 9, GX_VA_POS, GX_POS_XY, GX_U8, 1); },
-        [](auto& desc, auto&) { GxVtxShadow::ApplySetVtxDesc(desc, GX_VA_NULL, GX_DIRECT); },
-        [](auto& desc, auto&) { GxVtxShadow::ApplyClearVtxDesc(desc); },
-        [](auto& desc, auto&) { GxVtxShadow::ApplySetVtxDesc(desc, GX_VA_TEX7MTXIDX, GX_DIRECT); },
+        [](auto& desc, auto&) { GxVtxShadow::ApplySetVtxDesc(desc, g_hleGxState.nbtSelected, GX_VA_NULL, GX_DIRECT); },
+        [](auto& desc, auto&) { GxVtxShadow::ApplyClearVtxDesc(desc, g_hleGxState.nbtSelected); },
+        [](auto& desc, auto&) { GxVtxShadow::ApplySetVtxDesc(desc, g_hleGxState.nbtSelected, GX_VA_TEX7MTXIDX, GX_DIRECT); },
     };
     tracker.SetVtxDesc(GX_VA_POS, GX_INDEX16);
     tracker.SetVtxDesc(GX_VA_NBT, GX_INDEX8);
@@ -576,7 +621,7 @@ TEST_F(RuntimeVtxShadowTest, ListDrawsThePathsSizeDifferentlyAreNotFramed) {
         SCOPED_TRACE(testing::Message() << "matrix index type " << type);
         reset_runtime();
         program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
-        GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_TEX2MTXIDX, type);
+        GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, GX_VA_TEX2MTXIDX, type);
         const auto keepsValid = [](const std::vector<u8>& list) {
             Tracker tracker;
             resync(tracker);
@@ -717,7 +762,7 @@ TEST_F(RuntimeVtxShadowTest, RememberedListsAreReadAgainOnceTheyMayFrameDifferen
     const std::vector<std::function<void(Tracker&)>> lengthenings{
         [](Tracker& t) {
             t.SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
-            GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_CLR0, GX_DIRECT);
+            GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, GX_VA_CLR0, GX_DIRECT);
         },
         [](Tracker& t) { fifo_bytes(t, CpLoad(0x50, (GX_DIRECT << 9) | (GX_DIRECT << 13)), 1); },
         [](Tracker& t) {
@@ -752,7 +797,7 @@ TEST_F(RuntimeVtxShadowTest, RememberedListsAreReadAgainOnceTheyMayFrameDifferen
     Tracker resynced;
     resync(resynced);
     call(resynced);
-    GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_TEX0, GX_INDEX16);
+    GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, GX_VA_TEX0, GX_INDEX16);
     resync(resynced);
     call(resynced);
     EXPECT_FALSE(resynced.Valid());
@@ -797,7 +842,7 @@ TEST_F(RuntimeVtxShadowTest, RememberedLoadListsApplyTheirLoadsAgain) {
         // The game puts the layout back between calls.
         tracker.SetVtxDesc(GX_VA_POS, GX_DIRECT);
         tracker.SetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_U8, 0);
-        GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_POS, GX_DIRECT);
+        GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, GX_VA_POS, GX_DIRECT);
         GxVtxShadow::ApplySetVtxAttrFmt(g_hleGxState.vtxAttrFmt, GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_U8, 0);
         expect_matches_worker(tracker);
         tracker.CallGuestDisplayList(addr, size);
@@ -809,7 +854,7 @@ TEST_F(RuntimeVtxShadowTest, RememberedLoadListsApplyTheirLoadsAgain) {
     }
     // Called with a primitive open, the loads would change how the rest of it is framed.
     tracker.SetVtxDesc(GX_VA_POS, GX_DIRECT);
-    GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_POS, GX_DIRECT);
+    GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, GX_VA_POS, GX_DIRECT);
     begin(GX_VTXFMT0, 1);
     tracker.Begin(GX_VTXFMT0, 1);
     ASSERT_GT(tracker.PayloadBytes(), 0u);
@@ -1192,12 +1237,12 @@ TEST_F(RuntimeVtxShadowTest, RepeatedCpLoadsAreAppliedAgainAfterOtherWrites) {
         {"descriptor setter",
          [](Tracker& t) {
              t.SetVtxDesc(GX_VA_POS, GX_DIRECT);
-             GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_POS, GX_DIRECT);
+             GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, GX_VA_POS, GX_DIRECT);
          }},
         {"clear",
          [](Tracker& t) {
              t.ClearVtxDesc();
-             GxVtxShadow::ApplyClearVtxDesc(g_hleGxState.vtxDesc);
+             GxVtxShadow::ApplyClearVtxDesc(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected);
          }},
         {"format setter",
          [](Tracker& t) {
@@ -1222,7 +1267,7 @@ TEST_F(RuntimeVtxShadowTest, RepeatedCpLoadsAreAppliedAgainAfterOtherWrites) {
          }},
         {"resync",
          [](Tracker& t) {
-             GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, GX_VA_POS, GX_INDEX16);
+             GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, GX_VA_POS, GX_INDEX16);
              for (u32 attr : {GX_VA_POS, GX_VA_TEX1, GX_VA_TEX4, GX_VA_TEX5}) {
                  GxVtxShadow::ApplySetVtxAttrFmt(g_hleGxState.vtxAttrFmt, GX_VTXFMT0, attr, GX_POS_XY, GX_F32, 0);
              }

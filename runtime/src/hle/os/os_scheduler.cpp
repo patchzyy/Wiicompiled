@@ -385,6 +385,21 @@ extern "C" void SelectThread_HLE(CpuContext* ctx)
 
 PPC_NATIVE_OVERRIDE_VOID(SelectThread, SelectThread_HLE, (CpuContext* ctx), (ctx));
 
+extern "C" void OSYieldThread_HLE(CpuContext* ctx)
+{
+    CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
+    const int32_t level = OS__DisableInterrupts();
+    cpu->gpr[3] = 1;
+    SelectThread_HLE(cpu);
+    OS__RestoreInterrupts(level);
+
+    // a yield can pick the same thread indefinitely without entering the idle loop.
+    if (level && IsGuestSymbolKnown(kSchedulerIdleFlagAddr)) {
+        OS_HLE_ProcessAlarmsDeferred(8);
+    }
+}
+PPC_NATIVE_OVERRIDE_VOID(OSYieldThread, OSYieldThread_HLE, (CpuContext* ctx), (ctx));
+
 // ============================================================================
 // OSWakeupThread HLE - drain a thread queue and mark threads runnable
 // ============================================================================

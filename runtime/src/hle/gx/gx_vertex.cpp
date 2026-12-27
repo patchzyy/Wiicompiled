@@ -19,19 +19,6 @@ struct alignas(64) ApiVtxArrays {
     decltype(HleGxState::vtxArray) byAttr{};
 } g_apiVtxArrays;
 
-// There is deliberately no indexed-aurora path here. The immediate begin path
-// streams vertex data incrementally, and aurora's indexed-array upload must
-// precede the draw carrying the max-index bounds, which cannot be known without
-// buffering the whole primitive. Indexed attributes are therefore expanded into
-// the packed direct stream below (GX_INDEX8/16 -> GX_DIRECT).
-void ApplyAuroraVtxStateForBegin(GXVtxFmt fmt) {
-    GxStream::PublishAuroraVtxState(fmt,
-                                    GxStream::AuroraVtxPublishOptions{
-                                        /*includeNbt=*/false,
-                                        /*fmtLoopFirst=*/static_cast<int>(GX_VA_POS),
-                                        /*fmtLoopLast=*/static_cast<int>(GX_VA_TEX7)});
-}
-
 // The vertex tables a GXGetVtx* query answers from: the state the worker reaches after the work
 // recorded so far, since display lists and raw FIFO packets change the layout there too. The
 // game-thread copy is that state whenever it is valid; otherwise the worker catches up once and
@@ -40,23 +27,29 @@ void ApplyAuroraVtxStateForBegin(GXVtxFmt fmt) {
 struct VtxTablesForGet {
     const GXAttrType (&vtxDesc)[26];
     const VtxAttrFmt (&vtxAttrFmt)[8][26];
+    bool nbtSelected;
+
+    GXAttrType Type(uint32_t attr) const {
+        return GxStream::DescriptorType(vtxDesc, nbtSelected, attr);
+    }
 };
 
 VtxTablesForGet CurrentVtxTables() {
     if (!GxWorker::ShouldDefer()) {
-        return {g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt};
+        return {g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt, g_hleGxState.nbtSelected};
     }
     auto& shadow = GxVtxShadow::g_tracker;
     if (!shadow.Valid()) {
         GxWorker::Sync(PerfStats::WaitSite::GXGetVtx);
         shadow.Resync(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt,
-                      !g_hleGxState.inBegin && g_hleGxState.fifoByteCount == 0);
+                      !g_hleGxState.inBegin && g_hleGxState.fifoByteCount == 0, g_hleGxState.nbtSelected);
     }
-    return {shadow.VtxDesc(), shadow.VtxAttrFmts()};
+    return {shadow.VtxDesc(), shadow.VtxAttrFmts(), shadow.NbtSelected()};
 }
 
 void ClearVtxDescHle() {
-    if (GxVtxShadow::ApplyClearVtxDesc(g_hleGxState.vtxDesc)) g_hleGxState.InvalidateVtxLayoutHash();
+    auto& g = g_hleGxState;
+    if (GxVtxShadow::ApplyClearVtxDesc(g.vtxDesc, g.nbtSelected)) g.InvalidateVtxLayoutHash();
     // GXClearVtxDesc resets descriptors only; array base/stride state persists.
     GXClearVtxDesc();
 }
@@ -64,7 +57,8 @@ void ClearVtxDescHle() {
 void SetVtxDescHle(uint32_t a, uint32_t t) {
     const uint32_t attr = CanonicalVtxAttr(a);
     if (attr >= 26) return;
-    if (GxVtxShadow::ApplySetVtxDesc(g_hleGxState.vtxDesc, a, t)) g_hleGxState.InvalidateVtxLayoutHash();
+    auto& g = g_hleGxState;
+    if (GxVtxShadow::ApplySetVtxDesc(g.vtxDesc, g.nbtSelected, a, t)) g.InvalidateVtxLayoutHash();
     if (IsMatrixIndexAttr((GXAttr)attr)) return;
     GXSetVtxDesc((GXAttr)a, (t==GX_INDEX8||t==GX_INDEX16)?GX_DIRECT:(GXAttrType)t);
 }
@@ -125,11 +119,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetVtxDescv, GX__SetVtxDescv, (uint32_t la), (la));
 
 extern "C" void GX__GetVtxDesc(uint32_t a, uint32_t tp) {
     const auto tables = CurrentVtxTables();
-    GXAttrType type = GX_NONE;
-    const uint32_t attr = CanonicalVtxAttr(a);
-    if (attr < GX_VA_MAX_ATTR && attr != GX_VA_NULL) {
-        type = tables.vtxDesc[attr];
-    }
+    const GXAttrType type = tables.Type(a);
     if (tp) {
         Memory::Write32(tp, static_cast<uint32_t>(type));
     }
@@ -145,11 +135,11 @@ extern "C" void GX__GetVtxDescv(uint32_t la) {
     uint32_t p = la;
     for (uint32_t a = GX_VA_PNMTXIDX; a <= GX_VA_TEX7; ++a) {
         Memory::Write32(p, a);
-        Memory::Write32(p + 4, static_cast<uint32_t>(tables.vtxDesc[a]));
+        Memory::Write32(p + 4, static_cast<uint32_t>(tables.Type(a)));
         p += 8;
     }
     Memory::Write32(p, GX_VA_NBT);
-    Memory::Write32(p + 4, static_cast<uint32_t>(tables.vtxDesc[GX_VA_NRM]));
+    Memory::Write32(p + 4, static_cast<uint32_t>(tables.Type(GX_VA_NBT)));
     p += 8;
     Memory::Write32(p, GX_VA_NULL);
 }
@@ -345,7 +335,7 @@ extern "C" void GX__Begin_HLE(uint32_t t, uint32_t vf, uint32_t nv) {
 }
 
 static void GxBeginImpl(uint32_t t, uint32_t vf, uint32_t nv) {
-    ApplyAuroraVtxStateForBegin(static_cast<GXVtxFmt>(vf));
+    GxStream::PublishAuroraVtxState(static_cast<GXVtxFmt>(vf));
     g_hleGxState.currentVtxFmt=(GXVtxFmt)vf; g_hleGxState.currentPrim=(GXPrimitive)t;
     g_hleGxState.vertsRemaining=nv; g_hleGxState.inBegin=nv!=0; g_hleGxState.auroraBeginCalled=false;
     g_hleGxState.fifoReadOffset = 0;
@@ -379,7 +369,7 @@ extern "C" void GX__DrawSphere(uint32_t numMajor, uint32_t numMinor) {
     std::array<GXAttrType, kAttrCount> savedVtxDesc{};
     std::array<VtxAttrFmt, kAttrCount> savedFmt3{};
     for (uint32_t i = 0; i < kAttrCount; ++i) {
-        savedVtxDesc[i] = g_hleGxState.vtxDesc[i];
+        savedVtxDesc[i] = GxStream::DescriptorType(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, i);
         savedFmt3[i] = g_hleGxState.vtxAttrFmt[GX_VTXFMT3][i];
     }
 
@@ -389,11 +379,7 @@ extern "C" void GX__DrawSphere(uint32_t numMajor, uint32_t numMinor) {
     try {
         EnsureAuroraFrameActive();
 
-        for (uint32_t i = 0; i < kAttrCount; ++i) {
-            g_hleGxState.vtxDesc[i] = GX_NONE;
-        }
-        g_hleGxState.InvalidateVtxLayoutHash();
-        GXClearVtxDesc();
+        ClearVtxDescHle();
 
         GX__SetVtxDesc(GX_VA_POS, GX_DIRECT);
         GX__SetVtxDesc(GX_VA_NRM, GX_DIRECT);
@@ -457,11 +443,7 @@ extern "C" void GX__DrawSphere(uint32_t numMajor, uint32_t numMinor) {
         }
     }
 
-    for (uint32_t i = 0; i < kAttrCount; ++i) {
-        g_hleGxState.vtxDesc[i] = GX_NONE;
-    }
-    g_hleGxState.InvalidateVtxLayoutHash();
-    GXClearVtxDesc();
+    ClearVtxDescHle();
     for (uint32_t attr = 0; attr < kAttrCount; ++attr) {
         const GXAttrType type = savedVtxDesc[attr];
         if (type != GX_NONE) {

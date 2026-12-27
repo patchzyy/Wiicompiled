@@ -56,16 +56,6 @@ int HleGxState::GetExpectedCompCount(GXAttr attr, const VtxAttrFmt& fmt) {
     return static_cast<int>(AttrCompCount(attr, fmt, 1u));
 }
 
-static void ApplyAuroraVtxStateForRawBegin(GXVtxFmt fmt) {
-    // KNOWN DIVERGENCE: this is the only publish site with includeNbt=true, so it also
-    // publishes GX_VA_NBT after GX_VA_NRM, which makes aurora's SETVAT fall-through clobber the
-    // NRM VAT with the default. Raw-FIFO geometry renders correctly with it; do not "fix" without
-    // an in-race A/B run.
-    PublishAuroraVtxState(fmt, AuroraVtxPublishOptions{/*includeNbt=*/true,
-                                                       /*fmtLoopFirst=*/0,
-                                                       /*fmtLoopLast=*/25});
-}
-
 // There is deliberately no indexed-aurora path here. Immediate-mode indexed
 // draws are parsed incrementally, and aurora's indexed-array upload has to
 // precede the draw carrying the max-index bounds, which cannot be known without
@@ -151,7 +141,7 @@ static uint32_t WriteImmediateDirectBytes(const uint8_t* bytes, uint32_t size) {
             }
         }
         EnsureAuroraFrameActive();
-        ApplyAuroraVtxStateForRawBegin(g.currentVtxFmt);
+        PublishAuroraVtxState(g.currentVtxFmt);
         EnsureDefaultGxAlphaCompare();
         GXBegin(g.currentPrim, g.currentVtxFmt, static_cast<u16>(g.vertsRemaining));
         g.auroraBeginCalled = true;
@@ -185,7 +175,7 @@ static bool TrySubmitRawDirectFifoDraw(const uint8_t* packet, uint32_t packetByt
     g_hleGxState.auroraBeginCalled = false;
     g_hleGxState.ResetVertex();
 
-    ApplyAuroraVtxStateForRawBegin(vtxFmt);
+    PublishAuroraVtxState(vtxFmt);
     EnsureDefaultGxAlphaCompare();
 
     if (!aurora::gx::fifo::submit_raw_draw(prim, vtxFmt, packet + 3, vtxCount, packetBytes - 3u)) {
@@ -672,7 +662,7 @@ parseBufferedPackets:
 
     if (!recordOnly && !g_hleGxState.auroraBeginCalled) {
         EnsureAuroraFrameActive();
-        ApplyAuroraVtxStateForRawBegin(g_hleGxState.currentVtxFmt);
+        PublishAuroraVtxState(g_hleGxState.currentVtxFmt);
         EnsureDefaultGxAlphaCompare();
         GXBegin(g_hleGxState.currentPrim, g_hleGxState.currentVtxFmt, static_cast<u16>(g_hleGxState.vertsRemaining));
         g_hleGxState.auroraBeginCalled = true;

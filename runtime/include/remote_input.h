@@ -13,10 +13,10 @@ enum class Extension { None, Nunchuk, Classic };
 struct IrPointer {
     int16_t x = -1, y = -1;
 
-    // screen edges are -1 and 1, with the sensor bar mirrored in the camera
+    // screen edges are -1 and 1, only x is mirrored by the ir camera
     static IrPointer FromScreen(float x, float y) {
         return {static_cast<int16_t>(512 - std::lround(410 * x)),
-                static_cast<int16_t>(384 - std::lround(350 * y))};
+                static_cast<int16_t>(384 + std::lround(350 * y))};
     }
 
     static IrPointer FromSurface(float x, float y, uint32_t width, uint32_t height, float aspect);

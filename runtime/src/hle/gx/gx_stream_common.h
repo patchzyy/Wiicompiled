@@ -404,39 +404,28 @@ inline void EnsureDefaultGxAlphaCompare() {
 
 // --- Vertex descriptor publication ---------------------------------------
 
-// The three publish sites are NOT semantically identical and are deliberately not merged: only
-// raw-FIFO publishes GX_VA_NBT (includeNbt), and immediate-mode only republishes VAT rows
-// GX_VA_POS..GX_VA_TEX7 (fmtLoopFirst/Last). Indexed attributes always report GX_DIRECT here since
-// all three sites expand them into the direct stream themselves before aurora sees them.
-struct AuroraVtxPublishOptions {
-    bool includeNbt;
-    int fmtLoopFirst;
-    int fmtLoopLast;
-};
+// the sdk exposes two selectors for the same physical normal slot.
+inline GXAttrType DescriptorType(const GXAttrType (&desc)[26], bool nbtSelected, uint32_t attr) {
+    if (attr == GX_VA_NRM || attr == GX_VA_NBT) {
+        return (attr == GX_VA_NBT) == nbtSelected ? desc[GX_VA_NRM] : GX_NONE;
+    }
+    return attr < GX_VA_MAX_ATTR ? desc[attr] : GX_NONE;
+}
 
-inline void PublishAuroraVtxState(GXVtxFmt fmt, const AuroraVtxPublishOptions& options) {
-    for (int attr = 0; attr < 26; ++attr) {
-        if (!options.includeNbt && attr == GX_VA_NBT) {
-            continue;
-        }
-        const GXAttr gxAttr = static_cast<GXAttr>(attr);
-        GXAttrType type = g_hleGxState.vtxDesc[attr];
+inline void PublishAuroraVtxState(GXVtxFmt fmt) {
+    // indexed attributes have already been expanded into the direct stream.
+    for (int attr = 0; attr < GX_VA_MAX_ATTR; ++attr) {
+        GXAttrType type = DescriptorType(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, attr);
         if (type == GX_INDEX8 || type == GX_INDEX16) {
             type = GX_DIRECT;
         }
-        GXSetVtxDesc(gxAttr, type);
+        GXSetVtxDesc(static_cast<GXAttr>(attr), type);
     }
 
-    for (int attr = options.fmtLoopFirst; attr <= options.fmtLoopLast; ++attr) {
-        if (!options.includeNbt && attr == GX_VA_NBT) {
-            continue;
-        }
-        const GXAttr gxAttr = static_cast<GXAttr>(attr);
-        if (IsMatrixIndexAttr(gxAttr)) {
-            continue;
-        }
+    // nbt shares the normal format register. only the nrm row holds its current value.
+    for (int attr = GX_VA_POS; attr <= GX_VA_TEX7; ++attr) {
         const auto& f = g_hleGxState.vtxAttrFmt[fmt][attr];
-        GXSetVtxAttrFmt(fmt, gxAttr, f.cnt, f.type, f.frac);
+        GXSetVtxAttrFmt(fmt, static_cast<GXAttr>(attr), f.cnt, f.type, f.frac);
     }
 }
 
