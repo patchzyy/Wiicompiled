@@ -1,5 +1,6 @@
 #include "hle_stubs.h"
 #include "abi_bridge.h"
+#include "guest_function_imports.h"
 #include "ppc_runtime.h"
 #include "memory.h"
 #include "runtime_log.h"
@@ -207,3 +208,31 @@ extern "C" void TaskThread_run_HLE_80242d7c(CpuContext* ctx) {
     }
 }
 PPC_NATIVE_OVERRIDE_VOID(80242D7C, TaskThread_run_HLE_80242d7c, (CpuContext* ctx), (ctx));
+
+// the game waits for these loads anyway, so run them right here instead of drawing a frame per file.
+// jobs that are already queued keep their turn.
+extern "C" void TaskThread_Request_80242c18(CpuContext* ctx) {
+    static const bool overridden = GuestFunctions::NextTranslation(MKW_GADDR(80242C18)) !=
+                                   GuestFunctions::BaseTranslation(MKW_GADDR(80242C18));
+    const uint32_t thread = ctx->gpr[3];
+    const uint32_t callback = ctx->gpr[4];
+    const uint32_t arg = ctx->gpr[5];
+    const uint32_t token = ctx->gpr[6];
+    const bool isLoad = callback == MKW_GADDR(8000B53C);
+    if (isLoad && !overridden) {
+        InvokeIndirectCpu(MKW_GADDR(80242C98), ctx); // TaskThread::IsTaskExist
+        if (ctx->gpr[3] == 0) {
+            ctx->gpr[3] = arg;
+            InvokeIndirectCpu(callback, ctx);
+            Audio_HLE_PollDeferred();
+            ctx->gpr[3] = 1;
+            return;
+        }
+        ctx->gpr[3] = thread;
+        ctx->gpr[4] = callback;
+        ctx->gpr[5] = arg;
+        ctx->gpr[6] = token;
+    }
+    MKW_GUEST_NEXT(80242C18)(ctx);
+}
+REGISTER_NATIVE_WRAPPER_AS(0x80242C18, TaskThread_Request_80242c18, "TaskThread_Request_80242c18");
