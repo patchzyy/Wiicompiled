@@ -63,15 +63,29 @@ uint32_t SectionTableEnd(const RelModule& module) {
 }
 
 // ids can repeat, so the header and section table say which file this is
+bool Matches(const RelModule& module, uint32_t header) {
+    const uint32_t end = SectionTableEnd(module);
+    const auto same = [&](uint32_t address, uint32_t from, uint32_t to) {
+        return std::memcmp(ModuleRange(address, from, to - from), module.image + from, to - from) == 0;
+    };
+    const auto moved = [&](uint32_t field) {
+        return Memory::Read32(header + field) - BigEndian::Read32(module.image + field);
+    };
+    if (!Memory::Contains(header, end) || !same(header, kSectionCount, kRelocations) ||
+        !same(header, kImportSize, end)) return false;
+    // a game can copy only the part it keeps and point these two back into the file it read
+    const uint32_t file = header + moved(kImports);
+    return moved(kRelocations) == moved(kImports) && Memory::Contains(file, end) &&
+           Memory::Read32(file) == module.id && same(file, kSectionCount, end);
+}
+
 const RelModule& FindModule(uint32_t header) {
     const uint32_t id = Memory::Read32(header);
     bool listed = false;
     for (const RelModule& module : RelModules()) {
         if (module.rsoSize || module.id != id) continue;
         listed = true;
-        const uint32_t size = SectionTableEnd(module) - kSectionCount;
-        if (Memory::Contains(header + kSectionCount, size) &&
-            std::memcmp(ModuleRange(header, kSectionCount, size), module.image + kSectionCount, size) == 0) return module;
+        if (Matches(module, header)) return module;
     }
     Fail(header, listed ? "but it is not a file recomp.yml names, or it is already linked."
                         : "which is not listed under rels in recomp.yml.");
@@ -97,12 +111,10 @@ const RelModule& FindLinkedModule(uint32_t header) {
     Fail(header, "but it is not linked.");
 }
 
-void RebaseImports(const RelModule& module, uint32_t header, uint32_t delta, bool fixed) {
-    // the whole import table survives a fixed link, even when the last streams do not.
-    const uint32_t size = BigEndian::Read32(module.image + kImportSize);
+void RebaseImports(const RelModule& module, uint32_t header, uint32_t table, uint32_t size, uint32_t delta, bool fixed) {
     if (!size) return;
     if (size % 8) Fail(header, "with a partial import entry.");
-    auto* imports = ModuleRange(header, BigEndian::Read32(module.image + kImports), size);
+    auto* imports = ModuleRange(table, 0, size);
     for (uint32_t pos = 0; pos < size; pos += 8) {
         const uint32_t id = BigEndian::Read32(imports + pos);
         if (fixed && (id == 0 || id == module.id)) {
@@ -262,7 +274,8 @@ extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t fixed) {
         Fail(header, "not where recomp.yml says. Remove the module's address there and translate again.");
     }
     auto* guestBss = bssSize && bss != module.bss ? ModuleRange(bss, 0, bssSize) : nullptr;
-    RebaseImports(module, header, header, fixed != 0);
+    RebaseImports(module, header, header + Memory::Read32(header + kImports), Memory::Read32(header + kImportSize),
+                  header, fixed != 0);
 
     const uint32_t last = Memory::Read32(kModuleListTail);
     Memory::Write32(last != 0 ? last + kNext : kModuleListHead, header);
@@ -313,7 +326,12 @@ PPC_NATIVE_OVERRIDE(Link, OSLink_HLE, uint32_t, (uint32_t header, uint32_t bss, 
 // other modules keep pointing at this one's home, so there is nothing to undo in them.
 extern "C" uint32_t OSUnlink_HLE(uint32_t header) {
     const RelModule& module = FindLinkedModule(header);
-    RebaseImports(module, header, 0u - header, false);
+    const uint32_t imports = Memory::Read32(header + kImports);
+    const uint32_t moved = imports - header - BigEndian::Read32(module.image + kImports);
+    // the whole import table survives a fixed link next to its header, even when the last streams do not.
+    // elsewhere the game may have freed what the link dropped.
+    const uint32_t size = moved ? Memory::Read32(header + kImportSize) : BigEndian::Read32(module.image + kImportSize);
+    RebaseImports(module, header, imports, size, 0u - header, false);
     const uint32_t next = Memory::Read32(header + kNext);
     const uint32_t prev = Memory::Read32(header + kPrev);
     Memory::Write32(prev != 0 ? prev + kNext : kModuleListHead, next);
@@ -322,6 +340,8 @@ extern "C" uint32_t OSUnlink_HLE(uint32_t header) {
     // back to file offsets, so the game can link the same copy again
     const uint32_t tableEnd = SectionTableEnd(module);
     std::memcpy(Memory::GetPointer(header, tableEnd), module.image, tableEnd);
+    Rebase(header + kRelocations, moved);
+    Rebase(header + kImports, moved);
     return 1;
 }
 PPC_NATIVE_OVERRIDE(OSUnlink, OSUnlink_HLE, uint32_t, (uint32_t header), (header));
