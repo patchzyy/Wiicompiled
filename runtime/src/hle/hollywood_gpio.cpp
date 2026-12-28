@@ -3,6 +3,7 @@
 #include "game_info.h"
 #include "memory.h"
 #include "runtime_log.h"
+#include "sc_settings.h"
 
 #include <map>
 
@@ -72,7 +73,10 @@ bool HollywoodGpio_Read32(uint32_t address, uint32_t& value) {
     if (const auto it = g_registers.find(address); it != g_registers.end()) {
         value = it->second;
     } else {
-        const uint32_t bootFormat = address == kViDisplayControlWord ? Memory::Read32(0x800000CCu) : 0;
+        uint32_t bootFormat = address == kViDisplayControlWord ? Memory::Read32(0x800000CCu) : 0;
+        if (bootFormat == 1 && RuntimeSc::EuRgb60Mode(kGame.RegionLetter())) {
+            bootFormat = 0;
+        }
         value = HollywoodGpio_InitialValue(address, kGame.RegionLetter(), bootFormat);
     }
     return true;

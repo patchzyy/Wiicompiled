@@ -1,4 +1,5 @@
 #include "hle_stubs.h"
+#include "hle/hollywood_gpio.h"
 #include "os/os_host_call.h"
 #include "memory.h"
 #include "abi_bridge.h"
@@ -232,7 +233,12 @@ void InitModeLocked(uint32_t mode) {
 
 void EnsureInitializedLocked() {
     if (!g_vi.initialized) {
-        InitModeLocked(VI_TVMODE(Memory::Read32(kBootTvFormatAddr), VI_INTERLACE));
+        uint32_t format = Memory::Read32(kBootTvFormatAddr);
+        // pal60 boots with a pal region and ntsc display timing.
+        if (format == VI_PAL && (Memory::Read16(kViDisplayControlWord + 2) & 0x300u) == 0) {
+            format = VI_EURGB60;
+        }
+        InitModeLocked(VI_TVMODE(format, VI_INTERLACE));
     }
 }
 
