@@ -1,5 +1,6 @@
 #include "hle_stubs.h"
 #include "abi_bridge.h"
+#include "guest_function_imports.h"
 #include "ppc_runtime.h"
 #include "memory.h"
 #include "runtime_log.h"
@@ -113,6 +114,21 @@ uint32_t RunMovieManagerPrepareAsync(uint32_t manager, CpuContext* cpu)
     return prepareResult;
 }
 
+void SendTaskDone(uint32_t taskThread, uint32_t token, CpuContext* cpu)
+{
+    if (!Memory::Contains(taskThread + kTaskDoneQueueOffset, 4)) {
+        return;
+    }
+    const uint32_t doneQueue = Memory::Read32(taskThread + kTaskDoneQueueOffset);
+    if (doneQueue != 0) {
+        CpuContextScope scope(cpu);
+        cpu->gpr[3] = doneQueue;
+        cpu->gpr[4] = token;
+        cpu->gpr[5] = 0; // OS_MESSAGE_NOBLOCK
+        InvokeIndirectCpu(GUEST_ADDRESS(OSSendMessage), cpu);
+    }
+}
+
 void ClearTaskJob(uint32_t taskThread, uint32_t job)
 {
     if (job == 0 || !Memory::Contains(job, kJobSize)) {
@@ -191,19 +207,40 @@ extern "C" void TaskThread_run_HLE(CpuContext* ctx) {
                 InvokeIndirectCpu(onDone, cpu);
             }
 
-            if (Memory::Contains(taskThread + kTaskDoneQueueOffset, 4)) {
-                const uint32_t doneQueue = Memory::Read32(taskThread + kTaskDoneQueueOffset);
-                if (doneQueue != 0) {
-                    CpuContextScope scope(cpu);
-                    cpu->gpr[3] = doneQueue;
-                    cpu->gpr[4] = token;
-                    cpu->gpr[5] = 0; // OS_MESSAGE_NOBLOCK
-                    InvokeIndirectCpu(GUEST_ADDRESS(OSSendMessage), cpu); // OSSendMessage
-                }
-            }
+            SendTaskDone(taskThread, token, cpu);
         }
 
         ClearTaskJob(taskThread, job);
     }
 }
 PPC_NATIVE_OVERRIDE_VOID(EGG::TaskThread::Run, TaskThread_run_HLE, (CpuContext* ctx), (ctx));
+
+// the game waits for these loads anyway, so run them right here instead of drawing a frame per file.
+// jobs that are already queued keep their turn.
+extern "C" void TaskThread_Request_HLE(CpuContext* ctx) {
+    static const bool overridden = GuestFunctions::NextTranslation(GUEST_ADDRESS(EGG::TaskThread::Request)) !=
+                                   GuestFunctions::BaseTranslation(GUEST_ADDRESS(EGG::TaskThread::Request));
+    const uint32_t thread = ctx->gpr[3];
+    const uint32_t callback = ctx->gpr[4];
+    const uint32_t arg = ctx->gpr[5];
+    const uint32_t token = ctx->gpr[6];
+    const bool isLoad = callback == GUEST_ADDRESS(SystemManager::ProcessRipRequest) ||
+                        callback == GUEST_ADDRESS(ArchiveMgr::LoadArchiveAsync);
+    if (isLoad && !overridden) {
+        InvokeIndirectCpu(GUEST_ADDRESS(EGG::TaskThread::IsTaskExist), ctx);
+        if (ctx->gpr[3] == 0) {
+            ctx->gpr[3] = arg;
+            InvokeIndirectCpu(callback, ctx);
+            SendTaskDone(thread, token, ctx);
+            Audio_HLE_PollDeferred();
+            ctx->gpr[3] = 1;
+            return;
+        }
+        ctx->gpr[3] = thread;
+        ctx->gpr[4] = callback;
+        ctx->gpr[5] = arg;
+        ctx->gpr[6] = token;
+    }
+    GUEST_NEXT(EGG::TaskThread::Request)(ctx);
+}
+REGISTER_NATIVE_WRAPPER_AS(EGG::TaskThread::Request, TaskThread_Request_HLE);

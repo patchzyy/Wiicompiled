@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using Translator.Core.Disassembly;
 using Translator.Core.Ir;
+using Translator.Core.Mods;
 
 namespace Translator.Core.Lifting;
 
@@ -16,10 +17,13 @@ public sealed partial class PpcLifter
         IReadOnlyList<PpcInstruction> instructions,
         bool allowUnsupported = false,
         uint? functionEntryPoint = null,
-        IReadOnlySet<uint>? knownFunctionEntryPoints = null)
+        IReadOnlySet<uint>? knownFunctionEntryPoints = null,
+        bool allowAdjustedReturns = false)
     {
         var validAddresses = new HashSet<uint>(instructions.Select(i => i.Address));
         var instructionsByAddress = instructions.ToDictionary(i => i.Address);
+        var lrMatchingBctrReturns = ContinuationPlanner.FindLrMatchingBctrReturns(
+            instructions, functionEntryPoint, allowAdjustedReturns);
         var result = new List<LiftedInstruction>(instructions.Count);
         foreach (var ins in instructions)
         {
@@ -27,6 +31,7 @@ public sealed partial class PpcLifter
                 ins,
                 validAddresses,
                 instructionsByAddress,
+                lrMatchingBctrReturns,
                 allowUnsupported,
                 functionEntryPoint,
                 knownFunctionEntryPoints);
@@ -85,6 +90,7 @@ public sealed partial class PpcLifter
         PpcInstruction ins,
         HashSet<uint> validAddresses,
         IReadOnlyDictionary<uint, PpcInstruction> instructionsByAddress,
+        IReadOnlySet<uint> lrMatchingBctrReturns,
         bool allowUnsupported,
         uint? functionEntryPoint,
         IReadOnlySet<uint>? knownFunctionEntryPoints)
@@ -727,6 +733,14 @@ public sealed partial class PpcLifter
                         .Select(addr => new IrJumpTableCase(addr, $"0x{addr:X8}"))
                         .ToList();
                     return new IrInstruction[] { new IrJumpTable("ctr", cases, ins.JumpTableBoundIsGuessed) };
+                }
+
+                if (lrMatchingBctrReturns.Contains(ins.Address))
+                {
+                    // CTR is statically proven on all reaching paths to equal LR (e.g.
+                    // mflr r12; [addi r12, r12, N; mtlr r12;] mtctr r12; bctr), so this
+                    // bctr is semantically a return rather than an indirect jump.
+                    return new[] { new IrReturn(null) };
                 }
 
                 // bctr (without link) is an indirect JUMP, not a call.

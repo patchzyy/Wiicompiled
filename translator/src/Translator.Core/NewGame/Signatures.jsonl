@@ -724,6 +724,7 @@
 {"Name":"PushFreeReadBuffer","Length":5,"Hash":"2c55d7fac50e73817650177c064508d6","Calls":{"4":"OSSendMessage"},"Data":{},"Pointers":{}}
 {"Name":"PushReadedBuffer","Length":5,"Hash":"2c55d7fac50e73817650177c064508d6","Calls":{"4":"OSSendMessage"},"Data":{},"Pointers":{}}
 {"Name":"PushReadedBuffer2","Length":5,"Hash":"2c55d7fac50e73817650177c064508d6","Calls":{"4":"OSSendMessage"},"Data":{},"Pointers":{}}
+{"Name":"RFLiGetDBManager","Length":7,"Hash":"b3c77d388cc56c2c7fb445c6ca365056","Calls":{},"Data":{"0":"RFL::sManager"},"Pointers":{}}
 {"Name":"RFLiGetWorking","Length":7,"Hash":"89b0cd8c521f883e4bcca786095aae4f","Calls":{},"Data":{"0":"RFL::sManager"},"Pointers":{}}
 {"Name":"RFLiIsWorking","Length":1,"Hash":"97f3f29734d22b764958054cf0fcce9c","Calls":{"0":"RFLiGetWorking"},"Data":{},"Pointers":{}}
 {"Name":"ReadThreadCancel","Length":18,"Hash":"047ad682d3a72c8ed1dc195d8fbf2c8d","Calls":{"10":"OSCancelThread"},"Data":{},"Pointers":{}}
@@ -1079,6 +1080,7 @@
 {"Name":"_savegpr_25","Length":1,"Hash":"da9ef5858ffe614285a83445d8c98167","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"_savegpr_26","Length":1,"Hash":"f9a0aa775cd3482d87e2d3594f54c8a8","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"_savegpr_27","Length":6,"Hash":"b4814c06940feda1d69a09c2872ae96a","Calls":{},"Data":{},"Pointers":{}}
+{"Name":"alarmCheckCb_","Length":105,"Hash":"666c03f1a17967922eaec149e6c59b27","Calls":{"5":"RFLiGetDBManager","21":"OSCancelAlarm","24":"OSSetAlarmUserData","37":"OSSetAlarm","94":"OSCancelAlarm"},"Data":{},"Pointers":{}}
 {"Name":"cbForPrepareCoverRegister","Length":98,"Hash":"e2d6b78e9337643a4a9b79dc6a1dbff1","Calls":{"14":"OSCancelAlarm","31":"DVDLowMaskCoverInterrupt","37":"stateCoverClosed","64":"OSCancelAlarm","67":"DVDLowClearCoverInterrupt","83":"DVDLowMaskCoverInterrupt","89":"stateCoverClosed"},"Data":{"25":"DVD::sExecuting","32":"DVD::sExecuting","51":"DVD::sExecuting","55":"DVD::sExecuting","77":"DVD::sExecuting","84":"DVD::sExecuting"},"Pointers":{}}
 {"Name":"cbForPrepareCoverRegister","Length":98,"Hash":"e2d6b78e9337643a4a9b79dc6a1dbff1","Calls":{"14":"OSCancelAlarm","37":"stateCoverClosed","64":"OSCancelAlarm","67":"DVDLowClearCoverInterrupt","89":"stateCoverClosed"},"Data":{"25":"DVD::sExecuting","32":"DVD::sExecuting","51":"DVD::sExecuting","55":"DVD::sExecuting","77":"DVD::sExecuting","84":"DVD::sExecuting"},"Pointers":{}}
 {"Name":"cbForReadSync","Length":2,"Hash":"2ec5685195c72c87a79d274c96396893","Calls":{"1":"OSWakeupThread"},"Data":{},"Pointers":{}}

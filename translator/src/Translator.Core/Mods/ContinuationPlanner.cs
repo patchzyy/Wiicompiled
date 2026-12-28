@@ -285,7 +285,146 @@ public static class ContinuationPlanner
     {
         if (instructions.Count == 0)
         {
-            yield break;
+            return Array.Empty<int>();
+        }
+
+        var offsets = new List<int>();
+        var seenOffsets = new HashSet<int>();
+        AnalyzeLrRelativePaths(
+            instructions,
+            entryPoint: null,
+            onBctr: (instruction, state) =>
+            {
+                if (state.CtrOffset.HasValue && seenOffsets.Add(state.CtrOffset.Value))
+                {
+                    offsets.Add(state.CtrOffset.Value);
+                }
+
+                if (!state.CtrOffset.HasValue && instruction.BranchTargets.Count == 0)
+                {
+                    onUnresolvedExit?.Invoke();
+                }
+            },
+            onReturn: (_, state) =>
+            {
+                if (!state.LrReturnOffset.HasValue)
+                {
+                    onUnresolvedExit?.Invoke();
+                }
+
+                if (state.LrReturnOffset.HasValue &&
+                    state.LrReturnOffset.Value != 0 &&
+                    seenOffsets.Add(state.LrReturnOffset.Value))
+                {
+                    offsets.Add(state.LrReturnOffset.Value);
+                }
+            },
+            onStateCapExceeded: onStateCapExceeded,
+            strict: false);
+
+        return offsets;
+    }
+
+    private static readonly IReadOnlySet<uint> EmptyAddressSet = new HashSet<uint>();
+
+    /// <summary>
+    /// Returns addresses of non-jump-table <c>bctr</c> instructions whose CTR value is
+    /// proven on every reaching path from entry to equal the current LR value (derived from
+    /// the function's entry LR, e.g. <c>mflr r12; [addi r12, r12, N; mtlr r12;] mtctr r12; bctr</c>).
+    /// Because CTR == LR on every reaching path, such a <c>bctr</c> is semantically identical
+    /// to <c>blr</c> and can lower to a function return instead of an indirect jump.
+    /// Returns to an adjusted LR only count with <paramref name="allowAdjusted"/>, since the
+    /// caller has to check where it resumes.
+    /// </summary>
+    public static IReadOnlySet<uint> FindLrMatchingBctrReturns(
+        IReadOnlyList<PpcInstruction> instructions,
+        uint? entryPoint = null,
+        bool allowAdjusted = false)
+    {
+        if (instructions.Count == 0)
+        {
+            return EmptyAddressSet;
+        }
+
+        var hasUnresolvedBctr = false;
+        var hasMflr = false;
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            var ins = instructions[i];
+            if (!hasUnresolvedBctr &&
+                ins.BranchTargets.Count == 0 &&
+                ins.Mnemonic.Equals("bctr", StringComparison.OrdinalIgnoreCase))
+            {
+                hasUnresolvedBctr = true;
+            }
+            else if (!hasMflr &&
+                ins.Mnemonic.Equals("mflr", StringComparison.OrdinalIgnoreCase))
+            {
+                hasMflr = true;
+            }
+
+            if (hasUnresolvedBctr && hasMflr)
+            {
+                break;
+            }
+        }
+
+        if (!hasUnresolvedBctr || !hasMflr)
+        {
+            return EmptyAddressSet;
+        }
+
+        var reached = new HashSet<uint>();
+        var disqualified = new HashSet<uint>();
+        var truncated = false;
+
+        AnalyzeLrRelativePaths(
+            instructions,
+            entryPoint,
+            onBctr: (instruction, state) =>
+            {
+                if (instruction.BranchTargets.Count != 0)
+                {
+                    return;
+                }
+
+                reached.Add(instruction.Address);
+                if (!state.CtrOffset.HasValue ||
+                    !state.LrReturnOffset.HasValue ||
+                    state.CtrOffset.Value != state.LrReturnOffset.Value ||
+                    (!allowAdjusted && (short)state.LrReturnOffset.Value != 0))
+                {
+                    disqualified.Add(instruction.Address);
+                }
+            },
+            onReturn: null,
+            onStateCapExceeded: () => truncated = true,
+            strict: true);
+
+        if (truncated || reached.Count == 0)
+        {
+            return EmptyAddressSet;
+        }
+
+        reached.ExceptWith(disqualified);
+        return reached.Count == 0 ? EmptyAddressSet : reached;
+    }
+
+    // strict tracks where a value came from in the upper half of its offset: 0 is the entry lr,
+    // n + 1 the stack reload at instruction n.
+    private static int OffsetOrigin(int offset) => unchecked(offset + 0x8000) >> 16;
+
+    private static void AnalyzeLrRelativePaths(
+        IReadOnlyList<PpcInstruction> instructions,
+        uint? entryPoint,
+        Action<PpcInstruction, PathState>? onBctr,
+        Action<PpcInstruction, PathState>? onReturn,
+        Action? onStateCapExceeded,
+        bool strict)
+    {
+        if (instructions.Count == 0)
+        {
+            return;
         }
 
         var indexByAddress = new Dictionary<uint, int>(instructions.Count);
@@ -300,7 +439,6 @@ public static class ContinuationPlanner
             visited[i] = new HashSet<PathState>();
         }
 
-        var seenOffsets = new HashSet<int>();
         var worklist = new Queue<(int Index, PathState State)>();
 
         void Enqueue(int targetIndex, PathState stateToEnqueue)
@@ -318,7 +456,10 @@ public static class ContinuationPlanner
             return null;
         }
 
-        Enqueue(0, PathState.Empty);
+        var entryIndex = entryPoint.HasValue && indexByAddress.TryGetValue(entryPoint.Value, out var resolvedEntry)
+            ? resolvedEntry
+            : 0;
+        Enqueue(entryIndex, PathState.Empty);
 
         while (worklist.Count > 0)
         {
@@ -376,7 +517,8 @@ public static class ContinuationPlanner
                         ? nextState.WithSpDelta(unchecked(nextState.SpDelta + imm))
                         : nextState.WithClearedStackOffsets();
                 }
-                nextState = nextState.LrOffsets.TryGetValue(addBase, out var baseOffset)
+                nextState = nextState.LrOffsets.TryGetValue(addBase, out var baseOffset) &&
+                    (!strict || OffsetOrigin(unchecked(baseOffset + imm)) == OffsetOrigin(baseOffset))
                     ? nextState.WithLrOffset(addDest, unchecked(baseOffset + imm))
                     : nextState.WithoutLrOffset(addDest);
             }
@@ -437,6 +579,12 @@ public static class ContinuationPlanner
                 {
                     var targetSlot = nextState.SpDelta + loadDisp;
                     var hasStackOffset = nextState.StackOffsets.TryGetValue(targetSlot, out var offset);
+                    if (strict)
+                    {
+                        // a callee or an r1 alias can rewrite the slot, so a reload only equals itself
+                        hasStackOffset &= idx + 1 < short.MaxValue;
+                        offset = (idx + 1) << 16;
+                    }
 
                     if (loadDest == "r1")
                     {
@@ -469,6 +617,27 @@ public static class ContinuationPlanner
                         }
                     }
                 }
+
+                if (TryGetUpdateBaseRegister(instruction, mnemonic, out var updateBase))
+                {
+                    nextState = nextState.WithoutLrOffset(updateBase);
+                    if (updateBase == "r1")
+                    {
+                        nextState = nextState.WithClearedStackOffsets();
+                    }
+                }
+
+                if (IsIndexedStore(mnemonic) &&
+                    TryGetInstructionReg(instruction, 1, out var indexedStoreBase) &&
+                    indexedStoreBase == "r1")
+                {
+                    nextState = nextState.WithClearedStackOffsets();
+                }
+            }
+
+            if (BranchDecrementsCtr(instruction, mnemonic))
+            {
+                nextState = nextState.WithCtrOffset(null);
             }
 
             if (instruction.IsCall || mnemonic == "bl" || mnemonic == "blrl")
@@ -483,15 +652,23 @@ public static class ContinuationPlanner
                 }
             }
 
+            if (strict)
+            {
+                nextState = nextState.WithoutLrOffset("r1");
+
+                // a linked branch to a local label is a jump
+                foreach (var target in instruction.IsCall ? instruction.BranchTargets : [])
+                {
+                    if (indexByAddress.TryGetValue(target, out var targetIndex))
+                    {
+                        Enqueue(targetIndex, nextState);
+                    }
+                }
+            }
+
             if (mnemonic == "bctr")
             {
-                if (state.CtrOffset.HasValue && seenOffsets.Add(state.CtrOffset.Value))
-                {
-                    yield return state.CtrOffset.Value;
-                }
-
-                if (!state.CtrOffset.HasValue && instruction.BranchTargets.Count == 0)
-                    onUnresolvedExit?.Invoke();
+                onBctr?.Invoke(instruction, state);
 
                 nextState = nextState.WithCtrOffset(null);
                 if (instruction.BranchTargets.Count == 0)
@@ -504,12 +681,7 @@ public static class ContinuationPlanner
                 (mnemonic.StartsWith("b", StringComparison.Ordinal) && mnemonic.EndsWith("lr", StringComparison.Ordinal)));
             if (isReturn)
             {
-                if (!state.LrReturnOffset.HasValue)
-                    onUnresolvedExit?.Invoke();
-                if (state.LrReturnOffset.HasValue && state.LrReturnOffset.Value != 0 && seenOffsets.Add(state.LrReturnOffset.Value))
-                {
-                    yield return state.LrReturnOffset.Value;
-                }
+                onReturn?.Invoke(instruction, state);
 
                 if (!instruction.IsConditionalBranch)
                 {
@@ -625,6 +797,18 @@ public static class ContinuationPlanner
                 return true;
             }
 
+            if (mnemonic is "lswi" or "lswx")
+            {
+                // lswx takes its length from xer, so it can reach every register
+                var count = 32;
+                if (mnemonic == "lswi" && TryGetInstructionImm(instruction, 2, out var byteCount))
+                {
+                    count = byteCount == 0 ? 8 : (byteCount + 3) / 4;
+                }
+                destinations = Enumerable.Range(operand.Number, count).Select(r => $"r{r % 32}").ToArray();
+                return true;
+            }
+
             destinations = [NormalizeInstructionReg(operand.Name)];
             return true;
         }
@@ -642,6 +826,20 @@ public static class ContinuationPlanner
 
             switch (instruction.Mnemonic.ToLowerInvariant())
             {
+                case "stb":
+                    size = 1;
+                    return true;
+                case "stbu":
+                    size = 1;
+                    updatesStackPointer = true;
+                    return true;
+                case "sth":
+                    size = 2;
+                    return true;
+                case "sthu":
+                    size = 2;
+                    updatesStackPointer = true;
+                    return true;
                 case "stfs":
                     size = 4;
                     return true;
@@ -663,6 +861,74 @@ public static class ContinuationPlanner
                     return false;
             }
         }
+
+        static bool BranchDecrementsCtr(PpcInstruction instruction, string mnemonic)
+        {
+            if (mnemonic.StartsWith("bd", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            var primaryOpcode = instruction.Word >> 26;
+            var bo = (instruction.Word >> 21) & 0x1Fu;
+            if (primaryOpcode == 16u) // bc / bca / bcl / bcla
+            {
+                return (bo & 0x4u) == 0;
+            }
+
+            if (primaryOpcode == 19u) // bclr / bclrl
+            {
+                var xo = (instruction.Word >> 1) & 0x3FFu;
+                if (xo == 16u)
+                {
+                    return (bo & 0x4u) == 0;
+                }
+            }
+
+            return false;
+        }
+
+        static bool IsUpdateFormMemoryOp(string mnemonic) => mnemonic is
+            "lbzu" or "lbzux" or
+            "lhzu" or "lhzux" or
+            "lhau" or "lhaux" or
+            "lwzu" or "lwzux" or
+            "lfsu" or "lfsux" or
+            "lfdu" or "lfdux" or
+            "stbu" or "stbux" or
+            "sthu" or "sthux" or
+            "stwu" or "stwux" or
+            "stfsu" or "stfsux" or
+            "stfdu" or "stfdux" or
+            "psq_lu" or "psq_lux" or
+            "psq_stu" or "psq_stux";
+
+        static bool TryGetUpdateBaseRegister(PpcInstruction instruction, string mnemonic, out string baseRegister)
+        {
+            if (IsUpdateFormMemoryOp(mnemonic))
+            {
+                if (TryGetInstructionDisplacement(instruction, 1, out _, out baseRegister, out _))
+                {
+                    return true;
+                }
+
+                if (TryGetInstructionReg(instruction, 1, out baseRegister))
+                {
+                    return true;
+                }
+            }
+
+            baseRegister = string.Empty;
+            return false;
+        }
+
+        static bool IsIndexedStore(string mnemonic) => mnemonic is
+            "stbx" or "stbux" or
+            "sthx" or "sthux" or
+            "stwx" or "stwux" or
+            "stfsx" or "stfsux" or
+            "stfdx" or "stfdux" or
+            "sthbrx" or "stwbrx";
 
         static string NormalizeInstructionReg(string register) => register.ToLowerInvariant();
     }

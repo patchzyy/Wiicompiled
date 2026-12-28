@@ -80,7 +80,7 @@ public class DolSectionLoadingTests
             DataSectionGenerator.Generate(dol, rels, Path.Combine(folder.FullName, "data.cpp"));
 
             var symbols = File.ReadAllLines(Path.Combine(folder.FullName, "data_blobs.S"))
-                .Where(line => line.StartsWith(".globl ", StringComparison.Ordinal)).ToArray();
+                .Where(line => line.StartsWith(".globl kData_", StringComparison.Ordinal)).ToArray();
             Assert.Equal(3, symbols.Length);
             Assert.Equal(3, symbols.Distinct().Count());
             Assert.All(symbols, symbol => Assert.All(symbol, c => Assert.True(char.IsAscii(c))));

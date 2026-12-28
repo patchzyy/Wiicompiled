@@ -141,7 +141,7 @@ public static class OverlayFunctionBuilder
 
             var patchRecords = new List<PatchApplicationRecord>();
             executablePatchGroups.TryGetValue(function.Start, out var group);
-            foreach (var classification in (group ?? new List<KamekPatchClassification>()).OrderBy(c => c.CommandAddress))
+            foreach (var classification in group ?? new List<KamekPatchClassification>())
             {
                 var command = FindMatchingCommand(chunk, classification);
                 if (TryApplyPatch(
