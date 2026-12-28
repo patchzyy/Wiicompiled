@@ -110,6 +110,51 @@ public sealed class PpcDisassembler : IDisposable
         => DisassembleFunctionCore(
             image, entryPoint, maxInstructions, maxBytes, knownFunctionEntryPoints, boundaryProbes, throwOnBudget: false);
 
+    // a linked branch can skip inline data and use lr to read it
+    private static bool JumpsOverInlineData(ProgramImage image, uint address, uint word, uint endAddress)
+    {
+        const int maxLookahead = 8;
+
+        if (!PpcControlFlow.TryDecodeRelativeBranchLinkTarget(address, word, out var target) ||
+            target <= address + 4 || target + 4 > endAddress)
+        {
+            return false;
+        }
+
+        var mflr = PpcWordFields.ReadBigEndianWord(image.Memory, image.GetOffset(target, sizeof(uint)));
+        var link = new PpcWordFields(mflr).GprField0;
+        // r0 as a load base means address zero, not the register
+        if ((mflr & 0xFC1FFFFFu) != 0x7C0802A6u || link == 0)
+        {
+            return false;
+        }
+
+        var skippedBytes = target - (address + 4);
+        for (var i = 1; i <= maxLookahead; i++)
+        {
+            var next = target + (uint)i * 4;
+            if (next + 4 > endAddress)
+            {
+                return false;
+            }
+
+            var nextWord = PpcWordFields.ReadBigEndianWord(image.Memory, image.GetOffset(next, sizeof(uint)));
+            var fields = new PpcWordFields(nextWord);
+            if (fields.PrimaryOpcode is 32 or 34 or 40 or 42 or 48 or 50 && fields.GprField1 == link &&
+                fields.SignedImmediate16 >= 0 && fields.SignedImmediate16 < skippedBytes)
+            {
+                return true;
+            }
+
+            if (PpcControlFlow.MayChangeControlFlow(nextWord) || PpcRegisterEffects.MayWriteGpr(nextWord, link))
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
     private static IReadOnlyList<PpcInstruction>? DisassembleFunctionCore(
         ProgramImage image,
         uint entryPoint,
@@ -191,6 +236,13 @@ public sealed class PpcDisassembler : IDisposable
                         // keep the absolute operand for runtime dispatch, but never queue it as guest code
                         ins = new PpcInstruction(ins.Address, ins.Word, ins.Mnemonic, ins.Operands, Array.Empty<uint>(),
                             ins.IsReturn, ins.IsCall, ins.IsConditionalBranch);
+                    }
+                    else if (ins.IsCall && ins.BranchTargets.Count == 1 && JumpsOverInlineData(image, cursor, word, endAddress))
+                    {
+                        // lr is only a data pointer here, so nothing ever returns to it
+                        ins = new PpcInstruction(ins.Address, ins.Word, ins.Mnemonic, ins.Operands, ins.BranchTargets,
+                            isReturn: false, isCall: false, isConditionalBranch: false);
+                        localControlFlowTargets.Add(ins.BranchTargets[0]);
                     }
                     instructionMap[cursor] = ins;
                 }

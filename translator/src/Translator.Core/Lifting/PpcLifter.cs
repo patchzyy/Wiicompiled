@@ -1958,6 +1958,15 @@ public sealed partial class PpcLifter
                     };
                 }
 
+                // a jump over inline data stays inside the function
+                if (!ins.IsCall && validAddresses.Contains(blTargetAddr))
+                {
+                    return new IrInstruction[] {
+                        new IrAssign("lr", IrValue.Imm((int)ins.EndAddress)),
+                        new IrJump(TargetLabel(ins, validAddresses))
+                    };
+                }
+
                 var blArgs = AbiCallArguments;
 
                 return new IrInstruction[] {
