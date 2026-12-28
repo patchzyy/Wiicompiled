@@ -2652,6 +2652,17 @@ int EmitModCpp(
         return analysis;
     }
 
+    var effectiveNonReturningCallTargets = new HashSet<uint>(nonReturningCallTargets);
+    foreach (var patch in patchPlan.ExecutablePatches.Where(p => p.CommandId == KamekCommandId.Branch && p.Arguments.Count > 0))
+    {
+        var target = KamekAddress.Resolve(patch.Arguments[0], patchPlan.ModuleGuestBase);
+        if (AnalyzeHook(target).Offsets.Any(offset => offset != 0))
+        {
+            effectiveNonReturningCallTargets.Add(target);
+        }
+    }
+    nonReturningCallTargets = effectiveNonReturningCallTargets;
+
     foreach (var patch in patchPlan.ExecutablePatches.Where(p => p.CommandId == KamekCommandId.BranchLink && p.Arguments.Count > 0))
     {
         var target = KamekAddress.Resolve(patch.Arguments[0], patchPlan.ModuleGuestBase);

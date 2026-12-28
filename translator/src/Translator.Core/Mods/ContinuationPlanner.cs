@@ -285,7 +285,135 @@ public static class ContinuationPlanner
     {
         if (instructions.Count == 0)
         {
-            yield break;
+            return Array.Empty<int>();
+        }
+
+        var offsets = new List<int>();
+        var seenOffsets = new HashSet<int>();
+        AnalyzeLrRelativePaths(
+            instructions,
+            entryPoint: null,
+            onBctr: (instruction, state) =>
+            {
+                if (state.CtrOffset.HasValue && seenOffsets.Add(state.CtrOffset.Value))
+                {
+                    offsets.Add(state.CtrOffset.Value);
+                }
+
+                if (!state.CtrOffset.HasValue && instruction.BranchTargets.Count == 0)
+                {
+                    onUnresolvedExit?.Invoke();
+                }
+            },
+            onReturn: (_, state) =>
+            {
+                if (!state.LrReturnOffset.HasValue)
+                {
+                    onUnresolvedExit?.Invoke();
+                }
+
+                if (state.LrReturnOffset.HasValue &&
+                    state.LrReturnOffset.Value != 0 &&
+                    seenOffsets.Add(state.LrReturnOffset.Value))
+                {
+                    offsets.Add(state.LrReturnOffset.Value);
+                }
+            },
+            onStateCapExceeded: onStateCapExceeded);
+
+        return offsets;
+    }
+
+    private static readonly IReadOnlySet<uint> EmptyAddressSet = new HashSet<uint>();
+
+    /// <summary>
+    /// Returns addresses of non-jump-table <c>bctr</c> instructions whose CTR value is
+    /// proven on every reaching path from entry to equal the current LR value (derived from
+    /// the function's entry LR, e.g. <c>mflr r12; [addi r12, r12, N; mtlr r12;] mtctr r12; bctr</c>).
+    /// Because CTR == LR on every reaching path, such a <c>bctr</c> is semantically identical
+    /// to <c>blr</c> and can lower to a function return instead of an indirect jump.
+    /// </summary>
+    public static IReadOnlySet<uint> FindLrMatchingBctrReturns(
+        IReadOnlyList<PpcInstruction> instructions,
+        uint? entryPoint = null)
+    {
+        if (instructions.Count == 0)
+        {
+            return EmptyAddressSet;
+        }
+
+        var hasUnresolvedBctr = false;
+        var hasMflr = false;
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            var ins = instructions[i];
+            if (!hasUnresolvedBctr &&
+                ins.BranchTargets.Count == 0 &&
+                ins.Mnemonic.Equals("bctr", StringComparison.OrdinalIgnoreCase))
+            {
+                hasUnresolvedBctr = true;
+            }
+            else if (!hasMflr &&
+                ins.Mnemonic.Equals("mflr", StringComparison.OrdinalIgnoreCase))
+            {
+                hasMflr = true;
+            }
+
+            if (hasUnresolvedBctr && hasMflr)
+            {
+                break;
+            }
+        }
+
+        if (!hasUnresolvedBctr || !hasMflr)
+        {
+            return EmptyAddressSet;
+        }
+
+        var reached = new HashSet<uint>();
+        var disqualified = new HashSet<uint>();
+        var truncated = false;
+
+        AnalyzeLrRelativePaths(
+            instructions,
+            entryPoint,
+            onBctr: (instruction, state) =>
+            {
+                if (instruction.BranchTargets.Count != 0)
+                {
+                    return;
+                }
+
+                reached.Add(instruction.Address);
+                if (!state.CtrOffset.HasValue ||
+                    !state.LrReturnOffset.HasValue ||
+                    state.CtrOffset.Value != state.LrReturnOffset.Value)
+                {
+                    disqualified.Add(instruction.Address);
+                }
+            },
+            onReturn: null,
+            onStateCapExceeded: () => truncated = true);
+
+        if (truncated || reached.Count == 0)
+        {
+            return EmptyAddressSet;
+        }
+
+        reached.ExceptWith(disqualified);
+        return reached.Count == 0 ? EmptyAddressSet : reached;
+    }
+
+    private static void AnalyzeLrRelativePaths(
+        IReadOnlyList<PpcInstruction> instructions,
+        uint? entryPoint,
+        Action<PpcInstruction, PathState>? onBctr,
+        Action<PpcInstruction, PathState>? onReturn,
+        Action? onStateCapExceeded)
+    {
+        if (instructions.Count == 0)
+        {
+            return;
         }
 
         var indexByAddress = new Dictionary<uint, int>(instructions.Count);
@@ -300,7 +428,6 @@ public static class ContinuationPlanner
             visited[i] = new HashSet<PathState>();
         }
 
-        var seenOffsets = new HashSet<int>();
         var worklist = new Queue<(int Index, PathState State)>();
 
         void Enqueue(int targetIndex, PathState stateToEnqueue)
@@ -318,7 +445,10 @@ public static class ContinuationPlanner
             return null;
         }
 
-        Enqueue(0, PathState.Empty);
+        var entryIndex = entryPoint.HasValue && indexByAddress.TryGetValue(entryPoint.Value, out var resolvedEntry)
+            ? resolvedEntry
+            : 0;
+        Enqueue(entryIndex, PathState.Empty);
 
         while (worklist.Count > 0)
         {
@@ -485,13 +615,7 @@ public static class ContinuationPlanner
 
             if (mnemonic == "bctr")
             {
-                if (state.CtrOffset.HasValue && seenOffsets.Add(state.CtrOffset.Value))
-                {
-                    yield return state.CtrOffset.Value;
-                }
-
-                if (!state.CtrOffset.HasValue && instruction.BranchTargets.Count == 0)
-                    onUnresolvedExit?.Invoke();
+                onBctr?.Invoke(instruction, state);
 
                 nextState = nextState.WithCtrOffset(null);
                 if (instruction.BranchTargets.Count == 0)
@@ -504,12 +628,7 @@ public static class ContinuationPlanner
                 (mnemonic.StartsWith("b", StringComparison.Ordinal) && mnemonic.EndsWith("lr", StringComparison.Ordinal)));
             if (isReturn)
             {
-                if (!state.LrReturnOffset.HasValue)
-                    onUnresolvedExit?.Invoke();
-                if (state.LrReturnOffset.HasValue && state.LrReturnOffset.Value != 0 && seenOffsets.Add(state.LrReturnOffset.Value))
-                {
-                    yield return state.LrReturnOffset.Value;
-                }
+                onReturn?.Invoke(instruction, state);
 
                 if (!instruction.IsConditionalBranch)
                 {
