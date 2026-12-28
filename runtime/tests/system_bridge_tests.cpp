@@ -5,6 +5,7 @@
 #include "system_bridge.h"
 #include "memory_slow_test_support.h"
 #include "recomp_mod_loader.h"
+#include "runtime_config.h"
 #include "runtime_product.h"
 
 #include <algorithm>
@@ -26,7 +27,7 @@ void Require(bool condition, const char* message) {
 }
 }
 
-Memory::Config Memory::Config::WiiDefaults() { return {}; }
+Memory::Config Memory::Config::WiiDefaults() { return {{{"MEM2", kMem2CachedBase, kMem2Size}}}; }
 void Memory::Init(const Config&) { g_words = g_initialWords; }
 Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::string_view reason)
     : std::runtime_error(std::string(reason)), address_(address), length_(length), reason_(reason) {}
@@ -228,6 +229,19 @@ int main() {
                 "the game code must be available without replacing the data partition type");
         Require(g_words[0x80003140] == 0x00150E18 && g_words[0x80003188] == 0x00150E18,
                 "the running and the expected ios differ from the disc's");
+        const auto checkMem2 = [](uint32_t size, const char* message) {
+            const uint32_t end = 0x90000000 + size;
+            Require(g_words.at(0x80003118) == size && g_words.at(0x8000311C) == size, message);
+            Require(g_words.at(0x80003128) < g_words.at(0x80003130) && g_words.at(0x80003134) == g_words.at(0x80003120) &&
+                    g_words.at(0x80003120) < end && g_words.at(0x8000314C) == end, "the MEM2 layout does not fit its size");
+        };
+        checkMem2(64u << 20, "a game must see the memory of a real console by default");
+        RuntimeConfigFile::Mutable().extraMemory = true;
+        SystemBridge::Initialize();
+        checkMem2(128u << 20, "extra memory was not given to the game");
+        RuntimeConfigFile::Mutable().extraMemory = false;
+        SystemBridge::Initialize();
+        checkMem2(64u << 20, "extra memory was given to the game while off");
         g_initialWords = {{0x800000CC, 2}, {0x80003184, 0x81000040}, {0x80003194, 2}};
         SystemBridge::Initialize();
         Require(g_words.at(0x800000CC) == 2, "boot defaults must preserve a preloaded MPAL format");

@@ -81,6 +81,8 @@ struct RuntimeUserConfig {
     std::optional<int32_t> wiiIrSensitivity;
     std::optional<int32_t> wiiSpeakerVolume;
     std::optional<bool> wiiRumble;
+    // 128 MB of MEM2 like a development console, instead of the 64 MB a Wii has.
+    std::optional<bool> extraMemory;
     // Outside a Steam launch, ask a running Steam client for a game controller layout while
     // the window has focus instead of its desktop one (buttons bound to mouse and keyboard).
     std::optional<bool> steamInputOverride;
@@ -131,10 +133,11 @@ inline std::filesystem::path PathFromUtf8(std::string_view text) {
 
 inline constexpr const char* kConfigFileName = "Config.toml";
 
+inline bool IsMarioKartWii() { return std::string_view(kGame.id).starts_with("RMC"); }
+
 // every game has its own settings, disc and saves. Mario Kart Wii was here first and keeps the plain name.
 inline std::string ApplicationDirectoryName() {
-    const std::string id = kGame.id;
-    return id.starts_with("RMC") ? "WiiCompiled" : "WiiCompiled-" + id;
+    return IsMarioKartWii() ? "WiiCompiled" : std::string("WiiCompiled-") + kGame.id;
 }
 
 // Portable layout. A directory holding kPortableMarkerFileName is a portable root; every piece of
@@ -546,6 +549,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     if (const auto value = FindConfigUint(document, "controller", "steam_input_app_id"); value && *value != 0) {
         config.steamInputAppId = *value;
     }
+    config.extraMemory = FindConfigValue<bool>(document, "system", "extra_memory");
     config.networkEnabled = FindConfigValue<bool>(document, "network", "enabled");
     config.discordPresenceEnabled = FindConfigValue<bool>(document, "discord", "enabled");
     config.discordClientId = FindConfigValue<std::string>(document, "discord", "client_id");
@@ -1101,6 +1105,11 @@ inline int32_t WiiSpeakerVolume(int32_t fallback = 0x59) {
 inline bool SetWiiSpeakerVolume(int32_t value) {
     Mutable().wiiSpeakerVolume = value;
     return WriteSetting("controller", "wii_speaker_volume", std::to_string(value));
+}
+
+// Mario Kart Wii mods rely on the extra memory. Read once at boot.
+inline bool ExtraMemory() {
+    return Get().extraMemory.value_or(IsMarioKartWii());
 }
 
 inline bool WiiRumbleEnabled(bool fallback = true) {

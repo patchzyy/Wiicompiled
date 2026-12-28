@@ -667,7 +667,10 @@ void SystemBridge::SeedLowMemDefaults(const Memory::Config& config) {
     const auto* mem1Region = FindRegionConfig(config, "MEM1");
     const auto* mem2Region = FindRegionConfig(config, "MEM2");
     const uint32_t mem1Size = mem1Region ? static_cast<uint32_t>(mem1Region->sizeBytes) : 0;
-    const uint32_t mem2Size = mem2Region ? static_cast<uint32_t>(mem2Region->sizeBytes) : 0;
+    // the mapping always has the extra memory; a game only uses what low memory tells it about
+    constexpr uint32_t kRetailMem2Size = 64u * 1024u * 1024u;
+    uint32_t mem2Size = mem2Region ? static_cast<uint32_t>(mem2Region->sizeBytes) : 0;
+    if (!RuntimeConfigFile::ExtraMemory()) mem2Size = std::min(mem2Size, kRetailMem2Size);
 
     struct SeedEntry {
         uint32_t address;

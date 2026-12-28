@@ -34,6 +34,13 @@ bool SetsOffset(const std::string& original, const char* message) {
 } // namespace
 
 int main() {
+    for (const auto& [text, expected] : {std::pair<const char*, std::optional<bool>>{"[system]\nextra_memory=true\n", true},
+                                         {"[system]\nextra_memory=false\n", false},
+                                         {"[system]\nextra_memory='yes'\n", std::nullopt}, {"system=1\n", std::nullopt}, {"", std::nullopt}}) {
+        std::istringstream input(text);
+        const auto config = RuntimeConfigFile::ParseConfig(input);
+        if (!Require(config.extraMemory == expected && config.loadError.empty(), "extra_memory was read wrong")) return 1;
+    }
     {
         std::istringstream input("[controller]\nwii_remotes=true\nwii_pointer_1='mouse'\nwii_pointer_2='bar'\n");
         const auto config = RuntimeConfigFile::ParseConfig(input);
