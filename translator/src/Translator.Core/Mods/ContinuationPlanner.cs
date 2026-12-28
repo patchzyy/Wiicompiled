@@ -319,7 +319,8 @@ public static class ContinuationPlanner
                     offsets.Add(state.LrReturnOffset.Value);
                 }
             },
-            onStateCapExceeded: onStateCapExceeded);
+            onStateCapExceeded: onStateCapExceeded,
+            distinctReloads: false);
 
         return offsets;
     }
@@ -393,7 +394,8 @@ public static class ContinuationPlanner
                 }
             },
             onReturn: null,
-            onStateCapExceeded: () => truncated = true);
+            onStateCapExceeded: () => truncated = true,
+            distinctReloads: true);
 
         if (truncated || reached.Count == 0)
         {
@@ -409,7 +411,8 @@ public static class ContinuationPlanner
         uint? entryPoint,
         Action<PpcInstruction, PathState>? onBctr,
         Action<PpcInstruction, PathState>? onReturn,
-        Action? onStateCapExceeded)
+        Action? onStateCapExceeded,
+        bool distinctReloads)
     {
         if (instructions.Count == 0)
         {
@@ -567,6 +570,11 @@ public static class ContinuationPlanner
                 {
                     var targetSlot = nextState.SpDelta + loadDisp;
                     var hasStackOffset = nextState.StackOffsets.TryGetValue(targetSlot, out var offset);
+                    if (distinctReloads)
+                    {
+                        // a callee or an r1 alias can rewrite the slot, so a reload only equals itself
+                        offset = unchecked((idx + 1) << 16);
+                    }
 
                     if (loadDest == "r1")
                     {
@@ -765,6 +773,18 @@ public static class ContinuationPlanner
                 return true;
             }
 
+            if (mnemonic is "lswi" or "lswx")
+            {
+                // lswx takes its length from xer, so it can reach every register
+                var count = 32;
+                if (mnemonic == "lswi" && TryGetInstructionImm(instruction, 2, out var byteCount))
+                {
+                    count = byteCount == 0 ? 8 : (byteCount + 3) / 4;
+                }
+                destinations = Enumerable.Range(operand.Number, count).Select(r => $"r{r % 32}").ToArray();
+                return true;
+            }
+
             destinations = [NormalizeInstructionReg(operand.Name)];
             return true;
         }
@@ -855,7 +875,9 @@ public static class ContinuationPlanner
             "sthu" or "sthux" or
             "stwu" or "stwux" or
             "stfsu" or "stfsux" or
-            "stfdu" or "stfdux";
+            "stfdu" or "stfdux" or
+            "psq_lu" or "psq_lux" or
+            "psq_stu" or "psq_stux";
 
         static bool TryGetUpdateBaseRegister(PpcInstruction instruction, string mnemonic, out string baseRegister)
         {

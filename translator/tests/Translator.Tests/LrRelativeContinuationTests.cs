@@ -557,6 +557,62 @@ public class LrRelativeContinuationTests
         Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
     }
 
+    [Theory]
+    [InlineData(0x7D4364AAu)] // lswi r10, r3, 12
+    [InlineData(0x7D43242Au)] // lswx r10, r3, r4
+    [InlineData(0xE42C0008u)] // psq_lu f1, 8(r12)
+    [InlineData(0xF42C0008u)] // psq_stu f1, 8(r12)
+    [InlineData(0x102C184Cu)] // psq_lux f1, r12, r3
+    [InlineData(0x102C184Eu)] // psq_stux f1, r12, r3
+    public void FindLrMatchingBctrReturns_RejectsImplicitWritesToTheLrCopy(uint clobber)
+    {
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            clobber,     // +04: writes r12
+            0x7D8903A6u, // +08: mtctr r12
+            0x4E800420u);// +0C: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsSlotRewrittenThroughStackPointerAlias()
+    {
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x7C2B0B78u, // +04: mr r11, r1
+            0x91810008u, // +08: stw r12, 8(r1)
+            0x906B0008u, // +0C: stw r3, 8(r11)
+            0x81810008u, // +10: lwz r12, 8(r1)
+            0x7D8903A6u, // +14: mtctr r12
+            0x4E800420u);// +18: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_AcceptsLrRestoredFromTheFrame()
+    {
+        // lr and ctr both come from the same reload, so they match whatever the slot holds
+        var instructions = Disassemble(
+            0x7C0802A6u, // +00: mflr r0
+            0x9421FFF0u, // +04: stwu r1, -16(r1)
+            0x90010014u, // +08: stw r0, 20(r1)
+            0x48000101u, // +0C: bl +0x100
+            0x80010014u, // +10: lwz r0, 20(r1)
+            0x7C0803A6u, // +14: mtlr r0
+            0x38210010u, // +18: addi r1, r1, 16
+            0x7D8802A6u, // +1C: mflr r12
+            0x398C0008u, // +20: addi r12, r12, 8
+            0x7D8803A6u, // +24: mtlr r12
+            0x7D8903A6u, // +28: mtctr r12
+            0x4E800420u);// +2C: bctr
+
+        Assert.Equal(
+            new uint[] { 0x8180002Cu },
+            ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u).ToArray());
+    }
+
     private static uint AddiR31(int offset) => 0x3BFF0000u | (uint)(offset & 0xFFFF);
 
     private static IReadOnlyList<PpcInstruction> Disassemble(params uint[] words)
