@@ -66,7 +66,13 @@ public static class GuestAbiContractAnalyzer
 {
     public static GuestAbiContract Analyze(
         IrFunction function,
-        IReadOnlyDictionary<uint, GuestAbiContract>? calleeContracts = null)
+        IReadOnlyDictionary<uint, GuestAbiContract>? calleeContracts = null) =>
+        Analyze(function, calleeContracts, computeReads: true);
+
+    internal static GuestAbiContract Analyze(
+        IrFunction function,
+        IReadOnlyDictionary<uint, GuestAbiContract>? calleeContracts,
+        bool computeReads)
     {
         // Block labels are replaced by ordinals for the duration of the
         // analysis: the fixpoint below runs on every function several times per
@@ -162,7 +168,8 @@ public static class GuestAbiContractAnalyzer
             for (var position = 0; position < instructions.Count; ++position)
             {
                 var instruction = instructions[position];
-                readBeforeWrite = readBeforeWrite.Union(Reads(instruction, calleeContracts).Except(written));
+                if (computeReads)
+                    readBeforeWrite = readBeforeWrite.Union(Reads(instruction, calleeContracts).Except(written));
                 Writes(instruction, calleeContracts, out var possibleInstructionWrites, out var definiteInstructionWrites);
                 possibleWrites = possibleWrites.Union(possibleInstructionWrites);
                 written = written.Union(definiteInstructionWrites);

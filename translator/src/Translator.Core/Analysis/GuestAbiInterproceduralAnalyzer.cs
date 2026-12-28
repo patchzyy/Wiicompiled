@@ -106,6 +106,16 @@ public static class GuestAbiInterproceduralAnalyzer
         var visible = new Dictionary<uint, GuestAbiContract>(contracts);
         foreach (var (address, contract) in externalContracts) visible[address] = contract;
 
+        // recursive calls can circulate speculative arguments forever. settle definite
+        // writes first, then grow recursive read sets from empty with stable kill masks.
+        var components = BuildComponents(functions, contracts);
+        var recursive = new bool[addresses.Length];
+        foreach (var component in components)
+        {
+            if (component.Count == 1 && !contracts[component[0]].DirectCallTargets.Contains(component[0])) continue;
+            foreach (var address in component) recursive[ordinals[address]] = true;
+        }
+        var solveReads = false;
         var pending = new bool[addresses.Length];
         var nextRound = new bool[addresses.Length];
         Array.Fill(pending, true);
@@ -124,7 +134,7 @@ public static class GuestAbiInterproceduralAnalyzer
             Parallel.For(0, worklistCount, parallelOptions, position =>
             {
                 var ordinal = worklist[position];
-                var next = GuestAbiContractAnalyzer.Analyze(Body(ordinal), visible);
+                var next = GuestAbiContractAnalyzer.Analyze(Body(ordinal), visible, solveReads || !recursive[ordinal]);
                 roundResults[position] = Equivalent(current[ordinal], next) ? null : next;
             });
 
@@ -146,12 +156,18 @@ public static class GuestAbiInterproceduralAnalyzer
                 foreach (var caller in callerList) nextRound[caller] = true;
             }
 
-            if (!updated) break;
+            if (!updated)
+            {
+                if (solveReads) break;
+                solveReads = true;
+                recursive.CopyTo(pending, 0);
+                continue;
+            }
 
             (pending, nextRound) = (nextRound, pending);
         }
 
-        return new GuestAbiInterproceduralResult(contracts, BuildComponents(functions, contracts));
+        return new GuestAbiInterproceduralResult(contracts, components);
     }
 
     /// <summary>
