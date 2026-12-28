@@ -291,6 +291,12 @@ extern "C" void OSSetAlarm_HLE_801a0870(CpuContext* ctx)
         now = PPC_ReadTimeBase();
     }
 
+    // RFL splits its in-memory RFL_DB.dat CRC16 check into 5 KB chunks separated by 19 ms alarms.
+    if (handler == MKW_GADDR(800C7C40)) {
+        tickHi = 0;
+        tickLo = 0;
+    }
+
     const uint64_t offset = (static_cast<uint64_t>(tickHi) << 32) | tickLo;
     const uint64_t fireTime = now + offset;
 
