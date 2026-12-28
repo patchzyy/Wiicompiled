@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using Translator.Core.Disassembly;
+using Translator.Core.Ir;
+using Translator.Core.Lifting;
 using Translator.Core.Loading;
 using Translator.Core.Mods;
 using Xunit;
@@ -423,9 +425,232 @@ public class LrRelativeContinuationTests
         Assert.Empty(ContinuationPlanner.DiscoverLrRelativeIndirectJumpOffsets(instructions));
     }
 
+    [Fact]
+    public void FindLrMatchingBctrReturns_DetectsDirectMflrMtctrBctrAndLiftsToReturn()
+    {
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x7D8903A6u, // +04: mtctr r12
+            0x4E800420u);// +08: bctr
+
+        var matches = ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u);
+        Assert.Equal(new uint[] { 0x81800008u }, matches.ToArray());
+
+        var lifted = new PpcLifter().Lift(instructions, functionEntryPoint: 0x81800000u);
+        var bctrIr = lifted.Single(l => l.Origin.Address == 0x81800008u).Ir;
+        Assert.Contains(bctrIr, ir => ir is IrReturn);
+        Assert.DoesNotContain(bctrIr, ir => ir is IrIndirectJump);
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_DetectsAdjustedMflrMtlrMtctrBctrAndLiftsToReturn()
+    {
+        // Pattern used by Pulsar/MKWDX Kamek kmBranch hooks (e.g. rr_kamek_81801284):
+        // mflr r12; addi r12, r12, 0xA4; mtlr r12; mtctr r12; bctr
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x398C00A4u, // +04: addi r12, r12, 0xA4
+            0x7D8803A6u, // +08: mtlr r12
+            0x7D8903A6u, // +0C: mtctr r12
+            0x4E800420u);// +10: bctr
+
+        var matches = ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u, allowAdjusted: true);
+        Assert.Equal(new uint[] { 0x81800010u }, matches.ToArray());
+
+        var lifted = new PpcLifter().Lift(instructions, functionEntryPoint: 0x81800000u, allowAdjustedReturns: true);
+        var bctrIr = lifted.Single(l => l.Origin.Address == 0x81800010u).Ir;
+        Assert.Contains(bctrIr, ir => ir is IrReturn);
+        Assert.DoesNotContain(bctrIr, ir => ir is IrIndirectJump);
+
+        // other callers would resume at the wrong place
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_IgnoresAdjustedBctrWithoutMatchingMtlr()
+    {
+        // CTR is LR + 0x20, while LR remains LR + 0: CTR != LR so keep indirect jump.
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x398C0020u, // +04: addi r12, r12, 0x20
+            0x7D8903A6u, // +08: mtctr r12
+            0x4E800420u);// +0C: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+
+        var lifted = new PpcLifter().Lift(instructions, functionEntryPoint: 0x81800000u);
+        var bctrIr = lifted.Single(l => l.Origin.Address == 0x8180000Cu).Ir;
+        Assert.Contains(bctrIr, ir => ir is IrIndirectJump);
+        Assert.DoesNotContain(bctrIr, ir => ir is IrReturn);
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_IgnoresConstantAddressMtlrMtctrBctr()
+    {
+        // Trampoline loading a constant address into both LR and CTR is NOT an entry-LR return.
+        var instructions = Disassemble(
+            0x3C60801Au, // +00: lis r3, 0x801A
+            0x6063B8C0u, // +04: ori r3, r3, 0xB8C0
+            0x7C6803A6u, // +08: mtlr r3
+            0x7C6903A6u, // +0C: mtctr r3
+            0x4E800420u);// +10: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+
+        var lifted = new PpcLifter().Lift(instructions, functionEntryPoint: 0x81800000u);
+        var bctrIr = lifted.Single(l => l.Origin.Address == 0x81800010u).Ir;
+        Assert.Contains(bctrIr, ir => ir is IrIndirectJump);
+        Assert.DoesNotContain(bctrIr, ir => ir is IrReturn);
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsSharedBctrWhenAnyPathHasNonLrCtr()
+    {
+        // One arm puts entry LR into CTR, the other puts unknown r4 into CTR, joining at bctr.
+        var instructions = Disassemble(
+            0x2C030000u, // +00: cmpwi r3, 0
+            0x41820010u, // +04: beq +0x14
+            0x7D8802A6u, // +08: mflr r12
+            0x7D8903A6u, // +0C: mtctr r12
+            0x48000008u, // +10: b +0x18
+            0x7C8903A6u, // +14: mtctr r4
+            0x4E800420u);// +18: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsCtrDecrementBranchBeforeBctr()
+    {
+        // bdnz decrements CTR, so CTR no longer equals LR at the final bctr.
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x7D8903A6u, // +04: mtctr r12
+            0x42000004u, // +08: bdnz +0x0C
+            0x4E800420u);// +0C: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsOverlappingByteStoreBeforeStackReload()
+    {
+        // stb overwrites one byte of the saved LR word, so reloading it cannot preserve LR.
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x91810008u, // +04: stw r12, 8(r1)
+            0x98610008u, // +08: stb r3, 8(r1)
+            0x81810008u, // +0C: lwz r12, 8(r1)
+            0x7D8903A6u, // +10: mtctr r12
+            0x4E800420u);// +14: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsUpdateFormLoadModifyingLrBaseRegister()
+    {
+        // lwzu updates base register r12 to LR+4, so mtctr r12 no longer matches entry LR.
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x846C0004u, // +04: lwzu r3, 4(r12)
+            0x7D8903A6u, // +08: mtctr r12
+            0x4E800420u);// +0C: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
+    [Theory]
+    [InlineData(0x7D4364AAu)] // lswi r10, r3, 12
+    [InlineData(0x7D43242Au)] // lswx r10, r3, r4
+    [InlineData(0xE42C0008u)] // psq_lu f1, 8(r12)
+    [InlineData(0xF42C0008u)] // psq_stu f1, 8(r12)
+    [InlineData(0x102C184Cu)] // psq_lux f1, r12, r3
+    [InlineData(0x102C184Eu)] // psq_stux f1, r12, r3
+    public void FindLrMatchingBctrReturns_RejectsImplicitWritesToTheLrCopy(uint clobber)
+    {
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            clobber,     // +04: writes r12
+            0x7D8903A6u, // +08: mtctr r12
+            0x4E800420u);// +0C: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsSlotRewrittenThroughStackPointerAlias()
+    {
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x7C2B0B78u, // +04: mr r11, r1
+            0x91810008u, // +08: stw r12, 8(r1)
+            0x906B0008u, // +0C: stw r3, 8(r11)
+            0x81810008u, // +10: lwz r12, 8(r1)
+            0x7D8903A6u, // +14: mtctr r12
+            0x4E800420u);// +18: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_AcceptsLrRestoredFromTheFrame()
+    {
+        // lr and ctr both come from the same reload, so they match whatever the slot holds
+        var instructions = Disassemble(
+            0x7C0802A6u, // +00: mflr r0
+            0x9421FFF0u, // +04: stwu r1, -16(r1)
+            0x90010014u, // +08: stw r0, 20(r1)
+            0x48000101u, // +0C: bl +0x100
+            0x80010014u, // +10: lwz r0, 20(r1)
+            0x7C0803A6u, // +14: mtlr r0
+            0x38210010u, // +18: addi r1, r1, 16
+            0x7D8802A6u, // +1C: mflr r12
+            0x398C0008u, // +20: addi r12, r12, 8
+            0x7D8803A6u, // +24: mtlr r12
+            0x7D8903A6u, // +28: mtctr r12
+            0x4E800420u);// +2C: bctr
+
+        Assert.Equal(
+            new uint[] { 0x8180002Cu },
+            ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u, allowAdjusted: true).ToArray());
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsReloadShiftedOntoTheEntryLr()
+    {
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x91810008u, // +04: stw r12, 8(r1)
+            0x81610008u, // +08: lwz r11, 8(r1)
+            0x396B8000u, // +0C: addi r11, r11, -32768
+            0x396B8000u, // +10: addi r11, r11, -32768
+            0x396B8000u, // +14: addi r11, r11, -32768
+            0x396B8000u, // +18: addi r11, r11, -32768
+            0x396B8000u, // +1C: addi r11, r11, -32768
+            0x396B8000u, // +20: addi r11, r11, -32768
+            0x7D6903A6u, // +24: mtctr r11
+            0x4E800420u);// +28: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u, allowAdjusted: true));
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsLinkedBranchIntoTheBctr()
+    {
+        var instructions = Disassemble(
+            0x7FE802A6u, // +00: mflr r31
+            0x4182000Du, // +04: beql +0x10
+            0x7FE803A6u, // +08: mtlr r31
+            0x7FE903A6u, // +0C: mtctr r31
+            0x4E800420u);// +10: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
     private static uint AddiR31(int offset) => 0x3BFF0000u | (uint)(offset & 0xFFFF);
 
-    private static int[] DiscoverOffsets(params uint[] words)
+    private static IReadOnlyList<PpcInstruction> Disassemble(params uint[] words)
     {
         const uint entry = 0x81800000u;
         var memory = new byte[words.Length * 4];
@@ -437,11 +662,13 @@ public class LrRelativeContinuationTests
         var range = AddressRange.FromStartAndSize(entry, (uint)memory.Length);
         var image = new ProgramImage(memory, range, range, default, "lr-continuation-test", entry);
         using var disassembler = new PpcDisassembler();
-        // Use the production reachable-instruction traversal and ordering,
-        // rather than handing the planner an artificial execution trace.
-        var instructions = disassembler.DisassembleFunction(
+        return disassembler.DisassembleFunction(
             image, entry, maxInstructions: words.Length + 1, maxBytes: memory.Length);
+    }
 
+    private static int[] DiscoverOffsets(params uint[] words)
+    {
+        var instructions = Disassemble(words);
         return ContinuationPlanner.DiscoverLrRelativeIndirectJumpOffsets(instructions)
             .Distinct().OrderBy(offset => offset).ToArray();
     }
