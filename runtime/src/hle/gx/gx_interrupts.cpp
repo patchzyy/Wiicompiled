@@ -8,7 +8,6 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
-#include <optional>
 #include <utility>
 #include <vector>
 
@@ -16,6 +15,7 @@ namespace {
 
 constexpr uint32_t kInterruptHandlerTable = 0x80003040u;
 constexpr uint32_t kCurrentContext = 0x800000D4u;
+constexpr uint32_t kCpInterrupt = 0x11u;
 constexpr uint32_t kTokenInterrupt = 0x12u;
 constexpr uint32_t kFinishInterrupt = 0x13u;
 
@@ -25,16 +25,23 @@ constexpr uint32_t kCpRegs = 0x80001100u;
 constexpr uint32_t kPeRegs = 0x80001200u;
 constexpr uint32_t kMemRegs = 0x80001300u;
 constexpr uint32_t kCpStatus = kCpRegs;
+constexpr uint32_t kCpControl = kCpRegs + 0x02u;
+constexpr uint32_t kCpBreakPoint = kCpRegs + 0x3Cu;
 constexpr uint32_t kPeToken = kPeRegs + 0x0Eu;
 constexpr uint16_t kCpIdle = 0x000Cu;
+constexpr uint16_t kCpAtBreakPoint = 0x0010u;
+constexpr uint16_t kCpBreakPointEnabled = 0x0022u; // stop there and interrupt
 
-// a token, or nothing for the end of a draw
-using Event = std::optional<uint16_t>;
+struct Event {
+    uint32_t interrupt;
+    uint16_t value = 0; // the token, or which break point was reached
+};
 
 std::mutex g_mutex;
 std::vector<Event> g_events;
 std::atomic<bool> g_pending{false};
 std::atomic<uint16_t> g_lastToken{0};
+uint16_t g_breakPoint = 0; // guest thread only
 void (*g_publish)() = nullptr;
 
 void Post(Event event) {
@@ -49,18 +56,30 @@ std::vector<Event> TakeEvents() {
     return std::exchange(g_events, {});
 }
 
-void RunHandler(CpuContext* cpu, Event event) {
-    const uint32_t interrupt = event ? kTokenInterrupt : kFinishInterrupt;
-    const uint32_t handler = Memory::Read32(kInterruptHandlerTable + interrupt * 4u);
-    if (event) {
-        Memory::Write16(kPeToken, *event);
+// the game may have disabled or moved the break point since
+bool IsBreakPointCurrent(uint16_t id) {
+    return id == g_breakPoint &&
+           (Memory::Read16(kCpControl) & kCpBreakPointEnabled) == kCpBreakPointEnabled;
+}
+
+void RunHandler(CpuContext* cpu, const Event& event) {
+    const uint32_t handler = Memory::Read32(kInterruptHandlerTable + event.interrupt * 4u);
+    const bool breakPoint = event.interrupt == kCpInterrupt;
+    if (event.interrupt == kTokenInterrupt) {
+        Memory::Write16(kPeToken, event.value);
     }
-    if (handler == 0) {
+    if (handler == 0 || (breakPoint && !IsBreakPointCurrent(event.value))) {
         return;
     }
-    cpu->gpr[3] = interrupt;
+    if (breakPoint) {
+        Memory::Write16(kCpStatus, kCpIdle | kCpAtBreakPoint);
+    }
+    cpu->gpr[3] = event.interrupt;
     cpu->gpr[4] = Memory::Read32(kCurrentContext);
     InvokeIndirectCpu(handler, cpu);
+    if (breakPoint) {
+        Memory::Write16(kCpStatus, kCpIdle);
+    }
 }
 
 } // namespace
@@ -75,12 +94,23 @@ void Init(void (*publish)()) {
     Memory::TryWrite32(GUEST_ADDRESS(__cpReg), kCpRegs);
     Memory::TryWrite32(GUEST_ADDRESS(__peReg), kPeRegs);
     Memory::TryWrite32(GUEST_ADDRESS(__memReg), kMemRegs);
-    GXSetDrawDoneCallback([] { Post(std::nullopt); });
+    GXSetDrawDoneCallback([] { Post({kFinishInterrupt}); });
 }
 
 void PostToken(uint16_t token) {
     g_lastToken.store(token, std::memory_order_release);
-    Post(token);
+    Post({kTokenInterrupt, token});
+}
+
+uint16_t ArmBreakPoint(uint32_t address, uint16_t control) {
+    Memory::Write16(kCpBreakPoint, static_cast<uint16_t>(address));
+    Memory::Write16(kCpBreakPoint + 2u, static_cast<uint16_t>((address >> 16) & 0x3FFFu));
+    Memory::Write16(kCpControl, control);
+    return ++g_breakPoint;
+}
+
+void ReachBreakPoint(uint16_t id) {
+    Post({kCpInterrupt, id});
 }
 
 uint16_t LastToken() {
@@ -93,7 +123,7 @@ bool Process(CpuContext* cpu) {
     if (!g_pending.load(std::memory_order_acquire)) {
         return false;
     }
-    for (const Event event : TakeEvents()) {
+    for (const Event& event : TakeEvents()) {
         RunHandler(cpu, event);
     }
     return true;
@@ -102,12 +132,12 @@ bool Process(CpuContext* cpu) {
 void FinishDraw() {
     GuestInterruptCallbackContext interrupt;
     bool finished = false;
-    for (const Event event : TakeEvents()) {
+    for (const Event& event : TakeEvents()) {
         RunHandler(interrupt.get(), event);
-        finished |= !event;
+        finished |= event.interrupt == kFinishInterrupt;
     }
     if (!finished) {
-        RunHandler(interrupt.get(), std::nullopt);
+        RunHandler(interrupt.get(), {kFinishInterrupt});
     }
 }
 

@@ -1,6 +1,6 @@
 #include "memory.h"
 #include "guest_interrupt_context.h"
-#include "hle/os/os_interrupt.h"
+#include "hle/os/guest_interrupt_scope.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "audio_backend.h"
@@ -57,17 +57,8 @@ void RefreshDmaCallbackLocked() {
     if (IsGuestSymbolKnown(stack)) Memory::TryRead32(stack, g_ai.callback.stack);
 }
 
-struct AudioInterruptScope {
-    const int32_t level = OS__DisableInterrupts();
-    AudioInterruptScope() { OS_HLE_BeginDeferredGuestCallbacks(); }
-    ~AudioInterruptScope() {
-        OS_HLE_EndDeferredGuestCallbacks();
-        OS__RestoreInterrupts(level);
-    }
-};
-
 void InvokeAudioInterrupt(uint32_t callback, uint32_t stack, uint32_t task) {
-    AudioInterruptScope scope;
+    GuestInterruptScope scope;
     GuestInterruptCallbackContext interrupt;
     GuestOSInterruptContext context(interrupt.get());
     if (stack) interrupt.get()->gpr[1] = stack - 8;

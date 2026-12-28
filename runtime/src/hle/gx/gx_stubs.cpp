@@ -1,5 +1,6 @@
 #include "gx_internal.h"
 #include "gx_interrupts.h"
+#include "hle/os/guest_interrupt_scope.h"
 #include "runtime_log.h"
 #include "hle_stubs.h"
 
@@ -37,6 +38,22 @@ extern "C" uint32_t GX__ReadDrawSync() {
 }
 PPC_NATIVE_OVERRIDE(GXReadDrawSync, GX__ReadDrawSync, uint32_t, (), ());
 
+extern "C" void GX__EnableBreakPt(uint32_t address) {
+    const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
+    if (!gd) return;
+    // enable fifo reads, breakpoint detection and its interrupt.
+    const uint32_t control = Memory::Read32(gd + 8) | 0x23u;
+    Memory::Write32(gd + 8, control);
+    const uint16_t id = GxInterrupts::ArmBreakPoint(address, static_cast<uint16_t>(control));
+    // the host submits commands directly, so mark the current end of the queue.
+    GxWorker::Run([id] {
+        AuroraGXSync();
+        GxInterrupts::ReachBreakPoint(id);
+    });
+    GxWorker::Kick();
+}
+PPC_NATIVE_OVERRIDE_VOID(GXEnableBreakPt, GX__EnableBreakPt, (uint32_t address), (address));
+
 extern "C" void GX__DrawDone() {
     VI_HLE_NoteDrawThread();
     ServiceDeferredTimingDuringGxWork();
@@ -52,6 +69,7 @@ extern "C" void GX__DrawDone() {
         PerfStats::WaitScope wait{PerfStats::WaitSite::GXDrawDone};
         GXDrawDone();
     }
+    GuestInterruptScope interrupt;
     GxInterrupts::FinishDraw();
     try { Memory::Write8(kGxDrawDoneFlagAddr, 1); } catch (...) {}
 }

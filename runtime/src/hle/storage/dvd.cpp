@@ -14,7 +14,7 @@
 // RAM: the game brackets them with DCInvalidateRange (not a flush), so the GX
 // layer's caches must be notified explicitly that these bytes changed.
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
-#include "hle/os/os_interrupt.h"
+#include "hle/os/guest_interrupt_scope.h"
 #include "hle/storage/riivolution.h"
 #include "ppc_runtime.h"
 #include "recomp_mod_loader.h"
@@ -261,14 +261,7 @@ static std::deque<PendingRead> g_pendingReads;
 
 // runs like the drive interrupt: masked, and without switching threads under the interrupted code.
 static bool RunReadCallbacks(size_t count) {
-    struct InterruptScope {
-        const int32_t level = OS__DisableInterrupts();
-        InterruptScope() { OS_HLE_BeginDeferredGuestCallbacks(); }
-        ~InterruptScope() {
-            OS_HLE_EndDeferredGuestCallbacks();
-            OS__RestoreInterrupts(level);
-        }
-    } scope;
+    GuestInterruptScope scope;
 
     bool delivered = false;
     for (; count > 0 && !g_pendingReads.empty(); --count) {

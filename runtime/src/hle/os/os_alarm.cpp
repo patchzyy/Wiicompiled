@@ -16,7 +16,7 @@
 #include "hle/net/network.h"
 #include "game_info.h"
 #include "os_internal.h"
-#include "os_interrupt.h"
+#include "guest_interrupt_scope.h"
 #include "fiber_manager.h"
 #include "guest_function_imports.h"
 
@@ -281,7 +281,7 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
     }
 
     {
-        SchedulerDisableScope scheduler;
+        GuestInterruptScope interrupt;
         handledAny |= GxInterrupts::Process(cpu);
     }
 
