@@ -17,11 +17,13 @@ public sealed partial class PpcLifter
         IReadOnlyList<PpcInstruction> instructions,
         bool allowUnsupported = false,
         uint? functionEntryPoint = null,
-        IReadOnlySet<uint>? knownFunctionEntryPoints = null)
+        IReadOnlySet<uint>? knownFunctionEntryPoints = null,
+        bool allowAdjustedReturns = false)
     {
         var validAddresses = new HashSet<uint>(instructions.Select(i => i.Address));
         var instructionsByAddress = instructions.ToDictionary(i => i.Address);
-        var lrMatchingBctrReturns = ContinuationPlanner.FindLrMatchingBctrReturns(instructions, functionEntryPoint);
+        var lrMatchingBctrReturns = ContinuationPlanner.FindLrMatchingBctrReturns(
+            instructions, functionEntryPoint, allowAdjustedReturns);
         var result = new List<LiftedInstruction>(instructions.Count);
         foreach (var ins in instructions)
         {

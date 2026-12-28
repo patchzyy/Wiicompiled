@@ -292,7 +292,8 @@ public sealed class FunctionTranslator
             instructions,
             options.AllowUnsupportedInstructions,
             entryPoint,
-            options.KnownFunctionEntryPoints);
+            options.KnownFunctionEntryPoints,
+            allowAdjustedReturns: options.LrContinuationCallTargets?.Contains(entryPoint) == true);
         if (metrics is not null)
         {
             var unsupported = 0;

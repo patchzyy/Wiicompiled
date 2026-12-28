@@ -320,7 +320,7 @@ public static class ContinuationPlanner
                 }
             },
             onStateCapExceeded: onStateCapExceeded,
-            distinctReloads: false);
+            strict: false);
 
         return offsets;
     }
@@ -333,10 +333,13 @@ public static class ContinuationPlanner
     /// the function's entry LR, e.g. <c>mflr r12; [addi r12, r12, N; mtlr r12;] mtctr r12; bctr</c>).
     /// Because CTR == LR on every reaching path, such a <c>bctr</c> is semantically identical
     /// to <c>blr</c> and can lower to a function return instead of an indirect jump.
+    /// Returns to an adjusted LR only count with <paramref name="allowAdjusted"/>, since the
+    /// caller has to check where it resumes.
     /// </summary>
     public static IReadOnlySet<uint> FindLrMatchingBctrReturns(
         IReadOnlyList<PpcInstruction> instructions,
-        uint? entryPoint = null)
+        uint? entryPoint = null,
+        bool allowAdjusted = false)
     {
         if (instructions.Count == 0)
         {
@@ -388,14 +391,15 @@ public static class ContinuationPlanner
                 reached.Add(instruction.Address);
                 if (!state.CtrOffset.HasValue ||
                     !state.LrReturnOffset.HasValue ||
-                    state.CtrOffset.Value != state.LrReturnOffset.Value)
+                    state.CtrOffset.Value != state.LrReturnOffset.Value ||
+                    (!allowAdjusted && (short)state.LrReturnOffset.Value != 0))
                 {
                     disqualified.Add(instruction.Address);
                 }
             },
             onReturn: null,
             onStateCapExceeded: () => truncated = true,
-            distinctReloads: true);
+            strict: true);
 
         if (truncated || reached.Count == 0)
         {
@@ -406,13 +410,17 @@ public static class ContinuationPlanner
         return reached.Count == 0 ? EmptyAddressSet : reached;
     }
 
+    // strict tracks where a value came from in the upper half of its offset: 0 is the entry lr,
+    // n + 1 the stack reload at instruction n.
+    private static int OffsetOrigin(int offset) => unchecked(offset + 0x8000) >> 16;
+
     private static void AnalyzeLrRelativePaths(
         IReadOnlyList<PpcInstruction> instructions,
         uint? entryPoint,
         Action<PpcInstruction, PathState>? onBctr,
         Action<PpcInstruction, PathState>? onReturn,
         Action? onStateCapExceeded,
-        bool distinctReloads)
+        bool strict)
     {
         if (instructions.Count == 0)
         {
@@ -509,7 +517,8 @@ public static class ContinuationPlanner
                         ? nextState.WithSpDelta(unchecked(nextState.SpDelta + imm))
                         : nextState.WithClearedStackOffsets();
                 }
-                nextState = nextState.LrOffsets.TryGetValue(addBase, out var baseOffset)
+                nextState = nextState.LrOffsets.TryGetValue(addBase, out var baseOffset) &&
+                    (!strict || OffsetOrigin(unchecked(baseOffset + imm)) == OffsetOrigin(baseOffset))
                     ? nextState.WithLrOffset(addDest, unchecked(baseOffset + imm))
                     : nextState.WithoutLrOffset(addDest);
             }
@@ -570,10 +579,11 @@ public static class ContinuationPlanner
                 {
                     var targetSlot = nextState.SpDelta + loadDisp;
                     var hasStackOffset = nextState.StackOffsets.TryGetValue(targetSlot, out var offset);
-                    if (distinctReloads)
+                    if (strict)
                     {
                         // a callee or an r1 alias can rewrite the slot, so a reload only equals itself
-                        offset = unchecked((idx + 1) << 16);
+                        hasStackOffset &= idx + 1 < short.MaxValue;
+                        offset = (idx + 1) << 16;
                     }
 
                     if (loadDest == "r1")
@@ -638,6 +648,20 @@ public static class ContinuationPlanner
                     if (register != 1 && register != 2)
                     {
                         nextState = nextState.WithoutLrOffset($"r{register}");
+                    }
+                }
+            }
+
+            if (strict)
+            {
+                nextState = nextState.WithoutLrOffset("r1");
+
+                // a linked branch to a local label is a jump
+                foreach (var target in instruction.IsCall ? instruction.BranchTargets : [])
+                {
+                    if (indexByAddress.TryGetValue(target, out var targetIndex))
+                    {
+                        Enqueue(targetIndex, nextState);
                     }
                 }
             }

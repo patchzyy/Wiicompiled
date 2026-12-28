@@ -454,13 +454,16 @@ public class LrRelativeContinuationTests
             0x7D8903A6u, // +0C: mtctr r12
             0x4E800420u);// +10: bctr
 
-        var matches = ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u);
+        var matches = ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u, allowAdjusted: true);
         Assert.Equal(new uint[] { 0x81800010u }, matches.ToArray());
 
-        var lifted = new PpcLifter().Lift(instructions, functionEntryPoint: 0x81800000u);
+        var lifted = new PpcLifter().Lift(instructions, functionEntryPoint: 0x81800000u, allowAdjustedReturns: true);
         var bctrIr = lifted.Single(l => l.Origin.Address == 0x81800010u).Ir;
         Assert.Contains(bctrIr, ir => ir is IrReturn);
         Assert.DoesNotContain(bctrIr, ir => ir is IrIndirectJump);
+
+        // other callers would resume at the wrong place
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
     }
 
     [Fact]
@@ -610,7 +613,39 @@ public class LrRelativeContinuationTests
 
         Assert.Equal(
             new uint[] { 0x8180002Cu },
-            ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u).ToArray());
+            ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u, allowAdjusted: true).ToArray());
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsReloadShiftedOntoTheEntryLr()
+    {
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x91810008u, // +04: stw r12, 8(r1)
+            0x81610008u, // +08: lwz r11, 8(r1)
+            0x396B8000u, // +0C: addi r11, r11, -32768
+            0x396B8000u, // +10: addi r11, r11, -32768
+            0x396B8000u, // +14: addi r11, r11, -32768
+            0x396B8000u, // +18: addi r11, r11, -32768
+            0x396B8000u, // +1C: addi r11, r11, -32768
+            0x396B8000u, // +20: addi r11, r11, -32768
+            0x7D6903A6u, // +24: mtctr r11
+            0x4E800420u);// +28: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u, allowAdjusted: true));
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsLinkedBranchIntoTheBctr()
+    {
+        var instructions = Disassemble(
+            0x7FE802A6u, // +00: mflr r31
+            0x4182000Du, // +04: beql +0x10
+            0x7FE803A6u, // +08: mtlr r31
+            0x7FE903A6u, // +0C: mtctr r31
+            0x4E800420u);// +10: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
     }
 
     private static uint AddiR31(int offset) => 0x3BFF0000u | (uint)(offset & 0xFFFF);
