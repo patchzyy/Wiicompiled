@@ -113,7 +113,6 @@ int g_displayMode = [] {
     }
     return static_cast<int>(AURORA_DISPLAY_MODE_WINDOWED);
 }();
-bool g_skipUnreadyPipelines = RuntimeConfigFile::SkipUnreadyPipelines(true);
 bool g_vsync = RuntimeConfigFile::Vsync();
 bool g_disableCopyFilter = RuntimeConfigFile::DisableCopyFilter(true);
 bool g_showFps = RuntimeConfigFile::ShowFps(true);
@@ -185,7 +184,7 @@ constexpr uint64_t kStrapTransitionCoverFrames = 60;
 std::atomic_bool g_bootShadersReady = false;
 bool g_bootShaderNotice = false;
 Clock::time_point g_bootShaderWaitStart{};
-constexpr uint32_t kBootShaderNoticeThreshold = 100;
+constexpr uint32_t kBootShaderNoticeThreshold = 10;
 constexpr auto kBootShaderWaitLimit = std::chrono::minutes(3);
 
 constexpr std::array<ResolutionItem, 8> kResolutions = {{
@@ -1173,11 +1172,6 @@ void DrawGraphicsSettings() {
         aurora_set_disable_copy_filter(g_disableCopyFilter);
         RuntimeConfigFile::SetDisableCopyFilter(g_disableCopyFilter);
     }
-    if (ImGui::Checkbox("Skip draws while shaders compile", &g_skipUnreadyPipelines)) {
-        GX_SYNC_INLINE();
-        aurora_set_skip_unready_pipelines(g_skipUnreadyPipelines);
-        RuntimeConfigFile::SetSkipUnreadyPipelines(g_skipUnreadyPipelines);
-    }
     if (ImGui::Checkbox("VSync", &g_vsync)) {
         aurora_enable_vsync(g_vsync);
         RuntimeConfigFile::SetVsync(g_vsync);
@@ -1650,7 +1644,7 @@ void DrawFpsOverlay(float menuHeight) {
 }
 
 void DrawShaderCompilationStatus(float menuHeight) {
-    const uint32_t queuedPipelines = aurora_get_queued_pipeline_count();
+    const uint32_t queuedPipelines = aurora_get_queued_uber_pipeline_count();
     if (queuedPipelines == 0) {
         return;
     }
@@ -1706,7 +1700,7 @@ void DrawStartupScreen() {
             ImGui::SetWindowFontScale(0.9f);
             char line[96];
             std::snprintf(line, sizeof(line), "Compiling shaders, please hold on: %u remaining",
-                          aurora_get_queued_pipeline_count());
+                          aurora_get_queued_uber_pipeline_count());
             const float lineX = std::max(0.0f, (viewport->Size.x - ImGui::CalcTextSize(line).x) * 0.5f);
             ImGui::SetCursorPos(ImVec2(lineX, startY + titleSize.y * 1.8f));
             ImGui::TextUnformatted(line);
@@ -1731,7 +1725,8 @@ void UpdateBootShaderState() {
     if (g_bootShaderWaitStart == Clock::time_point{}) {
         g_bootShaderWaitStart = now;
     }
-    const uint32_t queued = aurora_get_queued_pipeline_count();
+    // these can draw anything, so the rest can compile while the game runs
+    const uint32_t queued = aurora_get_queued_uber_pipeline_count();
     g_bootShaderNotice |= queued > kBootShaderNoticeThreshold;
     if (queued == 0 || now - g_bootShaderWaitStart > kBootShaderWaitLimit) {
         g_bootShadersReady.store(true, std::memory_order_release);
@@ -1950,7 +1945,6 @@ void InitializeRuntimeSettings() noexcept {
     aurora_set_display_mode(static_cast<AuroraDisplayMode>(g_displayMode));
     g_displayMode = static_cast<int>(aurora_get_display_mode());
     aurora_set_disable_copy_filter(g_disableCopyFilter);
-    aurora_set_skip_unready_pipelines(g_skipUnreadyPipelines);
     VI_HLE_SetLateTickStart(g_lateTickStart);
     aurora_set_vblank_paced_presents(g_vblankPacedPresents);
     g_strapInputAccepted.store(!g_gameHooks.endsStartupScreen, std::memory_order_relaxed);

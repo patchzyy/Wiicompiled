@@ -1822,8 +1822,20 @@ int RuntimeMain(int argc, char** argv) {
             SteamInputLayout::Initialize(RuntimeConfigFile::SteamInputOverrideEnabled(),
                                          RuntimeConfigFile::SteamInputAppId());
         }
-        if (unattended) {
-            aurora_set_skip_unready_pipelines(false);
+        // for checking the ubershader against the real shaders. unattended runs have to be repeatable, so
+        // they wait for the real ones.
+        const char* shaderModeEnv = std::getenv("WIICOMPILED_SHADER_MODE");
+        std::string_view shaderMode = shaderModeEnv ? shaderModeEnv : "";
+        if (shaderMode != "exact" && shaderMode != "uber" && shaderMode != "auto") {
+            if (shaderModeEnv) {
+                RT_LOG(RT_TAG_CONFIG) << "WIICOMPILED_SHADER_MODE is exact, uber or auto, not " << shaderMode << std::endl;
+            }
+            shaderMode = unattended ? "exact" : "auto";
+        }
+        if (shaderMode == "exact") {
+            aurora_set_shader_mode(AURORA_SHADER_MODE_EXACT);
+        } else if (shaderMode == "uber") {
+            aurora_set_shader_mode(AURORA_SHADER_MODE_UBER);
         }
         RT_LOG(RT_TAG_CONFIG) << "video.widescreen=" << (configWidescreen ? "true" : "false")
                   << " force_aspect=" << (forceAspect ? "true" : "false")

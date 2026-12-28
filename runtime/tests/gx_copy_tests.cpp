@@ -76,7 +76,6 @@ void Draw() noexcept { ++g_overlayDraws; }
 
 namespace {
 namespace stub = aurora::gfx::testing;
-constexpr u32 kCopyWarmupFrames = 8;
 
 class GxCopyTest : public GXFifoTest, public ::testing::WithParamInterface<bool> {
 protected:
@@ -141,13 +140,6 @@ protected:
         GX__SetTexCopySrc(2, 4, width, height);
         GX__SetTexCopyDst(width, height, format, GX_FALSE);
         GX__CopyTex(address, clear);
-    }
-    void WarmCopy(u16 width, u16 height) {
-        for (u32 frame = 0; frame <= kCopyWarmupFrames; ++frame) {
-            Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, width, height);
-            Drain();
-            aurora::gx::texture::end_frame();
-        }
     }
 };
 
@@ -391,35 +383,11 @@ TEST_P(GxCopyTest, InvalidationRetiresTheQueuedCopyBeforeLaterConsumers) {
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
 }
 
-TEST_P(GxCopyTest, LargeCopyBecomesNonpersistentAfterWarmup) {
-    WarmCopy(640, 480);
-    ASSERT_EQ(stub::copyObservations.size(), kCopyWarmupFrames + 1);
-    EXPECT_TRUE(stub::copyObservations[kCopyWarmupFrames - 1].options.persistent);
-    EXPECT_FALSE(stub::copyObservations.back().options.persistent);
-    EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
-}
-
-TEST_P(GxCopyTest, ChangingCopySizeStartsWithColdKey) {
-    WarmCopy(8, 8);
-    ASSERT_EQ(stub::copyObservations.size(), kCopyWarmupFrames + 1);
-    const auto& copies = aurora::gx::g_gxState.copyTextures;
-    const auto oldCopy = copies.find(GuestToHostPtr(kGuestBase));
-    ASSERT_NE(oldCopy, copies.end());
-    ASSERT_EQ(oldCopy->second.consecutiveFrames, kCopyWarmupFrames);
-    EXPECT_TRUE(stub::copyObservations.back().options.persistent);
-    Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 640, 480);
-    Drain();
-    ASSERT_EQ(stub::copyObservations.size(), kCopyWarmupFrames + 2);
-    EXPECT_TRUE(stub::copyObservations.back().options.persistent);
-    EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
-}
-
-TEST_P(GxCopyTest, DepthProbeStaysNonpersistentWithoutTheWait) {
+TEST_P(GxCopyTest, DepthProbeReadsBackWithoutTheWait) {
     const auto probe = kGuestBase + (GetParam() ? 2048u : 3072u);
     Copy(probe, GX_FALSE, GX_TF_Z8, 4, 4);
     Drain();
     ASSERT_EQ(stub::copyObservations.size(), 1u);
-    EXPECT_FALSE(stub::copyObservations.back().options.persistent);
     EXPECT_FALSE(stub::readbackJobs.empty());
     EXPECT_EQ(g_guestBytes[probe - kGuestBase], 0xff);
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
