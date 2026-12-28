@@ -160,7 +160,11 @@ public static class GuestAbiContractAnalyzer
         var readBeforeWrite = RegisterSet.Empty;
         var possibleWrites = RegisterSet.Empty;
         var directTargets = new SortedSet<uint>();
-        var boundaryFlags = GuestCallBoundaryFlags.None;
+        // these exchange the whole register file and control flow with another frame
+        var boundaryFlags = GuestTargetParser.TryParseAddress(function.EntryLabel, out var entry) &&
+                            GuestJumps.Current.Contains(entry)
+            ? GuestCallBoundaryFlags.RequiresCompleteContext
+            : GuestCallBoundaryFlags.None;
         for (var index = 0; index < blockCount; ++index)
         {
             var written = definiteIn[index];

@@ -25,11 +25,21 @@ std::unordered_map<uint32_t, GuestFiber> GuestFiberManager::s_fibers;
 std::unordered_map<uint32_t, uint64_t> GuestFiberManager::s_threadGenerations;
 uint64_t GuestFiberManager::s_nextThreadGeneration = 1;
 std::vector<void*> GuestFiberManager::s_fibersPendingDelete;
+std::unordered_map<void*, GuestFiberManager::ThreadStack> GuestFiberManager::s_threadStacks;
+std::atomic<void (*)(void*)> GuestFiberManager::s_stackRetired{nullptr};
 void* GuestFiberManager::s_schedulerFiber = nullptr;
 uint32_t GuestFiberManager::s_currentGuestThread = 0;
 bool GuestFiberManager::s_initialized = false;
 
 namespace {
+// The host stack models only translated host calls; the guest stack is separate
+// and starts at the guest SP. 64 KiB is too small for deep
+// translated/HLE call chains (notably NW4R's sound worker), and on macOS
+// it can exhaust the guarded coroutine stack as unrelated host work (such
+// as a window resize) adds a little more nesting. Keep enough headroom for
+// those chains while the guest stack remains separately bounded.
+constexpr size_t kHostStackSize = 1024 * 1024;
+
 void SwitchKeepingAmbientContext(void* target) {
     CpuContext* const ambient = TryGetCpuContext();
     const uint32_t fpControl = MkwGetHostFpControl();
@@ -232,11 +242,19 @@ void GuestFiberManager::Shutdown() {
 
     for (auto& [addr, fiber] : s_fibers) {
         if (fiber.fiber && !fiber.isSchedulerFiber) {
-            HostContext::Destroy(fiber.fiber);
+            RetireStacks(fiber.fiber);
             fiber.fiber = nullptr;
         }
     }
     s_fibers.clear();
+    // Only the scheduler's are left, and one of them runs this. Its home is the host thread's own
+    // stack, which is never ours to free.
+    for (const auto& [stack, info] : s_threadStacks) {
+        if (stack != info.home && !HostContext::IsCurrent(stack)) {
+            RetireStack(stack);
+        }
+    }
+    s_threadStacks.clear();
     s_threadGenerations.clear();
 
     if (s_schedulerFiber) {
@@ -267,11 +285,9 @@ bool GuestFiberManager::CreateGuestFiber(uint32_t guestThreadAddr, uint32_t entr
         // Delete the old fiber if it exists and is not the scheduler fiber
         if (existingIt->second.fiber && !existingIt->second.isSchedulerFiber) {
             if (HostContext::IsCurrent(existingIt->second.fiber)) {
-                s_fibersPendingDelete.push_back(existingIt->second.fiber);
                 s_currentGuestThread = 0;
-            } else {
-                HostContext::Destroy(existingIt->second.fiber);
             }
+            RetireStacks(existingIt->second.fiber);
         }
         s_fibers.erase(existingIt);
     }
@@ -291,13 +307,6 @@ bool GuestFiberManager::CreateGuestFiber(uint32_t guestThreadAddr, uint32_t entr
     gf.cpuContext.pc = entryPoint;
     gf.cpuContext.srr0 = entryPoint;
     
-    // The host stack models only translated host calls; the guest stack starts
-    // at stackBase in the CPU context above. 64 KiB is too small for deep
-    // translated/HLE call chains (notably NW4R's sound worker), and on macOS
-    // it can exhaust the guarded coroutine stack as unrelated host work (such
-    // as a window resize) adds a little more nesting. Keep enough headroom for
-    // those chains while the guest stack remains separately bounded.
-    constexpr size_t kHostStackSize = 1024 * 1024;
     gf.fiber = HostContext::Create(kHostStackSize, FiberProc,
                                    reinterpret_cast<void*>(static_cast<uintptr_t>(guestThreadAddr)));
     
@@ -360,11 +369,7 @@ void GuestFiberManager::ExitGuestThread(uint32_t guestThreadAddr, ThreadState fi
     }
     
     if (it->second.fiber && !it->second.isSchedulerFiber) {
-        if (HostContext::IsCurrent(it->second.fiber)) {
-            s_fibersPendingDelete.push_back(it->second.fiber);
-        } else {
-            HostContext::Destroy(it->second.fiber);
-        }
+        RetireStacks(it->second.fiber);
         it->second.fiber = nullptr;
     }
 }
@@ -537,6 +542,112 @@ void GuestFiberManager::SwitchToScheduler() {
     s_currentGuestThread = previousThread;
     OS__RestoreInterrupts(interruptsEnabledAtSwitch ? 1 : 0);
     PurgePendingFibers();
+}
+
+void* GuestFiberManager::CurrentStackLocked() {
+    if (HostContext::IsCurrent(s_schedulerFiber)) {
+        return s_schedulerFiber;
+    }
+    for (const auto& [addr, fiber] : s_fibers) {
+        if (HostContext::IsCurrent(fiber.fiber)) {
+            return fiber.fiber;
+        }
+    }
+    return nullptr;
+}
+
+void* GuestFiberManager::CurrentStack() {
+    std::lock_guard<std::mutex> lock(s_mutex);
+    return CurrentStackLocked();
+}
+
+void* GuestFiberManager::CreateStack(void (*entry)(void*)) {
+    std::lock_guard<std::mutex> lock(s_mutex);
+    void* const current = CurrentStackLocked();
+    if (!current) {
+        return nullptr;
+    }
+    void* const home = s_threadStacks.try_emplace(current, ThreadStack{current, false}).first->second.home;
+    void* const stack = HostContext::Create(kHostStackSize, entry, nullptr);
+    if (stack) {
+        s_threadStacks[stack] = {home, true};
+    }
+    return stack;
+}
+
+bool GuestFiberManager::SwitchStack(void* target) {
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        void* const current = CurrentStackLocked();
+        const auto from = s_threadStacks.find(current);
+        const auto to = s_threadStacks.find(target);
+        if (from == s_threadStacks.end() || to == s_threadStacks.end() ||
+            !to->second.parked || to->second.home != from->second.home) {
+            return false;
+        }
+        from->second.parked = true;
+        to->second.parked = false;
+
+        // The scheduler resumes a guest thread on the stack it last ran on.
+        for (auto& [addr, fiber] : s_fibers) {
+            if (fiber.fiber == current) {
+                fiber.fiber = target;
+            }
+        }
+        if (s_schedulerFiber == current) {
+            s_schedulerFiber = target;
+        }
+    }
+    HostContext::Switch(target);
+    return true;
+}
+
+void GuestFiberManager::PruneStacks(const std::function<bool(void*)>& keep) {
+    std::lock_guard<std::mutex> lock(s_mutex);
+    const auto current = s_threadStacks.find(CurrentStackLocked());
+    if (current == s_threadStacks.end()) {
+        return;
+    }
+    void* const home = current->second.home;
+    std::erase_if(s_threadStacks, [&](const auto& entry) {
+        const auto& [stack, info] = entry;
+        if (info.home != home || stack == home || !info.parked || keep(stack)) {
+            return false;
+        }
+        RetireStack(stack);
+        return true;
+    });
+}
+
+void GuestFiberManager::OnStackRetired(void (*handler)(void* stack)) {
+    s_stackRetired.store(handler, std::memory_order_release);
+}
+
+void GuestFiberManager::RetireStack(void* stack) {
+    if (const auto handler = s_stackRetired.load(std::memory_order_acquire)) {
+        handler(stack);
+    }
+    if (HostContext::IsCurrent(stack)) {
+        s_fibersPendingDelete.push_back(stack);
+    } else {
+        HostContext::Destroy(stack);
+    }
+}
+
+void GuestFiberManager::RetireStacks(void* stack) {
+    const auto found = s_threadStacks.find(stack);
+    if (found == s_threadStacks.end()) {
+        RetireStack(stack);
+        return;
+    }
+    void* const home = found->second.home;
+    std::erase_if(s_threadStacks, [&](const auto& entry) {
+        if (entry.second.home != home) {
+            return false;
+        }
+        RetireStack(entry.first);
+        return true;
+    });
 }
 
 uint32_t GuestFiberManager::GetCurrentGuestThread() {

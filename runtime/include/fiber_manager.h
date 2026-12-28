@@ -99,6 +99,20 @@ public:
     // May be captured before the default thread is registered as a fiber.
     static uint64_t GetThreadGeneration(uint32_t guestThreadAddr);
 
+    // Extra host stacks for a guest thread that switches stacks by itself. They belong to the
+    // current guest thread and retire with it.
+    // Null on a host thread that runs no guest threads.
+    static void* CurrentStack();
+    static void* CreateStack(void (*entry)(void*));
+    // Parks the current stack and returns once something switches back to it. False when target
+    // is not a parked stack of this guest thread.
+    static bool SwitchStack(void* target);
+    // Frees this guest thread's parked stacks that keep rejects.
+    static void PruneStacks(const std::function<bool(void*)>& keep);
+    // Runs for every guest stack that goes away without unwinding, so nothing keeps pointing into it.
+    // The handler can't call back into this class.
+    static void OnStackRetired(void (*handler)(void* stack));
+
 private:
     // The fiber entry point wrapper
 #if defined(_WIN32)
@@ -108,6 +122,15 @@ private:
 #endif
     // Yield to the scheduler while preserving this host frame's registers and ambient state.
     static void SwitchToScheduler();
+    // These need s_mutex held.
+    static void* CurrentStackLocked();
+    static void RetireStack(void* stack);
+    static void RetireStacks(void* stack);
+
+    struct ThreadStack {
+        void* home; // The stack its guest thread started on
+        bool parked;
+    };
 
     // Internal state
     static std::mutex s_mutex;
@@ -115,6 +138,9 @@ private:
     static std::unordered_map<uint32_t, uint64_t> s_threadGenerations;
     static uint64_t s_nextThreadGeneration;
     static std::vector<void*> s_fibersPendingDelete;
+    // Only guest threads that called CreateStack have entries.
+    static std::unordered_map<void*, ThreadStack> s_threadStacks;
+    static std::atomic<void (*)(void*)> s_stackRetired;
     // The scheduler's own host context. Its opaque handle is supplied by the
     // active HostContext backend, so one field serves every supported host.
     static void* s_schedulerFiber;

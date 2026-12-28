@@ -350,12 +350,13 @@ public sealed partial class CxxLinearCodeGenerator
                 new SortedSet<int>(), new SortedSet<int>(Enumerable.Range(0, 32)),
                 new SortedSet<int>(), new SortedSet<int>()),
             _guestAbiProvider);
+        var guestJumpReturns = FindGuestJumpReturns(func);
         // A resume can jump to any label from any continuation call site. Each
         // label keeps the paired state its CFG predecessors give it, and the
         // dispatch converts the call site's state to that one, the same way a
         // CFG edge into the label would.
         Dictionary<string, HashSet<string>>? resumeLabelPairedStates = null;
-        if (needsInstructionContinuationLabels)
+        if (needsInstructionContinuationLabels || guestJumpReturns.Length != 0)
         {
             resumeLabelPairedStates = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
             foreach (var block in func.Blocks)
@@ -422,6 +423,8 @@ public sealed partial class CxxLinearCodeGenerator
             var previousHoistedGqrIndices = _hoistedGqrIndices;
             var previousExitRestoredGprMask = _exitRestoredGprMask;
             var previousNativeFprs = _nativeFprs;
+            var previousGuestJumpReturns = _guestJumpReturns;
+            _guestJumpReturns = guestJumpReturns;
             _nativeFprs = (nativeSingles | nativePairs) != 0
                 ? new NativeFprs(nativeSingles, nativePairs, func, cfg, knownSingleFacts, pairedFlow, flagElision)
                 : null;
@@ -437,6 +440,7 @@ public sealed partial class CxxLinearCodeGenerator
             try
             {
                 body.AppendLine("{");
+                if (guestJumpReturns.Length != 0) AppendGuestJumpEntry(body);
                 foreach (var local in orderedLocals)
                 {
                     var representation = types.Get(local);
@@ -490,6 +494,7 @@ public sealed partial class CxxLinearCodeGenerator
                 }
                 EmitHoistedGqrPrologue(body, hoistedGqrIndices);
 
+                if (guestJumpReturns.Length != 0) AppendGuestJumpDispatch(body, guestJumpReturns);
                 body.AppendLine($"    goto {labelNames[func.EntryLabel]};");
                 body.AppendLine();
 
@@ -741,6 +746,7 @@ public sealed partial class CxxLinearCodeGenerator
                     body.AppendLine("    }");
                     body.AppendLine("    return;");
                 }
+                if (guestJumpReturns.Length != 0) AppendGuestJumpExit(body);
                 body.Append('}');
                 // The residency discovery pass only exists for its side effects
                 // on the recorder; materializing its text costs a full copy of
@@ -758,6 +764,7 @@ public sealed partial class CxxLinearCodeGenerator
                 _hoistedGqrIndices = previousHoistedGqrIndices;
                 _exitRestoredGprMask = previousExitRestoredGprMask;
                 _nativeFprs = previousNativeFprs;
+                _guestJumpReturns = previousGuestJumpReturns;
                 _flatReadStoreProofs = previousFlatReadStoreProofs;
             }
         }
@@ -774,7 +781,7 @@ public sealed partial class CxxLinearCodeGenerator
         {
             // A body that can resume through a local LR-continuation label has CFG edges the dirty-register
             // analysis does not model, so it keeps the write-back-everything-written behaviour.
-            var recorder = RegisterResidency.CreateRecorder(func.EntryLabel, conservative: continuationCallCount > 0);
+            var recorder = RegisterResidency.CreateRecorder(func.EntryLabel, conservative: continuationCallCount > 0 || guestJumpReturns.Length != 0);
             EmitFunctionBody(recorder, bodyBufferBaseLength, discardResult: true);
             var discovered = recorder.Snapshot(
                 !resumableBody && !needsInstructionContinuationLabels ? cfg : null,

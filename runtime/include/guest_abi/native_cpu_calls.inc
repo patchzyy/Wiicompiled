@@ -135,12 +135,17 @@ MKW_KNOWN_PURE_TYPED_NATIVE(GXSetClipMode, GX__SetClipMode, cpu->gpr[3]);
 #undef MKW_KNOWN_PURE_TYPED_NATIVE
 
 // Natives that neither touch CpuContext nor re-enter guest code: no register guard or context scope.
+// A completion that waited for these to unmask interrupts runs after them, on its own register file.
 #define MKW_KNOWN_PURE_TYPED_NATIVE_R3(symbol, fn, ...) \
 template <> struct KnownTypedNativeCpuCall<GUEST_ADDRESS_OF(#symbol)> { \
     static constexpr bool kAvailable = true; \
     static constexpr bool kPure = true; \
+    static constexpr bool kSetsInterrupts = true; \
     static constexpr auto Entry = &fn; \
-    static void Invoke(CpuContext* cpu) { cpu->gpr[3] = static_cast<uint32_t>(fn(__VA_ARGS__)); } \
+    static void Invoke(CpuContext* cpu) { \
+        cpu->gpr[3] = static_cast<uint32_t>(fn(__VA_ARGS__)); \
+        if (GuestCallbacks::completionPump) GuestCallbacks::completionPump(); \
+    } \
 }
 
 MKW_KNOWN_PURE_TYPED_NATIVE_R3(OSDisableInterrupts, OS__DisableInterrupts);

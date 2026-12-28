@@ -17,3 +17,4 @@
 #include "isa/ppc_isa_cr.h"
 #include "guest_abi/guest_cr.h"
 #include "guest_abi/dispatch.h"
+#include "guest_abi/guest_jump.h"

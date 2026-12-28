@@ -6,6 +6,7 @@
 
 #include "abi_bridge.h"
 #include "memory.h"
+#include "guest_callback_state.h"
 #include "guest_interrupt_context.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
@@ -288,6 +289,7 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
     handledAny |= Network_HLE_ProcessCompletions(cpu);
     handledAny |= Bluetooth_HLE_ProcessCompletions(cpu);
     handledAny |= NandProcessPendingCallbacks(cpu, maxToProcess);
+    if (GuestCallbacks::completionPump) handledAny |= GuestCallbacks::completionPump();
     if (handledAny) {
         RunDeferredReschedule(cpu);
     }

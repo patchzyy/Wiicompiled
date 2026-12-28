@@ -3,6 +3,7 @@
 #include "guest_abi/cpu_context.h"
 #include "guest_abi/exec_guard.h"
 #include "guest_abi/guest_symbols.h"
+#include "guest_callback_state.h"
 #include "isa/ppc_isa_config.h"
 #include "isa/ppc_isa_cr.h"
 
@@ -395,6 +396,11 @@ struct IsPureTypedNativeCpuCall : std::false_type {};
 template <typename T>
 struct IsPureTypedNativeCpuCall<T, std::void_t<decltype(T::kPure)>> : std::bool_constant<T::kPure> {};
 
+template <typename T, typename = void>
+struct SetsGuestInterrupts : std::false_type {};
+template <typename T>
+struct SetsGuestInterrupts<T, std::void_t<decltype(T::kSetsInterrupts)>> : std::bool_constant<T::kSetsInterrupts> {};
+
 #include "guest_abi/native_cpu_calls.inc"
 
 // Only the same pure native that wins InvokeDirectCpu may bypass CpuContext.
@@ -403,6 +409,10 @@ inline bool TryInvokeResidentNativeCpu(uint32_t* result, Args... args) {
     using Native = KnownTypedNativeCpuCall<Target>;
     if constexpr (!KnownNativeCpuCall<Target>::kAvailable && IsPureTypedNativeCpuCall<Native>::value) {
         if (HasRuntimeCallOptions(Target)) return false;
+        // a completion borrows the guest stack, so the caller has to flush r1 first.
+        if constexpr (SetsGuestInterrupts<Native>::value) {
+            if (GuestCallbacks::completionPump) return false;
+        }
         if constexpr (!std::is_invocable_v<decltype(Native::Entry), Args...>) {
             return false;
         } else if constexpr (std::is_void_v<decltype(Native::Entry(args...))>) {

@@ -4110,7 +4110,9 @@ ProgramImage LoadImage()
     var loadedProject = RequireProject();
     var dol = dolFile.Value;
     WriteRuntimeConfig(dol);
-    return new ProgramImageBuilder().Build(dol, rels.Value, loadedProject.Memory.Base, loadedProject.Memory.Size);
+    var loaded = new ProgramImageBuilder().Build(dol, rels.Value, loadedProject.Memory.Base, loadedProject.Memory.Size);
+    GuestJumps.Current = functionMap is null ? GuestJumps.None : GuestJumps.FromImage(functionMap, loaded);
+    return loaded;
 }
 
 // everything the runtime has to know about this game, next to each other in generated/.

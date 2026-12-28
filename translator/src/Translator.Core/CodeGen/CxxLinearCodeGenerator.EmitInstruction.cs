@@ -393,6 +393,9 @@ public sealed partial class CxxLinearCodeGenerator
                         break;
                     }
 
+                    if (TryEmitGuestJumpCall(sb, pad, call, addr, localFallthroughLr, localPaired, guestAbiProvider))
+                        break;
+
                     // Guest call boundary: CpuContext becomes authoritative for the callee. Argument normalization
                     // and state-free marshalling both read/write CpuContext directly, so the flush choice below
                     // can't be narrowed when either is present; normalization is built into its own buffer first

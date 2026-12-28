@@ -730,6 +730,7 @@
 {"Name":"Relocate","Length":176,"Hash":"fe4690e56d5c4b90927917ad30faf4e3","Calls":{"4":"_savegpr_23","138":"DCFlushRange","141":"ICInvalidateRange","151":"OSReport","162":"DCFlushRange","165":"ICInvalidateRange","171":"_restgpr_23"},"Data":{},"Pointers":{}}
 {"Name":"ResetAlarmHandler","Length":148,"Hash":"547780d6107af2f03dfa8e3def48c443","Calls":{"13":"DVDLowClearCoverInterrupt","14":"OSDisableInterrupts","37":"OSGetTick","46":"OSRestoreInterrupts","49":"cbForStateDownRotation","50":"DVDLowSetMaximumRotation","55":"DCInvalidateRange","58":"stateCoverClosed_CMD","89":"stateReady","99":"stateBusy","102":"DVDLowClearCoverInterrupt","103":"OSDisableInterrupts","127":"OSGetTick","136":"OSRestoreInterrupts","141":"DVDLowReadDiskID"},"Data":{"64":"DVD::sPausingFlag","68":"DVD::sExecuting","72":"DVD::sPausingFlag","73":"DVD::sExecuting","95":"DVD::sExecuting","98":"DVD::sExecuting"},"Pointers":{}}
 {"Name":"ResetAlarmHandler","Length":148,"Hash":"547780d6107af2f03dfa8e3def48c443","Calls":{"13":"DVDLowClearCoverInterrupt","14":"OSDisableInterrupts","37":"OSGetTick","46":"OSRestoreInterrupts","49":"cbForStateDownRotation","55":"DCInvalidateRange","58":"stateCoverClosed_CMD","89":"stateReady","99":"stateBusy","102":"DVDLowClearCoverInterrupt","103":"OSDisableInterrupts","127":"OSGetTick","136":"OSRestoreInterrupts","141":"DVDLowReadDiskID"},"Data":{"64":"DVD::sPausingFlag","68":"DVD::sExecuting","72":"DVD::sPausingFlag","73":"DVD::sExecuting","95":"DVD::sExecuting","98":"DVD::sExecuting"},"Pointers":{}}
+{"Name":"SCCheckStatus","Length":58,"Hash":"b2154f1c776e19e520cf097bbb22e455","Calls":{"5":"OSDisableInterrupts","11":"OSRestoreInterrupts","16":"ParseConfBuf","25":"memcpy","32":"memset","38":"memcpy","42":"memcpy","50":"OSRestoreInterrupts"},"Data":{},"Pointers":{}}
 {"Name":"SCCheckStatus","Length":71,"Hash":"03686b1eea756d8f99744b0b6aec4f2f","Calls":{"6":"OSDisableInterrupts","12":"OSRestoreInterrupts","20":"OSDisableInterrupts","33":"OSRestoreInterrupts","35":"OSDisableInterrupts","58":"OSRestoreInterrupts","62":"OSRestoreInterrupts"},"Data":{},"Pointers":{}}
 {"Name":"SCCheckStatus","Length":71,"Hash":"588d3fd4c086b745fd6a2e30c54bcaba","Calls":{"12":"OSRestoreInterrupts","33":"OSRestoreInterrupts","58":"OSRestoreInterrupts","62":"OSRestoreInterrupts"},"Data":{},"Pointers":{}}
 {"Name":"SCCheckStatus","Length":71,"Hash":"d18e2e68a6e643199490b2aeb99d79a2","Calls":{"6":"OSDisableInterrupts","12":"OSRestoreInterrupts","17":"ParseConfBuf","20":"OSDisableInterrupts","29":"memcpy","33":"OSRestoreInterrupts","35":"OSDisableInterrupts","42":"memset","48":"memcpy","52":"memcpy","58":"OSRestoreInterrupts","62":"OSRestoreInterrupts"},"Data":{},"Pointers":{}}
@@ -1025,6 +1026,8 @@
 {"Name":"__init_hardware","Length":9,"Hash":"2dfe4b540ff31a60f87369650022a23c","Calls":{"4":"__OSPSInit","5":"__OSFPRInit","6":"__OSCacheInit"},"Data":{},"Pointers":{}}
 {"Name":"__ios_Ioctlv","Length":79,"Hash":"5971b654da241ac39a2f2c2e010d54ce","Calls":{"4":"_savegpr_26","25":"DCFlushRange","47":"DCFlushRange","65":"DCFlushRange","74":"_restgpr_26"},"Data":{},"Pointers":{}}
 {"Name":"__ios_Ipc2","Length":144,"Hash":"d76263bcc48f3656946bf36674d4882c","Calls":{"16":"OSInitThreadQueue","19":"DCFlushRange","20":"OSDisableInterrupts","61":"OSRestoreInterrupts","122":"OSSleepThread","124":"OSRestoreInterrupts"},"Data":{},"Pointers":{}}
+{"Name":"__setjmp","Length":29,"Hash":"90e38362298804faee2798623a8243d5","Calls":{},"Data":{},"Pointers":{}}
+{"Name":"__setjmp","Length":65,"Hash":"8bdb1bcde5973173b58d7aa2267b484c","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"__shl2i","Length":9,"Hash":"6d564d30964c2444dc6eefa55b820238","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"__va_arg","Length":50,"Hash":"669dfb330333a5e760d2521c9421742e","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"__write_console","Length":52,"Hash":"987f1734e45c3158807079415f975587","Calls":{"11":"OSGetConsoleType"},"Data":{},"Pointers":{}}
@@ -1086,6 +1089,8 @@
 {"Name":"exit","Length":19,"Hash":"dba8031f43b3cf81f001692d5ae64498","Calls":{"13":"PPCHalt"},"Data":{"5":"_ctors_end"},"Pointers":{},"Context":"493677d2f85d33ab1d33cf7bb8e6f87c"}
 {"Name":"getTiming","Length":70,"Hash":"c1a211e1411ea85b5c58a198ba754f07","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"iosAllocAligned","Length":1,"Hash":"97f3f29734d22b764958054cf0fcce9c","Calls":{},"Data":{},"Pointers":{}}
+{"Name":"longjmp","Length":32,"Hash":"38542dfe65bb65684ebdbc7b71acb4e4","Calls":{},"Data":{},"Pointers":{}}
+{"Name":"longjmp","Length":68,"Hash":"a5442321322f4f37f950e8a3df15a15a","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"lowCallback","Length":4,"Hash":"b2f492b0aaa713a78bf877ec55e0da33","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"memcpy","Length":20,"Hash":"193e7da21376d7b8b0392bd35f36d9bf","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"memmove","Length":51,"Hash":"68cfd1e8a24c6d98d363e6e9c08a5ed6","Calls":{},"Data":{},"Pointers":{}}

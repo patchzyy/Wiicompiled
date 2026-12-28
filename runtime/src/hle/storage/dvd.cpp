@@ -1,6 +1,7 @@
 #include "dvd.h"
 #include "disc_info.h"
 #include "game_info.h"
+#include "guest_callback_state.h"
 #include "guest_interrupt_context.h"
 #include "hle_stubs.h"
 #include "isa/big_endian.h"
@@ -13,6 +14,7 @@
 // RAM: the game brackets them with DCInvalidateRange (not a flush), so the GX
 // layer's caches must be notified explicitly that these bytes changed.
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
+#include "hle/os/os_interrupt.h"
 #include "hle/storage/riivolution.h"
 #include "ppc_runtime.h"
 #include "recomp_mod_loader.h"
@@ -26,6 +28,7 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <deque>
 #include <vector>
 #include <string>
 #include <map>
@@ -68,6 +71,7 @@ static uint32_t CurrentDiscGameCode() {
 // Offsets in DVD Command Block (OS standard)
 #define DVD_CB_OFFSET_STATE       0x0C
 #define DVD_CB_OFFSET_TRANSFERRED 0x20
+#define DVD_CB_OFFSET_CALLBACK    0x28
 #define DVD_FILEINFO_OFFSET_ADDR  0x30
 #define DVD_FILEINFO_OFFSET_LEN   0x34
 
@@ -246,6 +250,75 @@ static void InvokeDvdCallback(uint32_t callbackPtr, int32_t result,
     cpu->gpr[3] = static_cast<uint32_t>(result);
     if (commandBlock) cpu->gpr[4] = *commandBlock;
     InvokeIndirectCpu(callbackPtr, cpu);
+}
+
+struct PendingRead {
+    uint32_t block;
+    uint32_t callback;
+    int32_t result;
+};
+static std::deque<PendingRead> g_pendingReads;
+
+// runs like the drive interrupt: masked, and without switching threads under the interrupted code.
+static bool RunReadCallbacks(size_t count) {
+    struct InterruptScope {
+        const int32_t level = OS__DisableInterrupts();
+        InterruptScope() { OS_HLE_BeginDeferredGuestCallbacks(); }
+        ~InterruptScope() {
+            OS_HLE_EndDeferredGuestCallbacks();
+            OS__RestoreInterrupts(level);
+        }
+    } scope;
+
+    bool delivered = false;
+    for (; count > 0 && !g_pendingReads.empty(); --count) {
+        const PendingRead read = g_pendingReads.front();
+        g_pendingReads.pop_front();
+        if (g_pendingReads.empty()) GuestCallbacks::completionPump = nullptr;
+
+        // the sdk's cancel already answered for a block that is no longer waiting.
+        uint32_t state = 0, callback = 0;
+        if (!Memory::TryRead32(read.block + DVD_CB_OFFSET_STATE, state) || state != DVD_STATE_WAITING ||
+            !Memory::TryRead32(read.block + DVD_CB_OFFSET_CALLBACK, callback) || callback != read.callback) {
+            continue;
+        }
+        const bool failed = read.result < 0;
+        Memory::Write32(read.block + DVD_CB_OFFSET_TRANSFERRED, failed ? 0 : static_cast<uint32_t>(read.result));
+        Memory::Write32(read.block + DVD_CB_OFFSET_STATE,
+                        static_cast<uint32_t>(failed ? DVD_STATE_FATAL_ERROR : DVD_STATE_END));
+        InvokeDvdCallback(read.callback, read.result, read.block);
+        delivered = true;
+    }
+    return delivered;
+}
+
+static bool DeliverReadCompletions(size_t count) {
+    const bool delivered = RunReadCallbacks(count);
+    // a callback may have woken a thread that outranks this one.
+    if (delivered) OS_HLE_RescheduleAfterWait();
+    return delivered;
+}
+
+static bool PumpReadCompletions() {
+    // a callback often starts the next read. leave endless chains to a later interrupt.
+    return OS_HLE_InterruptsEnabled() && DeliverReadCompletions(64);
+}
+
+// the data is already there, but the caller may still have to store what its callback uses.
+static void FinishAsyncRead(uint32_t block, uint32_t callback, int32_t result) {
+    std::erase_if(g_pendingReads, [block](const PendingRead& read) { return read.block == block; });
+    if (!callback) {
+        if (g_pendingReads.empty()) GuestCallbacks::completionPump = nullptr;
+        return;
+    }
+    // a waiting block outside any queue is one the sdk can cancel by itself.
+    Memory::Write32(block + 0x00, 0);
+    Memory::Write32(block + 0x04, 0);
+    Memory::Write32(block + DVD_CB_OFFSET_CALLBACK, callback);
+    Memory::Write32(block + DVD_CB_OFFSET_TRANSFERRED, 0);
+    Memory::Write32(block + DVD_CB_OFFSET_STATE, DVD_STATE_WAITING);
+    g_pendingReads.push_back({block, callback, result});
+    GuestCallbacks::completionPump = PumpReadCompletions;
 }
 
 static void ReportDvdReadError(const std::string& hostPath,
@@ -795,10 +868,8 @@ static void WriteReadCommand(uint32_t block, uint32_t offsetWords, uint32_t leng
     Memory::Write32(block + 0x18, buffer);
 }
 
-extern "C" int32_t DVDReadPrio_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, int32_t length, int32_t offset, int32_t prio)
+static int32_t ReadOpenFile(uint32_t fileInfoPtr, uint32_t bufferPtr, int32_t length, int32_t offset)
 {
-    (void)prio;
-
     if (!fileInfoPtr || !Memory::Contains(fileInfoPtr, DVD_FILEINFO_OFFSET_LEN + 4)) {
         return DvdReadFatal(fileInfoPtr, "<invalid DVD file info>", offset,
                             length > 0 ? static_cast<uint32_t>(length) : 0,
@@ -829,10 +900,18 @@ extern "C" int32_t DVDReadPrio_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, int
 
     return static_cast<int32_t>(uLength);
 }
+
+extern "C" int32_t DVDReadPrio_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, int32_t length, int32_t offset, int32_t prio)
+{
+    (void)prio;
+    // the sdk sleeps here, so earlier reads finish and call back first even if the caller masked interrupts.
+    if (!g_pendingReads.empty()) DeliverReadCompletions(g_pendingReads.size());
+    return ReadOpenFile(fileInfoPtr, bufferPtr, length, offset);
+}
 PPC_NATIVE_OVERRIDE(DVDReadPrio, DVDReadPrio_HLE, int32_t, (uint32_t f, uint32_t b, int32_t l, int32_t o, int32_t p), (f, b, l, o, p));
 
 // DVDReadAsyncPrio (internal)
-// HLE: perform synchronous read and invoke callback immediately.
+// HLE: read right away, call back once the caller can be interrupted.
 extern "C" int32_t DVD__ReadAsyncPrio_HLE(uint32_t fileInfoPtr,
                                                    uint32_t bufferPtr,
                                                    int32_t length,
@@ -840,11 +919,12 @@ extern "C" int32_t DVD__ReadAsyncPrio_HLE(uint32_t fileInfoPtr,
                                                    uint32_t callbackPtr,
                                                    int32_t prio)
 {
+    (void)prio;
     if (!fileInfoPtr || !Memory::Contains(fileInfoPtr, 0x3c)) return 0;
     Memory::Write32(fileInfoPtr + 0x38, callbackPtr);
-    const int32_t bytesRead = DVDReadPrio_HLE(fileInfoPtr, bufferPtr, length, offset, prio);
+    const int32_t bytesRead = ReadOpenFile(fileInfoPtr, bufferPtr, length, offset);
 
-    InvokeDvdCallback(callbackPtr, bytesRead, fileInfoPtr);
+    FinishAsyncRead(fileInfoPtr, callbackPtr, bytesRead);
     return 1;
 }
 PPC_NATIVE_OVERRIDE(DVDReadAsyncPrio, DVD__ReadAsyncPrio_HLE, int32_t,
@@ -864,7 +944,7 @@ extern "C" int32_t DVD__ReadAbsAsyncPrio_HLE(uint32_t cmdBlockPtr,
     const auto words = static_cast<uint32_t>(offset);
     const auto size = length > 0 ? static_cast<uint32_t>(length) : 0u;
     WriteReadCommand(cmdBlockPtr, words, size, bufferPtr);
-    Memory::Write32(cmdBlockPtr + 0x28, callbackPtr);
+    Memory::Write32(cmdBlockPtr + DVD_CB_OFFSET_CALLBACK, callbackPtr);
     int32_t bytesRead = length;
     if (length < 0 || !ReadDisc(bufferPtr, size, words, false)) {
         bytesRead = DvdReadFatal(cmdBlockPtr, "<absolute DVD read>", words, size,
@@ -874,7 +954,7 @@ extern "C" int32_t DVD__ReadAbsAsyncPrio_HLE(uint32_t cmdBlockPtr,
         Memory::TryWrite32(cmdBlockPtr + DVD_CB_OFFSET_STATE, DVD_STATE_END);
     }
 
-    InvokeDvdCallback(callbackPtr, bytesRead, cmdBlockPtr);
+    FinishAsyncRead(cmdBlockPtr, callbackPtr, bytesRead);
     return 1;
 }
 PPC_NATIVE_OVERRIDE(DVDReadAbsAsyncPrio, DVD__ReadAbsAsyncPrio_HLE, int32_t,

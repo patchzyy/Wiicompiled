@@ -225,14 +225,15 @@ public sealed partial class CxxLinearCodeGenerator
 
     /// <summary>
     /// True when the body has a call whose callee may resume it via <c>EmitLocalLrContinuationDispatch</c>,
-    /// which can jump to any <c>loc_</c> label including ones inside a block, so the static CFG understates edges.
+    /// which can jump to any <c>loc_</c> label including ones inside a block, or a setjmp that longjmp can
+    /// return to again, so the static CFG understates edges.
     /// </summary>
     private static bool HasOutOfBandLocalEntry(
         IrFunction function,
         IReadOnlySet<uint> nonReturningCallTargets,
         IReadOnlySet<uint> lrContinuationCallTargets)
     {
-        if (nonReturningCallTargets.Count == 0 && lrContinuationCallTargets.Count == 0)
+        if (nonReturningCallTargets.Count == 0 && lrContinuationCallTargets.Count == 0 && GuestJumps.Current.IsEmpty)
         {
             return false;
         }
@@ -243,7 +244,8 @@ public sealed partial class CxxLinearCodeGenerator
             {
                 if (instruction is IrCall call &&
                     TryParseAddress(call.Target, out var target) &&
-                    (nonReturningCallTargets.Contains(target) || lrContinuationCallTargets.Contains(target)))
+                    (nonReturningCallTargets.Contains(target) || lrContinuationCallTargets.Contains(target) ||
+                     GuestJumps.Current.TryGetSave(target, out _)))
                 {
                     return true;
                 }
