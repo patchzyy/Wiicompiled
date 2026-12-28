@@ -70,6 +70,9 @@ extern "C" void GX__DrawDone() {
             PerfStats::WaitScope wait{PerfStats::WaitSite::GXDrawDone};
             GXDrawDone();
         }
+    }
+    {
+        // the game's handler can present, so it needs the worker back
         GuestInterruptScope interrupt;
         GxInterrupts::FinishDraw();
         try { Memory::Write8(kGxDrawDoneFlagAddr, 1); } catch (...) {}

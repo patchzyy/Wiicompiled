@@ -22,10 +22,13 @@
 #include "../src/hle/gx/gx_tev.cpp"
 #include "../src/hle/gx/gx_transform.cpp"
 #include "../src/hle/gx/gx_vertex.cpp"
+#include "../src/hle/gx/gx_stubs.cpp"
 #include "gx_texture_binding_support/guest_memory.h"
 
 #include <bit>
+#include <functional>
 #include <string_view>
+#include <utility>
 
 // Everything outside the GX natives, the worker and the frame begin.
 HleGxState g_hleGxState{};
@@ -34,6 +37,7 @@ std::atomic_bool g_auroraFrameActive{false};
 float MemoryInline::ReadFloat32Slow(uint32_t address) { return std::bit_cast<float>(Read32Slow(address)); }
 void GxStream::PrepareImmediateDirectDraw() {}
 void GxWorkerReplayFifoWrite(uint32_t, uint32_t) {}
+extern "C" void GX_HLE_FIFO_Write32(uint32_t) {}
 void GxWorkerReplayFifoBurst(const uint8_t*, uint32_t) {}
 void InvalidateEfbCopyDestinationsForRange(uint32_t, uint32_t) {}
 extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t, uint32_t) {}
@@ -43,9 +47,24 @@ namespace Wiimote {
 void SampleGamepad() {}
 }
 void Audio_HLE_PollDeferred() {}
-void OS_HLE_RescheduleAfterWait() {}
+static std::function<void()> g_onReschedule;
+void OS_HLE_RescheduleAfterWait() {
+    if (g_onReschedule) g_onReschedule();
+}
 extern "C" void OS_HLE_ProcessAlarmsDeferred(int) {}
 bool Fiber::GuestFiberManager::IsInitialized() { return false; }
+void VI_HLE_NoteDrawThread() {}
+static bool g_interruptsEnabled = true;
+extern "C" int32_t OS__DisableInterrupts() { return std::exchange(g_interruptsEnabled, false); }
+extern "C" int32_t OS__RestoreInterrupts(int32_t level) { return std::exchange(g_interruptsEnabled, level != 0); }
+extern "C" void OS_HLE_BeginDeferredGuestCallbacks() {}
+extern "C" void OS_HLE_EndDeferredGuestCallbacks() {}
+static std::function<void()> g_onFinishDraw;
+void GxInterrupts::FinishDraw() { g_onFinishDraw(); }
+void GxInterrupts::PostToken(uint16_t) {}
+uint16_t GxInterrupts::LastToken() { return 0; }
+uint16_t GxInterrupts::ArmBreakPoint(uint32_t, uint16_t) { return 0; }
+void GxInterrupts::ReachBreakPoint(uint16_t) {}
 void NandCommit::WaitForPendingCommits() noexcept {}
 void SteamInputLayout::HandleEvents(const AuroraEvent*) {}
 void SteamInputLayout::Release() noexcept {}
@@ -300,5 +319,35 @@ TEST_F(GxPureNativeTest, OtherFrameBeginsKeepServicingGuestCallbacks) {
     EXPECT_TRUE(g_interrupted);
     EXPECT_TRUE(g_auroraFrameActive);
     EXPECT_FALSE(GuestWait::t_callbacksBlocked);
+}
+
+// a draw done handler can flip buffers, which ends the frame and starts the next one.
+TEST_F(GxPureNativeTest, DrawDoneHandlerAndReschedulingKeepTheWorker) {
+    std::atomic<bool> drawn{false};
+    bool handled = false;
+    bool rescheduled = false;
+    g_onFinishDraw = [&] {
+        handled = true;
+        EXPECT_TRUE(drawn);
+        EXPECT_TRUE(GxWorker::ShouldDefer());
+        EXPECT_FALSE(g_interruptsEnabled);
+        EXPECT_EQ(Memory::Read8(kGxDrawDoneFlagAddr), 0);
+    };
+    g_onReschedule = [&] {
+        if (!handled) return;
+        rescheduled = true;
+        EXPECT_TRUE(GxWorker::ShouldDefer());
+        EXPECT_TRUE(g_interruptsEnabled);
+        EXPECT_EQ(Memory::Read8(kGxDrawDoneFlagAddr), 1);
+    };
+    GxWorker::Submit([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        drawn = true;
+    });
+    GX__DrawDone();
+    g_onFinishDraw = nullptr;
+    g_onReschedule = nullptr;
+    EXPECT_TRUE(handled);
+    EXPECT_TRUE(rescheduled);
 }
 } // namespace

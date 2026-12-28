@@ -382,6 +382,7 @@ if(TARGET gx_fifo_tests)
         "${MKW_AURORA_DIR}/tests/gx_test_stubs.cpp"
         ${_mkw_gx_encoder_sources})
     target_compile_definitions(mkw_gx_pure_native_tests PRIVATE MKW_GX_WORKER_TESTING=1)
+    target_include_directories(mkw_gx_pure_native_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/src")
     foreach(_mkw_gx_test IN ITEMS mkw_gx_texture_binding_tests mkw_gx_sync_tests mkw_gx_pure_native_tests)
         target_include_directories(${_mkw_gx_test} PRIVATE
             ${_mkw_gx_includes} "${MKW_TEST_RUNTIME_DIR}/tests")
