@@ -89,10 +89,11 @@ public sealed class PpcDisassembler : IDisposable
         int maxInstructions = 256,
         int maxBytes = 0x800,
         IReadOnlySet<uint>? knownFunctionEntryPoints = null,
-        BoundaryProbeLog? boundaryProbes = null)
+        BoundaryProbeLog? boundaryProbes = null,
+        IReadOnlySet<uint>? blockedTargets = null)
     {
         var instructions = DisassembleFunctionCore(
-            image, entryPoint, maxInstructions, maxBytes, knownFunctionEntryPoints, boundaryProbes, throwOnBudget: true);
+            image, entryPoint, maxInstructions, maxBytes, knownFunctionEntryPoints, boundaryProbes, blockedTargets, throwOnBudget: true);
         return instructions!;
     }
 
@@ -106,9 +107,10 @@ public sealed class PpcDisassembler : IDisposable
         int maxInstructions,
         int maxBytes,
         IReadOnlySet<uint>? knownFunctionEntryPoints = null,
-        BoundaryProbeLog? boundaryProbes = null)
+        BoundaryProbeLog? boundaryProbes = null,
+        IReadOnlySet<uint>? blockedTargets = null)
         => DisassembleFunctionCore(
-            image, entryPoint, maxInstructions, maxBytes, knownFunctionEntryPoints, boundaryProbes, throwOnBudget: false);
+            image, entryPoint, maxInstructions, maxBytes, knownFunctionEntryPoints, boundaryProbes, blockedTargets, throwOnBudget: false);
 
     // a linked branch can skip inline data and use lr to read it
     private static bool JumpsOverInlineData(ProgramImage image, uint address, uint word, uint endAddress)
@@ -155,6 +157,107 @@ public sealed class PpcDisassembler : IDisposable
         return false;
     }
 
+    // a linked branch can also skip data that nothing reads. returning to it would trap, and the target
+    // drops lr and pops a frame it never made, so it has to be the rest of this function
+    private static bool JumpsOverTrappingData(ProgramImage image, uint address, uint word, uint endAddress)
+    {
+        const int maxSteps = 512;
+
+        if (!PpcControlFlow.TryDecodeRelativeBranchLinkTarget(address, word, out var target) ||
+            target <= address + 4 || target + 4 > endAddress)
+        {
+            return false;
+        }
+
+        var skipped = DecodeAt(image, address + 4);
+        while (!IsUnassignedOpcode(skipped))
+        {
+            if (skipped.Word >> 26 is >= 16 and <= 19 || skipped.EndAddress >= target ||
+                skipped.EndAddress - address >= maxSteps * sizeof(uint))
+            {
+                return false;
+            }
+
+            skipped = DecodeAt(image, skipped.EndAddress);
+        }
+
+        // zeros are just padding after a call that never returns
+        if (skipped.Word == 0)
+        {
+            return false;
+        }
+
+        var popsFrame = false;
+        var seen = new HashSet<(uint Address, bool LinkReplaced)>();
+        var pending = new Stack<(uint Address, bool LinkReplaced)>();
+        pending.Push((target, false));
+        while (pending.TryPop(out var step))
+        {
+            var (cursor, linkReplaced) = step;
+            if ((linkReplaced && popsFrame) || !seen.Add(step))
+            {
+                continue;
+            }
+
+            if (seen.Count > maxSteps)
+            {
+                return false;
+            }
+
+            if (cursor >= endAddress || !image.Contains(cursor, sizeof(uint)))
+            {
+                if (!linkReplaced)
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            var ins = DecodeAt(image, cursor);
+            var fields = new PpcWordFields(ins.Word);
+            var writesStackPointer = PpcRegisterEffects.MayWriteGpr(ins.Word, 1);
+            var branchesToRegister = fields.PrimaryOpcode == 19 && fields.ExtendedOpcode is 16 or 528;
+            if (!linkReplaced && (writesStackPointer || branchesToRegister || ins.IsReturn || IsUnassignedOpcode(ins) ||
+                                  ins.Mnemonic is "mflr" or "sc"))
+            {
+                return false;
+            }
+
+            if (writesStackPointer)
+            {
+                popsFrame |= PpcInstructionPatterns.TryGetAddi(ins.Word, out var destination, out var source, out var size) &&
+                             destination == 1 && source == 1 && size > 0;
+                continue;
+            }
+
+            if (ins.IsCall)
+            {
+                pending.Push((JumpsOverInlineData(image, cursor, ins.Word, endAddress) ? ins.BranchTargets[0] : ins.EndAddress, true));
+                continue;
+            }
+
+            linkReplaced |= ins.Mnemonic == "mtlr";
+            foreach (var branchTarget in ins.BranchTargets)
+            {
+                pending.Push((branchTarget, linkReplaced));
+            }
+
+            if (!ins.IsUnconditionalBranch && !IsUnassignedOpcode(ins) && (!ins.IsReturn || ins.IsConditionalBranch))
+            {
+                pending.Push((ins.EndAddress, linkReplaced));
+            }
+        }
+
+        return popsFrame;
+    }
+
+    private static PpcInstruction DecodeAt(ProgramImage image, uint address) =>
+        PpcDecoder.Decode(address, PpcWordFields.ReadBigEndianWord(image.Memory, image.GetOffset(address, sizeof(uint))));
+
+    private static bool IsUnassignedOpcode(PpcInstruction ins) =>
+        ins.Mnemonic.StartsWith("opc_", StringComparison.Ordinal) && ins.Word >> 26 is not (4 or 59);
+
     private static IReadOnlyList<PpcInstruction>? DisassembleFunctionCore(
         ProgramImage image,
         uint entryPoint,
@@ -162,6 +265,7 @@ public sealed class PpcDisassembler : IDisposable
         int maxBytes,
         IReadOnlySet<uint>? knownFunctionEntryPoints,
         BoundaryProbeLog? boundaryProbes,
+        IReadOnlySet<uint>? blockedTargets,
         bool throwOnBudget)
     {
         if (!image.Contains(entryPoint, sizeof(uint)))
@@ -237,9 +341,12 @@ public sealed class PpcDisassembler : IDisposable
                         ins = new PpcInstruction(ins.Address, ins.Word, ins.Mnemonic, ins.Operands, Array.Empty<uint>(),
                             ins.IsReturn, ins.IsCall, ins.IsConditionalBranch);
                     }
-                    else if (ins.IsCall && ins.BranchTargets.Count == 1 && JumpsOverInlineData(image, cursor, word, endAddress))
+                    else if (ins.IsCall && ins.BranchTargets.Count == 1 &&
+                             (JumpsOverInlineData(image, cursor, word, endAddress) ||
+                              (blockedTargets?.Contains(ins.BranchTargets[0]) != true &&
+                               JumpsOverTrappingData(image, cursor, word, endAddress))))
                     {
-                        // lr is only a data pointer here, so nothing ever returns to it
+                        // nothing ever returns to lr here
                         ins = new PpcInstruction(ins.Address, ins.Word, ins.Mnemonic, ins.Operands, ins.BranchTargets,
                             isReturn: false, isCall: false, isConditionalBranch: false);
                         localControlFlowTargets.Add(ins.BranchTargets[0]);
@@ -317,7 +424,7 @@ public sealed class PpcDisassembler : IDisposable
                 }
 
                 // an unassigned primary opcode traps, so padding cannot extend a function
-                if (ins.IsReturn || (ins.Mnemonic.StartsWith("opc_", StringComparison.Ordinal) && ins.Word >> 26 is not (4 or 59)))
+                if (ins.IsReturn || IsUnassignedOpcode(ins))
                 {
                     break;
                 }

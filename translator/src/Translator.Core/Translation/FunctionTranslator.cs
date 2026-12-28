@@ -246,7 +246,8 @@ public sealed class FunctionTranslator
                 options.MaxInstructions,
                 options.MaxBytes,
                 options.KnownFunctionEntryPoints,
-                boundaryProbes);
+                boundaryProbes,
+                options.LeafInliningBlockedTargets);
             if (decoded is null)
             {
                 instructions = Array.Empty<PpcInstruction>();
@@ -264,7 +265,8 @@ public sealed class FunctionTranslator
                 options.MaxInstructions,
                 options.MaxBytes,
                 options.KnownFunctionEntryPoints,
-                boundaryProbes);
+                boundaryProbes,
+                options.LeafInliningBlockedTargets);
         }
         disSw.Stop();
         if (metrics is not null)
