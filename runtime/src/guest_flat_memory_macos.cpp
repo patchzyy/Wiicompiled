@@ -12,7 +12,9 @@
 #include <vector>
 
 namespace GuestFlat {
+#if !defined(__aarch64__)
 bool g_requiresCheckedAccess = false;
+#endif
 namespace {
 
 struct Store {
@@ -57,7 +59,9 @@ bool IsActive() { return g_active; }
 void Initialize(const std::vector<RegionRequest>& regions) {
     std::lock_guard lock(g_mutex);
     const uint64_t pageSize = static_cast<uint64_t>(getpagesize());
+#if !defined(__aarch64__)
     g_requiresCheckedAccess = pageSize > kGuestPageSize;
+#endif
     if (g_active) {
         if (!Same(g_layout, regions))
             throw std::runtime_error("flat guest layout cannot be remapped");
