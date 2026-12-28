@@ -224,7 +224,7 @@ extern "C" void TaskThread_Request_80242c18(CpuContext* ctx) {
     const uint32_t callback = ctx->gpr[4];
     const uint32_t arg = ctx->gpr[5];
     const uint32_t token = ctx->gpr[6];
-    const bool isLoad = callback == MKW_GADDR(8000B53C);
+    const bool isLoad = callback == MKW_GADDR(8000B53C) || callback == MKW_GADDR(80540038);
     if (isLoad && !overridden) {
         InvokeIndirectCpu(MKW_GADDR(80242C98), ctx); // TaskThread::IsTaskExist
         if (ctx->gpr[3] == 0) {
