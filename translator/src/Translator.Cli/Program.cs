@@ -3499,10 +3499,12 @@ IEnumerable<uint> DiscoverCallbackTargetsCore(
     bool requireFunctionStart = true)
 {
     var constants = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
+    var spilled = new SpilledConstants(instructions);
 
     foreach (var ins in instructions)
     {
         TrackConstants(ins, constants);
+        spilled.Track(ins, constants);
 
         // Discover function pointers stored to memory (vtable/dispatcher init).
         if (IsStoreMnemonic(ins.Mnemonic) && TryGetReg(ins, 0, out var rs))
