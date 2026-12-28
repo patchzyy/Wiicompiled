@@ -114,6 +114,21 @@ uint32_t RunMovieManagerPrepareAsync(uint32_t manager, CpuContext* cpu)
     return prepareResult;
 }
 
+void SendTaskDone(uint32_t taskThread, uint32_t token, CpuContext* cpu)
+{
+    if (!Memory::Contains(taskThread + kTaskDoneQueueOffset, 4)) {
+        return;
+    }
+    const uint32_t doneQueue = Memory::Read32(taskThread + kTaskDoneQueueOffset);
+    if (doneQueue != 0) {
+        CpuContextScope scope(cpu);
+        cpu->gpr[3] = doneQueue;
+        cpu->gpr[4] = token;
+        cpu->gpr[5] = 0; // OS_MESSAGE_NOBLOCK
+        InvokeIndirectCpu(MKW_GADDR(801A735C), cpu); // OSSendMessage
+    }
+}
+
 void ClearTaskJob(uint32_t taskThread, uint32_t job)
 {
     if (job == 0 || !Memory::Contains(job, kJobSize)) {
@@ -192,16 +207,7 @@ extern "C" void TaskThread_run_HLE_80242d7c(CpuContext* ctx) {
                 InvokeIndirectCpu(onDone, cpu);
             }
 
-            if (Memory::Contains(taskThread + kTaskDoneQueueOffset, 4)) {
-                const uint32_t doneQueue = Memory::Read32(taskThread + kTaskDoneQueueOffset);
-                if (doneQueue != 0) {
-                    CpuContextScope scope(cpu);
-                    cpu->gpr[3] = doneQueue;
-                    cpu->gpr[4] = token;
-                    cpu->gpr[5] = 0; // OS_MESSAGE_NOBLOCK
-                    InvokeIndirectCpu(MKW_GADDR(801A735C), cpu); // OSSendMessage
-                }
-            }
+            SendTaskDone(taskThread, token, cpu);
         }
 
         ClearTaskJob(taskThread, job);
@@ -224,6 +230,7 @@ extern "C" void TaskThread_Request_80242c18(CpuContext* ctx) {
         if (ctx->gpr[3] == 0) {
             ctx->gpr[3] = arg;
             InvokeIndirectCpu(callback, ctx);
+            SendTaskDone(thread, token, ctx);
             Audio_HLE_PollDeferred();
             ctx->gpr[3] = 1;
             return;
