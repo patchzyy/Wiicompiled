@@ -102,6 +102,7 @@ struct ViState {
     Clock::time_point lastRetrace = Clock::now();
     std::chrono::microseconds retraceInterval{16666us}; // ~60 Hz
     GxDisplayCopy output;
+    bool latchedUnshown = false; // the last retrace latched a copy that hasn't been presented
 };
 
 std::mutex g_viMutex;
@@ -284,6 +285,7 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         g_vi.retraceInterval = interval;
         postCb = g_vi.postRetraceCallback;
         isBlack = g_vi.output.current.black;
+        g_vi.latchedUnshown = xfbMatches && !isBlack;
         WriteGuestStateLocked();
     }
 
@@ -655,6 +657,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     if (presentedXfb) {
         std::lock_guard<std::mutex> lock(g_viMutex);
         g_vi.output.display.ready = 0;
+        g_vi.latchedUnshown = false;
     }
     // Pre-warm the next frame so subsequent GX work has a valid frame context. While the worker is
     // still finishing this one, the begin waits for the next GX work instead, but the surface policy
@@ -668,14 +671,30 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     }
 }
 
+// deferred retraces run guest callbacks but can't present. the frame they latched has to go out before
+// the next copy replaces it.
+static void PresentLatchedFrame() {
+    // a retrace callback must leave submission to the retrace path.
+    if (VI_HLE_IsAdvancingRetrace() || s_presentSequenceActive.load(std::memory_order_acquire) ||
+        !g_auroraFrameActive.load(std::memory_order_acquire)) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_viMutex);
+        if (!g_vi.latchedUnshown) return;
+    }
+    settings_overlay::Draw();
+    VI_HLE_PresentFrame(/*presentedXfb=*/true, /*paceToRetrace=*/false);
+}
+
 // -----------------------------------------------------------------------------
-// VI_HLE_SetXfbReady - Called by GXCopyDisp to signal EFB->XFB copy completed.
-// This marks that we now have valid framebuffer data to present.
-// -----------------------------------------------------------------------------
+// select the output before recording the next copy, but submit it only after gx has queued it
 bool VI_HLE_SetXfbReady(uint32_t xfbAddr) {
+    PresentLatchedFrame();
     std::lock_guard<std::mutex> lock(g_viMutex);
     const auto previous = g_vi.output.flushed.frameBuffer;
     const bool present = g_vi.output.Copy(xfbAddr);
+    g_vi.latchedUnshown = false;
     if (previous != g_vi.output.flushed.frameBuffer) WriteGuestStateLocked();
     return present;
 }

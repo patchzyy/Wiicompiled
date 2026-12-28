@@ -38,7 +38,7 @@ extern "C" uint32_t GX__Init(uint32_t fifoBase, uint32_t fifoSize)
     for (uint32_t attr = GX_VA_POS; attr <= GX_LIGHT_ARRAY; ++attr) {
         GX__SetArray(attr, kGXDataAddr, 0);
     }
-    GxInterrupts::Init();
+    GxInterrupts::Init(GxWorker::Kick);
     g_alphaCompareValid = true;
     InvalidateTexObjLoads();
 

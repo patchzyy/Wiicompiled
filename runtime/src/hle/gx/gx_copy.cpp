@@ -235,6 +235,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetDispCopyGamma, GX__SetDispCopyGamma, (uint32_t g),
 // ============================================================================
 
 extern "C" void GX__CopyDisp(uint32_t da, uint32_t c) {
+    const bool present = VI_HLE_SetXfbReady(da);
     EnsureAuroraFrameActive();
     if (GxWorker::ShouldDefer()) {
         // The copy is ordered with draws in Aurora's FIFO; frame end drains it.
@@ -246,7 +247,7 @@ extern "C" void GX__CopyDisp(uint32_t da, uint32_t c) {
         // ImGui draw lists remain owned by the render worker until encoding completes.
         aurora_wait_for_frame_worker();
     }
-    if (VI_HLE_SetXfbReady(da)) {
+    if (present) {
         GX_HLE_PresentDisplayCopy();
     }
 }

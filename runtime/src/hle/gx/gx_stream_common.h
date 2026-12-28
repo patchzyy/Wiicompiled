@@ -382,8 +382,8 @@ inline void ExecuteIndexedXfPacket(const uint8_t* packet, uint8_t cmd, uint32_t 
 
 inline void ExecuteBpPacket(const uint8_t* packet) {
     const uint8_t reg = packet[1];
-    if (reg == 0x48) {
-        // aurora processes the draw sync token in fifo order.
+    if (reg == 0x45 || reg == 0x48) {
+        // aurora processes draw done and the draw sync token in fifo order.
         GXCallDisplayList(packet, 5);
         GXMarkFrameWork();
         return;

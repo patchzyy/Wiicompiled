@@ -35,6 +35,7 @@ std::mutex g_mutex;
 std::vector<Event> g_events;
 std::atomic<bool> g_pending{false};
 std::atomic<uint16_t> g_lastToken{0};
+void (*g_publish)() = nullptr;
 
 void Post(Event event) {
     std::lock_guard lock(g_mutex);
@@ -66,7 +67,8 @@ void RunHandler(CpuContext* cpu, Event event) {
 
 namespace GxInterrupts {
 
-void Init() {
+void Init(void (*publish)()) {
+    g_publish = publish;
     std::memset(Memory::GetPointer(kPiRegs, 0x400), 0, 0x400);
     Memory::Write16(kCpStatus, kCpIdle);
     Memory::TryWrite32(GUEST_ADDRESS(__piReg), kPiRegs);
@@ -86,6 +88,8 @@ uint16_t LastToken() {
 }
 
 bool Process(CpuContext* cpu) {
+    // a sleeping guest may be waiting for a finish still buffered on this thread
+    if (g_publish) g_publish();
     if (!g_pending.load(std::memory_order_acquire)) {
         return false;
     }

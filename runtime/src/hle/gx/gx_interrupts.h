@@ -9,7 +9,7 @@ struct CpuContext;
 namespace GxInterrupts {
 
 // points the SDK at plain memory for the registers it reaches through pointers.
-void Init();
+void Init(void (*publish)() = nullptr);
 void PostToken(uint16_t token);
 uint16_t LastToken();
 
