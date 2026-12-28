@@ -1,4 +1,3 @@
-#include "guest_function_imports.h"
 #include "hle_stubs.h"
 #include "isa/big_endian.h"
 #include "hle/dvd_contract.h"
@@ -1159,22 +1158,4 @@ PPC_NATIVE_OVERRIDE(801643FC, DVDCheckDevice_801643FC, int32_t, (), ());
 
 extern "C" int32_t DVDLowClearCoverInterrupt_80166964(uint32_t cb) { return 1; }
 PPC_NATIVE_OVERRIDE(80166964, DVDLowClearCoverInterrupt_80166964, int32_t, (uint32_t cb), (cb));
-
-// Run ArchiveMgr::LoadArchiveAsync's worker synchronously to skip per-archive frame waits.
-extern "C" void TaskThread_request_FastArchive_80242C18(CpuContext* ctx) {
-    static const uint32_t s_requestAddr = MKW_GADDR(80242C18);
-    static const bool s_requestOverridden =
-        GuestFunctions::NextTranslation(s_requestAddr) != GuestFunctions::BaseTranslation(s_requestAddr);
-    static const uint32_t s_loadArchiveTask = MKW_GADDR(80540038);
-    if (!s_requestOverridden && ctx && ctx->gpr[4] == s_loadArchiveTask) {
-        ctx->gpr[3] = ctx->gpr[5];
-        InvokeIndirectCpu(s_loadArchiveTask, ctx);
-        Audio_HLE_PollDeferred();
-        ctx->gpr[3] = 1u;
-        return;
-    }
-    MKW_GUEST_NEXT(80242C18)(ctx);
-}
-REGISTER_NATIVE_WRAPPER_AS(0x80242C18, TaskThread_request_FastArchive_80242C18,
-                           "TaskThread_request_FastArchive_80242C18");
 
