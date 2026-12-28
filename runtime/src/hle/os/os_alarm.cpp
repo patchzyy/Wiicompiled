@@ -397,9 +397,7 @@ void OS_HLE_RescheduleAfterWait()
     RunDeferredReschedule(interrupt.get());
 }
 
-// the translator calls this on the back edge of guest loops that only poll. on a console an interrupt
-// or a higher priority thread ends those. a loop that also reads the clock may not idle, it could be
-// timing something short.
+// deliver interrupts on guest loop back edges. workers and clock readers must not sleep.
 extern "C" void OS_HLE_ServicePollLoop(uint32_t mayIdle)
 {
     if (!OS_HLE_InterruptsEnabled() || VI_HLE_IsAdvancingRetrace()) {
@@ -411,13 +409,15 @@ extern "C" void OS_HLE_ServicePollLoop(uint32_t mayIdle)
     static int spins = 0;
     static auto lastSpin = std::chrono::steady_clock::time_point{};
     const auto now = std::chrono::steady_clock::now();
-    spins = now - lastSpin < std::chrono::microseconds(100) ? spins + 1 : 0;
+    static auto lastService = now;
+    constexpr auto interval = std::chrono::microseconds(100);
+    if (now - lastSpin >= interval) spins = 0;
+    else if (spins < kSpinsBeforeService) ++spins;
     lastSpin = now;
-    if (spins < kSpinsBeforeService) {
-        return;
-    }
-
-    if (mayIdle != 0) {
+    // throttle busy workers without starving loops slower than the spin threshold
+    const bool idle = mayIdle && spins >= kSpinsBeforeService;
+    if (!idle && now - lastService < interval) return;
+    if (idle) {
         VI_HLE_WaitForNextRetracePoll();
     }
 
@@ -433,7 +433,7 @@ extern "C" void OS_HLE_ServicePollLoop(uint32_t mayIdle)
         cpu->gpr[3] = 0;
         SelectThread_HLE(cpu);
     }
-    lastSpin = std::chrono::steady_clock::now();
+    lastService = lastSpin = std::chrono::steady_clock::now();
 }
 
 extern "C" void OS_HLE_BeginDeferredGuestCallbacks()

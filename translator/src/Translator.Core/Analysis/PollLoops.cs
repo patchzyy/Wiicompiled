@@ -11,7 +11,8 @@ namespace Translator.Core.Analysis;
 /// <summary>
 /// Finds loops that carry nothing from one iteration to the next. Nothing inside them can end them, so
 /// they wait for an interrupt or another thread. Their back edge gets a call that lets the runtime
-/// deliver those.
+/// deliver those. So does that of loops without an exit: a thread that never sleeps in one would keep
+/// every other thread from running.
 /// </summary>
 public sealed class PollLoops
 {
@@ -94,24 +95,43 @@ public sealed class PollLoops
             return effect;
         }
 
-        var result = function;
+        var services = new Dictionary<(string From, string To), bool>();
+        var trapped = TrappedBlocks(cfg);
         foreach (var latch in function.Blocks)
         {
             if (latch.Instructions.LastOrDefault() is IrJumpTable) continue;
             foreach (var header in cfg.Successors(latch.Label).Distinct())
             {
-                if (LoopBody(cfg, latch.Label, header, EffectOf, out var effect) is not { } labels) continue;
-                var body = function.Blocks.Where(block => labels.Contains(block.Label)).ToArray();
-                if (IsClockRead(body) || CarriesRegister(function, body, header) || CarriesStackSlot(body, header))
-                    continue;
+                var polls = LoopBody(cfg, latch.Label, header, EffectOf, out var effect) is { } labels &&
+                            OnlyPolls(function, header, labels);
+                if (!polls)
+                {
+                    if (effect != Effect.Harmful) continue;
+                    var closed = trapped.Contains(latch.Label) && NeverExits(cfg, latch.Label, header);
+                    if (!closed)
+                    {
+                        if (!RetriesCall(cfg, latch, header)) continue;
+                        // a different state of the same worker may keep taking another continue
+                        foreach (var from in cfg.Predecessors(header))
+                        {
+                            if (from != latch.Label && cfg.Blocks[from].Instructions.LastOrDefault() is not IrJumpTable &&
+                                LoopBody(cfg, from, header, static _ => Effect.None, out _) != null)
+                                services.TryAdd((from, header), false);
+                        }
+                    }
+                }
 
-                result = InsertOnEdge(result, latch.Label, header,
-                    new IrCall(string.Empty, ServiceHelper, [IrValue.Imm(effect == Effect.ReadsClock ? 0 : 1)]));
-                ++loopCount;
+                services[(latch.Label, header)] = polls && effect != Effect.ReadsClock;
             }
         }
 
-        return loopCount == 0 ? null : result;
+        loopCount = services.Count;
+        if (loopCount == 0) return null;
+        var result = function;
+        foreach (var ((from, to), mayIdle) in services)
+            result = InsertOnEdge(result, from, to,
+                new IrCall(string.Empty, ServiceHelper, [IrValue.Imm(mayIdle ? 1 : 0)]));
+        return result;
     }
 
     /// <summary>
@@ -138,6 +158,79 @@ public sealed class PollLoops
         }
 
         return body;
+    }
+
+    // a worker can retry a failed call on the same object until another thread runs.
+    // the callee may do work, so the retry must never sleep.
+    private bool RetriesCall(IrCfg cfg, IrBasicBlock latch, string header)
+    {
+        if (latch.Instructions.LastOrDefault() is not IrBranch { Condition: "beq" } branch ||
+            branch.TrueLabel != header) return false;
+
+        // the branch may have been split off from the compare
+        IEnumerable<IrInstruction> tail = latch.Instructions;
+        if (header != latch.Label && cfg.Predecessors(latch.Label) is [var from] &&
+            cfg.Successors(from).Count == 1)
+            tail = cfg.Blocks[from].Instructions.Concat(tail);
+
+        var ops = tail.Where(static op => op is not (IrTracePpc or IrComment or IrPhi)).ToArray();
+        if (ops is not [.., IrCall call, IrSetCrField { Left.RegisterName: { } result, Right.Constant: 0 } test, _] ||
+            IrRegisterDataFlow.BaseName(result) != "r3" ||
+            IrRegisterDataFlow.BaseName(branch.ConditionRegister) != $"cr{test.FieldIndex}" ||
+            !GuestTargetParser.TryParseAddress(call.Target, out var target) || _isNative(target) ||
+            !_functions.ContainsKey(target)) return false;
+
+        // require a fresh first argument from outside the loop, even across a switch
+        for (var i = ops.Length - 4; i >= 0; --i)
+        {
+            if (ops[i] is IrCall or IrIndirectCall) return false;
+            if (!IrRegisterDataFlow.Definitions(ops[i]).Any(static r => IrRegisterDataFlow.BaseName(r) == "r3"))
+                continue;
+            if (ops[i] is not (IrAssign or IrBinary { Op: "add", Right.Constant: not null })) return false;
+            var source = IrRegisterDataFlow.Uses(ops[i]).SingleOrDefault();
+            if (source == null || LoopBody(cfg, latch.Label, header, static _ => Effect.None, out _) is not { } loop)
+                return false;
+            return !loop.SelectMany(label => cfg.Blocks[label].Instructions)
+                .SelectMany(IrRegisterDataFlow.Definitions).Contains(source);
+        }
+        return false;
+    }
+
+    private bool OnlyPolls(IrFunction function, string header, HashSet<string> labels)
+    {
+        var body = function.Blocks.Where(block => labels.Contains(block.Label)).ToArray();
+        return !IsClockRead(body) && !CarriesRegister(function, body, header) && !CarriesStackSlot(body, header);
+    }
+
+    /// <summary>The blocks from which no path leaves the function. Most functions have none.</summary>
+    private static HashSet<string> TrappedBlocks(IrCfg cfg)
+    {
+        var trapped = cfg.Blocks.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var pending = new Stack<string>(cfg.Blocks.Values.Where(MayLeave).Select(static block => block.Label));
+        while (pending.TryPop(out var label))
+        {
+            if (!trapped.Remove(label)) continue;
+            foreach (var predecessor in cfg.Predecessors(label)) pending.Push(predecessor);
+        }
+
+        return trapped;
+
+        bool MayLeave(IrBasicBlock block) => block.Instructions.LastOrDefault() switch
+        {
+            IrBranch branch => !cfg.Blocks.ContainsKey(branch.TrueLabel) || !cfg.Blocks.ContainsKey(branch.FalseLabel),
+            IrJumpTable => true, // its cases may be incomplete
+            _ => cfg.Successors(block.Label).Count == 0
+        };
+    }
+
+    /// <summary>Whether the edge closes a loop that no block of it leaves, whichever way it repeats.</summary>
+    private static bool NeverExits(IrCfg cfg, string latch, string header)
+    {
+        HashSet<string>? Body(string from) => LoopBody(cfg, from, header, static _ => Effect.None, out _);
+
+        if (Body(latch) is not { } body) return false;
+        foreach (var other in cfg.Predecessors(header)) body.UnionWith(Body(other) ?? []);
+        return body.All(label => cfg.Successors(label).All(body.Contains));
     }
 
     // mftbu; mftb; mftbu again until both upper halves agree. it ends by itself.

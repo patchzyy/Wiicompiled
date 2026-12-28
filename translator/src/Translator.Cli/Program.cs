@@ -3526,9 +3526,8 @@ IEnumerable<uint> DiscoverCallbackTargetsCore(
             yield return returned;
         }
 
-        // Check both regular calls and tail calls (unconditional branches to external functions)
-        var isCallOrTailCall = ins.IsCall || ins.IsUnconditionalBranch;
-        if (isCallOrTailCall && ins.BranchTargets.Count == 1)
+        // check calls and tail calls. calls through a register have no branch target
+        if (ins.IsCall || (ins.IsUnconditionalBranch && ins.BranchTargets.Count == 1))
         {
             // Check all argument registers for values that look like function pointers
             foreach (var reg in argRegs)

@@ -63,15 +63,18 @@ extern "C" void GX__DrawDone() {
         GxWorker::Sync(PerfStats::WaitSite::GXDrawDone);
         BeginDeferredAuroraFrame();
     }
-    GX_SYNC_INLINE(PerfStats::WaitSite::GXDrawDone);
-    try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
     {
-        PerfStats::WaitScope wait{PerfStats::WaitSite::GXDrawDone};
-        GXDrawDone();
+        GX_SYNC_INLINE(PerfStats::WaitSite::GXDrawDone);
+        try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
+        {
+            PerfStats::WaitScope wait{PerfStats::WaitSite::GXDrawDone};
+            GXDrawDone();
+        }
+        GuestInterruptScope interrupt;
+        GxInterrupts::FinishDraw();
+        try { Memory::Write8(kGxDrawDoneFlagAddr, 1); } catch (...) {}
     }
-    GuestInterruptScope interrupt;
-    GxInterrupts::FinishDraw();
-    try { Memory::Write8(kGxDrawDoneFlagAddr, 1); } catch (...) {}
+    OS_HLE_RescheduleAfterWait();
 }
 PPC_NATIVE_OVERRIDE_VOID(GXDrawDone, GX__DrawDone, (), ());
 

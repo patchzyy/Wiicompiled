@@ -411,6 +411,7 @@ extern "C" void OSYieldThread_HLE(CpuContext* ctx)
 
     // a yield can pick the same thread indefinitely without entering the idle loop.
     if (level && IsGuestSymbolKnown(kSchedulerIdleFlagAddr)) {
+        VI_HLE_ProcessRetracesDeferred(8);
         OS_HLE_ProcessAlarmsDeferred(8);
         Audio_HLE_PollDeferred();
     }
