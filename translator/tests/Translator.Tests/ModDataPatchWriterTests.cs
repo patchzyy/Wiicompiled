@@ -230,6 +230,51 @@ public sealed class ModDataPatchWriterTests
         }
     }
 
+    [Fact]
+    public void WritePreservesCommandStreamOrderForDataPatches()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "mkw-mod-data-order-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            const uint moduleBase = 0x81200000u;
+            var chunk = new KamekChunk(0, 0, 0, 0x10, 0, 0, 0x30, new byte[0x10],
+            [
+                new KamekCommand(0, 0, KamekCommandId.Write16, true, 0x80001006u, [0x7530u]),
+                new KamekCommand(4, 0, KamekCommandId.Write32, true, 0x80001004u, [0x7C601B78u]),
+                new KamekCommand(8, 0, KamekCommandId.Write8, true, 0x80001005u, [0x11u]),
+                new KamekCommand(12, 0, KamekCommandId.CondWrite32, true, 0x80001004u, [0x12345678u, 0x7C111B78u]),
+                new KamekCommand(16, 0, KamekCommandId.Write32, true, 0x80001004u, [0xCAFEBABEu])
+            ]);
+            var manifest = new BaseManifest("test", 1, "RMCP01", "P", "hash", 0,
+                [new BaseSectionMetadata(".data", "main.dol", 0x80001000u, 0x80001010u, false, false, null, 0)],
+                [], "ranges.json");
+            var plan = KamekPatchPlanner.Build(chunk, manifest, moduleBase);
+            var cppPath = Path.Combine(root, "mod_data_patches.cpp");
+
+            ModDataPatchWriter.Write(cppPath, plan, 0x803992E0u, manifest, [], new byte[0x10], null, null,
+                0x10u, 0x40u, moduleBase, moduleBase, false);
+
+            var cpp = File.ReadAllText(cppPath);
+            var offsets = new[]
+            {
+                "    Memory::Write16(0x80001006u, 0x7530u);",
+                "    Memory::Write32(0x80001004u, 0x7C601B78u);",
+                "    Memory::Write8(0x80001005u, 0x11u);",
+                "    if (Memory::Read32(0x80001004u) == 0x7C111B78u) {",
+                "    Memory::Write32(0x80001004u, 0xCAFEBABEu);"
+            }.Select(line => cpp.IndexOf(line, StringComparison.Ordinal)).ToArray();
+            Assert.All(offsets, offset => Assert.True(offset >= 0));
+            Assert.Equal(offsets.Order(), offsets);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
     private static void Write(
         string path,
         byte[] moduleImage,

@@ -162,7 +162,7 @@ public static class ModDataPatchWriter
         sb.AppendLine("void ApplyDataPatches() {");
         sb.AppendLine("    InitializeModuleImage();");
         sb.AppendLine("    ApplyExecutableBasePatches();");
-        foreach (var patch in patchPlan.DataPatches.OrderBy(p => p.CommandAddress))
+        foreach (var patch in patchPlan.DataPatches)
         {
             EmitPatch(sb, patch, patchPlan.ModuleGuestBase);
         }
