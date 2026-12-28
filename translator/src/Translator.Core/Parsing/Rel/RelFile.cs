@@ -137,6 +137,12 @@ public sealed class RelFile
     public bool IsRso { get; }
     public string Name { get; }
     public uint Id { get; }
+
+    // without a mapped section, unlink has no address to distinguish reused ids.
+    public string Identity => IsRso || !Sections.Skip(1).Any(s => s.Size != 0)
+        ? Id.ToString("X8")
+        : Id.ToString("X8") + Convert.ToHexString(_raw.AsSpan(0x0C, (int)(Word(0x10) + Word(0x0C) * 8) - 0x0C));
+
     public uint FileSize => (uint)_raw.Length;
 
     /// <summary>Bytes the module takes in memory, bss included.</summary>

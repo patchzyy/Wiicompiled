@@ -114,7 +114,7 @@ internal static class NewGameCommand
         var dol = DolFile.Load(dolPath);
         var files = Path.Combine(disc, "files");
         var relFiles = new Dictionary<string, byte[]>();
-        var modulesById = new Dictionary<uint, (string Path, RelFile File)>();
+        var modules = new Dictionary<string, (string Path, RelFile File)>();
         var rsoFiles = new Dictionary<string, byte[]>();
         var selFiles = new Dictionary<string, byte[]>();
         if (TrackedFs.DirectoryExists(files))
@@ -124,9 +124,9 @@ internal static class NewGameCommand
             {
                 foreach (var (moduleName, data) in CpkModules.Read(archive))
                 {
-                    var modules = moduleName.EndsWith(".rso", StringComparison.OrdinalIgnoreCase) ? rsoFiles : selFiles;
+                    var target = moduleName.EndsWith(".rso", StringComparison.OrdinalIgnoreCase) ? rsoFiles : selFiles;
                     var asset = Path.Combine(Path.GetRelativePath(files, archive), moduleName);
-                    if (!modules.TryAdd(asset, data))
+                    if (!target.TryAdd(asset, data))
                         throw new InvalidDataException($"Duplicate module path: {asset}.");
                 }
             }
@@ -141,11 +141,11 @@ internal static class NewGameCommand
                     return;
                 }
                 var file = RelFile.Parse(path, data, floating: true);
-                if (!modulesById.TryAdd(file.Id, (path, file)))
+                if (!modules.TryAdd(file.Identity, (path, file)))
                 {
-                    var first = modulesById[file.Id].Path;
+                    var first = modules[file.Identity].Path;
                     if (!data.AsSpan().SequenceEqual(relFiles[first]))
-                        throw new InvalidDataException($"{first} and {path} both have module id {file.Id} but different contents.");
+                        throw new InvalidDataException($"{first} and {path} both have module id {file.Id} and the same header but different contents.");
                     Console.WriteLine($"Skipping identical REL copy: {asset}");
                     return;
                 }
@@ -216,7 +216,7 @@ internal static class NewGameCommand
         foreach (var (path, data) in rsoFiles.ToArray())
             if (!copies.Add(ChecksumUtilities.Sha256Hex(RelCompression.Decode(data)))) rsoFiles.Remove(path);
 
-        IReadOnlyList<RelImage> Link() => RsoLinker.Link(dol, modulesById.Values.Select(module => (module.File, (uint?)null)),
+        IReadOnlyList<RelImage> Link() => RsoLinker.Link(dol, modules.Values.Select(module => (module.File, (uint?)null)),
             rsoFiles.Select(module => ProjectInputs.Decode(module.Key, module.Value)),
             selFiles.Select(module => ProjectInputs.Decode(module.Key, module.Value)));
 
@@ -235,10 +235,10 @@ internal static class NewGameCommand
             ["game_id"] = id,
             ["dol_sha256"] = ChecksumUtilities.Sha256HexOfFile(dolPath)
         };
-        void AddInputs(string field, Dictionary<string, byte[]> modules)
+        void AddInputs(string field, Dictionary<string, byte[]> inputs)
         {
-            if (modules.Count == 0) return;
-            manifest[field] = modules.Select(module => new
+            if (inputs.Count == 0) return;
+            manifest[field] = inputs.Select(module => new
             {
                 path = module.Key.Replace('\\', '/'),
                 sha256 = ChecksumUtilities.Sha256Hex(module.Value)

@@ -45,16 +45,6 @@ void Rebase(uint32_t address, uint32_t base) { Memory::Write32(address, base + M
     throw std::runtime_error(message.str());
 }
 
-const RelModule& FindModule(uint32_t header) {
-    const uint32_t id = Memory::Read32(header);
-    for (const RelModule& module : RelModules()) {
-        if (!module.rsoSize && module.id == id) {
-            return module;
-        }
-    }
-    Fail(header, "which is not listed under rels in recomp.yml.");
-}
-
 uint8_t* ModuleRange(uint32_t base, uint32_t offset, uint32_t size) {
     if (!base || offset > UINT32_MAX - base || size > UINT32_MAX - (base + offset) ||
         !Memory::Contains(base + offset, size)) {
@@ -70,6 +60,41 @@ uint32_t SectionTableEnd(const RelModule& module) {
     if (table < kAlign || table > size || count > (size - table) / 8)
         throw std::runtime_error("Invalid REL section table.");
     return table + count * 8;
+}
+
+// ids can repeat, so the header and section table say which file this is
+const RelModule& FindModule(uint32_t header) {
+    const uint32_t id = Memory::Read32(header);
+    bool listed = false;
+    for (const RelModule& module : RelModules()) {
+        if (module.rsoSize || module.id != id) continue;
+        listed = true;
+        const uint32_t size = SectionTableEnd(module) - kSectionCount;
+        if (Memory::Contains(header + kSectionCount, size) &&
+            std::memcmp(ModuleRange(header, kSectionCount, size), module.image + kSectionCount, size) == 0) return module;
+    }
+    Fail(header, listed ? "but it is not a file recomp.yml names, or it is already linked."
+                        : "which is not listed under rels in recomp.yml.");
+}
+
+// linking changes the header, but the section table then points at the module's home
+const RelModule& FindLinkedModule(uint32_t header) {
+    const uint32_t id = Memory::Read32(header);
+    for (const RelModule& module : RelModules()) {
+        if (module.rsoSize || module.id != id) continue;
+        const uint32_t end = SectionTableEnd(module);
+        const uint32_t table = BigEndian::Read32(module.image + kSectionTable);
+        if (Memory::Read32(header + kSectionTable) != header + table || !Memory::Contains(header, end)) continue;
+        bool linked = true;
+        for (uint32_t entry = table + 8; entry < end && linked; entry += 8) {
+            const uint32_t offset = BigEndian::Read32(module.image + entry);
+            const uint32_t size = BigEndian::Read32(module.image + entry + 4);
+            const uint32_t home = offset & ~1u ? module.home + offset : size ? module.bss : offset;
+            linked = Memory::Read32(header + entry) == home && Memory::Read32(header + entry + 4) == size;
+        }
+        if (linked) return module;
+    }
+    Fail(header, "but it is not linked.");
 }
 
 void RebaseImports(const RelModule& module, uint32_t header, uint32_t delta, bool fixed) {
@@ -232,11 +257,6 @@ extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t fixed) {
     }
 
     const RelModule& module = FindModule(header);
-    const uint32_t tableEnd = SectionTableEnd(module);
-    if (std::memcmp(ModuleRange(header, kSectionCount, tableEnd - kSectionCount),
-                    module.image + kSectionCount, tableEnd - kSectionCount) != 0) {
-        Fail(header, "but it is not the file recomp.yml names, or it is already linked.");
-    }
     const uint32_t bssSize = Memory::Read32(header + kBssSize);
     if (!module.Floating() && (header != module.home || (bssSize && bss != module.bss))) {
         Fail(header, "not where recomp.yml says. Remove the module's address there and translate again.");
@@ -292,10 +312,7 @@ PPC_NATIVE_OVERRIDE(Link, OSLink_HLE, uint32_t, (uint32_t header, uint32_t bss, 
 
 // other modules keep pointing at this one's home, so there is nothing to undo in them.
 extern "C" uint32_t OSUnlink_HLE(uint32_t header) {
-    const RelModule& module = FindModule(header);
-    if (Memory::Read32(header + kSectionTable) != header + BigEndian::Read32(module.image + kSectionTable)) {
-        Fail(header, "but it is not linked.");
-    }
+    const RelModule& module = FindLinkedModule(header);
     RebaseImports(module, header, 0u - header, false);
     const uint32_t next = Memory::Read32(header + kNext);
     const uint32_t prev = Memory::Read32(header + kPrev);

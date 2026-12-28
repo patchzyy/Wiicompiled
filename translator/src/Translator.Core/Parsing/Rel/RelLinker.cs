@@ -20,7 +20,7 @@ public static class RelLinker
         IEnumerable<(RelFile File, IEnumerable<RelRelocation> Relocations)> rsos)
     {
         var images = new List<RelImage>();
-        var modules = new Dictionary<uint, RelImage>();
+        var identities = new Dictionary<string, RelImage>();
         var inputs = rels.Select(r => new Input(r.File, r.Address, r.File.ReadRelocations()))
             .Concat(rsos.Select(r => new Input(r.File, null, r.Relocations))).ToArray();
         var slots = PlanBranches(inputs);
@@ -46,8 +46,8 @@ public static class RelLinker
                 WriteIsland(image, slots, island, previous);
             if (address is null)
                 home = RelFile.AlignUp(image.Range.End, HomeAlignment);
-            if (!modules.TryAdd(file.Id, image))
-                throw new InvalidDataException($"{file.Name} and {modules[file.Id].Module.Name} both have module id {file.Id}.");
+            if (!identities.TryAdd(file.Identity, image))
+                throw new InvalidDataException($"{file.Name} and {identities[file.Identity].Module.Name} both have module id {file.Id} and the same header.");
             images.Add(image);
         }
 
@@ -59,6 +59,7 @@ public static class RelLinker
                     $"{first.Module.Name} and {second.Module.Name} overlap at 0x{second.LayoutStart:X8}. Leave out the address of modules the game does not always load at the same place.");
         }
 
+        var modules = images.ToLookup(image => image.Module.Id);
         island = 0;
         for (var i = 0; i < images.Count; i++)
         {
@@ -123,7 +124,7 @@ public static class RelLinker
     }
 
     private static void Relocate(RelImage image, IEnumerable<RelRelocation> relocations,
-        IReadOnlyDictionary<uint, RelImage> modules, IReadOnlyDictionary<uint, uint> slots, uint island)
+        ILookup<uint, RelImage> modules, IReadOnlyDictionary<uint, uint> slots, uint island)
     {
         foreach (var relocation in relocations)
         {
@@ -133,9 +134,14 @@ public static class RelLinker
             var target = relocation.Addend;
             if (relocation.ModuleId != 0)
             {
-                if (!modules.TryGetValue(relocation.ModuleId, out var module))
+                // oslink resolves a module against itself last, so its own id never means another module that shares it
+                var matches = modules[relocation.ModuleId];
+                var module = relocation.ModuleId == image.Module.Id ? image : matches.FirstOrDefault() ??
                     throw new InvalidDataException(
                         $"{image.Module.Name} needs module {relocation.ModuleId}, which is not one of the project's rels.");
+                if (module != image && matches.Count() > 1)
+                    throw new InvalidDataException(
+                        $"{image.Module.Name} needs module {relocation.ModuleId}, but {string.Join(", ", matches.Select(m => m.Module.Name))} all have that id.");
                 if (relocation.SymbolSection >= module.Module.Sections.Count)
                     throw new InvalidDataException(
                         $"{image.Module.Name} references missing section {relocation.SymbolSection} in {module.Module.Name}.");
