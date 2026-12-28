@@ -599,6 +599,27 @@ public static class ContinuationPlanner
                         }
                     }
                 }
+
+                if (TryGetUpdateBaseRegister(instruction, mnemonic, out var updateBase))
+                {
+                    nextState = nextState.WithoutLrOffset(updateBase);
+                    if (updateBase == "r1")
+                    {
+                        nextState = nextState.WithClearedStackOffsets();
+                    }
+                }
+
+                if (IsIndexedStore(mnemonic) &&
+                    TryGetInstructionReg(instruction, 1, out var indexedStoreBase) &&
+                    indexedStoreBase == "r1")
+                {
+                    nextState = nextState.WithClearedStackOffsets();
+                }
+            }
+
+            if (BranchDecrementsCtr(instruction, mnemonic))
+            {
+                nextState = nextState.WithCtrOffset(null);
             }
 
             if (instruction.IsCall || mnemonic == "bl" || mnemonic == "blrl")
@@ -761,6 +782,20 @@ public static class ContinuationPlanner
 
             switch (instruction.Mnemonic.ToLowerInvariant())
             {
+                case "stb":
+                    size = 1;
+                    return true;
+                case "stbu":
+                    size = 1;
+                    updatesStackPointer = true;
+                    return true;
+                case "sth":
+                    size = 2;
+                    return true;
+                case "sthu":
+                    size = 2;
+                    updatesStackPointer = true;
+                    return true;
                 case "stfs":
                     size = 4;
                     return true;
@@ -782,6 +817,72 @@ public static class ContinuationPlanner
                     return false;
             }
         }
+
+        static bool BranchDecrementsCtr(PpcInstruction instruction, string mnemonic)
+        {
+            if (mnemonic.StartsWith("bd", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            var primaryOpcode = instruction.Word >> 26;
+            var bo = (instruction.Word >> 21) & 0x1Fu;
+            if (primaryOpcode == 16u) // bc / bca / bcl / bcla
+            {
+                return (bo & 0x4u) == 0;
+            }
+
+            if (primaryOpcode == 19u) // bclr / bclrl
+            {
+                var xo = (instruction.Word >> 1) & 0x3FFu;
+                if (xo == 16u)
+                {
+                    return (bo & 0x4u) == 0;
+                }
+            }
+
+            return false;
+        }
+
+        static bool IsUpdateFormMemoryOp(string mnemonic) => mnemonic is
+            "lbzu" or "lbzux" or
+            "lhzu" or "lhzux" or
+            "lhau" or "lhaux" or
+            "lwzu" or "lwzux" or
+            "lfsu" or "lfsux" or
+            "lfdu" or "lfdux" or
+            "stbu" or "stbux" or
+            "sthu" or "sthux" or
+            "stwu" or "stwux" or
+            "stfsu" or "stfsux" or
+            "stfdu" or "stfdux";
+
+        static bool TryGetUpdateBaseRegister(PpcInstruction instruction, string mnemonic, out string baseRegister)
+        {
+            if (IsUpdateFormMemoryOp(mnemonic))
+            {
+                if (TryGetInstructionDisplacement(instruction, 1, out _, out baseRegister, out _))
+                {
+                    return true;
+                }
+
+                if (TryGetInstructionReg(instruction, 1, out baseRegister))
+                {
+                    return true;
+                }
+            }
+
+            baseRegister = string.Empty;
+            return false;
+        }
+
+        static bool IsIndexedStore(string mnemonic) => mnemonic is
+            "stbx" or "stbux" or
+            "sthx" or "sthux" or
+            "stwx" or "stwux" or
+            "stfsx" or "stfsux" or
+            "stfdx" or "stfdux" or
+            "sthbrx" or "stwbrx";
 
         static string NormalizeInstructionReg(string register) => register.ToLowerInvariant();
     }

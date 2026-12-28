@@ -516,6 +516,47 @@ public class LrRelativeContinuationTests
         Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
     }
 
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsCtrDecrementBranchBeforeBctr()
+    {
+        // bdnz decrements CTR, so CTR no longer equals LR at the final bctr.
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x7D8903A6u, // +04: mtctr r12
+            0x42000004u, // +08: bdnz +0x0C
+            0x4E800420u);// +0C: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsOverlappingByteStoreBeforeStackReload()
+    {
+        // stb overwrites one byte of the saved LR word, so reloading it cannot preserve LR.
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x91810008u, // +04: stw r12, 8(r1)
+            0x98610008u, // +08: stb r3, 8(r1)
+            0x81810008u, // +0C: lwz r12, 8(r1)
+            0x7D8903A6u, // +10: mtctr r12
+            0x4E800420u);// +14: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
+    [Fact]
+    public void FindLrMatchingBctrReturns_RejectsUpdateFormLoadModifyingLrBaseRegister()
+    {
+        // lwzu updates base register r12 to LR+4, so mtctr r12 no longer matches entry LR.
+        var instructions = Disassemble(
+            0x7D8802A6u, // +00: mflr r12
+            0x846C0004u, // +04: lwzu r3, 4(r12)
+            0x7D8903A6u, // +08: mtctr r12
+            0x4E800420u);// +0C: bctr
+
+        Assert.Empty(ContinuationPlanner.FindLrMatchingBctrReturns(instructions, 0x81800000u));
+    }
+
     private static uint AddiR31(int offset) => 0x3BFF0000u | (uint)(offset & 0xFFFF);
 
     private static IReadOnlyList<PpcInstruction> Disassemble(params uint[] words)
