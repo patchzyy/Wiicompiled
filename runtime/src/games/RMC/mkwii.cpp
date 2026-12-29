@@ -7,6 +7,8 @@
 #include "music_attenuation.h"
 #include "runtime_product.h"
 
+uint32_t ModelOfMatrices(uint32_t address);
+
 namespace {
 
 [[maybe_unused]] const bool g_mkwiiHooksInstalled = [] {
@@ -14,13 +16,14 @@ namespace {
         .title = "Mario Kart Wii",
         .logName = RuntimeProduct::IsRetroRewind() ? "retro_rewind" : "base",
         .windowTitle = RuntimeProduct::Active().displayName,
-        .frameInterpolationLabel = "Race frame interpolation (experimental)",
         .keyboardDefaults = "Default: WASD to steer, mouse left to accelerate, Space to brake.",
         .options = "--race[=<course id>] or --race-cpu",
         .parseOption = BootRace::ParseArgument,
         .startsUnattended = BootRace::Requested,
         .fitCanvas = Mkwii::FitCanvas,
         .beforeOffscreenDraw = Mkwii::KeepOffscreenScale,
+        .paneHandover = true,
+        .modelOfMatrices = ModelOfMatrices,
         .handleEvents = FriendCodeKeyboard::HandleEvents,
         .adjustPads = MotionTrick::Apply,
         .tickAudio = MusicAttenuation::TickGuest,

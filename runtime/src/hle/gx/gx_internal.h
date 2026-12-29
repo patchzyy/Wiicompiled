@@ -271,6 +271,9 @@ struct HleGxState {
     uint64_t fifoPendingDrawGeneration = 0;
     uint32_t fifoDirectBytesRemaining = 0;
     uint32_t fifoDirectVertexSize = 0;
+    // optional owner of subsequent particle quads
+    uint32_t particle = 0;
+    uint32_t matrixObject = 0;
 
     void ResetForInit();
     void ResetVertex();

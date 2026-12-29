@@ -2,6 +2,7 @@
 #include "../src/hle/gx/gx_internal.h"
 #include "../src/hle/gx/gx_cp_decode.h"
 #include "../src/hle/gx/gx_vtx_shadow.h"
+#include "gx/frame_interpolation.hpp"
 #include "isa/big_endian.h"
 
 #include <algorithm>
@@ -1470,5 +1471,21 @@ TEST_F(RuntimeVtxShadowTest, RepeatedCpLoadsAreAppliedAgainAfterOtherWrites) {
             EXPECT_EQ(tracker.VtxAttrFmts()[GX_VTXFMT0][GX_VA_TEX5].type, GX_S8);
         }
     }
+}
+
+// Frame interpolation knows the matrices of an array by the model that GXSetArray named for it. A list that puts the
+// array elsewhere does not say whose it is then.
+TEST_F(RuntimeVtxShadowTest, ArrayPutElsewhereByCpWriteHasNoModel) {
+    constexpr uint8_t kPosMtxArrayBase = 0xA0 + GX_POS_MTX_ARRAY - GX_VA_POS;
+    aurora::gx::detail::g_frameInterpolationFps = 120;
+    GxCpDecode::ApplyCpRegWrite(kPosMtxArrayBase, 0x1000);
+    GXSetPosMtxArrayObject(7);
+    GxCpDecode::ApplyCpRegWrite(kPosMtxArrayBase, 0x1000);
+    decode_fifo(capture_fifo());
+    EXPECT_EQ(gxState().pnMtxArrayObject, 7u);
+    GxCpDecode::ApplyCpRegWrite(kPosMtxArrayBase, 0x2000);
+    decode_fifo(capture_fifo());
+    EXPECT_EQ(gxState().pnMtxArrayObject, 0u);
+    aurora::gx::detail::g_frameInterpolationFps = 0;
 }
 } // namespace

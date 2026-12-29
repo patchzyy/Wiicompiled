@@ -648,13 +648,6 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         timing.missedRetrace = frame.Late();
         timing.retracesElapsed = frame.elapsed;
         timing.slackMs = std::chrono::duration<float, std::milli>(paceDeadline - sequenceStart).count();
-        // Stamp the sealed frame's presentation schedule so Aurora paces interpolated slots against
-        // this same VI timeline. Anchor to the NEXT retrace boundary, not the period just produced,
-        // since slots anchored to the current period would already be expired by seal time. Encoding
-        // overruns are corrected by sliding the whole slot group forward onto a later boundary of this
-        // same grid, so this stays the single cadence authority. Anchors must also be strictly
-        // monotonic: two frames sealed before lastRetrace advances would collide on one boundary and
-        // burst-present, so a colliding anchor steps onto the next grid point instead of repeating it.
         uint64_t anchorNanos = baseNanos + intervalNanos;
         if (s_lastPresentAnchorNanos != 0 && anchorNanos <= s_lastPresentAnchorNanos) {
             anchorNanos = s_lastPresentAnchorNanos + intervalNanos;

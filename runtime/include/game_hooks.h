@@ -18,7 +18,7 @@ struct GameHooks {
     std::string_view windowTitle;
 
     // texts in the settings menu.
-    const char* frameInterpolationLabel = "Frame interpolation (experimental)";
+    const char* frameInterpolationLabel = "Enhanced Frame Interpolation";
     const char* keyboardDefaults = "Default: WASD for the stick, mouse left for A, Space for B.";
 
     // command-line options of the game: how they are listed in an error, whether an argument was
@@ -32,6 +32,9 @@ struct GameHooks {
 
     // runs once a frame, before the first offscreen picture is drawn.
     void (*beforeOffscreenDraw)() = nullptr;
+
+    bool paneHandover = false;
+    uint32_t (*modelOfMatrices)(uint32_t address) = nullptr;
 
     // window events, the pad statuses the game is about to read, and a tick on the audio path.
     void (*handleEvents)(const AuroraEvent* events) = nullptr;

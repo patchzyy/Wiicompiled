@@ -3,6 +3,9 @@
 #include "game_hooks.h"
 #include <dolphin/gx/GXCommandList.h>
 
+#include <aurora/gfx.h>
+#include <dolphin/gx/GXAurora.h>
+
 namespace {
     static void UpdateProjectionVectorFromMatrix(const float* mtxRowMajor, GXProjectionType projType) {
         g_projectionVector[0] = (projType == GX_PERSPECTIVE) ? 0.0f : 1.0f;
@@ -152,16 +155,24 @@ extern "C" void GX__LoadPosMtxImm(uint32_t ma, uint32_t id) {
         RecordImmediateMtx(mtx, id * 4, 3, 4);
         return;
     }
-    GxWorker::Run([mtx, id] { GXLoadPosMtxImm(mtx.data(), id); });
+    GxWorker::Run([mtx, id, raw] {
+        GXLoadPosMtxImm(mtx.data(), id);
+        GXSetPosMtxSource(id, raw);
+    });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXLoadPosMtxImm, GX__LoadPosMtxImm, (uint32_t ma, uint32_t id), (ma, id));
 
 template <GXAttr Attr>
 static void LoadIndexedMtx(uint16_t index, uint32_t id) {
     constexpr size_t words = Attr == GX_POS_MTX_ARRAY ? 12 : 9;
-    const auto apply = [id](const std::array<float, words>& src) {
+    const auto apply = [id, index](const std::array<float, words>& src, const void* raw) {
         if constexpr (Attr == GX_POS_MTX_ARRAY) {
             GXLoadPosMtxImm(src.data(), id);
+            if (g_hleGxState.matrixObject) {
+                GXSetPosMtxObject(id, g_hleGxState.matrixObject, index);
+            } else {
+                GXSetPosMtxSource(id, raw);
+            }
         } else {
             std::array<float, 12> mtx{};
             for (uint32_t row = 0; row < 3; ++row) {
@@ -185,9 +196,9 @@ static void LoadIndexedMtx(uint16_t index, uint32_t id) {
         if (!actual) return;
         if (snapshot && (actual == expected ||
                          CanonicalizeGxMainRamAddress(actual) == CanonicalizeGxMainRamAddress(expected))) {
-            apply(*snapshot);
+            apply(*snapshot, read(actual));
         } else if (const void* raw = read(actual)) {
-            apply(GxStream::ReadBEF32Array<words>(raw));
+            apply(GxStream::ReadBEF32Array<words>(raw), raw);
         }
     };
 

@@ -1,6 +1,11 @@
 // gx_vertex.cpp - Vertex Descriptor and Attribute Functions
 #include "gx_internal.h"
+#include "game_hooks.h"
 #include "gx_stream_common.h"
+
+#include <aurora/gfx.h>
+#include <dolphin/gx/GXAurora.h>
+
 #include "gx_vtx_shadow.h"
 #include "fiber_manager.h"
 #include "hle_stubs.h"
@@ -281,7 +286,16 @@ extern "C" void GX__SetArray(uint32_t a, uint32_t ba, uint32_t str) {
         ? ba : DecodeCpArrayBaseGuestAddress(ba);
     const auto stride = static_cast<uint8_t>(str);
     if (!GxWorker::OnWorker()) g_apiVtxArrays.byAttr[attr] = {base, stride};
-    GxWorker::Run([attr, base, stride] { g_hleGxState.vtxArray[attr] = {base, stride}; });
+    const uint32_t model = attr == GX_POS_MTX_ARRAY && g_gameHooks.modelOfMatrices && !GxWorker::OnWorker() &&
+                                   aurora_get_frame_interpolation_fps() != 0
+                               ? g_gameHooks.modelOfMatrices(base) : 0;
+    GxWorker::Run([attr, base, stride, model] {
+        g_hleGxState.vtxArray[attr] = {base, stride};
+        if (attr == GX_POS_MTX_ARRAY) {
+            g_hleGxState.matrixObject = model;
+            GXSetPosMtxArrayObject(model);
+        }
+    });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetArray, GX__SetArray, (uint32_t a, uint32_t ba, uint32_t str), (a, ba, str));
 
@@ -396,6 +410,9 @@ extern "C" void GX__Begin_HLE(uint32_t t, uint32_t vf, uint32_t nv) {
 
 static void GxBeginImpl(uint32_t t, uint32_t vf, uint32_t nv) {
     GxStream::PublishAuroraVtxState(static_cast<GXVtxFmt>(vf));
+    if (g_hleGxState.particle != 0 && t == GX_QUADS && nv == 4) {
+        GXSetVertexOwner(g_hleGxState.particle);
+    }
     g_hleGxState.currentVtxFmt=(GXVtxFmt)vf; g_hleGxState.currentPrim=(GXPrimitive)t;
     g_hleGxState.vertsRemaining=nv; g_hleGxState.inBegin=nv!=0; g_hleGxState.auroraBeginCalled=false;
     g_hleGxState.fifoReadOffset = 0;
