@@ -33,11 +33,7 @@ std::vector<std::string> g_launchArguments;
 [[noreturn]] void EndProcess() noexcept {
     std::fflush(stdout);
     std::fflush(stderr);
-#if defined(_WIN32)
-    ::ExitProcess(0);
-#else
-    std::_Exit(EXIT_SUCCESS);
-#endif
+    EndProcessAtOnce(EXIT_SUCCESS);
 }
 
 bool StartNewInstance() noexcept {

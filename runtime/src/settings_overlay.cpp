@@ -95,22 +95,9 @@ bool g_audioMuted = RuntimeConfigFile::AudioMuted(false);
 int32_t g_muteHotkey = RuntimeConfigFile::MuteHotkey(SDL_SCANCODE_BACKSLASH);
 bool g_audioMixWorker = RuntimeConfigFile::AudioMixWorkerEnabled(true);
 bool g_attenuateMusicWhenMediaPlays = RuntimeConfigFile::AttenuateMusicWhenMediaPlays(false);
-int g_frameInterpolationMode = [] {
-    switch (RuntimeConfigFile::FrameInterpolationFps(0)) {
-    case 120:
-        return 1;
-    case 180:
-        return 2;
-    case 240:
-        return 3;
-    case 300:
-        return 4;
-    case 360:
-        return 5;
-    default:
-        return 0;
-    }
-}();
+// Pictures per second: 0 for the game's own 60, 1 for as many as the display shows, or a number of one's own.
+uint32_t g_frameRate = RuntimeConfigFile::FrameInterpolationFps(0);
+uint32_t g_picturesAhead = RuntimeConfigFile::FrameInterpolationAhead(0);
 int g_displayMode = [] {
     const std::string mode = RuntimeConfigFile::DisplayMode("windowed");
     if (mode == "borderless") {
@@ -130,12 +117,39 @@ bool g_showFps = RuntimeConfigFile::ShowFps(true);
 const bool g_debugOptions = RuntimeConfigFile::DebugOptions(false);
 bool g_debugOverlay = g_debugOptions && RuntimeConfigFile::DebugOverlay(false);
 bool g_lateTickStart = RuntimeConfigFile::LateTickStart(false);
-bool g_vblankPacedPresents = RuntimeConfigFile::VblankPacedPresents(false);
 bool g_forceAspect = RuntimeConfigFile::ForceAspectEnabled();
 bool g_widescreen = RuntimeConfigFile::WidescreenEnabled(true);
 #if defined(__APPLE__)
 bool g_metalFxSpatialUpscaling = RuntimeConfigFile::MetalFxSpatialUpscaling(false);
 #endif
+
+struct DlssModeItem {
+    const char* label;
+    const char* configName;
+    AuroraDlssMode mode;
+};
+constexpr std::array<DlssModeItem, 6> kDlssModes = {{
+    {"Off", "off", AURORA_DLSS_OFF},
+    {"DLAA (full resolution)", "dlaa", AURORA_DLSS_DLAA},
+    {"Quality", "quality", AURORA_DLSS_QUALITY},
+    {"Balanced", "balanced", AURORA_DLSS_BALANCED},
+    {"Performance", "performance", AURORA_DLSS_PERFORMANCE},
+    {"Ultra Performance", "ultra_performance", AURORA_DLSS_ULTRA_PERFORMANCE},
+}};
+const DlssModeItem* g_dlssMode = [] {
+    const std::string name = RuntimeConfigFile::DlssMode();
+    const auto it = std::find_if(kDlssModes.begin(), kDlssModes.end(),
+                                 [&](const DlssModeItem& item) { return name == item.configName; });
+    return it != kDlssModes.end() ? &*it : &kDlssModes.front();
+}();
+uint32_t g_dlssGeneratedFrames = RuntimeConfigFile::DlssGeneratedFrames();
+// How many the display mode was last chosen for.
+uint32_t g_expectedGeneratedFrames = 0;
+// The renderers of the 3D scene, the name tags and the HUD each have their own part of the depth range. The scene's is
+// the farthest and starts here.
+constexpr float kSceneDepthStart = 0.16f;
+// A kart is about 260 units long.
+constexpr float kUnitsPerMeter = 140.0f;
 uint32_t g_disabledPostProcessingPaths = RuntimeConfigFile::DisabledPostProcessingPaths(0);
 std::array<int32_t, PAD_MAX_CONTROLLERS> g_configuredControllerIndices = [] {
     std::array<int32_t, PAD_MAX_CONTROLLERS> indices{};
@@ -202,14 +216,34 @@ constexpr std::array<ResolutionItem, 8> kResolutions = {{
     {"3x", 3.0f}, {"4x", 4.0f}, {"6x", 6.0f}, {"8x", 8.0f},
 }};
 
-constexpr std::array<uint32_t, 6> kFrameInterpolationTargetFps{0, 120, 180, 240, 300, 360};
+constexpr std::array<uint32_t, 13> kFrameRates{0, AURORA_INTERPOLATION_DISPLAY_RATE, 75, 90, 100, 120, 144, 165, 180, 200,
+                                               240, 300, 360};
 
-bool IsHighResolutionScale(float scale) {
-    return std::fabs(scale - 6.0f) < 0.001f || std::fabs(scale - 8.0f) < 0.001f;
+constexpr ImVec4 kWarnColor{1.0f, 0.75f, 0.25f, 1.0f};
+
+// With Super Resolution the picture is as large as in the window, and DLSS picks the size to render at.
+bool DlssSetsResolution() {
+    AuroraDlssInfo info{};
+    aurora_get_dlss_info(&info);
+    return info.superResolution == AURORA_DLSS_STATUS_ACTIVE || info.superResolution == AURORA_DLSS_STATUS_WAITING;
 }
 
-bool IsHighFrameRateMode() {
-    return kFrameInterpolationTargetFps[static_cast<size_t>(g_frameInterpolationMode)] > 60;
+// Whether DLSS makes frames in races, or is about to. The renderer's own interpolation is off then.
+bool DlssGeneratesFrames() {
+    AuroraDlssInfo info{};
+    aurora_get_dlss_info(&info);
+    return info.frameGeneration == AURORA_DLSS_STATUS_ACTIVE || info.frameGeneration == AURORA_DLSS_STATUS_WAITING ||
+           info.frameGeneration == AURORA_DLSS_STATUS_PREPARING;
+}
+
+// Frame rate on screen that the settings ask for, or 0 when nothing adds frames.
+uint32_t TargetPresentedFps() {
+    if (DlssGeneratesFrames()) {
+        AuroraDlssInfo info{};
+        aurora_get_dlss_info(&info);
+        return 60 * ((info.generatedFrames != 0 ? info.generatedFrames : g_dlssGeneratedFrames) + 1);
+    }
+    return aurora_get_interpolated_picture_rate();
 }
 
 void SetResolutionScale(float scale) {
@@ -217,12 +251,6 @@ void SetResolutionScale(float scale) {
     g_resolutionScale = scale;
     VISetFrameBufferScale(scale);
     RuntimeConfigFile::SetResolutionMultiplier(scale);
-}
-
-void LimitResolutionForFrameRate() {
-    if (IsHighFrameRateMode() && IsHighResolutionScale(g_resolutionScale)) {
-        SetResolutionScale(4.0f);
-    }
 }
 
 using ControllerNames::FindNativeButton;
@@ -1173,6 +1201,98 @@ void DrawAudioSettings() {
     }
 }
 
+const char* DlssStatusText(AuroraDlssStatus status, const char* library) {
+    static std::string missing;
+    switch (status) {
+    case AURORA_DLSS_STATUS_OFF:
+    case AURORA_DLSS_STATUS_ACTIVE:
+        break;
+    case AURORA_DLSS_STATUS_WAITING:
+        return "Starts with the next race.";
+    case AURORA_DLSS_STATUS_PREPARING:
+        return "Compiling shaders for it. It switches on when they are ready.";
+    case AURORA_DLSS_STATUS_LIBRARY_MISSING:
+        missing = std::string("Not installed: NVIDIA's ") + library + " was not found.";
+        return missing.c_str();
+    case AURORA_DLSS_STATUS_DRIVER_TOO_OLD:
+        return "Needs a newer NVIDIA driver.";
+    case AURORA_DLSS_STATUS_GPU_SCHEDULING_OFF:
+        return "Turn on hardware-accelerated GPU scheduling in Windows' graphics settings and restart the PC.";
+    case AURORA_DLSS_STATUS_UNSUPPORTED:
+        return "This graphics card cannot run it.";
+    case AURORA_DLSS_STATUS_ERROR:
+        return "Could not be started. The log says why.";
+    }
+    return nullptr;
+}
+
+void DrawDlssNote(const char* text) {
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Scaled(380.0f));
+    ImGui::TextDisabled("%s", text);
+    ImGui::PopTextWrapPos();
+}
+
+// Only shown where it can run: with an NVIDIA card on Direct3D 12 and NVIDIA's libraries, which not everybody has. Where
+// it was switched on before, it says what is missing.
+void DrawDlssSettings() {
+    static const bool installed = aurora_dlss_installed();
+    const bool switchedOn = g_dlssMode->mode != AURORA_DLSS_OFF || g_dlssGeneratedFrames != 0;
+    if (!aurora_dlss_possible() || (!installed && !switchedOn)) {
+        return;
+    }
+    AuroraDlssInfo info{};
+    aurora_get_dlss_info(&info);
+    if (ImGui::BeginCombo("NVIDIA DLSS", g_dlssMode->label)) {
+        for (const auto& item : kDlssModes) {
+            const bool selected = g_dlssMode == &item;
+            if (ImGui::Selectable(item.label, selected) && !selected) {
+                g_dlssMode = &item;
+                aurora_set_dlss_mode(item.mode);
+                RuntimeConfigFile::SetDlssMode(item.configName);
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (const char* status = DlssStatusText(info.superResolution, "nvngx_dlss.dll")) {
+        DrawDlssNote(status);
+    } else if (info.superResolution == AURORA_DLSS_STATUS_ACTIVE) {
+        ImGui::TextDisabled("Renders %ux%u, shows %ux%u.", info.renderWidth, info.renderHeight, info.outputWidth,
+                            info.outputHeight);
+    }
+
+    constexpr std::array<const char*, 6> kGeneratedFrames{
+        "Off", "2x (120 FPS)", "3x (180 FPS)", "4x (240 FPS)", "5x (300 FPS)", "6x (360 FPS)",
+    };
+    if (ImGui::BeginCombo("NVIDIA DLSS frame generation", kGeneratedFrames[g_dlssGeneratedFrames])) {
+        for (uint32_t count = 0; count < kGeneratedFrames.size(); ++count) {
+            const bool selected = g_dlssGeneratedFrames == count;
+            // What the card can do is known once DLSS has been started.
+            const bool available = info.maxGeneratedFrames == 0 || count <= info.maxGeneratedFrames;
+            ImGui::BeginDisabled(!available);
+            if (ImGui::Selectable(kGeneratedFrames[count], selected) && !selected) {
+                g_dlssGeneratedFrames = count;
+                aurora_set_dlss_generated_frames(count);
+                RuntimeConfigFile::SetDlssGeneratedFrames(count);
+            }
+            ImGui::EndDisabled();
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (info.frameGeneration == AURORA_DLSS_STATUS_WAITING && !aurora_display_shows_interpolation()) {
+        DrawDlssNote("Needs a display with more than 60 Hz.");
+    } else if (const char* status = DlssStatusText(info.frameGeneration, "nvngx_dlssg.dll")) {
+        DrawDlssNote(status);
+    } else if (info.frameGeneration == AURORA_DLSS_STATUS_ACTIVE && info.generatedFrames < g_dlssGeneratedFrames) {
+        ImGui::TextDisabled("This graphics card goes up to %ux.", info.generatedFrames + 1);
+    }
+}
+
 void DrawGraphicsSettings() {
     g_displayMode = static_cast<int>(aurora_get_display_mode());
     if (ImGui::BeginCombo("Aspect ratio (restart required)", g_widescreen ? "16:9" : "4:3")) {
@@ -1232,20 +1352,71 @@ void DrawGraphicsSettings() {
     if (g_displayMode == AURORA_DISPLAY_MODE_EXCLUSIVE) {
         ImGui::TextDisabled(
             "Requests the closest native-resolution display mode to the output frame "
-            "rate (60 Hz, or the frame interpolation target).");
+            "rate (60 Hz, or what is picked for Enhanced Frame Interpolation).");
     }
-    constexpr std::array<const char*, kFrameInterpolationTargetFps.size()> kFrameInterpolationModes{
-        "Off", "120 FPS", "180 FPS", "240 FPS", "300 FPS", "360 FPS",
+    const auto frameRateLabel = [](uint32_t frameRate) -> std::string {
+        if (frameRate == 0) {
+            return "Off (60 FPS)";
+        }
+        if (frameRate == AURORA_INTERPOLATION_DISPLAY_RATE) {
+            const double refreshRate = aurora_get_display_refresh_rate();
+            return refreshRate > 0.0 ? "My monitor (" + std::to_string(std::lround(refreshRate)) + " FPS)" : "My monitor";
+        }
+        return std::to_string(frameRate) + " FPS";
     };
-    const char* currentFrameInterpolationMode =
-        kFrameInterpolationModes[static_cast<size_t>(g_frameInterpolationMode)];
-    bool frameInterpolationModeChanged = false;
-    if (ImGui::BeginCombo("Race frame interpolation (experimental)", currentFrameInterpolationMode)) {
-        for (int mode = 0; mode < static_cast<int>(kFrameInterpolationModes.size()); ++mode) {
-            const bool selected = g_frameInterpolationMode == mode;
-            if (ImGui::Selectable(kFrameInterpolationModes[static_cast<size_t>(mode)], selected)) {
-                g_frameInterpolationMode = mode;
-                frameInterpolationModeChanged = true;
+    // DLSS generates its frames instead.
+    ImGui::BeginDisabled(DlssGeneratesFrames());
+    bool frameRateChanged = false;
+    const auto offerFrameRate = [&](uint32_t frameRate) {
+        const bool selected = g_frameRate == frameRate;
+        if (ImGui::Selectable(frameRateLabel(frameRate).c_str(), selected)) {
+            frameRateChanged = !selected;
+            g_frameRate = frameRate;
+        }
+        if (selected) {
+            ImGui::SetItemDefaultFocus();
+        }
+    };
+    if (ImGui::BeginCombo("Enhanced Frame Interpolation", frameRateLabel(g_frameRate).c_str())) {
+        for (const uint32_t frameRate : kFrameRates) {
+            offerFrameRate(frameRate);
+        }
+        // One of the player's own, from the configuration file.
+        if (std::ranges::find(kFrameRates, g_frameRate) == kFrameRates.end()) {
+            offerFrameRate(g_frameRate);
+        }
+        ImGui::EndCombo();
+    }
+    if (frameRateChanged) {
+        GX_SYNC_INLINE();
+        aurora_set_frame_interpolation_fps(g_frameRate);
+        RuntimeConfigFile::SetFrameInterpolationFps(g_frameRate);
+        if (aurora_get_display_mode() == AURORA_DISPLAY_MODE_EXCLUSIVE) {
+            // Re-apply exclusive mode so the display refresh tracks the new target.
+            aurora_set_display_mode(AURORA_DISPLAY_MODE_EXCLUSIVE);
+        }
+    }
+    struct DelayChoice {
+        uint32_t ahead;
+        const char* label;
+    };
+    static constexpr std::array<DelayChoice, 3> kDelayChoices{{
+        {0, "Smoothest"},
+        {50, "Shorter (8 ms less)"},
+        {100, "Shortest (17 ms less)"},
+    }};
+    ImGui::BeginDisabled(g_frameRate == 0);
+    // Between two of them, as from the configuration file, the next smoother one is named.
+    const auto delayChoice =
+        std::ranges::find_if(kDelayChoices.rbegin(), kDelayChoices.rend(),
+                             [](const DelayChoice& choice) { return choice.ahead <= g_picturesAhead; });
+    if (ImGui::BeginCombo("Delay", delayChoice->label)) {
+        for (const auto& choice : kDelayChoices) {
+            const bool selected = choice.ahead == delayChoice->ahead;
+            if (ImGui::Selectable(choice.label, selected) && choice.ahead != g_picturesAhead) {
+                g_picturesAhead = choice.ahead;
+                aurora_set_frame_interpolation_ahead(static_cast<float>(g_picturesAhead) / 100.0f);
+                RuntimeConfigFile::SetFrameInterpolationAhead(g_picturesAhead);
             }
             if (selected) {
                 ImGui::SetItemDefaultFocus();
@@ -1253,20 +1424,20 @@ void DrawGraphicsSettings() {
         }
         ImGui::EndCombo();
     }
-    if (frameInterpolationModeChanged) {
-        GX_SYNC_INLINE();
-        const uint32_t targetFps = kFrameInterpolationTargetFps[static_cast<size_t>(g_frameInterpolationMode)];
-        aurora_set_frame_interpolation_fps(targetFps);
-        RuntimeConfigFile::SetFrameInterpolationFps(targetFps);
-        LimitResolutionForFrameRate();
-        if (aurora_get_display_mode() == AURORA_DISPLAY_MODE_EXCLUSIVE) {
-            // Re-apply exclusive mode so the display refresh tracks the new target.
-            aurora_set_display_mode(AURORA_DISPLAY_MODE_EXCLUSIVE);
-        }
-    }
+    ImGui::EndDisabled();
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Scaled(380.0f));
-    ImGui::TextDisabled("Frame interpolation is experimental, you might find visual artifacts");
+    ImGui::TextDisabled("The game itself still runs at 60. The pictures in between show everything where it is at that "
+                        "moment. \"My monitor\" is the smoothest. A shorter delay shows where things are about to be, so "
+                        "they can overshoot a little when they change direction.");
+    AuroraPictureTiming pictureTiming{};
+    aurora_get_picture_timing(&pictureTiming);
+    if (g_frameRate != 0 && pictureTiming.stride != 1) {
+        ImGui::TextColored(kWarnColor, "This computer can't keep up, so there are fewer pictures for now. A lower resolution "
+                                       "helps.");
+    }
     ImGui::PopTextWrapPos();
+    ImGui::EndDisabled();
+    DrawDlssSettings();
 #if defined(__APPLE__)
     const bool metalFxSupported = aurora_is_metalfx_spatial_supported();
     ImGui::BeginDisabled(!metalFxSupported);
@@ -1342,17 +1513,6 @@ void DrawGraphicsSettings() {
             "Frame time graphs for game frames and for every presented frame (interpolated included), "
             "interpolation health and renderer stats. Forces Show FPS on.");
         ImGui::PopTextWrapPos();
-#if defined(_WIN32)
-        // The display vblank grid comes from DWM; elsewhere the option would do nothing.
-        if (ImGui::Checkbox("Pace presents on display vblanks", &g_vblankPacedPresents)) {
-            aurora_set_vblank_paced_presents(g_vblankPacedPresents);
-            RuntimeConfigFile::SetVblankPacedPresents(g_vblankPacedPresents);
-        }
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Scaled(380.0f));
-        ImGui::TextDisabled("With VSync and frame interpolation on Windows, times each present against the display's "
-                            "refresh instead of the game's frame grid: short system stalls drop fewer frames.");
-        ImGui::PopTextWrapPos();
-#endif
     }
     ImGui::Separator();
     ImGui::Text("Graphics API: %s", GraphicsApiDisplayName());
@@ -1372,7 +1532,6 @@ constexpr float kLatePresentMs = 1.0f;
 constexpr ImU32 kBusyColor = IM_COL32(255, 170, 60, 220);
 constexpr ImU32 kWaitColor = IM_COL32(110, 160, 255, 200);
 constexpr ImVec4 kHeaderColor{0.55f, 0.8f, 1.0f, 1.0f};
-constexpr ImVec4 kWarnColor{1.0f, 0.75f, 0.25f, 1.0f};
 
 struct StepSample {
     float ms = 0.0f;     // duration, also the plotted height
@@ -1486,9 +1645,7 @@ struct InterpolationRates {
     uint64_t lastSkippedSlots = 0;
     float sealedPerSecond = 0.0f;
     float lowMatchPercent = 0.0f;
-    float replayUnsafePercent = 0.0f;
-    float slotReductionsPerSecond = 0.0f;
-    float lateSealDropsPerSecond = 0.0f;
+    float lateFramesPerSecond = 0.0f;
     float skippedSlotsPerSecond = 0.0f;
 };
 InterpolationRates g_interpolationRates;
@@ -1517,10 +1674,7 @@ void UpdateInterpolationRates(const AuroraFrameInterpolationDiagnostics& now) {
     const float sealed = delta(now.framesSealed, rates.last.framesSealed);
     rates.sealedPerSecond = sealed / seconds;
     rates.lowMatchPercent = sealed > 0 ? 100.0f * delta(now.framesLowMatch, rates.last.framesLowMatch) / sealed : 0;
-    rates.replayUnsafePercent =
-        sealed > 0 ? 100.0f * delta(now.framesReplayUnsafe, rates.last.framesReplayUnsafe) / sealed : 0;
-    rates.slotReductionsPerSecond = delta(now.slotReductions, rates.last.slotReductions) / seconds;
-    rates.lateSealDropsPerSecond = delta(now.lateSealDrops, rates.last.lateSealDrops) / seconds;
+    rates.lateFramesPerSecond = delta(now.framesLate, rates.last.framesLate) / seconds;
     rates.skippedSlotsPerSecond = delta(skipped, rates.lastSkippedSlots) / seconds;
     rates.sampledAt = time;
     rates.last = now;
@@ -1590,12 +1744,12 @@ void DrawPresentSection(uint32_t targetFps) {
                 totalMs > 0 ? 100.0f * interpolatedMs / totalMs : 0.0f,
                 waitCount ? waitTotal / static_cast<float>(waitCount) : 0.0f, waitWorst);
     if (latePresents > 0) {
-        ImGui::TextColored(kWarnColor, "late presents %.1f/s: shown more than %.0f ms after their slot",
+        ImGui::TextColored(kWarnColor, "late presents %.1f/s: handed over more than %.0f ms too late",
                            PerSecond(latePresents, covered), kLatePresentMs);
     }
-    const float expectedMs = targetFps > 60 ? 1000.0f / static_cast<float>(targetFps) : kGameFrameMs;
+    const float expectedMs = targetFps != 0 ? 1000.0f / static_cast<float>(targetFps) : kGameFrameMs;
     char targetLabel[32];
-    std::snprintf(targetLabel, sizeof(targetLabel), "%u fps", targetFps > 60 ? targetFps : 60u);
+    std::snprintf(targetLabel, sizeof(targetLabel), "%u fps", targetFps != 0 ? targetFps : 60u);
     DrawStepGraph("presents", steps.data(), steps.size(), GraphRange(expectedMs, stats.worstMs),
                   {{expectedMs, targetLabel}, {kGameFrameMs, "60 fps"}}, kWaitColor);
     ImGui::TextDisabled("Legend:");
@@ -1637,8 +1791,7 @@ void DrawGameFrameSection() {
     const float busyAverage = busyCount ? busyTotal / static_cast<float>(busyCount) : 0.0f;
     ImGui::Text("%.1f fps   1%% low %.1f   worst %.2f ms", stats.fps, stats.onePercentLowFps, stats.worstMs);
     if (missed > 0) {
-        ImGui::TextColored(kWarnColor, "missed vblank %.1f/s: those frames lose their interpolated slots",
-                           PerSecond(missed, covered));
+        ImGui::TextColored(kWarnColor, "missed vblank %.1f/s", PerSecond(missed, covered));
     }
     ImGui::Text("game thread busy avg %.2f / max %.2f ms (budget %.2f ms, %.0f%% used)", busyAverage, busyWorst,
                 kGameFrameMs, 100.0f * busyAverage / kGameFrameMs);
@@ -1651,11 +1804,11 @@ void DrawGameFrameSection() {
 }
 
 void DrawInterpolationSection(uint32_t targetFps) {
-    SectionHeader("Frame interpolation");
+    SectionHeader("Enhanced Frame Interpolation");
     AuroraFrameInterpolationDiagnostics diagnostics{};
     aurora_get_frame_interpolation_diagnostics(&diagnostics);
     UpdateInterpolationRates(diagnostics);
-    if (targetFps <= 60 || diagnostics.targetFps == 0) {
+    if (targetFps == 0 || diagnostics.targetFps == 0) {
         ImGui::TextDisabled("Off");
         return;
     }
@@ -1667,12 +1820,16 @@ void DrawInterpolationSection(uint32_t targetFps) {
         g_matchHistoryWrite = (g_matchHistoryWrite + 1) % g_matchHistory.size();
     }
     const auto& rates = g_interpolationRates;
-    ImGui::Text("target %u fps   slots %u/%u   %s%s", diagnostics.targetFps, diagnostics.activeSamples,
-                diagnostics.targetSamples, diagnostics.eligible ? "active" : "inactive",
-                diagnostics.replaySafe ? "" : ", replay unsafe");
+    AuroraPictureTiming timing{};
+    aurora_get_picture_timing(&timing);
+    ImGui::Text("%u pictures/s   shown %.1f ms after a step (preparing %.1f, graphics card %.1f)", targetFps,
+                timing.delayMs, timing.preparationMs, timing.pictureWorkMs);
     ImGui::Text("draws matched %.0f%% (%u/%u, %u candidates)", matchPercent, diagnostics.matches,
                 diagnostics.matchable, diagnostics.candidates);
-    // Matched but rejected by the motion gate: these repeat the end pose in every slot, which looks
+    ImGui::Text("particles %u (new %u)   spinning %u   2D %u   textures, lights, colors %u", diagnostics.particles,
+                diagnostics.newParticles, diagnostics.spinning, diagnostics.flat, diagnostics.changed);
+    ImGui::Text("found by their place %u   carried along %u", diagnostics.placed, diagnostics.carried);
+    // Matched but rejected by the motion gate: these repeat the end pose in every picture, which looks
     // like duplicated frames while every timing number stays healthy.
     ImGui::TextColored(diagnostics.frozen > 0 ? kWarnColor : ImGui::GetStyleColorVec4(ImGuiCol_Text),
                        "frozen transforms %u (moved %u, turned %u, bad %u)   camera-arc %u", diagnostics.frozen,
@@ -1680,14 +1837,12 @@ void DrawInterpolationSection(uint32_t targetFps) {
                        diagnostics.frozen - std::min(diagnostics.frozen, diagnostics.frozenMoved + diagnostics.frozenTurned),
                        diagnostics.rotationCompensated);
     const ImVec4 lowColor = rates.lowMatchPercent > 10.0f ? kWarnColor : ImGui::GetStyleColorVec4(ImGuiCol_Text);
-    ImGui::TextColored(lowColor, "low-match frames %.0f%%   replay-unsafe frames %.0f%%", rates.lowMatchPercent,
-                       rates.replayUnsafePercent);
-    const bool dropping =
-        rates.skippedSlotsPerSecond > 0.5f || rates.lateSealDropsPerSecond > 0.5f || rates.slotReductionsPerSecond > 0.5f;
+    ImGui::TextColored(lowColor, "low-match frames %.0f%%", rates.lowMatchPercent);
+    const bool dropping = rates.skippedSlotsPerSecond > 0.5f || rates.lateFramesPerSecond > 0.5f;
     ImGui::TextColored(dropping ? kWarnColor : ImGui::GetStyleColorVec4(ImGuiCol_Text),
-                       "slots dropped %.0f/s   late seals %.0f/s   slot reductions %.0f/s", rates.skippedSlotsPerSecond,
-                       rates.lateSealDropsPerSecond, rates.slotReductionsPerSecond);
-    // Unmatched draws render their end-frame pose in every slot: low match means parts of the
+                       "pictures dropped %.0f/s   late frames %.0f/s", rates.skippedSlotsPerSecond,
+                       rates.lateFramesPerSecond);
+    // Unmatched draws render their end-frame pose in every picture: low match means parts of the
     // scene move at 60 Hz even though presents run at the target rate.
     std::array<float, PerfStats::kFrameHistorySize> ordered{};
     for (size_t i = 0; i < ordered.size(); ++i) {
@@ -1715,12 +1870,20 @@ void DrawRendererSection(double refreshRate, bool vsync) {
 void DrawFpsOverlay(float menuHeight) {
     AuroraPresentTiming presentTiming{};
     aurora_get_present_timing(&presentTiming);
-    const uint32_t targetFps = kFrameInterpolationTargetFps[static_cast<size_t>(g_frameInterpolationMode)];
+    const uint32_t targetFps = TargetPresentedFps();
     const double refreshRate = aurora_get_display_refresh_rate();
-    const bool interpolationInactive = targetFps > 60 && !aurora_display_shows_interpolation();
+    const bool interpolationInactive = (DlssGeneratesFrames() || g_frameRate > AURORA_INTERPOLATION_DISPLAY_RATE) &&
+                                       !aurora_display_shows_interpolation();
+    // DLSS multiplies what the game draws: 30 FPS in some races, and in menus nothing at all. So it is what is really
+    // shown that counts, to the nearest multiple of 30.
+    const uint32_t shownFps =
+        DlssGeneratesFrames()
+            ? std::min(targetFps, static_cast<uint32_t>(std::lround(presentTiming.framesPerSecond / 30.0)) * 30)
+            : targetFps;
     static PacingWarning warning;
     const bool unevenPacing = !StartupScreenVisible() &&
-        warning.Visible(targetFps, refreshRate, g_vsync, interpolationInactive, Clock::now());
+        warning.Visible(shownFps > refreshRate + 1.0 ? targetFps : 0, refreshRate, g_vsync, interpolationInactive,
+                        Clock::now());
     PerfStats::SetOverlayEnabled(g_debugOverlay);
     const bool showFps = g_showFps || g_debugOverlay;
     if (!showFps && !unevenPacing && !interpolationInactive) {
@@ -1746,9 +1909,9 @@ void DrawFpsOverlay(float menuHeight) {
             // Present timing includes the additional frames produced by
             // interpolation, so this remains the actual displayed FPS.
             ImGui::Text("FPS: %.1f", presentTiming.framesPerSecond);
-            // Replay-unsafe frames hold the presented cadence with duplicated
-            // slots, so the counter alone reads 180 while the motion on screen
-            // is 60 Hz. Surface the divergence instead of hiding it.
+            // Presents that repeat the image before them count here as well, so that
+            // the counter alone could read 180 while the motion on screen is 60 Hz.
+            // Surface the divergence instead of hiding it.
             if (presentTiming.effectiveFramesPerSecond <
                 presentTiming.framesPerSecond * 0.95) {
                 ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f), "Motion: %.1f",
@@ -1757,14 +1920,14 @@ void DrawFpsOverlay(float menuHeight) {
         }
         if (interpolationInactive) {
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f),
-                               "%u FPS interpolation has no effect on a %.0f Hz display.", targetFps,
-                               refreshRate);
+                               "%u FPS cannot be shown on a %.0f Hz display.",
+                               DlssGeneratesFrames() ? targetFps : g_frameRate, refreshRate);
         }
         if (unevenPacing) {
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f),
-                               "%u FPS interpolation on a %.0f Hz display without VSync is not smooth.\n"
+                               "%u FPS on a %.0f Hz display without VSync is not smooth.\n"
                                "Enable VSync for smooth motion.",
-                               targetFps, refreshRate);
+                               shownFps, refreshRate);
         }
         if (g_debugOverlay) {
             ImGui::SetWindowFontScale(0.9f);
@@ -1922,8 +2085,8 @@ float DrawTopBar() {
     if (!ImGui::BeginMainMenuBar()) return 0.0f;
     const float barScale = MenuBarScale(viewport->Size.x);
     ImGui::SetWindowFontScale(barScale);
-    const auto beginMenu = [barScale](const char* label) {
-        if (!ImGui::BeginMenu(label)) return false;
+    const auto beginMenu = [barScale](const char* label, bool enabled = true) {
+        if (!ImGui::BeginMenu(label, enabled)) return false;
         // Popups inherit the compact bar font but use full-sized controls.
         ImGui::SetWindowFontScale(1.0f / barScale);
         return true;
@@ -1935,15 +2098,13 @@ float DrawTopBar() {
         return std::fabs(item.scale - g_resolutionScale) < 0.001f;
     });
     const char* resolutionLabel = resolutionIt != kResolutions.end() ? resolutionIt->label : "Custom";
-    const std::string resolutionMenuLabel = std::string("Resolution: ") + resolutionLabel;
-    if (beginMenu(resolutionMenuLabel.c_str())) {
+    const bool dlssSetsResolution = DlssSetsResolution();
+    const std::string resolutionMenuLabel =
+        std::string("Resolution: ") + (dlssSetsResolution ? "set by DLSS" : resolutionLabel);
+    if (beginMenu(resolutionMenuLabel.c_str(), !dlssSetsResolution)) {
         for (const auto& resolution : kResolutions) {
             const bool selected = std::fabs(resolution.scale - g_resolutionScale) < 0.001f;
-            const bool disabled = IsHighFrameRateMode() && IsHighResolutionScale(resolution.scale);
-            ImGui::BeginDisabled(disabled);
-            const bool clicked = ImGui::MenuItem(resolution.label, nullptr, selected);
-            ImGui::EndDisabled();
-            if (clicked) {
+            if (ImGui::MenuItem(resolution.label, nullptr, selected)) {
                 SetResolutionScale(resolution.scale);
             }
         }
@@ -2040,6 +2201,19 @@ void UpdateCursorAutoHide() {
     }
 }
 
+// Exclusive fullscreen takes its refresh rate from the frames to be shown. Whether DLSS can generate any turns out only
+// once it has been started, so the mode is chosen again when the answer changes. That can be before the first Draw.
+void FollowGeneratedFrames() {
+    const uint32_t expected = aurora_get_dlss_expected_generated_frames();
+    if (expected == g_expectedGeneratedFrames) {
+        return;
+    }
+    g_expectedGeneratedFrames = expected;
+    if (aurora_get_display_mode() == AURORA_DISPLAY_MODE_EXCLUSIVE) {
+        aurora_set_display_mode(AURORA_DISPLAY_MODE_EXCLUSIVE);
+    }
+}
+
 // Alt+Enter toggles the display mode inside aurora without going through the
 // F10 combo, so the active mode is compared against the last persisted one
 // every frame and written back on change.
@@ -2076,15 +2250,17 @@ void InitializeRuntimeSettings() noexcept {
 #if defined(__APPLE__)
     aurora_set_metalfx_spatial(g_metalFxSpatialUpscaling);
 #endif
-    const uint32_t targetFps = kFrameInterpolationTargetFps[static_cast<size_t>(g_frameInterpolationMode)];
-    LimitResolutionForFrameRate();
-    aurora_set_frame_interpolation_fps(targetFps);
+    aurora_set_frame_interpolation_fps(g_frameRate);
+    aurora_set_frame_interpolation_ahead(static_cast<float>(g_picturesAhead) / 100.0f);
+    aurora_set_scene_layout(kSceneDepthStart, kUnitsPerMeter);
+    aurora_set_dlss_mode(g_dlssMode->mode);
+    aurora_set_dlss_generated_frames(g_dlssGeneratedFrames);
+    g_expectedGeneratedFrames = aurora_get_dlss_expected_generated_frames();
     aurora_set_display_mode(static_cast<AuroraDisplayMode>(g_displayMode));
     g_displayMode = static_cast<int>(aurora_get_display_mode());
     aurora_set_disable_copy_filter(g_disableCopyFilter);
     aurora_set_skip_unready_pipelines(g_skipUnreadyPipelines);
     VI_HLE_SetLateTickStart(g_lateTickStart);
-    aurora_set_vblank_paced_presents(g_vblankPacedPresents);
     g_strapInputAccepted.store(false, std::memory_order_relaxed);
     g_startupDismissFrame.store(UINT64_MAX, std::memory_order_relaxed);
     g_bootShadersReady.store(false, std::memory_order_relaxed);
@@ -2165,6 +2341,7 @@ void Draw() noexcept {
     // ImGui is only touched on this thread; the render worker replays a frozen copy.
     ApplyConfiguredMappings();
     PersistDisplayModeIfChanged();
+    FollowGeneratedFrames();
     UpdateCursorAutoHide();
     UpdateBootShaderState();
     float menuHeight = 0.0f;

@@ -154,7 +154,12 @@ inline void ApplyCpRegWrite(uint8_t reg, uint32_t value) {
     if (reg >= 0xA0 && reg <= 0xAF) {
         const int attr = (reg - 0xA0) + GX_VA_POS;
         if (attr >= 0 && attr < 26) {
-            g_hleGxState.vtxArray[attr].base = DecodeCpArrayBaseGuestAddress(value);
+            const uint32_t base = DecodeCpArrayBaseGuestAddress(value);
+            if (attr == GX_POS_MTX_ARRAY && base != g_hleGxState.vtxArray[attr].base) {
+                // The model that the last GXSetArray named has its matrices elsewhere.
+                GXSetPosMtxArrayObject(0);
+            }
+            g_hleGxState.vtxArray[attr].base = base;
         }
         return;
     }

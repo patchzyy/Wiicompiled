@@ -33,8 +33,8 @@ anywhere at runtime.
 ## What it does
 
 **Unlocked framerate with interpolation.** 
-The original game is hard-locked to 60 fps. The runtime can generate interpolated frames in between, so on a
-120/144 Hz monitor things genuinely look smoother.
+The original game is hard-locked to 60 fps. The runtime can draw interpolated frames in between, as many as your
+monitor shows or at a rate of your choice, so on a 120/144/165 Hz monitor things genuinely look smoother.
 
 > [!WARNING]
 > Interpolation is experimental right now and will show artifacts in specific scenarios.
@@ -50,6 +50,13 @@ The graphics layer is built on
 **High internal resolution.** 
 Play at several times the console's resolution.
 
+**NVIDIA DLSS.** 
+On Windows with a GeForce RTX card, DLSS Super Resolution (DLAA down to Ultra Performance) and, from the RTX 40
+series on, DLSS Frame Generation can be switched on in the F10 bar. NVIDIA's libraries are not part of this
+project: get `nvngx_dlss.dll` and `nvngx_dlssg.dll` from [NVIDIA's DLSS repository](https://github.com/NVIDIA/DLSS/tree/main/lib/Windows_x86_64/rel),
+where their license is too, and put them next to the game or into a folder named by `dlss_root` under
+`[paths]` in `Config.toml`. The first start with these files compiles all shaders once more, even while DLSS is off.
+
 **Music ducking.** 
 Start playing something else, Spotify, a YouTube video, and
 the game automatically mutes its own music until the other audio stops. Optional, if you'd
@@ -63,6 +70,7 @@ Press **F10** while the game window has focus:
 - Internal resolution
 - FPS counter
 - MetalFX spatial upscaling on supported macOS GPUs
+- NVIDIA DLSS Super Resolution and Frame Generation on GeForce RTX cards
 - Controller assignment for all four ports
 - Full per-controller button mapping, including the bumpers
 - Dolphin-syntax input expressions and GCPadNew.ini import

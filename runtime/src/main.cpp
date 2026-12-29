@@ -853,6 +853,14 @@ void SetRuntimeExitCodeImpl(int code) {
     g_exitCodeSet.store(true, std::memory_order_relaxed);
 }
 
+// std::_Exit after a failure, which would still run the exit code of NVIDIA's libraries (see EndProcessAtOnce).
+[[noreturn]] void EndAfterFailure() noexcept {
+    if (aurora_exit_needs_termination()) {
+        EndProcessAtOnce(EXIT_FAILURE);
+    }
+    std::_Exit(EXIT_FAILURE);
+}
+
 } // namespace
 
 namespace {
@@ -1070,6 +1078,7 @@ void WriteCrashArtifacts(std::string_view reason, std::string_view extraDetails,
         message << "\n\n" << note;
     }
     WriteCrashArtifacts("missing_target", message.str(), &target);
+    SetRuntimeExitCodeImpl(EXIT_FAILURE);
     ShowRuntimeFatalPopup("Missing translated function", message.str());
     MarkFatalErrorReported();
     std::exit(EXIT_FAILURE);
@@ -1337,7 +1346,7 @@ LONG ReportFatalSehAndExit(EXCEPTION_POINTERS* info) {
     // Guard against re-entrancy: if we crash while reporting, don't recurse
     static std::atomic_flag s_inCrashHandler = ATOMIC_FLAG_INIT;
     if (s_inCrashHandler.test_and_set()) {
-        std::_Exit(EXIT_FAILURE);
+        EndAfterFailure();
     }
 
     // Report the structured exception with detailed information
@@ -1379,7 +1388,7 @@ LONG ReportFatalSehAndExit(EXCEPTION_POINTERS* info) {
     std::fflush(stdout);
     std::fflush(stderr);
     
-    std::_Exit(EXIT_FAILURE);
+    EndAfterFailure();
 }
 
 void InstallSehLogger() {
@@ -1505,7 +1514,7 @@ void AbortSignalHandler(int signum) {
 #endif
     // Guard against re-entrancy if multiple aborts are raised in quick succession
     if (g_abortSignalHandled.test_and_set()) {
-        std::_Exit(EXIT_FAILURE);
+        EndAfterFailure();
     }
 
     // abort() bypasses atexit, so the guest-memory fault summary has to be
@@ -1522,14 +1531,14 @@ void AbortSignalHandler(int signum) {
     if (g_fatalErrorReported.load(std::memory_order_acquire)) {
         std::fflush(stderr);
         std::fflush(stdout);
-        std::_Exit(EXIT_FAILURE);
+        EndAfterFailure();
     }
 
     WriteFatalLogImpl("sigabrt");
 
     std::fflush(stderr);
     std::fflush(stdout);
-    std::_Exit(EXIT_FAILURE);
+    EndAfterFailure();
 }
 
 } // namespace
@@ -1570,6 +1579,13 @@ static void AtExitHandler() {
     std::fflush(stderr);
 }
 
+// The last thing an exit() does, see EndProcessAtOnce.
+static void EndWithoutLibraryExitCode() {
+    if (aurora_exit_needs_termination()) {
+        EndProcessAtOnce(g_lastExitCode.load(std::memory_order_relaxed));
+    }
+}
+
 // Global terminate handler for uncaught exceptions
 static void TerminateHandler() {
 #if defined(__linux__)
@@ -1579,7 +1595,7 @@ static void TerminateHandler() {
     // Skip detailed dump if already reported
     if (g_fatalErrorReported.load(std::memory_order_acquire)) {
         std::fflush(stderr);
-        std::_Exit(EXIT_FAILURE);
+        EndAfterFailure();
     }
     std::string terminateDetails;
     if (auto ex = std::current_exception()) {
@@ -1610,7 +1626,7 @@ static void TerminateHandler() {
         SystemBridge::DumpCpuState(cpu);
     }
     std::fflush(stderr);
-    std::_Exit(EXIT_FAILURE);
+    EndAfterFailure();
 }
 
 // Runtime entry point: loads the configuration, brings up aurora and runs the game.
@@ -1629,6 +1645,7 @@ int RuntimeMain(int argc, char** argv) {
     RememberLaunchArguments(argc, argv);
     std::signal(SIGABRT, AbortSignalHandler);
     // Install exit/terminate handlers to ensure we get crash info
+    std::atexit(EndWithoutLibraryExitCode);
     std::atexit(AtExitHandler);
     std::set_terminate(TerminateHandler);
     
@@ -1708,6 +1725,8 @@ int RuntimeMain(int argc, char** argv) {
         const std::string auroraCachePath = RuntimeConfigFile::PathToUtf8(rendererCacheDirectory);
         auroraConfig.userPath = auroraUserPath.c_str();
         auroraConfig.cachePath = auroraCachePath.c_str();
+        const std::string dlssPath = RuntimeConfigFile::PathToUtf8(RuntimeConfigFile::ResolvedDlssRoot());
+        auroraConfig.dlssPath = dlssPath.empty() ? nullptr : dlssPath.c_str();
         auroraConfig.logCallback = &RuntimeAuroraLogCallback;
         auroraConfig.logLevel = LOG_DEBUG;
         RuntimeConfigFile::MigrateLegacyForceAspect();

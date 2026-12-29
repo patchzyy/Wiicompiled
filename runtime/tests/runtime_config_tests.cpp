@@ -42,7 +42,7 @@ int main() {
 #endif
                              "paths = { retro_rewind_root = 123 }\n", "[paths.retro_rewind_root]\n",
                              "[paths]\ndvd_root = 'a'\ndvd_root = 'b'\n",
-                             "[paths]\ndvd_root = 1\n", "paths = false\n", "[[paths]]\n"}) {
+                             "[paths]\ndvd_root = 1\n", "[paths]\ndlss_root = 5\n", "paths = false\n", "[[paths]]\n"}) {
         std::istringstream input(text);
         const auto config = RuntimeConfigFile::ParseConfig(input, "portable/Config.toml");
         if (!Require(config.loadError.find("portable/Config.toml") != std::string::npos &&
@@ -67,15 +67,40 @@ int main() {
         if (!Require(config.frameInterpolationFps == std::optional<uint32_t>{240u},
                      "240 FPS frame interpolation setting was not loaded")) return 1;
     }
-    for (const uint32_t fps : {300u, 360u}) {
+    for (const uint32_t fps : {0u, 1u, 61u, 75u, 144u, 165u, 270u, 300u, 360u, 1000u}) {
         std::istringstream input("[video]\nframe_interpolation_fps = " + std::to_string(fps) + "\n");
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp_high.toml");
         if (!Require(config.frameInterpolationFps == std::optional<uint32_t>{fps},
-                     "300/360 FPS frame interpolation setting was not loaded")) return 1;
+                     "frame interpolation setting was not loaded")) return 1;
+    }
+    for (const uint32_t ahead : {0u, 50u, 100u, 101u}) {
+        std::istringstream input("[video]\nframe_interpolation_ahead = " + std::to_string(ahead) + "\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp_ahead.toml");
+        if (!Require(config.frameInterpolationAhead == (ahead <= 100 ? std::optional<uint32_t>{ahead} : std::nullopt),
+                     "how far pictures are ahead was not loaded, or too much was accepted")) return 1;
+    }
+    for (const std::string mode :
+         {"off", "dlaa", "quality", "balanced", "performance", "ultra_performance", "ultra", "Quality"}) {
+        const bool known = mode != "ultra" && mode != "Quality";
+        std::istringstream input("[video]\ndlss = \"" + mode + "\"\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "dlss_mode.toml");
+        if (!Require(config.dlssMode == (known ? std::optional<std::string>{mode} : std::nullopt),
+                     "a DLSS mode was not loaded, or an unknown one was accepted")) return 1;
+    }
+    for (const uint32_t frames : {0u, 1u, 5u, 6u}) {
+        std::istringstream input("[video]\ndlss_generated_frames = " + std::to_string(frames) + "\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "dlss_frames.toml");
+        if (!Require(config.dlssGeneratedFrames == (frames <= 5 ? std::optional<uint32_t>{frames} : std::nullopt),
+                     "generated frames were not loaded, or too many were accepted")) return 1;
     }
     {
-        // Only the listed targets are valid; anything between them is dropped.
-        std::istringstream input("[video]\nframe_interpolation_fps = 270\n");
+        std::istringstream input("[paths]\ndlss_root = 'D:\\DLSS'\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "dlss_root.toml");
+        if (!Require(config.loadError.empty() && config.dlssRoot == "D:\\DLSS", "the DLSS folder was not loaded")) return 1;
+    }
+    for (const uint32_t fps : {2u, 30u, 60u, 1001u}) {
+        // No more than the game's own rate, or absurd.
+        std::istringstream input("[video]\nframe_interpolation_fps = " + std::to_string(fps) + "\n");
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp_bad.toml");
         if (!Require(!config.frameInterpolationFps, "unsupported frame interpolation rate was accepted")) return 1;
     }
