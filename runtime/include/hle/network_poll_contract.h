@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -116,8 +117,8 @@ private:
 // skipping it silently would return 0 forever and strand an infinite-timeout SO_POLL parked
 // during socket teardown mid-WFC-connect.
 template <typename IsStillValid>
-int ProbeNow(std::vector<CopiedDescriptor>& descriptors, IsStillValid&& isStillValid) {
-    if (descriptors.size() > kMaxDescriptors) {
+int ProbeNowSpan(CopiedDescriptor* descriptors, size_t count, IsStillValid&& isStillValid) {
+    if (count > kMaxDescriptors) {
         return -1;
     }
 
@@ -125,7 +126,7 @@ int ProbeNow(std::vector<CopiedDescriptor>& descriptors, IsStillValid&& isStillV
     std::array<size_t, kMaxDescriptors> originalIndices{};
     size_t activeCount = 0;
     int invalidCount = 0;
-    for (size_t i = 0; i < descriptors.size(); ++i) {
+    for (size_t i = 0; i < count; ++i) {
         CopiedDescriptor& descriptor = descriptors[i];
         descriptor.revents = 0;
         if (!isStillValid(descriptor)) {
@@ -156,6 +157,11 @@ int ProbeNow(std::vector<CopiedDescriptor>& descriptors, IsStillValid&& isStillV
         return result + invalidCount;
     }
     return invalidCount > 0 ? invalidCount : result;
+}
+
+template <typename IsStillValid>
+int ProbeNow(std::vector<CopiedDescriptor>& descriptors, IsStillValid&& isStillValid) {
+    return ProbeNowSpan(descriptors.data(), descriptors.size(), std::forward<IsStillValid>(isStillValid));
 }
 
 } // namespace NetworkPollContract

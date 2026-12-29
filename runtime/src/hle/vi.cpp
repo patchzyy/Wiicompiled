@@ -1,4 +1,5 @@
 #include "hle_stubs.h"
+#include "hle/net/network.h"
 #include "os/os_host_call.h"
 #include "memory.h"
 #include "abi_bridge.h"
@@ -488,6 +489,9 @@ void VI_HLE_WaitForNextRetracePoll() {
     // deadline is farther away. The high-resolution wait removes the 1 ms
     // scheduler overshoot when retrace is the next event.
     const bool retraceIsNext = retraceDeadline <= now + 1ms;
+    if (!retraceIsNext && Network_HLE_WaitForActivity(1000) >= 0) {
+        return;
+    }
     SleepPreciselyUntil(retraceIsNext ? retraceDeadline : now + 1ms, retraceIsNext,
                         kFinalSpinWindow);
 }
@@ -515,13 +519,21 @@ void HoldUntil(Clock::time_point deadline) {
             break;
         }
         if (deadline - now > kServiceSlice + kFinalSpinWindow) {
-            SleepPreciselyUntil(now + kServiceSlice);
+            const auto sliceEnd = now + kServiceSlice;
+            const int waited = Network_HLE_WaitForActivity(1000);
+            if (waited < 0) {
+                SleepPreciselyUntil(sliceEnd);
+            }
             OS_HLE_ProcessAlarmsDeferred(8);
             // Audio DMA is a 3 ms cadence and this wait is up to a full display
             // period long. Without a pump here the blocks that came due during
             // the wait are all delivered at once when the guest next reaches
             // idle, which the guest observes as AI slack jitter.
             Audio_HLE_PollDeferred();
+            // Back off briefly if a socket woke early without finishing its pending op.
+            if (waited == 1 && Clock::now() < sliceEnd && Network_HLE_HasPendingDeferredWork()) {
+                SleepPreciselyUntil(std::min(sliceEnd, Clock::now() + 250us));
+            }
             continue;
         }
         SleepPreciselyUntil(deadline, true, kFinalSpinWindow);

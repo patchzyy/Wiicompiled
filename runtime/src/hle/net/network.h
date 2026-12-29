@@ -31,3 +31,5 @@ NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlvAsync(
     uint32_t vectorPtr, uint32_t callback, uint32_t callbackArg);
 bool Network_HLE_TakeSyncResult(uint64_t token, int32_t* result);
 bool Network_HLE_ProcessCompletions(CpuContext* cpu);
+bool Network_HLE_HasPendingDeferredWork();
+int Network_HLE_WaitForActivity(int timeoutUs);
