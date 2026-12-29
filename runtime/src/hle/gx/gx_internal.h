@@ -197,7 +197,8 @@ inline uint64_t MakeIdentityKey(uint32_t listAddr, uint32_t nbytes, uint64_t lay
     key ^= (static_cast<uint64_t>(canonicalAddr) << 32) | static_cast<uint64_t>(nbytes);
     key *= 1099511628211ull;
     key ^= static_cast<uint64_t>(canonicalAddr) * 0x9e3779b97f4a7c15ull;
-    return key;
+    // lists are 32-byte aligned, so the low bits alone hardly differ and the cache's slots use them.
+    return key ^ (key >> 32);
 }
 
 // Display-list identity uses a 64-bit content digest (XXH3, computed by the caller in

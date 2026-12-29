@@ -19,8 +19,8 @@ public sealed partial class CxxLinearCodeGenerator
     /// Per-FPR masks (bit N = fN). <see cref="Single"/>: the value is exactly a float.
     /// <see cref="Rounded"/> (a subset): the value came out of a single-precision rounding in this
     /// function, so under FPSCR[NI] it is never a single subnormal (the rounding flushed it), and
-    /// the host's NI mode (DAZ/FZ) cannot read it differently in float arithmetic than in double.
-    /// An lfs result is only <see cref="Single"/>: it may be a subnormal that DAZ would zero.
+    /// the host's NI mode (FTZ/FZ) cannot change it when it is narrowed back to a float.
+    /// An lfs result is only <see cref="Single"/>: it may be a subnormal the narrowing would zero.
     /// <see cref="Paired"/> holds a packed pair produced in this body, away from context edges.
     /// </summary>
     internal readonly record struct KnownSingleFprs(uint Single, uint Rounded, uint Paired = 0)
@@ -106,8 +106,8 @@ public sealed partial class CxxLinearCodeGenerator
 
     /// <summary>
     /// FPSCR writers. One can switch FPSCR[NI] (and with it the host flush mode) between producing
-    /// a value and consuming it, so a single subnormal rounded under NI=0 could reach float
-    /// arithmetic that runs with DAZ.
+    /// a value and consuming it, so a single subnormal rounded under NI=0 could be narrowed for
+    /// float arithmetic that runs with the flush on.
     /// </summary>
     private static readonly HashSet<string> FpscrWriterTargets = new(StringComparer.OrdinalIgnoreCase)
     {

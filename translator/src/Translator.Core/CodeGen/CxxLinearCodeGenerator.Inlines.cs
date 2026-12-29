@@ -54,6 +54,51 @@ public sealed partial class CxxLinearCodeGenerator
         body.AppendLine($"    MemoryInline::CopyByteLoopPrefix<{src.Right.Constant}>({srcReg}, {dstReg}, {countReg});");
     }
 
+    // the two loops of fdlibm's sqrt as every mwcc library has them. nothing in them is relocated.
+    private static readonly string[] SqrtHighWordLoop =
+    [
+        "0x7C8B3A14", "0x7C043000", "0x41810010", "0x7D643A14", "0x7CC43050", "0x7D8C3A14", "0x54050FFE",
+        "0x7C863214", "0x7CC52214", "0x7C000214", "0x54E7F87E", "0x2C070000", "0x4082FFD0"
+    ];
+
+    private static readonly string[] SqrtLowWordLoop =
+    [
+        "0x7C0B3000", "0x7D655B78", "0x7D093A14", "0x41800010", "0x40820044", "0x7C080040", "0x4181003C",
+        "0x55040000", "0x7D283A14", "0x3C848000", "0x28040000", "0x40820010", "0x55240001", "0x40820008",
+        "0x396B0001", "0x7C004040", "0x7CC53050", "0x40800008", "0x38C6FFFF", "0x7C080050", "0x7D4A3A14",
+        "0x54050FFE", "0x7C863214", "0x7CC52214", "0x7C000214", "0x54E7F87E", "0x2C070000", "0x4082FF94"
+    ];
+
+    private static void EmitSqrtPrefix(
+        IReadOnlyList<IrBasicBlock> blocks, int index, StringBuilder body, RepresentationEnvironment types)
+    {
+        string Reg(string name) => ToDestination(name, types);
+        if (StartsWithCode(blocks, index, SqrtHighWordLoop))
+            body.AppendLine($"    PpcSqrtHighWordPrefix({Reg("r6")}, {Reg("r0")}, {Reg("r7")}, {Reg("r11")}, {Reg("r12")});");
+        else if (StartsWithCode(blocks, index, SqrtLowWordLoop))
+            body.AppendLine($"    PpcSqrtLowWordPrefix({Reg("r6")}, {Reg("r0")}, {Reg("r7")}, {Reg("r11")}, {Reg("r9")}, {Reg("r10")}, " +
+                            $"{RegisterToCtxRead("r12", types)});");
+    }
+
+    /// <summary>Whether the guest code from this block on is exactly these consecutive instructions.</summary>
+    private static bool StartsWithCode(IReadOnlyList<IrBasicBlock> blocks, int index, string[] words)
+    {
+        var count = 0;
+        var start = 0u;
+        for (; index < blocks.Count; ++index)
+        {
+            foreach (var instruction in blocks[index].Instructions)
+            {
+                if (instruction is not IrTracePpc trace) continue;
+                if (count == 0) start = trace.Address;
+                if (trace.RawHex != words[count] || trace.Address != start + (uint)count * 4) return false;
+                if (++count == words.Length) return true;
+            }
+            if (count == 0) return false;
+        }
+        return false;
+    }
+
     // Chained address arithmetic can move well outside the stack frame.
     private static bool IsPsqStackSlot(StackAddressFacts stackFacts, IrValue address) =>
         stackFacts.TryResolve(address, out var offset) &&
@@ -157,11 +202,16 @@ public sealed partial class CxxLinearCodeGenerator
             {
                 var address = GetArg(0);
                 var stack = IsPsqStackSlot(stackFacts, call.Arguments[0]);
-                var offset = !stack && knownW == 0 && knownI == 0 && knownGqr == 0 &&
+                var floatPair = knownW == 0 && knownI == 0 && knownGqr == 0;
+                var displacement = 0;
+                var stackDisplacement = stack && floatPair &&
+                    call.Arguments[0].RegisterName is { } temporary && !IsCpuRegister(temporary) &&
+                    stackFacts.TryResolve(call.Arguments[0], out displacement);
+                var offset = !stack && floatPair &&
                     previousBinary is { Op: "add", Right.Constant: { } d, Left.RegisterName: not null } &&
                     d is >= -2048 and <= 2047 &&
                     previousBinary.Destination == call.Arguments[0].RegisterName
-                        ? (int)d : 0;
+                        ? (int)d : displacement;
                 // The guard's else-arm is the generic helper, so it takes the
                 // hoisted GQR local exactly like an unguarded generic site.
                 var hoistedFallback = !stack && IsGqrHoisted(knownI);
@@ -190,7 +240,7 @@ public sealed partial class CxxLinearCodeGenerator
                         ? "PPC_PsqStKnownStackInline"
                         : "PPC_PsqStKnownInline";
                     var value = ToPsqStoreExpression(call.Arguments[1], knownW, types, localPaired);
-                    if (!stack && !guardedKnown && knownW == 0 && knownI == 0 && knownGqr == 0 &&
+                    if (!guardedKnown && floatPair &&
                         _nativeFprs?.QuietPair(call.Arguments[1]) is { } quiet)
                     {
                         var suffix = offset != 0 ? $"<{offset}>" : string.Empty;
@@ -201,9 +251,7 @@ public sealed partial class CxxLinearCodeGenerator
                     if (!IsPairedFloatValue(call.Arguments[1], localPaired) &&
                         (knownW == 1 || !HasSeparatePs1(call.Arguments[1])))
                     {
-                        if (stack && !guardedKnown && knownW == 0 && knownI == 0 && knownGqr == 0 &&
-                            call.Arguments[0].RegisterName is { } temporary && !IsCpuRegister(temporary) &&
-                            stackFacts.TryResolve(call.Arguments[0], out var displacement))
+                        if (stackDisplacement && !guardedKnown)
                         {
                             sb.AppendLine($"{pad}PpcStorePairPsqFloatStackFromScalarDInline<{displacement}>({address}, {WrapForScalar(1)});");
                             return true;
@@ -323,15 +371,13 @@ public sealed partial class CxxLinearCodeGenerator
                     expression = $"PpcRoundedMaddInline<{scalarSpec.Helper}, {(knownMultiplier ? "true" : "false")}>({string.Join(", ", arguments)})";
                 else if (scalarSpec.Kind == ScalarInlineKind.RoundedBinary)
                 {
-                    var result = $"{scalarSpec.Helper}({arguments[0]}, {arguments[1]})";
-                    expression = scalarSpec.NoNiVariant
-                        ? $"static_cast<float>({result})"
-                        : $"PpcForceSingleValueInline({result})";
+                    expression = $"{scalarSpec.Helper}({arguments[0]}, {arguments[1]})";
+                    if (scalarSpec.NoNiVariant) expression = $"static_cast<float>({expression})";
                 }
                 else if (native is not null && scalarSpec.SingleMultiplierHelper is not null)
                 {
                     var c = knownMultiplier ? arguments[1] : $"PpcForce25BitInline({arguments[1]})";
-                    expression = $"PpcForceSingleValueInline(PpcFmulInline({arguments[0]}, {c}))";
+                    expression = $"PpcRoundedFmulInline({arguments[0]}, {c})";
                 }
                 else
                 {
@@ -690,11 +736,12 @@ public sealed partial class CxxLinearCodeGenerator
             Dictionary<string, ScalarInlineSpec> destination,
             string target,
             string noNiTarget,
-            string helper)
+            string helper,
+            string noNiHelper)
         {
             var spec = new ScalarInlineSpec(ScalarInlineKind.RoundedBinary, helper, false, new[] { 0, 1 });
             destination.Add(target, spec);
-            destination.Add(noNiTarget, spec with { NoNiVariant = true });
+            destination.Add(noNiTarget, spec with { Helper = noNiHelper, NoNiVariant = true });
         }
 
         // Known-single forms (ppc_isa_float.h). Only the NI entries get them: the lifter never
@@ -710,12 +757,12 @@ public sealed partial class CxxLinearCodeGenerator
                 SingleMultiplierHelper = singleMultiplierHelper
             };
 
-        AddRoundedBinary(specs, "PPC_FADDS", "PPC_FADDSNONI", "PpcFaddInline");
-        AddRoundedBinary(specs, "PPC_FSUBS", "PPC_FSUBSNONI", "PpcFsubInline");
+        AddRoundedBinary(specs, "PPC_FADDS", "PPC_FADDSNONI", "PpcRoundedFaddInline", "PpcFaddInline");
+        AddRoundedBinary(specs, "PPC_FSUBS", "PPC_FSUBSNONI", "PpcRoundedFsubInline", "PpcFsubInline");
         AddHelperNoNi(
             specs, "PPC_FMULS", "PPC_FMULSNONI",
             "PpcFmulsInline", "PpcFmulsNoNiInline", 0, 1);
-        AddRoundedBinary(specs, "PPC_FDIVS", "PPC_FDIVSNONI", "PpcFdivInline");
+        AddRoundedBinary(specs, "PPC_FDIVS", "PPC_FDIVSNONI", "PpcRoundedFdivInline", "PpcFdivInline");
         AddKnownSingle(specs, "PPC_FADDS", "PpcFaddsSingleInline", null);
         AddKnownSingle(specs, "PPC_FSUBS", "PpcFsubsSingleInline", null);
         AddKnownSingle(specs, "PPC_FMULS", "PpcFmulsSingleInline", "PpcFmulsSingleMultiplierInline");

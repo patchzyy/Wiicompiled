@@ -1,10 +1,13 @@
 # Profile-guided optimisation of the translated shards.
 #
 # scripts/Update-TranslatedProfile.ps1 records a clang instrumentation profile from headless races
-# and stores it, merged and compressed, as runtime/pgo/translated.profdata.tar.xz. Every build,
-# including the one an installation runs on the user's machine, then compiles the translated code
-# with it. A profile only steers inlining, block layout and hot/cold placement; it never changes
-# what the code computes, and the FP options of the translated targets stay as they are.
+# and stores it, merged and compressed, as runtime/pgo/<game id>.profdata.tar.xz. Every build of
+# that game, including the one an installation runs on the user's machine, then compiles the
+# translated code with it. A profile only steers inlining, block layout and hot/cold placement; it
+# never changes what the code computes, and the FP options of the translated targets stay as they are.
+#
+# Functions are named after their guest address, so another game or region would read the counts of
+# unrelated code. Only Mario Kart Wii gets a profile, every other game compiles unprofiled.
 #
 # A profile recorded from older translator output still applies: clang drops the counts of every
 # function whose control flow no longer matches (those compile as unprofiled code) and uses the
@@ -20,7 +23,7 @@ set(MKW_TRANSLATED_PGO "AUTO" CACHE STRING
 set_property(CACHE MKW_TRANSLATED_PGO PROPERTY STRINGS AUTO OFF GENERATE)
 # Empty selects the shipped profile; an absolute default would go stale when the workspace moves.
 set(MKW_TRANSLATED_PGO_PROFILE "" CACHE FILEPATH
-    "Translated-code profile: a .profdata file, or a .tar.xz holding exactly one (empty: the shipped runtime/pgo profile)")
+    "Translated-code profile: a .profdata file, or a .tar.xz holding exactly one (empty: the one runtime/pgo has for this game)")
 
 # Filled below and consumed by PublicProducts.cmake.
 set(MKW_TRANSLATED_PGO_COMPILE_OPTIONS "")
@@ -36,9 +39,9 @@ function(mkw_translated_pgo_resolve_profile out_var reason_var)
     set(${out_var} "" PARENT_SCOPE)
     set(_profile "${MKW_TRANSLATED_PGO_PROFILE}")
     if(NOT _profile)
-        set(_profile "${MKW_RUNTIME_SOURCE_DIR}/pgo/translated.profdata.tar.xz")
+        set(_profile "${MKW_RUNTIME_SOURCE_DIR}/pgo/${MKW_GAME_ID}.profdata.tar.xz")
     endif()
-    if(NOT _profile OR NOT EXISTS "${_profile}" OR IS_DIRECTORY "${_profile}")
+    if(NOT EXISTS "${_profile}" OR IS_DIRECTORY "${_profile}")
         set(${reason_var} "no profile at '${_profile}'" PARENT_SCOPE)
         return()
     endif()
@@ -117,7 +120,7 @@ elseif(MKW_TRANSLATED_PGO STREQUAL "AUTO")
             set(_mkw_order "${_mkw_profile_dir}/${_mkw_profile_name}.order")
             if(MKW_PLATFORM_WINDOWS AND MKW_HOST_IS_X86_64 AND MINGW AND EXISTS "${_mkw_order}")
                 include(CheckLinkerFlag)
-                # Overrides and other regions can omit symbols from the training build.
+                # Overrides can omit symbols from the training build.
                 check_linker_flag(CXX "LINKER:--Xlink=/ignore:4037" MKW_SUPPORTS_COFF_ORDER)
                 if(MKW_SUPPORTS_COFF_ORDER)
                     set(MKW_TRANSLATED_PGO_ORDER "${_mkw_order}")

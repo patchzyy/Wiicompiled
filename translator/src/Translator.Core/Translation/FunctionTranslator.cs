@@ -76,7 +76,12 @@ public sealed record TranslationOptions(
     /// value lands (see <see cref="GqrConstantPropagation.EnforceInvariants"/>), and PSQ sites on
     /// them use the known-GQR forms without an entry guard.
     /// </summary>
-    IReadOnlyDictionary<string, uint>? GqrInvariants = null)
+    IReadOnlyDictionary<string, uint>? GqrInvariants = null,
+    /// <summary>
+    /// Lower with XER.SO known to be 0. The base translation applies this to its canonical IR instead,
+    /// so that the ABI contracts see it too.
+    /// </summary>
+    bool SummaryOverflowClear = false)
 {
     public static TranslationOptions Default { get; } = new();
 }
@@ -732,6 +737,11 @@ public sealed class FunctionTranslator
         RepresentationEnvironment types,
         TranslationOptions options)
     {
+        if (options.SummaryOverflowClear)
+        {
+            var function = SummaryOverflowInvariant.Apply(ssa.Function);
+            ssa = new SsaResult(function, IrCfg.Build(function));
+        }
         return new CxxLinearCodeGenerator(_guestAbiProvider).EmitWithFacts(
             entryPoint,
             ssa,

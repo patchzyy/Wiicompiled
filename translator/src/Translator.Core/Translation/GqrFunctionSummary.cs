@@ -22,7 +22,8 @@ public sealed class GqrFunctionSummary
         sbyte[] gqrAffinityByVariable,
         byte localWriteMask,
         bool hasUnknownGuestOrIndirectCall,
-        GqrInvariantWriteKind gqr0Writes)
+        GqrInvariantWriteKind gqr0Writes,
+        bool setsSummaryOverflow)
     {
         EntryBlock = entryBlock;
         Blocks = blocks;
@@ -31,6 +32,7 @@ public sealed class GqrFunctionSummary
         LocalWriteMask = localWriteMask;
         HasUnknownGuestOrIndirectCall = hasUnknownGuestOrIndirectCall;
         Gqr0Writes = gqr0Writes;
+        SetsSummaryOverflow = setsSummaryOverflow;
     }
 
     internal int EntryBlock { get; }
@@ -45,6 +47,9 @@ public sealed class GqrFunctionSummary
     /// judged under that invariant (so an mfspr GQR0 / mtspr GQR0 save-restore pair proves itself).
     /// </summary>
     public GqrInvariantWriteKind Gqr0Writes { get; }
+
+    /// <summary>See <see cref="SummaryOverflowInvariant.SetsSummaryOverflow"/>.</summary>
+    public bool SetsSummaryOverflow { get; }
 
     public static GqrFunctionSummary Create(IrFunction function)
     {
@@ -207,7 +212,8 @@ public sealed class GqrFunctionSummary
             hasUnknownGuestOrIndirectCall,
             hasGqr0Write
                 ? GqrConstantPropagation.ClassifyInvariantWrites(function, "gqr0", 0)
-                : GqrInvariantWriteKind.None);
+                : GqrInvariantWriteKind.None,
+            SummaryOverflowInvariant.SetsSummaryOverflow(function));
     }
 
     internal int GetGqrAffinity(int variable) =>

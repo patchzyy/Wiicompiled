@@ -12,18 +12,19 @@
 // flush-to-zero also flushes double denormals unlike real NI, and a pre-round-flush edge near
 // FLT_MIN rounds via cvtsd2ss (or its AArch64 equivalent) instead.
 #if defined(__x86_64__)
-// MXCSR: FTZ (bit 15, flushes arithmetic *output* denormals) and DAZ (bit 6, treats denormal
-// *inputs* as zero) are two separate bits on x86; both are set/cleared together here.
-inline constexpr uint32_t kMkwFpControlFlushToZeroBits = (1u << 15) | (1u << 6); // FTZ | DAZ
+// MXCSR: NI only flushes results, which is FTZ (bit 15). DAZ (bit 6) would also read denormal
+// inputs as zero, so it stays clear in guest code even if the host had it set.
+inline constexpr uint32_t kMkwFpControlFlushToZeroBits = 1u << 15; // FTZ
+inline constexpr uint32_t kMkwFpControlFlushInputsBit = 1u << 6; // DAZ
 inline constexpr uint32_t kMkwFpControlRoundingMask = _MM_ROUND_MASK;
 inline constexpr uint32_t kMkwFpControlRoundingBits[] = {
     _MM_ROUND_NEAREST, _MM_ROUND_TOWARD_ZERO, _MM_ROUND_UP, _MM_ROUND_DOWN
 };
 #elif defined(__aarch64__)
 // FPCR: a single FZ bit (bit 24) flushes both single- and double-precision denormals, both as
-// inputs and outputs - actually a cleaner match to the "flush everything" trade above than x86's
-// two-bit combo, not an extra deviation.
+// inputs and outputs. The scalar helpers in ppc_isa_float.h keep denormal inputs in software.
 inline constexpr uint32_t kMkwFpControlFlushToZeroBits = (1u << 24); // FZ
+inline constexpr uint32_t kMkwFpControlFlushInputsBit = 0; // part of FZ
 inline constexpr uint32_t kMkwFpControlRoundingMask = 3u << 22;
 inline constexpr uint32_t kMkwFpControlRoundingBits[] = {0, 3u << 22, 1u << 22, 2u << 22};
 #else
@@ -70,15 +71,14 @@ inline void MkwApplyHostNiMode(uint32_t fpscr) noexcept
 {
     const uint32_t csr = MkwGetHostFpControl();
     const bool wantNi = (fpscr & 0x4u) != 0;
-    const uint32_t want = (csr & ~(kMkwFpControlFlushToZeroBits | kMkwFpControlRoundingMask))
+    const uint32_t want = (csr & ~(kMkwFpControlFlushToZeroBits | kMkwFpControlFlushInputsBit |
+                                   kMkwFpControlRoundingMask))
         | kMkwFpControlRoundingBits[fpscr & 3u]
         | (wantNi ? kMkwFpControlFlushToZeroBits : 0u);
     if (want != csr)
         MkwSetHostFpControl(want);
-    // `want` has every flush-to-zero bit set or every one clear, so this is exactly
-    // `(MkwGetHostFpControl() & kMkwFpControlFlushToZeroBits) != 0` after the write - the
-    // mirror cannot disagree with the register even if the incoming value held only some of
-    // those bits.
+    // This is exactly `(MkwGetHostFpControl() & kMkwFpControlFlushToZeroBits) != 0` after the
+    // write, so the mirror cannot disagree with the register.
     g_mkwHostNiActive = wantNi;
     g_mkwNiFlushThreshold = wantNi ? kMkwNiFlushThreshold : 0.0;
 }

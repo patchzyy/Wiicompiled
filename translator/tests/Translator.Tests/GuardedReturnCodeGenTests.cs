@@ -93,6 +93,8 @@ public sealed class GuardedReturnCodeGenTests
         Assert.Contains("FlatWriteRam32D<4>(r1, ctx->lr);", fast);
         Assert.Contains("FlatWriteRam32D<-8>(r1, r30);", fast);
         Assert.Contains("SetCRResident(cr, xer, 0, guard, 0);", fast);
+        Assert.Contains("SetCRResident(cr, 0u, 0, guard, 0);",
+            Emit(contract with { GuardedReturn = contract.GuardedReturn! with { SummaryOverflowClear = true } }, tail: tail).Code);
         Assert.Contains("r0 = ctx->lr;", fast);
         Assert.Contains("r3 = 0x8122FFF0u;", fast);
         Assert.DoesNotContain("ctx->gpr[22] =", code[..fallback]);

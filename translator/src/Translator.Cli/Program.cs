@@ -1105,6 +1105,18 @@ int RunTranslateRecursive(string? firstCommandArgument)
                       string.Join(", ", gqr0ViolatingFunctions.Select(static address => $"0x{address:X8}")) + ".");
             }
 
+            // Whole-program XER.SO == 0, by the same argument: contexts start zeroed, a saved XER has SO
+            // clear as long as nothing sets it, and reloads are checked at run time.
+            var summaryOverflowWriters = baseSummaries
+                .Where(static pair => pair.Value.SetsSummaryOverflow)
+                .Select(static pair => $"0x{pair.Key:X8}")
+                .OrderBy(static name => name, StringComparer.Ordinal)
+                .ToArray();
+            var summaryOverflowClear = summaryOverflowWriters.Length == 0;
+            Console.WriteLine(summaryOverflowClear
+                ? "[translator] XER.SO == 0 invariant: on."
+                : $"[translator] XER.SO == 0 invariant: off; set in {string.Join(", ", summaryOverflowWriters)}.");
+
             var emissionAddresses = baseSummaries.Keys.OrderBy(address => address).ToArray();
             var localGuestAbiContracts = new Dictionary<uint, GuestAbiContract>(emissionAddresses.Length);
             var bufferedGuestFunctions = boundedIr ? null : new Dictionary<uint, IrFunction>(emissionAddresses.Length);
@@ -1126,6 +1138,11 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 var address = emissionAddresses[i];
                 if (!canonicalIrStore.TryGet(address, out var canonicalSsa))
                     throw new InvalidOperationException($"Missing canonical SSA while building ABI contract for 0x{address:X8}.");
+                if (summaryOverflowClear)
+                {
+                    canonicalSsa = SummaryOverflowInvariant.Apply(canonicalSsa);
+                    canonicalIrStore.Put(address, canonicalSsa);
+                }
                 if (canonicalByIndex is not null) canonicalByIndex[i] = canonicalSsa;
                 localContractByIndex[i] = GuestAbiContractAnalyzer.Analyze(canonicalSsa);
                 irInstructionCountByIndex[i] = canonicalSsa.Blocks.Sum(block => block.Instructions.Count);
@@ -1790,7 +1807,8 @@ int RunTranslateRecursive(string? firstCommandArgument)
                     null,
                     bundleReference,
                     BuildModPatchAwareness(modPatchProfiles.Value),
-                    gqrInvariants);
+                    gqrInvariants,
+                    summaryOverflowClear);
                 // The digest stamp above answers "was this exact Code.pul present?". This record
                 // answers the question that actually decides reuse - "would a different Code.pul
                 // have changed anything here?" - by keeping the translated function ranges beside
@@ -1986,6 +2004,8 @@ int RunTranslateModCore(string? outputDirectoryOverride)
         ? ReadBaseMetadataCached(baseTranslationOutputMetadataPath).GqrInvariants ??
           new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase)
         : new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase) { ["gqr0"] = 0u };
+    var modSummaryOverflowClear = TrackedFs.FileExists(baseTranslationOutputMetadataPath) &&
+                                  ReadBaseMetadataCached(baseTranslationOutputMetadataPath).SummaryOverflowClear;
     if (modGqrInvariants.Count != 0)
     {
         Console.WriteLine(
@@ -2268,7 +2288,8 @@ int RunTranslateModCore(string? outputDirectoryOverride)
             selected.CodeSize,
             nonReturningModuleCallTargets,
             maxThreads,
-            modGqrInvariants);
+            modGqrInvariants,
+            modSummaryOverflowClear);
     }
 
     LogModPhase("mod C++ emission");
@@ -2618,7 +2639,8 @@ int EmitModCpp(
     uint moduleLinkedCodeSize,
     IReadOnlySet<uint> nonReturningCallTargets,
     int maxThreads,
-    IReadOnlyDictionary<string, uint> modGqrInvariants)
+    IReadOnlyDictionary<string, uint> modGqrInvariants,
+    bool modSummaryOverflowClear)
 {
     var modImage = BuildSyntheticModProgramImage(outDir, overlayBuild);
     var inferredAbi = new InferredGuestFunctionAbiProvider(modImage);
@@ -2841,7 +2863,8 @@ int EmitModCpp(
                 LrContinuationCallTargets: lrContinuationCallTargets,
                 LinkedCallFallthroughLrOverrides: linkedCallFallthroughLrOverrides,
                 KnownFunctionEntryPoints: knownFunctionEntryPoints,
-                GqrInvariants: modGqrInvariants));
+                GqrInvariants: modGqrInvariants,
+                SummaryOverflowClear: modSummaryOverflowClear));
         return new ModTranslationWork(
             continuation.Address,
             options,
@@ -2870,7 +2893,8 @@ int EmitModCpp(
                 LrContinuationCallTargets: lrContinuationCallTargets,
                 LinkedCallFallthroughLrOverrides: linkedCallFallthroughLrOverrides,
                 KnownFunctionEntryPoints: knownFunctionEntryPoints,
-                GqrInvariants: modGqrInvariants));
+                GqrInvariants: modGqrInvariants,
+                SummaryOverflowClear: modSummaryOverflowClear));
         return new ModTranslationWork(
             overlay.Start,
             options,
@@ -2930,7 +2954,8 @@ int EmitModCpp(
                     ModuleLinkBase: moduleLinkBase,
                     ModuleGuestBase: overlayBuild.ModuleGuestBase,
                     ModuleLinkedCodeSize: moduleLinkedCodeSize,
-                    GqrInvariants: modGqrInvariants));
+                    GqrInvariants: modGqrInvariants,
+                    SummaryOverflowClear: modSummaryOverflowClear));
             wave.Add(new ModTranslationWork(
                 start.Address,
                 options,

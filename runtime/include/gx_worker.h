@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -33,9 +34,28 @@ inline constinit thread_local unsigned t_drawWaits = 0;
 // Recording thread only.
 extern void (*g_beforeNextRecord)();
 
+// the run of FIFO writes being recorded, recording thread only.
+struct alignas(64) FifoRecord {
+    size_t used = 0; // zero while none is open
+    uint8_t* bytes = nullptr;
+};
+inline constinit FifoRecord g_fifoRecord;
+inline constexpr size_t kFifoFlushBytes = 8 * 1024;
+inline constexpr size_t kFifoWriteBytes = 1 + sizeof(uint32_t); // a write's size and value
+
 void* Reserve(size_t payloadSize, void (*run)(void*));
 void Commit();
 void RunBeforeNextRecord();
+// opens the record first or flushes it afterwards.
+void FifoWriteSlow(uint32_t value, uint32_t sizeBytes);
+
+inline void AppendFifoWrite(uint32_t value, uint32_t sizeBytes) {
+    const size_t used = g_fifoRecord.used;
+    uint8_t* out = g_fifoRecord.bytes + used;
+    out[0] = static_cast<uint8_t>(sizeBytes);
+    std::memcpy(out + 1, &value, sizeof(value));
+    g_fifoRecord.used = used + kFifoWriteBytes;
+}
 } // namespace detail
 
 // resume recording at the frame boundary after a run of synchronous draws.
@@ -49,6 +69,9 @@ void Abandon();
 
 inline bool Active() noexcept { return detail::g_active.load(std::memory_order_relaxed); }
 inline bool OnWorker() noexcept { return detail::t_onWorker; }
+// implies ShouldDefer and no display-list recording: whatever ends the first or starts the second
+// closes the record.
+inline bool FifoRecordOpen() noexcept { return !detail::t_onWorker && detail::g_fifoRecord.used != 0; }
 // True when a GX entry point on this thread must be recorded instead of executed.
 inline bool ShouldDefer() noexcept {
     return Active() && !detail::t_onWorker && detail::t_inlineDepth == 0 &&
@@ -82,7 +105,14 @@ void Run(F&& fn) {
 
 // Gather-pipe writes, coalesced into one record per run of consecutive writes and replayed
 // with their original sizes.
-void FifoWrite(uint32_t value, uint32_t sizeBytes);
+inline void FifoWrite(uint32_t value, uint32_t sizeBytes) {
+    const size_t used = detail::g_fifoRecord.used;
+    if (used == 0 || used + detail::kFifoWriteBytes >= detail::kFifoFlushBytes) [[unlikely]] {
+        detail::FifoWriteSlow(value, sizeBytes);
+        return;
+    }
+    detail::AppendFifoWrite(value, sizeBytes);
+}
 void FifoBurst(const uint8_t* data, uint32_t sizeBytes);
 
 // Called about every millisecond while the game thread waits in Sync.

@@ -152,8 +152,8 @@ MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcDoubleToSingleBits(double value) {
 // Whatever does not round-trip bit for bit (a signaling NaN, a double the conversion rounded,
 // or a subnormal the host flush mode changed) takes the general conversion, so this stays
 // exact even for a value that is not single after all. The round trip is compared as bits, not
-// with `!=`: under FPSCR[NI] the host's DAZ makes a double subnormal compare equal to the zero
-// it narrows to.
+// with `!=`: a host that flushes inputs under FPSCR[NI] would see a double subnormal as equal to
+// the zero it narrows to.
 MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcKnownSingleToSingleBits(double value) {
     const float narrowed = static_cast<float>(value);
     const double widened = static_cast<double>(narrowed);
@@ -168,8 +168,8 @@ MKW_MEMORY_FORCE_INLINE uint32_t ConvertPpcKnownSingleToSingleBits(double value)
     return bits;
 }
 
-// stfs of an lfs value through its float shadow (PpcWidenSingleBitsInline): a non-NaN shadow is a
-// normal or zero single whose widening is the FPR's double, and ConvertPpcDoubleToSingleBits gives
+// stfs of an lfs value through its float shadow (PpcWidenSingleBitsInline): a non-NaN shadow is
+// the single whose widening is the FPR's double, and ConvertPpcDoubleToSingleBits gives
 // back exactly the loaded bits for every widened single, so the shadow's bits are the stored word.
 // An unknown (NaN) shadow takes the general conversion of the double. The NaN test is an integer
 // compare on the bits (sign shifted out), so no host FP flag can fold it away.

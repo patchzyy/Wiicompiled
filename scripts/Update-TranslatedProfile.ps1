@@ -1,5 +1,5 @@
-# Re-record runtime/pgo/translated.profdata.tar.xz, the clang profile every build of the translated
-# shards uses (see runtime/cmake/TranslatedPgo.cmake).
+# Re-record runtime/pgo/<game id>.profdata.tar.xz, the clang profile every build of Mario Kart Wii's
+# translated shards uses (see runtime/cmake/TranslatedPgo.cmake). Other games don't get a profile.
 #
 # Run it after translating the current game with the current translator, so the profile describes
 # the code users will compile. It reconfigures an existing runtime build with
@@ -18,7 +18,8 @@ param(
     # Course ids for --race. Deliberately a spread of courses: the profile generalises across them.
     [string[]]$Courses = @('0x00', '0x05', '0x13', '0x1C'),
     [ValidateRange(20, 600)] [int]$Seconds = 50,
-    [string]$Output = 'runtime/pgo/translated.profdata.tar.xz',
+    # Empty: runtime/pgo/<game id>.profdata.tar.xz, where every build looks for it.
+    [string]$Output,
     # Drop never-executed functions: about a quarter of the size, but those functions are then
     # compiled as unprofiled instead of cold.
     [switch]$Sparse,
@@ -35,7 +36,6 @@ function Full([string]$Path) {
 }
 $build = Full $BuildDirectory
 $run = Full $RunDirectory
-$out = Full $Output
 $Courses = @($Courses | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 $cachePath = Join-Path $build 'CMakeCache.txt'
@@ -47,6 +47,10 @@ function Get-CacheValue([string]$Name) {
 }
 $cmake = Get-CacheValue 'CMAKE_COMMAND'
 $source = Get-CacheValue 'CMAKE_HOME_DIRECTORY'
+$config = Join-Path (Split-Path -Parent $source) 'generated/RuntimeConfig.h'
+$gameId = (Select-String -LiteralPath $config -Pattern ' GAME_ID\[\] = "(\w+)"').Matches[0].Groups[1].Value
+if (-not $gameId.StartsWith('RMC')) { throw "Only Mario Kart Wii uses a profile, not $gameId." }
+$out = Full $(if ($Output) { $Output } else { "runtime/pgo/$gameId.profdata.tar.xz" })
 $compilerDir = Split-Path -Parent (Get-CacheValue 'CMAKE_CXX_COMPILER')
 $profdata = @('llvm-profdata.exe', 'llvm-profdata') | ForEach-Object { Join-Path $compilerDir $_ } |
     Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1

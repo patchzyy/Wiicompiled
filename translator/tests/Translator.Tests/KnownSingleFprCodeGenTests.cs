@@ -309,7 +309,7 @@ public sealed class KnownSingleFprCodeGenTests
             Stfs("f2"),
             new IrReturn(null))));
 
-        Assert.Contains("f3.d = static_cast<double>(PpcForceSingleValueInline(PpcFaddInline(f1.d, f2.d)));", code, StringComparison.Ordinal);
+        Assert.Contains("f3.d = static_cast<double>(PpcRoundedFaddInline(f1.d, f2.d));", code, StringComparison.Ordinal);
         Assert.Contains("f4.d = PpcFmulsInline(f1.d, f2.d);", code, StringComparison.Ordinal);
         Assert.Contains("MemoryInline::FlatWriteFloat32(r4, f2.d);", code, StringComparison.Ordinal);
         Assert.DoesNotContain("KnownSingle", code, StringComparison.Ordinal);
@@ -327,7 +327,7 @@ public sealed class KnownSingleFprCodeGenTests
 
         Assert.Contains("f3.d = PpcFmulsSingleMultiplierInline(f1.d, f2.d);", code, StringComparison.Ordinal);
         Assert.Contains("f4.d = PpcFmulsInline(f2.d, f1.d);", code, StringComparison.Ordinal);
-        Assert.Contains("f5.d = static_cast<double>(PpcForceSingleValueInline(PpcFaddInline(f1.d, f2.d)));", code, StringComparison.Ordinal);
+        Assert.Contains("f5.d = static_cast<double>(PpcRoundedFaddInline(f1.d, f2.d));", code, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -357,7 +357,7 @@ public sealed class KnownSingleFprCodeGenTests
             new IrReturn(null))));
 
         Assert.Contains("f3.d = PpcFmulsInline(f1.d, f2.d);", code, StringComparison.Ordinal);
-        Assert.Contains("f3.d = static_cast<double>(PpcForceSingleValueInline(PpcFaddInline(f1.d, f1.d)));", code, StringComparison.Ordinal);
+        Assert.Contains("f3.d = static_cast<double>(PpcRoundedFaddInline(f1.d, f1.d));", code, StringComparison.Ordinal);
         Assert.DoesNotContain("KnownSingle", code, StringComparison.Ordinal);
         Assert.DoesNotContain("SingleMultiplier", code, StringComparison.Ordinal);
     }
@@ -374,7 +374,7 @@ public sealed class KnownSingleFprCodeGenTests
                 Single("PPC_Fadds", "f4", "f1", "f1"),
                 new IrReturn(null))));
 
-        Assert.Contains("f3.d = static_cast<double>(PpcForceSingleValueInline(PpcFaddInline(static_cast<double>(fpr_single_1), f2.d)));", code, StringComparison.Ordinal);
+        Assert.Contains("f3.d = static_cast<double>(PpcRoundedFaddInline(static_cast<double>(fpr_single_1), f2.d));", code, StringComparison.Ordinal);
         Assert.Contains("f4.d = static_cast<double>(PpcFaddsSingleInline(fpr_single_1, fpr_single_1));", code, StringComparison.Ordinal);
     }
 
@@ -596,6 +596,31 @@ public sealed class KnownSingleFprCodeGenTests
         Assert.Contains(eligible ? $"PpcLoadPairPsqFloatDInline<{offset}>(load_ea_0)" :
                                    "PPC_PsqLKnownInline<0u, 0u, 0x00000000u>(ctx, load_ea_0)", code);
         var suffix = eligible ? $"<{offset}>" : string.Empty;
+        Assert.Contains($"PpcStoreQuietPairPsqFloatInline{suffix}(store_ea_0, fpr_pair_1);", code);
+    }
+
+    [Theory]
+    [InlineData(-32768, true, true)]
+    [InlineData(8, true, true)]
+    [InlineData(32760, true, true)]
+    [InlineData(0, true, false)]
+    [InlineData(32761, false, false)]
+    [InlineData(-32769, false, false)]
+    public void StackPairsUseTheFlatHelpersForEverySignedDisplacement(int offset, bool stack, bool displaced)
+    {
+        var code = Emit(Function(Block("entry",
+            new IrBinary("load_ea", IrValue.Register("r1"), IrValue.Imm(offset), "add"),
+            new IrCall("f1", "PPC_PsqLKnown_00000000",
+                new[] { IrValue.Register("load_ea"), IrValue.Imm(0), IrValue.Imm(0) }),
+            Single("PPC_PsMul", "f1", "f1", "f3"),
+            new IrBinary("store_ea", IrValue.Register("r1"), IrValue.Imm(offset), "add"),
+            new IrCall(string.Empty, "PPC_PsqStKnown_00000000",
+                new[] { IrValue.Register("store_ea"), IrValue.Register("f1"), IrValue.Imm(0), IrValue.Imm(0) }),
+            new IrReturn(null))));
+        var helper = stack ? "PPC_PsqLKnownStackInline" : "PPC_PsqLKnownInline";
+        Assert.Contains(displaced ? $"PpcLoadPairPsqFloatDInline<{offset}>(load_ea_0)" :
+                                    $"{helper}<0u, 0u, 0x00000000u>(ctx, load_ea_0)", code);
+        var suffix = displaced ? $"<{offset}>" : string.Empty;
         Assert.Contains($"PpcStoreQuietPairPsqFloatInline{suffix}(store_ea_0, fpr_pair_1);", code);
     }
 

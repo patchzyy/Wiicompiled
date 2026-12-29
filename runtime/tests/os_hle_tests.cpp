@@ -536,11 +536,13 @@ void TestLoadContext()
         cpu.msr = 0x40040001u | (ee ^ 0x8000u);
         Memory::Write32(saved + 0x19c, 0x00300032u | ee);
         Memory::Write16(saved + 0x1a2, 3);
+        Memory::Write32(saved + 0x8c, 0xa000007f);
         try {
             OS__LoadContext_HLE(&cpu);
         } catch (const ContextEntered&) {
             Require(cpu.msr == (0x40000032u | ee) && OS_HLE_InterruptsEnabled() == (ee != 0),
                     "context load did not restore machine state");
+            Require(cpu.xer == 0xa000007f, "context load rejected SO without the translation relying on it");
             Require(Memory::Read16(saved + 0x1a2) == 1, "context load retained the exception flag");
         }
     }

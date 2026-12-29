@@ -115,6 +115,28 @@ public class ResumableBodyCodeGenTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void DoubleBuiltFromWordsIsReloadedFromTheStackSlot(bool resumable)
+    {
+        var code = Emit(Body("fpr_words_resumable",
+                new IrInstruction[] { new IrStore(new IrAddress("r1", -16), IrValue.Register("r3"), 4) },
+                new IrInstruction[] { new IrStore(new IrAddress("r1", -12), IrValue.Register("r4"), 4) },
+                new IrInstruction[] { new IrLoad("f1", new IrAddress("r1", -16), 8) }),
+            resumable,
+            new Dictionary<string, ValueRepresentation>
+            {
+                ["lr"] = ValueRepresentation.UInt32,
+                ["r1"] = ValueRepresentation.UInt32,
+                ["r3"] = ValueRepresentation.UInt32,
+                ["r4"] = ValueRepresentation.UInt32,
+                ["f1"] = ValueRepresentation.Float64
+            });
+
+        Assert.Equal(!resumable, code.Contains("PpcPackPairedBitsInline", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void GqrIsReadAtTheUse(bool resumable)
     {
         // A resume past the GQR write must not use the value that write would have set.

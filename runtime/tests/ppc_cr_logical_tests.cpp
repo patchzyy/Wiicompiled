@@ -2,6 +2,7 @@
 #include "isa/ppc_isa_int.h"
 
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -137,10 +138,126 @@ void CheckNorCr0() {
     }
 }
 
+struct SqrtState {
+    uint32_t ix0, ix1, r, s0, s1, q, q1;
+    bool operator==(const SqrtState& o) const {
+        return ix0 == o.ix0 && ix1 == o.ix1 && r == o.r && s0 == o.s0 && s1 == o.s1 && q == o.q && q1 == o.q1;
+    }
+};
+
+void SqrtShift(SqrtState& s) {
+    s.ix0 = 2 * s.ix0 + (s.ix1 >> 31);
+    s.ix1 *= 2;
+    s.r >>= 1;
+}
+
+void SqrtHighStep(SqrtState& s) {
+    const uint32_t t = s.s0 + s.r;
+    if (static_cast<int32_t>(t) <= static_cast<int32_t>(s.ix0)) {
+        s.s0 = t + s.r;
+        s.ix0 -= t;
+        s.q += s.r;
+    }
+    SqrtShift(s);
+}
+
+void SqrtLowStep(SqrtState& s) {
+    const uint32_t t = s.s0;
+    const uint32_t t1 = s.s1 + s.r;
+    if (static_cast<int32_t>(t) < static_cast<int32_t>(s.ix0) || (t == s.ix0 && t1 <= s.ix1)) {
+        s.s1 = t1 + s.r;
+        if ((t1 >> 31) != 0 && (s.s1 >> 31) == 0) ++s.s0;
+        s.ix0 -= t;
+        if (s.ix1 < t1) --s.ix0;
+        s.ix1 -= t1;
+        s.q1 += s.r;
+    }
+    SqrtShift(s);
+}
+
+// each prefix has to leave the state the loop itself has before its last iteration, or change nothing.
+// returns whether it skipped anything.
+MKW_PPC_NO_INLINE bool CheckSqrtHighWord(SqrtState& state) {
+    SqrtState fast = state;
+    PpcSqrtHighWordPrefix(fast.ix0, fast.ix1, fast.r, fast.s0, fast.q);
+    const bool skipped = !(fast == state);
+    if (skipped) {
+        while (state.r > 1) SqrtHighStep(state);
+        Require(fast == state, "sqrt high word prefix");
+    }
+    while (state.r != 0) SqrtHighStep(state);
+    return skipped;
+}
+
+MKW_PPC_NO_INLINE bool CheckSqrtLowWord(SqrtState state) {
+    SqrtState fast = state;
+    PpcSqrtLowWordPrefix(fast.ix0, fast.ix1, fast.r, fast.s0, fast.s1, fast.q1, fast.q);
+    if (fast == state) return false;
+    while (state.r > 1) SqrtLowStep(state);
+    Require(fast == state, "sqrt low word prefix");
+    return true;
+}
+
+SqrtState SqrtStart(uint64_t ix) {
+    return {static_cast<uint32_t>(ix >> 32), static_cast<uint32_t>(ix), 0x00200000u, 0, 0, 0, 0};
+}
+
+// x is the 53 bit mantissa, doubled when the exponent is odd
+void CheckSqrt(uint64_t x) {
+    SqrtState state = SqrtStart(2 * x);
+    Require(CheckSqrtHighWord(state), "sqrt high word loop not skipped");
+    state.r = 0x80000000u;
+    Require(CheckSqrtLowWord(state), "sqrt low word loop not skipped");
+}
+
+void CheckSqrtLoops() {
+    uint64_t seed = 0x9E3779B97F4A7C15ull;
+    const auto random = [&] {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        return seed;
+    };
+    constexpr uint64_t one = 1ull << 52;
+    for (int mode : {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD}) {
+        Require(std::fesetround(mode) == 0, "rounding mode");
+        for (uint64_t i = 0; i < 4096; ++i) {
+            CheckSqrt(one + i);
+            CheckSqrt(2 * one - 1 - i);
+            CheckSqrt(2 * (one + i));
+            CheckSqrt(2 * (2 * one - 1 - i));
+        }
+        for (int i = 0; i < 200000; ++i) {
+            const uint64_t bits = random();
+            const uint64_t mantissa = one | (bits >> 12);
+            CheckSqrt((bits & 1) != 0 ? 2 * mantissa : mantissa);
+
+            // next to a perfect square
+            const uint64_t root = (1ull << 26) + (bits >> 38);
+            const uint64_t x = root * root + (bits & 7) - 4;
+            if (x >= one && x < 4 * one && (x < 2 * one || (x & 1) == 0)) CheckSqrt(x);
+
+            // states the library never has
+            SqrtState odd = SqrtStart(bits >> (9 + random() % 55));
+            CheckSqrtHighWord(odd);
+            odd.r = 0x80000000u;
+            CheckSqrtLowWord(odd);
+            odd.ix0 = (bits & 8) != 0 ? 2 * odd.s0 + static_cast<uint32_t>(bits & 7) - 3 : static_cast<uint32_t>(random());
+            CheckSqrtLowWord(odd);
+            odd.ix1 = static_cast<uint32_t>(random());
+            CheckSqrtLowWord(odd);
+            odd.q1 = 1;
+            Require(!CheckSqrtLowWord(odd), "sqrt low word prefix past the start");
+        }
+    }
+    std::fesetround(FE_TONEAREST);
+}
+
 }
 
 int main() {
     try {
+        CheckSqrtLoops();
         CheckLogical();
         CheckWordShifts();
         CheckNorCr0();

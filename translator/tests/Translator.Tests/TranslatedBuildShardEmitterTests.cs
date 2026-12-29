@@ -87,7 +87,7 @@ public sealed class TranslatedBuildShardEmitterTests
                     Metadata("func_80002000.cpp", 0x80002000u, target),
                     Metadata("func_80003000.cpp", 0x80003000u, runtimeOverridden),
                     Metadata("func_80004000.cpp", 0x80004000u, nativeOverridden)
-                ], TranslationQualityMetadata.Clean, "identity"));
+                ], TranslationQualityMetadata.Clean, "identity", summaryOverflowClear: true));
             var manifestPath = Path.Combine(root, "base_manifest.json");
             Write(manifestPath, """
                 {"Functions":[
@@ -138,6 +138,7 @@ public sealed class TranslatedBuildShardEmitterTests
             var baseDispatch = Directory.GetFiles(Path.Combine(output, "base_dispatch"), "*.cpp").Single();
             var baseDispatchText = File.ReadAllText(baseDispatch);
             Assert.Contains("const StaticIndirectDispatchSegment kSegments[256]", baseDispatchText);
+            Assert.Contains("kTable{\"base\", kSegments, kEntries, std::size(kEntries), true};", baseDispatchText);
             Assert.Contains("{0x80001000u, &func_80001000, 0x00000000u, false}", baseDispatchText);
             Assert.Contains("{0x80002000u, &func_80002000, 0x00000000u, false}", baseDispatchText);
             Assert.Contains("{0x80003000u, &RuntimeOverride_80003000, 0xFFFFC000u, false}", baseDispatchText);

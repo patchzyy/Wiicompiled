@@ -5,6 +5,8 @@
 
 #include <bit>
 
+extern "C" void AuroraHintDisplayListPromptPublish(const void* data, uint32_t size, bool promptPublish);
+
 // Shared GX command-stream helpers used verbatim by gx_fifo.cpp, gx_dl.cpp and gx_vertex.cpp
 // instead of forked per-file copies; genuine per-caller differences are explicit parameters here.
 // Header-inline throughout: the shipped clang/llvm-mingw build has no LTO across runtime shards,
@@ -63,7 +65,7 @@ inline std::array<float, Size> ReadBEF32Array(const void* ptr) {
 }
 
 // the single-byte metrics command shares the masked opcode of a list call.
-inline bool IsDisplayListCall(uint8_t cmd) {
+constexpr bool IsDisplayListCall(uint8_t cmd) {
     return cmd != GxCmd::GX_CMD_METRICS_CMD &&
            (cmd & GxCmd::GX_OPCODE_MASK_CMD) == GxCmd::GX_CMD_CALL_DL_CMD;
 }
@@ -84,7 +86,7 @@ inline GXPrimitive OpcodeToGXPrimitive(uint8_t opcode) {
     }
 }
 
-inline bool IsDrawOpcode(uint8_t opcode) {
+constexpr bool IsDrawOpcode(uint8_t opcode) {
     switch (opcode & GxCmd::GX_OPCODE_MASK_CMD) {
     case GxCmd::GX_DRAW_QUADS_CMD:
     case GxCmd::GX_DRAW_QUADS_2_CMD:
@@ -354,6 +356,13 @@ inline void ApplyAuroraArrayIfChanged(GXAttr attr, const void* data, uint32_t si
     applied.valid = true;
 }
 
+// Hands Aurora whole direct XF loads. None of them needs a prompt publish, so it can skip looking for one.
+inline void CallXfLoads(const uint8_t* packets, uint32_t bytes) {
+    AuroraHintDisplayListPromptPublish(packets, bytes, false);
+    GXCallDisplayList(packets, bytes);
+    GXMarkFrameWork();
+}
+
 // Binds the guest XF array (position/normal matrices, lights) a GX_LOAD_INDX_*
 // packet indexes into, so aurora can resolve the index itself.
 inline void ExecuteIndexedXfPacket(const uint8_t* packet, uint8_t cmd, uint32_t value) {
@@ -421,19 +430,25 @@ inline GXAttrType DescriptorType(const GXAttrType (&desc)[26], bool nbtSelected,
 
 inline void PublishAuroraVtxState(GXVtxFmt fmt) {
     // indexed attributes have already been expanded into the direct stream.
+    GXVtxDescList desc[GX_VA_MAX_ATTR + 1];
     for (int attr = 0; attr < GX_VA_MAX_ATTR; ++attr) {
         GXAttrType type = DescriptorType(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, attr);
         if (type == GX_INDEX8 || type == GX_INDEX16) {
             type = GX_DIRECT;
         }
-        GXSetVtxDesc(static_cast<GXAttr>(attr), type);
+        desc[attr] = {static_cast<GXAttr>(attr), type};
     }
+    desc[GX_VA_MAX_ATTR].attr = GX_VA_NULL;
+    GXSetVtxDescv(desc);
 
     // nbt shares the normal format register. only the nrm row holds its current value.
+    GXVtxAttrFmtList formats[GX_VA_TEX7 - GX_VA_POS + 2];
     for (int attr = GX_VA_POS; attr <= GX_VA_TEX7; ++attr) {
         const auto& f = g_hleGxState.vtxAttrFmt[fmt][attr];
-        GXSetVtxAttrFmt(fmt, static_cast<GXAttr>(attr), f.cnt, f.type, f.frac);
+        formats[attr - GX_VA_POS] = {static_cast<GXAttr>(attr), f.cnt, f.type, f.frac};
     }
+    formats[GX_VA_TEX7 - GX_VA_POS + 1].attr = GX_VA_NULL;
+    GXSetVtxAttrFmtv(fmt, formats);
 }
 
 } // namespace GxStream

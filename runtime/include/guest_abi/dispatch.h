@@ -139,6 +139,7 @@ struct StaticIndirectDispatchTable {
     const StaticIndirectDispatchSegment* segments = nullptr; // Exactly 256 high-byte segments.
     const RawDispatchRecord* entries = nullptr;
     size_t entryCount = 0;
+    bool summaryOverflowClear = false; // the translated code assumes XER.SO is never set
 };
 
 inline const RawDispatchRecord* FindStaticIndirectDispatchEntry(

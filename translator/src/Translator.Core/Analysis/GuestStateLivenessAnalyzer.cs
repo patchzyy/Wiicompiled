@@ -397,7 +397,7 @@ public static class GuestStateLivenessAnalyzer
                 AddValue(ref result, value.Left);
                 AddValue(ref result, value.Right);
                 // Same as unioning Register("xer").
-                result = result with { Xer = true };
+                if (!value.SummaryOverflowClear) result = result with { Xer = true };
                 break;
             case IrPhi value: foreach (var source in value.Sources.Values) Add(ref result, source); break;
             case IrBranch value:

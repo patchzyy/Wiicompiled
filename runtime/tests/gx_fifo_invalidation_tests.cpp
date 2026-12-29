@@ -37,8 +37,8 @@ constinit thread_local bool t_onWorker = false;
 constinit thread_local int t_inlineDepth = 0;
 void* Reserve(size_t, void (*)(void*)) { throw std::logic_error("unexpected deferred command"); }
 void Commit() {}
+void FifoWriteSlow(uint32_t value, uint32_t size) { g_deferredWrites.emplace_back(value, size); }
 }
-void FifoWrite(uint32_t value, uint32_t size) { g_deferredWrites.emplace_back(value, size); }
 void FifoBurst(const uint8_t* bytes, uint32_t size) { g_deferredBursts.emplace_back(bytes, bytes + size); }
 }
 
@@ -82,6 +82,7 @@ protected:
         g_dlRecordState = {};
         g_deferredBursts.clear();
         g_deferredWrites.clear();
+        GxWorker::detail::g_fifoRecord = {};
         GxWorker::detail::g_active = false;
         GxWorker::detail::t_onWorker = false;
         g_alphaCompareValid = false;
@@ -90,6 +91,7 @@ protected:
     }
 
     void TearDown() override {
+        GxWorker::detail::g_fifoRecord = {};
         GxWorker::detail::g_active = false;
         GxWorker::detail::t_onWorker = false;
         GXFifoTest::TearDown();
@@ -167,6 +169,39 @@ TEST_F(RuntimeFifoInvalidationTest, DeferredWritesTryToBeginTheFrameOnlyWhileItI
     ASSERT_EQ(g_deferredBursts.size(), 2u);
     EXPECT_EQ(g_deferredBursts[0], (std::vector<uint8_t>{0x48}));
     EXPECT_EQ(g_deferredBursts[1], (std::vector<uint8_t>{0x00}));
+}
+
+TEST_F(RuntimeFifoInvalidationTest, WritesBehindAnOpenRecordAreTrackedAndAppended) {
+    auto& tracker = GxVtxShadow::g_tracker;
+    tracker.Resync(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt, true);
+    std::array<uint8_t, 64> record{};
+    GxWorker::detail::g_fifoRecord = {5, record.data()};
+    GxWorker::detail::g_active = true;
+    g_auroraFrameActive = true;
+    g_frameBeginAttempts = 0;
+    GX_HLE_FIFO_Write8(0x08);
+    GX_HLE_FIFO_Write8(0x50);
+    EXPECT_EQ(g_frameBeginAttempts, 0);
+    g_auroraFrameActive = false;
+    GX_HLE_FIFO_Write16(0);
+    EXPECT_EQ(g_frameBeginAttempts, 1);
+    g_auroraFrameActive = true;
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_NONE);
+    GX_HLE_FIFO_Write16(GX_INDEX8 << 9);
+    EXPECT_TRUE(tracker.Valid());
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX8);
+
+    std::vector<std::pair<uint32_t, uint32_t>> writes;
+    for (size_t at = 5; at < GxWorker::detail::g_fifoRecord.used; at += GxWorker::detail::kFifoWriteBytes) {
+        uint32_t value = 0;
+        std::memcpy(&value, record.data() + at + 1, sizeof(value));
+        writes.emplace_back(value, record[at]);
+    }
+    EXPECT_EQ(writes, (std::vector<std::pair<uint32_t, uint32_t>>{{0x08, 1}, {0x50, 1}, {0, 2}, {GX_INDEX8 << 9, 2}}));
+    EXPECT_TRUE(g_deferredWrites.empty());
+    EXPECT_TRUE(capture_fifo().empty());
+    tracker.Invalidate();
+    g_auroraFrameActive = false;
 }
 
 TEST_F(RuntimeFifoInvalidationTest, WholeCommandKeepsEachWriteAndTracksListLoads) {
@@ -383,6 +418,73 @@ TEST_F(RuntimeFifoInvalidationTest, RegisterOnlyDisplayListChecksLiveBytesLikeVe
     g_guestBytes[4] = 4;
     EXPECT_EQ(call(), GX_INDEX8);
     EXPECT_EQ(gxState().vtxDesc[GX_VA_POS], GX_INDEX8);
+}
+
+TEST_F(RuntimeFifoInvalidationTest, RememberedRegisterListFollowsItsLiveBytes) {
+    const auto call = [&](const std::array<uint8_t, 6>& list) {
+        std::copy(list.begin(), list.end(), g_guestBytes.begin());
+        GX__CallDisplayList(kGuestBase, sizeof(list));
+        const auto bytes = capture_fifo();
+        ASSERT_GE(bytes.size(), list.size());
+        EXPECT_TRUE(std::equal(list.rbegin(), list.rend(), bytes.rbegin()));
+    };
+    const std::array<uint8_t, 6> first{0x61, 0x41, 1, 2, 3, 0};
+    const std::array<uint8_t, 6> second{0x61, 0x41, 4, 5, 6, 0};
+    // no write is notified, and a list that takes over the address has to reach the vertex state.
+    for (const auto& list : {first, first, second, second, first}) {
+        call(list);
+    }
+    call({0x08, 0x50, 0, 0, 4, 0});
+    EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_POS], GX_INDEX8);
+    call(first);
+    call({0x08, 0x50, 0, 0, 2, 0});
+    EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_POS], GX_DIRECT);
+}
+
+TEST_F(RuntimeFifoInvalidationTest, ListRepublishesADescriptorChangedBehindIt) {
+    g_hleGxState.vtxDesc[GX_VA_POS] = GX_DIRECT;
+    g_hleGxState.vtxAttrFmt[0][GX_VA_POS] = {GX_POS_XY, GX_U8, 0};
+    g_hleGxState.InvalidateVtxLayoutHash();
+    const uint8_t list[]{GX_TRIANGLES, 0, 3, 1, 2, 3, 4, 5, 6};
+    std::memcpy(g_guestBytes.data(), list, sizeof(list));
+    GxNotifyDisplayListMemoryWrite(kGuestBase, sizeof(list));
+    for (int pass = 0; pass < 3; ++pass) {
+        const auto before = aurora::gfx::g_testDrawCount;
+        GX__CallDisplayList(kGuestBase, sizeof(list));
+        decode_fifo(capture_fifo());
+        EXPECT_EQ(aurora::gfx::g_testDrawCount, before + 1);
+        EXPECT_EQ(gxState().vtxDesc[GX_VA_POS], GX_DIRECT);
+        EXPECT_EQ(gxState().vtxDesc[GX_VA_NRM], GX_NONE);
+        EXPECT_EQ(gxState().vtxDesc[GX_VA_TEX3], GX_NONE);
+        GXSetVtxDesc(pass == 0 ? GX_VA_NRM : GX_VA_NBT, GX_DIRECT);
+        GXSetVtxDesc(GX_VA_TEX3, GX_INDEX8);
+    }
+}
+
+TEST_F(RuntimeFifoInvalidationTest, CachedListFallsBackWithoutLosingFormats) {
+    const uint8_t list[]{
+        0x08, 0x50, 0, 0, 4, 0,    // index8 position
+        0x08, 0x70, 0x40, 0, 0, 1, // xyz, u8
+        GX_TRIANGLES, 0, 3, 0, 1, 2,
+    };
+    std::memcpy(g_guestBytes.data(), list, sizeof(list));
+    GxNotifyDisplayListMemoryWrite(kGuestBase, sizeof(list));
+    for (const uint32_t base : {kGuestBase + 0x100, kGuestBase + 0x100, 0u}) {
+        g_hleGxState = {};
+        g_hleGxState.vtxAttrFmt[0][GX_VA_TEX5] = {GX_TEX_ST, GX_S16, 7};
+        g_hleGxState.vtxAttrFmt[1][GX_VA_TEX0] = {GX_TEX_S, GX_U16, 3};
+        g_hleGxState.vtxArray[GX_VA_POS] = {base, 3};
+        const auto before = aurora::gfx::g_testDrawCount;
+        // without an array the cached list is interpreted, from the state before its cp writes.
+        GX__CallDisplayList(kGuestBase, sizeof(list));
+        decode_fifo(capture_fifo());
+        EXPECT_EQ(aurora::gfx::g_testDrawCount, before + 1);
+        EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_POS], GX_INDEX8);
+        EXPECT_EQ(g_hleGxState.vtxArray[GX_VA_POS].base, base);
+        EXPECT_TRUE(SameVtxAttrFmt(g_hleGxState.vtxAttrFmt[0][GX_VA_POS], {GX_POS_XYZ, GX_U8, 0}));
+        EXPECT_TRUE(SameVtxAttrFmt(g_hleGxState.vtxAttrFmt[0][GX_VA_TEX5], {GX_TEX_ST, GX_S16, 7}));
+        EXPECT_TRUE(SameVtxAttrFmt(g_hleGxState.vtxAttrFmt[1][GX_VA_TEX0], {GX_TEX_S, GX_U16, 3}));
+    }
 }
 
 TEST_F(RuntimeFifoInvalidationTest, SameAddressUploadsNewVerticesAfterInvalidation) {

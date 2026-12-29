@@ -248,9 +248,9 @@ MKW_PPC_FORCE_INLINE T PpcFpModeOperandInline(T value)
     return value;
 }
 
-// FPSCR[NI] is modeled by MXCSR FTZ/DAZ, so arithmetic output flushing compiles to nothing.
-// Two cases still need a software check against the mirrored bit (not STMXCSR, too hot):
-// double->single conversion (CVTSD2SS isn't covered by FTZ) and raw lane pass-through moves.
+// FPSCR[NI] is modeled by MXCSR FTZ (FPCR FZ), so output flushing compiles to nothing. Results the
+// host rounded up to the smallest normal still need a software check against the mirrored bit
+// (not STMXCSR, too hot), since NI looks at the value before rounding.
 inline bool MkwHostNiActiveInline() noexcept
 {
     return g_mkwHostNiActive;
@@ -261,8 +261,8 @@ MKW_PPC_FORCE_INLINE float PpcForceSingleValueExactInline(double value)
     // FPSCR[NI] flushes an exact pre-round single-subnormal even when rounding would promote it
     // to the smallest normal. g_mkwNiFlushThreshold (2^-126 active, 0.0 inactive) turns the
     // flush into a branchless mask: a set compare lane keeps just the sign bit, a clear lane
-    // passes the value to the double->float conversion. DAZ/FZ (set exactly when NI is) makes
-    // the compare itself treat a subnormal as zero, matching the mask's answer.
+    // passes the value to the double->float conversion. A host that reads a subnormal as zero in
+    // the compare gets the same answer.
 #if defined(__x86_64__)
     const __m128d v = _mm_set_sd(value);
     const __m128d signMask = _mm_set_sd(-0.0);
@@ -518,7 +518,7 @@ inline double PpcFctiwInline(double value, uint32_t rounding, uint32_t* fpscr = 
     if (!invalid) {
         const double absolute = PpcBitCastToDoubleInline(magnitude);
         const uint32_t whole = static_cast<uint32_t>(absolute);
-        // compare bits so host daz cannot hide a fractional input.
+        // compare bits so a host that flushes inputs cannot hide a fractional one.
         inexact = magnitude != PpcBitCastToU64Inline(static_cast<double>(whole));
         if (inexact) {
             const uint32_t mode = rounding & 3u;
@@ -625,7 +625,7 @@ MKW_PPC_FORCE_INLINE float PpcResolveNanLaneInline(float result, float a, float 
     return result;
 }
 
-MKW_PPC_COLD_LEAF inline double PpcArithmeticNanResult(double a, double b, double c = 0.0)
+MKW_PPC_FORCE_INLINE double PpcSelectArithmeticNanInline(double a, double b, double c = 0.0)
 {
     // Resolve the original operands before rounding or negating the NaN.
     for (double input : {a, b, c}) {
@@ -634,6 +634,11 @@ MKW_PPC_COLD_LEAF inline double PpcArithmeticNanResult(double a, double b, doubl
             return PpcBitCastToDoubleInline(bits | 0x0008000000000000ULL);
     }
     return PpcBitCastToDoubleInline(0x7FF8000000000000ull);
+}
+
+MKW_PPC_COLD_LEAF inline double PpcArithmeticNanResult(double a, double b, double c = 0.0)
+{
+    return PpcSelectArithmeticNanInline(a, b, c);
 }
 
 inline double PpcBinaryResultInline(double result, double a, double b)
@@ -671,7 +676,7 @@ MKW_PPC_COLD_PRESERVE inline double PpcFmulExceptional(double a, double c, doubl
         return PpcBinaryResultInline(result, a, c);
 
     // ni preserves inputs. scale the smaller operand by 2^128, rebuilding
-    // a subnormal from its fraction so host daz cannot discard it.
+    // a subnormal from its fraction so a host that flushes inputs cannot discard it.
     const double x = smallerBits < 0x0010000000000000ULL
         ? static_cast<double>(smallerBits) * 0x1p-946
         : PpcBitCastToDoubleInline(smallerBits) * 0x1p128;
@@ -686,15 +691,21 @@ MKW_PPC_COLD_PRESERVE inline double PpcFmulExceptional(double a, double c, doubl
 inline double PpcFmulInline(double a, double c)
 {
     const double result = PpcFpModeOperandInline(a) * c;
+#if defined(__x86_64__) && !__FINITE_MATH_ONLY__
+    // The host already flushed tiny results, except one it rounded up to the smallest normal.
+    const bool exceptional = !__builtin_islessgreater(std::abs(result), std::numeric_limits<double>::min());
+#else
+    // A zero may also come from a flushed subnormal operand.
     const uint64_t magnitude = PpcBitCastToU64Inline(result) & 0x7FFFFFFFFFFFFFFFULL;
-    if (magnitude <= 0x0010000000000000ULL || magnitude > 0x7FF0000000000000ULL) [[unlikely]] {
+    const bool exceptional = magnitude <= 0x0010000000000000ULL || magnitude > 0x7FF0000000000000ULL;
+#endif
+    if (exceptional) [[unlikely]]
         return PpcFmulExceptional(a, c, result);
-    }
     return result;
 }
 
 template <bool Subtract, bool SingleMultiplier = false>
-inline double PpcAccurateSingleMaddIntermediateInline(double a, double c, double b)
+inline float PpcAccurateSingleMaddInline(double a, double c, double b)
 {
     // Gekko single-precision fused operations keep the full precision of A
     // and B, round C to a 25-bit significand, and round only the final result
@@ -718,12 +729,14 @@ inline double PpcAccurateSingleMaddIntermediateInline(double a, double c, double
 #endif
     if (tinyOrNan) [[unlikely]] {
         if (magnitude > 0x7FF0000000000000ULL)
-            return PpcArithmeticNanResult(a, b, c);
+            return static_cast<float>(PpcArithmeticNanResult(a, b, c));
         // Subnormal midpoints are odd multiples of 2^-150. NI also needs
         // the side of FLT_MIN the exact sum fell on before rounding.
         const int exponent = static_cast<int>(magnitude >> 52) - 1023;
         const int lowBit = __builtin_ctzll(magnitude | (1ULL << 52));
         needsCorrection = magnitude == kMinNormal || exponent - 52 + lowBit == -150;
+        if (!needsCorrection)
+            return PpcForceSingleValueInline(result);
     }
     if (needsCorrection)
     {
@@ -737,14 +750,10 @@ inline double PpcAccurateSingleMaddIntermediateInline(double a, double c, double
             result = PpcBitCastToDoubleInline(
                 (error > 0.0) == (result > 0.0) ? resultBits + 1 : resultBits - 1);
         }
+        return PpcForceSingleValueSlowInline(result);
     }
-    return result;
-}
-
-inline double PpcFmulsInline(double a, double c)
-{
-    return static_cast<double>(
-        PpcForceSingleValueInline(PpcFmulInline(a, PpcForce25BitInline(c))));
+    // above 2^-126 there is nothing left to flush.
+    return static_cast<float>(result);
 }
 
 inline double PpcFmulsNoNiInline(double a, double c)
@@ -757,10 +766,10 @@ inline double PpcFmulsNoNiInline(double a, double c)
 // to single in this function (exact; the host folds it into the producing float op). Either may be
 // a NaN standing for "unknown". The float result is the generic form's result except when it is a
 // NaN (a NaN operand, an unknown shadow, or an invalid operation) or +-FLT_MIN (FPSCR[NI]'s
-// pre-round flush), and those recompute the generic form from the doubles. Neither float operand
-// is a single subnormal under NI: a shadow never is (PpcWidenSingleBitsInline), and a value rounded
-// in this function was rounded in the same mode, which flushed it, so the host DAZ never changes an
-// operand. Exactness otherwise:
+// pre-round flush), and those recompute the generic form from the doubles. The host never changes
+// an operand: x86 only flushes results, and with FZ neither operand is a single subnormal, since a
+// shadow never is there (PpcWidenSingleBitsInline) and a value rounded in this function was rounded
+// in the same mode, which flushed it. Exactness otherwise:
 // - NI clear: the float result rounds the exact result once; the generic form rounds it to double
 //   and then to float, which is the same for + - * / (53 >= 2*24 + 2; a subnormal float result
 //   included: a sum or product of two singles is exact in double, and a quotient that is not a
@@ -817,13 +826,65 @@ inline double PpcFdivsSingleInline(double a, double b, float as, float bs)
     return PpcSingleArithmeticInline(a, b, as, bs, [](auto x, auto y) { return x / y; });
 }
 
+template <typename Op>
+MKW_PPC_COLD_LEAF inline float PpcRoundedSingleSlow(double a, double b, Op op)
+{
+    double result = op(PpcFpModeOperandInline(a), b);
+    if ((PpcBitCastToU64Inline(result) << 1) > 0xFFE0000000000000ull)
+        result = PpcSelectArithmeticNanInline(a, b);
+    return PpcForceSingleValueExactInline(result);
+}
+
+// fadds/fsubs/fmuls/fdivs on double operands. One check of the single result covers both the double
+// operation and its rounding: a NaN is still a NaN after the conversion, and a tiny value that the
+// host did not already flush to a zero of the same sign can only come out as +-FLT_MIN. With NI
+// clear nothing is flushed and subnormal results are final.
+template <typename Op>
+inline float PpcRoundedSingleInline(double a, double b, Op op)
+{
+    const float result = static_cast<float>(op(PpcFpModeOperandInline(a), b));
+    if (PpcSingleResultNeedsGenericInline<true>(result)) [[unlikely]]
+        return PpcRoundedSingleSlow(a, b, op);
+    return result;
+}
+
+inline float PpcRoundedFaddInline(double a, double b)
+{
+    return PpcRoundedSingleInline(a, b, [](double x, double y) { return x + y; });
+}
+
+inline float PpcRoundedFsubInline(double a, double b)
+{
+    return PpcRoundedSingleInline(a, b, [](double x, double y) { return x - y; });
+}
+
+inline float PpcRoundedFdivInline(double a, double b)
+{
+    return PpcRoundedSingleInline(a, b, [](double x, double y) { return x / y; });
+}
+
+inline float PpcRoundedFmulInline(double a, double c)
+{
+#if defined(__x86_64__)
+    return PpcRoundedSingleInline(a, c, [](double x, double y) { return x * y; });
+#else
+    // A zero may also come from a flushed subnormal operand.
+    return PpcForceSingleValueInline(PpcFmulInline(a, c));
+#endif
+}
+
+inline double PpcFmulsInline(double a, double c)
+{
+    return static_cast<double>(PpcRoundedFmulInline(a, PpcForce25BitInline(c)));
+}
+
 // fmuls whose multiplier alone is known single (any float value, an lfs result included):
 // PpcForce25BitInline only clears and rounds at bit 27 and below, which are zero in a widened
 // float (normal or single subnormal, NaN or infinity), so it is the identity there whatever the
 // FP mode. `a` may still carry double precision.
 inline double PpcFmulsSingleMultiplierInline(double a, double c)
 {
-    return static_cast<double>(PpcForceSingleValueInline(PpcFmulInline(a, c)));
+    return static_cast<double>(PpcRoundedFmulInline(a, c));
 }
 
 template <bool Subtract, bool Negate>
@@ -859,14 +920,12 @@ inline double PpcFnmsubInline(double a, double c, double b)
 
 inline double PpcFmaddsInline(double a, double c, double b)
 {
-    return static_cast<double>(
-        PpcForceSingleValueInline(PpcAccurateSingleMaddIntermediateInline<false>(a, c, b)));
+    return static_cast<double>(PpcAccurateSingleMaddInline<false>(a, c, b));
 }
 
 inline double PpcFmsubsInline(double a, double c, double b)
 {
-    return static_cast<double>(
-        PpcForceSingleValueInline(PpcAccurateSingleMaddIntermediateInline<true>(a, c, b)));
+    return static_cast<double>(PpcAccurateSingleMaddInline<true>(a, c, b));
 }
 
 inline float PpcNegateNonNanInline(float result)
@@ -876,16 +935,12 @@ inline float PpcNegateNonNanInline(float result)
 
 inline double PpcFnmaddsInline(double a, double c, double b)
 {
-    const float result = PpcForceSingleValueInline(
-        PpcAccurateSingleMaddIntermediateInline<false>(a, c, b));
-    return static_cast<double>(PpcNegateNonNanInline(result));
+    return static_cast<double>(PpcNegateNonNanInline(PpcAccurateSingleMaddInline<false>(a, c, b)));
 }
 
 inline double PpcFnmsubsInline(double a, double c, double b)
 {
-    const float result = PpcForceSingleValueInline(
-        PpcAccurateSingleMaddIntermediateInline<true>(a, c, b));
-    return static_cast<double>(PpcNegateNonNanInline(result));
+    return static_cast<double>(PpcNegateNonNanInline(PpcAccurateSingleMaddInline<true>(a, c, b)));
 }
 
 inline double PpcWidenLaneInline(float lane);
@@ -907,9 +962,8 @@ MKW_PPC_COLD_PRESERVE inline PpcPairVec PpcResolvePairLanesInline(
                 else if constexpr (Op == PpcPairOp::Div)
                     return PpcForceSingleValueInline(left / right);
                 else
-                    return PpcForceSingleValueInline(
-                        PpcAccurateSingleMaddIntermediateInline<Op == PpcPairOp::Msub, true>(
-                            left, PpcWidenLaneInline(z), right));
+                    return PpcAccurateSingleMaddInline<Op == PpcPairOp::Msub, true>(
+                        left, PpcWidenLaneInline(z), right);
             }
         }
         return PpcResolveNanLaneInline(lane, x, y, z);
@@ -1248,7 +1302,12 @@ inline double PPC_PsAddNoNiInline(double aValue, double bValue)
 
 inline double PPC_PsSelInline(double lhsValue, double controlValue, double rhsValue)
 {
-    // host daz would make a negative subnormal compare equal to zero.
+#if defined(__x86_64__) && !__FINITE_MATH_ONLY__
+    const __m128 nonnegative = _mm_cmpge_ps(PpcPsToM128Inline(controlValue), _mm_setzero_ps());
+    return PpcM128ToPsInline(
+        _mm_blendv_ps(PpcPsToM128Inline(rhsValue), PpcPsToM128Inline(lhsValue), nonnegative));
+#else
+    // with fz a negative subnormal would compare equal to zero.
     const auto nonnegative = [](float control) {
         const uint32_t bits = PpcBitCastToU32Inline(control);
         return bits <= 0x7F800000u || bits == 0x80000000u;
@@ -1256,6 +1315,7 @@ inline double PPC_PsSelInline(double lhsValue, double controlValue, double rhsVa
     return PpcPackPairedInline(
         nonnegative(PpcGetPs0Inline(controlValue)) ? PpcGetPs0Inline(lhsValue) : PpcGetPs0Inline(rhsValue),
         nonnegative(PpcGetPs1Inline(controlValue)) ? PpcGetPs1Inline(lhsValue) : PpcGetPs1Inline(rhsValue));
+#endif
 }
 
 inline double PPC_PsSubInline(double aValue, double bValue)
@@ -1347,19 +1407,24 @@ MKW_PPC_COLD_LEAF inline double PpcWidenExceptionalSingle(uint32_t value)
 
 inline uint64_t PpcConvertToDoubleBitsInline(uint32_t value)
 {
-    // DAZ can flush a subnormal and host conversion quiets signaling NaNs.
+    // A host that flushes inputs loses a subnormal, and the conversion quiets signaling NaNs.
     const uint32_t magnitude = value & 0x7FFFFFFFu;
     if (magnitude - 1u < 0x007FFFFFu || magnitude >= 0x7F800000u) [[unlikely]]
         return PpcBitCastToU64Inline(PpcWidenExceptionalSingle(value));
     return PpcBitCastToU64Inline(static_cast<double>(PpcBitCastToFloatInline(value)));
 }
 
-// The high bits vanish only for exponents 0 and 255. Keeping the low exponent
-// bit with the fraction makes only signed zeros pass in those two groups.
 inline bool PpcSingleBitsWidenOnHostInline(uint32_t value)
 {
+#if defined(__x86_64__) && !__FINITE_MATH_ONLY__
+    // CVTSS2SD is exact for everything but signaling NaNs.
+    return !std::isnan(PpcBitCastToFloatInline(value));
+#else
+    // The high bits vanish only for exponents 0 and 255. Keeping the low exponent
+    // bit with the fraction makes only signed zeros pass in those two groups.
     const uint32_t high = (value + 0x00800000u) & 0x7F000000u;
     return high >= (value & 0x00FFFFFFu);
+#endif
 }
 
 // lfs/lfsx/lfsu widening. Bit-identical to PpcConvertToDoubleBitsInline (the reference the runtime
@@ -1381,7 +1446,7 @@ inline double PPC_PsToScalarInline(double value)
     return PpcWidenLaneInline(PpcGetPs0Inline(value));
 }
 
-// raw single loads can feed a scalar operation without first passing through daz.
+// a raw single load, which may still be a subnormal or a signaling nan.
 struct PpcLoadedSingle
 {
     float value;
@@ -1389,20 +1454,28 @@ struct PpcLoadedSingle
 
 inline float PpcSingleValueInline(PpcLoadedSingle v)
 {
+#if defined(__x86_64__)
+    return v.value;
+#else
     // One reusable check per loaded value. The NaN result check sends
-    // subnormals to the exact path without testing every operand again.
+    // subnormals, which FZ would drop, to the exact path without testing every operand again.
     const uint32_t bits = PpcBitCastToU32Inline(v.value);
     return PpcBitCastToFloatInline(PpcSingleIsSubnormalInline(bits) ? 0x7FC00000u : bits);
+#endif
 }
 inline float PpcSingleValueInline(float v) { return v; }
 inline double PpcWidenSingleInline(PpcLoadedSingle v) { return PpcWidenLaneInline(v.value); }
 inline double PpcWidenSingleInline(float v) { return static_cast<double>(v); }
 
-// Keep the arithmetic fallback a leaf so live vectors survive the call.
+// Keep the arithmetic fallback a leaf so live vectors survive the call. NaNs were handled before.
 MKW_PPC_FORCE_INLINE double PpcWidenArithmeticOperandInline(PpcLoadedSingle v)
 {
+#if defined(__x86_64__)
+    return static_cast<double>(v.value);
+#else
     const uint32_t bits = PpcBitCastToU32Inline(v.value);
     return PpcSingleBitsWidenOnHostInline(bits) ? static_cast<double>(v.value) : PpcWidenExceptionalSingleInline(bits);
+#endif
 }
 
 MKW_PPC_FORCE_INLINE double PpcWidenArithmeticOperandInline(float v)
@@ -1464,8 +1537,7 @@ inline float PpcFdivsSingleInline(A a, B b)
 template <bool Subtract, bool Negate, bool SingleMultiplier>
 inline float PpcRoundedMaddInline(double a, double c, double b)
 {
-    const float result = PpcForceSingleValueInline(
-        PpcAccurateSingleMaddIntermediateInline<Subtract, SingleMultiplier>(a, c, b));
+    const float result = PpcAccurateSingleMaddInline<Subtract, SingleMultiplier>(a, c, b);
     if constexpr (Negate)
         return PpcNegateNonNanInline(result);
     return result;
@@ -1486,7 +1558,7 @@ MKW_PPC_COLD_PRESERVE inline float PpcMaddSingleSlow(A a, C c, B b)
 }
 
 // Three single operands need one fused rounding. Keep the double path for
-// NaN selection, raw subnormal inputs and the pre-round NI threshold.
+// NaN selection, subnormals FZ would drop and the pre-round NI threshold.
 template <bool Subtract, bool Negate, typename A, typename C, typename B>
 inline float PpcMaddSingleInline(A a, C c, B b)
 {
@@ -1507,10 +1579,9 @@ inline float PpcMaddSingleInline(A a, C c, B b)
 
 // Float shadow of an FPR the translator knows holds a single (CxxLinearCodeGenerator.KnownSingleFpr.cs).
 // A shadow is either exactly the float whose widening is the FPR's double, or a NaN meaning
-// "unknown, use the double". An lfs shadow is the loaded float for a normal or zero single and
-// the NaN for every pattern the cold path widens (subnormals, infinities, NaNs). So a non-NaN
-// shadow is never a single subnormal: under FPSCR[NI] the host DAZ cannot read it as zero, and
-// float arithmetic on it sees the same value the double arithmetic does.
+// "unknown, use the double". An lfs shadow is the loaded float when the host widens it exactly and
+// the NaN for every pattern the cold path widens. With FZ that includes subnormals, which the host
+// would read as zero, so float arithmetic on a shadow sees the same value the double arithmetic does.
 inline constexpr float kPpcUnknownSingleShadow = std::numeric_limits<float>::quiet_NaN();
 
 // lfs widening that also produces the FPR's float shadow.
@@ -1527,7 +1598,12 @@ inline double PpcWidenSingleBitsInline(uint32_t value, float& shadow)
 
 inline double PpcPackPairedBitsInline(uint32_t ps0, uint32_t ps1)
 {
+#if defined(__x86_64__)
+    return _mm_cvtsd_f64(_mm_castsi128_pd(_mm_unpacklo_epi32(
+        _mm_cvtsi32_si128(static_cast<int>(ps1)), _mm_cvtsi32_si128(static_cast<int>(ps0)))));
+#else
     return PpcBitCastToDoubleInline((static_cast<uint64_t>(ps0) << 32) | ps1);
+#endif
 }
 
 inline PPC_FPR PpcMakePairedResultInline(float ps0, float ps1)
@@ -1614,8 +1690,12 @@ extern "C" inline double PPC_Frsqrte(double value)
 
 extern "C" inline double PPC_Fsel(double control, double negative, double positive)
 {
+#if defined(__x86_64__) && !__FINITE_MATH_ONLY__
+    return control >= 0.0 ? positive : negative;
+#else
     const uint64_t bits = PpcBitCastToU64Inline(control);
     return (bits <= 0x7FF0000000000000ull || bits == 0x8000000000000000ull) ? positive : negative;
+#endif
 }
 
 extern "C" inline double PPC_Fctiwz(double value)
@@ -1624,7 +1704,7 @@ extern "C" inline double PPC_Fctiwz(double value)
     const uint64_t magnitude = PpcBitCastToU64Inline(value) & 0x7FFFFFFFFFFFFFFFull;
     if (cpu && magnitude < PpcBitCastToU64Inline(2147483648.0)) [[likely]] {
         const auto word = static_cast<int32_t>(value);
-        // compare bits so host daz cannot hide a fractional input.
+        // compare bits so a host that flushes inputs cannot hide a fractional one.
         const bool inexact = magnitude != PpcBitCastToU64Inline(std::fabs(static_cast<double>(word)));
         constexpr uint32_t xx = 1u << 25, fr = 1u << 18, fi = 1u << 17;
         // the first inexact result also has to raise fx.

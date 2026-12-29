@@ -35,6 +35,13 @@ if(MKW_PLATFORM_MACOS)
     find_library(MKW_COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
 endif()
 
+set(MKW_RUNTIME_CONFIG "${MKW_RUNTIME_SOURCE_DIR}/../generated/RuntimeConfig.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MKW_RUNTIME_CONFIG}")
+file(READ "${MKW_RUNTIME_CONFIG}" _runtime_config)
+if(NOT _runtime_config MATCHES "GAME_ID\\[\\] = \"([A-Za-z0-9]+)\"")
+    message(FATAL_ERROR "${MKW_RUNTIME_CONFIG} has no game id; run the translator first")
+endif()
+set(MKW_GAME_ID "${CMAKE_MATCH_1}")
 include("${CMAKE_CURRENT_LIST_DIR}/TranslatedPgo.cmake")
 
 set(MKW_TRANSLATED_VECTOR_OPTIONS -fno-slp-vectorize)
@@ -104,13 +111,7 @@ function(mkw_configure_translated_target target)
 endfunction()
 
 # the game being built may have its own folder of runtime sources
-set(MKW_RUNTIME_CONFIG "${MKW_RUNTIME_SOURCE_DIR}/../generated/RuntimeConfig.h")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MKW_RUNTIME_CONFIG}")
-file(READ "${MKW_RUNTIME_CONFIG}" _runtime_config)
-if(NOT _runtime_config MATCHES "GAME_ID\\[\\] = \"(...)")
-    message(FATAL_ERROR "${MKW_RUNTIME_CONFIG} has no game id; run the translator first")
-endif()
-set(MKW_GAME_FOLDER "${CMAKE_MATCH_1}")
+string(SUBSTRING "${MKW_GAME_ID}" 0 3 MKW_GAME_FOLDER)
 file(GLOB_RECURSE MKW_GAME_SOURCES CONFIGURE_DEPENDS "${MKW_RUNTIME_SOURCE_DIR}/src/games/${MKW_GAME_FOLDER}/*.cpp")
 
 mkw_select_runtime_provider()

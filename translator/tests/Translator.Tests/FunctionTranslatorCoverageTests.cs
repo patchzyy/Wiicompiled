@@ -41,6 +41,41 @@ public class FunctionTranslatorCoverageTests
         Assert.Contains("FlatWrite8(", code);
     }
 
+    [Theory]
+    [InlineData(-1, 0u, true, true)]
+    [InlineData(15, 0x7D8C3A15u, false, true)] // add. r12,r12,r7
+    [InlineData(22, 0x4082FFD4u, false, true)] // bne past the first instruction of the loop
+    [InlineData(39, 0x396B0002u, true, false)] // addi r11,r11,2
+    [InlineData(52, 0x4082FF98u, true, false)]
+    public void TranslateRecognizesSqrtLoops(int changed, uint word, bool high, bool low)
+    {
+        // __ieee754_sqrt from the last doubling before its loops to the end of the second one
+        uint[] words =
+        [
+            0x54050FFE, 0x7C863214, 0x7CC52214, 0x7C000214, 0x39200000, 0x39600000, 0x39400000, 0x39800000,
+            0x3CE00020, 0x48000030, 0x7C8B3A14, 0x7C043000, 0x41810010, 0x7D643A14, 0x7CC43050, 0x7D8C3A14,
+            0x54050FFE, 0x7C863214, 0x7CC52214, 0x7C000214, 0x54E7F87E, 0x2C070000, 0x4082FFD0, 0x3CE08000,
+            0x4800006C, 0x7C0B3000, 0x7D655B78, 0x7D093A14, 0x41800010, 0x40820044, 0x7C080040, 0x4181003C,
+            0x55040000, 0x7D283A14, 0x3C848000, 0x28040000, 0x40820010, 0x55240001, 0x40820008, 0x396B0001,
+            0x7C004040, 0x7CC53050, 0x40800008, 0x38C6FFFF, 0x7C080050, 0x7D4A3A14, 0x54050FFE, 0x7C863214,
+            0x7CC52214, 0x7C000214, 0x54E7F87E, 0x2C070000, 0x4082FF94, 0x4E800020
+        ];
+        if (changed >= 0) words[changed] = word;
+        var image = TranslatorCppTestHarness.CreateImage(
+            words.Select((value, i) => (MemoryLayout.RamBase + (uint)i * 4, value)).ToArray());
+        var code = new FunctionTranslator(image).Translate(MemoryLayout.RamBase, TranslationOptions.Default).CxxCode;
+
+        AssertPrefix("PpcSqrtHighWordPrefix(r6, r0, r7, r11, r12);", 0x80000028u, high);
+        AssertPrefix("PpcSqrtLowWordPrefix(r6, r0, r7, r11, r9, r10, r12);", 0x80000064u, low);
+
+        void AssertPrefix(string call, uint loop, bool expected)
+        {
+            var name = call[..call.IndexOf('(')];
+            Assert.Equal(expected ? 2 : 1, code.Split(name).Length);
+            if (expected) Assert.Matches($@"loc_{loop:X8}:\s*\{{\s*{System.Text.RegularExpressions.Regex.Escape(call)}", code);
+        }
+    }
+
     private static T InvokePrivate<T>(string name, params object?[] args)
     {
         var method = TranslatorType.GetMethod(name, BindingFlags.NonPublic | BindingFlags.Static);

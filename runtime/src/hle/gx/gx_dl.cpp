@@ -5,6 +5,8 @@
 #include "gx_dl_cache.h"
 #include "isa/big_endian.h"
 
+#include <dolphin/gx/GXAurora.h>
+
 #include <bit>
 #include <cstdlib>
 #include <new>
@@ -19,7 +21,6 @@ bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, ui
                      uint32_t vertexBytes);
 }
 extern "C" bool AuroraDisplayListNeedsPromptPublish(const void* data, uint32_t size);
-extern "C" void AuroraHintDisplayListPromptPublish(const void* data, uint32_t size, bool promptPublish);
 
 namespace {
 
@@ -341,10 +342,12 @@ static void ApplyAuroraVtxStateForDlBegin(GXVtxFmt fmt) {
 }
 
 
+// The tables are raw bytes so that one which is not captured is not written either: the state's own
+// types would fill in a few KB of defaults first.
 struct HleGxVertexStateSnapshot {
     GXAttrType vtxDesc[26];
-    VtxAttrFmt vtxAttrFmt[8][26];
-    HleGxState::VtxArray vtxArray[26];
+    std::byte vtxAttrFmt[8][sizeof(VtxAttrFmt[26])];
+    std::byte vtxArray[sizeof(HleGxState::VtxArray[26])];
     GXVtxFmt currentVtxFmt;
     uint64_t vtxLayoutHash;
     bool vtxLayoutHashDirty;
@@ -357,8 +360,7 @@ struct HleGxVertexStateSnapshot {
 
 constexpr uint32_t kAllVtxAttrFmtRows = 0xFFu;
 
-static HleGxVertexStateSnapshot CaptureGxVertexState() {
-    HleGxVertexStateSnapshot snapshot;
+static void CaptureGxVertexState(HleGxVertexStateSnapshot& snapshot) {
     std::memcpy(snapshot.vtxDesc, g_hleGxState.vtxDesc, sizeof(snapshot.vtxDesc));
     std::memcpy(snapshot.vtxAttrFmt, g_hleGxState.vtxAttrFmt, sizeof(snapshot.vtxAttrFmt));
     std::memcpy(snapshot.vtxArray, g_hleGxState.vtxArray, sizeof(snapshot.vtxArray));
@@ -369,7 +371,6 @@ static HleGxVertexStateSnapshot CaptureGxVertexState() {
     snapshot.hasVtxDesc = true;
     snapshot.hasVtxArray = true;
     snapshot.hasCurrentVtxFmt = true;
-    return snapshot;
 }
 
 static void RestoreGxVertexState(const HleGxVertexStateSnapshot& snapshot) {
@@ -426,8 +427,8 @@ struct DlCpWrite {
 };
 
 
-static HleGxVertexStateSnapshot CaptureGxVertexStateForCpWrites(const std::vector<DlCpWrite>& writes) {
-    HleGxVertexStateSnapshot snapshot;
+static void CaptureGxVertexStateForCpWrites(HleGxVertexStateSnapshot& snapshot,
+                                            const std::vector<DlCpWrite>& writes) {
     snapshot.vtxAttrFmtRows = 0;
     snapshot.hasVtxDesc = false;
     snapshot.hasVtxArray = false;
@@ -461,7 +462,6 @@ static HleGxVertexStateSnapshot CaptureGxVertexStateForCpWrites(const std::vecto
     }
     snapshot.vtxLayoutHash = g_hleGxState.vtxLayoutHash;
     snapshot.vtxLayoutHashDirty = g_hleGxState.vtxLayoutHashDirty;
-    return snapshot;
 }
 
 struct DlScanCacheEntry {
@@ -488,8 +488,6 @@ struct DlScanCacheRecord {
     uint64_t layoutHash = 0;
     uint64_t contentDigest = 0;
     uint64_t writeGeneration = GxGuestWrite::kUntracked;
-    // Answer of DisplayListMayContainDraw for these bytes
-    bool mayContainDraw = false;
     bool byDigest = false;
     bool streamIsSource = false;
     // Whether Aurora must publish stream at once (AuroraDisplayListNeedsPromptPublish)
@@ -516,16 +514,17 @@ static DlScanCacheState& DlScanCache() {
     return s_cache;
 }
 
+static thread_local GxDisplayListScanCache::RegisterListMemo s_registerLists;
+
 static void StoreDlScanCache(uint32_t listAddr, uint32_t nbytes, uint64_t layoutHash,
                              uint64_t contentDigest, uint64_t writeGeneration,
-                             bool mayContainDraw, const DlScanCacheEntry& entry,
+                             const DlScanCacheEntry& entry,
                              std::vector<DlCpWrite>&& cpWrites, const uint8_t* stream,
                              uint32_t streamBytes, bool streamIsSource, bool promptPublish) try {
     auto& s_cache = DlScanCache();
     const uint64_t key = GxDisplayListScanCache::MakeIdentityKey(listAddr, nbytes, layoutHash);
     DlScanCacheRecord record{};
     record.result = entry;
-    record.mayContainDraw = mayContainDraw;
     record.byDigest = GxVtxShadow::ListMemo::ComparesByDigest(nbytes, entry.dlVtxFmt != GX_MAX_VTXFMT);
     record.listAddr = CanonicalizeGxMainRamAddress(listAddr);
     record.nbytes = nbytes;
@@ -752,8 +751,7 @@ struct DlInterpretVisitor {
     }
     bool OnBpReg(const uint8_t* packet, uint32_t) { ExecuteBpPacket(packet); return true; }
     bool OnXfReg(const uint8_t* cmdPtr, uint32_t payloadBytes) {
-        GXCallDisplayList(cmdPtr, 1u + payloadBytes);
-        GXMarkFrameWork();
+        CallXfLoads(cmdPtr, 1u + payloadBytes);
         return true;
     }
     bool OnIndexedXf(const uint8_t* cmdPtr, uint8_t cmd, uint32_t value) {
@@ -771,7 +769,8 @@ struct DlInterpretVisitor {
     uint32_t DrawVertexSize(GXVtxFmt vtxfmt) { return CalcDLVertexSize(vtxfmt); }
     bool OnDraw(const uint8_t*, uint8_t opcode, GXVtxFmt vtxfmt, uint16_t vtxCount,
                 const uint8_t* vertices, uint32_t& payloadBytes) {
-        const HleGxVertexStateSnapshot drawGuestState = CaptureGxVertexState();
+        HleGxVertexStateSnapshot drawGuestState;
+        CaptureGxVertexState(drawGuestState);
         ApplyAuroraVtxStateForDlBegin(vtxfmt);
         GXBegin(OpcodeToGXPrimitive(opcode), vtxfmt, vtxCount);
         GXMarkFrameWork();
@@ -1032,34 +1031,27 @@ static void SyncAppliedVtxStateFromHleReal() {
     s_appliedVtxStateGeneration = g_hleGxState.vtxStateGeneration;
 }
 
-// Aurora's live vertex descriptor for one attribute, read straight back out of
-// its CP shadow registers (GXGetVtxDesc is the exact inverse of GXSetVtxDesc,
-// GX_VA_NRM included). This is the ground truth the applied-state mirror is
-// checked against below; it is a switch plus a shift/mask, no state change and
-// no FIFO traffic.
-static bool AuroraVtxDescMatchesLive(GXAttr attr, GXAttrType expected) {
-    GXAttrType live = GX_NONE;
-    GXGetVtxDesc(attr, &live);
-    return live == expected;
-}
-
-
 static void ApplyAuroraVtxDesc() {
     const bool hadValidState = s_appliedVtxDescValid;
     if (!hadValidState) {
         s_appliedVtxStateMatchesHle = false;
     }
+    // Aurora's live descriptor, read straight back out of its CP shadow registers. This is the ground
+    // truth the applied-state mirror is checked against. Setting NRM or NBT can change the other one,
+    // so it is read again after every set.
+    u64 live = AuroraGetVtxDescTypes();
     for (int attr = 0; attr < 26; ++attr) {
         const GXAttr gxAttr = static_cast<GXAttr>(attr);
         const GXAttrType type = GxStream::DescriptorType(g_hleGxState.vtxDesc, g_hleGxState.nbtSelected, attr);
         bool needsPublish = !hadValidState || s_appliedVtxDesc[attr] != type;
         // xf array pseudo-attributes have no cp descriptor bits.
         if (!needsPublish && (gxAttr <= GX_VA_TEX7 || gxAttr == GX_VA_NBT)) {
-            needsPublish = !AuroraVtxDescMatchesLive(gxAttr, type);
+            needsPublish = ((live >> (2 * attr)) & 3u) != static_cast<u32>(type);
         }
         if (needsPublish) {
             GXSetVtxDesc(gxAttr, type);
             s_appliedVtxDesc[attr] = type;
+            live = AuroraGetVtxDescTypes();
         }
     }
     s_appliedVtxDescValid = true;
@@ -1077,6 +1069,10 @@ static void ApplyAuroraVtxAttrFmt(GXVtxFmt fmt) {
     // from an invalidated mirror leaves the untouched rows divergent.
     if (!hadValidState) {
         s_appliedVtxStateMatchesHle = false;
+    } else if (std::memcmp(s_appliedVtxAttrFmt[fmt], g_hleGxState.vtxAttrFmt[fmt],
+                           sizeof(s_appliedVtxAttrFmt[fmt])) == 0) {
+        // equal bytes are equal formats; differing padding only takes the loop below.
+        return;
     }
     for (int attr = 0; attr < 26; ++attr) {
         if (attr == GX_VA_NBT) continue;
@@ -1253,44 +1249,47 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
         }
         GxDisplayListScanCache::DisplayListBytes bytes{guestList, nbytes};
         const bool allowScanCache = bytes.CanCache();
-        const uint64_t scanLayoutHash = allowScanCache ? HashScanLayoutState() : 0;
         const uint64_t writeGeneration = allowScanCache
                                              ? GxGuestWrite::GenerationForRange(listAddr, nbytes)
                                              : GxGuestWrite::kUntracked;
-        const DlScanCacheRecord* cached =
-            allowScanCache ? GxDisplayListScanCache::Probe(DlScanCache(), bytes, listAddr, nbytes,
-                                                          scanLayoutHash, writeGeneration)
-                           : nullptr;
-
-        // The scan a cached record came from already walked the list for this,
-        // so only a miss pays for DisplayListMayContainDraw.
-        const bool mayContainDraw =
-            (cached != nullptr) ? cached->mayContainDraw : DisplayListMayContainDraw(bytes.Data(), nbytes);
-        if (!mayContainDraw) {
+        const auto callRegisterList = [&](bool promptPublish) {
             GXMarkFrameWork();
-            GXCallDisplayList(cached ? cached->stream.data() : bytes.Data(), nbytes);
+            AuroraHintDisplayListPromptPublish(bytes.Data(), nbytes, promptPublish);
+            GXCallDisplayList(bytes.Data(), nbytes);
             // The republish is required even for register-only lists (verified by
             // experiment: dropping it corrupts in-race geometry decode). It is
             // instead memoized inside SyncAppliedVtxStateFromHleReal, so a run of
             // register-only lists between draws pays for at most one mirror copy.
             SyncAppliedVtxStateFromHleReal();
+        };
+        if (allowScanCache) {
+            if (const auto promptPublish = s_registerLists.Find(listAddr, nbytes, bytes)) {
+                callRegisterList(*promptPublish);
+                return;
+            }
+        }
+        const uint64_t scanLayoutHash = allowScanCache ? HashScanLayoutState() : 0;
+        const DlScanCacheRecord* cached =
+            allowScanCache ? GxDisplayListScanCache::Probe(DlScanCache(), bytes, listAddr, nbytes,
+                                                          scanLayoutHash, writeGeneration)
+                           : nullptr;
+
+        // Register-only lists are never stored in the scan cache.
+        if (cached == nullptr && !DisplayListMayContainDraw(bytes.Data(), nbytes)) {
+            const bool promptPublish = AuroraDisplayListNeedsPromptPublish(bytes.Data(), nbytes);
+            if (allowScanCache) {
+                s_registerLists.Store(listAddr, nbytes, bytes, promptPublish);
+            }
+            callRegisterList(promptPublish);
             return;
         }
-        std::array<uint32_t, GX_VA_MAX_ATTR> maxIdx{}; std::array<bool, GX_VA_MAX_ATTR> sawIdx{};
-        std::array<uint32_t, GX_VA_MAX_ATTR> maxXfIdx{}; std::array<uint32_t, GX_VA_MAX_ATTR> maxXfBytes{};
-        std::array<bool, GX_VA_MAX_ATTR> sawXfIdx{};
-        GXVtxFmt dlVtxFmt = GX_MAX_VTXFMT; bool dlVtxFmtMixed = false;
-        bool dlHasNestedDl = false;
-        bool dlHasArrayStateWrites = false;
-        bool dlHasCpWrites = false;
 
-        // Most calls hit a cached list without CP writes and never take a snapshot, so it is only
-        // built when captured: default-constructing one writes a few KB of format defaults.
-        std::optional<HleGxVertexStateSnapshot> stateBeforeScan;
+        // Most calls hit a cached list without CP writes and never take a snapshot.
+        HleGxVertexStateSnapshot stateBeforeScan;
+        bool hasStateBeforeScan = false;
 
-        bool scanOk = false;
-        bool needsFlatten = false;
-        bool flattenOk = false;
+        std::optional<DlScanCacheEntry> scanned;
+        const DlScanCacheEntry& scan = cached ? cached->result : scanned.emplace();
         const uint8_t* auroraStream = nullptr;
         uint32_t auroraStreamBytes = 0;
         // Aurora's prompt-publish answer for the stream it is handed, once the cache knows it.
@@ -1303,30 +1302,17 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
         };
         if (cached != nullptr) {
             promptPublish = cached->promptPublish;
-            const auto& entry = cached->result;
-            scanOk = entry.scanOk;
-            maxIdx = entry.maxIdx;
-            sawIdx = entry.sawIdx;
-            maxXfIdx = entry.maxXfIdx;
-            maxXfBytes = entry.maxXfBytes;
-            sawXfIdx = entry.sawXfIdx;
-            dlVtxFmt = entry.dlVtxFmt;
-            dlVtxFmtMixed = entry.dlVtxFmtMixed;
-            dlHasNestedDl = entry.dlHasNestedDl;
-            dlHasArrayStateWrites = entry.dlHasArrayStateWrites;
-            dlHasCpWrites = entry.dlHasCpWrites;
-            needsFlatten = entry.needsFlatten;
-            flattenOk = entry.flattenOk;
             // A scan/flatten only mutates HLE vertex state through the CP writes
             // embedded in the list. Replaying the recorded writes in stream order
             // lands g_hleGxState exactly where the uncached path would have left it.
-            if (dlHasCpWrites) {
-                stateBeforeScan = CaptureGxVertexStateForCpWrites(cached->cpWrites);
+            if (scan.dlHasCpWrites) {
+                CaptureGxVertexStateForCpWrites(stateBeforeScan, cached->cpWrites);
+                hasStateBeforeScan = true;
             }
             for (const auto& write : cached->cpWrites) {
                 ApplyCpRegWrite(write.reg, write.value);
             }
-            if (needsFlatten && flattenOk) {
+            if (scan.needsFlatten && scan.flattenOk) {
                 auroraStream = cached->stream.data();
                 auroraStreamBytes = static_cast<uint32_t>(cached->stream.size());
             }
@@ -1335,19 +1321,21 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
             std::vector<DlCpWrite> cpWrites{};
             // The scan discovers the list's CP writes as it walks, so this path
             // cannot narrow the snapshot the way the cached one does.
-            stateBeforeScan = CaptureGxVertexState();
-            scanOk = ScanDisplayListMaxIndices(list, nbytes, maxIdx, sawIdx, maxXfIdx, maxXfBytes, sawXfIdx,
-                                               &dlVtxFmt, &dlVtxFmtMixed, &dlHasNestedDl,
-                                               &dlHasArrayStateWrites, &dlHasCpWrites, &cpWrites);
-            needsFlatten = dlHasNestedDl || dlHasArrayStateWrites || dlHasCpWrites;
+            CaptureGxVertexState(stateBeforeScan);
+            hasStateBeforeScan = true;
+            scanned->scanOk = ScanDisplayListMaxIndices(
+                list, nbytes, scanned->maxIdx, scanned->sawIdx, scanned->maxXfIdx, scanned->maxXfBytes,
+                scanned->sawXfIdx, &scanned->dlVtxFmt, &scanned->dlVtxFmtMixed, &scanned->dlHasNestedDl,
+                &scanned->dlHasArrayStateWrites, &scanned->dlHasCpWrites, &cpWrites);
+            scanned->needsFlatten = scan.dlHasNestedDl || scan.dlHasArrayStateWrites || scan.dlHasCpWrites;
             bool flattenVerbatim = true;
             auto& flattened = FlattenDisplayListScratch();
-            if (scanOk && needsFlatten) {
-                RestoreGxVertexState(*stateBeforeScan);
+            if (scan.scanOk && scan.needsFlatten) {
+                RestoreGxVertexState(stateBeforeScan);
                 flattened.clear();
-                flattenOk = FlattenDisplayListForAurora(list, nbytes, flattened, dlHasArrayStateWrites,
-                                                        &flattenVerbatim);
-                if (flattenOk) {
+                scanned->flattenOk = FlattenDisplayListForAurora(list, nbytes, flattened, scan.dlHasArrayStateWrites,
+                                                                 &flattenVerbatim);
+                if (scan.flattenOk) {
                     if (flattenVerbatim) {
                         auroraStream = list;
                         auroraStreamBytes = nbytes;
@@ -1360,42 +1348,28 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
             // Nested lists stay uncached: the digest only covers the outer list, so a
             // rewritten callee would go undetected. Everything else is cacheable since the
             // scan/flatten are pure functions of the list bytes and the layout-hash cache key.
-            if (allowScanCache && scanOk && !dlHasNestedDl && (!needsFlatten || flattenOk)) {
-                DlScanCacheEntry entry{};
-                entry.maxIdx = maxIdx;
-                entry.sawIdx = sawIdx;
-                entry.maxXfIdx = maxXfIdx;
-                entry.maxXfBytes = maxXfBytes;
-                entry.sawXfIdx = sawXfIdx;
-                entry.dlVtxFmt = dlVtxFmt;
-                entry.dlVtxFmtMixed = dlVtxFmtMixed;
-                entry.dlHasNestedDl = dlHasNestedDl;
-                entry.dlHasArrayStateWrites = dlHasArrayStateWrites;
-                entry.dlHasCpWrites = dlHasCpWrites;
-                entry.scanOk = scanOk;
-                entry.needsFlatten = needsFlatten;
-                entry.flattenOk = flattenOk;
-                const bool storeFlattened = needsFlatten && flattenOk && !flattenVerbatim;
+            if (allowScanCache && scan.scanOk && !scan.dlHasNestedDl && (!scan.needsFlatten || scan.flattenOk)) {
+                const bool storeFlattened = scan.needsFlatten && scan.flattenOk && !flattenVerbatim;
                 const uint8_t* stream = storeFlattened ? flattened.data() : list;
                 const uint32_t streamBytes = storeFlattened ? static_cast<uint32_t>(flattened.size()) : nbytes;
                 // The stream stored is the one handed to Aurora below, so its answer serves both.
                 promptPublish = AuroraDisplayListNeedsPromptPublish(stream, streamBytes);
 
                 StoreDlScanCache(listAddr, nbytes, scanLayoutHash, bytes.Digest(),
-                                 writeGeneration, mayContainDraw, entry, std::move(cpWrites), stream,
+                                 writeGeneration, scan, std::move(cpWrites), stream,
                                  streamBytes, !storeFlattened, *promptPublish);
             }
         }
 
-        if (needsFlatten) {
-            bool flattenApplyOk = flattenOk && scanOk && auroraStream != nullptr && auroraStreamBytes != 0;
+        if (scan.needsFlatten) {
+            bool flattenApplyOk = scan.flattenOk && scan.scanOk && auroraStream != nullptr && auroraStreamBytes != 0;
             if (flattenApplyOk) {
                 ApplyAuroraVtxDesc();
-                ApplyAuroraVtxAttrFmtForDisplayList(dlVtxFmt, dlVtxFmtMixed);
+                ApplyAuroraVtxAttrFmtForDisplayList(scan.dlVtxFmt, scan.dlVtxFmtMixed);
                 const bool flattenArraysOk =
-                    ApplyAuroraArraysForDisplayList(maxIdx, sawIdx, dlVtxFmt);
+                    ApplyAuroraArraysForDisplayList(scan.maxIdx, scan.sawIdx, scan.dlVtxFmt);
                 const bool flattenXfOk =
-                    ApplyAuroraIndexedXFArraysForDisplayList(maxXfIdx, maxXfBytes, sawXfIdx);
+                    ApplyAuroraIndexedXFArraysForDisplayList(scan.maxXfIdx, scan.maxXfBytes, scan.sawXfIdx);
                 flattenApplyOk = flattenArraysOk && flattenXfOk;
             }
             if (flattenApplyOk) {
@@ -1407,14 +1381,14 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
             }
 
         } else {
-            bool applyOk = scanOk;
+            bool applyOk = scan.scanOk;
             bool arraysOk = false;
             bool xfOk = false;
-            if (scanOk) {
+            if (scan.scanOk) {
                 ApplyAuroraVtxDesc();
-                ApplyAuroraVtxAttrFmtForDisplayList(dlVtxFmt, dlVtxFmtMixed);
-                arraysOk = ApplyAuroraArraysForDisplayList(maxIdx, sawIdx, dlVtxFmt);
-                xfOk = ApplyAuroraIndexedXFArraysForDisplayList(maxXfIdx, maxXfBytes, sawXfIdx);
+                ApplyAuroraVtxAttrFmtForDisplayList(scan.dlVtxFmt, scan.dlVtxFmtMixed);
+                arraysOk = ApplyAuroraArraysForDisplayList(scan.maxIdx, scan.sawIdx, scan.dlVtxFmt);
+                xfOk = ApplyAuroraIndexedXFArraysForDisplayList(scan.maxXfIdx, scan.maxXfBytes, scan.sawXfIdx);
                 applyOk = arraysOk && xfOk;
             }
             if (applyOk) {
@@ -1427,8 +1401,8 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
 
         }
 
-        if (stateBeforeScan) {
-            RestoreGxVertexState(*stateBeforeScan);
+        if (hasStateBeforeScan) {
+            RestoreGxVertexState(stateBeforeScan);
         }
         if (!GxWorker::OnWorker() && !g_auroraFrameActive.load(std::memory_order_acquire)) {
             EnsureAuroraFrameForFifo();

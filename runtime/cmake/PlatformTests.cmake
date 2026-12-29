@@ -290,6 +290,7 @@ target_include_directories(mkw_indirect_dispatch_registry_tests PRIVATE
 target_link_libraries(mkw_indirect_dispatch_registry_tests PRIVATE mkw_test_game)
 set_target_properties(mkw_indirect_dispatch_registry_tests PROPERTIES UNITY_BUILD OFF)
 add_test(NAME mkw_indirect_dispatch_registry_tests COMMAND mkw_indirect_dispatch_registry_tests)
+add_test(NAME mkw_summary_overflow_stop_test COMMAND mkw_indirect_dispatch_registry_tests summary-overflow)
 add_executable(mkw_indirect_dispatch_registry_crosscheck_tests
     "${MKW_TEST_RUNTIME_DIR}/tests/indirect_dispatch_registry_tests.cpp"
     "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")

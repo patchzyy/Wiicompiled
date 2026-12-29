@@ -125,7 +125,7 @@ public sealed partial class CxxLinearCodeGenerator
         foreach (var (label, fused) in flags.FusedBranches)
         {
             var reads = GuestStateLivenessAnalyzer.ValueReads([fused.Left, fused.Right]);
-            if (fused.MaterializeOn != FusedCrMaterializeEdge.None)
+            if (fused.SourceCompare is { SummaryOverflowClear: false })
                 reads = reads.Union(GuestStateMask.Empty with { Xer = true });
             terminatorReads[label] = reads;
         }

@@ -162,6 +162,117 @@ public sealed class StackSlotAliasCodeGenTests
         Assert.DoesNotContain("PPC_FprLowWordInline", stackArgument);
     }
 
+    private static IrStore StoreWord(string register, int offset) => new(new IrAddress("r1", offset), Reg(register), 4);
+    private static IrLoad LoadDouble(int offset = -16) => new("f2", new IrAddress("r1", offset), 8);
+
+    [Fact]
+    public void DoubleBuiltFromTwoStoredWordsComesFromTheRegisters()
+    {
+        var code = Emit(StoreWord("r5", -16), StoreWord("r6", -12), new IrAssign("r6", Reg("r7")), LoadDouble());
+
+        Assert.Contains("stackword0 = r5;", code);
+        Assert.Contains("stackword1 = r6;", code);
+        Assert.True(code.IndexOf("stackword1 = r6;", StringComparison.Ordinal) <
+                    code.IndexOf("r6 = r7;", StringComparison.Ordinal), code);
+        Assert.Contains("f2.d = PpcPackPairedBitsInline(stackword0, stackword1);", code);
+        Assert.Contains("FlatWriteRam32D<-16>(r1, r5)", code);
+        Assert.Contains("FlatWriteRam32D<-12>(r1, r6)", code);
+        Assert.DoesNotContain("FlatReadFloat64D", code);
+    }
+
+    [Theory]
+    [InlineData(-16, 0, -12, 1)]
+    [InlineData(-12, 1, -16, 0)]
+    public void WordStoredElsewhereIsReadOnItsOwn(int stored, int storedWord, int read, int readWord)
+    {
+        var code = Emit(StoreWord("r5", stored), LoadDouble());
+
+        Assert.Contains($"stackword{storedWord} = r5;", code);
+        Assert.Contains($"stackword{readWord} = MemoryInline::FlatRead32D<{read}>(r1);", code);
+        Assert.Contains("f2.d = PpcPackPairedBitsInline(stackword0, stackword1);", code);
+        Assert.DoesNotContain("FlatReadFloat64D", code);
+    }
+
+    [Fact]
+    public void ReusedWordIsSavedOnce()
+    {
+        var code = Emit(StoreWord("r5", -16), StoreWord("r6", -12), LoadDouble(),
+            StoreWord("r7", -12), new IrLoad("f3", new IrAddress("r1", -16), 8));
+
+        Assert.Contains("f2.d = PpcPackPairedBitsInline(stackword0, stackword1);", code);
+        Assert.Contains("f3.d = PpcPackPairedBitsInline(stackword0, stackword2);", code);
+        Assert.Contains("stackword2 = r7;", code);
+    }
+
+    [Fact]
+    public void OverwrittenWordsAreNotForwarded()
+    {
+        foreach (var write in new IrInstruction[]
+        {
+            new IrStore(new IrAddress("r1", -13), Reg("r7"), 1),
+            new IrStore(new IrAddress("r1", -14), Reg("r7"), 4),
+            new IrStore(new IrAddress("r1", -16), Reg("f3"), 8),
+            new IrStore(new IrAddress("r1", -16), Reg("f3"), 4)
+        })
+        {
+            var code = Emit(StoreWord("r5", -16), write, LoadDouble());
+
+            Assert.DoesNotContain("PpcPackPairedBitsInline", code);
+            Assert.Contains("FlatReadFloat64D<-16>", code);
+        }
+    }
+
+    [Fact]
+    public void AnythingThatMayWriteTheStackEndsForwarding()
+    {
+        foreach (var instruction in new IrInstruction[]
+        {
+            new IrCall("", "func_80002000", []),
+            new IrIndirectCall("", Reg("ctr"), []),
+            new IrCall("", "PPC_Stfiwx", [Reg("r1"), Reg("f3")]),
+            new IrStore(new IrAddress("r6", 0), Reg("r1"), 4)
+        })
+        {
+            var code = Emit(StoreWord("r5", -16), StoreWord("r5", -12), instruction, LoadDouble());
+
+            Assert.DoesNotContain("PpcPackPairedBitsInline", code);
+            Assert.Contains("FlatReadFloat64D<-16>", code);
+        }
+    }
+
+    [Fact]
+    public void OnlyStoresThroughAnEscapedFrameEndForwarding()
+    {
+        IrInstruction[] Around(IrInstruction access) =>
+        [
+            new IrStore(new IrAddress("r6", 0), Reg("r1"), 4), StoreWord("r5", -16), StoreWord("r5", -12),
+            access, LoadDouble()
+        ];
+
+        Assert.Contains("PpcPackPairedBitsInline", Emit(Around(new IrLoad("r7", new IrAddress("r4", 0), 4))));
+        Assert.DoesNotContain("PpcPackPairedBitsInline", Emit(Around(new IrStore(new IrAddress("r4", 0), Reg("r7"), 4))));
+    }
+
+    [Fact]
+    public void CallerOwnedWordsAreReadFromTheStack()
+    {
+        var code = Emit(StoreWord("r5", 8), StoreWord("r6", 12), LoadDouble(8));
+
+        Assert.DoesNotContain("PpcPackPairedBitsInline", code);
+        Assert.Contains("FlatReadFloat64D<8>", code);
+    }
+
+    [Fact]
+    public void WordsFromAnotherBlockAreReadFromTheStack()
+    {
+        var code = EmitBlocks(
+            new IrBasicBlock("entry", [StoreWord("r5", -16), StoreWord("r6", -12), new IrJump("next")]),
+            new IrBasicBlock("next", [LoadDouble(), new IrReturn(null)]));
+
+        Assert.DoesNotContain("PpcPackPairedBitsInline", code);
+        Assert.Contains("FlatReadFloat64D<-16>", code);
+    }
+
     [Fact]
     public void EqualDisplacementsInDifferentFramesDoNotNameTheSameWord()
     {

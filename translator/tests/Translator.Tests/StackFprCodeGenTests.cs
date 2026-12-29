@@ -145,7 +145,7 @@ public sealed class StackFprCodeGenTests
         instructions.Insert(7, new IrStore(new IrAddress("r4", 0), IrValue.Register("f30"), 8));
         var observed = Emit(instructions);
         Assert.DoesNotContain("PpcRestoreStackFprsInline(guest_range_0 + 96u, f30.d, f31.d);", observed);
-        Assert.Contains("PPC_PsqLKnownStackInline", observed);
+        Assert.Contains("PpcLoadPairPsqFloatDInline<296>(", observed);
     }
 
     [Theory]

@@ -728,9 +728,13 @@ public sealed partial class CxxLinearCodeGenerator
                 : $"static_cast<int32_t>({rightExpr})";
             sb.AppendLine(_activeResidency is null
                 ? $"{pad}SetCR(ctx, {setCr.FieldIndex}, {leftCast}, {rightCast});"
-                : $"{pad}SetCRResident({_activeResidency.Cr(written: true)}, {_activeResidency.Xer(written: false)}, {setCr.FieldIndex}, {leftCast}, {rightCast});");
+                : $"{pad}SetCRResident({_activeResidency.Cr(written: true)}, {CompareXer(_activeResidency, setCr.SummaryOverflowClear)}, {setCr.FieldIndex}, {leftCast}, {rightCast});");
         }
     }
+
+    // a compare only takes SO from xer, so without SO it needs no xer local
+    private static string CompareXer(RegisterResidency residency, bool summaryOverflowClear) =>
+        summaryOverflowClear ? "0u" : residency.Xer(written: false);
 
     private static bool TryEmitStackLoad(
         IrLoad load,

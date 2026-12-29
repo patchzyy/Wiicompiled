@@ -314,6 +314,13 @@ void RegisterStaticIndirectDispatchTable(const StaticIndirectDispatchTable* tabl
     registered = table;
 }
 
+extern "C" void PPC_CheckSummaryOverflow(uint32_t xer) {
+    const auto* table = GeneratedIndirectDispatchTable();
+    if (xer >> 31 == 0 || !table || !table->summaryOverflowClear) return;
+    RT_LOG(RT_TAG_RUNTIME) << "FATAL: guest set XER.SO, but the translation assumes it is always clear" << std::endl;
+    std::abort();
+}
+
 void RegisterBulkTranslatedFunctions(const BulkTranslatedFunctionRecord* records, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         const auto& record = records[i];

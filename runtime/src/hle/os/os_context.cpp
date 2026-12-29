@@ -118,6 +118,7 @@ extern "C" [[noreturn]] void OS__LoadContext_HLE(CpuContext* ctx)
         cpu->lr  = ::Memory::Read32(guestContextAddr + 0x84u);
         cpu->ctr = ::Memory::Read32(guestContextAddr + 0x88u);
         cpu->xer = ::Memory::Read32(guestContextAddr + 0x8Cu);
+        PPC_CheckSummaryOverflow(cpu->xer);
 
         // ---- Load GQRs (Graphics Quantization Registers) ----
         // GQR0 is always 0 (not saved/restored)

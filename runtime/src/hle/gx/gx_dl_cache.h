@@ -237,6 +237,41 @@ private:
     std::optional<uint64_t> m_digest;
 };
 
+// Lists that only load registers, which need no scan and stay out of the bounded cache. Their bytes
+// are digested on every call, so a rewritten list is always noticed.
+class RegisterListMemo {
+public:
+    // Aurora's prompt-publish answer for the list, if it is known to only load registers.
+    std::optional<bool> Find(uint32_t listAddr, uint32_t nbytes, DisplayListBytes& list) {
+        Entry& entry = m_entries[Slot(listAddr)];
+        if (nbytes == 0 || entry.listAddr != listAddr || entry.nbytes != nbytes) {
+            return std::nullopt;
+        }
+        if (entry.digest != list.Digest()) {
+            // it may draw from now on, and those lists should not be digested here on every call.
+            entry = {};
+            return std::nullopt;
+        }
+        return entry.promptPublish;
+    }
+
+    void Store(uint32_t listAddr, uint32_t nbytes, DisplayListBytes& list, bool promptPublish) {
+        m_entries[Slot(listAddr)] = {list.Digest(), listAddr, nbytes, promptPublish};
+    }
+
+private:
+    struct Entry {
+        uint64_t digest = 0;
+        uint32_t listAddr = 0;
+        uint32_t nbytes = 0;
+        bool promptPublish = false;
+    };
+
+    static size_t Slot(uint32_t listAddr) { return (listAddr >> 5) % 1024; }
+
+    std::array<Entry, 1024> m_entries{};
+};
+
 template <typename Record>
 const Record* Probe(BoundedCache<Record>& cache, DisplayListBytes& list, uint32_t listAddr,
                     uint32_t nbytes, uint64_t layoutHash, uint64_t writeGeneration) {

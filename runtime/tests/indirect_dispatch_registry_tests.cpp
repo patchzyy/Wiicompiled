@@ -5,6 +5,7 @@
 #include "abi_bridge.h"
 #include "system_bridge.h"
 
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -130,7 +131,7 @@ const StaticIndirectDispatchPage kPages00[] = {{0u, 5u, 0u}};
 const StaticIndirectDispatchPage kPages80[] = {{5u, 1u, 0u}};
 const StaticIndirectDispatchPage kPages81[] = {{6u, 1u, 0u}};
 StaticIndirectDispatchSegment kSegments[256] = {};
-const StaticIndirectDispatchTable kTable{"test", kSegments, kEntries, std::size(kEntries)};
+const StaticIndirectDispatchTable kTable{"test", kSegments, kEntries, std::size(kEntries), true};
 
 void Call(uint32_t target, CpuContext* ctx) {
     g_ran = 0;
@@ -141,11 +142,18 @@ void Call(uint32_t target, CpuContext* ctx) {
 
 } // namespace
 
-int main() {
+int main(int argc, char**) {
+    PPC_CheckSummaryOverflow(0x80000000u); // nothing assumes SO is clear yet
     kSegments[0] = {kPages00, 0u, 1u};
     kSegments[kOptions >> 24] = {kPages80, static_cast<uint16_t>((kOptions >> 12) & 0xFFF), 1u};
     kSegments[0x81] = {kPages81, 0x234u, 1u};
     RegisterStaticIndirectDispatchTable(&kTable);
+    PPC_CheckSummaryOverflow(0x6000FF7Fu);
+    if (argc > 1) { // has to stop here
+        std::signal(SIGABRT, [](int) { std::_Exit(0); });
+        PPC_CheckSummaryOverflow(0x80000000u);
+        return 1;
+    }
     RegisterBulkTranslatedFunctions(&kBase, 1);
     Require(IsBaseTranslatedCpuTargetActive<kB>() && !IsBaseTranslatedCpuTargetActive<kA>(),
             "base checks see provisional registrations and misses");

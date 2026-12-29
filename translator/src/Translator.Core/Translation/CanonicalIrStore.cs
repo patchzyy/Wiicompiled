@@ -15,7 +15,7 @@ public interface ICanonicalIrProvider
 /// </summary>
 public sealed class CanonicalIrStore : ICanonicalIrProvider
 {
-    public const int FormatVersion = 2;
+    public const int FormatVersion = 3;
     private readonly object _gate = new();
     private readonly Dictionary<uint, byte[]> _entries = new();
 
@@ -182,7 +182,7 @@ internal static class CanonicalIrBinaryCodec
             case IrStore x: writer.Write((byte)Op.Store); WriteAddress(writer, ids, x.Address); Value(x.Source); WriteVarInt(writer, x.SizeBytes); break;
             case IrCall x: writer.Write((byte)Op.Call); Id(x.Destination); Id(x.Target); Values(x.Arguments); break;
             case IrIndirectCall x: writer.Write((byte)Op.IndirectCall); Id(x.Destination); Value(x.Target); Values(x.Arguments); break;
-            case IrSetCrField x: writer.Write((byte)Op.SetCrField); WriteVarInt(writer, x.FieldIndex); Value(x.Left); Value(x.Right); writer.Write(x.IsUnsigned); break;
+            case IrSetCrField x: writer.Write((byte)Op.SetCrField); WriteVarInt(writer, x.FieldIndex); Value(x.Left); Value(x.Right); writer.Write(x.IsUnsigned); writer.Write(x.SummaryOverflowClear); break;
             case IrPhi x:
                 writer.Write((byte)Op.Phi); Id(x.Destination);
                 var sources = x.Sources.OrderBy(static pair => pair.Key, StringComparer.Ordinal).ToArray();
@@ -218,7 +218,7 @@ internal static class CanonicalIrBinaryCodec
             Op.Store => new IrStore(ReadAddress(reader, strings), Value(), ReadVarInt(reader)),
             Op.Call => new IrCall(Id(), Id(), Values()),
             Op.IndirectCall => new IrIndirectCall(Id(), Value(), Values()),
-            Op.SetCrField => new IrSetCrField(ReadVarInt(reader), Value(), Value(), reader.ReadBoolean()),
+            Op.SetCrField => new IrSetCrField(ReadVarInt(reader), Value(), Value(), reader.ReadBoolean(), reader.ReadBoolean()),
             Op.Phi => ReadPhi(reader, strings),
             Op.Branch => new IrBranch(Id(), Id(), Id(), Id()),
             Op.Jump => new IrJump(Id()),

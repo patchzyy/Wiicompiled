@@ -5,6 +5,7 @@
 #include "gx_stream_common.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -206,6 +207,28 @@ inline constexpr uint32_t kMaxListMemoWrites = 6;
 
 // Size of the FIFO parser's command buffer (HleGxState::fifoBytes).
 inline constexpr uint32_t kFifoParserBufferBytes = 4096;
+
+// Bytes the parser needs to frame a command starting with `cmd` (an XF load and a draw learn
+// their full size from this header), or 0 for a byte the copy does not frame.
+constexpr uint8_t CommandHeaderBytes(uint8_t cmd) {
+    const uint8_t opcode = cmd & GxCmd::GX_OPCODE_MASK_CMD;
+    if (cmd == GxCmd::GX_NOP_CMD || cmd == GxCmd::GX_CMD_METRICS_CMD ||
+        opcode == GxCmd::GX_CMD_INVL_VC_CMD) return 1;
+    if (cmd == GxCmd::GX_LOAD_BP_REG_CMD) return 5;
+    if (opcode == GxCmd::GX_LOAD_CP_REG_CMD) return 6;
+    if (opcode == GxCmd::GX_LOAD_XF_REG_CMD) return 5;
+    if (opcode >= GxCmd::GX_LOAD_INDX_A_CMD && opcode <= GxCmd::GX_LOAD_INDX_D_CMD) return 5;
+    if (GxStream::IsDisplayListCall(cmd)) return 9;
+    if (GxStream::IsDrawOpcode(opcode)) return 3;
+    return 0;
+}
+inline constexpr auto kCommandHeaderBytes = [] {
+    std::array<uint8_t, 256> bytes{};
+    for (size_t cmd = 0; cmd < bytes.size(); ++cmd) {
+        bytes[cmd] = CommandHeaderBytes(static_cast<uint8_t>(cmd));
+    }
+    return bytes;
+}();
 
 // What walking a list found, enough to replay it while its bytes stay the same (ListMemo).
 struct ListWalk {
@@ -537,7 +560,7 @@ public:
         }
         if (size == 1 && m_parserIdle) {
             const auto cmd = static_cast<uint8_t>(value);
-            if (const uint32_t header = CommandHeaderBytes(cmd); header != 0) {
+            if (const uint32_t header = kCommandHeaderBytes[cmd]; header != 0) {
                 if (header != 1) StartCommand(cmd, header);
                 return;
             }
@@ -572,7 +595,7 @@ public:
                 if (m_cmdLen == m_cmdNeed) {
                     CommandBytesArrived();
                 }
-            } else if (const uint32_t header = m_parserIdle ? CommandHeaderBytes(bytes[i]) : 0u; header != 0) {
+            } else if (const uint32_t header = m_parserIdle ? kCommandHeaderBytes[bytes[i]] : 0u; header != 0) {
                 // A command whose bytes are all here is framed in place.
                 if (header <= count - i) {
                     const uint8_t* cmd = bytes + i;
@@ -692,21 +715,6 @@ private:
         const uint64_t bytes =
             static_cast<uint64_t>(vertexCount) * FifoVertexBytes(m_vtxDesc, m_vtxAttrFmt[vf]);
         return bytes <= UINT32_MAX ? static_cast<uint32_t>(bytes) : 0u;
-    }
-
-    // Bytes the parser needs to frame a command starting with `cmd` (an XF load and a draw learn
-    // their full size from this header), or 0 for a byte the copy does not frame.
-    static uint32_t CommandHeaderBytes(uint8_t cmd) {
-        const uint8_t opcode = cmd & GxCmd::GX_OPCODE_MASK_CMD;
-        if (cmd == GxCmd::GX_NOP_CMD || cmd == GxCmd::GX_CMD_METRICS_CMD ||
-            opcode == GxCmd::GX_CMD_INVL_VC_CMD) return 1;
-        if (cmd == GxCmd::GX_LOAD_BP_REG_CMD) return 5;
-        if (opcode == GxCmd::GX_LOAD_CP_REG_CMD) return 6;
-        if (opcode == GxCmd::GX_LOAD_XF_REG_CMD) return 5;
-        if (opcode >= GxCmd::GX_LOAD_INDX_A_CMD && opcode <= GxCmd::GX_LOAD_INDX_D_CMD) return 5;
-        if (GxStream::IsDisplayListCall(cmd)) return 9;
-        if (GxStream::IsDrawOpcode(opcode)) return 3;
-        return 0;
     }
 
     void StartCommand(uint8_t cmd, uint32_t header) {

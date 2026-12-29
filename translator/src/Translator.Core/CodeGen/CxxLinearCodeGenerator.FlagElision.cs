@@ -364,7 +364,7 @@ public sealed partial class CxxLinearCodeGenerator
                         return false;
                     }
 
-                    if (materializeOn != FusedCrMaterializeEdge.None &&
+                    if (materializeOn != FusedCrMaterializeEdge.None && !setCr.SummaryOverflowClear &&
                         between.Any(WritesXerSummaryOverflow))
                     {
                         return false;
@@ -675,7 +675,7 @@ public sealed partial class CxxLinearCodeGenerator
             (FusedComparison.Greater, false) or (FusedComparison.LessOrEqual, true) => $"{left} < {right} ? 8u : 2u",
             _ => throw new InvalidOperationException("Unknown fused comparison.")
         };
-        sb.AppendLine($"        SetCRResident({residency.Cr(written: true)}, {residency.Xer(written: false)}, {source.FieldIndex}, {result});");
+        sb.AppendLine($"        SetCRResident({residency.Cr(written: true)}, {CompareXer(residency, source.SummaryOverflowClear)}, {source.FieldIndex}, {result});");
     }
 
     /// <summary>

@@ -188,6 +188,7 @@ static void UpdateOverflow(uint32_t result, bool overflow)
     if (overflow)
     {
         cpu->xer |= 0xC0000000u; // SO and OV.
+        PPC_CheckSummaryOverflow(cpu->xer);
     }
     else
     {
@@ -496,7 +497,10 @@ extern "C" void PPC_WriteSpr(uint32_t spr, uint32_t value)
     {
         case 8: if (cpu) cpu->lr = value; return;
         case 9: if (cpu) cpu->ctr = value; return;
-        case 1: if (cpu) cpu->xer = value & kBroadwayXerMask; return;
+        case 1:
+            PPC_CheckSummaryOverflow(value);
+            if (cpu) cpu->xer = value & kBroadwayXerMask;
+            return;
         case 22: break; // DEC - fallthrough to shadow
         case 26: if (cpu) cpu->srr0 = value; return;
         case 27: if (cpu) cpu->srr1 = value; return;

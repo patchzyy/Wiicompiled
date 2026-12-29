@@ -301,6 +301,62 @@ TEST_F(RuntimeDirectDrawTest, MixedIndexedAndDirectDrawKeepsTypedWriter) {
     EXPECT_EQ(capture_fifo(), reference);
 }
 
+TEST_F(RuntimeDirectDrawTest, PublishedVertexStateMatchesTheSingleSetters) {
+    const auto publish = [](bool single) {
+        if (!single) {
+            GxStream::PublishAuroraVtxState(GX_VTXFMT2);
+            return;
+        }
+        const auto& g = g_hleGxState;
+        for (int attr = 0; attr < GX_VA_MAX_ATTR; ++attr) {
+            const auto type = GxStream::DescriptorType(g.vtxDesc, g.nbtSelected, attr);
+            GXSetVtxDesc(static_cast<GXAttr>(attr), type == GX_NONE ? GX_NONE : GX_DIRECT);
+        }
+        for (int attr = GX_VA_POS; attr <= GX_VA_TEX7; ++attr) {
+            const auto& f = g.vtxAttrFmt[GX_VTXFMT2][attr];
+            GXSetVtxAttrFmt(GX_VTXFMT2, static_cast<GXAttr>(attr), f.cnt, f.type, f.frac);
+        }
+    };
+    const auto run = [&](bool single) {
+        std::vector<uint32_t> sizes;
+        reset_runtime();
+        auto& g = g_hleGxState;
+        const auto step = [&](bool afterList) {
+            if (afterList) {
+                const u8 nop = 0;
+                GXCallDisplayList(&nop, 1);
+            }
+            publish(single);
+            __GXSetDirtyState();
+            sizes.push_back(aurora::gx::fifo::get_buffer_size());
+        };
+        g.vtxDesc[GX_VA_PNMTXIDX] = GX_DIRECT;
+        g.vtxDesc[GX_VA_POS] = GX_INDEX16;
+        g.vtxDesc[GX_VA_NRM] = GX_INDEX8;
+        g.vtxDesc[GX_VA_TEX6] = GX_INDEX8;
+        g.vtxAttrFmt[2][GX_VA_POS] = {GX_POS_XYZ, GX_S16, 9};
+        g.vtxAttrFmt[2][GX_VA_TEX4] = {GX_TEX_ST, GX_S8, 5};
+        step(false);
+        for (const bool nbt : {true, false}) {
+            g.nbtSelected = nbt;
+            g.vtxAttrFmt[2][GX_VA_NRM] = {nbt ? GX_NRM_NBT3 : GX_NRM_XYZ, GX_S16, 14};
+            step(false);
+            // unchanged, then unknown to the producer after a list.
+            step(false);
+            step(true);
+        }
+        g.vtxDesc[GX_VA_NRM] = GX_NONE;
+        g.vtxAttrFmt[2][GX_VA_TEX7] = {GX_TEX_S, GX_U16, 31};
+        step(false);
+        // an unchanged state is only sent again once a list may have changed it.
+        EXPECT_EQ(sizes[2], sizes[1]);
+        EXPECT_GT(sizes[3], sizes[2] + 1);
+        return std::pair{sizes, capture_fifo()};
+    };
+    const auto single = run(true);
+    EXPECT_EQ(run(false), single);
+}
+
 TEST_F(RuntimeDirectDrawTest, FifoPreservesNormalFormatThroughDecode) {
     for (auto cnt : {GX_NRM_XYZ, GX_NRM_NBT, GX_NRM_NBT3}) {
         for (auto type : {GX_F32, GX_S16}) {

@@ -111,6 +111,12 @@ public static class GuestHelperEffectCatalog
         "PPC_Divwo", "PPC_Divwuo", "PPC_Mullwo", "PPC_Nego"
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>True for a helper that can set XER.SO.</summary>
+    internal static bool CanSetSummaryOverflow(IrCall call) =>
+        OverflowHelpers.Contains(call.Target) ||
+        call.Target.Equals("PPC_WriteSpr", StringComparison.OrdinalIgnoreCase) &&
+        (call.Arguments.Count == 0 || call.Arguments[0].Constant is null or 1);
+
     /// <summary>
     /// Helpers that implicitly touch FPSCR or GQR state, which stays authoritative in CpuContext
     /// so no GPR sync is needed; kept as explicit entries so they don't default to unknown
@@ -121,7 +127,7 @@ public static class GuestHelperEffectCatalog
         "PPC_Mffs", "PPC_Mtfsb0", "PPC_Mtfsb1", "PPC_Mtfsf", "PPC_Mtfsfi", "PPC_RecordFpscr",
         "PPC_PsqL", "PPC_PsqSt",
         // Compares its explicit arguments and either returns or stops the program.
-        "PPC_CheckGqrInvariant"
+        "PPC_CheckGqrInvariant", "PPC_CheckSummaryOverflow"
     };
 
     /// <summary>

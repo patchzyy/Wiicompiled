@@ -31,8 +31,10 @@ void CheckFpControl(uint32_t mode, const char* stage, uint32_t expected) {
 
 void CheckFpEnvironment() {
     const uint32_t saved = MkwGetHostFpControl();
-    const uint32_t nearest = saved & ~(kMkwFpControlRoundingMask | kMkwFpControlFlushToZeroBits);
-    const uint32_t host = nearest | kMkwFpControlRoundingMask;
+    const uint32_t nearest = saved & ~(kMkwFpControlRoundingMask | kMkwFpControlFlushToZeroBits |
+                                       kMkwFpControlFlushInputsBit);
+    // guest code must not inherit a host that flushes inputs.
+    const uint32_t host = nearest | kMkwFpControlRoundingMask | kMkwFpControlFlushInputsBit;
     MkwRestoreHostMxcsr(host);
     for (uint32_t mode = 0; mode < 8; ++mode) {
         const uint32_t rn = mode & 3u;

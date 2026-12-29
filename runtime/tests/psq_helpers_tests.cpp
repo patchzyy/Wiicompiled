@@ -134,9 +134,11 @@ template <uint32_t W, uint32_t I> static void Check() {
         const uint64_t raw = (uint64_t(edges[n]) << 32) | edges[(n + 7) % std::size(edges)];
         const double value = PpcBitCastToDoubleInline(raw);
         for (unsigned mode = 0; mode < 5; ++mode) {
-            const uint32_t addr = mode == 0 ? 32u : mode == 1 ? 0xCC008000u : mode == 2 ? 0u : 0xFFFFFF00u;
+            const uint32_t addr = mode == 0 || mode == 4 ? 32u : mode == 1 ? 0xCC008000u : mode == 2 ? 0u : 0xFFFFFF00u;
             constexpr uint32_t offset = 17;
+            // float pairs on the stack take the flat route instead of the page table.
             PsqTestMemory::directStack = mode == 4;
+            GuestFlat::checked = mode != 4;
             PsqTestMemory::bytes.fill(0xCD);
             BigEndian::Write64(PsqTestMemory::Pointer(addr), raw);
             const auto expected = PpcBitCastToU64Inline(ReferenceLoad<W>(type, scale, addr));
@@ -228,6 +230,7 @@ template <uint32_t W, uint32_t I> static void Check() {
         }
     }
     Require(cpu->fpscr == savedFpscr, "PSQ modified FPSCR");
+    GuestFlat::checked = savedChecked;
     cpu->gqr[I] = savedGqr;
 }
 
@@ -562,6 +565,11 @@ static void CheckQuietPairStores() {
                     PsqTestMemory::accesses = 0;
                     Require(PpcBitCastToU64Inline(PpcLoadPairPsqFloatDInline<2047>(addr)) == bits &&
                                 PsqTestMemory::accesses == unsigned(checked), "displaced psq_l bits or route");
+                    PsqTestMemory::accesses = 0;
+                    Require(PpcBitCastToU64Inline(PpcLoadPairPsqFloatDInline<-32768>(addr)) == bits &&
+                                PpcBitCastToU64Inline(PpcLoadPairPsqFloatDInline<32760>(addr)) == bits &&
+                                PsqTestMemory::accesses == 2u * unsigned(checked),
+                            "stack displacement psq_l bits or route");
                 }
             }
         }

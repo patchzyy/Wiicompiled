@@ -277,11 +277,11 @@ public static partial class TranslatedBuildShardEmitter
 
         var baseRegistration = WriteRegistrationShards(
             outputRoot, "base", activeBase, baseTraits, options.RegistrationShardCount).ToList();
-        baseRegistration.Add(WriteIndirectDispatchTable(outputRoot, "base", baseTraits, bodySymbols));
+        baseRegistration.Add(WriteIndirectDispatchTable(outputRoot, "base", baseTraits, bodySymbols, metadata.SummaryOverflowClear));
         var rrRegistrationRecords = activeBase.Concat(modRecords).OrderBy(static record => record.Address).ThenBy(static record => record.RegistrationKind, StringComparer.Ordinal).ToArray();
         var rrRegistration = WriteRegistrationShards(
             outputRoot, "retro_rewind", rrRegistrationRecords, rrTraits, options.RegistrationShardCount).ToList();
-        rrRegistration.Add(WriteIndirectDispatchTable(outputRoot, "retro_rewind", rrTraits, bodySymbols));
+        rrRegistration.Add(WriteIndirectDispatchTable(outputRoot, "retro_rewind", rrTraits, bodySymbols, metadata.SummaryOverflowClear));
 
         var extraRetroSources = ReadRetroExtraSources(options.RetroCppDirectory, modRecords);
         var cmakeManifestPath = Path.Combine(outputRoot, "shards.cmake");
@@ -1010,7 +1010,8 @@ public static partial class TranslatedBuildShardEmitter
         string outputRoot,
         string profile,
         IReadOnlyDictionary<uint, Trait> traits,
-        IReadOnlySet<string> bodySymbols)
+        IReadOnlySet<string> bodySymbols,
+        bool summaryOverflowClear)
     {
         var entries = traits
             .Where(static pair => pair.Value.Available &&
@@ -1110,7 +1111,7 @@ public static partial class TranslatedBuildShardEmitter
         }
         source.AppendLine("};");
         source.AppendLine(
-            $"const StaticIndirectDispatchTable kTable{{\"{Escape(profile)}\", kSegments, kEntries, std::size(kEntries)}};");
+            $"const StaticIndirectDispatchTable kTable{{\"{Escape(profile)}\", kSegments, kEntries, std::size(kEntries), {Bool(summaryOverflowClear)}}};");
         source.AppendLine("const StaticIndirectDispatchTableRegistrar kRegistrar(&kTable);");
         source.AppendLine("} // namespace");
         WriteIfChanged(path, source.ToString());

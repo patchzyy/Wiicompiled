@@ -259,6 +259,64 @@ public sealed class GqrInvariantTests
         Assert.DoesNotContain("PPC_CheckGqrInvariant", code, StringComparison.Ordinal);
     }
 
+    // mtxer
+    private static IrBinary MoveToXer(string source) =>
+        new("xer", IrValue.Register(source), IrValue.Imm(0xE000FF7Fu), "and");
+
+    [Fact]
+    public void SummaryFindsEveryWriterThatCanSetSummaryOverflow()
+    {
+        static bool Sets(params IrInstruction[] body) =>
+            GqrFunctionSummary.Create(new SsaTransformer().Convert(Function([.. body, new IrReturn(null)])).Function)
+                .SetsSummaryOverflow;
+        var compare = new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false);
+        var carry = new IrCall("xer", "PPC_UpdateCarryAdd", [IrValue.Register("r3"), IrValue.Imm(1), IrValue.Imm(0)]);
+        var reload = new IrLoad("r4", new IrAddress("r3", 0x8C), 4);
+
+        Assert.False(Sets(compare, carry, new IrCall("cr", "PPC_Mcrxr", [IrValue.Imm(0)])));
+        // a saved xer comes back, from memory or from another register
+        Assert.False(Sets(reload, MoveToXer("r4")));
+        Assert.False(Sets(new IrBinary("r5", IrValue.Register("xer"), IrValue.Imm(0xE000FF7Fu), "and"), carry, MoveToXer("r5")));
+        Assert.False(Sets(new IrCall(string.Empty, "PPC_WriteSpr", [IrValue.Imm(912), IrValue.Register("r3")])));
+
+        Assert.True(Sets(new IrCall("r3", "PPC_Addo", [IrValue.Register("r3"), IrValue.Register("r4")])));
+        Assert.True(Sets(new IrCall(string.Empty, "PPC_WriteSpr", [IrValue.Imm(1), IrValue.Register("r3")])));
+        Assert.True(Sets(MoveToXer("r3")));
+        Assert.True(Sets(reload, new IrBinary("r4", IrValue.Register("r4"), IrValue.Imm(0x80000000u), "or"), MoveToXer("r4")));
+    }
+
+    [Fact]
+    public void ClearSummaryOverflowDropsTheXerReadAndChecksReloads()
+    {
+        var function = Function(
+            new IrLoad("r4", new IrAddress("r3", 0x8C), 4),
+            MoveToXer("r4"),
+            new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+            new IrReturn(null));
+        var applied = SummaryOverflowInvariant.Apply(function);
+
+        var check = Assert.IsType<IrCall>(applied.Blocks[0].Instructions[1]);
+        Assert.Equal(SummaryOverflowInvariant.CheckTarget, check.Target);
+        Assert.Equal("r4", Assert.Single(check.Arguments).RegisterName);
+        Assert.Equal(GuestCallBoundaryFlags.None, GuestHelperEffectCatalog.Analyze(check).BoundaryFlags);
+        Assert.IsType<IrBinary>(applied.Blocks[0].Instructions[2]);
+        var code = Emit(applied);
+        Assert.True(code.IndexOf("PPC_CheckSummaryOverflow(r4);", StringComparison.Ordinal) is var at and >= 0 &&
+                    at < code.IndexOf("xer = (r4 &", StringComparison.Ordinal), code);
+
+        // the fact survives the canonical store and reaches the contracts callers see
+        var store = new CanonicalIrStore();
+        store.Put(1, SummaryOverflowInvariant.Apply(Function(
+            new IrSetCrField(3, IrValue.Register("r3"), IrValue.Imm(0), true), new IrReturn(null))));
+        Assert.True(store.TryGet(1, out var stored));
+        Assert.Equal(new IrSetCrField(3, IrValue.Register("r3"), IrValue.Imm(0), true, SummaryOverflowClear: true),
+            stored.Blocks[0].Instructions[0]);
+        Assert.False(GuestAbiContractAnalyzer.Analyze(stored).ReadsXerBeforeWrite);
+
+        var untouched = Function(new IrAssign("r3", IrValue.Imm(0)), new IrReturn(null));
+        Assert.Same(untouched, SummaryOverflowInvariant.Apply(untouched));
+    }
+
     private static string Emit(
         IrFunction function,
         bool withInvariant = true,

@@ -79,7 +79,7 @@ public sealed partial class CxxLinearCodeGenerator
             return null;
 
         return new GuardedConstantReturn(size, savedGpr, save.Address.Offset - size, guardBase,
-            guard.Address.Offset, field, unchecked((uint)(start + delta)));
+            guard.Address.Offset, field, unchecked((uint)(start + delta)), compare.SummaryOverflowClear);
     }
 
     private static bool TryEmitGuardedConstantReturn(
@@ -95,7 +95,7 @@ public sealed partial class CxxLinearCodeGenerator
         const uint outputs = (1u << 0) | (1u << 3);
         if (!contract.HasFullSynchronizationFence &&
             (_directCallLiveAfter is null || (contract.GprReadBeforeWriteMask & inputs) != inputs ||
-             !contract.ReadsLrBeforeWrite || !contract.ReadsXerBeforeWrite ||
+             !contract.ReadsLrBeforeWrite || !(contract.ReadsXerBeforeWrite || plan.SummaryOverflowClear) ||
              (contract.GprPossibleWriteMask & outputs) != outputs ||
              (contract.CrPossibleWriteMask & (1 << plan.CrField)) == 0))
             return false;
@@ -115,7 +115,7 @@ public sealed partial class CxxLinearCodeGenerator
         sb.AppendLine($"{inner}MemoryInline::FlatWriteRam32D<{-plan.FrameSize}>({sp}, {sp});");
         sb.AppendLine($"{inner}MemoryInline::FlatWriteRam32D<4>({sp}, ctx->lr);");
         sb.AppendLine($"{inner}MemoryInline::FlatWriteRam32D<{plan.SavedOffset}>({sp}, {saved});");
-        sb.AppendLine($"{inner}SetCRResident({residency.Cr(written: true)}, {residency.Xer(written: false)}, {plan.CrField}, guard, 0);");
+        sb.AppendLine($"{inner}SetCRResident({residency.Cr(written: true)}, {CompareXer(residency, plan.SummaryOverflowClear)}, {plan.CrField}, guard, 0);");
         sb.AppendLine($"{inner}{residency.Gpr(0, written: true)} = ctx->lr;");
         sb.AppendLine($"{inner}{residency.Gpr(3, written: true)} = 0x{plan.Result:X8}u;");
         sb.AppendLine($"{pad}}} else {{");

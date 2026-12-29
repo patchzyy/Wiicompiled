@@ -5,6 +5,7 @@
 #include <iostream>
 #include <limits>
 #include <new>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 
@@ -337,6 +338,40 @@ void SourceRecordsSkipTheDigestUntilAWriteNotification() {
             "untracked source record skipped its digest");
 }
 
+void AlignedListsSpreadOverTheHotSlots() {
+    std::set<uint64_t> slots;
+    for (uint32_t i = 0; i < 1024; ++i) {
+        slots.insert(MakeIdentityKey(0x80600000 + i * 0x1000, 0x40, 0x12345678) % 4096);
+    }
+    Require(slots.size() > 512, "aligned lists share the same few hot slots");
+}
+
+void RegisterListsAreMatchedByTheirBytes() {
+    constexpr uint32_t address = 0x80030000;
+    std::array<uint8_t, 6> guest{0x61, 0x41, 1, 2, 3, 0};
+    GxDisplayListScanCache::RegisterListMemo memo;
+    const auto find = [&](uint32_t addr, uint32_t size) {
+        DisplayListBytes bytes{guest.data(), size};
+        return memo.Find(addr, size, bytes);
+    };
+    const auto store = [&](bool promptPublish) {
+        DisplayListBytes bytes{guest.data(), guest.size()};
+        memo.Store(address, guest.size(), bytes, promptPublish);
+    };
+    Require(!find(address, guest.size()) && !find(0, 0), "empty memo hit");
+    store(true);
+    Require(find(address, guest.size()) == true, "stored list was not found");
+    Require(!find(address, 5) && !find(address + 32, guest.size()) && !find(address + 32 * 1024, guest.size()),
+            "another list matched");
+    Require(find(address, guest.size()) == true, "a mismatch dropped another list");
+    guest[2] ^= 1;
+    Require(!find(address, guest.size()), "rewritten list matched");
+    guest[2] ^= 1;
+    Require(!find(address, guest.size()), "rewritten list was kept");
+    store(false);
+    Require(find(address, guest.size()) == false, "restored list lost its answer");
+}
+
 void LayoutHashCoversEveryScanFieldAndNoPadding() {
     using GxDisplayListScanCache::HashVtxLayout;
     struct Layout {
@@ -468,6 +503,8 @@ int main(int argc, char** argv) {
             ClearAndPointerLifetime();
             LiveBytesStillInvalidateRetainedRecords();
             SourceRecordsSkipTheDigestUntilAWriteNotification();
+            AlignedListsSpreadOverTheHotSlots();
+            RegisterListsAreMatchedByTheirBytes();
             LayoutHashCoversEveryScanFieldAndNoPadding();
             std::cout << "display-list scan cache tests passed\n";
         }

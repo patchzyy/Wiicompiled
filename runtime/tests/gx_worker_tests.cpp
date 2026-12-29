@@ -85,6 +85,7 @@ protected:
         GxWorker::g_testNotifications = 0;
         GxWorker::g_testWaits = 0;
         GxWorker::g_testHeavyFences = 0;
+        GxWorker::g_testWakes = 0;
         g_fifoReplay.clear();
         GxWorker::Start();
     }
@@ -124,8 +125,9 @@ TEST(GxWorkerLayout, SharedRingStateKeepsItsOwnCacheLines) {
     const auto line = [](const void* p) { return reinterpret_cast<uintptr_t>(p) / 64; };
     const auto& s = GxWorker::detail::g_ringState;
     const auto& flags = GxWorker::detail::g_flags;
-    const std::array<uintptr_t, 8> lines{line(&s.ring), line(&s.head), line(&s.tail), line(&s.consumerWaiting),
-                                         line(&s.waitTarget), line(&s.headMutex), line(&s.tailMutex), line(&flags)};
+    const std::array<uintptr_t, 9> lines{line(&s.ring), line(&s.head), line(&s.tail), line(&s.consumerWaiting),
+                                         line(&s.waitTarget), line(&s.headMutex), line(&s.tailMutex), line(&flags),
+                                         line(&GxWorker::detail::g_fifoRecord)};
     for (size_t i = 0; i < lines.size(); ++i) {
         for (size_t j = i + 1; j < lines.size(); ++j) {
             EXPECT_NE(lines[i], lines[j]) << i << " and " << j;
@@ -133,14 +135,14 @@ TEST(GxWorkerLayout, SharedRingStateKeepsItsOwnCacheLines) {
     }
     // Every producer field sits on the producer line(s), before the head.
     for (const void* p : {static_cast<const void*>(&s.write), static_cast<const void*>(&s.published),
-                          static_cast<const void*>(&s.contiguousEnd), static_cast<const void*>(&s.fifoUsed),
-                          static_cast<const void*>(&s.fifoBytes)}) {
+                          static_cast<const void*>(&s.contiguousEnd)}) {
         EXPECT_LT(line(p), line(&s.head));
     }
     EXPECT_EQ(reinterpret_cast<uintptr_t>(&s) % 64, 0u);
     EXPECT_EQ(sizeof(s) % 64, 0u);
     EXPECT_EQ(reinterpret_cast<uintptr_t>(&flags) % 64, 0u);
     EXPECT_EQ(sizeof(flags), 64u);
+    EXPECT_EQ(sizeof(GxWorker::detail::g_fifoRecord), 64u);
     EXPECT_EQ(&GxWorker::detail::g_active, &flags.active);
     EXPECT_EQ(&GxWorker::g_tail, &s.tail);
     EXPECT_EQ(&GxWorker::g_headMutex, &s.headMutex);
@@ -431,6 +433,55 @@ TEST_F(GxWorkerTest, FifoFlushInlineAndRestartRetainTheirBoundaries) {
     EXPECT_FALSE(ran);
 }
 
+TEST_F(GxWorkerTest, FifoRecordIsOnlyOpenWhileDeferring) {
+    using namespace GxWorker;
+    const auto open = [] {
+        FifoWrite(0x61, 1);
+        EXPECT_TRUE(FifoRecordOpen());
+        EXPECT_TRUE(ShouldDefer());
+    };
+    EXPECT_FALSE(FifoRecordOpen());
+    open();
+    Submit([] {
+        EXPECT_FALSE(FifoRecordOpen());
+        EXPECT_FALSE(ShouldDefer());
+    });
+    EXPECT_FALSE(FifoRecordOpen());
+    open();
+    Kick();
+    EXPECT_FALSE(FifoRecordOpen());
+    open();
+    Sync();
+    EXPECT_FALSE(FifoRecordOpen());
+    open();
+    {
+        InlineScope scope;
+        EXPECT_FALSE(FifoRecordOpen());
+    }
+    EXPECT_FALSE(FifoRecordOpen());
+
+    // the draw waits that stop recording leave nothing open either.
+    ResetDrawWaits();
+    while (ShouldDefer()) {
+        open();
+        InlineScope wait{PerfStats::WaitSite::GXDrawDone};
+        EXPECT_FALSE(FifoRecordOpen());
+    }
+    EXPECT_FALSE(FifoRecordOpen());
+    ResetDrawWaits();
+
+    // a run that fills its record closes it.
+    open();
+    for (size_t used = detail::kFifoWriteBytes; used < kFifoFlushBytes; used += detail::kFifoWriteBytes) {
+        EXPECT_TRUE(FifoRecordOpen());
+        FifoWrite(0x12345678, 4);
+    }
+    EXPECT_FALSE(FifoRecordOpen());
+    open();
+    Stop();
+    EXPECT_FALSE(FifoRecordOpen());
+}
+
 TEST_F(GxWorkerTest, FifoWrapPublishesOnlyCompleteRecords) {
     using namespace GxWorker;
     const size_t remaining = kCapacity - g_write % kCapacity;
@@ -596,6 +647,51 @@ TEST_F(GxWorkerTest, KickStartsTheWorkerWithoutWaitingAndCaughtUpNeverWaits) {
     EXPECT_TRUE(GxWorker::CaughtUp());
 }
 
+TEST_F(GxWorkerTest, OneNotifyCoversEveryPublishUntilTheWorkerLooksAgain) {
+    std::atomic<uint32_t> ran{0};
+    ASSERT_TRUE(WaitUntil([] { return GxWorker::g_consumerWaiting.load(); }));
+    {
+        // The worker can't leave its wait while the lock is held, as if it had not run yet.
+        std::lock_guard lock{GxWorker::g_headMutex};
+        GxWorker::g_consumerWaiting = false;
+        for (int i = 0; i < 3; ++i) {
+            GxWorker::Submit([&] { ++ran; });
+            GxWorker::Publish();
+        }
+        EXPECT_EQ(GxWorker::g_testWakes, 0u);
+    }
+    GxWorker::g_headCv.notify_one();
+    EXPECT_TRUE(WaitUntil([&] { return ran.load() == 3; }));
+}
+
+TEST_F(GxWorkerTest, StaleNotifyLeavesTheSleepingWorkerWakeable) {
+    std::atomic<bool> ran{false};
+    ASSERT_TRUE(WaitUntil([] { return GxWorker::g_consumerWaiting.load(); }));
+    {
+        std::lock_guard lock{GxWorker::g_headMutex};
+        GxWorker::g_consumerWaiting = false;
+    }
+    GxWorker::g_headCv.notify_one();
+    ASSERT_TRUE(WaitUntil([] { return GxWorker::g_consumerWaiting.load(); }));
+    GxWorker::Submit([&] { ran = true; });
+    GxWorker::Publish();
+    EXPECT_EQ(GxWorker::g_testWakes, 1u);
+    EXPECT_TRUE(WaitUntil([&] { return ran.load(); }));
+}
+
+TEST_F(GxWorkerTest, SleepingWorkerNeverMissesAPublish) {
+    for (uint32_t round = 0; round < 2000; ++round) {
+        if (round % 2 == 0) {
+            ASSERT_TRUE(WaitUntil([] { return GxWorker::g_consumerWaiting.load(); }));
+        }
+        for (uint32_t i = 0; i <= round % 4; ++i) {
+            GxWorker::Submit([] {});
+            GxWorker::Publish();
+        }
+        ASSERT_TRUE(WaitUntil([] { return GxWorker::CaughtUp(); })) << "round " << round;
+    }
+}
+
 TEST_F(GxWorkerTest, ThrowingCommandsStillCompleteTheirRecordAndReleaseTheirPayload) {
     auto lifetime = std::make_shared<int>(0);
     std::weak_ptr<int> weak = lifetime;
@@ -619,6 +715,16 @@ TEST(GxWorkerDeathTest, AbandonWakesTheIdleConsumerAndSignalsExit) {
         }
         GxWorker::Abandon();
         std::_Exit(!GxWorker::Active() && GxWorker::g_thread == nullptr && GxWorker::g_exited.load() ? 0 : 1);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST(GxWorkerDeathTest, AbandonClosesTheFifoRecord) {
+    ASSERT_EXIT({
+        GxWorker::Start();
+        GxWorker::FifoWrite(0x61, 1);
+        const bool open = GxWorker::FifoRecordOpen();
+        GxWorker::Abandon();
+        std::_Exit(open && !GxWorker::FifoRecordOpen() ? 0 : 1);
     }, ::testing::ExitedWithCode(0), "");
 }
 

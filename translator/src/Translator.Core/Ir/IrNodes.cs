@@ -68,7 +68,9 @@ public sealed record IrCall(string Destination, string Target, IReadOnlyList<IrV
 /// </summary>
 public sealed record IrIndirectCall(string Destination, IrValue Target, IReadOnlyList<IrValue> Arguments) : IrInstruction("indirect_call");
 
-public sealed record IrSetCrField(int FieldIndex, IrValue Left, IrValue Right, bool IsUnsigned) : IrInstruction("set_cr_field");
+/// <param name="SummaryOverflowClear">XER.SO is known to be 0, so the compare does not read XER.</param>
+public sealed record IrSetCrField(
+    int FieldIndex, IrValue Left, IrValue Right, bool IsUnsigned, bool SummaryOverflowClear = false) : IrInstruction("set_cr_field");
 
 /// <summary>
 /// SSA merge of values coming from predecessor blocks.

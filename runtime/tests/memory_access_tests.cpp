@@ -311,9 +311,16 @@ void TestStackReads() {
     Require(MemoryInline::ReadStack32(base) == 0x3F800000u, "deferred word stack read");
     defer();
     Require(MemoryInline::ReadStack64(base) == 0x3F80000040000000ull, "deferred doubleword stack read");
-    defer();
-    const double pair = PpcLoadPairPsqFloatStackInline(base);
-    Require(PpcGetPs0Inline(pair) == 1.0f && PpcGetPs1Inline(pair) == 2.0f, "deferred paired stack read");
+    // a flat pair load only materializes through the fault handler.
+    if (GuestFlat::kFlatFoldsDisplacement || GuestFlat::RequiresCheckedAccess()) {
+        defer();
+        const double pair = PpcLoadPairPsqFloatStackInline(base);
+        Require(PpcGetPs0Inline(pair) == 1.0f && PpcGetPs1Inline(pair) == 2.0f, "deferred paired stack read");
+        defer();
+        const double displaced = PpcLoadPairPsqFloatDInline<32760>(base);
+        Require(PpcGetPs0Inline(displaced) == 1.0f && PpcGetPs1Inline(displaced) == 2.0f,
+                "deferred displaced paired stack read");
+    }
     defer();
     const double single = PpcLoadSinglePsqFloatStackInline(base);
     Require(PpcGetPs0Inline(single) == 1.0f && PpcGetPs1Inline(single) == 1.0f, "deferred scalar stack read");
@@ -752,16 +759,8 @@ void TestSingleLoads() {
         uint32_t saved = MkwGetHostFpControl();
         ~RestoreControl() { MkwRestoreHostMxcsr(saved); }
     } restore;
-    std::array<uint32_t, 4> controls{
-        restore.saved & ~kMkwFpControlFlushToZeroBits,
-        restore.saved | kMkwFpControlFlushToZeroBits,
-        restore.saved & ~kMkwFpControlFlushToZeroBits,
-        restore.saved | kMkwFpControlFlushToZeroBits};
-#if defined(__x86_64__)
-    controls[2] |= 1u << 15;
-    controls[3] &= ~(1u << 15);
-#endif
-    for (uint32_t control : controls) {
+    for (uint32_t control : {restore.saved & ~kMkwFpControlFlushToZeroBits,
+                             restore.saved | kMkwFpControlFlushToZeroBits}) {
         MkwRestoreHostMxcsr(control);
         TestSingleWideningUnderControl();
         for (const auto& value : kSingles) {
@@ -960,8 +959,13 @@ void TestSplitStores() {
         CompareWrite(address, [&] { MemoryInline::WriteStackFloat64(address, f); },
                      [&] { OldWriteStack(address, PpcBitCastToU64Inline(f)); }, "WriteStackFloat64");
         const double paired = PpcMakePairedResultInline(1.25f, -3.5f).d;
-        CompareWrite(address, [&] { PpcStorePairPsqFloatStackInline(address, paired); },
-                     [&] { OldPsqStorePairFloatStack(address, paired); }, "psq stack pair store");
+        // flat pairs commit unmapped blocks like every other flat store, so only RAM and policy addresses compare.
+        if (Memory::Contains(address, 8) || MemoryInline::FlatWriteSpanNeedsPolicy(address, 8))
+            CompareWrite(address, [&] { PpcStorePairPsqFloatStackInline(address, paired); },
+                         [&] {
+                             if (GuestFlat::RequiresCheckedAccess()) OldWriteGuest(address, PpcBitCastToU64Inline(paired));
+                             else OldPsqStorePairFloatStack(address, paired);
+                         }, "psq stack pair store");
     }
 
     RecompMod::g_executableWriteGuardPages[executable >> 12].store(0);
@@ -1184,6 +1188,11 @@ void TestDisplacementForms() {
         PpcStorePairPsqFloatStackFromScalarDInline<24>(frame + 24, 1.0);
         Require(calls == 1 && Memory::Read64(frame + 24) == 0x3F8000003F800000ull,
                 "displaced scalar stack save bypassed deferred materialization");
+        Require(Memory::RegisterDeferredRead(frame + 24, 8, CountRead, &calls) != 0,
+                "deferred registration for a stack pair store failed");
+        PpcStorePairPsqFloatStackInline(frame + 24, PpcMakePairedResultInline(1.0f, -2.0f).d);
+        Require(calls == 2 && Memory::Read64(frame + 24) == 0x3F800000C0000000ull,
+                "stack pair store bypassed deferred materialization");
         Memory::ClearDeferredReads();
     }
 

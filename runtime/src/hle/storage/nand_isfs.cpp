@@ -70,8 +70,8 @@ static constexpr int32_t ISFS_DEV_FD = 1;
 static constexpr int32_t DI_DEV_FD = 2;
 static constexpr int32_t ES_DEV_FD = 3;
 static constexpr int32_t DOLPHIN_DEV_FD = 4;
-// dolphin exposes slot1 as a stub, separate from the front sd card reader
-static constexpr int32_t SDIO_SLOT1_DEV_FD = 6;
+// devices that open but do nothing, like dolphin's stubs
+static constexpr int32_t STUB_DEV_FD = 6;
 static constexpr int32_t IOS_NO_ENTRY = -6;
 static constexpr int32_t ES_EINVAL = -1017;
 static constexpr uint32_t ES_IOCTL_GETDEVICEID = 0x07;
@@ -451,8 +451,8 @@ extern "C" int32_t NAND_IOS_Open_HLE(uint32_t pathPtr, uint32_t mode) {
             Dvd::EnsureDiscIndex();
             return DI_DEV_FD;
         }
-        if (std::strcmp(path, "/dev/sdio/slot1") == 0) {
-            return SDIO_SLOT1_DEV_FD;
+        if (std::strcmp(path, "/dev/sdio/slot1") == 0 || std::strcmp(path, "/dev/usb/oh1") == 0) {
+            return STUB_DEV_FD;
         }
         if (std::strcmp(path, "/dev/es") == 0) {
             return ES_DEV_FD;
@@ -471,7 +471,7 @@ extern "C" int32_t NAND_IOS_Open_HLE(uint32_t pathPtr, uint32_t mode) {
             return DOLPHIN_DEV_FD;
         }
         LogNandWarning("IOS_Open", "unknown device '%s' mode=%u", path, mode);
-        return ISFS_ENOENT;
+        return IOS_NO_ENTRY;
     }
     
     if (pathStorage.size() >= 64 || !Memory::Contains(pathPtr, pathStorage.size() + 1)) return ISFS_EINVAL;
@@ -502,7 +502,7 @@ PPC_NATIVE_OVERRIDE(IOS_Open, NAND_IOS_Open_HLE, int32_t, (uint32_t pathPtr, uin
 
 extern "C" int32_t NAND_IOS_Close_HLE(uint32_t fd) {
     if (fd == ISFS_DEV_FD || fd == DI_DEV_FD || fd == ES_DEV_FD || fd == DOLPHIN_DEV_FD ||
-        fd == SDIO_SLOT1_DEV_FD) {
+        fd == STUB_DEV_FD) {
         return ISFS_OK;
     }
     if (GetShaHandle(static_cast<int32_t>(fd))) {
@@ -611,7 +611,7 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
     uint32_t outBufPtr, uint32_t outLen)
 {
 
-    if (fd == SDIO_SLOT1_DEV_FD) return ISFS_OK;
+    if (fd == STUB_DEV_FD) return ISFS_OK;
     if (fd == DI_DEV_FD) {
         return Dvd::Ioctl(cmd, inBufPtr, inLen, outBufPtr, outLen);
     }
@@ -976,7 +976,7 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
     uint32_t vectorPtr)
 {
 
-    if (fd == SDIO_SLOT1_DEV_FD) return ISFS_OK;
+    if (fd == STUB_DEV_FD) return ISFS_OK;
     if (fd == DI_DEV_FD) {
         return Dvd::Ioctlv(cmd, numIn, numOut, vectorPtr);
     }

@@ -425,13 +425,13 @@ bool CheckRandomized(const char* mode)
     return failures == 0;
 }
 
-// The runtime models Gekko NI mode as MXCSR FTZ+DAZ (MkwApplyHostNiMode).
+// The runtime models Gekko NI mode as MXCSR FTZ (MkwApplyHostNiMode).
 struct FlushToZeroScope {
 #if defined(__x86_64__)
     explicit FlushToZeroScope(bool enable) : saved(_mm_getcsr())
     {
-        constexpr unsigned kFtzDaz = 0x8040u;
-        _mm_setcsr(enable ? (saved | kFtzDaz) : (saved & ~kFtzDaz));
+        constexpr unsigned kFtz = 0x8000u;
+        _mm_setcsr(enable ? (saved | kFtz) : (saved & ~kFtz));
     }
     ~FlushToZeroScope() { _mm_setcsr(saved); }
     unsigned saved;
@@ -467,14 +467,53 @@ bool CheckPairArithmeticFollowsNiMode()
     return ok;
 }
 
-// Same ps_msub either side of an NI toggle must give FLT_MIN then 0; catches the v3 asm being
+// NI flushes results, never operands. With FZ the host drops the operands too.
+bool CheckPairKeepsSubnormalOperandsUnderNi()
+{
+#if defined(__x86_64__)
+    const auto x = PpcPsToM128Inline(PpcPackPairedBitsInline(0x00000001u, 0x80000001u));
+    const auto minNormal = PpcSplatPairInline(std::numeric_limits<float>::min());
+    const auto large = PpcSplatPairInline(0x1p100f);
+    const auto zero = PpcSplatPairInline(0.0f);
+    MkwApplyHostNiMode(4u);
+    const std::array results{
+        PpcM128ToPsInline(PpcAddPairInline(x, minNormal)),
+        PpcM128ToPsInline(PpcSubPairInline(x, minNormal)),
+        PpcM128ToPsInline(PpcMulPairInline(x, large)),
+        PpcM128ToPsInline(PpcDivPairInline(x, PpcSplatPairInline(0x1p-100f))),
+        PpcM128ToPsInline(PpcFmaddPairInline(x, large, zero)),
+        PpcM128ToPsInline(PpcFmsubPairInline(large, x, zero)),
+    };
+    MkwApplyHostNiMode(0);
+    const double scaled = PpcPackPairedInline(0x1p-49f, -0x1p-49f);
+    const std::array expected{
+        PpcPackPairedBitsInline(0x00800001u, 0x00000000u),
+        PpcPackPairedBitsInline(0x80000000u, 0x80800001u),
+        scaled, scaled, scaled, scaled,
+    };
+    bool ok = true;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!SameBits(results[i], expected[i])) {
+            std::fprintf(stderr, "paired operation %zu under NI: 0x%016llx, expected 0x%016llx\n", i,
+                         static_cast<unsigned long long>(PpcBitCastToU64Inline(results[i])),
+                         static_cast<unsigned long long>(PpcBitCastToU64Inline(expected[i])));
+            ok = false;
+        }
+    }
+    return ok;
+#else
+    return true;
+#endif
+}
+
+// Same ps_msub either side of an NI toggle must give a subnormal then 0; catches the v3 asm being
 // merged or moved across the MXCSR write.
 bool CheckFusedSubtractFollowsNiMode()
 {
 #if defined(__x86_64__) && defined(__FMA__)
     const float denormal = PpcBitCastToFloatInline(0x00000001u);
     const double a = PpcPackPairedInline(denormal, 2.0f);
-    const double c = PpcPackPairedInline(std::ldexp(1.0f, 23), 3.0f);
+    const double c = PpcPackPairedInline(std::ldexp(1.0f, 22), 3.0f);
     const double b = PpcPackPairedInline(0.0f, 1.0f);
 
     MkwApplyHostNiMode(0);
@@ -483,7 +522,7 @@ bool CheckFusedSubtractFollowsNiMode()
     const double flushed = PPC_PsMsubNoNiInline(a, c, b);
     MkwApplyHostNiMode(0);
 
-    const double expectedIeee = PpcPackPairedInline(PpcBitCastToFloatInline(0x00800000u), 5.0f);
+    const double expectedIeee = PpcPackPairedInline(PpcBitCastToFloatInline(0x00400000u), 5.0f);
     const double expectedFlushed = PpcPackPairedInline(0.0f, 5.0f);
     if (SameBits(ieee, expectedIeee) && SameBits(flushed, expectedFlushed)) {
         return true;
@@ -511,7 +550,7 @@ bool CheckAgainstReference(const char* reference, bool crtSoftwareReference)
     for (const bool flushToZero : {false, true}) {
         FlushToZeroScope scope(flushToZero);
         char mode[64];
-        std::snprintf(mode, sizeof(mode), "%s, %s", reference, flushToZero ? "FTZ/DAZ" : "IEEE");
+        std::snprintf(mode, sizeof(mode), "%s, %s", reference, flushToZero ? "FTZ" : "IEEE");
         ok &= CheckInvalidExceptionParity(mode);
         ok &= CheckRuntimeFusedSubtract(mode, crtSoftwareReference);
         ok &= CheckEdgeValues(mode);
@@ -700,6 +739,7 @@ int main()
 {
     bool ok = CheckFusedSubtractFollowsNiMode();
     ok &= CheckPairArithmeticFollowsNiMode();
+    ok &= CheckPairKeepsSubnormalOperandsUnderNi();
     ok &= CheckPairedNanOrder();
     ok &= CheckPairedSums();
     ok &= CheckPsMerges();

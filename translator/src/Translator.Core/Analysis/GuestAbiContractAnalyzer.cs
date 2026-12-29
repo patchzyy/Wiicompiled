@@ -17,7 +17,8 @@ public enum GuestCallBoundaryFlags
 }
 
 internal sealed record GuardedConstantReturn(
-    int FrameSize, int SavedGpr, int SavedOffset, int GuardBase, int GuardOffset, int CrField, uint Result);
+    int FrameSize, int SavedGpr, int SavedOffset, int GuardBase, int GuardOffset, int CrField, uint Result,
+    bool SummaryOverflowClear);
 
 public sealed record GuestAbiContract(
     uint GprReadBeforeWriteMask,
@@ -313,7 +314,7 @@ public static class GuestAbiContractAnalyzer
                 AddValue(ref result, value.Left);
                 AddValue(ref result, value.Right);
                 // Integer comparisons copy XER.SO into the CR field.
-                result = result with { Xer = true };
+                if (!value.SummaryOverflowClear) result = result with { Xer = true };
                 break;
             // Versions of one hardware register share a local. A phi neither consumes nor writes that local.
             case IrPhi value when !GuestStateLivenessAnalyzer.IsCoalescedPhi(value):

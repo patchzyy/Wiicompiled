@@ -143,7 +143,8 @@ public sealed partial class CxxLinearCodeGenerator
         var resumableBody = HasOutOfBandLocalEntry(leafStackFunction, nonReturningCallTargets, lrContinuationCallTargets);
         var func = ElideDeadPureLocalTemps(resumableBody
             ? leafStackFunction
-            : ElideFctiwStackLowWordLoads(ElideOverwrittenPsqStackLoads(leafStackFunction), types));
+            : ForwardStackWordsToFprLoads(
+                ElideFctiwStackLowWordLoads(ElideOverwrittenPsqStackLoads(leafStackFunction), types), types));
         var isGuestCallFree = FunctionEligibleForLeafRegisterCache(func);
         var hasProvenKernelEntry = isGuestCallFree && gqrEntryConstants is { Count: > 0 };
         // Whole-program GQR invariants hold at every point, labels a resume can enter included,
@@ -509,7 +510,10 @@ public sealed partial class CxxLinearCodeGenerator
                     body.AppendLine($"{label}:");
                     body.AppendLine("{");
                     if (!resumableBody && !emitStateFreeLeafVariant && linkedAddressRemap is null)
+                    {
                         EmitByteCopyPrefix(func.Blocks, blockIndex, body, types);
+                        EmitSqrtPrefix(func.Blocks, blockIndex, body, types);
+                    }
                     var fprState = knownSingleFacts.StateIn(block.Label);
                     var localPaired = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                     if (pairedIn.TryGetValue(block.Label, out var pairedAtEntry))

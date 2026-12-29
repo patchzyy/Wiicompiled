@@ -641,8 +641,7 @@ parseBufferedPackets:
             const uint16_t countWords = ReadBE16(data + 1);
             const uint32_t packetBytes = 1u + 4u + (static_cast<uint32_t>(countWords) + 1u) * 4u;
             if (g_hleGxState.fifoByteCount < packetBytes) break;
-            GXCallDisplayList(data, packetBytes);
-            GXMarkFrameWork();
+            CallXfLoads(data, packetBytes);
             if (!consumeBytes(packetBytes, sink)) break;
             continue;
         }
@@ -908,8 +907,7 @@ static uint32_t ApplyFifoPacketsDirect(const uint8_t* data, uint32_t sizeBytes) 
                 if (avail - runBytes < nextBytes) break;
                 runBytes += nextBytes;
             }
-            GXCallDisplayList(packet, runBytes);
-            GXMarkFrameWork();
+            CallXfLoads(packet, runBytes);
             offset += runBytes;
             continue;
         }
@@ -967,7 +965,7 @@ static bool WriteDisplayListBurst(const uint8_t* data, uint32_t sizeBytes) {
 
 static void FifoWriteBurstImpl(const uint8_t* data, uint32_t sizeBytes);
 
-[[gnu::always_inline]] static inline void FifoWrite(u32 val, uint32_t sizeBytes) {
+[[gnu::noinline]] static void FifoWriteSlow(u32 val, uint32_t sizeBytes) {
     // Beginning the frame comes first so the shadow sees the write in the order the worker does.
     const bool defer = GxWorker::ShouldDefer();
     if (defer) {
@@ -982,6 +980,16 @@ static void FifoWriteBurstImpl(const uint8_t* data, uint32_t sizeBytes);
         return;
     }
     HleFifoWrite(val, sizeBytes);
+}
+
+[[gnu::always_inline]] static inline void FifoWrite(u32 val, uint32_t sizeBytes) {
+    if (!GxWorker::FifoRecordOpen()) {
+        FifoWriteSlow(val, sizeBytes);
+        return;
+    }
+    EnsureAuroraFrameForFifo();
+    GxVtxShadow::g_tracker.FifoWrite(val, sizeBytes);
+    GxWorker::FifoWrite(val, sizeBytes);
 }
 
 extern "C" void GX_HLE_FIFO_Write32(uint32_t val) { FifoWrite(val, 4); }

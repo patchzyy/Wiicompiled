@@ -23,7 +23,9 @@ public sealed record BaseTranslationOutputMetadata(
     /// silently miscompute every specialized base psq_l/psq_st. Absent in older metadata, whose
     /// base assumed nothing.
     /// </summary>
-    IReadOnlyDictionary<string, uint>? GqrInvariants = null)
+    IReadOnlyDictionary<string, uint>? GqrInvariants = null,
+    /// <summary>The base code assumes XER.SO is always 0, so mod code has to keep it that way.</summary>
+    bool SummaryOverflowClear = false)
 {
     public const string CurrentFormat = "mkw-base-translation-output";
     public const int CurrentFormatVersion = 2;
@@ -34,7 +36,8 @@ public sealed record BaseTranslationOutputMetadata(
         string? translationIdentityHash = null,
         string? sourceBundlePath = null,
         IReadOnlyList<BaseTranslationModPatchAwareness>? modPatchAwareness = null,
-        IReadOnlyDictionary<string, uint>? gqrInvariants = null)
+        IReadOnlyDictionary<string, uint>? gqrInvariants = null,
+        bool summaryOverflowClear = false)
     {
         var ordered = functions
             .OrderBy(function => function.RelativePath, StringComparer.Ordinal)
@@ -66,7 +69,8 @@ public sealed record BaseTranslationOutputMetadata(
                 ? new SortedDictionary<string, uint>(
                     gqrInvariants.ToDictionary(static pair => pair.Key.ToLowerInvariant(), static pair => pair.Value),
                     StringComparer.Ordinal)
-                : null);
+                : null,
+            summaryOverflowClear);
     }
 
     public void RequireReleaseEligible(string source)

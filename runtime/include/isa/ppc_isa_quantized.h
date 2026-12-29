@@ -340,24 +340,27 @@ inline void PpcWritePairPsqInline(uint32_t addr, T first, T second)
     }
 }
 
+// A displacement window can miss for an address that is still plain RAM, so check it again.
+MKW_PPC_COLD_PRESERVE inline double PpcLoadPairPsqFloatFallback(uint32_t addr)
+{
+    if (const uint8_t* host = PpcTryGetPsqFlatHostInline<8>(addr))
+        return PpcLoadPairPsqFloatFromHostInline(host);
+    return PpcBitCastToDoubleInline(PpcLoadPairPsqFloatBitsPackedInline(Memory::Read64(addr)));
+}
+
 inline double PpcLoadPairPsqFloatFastInline(uint32_t addr)
 {
-    const uint8_t* host = PpcTryGetPsqFlatHostInline<8>(addr);
-    if (host != nullptr) [[likely]]
-    {
+    if (const uint8_t* host = PpcTryGetPsqFlatHostInline<8>(addr)) [[likely]]
         return PpcLoadPairPsqFloatFromHostInline(host);
-    }
-    return PpcBitCastToDoubleInline(
-        PpcLoadPairPsqFloatBitsPackedInline(Memory::Read64(addr)));
+    return PpcLoadPairPsqFloatFallback(addr);
 }
 
 template <int32_t D>
 MKW_PPC_FORCE_INLINE double PpcLoadPairPsqFloatDInline(uint32_t addr)
 {
-    static_assert(D >= -2048 && D <= 2047);
     if (const auto* host = MemoryInline::ResolvePsqPairHostD<D>(addr)) [[likely]]
         return PpcLoadPairPsqFloatFromHostInline(host);
-    return PpcLoadPairPsqFloatFastInline(addr);
+    return PpcLoadPairPsqFloatFallback(addr);
 }
 
 inline double PpcLoadSinglePsqFloatFastInline(uint32_t addr)
@@ -398,16 +401,16 @@ inline double PpcLoadSinglePsqQuantizedFastInline(uint32_t addr, uint32_t scale)
     return PpcPackPairedInline(PpcDequantizePsqInline(static_cast<SignedType>(value), scale), 1.0f);
 }
 
+MKW_PPC_COLD_PRESERVE inline void PpcStorePairPsqFloatFallback(uint32_t addr, double value)
+{
+    Memory::Write64(addr, PpcStorePairPsqFloatBitsPackedInline(PpcBitCastToU64Inline(value)));
+}
+
 inline void PpcStorePairPsqFloatFastInline(uint32_t addr, double value)
 {
-    uint8_t* host = PpcTryGetPsqFlatHostInline<8>(addr);
-    if (host != nullptr) [[likely]]
-    {
-        PpcStorePairPsqFloatToHostInline(host, value);
-        return;
-    }
-    Memory::Write64(
-        addr, PpcStorePairPsqFloatBitsPackedInline(PpcBitCastToU64Inline(value)));
+    if (uint8_t* host = PpcTryGetPsqFlatHostInline<8>(addr)) [[likely]]
+        return PpcStorePairPsqFloatToHostInline(host, value);
+    PpcStorePairPsqFloatFallback(addr, value);
 }
 
 inline uint8_t PpcQuantizePsqU8Scale0Inline(float value)
@@ -802,7 +805,7 @@ inline void PpcWritePairPsqStackInline(uint32_t addr, T first, T second)
 
 inline double PpcLoadPairPsqFloatStackInline(uint32_t addr)
 {
-    return PpcBitCastToDoubleInline(PpcLoadPairPsqFloatBitsPackedInline(MemoryInline::ReadStack64(addr)));
+    return PpcLoadPairPsqFloatFastInline(addr);
 }
 
 inline double PpcLoadSinglePsqFloatStackInline(uint32_t addr)
@@ -843,7 +846,7 @@ inline double PpcLoadSinglePsqQuantizedStackInline(uint32_t addr, uint32_t scale
 
 inline void PpcStorePairPsqFloatStackInline(uint32_t addr, double value)
 {
-    PpcWritePsqStackScalarInline(addr, PpcStorePairPsqFloatBitsPackedInline(PpcBitCastToU64Inline(value)));
+    PpcStorePairPsqFloatFastInline(addr, value);
 }
 
 // float psq_st extracts bits from the original double before any host rounding.
@@ -855,7 +858,14 @@ inline uint64_t PpcScalarPairPsqFloatBitsInline(double scalar)
 
 inline uint64_t PpcScalarPairPsqFloatStoreBytesInline(double scalar)
 {
-    return __builtin_bswap64(PpcScalarPairPsqFloatBitsInline(scalar));
+    const uint64_t lane = __builtin_bswap32(PpcConvertToSingleFTZInline(PpcBitCastToU64Inline(scalar)));
+    return (lane << 32) | lane;
+}
+
+inline void PpcStoreScalarPairPsqFloatToHostInline(uint8_t* host, double scalar)
+{
+    const uint64_t bytes = PpcScalarPairPsqFloatStoreBytesInline(scalar);
+    std::memcpy(host, &bytes, sizeof(bytes));
 }
 
 // Each guest word may fault independently. Keep even a dead load observable.
@@ -943,20 +953,24 @@ inline void PpcStorePairPsqFloatStackFromScalarInline(uint32_t addr, double scal
     PpcWritePsqStackScalarInline(addr, PpcScalarPairPsqFloatBitsInline(scalar));
 }
 
+MKW_PPC_COLD_PRESERVE inline void PpcStorePairPsqFloatStackFromScalarFallback(uint32_t addr, double scalar)
+{
+    PpcStorePairPsqFloatStackFromScalarInline(addr, scalar);
+}
+
 template <int32_t D>
 MKW_PPC_FORCE_INLINE void PpcStorePairPsqFloatStackFromScalarDInline(uint32_t addr, double scalar)
 {
     if (auto* host = MemoryInline::ResolvePsqPairHostD<D>(addr)) [[likely]]
-        return BigEndian::Write64(host, PpcScalarPairPsqFloatBitsInline(scalar));
-    PpcStorePairPsqFloatStackFromScalarInline(addr, scalar);
+        return PpcStoreScalarPairPsqFloatToHostInline(host, scalar);
+    PpcStorePairPsqFloatStackFromScalarFallback(addr, scalar);
 }
 
 inline void PpcStorePairPsqFloatFastFromScalarInline(uint32_t addr, double scalar)
 {
-    const uint64_t bits = PpcScalarPairPsqFloatBitsInline(scalar);
     if (uint8_t* host = PpcTryGetPsqFlatHostInline<8>(addr)) [[likely]]
-        return BigEndian::Write64(host, bits);
-    Memory::Write64(addr, bits);
+        return PpcStoreScalarPairPsqFloatToHostInline(host, scalar);
+    Memory::Write64(addr, PpcScalarPairPsqFloatBitsInline(scalar));
 }
 
 template <typename QuantizedType>

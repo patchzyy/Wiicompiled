@@ -5,6 +5,7 @@
 
 #include "ppc_isa_config.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -33,6 +34,9 @@ inline void PPC_CheckGqrInvariant(uint32_t index, uint32_t expected, uint32_t va
     if (value != expected) [[unlikely]]
         PPC_GqrInvariantViolated(index, expected, value);
 }
+// The same for XER.SO, for every value that goes to XER from outside the carry helpers: stops the
+// program if it has SO set while the translated code assumes SO is always clear.
+extern "C" void PPC_CheckSummaryOverflow(uint32_t xer);
 extern "C" uint32_t PPC_CrSetBit(uint32_t bitIndex, uint32_t value);
 extern "C" uint32_t PPC_CrLogical(uint32_t op, uint32_t bt, uint32_t ba, uint32_t bb);
 extern "C" uint32_t PPC_Mcrf(uint32_t dstField, uint32_t srcField);
@@ -140,4 +144,42 @@ inline int32_t PPC_Divw(int32_t dividend, int32_t divisor)
         return dividend < 0 ? -1 : 0;
 
     return dividend / divisor;
+}
+
+// fdlibm's sqrt finds one result bit per iteration, the high word in one loop and the low word in
+// another. these skip to the last iteration. the names are the ones in e_sqrt.c.
+MKW_PPC_FORCE_INLINE void PpcSqrtHighWordPrefix(
+    uint32_t& ix0, uint32_t& ix1, uint32_t& r, uint32_t& s0, uint32_t& q)
+{
+    if (r != 0x00200000u || (s0 | q) != 0 || ix0 >= 0x00800000u) return;
+
+    const uint64_t ix = (static_cast<uint64_t>(ix0) << 32) | ix1;
+    // the argument has at most 44 bits, so rounding never reaches the next integer
+    const uint64_t root = static_cast<uint64_t>(std::sqrt(static_cast<double>(static_cast<int64_t>(ix >> 11)))) & ~1ull;
+    const uint64_t rest = (ix << 21) - ((root * root) << 32);
+    ix0 = static_cast<uint32_t>(rest >> 32);
+    ix1 = static_cast<uint32_t>(rest);
+    r = 1;
+    s0 = static_cast<uint32_t>(2 * root);
+    q = static_cast<uint32_t>(root);
+}
+
+MKW_PPC_FORCE_INLINE void PpcSqrtLowWordPrefix(
+    uint32_t& ix0, uint32_t& ix1, uint32_t& r, uint32_t& s0, uint32_t& s1, uint32_t& q1, uint32_t q)
+{
+    if (r != 0x80000000u || (s1 | q1) != 0 || s0 != 2 * q || q >> 21 != 1 || (ix1 & 0x007FFFFFu) != 0) return;
+
+    // undo the first loop to get its argument back
+    const uint64_t x = ((static_cast<uint64_t>(q) * q) << 10) + (((static_cast<uint64_t>(ix0) << 32) | ix1) >> 23);
+    uint64_t root = static_cast<uint64_t>(std::sqrt(static_cast<double>(static_cast<int64_t>(x))) * 0x1p26);
+    int64_t rest = static_cast<int64_t>((x << 52) - root * root);
+    if (rest < 0) rest += static_cast<int64_t>(2 * --root + 1); // the host rounded up
+    if (root >> 31 != q || static_cast<uint64_t>(rest) > 2 * root) return;
+
+    ix0 = static_cast<uint32_t>(rest >> 30);
+    ix1 = static_cast<uint32_t>(rest << 2);
+    r = 1;
+    s0 = static_cast<uint32_t>(root >> 30);
+    s1 = static_cast<uint32_t>(root << 2);
+    q1 = static_cast<uint32_t>(root << 1);
 }

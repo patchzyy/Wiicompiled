@@ -54,7 +54,7 @@ constexpr size_t kCapacity = size_t{8} << 20;
 constexpr auto kIdleSpin = std::chrono::microseconds{15};
 // Pause batch between clock reads while idle polling.
 constexpr int kIdleSpinBatch = 128;
-constexpr size_t kFifoFlushBytes = 8 * 1024;
+using detail::kFifoFlushBytes;
 constexpr uint8_t kFifoBurstTag = 0xB0;
 
 constexpr uint64_t kNotWaiting = ~uint64_t{0};
@@ -72,9 +72,6 @@ struct RingState {
     uint64_t published = 0;
     // Bytes up to this position are both free and before the next wrap.
     uint64_t contiguousEnd = kCapacity;
-    // Pending FIFO span in the ring. write stays at its header until FlushFifo.
-    size_t fifoUsed = 0;
-    uint8_t* fifoBytes = nullptr;
     alignas(64) std::atomic<uint64_t> head{0};
     alignas(64) std::atomic<uint64_t> tail{0};
     alignas(64) std::atomic<bool> consumerWaiting{false};
@@ -94,8 +91,9 @@ constexpr uint8_t*& g_ring = detail::g_ringState.ring;
 constexpr uint64_t& g_write = detail::g_ringState.write;
 constexpr uint64_t& g_published = detail::g_ringState.published;
 constexpr uint64_t& g_contiguousEnd = detail::g_ringState.contiguousEnd;
-constexpr size_t& g_fifoUsed = detail::g_ringState.fifoUsed;
-constexpr uint8_t*& g_fifoBytes = detail::g_ringState.fifoBytes;
+// pending FIFO span in the ring. g_write stays at its header until FlushFifo.
+constexpr size_t& g_fifoUsed = detail::g_fifoRecord.used;
+constexpr uint8_t*& g_fifoBytes = detail::g_fifoRecord.bytes;
 constexpr std::atomic<uint64_t>& g_head = detail::g_ringState.head;
 constexpr std::atomic<uint64_t>& g_tail = detail::g_ringState.tail;
 constexpr std::atomic<bool>& g_consumerWaiting = detail::g_ringState.consumerWaiting;
@@ -116,6 +114,7 @@ bool g_testWakeEachRecord = false;
 std::atomic<uint64_t> g_testNotifications{0};
 std::atomic<uint64_t> g_testWaits{0};
 uint64_t g_testHeavyFences = 0;
+uint64_t g_testWakes = 0; // Producer only.
 bool g_testAcknowledgeRecord = false; // Worker only.
 std::atomic<uint64_t> g_testAccountedTail{0};
 void (*g_testBeforeTailRecheck)() = nullptr;
@@ -159,7 +158,13 @@ inline void HeavyFence() {
     g_published = g_write;
     g_head.store(g_write, std::memory_order_seq_cst);
     if (g_consumerWaiting.load(std::memory_order_seq_cst)) {
-        std::lock_guard lock{g_headMutex};
+        // One notify is enough until the worker looks at the head again.
+        g_consumerWaiting.store(false, std::memory_order_relaxed);
+        // Taking the lock keeps the notify from landing between the worker's recheck and its wait.
+        { std::lock_guard lock{g_headMutex}; }
+#if defined(MKW_GX_WORKER_TESTING)
+        ++g_testWakes;
+#endif
         g_headCv.notify_one();
     }
 }
@@ -305,6 +310,8 @@ void WorkerMain() {
                 g_consumerWaiting.store(true, std::memory_order_seq_cst);
                 while (g_head.load(std::memory_order_seq_cst) == tail && !g_stop.load(std::memory_order_acquire)) {
                     g_headCv.wait(lock);
+                    // The producer clears it with each notify, so set it again before rechecking.
+                    g_consumerWaiting.store(true, std::memory_order_seq_cst);
                 }
                 g_consumerWaiting.store(false, std::memory_order_relaxed);
             }
@@ -425,21 +432,17 @@ void* Reserve(size_t payloadSize, void (*run)(void*)) {
     g_write += total;
     return record + kHeaderSize;
 }
-} // namespace detail
 
-void FifoWrite(uint32_t value, uint32_t sizeBytes) {
-    const size_t used = g_fifoUsed;
-    if (used == 0) [[unlikely]] {
-        detail::BeginFifo(0);
+[[gnu::noinline]] void FifoWriteSlow(uint32_t value, uint32_t sizeBytes) {
+    if (g_fifoUsed == 0) {
+        BeginFifo(0);
     }
-    uint8_t* out = g_fifoBytes + used;
-    out[0] = static_cast<uint8_t>(sizeBytes);
-    std::memcpy(out + 1, &value, sizeof(value));
-    g_fifoUsed = used + 1 + sizeof(value);
-    if (g_fifoUsed >= kFifoFlushBytes) [[unlikely]] {
-        detail::FlushFifo();
+    AppendFifoWrite(value, sizeBytes);
+    if (g_fifoUsed >= kFifoFlushBytes) {
+        FlushFifo();
     }
 }
+} // namespace detail
 
 void FifoBurst(const uint8_t* data, uint32_t sizeBytes) {
     const size_t bytes = 1 + sizeof(sizeBytes) + sizeBytes;
@@ -555,6 +558,7 @@ void Abandon() {
     }
     detail::g_beforeNextRecord = nullptr;
     detail::g_active.store(false, std::memory_order_release);
+    g_fifoUsed = 0;
     g_abandon.store(true, std::memory_order_release);
     g_stop.store(true, std::memory_order_release);
     {

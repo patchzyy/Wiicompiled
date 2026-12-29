@@ -79,7 +79,7 @@ internal static class IrRegisterDataFlow
             case IrSetCrField setCr:
                 if (TryRegister(setCr.Left, out var compareLeft)) yield return compareLeft;
                 if (TryRegister(setCr.Right, out var compareRight)) yield return compareRight;
-                yield return "xer";
+                if (!setCr.SummaryOverflowClear) yield return "xer";
                 break;
             case IrJumpTable table:
                 yield return table.Selector;

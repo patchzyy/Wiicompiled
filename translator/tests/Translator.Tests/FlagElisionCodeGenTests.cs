@@ -6,6 +6,7 @@ using Translator.Core.Analysis.Ssa;
 using Translator.Core.CodeGen;
 using Translator.Core.Ir;
 using Translator.Core.Representation;
+using Translator.Core.Translation;
 using Xunit;
 
 namespace Translator.Tests;
@@ -1049,6 +1050,53 @@ public class FlagElisionCodeGenTests
         var dispatch = code.IndexOf("InvokeIndirectJump(", StringComparison.Ordinal);
         Assert.True(taken >= 0 && dispatch > taken, code);
         Assert.Contains("SetCRResident(cr, xer, 0, static_cast<int32_t>(r3) < static_cast<int32_t>(0) ? 8u : 4u);", code);
+    }
+
+    [Fact]
+    public void ComparesWithoutSummaryOverflowNeedNoXer()
+    {
+        // cr0 is live on both edges of the first compare, so its fused branch packs the field
+        var function = new IrFunction("compare_without_so", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrBranch("beq", "taken", "fallthrough", "cr0")
+            }),
+            new IrBasicBlock("taken", new IrInstruction[] { new IrReturn(null) }),
+            new IrBasicBlock("fallthrough", new IrInstruction[]
+            {
+                new IrSetCrField(1, IrValue.Register("r4"), IrValue.Register("r5"), true),
+                new IrReturn(null)
+            })
+        });
+        Assert.Contains("ctx->xer", Emit(function), StringComparison.Ordinal);
+
+        var code = Emit(SummaryOverflowInvariant.Apply(function));
+
+        Assert.DoesNotContain("ctx->xer", code, StringComparison.Ordinal);
+        Assert.Contains("SetCRResident(cr, 0u, 0, 2u);", code, StringComparison.Ordinal);
+        Assert.Contains("SetCRResident(cr, 0u, 1, static_cast<uint32_t>(r4), static_cast<uint32_t>(r5));", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CarryStillUsesXerWithoutSummaryOverflow()
+    {
+        var function = new IrFunction("carry_without_so", "entry", new[]
+        {
+            new IrBasicBlock("entry", new IrInstruction[]
+            {
+                new IrCall("xer", "PPC_UpdateCarryAdd", new[] { IrValue.Register("r3"), IrValue.Imm(1), IrValue.Imm(0) }),
+                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                new IrReturn(null)
+            })
+        });
+
+        var code = Emit(SummaryOverflowInvariant.Apply(function));
+
+        Assert.Contains("xer = ctx->xer;", code, StringComparison.Ordinal);
+        Assert.Contains("ctx->xer = xer;", code, StringComparison.Ordinal);
+        Assert.Contains("SetCRResident(cr, 0u, 0,", code, StringComparison.Ordinal);
     }
 
     [Fact]
