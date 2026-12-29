@@ -8,6 +8,7 @@
 #include "hle_stubs.h"
 #include "isa/big_endian.h"
 #include "dvd_read.h"
+#include "disc_reader.h"
 #include "hle/dvd_stream_cache.h"
 #include "hle/runtime_parse_helpers.h"
 #include "memory.h"
@@ -96,6 +97,7 @@ struct FstFileEntry {
 
 // Global State
 static std::vector<DVDFileEntry> g_fileEntries;
+static Dvd::DiscReader g_discReader;
 #ifdef _WIN32
 static DvdReadContract::StreamCache g_streamCache;
 #endif
@@ -140,7 +142,7 @@ template <typename Copy>
 static bool ReadHostRange(const DVDFileEntry& entry, uint32_t offset, uint32_t length,
                           DvdReadContract::HostReadFailure& failure, Copy copy) {
 #ifdef _WIN32
-    if (entry.discStream) {
+    if (entry.discStream && !entry.hostPath.empty()) {
         if (auto view = g_streamCache.Read(entry.hostPath, entry.size, offset, length)) {
             copy(view.get());
             return true;
@@ -148,9 +150,10 @@ static bool ReadHostRange(const DVDFileEntry& entry, uint32_t offset, uint32_t l
     }
 #endif
     std::vector<uint8_t> bytes;
-    if (!DvdReadContract::ReadExact(entry.hostPath, offset, length, bytes, failure)) {
-        return false;
-    }
+    const bool ok = entry.hostPath.empty()
+        ? Dvd::ReadImageRange(g_discReader, entry.discOffsetWords, entry.size, offset, length, bytes, failure)
+        : DvdReadContract::ReadExact(entry.hostPath, offset, length, bytes, failure);
+    if (!ok) return false;
     copy(bytes.data());
     return true;
 }
@@ -792,6 +795,7 @@ extern "C" const char* DVDResolveHostPathForTest(const char* dvdPath)
         return nullptr;
     }
 
+    if (g_fileEntries[it->second].hostPath.empty()) return nullptr;
     resolved = HostPathText(g_fileEntries[it->second].hostPath);
     return resolved.c_str();
 }
@@ -834,8 +838,18 @@ void Dvd::EnsureDiscIndex()
 
     const fs::path& rootPath = GetDvdRoot();
     
-    // Map "<dvd_root>/files" -> "/"
-    ScanDirectory(rootPath / "files", "/");
+    if (fs::exists(rootPath / "disc-image.path")) {
+        LoadFstIndex();
+        if (g_fstFiles.empty() || !g_discReader.Open(HostPathText(rootPath).c_str())) {
+            FailDvd("disc_image", "Cannot read the original game file",
+                    "Locate the matching image in WiiWizard or extract the game files in Settings.");
+        }
+        // an empty host path reads the original extent. overlays still register real files last.
+        for (const auto& file : g_fstFiles)
+            RegisterFileEntry(file.dvdPath, {}, static_cast<uint32_t>(file.end - file.start));
+    } else {
+        ScanDirectory(rootPath / "files", "/");
+    }
 
     // Map "<dvd_root>/sys" -> "/sys/" (e.g. main.dol, bi2.bin)
     ScanDirectory(rootPath / "sys", "/sys/");

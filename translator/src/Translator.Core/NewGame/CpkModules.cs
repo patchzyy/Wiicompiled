@@ -11,6 +11,18 @@ public static class CpkModules
         try
         {
             using var file = TrackedFs.OpenRead(path);
+            return Read(file);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
+    }
+
+    public static IEnumerable<(string Name, byte[] Data)> Read(Stream file)
+    {
+        try
+        {
             var header = new Utf(file, 0, "CPK "u8);
             var offset = header.Number("TocOffset");
             var toc = new Utf(file, offset, "TOC "u8);
@@ -52,7 +64,7 @@ public static class CpkModules
             }
             return modules;
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentOutOfRangeException or OverflowException)
+        catch (Exception ex) when (ex is EndOfStreamException or InvalidDataException or ArgumentOutOfRangeException or OverflowException)
         {
             // optional archives can use encrypted tables or a different index format
             return [];
