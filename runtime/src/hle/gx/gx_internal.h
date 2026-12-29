@@ -268,6 +268,8 @@ struct HleGxState {
     uint64_t fifoPendingDrawGeneration = 0;
     uint32_t fifoDirectBytesRemaining = 0;
     uint32_t fifoDirectVertexSize = 0;
+    // The particle that the game is about to draw, for frame interpolation (gx_particles.cpp). 0 for none.
+    uint32_t particle = 0;
 
     void ResetVertex();
     void InvalidateVtxLayoutHash() noexcept {
@@ -309,6 +311,10 @@ inline bool IsDisplayListActive() noexcept { return g_dlRecordState.active; }
 void BeginDisplayListRecording(uint32_t listAddr, uint32_t sizeBytes);
 // Flushes the shadow cursor/count back into guest memory and stops recording.
 void EndDisplayListRecording();
+
+// The model that has its position matrices at `address`, or 0 (gx_models.cpp). For frame interpolation, on the game
+// thread.
+uint32_t ModelOfMatrices(uint32_t address);
 
 // --- Helper Functions ---
 void WriteDisplayListData(uint32_t val, uint32_t sizeBytes);
