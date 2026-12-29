@@ -10,6 +10,7 @@
 #include "platform/host_platform.h"
 #include "runtime_log.h"
 #include "perf_stats.h"
+#include "frame_pace.h"
 #include "late_tick_start.h"
 
 #include <dolphin/vi.h>
@@ -549,6 +550,13 @@ uint32_t CurrentGuestThread() {
     return Fiber::GuestFiberManager::IsInitialized() ? Fiber::GuestFiberManager::GetCurrentGuestThread() : 0;
 }
 
+// Retraces to spread the pictures of the frame just sealed over. Only those DLSS generates can wait that long.
+uint32_t RetracesToSpreadOver(uint32_t retracesElapsed) {
+    static FramePace s_pace;
+    const uint32_t retraces = s_pace.RetracesToSpreadOver(retracesElapsed);
+    return aurora_get_dlss_expected_generated_frames() != 0 ? retraces : 1;
+}
+
 // Starts the next tick late enough that its controller read lands shortly before the retrace the
 // game will wait for. `retracesElapsed` describes the frame just sealed.
 void HoldForLateTickStart(uint32_t retracesElapsed) {
@@ -656,7 +664,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
             anchorNanos = s_lastPresentAnchorNanos + intervalNanos;
         }
         s_lastPresentAnchorNanos = anchorNanos;
-        aurora_set_present_schedule(anchorNanos, intervalNanos);
+        aurora_set_present_schedule(anchorNanos, intervalNanos * RetracesToSpreadOver(retracesElapsed));
     } else {
         // Retrace-context presents (VI black, boot) have no display period of
         // their own to subdivide; present as soon as the frame is ready. The

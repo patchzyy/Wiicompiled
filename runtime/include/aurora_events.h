@@ -10,6 +10,7 @@
 
 #include <aurora/aurora.h>
 #include <aurora/event.h>
+#include <aurora/gfx.h>
 #include <dolphin/gx/GXAurora.h>
 
 #include <cstdlib>
@@ -58,6 +59,20 @@ inline void Flush(bool force = false) {
 }
 } // namespace WindowPlacementPersistence
 
+// Ends the process without running any more of its own code. With DLSS in use the exit code of NVIDIA's libraries is left
+// out as well: it runs after the other threads have been ended, wherever they were, and could turn a normal exit into a
+// crash.
+[[noreturn]] inline void EndProcessAtOnce(int code) noexcept {
+#if defined(_WIN32)
+    if (aurora_exit_needs_termination()) {
+        ::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(code));
+    }
+    ::ExitProcess(static_cast<UINT>(code));
+#else
+    std::_Exit(code);
+#endif
+}
+
 // The close event can be consumed while execution is inside a guest fiber
 // (for example, OSSleepThread).  Running normal C++/CRT shutdown from that
 // fiber re-enters runtime teardown and can fault while the fiber machinery is
@@ -76,11 +91,7 @@ inline void PrepareForAuroraWindowClose() noexcept {
 
 [[noreturn]] inline void ExitForAuroraWindowClose() noexcept {
     PrepareForAuroraWindowClose();
-#if defined(_WIN32)
-    ::ExitProcess(0);
-#else
-    std::_Exit(EXIT_SUCCESS);
-#endif
+    EndProcessAtOnce(EXIT_SUCCESS);
 }
 
 // Update cached Aurora window/framebuffer dimensions based on pending events.
