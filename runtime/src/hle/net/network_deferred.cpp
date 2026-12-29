@@ -150,6 +150,7 @@ struct DeferredNetworkStore {
     std::mutex completedMutex;
     std::deque<DeferredDnsCompletion> completed;
     std::atomic<bool> hasCompletedDns{false};
+    std::atomic<size_t> inFlightDns{0};
     // Pending polls are submitted and probed only by the emulation scheduler
     // thread, so unlike DNS worker completions they need no cross-thread lock.
     std::vector<DeferredPollWork> pendingPolls;
@@ -177,7 +178,6 @@ static DeferredNetworkStore& GetDeferredNetworkStore() {
         auto* s = new DeferredNetworkStore();
 #ifdef _WIN32
         s->socketEvents.fill(WSA_INVALID_EVENT);
-        s->wakeEvent = WSACreateEvent();
 #else
         int fds[2] = {-1, -1};
         if (pipe(fds) == 0) {
@@ -194,10 +194,23 @@ static DeferredNetworkStore& GetDeferredNetworkStore() {
     return *store;
 }
 
+#ifdef _WIN32
+static bool EnsureWakeEvent(DeferredNetworkStore& store) {
+    if (store.wakeEvent != WSA_INVALID_EVENT) {
+        return true;
+    }
+    if (!EnsureSocketRuntime()) {
+        return false;
+    }
+    store.wakeEvent = WSACreateEvent();
+    return store.wakeEvent != WSA_INVALID_EVENT;
+}
+#endif
+
 static void SignalDeferredWake(DeferredNetworkStore& store) {
     store.hasCompletedDns.store(true, std::memory_order_release);
 #ifdef _WIN32
-    if (store.wakeEvent != WSA_INVALID_EVENT) WSASetEvent(store.wakeEvent);
+    if (EnsureWakeEvent(store)) WSASetEvent(store.wakeEvent);
 #else
     if (store.wakePipe[1] >= 0) {
         const uint8_t byte = 1;
@@ -218,41 +231,79 @@ static void DrainDeferredWake(DeferredNetworkStore& store) {
 #endif
 }
 
+struct DnsCacheKey {
+    DeferredDnsKind kind = DeferredDnsKind::GetHostByName;
+    std::string host;
+    bool hasHints = false;
+    int hintFlags = 0;
+    int hintFamily = AF_UNSPEC;
+    int hintSockType = 0;
+    int hintProtocol = 0;
+    bool operator==(const DnsCacheKey&) const = default;
+};
+
+struct DnsCacheKeyHash {
+    size_t operator()(const DnsCacheKey& k) const noexcept {
+        size_t h = std::hash<std::string>{}(k.host);
+        auto mix = [&h](size_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+        mix(static_cast<size_t>(k.kind));
+        mix(k.hasHints ? 1u : 0u);
+        mix(static_cast<size_t>(k.hintFlags));
+        mix(static_cast<size_t>(k.hintFamily));
+        mix(static_cast<size_t>(k.hintSockType));
+        mix(static_cast<size_t>(k.hintProtocol));
+        return h;
+    }
+};
+
 struct DnsCacheEntry {
     std::vector<DeferredDnsAddress> addresses;
     std::chrono::steady_clock::time_point expiresAt;
 };
 struct DnsCacheState {
     std::mutex mutex;
-    std::unordered_map<std::string, DnsCacheEntry> byHost;
+    std::unordered_map<DnsCacheKey, DnsCacheEntry, DnsCacheKeyHash> byKey;
 };
 static DnsCacheState& GetDnsCache() {
     static auto* cache = new DnsCacheState();
     return *cache;
 }
 
-static void StoreDnsCache(const std::string& host, const std::vector<DeferredDnsAddress>& addresses) {
-    if (host.empty() || addresses.empty()) return;
-    const auto now = std::chrono::steady_clock::now();
-    const std::string key = RuntimeHle::Lower(host);
-    auto& cache = GetDnsCache();
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    if (cache.byHost.size() >= 128 && !cache.byHost.count(key)) {
-        std::erase_if(cache.byHost, [&](const auto& kv) { return kv.second.expiresAt <= now; });
-        if (cache.byHost.size() >= 128) cache.byHost.erase(cache.byHost.begin());
-    }
-    cache.byHost[key] = {addresses, now + std::chrono::seconds(180)};
+static DnsCacheKey MakeDnsCacheKey(const DeferredDnsWork& work) {
+    return {
+        work.kind,
+        RuntimeHle::Lower(work.node),
+        work.kind == DeferredDnsKind::GetAddrInfo && work.hasHints,
+        work.kind == DeferredDnsKind::GetAddrInfo ? work.hintFlags : 0,
+        work.kind == DeferredDnsKind::GetAddrInfo ? work.hintFamily : AF_UNSPEC,
+        work.kind == DeferredDnsKind::GetAddrInfo ? work.hintSockType : 0,
+        work.kind == DeferredDnsKind::GetAddrInfo ? work.hintProtocol : 0,
+    };
 }
 
-static bool LookupDnsCache(const std::string& host, std::vector<DeferredDnsAddress>& out) {
-    if (host.empty()) return false;
+static void StoreDnsCache(const DeferredDnsWork& work, const std::vector<DeferredDnsAddress>& addresses) {
+    if (work.node.empty() || !work.service.empty() || addresses.empty()) return;
     const auto now = std::chrono::steady_clock::now();
+    DnsCacheKey key = MakeDnsCacheKey(work);
     auto& cache = GetDnsCache();
     std::lock_guard<std::mutex> lock(cache.mutex);
-    const auto it = cache.byHost.find(RuntimeHle::Lower(host));
-    if (it == cache.byHost.end()) return false;
+    if (cache.byKey.size() >= 128 && !cache.byKey.count(key)) {
+        std::erase_if(cache.byKey, [&](const auto& kv) { return kv.second.expiresAt <= now; });
+        if (cache.byKey.size() >= 128) cache.byKey.erase(cache.byKey.begin());
+    }
+    cache.byKey[std::move(key)] = {addresses, now + std::chrono::seconds(180)};
+}
+
+static bool LookupDnsCache(const DeferredDnsWork& work, std::vector<DeferredDnsAddress>& out) {
+    if (work.node.empty() || !work.service.empty()) return false;
+    const auto now = std::chrono::steady_clock::now();
+    const DnsCacheKey key = MakeDnsCacheKey(work);
+    auto& cache = GetDnsCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    const auto it = cache.byKey.find(key);
+    if (it == cache.byKey.end()) return false;
     if (it->second.expiresAt <= now) {
-        cache.byHost.erase(it);
+        cache.byKey.erase(it);
         return false;
     }
     out = it->second.addresses;
@@ -275,6 +326,14 @@ void AbortPendingDeferredConnects(uint32_t wiiFd, int32_t result) {
 void AbortPendingDeferredReceives(uint32_t wiiFd, int32_t result) {
     for (DeferredReceiveWork& work : GetDeferredNetworkStore().pendingReceives) {
         if (work.wiiFd == wiiFd && !work.initialResult) {
+            work.initialResult = result;
+        }
+    }
+}
+
+void AbortPendingDeferredReceivesForDevice(uint32_t deviceFd, int32_t result) {
+    for (DeferredReceiveWork& work : GetDeferredNetworkStore().pendingReceives) {
+        if (work.deviceFd == deviceFd && !work.initialResult) {
             work.initialResult = result;
         }
     }
@@ -319,6 +378,7 @@ static void QueueDeferredDnsCompletion(DeferredDnsCompletion completion) {
         std::lock_guard<std::mutex> lock(store.completedMutex);
         store.completed.push_back(std::move(completion));
     }
+    store.inFlightDns.fetch_sub(1, std::memory_order_release);
     SignalDeferredWake(store);
 }
 
@@ -386,7 +446,7 @@ static DeferredDnsCompletion ResolveDeferredDns(DeferredDnsWork work) {
     freeaddrinfo(nativeResults);
     if (!completion.addresses.empty() && completion.work.service.empty() &&
         !completion.work.node.empty()) {
-        StoreDnsCache(completion.work.node, completion.addresses);
+        StoreDnsCache(completion.work, completion.addresses);
     }
     completion.result = completion.addresses.empty()
         ? DeferredDnsFailureResult(completion.work.kind)
@@ -395,6 +455,8 @@ static DeferredDnsCompletion ResolveDeferredDns(DeferredDnsWork work) {
 }
 
 static bool LaunchDeferredDns(DeferredDnsWork work) {
+    DeferredNetworkStore& store = GetDeferredNetworkStore();
+    store.inFlightDns.fetch_add(1, std::memory_order_acq_rel);
     std::unique_ptr<std::thread> worker;
     try {
         worker = std::make_unique<std::thread>([work = std::move(work)]() mutable {
@@ -414,16 +476,19 @@ static bool LaunchDeferredDns(DeferredDnsWork work) {
                     try {
                         QueueDeferredDnsCompletion(std::move(failure));
                     } catch (const std::exception& queueError) {
+                        GetDeferredNetworkStore().inFlightDns.fetch_sub(1, std::memory_order_release);
                         RT_LOGF(RT_TAG_NET,
                                      "failed to queue deferred DNS failure: %s\n",
                                      queueError.what());
                     } catch (...) {
+                        GetDeferredNetworkStore().inFlightDns.fetch_sub(1, std::memory_order_release);
                         RT_LOGF(RT_TAG_NET,
                                      "failed to queue deferred DNS failure\n");
                     }
                 });
         });
     } catch (const std::exception&) {
+        store.inFlightDns.fetch_sub(1, std::memory_order_release);
         return false;
     }
 
@@ -948,20 +1013,8 @@ static DeferredStartOutcome StartDnsDeferred(DeferredDnsPreparation prepared,
                                              InitializeRoute initializeRoute) {
     if (prepared.State() == NetworkDeferredContract::PreparationState::Ready) {
         DeferredDnsWork work = std::move(prepared).TakeWork();
-        const bool cacheable = !work.node.empty() &&
-            (work.kind != DeferredDnsKind::GetAddrInfo ||
-             (work.service.empty() &&
-              (!work.hasHints || work.hintFamily == AF_UNSPEC || work.hintFamily == AF_INET)));
         std::vector<DeferredDnsAddress> cached;
-        if (cacheable && LookupDnsCache(work.node, cached)) {
-            if (work.kind == DeferredDnsKind::GetAddrInfo) {
-                const int sockType = work.hasHints && work.hintSockType != 0 ? work.hintSockType : SOCK_STREAM;
-                for (auto& a : cached) {
-                    a.sockType = sockType;
-                    a.protocol = work.hasHints ? work.hintProtocol : 0;
-                    a.flags = work.hasHints ? work.hintFlags : 0;
-                }
-            }
+        if (LookupDnsCache(work, cached)) {
             int32_t result = 0;
             try {
                 result = ApplyDeferredDnsCompletion({std::move(work), 0, std::move(cached)});
@@ -1354,6 +1407,7 @@ bool Network_HLE_ProcessCompletions(CpuContext* cpu) {
 bool Network_HLE_HasPendingDeferredWork() {
     DeferredNetworkStore& store = GetDeferredNetworkStore();
     return store.hasCompletedDns.load(std::memory_order_acquire) ||
+           store.inFlightDns.load(std::memory_order_acquire) != 0 ||
            !store.pendingPolls.empty() || !store.pendingConnects.empty() ||
            !store.pendingReceives.empty();
 }
@@ -1406,7 +1460,7 @@ int Network_HLE_WaitForActivity(int timeoutUs) {
     std::array<WSAEVENT, kWiiSocketMax + 1> events{};
     std::array<uint32_t, kWiiSocketMax + 1> slots{};
     DWORD n = 0;
-    if (store.wakeEvent != WSA_INVALID_EVENT) { events[n] = store.wakeEvent; slots[n++] = UINT32_MAX; }
+    if (EnsureWakeEvent(store)) { events[n] = store.wakeEvent; slots[n++] = UINT32_MAX; }
     for (uint32_t i = 0; i < static_cast<uint32_t>(kWiiSocketMax); ++i) {
         if (masks[i] == 0) continue;
         WiiSocket& s = g_sockets[i];

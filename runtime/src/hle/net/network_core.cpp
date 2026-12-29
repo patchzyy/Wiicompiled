@@ -30,9 +30,20 @@ void ZeroMemoryRange(uint32_t addr, uint32_t size) {
         return;
     }
     if (Memory::Contains(addr, size)) {
-        if (uint8_t* out = Memory::GetPointer(addr, size)) {
-            std::memset(out, 0, size);
-            return;
+        const uint32_t firstPage = addr >> RecompMod::kExecutableWriteGuardPageShift;
+        const uint32_t lastPage = (addr + size - 1u) >> RecompMod::kExecutableWriteGuardPageShift;
+        bool touchesExec = false;
+        for (uint32_t page = firstPage; page <= lastPage; ++page) {
+            if (RecompMod::g_executableWriteGuardPages[page].load(std::memory_order_relaxed) != 0) {
+                touchesExec = true;
+                break;
+            }
+        }
+        if (!touchesExec) {
+            if (uint8_t* out = Memory::GetPointer(addr, size)) {
+                std::memset(out, 0, size);
+                return;
+            }
         }
     }
     for (uint32_t i = 0; i < size; ++i) {
@@ -746,8 +757,12 @@ extern "C" bool Network_HLE_IsFd(uint32_t fd) {
 }
 
 extern "C" int32_t Network_HLE_Close(uint32_t fd) {
-    if (!GetDeviceKind(fd)) {
+    const auto kind = GetDeviceKind(fd);
+    if (!kind) {
         return -101;
+    }
+    if (*kind == DeviceKind::IpTop) {
+        AbortPendingDeferredReceivesForDevice(fd, -SO_ENOTCONN);
     }
     RemoveDevice(fd);
     return 0;

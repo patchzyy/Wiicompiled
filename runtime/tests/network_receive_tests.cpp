@@ -178,6 +178,8 @@ void CopyToGuest(uint32_t address, const void* data, uint32_t size) {
     std::memcpy(Memory::GetPointer(address, size), data, size);
 }
 bool ValidatePollRequest(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t&) { return false; }
+void CopyPollDescriptorsInto(uint32_t, uint32_t, NetworkPollContract::CopiedDescriptor*) {}
+void WritePollResultsFrom(uint32_t, const NetworkPollContract::CopiedDescriptor*, size_t) {}
 std::vector<NetworkPollContract::CopiedDescriptor> CopyPollDescriptors(uint32_t, uint32_t) { return {}; }
 void WritePollResults(uint32_t, const std::vector<NetworkPollContract::CopiedDescriptor>&) {}
 bool CopiedPollSocketIsStillValid(const NetworkPollContract::CopiedDescriptor&) { return false; }

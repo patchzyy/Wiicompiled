@@ -920,7 +920,12 @@ int32_t HandleSslIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const std
         ssl.native = socket->native;
         ssl.plaintextWfc = false;
         socket->nonblocking = false;
-        SetSocketNonBlocking(*socket, false);
+        if (!SetSocketNonBlocking(*socket, false)) {
+            WriteSslReturn(in, SSL_ERR_SYSCALL);
+            NetFail("SSL_CONNECT host=%s failed to restore blocking mode host=%d",
+                    ssl.hostname.c_str(), NativeLastError());
+            return 0;
+        }
         if (IsRetroPlaintextSslHost(ssl.hostname) && socket->peerPort == 443) {
             const int32_t reroute = ReconnectWiiSocket(*socket, 80);
             if (reroute != 0) {

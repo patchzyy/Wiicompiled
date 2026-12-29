@@ -155,6 +155,7 @@ extern int32_t g_lastSocketError;
 // the deferred store it walks.
 void AbortPendingDeferredConnects(uint32_t wiiFd, int32_t result);
 void AbortPendingDeferredReceives(uint32_t wiiFd, int32_t result);
+void AbortPendingDeferredReceivesForDevice(uint32_t deviceFd, int32_t result);
 
 enum class NasSslWriteAction {
     PassThrough,
@@ -224,6 +225,15 @@ bool WaitForReadable(NativeSocket socket, int timeoutMs);
 void CloseNativeSocket(NativeSocket socket);
 bool SetNonBlocking(NativeSocket socket, bool enabled);
 inline bool SetSocketNonBlocking(WiiSocket& socket, bool enabled) {
+#ifdef _WIN32
+    if (!enabled && socket.eventSelected) {
+        if (WSAEventSelect(socket.native, nullptr, 0) != 0) {
+            return false;
+        }
+        socket.eventSelected = false;
+        socket.eventMask = 0;
+    }
+#endif
     if (!SetNonBlocking(socket.native, enabled)) {
         return false;
     }
