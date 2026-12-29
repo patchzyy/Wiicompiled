@@ -171,9 +171,9 @@ void SleepPreciselyUntil(Clock::time_point deadline, bool finishWithSpin = false
     if (now >= deadline) {
         return;
     }
+#if defined(_WIN32)
     const auto timerDeadline =
         finishWithSpin && deadline - now > spinWindow ? deadline - spinWindow : deadline;
-#if defined(_WIN32)
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
@@ -199,7 +199,6 @@ void SleepPreciselyUntil(Clock::time_point deadline, bool finishWithSpin = false
             }
         }
     }
-#endif
     if (!finishWithSpin) {
         std::this_thread::sleep_until(deadline);
         return;
@@ -211,10 +210,13 @@ void SleepPreciselyUntil(Clock::time_point deadline, bool finishWithSpin = false
     // host thread here: a scheduler quantum is larger than the remaining
     // budget and would recreate the 17-18 ms sawtooth this path removes.
     while (Clock::now() < deadline) {
-#if defined(_WIN32)
         YieldProcessor();
-#endif
     }
+#else
+    (void)finishWithSpin;
+    (void)spinWindow;
+    std::this_thread::sleep_until(deadline);
+#endif
 }
 
 void ViSetR3(CpuContext* ctx, uint32_t value)
