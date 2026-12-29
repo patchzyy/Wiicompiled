@@ -4,6 +4,7 @@
 #include "game_info.h"
 #include "hle/dvd_contract.h"
 #include "hle/runtime_parse_helpers.h"
+#include "hle/storage/es_view.h"
 #include "isa/big_endian.h"
 #include "runtime_config.h"
 
@@ -13,17 +14,22 @@
 
 namespace {
 
-// empty when the file is missing or too short.
-std::string ReadDiscBytes(const char* file, std::streamoff offset, size_t size) {
-    std::ifstream input(RuntimeConfigFile::ResolvedDvdRoot() / file, std::ios::binary);
-    std::string bytes(size, '\0');
-    if (!input.seekg(offset).read(bytes.data(), static_cast<std::streamsize>(size))) {
+std::string ReadDiscTitle() {
+    const auto root = RuntimeConfigFile::ResolvedDvdRoot();
+    if (root.empty()) {
         return {};
     }
-    return bytes;
+    std::ifstream input(root / "sys/boot.bin", std::ios::binary);
+    char title[0x60 + 1]{};
+    input.seekg(0x20).read(title, sizeof(title) - 1);
+    if (input.bad() || input.gcount() == 0) {
+        return {};
+    }
+    return title;
 }
 
-std::vector<uint8_t> ReadMetadata(const char* name, uint32_t minSize, uint32_t maxSize) {
+template <typename Validate>
+std::vector<uint8_t> ReadMetadata(const char* name, uint32_t minSize, uint32_t maxSize, Validate validate) {
     const auto root = RuntimeConfigFile::ResolvedDvdRoot();
     if (root.empty()) {
         return {};
@@ -36,7 +42,7 @@ std::vector<uint8_t> ReadMetadata(const char* name, uint32_t minSize, uint32_t m
         }
         std::vector<uint8_t> bytes;
         DvdReadContract::HostReadFailure failure;
-        if (DvdReadContract::ReadExact(path, 0, static_cast<uint32_t>(size), bytes, failure)) {
+        if (DvdReadContract::ReadExact(path, 0, static_cast<uint32_t>(size), bytes, failure) && validate(bytes)) {
             return bytes;
         }
     }
@@ -51,7 +57,7 @@ std::string Title() {
     if (g_gameHooks.title) {
         return g_gameHooks.title;
     }
-    const std::string title = ReadDiscBytes("sys/boot.bin", 0x20, 0x40).c_str();
+    const std::string title = ReadDiscTitle();
     // japanese discs may use shift-jis here
     const bool printable = std::all_of(title.begin(), title.end(), [](char c) { return c >= 0x20 && c < 0x7F; });
     return title.empty() || !printable ? kGame.id : title;
@@ -59,18 +65,24 @@ std::string Title() {
 
 std::span<const uint8_t> Tmd() {
     // a signed header followed by up to 65535 content records
-    static const auto tmd = ReadMetadata("tmd.bin", 0x18c, 0x1e4 + 0xffff * 0x24);
+    static const auto tmd = ReadMetadata("tmd.bin", 0x1e4, 0x1e4 + 0xffff * 0x24, [](const auto& bytes) {
+        return EsMetadata::TmdView::Parse(bytes.data(), bytes.size()).has_value();
+    });
     return tmd;
 }
 
 std::span<const uint8_t> Ticket() {
-    static const auto ticket = ReadMetadata("ticket.bin", 0x2a4, 0x2a4);
+    static const auto ticket = ReadMetadata("ticket.bin", 0x2a4, 0x2a4, [](const auto& bytes) {
+        // the fixed-size disc ticket has no room for a version 1 extension
+        const auto type = BigEndian::Read32(bytes.data());
+        return type >= 0x10000 && type <= 0x10002 && bytes[0x1bc] == 0;
+    });
     return ticket;
 }
 
 uint64_t TitleId() {
     const auto tmd = Tmd();
-    if (tmd.size() >= 0x194) {
+    if (!tmd.empty()) {
         const uint32_t high = BigEndian::Read32(tmd.data() + 0x18c);
         const uint32_t low = BigEndian::Read32(tmd.data() + 0x190);
         if (high && low) {

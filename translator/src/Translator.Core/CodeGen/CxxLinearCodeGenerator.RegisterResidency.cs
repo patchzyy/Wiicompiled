@@ -622,12 +622,9 @@ public sealed partial class CxxLinearCodeGenerator
             uint.MaxValue, uint.MaxValue, true, true,
             FlushesXer: true, ReloadsXer: true);
 
-        /// <summary>
-        /// Fast arm of a state-free call site (explicit-state ABI, locals carry args/results) still flushes r1 and XER unconditionally, since a guest gather-pipe store can trigger GX HLE mid-call servicing a VI retrace or OS alarm whose handlers read them architecturally.
-        /// Flush-only; the slow arm (<c>InvokeDirectCpu</c>) keeps a full <see cref="Full"/> pair.
-        /// </summary>
+        // gather pipe stores can service interrupts even on the fast path.
         public static ResidencyBoundarySync StateFreeResidentOuter { get; } = new(
-            FlushGprMask: 1u << 1,
+            FlushGprMask: InterruptGprMask,
             FlushFprMask: 0u,
             FlushesCr: false,
             FlushesCtr: false,
@@ -667,30 +664,35 @@ public sealed partial class CxxLinearCodeGenerator
         /// <see cref="Translator.Core.Analysis.GuestHelperEffectCatalog"/>. Explicit argument/destination registers
         /// need no sync; unknown helpers catalog as complete boundaries and arrive as full masks; a pure helper is empty.
         /// </summary>
-        public static ResidencyBoundarySync FromHelperEffect(Translator.Core.Analysis.GuestHelperEffect effect) => new(
-            FlushGprMask: effect.GprReadMask | effect.GprWriteMask,
-            FlushFprMask: effect.FprReadMask | effect.FprWriteMask,
-            FlushesCr: (effect.CrReadMask | effect.CrWriteMask) != 0,
-            FlushesCtr: effect.ReadsCtr || effect.WritesCtr,
-            ReloadGprMask: effect.GprWriteMask,
-            ReloadFprMask: effect.FprWriteMask,
-            ReloadsCr: effect.CrWriteMask != 0,
-            ReloadsCtr: effect.WritesCtr,
-            FlushesXer: effect.ReadsXer || effect.WritesXer,
-            ReloadsXer: effect.WritesXer);
+        public static ResidencyBoundarySync FromHelperEffect(GuestHelperEffect effect)
+        {
+            var invokesGuest = (effect.BoundaryFlags & GuestCallBoundaryFlags.InvokesGuestCode) != 0;
+            return new ResidencyBoundarySync(
+                FlushGprMask: effect.GprReadMask | effect.GprWriteMask | (invokesGuest ? InterruptGprMask : 0u),
+                FlushFprMask: effect.FprReadMask | effect.FprWriteMask,
+                FlushesCr: (effect.CrReadMask | effect.CrWriteMask) != 0,
+                FlushesCtr: effect.ReadsCtr || effect.WritesCtr,
+                ReloadGprMask: effect.GprWriteMask,
+                ReloadFprMask: effect.FprWriteMask,
+                ReloadsCr: effect.CrWriteMask != 0,
+                ReloadsCtr: effect.WritesCtr,
+                FlushesXer: effect.ReadsXer || effect.WritesXer || invokesGuest,
+                ReloadsXer: effect.WritesXer);
+        }
 
-        /// <summary>
-        /// r1 flushes unconditionally: typed native stubs derive their contract from a host signature and can't see the body re-enter guest code via HLE interrupt delivery, whose callback chains build frames from <c>ctx-&gt;gpr[1]</c>.
-        /// A stale r1 once let such a callback overwrite a live frame's save area (return address landed in nw4r::ef's saved r29 at postVRetrace, 0x80210050, as a wild read). Flush-only; caller keeps its stack pointer.
-        /// </summary>
+        // interrupt callbacks inherit the stack pointer and both small data bases from the context.
         private const uint StackPointerFlushMask = 1u << 1;
+        private const uint InterruptGprMask = StackPointerFlushMask | (1u << 2) | (1u << 13);
+
+        private static uint CallbackInputs(GuestAbiContract contract) =>
+            contract.IsCallbackFreeLeaf ? StackPointerFlushMask : InterruptGprMask;
 
         public static ResidencyBoundarySync FromCalleeContract(GuestAbiContract contract)
         {
             if (contract.HasFullSynchronizationFence) return Full;
             return new ResidencyBoundarySync(
                 FlushGprMask: contract.GprReadBeforeWriteMask | contract.GprPossibleWriteMask |
-                              StackPointerFlushMask,
+                              CallbackInputs(contract),
                 FlushFprMask: contract.FprReadBeforeWriteMask | contract.FprPossibleWriteMask,
                 // The contract tracks CR per field while the local is the whole
                 // packed register, so any intersecting field forces the sync.
@@ -712,20 +714,20 @@ public sealed partial class CxxLinearCodeGenerator
         /// flushed: its local stays stale but is overwritten before anything looks at it. A live GPR or CTR
         /// the callee overwrites on every path skips the flush that only guarded its no-write path. Only
         /// a proven full-width write can do the same for an FPR, since scalar writes can retain PS1.
-        /// r1 and XER are flushed at every call whether live or not, so they keep the contract-driven reload:
-        /// a stale local would otherwise be marked dirty and published over the callee's value at the next call.
+        /// interrupt inputs can be published at a later call even when ordinary liveness omits them,
+        /// so keep the contract-driven reload for these registers.
         /// </summary>
         public static ResidencyBoundarySync FromCalleeContract(GuestAbiContract contract, GuestStateMask liveAfter)
         {
             if (contract.HasFullSynchronizationFence) return Full;
-            var reloadGpr = contract.GprPossibleWriteMask & (liveAfter.Gpr | StackPointerFlushMask) &
+            var reloadGpr = contract.GprPossibleWriteMask & (liveAfter.Gpr | InterruptGprMask) &
                             ~contract.RestoredGprMask;
             var reloadFpr = contract.FprPossibleWriteMask & liveAfter.Fpr;
             var reloadsCr = (contract.CrPossibleWriteMask & liveAfter.Cr) != 0;
             var reloadsCtr = contract.MayWriteCtr && liveAfter.Ctr;
             return new ResidencyBoundarySync(
                 FlushGprMask: contract.GprReadBeforeWriteMask | (reloadGpr & ~contract.GprDefiniteWriteMask) |
-                              StackPointerFlushMask,
+                              CallbackInputs(contract),
                 FlushFprMask: contract.FprReadBeforeWriteMask | (reloadFpr & ~contract.DefiniteFullFprWriteMask),
                 FlushesCr: contract.CrReadBeforeWriteMask != 0 || reloadsCr,
                 FlushesCtr: contract.ReadsCtrBeforeWrite || (reloadsCtr && !contract.DefinitelyWritesCtr),

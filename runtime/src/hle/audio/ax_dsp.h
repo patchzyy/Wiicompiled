@@ -1,6 +1,26 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+
+namespace WiiDsp {
+
+// the accelerator sees the configured mem2 size, even when the host reserves more.
+inline std::atomic<uint32_t> g_aramMem2Mask{0x03ffffffu};
+
+inline void ConfigureAram(bool extraMemory) {
+    g_aramMem2Mask.store(extraMemory ? 0x07ffffffu : 0x03ffffffu, std::memory_order_relaxed);
+}
+
+inline uint32_t AramWriteAddress(uint32_t address) {
+    return 0x10000000u | (address & g_aramMem2Mask.load(std::memory_order_relaxed));
+}
+
+inline uint32_t AramReadAddress(uint32_t address) {
+    return (address & 0x10000000u) ? AramWriteAddress(address) : address & 0x01ffffffu;
+}
+
+}
 
 namespace AxDspHle {
 

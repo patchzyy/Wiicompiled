@@ -490,6 +490,7 @@ struct DlScanCacheRecord {
     uint64_t writeGeneration = GxGuestWrite::kUntracked;
     // Answer of DisplayListMayContainDraw for these bytes
     bool mayContainDraw = false;
+    bool byDigest = false;
     bool streamIsSource = false;
     // Whether Aurora must publish stream at once (AuroraDisplayListNeedsPromptPublish)
     bool promptPublish = false;
@@ -525,6 +526,7 @@ static void StoreDlScanCache(uint32_t listAddr, uint32_t nbytes, uint64_t layout
     DlScanCacheRecord record{};
     record.result = entry;
     record.mayContainDraw = mayContainDraw;
+    record.byDigest = GxVtxShadow::ListMemo::ComparesByDigest(nbytes, entry.dlVtxFmt != GX_MAX_VTXFMT);
     record.listAddr = CanonicalizeGxMainRamAddress(listAddr);
     record.nbytes = nbytes;
     record.layoutHash = layoutHash;
@@ -651,7 +653,8 @@ static bool WalkDisplayList(const uint8_t* data, uint32_t nbytes, Visitor& visit
         const uint8_t opcode = cmd & GX_OPCODE_MASK_CMD;
         if (opcode == GX_LOAD_CP_REG_CMD) {
             if (pos + 5u > nbytes) return false;
-            if (!visitor.OnCpReg(cmdPtr, data[pos], ReadBE32(data + pos + 1))) return false;
+            const uint8_t reg = GxCpDecode::CanonicalReg(data[pos]);
+            if (!visitor.OnCpReg(cmdPtr, reg, ReadBE32(data + pos + 1))) return false;
             pos += 5u;
             continue;
         }
@@ -671,7 +674,8 @@ static bool WalkDisplayList(const uint8_t* data, uint32_t nbytes, Visitor& visit
             pos += 4u;
             continue;
         }
-        if (opcode == GX_CMD_CALL_DL_CMD) {
+        // let the interpreter consume the one-byte metrics command. aurora masks it to a list call.
+        if (IsDisplayListCall(cmd)) {
             if (pos + 8u > nbytes) return false;
             const uint32_t addr = ReadBE32(data + pos);
             const uint32_t size = ReadBE32(data + pos + 4);
@@ -947,7 +951,14 @@ struct DlFlattenVisitor {
     bool OnCpReg(const uint8_t* cmdPtr, uint8_t reg, uint32_t value) {
         const bool arrayBaseOrStride = (reg >= 0xA0 && reg <= 0xBF);
         if (!skipArrayState || !arrayBaseOrStride) {
+            const size_t start = out.size();
             AppendBytes(out, cmdPtr, 6);
+            const uint32_t normalized = GxCpDecode::NormalizeVat(reg, value);
+            if (reg != cmdPtr[1] || normalized != value) {
+                out[start + 1] = reg;
+                BigEndian::Write32(out.data() + start + 2, normalized);
+                if (outVerbatim) *outVerbatim = false;
+            }
         } else if (outVerbatim != nullptr) {
             *outVerbatim = false;
         }

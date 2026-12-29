@@ -4,6 +4,25 @@
 
 namespace GxCpDecode {
 
+inline uint8_t CanonicalReg(uint8_t reg) {
+    if (reg >= 0x30 && reg < 0x70) return reg & 0xf0u;
+    if (reg >= 0x70 && reg < 0xa0) return reg & 0xf7u;
+    return reg;
+}
+
+// numeric formats 4 through 7 all load floats. color format 5 is rgba8.
+inline uint32_t NormalizeVat(uint8_t reg, uint32_t value) {
+    uint32_t floatBits;
+    switch (reg & 0xf0u) {
+    case 0x70: floatBits = (1u << 3) | (1u << 12) | (1u << 24); break;
+    case 0x80: floatBits = (1u << 3) | (1u << 12) | (1u << 21) | (1u << 30); break;
+    case 0x90: floatBits = (1u << 8) | (1u << 17) | (1u << 26); break;
+    default: return value;
+    }
+    floatBits &= value;
+    return value & ~((floatBits >> 1) | (floatBits >> 2));
+}
+
 inline GXAttrType AttrType2(uint32_t bits) {
     return static_cast<GXAttrType>(bits & 0x3u);
 }
@@ -112,14 +131,13 @@ inline bool VatC(VtxAttrFmt (&attrs)[26], uint32_t value) {
     return changed;
 }
 
-// The CP registers that hold the vertex descriptor and attribute formats. The ones in this range
-// the decoders below do not handle are dropped.
-inline bool IsVtxTableCpReg(uint8_t reg) { return reg >= 0x50 && reg <= 0x97; }
+inline bool IsVtxTableCpReg(uint8_t reg) { return reg >= 0x50 && reg < 0xa0; }
 
 // Applies a CP load of a vertex descriptor or attribute format register; true when the tables
 // changed.
 inline bool ApplyVtxTableCpReg(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][26], uint8_t reg,
                                uint32_t value) {
+    reg = CanonicalReg(reg);
     if (reg == 0x50) {
         return VcdLo(desc, value);
     }
@@ -127,13 +145,13 @@ inline bool ApplyVtxTableCpReg(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][26]
         return VcdHi(desc, value);
     }
     if (reg >= 0x70 && reg <= 0x77) {
-        return VatA(fmts[reg - 0x70], value);
+        return VatA(fmts[reg - 0x70], NormalizeVat(reg, value));
     }
     if (reg >= 0x80 && reg <= 0x87) {
-        return VatB(fmts[reg - 0x80], value);
+        return VatB(fmts[reg - 0x80], NormalizeVat(reg, value));
     }
     if (reg >= 0x90 && reg <= 0x97) {
-        return VatC(fmts[reg - 0x90], value);
+        return VatC(fmts[reg - 0x90], NormalizeVat(reg, value));
     }
     return false;
 }
@@ -163,10 +181,11 @@ inline void ApplyCpRegWrite(uint8_t reg, uint32_t value) {
 }
 
 inline void ExecuteCpPacket(const uint8_t* packet) {
-    const uint8_t reg = packet[1];
+    const uint8_t reg = CanonicalReg(packet[1]);
     if (reg == 0x30 || reg == 0x40) {
         // matrix indices are consumed by aurora, not the vertex layout decoder.
-        GXCallDisplayList(packet, 6);
+        const uint8_t command[]{packet[0], reg, packet[2], packet[3], packet[4], packet[5]};
+        GXCallDisplayList(command, sizeof(command));
         GXMarkFrameWork();
         return;
     }

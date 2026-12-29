@@ -215,6 +215,24 @@ TEST_F(RuntimeTextureBindingTest, LodSetterClampsEachFieldBeforePacking) {
     EXPECT_EQ(Memory::Read32(kObject), 0x101u | (127u << 9));
 }
 
+TEST_F(RuntimeTextureBindingTest, FilterSettersMatchSdkConversionAndMagnificationBits) {
+    Init();
+    GX__InitTexObjLOD(kObject, 6, GX_LIN_MIP_NEAR, 0, 0, 0, 2, 1, GX_ANISO_1);
+    EXPECT_EQ(Memory::Read32(kObject) & 0x2000f0u, 0u);
+    Load();
+    decode_fifo(capture_fifo());
+    EXPECT_EQ(gxState().loadedTextures[0].min_filter(), GX_NEAR);
+    EXPECT_EQ(gxState().loadedTextures[0].mag_filter(), GX_NEAR);
+    EXPECT_FALSE(gxState().loadedTextures[0].bias_clamp());
+
+    GX__InitTexObjFilter(kObject, 7, GX_LINEAR);
+    EXPECT_EQ(Memory::Read32(kObject) & 0xf0u, 0x10u);
+    Load();
+    decode_fifo(capture_fifo());
+    EXPECT_EQ(gxState().loadedTextures[0].min_filter(), GX_NEAR);
+    EXPECT_EQ(gxState().loadedTextures[0].mag_filter(), GX_LINEAR);
+}
+
 TEST_F(RuntimeTextureBindingTest, GetterReadsGuestLodWithoutChangingClampedHostSampler) {
     constexpr uint32_t lodOutput = kGuestGxData + 0x600;
     const auto getMaxLod = [&] {
@@ -235,6 +253,117 @@ TEST_F(RuntimeTextureBindingTest, GetterReadsGuestLodWithoutChangingClampedHostS
     EXPECT_TRUE(capture_fifo().empty());
     EXPECT_EQ(getMaxLod(), 5.0f);
     EXPECT_EQ(g_TexObjMeta.at(kObject).maxLod, 3.0f);
+}
+
+TEST_F(RuntimeTextureBindingTest, ImageRegisterControlsUploadWhileGetterReportsSdkFormat) {
+    Init(kObject, kPixels, GX_TF_I4);
+    Warm();
+    Memory::Write32(kObject + 8, Memory::Read32(kObject + 8) | (GX_TF_RGB565 << 20));
+    ExpectFull();
+    decode_fifo(capture_fifo());
+    EXPECT_EQ(gxState().loadedTextures[0].format(), GX_TF_RGB565);
+    EnsureTexObjIntervalsLocked();
+    EXPECT_EQ(g_TexObjMeta.at(kObject).indexedSize, 128u);
+    GX__GetTexObjAll(kObject, 0, 0, 0, kOtherObject, 0, 0, 0);
+    EXPECT_EQ(Memory::Read32(kOtherObject), GX_TF_I4);
+    ExpectFast();
+}
+
+TEST_F(RuntimeTextureBindingTest, MipFilterControlsUploadIndependentlyOfSdkFlag) {
+    for (uint32_t flag : {0u, 1u}) {
+        SCOPED_TRACE(flag);
+        GX__InitTexObj(kObject, kPixels, 8, 8, GX_TF_RGBA8, GX_REPEAT, GX_CLAMP, flag);
+        GX__InitTexObjLOD(kObject, GX_LIN_MIP_LIN, GX_LINEAR, 0, 2, 0, 0, 1, GX_ANISO_1);
+        Load();
+        decode_fifo(capture_fifo());
+        EXPECT_EQ(gxState().loadedTextures[0].mip_count(), 3u);
+        MarkTexObjsDirtyForRange(kPixels + 383, 1);
+        EXPECT_TRUE(g_TexObjMeta.at(kObject).needsUpload);
+        Warm();
+
+        GX__InitTexObjFilter(kObject, GX_LINEAR, GX_LINEAR);
+        Load();
+        decode_fifo(capture_fifo());
+        EXPECT_EQ(gxState().loadedTextures[0].mip_count(), 1u);
+        MarkTexObjsDirtyForRange(kPixels + 256, 1);
+        EXPECT_FALSE(g_TexObjMeta.at(kObject).needsUpload);
+        GX__GetTexObjAll(kObject, 0, 0, 0, 0, 0, 0, kOtherObject);
+        EXPECT_EQ(Memory::Read8(kOtherObject), flag);
+        ExpectFast();
+    }
+}
+
+TEST_F(RuntimeTextureBindingTest, ChangingMipCountInvalidatesTheUploadedChain) {
+    GX__InitTexObj(kObject, kPixels, 8, 8, GX_TF_RGBA8, GX_REPEAT, GX_CLAMP, 1);
+    Load();
+    decode_fifo(capture_fifo());
+    const auto original = gxState().loadedTextures[0];
+    ASSERT_EQ(original.mip_count(), 4u);
+
+    GX__InitTexObjLOD(kObject, GX_LIN_MIP_LIN, GX_LINEAR, 0, 1, 0, 0, 1, GX_ANISO_1);
+    Load();
+    decode_fifo(capture_fifo());
+    const auto& loaded = gxState().loadedTextures[0];
+    EXPECT_EQ(loaded.mip_count(), 2u);
+    EXPECT_TRUE(loaded.texObjId != original.texObjId || loaded.texDataVersion != original.texDataVersion);
+}
+
+TEST_F(RuntimeTextureBindingTest, SamplerChangesInvalidateResolvedBindingsOnlyWhenValuesChange) {
+    Init();
+    Load();
+    decode_fifo(capture_fifo());
+    const auto& loaded = gxState().loadedTextures[0];
+    auto version = loaded.texDataVersion;
+    const auto checkChange = [&] {
+        Load();
+        decode_fifo(capture_fifo());
+        EXPECT_NE(loaded.texDataVersion, version);
+        version = loaded.texDataVersion;
+    };
+    GX__InitTexObjWrapMode(kObject, GX_MIRROR, GX_REPEAT);
+    checkChange();
+    GX__InitTexObjFilter(kObject, GX_NEAR, GX_LINEAR);
+    checkChange();
+    GX__InitTexObjLODBias(kObject, 0.5f);
+    checkChange();
+    GX__InitTexObjLODBias(kObject, 0.5f);
+    Load();
+    EXPECT_TRUE(capture_fifo().empty());
+}
+
+TEST_F(RuntimeTextureBindingTest, SwitchingPreloadedPalettesInvalidatesTheResolvedTexture) {
+    GX__InitTlutObj(kOtherObject, kOtherPixels, GX_TL_RGB565, 256);
+    GX__InitTlutObj(kOtherObject + 12, kOtherPixels + 512, GX_TL_RGB5A3, 256);
+    GX__LoadTlut(kOtherObject, 0);
+    GX__LoadTlut(kOtherObject + 12, 1);
+    Init(kObject, kPixels, GX_TF_C8);
+    Load();
+    decode_fifo(capture_fifo());
+    const auto& loaded = gxState().loadedTextures[0];
+    ASSERT_EQ(loaded.tlut, GX_TLUT0);
+    const auto version = loaded.texDataVersion;
+    GX__InitTexObjTlut(kObject, 1);
+    Load();
+    decode_fifo(capture_fifo());
+    EXPECT_EQ(loaded.tlut, GX_TLUT1);
+    EXPECT_NE(loaded.texDataVersion, version);
+    GX__InitTexObjTlut(kObject, 1);
+    Load();
+    EXPECT_TRUE(capture_fifo().empty());
+}
+
+TEST_F(RuntimeTextureBindingTest, ReinitializedIndexedTexturesKeepNearestMipSelection) {
+    for (uint32_t format : {GX_TF_C4, GX_TF_C8, GX_TF_C14X2}) {
+        for (int pass = 0; pass < 2; ++pass) {
+            GX__InitTexObjCI(kObject, kPixels, 8, 8, format, GX_REPEAT, GX_CLAMP, 1, 16);
+            Load();
+            decode_fifo(capture_fifo());
+            const auto& loaded = gxState().loadedTextures[0];
+            EXPECT_EQ(loaded.min_filter(), GX_LIN_MIP_NEAR);
+            EXPECT_EQ(loaded.mip_count(), 4u);
+            EXPECT_EQ(loaded.tlut, 16u);
+        }
+    }
 }
 
 TEST_F(RuntimeTextureBindingTest, ProducerBacklogUsesExecutedBytes) {
@@ -456,6 +585,32 @@ TEST_F(RuntimeTextureBindingTest, PaletteDescriptorIsVisibleBeforeWorkerRuns) {
     EXPECT_EQ(meta.dataAddr, CanonicalizeGxMainRamAddress(kOtherPixels));
     EXPECT_EQ(meta.entries, 32);
     EXPECT_EQ(meta.format, GX_TL_RGB5A3);
+}
+
+TEST_F(RuntimeTextureBindingTest, PaletteRegionTracksDescriptorAndIndexedMapBeforeWorkerRuns) {
+    constexpr uint32_t small = kGuestGxData + 0x4c8;
+    constexpr uint32_t large = kGuestGxData + 0x508;
+    GxWorker::detail::g_active = true;
+    Memory::Write16(kObject + 10, 0x1234);
+    GX__InitTlutObj(kObject, kPixels, GX_TL_RGB565, 16);
+    GX__LoadTlut(kObject, 15);
+    GX__LoadTlut(kObject, 19);
+    EXPECT_EQ(Memory::Read32(small), 0x650042f0u);
+    EXPECT_EQ(Memory::Read32(small + 4), (GX_TL_RGB565 << 10) | 0x2f0u);
+    EXPECT_EQ(Memory::Read32(large), 0x650103c0u);
+    EXPECT_EQ(Memory::Read32(large + 4), (GX_TL_RGB565 << 10) | 0x3c0u);
+    EXPECT_EQ(Memory::Read32(large + 8), 0x64000800u);
+    EXPECT_EQ(Memory::Read32(large + 12), 0x00101234u);
+
+    GX__InitTexObjCI(kOtherObject, kOtherPixels, 8, 8, GX_TF_C8, GX_REPEAT, GX_CLAMP, 0, 19);
+    Load(kOtherObject, 7);
+    EXPECT_EQ(Memory::Read32(large + 4), 0xbb0003c0u | (GX_TL_RGB565 << 10));
+    EXPECT_EQ(Memory::Read32(small + 4), (GX_TL_RGB565 << 10) | 0x2f0u);
+    Memory::Write32(kGuestGxData + 0x51c, 0x80004000);
+    GX__LoadTlut(kObject, 19);
+    Load(kOtherObject, 0);
+    EXPECT_EQ(Memory::Read32(large + 4), 0xbb0003c0u | (GX_TL_RGB565 << 10));
+    GxWorker::Sync();
 }
 
 TEST_F(RuntimeTextureBindingTest, InvalidPaletteRewriteDoesNotLoadStaleData) {

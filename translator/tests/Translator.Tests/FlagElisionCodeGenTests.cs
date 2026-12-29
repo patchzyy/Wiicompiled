@@ -793,6 +793,53 @@ public class FlagElisionCodeGenTests
     }
 
     [Fact]
+    public void MflrAfterTwoLeafCallsReadsOnlyTheSecondLink()
+    {
+        var function = new IrFunction("read_link", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrAssign("lr", IrValue.Imm(unchecked((int)0x80001004u))),
+                new IrCall(string.Empty, "0x80002000", []),
+                new IrTracePpc(0x80001000, "bl 0x80002000", ""),
+                new IrAssign("lr", IrValue.Imm(unchecked((int)0x80001008u))),
+                new IrCall(string.Empty, "0x80002000", []),
+                new IrTracePpc(0x80001004, "bl 0x80002000", ""),
+                new IrAssign("r3", IrValue.Register("lr")),
+                new IrReturn(null)
+            ])
+        ]);
+
+        var code = Emit(function, new Dictionary<uint, GuestAbiContract> { [0x80002000u] = Contract() });
+
+        Assert.DoesNotContain("ctx->lr = 0x80001004u;", code, StringComparison.Ordinal);
+        var link = code.IndexOf("ctx->lr = 0x80001008u;", StringComparison.Ordinal);
+        var call = code.LastIndexOf("InvokeDirectCpu<0x80002000u>(ctx);", StringComparison.Ordinal);
+        var read = code.IndexOf("r3 = ctx->lr;", StringComparison.Ordinal);
+        Assert.True(link >= 0 && link < call && call < read, code);
+    }
+
+    [Fact]
+    public void LinkRegisterStoreIsKeptWhenOnlyOneSuccessorReadsIt()
+    {
+        var function = new IrFunction("branch_after_leaf", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrAssign("lr", IrValue.Imm(0x80001010)),
+                new IrCall(string.Empty, "0x80002000", []),
+                new IrBranch("beq", "read", "restore", "cr0")
+            ]),
+            new IrBasicBlock("restore", [new IrAssign("lr", IrValue.Register("r0")), new IrReturn(null)]),
+            new IrBasicBlock("read", [new IrAssign("r3", IrValue.Register("lr")), new IrReturn(null)])
+        ]);
+
+        var code = Emit(function, new Dictionary<uint, GuestAbiContract> { [0x80002000u] = Contract() });
+
+        Assert.Contains("ctx->lr = 2147487760;", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void LinkRegisterStoreIsKeptForAnMflrCallee()
     {
         var code = Emit(

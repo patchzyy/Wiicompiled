@@ -186,9 +186,7 @@ private:
     struct CommandListScan {
         uint32_t completeWords = 0;
         uint32_t outputCommands = 0;
-        uint32_t auxInputCount = 0;
-        // Three blocks per MIX_AUX* (x3) plus four per UPL_AUX* (x2) = 17.
-        std::array<uint32_t, 24> auxInputAddrs{};
+        AxMixKernels::AuxInputList auxInputs;
     };
 
     struct AuxBlock {
@@ -323,13 +321,13 @@ private:
             PushMail(kDspSync);
         }
 
-        const bool deferred = m_mixWorkerEnabled && EnsureMixWorker();
+        const bool deferred = m_mixWorkerEnabled && scan.auxInputs.canDefer && EnsureMixWorker();
         m_deferredAux = deferred;
         m_auxInCount = 0;
         if (deferred) {
-            for (uint32_t i = 0; i < scan.auxInputCount && m_auxInCount < m_auxIn.size(); ++i) {
+            for (uint32_t i = 0; i < scan.auxInputs.count; ++i) {
                 AuxBlock& block = m_auxIn[m_auxInCount++];
-                block.addr = scan.auxInputAddrs[i];
+                block.addr = scan.auxInputs.addresses[i];
                 ReadGuestS32Buffer(block.addr, block.data.data(), kAxSamplesPerFrame);
             }
         }
@@ -356,18 +354,6 @@ private:
     bool ScanCommandList(AXCommandLayout layout, CommandListScan* scan) const {
         uint32_t idx = 0;
         bool end = false;
-        auto addAuxInput = [&](uint32_t addr, uint32_t blocks) {
-            if (!scan) {
-                return;
-            }
-            for (uint32_t block = 0; block < blocks; ++block) {
-                if (scan->auxInputCount >= scan->auxInputAddrs.size()) {
-                    return;
-                }
-                scan->auxInputAddrs[scan->auxInputCount++] =
-                    addr + block * kAxSamplesPerFrame * static_cast<uint32_t>(sizeof(int32_t));
-            }
-        };
         auto wordAddress = [&](uint32_t base) {
             return Hilo(m_cmdList[base], m_cmdList[base + 1]);
         };
@@ -409,14 +395,22 @@ private:
                 if (!skip(5)) return false;
                 // volume, write address, read address; the mix reads three
                 // consecutive 96-word blocks from the read address.
-                addAuxInput(wordAddress(operandBase + 3), 3);
+                if (scan) {
+                    uint32_t addr = wordAddress(operandBase + 3);
+                    for (int i = 0; i < 3; ++i) {
+                        scan->auxInputs.Add(addr);
+                        addr += kAxSamplesPerFrame * sizeof(int32_t);
+                    }
+                }
                 break;
             case CMD_UPL_AUXA_MIX_LRSC:
             case CMD_UPL_AUXB_MIX_LRSC:
                 if (!skip(13)) return false;
                 // volume then six addresses; [2..5] are read back.
-                for (uint32_t slot = 2; slot < 6; ++slot) {
-                    addAuxInput(wordAddress(operandBase + 1 + slot * 2), 1);
+                if (scan) {
+                    for (uint32_t slot = 2; slot < 6; ++slot) {
+                        scan->auxInputs.Add(wordAddress(operandBase + 1 + slot * 2));
+                    }
                 }
                 break;
             case CMD_COMPRESSOR:
@@ -1161,12 +1155,10 @@ private:
         m_lastAuxVolumes[auxId] = volume;
         std::array<int*, 4> mixDest = {m_bus[kBusMainL].data(), m_bus[kBusMainR].data(),
                                        m_bus[kBusMainS].data(), m_bus[kBusAuxCL].data()};
-        std::array<int, kAxSamplesPerFrame> temp{};
-        for (uint32_t i = 0; i < mixDest.size(); ++i) {
-            ReadAuxInBuffer(addresses[2 + i], temp.data(), kAxSamplesPerFrame);
-            AxMixKernels::MixAccumRamp32(mixDest[i], temp.data(), ramp.data(),
-                                         kAxSamplesPerFrame);
-        }
+        AxMixKernels::MixAuxLRSC(auxLeft, mixDest, ramp.data(), kAxSamplesPerFrame,
+            [&](size_t channel, int* dst, uint32_t count) {
+                ReadAuxInBuffer(addresses[2 + channel], dst, count);
+            });
     }
 
     void OutputSamples(uint32_t lrAddr, uint32_t surroundAddr, uint16_t volume, bool uploadAuxC) {
@@ -1218,8 +1210,7 @@ private:
     // Aux OUT/IN stay off guest memory during a deferred mix, since __AXProcessAux reads a mix
     // result inside the same __AXOutNewFrame that produced it: OUT shadows to a host buffer
     // JoinMix publishes one AX frame later (a 3 ms older reverb tap, not a dry-signal change),
-    // and IN snapshots at mail time to match a synchronous mix. Reads check this frame's shadow
-    // first, so a same-buffer write/read still behaves like a synchronous read-back.
+    // and IN snapshots at mail time to match a synchronous mix.
     void WriteAuxOutBuffer(uint32_t addr, const int* src, uint32_t count) {
         if (!m_deferredAux) {
             WriteGuestS32Buffer(addr, src, count);
@@ -1235,16 +1226,14 @@ private:
         AuxBlock& block = m_auxOut[m_auxOutCount++];
         block.addr = addr;
         std::memcpy(block.data.data(), src, count * sizeof(int32_t));
+        // apply uploads in command order so later reads see even partial overlaps.
+        for (uint32_t i = 0; i < m_auxInCount; ++i) {
+            AxMixKernels::OverlayAuxWrite(m_auxIn[i].addr, m_auxIn[i].data, addr, block.data);
+        }
     }
 
     void ReadAuxInBuffer(uint32_t addr, int* dst, uint32_t count) {
         if (m_deferredAux) {
-            for (uint32_t i = m_auxOutCount; i-- > 0;) {
-                if (m_auxOut[i].addr == addr) {
-                    std::memcpy(dst, m_auxOut[i].data.data(), count * sizeof(int32_t));
-                    return;
-                }
-            }
             for (uint32_t i = 0; i < m_auxInCount; ++i) {
                 if (m_auxIn[i].addr == addr) {
                     std::memcpy(dst, m_auxIn[i].data.data(), count * sizeof(int32_t));
@@ -1373,8 +1362,8 @@ private:
     bool m_deferredAux = false;
     uint32_t m_auxOutCount = 0;
     uint32_t m_auxInCount = 0;
-    std::array<AuxBlock, 24> m_auxOut{};
-    std::array<AuxBlock, 24> m_auxIn{};
+    std::array<AuxBlock, AxMixKernels::AuxInputList::kCapacity> m_auxOut{};
+    std::array<AuxBlock, AxMixKernels::AuxInputList::kCapacity> m_auxIn{};
 };
 
 AXWii& Instance() {

@@ -272,10 +272,18 @@ extern "C" uint32_t __OSUnmaskInterrupts_hle(uint32_t mask)
     return UpdateGlobalInterruptMask(mask, false);
 }
 
-// only the hardware register writes are stubbed. zero means no devices remain to update.
-extern "C" uint32_t SetInterruptMask_HLE(uint32_t, uint32_t)
+extern "C" uint32_t SetInterruptMask_HLE(uint32_t pending, uint32_t)
 {
-    return 0;
+    // the sdk updates one device group per call, starting at the highest pending bit
+    constexpr uint32_t groups[] = {
+        0xf8000000u, 0x07000000u, 0x00800000u, // mem, dsp, ai
+        0x00700000u, 0x000e0000u, 0x00018000u, // exi 0, 1, 2
+        0x00007ff0u, // pi
+    };
+    for (uint32_t group : groups) {
+        if (pending & group) return pending & ~group;
+    }
+    return pending;
 }
 
 PPC_NATIVE_OVERRIDE(OSDisableInterrupts, OS__DisableInterrupts, int32_t, (), ());

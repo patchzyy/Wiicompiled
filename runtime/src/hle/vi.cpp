@@ -112,6 +112,9 @@ ViState g_vi;
 
 // Guest-side state addresses used by the SDK's VI globals.
 constexpr uint32_t kBootTvFormatAddr = 0x800000CCu;
+constexpr uint32_t kViDisplayControlAddr = kViDisplayControlWord + 2;
+constexpr uint32_t kViClockAddr = 0xCC00206Cu;
+constexpr uint32_t kViDtvStatusAddr = 0xCC00206Eu;
 const uint32_t kViInitializedFlagAddr   = GUEST_ADDRESS(VI::sInitialized);
 const uint32_t kViTvFormatAddr          = GUEST_ADDRESS(VI::sTvFormat);
 const uint32_t kViRenderWidthAddr       = GUEST_ADDRESS(VI::sHorVer);
@@ -203,10 +206,12 @@ void WriteKnown(uint32_t address, uint32_t value) {
     }
 }
 
-void WriteGuestStateLocked() {
+void WriteGuestStateLocked(bool initializing = false) {
     try {
-        WriteKnown<Memory::Write8>(kViInitializedFlagAddr, 1);
-        WriteKnown<Memory::Write8>(kViTimingGuardAddr, 1);
+        if (initializing) {
+            WriteKnown<Memory::Write32>(kViInitializedFlagAddr, 1);
+            WriteKnown<Memory::Write32>(kViTimingGuardAddr, 1);
+        }
         WriteKnown<Memory::Write32>(kViTvFormatAddr, g_vi.output.current.tvFormat);
         WriteKnown<Memory::Write16>(kViRenderWidthAddr, static_cast<uint16_t>(g_vi.output.current.renderWidth));
         WriteKnown<Memory::Write16>(kViRenderHeightAddr, static_cast<uint16_t>(g_vi.output.current.renderHeight));
@@ -215,7 +220,7 @@ void WriteGuestStateLocked() {
         WriteKnown<Memory::Write32>(kViRetraceCountAddr, g_vi.retraceCount);
         WriteKnown<Memory::Write32>(kViPreRetraceCallback, g_vi.preRetraceCallback);
         WriteKnown<Memory::Write32>(kViPostRetraceCallback, g_vi.postRetraceCallback);
-        WriteKnown<Memory::Write32>(kViNextFrameBufferAddr, g_vi.output.flushed.frameBuffer);
+        WriteKnown<Memory::Write32>(kViNextFrameBufferAddr, g_vi.output.current.frameBuffer);
         WriteKnown<Memory::Write32>(kViNextFrameBufferHwAddr, g_vi.output.pending.frameBuffer);
     } catch (const ::Memory::AccessViolation& e) {
         LogMemoryError(RT_TAG_VI, "WriteGuestStateLocked", e);
@@ -228,18 +233,25 @@ void InitModeLocked(uint32_t mode) {
     g_vi.initialized = true;
     g_vi.retraceInterval = g_vi.output.current.Interval();
     g_vi.lastRetrace = Clock::now();
-    WriteGuestStateLocked();
+    WriteGuestStateLocked(true);
+}
+
+void InitHardwareLocked(uint32_t mode) {
+    Memory::Write32(kBootTvFormatAddr, mode >> 2);
+    InitModeLocked(mode);
+    // hardware init enables the display without enabling stereo.
+    Memory::Write16(kViDisplayControlAddr, static_cast<uint16_t>(g_vi.output.current.DisplayControl(1) & ~8u));
+    Memory::Write16(kViClockAddr, (mode & VI_PROGRESSIVE) != 0);
 }
 
 void EnsureInitializedLocked() {
-    if (!g_vi.initialized) {
-        uint32_t format = Memory::Read32(kBootTvFormatAddr);
-        // pal60 boots with a pal region and ntsc display timing.
-        if (format == VI_PAL && (Memory::Read16(kViDisplayControlWord + 2) & 0x300u) == 0) {
-            format = VI_EURGB60;
-        }
-        InitModeLocked(VI_TVMODE(format, VI_INTERLACE));
+    if (g_vi.initialized) return;
+    const uint16_t control = Memory::Read16(kViDisplayControlAddr);
+    if (!(control & 1u)) {
+        InitHardwareLocked(VI_TVMODE_NTSC_INT);
+        return;
     }
+    InitModeLocked(GxDisplayCopy::BootMode(Memory::Read32(kBootTvFormatAddr), control, Memory::Read16(kViClockAddr)));
 }
 
 // Re-entry guard to prevent AdvanceRetrace calling itself via OSWakeupThread -> SelectThread
@@ -284,13 +296,20 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
 
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
+        const auto& output = g_vi.output.current;
+        const auto oldFormat = output.tvFormat;
+        const auto oldScan = output.scanMode;
         xfbMatches = g_vi.output.Latch(g_vi.secondField);
+        if (output.tvFormat != oldFormat || output.scanMode != oldScan) {
+            Memory::Write16(kViDisplayControlAddr, output.DisplayControl(Memory::Read16(kViDisplayControlAddr)));
+            Memory::Write16(kViClockAddr, output.ClockSelect(Memory::Read16(kViClockAddr)));
+        }
         holdXfb = g_vi.output.waitForFirstField && g_vi.output.display.ready;
-        const auto interval = g_vi.output.current.Interval();
+        const auto interval = output.Interval();
         if (g_vi.retraceInterval != interval) g_vi.cadence = {};
         g_vi.retraceInterval = interval;
         postCb = g_vi.postRetraceCallback;
-        isBlack = g_vi.output.current.black;
+        isBlack = output.black;
         g_vi.latchedUnshown = xfbMatches && !isBlack;
         WriteGuestStateLocked();
     }
@@ -398,7 +417,7 @@ bool VI_HLE_IsAdvancingRetrace() {
 // Advance every retrace whose interval has already elapsed. Safe to call from
 // busy loops (GX drawing, the scheduler's idle spin) to keep VBlank ticking.
 void VI_HLE_PollRetrace(CpuContext* ctx) {
-    if (VI_HLE_IsAdvancingRetrace()) return;
+    if (VI_HLE_IsAdvancingRetrace() || !OS_HLE_InterruptsEnabled()) return;
     // Idle time: begin a deferred frame as soon as the worker has finished the last one, so the
     // worker's half of the begin overlaps the wait instead of the next draw.
     BeginDeferredAuroraFrameIfCaughtUp();
@@ -717,8 +736,7 @@ extern "C" void __VIInit_HLE(CpuContext* ctx)
 {
     const uint32_t mode = ctx ? ctx->gpr[3] : VI_TVMODE_NTSC_INT;
     std::lock_guard<std::mutex> lock(g_viMutex);
-    Memory::Write32(kBootTvFormatAddr, mode >> 2);
-    InitModeLocked(mode);
+    InitHardwareLocked(mode);
     ViSetR3(ctx, 0);
 }
 PPC_NATIVE_OVERRIDE_VOID(__VIInit, __VIInit_HLE, (CpuContext* ctx), (ctx));
@@ -761,11 +779,10 @@ PPC_NATIVE_OVERRIDE_VOID(VISetPostRetraceCallback, VISetPostRetraceCallback_HLE,
 
 // -----------------------------------------------------------------------------
 // VIGetDTVStatus
-// Reads DTV status from VI hardware (MMIO 0xCC00206E). Stub to "not ready".
 // -----------------------------------------------------------------------------
 extern "C" void VIGetDTVStatus_HLE(CpuContext* ctx)
 {
-    ViSetR3(ctx, 0); // return 0 -> not ready / disabled
+    ViSetR3(ctx, Memory::Read16(kViDtvStatusAddr) & 1u);
 }
 PPC_NATIVE_OVERRIDE_VOID(VIGetDTVStatus, VIGetDTVStatus_HLE, (CpuContext* ctx), (ctx));
 
@@ -819,10 +836,12 @@ extern "C" void VIFlush_HLE(CpuContext* ctx)
         EnsureInitializedLocked();
 
         if (!g_vi.output.pendingSelection && g_vi.output.pending.frameBuffer == 0) {
-            for (const auto addr : {kViNextFrameBufferAddr, kViNextFrameBufferHwAddr}) {
+            for (const auto addr : {kViNextFrameBufferHwAddr, kViNextFrameBufferAddr}) {
                 if (!IsGuestSymbolKnown(addr) || !Memory::Contains(addr, sizeof(uint32_t))) continue;
-                g_vi.output.pending.frameBuffer = Memory::Read32(addr);
-                if (g_vi.output.pending.frameBuffer) break;
+                const auto buffer = Memory::Read32(addr);
+                if (!buffer || (addr == kViNextFrameBufferAddr && buffer == g_vi.output.current.frameBuffer)) continue;
+                g_vi.output.pending.frameBuffer = buffer;
+                break;
             }
         }
 
@@ -855,25 +874,18 @@ extern "C" void VISetNextFrameBuffer_HLE(CpuContext* ctx)
 }
 PPC_NATIVE_OVERRIDE_VOID(VISetNextFrameBuffer, VISetNextFrameBuffer_HLE, (CpuContext* ctx), (ctx));
 
-extern "C" void VIGetNextFrameBuffer_HLE(CpuContext* ctx)
-{
-    VI_HLE_PollRetrace(ctx);
-    uint32_t fb = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_viMutex);
-        EnsureInitializedLocked();
-        fb = g_vi.output.flushed.frameBuffer;
-    }
-    ViSetR3(ctx, fb);
-}
-PPC_NATIVE_OVERRIDE_VOID(VIGetNextFrameBuffer, VIGetNextFrameBuffer_HLE, (CpuContext* ctx), (ctx));
-
 static GxDisplayCopy::Output CurrentViOutput(CpuContext* ctx) {
     VI_HLE_PollRetrace(ctx);
     std::lock_guard<std::mutex> lock(g_viMutex);
     EnsureInitializedLocked();
     return g_vi.output.current;
 }
+
+extern "C" void VIGetNextFrameBuffer_HLE(CpuContext* ctx) {
+    // the mapped getter reads the pointer committed by the retrace handler.
+    ViSetR3(ctx, CurrentViOutput(ctx).frameBuffer);
+}
+PPC_NATIVE_OVERRIDE_VOID(VIGetNextFrameBuffer, VIGetNextFrameBuffer_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void VIGetCurrentFrameBuffer_HLE(CpuContext* ctx) {
     ViSetR3(ctx, CurrentViOutput(ctx).frameBuffer);

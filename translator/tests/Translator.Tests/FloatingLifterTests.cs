@@ -14,6 +14,14 @@ public class FloatingLifterTests
     private static PpcInstruction FloatingInstruction(uint raw, string mnemonic, params PpcOperand[] operands)
         => PpcInstruction.Synthetic(0x80000000, raw, mnemonic, operands);
 
+    private static void AssertFpscrRecord(IrInstruction instruction)
+    {
+        var record = Assert.IsType<IrCall>(instruction);
+        Assert.Equal("PPC_RecordFpscr", record.Target);
+        Assert.Equal("cr", record.Destination);
+        Assert.Equal("cr", Assert.Single(record.Arguments).RegisterName);
+    }
+
     [Fact]
     public void LiftsFloatingStatusRegisterHelpersFromRawBits()
     {
@@ -64,13 +72,7 @@ public class FloatingLifterTests
         var ir = Assert.Single(new PpcLifter().Lift(new[] { ins })).Ir;
         Assert.Collection(ir,
             first => Assert.Equal(helper, Assert.IsType<IrCall>(first).Target),
-            second =>
-            {
-                var record = Assert.IsType<IrCall>(second);
-                Assert.Equal("PPC_RecordFpscr", record.Target);
-                Assert.Equal("cr", record.Destination);
-                Assert.Equal("cr", Assert.Single(record.Arguments).RegisterName);
-            });
+            AssertFpscrRecord);
     }
 
     [Theory]
@@ -107,6 +109,7 @@ public class FloatingLifterTests
 
     [Theory]
     [InlineData("frsp", "frsp")]
+    [InlineData("frsp.", "frsp")]
     [InlineData("fneg", "fneg")]
     [InlineData("fabs", "fabs")]
     [InlineData("fctiw", "fctiw")]
@@ -124,19 +127,59 @@ public class FloatingLifterTests
     }
 
     [Theory]
-    [InlineData("frsp.", "frsp")]
     [InlineData("fneg.", "fneg")]
     [InlineData("fabs.", "fabs")]
     [InlineData("fctiw.", "fctiw")]
     [InlineData("fctiwz.", "fctiwz")]
-    public void LiftsFloatingUnaryDotMnemonics(string mnemonic, string op)
+    public void DottedUnaryOperationsRecordAfterWritingTheResult(string mnemonic, string op)
     {
         var instruction = FloatingInstruction(0, mnemonic, Fpr(4), Fpr(7));
 
         var ir = Assert.Single(new PpcLifter().Lift(new[] { instruction })).Ir;
-        var binary = Assert.IsType<IrBinary>(Assert.Single(ir));
-        Assert.Equal("f4", binary.Destination);
-        Assert.Equal(op, binary.Op);
+        Assert.Collection(ir,
+            first => Assert.Equal(new IrBinary("f4", IrValue.Register("f7"), IrValue.Imm(0), op), first),
+            AssertFpscrRecord);
+    }
+
+    [Fact]
+    public void ScalarMovesAndSelectRecordOnceAfterTheFinalWrite()
+    {
+        const uint unary = (63u << 26) | (4u << 21) | (7u << 11) | 1u;
+        var move = PpcDecoder.Decode(0x80000000, unary | (72u << 1));
+        var nabs = PpcDecoder.Decode(0x80000004, unary | (136u << 1));
+        var select = PpcDecoder.Decode(0x80000008, unary | (2u << 16) | (3u << 6) | (23u << 1));
+        var lifted = new PpcLifter().Lift([move, nabs, select]);
+
+        Assert.Collection(lifted[0].Ir,
+            first => Assert.Equal(new IrAssign("f4", IrValue.Register("f7")), first),
+            AssertFpscrRecord);
+        Assert.Collection(lifted[1].Ir,
+            first => Assert.Equal(new IrBinary("f4", IrValue.Register("f7"), IrValue.Imm(0), "fabs"), first),
+            second => Assert.Equal(new IrBinary("f4", IrValue.Register("f4"), IrValue.Imm(0), "fneg"), second),
+            AssertFpscrRecord);
+        Assert.Collection(lifted[2].Ir,
+            first =>
+            {
+                var call = Assert.IsType<IrCall>(first);
+                Assert.Equal("PPC_Fsel", call.Target);
+                Assert.Equal("f4", call.Destination);
+                Assert.Equal(new[] { "f2", "f7", "f3" }, call.Arguments.Select(a => a.RegisterName));
+            },
+            AssertFpscrRecord);
+    }
+
+    [Theory]
+    [InlineData(59u, "opc_59")]
+    [InlineData(63u, "fp_119")]
+    public void RawSelectUsesTheRecordBitWithoutAMnemonicSuffix(uint primary, string mnemonic)
+    {
+        var word = (primary << 26) | (4u << 21) | (2u << 16) | (7u << 11) | (3u << 6) | (23u << 1);
+        var instruction = FloatingInstruction(word | 1u, mnemonic);
+        var ir = Assert.Single(new PpcLifter().Lift([instruction])).Ir;
+
+        Assert.Collection(ir,
+            first => Assert.Equal("PPC_Fsel", Assert.IsType<IrCall>(first).Target),
+            AssertFpscrRecord);
     }
 
     [Fact]

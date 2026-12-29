@@ -218,6 +218,72 @@ TEST_F(RuntimeFifoInvalidationTest, CallPacketForwardsChildInvalidation) {
     expect_invalidated();
 }
 
+TEST_F(RuntimeFifoInvalidationTest, ZeroStrideIndexedXfUsesOneWordFromEachArray) {
+    for (uint32_t slot = 0; slot < 4; ++slot) {
+        const uint32_t offset = 0xff0 + 4 * slot;
+        BigEndian::WriteFloat32(g_guestBytes.data() + offset, 11.0f + slot);
+        HleFifoWrite(0x08ac + slot, 2);
+        HleFifoWrite(kGuestBase + offset, 4);
+        HleFifoWrite(0x08bc + slot, 2);
+        HleFifoWrite(0x100, 4);
+        HleFifoWrite(0x20 + 8 * slot, 1);
+        HleFifoWrite(0xffff0000u | slot, 4);
+    }
+    // a second word would extend past the last array's mapping.
+    HleFifoWrite(0x38, 1);
+    HleFifoWrite(0xffff1000u, 4);
+    HleFifoWrite(0x48, 1);
+    seed_cache();
+    decode_fifo(capture_fifo());
+    for (uint32_t slot = 0; slot < 4; ++slot) {
+        EXPECT_FLOAT_EQ(gxState().pnMtx[0].pos.m0[slot], 11.0f + slot);
+    }
+    expect_invalidated();
+}
+
+TEST_F(RuntimeFifoInvalidationTest, ZeroStridePositionReusesTheBaseForEveryIndex) {
+    g_guestBytes[0] = 17;
+    g_guestBytes[1] = 42;
+    const uint8_t stream[]{
+        0x08, 0xa0, 0, 0, 0x10, 0,
+        0x08, 0xb0, 0, 0, 0, 0,
+        0x08, 0x50, 0, 0, 0x06, 0, // index16 position
+        0x08, 0x70, 0, 0, 0, 0,    // xy, u8
+        GX_TRIANGLES, 0, 3, 0, 1, 0x12, 0x34, 0xfe, 0xdc, 0x48,
+    };
+    GX_HLE_FIFO_WriteBurst(stream, sizeof(stream));
+    const auto bytes = capture_fifo();
+    const std::array<uint8_t, 10> tail{GX_TRIANGLES, 0, 3, 17, 42, 17, 42, 17, 42, 0x48};
+    ASSERT_GE(bytes.size(), tail.size());
+    EXPECT_TRUE(std::equal(tail.rbegin(), tail.rend(), bytes.rbegin()));
+    EXPECT_FALSE(g_hleGxState.inBegin);
+    EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+}
+
+TEST_F(RuntimeFifoInvalidationTest, ZeroStrideColorSurvivesMixedAttributeDraw) {
+    BigEndian::Write32(g_guestBytes.data(), 0x12345678);
+    const uint8_t stream[]{
+        0x08, 0xa2, 0, 0, 0x10, 0,
+        0x08, 0xb2, 0, 0, 0, 0,
+        0x08, 0x50, 0, 0, 0x42, 0, // direct position, index8 color
+        0x08, 0x70, 0, 1, 0x60, 0, // xy, u8, rgba8
+        GX_POINTS, 0, 1, 7, 8, 0xff, 0x48,
+    };
+    GX_HLE_FIFO_WriteBurst(stream, sizeof(stream));
+    const auto bytes = capture_fifo();
+    const std::array<uint8_t, 10> tail{GX_POINTS, 0, 1, 7, 8, 0x12, 0x34, 0x56, 0x78, 0x48};
+    ASSERT_GE(bytes.size(), tail.size());
+    EXPECT_TRUE(std::equal(tail.rbegin(), tail.rend(), bytes.rbegin()));
+}
+
+TEST_F(RuntimeFifoInvalidationTest, AliasedMatrixRegistersReachAurora) {
+    const uint8_t stream[]{0x08, 0x3f, 0, 0, 0, 6, 0x08, 0x49, 0, 0, 0, 0x1e};
+    GX_HLE_FIFO_WriteBurst(stream, sizeof(stream));
+    decode_fifo(capture_fifo());
+    EXPECT_EQ(gxState().currentPnMtx, 2u);
+    EXPECT_EQ(gxState().cpRegCache[0x40], 0x1eu);
+}
+
 TEST_F(RuntimeFifoInvalidationTest, FlattenedNormalDrawKeepsFollowingBpWriteOnCachedReplay) {
     const uint8_t list[]{
         0x08, 0xa1, 0, 0, 0x11, 0, // normal array at 0x80001100
@@ -249,6 +315,74 @@ TEST_F(RuntimeFifoInvalidationTest, FlattenedNormalDrawKeepsFollowingBpWriteOnCa
         // without a cache flush the next call must still use the captured bp command
         g_guestBytes[sizeof(list) - 1] = 0;
     }
+}
+
+TEST_F(RuntimeFifoInvalidationTest, DisplayListMetricsLeavesFollowingInvalidationIntact) {
+    const uint8_t list[]{0x44, 0x48, 0, 0, 0, 0, 0, 0, 0};
+    std::memcpy(g_guestBytes.data(), list, sizeof(list));
+    GxNotifyDisplayListMemoryWrite(kGuestBase, sizeof(list));
+    GX__CallDisplayList(kGuestBase, sizeof(list));
+    EXPECT_EQ(capture_fifo(), (std::vector<uint8_t>{0x48}));
+}
+
+TEST_F(RuntimeFifoInvalidationTest, NestedMetricsKeepsChildAndParentCommandsInOrder) {
+    const uint8_t child[]{
+        0x44,
+        0x08, 0x50, 0, 0, 4, 0,
+        0x08, 0x60, 0, 0, 0, 2,
+    };
+    const uint8_t parent[]{
+        0x40, 0x80, 0, 0x11, 0, 0, 0, 0, sizeof(child),
+        0x08, 0x60, 0, 0, 0, 1,
+    };
+    std::memcpy(g_guestBytes.data(), parent, sizeof(parent));
+    std::memcpy(g_guestBytes.data() + 0x100, child, sizeof(child));
+    GxNotifyDisplayListMemoryWrite(kGuestBase, sizeof(parent));
+    GxNotifyDisplayListMemoryWrite(kGuestBase + 0x100, sizeof(child));
+    GX__CallDisplayList(kGuestBase, sizeof(parent));
+    EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_POS], GX_INDEX8);
+    EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_TEX0], GX_DIRECT);
+}
+
+TEST_F(RuntimeFifoInvalidationTest, CachedDisplayListNormalizesCpAliasesAndFloatFormats) {
+    const uint8_t list[]{0x08, 0x5f, 0, 0, 2, 0, 0x08, 0x78, 0, 0, 0, 0x0e};
+    std::memcpy(g_guestBytes.data(), list, sizeof(list));
+    GxNotifyDisplayListMemoryWrite(kGuestBase, sizeof(list));
+    const auto key = GxDisplayListScanCache::MakeIdentityKey(kGuestBase, sizeof(list), HashScanLayoutState());
+    for (int pass = 0; pass < 2; ++pass) {
+        g_hleGxState = {};
+        GX__CallDisplayList(kGuestBase, sizeof(list));
+        decode_fifo(capture_fifo());
+        EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_POS], GX_DIRECT);
+        EXPECT_EQ(g_hleGxState.vtxAttrFmt[0][GX_VA_POS].cnt, GX_POS_XY);
+        EXPECT_EQ(g_hleGxState.vtxAttrFmt[0][GX_VA_POS].type, GX_F32);
+        EXPECT_EQ(gxState().vtxFmts[0].attrs[GX_VA_POS].type, GX_F32);
+        const auto* record = DlScanCache().Find(key);
+        ASSERT_NE(record, nullptr);
+        EXPECT_FALSE(record->streamIsSource);
+        ASSERT_EQ(record->cpWrites.size(), 2u);
+        EXPECT_EQ(record->cpWrites[0].reg, 0x50);
+        EXPECT_EQ(record->cpWrites[1].reg, 0x70);
+        EXPECT_EQ(record->stream, (std::vector<uint8_t>{0x08, 0x50, 0, 0, 2, 0, 0x08, 0x70, 0, 0, 0, 8}));
+        EXPECT_EQ(std::memcmp(g_guestBytes.data(), list, sizeof(list)), 0);
+    }
+}
+
+TEST_F(RuntimeFifoInvalidationTest, RegisterOnlyDisplayListChecksLiveBytesLikeVertexShadow) {
+    const uint8_t list[]{0x08, 0x50, 0, 0, 2, 0};
+    std::memcpy(g_guestBytes.data(), list, sizeof(list));
+    GxNotifyDisplayListMemoryWrite(kGuestBase, sizeof(list));
+    const auto call = [&] {
+        g_hleGxState = {};
+        GX__CallDisplayList(kGuestBase, sizeof(list));
+        decode_fifo(capture_fifo());
+        return g_hleGxState.vtxDesc[GX_VA_POS];
+    };
+    EXPECT_EQ(call(), GX_DIRECT);
+    EXPECT_EQ(call(), GX_DIRECT);
+    g_guestBytes[4] = 4;
+    EXPECT_EQ(call(), GX_INDEX8);
+    EXPECT_EQ(gxState().vtxDesc[GX_VA_POS], GX_INDEX8);
 }
 
 TEST_F(RuntimeFifoInvalidationTest, SameAddressUploadsNewVerticesAfterInvalidation) {

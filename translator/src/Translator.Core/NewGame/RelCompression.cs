@@ -23,7 +23,7 @@ public static class RelCompression
         {
             input = 1;
             size = Next() | Next() << 8 | Next() << 16;
-            if (size == 0 && file[0] == 0x11)
+            if (size == 0)
                 size = Next() | Next() << 8 | Next() << 16 | Next() << 24;
         }
         if (size is <= 0 or > 0x4000000)

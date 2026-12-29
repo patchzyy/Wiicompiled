@@ -4,14 +4,16 @@
 namespace NetworkHle {
 
 static int32_t NewWiiSocket(uint32_t af, uint32_t type, uint32_t protocol) {
+    constexpr int32_t SO_EAFNOSUPPORT = 5;
+    constexpr int32_t SO_EPROTOTYPE = 69;
+    const int nativeAf = MapWiiAf(af);
+    if (nativeAf < 0) return -SO_EAFNOSUPPORT;
+    if (protocol != 0) return -SO_EPROTONOSUPPORT;
+    if (type != kWiiSockStream && type != kWiiSockDgram) return -SO_EPROTOTYPE;
     if (!EnsureSocketRuntime()) {
         return -SO_EINVAL;
     }
-    const int nativeAf = MapWiiAf(af);
     const int nativeType = MapWiiSocketType(type);
-    if (nativeAf < 0 || nativeType < 0) {
-        return -SO_EINVAL;
-    }
     NativeSocket s = ::socket(nativeAf, nativeType, protocol);
     const int hostError = s == kInvalidSocket ? NativeLastError() : 0;
     const int32_t wiiFd = AddWiiSocket(s, nativeAf, nativeType, static_cast<int>(protocol));
@@ -82,9 +84,10 @@ int32_t ReceiveFromNow(uint32_t fd, uint32_t flags, uint32_t dataAddress,
                        uint32_t dataSize, uint32_t fromAddress, uint32_t fromSize) {
     WiiSocket* socket = GetWiiSocket(fd);
     if (!socket) return -SO_EBADF;
+    if (!fromSize) fromAddress = 0;
     if (dataSize > static_cast<uint32_t>(INT32_MAX) ||
         (dataSize && (!dataAddress || !Memory::Contains(dataAddress, dataSize))) ||
-        (fromAddress && (fromSize < 8u || !Memory::Contains(fromAddress, 8u)))) {
+        (fromSize && (!fromAddress || fromSize < 8u || !Memory::Contains(fromAddress, 8u)))) {
         return -SO_EINVAL;
     }
     char empty = 0;
@@ -134,6 +137,10 @@ static int MapSockOptName(uint32_t optname) {
         return SO_SNDBUF;
     case 0x1002:
         return SO_RCVBUF;
+    case 0x1003:
+        return SO_SNDLOWAT;
+    case 0x1004:
+        return SO_RCVLOWAT;
     case 0x1008:
         return SO_TYPE;
     case 0x1009:
@@ -287,7 +294,11 @@ int32_t HandleIpTopIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t 
         WiiSocket* s = GetWiiSocket(Memory::Read32(inBuf));
         if (!s) return -SO_EBADF;
         const int level = MapSockOptLevel(Memory::Read32(inBuf + 4));
-        const int optname = MapSockOptName(Memory::Read32(inBuf + 8));
+        const uint32_t option = Memory::Read32(inBuf + 8);
+        if (level == IPPROTO_TCP && (option == 0x2001 || option == 0x2005)) {
+            return SO_SUCCESS;
+        }
+        const int optname = MapSockOptName(option);
         const uint32_t optLen = std::min<uint32_t>(Memory::Read32(inBuf + 0x0C), inLen - 0x10);
         const char* optVal = reinterpret_cast<const char*>(Memory::GetPointer(inBuf + 0x10, optLen));
         return SocketResult(setsockopt(s->native, level, optname, optVal, static_cast<int>(optLen)), false);
@@ -327,8 +338,8 @@ int32_t HandleIpTopIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t 
         }
 
         const int32_t result = SocketResult(shutdown(s->native, static_cast<int>(how)), false);
-        if (result == 0 && (how == 0 || how == 2)) {
-            AbortPendingDeferredReceives(wiiFd, 0);
+        if (how == 0 || how == 2) {
+            AbortPendingDeferredReceives(wiiFd, -SO_ENOTCONN);
         }
         if (how == 1 || how == 2) {
             // Dolphin aborts a pending blocking connect with -SO_ENETUNREACH
@@ -533,10 +544,9 @@ int32_t HandleIpTopIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const s
         }
         const uint32_t fd = Memory::Read32(in[0].address);
         const uint32_t flags = Memory::Read32(in[0].address + 4u);
-        const bool hasFrom = out.size() > 1 && out[1].address && out[1].size >= 8u;
+        const IoVector from = out.size() > 1 ? out[1] : IoVector{};
         return ReceiveFromNow(fd, flags, out[0].address, out[0].size,
-                              hasFrom ? out[1].address : 0u,
-                              hasFrom ? out[1].size : 0u);
+                              from.address, from.size);
     }
     default:
         return -SO_EINVAL;

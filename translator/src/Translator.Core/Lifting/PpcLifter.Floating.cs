@@ -144,35 +144,34 @@ public sealed partial class PpcLifter
                 }
             case "fneg" when operands.Count == 2:
             case "fneg." when operands.Count == 2:
-                return new[] { new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(0), "fneg") };
+                return LiftWithFpscrRecord(ins, new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(0), "fneg"));
 
             case "fabs" when operands.Count == 2:
             case "fabs." when operands.Count == 2:
-                return new[] { new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(0), "fabs") };
+                return LiftWithFpscrRecord(ins, new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(0), "fabs"));
 
             case "fnabs" when operands.Count == 2:
             case "fnabs." when operands.Count == 2:
-                return new[]
-                {
+                return LiftWithFpscrRecord(ins,
                     new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(0), "fabs"),
-                    new IrBinary(operands[0], IrValue.Register(operands[0]), IrValue.Imm(0), "fneg")
-                };
+                    new IrBinary(operands[0], IrValue.Register(operands[0]), IrValue.Imm(0), "fneg"));
 
             case "fmr" when operands.Count == 2:
             case "fmr." when operands.Count == 2:
-                return new[] { new IrAssign(operands[0], IrValue.Register(operands[1])) };
+                return LiftWithFpscrRecord(ins, new IrAssign(operands[0], IrValue.Register(operands[1])));
 
             case "fctiw" when operands.Count == 2:
             case "fctiw." when operands.Count == 2:
-                return new[] { new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(0), "fctiw") };
+                return LiftWithFpscrRecord(ins, new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(0), "fctiw"));
 
             case "fctiwz" when operands.Count == 2:
             case "fctiwz." when operands.Count == 2:
-                return new[] { new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(0), "fctiwz") };
+                return LiftWithFpscrRecord(ins, new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(0), "fctiwz"));
 
             case "fsel" when operands.Count == 4:
             case "fsel." when operands.Count == 4:
-                return new[] { new IrCall(operands[0], "PPC_Fsel", new[] { IrValue.Register(operands[1]), IrValue.Register(operands[3]), IrValue.Register(operands[2]) }) };
+                return LiftWithFpscrRecord(ins, new IrCall(operands[0], "PPC_Fsel",
+                    [IrValue.Register(operands[1]), IrValue.Register(operands[3]), IrValue.Register(operands[2])]));
 
             case "frsqrte" when operands.Count == 2:
             case "frsqrte." when operands.Count == 2:
@@ -224,7 +223,7 @@ public sealed partial class PpcLifter
                         20 => new[] { new IrCall($"f{rD}", "PPC_Fsubs", new[] { IrValue.Register($"f{rA}"), IrValue.Register($"f{rB}") }) }, // fsubs
                         21 => new[] { new IrCall($"f{rD}", "PPC_Fadds", new[] { IrValue.Register($"f{rA}"), IrValue.Register($"f{rB}") }) }, // fadds
                         22 => new[] { new IrCall($"f{rD}", "PPC_Fsqrt", new[] { IrValue.Register($"f{rB}") }) }, // fsqrts
-                        23 => new[] { new IrCall($"f{rD}", "PPC_Fsel", new[] { IrValue.Register($"f{rA}"), IrValue.Register($"f{rB}"), IrValue.Register($"f{rC}") }) }, // fsel
+                        23 => LiftWithFpscrRecord(ins, new IrCall($"f{rD}", "PPC_Fsel", [IrValue.Register($"f{rA}"), IrValue.Register($"f{rB}"), IrValue.Register($"f{rC}")])),
                         24 => new[] { new IrCall($"f{rD}", "PPC_Fres", new[] { IrValue.Register($"f{rB}") }) }, // fres
                         25 => new[] { new IrCall($"f{rD}", "PPC_Fmuls", new[] { IrValue.Register($"f{rA}"), IrValue.Register($"f{rC}") }) }, // fmuls (uses A and C)
                         26 => new[] { new IrCall($"f{rD}", "PPC_Frsqrte", new[] { IrValue.Register($"f{rB}") }) }, // frsqrtes
@@ -253,7 +252,7 @@ public sealed partial class PpcLifter
                         20 => new[] { new IrBinary($"f{rD}", IrValue.Register($"f{rA}"), IrValue.Register($"f{rB}"), "sub") },
                         21 => new[] { new IrBinary($"f{rD}", IrValue.Register($"f{rA}"), IrValue.Register($"f{rB}"), "add") },
                         22 => new[] { new IrCall($"f{rD}", "PPC_Fsqrt", new[] { IrValue.Register($"f{rB}") }) }, // fsqrt
-                        23 => new[] { new IrCall($"f{rD}", "PPC_Fsel", new[] { IrValue.Register($"f{rA}"), IrValue.Register($"f{rB}"), IrValue.Register($"f{rC}") }) }, // fsel
+                        23 => LiftWithFpscrRecord(ins, new IrCall($"f{rD}", "PPC_Fsel", [IrValue.Register($"f{rA}"), IrValue.Register($"f{rB}"), IrValue.Register($"f{rC}")])),
                         24 => new[] { new IrCall($"f{rD}", "PPC_Fres", new[] { IrValue.Register($"f{rB}") }) }, // fres
                         25 => new[] { new IrBinary($"f{rD}", IrValue.Register($"f{rA}"), IrValue.Register($"f{rC}"), "mul") }, // fmul uses A and C
                         26 => new[] { new IrCall($"f{rD}", "PPC_Frsqrte", new[] { IrValue.Register($"f{rB}") }) }, // frsqrte

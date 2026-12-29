@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace NandUsage {
 
@@ -18,6 +20,22 @@ constexpr size_t kMaxNameLength = 12;
 inline bool Visible(std::filesystem::file_status status, size_t nameLength, bool atRoot) {
     if (!nameLength || nameLength > kMaxNameLength) return false;
     return std::filesystem::is_directory(status) || (!atRoot && std::filesystem::is_regular_file(status));
+}
+
+inline std::optional<std::vector<std::string>> ReadDirectory(const std::filesystem::path& directory, bool root) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(directory, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        const auto status = it->symlink_status(ec);
+        if (ec) return std::nullopt;
+        const auto name = it->path().filename().u8string();
+        if (Visible(status, name.size(), root)) names.emplace_back(name.begin(), name.end());
+    }
+    if (ec) return std::nullopt;
+    // entries without fst metadata use descending filename order.
+    std::sort(names.rbegin(), names.rend());
+    return names;
 }
 
 struct Usage {

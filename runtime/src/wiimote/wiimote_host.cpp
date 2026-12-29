@@ -113,13 +113,11 @@ struct MappedRemote {
 
     void Sample(SDL_Gamepad* pad) {
         const bool blocked = InputBindings::InputBlocked();
-        bool pressed = false;
         auto value = [&](const char* key) {
             const auto it = bindings.find(key);
             if (blocked || it == bindings.end()) return 0.f;
             const auto& [first, second] = it->second;
             const auto v = std::max(InputBindings::ReadNative(pad, first), InputBindings::ReadNative(pad, second));
-            pressed |= v > 0.5f;
             return v < 0.12f ? 0.f : v;
         };
         auto next = MapRemoteInput(extension, value, pointer && !blocked && !g_useMouse, NowUs());
@@ -129,8 +127,8 @@ struct MappedRemote {
             const auto buttons = SDL_GetMouseState(nullptr, nullptr);
             if (buttons & SDL_BUTTON_LMASK) next.buttons |= 0x08;
             if (buttons & SDL_BUTTON_RMASK) next.buttons |= 0x04;
-            pressed = next.buttons != 0;
         }
+        const bool pressed = AnyButtonDown(next, extension);
         const bool present = pad || mouseOnly;
         std::lock_guard lock(mutex);
         if (present && (!connected || (pressed && !held && asleep))) {

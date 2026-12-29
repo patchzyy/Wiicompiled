@@ -15,78 +15,33 @@ public static partial class PpcDecoder
         var bo = field0;
         var bi = field1;
 
-        if (xo == 16) // bclr
+        if (xo is 16 or 528)
         {
-            var isAlways = bo == 20;  // BI is ignored when BO says "always"
-            var crField = bi / 4;
-            if (isAlways)
+            var isAlways = IsBranchAlways(bo);
+            if (xo == 528)
+            {
+                mnemonic = isAlways ? (lk ? "bctrl" : "bctr") : (lk ? "bcctrl" : "bcctr");
+            }
+            else if (isAlways)
             {
                 mnemonic = lk ? "blrl" : "blr";
             }
-            else if (lk)
+            else if (TryDecodeCrBranchMnemonic(bo, bi) is { } branchMnemonic)
             {
-                // Conditional with link - use extended mnemonics with 'l' suffix if possible
-                var crBit = bi % 4;
-                mnemonic = (bo, crBit) switch
-                {
-                    (12, 0) => "bltlrl",
-                    (12, 1) => "bgtlrl",
-                    (12, 2) => "beqlrl",
-                    (12, 3) => "bsolrl",
-                    (4, 0) => "bgelrl",
-                    (4, 1) => "blelrl",
-                    (4, 2) => "bnelrl",
-                    (4, 3) => "bnslrl",
-                    _ => "bclrl"
-                };
+                mnemonic = branchMnemonic + (lk ? "lrl" : "lr");
             }
             else
             {
-                // Conditional without link - extended mnemonics for common CR-based returns.
-                // BO=12 branches when the CR bit is 1, BO=4 branches when it is 0.
-                var crBit = bi % 4;
-                mnemonic = (bo, crBit) switch
-                {
-                    (12, 0) => "bltlr",
-                    (12, 1) => "bgtlr",
-                    (12, 2) => "beqlr",
-                    (12, 3) => "bsolr",
-                    (4, 0) => "bgelr",
-                    (4, 1) => "blelr",
-                    (4, 2) => "bnelr",
-                    (4, 3) => "bnslr",
-                    _ => "bclr"
-                };
+                mnemonic = lk ? "bclrl" : "bclr";
             }
 
             isCall = lk;
-            isReturn = !lk && mnemonic.EndsWith("lr", StringComparison.OrdinalIgnoreCase);
+            // an unlinked, unconditional bctr ends the block unless it resolves to a jump table
+            isReturn = !lk && (xo == 16 || isAlways);
             isCond = !isAlways;
-            if (isCond && crField != 0)
+            if ((bo & 0x10) == 0 && bi / 4 != 0)
             {
-                operands.Add(CrField(crField));
-            }
-        }
-        else if (xo == 528) // bcctr
-        {
-            var isAlways = bo == 20;  // BI is ignored when BO says "always"
-            var crField = bi / 4;
-            if (isAlways)
-            {
-                mnemonic = lk ? "bctrl" : "bctr";
-            }
-            else
-            {
-                mnemonic = lk ? "bcctrl" : "bcctr";
-            }
-            isCall = lk;
-            // Unconditional bctr never falls through (tail/virtual dispatch, or later a switch
-            // terminator via JumpTableDetector); the disassembler must not treat it as linear code.
-            isReturn = !lk && isAlways;
-            isCond = !isAlways;
-            if (isCond && crField != 0)
-            {
-                operands.Add(CrField(crField));
+                operands.Add(CrField(bi / 4));
             }
         }
         else if (xo == 50)

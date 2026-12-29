@@ -43,6 +43,16 @@ struct GxDisplayCopy {
             return tvFormat == 8 ? VI_NON_INTERLACE : VI_PROGRESSIVE;
         }
 
+        uint16_t DisplayControl(uint16_t control) const {
+            const uint32_t format = tvFormat <= VI_DEBUG ? tvFormat : VI_NTSC;
+            const uint32_t scan = (scanMode != VI_INTERLACE ? 4u : 0u) | (scanMode == 3 ? 8u : 0u);
+            return static_cast<uint16_t>((control & ~0x30cu) | (format << 8) | scan);
+        }
+
+        uint16_t ClockSelect(uint16_t clock) const {
+            return static_cast<uint16_t>((clock & ~1u) | (ScanMode() == VI_PROGRESSIVE));
+        }
+
         std::chrono::microseconds Interval() const {
             return std::chrono::microseconds(Pal50() ? 20000 : 16666);
         }
@@ -69,6 +79,16 @@ struct GxDisplayCopy {
     bool scanModeChanged = false;
     bool waitForFirstField = false;
     ViDisplayBuffer display;
+
+    static uint32_t BootMode(uint32_t bootFormat, uint16_t control, uint16_t clock) {
+        uint32_t format = (control >> 8) & 3u;
+        // pal60 boots with a pal region and ntsc display timing.
+        if (bootFormat == VI_EURGB60 || (bootFormat == VI_PAL && format == VI_NTSC)) {
+            format = VI_EURGB60;
+        }
+        const uint32_t scan = (clock & 1u) ? VI_PROGRESSIVE : (control >> 2) & 1u;
+        return VI_TVMODE(format, scan);
+    }
 
     void InitMode(uint32_t mode) {
         pending.tvFormat = flushed.tvFormat = current.tvFormat = mode >> 2;

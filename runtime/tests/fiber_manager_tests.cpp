@@ -641,7 +641,7 @@ void TestMutexPollWakesRetraceWaiter()
     CHECK(g_cpu.gpr[29] == 0x29292929 && OS_HLE_InterruptsEnabled());
 }
 
-void TestEmptyWakeupHonorsPendingSwitch()
+void TestEmptyWakeupHonorsPendingSwitch(int32_t enabledCount)
 {
     Fixture fixture;
     Register(kEntry, ReturningWorker);
@@ -654,7 +654,7 @@ void TestEmptyWakeupHonorsPendingSwitch()
     g_cpu.gpr[3] = kMutex;
     OSWakeupThread_HLE(&g_cpu);
     CHECK(g_stage == 0 && Memory::Read32(kSchedulerReschedCounterAddr) == 1);
-    Memory::Write32(kSchedulerIdleFlagAddr, 0);
+    Memory::Write32(kSchedulerIdleFlagAddr, static_cast<uint32_t>(enabledCount));
     g_advancingRetrace = true;
     g_cpu.gpr[3] = kMutex;
     OSWakeupThread_HLE(&g_cpu);
@@ -1257,7 +1257,8 @@ int main()
     TestCancelSleepingThread();
     TestJoinRechecksActiveList();
     TestWakeAllWaiters();
-    TestEmptyWakeupHonorsPendingSwitch();
+    TestEmptyWakeupHonorsPendingSwitch(0);
+    TestEmptyWakeupHonorsPendingSwitch(-1);
     TestMutexPollWakesRetraceWaiter();
     TestIdleSwitchCallback();
     TestRepeatedExplicitExits();

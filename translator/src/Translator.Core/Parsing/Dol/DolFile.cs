@@ -21,7 +21,7 @@ public sealed class DolFile
         EntryPoint = entryPoint;
         BssAddress = bssAddress;
         BssSize = bssSize;
-        MemoryRange = CalculateRange(sections, bssAddress, bssSize);
+        MemoryRange = sections.Select(section => section.Range).DefaultIfEmpty().Aggregate(AddressRange.Union);
     }
 
     public IReadOnlyList<DolSection> Sections { get; }
@@ -31,6 +31,27 @@ public sealed class DolFile
     public AddressRange MemoryRange { get; }
 
     public IEnumerable<DolSection> ExecutableSections => Sections.Where(s => s.IsExecutable);
+
+    internal bool TryReadWord(uint address, out uint word)
+    {
+        word = 0;
+        if ((address & 3) != 0)
+            return false;
+
+        // later sections overwrite earlier bytes, even for a partial overlap
+        for (var i = 0; i < sizeof(uint); i++, address++)
+        {
+            var index = Sections.Count - 1;
+            while (index >= 0 && (!Sections[index].HasData || !Sections[index].Range.Contains(address)))
+                index--;
+            if (index < 0)
+                return false;
+
+            var section = Sections[index];
+            word = (word << 8) | section.Data.Span[(int)(address - section.VirtualAddress)];
+        }
+        return true;
+    }
 
     public static DolFile Load(string path)
     {
@@ -44,6 +65,9 @@ public sealed class DolFile
         {
             throw new ArgumentException("DOL parsing requires a seekable stream", nameof(stream));
         }
+
+        if (stream.Length is < 0xE4 or > uint.MaxValue)
+            throw new InvalidDataException($"Invalid DOL file size 0x{stream.Length:X}.");
 
         using var reader = new BigEndianBinaryReader(stream, leaveOpen: true);
 
@@ -62,96 +86,27 @@ public sealed class DolFile
         var sections = new List<DolSection>();
 
         for (var i = 0; i < TextCount; i++)
-        {
-            if (textSizes[i] == 0)
-            {
-                continue;
-            }
-
-            var data = ReadSectionData(stream, textOffsets[i], textSizes[i]);
-            sections.Add(new DolSection(
-                index: i,
-                name: TextNames.ElementAtOrDefault(i) ?? $"text{i}",
-                kind: SectionKind.Text,
-                fileOffset: textOffsets[i],
-                virtualAddress: textAddresses[i],
-                size: textSizes[i],
-                data: data));
-        }
+            AddSection(i, TextNames[i], SectionKind.Text, textOffsets[i], textAddresses[i], textSizes[i]);
 
         for (var i = 0; i < DataCount; i++)
-        {
-            if (dataSizes[i] == 0)
-            {
-                continue;
-            }
+            AddSection(i, DataNames[i], SectionKind.Data, dataOffsets[i], dataAddresses[i], dataSizes[i]);
 
-            var data = ReadSectionData(stream, dataOffsets[i], dataSizes[i]);
-            sections.Add(new DolSection(
-                index: i,
-                name: DataNames.ElementAtOrDefault(i) ?? $"data{i}",
-                kind: SectionKind.Data,
-                fileOffset: dataOffsets[i],
-                virtualAddress: dataAddresses[i],
-                size: dataSizes[i],
-                data: data));
-        }
+        AddSection(sections.Count, ".bss", SectionKind.Bss, 0, bssAddress, bssSize);
+        return new DolFile(new ReadOnlyCollection<DolSection>(sections), entryPoint, bssAddress, bssSize);
 
-        if (bssSize > 0)
+        void AddSection(int index, string name, SectionKind kind, uint offset, uint address, uint size)
         {
-            sections.Add(new DolSection(
-                index: sections.Count,
-                name: ".bss",
-                kind: SectionKind.Bss,
-                fileOffset: 0,
-                virtualAddress: bssAddress,
-                size: bssSize,
-                data: ReadOnlyMemory<byte>.Empty));
-        }
-
-        foreach (var section in sections)
-        {
-            if (section.Size > uint.MaxValue - section.VirtualAddress)
+            if (size == 0)
+                return;
+            if (size > uint.MaxValue - address)
             {
                 throw new InvalidDataException(
-                    $"DOL section {section.Name} at 0x{section.VirtualAddress:X8} with size 0x{section.Size:X} exceeds the address space.");
-            }
-        }
-
-        return new DolFile(new ReadOnlyCollection<DolSection>(sections), entryPoint, bssAddress, bssSize);
-    }
-
-    private static AddressRange CalculateRange(IEnumerable<DolSection> sections, uint bssAddress, uint bssSize)
-    {
-        var hasAny = false;
-        uint start = uint.MaxValue;
-        uint end = 0;
-
-        foreach (var section in sections)
-        {
-            if (section.Size == 0)
-            {
-                continue;
+                    $"DOL section {name} at 0x{address:X8} with size 0x{size:X} exceeds the address space.");
             }
 
-            hasAny = true;
-            start = Math.Min(start, section.VirtualAddress);
-            end = Math.Max(end, section.Range.End);
+            var data = kind == SectionKind.Bss ? ReadOnlyMemory<byte>.Empty : ReadSectionData(stream, offset, size);
+            sections.Add(new DolSection(index, name, kind, offset, address, size, data));
         }
-
-        if (bssSize > 0)
-        {
-            hasAny = true;
-            start = Math.Min(start, bssAddress);
-            end = Math.Max(end, checked(bssAddress + bssSize));
-        }
-
-        if (!hasAny)
-        {
-            return new AddressRange(0, 0);
-        }
-
-        return new AddressRange(start, end);
     }
 
     private static uint[] ReadArray(BigEndianBinaryReader reader, int offset, int count)
@@ -167,17 +122,14 @@ public sealed class DolFile
 
     private static ReadOnlyMemory<byte> ReadSectionData(Stream stream, uint offset, uint size)
     {
-        if (size == 0)
-        {
-            return ReadOnlyMemory<byte>.Empty;
-        }
-
         // check before allocating, a broken header can ask for gigabytes
         if ((long)offset + size > stream.Length)
         {
             throw new InvalidDataException(
                 $"Section at file offset 0x{offset:X} is truncated; expected {size} bytes.");
         }
+        if (size > Array.MaxLength)
+            throw new InvalidDataException($"DOL section at file offset 0x{offset:X} is too large ({size} bytes).");
 
         var data = new byte[checked((int)size)];
         stream.Seek(offset, SeekOrigin.Begin);

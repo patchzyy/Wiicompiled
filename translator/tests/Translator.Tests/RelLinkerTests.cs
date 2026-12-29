@@ -67,6 +67,60 @@ public sealed class RelLinkerTests
     }
 
     [Fact]
+    public void ReferenceMarkersAdvanceTheCursorWithoutPatchingOrImporting()
+    {
+        var bytes = CreateBytes(1, [Blr], [1, 2, 3], 0,
+            new RelRelocation(0, R_DOLPHIN_MRKREF, Data, 4, 0, 0),
+            new RelRelocation(0, R_PPC_ADDR32, Data, 8, 0, 0x80004000),
+            new RelRelocation(9, R_DOLPHIN_MRKREF, Data, 12, 0, 0));
+        var image = RelFile.Parse("markers.rel", bytes).BuildImage(0x80500000);
+        Assert.Equal(2u, Word(image, CodeOffset + 8));
+        Assert.Equal(0x80004000u, Word(image, CodeOffset + 12));
+    }
+
+    [Fact]
+    public void SelfRelocationsFollowDolAndLoadedProvidersRegardlessOfTableOrder()
+    {
+        var bytes = CreateBytes(1, [Blr], [0, 0], 0,
+            new RelRelocation(1, R_PPC_ADDR16_LO, Data, 2, Code, 0),
+            new RelRelocation(1, R_PPC_ADDR16_LO, Data, 6, Code, 0),
+            new RelRelocation(2, R_PPC_ADDR32, Data, 4, Code, 4),
+            new RelRelocation(0, R_PPC_ADDR32, Data, 0, 0, 0xABCD1234));
+        var provider = RelFile.Parse("provider.rel", CreateBytes(2, [Blr, Blr], [0]));
+        var consumer = RelFile.Parse("order.rel", bytes);
+        var image = RelLinker.Link([(provider, 0x80600000), (consumer, 0x80500000)])[1];
+        Assert.Equal(0xABCD0080u, Word(image, CodeOffset + 4));
+        Assert.Equal(0x80600080u, Word(image, CodeOffset + 8));
+    }
+
+    [Fact]
+    public void OnlyTheFirstStreamForAnImportedModuleIsApplied()
+    {
+        var bytes = CreateBytes(1, [Blr], [0], 0,
+            new RelRelocation(0, R_PPC_ADDR32, Data, 0, 0, 0x80004000),
+            new RelRelocation(1, R_PPC_ADDR32, Data, 0, 0, 0x80005000));
+        var imports = BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(0x28));
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(imports + 8), 0);
+        var image = RelFile.Parse("duplicate.rel", bytes).BuildImage(0x80500000);
+        Assert.Equal(0x80004000u, Word(image, CodeOffset + 4));
+    }
+
+    [Fact]
+    public void BssIsZeroAfterAllInitialRelocations()
+    {
+        var bytes = CreateBytes(1, [Blr], [0], 12,
+            new RelRelocation(0, R_PPC_ADDR32, Bss, 0, 0, 0x80004000),
+            new RelRelocation(1, R_PPC_ADDR32, Bss, 4, Code, 0),
+            new RelRelocation(2, R_PPC_ADDR32, Bss, 8, Code, 0));
+        var consumer = RelFile.Parse("consumer.rel", bytes, floating: true);
+        var provider = RelFile.Parse("provider.rel", CreateBytes(2, [Blr], [0]), floating: true);
+        var images = RelLinker.Link([(consumer, null), (provider, null)]);
+        Assert.Equal(0u, Word(images[0], consumer.BssOffset));
+        Assert.Equal(0u, Word(images[0], consumer.BssOffset + 4));
+        Assert.Equal(0u, Word(images[0], consumer.BssOffset + 8));
+    }
+
+    [Fact]
     public void SkipsLongGapsAndResetsTheOffsetAtEachSection()
     {
         var rel = Load(1, [Blr], new uint[0x4001], relocations:

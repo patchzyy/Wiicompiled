@@ -41,7 +41,12 @@ public static class CpkModules
                 if (size != unpacked)
                 {
                     if (!bytes.AsSpan().StartsWith("CRILAYLA"u8)) continue;
-                    bytes = Decode(bytes, (int)unpacked);
+                    try { bytes = Decode(bytes, (int)unpacked); }
+                    catch (InvalidDataException)
+                    {
+                        Console.WriteLine($"Skipping damaged archive member: {name}");
+                        continue;
+                    }
                 }
                 modules.Add((name, bytes));
             }
@@ -58,7 +63,7 @@ public static class CpkModules
     {
         private readonly byte[] _bytes;
         private readonly int _strings, _end, _stride;
-        private readonly Dictionary<string, (int At, int Size, int Step)> _columns = [];
+        private readonly Dictionary<string, (int At, int Size, int Step, int Type)> _columns = [];
         public int Count { get; }
 
         public Utf(Stream file, long offset, ReadOnlySpan<byte> tag)
@@ -90,10 +95,11 @@ public static class CpkModules
                 var flags = _bytes[cursor];
                 var name = StringAt(Word(cursor + 1));
                 cursor += 5;
-                var width = (flags & 15) switch { 0 or 1 => 1, 2 or 3 => 2, 4 or 5 or 8 or 10 => 4, 6 or 7 or 9 or 11 => 8, _ => 0 };
+                var type = flags & 15;
+                var width = type switch { 0 or 1 => 1, 2 or 3 => 2, 4 or 5 or 8 or 10 => 4, 6 or 7 or 9 or 11 => 8, _ => 0 };
                 var storage = flags >> 4;
                 if (width == 0 || storage is not (1 or 3 or 5)) throw new InvalidDataException();
-                if (!_columns.TryAdd(name, (storage == 3 ? cursor : row, storage == 1 ? 0 : width, storage == 5 ? _stride : 0)))
+                if (!_columns.TryAdd(name, (storage == 3 ? cursor : row, storage == 1 ? 0 : width, storage == 5 ? _stride : 0, type)))
                     throw new InvalidDataException();
                 if (storage == 3) cursor += width;
                 if (storage == 5) row += width;
@@ -110,11 +116,16 @@ public static class CpkModules
             return length < 0 ? throw new InvalidDataException() : Encoding.UTF8.GetString(text[..length]);
         }
 
-        public string Text(string name, int row) => _columns.ContainsKey(name) ? StringAt(checked((int)Number(name, row))) : "";
+        public string Text(string name, int row)
+        {
+            if (!_columns.TryGetValue(name, out var column) || column.Size == 0) return "";
+            if (column.Type != 10) throw new InvalidDataException();
+            return StringAt(Word(column.At + row * column.Step));
+        }
 
         public long Number(string name, int row = 0)
         {
-            if (!_columns.TryGetValue(name, out var column)) throw new InvalidDataException();
+            if (!_columns.TryGetValue(name, out var column) || column.Type > 7) throw new InvalidDataException();
             var bytes = _bytes.AsSpan(column.At + row * column.Step, column.Size);
             return bytes.Length switch { 0 => 0, 1 => bytes[0], 2 => ReadUInt16BigEndian(bytes), 4 => ReadUInt32BigEndian(bytes),
                 _ => checked((long)ReadUInt64BigEndian(bytes)) };
@@ -146,14 +157,15 @@ public static class CpkModules
         {
             if (ReadBits(1) == 0) { result[--pos] = (byte)ReadBits(8); continue; }
             var distance = 3 + ReadBits(13);
+            if (pos + distance > size) throw new InvalidDataException();
             var length = 3;
             for (var width = 2; ; width = width switch { 2 => 3, 3 => 5, _ => 8 })
             {
                 var extra = ReadBits(width);
-                length = checked(length + extra);
+                length += extra;
+                if (length > pos - 256) throw new InvalidDataException();
                 if (extra != (1 << width) - 1) break;
             }
-            if (pos + distance > size || length > pos - 256) throw new InvalidDataException();
             for (var i = 0; i < length; i++, pos--) result[pos - 1] = result[pos - 1 + distance];
         }
         return result;

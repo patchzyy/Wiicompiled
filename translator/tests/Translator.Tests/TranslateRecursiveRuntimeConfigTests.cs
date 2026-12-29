@@ -130,6 +130,41 @@ public sealed class TranslateRecursiveRuntimeConfigTests
     }
 
     [Fact]
+    public void CallbackDiscoveryPreservesVolatilesAcrossJumpToNextInstructionOnly()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"translator-callback-branch-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(root, "Assets"));
+        try
+        {
+            const uint entry = 0x80001000u;
+            File.WriteAllBytes(Path.Combine(root, "Assets", "main.dol"), SyntheticDolFactory.CreateBytes(entry,
+                sections:
+                [
+                    SyntheticDolFactory.Text(0, entry,
+                        0x3C208001u, 0x3C408000u, 0x3DA08000u, // lis r1, r2 and r13
+                        0x3D808001u, // lis r12,0x8001
+                        0x42800004u, // bc 20,0,+4
+                        0x386C0120u, // addi r3,r12,0x120
+                        0x48000029u, // bl 0x80001040
+                        0x386C0140u, // r12 is volatile across the call
+                        0x4E800020u),
+                    SyntheticDolFactory.Text(1, entry + 0x40, 0x39800000u, 0x4E800020u),
+                    SyntheticDolFactory.Text(2, 0x80010120u, 0x38600001u, 0x4E800020u),
+                    SyntheticDolFactory.Text(3, 0x80010140u, 0x38600002u, 0x4E800020u)
+                ]));
+            var run = InvokeCliProcess(root, "translate-recursive", $"0x{entry:X8}", "--project",
+                WriteProject(root, entry), "--outdir", "out", "--output-metadata", "metadata.json");
+            Assert.True(run.ExitCode == 0, run.Output + run.Error);
+            Assert.True(File.Exists(Path.Combine(root, "out", "func_80010120.cpp")));
+            Assert.False(File.Exists(Path.Combine(root, "out", "func_80010140.cpp")));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void FunctionsThatNeedTheContextKeepTheOrdinaryCall()
     {
         var root = Path.Combine(Path.GetTempPath(), $"translator-context-call-{Guid.NewGuid():N}");

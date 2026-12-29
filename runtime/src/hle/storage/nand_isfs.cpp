@@ -72,6 +72,7 @@ static constexpr int32_t ES_DEV_FD = 3;
 static constexpr int32_t DOLPHIN_DEV_FD = 4;
 // dolphin exposes slot1 as a stub, separate from the front sd card reader
 static constexpr int32_t SDIO_SLOT1_DEV_FD = 6;
+static constexpr int32_t IOS_NO_ENTRY = -6;
 static constexpr int32_t ES_EINVAL = -1017;
 static constexpr uint32_t ES_IOCTL_GETDEVICEID = 0x07;
 static constexpr uint32_t ES_IOCTL_GETCONTENTCOUNT = 0x10;
@@ -441,7 +442,9 @@ extern "C" int32_t NAND_IOS_Open_HLE(uint32_t pathPtr, uint32_t mode) {
     if (std::strncmp(path, "/dev/", 5) == 0) {
         if (std::strcmp(path, "/dev/fs") == 0) {
             CreateDirectoryPath(GetNandBasePath() / CurrentNandDataDir().substr(1));
-            CreateDirectoryPath(GetNandBasePath() / "tmp");
+            for (const char* name : {"tmp", "sys", "ticket", "shared1", "shared2", "import", "meta", "wfs"}) {
+                CreateDirectoryPath(GetNandBasePath() / name);
+            }
             return ISFS_DEV_FD;
         }
         if (std::strcmp(path, "/dev/di") == 0) {
@@ -472,6 +475,7 @@ extern "C" int32_t NAND_IOS_Open_HLE(uint32_t pathPtr, uint32_t mode) {
     }
     
     if (pathStorage.size() >= 64 || !Memory::Contains(pathPtr, pathStorage.size() + 1)) return ISFS_EINVAL;
+    if (path[0] != '/') return IOS_NO_ENTRY;
     mode &= 3;
     const std::filesystem::path hostPath = TranslateNandPath(path);
     if (hostPath.empty()) {
@@ -589,11 +593,15 @@ enum ISFSCommand {
     ISFS_IOCTL_SHUTDOWN = 13,
 };
 
-static std::filesystem::path IsfsPath(uint32_t address, uint32_t length, uint32_t offset = 0) {
-    if (!address || length < offset + 64 || !Memory::Contains(address, offset + 64)) return {};
+static const char* ReadIsfsPath(uint32_t address, uint32_t length, uint32_t offset = 0) {
+    if (!address || length < offset + 64 || !Memory::Contains(address, offset + 64)) return nullptr;
     const auto* path = reinterpret_cast<const char*>(Memory::GetPointer(address + offset, 64));
-    if (!std::memchr(path, '\0', 64)) return {};
-    return TranslateNandPath(path);
+    if (!std::memchr(path, '\0', 64) || !NandFile::ValidIsfsPath(path)) return nullptr;
+    return path;
+}
+
+static std::filesystem::path IsfsPath(uint32_t address, uint32_t length, uint32_t offset = 0) {
+    return TranslateNandPath(ReadIsfsPath(address, length, offset));
 }
 
 extern "C" int32_t NAND_IOS_Ioctl_HLE(
@@ -638,15 +646,21 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
             case ISFS_IOCTL_CREATEFILE:
             case ISFS_IOCTL_SETATTR: {
                 if (!inBufPtr || inLen < 0x4a || !Memory::Contains(inBufPtr, 0x4a)) return ISFS_EINVAL;
-                const auto hostPath = IsfsPath(inBufPtr, inLen, 6);
-                if (hostPath.empty()) return ISFS_EINVAL;
-                if (cmd == ISFS_IOCTL_SETATTR) return PathExists(hostPath) ? ISFS_OK : ISFS_ENOENT;
-                if (PathExists(hostPath)) return ISFS_EEXIST;
-                if (cmd == ISFS_IOCTL_CREATEDIR) return CreateDirectoryPath(hostPath) ? ISFS_OK : ISFS_EIO;
-
-                CreateParentDirectories(hostPath);
-                const int result = RuntimeHostFile::CreateExclusive(hostPath);
-                return result == 0 ? ISFS_OK : result == EEXIST ? ISFS_EEXIST : ISFS_EIO;
+                const auto* path = ReadIsfsPath(inBufPtr, inLen, 6);
+                if (!path) return ISFS_EINVAL;
+                if (cmd == ISFS_IOCTL_SETATTR) {
+                    const auto hostPath = TranslateNandPath(path);
+                    if (hostPath.empty()) return ISFS_EINVAL;
+                    return PathExists(hostPath) ? ISFS_OK : ISFS_ENOENT;
+                }
+                switch (NandCreateEntry(path, cmd == ISFS_IOCTL_CREATEDIR)) {
+                    case NAND_RESULT_OK: return ISFS_OK;
+                    case NAND_RESULT_INVALID: return ISFS_EINVAL;
+                    case NAND_RESULT_EXISTS: return ISFS_EEXIST;
+                    case NAND_RESULT_NOEXISTS: return ISFS_ENOENT;
+                    case NAND_RESULT_MAXDEPTH: return ISFS_ENAMELEN;
+                    default: return ISFS_EUNKNOWN;
+                }
             }
 
             case ISFS_IOCTL_DELETE: {
@@ -824,49 +838,41 @@ static int32_t HandleIsfsReadDir(uint32_t numIn, uint32_t numOut, uint32_t vecto
 
     const IosVector pathVec = ReadIosVector(vectorPtr, 0);
     if (pathVec.size != 64) return ISFS_EINVAL;
+    const IosVector countOut = ReadIosVector(vectorPtr, countOnly ? 1 : 3);
+    if (!countOut.address || countOut.size != 4 || !Memory::Contains(countOut.address, 4))
+        return ISFS_EINVAL;
+
+    constexpr uint32_t kEntryWindow = NandUsage::kMaxNameLength + 1;
+    IosVector namesOut{};
+    uint32_t maxCount = 0;
+    if (!countOnly) {
+        const IosVector maxVec = ReadIosVector(vectorPtr, 1);
+        namesOut = ReadIosVector(vectorPtr, 2);
+        if (!maxVec.address || maxVec.size != 4 || !Memory::Contains(maxVec.address, 4) ||
+            !IsValidGuestRange(namesOut.address, namesOut.size)) return ISFS_EINVAL;
+        maxCount = Memory::Read32(maxVec.address);
+        if (uint64_t{maxCount} * kEntryWindow != namesOut.size) return ISFS_EINVAL;
+        // ios echoes the requested count even when the directory lookup fails.
+        Memory::Write32(countOut.address, maxCount);
+    }
+
     const auto hostPath = IsfsPath(pathVec.address, pathVec.size);
     if (hostPath.empty()) return ISFS_EINVAL;
     if (!IsDirectory(hostPath)) {
         return PathExists(hostPath) ? ISFS_EINVAL : ISFS_ENOENT;
     }
 
-    const bool root = hostPath == GetNandBasePath();
-    std::vector<std::string> names;
-    std::error_code ec;
-    std::filesystem::directory_iterator it(hostPath, ec), end;
-    for (; !ec && it != end; it.increment(ec)) {
-        const auto status = it->symlink_status(ec);
-        if (ec) return ISFS_EIO;
-        std::string name = HostPathText(it->path().filename());
-        if (NandUsage::Visible(status, name.size(), root)) names.push_back(std::move(name));
-    }
-    if (ec) return ISFS_EIO;
-    std::sort(names.begin(), names.end());
+    const auto names = NandUsage::ReadDirectory(hostPath, hostPath == GetNandBasePath());
+    if (!names) return ISFS_EIO;
 
-    if (countOnly) {
-        const IosVector countOut = ReadIosVector(vectorPtr, 1);
-        if (!countOut.address || countOut.size != 4 || !Memory::Contains(countOut.address, 4)) {
-            return ISFS_EINVAL;
-        }
-        Memory::Write32(countOut.address, static_cast<uint32_t>(names.size()));
+    if (!namesOut.address) {
+        Memory::Write32(countOut.address, static_cast<uint32_t>(names->size()));
         return ISFS_OK;
     }
 
-    const IosVector maxVec = ReadIosVector(vectorPtr, 1);
-    const IosVector namesOut = ReadIosVector(vectorPtr, 2);
-    const IosVector countOut = ReadIosVector(vectorPtr, 3);
-    if (!maxVec.address || maxVec.size != 4 || !Memory::Contains(maxVec.address, 4) ||
-        !countOut.address || countOut.size != 4 || !Memory::Contains(countOut.address, 4) ||
-        !IsValidGuestRange(namesOut.address, namesOut.size)) {
-        return ISFS_EINVAL;
-    }
-    const uint32_t maxCount = Memory::Read32(maxVec.address);
-
-    constexpr uint32_t kEntryWindow = NandUsage::kMaxNameLength + 1;
-    if (uint64_t{maxCount} * kEntryWindow != namesOut.size) return ISFS_EINVAL;
     uint32_t cursor = 0;
     uint32_t written = 0;
-    for (const std::string& name : names) {
+    for (const std::string& name : *names) {
         if (written >= maxCount || cursor + kEntryWindow > namesOut.size) {
             break;
         }

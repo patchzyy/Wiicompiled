@@ -20,8 +20,13 @@ namespace AxDspHle {
 std::atomic<uint32_t> g_aramWindowGeneration{1};
 bool ResolveAramWindow(uint32_t, AramWindow&) { return false; }
 uint8_t ReadAramByteSlow(uint32_t addr) {
-    if (addr != 1) throw std::runtime_error("read beyond adpcm sample pair");
-    return 0x87;
+    switch (addr) {
+    case 1: return 0x87;
+    case 7: return 0x01;
+    case 8: return 0x82;
+    case 9: return 0x30;
+    default: throw std::runtime_error("unexpected accelerator read");
+    }
 }
 }
 
@@ -78,6 +83,64 @@ void TestMonoMix() {
     Require(left == 0x7fffffe2 && right == INT32_MIN, "surround accumulator did not wrap");
 }
 
+void TestAuxLRSC() {
+    const uint16_t ramp[] = {0x8000, 0x4000, 0};
+    int32_t auxLeft[] = {1, 2, 3};
+    int32_t buses[4][3] = {{10, -1, 7}};
+    const int32_t returns[4][3] = {{8, 6, 4}, {7, 4, 3}, {6, 2, 2}, {5, -3, 1}};
+    AxMixKernels::MixAuxLRSC(auxLeft, {buses[0], buses[1], buses[2], buses[3]}, ramp, 3,
+        [&](size_t channel, int32_t* dst, uint32_t count) {
+            std::copy_n(returns[channel], count, dst);
+        });
+    const int32_t expected[4][3] = {{18, 2, 7}, {7, 2, 0}, {6, 1, 0}, {5, -2, 0}};
+    for (size_t i = 0; i < 4; ++i) {
+        Require(std::equal(std::begin(buses[i]), std::end(buses[i]), expected[i]), "wrong lrsc return mix");
+    }
+    Require(std::equal(std::begin(auxLeft), std::end(auxLeft), returns[3]),
+            "lrsc lost the unscaled center return on the left aux bus");
+}
+
+void TestAuxCapacity() {
+    AxMixKernels::AuxInputList inputs;
+    for (uint32_t i = 0; i < inputs.kCapacity; ++i) {
+        inputs.Add(0x1000);
+    }
+    Require(inputs.canDefer && inputs.count == inputs.kCapacity, "full aux list rejected");
+    const auto full = inputs.addresses;
+    inputs.Add(0x4000);
+    inputs.Add(0x5000);
+    Require(!inputs.canDefer && inputs.count == inputs.kCapacity && inputs.addresses == full,
+            "oversized aux list allowed an incomplete snapshot");
+}
+
+void TestAuxOverlap() {
+    using Block = std::array<int32_t, AxDspHle::kAxSamplesPerFrame>;
+    Block input{}, left{}, right{};
+    left.fill(11);
+    right.fill(22);
+    constexpr uint32_t base = 0x00100000;
+    constexpr uint32_t bytes = AxDspHle::kAxSamplesPerFrame * sizeof(int32_t);
+    AxMixKernels::OverlayAuxWrite(base + 4, input, base, left);
+    AxMixKernels::OverlayAuxWrite(base + 4, input, base + bytes, right);
+    Block expected = left;
+    expected.back() = 22;
+    Require(input == expected, "aux read missed an adjacent channel");
+    AxMixKernels::OverlayAuxWrite(base + 4, input, base + 4 + bytes, right);
+    AxMixKernels::OverlayAuxWrite(base + 4, input, 0x90100004, right);
+    Require(input == expected, "unrelated aux upload changed the snapshot");
+    AxMixKernels::OverlayAuxWrite(0x80100004, input, 0xc0100004, right);
+    Require(input == right, "aux read missed a later upload through an alias");
+    AxMixKernels::OverlayAuxWrite(0x10100004, input, 0x90100004, left);
+    Require(input == left, "aux read missed a mem2 upload through an alias");
+
+    std::array<int32_t, 2> partial = {0x11223344, 0x55667700};
+    const std::array<int32_t, 2> data = {0x01020304, 0x05060708};
+    AxMixKernels::OverlayAuxWrite(base, partial, base + 1, data);
+    Require(partial == std::array<int32_t, 2>{0x11010203, 0x04050607}, "wrong aux byte order");
+    AxMixKernels::OverlayAuxWrite(base + 1, partial, base, data);
+    Require(partial == std::array<int32_t, 2>{0x02030405, 0x06070807}, "wrong aux read offset");
+}
+
 void TestAdpcmSaturation() {
     AxDspHle::AXPBWii pb{};
     pb.running = 1;
@@ -90,6 +153,46 @@ void TestAdpcmSaturation() {
     Require(accel.ReadSample() == 32767, "positive adpcm saturation failed");
     Require(pb.adpcm.yn2 == -32768 && pb.adpcm.yn1 == 32767, "adpcm history lost clipped samples");
     Require(!pb.running && accel.ReadSample() == 0, "voice read past the inclusive end");
+}
+
+void TestAdpcmHeader() {
+    AxDspHle::AXPBWii pb{};
+    pb.running = 1;
+    pb.audio_addr.cur_addr_hi = 0x4000;
+    pb.audio_addr.cur_addr_lo = 15;
+    pb.audio_addr.end_addr_lo = 31;
+    pb.adpcm.pred_scale = 0xff80;
+    AxDspHle::Accelerator accel;
+    accel.Setup(&pb);
+    Require(pb.audio_addr.cur_addr_hi == 0 && pb.adpcm.pred_scale == 0,
+            "unmasked accelerator state with no input consumed");
+    Require(accel.ReadSample() == 1 && pb.audio_addr.cur_addr_lo == 18 && pb.adpcm.pred_scale == 0x82,
+            "adpcm frame transition lost the header byte");
+    Require(accel.ReadSample() == 12, "wrong scale after adpcm header");
+}
+
+void TestPcmInput() {
+    AxDspHle::Accelerator accel;
+    for (uint16_t format : {0x15, 0x1d}) {
+        AxDspHle::AXPBWii pb{};
+        pb.audio_addr.sample_format = format;
+        pb.audio_addr.cur_addr_lo = 5;
+        pb.audio_addr.end_addr_lo = 10;
+        pb.adpcm.gain = 1;
+        pb.adpcm.coefs[0] = 2;
+        pb.adpcm.yn1 = -3;
+        accel.Setup(&pb);
+        Require(accel.ReadSample() == -6 && pb.adpcm.yn2 == -3, "mmio pcm lost its history");
+        Require(pb.audio_addr.cur_addr_lo == (format == 0x15 ? 5 : 6), "wrong mmio pcm advance");
+    }
+
+    AxDspHle::AXPBWii pb{};
+    pb.audio_addr.sample_format = 0x39;
+    pb.audio_addr.cur_addr_lo = 1;
+    pb.audio_addr.end_addr_lo = 2;
+    pb.adpcm.gain = 2;
+    accel.Setup(&pb);
+    Require(accel.ReadSample() == 270, "reserved pcm gain scale should leave the product unshifted");
 }
 
 void TestDspMailbox() {
@@ -415,10 +518,15 @@ int main(int argc, char** argv) {
         } else {
             Require(argc == 1, "usage: ax_mix_kernels_tests [--benchmark [iterations]]");
             TestMonoMix();
+            TestAuxLRSC();
+            TestAuxCapacity();
+            TestAuxOverlap();
             TestDspMailbox();
             TestVoiceDepop();
             TestVoiceUpdates();
             TestAdpcmSaturation();
+            TestAdpcmHeader();
+            TestPcmInput();
             g_random = 0x12345678u;
             TestBackend(kScalar);
             g_random = 0x12345678u;

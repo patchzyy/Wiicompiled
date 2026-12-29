@@ -11,8 +11,22 @@
 #include <cstdlib>
 
 namespace {
-uint32_t CanonicalVtxAttr(uint32_t attr) {
-    return attr == GX_VA_NBT ? GX_VA_NRM : attr;
+using GxVtxShadow::CanonicalAttr;
+
+template <typename Write>
+void WriteVcdFields(uint32_t attr, uint32_t type, Write write) {
+    if (CanonicalAttr(attr) > GX_VA_TEX7) return;
+    const uint32_t field = type & (attr < GX_VA_POS ? 1u : 3u);
+    // a nonzero normal selector disables the other selector before the two-bit write.
+    if (CanonicalAttr(attr) == GX_VA_NRM && type != 0 && field == 0) {
+        write(attr == GX_VA_NRM ? GX_VA_NBT : GX_VA_NRM, GX_NONE);
+    }
+    write(attr, field);
+}
+
+std::array<uint32_t, 4> VatFields(uint32_t attr, uint32_t count, uint32_t type, uint32_t frac) {
+    if (CanonicalAttr(attr) != GX_VA_NRM || count != GX_NRM_NBT3) count &= 1u;
+    return {attr, count, type & 7u, frac & 31u};
 }
 
 // Keep the game thread's GXSetArray mirror off the worker's vertex-state cache lines.
@@ -32,6 +46,16 @@ struct VtxTablesForGet {
 
     GXAttrType Type(uint32_t attr) const {
         return GxStream::DescriptorType(vtxDesc, nbtSelected, attr);
+    }
+
+    VtxAttrFmt Format(uint32_t vf, uint32_t a) const {
+        const uint32_t attr = CanonicalAttr(a);
+        if (attr < GX_VA_POS || attr > GX_VA_TEX7) return {GX_POS_XYZ, GX_U8, 0};
+        if (vf >= GX_MAX_VTXFMT) return {};
+        auto fmt = vtxAttrFmt[vf][attr];
+        // the sdk reports a fraction only for signed integer normals.
+        if (attr == GX_VA_NRM && fmt.type != GX_S8 && fmt.type != GX_S16) fmt.frac = 0;
+        return fmt;
     }
 };
 
@@ -64,8 +88,7 @@ void ClearVtxDescHle() {
 }
 
 void SetVtxDescHle(uint32_t a, uint32_t t) {
-    const uint32_t attr = CanonicalVtxAttr(a);
-    if (attr >= 26) return;
+    const uint32_t attr = CanonicalAttr(a);
     if (IsDisplayListActive()) {
         GxVtxShadow::ApplySetVtxDesc(g_dlRecordState.vtxDesc, g_dlRecordState.nbtSelected, a, t);
         g_dlRecordState.descDirty = true;
@@ -99,7 +122,7 @@ bool ApiVtxArray(uint32_t attr, uint32_t& base, uint32_t& stride) {
     if (attr >= std::size(g_apiVtxArrays.byAttr)) return false;
     base = g_apiVtxArrays.byAttr[attr].base;
     stride = g_apiVtxArrays.byAttr[attr].stride;
-    return base != 0 && stride != 0;
+    return base != 0;
 }
 
 // ============================================================================
@@ -114,9 +137,11 @@ extern "C" void GX__ClearVtxDesc() {
 PPC_NATIVE_OVERRIDE_VOID(GXClearVtxDesc, GX__ClearVtxDesc, (), ());
 
 extern "C" void GX__SetVtxDesc(uint32_t a, uint32_t t) {
-    if (!IsDisplayListActive() && GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.SetVtxDesc(a, t);
-    GX_DEFER_CALL(SetVtxDescHle, a, t);
-    SetVtxDescHle(a, t);
+    WriteVcdFields(a, t, [](uint32_t attr, uint32_t type) {
+        if (!IsDisplayListActive() && GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.SetVtxDesc(attr, type);
+        GX_DEFER_CALL(SetVtxDescHle, attr, type);
+        SetVtxDescHle(attr, type);
+    });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetVtxDesc, GX__SetVtxDesc, (uint32_t a, uint32_t t), (a, t));
 
@@ -126,7 +151,9 @@ extern "C" void GX__SetVtxDescv(uint32_t la) {
     while(true){
         uint32_t a=Memory::Read32(p);
         if(a==0xFFu) break;
-        list.push_back({a, Memory::Read32(p+4)});
+        WriteVcdFields(a, Memory::Read32(p + 4), [&](uint32_t attr, uint32_t type) {
+            list.push_back({attr, type});
+        });
         p+=8;
     }
     if (!IsDisplayListActive() && GxVtxShadow::OnGameThread()) {
@@ -171,9 +198,13 @@ PPC_NATIVE_OVERRIDE_VOID(GXGetVtxDescv, GX__GetVtxDescv, (uint32_t la), (la));
 // ============================================================================
 
 extern "C" void GX__SetVtxAttrFmt(uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr) {
-    if (!IsDisplayListActive() && GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.SetVtxAttrFmt(vf, a, c, t, fr);
-    GX_DEFER_CALL(SetVtxAttrFmtHle, vf, a, c, t, fr);
-    SetVtxAttrFmtHle(vf, a, c, t, fr);
+    if (a < GX_VA_POS || CanonicalAttr(a) > GX_VA_TEX7) return;
+    const auto [attr, count, type, frac] = VatFields(a, c, t, fr);
+    if (!IsDisplayListActive() && GxVtxShadow::OnGameThread()) {
+        GxVtxShadow::g_tracker.SetVtxAttrFmt(vf, attr, count, type, frac);
+    }
+    GX_DEFER_CALL(SetVtxAttrFmtHle, vf, attr, count, type, frac);
+    SetVtxAttrFmtHle(vf, attr, count, type, frac);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetVtxAttrFmt, GX__SetVtxAttrFmt, (uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr), (vf, a, c, t, fr));
 
@@ -183,7 +214,9 @@ extern "C" void GX__SetVtxAttrFmtv(uint32_t vf, uint32_t la) {
     while(true){
         uint32_t a=Memory::Read32(p);
         if(a==0xFFu) break;
-        list.push_back({a, Memory::Read32(p+4), Memory::Read32(p+8), Memory::Read8(p+12)});
+        if (a >= GX_VA_POS && CanonicalAttr(a) <= GX_VA_TEX7) {
+            list.push_back(VatFields(a, Memory::Read32(p + 4), Memory::Read32(p + 8), Memory::Read8(p + 12)));
+        }
         p+=16;
     }
     if (!IsDisplayListActive() && GxVtxShadow::OnGameThread()) {
@@ -197,11 +230,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetVtxAttrFmtv, GX__SetVtxAttrFmtv, (uint32_t vf, uin
 
 extern "C" void GX__GetVtxAttrFmt(uint32_t vf, uint32_t a, uint32_t cp, uint32_t tp, uint32_t fp) {
     const auto tables = CurrentVtxTables();
-    VtxAttrFmt fmt{};
-    const uint32_t attr = CanonicalVtxAttr(a);
-    if (vf < 8 && attr < GX_VA_MAX_ATTR && attr != GX_VA_NULL) {
-        fmt = tables.vtxAttrFmt[vf][attr];
-    }
+    const auto fmt = tables.Format(vf, a);
     if (cp) {
         Memory::Write32(cp, static_cast<uint32_t>(fmt.cnt));
     }
@@ -222,10 +251,7 @@ extern "C" void GX__GetVtxAttrFmtv(uint32_t vf, uint32_t la) {
 
     uint32_t p = la;
     for (uint32_t a = GX_VA_POS; a <= GX_VA_TEX7; ++a) {
-        VtxAttrFmt fmt{};
-        if (vf < 8) {
-            fmt = tables.vtxAttrFmt[vf][a];
-        }
+        const auto fmt = tables.Format(vf, a);
         Memory::Write32(p, a);
         Memory::Write32(p + 4, static_cast<uint32_t>(fmt.cnt));
         Memory::Write32(p + 8, static_cast<uint32_t>(fmt.type));
@@ -241,20 +267,21 @@ PPC_NATIVE_OVERRIDE_VOID(GXGetVtxAttrFmtv, GX__GetVtxAttrFmtv, (uint32_t vf, uin
 // ============================================================================
 
 extern "C" void GX__SetArray(uint32_t a, uint32_t ba, uint32_t str) {
-    const uint32_t attr = CanonicalVtxAttr(a);
+    const uint32_t attr = CanonicalAttr(a);
+    const uint32_t index = attr - GX_VA_POS;
+    if (index >= 16) return;
     if (IsDisplayListActive()) {
-        const uint32_t index = attr - GX_VA_POS;
-        if (index < 16) {
-            RecordCpRegister(0xA0 + index, ba & 0x1fffffff);
-            RecordCpRegister(0xB0 + index, str & 0xff);
-        }
+        // the sdk writes 30 bits. the wii cp keeps 29 on replay.
+        RecordCpRegister(0xA0 + index, ba & 0x3fffffffu);
+        RecordCpRegister(0xB0 + index, str);
         return;
     }
-    if (!GxWorker::OnWorker()) {
-        if (attr < std::size(g_apiVtxArrays.byAttr)) g_apiVtxArrays.byAttr[attr] = {ba, str};
-    }
-    GX_DEFER_CALL(GX__SetArray, a, ba, str);
-    if(attr<26){ g_hleGxState.vtxArray[attr].base=ba; g_hleGxState.vtxArray[attr].stride=str; }
+    // keep the common cached guest pointer without probing memory.
+    const uint32_t base = (ba & 0xe0000000u) == 0x80000000u && ba != 0x80000000u
+        ? ba : DecodeCpArrayBaseGuestAddress(ba);
+    const auto stride = static_cast<uint8_t>(str);
+    if (!GxWorker::OnWorker()) g_apiVtxArrays.byAttr[attr] = {base, stride};
+    GxWorker::Run([attr, base, stride] { g_hleGxState.vtxArray[attr] = {base, stride}; });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetArray, GX__SetArray, (uint32_t a, uint32_t ba, uint32_t str), (a, ba, str));
 
@@ -351,12 +378,16 @@ void ServiceDeferredTimingDuringGxWork() {
 static void GxBeginImpl(uint32_t t, uint32_t vf, uint32_t nv);
 
 extern "C" void GX__Begin_HLE(uint32_t t, uint32_t vf, uint32_t nv) {
+    const uint8_t opcode = static_cast<uint8_t>(t | vf);
+    nv = static_cast<uint16_t>(nv);
     if(IsDisplayListActive()){
         FlushDisplayListLayout();
-        WriteDisplayListData((u8)(t|vf), 1);
-        WriteDisplayListData((u16)nv, 2);
+        WriteDisplayListData(opcode, 1);
+        WriteDisplayListData(nv, 2);
         return;
     }
+    t = opcode & 0xf8u;
+    vf = opcode & 7u;
     ServiceDeferredTimingDuringGxWork();
     if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.Begin(vf, nv);
     GX_DEFER_CALL(GxBeginImpl, t, vf, nv);

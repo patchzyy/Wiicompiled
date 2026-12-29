@@ -14,6 +14,10 @@
 #include <vector>
 
 namespace {
+constexpr uint16_t CopyExtent(uint32_t size) {
+    return static_cast<uint16_t>(((size - 1u) & 0x3ffu) + 1u);
+}
+
 // Copy destinations stay GPU-only until an explicit/lazy readback. Track the
 // guest ranges that own those results so a later data-cache flush over a reused
 // allocation can retire the stale GPU texture before it is considered by a
@@ -37,17 +41,17 @@ struct EfbCopyRange {
     }
 };
 
-EfbCopyRange CopyRange(const TexCopyState& copy) {
+EfbCopyRange CopyRange(const TexCopyState& copy, uint16_t width, uint16_t height) {
     const auto fmt = copy.dstFormat;
-    if ((fmt == GX_TF_RGB5A3 || fmt == GX_TF_RGB565 || fmt == GX_TF_RGBA8) &&
-        copy.srcWidth && copy.srcHeight && copy.srcWidth < copy.dstWidth && copy.srcHeight <= copy.dstHeight) {
-        // the destination width gives the pitch, even for a single tile
-        const auto stride = GXGetTexBufferSize(copy.dstWidth, 1, fmt, GX_FALSE, 0);
-        const auto rowBytes = GXGetTexBufferSize(copy.srcWidth, 1, fmt, GX_FALSE, 0);
-        const auto padded = GXGetTexBufferSize(copy.dstWidth, copy.srcHeight, fmt, GX_FALSE, 0);
-        return {padded - stride + rowBytes, stride, rowBytes};
+    if (width == copy.dstWidth) {
+        return {GXGetTexBufferSize(width, height, fmt, GX_FALSE, 0)};
     }
-    return {GXGetTexBufferSize(copy.dstWidth, copy.dstHeight, fmt, GX_FALSE, 0)};
+    // bp 0x4d sets the pitch. the scaled source determines the tiles written per row.
+    const auto stride = GXGetTexBufferSize(copy.dstWidth, 1, fmt, GX_FALSE, 0) & (0x3ffu << 5);
+    if (!stride) return {};
+    const auto rowBytes = GXGetTexBufferSize(width, 1, fmt, GX_FALSE, 0);
+    const auto rows = GXGetTexBufferSize(width, height, fmt, GX_FALSE, 0) / rowBytes;
+    return {(rows - 1u) * stride + rowBytes, stride, rowBytes};
 }
 
 std::mutex g_efbCopyDestinationsMutex;
@@ -81,8 +85,7 @@ bool AnyEfbCopyBucketLocked(uint64_t start, uint32_t size) {
     return false;
 }
 
-void RememberEfbCopyDestination(uint32_t addr, const TexCopyState& copy) {
-    const EfbCopyRange range = CopyRange(copy);
+void RememberEfbCopyDestination(uint32_t addr, const TexCopyState& copy, EfbCopyRange range) {
     const uint32_t size = range.span;
     if (size == 0) {
         return;
@@ -105,8 +108,7 @@ void RememberEfbCopyDestination(uint32_t addr, const TexCopyState& copy) {
     g_largestEfbCopyDestination = std::max(g_largestEfbCopyDestination, size);
 
     // only a contiguous, unscaled color copy guarantees every tile in this span was written
-    if (copy.dstMipmap || copy.dstFormat > GX_TF_RGBA8 ||
-        copy.srcWidth != copy.dstWidth || copy.srcHeight != copy.dstHeight) {
+    if (copy.dstMipmap || copy.dstFormat > GX_TF_RGBA8 || range.stride) {
         return;
     }
     const uint64_t end = uint64_t(canonical) + size;
@@ -179,7 +181,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXPeekZ, GX__PeekZ, (uint32_t x, uint32_t y, uint32_t o
 
 extern "C" void GX__SetDispCopySrc(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
     GX_DEFER_CALL(GX__SetDispCopySrc, l, t, w, h);
-    GXSetDispCopySrc((u16)l, (u16)t, (u16)w, (u16)h);
+    GXSetDispCopySrc(l & 0x3ffu, t & 0x3ffu, CopyExtent(w), CopyExtent(h));
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetDispCopySrc, GX__SetDispCopySrc, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
 
@@ -200,16 +202,24 @@ PPC_NATIVE_OVERRIDE(GXSetDispCopyYScale, GX__SetDispCopyYScale, uint32_t, (float
 // ============================================================================
 
 extern "C" void GX__SetTexCopySrc(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
-    GxWorker::Run([l, t, w, h] { GXSetTexCopySrc((u16)l, (u16)t, (u16)w, (u16)h); });
-    g_texCopyState.srcLeft=(u16)l; g_texCopyState.srcTop=(u16)t;
-    g_texCopyState.srcWidth=(u16)w; g_texCopyState.srcHeight=(u16)h;
+    g_texCopyState.srcLeft = l & 0x3ffu;
+    g_texCopyState.srcTop = t & 0x3ffu;
+    g_texCopyState.srcWidth = CopyExtent(w);
+    g_texCopyState.srcHeight = CopyExtent(h);
+    GxWorker::Run([copy = g_texCopyState] {
+        GXSetTexCopySrc(copy.srcLeft, copy.srcTop, copy.srcWidth, copy.srcHeight);
+    });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetTexCopySrc, GX__SetTexCopySrc, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
 
 extern "C" void GX__SetTexCopyDst(uint32_t w, uint32_t h, uint32_t f, uint32_t m) {
-    GxWorker::Run([w, h, f, m] { GXSetTexCopyDst((u16)w, (u16)h, (GXTexFmt)f, (GXBool)m); });
-    g_texCopyState.dstWidth=(u16)w; g_texCopyState.dstHeight=(u16)h;
-    g_texCopyState.dstFormat=f; g_texCopyState.dstMipmap=m;
+    g_texCopyState.dstWidth = std::max<uint16_t>(static_cast<uint16_t>(w), 1);
+    g_texCopyState.dstHeight = std::max<uint16_t>(static_cast<uint16_t>(h), 1);
+    g_texCopyState.dstFormat = f;
+    g_texCopyState.dstMipmap = m & 1u;
+    GxWorker::Run([copy = g_texCopyState] {
+        GXSetTexCopyDst(copy.dstWidth, copy.dstHeight, static_cast<GXTexFmt>(copy.dstFormat), copy.dstMipmap);
+    });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetTexCopyDst, GX__SetTexCopyDst, (uint32_t w, uint32_t h, uint32_t f, uint32_t m), (w, h, f, m));
 
@@ -240,10 +250,10 @@ extern "C" void GX__CopyDisp(uint32_t da, uint32_t c) {
     if (GxWorker::ShouldDefer()) {
         // The copy is ordered with draws in Aurora's FIFO; frame end drains it.
         GxWorker::Submit([da, c] {
-            GXCopyDisp(GuestToHostPtr(da), (GXBool)c);
+            GXCopyDisp(GuestToHostPtr(da), c & 1u);
         });
     } else {
-        GXCopyDisp(GuestToHostPtr(da), (GXBool)c);
+        GXCopyDisp(GuestToHostPtr(da), c & 1u);
         // ImGui draw lists remain owned by the render worker until encoding completes.
         aurora_wait_for_frame_worker();
     }
@@ -267,16 +277,35 @@ namespace {
 void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy) {
     // Flush dirty state without inserting a completion token before the ordered copy.
     GXFlush();
-    // Keep the source in guest EFB coordinates. Aurora maps it to the scaled
-    // EFB exactly once, matching Dolphin's ConvertEFBRectangle path.
-    GXSetTexCopySrc(copy.srcLeft, copy.srcTop, copy.srcWidth, copy.srcHeight);
+    constexpr uint16_t efbWidth = 640, efbHeight = 528;
+    if (copy.srcLeft >= efbWidth || copy.srcTop >= efbHeight || !copy.dstWidth) return;
+    const auto srcWidth = std::min<uint16_t>(copy.srcWidth, efbWidth - copy.srcLeft);
+    const auto srcHeight = std::min<uint16_t>(copy.srcHeight, efbHeight - copy.srcTop);
+    const auto width = static_cast<uint16_t>(srcWidth >> copy.dstMipmap);
+    const auto height = static_cast<uint16_t>(srcHeight >> copy.dstMipmap);
+    if (!width || !height) return;
+    const auto range = CopyRange(copy, width, height);
+    if (!range.span) return;
+
+    // aurora consumes a texture size and only recognizes pitch on unscaled rgb subrectangles.
+    const auto format = static_cast<GXTexFmt>(copy.dstFormat);
+    const bool partial = !copy.dstMipmap && width < copy.dstWidth &&
+        (format == GX_TF_RGB5A3 || format == GX_TF_RGB565 || format == GX_TF_RGBA8);
+    const auto targetWidth = partial ? copy.dstWidth : width;
+    // a packed depth probe would write through the guest's row padding.
+    const bool stridedDepth = (copy.dstFormat & _GX_TF_ZTF) && range.stride &&
+        range.stride != range.rowBytes && range.span != range.rowBytes;
+    const bool adjust = !stridedDepth && (targetWidth != copy.dstWidth || height != copy.dstHeight);
+    GXSetTexCopySrc(copy.srcLeft, copy.srcTop, srcWidth, srcHeight);
+    if (adjust) GXSetTexCopyDst(targetWidth, height, format, copy.dstMipmap);
     // EFB copies stay GPU-only except probe-sized ones (e.g. the 4x4 lens-flare depth probe),
     // which Aurora reads back asynchronously via efb_ram::schedule and land in guest RAM a frame
     // later. RISK: copies above the probe threshold, or on the offscreen list, are not
     // auto-downloaded, so guest reads see stale RAM; call aurora_flush_efb_copies_to_ram if a
     // copy needs reading back.
-    GXCopyTex(GuestToHostPtr(da), (GXBool)c);
-    RememberEfbCopyDestination(da, copy);
+    GXCopyTex(GuestToHostPtr(da), c & 1u);
+    RememberEfbCopyDestination(da, copy, range);
+    if (adjust) GXSetTexCopyDst(copy.dstWidth, copy.dstHeight, format, copy.dstMipmap);
     GXSetTexCopySrc(copy.srcLeft, copy.srcTop, copy.srcWidth, copy.srcHeight);
 }
 } // namespace

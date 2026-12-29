@@ -192,7 +192,6 @@ static std::string NormalizeAbsoluteWiiPath(const char* wiiPath) {
 
 struct RiivolutionSaveRedirect {
     bool enabled = false;
-    bool clone = false;
     std::filesystem::path hostDirectory;
 };
 
@@ -210,32 +209,18 @@ static const RiivolutionSaveRedirect& GetRiivolutionSaveRedirect() {
             return;
         }
         g_riivolutionSaveRedirect.enabled = true;
-        g_riivolutionSaveRedirect.clone = redirect->clone;
+        const auto error = NandFile::PrepareRedirect(BuildHostNandPath(CurrentNandDataDir()),
+                                                     redirect->hostDirectory, redirect->clone);
+        if (error) {
+            LogNandWarning("RiivolutionSave", "WARNING: could not clone the save into '%s': %s",
+                           HostPathText(redirect->hostDirectory).c_str(), error.message().c_str());
+        }
         g_riivolutionSaveRedirect.hostDirectory = redirect->hostDirectory;
-        // Riivolution creates the redirect folder if it does not exist.
+        // the game can still save there without the clone.
         CreateDirectoryPath(g_riivolutionSaveRedirect.hostDirectory);
     });
 
     return g_riivolutionSaveRedirect;
-}
-
-static void CloneRiivolutionSaveIfNeeded(const std::filesystem::path& sourceHostPath,
-                                         const std::filesystem::path& redirectedHostPath,
-                                         const RiivolutionSaveRedirect& redirect) {
-    if (!redirect.clone || PathExists(redirectedHostPath) || !PathExists(sourceHostPath)) {
-        return;
-    }
-
-    CreateParentDirectories(redirectedHostPath);
-
-    std::error_code ec;
-    std::filesystem::copy_file(sourceHostPath, redirectedHostPath,
-                               std::filesystem::copy_options::skip_existing, ec);
-    if (ec) {
-        LogNandWarning("RiivolutionSave", "WARNING: failed to clone '%s' -> '%s': %s",
-                       HostPathText(sourceHostPath).c_str(),
-                       HostPathText(redirectedHostPath).c_str(), ec.message().c_str());
-    }
 }
 
 static bool ResolveRiivolutionSaveHostPath(const std::string& absoluteWiiPath,
@@ -267,14 +252,12 @@ static bool ResolveRiivolutionSaveHostPath(const std::string& absoluteWiiPath,
     }
 
     outHostPath = std::move(*redirected);
-    CloneRiivolutionSaveIfNeeded(BuildHostNandPath(absoluteWiiPath), outHostPath, redirect);
     return true;
 }
 
-std::filesystem::path TranslateNandPath(const char* wiiPath) {
+static std::filesystem::path TranslateAbsolutePath(const std::string& wiiPathStr) {
     // Every guest path operation comes through here; let pending async closes land first.
     NandCommit::WaitForPendingCommits();
-    std::string wiiPathStr = NormalizeAbsoluteWiiPath(wiiPath);
     if (wiiPathStr.empty()) {
         return {};
     }
@@ -285,6 +268,17 @@ std::filesystem::path TranslateNandPath(const char* wiiPath) {
     }
 
     return BuildHostNandPath(wiiPathStr);
+}
+
+std::filesystem::path TranslateNandPath(const char* wiiPath) {
+    return TranslateAbsolutePath(NormalizeAbsoluteWiiPath(wiiPath));
+}
+
+int32_t NandCreateEntry(const char* path, bool directory) {
+    const auto absolute = NormalizeAbsoluteWiiPath(path);
+    const auto result = NandFile::CheckCreatePath(absolute, directory);
+    if (result != NAND_RESULT_OK) return result;
+    return NandFile::CreateEntry(TranslateAbsolutePath(absolute), directory);
 }
 
 // ============================================================================

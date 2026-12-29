@@ -18,6 +18,7 @@ constexpr uint8_t GX_LOAD_XF_REG_CMD = 0x10;
 constexpr uint8_t GX_LOAD_INDX_A_CMD = 0x20;
 constexpr uint8_t GX_LOAD_INDX_D_CMD = 0x38;
 constexpr uint8_t GX_CMD_CALL_DL_CMD = 0x40;
+constexpr uint8_t GX_CMD_METRICS_CMD = 0x44;
 constexpr uint8_t GX_CMD_INVL_VC_CMD = 0x48;
 constexpr uint8_t GX_LOAD_BP_REG_CMD = 0x61;
 constexpr uint8_t GX_OPCODE_MASK_CMD = 0xF8;
@@ -59,6 +60,12 @@ inline std::array<float, Size> ReadBEF32Array(const void* ptr) {
         }
     }
     return std::bit_cast<std::array<float, Size>>(words);
+}
+
+// the single-byte metrics command shares the masked opcode of a list call.
+inline bool IsDisplayListCall(uint8_t cmd) {
+    return cmd != GxCmd::GX_CMD_METRICS_CMD &&
+           (cmd & GxCmd::GX_OPCODE_MASK_CMD) == GxCmd::GX_CMD_CALL_DL_CMD;
 }
 
 // --- Draw opcodes ---------------------------------------------------------
@@ -293,7 +300,7 @@ inline float ReadStreamComp(const uint8_t* ptr, GXCompType type, uint8_t frac) {
 // group, submitted as a single 9-component normal attribute.
 inline void SubmitIndexedNormalNBT3(const uint32_t indices[3], const VtxAttrFmt& fmt) {
     const auto& arr = g_hleGxState.vtxArray[GX_VA_NRM];
-    if (arr.base == 0 || arr.stride == 0) {
+    if (arr.base == 0) {
         SubmitIndexedAttribute(GX_VA_NRM, indices[0]);
         return;
     }
@@ -359,7 +366,7 @@ inline void ExecuteIndexedXfPacket(const uint8_t* packet, uint8_t cmd, uint32_t 
     const uint32_t index = value >> 16;
     const uint32_t bytes = (((value >> 12) & 0x0fu) + 1u) * 4u;
     const auto& arr = g_hleGxState.vtxArray[attr];
-    if (arr.base == 0 || arr.stride == 0 || arr.stride > 0xffu || bytes == 0) {
+    if (arr.base == 0 || arr.stride > 0xffu) {
         return;
     }
 

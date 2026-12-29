@@ -6,10 +6,7 @@ namespace Wiimote {
 namespace ExtensionDetail {
 
 constexpr uint8_t kReportStatus = 0x20;
-constexpr uint8_t kReportReadReply = 0x21;
 constexpr uint8_t kReportWriteMemory = 0x16;
-constexpr uint8_t kReportReadMemory = 0x17;
-constexpr uint8_t kExtensionSlave = 0xA4;
 constexpr uint8_t kRegisterCalibration = 0x20;
 constexpr uint8_t kRegisterKey = 0x40;
 constexpr uint8_t kRegisterEncryption = 0xF0;
@@ -43,20 +40,15 @@ void ExtensionState::Reset() {
     m_encrypted = false;
     m_tables.reset();
     m_calibration = {};
-    m_readingExtension = false;
+    m_read = {};
 }
 
 void ExtensionState::ObserveOutput(const uint8_t* report, size_t size) {
     using namespace ExtensionDetail;
-    if (size < 7) return;
-    const auto space = report[1] & 0x0C;
-    const bool extension = (space == 4 || space == 8) && (report[2] & 0xFE) == kExtensionSlave;
-    if (report[0] == kReportReadMemory) {
-        m_readingExtension = extension;
-        return;
-    }
-    if (!extension || report[0] != kReportWriteMemory) return;
-    const size_t length = std::min<size_t>(report[5], size - 6);
+    m_read.ObserveOutput(report, size);
+    if (size < 7 || report[0] != kReportWriteMemory || !ExtensionRead::IsExtension(report)) return;
+    const size_t length = report[5];
+    if (length > 16 || length > size - 6) return;
     bool keyChanged = false;
     for (size_t i = 0; i < length; ++i) {
         const size_t reg = report[4] + i;
@@ -82,10 +74,8 @@ void ExtensionState::ObserveInput(const uint8_t* report, size_t size) {
         if ((report[3] & 0x02) == 0) Reset();
         return;
     }
-    if (size < 7 || report[0] != kReportReadReply || (report[3] & 0x0F) != 0 || !m_readingExtension) {
-        return;
-    }
-    const size_t length = std::min<size_t>((report[3] >> 4) + 1, size - 6);
+    const size_t length = m_read.ObserveInput(report, size);
+    if (!length) return;
     const uint32_t first = report[5];
     for (size_t i = 0; i < length; ++i) {
         const uint32_t reg = first + static_cast<uint32_t>(i);
@@ -114,7 +104,15 @@ uint8_t ExtensionState::Calibration(size_t index, uint8_t fallback) const {
         }
         uint8_t sum = 0x55;
         for (int i = 0; i < 14; ++i) sum += *block[i];
-        if (block[14] == sum && block[15] == static_cast<uint8_t>(sum + 0x55)) return *block[index];
+        if (block[14] != sum || block[15] != static_cast<uint8_t>(sum + 0x55)) continue;
+
+        // each stick needs both centers strictly between its endpoints
+        const size_t stick = m_type == Type::Nunchuk ? 8 : (index < 6 ? 0 : 6);
+        for (size_t axis : {stick, stick + 3}) {
+            const auto [low, high] = std::minmax(*block[axis], *block[axis + 1]);
+            if (*block[axis + 2] <= low || *block[axis + 2] >= high) return fallback;
+        }
+        return *block[index];
     }
     return fallback;
 }

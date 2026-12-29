@@ -174,8 +174,8 @@ extern "C" void __GX__PEInit()
     GX_SYNC_INLINE();
     constexpr uint32_t kPeTokenInterruptId = 0x12u;
     constexpr uint32_t kPeFinishInterruptId = 0x13u;
-    constexpr uint32_t kPeTokenInterruptMask = 0x1000u;
-    constexpr uint32_t kPeFinishInterruptMask = 0x2000u;
+    constexpr uint32_t kPeTokenInterruptMask = 0x80000000u >> kPeTokenInterruptId;
+    constexpr uint32_t kPeFinishInterruptMask = 0x80000000u >> kPeFinishInterruptId;
     const uint32_t kPeTokenHandlerAddr = GUEST_ADDRESS(GXTokenInterruptHandler);
     const uint32_t kPeFinishHandlerAddr = GUEST_ADDRESS(GXFinishInterruptHandler);
     const uint32_t kPeThreadQueueAddr = GUEST_ADDRESS(GX::sFinishQueue);

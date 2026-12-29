@@ -3,17 +3,12 @@
 // NAND filesystem redirection to Dolphin's Wii directory.
 
 #include "hle_stubs.h"
-#include "memory.h"
 #include "hle/bluetooth_hle.h"
 #include "hle/net/network.h"
 
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <iostream>
 
 void NandQueueIosCallback(uint32_t callbackPtr, int32_t result, uint32_t callbackArg);
-bool NandProcessPendingCallbacks(CpuContext* cpu, int maxToProcess);
 extern "C" int32_t NAND_IOS_Open_HLE(uint32_t pathPtr, uint32_t mode);
 extern "C" int32_t NAND_IOS_Close_HLE(uint32_t fd);
 extern "C" int32_t NAND_IOS_Read_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t length);
@@ -23,6 +18,8 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(uint32_t fd, uint32_t cmd, uint32_t inBufP
                                       uint32_t outBufPtr, uint32_t outLen);
 extern "C" int32_t NAND_IOS_Ioctlv_HLE(uint32_t fd, uint32_t cmd, uint32_t numIn, uint32_t numOut,
                                        uint32_t vectorPtr);
+extern "C" void NAND_IOS_Ioctl_Entry_HLE(CpuContext* ctx);
+extern "C" void NAND_IOS_Ioctlv_Entry_HLE(CpuContext* ctx);
 
 namespace {
 
@@ -33,10 +30,13 @@ void SetIosReturn(CpuContext* ctx, int32_t result)
     }
 }
 
-// Every async entry point completes the same way: hand the result to the guest
-// callback, then report "queued successfully" (0) to the caller.
+// the sdk waits for the ios reply when the callback is null.
 void CompleteAsync(CpuContext* ctx, uint32_t callback, int32_t result, uint32_t callbackArg)
 {
+    if (!callback) {
+        SetIosReturn(ctx, result);
+        return;
+    }
     NandQueueIosCallback(callback, result, callbackArg);
     SetIosReturn(ctx, 0);
 }
@@ -98,6 +98,10 @@ extern "C" void IOS_IoctlAsync_HLE(CpuContext* ctx)
     const uint32_t outLen = ctx->gpr[8];
     const uint32_t callback = ctx->gpr[9];
     const uint32_t callbackArg = ctx->gpr[10];
+    if (!callback) {
+        NAND_IOS_Ioctl_Entry_HLE(ctx);
+        return;
+    }
     if (TryDeferredNetworkAsync(
             ctx, fd, callback, callbackArg,
             [&] {
@@ -109,7 +113,7 @@ extern "C" void IOS_IoctlAsync_HLE(CpuContext* ctx)
     }
 
     const int32_t result = NAND_IOS_Ioctl_HLE(fd, cmd, inBuf, inLen, outBuf, outLen);
-    CompleteAsync(ctx, callback, result, callbackArg); // Success
+    CompleteAsync(ctx, callback, result, callbackArg);
 }
 PPC_NATIVE_OVERRIDE_VOID(IOS_IoctlAsync, IOS_IoctlAsync_HLE, (CpuContext* ctx), (ctx));
 
@@ -119,19 +123,8 @@ extern "C" void IOS_OpenAsync_HLE(CpuContext* ctx) {
     const uint32_t mode = ctx->gpr[4];
     const uint32_t callback = ctx->gpr[5];
     const uint32_t callbackArg = ctx->gpr[6];
-    const char* path = pathPtr ? (const char*)Memory::GetPointer(pathPtr) : "(null)";
-    if (pathPtr) {
-        if (const int32_t btFd = Bluetooth_HLE_OpenDevice(path)) {
-            CompleteAsync(ctx, callback, btFd, callbackArg);
-            return;
-        }
-        if (const int32_t netFd = Network_HLE_OpenDevice(path, mode)) {
-            CompleteAsync(ctx, callback, netFd, callbackArg);
-            return;
-        }
-    }
     const int32_t result = NAND_IOS_Open_HLE(pathPtr, mode);
-    CompleteAsync(ctx, callback, result, callbackArg); // Queued successfully
+    CompleteAsync(ctx, callback, result, callbackArg);
 }
 PPC_NATIVE_OVERRIDE_VOID(IOS_OpenAsync, IOS_OpenAsync_HLE, (CpuContext* ctx), (ctx));
 
@@ -140,16 +133,6 @@ extern "C" void IOS_CloseAsync_HLE(CpuContext* ctx) {
     const uint32_t fd = ctx->gpr[3];
     const uint32_t callback = ctx->gpr[4];
     const uint32_t callbackArg = ctx->gpr[5];
-    if (Bluetooth_HLE_IsFd(fd)) {
-        const int32_t result = Bluetooth_HLE_Close(fd);
-        CompleteAsync(ctx, callback, result, callbackArg);
-        return;
-    }
-    if (Network_HLE_IsFd(fd)) {
-        const int32_t result = Network_HLE_Close(fd);
-        CompleteAsync(ctx, callback, result, callbackArg);
-        return;
-    }
     const int32_t result = NAND_IOS_Close_HLE(fd);
     CompleteAsync(ctx, callback, result, callbackArg);
 }
@@ -189,6 +172,10 @@ extern "C" void IOS_IoctlvAsync_HLE(CpuContext* ctx)
     const uint32_t vectorPtr = ctx->gpr[7];
     const uint32_t callback = ctx->gpr[8];
     const uint32_t callbackArg = ctx->gpr[9];
+    if (!callback) {
+        NAND_IOS_Ioctlv_Entry_HLE(ctx);
+        return;
+    }
     if (Bluetooth_HLE_IsFd(fd)) {
         int32_t result = 0;
         if (Bluetooth_HLE_IoctlvAsync(fd, cmd, numIn, numOut, vectorPtr, callback, callbackArg, result)) {

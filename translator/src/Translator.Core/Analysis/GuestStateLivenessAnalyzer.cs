@@ -116,7 +116,12 @@ public sealed record GuestStateLivenessOptions
 public sealed record GuestStateLivenessResult(
     IReadOnlyDictionary<string, GuestStateMask> BlockLiveIn,
     IReadOnlyDictionary<string, GuestStateMask> BlockLiveOut,
-    IReadOnlyList<GuestCallSiteStateContract> DirectCalls);
+    IReadOnlyList<GuestCallSiteStateContract> DirectCalls)
+{
+    /// <summary>Save and restore thunk calls whose return link is never read. They have no entry in <see cref="DirectCalls"/>.</summary>
+    public IReadOnlySet<(string BlockLabel, int InstructionIndex)> DeadThunkLinks { get; init; } =
+        new HashSet<(string BlockLabel, int InstructionIndex)>();
+}
 
 /// <summary>
 /// Backward architectural-state liveness. A call kills the values it writes, introduces only its
@@ -239,8 +244,9 @@ public static class GuestStateLivenessAnalyzer
         } while (changed);
 
         var calls = new List<GuestCallSiteStateContract>();
+        var deadLinks = new HashSet<(string BlockLabel, int InstructionIndex)>();
         foreach (var block in function.Blocks)
-            TransferBlock(block, liveOut[block.Label], calleeContracts, calls, options);
+            TransferBlock(block, liveOut[block.Label], calleeContracts, calls, options, deadLinks);
         calls.Sort(static (left, right) =>
         {
             var block = string.CompareOrdinal(left.BlockLabel, right.BlockLabel);
@@ -255,7 +261,7 @@ public static class GuestStateLivenessAnalyzer
             calls[index] = call with { CallOrdinal = ordinal };
             ordinals[key] = ordinal + 1;
         }
-        return new GuestStateLivenessResult(liveIn, liveOut, calls);
+        return new GuestStateLivenessResult(liveIn, liveOut, calls) { DeadThunkLinks = deadLinks };
     }
 
     private static GuestStateMask TransferBlock(
@@ -263,7 +269,8 @@ public static class GuestStateLivenessAnalyzer
         GuestStateMask live,
         IReadOnlyDictionary<uint, GuestAbiContract> calleeContracts,
         List<GuestCallSiteStateContract>? calls,
-        GuestStateLivenessOptions? options)
+        GuestStateLivenessOptions? options,
+        HashSet<(string BlockLabel, int InstructionIndex)>? deadThunkLinks = null)
     {
         for (var index = block.Instructions.Count - 1; index >= 0; --index)
         {
@@ -275,7 +282,10 @@ public static class GuestStateLivenessAnalyzer
             if (instruction is IrCall call && GuestTargetParser.TryParseAddress(call.Target, out var target))
             {
                 if (TryTransferInlineThunk(target, options is not null, ref live))
+                {
+                    if (!live.Lr) deadThunkLinks?.Add((block.Label, index));
                     continue;
+                }
                 calleeContracts.TryGetValue(target, out var contract);
                 if (options is not null && (contract is null || contract.HasFullSynchronizationFence ||
                                              options.OpaqueCallTargets.Contains(target)))

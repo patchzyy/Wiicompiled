@@ -4,6 +4,7 @@
 #include "remote_client.h"
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -20,13 +21,17 @@
 using Bluetooth::LinkState;
 using Bytes = std::vector<uint8_t>;
 
+static const Bytes ids[] = {
+    {0, 0, 0xA4, 0x20, 0, 0}, {0, 0, 0xA4, 0x20, 1, 1},
+    {1, 0, 0xA4, 0x20, 3, 1}, {0, 0, 0xA4, 0x20, 1, 3},
+};
+
 #ifdef REMOTE_SERVICE_FIXTURE
 
 #include "wiimote_platform.h"
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_hidapi.h>
 
-#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <iterator>
@@ -76,10 +81,6 @@ int SDLCALL SDL_hid_close(SDL_hid_device*) {
 
 int SDLCALL SDL_hid_write(SDL_hid_device*, const unsigned char* data, size_t size) {
     std::lock_guard lock(mutex);
-    static const Bytes ids[] = {
-        {0, 0, 0xA4, 0x20, 0, 0}, {0, 0, 0xA4, 0x20, 1, 1},
-        {1, 0, 0xA4, 0x20, 3, 1}, {0, 0, 0xA4, 0x20, 1, 3},
-    };
     static size_t nextId = 0;
     static bool unplug = false, stopped = false;
     if (data[0] == 0x15) {
@@ -97,16 +98,26 @@ int SDLCALL SDL_hid_write(SDL_hid_device*, const unsigned char* data, size_t siz
         reports.push_back({0x22, 0x10, 0x08, 0x11, 0});
         reports.push_back({0x20, 0, 0, 2, 0, 0, 0x46});
         nextId = 0;
+    } else if (data[0] == 0x17 && data[1] == 0) {
+        // eeprom data resembling a nunchuk id must not change the attached device
+        reports.push_back({0x21, 0, 0, 0x50, 0, 0xFA, 0, 0, 0xA4, 0x20, 0, 0});
+        reports.back().resize(22);
+        reports.push_back({0x20, 0, 0, 2, 0, 0, 0x40});
     } else if (data[0] == 0x17) {
         CHECK(nextId < std::size(ids));
         const auto& id = ids[nextId++];
-        Bytes extension(22);
-        extension[0] = 0x21;
-        CHECK(size >= 7 && (data[6] == 6 || data[6] == 16));
-        extension[3] = static_cast<uint8_t>((data[6] - 1) << 4);
-        extension[5] = data[4];
-        std::copy(id.begin(), id.end(), extension.begin() + data[6]);
-        reports.push_back(std::move(extension));
+        CHECK(size >= 7 && data[6] >= id.size() && data[4] + data[6] == 0x100);
+        Bytes payload(data[6] - id.size(), 0);
+        payload.insert(payload.end(), id.begin(), id.end());
+        for (size_t offset = 0; offset < payload.size(); offset += 16) {
+            const auto count = std::min<size_t>(16, payload.size() - offset);
+            auto& reply = reports.emplace_back(22);
+            reply[0] = 0x21;
+            reply[3] = static_cast<uint8_t>((count - 1) << 4);
+            reply[4] = data[3];
+            reply[5] = static_cast<uint8_t>(data[4] + offset);
+            std::copy_n(payload.begin() + offset, count, reply.begin() + 6);
+        }
     }
     ready.notify_one();
     return static_cast<int>(size);
@@ -161,20 +172,35 @@ int main(int argc, char** argv) {
         CHECK(WaitUntil([&] { return client->PopInputReport(0, input) && input[0] == 0x22; }));
         CHECK(input == Bytes({0x22, 0x10, 0x08, 0x11, 0}));
     };
-    auto expectExtension = [&](std::string_view name, uint8_t length = 6) {
-        const uint8_t readId[] = {0x17, 4, 0xA4, 0, static_cast<uint8_t>(0x100 - length), 0, length};
-        client->SendOutputReport(0, readId, sizeof(readId));
+    size_t nextId = 0;
+    auto expectExtension = [&](std::string_view name, const Bytes& readId) {
+        client->SendOutputReport(0, readId.data(), readId.size());
+        Bytes payload;
+        for (int offset = 0; offset < readId[6]; offset += 16) {
+            Bytes input;
+            CHECK(WaitUntil([&] { return client->PopInputReport(0, input) && input[0] == 0x21; }));
+            const int count = std::min(16, readId[6] - offset);
+            CHECK(input.size() == 22 && input[3] == ((count - 1) << 4));
+            CHECK(input[4] == readId[3] && input[5] == readId[4] + offset);
+            payload.insert(payload.end(), input.begin() + 6, input.begin() + 6 + count);
+        }
+        const auto& id = ids[nextId++];
+        CHECK(payload.size() >= id.size() && std::equal(id.rbegin(), id.rend(), payload.rbegin()));
         CHECK(WaitUntil([&] { return client->Slot(0).extension == name; }));
     };
     exchangeReport();
-    expectExtension("Nunchuk");
+    expectExtension("Nunchuk", {0x17, 4, 0xA4, 0, 0xFA, 0, 6});
     CHECK(std::getchar() == '\n');
     if (mode == "crash") std::_Exit(0);
     if (mode == "launcher-exit") exchangeReport();
     if (mode == "close") {
-        expectExtension("Classic Controller");
-        expectExtension("Classic Controller Pro", 16);
-        expectExtension("Extension");
+        expectExtension("Classic Controller", {0x17, 8, 0xA5, 0x12, 0xFA, 0, 6});
+        expectExtension("Classic Controller Pro", {0x17, 4, 0xA4, 0, 0xEE, 0, 18});
+        expectExtension("Extension", {0x17, 4, 0xA4, 0, 0xF0, 0, 16});
+        const uint8_t eeprom[] = {0x17, 0, 0, 0, 0xFA, 0, 6};
+        client->SendOutputReport(0, eeprom, sizeof(eeprom));
+        CHECK(WaitUntil([&] { return client->Slot(0).battery == 2; }));
+        CHECK(client->Slot(0).extension == "Extension");
         client->OnGuestDisconnect(0);
         CHECK(WaitUntil([&] { return client->Slot(0).asleep; }));
         CHECK(WaitUntil([&] { return client->ConsumeWake(0); }));

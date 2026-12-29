@@ -203,6 +203,29 @@ target_include_directories(mkw_system_bridge_tests BEFORE PRIVATE
 target_link_libraries(mkw_system_bridge_tests PRIVATE mkw_test_game)
 set_target_properties(mkw_system_bridge_tests PROPERTIES UNITY_BUILD OFF)
 add_test(NAME mkw_system_bridge_tests COMMAND mkw_system_bridge_tests)
+add_executable(mkw_guest_printf_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/guest_printf_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/hle/c_stdio.cpp")
+target_include_directories(mkw_guest_printf_tests BEFORE PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/tests/os_link_support"
+    "${MKW_TEST_RUNTIME_DIR}/include"
+    "${MKW_TEST_RUNTIME_DIR}/src")
+target_compile_features(mkw_guest_printf_tests PRIVATE cxx_std_20)
+set_target_properties(mkw_guest_printf_tests PROPERTIES UNITY_BUILD OFF)
+add_test(NAME mkw_guest_printf_tests COMMAND mkw_guest_printf_tests)
+
+add_executable(mkw_disc_info_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/disc_info_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/disc_info.cpp")
+target_include_directories(mkw_disc_info_tests BEFORE PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/tests/disc_info_support"
+    "${MKW_TEST_RUNTIME_DIR}/include")
+target_link_libraries(mkw_disc_info_tests PRIVATE mkw_test_game)
+target_compile_features(mkw_disc_info_tests PRIVATE cxx_std_20)
+set_target_properties(mkw_disc_info_tests PROPERTIES UNITY_BUILD OFF)
+add_test(NAME mkw_disc_info_tests COMMAND mkw_disc_info_tests)
+add_test(NAME mkw_disc_info_fallback_tests COMMAND mkw_disc_info_tests fallback)
+
 add_executable(mkw_os_link_tests
     "${MKW_TEST_RUNTIME_DIR}/tests/os_link_tests.cpp"
     "${MKW_TEST_RUNTIME_DIR}/src/hle/os/os_link.cpp")

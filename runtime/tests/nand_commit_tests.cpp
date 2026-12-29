@@ -83,6 +83,79 @@ static void FileAccessModes(const fs::path& root) {
     Require(ReadFile(path) == "xzcd", "read/write cursor lost");
 }
 
+static void CreateRules(const fs::path& root) {
+    using namespace NandFile;
+    Require(ValidIsfsPath("/") && ValidIsfsPath("/tmp") && !ValidIsfsPath("") &&
+            !ValidIsfsPath("tmp") && !ValidIsfsPath("/tmp/"), "wrong isfs path shape");
+    Require(ValidIsfsPath("/" + std::string(62, 'a')) && !ValidIsfsPath("/" + std::string(63, 'a')),
+            "isfs path must fit with a terminator");
+    Require(CheckCreatePath("/", false) == NAND_RESULT_INVALID &&
+            CheckCreatePath("/tmp/a\nb", false) == NAND_RESULT_INVALID &&
+            CheckCreatePath("/tmp/\x7f", true) == NAND_RESULT_INVALID, "invalid create path accepted");
+    Require(CheckCreatePath("/1/2/3/4/5/6/7/8", true) == NAND_RESULT_OK &&
+            CheckCreatePath("/1/2/3/4/5/6/7/8/9", true) == NAND_RESULT_MAXDEPTH &&
+            CheckCreatePath("/1/2/3/4/5/6/7/8/9", false) == NAND_RESULT_OK, "wrong directory depth limit");
+    const auto parent = root / "create";
+    const auto child = parent / "save";
+    Require(CreateEntry(child, false) == NAND_RESULT_NOEXISTS &&
+            CreateEntry(child, true) == NAND_RESULT_NOEXISTS && !fs::exists(parent),
+            "create made a missing parent");
+    Require(CreateEntry(parent, true) == NAND_RESULT_OK && CreateEntry(parent, true) == NAND_RESULT_EXISTS &&
+            CreateEntry(parent, false) == NAND_RESULT_EXISTS && CreateEntry(child, false) == NAND_RESULT_OK,
+            "existing directory or file creation failed");
+    WriteFile(child, "keep");
+    Require(CreateEntry(child, false) == NAND_RESULT_EXISTS && CreateEntry(child, true) == NAND_RESULT_EXISTS &&
+            CreateEntry(child / "entry", false) == NAND_RESULT_NOEXISTS && ReadFile(child) == "keep",
+            "create replaced an existing file or used it as a parent");
+}
+
+static void RedirectCloning(const fs::path& root) {
+    const auto source = root / "source";
+    const auto redirect = root / "redirect" / "data";
+    fs::create_directories(source / "nested");
+    WriteFile(source / "nested" / "save", "original");
+    WriteFile(source / "banner.bin", "banner");
+    Require(!NandFile::PrepareRedirect(source, redirect, true) &&
+            ReadFile(redirect / "nested" / "save") == "original" &&
+            ReadFile(redirect / "banner.bin") == "banner", "first redirect did not clone the full save");
+    fs::remove(redirect / "banner.bin");
+    WriteFile(redirect / "nested" / "save", "changed");
+    Require(!NandFile::PrepareRedirect(source, redirect, true) && !fs::exists(redirect / "banner.bin") &&
+            ReadFile(redirect / "nested" / "save") == "changed" &&
+            ReadFile(source / "nested" / "save") == "original", "redirect restored deleted or modified files");
+    const auto empty = root / "empty";
+    Require(!NandFile::PrepareRedirect(source, empty, false) && fs::is_empty(empty) &&
+            !NandFile::PrepareRedirect(source, empty, true) && fs::is_empty(empty),
+            "existing or clone-disabled redirect inherited data");
+    Require(NandFile::PrepareRedirect(source, source / "inside", true) && !fs::exists(source / "inside"),
+            "redirect cloned into its own source");
+    Require(NandFile::PrepareRedirect(source, source / "banner.bin", true) &&
+            ReadFile(source / "banner.bin") == "banner", "redirect replaced an existing file");
+    const auto fresh = root / "fresh";
+    Require(!NandFile::PrepareRedirect(root / "absent", fresh, true) && fs::is_empty(fresh),
+            "redirect with no original save failed");
+    // a file that can't be cloned doesn't stop the others, and the next launch tries it again.
+    const auto resumed = root / "resumed";
+    const auto obstacle = resumed / "banner.bin.nandclone";
+    fs::create_directories(obstacle / "taken");
+    WriteFile(root / "resumed.clone-pending", "");
+    Require(NandFile::PrepareRedirect(source, resumed, true) &&
+            ReadFile(resumed / "nested" / "save") == "original" && !fs::exists(resumed / "banner.bin"),
+            "one bad file stopped the rest of the save from being cloned");
+    fs::remove_all(obstacle);
+    WriteFile(resumed / "nested" / "save", "played");
+    Require(!NandFile::PrepareRedirect(source, resumed, true) && ReadFile(resumed / "banner.bin") == "banner" &&
+            ReadFile(resumed / "nested" / "save") == "played" && !fs::exists(root / "resumed.clone-pending"),
+            "an unfinished clone was not completed on the next launch");
+    fs::remove(resumed / "banner.bin");
+    Require(!NandFile::PrepareRedirect(source, resumed, true) && !fs::exists(resumed / "banner.bin"),
+            "a finished clone restored a deleted file");
+    std::error_code ec;
+    NandFile::RenameNoReplace(redirect, fresh, ec);
+    Require(ec && fs::is_empty(fresh) && ReadFile(redirect / "nested" / "save") == "changed",
+            "publishing a clone replaced another launch's directory");
+}
+
 static void DirectoryUsage(const fs::path& root) {
     const auto nand = root / "usage";
     const auto data = nand / "data";
@@ -93,6 +166,11 @@ static void DirectoryUsage(const fs::path& root) {
     WriteFile(data / "sub" / "exact", std::string(0x4000, 'b'));
     WriteFile(data / "sub" / "large", std::string(0x4001, 'c'));
     WriteFile(data / "large.nandsafe.tmp", "scratch");
+    const auto names = NandUsage::ReadDirectory(data, false);
+    Require(names && *names == std::vector<std::string>{"sub", "small", "empty"},
+            "wrong directory order or host shadow exposed");
+    const auto top = NandUsage::ReadDirectory(nand, true);
+    Require(top && *top == std::vector<std::string>{"data"}, "root listing exposed host files");
     const auto usage = NandUsage::Measure(data, false);
     Require(usage && usage->clusters == 4 && usage->inodes == 6, "wrong directory usage");
     const auto total = NandUsage::Measure(nand, true);
@@ -110,6 +188,12 @@ static void DirectoryUsage(const fs::path& root) {
 
 static void ConcurrentSaveHandles(const fs::path& root) {
     using NandFile::OpenKind;
+    Require(NandFile::SafeOpenStage(1) == 2 && NandFile::SafeCloseStage(1) == 7,
+            "wrong safe read stages");
+    for (uint32_t mode : {2u, 3u}) {
+        Require(NandFile::SafeOpenStage(mode) == 5 && NandFile::SafeCloseStage(mode) == 9,
+                "wrong safe write stages");
+    }
     for (uint8_t mark = 0; mark <= 6; ++mark) {
         for (uint8_t mode = 0; mode <= 4; ++mode) {
             const auto closed = NandFile::SafeClosedFlag(mark, mode);
@@ -361,6 +445,8 @@ int main(int argc, char** argv) {
     try {
         fs::create_directories(root);
         FileAccessModes(root);
+        CreateRules(root);
+        RedirectCloning(root);
         ConcurrentSaveHandles(root);
         PublishWithReaderOpen(root);
         RenameRules(root);

@@ -2,6 +2,7 @@
 
 #include "console_identity.h"
 #include "game_info.h"
+#include "guest_function_imports.h"
 #include "memory.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
@@ -21,13 +22,15 @@ const uint8_t* ReadRegionEntry(uint32_t address, uint32_t size) {
 
 } // namespace
 
-// let os init finish without waiting for the asynchronous sysconf load.
-extern "C" uint32_t SCCheckStatus_HLE()
+extern "C" void SCCheckStatus_HLE(CpuContext* ctx)
 {
-    return 0;
+    // the sdk parses sysconf on the first poll after the nand callbacks finish.
+    GUEST_NEXT(SCCheckStatus)(ctx);
+    if (ctx->gpr[3] == 1) {
+        OS_HLE_ProcessAlarmsDeferred(8);
+    }
 }
-
-PPC_NATIVE_OVERRIDE(SCCheckStatus, SCCheckStatus_HLE, uint32_t, (), ());
+REGISTER_NATIVE_WRAPPER_AS(SCCheckStatus, SCCheckStatus_HLE);
 
 // SCGetAspectRatio()
 // Returns: 0 = 4:3, 1 = 16:9

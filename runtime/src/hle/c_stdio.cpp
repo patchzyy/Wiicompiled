@@ -2,10 +2,11 @@
 #include "hle/guest_printf.h"
 #include "memory.h"
 
-#include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -49,7 +50,21 @@ PPC_NATIVE_OVERRIDE(__write_console, ConsoleWrite_HLE, uint32_t,
          (uint32_t handle, uint32_t bufferAddr, uint32_t lengthPtr, uint32_t refCon),
          (handle, bufferAddr, lengthPtr, refCon));
 
-
+static std::string ReadGuestWideString(uint32_t address)
+{
+    // msl's default c locale keeps the low byte of each wide character.
+    std::string text;
+    try {
+        for (uint32_t offset = 0; offset < 512 * 2; offset += 2) {
+            const uint16_t ch = Memory::Read16(address + offset);
+            if (!ch) break;
+            text.push_back(static_cast<char>(ch));
+        }
+    } catch (const Memory::AccessViolation&) {
+        return "<invalid_guest_memory>";
+    }
+    return text;
+}
 
 // --------------------------------------------------------------------------
 // Shared guest printf formatter used by CPU-context stdio and OSReport paths.
@@ -96,40 +111,43 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
             ++cur;
         }
 
-        bool widthFromArg = false;
+        // msl emits the rest verbatim when a field exceeds its conversion buffer.
+        constexpr int fieldLimit = 510;
+        auto parseDecimal = [&](int fallback) {
+            if (cur == fmt.size() || fmt[cur] < '0' || fmt[cur] > '9') {
+                return fallback;
+            }
+            int value;
+            const auto result = std::from_chars(fmt.data() + cur, fmt.data() + fmt.size(), value);
+            cur = result.ptr - fmt.data();
+            return result.ec == std::errc{} ? value : std::numeric_limits<int>::max();
+        };
+
         int width = -1;
         if (cur < fmt.size() && fmt[cur] == '*') {
-            widthFromArg = true;
             ++cur;
+            int64_t requested = static_cast<int32_t>(next32());
+            if (requested < 0) {
+                flags.push_back('-');
+                requested = -requested;
+            }
+            width = requested >= fieldLimit ? fieldLimit : static_cast<int>(requested);
         } else {
-            int parsed = 0;
-            bool seen = false;
-            while (cur < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[cur]))) {
-                seen = true;
-                parsed = (parsed * 10) + (fmt[cur] - '0');
-                ++cur;
-            }
-            if (seen) {
-                width = parsed;
-            }
+            width = parseDecimal(-1);
+        }
+        if (width >= fieldLimit) {
+            appendText(fmt.substr(i));
+            break;
         }
 
-        bool precisionFromArg = false;
         int precision = -1;
         if (cur < fmt.size() && fmt[cur] == '.') {
             ++cur;
             if (cur < fmt.size() && fmt[cur] == '*') {
-                precisionFromArg = true;
+                precision = static_cast<int32_t>(next32());
                 ++cur;
             } else {
-                int parsed = 0;
-                bool seen = false;
-                while (cur < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[cur]))) {
-                    seen = true;
-                    parsed = (parsed * 10) + (fmt[cur] - '0');
-                    ++cur;
-                }
-                precision = seen ? parsed : 0; // "%.s" -> precision 0
+                precision = parseDecimal(0);
             }
         }
 
@@ -149,23 +167,9 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
                     length.push_back('l');
                     ++cur;
                 }
-            } else if (fmt[cur] == 'z' || fmt[cur] == 't') {
+            } else if (fmt[cur] == 'j' || fmt[cur] == 'z' || fmt[cur] == 't' || fmt[cur] == 'L') {
                 length.push_back(fmt[cur]);
                 ++cur;
-            }
-        }
-
-        if (widthFromArg) {
-            width = static_cast<int32_t>(next32());
-            if (width < 0) {
-                flags.push_back('-');
-                width = -width;
-            }
-        }
-        if (precisionFromArg) {
-            precision = static_cast<int32_t>(next32());
-            if (precision < 0) {
-                precision = -1; // Negative precision is treated as if it's omitted.
             }
         }
 
@@ -176,6 +180,32 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
 
         char spec = fmt[cur];
         ++cur;
+        const bool wideInteger = length == "ll" || length == "j";
+        const bool floatSpec = spec != '\0' && std::strchr("fFeEgGaA", spec);
+        const bool invalidFloatLength = !length.empty() && length != "l" && length != "L" &&
+            !(length == "hh" && (spec == 'f' || spec == 'F'));
+        if ((length == "L" && !floatSpec && spec != 'p') ||
+            (floatSpec && invalidFloatLength) ||
+            (spec == 'c' && precision >= 0 && length.empty()) ||
+            ((spec == 's' || spec == 'c') && !length.empty() && length != "l")) {
+            appendText(fmt.substr(i));
+            break;
+        }
+
+        if (spec == 'p') {
+            // msl always includes the prefix, even for a null pointer.
+            const bool left = flags.find('-') != std::string::npos;
+            const bool zero = !left && flags.find('0') != std::string::npos;
+            char address[fieldLimit];
+            const int digits = zero ? (width > 3 ? width - 2 : 1) : 8;
+            std::snprintf(address, sizeof(address), "0x%.*x", digits, next32());
+            const int padding = width - static_cast<int>(std::strlen(address));
+            if (!left && padding > 0) appendText(std::string(padding, ' '));
+            appendText(address);
+            if (left && padding > 0) appendText(std::string(padding, ' '));
+            i = cur;
+            continue;
+        }
 
         std::ostringstream pieceBuilder;
         pieceBuilder << "%";
@@ -186,13 +216,40 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
         // host agree on it: the guest's l/z/t are 32-bit, and %ls/%lc would make the host
         // read the narrow value passed below as wide characters.
         const bool integerSpec = spec != '\0' && std::strchr("diuxXo", spec) != nullptr;
-        if (integerSpec && (length == "ll" || length == "h" || length == "hh")) {
-            pieceBuilder << length;
-        }
+        std::string hostLength;
+        if (integerSpec && (wideInteger || length == "h" || length == "hh"))
+            hostLength = wideInteger ? "ll" : length;
+        pieceBuilder << hostLength;
         pieceBuilder << spec;
         const std::string piece = pieceBuilder.str();
 
+        bool conversionFailed = false;
         auto appendWithSnprintf = [&](auto value) {
+            // msl reserves the original digits and terminator before padding.
+            if (integerSpec && (precision >= fieldLimit - 24 || width >= fieldLimit - 24)) {
+                const bool alternate = flags.find('#') != std::string::npos;
+                const auto raw = (alternate && spec == 'o' ? "%#" : "%") + hostLength + spec;
+                char digits[24];
+                int count = std::snprintf(digits, sizeof(digits), raw.c_str(), value);
+                const bool negative = digits[0] == '-';
+                if (negative) --count;
+                int requested = precision;
+                if (precision < 0 && flags.find('0') != std::string::npos &&
+                    flags.find('-') == std::string::npos) {
+                    requested = width;
+                    if (negative || ((spec == 'd' || spec == 'i') && flags.find_first_of("+ ") != std::string::npos))
+                        --requested;
+                    if (alternate && (spec == 'x' || spec == 'X')) requested -= 2;
+                }
+                if (requested >= fieldLimit - count - 1) {
+                    conversionFailed = true;
+                    return;
+                }
+            }
+            if (floatSpec && precision >= fieldLimit) {
+                conversionFailed = true;
+                return;
+            }
             int needed = std::snprintf(nullptr, 0, piece.c_str(), value);
             if (needed <= 0) {
                 return;
@@ -205,8 +262,11 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
 
         switch (spec) {
             case 's': {
-                uint32_t ptr = next32();
-                std::string guest = readString(ptr);
+                const uint32_t ptr = next32();
+                std::string guest;
+                if (ptr) {
+                    guest = length == "l" ? ReadGuestWideString(ptr) : readString(ptr);
+                }
                 appendWithSnprintf(guest.c_str());
                 break;
             }
@@ -215,16 +275,10 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
                 appendWithSnprintf(ch);
                 break;
             }
-            case 'p': {
-                uint32_t ptr = next32();
-                appendWithSnprintf(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr)));
-                break;
-            }
             case 'd':
             case 'i': {
-                if (length == "ll") {
-                    int64_t v = static_cast<int64_t>(next64());
-                    appendWithSnprintf(v);
+                if (wideInteger) {
+                    appendWithSnprintf(static_cast<long long>(next64()));
                 } else {
                     int32_t v = static_cast<int32_t>(next32());
                     appendWithSnprintf(v);
@@ -235,9 +289,8 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
             case 'x':
             case 'X':
             case 'o': {
-                if (length == "ll") {
-                    uint64_t v = next64();
-                    appendWithSnprintf(v);
+                if (wideInteger) {
+                    appendWithSnprintf(static_cast<unsigned long long>(next64()));
                 } else {
                     uint32_t v = next32();
                     appendWithSnprintf(v);
@@ -254,18 +307,28 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
             }
             case 'n': {
                 uint32_t ptr = next32();
-                if (ptr != 0) {
+                // msl consumes the hhn pointer without storing anything.
+                if (!ptr || length == "hh") break;
+                if (length == "h") {
+                    Memory::Write16(ptr, static_cast<uint16_t>(outChars));
+                } else if (wideInteger) {
+                    Memory::Write32(ptr + 4, static_cast<uint32_t>(outChars));
+                    Memory::Write32(ptr, 0);
+                } else {
                     Memory::Write32(ptr, static_cast<uint32_t>(outChars));
                 }
                 break;
             }
             default: {
-                // Unknown specifier, copy literally so we don't drop information.
-                appendText(fmt.substr(i, cur - i));
+                conversionFailed = true;
                 break;
             }
         }
 
+        if (conversionFailed) {
+            appendText(fmt.substr(i));
+            break;
+        }
         i = cur;
     }
 

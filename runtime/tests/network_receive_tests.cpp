@@ -164,7 +164,7 @@ const std::array<uint8_t, 6>& RuntimeMacAddress() { static const std::array<uint
 NasSslWriteAction PreparePlainNasTcpWrite(WiiSocket&, const uint8_t*, uint32_t, std::vector<uint8_t>&) {
     return NasSslWriteAction::PassThrough;
 }
-int MapWiiAf(uint32_t) { return AF_INET; }
+int MapWiiAf(uint32_t af) { return af == kWiiAfInet ? AF_INET : -1; }
 int MapWiiSocketType(uint32_t) { return SOCK_STREAM; }
 int MapNativeAfToWii(int family) { return family == AF_INET ? kWiiAfInet : -1; }
 int MapWiiAddrInfoFamily(uint32_t) { return AF_INET; }
@@ -179,7 +179,9 @@ void CopyToGuest(uint32_t address, const void* data, uint32_t size) {
 bool ValidatePollRequest(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t&) { return false; }
 std::vector<NetworkPollContract::CopiedDescriptor> CopyPollDescriptors(uint32_t, uint32_t) { return {}; }
 void WritePollResults(uint32_t, const std::vector<NetworkPollContract::CopiedDescriptor>&) {}
-bool CopiedPollSocketIsStillValid(const NetworkPollContract::CopiedDescriptor&) { return false; }
+bool CopiedPollSocketIsStillValid(const NetworkPollContract::CopiedDescriptor& descriptor) {
+    return SocketIdentityIsCurrent(descriptor.wiiFd, descriptor.nativeFd, descriptor.socketGeneration);
+}
 int ProbeConnectSettled(NativeSocket, int) { return 0; }
 int32_t ClassifySettledConnect(NativeSocket) { return 0; }
 }
@@ -190,25 +192,26 @@ using NetworkDeferredContract::StartDisposition;
 
 struct Loopback {
     NativeSocket peer = kInvalidSocket;
-    Loopback() {
-        NativeSocket listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    explicit Loopback(int type = SOCK_STREAM) {
+        NativeSocket listener = socket(AF_INET, type, 0);
         Require(listener != kInvalidSocket, "listener failed");
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         Require(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
-                listen(listener, 1) == 0, "loopback bind failed");
+                (type == SOCK_DGRAM || listen(listener, 1) == 0), "loopback bind failed");
         socklen_t length = sizeof(address);
         Require(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0,
                 "loopback address failed");
-        peer = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        peer = socket(AF_INET, type, 0);
         Require(connect(peer, reinterpret_cast<sockaddr*>(&address), length) == 0, "loopback connect failed");
         auto& retained = g_sockets[0];
         retained = {};
-        retained.native = accept(listener, nullptr, nullptr);
+        retained.type = type;
+        retained.native = type == SOCK_DGRAM ? listener : accept(listener, nullptr, nullptr);
         retained.generation = 1;
-        CloseNativeSocket(listener);
-        Require(retained.native != kInvalidSocket && SetSocketNonBlocking(retained, true), "accept failed");
+        if (type == SOCK_STREAM) CloseNativeSocket(listener);
+        Require(retained.native != kInvalidSocket && SetSocketNonBlocking(retained, true), "receiver failed");
     }
     ~Loopback() {
         if (peer != kInvalidSocket) CloseNativeSocket(peer);
@@ -250,10 +253,10 @@ void ResetRequest(uint32_t flags = 0, uint32_t size = 16) {
     Memory::Write32(kVectors + 12, size);
 }
 
-auto Start(bool async = false) {
+auto Start(bool async = false, uint32_t outputs = 1) {
     const auto result = async
-        ? Network_HLE_StartIoctlvAsync(2000, IOCTLV_SO_RECVFROM, 1, 1, kVectors, 0x1234, 0x5678)
-        : Network_HLE_StartIoctlvSync(2000, IOCTLV_SO_RECVFROM, 1, 1, kVectors, kQueue);
+        ? Network_HLE_StartIoctlvAsync(2000, IOCTLV_SO_RECVFROM, 1, outputs, kVectors, 0x1234, 0x5678)
+        : Network_HLE_StartIoctlvSync(2000, IOCTLV_SO_RECVFROM, 1, outputs, kVectors, kQueue);
     if (!async && result.disposition == StartDisposition::Started) {
         Memory::Write16(kThread + 0x2C8, 4);
         Memory::Write32(kThread + 0x2DC, kQueue);
@@ -289,10 +292,6 @@ void TestReceive(bool async) {
     ResetRequest();
     auto started = Start(async);
     Require(started.disposition == StartDisposition::Started, "empty blocking receive was not parked");
-    const auto remaining = GetDeferredNetworkStore().pendingReceives.front().timeout.Deadline() -
-                           NetworkPollContract::Timeout::Clock::now();
-    Require(remaining > std::chrono::milliseconds(500) && remaining <= std::chrono::milliseconds(1000),
-            "receive timeout changed from 1000 milliseconds");
     Pump();
     Require(wakeups == 0 && callbacks.empty() && Memory::Read8(kData) == 0xA5,
             "empty receive completed or touched output");
@@ -312,15 +311,20 @@ void TestReceive(bool async) {
 
     ResetRequest();
     started = Start(async);
-    auto& work = GetDeferredNetworkStore().pendingReceives.front();
-    work.timeout = NetworkPollContract::Timeout::FromMilliseconds(0);
+    g_sockets[0].nonblocking = true;
     Pump();
     ExpectResult(started.token, -SO_EAGAIN, async);
-    Require(Memory::Read8(kData) == 0xA5, "timeout touched output");
+    Require(Memory::Read8(kData) == 0xA5, "nonblocking mode change touched output");
+    g_sockets[0].nonblocking = false;
 
     ResetRequest();
-    started = Start(async);
-    GetDeferredNetworkStore().pendingReceives.front().timeout = NetworkPollContract::Timeout::FromMilliseconds(0);
+    Memory::Write32(kVectors + 16, 0);
+    Memory::Write32(kVectors + 20, 0);
+    started = Start(async, 2);
+    Require(started.disposition == StartDisposition::Started, "empty sender vector changed receive mode");
+    if (!async) std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+    Pump();
+    Require(!wakeups && callbacks.empty(), "blocking receive expired while waiting for data");
     connection.Send("late");
     Pump();
     ExpectResult(started.token, 4, async);
@@ -421,6 +425,12 @@ void TestCancellationAndModes() {
     result = Start();
     Require(result.disposition == StartDisposition::ImmediateResult && result.result == 4 &&
             ReceiveFromNow(0, 0, kData, 16) == 4, "MSG_PEEK consumed bytes");
+    ResetRequest(0x80000006u);
+    connection.Send("q");
+    Require(Start().disposition == StartDisposition::NotApplicable &&
+            HandleIpTopIoctlv(IOCTLV_SO_RECVFROM, {{kControl, 8}}, {{kData, 16}}) == 1 &&
+            Memory::Read8(kData) == 'q' && ReceiveFromNow(0, 0, kData, 16) == 1,
+            "nonblocking peek lost data or forwarded unsupported flags");
     Require(SetSocketNonBlocking(g_sockets[0], false), "blocking fixture failed");
     ResetRequest();
     result = Start();
@@ -437,17 +447,112 @@ void TestCancellationAndModes() {
     result = Network_HLE_StartIoctlvSync(2000, IOCTLV_SO_RECVFROM, 0xFFFFFFFFu, 2, kVectors, kQueue);
     Require(result.disposition == StartDisposition::ImmediateResult && result.result == -SO_EINVAL,
             "overflowed vector count accepted");
-    ResetRequest();
+    ResetRequest(4);
     Memory::Write32(kVectors + 16, kData + 64);
     Memory::Write32(kVectors + 20, 8);
     result = Network_HLE_StartIoctlvSync(2000, IOCTLV_SO_RECVFROM, 1, 2, kVectors, kQueue);
     Require(result.disposition == StartDisposition::NotApplicable &&
             HandleIpTopIoctlv(IOCTLV_SO_RECVFROM, {{kControl, 8}}, {{kData, 16}, {kData + 64, 8}}) == -SO_EAGAIN,
-            "source-address receive parked or waited");
+            "nonblocking source-address receive parked or waited");
+}
+
+void TestDatagramReceive(bool async) {
+    Loopback connection(SOCK_DGRAM);
+    constexpr uint32_t from = kData + 64;
+    ResetRequest();
+    Memory::Write32(kVectors + 16, from);
+    Memory::Write32(kVectors + 20, 8);
+    auto started = Start(async, 2);
+    Require(started.disposition == StartDisposition::Started, "datagram receive did not wait");
+    Pump();
+    Require(callbacks.empty() && !wakeups && Memory::Read8(from) == 0xA5,
+            "empty datagram receive wrote the sender or completed");
+    Memory::Write32(kVectors + 16, 0);
+    connection.Send("udp");
+    Pump();
+    ExpectResult(started.token, 3, async);
+    sockaddr_in peer{};
+    socklen_t length = sizeof(peer);
+    Require(getsockname(connection.peer, reinterpret_cast<sockaddr*>(&peer), &length) == 0,
+            "sender address lookup failed");
+    Require(std::memcmp(Memory::GetPointer(kData, 3), "udp", 3) == 0 &&
+            Memory::Read8(from) == 8 && Memory::Read8(from + 1) == kWiiAfInet &&
+            Memory::Read16(from + 2) == ntohs(peer.sin_port) &&
+            Memory::Read32(from + 4) == INADDR_LOOPBACK && Memory::Read8(from + 8) == 0xA5,
+            "datagram receive returned the wrong sender or payload");
+
+    ResetRequest();
+    Memory::Write32(kVectors + 8, from);
+    Memory::Write32(kVectors + 16, kData);
+    Memory::Write32(kVectors + 20, 8);
+    started = Start(async, 2);
+    Require(started.disposition == StartDisposition::Started, "sender validation fixture did not wait");
+    connection.Send("v");
+    invalidOutput = true;
+    Pump();
+    invalidOutput = false;
+    ExpectResult(started.token, -SO_EINVAL, async);
+    Require(Memory::Read8(from) == 0xA5 && ReceiveFromNow(0, 0, kData, 16) == 1,
+            "invalidated sender storage consumed the datagram");
+
+    ResetRequest(4);
+    Require(Start(async).disposition == StartDisposition::NotApplicable &&
+            HandleIpTopIoctlv(IOCTLV_SO_RECVFROM, {{kControl, 8}}, {{kData, 16}}) == -SO_EAGAIN,
+            "forced nonblocking datagram receive waited");
+    connection.Send("x");
+    Require(HandleIpTopIoctlv(IOCTLV_SO_RECVFROM, {{kControl, 8}}, {{kData, 16}, {from, 4}}) == -SO_EINVAL &&
+            ReceiveFromNow(0, 0, kData, 16) == 1, "short sender vector consumed the datagram");
+}
+
+void TestPollDescriptors() {
+    Loopback connection;
+    const auto& socket = g_sockets[0];
+    DeferredPollWork work{};
+    auto& descriptors = work.descriptors;
+    descriptors.resize(3);
+    descriptors[0].wiiFd = UINT32_MAX;
+    descriptors[1] = {0, socket.native, socket.generation, POLLRDNORM};
+    descriptors[2].wiiFd = 1;
+    for (auto& descriptor : descriptors) descriptor.revents = POLLNVAL;
+    Require(NetworkPollContract::ProbeNow(descriptors, CopiedPollSocketIsStillValid) == 0 &&
+            !descriptors[0].revents && !descriptors[1].revents && !descriptors[2].revents,
+            "unmapped poll entries reported readiness");
+    using NetworkPollContract::Timeout;
+    const auto now = Timeout::Clock::now();
+    work.timeout = Timeout::FromMilliseconds(100, now);
+    Require(!ProbeDeferredPoll(work, now) && ProbeDeferredPoll(work, work.timeout.Deadline()) == 0,
+            "unmapped entries changed the poll timeout");
+    work.timeout = Timeout::FromMilliseconds(-1, now);
+    Require(!ProbeDeferredPoll(work, now), "unmapped entries woke an infinite poll");
+    connection.Send("p");
+    Require(ProbeDeferredPoll(work, now) == 1 && !descriptors[0].revents &&
+            (descriptors[1].revents & POLLRDNORM) && !descriptors[2].revents,
+            "poll lost the ready socket's position");
+    ++g_sockets[0].generation;
+    Require(ProbeDeferredPoll(work, now) == 1 && descriptors[1].revents == POLLNVAL,
+            "reused socket did not wake a pending poll");
+}
+
+void TestSocketOptions() {
+    Loopback connection;
+    ResetRequest();
+    Require(NewWiiSocket(0, 0, 1) == -5 && NewWiiSocket(kWiiAfInet, 0, 1) == -68 &&
+            NewWiiSocket(kWiiAfInet, kWiiSockRaw, 0) == -69 &&
+            NewWiiSocket(kWiiAfInet, 0, 0) == -69, "incorrect socket creation error precedence");
+    Require(MapSockOptName(0x1003) == SO_SNDLOWAT && MapSockOptName(0x1004) == SO_RCVLOWAT,
+            "incorrect low-water option mapping");
+    Memory::Write32(kControl + 4, IPPROTO_TCP);
+    Memory::Write32(kControl + 12, 4);
+    Memory::Write32(kControl + 16, 1);
+    for (uint32_t option : {0x2001u, 0x2005u}) {
+        Memory::Write32(kControl + 8, option);
+        Require(HandleIpTopIoctl(IOCTL_SO_SETSOCKOPT, kControl, 0x24, 0, 0) == 0,
+                "Wii TCP option was rejected");
+    }
 }
 
 void TestCloseAndShutdown(bool async) {
-    for (int action = 0; action < 3; ++action) {
+    for (int action = 0; action < 5; ++action) {
         Loopback connection;
         ResetRequest();
         const auto started = Start(async);
@@ -457,12 +562,19 @@ void TestCloseAndShutdown(bool async) {
         } else if (action == 1) {
             CleanupAllWiiSockets();
         } else {
-            Memory::Write32(kControl + 4, 0);
+            Memory::Write32(kControl + 4, action - 2);
             Require(HandleIpTopIoctl(IOCTL_SO_SHUTDOWN, kControl, 8, 0, 0) == 0,
-                    "read shutdown failed");
+                    "socket shutdown failed");
+            if (action == 3) {
+                connection.Send("s");
+                Pump();
+                ExpectResult(started.token, 1, async);
+                Require(Memory::Read8(kData) == 's', "write shutdown interrupted the read");
+                continue;
+            }
         }
         Pump();
-        ExpectResult(started.token, action == 2 ? 0 : -SO_ENOTCONN, async);
+        ExpectResult(started.token, -SO_ENOTCONN, async);
         Require(Memory::Read8(kData) == 0xA5, "teardown touched receive data");
     }
 }
@@ -476,7 +588,11 @@ int main() {
     try {
         TestReceive(false);
         TestReceive(true);
+        TestDatagramReceive(false);
+        TestDatagramReceive(true);
         TestCancellationAndModes();
+        TestPollDescriptors();
+        TestSocketOptions();
         TestCloseAndShutdown(false);
         TestCloseAndShutdown(true);
     } catch (const std::exception& error) {

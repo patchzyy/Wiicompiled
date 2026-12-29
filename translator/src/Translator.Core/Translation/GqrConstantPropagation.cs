@@ -28,8 +28,8 @@ public enum GqrInvariantWriteKind : byte
 /// <para>
 /// <c>invariants</c> are whole-program facts (GQR key to value) that hold at every program point:
 /// at entry, after any call and after any write. The caller establishes them: every translated
-/// write to such a register either provably stores the value or is preceded by the runtime check
-/// <see cref="EnforceInvariants"/> inserts, which stops the program before a different value lands.
+/// write to such a register either provably stores the value or gets a runtime check from
+/// <see cref="EnforceInvariants"/> before the next instruction can use it.
 /// </para>
 /// </summary>
 public static class GqrConstantPropagation
@@ -117,9 +117,7 @@ public static class GqrConstantPropagation
     }
 
     /// <summary>
-    /// Inserts a <see cref="InvariantCheckTarget"/> call in front of every write to an invariant GQR
-    /// that the local analysis cannot prove stores the invariant value. The check aborts on any
-    /// other value, so the register keeps its invariant value on every path that continues.
+    /// checks unproven writes before they execute, or immediately afterwards for a dynamic spr index.
     /// </summary>
     /// <param name="invariantsOnly">
     /// Prove a write from its own operand and the invariants alone, ignoring every flow fact. For a
@@ -137,23 +135,26 @@ public static class GqrConstantPropagation
             .Select(site => site.Instruction)
             .ToHashSet(ReferenceEqualityComparer.Instance);
         if (unproven.Count == 0) return function;
+
+        IrCall Check(string key, IrValue value) => new(string.Empty, InvariantCheckTarget,
+            [IrValue.Imm(key[3] - '0'), IrValue.Imm(invariants[key]), value]);
+
         var blocks = new List<IrBasicBlock>(function.Blocks.Count);
         foreach (var block in function.Blocks)
         {
             var instructions = new List<IrInstruction>(block.Instructions.Count + 1);
             foreach (var instruction in block.Instructions)
             {
-                if (unproven.Contains(instruction) && instruction is IrAssign assign &&
-                    GqrKey(assign.Destination) is { } key)
+                if (!unproven.Contains(instruction))
                 {
-                    instructions.Add(new IrCall(string.Empty, InvariantCheckTarget, new[]
-                    {
-                        IrValue.Imm(key[3] - '0'),
-                        IrValue.Imm(invariants[key]),
-                        assign.Value
-                    }));
+                    instructions.Add(instruction);
+                    continue;
                 }
+                var write = GqrWrite(instruction);
+                if (write is { } known) instructions.Add(Check(known.Key, known.Value));
                 instructions.Add(instruction);
+                if (write is null)
+                    foreach (var key in invariants.Keys) instructions.Add(Check(key, IrValue.Register(key)));
             }
             blocks.Add(new IrBasicBlock(block.Label, instructions));
         }
@@ -183,15 +184,19 @@ public static class GqrConstantPropagation
             var state = new Dictionary<string, uint>(flow is null ? invariants : flow.In[block.Label], Comparer);
             foreach (var instruction in block.Instructions)
             {
-                if (instruction is IrAssign assign && GqrKey(assign.Destination) is { } key &&
-                    invariants.TryGetValue(key, out var expected))
+                if (GqrWrite(instruction) is { } write && invariants.TryGetValue(write.Key, out var expected))
                 {
-                    var kind = !TryValue(assign.Value, state, out var stored, invariants)
+                    var kind = !TryValue(write.Value, state, out var stored, invariants)
                         ? GqrInvariantWriteKind.Unproven
                         : stored == expected
                             ? GqrInvariantWriteKind.ProvenInvariant
                             : GqrInvariantWriteKind.Violated;
                     result.Add((instruction, kind));
+                }
+                else if (instruction is IrCall { Arguments: [{ Constant: null }, _] } call &&
+                         call.Target.Equals("PPC_WriteSpr", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.Add((instruction, GqrInvariantWriteKind.Unproven));
                 }
                 if (flow is not null) Transfer(instruction, state, null, null, invariants);
             }
@@ -279,17 +284,20 @@ public static class GqrConstantPropagation
             case IrLoad load:
                 state.Remove(load.Destination);
                 break;
+            case IrResolvedLoad or IrResolvedLoadPair or IrResolvedPsqLoad:
+                foreach (var destination in IrRegisterDataFlow.Definitions(instruction))
+                    state.Remove(destination);
+                break;
             case IrCall call when IsGuestCall(call.Target):
                 PreserveUnmodifiedGqrsAcrossCall(call.Target, state, calleeWriteMasks);
                 break;
             case IrCall call:
                 if (!string.IsNullOrWhiteSpace(call.Destination)) state.Remove(call.Destination);
-                // A helper such as PPC_Lswi writes GPRs through CpuContext without an IR destination,
-                // so the SSA name read afterwards is the one that held the old constant.
-                var helperWrites = HelperGprWriteMask(call);
-                if (helperWrites != 0)
+                var effect = GuestHelperEffectCatalog.Analyze(call);
+                var mask = HelperGqrWriteMask(call, effect);
+                if (mask != 0 || HasImplicitWrites(call, effect))
                 {
-                    foreach (var name in state.Keys.Where(name => WritesGpr(helperWrites, name)).ToArray())
+                    foreach (var name in state.Keys.Where(name => HelperWrites(call, effect, mask, name)).ToArray())
                         state.Remove(name);
                 }
                 break;
@@ -299,16 +307,56 @@ public static class GqrConstantPropagation
         }
     }
 
-    /// <summary>GPRs a non-guest helper call writes through CpuContext beyond its IR destination.</summary>
-    internal static uint HelperGprWriteMask(IrCall call) =>
-        IsGuestCall(call.Target) ? 0u : GuestHelperEffectCatalog.Analyze(call).GprWriteMask;
-
-    /// <summary>True when <paramref name="name"/> is a version of a GPR in <paramref name="gprMask"/>.</summary>
-    internal static bool WritesGpr(uint gprMask, string name)
+    private static (string Key, IrValue Value)? GqrWrite(IrInstruction instruction) => instruction switch
     {
-        var baseName = RegisterNameUtils.HardwareBase(name.AsSpan());
-        return baseName.Length >= 2 && baseName[0] == 'r' && int.TryParse(baseName[1..], out var gpr) &&
-               gpr is >= 0 and < 32 && (gprMask & (1u << gpr)) != 0;
+        IrAssign assign when GqrKey(assign.Destination) is { } key => (key, assign.Value),
+        IrCall { Arguments: [{ Constant: >= 912 and <= 919 } spr, var value] } call
+            when call.Target.Equals("PPC_WriteSpr", StringComparison.OrdinalIgnoreCase) =>
+            ($"gqr{spr.Constant - 912}", value),
+        _ => null
+    };
+
+    internal static byte HelperGqrWriteMask(IrCall call, GuestHelperEffect effect)
+    {
+        if (call.Target.Equals("PPC_WriteSpr", StringComparison.OrdinalIgnoreCase))
+        {
+            if (call.Arguments.Count == 0 || call.Arguments[0].Constant is not { } spr)
+                return byte.MaxValue;
+            return spr is >= 912 and <= 919 ? (byte)(1 << (int)(spr - 912)) : (byte)0;
+        }
+        const GuestCallBoundaryFlags opaque = GuestCallBoundaryFlags.RequiresCompleteContext |
+            GuestCallBoundaryFlags.CanSuspend | GuestCallBoundaryFlags.CanSwitchThreads |
+            GuestCallBoundaryFlags.InvokesGuestCode;
+        return (effect.BoundaryFlags & opaque) != 0 ? byte.MaxValue : (byte)0;
+    }
+
+    internal static bool HasImplicitWrites(IrCall call, GuestHelperEffect effect) =>
+        effect.GprWriteMask != 0 || effect.WritesCtr || effect.WritesLr ||
+        call.Target.Equals("PPC_WriteSpr", StringComparison.OrdinalIgnoreCase) ||
+        (effect.WritesXer && !RegisterNameUtils.StripNumericSuffixSpan(call.Destination.AsSpan())
+            .Equals("xer", StringComparison.OrdinalIgnoreCase));
+
+    internal static bool HelperWrites(IrCall call, GuestHelperEffect effect, byte gqrMask, string name)
+    {
+        if (gqrMask != 0 && GqrKey(name) is { } key)
+            return (gqrMask & (1 << (key[3] - '0'))) != 0;
+        var baseName = RegisterNameUtils.StripNumericSuffixSpan(name.AsSpan());
+        if (call.Target.Equals("PPC_WriteSpr", StringComparison.OrdinalIgnoreCase))
+        {
+            var spr = call.Arguments.Count == 0 ? null : call.Arguments[0].Constant;
+            if ((spr is null or 26 && baseName.Equals("srr0", StringComparison.OrdinalIgnoreCase)) ||
+                (spr is null or 27 && baseName.Equals("srr1", StringComparison.OrdinalIgnoreCase)) ||
+                (spr is null or 920 && baseName.Equals("hid2", StringComparison.OrdinalIgnoreCase)) ||
+                (spr is null or 1008 && baseName.Equals("hid0", StringComparison.OrdinalIgnoreCase)) ||
+                (spr is null or 1009 && baseName.Equals("hid1", StringComparison.OrdinalIgnoreCase)))
+                return true;
+        }
+        return (effect.WritesXer && baseName.Equals("xer", StringComparison.OrdinalIgnoreCase)) ||
+               (effect.WritesCtr && baseName.Equals("ctr", StringComparison.OrdinalIgnoreCase)) ||
+               (effect.WritesLr && baseName.Equals("lr", StringComparison.OrdinalIgnoreCase)) ||
+               (effect.GprWriteMask != 0 && baseName.Length >= 2 && baseName[0] is 'r' or 'R' &&
+                int.TryParse(baseName[1..], out var gpr) && gpr is >= 0 and < 32 &&
+                (effect.GprWriteMask & (1u << gpr)) != 0);
     }
 
     private static void SetOrKill(string destination, IrValue value, Dictionary<string, uint> state,

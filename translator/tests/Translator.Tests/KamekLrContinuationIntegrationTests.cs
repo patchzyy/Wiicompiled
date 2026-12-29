@@ -34,27 +34,42 @@ public sealed class KamekLrContinuationIntegrationTests
     {
         var bundle = Translate(tailDepth, [0x38630001u, 0x4E800020u]); // addi r3,r3,1; blr
         var caller = Source(bundle, Caller);
-        Assert.DoesNotContain("switch (ctx->lr)", caller);
-        Assert.DoesNotContain("if (ctx->lr !=", caller);
+        Assert.DoesNotContain("switch (ctx->lr & ~3u)", caller);
+        Assert.DoesNotContain("if ((ctx->lr & ~3u) !=", caller);
         Assert.DoesNotContain(bundle.Entries, entry => entry.VirtualPath.Contains("rr_continue_"));
     }
 
-    [Fact]
-    public void DirectSkipReturnRegistersTheAdjustedBaseAddress()
+    [Theory]
+    [InlineData(20)]
+    [InlineData(21)]
+    [InlineData(22)]
+    [InlineData(23)]
+    public void DirectSkipReturnRegistersTheAlignedBaseAddress(int offset)
     {
-        var bundle = Translate(0, SkipReturn(20));
+        var bundle = Translate(0, SkipReturn(offset));
         AssertResumeDispatch(Source(bundle, Caller), Caller, Caller + 24);
         Assert.Contains(bundle.Entries, entry => entry.EntryPoint == Caller + 24 &&
             entry.VirtualPath.Contains("rr_continue_"));
     }
 
-    [Fact]
-    public void CtrSkipRetainsDispatchAndRegistersItsContinuation()
+    [Theory]
+    [InlineData(-1)] // rounds down to the existing function entry
+    [InlineData(31)] // rounds down to the end of the executable section
+    public void AlignedSkipOutsideTheFunctionInteriorDoesNotAddAContinuation(int offset)
+    {
+        var bundle = Translate(0, SkipReturn(offset));
+        Assert.DoesNotContain(bundle.Entries, entry => entry.VirtualPath.Contains("rr_continue_"));
+    }
+
+    [Theory]
+    [InlineData(20u)]
+    [InlineData(23u)]
+    public void CtrSkipRetainsDispatchAndRegistersItsContinuation(uint offset)
     {
         var bundle = Translate(0,
         [
             0x7D8802A6u, // mflr r12
-            0x398C0014u, // addi r12,r12,20
+            0x398C0000u | offset, // addi r12,r12,offset
             0x7D8903A6u, // mtctr r12
             0x4E800420u // bctr
         ]);
@@ -87,8 +102,8 @@ public sealed class KamekLrContinuationIntegrationTests
     {
         var bundle = Translate(tailDepth, SkipReturn(20), companionBody: [0x38630001u, 0x4E800020u]);
         var ordinaryCaller = Source(bundle, Caller + 0x40);
-        Assert.DoesNotContain("switch (ctx->lr)", ordinaryCaller);
-        Assert.DoesNotContain("if (ctx->lr !=", ordinaryCaller);
+        Assert.DoesNotContain("switch (ctx->lr & ~3u)", ordinaryCaller);
+        Assert.DoesNotContain("if ((ctx->lr & ~3u) !=", ordinaryCaller);
         AssertResumeDispatch(Source(bundle, Caller), Caller, Caller + 24);
     }
 
@@ -108,7 +123,7 @@ public sealed class KamekLrContinuationIntegrationTests
         ]);
         var caller = Source(bundle, Caller);
         if (offset == 0)
-            Assert.DoesNotContain("if (ctx->lr !=", caller);
+            Assert.DoesNotContain("if ((ctx->lr & ~3u) !=", caller);
         else
             AssertResumeDispatch(caller, Caller, Caller + 4 + (uint)offset);
     }
@@ -126,8 +141,9 @@ public sealed class KamekLrContinuationIntegrationTests
     {
         var call = source.IndexOf($"InvokeDirectCpu<0x{Hook:X8}u>(ctx);", StringComparison.Ordinal);
         Assert.True(call >= 0, source);
-        var guard = source.IndexOf($"if (ctx->lr != 0x{callSite + 4:X8}u)", call, StringComparison.Ordinal);
+        var guard = source.IndexOf($"if ((ctx->lr & ~3u) != 0x{callSite + 4:X8}u)", call, StringComparison.Ordinal);
         Assert.True(guard > call, $"The hook must dispatch its adjusted return address.\n{source}");
+        Assert.Contains("switch (ctx->lr & ~3u)", source[guard..]);
         Assert.Contains($"case 0x{continuation:X8}u:", source[guard..]);
         Assert.Contains($"goto loc_{continuation:X8};", source[guard..]);
         var label = source.IndexOf($"loc_{continuation:X8}: ;", StringComparison.Ordinal);

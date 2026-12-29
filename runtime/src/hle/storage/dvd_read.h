@@ -3,6 +3,7 @@
 #include "hle/dvd_contract.h"
 
 #include <array>
+#include <deque>
 #include <istream>
 #include <string_view>
 #include <utility>
@@ -13,6 +14,22 @@ constexpr int32_t kCoverClosed = 4;
 constexpr int32_t kReadTimedOut = 16;
 constexpr int32_t kSecurityError = 32;
 constexpr int32_t kBadArgument = 128;
+
+struct PendingRead {
+    uint32_t block; // low-level commands have no command block
+    uint32_t callback;
+    int32_t result;
+    bool file = false;
+};
+
+inline void QueueCompletion(std::deque<PendingRead>& pending, PendingRead read) {
+    if (read.block) {
+        const auto previous = std::find_if(pending.begin(), pending.end(),
+            [&](const PendingRead& item) { return item.block == read.block; });
+        if (previous != pending.end()) pending.erase(previous);
+    }
+    if (read.callback) pending.push_back(read);
+}
 
 struct DriveRegisters {
     uint32_t lastLength = 0;
@@ -35,6 +52,11 @@ inline int32_t DmaResult(uint32_t address, uint32_t capacity, uint32_t length) {
     if (capacity < length) return kReadTimedOut;
     if ((!address && length) || ((address | length) & 31u)) return kBadArgument;
     return DvdReadContract::kInterruptTransferComplete;
+}
+
+inline bool CanReadPartition(uint32_t address, uint32_t length, bool open) {
+    // a zero-length sdk command completes without asking the drive.
+    return length == 0 || (open && address && !(address & 31u));
 }
 
 inline bool RawReadAllowed(uint32_t offsetWords, uint32_t length) {
@@ -95,6 +117,51 @@ struct PublishedExtent {
     int32_t entryIndex;
 };
 
+inline auto ExtentAfter(const std::vector<PublishedExtent>& extents, uint64_t start) {
+    return std::upper_bound(extents.begin(), extents.end(), start,
+                            [](uint64_t pos, const PublishedExtent& e) { return pos < e.startBytes; });
+}
+
+// absolute reads can cross file boundaries. stage the whole range so a short host read
+// leaves guest memory untouched, with zeroes in the gaps between disc contents.
+template <typename ReadFile>
+inline bool ReadPartitionRange(const BootArea& boot, const std::vector<uint8_t>& fst,
+                               const std::vector<PublishedExtent>& extents, uint32_t offsetWords,
+                               uint32_t length, std::vector<uint8_t>& result, ReadFile readFile) {
+    const uint64_t start = uint64_t{offsetWords} * 4;
+    const uint64_t end = start + length;
+    const uint64_t fstStart = uint64_t{BigEndian::Read32(boot.data() + 0x424)} * 4;
+    const uint64_t fstEnd = fstStart && !fst.empty() ? fstStart + fst.size() : 0;
+    uint64_t limit = std::max<uint64_t>(boot.size(), fstEnd);
+    if (!extents.empty()) limit = std::max(limit, extents.back().endBytes);
+    if (start > limit || end >= limit + 32) return false;
+
+    result.assign(length, 0);
+    if (start < boot.size()) {
+        std::copy_n(boot.data() + start, std::min<uint64_t>(length, boot.size() - start), result.data());
+    }
+    if (start < fstEnd && end > fstStart) {
+        const auto first = std::max(start, fstStart);
+        std::copy_n(fst.data() + (first - fstStart), std::min(end, fstEnd) - first,
+                    result.data() + (first - start));
+    }
+
+    auto it = ExtentAfter(extents, start);
+    if (it != extents.begin()) --it;
+    for (; it != extents.end() && it->startBytes < end; ++it) {
+        // several paths can share one physical file.
+        if (it + 1 != extents.end() && it[1].startBytes == it->startBytes) continue;
+        const auto first = std::max(start, it->startBytes);
+        const auto last = std::min(end, it->endBytes);
+        if (first >= last) continue;
+        if (!readFile(it->entryIndex, static_cast<uint32_t>(first - it->startBytes),
+                      static_cast<uint32_t>(last - first), result.data() + (first - start))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct FileRead {
     int32_t entryIndex;
     uint32_t offset;
@@ -103,16 +170,20 @@ struct FileRead {
 };
 
 inline bool FitsFileWindow(int32_t offset, int32_t length, uint32_t size) {
-    return offset >= 0 && length >= 0 &&
+    return offset >= 0 && length >= 0 && length <= INT32_MAX - offset &&
            DvdReadContract::FitsDmaRead(static_cast<uint32_t>(offset), static_cast<uint32_t>(length), size);
+}
+
+inline uint32_t LastReadChunk(uint32_t length) {
+    constexpr uint32_t chunkSize = 0x80000;
+    return length ? (length - 1) % chunkSize + 1 : 0;
 }
 
 // the wii fst and drive commands use words. only the file-relative offset is in bytes.
 inline std::optional<FileRead> ResolveFileRead(const std::vector<PublishedExtent>& extents,
                                                uint32_t startWords, uint32_t offset, uint32_t length) {
     const uint64_t start = uint64_t{startWords} * 4;
-    auto it = std::upper_bound(extents.begin(), extents.end(), start,
-                               [](uint64_t pos, const PublishedExtent& e) { return pos < e.startBytes; });
+    auto it = ExtentAfter(extents, start);
     if (it == extents.begin()) return std::nullopt;
     --it;
     if (start > it->endBytes) return std::nullopt;

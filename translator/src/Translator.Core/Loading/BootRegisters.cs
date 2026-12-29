@@ -1,4 +1,4 @@
-using System.Buffers.Binary;
+using Translator.Core.Disassembly;
 using Translator.Core.Parsing.Dol;
 
 namespace Translator.Core.Loading;
@@ -13,59 +13,88 @@ public sealed record BootRegisters(uint StackTop, uint SdaBase, uint Sda2Base)
 
     public static BootRegisters Read(DolFile dol)
     {
-        // __start calls __init_registers first, which loads each register with a lis and an ori or addi
-        foreach (var function in CallsFrom(dol, dol.EntryPoint).Prepend(dol.EntryPoint))
+        var calls = new List<uint>();
+        if (ReadInitializer(dol, dol.EntryPoint, calls) is { } entry)
+            return entry;
+
+        foreach (var function in calls.Distinct())
         {
-            var registers = ConstantsLoadedBy(dol, function);
-            if (registers.TryGetValue(1, out var stack) && registers.TryGetValue(2, out var sda2) &&
-                registers.TryGetValue(13, out var sda))
-            {
-                return new BootRegisters(stack, sda, sda2);
-            }
+            if (ReadInitializer(dol, function) is { } registers)
+                return registers;
         }
 
         throw new InvalidDataException(
             $"No function called from the entry point 0x{dol.EntryPoint:X8} loads r1, r2 and r13, so this DOL does not start like a Wii SDK program.");
     }
 
-    private static IEnumerable<uint> CallsFrom(DolFile dol, uint start) => CodeAt(dol, start)
-        .Where(static code => (code.Word & 0xFC000003) == 0x48000001)
-        .Select(static code => code.Address + (uint)((int)(code.Word << 6) >> 6 & ~3));
-
-    private static Dictionary<uint, uint> ConstantsLoadedBy(DolFile dol, uint start)
+    private static BootRegisters? ReadInitializer(DolFile dol, uint address, List<uint>? calls = null)
     {
-        var values = new Dictionary<uint, uint>();
-        foreach (var (_, word) in CodeAt(dol, start))
+        var values = new uint?[32];
+        uint? stackTop = null;
+        for (var i = 0; i < MaxInstructions && dol.TryReadWord(address, out var word); i++)
         {
-            var first = word >> 21 & 31;
-            var second = word >> 16 & 31;
-            var immediate = word & 0xFFFF;
-            switch (word >> 26)
+            var fields = new PpcWordFields(word);
+            var first = fields.GprField0;
+            var second = fields.GprField1;
+            switch (fields.PrimaryOpcode)
             {
-                case 15 when second == 0: // lis
-                    values[first] = immediate << 16;
+                case 14 or 15: // addi, addis
+                    var addend = (uint)fields.SignedImmediate16 << (fields.PrimaryOpcode == 15 ? 16 : 0);
+                    values[first] = (second == 0 ? 0u : values[second]) + addend;
                     break;
-                case 24 when values.TryGetValue(first, out var high): // ori
-                    values[second] = high | immediate;
+                case 24 or 25: // ori, oris
+                    values[second] = values[first] | (fields.UnsignedImmediate16 << (fields.PrimaryOpcode == 25 ? 16 : 0));
                     break;
-                case 14 when values.TryGetValue(second, out var high): // addi
-                    values[first] = high + (uint)(short)immediate;
+                case 31 when fields.ExtendedOpcode == 444: // or, mr
+                    values[second] = values[first] | values[fields.GprField2];
+                    break;
+                case 31 when fields.ExtendedOpcode is 19 or 83 or 339 or 371 or 595 or 659:
+                    // moves from special registers overwrite rt
+                    values[first] = null;
+                    break;
+                case 16 or 18 or 19:
+                    var branch = PpcDecoder.Decode(address, word);
+                    if (branch.IsReturn && !branch.IsConditionalBranch)
+                        return Registers();
+                    if (branch.IsUnconditionalBranch)
+                    {
+                        address = branch.BranchTargets[0];
+                        continue;
+                    }
+                    if (branch.IsCall)
+                    {
+                        if (branch.BranchTargets.Count == 1 && branch.BranchTargets[0] == address + 4)
+                            break;
+                        if (!branch.IsConditionalBranch && branch.BranchTargets.Count != 0)
+                            calls?.Add(branch.BranchTargets[0]);
+                        // volatile temporaries cannot carry constants across a call
+                        values[0] = null;
+                        Array.Clear(values, 3, 10);
+                    }
+                    break;
+                case 37 when second == 1 && values[1].HasValue:
+                    // the first stack frame moves r1, sometimes before r2 and r13 are loaded
+                    stackTop ??= values[1];
+                    if (Registers() is { } initial)
+                        return initial;
+                    values[1] = null;
+                    break;
+                // the shared x-form estimate also counts read-only operands as writes
+                case not 31:
+                    for (var reg = 0; reg < values.Length; reg++)
+                    {
+                        if (values[reg].HasValue && PpcRegisterEffects.MayWriteGpr(word, reg))
+                            values[reg] = null;
+                    }
                     break;
             }
+            address += 4;
         }
-        return values;
-    }
+        return Registers();
 
-    // straight through until the first blr; the boot code has no branches that matter here
-    private static IEnumerable<(uint Address, uint Word)> CodeAt(DolFile dol, uint start)
-    {
-        var section = dol.Sections.FirstOrDefault(section => section.HasData && section.Range.Contains(start));
-        if (section is null) yield break;
-        for (var address = start; address < start + MaxInstructions * 4 && section.Range.Contains(address); address += 4)
-        {
-            var word = BinaryPrimitives.ReadUInt32BigEndian(section.Data.Span[(int)(address - section.VirtualAddress)..]);
-            if (word == 0x4E800020) yield break;
-            yield return (address, word);
-        }
+        BootRegisters? Registers() =>
+            (stackTop ?? values[1]) is uint stack && values[2] is uint sda2 && values[13] is uint sda
+                ? new BootRegisters(stack, sda, sda2)
+                : null;
     }
 }

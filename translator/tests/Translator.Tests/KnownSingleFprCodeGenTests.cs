@@ -539,8 +539,8 @@ public sealed class KnownSingleFprCodeGenTests
             Lfs("f1"), Stfs("f1"), Lfs("f1", 4),
             Stfs("f1"), Stfs("f1"), Stfs("f1"), Stfs("f1"), new IrReturn(null))));
 
-        Assert.Contains("GX_HLE_FIFO_WriteFloat(static_cast<float>(fpr_single_1));", code, StringComparison.Ordinal);
-        Assert.Contains("PpcBitCastToU32Inline(static_cast<float>(fpr_single_1))", code, StringComparison.Ordinal);
+        Assert.Contains("GX_HLE_FIFO_WriteFloat(fpr_single_1);", code, StringComparison.Ordinal);
+        Assert.Contains("PpcBitCastToU32Inline(fpr_single_1)", code, StringComparison.Ordinal);
         Assert.Contains("GX_HLE_FIFO_WriteBurst(", code, StringComparison.Ordinal);
     }
 

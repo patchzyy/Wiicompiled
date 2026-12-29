@@ -95,11 +95,14 @@ inline int CreateExclusive(const std::filesystem::path& path) {
 }
 
 inline std::filesystem::path WriteTarget(const std::filesystem::path& path, std::error_code& ec) {
-    const auto status = std::filesystem::symlink_status(path, ec);
+    // a missing relative filename can leave weakly_canonical without a parent directory.
+    const auto absolute = std::filesystem::absolute(path, ec);
+    if (ec) return {};
+    const auto status = std::filesystem::symlink_status(absolute, ec);
     if (ec && ec != std::errc::no_such_file_or_directory) return {};
     ec.clear();
-    if (std::filesystem::is_symlink(status)) return std::filesystem::canonical(path, ec);
-    return std::filesystem::weakly_canonical(path, ec);
+    if (std::filesystem::is_symlink(status)) return std::filesystem::canonical(absolute, ec);
+    return std::filesystem::weakly_canonical(absolute, ec);
 }
 
 template <class Operations = FileOperations>

@@ -126,6 +126,8 @@ jobs:
             mkw_log_paths_tests \
             mkw_host_file_tests \
             mkw_system_bridge_tests \
+            mkw_guest_printf_tests \
+            mkw_disc_info_tests \
             mkw_os_link_tests \
             mkw_os_hle_tests \
             mkw_os_rom_font_tests \

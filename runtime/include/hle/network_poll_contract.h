@@ -111,10 +111,8 @@ private:
     TimePoint m_deadline{};
 };
 
-// Probes only descriptors whose copied socket identity is still live. A dead identity
-// (SOClose/SOCleanup/slot reuse) reports POLLNVAL and counts toward readiness like IOS/Dolphin;
-// skipping it silently would return 0 forever and strand an infinite-timeout SO_POLL parked
-// during socket teardown mid-WFC-connect.
+// ignore entries that never had a socket. a socket lost during a wait must
+// still wake the caller, even when the timeout is infinite.
 template <typename IsStillValid>
 int ProbeNow(std::vector<CopiedDescriptor>& descriptors, IsStillValid&& isStillValid) {
     if (descriptors.size() > kMaxDescriptors) {
@@ -128,6 +126,9 @@ int ProbeNow(std::vector<CopiedDescriptor>& descriptors, IsStillValid&& isStillV
     for (size_t i = 0; i < descriptors.size(); ++i) {
         CopiedDescriptor& descriptor = descriptors[i];
         descriptor.revents = 0;
+        if (descriptor.nativeFd == kInvalidSocket) {
+            continue;
+        }
         if (!isStillValid(descriptor)) {
             descriptor.revents = POLLNVAL;
             ++invalidCount;

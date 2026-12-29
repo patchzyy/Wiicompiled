@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Translator.Core.Disassembly;
 using Translator.Core.Loading;
 using Translator.Core.Parsing.Dol;
 using Translator.Core.Parsing.Rel;
@@ -104,7 +105,7 @@ public static class SdkMatcher
                             continue;
                         foreach (var signature in index[(length, code.Hash(length))])
                         {
-                            if (Match(dol, rels, signature, code, pc, isCode) is not { } hit) continue;
+                            if (Match(dol, rels, signature, code, words.AsSpan(i, length), pc, isCode) is not { } hit) continue;
                             candidates.Add(hit);
                             if (signature.Context != null && signature.Context == SignatureCode.Context(words, i, length, section.VirtualAddress, layout))
                                 contextual.Add(hit.Function);
@@ -150,35 +151,37 @@ public static class SdkMatcher
     }
 
     private static Candidate? Match(DolFile dol, IReadOnlyList<RelImage> rels,
-        SdkSignature signature, SignatureCode code, uint pc, Func<uint, bool> isCode)
+        SdkSignature signature, SignatureCode code, ReadOnlySpan<uint> body, uint pc, Func<uint, bool> isCode)
     {
         var calls = new List<Symbol>();
         var data = new List<Symbol>();
         foreach (var (index, name) in signature.Calls)
         {
             if (!code.References.TryGetValue(index, out var address) || !isCode(address) ||
-                address >= pc && (address - pc) / 4 < signature.Length) return null;
-            calls.Add(new Symbol(name, address));
+                address >= pc && (address - pc) / 4 < signature.Length ||
+                !AddReference(calls, new Symbol(name, address))) return null;
         }
         foreach (var (index, name) in signature.Data)
         {
             if (!code.References.TryGetValue(index, out var address) || !IsData(address) ||
-                !AddData(new Symbol(name, address))) return null;
+                !AddReference(data, new Symbol(name, address))) return null;
             if (signature.Pointers.TryGetValue(index, out var label) &&
                 SdkSignature.ReadPointer(dol, rels, address) is uint pointee && IsData(pointee) &&
-                !AddData(new Symbol(label, pointee))) return null;
+                !AddReference(data, new Symbol(label, pointee))) return null;
         }
 
-        var weak = signature.Length < 5 && !SdkSignature.IsThunk(signature.Name) &&
-            (signature.Length == 1 || code.HasRelocation(signature.Length));
+        // stw r4, offset(r3) and blr are shared by unrelated field setters
+        var setter = body.Length == 2 && body[0] >> 16 == 0x9083 && PpcControlFlow.IsReturn(body[1]);
+        var weak = body.Length < 5 && !SdkSignature.IsThunk(signature.Name) &&
+            (body.Length == 1 || setter || code.HasRelocation(body.Length));
         return new Candidate(new Symbol(signature.Name, pc), weak, calls.ToArray(), data.ToArray());
 
-        // relocation must preserve which accesses share a global
-        bool AddData(Symbol symbol)
+        // relocation must preserve which references share a target
+        static bool AddReference(List<Symbol> references, Symbol symbol)
         {
-            foreach (var other in data)
+            foreach (var other in references)
                 if (other.Name == symbol.Name || other.Address == symbol.Address) return other == symbol;
-            data.Add(symbol);
+            references.Add(symbol);
             return true;
         }
 

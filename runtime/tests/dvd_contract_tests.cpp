@@ -68,6 +68,9 @@ void DiscReadsAllowOnlyFinalBlockPadding() {
     Require(!Dvd::FitsFileWindow(4, 33, 5), "read exceeded open subfile by a full block");
     Require(!Dvd::FitsFileWindow(6, 0, 5), "empty read beyond subfile accepted");
     Require(!Dvd::FitsFileWindow(0, -1, 5), "negative length accepted");
+    Require(Dvd::FitsFileWindow(INT32_MAX - 32, 32, INT32_MAX), "last signed file offset rejected");
+    Require(!Dvd::FitsFileWindow(INT32_MAX - 31, 32, INT32_MAX), "padding crossed the signed offset limit");
+    Require(!Dvd::FitsFileWindow(INT32_MAX, 1, 0x90000000u), "signed end wrapped inside a large file");
     Require(!Dvd::FitsFileWindow(INT32_MAX, INT32_MAX, INT32_MAX), "signed read overflow accepted");
     using DvdReadContract::FitsDmaRead;
     Require(FitsDmaRead(0, 104, 100), "non-aligned final padding rejected");
@@ -83,7 +86,34 @@ void DiscReadsAllowOnlyFinalBlockPadding() {
     Require(FitsDmaRead(0, UINT32_MAX, UINT32_MAX), "large file rejected");
 }
 
+void ReadCompletionsPreserveOrder() {
+    std::deque<Dvd::PendingRead> queue;
+    Dvd::QueueCompletion(queue, {0, 0x10, 1});
+    Dvd::QueueCompletion(queue, {0x100, 0x20, 32, true});
+    Dvd::QueueCompletion(queue, {0, 0x10, 2});
+    Dvd::QueueCompletion(queue, {0, 0, 1});
+    Require(queue.size() == 3 && queue[0].result == 1 && queue[1].file && queue[2].result == 2,
+            "low-level completions were dropped or reordered");
+    Dvd::QueueCompletion(queue, {0x100, 0x20, 64});
+    Require(queue.size() == 3 && queue[1].result == 2 && queue.back().result == 64 && !queue.back().file,
+            "reused command block retained an earlier completion");
+    Dvd::QueueCompletion(queue, {0x100, 0, 32});
+    Require(queue.size() == 2 && !queue[0].block && !queue[1].block,
+            "callback-free block reuse disturbed low-level completions");
+}
+
+void ReadChunkSizes() {
+    Require(Dvd::LastReadChunk(0) == 0 && Dvd::LastReadChunk(31) == 31, "wrong short read size");
+    Require(Dvd::LastReadChunk(0x80000) == 0x80000 && Dvd::LastReadChunk(0x100000) == 0x80000,
+            "full read chunk lost at boundary");
+    Require(Dvd::LastReadChunk(0x100020) == 32, "wrong final read chunk");
+}
+
 void DmaFailuresReturnDriveInterrupts() {
+    Require(Dvd::CanReadPartition(0x80001000, 31, true), "odd partition length rejected");
+    Require(!Dvd::CanReadPartition(0x80001004, 32, true), "unaligned sdk destination accepted");
+    Require(!Dvd::CanReadPartition(0x80001000, 32, false), "closed partition read accepted");
+    Require(Dvd::CanReadPartition(0, 0, false), "empty read required a drive transfer");
     const auto success = DvdReadContract::CompletionFor(true);
     Require(success.returnValue == 1 && success.callbackResult == 1,
             "successful read did not report transfer complete");
@@ -190,6 +220,34 @@ void BootFilesUsePartitionAddresses() {
     Require(!Dvd::FstReadOffset(boot, 64, 0x3fffffff, 32) &&
             !Dvd::FstReadOffset(boot, 64, 0x40000009, 32) &&
             !Dvd::FstReadOffset(boot, 64, UINT32_MAX, 32), "fst range wrapped or crossed boundary");
+}
+
+void PartitionReadsSpanDiscContents() {
+    Dvd::BootArea boot{};
+    boot.back() = 0x7f;
+    BigEndian::Write32(boot.data() + 0x424, 0x2500 / 4);
+    const std::vector<uint8_t> fst(32, 0x80);
+    const std::vector<Dvd::PublishedExtent> extents{
+        {0x2440, 0x2460, 1}, {0x2480, 0x2485, 2}, {0x2490, 0x24a0, 3}, {0x2490, 0x24a0, 4},
+    };
+    std::vector<uint8_t> data;
+    const auto read = [&](uint32_t start, uint32_t length) {
+        return Dvd::ReadPartitionRange(boot, fst, extents, start / 4, length, data,
+            [](int32_t index, uint32_t pos, uint32_t size, uint8_t* dest) {
+                if (index == 3) return false; // superseded by the next entry at this offset
+                for (uint32_t i = 0; i < size; ++i) dest[i] = static_cast<uint8_t>(index + pos + i);
+                return true;
+            });
+    };
+    Require(read(0x2420, 64) && data[31] == 0x7f && data[32] == 1 && data[63] == 32,
+            "boot to apploader read lost data");
+    Require(read(0x2484, 24) && data[0] == 6 && data[1] == 0 && data[11] == 0 && data[12] == 4,
+            "partition padding hid the next file");
+    Require(read(0x24e0, 64) && data[31] == 0 && data[32] == 0x80, "gap to fst read lost data");
+    Require(!read(0xfffffffcu, 64), "unmapped partition tail accepted");
+    Require(!Dvd::ReadPartitionRange(boot, fst, extents, 0x2480 / 4, 32, data,
+                [](int32_t index, uint32_t, uint32_t, uint8_t*) { return index != 4; }),
+            "second host file failure ignored");
 }
 
 void FstNamesStayWithinTheStringTable() {
@@ -339,11 +397,14 @@ int main() {
         }
     };
     run("disc read padding", DiscReadsAllowOnlyFinalBlockPadding);
+    run("read completion order", ReadCompletionsPreserveOrder);
+    run("read chunk sizes", ReadChunkSizes);
     run("dma result", DmaFailuresReturnDriveInterrupts);
     run("drive register reads", DriveRegisterReads);
     run("disc id", DiscIdPreservesRevisionAndStreamingFlags);
     run("disc metadata views", DiscMetadataViews);
     run("boot file placement", BootFilesUsePartitionAddresses);
+    run("partition reads", PartitionReadsSpanDiscContents);
     run("fst name bounds", FstNamesStayWithinTheStringTable);
     run("wii disc offsets", WiiReadsUseWordOffsetsAndByteLengths);
     run("shared host file", SharedHostFileSharesOneExtent);

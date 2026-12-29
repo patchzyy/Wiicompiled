@@ -178,6 +178,7 @@ inline uint64_t DescriptorRowHash(const GXAttrType (&desc)[26]) {
 
 // The rows a VCD/VAT CP load may write.
 inline uint32_t RowsForVtxTableCpReg(uint8_t reg) {
+    reg = GxCpDecode::CanonicalReg(reg);
     if (reg == 0x50 || reg == 0x60) {
         return kDescRow;
     }
@@ -187,12 +188,11 @@ inline uint32_t RowsForVtxTableCpReg(uint8_t reg) {
     return 0;
 }
 
-// Whether these list bytes could hold a VCD/VAT CP load (opcode 0x08-0x0F, register 0x50-0x97) or
-// a nested list call (0x40-0x47) under any framing: each needs its bytes at some offset.
+// look for a possible vcd/vat load or nested list call under any framing.
 inline bool AnyVtxTableCommandBytes(const uint8_t* bytes, uint32_t size) {
     for (uint32_t i = 0; i < size; ++i) {
         const uint8_t opcode = bytes[i] & GxCmd::GX_OPCODE_MASK_CMD;
-        if (opcode == GxCmd::GX_CMD_CALL_DL_CMD) {
+        if (GxStream::IsDisplayListCall(bytes[i])) {
             return true;
         }
         if (opcode == GxCmd::GX_LOAD_CP_REG_CMD && (i + 1 == size || IsVtxTableCpReg(bytes[i + 1]))) {
@@ -219,8 +219,7 @@ struct ListWalk {
     uint32_t changedRows = 0;
     uint8_t writeRegs[kMaxListMemoWrites]{};
     uint32_t writeValues[kMaxListMemoWrites]{};
-    // Every byte of the list was framed, up to its end.
-    bool framedAll = false;
+    bool canMemoize = false;
 };
 
 // Applies a display list's effect on the vertex tables, or returns false when it cannot tell. Every
@@ -238,12 +237,16 @@ inline bool ApplyListToVtxTables(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][2
     // Vertex bytes per format, worked out at its first draw and again after a VCD/VAT load.
     uint32_t (&vertexBytes)[8] = walk.vertexBytes;
     uint8_t sized = 0;
+    bool hasMetrics = false;
     uint32_t pos = 0;
     while (pos < size) {
         const uint8_t cmd = bytes[pos];
         const uint8_t opcode = cmd & GxCmd::GX_OPCODE_MASK_CMD;
         uint64_t length = 0;
-        if (cmd == GxCmd::GX_NOP_CMD || opcode == GxCmd::GX_CMD_INVL_VC_CMD) {
+        if (cmd == GxCmd::GX_CMD_METRICS_CMD) {
+            hasMetrics = true;
+            length = 1;
+        } else if (cmd == GxCmd::GX_NOP_CMD || opcode == GxCmd::GX_CMD_INVL_VC_CMD) {
             length = 1;
         } else if (cmd == GxCmd::GX_LOAD_BP_REG_CMD) {
             length = 5;
@@ -251,7 +254,7 @@ inline bool ApplyListToVtxTables(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][2
             if (size - pos < 6) {
                 return false;
             }
-            const uint8_t reg = bytes[pos + 1];
+            const uint8_t reg = GxCpDecode::CanonicalReg(bytes[pos + 1]);
             if (GxCpDecode::IsVtxTableCpReg(reg)) {
                 const uint32_t value = GxStream::ReadBE32(bytes + pos + 2);
                 if (GxCpDecode::ApplyVtxTableCpReg(desc, fmts, reg, value)) {
@@ -295,7 +298,8 @@ inline bool ApplyListToVtxTables(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][2
         }
         pos += static_cast<uint32_t>(length);
     }
-    walk.framedAll = true;
+    // the worker interprets lists with metrics from live guest bytes on every call.
+    walk.canMemoize = !hasMetrics;
     return true;
 }
 
@@ -376,7 +380,7 @@ public:
 
     void Store(uint32_t addr, uint32_t size, uint64_t generation, uint32_t layout, const uint8_t* bytes,
                const ListWalk& walk) {
-        if (!walk.framedAll || walk.writes > kMaxListMemoWrites || (walk.writes != 0 && walk.drawn != 0)) {
+        if (!walk.canMemoize || walk.writes > kMaxListMemoWrites || (walk.writes != 0 && walk.drawn != 0)) {
             return;
         }
         Entry entry{addr, size};
@@ -491,7 +495,7 @@ public:
 
     bool CanStartListCall(uint8_t command) const {
         return m_valid && m_parserIdle && m_payloadBytes == 0 && m_cmdNeed == 0 &&
-               (command & GxCmd::GX_OPCODE_MASK_CMD) == GxCmd::GX_CMD_CALL_DL_CMD;
+               GxStream::IsDisplayListCall(command);
     }
 
     void FifoListCall(uint32_t addr, uint32_t size) {
@@ -510,8 +514,7 @@ public:
         }
         const uint32_t end = m_cmdLen + size;
         if (end <= m_cmdNeed) {
-            if (size == 4 && m_cmdNeed == 9 &&
-                (m_cmd[0] & GxCmd::GX_OPCODE_MASK_CMD) == GxCmd::GX_CMD_CALL_DL_CMD) {
+            if (size == 4 && m_cmdNeed == 9 && GxStream::IsDisplayListCall(m_cmd[0])) {
                 if (end == 9) {
                     m_cmdLen = 0;
                     m_cmdNeed = 0;
@@ -695,12 +698,13 @@ private:
     // their full size from this header), or 0 for a byte the copy does not frame.
     static uint32_t CommandHeaderBytes(uint8_t cmd) {
         const uint8_t opcode = cmd & GxCmd::GX_OPCODE_MASK_CMD;
-        if (cmd == GxCmd::GX_NOP_CMD || opcode == GxCmd::GX_CMD_INVL_VC_CMD) return 1;
+        if (cmd == GxCmd::GX_NOP_CMD || cmd == GxCmd::GX_CMD_METRICS_CMD ||
+            opcode == GxCmd::GX_CMD_INVL_VC_CMD) return 1;
         if (cmd == GxCmd::GX_LOAD_BP_REG_CMD) return 5;
         if (opcode == GxCmd::GX_LOAD_CP_REG_CMD) return 6;
         if (opcode == GxCmd::GX_LOAD_XF_REG_CMD) return 5;
         if (opcode >= GxCmd::GX_LOAD_INDX_A_CMD && opcode <= GxCmd::GX_LOAD_INDX_D_CMD) return 5;
-        if (opcode == GxCmd::GX_CMD_CALL_DL_CMD) return 9;
+        if (GxStream::IsDisplayListCall(cmd)) return 9;
         if (GxStream::IsDrawOpcode(opcode)) return 3;
         return 0;
     }
@@ -739,15 +743,17 @@ private:
         const uint8_t opcode = cmd & GxCmd::GX_OPCODE_MASK_CMD;
         if (opcode == GxCmd::GX_LOAD_CP_REG_CMD) {
             ApplyCpLoad(bytes[1], GxStream::ReadBE32(bytes + 2));
-        } else if (opcode == GxCmd::GX_CMD_CALL_DL_CMD) {
+        } else if (GxStream::IsDisplayListCall(cmd)) {
             // The parser calls the list in place, then carries on with an empty buffer.
             FifoListCall(GxStream::ReadBE32(bytes + 1), GxStream::ReadBE32(bytes + 5));
         } else if (GxStream::IsDrawOpcode(opcode)) {
             const uint16_t vertexCount = GxStream::ReadBE16(bytes + 1);
             if (vertexCount != 0) {
-                // A layout with no vertex bytes makes the parser swallow the stream.
                 m_payloadBytes = PayloadBytesFor(cmd & GxCmd::GX_VAT_MASK_CMD, vertexCount);
-                m_parserIdle = false;
+                // only an empty layout ends at the header. invalid attributes have unknown size.
+                m_parserIdle = m_payloadBytes == 0 &&
+                    std::all_of(std::begin(m_vtxDesc), std::end(m_vtxDesc),
+                                [](GXAttrType type) { return type == GX_NONE; });
             }
         }
     }
@@ -813,6 +819,7 @@ private:
     // and no two registers share a field; a load of the value the fields last decoded from, with
     // nothing written to them since, leaves them as they are.
     void ApplyCpLoad(uint8_t reg, uint32_t value) {
+        reg = GxCpDecode::CanonicalReg(reg);
         const int known = KnownLoadIndex(reg);
         if (known >= 0 && (m_knownLoads & (1u << known)) != 0 && m_knownValues[known] == value) {
             return;

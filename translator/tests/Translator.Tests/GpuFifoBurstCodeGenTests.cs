@@ -98,7 +98,7 @@ public class GpuFifoBurstCodeGenTests
         var code = Emit(Function("burst_floats", stores));
 
         Assert.Contains("uint8_t mkw_fifo_burst_0[16];", code, StringComparison.Ordinal);
-        Assert.Contains("PpcBitCastToU32Inline(static_cast<float>(", code, StringComparison.Ordinal);
+        Assert.Contains("PpcBitCastToU32Inline(PpcBitCastToFloatInline(MemoryInline::ConvertPpcDoubleToSingleBits(", code, StringComparison.Ordinal);
         Assert.Contains("GX_HLE_FIFO_WriteBurst(mkw_fifo_burst_0, 16u);", code, StringComparison.Ordinal);
         Assert.DoesNotContain("GX_HLE_FIFO_WriteFloat(", code, StringComparison.Ordinal);
     }

@@ -32,10 +32,14 @@ constexpr uint16_t kResultSuccess = 0x0000;
 constexpr uint16_t kResultPending = 0x0001;
 constexpr uint16_t kResultPsmNotSupported = 0x0002;
 constexpr uint16_t kResultNoResources = 0x0004;
+constexpr uint16_t kConfigUnacceptable = 0x0001;
+constexpr uint16_t kConfigRejected = 0x0002;
+constexpr uint16_t kConfigUnknownOptions = 0x0003;
 constexpr uint16_t kConfigPending = 0x0004;
 
 constexpr uint8_t kOptionMtu = 0x01;
 constexpr uint8_t kOptionFlushTimeout = 0x02;
+constexpr uint16_t kMinimumMtu = 48;
 // A real remote asks for this MTU on its own channels.
 constexpr uint16_t kRemoteMtu = 185;
 
@@ -46,6 +50,7 @@ constexpr uint8_t kHidData = 0xA;
 constexpr uint8_t kHidParamOutput = 0x2;
 constexpr uint8_t kHidHandshakeSuccess = 0x00;
 constexpr uint8_t kHidHandshakeUnsupported = 0x03;
+constexpr uint8_t kHidHandshakeInvalidParameter = 0x04;
 constexpr uint8_t kHidVirtualCableUnplug = 0x5;
 constexpr uint8_t kHidDataInput = 0xA1;
 
@@ -57,6 +62,11 @@ constexpr uint8_t kReasonRemoteUserTerminated = 0x13;
 // Output reports carry at most 21 payload bytes; anything longer is not a Wii Remote report.
 constexpr size_t kMaxReportSize = 22;
 constexpr size_t kInputBacklog = 8;
+
+bool ValidOutputSize(size_t size) {
+    // hid header, report id and at least the rumble flag byte
+    return size >= 3 && size <= kMaxReportSize + 1;
+}
 
 } // namespace L2capDetail
 
@@ -89,7 +99,8 @@ void RemoteLink::ClearConnection(bool byGuest) {
 }
 
 bool RemoteLink::Discoverable() const {
-    return m_baseband == Baseband::Idle && m_connectWanted && m_controller.Host().IsAttached(m_slot);
+    return (m_baseband == Baseband::Idle || IsRequesting()) && m_connectWanted &&
+           m_controller.Host().IsAttached(m_slot);
 }
 
 void RemoteLink::Tick(uint64_t nowUs) {
@@ -188,6 +199,9 @@ void RemoteLink::OnRejected(uint8_t reason, uint64_t nowUs) {
 }
 
 bool RemoteLink::OnPaged(uint64_t nowUs) {
+    if (m_baseband == Baseband::Idle && !m_connectWanted) {
+        m_connectWanted = m_controller.Host().ConsumeWake(m_slot);
+    }
     if (!Discoverable()) {
         return false;
     }
@@ -461,25 +475,45 @@ void RemoteLink::HandleConfigurationRequest(uint8_t ident, const uint8_t* p, siz
         return;
     }
     PutLe16(reply, 0);
-    PutLe16(reply, kResultSuccess);
-    const std::vector<uint8_t>& options = channel->pendingOptions;
-    for (size_t i = 0; i + 2 <= options.size();) {
+    auto respond = [&](uint16_t result, const std::vector<uint8_t>& values) {
+        PutLe16(reply, result);
+        reply.insert(reply.end(), values.begin(), values.end());
+        channel->pendingOptions.clear();
+        SendSignal(kConfigurationResponse, ident, reply);
+    };
+
+    // apply the new mtu only after the entire request has been accepted
+    uint16_t mtu = channel->remoteMtu;
+    std::vector<uint8_t> accepted;
+    std::vector<uint8_t> unknown;
+    const auto& options = channel->pendingOptions;
+    for (size_t i = 0; i < options.size();) {
+        if (options.size() - i < 2) return respond(kConfigRejected, {});
         const uint8_t type = options[i] & 0x7F;
+        const bool hint = (options[i] & 0x80) != 0;
         const uint8_t length = options[i + 1];
-        if (i + 2 + length > options.size()) break;
+        if (i + 2 + length > options.size()) return respond(kConfigRejected, {});
+        const bool known = type == kOptionMtu || type == kOptionFlushTimeout;
+        if (known && length != 2 && !hint) return respond(kConfigRejected, {});
         if (type == kOptionMtu && length == 2) {
-            channel->remoteMtu = Le16(&options[i + 2]);
-            reply.insert(reply.end(), options.begin() + static_cast<std::ptrdiff_t>(i),
-                         options.begin() + static_cast<std::ptrdiff_t>(i + 4));
-        } else if (type == kOptionFlushTimeout && length == 2) {
-            reply.insert(reply.end(), options.begin() + static_cast<std::ptrdiff_t>(i),
-                         options.begin() + static_cast<std::ptrdiff_t>(i + 4));
+            const uint16_t value = Le16(&options[i + 2]);
+            if (!hint || value >= kMinimumMtu) mtu = value;
+        }
+        if (!hint) {
+            auto& target = known ? accepted : unknown;
+            target.insert(target.end(), options.data() + i, options.data() + i + 2 + length);
         }
         i += 2 + length;
     }
-    channel->pendingOptions.clear();
+    if (!unknown.empty()) return respond(kConfigUnknownOptions, unknown);
+    if (mtu < kMinimumMtu) {
+        std::vector<uint8_t> proposal{kOptionMtu, 2};
+        PutLe16(proposal, kMinimumMtu);
+        return respond(kConfigUnacceptable, proposal);
+    }
+    channel->remoteMtu = mtu;
     channel->remoteConfigured = true;
-    SendSignal(kConfigurationResponse, ident, reply);
+    respond(kResultSuccess, accepted);
     UpdateState();
 }
 
@@ -534,7 +568,7 @@ void RemoteLink::HandleChannelData(Channel& channel, const uint8_t* data, size_t
     }
     const uint8_t type = data[0] >> 4;
     const uint8_t param = data[0] & 0x0F;
-    if (type == kHidData && param == kHidParamOutput && size >= 2 && size - 1 <= kMaxReportSize) {
+    if (type == kHidData && param == kHidParamOutput && ValidOutputSize(size)) {
         m_controller.Host().SendOutputReport(m_slot, data + 1, size - 1);
     }
 }
@@ -552,15 +586,15 @@ void RemoteLink::HandleHidControl(Channel& channel, const uint8_t* data, size_t 
         }
         return;
     case kHidSetReport:
-        SendData(channel, {kHidHandshakeSuccess});
-        if ((param & 0x3) == kHidParamOutput && size >= 2 && size - 1 <= kMaxReportSize) {
-            m_controller.Host().SendOutputReport(m_slot, data + 1, size - 1);
+        if ((param & 0x3) != kHidParamOutput || !ValidOutputSize(size)) {
+            SendData(channel, {kHidHandshakeInvalidParameter});
+            return;
         }
+        SendData(channel, {kHidHandshakeSuccess});
+        m_controller.Host().SendOutputReport(m_slot, data + 1, size - 1);
         return;
     case kHidData:
-        if (param == kHidParamOutput && size >= 2 && size - 1 <= kMaxReportSize) {
-            m_controller.Host().SendOutputReport(m_slot, data + 1, size - 1);
-        }
+        // standalone data reports belong on the interrupt channel
         return;
     default:
         SendData(channel, {kHidHandshakeUnsupported});

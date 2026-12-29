@@ -222,13 +222,35 @@ public sealed class Ps1PreservationCodeGenTests
         Assert.DoesNotContain("f5.d = PPC_PsFromScalarInline(", code);
     }
 
-    [Fact]
-    public void KnownQuantizedStoreCannotUseAScalarShortcutAfterPartialOverwrite()
+    [Theory]
+    [InlineData("PPC_PsqSt", 0, "PpcPsqStoreSource{f5.d, fpr_ps1_5}")]
+    [InlineData("PPC_PsqSt", 1, "PpcPsqStoreSource{f5.d}")]
+    [InlineData("PPC_PsqStKnown_00000000", 0, "PpcPsqStoreSource{f5.d, fpr_ps1_5}")]
+    [InlineData("PPC_PsqStKnown_00000004", 0, "PpcPsqStoreSource{f5.d, fpr_ps1_5}")]
+    public void QuantizedStoreKeepsDoubleAndOnlyTheRequestedLanesAfterPartialOverwrite(
+        string target, int w, string source)
     {
         var code = Emit(Pair(5), new IrLoad("f5", new IrAddress("r3", 0), 8),
-            new IrCall("", "PPC_PsqStKnown_00000000", [IrValue.Register("r4"), F(5), IrValue.Imm(0), IrValue.Imm(0)]));
-        Assert.Contains(Repacked(5), code);
+            new IrCall("", target, [IrValue.Register("r4"), F(5), IrValue.Imm(w), IrValue.Imm(0)]));
+        Assert.Contains(source, code);
         Assert.DoesNotContain("PPC_PsqStKnownScalarInline", code);
+    }
+
+    [Theory]
+    [InlineData("r4", "PPC_PsqStKnownScalarInline", "PPC_PsqStGqrInline")]
+    [InlineData("r1", "PPC_PsqStKnownStackScalarInline", "PPC_PsqStStackInline")]
+    public void GuardedSingleLaneStoreKeepsDoubleAndLeavesPs1Available(string register, string known, string fallback)
+    {
+        var code = Emit(Pair(5), new IrLoad("f5", new IrAddress("r3", 0), 8),
+            new IrBinary("slot", IrValue.Register(register), IrValue.Imm(16), "add"),
+            new IrCall("", "PPC_PsqStKnownGuarded_00000004",
+                [IrValue.Register("slot"), F(5), IrValue.Imm(1), IrValue.Imm(3)]),
+            ReadPair(5));
+        Assert.Contains($"{known}<1u, 3u, 0x00000004u>", code);
+        Assert.Contains($"else {fallback}<1u, 3u>", code);
+        Assert.Contains("PpcPsqStoreSource{f5.d}", code);
+        Assert.Contains(Repacked(5), code);
+        Assert.DoesNotContain("PPC_PsFromScalarInline(f5.d)", code);
     }
 
     [Theory]
@@ -260,6 +282,6 @@ public sealed class Ps1PreservationCodeGenTests
             new IrResolvedPsqStore("range", IrValue.Register("r3"), 0, F(5), 0, 0, 0));
 
         Assert.Contains("WriteResolvedFloat64(range, 0u, r3, PPC_PsToScalarInline(f5.d))", code);
-        Assert.Contains(Repacked(5), code);
+        Assert.Contains("PpcPsqStoreSource{f5.d, fpr_ps1_5}", code);
     }
 }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Translator.Core.Analysis;
 using Translator.Core.Analysis.Ssa;
 using Translator.Core.Ir;
 
@@ -61,6 +62,7 @@ public sealed class GqrFunctionSummary
         var directGuestTargets = new HashSet<uint>();
         byte localWriteMask = 0;
         var hasUnknownGuestOrIndirectCall = false;
+        var hasGqr0Write = false;
 
         int ExactVariable(string name)
         {
@@ -110,6 +112,7 @@ public sealed class GqrFunctionSummary
                         var destination = AssignDestination(assign.Destination);
                         if (destination < GqrCount)
                             localWriteMask |= (byte)(1 << destination);
+                        if (destination == 0) hasGqr0Write = true;
                         instructions.Add(GqrSummaryInstruction.Assign(destination, Value(assign.Value)));
                         break;
                     }
@@ -130,6 +133,10 @@ public sealed class GqrFunctionSummary
                     case IrLoad load:
                         instructions.Add(GqrSummaryInstruction.Kill(ExactVariable(load.Destination)));
                         break;
+                    case IrResolvedLoad or IrResolvedLoadPair or IrResolvedPsqLoad:
+                        foreach (var name in IrRegisterDataFlow.Definitions(instruction))
+                            instructions.Add(GqrSummaryInstruction.Kill(ExactVariable(name)));
+                        break;
                     case IrCall call when IsGuestCall(call.Target):
                     {
                         var targetKnown = GqrConstantPropagation.TryGuestAddress(call.Target, out var target);
@@ -144,9 +151,18 @@ public sealed class GqrFunctionSummary
                     {
                         if (!string.IsNullOrWhiteSpace(call.Destination))
                             instructions.Add(GqrSummaryInstruction.Kill(ExactVariable(call.Destination)));
-                        // Hidden helper GPR writes keep the SSA name, so every version of the register dies.
-                        var helperWrites = GqrConstantPropagation.HelperGprWriteMask(call);
-                        if (helperWrites != 0)
+                        var effect = GuestHelperEffectCatalog.Analyze(call);
+                        var mask = GqrConstantPropagation.HelperGqrWriteMask(call, effect);
+                        localWriteMask |= mask;
+                        if (mask != 0)
+                        {
+                            if ((mask & 1) != 0 && call.Target.Equals("PPC_WriteSpr", StringComparison.OrdinalIgnoreCase))
+                                hasGqr0Write = true;
+                            for (var slot = 0; slot < GqrCount; slot++)
+                                if ((mask & (1 << slot)) != 0)
+                                    instructions.Add(GqrSummaryInstruction.Kill(slot));
+                        }
+                        if (GqrConstantPropagation.HasImplicitWrites(call, effect))
                         {
                             registerNames ??= function.Blocks
                                 .SelectMany(static candidate => candidate.Instructions)
@@ -157,12 +173,17 @@ public sealed class GqrFunctionSummary
                                 .ToArray();
                             foreach (var name in registerNames)
                             {
-                                if (GqrConstantPropagation.WritesGpr(helperWrites, name))
-                                    instructions.Add(GqrSummaryInstruction.Kill(ExactVariable(name)));
+                                if (!GqrConstantPropagation.HelperWrites(call, effect, mask, name)) continue;
+                                var variable = ExactVariable(name);
+                                if (variable >= GqrCount) instructions.Add(GqrSummaryInstruction.Kill(variable));
                             }
                         }
                         break;
                     }
+                    case IrIndirectJump or IrJumpTable { BoundIsGuessed: true }:
+                        // the default dispatch can modify any gqr without affecting local case edges
+                        hasUnknownGuestOrIndirectCall = true;
+                        break;
                     case IrIndirectCall:
                         hasUnknownGuestOrIndirectCall = true;
                         instructions.Add(GqrSummaryInstruction.IndirectCall());
@@ -184,7 +205,7 @@ public sealed class GqrFunctionSummary
             gqrAffinityByVariable.ToArray(),
             localWriteMask,
             hasUnknownGuestOrIndirectCall,
-            (localWriteMask & 1) != 0
+            hasGqr0Write
                 ? GqrConstantPropagation.ClassifyInvariantWrites(function, "gqr0", 0)
                 : GqrInvariantWriteKind.None);
     }

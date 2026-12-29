@@ -219,7 +219,7 @@ public sealed class DirtyRegisterWritebackCodeGenTests
         Assert.Contains("ctx->gpr[26] = r26;", BlockText(code, "loc_entry"), StringComparison.Ordinal);
         Assert.Equal(1, Count(code, "ctx->gpr[26] = r26;"));
         var body = BlockText(code, "loc_body");
-        var call = body.IndexOf("InvokeIndirectCpu(r12, ctx, &indirect_site);", StringComparison.Ordinal);
+        var call = body.IndexOf("InvokeIndirectCpu(r12 & ~3u, ctx, &indirect_site);", StringComparison.Ordinal);
         Assert.True(call > 0);
         Assert.Contains("ctx->gpr[27] = r27;", body[..call], StringComparison.Ordinal);
         Assert.Contains("ctx->gpr[3] = r3;", body[..call], StringComparison.Ordinal);
@@ -424,6 +424,8 @@ public sealed class DirtyRegisterWritebackCodeGenTests
 
         var code = Emit(function);
 
+        Assert.Contains("switch (r4 & ~3u)", code);
+        Assert.Contains("InvokeIndirectJump(r4 & ~3u, ctx);", code);
         // default arm, t0's call and t1's return each publish r3 (dirty from entry on every path).
         Assert.Equal(3, Count(code, "ctx->gpr[3] = r3;"));
         Assert.Contains("ctx->gpr[3] = r3;", BlockText(code, "loc_t1"), StringComparison.Ordinal);

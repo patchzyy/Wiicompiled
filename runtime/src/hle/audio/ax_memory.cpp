@@ -1,7 +1,9 @@
+#include "ax_dsp.h"
 #include "ax_internal.h"
 
 #include "ax_mix_kernels.h"
 #include "memory.h"
+#include "runtime_config.h"
 #include "runtime_log.h"
 
 #include <algorithm>
@@ -39,6 +41,7 @@ void ReportMixAddressOutOfRange(uint32_t addr, size_t bytes) {
 }
 
 void RefreshMixMemoryMap() {
+    WiiDsp::ConfigureAram(RuntimeConfigFile::ExtraMemory());
     uint8_t* mem1 = nullptr;
     uint8_t* mem2 = nullptr;
     if (Memory::Contains(Memory::kMem1CachedBase, Memory::kMem1Size)) {
@@ -73,43 +76,16 @@ uint32_t HashEctorGuest(uint32_t addr, uint32_t length) {
 // The AX worker checks this on every sample byte. Keep it separate from g_interrupts_enabled.
 alignas(64) std::atomic<uint32_t> g_aramWindowGeneration{1};
 
-namespace {
-
-// The two guest aliases a DSP ARAM address can resolve through. Dolphin's Wii DSP ARAM
-// path treats bit 0x10000000 as the MEM2/EXRAM selector; otherwise reads wrap through
-// MEM1 using the next-power-of-two retail RAM mask (24 MB real, 32 MB masked).
-struct AramAliases {
-    uint32_t physical;
-    uint32_t cached;
-};
-
-AramAliases AramAliasesFor(uint32_t addr) {
-    if (addr & 0x10000000u) {
-        const uint32_t exramOffset = addr & static_cast<uint32_t>(Memory::kMem2Size - 1u);
-        return {0x10000000u | exramOffset, 0x90000000u | exramOffset};
-    }
-    const uint32_t ramOffset = addr & 0x01ffffffu;
-    return {ramOffset, 0x80000000u | ramOffset};
-}
-
-} // namespace
-
 bool ResolveAramWindow(uint32_t addr, AramWindow& window) {
     // A window is page-aligned and smaller than both the MEM1 wrap mask and the MEM2 size,
     // so every address inside it maps contiguously and keeps the MEM1/MEM2 selector bit.
     const uint32_t begin = addr & ~(kAramWindowSize - 1u);
-    const AramAliases aliases = AramAliasesFor(begin);
-    const uint32_t candidates[2] = {aliases.physical, aliases.cached};
-
-    // MixResolveRange, not the page-table walk: this also runs on the mix worker.
-    for (const uint32_t candidate : candidates) {
-        if (const uint8_t* host = MixResolveRange(candidate, kAramWindowSize)) {
-            window.begin = begin;
-            window.end = begin + kAramWindowSize;
-            window.generation = g_aramWindowGeneration.load(std::memory_order_relaxed);
-            window.host = host;
-            return true;
-        }
+    if (const uint8_t* host = MixResolveRange(WiiDsp::AramReadAddress(begin), kAramWindowSize)) {
+        window.begin = begin;
+        window.end = begin + kAramWindowSize;
+        window.generation = g_aramWindowGeneration.load(std::memory_order_relaxed);
+        window.host = host;
+        return true;
     }
 
     window.begin = 0;
@@ -119,14 +95,7 @@ bool ResolveAramWindow(uint32_t addr, AramWindow& window) {
 }
 
 uint8_t ReadAramByteSlow(uint32_t addr) {
-    // These single-byte probes are not redundant with ResolveAramWindow's:
-    // that one asks for a whole kAramWindowSize page, so it fails for the last
-    // <4 KiB of MEM1/MEM2 where this still succeeds.
-    const AramAliases aliases = AramAliasesFor(addr);
-    if (const uint8_t* host = MixResolveRange(aliases.physical, 1)) {
-        return *host;
-    }
-    if (const uint8_t* host = MixResolveRange(aliases.cached, 1)) {
+    if (const uint8_t* host = MixResolveRange(WiiDsp::AramReadAddress(addr), 1)) {
         return *host;
     }
     // Nothing else backs DSP ARAM: real AX traffic is MEM1/MEM2, and no code

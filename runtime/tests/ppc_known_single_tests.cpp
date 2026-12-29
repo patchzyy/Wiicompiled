@@ -694,6 +694,47 @@ int CheckMultiplyUnderflow(bool niActive)
     return failures;
 }
 
+int CheckPairedUnderflow(bool ni)
+{
+    int failures = 0;
+    const auto check = [&](const char* name, double actual, uint32_t high, uint32_t low) {
+        const double expected = PpcPackPairedBitsInline(high, low);
+        if (PpcBitCastToU64Inline(actual) != PpcBitCastToU64Inline(expected))
+            Report(failures, name, ni, 0.0, 0.0, expected, actual);
+    };
+    const uint32_t positive = ni ? 0u : 0x00800000u;
+    const uint32_t negative = positive | 0x80000000u;
+    // (1 - 2^-23) * (1 + 2^-23) rounds to one from below.
+    const double x = PpcPackPairedBitsInline(0x3F7FFFFEu, 0xBF7FFFFEu);
+    const double y = PpcPackPairedBitsInline(0x00800001u, 0x00800001u);
+    check("ps_mul", PPC_PsMulInline(x, y), positive, negative);
+    check("ps_muls1", PPC_PsMuls1Inline(x, y), positive, negative);
+    check("ps_mul exact", PPC_PsMulInline(PpcPackPairedInline(0x1p-126f, -0x1p-126f),
+                                         PpcPackPairedInline(1.0f, 1.0f)), 0x00800000u, 0x80800000u);
+    const double a = PpcPackPairedInline(-0x1p-76f, 0x1p-76f);
+    const double c = PpcPackPairedInline(0x1p-76f, 0x1p-76f);
+    const double b = PpcPackPairedInline(0x1p-126f, -0x1p-126f);
+    check("ps_madd", PPC_PsMaddInline(a, c, b), positive, negative);
+    // a tiny product can be lost even by an intermediate double rounding.
+    check("ps_madd tiny input", PPC_PsMaddInline(PpcPackPairedBitsInline(0x80000001u, 1u),
+                                                PpcPackPairedInline(0x1p-51f, 0x1p-51f), b), positive, negative);
+    const uint32_t subnormal = ni ? 0u : 0x007FFFFFu;
+    check("ps_madd tiny addend", PPC_PsMaddInline(b, PpcPackPairedInline(1.0f, 1.0f),
+                                                 PpcPackPairedBitsInline(0x80000001u, 1u)),
+          subnormal, subnormal | 0x80000000u);
+    check("ps_madds0", PPC_PsMadds0Inline(a, c, b), positive, negative);
+    check("ps_msub", PPC_PsMsubInline(a, c, PPC_PsNegInline(b)), positive, negative);
+    check("ps_nmadd", PPC_PsNmaddInline(a, c, b), negative, positive);
+    check("ps_nmsub", PPC_PsNmsubInline(a, c, PPC_PsNegInline(b)), negative, positive);
+    check("ps_madd nan", PPC_PsMaddInline(a, c, PpcPackPairedBitsInline(0x00800000u, 0xFF812345u)),
+          positive, 0xFFC12345u);
+    MkwApplyHostNiMode((ni ? 4u : 0u) | 2u);
+    check("ps_div", PPC_PsDivInline(b, PpcPackPairedBitsInline(0x3F800001u, 0x3F800000u)),
+          positive, 0x80800000u);
+    MkwApplyHostNiMode(ni ? 4u : 0u);
+    return failures;
+}
+
 int CheckIntegerConversions(bool niActive)
 {
     struct Case {
@@ -708,6 +749,8 @@ int CheckIntegerConversions(bool niActive)
     const Case cases[] = {
         {0.0, {zero, zero, zero, zero}},
         {-0.0, {negZero, negZero, negZero, negZero}},
+        {PpcBitCastToDoubleInline(1), {zero, zero, zero + 1, zero}},
+        {PpcBitCastToDoubleInline(0x8000000000000001ull), {negZero, negZero, negZero, negOne}},
         {0x1p-149, {zero, zero, zero + 1, zero}},
         {-0x1p-149, {negZero, negZero, negZero, negOne}},
         {0.5, {zero, zero, zero + 1, zero}},
@@ -717,7 +760,9 @@ int CheckIntegerConversions(bool niActive)
         {2.5, {zero + 2, zero + 2, zero + 3, zero + 2}},
         {3.5, {zero + 4, zero + 3, zero + 4, zero + 3}},
         {2147483646.5, {max - 1, max - 1, max, max - 1}},
+        {2147483647.5, {max, max, max, max}},
         {2147483648.0, {max, max, max, max}},
+        {-2147483647.5, {min, min + 1, min + 1, min}},
         {-2147483648.5, {min, min, min, min}},
         {std::numeric_limits<double>::infinity(), {max, max, max, max}},
         {-std::numeric_limits<double>::infinity(), {min, min, min, min}},
@@ -735,6 +780,60 @@ int CheckIntegerConversions(bool niActive)
                 ++failures;
             }
         }
+    }
+    return failures;
+}
+
+int CheckIntegerConversionStatus(bool ni)
+{
+    constexpr uint32_t fx = 0x80000000u, fex = 0x40000000u, vx = 0x20000000u;
+    constexpr uint32_t xx = 0x02000000u, vxsnan = 0x01000000u, vxcvi = 0x100u;
+    constexpr uint32_t fr = 0x40000u, fi = 0x20000u, ve = 0x80u, xe = 8u;
+    const uint32_t preserved = 0x0001A000u | (ni ? 4u : 0u);
+    struct Case {
+        double input;
+        uint32_t before;
+        uint32_t after;
+    };
+    const Case cases[] = {
+        {-0.0, fr | fi, 0},
+        {42.0, xx | fr | fi, xx},
+        {2.5, fr, fx | xx | fi},
+        {-3.5, xe, fx | fex | xx | xe | fi | fr},
+        {1.25, xx, xx | fi},
+        {PpcBitCastToDoubleInline(1), 2u, fx | xx | fi | fr | 2u},
+        {-2147483648.0, fr | fi, 0},
+        {-2147483648.5, 0, fx | xx | fi},
+        {-2147483648.5, 3u, fx | vx | vxcvi | 3u},
+        {2147483647.5, 1u, fx | xx | fi | 1u},
+        {2147483647.5, fr | fi, fx | vx | vxcvi},
+        {std::numeric_limits<double>::infinity(), ve, fx | fex | vx | vxcvi | ve},
+        {PpcBitCastToDoubleInline(0xFFF8000000000001ull), vx | vxcvi, vx | vxcvi},
+        {PpcBitCastToDoubleInline(0x7FF0000000000001ull), vx | vxcvi, fx | vx | vxcvi | vxsnan},
+    };
+    int failures = 0;
+    for (const Case& test : cases) {
+        uint32_t fpscr = preserved | test.before;
+        PpcFctiwInline(PpcFpModeOperandInline(test.input), fpscr, &fpscr);
+        if (fpscr != (preserved | test.after)) {
+            std::fprintf(stderr, "fctiw %a NI=%d before=%08x expected=%08x actual=%08x\n",
+                         test.input, ni, test.before, preserved | test.after, fpscr);
+            ++failures;
+        }
+    }
+
+    CpuContext cpu{};
+    cpu.fpscr = preserved | 2u;
+    CpuContextScope scope(&cpu);
+    if (PPC_FprLowWordInline(PPC_Fctiwz(1.75)) != 1u ||
+        cpu.fpscr != (preserved | 2u | fx | xx | fi)) {
+        std::fprintf(stderr, "fctiwz ignored truncation or failed to update fpscr\n");
+        ++failures;
+    }
+    PPC_Fctiwz(PpcBitCastToDoubleInline(0xFFF0000000000001ull));
+    if (cpu.fpscr != (preserved | 2u | fx | xx | vx | vxcvi | vxsnan)) {
+        std::fprintf(stderr, "fctiwz lost exception flags\n");
+        ++failures;
     }
     return failures;
 }
@@ -823,6 +922,20 @@ int CheckPairedEstimates(bool ni)
     check(0x7E800000FF000000ull, ni ? 0x0000000080000000ull : 0x007FFC00803FFE00ull);
     check(0xFF8123457F800000ull, 0xFFC1234500000000ull);
 
+    const auto scalar = [&](uint64_t raw, uint32_t expected) {
+        const double input = PpcFpModeOperandInline(PpcBitCastToDoubleInline(raw));
+        const double result = PpcFresScalarInline(input);
+        const double pair = PpcPackPairedBitsInline(expected, expected);
+        if (PpcBitCastToU64Inline(result) != PpcBitCastToU64Inline(pair))
+            Report(failures, "fres", ni, input, 0.0, pair, result);
+    };
+    // rounding to single before the lookup would cross these table boundaries.
+    scalar(0x3FF0001FFFFFFFFFull, 0x3F7FF800u);
+    scalar(0x3FF0002000000000ull, 0x3F7FF60Fu);
+    scalar(0x37EFFFFFFFFFFFFFull, 0x7F7FFFFFu);
+    scalar(0x37F0000000000000ull, 0x7F7FF800u);
+    scalar(0xFFF0000000000001ull, 0xFFC00000u);
+
     // the low three estimate bits are discarded even at an odd halfway point.
     if (PpcPsRsqrteLaneBitsInline(PpcBitCastToFloatInline(0x3F800100u)) != 0x3F7FF30Bu ||
         PpcPsRsqrteLaneBitsInline(PpcBitCastToFloatInline(1u)) != 0x64B4FD00u ||
@@ -850,6 +963,46 @@ int CheckFrsqrte()
         state ^= state << 13; state ^= state >> 7; state ^= state << 17;
         check(state);
     }
+    return failures;
+}
+
+int CheckRepeatedArithmeticAcrossRoundingChange(bool ni)
+{
+    int failures = 0;
+    for (uint32_t rn : {0u, 2u, 3u, 1u}) {
+        MkwApplyHostNiMode((ni ? 4u : 0u) | rn);
+        const auto check = [&](const char* name, double result, uint64_t expected) {
+            const uint64_t actual = PpcBitCastToU64Inline(result);
+            if (actual != expected && failures++ < 8)
+                std::fprintf(stderr, "%s NI=%d rn=%u expected=%016llx actual=%016llx\n", name, ni, rn,
+                             static_cast<unsigned long long>(expected), static_cast<unsigned long long>(actual));
+        };
+        const uint64_t up = rn == 2u;
+        const uint64_t down = rn == 3u;
+        const uint64_t one = 0x3FF0000000000000ull;
+        const uint64_t negative = 0xBFF0000000000000ull;
+        const uint64_t single = one + (up << 29);
+        const uint64_t negativeSingle = negative + (down << 29);
+        check("fadd", PpcFaddInline(1.0, 0x1p-53), one + up);
+        check("fsub", PpcFsubInline(-1.0, 0x1p-53), negative + down);
+        check("fmul", PpcFmulInline(0x1.0000000000001p0, 0x1.0000000000001p0), one + 2 + up);
+        check("fdiv", PpcFdivInline(1.0, 3.0), 0x3FD5555555555555ull + up);
+        check("fmadd", PpcFmaddInline(1.0, 1.0, 0x1p-53), one + up);
+        check("fnmadd", PpcFnmaddInline(1.0, 1.0, 0x1p-53), negative + up);
+        check("fmsub", PpcFmsubInline(-1.0, 1.0, 0x1p-53), negative + down);
+        check("fnmsub", PpcFnmsubInline(-1.0, 1.0, 0x1p-53), one + down);
+        check("frsp", PpcForceSingleValueInline(1.0 + 0x1p-24), single);
+        check("negative frsp", PpcForceSingleValueInline(-1.0 - 0x1p-24), negativeSingle);
+        check("fmadds", PpcFmaddsInline(1.0, 1.0, 0x1p-24), single);
+        check("fmsubs", PpcFmsubsInline(-1.0, 1.0, 0x1p-24), negativeSingle);
+        check("fnmadds", PpcFnmaddsInline(1.0, 1.0, 0x1p-24), negative + (up << 29));
+        check("fnmsubs", PpcFnmsubsInline(-1.0, 1.0, 0x1p-24), one + (down << 29));
+        check("native fnmadds", PpcMaddSingleInline<false, true>(1.0f, 1.0f, 0x1p-24f), negative + (up << 29));
+        check("native fnmsubs", PpcMaddSingleInline<true, true>(-1.0f, 1.0f, 0x1p-24f), one + (down << 29));
+        check("fadds shadow", PpcFaddsSingleInline(1.0, 0x1p-24, 1.0f, 0x1p-24f), single);
+        check("fsubs shadow", PpcFsubsSingleInline(-1.0, 0x1p-24, -1.0f, 0x1p-24f), negativeSingle);
+    }
+    MkwApplyHostNiMode(ni ? 4u : 0u);
     return failures;
 }
 
@@ -897,7 +1050,10 @@ int main()
         failures += CheckStoreBits(niActive);
         failures += CheckWidening(niActive);
         failures += CheckMultiplyUnderflow(niActive);
+        failures += CheckPairedUnderflow(niActive);
         failures += CheckIntegerConversions(niActive);
+        failures += CheckIntegerConversionStatus(niActive);
+        failures += CheckRepeatedArithmeticAcrossRoundingChange(niActive);
         failures += CheckSelect(niActive);
         failures += CheckPairedEstimates(niActive);
         failures += CheckSingleArithmetic(niActive);

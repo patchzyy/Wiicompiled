@@ -101,16 +101,15 @@ static void WriteGuestTexObj(uint32_t addr, uint32_t dataAddr, uint16_t width, u
 // inverse table (HW -> SDK) lives in gx_objects.cpp.
 static const uint8_t kGxToHwMinFilter[8] = {0, 4, 1, 5, 2, 6, 0, 0};
 
+static uint32_t SetGuestFilterBits(uint32_t word, uint32_t minFilter, uint32_t magFilter) {
+    return (word & ~0xf0u) | (magFilter << 4) | (kGxToHwMinFilter[minFilter] << 5);
+}
+
 // Helper to update LOD info in guest GXTexObj structure
 static void WriteGuestTexObjLOD(uint32_t addr, uint32_t minFilt, uint32_t magFilt,
                                  float minLod, float maxLod, float lodBias,
                                  bool biasClamp, bool edgeLod, uint32_t maxAniso) {
-    // Read existing word0 and update relevant bits
-    uint32_t word0 = Memory::Read32(addr + 0x00);
-
-    // bits [4] = magFilter, bits [7:5] = hardware minFilter encoding
-    uint32_t minFiltBits = (minFilt < 6u) ? kGxToHwMinFilter[minFilt] : 4;
-    word0 = (word0 & ~0xF0) | ((magFilt & 1) << 4) | ((minFiltBits & 7) << 5);
+    uint32_t word0 = SetGuestFilterBits(Memory::Read32(addr), minFilt, magFilt);
     
     // edge lod is inverted, bias occupies bits 9-16 and bits 17-18 reset
     int8_t biasScaled = (int8_t)(lodBias * 32.0f);
@@ -181,17 +180,17 @@ static GXTexFilter SanitizeMinFilter(uint32_t rawFilter) noexcept {
     case GX_NEAR_MIP_LIN:
     case GX_LIN_MIP_LIN:
         return static_cast<GXTexFilter>(rawFilter);
-    // Some decoded hardware encodings surface as 6/7; map to the strongest valid mip filter.
     case 6:
     case 7:
-        return GX_LIN_MIP_LIN;
+        // the sdk's two trailing conversion entries encode nearest.
+        return GX_NEAR;
     default:
         return GX_LINEAR;
     }
 }
 
 static GXTexFilter SanitizeMagFilter(uint32_t rawFilter) noexcept {
-    return (rawFilter == GX_NEAR) ? GX_NEAR : GX_LINEAR;
+    return (rawFilter == GX_LINEAR) ? GX_LINEAR : GX_NEAR;
 }
 
 static GXAnisotropy SanitizeAniso(uint32_t rawAniso) noexcept {
@@ -225,13 +224,26 @@ static float SanitizeLodBias(float lodBias) noexcept {
     return std::clamp(lodBias, -4.0f, 3.99f);
 }
 
-// Republish the host texobj's LOD/filter block from `meta`, with the three
-// fields each caller may be overriding passed in explicitly.
-static void ApplyHostTexObjLod(GXTexObj* obj, const TexObjMeta& meta, GXTexFilter minFilter,
-                               GXTexFilter magFilter, float lodBias, GXAnisotropy maxAniso) {
-    GXInitTexObjLOD(obj, minFilter, magFilter, meta.minLod, meta.maxLod, lodBias,
+static void ApplyHostTexObjLod(GXTexObj* obj, const TexObjMeta& meta) {
+    GXInitTexObjLOD(obj, static_cast<GXTexFilter>(meta.minFilter), static_cast<GXTexFilter>(meta.magFilter),
+                    meta.minLod, meta.maxLod, meta.lodBias,
                     meta.biasClamp ? GX_TRUE : GX_FALSE, meta.edgeLod ? GX_TRUE : GX_FALSE,
-                    maxAniso);
+                    static_cast<GXAnisotropy>(meta.maxAniso));
+}
+
+template <typename Update>
+static void UpdateHostSampler(uint32_t addr, TexObjMeta& meta, Update update) {
+    GXTexObj* obj = TryGetHostTexObj(addr);
+    if (!obj) return;
+    const auto& host = *reinterpret_cast<const GXTexObj_*>(obj);
+    const auto mode0 = host.mode0;
+    const auto mode1 = host.mode1;
+    const auto tlut = host.tlut;
+    update(obj);
+    // aurora reuses the resolved sampler and palette by object id and data version.
+    if (mode0 != host.mode0 || mode1 != host.mode1 || (tlut != host.tlut && IsPaletteTexFormat(meta.format))) {
+        meta.needsUpload = true;
+    }
 }
 
 static uint32_t ComputeMaxMipLevel(uint16_t width, uint16_t height) noexcept {
@@ -253,6 +265,29 @@ static void InitTexObjSplit(Hle&& hle, Guest&& guest) {
     GxWorker::Run(std::forward<Hle>(hle));
 }
 
+static void FinishTexObjInit(uint32_t addr, uint32_t dataAddr, GXTexObj* obj) {
+    const auto& host = *reinterpret_cast<const GXTexObj_*>(obj);
+    // the sdk defaults indexed textures to nearest mip selection.
+    if (host.has_mips() && IsPaletteTexFormat(host.format())) {
+        GXInitTexObjFilter(obj, GX_LIN_MIP_NEAR, GX_LINEAR);
+    }
+    TexObjMeta meta{};
+    meta.dataAddr = dataAddr;
+    meta.width = static_cast<u16>(host.width());
+    meta.height = static_cast<u16>(host.height());
+    meta.format = host.format();
+    meta.wrapS = host.wrap_s();
+    meta.wrapT = host.wrap_t();
+    meta.mipmap = host.has_mips();
+    meta.tlut = host.tlut;
+    meta.minFilter = host.min_filter();
+    meta.magFilter = host.mag_filter();
+    meta.maxLod = host.max_lod();
+    meta.edgeLod = host.do_edge_lod();
+    GetTexObjMeta(addr) = meta;
+    MarkHostTexObjConstructed(addr);
+}
+
 extern "C" void GX__InitTexObj(uint32_t oa, uint32_t da, uint32_t w, uint32_t h, uint32_t f, uint32_t ws, uint32_t wt, uint32_t m) {
     if (w == 0 || h == 0) {
         auto* cpu = TryGetCpuContext();
@@ -262,9 +297,10 @@ extern "C" void GX__InitTexObj(uint32_t oa, uint32_t da, uint32_t w, uint32_t h,
     }
     const uint32_t canonicalDataAddr = CanonicalizeGxMainRamAddress(da);
     InitTexObjSplit([=] {
-        std::lock_guard<std::mutex> guard(g_texObjMutex); GXTexObj* obj = CreateHostTexObj(oa); TexObjMeta& meta = GetTexObjMeta(oa);
-        meta.dataAddr=canonicalDataAddr; meta.width=(u16)w; meta.height=(u16)h; meta.format=f; meta.wrapS=ws; meta.wrapT=wt; meta.mipmap=(m!=0); meta.userData=0; meta.needsUpload=true;
-        GXInitTexObj(obj, GuestToHostPtr(da), (u16)w, (u16)h, (GXTexFmt)f, (GXTexWrapMode)ws, (GXTexWrapMode)wt, (GXBool)m); MarkHostTexObjConstructed(oa);
+        std::lock_guard<std::mutex> guard(g_texObjMutex);
+        GXTexObj* obj = CreateHostTexObj(oa);
+        GXInitTexObj(obj, GuestToHostPtr(da), (u16)w, (u16)h, (GXTexFmt)f, (GXTexWrapMode)ws, (GXTexWrapMode)wt, (GXBool)m);
+        FinishTexObjInit(oa, canonicalDataAddr, obj);
     }, [=] {
         WriteGuestTexObj(oa, canonicalDataAddr, (u16)w, (u16)h, f, ws, wt, m != 0, false, 0);
     });
@@ -285,9 +321,10 @@ extern "C" void GX__InitTexObjCI(uint32_t oa, uint32_t da, uint32_t w, uint32_t 
     }
     const uint32_t canonicalDataAddr = CanonicalizeGxMainRamAddress(da);
     InitTexObjSplit([=] {
-        std::lock_guard<std::mutex> guard(g_texObjMutex); GXTexObj* obj = CreateHostTexObj(oa); TexObjMeta& meta = GetTexObjMeta(oa);
-        meta.dataAddr=canonicalDataAddr; meta.width=(u16)w; meta.height=(u16)h; meta.format=f; meta.wrapS=ws; meta.wrapT=wt; meta.mipmap=(m!=0); meta.tlut=tl; meta.userData=0; meta.needsUpload=true;
-        GXInitTexObjCI(obj, GuestToHostPtr(da), (u16)w, (u16)h, (GXCITexFmt)f, (GXTexWrapMode)ws, (GXTexWrapMode)wt, (GXBool)m, tl); MarkHostTexObjConstructed(oa);
+        std::lock_guard<std::mutex> guard(g_texObjMutex);
+        GXTexObj* obj = CreateHostTexObj(oa);
+        GXInitTexObjCI(obj, GuestToHostPtr(da), (u16)w, (u16)h, (GXCITexFmt)f, (GXTexWrapMode)ws, (GXTexWrapMode)wt, (GXBool)m, tl);
+        FinishTexObjInit(oa, canonicalDataAddr, obj);
     }, [=] {
         WriteGuestTexObj(oa, canonicalDataAddr, (u16)w, (u16)h, f, ws, wt, m != 0, true, tl);
         // GXInitTexObjCI clears bit1 in the flags byte; keep guest memory consistent.
@@ -302,6 +339,9 @@ extern "C" void GX__InitTexObjCI(uint32_t oa, uint32_t da, uint32_t w, uint32_t 
 PPC_NATIVE_OVERRIDE_VOID(GXInitTexObjCI, GX__InitTexObjCI, (uint32_t oa, uint32_t da, uint32_t w, uint32_t h, uint32_t f, uint32_t ws, uint32_t wt, uint32_t m, uint32_t tl), (oa, da, w, h, f, ws, wt, m, tl));
 
 extern "C" void GX__InitTexObjLOD(uint32_t oa, uint32_t mif, uint32_t maf, float mil, float mal, float lb, uint32_t bc, uint32_t el, uint32_t ma) {
+    mif = SanitizeMinFilter(mif);
+    maf = SanitizeMagFilter(maf);
+    bc &= 1u;
     const float fmil = SanitizeLodValue(mil, 0.0f);
     const float fmal = SanitizeLodValue(mal, 0.0f);
     lb = SanitizeLodBias(lb);
@@ -309,9 +349,7 @@ extern "C" void GX__InitTexObjLOD(uint32_t oa, uint32_t mif, uint32_t maf, float
         std::lock_guard<std::mutex> guard(g_texObjMutex);
         TexObjMeta& meta = GetTexObjMeta(oa);
         meta.minFilter=mif; meta.magFilter=maf; meta.minLod=fmil; meta.maxLod=fmal; meta.lodBias=lb; meta.biasClamp=(bc!=0); meta.edgeLod=(el!=0); meta.maxAniso=ma;
-        if (GXTexObj* obj = TryGetHostTexObj(oa)) {
-            ApplyHostTexObjLod(obj, meta, (GXTexFilter)mif, (GXTexFilter)maf, lb, (GXAnisotropy)ma);
-        }
+        UpdateHostSampler(oa, meta, [&](GXTexObj* obj) { ApplyHostTexObjLod(obj, meta); });
     }, [=] {
         WriteGuestTexObjLOD(oa, mif, maf, fmil, fmal, lb, bc != 0, el != 0, ma);
     });
@@ -325,9 +363,9 @@ extern "C" void GX__InitTexObjWrapMode(uint32_t oa, uint32_t ws, uint32_t wt) {
         TexObjMeta& meta = GetTexObjMeta(oa);
         meta.wrapS = ws;
         meta.wrapT = wt;
-        if (GXTexObj* obj = TryGetHostTexObj(oa)) {
+        UpdateHostSampler(oa, meta, [&](GXTexObj* obj) {
             GXInitTexObjWrapMode(obj, (GXTexWrapMode)ws, (GXTexWrapMode)wt);
-        }
+        });
     }, [=] {
         try {
             uint32_t word0 = Memory::Read32(oa + 0x00);
@@ -345,9 +383,7 @@ extern "C" void GX__InitTexObjTlut(uint32_t oa, uint32_t tl) {
         std::lock_guard<std::mutex> guard(g_texObjMutex);
         TexObjMeta& meta = GetTexObjMeta(oa);
         meta.tlut = tl;
-        if (GXTexObj* obj = TryGetHostTexObj(oa)) {
-            GXInitTexObjTlut(obj, tl);
-        }
+        UpdateHostSampler(oa, meta, [&](GXTexObj* obj) { GXInitTexObjTlut(obj, tl); });
     }, [=] {
         // Keep guest GXTexObj coherent for later GXLoadTexObj from memory.
         try {
@@ -361,28 +397,19 @@ PPC_NATIVE_OVERRIDE_VOID(GXInitTexObjTlut, GX__InitTexObjTlut, (uint32_t oa, uin
 
 // GXInitTexObjFilter - sets mag/min filter modes
 extern "C" void GX__InitTexObjFilter(uint32_t oa, uint32_t minFilter, uint32_t magFilter) {
+    minFilter = SanitizeMinFilter(minFilter & 7);
+    magFilter = SanitizeMagFilter(magFilter);
     InitTexObjSplit([=] {
         std::lock_guard<std::mutex> guard(g_texObjMutex);
         TexObjMeta& meta = GetTexObjMeta(oa);
         meta.minFilter = minFilter;
         meta.magFilter = magFilter;
-        // Update host texture object if it exists
-        if (GXTexObj* obj = TryGetHostTexObj(oa)) {
-            ApplyHostTexObjLod(obj, meta, (GXTexFilter)minFilter, (GXTexFilter)magFilter, meta.lodBias,
-                               (GXAnisotropy)meta.maxAniso);
-        }
+        UpdateHostSampler(oa, meta, [&](GXTexObj* obj) {
+            GXInitTexObjFilter(obj, static_cast<GXTexFilter>(minFilter), static_cast<GXTexFilter>(magFilter));
+        });
     }, [=] {
         try {
-            uint32_t word0 = Memory::Read32(oa + 0x00);
-            // bit 4: magFilter - set if magFilter == GX_LINEAR (1), clear otherwise
-            // Original code used cntlzw to check: cntlzw(magFilter-1) >> 1 & 0x10
-            // This sets bit 4 when magFilter-1 is 0 (i.e., magFilter == 1)
-            uint32_t magBit = (magFilter == 1) ? 0x10 : 0;
-            word0 = (word0 & 0xFFFFFFEF) | magBit;
-            // bits [7:5]: minFilter from LUT
-            uint32_t minBits = (kGxToHwMinFilter[minFilter & 7] & 7) << 5;
-            word0 = (word0 & 0xFFFFFF0F) | magBit | minBits;
-            Memory::Write32(oa + 0x00, word0);
+            Memory::Write32(oa, SetGuestFilterBits(Memory::Read32(oa), minFilter, magFilter));
         } catch (...) {}
     });
 }
@@ -397,11 +424,7 @@ extern "C" void GX__InitTexObjLODBias(uint32_t oa, float bias) {
         std::lock_guard<std::mutex> guard(g_texObjMutex);
         TexObjMeta& meta = GetTexObjMeta(oa);
         meta.lodBias = clampedBias;
-        // Update host texture object if it exists
-        if (GXTexObj* obj = TryGetHostTexObj(oa)) {
-            ApplyHostTexObjLod(obj, meta, (GXTexFilter)meta.minFilter, (GXTexFilter)meta.magFilter,
-                               clampedBias, (GXAnisotropy)meta.maxAniso);
-        }
+        UpdateHostSampler(oa, meta, [&](GXTexObj* obj) { GXInitTexObjLODBias(obj, clampedBias); });
     }, [=] {
         // Update guest GXTexObj word0 with bias (scale by 32, store in bits [16:9])
         try {
@@ -625,7 +648,7 @@ static void LoadTexObjImpl(uint32_t oa, uint32_t tid) {
                                  wrapS, wrapT,
                                  meta.mipmap ? GX_TRUE : GX_FALSE);
                 }
-                ApplyHostTexObjLod(obj, meta, minFilter, magFilter, meta.lodBias, maxAnisoSafe);
+                ApplyHostTexObjLod(obj, meta);
                 GXInitTexObjUserData(obj, GuestToHostPtr(meta.userData));
             }
             MarkHostTexObjConstructed(oa);
@@ -666,6 +689,12 @@ static void LoadTexObjImpl(uint32_t oa, uint32_t tid) {
     }
 }
 
+static uint32_t DefaultTlutRegion(uint32_t gxData, uint32_t slot) {
+    // hle gxinit leaves the callback empty. a guest callback can use other storage.
+    if (slot >= kMaxTluts || Memory::Read32(gxData + 0x51c) != 0) return 0;
+    return gxData + 0x3d8 + slot * 16;
+}
+
 static void LoadTexObj(uint32_t oa, uint32_t region, uint32_t tid) {
     std::optional<TexObjBytes> bytes;
     const uint32_t bank = (tid & 3u) | ((tid & 4u) << 3);
@@ -701,6 +730,10 @@ static void LoadTexObj(uint32_t oa, uint32_t region, uint32_t tid) {
                 // automatic texture coordinate scaling reads these two register shadows
                 Memory::Write32(gd + 0x564u + tid * 4, BigEndian::Read32(bytes->data() + 8) | (bank << 24));
                 Memory::Write32(gd + 0x584u + tid * 4, BigEndian::Read32(bytes->data()) | (bank << 24));
+                if (((*bytes)[0x1f] & 2) == 0) {
+                    const auto tlut = DefaultTlutRegion(gd, BigEndian::Read32(bytes->data() + 0x18));
+                    if (tlut) Memory::Write8(tlut + 4, 0x98 | bank);
+                }
             }
             Memory::Write32(gd + 0x5FCu, Memory::Read32(gd + 0x5FCu) | 1u);
             Memory::Write16(gd + 2, 0);
@@ -799,16 +832,28 @@ extern "C" void GX__LoadTlut(uint32_t object, uint32_t slot) {
         // default gx regions start at 0xc0000 and 0xe0000, in 512-byte units above 0x80000
         const uint32_t region = slot < 16 ? 0x200u + slot * 16 : 0x300u + (slot - 16) * 64;
         const uint32_t control = Memory::Read32(object);
-        Memory::Write32(object, (control & ~0x3ffu) | region);
+        const uint32_t entryWord = Memory::Read32(object + 8);
+        const uint32_t tlut = (control & ~0x3ffu) | region;
+        Memory::Write32(object, tlut);
         const TlutObjMeta palette{
             .dataAddr = (source & 0x00ffffffu) << 5,
-            .entries = Memory::Read16(object + 8),
+            .entries = static_cast<uint16_t>(entryWord >> 16),
             .format = (control >> 10) & 3u,
             .dirty = false,
         };
         GxWorker::Run([object, slot, palette] { LoadTlutImpl(object, slot, palette); });
         const uint32_t gxData = Memory::Read32(kGXDataPtrAddr);
-        if (gxData) Memory::Write16(gxData + 2, 0);
+        if (gxData) {
+            Memory::Write16(gxData + 2, 0);
+            if (const auto dest = DefaultTlutRegion(gxData, slot)) {
+                // the default region holds the load command followed by the whole descriptor.
+                const uint32_t lines = slot < 16 ? 16u : 64u;
+                Memory::Write32(dest, 0x65000000u | (lines << 10) | region);
+                Memory::Write32(dest + 4, tlut);
+                Memory::Write32(dest + 8, source);
+                Memory::Write32(dest + 12, entryWord);
+            }
+        }
     } catch (const Memory::AccessViolation& e) {
         LogMemoryError(RT_TAG_GX, "GXLoadTlut", e);
     }

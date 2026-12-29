@@ -57,6 +57,7 @@ public sealed class StateFreePsqGqrCodeGenTests
         var variant = code[start..end];
         Assert.DoesNotContain("ctx", variant, StringComparison.Ordinal);
         Assert.Contains($"native_gqr{i}", variant, StringComparison.Ordinal);
+        Assert.DoesNotContain("PpcPsqStoreSource", variant, StringComparison.Ordinal);
         if (route == "generic")
         {
             Assert.Contains($"PPC_PsqLStateInline<{w}u, {i}u, false>(native_gqr{i},", variant, StringComparison.Ordinal);
@@ -110,14 +111,16 @@ public sealed class StateFreePsqGqrCodeGenTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void StateFreeKnownStoreOfAScalarFprDropsTheContext(bool stack)
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public void StateFreeStoreOfAScalarFprDropsTheContextAndKeepsTheDouble(bool stack, bool known)
     {
         var instructions = new List<IrInstruction>();
         if (stack)
             instructions.Add(new IrBinary("r4", IrValue.Register("r1"), IrValue.Imm(32), "add"));
-        instructions.Add(new IrCall(string.Empty, "PPC_PsqStKnown_00000000",
+        instructions.Add(new IrCall(string.Empty, known ? "PPC_PsqStKnown_00000000" : "PPC_PsqSt",
             [IrValue.Register("r4"), IrValue.Register("f31"), IrValue.Imm(0), IrValue.Imm(0)]));
         instructions.Add(new IrReturn(null));
         var function = new IrFunction("psq_scalar", "entry", [new IrBasicBlock("entry", instructions)]);
@@ -129,14 +132,21 @@ public sealed class StateFreePsqGqrCodeGenTests
             emitStateFreeLeafVariant: true,
             stateFreeCallSymbols: new Dictionary<uint, string> { [0x80001000] = "psq_scalar_native" });
 
-        var helper = stack ? "PPC_PsqStKnownStackScalarInline" : "PPC_PsqStKnownScalarInline";
-        Assert.Contains($"{helper}<0u, 0u, 0x00000000u>(ctx,", code, StringComparison.Ordinal);
         var start = code.IndexOf("psq_scalar_native(", StringComparison.Ordinal);
         Assert.True(start >= 0, code);
         var end = code.IndexOf("RECOMP_STATE_FREE_ABI", start, StringComparison.Ordinal);
         Assert.True(end > start, code);
         var variant = code[start..end];
         Assert.DoesNotContain("ctx", variant, StringComparison.Ordinal);
+        if (!known)
+        {
+            Assert.Contains($"PPC_PsqStStateInline<0u, 0u, {(stack ? "true" : "false")}>(native_gqr0,", variant);
+            Assert.Contains("PpcPsqStoreSource{", variant);
+            Assert.DoesNotContain("PPC_PsFromScalarInline", variant);
+            return;
+        }
+        var helper = stack ? "PPC_PsqStKnownStackScalarInline" : "PPC_PsqStKnownScalarInline";
+        Assert.Contains($"{helper}<0u, 0u, 0x00000000u>(ctx,", code, StringComparison.Ordinal);
         Assert.Contains($"{helper}<0u, 0u, 0x00000000u>(nullptr,", variant, StringComparison.Ordinal);
     }
 }

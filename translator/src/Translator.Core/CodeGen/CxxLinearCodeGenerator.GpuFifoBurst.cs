@@ -211,7 +211,7 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         var word = slot.Store.IsFloat
-            ? $"PpcBitCastToU32Inline(static_cast<float>({srcExpr}))"
+            ? $"PpcBitCastToU32Inline({srcExpr})"
             : $"static_cast<uint32_t>({srcExpr})";
         sb.AppendLine($"{pad}{{");
         sb.AppendLine($"{pad}    const uint32_t mkw_fifo_word = {word};");

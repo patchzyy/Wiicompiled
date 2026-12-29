@@ -16,12 +16,11 @@
 // GPL-2.0-or-later as a consequence of the above; see THIRD-PARTY-NOTICES.md.
 
 #pragma once
-// Pure floating-point and paired-single PowerPC semantics: the scalar single
-// and double families, every ps_* arithmetic form, the NI flush rules and the
-// Gekko fres/frsqrte estimates. Nothing in this header touches guest memory -
-// the psq_l/psq_st tier that does lives in ppc_isa_quantized.h.
+// scalar and paired floating-point operations. memory access for psq_l and
+// psq_st lives in ppc_isa_quantized.h.
 
 #include "ppc_isa_config.h"
+#include "ppc_isa_fpscr.h"
 #include "guest_abi/cpu_context.h"
 
 #include <algorithm>
@@ -237,6 +236,18 @@ inline double PpcPackPairedInline(float ps0, float ps1)
     return PpcM128ToPsInline(PpcMakePairInline(ps0, ps1));
 }
 
+// keep repeated operations on the correct side of rounding and flush mode changes.
+template <typename T>
+MKW_PPC_FORCE_INLINE T PpcFpModeOperandInline(T value)
+{
+#if defined(__x86_64__)
+    __asm__ __volatile__("" : "+v"(value));
+#elif defined(__aarch64__)
+    __asm__ __volatile__("" : "+w"(value));
+#endif
+    return value;
+}
+
 // FPSCR[NI] is modeled by MXCSR FTZ/DAZ, so arithmetic output flushing compiles to nothing.
 // Two cases still need a software check against the mirrored bit (not STMXCSR, too hot):
 // double->single conversion (CVTSD2SS isn't covered by FTZ) and raw lane pass-through moves.
@@ -287,6 +298,7 @@ inline float PpcForceSingleValueInline(double value)
     // result. A larger magnitude means |value| was at least 2^-126 (no rounding mode carries a
     // smaller one past FLT_MIN), +-0 is what the flush produces anyway, and NaN/infinity never
     // flush, so every other result matches. This keeps the mask off each single op's dependency chain.
+    value = PpcFpModeOperandInline(value);
     const float converted = static_cast<float>(value);
     if (PpcNeedsNiRecheckInline(converted)) [[unlikely]]
         return PpcForceSingleValueSlowInline(value);
@@ -483,20 +495,6 @@ inline double PpcApproximateReciprocalSquareRootInline(double value)
     return PpcReciprocalSquareRootEstimateInline(exponent, mantissa);
 }
 
-inline int32_t PpcClampIntegerWordInline(double value)
-{
-    if (std::isnan(value)) {
-        return static_cast<int32_t>(0x80000000u);
-    }
-    if (value >= 2147483647.0) {
-        return 2147483647;
-    }
-    if (value <= -2147483648.0) {
-        return static_cast<int32_t>(0x80000000u);
-    }
-    return static_cast<int32_t>(value);
-}
-
 // broadway writes this high word for mffs and integer conversions. negative
 // inputs that convert to zero also set bit 31, observable through stfd.
 inline double PpcPackIntegerWordInline(uint32_t word, bool negative = false)
@@ -505,28 +503,53 @@ inline double PpcPackIntegerWordInline(uint32_t word, bool negative = false)
     return PpcBitCastToDoubleInline(high | word);
 }
 
-inline double PpcFctiwInline(double value, uint32_t fpscr)
+inline double PpcFctiwInline(double value, uint32_t rounding, uint32_t* fpscr = nullptr)
 {
-    double rounded = value;
-    switch (fpscr & 3u) {
-    case 0: {
-        const double lower = std::floor(value);
-        const double fraction = value - lower;
-        const bool odd = lower * 0.5 != std::floor(lower * 0.5);
-        rounded = lower + (fraction > 0.5 || (fraction == 0.5 && odd) ? 1.0 : 0.0);
-        break;
+    constexpr uint32_t fi = 1u << 17, fr = 1u << 18;
+    const uint64_t bits = PpcBitCastToU64Inline(value);
+    const uint64_t magnitude = bits & 0x7FFFFFFFFFFFFFFFull;
+    const bool negative = (bits >> 63) != 0;
+    uint32_t word;
+    bool inexact = false;
+    bool increment = false;
+
+    // a negative operand just below int_min may still round into range.
+    bool invalid = magnitude >= PpcBitCastToU64Inline(2147483649.0);
+    if (!invalid) {
+        const double absolute = PpcBitCastToDoubleInline(magnitude);
+        const uint32_t whole = static_cast<uint32_t>(absolute);
+        // compare bits so host daz cannot hide a fractional input.
+        inexact = magnitude != PpcBitCastToU64Inline(static_cast<double>(whole));
+        if (inexact) {
+            const uint32_t mode = rounding & 3u;
+            if (mode == 0) {
+                const double midpoint = static_cast<double>(whole) + 0.5;
+                increment = absolute > midpoint || (absolute == midpoint && (whole & 1u));
+            } else {
+                increment = mode == (negative ? 3u : 2u);
+            }
+        }
+        const uint32_t rounded = whole + increment;
+        invalid = rounded > (negative ? 0x80000000u : 0x7FFFFFFFu);
+        word = negative ? 0u - rounded : rounded;
     }
-    case 1: // the clamped integer cast already truncates
-        break;
-    case 2:
-        rounded = std::ceil(value);
-        break;
-    case 3:
-        rounded = std::floor(value);
-        break;
+
+    const bool nan = magnitude > 0x7FF0000000000000ull;
+    if (invalid)
+        word = negative || nan ? 0x80000000u : 0x7FFFFFFFu;
+    if (fpscr) {
+        uint32_t status = *fpscr & ~(fi | fr);
+        if (invalid) {
+            if (nan && !(magnitude & 0x0008000000000000ull))
+                status = PpcFpscr::WriteBit(status, 7, true); // vxsnan
+            status = PpcFpscr::WriteBit(status, 23, true); // vxcvi
+        } else if (inexact) {
+            status = PpcFpscr::WriteBit(status, 6, true); // xx
+            status |= fi | (increment ? fr : 0u);
+        }
+        *fpscr = status;
     }
-    return PpcPackIntegerWordInline(static_cast<uint32_t>(PpcClampIntegerWordInline(rounded)),
-                                    std::signbit(value));
+    return PpcPackIntegerWordInline(word, negative);
 }
 
 // Bit-identical std::fma(float) without an FMA instruction: a float product is exact in double.
@@ -551,18 +574,6 @@ inline float PpcFusedMultiplyAddFloatViaDoubleInline(float a, float c, float b)
             return static_cast<float>(sum);
     }
     return std::fma(a, c, b);
-}
-
-// The same operands can be evaluated under different host flush modes.
-template <typename T>
-MKW_PPC_FORCE_INLINE T PpcFpModeOperandInline(T value)
-{
-#if defined(__x86_64__)
-    __asm__ __volatile__("" : "+v"(value));
-#elif defined(__aarch64__)
-    __asm__ __volatile__("" : "+w"(value));
-#endif
-    return value;
 }
 
 // On v2, std::fma is a CRT call that is ~12x slower in software without hardware FMA (THP decode).
@@ -614,19 +625,6 @@ MKW_PPC_FORCE_INLINE float PpcResolveNanLaneInline(float result, float a, float 
     return result;
 }
 
-template <bool Subtract>
-inline float PpcAccuratePsMaddLaneNoNiInline(float a, float c, float b)
-{
-    const float result = PpcFusedMultiplyAddFloatInline(a, c, PpcPsMaddLaneAddendInline<Subtract>(b));
-    return PpcResolveNanLaneInline(result, a, b, c);
-}
-
-template <bool Subtract>
-inline float PpcAccuratePsMaddLaneInline(float a, float c, float b)
-{
-    return PpcFlushSingleForNiInline(PpcAccuratePsMaddLaneNoNiInline<Subtract>(a, c, b));
-}
-
 MKW_PPC_COLD_LEAF inline double PpcArithmeticNanResult(double a, double b, double c = 0.0)
 {
     // Resolve the original operands before rounding or negating the NaN.
@@ -645,9 +643,23 @@ inline double PpcBinaryResultInline(double result, double a, double b)
     return result;
 }
 
-inline double PpcFaddInline(double a, double b) { return PpcBinaryResultInline(a + b, a, b); }
-inline double PpcFsubInline(double a, double b) { return PpcBinaryResultInline(a - b, a, b); }
-inline double PpcFdivInline(double a, double b) { return PpcBinaryResultInline(a / b, a, b); }
+inline double PpcFaddInline(double a, double b)
+{
+    a = PpcFpModeOperandInline(a);
+    return PpcBinaryResultInline(a + b, a, b);
+}
+
+inline double PpcFsubInline(double a, double b)
+{
+    a = PpcFpModeOperandInline(a);
+    return PpcBinaryResultInline(a - b, a, b);
+}
+
+inline double PpcFdivInline(double a, double b)
+{
+    a = PpcFpModeOperandInline(a);
+    return PpcBinaryResultInline(a / b, a, b);
+}
 
 MKW_PPC_COLD_PRESERVE inline double PpcFmulExceptional(double a, double c, double result)
 {
@@ -691,6 +703,7 @@ inline double PpcAccurateSingleMaddIntermediateInline(double a, double c, double
     // Recover the direction of that discarded error for those tie cases.
     const double roundedC = SingleMultiplier ? c : PpcForce25BitInline(c);
     const double signedB = Subtract ? -b : b;
+    a = PpcFpModeOperandInline(a);
     double result = std::fma(a, roundedC, signedB);
     const uint64_t resultBits = PpcBitCastToU64Inline(result);
     constexpr uint64_t kDiscardedMask = 0x000000001FFFFFFFULL;
@@ -775,9 +788,11 @@ inline bool PpcSingleResultNeedsGenericInline(float result)
 template <bool CheckMin = true, typename Op>
 inline double PpcSingleArithmeticInline(double a, double b, float as, float bs, Op op)
 {
-    const float result = op(as, bs);
-    if (PpcSingleResultNeedsGenericInline<CheckMin>(result)) [[unlikely]]
-        return static_cast<double>(PpcForceSingleValueSlowInline(PpcBinaryResultInline(op(a, b), a, b)));
+    const float result = op(PpcFpModeOperandInline(as), bs);
+    if (PpcSingleResultNeedsGenericInline<CheckMin>(result)) [[unlikely]] {
+        const double wide = op(PpcFpModeOperandInline(a), b);
+        return static_cast<double>(PpcForceSingleValueSlowInline(PpcBinaryResultInline(wide, a, b)));
+    }
     return static_cast<double>(result);
 }
 
@@ -814,10 +829,12 @@ inline double PpcFmulsSingleMultiplierInline(double a, double c)
 template <bool Subtract, bool Negate>
 inline double PpcDoubleMaddInline(double a, double c, double b)
 {
+    a = PpcFpModeOperandInline(a);
     const double result = std::fma(a, c, Subtract ? -b : b);
-    if (std::isnan(result)) [[unlikely]]
+    if ((PpcBitCastToU64Inline(result) << 1) > 0xFFE0000000000000ull) [[unlikely]]
         return PpcArithmeticNanResult(a, b, c);
-    return Negate ? -result : result;
+    // a negated fma rounds before the final sign change.
+    return Negate ? -PpcFpModeOperandInline(result) : result;
 }
 
 inline double PpcFmaddInline(double a, double c, double b)
@@ -852,39 +869,81 @@ inline double PpcFmsubsInline(double a, double c, double b)
         PpcForceSingleValueInline(PpcAccurateSingleMaddIntermediateInline<true>(a, c, b)));
 }
 
+inline float PpcNegateNonNanInline(float result)
+{
+    return (PpcBitCastToU32Inline(result) << 1) > 0xFF000000u ? result : -result;
+}
+
 inline double PpcFnmaddsInline(double a, double c, double b)
 {
     const float result = PpcForceSingleValueInline(
         PpcAccurateSingleMaddIntermediateInline<false>(a, c, b));
-    return static_cast<double>(std::isnan(result) ? result : -result);
+    return static_cast<double>(PpcNegateNonNanInline(result));
 }
 
 inline double PpcFnmsubsInline(double a, double c, double b)
 {
     const float result = PpcForceSingleValueInline(
         PpcAccurateSingleMaddIntermediateInline<true>(a, c, b));
-    return static_cast<double>(std::isnan(result) ? result : -result);
+    return static_cast<double>(PpcNegateNonNanInline(result));
 }
 
-// resolve nan lanes in register order, including invalid operations with no nan input.
-MKW_PPC_COLD_LEAF inline PpcPairVec PpcResolveNanLanesInline(
+inline double PpcWidenLaneInline(float lane);
+
+enum class PpcPairOp { AddSub, Mul, Div, Madd, Msub };
+
+template <PpcPairOp Op>
+MKW_PPC_COLD_PRESERVE inline PpcPairVec PpcResolvePairLanesInline(
     PpcPairVec result, PpcPairVec a, PpcPairVec b, PpcPairVec c)
 {
+    const auto resolve = [](float lane, float x, float y, float z) {
+        // a result rounded up to flt_min can hide a tiny pre-round value from host ftz.
+        if constexpr (Op != PpcPairOp::AddSub) {
+            if (PpcNeedsNiRecheckInline(lane) && MkwHostNiActiveInline()) {
+                const double left = PpcWidenLaneInline(x);
+                const double right = PpcWidenLaneInline(y);
+                if constexpr (Op == PpcPairOp::Mul)
+                    return PpcForceSingleValueInline(left * right);
+                else if constexpr (Op == PpcPairOp::Div)
+                    return PpcForceSingleValueInline(left / right);
+                else
+                    return PpcForceSingleValueInline(
+                        PpcAccurateSingleMaddIntermediateInline<Op == PpcPairOp::Msub, true>(
+                            left, PpcWidenLaneInline(z), right));
+            }
+        }
+        return PpcResolveNanLaneInline(lane, x, y, z);
+    };
     return PpcMakePairInline(
-        PpcResolveNanLaneInline(PpcGetPs0Inline(result), PpcGetPs0Inline(a), PpcGetPs0Inline(b), PpcGetPs0Inline(c)),
-        PpcResolveNanLaneInline(PpcGetPs1Inline(result), PpcGetPs1Inline(a), PpcGetPs1Inline(b), PpcGetPs1Inline(c)));
+        resolve(PpcGetPs0Inline(result), PpcGetPs0Inline(a), PpcGetPs0Inline(b), PpcGetPs0Inline(c)),
+        resolve(PpcGetPs1Inline(result), PpcGetPs1Inline(a), PpcGetPs1Inline(b), PpcGetPs1Inline(c)));
 }
 
+template <PpcPairOp Op = PpcPairOp::AddSub>
 inline PpcPairVec PpcFinishPairInline(
     PpcPairVec result, PpcPairVec a, PpcPairVec b, PpcPairVec c = PpcSplatPairInline(0.0f))
 {
+    // sums and differences are exact multiples of the smallest single subnormal.
+    constexpr bool checkMin = Op != PpcPairOp::AddSub;
+    const auto minimum = PpcSplatPairInline(std::numeric_limits<float>::min());
 #if defined(__x86_64__)
-    const bool nan = (_mm_movemask_ps(_mm_cmpunord_ps(result, result)) & 3) != 0;
-#elif defined(__aarch64__)
-    const bool nan = vget_lane_u64(vreinterpret_u64_u32(vmvn_u32(vceq_f32(result, result))), 0) != 0;
+    __m128 special = _mm_cmpunord_ps(result, result);
+    if constexpr (checkMin) {
+#if defined(__AVX__)
+        special = _mm_cmp_ps(PpcAbsPairInline(result), minimum, _CMP_EQ_UQ);
+#else
+        special = _mm_or_ps(special, _mm_cmpeq_ps(PpcAbsPairInline(result), minimum));
 #endif
-    if (nan) [[unlikely]]
-        return PpcResolveNanLanesInline(result, a, b, c);
+    }
+    const bool slow = (_mm_movemask_ps(special) & 3) != 0;
+#elif defined(__aarch64__)
+    uint32x2_t special = vmvn_u32(vceq_f32(result, result));
+    if constexpr (checkMin)
+        special = vorr_u32(special, vceq_f32(PpcAbsPairInline(result), minimum));
+    const bool slow = vget_lane_u64(vreinterpret_u64_u32(special), 0) != 0;
+#endif
+    if (slow) [[unlikely]]
+        return PpcResolvePairLanesInline<Op>(result, a, b, c);
     return result;
 }
 
@@ -910,7 +969,7 @@ inline PpcPairVec PpcMulPairInline(PpcPairVec lhs, PpcPairVec rhs)
 #elif defined(__aarch64__)
     const PpcPairVec result = vmul_f32(PpcFpModeOperandInline(lhs), rhs);
 #endif
-    return PpcFinishPairInline(result, lhs, rhs);
+    return PpcFinishPairInline<PpcPairOp::Mul>(result, lhs, rhs);
 }
 
 inline double PPC_PsMulInline(double lhs, double rhs)
@@ -937,53 +996,35 @@ inline PpcPairVec PpcFusedPairAsmInline(PpcPairVec a, PpcPairVec multiplier, Ppc
     }
     return result;
 }
+#endif
 
 template <bool Subtract>
 inline PpcPairVec PpcFusedPairInline(PpcPairVec a, PpcPairVec c, PpcPairVec b)
 {
+#if defined(__x86_64__) && defined(__FMA__)
     const PpcPairVec result = PpcFusedPairAsmInline<Subtract>(a, c, b);
-    return PpcFinishPairInline(result, a, b, c);
-}
+#elif defined(__x86_64__)
+    const auto fused = [](float x, float z, float y) {
+        const float lane = PpcFusedMultiplyAddFloatInline(x, z, PpcPsMaddLaneAddendInline<Subtract>(y));
+        return PpcFlushSingleForNiInline(lane);
+    };
+    const PpcPairVec result = PpcMakePairInline(
+        fused(PpcGetPs0Inline(a), PpcGetPs0Inline(c), PpcGetPs0Inline(b)),
+        fused(PpcGetPs1Inline(a), PpcGetPs1Inline(c), PpcGetPs1Inline(b)));
+#elif defined(__aarch64__)
+    const PpcPairVec result = vfma_f32(Subtract ? vneg_f32(b) : b, PpcFpModeOperandInline(a), c);
 #endif
+    return PpcFinishPairInline<Subtract ? PpcPairOp::Msub : PpcPairOp::Madd>(result, a, b, c);
+}
 
 inline PpcPairVec PpcFmaddPairInline(PpcPairVec multiplicand, PpcPairVec multiplier, PpcPairVec addend)
 {
-#if defined(__x86_64__)
-#if defined(__FMA__)
     return PpcFusedPairInline<false>(multiplicand, multiplier, addend);
-#else
-    // x86-64-v2 has SSE4.2 but no FMA. Preserve the one rounding point per
-    // lane through the scalar C++ FMA rather than decomposing into mul+add.
-    const double a = PpcM128ToPsInline(multiplicand);
-    const double c = PpcM128ToPsInline(multiplier);
-    const double b = PpcM128ToPsInline(addend);
-    return PpcPsToM128Inline(PpcPackPairedInline(
-        PpcAccuratePsMaddLaneNoNiInline<false>(PpcGetPs0Inline(a), PpcGetPs0Inline(c), PpcGetPs0Inline(b)),
-        PpcAccuratePsMaddLaneNoNiInline<false>(PpcGetPs1Inline(a), PpcGetPs1Inline(c), PpcGetPs1Inline(b))));
-#endif
-#elif defined(__aarch64__)
-    const PpcPairVec result = vfma_f32(addend, PpcFpModeOperandInline(multiplicand), multiplier);
-    return PpcFinishPairInline(result, multiplicand, addend, multiplier);
-#endif
 }
 
 inline PpcPairVec PpcFmsubPairInline(PpcPairVec multiplicand, PpcPairVec multiplier, PpcPairVec subtractor)
 {
-#if defined(__x86_64__)
-#if defined(__FMA__)
     return PpcFusedPairInline<true>(multiplicand, multiplier, subtractor);
-#else
-    const double a = PpcM128ToPsInline(multiplicand);
-    const double c = PpcM128ToPsInline(multiplier);
-    const double b = PpcM128ToPsInline(subtractor);
-    return PpcPsToM128Inline(PpcPackPairedInline(
-        PpcAccuratePsMaddLaneNoNiInline<true>(PpcGetPs0Inline(a), PpcGetPs0Inline(c), PpcGetPs0Inline(b)),
-        PpcAccuratePsMaddLaneNoNiInline<true>(PpcGetPs1Inline(a), PpcGetPs1Inline(c), PpcGetPs1Inline(b))));
-#endif
-#elif defined(__aarch64__)
-    const PpcPairVec result = vfma_f32(vneg_f32(subtractor), PpcFpModeOperandInline(multiplicand), multiplier);
-    return PpcFinishPairInline(result, multiplicand, subtractor, multiplier);
-#endif
 }
 
 inline double PPC_PsMsubInline(double multiplicand, double multiplier, double subtractor)
@@ -1190,7 +1231,7 @@ inline PpcPairVec PpcDivPairInline(PpcPairVec lhs, PpcPairVec rhs)
 #elif defined(__aarch64__)
     const PpcPairVec result = vdiv_f32(PpcFpModeOperandInline(lhs), rhs);
 #endif
-    return PpcFinishPairInline(result, lhs, rhs);
+    return PpcFinishPairInline<PpcPairOp::Div>(result, lhs, rhs);
 }
 
 inline double PPC_PsAddInline(double aValue, double bValue)
@@ -1276,7 +1317,7 @@ inline double PPC_PsSum1Inline(double aValue, double bValue, double cValue)
 inline uint32_t PpcConvertToSingleFTZInline(uint64_t value)
 {
     const uint32_t exp = static_cast<uint32_t>((value >> 52) & 0x7FFu);
-    if (exp > 896u || (value & 0x7FFFFFFFFFFFFFFFULL) == 0)
+    if (exp > 896u)
     {
         return static_cast<uint32_t>(((value >> 32) & 0xC0000000ULL) |
                                      ((value >> 29) & 0x3FFFFFFFULL));
@@ -1426,7 +1467,7 @@ inline float PpcRoundedMaddInline(double a, double c, double b)
     const float result = PpcForceSingleValueInline(
         PpcAccurateSingleMaddIntermediateInline<Subtract, SingleMultiplier>(a, c, b));
     if constexpr (Negate)
-        return std::isnan(result) ? result : -result;
+        return PpcNegateNonNanInline(result);
     return result;
 }
 
@@ -1461,7 +1502,7 @@ inline float PpcMaddSingleInline(A a, C c, B b)
 #endif
     if (slow) [[unlikely]]
         return PpcMaddSingleSlow<Subtract, Negate>(a, c, b);
-    return Negate ? -result : result;
+    return Negate ? -PpcFpModeOperandInline(result) : result;
 }
 
 // Float shadow of an FPR the translator knows holds a single (CxxLinearCodeGenerator.KnownSingleFpr.cs).
@@ -1579,7 +1620,20 @@ extern "C" inline double PPC_Fsel(double control, double negative, double positi
 
 extern "C" inline double PPC_Fctiwz(double value)
 {
-    return PpcFctiwInline(value, 1u);
+    CpuContext* cpu = TryGetCpuContext();
+    const uint64_t magnitude = PpcBitCastToU64Inline(value) & 0x7FFFFFFFFFFFFFFFull;
+    if (cpu && magnitude < PpcBitCastToU64Inline(2147483648.0)) [[likely]] {
+        const auto word = static_cast<int32_t>(value);
+        // compare bits so host daz cannot hide a fractional input.
+        const bool inexact = magnitude != PpcBitCastToU64Inline(std::fabs(static_cast<double>(word)));
+        constexpr uint32_t xx = 1u << 25, fr = 1u << 18, fi = 1u << 17;
+        // the first inexact result also has to raise fx.
+        if (!inexact || (cpu->fpscr & xx)) [[likely]] {
+            cpu->fpscr = (cpu->fpscr & ~(fr | fi)) | (inexact ? fi : 0u);
+            return PpcPackIntegerWordInline(static_cast<uint32_t>(word), std::signbit(value));
+        }
+    }
+    return PpcFctiwInline(value, 1u, cpu ? &cpu->fpscr : nullptr);
 }
 
 extern "C" double PPC_Fmadd(double multiplicand, double multiplier, double addend);

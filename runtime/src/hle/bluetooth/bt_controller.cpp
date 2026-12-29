@@ -21,6 +21,7 @@ constexpr uint16_t kOgfVendor = 0x3F;
 constexpr uint8_t kEventInquiryComplete = 0x01;
 constexpr uint8_t kEventInquiryResult = 0x02;
 constexpr uint8_t kEventConnectionComplete = 0x03;
+constexpr uint8_t kEventConnectionRequest = 0x04;
 constexpr uint8_t kEventDisconnectionComplete = 0x05;
 constexpr uint8_t kEventAuthenticationComplete = 0x06;
 constexpr uint8_t kEventRemoteNameComplete = 0x07;
@@ -47,6 +48,8 @@ constexpr uint8_t kStatusUnknownConnection = 0x02;
 constexpr uint8_t kStatusPageTimeout = 0x04;
 constexpr uint8_t kStatusAuthenticationFailure = 0x05;
 constexpr uint8_t kStatusKeyMissing = 0x06;
+constexpr uint8_t kStatusConnectionTimeout = 0x08;
+constexpr uint8_t kStatusConnectionAlreadyExists = 0x0B;
 constexpr uint8_t kStatusCommandDisallowed = 0x0C;
 constexpr uint8_t kStatusUnsupportedFeature = 0x11;
 constexpr uint8_t kStatusInvalidParameters = 0x12;
@@ -88,6 +91,30 @@ std::vector<uint8_t> Event(uint8_t code, const std::vector<uint8_t>& params) {
     event.push_back(static_cast<uint8_t>(params.size()));
     event.insert(event.end(), params.begin(), params.end());
     return event;
+}
+
+std::vector<uint8_t> ConnectionComplete(const BdAddr& addr, uint8_t status, uint16_t handle = 0) {
+    std::vector<uint8_t> body = {status};
+    PutLe16(body, handle);
+    PutAddr(body, addr);
+    body.insert(body.end(), {0x01, 0x00});
+    return Event(kEventConnectionComplete, body);
+}
+
+void DiscardConnectionRequest(std::deque<std::vector<uint8_t>>& events, const BdAddr& addr) {
+    // a page can cross the remote's own connection request
+    std::erase_if(events, [&](const auto& event) {
+        return event[0] == kEventConnectionRequest && ReadAddr(&event[2]) == addr;
+    });
+}
+
+std::vector<uint8_t> RemoteNameComplete(const BdAddr& addr, const char* name) {
+    std::vector<uint8_t> body = {static_cast<uint8_t>(name ? kStatusSuccess : kStatusPageTimeout)};
+    PutAddr(body, addr);
+    std::array<char, 248> field{};
+    if (name) std::strncpy(field.data(), name, field.size() - 1);
+    body.insert(body.end(), field.begin(), field.end());
+    return Event(kEventRemoteNameComplete, body);
 }
 
 std::array<uint8_t, 16> SlotLinkKey(size_t slot) {
@@ -275,6 +302,18 @@ void Controller::ExecuteCommand(const uint8_t* packet, size_t size, uint64_t now
 
 void Controller::HandleLinkControl(uint16_t opcode, const uint8_t* p, size_t n, uint64_t nowUs) {
     const auto handleSlot = [&](size_t offset) { return n >= offset + 2 ? SlotForHandle(Le16(p + offset)) : -1; };
+    const auto pendingPage = [&](const BdAddr& addr) {
+        return std::find_if(m_pending.begin(), m_pending.end(), [&](const PendingEvent& pending) {
+            return pending.event[0] == kEventConnectionComplete && ReadAddr(&pending.event[5]) == addr;
+        });
+    };
+    const auto completeConnection = [&](size_t slot, const BdAddr& addr, uint8_t role) {
+        // a crossed page must not time out against the newly established link
+        if (auto it = pendingPage(addr); it != m_pending.end()) m_pending.erase(it);
+        DiscardConnectionRequest(m_events, addr);
+        m_linkPolicy[slot] = {m_defaultPolicy, role};
+        QueueEvent(ConnectionComplete(addr, kStatusSuccess, ConnectionHandle(slot)));
+    };
     switch (opcode & 0x3FF) {
     case 0x0001: { // Inquiry
         if (n < 5) break;
@@ -304,20 +343,20 @@ void Controller::HandleLinkControl(uint16_t opcode, const uint8_t* p, size_t n, 
     case 0x0005: { // Create Connection
         if (n < 6) break;
         const BdAddr addr = ReadAddr(p);
-        CommandStatus(opcode, kStatusSuccess);
         const int slot = SlotForAddress(addr);
+        if (slot >= 0 && m_links[slot]->BasebandState() == RemoteLink::Baseband::Connected) {
+            CommandStatus(opcode, kStatusConnectionAlreadyExists);
+            return;
+        }
+        if (pendingPage(addr) != m_pending.end()) {
+            CommandStatus(opcode, kStatusCommandDisallowed);
+            return;
+        }
+        CommandStatus(opcode, kStatusSuccess);
         if (slot >= 0 && m_links[slot]->OnPaged(nowUs)) {
-            m_linkPolicy[slot] = {m_defaultPolicy};
-            std::vector<uint8_t> body = {kStatusSuccess};
-            PutLe16(body, ConnectionHandle(slot));
-            PutAddr(body, addr);
-            body.insert(body.end(), {0x01, 0x00});
-            QueueEvent(Event(kEventConnectionComplete, body));
+            completeConnection(slot, addr, 0);
         } else {
-            std::vector<uint8_t> body = {kStatusPageTimeout, 0x00, 0x00};
-            PutAddr(body, addr);
-            body.insert(body.end(), {0x01, 0x00});
-            m_pending.push_back({nowUs + PageTimeoutUs(), Event(kEventConnectionComplete, body)});
+            m_pending.push_back({nowUs + PageTimeoutUs(), ConnectionComplete(addr, kStatusPageTimeout)});
         }
         return;
     }
@@ -335,9 +374,7 @@ void Controller::HandleLinkControl(uint16_t opcode, const uint8_t* p, size_t n, 
     case 0x0008: { // Create Connection Cancel
         if (n < 6) break;
         const BdAddr addr = ReadAddr(p);
-        auto it = std::find_if(m_pending.begin(), m_pending.end(), [&](const PendingEvent& e) {
-            return e.event[0] == kEventConnectionComplete && ReadAddr(&e.event[5]) == addr;
-        });
+        auto it = pendingPage(addr);
         std::vector<uint8_t> body = {static_cast<uint8_t>(it == m_pending.end() ? kStatusUnknownConnection
                                                                                       : kStatusSuccess)};
         PutAddr(body, addr);
@@ -364,20 +401,20 @@ void Controller::HandleLinkControl(uint16_t opcode, const uint8_t* p, size_t n, 
             return;
         }
         CommandStatus(opcode, kStatusSuccess);
+        if (!m_host.IsAttached(slot)) {
+            m_links[slot]->OnDisconnected(false, nowUs);
+            QueueEvent(ConnectionComplete(addr, kStatusConnectionTimeout));
+            return;
+        }
         if (role == 0x00) {
             std::vector<uint8_t> change = {kStatusSuccess};
             PutAddr(change, addr);
             change.push_back(0x00);
             QueueEvent(Event(kEventRoleChange, change));
         }
-        std::vector<uint8_t> body = {kStatusSuccess};
-        PutLe16(body, ConnectionHandle(slot));
-        PutAddr(body, addr);
-        body.insert(body.end(), {0x01, 0x00});
-        QueueEvent(Event(kEventConnectionComplete, body));
+        completeConnection(slot, addr, role);
         m_completedPackets[slot] = 0;
         m_reassembly[slot] = {};
-        m_linkPolicy[slot] = {m_defaultPolicy, role};
         m_links[slot]->OnAccepted();
         return;
     }
@@ -390,10 +427,7 @@ void Controller::HandleLinkControl(uint16_t opcode, const uint8_t* p, size_t n, 
             return;
         }
         CommandStatus(opcode, kStatusSuccess);
-        std::vector<uint8_t> body = {p[6], 0x00, 0x00};
-        PutAddr(body, addr);
-        body.insert(body.end(), {0x01, 0x00});
-        QueueEvent(Event(kEventConnectionComplete, body));
+        QueueEvent(ConnectionComplete(addr, p[6]));
         m_links[slot]->OnRejected(p[6], nowUs);
         return;
     }
@@ -514,19 +548,10 @@ void Controller::HandleLinkControl(uint16_t opcode, const uint8_t* p, size_t n, 
         const BdAddr addr = ReadAddr(p);
         CommandStatus(opcode, kStatusSuccess);
         const int slot = SlotForAddress(addr);
-        const bool reachable = slot >= 0 && (m_links[slot]->BasebandState() == RemoteLink::Baseband::Connected ||
-                                             m_links[slot]->Discoverable());
-        std::vector<uint8_t> body = {static_cast<uint8_t>(reachable ? kStatusSuccess : kStatusPageTimeout)};
-        PutAddr(body, addr);
-        std::array<char, 248> name{};
-        if (reachable) {
-            std::strncpy(name.data(), m_host.DeviceName(slot), name.size() - 1);
-        }
-        body.insert(body.end(), name.begin(), name.end());
-        if (reachable) {
-            QueueEvent(Event(kEventRemoteNameComplete, body));
+        if (slot >= 0 && m_host.IsAttached(slot)) {
+            QueueEvent(RemoteNameComplete(addr, m_host.DeviceName(slot)));
         } else {
-            m_pending.push_back({nowUs + PageTimeoutUs(), Event(kEventRemoteNameComplete, body)});
+            m_pending.push_back({nowUs + PageTimeoutUs(), RemoteNameComplete(addr, nullptr)});
         }
         return;
     }
@@ -911,7 +936,7 @@ void Controller::ReceiveAcl(const uint8_t* packet, size_t size, uint64_t nowUs) 
         r.expected = length >= 2 ? static_cast<size_t>(Le16(data)) + 4 : 0;
     }
     if (r.expected != 0 && r.frame.size() >= r.expected) {
-        const std::vector<uint8_t> frame(r.frame.begin(), r.frame.begin() + static_cast<std::ptrdiff_t>(r.expected));
+        auto frame = std::move(r.frame);
         r = {};
         m_links[slot]->ReceiveL2cap(frame.data(), frame.size(), nowUs);
     }
@@ -919,13 +944,27 @@ void Controller::ReceiveAcl(const uint8_t* packet, size_t size, uint64_t nowUs) 
 
 void Controller::Tick(uint64_t nowUs) {
     if (!m_open) return;
-    for (size_t i = 0; i < m_pending.size();) {
-        if (nowUs >= m_pending[i].dueUs) {
-            QueueEvent(std::move(m_pending[i].event));
-            m_pending.erase(m_pending.begin() + static_cast<std::ptrdiff_t>(i));
-        } else {
-            ++i;
+    for (auto it = m_pending.begin(); it != m_pending.end();) {
+        // the remote can wake while the guest is still paging it
+        if (nowUs < it->dueUs) {
+            const bool page = it->event[0] == kEventConnectionComplete;
+            const BdAddr addr = ReadAddr(it->event.data() + (page ? 5 : 3));
+            const int slot = SlotForAddress(addr);
+            const bool answered = slot >= 0 && (page ? m_links[slot]->OnPaged(nowUs) : m_host.IsAttached(slot));
+            if (!answered) {
+                ++it;
+                continue;
+            }
+            if (page) {
+                DiscardConnectionRequest(m_events, addr);
+                m_linkPolicy[slot] = {m_defaultPolicy};
+                it->event = ConnectionComplete(addr, kStatusSuccess, ConnectionHandle(slot));
+            } else {
+                it->event = RemoteNameComplete(addr, m_host.DeviceName(slot));
+            }
         }
+        QueueEvent(std::move(it->event));
+        it = m_pending.erase(it);
     }
     TickInquiry(nowUs);
     for (auto& link : m_links) {

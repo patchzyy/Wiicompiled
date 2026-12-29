@@ -130,8 +130,21 @@ public class PpcRuntimeHelperTests
             (entry + 8,  0x7C600026u), // mfcr r3
             (entry + 12, 0x4E800020u)); // blr
         var record = new FunctionTranslator(image).Translate(entry, new TranslationOptions("RecordFpscr"));
+        var conversions = TranslatorCppTestHarness.CreateImage(
+            (entry,      0xFC801091u), // fmr. f4, f2
+            (entry + 4,  0x7C600026u), // mfcr r3
+            (entry + 8,  0xFC80201Du), // fctiw. f4, f4
+            (entry + 12, 0x7C800026u), // mfcr r4
+            (entry + 16, 0xFC80181Fu), // fctiwz. f4, f3
+            (entry + 20, 0x7CA00026u), // mfcr r5
+            (entry + 24, 0xFC00008Cu), // mtfsb0 0
+            (entry + 28, 0x10C02891u), // ps_mr. f6, f5
+            (entry + 32, 0x7CC00026u), // mfcr r6
+            (entry + 36, 0x4E800020u)); // blr
+        var convert = new FunctionTranslator(conversions).Translate(entry, new TranslationOptions("RecordConversions"));
         var harness = new StringBuilder();
         harness.AppendLine(record.CxxCode);
+        harness.AppendLine(convert.CxxCode);
         harness.AppendLine("#include <cmath>");
         harness.AppendLine("#include <cstdint>");
         harness.AppendLine("#include <cstring>");
@@ -178,6 +191,15 @@ public class PpcRuntimeHelperTests
                 if (cpu.cr != 0x48E41678u) return 14;
                 RecordFpscr(&cpu);
                 if (cpu.gpr[3] != 0x4EE41678u || cpu.fpscr != 0x61000084u) return 15;
+                PPC_Mtfsf(0xFFu, 0.0);
+                cpu.cr = 0x1F345678u;
+                cpu.fpr[2].d = 1.5;
+                cpu.fpr[3].d = 2147483648.0;
+                RecordConversions(&cpu);
+                if (cpu.gpr[3] != 0x10345678u) return 16;
+                if (cpu.gpr[4] != 0x18345678u) return 17;
+                if (cpu.gpr[5] != 0x1A345678u) return 18;
+                if (cpu.gpr[6] != 0x12345678u) return 19;
             """);
         harness.AppendLine("    std::cout << \"ok\";");
         harness.AppendLine("    return 0;");

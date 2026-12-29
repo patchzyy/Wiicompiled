@@ -6,7 +6,6 @@
 #include "runtime_log.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
@@ -27,6 +26,24 @@ std::mutex g_mutex;
 std::array<std::array<Binding, kControls.size()>, PAD_CHANMAX> g_bindings;
 bool g_anyBound = false;
 bool g_inputBlocked = false;
+
+constexpr uint8_t MixTrigger(uint8_t current, double value) {
+    const auto pressure = static_cast<uint8_t>(std::clamp(value, 0.0, 1.0) * 255.0 + 0.5);
+    return std::max(current, pressure);
+}
+
+static_assert(MixTrigger(0, 0.5) == 128);
+static_assert(MixTrigger(0, 0.75) == 191);
+static_assert(MixTrigger(196, 0.5) == 196);
+static_assert(MixTrigger(0, -0.25) == 0);
+static_assert(MixTrigger(0, 1.25) == 255);
+
+constexpr double AxisFraction(int16_t value) {
+    return value / (value < 0 ? 32768.0 : 32767.0);
+}
+
+static_assert(AxisFraction(-32768) == -1.0 && AxisFraction(32767) == 1.0);
+static_assert(AxisFraction(-16384) == -0.5 && AxisFraction(0) == 0.0);
 
 // Dolphin input names, mapped onto SDL. XInput-style names are exact; DInput
 // "Button <n>" indices follow the common PlayStation layout, which is what
@@ -88,7 +105,7 @@ double ReadInput(SDL_Gamepad* gamepad, const std::string& name) {
         return SDL_GetGamepadButton(gamepad, it->second) ? 1.0 : 0.0;
     }
     if (const auto it = AxisNames().find(name); it != AxisNames().end()) {
-        const double raw = SDL_GetGamepadAxis(gamepad, it->second.axis) / 32767.0;
+        const double raw = AxisFraction(SDL_GetGamepadAxis(gamepad, it->second.axis));
         return std::clamp(raw * it->second.sign, 0.0, 1.0);
     }
     // Fall back to this project's own positional names, so a binding written
@@ -140,7 +157,8 @@ float ReadNative(SDL_Gamepad* gamepad, uint32_t button) noexcept {
     if (PADIsAxisButton(button)) {
         const auto axis = static_cast<SDL_GamepadAxis>(PADAxisButtonAxis(button));
         const float sign = PADAxisButtonNegative(button) ? -1.f : 1.f;
-        return std::clamp(SDL_GetGamepadAxis(gamepad, axis) / 32767.f * sign, 0.f, 1.f);
+        const auto raw = static_cast<float>(AxisFraction(SDL_GetGamepadAxis(gamepad, axis)));
+        return std::clamp(raw * sign, 0.f, 1.f);
     }
     return button < SDL_GAMEPAD_BUTTON_COUNT && SDL_GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(button));
 }
@@ -206,11 +224,10 @@ void Apply(PADStatus* statuses) noexcept {
                 statuses[port].button |= info.padButton;
             }
             if (info.analog != 0) {
-                const double safe = std::isfinite(value) ? std::clamp(value, 0.0, 1.0) : 0.0;
-                const auto scaled = static_cast<uint8_t>(safe * 255.0);
                 uint8_t& target =
                     info.analog == 1 ? statuses[port].triggerLeft : statuses[port].triggerRight;
-                target = std::max(target, scaled);
+                // digital clicks supply full travel, analog bindings supply pressure alone.
+                target = MixTrigger(target, info.padButton != 0 ? static_cast<double>(binding.active) : value);
             }
         }
     }

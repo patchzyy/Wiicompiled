@@ -2,13 +2,18 @@
 
 #include "host_file.h"
 #include "nand_commit.h"
+#include "nand_settings.h"
 
 #include <algorithm>
 #include <map>
 #include <optional>
+#include <string_view>
 
 #ifdef _WIN32
 #include <fcntl.h>
+#elif defined(__linux__)
+#include <linux/fs.h>
+#include <sys/syscall.h>
 #endif
 
 enum NANDResult {
@@ -27,6 +32,7 @@ enum NANDResult {
     NAND_RESULT_NOTEMPTY = -13,
     NAND_RESULT_OPENFD = -14,
     NAND_RESULT_AUTHENTICATION = -15,
+    NAND_RESULT_MAXDEPTH = -16,
     NAND_RESULT_UNKNOWN = -64,
     NAND_RESULT_FATAL_ERROR = -128,
 };
@@ -41,6 +47,14 @@ enum NANDOpenFlag {
 };
 
 namespace NandFile {
+
+inline uint8_t SafeOpenStage(uint32_t access) {
+    return access == 1 ? 2 : 5;
+}
+
+inline uint8_t SafeCloseStage(uint32_t access) {
+    return access == 1 ? 7 : 9;
+}
 
 inline std::optional<uint8_t> SafeClosedFlag(uint8_t mark, uint8_t access) {
     if (mark == NAND_OPEN_FLAG_SAFE_OPEN && access >= 1 && access <= 3) return NAND_OPEN_FLAG_SAFE_CLOSED;
@@ -66,8 +80,128 @@ inline bool Includes(const std::filesystem::path& path, const std::filesystem::p
     return false;
 }
 
+inline void RenameNoReplace(const std::filesystem::path& from, const std::filesystem::path& to,
+                            std::error_code& error) {
+    error.clear();
+#ifdef _WIN32
+    if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH))
+        error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+#elif defined(__linux__)
+    if (syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) != 0)
+        error = std::error_code(errno, std::generic_category());
+#elif defined(__APPLE__)
+    if (renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) != 0)
+        error = std::error_code(errno, std::generic_category());
+#else
+    error = std::make_error_code(std::errc::operation_not_supported);
+#endif
+#ifndef _WIN32
+    // some filesystems have no exclusive rename.
+    if (error == std::errc::invalid_argument || error == std::errc::function_not_supported ||
+        error == std::errc::operation_not_supported || error == std::errc::not_supported) {
+        if (std::filesystem::exists(std::filesystem::symlink_status(to, error))) {
+            error = std::make_error_code(std::errc::file_exists);
+        } else {
+            std::filesystem::rename(from, to, error);
+        }
+    }
+#endif
+}
+
+// copy every file the target doesn't have yet, and return the first error.
+inline std::error_code CopyMissing(const std::filesystem::path& from, const std::filesystem::path& to) {
+    namespace fs = std::filesystem;
+    std::error_code first, ec;
+    fs::recursive_directory_iterator it(from, ec), end;
+    while (!ec && it != end) {
+        const auto target = to / it->path().lexically_relative(from);
+        std::error_code entry;
+        if (it->is_symlink(entry)) {
+            it.disable_recursion_pending();
+        } else if (it->is_directory(entry)) {
+            fs::create_directories(target, entry);
+        } else if (!entry && !fs::exists(target, entry) && !entry) {
+            // an interrupted copy must not look like a finished save.
+            auto partial = target;
+            partial += ".nandclone";
+            if (fs::copy_file(it->path(), partial, fs::copy_options::overwrite_existing, entry))
+                RenameNoReplace(partial, target, entry);
+            std::error_code ignored;
+            if (entry) fs::remove(partial, ignored);
+        }
+        if (entry && !first) first = entry;
+        it.increment(ec);
+    }
+    return first ? first : ec;
+}
+
+inline std::error_code PrepareRedirect(const std::filesystem::path& source,
+                                       std::filesystem::path target, bool clone) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (target.empty()) return std::make_error_code(std::errc::invalid_argument);
+    if (target.filename().empty()) target = target.parent_path();
+    // this file stays beside the save until every file is cloned, so the next launch can finish.
+    auto pending = target;
+    pending += ".clone-pending";
+    const bool exists = fs::exists(target, ec);
+    if (ec) return ec;
+    if (exists && !fs::is_directory(target, ec)) return ec ? ec : std::make_error_code(std::errc::not_a_directory);
+    if (exists && (!clone || !fs::exists(pending, ec))) return ec;
+    if (!clone || !fs::exists(source, ec)) {
+        if (!ec) fs::create_directories(target, ec);
+        return ec;
+    }
+    const auto resolvedSource = fs::canonical(source, ec);
+    if (ec) return ec;
+    const auto resolvedTarget = fs::weakly_canonical(target, ec);
+    if (ec) return ec;
+    if (!fs::is_directory(resolvedSource, ec) || Includes(resolvedSource, resolvedTarget))
+        return std::make_error_code(std::errc::invalid_argument);
+
+    fs::create_directories(resolvedTarget.parent_path(), ec);
+    if (ec) return ec;
+    const int marked = RuntimeHostFile::CreateExclusive(pending);
+    if (marked != 0 && marked != EEXIST) return std::error_code(marked, std::generic_category());
+    fs::create_directories(target, ec);
+    if (!ec) ec = CopyMissing(resolvedSource, target);
+    if (!ec) fs::remove(pending, ec);
+    return ec;
+}
+
 inline bool ValidCreatePermissions(uint32_t perm) {
     return (perm & 0x10) != 0; // owner read
+}
+
+inline bool ValidIsfsPath(std::string_view path) {
+    return !path.empty() && path.size() < 64 && path.front() == '/' && (path.size() == 1 || path.back() != '/');
+}
+
+inline int32_t CheckCreatePath(std::string_view path, bool directory) {
+    if (!ValidIsfsPath(path) || path == "/" ||
+        !std::all_of(path.begin(), path.end(), [](unsigned char ch) { return ch >= 0x20 && ch <= 0x7e; }))
+        return NAND_RESULT_INVALID;
+    if (directory && std::count(path.begin(), path.end(), '/') > 8) return NAND_RESULT_MAXDEPTH;
+    return NAND_RESULT_OK;
+}
+
+inline int32_t CreateEntry(const std::filesystem::path& path, bool directory) {
+    namespace fs = std::filesystem;
+    if (path.empty()) return NAND_RESULT_INVALID;
+    std::error_code ec;
+    if (!fs::is_directory(path.parent_path(), ec)) {
+        if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory)
+            return NAND_RESULT_UNKNOWN;
+        return NAND_RESULT_NOEXISTS;
+    }
+    if (fs::exists(path, ec)) return NAND_RESULT_EXISTS;
+    if (directory) {
+        if (fs::create_directory(path, ec)) return NAND_RESULT_OK;
+        return !ec || ec == std::errc::file_exists ? NAND_RESULT_EXISTS : NAND_RESULT_UNKNOWN;
+    }
+    const int result = RuntimeHostFile::CreateExclusive(path);
+    if (result == EEXIST) return NAND_RESULT_EXISTS;
+    return result == 0 ? NAND_RESULT_OK : NAND_RESULT_UNKNOWN;
 }
 
 inline bool Missing(int error) {

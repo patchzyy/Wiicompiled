@@ -57,6 +57,12 @@ void LogNandError(const char* func, const char* fmt, ...);
 inline bool NandValidAsyncCommand(uint32_t callback, uint32_t block) {
     return callback && block && Memory::Contains(block, 8);
 }
+inline void NandMarkClosed(uint32_t fileInfoPtr, uint8_t mark) {
+    if (mark == NAND_OPEN_FLAG_SAFE_CLOSED) {
+        Memory::Write8(fileInfoPtr + 0x89, NandFile::SafeCloseStage(Memory::Read8(fileInfoPtr + 0x88)));
+    }
+    Memory::Write8(fileInfoPtr + 0x8a, mark);
+}
 int32_t NandQueueCommandCallback(uint32_t callbackPtr, int32_t result, uint32_t commandBlock);
 void NandQueueIosCallback(uint32_t callbackPtr, int32_t result, uint32_t callbackArg);
 // Async close completion: runs once `commit` is done, with its result.
@@ -90,6 +96,7 @@ std::string CurrentNandDataDir();
 std::string NandWorkingDirectory();
 const std::filesystem::path& GetNandBasePath();
 std::filesystem::path TranslateNandPath(const char* wiiPath);
+int32_t NandCreateEntry(const char* path, bool directory);
 
 bool CreateDirectoryPath(const std::filesystem::path& path);
 bool PathExists(const std::filesystem::path& path);
@@ -135,9 +142,11 @@ enum ISFSResult {
     ISFS_MAXFILES = -107,
     ISFS_EFULL = -108,       // Filesystem full
     ISFS_MAXFD = -109,
+    ISFS_ENAMELEN = -110,
     ISFS_EFDOPEN = -111,
     ISFS_EIO = -114,
     ISFS_ENOTEMPTY = -115,
+    ISFS_EUNKNOWN = -117,
     ISFS_EBUSY = -118,
 };
 

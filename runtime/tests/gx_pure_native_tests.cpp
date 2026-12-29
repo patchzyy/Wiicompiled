@@ -203,6 +203,121 @@ protected:
     size_t began = 0;
 };
 
+TEST_F(GxPureNativeTest, ArrayStrideIsOneByteAndZeroKeepsTheBase) {
+    uint32_t base = 0, stride = 0;
+    for (const auto attr : {GX_POS_MTX_ARRAY, GX_NRM_MTX_ARRAY}) {
+        GX__SetArray(attr, kMatrix, 0x100);
+        EXPECT_TRUE(ApiVtxArray(attr, base, stride));
+        EXPECT_EQ(base, kMatrix);
+        EXPECT_EQ(stride, 0u);
+        GxWorker::Sync();
+        EXPECT_EQ(g_hleGxState.vtxArray[attr].base, kMatrix);
+        EXPECT_EQ(g_hleGxState.vtxArray[attr].stride, 0u);
+        GX__SetArray(attr, 0, 0);
+        EXPECT_FALSE(ApiVtxArray(attr, base, stride));
+    }
+}
+
+TEST_F(GxPureNativeTest, RecordedArrayKeepsTheSdkAddressUntilCpReplay) {
+    constexpr uint32_t address = kMatrix | 0x20000000u;
+    GxWorker::InlineScope scope;
+    GX__SetArray(GX_VA_NBT, address, 0x10c);
+    auto& normal = g_hleGxState.vtxArray[GX_VA_NRM];
+    EXPECT_EQ(CanonicalizeGxMainRamAddress(normal.base), 0x110000u);
+    EXPECT_EQ(normal.stride, 12u);
+
+    BeginDisplayListRecording(kMatrix, 64);
+    GX__SetArray(GX_VA_NBT, address, 0x10c);
+    EndDisplayListRecording();
+    const auto* list = TextureBindingTest::Pointer(kMatrix, 12);
+    EXPECT_EQ(list[0], 0x08);
+    EXPECT_EQ(list[1], 0xa1);
+    EXPECT_EQ(GxStream::ReadBE32(list + 2), 0x20110000u);
+    EXPECT_EQ(list[6], 0x08);
+    EXPECT_EQ(list[7], 0xb1);
+    EXPECT_EQ(GxStream::ReadBE32(list + 8), 0x10cu);
+    GX__SetArray(GX_VA_NRM, kMatrix + 64, 8);
+    for (size_t offset : {0, 6}) {
+        GxCpDecode::ApplyCpRegWrite(list[offset + 1], GxStream::ReadBE32(list + offset + 2));
+    }
+    EXPECT_EQ(CanonicalizeGxMainRamAddress(normal.base), 0x110000u);
+    EXPECT_EQ(normal.stride, 12u);
+}
+
+TEST_F(GxPureNativeTest, BeginUsesTheDrawOpcodeAndSixteenBitCount) {
+    GX__ClearVtxDesc();
+    GX__Begin_HLE(GX_TRIANGLES | 1u, GX_VTXFMT2, 0x10001);
+    GxWorker::Sync();
+    EXPECT_EQ(g_hleGxState.currentPrim, GX_TRIANGLES);
+    EXPECT_EQ(g_hleGxState.currentVtxFmt, GX_VTXFMT3);
+    EXPECT_EQ(g_hleGxState.vertsRemaining, 1u);
+    GX__End_HLE();
+
+    GxWorker::InlineScope scope;
+    BeginDisplayListRecording(kMatrix, 32);
+    GX__Begin_HLE(GX_TRIANGLES | 1u, GX_VTXFMT2, 0x10001);
+    EndDisplayListRecording();
+    EXPECT_EQ(Memory::Read8(kMatrix), 0x93);
+    EXPECT_EQ(Memory::Read16(kMatrix + 1), 1);
+    GX__Begin_HLE(GX_TRIANGLES | 1u, GX_VTXFMT2, 0x10000);
+    EXPECT_EQ(g_hleGxState.vertsRemaining, 0u);
+    EXPECT_FALSE(g_hleGxState.inBegin);
+    GX__End_HLE();
+}
+
+TEST_F(GxPureNativeTest, VertexDescriptorFieldsMatchTheSdkRegisterWidths) {
+    GX__ClearVtxDesc();
+    GX__SetVtxDesc(GX_VA_PNMTXIDX, GX_INDEX8);
+    GX__SetVtxDesc(GX_VA_NBT, GX_INDEX8);
+    Memory::Write32(kMatrix, GX_VA_TEX7MTXIDX);
+    Memory::Write32(kMatrix + 4, GX_INDEX16);
+    Memory::Write32(kMatrix + 8, GX_VA_TEX7);
+    Memory::Write32(kMatrix + 12, 6);
+    Memory::Write32(kMatrix + 16, GX_VA_NRM);
+    Memory::Write32(kMatrix + 20, 4);
+    Memory::Write32(kMatrix + 24, GX_VA_NULL);
+    GX__SetVtxDescv(kMatrix);
+    GX__GetVtxDescv(kMatrix);
+    EXPECT_EQ(Memory::Read32(kMatrix + GX_VA_PNMTXIDX * 8 + 4), GX_NONE);
+    EXPECT_EQ(Memory::Read32(kMatrix + GX_VA_TEX7MTXIDX * 8 + 4), GX_DIRECT);
+    EXPECT_EQ(Memory::Read32(kMatrix + GX_VA_TEX7 * 8 + 4), GX_INDEX8);
+    GX__GetVtxDesc(GX_VA_NBT, kMatrix);
+    EXPECT_EQ(Memory::Read32(kMatrix), GX_NONE);
+    GxWorker::Sync();
+    EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_NRM], GX_NONE);
+    EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_TEX7], GX_INDEX8);
+}
+
+TEST_F(GxPureNativeTest, VertexFormatsUsePackedFieldsAndSdkNormalFractions) {
+    GX__SetVtxAttrFmt(2, GX_VA_POS, 3, 11, 0x25);
+    GX__SetVtxAttrFmt(2, GX_VA_NBT, GX_NRM_NBT3, GX_U16, 8);
+    Memory::Write32(kMatrix, GX_VA_TEX4);
+    Memory::Write32(kMatrix + 4, 2);
+    Memory::Write32(kMatrix + 8, 9);
+    Memory::Write8(kMatrix + 12, 0xff);
+    Memory::Write32(kMatrix + 16, GX_VA_NULL);
+    GX__SetVtxAttrFmtv(2, kMatrix);
+    GX__GetVtxAttrFmtv(2, kMatrix);
+    EXPECT_EQ(Memory::Read32(kMatrix + 4), GX_POS_XYZ);
+    EXPECT_EQ(Memory::Read32(kMatrix + 8), GX_S16);
+    EXPECT_EQ(Memory::Read8(kMatrix + 12), 5);
+    EXPECT_EQ(Memory::Read32(kMatrix + 16 + 4), GX_NRM_NBT3);
+    EXPECT_EQ(Memory::Read8(kMatrix + 16 + 12), 0);
+    constexpr uint32_t tex4 = kMatrix + (GX_VA_TEX4 - GX_VA_POS) * 16;
+    EXPECT_EQ(Memory::Read32(tex4 + 4), GX_TEX_S);
+    EXPECT_EQ(Memory::Read32(tex4 + 8), GX_S8);
+    EXPECT_EQ(Memory::Read8(tex4 + 12), 31);
+    GX__GetVtxAttrFmt(2, GX_VA_NBT, kMatrix, kMatrix + 4, kMatrix + 8);
+    EXPECT_EQ(Memory::Read8(kMatrix + 8), 0);
+    GX__SetVtxAttrFmt(2, GX_VA_NRM, GX_NRM_XYZ, GX_S16, 0);
+    GX__GetVtxAttrFmt(2, GX_VA_NBT, kMatrix, kMatrix + 4, kMatrix + 8);
+    EXPECT_EQ(Memory::Read8(kMatrix + 8), 14);
+    GX__GetVtxAttrFmt(2, GX_POS_MTX_ARRAY, kMatrix, kMatrix + 4, kMatrix + 8);
+    EXPECT_EQ(Memory::Read32(kMatrix), 1u);
+    EXPECT_EQ(Memory::Read32(kMatrix + 4), 0u);
+    EXPECT_EQ(Memory::Read8(kMatrix + 8), 0);
+}
+
 TEST_F(GxPureNativeTest, RecordedLayoutAppliesOnlyOnReplay) {
     GxWorker::BeginInline();
     GX__ClearVtxDesc();
@@ -271,6 +386,127 @@ TEST_F(GxPureNativeTest, RecordedLayoutDoesNotOverwriteTheNextList) {
     EXPECT_EQ(Memory::Read32(kMatrix + 32), 0x12345678u);
 }
 
+TEST_F(GxPureNativeTest, ZeroStrideIndexedMatricesSnapshotTheBaseBeforeDeferral) {
+    ASSERT_TRUE(GxWorker::ShouldDefer());
+    GX__SetArray(GX_POS_MTX_ARRAY, kMatrix, 0);
+    GX__SetArray(GX_NRM_MTX_ARRAY, kMatrix + 64, 0);
+    GxWorker::Submit([] { GxCpDecode::ApplyCpRegWrite(0xac, kMatrix & 0x1fffffffu); });
+    Memory::WriteFloat32(kMatrix + 44, 13.f);
+    Memory::WriteFloat32(kMatrix + 64 + 32, 17.f);
+    GxWorker::SetBeforeNextRecord([] { Memory::WriteFloat32(kMatrix + 44, -1.f); });
+    GX__LoadPosMtxIndx(0xffff, GX_PNMTX1);
+    GxWorker::SetBeforeNextRecord([] { Memory::WriteFloat32(kMatrix + 64 + 32, -2.f); });
+    GX__LoadNrmMtxIndx3x3(0x1234, GX_PNMTX1);
+    GxWorker::SetBeforeNextRecord(nullptr);
+    GxWorker::Sync();
+    EXPECT_EQ(Memory::ReadFloat32(kMatrix + 44), -1.f);
+    EXPECT_EQ(Memory::ReadFloat32(kMatrix + 64 + 32), -2.f);
+    const auto bytes = capture_fifo();
+    ASSERT_EQ(bytes.size(), 53u + 41u);
+    decode_fifo(bytes);
+    EXPECT_EQ(gxState().pnMtx[1].pos.m2[3], 13.f);
+    EXPECT_EQ(gxState().pnMtx[1].nrm.m2[2], 17.f);
+}
+
+TEST_F(GxPureNativeTest, DeferredIndexedMatricesFollowQueuedCpRebindings) {
+    ASSERT_TRUE(GxWorker::ShouldDefer());
+    for (uint32_t oldBase : {kMatrix, 0u, 0x80f00000u}) {
+        GX__SetArray(GX_POS_MTX_ARRAY, oldBase, 0);
+        GX__SetArray(GX_NRM_MTX_ARRAY, oldBase, 0);
+        Memory::WriteFloat32(kMatrix + 128 + 48, 23.f);
+        Memory::WriteFloat32(kMatrix + 256 + 36, 31.f);
+        GxWorker::Submit([] {
+            GxCpDecode::ApplyCpRegWrite(0xac, kMatrix + 128);
+            GxCpDecode::ApplyCpRegWrite(0xbc, 48);
+            GxCpDecode::ApplyCpRegWrite(0xad, kMatrix + 256);
+            GxCpDecode::ApplyCpRegWrite(0xbd, 36);
+        });
+        GX__LoadPosMtxIndx(0x10001, GX_PNMTX1);
+        GX__LoadNrmMtxIndx3x3(0x10001, GX_PNMTX1);
+        GxWorker::Sync();
+        const auto bytes = capture_fifo();
+        ASSERT_EQ(bytes.size(), 53u + 41u);
+        reset_gx_state();
+        decode_fifo(bytes);
+        EXPECT_EQ(gxState().pnMtx[1].pos.m0[0], 23.f);
+        EXPECT_EQ(gxState().pnMtx[1].nrm.m0[0], 31.f);
+    }
+    GX__SetArray(GX_POS_MTX_ARRAY, 0, 0);
+    GX__SetArray(GX_NRM_MTX_ARRAY, 0, 0);
+}
+
+TEST_F(GxPureNativeTest, ImmediateNormalEndsAtLastUsedColumn) {
+    GxWorker::InlineScope scope;
+    const uint32_t src = 0x80000000u + static_cast<uint32_t>(TextureBindingTest::memory.size()) - 44;
+    Memory::WriteFloat32(src + 40, 19.f);
+    GX__LoadPosMtxImm(src, GX_PNMTX0);
+    GX__LoadNrmMtxImm(src, GX_PNMTX0);
+    const auto bytes = capture_fifo();
+    ASSERT_EQ(bytes.size(), 41u);
+    decode_fifo(bytes);
+    EXPECT_EQ(gxState().pnMtx[0].nrm.m2[2], 19.f);
+}
+
+TEST_F(GxPureNativeTest, RecordedIndexedMatricesResolveArraysOnEachReplay) {
+    GxWorker::InlineScope scope;
+    BeginDisplayListRecording(kMatrix, 32);
+    GX__LoadPosMtxIndx(0x12345, GX_PNMTX2);
+    GX__LoadNrmMtxIndx3x3(0xabcd, GX_PNMTX2);
+    EndDisplayListRecording();
+    EXPECT_TRUE(capture_fifo().empty());
+    ASSERT_EQ(g_dlRecordState.count, 32u);
+    const auto* list = TextureBindingTest::Pointer(kMatrix, 32);
+    EXPECT_EQ(list[0], 0x20);
+    EXPECT_EQ(GxStream::ReadBE32(list + 1), 0x2345b018u);
+    EXPECT_EQ(list[5], 0x28);
+    EXPECT_EQ(GxStream::ReadBE32(list + 6), 0xabcd8412u);
+    for (uint32_t offset : {64u, 128u}) {
+        Memory::WriteFloat32(kMatrix + offset + 12, float(offset));
+        Memory::WriteFloat32(kMatrix + offset + 32, -float(offset));
+        const auto* source = TextureBindingTest::Pointer(kMatrix + offset, 48);
+        GXSetArray(GX_POS_MTX_ARRAY, source, 48, 0, false);
+        GXSetArray(GX_NRM_MTX_ARRAY, source, 36, 0, false);
+        decode_fifo(capture_fifo());
+        decode_fifo(std::vector<u8>(list, list + 32));
+        EXPECT_EQ(gxState().pnMtx[2].pos.m0[3], float(offset));
+        EXPECT_EQ(gxState().pnMtx[2].nrm.m2[2], -float(offset));
+    }
+}
+
+TEST_F(GxPureNativeTest, RecordedImmediateMatricesKeepTheirOriginalWords) {
+    GxWorker::InlineScope scope;
+    constexpr uint32_t src = kMatrix + 256;
+    for (uint32_t i = 0; i < 12; ++i) Memory::WriteFloat32(src + i * 4, float(i + 1));
+    BeginDisplayListRecording(kMatrix, 192);
+    GX__LoadPosMtxImm(src, GX_PNMTX1);
+    GX__LoadNrmMtxImm(src, GX_PNMTX1);
+    GX__LoadTexMtxImm(src, GX_TEXMTX0, GX_MTX2x4);
+    GX__LoadTexMtxImm(src, GX_PTTEXMTX0, GX_MTX3x4);
+    EndDisplayListRecording();
+    EXPECT_TRUE(capture_fifo().empty());
+    ASSERT_EQ(g_dlRecordState.count, 192u);
+    const auto* list = TextureBindingTest::Pointer(kMatrix, 192);
+    EXPECT_EQ(GxStream::ReadBE32(list + 1), 0x000b000cu);
+    EXPECT_EQ(GxStream::ReadBE32(list + 53 + 1), 0x00080409u);
+    EXPECT_EQ(GxStream::ReadBE32(list + 94 + 1), 0x00070078u);
+    EXPECT_EQ(GxStream::ReadBE32(list + 131 + 1), 0x000b0500u);
+    Memory::WriteFloat32(src + 40, -1.f);
+    decode_fifo(std::vector<u8>(list, list + 192));
+    EXPECT_EQ(gxState().pnMtx[1].pos.m2[3], 12.f);
+    EXPECT_EQ(gxState().pnMtx[1].nrm.m2[2], 11.f);
+}
+
+TEST_F(GxPureNativeTest, ProjectionVectorNormalizesOnlyTheType) {
+    for (float type : {-0.f, -2.f}) {
+        Memory::WriteFloat32(kMatrix, type);
+        for (uint32_t i = 1; i <= 6; ++i) Memory::WriteFloat32(kMatrix + i * 4, float(i));
+        GX__SetProjectionv(kMatrix);
+        GX__GetProjectionv(kMatrix + 32);
+        EXPECT_EQ(Memory::Read32(kMatrix + 32), type == 0.f ? 0u : 0x3f800000u);
+        for (uint32_t i = 1; i <= 6; ++i) EXPECT_EQ(Memory::ReadFloat32(kMatrix + 32 + i * 4), float(i));
+    }
+}
+
 TEST_F(GxPureNativeTest, ViewportGetterIncludesTheFieldOffset) {
     for (uint32_t field : {0u, 1u}) {
         GX__SetViewportJitter(6, 4, 640, 240, 0, 1, field);
@@ -281,6 +517,82 @@ TEST_F(GxPureNativeTest, ViewportGetterIncludesTheFieldOffset) {
     GX__SetViewport(6, 4, 640, 480, 0, 1);
     GX__GetViewportv(kMatrix);
     EXPECT_EQ(Memory::ReadFloat32(kMatrix + 4), 4.0f);
+}
+
+TEST_F(GxPureNativeTest, LightLoadsRecordTheSameXfPacketWithoutChangingLiveState) {
+    GxWorker::InlineScope scope;
+    const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
+    constexpr uint32_t light = kMatrix + 128;
+    for (uint32_t i = 0; i < 16; ++i) Memory::Write32(light + i * 4, 0x3f800000u + i);
+    Memory::Write32(light + 12, 0x12345678);
+    Memory::WriteFloat32(light + 52, -2.0f);
+    for (auto [mask, slot] : {std::pair{1u, 0u}, std::pair{0u, 7u}, std::pair{0x24u, 5u}, std::pair{0x401u, 2u}}) {
+        Memory::Write16(gd + 2, 0);
+        BeginDisplayListRecording(kMatrix, 96);
+        GX__LoadLightObjImm(light, mask);
+        EndDisplayListRecording();
+        EXPECT_EQ(Memory::Read16(gd + 2), 1u);
+        EXPECT_EQ(g_dlRecordState.count, 96u);
+        EXPECT_TRUE(capture_fifo().empty());
+        const auto* list = TextureBindingTest::Pointer(kMatrix, 96);
+        EXPECT_EQ(list[0], 0x10);
+        EXPECT_EQ(GxStream::ReadBE32(list + 1), 0x000f0600u + slot * 16);
+        for (uint32_t i = 0; i < 16; ++i) {
+            EXPECT_EQ(GxStream::ReadBE32(list + 5 + i * 4), i < 3 ? 0u : Memory::Read32(light + i * 4));
+        }
+        Memory::Write16(gd + 2, 0);
+        GX__LoadLightObjImm(light, mask);
+        EXPECT_EQ(Memory::Read16(gd + 2), 1u);
+        EXPECT_EQ(capture_fifo(), std::vector<uint8_t>(list, list + 69));
+        decode_fifo(std::vector<uint8_t>(list, list + 96));
+        EXPECT_FLOAT_EQ(gxState().lights[slot].dir[0], -2.0f);
+    }
+}
+
+TEST_F(GxPureNativeTest, ChannelColorsPreserveUntouchedComponentsAndIgnoreUnknownIds) {
+    const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
+    Memory::Write32(gd + 0x5fc, 0x80);
+    Memory::Write32(kMatrix, 0x12345678);
+    GX__SetChanAmbColor(GX_COLOR1A1, kMatrix);
+    GX__SetChanMatColor(GX_COLOR0A0, kMatrix);
+    Memory::Write32(kMatrix, 0xabcdef90);
+    GX__SetChanAmbColor(GX_COLOR1, kMatrix);
+    GX__SetChanMatColor(GX_ALPHA0, kMatrix);
+    GX__SetChanAmbColor(6, 0xdeadbeef);
+    GX__SetChanMatColor(0xffffffff, 0xdeadbeef);
+    EXPECT_EQ(Memory::Read32(gd + 0xac), 0xabcdef78u);
+    EXPECT_EQ(Memory::Read32(gd + 0xb0), 0x12345690u);
+    EXPECT_EQ(Memory::Read32(gd + 0x5fc), 0x680u);
+    GxWorker::Sync();
+    const auto bytes = capture_fifo();
+    ASSERT_EQ(bytes.size(), 36u);
+    EXPECT_EQ(GxStream::ReadBE32(bytes.data() + 23), 0xabcdef78u);
+    EXPECT_EQ(GxStream::ReadBE32(bytes.data() + 32), 0x12345690u);
+}
+
+TEST_F(GxPureNativeTest, ChannelControlMirrorsThePackedXfFieldsBeforeWorkerReplay) {
+    const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
+    Memory::Write32(gd + 0x254, 0x12345678);
+    Memory::Write32(gd + 0x5fc, 1);
+    GX__SetNumChans(10);
+    EXPECT_EQ(Memory::Read32(gd + 0x254), 0x12345628u);
+    GX__SetChanCtrl(GX_COLOR1A1, 1, GX_SRC_VTX, GX_SRC_REG, 0xa5, GX_DF_CLAMP, GX_AF_SPEC);
+    EXPECT_EQ(Memory::Read32(gd + 0xbc), 0x5256u);
+    EXPECT_EQ(Memory::Read32(gd + 0xc4), 0x5256u);
+    GX__SetChanCtrl(GX_ALPHA1, 2, GX_SRC_REG, GX_SRC_VTX, 0x12, GX_DF_SIGN, GX_AF_NONE);
+    EXPECT_EQ(Memory::Read32(gd + 0xbc), 0x5256u);
+    EXPECT_EQ(Memory::Read32(gd + 0xc4), 0x0c89u);
+    EXPECT_EQ(Memory::Read32(gd + 0x5fc), 0x0100a005u);
+    GxWorker::Sync();
+    const auto bytes = capture_fifo();
+    ASSERT_EQ(bytes.size(), 36u);
+    EXPECT_EQ(GxStream::ReadBE32(bytes.data() + 5), 2u);
+    EXPECT_EQ(GxStream::ReadBE32(bytes.data() + 14), 0x5256u);
+    EXPECT_EQ(GxStream::ReadBE32(bytes.data() + 23), 0x5256u);
+    EXPECT_EQ(GxStream::ReadBE32(bytes.data() + 32), 0x0c89u);
+    decode_fifo(bytes);
+    EXPECT_TRUE(gxState().colorChannelConfig[GX_COLOR1].lightingEnabled);
+    EXPECT_FALSE(gxState().colorChannelConfig[GX_ALPHA1].lightingEnabled);
 }
 
 TEST_F(GxPureNativeTest, FirstCallOfAFrameKeepsTheCallersSavedGprs) {
@@ -313,12 +625,142 @@ TEST_F(GxPureNativeTest, FirstFifoStoreOfAFrameKeepsTheCallersSavedGprs) {
     }
 }
 
+TEST_F(GxPureNativeTest, RecordedTevColorsPreserveSdkPacketOffsets) {
+    GxWorker::InlineScope scope;
+    const uint32_t flag = Memory::Read32(kGXDataPtrAddr) + 2;
+    Memory::Write32(kMatrix, 0x12345678);
+    Memory::Write32(kMatrix + 4, 0xfffffc00);
+    Memory::Write32(kMatrix + 8, 0x03fffffe);
+    BeginDisplayListRecording(kMatrix + 32, 64);
+    Memory::Write16(flag, 1);
+    GX__SetTevColor(GX_TEVPREV, kMatrix);
+    EXPECT_EQ(Memory::Read16(flag), 0);
+    Memory::Write16(flag, 1);
+    GX__SetTevColorS10(GX_TEVREG0, kMatrix + 4);
+    EXPECT_EQ(Memory::Read16(flag), 0);
+    Memory::Write16(flag, 1);
+    GX__SetTevKColor(GX_KCOLOR3, kMatrix);
+    EXPECT_EQ(Memory::Read16(flag), 0);
+    EndDisplayListRecording();
+
+    EXPECT_TRUE(capture_fifo().empty());
+    ASSERT_EQ(g_dlRecordState.count, 64u);
+    uint32_t pos = kMatrix + 32;
+    for (uint32_t word : {0xe0078012u, 0xe1034056u, 0xe1034056u, 0xe1034056u,
+                          0xe27fe7ffu, 0xe34003ffu, 0xe34003ffu, 0xe34003ffu,
+                          0xe6878012u, 0xe7834056u}) {
+        EXPECT_EQ(Memory::Read8(pos), 0x61);
+        EXPECT_EQ(Memory::Read32(pos + 1), word);
+        pos += 5;
+    }
+    const auto* list = TextureBindingTest::Pointer(kMatrix + 32, 64);
+    decode_fifo(std::vector<uint8_t>(list, list + 64));
+    EXPECT_FLOAT_EQ(gxState().colorRegs[GX_TEVPREV][0], 18.f / 255.f);
+    EXPECT_FLOAT_EQ(gxState().colorRegs[GX_TEVREG0][1], -1024.f / 255.f);
+    EXPECT_FLOAT_EQ(gxState().kcolors[GX_KCOLOR3][3], 120.f / 255.f);
+}
+
+TEST_F(GxPureNativeTest, IndirectMatrixSelectorsShareStorageOnBothFifos) {
+    GxWorker::InlineScope scope;
+    const uint32_t flag = Memory::Read32(kGXDataPtrAddr) + 2;
+    constexpr float matrix[] = {0.5f, -0.25f, 0.125f, -0.5f, 0.25f, -0.125f};
+    for (uint32_t i = 0; i < 6; ++i) Memory::WriteFloat32(kMatrix + i * 4, matrix[i]);
+    for (uint32_t slot = 0; slot < 3; ++slot) {
+        for (auto base : {GX_ITM_0, GX_ITM_S0, GX_ITM_T0}) {
+            SCOPED_TRACE(base + slot);
+            GX__SetIndTexMtx(base + slot, kMatrix, 0xfcu);
+            const auto fifo = capture_fifo();
+            ASSERT_EQ(fifo.size(), 15u);
+            BeginDisplayListRecording(kMatrix + 32, 32);
+            Memory::Write16(flag, 1);
+            GX__SetIndTexMtx(base + slot, kMatrix, 0xfcu);
+            EXPECT_EQ(Memory::Read16(flag), 0);
+            EndDisplayListRecording();
+            EXPECT_TRUE(capture_fifo().empty());
+            EXPECT_EQ(g_dlRecordState.count, 32u);
+            uint32_t offset = 0;
+            for (uint32_t word : {0x06700200u, 0x07c80700u, 0x083c0080u}) {
+                const uint32_t expected = word + ((3 * slot) << 24);
+                EXPECT_EQ(fifo[offset], 0x61);
+                EXPECT_EQ(GxStream::ReadBE32(fifo.data() + offset + 1), expected);
+                EXPECT_EQ(Memory::Read8(kMatrix + 32 + offset), 0x61);
+                EXPECT_EQ(Memory::Read32(kMatrix + 33 + offset), expected);
+                offset += 5;
+            }
+        }
+    }
+    for (uint32_t id : {0u, 4u, 8u, 13u}) {
+        GX__SetIndTexMtx(id, kMatrix, 0);
+        const auto fifo = capture_fifo();
+        ASSERT_EQ(fifo.size(), 15u);
+        EXPECT_EQ(fifo[1], 0x06);
+    }
+}
+
+TEST_F(GxPureNativeTest, RecordedIndirectStagesKeepDynamicMatrixModes) {
+    GxWorker::InlineScope scope;
+    const uint32_t flag = Memory::Read32(kGXDataPtrAddr) + 2;
+    const auto setStages = [] {
+        GX__SetTevIndirect(3, 5, GX_ITF_4, GX_ITB_ST, GX_ITM_T1, GX_ITW_128, GX_ITW_32, 2, 3, GX_ITBA_U);
+        GX__SetTevIndWarp(15, 2, 1, 1, GX_ITM_S0);
+        GX__SetTevDirect(3);
+    };
+    BeginDisplayListRecording(kMatrix, 32);
+    Memory::Write16(flag, 1);
+    setStages();
+    EXPECT_EQ(Memory::Read16(flag), 0);
+    EndDisplayListRecording();
+    EXPECT_TRUE(capture_fifo().empty());
+    ASSERT_EQ(g_dlRecordState.count, 32u);
+    uint32_t pos = kMatrix;
+    for (uint32_t word : {0x130c55b9u, 0x1f06ca72u, 0x13000000u}) {
+        EXPECT_EQ(Memory::Read8(pos), 0x61);
+        EXPECT_EQ(Memory::Read32(pos + 1), word);
+        pos += 5;
+    }
+    setStages();
+    const auto* list = TextureBindingTest::Pointer(kMatrix, 15);
+    EXPECT_EQ(capture_fifo(), std::vector<uint8_t>(list, list + 15));
+    decode_fifo(std::vector<uint8_t>(list, list + 15));
+    EXPECT_EQ(gxState().tevStages[3].indTexMtxId, GX_ITM_OFF);
+    EXPECT_EQ(gxState().tevStages[15].indTexMtxId, GX_ITM_S0);
+}
+
+TEST_F(GxPureNativeTest, TevClampUsesOnlyTheLowBit) {
+    GxWorker::InlineScope scope;
+    GX__SetTevColorOp(0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 2, GX_TEVPREV);
+    GX__SetTevAlphaOp(0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 2, GX_TEVPREV);
+    const auto fifo = capture_fifo();
+    ASSERT_EQ(fifo.size(), 10u);
+    EXPECT_EQ(GxStream::ReadBE32(fifo.data() + 1) & (1u << 19), 0u);
+    EXPECT_EQ(GxStream::ReadBE32(fifo.data() + 6) & (1u << 19), 0u);
+}
+
 // Copies, draws and lists publish r1, so audio and alarms keep running through their waits.
 TEST_F(GxPureNativeTest, OtherFrameBeginsKeepServicingGuestCallbacks) {
     CallDuringPreviousFrame(true, [] { EnsureAuroraFrameActive(); });
     EXPECT_TRUE(g_interrupted);
     EXPECT_TRUE(g_auroraFrameActive);
     EXPECT_FALSE(GuestWait::t_callbacksBlocked);
+}
+
+TEST_F(GxPureNativeTest, DrawDoneFlushesChannelStateBeforeTheInstalledHandler) {
+    const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
+    Memory::Write32(0x80003040u + 4u * 0x13u, 0x80006004u);
+    Memory::Write8(kGxDrawDoneFlagAddr, 1);
+    GX__SetNumChans(1);
+    EXPECT_NE(Memory::Read32(gd + 0x5fc), 0u);
+    bool handled = false;
+    g_onFinishDraw = [gd, &handled] {
+        EXPECT_EQ(Memory::Read32(gd + 0x5fc), 0u);
+        EXPECT_EQ(Memory::Read8(kGxDrawDoneFlagAddr), 0);
+        Memory::Write8(kGxDrawDoneFlagAddr, 1);
+        handled = true;
+    };
+    GX__DrawDone();
+    g_onFinishDraw = nullptr;
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(Memory::Read8(kGxDrawDoneFlagAddr), 1);
 }
 
 // a draw done handler can flip buffers, which ends the frame and starts the next one.

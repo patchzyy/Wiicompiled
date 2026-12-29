@@ -8,6 +8,8 @@ public readonly record struct RelRelocation(
     uint ModuleId, RelocationType Type, int Section, uint Offset, int SymbolSection, uint Addend)
 {
     internal uint? SdaBase { get; init; }
+    internal bool IsRsoTarget { get; init; }
+    internal bool IsDol => ModuleId == 0 && !IsRsoTarget;
 
     // rso patch offsets are file-relative, rel offsets are section-relative.
     internal uint ImageOffset(RelFile file) => file.IsRso ? Offset : file.Sections[Section].FileOffset + Offset;
@@ -189,7 +191,10 @@ public sealed class RelFile
         // older modules can put the import table after the relocation streams.
         var boundaries = _imports.Select(i => i.RelocationOffset)
             .Append(Word(0x28)).Append(FileSize).Distinct().Order().ToArray();
-        foreach (var import in _imports)
+        // oslink uses the first stream per id, starting with the dol and ending with itself.
+        var imports = _imports.DistinctBy(i => i.ModuleId)
+            .OrderBy(i => i.ModuleId == 0 ? 0 : i.ModuleId == Id ? 2 : 1);
+        foreach (var import in imports)
         {
             var end = boundaries[Array.BinarySearch(boundaries, import.RelocationOffset) + 1];
             var section = 0;
@@ -213,7 +218,7 @@ public sealed class RelFile
                 }
 
                 offset += delta;
-                if (type is RelocationType.R_PPC_NONE or RelocationType.R_RVL_NONE)
+                if (type is RelocationType.R_PPC_NONE or RelocationType.R_RVL_NONE or RelocationType.R_DOLPHIN_MRKREF)
                     continue;
                 if (section == 0 || offset + RelLinker.PatchWidth(type) > Sections[section].Size)
                     throw NotARel($"relocation outside section {section} at 0x{offset:X}");

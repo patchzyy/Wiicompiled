@@ -161,7 +161,7 @@ public sealed partial class CxxLinearCodeGenerator
                     // A resumed body may not have run that def. The checked MMIO load
                     // above still reads the runtime address, so it stays.
                     var single = isFloatStore && store.SizeBytes == 4 ? _nativeFprs?.Read(store.Source, paired: false) : null;
-                    if (!resumableBody && TryEmitKnownGpuFifoStore(store, single ?? srcExpr, isFloatStore, sb, pad, addresses.Constants))
+                    if (!resumableBody && TryEmitKnownGpuFifoStore(store, srcExpr, single, isFloatStore, sb, pad, addresses.Constants))
                     {
                         break;
                     }
@@ -279,7 +279,7 @@ public sealed partial class CxxLinearCodeGenerator
                 break;
             case IrResolvedPsqStore store:
                 {
-                    var value = ToPairedFloatExpression(store.Source, types, localPaired);
+                    var value = ToPsqStoreExpression(store.Source, store.W, types, localPaired);
                     var address = ToExpression(store.OriginalAddress, types);
                     var genericCall = IsGqrHoisted(store.I)
                         ? $"PPC_PsqStResolvedGqrInline<{store.W}u, {store.I}u>(ctx, {HoistedGqrName(store.I)}, {store.Range}, {store.RangeOffset}u, {address}, {value})"
@@ -519,7 +519,7 @@ public sealed partial class CxxLinearCodeGenerator
                         var fallbackPad = pad;
                         if (localFallthroughLr.HasValue)
                         {
-                            sb.AppendLine($"{pad}if (ctx->lr != 0x{localFallthroughLr.Value:X8}u) {{");
+                            sb.AppendLine($"{pad}if (({LrBranchTarget}) != 0x{localFallthroughLr.Value:X8}u) {{");
                             fallbackPad = IndentPad(indent + 1);
                         }
 
@@ -534,8 +534,8 @@ public sealed partial class CxxLinearCodeGenerator
                         else
                         {
                             EmitLocalLrContinuationDispatch(sb, fallbackPad, labelNames, localPaired, resumeLabelPairedStates);
-                            sb.AppendLine($"{fallbackPad}if (TranslatedFunctionRegistry::FindByAddressPtr(ctx->lr) != nullptr) {{");
-                            sb.AppendLine($"{fallbackPad}    InvokeIndirectCpu(ctx->lr, ctx);");
+                            sb.AppendLine($"{fallbackPad}if (TranslatedFunctionRegistry::FindByAddressPtr({LrBranchTarget}) != nullptr) {{");
+                            sb.AppendLine($"{fallbackPad}    InvokeIndirectCpu({LrBranchTarget}, ctx);");
                             sb.AppendLine($"{fallbackPad}}}");
                             sb.AppendLine($"{fallbackPad}return;");
                         }
@@ -625,7 +625,7 @@ public sealed partial class CxxLinearCodeGenerator
                 break;
             case IrIndirectCall icall:
                 {
-                    var indirectTarget = ToExpression(icall.Target, types);
+                    var indirectTarget = IndirectBranchTarget(icall.Target, types);
                     AppendFlush(sb, pad);
                     EmitIndirectDispatch(sb, pad, indirectTarget, jump: false);
                     AppendReload(sb, pad);
@@ -637,7 +637,7 @@ public sealed partial class CxxLinearCodeGenerator
                 break;
             case IrIndirectJump ijump:
                 {
-                    var jumpTarget = ToExpression(ijump.Target, types);
+                    var jumpTarget = IndirectBranchTarget(ijump.Target, types);
                     // Tail dispatch: the callee inherits authoritative context
                     // and this frame never observes registers again, so the
                     // locals must not be written back afterwards.
@@ -671,6 +671,15 @@ public sealed partial class CxxLinearCodeGenerator
                 }
                 break;
         }
+    }
+
+    // bclr and bcctr ignore the low two bits without changing the source register.
+    private const string LrBranchTarget = "ctx->lr & ~3u";
+
+    private static string IndirectBranchTarget(IrValue target, RepresentationEnvironment types)
+    {
+        var expression = ToExpression(target, types);
+        return target.Constant.HasValue ? expression : $"{expression} & ~3u";
     }
 
     private static void EmitIndirectDispatch(StringBuilder sb, string pad, string target, bool jump)
@@ -789,6 +798,7 @@ public sealed partial class CxxLinearCodeGenerator
     private static bool TryEmitKnownGpuFifoStore(
         IrStore store,
         string srcExpr,
+        string? single,
         bool isFloatStore,
         StringBuilder sb,
         string pad,
@@ -801,13 +811,17 @@ public sealed partial class CxxLinearCodeGenerator
 
         if (isFloatStore)
         {
+            // stfs narrows the register bits independently of the host rounding mode
+            var value = single is null
+                ? $"PpcBitCastToFloatInline(MemoryInline::ConvertPpcDoubleToSingleBits({srcExpr}))"
+                : single;
             if (_activeGpuFifoBurstSlot is { } floatSlot)
             {
-                EmitGpuFifoBurstSlotStore(sb, pad, floatSlot, srcExpr);
+                EmitGpuFifoBurstSlotStore(sb, pad, floatSlot, value);
                 return true;
             }
 
-            sb.AppendLine($"{pad}GX_HLE_FIFO_WriteFloat(static_cast<float>({srcExpr}));");
+            sb.AppendLine($"{pad}GX_HLE_FIFO_WriteFloat({value});");
             return true;
         }
 
@@ -850,7 +864,7 @@ public sealed partial class CxxLinearCodeGenerator
             return;
         }
 
-        sb.AppendLine($"{pad}switch (ctx->lr) {{");
+        sb.AppendLine($"{pad}switch ({LrBranchTarget}) {{");
         foreach (var (address, label) in localContinuations)
         {
             RecordEmittedLocalLabel(label);

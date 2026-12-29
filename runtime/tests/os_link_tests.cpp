@@ -96,6 +96,21 @@ const Image kWithImports = [] {
     return image;
 }();
 
+constexpr uint32_t kProvider = kRelHomes + 0x100;
+constexpr uint32_t kConsumer = kRelHomes + 0x700;
+constexpr uint32_t kCall = 0x48000001u | ((kProvider + 0x84 - (kConsumer + 0x80)) & 0x03FFFFFCu);
+constexpr uint32_t kConditional = 0x40820001u | ((kProvider + 0x88 - (kConsumer + 0x84)) & 0xFFFCu);
+const Image kConsumerImage = [] {
+    auto image = kWithImports;
+    BigEndian::Write32(image.data(), 17);
+    BigEndian::Write32(image.data() + 0x48, 0x120);
+    BigEndian::Write32(image.data() + 0x80, kCall);
+    BigEndian::Write32(image.data() + 0x84, kConditional);
+    BigEndian::Write32(image.data() + 0x90, kProvider + kBss + 4);
+    BigEndian::Write32(image.data() + 0x94, 0x81A18190u);
+    return image;
+}();
+
 using RsoBytes = std::array<uint8_t, 0xFC>;
 RsoBytes DiscRso(uint8_t fill) {
     RsoBytes raw{};
@@ -139,6 +154,7 @@ const RelModule kModules[] = {
     {9, kRelHomes + 0x100, kRelHomes + 0x100 + kBss, kRelHomes + 0x100 + kSize, kImages[1].data()},
     {11, kFixedHome, kFixedHome + kBss, kFixedHome + kSize, kImages[2].data()},
     {13, kRelHomes + 0x200, kRelHomes + 0x200 + kBss, kRelHomes + 0x200 + kSize, kWithImports.data()},
+    {17, kConsumer, kConsumer + kBss, kConsumer + kSize, kConsumerImage.data()},
     {ModuleId(kDiscA), kRsoHome, kRsoHome + kBss, kRsoHome + kSize, kImages[3].data(), sizeof(RsoBytes)},
     {ModuleId(kDiscB), kRsoHome + 0x100, kRsoHome + 0x100 + kBss, kRsoHome + 0x100 + kSize, kImages[3].data(), sizeof(RsoBytes)},
     {ModuleId(kCrossSection), kRsoHome + 0x200, kRsoHome + 0x200 + kBss, kRsoHome + 0x200 + kSize, kImages[3].data(), sizeof(RsoBytes)},
@@ -246,12 +262,135 @@ void TestLinkImports() {
                 "external relocation stream is not available");
         Require(Filled(bss, 0x20, 0) && Memory::Read8(bss + 0x20) == 0x77, "wrong guest bss clear");
         Require(OSUnlink_HLE(kHeapA) == 1, "unlink with imports failed");
-        Require(std::equal(kWithImports.begin(), kWithImports.begin() + kTableEnd, Host(kHeapA, kTableEnd)),
-                "unlink did not restore the original import header");
-        Require(Memory::Read32(kHeapA + 0xA4) == 0xB8 && Memory::Read32(kHeapA + 0xAC) == 0xC0 &&
-                Memory::Read32(kHeapA + 0xB4) == 0xC8, "import offsets not restored");
+        auto expected = kWithImports;
+        if (fixed) BigEndian::Write32(expected.data() + 0x2C, 8);
+        Require(std::equal(expected.begin(), expected.begin() + kTableEnd, Host(kHeapA, kTableEnd)),
+                "unlink did not restore the retained import header");
+        const uint32_t base = fixed ? kHeapA : 0;
+        Require(Memory::Read32(kHeapA + 0xA4) == 0xB8 && Memory::Read32(kHeapA + 0xAC) == base + 0xC0 &&
+                Memory::Read32(kHeapA + 0xB4) == base + 0xC8, "unlink should rebase only retained imports");
         Require(Filled(bss, 0x20, 0), "unlink modified reused relocation storage");
     }
+}
+
+void PutRecord(uint32_t pos, uint32_t word, uint32_t addend) {
+    Memory::Write32(kHeapA + pos, word);
+    Memory::Write32(kHeapA + pos + 4, addend);
+}
+
+void LoadConsumer() {
+    LoadFile(kHeapA, kConsumerImage);
+    Memory::Write32(kHeapA + 0x80, 0x48000001);
+    Memory::Write32(kHeapA + 0x84, 0x40820001);
+    Memory::Write32(kHeapA + 0x90, 0x12345678);
+    Memory::Write32(kHeapA + 0x94, 0);
+    PutRecord(0xA0, 9, 0xB8);
+    PutRecord(0xA8, 17, 0x120);
+    PutRecord(0xB0, 0, 0x128);
+    PutRecord(0xB8, 0x0000CA01, 0);
+    PutRecord(0xC0, 0x00000A01, 4);       // rel24 to code
+    PutRecord(0xC8, 0x0000CA02, 0);
+    PutRecord(0xD0, 0x00000103, 4);       // addr32 to bss
+    PutRecord(0xD8, 0x0002CC00, 0);       // mark reference still advances the offset
+    PutRecord(0xE0, 0x00020602, 0x8000);  // high adjusted and low halves
+    PutRecord(0xE8, 0x00020402, 0x8000);
+    PutRecord(0xF0, 0x0000CA03, 0);
+    PutRecord(0xF8, 0x0000C900, 0);
+    PutRecord(0x100, 0x00000101, 4);
+    PutRecord(0x108, 0x0000CA01, 0);
+    PutRecord(0x110, 0x00040B01, 8);       // rel14 to code
+    PutRecord(0x118, 0x0000CB00, 0);
+    PutRecord(0x120, 0x0000CB00, 0);
+    PutRecord(0x128, 0x0000CB00, 0);
+}
+
+void TestProviderLifetime() {
+    for (bool providerFirst : {false, true}) {
+        LoadConsumer();
+        LoadFile(kHeapB, kImages[1]);
+        const auto linkProvider = [] {
+            Require(OSLink_HLE(kHeapB, kHeapB + 0x800) == 1, "provider link failed");
+        };
+        if (providerFirst) linkProvider();
+        Require(OSLink_HLE(kHeapA, kHeapA + 0x120, 1) == 1, "consumer link failed");
+        Require(Memory::Read32(kConsumer + kBss) == 0, "initial link left a relocation in bss");
+        Memory::Write32(kConsumer + 0x9C, 0xAABBCCDD);
+        if (!providerFirst) {
+            Require(Memory::Read32(kConsumer + 0x80) == 0x48000001 &&
+                    Memory::Read32(kConsumer + 0x84) == 0x40820001 &&
+                    Memory::Read32(kConsumer + 0x90) == 0x12345678 &&
+                    Memory::Read32(kConsumer + 0x94) == 0, "absent provider was prelinked");
+            linkProvider();
+            Require(Memory::Read32(kConsumer + kBss) == kProvider + 0x84, "late bss relocation was lost");
+        }
+        Require(Memory::Read32(kConsumer + 0x80) == kCall &&
+                Memory::Read32(kConsumer + 0x84) == kConditional &&
+                Memory::Read32(kConsumer + 0x90) == kProvider + kBss + 4 &&
+                Memory::Read32(kConsumer + 0x94) == 0x81A18190u, "provider references were not resolved");
+        Memory::Write32(kConsumer + 0x80, kCall & ~1u);
+        Require(OSUnlink_HLE(kHeapB) == 1, "provider unlink failed");
+        Require(Memory::Read32(kConsumer + 0x80) == 0x48000018 &&
+                Memory::Read32(kConsumer + 0x84) == 0x40820001 &&
+                Memory::Read32(kConsumer + 0x90) == 0 && Memory::Read32(kConsumer + 0x94) == 0 &&
+                Memory::Read32(kConsumer + kBss) == 0, "unloaded provider is still referenced");
+        linkProvider();
+        Require(Memory::Read32(kConsumer + 0x80) == (kCall & ~1u) &&
+                Memory::Read32(kConsumer + 0x84) == kConditional &&
+                Memory::Read32(kConsumer + 0x90) == kProvider + kBss + 4 &&
+                Memory::Read32(kConsumer + 0x94) == 0x81A18190u &&
+                Memory::Read32(kConsumer + 0x9C) == 0xAABBCCDD, "provider reload damaged live consumer data");
+        std::fill_n(Host(kHeapA + 0x120, 0x20), 0x20, uint8_t{0x77});
+        OSUnlink_HLE(kHeapA);
+        Require(OSLink_HLE(kHeapA, kHeapA + 0x120, 1) == 1 && Memory::Read32(kConsumer + 0x80) == kCall,
+                "fixed relink read discarded streams");
+        OSUnlink_HLE(kHeapA);
+        OSUnlink_HLE(kHeapB);
+    }
+
+    LoadConsumer();
+    Memory::Write32(kHeapA + 0xD0, 0x000E0103);
+    RequireThrows([] { OSLink_HLE(kHeapA, kHeapA + 0x120, 1); }, "cross-section import patch was accepted");
+    Require(Memory::Read32(kHead) == 0 && Memory::Read32(kHeapA + 0xA4) == 0xB8,
+            "bad import partially linked the module");
+    LoadFile(kHeapB, kImages[1]);
+    OSLink_HLE(kHeapB, kHeapB + 0x800);
+    RequireThrows([] { OSLink_HLE(kHeapA, kHeapA + 0x120, 1); }, "bad import bypassed a loaded provider");
+    Require(Memory::Read32(kTail) == kHeapB && Memory::Read32(kHeapA + 0xA4) == 0xB8,
+            "bad import changed the provider list");
+    OSUnlink_HLE(kHeapB);
+}
+
+void TestDetachedImports() {
+    LoadFile(kHeapA, kWithImports);
+    LoadFile(kHeapB, kWithImports);
+    constexpr uint32_t delta = kHeapA - kHeapB;
+    Memory::Write32(kHeapB + 0x24, delta + 0xB8);
+    Memory::Write32(kHeapB + 0x28, delta + 0xA0);
+    Memory::Write32(kHeapA + 0xA0, 9);
+    Memory::Write32(kHeapA + 0xA4, delta + 0xB8);
+    Memory::Write32(kHeapA + 0xA8, 13);
+    Memory::Write32(kHeapA + 0xAC, delta + 0xC0);
+    Memory::Write32(kHeapA + 0xB0, 0);
+    Memory::Write32(kHeapA + 0xB4, delta + 0xC8);
+    Memory::Write32(kHeapA + 0xB8, 0x0000CB00);
+    for (int pass = 0; pass < 2; ++pass) {
+        Require(OSLink_HLE(kHeapB, kHeapB + 0x800, 1) == 1, "detached link failed");
+        Require(Memory::Read32(kHeapA + 0xA4) == kHeapA + 0xB8, "wrong detached stream address");
+        if (!pass) std::fill_n(Host(kHeapA + 0xA8, 16), 16, uint8_t{0x77});
+        Require(Filled(kHeapA + 0xA8, 16, 0x77), "relink touched discarded imports");
+        OSUnlink_HLE(kHeapB);
+        Require(Memory::Read32(kHeapB + 0x2C) == 8 && Memory::Read32(kHeapA + 0xA4) == delta + 0xB8 &&
+                Filled(kHeapA + 0xA8, 16, 0x77), "unlink revived discarded imports");
+    }
+
+    Memory::Write32(kHeapA + 0xA0, 13);
+    Require(OSLink_HLE(kHeapB, kHeapB + 0x800, 1) == 1, "self-only fixed link failed");
+    std::fill_n(Host(kHeapA, kSize), kSize, uint8_t{0x77});
+    OSUnlink_HLE(kHeapB);
+    Require(Memory::Read32(kHeapB + 0x2C) == 0 && OSLink_HLE(kHeapB, kHeapB + 0x800, 1) == 1,
+            "relink required a discarded file");
+    OSUnlink_HLE(kHeapB);
+    Require(Filled(kHeapA, kSize, 0x77), "empty import table touched the old file");
 }
 
 void TestLinkRequirements() {
@@ -376,6 +515,8 @@ int main() {
         Memory::Write32(kStringTable, 0x80400000u);
         TestLinkAndUnlink();
         TestLinkImports();
+        TestProviderLifetime();
+        TestDetachedImports();
         TestLinkRequirements();
         TestFixedAddress();
         TestUnknownModules();

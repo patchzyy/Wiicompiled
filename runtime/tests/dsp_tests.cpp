@@ -1,4 +1,5 @@
 #include "dsp/execute.h"
+#include "ax_dsp.h"
 #include "dsp_task.h"
 
 #include <array>
@@ -144,6 +145,35 @@ void BoundedDma() {
     Check(!c.Load(0xffcb) && !c.Load(0xffc9), "rejected dma clears length and busy");
 }
 
+void AramAddressing() {
+    struct AddressHost final : Host {
+        u32 read{}, written{};
+        u8 Read(u32 address) override { read = address; return 0x32; }
+        void Write(u32 address, u8) override { written = address; }
+        void Fault(const char* msg) override { Check(false, msg); }
+    } host;
+    Core c;
+    c.host = &host;
+    c.Store(0xffd1, 0x19); // pcm8
+    c.Store(0xffde, 1);
+    for (bool extraMemory : {true, false}) {
+        ConfigureAram(extraMemory);
+        const u32 expected = extraMemory ? 0x14000003u : 0x10000003u;
+        c.Store(0xffd8, 0x1400);
+        c.Store(0xffd9, 3);
+        Check(c.Load(0xffdd) == 0x32 && host.read == expected, "pcm read used the wrong mem2 size");
+
+        c.Store(0xffd8, 0x8200);
+        c.Store(0xffd9, 1);
+        c.Store(0xffd3, 0xabcd);
+        Check(host.written == expected, "raw word write used the wrong mem2 size");
+
+        c.Store(0xffd8, 0x0200);
+        c.Store(0xffd9, 3);
+        Check(c.Load(0xffd3) == 0x32 && host.read == 3, "mem1 wrap changed with mem2 size");
+    }
+}
+
 void SampleOutput() {
     TestHost host;
     auto& c = host.core;
@@ -171,5 +201,6 @@ int main() {
     Loops();
     Interrupts();
     BoundedDma();
+    AramAddressing();
     SampleOutput();
 }

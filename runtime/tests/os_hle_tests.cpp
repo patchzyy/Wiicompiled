@@ -18,6 +18,7 @@ constexpr uint32_t kContext = kBase + 0x6000;
 std::array<uint8_t, 0x10000> guest{};
 uint64_t ticks = 0;
 std::vector<uint32_t> fired;
+std::vector<uint32_t> resumed;
 uint32_t lastWake = 0;
 void (*onSleep)(CpuContext*) = nullptr;
 uint32_t dmaAddress = 0;
@@ -78,6 +79,7 @@ uint32_t TestSymbol(std::string_view name)
 #include "../src/hle/os/os_init.cpp"
 #include "../src/hle/os/os_interrupt.cpp"
 #include "../src/hle/os/os_message.cpp"
+#include "../src/hle/os/os_sleep.cpp"
 #include "../src/hle/os/os_time.cpp"
 
 Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::string_view reason)
@@ -110,22 +112,44 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t address, uint32_t size)
     dmaBytes = size;
 }
 extern "C" void OSWakeupThread_HLE(CpuContext* cpu) { lastWake = cpu->gpr[3]; }
-extern "C" void OSSleepThread_HLE(CpuContext* cpu)
+void OsHleInternal::InsertThreadIntoQueueByPriority(uint32_t queue, uint32_t thread, int32_t)
+{
+    Require(thread == kContext && !Memory::Read64(queue), "unexpected message waiter");
+    Memory::Write32(queue, thread);
+    Memory::Write32(queue + 4, thread);
+}
+extern "C" void SelectThread_HLE(CpuContext* cpu)
 {
     Require(onSleep && !OS_HLE_InterruptsEnabled(), "unexpected or unmasked message wait");
+    const uint32_t queue = Memory::Read32(kContext + kThreadQueueOffset);
+    Require(Memory::Read16(kContext + kThreadStateOffset) == kThreadStateWaiting &&
+            Memory::Read32(queue) == kContext, "message wait did not park the current thread");
+    auto resume = onSleep;
+    onSleep = nullptr;
+    cpu->gpr[3] = queue;
+    resume(cpu);
+    Memory::Write64(queue, 0);
+    Memory::Write32(kContext + kThreadQueueOffset, 0);
+    Memory::Write16(kContext + kThreadStateOffset, kThreadStateRunning);
+    Memory::Write32(kSchedulerReschedCounterAddr, 0);
+}
+extern "C" void OSSuspendThread_HLE(CpuContext* cpu)
+{
+    Require(onSleep && !OS_HLE_InterruptsEnabled(), "unexpected or unmasked tick sleep");
     auto resume = onSleep;
     onSleep = nullptr;
     resume(cpu);
 }
-extern "C" void OSSuspendThread_HLE(CpuContext*) { std::abort(); }
-extern "C" void OSResumeThread_HLE(CpuContext*) { std::abort(); }
-extern "C" void SelectThread_HLE(CpuContext*) { std::abort(); }
+extern "C" void OSResumeThread_HLE(CpuContext* cpu) { resumed.push_back(cpu->gpr[3]); }
 bool Fiber::GuestFiberManager::IsInitialized() { return true; }
+bool Fiber::GuestFiberManager::RegisterMainThreadAsFiber(uint32_t, CpuContext*) { std::abort(); }
+void Fiber::GuestFiberManager::SuspendGuestThread(uint32_t thread) { Require(thread == kContext, "wrong waiter"); }
 uint32_t Fiber::GuestFiberManager::GetCurrentGuestThread() { return kContext; }
 bool Fiber::GuestFiberManager::HasFiber(uint32_t) { return true; }
 bool Fiber::GuestFiberManager::IsTerminated(uint32_t) { return false; }
 void Fiber::GuestFiberManager::ResumeGuestThread(uint32_t) { std::abort(); }
 bool VI_HLE_IsAdvancingRetrace() { return false; }
+void VI_HLE_NoteGuestWait() {}
 void VI_HLE_PollRetrace(CpuContext*) {}
 void VI_HLE_WaitForNextRetracePoll() {}
 void Audio_HLE_PollDeferred() {}
@@ -151,6 +175,98 @@ void RuntimeCrash::WriteCrashArtifacts(std::string_view, std::string_view, const
 void RuntimeCrash::FatalMissingGuestTarget(uint32_t, CpuContext*) noexcept { std::abort(); }
 
 namespace {
+void TestInterruptMaskGroups()
+{
+    uint32_t pending = 0xffffffffu;
+    for (uint32_t remaining : {0x07ffffffu, 0x00ffffffu, 0x007fffffu, 0x000fffffu,
+                               0x0001ffffu, 0x00007fffu, 0x0000000fu}) {
+        pending = SetInterruptMask_HLE(pending, 0);
+        Require(pending == remaining, "interrupt mask skipped or merged device groups");
+    }
+    Require(SetInterruptMask_HLE(0x03004010u, 0xffffffffu) == 0x4010u &&
+            SetInterruptMask_HLE(0x4010u, 0xffffffffu) == 0, "sparse device mask lost pending bits");
+    Require(SetInterruptMask_HLE(pending, 0) == pending, "reserved interrupt bits were consumed");
+}
+
+void TestDeferredSchedulerNesting()
+{
+    for (uint32_t count : {0xffffffffu, 0xfffffffeu}) {
+        Memory::Write32(kSchedulerIdleFlagAddr, count);
+        OS_HLE_BeginDeferredGuestCallbacks();
+        OS_HLE_BeginDeferredGuestCallbacks();
+        Require(Memory::Read32(kSchedulerIdleFlagAddr) == count + 2u, "scheduler nesting did not wrap");
+        OS_HLE_EndDeferredGuestCallbacks();
+        OS_HLE_EndDeferredGuestCallbacks();
+        Require(Memory::Read32(kSchedulerIdleFlagAddr) == count, "nested callbacks lost scheduler count");
+
+        failGxCallback = true;
+        try {
+            OS_HLE_ProcessAlarmsDeferred(1);
+            throw std::runtime_error("callback failure swallowed");
+        } catch (const Memory::AccessViolation&) {
+            failGxCallback = false;
+        }
+        Require(Memory::Read32(kSchedulerIdleFlagAddr) == count, "callback failure changed scheduler count");
+    }
+    Memory::Write32(kSchedulerIdleFlagAddr, 0);
+}
+
+void TestPeriodicAlarmRange(CpuContext& cpu)
+{
+    constexpr uint32_t alarm = kAlarm + 0x140;
+    CpuContext call = cpu;
+    call.gpr[3] = alarm;
+    call.gpr[5] = 0x80000000u;
+    call.gpr[6] = 0;
+    call.gpr[7] = 0;
+    call.gpr[8] = 4;
+    call.gpr[9] = kHandler;
+    ticks = 1;
+    hasInsertAlarm = false;
+    OS__SetPeriodicAlarm(&call);
+    hasInsertAlarm = true;
+    Require(Memory::Read64(alarm + kAlarmFireTimeOffset) == 8,
+            "periodic alarm used unsigned division after elapsed ticks wrapped");
+    Memory::Write64(kAlarmQueueAddr, 0);
+    Memory::Write32(alarm, 0);
+}
+
+void TestOneShotAlarm(CpuContext& cpu)
+{
+    constexpr uint32_t first = kAlarm + 0xc0;
+    constexpr uint32_t later = kAlarm + 0x100;
+    constexpr uint32_t unmappedHandler = 0x90001000;
+    ticks = 10;
+    CpuContext call = cpu;
+    call.gpr[3] = later;
+    call.gpr[4] = 42;
+    call.gpr[5] = 1;
+    call.gpr[6] = kHandler;
+    call.gpr[7] = unmappedHandler;
+    OSSetAlarm_HLE(&call);
+    Require(Memory::Read32(later) == unmappedHandler &&
+            Memory::Read64(later + kAlarmFireTimeOffset) == ticks + 0x100000000ull + kHandler,
+            "alarm mistook the delay low word for a handler");
+
+    call.gpr[3] = first;
+    call.gpr[5] = 0;
+    call.gpr[6] = 1;
+    call.gpr[7] = kHandler;
+    OSSetAlarm_HLE(&call);
+    const int32_t level = OS__DisableInterrupts();
+    ++ticks;
+    OS_HLE_ProcessAlarms(1);
+    Require(fired.empty() && Memory::Read32(kAlarmQueueAddr) == first, "masked alarm ran during polling");
+    OS__RestoreInterrupts(level);
+    OS_HLE_ProcessAlarmsDeferred(1);
+    Require(fired == std::vector<uint32_t>{first} && !Memory::Read32(first) &&
+            Memory::Read32(first + kAlarmNextOffset) == later && !Memory::Read32(later + kAlarmPrevOffset) &&
+            Memory::Read32(kAlarmQueueAddr) == later, "expired alarm changed the wrong queue links");
+    Memory::Write64(kAlarmQueueAddr, 0);
+    Memory::Write32(later, 0);
+    fired.clear();
+}
+
 void TestIncompleteScheduler(CpuContext& cpu)
 {
     Memory::Write32(kOSRunningContextAddr, kContext);
@@ -347,6 +463,47 @@ void TestMessages(CpuContext& cpu)
         Require(call(send, 11, 1) && !onSleep && Memory::Read32(kBuffer) == 11, "blocking send lost its message");
     }
     Require(OS_HLE_InterruptsEnabled(), "queue operation lost interrupt level");
+}
+
+void TestSleepNesting(CpuContext& cpu)
+{
+    onSleep = [](CpuContext* other) { Require(other->gpr[3] == kQueue, "wrong sleep queue"); };
+    Memory::Write32(kSchedulerIdleFlagAddr, 1);
+    cpu.gpr[3] = kQueue;
+    OSSleepThread_HLE(&cpu);
+    Require(onSleep && !Memory::Read64(kQueue), "disabled scheduler parked a thread");
+    Memory::Write32(kSchedulerIdleFlagAddr, 0xffffffffu);
+    cpu.gpr[3] = kQueue;
+    OSSleepThread_HLE(&cpu);
+    Require(!onSleep && OS_HLE_InterruptsEnabled(), "negative scheduler nesting prevented sleep");
+    onSleep = [](CpuContext* other) {
+        Require(other->gpr[3] == kContext && SleepTimerIsPending(kContext), "tick sleep missed its timer");
+        CancelSleepTimer(kContext);
+        ClearOutstandingPark(kContext);
+    };
+    cpu.gpr[3] = 0;
+    cpu.gpr[4] = 1;
+    OS__SleepTicks_HLE(&cpu);
+    Require(!onSleep && OS_HLE_InterruptsEnabled(), "negative scheduler nesting prevented tick sleep");
+    Memory::Write32(kSchedulerIdleFlagAddr, 0);
+}
+
+void TestSleepTimers(CpuContext& cpu)
+{
+    using namespace std::chrono;
+    constexpr uint32_t late = kBase + 0xc400, first = kBase + 0xc800, second = kBase + 0xcc00;
+    for (uint32_t thread : {late, first, second}) {
+        Memory::Write16(thread + kThreadStateOffset, kThreadStateReady);
+        Memory::Write32(thread + kThreadSuspendOffset, 1);
+    }
+    const auto now = steady_clock::now();
+    gSleepTimers = {{late, now}, {first, now - seconds(1)}, {second, now - seconds(1)}};
+    Require(ProcessSleepTimers(&cpu) && resumed == std::vector<uint32_t>{first, second, late},
+            "overdue sleepers lost deadline or fifo order");
+    ScheduleSleepTimer(first, 0);
+    ScheduleSleepTimer(first, TimeBaseContract::kTicksPerSecond * 60);
+    Require(!ProcessSleepTimers(&cpu) && SleepTimerIsPending(first), "replaced sleep timer fired");
+    CancelSleepTimer(first);
 }
 
 void TestSystemTime(CpuContext& cpu)
@@ -589,10 +746,16 @@ int main()
             TestMissingSymbols();
             return 0;
         }
+        TestInterruptMaskGroups();
+        TestDeferredSchedulerNesting();
+        TestPeriodicAlarmRange(cpu);
+        TestOneShotAlarm(cpu);
         TestInterruptMasks(cpu);
         TestCache(cpu);
         TestPowerCallback(cpu);
         TestMessages(cpu);
+        TestSleepNesting(cpu);
+        TestSleepTimers(cpu);
         TestSystemTime(cpu);
         TestLoadContext();
         TestInterruptContext(cpu);

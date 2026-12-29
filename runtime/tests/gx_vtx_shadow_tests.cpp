@@ -626,6 +626,94 @@ uint32_t ListBytes(const Tracker& tracker, GXVtxFmt vf) {
     return bytes;
 }
 
+TEST_F(RuntimeVtxShadowTest, MetricsCommandLeavesTheNextLoadAtTheCommandBoundary) {
+    for (bool useBurst : {false, true}) {
+        reset_runtime();
+        Tracker tracker;
+        resync(tracker);
+        EXPECT_FALSE(tracker.CanStartListCall(0x44));
+        std::vector<u8> stream{0x44};
+        Append(stream, CpLoad(0x50, GX_INDEX8 << 9));
+        stream.push_back(0x48);
+        if (useBurst) {
+            burst(tracker, stream);
+        } else {
+            fifo_bytes(tracker, stream, 1);
+        }
+        EXPECT_TRUE(tracker.CanStartListCall(0x40));
+        EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+        EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_POS], GX_INDEX8);
+        EXPECT_EQ(capture_fifo(), (std::vector<u8>{0x48}));
+        expect_matches_worker(tracker);
+    }
+}
+
+TEST_F(RuntimeVtxShadowTest, EmptyDescriptorDrawHasNoPayloadBeforeNextCommand) {
+    Tracker tracker;
+    resync(tracker);
+    auto stream = CpLoad(0x50, 0);
+    Append(stream, CpLoad(0x60, 0));
+    Append(stream, {GX_TRIANGLES, 0, 3, 0x48});
+    Append(stream, CpLoad(0x50, GX_INDEX8 << 9));
+    burst(tracker, stream);
+    EXPECT_FALSE(g_hleGxState.inBegin);
+    EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+    EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_POS], GX_INDEX8);
+    EXPECT_EQ(capture_fifo(), (std::vector<u8>{0x48}));
+    expect_matches_worker(tracker);
+}
+
+TEST_F(RuntimeVtxShadowTest, AliasedLoadsReplaceMemoizedCanonicalValues) {
+    Tracker tracker;
+    resync(tracker);
+    const auto setOriginal = [&] {
+        burst(tracker, CpLoad(0x50, GX_DIRECT << 9));
+        burst(tracker, CpLoad(0x60, 0));
+        burst(tracker, CpLoad(0x77, 0));
+        burst(tracker, CpLoad(0x87, 0));
+        burst(tracker, CpLoad(0x97, 0));
+    };
+    setOriginal();
+    fifo_bytes(tracker, CpLoad(0x51, GX_INDEX16 << 9), 4);
+    fifo_bytes(tracker, CpLoad(0x6f, GX_INDEX8), 4);
+    fifo_bytes(tracker, CpLoad(0x7f, GX_F32 << 1), 4);
+    fifo_bytes(tracker, CpLoad(0x8f, GX_S16 << 1), 4);
+    fifo_bytes(tracker, CpLoad(0x9f, 17), 4);
+    expect_matches_worker(tracker);
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX16);
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_TEX0], GX_INDEX8);
+    EXPECT_EQ(tracker.VtxAttrFmts()[7][GX_VA_POS].type, GX_F32);
+    EXPECT_EQ(tracker.VtxAttrFmts()[7][GX_VA_TEX1].type, GX_S16);
+    EXPECT_EQ(tracker.VtxAttrFmts()[7][GX_VA_TEX4].frac, 17u);
+    setOriginal();
+    expect_matches_worker(tracker);
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_DIRECT);
+    EXPECT_EQ(tracker.VtxAttrFmts()[7][GX_VA_POS].type, GX_U8);
+}
+
+TEST_F(RuntimeVtxShadowTest, NumericVatFloatEncodingsKeepTheirFullWidthAndColorFormat) {
+    Tracker tracker;
+    resync(tracker);
+    burst(tracker, CpLoad(0x50, GX_DIRECT << 9));
+    burst(tracker, CpLoad(0x70, 1u | (5u << 1) | (6u << 10) | (GX_RGBA8 << 14) | (7u << 22)));
+    burst(tracker, CpLoad(0x80, (5u << 1) | (6u << 10) | (7u << 19) | (5u << 28)));
+    burst(tracker, CpLoad(0x90, 19u | (6u << 6) | (7u << 15) | (5u << 24)));
+    expect_matches_worker(tracker);
+    const auto& attrs = tracker.VtxAttrFmts()[0];
+    EXPECT_EQ(attrs[GX_VA_POS].type, GX_F32);
+    EXPECT_EQ(attrs[GX_VA_NRM].type, GX_F32);
+    EXPECT_EQ(attrs[GX_VA_CLR0].type, GX_RGBA8);
+    for (int tex = GX_VA_TEX0; tex <= GX_VA_TEX7; ++tex) EXPECT_EQ(attrs[tex].type, GX_F32);
+    EXPECT_EQ(attrs[GX_VA_TEX4].frac, 19u);
+    ASSERT_EQ(ListBytes(tracker, GX_VTXFMT0), 12u);
+    auto stream = ListDraw(GX_TRIANGLES, GX_VTXFMT0, 3, 12);
+    Append(stream, CpLoad(0x50, GX_INDEX16 << 9));
+    fifo_bytes(tracker, stream, 4);
+    EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+    EXPECT_EQ(g_hleGxState.vtxDesc[GX_VA_POS], GX_INDEX16);
+    expect_matches_worker(tracker);
+}
+
 TEST_F(RuntimeVtxShadowTest, ListDrawsAreFramedLikeTheWorker) {
     // For these layouts the FIFO parser sizes a raw draw's vertices as every display-list path
     // does, so parsing the list's bytes shows where each of its commands really starts. Every
@@ -741,6 +829,24 @@ std::vector<u8> CallDlPacket(uint32_t address, uint32_t size) {
     BigEndian::Write32(packet.data() + 1, address);
     BigEndian::Write32(packet.data() + 5, size);
     return packet;
+}
+
+TEST_F(RuntimeVtxShadowTest, MetricsDrawListTracksLiveBytesOnReplay) {
+    program(GX_VTXFMT0, {{GX_VA_POS, GX_DIRECT, {GX_POS_XYZ, GX_U8, 0}}});
+    Tracker tracker;
+    resync(tracker);
+    const uint32_t addr = PlaceList(0x500, {0x44, GX_TRIANGLES, 0, 0, 0, 0, 0, 0, 0, 0});
+    GxGuestWrite::NotifyWrite(addr, 10);
+    const auto call = [&] {
+        tracker.CallGuestDisplayList(addr, 10);
+        GX__CallDisplayList(addr, 10);
+        expect_matches_worker(tracker);
+    };
+    call();
+    // the interpreter sees this edit even without a write notification.
+    PlaceList(0x504, CpLoad(0x50, GX_INDEX8 << 9));
+    call();
+    EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX8);
 }
 
 TEST_F(RuntimeVtxShadowTest, GatherPipeListCallsAreCheckedLikeDirectCalls) {

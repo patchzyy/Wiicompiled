@@ -66,12 +66,13 @@ public class SharedLrContinuationCodeGenTests
             new FunctionAbiClassification("shared_lr_continuation", ValueRepresentation.Void), types,
             lrContinuationCallTargets: new HashSet<uint> { 0x81800000u });
 
-        Assert.Equal(1, code.Split("switch (ctx->lr)").Length - 1);
+        Assert.Equal(1, code.Split("switch (ctx->lr & ~3u)").Length - 1);
         Assert.Equal(callCount, code.Split("goto lr_continuation_dispatch;").Length - 1);
-        Assert.Equal(callCount, code.Split("if (ctx->lr != ").Length - 1);
+        Assert.Equal(callCount, code.Split("if ((ctx->lr & ~3u) != ").Length - 1);
         Assert.Contains("case 0x80001100u:", code);
         Assert.Contains("goto loc_80001100;", code);
-        Assert.Contains("InvokeIndirectCpu(ctx->lr, ctx);", code);
+        Assert.Contains("TranslatedFunctionRegistry::FindByAddressPtr(ctx->lr & ~3u)", code);
+        Assert.Contains("InvokeIndirectCpu(ctx->lr & ~3u, ctx);", code);
         var sharedLabel = code.IndexOf("lr_continuation_dispatch:", StringComparison.Ordinal);
         Assert.True(code.IndexOf("r3 = 8;", StringComparison.Ordinal) < sharedLabel);
         Assert.True(code.IndexOf("case 0x80001100u:", StringComparison.Ordinal) > sharedLabel);

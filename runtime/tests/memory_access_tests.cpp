@@ -31,14 +31,23 @@ void ShowRuntimeFatalPopup(std::string_view, std::string_view) noexcept { std::a
 const char* MissingGuestSymbolName(uint32_t) { return nullptr; }
 
 static uint32_t gpioWord;
+static std::array<uint32_t, 2> viWords;
+static uint32_t* RegisterWord(uint32_t address) {
+    if (address == kHollywoodGpioBOut) return &gpioWord;
+    if (address == kViDisplayControlWord) return &viWords[0];
+    if (address == kViDisplayControlWord + 4) return &viWords[1];
+    return nullptr;
+}
 bool HollywoodGpio_Read32(uint32_t address, uint32_t& value) {
-    if (address != kHollywoodGpioBOut) return false;
-    value = gpioWord;
+    const auto* word = RegisterWord(address);
+    if (!word) return false;
+    value = *word;
     return true;
 }
 bool HollywoodGpio_Write32(uint32_t address, uint32_t value) {
-    if (address != kHollywoodGpioBOut) return false;
-    gpioWord = value;
+    auto* word = RegisterWord(address);
+    if (!word) return false;
+    *word = value;
     return true;
 }
 static std::vector<uint32_t>* fifoFloats;
@@ -48,8 +57,12 @@ extern "C" void GX_HLE_FIFO_WriteFloat(float value) {
 }
 static std::vector<uint32_t> fifoWords;
 extern "C" void GX_HLE_FIFO_Write32(uint32_t word) { fifoWords.push_back(word); }
-extern "C" void GX_HLE_FIFO_Write16(uint16_t) { std::abort(); }
-extern "C" void GX_HLE_FIFO_Write8(uint8_t) { std::abort(); }
+static std::vector<uint8_t> fifoBytes;
+extern "C" void GX_HLE_FIFO_Write16(uint16_t value) {
+    fifoBytes.push_back(static_cast<uint8_t>(value >> 8));
+    fifoBytes.push_back(static_cast<uint8_t>(value));
+}
+extern "C" void GX_HLE_FIFO_Write8(uint8_t value) { fifoBytes.push_back(value); }
 
 namespace {
 constexpr size_t kBankSize = 2 * MemoryInline::kPageSize + 0x1000;
@@ -168,6 +181,12 @@ void TestRanges() {
         Require(Memory::Read32(physical + 0x80000100u) == value &&
                 Memory::Read32(physical + 0xC0000100u) == value,
                 "cached/uncached aliases lost coherence");
+
+        const uint32_t split = physical + MemoryInline::kPageSize - 4;
+        MemoryInline::FlatWriteFloat64(split + 0xC0000000u, PpcBitCastToDoubleInline(0x0123456789ABCDEFull));
+        Require(Memory::Read32(split + 0x80000000u) == 0x01234567u &&
+                    Memory::Read32(split + 4) == 0x89ABCDEFu && Memory::Read8(split + 7) == 0xEF,
+                "cross-page double changed byte order through a RAM alias");
     }
 
     Require(MemoryInline::ResolveStackRangeHost(0x80010000u, 16) ==
@@ -567,6 +586,39 @@ bool MaterializeSingle(void* user) {
     Memory::Write32(pending.address, pending.bits);
     ++pending.calls;
     return true;
+}
+
+void TestDeferredCrossPage() {
+    constexpr uint32_t end = Memory::kMem1CachedBase + MemoryInline::kPageSize;
+    constexpr uint32_t page = (end - 1) >> MemoryInline::kPageShift;
+    const auto bias = MemoryInline::g_fullReadablePageBias[page];
+    Require(bias != 0, "missing fast path before deferred read");
+    Memory::Write64(end - 4, 0x1122334400000000ull);
+    PendingSingle pending{end, 0x55667788u};
+    Require(Memory::RegisterDeferredRead(end, 4, MaterializeSingle, &pending) != 0,
+            "deferred registration at page start failed");
+    Require(Memory::Read32(end - 4) == 0x11223344u && pending.calls == 0,
+            "adjacent load materialized a deferred read");
+    Memory::RefreshWritableFastPathsForExecutableRanges();
+    Require(Memory::Read64(end - 4) == 0x1122334455667788ull && pending.calls == 1,
+            "cross-page load missed deferred low word");
+    Require(MemoryInline::g_fullReadablePageBias[page] == bias,
+            "materialization left the preceding page on the slow path");
+
+    unsigned calls = 0;
+    Require(Memory::RegisterDeferredRead(end - 4, 4, CountRead, &calls) != 0 &&
+                Memory::RegisterDeferredRead(end + 6, 1, CountRead, &calls) != 0,
+            "deferred registrations around page boundary failed");
+    Require(Memory::Read32(end - 4) == 0x11223344u && calls == 1 &&
+                !MemoryInline::g_fullReadablePageBias[page] && !MemoryInline::g_deferredReadCoveredPages[page],
+            "resolving the first range exposed a pending cross-page read");
+    Memory::ClearDeferredReads();
+    Require(MemoryInline::g_fullReadablePageBias[page] == bias && calls == 1,
+            "clearing deferred reads did not restore the preceding page");
+    Require(Memory::RegisterDeferredRead(end + 7, 1, CountRead, &calls) != 0 &&
+                MemoryInline::g_fullReadablePageBias[page] == bias,
+            "unreachable deferred byte blocked the preceding page");
+    Memory::ClearDeferredReads();
 }
 
 void CheckSingle(uint32_t address, const SingleCase& value) {
@@ -1052,6 +1104,53 @@ void TestHardwareRegisterLanes() {
             "hardware byte writes changed adjacent bytes");
     MemoryInline::FlatWrite16D<2>(base, 0xFEDC);
     Require(Memory::Read32(base) == 0x12ABFEDCu, "hardware halfword write changed adjacent bytes");
+
+    MemoryInline::FlatWriteFloat32(base, 1.0 + 0x1.8p-24);
+    Require(Memory::Read32(base) == 0x3F800000u, "hardware stfs did not use guest narrowing");
+    Memory::Write32(base, 0xFFC12345u);
+    Require(PpcBitCastToU32Inline(Memory::ReadFloat32(base)) == 0xFFC12345u,
+            "hardware float read changed the register bits");
+
+    Memory::WriteFloat64(kViDisplayControlWord, PpcBitCastToDoubleInline(0xFFF8123456789ABCull));
+    Require(Memory::Read32(kViDisplayControlWord) == 0xFFF81234u &&
+                Memory::Read32(kViDisplayControlWord + 4) == 0x56789ABCu,
+            "hardware stfd did not address consecutive registers in guest order");
+}
+
+void TestGatherPage() {
+    constexpr uint32_t fifo = 0xCC008000u;
+    static_assert(!MemoryInline::IsGpuFifoAddress(fifo - 1) && MemoryInline::IsGpuFifoAddress(fifo));
+    static_assert(MemoryInline::IsGpuFifoAddress(fifo + 0xFFF) && !MemoryInline::IsGpuFifoAddress(fifo + 0x1000));
+
+    fifoWords.clear();
+    MemoryInline::FlatWriteFloat64(fifo, PpcBitCastToDoubleInline(0x7FF8123456789ABCull));
+    MemoryInline::FlatWrite32D<0x100>(fifo, 0x11223344u);
+    MemoryInline::WriteResolvedFloat64(nullptr, 0, fifo + 0xFF8, -0.0);
+    Require(fifoWords == std::vector<uint32_t>{0x7FF81234u, 0x56789ABCu, 0x11223344u, 0x80000000u, 0u},
+            "gather page lost or reordered store bits");
+
+    bool blocked = false;
+    try {
+        Memory::Write64(fifo + 0xFFC, 0xAABBCCDD11223344ull);
+    } catch (const Memory::AccessViolation& error) {
+        blocked = error.address() == fifo + 0x1000 && error.length() == 4;
+    }
+    Require(blocked && fifoWords.size() == 6 && fifoWords.back() == 0xAABBCCDDu,
+            "gather page accepted a word beyond its end");
+
+    constexpr std::array<uint8_t, 3> prefix{0x12, 0x34, 0x56};
+    for (uint32_t count : {1u, 2u, 3u}) {
+        blocked = false;
+        fifoBytes.clear();
+        try {
+            Memory::Write32(fifo + 0x1000 - count, 0x12345678u);
+        } catch (const Memory::AccessViolation& error) {
+            blocked = error.address() == fifo + 0x1000;
+        }
+        Require(blocked && fifoWords.size() == 6 && fifoBytes.size() == count &&
+                    std::memcmp(fifoBytes.data(), prefix.data(), count) == 0,
+                "unaligned write crossed the gather page");
+    }
 }
 
 void TestDisplacementForms() {
@@ -1247,6 +1346,7 @@ int main(int argc, char** argv) {
             TestStackGuardProbe();
             TestFlatZero32();
             TestDeferredRanges();
+            TestDeferredCrossPage();
             TestInvalidConfig();
         }
         if (selection == "all" || selection == "deferred-endpoint") TestDeferredEndpoint();
@@ -1256,6 +1356,7 @@ int main(int argc, char** argv) {
             TestFlatWriteAfterRead();
             TestNativeSingleStores();
             TestHardwareRegisterLanes();
+            TestGatherPage();
             TestDisplacementForms();
         }
         if (selection == "all" || selection == "single-loads") TestSingleLoads();

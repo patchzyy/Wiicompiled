@@ -172,12 +172,7 @@ TexObjMeta ExtractTexObjMetaFromGuest(uint32_t addr) {
         meta.userData = word4;
         meta.mipmap = (flags & 1) != 0;
 
-        const uint32_t formatFromWord2 = (word2 >> 20) & 0xF;
-        uint32_t resolvedFormat = word5;
-        if (!IsKnownTexFormat(resolvedFormat) && IsKnownTexFormat(formatFromWord2)) {
-            resolvedFormat = formatFromWord2;
-        }
-        meta.format = resolvedFormat;
+        meta.format = word5;
         meta.tlut = word6;
         
         // LOD parameters from GXGetTexObjLODAll
@@ -206,18 +201,6 @@ TexObjMeta ExtractTexObjMetaFromGuest(uint32_t addr) {
         meta.minFilter = filterLut[(word0 >> 5) & 7];
         meta.magFilter = (word0 >> 4) & 1;
 
-        // GXInitTexObj sets flags bit 1 for non-CI formats, but GXInitTexObjCI clears it.
-        // Accept CI textures even when bit 1 is cleared, as long as the payload is sane.
-        bool isValid = (flags & 0x02) != 0;
-        if (!isValid) {
-            if (IsKnownTexFormat(meta.format) && meta.dataAddr != 0) {
-                isValid = true;
-            }
-        }
-        if (!isValid) {
-            return TexObjMeta{};
-        }
-        
     } catch (...) {
         // If we can't read the guest memory, return empty meta
     }
@@ -507,6 +490,13 @@ bool TryGetOrExtractTexObjMeta(uint32_t addr, TexObjMeta& outMeta) {
     if (!snapshot) return false;
 
     outMeta = ExtractTexObjMetaFromGuest(addr);
+    // getters read the sdk fields, but the gpu sees the image and filter registers.
+    // keep the extended depth and copy formats when their hardware encoding agrees.
+    const uint32_t imageFormat = (BigEndian::Read32(snapshot + 8) >> 20) & 0xf;
+    if ((outMeta.format & 0xf) != imageFormat || !IsKnownTexFormat(outMeta.format)) {
+        outMeta.format = imageFormat;
+    }
+    outMeta.mipmap = outMeta.minFilter >= GX_NEAR_MIP_NEAR;
     if (!IsUsableTexObjMeta(outMeta)) return false;
     outMeta.needsUpload = !cached || slot->needsUpload || TexObjBackingDiffers(*slot, outMeta);
     return true;

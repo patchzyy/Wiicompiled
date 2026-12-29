@@ -2794,7 +2794,8 @@ int EmitModCpp(
         var analysis = AnalyzeHook(hookTarget);
         foreach (var lrBase in lrBases)
         {
-            var targets = analysis.Offsets.Select(offset => unchecked(lrBase + (uint)offset));
+            // the link address is word aligned, so only the hook's offset can supply ignored bits.
+            var targets = analysis.Offsets.Select(offset => unchecked(lrBase + (uint)(offset & ~3)));
             if (analysis.WasTruncated && baseFunctions.FindContaining(lrBase - 4u) is { } caller)
             {
                 // Unknown offsets can resume at any aligned instruction in this caller.
@@ -3501,8 +3502,9 @@ IEnumerable<uint> DiscoverCallbackTargetsCore(
     var constants = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
     var spilled = new SpilledConstants(instructions);
 
-    foreach (var ins in instructions)
+    for (var i = 0; i < instructions.Count; i++)
     {
+        var ins = instructions[i];
         TrackConstants(ins, constants);
         spilled.Track(ins, constants);
 
@@ -3524,6 +3526,13 @@ IEnumerable<uint> DiscoverCallbackTargetsCore(
             (!requireFunctionStart || LooksLikeFunctionStart(returned)))
         {
             yield return returned;
+        }
+
+        // a direct jump to the next instruction preserves the argument registers
+        if (!ins.IsCall && ins.Mnemonic == "b" && ins.BranchTargets is [var target] && target == ins.EndAddress &&
+            i + 1 < instructions.Count && instructions[i + 1].Address == target)
+        {
+            continue;
         }
 
         // check calls and tail calls. calls through a register have no branch target

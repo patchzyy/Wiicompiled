@@ -196,6 +196,7 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         {
+            HashSet<(string Block, int Index)>? callsWithDeadLr = null;
             foreach (var block in function.Blocks)
             {
                 for (var index = 0; index + 1 < block.Instructions.Count; ++index)
@@ -210,7 +211,15 @@ public sealed partial class CxxLinearCodeGenerator
                         continue;
                     }
 
-                    suppressed.Add((block.Label, index));
+                    // translated returns use the host stack, but the caller can still read lr after the call
+                    callsWithDeadLr ??= GuestStateLivenessAnalyzer.Analyze(
+                            function, guestAbiContracts, GuestStateMask.Empty,
+                            new GuestStateLivenessOptions { OpaqueCallTargets = modOverridableCallTargets })
+                        .DirectCalls.Where(static site => !site.LiveAfter.Lr)
+                        .Select(static site => (site.BlockLabel, site.InstructionIndex))
+                        .ToHashSet();
+                    if (callsWithDeadLr.Contains((block.Label, index + 1)))
+                        suppressed.Add((block.Label, index));
                 }
             }
         }
@@ -259,11 +268,6 @@ public sealed partial class CxxLinearCodeGenerator
         !string.IsNullOrWhiteSpace(destination) &&
         GetRegisterBaseName(destination!).Equals("xer", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// A call whose return address never becomes observable state: translated functions return via the C++
-    /// stack, not by branching to ctx-&gt;lr, so the LR store is skipped unless the callee reads LR, the call site
-    /// dispatches on ctx-&gt;lr, or the callee escapes the contract model entirely.
-    /// </summary>
     private static bool CalleeIgnoresLinkRegister(
         IrCall call,
         IReadOnlyDictionary<uint, GuestAbiContract> guestAbiContracts,

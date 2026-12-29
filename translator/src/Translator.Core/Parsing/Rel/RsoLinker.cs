@@ -49,7 +49,11 @@ public static class RsoLinker
 
         IEnumerable<RelRelocation> Resolve(RsoFile file, RelFile module)
         {
-            foreach (var patch in file.Relocations)
+            // the sdk links imports in table order, applying sda21 before each import's ordinary patches.
+            var internalPatches = file.Relocations.TakeWhile(p => !p.External);
+            var externalPatches = file.Relocations.SkipWhile(p => !p.External)
+                .OrderBy(p => p.Index).ThenByDescending(p => p.Type == RelocationType.R_PPC_EMB_SDA21);
+            foreach (var patch in internalPatches.Concat(externalPatches))
             {
                 Target target;
                 if (patch.External)
@@ -64,7 +68,7 @@ public static class RsoLinker
                 else
                     target = Section(module, patch.Index, 0);
                 yield return new(target.Module?.Id ?? 0, patch.Type, 0, patch.Offset, target.Section,
-                    unchecked(target.Value + patch.Addend)) { SdaBase = target.SdaBase };
+                    unchecked(target.Value + patch.Addend)) { SdaBase = target.SdaBase, IsRsoTarget = target.Module != null };
             }
         }
         return RelLinker.Link(rels, files.Select(x => (x.Module, Resolve(x.File, x.Module))));

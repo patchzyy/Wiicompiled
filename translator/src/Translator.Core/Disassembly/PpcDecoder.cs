@@ -139,16 +139,21 @@ public static partial class PpcDecoder
                 var target = aa ? (uint)bd : address + (uint)bd;
                 var crField = bi / 4;  // CR0-CR7 field
 
-                var branchMnemonic = TryDecodeCrBranchMnemonic(bo, bi);
-                if (branchMnemonic is not null)
+                // linked bcl keeps its local target for link register materialization
+                isCond = lk || !IsBranchAlways(bo);
+                if (!isCond)
+                {
+                    mnemonic = "b";
+                }
+                else if (TryDecodeCrBranchMnemonic(bo, bi) is { } branchMnemonic)
                 {
                     mnemonic = lk ? branchMnemonic + "l" : branchMnemonic;
                 }
-                else if ((bo & 0x1E) == 16)
+                else if ((bo & 0b10110) == 16)
                 {
                     mnemonic = lk ? "bdnzl" : "bdnz";
                 }
-                else if ((bo & 0x1E) == 18)
+                else if ((bo & 0b10110) == 18)
                 {
                     mnemonic = lk ? "bdzl" : "bdz";
                 }
@@ -159,14 +164,12 @@ public static partial class PpcDecoder
                     operands.Add(new PpcImmediateOperand(bi));
                 }
 
-                // Add CR field operand for non-cr0 branches so the lifter knows which field to check
-                if (crField != 0)
+                if ((bo & 0x10) == 0 && crField != 0)
                 {
                     operands.Add(CrField(crField));
                 }
                 operands.Add(new PpcBranchTargetOperand(target));
                 branches.Add(target);
-                isCond = true;
                 isCall = lk;  // LK bit means this is a call (sets LR)
                 break;
 

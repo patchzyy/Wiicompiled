@@ -144,7 +144,7 @@ bool NandProcessPendingCallbacks(CpuContext* cpu, int maxToProcess) {
             cb.result = cb.commit->result;
             // A reopen of the same NANDFileInfo got a new fd and owns the flag now.
             if (cb.result == NAND_RESULT_OK && static_cast<int32_t>(Memory::Read32(cb.fileInfoPtr)) == cb.fd) {
-                Memory::Write8(cb.fileInfoPtr + 0x8a, cb.closedFlag);
+                NandMarkClosed(cb.fileInfoPtr, cb.closedFlag);
             }
         }
         // a reused guest stack frame can overwrite the callback while the close is pending.

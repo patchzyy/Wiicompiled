@@ -94,6 +94,40 @@ public class FunctionTranslatorCoverageTests
     }
 
     [Theory]
+    [InlineData(0x4E800021u)] // blrl
+    [InlineData(0x4D820021u)] // beqlrl
+    public void LinkedLrBranchAlignsTheSavedTargetBeforeDispatch(uint branch)
+    {
+        const uint entry = 0x80000000;
+        var image = TranslatorCppTestHarness.CreateImage((entry, branch), (entry + 4, 0x4E800020));
+        var result = new FunctionTranslator(image).Translate(entry);
+        var call = Assert.Single(result.Ssa.Function.Blocks.SelectMany(b => b.Instructions).OfType<IrIndirectCall>());
+        var target = call.Target.RegisterName;
+        var code = result.CxxCode;
+        var save = code.IndexOf($"{target} = ctx->lr;", StringComparison.Ordinal);
+        Assert.True(save >= 0, code);
+        var link = code.IndexOf("ctx->lr = 0x80000004u;", save, StringComparison.Ordinal);
+        Assert.True(link > save, code);
+        Assert.Contains($"InvokeIndirectCpu({target} & ~3u, ctx, &indirect_site);", code[link..]);
+    }
+
+    [Theory]
+    [InlineData(0x4E800420u, false)] // bctr
+    [InlineData(0x4E800421u, true)] // bctrl
+    [InlineData(0x4D820420u, false)] // beqctr
+    [InlineData(0x4D820421u, true)] // beqctrl
+    public void CtrBranchAlignsOnlyTheDispatchArgument(uint branch, bool linked)
+    {
+        const uint entry = 0x80000000;
+        var image = TranslatorCppTestHarness.CreateImage((entry, branch), (entry + 4, 0x4E800020));
+        var code = new FunctionTranslator(image).Translate(entry).CxxCode;
+        var invoke = linked ? "InvokeIndirectCpu" : "InvokeIndirectJump";
+        Assert.Contains($"{invoke}(ctr & ~3u, ctx, &indirect_site);", code);
+        Assert.DoesNotContain("ctr &= ", code);
+        Assert.DoesNotContain("ctr = ctr &", code);
+    }
+
+    [Theory]
     [InlineData(0x48000063u, true)]
     [InlineData(0x48000062u, false)]
     [InlineData(0x41820063u, true)]
@@ -104,7 +138,7 @@ public class FunctionTranslatorCoverageTests
         var image = TranslatorCppTestHarness.CreateImage((entry, branch), (entry + 4, 0x4E800020));
         var result = new FunctionTranslator(image).Translate(entry);
         Assert.Empty(result.Instructions[0].BranchTargets);
-        Assert.Contains(linked ? "InvokeIndirectCpu(" : "InvokeIndirectJump(", result.CxxCode);
+        Assert.Contains(linked ? "InvokeIndirectCpu(96, ctx," : "InvokeIndirectJump(96, ctx,", result.CxxCode);
         Assert.DoesNotContain("InvokeDirectCpu<", result.CxxCode);
         var ir = result.LinearIr.Blocks.SelectMany(block => block.Instructions).ToArray();
         if (linked)

@@ -184,6 +184,13 @@ int main() {
         CheckFailure<FailedFlush>(path);
         CheckFailure<FailedClose>(path);
         CheckFailure<FailedPublish>(path);
+        const auto previous = std::filesystem::current_path();
+        std::filesystem::current_path(root);
+        const bool created = RuntimeHostFile::WriteAtomically("first.toml", "initial", false);
+        const bool replaced = RuntimeHostFile::WriteAtomically("first.toml", "duplicate", false);
+        std::filesystem::current_path(previous);
+        Require(created, "exclusive relative publication failed");
+        Require(!replaced && Read(root / "first.toml") == "initial", "duplicate relative publication changed the file");
         Require(RuntimeHostFile::WriteAtomically<ShortWrites>(path, "short writes are retried"), "short writes were not retried");
         Require(Read(path) == "short writes are retried", "short writes produced incomplete contents");
         Require(!RuntimeHostFile::WriteAtomically(path, "do not replace", false), "exclusive publication overwrote a file");

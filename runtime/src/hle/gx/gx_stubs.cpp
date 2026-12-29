@@ -15,6 +15,15 @@ extern "C" void GX_HLE_FIFO_WriteFloat(float val) {
     try { GX_HLE_FIFO_Write32(raw); } catch (...) { RT_LOGF(RT_TAG_GX, "FIFO write float failed\n"); }
 }
 
+static void FlushGuestDirtyState(bool drawSync) {
+    try {
+        const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
+        if (!gd) return;
+        if (Memory::Read32(gd + 0x5FCu)) GX__SetDirtyState();
+        if (drawSync) Memory::Write16(gd + 2, 0);
+    } catch (const Memory::AccessViolation&) {}
+}
+
 extern "C" void GX__SetDrawSync(uint32_t token) {
     // no frame is needed for this: a token after the last draw of one has nothing left to wait for
     GxWorker::Run([token] {
@@ -23,10 +32,7 @@ extern "C" void GX__SetDrawSync(uint32_t token) {
     });
     // the guest may only wait for the interrupt from here
     GxWorker::Kick();
-    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) {
-        if (Memory::Read32(gd + 0x5FCu)) GX__SetDirtyState();
-        Memory::Write16(gd + 2, 0);
-    } } catch (...) {}
+    FlushGuestDirtyState(true);
 }
 
 PPC_NATIVE_OVERRIDE_VOID(GXSetDrawSync, GX__SetDrawSync, (uint32_t token), (token));
@@ -65,6 +71,7 @@ extern "C" void GX__DrawDone() {
     }
     {
         GX_SYNC_INLINE(PerfStats::WaitSite::GXDrawDone);
+        FlushGuestDirtyState(false);
         try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
         {
             PerfStats::WaitScope wait{PerfStats::WaitSite::GXDrawDone};
@@ -75,7 +82,11 @@ extern "C" void GX__DrawDone() {
         // the game's handler can present, so it needs the worker back
         GuestInterruptScope interrupt;
         GxInterrupts::FinishDraw();
-        try { Memory::Write8(kGxDrawDoneFlagAddr, 1); } catch (...) {}
+        // the sdk handler owns the flag, including while its interrupt is masked.
+        constexpr uint32_t finishHandler = 0x80003040u + 4u * 0x13u;
+        if (!Memory::Read32(finishHandler)) {
+            try { Memory::Write8(kGxDrawDoneFlagAddr, 1); } catch (...) {}
+        }
     }
     OS_HLE_RescheduleAfterWait();
 }

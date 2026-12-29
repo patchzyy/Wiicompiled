@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using Translator.Core.Analysis;
+using System.Linq;
 using Translator.Core.Analysis.Ssa;
 using Translator.Core.Ir;
 using Translator.Core.Representation;
@@ -9,12 +9,13 @@ namespace Translator.Core.CodeGen;
 
 public sealed partial class CxxLinearCodeGenerator
 {
-    private readonly record struct StackAccessInfo(int Offset, int SizeBytes, bool IsStore);
-
     private static IrFunction ElideFctiwStackLowWordLoads(IrFunction func, RepresentationEnvironment types)
     {
-        var stackFacts = StackAddressFacts.Build(func);
+        if (!func.Blocks.Any(block => block.Instructions.Any(ins => ins is IrBinary binary && IsFctiwOp(binary.Op))))
+            return func;
+
         var cfg = IrCfg.Build(func);
+        var stackFacts = new StackSlotOffsets(func, cfg);
         var changed = false;
         var nextTemp = 0;
         var rewrittenBlocks = new List<IrBasicBlock>(func.Blocks.Count);
@@ -43,7 +44,7 @@ public sealed partial class CxxLinearCodeGenerator
                     var temp = $"fctiwzword{nextTemp++}";
                     AddInsertion(index, new IrBinary(temp, IrValue.Register(sourceRegister), IrValue.Imm(0), "fpr_low_word"));
                     replacements[loadIndex] = new IrAssign(((IrLoad)block.Instructions[loadIndex]).Destination, IrValue.Register(temp));
-                    if (CanRemoveFctiwStackStore(func, cfg, block.Label, loadIndex + 1, stackFacts, storeOffset))
+                    if (storeOffset <= -8 && CanRemoveFctiwStackStore(cfg, block.Label, loadIndex + 1, stackFacts, storeOffset))
                     {
                         removals.Add(index);
                     }
@@ -99,11 +100,10 @@ public sealed partial class CxxLinearCodeGenerator
     }
 
     private static bool CanRemoveFctiwStackStore(
-        IrFunction func,
         IrCfg cfg,
         string startBlockLabel,
         int startIndex,
-        StackAddressFacts stackFacts,
+        StackSlotOffsets stackFacts,
         int storeOffset)
     {
         var pending = new Queue<(string BlockLabel, int StartIndex)>();
@@ -127,13 +127,12 @@ public sealed partial class CxxLinearCodeGenerator
             for (var index = Math.Max(0, blockStartIndex); index < block.Instructions.Count; index++)
             {
                 var instruction = block.Instructions[index];
-                if (IsGuestMemoryBarrier(instruction))
+                if (!TryGetStackAccessInfo(instruction, stackFacts, out var info))
                 {
                     return false;
                 }
 
-                if (!TryGetStackAccessInfo(instruction, stackFacts, out var access) ||
-                    !RangesOverlap(storeOffset, 8, access.Offset, access.SizeBytes))
+                if (info is not { } access || !RangesOverlap(storeOffset, 8, access.Offset, access.SizeBytes))
                 {
                     continue;
                 }
@@ -143,8 +142,12 @@ public sealed partial class CxxLinearCodeGenerator
                     return false;
                 }
 
-                overwrittenOnThisPath = true;
-                break;
+                // a quantized store can write fewer bytes than its maximum footprint.
+                if (instruction is IrStore { SizeBytes: 8 } && access.Offset == storeOffset)
+                {
+                    overwrittenOnThisPath = true;
+                    break;
+                }
             }
 
             if (overwrittenOnThisPath)
@@ -164,15 +167,17 @@ public sealed partial class CxxLinearCodeGenerator
     private static bool TryFindFctiwLowWordLoad(
         IReadOnlyList<IrInstruction> instructions,
         int storeIndex,
-        StackAddressFacts stackFacts,
+        StackSlotOffsets stackFacts,
         int storeOffset,
         IReadOnlySet<int> claimedLoads,
         out int loadIndex)
     {
         for (var index = storeIndex + 1; index < instructions.Count; index++)
         {
-            if (!TryGetStackAccessInfo(instructions[index], stackFacts, out var access) ||
-                !RangesOverlap(storeOffset, 8, access.Offset, access.SizeBytes))
+            if (!TryGetStackAccessInfo(instructions[index], stackFacts, out var info))
+                break;
+
+            if (info is not { } access || !RangesOverlap(storeOffset, 8, access.Offset, access.SizeBytes))
             {
                 continue;
             }
@@ -181,7 +186,7 @@ public sealed partial class CxxLinearCodeGenerator
                 access.SizeBytes == 4 &&
                 access.Offset == storeOffset + 4 &&
                 !claimedLoads.Contains(index) &&
-                instructions[index] is IrLoad)
+                instructions[index] is IrLoad load && TryParseGprRegisterIndex(load.Destination, out _))
             {
                 loadIndex = index;
                 return true;
@@ -192,31 +197,6 @@ public sealed partial class CxxLinearCodeGenerator
 
         loadIndex = -1;
         return false;
-    }
-
-    private static bool TryGetStackAccessInfo(
-        IrInstruction instruction,
-        StackAddressFacts stackFacts,
-        out StackAccessInfo access)
-    {
-        switch (instruction)
-        {
-            case IrStore store when stackFacts.TryResolve(store.Address, out var storeOffset):
-                access = new StackAccessInfo(storeOffset, store.SizeBytes, true);
-                return true;
-
-            case IrLoad load when stackFacts.TryResolve(load.Address, out var loadOffset):
-                access = new StackAccessInfo(loadOffset, load.SizeBytes, false);
-                return true;
-
-            case IrCall call when TryGetPsqStackAccess(call, stackFacts, out var psq):
-                access = new StackAccessInfo(psq.Offset, psq.SizeBytes, psq.IsStore);
-                return true;
-
-            default:
-                access = default;
-                return false;
-        }
     }
 
     private static void UpdateConvertedFprState(
@@ -259,8 +239,4 @@ public sealed partial class CxxLinearCodeGenerator
     private static bool IsFctiwOp(string op) =>
         op.Equals("fctiw", StringComparison.OrdinalIgnoreCase) ||
         op.Equals("fctiwz", StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsGuestMemoryBarrier(IrInstruction instruction) =>
-        instruction is IrIndirectCall ||
-        instruction is IrCall call && IsGuestCallTarget(call.Target);
 }

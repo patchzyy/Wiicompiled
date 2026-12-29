@@ -8,11 +8,6 @@
 #include <atomic>
 #include <cerrno>
 
-#ifdef __linux__
-#include <linux/fs.h>
-#include <sys/syscall.h>
-#endif
-
 // ============================================================================
 // Local helpers
 // ============================================================================
@@ -55,32 +50,6 @@ static FileHandle* ResolveNandFileHandle(const char* who, uint32_t fileInfoPtr) 
 // ============================================================================
 // The synchronous RVL NAND* library
 // ============================================================================
-
-static bool RenameNoReplace(const std::filesystem::path& from,
-                            const std::filesystem::path& to,
-                            std::error_code& error) {
-#ifdef _WIN32
-    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) {
-        error.clear();
-        return true;
-    }
-    error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
-    return false;
-#elif defined(__linux__)
-    const int result = syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE);
-    if (result == 0) {
-        error.clear();
-        return true;
-    }
-    error = std::error_code(errno, std::generic_category());
-    return false;
-#else
-    (void)from;
-    (void)to;
-    error = std::make_error_code(std::errc::operation_not_supported);
-    return false;
-#endif
-}
 
 extern "C" int32_t NANDGetCurrentDir_HLE(uint32_t outPathPtr) {
     if (!outPathPtr) return NAND_RESULT_INVALID;
@@ -175,7 +144,7 @@ extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr) {
         return result;
     }
 
-    Memory::Write8(fileInfoPtr + 0x8a, NAND_OPEN_FLAG_CLOSED); // Mark as closed
+    NandMarkClosed(fileInfoPtr, NAND_OPEN_FLAG_CLOSED);
     return NAND_RESULT_OK;
 }
 PPC_NATIVE_OVERRIDE(NANDClose, NANDClose_HLE, int32_t, (uint32_t fileInfoPtr), (fileInfoPtr));
@@ -264,12 +233,7 @@ extern "C" int32_t NANDCreate_HLE(uint32_t pathPtr, uint32_t perm, uint32_t attr
         return NAND_RESULT_INVALID;
     }
     
-    const std::filesystem::path hostPath = TranslateNandPath(path);
-    if (hostPath.empty()) return NAND_RESULT_INVALID;
-    CreateParentDirectories(hostPath);
-    const int result = RuntimeHostFile::CreateExclusive(hostPath);
-    if (result == EEXIST || (result != 0 && PathExists(hostPath))) return NAND_RESULT_EXISTS;
-    return result == 0 ? NAND_RESULT_OK : NAND_RESULT_UNKNOWN;
+    return NandCreateEntry(path, false);
 }
 PPC_NATIVE_OVERRIDE(NANDCreate, NANDCreate_HLE, int32_t, (uint32_t pathPtr, uint32_t perm, uint32_t attr), (pathPtr, perm, attr));
 
@@ -302,18 +266,7 @@ extern "C" int32_t NANDCreateDir_HLE(uint32_t pathPtr, uint32_t perm, uint32_t a
         return NAND_RESULT_INVALID;
     }
 
-    const std::filesystem::path hostPath = TranslateNandPath(path);
-    if (hostPath.empty()) {
-        return NAND_RESULT_INVALID;
-    }
-
-    if (PathExists(hostPath)) return NAND_RESULT_EXISTS;
-
-    if (CreateDirectoryPath(hostPath)) {
-        return NAND_RESULT_OK;
-    }
-    
-    return NAND_RESULT_UNKNOWN;
+    return NandCreateEntry(path, true);
 }
 PPC_NATIVE_OVERRIDE(NANDCreateDir, NANDCreateDir_HLE, int32_t, (uint32_t pathPtr, uint32_t perm, uint32_t attr), (pathPtr, perm, attr));
 
@@ -420,7 +373,7 @@ extern "C" int32_t NANDMove_HLE(uint32_t srcPathPtr, uint32_t dstPathPtr) {
 
         std::error_code publishEc;
         if (sourceIsDirectory) {
-            RenameNoReplace(tempHost, dstHost, publishEc);
+            NandFile::RenameNoReplace(tempHost, dstHost, publishEc);
         } else {
             // link(2) and CreateHardLink do not replace an existing destination,
             // unlike rename(2) on POSIX. Both paths are already on the target

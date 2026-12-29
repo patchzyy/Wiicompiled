@@ -179,10 +179,14 @@ public static class GuestAbiContractAnalyzer
                 written = written.Union(definiteInstructionWrites);
                 if (instruction is IrCall call && GuestTargetParser.TryParseAddress(call.Target, out var target))
                 {
-                    if (!TryGetInlineThunk(target, out _, out _))
+                    var inlineThunk = TryGetInlineThunk(target, out _, out _);
+                    if (!inlineThunk)
                         directTargets.Add(target);
                     if (calleeContracts?.TryGetValue(target, out var callee) == true)
                         boundaryFlags |= callee.BoundaryFlags;
+                    // local analysis has no call graph. a missing target in a populated graph can dispatch at runtime.
+                    else if (!inlineThunk && calleeContracts is { Count: > 0 })
+                        boundaryFlags |= GuestCallBoundaryFlags.RequiresCompleteContext;
                 }
                 else if (instruction is IrCall helperCall)
                 {

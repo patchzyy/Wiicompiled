@@ -59,7 +59,7 @@ public:
 
 private:
     void UpdateInput(const RemoteInput& input);
-    void Memory(const uint8_t* data, size_t size);
+    void Memory(const uint8_t* data, size_t size, uint8_t hi, uint8_t lo);
     void Format(std::vector<uint8_t>& report, const RemoteInput& input);
 
     uint8_t m_status = 0;
@@ -70,6 +70,7 @@ private:
     uint64_t m_nextUs = 0;
     ReportChanges m_changes{0x30, 0, 0};
     std::deque<std::vector<uint8_t>> m_replies;
+    std::optional<std::array<uint8_t, 7>> m_pendingRead;
     std::array<uint8_t, 0x1700> m_eeprom{};
     std::array<uint8_t, 256> m_speaker{}, m_camera{}, m_extension{};
     std::optional<ExtCrypto::Tables> m_tables;

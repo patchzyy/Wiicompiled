@@ -72,6 +72,24 @@ struct DeferredRead {
     size_t length = 0;
     Memory::DeferredReadCallback callback = nullptr;
     void* user = nullptr;
+
+    uint32_t FirstReadPage() const {
+        // a scalar can start on the preceding page and still reach this range.
+        constexpr uint32_t reach = MemoryInline::kMaxFastScalarSize - 1;
+        return (start - std::min(start, reach)) >> MemoryInline::kPageShift;
+    }
+
+    uint32_t LastPage() const {
+        return static_cast<uint32_t>((static_cast<uint64_t>(start) + length - 1) >> MemoryInline::kPageShift);
+    }
+
+    void BlockFastReads() const {
+        for (uint32_t page = FirstReadPage(); page <= LastPage(); ++page) {
+            MemoryInline::g_fullReadablePageBias[page] = 0;
+            if (page >= (start >> MemoryInline::kPageShift))
+                MemoryInline::g_deferredReadCoveredPages[page] = 1;
+        }
+    }
 };
 
 std::mutex& DeferredReadMutex() {
@@ -99,13 +117,17 @@ bool RangesOverlap(uint32_t firstStart, size_t firstLength,
 }
 
 void RefreshDeferredReadPage(uint32_t page) {
-    const uint32_t pageStart = page << MemoryInline::kPageShift;
-    const auto& reads = DeferredReads();
-    const bool covered = std::any_of(reads.begin(), reads.end(), [pageStart](const DeferredRead& read) {
-        return RangesOverlap(pageStart, MemoryInline::kPageSize, read.start, read.length);
-    });
-    MemoryInline::g_fullReadablePageBias[page] =
-        !covered ? MemoryInline::g_fullPageBias[page] : 0;
+    bool blocked = false;
+    bool covered = false;
+    for (const auto& read : DeferredReads()) {
+        if (page < read.FirstReadPage() || page > read.LastPage()) continue;
+        blocked = true;
+        if (page >= (read.start >> MemoryInline::kPageShift)) {
+            covered = true;
+            break;
+        }
+    }
+    MemoryInline::g_fullReadablePageBias[page] = blocked ? 0 : MemoryInline::g_fullPageBias[page];
     MemoryInline::g_deferredReadCoveredPages[page] = covered ? 1 : 0;
 }
 
@@ -166,13 +188,7 @@ uint64_t Memory::RegisterDeferredRead(uint32_t addr, size_t length,
     uint64_t token = NextDeferredReadToken()++;
     if (token == 0) token = NextDeferredReadToken()++;
     DeferredReads().push_back({token, addr, length, callback, user});
-    const uint32_t firstPage = addr >> MemoryInline::kPageShift;
-    const uint32_t lastPage = static_cast<uint32_t>(
-        (static_cast<uint64_t>(addr) + length - 1) >> MemoryInline::kPageShift);
-    for (uint32_t page = firstPage; page <= lastPage; ++page) {
-        MemoryInline::g_fullReadablePageBias[page] = 0;
-        MemoryInline::g_deferredReadCoveredPages[page] = 1;
-    }
+    DeferredReads().back().BlockFastReads();
     // Clearing the readable bias only intercepts the checked path. A flat read
     // needs the host pages themselves to trap, which is what PAGE_NOACCESS on
     // the guest view does; the vectored handler materializes the copy, restores
@@ -186,10 +202,7 @@ void Memory::ClearDeferredReads() {
     auto& reads = DeferredReads();
     std::vector<uint32_t> pages;
     for (const auto& read : reads) {
-        const uint32_t firstPage = read.start >> MemoryInline::kPageShift;
-        const uint32_t lastPage = static_cast<uint32_t>(
-            (static_cast<uint64_t>(read.start) + read.length - 1) >> MemoryInline::kPageShift);
-        for (uint32_t page = firstPage; page <= lastPage; ++page) pages.push_back(page);
+        for (uint32_t page = read.FirstReadPage(); page <= read.LastPage(); ++page) pages.push_back(page);
         GuestFlat::UnprotectDeferredRange(read.start, read.length);
     }
     reads.clear();
@@ -211,10 +224,7 @@ bool MemoryInline::ResolveDeferredReads(uint32_t addr, size_t length) {
                 ++it;
                 continue;
             }
-            const uint32_t firstPage = it->start >> kPageShift;
-            const uint32_t lastPage = static_cast<uint32_t>(
-                (static_cast<uint64_t>(it->start) + it->length - 1) >> kPageShift);
-            for (uint32_t page = firstPage; page <= lastPage; ++page) affectedPages.push_back(page);
+            for (uint32_t page = it->FirstReadPage(); page <= it->LastPage(); ++page) affectedPages.push_back(page);
             matches.push_back(*it);
             // Idempotent: the vectored handler already dropped the protection
             // for the range whose trap brought us here.
@@ -319,15 +329,7 @@ void RefreshFastPathTables() {
         }
     }
     std::lock_guard lock{DeferredReadMutex()};
-    for (const auto& read : DeferredReads()) {
-        const uint32_t firstPage = read.start >> MemoryInline::kPageShift;
-        const uint32_t lastPage = static_cast<uint32_t>(
-            (static_cast<uint64_t>(read.start) + read.length - 1) >> MemoryInline::kPageShift);
-        for (uint32_t page = firstPage; page <= lastPage; ++page) {
-            MemoryInline::g_fullReadablePageBias[page] = 0;
-            MemoryInline::g_deferredReadCoveredPages[page] = 1;
-        }
-    }
+    for (const auto& read : DeferredReads()) read.BlockFastReads();
 }
 
 Region* TryResolveRegion(uint32_t address, size_t length) {
@@ -701,25 +703,11 @@ uint64_t MemoryInline::Read64Slow(uint32_t addr) {
 }
 
 float MemoryInline::ReadFloat32Slow(uint32_t addr) {
-    if (IsMmioAddress(addr)) {
-        ThrowMmioReadBlocked(addr, sizeof(float));
-    }
-    ResolveDeferredReads(addr, sizeof(uint32_t));
-    const auto bits = ReadScalar<uint32_t>(addr);
-    float value;
-    std::memcpy(&value, &bits, sizeof(value));
-    return value;
+    return PpcBitCastToFloatInline(Read32Slow(addr));
 }
 
 double MemoryInline::ReadFloat64Slow(uint32_t addr) {
-    if (IsMmioAddress(addr)) {
-        ThrowMmioReadBlocked(addr, sizeof(double));
-    }
-    ResolveDeferredReads(addr, sizeof(uint64_t));
-    const auto bits = ReadScalar<uint64_t>(addr);
-    double value;
-    std::memcpy(&value, &bits, sizeof(value));
-    return value;
+    return PpcBitCastToDoubleInline(Read64Slow(addr));
 }
 
 void MemoryInline::Write8Slow(uint32_t addr, uint8_t val) {
@@ -735,6 +723,11 @@ void MemoryInline::Write8Slow(uint32_t addr, uint8_t val) {
 
 void MemoryInline::Write16Slow(uint32_t addr, uint16_t val) {
     if (IsGpuFifoAddress(addr)) {
+        if (!IsGpuFifoAddress(addr + 1)) {
+            Write8Slow(addr, static_cast<uint8_t>(val >> 8));
+            Write8Slow(addr + 1, static_cast<uint8_t>(val));
+            return;
+        }
         GX_HLE_FIFO_Write16(val);
         return;
     }
@@ -746,6 +739,11 @@ void MemoryInline::Write16Slow(uint32_t addr, uint16_t val) {
 
 void MemoryInline::Write32Slow(uint32_t addr, uint32_t val) {
     if (IsGpuFifoAddress(addr)) {
+        if (!IsGpuFifoAddress(addr + 3)) {
+            Write16Slow(addr, static_cast<uint16_t>(val >> 16));
+            Write16Slow(addr + 2, static_cast<uint16_t>(val));
+            return;
+        }
         GX_HLE_FIFO_Write32(val);
         return;
     }
@@ -759,17 +757,11 @@ void MemoryInline::Write32Slow(uint32_t addr, uint32_t val) {
 }
 
 void MemoryInline::Write64Slow(uint32_t addr, uint64_t val) {
-    if (IsGpuFifoAddress(addr)) {
-        // The gather pipe is a byte-stream FIFO; a 64-bit store is two big-endian
-        // 32-bit pushes, high word first. Without this arm the write fell through
-        // to WriteScalar, which found no mapped region behind 0xCC008000 and threw
-        // "no mapped region" instead of reaching GX.
-        GX_HLE_FIFO_Write32(static_cast<uint32_t>(val >> 32));
-        GX_HLE_FIFO_Write32(static_cast<uint32_t>(val));
-        return;
-    }
     if (IsMmioAddress(addr)) {
-        throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
+        // each word goes to its own bus address, high word first.
+        Write32Slow(addr, static_cast<uint32_t>(val >> 32));
+        Write32Slow(addr + 4, static_cast<uint32_t>(val));
+        return;
     }
     WriteScalar(addr, val);
 }
@@ -778,32 +770,15 @@ void MemoryInline::WriteFloat32Slow(uint32_t addr, double val) {
     // stfs stores the IEEE-754 bit pattern of the single-precision value, never a
     // truncated integer.
     const uint32_t bits = ConvertPpcDoubleToSingleBits(val);
-    if (IsGpuFifoAddress(addr)) {
+    if (IsGpuFifoAddress(addr) && IsGpuFifoAddress(addr + 3)) {
         GX_HLE_FIFO_WriteFloat(PpcSingleBitsToFloat(bits));
         return;
     }
-    if (IsMmioAddress(addr)) {
-        throw Memory::AccessViolation(addr, sizeof(float), "MMIO write blocked (non-GPU)");
-    }
-
-    WriteScalar(addr, bits);
+    Write32Slow(addr, bits);
 }
 
 void MemoryInline::WriteFloat64Slow(uint32_t addr, double val) {
-    // stfd stores the full 64-bit FPR bit pattern - load-bearing for the
-    // fctiwz->stfd->lwz idiom, where the integer result lives in the low word.
-    uint64_t bits;
-    std::memcpy(&bits, &val, sizeof(bits));
-
-    if (IsGpuFifoAddress(addr)) {
-        GX_HLE_FIFO_WriteFloat(static_cast<float>(val));
-        return;
-    }
-    if (IsMmioAddress(addr)) {
-        throw Memory::AccessViolation(addr, sizeof(double), "MMIO write blocked (non-GPU)");
-    }
-
-    WriteScalar(addr, bits);
+    Write64Slow(addr, PpcBitCastToU64Inline(val));
 }
 
 uint8_t* Memory::GetPointer(uint32_t addr) {

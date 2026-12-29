@@ -31,7 +31,7 @@ void CheckRead(uint32_t offset, const Bytes& expected) {
     }
 }
 
-void CheckFont(const char* path, uint32_t offset) {
+void CheckFont(const char* path, uint32_t offset, uint32_t length) {
     std::ifstream file(path, std::ios::binary);
     Bytes expected{};
     file.exceptions(std::ios::failbit | std::ios::badbit);
@@ -41,9 +41,20 @@ void CheckFont(const char* path, uint32_t offset) {
     CheckRead(offset + expected.size() - 4, expected);
     file.seekg(0);
     file.read(reinterpret_cast<char*>(expected.data()), expected.size());
-    CheckRead(offset, expected);
     CheckRead(0x80000000u | offset, expected);
     CheckRead(0xFC000000u | offset, expected);
+
+    // the sdk reads the entire slot in 256-byte chunks, including the padding.
+    file.seekg(0);
+    file.exceptions(std::ios::badbit);
+    for (uint32_t pos = 0; pos < length; pos += expected.size()) {
+        expected.fill(0);
+        if (!file.eof()) file.read(reinterpret_cast<char*>(expected.data()), expected.size());
+        CheckRead(offset + pos, expected);
+    }
+    if (file.peek() != std::char_traits<char>::eof()) {
+        throw std::runtime_error(std::string(path) + " exceeds its ROM slot");
+    }
 }
 } // namespace
 
@@ -54,8 +65,8 @@ uint8_t* Memory::GetPointer(uint32_t address, size_t length) {
 
 int main() {
     try {
-        CheckFont("fonts/font_japanese.bin", 0x1AFF00u);
-        CheckFont("fonts/font_western.bin", 0x1FCF00u);
+        CheckFont("fonts/font_japanese.bin", 0x1AFF00u, 0x4D000u);
+        CheckFont("fonts/font_western.bin", 0x1FCF00u, 0x3000u);
         CheckRead(0x1000u, {});
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

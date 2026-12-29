@@ -102,10 +102,6 @@ inline int32_t SignExtend(uint32_t val) {
     return s.x;
 }
 
-inline int32_t ArithmeticShiftRight(int32_t val, int amount) {
-    return val >> amount;
-}
-
 inline uint32_t PPC_Slw(uint32_t value, uint32_t amount)
 {
     return (amount & 0x20u) != 0 ? 0u : value << (amount & 0x1Fu);
@@ -124,6 +120,11 @@ inline uint32_t PPC_Sraw(uint32_t value, uint32_t amount)
     }
 
     return static_cast<uint32_t>(static_cast<int32_t>(value) >> (amount & 0x1Fu));
+}
+
+inline int32_t ArithmeticShiftRight(int32_t val, int amount)
+{
+    return static_cast<int32_t>(PPC_Sraw(static_cast<uint32_t>(val), static_cast<uint32_t>(amount)));
 }
 
 inline uint32_t PPC_Divwu(uint32_t dividend, uint32_t divisor)

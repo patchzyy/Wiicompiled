@@ -225,7 +225,7 @@ static bool SubmitAttributeReadsFloatComps(GXAttr attr, const VtxAttrFmt& fmt) {
 void SubmitIndexedAttribute(GXAttr attr, uint32_t index) {
     const auto& fmt = g_hleGxState.vtxAttrFmt[g_hleGxState.currentVtxFmt][attr];
     const auto& arr = g_hleGxState.vtxArray[attr];
-    if (arr.base == 0 || arr.stride == 0) {
+    if (arr.base == 0) {
         float comps[9]{};
         switch (attr) {
         case GX_VA_CLR0:
@@ -431,7 +431,7 @@ static bool CanCopyIndexedDraw() {
         if (attr != GX_VA_POS && (attr < GX_VA_TEX0 || attr > GX_VA_TEX7)) return false;
         const auto& fmt = g.vtxAttrFmt[g.currentVtxFmt][attr];
         if (static_cast<uint32_t>(fmt.type) > GX_F32 || static_cast<uint32_t>(fmt.cnt) > 1u ||
-            fmt.frac > 31 || !g.vtxArray[attr].base || !g.vtxArray[attr].stride) {
+            fmt.frac > 31 || !g.vtxArray[attr].base) {
             return false;
         }
     }
@@ -445,7 +445,7 @@ static void CopyIndexedAttribute(GXAttr attr, uint32_t index) {
     const auto length = GetDirectAttrByteSizeForFifo(attr, fmt);
     const auto address = arr.base + index * arr.stride;
     // the guest array and the direct fifo use the same big-endian layout.
-    if (arr.base && arr.stride) {
+    if (arr.base) {
         if (const auto* data = MemoryInline::GetPointerFast(address, length)) {
             aurora::gx::fifo::write_raw_draw_data(data, length);
             return;
@@ -454,7 +454,7 @@ static void CopyIndexedAttribute(GXAttr attr, uint32_t index) {
 
     // keep the original access widths when the range spans guest mappings.
     uint8_t bytes[3 * sizeof(float)]{};
-    if (arr.base && arr.stride) {
+    if (arr.base) {
         const auto step = GetCompSizeBytes(fmt.type);
         for (uint32_t i = 0; i < length; i += step) {
             const auto value = ReadArrayRawComp(address + i, fmt.type);
@@ -611,7 +611,7 @@ parseBufferedPackets:
         const uint8_t opcode = cmd & GX_OPCODE_MASK_CMD;
         u32 sink = 0;
 
-        if (cmd == GX_NOP_CMD) {
+        if (cmd == GX_NOP_CMD || cmd == GX_CMD_METRICS_CMD) {
             if (!consumeBytes(1, sink)) break;
             continue;
         }
@@ -654,7 +654,7 @@ parseBufferedPackets:
             continue;
         }
 
-        if (opcode == GX_CMD_CALL_DL_CMD) {
+        if (IsDisplayListCall(cmd)) {
             if (g_hleGxState.fifoByteCount < 9) break;
             const uint32_t listAddr = ReadBE32(data + 1);
             const uint32_t listSize = ReadBE32(data + 5);
@@ -694,10 +694,14 @@ parseBufferedPackets:
 
             g_hleGxState.currentVtxFmt = vtxFmt;
             g_hleGxState.currentPrim = prim;
+            g_hleGxState.ResetVertex();
+            if (g_hleGxState.currentAttr == GX_VA_NULL) {
+                g_hleGxState.vertsRemaining = 0;
+                continue;
+            }
             g_hleGxState.vertsRemaining = vtxCount;
             g_hleGxState.inBegin = true;
             g_hleGxState.auroraBeginCalled = false;
-            g_hleGxState.ResetVertex();
 
             break;
         }
@@ -870,7 +874,7 @@ static uint32_t ApplyFifoPacketsDirect(const uint8_t* data, uint32_t sizeBytes) 
         const uint8_t cmd = packet[0];
         const uint8_t opcode = cmd & GX_OPCODE_MASK_CMD;
 
-        if (cmd == GX_NOP_CMD) {
+        if (cmd == GX_NOP_CMD || cmd == GX_CMD_METRICS_CMD) {
             offset += 1u;
             continue;
         }

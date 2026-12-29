@@ -1,4 +1,5 @@
 #include "dsp/core.h"
+#include "ax_dsp.h"
 
 #include <algorithm>
 
@@ -49,7 +50,7 @@ u32 WithHigh(u32 value, u16 high) { return (u32(high) << 16) | (value & 0xffff);
 u32 WithLow(u32 value, u16 low) { return (value & 0xffff0000) | low; }
 
 u8 ReadSampleByte(Core& c, u32 address) {
-    address = (address & 0x10000000) ? 0x10000000 | (address & 0x03ffffff) : address & 0x01ffffff;
+    address = AramReadAddress(address);
     const u8 value = c.host->Read(address);
     c.host->Memory(false, address, value);
     return value;
@@ -57,7 +58,7 @@ u8 ReadSampleByte(Core& c, u32 address) {
 
 void WriteSampleByte(Core& c, u32 address, u8 value) {
     // writes always land in mem2
-    address = 0x10000000 | (address & 0x03ffffff);
+    address = AramWriteAddress(address);
     c.host->Write(address, value);
     c.host->Memory(true, address, value);
 }

@@ -16,10 +16,13 @@ public static partial class PpcDecoder
         return (int)(value << shift) >> shift;
     }
 
+    // bo = 1z1zz skips both the cr test and the ctr decrement
+    private static bool IsBranchAlways(int bo) => (bo & 0b10100) == 0b10100;
+
     private static string? TryDecodeCrBranchMnemonic(int bo, int bi)
     {
-        // Mask off the hint bits: BO=001zy (4/5) branches when the CR bit is false, BO=011zy (12/13) when true.
-        var baseBo = bo & 0x1E;
+        // cr-only branches ignore the ctr sense and prediction bits
+        var baseBo = bo & 0b11100;
         if (baseBo is not (4 or 12))
         {
             return null;

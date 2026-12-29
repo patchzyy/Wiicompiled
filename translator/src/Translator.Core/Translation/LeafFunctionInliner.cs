@@ -58,6 +58,8 @@ public sealed record LeafInlineCandidate(
     public int SplicedInstructionCount { get; } = Blocks is null
         ? Body.Count
         : Blocks.Sum(static block => block.Instructions.Count);
+
+    internal GuestAbiContract? Contract { get; init; }
 }
 
 /// <summary>Admission rules for leaf inlining.</summary>
@@ -125,6 +127,7 @@ public static class LeafFunctionInliner
             (int)((long)baseline * policy.MaxCallerGrowthPercent / 100));
         // Allocate the budget before rewriting so the splices and their labels stay in source order.
         var selected = new Dictionary<(string Block, int Index), (LeafInlineCandidate Candidate, CallSiteShape Shape)>();
+        Dictionary<uint, GuestAbiContract>? contracts = null;
         foreach (var block in InliningOrder(function.Blocks))
         {
             for (var index = 0; index < block.Instructions.Count && allowance > 0; index++)
@@ -133,10 +136,24 @@ public static class LeafFunctionInliner
                     candidateProvider(target) is not { } candidate || candidate.SplicedInstructionCount > allowance)
                     continue;
                 selected.Add((block.Label, index), (candidate, shape));
+                if (shape == CallSiteShape.Linked && candidate.Contract is { } contract)
+                    (contracts ??= new())[target] = contract;
                 allowance -= candidate.SplicedInstructionCount;
             }
         }
         if (selected.Count == 0) return new LeafInliningResult(function, 0, 0);
+
+        // the leaf ignores lr, but a caller can still read the link on any successor path
+        HashSet<(string Block, int Index)>? deadLinks = null;
+        if (contracts is not null)
+        {
+            var liveness = GuestStateLivenessAnalyzer.Analyze(
+                function, contracts, GuestStateMask.Empty, new GuestStateLivenessOptions());
+            deadLinks = liveness.DirectCalls.Where(static site => !site.LiveAfter.Lr)
+                .Select(static site => (site.BlockLabel, site.InstructionIndex))
+                .Concat(liveness.DeadThunkLinks)
+                .ToHashSet();
+        }
 
         var sites = 0;
         var guestInstructions = 0;
@@ -157,10 +174,8 @@ public static class LeafFunctionInliner
                 {
                     var (candidate, shape) = site;
                     output ??= new List<IrInstruction>(source.Take(index));
-                    if (shape == CallSiteShape.Linked)
+                    if (shape == CallSiteShape.Linked && deadLinks?.Contains((block.Label, index)) == true)
                     {
-                        // Drop the `lr = <return address>` the call form wrote; nothing can observe it
-                        // once the call is gone, since the callee is proven not to touch LR.
                         output.RemoveAt(output.Count - 1);
                     }
 
@@ -357,7 +372,7 @@ public static class LeafFunctionInliner
             return null;
         }
 
-        var wholeBodyRejection = ClassifyWholeBody(callee);
+        var wholeBodyRejection = ClassifyWholeBody(callee, out var contract);
         if (wholeBodyRejection != LeafInlineRejection.None)
         {
             rejection = wholeBodyRejection;
@@ -369,7 +384,7 @@ public static class LeafFunctionInliner
         return new LeafInlineCandidate(
             entryPoint,
             instructions.Take(instructions.Count - 1).ToArray(),
-            guestAddresses.Count);
+            guestAddresses.Count) { Contract = contract };
     }
 
     /// <summary>
@@ -558,7 +573,7 @@ public static class LeafFunctionInliner
             }
         }
 
-        var wholeBodyRejection = ClassifyWholeBody(callee);
+        var wholeBodyRejection = ClassifyWholeBody(callee, out var contract);
         if (wholeBodyRejection != LeafInlineRejection.None)
         {
             rejection = wholeBodyRejection;
@@ -567,7 +582,7 @@ public static class LeafFunctionInliner
 
         rejection = LeafInlineRejection.None;
         return new LeafInlineCandidate(
-            entryPoint, Array.Empty<IrInstruction>(), guestAddresses.Count, normalized);
+            entryPoint, Array.Empty<IrInstruction>(), guestAddresses.Count, normalized) { Contract = contract };
     }
 
     private static IrBasicBlock[] FoldFallthroughBranches(
@@ -627,7 +642,7 @@ public static class LeafFunctionInliner
 
     /// <summary>
     /// Per-instruction rules shared by both admission shapes: no control transfer, nothing opaque,
-    /// nothing touching the link register whose write the call form just dropped. Terminators are
+    /// nothing touching the link register. Terminators are
     /// classified by the callers, which know where a block ends.
     /// </summary>
     private static LeafInlineRejection ClassifyBodyInstruction(IrInstruction instruction)
@@ -674,9 +689,9 @@ public static class LeafFunctionInliner
     /// create a nested stack-pointer epoch when copied into the caller, but the stack-address/save-restore
     /// passes model one entry stack pointer per function, risking aliased caller stack slots.
     /// </summary>
-    private static LeafInlineRejection ClassifyWholeBody(IrFunction callee)
+    private static LeafInlineRejection ClassifyWholeBody(IrFunction callee, out GuestAbiContract contract)
     {
-        var contract = GuestAbiContractAnalyzer.Analyze(callee);
+        contract = GuestAbiContractAnalyzer.Analyze(callee);
         if (contract.HasFullSynchronizationFence)
         {
             return LeafInlineRejection.FullSynchronizationFence;

@@ -1,6 +1,7 @@
 // gx_transform.cpp - Viewport, Projection, and Matrix Functions
 #include "gx_stream_common.h"
 #include "game_hooks.h"
+#include <dolphin/gx/GXCommandList.h>
 
 namespace {
     static void UpdateProjectionVectorFromMatrix(const float* mtxRowMajor, GXProjectionType projType) {
@@ -17,11 +18,6 @@ namespace {
             g_projectionVector[4] = mtxRowMajor[7];
         }
     }
-
-    static void UpdateProjectionVectorFromProjV(const float* projV) {
-        std::memcpy(g_projectionVector, projV, sizeof(g_projectionVector));
-    }
-
 }
 
 // ============================================================================
@@ -122,7 +118,7 @@ extern "C" void GX__SetProjectionv(uint32_t pa) {
     float m[16]={0.f}; m[0]=v[1]; m[5]=v[3]; m[10]=v[5]; m[11]=v[6];
     if(pt==GX_PERSPECTIVE){ m[2]=v[2]; m[6]=v[4]; m[14]=-1.f; } else { m[3]=v[2]; m[7]=v[4]; m[15]=1.f; }
     GxWorker::Run([mtx = std::to_array(m), pt]() mutable { GXSetProjection(mtx.data(), pt); });
-    UpdateProjectionVectorFromProjV(v.data());
+    UpdateProjectionVectorFromMatrix(m, pt);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetProjectionv, GX__SetProjectionv, (uint32_t pa), (pa));
 
@@ -138,68 +134,118 @@ PPC_NATIVE_OVERRIDE_VOID(GXGetProjectionv, GX__GetProjectionv, (uint32_t pa), (p
 // Matrix Loading
 // ============================================================================
 
-static void LoadPosMtx(const void* raw, uint32_t id) {
-    const auto mtx = GxStream::ReadBEF32Array<12>(raw);
-    GxWorker::Run([mtx, id] { GXLoadPosMtxImm(mtx.data(), id); });
+static void RecordImmediateMtx(const std::array<float, 12>& mtx, uint32_t address, uint32_t rows, uint32_t cols) {
+    WriteDisplayListData(GxCmd::GX_LOAD_XF_REG_CMD, 1);
+    WriteDisplayListData(((rows * cols - 1) << 16) | address, 4);
+    for (uint32_t row = 0; row < rows; ++row) {
+        for (uint32_t col = 0; col < cols; ++col) {
+            WriteDisplayListData(std::bit_cast<uint32_t>(mtx[row * 4 + col]), 4);
+        }
+    }
 }
 
 extern "C" void GX__LoadPosMtxImm(uint32_t ma, uint32_t id) {
-    LoadPosMtx(GuestToHostPtr(ma), id);
+    const void* raw = GuestToHostPtr(ma, 48);
+    if (!raw) return;
+    const auto mtx = GxStream::ReadBEF32Array<12>(raw);
+    if (IsDisplayListActive()) {
+        RecordImmediateMtx(mtx, id * 4, 3, 4);
+        return;
+    }
+    GxWorker::Run([mtx, id] { GXLoadPosMtxImm(mtx.data(), id); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXLoadPosMtxImm, GX__LoadPosMtxImm, (uint32_t ma, uint32_t id), (ma, id));
 
-// The matrix is read at load time, as Dolphin does, since the worker can run well behind the game.
-// Returns false only when the game thread doesn't know the array and the worker must resolve it.
-static bool IndexedMtxArray(uint32_t attr, uint32_t& base, uint32_t& stride) {
-    if (GxWorker::ShouldDefer()) {
-        return ApiVtxArray(attr, base, stride);
+template <GXAttr Attr>
+static void LoadIndexedMtx(uint16_t index, uint32_t id) {
+    constexpr size_t words = Attr == GX_POS_MTX_ARRAY ? 12 : 9;
+    const auto apply = [id](const std::array<float, words>& src) {
+        if constexpr (Attr == GX_POS_MTX_ARRAY) {
+            GXLoadPosMtxImm(src.data(), id);
+        } else {
+            std::array<float, 12> mtx{};
+            for (uint32_t row = 0; row < 3; ++row) {
+                std::copy_n(src.data() + row * 3, 3, mtx.data() + row * 4);
+            }
+            GXLoadNrmMtxImm(mtx.data(), id);
+        }
+    };
+    const auto source = [index](uint32_t base, uint32_t stride) {
+        return base ? base + index * stride : 0u;
+    };
+    const auto read = [](uint32_t addr) -> const void* {
+        constexpr size_t bytes = words * sizeof(float);
+        if (!addr) return nullptr;
+        if (const auto* raw = MemoryInline::GetPointerFast(addr, bytes)) return raw;
+        return Memory::Contains(addr, bytes) ? GuestToHostPtr(addr, bytes) : nullptr;
+    };
+    const auto resolve = [=](uint32_t expected, const std::array<float, words>* snapshot) {
+        const auto& array = g_hleGxState.vtxArray[Attr];
+        const uint32_t actual = source(array.base, array.stride);
+        if (!actual) return;
+        if (snapshot && (actual == expected ||
+                         CanonicalizeGxMainRamAddress(actual) == CanonicalizeGxMainRamAddress(expected))) {
+            apply(*snapshot);
+        } else if (const void* raw = read(actual)) {
+            apply(GxStream::ReadBEF32Array<words>(raw));
+        }
+    };
+
+    // snapshot known arrays before deferral. raw cp writes can rebind them in the queue.
+    uint32_t base = 0, stride = 0;
+    if (GxWorker::ShouldDefer() && ApiVtxArray(Attr, base, stride)) {
+        const uint32_t addr = source(base, stride);
+        if (const void* raw = read(addr)) {
+            const auto snapshot = GxStream::ReadBEF32Array<words>(raw);
+            GxWorker::Submit([=] { resolve(addr, &snapshot); });
+            return;
+        }
     }
-    base = g_hleGxState.vtxArray[attr].base;
-    stride = g_hleGxState.vtxArray[attr].stride;
-    return true;
+    GxWorker::Run([=] { resolve(0, nullptr); });
 }
 
 extern "C" void GX__LoadPosMtxIndx(uint32_t mi, uint32_t id) {
-    uint32_t base = 0, stride = 0;
-    if (!IndexedMtxArray(GX_POS_MTX_ARRAY, base, stride)) {
-        GX_DEFER_CALL(GX__LoadPosMtxIndx, mi, id);
+    if (IsDisplayListActive()) {
+        WriteDisplayListData(GX_LOAD_INDX_A, 1);
+        WriteDisplayListData((mi << 16) | 0xb000u | ((id * 4) & 0xfffu), 4);
         return;
     }
-    if (base == 0 || stride == 0) return;
-    if (const void* raw = GuestToHostPtr(base + mi * stride, 48)) {
-        LoadPosMtx(raw, id);
-    }
+    LoadIndexedMtx<GX_POS_MTX_ARRAY>(static_cast<uint16_t>(mi), id);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXLoadPosMtxIndx, GX__LoadPosMtxIndx, (uint32_t mi, uint32_t id), (mi, id));
 
 extern "C" void GX__LoadNrmMtxImm(uint32_t ma, uint32_t id) {
-    const auto mtx = GxStream::ReadBEF32Array<12>(GuestToHostPtr(ma, 48));
+    const void* raw = GuestToHostPtr(ma, 44);
+    if (!raw) return;
+    const auto mtx = GxStream::ReadBEF32Array<11, 12>(raw);
+    if (IsDisplayListActive()) {
+        RecordImmediateMtx(mtx, 0x400 + id * 3, 3, 3);
+        return;
+    }
     GxWorker::Run([mtx, id] { GXLoadNrmMtxImm(mtx.data(), id); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXLoadNrmMtxImm, GX__LoadNrmMtxImm, (uint32_t ma, uint32_t id), (ma, id));
 
 extern "C" void GX__LoadNrmMtxIndx3x3(uint32_t mi, uint32_t id) {
-    uint32_t base = 0, stride = 0;
-    if (!IndexedMtxArray(GX_NRM_MTX_ARRAY, base, stride)) {
-        GX_DEFER_CALL(GX__LoadNrmMtxIndx3x3, mi, id);
+    if (IsDisplayListActive()) {
+        WriteDisplayListData(GX_LOAD_INDX_B, 1);
+        WriteDisplayListData((mi << 16) | 0x8000u | ((0x400 + id * 3) & 0xfffu), 4);
         return;
     }
-    if (base == 0 || stride == 0) return;
-    if (const void* raw = GuestToHostPtr(base + mi * stride, 36)) {
-        const auto src = GxStream::ReadBEF32Array<9>(raw);
-        std::array<float, 12> mtx{};
-        for (uint32_t row = 0; row < 3; ++row) {
-            std::copy_n(src.data() + row * 3, 3, mtx.data() + row * 4);
-        }
-        GxWorker::Run([mtx, id] { GXLoadNrmMtxImm(mtx.data(), id); });
-    }
+    LoadIndexedMtx<GX_NRM_MTX_ARRAY>(static_cast<uint16_t>(mi), id);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXLoadNrmMtxIndx3x3, GX__LoadNrmMtxIndx3x3, (uint32_t mi, uint32_t id), (mi, id));
 
 extern "C" void GX__LoadTexMtxImm(uint32_t ma, uint32_t id, uint32_t t) {
     const bool threeRows = t == GX_MTX3x4;
     const void* raw = GuestToHostPtr(ma, threeRows ? 48 : 32);
+    if (!raw) return;
     const auto mtx = threeRows ? GxStream::ReadBEF32Array<12>(raw) : GxStream::ReadBEF32Array<8, 12>(raw);
+    if (IsDisplayListActive()) {
+        const uint32_t address = id < GX_PTTEXMTX0 ? id * 4 : 0x500 + (id - GX_PTTEXMTX0) * 4;
+        RecordImmediateMtx(mtx, address, threeRows ? 3 : 2, 4);
+        return;
+    }
     GxWorker::Run([mtx, id, t] { GXLoadTexMtxImm(mtx.data(), id, static_cast<GXTexMtxType>(t)); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXLoadTexMtxImm, GX__LoadTexMtxImm, (uint32_t ma, uint32_t id, uint32_t t), (ma, id, t));

@@ -1,6 +1,5 @@
 #pragma once
-// FPSCR[NI] (non-IEEE flush-to-zero) modeled on the host FP environment, plus
-// the thread-local mirror of that state the hot paths read instead of MXCSR/FPCR.
+// mirror fpscr rounding and flush modes in the host fp environment.
 
 #include "ppc_isa_config.h"
 
@@ -16,11 +15,17 @@
 // MXCSR: FTZ (bit 15, flushes arithmetic *output* denormals) and DAZ (bit 6, treats denormal
 // *inputs* as zero) are two separate bits on x86; both are set/cleared together here.
 inline constexpr uint32_t kMkwFpControlFlushToZeroBits = (1u << 15) | (1u << 6); // FTZ | DAZ
+inline constexpr uint32_t kMkwFpControlRoundingMask = _MM_ROUND_MASK;
+inline constexpr uint32_t kMkwFpControlRoundingBits[] = {
+    _MM_ROUND_NEAREST, _MM_ROUND_TOWARD_ZERO, _MM_ROUND_UP, _MM_ROUND_DOWN
+};
 #elif defined(__aarch64__)
 // FPCR: a single FZ bit (bit 24) flushes both single- and double-precision denormals, both as
 // inputs and outputs - actually a cleaner match to the "flush everything" trade above than x86's
 // two-bit combo, not an extra deviation.
 inline constexpr uint32_t kMkwFpControlFlushToZeroBits = (1u << 24); // FZ
+inline constexpr uint32_t kMkwFpControlRoundingMask = 3u << 22;
+inline constexpr uint32_t kMkwFpControlRoundingBits[] = {0, 3u << 22, 1u << 22, 2u << 22};
 #else
 #error "ppc_isa_fpenv.h has no host FP control register mapping for this architecture"
 #endif
@@ -65,9 +70,9 @@ inline void MkwApplyHostNiMode(uint32_t fpscr) noexcept
 {
     const uint32_t csr = MkwGetHostFpControl();
     const bool wantNi = (fpscr & 0x4u) != 0;
-    const uint32_t want = wantNi
-        ? (csr | kMkwFpControlFlushToZeroBits)
-        : (csr & ~kMkwFpControlFlushToZeroBits);
+    const uint32_t want = (csr & ~(kMkwFpControlFlushToZeroBits | kMkwFpControlRoundingMask))
+        | kMkwFpControlRoundingBits[fpscr & 3u]
+        | (wantNi ? kMkwFpControlFlushToZeroBits : 0u);
     if (want != csr)
         MkwSetHostFpControl(want);
     // `want` has every flush-to-zero bit set or every one clear, so this is exactly

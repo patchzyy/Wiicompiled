@@ -42,7 +42,8 @@ extern "C" uint32_t PPC_RecordFpscr(uint32_t cr) {
 }
 
 extern "C" double PPC_Fctiw(double value) {
-    return PpcFctiwInline(value, CurrentCpuContext()->fpscr);
+    auto& fpscr = CurrentCpuContext()->fpscr;
+    return PpcFctiwInline(value, fpscr, &fpscr);
 }
 
 // stfiwx stores the low 32 bits of an FPR as raw integer data with no

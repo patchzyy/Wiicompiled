@@ -14,13 +14,13 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetBlendMode, GX__SetBlendMode, (uint32_t t, uint32_t
 
 extern "C" void GX__SetColorUpdate(uint32_t en) {
     GX_DEFER_CALL(GX__SetColorUpdate, en);
-    GXSetColorUpdate(static_cast<GXBool>(en));
+    GXSetColorUpdate(en & 1u);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetColorUpdate, GX__SetColorUpdate, (uint32_t en), (en));
 
 extern "C" void GX__SetAlphaUpdate(uint32_t en) {
     GX_DEFER_CALL(GX__SetAlphaUpdate, en);
-    GXSetAlphaUpdate(static_cast<GXBool>(en));
+    GXSetAlphaUpdate(en & 1u);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetAlphaUpdate, GX__SetAlphaUpdate, (uint32_t en), (en));
 
@@ -30,13 +30,13 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetAlphaUpdate, GX__SetAlphaUpdate, (uint32_t en), (e
 
 extern "C" void GX__SetZMode(uint32_t ce, uint32_t f, uint32_t ue) {
     GX_DEFER_CALL(GX__SetZMode, ce, f, ue);
-    GXSetZMode(static_cast<GXBool>(ce), static_cast<GXCompare>(f), static_cast<GXBool>(ue));
+    GXSetZMode(ce & 1u, static_cast<GXCompare>(f & 7u), ue & 1u);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetZMode, GX__SetZMode, (uint32_t ce, uint32_t f, uint32_t ue), (ce, f, ue));
 
 extern "C" void GX__SetZCompLoc(uint32_t bt) {
     GX_DEFER_CALL(GX__SetZCompLoc, bt);
-    GXSetZCompLoc(static_cast<GXBool>(bt));
+    GXSetZCompLoc(bt & 1u);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetZCompLoc, GX__SetZCompLoc, (uint32_t bt), (bt));
 
@@ -52,13 +52,13 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetPixelFmt, GX__SetPixelFmt, (uint32_t pf, uint32_t 
 
 extern "C" void GX__SetDither(uint32_t d) {
     GX_DEFER_CALL(GX__SetDither, d);
-    GXSetDither(static_cast<GXBool>(d));
+    GXSetDither(d & 1u);
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetDither, GX__SetDither, (uint32_t d), (d));
 
 extern "C" void GX__SetDstAlpha(uint32_t en, uint32_t a) {
     GX_DEFER_CALL(GX__SetDstAlpha, en, a);
-    GXSetDstAlpha(static_cast<GXBool>(en), static_cast<u8>(a));
+    GXSetDstAlpha(en & 1u, static_cast<u8>(a));
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetDstAlpha, GX__SetDstAlpha, (uint32_t en, uint32_t a), (en, a));
 
@@ -80,7 +80,9 @@ extern "C" void GX__SetAlphaCompare(uint32_t c0, uint32_t r0, uint32_t op, uint3
 PPC_NATIVE_OVERRIDE_VOID(GXSetAlphaCompare, GX__SetAlphaCompare, (uint32_t c0, uint32_t r0, uint32_t op, uint32_t c1, uint32_t r1), (c0, r0, op, c1, r1));
 
 extern "C" void GX__SetZTexture(uint32_t op, uint32_t f, uint32_t b) {
-    GX_DEFER_CALL(GX__SetZTexture, op, f, b); GXSetZTexture((GXZTexOp)op, (GXTexFmt)f, b); }
+    GX_DEFER_CALL(GX__SetZTexture, op, f, b);
+    GXSetZTexture(static_cast<GXZTexOp>(op & 3u), static_cast<GXTexFmt>(f), b);
+}
 PPC_NATIVE_OVERRIDE_VOID(GXSetZTexture, GX__SetZTexture, (uint32_t op, uint32_t f, uint32_t b), (op, f, b));
 
 // ============================================================================
@@ -94,7 +96,9 @@ extern "C" void GX__SetCullMode(uint32_t m) {
 PPC_NATIVE_OVERRIDE_VOID(GXSetCullMode, GX__SetCullMode, (uint32_t m), (m));
 
 extern "C" void GX__SetCoPlanar(uint32_t en) {
-    GX_DEFER_CALL(GX__SetCoPlanar, en); GXSetCoPlanar((GXBool)en); }
+    GX_DEFER_CALL(GX__SetCoPlanar, en);
+    GXSetCoPlanar(en & 1u);
+}
 PPC_NATIVE_OVERRIDE_VOID(GXSetCoPlanar, GX__SetCoPlanar, (uint32_t en), (en));
 
 extern "C" void GX__SetClipMode(uint32_t m) {

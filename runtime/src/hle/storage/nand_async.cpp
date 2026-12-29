@@ -167,6 +167,7 @@ extern "C" int32_t NANDSafeOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint
     // accType is recorded in the guest struct before anything else, exactly as the
     // library does, so a caller inspecting NANDFileInfo sees the same layout.
     Memory::Write8(fileInfoPtr + 0x88, static_cast<uint8_t>(mode));
+    Memory::Write8(fileInfoPtr + 0x89, 0);
 
     if (mode == 1) {
         if (const auto result = NandCheckSystemSaveRead("NANDSafeOpen", hostPath, mode))
@@ -177,6 +178,7 @@ extern "C" int32_t NANDSafeOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint
     const int32_t fd = OpenFd(hostPath, mode, NandFile::OpenKind::Safe);
     if (fd < 0) return fd;
     Memory::Write32(fileInfoPtr, static_cast<uint32_t>(fd));
+    Memory::Write8(fileInfoPtr + 0x89, NandFile::SafeOpenStage(mode));
     Memory::Write8(fileInfoPtr + 0x8a, NAND_OPEN_FLAG_SAFE_OPEN);
     return NAND_RESULT_OK;
 }
@@ -194,7 +196,7 @@ extern "C" int32_t NANDSafeClose_HLE(uint32_t fileInfoPtr) {
     if (!closed) return NAND_RESULT_INVALID;
     const int32_t fd = static_cast<int32_t>(Memory::Read32(fileInfoPtr));
     const int32_t result = CommitAndCloseFd("NANDSafeClose", fd);
-    if (result == NAND_RESULT_OK) Memory::Write8(fileInfoPtr + 0x8a, *closed);
+    if (result == NAND_RESULT_OK) NandMarkClosed(fileInfoPtr, *closed);
     return result;
 }
 PPC_NATIVE_OVERRIDE(NANDSafeClose, NANDSafeClose_HLE, int32_t, (uint32_t fileInfoPtr), (fileInfoPtr));

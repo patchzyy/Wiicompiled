@@ -574,12 +574,15 @@ class Accelerator {
 public:
     void Setup(AXPBWii* pb) {
         m_pb = pb;
+        // the resampler may finish without consuming any input samples.
+        pb->audio_addr.cur_addr_hi &= 0xbfff;
+        pb->adpcm.pred_scale &= 0x7f;
         m_start = Hilo(pb->audio_addr.loop_addr_hi, pb->audio_addr.loop_addr_lo) & 0x3fffffffu;
         m_end = Hilo(pb->audio_addr.end_addr_hi, pb->audio_addr.end_addr_lo) & 0x3fffffffu;
-        m_current = Hilo(pb->audio_addr.cur_addr_hi, pb->audio_addr.cur_addr_lo) & 0xbfffffffu;
+        m_current = Hilo(pb->audio_addr.cur_addr_hi, pb->audio_addr.cur_addr_lo);
         m_format = pb->audio_addr.sample_format;
         m_gain = static_cast<int16_t>(pb->adpcm.gain);
-        m_pred_scale = pb->adpcm.pred_scale & 0x7f;
+        m_pred_scale = pb->adpcm.pred_scale;
         m_yn1 = pb->adpcm.yn1;
         m_yn2 = pb->adpcm.yn2;
         m_reads_stopped = false;
@@ -590,13 +593,12 @@ public:
             return 0;
         }
 
-        uint16_t raw = CurrentRawSample();
-        uint16_t decode = (m_format >> 2) & 3u;
+        const uint16_t decode = (m_format >> 2) & 3u;
         int16_t value = 0;
         uint8_t step = 2;
 
         if (decode == 0) {
-            raw &= 0xf;
+            const uint16_t raw = CurrentRawSample() & 0xf;
             int32_t nibble = raw >= 8 ? static_cast<int32_t>(raw) - 16 : static_cast<int32_t>(raw);
             const int coef_idx = (m_pred_scale >> 4) & 0x7;
             const int32_t coef1 = m_pb->adpcm.coefs[coef_idx * 2 + 0];
@@ -612,14 +614,15 @@ public:
             } else if ((m_end & 0xf) == 1 && m_current == m_end - 1) {
                 m_current = m_start;
             } else if ((m_current & 15) == 0) {
-                m_pred_scale = ReadAram8((m_current & ~15u) >> 1) & 0x7f;
+                m_pred_scale = ReadAram8(m_current >> 1);
                 m_current += 2;
                 step += 2;
             }
         } else {
-            int16_t pcm = static_cast<int16_t>(raw);
+            // ax leaves the accelerator input register at zero in both mmio modes.
+            const int16_t pcm = decode == 2 ? static_cast<int16_t>(CurrentRawSample()) : 0;
             const uint16_t gain_scale = (m_format >> 4) & 3u;
-            uint8_t gain_shift = gain_scale == 1 ? 0 : (gain_scale == 2 ? 16 : 11);
+            const uint8_t gain_shift = gain_scale == 0 ? 11 : (gain_scale == 2 ? 16 : 0);
             const int coef_idx = (m_pred_scale >> 4) & 0x7;
             const int32_t coef1 = m_pb->adpcm.coefs[coef_idx * 2 + 0];
             const int32_t coef2 = m_pb->adpcm.coefs[coef_idx * 2 + 1];

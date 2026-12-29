@@ -126,14 +126,13 @@ struct DeferredConnectWork {
 
 struct DeferredReceiveWork {
     DeferredNetworkRoute route{};
-    NetworkPollContract::Timeout timeout{};
     uint32_t deviceFd = 0;
     uint32_t wiiFd = 0;
     NativeSocket nativeFd = kInvalidSocket;
     uint64_t socketGeneration = 0;
     uint32_t flags = 0;
-    uint32_t dataAddress = 0;
-    uint32_t dataSize = 0;
+    IoVector data{};
+    IoVector from{};
     std::optional<int32_t> initialResult;
 };
 
@@ -483,6 +482,10 @@ static DeferredConnectPreparation PrepareDeferredConnect(
     return DeferredConnectPreparation::Ready(std::move(work), -SO_EINVAL);
 }
 
+static bool ReceiveWouldBlock(int32_t result) {
+    return result == -SO_EAGAIN || result == -SO_EINPROGRESS || result == -SO_EALREADY;
+}
+
 static DeferredReceivePreparation PrepareDeferredReceive(
     uint32_t fd, uint32_t numIn, uint32_t numOut, uint32_t vectorPtr) {
     const uint64_t count = static_cast<uint64_t>(numIn) + numOut;
@@ -504,19 +507,18 @@ static DeferredReceivePreparation PrepareDeferredReceive(
         return DeferredReceivePreparation::Error(-SO_EBADF);
     }
     const uint32_t flags = Memory::Read32(control.address + 4u);
-    const bool hasFrom = numOut > 1 && vectors[numIn + 1u].address &&
-                         vectors[numIn + 1u].size >= 8u;
-    if (!data.size || socket->type != SOCK_STREAM || socket->nonblocking || (flags & 0x04u) || hasFrom) {
+    if (socket->nonblocking || (flags & 0x04u) || (!data.size && socket->type == SOCK_STREAM)) {
         return DeferredReceivePreparation::NotApplicable();
     }
 
     // Try the nonblocking read itself; readiness can be lost to another reader.
-    const int32_t result = ReceiveFromNow(wiiFd, flags, data.address, data.size);
-    if (result != -SO_EAGAIN) {
+    const IoVector from = numOut > 1 ? vectors[numIn + 1u] : IoVector{};
+    const int32_t result = ReceiveFromNow(wiiFd, flags, data.address, data.size,
+                                          from.address, from.size);
+    if (!ReceiveWouldBlock(result)) {
         return DeferredReceivePreparation::Error(result);
     }
     DeferredReceiveWork work{};
-    work.timeout = NetworkPollContract::Timeout::FromMilliseconds(1000);
     work.deviceFd = fd;
     work.wiiFd = wiiFd;
     work.nativeFd = socket->native;
@@ -524,8 +526,8 @@ static DeferredReceivePreparation PrepareDeferredReceive(
     work.flags = flags & 0x03u;
     // IOS async callers retain output storage until their callback. The work
     // owns copied addresses, never pointers into the caller's vector array.
-    work.dataAddress = data.address;
-    work.dataSize = data.size;
+    work.data = data;
+    work.from = from;
     return DeferredReceivePreparation::Ready(std::move(work), -SO_ENOMEM);
 }
 
@@ -1055,8 +1057,7 @@ static bool ReceiveIsReady(const DeferredReceiveWork& work) {
     return result < 0 || (result > 0 && descriptor.revents != 0);
 }
 
-static std::optional<int32_t> ProbeDeferredReceive(
-    const DeferredReceiveWork& work, NetworkPollContract::Timeout::TimePoint now) {
+static std::optional<int32_t> ProbeDeferredReceive(const DeferredReceiveWork& work) {
     if (work.initialResult) {
         return *work.initialResult;
     }
@@ -1064,13 +1065,14 @@ static std::optional<int32_t> ProbeDeferredReceive(
         !SocketIdentityIsCurrent(work.wiiFd, work.nativeFd, work.socketGeneration)) {
         return -SO_ENOTCONN;
     }
-    const bool expired = work.timeout.IsExpired(now);
-    if (!expired && !ReceiveIsReady(work)) {
+    const bool nonblocking = g_sockets[work.wiiFd].nonblocking;
+    if (!nonblocking && !ReceiveIsReady(work)) {
         return std::nullopt;
     }
-    const int32_t result = ReceiveFromNow(work.wiiFd, work.flags, work.dataAddress, work.dataSize);
+    const int32_t result = ReceiveFromNow(work.wiiFd, work.flags, work.data.address, work.data.size,
+                                          work.from.address, work.from.size);
     // A competing read or a spurious readiness event must not shorten the wait.
-    if (result == -SO_EAGAIN && !expired) {
+    if (ReceiveWouldBlock(result) && !nonblocking) {
         return std::nullopt;
     }
     return result;
@@ -1201,7 +1203,7 @@ bool Network_HLE_ProcessCompletions(CpuContext* cpu) {
         }
         std::optional<int32_t> result;
         try {
-            result = ProbeDeferredReceive(work, now);
+            result = ProbeDeferredReceive(work);
         } catch (const Memory::AccessViolation&) {
             result = -SO_EINVAL;
         }

@@ -35,7 +35,8 @@ public static class GuestHelperEffectCatalog
         PollLoops.ServiceHelper
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
-    internal static bool RequiresMaterializedContext(string target) => ContextHelpers.Contains(target);
+    internal static bool RequiresMaterializedContext(string target) =>
+        ContextHelpers.Contains(target) || OverflowHelpers.Contains(target);
 
     // The effects below are constants, so one shared instance per distinct
     // effect is handed out instead of allocating a record per call site.
@@ -102,13 +103,13 @@ public static class GuestHelperEffectCatalog
         "PPC_Mftb", "PPC_Mftbu", "PPC_TrapWord"
     };
 
-    private static readonly string[] XerReadWriteHelpers =
+    // overflow helpers update xer through the current cpu context
+    private static readonly FrozenSet<string> OverflowHelpers = new[]
     {
-        "PPC_UpdateCarryAdd", "PPC_UpdateCarrySub", "PPC_UpdateCarryShiftRight",
         "PPC_Addco", "PPC_Addeo", "PPC_Addmeo", "PPC_Addo", "PPC_Addzeo",
         "PPC_Subfco", "PPC_Subfeo", "PPC_Subfmeo", "PPC_Subfo", "PPC_Subfzeo",
         "PPC_Divwo", "PPC_Divwuo", "PPC_Mullwo", "PPC_Nego"
-    };
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Helpers that implicitly touch FPSCR or GQR state, which stays authoritative in CpuContext
@@ -135,8 +136,11 @@ public static class GuestHelperEffectCatalog
     {
         var entries = new Dictionary<string, GuestHelperEffect>(StringComparer.OrdinalIgnoreCase);
         foreach (var helper in PureHelpers) entries.Add(helper, NoEffect);
-        foreach (var helper in XerReadWriteHelpers) entries.Add(helper, CarryUpdate);
+        foreach (var helper in OverflowHelpers) entries.Add(helper, CarryUpdate);
         foreach (var helper in FpscrAndGqrHelpers) entries.Add(helper, NoEffect);
+        entries.Add("PPC_UpdateCarryAdd", CarryUpdate);
+        entries.Add("PPC_UpdateCarrySub", CarryUpdate);
+        entries.Add("PPC_UpdateCarryShiftRight", CarryUpdate);
         entries.Add("PPC_GetCarry", CarryRead);
         entries.Add("OSSystemCall", SystemCallBoundary);
         // guest callbacks run on a copy of the registers, with their frames below the caller's r1

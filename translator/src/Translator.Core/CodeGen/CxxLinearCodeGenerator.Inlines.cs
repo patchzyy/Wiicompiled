@@ -59,6 +59,18 @@ public sealed partial class CxxLinearCodeGenerator
         stackFacts.TryResolve(address, out var offset) &&
         offset is >= short.MinValue and <= short.MaxValue - 7;
 
+    // float stores truncate the original double, while integer stores round before scaling.
+    private static string ToPsqStoreExpression(
+        IrValue source, long w, RepresentationEnvironment types, IReadOnlyDictionary<string, bool> localPaired)
+    {
+        var value = ToExpression(source, types);
+        if (IsPairedFloatValue(source, localPaired))
+            return value;
+        return w == 0 && HasSeparatePs1(source)
+            ? $"PpcPsqStoreSource{{{value}, {Ps1Name(KnownSingleFprBit(source.RegisterName))}}}"
+            : $"PpcPsqStoreSource{{{value}}}";
+    }
+
     /// <summary>
     /// Tries to emit inline C++ code for a PPC helper call instead of generating a function call.
     /// Returns true if inline code was emitted, false if the caller should fall back to function call.
@@ -177,7 +189,7 @@ public sealed partial class CxxLinearCodeGenerator
                     var helper = stack
                         ? "PPC_PsqStKnownStackInline"
                         : "PPC_PsqStKnownInline";
-                    var value = WrapForPaired(1);
+                    var value = ToPsqStoreExpression(call.Arguments[1], knownW, types, localPaired);
                     if (!stack && !guardedKnown && knownW == 0 && knownI == 0 && knownGqr == 0 &&
                         _nativeFprs?.QuietPair(call.Arguments[1]) is { } quiet)
                     {
@@ -185,12 +197,9 @@ public sealed partial class CxxLinearCodeGenerator
                         sb.AppendLine($"{pad}PpcStoreQuietPairPsqFloatInline{suffix}({address}, {quiet});");
                         return true;
                     }
-                    // An FPR held as a scalar double reaches psq_st through PPC_PsFromScalarInline,
-                    // which puts one single in both lanes; the Scalar helpers take the double and
-                    // store that same pair without building it (prologue saves of f14..f31).
                     var knownHelperCall = $"{helper}<{knownW}u, {knownI}u, 0x{knownGqr:X8}u>(ctx, {address}, {value})";
-                    if (call.Arguments.Count > 1 && !IsPairedFloatValue(call.Arguments[1], localPaired) &&
-                        !HasSeparatePs1(call.Arguments[1]))
+                    if (!IsPairedFloatValue(call.Arguments[1], localPaired) &&
+                        (knownW == 1 || !HasSeparatePs1(call.Arguments[1])))
                     {
                         if (stack && !guardedKnown && knownW == 0 && knownI == 0 && knownGqr == 0 &&
                             call.Arguments[0].RegisterName is { } temporary && !IsCpuRegister(temporary) &&
@@ -495,7 +504,7 @@ public sealed partial class CxxLinearCodeGenerator
                     storeI is >= 0 and < 8)
                 {
                     var addr = GetArg(0);
-                    var value = WrapForPaired(1);
+                    var value = ToPsqStoreExpression(call.Arguments[1], storeW, types, localPaired);
                     var stackStore = IsPsqStackSlot(stackFacts, call.Arguments[0]);
                     sb.AppendLine(!stackStore && IsGqrHoisted(storeI)
                         ? $"{pad}PPC_PsqStGqrInline<{storeW}u, {storeI}u>(ctx, {HoistedGqrName(storeI)}, {addr}, {value});"

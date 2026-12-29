@@ -688,8 +688,8 @@ public sealed partial class CxxLinearCodeGenerator
                             break;
 
                         case IrJumpTable table:
-                            var selectorExpr = ToExpression(IrValue.Register(table.Selector), types);
-                            body.AppendLine($"    switch (static_cast<uint32_t>({selectorExpr})) {{");
+                            var selectorExpr = IndirectBranchTarget(IrValue.Register(table.Selector), types);
+                            body.AppendLine($"    switch ({selectorExpr}) {{");
                             foreach (var jt in table.Cases)
                             {
                                 var caseLabel = RequireLabel(jt.TargetLabel, labelNames, block.Label, signature.Name);
@@ -741,8 +741,8 @@ public sealed partial class CxxLinearCodeGenerator
                     body.AppendLine("    return;");
                     body.AppendLine("lr_continuation_dispatch:");
                     EmitLocalLrContinuationDispatch(body, "    ", labelNames);
-                    body.AppendLine("    if (TranslatedFunctionRegistry::FindByAddressPtr(ctx->lr) != nullptr) {");
-                    body.AppendLine("        InvokeIndirectCpu(ctx->lr, ctx);");
+                    body.AppendLine($"    if (TranslatedFunctionRegistry::FindByAddressPtr({LrBranchTarget}) != nullptr) {{");
+                    body.AppendLine($"        InvokeIndirectCpu({LrBranchTarget}, ctx);");
                     body.AppendLine("    }");
                     body.AppendLine("    return;");
                 }

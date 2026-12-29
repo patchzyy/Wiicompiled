@@ -1,7 +1,6 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
-using System.Linq;
 using Translator.Core.Loading;
 
 namespace Translator.Core.Disassembly;
@@ -23,12 +22,12 @@ internal static class JumpTableDetector
     {
         targets = Array.Empty<uint>();
         boundIsGuessed = false;
-        if (!indexByAddress.TryGetValue(bctrAddress, out var bctrIndex))
+        if (!indexByAddress.TryGetValue(bctrAddress, out var bctrIndex) || ordered[bctrIndex].Mnemonic != "bctr")
         {
             return false;
         }
 
-        var mtctrIndex = FindPrevious(ordered, bctrIndex, "mtctr", limit: 6);
+        var mtctrIndex = FindMtctr(ordered, bctrIndex);
         if (mtctrIndex < 0)
         {
             return false;
@@ -38,9 +37,8 @@ internal static class JumpTableDetector
         {
             return false;
         }
-        var targetRegister = ctrOperand.Name;
 
-        var loadIndex = FindPreviousLoad(ordered, mtctrIndex, targetRegister);
+        var loadIndex = FindPreviousLoad(ordered, mtctrIndex, ctrOperand.Number);
         if (loadIndex < 0)
         {
             return false;
@@ -48,7 +46,7 @@ internal static class JumpTableDetector
 
         var load = ordered[loadIndex];
         var stride = load.Mnemonic switch { "lbzx" => 1, "lhzx" or "lhax" => 2, "lwzx" => 4, _ => 0 };
-        if (stride == 0 || !TryResolveTable(ordered, loadIndex, image, out var tableBase, out var indexReg))
+        if (stride == 0 || !TryResolveTable(ordered, loadIndex, image, out var tableBase, out var indexReg, out var setupIndex))
             return false;
 
         var baseReg = (PpcRegisterOperand)load.Operands[1];
@@ -62,12 +60,13 @@ internal static class JumpTableDetector
         var indexStride = stride;
         if (indexLoad >= 0)
         {
-            if (!TryResolveTable(ordered, indexLoad, image, out indexBase, out indexReg))
+            if (!TryResolveTable(ordered, indexLoad, image, out indexBase, out indexReg, out var indexSetup))
                 return false;
+            setupIndex = Math.Min(setupIndex, indexSetup);
             indexStride = ordered[indexLoad].Mnemonic == "lbzx" ? 1 : 2;
         }
 
-        if (!TryFindUpperBound(ordered, indexLoad >= 0 ? indexLoad : loadIndex, bctrIndex, indexReg,
+        if (!TryFindUpperBound(ordered, setupIndex, indexLoad >= 0 ? indexLoad : loadIndex, bctrIndex, indexReg,
                 indexStride, out var upperBound, out var guessed) || upperBound < 0 || upperBound >= MaxEntryCount)
             return false;
 
@@ -82,13 +81,13 @@ internal static class JumpTableDetector
                 return false;
             if (load.Mnemonic == "lhax")
                 entry = unchecked((uint)(short)entry);
-            var target = relative ? unchecked(tableBase + (entry << shift)) : entry;
+            var target = (relative ? unchecked(tableBase + (entry << shift)) : entry) & ~3u;
 
             if (!indexByAddress.ContainsKey(target))
             {
                 // Allow targets that haven't been decoded yet as long as they
                 // fall within the current function's decoding window.
-                if (target < functionStart || target >= functionEnd || (target & 3) != 0)
+                if (target < functionStart || target >= functionEnd)
                 {
                     return false;
                 }
@@ -111,16 +110,39 @@ internal static class JumpTableDetector
     }
 
     private static bool TryResolveTable(IReadOnlyList<PpcInstruction> ordered, int loadIndex,
-        ProgramImage image, out uint tableBase, out PpcRegisterOperand index)
+        ProgramImage image, out uint tableBase, out PpcRegisterOperand index, out int setupIndex)
     {
         tableBase = 0;
+        setupIndex = -1;
         index = null!;
-        if (ordered[loadIndex].Operands is not [_, PpcRegisterOperand baseReg, PpcRegisterOperand indexReg])
+        if (ordered[loadIndex].Operands is not [_, PpcRegisterOperand { Number: not 0 } baseReg, PpcRegisterOperand indexReg])
             return false;
 
         index = indexReg;
-        return TryResolveLisAddiConstant(ordered, loadIndex, baseReg.Name, out tableBase) ||
-               TryResolvePcRelativeLoadedConstant(ordered, loadIndex, baseReg.Name, image, out tableBase);
+        setupIndex = PreviousDefinition(ordered, loadIndex, baseReg.Number);
+        if (setupIndex < 0)
+            return false;
+
+        var ins = ordered[setupIndex];
+        if (ins.Mnemonic == "lwz" && ins.Operands is [_, PpcDisplacementOperand literal])
+            return TryResolvePicTable(ordered, setupIndex, literal, image, out tableBase, out setupIndex);
+
+        var offset = 0;
+        if (ins.Mnemonic is "addi" or "ori" &&
+            ins.Operands is [_, PpcRegisterOperand source, PpcImmediateOperand imm])
+        {
+            offset = ins.Mnemonic == "addi" ? (short)imm.Value : (ushort)imm.Value;
+            setupIndex = PreviousDefinition(ordered, setupIndex, source.Number);
+            if (setupIndex < 0)
+                return false;
+            ins = ordered[setupIndex];
+        }
+
+        if (ins.Mnemonic != "lis" || ins.Operands is not [_, PpcImmediateOperand high])
+            return false;
+
+        tableBase = unchecked((uint)((high.Value << 16) + offset));
+        return true;
     }
 
     private static bool TryReadEntry(ProgramImage image, uint table, uint slot, int stride, out uint value)
@@ -148,9 +170,9 @@ internal static class JumpTableDetector
         for (var i = load + 1; i < mtctr; i++)
         {
             var ins = ordered[i];
-            if (ins.IsCall || DefinesGpr(ins, tableBase))
+            if (DefinesGpr(ins, tableBase))
                 return false;
-            if (ins.Operands.Count == 0 || ins.Operands[0] is not PpcRegisterOperand dest || dest.Number != register)
+            if (!DefinesGpr(ins, register))
                 continue;
             if (!relative && ins.Mnemonic == "add" &&
                 ins.Operands is [_, PpcRegisterOperand left, PpcRegisterOperand right] &&
@@ -161,7 +183,7 @@ internal static class JumpTableDetector
                      ins.Operands is [_, PpcRegisterOperand src, PpcImmediateOperand { Value: 2 },
                          PpcImmediateOperand { Value: 0 }, PpcImmediateOperand { Value: 29 }] && src.Number == register)
                 shift = 2;
-            else if (DefinesGpr(ins, register))
+            else
                 return false;
         }
         return relative || shift == 0;
@@ -189,246 +211,113 @@ internal static class JumpTableDetector
         return -1;
     }
 
-    private static int FindPrevious(IReadOnlyList<PpcInstruction> ordered, int startIndex, string mnemonic, int limit)
+    private static int FindMtctr(IReadOnlyList<PpcInstruction> ordered, int startIndex)
     {
-        for (var i = startIndex - 1; i >= 0 && startIndex - i <= limit; i--)
+        for (var i = startIndex - 1; i >= 0 && startIndex - i <= 6; i--)
         {
-            // Comparison already ignores case, so lowering the needle only
-            // allocated a copy of it.
-            if (string.Equals(ordered[i].Mnemonic, mnemonic, StringComparison.OrdinalIgnoreCase))
+            var ins = ordered[i];
+            if (!HasLocalFallthrough(ins, ordered[i + 1]))
+                break;
+            if (ins.Mnemonic == "mtctr")
+                return i;
+
+            // a counted branch updates ctr even on fallthrough
+            var fields = new PpcWordFields(ins.Word);
+            if ((fields.PrimaryOpcode == 16 || (fields.PrimaryOpcode == 19 && fields.ExtendedOpcode == 16)) &&
+                (fields.GprField0 & 4) == 0)
+                break;
+        }
+        return -1;
+    }
+
+    private static bool HasLocalFallthrough(PpcInstruction ins, PpcInstruction next) =>
+        ins.EndAddress == next.Address && !ins.IsCall && !ins.IsUnconditionalBranch &&
+        (!ins.IsReturn || ins.IsConditionalBranch);
+
+    private static int FindPreviousLoad(IReadOnlyList<PpcInstruction> ordered, int startIndex, int register)
+    {
+        for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
+        {
+            var ins = ordered[i];
+            if (!HasLocalFallthrough(ins, ordered[i + 1]))
+                break;
+            if (ins.Mnemonic is ("lwzx" or "lwz" or "lbzx" or "lhzx" or "lhax") &&
+                ins.Operands.Count > 0 && ins.Operands[0] is PpcRegisterOperand dest && dest.Number == register)
+                return i;
+        }
+        return -1;
+    }
+
+    private static int PreviousDefinition(IReadOnlyList<PpcInstruction> ordered, int startIndex, int register)
+    {
+        for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
+        {
+            var ins = ordered[i];
+            if (ins.IsCall && register is 0 or >= 3 and <= 12)
+                break;
+            if (DefinesGpr(ins, register))
+                return i;
+        }
+        return -1;
+    }
+
+    private static bool TryResolvePicTable(IReadOnlyList<PpcInstruction> ordered, int loadIndex,
+        PpcDisplacementOperand literal, ProgramImage image, out uint value, out int setupIndex)
+    {
+        value = 0;
+        setupIndex = -1;
+        var register = literal.BaseRegisterNumber;
+        if (register == 0)
+            return false;
+
+        var add = PreviousDefinition(ordered, loadIndex, register);
+        if (add < 0 || ordered[add].Mnemonic != "add" ||
+            ordered[add].Operands is not [_, PpcRegisterOperand left, PpcRegisterOperand right] ||
+            (left.Number == register) == (right.Number == register))
+            return false;
+
+        var offset = PreviousDefinition(ordered, add, left.Number == register ? right.Number : left.Number);
+        if (offset < 0 || ordered[offset].Mnemonic != "lwz" ||
+            ordered[offset].Operands is not [_, PpcDisplacementOperand displacement] ||
+            displacement.BaseRegisterNumber != register)
+            return false;
+
+        var mflr = PreviousDefinition(ordered, add, register);
+        if (mflr < 0 || mflr >= offset || ordered[mflr].Mnemonic != "mflr")
+            return false;
+
+        setupIndex = FindLinkBefore(ordered, mflr);
+        if (setupIndex < 0)
+            return false;
+        var linkAddress = ordered[setupIndex].EndAddress;
+        if (!TryReadWord(image, AddSigned(linkAddress, displacement.Offset), out var picOffset))
+            return false;
+
+        var picBase = unchecked(linkAddress + picOffset);
+        return TryReadWord(image, AddSigned(picBase, literal.Offset), out value);
+    }
+
+    private static int FindLinkBefore(IReadOnlyList<PpcInstruction> ordered, int startIndex)
+    {
+        for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
+        {
+            var ins = ordered[i];
+            if (ins.Mnemonic == "mtlr")
+                break;
+
+            // a bl over inline data still sets lr even when classified as a local jump
+            if (ins.IsCall || ins.Mnemonic == "bl")
             {
+                if (ins.IsConditionalBranch && ((ins.Word >> 21) & 0b10100) != 0b10100)
+                    break;
                 return i;
             }
         }
         return -1;
     }
 
-    private static int FindPreviousLoad(IReadOnlyList<PpcInstruction> ordered, int startIndex, string register)
-    {
-        for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
-        {
-            var ins = ordered[i];
-            if (ins.Operands.Count == 0 || ins.Operands[0] is not PpcRegisterOperand dest)
-            {
-                continue;
-            }
-
-            if (!string.Equals(dest.Name, register, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            // Decoder mnemonics are lowercase by construction.
-            if (ins.Mnemonic is "lwzx" or "lwz" or "lbzx" or "lhzx" or "lhax")
-            {
-                return i;
-            }
-        }
-
-        return -1;
-    }
-
-    private static bool TryResolveLisAddiConstant(IReadOnlyList<PpcInstruction> ordered, int startIndex, string register, out uint value)
-    {
-        var haveOffset = false;
-        int offset = 0;
-        var baseRegister = register;
-        for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
-        {
-            var ins = ordered[i];
-            if (ins.Operands.Count == 0 || ins.Operands[0] is not PpcRegisterOperand dest)
-            {
-                continue;
-            }
-
-            if (!string.Equals(dest.Name, baseRegister, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            var mnemonic = ins.Mnemonic;
-            if (!haveOffset && mnemonic == "addi" && ins.Operands.Count >= 3 && ins.Operands[1] is PpcRegisterOperand addBase &&
-                ins.Operands[2] is PpcImmediateOperand addImm)
-            {
-                offset = (short)addImm.Value;
-                haveOffset = true;
-                // Track the source register so we can resolve lis/addi from a different base.
-                baseRegister = addBase.Name;
-                continue;
-            }
-
-            if (mnemonic == "lis" && ins.Operands.Count >= 2 && ins.Operands[1] is PpcImmediateOperand hiImm)
-            {
-                var hi = hiImm.Value << 16;
-                var low = haveOffset ? offset : 0;
-                value = unchecked((uint)(hi + low));
-                return true;
-            }
-        }
-
-        value = 0;
-        return false;
-    }
-
-    private static bool TryResolvePcRelativeLoadedConstant(
-        IReadOnlyList<PpcInstruction> ordered,
-        int startIndex,
-        string register,
-        ProgramImage image,
-        out uint value)
-    {
-        for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
-        {
-            var ins = ordered[i];
-            if (!string.Equals(ins.Mnemonic, "lwz", StringComparison.OrdinalIgnoreCase) ||
-                ins.Operands.Count < 2 ||
-                ins.Operands[0] is not PpcRegisterOperand dest ||
-                ins.Operands[1] is not PpcDisplacementOperand displacement ||
-                !RegistersEqual(dest.Name, register))
-            {
-                continue;
-            }
-
-            if (!TryResolvePicBaseRegister(ordered, i, displacement.BaseRegister, image, out var picBase))
-            {
-                continue;
-            }
-
-            var literalAddress = AddSigned(picBase, displacement.Offset);
-            if (TryReadWord(image, literalAddress, out value))
-            {
-                return true;
-            }
-        }
-
-        value = 0;
-        return false;
-    }
-
-    private static bool TryResolvePicBaseRegister(
-        IReadOnlyList<PpcInstruction> ordered,
-        int startIndex,
-        string register,
-        ProgramImage image,
-        out uint value)
-    {
-        for (var addIndex = startIndex - 1; addIndex >= 0 && startIndex - addIndex <= MaxBacktrackInstructions; addIndex--)
-        {
-            var add = ordered[addIndex];
-            if (!string.Equals(add.Mnemonic, "add", StringComparison.OrdinalIgnoreCase) ||
-                add.Operands.Count < 3 ||
-                add.Operands[0] is not PpcRegisterOperand dest ||
-                add.Operands[1] is not PpcRegisterOperand left ||
-                add.Operands[2] is not PpcRegisterOperand right ||
-                !RegistersEqual(dest.Name, register))
-            {
-                continue;
-            }
-
-            string offsetRegister;
-            if (RegistersEqual(left.Name, register))
-            {
-                offsetRegister = right.Name;
-            }
-            else if (RegistersEqual(right.Name, register))
-            {
-                offsetRegister = left.Name;
-            }
-            else
-            {
-                continue;
-            }
-
-            if (!TryFindRegisterDisplacementLoadBefore(ordered, addIndex, offsetRegister, register, out var offsetLoad) ||
-                !TryFindMflrBefore(ordered, offsetLoad.Index, register, out var mflrIndex) ||
-                !TryFindLinkCallBefore(ordered, mflrIndex, out var linkAddress))
-            {
-                continue;
-            }
-
-            var offsetAddress = AddSigned(linkAddress, offsetLoad.Displacement);
-            if (!TryReadWord(image, offsetAddress, out var picOffset))
-            {
-                continue;
-            }
-
-            value = unchecked(linkAddress + picOffset);
-            return true;
-        }
-
-        value = 0;
-        return false;
-    }
-
-    private static bool TryFindRegisterDisplacementLoadBefore(
-        IReadOnlyList<PpcInstruction> ordered,
-        int startIndex,
-        string destinationRegister,
-        string baseRegister,
-        out (int Index, int Displacement) result)
-    {
-        for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
-        {
-            var ins = ordered[i];
-            if (string.Equals(ins.Mnemonic, "lwz", StringComparison.OrdinalIgnoreCase) &&
-                ins.Operands.Count >= 2 &&
-                ins.Operands[0] is PpcRegisterOperand dest &&
-                ins.Operands[1] is PpcDisplacementOperand displacement &&
-                RegistersEqual(dest.Name, destinationRegister) &&
-                RegistersEqual(displacement.BaseRegister, baseRegister))
-            {
-                result = (i, displacement.Offset);
-                return true;
-            }
-        }
-
-        result = default;
-        return false;
-    }
-
-    private static bool TryFindMflrBefore(
-        IReadOnlyList<PpcInstruction> ordered,
-        int startIndex,
-        string destinationRegister,
-        out int mflrIndex)
-    {
-        for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
-        {
-            var ins = ordered[i];
-            if (string.Equals(ins.Mnemonic, "mflr", StringComparison.OrdinalIgnoreCase) &&
-                ins.Operands.Count >= 1 &&
-                ins.Operands[0] is PpcRegisterOperand dest &&
-                RegistersEqual(dest.Name, destinationRegister))
-            {
-                mflrIndex = i;
-                return true;
-            }
-        }
-
-        mflrIndex = -1;
-        return false;
-    }
-
-    private static bool TryFindLinkCallBefore(
-        IReadOnlyList<PpcInstruction> ordered,
-        int startIndex,
-        out uint linkAddress)
-    {
-        for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
-        {
-            var ins = ordered[i];
-            if (ins.IsCall)
-            {
-                linkAddress = ins.EndAddress;
-                return true;
-            }
-        }
-
-        linkAddress = 0;
-        return false;
-    }
-
-    private static bool TryFindUpperBound(IReadOnlyList<PpcInstruction> ordered, int startIndex, int bctrIndex, PpcRegisterOperand register,
+    private static bool TryFindUpperBound(IReadOnlyList<PpcInstruction> ordered, int setupIndex, int startIndex,
+                                          int bctrIndex, PpcRegisterOperand register,
                                           int stride, out int upperBound, out bool guessed)
     {
         guessed = false;
@@ -449,7 +338,7 @@ internal static class JumpTableDetector
                     // The compare alone does not limit the index. Only a guard branch that
                     // leaves on greater than proves the compared value is 0..bound, and only
                     // a derivation that maps that value to entry 0..bound keeps the bound.
-                    guessed = !IsBoundedDispatch(ordered, i, startIndex, bctrIndex) ||
+                    guessed = !IsBoundedDispatch(ordered, setupIndex, i, startIndex, bctrIndex) ||
                               !DerivationKeepsEntryBound(derivations, bound, stride);
                     if (maskBound >= 0 && (guessed || bound > maskBound || bound < 0))
                         break;
@@ -490,7 +379,7 @@ internal static class JumpTableDetector
         if (maskIndex >= 0)
         {
             upperBound = maskBound;
-            guessed = !IsBoundedDispatch(ordered, maskIndex, startIndex, bctrIndex, masked: true);
+            guessed = !IsBoundedDispatch(ordered, setupIndex, maskIndex, startIndex, bctrIndex, masked: true);
             return true;
         }
 
@@ -574,7 +463,8 @@ internal static class JumpTableDetector
     // leave that range, and nothing else may branch into it, so every path to the dispatch
     // passed the guard and every derivation of the index. The disassembler repeats this
     // check once the whole function is decoded, since later cases can add incoming edges.
-    private static bool IsBoundedDispatch(IReadOnlyList<PpcInstruction> ordered, int compareIndex, int loadIndex, int bctrIndex, bool masked = false)
+    private static bool IsBoundedDispatch(IReadOnlyList<PpcInstruction> ordered, int setupIndex, int compareIndex,
+                                          int loadIndex, int bctrIndex, bool masked = false)
     {
         var compare = ordered[compareIndex];
         if (!masked && compare.Mnemonic != "cmplwi")
@@ -582,11 +472,18 @@ internal static class JumpTableDetector
             return false;
         }
 
-        var rangeStart = compare.EndAddress;
+        // an edge can bypass the table base even when it still passes the selector guard
+        var rangeStart = ordered[Math.Min(setupIndex, compareIndex)].EndAddress;
         var rangeEnd = ordered[bctrIndex].Address;
         bool InsideRange(uint target) => target >= rangeStart && target <= rangeEnd;
         for (var i = 0; i < ordered.Count; i++)
         {
+            // the setup link itself reaches the next decoded instruction with lr initialized
+            if (i == setupIndex && i < compareIndex && ordered[i].Mnemonic is ("bl" or "bcl") &&
+                ordered[i].BranchTargets is [var linkTarget] && linkTarget == ordered[i + 1].Address)
+                continue;
+            if (i >= setupIndex && i < compareIndex && !HasLocalFallthrough(ordered[i], ordered[i + 1]))
+                return false;
             if (i > compareIndex && i < bctrIndex)
             {
                 continue;
@@ -685,11 +582,18 @@ internal static class JumpTableDetector
     // counts sources (or, extsb, stwx, cmpw); read the decoded destination instead.
     private static bool DefinesGpr(PpcInstruction ins, int register)
     {
-        if (ins.Mnemonic is "rlwinm" or "rlwinm." or "andi." or "lbzx" or "lhzx")
+        if (ins.Mnemonic == "nop")
+            return false;
+        if (ins.Mnemonic is "rlwinm" or "rlwinm." or "andi." or "lbzx" or "lhzx" or
+            "lis" or "addi" or "ori" or "lwz" or "mflr" or "add")
             return ins.Operands.Count > 0 && ins.Operands[0] is PpcRegisterOperand target && target.Number == register;
 
-        // string loads write a run of registers, not just the first operand
-        if (ins.Word >> 26 != 31 || ins.Mnemonic is "lswi" or "lswx")
+        // lswi reads ra without updating it, even when it supplies the table base
+        if (ins.Mnemonic == "lswi" &&
+            ins.Operands is [PpcRegisterOperand first, _, PpcImmediateOperand count])
+            return ((register - first.Number) & 31) * 4 < (count.Value == 0 ? 32 : count.Value);
+
+        if (ins.Word >> 26 != 31 || ins.Mnemonic == "lswx")
         {
             return PpcRegisterEffects.MayWriteGpr(ins.Word, register);
         }
@@ -701,7 +605,8 @@ internal static class JumpTableDetector
             return true;
         }
 
-        if (mnemonic.StartsWith("st", StringComparison.Ordinal) ||
+        if (mnemonic.StartsWith("lf", StringComparison.Ordinal) ||
+            mnemonic.StartsWith("st", StringComparison.Ordinal) ||
             mnemonic.StartsWith("cmp", StringComparison.Ordinal) ||
             mnemonic.StartsWith("mt", StringComparison.Ordinal) ||
             mnemonic.StartsWith("dcb", StringComparison.Ordinal) ||
@@ -739,9 +644,6 @@ internal static class JumpTableDetector
 
     private static bool TryReadWord(ProgramImage image, uint address, out uint value) =>
         TryReadEntry(image, address, 0, sizeof(uint), out value);
-
-    private static bool RegistersEqual(string left, string right) =>
-        string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
     private static uint AddSigned(uint value, int offset) =>
         unchecked(value + (uint)offset);

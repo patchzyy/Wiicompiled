@@ -5,6 +5,7 @@
 #include <cmath>
 #include <initializer_list>
 #include <cstdint>
+#include <numbers>
 
 namespace Wiimote {
 
@@ -12,15 +13,17 @@ enum class Extension { None, Nunchuk, Classic };
 
 // the nunchuk measures 51 counts per g, the remote measures 26
 inline constexpr uint8_t kNunchukOneG = 0xB3;
+inline constexpr uint8_t kNunchukStickRadius = 0x60;
+inline constexpr uint8_t kClassicStickRadius = 0x61;
 
 struct IrPointer {
     int16_t x = -1, y = -1;
 
     // screen edges are -1 and 1, only x is mirrored by the ir camera
     static IrPointer FromScreen(float x, float y) {
-        // keep both lights inside kpad's 0.05 tracking margin at the edges
-        return {static_cast<int16_t>(512 - std::lround(400 * x)),
-                static_cast<int16_t>(384 + std::lround(350 * y))};
+        if (!(x >= -1 && x <= 1 && y >= -1 && y <= 1)) return {};
+        // truncate in camera space, keeping both lights inside kpad's 0.05 tracking margin
+        return {static_cast<int16_t>(512 - 400 * x), static_cast<int16_t>(384 + 350 * y)};
     }
 
     static IrPointer FromSurface(float x, float y, uint32_t width, uint32_t height, float aspect);
@@ -31,15 +34,16 @@ struct RemoteInput {
     std::array<uint16_t, 3> accel{512, 512, 616}; // ten-bit samples
     std::array<uint8_t, 6> extension{};
     IrPointer pointer;
-    // classic formats 2 and 3 keep the full stick and trigger precision
+    // format 2 uses ten-bit axes, format 3 rounds each axis to eight bits
     std::array<uint8_t, 7> classicAnalog{};
+    std::array<uint8_t, 4> classicSticks8{};
 };
 
 // values are unsigned magnitudes, including each half of a stick
 template<class Read>
 RemoteInput MapRemoteInput(Extension extension, Read value, bool pointer, uint64_t nowUs) {
     RemoteInput out;
-    auto down = [&](const char* key) { return value(key) > 0.5f; };
+    auto down = [&](const char* key) { return value(key) >= 0.5f; };
     auto bits = [&](std::initializer_list<const char*> names) {
         uint8_t byte = 0;
         unsigned bit = 1;
@@ -52,22 +56,32 @@ RemoteInput MapRemoteInput(Extension extension, Read value, bool pointer, uint64
     out.buttons = (bits({"left", "right", "down", "up", "plus"}) << 8) |
         bits({"2", "1", "b", "a", "minus", nullptr, nullptr, "home"});
 
-    auto sample = [](float v) { return static_cast<uint8_t>(std::clamp(std::lround(v), 0L, 255L)); };
     auto sample10 = [](float v) { return static_cast<uint16_t>(std::clamp(std::lround(4*v), 0L, 1023L)); };
     const float shake = (nowUs / 50000) % 2 ? 80.f : -80.f;
-    float x = value("tilt_right") - value("tilt_left");
-    float y = value("tilt_up") - value("tilt_down");
-    const float radiusSquared = x*x + y*y;
-    if (radiusSquared > 1.f) {
-        const float scale = 1.f / std::sqrt(radiusSquared);
-        x *= scale;
-        y *= scale;
-    }
-    const float z = std::sqrt(std::max(0.f, 1.f - radiusSquared));
+    constexpr float kGravity = 9.80665f;
+    constexpr float kSwing = 2.5f * kGravity;
+    constexpr double kMaxTilt = 85.0 * std::numbers::pi / 180.0;
+    auto tilt = [&](const char* positive, const char* negative) {
+        const double axis = static_cast<double>(value(positive)) - value(negative);
+        return static_cast<float>(kMaxTilt * axis);
+    };
+    const float roll = tilt("tilt_right", "tilt_left");
+    const float pitch = tilt("tilt_up", "tilt_down");
+    const float sinRoll = std::sin(roll), cosRoll = std::cos(roll);
+    const float sinPitch = std::sin(pitch), cosPitch = std::cos(pitch);
+
     // with the buttons facing up, positive x points left and positive y points toward the player
-    out.accel = {sample10(128 + 26*x + 65*(value("swing_left") - value("swing_right"))),
-                 sample10(128 + 26*y + 65*(value("swing_back") - value("swing_forward"))),
-                 sample10(128 + 26*z + 65*(value("swing_up") - value("swing_down")) + shake*value("shake"))};
+    const float x = kSwing * (value("swing_left") - value("swing_right"));
+    const float y = kSwing * (value("swing_back") - value("swing_forward"));
+    const float z = kGravity + kSwing * (value("swing_up") - value("swing_down"));
+    // apply pitch then roll to gravity and swing. shake stays on the remote's axis, opposite the nunchuk.
+    const float shakeZ = -shake * value("shake") / 26.f * kGravity;
+    auto accel = [&](float acceleration, float countsPerG = 26.f) {
+        return sample10(128.f + acceleration * countsPerG / kGravity);
+    };
+    out.accel = {accel(cosRoll*x - sinRoll*sinPitch*y + sinRoll*cosPitch*z),
+                 accel(cosPitch*y + sinPitch*z),
+                 accel(-sinRoll*x - cosRoll*sinPitch*y + cosRoll*cosPitch*z + shakeZ)};
 
     if (pointer) {
         out.pointer = down("point_center") ? IrPointer::FromScreen(0, 0)
@@ -75,42 +89,69 @@ RemoteInput MapRemoteInput(Extension extension, Read value, bool pointer, uint64
                                     value("point_down") - value("point_up"));
     }
 
-    auto stick = [&](const char* positive, const char* negative) {
-        return sample(128 + 100*(value(positive) - value(negative)));
+    // a full binding represents the calibrated travel along its axis
+    auto stick = [&](const char* positive, const char* negative, int radius) {
+        const double axis = static_cast<double>(value(positive)) - value(negative);
+        return std::clamp(axis, -1.0, 1.0) * (radius / 127.0);
+    };
+    // round at the report's precision. the positive half has one fewer step.
+    auto sampleAxis = [](double axis, int center) {
+        return std::lround(center + axis * (axis > 0 ? center - 1 : center));
     };
     auto& data = out.extension;
     if (extension == Extension::Nunchuk) {
-        const float shakeG = shake * value("nunchuk_shake") / 26.f;
-        const auto az = sample10(kNunchukOneG + (kNunchukOneG - 128) * shakeG);
-        data = {stick("nunchuk_right", "nunchuk_left"), stick("nunchuk_up", "nunchuk_down"),
+        const auto sx = stick("nunchuk_right", "nunchuk_left", kNunchukStickRadius);
+        const auto sy = stick("nunchuk_up", "nunchuk_down", kNunchukStickRadius);
+        const float nunchukShake = shake * value("nunchuk_shake") / 26.f * kGravity;
+        const auto az = accel(kGravity + nunchukShake, kNunchukOneG - 128);
+        data = {static_cast<uint8_t>(sampleAxis(sx, 128)), static_cast<uint8_t>(sampleAxis(sy, 128)),
                 128, 128, static_cast<uint8_t>(az >> 2),
                 static_cast<uint8_t>(((az & 3) << 6) | (3 ^ bits({"nunchuk_z", "nunchuk_c"})))};
     } else if (extension == Extension::Classic) {
         auto& analog = out.classicAnalog;
-        auto axis = [&](int index, const char* positive, const char* negative) {
-            const float pos = 128 + 100*(value(positive) - value(negative));
-            const auto raw = sample10(pos);
+        auto axis = [&](int index, int center, const char* positive, const char* negative) {
+            const auto pos = stick(positive, negative, kClassicStickRadius);
+            const auto raw = sampleAxis(pos, 512);
+            out.classicSticks8[index] = static_cast<uint8_t>(sampleAxis(pos, 128));
             analog[index] = static_cast<uint8_t>(raw >> 2);
             analog[4] |= (raw & 3) << (2*index);
-            return sample(pos);
+            return sampleAxis(pos, center);
         };
-        const auto lx = axis(0, "classic_lxright", "classic_lxleft") >> 2;
-        const auto rx = axis(1, "classic_rxright", "classic_rxleft") >> 3;
-        const auto ly = axis(2, "classic_lyup", "classic_lydown") >> 2;
-        const auto ry = axis(3, "classic_ryup", "classic_rydown") >> 3;
-        analog[5] = sample(255*value("classic_l"));
-        analog[6] = sample(255*value("classic_r"));
-        const auto lt = analog[5] >> 3;
+        const auto lx = axis(0, 32, "classic_lxright", "classic_lxleft");
+        const auto rx = axis(1, 16, "classic_rxright", "classic_rxleft");
+        const auto ly = axis(2, 32, "classic_lyup", "classic_lydown");
+        const auto ry = axis(3, 16, "classic_ryup", "classic_rydown");
+        // each binding supplies both analog pressure and the full-pull click
+        uint8_t clicks = 0;
+        auto trigger = [&](int index, const char* key, uint8_t mask) {
+            double pressure = std::max<double>(0, value(key));
+            if (pressure >= 0.9) {
+                clicks |= mask;
+                pressure = 1;
+            }
+            analog[index] = static_cast<uint8_t>(std::lround(255 * pressure));
+            return std::lround(31 * pressure);
+        };
+        const auto lt = trigger(5, "classic_l", 0x20);
+        const auto rt = trigger(6, "classic_r", 0x02);
         data[0] = lx | ((rx >> 3) << 6);
         data[1] = ly | (((rx >> 1) & 3) << 6);
         data[2] = ry | ((lt >> 3) << 5) | ((rx & 1) << 7);
-        data[3] = ((lt & 7) << 5) | (analog[6] >> 3);
-        data[4] = ~bits({nullptr, "classic_r", "classic_plus", "classic_home", "classic_minus",
-                         "classic_l", "classic_down", "classic_right"});
+        data[3] = ((lt & 7) << 5) | rt;
+        data[4] = ~(clicks | bits({nullptr, nullptr, "classic_plus", "classic_home", "classic_minus",
+                                   nullptr, "classic_down", "classic_right"}));
         data[5] = ~bits({"classic_up", "classic_left", "classic_zr", "classic_x", "classic_a",
                          "classic_y", "classic_b", "classic_zl"});
     }
     return out;
+}
+
+// extension buttons are active low. sticks and motion don't count.
+inline bool AnyButtonDown(const RemoteInput& input, Extension extension) {
+    const auto& data = input.extension;
+    if (input.buttons) return true;
+    if (extension == Extension::Nunchuk) return (data[5] & 3) != 3;
+    return extension == Extension::Classic && (data[4] & data[5]) != 0xFF;
 }
 
 } // namespace Wiimote

@@ -77,10 +77,6 @@ void DecrementSchedulerDisableCount()
         return;
     }
     const uint32_t count = ::Memory::Read32(kSchedulerIdleFlagAddr);
-    if (count == 0) {
-        RT_LOG(RT_TAG_OS) << "scheduler disable count underflow during alarm callback" << std::endl;
-        return;
-    }
     ::Memory::Write32(kSchedulerIdleFlagAddr, count - 1u);
 }
 
@@ -188,29 +184,19 @@ void InsertPeriodicAlarm(CpuContext* cpu, uint32_t alarm, uint32_t handler)
     if (static_cast<int64_t>(period) > 0) {
         fire = Memory::Read64(alarm + kAlarmStartOffset);
         if (static_cast<int64_t>(fire) < static_cast<int64_t>(now)) {
-            fire = now + (period - (now - fire) % period);
+            // the sdk subtracts in 64 bits before dividing the wrapped difference as signed
+            const auto elapsed = static_cast<int64_t>(now - fire);
+            const auto intervals = elapsed / static_cast<int64_t>(period);
+            fire += (static_cast<uint64_t>(intervals) + 1u) * period;
         }
     }
     LinkAlarm(alarm, fire, handler);
     if (Memory::Read32(kAlarmQueueAddr) == alarm) PPCMtdec_HLE();
 }
 
-bool IsLikelyCodeAddress(uint32_t addr)
+bool PumpAlarmCallbacks(CpuContext* cpu, int maxToProcess)
 {
-    if (addr == 0) {
-        return false;
-    }
-    if (TranslatedFunctionRegistry::FindByAddressPtr(addr)) {
-        return true;
-    }
-    return Memory::Contains(addr, 4);
-}
-} // namespace
-
-namespace OsHleInternal {
-bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
-{
-    if (!cpu || maxToProcess <= 0) {
+    if (!cpu || maxToProcess <= 0 || !OS_HLE_InterruptsEnabled()) {
         return false;
     }
 
@@ -259,8 +245,6 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
                     ::Memory::Write32(next + kAlarmPrevOffset, 0);
                 }
 
-                ::Memory::Write32(alarm + kAlarmNextOffset, 0);
-                ::Memory::Write32(alarm + kAlarmPrevOffset, 0);
                 ::Memory::Write32(alarm + kAlarmHandlerOffset, 0);
 
                 if (static_cast<int64_t>(::Memory::Read64(alarm + kAlarmPeriodOffset)) > 0) {
@@ -290,11 +274,16 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
     handledAny |= Bluetooth_HLE_ProcessCompletions(cpu);
     handledAny |= NandProcessPendingCallbacks(cpu, maxToProcess);
     if (GuestCallbacks::completionPump) handledAny |= GuestCallbacks::completionPump();
-    if (handledAny) {
-        RunDeferredReschedule(cpu);
-    }
-
     return handledAny;
+}
+} // namespace
+
+namespace OsHleInternal {
+bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
+{
+    if (!PumpAlarmCallbacks(cpu, maxToProcess)) return false;
+    RunDeferredReschedule(cpu);
+    return true;
 }
 } // namespace OsHleInternal
 
@@ -306,19 +295,8 @@ extern "C" void OSSetAlarm_HLE(CpuContext* ctx)
     }
 
     const uint32_t alarm = cpu->gpr[3];
-    uint32_t tickHi = cpu->gpr[5];
-    uint32_t tickLo = cpu->gpr[6];
-    uint32_t handler = cpu->gpr[7];
-
-    const uint32_t altTickHi = cpu->gpr[4];
-    const uint32_t altTickLo = cpu->gpr[5];
-    const uint32_t altHandler = cpu->gpr[6];
-
-    if (!IsLikelyCodeAddress(handler) && IsLikelyCodeAddress(altHandler)) {
-        handler = altHandler;
-        tickHi = altTickHi;
-        tickLo = altTickLo;
-    }
+    uint64_t offset = (static_cast<uint64_t>(cpu->gpr[5]) << 32) | cpu->gpr[6];
+    const uint32_t handler = cpu->gpr[7];
 
     if (alarm == 0) {
         return;
@@ -336,11 +314,9 @@ extern "C" void OSSetAlarm_HLE(CpuContext* ctx)
 
     // RFL splits its in-memory RFL_DB.dat CRC16 check into 5 KB chunks separated by 19 ms alarms.
     if (handler == GUEST_ADDRESS(alarmCheckCb_)) {
-        tickHi = 0;
-        tickLo = 0;
+        offset = 0;
     }
 
-    const uint64_t offset = (static_cast<uint64_t>(tickHi) << 32) | tickLo;
     const uint64_t fireTime = now + offset;
 
     try {
@@ -384,7 +360,7 @@ extern "C" void OS_HLE_ProcessAlarmsDeferred(int maxToProcess)
     // deferred until the native GX call has unwound and renderer ownership is
     // safe again.
     SchedulerDisableScope scheduler;
-    ProcessAlarmQueue(cpu, maxToProcess);
+    PumpAlarmCallbacks(cpu, maxToProcess);
 }
 
 void OS_HLE_RescheduleAfterWait()

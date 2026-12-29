@@ -1,4 +1,5 @@
 #include "virtual_remote.h"
+#include "physical_remotes.h"
 
 #include <algorithm>
 #include <initializer_list>
@@ -187,12 +188,14 @@ void VirtualRemote::Reset(Extension extension) {
     m_extension[0xFC] = 0xA4;
     m_extension[0xFD] = 0x20;
     auto* cal = m_extension.data() + 0x20;
+    const auto radius = extension == Extension::Nunchuk ? kNunchukStickRadius : kClassicStickRadius;
+    const uint8_t high = 128 + radius, low = 128 - radius;
     if (extension == Extension::Nunchuk) {
         Calibration(cal, {128, 128, 128, 0, kNunchukOneG, kNunchukOneG, kNunchukOneG, 0,
-                          228, 28, 128, 228, 28, 128}, true);
+                          high, low, 128, high, low, 128}, true);
     } else {
         m_extension[0xFE] = m_extension[0xFF] = 1;
-        Calibration(cal, {228, 28, 128, 228, 28, 128, 228, 28, 128, 228, 28, 128, 0, 0}, true);
+        Calibration(cal, {high, low, 128, high, low, 128, high, low, 128, high, low, 128, 0, 0}, true);
     }
 }
 
@@ -207,8 +210,9 @@ void VirtualRemote::UpdateInput(const RemoteInput& input) {
     using namespace VirtualDetail;
     const auto format = m_extension[0xFE];
     if (m_extension[0xFF] == 1 && (format == 2 || format == 3)) {
-        // format 3 omits the byte containing the two low bits of each stick axis
-        auto next = std::copy_n(input.classicAnalog.begin(), format == 2 ? 5 : 4, m_extension.begin());
+        auto next = format == 2
+            ? std::copy_n(input.classicAnalog.begin(), 5, m_extension.begin())
+            : std::copy(input.classicSticks8.begin(), input.classicSticks8.end(), m_extension.begin());
         next = std::copy_n(input.classicAnalog.begin() + 5, 2, next);
         next = std::copy_n(input.extension.begin() + 4, 2, next);
         std::fill(next, m_extension.begin() + 9, 0);
@@ -222,6 +226,8 @@ void VirtualRemote::UpdateInput(const RemoteInput& input) {
 void VirtualRemote::Output(const uint8_t* data, size_t size, const RemoteInput& input) {
     using namespace VirtualDetail;
     if (size < 2) return;
+    const uint8_t hi = static_cast<uint8_t>((input.buttons & kButtonMask) >> 8);
+    const uint8_t lo = static_cast<uint8_t>(input.buttons & kButtonMask);
     const uint8_t flags = data[1];
     switch (data[0]) {
     case 0x11:
@@ -231,7 +237,7 @@ void VirtualRemote::Output(const uint8_t* data, size_t size, const RemoteInput& 
         if (size < 3 || !ValidMode(data[2])) return;
         m_mode = data[2];
         m_continuous = (flags & 4) != 0;
-        m_nextUs = 0;
+        if (!m_pendingRead) m_nextUs = 0;
         m_changes = {};
         break;
     case 0x13:
@@ -242,12 +248,19 @@ void VirtualRemote::Output(const uint8_t* data, size_t size, const RemoteInput& 
         break;
     }
     case 0x15:
-        m_replies.push_back({0x20, 0, 0, m_status, 0, 0, 0xC0});
+        m_replies.push_back({0x20, hi, lo, m_status, 0, 0, 0xC0});
         return;
     case 0x16:
     case 0x17:
-        if (data[0] == 0x17) UpdateInput(input);
-        Memory(data, size);
+        if (size < 7) return;
+        if (data[0] == 0x17) {
+            if (m_pendingRead) {
+                m_replies.push_back({0x22, hi, lo, 0x17, 4});
+                return;
+            }
+            UpdateInput(input);
+        }
+        Memory(data, size, hi, lo);
         return;
     case 0x19:
     case 0x1A:
@@ -255,12 +268,11 @@ void VirtualRemote::Output(const uint8_t* data, size_t size, const RemoteInput& 
     default:
         return;
     }
-    if (flags & 2) m_replies.push_back({0x22, 0, 0, data[0], 0});
+    if (flags & 2) m_replies.push_back({0x22, hi, lo, data[0], 0});
 }
 
-void VirtualRemote::Memory(const uint8_t* data, size_t size) {
+void VirtualRemote::Memory(const uint8_t* data, size_t size, uint8_t hi, uint8_t lo) {
     using namespace VirtualDetail;
-    if (size < 7) return;
     const bool write = data[0] == 0x16;
     const size_t length = write ? data[5] : (data[5] << 8) | data[6];
     if (!length || (write && (length > 16 || length > size - 6))) return;
@@ -271,6 +283,7 @@ void VirtualRemote::Memory(const uint8_t* data, size_t size) {
     uint8_t error = 0;
     if (space == 0) {
         memory = m_eeprom;
+        if (offset + length > memory.size()) error = 8;
     } else if (space == 0x0C) {
         error = 6;
     } else {
@@ -281,9 +294,10 @@ void VirtualRemote::Memory(const uint8_t* data, size_t size) {
         case 0xB0: if (m_status & kCamera) memory = m_camera; break;
         }
     }
-    if (!error && offset + length > memory.size()) error = space ? 7 : 8;
+    if (!error && offset >= memory.size()) error = 7;
     const bool extension = memory.data() == m_extension.data();
     if (write) {
+        if (!error && offset + length > memory.size()) error = 7;
         if (!error) {
             std::copy_n(data + 6, length, memory.data() + offset);
             if (extension && offset < 0x50 && offset + length > 0x40) {
@@ -292,38 +306,53 @@ void VirtualRemote::Memory(const uint8_t* data, size_t size) {
                 m_tables = ExtCrypto::FromKey(key);
             }
         }
-        m_replies.push_back({0x22, 0, 0, 0x16, error});
+        m_replies.push_back({0x22, hi, lo, 0x16, error});
         return;
     }
-    for (size_t i = 0; i < length; i += 16) {
-        auto& reply = m_replies.emplace_back(22, 0);
-        reply[0] = 0x21;
-        reply[4] = static_cast<uint8_t>((address + i) >> 8);
-        reply[5] = static_cast<uint8_t>(address + i);
-        if (error) {
-            reply[3] = 0xF0 | error;
-            break;
-        }
-        const size_t count = std::min<size_t>(16, length - i);
-        reply[3] = static_cast<uint8_t>((count - 1) << 4);
-        std::copy_n(memory.data() + offset + i, count, reply.data() + 6);
+    auto& reply = m_replies.emplace_back(22, 0);
+    reply[0] = 0x21;
+    reply[1] = hi;
+    reply[2] = lo;
+    reply[4] = data[3];
+    reply[5] = data[4];
+    const size_t count = std::min<size_t>(16, length);
+    if (!error) {
+        // a short i2c read keeps the bytes returned before the nack
+        const auto received = std::min(count, memory.size() - offset);
+        std::copy_n(memory.data() + offset, received, reply.data() + 6);
         if (extension && m_extension[0xF0] == 0xAA && m_tables)
-            m_tables->Encrypt(reply.data() + 6, static_cast<uint32_t>(offset + i), count);
+            m_tables->Encrypt(reply.data() + 6, static_cast<uint32_t>(offset), count);
+        if (received < count) error = 7;
+    }
+    if (error) {
+        reply[3] = 0xF0 | error;
+        return;
+    }
+    reply[3] = static_cast<uint8_t>((count - 1) << 4);
+    if (length > count) {
+        // keep the next request in wire order so each chunk samples the live registers
+        const auto next = address + count;
+        const auto remaining = length - count;
+        m_pendingRead = std::array<uint8_t, 7>{
+            0x17, data[1], data[2], static_cast<uint8_t>(next >> 8), static_cast<uint8_t>(next),
+            static_cast<uint8_t>(remaining >> 8), static_cast<uint8_t>(remaining)};
     }
 }
 
 void VirtualRemote::Format(std::vector<uint8_t>& report, const RemoteInput& input) {
     using namespace VirtualDetail;
     const uint8_t mode = m_mode;
-    const uint8_t hi = static_cast<uint8_t>(input.buttons >> 8);
-    const uint8_t lo = static_cast<uint8_t>(input.buttons);
+    const uint8_t hi = static_cast<uint8_t>((input.buttons & kButtonMask) >> 8);
+    const uint8_t lo = static_cast<uint8_t>(input.buttons & kButtonMask);
     report.assign({mode, hi, lo});
     if (mode == 0x3E || mode == 0x3F) {
         const bool second = mode == 0x3F;
+        const auto axis = input.accel[second ? 1 : 0];
         const int z = input.accel[2] >> (second ? 2 : 6);
-        report[1] |= (z & 3) << 5;
+        // wpad reads the ninth x or y bit above the two z bits
+        report[1] |= ((axis & 2) << 6) | ((z & 3) << 5);
         report[2] |= (z & 12) << 3;
-        report.push_back(static_cast<uint8_t>(input.accel[second ? 1 : 0] >> 2));
+        report.push_back(static_cast<uint8_t>(axis >> 2));
         report.resize(22, 0xFF);
         CopyIr(report, m_camera.data() + kCameraData);
         m_mode ^= 1;
@@ -352,11 +381,16 @@ void VirtualRemote::Format(std::vector<uint8_t>& report, const RemoteInput& inpu
 }
 
 bool VirtualRemote::Pop(std::vector<uint8_t>& report, const RemoteInput& input, uint64_t nowUs) {
+    if (m_replies.empty() && m_pendingRead && nowUs >= m_nextUs) {
+        // the first chunk is immediate. each continuation takes one input slot.
+        const auto next = *m_pendingRead;
+        m_pendingRead.reset();
+        Output(next.data(), next.size(), input);
+        m_nextUs = nowUs + m_intervalUs;
+    }
     if (!m_replies.empty()) {
         report = std::move(m_replies.front());
         m_replies.pop_front();
-        report[1] = static_cast<uint8_t>(input.buttons >> 8);
-        report[2] = static_cast<uint8_t>(input.buttons);
         return true;
     }
     if (nowUs < m_nextUs) return false;

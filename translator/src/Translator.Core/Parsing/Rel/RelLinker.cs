@@ -20,7 +20,7 @@ public static class RelLinker
         IEnumerable<(RelFile File, IEnumerable<RelRelocation> Relocations)> rsos)
     {
         var images = new List<RelImage>();
-        var identities = new Dictionary<string, RelImage>();
+        var identities = new Dictionary<(bool IsRso, string Identity), RelImage>();
         var inputs = rels.Select(r => new Input(r.File, r.Address, r.File.ReadRelocations()))
             .Concat(rsos.Select(r => new Input(r.File, null, r.Relocations))).ToArray();
         var slots = PlanBranches(inputs);
@@ -46,8 +46,9 @@ public static class RelLinker
                 WriteIsland(image, slots, island, previous);
             if (address is null)
                 home = RelFile.AlignUp(image.Range.End, HomeAlignment);
-            if (!identities.TryAdd(file.Identity, image))
-                throw new InvalidDataException($"{file.Name} and {identities[file.Identity].Module.Name} both have module id {file.Id} and the same header.");
+            var identity = (file.IsRso, file.Identity);
+            if (!identities.TryAdd(identity, image))
+                throw new InvalidDataException($"{file.Name} and {identities[identity].Module.Name} both have module id {file.Id} and the same header.");
             images.Add(image);
         }
 
@@ -59,7 +60,8 @@ public static class RelLinker
                     $"{first.Module.Name} and {second.Module.Name} overlap at 0x{second.LayoutStart:X8}. Leave out the address of modules the game does not always load at the same place.");
         }
 
-        var modules = images.ToLookup(image => image.Module.Id);
+        // rso content hashes and rel module ids are independent.
+        var modules = images.ToLookup(image => (image.Module.IsRso, image.Module.Id));
         island = 0;
         for (var i = 0; i < images.Count; i++)
         {
@@ -101,8 +103,10 @@ public static class RelLinker
             home = RelFile.AlignUp(home, Math.Max(HomeAlignment, file.Alignment));
             foreach (var r in relocations)
             {
-                if (r.ModuleId != 0 || r.Type != RelocationType.R_PPC_REL24) continue;
-                var pc = checked(home + r.ImageOffset(file));
+                if (!r.IsDol || r.Type != RelocationType.R_PPC_REL24) continue;
+                var offset = r.ImageOffset(file);
+                if (offset >= file.BssOffset) continue;
+                var pc = checked(home + offset);
                 if (pc > r.Addend)
                     distances[r.Addend] = Math.Max(distances.GetValueOrDefault(r.Addend), pc - r.Addend);
             }
@@ -124,18 +128,18 @@ public static class RelLinker
     }
 
     private static void Relocate(RelImage image, IEnumerable<RelRelocation> relocations,
-        ILookup<uint, RelImage> modules, IReadOnlyDictionary<uint, uint> slots, uint island)
+        ILookup<(bool IsRso, uint Id), RelImage> modules, IReadOnlyDictionary<uint, uint> slots, uint island)
     {
         foreach (var relocation in relocations)
         {
             var offset = relocation.ImageOffset(image.Module);
 
-            // module 0 is the dol, whose relocations carry the whole address
+            // dol relocations carry the whole address
             var target = relocation.Addend;
-            if (relocation.ModuleId != 0)
+            if (!relocation.IsDol)
             {
                 // oslink resolves a module against itself last, so its own id never means another module that shares it
-                var matches = modules[relocation.ModuleId];
+                var matches = modules[(relocation.IsRsoTarget, relocation.ModuleId)];
                 var module = relocation.ModuleId == image.Module.Id ? image : matches.FirstOrDefault() ??
                     throw new InvalidDataException(
                         $"{image.Module.Name} needs module {relocation.ModuleId}, which is not one of the project's rels.");
@@ -165,6 +169,9 @@ public static class RelLinker
     private static void Patch(RelImage image, uint offset, RelRelocation relocation, uint target)
     {
         var type = relocation.Type;
+        // oslink clears bss after linking. later links apply their own patches at runtime.
+        if (offset >= image.Module.BssOffset && (byte)type <= (byte)RelocationType.R_PPC_REL14_BRNTAKEN)
+            return;
         var place = image.BaseAddress + offset;
         var word = image.Data.AsSpan(checked((int)offset));
         switch (type)

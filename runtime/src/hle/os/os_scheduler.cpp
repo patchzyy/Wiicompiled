@@ -21,7 +21,8 @@ void ServiceMutexPoll()
     static thread_local Clock::time_point nextPoll{};
     const auto now = Clock::now();
     if (now < nextPoll || VI_HLE_IsAdvancingRetrace() || !HasSchedulerGlobals() ||
-        !Fiber::GuestFiberManager::IsInitialized() || Memory::Read32(kSchedulerIdleFlagAddr) != 0 ||
+        !Fiber::GuestFiberManager::IsInitialized() ||
+        static_cast<int32_t>(Memory::Read32(kSchedulerIdleFlagAddr)) > 0 ||
         Memory::Read32(kOSCurrentContextAddr) != Memory::Read32(kOSRunningContextAddr)) {
         return;
     }
@@ -156,10 +157,8 @@ extern "C" void SelectThread_HLE(CpuContext* ctx)
 
     ProcessSleepTimers(cpu);
 
-    // Read scheduler state
-    const uint32_t idleFlag = ::Memory::Read32(kSchedulerIdleFlagAddr);
-    if (idleFlag >= 1) {
-        // Scheduler is idle/disabled, return 0
+    // the sdk allows scheduling when the signed disable count is nonpositive
+    if (static_cast<int32_t>(::Memory::Read32(kSchedulerIdleFlagAddr)) > 0) {
         cpu->gpr[3] = 0;
         return;
     }

@@ -5,73 +5,15 @@
 #include "input_bindings.h"
 #include "wiimote_host.h"
 
-#include <algorithm>
 #include <atomic>
-#include <cstdio>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 
-#include <SDL3/SDL_gamepad.h>
 #include <dolphin/pad.h>
 
 namespace {
 
 std::atomic<bool> g_rumbleEnabled{true};
-
-bool NativeButtonHeld(SDL_Gamepad* gamepad, uint32_t nativeButton) {
-    if (gamepad == nullptr || nativeButton == PAD_NATIVE_BUTTON_INVALID ||
-        nativeButton >= SDL_GAMEPAD_BUTTON_COUNT) {
-        return false;
-    }
-    return SDL_GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(nativeButton));
-}
-
-// A digital button bound to L or R has no analog travel of its own. On real
-// hardware the click only engages at full depression, so report a full pull.
-void FillTriggersHeldByButtons(PADStatus* statuses) {
-    if (InputBindings::InputBlocked()) {
-        return;
-    }
-    for (uint32_t port = 0; port < PAD_CHANMAX; ++port) {
-        if (statuses[port].err != PAD_ERR_NONE) {
-            continue;
-        }
-        const s32 index = PADGetIndexForPort(port);
-        if (index < 0) {
-            continue;
-        }
-        SDL_Gamepad* gamepad = PADGetSDLGamepadForIndex(static_cast<u32>(index));
-        if (gamepad == nullptr) {
-            continue;
-        }
-        const auto scan = [&](PADButtonMapping* mappings, u32 count) {
-            if (mappings == nullptr) {
-                return;
-            }
-            for (u32 i = 0; i < count; ++i) {
-                const PADButtonMapping& mapping = mappings[i];
-                if (mapping.padButton != PAD_TRIGGER_L && mapping.padButton != PAD_TRIGGER_R) {
-                    continue;
-                }
-                if (!NativeButtonHeld(gamepad, mapping.nativeButton)) {
-                    continue;
-                }
-                if (mapping.padButton == PAD_TRIGGER_L) {
-                    statuses[port].triggerLeft = 255;
-                } else {
-                    statuses[port].triggerRight = 255;
-                }
-            }
-        };
-        u32 count = 0;
-        PADButtonMapping* mappings = PADGetButtonMappings(port, &count);
-        scan(mappings, count);
-        count = 0;
-        mappings = PADGetAltButtonMappings(port, &count);
-        scan(mappings, count);
-    }
-}
 
 void WritePadStatus(uint32_t base, const PADStatus& status) {
     const auto guestStatus = PadStatusContract::Encode({
@@ -116,10 +58,10 @@ extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
         return 0;
     }
 
+    // aurora resolves button pulls while preserving native trigger travel and input capture.
     PADStatus statuses[PAD_CHANMAX]{};
     uint32_t rumbleMask = PADRead(statuses);
 
-    FillTriggersHeldByButtons(statuses);
     InputBindings::Apply(statuses);
     if (g_gameHooks.adjustPads) {
         g_gameHooks.adjustPads(statuses);
@@ -127,10 +69,14 @@ extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
 
     try {
         for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
-            if (Wiimote::OwnsGamepad(i)) {
+            const s8 error = Wiimote::OwnsGamepad(i) ? PAD_ERR_NO_CONTROLLER : statuses[i].err;
+            if (error != PAD_ERR_NONE) {
                 statuses[i] = {};
-                statuses[i].err = PAD_ERR_NO_CONTROLLER;
-                rumbleMask &= ~(PAD_CHAN0_BIT >> i);
+                statuses[i].err = error;
+                // a failed transfer can still come from a rumble-capable pad.
+                if (error == PAD_ERR_NO_CONTROLLER || error == PAD_ERR_NOT_READY) {
+                    rumbleMask &= ~(PAD_CHAN0_BIT >> i);
+                }
             }
             WritePadStatus(statusPtr + static_cast<uint32_t>(i * PadStatusContract::kGuestStatusSize),
                            statuses[i]);

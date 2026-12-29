@@ -34,6 +34,22 @@ public class SdaAndGeneratorTests
         Assert.Equal(new BootRegisters(0x80401234, 0x8038F780, 0x8038E9C8), BootRegisters.Read(dol));
     }
 
+    [Theory]
+    [InlineData(0x9421FFC8u)] // stwu r1,-56(r1)
+    [InlineData(0x9401FFC8u)] // stwu r0,-56(r1)
+    public void KeepsTheStackTopWhenTheFirstFrameComesBeforeTheDataBases(uint firstFrame)
+    {
+        const uint entry = 0x80006000;
+        var dol = SyntheticDolFactory.Create(entry, sections:
+        [
+            SyntheticDolFactory.Text(0, entry,
+                0x3C208040, 0x60211234, 0x38000000, 0x90010000, firstFrame,
+                0x3C408039, 0x3842E9C8, 0x3DA08038, 0x61ADF780, 0x4E800020)
+        ]);
+
+        Assert.Equal(new BootRegisters(0x80401234, 0x8038F780, 0x8038E9C8), BootRegisters.Read(dol));
+    }
+
     [Fact]
     public void RejectsIncompleteBootRegisters()
     {

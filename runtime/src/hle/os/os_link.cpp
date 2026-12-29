@@ -3,8 +3,12 @@
 
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "hle_stubs.h"
 #include "isa/big_endian.h"
@@ -72,21 +76,34 @@ bool Matches(const RelModule& module, uint32_t header) {
         return Memory::Read32(header + field) - BigEndian::Read32(module.image + field);
     };
     if (!Memory::Contains(header, end) || !same(header, kSectionCount, kRelocations) ||
-        !same(header, kImportSize, end)) return false;
+        !same(header, kEntrySections, end)) return false;
     // a game can copy only the part it keeps and point these two back into the file it read
     const uint32_t file = header + moved(kImports);
-    return moved(kRelocations) == moved(kImports) && Memory::Contains(file, end) &&
-           Memory::Read32(file) == module.id && same(file, kSectionCount, end);
+    // a previous fixed link can discard the self and dol imports.
+    const uint32_t size = Memory::Read32(header + kImportSize);
+    const uint32_t original = BigEndian::Read32(module.image + kImportSize);
+    if (size > original || (size != original && Memory::Read32(header + kVersion) < 3)) return false;
+    if (moved(kRelocations) != moved(kImports)) return false;
+    if (file == header || (!size && original)) return true;
+    return Memory::Contains(file, end) && Memory::Read32(file) == module.id && same(file, kSectionCount, end);
 }
 
 const RelModule& FindModule(uint32_t header) {
     const uint32_t id = Memory::Read32(header);
     bool listed = false;
+    const RelModule* shortened = nullptr;
+    bool ambiguous = false;
     for (const RelModule& module : RelModules()) {
         if (module.rsoSize || module.id != id) continue;
         listed = true;
-        if (Matches(module, header)) return module;
+        if (!Matches(module, header)) continue;
+        if (Memory::Read32(header + kImportSize) == BigEndian::Read32(module.image + kImportSize))
+            return module;
+        if (shortened) ambiguous = true;
+        shortened = &module;
     }
+    if (ambiguous) Fail(header, "with an ambiguous fixed module header.");
+    if (shortened) return *shortened;
     Fail(header, listed ? "but it is not a file recomp.yml names, or it is already linked."
                         : "which is not listed under rels in recomp.yml.");
 }
@@ -111,10 +128,14 @@ const RelModule& FindLinkedModule(uint32_t header) {
     Fail(header, "but it is not linked.");
 }
 
-void RebaseImports(const RelModule& module, uint32_t header, uint32_t table, uint32_t size, uint32_t delta, bool fixed) {
-    if (!size) return;
+std::span<uint8_t> ImportTable(uint32_t header, uint32_t table, uint32_t size) {
+    if (!size) return {};
     if (size % 8) Fail(header, "with a partial import entry.");
-    auto* imports = ModuleRange(table, 0, size);
+    return {ModuleRange(table, 0, size), size};
+}
+
+void RebaseImports(const RelModule& module, uint32_t header, uint32_t table, uint32_t size, uint32_t delta, bool fixed) {
+    auto* imports = ImportTable(header, table, size).data();
     for (uint32_t pos = 0; pos < size; pos += 8) {
         const uint32_t id = BigEndian::Read32(imports + pos);
         if (fixed && (id == 0 || id == module.id)) {
@@ -124,6 +145,119 @@ void RebaseImports(const RelModule& module, uint32_t header, uint32_t table, uin
         auto* offset = imports + pos + 4;
         BigEndian::Write32(offset, BigEndian::Read32(offset) + delta);
     }
+}
+
+// keep the translated homes, but expose a cross-module reference only while its provider is linked.
+struct ImportPatch {
+    uint8_t* target;
+    uint32_t mask;  // zero for a halfword
+    uint32_t value;
+
+    void Apply() const {
+        if (!mask) BigEndian::Write16(target, static_cast<uint16_t>(value));
+        else BigEndian::Write32(target, (BigEndian::Read32(target) & ~mask) | (value & mask));
+    }
+};
+
+struct Section {
+    uint32_t address;
+    uint32_t size;
+};
+
+Section GetSection(const RelModule& module, uint8_t index) {
+    if (index >= BigEndian::Read32(module.image + kSectionCount))
+        throw std::runtime_error("Invalid REL relocation section.");
+    const auto* entry = module.image + BigEndian::Read32(module.image + kSectionTable) + index * 8;
+    const uint32_t offset = BigEndian::Read32(entry) & ~1u;
+    const uint32_t size = BigEndian::Read32(entry + 4);
+    return {offset ? module.home + offset : size ? module.bss : 0, size};
+}
+
+enum class ImportAction { Preserve, Resolve, Undo };
+
+constexpr uint8_t kRelNop = 201;
+constexpr uint8_t kRelSection = 202;
+constexpr uint8_t kRelEnd = 203;
+constexpr uint8_t kRelMarkReference = 204;
+
+void CollectPatches(std::vector<ImportPatch>& patches, const RelModule& module, uint32_t header,
+                    uint32_t stream, ImportAction action, const RelModule& provider) {
+    Section section{};
+    uint64_t offset = 0;
+    for (uint32_t pos = 0; ; pos += 8) {
+        const auto* record = ModuleRange(stream, pos, 8);
+        const uint8_t type = record[2];
+        if (type == kRelEnd) return;
+        if (type == kRelSection) {
+            section = GetSection(module, record[3]);
+            offset = 0;
+            continue;
+        }
+        offset += BigEndian::Read16(record);
+        if (!type || type == kRelNop || type == kRelMarkReference) continue;
+        if (type > 13) Fail(header, "with an unknown relocation type.");
+        const bool half = type >= 3 && type <= 6;
+        const uint32_t width = half ? 2 : 4;
+        if (offset + width > section.size) Fail(header, "with a relocation outside its section.");
+        const uint32_t address = section.address + static_cast<uint32_t>(offset);
+        const uint32_t branchMask = type == 2 || type == 10 ? 0x03FFFFFCu : 0xFFFCu;
+        const uint32_t mask = half ? 0u : type == 1 ? UINT32_MAX : branchMask;
+        uint32_t value = 0;
+        if (action == ImportAction::Preserve) {
+            // the sdk leaves the original field alone until the first link of its provider.
+            if (section.address == module.bss) continue;
+            const auto* raw = ModuleRange(header, address - module.home, width);
+            value = half ? BigEndian::Read16(raw) : BigEndian::Read32(raw);
+        } else if (action == ImportAction::Resolve) {
+            value = BigEndian::Read32(record + 4) + GetSection(provider, record[3]).address;
+            if (type == 5) value >>= 16;
+            if (type == 6) value = (value + 0x8000u) >> 16;
+            if (type >= 10) value -= address;
+        } else if (type == 10 && Memory::Read8(header + kEntrySections + 2)) {
+            value = Memory::Read32(header + kEntryPoints + 8) - address;
+        }
+        patches.push_back({ModuleRange(section.address, static_cast<uint32_t>(offset), width), mask, value});
+    }
+}
+
+// read the live import tables before changing the list or reusing relocation storage for bss.
+std::vector<ImportPatch> ImportChanges(const RelModule& module, uint32_t header, bool linking) {
+    std::vector<ImportPatch> patches;
+    std::unordered_map<uint32_t, uint32_t> streams;
+    if (linking) {
+        const auto imports = ImportTable(header, header + Memory::Read32(header + kImports),
+                                         Memory::Read32(header + kImportSize));
+        for (uint32_t pos = 0; pos < imports.size(); pos += 8) {
+            const auto* entry = imports.data() + pos;
+            streams.try_emplace(BigEndian::Read32(entry), header + BigEndian::Read32(entry + 4));
+        }
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> providers;
+    uint32_t prev = 0;
+    for (uint32_t other = Memory::Read32(kModuleListHead); other; other = Memory::Read32(other + kNext)) {
+        if (Memory::Read32(other + kPrev) != prev) Fail(header, "with a broken module list.");
+        prev = other;
+        const uint32_t id = Memory::Read32(other);
+        if (id == module.id) continue;
+        if (id) {
+            if (auto stream = streams.extract(id)) providers.emplace_back(other, stream.mapped());
+        }
+        if (!module.id) continue;
+        const auto imports = ImportTable(other, Memory::Read32(other + kImports), Memory::Read32(other + kImportSize));
+        for (uint32_t pos = 0; pos < imports.size(); pos += 8) {
+            if (BigEndian::Read32(imports.data() + pos) != module.id) continue;
+            CollectPatches(patches, FindLinkedModule(other), other, BigEndian::Read32(imports.data() + pos + 4),
+                           linking ? ImportAction::Resolve : ImportAction::Undo, module);
+            break;
+        }
+    }
+    // the translated image already has the dol and self relocations.
+    for (const auto& [id, stream] : streams)
+        if (id && id != module.id) CollectPatches(patches, module, header, stream, ImportAction::Preserve, module);
+    for (const auto& [other, stream] : providers)
+        CollectPatches(patches, module, header, stream, ImportAction::Resolve, FindLinkedModule(other));
+    return patches;
 }
 
 constexpr uint32_t kRsoHeader = 0x58;
@@ -274,6 +408,7 @@ extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t fixed) {
         Fail(header, "not where recomp.yml says. Remove the module's address there and translate again.");
     }
     auto* guestBss = bssSize && bss != module.bss ? ModuleRange(bss, 0, bssSize) : nullptr;
+    const auto patches = ImportChanges(module, header, true);
     RebaseImports(module, header, header + Memory::Read32(header + kImports), Memory::Read32(header + kImportSize),
                   header, fixed != 0);
 
@@ -312,6 +447,7 @@ extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t fixed) {
     if (version >= 3) {
         Rebase(header + kFixSize, header);
     }
+    for (const auto& patch : patches) patch.Apply();
     // fixed links can reuse the discarded relocation streams for bss.
     if (bssSize) std::memset(Memory::GetPointer(module.bss, bssSize), 0, bssSize);
     if (guestBss) std::memset(guestBss, 0, bssSize);
@@ -323,23 +459,24 @@ extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t fixed) {
 // what both OSLink and OSLinkFixed call
 PPC_NATIVE_OVERRIDE(Link, OSLink_HLE, uint32_t, (uint32_t header, uint32_t bss, uint32_t fixed), (header, bss, fixed));
 
-// other modules keep pointing at this one's home, so there is nothing to undo in them.
 extern "C" uint32_t OSUnlink_HLE(uint32_t header) {
     const RelModule& module = FindLinkedModule(header);
+    const auto patches = ImportChanges(module, header, false);
     const uint32_t imports = Memory::Read32(header + kImports);
     const uint32_t moved = imports - header - BigEndian::Read32(module.image + kImports);
-    // the whole import table survives a fixed link next to its header, even when the last streams do not.
-    // elsewhere the game may have freed what the link dropped.
-    const uint32_t size = moved ? Memory::Read32(header + kImportSize) : BigEndian::Read32(module.image + kImportSize);
+    // only the retained streams can be used again after a fixed link.
+    const uint32_t size = Memory::Read32(header + kImportSize);
     RebaseImports(module, header, imports, size, 0u - header, false);
     const uint32_t next = Memory::Read32(header + kNext);
     const uint32_t prev = Memory::Read32(header + kPrev);
     Memory::Write32(prev != 0 ? prev + kNext : kModuleListHead, next);
     Memory::Write32(next != 0 ? next + kPrev : kModuleListTail, prev);
+    for (const auto& patch : patches) patch.Apply();
 
     // back to file offsets, so the game can link the same copy again
     const uint32_t tableEnd = SectionTableEnd(module);
     std::memcpy(Memory::GetPointer(header, tableEnd), module.image, tableEnd);
+    Memory::Write32(header + kImportSize, size);
     Rebase(header + kRelocations, moved);
     Rebase(header + kImports, moved);
     return 1;

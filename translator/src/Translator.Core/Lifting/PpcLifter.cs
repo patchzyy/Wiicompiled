@@ -20,8 +20,12 @@ public sealed partial class PpcLifter
         IReadOnlySet<uint>? knownFunctionEntryPoints = null,
         bool allowAdjustedReturns = false)
     {
-        var validAddresses = new HashSet<uint>(instructions.Select(i => i.Address));
-        var instructionsByAddress = instructions.ToDictionary(i => i.Address);
+        var validAddresses = new HashSet<uint>(instructions.Count);
+        foreach (var ins in instructions)
+        {
+            if (!validAddresses.Add(ins.Address))
+                throw new ArgumentException($"Duplicate instruction at 0x{ins.Address:X8}", nameof(instructions));
+        }
         var lrMatchingBctrReturns = ContinuationPlanner.FindLrMatchingBctrReturns(
             instructions, functionEntryPoint, allowAdjustedReturns);
         var result = new List<LiftedInstruction>(instructions.Count);
@@ -30,7 +34,6 @@ public sealed partial class PpcLifter
             var ir = LiftInstruction(
                 ins,
                 validAddresses,
-                instructionsByAddress,
                 lrMatchingBctrReturns,
                 allowUnsupported,
                 functionEntryPoint,
@@ -89,7 +92,6 @@ public sealed partial class PpcLifter
     private static IReadOnlyList<IrInstruction> LiftInstruction(
         PpcInstruction ins,
         HashSet<uint> validAddresses,
-        IReadOnlyDictionary<uint, PpcInstruction> instructionsByAddress,
         IReadOnlySet<uint> lrMatchingBctrReturns,
         bool allowUnsupported,
         uint? functionEntryPoint,
@@ -371,8 +373,7 @@ public sealed partial class PpcLifter
                     int rA = (int)((rawInstr >> 16) & 0x1F);
                     int rB = (int)((rawInstr >> 11) & 0x1F);
 
-                    if (rA == 0)
-                        throw new InvalidOperationException($"lbzux with rA=0 is invalid @ 0x{ins.Address:X8}");
+                    ValidateIntegerLoadUpdate(ins, $"r{rD}", $"r{rA}");
 
                     string addrReg = $"addr_lbzux_{ins.Address:X8}_loc";
                     var instructions = new List<IrInstruction>(BuildIndexedAddress($"r{rA}", $"r{rB}", addrReg, addr => new[]
@@ -717,6 +718,8 @@ public sealed partial class PpcLifter
                     var bo = (int)((rawInstr >> 21) & 0x1F);
                     var bi = (int)((rawInstr >> 16) & 0x1F);
                     var linked = mnemonic == "bcctrl";
+                    if ((bo & 0x04) == 0)
+                        throw new InvalidOperationException($"{mnemonic} cannot decrement ctr @ 0x{ins.Address:X8}");
                     var targetLabel = linked
                         ? $"call_ctr_{ins.Address:X8}_{ins.EndAddress:X8}"
                         : $"indirect_ctr_{ins.Address:X8}";
@@ -884,8 +887,8 @@ public sealed partial class PpcLifter
                 {
                     var dest = operands.Count == 3 ? operands[0] : "cr0";
                     var rA = operands.Count == 3 ? operands[1] : operands[0];
-                    var simm = operands.Count == 3 ? operands[2] : operands[1];
-                    return LiftCompare(dest, IrValue.Register(rA), IrValue.Imm(SignExtend16(ParseImmediate(simm))), "sub", isUnsigned: false);
+                    var simm = Imm(operands.Count == 3 ? 2 : 1);
+                    return LiftCompare(dest, IrValue.Register(rA), IrValue.Imm(SignExtend16(simm)), "sub", isUnsigned: false);
                 }
 
             case "cmplw" when operands.Count == 2:
@@ -959,8 +962,7 @@ public sealed partial class PpcLifter
                     int rA = (int)((rawInstr >> 16) & 0x1F);
                     short d = (short)(rawInstr & 0xFFFF);
 
-                    if (rA == 0)
-                        throw new InvalidOperationException($"lhau with rA=0 is invalid @ 0x{ins.Address:X8}");
+                    ValidateIntegerLoadUpdate(ins, $"r{rD}", $"r{rA}");
 
                     // EA = (rA) + d -> update rA
                     // rD = EXTS(MEM(EA, 2))
@@ -984,8 +986,7 @@ public sealed partial class PpcLifter
                 {
                     var (offset, reg) = ParseDisplacement(operands[1]);
                     var instructions = new List<IrInstruction>();
-                    if (reg == "r0")
-                        throw new InvalidOperationException($"lhzu with rA=0 is invalid @ 0x{ins.Address:X8}");
+                    ValidateIntegerLoadUpdate(ins, operands[0], reg);
                     instructions.Add(new IrBinary(reg, IrValue.Register(reg), IrValue.Imm(offset), "add"));
                     instructions.Add(new IrLoad(operands[0], new IrAddress(reg, 0), 2));
                     return instructions;
@@ -1001,8 +1002,7 @@ public sealed partial class PpcLifter
                 {
                     var (offset, reg) = ParseDisplacement(operands[1]);
                     var instructions = new List<IrInstruction>();
-                    if (reg == "r0")
-                        throw new InvalidOperationException($"lbzu with rA=0 is invalid @ 0x{ins.Address:X8}");
+                    ValidateIntegerLoadUpdate(ins, operands[0], reg);
                     instructions.Add(new IrBinary(reg, IrValue.Register(reg), IrValue.Imm(offset), "add"));
                     instructions.Add(new IrLoad(operands[0], new IrAddress(reg, 0), 1));
                     return instructions;
@@ -1087,6 +1087,8 @@ public sealed partial class PpcLifter
                     int rS = (int)((rawInstr45 >> 21) & 0x1F);
                     int rA = (int)((rawInstr45 >> 16) & 0x1F);
                     int d = (short)(rawInstr45 & 0xFFFF);
+                    if (rA == 0)
+                        throw new InvalidOperationException($"sthu with rA=0 is invalid @ 0x{ins.Address:X8}");
 
                     string baseReg = $"r{rA}";
                     string ea = $"{baseReg}_sthu_ea";
@@ -1112,7 +1114,7 @@ public sealed partial class PpcLifter
                 {
                     var dest = operands[0];
                     var src = operands[1];
-                    var imm = SignExtend16(ParseImmediate(operands[2]));
+                    var imm = SignExtend16(Imm(2));
 
                     var instructions = new List<IrInstruction>();
                     var srcValue = PreserveIfAliased(dest, src, "addic_src", instructions);
@@ -1189,7 +1191,7 @@ public sealed partial class PpcLifter
 
             case "addis" when operands.Count == 3:
                 {
-                    var imm = SignExtend16(ParseImmediate(operands[2])) << 16;
+                    var imm = SignExtend16(Imm(2)) << 16;
                     return new[] { new IrBinary(operands[0], BaseOrZero(operands[1]), IrValue.Imm(imm), "add") };
                 }
 
@@ -1662,8 +1664,7 @@ public sealed partial class PpcLifter
                     var rA = operands[1];
                     var rB = operands[2];
                     var addr = $"{rA}_addr";
-                    if (rA == "r0")
-                        throw new InvalidOperationException($"lwzux with rA=0 is invalid @ 0x{ins.Address:X8}");
+                    ValidateIntegerLoadUpdate(ins, rD, rA);
                     return new IrInstruction[]
                     {
                         new IrBinary(addr, IrValue.Register(rA), IrValue.Register(rB), "add"),
@@ -1718,8 +1719,7 @@ public sealed partial class PpcLifter
                     int rA = (int)((rawInstr >> 16) & 0x1F);
                     int rB = (int)((rawInstr >> 11) & 0x1F);
 
-                    if (rA == 0)
-                        throw new InvalidOperationException($"lhaux with rA=0 is invalid @ 0x{ins.Address:X8}");
+                    ValidateIntegerLoadUpdate(ins, $"r{rD}", $"r{rA}");
 
                     string addrReg = $"addr_lhaux_{ins.Address:X8}_loc";
                     var instructions = new List<IrInstruction>(BuildIndexedAddress($"r{rA}", $"r{rB}", addrReg, addr => new[]
@@ -1740,8 +1740,7 @@ public sealed partial class PpcLifter
                     int rA = (int)((rawInstr >> 16) & 0x1F);
                     int rB = (int)((rawInstr >> 11) & 0x1F);
 
-                    if (rA == 0)
-                        throw new InvalidOperationException($"lhzux with rA=0 is invalid @ 0x{ins.Address:X8}");
+                    ValidateIntegerLoadUpdate(ins, $"r{rD}", $"r{rA}");
 
                     string addrReg = $"addr_lhzux_{ins.Address:X8}_loc";
                     var instructions = new List<IrInstruction>(BuildIndexedAddress($"r{rA}", $"r{rB}", addrReg, addr => new[]
@@ -1753,7 +1752,7 @@ public sealed partial class PpcLifter
                 }
 
             case "mulli" when operands.Count == 3:
-                return new[] { new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(SignExtend16(ParseImmediate(operands[2]))), "mul") };
+                return new[] { new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(SignExtend16(Imm(2))), "mul") };
 
             case "mulhwu" when operands.Count == 3:
                 return new[] { new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Register(operands[2]), "mulhwu") };
@@ -1862,7 +1861,7 @@ public sealed partial class PpcLifter
                 {
                     // subfic rD, rA, IMM -> rD = IMM - rA, CA set if no borrow (IMM >= rA)
                     var dest = Reg(0);
-                    var immVal = SignExtend16(ParseImmediate(operands[2]));
+                    var immVal = SignExtend16(Imm(2));
                     var rA = Reg(1);
                     var instructions = new List<IrInstruction>();
                     var rAValue = PreserveIfAliased(dest, rA, "subfic_ra", instructions);
@@ -1931,8 +1930,7 @@ public sealed partial class PpcLifter
                 {
                     var (offset, reg) = ParseDisplacement(operands[1]);
                     var instructions = new List<IrInstruction>();
-                    if (reg == "r0")
-                        throw new InvalidOperationException($"lwzu with rA=0 is invalid @ 0x{ins.Address:X8}");
+                    ValidateIntegerLoadUpdate(ins, operands[0], reg);
                     instructions.Add(new IrBinary(reg, IrValue.Register(reg), IrValue.Imm(offset), "add"));
                     instructions.Add(new IrLoad(operands[0], new IrAddress(reg, 0), 4));
                     return instructions;
@@ -1963,9 +1961,9 @@ public sealed partial class PpcLifter
             case "bl":
                 // PowerPC EABI passes arguments in r3-r10, f1-f13
                 var blTargetAddr = ins.BranchTargets.FirstOrDefault();
+                // fallthrough already reaches the next instruction or dispatches to a known entry
                 if (blTargetAddr == ins.EndAddress &&
-                    instructionsByAddress.TryGetValue(blTargetAddr, out var fallthroughIns) &&
-                    string.Equals(fallthroughIns.Mnemonic, "mflr", StringComparison.OrdinalIgnoreCase))
+                    (validAddresses.Contains(blTargetAddr) || knownFunctionEntryPoints?.Contains(blTargetAddr) == true))
                 {
                     return new IrInstruction[] {
                         new IrAssign("lr", IrValue.Imm((int)ins.EndAddress))
@@ -2317,18 +2315,14 @@ public sealed partial class PpcLifter
                     return BinWithCrFlag($"r{rA}", IrValue.Register($"r{rS}"), IrValue.Register($"r{rB}"), "nand", rc);
                 }
 
-            case "xo_11": // mulhwu
-                // mulhwu rD, rA, rB
-                // Opcode 31, XO 11
+            case "xo_11":
+            case "xo_75":
                 {
-                    uint rawInstrMulhwu = ins.Word;
-                    int rD = (int)((rawInstrMulhwu >> 21) & 0x1F);
-                    int rA = (int)((rawInstrMulhwu >> 16) & 0x1F);
-                    int rB = (int)((rawInstrMulhwu >> 11) & 0x1F);
-                    
-                    return new[] { new IrBinary($"r{rD}", IrValue.Register($"r{rA}"), IrValue.Register($"r{rB}"), "mulhwu") };
+                    var fields = new PpcWordFields(ins.Word);
+                    return BinWithCrFlag($"r{fields.GprField0}",
+                        IrValue.Register($"r{fields.GprField1}"), IrValue.Register($"r{fields.GprField2}"),
+                        mnemonic == "xo_11" ? "mulhwu" : "mulhw", (ins.Word & 1) != 0);
                 }
-    
 
             case "xo_595": // mfsr
             case "mfsr":
@@ -2519,17 +2513,6 @@ public sealed partial class PpcLifter
                     };
                 }
 
-            case "xo_75": // mulhw
-                {
-                    uint raw1 = ReadRawInstruction(ins);
-                    int rD = (int)((raw1 >> 21) & 0x1F);
-                    int rA = (int)((raw1 >> 16) & 0x1F);
-                    int rB = (int)((raw1 >> 11) & 0x1F);
-                    bool rc = (raw1 & 1) != 0;
-
-                    return BinWithCrFlag($"r{rD}", IrValue.Register($"r{rA}"), IrValue.Register($"r{rB}"), "mulhw", rc);
-                }
-
             // Catch-all for misidentified Double Precision instructions (Opcode 63)
             // The disassembler often labels these as fp_{Value}, where Value = (rC << 5) | XO.
             case "nop":
@@ -2589,18 +2572,18 @@ public sealed partial class PpcLifter
 
     private static uint ReadRawInstruction(PpcInstruction ins) => ins.Word;
 
-    private static IReadOnlyList<IrInstruction> RecordFpscr(IrCall operation) =>
-        new[] { operation, new IrCall("cr", "PPC_RecordFpscr", new[] { IrValue.Register("cr") }) };
+    private static IReadOnlyList<IrInstruction> RecordFpscr(params IrInstruction[] operations) =>
+        [.. operations, new IrCall("cr", "PPC_RecordFpscr", [IrValue.Register("cr")])];
 
-    private static IReadOnlyList<IrInstruction> LiftFpscrMove(PpcInstruction ins, IrCall move) =>
-        (ins.Word & 1) != 0 || ins.Mnemonic.EndsWith('.') ? RecordFpscr(move) : new[] { move };
+    private static IReadOnlyList<IrInstruction> LiftWithFpscrRecord(PpcInstruction ins, params IrInstruction[] operations) =>
+        (ins.Word & 1) != 0 || ins.Mnemonic.EndsWith('.') ? RecordFpscr(operations) : operations;
 
     private static IReadOnlyList<IrInstruction> LiftMtfsf(PpcInstruction ins)
     {
         var raw = ReadRawInstruction(ins);
         var flm = (int)((raw >> 17) & 0xFF);
         var frb = (int)((raw >> 11) & 0x1F);
-        return LiftFpscrMove(ins, new IrCall(string.Empty, "PPC_Mtfsf", new[] { IrValue.Imm(flm), IrValue.Register($"f{frb}") }));
+        return LiftWithFpscrRecord(ins, new IrCall(string.Empty, "PPC_Mtfsf", new[] { IrValue.Imm(flm), IrValue.Register($"f{frb}") }));
     }
 
     private static IReadOnlyList<IrInstruction> LiftMtfsfi(PpcInstruction ins)
@@ -2608,28 +2591,28 @@ public sealed partial class PpcLifter
         var raw = ReadRawInstruction(ins);
         var field = (int)((raw >> 23) & 0x7);
         var value = (int)((raw >> 12) & 0xF);
-        return LiftFpscrMove(ins, new IrCall(string.Empty, "PPC_Mtfsfi", new[] { IrValue.Imm(field), IrValue.Imm(value) }));
+        return LiftWithFpscrRecord(ins, new IrCall(string.Empty, "PPC_Mtfsfi", new[] { IrValue.Imm(field), IrValue.Imm(value) }));
     }
 
     private static IReadOnlyList<IrInstruction> LiftMtfsb1(PpcInstruction ins)
     {
         var raw = ReadRawInstruction(ins);
         var bt = (int)((raw >> 21) & 0x1F);
-        return LiftFpscrMove(ins, new IrCall(string.Empty, "PPC_Mtfsb1", new[] { IrValue.Imm(bt) }));
+        return LiftWithFpscrRecord(ins, new IrCall(string.Empty, "PPC_Mtfsb1", new[] { IrValue.Imm(bt) }));
     }
 
     private static IReadOnlyList<IrInstruction> LiftMtfsb0(PpcInstruction ins)
     {
         var raw = ReadRawInstruction(ins);
         var bt = (int)((raw >> 21) & 0x1F);
-        return LiftFpscrMove(ins, new IrCall(string.Empty, "PPC_Mtfsb0", new[] { IrValue.Imm(bt) }));
+        return LiftWithFpscrRecord(ins, new IrCall(string.Empty, "PPC_Mtfsb0", new[] { IrValue.Imm(bt) }));
     }
 
     private static IReadOnlyList<IrInstruction> LiftMffs(PpcInstruction ins)
     {
         var raw = ReadRawInstruction(ins);
         var fD = (int)((raw >> 21) & 0x1F);
-        return LiftFpscrMove(ins, new IrCall($"f{fD}", "PPC_Mffs", Array.Empty<IrValue>()));
+        return LiftWithFpscrRecord(ins, new IrCall($"f{fD}", "PPC_Mffs", Array.Empty<IrValue>()));
     }
 
     private static IReadOnlyList<IrInstruction> LiftCompare(string destination, IrValue left, IrValue right, string op, bool isUnsigned)
@@ -2748,6 +2731,14 @@ private static int SignExtend16(int value)
         var temp = $"{source}_{tag}";
         instructions.Add(new IrAssign(temp, IrValue.Register(source)));
         return temp;
+    }
+
+    private static void ValidateIntegerLoadUpdate(PpcInstruction ins, string dest, string baseReg)
+    {
+        if (baseReg is "r0" or "0")
+            throw new InvalidOperationException($"{ins.Mnemonic} with rA=0 is invalid @ 0x{ins.Address:X8}");
+        if (baseReg == dest)
+            throw new InvalidOperationException($"{ins.Mnemonic} with rA=rD is invalid @ 0x{ins.Address:X8}");
     }
 
     private static IReadOnlyList<IrInstruction> DFormLoad(string dest, string baseReg, int offset, int size)

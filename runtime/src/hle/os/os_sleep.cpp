@@ -95,20 +95,15 @@ bool ProcessSleepTimers(CpuContext* cpu)
     const auto now = Clock::now();
     while (processedCount < kMaxTimersPerCall) {
         SleepTimerEntry timer{0, {}};
-        bool found = false;
         {
             std::lock_guard<std::mutex> lock(gSleepTimerMutex);
-            for (auto it = gSleepTimers.begin(); it != gSleepTimers.end(); ++it) {
-                if (it->deadline <= now) {
-                    timer = *it;
-                    gSleepTimers.erase(it);
-                    found = true;
-                    break;
-                }
+            // the earliest alarm fires first, with fifo order for equal deadlines
+            const auto next = std::ranges::min_element(gSleepTimers, {}, &SleepTimerEntry::deadline);
+            if (next == gSleepTimers.end() || next->deadline > now) {
+                break;
             }
-        }
-        if (!found) {
-            break;
+            timer = *next;
+            gSleepTimers.erase(next);
         }
         ++processedCount;
         processedAny = true;
@@ -275,15 +270,15 @@ extern "C" void OS__SleepTicks_HLE(CpuContext* ctx)
         // guest-callback batch), suspending would inflate the count with nothing left to zero it,
         // parking forever (the silent DWC SOStartupEx hang). Mirror OSSleepThread: refuse to park
         // and let the caller retry.
-        const uint32_t sleepIdleFlag = ::Memory::Read32(kSchedulerIdleFlagAddr);
+        const auto disableCount = static_cast<int32_t>(::Memory::Read32(kSchedulerIdleFlagAddr));
         const uint32_t sleepCurrentContext = ::Memory::Read32(kOSCurrentContextAddr);
-        if (sleepIdleFlag != 0 ||
+        if (disableCount > 0 ||
             (sleepCurrentContext != 0 && sleepCurrentContext != currentThread)) {
             thread_local std::unordered_set<uint32_t> reportedUnparkableTickSleeps;
             if (reportedUnparkableTickSleeps.insert(currentThread).second) {
                 RT_LOG(RT_TAG_OS) << "OSSleepTicks: thread 0x" << std::hex << currentThread
                           << std::dec << " cannot park (scheduler nesting "
-                          << sleepIdleFlag << "); busy-returning so the caller retries."
+                          << disableCount << "); busy-returning so the caller retries."
                           << std::endl;
             }
             OS__RestoreInterrupts(irqState);
@@ -334,12 +329,10 @@ extern "C" void OS__SleepTicks_HLE(CpuContext* ctx)
 REGISTER_NATIVE_FUNCTION(OSSleepTicks, OS__SleepTicks_HLE);
 
 namespace {
-// OSSleepThread must reach SelectThread with the scheduler-disable count at zero, or the thread
-// relinks into the wait queue a second time and OSWakeupThread livelocks. The SDK guarantees this;
-// deferred guest-callback batches (VI retrace, alarms) can raise the count and violate it.
+// a wait must be able to switch away before its caller retries
 bool SchedulerCanSwitchAway()
 {
-    return ::Memory::Read32(kSchedulerIdleFlagAddr) == 0;
+    return static_cast<int32_t>(::Memory::Read32(kSchedulerIdleFlagAddr)) <= 0;
 }
 
 // A blocking call from a non-switchable region can't park, so the caller's retry loop spins; that's
@@ -357,13 +350,13 @@ void ReportUnparkableSleep(uint32_t queuePtr, uint32_t thread)
     thread_local Clock::time_point wedgedSince{};
     thread_local bool escalated = false;
 
-    const uint32_t disableCount = ::Memory::Read32(kSchedulerIdleFlagAddr);
+    const auto disableCount = static_cast<int32_t>(::Memory::Read32(kSchedulerIdleFlagAddr));
 
     if (reportedQueues.insert(queuePtr).second) {
         RT_LOG(RT_TAG_OS) << "OSSleepThread: thread 0x" << std::hex << thread
                   << " tried to block on wait queue 0x" << queuePtr
                   << std::dec << " but the scheduler could not switch away";
-        if (disableCount != 0) {
+        if (disableCount > 0) {
             std::cerr << " (OSDisableScheduler nesting count " << disableCount << ")";
         }
         std::cerr << ". Not parking - the caller retries instead of corrupting"

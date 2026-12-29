@@ -2,6 +2,7 @@
 // the dynamic PpcNonvolatileFprGuard that InvokeDirectCpu applies with the same mask: the masked
 // nonvolatile FPRs come back, every other register keeps what the callee wrote.
 #include "guest_abi/dispatch.h"
+#include "isa/ppc_isa_fpscr.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +11,59 @@
 namespace {
 
 int g_failures = 0;
+
+// force a separate hardware conversion under each rounding mode.
+MKW_PPC_NO_INLINE float Narrow(double value) {
+    volatile double input = value;
+    return static_cast<float>(input);
+}
+
+void CheckFpControl(uint32_t mode, const char* stage, uint32_t expected) {
+    const uint32_t actual = MkwGetHostFpControl();
+    const bool ni = (expected & kMkwFpControlFlushToZeroBits) != 0;
+    if (actual != expected || g_mkwHostNiActive != ni ||
+        g_mkwNiFlushThreshold != (ni ? kMkwNiFlushThreshold : 0.0)) {
+        std::fprintf(stderr, "FAIL fpscr %u %s control=%08x expected=%08x ni=%d\n",
+                     mode, stage, actual, expected, g_mkwHostNiActive);
+        ++g_failures;
+    }
+}
+
+void CheckFpEnvironment() {
+    const uint32_t saved = MkwGetHostFpControl();
+    const uint32_t nearest = saved & ~(kMkwFpControlRoundingMask | kMkwFpControlFlushToZeroBits);
+    const uint32_t host = nearest | kMkwFpControlRoundingMask;
+    MkwRestoreHostMxcsr(host);
+    for (uint32_t mode = 0; mode < 8; ++mode) {
+        const uint32_t rn = mode & 3u;
+        const uint32_t control = nearest | kMkwFpControlRoundingBits[rn] |
+                                 ((mode & 4u) ? kMkwFpControlFlushToZeroBits : 0u);
+        CpuContext cpu{};
+        {
+            CpuContextScope scope(&cpu);
+            cpu.fpscr = PpcFpscr::WriteField(cpu.fpscr, 7, mode);
+            MkwApplyHostNiMode(cpu.fpscr);
+            CheckFpControl(mode, "write", control);
+            {
+                CpuContext inner{};
+                CpuContextScope nested(&inner);
+                CheckFpControl(mode, "nested", nearest);
+            }
+            CheckFpControl(mode, "resumed", control);
+
+            // three quarters of a single ulp above one distinguishes all modes with both signs.
+            const float positive = Narrow(0x1.0000018p0);
+            const float negative = Narrow(-0x1.0000018p0);
+            if (positive != (rn == 0 || rn == 2 ? 0x1.000002p0f : 1.0f) ||
+                negative != (rn == 0 || rn == 3 ? -0x1.000002p0f : -1.0f)) {
+                std::fprintf(stderr, "FAIL fpscr %u rounding\n", mode);
+                ++g_failures;
+            }
+        }
+        CheckFpControl(mode, "host", host);
+    }
+    MkwRestoreHostMxcsr(saved);
+}
 
 uint64_t Pattern(uint32_t seed, unsigned i) {
     uint64_t x = (static_cast<uint64_t>(seed) << 32) ^ (0x9E3779B97F4A7C15ull * (i + 1));
@@ -88,6 +142,7 @@ void Check(const char* name) {
 } // namespace
 
 int main() {
+    CheckFpEnvironment();
     CheckDynamic(0, false);
     CheckDynamic(0x00003fffu, true);
     CheckDynamic(0xaaaaaaaa, false);

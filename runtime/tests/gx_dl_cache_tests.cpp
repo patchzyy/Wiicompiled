@@ -39,6 +39,7 @@ struct Record {
     uint64_t contentDigest = 0;
     uint64_t writeGeneration = GxGuestWrite::kUntracked;
     std::vector<uint64_t> cpWrites;
+    bool byDigest = false;
     bool streamIsSource = false;
     std::vector<uint8_t> stream;
 
@@ -233,6 +234,7 @@ void LiveBytesStillInvalidateRetainedRecords() {
     record.layoutHash = layout;
     record.contentDigest = XXH3_64bits(bytes.data(), bytes.size());
     record.writeGeneration = GxGuestWrite::GenerationForRange(address, bytes.size());
+    record.byDigest = true;
     record.stream = {0};
     Require(cache.Insert(key, std::move(record), 1), "validation setup failed");
     auto* retained = cache.Find(key);
@@ -252,6 +254,7 @@ void LiveBytesStillInvalidateRetainedRecords() {
     Require(Store(cache, 2, 16) && cache.Find(key) == retained && !cache.Find(1),
             "unrelated eviction discarded the validated record");
     bytes[5] ^= 0x80;
+    Require(!probe(address, bytes.size(), layout), "register-only list ignored a rewrite without notification");
     GxGuestWrite::NotifyWrite(alias, bytes.size());
     Require(!probe(address, bytes.size(), layout) && retained->writeGeneration == validatedGeneration,
             "changed live commands reused a retained record");
@@ -259,6 +262,7 @@ void LiveBytesStillInvalidateRetainedRecords() {
     constexpr uint32_t untrackedAddress = 0xF0000000;
     Record untracked = *retained;
     untracked.listAddr = untrackedAddress;
+    untracked.byDigest = false;
     untracked.writeGeneration = GxGuestWrite::kUntracked;
     Require(cache.Insert(MakeIdentityKey(untrackedAddress, bytes.size(), layout), std::move(untracked), 1),
             "untracked validation setup failed");

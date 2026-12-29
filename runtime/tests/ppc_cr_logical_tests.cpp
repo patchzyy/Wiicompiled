@@ -1,4 +1,5 @@
 #include "isa/ppc_isa_cr.h"
+#include "isa/ppc_isa_int.h"
 
 #include <array>
 #include <cmath>
@@ -88,6 +89,29 @@ void CheckLogical() {
     }
 }
 
+void CheckWordShifts() {
+    struct Case { uint32_t value; int amount; uint32_t slw, srw, sraw; };
+    constexpr Case cases[] = {
+        {0x80000001u,  0, 0x80000001u, 0x80000001u, 0x80000001u},
+        {0x80000001u,  1, 0x00000002u, 0x40000000u, 0xC0000000u},
+        {0x80000001u, 31, 0x80000000u, 0x00000001u, 0xFFFFFFFFu},
+        {0x80000001u, 32, 0u, 0u, 0xFFFFFFFFu},
+        {0x7FFFFFFFu, 32, 0u, 0u, 0u},
+        {0x80000001u, 63, 0u, 0u, 0xFFFFFFFFu},
+        {0x80000001u, 64, 0x80000001u, 0x80000001u, 0x80000001u},
+        {0x80000001u, 65, 0x00000002u, 0x40000000u, 0xC0000000u},
+        {0x80000001u, -32, 0u, 0u, 0xFFFFFFFFu},
+    };
+    for (const auto& test : cases) {
+        const auto amount = static_cast<uint32_t>(test.amount);
+        Require(PPC_Slw(test.value, amount) == test.slw, "slw result");
+        Require(PPC_Srw(test.value, amount) == test.srw, "srw result");
+        Require(PPC_Sraw(test.value, amount) == test.sraw, "sraw result");
+        Require(ArithmeticShiftRight(static_cast<int32_t>(test.value), test.amount) ==
+                static_cast<int32_t>(test.sraw), "signed arithmetic shift result");
+    }
+}
+
 void CheckNorCr0() {
     struct Case { uint32_t left, right, result, cr0; };
     constexpr Case cases[] = {
@@ -118,6 +142,7 @@ void CheckNorCr0() {
 int main() {
     try {
         CheckLogical();
+        CheckWordShifts();
         CheckNorCr0();
         CheckIntegerCompare<int32_t>();
         CheckIntegerCompare<uint32_t>();

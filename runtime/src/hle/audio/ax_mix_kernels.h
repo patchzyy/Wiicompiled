@@ -5,6 +5,8 @@
 // AX/DSP fixed-point mix kernels: the inner loops of the AXWii command-list mix in ax_mix.cpp.
 // Each has a scalar reference and architecture-specific SIMD forms.
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -320,6 +322,16 @@ inline void MixAccumRamp32(int32_t* dst, const int32_t* src, const uint16_t* ram
 #endif
 }
 
+template <typename Read>
+inline void MixAuxLRSC(int32_t* auxLeft, const std::array<int32_t*, 4>& destinations,
+                       const uint16_t* ramp, uint32_t count, Read&& read) {
+    // later commands can read the last unscaled return from the left aux bus.
+    for (size_t channel = 0; channel < destinations.size(); ++channel) {
+        read(channel, auxLeft, count);
+        MixAccumRamp32(destinations[channel], auxLeft, ramp, count);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Guest mix-buffer marshalling: host int32 <-> big-endian guest words.
 // ---------------------------------------------------------------------------
@@ -405,6 +417,48 @@ inline void LoadBigEndian32(int32_t* dst, const uint8_t* src, size_t count) {
 #else
     LoadBigEndian32Scalar(dst, src, count);
 #endif
+}
+
+struct AuxInputList {
+    static constexpr size_t kCapacity = 24;
+    std::array<uint32_t, kCapacity> addresses{};
+    uint32_t count = 0;
+    bool canDefer = true;
+
+    void Add(uint32_t addr) {
+        // each aux command uploads at most as many blocks as it reads.
+        if (count == addresses.size()) {
+            canDefer = false;
+            return;
+        }
+        addresses[count++] = addr;
+    }
+};
+
+template <size_t N>
+inline void OverlayAuxWrite(uint32_t inputAddr, std::array<int32_t, N>& input,
+                            uint32_t writeAddr, const std::array<int32_t, N>& output) {
+    // cached, uncached and physical addresses refer to the same dsp memory.
+    inputAddr &= 0x3fffffffu;
+    writeAddr &= 0x3fffffffu;
+    const uint32_t start = std::max(inputAddr, writeAddr);
+    const size_t dst = start - inputAddr;
+    const size_t src = start - writeAddr;
+    constexpr size_t bytes = N * sizeof(int32_t);
+    if (dst >= bytes || src >= bytes) return;
+
+    const size_t length = bytes - std::max(dst, src);
+    if (length % sizeof(int32_t) == 0) {
+        std::memcpy(input.data() + dst / sizeof(int32_t), output.data() + src / sizeof(int32_t), length);
+        return;
+    }
+
+    // byte offsets within a word must follow guest byte order.
+    std::array<uint8_t, bytes> from, to;
+    StoreBigEndian32(from.data(), output.data(), N);
+    StoreBigEndian32(to.data(), input.data(), N);
+    std::memcpy(to.data() + dst, from.data() + src, length);
+    LoadBigEndian32(input.data(), to.data(), N);
 }
 
 } // namespace AxMixKernels

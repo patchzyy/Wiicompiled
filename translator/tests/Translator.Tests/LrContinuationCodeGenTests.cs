@@ -48,7 +48,7 @@ public class LrContinuationCodeGenTests
             lrContinuationCallTargets: new HashSet<uint> { 0x8179AC3Cu });
 
         var callIndex = code.IndexOf("InvokeDirectCpu<0x8179AC3Cu>(ctx);", StringComparison.Ordinal);
-        var fallthroughGuardIndex = code.IndexOf("if (ctx->lr != 0x800E5920u)", callIndex, StringComparison.Ordinal);
+        var fallthroughGuardIndex = code.IndexOf("if ((ctx->lr & ~3u) != 0x800E5920u)", callIndex, StringComparison.Ordinal);
         var localCaseIndex = code.IndexOf("case 0x800E5934u:", fallthroughGuardIndex, StringComparison.Ordinal);
         var returnIndex = code.IndexOf("return;", localCaseIndex, StringComparison.Ordinal);
         var fallthroughAssignmentIndex = code.IndexOf("r3 = 8;", callIndex, StringComparison.Ordinal);
@@ -58,6 +58,9 @@ public class LrContinuationCodeGenTests
         Assert.True(localCaseIndex > fallthroughGuardIndex);
         Assert.True(returnIndex > localCaseIndex);
         Assert.True(fallthroughAssignmentIndex > returnIndex, code);
+        Assert.Contains("switch (ctx->lr & ~3u)", code);
+        Assert.Contains("TranslatedFunctionRegistry::FindByAddressPtr(ctx->lr & ~3u)", code);
+        Assert.Contains("InvokeIndirectCpu(ctx->lr & ~3u, ctx);", code);
         Assert.Contains("goto loc_800E5934;", code);
     }
 

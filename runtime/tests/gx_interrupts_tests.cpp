@@ -17,10 +17,14 @@ constexpr uint32_t kHandlers = 0x80003040u;
 constexpr uint32_t kContext = 0x80005000u;
 constexpr uint32_t kTokenHandler = 0x80006000u;
 constexpr uint32_t kFinishHandler = 0x80006004u;
+constexpr uint32_t kBreakHandler = 0x80006008u;
 std::array<uint8_t, Memory::kMem1Size> g_memory{};
 GXDrawDoneCallback g_drawDone = nullptr;
 using Events = std::vector<std::optional<uint16_t>>;
 Events g_calls;
+uint32_t g_interruptMask = 0;
+bool g_ackBoth = false;
+int g_breaks = 0;
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -28,15 +32,32 @@ void Require(bool condition, const char* message) {
 
 void Token(CpuContext* cpu) {
     Require(cpu->gpr[3] == 0x12 && cpu->gpr[4] == kContext, "wrong token interrupt arguments");
+    Require(cpu == TryGetCpuContext(), "interrupt context was not made current");
+    cpu->gpr[12] = 0xBAD;
     const auto pe = Memory::Read32(GUEST_ADDRESS(__peReg));
     g_calls.push_back(Memory::Read16(pe + 0x0E));
+    Memory::Write16(pe + 0x0A, Memory::Read16(pe + 0x0A) | (g_ackBoth ? 12 : 4));
 }
 
 void Finish(CpuContext* cpu) {
     Require(cpu->gpr[3] == 0x13 && cpu->gpr[4] == kContext, "wrong finish interrupt arguments");
+    Require(cpu->gpr[12] != 0xBAD, "previous handler clobbered the next interrupt context");
+    const auto pe = Memory::Read32(GUEST_ADDRESS(__peReg));
+    Memory::Write16(pe + 0x0A, Memory::Read16(pe + 0x0A) | 8);
     g_calls.push_back(std::nullopt);
 }
+
+void BreakPoint(CpuContext* cpu) {
+    Require(cpu->gpr[3] == 0x11 && cpu->gpr[4] == kContext, "wrong cp interrupt arguments");
+    const auto cp = Memory::Read32(GUEST_ADDRESS(__cpReg));
+    Require(Memory::Read16(cp) & 0x10, "missing breakpoint status");
+    ++g_breaks;
+}
 } // namespace
+
+bool OS_HLE_InterruptMasked(uint32_t mask) {
+    return (g_interruptMask & mask) != 0;
+}
 
 GXDrawDoneCallback GXSetDrawDoneCallback(GXDrawDoneCallback callback) {
     return std::exchange(g_drawDone, callback);
@@ -45,8 +66,10 @@ GXDrawDoneCallback GXSetDrawDoneCallback(GXDrawDoneCallback callback) {
 const TranslatedFunctionInfo* TranslatedFunctionRegistry::FindByAddressPtrSlow(uint32_t address) {
     static const TranslatedFunctionInfo token{.address = kTokenHandler, .rawCpuInvoker = Token};
     static const TranslatedFunctionInfo finish{.address = kFinishHandler, .rawCpuInvoker = Finish};
+    static const TranslatedFunctionInfo breakpoint{.address = kBreakHandler, .rawCpuInvoker = BreakPoint};
     if (address == kTokenHandler) return &token;
     if (address == kFinishHandler) return &finish;
+    if (address == kBreakHandler) return &breakpoint;
     return nullptr;
 }
 
@@ -77,6 +100,9 @@ int main() {
         CpuContext cpu{};
         GxInterrupts::Init();
         Require(g_drawDone && !GxInterrupts::Process(&cpu), "expected an idle queue and a draw-done callback");
+        const auto pe = Memory::Read32(GUEST_ADDRESS(__peReg));
+        const auto control = pe + 0x0A;
+        Require(Memory::Read16(control) == 3, "missing pe interrupt enables");
 
         GxInterrupts::PostToken(1);
         g_drawDone();
@@ -91,6 +117,8 @@ int main() {
         GxInterrupts::PostToken(0);
         Require(GxInterrupts::Process(&cpu), "pending interrupts were missed");
         Require(g_calls == Events{0xABCD, std::nullopt, 0}, "wrong tokens or interrupt order");
+        Require(cpu.gpr[3] == 0 && cpu.gpr[4] == 0 && cpu.gpr[12] == 0, "interrupted registers changed");
+        Require(Memory::Read16(control) == 3, "write-only acknowledgements leaked into pe control");
         Require(!GxInterrupts::Process(&cpu), "queue was not drained");
 
         g_calls.clear();
@@ -105,6 +133,76 @@ int main() {
         GxInterrupts::FinishDraw();
         Require(g_calls == Events{std::nullopt, 8}, "queued finish was lost, repeated or reordered");
         Require(!GxInterrupts::Process(&cpu), "queued finish still pending");
+
+        g_calls.clear();
+        Memory::Write16(control, 2);
+        GxInterrupts::PostToken(9);
+        GxInterrupts::PostToken(10);
+        g_drawDone();
+        GxInterrupts::Process(&cpu);
+        Require(g_calls == Events{std::nullopt}, "masked token interrupted or finish was blocked");
+        Require(Memory::Read16(pe + 0x0E) == 10 && GxInterrupts::LastToken() == 10, "masked token was not readable");
+        Require(!GxInterrupts::Process(&cpu), "masked interrupt kept the guest busy");
+        Memory::Write16(control, 3);
+        Require(GxInterrupts::Process(&cpu) && g_calls == Events{std::nullopt, 10}, "wrong unmasked token");
+        Require(!GxInterrupts::Process(&cpu), "unmasked token repeated");
+
+        g_calls.clear();
+        Memory::Write16(control, 1);
+        g_drawDone();
+        GxInterrupts::PostToken(11);
+        GxInterrupts::Process(&cpu);
+        Require(g_calls == Events{11}, "masked finish interrupted or token was blocked");
+        Memory::Write16(control, 3 | 8);
+        Require(!GxInterrupts::Process(&cpu) && g_calls == Events{11}, "acknowledged finish was delivered");
+        Require(Memory::Read16(control) == 3, "finish acknowledgement stayed set");
+
+        g_calls.clear();
+        Memory::Write16(control, 0);
+        GxInterrupts::PostToken(15);
+        g_drawDone();
+        GxInterrupts::Process(&cpu);
+        Require(g_calls.empty(), "disabled pe interrupts were delivered");
+        g_ackBoth = true;
+        Memory::Write16(control, 3);
+        GxInterrupts::Process(&cpu);
+        g_ackBoth = false;
+        Require(g_calls == Events{15} && !GxInterrupts::Process(&cpu), "token acknowledgement missed pending finish");
+
+        g_calls.clear();
+        g_interruptMask = 0x2000;
+        GxInterrupts::PostToken(16);
+        g_drawDone();
+        GxInterrupts::Process(&cpu);
+        Require(g_calls == Events{std::nullopt}, "wrong os token mask");
+        g_interruptMask = 0x1000;
+        GxInterrupts::FinishDraw();
+        Require(g_calls == Events{std::nullopt, 16}, "wrong os finish mask");
+        g_interruptMask = 0;
+        Require(GxInterrupts::Process(&cpu) && g_calls == Events{std::nullopt, 16, std::nullopt},
+                "masked draw finish lost");
+        Require(!GxInterrupts::Process(&cpu), "unmasked finish repeated");
+
+        Memory::Write32(kHandlers + 4 * 0x11, kBreakHandler);
+        g_interruptMask = 0x4000;
+        GxInterrupts::ReachBreakPoint(GxInterrupts::ArmBreakPoint(0x81234000, 0x23));
+        GxInterrupts::Process(&cpu);
+        Require(g_breaks == 0 && !GxInterrupts::Process(&cpu), "masked breakpoint was delivered");
+        g_interruptMask = 0;
+        Require(GxInterrupts::Process(&cpu) && g_breaks == 1, "masked breakpoint lost");
+        g_interruptMask = 0x4000;
+        GxInterrupts::ReachBreakPoint(GxInterrupts::ArmBreakPoint(0x81234020, 0x23));
+        GxInterrupts::Process(&cpu);
+        GxInterrupts::ArmBreakPoint(0x81234040, 0x23);
+        g_interruptMask = 0;
+        Require(!GxInterrupts::Process(&cpu) && g_breaks == 1, "superseded breakpoint was delivered");
+
+        g_calls.clear();
+        GxInterrupts::PostToken(12);
+        g_drawDone();
+        GxInterrupts::Init();
+        Require(!GxInterrupts::Process(&cpu) && g_calls.empty(), "pending interrupts survived reinitialization");
+        Require(GxInterrupts::LastToken() == 0 && Memory::Read16(pe + 0x0E) == 0, "stale token after reinitialization");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

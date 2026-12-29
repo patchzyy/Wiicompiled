@@ -1,5 +1,6 @@
 #include "physical_remotes.h"
 
+#include "wiimote_extension.h"
 #include "wiimote_platform.h"
 
 #include <SDL3/SDL_error.h>
@@ -75,20 +76,36 @@ uint16_t Buttons(const Report& report) {
     return static_cast<uint16_t>(((report[1] << 8) | report[2]) & kButtonMask);
 }
 
-const char* ExtensionName(const Report& report) {
-    if (report[0] != 0x21 || (report[3] & 0x0F) || report[4] != 0) return nullptr;
-    // wpad reads the id alone. libogc also reads it at the end of a calibration block.
-    const int offset = 0xFA - report[5];
-    if (offset < 0 || offset + 6 > (report[3] >> 4) + 1) return nullptr;
-    const auto* id = report.data() + 6 + offset;
-    if (id[1] != 0 || id[2] != 0xA4 || id[3] != 0x20) return nullptr;
-    if (id[4] == 0 && id[5] == 0) return "Nunchuk";
-    if (id[4] >= 1 && id[4] <= 3 && id[5] == 1) {
-        if (id[0] == 0) return "Classic Controller";
-        if (id[0] == 1) return "Classic Controller Pro";
+struct ExtensionIdRead {
+    ExtensionRead read;
+    std::array<uint8_t, 6> id{};
+    bool hasStart = false;
+
+    void ObserveOutput(const Report& report) {
+        if (!read.remaining) hasStart = false;
+        read.ObserveOutput(report.data(), report.size());
     }
-    return "Extension";
-}
+
+    const char* ObserveInput(const Report& report) {
+        const size_t length = read.ObserveInput(report.data(), report.size());
+        if (!length) return nullptr;
+        // a block read can split the id across two replies
+        for (size_t i = 0; i < length; ++i) {
+            const size_t reg = report[5] + i;
+            if (reg == 0xFA) hasStart = true;
+            if (reg >= 0xFA && reg <= 0xFF) id[reg - 0xFA] = report[6 + i];
+        }
+        if (!hasStart || report[5] + length != 0x100) return nullptr;
+        hasStart = false;
+        if (id[1] != 0 || id[2] != 0xA4 || id[3] != 0x20) return nullptr;
+        if (id[4] == 0 && id[5] == 0) return "Nunchuk";
+        if (id[4] >= 1 && id[4] <= 3 && id[5] == 1) {
+            if (id[0] == 0) return "Classic Controller";
+            if (id[0] == 1) return "Classic Controller Pro";
+        }
+        return "Extension";
+    }
+};
 
 // wpad status report thresholds
 int BatteryBars(uint8_t level) {
@@ -119,6 +136,7 @@ struct Remote {
     std::atomic<bool> alive{true};
     int battery = -1;
     const char* extension = "Extension";
+    ExtensionIdRead extensionRead;
     bool extensionAttached = false;
     std::mutex mutex;
     std::condition_variable writeCv;
@@ -266,6 +284,7 @@ void Manager::SetPhase(Remote& remote, Phase phase) {
     remote.resumeButtons = false;
     remote.wake = phase == Phase::Waiting;
     remote.gameRumble = false;
+    remote.extensionRead = {};
     remote.input.clear();
     remote.writes.clear();
     if (phase != Phase::Linked) remote.park = phase != Phase::PoweringOff;
@@ -671,7 +690,10 @@ void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
                 remote->writeCv.notify_one();
             }
             remote->extensionAttached = attached;
-            if (!attached) remote->extension = "Extension";
+            if (!attached) {
+                remote->extension = "Extension";
+                remote->extensionRead = {};
+            }
         }
         // drain reports from the previous game through the host's status request
         if (remote->park || remote->statusUntil == Clock::time_point::max()) continue;
@@ -683,7 +705,7 @@ void Manager::ReadLoop(std::shared_ptr<Remote> remote) {
             continue;
         }
         if (remote->phase == Phase::Linked) {
-            if (const auto* name = ExtensionName(report)) remote->extension = name;
+            if (const auto* name = remote->extensionRead.ObserveInput(report)) remote->extension = name;
             if (remote->input.size() >= kInputQueueLimit) {
                 auto stale = std::find_if(remote->input.begin(), remote->input.end(),
                                           [](const Report& r) { return r[0] >= 0x30; });
@@ -765,6 +787,7 @@ void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
             if (!remote->writes.empty()) {
                 report = std::move(remote->writes.front());
                 remote->writes.pop_front();
+                remote->extensionRead.ObserveOutput(report);
                 if (!rumbleAllowed) report[1] &= 0xFE;
             } else {
                 const bool wanted = remote->gameRumble && rumbleAllowed;

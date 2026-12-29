@@ -208,7 +208,7 @@ public class CodeGenTests
         var callIndex = code.IndexOf("InvokeDirectCpu<0x8172CC0Cu>(ctx);", StringComparison.Ordinal);
         var localCaseIndex = code.IndexOf("case 0x80661144u:", callIndex, StringComparison.Ordinal);
         var localGotoIndex = code.IndexOf("goto loc_80661144;", localCaseIndex, StringComparison.Ordinal);
-        var registryIndex = code.IndexOf("TranslatedFunctionRegistry::FindByAddressPtr(ctx->lr)", callIndex, StringComparison.Ordinal);
+        var registryIndex = code.IndexOf("TranslatedFunctionRegistry::FindByAddressPtr(ctx->lr & ~3u)", callIndex, StringComparison.Ordinal);
 
         Assert.True(callIndex >= 0);
         Assert.True(localCaseIndex > callIndex);
@@ -249,7 +249,7 @@ public class CodeGenTests
             nonReturningCallTargets: new HashSet<uint> { 0x8172CC0Cu });
 
         var callIndex = code.IndexOf("InvokeDirectCpu<0x8172CC0Cu>(ctx);", StringComparison.Ordinal);
-        var fallthroughGuardIndex = code.IndexOf("if (ctx->lr != 0x80661144u)", callIndex, StringComparison.Ordinal);
+        var fallthroughGuardIndex = code.IndexOf("if ((ctx->lr & ~3u) != 0x80661144u)", callIndex, StringComparison.Ordinal);
         var returnIndex = code.IndexOf("return;", fallthroughGuardIndex, StringComparison.Ordinal);
         var assignmentIndex = code.IndexOf("ctx->gpr[3] = 1;", callIndex, StringComparison.Ordinal);
 
@@ -297,7 +297,7 @@ public class CodeGenTests
             lrContinuationCallTargets: new HashSet<uint> { 0x8179AC3Cu });
 
         var callIndex = code.IndexOf("InvokeDirectCpu<0x8179AC3Cu>(ctx);", StringComparison.Ordinal);
-        var fallthroughGuardIndex = code.IndexOf("if (ctx->lr != 0x800E5920u)", callIndex, StringComparison.Ordinal);
+        var fallthroughGuardIndex = code.IndexOf("if ((ctx->lr & ~3u) != 0x800E5920u)", callIndex, StringComparison.Ordinal);
         var localCaseIndex = code.IndexOf("case 0x800E5934u:", fallthroughGuardIndex, StringComparison.Ordinal);
         var returnIndex = code.IndexOf("return;", localCaseIndex, StringComparison.Ordinal);
         var fallthroughAssignmentIndex = code.IndexOf("ctx->gpr[3] = 8;", callIndex, StringComparison.Ordinal);
@@ -360,7 +360,7 @@ public class CodeGenTests
     }
 
     [Fact]
-    public void CodeGenerator_WrapsScalarPpcPsqStPayloadAsScalarPair()
+    public void CodeGenerator_PreservesScalarPpcPsqStPayloadUntilQuantization()
     {
         var function = new IrFunction(
             "psq_store_passthrough",
@@ -393,8 +393,9 @@ public class CodeGenTests
         var ssa = new SsaTransformer().Convert(function);
         var code = new CxxLinearCodeGenerator().Emit(0x80008000, ssa, signature, types);
 
-        Assert.Contains("PPC_PsqStInline<0u, 0u>(", code, StringComparison.Ordinal);
-        Assert.Contains("PPC_PsFromScalarInline", code, StringComparison.Ordinal);
+        Assert.Contains("PPC_PsqStGqrInline<0u, 0u>(", code, StringComparison.Ordinal);
+        Assert.Contains("PpcPsqStoreSource{", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("PPC_PsFromScalarInline", code, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -478,7 +479,7 @@ public class CodeGenTests
         Assert.Contains("GX_HLE_FIFO_Write8(static_cast<uint8_t>(ctx->gpr[3]));", code, StringComparison.Ordinal);
         Assert.Contains("GX_HLE_FIFO_Write16(static_cast<uint16_t>(ctx->gpr[4]));", code, StringComparison.Ordinal);
         Assert.Contains("GX_HLE_FIFO_Write32(static_cast<uint32_t>(ctx->gpr[7]));", code, StringComparison.Ordinal);
-        Assert.Contains("GX_HLE_FIFO_WriteFloat(static_cast<float>(ctx->fpr[1].d));", code, StringComparison.Ordinal);
+        Assert.Contains("GX_HLE_FIFO_WriteFloat(PpcBitCastToFloatInline(MemoryInline::ConvertPpcDoubleToSingleBits(ctx->fpr[1].d)));", code, StringComparison.Ordinal);
         Assert.Contains("MemoryInline::FlatWrite8((ctx->gpr[6] + -32768), static_cast<uint32_t>(ctx->gpr[3]));", code, StringComparison.Ordinal);
     }
 
@@ -1531,9 +1532,9 @@ public class CodeGenTests
             signature,
             types,
             );
-        Assert.Contains("switch (static_cast<uint32_t>(ctx->gpr[3]))", jumpTableCode, StringComparison.Ordinal);
+        Assert.Contains("switch (r3 & ~3u)", jumpTableCode, StringComparison.Ordinal);
         Assert.Contains("case 0x80008100u:", jumpTableCode, StringComparison.Ordinal);
-        Assert.Contains("InvokeIndirectJump(ctx->gpr[3], ctx);", jumpTableCode, StringComparison.Ordinal);
+        Assert.Contains("InvokeIndirectJump(r3 & ~3u, ctx);", jumpTableCode, StringComparison.Ordinal);
 
         var implicitReturnFunction = new IrFunction(
             "implicit_return_case",

@@ -85,6 +85,18 @@ struct Guest {
         controller.ExecuteCommand(packet.data(), packet.size(), now);
         return Events();
     }
+    std::vector<Bytes> Page(size_t slot) {
+        const auto addr = Controller::RemoteAddress(slot);
+        Bytes create(addr.begin(), addr.end());
+        create.insert(create.end(), {0x18, 0xCC, 1, 0, 0, 0, 0});
+        return Run(0x0405, create);
+    }
+    std::vector<Bytes> Accept(size_t slot) {
+        const auto addr = Controller::RemoteAddress(slot);
+        Bytes accept(addr.begin(), addr.end());
+        accept.push_back(0);
+        return Run(0x0409, accept);
+    }
     std::vector<Bytes> Events() {
         std::vector<Bytes> events;
         Bytes event;
@@ -272,9 +284,22 @@ void TestBootAndConnection() {
     e = guest.Events();
     CHECK(e.size() == 1 && e[0][0] == 0x13 && e[0][2] == 1 && Le16(e[0], 3) == 0x0100 && Le16(e[0], 5) == 2);
 
+    // invalid control requests get an error handshake, never a successful write
+    guest.SendL2cap(0x0100, controlCid, {0x51, 0x11, 0x10});
+    guest.SendL2cap(0x0100, controlCid, {0x52, 0x11});
+    guest.SendL2cap(0x0100, controlCid, Bytes(24, 0x52));
+    guest.SendL2cap(0x0100, controlCid, {0xA2, 0x11, 0x10});
+    guest.SendL2cap(0x0100, interruptCid, {0xA2, 0x11});
+    acl = guest.Acl();
+    CHECK(host.output.size() == 2 && acl.size() == 3);
+    for (const auto& packet : acl) {
+        CHECK(packet.size() == 9 && Le16(packet, 6) == 0x0041 && packet[8] == 0x04);
+    }
+
     // The game drops the remote: a real one powers off.
     host.input[0].push_back({0x30, 0, 0});
     guest.Tick();
+    guest.Events();
     CHECK(controller.AclQueued() == 1);
     e = guest.Run(0x0406, {0x00, 0x01, 0x13});
     CHECK(e.size() == 2 && IsCommandStatusOk(e[0], 0x0406) && e[1][0] == 0x05 && e[1][5] == 0x16);
@@ -329,6 +354,67 @@ void TestLinkPolicy() {
     CHECK(e.size() == 1 && IsCommandComplete(e[0], 0x080E) && e[0].size() == 8 && Le16(e[0], 6) == 0);
 }
 
+void TestChannelConfiguration() {
+    FakeHost host;
+    Controller controller(host);
+    Guest guest{controller};
+    controller.Open(guest.now);
+    guest.Run(0x0C1A, {2});
+    host.attached[0] = host.wake[0] = true;
+    guest.Tick();
+    guest.Accept(0);
+    guest.Tick();
+    AcceptRemoteChannel(guest, 0x0100, 0x0011, 0x0041);
+    guest.Tick();
+    guest.Events();
+    const auto requests = Signals(guest.Acl());
+    CHECK(requests.size() == 1 && requests[0].code == 2);
+    if (requests.size() != 1) return;
+    const auto cid = Le16(requests[0].data, 2);
+    Bytes response{0x42, 0};
+    PutLe16(response, cid);
+    response.insert(response.end(), {0, 0, 0, 0});
+    guest.Signal(0x0100, 3, requests[0].ident, response);
+    const auto config = Signals(guest.Acl());
+    CHECK(config.size() == 1 && config[0].code == 4);
+    if (config.size() != 1) return;
+    Bytes success;
+    PutLe16(success, cid);
+    success.insert(success.end(), {0, 0, 0, 0});
+    guest.Signal(0x0100, 5, config[0].ident, success);
+
+    uint8_t id = 0x41;
+    auto configure = [&](uint16_t flags, const Bytes& options, uint16_t result, const Bytes& expected) {
+        Bytes request;
+        PutLe16(request, cid);
+        PutLe16(request, flags);
+        request.insert(request.end(), options.begin(), options.end());
+        guest.Signal(0x0100, 4, ++id, request);
+        const auto replies = Signals(guest.Acl());
+        Bytes reply{0x42, 0};
+        PutLe16(reply, flags);
+        PutLe16(reply, result);
+        reply.insert(reply.end(), expected.begin(), expected.end());
+        CHECK(replies.size() == 1 && replies[0].code == 5 && replies[0].ident == id && replies[0].data == reply);
+    };
+    configure(0, {1, 2, 0}, 2, {});
+    configure(0, {1, 2, 0, 0}, 1, {1, 2, 48, 0});
+    configure(1, {1, 2, 8, 0, 0x70, 1, 5}, 0, {});
+    configure(0, {0xF1, 1, 6, 0x72, 0}, 3, {0x70, 1, 5, 0x72, 0});
+    CHECK(host.states[0] == LinkState::Connecting);
+    configure(0, {0xF0, 0}, 0, {});
+    CHECK(host.states[0] == LinkState::Ready);
+
+    // a rejected mtu must not truncate subsequent full-length reports
+    Bytes report(22, 0);
+    report[0] = 0x37;
+    host.input[0].push_back(report);
+    guest.Tick();
+    guest.Events();
+    const auto acl = guest.Acl();
+    CHECK(acl.size() == 1 && acl[0].size() == 31 && Le16(acl[0], 6) == 0x42 && acl[0][9] == 0x37);
+}
+
 void TestGuestClosesHidChannels() {
     FakeHost host;
     Controller controller(host);
@@ -339,10 +425,7 @@ void TestGuestClosesHidChannels() {
         host.attached[0] = host.wake[0] = true;
         guest.Tick();
         guest.Events();
-        const auto addr = Controller::RemoteAddress(0);
-        Bytes accept(addr.begin(), addr.end());
-        accept.push_back(0);
-        guest.Run(0x0409, accept);
+        guest.Accept(0);
         guest.Tick();
     };
     connect();
@@ -420,10 +503,7 @@ void TestDetachWithPendingPackets() {
     for (size_t slot : {0, 1}) {
         host.attached[slot] = host.wake[slot] = true;
         guest.Tick();
-        const auto addr = Controller::RemoteAddress(slot);
-        Bytes create(addr.begin(), addr.end());
-        create.insert(create.end(), {0x18, 0xCC, 0x01, 0, 0, 0, 0});
-        guest.Run(0x0405, create);
+        guest.Page(slot);
     }
     guest.Signal(0x0100, 0x08, 1, {0x11});
     guest.Signal(0x0101, 0x08, 2, {0x22});
@@ -435,6 +515,154 @@ void TestDetachWithPendingPackets() {
           events[1] == Bytes({0x13, 5, 1, 1, 1, 1, 0}));
     const auto acl = guest.Acl();
     CHECK(acl.size() == 1 && Le16(acl[0], 0) == 0x2101 && acl[0].back() == 0x22);
+}
+
+void TestCrossedConnectionRequests() {
+    FakeHost host;
+    Controller controller(host);
+    Guest guest{controller};
+    controller.Open(guest.now);
+    guest.Run(0x0C1A, {2});
+    host.attached[0] = host.wake[0] = true;
+    guest.Tick();
+    auto events = guest.Events();
+    CHECK(events.size() == 1 && events[0][0] == 0x04);
+
+    // a remote waiting for acceptance is still visible to a guest scan
+    guest.Run(0x0401, {0, 0x8B, 0x9E, 3, 1});
+    guest.Tick();
+    events = guest.Events();
+    CHECK(events.size() == 1 && events[0][0] == 0x02 && events[0][8] == 0);
+    guest.Run(0x0402);
+    const auto addr = Controller::RemoteAddress(0);
+    Bytes name(addr.begin(), addr.end());
+    name.insert(name.end(), {1, 0, 0, 0});
+    events = guest.Run(0x0419, name);
+    CHECK(events.size() == 2 && IsCommandStatusOk(events[0], 0x0419) &&
+          events[1][0] == 0x07 && events[1][2] == 0);
+
+    events = guest.Page(0);
+    CHECK(events.size() == 2 && IsCommandStatusOk(events[0], 0x0405) &&
+          events[1][0] == 0x03 && events[1][2] == 0 && Le16(events[1], 3) == 0x0100);
+    events = guest.Page(0);
+    CHECK(events.size() == 1 && events[0][0] == 0x0F && events[0][2] == 0x0B);
+    guest.now += 6'000'000;
+    guest.Tick();
+    CHECK(guest.Events().empty() && guest.Acl().empty());
+
+    // only the paged remote's undelivered request is superseded
+    host.attached[1] = host.wake[1] = true;
+    host.attached[2] = host.wake[2] = true;
+    guest.Tick();
+    events = guest.Page(2);
+    CHECK(events.size() == 3 && events[0][0] == 0x04 && events[0][7] == 1 &&
+          IsCommandStatusOk(events[1], 0x0405) && events[2][0] == 0x03 && Le16(events[2], 3) == 0x0102);
+
+    // the other remote left before acceptance, then wakes up again
+    host.attached[1] = false;
+    events = guest.Accept(1);
+    CHECK(events.size() == 2 && IsCommandStatusOk(events[0], 0x0409) &&
+          events[1][0] == 0x03 && events[1][2] == 0x08 && events[1][10] == 1);
+    CHECK(host.states[1] == LinkState::Down && host.guestDisconnects.empty());
+    host.attached[1] = host.wake[1] = true;
+    guest.Tick();
+    events = guest.Events();
+    CHECK(events.size() == 1 && events[0][0] == 0x04 && events[0][7] == 1);
+
+    // acceptance wins the race against an outstanding page for the same address
+    host.attached[1] = false;
+    events = guest.Page(1);
+    CHECK(events.size() == 1 && IsCommandStatusOk(events[0], 0x0405));
+    guest.Page(3);
+    host.attached[1] = true;
+    events = guest.Accept(1);
+    CHECK(events.size() == 3 && events[2][0] == 0x03 && events[2][2] == 0 && Le16(events[2], 3) == 0x0101);
+    guest.now += 6'000'000;
+    guest.Tick();
+    events = guest.Events();
+    CHECK(events.size() == 1 && events[0][0] == 0x03 && events[0][2] == 4 && events[0][10] == 3);
+    CHECK(host.states[1] == LinkState::Connecting);
+}
+
+void TestAclReassembly() {
+    FakeHost host;
+    Controller controller(host);
+    Guest guest{controller};
+    controller.Open(guest.now);
+    host.attached[0] = host.wake[0] = true;
+    guest.Tick();
+    guest.Page(0);
+    auto send = [&](const Bytes& packet) {
+        controller.ReceiveAcl(packet.data(), packet.size(), guest.now);
+    };
+
+    // a valid echo prefix does not make an oversized frame valid
+    send({0, 0x21, 10, 0, 5, 0, 1, 0, 8, 1, 1, 0, 0xAA, 0xBB});
+    CHECK(guest.Acl().empty());
+    const Bytes start{0, 0x21, 6, 0, 5, 0, 1, 0, 8, 2};
+    send(start);
+    send({0, 0x11, 4, 0, 1, 0, 0xAA, 0xBB});
+    CHECK(guest.Acl().empty());
+    send(start);
+    send({0, 0x11, 3, 0, 1, 0, 0xAA});
+    const auto replies = Signals(guest.Acl());
+    CHECK(replies.size() == 1 && replies[0].code == 9 && replies[0].ident == 2 && replies[0].data == Bytes{0xAA});
+    guest.Tick();
+    const auto events = guest.Events();
+    CHECK(events.size() == 1 && events[0] == Bytes({0x13, 5, 1, 0, 1, 5, 0}));
+}
+
+void TestPageDeadline() {
+    FakeHost host;
+    Controller controller(host);
+    Guest guest{controller};
+    controller.Open(guest.now);
+    guest.Run(0x0C18, {8, 0}); // five milliseconds
+    guest.Run(0x0C1A, {2});
+    const auto addr = Controller::RemoteAddress(0);
+    Bytes name(addr.begin(), addr.end());
+    name.insert(name.end(), {1, 0, 0, 0});
+    auto events = guest.Run(0x0419, name);
+    CHECK(events.size() == 1 && IsCommandStatusOk(events[0], 0x0419));
+    events = guest.Page(0);
+    CHECK(events.size() == 1 && IsCommandStatusOk(events[0], 0x0405));
+    events = guest.Page(0);
+    CHECK(events.size() == 1 && events[0][0] == 0x0F && events[0][2] == 0x0C);
+    guest.Tick();
+    CHECK(guest.Events().empty());
+    host.attached[0] = host.wake[0] = true;
+    guest.now += 2'999;
+    guest.Tick();
+    events = guest.Events();
+    CHECK(events.size() == 2 && events[0][0] == 0x07 && events[0][2] == 0 && events[0][9] == 'N' &&
+          events[1][0] == 0x03 && events[1][2] == 0 && Le16(events[1], 3) == 0x0100);
+    guest.Tick();
+    CHECK(guest.Events().empty() && guest.Acl().empty());
+
+    // at the deadline a new wake belongs to a separate connection attempt
+    guest.Page(1);
+    guest.now += 4'000;
+    host.attached[1] = host.wake[1] = true;
+    guest.Tick();
+    events = guest.Events();
+    CHECK(events.size() == 2 && events[0][0] == 0x03 && events[0][2] == 4 &&
+          events[1][0] == 0x04 && events[1][7] == 1);
+    CHECK(host.states[1] == LinkState::Down);
+
+    // a wake already present at command time does not need an intervening tick
+    host.attached[2] = host.wake[2] = true;
+    events = guest.Page(2);
+    CHECK(events.size() == 2 && events[1][0] == 0x03 && Le16(events[1], 3) == 0x0102);
+
+    guest.Page(3);
+    const auto cancelled = Controller::RemoteAddress(3);
+    events = guest.Run(0x0408, Bytes(cancelled.begin(), cancelled.end()));
+    CHECK(events.size() == 2 && IsCommandComplete(events[0], 0x0408) &&
+          events[1][0] == 0x03 && events[1][2] == 2);
+    host.attached[3] = host.wake[3] = true;
+    guest.Tick();
+    events = guest.Events();
+    CHECK(events.size() == 1 && events[0][0] == 0x04 && events[0][7] == 3);
 }
 
 void TestInquiryAndPaging() {
@@ -584,8 +812,12 @@ void TestSdp() {
 int main() {
     TestBootAndConnection();
     TestLinkPolicy();
+    TestChannelConfiguration();
     TestGuestClosesHidChannels();
     TestDetachWithPendingPackets();
+    TestCrossedConnectionRequests();
+    TestAclReassembly();
+    TestPageDeadline();
     TestInquiryAndPaging();
     TestSdp();
     if (g_failures != 0) {
