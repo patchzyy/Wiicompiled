@@ -48,6 +48,7 @@ struct RuntimeUserConfig {
     std::optional<std::string> graphicsApi;
     std::optional<std::string> displayMode;
     std::optional<uint32_t> frameInterpolationFps;
+    std::optional<uint32_t> frameInterpolationAhead;
     std::optional<bool> metalFxSpatialUpscaling;
     std::optional<bool> skipUnreadyPipelines;
     std::optional<bool> vsync;
@@ -60,7 +61,6 @@ struct RuntimeUserConfig {
     // Unlocks the Advanced debug options in the settings overlay; hand-edited only.
     std::optional<bool> debugOptions;
     std::optional<bool> lateTickStart;
-    std::optional<bool> vblankPacedPresents;
     std::optional<uint32_t> disabledPostProcessingPaths;
     std::optional<float> audioVolume;
     std::optional<float> audioMusicVolume;
@@ -179,8 +179,14 @@ inline bool IsSupportedDisplayMode(std::string_view value) {
     return std::find(values.begin(), values.end(), value) != values.end();
 }
 
+// 0 keeps the native rate and 1 follows the display.
 inline bool IsSupportedFrameInterpolationFps(uint32_t value) {
-    return value == 0 || value == 120 || value == 180 || value == 240 || value == 300 || value == 360;
+    return value <= 1 || (value > 60 && value <= 1000);
+}
+
+// How far ahead of the game the pictures between its steps are, in hundredths of a step.
+inline bool IsSupportedFrameInterpolationAhead(uint32_t value) {
+    return value <= 100;
 }
 
 inline std::optional<std::filesystem::path> ExecutableDirectory() {
@@ -297,6 +303,7 @@ inline void EnsureConfigFile() {
               "force_aspect = false\n"
               "resolution_multiplier = 1.0\n"
               "frame_interpolation_fps = 0\n"
+              "frame_interpolation_ahead = 0\n"
               "display_mode = \"windowed\"\n"
               "graphics_api = \"auto\"\n"
               "skip_unready_pipelines = true\n"
@@ -486,6 +493,10 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
         value && IsSupportedFrameInterpolationFps(*value)) {
         config.frameInterpolationFps = *value;
     }
+    if (auto value = FindConfigUint(document, "video", "frame_interpolation_ahead");
+        value && IsSupportedFrameInterpolationAhead(*value)) {
+        config.frameInterpolationAhead = *value;
+    }
     config.metalFxSpatialUpscaling =
         FindConfigValue<bool>(document, "video", "metalfx_spatial_upscaling");
     config.skipUnreadyPipelines = FindConfigValue<bool>(document, "video", "skip_unready_pipelines");
@@ -496,7 +507,6 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.debugOverlay = FindConfigValue<bool>(document, "video", "debug_overlay");
     config.debugOptions = FindConfigValue<bool>(document, "video", "debug_options");
     config.lateTickStart = FindConfigValue<bool>(document, "video", "late_tick_start");
-    config.vblankPacedPresents = FindConfigValue<bool>(document, "video", "vblank_paced_presents");
     config.textureReplacements = FindConfigValue<bool>(document, "video", "texture_replacements");
     config.textureDumps = FindConfigValue<bool>(document, "video", "texture_dumps");
     if (auto value = FindConfigUint(document, "video", "disabled_post_processing_paths");
@@ -734,6 +744,14 @@ inline bool SetFrameInterpolationFps(uint32_t value) {
     return WriteSetting("video", "frame_interpolation_fps", std::to_string(value));
 }
 
+inline bool SetFrameInterpolationAhead(uint32_t value) {
+    if (!IsSupportedFrameInterpolationAhead(value)) {
+        return false;
+    }
+    Mutable().frameInterpolationAhead = value;
+    return WriteSetting("video", "frame_interpolation_ahead", std::to_string(value));
+}
+
 inline bool SetMetalFxSpatialUpscaling(bool value) {
     Mutable().metalFxSpatialUpscaling = value;
     return WriteSetting("video", "metalfx_spatial_upscaling", value ? "true" : "false");
@@ -783,11 +801,6 @@ inline bool SetDebugOverlay(bool value) {
 inline bool SetLateTickStart(bool value) {
     Mutable().lateTickStart = value;
     return WriteSetting("video", "late_tick_start", value ? "true" : "false");
-}
-
-inline bool SetVblankPacedPresents(bool value) {
-    Mutable().vblankPacedPresents = value;
-    return WriteSetting("video", "vblank_paced_presents", value ? "true" : "false");
 }
 
 inline bool SetDisabledPostProcessingPaths(uint32_t value) {
@@ -1099,9 +1112,13 @@ inline bool SetWiiRumbleEnabled(bool value) {
     return WriteSetting("controller", "wii_rumble", value ? "true" : "false");
 }
 
-// Target frame rate for frame interpolation, or 0 to disable it.
+// Pictures per second for frame interpolation, 0 to disable it (see IsSupportedFrameInterpolationFps).
 inline uint32_t FrameInterpolationFps(uint32_t fallback = 0) {
     return Get().frameInterpolationFps.value_or(fallback);
+}
+
+inline uint32_t FrameInterpolationAhead(uint32_t fallback = 0) {
+    return Get().frameInterpolationAhead.value_or(fallback);
 }
 
 // Whether to skip draws whose graphics pipeline has not finished compiling yet.
@@ -1134,11 +1151,6 @@ inline bool DebugOptions(bool fallback = false) {
 // Start each game tick shortly before the retrace it waits for, so the controller is read later.
 inline bool LateTickStart(bool fallback = false) {
     return Get().lateTickStart.value_or(fallback);
-}
-
-// With vsync and frame interpolation, present against the display's vblanks (see aurora_set_vblank_paced_presents).
-inline bool VblankPacedPresents(bool fallback = false) {
-    return Get().vblankPacedPresents.value_or(fallback);
 }
 
 inline bool TextureReplacements(bool fallback = false) {
@@ -1241,6 +1253,9 @@ inline void LogLoadedConfig() {
             }
             if (config.frameInterpolationFps) {
                 std::cout << " frame_interpolation_fps=" << *config.frameInterpolationFps;
+            }
+            if (config.frameInterpolationAhead) {
+                std::cout << " frame_interpolation_ahead=" << *config.frameInterpolationAhead;
             }
             if (config.skipUnreadyPipelines) {
                 std::cout << " skip_unready_pipelines=" << (*config.skipUnreadyPipelines ? "true" : "false");

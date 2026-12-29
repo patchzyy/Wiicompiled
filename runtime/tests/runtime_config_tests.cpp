@@ -67,15 +67,21 @@ int main() {
         if (!Require(config.frameInterpolationFps == std::optional<uint32_t>{240u},
                      "240 FPS frame interpolation setting was not loaded")) return 1;
     }
-    for (const uint32_t fps : {300u, 360u}) {
+    for (const uint32_t fps : {0u, 1u, 61u, 75u, 144u, 165u, 270u, 300u, 360u, 1000u}) {
         std::istringstream input("[video]\nframe_interpolation_fps = " + std::to_string(fps) + "\n");
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp_high.toml");
         if (!Require(config.frameInterpolationFps == std::optional<uint32_t>{fps},
-                     "300/360 FPS frame interpolation setting was not loaded")) return 1;
+                     "frame interpolation setting was not loaded")) return 1;
     }
-    {
-        // Only the listed targets are valid; anything between them is dropped.
-        std::istringstream input("[video]\nframe_interpolation_fps = 270\n");
+    for (const uint32_t ahead : {0u, 50u, 100u, 101u}) {
+        std::istringstream input("[video]\nframe_interpolation_ahead = " + std::to_string(ahead) + "\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp_ahead.toml");
+        if (!Require(config.frameInterpolationAhead == (ahead <= 100 ? std::optional<uint32_t>{ahead} : std::nullopt),
+                     "how far pictures are ahead was not loaded, or too much was accepted")) return 1;
+    }
+    for (const uint32_t fps : {2u, 30u, 60u, 1001u}) {
+        // No more than the game's own rate, or absurd.
+        std::istringstream input("[video]\nframe_interpolation_fps = " + std::to_string(fps) + "\n");
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "interp_bad.toml");
         if (!Require(!config.frameInterpolationFps, "unsupported frame interpolation rate was accepted")) return 1;
     }
