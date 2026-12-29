@@ -158,6 +158,7 @@ int32_t NandPlainClosePrecheck(uint32_t fileInfoPtr, int32_t& fd);
 
 // Synchronous NAND library entry points (defined in nand_api.cpp); the async
 // wrappers in nand_async.cpp forward to them.
+int32_t OpenPlainNand(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode, bool canPark);
 extern "C" int32_t NANDOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode);
 extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr);
 extern "C" int32_t NANDRead_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32_t length);

@@ -23,6 +23,7 @@ uint32_t lastWake = 0;
 void (*onSleep)(CpuContext*) = nullptr;
 uint32_t dmaAddress = 0;
 uint32_t dmaBytes = 0;
+uint32_t expectedCopy = 0, expectedSize = 0;
 const bool missingSymbols = std::getenv("MKW_TEST_MISSING_OS_SYMBOLS") != nullptr;
 bool completed = false;
 bool failGxCallback = false;
@@ -106,6 +107,10 @@ void MemoryInline::Write32Slow(uint32_t address, uint32_t value) { BigEndian::Wr
 void MemoryInline::Write64Slow(uint32_t address, uint64_t value) { BigEndian::Write64(Memory::GetPointer(address, 8), value); }
 
 extern "C" uint64_t PPC_ReadTimeBase() { return ticks; }
+void GX_HLE_ExpectCopy(uint32_t address, uint32_t size) {
+    expectedCopy = address;
+    expectedSize = size;
+}
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t address, uint32_t size)
 {
     dmaAddress = address;
@@ -388,10 +393,14 @@ void TestCache(CpuContext& cpu)
     std::vector<DmaWrite> deferred;
     t_deferredDmaWrites = &deferred;
     dmaBytes = 0;
+    expectedSize = 0;
     DCFlushRange_HLE(dest + 31, 2);
+    Require(!expectedSize, "flush requested a readback");
     t_deferredDmaWrites = nullptr;
     Require(!dmaBytes && deferred.size() == 1 && deferred[0].addr == dest && deferred[0].size == 64,
             "worker flush bypassed deferred dma notifications");
+    DCInvalidateRange_HLE(dest + 31, 2);
+    Require(expectedCopy == dest && expectedSize == 64, "invalidate missed the normalized copy range");
 }
 
 void TestPowerCallback(CpuContext& cpu)

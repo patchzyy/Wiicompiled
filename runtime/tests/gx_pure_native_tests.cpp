@@ -66,6 +66,7 @@ void GxInterrupts::PostToken(uint16_t) {}
 uint16_t GxInterrupts::LastToken() { return 0; }
 uint16_t GxInterrupts::ArmBreakPoint(uint32_t, uint16_t) { return 0; }
 void GxInterrupts::ReachBreakPoint(uint16_t) {}
+void OsHostCall::Shutdown() {}
 void NandCommit::WaitForPendingCommits() noexcept {}
 void SteamInputLayout::HandleEvents(const AuroraEvent*) {}
 void SteamInputLayout::Release() noexcept {}

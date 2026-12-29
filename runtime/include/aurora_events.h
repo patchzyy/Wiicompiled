@@ -26,6 +26,10 @@ void SetMkwForceAspect(bool enabled);
 void UpdateMkwDynamicAspectSurface(uint32_t surfaceWidth, uint32_t surfaceHeight);
 inline std::atomic_bool g_mkwDynamicAspectSurfacePending{false};
 
+namespace OsHostCall {
+void Shutdown();
+}
+
 namespace WindowPlacementPersistence {
 inline bool sizeDirty = false;
 inline bool positionDirty = false;
@@ -66,7 +70,8 @@ inline void PrepareForAuroraWindowClose() noexcept {
     SteamInputLayout::Release();
     WindowPlacementPersistence::Flush(true);
     PerfStats::FlushTrace();
-    // ExitProcess skips the atexit drain.
+    // a parked nand call can still be copying or publishing its file.
+    OsHostCall::Shutdown();
     NandCommit::WaitForPendingCommits();
 }
 

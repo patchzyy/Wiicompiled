@@ -1879,6 +1879,7 @@ int RuntimeMain(int argc, char** argv) {
         RT_LOG(RT_TAG_RUNTIME) << label << " => 0x" << std::hex << result << std::dec << " (" << result << ")" << std::endl;
         
         // Shutdown fiber system
+        OsHostCall::Shutdown();
         Fiber::GuestFiberManager::Shutdown();
         WindowPlacementPersistence::Flush(true);
         Wiimote::Shutdown();
@@ -1901,6 +1902,7 @@ int RuntimeMain(int argc, char** argv) {
         ShowRuntimeFatalPopup("a guest memory access was out of bounds", details.str());
         WriteFatalLogImpl("access_violation", details.str());
         SetRuntimeExitCodeImpl(1);
+        OsHostCall::Shutdown();
         Fiber::GuestFiberManager::Shutdown();
         WindowPlacementPersistence::Flush(true);
         Wiimote::Shutdown();
@@ -1916,6 +1918,7 @@ int RuntimeMain(int argc, char** argv) {
         ShowRuntimeFatalPopup("a runtime exception occurred", ex.what());
         WriteFatalLogImpl("exception");
         SetRuntimeExitCodeImpl(1);
+        OsHostCall::Shutdown();
         Fiber::GuestFiberManager::Shutdown();
         WindowPlacementPersistence::Flush(true);
         Wiimote::Shutdown();

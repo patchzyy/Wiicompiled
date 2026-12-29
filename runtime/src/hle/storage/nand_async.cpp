@@ -17,9 +17,9 @@
         return NandQueueCommandCallback(callbackPtr, Sync sync_args, commandBlockPtr); \
     }
 
-NAND_ASYNC_FWD_BODY(NANDOpenAsync_HLE, NANDOpen_HLE,
+NAND_ASYNC_FWD_BODY(NANDOpenAsync_HLE, OpenPlainNand,
     (uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode, uint32_t callbackPtr, uint32_t commandBlockPtr),
-    pathPtr && fileInfoPtr && mode >= 1 && mode <= 3, (pathPtr, fileInfoPtr, mode))
+    pathPtr && fileInfoPtr && mode >= 1 && mode <= 3, (pathPtr, fileInfoPtr, mode, false))
 PPC_NATIVE_OVERRIDE(NANDOpenAsync, NANDOpenAsync_HLE, int32_t,
     (uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode, uint32_t callbackPtr, uint32_t commandBlockPtr),
     (pathPtr, fileInfoPtr, mode, callbackPtr, commandBlockPtr));
@@ -64,9 +64,9 @@ extern "C" int32_t NANDSafeOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint
 extern "C" int32_t NANDSafeClose_HLE(uint32_t fileInfoPtr);
 extern "C" int32_t NANDGetType_HLE(uint32_t pathPtr, uint32_t outTypePtr);
 
-NAND_ASYNC_FWD_BODY(NANDPrivateOpenAsync_HLE, NANDOpen_HLE,
+NAND_ASYNC_FWD_BODY(NANDPrivateOpenAsync_HLE, OpenPlainNand,
     (uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode, uint32_t callbackPtr, uint32_t commandBlockPtr),
-    pathPtr && fileInfoPtr && mode >= 1 && mode <= 3, (pathPtr, fileInfoPtr, mode))
+    pathPtr && fileInfoPtr && mode >= 1 && mode <= 3, (pathPtr, fileInfoPtr, mode, false))
 PPC_NATIVE_OVERRIDE(NANDPrivateOpenAsync, NANDPrivateOpenAsync_HLE, int32_t,
     (uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode, uint32_t callbackPtr, uint32_t commandBlockPtr),
     (pathPtr, fileInfoPtr, mode, callbackPtr, commandBlockPtr));

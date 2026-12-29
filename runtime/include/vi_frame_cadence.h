@@ -2,6 +2,59 @@
 
 #include <cstdint>
 
+// some games copy at the start of a draw, then flip that buffer in the
+// retrace callback after drawing the next picture. track confirmed flips.
+struct ViRetraceCopies {
+    uint32_t previous = 0;
+    uint32_t current = 0;
+    uint32_t pending = 0;
+    unsigned streak = 0;
+    bool selected = false;
+    bool flushed = false;
+    bool held = false;
+    bool previousHeld = false;
+
+    bool Copy(uint32_t address, bool clear) {
+        if (pending || !address || !clear || address == current) {
+            *this = {};
+            return false;
+        }
+        pending = address;
+        return streak >= 3 && address == previous;
+    }
+
+    void Select(uint32_t address, bool retracing) {
+        if (!retracing || !pending || address != pending) {
+            *this = {};
+            return;
+        }
+        selected = true;
+    }
+
+    void Flush(bool retracing) {
+        if (!retracing) *this = {};
+        else flushed = selected;
+    }
+
+    void Latch(uint32_t address) {
+        if (address == current && !flushed && !held) {
+            held = true;
+            return;
+        }
+        if (!flushed || pending != address) {
+            *this = {};
+            return;
+        }
+        if (address != previous || (held && previousHeld)) streak = 0;
+        else if (streak < 3) ++streak;
+        previousHeld = held;
+        previous = current;
+        current = address;
+        pending = 0;
+        selected = flushed = held = false;
+    }
+};
+
 // gx can overwrite the back buffer several times before vi selects it for display.
 struct ViDisplayBuffer {
     uint32_t selected = 0;

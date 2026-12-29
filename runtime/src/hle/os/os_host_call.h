@@ -5,6 +5,7 @@
 // for calls that touch nothing but memory their guest thread owns; see Run for the contract.
 
 #include <cstdint>
+#include <functional>
 
 #include "guest_function_imports.h"
 
@@ -17,7 +18,9 @@ namespace OsHostCall {
 // Returns false without side effects when the call cannot be moved; the caller then runs it
 // inline. stackReserve must cover the deepest guest stack the call can use below r1: other
 // guest code that runs while the thread is parked starts below it.
-bool Run(CpuContext* cpu, uint32_t address, GuestFunctions::Entry entry, uint32_t stackReserve);
+// on cancellation, release any unclaimed result after the worker finishes.
+bool Run(CpuContext* cpu, uint32_t address, std::function<void(CpuContext*)> entry, uint32_t stackReserve,
+         std::function<void()> onCancel = {});
 
 // Scheduler pump: resumes the parked owner once its call has finished.
 void ResumeCompleted(CpuContext* cpu);

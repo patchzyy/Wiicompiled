@@ -42,7 +42,8 @@ thread_local bool t_onWorker = false;
 // Owned by the worker while g_running, by the guest thread otherwise.
 struct Call {
     CpuContext cpu{};
-    GuestFunctions::Entry entry = nullptr;
+    std::function<void(CpuContext*)> entry;
+    std::function<void()> onCancel;
     uint32_t address = 0;
     uint32_t hostFpControl = 0;
     std::exception_ptr error;
@@ -75,6 +76,7 @@ void RunCall(Call& call)
     } catch (...) {
         call.error = std::current_exception();
     }
+    call.entry = nullptr;
     t_deferredDmaWrites = nullptr;
 }
 
@@ -219,7 +221,8 @@ void ReplayDmaWrites(const std::vector<DmaWrite>& writes)
 
 namespace OsHostCall {
 
-bool Run(CpuContext* cpu, uint32_t address, GuestFunctions::Entry entry, uint32_t stackReserve)
+bool Run(CpuContext* cpu, uint32_t address, std::function<void(CpuContext*)> entry, uint32_t stackReserve,
+         std::function<void()> onCancel)
 {
     uint32_t thread = 0;
     uint32_t parkSp = 0;
@@ -238,7 +241,8 @@ bool Run(CpuContext* cpu, uint32_t address, GuestFunctions::Entry entry, uint32_
         // Interrupts and window callbacks can seed their stack from either the
         // ambient CPU or the persistent one. Keep both below the worker stack.
         cpu->gpr[1] = parkSp;
-        g_call.entry = entry;
+        g_call.entry = std::move(entry);
+        g_call.onCancel = std::move(onCancel);
         g_call.address = address;
         g_call.hostFpControl = MkwGetHostFpControl();
         g_call.error = nullptr;
@@ -254,7 +258,13 @@ bool Run(CpuContext* cpu, uint32_t address, GuestFunctions::Entry entry, uint32_
     g_cv.notify_all();
 
     cpu->gpr[3] = thread;
-    OSSuspendThread_HLE(cpu);
+    try {
+        OSSuspendThread_HLE(cpu);
+    } catch (...) {
+        // a scheduler callback can unwind the stack the worker still borrows.
+        RetireForCancel(thread);
+        throw;
+    }
 
     bool resumedByPump = false;
     {
@@ -281,6 +291,7 @@ bool Run(CpuContext* cpu, uint32_t address, GuestFunctions::Entry entry, uint32_
         g_cv.wait(lock, [] { return !g_running; });
         RestoreThreadContext(*cpu, g_call.cpu, *cpu);
         error = std::exchange(g_call.error, nullptr);
+        g_call.onCancel = nullptr;
         writes.swap(g_call.dmaWrites);
         g_owner = 0;
         g_resumedByPump = false;
@@ -344,6 +355,7 @@ bool WaitForPendingCompletion()
 
 void RetireForCancel(uint32_t threadPtr)
 {
+    std::function<void()> onCancel;
     std::vector<DmaWrite> writes;
     {
         std::unique_lock<std::mutex> lock(g_mutex);
@@ -352,12 +364,14 @@ void RetireForCancel(uint32_t threadPtr)
         }
         g_cv.wait(lock, [] { return !g_running; });
         writes.swap(g_call.dmaWrites);
+        onCancel = std::exchange(g_call.onCancel, nullptr);
         g_call.error = nullptr;
         g_owner = 0;
         g_parked = false;
         g_resumedByPump = false;
         g_completed.store(false, std::memory_order_relaxed);
     }
+    if (onCancel) onCancel();
     ReplayDmaWrites(writes);
 }
 
@@ -373,6 +387,10 @@ void Shutdown()
     }
     if (started) {
         Worker().Stop();
+        if (!t_onWorker) {
+            // the parked owner won't resume to claim its result.
+            if (auto cancel = std::exchange(g_call.onCancel, nullptr)) cancel();
+        }
     }
 }
 

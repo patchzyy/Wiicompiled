@@ -4,6 +4,7 @@
 #include "guest_function_imports.h"
 #include "hle/os/os_internal.h"
 #include "hle/os/os_host_call.h"
+#include <chrono>
 #include <thread>
 #include "hle_stubs.h"
 #include "memory_slow_test_support.h"
@@ -206,6 +207,8 @@ void HostEntry(CpuContext* cpu)
     cpu->gpr[3] = kExitValue;
 }
 
+bool g_cancelledCall = false;
+
 void HostCaller(CpuContext* cpu)
 {
     g_parkSp = cpu->gpr[1];
@@ -213,7 +216,18 @@ void HostCaller(CpuContext* cpu)
     CHECK(cpu->gpr[1] == g_parkSp);
     Memory::Write32(kWorker + 0x304, g_parkSp);
     Memory::Write32(kWorker + 0x308, g_parkSp - 4096);
-    CHECK(OsHostCall::Run(cpu, kEntry, HostEntry, 512));
+    int result = 0;
+    auto entry = [&result](CpuContext* worker) {
+        HostEntry(worker);
+        result = 42;
+    };
+    auto cancel = [&result] {
+        CHECK(result == 42 && std::this_thread::get_id() == g_guestId);
+        CHECK(!g_cancelledCall);
+        g_cancelledCall = true;
+    };
+    CHECK(OsHostCall::Run(cpu, kEntry, entry, 512, cancel));
+    CHECK(result == 42);
     CHECK(cpu->gpr[1] == g_parkSp);
     CHECK(cpu->gpr[3] == kExitValue);
     CHECK(g_dmaBytes == 32);
@@ -233,11 +247,40 @@ void TestHostCallStackBoundary()
     }
 }
 
-void TestHostCall(bool cancel)
+void TestHostCallUnwind()
+{
+    Fixture fixture;
+    struct Interrupted {};
+    g_releaseCall.store(false);
+    Register(kCallback, [](CpuContext*) {
+        g_releaseCall.store(true);
+        throw Interrupted{};
+    });
+    Memory::Write32(kSwitchThreadCallbackPtrAddr, kCallback);
+    Memory::Write32(kMain + kThreadStackBaseOffset, g_cpu.gpr[1]);
+    Memory::Write32(kMain + kThreadStackEndOffset, g_cpu.gpr[1] - 4096);
+    int result = 0;
+    int cancelled = 0;
+    try {
+        OsHostCall::Run(&g_cpu, kEntry, [&](CpuContext*) {
+            while (!g_releaseCall.load()) std::this_thread::yield();
+            result = 42;
+        }, 0, [&] {
+            CHECK(result == 42);
+            ++cancelled;
+        });
+        CHECK(false);
+    } catch (const Interrupted&) {
+        CHECK(cancelled == 1);
+    }
+}
+
+void TestHostCall(bool cancel, bool shutdown = false)
 {
     Fixture fixture;
     g_guestId = std::this_thread::get_id();
     g_callEntered.store(false);
+    g_cancelledCall = false;
     g_releaseCall.store(false);
     g_dmaBytes = 0;
     Register(kEntry, HostCaller);
@@ -249,7 +292,17 @@ void TestHostCall(bool cancel)
     CHECK(Memory::Read32(kWorker + kThreadSuspendOffset) == 1);
     OsHostCall::OnPresent();
     CHECK(OsHostCall::WaitForPendingCompletion());
-    g_releaseCall.store(true);
+    if (shutdown) {
+        std::thread release([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            g_releaseCall.store(true);
+        });
+        OsHostCall::Shutdown();
+        release.join();
+        CHECK(g_cancelledCall);
+    } else {
+        g_releaseCall.store(true);
+    }
     if (cancel) {
         g_cpu.gpr[3] = kWorker;
         OSCancelThread_HLE(&g_cpu);
@@ -262,6 +315,7 @@ void TestHostCall(bool cancel)
     }
     CHECK(Manager::IsTerminated(kWorker));
     CHECK(g_dmaBytes == 32);
+    CHECK(g_cancelledCall == cancel);
     CHECK(!OsHostCall::WaitForPendingCompletion());
     CHECK(g_cpu.gpr[1] == 0x80100000);
     g_parkSp = 0;
@@ -1277,7 +1331,9 @@ int main()
     TestDisabledSchedulerFallback(true);
     TestNullAmbientAndSameFiber();
     TestHostCallStackBoundary();
+    TestHostCallUnwind();
     TestHostCall(true);
     TestHostCall(false);
+    TestHostCall(true, true);
     OsHostCall::Shutdown();
 }

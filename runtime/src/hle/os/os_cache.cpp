@@ -57,7 +57,7 @@ bool ValidateCacheRange(const char* label, const CacheRange& range)
     return true;
 }
 
-void DcRangeOp(const char* label, uint32_t addr, uint32_t length)
+void DcRangeOp(const char* label, uint32_t addr, uint32_t length, bool invalidate = false)
 {
     CacheRange range{};
     if (!NormalizeCacheRange(addr, length, range) || !ValidateCacheRange(label, range)) {
@@ -65,12 +65,13 @@ void DcRangeOp(const char* label, uint32_t addr, uint32_t length)
     }
 
     OsHostCall::NotifyGuestRamDmaWrite(range.start, range.size);
+    if (invalidate) GX_HLE_ExpectCopy(range.start, range.size);
 }
 } // namespace
 
 extern "C" void DCInvalidateRange_HLE(uint32_t addr, uint32_t length)
 {
-    DcRangeOp("DCInvalidateRange_HLE", addr, length);
+    DcRangeOp("DCInvalidateRange_HLE", addr, length, true);
 }
 
 extern "C" void DCFlushRange_HLE(uint32_t addr, uint32_t length)

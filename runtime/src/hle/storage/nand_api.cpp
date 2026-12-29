@@ -4,6 +4,7 @@
 
 #include "nand_internal.h"
 #include "nand_file.h"
+#include "../os/os_host_call.h"
 
 #include <atomic>
 #include <cerrno>
@@ -79,7 +80,7 @@ extern "C" int32_t NANDCheck_HLE(uint32_t blockSize, uint32_t blockCount, uint32
 }
 PPC_NATIVE_OVERRIDE(NANDCheck, NANDCheck_HLE, int32_t, (uint32_t blockSize, uint32_t blockCount, uint32_t outResults), (blockSize, blockCount, outResults));
 
-extern "C" int32_t NANDOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode) {
+int32_t OpenPlainNand(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode, bool canPark) {
     const char* path = ReadGuestNandPath(pathPtr);
     if (!path || !fileInfoPtr || !Memory::Contains(fileInfoPtr, 0x8b)) {
         LogNandError("NANDOpen", "invalid params: path=%p fileInfo=0x%08X", path, fileInfoPtr);
@@ -101,11 +102,22 @@ extern "C" int32_t NANDOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t
         SeedFaceLibResource(hostPath);
     }
 
-    const int32_t fd = OpenFd(hostPath, mode, NandFile::OpenKind::Plain);
+    // copying a writable file and publishing it on close can each take several retraces.
+    int32_t fd = -1;
+    auto open = [&hostPath, mode, &fd](CpuContext*) { fd = OpenFd(hostPath, mode, NandFile::OpenKind::Plain); };
+    auto cancel = [&fd] {
+        if (fd >= 0) CommitAndCloseFd("NANDOpen", fd);
+    };
+    if (!canPark || mode < 2 || !OsHostCall::Run(TryGetCpuContext(), GUEST_ADDRESS(NANDOpen), open, 0, cancel)) {
+        open(nullptr);
+    }
     if (fd < 0) return fd;
     Memory::Write32(fileInfoPtr, static_cast<uint32_t>(fd));
     Memory::Write8(fileInfoPtr + 0x8a, NAND_OPEN_FLAG_OPEN);
     return NAND_RESULT_OK;
+}
+extern "C" int32_t NANDOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode) {
+    return OpenPlainNand(pathPtr, fileInfoPtr, mode, true);
 }
 PPC_NATIVE_OVERRIDE(NANDOpen, NANDOpen_HLE, int32_t, (uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode), (pathPtr, fileInfoPtr, mode));
 
@@ -139,7 +151,14 @@ extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr) {
     // Flush, fsync and (for shadowed write handles) atomically publish. A failure here is
     // reported to the guest instead of being swallowed, so NandUtil_close surfaces it as a
     // save error rather than a silent success on top of a half-written file.
-    const int32_t result = CommitAndCloseFd("NANDClose", fd);
+    bool writable = false;
+    {
+        std::lock_guard lock(g_fdMutex);
+        if (const auto* handle = GetHandle(fd)) writable = handle->mode >= 2;
+    }
+    int32_t result = NAND_RESULT_UNKNOWN;
+    auto close = [fd, &result](CpuContext*) { result = CommitAndCloseFd("NANDClose", fd); };
+    if (!writable || !OsHostCall::Run(TryGetCpuContext(), GUEST_ADDRESS(NANDClose), close, 0)) close(nullptr);
     if (result != NAND_RESULT_OK) {
         return result;
     }

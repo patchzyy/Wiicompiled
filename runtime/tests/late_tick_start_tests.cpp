@@ -99,6 +99,41 @@ void DiscardedTickRecordsNothing() {
     Check(meter.P99(p99) && Near(p99, 3.0), "the next paced tick is measured again");
 }
 
+void RetraceCopies() {
+    ViRetraceCopies copies;
+    auto flip = [&](unsigned address, bool select = true, bool flush = true) {
+        copies.Select(address, select);
+        copies.Flush(flush);
+        copies.Latch(address);
+    };
+    for (unsigned i = 0; i < 8; ++i) {
+        const unsigned address = 1 + i % 2;
+        Check(copies.Copy(address, true) == (i >= 5), "learn alternating retrace copies");
+        if (i == 6) copies.Latch(2);
+        flip(address);
+    }
+    Check(copies.Copy(1, true), "retain a learned flip across a missed retrace");
+    flip(1, true, false);
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned address = 2 - i % 2;
+        Check(!copies.Copy(address, true), "ordinary copies must wait even on empty frames");
+        flip(address, i >= 8, i < 8);
+    }
+    for (unsigned i = 0; i < 12; ++i) {
+        const unsigned address = 1 + i % 2;
+        Check(!copies.Copy(address, true), "half-rate copies must wait");
+        copies.Latch(3 - address);
+        flip(address);
+    }
+    Check(!copies.Copy(1, false), "a partial copy must wait");
+    flip(1);
+    for (unsigned i = 0; i < 12; ++i) {
+        Check(!copies.Copy(1, true), "first copy must wait");
+        Check(!copies.Copy(2, true), "multiple writes before a flip");
+        flip(2);
+    }
+}
+
 void DetectGuestCadence() {
     ViFrameCadence cadence;
     uint32_t tick = ~5u;
@@ -170,6 +205,7 @@ void DisplayOnlySelectedBuffer() {
 } // namespace
 
 int main() {
+    RetraceCopies();
     DisplayOnlySelectedBuffer();
     DetectGuestCadence();
     LeadCoversTheWorkWithAMargin();

@@ -5,15 +5,24 @@
 #include "settings_overlay.h"
 
 #include <dolphin/gx.h>
+#include <dolphin/gx/GXAurora.h>
 
 #include <algorithm>
 #include <iterator>
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
+// a cache invalidation immediately before a matching copy signals a cpu consumer.
+struct CopyRequest {
+    uint32_t address = 0;
+    uint32_t size = 0;
+};
+thread_local CopyRequest g_expectedCopy;
+
 constexpr uint16_t CopyExtent(uint32_t size) {
     return static_cast<uint16_t>(((size - 1u) & 0x3ffu) + 1u);
 }
@@ -245,7 +254,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetDispCopyGamma, GX__SetDispCopyGamma, (uint32_t g),
 // ============================================================================
 
 extern "C" void GX__CopyDisp(uint32_t da, uint32_t c) {
-    const bool present = VI_HLE_SetXfbReady(da);
+    const auto present = VI_HLE_SetXfbReady(da, c & 1u);
     EnsureAuroraFrameActive();
     if (GxWorker::ShouldDefer()) {
         // The copy is ordered with draws in Aurora's FIFO; frame end drains it.
@@ -257,24 +266,28 @@ extern "C" void GX__CopyDisp(uint32_t da, uint32_t c) {
         // ImGui draw lists remain owned by the render worker until encoding completes.
         aurora_wait_for_frame_worker();
     }
-    if (present) {
-        GX_HLE_PresentDisplayCopy();
-    }
+    if (present != XfbPresent::Wait) GX_HLE_PresentDisplayCopy(present == XfbPresent::Paced);
 }
 
-void GX_HLE_PresentDisplayCopy() {
+void GX_HLE_PresentDisplayCopy(bool paced) {
     ++g_gxFrameCount;
     settings_overlay::Draw();
-    // Seal, pace to the VI retrace boundary (Aurora renders the sealed frame
-    // during the wait), and pre-warm the next frame.
-    VI_HLE_PresentFrame(/*presentedXfb=*/true, /*paceToRetrace=*/true);
+    VI_HLE_PresentFrame(true, paced);
 }
 
 PPC_NATIVE_OVERRIDE_VOID(GXCopyDisp, GX__CopyDisp, (uint32_t da, uint32_t c), (da, c));
 
 
+void GX_HLE_ExpectCopy(uint32_t addr, uint32_t size) {
+    g_expectedCopy = {CanonicalizeGxMainRamAddress(addr), size};
+}
+
+void GX_HLE_ClearCopyHint() {
+    g_expectedCopy = {};
+}
+
 namespace {
-void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy) {
+void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy, uint32_t readbackSize) {
     // Flush dirty state without inserting a completion token before the ordered copy.
     GXFlush();
     constexpr uint16_t efbWidth = 640, efbHeight = 528;
@@ -298,12 +311,10 @@ void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy) {
     const bool adjust = !stridedDepth && (targetWidth != copy.dstWidth || height != copy.dstHeight);
     GXSetTexCopySrc(copy.srcLeft, copy.srcTop, srcWidth, srcHeight);
     if (adjust) GXSetTexCopyDst(targetWidth, height, format, copy.dstMipmap);
-    // EFB copies stay GPU-only except probe-sized ones (e.g. the 4x4 lens-flare depth probe),
-    // which Aurora reads back asynchronously via efb_ram::schedule and land in guest RAM a frame
-    // later. RISK: copies above the probe threshold, or on the offscreen list, are not
-    // auto-downloaded, so guest reads see stale RAM; call aurora_flush_efb_copies_to_ram if a
-    // copy needs reading back.
     GXCopyTex(GuestToHostPtr(da), c & 1u);
+    if (readbackSize == range.span && !range.stride && !adjust) {
+        if (auto* dest = GuestToHostPtr(da, range.span)) AuroraReadbackCopyToRam(dest, range.span);
+    }
     RememberEfbCopyDestination(da, copy, range);
     if (adjust) GXSetTexCopyDst(copy.dstWidth, copy.dstHeight, format, copy.dstMipmap);
     GXSetTexCopySrc(copy.srcLeft, copy.srcTop, copy.srcWidth, copy.srcHeight);
@@ -313,11 +324,12 @@ void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy) {
 extern "C" void GX__CopyTex(uint32_t da, uint32_t c) {
     // Begin the frame first so a deferred begin reaches the worker before the copy.
     EnsureAuroraFrameActive();
-    // Nothing on the game thread reads the copy back, so it is recorded like a draw: the worker
-    // runs it in order with the draws before it, and with the destination bookkeeping that
-    // GxNotifyGuestRamDmaWrite also orders there. g_texCopyState is the game thread's copy of
-    // the source/destination setters, so it is captured now.
     const TexCopyState copy = g_texCopyState;
-    GxWorker::Run([da, c, copy] { ExecuteCopyTex(da, c, copy); });
+    const auto expected = std::exchange(g_expectedCopy, {});
+    const bool color = !copy.dstMipmap && copy.dstFormat == GX_TF_RGBA8;
+    const uint32_t size = color && expected.address == CanonicalizeGxMainRamAddress(da) ? expected.size : 0;
+
+    GxWorker::Run([da, c, copy, size] { ExecuteCopyTex(da, c, copy, size); });
+    if (size) GxWorker::Sync();
 }
 PPC_NATIVE_OVERRIDE_VOID(GXCopyTex, GX__CopyTex, (uint32_t da, uint32_t c), (da, c));

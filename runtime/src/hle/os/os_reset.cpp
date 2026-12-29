@@ -56,6 +56,7 @@ extern "C" void PPCHalt_HLE()
     SetRuntimeExitCode(EXIT_FAILURE);
     ShowRuntimeFatalPopup("the guest operating system halted the console", details);
     MarkFatalErrorReported();
+    OsHostCall::Shutdown();
     std::exit(EXIT_FAILURE);
 }
 
@@ -115,6 +116,7 @@ extern "C" void OS__Panic_HLE(CpuContext* ctx)
     SetRuntimeExitCode(EXIT_FAILURE);
     ShowRuntimeFatalPopup("the guest operating system reported a panic", details);
     MarkFatalErrorReported();
+    OsHostCall::Shutdown();
 
     // Give extra time for output to flush with PowerShell redirection
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -155,6 +157,7 @@ extern "C" uint32_t Exit_HLE(int status)
         MarkFatalErrorReported();
     }
     GxWorker::Stop();
+    OsHostCall::Shutdown();
     SetRuntimeExitCode(status);
     std::exit(status);
     return static_cast<uint32_t>(status);

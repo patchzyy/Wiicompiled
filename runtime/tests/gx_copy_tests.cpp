@@ -49,6 +49,8 @@ std::atomic<uint32_t> g_drawDoneCallbacks{0};
 uint32_t g_frameJoins = 0;
 uint32_t g_readyXfb = 0;
 uint32_t g_presents = 0;
+XfbPresent g_present = XfbPresent::Paced;
+uint32_t g_downloads = 0;
 uint32_t g_overlayDraws = 0;
 
 void DrawDoneCallback() { ++g_drawDoneCallbacks; }
@@ -72,10 +74,15 @@ GXColor DecodeGxColor(uint32_t word) {
     return {u8(word >> 24), u8(word >> 16), u8(word >> 8), u8(word)};
 }
 void EnsureAuroraFrameActive() {}
-bool VI_HLE_SetXfbReady(uint32_t address) { g_readyXfb = address; return true; }
+extern "C" GXBool AuroraReadbackCopyToRam(void* dest, u32 size) {
+    ++g_downloads;
+    std::memset(dest, 0x5a, size);
+    return GX_TRUE;
+}
+XfbPresent VI_HLE_SetXfbReady(uint32_t address, bool) { g_readyXfb = address; return g_present; }
 void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     EXPECT_TRUE(presentedXfb);
-    EXPECT_TRUE(paceToRetrace);
+    EXPECT_EQ(paceToRetrace, g_present == XfbPresent::Paced);
     GxWorker::Sync();
     aurora::gx::fifo::drain();
     ++g_presents;
@@ -97,6 +104,9 @@ protected:
         AuroraSetGxProducerThread();
         g_texCopyState = {};
         g_gxFrameCount = 0;
+        g_present = XfbPresent::Paced;
+        g_downloads = 0;
+        GX_HLE_ClearCopyHint();
         g_drawDoneCallbacks = 0;
         g_frameJoins = g_readyXfb = g_presents = g_overlayDraws = 0;
         g_efbCopyDestinations.clear();
@@ -261,6 +271,44 @@ TEST_P(GxCopyTest, CopyStillFlushesUnpublishedDirtyState) {
 // Production invalidation (GxNotifyGuestRamDmaWrite) is recorded for the worker like the copies.
 void InvalidateInOrder(uint32_t address, uint32_t size) {
     GxWorker::Run([address, size] { InvalidateEfbCopyDestinationsForRange(address, size); });
+}
+
+TEST_P(GxCopyTest, InvalidatedColorCopyIsReadyBeforeReturn) {
+    Draw();
+    GX_HLE_ExpectCopy(kGuestBase, 256);
+    Copy(kGuestBase, GX_FALSE);
+    ASSERT_EQ(g_downloads, 1u);
+    EXPECT_EQ(g_guestBytes[255], 0x5a);
+    g_guestBytes[255] = 0x33;
+    InvalidateInOrder(kGuestBase, 256);
+    GX__CopyDisp(kGuestBase, GX_TRUE);
+    EXPECT_EQ(g_guestBytes[255], 0x33);
+    EXPECT_EQ(g_downloads, 1u);
+}
+
+TEST_P(GxCopyTest, OtherCopiesStayOnGpu) {
+    GX_HLE_ExpectCopy(kGuestBase, 256);
+    GX_HLE_ClearCopyHint();
+    Copy(kGuestBase, GX_FALSE);
+    GX_HLE_ExpectCopy(kGuestBase, 128);
+    Copy(kGuestBase, GX_FALSE);
+    GX_HLE_ExpectCopy(kGuestBase, 256);
+    Copy(kGuestBase + 256, GX_FALSE);
+    Copy(kGuestBase, GX_FALSE);
+    GX_HLE_ExpectCopy(kGuestBase, 128);
+    Copy(kGuestBase, GX_FALSE, GX_TF_RGB565);
+    Drain();
+    EXPECT_EQ(g_downloads, 0u);
+}
+
+TEST_P(GxCopyTest, RetraceCopyPresentsOnceAfterRecording) {
+    g_present = XfbPresent::OnCopy;
+    Draw();
+    GX__CopyDisp(kGuestBase, GX_TRUE);
+    ASSERT_EQ(stub::copyObservations.size(), 1u);
+    EXPECT_EQ(g_presents, 1u);
+    EXPECT_EQ(g_overlayDraws, 1u);
+    EXPECT_EQ(g_gxFrameCount, 1);
 }
 
 TEST_P(GxCopyTest, CopyIsRecordedBehindABusyWorkerWithItsCallTimeState) {
