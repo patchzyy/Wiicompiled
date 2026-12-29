@@ -84,18 +84,30 @@ ULONGLONG FileTimeOf(const SYSTEMTIME& time) {
     return (static_cast<ULONGLONG>(file.dwHighDateTime) << 32) | file.dwLowDateTime;
 }
 
-ULONGLONG Now() {
-    SYSTEMTIME now{};
-    GetSystemTime(&now);
-    return FileTimeOf(now);
+bool SamePairing(const BLUETOOTH_DEVICE_INFO& a, const BLUETOOTH_DEVICE_INFO& b) {
+    return bool(a.fRemembered) == bool(b.fRemembered) && bool(a.fAuthenticated) == bool(b.fAuthenticated);
 }
 
 // The remote takes the host's address as PIN after its SYNC button, its own
 // address after 1+2; both as raw bytes, least significant first.
 DWORD Authenticate(const Radio& radio, BLUETOOTH_DEVICE_INFO& device, const BLUETOOTH_ADDRESS& pinAddress) {
-    WCHAR pin[6];
+    WCHAR pin[7]{};
     for (int i = 0; i < 6; ++i) pin[i] = pinAddress.rgBytes[i];
     return BluetoothAuthenticateDevice(nullptr, radio.handle, &device, pin, 6);
+}
+
+DWORD EnableHid(const Radio& radio, BLUETOOTH_DEVICE_INFO& device) {
+    // windows needs the service lookup to finish bonding before opening hid
+    DWORD count = 0;
+    const DWORD services = BluetoothEnumerateInstalledServices(radio.handle, &device, &count, nullptr);
+    if (services != ERROR_SUCCESS && services != ERROR_MORE_DATA) return services;
+    const DWORD refreshed = BluetoothGetDeviceInfo(radio.handle, &device);
+    if (refreshed != ERROR_SUCCESS) return refreshed;
+    if (!device.fAuthenticated) return ERROR_NOT_AUTHENTICATED;
+
+    const DWORD enabled = BluetoothSetServiceState(radio.handle, &device, &kHidServiceClass, BLUETOOTH_SERVICE_ENABLE);
+    // windows returns e_invalidarg when the service is already enabled
+    return enabled == static_cast<DWORD>(E_INVALIDARG) ? ERROR_SUCCESS : enabled;
 }
 
 // A remote that was just paired needs a few seconds to connect its HID service;
@@ -158,7 +170,17 @@ Capabilities Query() {
     return cached;
 }
 
-int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status) {
+bool HasPairedRemote() {
+    const Radios radios;
+    for (const Radio& radio : radios.All()) {
+        for (const auto& device : Devices(radio, false)) {
+            if (device.fAuthenticated && IsRemoteName(device.szName)) return true;
+        }
+    }
+    return false;
+}
+
+int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status, bool explicitPair) {
     const Radios radios;
     if (radios.All().empty()) {
         status = "No Bluetooth adapter found.";
@@ -166,60 +188,63 @@ int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status) {
     }
     int connected = 0;
     for (const Radio& radio : radios.All()) {
-        // A remote Windows remembers without a bond can never reconnect.
-        for (BLUETOOTH_DEVICE_INFO& device : Devices(radio, false)) {
-            if (IsRemoteName(device.szName) && device.fRemembered && !device.fConnected && !device.fAuthenticated) {
-                BluetoothRemoveDevice(&device.Address);
-            }
-        }
         if (cancel) return connected;
-        const ULONGLONG started = Now();
+        const auto cached = Devices(radio, false);
         std::vector<ULONGLONG> seen;
         for (BLUETOOTH_DEVICE_INFO& found : Devices(radio, true)) {
             if (cancel) return connected;
             if (!IsRemoteName(found.szName) || std::find(seen.begin(), seen.end(), found.Address.ullLong) != seen.end()) {
                 continue;
             }
-            seen.push_back(found.Address.ullLong);
             const std::string address = Hex(found.Address);
             if (RecentlyPaired(address)) continue;
-            // The inquiry results can be seconds old: act on the current state.
+            if (found.fConnected || (found.fAuthenticated && !explicitPair)) continue;
+            // inquiry timestamps can be utc while cached timestamps are local.
+            // compare the cache before and after the inquiry, never the two clocks.
+            const auto prior = std::find_if(cached.begin(), cached.end(), [&](const auto& entry) {
+                return entry.Address.ullLong == found.Address.ullLong;
+            });
             BLUETOOTH_DEVICE_INFO device = found;
-            BluetoothGetDeviceInfo(radio.handle, &device);
-            if (device.fConnected) continue;
-            // Only a remote in pairing mode answers an inquiry; remembered ones
-            // that did not answer keep their old timestamp.
-            const bool answered = !device.fRemembered || FileTimeOf(found.stLastSeen) >= started;
-            if (!answered) continue;
+            const DWORD refreshed = BluetoothGetDeviceInfo(radio.handle, &device);
+            if (device.fConnected || cancel || !SamePairing(found, device)) continue;
+            if (prior != cached.end()) {
+                if (prior->fConnected || !SamePairing(*prior, device)) continue;
+                if (device.fRemembered && (FileTimeOf(device.stLastSeen) <= FileTimeOf(prior->stLastSeen) ||
+                    FileTimeOf(device.stLastUsed) != FileTimeOf(prior->stLastUsed))) continue;
+            } else if (device.fRemembered || device.fAuthenticated) {
+                continue;
+            }
+            // a button wake can race the inquiry. only replace a stable, disconnected
+            // bond after the user chose pair and the remote answered discovery.
+            seen.push_back(found.Address.ullLong);
             if (device.fRemembered) {
-                // Paired before, but in pairing mode now: it forgot this PC.
-                BluetoothRemoveDevice(&device.Address);
-                device.fAuthenticated = FALSE;
+                if (refreshed != ERROR_SUCCESS || BluetoothRemoveDevice(&device.Address) != ERROR_SUCCESS) continue;
                 device.fRemembered = FALSE;
+                device.fAuthenticated = FALSE;
             }
             DWORD result = Authenticate(radio, device, radio.info.address);
-            const bool permanent = result == ERROR_SUCCESS;
-            if (!permanent) {
+            bool temporary = false;
+            if (result == ERROR_NOT_AUTHENTICATED) {
                 result = Authenticate(radio, device, device.Address);
+                temporary = result == ERROR_SUCCESS;
+            }
+            if (result == ERROR_SUCCESS || result == ERROR_NO_MORE_ITEMS) {
+                result = EnableHid(radio, device);
+                if (result != ERROR_SUCCESS && !cancel) {
+                    // the adapter may still be publishing the bond and services
+                    Sleep(250);
+                    result = EnableHid(radio, device);
+                }
             }
             if (result == ERROR_SUCCESS) {
-                // Windows only keeps the pairing once the services were read.
-                DWORD count = 0;
-                BluetoothEnumerateInstalledServices(radio.handle, &device, &count, nullptr);
-            }
-            const DWORD service =
-                BluetoothSetServiceState(radio.handle, &device, const_cast<GUID*>(&kHidServiceClass), BLUETOOTH_SERVICE_ENABLE);
-            if (result == ERROR_SUCCESS || service == ERROR_SUCCESS) {
                 ++connected;
-                MarkPaired(address);
-                status = permanent ? "Wii Remote paired. It reconnects with any button from now on."
-                                   : "Wii Remote connected for this session (press SYNC to pair it for good).";
-                std::cerr << "[hle] Wii Remote " << address << (permanent ? " paired (SYNC)" : " connected (1+2)")
-                                   << std::endl;
+                if (!temporary) MarkPaired(address);
+                status = temporary ? "Temporary pairing. Choose Pair Wii Remote and press red SYNC to save it."
+                                   : "Wii Remote paired. Press A to reconnect after it turns off.";
+                std::cerr << "[hle] Wii Remote " << address << (temporary ? " temporary" : " paired") << std::endl;
             } else {
-                status = "Could not pair the Wii Remote. Press its red SYNC button and try again.";
-                std::cerr << "[hle] Wii Remote " << address << ": pairing failed (" << result << ", " << service
-                                   << ")" << std::endl;
+                status = "Could not pair. Choose Pair Wii Remote and press its red SYNC button again.";
+                std::cerr << "[hle] Wii Remote " << address << ": pairing failed (" << result << ")" << std::endl;
             }
         }
     }

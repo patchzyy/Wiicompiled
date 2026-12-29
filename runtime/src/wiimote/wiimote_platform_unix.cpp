@@ -375,7 +375,21 @@ Capabilities Query() {
 #endif
 }
 
-int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status) {
+bool HasPairedRemote() {
+#if defined(__linux__)
+    std::lock_guard lock(g_busMutex);
+    std::string adapter;
+    std::vector<Device> devices;
+    BlueZ* bus = Bus();
+    return bus && bus->Objects(adapter, devices) && std::any_of(devices.begin(), devices.end(), [](const Device& d) {
+        return d.paired && IsRemoteName(d.name);
+    });
+#else
+    return false;
+#endif
+}
+
+int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status, bool explicitPair) {
 #if defined(__linux__)
     std::lock_guard<std::timed_mutex> lock(g_busMutex);
     BlueZ* bus = Bus();
@@ -385,10 +399,13 @@ int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status) {
         status = "No Bluetooth adapter found.";
         return 0;
     }
+    std::vector<std::string> handled;
+    for (const auto& device : devices) {
+        if (device.paired && (device.discovered || device.connected)) handled.push_back(device.path);
+    }
     bus->Simple(adapter, "org.bluez.Adapter1", "StartDiscovery", kShortTimeoutMs);
     int connected = 0;
     const auto deadline = std::chrono::steady_clock::now() + kInquiryTime;
-    std::vector<std::string> handled;
     while (!cancel && std::chrono::steady_clock::now() < deadline) {
         devices.clear();
         bus->Objects(adapter, devices);
@@ -398,19 +415,19 @@ int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status) {
                 continue;
             }
             if (device.paired) {
-                // In pairing mode while paired: the remote forgot this PC.
-                bus->RemoveDevice(adapter, device.path);
+                if (explicitPair) bus->RemoveDevice(adapter, device.path);
                 continue;
             }
             handled.push_back(device.path);
-            // BlueZ's wiimote plugin answers the PIN (SYNC or 1+2).
+            // bluez supplies the host address for sync
             std::string error;
             if (bus->Simple(device.path, "org.bluez.Device1", "Pair", kPairTimeoutMs, &error)) {
-                bus->SetTrusted(device.path);
+                const bool trusted = bus->SetTrusted(device.path);
                 g_recent.emplace_back(device.path, std::chrono::steady_clock::now());
                 if (bus->Simple(device.path, "org.bluez.Device1", "Connect", kPairTimeoutMs, &error)) {
                     ++connected;
-                    status = "Wii Remote paired. It reconnects with any button from now on.";
+                    status = trusted ? "Wii Remote connected."
+                                     : "Wii Remote connected. Trust it in Bluetooth settings to reconnect.";
                     std::cerr << "[hle] Wii Remote " << device.address << " paired" << std::endl;
                     continue;
                 }
@@ -424,6 +441,7 @@ int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status) {
     return connected;
 #else
     (void)cancel;
+    (void)explicitPair;
     status = "Pair the Wii Remote in the system's Bluetooth settings.";
     return 0;
 #endif

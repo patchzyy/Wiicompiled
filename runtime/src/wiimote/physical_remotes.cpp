@@ -472,11 +472,10 @@ void Manager::Enumerate() {
     if (fullSlots) return;
     if (changes == m_deviceChanges) {
         if (now - m_lastEnumerate < kEnumerateInterval) return;
-        // skip enumeration unless pairing or a known remote came back
-        if (anyRemote && !pairing &&
+        // a second remote can return without a device change or a visible dormant path
+        if (anyRemote && !pairing && now - m_lastEnumerate < kProbeCooldown &&
             std::none_of(m_dormant.begin(), m_dormant.end(),
                          [](const auto& entry) { return Platform::MaybeConnected(entry.second); })) {
-            m_lastEnumerate = now;
             return;
         }
     }
@@ -822,6 +821,7 @@ void Manager::DiscoveryLoop() {
     while (m_running) {
         const bool available = Platform::Query().pairing;
         bool automatic = false;
+        bool explicitPair = false;
         {
             std::unique_lock<std::mutex> lock(m_discoveryMutex);
             const auto now = Clock::now();
@@ -831,7 +831,12 @@ void Manager::DiscoveryLoop() {
                 for (const auto& remote : m_slots) anyRemote |= remote != nullptr;
                 anyRemote |= !m_waiting.empty();
             }
-            const bool requested = m_guestSearching || now < m_guestSearchUntil || now < m_pairingUntil;
+            explicitPair = now < m_pairingUntil;
+            if (!explicitPair && m_pairingUntil != Clock::time_point{}) {
+                m_pairingUntil = {};
+                m_pairingStatus.clear();
+            }
+            const bool requested = m_guestSearching || now < m_guestSearchUntil || explicitPair;
             automatic = !requested && !anyRemote && m_autoPair();
             if (!available || !(requested || automatic)) {
                 m_searching = false;
@@ -839,20 +844,24 @@ void Manager::DiscoveryLoop() {
                 continue;
             }
         }
-        m_searching = true;
-        std::string status;
-        const int connected = Platform::DiscoverAndPair(m_cancelDiscovery, status);
-        {
+        // keep the radio free for incoming connections from sleeping remotes
+        m_searching = !automatic || !Platform::HasPairedRemote();
+        if (m_searching) {
+            std::string status;
+            const int connected = Platform::DiscoverAndPair(m_cancelDiscovery, status, explicitPair);
             std::lock_guard<std::mutex> lock(m_discoveryMutex);
             if (!status.empty()) m_pairingStatus = status;
             if (connected > 0) {
+                if (explicitPair) m_pairingUntil = {};
                 m_scanCv.notify_all();
+                continue;
             }
         }
-        if (automatic && connected == 0) {
+        if (automatic) {
             std::unique_lock<std::mutex> lock(m_discoveryMutex);
             m_discoveryCv.wait_for(lock, kAutoPairPause, [this] {
-                return !m_running || m_guestSearching || Clock::now() < m_pairingUntil;
+                return !m_running || m_guestSearching || Clock::now() < m_guestSearchUntil ||
+                       Clock::now() < m_pairingUntil;
             });
         }
     }
@@ -889,7 +898,7 @@ void Manager::StartPairing() {
     {
         std::lock_guard<std::mutex> lock(m_discoveryMutex);
         m_pairingUntil = Clock::now() + kPairingWindow;
-        m_pairingStatus = "Press the red SYNC button (or 1 and 2) on the Wii Remote.";
+        m_pairingStatus = "Press the red SYNC button once to save this Wii Remote.";
     }
     m_discoveryCv.notify_all();
 }

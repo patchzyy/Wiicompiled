@@ -18,9 +18,12 @@ struct Capabilities {
 
 Capabilities Query();
 
+// saved remotes initiate their own connection on a button press
+bool HasPairedRemote();
+
 // One search for remotes in pairing mode (red SYNC or 1+2); pairs and connects
 // each one found. Blocks for a few seconds. Returns the number connected.
-int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status);
+int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status, bool explicitPair);
 
 // Disconnects the remote; it switches itself off. False when not possible.
 bool PowerOff(const std::string& address);

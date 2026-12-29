@@ -19,4 +19,13 @@ if(Python3_Interpreter_FOUND AND TARGET SDL3::SDL3)
     add_test(NAME remote_service_handoff COMMAND "${Python3_EXECUTABLE}" "${_remote_root}/tests/remote_service_tests.py"
         $<TARGET_FILE:remote_service_fixture> $<TARGET_FILE:remote_service_client_test>)
     set_tests_properties(remote_service_handoff PROPERTIES TIMEOUT 45)
+    if(WIN32)
+        add_executable(remote_pairing_test "${_remote_root}/tests/remote_pairing_windows.cpp"
+            "${_remote_root}/src/wiimote/wiimote_platform_windows.cpp")
+        target_include_directories(remote_pairing_test PRIVATE "${_remote_root}/include"
+            "$<TARGET_PROPERTY:SDL3::SDL3,INTERFACE_INCLUDE_DIRECTORIES>")
+        target_compile_features(remote_pairing_test PRIVATE cxx_std_20)
+        target_compile_definitions(remote_pairing_test PRIVATE NOMINMAX)
+        add_test(NAME remote_pairing_windows COMMAND remote_pairing_test)
+    endif()
 endif()

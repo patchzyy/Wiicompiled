@@ -49,6 +49,18 @@ def main(service, client):
 
     env["WIICOMPILED_REMOTE_SESSION"] = uuid.uuid4().hex
     subprocess.run([client, "unavailable"], env=env, check=True, timeout=5)
+    with child(service, env=dict(env, TEST_REMOTE_RECONNECT="1"), stdout=subprocess.PIPE, encoding="utf-8") as host:
+        lines = queue.Queue()
+        threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()
+        attached = "v1\t1\t0\t0\t\t1,4,0\t-\t-\t-"
+        expect_line(lines, attached)
+        for _ in range(2):
+            host.stdin.write("disconnect 0\n")
+            host.stdin.flush()
+            expect_line(lines, "v1\t1\t0\t0\t\t-\t-\t-\t-")
+            expect_line(lines, attached)
+        host.stdin.close()
+
     with child(service, env=env, stdout=subprocess.PIPE, encoding="utf-8") as host:
         lines = queue.Queue()
         threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()

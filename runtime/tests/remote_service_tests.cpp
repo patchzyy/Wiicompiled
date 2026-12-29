@@ -5,6 +5,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -42,17 +43,28 @@ std::mutex mutex;
 std::condition_variable ready;
 std::deque<Bytes> reports;
 bool opened = false, closed = false;
+const bool reconnect = std::getenv("TEST_REMOTE_RECONNECT") != nullptr;
+std::atomic<bool> asleep{false};
+std::atomic<bool> listening{false};
 }
 
 namespace Wiimote::Platform {
-Capabilities Query() { return {false, true}; }
-bool PowerOff(const std::string&) { CHECK(closed); return true; }
-bool MaybeConnected(const std::string&) { return true; }
+Capabilities Query() { return {reconnect, true}; }
+bool HasPairedRemote() { listening = true; return true; }
+bool PowerOff(const std::string&) {
+    if (reconnect) asleep = true;
+    else CHECK(closed);
+    return true;
+}
+bool MaybeConnected(const std::string&) {
+    // simulate a button wake on the same hid path with no device change notification
+    return !reconnect || (listening && !asleep.exchange(false));
+}
 bool Usable(const SDL_hid_device_info&) { return true; }
 std::string NameFor(const std::string&, const SDL_hid_device_info&) { return "Nintendo RVL-CNT-01-TR"; }
 std::string AddressFor(const SDL_hid_device_info&) { return "001122334455"; }
 std::string Notice() { return {}; }
-int DiscoverAndPair(const std::atomic<bool>&, std::string&) { CHECK(false); return 0; }
+int DiscoverAndPair(const std::atomic<bool>&, std::string&, bool) { CHECK(false); return 0; }
 }
 
 int SDLCALL SDL_hid_init() { return 0; }
@@ -70,6 +82,7 @@ SDL_hid_device_info* SDLCALL SDL_hid_enumerate(unsigned short, unsigned short) {
 
 SDL_hid_device* SDLCALL SDL_hid_open_path(const char*) {
     // one physical connection across every game
+    if (reconnect && closed) opened = closed = false;
     CHECK(!std::exchange(opened, true));
     return reinterpret_cast<SDL_hid_device*>(&opened);
 }
@@ -125,6 +138,7 @@ int SDLCALL SDL_hid_write(SDL_hid_device*, const unsigned char* data, size_t siz
 
 int SDLCALL SDL_hid_read_timeout(SDL_hid_device*, unsigned char* data, size_t size, int ms) {
     std::unique_lock lock(mutex);
+    if (asleep) return -1;
     if (!ready.wait_for(lock, std::chrono::milliseconds(ms), [] { return !reports.empty(); })) return 0;
     const auto packet = std::move(reports.front());
     reports.pop_front();
