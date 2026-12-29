@@ -18,7 +18,7 @@ struct GameHooks {
     std::string_view windowTitle;
 
     // texts in the settings menu.
-    const char* frameInterpolationLabel = "Enhanced Frame Interpolation";
+    const char* frameInterpolationLabel = "framerate";
     const char* keyboardDefaults = "Default: WASD for the stick, mouse left for A, Space for B.";
 
     // command-line options of the game: how they are listed in an error, whether an argument was

@@ -1074,13 +1074,11 @@ void DrawGraphicsSettings() {
         }
     }
     if (g_displayMode == AURORA_DISPLAY_MODE_EXCLUSIVE) {
-        ImGui::TextDisabled(
-            "Requests the closest native-resolution display mode to the output frame "
-            "rate selected for frame interpolation.");
+        ImGui::TextDisabled("Requests the native-resolution display mode closest to the selected framerate.");
     }
     const auto frameRateLabel = [](uint32_t frameRate) -> std::string {
         if (frameRate == 0) {
-            return "Off (native)";
+            return "default";
         }
         if (frameRate == AURORA_INTERPOLATION_DISPLAY_RATE) {
             const double refreshRate = aurora_get_display_refresh_rate();
@@ -1518,12 +1516,12 @@ void DrawGameFrameSection() {
 }
 
 void DrawInterpolationSection(uint32_t targetFps) {
-    SectionHeader("Enhanced Frame Interpolation");
+    SectionHeader("framerate");
     AuroraFrameInterpolationDiagnostics diagnostics{};
     aurora_get_frame_interpolation_diagnostics(&diagnostics);
     UpdateInterpolationRates(diagnostics);
     if (targetFps == 0 || diagnostics.targetFps == 0) {
-        ImGui::TextDisabled("Off");
+        ImGui::TextDisabled("default");
         return;
     }
     const float matchPercent =
