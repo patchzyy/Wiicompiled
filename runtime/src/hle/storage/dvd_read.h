@@ -112,6 +112,23 @@ inline std::string_view FstName(std::string_view strings, uint32_t offset) {
     return end == std::string_view::npos ? std::string_view{} : strings.substr(offset, end - offset);
 }
 
+template <typename Reader>
+bool ReadImageRange(Reader& image, uint32_t startWords, uint32_t fileSize, uint32_t offset,
+                    uint32_t length, std::vector<uint8_t>& destination, DvdReadContract::HostReadFailure& failure) {
+    if (offset > fileSize || length > fileSize - offset) {
+        failure = DvdReadContract::HostReadFailure::BadOffset;
+        return false;
+    }
+    std::vector<uint8_t> bytes(length);
+    if (!image.Read(uint64_t{startWords} * 4 + offset, bytes)) {
+        failure = DvdReadContract::HostReadFailure::ShortRead;
+        return false;
+    }
+    destination = std::move(bytes);
+    failure = DvdReadContract::HostReadFailure::None;
+    return true;
+}
+
 struct PublishedExtent {
     uint64_t startBytes;
     uint64_t endBytes;

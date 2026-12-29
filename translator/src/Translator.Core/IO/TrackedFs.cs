@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -26,6 +27,21 @@ public static class TrackedFs
     public static void Install(FileAccessRecorder? recorder) => _recorder = recorder;
 
     // ---------------------------------------------------------------- inputs
+
+    // only new-game uses this external source. recorded steps must have reproducible local inputs.
+    public static Process OpenDiscReader(string root)
+    {
+        if (_recorder != null)
+            throw new InvalidOperationException("Extract the game files before recording provenance.");
+        var reader = Environment.GetEnvironmentVariable("WIICOMPILED_DISC_READER_V1");
+        if (string.IsNullOrEmpty(reader) || !Path.IsPathFullyQualified(reader))
+            throw new InvalidOperationException("Open the image in WiiWizard to read its modules.");
+        return Process.Start(new ProcessStartInfo(reader)
+        {
+            ArgumentList = { "--read-disc", root }, RedirectStandardInput = true, RedirectStandardOutput = true,
+            UseShellExecute = false, CreateNoWindow = true
+        }) ?? throw new IOException("Cannot start the disc reader.");
+    }
 
     public static byte[] ReadAllBytes(string path)
     {

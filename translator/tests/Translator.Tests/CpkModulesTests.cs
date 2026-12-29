@@ -17,6 +17,16 @@ public sealed class CpkModulesTests
         Assert.Equal("payload"u8.ToArray(), module.Data);
     }
 
+    [Fact]
+    public void ReadsModulesFromSeekableImageStream()
+    {
+        using var stream = new MemoryStream(Archive("part.rso", "", "code"u8.ToArray(), 4));
+        var module = Assert.Single(CpkModules.Read(stream));
+        Assert.Equal("part.rso", module.Name);
+        Assert.Equal("code"u8.ToArray(), module.Data);
+        Assert.True(stream.CanRead);
+    }
+
     [Theory]
     [InlineData("other.bin", "")]
     [InlineData("../module.rso", "")]

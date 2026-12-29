@@ -120,16 +120,17 @@ internal static class NewGameCommand
         if (TrackedFs.DirectoryExists(files))
         {
             var paths = TrackedFs.EnumerateFiles(files, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal).ToArray();
-            foreach (var archive in paths.Where(p => p.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase)))
+            void AddModule(string archive, string moduleName, byte[] data)
             {
-                foreach (var (moduleName, data) in CpkModules.Read(archive))
-                {
-                    var target = moduleName.EndsWith(".rso", StringComparison.OrdinalIgnoreCase) ? rsoFiles : selFiles;
-                    var asset = Path.Combine(Path.GetRelativePath(files, archive), moduleName);
-                    if (!target.TryAdd(asset, data))
-                        throw new InvalidDataException($"Duplicate module path: {asset}.");
-                }
+                var target = moduleName.EndsWith(".rso", StringComparison.OrdinalIgnoreCase) ? rsoFiles : selFiles;
+                var asset = Path.Combine(archive, moduleName);
+                if (!target.TryAdd(asset, data))
+                    throw new InvalidDataException($"Duplicate module path: {asset}.");
             }
+            foreach (var archive in paths.Where(p => p.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase)))
+                foreach (var (moduleName, data) in CpkModules.Read(archive))
+                    AddModule(Path.GetRelativePath(files, archive), moduleName, data);
+            DiscArchives.Read(disc, AddModule);
             var hasRsos = rsoFiles.Count > 0 || paths.Any(path => ProjectInputs.UnwrappedPath(path).EndsWith(".rso", StringComparison.OrdinalIgnoreCase));
             var seen = new HashSet<string>(rsoFiles.Keys.Concat(selFiles.Keys), StringComparer.OrdinalIgnoreCase);
             void AddRel(string asset, byte[] raw)

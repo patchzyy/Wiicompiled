@@ -32,6 +32,28 @@ const DvdFstContract::IndexedEntry& Published(const DvdFstContract::Image& image
     return image.entries.at(static_cast<size_t>(it->second));
 }
 
+void ReadsLinkedFilesAtPartitionOffsets() {
+    struct {
+        uint64_t position = 0;
+        bool connected = true;
+        bool Read(uint64_t offset, std::vector<uint8_t>& bytes) {
+            position = offset;
+            bytes.at(0) = 42;
+            return connected;
+        }
+    } image;
+    std::vector<uint8_t> result;
+    DvdReadContract::HostReadFailure failure;
+    Require(Dvd::ReadImageRange(image, 0x44000000, 32, 29, 3, result, failure), "end of file");
+    Require(image.position == 0x11000001dull && result.size() == 3 && result[0] == 42, "large offset");
+    Require(!Dvd::ReadImageRange(image, 1, 32, 29, 4, result, failure) && image.position == 0x11000001dull,
+            "read crossed into another file");
+    image.connected = false;
+    result = {11};
+    Require(!Dvd::ReadImageRange(image, 1, 32, 0, 4, result, failure) && result == std::vector<uint8_t>{11},
+            "partial reply overwrote destination");
+}
+
 void SharedHostFileSharesOneExtent() {
     std::vector<RegisteredFile> files;
     for (int i = 0; i < 8; ++i) {
@@ -396,6 +418,7 @@ int main() {
             ++failures;
         }
     };
+    run("linked image", ReadsLinkedFilesAtPartitionOffsets);
     run("disc read padding", DiscReadsAllowOnlyFinalBlockPadding);
     run("read completion order", ReadCompletionsPreserveOrder);
     run("read chunk sizes", ReadChunkSizes);
