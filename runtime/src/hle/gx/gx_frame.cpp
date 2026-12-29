@@ -3,6 +3,7 @@
 #include "guest_wait.h"
 #include "runtime_log.h"
 #include <dolphin/gd/GDGeometry.h>
+#include <dolphin/gx/GXAurora.h>
 
 #include <cstdio>
 
@@ -16,6 +17,8 @@ void BeginDisplayListRecording(uint32_t listAddr, uint32_t sizeBytes) {
     dl.active = listAddr != 0 && sizeBytes != 0;
     dl.overflow = dl.descDirty = false;
     dl.dirtyFormats = 0;
+    dl.cullMode.reset();
+    dl.cullDirty = false;
     dl.nbtSelected = g_hleGxState.nbtSelected;
     std::memcpy(dl.vtxDesc, g_hleGxState.vtxDesc, sizeof(dl.vtxDesc));
     std::memcpy(dl.vtxAttrFmt, g_hleGxState.vtxAttrFmt, sizeof(dl.vtxAttrFmt));
@@ -24,6 +27,11 @@ void BeginDisplayListRecording(uint32_t listAddr, uint32_t sizeBytes) {
 // record sdk state changes even when the live layout already matches.
 void FlushDisplayListLayout() {
     auto& dl = g_dlRecordState;
+    if (dl.cullDirty) {
+        WriteDisplayListData(GX_CMD_LOAD_BP_REG, 1);
+        WriteDisplayListData(AuroraGXEncodeCullMode(*dl.cullMode, GX_FALSE), 4);
+        dl.cullDirty = false;
+    }
     constexpr auto cp = RecordCpRegister;
     if (dl.descDirty) {
         const auto& d = dl.vtxDesc;
@@ -69,6 +77,7 @@ void EndDisplayListRecording(bool saveContext) {
     while (!g_dlRecordState.overflow && (g_dlRecordState.count & 31u)) WriteDisplayListData(0, 1);
     g_dlRecordState.active = false;
     if (!saveContext) {
+        if (g_dlRecordState.cullMode) AuroraGXEncodeCullMode(*g_dlRecordState.cullMode, GX_TRUE);
         auto& g = g_hleGxState;
         std::memcpy(g.vtxDesc, g_dlRecordState.vtxDesc, sizeof(g.vtxDesc));
         std::memcpy(g.vtxAttrFmt, g_dlRecordState.vtxAttrFmt, sizeof(g.vtxAttrFmt));

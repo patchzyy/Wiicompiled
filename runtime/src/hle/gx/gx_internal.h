@@ -310,6 +310,8 @@ struct GxDisplayListState {
     bool overflow = false;
     bool descDirty = false;
     uint8_t dirtyFormats = 0;
+    bool cullDirty = false;
+    std::optional<GXCullMode> cullMode;
     GXAttrType vtxDesc[26]{};
     bool nbtSelected = false;
     VtxAttrFmt vtxAttrFmt[8][26]{};

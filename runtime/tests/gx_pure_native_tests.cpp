@@ -220,6 +220,93 @@ TEST_F(GxPureNativeTest, ArrayStrideIsOneByteAndZeroKeepsTheBase) {
     }
 }
 
+TEST_F(GxPureNativeTest, CullOnlyListRecordsTheLastModeAndPreservesTevStages) {
+    GxWorker::InlineScope scope;
+    GXSetNumTevStages(4);
+    flush_and_capture();
+    constexpr uint32_t expected[] = {0, 0x8000, 0x4000, 0xc000};
+    for (uint32_t mode = 0; mode < 4; ++mode) {
+        BeginDisplayListRecording(kMatrix, 32);
+        GX__SetCullMode(GX_CULL_ALL);
+        GX__SetCullMode(mode);
+        EndDisplayListRecording();
+        ASSERT_FALSE(g_dlRecordState.overflow);
+        ASSERT_EQ(g_dlRecordState.count, 32u);
+        const auto* list = TextureBindingTest::Pointer(kMatrix, 32);
+        EXPECT_EQ(list[0], GX_CMD_LOAD_BP_REG);
+        EXPECT_EQ(GxStream::ReadBE32(list + 1) & 0xc000u, expected[mode]);
+        for (int i = 5; i < 32; ++i) EXPECT_EQ(list[i], 0);
+        GXCallDisplayList(list, 32);
+        decode_fifo(capture_fifo());
+        EXPECT_EQ(gxState().cullMode, mode);
+        EXPECT_EQ(gxState().numTevStages, 4u);
+    }
+}
+
+TEST_F(GxPureNativeTest, CullModeFitsAfterFiveIndexedLoads) {
+    GxWorker::InlineScope scope;
+    BeginDisplayListRecording(kMatrix, 32);
+    for (int i = 0; i < 5; ++i) GX__LoadPosMtxIndx(i, GX_PNMTX0);
+    GX__SetCullMode(GX_CULL_BACK);
+    EndDisplayListRecording();
+    ASSERT_FALSE(g_dlRecordState.overflow);
+    EXPECT_EQ(g_dlRecordState.count, 32u);
+    EXPECT_EQ(Memory::Read8(kMatrix + 25), GX_CMD_LOAD_BP_REG);
+}
+
+TEST_F(GxPureNativeTest, RecordedCullModeFollowsContextSaveAcrossLaterStateChanges) {
+    GxWorker::InlineScope scope;
+    for (bool save : {true, false}) {
+        GXSetCullMode(GX_CULL_FRONT);
+        flush_and_capture();
+        BeginDisplayListRecording(kMatrix, 32);
+        GX__SetCullMode(GX_CULL_BACK);
+        EndDisplayListRecording(save);
+        GXCallDisplayList(TextureBindingTest::Pointer(kMatrix, 32), 32);
+        decode_fifo(capture_fifo());
+        EXPECT_EQ(gxState().cullMode, GX_CULL_BACK);
+        GXSetNumTevStages(3);
+        decode_fifo(flush_and_capture());
+        EXPECT_EQ(gxState().cullMode, save ? GX_CULL_FRONT : GX_CULL_BACK);
+    }
+}
+
+TEST_F(GxPureNativeTest, RecordedCullModeDoesNotLeakIntoLiveFlushes) {
+    GxWorker::InlineScope scope;
+    GXSetCullMode(GX_CULL_FRONT);
+    flush_and_capture();
+    BeginDisplayListRecording(kMatrix, 32);
+    GX__SetCullMode(GX_CULL_BACK);
+    GX__Begin_HLE(GX_TRIANGLES, GX_VTXFMT0, 0);
+    GX__SetNumTevStages(3);
+    GXFlush();
+    EndDisplayListRecording();
+    decode_fifo(capture_fifo());
+    EXPECT_EQ(gxState().cullMode, GX_CULL_FRONT);
+}
+
+TEST_F(GxPureNativeTest, CullChangesPrecedeTheirDrawAndRespectListCapacity) {
+    GxWorker::InlineScope scope;
+    BeginDisplayListRecording(kMatrix, 32);
+    GX__SetCullMode(GX_CULL_FRONT);
+    GX__Begin_HLE(GX_TRIANGLES, GX_VTXFMT0, 0);
+    GX__SetCullMode(GX_CULL_BACK);
+    EndDisplayListRecording();
+    ASSERT_FALSE(g_dlRecordState.overflow);
+    const auto* list = TextureBindingTest::Pointer(kMatrix, 32);
+    EXPECT_EQ(GxStream::ReadBE32(list + 1) & 0xc000u, 0x8000u);
+    EXPECT_EQ(list[5], GX_TRIANGLES);
+    EXPECT_EQ(GxStream::ReadBE32(list + 9) & 0xc000u, 0x4000u);
+
+    Memory::Write32(kMatrix + 32, 0x12345678u);
+    BeginDisplayListRecording(kMatrix, 32);
+    for (int i = 0; i < 7; ++i) WriteDisplayListData(0, 4);
+    GX__SetCullMode(GX_CULL_NONE);
+    EndDisplayListRecording();
+    EXPECT_TRUE(g_dlRecordState.overflow);
+    EXPECT_EQ(Memory::Read32(kMatrix + 32), 0x12345678u);
+}
+
 TEST_F(GxPureNativeTest, RecordedArrayKeepsTheSdkAddressUntilCpReplay) {
     constexpr uint32_t address = kMatrix | 0x20000000u;
     GxWorker::InlineScope scope;
