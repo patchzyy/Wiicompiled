@@ -1,4 +1,7 @@
 #include "hle_stubs.h"
+#include "game_hooks.h"
+#include "gx/gx_interrupts.h"
+#include "os/guest_interrupt_scope.h"
 #include "hle/hollywood_gpio.h"
 #include "os/os_host_call.h"
 #include "memory.h"
@@ -263,22 +266,19 @@ static std::atomic<bool> s_inAdvanceRetrace{false};
 // end the freshly pre-warmed empty frame and show it as a black frame group.
 static std::atomic<bool> s_presentSequenceActive{false};
 
-void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool serviceAurora) {
-    // Prevent re-entry - this can happen if OSWakeupThread triggers SelectThread
-    // which goes idle and calls ProcessTimerEvents again
-    if (s_inAdvanceRetrace.exchange(true)) {
-        return;
-    }
-    struct RetraceGuard {
-        ~RetraceGuard() { s_inAdvanceRetrace.store(false, std::memory_order_release); }
-    } guard;
-
-    uint32_t preCb = 0;
+struct RetraceState {
     uint32_t postCb = 0;
     uint32_t retraceValue = 0;
     bool xfbMatches = false;
     bool holdXfb = false;
     bool isBlack = false;
+};
+
+thread_local RetraceState* s_pendingSwap = nullptr;
+
+void LatchRetrace(CpuContext* ctx, Clock::time_point retraceStamp, RetraceState& state) {
+    auto& [postCb, retraceValue, xfbMatches, holdXfb, isBlack] = state;
+    uint32_t preCb = 0;
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
         EnsureInitializedLocked();
@@ -313,6 +313,21 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         g_vi.latchedUnshown = xfbMatches && !isBlack;
         WriteGuestStateLocked();
     }
+}
+
+void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool serviceAurora) {
+    // Prevent re-entry - this can happen if OSWakeupThread triggers SelectThread
+    // which goes idle and calls ProcessTimerEvents again
+    if (s_inAdvanceRetrace.exchange(true)) {
+        return;
+    }
+    struct RetraceGuard {
+        ~RetraceGuard() { s_inAdvanceRetrace.store(false, std::memory_order_release); }
+    } guard;
+
+    RetraceState state;
+    LatchRetrace(ctx, retraceStamp, state);
+    auto& [postCb, retraceValue, xfbMatches, holdXfb, isBlack] = state;
 
     if (serviceAurora) {
         // Process window events (but don't present - that happens in GXCopyDisp)
@@ -338,6 +353,10 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
             // Guard: only invoke callback if sSystem is initialized
             // EGG's callback dereferences sSystem which must be non-null
             if (!IsGuestSymbolKnown(kEggSSystemAddr) || Memory::Read32(kEggSSystemAddr) != 0) {
+                struct PostScope {
+                    ~PostScope() { s_pendingSwap = nullptr; }
+                } post;
+                if (g_gameHooks.pollSwapDuringPostRetrace) s_pendingSwap = &state;
                 InvokeViInterrupt(*ctx, retraceValue, [postCb](CpuContext* cpu) { InvokeIndirectCpu(postCb, cpu); });
             }
         }
@@ -417,7 +436,25 @@ bool VI_HLE_IsAdvancingRetrace() {
 // Advance every retrace whose interval has already elapsed. Safe to call from
 // busy loops (GX drawing, the scheduler's idle spin) to keep VBlank ticking.
 void VI_HLE_PollRetrace(CpuContext* ctx) {
-    if (VI_HLE_IsAdvancingRetrace() || !OS_HLE_InterruptsEnabled()) return;
+    if (!OS_HLE_InterruptsEnabled()) return;
+    if (VI_HLE_IsAdvancingRetrace()) {
+        if (!s_pendingSwap || !ctx) return;
+        // the outer callback owns presentation and the wakeup, even if a swap falls due inside it
+        auto* pending = s_pendingSwap;
+        s_pendingSwap = nullptr;
+        {
+            GuestInterruptScope scope;
+            GxInterrupts::Process(ctx);
+        }
+        Clock::time_point due;
+        {
+            std::lock_guard lock(g_viMutex);
+            due = g_vi.lastRetrace + g_vi.retraceInterval;
+        }
+        if (Clock::now() >= due) LatchRetrace(ctx, due, *pending);
+        s_pendingSwap = pending;
+        return;
+    }
     // Idle time: begin a deferred frame as soon as the worker has finished the last one, so the
     // worker's half of the begin overlaps the wait instead of the next draw.
     BeginDeferredAuroraFrameIfCaughtUp();

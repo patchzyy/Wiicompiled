@@ -15,6 +15,7 @@
 #include "hle/gx/gx_interrupts.h"
 #include "hle/net/network.h"
 #include "game_info.h"
+#include "game_hooks.h"
 #include "os_internal.h"
 #include "guest_interrupt_scope.h"
 #include "fiber_manager.h"
@@ -382,7 +383,13 @@ void OS_HLE_RescheduleAfterWait()
 // deliver interrupts on guest loop back edges. workers and clock readers must not sleep.
 extern "C" void OS_HLE_ServicePollLoop(uint32_t mayIdle)
 {
-    if (!OS_HLE_InterruptsEnabled() || VI_HLE_IsAdvancingRetrace()) {
+    if (!OS_HLE_InterruptsEnabled()) {
+        return;
+    }
+    if (VI_HLE_IsAdvancingRetrace()) {
+        if (!mayIdle || !g_gameHooks.pollSwapDuringPostRetrace) return;
+        GuestInterruptCallbackContext interrupt;
+        VI_HLE_PollRetrace(interrupt.get());
         return;
     }
 

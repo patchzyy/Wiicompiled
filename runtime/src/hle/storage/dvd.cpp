@@ -1,7 +1,9 @@
 #include "dvd.h"
 #include "disc_info.h"
 #include "game_info.h"
+#include "game_hooks.h"
 #include "guest_callback_state.h"
+#include "guest_function_imports.h"
 #include "guest_interrupt_context.h"
 #include "hle_stubs.h"
 #include "isa/big_endian.h"
@@ -266,6 +268,12 @@ static bool RunReadCallbacks(size_t count) {
     bool delivered = false;
     for (; count > 0 && !g_pendingReads.empty(); --count) {
         const Dvd::PendingRead read = g_pendingReads.front();
+        if (read.executingBlock && g_gameHooks.deferDiscCompletion) {
+            uint32_t block, state;
+            if (Memory::TryRead32(GUEST_ADDRESS(DVD::sExecuting), block) && block == read.executingBlock &&
+                Memory::TryRead32(block + DVD_CB_OFFSET_STATE, state) && state == DVD_STATE_BUSY &&
+                g_gameHooks.deferDiscCompletion(block)) break;
+        }
         g_pendingReads.pop_front();
         if (g_pendingReads.empty()) GuestCallbacks::completionPump = nullptr;
 
@@ -977,9 +985,17 @@ extern "C" int32_t DVD__ReadAbsAsyncPrio_HLE(uint32_t cmdBlockPtr,
     FinishAsyncRead({cmdBlockPtr, callbackPtr, bytesRead});
     return 1;
 }
-PPC_NATIVE_OVERRIDE(DVDReadAbsAsyncPrio, DVD__ReadAbsAsyncPrio_HLE, int32_t,
-         (uint32_t cb, uint32_t b, int32_t l, int32_t o, uint32_t cbfn, int32_t p),
-         (cb, b, l, o, cbfn, p));
+
+extern "C" void DVDReadAbsAsyncPrio_HLE(CpuContext* ctx) {
+    if (g_gameHooks.deferDiscCompletion) {
+        // the translated drive status and cancellation code share the sdk's executing block
+        GUEST_NEXT(DVDReadAbsAsyncPrio)(ctx);
+        return;
+    }
+    const auto& r = ctx->gpr;
+    ctx->gpr[3] = DVD__ReadAbsAsyncPrio_HLE(r[3], r[4], r[5], r[6], r[7], r[8]);
+}
+REGISTER_NATIVE_WRAPPER_AS(DVDReadAbsAsyncPrio, DVDReadAbsAsyncPrio_HLE);
 
 
 // ============================================================================
@@ -1098,7 +1114,11 @@ static DvdReadContract::LowReadCompletion ReadCommand(uint32_t buffer, uint32_t 
 
 static int32_t LowRead(uint32_t buffer, uint32_t length, uint32_t offset, uint32_t callback, bool raw) {
     const auto completion = ReadCommand(buffer, length, length, offset, raw);
-    FinishAsyncRead({0, callback, completion.callbackResult});
+    uint32_t block = 0;
+    if (!raw && length && g_gameHooks.deferDiscCompletion) {
+        Memory::TryRead32(GUEST_ADDRESS(DVD::sExecuting), block);
+    }
+    FinishAsyncRead({0, callback, completion.callbackResult, false, block});
     return completion.returnValue;
 }
 

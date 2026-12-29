@@ -47,6 +47,11 @@ struct GameHooks {
     void (*drawVolumeSettings)() = nullptr;
     void (*drawAudioSettings)() = nullptr;
     void (*drawGraphicsSettings)() = nullptr;
+
+    // a guest-owned drive queue may need to hold a read interrupt until its caller sleeps
+    bool (*deferDiscCompletion)(uint32_t block) = nullptr;
+    // a post-retrace callback can wait for the next buffer swap
+    bool pollSwapDuringPostRetrace = false;
 };
 
 inline GameHooks g_gameHooks;

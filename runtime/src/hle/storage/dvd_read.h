@@ -20,6 +20,7 @@ struct PendingRead {
     uint32_t callback;
     int32_t result;
     bool file = false;
+    uint32_t executingBlock = 0;
 };
 
 inline void QueueCompletion(std::deque<PendingRead>& pending, PendingRead read) {
