@@ -160,7 +160,9 @@ void TestRanges() {
     }
 
     Require(MemoryInline::ResolveStackRangeHost(0x80010000u, 16) ==
-                (GuestFlat::RequiresCheckedAccess() ? nullptr : MKW_FLAT_GUEST_BASE + 0x80010000u),
+                (GuestFlat::RequiresCheckedAccess()
+                     ? MemoryInline::ResolveCheckedRangeHost(0x80010000u, 16, true, true)
+                     : MKW_FLAT_GUEST_BASE + 0x80010000u),
             "stack range did not follow host page policy");
     Require(!MemoryInline::ResolveStackRangeHost(0u, 0) && !MemoryInline::ResolveStackRangeHost(0u, 0x10001),
             "stack range exceeded the displacement window");
@@ -444,10 +446,6 @@ void TestByteLoopPrefix() {
         uint32_t count = 16;
         if (step == 1) MemoryInline::CopyByteLoopPrefix<1>(src, dst, count);
         else MemoryInline::CopyByteLoopPrefix<-1>(src, dst, count);
-        if (GuestFlat::RequiresCheckedAccess()) {
-            Require(count == 16, "checked access bypassed");
-            continue;
-        }
         Require(count == 1 && src == base + (step == 1 ? 18 : 1) &&
                 dst == base + (step == 1 ? 14 : 5), "incorrect loop registers");
         for (int i = 0; i < 32; ++i) {
@@ -471,6 +469,19 @@ void TestByteLoopPrefix() {
     unchanged(base, 0x80100100, 16);
     unchanged(0x80100100, base, 16);
     Memory::ClearDeferredReads();
+
+    // Mixed executable/data 1 MiB page: data sub-page accelerates, guarded sub-page stays unchanged.
+    constexpr uint32_t execPage = 0x80020000u;
+    RecompMod::g_executableWriteGuardPages[execPage >> 12].store(1);
+    RecompMod::g_executableWriteGuardCoarsePages[execPage >> 20].store(1);
+    Memory::RefreshWritableFastPathsForExecutableRanges();
+    unchanged(base, execPage, 16);
+    uint32_t src = base - 1, dst = execPage + 0x0FFFu, count = 16;
+    MemoryInline::CopyByteLoopPrefix<1>(src, dst, count);
+    Require(count == 1, "data sub-page on mixed page was not accelerated");
+    RecompMod::g_executableWriteGuardPages[execPage >> 12].store(0);
+    RecompMod::g_executableWriteGuardCoarsePages[execPage >> 20].store(0);
+    Memory::RefreshWritableFastPathsForExecutableRanges();
 }
 
 void TestDeferredRanges() {
@@ -726,9 +737,10 @@ bool OldSpanNeedsPolicy(uint32_t address, uint32_t length) {
 }
 
 uint8_t* OldResolveRangeHost(uint32_t start, uint32_t length, bool needsWrite) {
-    if (length == 0 || length > MemoryInline::kPageSize || start > UINT32_MAX - (length - 1)) return nullptr;
-    // Hosts with pages larger than 4 KiB keep every resolved access on the checked path.
-    if (GuestFlat::RequiresCheckedAccess()) return nullptr;
+    if (length == 0 || length > MemoryInline::kPageSize) return nullptr;
+    if (GuestFlat::RequiresCheckedAccess())
+        return MemoryInline::ResolveCheckedRangeHost(start, length, true, needsWrite);
+    if (start > UINT32_MAX - (length - 1)) return nullptr;
     if (needsWrite && (MemoryInline::FlatWriteNeedsPolicy(start) ||
                        MemoryInline::FlatWriteNeedsPolicy(start + (length - 1))))
         return nullptr;

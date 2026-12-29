@@ -66,6 +66,8 @@ inline constexpr uint64_t kFlatWrapGuardSize = 0x10000;  // one allocation granu
 
 #if defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
 inline constexpr bool RequiresCheckedAccess() noexcept { return false; }
+#elif defined(__APPLE__) && defined(__aarch64__)
+inline constexpr bool RequiresCheckedAccess() noexcept { return true; }
 #else
 extern bool g_requiresCheckedAccess;
 inline bool RequiresCheckedAccess() noexcept { return g_requiresCheckedAccess; }
