@@ -33,8 +33,8 @@ anywhere at runtime.
 ## What it does
 
 **Unlocked framerate with interpolation.** 
-The original game is hard-locked to 60 fps. The runtime can generate interpolated frames in between, so on a
-120/144 Hz monitor things genuinely look smoother.
+The original game is hard-locked to 60 fps. The runtime can draw interpolated frames in between, as many as your
+monitor shows or at a rate of your choice, so on a 120/144/165 Hz monitor things genuinely look smoother.
 
 > [!WARNING]
 > Interpolation is experimental right now and will show artifacts in specific scenarios.

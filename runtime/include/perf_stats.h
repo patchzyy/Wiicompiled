@@ -34,8 +34,7 @@ void SetOverlayEnabled(bool enabled) noexcept;
 void AddWait(WaitSite site, std::chrono::steady_clock::duration wait) noexcept;
 // How the VI presenter handled one guest frame.
 struct FrameTiming {
-    // 2+ retraces passed while the frame was produced (it ran below 60 Hz), so Aurora sealed it
-    // without interpolated slots.
+    // 2+ retraces passed while the frame was produced (it ran below 60 Hz).
     bool missedRetrace = false;
     // Held to its retrace boundary; false when it arrived late and presented immediately.
     bool paced = false;

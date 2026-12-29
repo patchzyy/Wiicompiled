@@ -31,6 +31,8 @@
 HleGxState g_hleGxState{};
 void HleGxState::ResetVertex() {}
 std::atomic_bool g_auroraFrameActive{false};
+uint32_t ModelOfMatrices(uint32_t) { return 0; }
+uint32_t aurora_get_frame_interpolation_fps() { return 0; }
 float MemoryInline::ReadFloat32Slow(uint32_t address) { return std::bit_cast<float>(Read32Slow(address)); }
 void GxStream::PrepareImmediateDirectDraw() {}
 void GxWorkerReplayFifoWrite(uint32_t, uint32_t) {}
