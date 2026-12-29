@@ -10,9 +10,12 @@ namespace NetworkHle {
 
 bool RetroRewindProfileActive();
 
+static constexpr int32_t kDeviceFdBase = 2000;
+static constexpr size_t kFastDeviceSlots = 64;
 static std::mutex g_mutex;
+static std::array<std::atomic<uint8_t>, kFastDeviceSlots> g_fastDevices{};
 static std::map<int32_t, DeviceKind> g_devices;
-static int32_t g_nextDeviceFd = 2000;
+static int32_t g_nextDeviceFd = kDeviceFdBase + static_cast<int32_t>(kFastDeviceSlots);
 
 const std::array<uint8_t, 6>& RuntimeMacAddress() {
     return RuntimeConsoleIdentity::Current().mac;
@@ -25,6 +28,12 @@ uint64_t RuntimeGeneratedUserId() {
 void ZeroMemoryRange(uint32_t addr, uint32_t size) {
     if (!addr || !size) {
         return;
+    }
+    if (Memory::Contains(addr, size)) {
+        if (uint8_t* out = Memory::GetPointer(addr, size)) {
+            std::memset(out, 0, size);
+            return;
+        }
     }
     for (uint32_t i = 0; i < size; ++i) {
         Memory::Write8(addr + i, 0);
@@ -43,8 +52,16 @@ void CopyToGuest(uint32_t addr, const void* data, uint32_t size) {
 
 std::string ReadGuestString(uint32_t addr, uint32_t maxLen) {
     std::string result;
-    if (!addr) {
+    if (!addr || !maxLen) {
         return result;
+    }
+    if (Memory::Contains(addr, maxLen)) {
+        if (const uint8_t* ptr = Memory::GetPointer(addr, maxLen)) {
+            const void* nul = std::memchr(ptr, '\0', maxLen);
+            const size_t len = nul ? static_cast<size_t>(static_cast<const uint8_t*>(nul) - ptr) : maxLen;
+            result.assign(reinterpret_cast<const char*>(ptr), len);
+            return result;
+        }
     }
     for (uint32_t i = 0; i < maxLen; ++i) {
         const char ch = static_cast<char>(Memory::Read8(addr + i));
@@ -96,24 +113,43 @@ bool WriteVectorReturn(const std::vector<IoVector>& out, size_t index, int32_t v
     return true;
 }
 
+static std::optional<size_t> FastDeviceSlot(uint32_t fd) {
+    if (fd >= static_cast<uint32_t>(kDeviceFdBase) &&
+        fd < static_cast<uint32_t>(kDeviceFdBase) + static_cast<uint32_t>(kFastDeviceSlots)) {
+        return static_cast<size_t>(fd - static_cast<uint32_t>(kDeviceFdBase));
+    }
+    return std::nullopt;
+}
+
 static int32_t AllocateDevice(DeviceKind kind) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    const uint8_t tag = static_cast<uint8_t>(kind) + 1u;
+    for (size_t i = 0; i < kFastDeviceSlots; ++i) {
+        if (g_fastDevices[i].load(std::memory_order_relaxed) == 0u) {
+            g_fastDevices[i].store(tag, std::memory_order_release);
+            return kDeviceFdBase + static_cast<int32_t>(i);
+        }
+    }
     const int32_t fd = g_nextDeviceFd++;
     g_devices.emplace(fd, kind);
     return fd;
 }
 
 std::optional<DeviceKind> GetDeviceKind(uint32_t fd) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(static_cast<int32_t>(fd));
-    if (it == g_devices.end()) {
-        return std::nullopt;
+    if (const auto slot = FastDeviceSlot(fd)) {
+        const uint8_t tag = g_fastDevices[*slot].load(std::memory_order_acquire);
+        return tag == 0u ? std::nullopt : std::optional<DeviceKind>{static_cast<DeviceKind>(tag - 1u)};
     }
-    return it->second;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = g_devices.find(static_cast<int32_t>(fd));
+    return it == g_devices.end() ? std::nullopt : std::optional<DeviceKind>{it->second};
 }
 
 static bool RemoveDevice(uint32_t fd) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (const auto slot = FastDeviceSlot(fd)) {
+        return g_fastDevices[*slot].exchange(0u, std::memory_order_release) != 0u;
+    }
     return g_devices.erase(static_cast<int32_t>(fd)) != 0;
 }
 
@@ -399,20 +435,33 @@ bool SetNonBlocking(NativeSocket socket, bool enabled) {
 
 
 
-static void ConfigureUdpSocket(NativeSocket socket, int type) {
-#ifdef _WIN32
+static void ConfigureNativeSocket(NativeSocket socket, int type) {
+    if (type == SOCK_STREAM) {
+        // Avoid 40-200 ms Nagle / delayed-ACK stalls on small sequential TCP messages.
+        const int one = 1;
+        setsockopt(socket, IPPROTO_TCP, TCP_NODELAY,
+                   reinterpret_cast<const char*>(&one), sizeof(one));
+        return;
+    }
     if (type != SOCK_DGRAM) {
         return;
     }
-
+#ifdef _WIN32
     BOOL disabled = FALSE;
     DWORD bytesReturned = 0;
     WSAIoctl(socket, SIO_UDP_CONNRESET, &disabled, sizeof(disabled),
              nullptr, 0, &bytesReturned, nullptr, nullptr);
-#else
-    (void)socket;
-    (void)type;
 #endif
+    constexpr int kMinUdpBufBytes = 256 * 1024;
+    for (int opt : {SO_RCVBUF, SO_SNDBUF}) {
+        int current = 0;
+        socklen_t len = sizeof(current);
+        if (getsockopt(socket, SOL_SOCKET, opt, reinterpret_cast<char*>(&current), &len) != 0 ||
+            current < kMinUdpBufBytes) {
+            setsockopt(socket, SOL_SOCKET, opt,
+                       reinterpret_cast<const char*>(&kMinUdpBufBytes), sizeof(kMinUdpBufBytes));
+        }
+    }
 }
 
 int32_t ReconnectWiiSocket(WiiSocket& socket, uint16_t port) {
@@ -424,7 +473,7 @@ int32_t ReconnectWiiSocket(WiiSocket& socket, uint16_t port) {
     if (native == kInvalidSocket) {
         return SocketResult(-1, false);
     }
-    ConfigureUdpSocket(native, socket.type);
+    ConfigureNativeSocket(native, socket.type);
 
     SetNonBlocking(native, true);
     sockaddr_in addr = socket.peerAddr;
@@ -452,6 +501,10 @@ int32_t ReconnectWiiSocket(WiiSocket& socket, uint16_t port) {
     socket.peerAddr = addr;
     socket.peerPort = port;
     socket.nonblocking = false;
+#ifdef _WIN32
+    socket.eventSelected = false;
+    socket.eventMask = 0;
+#endif
     SetSocketNonBlocking(socket, false);
     return 0;
 }
@@ -560,7 +613,7 @@ int32_t AddWiiSocket(NativeSocket native, int af, int type, int protocol) {
     }
     for (int i = 0; i < kWiiSocketMax; ++i) {
         if (g_sockets[i].native == kInvalidSocket) {
-            ConfigureUdpSocket(native, type);
+            ConfigureNativeSocket(native, type);
             if (type == SOCK_DGRAM) {
                 // Dolphin: WiiSockMan::AddSocket - "Wii UDP sockets can use
                 // broadcast address by default" (IOS/Network/Socket.cpp:905-916).
@@ -613,33 +666,40 @@ bool ValidatePollRequest(uint32_t inBuf, uint32_t inLen, uint32_t outBuf, uint32
            Memory::Contains(outBuf, static_cast<size_t>(descriptorCount) * 12u);
 }
 
-std::vector<NetworkPollContract::CopiedDescriptor> CopyPollDescriptors(uint32_t outBuf,
-                                                                      uint32_t descriptorCount) {
-    std::vector<NetworkPollContract::CopiedDescriptor> descriptors;
-    descriptors.reserve(descriptorCount);
+void CopyPollDescriptorsInto(uint32_t outBuf, uint32_t descriptorCount,
+                             NetworkPollContract::CopiedDescriptor* out) {
     for (uint32_t i = 0; i < descriptorCount; ++i) {
         const uint32_t entry = outBuf + i * 12u;
-        NetworkPollContract::CopiedDescriptor descriptor{};
-        descriptor.wiiFd = Memory::Read32(entry);
-        descriptor.events = NetworkPollContract::WiiEventsToNative(Memory::Read32(entry + 4u));
-        if (descriptor.wiiFd < g_sockets.size()) {
-            const WiiSocket& socket = g_sockets[descriptor.wiiFd];
-            if (socket.native != kInvalidSocket) {
-                descriptor.nativeFd = socket.native;
-                descriptor.socketGeneration = socket.generation;
-            }
+        NetworkPollContract::CopiedDescriptor& d = out[i];
+        d = {};
+        d.wiiFd = Memory::Read32(entry);
+        d.events = NetworkPollContract::WiiEventsToNative(Memory::Read32(entry + 4u));
+        if (d.wiiFd < g_sockets.size() && g_sockets[d.wiiFd].native != kInvalidSocket) {
+            d.nativeFd = g_sockets[d.wiiFd].native;
+            d.socketGeneration = g_sockets[d.wiiFd].generation;
         }
-        descriptors.push_back(descriptor);
     }
+}
+
+void WritePollResultsFrom(uint32_t outAddress,
+                          const NetworkPollContract::CopiedDescriptor* descriptors,
+                          size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        Memory::Write32(outAddress + static_cast<uint32_t>(i * 12u + 8u),
+                        NetworkPollContract::NativeEventsToWii(descriptors[i].revents));
+    }
+}
+
+std::vector<NetworkPollContract::CopiedDescriptor> CopyPollDescriptors(uint32_t outBuf,
+                                                                      uint32_t descriptorCount) {
+    std::vector<NetworkPollContract::CopiedDescriptor> descriptors(descriptorCount);
+    CopyPollDescriptorsInto(outBuf, descriptorCount, descriptors.data());
     return descriptors;
 }
 
 void WritePollResults(uint32_t outAddress,
                       const std::vector<NetworkPollContract::CopiedDescriptor>& descriptors) {
-    for (size_t i = 0; i < descriptors.size(); ++i) {
-        Memory::Write32(outAddress + static_cast<uint32_t>(i * 12u + 8u),
-                        NetworkPollContract::NativeEventsToWii(descriptors[i].revents));
-    }
+    WritePollResultsFrom(outAddress, descriptors.data(), descriptors.size());
 }
 
 }  // namespace NetworkHle
@@ -729,9 +789,17 @@ extern "C" int32_t Network_HLE_Ioctlv(uint32_t fd, uint32_t cmd, uint32_t numIn,
         return -SO_EINVAL;
     }
 
-    const std::vector<IoVector> vectors = ReadVectors(vectorPtr, static_cast<uint32_t>(vectorCount));
+    // Avoid three vector heap allocations per packet on the IpTop hot path.
+    std::array<IoVector, kMaxIoVectors> vectors{};
+    for (uint32_t i = 0; i < static_cast<uint32_t>(vectorCount); ++i) {
+        vectors[i] = RuntimeHle::ReadIoVector(vectorPtr, i);
+    }
+    if (*device == DeviceKind::IpTop) {
+        return HandleIpTopIoctlvSpan(cmd, vectors.data(), numIn, vectors.data() + numIn, numOut);
+    }
+
     const std::vector<IoVector> in(vectors.begin(), vectors.begin() + numIn);
-    const std::vector<IoVector> out(vectors.begin() + numIn, vectors.end());
+    const std::vector<IoVector> out(vectors.begin() + numIn, vectors.begin() + vectorCount);
 
     switch (*device) {
     case DeviceKind::NcdManage:

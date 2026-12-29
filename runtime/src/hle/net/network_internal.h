@@ -53,6 +53,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -139,6 +140,10 @@ struct WiiSocket {
     int32_t lastLoggedSendError = 0;
     int32_t lastLoggedRecvError = 0;
     bool nativeNonblocking = true;
+#ifdef _WIN32
+    bool eventSelected = false;
+    long eventMask = 0;
+#endif
 };
 
 extern std::array<WiiSocket, kWiiSocketMax> g_sockets;
@@ -245,6 +250,11 @@ bool CopiedPollSocketIsStillValid(const NetworkPollContract::CopiedDescriptor& d
 // network_socket.cpp and the scheduler-queued path in network_deferred.cpp.
 bool ValidatePollRequest(uint32_t inBuf, uint32_t inLen, uint32_t outBuf, uint32_t outLen,
                          uint32_t& descriptorCount);
+void CopyPollDescriptorsInto(uint32_t outBuf, uint32_t descriptorCount,
+                             NetworkPollContract::CopiedDescriptor* out);
+void WritePollResultsFrom(uint32_t outAddress,
+                          const NetworkPollContract::CopiedDescriptor* descriptors,
+                          size_t count);
 std::vector<NetworkPollContract::CopiedDescriptor> CopyPollDescriptors(uint32_t outBuf,
                                                                       uint32_t descriptorCount);
 void WritePollResults(uint32_t outAddress,
@@ -257,6 +267,8 @@ int32_t ReceiveFromNow(uint32_t fd, uint32_t flags, uint32_t dataAddress,
                        uint32_t dataSize, uint32_t fromAddress = 0, uint32_t fromSize = 0);
 int32_t HandleIpTopIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t outBuf,
                          uint32_t outLen);
+int32_t HandleIpTopIoctlvSpan(uint32_t cmd, const IoVector* in, size_t numIn,
+                              const IoVector* out, size_t numOut);
 int32_t HandleIpTopIoctlv(uint32_t cmd, const std::vector<IoVector>& in,
                           const std::vector<IoVector>& out);
 

@@ -149,6 +149,7 @@ using DeferredReceivePreparation =
 struct DeferredNetworkStore {
     std::mutex completedMutex;
     std::deque<DeferredDnsCompletion> completed;
+    std::atomic<bool> hasCompletedDns{false};
     // Pending polls are submitted and probed only by the emulation scheduler
     // thread, so unlike DNS worker completions they need no cross-thread lock.
     std::vector<DeferredPollWork> pendingPolls;
@@ -157,16 +158,105 @@ struct DeferredNetworkStore {
     std::mutex resultMutex;
     std::unordered_map<uint64_t, int32_t> syncResults;
     std::mutex schedulerThreadMutex;
-    std::optional<std::thread::id> schedulerThread;
+    std::atomic_bool schedulerThreadSet{false};
+    std::thread::id schedulerThread{};
     std::atomic<uint64_t> nextToken{1};
+#ifdef _WIN32
+    WSAEVENT wakeEvent = WSA_INVALID_EVENT;
+    std::array<WSAEVENT, kWiiSocketMax> socketEvents{};
+#else
+    int wakePipe[2] = {-1, -1};
+#endif
 };
 
 static DeferredNetworkStore& GetDeferredNetworkStore() {
     // DNS workers are detached so the resolver can never block runtime
     // shutdown. Keep their destination alive for the lifetime of the process;
     // there is intentionally no static destructor for this state.
-    static auto* store = new DeferredNetworkStore();
+    static auto* store = [] {
+        auto* s = new DeferredNetworkStore();
+#ifdef _WIN32
+        s->socketEvents.fill(WSA_INVALID_EVENT);
+        s->wakeEvent = WSACreateEvent();
+#else
+        int fds[2] = {-1, -1};
+        if (pipe(fds) == 0) {
+            for (int fd : fds) {
+                SetNonBlocking(fd, true);
+                fcntl(fd, F_SETFD, FD_CLOEXEC);
+            }
+            s->wakePipe[0] = fds[0];
+            s->wakePipe[1] = fds[1];
+        }
+#endif
+        return s;
+    }();
     return *store;
+}
+
+static void SignalDeferredWake(DeferredNetworkStore& store) {
+    store.hasCompletedDns.store(true, std::memory_order_release);
+#ifdef _WIN32
+    if (store.wakeEvent != WSA_INVALID_EVENT) WSASetEvent(store.wakeEvent);
+#else
+    if (store.wakePipe[1] >= 0) {
+        const uint8_t byte = 1;
+        const ssize_t ignored = write(store.wakePipe[1], &byte, 1);
+        (void)ignored;
+    }
+#endif
+}
+
+static void DrainDeferredWake(DeferredNetworkStore& store) {
+#ifdef _WIN32
+    if (store.wakeEvent != WSA_INVALID_EVENT) WSAResetEvent(store.wakeEvent);
+#else
+    if (store.wakePipe[0] >= 0) {
+        uint8_t buf[64];
+        while (read(store.wakePipe[0], buf, sizeof(buf)) > 0) {}
+    }
+#endif
+}
+
+struct DnsCacheEntry {
+    std::vector<DeferredDnsAddress> addresses;
+    std::chrono::steady_clock::time_point expiresAt;
+};
+struct DnsCacheState {
+    std::mutex mutex;
+    std::unordered_map<std::string, DnsCacheEntry> byHost;
+};
+static DnsCacheState& GetDnsCache() {
+    static auto* cache = new DnsCacheState();
+    return *cache;
+}
+
+static void StoreDnsCache(const std::string& host, const std::vector<DeferredDnsAddress>& addresses) {
+    if (host.empty() || addresses.empty()) return;
+    const auto now = std::chrono::steady_clock::now();
+    const std::string key = RuntimeHle::Lower(host);
+    auto& cache = GetDnsCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.byHost.size() >= 128 && !cache.byHost.count(key)) {
+        std::erase_if(cache.byHost, [&](const auto& kv) { return kv.second.expiresAt <= now; });
+        if (cache.byHost.size() >= 128) cache.byHost.erase(cache.byHost.begin());
+    }
+    cache.byHost[key] = {addresses, now + std::chrono::seconds(180)};
+}
+
+static bool LookupDnsCache(const std::string& host, std::vector<DeferredDnsAddress>& out) {
+    if (host.empty()) return false;
+    const auto now = std::chrono::steady_clock::now();
+    auto& cache = GetDnsCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    const auto it = cache.byHost.find(RuntimeHle::Lower(host));
+    if (it == cache.byHost.end()) return false;
+    if (it->second.expiresAt <= now) {
+        cache.byHost.erase(it);
+        return false;
+    }
+    out = it->second.addresses;
+    return !out.empty();
 }
 
 // pendingConnects is only ever touched from the emulation/scheduler thread, so
@@ -193,17 +283,20 @@ void AbortPendingDeferredReceives(uint32_t wiiFd, int32_t result) {
 static void NoteDeferredNetworkSchedulerThread(const char* operation) {
     DeferredNetworkStore& store = GetDeferredNetworkStore();
     const std::thread::id current = std::this_thread::get_id();
-    std::lock_guard<std::mutex> lock(store.schedulerThreadMutex);
-    if (!store.schedulerThread) {
-        store.schedulerThread = current;
-        return;
+    if (!store.schedulerThreadSet.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(store.schedulerThreadMutex);
+        if (!store.schedulerThreadSet.load(std::memory_order_relaxed)) {
+            store.schedulerThread = current;
+            store.schedulerThreadSet.store(true, std::memory_order_release);
+            return;
+        }
     }
-    if (*store.schedulerThread != current) {
+    if (store.schedulerThread != current) {
         RT_LOGF(RT_TAG_NET,
                      "deferred network %s ran off the emulation thread\n",
                      operation);
 #ifndef NDEBUG
-        assert(*store.schedulerThread == current);
+        assert(store.schedulerThread == current);
 #endif
     }
 }
@@ -222,8 +315,11 @@ static int32_t DeferredDnsFailureResult(DeferredDnsKind kind) {
 
 static void QueueDeferredDnsCompletion(DeferredDnsCompletion completion) {
     DeferredNetworkStore& store = GetDeferredNetworkStore();
-    std::lock_guard<std::mutex> lock(store.completedMutex);
-    store.completed.push_back(std::move(completion));
+    {
+        std::lock_guard<std::mutex> lock(store.completedMutex);
+        store.completed.push_back(std::move(completion));
+    }
+    SignalDeferredWake(store);
 }
 
 static DeferredDnsCompletion ResolveDeferredDns(DeferredDnsWork work) {
@@ -288,6 +384,10 @@ static DeferredDnsCompletion ResolveDeferredDns(DeferredDnsWork work) {
         }
     }
     freeaddrinfo(nativeResults);
+    if (!completion.addresses.empty() && completion.work.service.empty() &&
+        !completion.work.node.empty()) {
+        StoreDnsCache(completion.work.node, completion.addresses);
+    }
     completion.result = completion.addresses.empty()
         ? DeferredDnsFailureResult(completion.work.kind)
         : 0;
@@ -843,6 +943,38 @@ static DeferredStartOutcome RunDeferredEntry(int32_t accessViolationResult,
     }
 }
 
+template <typename InitializeRoute>
+static DeferredStartOutcome StartDnsDeferred(DeferredDnsPreparation prepared,
+                                             InitializeRoute initializeRoute) {
+    if (prepared.State() == NetworkDeferredContract::PreparationState::Ready) {
+        DeferredDnsWork work = std::move(prepared).TakeWork();
+        const bool cacheable = !work.node.empty() &&
+            (work.kind != DeferredDnsKind::GetAddrInfo ||
+             (work.service.empty() &&
+              (!work.hasHints || work.hintFamily == AF_UNSPEC || work.hintFamily == AF_INET)));
+        std::vector<DeferredDnsAddress> cached;
+        if (cacheable && LookupDnsCache(work.node, cached)) {
+            if (work.kind == DeferredDnsKind::GetAddrInfo) {
+                const int sockType = work.hasHints && work.hintSockType != 0 ? work.hintSockType : SOCK_STREAM;
+                for (auto& a : cached) {
+                    a.sockType = sockType;
+                    a.protocol = work.hasHints ? work.hintProtocol : 0;
+                    a.flags = work.hasHints ? work.hintFlags : 0;
+                }
+            }
+            int32_t result = 0;
+            try {
+                result = ApplyDeferredDnsCompletion({std::move(work), 0, std::move(cached)});
+            } catch (const Memory::AccessViolation&) {
+                result = -SO_EINVAL;
+            }
+            return DeferredStartOutcome::Immediate(result);
+        }
+        prepared = DeferredDnsPreparation::Ready(std::move(work), prepared.FailureResult());
+    }
+    return StartDeferred(std::move(prepared), initializeRoute, InstallDeferredDns);
+}
+
 // SO_CONNECT, SO_POLL and the scalar DNS commands all arrive through ioctl and
 // are distinguished by which Prepare* claims them.
 template <typename InitializeRoute>
@@ -857,8 +989,8 @@ static DeferredStartOutcome StartScalarDeferredIoctl(
     if (IsApplicable(poll)) {
         return StartDeferred(std::move(poll), initializeRoute, InstallDeferredPoll);
     }
-    return StartDeferred(PrepareDeferredScalarDns(fd, cmd, inBuf, inLen, outBuf, outLen),
-                         initializeRoute, InstallDeferredDns);
+    return StartDnsDeferred(PrepareDeferredScalarDns(fd, cmd, inBuf, inLen, outBuf, outLen),
+                            initializeRoute);
 }
 
 NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlSync(
@@ -887,8 +1019,8 @@ NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlvSync(
         return DeferredStartOutcome::NotApplicable();
     }
     return RunDeferredEntry(-SO_EINVAL, SO_ERROR_HOST_NOT_FOUND, [&] {
-        return StartDeferred(PrepareDeferredGetAddrInfo(fd, cmd, numIn, numOut, vectorPtr),
-                             SyncRoute(waitQueue), InstallDeferredDns);
+        return StartDnsDeferred(PrepareDeferredGetAddrInfo(fd, cmd, numIn, numOut, vectorPtr),
+                                SyncRoute(waitQueue));
     });
 }
 
@@ -918,8 +1050,8 @@ NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlvAsync(
         return DeferredStartOutcome::NotApplicable();
     }
     return RunDeferredEntry(-SO_EINVAL, SO_ERROR_HOST_NOT_FOUND, [&] {
-        return StartDeferred(PrepareDeferredGetAddrInfo(fd, cmd, numIn, numOut, vectorPtr),
-                             AsyncRoute(callback, callbackArg), InstallDeferredDns);
+        return StartDnsDeferred(PrepareDeferredGetAddrInfo(fd, cmd, numIn, numOut, vectorPtr),
+                                AsyncRoute(callback, callbackArg));
     });
 }
 
@@ -1087,6 +1219,8 @@ bool Network_HLE_ProcessCompletions(CpuContext* cpu) {
     {
         std::lock_guard<std::mutex> lock(store.completedMutex);
         ready.swap(store.completed);
+        store.hasCompletedDns.store(false, std::memory_order_release);
+        DrainDeferredWake(store);
     }
     bool handledAny = false;
 
@@ -1215,4 +1349,92 @@ bool Network_HLE_ProcessCompletions(CpuContext* cpu) {
         handledAny = true;
     }
     return handledAny;
+}
+
+bool Network_HLE_HasPendingDeferredWork() {
+    DeferredNetworkStore& store = GetDeferredNetworkStore();
+    return store.hasCompletedDns.load(std::memory_order_acquire) ||
+           !store.pendingPolls.empty() || !store.pendingConnects.empty() ||
+           !store.pendingReceives.empty();
+}
+
+int Network_HLE_WaitForActivity(int timeoutUs) {
+    auto& store = GetDeferredNetworkStore();
+    if (store.hasCompletedDns.load(std::memory_order_acquire)) return 1;
+    if (!Network_HLE_HasPendingDeferredWork()) return -1;
+    const int timeoutMs = timeoutUs <= 0 ? 0 : std::max(1, (timeoutUs + 999) / 1000);
+
+#ifdef _WIN32
+    std::array<long, kWiiSocketMax> masks{};
+    auto watch = [&](uint32_t wiiFd, NativeSocket, short ev) {
+        if (wiiFd >= static_cast<uint32_t>(kWiiSocketMax) || g_sockets[wiiFd].native == kInvalidSocket) return;
+        if (!g_sockets[wiiFd].nativeNonblocking) return;
+        long m = FD_CLOSE;
+        if (ev & (POLLRDNORM | POLLIN)) m |= FD_READ;
+        if (ev & (POLLWRNORM | POLLOUT)) m |= FD_WRITE | FD_CONNECT;
+        if (ev & (POLLRDBAND | POLLPRI)) m |= FD_OOB;
+        masks[wiiFd] |= m;
+    };
+#else
+    std::array<NetworkPollContract::NativePollFd, 64> fds{};
+    size_t count = 0;
+    auto watch = [&](uint32_t, NativeSocket fd, short ev) {
+        if (fd == kInvalidSocket || count >= fds.size()) return;
+        for (size_t i = 0; i < count; ++i) {
+            if (fds[i].fd == fd) { fds[i].events |= ev; return; }
+        }
+        fds[count++] = {fd, ev, 0};
+    };
+    if (store.wakePipe[0] >= 0) watch(0, store.wakePipe[0], POLLIN);
+#endif
+
+    for (const auto& w : store.pendingConnects) {
+        if (DeferredConnectSocketIsStillValid(w)) watch(w.wiiFd, w.nativeFd, POLLOUT);
+    }
+    for (const auto& w : store.pendingPolls) {
+        for (const auto& d : w.descriptors) {
+            if (CopiedPollSocketIsStillValid(d)) watch(d.wiiFd, d.nativeFd, static_cast<short>(d.events));
+        }
+    }
+    for (const auto& w : store.pendingReceives) {
+        if (SocketIdentityIsCurrent(w.wiiFd, w.nativeFd, w.socketGeneration)) {
+            watch(w.wiiFd, w.nativeFd, static_cast<short>((w.flags & 0x01u) ? POLLPRI : POLLIN));
+        }
+    }
+
+#ifdef _WIN32
+    std::array<WSAEVENT, kWiiSocketMax + 1> events{};
+    std::array<uint32_t, kWiiSocketMax + 1> slots{};
+    DWORD n = 0;
+    if (store.wakeEvent != WSA_INVALID_EVENT) { events[n] = store.wakeEvent; slots[n++] = UINT32_MAX; }
+    for (uint32_t i = 0; i < static_cast<uint32_t>(kWiiSocketMax); ++i) {
+        if (masks[i] == 0) continue;
+        WiiSocket& s = g_sockets[i];
+        if (store.socketEvents[i] == WSA_INVALID_EVENT) store.socketEvents[i] = WSACreateEvent();
+        WSAEVENT ev = store.socketEvents[i];
+        if (ev == WSA_INVALID_EVENT) continue;
+        if (!s.eventSelected || s.eventMask != masks[i]) {
+            if (!s.eventSelected) WSAResetEvent(ev);
+            if (WSAEventSelect(s.native, ev, masks[i]) != 0) continue;
+            s.eventSelected = true;
+            s.eventMask = masks[i];
+        }
+        events[n] = ev;
+        slots[n++] = i;
+    }
+    if (n == 0) return -1;
+    const DWORD ret = WSAWaitForMultipleEvents(n, events.data(), FALSE, static_cast<DWORD>(timeoutMs), FALSE);
+    if (ret >= WSA_WAIT_EVENT_0 && ret < WSA_WAIT_EVENT_0 + n) {
+        const uint32_t slot = slots[ret - WSA_WAIT_EVENT_0];
+        if (slot < static_cast<uint32_t>(kWiiSocketMax) && g_sockets[slot].native != kInvalidSocket) {
+            WSANETWORKEVENTS netEvents{};
+            WSAEnumNetworkEvents(g_sockets[slot].native, events[ret - WSA_WAIT_EVENT_0], &netEvents);
+        }
+        return 1;
+    }
+    return 0;
+#else
+    if (count == 0) return -1;
+    return poll(fds.data(), static_cast<nfds_t>(count), timeoutMs) > 0 ? 1 : 0;
+#endif
 }

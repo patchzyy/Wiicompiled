@@ -90,20 +90,26 @@ int32_t ReceiveFromNow(uint32_t fd, uint32_t flags, uint32_t dataAddress,
     char empty = 0;
     char* data = dataSize
         ? reinterpret_cast<char*>(Memory::GetPointer(dataAddress, dataSize)) : &empty;
+#ifdef _WIN32
     const bool restoreBlocking = !socket->nativeNonblocking;
-    if (!SetSocketNonBlocking(*socket, true)) {
+    if (restoreBlocking && !SetSocketNonBlocking(*socket, true)) {
         return SocketErrorResult(NativeLastError());
     }
+    const int recvFlags = static_cast<int>(flags & 0x03u);
+#else
+    const int recvFlags = static_cast<int>((flags & 0x03u) | MSG_DONTWAIT);
+#endif
     sockaddr_in from{};
     socklen_t fromLen = sizeof(from);
-    const int ret = recvfrom(socket->native, data, static_cast<int>(dataSize),
-                             static_cast<int>(flags & 0x03u),
+    const int ret = recvfrom(socket->native, data, static_cast<int>(dataSize), recvFlags,
                              fromAddress ? reinterpret_cast<sockaddr*>(&from) : nullptr,
                              fromAddress ? &fromLen : nullptr);
     const int nativeError = ret < 0 ? NativeLastError() : 0;
+#ifdef _WIN32
     if (restoreBlocking && !SetSocketNonBlocking(*socket, false)) {
         NetFail("recv fd=%u failed to restore host socket mode host=%d", fd, NativeLastError());
     }
+#endif
     if (ret > 0) {
         GxGuestWrite::NotifyWrite(dataAddress, static_cast<uint32_t>(ret));
     }
@@ -144,6 +150,18 @@ static int MapSockOptName(uint32_t optname) {
 }
 
 static in_addr ResolveDefaultInterfaceIp() {
+    static std::atomic<uint32_t> s_cachedIp{0};
+    static std::atomic<int64_t> s_expiresAtNs{0};
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+    const uint32_t cached = s_cachedIp.load(std::memory_order_acquire);
+    if (cached != 0 && nowNs < s_expiresAtNs.load(std::memory_order_relaxed)) {
+        in_addr out{};
+        out.s_addr = cached;
+        return out;
+    }
+
     in_addr fallback{};
     fallback.s_addr = inet_addr("10.0.1.30");
     if (!EnsureSocketRuntime()) {
@@ -168,6 +186,8 @@ static in_addr ResolveDefaultInterfaceIp() {
         return fallback;
     }
     CloseNativeSocket(s);
+    s_expiresAtNs.store(nowNs + 30'000'000'000LL, std::memory_order_relaxed);
+    s_cachedIp.store(local.sin_addr.s_addr, std::memory_order_release);
     return local.sin_addr;
 }
 
@@ -347,12 +367,12 @@ int32_t HandleIpTopIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t 
         // ProbeNow always passes timeout zero to the host API, so this cannot
         // stall the emulation thread. Finite and infinite waits are copied and
         // serviced by the scheduler queue instead.
-        std::vector<NetworkPollContract::CopiedDescriptor> descriptors =
-            CopyPollDescriptors(outBuf, descriptorCount);
-        const int nativeResult =
-            NetworkPollContract::ProbeNow(descriptors, CopiedPollSocketIsStillValid);
+        std::array<NetworkPollContract::CopiedDescriptor, NetworkPollContract::kMaxDescriptors> descriptors{};
+        CopyPollDescriptorsInto(outBuf, descriptorCount, descriptors.data());
+        const int nativeResult = NetworkPollContract::ProbeNowSpan(
+            descriptors.data(), descriptorCount, CopiedPollSocketIsStillValid);
         const int32_t result = nativeResult < 0 ? SocketResult(nativeResult, false) : nativeResult;
-        WritePollResults(outBuf, descriptors);
+        WritePollResultsFrom(outBuf, descriptors.data(), descriptorCount);
         return result;
     }
     case IOCTL_SO_GETHOSTID:
@@ -386,14 +406,15 @@ int32_t HandleIpTopIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t 
     }
 }
 
-static int32_t HandleGetInterfaceOpt(const std::vector<IoVector>& in, const std::vector<IoVector>& out) {
-    if (in.empty() || out.empty() || in[0].size < 8) {
+static int32_t HandleGetInterfaceOpt(const IoVector* in, size_t numIn,
+                                     const IoVector* out, size_t numOut) {
+    if (numIn == 0 || numOut == 0 || in[0].size < 8) {
         return -SO_EINVAL;
     }
     const uint32_t param = Memory::Read32(in[0].address);
     const uint32_t opt = Memory::Read32(in[0].address + 4);
     uint32_t offset = 0;
-    if (!out.empty() && out[0].size >= 8) {
+    if (out[0].size >= 8) {
         offset = Memory::Read32(out[0].address + 4);
     }
 
@@ -422,7 +443,7 @@ static int32_t HandleGetInterfaceOpt(const std::vector<IoVector>& in, const std:
         Memory::Write32(out[0].address, 1);
         return 0;
     case 0x4003: {
-        if (out.size() > 1 && out[1].address) {
+        if (numOut > 1 && out[1].address) {
             Memory::Write32(out[1].address, 0x0C);
         }
         const uint32_t hostOrderIp = ntohl(ResolveDefaultInterfaceIp().s_addr);
@@ -445,7 +466,7 @@ static int32_t HandleGetInterfaceOpt(const std::vector<IoVector>& in, const std:
             Memory::Write64(out[0].address + offset + 16, 0);
             offset += 24;
         }
-        if (out.size() > 1 && out[1].address) {
+        if (numOut > 1 && out[1].address) {
             Memory::Write32(out[1].address, offset);
         }
         return 0;
@@ -463,7 +484,8 @@ static int32_t HandleGetInterfaceOpt(const std::vector<IoVector>& in, const std:
     }
 }
 
-int32_t HandleIpTopIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const std::vector<IoVector>& out) {
+int32_t HandleIpTopIoctlvSpan(uint32_t cmd, const IoVector* in, size_t numIn,
+                              const IoVector* out, size_t numOut) {
     switch (cmd) {
     case IOCTLV_SO_STARTUP:
         EnsureSocketRuntime();
@@ -472,7 +494,7 @@ int32_t HandleIpTopIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const s
         CleanupAllWiiSockets();
         return 0;
     case IOCTLV_SO_GETINTERFACEOPT:
-        return HandleGetInterfaceOpt(in, out);
+        return HandleGetInterfaceOpt(in, numIn, out, numOut);
     case IOCTLV_SO_SETINTERFACEOPT:
         return 0;
     case IOCTLV_SO_GETADDRINFO:
@@ -481,7 +503,7 @@ int32_t HandleIpTopIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const s
                 "name resolution failed");
         return SO_ERROR_HOST_NOT_FOUND;
     case IOCTLV_SO_SENDTO: {
-        if (in.size() < 2) return -SO_EINVAL;
+        if (numIn < 2) return -SO_EINVAL;
         const uint32_t fd = Memory::Read32(in[1].address);
         WiiSocket* s = GetWiiSocket(fd);
         if (!s) return -SO_EBADF;
@@ -527,13 +549,13 @@ int32_t HandleIpTopIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const s
         return result;
     }
     case IOCTLV_SO_RECVFROM: {
-        if (in.empty() || out.empty() || in[0].size < 8u ||
+        if (numIn == 0 || numOut == 0 || in[0].size < 8u ||
             !in[0].address || !Memory::Contains(in[0].address, 8u)) {
             return -SO_EINVAL;
         }
         const uint32_t fd = Memory::Read32(in[0].address);
         const uint32_t flags = Memory::Read32(in[0].address + 4u);
-        const bool hasFrom = out.size() > 1 && out[1].address && out[1].size >= 8u;
+        const bool hasFrom = numOut > 1 && out[1].address && out[1].size >= 8u;
         return ReceiveFromNow(fd, flags, out[0].address, out[0].size,
                               hasFrom ? out[1].address : 0u,
                               hasFrom ? out[1].size : 0u);
@@ -541,6 +563,10 @@ int32_t HandleIpTopIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const s
     default:
         return -SO_EINVAL;
     }
+}
+
+int32_t HandleIpTopIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const std::vector<IoVector>& out) {
+    return HandleIpTopIoctlvSpan(cmd, in.data(), in.size(), out.data(), out.size());
 }
 
 }  // namespace NetworkHle
