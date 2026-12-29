@@ -1,5 +1,6 @@
 #include "bluetooth/bt_controller.h"
 #include "bluetooth/bt_sdp.h"
+#include "wiimote_native_protocol.h"
 
 #include <array>
 #include <cstdio>
@@ -49,7 +50,10 @@ struct FakeHost : Bluetooth::RemoteHost {
         output.emplace_back(slot, Bytes(report, report + size));
     }
     void OnLinkStateChanged(size_t slot, LinkState state) override { states[slot] = state; }
-    void OnGuestDisconnect(size_t slot) override { guestDisconnects.push_back(slot); }
+    void OnGuestDisconnect(size_t slot) override {
+        CHECK(states[slot] != LinkState::Down);
+        guestDisconnects.push_back(slot);
+    }
     void OnGuestInquiry(bool active) override { inquiry = active; }
     const char* DeviceName(size_t) const override { return "Nintendo RVL-CNT-01"; }
 };
@@ -269,6 +273,39 @@ void TestBootAndConnection() {
     CHECK(guest.Events().empty());
 }
 
+void TestPendingRequest() {
+    for (int outcome = 0; outcome < 3; ++outcome) {
+        FakeHost host;
+        Controller controller(host);
+        Guest guest{controller};
+        controller.Open(guest.now);
+        host.attached[0] = host.wake[0] = true;
+        guest.Run(0x0C1A, {2});
+        guest.Tick();
+        auto events = guest.Events();
+        CHECK(events.size() == 1 && events[0][0] == 0x04);
+        CHECK(host.states[0] == LinkState::Connecting);
+        const auto addr = Controller::RemoteAddress(0);
+        Bytes response(addr.begin(), addr.end());
+        if (outcome == 0) {
+            host.attached[0] = false;
+            response.push_back(0);
+            events = guest.Run(0x0409, response);
+            CHECK(events.size() == 2 && IsCommandStatusOk(events[0], 0x0409) &&
+                  events[1][0] == 0x03 && events[1][2] == 0x02 && Le16(events[1], 3) == 0);
+        } else if (outcome == 1) {
+            response.push_back(0x0F);
+            events = guest.Run(0x040A, response);
+            CHECK(events.size() == 2 && IsCommandStatusOk(events[0], 0x040A) &&
+                  events[1][0] == 0x03 && events[1][2] == 0x0F);
+        } else {
+            guest.now += 11'000'000;
+            guest.Tick();
+        }
+        CHECK(host.states[0] == LinkState::Down);
+    }
+}
+
 void TestInquiryAndPaging() {
     FakeHost host;
     Controller controller(host);
@@ -353,12 +390,81 @@ void TestSdp() {
           found[11] == 0x5A);
 }
 
+void TestNativeProtocolThroughHle() {
+    struct NativeHost : FakeHost {
+        Wiimote::Native::Protocol protocol;
+        bool PopInputReport(size_t slot, Bytes& report) override {
+            if (slot == 2 && protocol.PopReply(report)) return true;
+            return FakeHost::PopInputReport(slot, report);
+        }
+        void SendOutputReport(size_t slot, const uint8_t* report, size_t size) override {
+            CHECK(slot == 2);
+            FakeHost::SendOutputReport(slot, report, size);
+            protocol.Output(report, size);
+        }
+    } host;
+    Controller controller(host);
+    Guest guest{controller};
+    controller.Open(guest.now);
+    host.attached[2] = host.wake[2] = true;
+    guest.Run(0x0C1A, {2});
+    guest.Tick();
+    guest.Events();
+    const BdAddr address = Controller::RemoteAddress(2);
+    Bytes accept(address.begin(), address.end());
+    accept.push_back(0);
+    guest.Run(0x0409, accept);
+    guest.Tick();
+    const uint16_t control = AcceptRemoteChannel(guest, 0x0102, 0x0011, 0x0041);
+    guest.Tick();
+    const uint16_t interrupt = AcceptRemoteChannel(guest, 0x0102, 0x0013, 0x0042);
+    CHECK(host.states[2] == LinkState::Ready);
+    const auto reports = [&] {
+        guest.Tick();
+        guest.Events();
+        std::vector<Bytes> result;
+        for (const auto& packet : guest.Acl()) {
+            CHECK(Le16(packet, 0) == 0x2102 && Le16(packet, 6) == 0x0042 && packet[8] == 0xA1);
+            result.emplace_back(packet.begin() + 9, packet.end());
+        }
+        return result;
+    };
+    // SET_REPORT control handshake is distinct from Wii status/ACK reports.
+    guest.SendL2cap(0x0102, control, {0x52, 0x15, 0});
+    const auto handshake = guest.Acl();
+    CHECK(handshake.size() == 1 && handshake[0][8] == 0);
+    auto input = reports();
+    CHECK(input.size() == 1 && input[0].size() == 7 && input[0][0] == 0x20 && (input[0][3] & 2) == 0);
+    guest.SendL2cap(0x0102, interrupt, {0xA2, 0x17, 0, 0, 0, 0x16, 0, 10});
+    input = reports();
+    CHECK(input.size() == 1 && input[0][0] == 0x21 && input[0][3] == 0x90 && input[0][6] == 128);
+    guest.SendL2cap(0x0102, interrupt, {0xA2, 0x12, 6, 0x31});
+    input = reports();
+    CHECK(input == std::vector<Bytes>({{0x22, 0, 0, 0x12, 0}}));
+    host.protocol.SetButtons(0x0108); // physical LEFT + A, no sideways remapping
+    host.protocol.SetAccel(0, 104, 0);
+    Bytes sample;
+    CHECK(host.protocol.Sample(sample));
+    host.input[2].push_back(sample);
+    input = reports();
+    CHECK(input == std::vector<Bytes>({{0x31, 1, 8, 128, 154, 128}}));
+    // Probing an absent extension returns a Wii memory error, through the HLE.
+    guest.SendL2cap(0x0102, interrupt, {0xA2, 0x17, 4, 0xA4, 0, 0xFA, 0, 6});
+    input = reports();
+    CHECK(input.size() == 1 && input[0][0] == 0x21 && input[0][3] == 0xF7);
+    CHECK(host.states[0] == LinkState::Down && host.states[1] == LinkState::Down);
+    guest.SendL2cap(0x0102, control, {0x15}); // virtual cable unplug
+    CHECK(host.guestDisconnects == std::vector<size_t>{2} && host.states[2] == LinkState::Down);
+}
+
 } // namespace
 
 int main() {
     TestBootAndConnection();
+    TestPendingRequest();
     TestInquiryAndPaging();
     TestSdp();
+    TestNativeProtocolThroughHle();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return EXIT_FAILURE;

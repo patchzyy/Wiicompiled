@@ -339,16 +339,27 @@ void Controller::HandleLinkControl(uint16_t opcode, const uint8_t* p, size_t n, 
         }
         return;
     }
-    case 0x0009: { // Accept Connection Request
+    case 0x0009: // Accept Connection Request
+    case 0x000A: { // Reject Connection Request
         if (n < 7) break;
         const BdAddr addr = ReadAddr(p);
-        const uint8_t role = p[6];
         const int slot = SlotForAddress(addr);
         if (slot < 0 || !m_links[slot]->IsRequesting()) {
             CommandStatus(opcode, kStatusUnknownConnection);
             return;
         }
         CommandStatus(opcode, kStatusSuccess);
+        const bool reject = (opcode & 0x3FF) == 0x000A;
+        if (reject || !m_host.IsAttached(slot)) {
+            const uint8_t reason = reject ? p[6] : kStatusUnknownConnection;
+            std::vector<uint8_t> body = {reason, 0x00, 0x00};
+            PutAddr(body, addr);
+            body.insert(body.end(), {0x01, 0x00});
+            QueueEvent(Event(kEventConnectionComplete, body));
+            m_links[slot]->OnRejected(reason, nowUs);
+            return;
+        }
+        const uint8_t role = p[6];
         if (role == 0x00) {
             std::vector<uint8_t> change = {kStatusSuccess};
             PutAddr(change, addr);
@@ -363,22 +374,6 @@ void Controller::HandleLinkControl(uint16_t opcode, const uint8_t* p, size_t n, 
         m_completedPackets[slot] = 0;
         m_reassembly[slot] = {};
         m_links[slot]->OnAccepted(role);
-        return;
-    }
-    case 0x000A: { // Reject Connection Request
-        if (n < 7) break;
-        const BdAddr addr = ReadAddr(p);
-        const int slot = SlotForAddress(addr);
-        if (slot < 0 || !m_links[slot]->IsRequesting()) {
-            CommandStatus(opcode, kStatusUnknownConnection);
-            return;
-        }
-        CommandStatus(opcode, kStatusSuccess);
-        std::vector<uint8_t> body = {p[6], 0x00, 0x00};
-        PutAddr(body, addr);
-        body.insert(body.end(), {0x01, 0x00});
-        QueueEvent(Event(kEventConnectionComplete, body));
-        m_links[slot]->OnRejected(p[6], nowUs);
         return;
     }
     case 0x000B: { // Link Key Request Reply

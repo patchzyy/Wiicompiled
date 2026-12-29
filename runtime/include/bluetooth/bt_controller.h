@@ -22,7 +22,7 @@ inline constexpr size_t kRemoteSlots = 4;
 
 enum class LinkState : uint8_t {
     Down,       // no baseband connection to the game
-    Connecting, // baseband up, HID channels being opened
+    Connecting, // pending connection request or HID channels being opened
     Ready,      // HID control and interrupt channels open
 };
 

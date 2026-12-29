@@ -95,13 +95,16 @@ void RemoteLink::Tick(uint64_t nowUs) {
             event.insert(event.end(), addr.begin(), addr.end());
             // Class of device 0x002504: peripheral, joystick.
             event.insert(event.end(), {0x04, 0x25, 0x00, 0x01});
-            m_controller.QueueEvent(std::move(event));
             m_baseband = Baseband::Requesting;
             m_stateSinceUs = nowUs;
+            // Reserve this player slot until the guest answers or the request expires.
+            SetState(LinkState::Connecting);
+            m_controller.QueueEvent(std::move(event));
         }
     } else if (m_baseband == Baseband::Requesting) {
         if (nowUs - m_stateSinceUs > kRequestTimeoutUs) {
             m_baseband = Baseband::Idle;
+            SetState(LinkState::Down);
             m_retryAtUs = nowUs + kRetryDelayUs;
         }
     } else if (m_baseband == Baseband::Connected) {
@@ -171,6 +174,7 @@ void RemoteLink::OnRejected(uint8_t reason, uint64_t nowUs) {
     std::cerr << "[bluetooth] Wii Remote " << (m_slot + 1) << ": connection rejected (0x" << std::hex
               << static_cast<int>(reason) << std::dec << ")" << std::endl;
     m_baseband = Baseband::Idle;
+    SetState(LinkState::Down);
     m_retryAtUs = nowUs + kRetryDelayUs;
 }
 
@@ -191,13 +195,14 @@ void RemoteLink::OnDisconnected(bool byGuest, uint64_t nowUs) {
     const bool wasReady = m_everReady;
     ClearConnection();
     m_baseband = Baseband::Idle;
-    SetState(LinkState::Down);
     if (byGuest && wasReady) {
         m_connectWanted = false;
         m_controller.Host().OnGuestDisconnect(m_slot);
     } else {
         m_retryAtUs = nowUs + kRetryDelayUs;
     }
+    // Down releases the slot for a replacement controller.
+    SetState(LinkState::Down);
 }
 
 void RemoteLink::DropFromRemote(uint8_t reason) {
@@ -539,12 +544,11 @@ void RemoteLink::HandleHidControl(Channel& channel, const uint8_t* data, size_t 
         return;
     case kHidControl:
         if (param == kHidVirtualCableUnplug) {
-            const bool wasReady = m_everReady;
-            DropFromRemote(kReasonRemoteUserTerminated);
-            if (wasReady) {
+            if (m_everReady) {
                 m_connectWanted = false;
                 m_controller.Host().OnGuestDisconnect(m_slot);
             }
+            DropFromRemote(kReasonRemoteUserTerminated);
         }
         return;
     case kHidSetReport:
