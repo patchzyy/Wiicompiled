@@ -1265,7 +1265,7 @@ void DrawGraphicsSettings() {
                              [](const DelayChoice& choice) { return choice.ahead <= g_picturesAhead; });
     if (ImGui::BeginCombo("Delay", delayChoice->label)) {
         for (const auto& choice : kDelayChoices) {
-            const bool selected = choice.ahead == delayChoice->ahead;
+            const bool selected = choice.ahead == g_picturesAhead;
             if (ImGui::Selectable(choice.label, selected) && choice.ahead != g_picturesAhead) {
                 g_picturesAhead = choice.ahead;
                 aurora_set_frame_interpolation_ahead(static_cast<float>(g_picturesAhead) / 100.0f);
@@ -2079,6 +2079,7 @@ void InitializeRuntimeSettings() noexcept {
 #if defined(__APPLE__)
     aurora_set_metalfx_spatial(g_metalFxSpatialUpscaling);
 #endif
+    aurora_set_pane_handover(true);
     aurora_set_frame_interpolation_fps(g_frameRate);
     aurora_set_frame_interpolation_ahead(static_cast<float>(g_picturesAhead) / 100.0f);
     aurora_set_display_mode(static_cast<AuroraDisplayMode>(g_displayMode));

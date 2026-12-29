@@ -179,7 +179,7 @@ inline bool IsSupportedDisplayMode(std::string_view value) {
     return std::find(values.begin(), values.end(), value) != values.end();
 }
 
-// Pictures per second: 0 for the game's own 60, 1 for as many as the display shows, or a number of one's own.
+// 0 keeps the native rate and 1 follows the display.
 inline bool IsSupportedFrameInterpolationFps(uint32_t value) {
     return value <= 1 || (value > 60 && value <= 1000);
 }

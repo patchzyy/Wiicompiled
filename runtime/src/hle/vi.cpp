@@ -645,12 +645,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         timing.retracesElapsed = retracesElapsed;
         timing.slackMs = std::chrono::duration<float, std::milli>(paceDeadline - sequenceStart).count();
         aurora_report_producer_paced(!timing.missedRetrace);
-        // Stamp the sealed frame's presentation schedule: without interpolation Aurora presents the
-        // frame at a steady phase of this same VI timeline, and with it the interval says how long a
-        // step is. Anchor to the NEXT retrace boundary, not the period just produced, which has
-        // expired by seal time. Anchors must also be strictly monotonic: two frames sealed before
-        // lastRetrace advances would collide on one boundary and burst-present, so a colliding anchor
-        // steps onto the next grid point instead of repeating it.
+        // advance at least one tick even if two frames finish before the same retrace.
         uint64_t anchorNanos = baseNanos + intervalNanos;
         if (s_lastPresentAnchorNanos != 0 && anchorNanos <= s_lastPresentAnchorNanos) {
             anchorNanos = s_lastPresentAnchorNanos + intervalNanos;

@@ -1,9 +1,4 @@
-// gx_models.cpp - Tells the renderer which model a matrix belongs to
-//
-// Frame interpolation has to find every model again in the next frame, also among many that look alike. The game keeps two
-// copies of each and shows them in turns, and a copy has a place for its matrices per view and one more. So the address
-// of the matrices says which model it is, but only to somebody who knows these places. The game goes through all of its
-// models once per picture, to change from one copy to the other: that is where they are noted.
+// both buffered matrix arrays belong to the same model director.
 #include "gx_internal.h"
 #include "guest_function_imports.h"
 
@@ -29,8 +24,7 @@ constexpr uint32_t kMatrixSize = 0x30;
 // More than there are in any scene: what is left from the scenes before.
 constexpr size_t kMostPlaces = 16384;
 
-// Game thread only. When there are too many, they stay as the older ones until there are too many again: some of them
-// may have been noted for this picture.
+// keep one older generation when rotating the game-thread cache.
 std::unordered_map<uint32_t, uint32_t> g_modelAt;
 std::unordered_map<uint32_t, uint32_t> g_olderModelAt;
 

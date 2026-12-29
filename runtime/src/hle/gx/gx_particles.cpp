@@ -1,8 +1,4 @@
-// gx_particles.cpp - Tells the renderer which particle a quad belongs to
-//
-// The game calculates the corners of its particles itself, so nothing in a quad is the same in the next frame, and frame
-// interpolation could not find it again. But nw4r::ef hands its particles out one by one, each right before it is drawn,
-// through the four functions here, and a particle has a number that no other one gets while it exists.
+// tag each quad with the pool index and generation of the active particle.
 #include "gx_internal.h"
 #include "guest_function_imports.h"
 
