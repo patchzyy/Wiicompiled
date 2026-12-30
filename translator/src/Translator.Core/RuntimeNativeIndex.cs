@@ -152,7 +152,18 @@ public sealed record RuntimeNativeIndex(
 
         T[] Bound<T>(T[] entries, Func<T, string> name, Func<T, uint, T> at) => map is null
             ? []
-            : entries.SelectMany(entry => map.AddressesOf(name(entry)).Select(address => at(entry, address))).ToArray();
+            : entries.SelectMany(entry => BindingAddresses(map, name(entry)).Select(address => at(entry, address))).ToArray();
+    }
+
+    internal static IReadOnlyList<uint> BindingAddresses(FunctionMap map, string name)
+    {
+        // a guest safe open leaves a temporary file only the guest close knows how to publish.
+        if (name is "NANDSafeClose" or "NANDSafeCloseAsync" &&
+            map.AddressesOf("NANDPrivateSafeOpenAsync").Count == 0 &&
+            (map.AddressesOf("NANDSafeOpen").Count == 0 ||
+             name == "NANDSafeCloseAsync" && map.AddressesOf("nandSafeOpenAsync").Count != 0))
+            return [];
+        return map.AddressesOf(name);
     }
 }
 

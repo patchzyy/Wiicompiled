@@ -41,8 +41,31 @@ public static class FunctionSeeds
                    (first & 0xFFFF8000) == 0x94218000 || first == 0x7C0802A6; // stwu r1, mflr r0
         }
 
-        // some linkers materialize even nearby calls as lis + addi/ori + mtctr + bctrl.
-        // follow only complete register chains within a single executable section.
+        // several paths can select a callback and branch to the same mtctr + bctrl.
+        bool ReachesCtrCall(uint pc, int register, uint end)
+        {
+            for (var i = 0; i < 16 && pc < end && end - pc >= 8; i++)
+            {
+                var word = Word(pc);
+                if (PpcInstructionPatterns.TryGetMtspr(word, 9, out var source))
+                    return source == register && (Word(pc + 4) & ~1u) == 0x4E800420;
+                if (PpcControlFlow.TryDecodeRelativeBranchTarget(pc, word, out var target))
+                {
+                    if (target <= pc) return false;
+                    pc = target;
+                    continue;
+                }
+                // only conditional guards can fall through with the same register
+                if (word == 0 || PpcRegisterEffects.MayWriteGpr(word, register))
+                    return false;
+                if (PpcControlFlow.MayChangeControlFlow(word) &&
+                    ((word & 1) != 0 || !PpcDecoder.Decode(pc, word).IsConditionalBranch))
+                    return false;
+                pc += 4;
+            }
+            return false;
+        }
+
         IEnumerable<uint> ConstantCtrTargets()
         {
             foreach (var range in executableRanges)
@@ -50,18 +73,27 @@ public static class FunctionSeeds
                 var end = Math.Min(range.End, image.MemoryEnd);
                 for (var pc = Math.Max(range.Start, image.MemoryBase); pc < end && end - pc >= 16; pc += 4)
                 {
-                    if ((Word(pc + 12) & ~1u) != 0x4E800420 ||
-                        !PpcInstructionPatterns.TryGetMtspr(Word(pc + 8), 9, out var ctr) ||
-                        !PpcInstructionPatterns.TryGetLis(Word(pc), out var basis, out var high))
+                    if (!PpcInstructionPatterns.TryGetLis(Word(pc), out var basis, out var high))
                         continue;
 
-                    var low = Word(pc + 4);
-                    if (basis != 0 && PpcInstructionPatterns.TryGetAddi(low, out var dst, out var src, out var offset) &&
-                        src == basis && dst == ctr)
-                        yield return unchecked((high << 16) + (uint)offset);
-                    else if (PpcInstructionPatterns.TryGetOri(low, out src, out dst, out var bits) &&
-                             src == basis && dst == ctr)
-                        yield return (high << 16) | bits;
+                    for (var next = pc + 4; next - pc <= 16 && end - next >= 12; next += 4)
+                    {
+                        var low = Word(next);
+                        uint address;
+                        if (basis != 0 && PpcInstructionPatterns.TryGetAddi(low, out var dst, out var src, out var offset) &&
+                            src == basis)
+                            address = unchecked((high << 16) + (uint)offset);
+                        else if (PpcInstructionPatterns.TryGetOri(low, out src, out dst, out var bits) && src == basis)
+                            address = (high << 16) | bits;
+                        else
+                        {
+                            if (low == 0 || PpcControlFlow.MayChangeControlFlow(low) || PpcRegisterEffects.MayWriteGpr(low, basis))
+                                break;
+                            continue;
+                        }
+                        if (ReachesCtrCall(next + 4, dst, end)) yield return address;
+                        if (dst == basis) break;
+                    }
                 }
             }
         }

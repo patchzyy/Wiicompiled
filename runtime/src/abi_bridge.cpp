@@ -444,7 +444,7 @@ void TranslatedFunctionRegistry::Finalize() {
         last = name;
     }
     if (last) {
-        RT_LOG(RT_TAG_RUNTIME) << "MAP.txt does not have these symbols the runtime knows:" << missing << std::endl;
+        RT_LOG(RT_TAG_RUNTIME) << "Unbound runtime symbols:" << missing << std::endl;
     }
 }
 

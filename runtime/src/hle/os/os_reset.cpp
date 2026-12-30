@@ -7,6 +7,11 @@
 #include "system_bridge.h"
 #include "os_host_call.h"
 
+#include <SDL3/SDL_stdinc.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include <cstdlib>
 #include <cstdio>
 #include <cstdint>
@@ -15,6 +20,28 @@
 #include <thread>
 
 namespace {
+
+std::string PanicText(const std::string& text)
+{
+    const char* p = text.c_str();
+    while (*p) {
+        if (SDL_StepUTF8(&p, nullptr) != SDL_INVALID_UNICODE_CODEPOINT) continue;
+        // older guest diagnostics can contain shift-jis even on european discs.
+#ifdef _WIN32
+        std::wstring wide(text.size() + 1, 0);
+        if (!MultiByteToWideChar(932, 0, text.c_str(), -1, wide.data(), static_cast<int>(wide.size())))
+            return "<invalid guest text>";
+        char* converted = SDL_iconv_wchar_utf8(wide.c_str());
+#else
+        char* converted = SDL_iconv_string("UTF-8", "SHIFT-JIS", text.c_str(), text.size() + 1);
+#endif
+        if (!converted) return "<invalid guest text>";
+        std::string result(converted);
+        SDL_free(converted);
+        return result;
+    }
+    return text;
+}
 
 static std::string ReadGuestStringSafe(uint32_t addr)
 {
@@ -69,16 +96,16 @@ extern "C" void OS__Panic_HLE(CpuContext* ctx)
     const int line = ctx ? static_cast<int>(ctx->gpr[4]) : 0;
     const uint32_t fmt_ptr = ctx ? ctx->gpr[5] : 0;
 
-    const std::string file = ReadGuestStringSafe(file_ptr);
-    const std::string fmt = ReadGuestStringSafe(fmt_ptr);
+    const std::string file = PanicText(ReadGuestStringSafe(file_ptr));
+    const std::string message = PanicText(FormatGuestPanic(ctx, ReadGuestStringSafe(fmt_ptr)));
 
     std::fprintf(stderr, "\n\n");
     std::fprintf(stderr, "========================================\n");
     RT_LOGF(RT_TAG_OS, "OS::Panic called!\n");
     std::fprintf(stderr, "========================================\n");
     RT_LOGF(RT_TAG_OS, "Location: %s:%d\n", file.empty() ? "<null>" : file.c_str(), line);
-    if (!fmt.empty()) {
-        RT_LOGF(RT_TAG_OS, "Message: %s\n", fmt.c_str());
+    if (!message.empty()) {
+        RT_LOGF(RT_TAG_OS, "Message: %s\n", message.c_str());
     }
     std::fprintf(stderr, "========================================\n");
     std::fflush(stderr);
@@ -108,9 +135,9 @@ extern "C" void OS__Panic_HLE(CpuContext* ctx)
         details += ":";
         details += std::to_string(line);
     }
-    if (!fmt.empty()) {
+    if (!message.empty()) {
         details += "\n\n";
-        details += fmt;
+        details += message;
     }
     RuntimeCrash::WriteCrashArtifacts("panic", details);
     SetRuntimeExitCode(EXIT_FAILURE);

@@ -3,6 +3,7 @@
 #include "gx_interrupts.h"
 #include "gx_vtx_shadow.h"
 #include "runtime_log.h"
+#include <dolphin/gx/GXAurora.h>
 
 #include <cstdio>
 
@@ -34,6 +35,9 @@ extern "C" uint32_t GX__Init(uint32_t fifoBase, uint32_t fifoSize)
     constexpr uint32_t kGXDataSize = 0x600u;
 
     GXInit(GuestToHostPtr(fifoBase, fifoSize), fifoSize);
+    AuroraGXSetTextureResolver([](uint32_t address, uint32_t bytes) -> const void* {
+        return GuestToHostPtr(address, bytes);
+    });
     g_hleGxState.ResetForInit();
     for (uint32_t attr = GX_VA_POS; attr <= GX_LIGHT_ARRAY; ++attr) {
         GX__SetArray(attr, kGXDataAddr, 0);
@@ -229,8 +233,8 @@ extern "C" void GX__BeginDisplayList(uint32_t la, uint32_t s) {
         Memory::Write8(gd + 0x5F8u, 1u);
         // Mirror the guest fifo-object fields the FIFO write path consumes so
         // HleFifoWrite never has to read them back out of guest memory.
-        BeginDisplayListRecording(la, s);
         GXFlush();
+        BeginDisplayListRecording(la, s);
         GX__GetCPUFifo(GUEST_ADDRESS(GX::sDisplayListOldCpuFifo));
         GX__SetCPUFifo(GUEST_ADDRESS(GX::sDisplayListFifo));
     } catch (...) {}

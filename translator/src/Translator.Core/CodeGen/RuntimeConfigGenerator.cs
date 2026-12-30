@@ -36,8 +36,8 @@ public static class RuntimeConfigGenerator
     }
 
     /// <summary>
-    /// Writes guest_symbols.inc and returns the names <paramref name="map"/> does not have. Those get
-    /// addresses no game uses, so natives bound to them stay out and reading them as data is caught.
+    /// writes guest_symbols.inc and returns unbound names. their reserved addresses keep native
+    /// overrides out and trap reads of missing data.
     /// </summary>
     public static IReadOnlyList<string> WriteGuestSymbols(string path, RuntimeNativeIndex index, FunctionMap? map)
     {
@@ -47,7 +47,7 @@ public static class RuntimeConfigGenerator
         var copies = new StringBuilder();
         foreach (var name in index.GuestNames)
         {
-            var addresses = map?.AddressesOf(name) ?? [];
+            var addresses = map is null ? [] : RuntimeNativeIndex.BindingAddresses(map, name);
             if (addresses.Count > 1 && !hooked.Contains(name))
             {
                 throw new InvalidDataException(

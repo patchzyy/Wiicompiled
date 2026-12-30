@@ -4164,7 +4164,7 @@ void WriteRuntimeConfig(DolFile dol)
     var missing = RuntimeConfigGenerator.WriteGuestSymbols(
         Path.Combine(Path.GetDirectoryName(configPath)!, "guest_symbols.inc"), runtimeNativeIndex.Value, functionMap);
     if (missing.Count > 0)
-        Console.WriteLine($"[translator] Runtime symbols this game's map does not have ({missing.Count}): {string.Join(", ", missing)}");
+        Console.WriteLine($"[translator] Unbound runtime symbols ({missing.Count}): {string.Join(", ", missing)}");
 }
 
 DolFile LoadDol()

@@ -14,6 +14,13 @@
 #include "../src/hle/gx/gx_texture.cpp"
 #include "gx_texture_binding_support/runtime_seams.h"
 
+GxDisplayListState g_dlRecordState{};
+static std::vector<uint8_t> recordedBytes;
+
+void WriteDisplayListData(uint32_t value, uint32_t size) {
+    while (size) recordedBytes.push_back(static_cast<uint8_t>(value >> (8 * --size)));
+}
+
 namespace {
 constexpr uint32_t kObject = 0x80001000;
 constexpr uint32_t kOtherObject = kObject + 32;
@@ -624,6 +631,36 @@ TEST_F(RuntimeTextureBindingTest, InvalidPaletteRewriteDoesNotLoadStaleData) {
     Memory::Write32(kObject + 4, 0x64020000u);
     GX__LoadTlut(kObject, 0);
     EXPECT_TRUE(capture_fifo().empty());
+}
+
+TEST_F(RuntimeTextureBindingTest, RecordedPaletteRestoresAddressSizeAndFormat) {
+    AuroraGXSetTextureResolver([](uint32_t address, uint32_t size) -> const void* {
+        return GuestToHostPtr(address, size);
+    });
+    GX__InitTlutObj(kObject, kPixels, GX_TL_RGB565, 256);
+    recordedBytes.clear();
+    g_dlRecordState.active = true;
+    AuroraGXBeginRegisterList(WriteDisplayListData);
+    GX__LoadTlut(kObject, 0);
+    AuroraGXRecordTexture(0, 0, 0, 0, 0, Memory::Read32(kObject));
+    AuroraGXEndRegisterList(GX_TRUE);
+    g_dlRecordState.active = false;
+    EXPECT_TRUE(capture_fifo().empty());
+
+    GX__InitTlutObj(kOtherObject, kOtherPixels, GX_TL_IA8, 16);
+    GX__LoadTlut(kOtherObject, 0);
+    const auto live = capture_fifo();
+    for (int i = 0; i < 2; ++i) {
+        decode_fifo(live);
+        const auto& palette = gxState().loadedTluts[0];
+        EXPECT_EQ(palette.numEntries, 16);
+        EXPECT_EQ(palette.format, GX_TL_IA8);
+        decode_fifo(recordedBytes);
+        EXPECT_EQ(palette.data, GuestToHostPtr(kPixels, 512));
+        EXPECT_EQ(palette.numEntries, 256);
+        EXPECT_EQ(palette.format, GX_TL_RGB565);
+    }
+    AuroraGXSetTextureResolver(nullptr);
 }
 
 TEST_F(RuntimeTextureBindingTest, PaletteFormatsAlwaysKeepFullPathAcrossTlutChanges) {

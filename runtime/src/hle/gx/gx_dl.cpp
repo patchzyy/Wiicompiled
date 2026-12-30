@@ -1248,6 +1248,7 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
             GxVtxShadow::g_tracker.Invalidate();
         }
         GxDisplayListScanCache::DisplayListBytes bytes{guestList, nbytes};
+        g_listMayHaveBoundTextures = true;
         const bool allowScanCache = bytes.CanCache();
         const uint64_t writeGeneration = allowScanCache
                                              ? GxGuestWrite::GenerationForRange(listAddr, nbytes)

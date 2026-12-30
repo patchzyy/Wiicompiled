@@ -30,6 +30,12 @@ void Check(const std::string& format, const std::string& expected,
 
 void TestCountStores() {
     memory.fill(0xa5);
+    size_t count = 0;
+    const auto text = RuntimeHle::FormatGuestPrintf(
+        "assertion \"%s\" failed%n", count, [] { return base; }, {}, {},
+        [](uint32_t) { return "size < limit"; }, false);
+    Require(text == "assertion \"size < limit\" failed", "missing assertion argument");
+    Require(BigEndian::Read32(memory.data()) == 0xa5a5a5a5, "diagnostic changed guest memory");
     Check("ab%hhn%%%hn%llnX%jn%ln%u", "ab%X7",
           {base, base + 4, base + 8, base + 16, base + 24, 7});
     Require(BigEndian::Read32(memory.data()) == 0xa5a5a5a5, "hhn changed memory");

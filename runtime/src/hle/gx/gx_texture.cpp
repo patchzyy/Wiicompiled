@@ -2,6 +2,7 @@
 #include "gx_internal.h"
 #include "isa/big_endian.h"
 #include "runtime_log.h"
+#include <dolphin/gx/GXAurora.h>
 
 // Aurora's source layout supplies the identity carried by GXLoadTexObj.
 #include <../lib/gfx/texture.hpp>
@@ -489,6 +490,7 @@ static void BindHostTexObj(uint32_t oa, uint32_t tid, GXTexObj* obj, const TexOb
     binding.dataAddr = CanonicalizeGxMainRamAddress(meta.dataAddr);
     binding.texObjId = hostObj.texObjId;
     binding.texDataVersion = hostObj.texDataVersion;
+    if (std::exchange(g_listMayHaveBoundTextures, false)) g_boundTexMaps = {};
     if (forceBind || !GxTextureBindingContract::SameBinding(g_boundTexMaps[tid], binding)) {
         GXLoadTexObj(obj, (GXTexMapID)tid);
         g_boundTexMaps[tid] = binding;
@@ -697,10 +699,17 @@ static uint32_t DefaultTlutRegion(uint32_t gxData, uint32_t slot) {
 
 static void LoadTexObj(uint32_t oa, uint32_t region, uint32_t tid) {
     std::optional<TexObjBytes> bytes;
+    uint32_t tlut = UINT32_MAX;
     const uint32_t bank = (tid & 3u) | ((tid & 4u) << 3);
     if (oa != 0 && tid < g_boundTexMaps.size()) {
         try {
             bytes = CaptureTexObjBytes(oa);
+            if (IsDisplayListActive() && !((*bytes)[0x1f] & 2)) {
+                tlut = BigEndian::Read32(bytes->data() + 0x18);
+                const auto gd = Memory::Read32(kGXDataPtrAddr);
+                const auto desc = gd ? DefaultTlutRegion(gd, tlut) : 0;
+                if (desc && Memory::Read32(desc) >> 24 == 0x65) tlut = Memory::Read32(desc + 4);
+            }
             // the sdk overwrites the register ids. keep the worker's sampler key independent of the map.
             constexpr uint8_t ids[] = {0x80, 0x84, 0x88, 0x94};
             for (uint32_t i = 0; i < std::size(ids); ++i) {
@@ -715,14 +724,21 @@ static void LoadTexObj(uint32_t oa, uint32_t region, uint32_t tid) {
         } catch (...) {
         }
     }
-    GxWorker::Run([oa, tid, bytes] {
-        if (bytes) {
-            TexObjSnapshotScope snapshot(oa, *bytes);
-            LoadTexObjImpl(oa, tid);
-        } else {
-            LoadTexObjImpl(oa, tid);
-        }
-    });
+    if (IsDisplayListActive()) {
+        if (!bytes) return;
+        const auto* data = bytes->data();
+        AuroraGXRecordTexture(tid, BigEndian::Read32(data), BigEndian::Read32(data + 4),
+                              BigEndian::Read32(data + 8), BigEndian::Read32(data + 12), tlut);
+    } else {
+        GxWorker::Run([oa, tid, bytes] {
+            if (bytes) {
+                TexObjSnapshotScope snapshot(oa, *bytes);
+                LoadTexObjImpl(oa, tid);
+            } else {
+                LoadTexObjImpl(oa, tid);
+            }
+        });
+    }
     try {
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
         if (gd) {
@@ -841,7 +857,17 @@ extern "C" void GX__LoadTlut(uint32_t object, uint32_t slot) {
             .format = (control >> 10) & 3u,
             .dirty = false,
         };
-        GxWorker::Run([object, slot, palette] { LoadTlutImpl(object, slot, palette); });
+        if (IsDisplayListActive()) {
+            const uint32_t lines = (palette.entries + 15u) / 16u;
+            if (lines && lines <= 1024) {
+                WriteDisplayListData(GX_CMD_LOAD_BP_REG, 1);
+                WriteDisplayListData(source, 4);
+                WriteDisplayListData(GX_CMD_LOAD_BP_REG, 1);
+                WriteDisplayListData(0x65000000u | (lines << 10) | region, 4);
+            }
+        } else {
+            GxWorker::Run([object, slot, palette] { LoadTlutImpl(object, slot, palette); });
+        }
         const uint32_t gxData = Memory::Read32(kGXDataPtrAddr);
         if (gxData) {
             Memory::Write16(gxData + 2, 0);

@@ -90,6 +90,52 @@ public class SdaAndGeneratorTests
         }
     }
 
+    [Theory]
+    [InlineData("NANDOpenAsync", false)]
+    [InlineData("nandSafeOpenAsync", false)]
+    [InlineData("NANDPrivateSafeOpenAsync", true)]
+    [InlineData("NANDSafeOpen", true)]
+    public void SafeCloseUsesTheSameSaveProtocolAsOpen(string open, bool native)
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            File.WriteAllText(Path.Combine(root.FullName, "fixture.cpp"), """
+                REGISTER_NATIVE_FUNCTION(NANDSafeCloseAsync, CloseAsync);
+                REGISTER_NATIVE_FUNCTION(NANDSafeClose, Close);
+                REGISTER_NATIVE_FUNCTION(NANDCloseAsync, PlainClose);
+                REGISTER_NATIVE_FUNCTION(NANDPrivateSafeOpenAsync, PrivateOpen);
+                REGISTER_NATIVE_FUNCTION(NANDSafeOpen, SafeOpen);
+                """);
+            var index = RuntimeNativeIndexBuilder.Build(root.FullName);
+            var map = FunctionMap.Parse([$"80001000 {open}", "80002000 NANDSafeCloseAsync",
+                "80003000 NANDSafeClose", "80004000 NANDCloseAsync"], "test-map");
+            var registrations = index.Bind(map).Registrations;
+            var output = Path.Combine(root.FullName, "guest_symbols.inc");
+            RuntimeConfigGenerator.WriteGuestSymbols(output, index, map);
+            var text = File.ReadAllText(output);
+            foreach (var address in new uint[] { 0x80002000, 0x80003000 })
+            {
+                Assert.Equal(native, registrations.Any(r => r.Address == address));
+                Assert.Equal(native, text.Contains($"0x{address:X8}u"));
+            }
+            if (open == "NANDSafeOpen")
+            {
+                var mixed = FunctionMap.Parse(["80001000 NANDSafeOpen", "80002000 NANDSafeCloseAsync",
+                    "80003000 NANDSafeClose", "80005000 nandSafeOpenAsync"], "mixed-map");
+                var bindings = index.Bind(mixed).Registrations;
+                Assert.DoesNotContain(bindings, r => r.Address == 0x80002000);
+                Assert.Contains(bindings, r => r.Address == 0x80003000);
+            }
+            Assert.Contains(registrations, r => r.Address == 0x80004000);
+            Assert.Contains("GUEST_SYMBOL(NANDCloseAsync, 0x80004000u)", text);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void WriteGuestSymbolsIncludesKnownDataHookCopiesAndDistinctMissingAddresses()
     {

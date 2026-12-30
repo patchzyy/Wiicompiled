@@ -17,6 +17,7 @@ std::string FormatGuestPrintf(const std::string& format,
                               const PrintfNext32& next32,
                               const PrintfNext64& next64,
                               const PrintfNextDouble& nextDouble,
-                              const PrintfReadString& readString);
+                              const PrintfReadString& readString,
+                              bool allowCountStores = true);
 
 } // namespace RuntimeHle

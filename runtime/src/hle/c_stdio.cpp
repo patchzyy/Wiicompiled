@@ -74,7 +74,8 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
                                           const PrintfNext32& next32,
                                           const PrintfNext64& next64,
                                           const PrintfNextDouble& nextDouble,
-                                          const PrintfReadString& readString)
+                                          const PrintfReadString& readString,
+                                          bool allowCountStores)
 {
     std::ostringstream out;
     outChars = 0;
@@ -308,7 +309,7 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
             case 'n': {
                 uint32_t ptr = next32();
                 // msl consumes the hhn pointer without storing anything.
-                if (!ptr || length == "hh") break;
+                if (!allowCountStores || !ptr || length == "hh") break;
                 if (length == "h") {
                     Memory::Write16(ptr, static_cast<uint16_t>(outChars));
                 } else if (wideInteger) {

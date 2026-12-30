@@ -310,8 +310,6 @@ struct GxDisplayListState {
     bool overflow = false;
     bool descDirty = false;
     uint8_t dirtyFormats = 0;
-    bool cullDirty = false;
-    std::optional<GXCullMode> cullMode;
     GXAttrType vtxDesc[26]{};
     bool nbtSelected = false;
     VtxAttrFmt vtxAttrFmt[8][26]{};
@@ -443,6 +441,8 @@ extern HleGxState g_hleGxState;
 // compare to aurora; the only consumer is GxStream::EnsureDefaultGxAlphaCompare.
 extern bool g_alphaCompareValid;
 extern std::array<BoundTexInfo, 8> g_boundTexMaps;
+// lists can replace the active maps without going through the host texture cache
+inline bool g_listMayHaveBoundTextures = false;
 extern TexCopyState g_texCopyState;
 
 extern std::mutex g_texObjMutex;

@@ -90,13 +90,8 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetZTexture, GX__SetZTexture, (uint32_t op, uint32_t 
 // ============================================================================
 
 extern "C" void GX__SetCullMode(uint32_t m) {
-    if (IsDisplayListActive()) {
-        g_dlRecordState.cullMode = static_cast<GXCullMode>(m & 3u);
-        g_dlRecordState.cullDirty = true;
-        return;
-    }
     GX_DEFER_CALL(GX__SetCullMode, m);
-    GXSetCullMode(static_cast<GXCullMode>(m));
+    GXSetCullMode(static_cast<GXCullMode>(m & 3u));
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetCullMode, GX__SetCullMode, (uint32_t m), (m));
 

@@ -96,7 +96,9 @@ public static class SdkMatcher
                     locate.Add(pc);
                 if (words[i] != 0 && possible.Contains(pc) && lengths.Length != 0)
                 {
-                    var size = Math.Min(end - i, lengths[^1]);
+                    // a standalone blr can also finish the preceding function
+                    var limit = end < words.Length && PpcControlFlow.IsReturn(words[end]) ? end + 1 : end;
+                    var size = Math.Min(limit - i, lengths[^1]);
                     var code = new SignatureCode(words.AsSpan(i, size), pc, layout);
                     foreach (var length in lengths)
                     {

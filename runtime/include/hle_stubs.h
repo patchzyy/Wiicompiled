@@ -7,6 +7,7 @@
 #include <string>
 
 extern thread_local std::string g_layoutPanicControl;
+std::string FormatGuestPanic(CpuContext* cpu, const std::string& format);
 
 // VI Utils
 void VI_HLE_ForceRetrace(CpuContext* ctx);

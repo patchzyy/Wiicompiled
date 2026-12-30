@@ -118,6 +118,27 @@ public class FunctionTranslatorCoverageTests
             FunctionSeeds.Collect(image, entry, null, text, []));
     }
 
+    [Theory]
+    [InlineData(0x38A0000E, 0x48000014, true)]
+    [InlineData(0x3980000E, 0x48000014, false)]
+    [InlineData(0x48000011, 0x48000014, false)]
+    [InlineData(0x38A0000E, 0x48000015, false)]
+    [InlineData(0x38A0000E, 0x48000100, false)]
+    [InlineData(0x38A0000E, 0x4E800020, false)]
+    public void SeedsFollowSelectedCallbacksToASharedCtrCall(uint between, uint branch, bool found)
+    {
+        const uint entry = 0x80000000;
+        var image = TranslatorCppTestHarness.CreateImage(
+            (entry, 0x3D808000), (entry + 4, between), (entry + 8, 0x398C0080), (entry + 12, branch),
+            (entry + 16, 0x3D808000), (entry + 20, 0x38A00001), (entry + 24, 0x618C0090), (entry + 28, 0x60000000),
+            (entry + 32, 0x8004007C), (entry + 36, 0x2C0C0000), (entry + 40, 0x4182000C),
+            (entry + 44, 0x7D8903A6), (entry + 48, 0x4E800421), (entry + 52, 0x4E800020),
+            (entry + 128, 0x4E800020), (entry + 144, 0x4E800020));
+        var seeds = FunctionSeeds.Collect(image, entry, null, [new(entry, entry + 148)], []);
+        Assert.Equal(found, seeds.Contains(entry + 128));
+        Assert.Contains(entry + 144, seeds);
+    }
+
     [Fact]
     public void DiscoveryAcceptsLargeStraightLineFunction()
     {

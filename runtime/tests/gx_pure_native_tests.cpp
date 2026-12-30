@@ -220,6 +220,37 @@ TEST_F(GxPureNativeTest, ArrayStrideIsOneByteAndZeroKeepsTheBase) {
     }
 }
 
+TEST_F(GxPureNativeTest, MaterialListKeepsTextureAndChannelStateUntilReplay) {
+    GxWorker::InlineScope scope;
+    constexpr uint32_t object = kMatrix + 512;
+    constexpr uint32_t image = kMatrix + 1024;
+    WriteGuestTexObj(object, image, 32, 16, GX_TF_CMPR, GX_CLAMP, GX_REPEAT, false, false, 0);
+    Memory::Write32(object + 32, 0x12345678);
+    flush_and_capture();
+    BeginDisplayListRecording(kMatrix, 512);
+    GX__LoadTexObj(object, GX_TEXMAP5);
+    GX__SetChanMatColor(GX_COLOR0A0, object + 32);
+    GX__SetNumTevStages(2);
+    GX__SetTevOrder(0, GX_TEXCOORD0, GX_TEXMAP5, GX_COLOR0A0);
+    GX__SetTevOp(0, GX_MODULATE);
+    EndDisplayListRecording();
+    ASSERT_FALSE(g_dlRecordState.overflow);
+    EXPECT_TRUE(capture_fifo().empty());
+    const auto* list = TextureBindingTest::Pointer(kMatrix, 512);
+    EXPECT_EQ(list[0], GX_CMD_LOAD_BP_REG);
+    EXPECT_EQ(list[1], 0xa1);
+    EXPECT_EQ(GxStream::ReadBE32(list + 26), 0xb5000000u | ((image & 0x1fffffffu) >> 5));
+    EXPECT_EQ(list[30], 0x10);
+    EXPECT_EQ(GxStream::ReadBE32(list + 35), 0x12345678u);
+    Memory::Write32(object + 12, 0);
+    GXCallDisplayList(list, g_dlRecordState.count);
+    decode_fifo(capture_fifo());
+    EXPECT_EQ(gxState().numTevStages, 2u);
+    EXPECT_EQ(gxState().loadedTextures[5].width(), 32u);
+    EXPECT_EQ(gxState().loadedTextures[5].height(), 16u);
+    EXPECT_EQ(gxState().loadedTextures[5].format(), GX_TF_CMPR);
+}
+
 TEST_F(GxPureNativeTest, CullOnlyListRecordsTheLastModeAndPreservesTevStages) {
     GxWorker::InlineScope scope;
     GXSetNumTevStages(4);
@@ -274,14 +305,14 @@ TEST_F(GxPureNativeTest, RecordedCullModeFollowsContextSaveAcrossLaterStateChang
 TEST_F(GxPureNativeTest, RecordedCullModeDoesNotLeakIntoLiveFlushes) {
     GxWorker::InlineScope scope;
     GXSetCullMode(GX_CULL_FRONT);
-    flush_and_capture();
+    decode_fifo(flush_and_capture());
     BeginDisplayListRecording(kMatrix, 32);
     GX__SetCullMode(GX_CULL_BACK);
     GX__Begin_HLE(GX_TRIANGLES, GX_VTXFMT0, 0);
     GX__SetNumTevStages(3);
     GXFlush();
     EndDisplayListRecording();
-    decode_fifo(capture_fifo());
+    EXPECT_TRUE(capture_fifo().empty());
     EXPECT_EQ(gxState().cullMode, GX_CULL_FRONT);
 }
 

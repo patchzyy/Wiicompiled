@@ -267,6 +267,7 @@
 {"Name":"GXPokeDither","Length":5,"Hash":"7dcf357d85e8c70307c33d10fd4f0818","Calls":{},"Data":{"0":"__peReg"},"Pointers":{}}
 {"Name":"GXPokeDstAlpha","Length":6,"Hash":"b912d6d8b35487805614e35f5d8576e3","Calls":{},"Data":{"0":"__peReg"},"Pointers":{}}
 {"Name":"GXPokeZMode","Length":7,"Hash":"8a6aec17be69357076b518b984e56e03","Calls":{},"Data":{"0":"__peReg"},"Pointers":{}}
+{"Name":"GXReadBoundingBox","Length":13,"Hash":"c63ab6116c8e09b16d695ab159831ff6","Calls":{},"Data":{"0":"__peReg","3":"__peReg","6":"__peReg","9":"__peReg"},"Pointers":{}}
 {"Name":"GXResetWriteGatherPipe","Length":13,"Hash":"f7882e305876568221e6db7a97fe6988","Calls":{"3":"PPCMfwpar","8":"PPCMtwpar"},"Data":{},"Pointers":{},"Context":"f0aba4fb1ff97d4f60b216a7aa6f73ea"}
 {"Name":"GXSetAlphaCompare","Length":14,"Hash":"0a65254be82e5b3e40c2ff2c73346b9a","Calls":{},"Data":{"5":"__GXData"},"Pointers":{"5":"GX::sData"},"Context":"26059e81da0a5f19ab45204719ac21b5"}
 {"Name":"GXSetAlphaUpdate","Length":11,"Hash":"1458fa80bc11b6444f611d74685ba357","Calls":{},"Data":{"0":"__GXData"},"Pointers":{"0":"GX::sData"},"Context":"909cbbc492f77820a5bd9e771b5510fc"}

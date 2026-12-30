@@ -88,6 +88,28 @@ static std::string ReadGuestStringForReport(uint32_t guestAddr)
     return std::string(s);
 }
 
+static std::string FormatOsMessage(OsReportVarArgState state, const std::string& fmt, bool allowCountStores)
+{
+    size_t renderedLen = 0;
+    return RuntimeHle::FormatGuestPrintf(
+        fmt,
+        renderedLen,
+        [&state]() { return NextOsReportU32(state); },
+        [&state]() { return NextOsReportU64(state); },
+        [&state]() { return NextOsReportDouble(state); },
+        ReadGuestStringForReport, allowCountStores);
+}
+
+std::string FormatGuestPanic(CpuContext* cpu, const std::string& format)
+{
+    // panic has file and line before the format, so varargs start at r6.
+    try {
+        return FormatOsMessage({cpu, 2}, format, false);
+    } catch (const Memory::AccessViolation&) {
+        return format;
+    }
+}
+
 static void HLE_LogOSReport(CpuContext* cpu, const char* fmt)
 {
     if (!fmt) {
@@ -95,15 +117,7 @@ static void HLE_LogOSReport(CpuContext* cpu, const char* fmt)
         return;
     }
 
-    OsReportVarArgState state{cpu};
-    size_t renderedLen = 0;
-    std::string buffer = RuntimeHle::FormatGuestPrintf(
-        fmt,
-        renderedLen,
-        [&state]() { return NextOsReportU32(state); },
-        [&state]() { return NextOsReportU64(state); },
-        [&state]() { return NextOsReportDouble(state); },
-        [](uint32_t address) { return ReadGuestStringForReport(address); });
+    std::string buffer = FormatOsMessage({cpu}, fmt, true);
 
     if (buffer.find("LinkList.h:573 Panic:") != std::string::npos)
         g_layoutPanicControl = SystemBridge::LayoutPanicControl(cpu);

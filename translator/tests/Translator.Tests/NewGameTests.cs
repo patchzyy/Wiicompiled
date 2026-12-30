@@ -184,6 +184,26 @@ public sealed class NewGameTests
     }
 
     [Fact]
+    public void ACalledReturnCanStillEndASignature()
+    {
+        static DolFile Program(uint call) => SyntheticDolFactory.Create(0x80004000, sections:
+        [
+            SyntheticDolFactory.Text(0, 0x80004000,
+                0x3C208001, 0x3C408002, 0x3DA08003, 0x4E800020,
+                0x38600001, 0x38800002, 0x38A00003, 0x38C00004, 0x4E800020,
+                call, 0x4E800020)
+        ]);
+        var map = FunctionMap.Parse(["80004010 setter", "80004024 other"], "source");
+        var signatures = SdkSignature.Generate(Program(0x60000000), map, ["setter"], []);
+        var shared = FunctionMap.Parse(SdkMatcher.CreateMap(Program(0x4BFFFFFD), signatures), "target");
+        Assert.Equal("setter", shared.NameOf(0x80004010));
+        Assert.Contains(0x80004020u, shared.Addresses);
+
+        var split = FunctionMap.Parse(SdkMatcher.CreateMap(Program(0x4BFFFFF9), signatures), "target");
+        Assert.Empty(split.AddressesOf("setter"));
+    }
+
+    [Fact]
     public void AContradictoryCallerCannotDisplaceAMatchedCallee()
     {
         var map = FunctionMap.Parse(["80004010 caller", "80004034 0x80004034", "80004044 leaf"], "source");

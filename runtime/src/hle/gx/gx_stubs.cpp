@@ -165,6 +165,19 @@ extern "C" void GX__ClearBoundingBox() {
 }
 PPC_NATIVE_OVERRIDE_VOID(GXClearBoundingBox, GX__ClearBoundingBox, (), ());
 
+extern "C" void GX__ReadBoundingBox(uint32_t left, uint32_t top, uint32_t right, uint32_t bottom) {
+    GX_SYNC_INLINE();
+    uint16_t l, t, r, b;
+    GXReadBoundingBox(&l, &r, &t, &b);
+    if (left) Memory::Write16(left, l);
+    if (top) Memory::Write16(top, t);
+    if (right) Memory::Write16(right, r);
+    if (bottom) Memory::Write16(bottom, b);
+}
+PPC_NATIVE_OVERRIDE_VOID(GXReadBoundingBox, GX__ReadBoundingBox,
+                         (uint32_t left, uint32_t top, uint32_t right, uint32_t bottom),
+                         (left, top, right, bottom));
+
 // ============================================================================
 // FIFO/State Management - No-ops
 // ============================================================================
