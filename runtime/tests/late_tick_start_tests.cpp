@@ -127,6 +127,23 @@ void RetraceCopies() {
     }
     Check(!copies.Copy(1, false), "a partial copy must wait");
     flip(1);
+    for (const bool clear : {true, false}) {
+        copies = {};
+        copies.Copy(3, clear);
+        if (!clear) copies.Copy(3, clear);
+        // from before these were tracked
+        flip(2);
+        for (unsigned i = 1; i < 16; ++i) {
+            // the game also flushes other settings outside the retrace
+            copies.Flush(false);
+            Check(copies.Copy(1 + (i + 2) % 3, clear) == (i >= 6), "learn three buffers with a copy still waiting");
+            if (i == 9) flip(copies.current);
+            flip(1 + (i + 1) % 3);
+        }
+        auto other = copies;
+        Check(copies.Copy(1, clear) && !copies.Copy(4, clear), "only two copies can wait for a flip");
+        Check(!other.Copy(1, !clear), "a copy of another kind must wait");
+    }
     for (unsigned i = 0; i < 12; ++i) {
         Check(!copies.Copy(1, true), "first copy must wait");
         Check(!copies.Copy(2, true), "multiple writes before a flip");

@@ -82,36 +82,48 @@ private:
 
 // some games copy at the start of a draw, then flip that buffer in the
 // retrace callback after drawing the next picture. track confirmed flips.
+// with three buffers one more copy can wait for its flip.
 struct ViRetraceCopies {
+    uint32_t older = 0;
     uint32_t previous = 0;
     uint32_t current = 0;
     uint32_t pending = 0;
+    uint32_t next = 0;
     unsigned streak = 0;
     bool selected = false;
     bool flushed = false;
     bool held = false;
     bool previousHeld = false;
+    bool clears = true; // a copy that suddenly leaves the efb alone may not be the whole picture
 
     bool Copy(uint32_t address, bool clear) {
-        if (pending || !address || !clear || address == current) {
-            *this = {};
+        if (next || !address || clear != clears || address == current || address == pending) {
+            clears = clear;
+            Reset();
             return false;
         }
-        pending = address;
-        return streak >= 3 && address == previous;
+        (pending ? next : pending) = address;
+        return streak >= 3 && Known(address);
     }
 
     void Select(uint32_t address, bool retracing) {
+        // no new picture yet
+        if (retracing && !selected && address == current) return;
+        // a copy from before these were tracked
+        if (retracing && !current && pending && address != pending && address != next) {
+            current = address;
+            return;
+        }
         if (!retracing || !pending || address != pending) {
-            *this = {};
+            Reset();
             return;
         }
         selected = true;
     }
 
     void Flush(bool retracing) {
-        if (!retracing) *this = {};
-        else flushed = selected;
+        if (retracing) flushed = selected;
+        else if (selected) Reset();
     }
 
     void Latch(uint32_t address) {
@@ -120,17 +132,22 @@ struct ViRetraceCopies {
             return;
         }
         if (!flushed || pending != address) {
-            *this = {};
+            Reset();
             return;
         }
-        if (address != previous || (held && previousHeld)) streak = 0;
+        if (!Known(address) || (held && previousHeld)) streak = 0;
         else if (streak < 3) ++streak;
         previousHeld = held;
+        older = previous;
         previous = current;
         current = address;
-        pending = 0;
+        pending = next;
+        next = 0;
         selected = flushed = held = false;
     }
+
+    bool Known(uint32_t address) const { return address == previous || address == older; }
+    void Reset() { *this = {.clears = clears}; }
 };
 
 // gx can overwrite the back buffer several times before vi selects it for display.
