@@ -111,6 +111,36 @@ if ! "$cc_bin" -x objective-c -fsyntax-only -isysroot "$macos_sysroot" -arch "$m
 fi
 rm -rf "$objc_probe_dir"
 
+# Building locally relies on C++20 features (std::bit_cast, std::ranges, P0634R3 implicit typename)
+# used by Aurora and Dawn. Apple Clang 14 on macOS 12 lacks them, so fail before compiling.
+cxx_probe_dir=$(mktemp -d)
+cat > "$cxx_probe_dir/probe.cpp" <<'EOF'
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <ranges>
+template <typename T>
+struct Dependent { using type = T; };
+template <typename T>
+Dependent<T>::type implicit_typename_probe(T v) { return v; }
+int main() {
+    std::array<int, 2> values{2, 1};
+    std::ranges::sort(values);
+    auto it = std::ranges::find(values, 1);
+    auto view = values | std::views::all;
+    (void)view;
+    return std::bit_cast<std::uint32_t>(implicit_typename_probe(static_cast<float>(*it))) != 0 ? 0 : 1;
+}
+EOF
+if ! "$cxx_bin" -std=c++20 -fsyntax-only -isysroot "$macos_sysroot" -arch "$macos_arch" \
+        "$cxx_probe_dir/probe.cpp" > "$cxx_probe_dir/error" 2>&1; then
+    cat "$cxx_probe_dir/error" >&2
+    rm -rf "$cxx_probe_dir"
+    fail 'Your Apple Clang / Xcode Command Line Tools lack C++20 features required to build WiiCompiled locally (macOS 14+ with Xcode Command Line Tools 15+ is required).'
+fi
+rm -rf "$cxx_probe_dir"
+
 assets="$workspace/Assets"; generated="$workspace/generated"
 functions="$generated/functions"; metadata="$generated/base_translation_output.json"; manifest_dir="$workspace/build/base"
 manifest="$manifest_dir/mkwii_base_manifest.json"; shards="$generated/build_shards"
