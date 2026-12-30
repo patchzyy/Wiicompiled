@@ -136,6 +136,16 @@ public sealed class RelFile
             .Select(s => Sections[(int)s.Section].FileOffset + s.Value)).Distinct().ToArray();
     }
 
+    // an unlinked module: null list links and a section table right after the header
+    public static bool HasHeader(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 0x4C || data[..4].IndexOfAnyExcept((byte)0) < 0 || data[4..12].IndexOfAnyExcept((byte)0) >= 0)
+            return false;
+        var table = BinaryPrimitives.ReadUInt32BigEndian(data[0x10..]);
+        return BinaryPrimitives.ReadUInt32BigEndian(data[0x0C..]) is > 1 and < 256 &&
+            table == BinaryPrimitives.ReadUInt32BigEndian(data[0x1C..]) switch { 1 => 0x40u, 2 => 0x48u, 3 => 0x4Cu, _ => uint.MaxValue };
+    }
+
     public bool IsRso { get; }
     public string Name { get; }
     public uint Id { get; }

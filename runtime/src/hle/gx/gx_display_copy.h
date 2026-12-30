@@ -57,14 +57,19 @@ struct GxDisplayCopy {
             return std::chrono::microseconds(Pal50() ? 20000 : 16666);
         }
 
-        uint32_t CurrentLine(std::chrono::microseconds elapsed) const {
-            if (elapsed.count() <= 0) return 0;
-            // vi counts half-lines including blanking, independent of the framebuffer size
-            const auto halfLines = scanMode == VI_NON_INTERLACE ? (Pal50() ? 624 : 526)
+        // vi counts half-lines including blanking, independent of the framebuffer size
+        uint32_t HalfLines() const {
+            return scanMode == VI_NON_INTERLACE ? (Pal50() ? 624 : 526)
                 : (Pal50() ? 625 : 525) * ((scanMode & VI_PROGRESSIVE) ? 2 : 1);
-            const auto period = Interval().count();
-            return static_cast<uint32_t>((elapsed.count() % period) * halfLines / (2 * period));
         }
+
+        uint32_t CurrentHalfLine(std::chrono::microseconds elapsed) const {
+            if (elapsed.count() <= 0) return 0;
+            const auto period = Interval().count();
+            return static_cast<uint32_t>((elapsed.count() % period) * HalfLines() / period);
+        }
+
+        uint32_t CurrentLine(std::chrono::microseconds elapsed) const { return CurrentHalfLine(elapsed) / 2; }
 
         bool NextField(bool secondField) const {
             // double-strike mode doubles the origin before the field swap
@@ -79,6 +84,7 @@ struct GxDisplayCopy {
     bool scanModeChanged = false;
     bool waitForFirstField = false;
     ViDisplayBuffer display;
+    XfbPieces pieces;
 
     static uint32_t BootMode(uint32_t bootFormat, uint16_t control, uint16_t clock) {
         uint32_t format = (control >> 8) & 3u;
@@ -111,8 +117,17 @@ struct GxDisplayCopy {
         pendingSelection = true;
     }
 
-    bool Copy(uint32_t address) {
-        const bool present = display.Copy(CanonicalizeGxMainRamAddress(address));
+    bool Copy(XfbCopy copy) {
+        uint32_t address = copy.address;
+        copy.address = CanonicalizeGxMainRamAddress(address);
+        const uint32_t start = pieces.Add(copy, pending.xfbHeight,
+            {display.selected, CanonicalizeGxMainRamAddress(pending.frameBuffer),
+             CanonicalizeGxMainRamAddress(flushed.frameBuffer), CanonicalizeGxMainRamAddress(current.frameBuffer)});
+        // a few lines to some other place only clear the rest of the efb
+        if (copy.antialiased && start == copy.address && copy.lines < pending.xfbHeight / 4) return false;
+        address -= copy.address - start;
+        const bool part = copy.antialiased || start != copy.address;
+        const bool present = display.Copy(start) && (!part || pieces.Whole(start));
         if (pendingSelection) return false;
         if (!display.selected) {
             // keep implicit swaps for games without explicit vi selection
@@ -128,6 +143,7 @@ struct GxDisplayCopy {
         flushed = pending;
         if (!pendingSelection) return false;
         pendingSelection = false;
+        pieces.Flip();
         return display.Flush(CanonicalizeGxMainRamAddress(flushed.frameBuffer)) && !waitForFirstField;
     }
 
@@ -136,6 +152,16 @@ struct GxDisplayCopy {
         if (waitForFirstField && secondField) return false;
         waitForFirstField = false;
         current = flushed;
-        return display.ready && display.ready == CanonicalizeGxMainRamAddress(current.frameBuffer);
+        pieces.Retrace();
+        const uint32_t shown = CanonicalizeGxMainRamAddress(current.frameBuffer);
+        return display.Ready(shown) && !pieces.Unfinished(shown);
+    }
+
+    // forgets the copies of this frame. returns the framebuffer on show if there were several.
+    uint32_t TakeSplit() {
+        const bool several = pieces.Count() > 1;
+        pieces.Clear();
+        if (!several) return 0;
+        return display.selected ? display.selected : display.ready;
     }
 };

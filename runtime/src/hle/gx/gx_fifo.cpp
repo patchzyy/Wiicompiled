@@ -965,6 +965,60 @@ static bool WriteDisplayListBurst(const uint8_t* data, uint32_t sizeBytes) {
 
 static void FifoWriteBurstImpl(const uint8_t* data, uint32_t sizeBytes);
 
+static void SubmitFifoBytes(const uint8_t* data, uint32_t sizeBytes) {
+    if (sizeBytes == 0) {
+        return;
+    }
+    if (GxWorker::ShouldDefer()) {
+        EnsureAuroraFrameForFifo();
+        GxWorker::FifoBurst(data, sizeBytes);
+        return;
+    }
+    FifoWriteBurstImpl(data, sizeBytes);
+}
+
+using TrackerEvent = GxVtxShadow::Tracker::Event;
+
+// runs the efb copies the tracker finds in these bytes. the parser gets what comes before a copy
+// first, and the rest once the copy is done.
+[[gnu::noinline]] static void SubmitAroundCopies(TrackerEvent event, const uint8_t* data, uint32_t sizeBytes) {
+    GuestWait::BlockCallbacks block;
+    auto& tracker = GxVtxShadow::g_tracker;
+    bool recovered = false;
+    while (event != TrackerEvent::None) {
+        const uint32_t count = sizeBytes - tracker.Behind();
+        // the parser must not finish a call that runs in parts, so it only gets the start and drops it
+        const bool list = event == TrackerEvent::ListCopy;
+        SubmitFifoBytes(data, list ? count - 1u : count);
+        data += count;
+        sizeBytes -= count;
+        if (list) {
+            const auto call = tracker.CopyList();
+            GxWorker::Run([] { g_hleGxState.fifoReadOffset = g_hleGxState.fifoByteCount = 0; });
+            GxCallListAroundCopy(call.addr, call.size, call.copyEnd);
+        } else if (event == TrackerEvent::Copy) {
+            GxCopyFromRegisters(g_copyRegs);
+        } else if ((recovered && count == 0) || !tracker.Recover()) {
+            // vertex data that looks like a copy register, or nothing the tracker can follow
+            break;
+        }
+        recovered = event == TrackerEvent::Lost;
+        // beginning the frame can run other gx work, which the tracker has to see first
+        if (GxWorker::ShouldDefer()) {
+            EnsureAuroraFrameForFifo();
+        }
+        event = tracker.FifoBytes(data, sizeBytes);
+    }
+    SubmitFifoBytes(data, sizeBytes);
+}
+
+[[gnu::noinline]] static void SubmitWriteAroundCopies(TrackerEvent event, u32 val, uint32_t sizeBytes) {
+    const uint32_t count = sizeBytes == 0 || sizeBytes > 4 ? 4u : sizeBytes;
+    uint8_t bytes[4];
+    BigEndian::Write32(bytes, val);
+    SubmitAroundCopies(event, bytes + 4u - count, count);
+}
+
 [[gnu::noinline]] static void FifoWriteSlow(u32 val, uint32_t sizeBytes) {
     // Beginning the frame comes first so the shadow sees the write in the order the worker does.
     const bool defer = GxWorker::ShouldDefer();
@@ -973,7 +1027,10 @@ static void FifoWriteBurstImpl(const uint8_t* data, uint32_t sizeBytes);
     }
     // A recording display list stores the write; anything else reaches the FIFO parser.
     if (GxVtxShadow::OnGameThread() && !IsDisplayListActive()) {
-        GxVtxShadow::g_tracker.FifoWrite(val, sizeBytes);
+        if (const auto event = GxVtxShadow::g_tracker.FifoWrite(val, sizeBytes); event != TrackerEvent::None) {
+            SubmitWriteAroundCopies(event, val, sizeBytes);
+            return;
+        }
     }
     if (defer) {
         GxWorker::FifoWrite(val, sizeBytes);
@@ -988,7 +1045,10 @@ static void FifoWriteBurstImpl(const uint8_t* data, uint32_t sizeBytes);
         return;
     }
     EnsureAuroraFrameForFifo();
-    GxVtxShadow::g_tracker.FifoWrite(val, sizeBytes);
+    if (const auto event = GxVtxShadow::g_tracker.FifoWrite(val, sizeBytes); event != TrackerEvent::None) [[unlikely]] {
+        SubmitWriteAroundCopies(event, val, sizeBytes);
+        return;
+    }
     GxWorker::FifoWrite(val, sizeBytes);
 }
 
@@ -1003,7 +1063,10 @@ extern "C" void GX_HLE_FIFO_WriteCommand(uint8_t command, uint32_t first, uint32
         GxVtxShadow::Tracker::PrefetchList(first);
         GxWorker::FifoWrite(command, 1);
         GxWorker::FifoWrite(first, 4);
-        GxVtxShadow::g_tracker.FifoListCall(first, second);
+        if (const auto event = GxVtxShadow::g_tracker.FifoListCall(first, second); event != TrackerEvent::None) {
+            SubmitWriteAroundCopies(event, second, 4);
+            return;
+        }
         GxWorker::FifoWrite(second, 4);
         return;
     }
@@ -1023,7 +1086,10 @@ extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes) 
     }
     // A recording display list stores the burst; anything else reaches the FIFO parser.
     if (GxVtxShadow::OnGameThread() && !IsDisplayListActive()) {
-        GxVtxShadow::g_tracker.FifoBytes(data, sizeBytes);
+        if (const auto event = GxVtxShadow::g_tracker.FifoBytes(data, sizeBytes); event != TrackerEvent::None) {
+            SubmitAroundCopies(event, data, sizeBytes);
+            return;
+        }
     }
     if (defer) {
         GxWorker::FifoBurst(data, sizeBytes);

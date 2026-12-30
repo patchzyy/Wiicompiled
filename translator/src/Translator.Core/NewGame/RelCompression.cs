@@ -1,10 +1,21 @@
 using System.Buffers.Binary;
+using Translator.Core.Parsing.Rel;
 
 namespace Translator.Core.NewGame;
 
 public static class RelCompression
 {
-    public static byte[] Decode(byte[] file)
+    // the start of a file is enough to recognise a module whatever its name is
+    public const int HeaderBytes = 0x100;
+    public static bool IsRel(byte[] start)
+    {
+        try { return RelFile.HasHeader(Decode(start, 0x4C)); }
+        catch (InvalidDataException) { return false; }
+    }
+
+    public static byte[] Decode(byte[] file) => Decode(file, int.MaxValue);
+
+    private static byte[] Decode(byte[] file, int limit)
     {
         var yaz = file.AsSpan().StartsWith("Yaz0"u8);
         if (!yaz && (file.Length == 0 || file[0] is not (0x10 or 0x11)))
@@ -29,6 +40,8 @@ public static class RelCompression
         if (size is <= 0 or > 0x4000000)
             throw new InvalidDataException($"Invalid decompressed REL size {size}.");
 
+        var total = size;
+        size = Math.Min(size, limit);
         var output = new byte[size];
         var pos = 0;
         while (pos < size)
@@ -60,9 +73,9 @@ public static class RelCompression
                 }
 
                 var distance = (pair & 0xFFF) + 1;
-                if (distance > pos || length > size - pos)
+                if (distance > pos || length > total - pos)
                     throw new InvalidDataException("Invalid compressed REL back-reference.");
-                for (var i = 0; i < length; i++, pos++)
+                for (var i = 0; i < length && pos < size; i++, pos++)
                     output[pos] = output[pos - distance];
             }
         }

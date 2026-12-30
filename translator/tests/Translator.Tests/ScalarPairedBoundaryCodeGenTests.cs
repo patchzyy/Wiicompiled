@@ -120,6 +120,8 @@ public class ScalarPairedBoundaryCodeGenTests
         var conversion = target is "PPC_Fadds" or "PPC_Fsubs" or "PPC_Fmuls" or "PPC_Fdivs"
             ? "PpcGetPs0Inline(fpr_pair_1)"
             : "PPC_PsToScalarInline(f1.d)";
+        // f1 is unpacked once more on return
+        code = code.Replace("f1.d = PPC_PsToScalarInline(f1.d);", "", StringComparison.Ordinal);
         Assert.Equal(
             argumentCount,
             code.Split(conversion, StringSplitOptions.None).Length - 1);
@@ -135,7 +137,7 @@ public class ScalarPairedBoundaryCodeGenTests
     }
 
     [Fact]
-    public void PreservesPairedArgumentsAtUnprovenIndirectCallBoundary()
+    public void UnpacksPairedArgumentsAtUnprovenIndirectCallBoundary()
     {
         var code = Emit(
             new IrCall("f1", "PPC_PsMul", new[]
@@ -150,8 +152,8 @@ public class ScalarPairedBoundaryCodeGenTests
         var call = code.IndexOf("InvokeIndirectCpu(ctr & ~3u, ctx, &indirect_site);", StringComparison.Ordinal);
 
         Assert.True(call >= 0, code);
-        Assert.DoesNotContain(
-            "f1.d = PPC_PsToScalarInline(f1.d);",
+        Assert.Contains(
+            "ctx->fpr[1].d = PPC_PsToScalarInline(ctx->fpr[1].d);",
             code[..call],
             StringComparison.Ordinal);
         Assert.Contains(

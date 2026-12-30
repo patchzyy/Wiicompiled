@@ -29,13 +29,22 @@ void Stop();
 
 uint32_t CheckInit();
 void BootTask(uint32_t taskPtr);
-void AddTask(uint32_t taskPtr);
+// false when the guest's own sdk code has to manage the task.
+bool AddTask(uint32_t taskPtr);
 void SendMailToDSP(uint32_t mail);
+void AssertInterrupt();
 uint32_t CheckMailToDSP();
 uint32_t CheckMailFromDSP();
+// the top bit says whether the mail is new.
+uint32_t PeekMailFromDSP();
 uint32_t ReadMailFromDSP();
 uint32_t AssertTask(uint32_t taskPtr);
-bool HasDeferredCallbacks();
+// the mailbox and control registers, by their offset from 0xcc005000.
+uint16_t ReadRegister(uint32_t offset);
+void WriteRegister(uint32_t offset, uint16_t value);
+// also gives a real program the time that went by since the last call.
+bool HasDeferredCallbacks(uint32_t elapsedMicros = 0);
+// true while a program other than AX runs on the dsp core.
 bool UsesDspProgram();
 void ServiceDeferredCallbacks();
 

@@ -4,7 +4,6 @@
 #include "dsp_rom.h"
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -36,7 +35,6 @@ public:
         m_core = core;
         m_pending.clear();
         m_interrupt = false;
-        m_repeats = 0;
     }
 
     void Stop() {
@@ -70,12 +68,20 @@ public:
         RunWhile(budget, [this] { return CpuMailFull(); });
     }
 
+    void AssertInterrupt() { m_core.ExternalInterrupt(); }
+    bool InterruptRequested() const { return (m_core.control & kInterruptRequest) || (m_core.exceptions & 0x80); }
+
+    bool Halted() const { return (m_core.control & kHalt) != 0; }
+    void SetHalted(bool halted) { m_core.control = (m_core.control & ~kHalt) | (halted ? kHalt : 0); }
+    bool InBootRom() const { return m_core.pc >= kRomEntry; }
+
     void SendMail(uint32_t mail) {
         if (CpuMailFull()) m_pending.push_back(mail);
         else m_core.cpuMail = mail | kMailFull;
     }
     bool CpuMailFull() const { return (m_core.cpuMail & kMailFull) != 0; }
     bool HasMail() const { return (m_core.dspMail & kMailFull) != 0; }
+    uint32_t PeekMail() const { return m_core.dspMail; }
 
     uint32_t ReadMail() {
         const uint32_t mail = m_core.dspMail;
@@ -83,60 +89,57 @@ public:
         return mail;
     }
 
-    // the guest handler waits for mail before it does anything, so hold the interrupt until then.
-    bool InterruptReady() const { return m_interrupt && HasMail(); }
+    bool InterruptPending() const { return m_interrupt; }
     void AcknowledgeInterrupt() { m_interrupt = false; }
 
 protected:
+    // the dsp keeps running while the cpu has the interrupt masked.
+    void Interrupt() override {
+        m_core.irq = false;
+        m_interrupt = true;
+    }
+
     WiiDsp::Core m_core;
 
 private:
     static constexpr uint32_t kMailFull = 0x80000000u;
+    static constexpr uint16_t kInterruptRequest = 2;
     static constexpr uint16_t kHalt = 4;
     static constexpr unsigned kIdleCheckInterval = 128;
-    static constexpr unsigned kIdleRepeats = 4;
 
     template <typename Condition>
     unsigned RunWhile(unsigned budget, Condition condition) {
         unsigned used = 0;
-        m_repeats = 0;
-        while (used < budget && m_repeats < kIdleRepeats && !(m_core.control & kHalt) && condition()) {
+        while (used < budget && !Halted() && condition()) {
+            const uint32_t effects = m_core.effects;
             used += WiiDsp::Run(m_core, std::min(budget - used, kIdleCheckInterval));
             if (!m_pending.empty() && !CpuMailFull()) {
                 m_core.cpuMail = m_pending.front() | kMailFull;
                 m_pending.pop_front();
-                m_repeats = 0;
+                ++m_core.effects;
             }
-            // the dsp keeps running while the cpu has the interrupt masked.
-            if (m_core.irq) {
-                m_core.irq = false;
-                m_interrupt = true;
-            }
+            if (m_core.effects == effects && Waiting(used, budget)) break;
         }
         return used;
     }
 
-    // a mailbox poll that comes back with the same registers can't end until the cpu does something.
-    void Ifx(bool write, uint16_t address, uint16_t value) override {
-        const uint8_t port = static_cast<uint8_t>(address);
-        const bool full = (value & 0x8000) != 0;
-        const bool waiting = !write && ((port == 0xfe && !full) || (port == 0xfc && full));
-        if (waiting && m_repeats && m_core.pc == m_waitPc && m_core.r == m_waitRegisters) {
-            ++m_repeats;
-            return;
+    // a loop that gets back to the same state without changing anything only ends once the cpu does something,
+    // whether it polls a mailbox or the program's own memory.
+    bool Waiting(unsigned& used, unsigned budget) {
+        const uint32_t effects = m_core.effects;
+        const uint16_t pc = m_core.pc;
+        const auto registers = m_core.r;
+        const auto stacks = m_core.sp;
+        for (unsigned limit = std::min(budget - used, kIdleCheckInterval); limit; --limit) {
+            used += WiiDsp::Run(m_core, 1);
+            if (m_core.effects != effects || Halted()) return false;
+            if (m_core.pc == pc && m_core.r == registers && m_core.sp == stacks) return true;
         }
-        m_repeats = waiting ? 1 : 0;
-        if (waiting) {
-            m_waitPc = m_core.pc;
-            m_waitRegisters = m_core.r;
-        }
+        return false;
     }
 
     std::deque<uint32_t> m_pending;
     bool m_interrupt = false;
-    unsigned m_repeats = 0;
-    uint16_t m_waitPc = 0;
-    std::array<uint16_t, 32> m_waitRegisters{};
 };
 
 } // namespace AxDspHle

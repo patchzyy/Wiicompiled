@@ -38,46 +38,10 @@ public sealed class InferredGuestFunctionAbiPairedFlowTests
         Assert.Equal("f2,f4", ScalarArguments(abi));
     }
 
-    [Fact]
-    public void EntryLoopCannotAssumeItsFirstPassIsPaired()
-    {
-        var abi = Infer(
-            Block("entry", new IrBranch("eq", "body", "exit")),
-            Block("body", Paired("f1", "PPC_PsNeg", "f1"), new IrJump("entry")),
-            Block("exit", new IrReturn(null)));
-
-        Assert.True(abi.WritesFloatReturnRegister);
-        Assert.False(abi.ReturnsPairedScalarFloat);
-    }
-
-    [Theory]
-    [InlineData("f2", false)]
-    [InlineData("f3", true)]
-    public void CallUnpacksOnlyItsScalarArguments(string returned, bool paired)
-    {
-        var provider = CreateProvider(new()
-        {
-            [Function] =
-            [
-                Block("entry",
-                    Paired("f2", "PPC_PsNeg", "f4"),
-                    Paired("f3", "PPC_PsNeg", "f4"),
-                    Call(Callee, "f1", "f2", "f3"),
-                    Move("f1", returned),
-                    new IrReturn(null))
-            ],
-            [Callee] = [Block("entry", Add("f0", "f2", "f2"), new IrReturn(null))]
-        });
-
-        var abi = Get(provider, Function);
-        Assert.True(abi.WritesFloatReturnRegister);
-        Assert.Equal(paired, abi.ReturnsPairedScalarFloat);
-    }
-
     [Theory]
     [InlineData(RestoreFpr28)]
     [InlineData(RestoreGpr27)]
-    public void RestoreThunkKeepsPairedReturn(uint thunk)
+    public void RestoreThunkKeepsFloatReturn(uint thunk)
     {
         var abi = Infer(Block("entry",
             Paired("f1", "PPC_PsSum0", "f4", "f5", "f6"),
@@ -86,7 +50,6 @@ public sealed class InferredGuestFunctionAbiPairedFlowTests
             new IrReturn(null)));
 
         Assert.True(abi.WritesFloatReturnRegister);
-        Assert.True(abi.ReturnsPairedScalarFloat);
     }
 
     [Fact]
@@ -120,6 +83,30 @@ public sealed class InferredGuestFunctionAbiPairedFlowTests
             new IrReturn(null)));
 
         Assert.Equal("", ScalarArguments(abi));
+    }
+
+    [Fact]
+    public void TailJumpThroughARegisterForwardsEveryArgument()
+    {
+        var abi = Infer(Block("entry",
+            new IrLoad("f2", new IrAddress("r3", 0), 4),
+            new IrIndirectJump(IrValue.Register("ctr"))));
+
+        Assert.True(abi.HasScalarFloatArgument("f1"));
+        Assert.False(abi.HasScalarFloatArgument("f2"));
+        Assert.True(abi.HasArgumentRegister("f13"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void JumpTableForwardsArgumentsOnlyWhenItsBoundIsGuessed(bool guessed)
+    {
+        var abi = Infer(
+            Block("entry", new IrJumpTable("ctr", [new IrJumpTableCase(Function + 8, "exit")], guessed)),
+            Block("exit", new IrReturn(null)));
+
+        Assert.Equal(guessed, abi.HasScalarFloatArgument("f1"));
     }
 
     private static GuestFunctionAbi Infer(params IrBasicBlock[] blocks) =>

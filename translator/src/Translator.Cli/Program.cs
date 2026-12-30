@@ -3533,6 +3533,14 @@ IEnumerable<uint> DiscoverCallbackTargetsCore(
         TrackConstants(ins, constants);
         spilled.Track(ins, constants);
 
+        // an address built in place can reach an indirect call through any register.
+        if (ins.Mnemonic is "addi" or "ori" && TryGetReg(ins, 0, out var built) &&
+            constants.TryGetValue(built, out var pointer) &&
+            LooksExecutable(pointer) && LooksLikeFunctionStart(pointer) && FollowsFunctionEnd(pointer))
+        {
+            yield return pointer;
+        }
+
         // Discover function pointers stored to memory (vtable/dispatcher init).
         if (IsStoreMnemonic(ins.Mnemonic) && TryGetReg(ins, 0, out var rs))
         {
@@ -3909,6 +3917,13 @@ bool LooksLikeFunctionStart(uint address)
     }
 
     return true;
+}
+
+bool FollowsFunctionEnd(uint address)
+{
+    var last = address - sizeof(uint);
+    return image.Value.Contains(last, sizeof(uint)) && PpcControlFlow.EndsFunction(
+        BinaryPrimitives.ReadUInt32BigEndian(image.Value.Memory.AsSpan(image.Value.GetOffset(last, sizeof(uint)), sizeof(uint))));
 }
 
 List<AddressRange> BuildExecutableRanges()

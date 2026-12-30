@@ -644,16 +644,6 @@ public sealed partial class CxxLinearCodeGenerator
             ReloadGprMask == uint.MaxValue && ReloadFprMask == uint.MaxValue && ReloadsCr && ReloadsCtr &&
             FlushesXer && ReloadsXer;
 
-        /// <summary>
-        /// Adds a register class back to both masks, for call sites that emit their own architectural
-        /// <c>CpuContext</c> traffic (paired-single return normalization) the callee contract omits.
-        /// </summary>
-        public ResidencyBoundarySync WithFpr(int index) => this with
-        {
-            FlushFprMask = FlushFprMask | (1u << index),
-            ReloadFprMask = ReloadFprMask | (1u << index)
-        };
-
         public bool IsEmpty =>
             FlushGprMask == 0 && FlushFprMask == 0 && !FlushesCr && !FlushesCtr &&
             ReloadGprMask == 0 && ReloadFprMask == 0 && !ReloadsCr && !ReloadsCtr &&

@@ -13,6 +13,8 @@ std::string FormatGuestPanic(CpuContext* cpu, const std::string& format);
 void VI_HLE_ForceRetrace(CpuContext* ctx);
 void VI_HLE_PollRetrace(CpuContext* ctx);
 void VI_HLE_ProcessRetracesDeferred(int maxToProcess);
+// deliver due retraces, alarms and audio to a thread that is busy, at most once a millisecond.
+void ServiceDeferredTiming();
 void VI_HLE_WaitForNextRetracePoll();
 // Single owner of the Aurora frame presentation sequence (seal, optional pace
 // to the VI retrace boundary, pre-warm the next frame). paceToRetrace is true
@@ -24,9 +26,17 @@ void VI_HLE_SetLateTickStart(bool enabled);
 void VI_HLE_NoteDrawThread();
 void VI_HLE_NoteGuestWait();
 bool VI_HLE_IsAdvancingRetrace();
+// where the beam is in the frame, and the buffer it shows
+struct ViScan {
+    uint32_t halfLine;
+    uint32_t halfLineWidth;
+    uint32_t frameBuffer;
+};
+ViScan VI_HLE_Scan();
 void GX_HLE_PresentDisplayCopy(bool paced = true);
 enum class XfbPresent { Wait, Paced, OnCopy };
-XfbPresent VI_HLE_SetXfbReady(uint32_t xfbAddr, bool clear);
+struct XfbCopy;
+XfbPresent VI_HLE_SetXfbReady(const XfbCopy& copy, bool clear);
 void GX_HLE_ExpectCopy(uint32_t addr, uint32_t size);
 void GX_HLE_ClearCopyHint();
 void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros);

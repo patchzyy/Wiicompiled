@@ -59,6 +59,8 @@ struct DspMailbox {
         }
     }
 
+    uint32_t Peek() const { return pending.empty() ? last & 0x7fffffffu : pending.front(); }
+
     uint32_t Read() {
         if (pending.empty()) return last & 0x7fffffffu;
         last = pending.front();

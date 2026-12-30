@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Numerics;
 using Translator.Core.CodeGen;
 using Translator.Core.Loading;
 using Translator.Core.Parsing.Rel;
@@ -14,6 +15,90 @@ public sealed class DspProgramGeneratorTests
         for (var vector = 1; vector < 8; vector++)
             BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(vector * 4), 0x029f0020);
         return bytes;
+    }
+
+    // a program of 99 words that mails the cpu, with the entry point after its vectors.
+    private static byte[] ShortProgram(params ushort[] vectors)
+    {
+        var words = new ushort[128];
+        vectors.CopyTo(words, 0);
+        words[0x10] = 0x1205;
+        new ushort[] { 0x16fc, 0xdcd1, 0x02df }.CopyTo(words, 0x60);
+        return Bytes(words);
+    }
+
+    private static byte[] Bytes(params ushort[] words)
+    {
+        var bytes = new byte[words.Length * 2];
+        for (var i = 0; i < words.Length; i++)
+            BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(i * 2), words[i]);
+        return bytes;
+    }
+
+    // what the runtime makes of its instruction ram after this upload.
+    private static uint UploadId(ReadOnlySpan<byte> upload)
+    {
+        uint id = 0;
+        for (var i = 0; i < 8192; i++)
+            id = BitOperations.RotateLeft(id ^ (i < upload.Length ? upload[i] : i % 2 == 0 ? 0u : 0x21u), 3);
+        return id;
+    }
+
+    private static string Generate(int expectedPrograms, params byte[] data)
+    {
+        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        var path = Path.Combine(workspace.Root, "dsp_programs.cpp");
+        var dol = SyntheticDolFactory.Create(0, sections: [SyntheticDolFactory.Data(0, 0x80008000, data)]);
+        Assert.Equal(expectedPrograms, DspProgramGenerator.Generate(dol, path));
+        return File.ReadAllText(path);
+    }
+
+    [Theory]
+    [InlineData(new ushort[] { 0x029f, 0x0012, 0, 0, 0x02ff, 0, 0x02ff, 0, 0x02ff, 0, 0x02ff, 0, 0x02ff, 0, 0x029f, 0x0012 })]
+    [InlineData(new ushort[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0021, 0x02ff, 0x0021 })]
+    [InlineData(new ushort[] { 0x0021, 0, 0x0021, 0, 0x0021, 0, 0x0021, 0, 0x0021, 0, 0x0021, 0, 0x0021, 0, 0x0021, 0 })]
+    public void CompilesProgramsWithOtherVectorsForEveryUploadLength(ushort[] vectors)
+    {
+        // what the runtime's Core::ImageId gives with halts after the upload.
+        Assert.Equal(0x51d2000bu, UploadId(Bytes(0x16cb, 2, 0x0008, 0x0021)));
+
+        var program = ShortProgram(vectors);
+        // regular bytes cancel out in the id, but every upload length needs its own.
+        var data = new byte[program.Length + 128];
+        new Random(1).NextBytes(data);
+        program.CopyTo(data, 0);
+        var cpp = Generate(1, [.. Enumerable.Repeat((byte)1, 32), .. data]);
+        for (var length = 0xe0; length <= data.Length; length += 32)
+            Assert.Contains($"case 0x{UploadId(data.AsSpan(0, length)):x8}u:", cpp);
+        Assert.Equal(6, cpp.Split("    case 0x").Length - 1);
+        Assert.Contains("RunOp<0x16fc>(c);", cpp);
+        Assert.Contains("if (c.iram[4095] != 0x0021) return executed;", cpp);
+    }
+
+    [Fact]
+    public void CopiesOfAProgramShareTheirImageIds()
+    {
+        var program = ShortProgram(0x0021);
+        var cpp = Generate(2, [.. program, .. new byte[8192], .. program, .. Enumerable.Repeat((byte)0x55, 8192)]);
+        Assert.Equal(1, cpp.Split($"case 0x{UploadId(program):x8}u:").Length - 1);
+    }
+
+    [Fact]
+    public void IgnoresDataThatIsNoBootableProgram()
+    {
+        var noVectors = ShortProgram();
+        var otherOpcode = ShortProgram(0x0021, 0, 0x1234);
+        var silent = ShortProgram(0x0021);
+        silent[0x60 * 2 + 1] = 0xfb;
+        var intoOperand = ShortProgram(0x029f, 0x0061);
+        var endless = ShortProgram(0x0021);
+        endless[0x62 * 2] = 0;
+        endless[0x62 * 2 + 1] = 0;
+        // the sdk's start-up stub mails the cpu too.
+        var stub = Bytes(0x029f, 0x0010, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x16fc, 0x8054, 0x0021);
+        foreach (var data in new[] { noVectors, otherOpcode, silent, intoOperand, endless, stub })
+            Generate(0, data);
+        Generate(0, [0, 1, .. ShortProgram(0x0021)]);
     }
 
     [Fact]
@@ -118,6 +203,8 @@ public sealed class DspProgramGeneratorTests
         Assert.Equal(3, DspProgramGenerator.Generate(dol, path));
         var cpp = File.ReadAllText(path);
         Assert.Contains("switch (c.imageId)", cpp);
+        // AX images are only known by their full size.
+        Assert.Equal(2, cpp.Split("    case 0x").Length - 1);
         Assert.Equal(1, cpp.Split("case 0x0fffffeeu:").Length - 1);
         Assert.Contains("case 0x0fffffe6u:", cpp);
         Assert.Contains("if (auto n = Program2(c, budget)) return n;", cpp);

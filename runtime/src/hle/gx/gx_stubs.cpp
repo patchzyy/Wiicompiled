@@ -62,7 +62,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXEnableBreakPt, GX__EnableBreakPt, (uint32_t address),
 
 extern "C" void GX__DrawDone() {
     VI_HLE_NoteDrawThread();
-    ServiceDeferredTimingDuringGxWork();
+    ServiceDeferredTiming();
     if (GxWorker::ShouldDefer() && g_auroraFrameBeginDeferred) {
         // Drain the copy before starting the next frame. Keep the normal
         // draw-done token and callback even when the frame ended early.
@@ -144,7 +144,10 @@ extern "C" void GX__SetDispCopyFrame2Field(uint32_t f) {
 PPC_NATIVE_OVERRIDE_VOID(GXSetDispCopyFrame2Field, GX__SetDispCopyFrame2Field, (uint32_t f), (f));
 
 extern "C" void GX__SetCopyClamp(uint32_t c) {
-    GxWorker::Run([c] { GXSetCopyClamp(static_cast<GXFBClamp>(c)); });
+    GxWorker::Run([c] {
+        g_copyClamp = static_cast<GXFBClamp>(c);
+        GXSetCopyClamp(g_copyClamp);
+    });
     try {
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
         if (gd) {

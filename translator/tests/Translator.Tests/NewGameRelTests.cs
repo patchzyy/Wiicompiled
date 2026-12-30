@@ -38,6 +38,47 @@ public sealed class NewGameRelTests
         Assert.Equal(Module(2, 3), File.ReadAllBytes(modules[1].Path));
     }
 
+    [Fact]
+    public void FindsModulesWithAnotherExtensionByTheirHeader()
+    {
+        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        var disc = PrepareDisc(workspace, "game.bin");
+        var files = Directory.CreateDirectory(Path.Combine(disc, "files", "rel")).FullName;
+        var module = LoadableModule(1);
+        // a game can ship its module lz compressed and next to a debug build
+        File.WriteAllBytes(Path.Combine(files, "game.bin"), Literals(module));
+        File.WriteAllBytes(Path.Combine(files, "gameD.bin"), LoadableModule(2));
+        File.WriteAllBytes(Path.Combine(files, "empty.bin"), []);
+        File.WriteAllBytes(Path.Combine(files, "short.bin"), [0x10, 1]);
+        File.WriteAllBytes(Path.Combine(files, "linked.bin"), [.. module.Take(4), 0x80, .. module.Skip(5)]);
+        File.WriteAllBytes(Path.Combine(files, "zero.bin"), new byte[0x100]);
+        var data = new byte[0x100];
+        (data[3], data[0x0F]) = (1, 2);
+        File.WriteAllBytes(Path.Combine(files, "data.bin"), data);
+        // the dol doesn't have to name every module
+        var level = LoadableModule(1);
+        level[3] = 2;
+        File.WriteAllBytes(Path.Combine(files, "level.bin"), level);
+
+        var run = workspace.RunChecked(["new-game", disc]);
+        Assert.Contains("gameD.bin", run.Output);
+        var project = TranslationProjectConfig.Load(Path.Combine(workspace.Root, "projects", "test01", "recomp.yml"));
+        Assert.Equal(["game.bin", "level.bin"], project.Inputs.Rels.Select(r => Path.GetFileName(r.Path)));
+        Assert.Equal(module, File.ReadAllBytes(project.Inputs.Rels[0].Path));
+    }
+
+    // version 3 with an empty first section and one data section
+    private static byte[] LoadableModule(byte variant)
+    {
+        var module = new byte[0x60];
+        (module[3], module[0x0F], module[0x13], module[0x1F]) = (1, 2, 0x4C, 3);
+        (module[0x57], module[0x5B], module[0x5F]) = (0x5C, 4, variant);
+        return module;
+    }
+
+    private static byte[] Literals(byte[] data) =>
+        [0x10, (byte)data.Length, 0, 0, .. data.Chunk(8).SelectMany(static chunk => chunk.Prepend((byte)0))];
+
     [Theory]
     [InlineData("a.rel")]
     [InlineData("main.dol")]

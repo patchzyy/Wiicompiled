@@ -190,16 +190,60 @@ void DetectGuestCadence() {
     Check(cadence.Present(2, tick + 2).periods == 1, "a different presenter starts a fresh cadence");
 }
 
+void LeaveTheWaitToTheGame() {
+    ViFrameCadence cadence;
+    uint32_t tick = 5;
+    cadence.Present(1, tick);
+    for (int i = 0; i < 4; ++i) {
+        cadence.LeaveWait(tick);
+        const auto frame = cadence.Present(1, ++tick);
+        Check(frame.elapsed == 0 && !frame.ahead && !frame.Late(), "a wait by the game counts like host pacing");
+    }
+    cadence.LeaveWait(tick);
+    auto frame = cadence.Present(1, tick);
+    Check(frame.elapsed == 0 && frame.ahead && !frame.Late(), "a game that never waits is noticed");
+    ViFrameCadence slow;
+    slow.LeaveWait(tick);
+    frame = slow.Present(1, tick += 3);
+    Check(frame.elapsed == 2 && !frame.ahead && frame.Late(), "a slow frame after yielding is late");
+    // never waiting itself, the game may only be left alone once in a while
+    ViFrameCadence busy;
+    busy.Present(1, tick);
+    const uint32_t first = tick;
+    int frames = 0;
+    for (; frames < 120; ++frames) {
+        if (busy.Present(1, tick).ahead) busy.Begin(++tick);
+        else busy.LeaveWait(tick);
+    }
+    Check(frames - static_cast<int>(tick - first) <= 4, "a game that never waits runs too fast");
+    ViFrameCadence fresh;
+    Check(!fresh.Present(1, ~1u).ahead, "nothing was yielded yet");
+}
+
 void DisplayOnlySelectedBuffer() {
     ViDisplayBuffer display;
     Check(display.Copy(1), "implicit display copy");
-    display.ready = 0;
+    display.Presented();
     Check(!display.Flush(1), "selecting an already presented buffer does not present twice");
     Check(!display.Copy(2) && !display.Copy(2), "multiple back buffer writes stay offscreen");
     Check(!display.Flush(1), "flushing the other buffer does not expose a back buffer");
     Check(display.Flush(2), "flipping presents the final copy");
-    display.ready = 0;
+    display.Presented();
     Check(display.Copy(2), "single buffering still presents on copy");
+    display.Presented();
+
+    Check(!display.Copy(3) && !display.Copy(1), "two finished buffers wait for a flip");
+    Check(display.Flush(3), "flipping to the older one presents");
+    display.Presented();
+    Check(!display.Ready(3), "a flip presents once");
+    for (uint32_t frame = 0; frame < 6; ++frame) {
+        const uint32_t copy = 1 + (frame + 1) % 3, shown = 1 + frame % 3;
+        Check(!display.Copy(copy) && !display.Ready(display.selected), "triple buffering copies offscreen");
+        Check(display.Flush(shown), "every flip presents while running a buffer behind");
+        display.Presented();
+    }
+    Check(!display.Flush(1), "catching up shows nothing new");
+    Check(!display.Copy(2) && !display.Ready(1) && display.Flush(2), "and returns to double buffering");
 }
 
 } // namespace
@@ -208,6 +252,7 @@ int main() {
     RetraceCopies();
     DisplayOnlySelectedBuffer();
     DetectGuestCadence();
+    LeaveTheWaitToTheGame();
     LeadCoversTheWorkWithAMargin();
     MissPenaltyGrowsFastAndDecaysSlowly();
     MeterTimesTickStartToTheFirstWait();

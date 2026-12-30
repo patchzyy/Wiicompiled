@@ -412,7 +412,7 @@ inline bool TryInvokeResidentNativeCpu(uint32_t* result, Args... args) {
         if (HasRuntimeCallOptions(Target)) return false;
         // a completion borrows the guest stack, so the caller has to flush r1 first.
         if constexpr (SetsGuestInterrupts<Native>::value) {
-            if (GuestCallbacks::completionPump) return false;
+            if (GuestCallbacks::InterruptServiceDue()) return false;
         }
         if constexpr (!std::is_invocable_v<decltype(Native::Entry), Args...>) {
             return false;

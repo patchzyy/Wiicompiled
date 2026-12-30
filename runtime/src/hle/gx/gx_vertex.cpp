@@ -335,14 +335,20 @@ extern "C" void GX__EnableTexOffsets(uint32_t coord, uint32_t lineEnable, uint32
 PPC_NATIVE_OVERRIDE_VOID(GXEnableTexOffsets, GX__EnableTexOffsets, (uint32_t coord, uint32_t lineEnable, uint32_t pointEnable), (coord, lineEnable, pointEnable));
 
 extern "C" void GX__SetLineWidth(uint32_t width, uint32_t texOffsets) {
-    GX_DEFER_CALL(GX__SetLineWidth, width, texOffsets);
-    GXSetLineWidth(static_cast<u8>(width), static_cast<GXTexOffset>(texOffsets));
+    UpdateGxData(kGxDataLinePointSize, 0, 8, width);
+    UpdateGxData(kGxDataLinePointSize, 16, 3, texOffsets);
+    GxWorker::Run([width, texOffsets] {
+        GXSetLineWidth(static_cast<u8>(width), static_cast<GXTexOffset>(texOffsets));
+    });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetLineWidth, GX__SetLineWidth, (uint32_t width, uint32_t texOffsets), (width, texOffsets));
 
 extern "C" void GX__SetPointSize(uint32_t pointSize, uint32_t texOffsets) {
-    GX_DEFER_CALL(GX__SetPointSize, pointSize, texOffsets);
-    GXSetPointSize(static_cast<u8>(pointSize), static_cast<GXTexOffset>(texOffsets));
+    UpdateGxData(kGxDataLinePointSize, 8, 8, pointSize);
+    UpdateGxData(kGxDataLinePointSize, 19, 3, texOffsets);
+    GxWorker::Run([pointSize, texOffsets] {
+        GXSetPointSize(static_cast<u8>(pointSize), static_cast<GXTexOffset>(texOffsets));
+    });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetPointSize, GX__SetPointSize, (uint32_t pointSize, uint32_t texOffsets), (pointSize, texOffsets));
 
@@ -355,7 +361,7 @@ thread_local bool g_inGxBeginOrFifo = false;
 thread_local std::chrono::steady_clock::time_point g_nextDeferredTimingPoll{};
 }
 
-void ServiceDeferredTimingDuringGxWork() {
+void ServiceDeferredTiming() {
     if (g_inGxBeginOrFifo) {
         return;
     }
@@ -402,7 +408,7 @@ extern "C" void GX__Begin_HLE(uint32_t t, uint32_t vf, uint32_t nv) {
     }
     t = opcode & 0xf8u;
     vf = opcode & 7u;
-    ServiceDeferredTimingDuringGxWork();
+    ServiceDeferredTiming();
     if (GxVtxShadow::OnGameThread()) GxVtxShadow::g_tracker.Begin(vf, nv);
     GX_DEFER_CALL(GxBeginImpl, t, vf, nv);
     GxBeginImpl(t, vf, nv);

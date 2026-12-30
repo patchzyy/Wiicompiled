@@ -43,6 +43,11 @@ inline void EnterException(Core& c) {
 }
 
 inline unsigned Dispatch(Core& c, unsigned budget, bool& native) {
+    // a masked request must be taken as soon as the program enables it.
+    if (c.control & 2) {
+        c.ExternalInterrupt();
+        if (c.control & 2) budget = 1;
+    }
     EnterException(c);
     const auto pc = c.pc;
     const auto version = c.codeVersion;

@@ -5,6 +5,7 @@ using System.Text;
 using Translator.Core.Analysis;
 using Translator.Core.Analysis.Ssa;
 using Translator.Core.Ir;
+using Translator.Core.Lifting;
 
 namespace Translator.Core.CodeGen;
 
@@ -634,6 +635,8 @@ public sealed partial class CxxLinearCodeGenerator
                 {
                     yield return use;
                 }
+                foreach (var use in RegisterUsesFromValues(PpcLifter.AbiCallArguments))
+                    yield return use;
                 break;
 
             case IrPhi phi:
@@ -692,6 +695,10 @@ public sealed partial class CxxLinearCodeGenerator
                 if (!string.IsNullOrWhiteSpace(table.Selector))
                 {
                     yield return NormalizeLivenessRegisterName(table.Selector);
+                }
+                if (table.BoundIsGuessed)
+                {
+                    for (var fpr = 0; fpr < 32; ++fpr) yield return FprRegisterName(fpr);
                 }
                 break;
 

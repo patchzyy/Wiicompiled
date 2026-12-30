@@ -12,7 +12,6 @@ public sealed class GuestFunctionAbi
 
     public GuestFunctionAbi(
         IEnumerable<string>? scalarFloatArgumentRegisters = null,
-        bool returnsPairedScalarFloat = false,
         bool writesFloatReturnRegister = false,
         IEnumerable<string>? argumentRegisters = null,
         bool preservesVolatileContext = false,
@@ -26,8 +25,7 @@ public sealed class GuestFunctionAbi
             .Select(RegisterNameUtils.StripNumericSuffix)
             .Where(static r => !string.IsNullOrWhiteSpace(r))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        ReturnsPairedScalarFloat = returnsPairedScalarFloat;
-        WritesFloatReturnRegister = writesFloatReturnRegister || returnsPairedScalarFloat;
+        WritesFloatReturnRegister = writesFloatReturnRegister;
         PreservesVolatileContext = preservesVolatileContext;
         WritesGprReturnRegister = writesGprReturnRegister;
     }
@@ -39,8 +37,6 @@ public sealed class GuestFunctionAbi
     public IReadOnlySet<string> ArgumentRegisters => _argumentRegisters;
 
     public bool HasKnownArgumentRegisters => _argumentRegisters.Count != 0;
-
-    public bool ReturnsPairedScalarFloat { get; }
 
     public bool WritesFloatReturnRegister { get; }
 

@@ -67,11 +67,10 @@ internal sealed class SignatureCode
                 }
             }
 
-            // calls preserve nonvolatile registers, often used as a base for several globals
+            // plain branches keep every base. calls keep the nonvolatile ones, often used for several globals
             if (op is 16 or 18 or 19)
             {
-                if (op == 16 || (word & 1) != 0) bases[..14].Clear();
-                else bases.Clear();
+                if ((word & 1) != 0) bases[..14].Clear();
             }
             else if (op == 46) bases[first..].Clear();
             else if (op == 31 && fields.ExtendedOpcode == 533) bases.Clear(); // lswx takes its count from xer

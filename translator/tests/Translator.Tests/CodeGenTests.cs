@@ -1047,51 +1047,6 @@ public class CodeGenTests
     }
 
     [Fact]
-    public void CodeGenerator_NormalizesProvidedPairedScalarFloatReturnAfterGuestCall()
-    {
-        var function = new IrFunction(
-            "guest_call_paired_scalar_return",
-            "entry",
-            new[]
-            {
-                new IrBasicBlock("entry", new IrInstruction[]
-                {
-                    new IrCall("f1", "PPC_PsMul", new[] { IrValue.Register("f2"), IrValue.Register("f3") }),
-                    new IrCall(string.Empty, "func_8019ADE0", Array.Empty<IrValue>()),
-                    new IrAssign("f31", IrValue.Register("f1")),
-                    new IrCall(string.Empty, "PPC_Fcmp", new[] { IrValue.Imm(0), IrValue.Register("f31"), IrValue.Register("f4") }),
-                    new IrReturn(null)
-                })
-            });
-
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["f1"] = ValueRepresentation.Float64,
-            ["f2"] = ValueRepresentation.Float64,
-            ["f3"] = ValueRepresentation.Float64,
-            ["f4"] = ValueRepresentation.Float64,
-            ["f31"] = ValueRepresentation.Float64
-        });
-        var signature = new FunctionAbiClassification("guest_call_paired_scalar_return", ValueRepresentation.Void);
-
-        var ssa = new SsaTransformer().Convert(function);
-        var code = new CxxLinearCodeGenerator(
-            new FixedGuestAbiProvider(
-                ("func_8019ADE0", new GuestFunctionAbi(returnsPairedScalarFloat: true))))
-            .Emit(0x80006108, ssa, signature, types);
-
-        var callIndex = code.IndexOf("InvokeDirectCpu<0x8019ADE0u>(ctx);", StringComparison.Ordinal);
-        var normalizeIndex = code.IndexOf("ctx->fpr[1].d = PPC_PsToScalarInline(ctx->fpr[1].d);", StringComparison.Ordinal);
-        var assignIndex = code.IndexOf("ctx->fpr[31].d = ctx->fpr[1].d;", StringComparison.Ordinal);
-
-        Assert.True(callIndex >= 0, code);
-        Assert.True(normalizeIndex > callIndex, code);
-        Assert.True(assignIndex > normalizeIndex, code);
-        Assert.Contains("PPC_Fcmp(0, ctx->fpr[31].d, ctx->fpr[4].d);", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("PPC_Fcmp(0, PPC_PsToScalarInline(ctx->fpr[31].d)", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void CodeGenerator_NormalizesPairedAbiFloatArgumentsBeforeGuestCall()
     {
         var function = new IrFunction(

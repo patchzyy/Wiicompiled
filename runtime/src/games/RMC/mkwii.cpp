@@ -3,6 +3,7 @@
 #include "boot_race.h"
 #include "friend_code_keyboard.h"
 #include "game_hooks.h"
+#include "guest_abi/guest_symbols.h"
 #include "motion_trick.h"
 #include "music_attenuation.h"
 #include "runtime_product.h"
@@ -12,6 +13,11 @@ uint32_t ModelOfMatrices(uint32_t address);
 namespace {
 
 [[maybe_unused]] const bool g_mkwiiHooksInstalled = [] {
+    // a region without its own map still plays, just without these extras
+    if (!IsGuestSymbolKnown(GUEST_ADDRESS(EGG::Screen::sTVModeInfo))) {
+        g_gameHooks = {.title = "Mario Kart Wii", .windowTitle = RuntimeProduct::Active().displayName};
+        return false;
+    }
     g_gameHooks = {
         .title = "Mario Kart Wii",
         .logName = RuntimeProduct::IsRetroRewind() ? "retro_rewind" : "base",

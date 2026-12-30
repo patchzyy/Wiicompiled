@@ -94,9 +94,18 @@ internal static class NativeSourceParsing
             }
             if (character == '/' && next == '/') { inLineComment = true; index++; continue; }
             if (character == '/' && next == '*') { inBlockComment = true; index++; continue; }
+            if (character == '\'' && IsDigitSeparator(content, index)) continue;
             if (character is '\'' or '"') { inLiteral = true; quote = character; output.Append(' '); continue; }
             output.Append(character);
         }
         return output.ToString();
+    }
+
+    // 60'000, but not the prefix of u8'a'
+    private static bool IsDigitSeparator(string content, int index)
+    {
+        var start = index;
+        while (start > 0 && (char.IsAsciiLetterOrDigit(content[start - 1]) || content[start - 1] == '\'')) start--;
+        return start < index && char.IsAsciiDigit(content[start]);
     }
 }

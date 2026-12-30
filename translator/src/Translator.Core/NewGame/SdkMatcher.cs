@@ -67,7 +67,7 @@ public static class SdkMatcher
                 }
                 if ((word & 0xFFFF8000) == 0x94218000)
                     frames.Add(i > 0 && words[i - 1] == 0x7C0802A6 ? pc - 4 : pc);
-                if (word is 0 or 0x4E800020 or 0x4E800420 or 0x4C000064 || (word & 0xFC000001) == 0x48000000 ||
+                if (PpcControlFlow.EndsFunction(word) ||
                     word == 0x60000000 && possible.Contains(pc))
                     possible.Add(pc + 4);
             }

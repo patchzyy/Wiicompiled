@@ -174,6 +174,6 @@ FaultCounters Counters() { return {}; }
 void ArmNullGuard() {}
 bool FirstNullDereference(NullDereference&) noexcept { return false; }
 void LogFaultSummary() noexcept {}
-bool HandleAccessViolation(void*, bool) noexcept { return false; }
+bool HandleAccessViolation(void*, bool, void*) noexcept { return false; }
 
 } // namespace GuestFlat

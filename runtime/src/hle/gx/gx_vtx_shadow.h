@@ -1,5 +1,7 @@
 #pragma once
 
+#include "guest_wait.h"
+#include "gx_copy_regs.h"
 #include "gx_cp_decode.h"
 #include "gx_guest_write.h"
 #include "gx_stream_common.h"
@@ -243,6 +245,8 @@ struct ListWalk {
     uint8_t writeRegs[kMaxListMemoWrites]{};
     uint32_t writeValues[kMaxListMemoWrites]{};
     bool canMemoize = false;
+    // where the walk stopped, right behind the first efb copy, or 0.
+    uint32_t copyEnd = 0;
 };
 
 // Applies a display list's effect on the vertex tables, or returns false when it cannot tell. Every
@@ -261,6 +265,8 @@ inline bool ApplyListToVtxTables(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][2
     uint32_t (&vertexBytes)[8] = walk.vertexBytes;
     uint8_t sized = 0;
     bool hasMetrics = false;
+    const uint32_t copyLoads = g_copyRegs.loads;
+    const bool masked = g_copyRegs.Masked();
     uint32_t pos = 0;
     while (pos < size) {
         const uint8_t cmd = bytes[pos];
@@ -273,6 +279,10 @@ inline bool ApplyListToVtxTables(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][2
             length = 1;
         } else if (cmd == GxCmd::GX_LOAD_BP_REG_CMD) {
             length = 5;
+            if (size - pos >= length && g_copyRegs.Load(GxStream::ReadBE32(bytes + pos + 1))) {
+                walk.copyEnd = pos + 5;
+                return true;
+            }
         } else if (opcode == GxCmd::GX_LOAD_CP_REG_CMD) {
             if (size - pos < 6) {
                 return false;
@@ -322,7 +332,8 @@ inline bool ApplyListToVtxTables(GXAttrType (&desc)[26], VtxAttrFmt (&fmts)[8][2
         pos += static_cast<uint32_t>(length);
     }
     // the worker interprets lists with metrics from live guest bytes on every call.
-    walk.canMemoize = !hasMetrics;
+    // a mask that comes in or goes out changes a load outside of the list.
+    walk.canMemoize = !hasMetrics && g_copyRegs.loads == copyLoads && !masked && !g_copyRegs.Masked();
     return true;
 }
 
@@ -461,6 +472,21 @@ private:
 
 class Tracker {
 public:
+    // what the caller has to do about the bytes it passed. Behind() counts the ones that come after it.
+    enum class Event : uint8_t {
+        None,
+        Copy,     // run the efb copy in g_copyRegs
+        ListCopy, // call the list in CopyList() in parts, there is a copy in it
+        Lost,     // an invalid copy saw what looks like a copy register: Recover()
+    };
+    struct ListCall {
+        uint32_t addr = 0;
+        uint32_t size = 0;
+        uint32_t copyEnd = 0;
+    };
+    uint32_t Behind() const { return m_behind; }
+    const ListCall& CopyList() const { return m_copyList; }
+
     bool Valid() const { return m_valid; }
     bool NbtSelected() const { return m_nbtSelected; }
     const GXAttrType (&VtxDesc() const)[26] { return m_vtxDesc; }
@@ -481,7 +507,21 @@ public:
 
     void Invalidate() {
         m_valid = false;
+        m_lastByte = 0;
         ResetParser(false);
+    }
+
+    // finds the place in the stream again by asking the worker's parser, which has to have every
+    // byte before it. False inside a primitive.
+    bool Recover() {
+        // the caller may be a fifo store
+        GuestWait::BlockCallbacks block;
+        GxWorker::Sync();
+        const auto& g = g_hleGxState;
+        if (g.inBegin) return false;
+        Resync(g.vtxDesc, g.vtxAttrFmt, true, g.nbtSelected);
+        FifoBytes(g.fifoBytes.data() + g.fifoReadOffset, static_cast<uint32_t>(g.fifoByteCount));
+        return m_valid;
     }
 
     void SetVtxDesc(uint32_t a, uint32_t t) {
@@ -521,19 +561,22 @@ public:
                GxStream::IsDisplayListCall(command);
     }
 
-    void FifoListCall(uint32_t addr, uint32_t size) {
-        if (addr != 0 && size != 0) {
-            CallGuestDisplayList(addr, size);
-        }
+    Event FifoListCall(uint32_t addr, uint32_t size) {
+        if (addr == 0 || size == 0) return Event::None;
+        const uint32_t copyEnd = CallGuestDisplayList(addr, size);
+        if (copyEnd == 0) return Event::None;
+        m_copyList = {addr, size, copyEnd};
+        m_behind = 0;
+        return Event::ListCopy;
     }
 
     // One gather-pipe write: the low `size` bytes of `value`, big-endian, as HleFifoWrite sees it.
-    [[gnu::always_inline]] void FifoWrite(uint32_t value, uint32_t size) {
+    [[gnu::always_inline]] Event FifoWrite(uint32_t value, uint32_t size) {
         size = size == 0 || size > 4 ? 4u : size;
         if (m_payloadBytes >= size) {
             m_payloadBytes -= size;
             if (m_payloadBytes == 0) m_parserIdle = true;
-            return;
+            return Event::None;
         }
         const uint32_t end = m_cmdLen + size;
         if (end <= m_cmdNeed) {
@@ -541,8 +584,7 @@ public:
                 if (end == 9) {
                     m_cmdLen = 0;
                     m_cmdNeed = 0;
-                    FifoListCall(GxStream::ReadBE32(m_cmd + 1), value);
-                    return;
+                    return FifoListCall(GxStream::ReadBE32(m_cmd + 1), value);
                 }
                 if (end == 5) PrefetchList(value);
             }
@@ -553,29 +595,27 @@ public:
                 std::memcpy(m_cmd + m_cmdLen, bytes + 4 - size, size);
             }
             m_cmdLen = end;
-            if (end == m_cmdNeed) {
-                CommandBytesArrived();
-            }
-            return;
+            return end == m_cmdNeed ? CommandBytesArrived() : Event::None;
         }
         if (size == 1 && m_parserIdle) {
             const auto cmd = static_cast<uint8_t>(value);
             if (const uint32_t header = kCommandHeaderBytes[cmd]; header != 0) {
                 if (header != 1) StartCommand(cmd, header);
-                return;
+                return Event::None;
             }
         }
-        FifoWriteBytes(value, size);
+        return FifoWriteBytes(value, size);
     }
     // The rest of FifoWrite, kept out of line so the checks above inline into each write stub.
-    [[gnu::noinline]] void FifoWriteBytes(uint32_t value, uint32_t size) {
+    [[gnu::noinline]] Event FifoWriteBytes(uint32_t value, uint32_t size) {
         uint8_t bytes[4];
         BigEndian::Write32(bytes, value);
-        FifoBytes(bytes + 4 - size, size);
+        return FifoBytes(bytes + 4 - size, size);
     }
 
     // Gather-pipe bytes on their way to the worker's FIFO parser, which consumes them as one stream.
-    void FifoBytes(const uint8_t* bytes, uint32_t count) {
+    // stops at an event; the bytes behind it have to be passed again.
+    Event FifoBytes(const uint8_t* bytes, uint32_t count) {
         uint32_t i = 0;
         while (m_valid && i < count) {
             if (m_payloadBytes != 0) {
@@ -593,7 +633,10 @@ public:
                 m_cmdLen += take;
                 i += take;
                 if (m_cmdLen == m_cmdNeed) {
-                    CommandBytesArrived();
+                    if (const Event event = CommandBytesArrived(); event != Event::None) {
+                        m_behind = count - i;
+                        return event;
+                    }
                 }
             } else if (const uint32_t header = m_parserIdle ? kCommandHeaderBytes[bytes[i]] : 0u; header != 0) {
                 // A command whose bytes are all here is framed in place.
@@ -603,7 +646,7 @@ public:
                         const uint32_t length = XfLoadBytes(cmd);
                         if (length > kFifoParserBufferBytes - 3) {
                             Invalidate();
-                            return;
+                            break;
                         }
                         if (length <= count - i) {
                             i += length;
@@ -611,7 +654,10 @@ public:
                         }
                     } else {
                         i += header;
-                        CommandArrived(cmd);
+                        if (const Event event = CommandArrived(cmd); event != Event::None) {
+                            m_behind = count - i;
+                            return event;
+                        }
                         continue;
                     }
                 }
@@ -620,12 +666,18 @@ public:
                 Invalidate();
             }
         }
+        if (!m_valid && FindCopyRegister(bytes + i, count - i)) {
+            m_behind = count - i;
+            return Event::Lost;
+        }
+        return Event::None;
     }
 
-    // A call of the list at guest `addr`, read from guest RAM unless the copy remembers it.
-    void CallGuestDisplayList(uint32_t addr, uint32_t size) {
+    // a call of the list at guest `addr`, read from guest RAM unless the copy remembers it. Returns
+    // where the first efb copy in it ends, and leaves the rest of the list to another call, or 0.
+    uint32_t CallGuestDisplayList(uint32_t addr, uint32_t size) {
         if (!m_valid) {
-            return;
+            return 0;
         }
         const uint8_t* bytes = nullptr;
         bool resolved = false;
@@ -644,7 +696,7 @@ public:
                 holds = GxGuestWrite::CanSkipDigest(entry->stamp, generation) && entry->layout == LayoutKey();
             }
             if (holds && Replay(m_memo.Touch(*entry))) {
-                return;
+                return 0;
             }
         }
         if (!sampled) {
@@ -662,6 +714,7 @@ public:
                 generation != GxGuestWrite::kUntracked && !ListMemo::ComparesByDigest(size, walk.drawn);
             m_memo.Store(addr, size, generation, byLayout ? LayoutKey() : 0u, bytes, walk);
         }
+        return walk.copyEnd;
     }
 
     // A list call leaves the FIFO parser alone; only the list's own commands matter. An open
@@ -704,6 +757,16 @@ public:
     uint32_t PayloadBytes() const { return m_payloadBytes; }
 
 private:
+    // nothing frames the stream here, so a copy register can only be guessed from its bytes.
+    bool FindCopyRegister(const uint8_t* bytes, uint32_t count) {
+        bool found = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            found |= m_lastByte == GxCmd::GX_LOAD_BP_REG_CMD && GxCopyRegs::Contains(bytes[i]);
+            m_lastByte = bytes[i];
+        }
+        return found;
+    }
+
     void ResetParser(bool idle) {
         m_payloadBytes = 0;
         m_cmdLen = 0;
@@ -723,7 +786,7 @@ private:
         m_cmdNeed = header;
     }
 
-    [[gnu::noinline]] void CommandBytesArrived() {
+    [[gnu::noinline]] Event CommandBytesArrived() {
         const uint8_t cmd = m_cmd[0];
         const uint8_t opcode = cmd & GxCmd::GX_OPCODE_MASK_CMD;
         if (opcode == GxCmd::GX_LOAD_XF_REG_CMD && m_cmdNeed == 5) {
@@ -733,11 +796,11 @@ private:
             if (m_cmdNeed > kFifoParserBufferBytes - 3) {
                 Invalidate();
             }
-            return;
+            return Event::None;
         }
         m_cmdLen = 0;
         m_cmdNeed = 0;
-        CommandArrived(m_cmd);
+        return CommandArrived(m_cmd);
     }
 
     // The whole size of an XF load, from its 5-byte header.
@@ -746,14 +809,19 @@ private:
     }
 
     // A whole command but an XF load, its header bytes at `bytes`, once the parser has framed it.
-    void CommandArrived(const uint8_t* bytes) {
+    Event CommandArrived(const uint8_t* bytes) {
         const uint8_t cmd = bytes[0];
         const uint8_t opcode = cmd & GxCmd::GX_OPCODE_MASK_CMD;
-        if (opcode == GxCmd::GX_LOAD_CP_REG_CMD) {
+        if (cmd == GxCmd::GX_LOAD_BP_REG_CMD) {
+            if (g_copyRegs.Load(GxStream::ReadBE32(bytes + 1))) {
+                m_behind = 0;
+                return Event::Copy;
+            }
+        } else if (opcode == GxCmd::GX_LOAD_CP_REG_CMD) {
             ApplyCpLoad(bytes[1], GxStream::ReadBE32(bytes + 2));
         } else if (GxStream::IsDisplayListCall(cmd)) {
             // The parser calls the list in place, then carries on with an empty buffer.
-            FifoListCall(GxStream::ReadBE32(bytes + 1), GxStream::ReadBE32(bytes + 5));
+            return FifoListCall(GxStream::ReadBE32(bytes + 1), GxStream::ReadBE32(bytes + 5));
         } else if (GxStream::IsDrawOpcode(opcode)) {
             const uint16_t vertexCount = GxStream::ReadBE16(bytes + 1);
             if (vertexCount != 0) {
@@ -764,6 +832,7 @@ private:
                                 [](GXAttrType type) { return type == GX_NONE; });
             }
         }
+        return Event::None;
     }
 
     // A remembered list's effect, when it is the one walking it again would have: false when its
@@ -909,6 +978,11 @@ private:
     // The VCD/VAT loads applied last whose fields nothing else has written since (KnownLoadIndex).
     uint32_t m_knownLoads = 0;
     uint32_t m_knownValues[26]{};
+    // the bytes behind the last event, and the list call it was for.
+    uint32_t m_behind = 0;
+    ListCall m_copyList;
+    // the byte before the next one while the copy is invalid.
+    uint8_t m_lastByte = 0;
     ListMemo m_memo;
 };
 

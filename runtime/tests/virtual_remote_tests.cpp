@@ -2,6 +2,8 @@
 #include "wiimote_extension.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -724,6 +726,280 @@ void CoreAccel() {
     CHECK((combined("swing_left", 50000) == Accel{638, 512, 0}));
 }
 
+const Bytes kUnplugged{0x20, 0, 0, 0, 0, 0, 0xC0};
+const Bytes kPlugged{0x20, 0, 0, 2, 0, 0, 0xC0};
+
+struct MotionPad : Pad {
+    static constexpr double kSeconds = 0.01;
+    uint64_t now = 0;
+    // degrees the game has summed about the remote's left, back and up axes
+    std::array<double, 3> turned{}, rate{};
+    bool fast = false;
+
+    void Answer(const Bytes& bytes) { CHECK(Pop(now) && report == bytes); }
+    Bytes Registers(uint8_t device, uint8_t address, uint8_t count) {
+        Send({0x17, 4, device, 0, address, 0, count});
+        return Read(address, count, now);
+    }
+    void Set(uint8_t device, uint8_t address, uint8_t value) {
+        Send({0x16, 4, device, 0, address, 1, value});
+        Answer({0x22, 0, 0, 0x16, 0});
+    }
+    void Start(uint8_t mode, Extension extension) {
+        remote.Reset(extension);
+        Set(0xA6, 0xFE, mode);
+        now += 10000;
+        if (extension != Extension::None) Answer(kUnplugged);
+        Answer(kPlugged);
+        Send({0x12, 4, 0x35});
+    }
+    Bytes Next() {
+        now += 10000;
+        CHECK(Pop(now) && report.size() == 22 && report[0] == 0x35);
+        const auto* data = report.data() + 6;
+        if (data[5] & 2) {
+            auto speed = [&](int low, int high, bool slow) {
+                const int raw = data[low] | ((data[high] >> 2) << 8);
+                if (!slow) fast = true;
+                return (raw - 8192) * (slow ? 270. / 5400 : 1200. / 5333);
+            };
+            rate = {speed(2, 5, data[3] & 1), speed(1, 4, data[4] & 2), speed(0, 3, data[3] & 2)};
+        }
+        // kpad repeats the last speed on extension frames
+        for (int i = 0; i < 3; ++i) turned[i] += rate[i] * kSeconds;
+        return {report.begin() + 6, report.end()};
+    }
+    void Hold(std::string_view first, std::string_view second = {}, int reports = 200) {
+        const auto extension = input.extension;
+        input = Wiimote::MapRemoteInput(Extension::None, [=](std::string_view key) {
+            return !key.empty() && (key == first || key == second) ? 1.f : 0.f;
+        }, true, 0);
+        input.extension = extension;
+        while (reports--) Next();
+    }
+    void ExpectTurn(double left, double back, double up) {
+        CHECK(std::abs(turned[0] - left) < 0.01);
+        CHECK(std::abs(turned[1] - back) < 0.01);
+        CHECK(std::abs(turned[2] - up) < 0.01);
+        turned = {};
+    }
+};
+
+void TestMotionPlusSwitch() {
+    MotionPad pad;
+    pad.remote.Reset(Extension::Nunchuk);
+    CHECK(pad.Registers(0xA6, 0xFA, 6) == Bytes({0, 0, 0xA6, 0x20, 0, 5}));
+    pad.Set(0xA6, 0xF0, 0x55);
+    pad.Set(0xA6, 0xFE, 0);
+    const Bytes nunchuk{0, 0, 0xA4, 0x20, 0, 0};
+    const auto calibration = pad.Registers(0xA4, 0x20, 16);
+    CHECK(pad.Registers(0xA4, 0xFA, 6) == nunchuk);
+    pad.Send({0x12, 4, 0x35});
+    pad.Next();
+
+    pad.Set(0xA6, 0xFE, 5);
+    for (uint8_t device : {0xA4, 0xA6}) {
+        pad.Send({0x17, 4, device, 0, 0xFE, 0, 2});
+        CHECK(pad.Pop(pad.now) && pad.report[0] == 0x21 && pad.report[3] == 0xF7);
+    }
+    CHECK(!pad.Pop(pad.now + 9999));
+    pad.now += 10000;
+    pad.Answer(kUnplugged);
+    pad.Answer(kPlugged);
+    // nothing arrives until the game picks a report again
+    pad.now += 10000;
+    CHECK(!pad.Pop(pad.now));
+    pad.Send({0x12, 4, 0x35});
+    pad.Next();
+    CHECK(pad.Registers(0xA4, 0xF0, 16) == Bytes({0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0xA4, 0x20, 5, 5}));
+    CHECK(pad.Registers(0xA4, 0x40, 16) == calibration);
+    pad.Send({0x16, 4, 0xA6, 0, 0xFE, 1, 4});
+    pad.Answer({0x22, 0, 0, 0x16, 7});
+    pad.Set(0xA4, 0xFB, 0);
+    pad.Set(0xA4, 0xFE, 4);
+    CHECK(pad.Registers(0xA4, 0xFE, 2) == Bytes({4, 5}));
+
+    pad.Set(0xA4, 0xF0, 0x55);
+    pad.now += 10000;
+    pad.Answer(kUnplugged);
+    pad.Answer(kPlugged);
+    CHECK(pad.Registers(0xA4, 0xFA, 6) == nunchuk);
+    CHECK(pad.Registers(0xA6, 0xFA, 6) == Bytes({0, 0, 0xA6, 0x20, 0, 5}));
+
+    pad.Start(7, Extension::Classic);
+    CHECK(pad.Registers(0xA4, 0xF6, 4) == Bytes({1, 2, 0, 1}));
+    pad.remote.Reset(Extension::Classic);
+    CHECK(pad.Registers(0xA6, 0xFE, 2) == Bytes({0, 5}));
+
+    // without an extension only motionplus itself comes and goes
+    pad.Start(4, Extension::None);
+    pad.Next();
+    pad.Set(0xA4, 0xFE, 0);
+    pad.now += 10000;
+    pad.Answer(kUnplugged);
+    CHECK(!pad.Pop(pad.now));
+    pad.Send({0x17, 4, 0xA4, 0, 0xFA, 0, 6});
+    CHECK(pad.Pop(pad.now) && pad.report[3] == 0xF7);
+}
+
+void TestMotionPlusCalibration() {
+    MotionPad pad;
+    pad.remote.Reset(Extension::None);
+    Bytes data = pad.Registers(0xA6, 0x20, 16);
+    const Bytes slow = pad.Registers(0xA6, 0x30, 16);
+    data.insert(data.end(), slow.begin(), slow.end());
+    uint32_t crc = ~0u;
+    for (size_t i = 0; i < 30; ++i) {
+        if (i == 14 || i == 15) continue;
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (crc & 1 ? 0xEDB88320u : 0);
+    }
+    crc = ~crc;
+    CHECK(((data[14] << 8) | data[15]) == static_cast<int>(crc >> 16));
+    CHECK(((data[30] << 8) | data[31]) == static_cast<int>(crc & 0xFFFF));
+    for (int block : {0, 16}) {
+        auto word = [&](int i) { return static_cast<int16_t>((data[block + i] << 8) | data[block + i + 1]); };
+        for (int axis = 0; axis < 3; ++axis) {
+            CHECK(5000 + word(axis * 2) / 10 == 8192);
+            const int scale = word(6 + axis * 2) / 10;
+            const int expected = block ? 5400 : 5333;
+            CHECK(scale + (scale < 0 ? -4000 : 4000) == (axis == 1 ? -expected : expected));
+        }
+        CHECK(data[block + 12] * 6 == (block ? 270 : 1200));
+    }
+}
+
+void TestMotionPlusChallenge() {
+    MotionPad pad;
+    pad.Start(4, Extension::None);
+    auto progress = [&] { return pad.Registers(0xA4, 0xF7, 1)[0]; };
+    auto wait = [&](uint64_t us) {
+        pad.now += us;
+        pad.Pop(pad.now);
+    };
+    auto value = [&](uint8_t low) {
+        Bytes expected(16);
+        expected[0] = low;
+        CHECK(pad.Registers(0xA4, 0x50, 16) == expected);
+        expected[0] = 0;
+        for (uint8_t address : {0x60, 0x70, 0x80}) CHECK(pad.Registers(0xA4, address, 16) == expected);
+    };
+    CHECK(progress() == 2);
+    wait(1'499'999);
+    CHECK(progress() == 2);
+    wait(1);
+    CHECK(progress() == 0x0E);
+    value(4);
+    pad.Set(0xA4, 0xF1, 0);
+    CHECK(progress() == 0x14);
+    wait(30'000);
+    CHECK(progress() == 0x1A);
+    value(2);
+    pad.Set(0xA4, 0xF1, 1);
+    wait(1'199'999);
+    CHECK(progress() == 0x14);
+    wait(1);
+    CHECK(progress() == 0x1A);
+    CHECK(pad.Registers(0xA4, 0x50, 4) == Bytes({0x40, 0x2D, 0x73, 0x76}));
+    CHECK(pad.Registers(0xA4, 0x8C, 4) == Bytes({0xE6, 0x44, 0x47, 0x55}));
+}
+
+void TestMotionPlusGyro() {
+    MotionPad pad;
+    Bytes still{0, 0, 0, 0x83, 0x82, 0x82};
+    still.resize(16);
+    pad.Start(4, Extension::None);
+    for (int i = 0; i < 100; ++i) CHECK(pad.Next() == still);
+    CHECK(pad.report[3] == 128 && pad.report[4] == 128 && pad.report[5] == 154);
+
+    // each pose settles at zero speed, with gravity where the turn left it
+    auto pose = [&](std::string_view key, double left, double back, double up) {
+        pad.Hold(key);
+        CHECK(pad.Next() == still);
+        for (int i = 0; i < 3; ++i) CHECK(pad.report[3 + i] == pad.input.accel[i] >> 2);
+        pad.ExpectTurn(left, back, up);
+        pad.Hold({});
+        CHECK(pad.Next() == still);
+        pad.ExpectTurn(-left, -back, -up);
+    };
+    pose("tilt_right", 0, -85, 0);
+    pose("tilt_left", 0, 85, 0);
+    pose("tilt_up", 85, 0, 0);
+    pose("tilt_down", -85, 0, 0);
+
+    pad.Hold("point_left");
+    pad.ExpectTurn(0, 0, 400 * 42. / 1024);
+    pad.Hold({});
+    pad.ExpectTurn(0, 0, -400 * 42. / 1024);
+    pad.Hold("point_up");
+    pad.ExpectTurn(-350 * 42. / 1024, 0, 0);
+    // a remote that points away from the screen keeps its aim
+    pad.input.pointer = {};
+    for (int i = 0; i < 10; ++i) CHECK(pad.Next() == still);
+    pad.Hold({});
+    pad.turned = {};
+
+    // a swing leaves quickly and comes back at a slow, readable speed
+    pad.fast = false;
+    pad.Hold("swing_left", {}, 10);
+    CHECK(pad.fast && pad.turned[2] > 45 && pad.report[3] > 128);
+    pad.Hold("swing_left");
+    pad.ExpectTurn(0, 0, 60);
+    pad.fast = false;
+    pad.Hold({});
+    CHECK(!pad.fast);
+    pad.ExpectTurn(0, 0, -60);
+    pad.Hold("swing_up");
+    pad.ExpectTurn(-60, 0, 0);
+    pad.Hold({});
+    pad.turned = {};
+
+    // sideways from a raised remote is still a turn of its tip, not a twist
+    pad.Hold("tilt_down");
+    pad.turned = {};
+    pad.Hold("tilt_down", "swing_left");
+    pad.ExpectTurn(0, 0, 60);
+}
+
+void TestMotionPlusPassthrough() {
+    MotionPad pad;
+    Bytes gyro{0, 0, 0, 0x83, 0x83, 0x82}, nunchuk{0x12, 0x34, 0x56, 0x78, 0x9B, 0x74};
+    Bytes classic{0x41, 0x20, 0x10, 0x1F, 0xFF, 0xFC};
+    for (auto* data : {&gyro, &nunchuk, &classic}) data->resize(16);
+    pad.input.extension = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xE9};
+    pad.Start(5, Extension::Nunchuk);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(pad.Next() == gyro);
+        CHECK(pad.Next() == nunchuk);
+    }
+    pad.Hold("tilt_right");
+    pad.ExpectTurn(0, -85, 0);
+    pad.Set(0xA4, 0xFE, 4);
+    pad.Next();
+    for (int i = 0; i < 4; ++i) CHECK(pad.Next() == gyro);
+
+    pad.input = {};
+    pad.input.extension = {0x40, 0x21, 0x10, 0x1F, 0xFE, 0xFD};
+    pad.Start(7, Extension::Classic);
+    CHECK(pad.Next() == gyro);
+    CHECK(pad.Next() == classic);
+
+    // the overlay must not mistake a real remote's gyro data for the nunchuk it saw before
+    Wiimote::ExtensionState overlay;
+    auto identify = [&](const Bytes& reply) {
+        const Bytes request{0x17, 4, 0xA4, 0, 0xFA, 0, 6};
+        overlay.ObserveOutput(request.data(), request.size());
+        overlay.ObserveInput(reply.data(), reply.size());
+    };
+    identify({0x21, 0, 0, 0x50, 0, 0xFA, 0, 0, 0xA4, 0x20, 0, 0});
+    overlay.ObserveInput(kUnplugged.data(), kUnplugged.size());
+    identify({0x21, 0, 0, 0x50, 0, 0xFA, 0, 0, 0xA4, 0x20, 5, 5});
+    pad.Next();
+    auto blocked = pad.report;
+    overlay.Neutralize(blocked);
+    CHECK(blocked == pad.report);
+}
+
 } // namespace
 
 int main() {
@@ -744,6 +1020,11 @@ int main() {
     TestPointer();
     TestMouseReportQueue();
     CoreAccel();
+    TestMotionPlusSwitch();
+    TestMotionPlusCalibration();
+    TestMotionPlusChallenge();
+    TestMotionPlusGyro();
+    TestMotionPlusPassthrough();
     std::printf("virtual remote tests passed\n");
     return EXIT_SUCCESS;
 }

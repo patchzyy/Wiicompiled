@@ -600,6 +600,18 @@ static const char* ReadIsfsPath(uint32_t address, uint32_t length, uint32_t offs
     return path;
 }
 
+static int32_t IsfsResult(int32_t nandResult) {
+    switch (nandResult) {
+        case NAND_RESULT_OK: return ISFS_OK;
+        case NAND_RESULT_INVALID: return ISFS_EINVAL;
+        case NAND_RESULT_EXISTS: return ISFS_EEXIST;
+        case NAND_RESULT_NOEXISTS: return ISFS_ENOENT;
+        case NAND_RESULT_OPENFD: return ISFS_EFDOPEN;
+        case NAND_RESULT_MAXDEPTH: return ISFS_ENAMELEN;
+        default: return ISFS_EUNKNOWN;
+    }
+}
+
 static std::filesystem::path IsfsPath(uint32_t address, uint32_t length, uint32_t offset = 0) {
     return TranslateNandPath(ReadIsfsPath(address, length, offset));
 }
@@ -653,14 +665,7 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
                     if (hostPath.empty()) return ISFS_EINVAL;
                     return PathExists(hostPath) ? ISFS_OK : ISFS_ENOENT;
                 }
-                switch (NandCreateEntry(path, cmd == ISFS_IOCTL_CREATEDIR)) {
-                    case NAND_RESULT_OK: return ISFS_OK;
-                    case NAND_RESULT_INVALID: return ISFS_EINVAL;
-                    case NAND_RESULT_EXISTS: return ISFS_EEXIST;
-                    case NAND_RESULT_NOEXISTS: return ISFS_ENOENT;
-                    case NAND_RESULT_MAXDEPTH: return ISFS_ENAMELEN;
-                    default: return ISFS_EUNKNOWN;
-                }
+                return IsfsResult(NandCreateEntry(path, cmd == ISFS_IOCTL_CREATEDIR));
             }
 
             case ISFS_IOCTL_DELETE: {
@@ -696,12 +701,8 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
                 const auto dstHost = IsfsPath(inBufPtr, inLen, 0x40);
                 if (srcHost.empty() || dstHost.empty() || srcHost == GetNandBasePath() ||
                     dstHost == GetNandBasePath()) return ISFS_EINVAL;
-                if (!PathExists(srcHost) || !IsDirectory(dstHost.parent_path())) return ISFS_ENOENT;
                 std::lock_guard<std::mutex> lock(g_fdMutex);
-                const auto result = g_fileHandles.Rename(srcHost, dstHost);
-                if (result == NAND_RESULT_OPENFD) return ISFS_EFDOPEN;
-                if (result == NAND_RESULT_INVALID) return ISFS_EINVAL;
-                return result == NAND_RESULT_OK ? ISFS_OK : ISFS_EIO;
+                return IsfsResult(g_fileHandles.Rename(srcHost, dstHost));
             }
 
             case ISFS_IOCTL_GETSTATS: {

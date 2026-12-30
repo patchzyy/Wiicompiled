@@ -7,6 +7,7 @@
 
 #include "aurora_events.h"
 #include "hle_stubs.h"
+#include "memory.h"
 #include "os_exit.h"
 #include "platform/host_platform.h"
 #include "ppc_runtime.h"
@@ -20,6 +21,7 @@
 #include <SDL3/SDL_process.h>
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_stdinc.h>
+#include <SDL3/SDL_timer.h>
 
 #include <chrono>
 #include <cstdint>
@@ -33,6 +35,7 @@
 namespace {
 
 std::vector<std::string> g_launchArguments;
+constexpr char kSkippedProgram[] = "WIICOMPILED_SKIPPED_PROGRAM";
 
 [[noreturn]] void EndProcess() noexcept {
     std::fflush(stdout);
@@ -62,7 +65,7 @@ bool ReportRestart(const char* session, SDL_Process* process, int64_t started) n
     return false;
 }
 
-bool StartNewInstance() noexcept {
+bool StartNewInstance(const char* skippedProgram) noexcept {
     const auto executable = RuntimePlatform::ExecutablePath();
     if (!executable) {
         RT_LOGF(RT_TAG_OS, "Could not find the game executable to start again\n");
@@ -84,6 +87,8 @@ bool StartNewInstance() noexcept {
     SDL_Environment* environment = SDL_CreateEnvironment(true);
     if (environment != nullptr) {
         if (!managed) SDL_UnsetEnvironmentVariable(environment, "WIICOMPILED_NO_FATAL_POPUP");
+        if (skippedProgram) SDL_SetEnvironmentVariable(environment, kSkippedProgram, skippedProgram, true);
+        else SDL_UnsetEnvironmentVariable(environment, kSkippedProgram);
 #if defined(__linux__)
         if (SDL_GetEnvironmentVariable(environment, LinuxGraphicsRetry::Marker)) {
             SDL_UnsetEnvironmentVariable(environment, LinuxGraphicsRetry::Marker);
@@ -134,15 +139,36 @@ bool StartNewInstance() noexcept {
     EndProcess();
 }
 
-[[noreturn]] void RestartGame(const char* request) noexcept {
+[[noreturn]] void RestartGame(const char* request, const char* skippedProgram = nullptr) noexcept {
     RT_LOGF(RT_TAG_OS, "%s: starting the game again\n", request);
     // Waits for submitted save commits so the new instance reads them. A file still open for
     // writing is not published, like a window close; the game finishes its saves before it exits.
     PrepareForAuroraWindowClose();
-    if (!StartNewInstance()) {
+    if (!StartNewInstance(skippedProgram)) {
         RT_LOGF(RT_TAG_OS, "%s: closing the game instead\n", request);
     }
     EndProcess();
+}
+
+// only the disc's main program is compiled. any other one counts as finished
+// right away, and those hand back by starting the main program again.
+[[noreturn]] void StartProgram(const char* request, uint32_t pathAddress) noexcept {
+    std::string path;
+    while (path.size() < 256 && Memory::Contains(pathAddress, 1)) {
+        const char c = static_cast<char>(*Memory::GetPointer(pathAddress++, 1));
+        if (!c) break;
+        path += c;
+    }
+    // an empty path is the main program itself
+    if (path.empty()) RestartGame(request);
+    const char* skipped = std::getenv(kSkippedProgram);
+    if (skipped && path == skipped && SDL_GetTicks() < 60'000) {
+        RT_LOGF(RT_TAG_OS, "%s: the game can't continue without '%s', which isn't compiled\n", request, path.c_str());
+        CloseGame(request);
+    }
+    RT_LOGF(RT_TAG_OS, "%s: '%s' is a separate program on the disc and isn't compiled, continuing as if it had finished\n",
+            request, path.c_str());
+    RestartGame(request, path.c_str());
 }
 
 } // namespace
@@ -189,3 +215,29 @@ extern "C" void OSLaunchDiskl_HLE(CpuContext* ctx) {
 }
 
 PPC_NATIVE_OVERRIDE_VOID(OSLaunchDiskl, OSLaunchDiskl_HLE, (CpuContext* ctx), (ctx));
+
+// OSExecl(path, arg0, ...) and OSExecv(path, argv) (another program on the same disc)
+extern "C" void OSExecl_HLE(CpuContext* ctx) {
+    StartProgram("OSExecl", ctx->gpr[3]);
+}
+
+PPC_NATIVE_OVERRIDE_VOID(OSExecl, OSExecl_HLE, (CpuContext* ctx), (ctx));
+
+extern "C" void OSExecv_HLE(CpuContext* ctx) {
+    StartProgram("OSExecv", ctx->gpr[3]);
+}
+
+PPC_NATIVE_OVERRIDE_VOID(OSExecv, OSExecv_HLE, (CpuContext* ctx), (ctx));
+
+// SCGetMplsMoviePlay() (whether this console has shown the MotionPlus introduction)
+// that introduction is such a separate program, and leaves this setting on when it finishes
+extern "C" uint32_t SCGetMplsMoviePlay_HLE() {
+    static bool logged = false;
+    if (!logged) {
+        RT_LOGF(RT_TAG_OS, "The MotionPlus introduction is a separate program on the disc, treating it as already watched\n");
+        logged = true;
+    }
+    return 1;
+}
+
+PPC_NATIVE_OVERRIDE(SCGetMplsMoviePlay, SCGetMplsMoviePlay_HLE, uint32_t, (), ());

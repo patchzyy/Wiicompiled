@@ -112,6 +112,93 @@ public sealed class PairedFlowCodeGenTests
         Assert.Contains("SetCRFloatResident(cr, 3, f1.d, f2.d);", code, StringComparison.Ordinal);
     }
 
+    private const string UnpackF1 = "f1.d = PPC_PsToScalarInline(f1.d);";
+
+    [Fact]
+    public void PairedReturnIsUnpackedAfterLaterStores()
+    {
+        var code = Emit(Block("entry",
+            new IrCall("f1", "PPC_PsMul", [IrValue.Register("f2"), IrValue.Register("f3")]),
+            new IrStore(new IrAddress("r3", 0), IrValue.Register("r4"), 4),
+            new IrReturn(null)));
+
+        var unpack = code.IndexOf(UnpackF1, StringComparison.Ordinal);
+        Assert.True(unpack > code.IndexOf("PPC_PsMul", StringComparison.Ordinal), code);
+        Assert.True(unpack < code.IndexOf("ctx->fpr[1] = f1", unpack, StringComparison.Ordinal), code);
+        Assert.Equal(unpack, code.LastIndexOf(UnpackF1, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void EveryReturnPathHandsBackAScalar()
+    {
+        var code = Emit(
+            Block("entry", new IrBranch("beq", "paired", "scalar")),
+            Block("paired",
+                new IrCall("f1", "PPC_PsMul", [IrValue.Register("f2"), IrValue.Register("f3")]),
+                new IrJump("exit")),
+            Block("scalar", new IrAssign("f1", IrValue.Register("f4")), new IrJump("exit")),
+            Block("exit", new IrReturn(null)));
+
+        // only the paired path converts, on its way to the shared return
+        var unpack = code.IndexOf(UnpackF1, StringComparison.Ordinal);
+        Assert.True(unpack > code.IndexOf("PPC_PsMul", StringComparison.Ordinal), code);
+        Assert.Equal(unpack, code.LastIndexOf(UnpackF1, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ScalarReturnIsLeftAlone()
+    {
+        var code = Emit(Block("entry", new IrAssign("f1", IrValue.Register("f4")), new IrReturn(null)));
+
+        Assert.DoesNotContain("PPC_PsToScalarInline", code, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnknownCalleesGetScalarArguments(bool jump)
+    {
+        IrInstruction pair = new IrCall("f2", "PPC_PsMul", [IrValue.Register("f3"), IrValue.Register("f4")]);
+        var code = jump
+            ? Emit(Block("entry", pair, new IrIndirectJump(IrValue.Register("ctr"))))
+            : Emit(Block("entry", pair,
+                new IrIndirectCall(string.Empty, IrValue.Register("ctr"), [IrValue.Register("f2")]),
+                new IrReturn(null)));
+
+        var unpack = code.IndexOf("ctx->fpr[2].d = PPC_PsToScalarInline(ctx->fpr[2].d);", StringComparison.Ordinal);
+        Assert.True(unpack > code.IndexOf("PPC_PsMul", StringComparison.Ordinal), code);
+        Assert.True(unpack < code.IndexOf(jump ? "InvokeIndirectJump(" : "InvokeIndirectCpu(", StringComparison.Ordinal), code);
+    }
+
+    [Fact]
+    public void GuessedJumpTableUnpacksRegistersOnEveryWayIn()
+    {
+        var code = Emit(
+            Block("entry", new IrBranch("beq", "paired", "scalar")),
+            Block("paired",
+                new IrCall("f31", "PPC_PsMul", [IrValue.Register("f2"), IrValue.Register("f3")]),
+                new IrJump("table")),
+            Block("scalar", new IrAssign("f31", IrValue.Register("f4")), new IrJump("table")),
+            Block("table", new IrJumpTable("ctr", [new IrJumpTableCase(0x80006020, "exit")], BoundIsGuessed: true)),
+            Block("exit", new IrReturn(null)));
+
+        Assert.Contains("f31.d = PPC_PsToScalarInline(f31.d);", code, StringComparison.Ordinal);
+    }
+
+    private static IrBasicBlock Block(string label, params IrInstruction[] instructions) => new(label, instructions);
+
+    private static string Emit(params IrBasicBlock[] blocks)
+    {
+        var types = Enumerable.Range(0, 32)
+            .SelectMany(static i => new[] { ($"f{i}", (ValueRepresentation)ValueRepresentation.Float64), ($"r{i}", ValueRepresentation.UInt32) })
+            .Append(("ctr", ValueRepresentation.UInt32))
+            .Append(("cr0", ValueRepresentation.UInt32))
+            .ToDictionary(static pair => pair.Item1, static pair => pair.Item2);
+        return new CxxLinearCodeGenerator().Emit(
+            0x80006010, new SsaTransformer().Convert(new IrFunction("paired_exit", "entry", blocks)),
+            new FunctionAbiClassification("paired_exit", ValueRepresentation.Void), new RepresentationEnvironment(types));
+    }
+
     [Fact]
     public void ExternalEntryFprsStayScalarAcrossBackedge()
     {

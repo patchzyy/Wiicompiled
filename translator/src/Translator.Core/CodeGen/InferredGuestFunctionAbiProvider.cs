@@ -339,7 +339,6 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
         var linearCfg = IrCfg.Build(linear);
         var argumentRegisters = InferArgumentRegisters(linear, linearCfg);
         var scalarFloatArgs = InferScalarFloatArguments(linear, linearCfg);
-        var returnsPairedScalarFloat = false;
         var writesFloatReturnRegister = false;
 
         try
@@ -351,25 +350,14 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
             var types = new RepresentationClassifier().Classify(ssa.Function);
             var signature = new FunctionAbiClassifier().Classify($"func_{entryPoint:X8}", WithoutThunkCalls(ssa.Function), types);
             writesFloatReturnRegister = signature.ReturnRepresentation is ValueRepresentation { IsFloat: true };
-
-            if (writesFloatReturnRegister)
-            {
-                // The SSA transformer returns a *renamed* function with phi nodes inserted, so its
-                // CFG is not necessarily the linear one; only reuse linearCfg for the same function.
-                // Kept behind the float-return check so the CFG is built exactly when it was before.
-                var ssaCfg = ReferenceEquals(ssa.Function, linear) ? linearCfg : IrCfg.Build(ssa.Function);
-                returnsPairedScalarFloat = InferReturnsPairedScalarFloat(ssa.Function, ssaCfg, signature);
-            }
         }
         catch
         {
-            returnsPairedScalarFloat = false;
             writesFloatReturnRegister = false;
         }
 
         return new GuestFunctionAbi(
             scalarFloatArgs,
-            returnsPairedScalarFloat,
             writesFloatReturnRegister,
             argumentRegisters: argumentRegisters);
     }
@@ -601,7 +589,7 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
                 break;
 
             case IrIndirectJump indirectJump:
-                foreach (var use in RegisterUsesFromValues(Values(indirectJump.Target)))
+                foreach (var use in RegisterUsesFromValues(PpcLifter.AbiCallArguments.Prepend(indirectJump.Target)))
                 {
                     yield return use;
                 }
@@ -635,6 +623,10 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
                 if (!string.IsNullOrWhiteSpace(table.Selector))
                 {
                     yield return Base(table.Selector);
+                }
+                if (table.BoundIsGuessed)
+                {
+                    foreach (var use in RegisterUsesFromValues(PpcLifter.AbiCallArguments)) yield return use;
                 }
                 break;
 
@@ -991,6 +983,13 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
                 KillFloatAlias(icall.Destination, keys, aliases);
                 break;
 
+            case IrIndirectJump or IrJumpTable { BoundIsGuessed: true }:
+                foreach (var arg in PpcLifter.AbiCallArguments)
+                {
+                    MarkScalarUse(arg, keys, aliases, scalarArgs);
+                }
+                break;
+
             case IrSetCrField setCr:
                 MarkScalarUse(setCr.Left, keys, aliases, scalarArgs);
                 MarkScalarUse(setCr.Right, keys, aliases, scalarArgs);
@@ -1070,197 +1069,6 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
         !PpcFloatCallSemantics.IsPairedConsumerTarget(target) &&
         PpcFloatCallSemantics.IsScalarFloatConsumerTarget(target);
 
-    private bool InferReturnsPairedScalarFloat(
-        IrFunction function,
-        IrCfg cfg,
-        FunctionAbiClassification signature)
-    {
-        if (signature.ReturnRepresentation is not ValueRepresentation { IsFloat: true })
-        {
-            return false;
-        }
-
-        var roots = SsaTransformer.FindRoots(cfg);
-        var allFloatRegisters = Enumerable.Range(0, 32)
-            .Select(static i => $"f{i}")
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var inMap = function.Blocks.ToDictionary(
-            static b => b.Label,
-            b => b.Label.Equals(function.EntryLabel, StringComparison.OrdinalIgnoreCase)
-                ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-                : new HashSet<string>(allFloatRegisters, StringComparer.OrdinalIgnoreCase),
-            StringComparer.OrdinalIgnoreCase);
-        var outMap = function.Blocks.ToDictionary(
-            static b => b.Label,
-            b => b.Label.Equals(function.EntryLabel, StringComparison.OrdinalIgnoreCase)
-                ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-                : new HashSet<string>(allFloatRegisters, StringComparer.OrdinalIgnoreCase),
-            StringComparer.OrdinalIgnoreCase);
-
-        var changed = true;
-        while (changed)
-        {
-            changed = false;
-            foreach (var block in function.Blocks)
-            {
-                var preds = cfg.Predecessors(block.Label);
-                HashSet<string> newIn;
-                // the caller also reaches the entry block, always with scalar registers.
-                var isEntry = roots.Contains(block.Label);
-                if (isEntry || preds.Count == 0)
-                {
-                    newIn = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                }
-                else
-                {
-                    newIn = new HashSet<string>(outMap[preds[0]], StringComparer.OrdinalIgnoreCase);
-                    foreach (var pred in preds.Skip(1))
-                    {
-                        newIn.IntersectWith(outMap[pred]);
-                    }
-                }
-
-                var newOut = new HashSet<string>(newIn, StringComparer.OrdinalIgnoreCase);
-                foreach (var ins in block.Instructions)
-                {
-                    if (isEntry && ins is IrPhi) continue;
-                    ProcessReturnPairedInstruction(ins, outMap, newOut);
-                }
-
-                if (!newIn.SetEquals(inMap[block.Label]))
-                {
-                    inMap[block.Label] = newIn;
-                    changed = true;
-                }
-
-                if (!newOut.SetEquals(outMap[block.Label]))
-                {
-                    outMap[block.Label] = newOut;
-                    changed = true;
-                }
-            }
-        }
-
-        var returnBlocks = function.Blocks
-            .Where(static b => b.Instructions.LastOrDefault() is IrReturn)
-            .ToList();
-        return returnBlocks.Count > 0 &&
-               returnBlocks.All(b => outMap.TryGetValue(b.Label, out var state) && state.Contains("f1"));
-    }
-
-    private void ProcessReturnPairedInstruction(
-        IrInstruction ins,
-        IReadOnlyDictionary<string, HashSet<string>> blockOut,
-        HashSet<string> pairedSet)
-    {
-        switch (ins)
-        {
-            case IrPhi phi:
-                {
-                    var destBase = Base(phi.Destination);
-                    if (!IsFloatRegister(destBase))
-                    {
-                        break;
-                    }
-
-                    var allPaired = true;
-                    foreach (var (predLabel, src) in phi.Sources)
-                    {
-                        var srcBase = Base(src);
-                        if (!IsFloatRegister(srcBase) ||
-                            !blockOut.TryGetValue(predLabel, out var predOut) ||
-                            !predOut.Contains(srcBase))
-                        {
-                            allPaired = false;
-                            break;
-                        }
-                    }
-
-                    if (allPaired)
-                    {
-                        pairedSet.Add(destBase);
-                    }
-                    else
-                    {
-                        pairedSet.Remove(destBase);
-                    }
-                    break;
-                }
-
-            case IrCall call:
-                if (IsInlineThunk(call.Target, out var firstRestoredFloat))
-                {
-                    for (var reg = firstRestoredFloat; reg <= 31; reg++)
-                    {
-                        pairedSet.Remove($"f{reg}");
-                    }
-                    break;
-                }
-
-                if (IsGuestCallTarget(call.Target))
-                {
-                    // the caller unpacks scalar arguments before the call and leaves them that way.
-                    if (TryGetGuestFunctionAbi(call.Target, out var abi))
-                    {
-                        pairedSet.ExceptWith(abi.ScalarFloatArgumentRegisters);
-                    }
-                    pairedSet.Remove("f1");
-                }
-
-                if (!string.IsNullOrWhiteSpace(call.Destination))
-                {
-                    var destBase = Base(call.Destination);
-                    if (IsFloatRegister(destBase))
-                    {
-                        if (PpcFloatCallSemantics.IsPairedProducerTarget(call.Target))
-                        {
-                            pairedSet.Add(destBase);
-                        }
-                        else
-                        {
-                            pairedSet.Remove(destBase);
-                        }
-                    }
-                }
-                break;
-
-            case IrIndirectCall icall:
-                pairedSet.Remove("f1");
-                KillFloatPairedState(icall.Destination, pairedSet);
-                break;
-
-            case IrAssign assign:
-                {
-                    var destBase = Base(assign.Destination);
-                    if (!IsFloatRegister(destBase))
-                    {
-                        break;
-                    }
-
-                    if (assign.Value.Kind == "register" &&
-                        assign.Value.RegisterName != null &&
-                        IsFloatRegister(Base(assign.Value.RegisterName)) &&
-                        pairedSet.Contains(Base(assign.Value.RegisterName)))
-                    {
-                        pairedSet.Add(destBase);
-                    }
-                    else
-                    {
-                        pairedSet.Remove(destBase);
-                    }
-                    break;
-                }
-
-            case IrBinary bin:
-                KillFloatPairedState(bin.Destination, pairedSet);
-                break;
-
-            case IrLoad load:
-                KillFloatPairedState(load.Destination, pairedSet);
-                break;
-        }
-    }
-
     private static void MarkScalarUse(
         IrValue value,
         AliasKeys keys,
@@ -1336,14 +1144,6 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
             keys.TryGet(Base(destination), out var key))
         {
             aliases[key] = -1;
-        }
-    }
-
-    private static void KillFloatPairedState(string destination, HashSet<string> pairedSet)
-    {
-        if (!string.IsNullOrWhiteSpace(destination) && IsFloatRegister(Base(destination)))
-        {
-            pairedSet.Remove(Base(destination));
         }
     }
 

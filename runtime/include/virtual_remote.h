@@ -49,6 +49,11 @@ private:
     ReportChanges m_changes;
 };
 
+// a rotation from the player's axes to the remote's: left, toward the player and up
+struct Attitude {
+    float w = 1, x = 0, y = 0, z = 0;
+};
+
 class VirtualRemote {
 public:
     VirtualRemote();
@@ -61,6 +66,12 @@ private:
     void UpdateInput(const RemoteInput& input);
     void Memory(const uint8_t* data, size_t size, uint8_t hi, uint8_t lo);
     void Format(std::vector<uint8_t>& report, const RemoteInput& input);
+    void PushStatus(uint8_t hi, uint8_t lo);
+    void SwitchMotionPlus(uint8_t mode);
+    void WriteMotionPlus(uint8_t reg, uint8_t value);
+    void AdvanceMotionPlus(const RemoteInput& input, uint64_t nowUs);
+    void FollowMotion(const RemoteInput& input);
+    void MotionPlusData(uint8_t* out, const RemoteInput& input) const;
 
     uint8_t m_status = 0;
     uint8_t m_mode = 0x30;
@@ -74,6 +85,21 @@ private:
     std::array<uint8_t, 0x1700> m_eeprom{};
     std::array<uint8_t, 256> m_speaker{}, m_camera{}, m_extension{};
     std::optional<ExtCrypto::Tables> m_tables;
+    bool m_plugged = false;
+    bool m_reporting = true;
+    uint64_t m_nowUs = 0;
+
+    // nothing answers on the extension bus while motionplus switches on or off
+    bool m_switching = false;
+    uint64_t m_switchUs = 0, m_challengeUs = 0;
+    uint8_t m_motionMode = 0, m_nextMotionMode = 0; // zero while inactive
+    std::array<uint8_t, 256> m_motionPlus{};
+    bool m_gyroFrame = false;
+    std::optional<Attitude> m_attitude;
+    std::array<float, 3> m_rate{};
+    std::array<uint16_t, 3> m_accel{};
+    float m_swingLeft = 0, m_swingUp = 0;
+    IrPointer m_aim = IrPointer::FromScreen(0, 0);
 };
 
 } // namespace Wiimote

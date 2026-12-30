@@ -16,6 +16,10 @@
 #include <sys/syscall.h>
 #endif
 
+// defined in nand_fs.cpp.
+void LogNandError(const char* func, const char* fmt, ...);
+std::string HostPathText(const std::filesystem::path& path);
+
 enum NANDResult {
     NAND_RESULT_OK = 0,
     NAND_RESULT_ACCESS = -1,
@@ -106,6 +110,25 @@ inline void RenameNoReplace(const std::filesystem::path& from, const std::filesy
         }
     }
 #endif
+}
+
+// a save folder and /tmp can be on different mounts. copy beside the target, then publish in one step.
+inline std::error_code MoveAcrossMounts(const std::filesystem::path& from, const std::filesystem::path& to) {
+    namespace fs = std::filesystem;
+    std::error_code ec, ignored;
+    const auto scratch = RuntimeNandSettings::CreateScratchDirectory(to.parent_path(), "copy", ec, ".nandmove-");
+    if (!scratch) return ec;
+    const auto copy = *scratch / to.filename();
+    const bool directory = fs::is_directory(from, ec);
+    if (!ec) fs::copy(from, copy, fs::copy_options::recursive, ec);
+    if (!ec) {
+        if (directory) RenameNoReplace(copy, to, ec);
+        else fs::rename(copy, to, ec);
+    }
+    fs::remove_all(*scratch, ignored);
+    // the target is complete by now, so a failed removal only leaves a second copy.
+    if (!ec) fs::remove_all(from, ignored);
+    return ec;
 }
 
 // copy every file the target doesn't have yet, and return the first error.
@@ -282,16 +305,25 @@ public:
 
     int32_t Rename(const std::filesystem::path& from, const std::filesystem::path& to) {
         NandCommit::WaitForPendingCommits();
-        if (InUse(from) || InUse(to)) return NAND_RESULT_OPENFD;
         std::error_code ec;
+        if (!std::filesystem::exists(from, ec) || !std::filesystem::is_directory(to.parent_path(), ec))
+            return NAND_RESULT_NOEXISTS;
+        if (InUse(from) || InUse(to)) return NAND_RESULT_OPENFD;
         // ios allows moving a file between directories only under the same name.
         const bool directory = std::filesystem::is_directory(from, ec);
         if (ec) return NAND_RESULT_UNKNOWN;
         if (!directory && from.filename() != to.filename()) return NAND_RESULT_INVALID;
-        if (std::filesystem::exists(to, ec) && std::filesystem::is_directory(to, ec) != directory)
-            return NAND_RESULT_INVALID;
+        // a file replaces an older one. the sdk's safe close depends on it.
+        if (std::filesystem::exists(to, ec)) {
+            if (std::filesystem::is_directory(to, ec) != directory) return NAND_RESULT_INVALID;
+            if (directory) return NAND_RESULT_EXISTS;
+        }
         std::filesystem::rename(from, to, ec);
-        return ec ? NAND_RESULT_UNKNOWN : NAND_RESULT_OK;
+        if (ec == std::errc::cross_device_link) ec = MoveAcrossMounts(from, to);
+        if (!ec) return NAND_RESULT_OK;
+        LogNandError("Rename", "'%s' -> '%s' failed: %s", HostPathText(from).c_str(), HostPathText(to).c_str(),
+                     ec.message().c_str());
+        return NAND_RESULT_UNKNOWN;
     }
 
     int32_t Open(const std::filesystem::path& path, int32_t mode, OpenKind kind) {

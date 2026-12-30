@@ -1,6 +1,6 @@
 #include "memory.h"
 #include "guest_abi/guest_symbols.h"
-#include "hle/hollywood_gpio.h"
+#include "hle/hardware_registers.h"
 
 #include <algorithm>
 #include <array>
@@ -631,41 +631,9 @@ void Memory::Reset() {
     ClearPageTable();
 }
 
-namespace {
-// MMIO reads have no backing store or generic HLE. Answering zero (the old sparse fallback) turned
-// unimplemented devices into silent hangs, so unmapped reads throw like MMIO writes; every device
-// we do implement is hooked at the function level, so a hit here means a missing HLE hook.
-[[noreturn]] void ThrowMmioReadBlocked(uint32_t addr, size_t length) {
-    std::ostringstream reason;
-    reason << (MemoryInline::IsGpuFifoAddress(addr)
-                   ? "GPU FIFO read blocked (the gather pipe is write-only)"
-                   : "MMIO read blocked (non-GPU)")
-           << "; add HLE for this device instead of answering zero"
-           << " (active=0x" << std::hex << std::uppercase
-           << RecompMod::CurrentTranslatedExecutionAddress() << std::dec << std::nouppercase << ")";
-    throw Memory::AccessViolation(addr, length, reason.str());
-}
-
-template <typename T>
-void WriteMmioSubword(uint32_t addr, T value) {
-    const uint32_t base = addr & ~3u;
-    constexpr uint32_t last = 4 - sizeof(T);
-    constexpr uint32_t mask = sizeof(T) == 1 ? 0xFFu : 0xFFFFu;
-    const uint32_t shift = (last - (addr & last)) * 8u;
-    uint32_t word = 0;
-    if (!HollywoodGpio_Read32(base, word) ||
-        !HollywoodGpio_Write32(base, (word & ~(mask << shift)) | (uint32_t{value} << shift))) {
-        throw Memory::AccessViolation(addr, sizeof(value), "MMIO write blocked (non-GPU)");
-    }
-}
-} // namespace
-
 uint8_t MemoryInline::Read8Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
-        if (uint32_t word = 0; HollywoodGpio_Read32(addr & ~3u, word)) {
-            return static_cast<uint8_t>(word >> ((3u - (addr & 3u)) * 8u));
-        }
-        ThrowMmioReadBlocked(addr, sizeof(uint8_t));
+        return static_cast<uint8_t>(HardwareRegisters::Read(addr, sizeof(uint8_t)));
     }
     ResolveDeferredReads(addr, sizeof(uint8_t));
     return ReadScalar<uint8_t>(addr);
@@ -673,10 +641,7 @@ uint8_t MemoryInline::Read8Slow(uint32_t addr) {
 
 uint16_t MemoryInline::Read16Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
-        if (uint32_t word = 0; HollywoodGpio_Read32(addr & ~3u, word)) {
-            return static_cast<uint16_t>((addr & 2u) ? word : word >> 16);
-        }
-        ThrowMmioReadBlocked(addr, sizeof(uint16_t));
+        return static_cast<uint16_t>(HardwareRegisters::Read(addr, sizeof(uint16_t)));
     }
     ResolveDeferredReads(addr, sizeof(uint16_t));
     return ReadScalar<uint16_t>(addr);
@@ -684,10 +649,7 @@ uint16_t MemoryInline::Read16Slow(uint32_t addr) {
 
 uint32_t MemoryInline::Read32Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
-        if (uint32_t value = 0; HollywoodGpio_Read32(addr, value)) {
-            return value;
-        }
-        ThrowMmioReadBlocked(addr, sizeof(uint32_t));
+        return HardwareRegisters::Read(addr, sizeof(uint32_t));
     }
     ResolveDeferredReads(addr, sizeof(uint32_t));
     const uint32_t value = ReadScalar<uint32_t>(addr);
@@ -696,7 +658,8 @@ uint32_t MemoryInline::Read32Slow(uint32_t addr) {
 
 uint64_t MemoryInline::Read64Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
-        ThrowMmioReadBlocked(addr, sizeof(uint64_t));
+        const uint64_t high = Read32Slow(addr);
+        return (high << 32) | Read32Slow(addr + 4);
     }
     ResolveDeferredReads(addr, sizeof(uint64_t));
     return ReadScalar<uint64_t>(addr);
@@ -716,7 +679,7 @@ void MemoryInline::Write8Slow(uint32_t addr, uint8_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        return WriteMmioSubword(addr, val);
+        return HardwareRegisters::Write(addr, sizeof(val), val);
     }
     WriteScalar(addr, val);
 }
@@ -732,7 +695,7 @@ void MemoryInline::Write16Slow(uint32_t addr, uint16_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        return WriteMmioSubword(addr, val);
+        return HardwareRegisters::Write(addr, sizeof(val), val);
     }
     WriteScalar(addr, val);
 }
@@ -748,10 +711,7 @@ void MemoryInline::Write32Slow(uint32_t addr, uint32_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (HollywoodGpio_Write32(addr, val)) {
-            return;
-        }
-        throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
+        return HardwareRegisters::Write(addr, sizeof(val), val);
     }
     WriteScalar(addr, val);
 }

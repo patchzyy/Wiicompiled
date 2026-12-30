@@ -40,7 +40,9 @@ inline void BeginLoop(Core& c, u16 count, bool block) {
     const u16 end = block ? c.Fetch() : c.pc;
     if (count == 0) {
         c.pc = end;
-        SkipInstruction(c);
+        // a block ends at its last word, which can be an operand.
+        if (block) ++c.pc;
+        else SkipInstruction(c);
         return;
     }
     c.Push(0, c.pc);

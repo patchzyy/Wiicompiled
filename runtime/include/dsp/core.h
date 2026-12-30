@@ -49,6 +49,8 @@ struct Core {
     u64 codeVersion{};
     u32 imageId{};
     bool reportProgram{true};
+    // counts stores and device accesses that change something.
+    u32 effects{};
     Accelerator accel{};
 
     Core() {

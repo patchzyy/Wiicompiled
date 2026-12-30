@@ -2,6 +2,8 @@
 #include "game_hooks.h"
 #include "gx/gx_interrupts.h"
 #include "os/guest_interrupt_scope.h"
+#include "os/os_interrupt.h"
+#include "hle/hardware_registers.h"
 #include "hle/hollywood_gpio.h"
 #include "os/os_host_call.h"
 #include "memory.h"
@@ -18,6 +20,7 @@
 #include "late_tick_start.h"
 #include "vi_frame_cadence.h"
 
+#include <dolphin/gx/GXAurora.h>
 #include <dolphin/vi.h>
 
 #include <algorithm>
@@ -366,7 +369,14 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
                 InvokeViInterrupt(*ctx, retraceValue, [postCb](CpuContext* cpu) { InvokeIndirectCpu(postCb, cpu); });
             }
         }
+        bool nativeCallbacks;
+        {
+            std::lock_guard<std::mutex> lock(g_viMutex);
+            nativeCallbacks = g_vi.preRetraceCallback || g_vi.postRetraceCallback;
+        }
         InvokeViInterrupt(*ctx, kViRetraceQueueAddr, OSWakeupThread_HLE);
+        // without the natives' callbacks, the game's own video driver can be the one that waits
+        if (!nativeCallbacks) HardwareRegisters::Retrace();
     }
 
     // VISetBlack(TRUE) keeps frame submission running but shows only the clear color: GX render work is
@@ -629,6 +639,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     const auto sequenceStart = Clock::now();
     Clock::time_point paceDeadline{};
     bool paceThisFrame = false;
+    bool yieldThisFrame = false;
     PerfStats::FrameTiming timing;
     if (paceToRetrace) {
         uint64_t baseNanos = 0;
@@ -650,6 +661,9 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         // pace only frames that outran vi. a game can deliberately wait for two
         // retraces per draw without missing its own deadline.
         paceThisFrame = frame.elapsed == 0;
+        // holding this thread here would starve the ready ones. the game's own retrace wait lets them run.
+        yieldThisFrame = paceThisFrame && !frame.ahead && OS_HLE_HasReadyThreads();
+        paceThisFrame &= !yieldThisFrame;
         timing.missedRetrace = frame.Late();
         timing.retracesElapsed = frame.elapsed;
         timing.slackMs = std::chrono::duration<float, std::milli>(paceDeadline - sequenceStart).count();
@@ -684,6 +698,21 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     const auto endFrameStart = Clock::now();
     // A paced present is GXCopyDisp's: the guest's next GXDrawDone is where it waits for the GPU.
     GX_HLE_ClearCopyHint();
+    uint32_t split = 0;
+    uint32_t splitLines = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_viMutex);
+        split = g_vi.output.TakeSplit();
+        splitLines = g_vi.output.pending.xfbHeight;
+        // the waits below can run a guest thread that copies the next picture
+        if (presentedXfb) {
+            g_vi.output.display.Presented();
+            g_vi.latchedUnshown = false;
+        }
+    }
+    if (split && presentedXfb) {
+        GxWorker::Run([split, splitLines] { AuroraShowDisplayCopies(split, splitLines); });
+    }
     const bool beginDeferred = EndAuroraFrame(/*deferSync=*/paceToRetrace);
     // Pacing can run guest callbacks that record the next frame.
     g_auroraFrameActive.store(false, std::memory_order_release);
@@ -698,13 +727,16 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         timing.paceLateMs = std::chrono::duration<float, std::milli>(Clock::now() - paceDeadline).count();
         std::lock_guard<std::mutex> lock(g_viMutex);
         g_vi.cadence.Begin(g_vi.retraceCount);
+    } else if (yieldThisFrame) {
+        std::lock_guard<std::mutex> lock(g_viMutex);
+        g_vi.cadence.LeaveWait(g_vi.retraceCount);
     }
     if (paceToRetrace && !paceThisFrame) {
         // late frames skip the wait loop that normally services audio.
         Audio_HLE_PollDeferred();
         OS_HLE_RescheduleAfterWait();
     }
-    if (paceToRetrace && s_lateTickStart.load(std::memory_order_relaxed)) {
+    if (paceToRetrace && !yieldThisFrame && s_lateTickStart.load(std::memory_order_relaxed)) {
         HoldForLateTickStart(timing.missedRetrace);
     }
     {
@@ -720,11 +752,6 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     }
     settings_overlay::AdvancePresentedFrame();
     PerfStats::OnFramePresented(timing);
-    if (presentedXfb) {
-        std::lock_guard<std::mutex> lock(g_viMutex);
-        g_vi.output.display.ready = 0;
-        g_vi.latchedUnshown = false;
-    }
     // Pre-warm the next frame so subsequent GX work has a valid frame context. While the worker is
     // still finishing this one, the begin waits for the next GX work instead, but the surface policy
     // (guest writes and callbacks) still runs here, outside any GX call. Armed first, so GX work those
@@ -755,11 +782,11 @@ static void PresentLatchedFrame() {
 
 // -----------------------------------------------------------------------------
 // select the output before recording the next copy, but submit it only after gx has queued it
-XfbPresent VI_HLE_SetXfbReady(uint32_t xfbAddr, bool clear) {
+XfbPresent VI_HLE_SetXfbReady(const XfbCopy& copy, bool clear) {
     PresentLatchedFrame();
     std::lock_guard<std::mutex> lock(g_viMutex);
     const auto previous = g_vi.output.flushed.frameBuffer;
-    const bool present = g_vi.output.Copy(xfbAddr);
+    const bool present = g_vi.output.Copy(copy);
     g_vi.latchedUnshown = false;
     if (previous != g_vi.output.flushed.frameBuffer) WriteGuestStateLocked();
     if (present || !aurora_get_frame_interpolation_fps() || g_vi.output.pendingSelection ||
@@ -998,6 +1025,15 @@ extern "C" void VIGetCurrentLine_HLE(CpuContext* ctx)
     ViSetR3(ctx, g_vi.output.current.CurrentLine(elapsed));
 }
 PPC_NATIVE_OVERRIDE_VOID(VIGetCurrentLine, VIGetCurrentLine_HLE, (CpuContext* ctx), (ctx));
+
+ViScan VI_HLE_Scan()
+{
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    const auto& output = g_vi.output.current;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - g_vi.lastRetrace);
+    const uint32_t fieldStart = output.scanMode == VI_INTERLACE && g_vi.secondField ? output.HalfLines() : 0;
+    return {fieldStart + output.CurrentHalfLine(elapsed), output.Pal50() ? 432u : 429u, output.frameBuffer};
+}
 
 extern "C" void VIWaitForRetrace_HLE(CpuContext* ctx)
 {

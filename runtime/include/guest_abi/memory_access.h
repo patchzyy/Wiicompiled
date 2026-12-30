@@ -102,9 +102,9 @@ constexpr bool IsGpuFifoAddress(uint32_t addr) {
     return addr >= 0xCC008000u && addr < 0xCC009000u;
 }
 
-// Page protections can't cover this: an MMIO write must reach GX HLE with its value or be
-// reported, and a fault record can't carry the value, so this mask/compare sits in front of
-// every flat store instead.
+// page protections can't cover this: a gather pipe write has to reach GX HLE outside of a fault,
+// and faulting on every register store would be slow, so this mask/compare sits in front of every
+// flat store instead.
 MKW_MEMORY_FORCE_INLINE bool FlatWriteNeedsPolicy(uint32_t address) {
     return (address & 0xFE000000u) == 0xCC000000u;  // 0xCC000000..0xCDFFFFFF
 }
@@ -281,8 +281,8 @@ MKW_MEMORY_FORCE_INLINE bool TryGetWritablePointerFast(
 }
 
 // Flat form: guest_flat_memory.h's page protections already answer mapped/non-deferred/non-executable, so resolving is pure address arithmetic.
-// Two checks stay inline: a wrapped guest address can't survive 64-bit `host + rangeOffset`, and an MMIO write's value isn't recoverable from a
-// fault record, so a write touching that window must resolve null and fall back to Memory::Write*. Checking both range endpoints is a complete
+// two checks stay inline: a wrapped guest address can't survive 64-bit `host + rangeOffset`, and an MMIO write has
+// to reach its device, so a write touching that window must resolve null and fall back to Memory::Write*. Checking both range endpoints is a complete
 // proof since length <= kPageSize (1 MiB) can't straddle the 32 MiB MMIO window.
 MKW_MEMORY_FORCE_INLINE uint8_t* ResolveRangeHost(uint32_t base, int32_t minOffset, uint32_t length,
                                                  bool needsRead, bool needsWrite) {
@@ -796,8 +796,7 @@ MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat64(uint8_t* r, uint32_t o, uint32
 
 // Flat guest memory (audit item T-MEM): the 4 GiB reservation makes a guest access a byte swap
 // around `*(T*)(base + addr)`, no page-table load or limit check (interception model documented
-// in guest_flat_memory.h). The one exception kept inline is the MMIO write policy, since the
-// written value can't be recovered from a fault record.
+// in guest_flat_memory.h). The one exception kept inline is the MMIO write policy.
 //
 // When a host VM page is larger than a 4 KiB Wii page, guest-view protections
 // cannot distinguish adjacent special Wii pages. The general FlatRead*/
@@ -978,8 +977,8 @@ MKW_MEMORY_FORCE_INLINE void FlatZero32(uint32_t address) {
 
 // Check-free stores: emitted ONLY for addresses the translator proved at translate time are ordinary guest RAM (r1-relative stack slots, ~45%
 // of flat stores), skipping the MMIO mask/compare that's pure overhead there. Still safe if that proof were ever wrong: the flat view maps
-// 0xCC000000..0xCDFFFFFF PAGE_NOACCESS, so a stray MMIO store faults into the same handler and diagnostic as the checked path, just reported
-// instead of dispatched inline. Never use these for an address the translator hasn't proven.
+// 0xCC000000..0xCDFFFFFF PAGE_NOACCESS, so a stray register store faults and is finished by the same register model as the checked path,
+// while a stray gather pipe store is reported. Never use these for an address the translator hasn't proven.
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteRam8(uint32_t address, uint8_t value) {
     FlatStore<uint8_t>(address, value);
@@ -1017,15 +1016,14 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat64(uint32_t address, double value)
 
 // Store-after-read family: emitted only for a store whose address expression is identical to
 // that of an integer FlatRead* earlier in the same block, with nothing in between that can change
-// it, and that load wrapped in FlatReadWitness. On the flat path a completed load proves the
-// address is not MMIO: the window is no-access and the fault handler aborts on any MMIO read
-// (guest_flat_memory.cpp). That makes FlatWriteNeedsPolicy(address) false, so the plain store
-// below is exactly the arm FlatWrite* would take. Where a read proves nothing these are FlatWrite*
-// itself: the checked path (Memory::Read32 can answer a GPIO register) and macOS, whose mapping
-// leaves the MMIO window as ordinary zeroed memory that reads without trapping.
+// it, and that load wrapped in FlatReadWitness. Nothing reads the write-only gather pipe, so the
+// address is RAM or a hardware register. The plain store below is right for both: the register
+// window is no-access, so the store traps like the load did and the fault handler gives its value
+// to the register (guest_flat_memory.cpp). Where nothing traps these are FlatWrite* itself: the
+// checked path, and macOS, whose mapping leaves the window as ordinary zeroed memory.
 //
-// The witness keeps the compiler from deleting a load whose value is otherwise unused; without
-// it a dead MMIO read would vanish and this store would fault instead of reaching Write*Slow.
+// the witness keeps the compiler from deleting a load whose value is otherwise unused: reading a
+// register can have an effect of its own.
 #if defined(__APPLE__)
 inline constexpr bool kFlatMmioReadsTrap = false;
 #else

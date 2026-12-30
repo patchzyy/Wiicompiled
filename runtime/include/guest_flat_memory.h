@@ -90,8 +90,8 @@ void LogFaultSummary() noexcept;
 // host pointer the access violation trapped on (Windows: ExceptionInformation[1];
 // POSIX: siginfo_t::si_addr) and `isWrite` is whether it was a write access
 // (Windows: ExceptionInformation[0] != 0; POSIX: derived from the ucontext).
-// The platform-specific handler that calls this is expected to have already
-// done that extraction - this function only ever works with the parsed pair.
-bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept;
+// `hostContext` is the CONTEXT or ucontext_t of the fault. Hardware registers have no page to
+// open, so their accesses are finished in there. Without one they can only be reported.
+bool HandleAccessViolation(void* faultAddress, bool isWrite, void* hostContext = nullptr) noexcept;
 
 } // namespace GuestFlat

@@ -95,15 +95,86 @@ public sealed class PollLoopsTests
         Validate(function!);
     }
 
+    // while (flag == 0) { if (work()) continue; other = 1; }
+    private static uint[] WorkerLoop(uint store = 0x901E0004, uint test = 0x801E0000) =>
+    [
+        0x9421FFF0, // stwu r1, -16(r1)
+        0x7C0802A6, // mflr r0
+        0x90010014, // stw r0, 20(r1)
+        0x3FC08040, // lis r30, 0x8040
+        0x48000018, // b check
+        0x480000ED, // loop: bl Callee
+        0x2C030000, // cmpwi r3, 0
+        0x4182000C, // beq check
+        0x38000001, // li r0, 1
+        store,      // stw r0, 4(r30)
+        test,       // check: lwz r0, 0(r30)
+        0x7C000034, // cntlzw r0, r0
+        0x5400D97F, // rlwinm. r0, r0, 27, 5, 31
+        0x4082FFE0, // bne loop
+        0x80010014, // lwz r0, 20(r1)
+        0x7C0803A6, // mtlr r0
+        0x38210010, // addi r1, r1, 16
+        0x4E800020  // blr
+    ];
+
+    private static readonly uint[] StoringCallee = [0x3C808040, 0x90640008, 0x4E800020];
+
     [Fact]
-    public void LoopMayNotCallAFunctionThatStores()
+    public void WorkerThatRunsUntilAFlagChangesIsServicedOnEveryBackEdge()
     {
-        Assert.Null(Service(out _, (Entry, CallingLoop), (Callee,
+        var function = Service(out var count, (Entry, WorkerLoop()), (Callee, StoringCallee));
+
+        Assert.Equal(2, count);
+        // it does work, so it may not sleep
+        Assert.All(function!.Blocks.SelectMany(static block => block.Instructions).Where(IsService),
+            static service => Assert.Equal(0, ((IrCall)service).Arguments[0].Constant));
+        Validate(function);
+    }
+
+    [Theory]
+    [InlineData(0x901E0000u, 0x801E0000u)] // writes the flag itself
+    [InlineData(0x901E0004u, 0x80010008u)] // the flag is a local variable
+    [InlineData(0x901E0004u, 0x7C601B78u)] // tests what the callee returned
+    [InlineData(0x901E0004u, 0x841E0004u)] // walks an array
+    public void WorkerThatMayEndItselfIsLeftAlone(uint store, uint test)
+    {
+        Assert.Null(Service(out var count, (Entry, WorkerLoop(store, test)), (Callee, StoringCallee)));
+        Assert.Equal(0, count);
+    }
+
+    [Fact]
+    public void WorkerThatTestsAReturnedFloatIsLeftAlone()
+    {
+        Assert.Null(Service(out var count, (Entry,
+        [
+            0x9421FFF0, // stwu r1, -16(r1)
+            0x7C0802A6, // mflr r0
+            0x90010014, // stw r0, 20(r1)
+            0x3FC08040, // lis r30, 0x8040
+            0x480000F1, // loop: bl Callee
+            0xC01E0000, // lfs f0, 0(r30)
+            0xFC010040, // fcmpo cr0, f1, f0
+            0x4180FFF4, // blt loop
+            0x80010014, // lwz r0, 20(r1)
+            0x7C0803A6, // mtlr r0
+            0x38210010, // addi r1, r1, 16
+            0x4E800020  // blr
+        ]), (Callee, StoringCallee)));
+        Assert.Equal(0, count);
+    }
+
+    [Fact]
+    public void LoopThatCallsAFunctionThatStoresMayNotIdle()
+    {
+        var function = Service(out _, (Entry, CallingLoop), (Callee,
         [
             0x3C808040, // lis r4, 0x8040
             0x90040004, // stw r0, 4(r4)
             0x4E800020  // blr
-        ])));
+        ]));
+
+        Assert.Equal(0, Mode(function!));
     }
 
     [Fact]
@@ -161,6 +232,29 @@ public sealed class PollLoopsTests
         ]));
 
         Assert.Equal(1, count);
+    }
+
+    // while (next == displayed) with next wrapped to zero on every pass
+    [Fact]
+    public void LoopThatResetsARegisterToAConstantMayNotIdle()
+    {
+        var function = Service(out var count, (Entry,
+        [
+            0x2C1E0003, // loop: cmpwi r30, 3
+            0x4080000C, // bge reset
+            0x2C1E0000, // cmpwi r30, 0
+            0x40800008, // bge check
+            0x3BC00000, // reset: li r30, 0
+            0x3C808040, // check: lis r4, 0x8040
+            0xA8640018, // lha r3, 24(r4)
+            0x7C1E1800, // cmpw r30, r3
+            0x4182FFE0, // beq loop
+            0x4E800020  // blr
+        ]));
+
+        Assert.Equal(1, count);
+        Assert.Equal(0, Mode(function!));
+        Validate(function!);
     }
 
     [Fact]

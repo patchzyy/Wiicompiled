@@ -1,5 +1,7 @@
 #include "memory.h"
+#include "guest_function_imports.h"
 #include "guest_interrupt_context.h"
+#include "hle/hardware_registers.h"
 #include "hle/os/guest_interrupt_scope.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
@@ -70,7 +72,7 @@ uint32_t ConsumeAudioPollDeltaMicros();
 
 uint32_t RefreshDmaRateLocked() {
     // translated sdk code may change aidfr directly between polls.
-    if (g_ai.callback.initialized) g_ai.dma.SetControl(Memory::Read32(kAIControl));
+    if (g_ai.callback.initialized || !IsGuestSymbolKnown(GUEST_ADDRESS(AIInit))) g_ai.dma.SetControl(Memory::Read32(kAIControl));
     return g_ai.dma.sampleRate;
 }
 
@@ -235,11 +237,9 @@ REGISTER_NATIVE_FUNCTION(DSPCheckInit, DSPCheckInit_HLE);
 
 extern "C" void DSPAddTask_HLE(CpuContext* ctx)
 {
-    const uint32_t task_ptr = ctx->gpr[3];
-    AxDspHle::AddTask(task_ptr);
-    ctx->gpr[3] = task_ptr;
+    if (!AxDspHle::AddTask(ctx->gpr[3])) GUEST_NEXT(DSPAddTask)(ctx);
 }
-PPC_NATIVE_OVERRIDE_VOID(DSPAddTask, DSPAddTask_HLE, (CpuContext* ctx), (ctx));
+REGISTER_NATIVE_WRAPPER_AS(DSPAddTask, DSPAddTask_HLE);
 
 extern "C" void __DSP_boot_task_HLE(CpuContext* ctx)
 {
@@ -378,17 +378,24 @@ extern "C" uint32_t DSPReadMailFromDSP_HLE()
 }
 REGISTER_NATIVE_FUNCTION(DSPReadMailFromDSP, DSPReadMailFromDSP_HLE);
 
-extern "C" uint32_t DSPAssertTask_HLE(uint32_t taskPtr)
+extern "C" void DSPAssertInt_HLE()
 {
-    return AxDspHle::AssertTask(taskPtr);
+    AxDspHle::AssertInterrupt();
 }
-PPC_NATIVE_OVERRIDE(DSPAssertTask, DSPAssertTask_HLE, uint32_t, (uint32_t taskPtr), (taskPtr));
+PPC_NATIVE_OVERRIDE_VOID(DSPAssertInt, DSPAssertInt_HLE, (), ());
+
+extern "C" void DSPAssertTask_HLE(CpuContext* ctx)
+{
+    if (AxDspHle::UsesDspProgram()) GUEST_NEXT(DSPAssertTask)(ctx);
+    else ctx->gpr[3] = AxDspHle::AssertTask(ctx->gpr[3]);
+}
+REGISTER_NATIVE_WRAPPER_AS(DSPAssertTask, DSPAssertTask_HLE);
 
 void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
 {
     std::optional<AIDma::Transfer> block;
     const bool mixing = AxDspHle::MixWorkerBusy();
-    const bool dspPending = AxDspHle::HasDeferredCallbacks();
+    const bool dspPending = AxDspHle::HasDeferredCallbacks(deltaMicros);
     {
         std::lock_guard<std::mutex> lock(g_ai.mutex);
         if (!g_ai.dma.enabled && !dspPending) return;
@@ -450,6 +457,9 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
         } else {
             InvokeAudioInterrupt(callback, callbackStack, 0);
         }
+    } else if (!IsGuestSymbolKnown(GUEST_ADDRESS(AI::sDmaCallback))) {
+        // the callback is somewhere only the game's own handler knows
+        HardwareRegisters::Raise(HardwareRegisters::kDspAiInterrupt);
     }
 }
 
@@ -483,6 +493,8 @@ void Audio_HLE_Poll(CpuContext* ctx)
         g_gameHooks.tickAudio();
     }
     Audio_HLE_Tick(ctx, ConsumeAudioPollDeltaMicros());
+    CpuContextScope scope(ctx ? ctx : &GetPersistentCpuContext());
+    HardwareRegisters::ServiceInterrupts();
 }
 
 void Audio_HLE_PollDeferred()
@@ -493,4 +505,5 @@ void Audio_HLE_PollDeferred()
     }
 
     Audio_HLE_Tick(TryGetCpuContext(), ConsumeAudioPollDeltaMicros());
+    HardwareRegisters::ServiceInterrupts();
 }

@@ -364,6 +364,12 @@ extern "C" void OS_HLE_ProcessAlarmsDeferred(int maxToProcess)
     PumpAlarmCallbacks(cpu, maxToProcess);
 }
 
+bool OS_HLE_HasReadyThreads()
+{
+    return Fiber::GuestFiberManager::IsInitialized() && HasSchedulerGlobals() &&
+           ::Memory::Read32(kSchedulerPendingFlagAddr) != 0;
+}
+
 void OS_HLE_RescheduleAfterWait()
 {
     if (!OS_HLE_InterruptsEnabled() || !Fiber::GuestFiberManager::IsInitialized() || !HasSchedulerGlobals()) {

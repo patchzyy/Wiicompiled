@@ -1,6 +1,7 @@
 // interrupt masking/dispatch.
 
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -8,6 +9,7 @@
 
 #include "abi_bridge.h"
 #include "guest_interrupt_context.h"
+#include "guest_interrupt_scope.h"
 #include "memory.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
@@ -58,6 +60,21 @@ GuestOSInterruptContext::~GuestOSInterruptContext()
     }
 }
 
+bool OS_HLE_DispatchInterrupt(uint32_t mask)
+{
+    const uint32_t interrupt = static_cast<uint32_t>(std::countl_zero(mask));
+    const uint32_t handler = Memory::Read32(kInterruptHandlerTableAddr + interrupt * 4u);
+    if (!handler) return false;
+
+    GuestInterruptScope scope;
+    GuestInterruptCallbackContext guest;
+    GuestOSInterruptContext context(guest.get());
+    guest.get()->gpr[3] = interrupt;
+    guest.get()->gpr[4] = context.interrupted();
+    InvokeIndirectCpu(handler, guest.get());
+    return true;
+}
+
 namespace {
 constexpr uint32_t kExceptionTableAddr = 0x80003000u;
 constexpr uint32_t kExternalInterruptException = 4;
@@ -70,6 +87,17 @@ void ServiceDecrementer()
     pendingDecrementer = false;
     GuestInterruptCallbackContext interrupt;
     OS_HLE_ProcessAlarms(32);
+}
+
+void DeliverPendingInterrupts()
+{
+    if (g_dspInterruptPending && !OS_HLE_InterruptMasked(kInterruptMaskDspDsp)) {
+        g_dspInterruptPending = false;
+        Audio_HLE_PollDeferred();
+    }
+    if (pendingDecrementer) {
+        ServiceDecrementer();
+    }
 }
 
 // The guest's MSR[EE] mirror is only read and written on the game thread: guest threads are
@@ -116,6 +144,7 @@ extern "C" void PPCMtdec_HLE()
         ServiceDecrementer();
     } else {
         pendingDecrementer = true;
+        OS_HLE_RequestInterruptService();
     }
 }
 PPC_NATIVE_OVERRIDE_VOID(PPCMtdec, PPCMtdec_HLE, (), ());
@@ -132,10 +161,19 @@ extern "C" int32_t OS__RestoreInterrupts(int32_t level)
 {
     const bool prev = SwapInterruptsEnabled(level != 0);
     UpdateCurrentContextInterruptFlag(level != 0);
-    if (level && pendingDecrementer) {
-        ServiceDecrementer();
-    }
+    // a caller that did not expect an interrupt has not published its stack pointer
+    if (level && GuestCallbacks::InterruptServiceDue()) DeliverPendingInterrupts();
+    if (level && !prev) ++GuestCallbacks::interruptEnables;
     return prev ? 1 : 0;
+}
+
+void GuestCallbacks::ServiceEnabledInterrupts()
+{
+    if (completionPump) completionPump();
+    if (interruptEnables < kInterruptEnablesPerService || !OS_HLE_InterruptsEnabled()) return;
+    interruptEnables = 0;
+    DeliverPendingInterrupts();
+    ServiceDeferredTiming();
 }
 
 extern "C" int32_t OS__EnableInterrupts()
@@ -269,7 +307,9 @@ extern "C" uint32_t OS____MaskInterrupts_HLE(uint32_t mask)
 
 extern "C" uint32_t __OSUnmaskInterrupts_hle(uint32_t mask)
 {
-    return UpdateGlobalInterruptMask(mask, false);
+    const uint32_t previous = UpdateGlobalInterruptMask(mask, false);
+    if (g_dspInterruptPending) OS_HLE_RequestInterruptService();
+    return previous;
 }
 
 extern "C" uint32_t SetInterruptMask_HLE(uint32_t pending, uint32_t)
@@ -305,9 +345,6 @@ extern "C" uint32_t OSSetPowerCallback_HLE(uint32_t newCallback)
 {
     const uint32_t defaultPower = GUEST_ADDRESS(__OSDefaultPowerCallback);
     const uint32_t callbackPtr = GUEST_ADDRESS(STM::sPowerCallback);
-
-    RT_LOG(RT_TAG_OS) << "OSSetPowerCallback_HLE called: newCB=0x"
-              << std::hex << newCallback << std::dec << std::endl;
 
     const int32_t oldLevel = OS__DisableInterrupts();
     uint32_t oldCallback = 0;

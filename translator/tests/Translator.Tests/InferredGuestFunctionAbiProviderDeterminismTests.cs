@@ -76,7 +76,6 @@ public sealed class InferredGuestFunctionAbiProviderDeterminismTests
         return new AbiSnapshot(
             string.Join(",", abi.ArgumentRegisters.Order(StringComparer.OrdinalIgnoreCase)),
             string.Join(",", abi.ScalarFloatArgumentRegisters.Order(StringComparer.OrdinalIgnoreCase)),
-            abi.ReturnsPairedScalarFloat,
             abi.WritesFloatReturnRegister,
             abi.WritesGprReturnRegister,
             abi.PreservesVolatileContext);
@@ -91,7 +90,6 @@ public sealed class InferredGuestFunctionAbiProviderDeterminismTests
     private sealed record AbiSnapshot(
         string ArgumentRegisters,
         string ScalarFloatArgumentRegisters,
-        bool ReturnsPairedScalarFloat,
         bool WritesFloatReturnRegister,
         bool WritesGprReturnRegister,
         bool PreservesVolatileContext);

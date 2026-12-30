@@ -11,8 +11,8 @@ namespace Translator.Core.Analysis;
 /// <summary>
 /// Finds loops that carry nothing from one iteration to the next. Nothing inside them can end them, so
 /// they wait for an interrupt or another thread. Their back edge gets a call that lets the runtime
-/// deliver those. So does that of loops without an exit: a thread that never sleeps in one would keep
-/// every other thread from running.
+/// deliver those. So does that of loops without an exit, and of loops that work until a flag in memory
+/// changes: a thread that never sleeps in one would keep every other thread from running.
 /// </summary>
 public sealed class PollLoops
 {
@@ -96,18 +96,23 @@ public sealed class PollLoops
         }
 
         var services = new Dictionary<(string From, string To), bool>();
+        var worksUntilFlag = new Dictionary<string, bool>(StringComparer.Ordinal);
         var trapped = TrappedBlocks(cfg);
         foreach (var latch in function.Blocks)
         {
             if (latch.Instructions.LastOrDefault() is IrJumpTable) continue;
             foreach (var header in cfg.Successors(latch.Label).Distinct())
             {
+                var mayIdle = false;
                 var polls = LoopBody(cfg, latch.Label, header, EffectOf, out var effect) is { } labels &&
-                            OnlyPolls(function, header, labels);
+                            OnlyPolls(function, header, labels, out mayIdle);
                 if (!polls)
                 {
                     if (effect != Effect.Harmful) continue;
                     var closed = trapped.Contains(latch.Label) && NeverExits(cfg, latch.Label, header);
+                    if (!closed && LoopBody(cfg, latch.Label, header, static _ => Effect.None, out _) != null &&
+                        !worksUntilFlag.TryGetValue(header, out closed))
+                        worksUntilFlag[header] = closed = WorksUntilFlag(cfg, header);
                     if (!closed)
                     {
                         if (!RetriesCall(cfg, latch, header)) continue;
@@ -121,16 +126,16 @@ public sealed class PollLoops
                     }
                 }
 
-                services[(latch.Label, header)] = polls && effect != Effect.ReadsClock;
+                services[(latch.Label, header)] = polls && mayIdle && effect != Effect.ReadsClock;
             }
         }
 
         loopCount = services.Count;
         if (loopCount == 0) return null;
         var result = function;
-        foreach (var ((from, to), mayIdle) in services)
+        foreach (var ((from, to), idles) in services)
             result = InsertOnEdge(result, from, to,
-                new IrCall(string.Empty, ServiceHelper, [IrValue.Imm(mayIdle ? 1 : 0)]));
+                new IrCall(string.Empty, ServiceHelper, [IrValue.Imm(idles ? 1 : 0)]));
         return result;
     }
 
@@ -196,10 +201,87 @@ public sealed class PollLoops
         return false;
     }
 
-    private bool OnlyPolls(IrFunction function, string header, HashSet<string> labels)
+    /// <summary>
+    /// Whether the loop makes calls until memory it does not write itself has another value, like the main
+    /// function of a worker thread that another thread tells to stop.
+    /// </summary>
+    private static bool WorksUntilFlag(IrCfg cfg, string header)
+    {
+        var body = WholeLoop(cfg, header);
+        var instructions = body.SelectMany(label => cfg.Blocks[label].Instructions).ToArray();
+        if (!instructions.Any(static op => op is IrIndirectCall ||
+                op is IrCall call && GuestTargetParser.TryParseAddress(call.Target, out _))) return false;
+
+        var pending = new Stack<string>();
+        foreach (var label in body)
+        {
+            if (cfg.Successors(label).All(body.Contains) && cfg.Successors(label).Count != 0) continue;
+            if (cfg.Blocks[label].Instructions.LastOrDefault() is not IrBranch branch ||
+                CompareOf(cfg, label, branch) is not { } compare) return false;
+            foreach (var register in IrRegisterDataFlow.Uses(compare)) pending.Push(register);
+        }
+
+        var definitions = new Dictionary<string, IrInstruction>(StringComparer.Ordinal);
+        foreach (var op in instructions)
+            foreach (var register in IrRegisterDataFlow.Definitions(op)) definitions[register] = op;
+        var stores = instructions.OfType<IrStore>().Select(static store => store.Address).ToHashSet();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var readsFlag = false;
+        while (pending.TryPop(out var register))
+        {
+            if (register == "xer" || !seen.Add(register)) continue;
+            if (!definitions.TryGetValue(register, out var definition))
+            {
+                // set before the loop, unless a call in it left it behind
+                if (IsVolatile(register)) return false;
+                continue;
+            }
+            if (definition is IrLoad load)
+            {
+                if (IsStackSlot(load.Address) || stores.Contains(load.Address)) return false;
+                readsFlag = true;
+            }
+            else if (definition is not (IrAssign or IrBinary) &&
+                     !(definition is IrCall helper && HarmlessHelpers.Contains(helper.Target)))
+            {
+                return false;
+            }
+            foreach (var source in IrRegisterDataFlow.Uses(definition)) pending.Push(source);
+        }
+        return readsFlag;
+    }
+
+    private static bool IsVolatile(string register) =>
+        IrRegisterDataFlow.BaseName(register) is [('r' or 'f') and var kind, .. var number] && int.TryParse(number, out var index) &&
+        ((kind == 'r' ? Volatile.Gpr : Volatile.Fpr) >> index & 1) != 0;
+
+    /// <summary>The compare a branch tests, also when the block was split between them.</summary>
+    private static IrSetCrField? CompareOf(IrCfg cfg, string label, IrBranch branch)
+    {
+        var field = IrRegisterDataFlow.BaseName(branch.ConditionRegister);
+        for (var steps = 0; steps < 4; ++steps)
+        {
+            foreach (var op in cfg.Blocks[label].Instructions.Reverse())
+            {
+                if (op is IrSetCrField compare && $"cr{compare.FieldIndex}" == field) return compare;
+                if (op is IrIndirectCall or IrCall { Destination: "" } ||
+                    IrRegisterDataFlow.Definitions(op).Any(name => name.StartsWith("cr", StringComparison.Ordinal)))
+                    return null;
+            }
+            if (cfg.Predecessors(label) is not [var from] || cfg.Successors(from).Count != 1) return null;
+            label = from;
+        }
+        return null;
+    }
+
+    private bool OnlyPolls(IrFunction function, string header, HashSet<string> labels, out bool mayIdle)
     {
         var body = function.Blocks.Where(block => labels.Contains(block.Label)).ToArray();
-        return !IsClockRead(body) && !CarriesRegister(function, body, header) && !CarriesStackSlot(body, header);
+        // a waiting loop may reset a register to a constant on every pass, but so may a small state
+        // machine that ends by itself
+        mayIdle = !CarriesRegister(function, body, header, constants: true);
+        return !IsClockRead(body) && !CarriesStackSlot(body, header) &&
+               (mayIdle || !CarriesRegister(function, body, header, constants: false));
     }
 
     /// <summary>The blocks from which no path leaves the function. Most functions have none.</summary>
@@ -226,11 +308,18 @@ public sealed class PollLoops
     /// <summary>Whether the edge closes a loop that no block of it leaves, whichever way it repeats.</summary>
     private static bool NeverExits(IrCfg cfg, string latch, string header)
     {
-        HashSet<string>? Body(string from) => LoopBody(cfg, from, header, static _ => Effect.None, out _);
-
-        if (Body(latch) is not { } body) return false;
-        foreach (var other in cfg.Predecessors(header)) body.UnionWith(Body(other) ?? []);
+        if (LoopBody(cfg, latch, header, static _ => Effect.None, out _) == null) return false;
+        var body = WholeLoop(cfg, header);
         return body.All(label => cfg.Successors(label).All(body.Contains));
+    }
+
+    /// <summary>The blocks of every natural loop with this header.</summary>
+    private static HashSet<string> WholeLoop(IrCfg cfg, string header)
+    {
+        var body = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var from in cfg.Predecessors(header))
+            body.UnionWith(LoopBody(cfg, from, header, static _ => Effect.None, out _) ?? []);
+        return body;
     }
 
     // mftbu; mftb; mftbu again until both upper halves agree. it ends by itself.
@@ -238,11 +327,13 @@ public sealed class PollLoops
         body.Count == 1 && body[0].Instructions.Any(static instruction => instruction is IrCall { Target: "PPC_Mftbu" });
 
     /// <summary>Whether an iteration may read a register that an earlier one wrote.</summary>
-    private bool CarriesRegister(IrFunction function, IReadOnlyList<IrBasicBlock> body, string header)
+    /// <param name="constants">Whether writing a constant counts.</param>
+    private bool CarriesRegister(IrFunction function, IReadOnlyList<IrBasicBlock> body, string header, bool constants)
     {
         var writes = GuestStateMask.Empty;
         foreach (var instruction in body.SelectMany(static block => block.Instructions))
         {
+            if (!constants && instruction is IrAssign { Value.Constant: not null }) continue;
             GuestAbiContractAnalyzer.Writes(instruction, _contracts, out var possible, out _);
             writes = writes.Union(possible);
         }

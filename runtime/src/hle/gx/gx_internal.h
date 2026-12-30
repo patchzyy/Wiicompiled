@@ -73,9 +73,23 @@ extern "C" uint32_t __OSUnmaskInterrupts_hle(uint32_t mask);
 extern "C" uint32_t OS__GetCurrentThread_hle();
 extern "C" void GX__SetCPUFifo(uint32_t fifoAddr);
 extern "C" void GX__SetDirtyState();
+
+// the sdk's getters read the game's copy of the registers. update it in call order, not on the worker.
+inline void UpdateGxData(uint32_t offset, unsigned shift, unsigned bits, uint32_t value) {
+    uint32_t data = 0, reg = 0;
+    if (!::Memory::TryRead32(kGXDataPtrAddr, data) || !data || !::Memory::TryRead32(data + offset, reg)) return;
+    const uint32_t mask = ((1u << bits) - 1) << shift;
+    ::Memory::TryWrite32(data + offset, (reg & ~mask) | ((value << shift) & mask));
+}
+constexpr uint32_t kGxDataLinePointSize = 0x7c;
+constexpr uint32_t kGxDataBlendMode = 0x220;
+constexpr uint32_t kGxDataPixelControl = 0x22c;
+constexpr uint32_t kGxDataGenMode = 0x254;
 extern "C" void GX__CallDisplayList(uint32_t listAddr, uint32_t nbytes);
 // The FIFO parser's CALL_DL, which the vertex shadow already tracked from the FIFO bytes.
 void GxCallDisplayListFromFifo(uint32_t listAddr, uint32_t nbytes);
+// a list with an EFB copy that ends at copyEnd. The shadow has tracked it up to there.
+void GxCallListAroundCopy(uint32_t listAddr, uint32_t nbytes, uint32_t copyEnd);
 
 extern std::atomic_bool g_auroraFrameActive;
 extern std::atomic_bool g_auroraFrameHadWork;
@@ -333,7 +347,6 @@ inline void RecordCpRegister(uint8_t reg, uint32_t value) {
 }
 void BeginNextAuroraFrameWithRetry(std::chrono::milliseconds timeout = std::chrono::milliseconds(100));
 void EnsureAuroraFrameActive();
-void ServiceDeferredTimingDuringGxWork();
 void EnsureAuroraFrameForFifoSlow();
 // Runs before every recorded FIFO write; the frame is almost always active already.
 inline void EnsureAuroraFrameForFifo() {
@@ -444,6 +457,8 @@ extern std::array<BoundTexInfo, 8> g_boundTexMaps;
 // lists can replace the active maps without going through the host texture cache
 inline bool g_listMayHaveBoundTextures = false;
 extern TexCopyState g_texCopyState;
+// what the sdk's setter last asked for. gx thread only.
+inline GXFBClamp g_copyClamp = GX_CLAMP_NONE;
 
 extern std::mutex g_texObjMutex;
 extern std::mutex g_tlutObjMutex;

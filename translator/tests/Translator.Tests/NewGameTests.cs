@@ -464,6 +464,21 @@ public sealed class NewGameTests
         Assert.NotEqual(Fingerprint(6), Fingerprint(7));
     }
 
+    [Theory]
+    [InlineData(0x41820008u, true)]  // beq
+    [InlineData(0x48000008u, true)]  // b
+    [InlineData(0x4E800020u, true)]  // blr
+    [InlineData(0x48000009u, false)] // bl
+    public void OnlyCallsForgetVolatileAddressBases(uint branch, bool sameFingerprint)
+    {
+        var layout = new SignatureLayout(Image(1, 0x10, 0x48000009), []);
+        SignatureCode Code(uint high, uint low) => new(
+            [0x3C608000 + high, 0x80030000 + low, 0x2C000000, branch, 0x38630008 + low, 0x4E800020], 0x80004010, layout);
+
+        Assert.Equal(sameFingerprint, Code(1, 0x10).Hash(6) == Code(2, 0x30).Hash(6));
+        Assert.Equal(sameFingerprint, Code(1, 0x10).References.GetValueOrDefault(4) == 0x80010018);
+    }
+
     [Fact]
     public void PairedSingleUpdatesAndStringLoadsInvalidateWrittenAddressBases()
     {

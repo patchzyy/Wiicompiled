@@ -361,6 +361,20 @@ if(TARGET "${AURORA_SDL3_TARGET}")
     target_link_libraries(mkw_gx_interrupts_tests PRIVATE mkw_test_game Threads::Threads ${AURORA_SDL3_TARGET})
     set_target_properties(mkw_gx_interrupts_tests PROPERTIES UNITY_BUILD OFF)
     add_test(NAME mkw_gx_interrupts_tests COMMAND mkw_gx_interrupts_tests)
+
+    add_executable(mkw_hardware_registers_tests
+        "${MKW_TEST_RUNTIME_DIR}/tests/hardware_registers_tests.cpp"
+        "${MKW_TEST_RUNTIME_DIR}/src/hle/hardware_registers.cpp"
+        "${MKW_TEST_RUNTIME_DIR}/src/hle/hollywood_gpio.cpp")
+    target_include_directories(mkw_hardware_registers_tests PRIVATE
+        "${MKW_TEST_RUNTIME_DIR}/include"
+        "${MKW_TEST_RUNTIME_DIR}/src"
+        "${MKW_TEST_RUNTIME_DIR}/third_party/toml11"
+        "${MKW_AURORA_DIR}/include")
+    target_compile_definitions(mkw_hardware_registers_tests PRIVATE AURORA TARGET_PC=1 NOMINMAX)
+    target_link_libraries(mkw_hardware_registers_tests PRIVATE mkw_test_game Threads::Threads ${AURORA_SDL3_TARGET})
+    set_target_properties(mkw_hardware_registers_tests PROPERTIES UNITY_BUILD OFF)
+    add_test(NAME mkw_hardware_registers_tests COMMAND mkw_hardware_registers_tests)
 endif()
 
 if(TARGET gx_fifo_tests)

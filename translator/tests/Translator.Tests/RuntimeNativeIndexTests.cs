@@ -36,6 +36,8 @@ public sealed class RuntimeNativeIndexTests
         try
         {
             File.WriteAllText(Path.Combine(directory, "registrations.cpp"), """
+                constexpr int kLimit = 60'000;
+                constexpr auto kLetter = u8'a';
                 REGISTER_NATIVE_FUNCTION(Test::Direct, Direct);
                 REGISTER_NATIVE_FUNCTION_AS(Test::Alias, Aliased);
                 REGISTER_TRANSLATED_FUNCTION(Test::Translated, Translated);

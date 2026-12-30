@@ -73,9 +73,12 @@ extern "C" uint32_t GX__Init(uint32_t fifoBase, uint32_t fifoSize)
     try {
         uint32_t gd = Memory::Read32(kGXDataPtrAddr);
         if (gd) {
-            Memory::Write32(gd + 0x254, 0);
+            // color, alpha and dither on, back faces culled
+            Memory::Write32(gd + kGxDataBlendMode, 0x4100001c);
+            Memory::Write32(gd + kGxDataPixelControl, 0x43000000);
+            Memory::Write32(gd + kGxDataGenMode, 1u << 14);
             Memory::Write32(gd + 0x174, 0x0f0000ff);
-            Memory::Write32(gd + 0x7c, 0x22000000);
+            Memory::Write32(gd + kGxDataLinePointSize, 0x22000606);
             Memory::Write32(gd + 0x170, 0x27000000);
             const uint32_t baseRegs[] = {0x30, 0x38};
             for (int i = 0; i < 2; ++i) {

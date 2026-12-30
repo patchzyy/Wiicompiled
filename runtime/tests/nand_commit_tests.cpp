@@ -303,6 +303,39 @@ static void RenameRules(const fs::path& root) {
             "file replaced a directory");
     Require(table.Rename(src / "save", src / "renamed") == NAND_RESULT_OK,
             "directory rename was rejected");
+
+    // a game writes its banner to /tmp and moves it over the last one on every save.
+    for (const char* banner : {"first save", "second"}) {
+        WriteFile(src / "save", banner);
+        Require(table.Rename(src / "save", dst / "save") == NAND_RESULT_OK && !fs::exists(src / "save") &&
+                ReadFile(dst / "save") == banner, "file move did not replace the older file");
+    }
+    Require(table.Rename(src / "save", dst / "save") == NAND_RESULT_NOEXISTS && ReadFile(dst / "save") == "second",
+            "a missing source removed the target");
+    Require(table.Rename(dst / "save", root / "absent" / "save") == NAND_RESULT_NOEXISTS &&
+            !fs::exists(root / "absent"), "rename made a missing parent");
+    WriteFile(src / "save", "new");
+    const int open = table.Open(dst / "save", 1, NandFile::OpenKind::Ios);
+    Require(open >= 0 && table.Rename(src / "save", dst / "save") == NAND_RESULT_OPENFD &&
+            table.Close("test", open) == NAND_RESULT_OK && ReadFile(dst / "save") == "second",
+            "rename replaced an open file");
+    fs::create_directories(src / "tree");
+    fs::create_directories(dst / "tree");
+    WriteFile(dst / "tree" / "keep", "kept");
+    Require(table.Rename(src / "tree", dst / "tree") == NAND_RESULT_EXISTS && fs::exists(src / "tree") &&
+            ReadFile(dst / "tree" / "keep") == "kept", "directory rename replaced another directory");
+
+    Require(!NandFile::MoveAcrossMounts(src / "save", dst / "save") && !fs::exists(src / "save") &&
+            ReadFile(dst / "save") == "new", "copied file did not replace the older file");
+    Require(NandFile::MoveAcrossMounts(src / "tree", dst / "tree") && fs::exists(src / "tree") &&
+            ReadFile(dst / "tree" / "keep") == "kept", "copied directory replaced another directory");
+    Require(!NandFile::MoveAcrossMounts(dst / "tree", src / "moved") && !fs::exists(dst / "tree") &&
+            ReadFile(src / "moved" / "keep") == "kept", "copied directory lost its files");
+    for (const auto& directory : {src, dst}) {
+        for (const auto& entry : fs::directory_iterator(directory)) {
+            Require(entry.path().filename().string().rfind(".nandmove-", 0) != 0, "copy left its scratch directory");
+        }
+    }
 }
 
 static void ScratchCollisions(const fs::path& root) {

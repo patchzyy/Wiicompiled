@@ -41,6 +41,7 @@ int g_gxFrameCount = 0;
 }
 TexCopyState g_texCopyState;
 bool g_alphaCompareValid = false;
+GxDisplayListState g_dlRecordState{};
 
 namespace {
 constexpr uint32_t kGuestBase = 0x80001000;
@@ -48,10 +49,13 @@ std::array<uint8_t, 4096> g_guestBytes{};
 std::atomic<uint32_t> g_drawDoneCallbacks{0};
 uint32_t g_frameJoins = 0;
 uint32_t g_readyXfb = 0;
+XfbCopy g_xfbCopy;
 uint32_t g_presents = 0;
 XfbPresent g_present = XfbPresent::Paced;
 uint32_t g_downloads = 0;
 uint32_t g_overlayDraws = 0;
+bool g_interrupts = true;
+bool g_presentCouldRunGuestCode = false;
 
 void DrawDoneCallback() { ++g_drawDoneCallbacks; }
 } // namespace
@@ -65,6 +69,8 @@ void* GuestToHostPtr(uint32_t address, size_t length) {
     }
     return g_guestBytes.data() + (canonical - base);
 }
+bool Memory::Contains(uint32_t address, size_t length) { return GuestToHostPtr(address, length) != nullptr; }
+void MemoryInline::Write32Slow(uint32_t address, uint32_t value) { BigEndian::Write32(static_cast<uint8_t*>(GuestToHostPtr(address, 4)), value); }
 uint32_t MemoryInline::Read32Slow(uint32_t address) {
     const auto* data = static_cast<const uint8_t*>(GuestToHostPtr(address, 4));
     if (!data) throw std::out_of_range("unmapped gx read");
@@ -74,15 +80,22 @@ GXColor DecodeGxColor(uint32_t word) {
     return {u8(word >> 24), u8(word >> 16), u8(word >> 8), u8(word)};
 }
 void EnsureAuroraFrameActive() {}
+bool OS_HLE_InterruptsEnabled() noexcept { return g_interrupts; }
+void OS_HLE_RestoreInterruptMirror(bool enabled) noexcept { g_interrupts = enabled; }
 extern "C" GXBool AuroraReadbackCopyToRam(void* dest, u32 size) {
     ++g_downloads;
     std::memset(dest, 0x5a, size);
     return GX_TRUE;
 }
-XfbPresent VI_HLE_SetXfbReady(uint32_t address, bool) { g_readyXfb = address; return g_present; }
+XfbPresent VI_HLE_SetXfbReady(const XfbCopy& copy, bool) {
+    g_readyXfb = copy.address;
+    g_xfbCopy = copy;
+    return g_present;
+}
 void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     EXPECT_TRUE(presentedXfb);
     EXPECT_EQ(paceToRetrace, g_present == XfbPresent::Paced);
+    g_presentCouldRunGuestCode = g_interrupts || !GuestWait::t_callbacksBlocked;
     GxWorker::Sync();
     aurora::gx::fifo::drain();
     ++g_presents;
@@ -103,6 +116,11 @@ protected:
         AuroraResetCopyProbesForTesting();
         AuroraSetGxProducerThread();
         g_texCopyState = {};
+        g_dispCopyState = {};
+        g_copyRegs = {};
+        g_copyClamp = GX_CLAMP_NONE;
+        g_interrupts = true;
+        g_presentCouldRunGuestCode = false;
         g_gxFrameCount = 0;
         g_present = XfbPresent::Paced;
         g_downloads = 0;
@@ -646,10 +664,10 @@ TEST(GxDisplayCopyTest, ScanSwitchHoldsTheEntireFlushUntilFirstField) {
     state.pending.viYOrigin = 1;
     state.pending.black = true;
     state.Select(kGuestBase);
-    EXPECT_FALSE(state.Copy(kGuestBase));
+    EXPECT_FALSE(state.Copy({kGuestBase}));
     EXPECT_FALSE(state.Flush());
     EXPECT_FALSE(state.Flush());
-    EXPECT_FALSE(state.Copy(kGuestBase));
+    EXPECT_FALSE(state.Copy({kGuestBase}));
     EXPECT_FALSE(state.Latch(true));
     EXPECT_EQ(state.current.ScanMode(), VI_INTERLACE);
     EXPECT_FALSE(state.current.black);
@@ -713,7 +731,7 @@ TEST(GxDisplayCopyTest, OnlyTheFlushedSelectionAndModeLatchAtRetrace) {
     GxDisplayCopy state;
     state.Select(kGuestBase);
     state.pending.xfbHeight = 528;
-    EXPECT_FALSE(state.Copy(kGuestBase));
+    EXPECT_FALSE(state.Copy({kGuestBase}));
     EXPECT_EQ(state.flushed.frameBuffer, 0u);
     EXPECT_TRUE(state.Flush());
     state.Select(kGuestBase + 512);
@@ -736,14 +754,109 @@ TEST(GxDisplayCopyTest, CachedAndUncachedBufferAliasesKeepGuestPointerIdentity) 
     GxDisplayCopy state;
     state.Select(0xc0001000);
     EXPECT_FALSE(state.Flush());
-    EXPECT_TRUE(state.Copy(kGuestBase));
+    EXPECT_TRUE(state.Copy({kGuestBase}));
     EXPECT_TRUE(state.Latch(true));
     EXPECT_EQ(state.current.frameBuffer, 0xc0001000u);
-    EXPECT_FALSE(state.Copy(0x90002000));
+    EXPECT_FALSE(state.Copy({0x90002000}));
     state.Select(0xd0002000);
     EXPECT_TRUE(state.Flush());
     EXPECT_TRUE(state.Latch(false));
     EXPECT_EQ(state.current.frameBuffer, 0xd0002000u);
+}
+
+constexpr uint32_t kLine = 1280;
+constexpr uint32_t kFrame = 480 * kLine;
+constexpr uint32_t kFirst = 0x80400000, kSecond = kFirst + kFrame;
+
+XfbCopy Lines(uint32_t address, uint32_t lines, bool antialiased = true) {
+    return {address, kLine, lines, antialiased};
+}
+
+TEST(GxDisplayCopyTest, HalvesInAnyOrderAreOnePictureOfTheSelectedBuffer) {
+    for (const bool bottomFirst : {false, true}) {
+        GxDisplayCopy state;
+        state.Select(0x80300000);
+        state.Flush();
+        for (const uint32_t buffer : {kFirst, kSecond, kFirst, kSecond}) {
+            const auto top = Lines(buffer, 240), bottom = Lines(buffer + 238 * kLine, 242);
+            state.Copy(bottomFirst ? bottom : top);
+            EXPECT_FALSE(state.Latch(true));
+            EXPECT_FALSE(state.Copy(bottomFirst ? top : bottom));
+            EXPECT_FALSE(state.Copy(Lines(0x80200000, 2))); // clears the last lines
+            state.Select(buffer);
+            EXPECT_TRUE(state.Flush());
+            EXPECT_EQ(state.TakeSplit(), CanonicalizeGxMainRamAddress(buffer));
+            state.display.Presented();
+            EXPECT_FALSE(state.Latch(false));
+            EXPECT_EQ(state.current.frameBuffer, buffer);
+        }
+    }
+}
+
+TEST(GxDisplayCopyTest, ImplicitPresentsWaitForBothHalves) {
+    for (const bool bottomFirst : {false, true}) {
+        GxDisplayCopy state;
+        for (const uint32_t buffer : {kFirst, kSecond, kFirst}) {
+            const auto top = Lines(buffer, 240), bottom = Lines(buffer + 238 * kLine, 242);
+            EXPECT_FALSE(state.Copy(bottomFirst ? bottom : top));
+            EXPECT_FALSE(state.Latch(true));
+            EXPECT_TRUE(state.Copy(bottomFirst ? top : bottom));
+            EXPECT_EQ(state.flushed.frameBuffer, buffer);
+            EXPECT_EQ(state.TakeSplit(), CanonicalizeGxMainRamAddress(buffer));
+            state.display.Presented();
+            EXPECT_FALSE(state.Copy(Lines(0x80200000, 2)));
+            EXPECT_EQ(state.flushed.frameBuffer, buffer);
+        }
+    }
+}
+
+TEST(GxDisplayCopyTest, AShortAntialiasedPictureIsStillShown) {
+    GxDisplayCopy state;
+    EXPECT_FALSE(state.Copy(Lines(kFirst, 240)));
+    int retraces = 1;
+    while (!state.Latch(true) && retraces < 10) ++retraces;
+    EXPECT_EQ(retraces, 4);
+    EXPECT_EQ(state.TakeSplit(), 0u);
+}
+
+TEST(GxDisplayCopyTest, AShortPictureDrawnEveryRetraceIsStillShown) {
+    GxDisplayCopy state;
+    int retraces = 0;
+    bool shown = false;
+    while (!shown && retraces < 10) {
+        EXPECT_FALSE(state.Copy(Lines(kFirst, 240)));
+        shown = state.Latch(true);
+        ++retraces;
+    }
+    EXPECT_EQ(retraces, 4);
+}
+
+TEST(GxDisplayCopyTest, APictureCopiedDuringAPresentIsNotLost) {
+    GxDisplayCopy state;
+    state.Select(kFirst);
+    state.Flush();
+    EXPECT_TRUE(state.Copy(Lines(kFirst, 480, false)));
+    state.TakeSplit();
+    state.display.Presented();
+    EXPECT_FALSE(state.Copy(Lines(kSecond, 480, false)));
+    state.Select(kSecond);
+    EXPECT_TRUE(state.Flush());
+}
+
+TEST(GxDisplayCopyTest, AdjacentWholeBuffersStaySeparate) {
+    GxDisplayCopy state;
+    for (const uint32_t buffer : {kFirst, kSecond, kFirst}) {
+        EXPECT_TRUE(state.Copy(Lines(buffer, 480, false)));
+        EXPECT_EQ(state.flushed.frameBuffer, buffer);
+        EXPECT_EQ(state.TakeSplit(), 0u);
+        state.display.Presented();
+    }
+    state.Select(kFirst);
+    state.Flush();
+    EXPECT_FALSE(state.Copy(Lines(kSecond, 480, false)));
+    EXPECT_FALSE(state.Latch(true));
+    // every other line of a field picture goes one line in, with twice the stride
+    EXPECT_FALSE(state.Copy({kFirst + kLine, 2 * kLine, 240}));
 }
 
 TEST_P(GxCopyTest, DisplayScaleUsesTheLastDisplaySourceHeight) {
@@ -775,6 +888,168 @@ TEST_P(GxCopyTest, DisplayCopyRetainsPresentationAndInlineRenderWorkerJoin) {
     EXPECT_EQ(g_gxFrameCount, 1);
     EXPECT_EQ(g_frameJoins, GetParam() ? 0u : 1u);
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
+}
+
+struct RawCopy {
+    uint32_t left, top, width, height, strideBytes, trigger;
+    uint32_t pixelFormat = GX_PF_RGBA6_Z24;
+};
+
+constexpr uint32_t RawCopyFormat(uint32_t format) { return (format & 8u) | ((format & 7u) << 4); }
+constexpr uint32_t kRawClear = 1u << 11;
+constexpr uint32_t kRawDisplay = 1u << 14;
+
+void StartRawCopy(uint32_t address, const RawCopy& copy) {
+    GxCopyRegs regs;
+    EXPECT_FALSE(regs.Load(0x43000000u | copy.pixelFormat));
+    EXPECT_FALSE(regs.Load(0x49000000u | copy.left | (copy.top << 10)));
+    EXPECT_FALSE(regs.Load(0x4a000000u | (copy.width - 1u) | ((copy.height - 1u) << 10)));
+    EXPECT_FALSE(regs.Load(0x4b000000u | ((address & 0x3fffffffu) >> 5)));
+    EXPECT_FALSE(regs.Load(0x4d000000u | (copy.strideBytes >> 5)));
+    EXPECT_FALSE(regs.Load(0x4e000100u));
+    EXPECT_TRUE(regs.Load(0x52000000u | copy.trigger));
+    GxCopyFromRegisters(regs);
+}
+
+TEST_P(GxCopyTest, DisplayCopiesTellTheirPlaceInTheFrameBuffer) {
+    g_copyRegs.SetPixelFormat(GX_PF_RGB565_Z16);
+    GX__SetDispCopySrc(0, 0, 640, 242);
+    GX__SetDispCopyDst(640, 480);
+    GX__SetDispCopyYScale(1.0f);
+    GX__CopyDisp(kGuestBase + 1024, GX_TRUE);
+    Drain();
+    EXPECT_EQ(g_xfbCopy.stride, 1280u);
+    EXPECT_EQ(g_xfbCopy.lines, 242u);
+    EXPECT_TRUE(g_xfbCopy.antialiased);
+    EXPECT_EQ(aurora::gx::g_gxState.bpRegCache[0x4b] & 0xffffffu,
+              CanonicalizeGxMainRamAddress(kGuestBase + 1024) >> 5);
+
+    g_copyRegs.SetPixelFormat(GX_PF_RGB8_Z24);
+    GX__SetDispCopySrc(0, 0, 640, 240);
+    GX__SetDispCopyYScale(2.0f);
+    GX__CopyDisp(kGuestBase, GX_TRUE);
+    EXPECT_EQ(g_xfbCopy.lines, 479u);
+    EXPECT_FALSE(g_xfbCopy.antialiased);
+    StartRawCopy(kGuestBase + 512, {0, 0, 640, 200, 1280, kRawDisplay});
+    Drain();
+    EXPECT_EQ(g_xfbCopy.lines, 200u);
+    EXPECT_EQ(g_xfbCopy.stride, 1280u);
+    EXPECT_EQ(aurora::gx::g_gxState.bpRegCache[0x4b] & 0xffffffu,
+              CanonicalizeGxMainRamAddress(kGuestBase + 512) >> 5);
+}
+
+TEST_P(GxCopyTest, RawDisplayCopyPresentsOnceAndKeepsTheSdkState) {
+    GX__SetDispCopySrc(0, 0, 640, 480);
+    GX__SetDispCopyDst(640, 480);
+    GX__SetDispCopyYScale(1.0f);
+    Draw();
+    StartRawCopy(kGuestBase, {0, 16, 320, 240, 640, kRawDisplay | kRawClear | GX_CLAMP_BOTTOM});
+    ASSERT_EQ(stub::copyObservations.size(), 1u);
+    const auto raw = stub::copyObservations.front();
+    EXPECT_EQ(raw.draws, 1u);
+    EXPECT_EQ(raw.rect.y, 16);
+    EXPECT_EQ(raw.rect.width, 320);
+    EXPECT_EQ(raw.rect.height, 240);
+    EXPECT_TRUE(raw.clearColor);
+    EXPECT_TRUE(raw.clearDepth);
+    EXPECT_FALSE(raw.options.clampTop);
+    EXPECT_TRUE(raw.options.clampBottom);
+    EXPECT_EQ(g_readyXfb, kGuestBase);
+    EXPECT_EQ(g_presents, 1u);
+    EXPECT_EQ(g_gxFrameCount, 1);
+    EXPECT_FALSE(g_presentCouldRunGuestCode);
+    EXPECT_TRUE(g_interrupts);
+    EXPECT_FALSE(GuestWait::t_callbacksBlocked);
+
+    GX__CopyDisp(kGuestBase + 512, GX_FALSE);
+    ASSERT_EQ(stub::copyObservations.size(), 2u);
+    const auto& sdk = stub::copyObservations.back();
+    EXPECT_EQ(sdk.rect.y, 0);
+    EXPECT_EQ(sdk.rect.width, 640);
+    EXPECT_EQ(sdk.rect.height, 480);
+    EXPECT_EQ(gxState().bpRegCache[0x4d] & 0x3ffu, 40u);
+    EXPECT_EQ(g_presents, 2u);
+}
+
+TEST_P(GxCopyTest, RawCopyKeepsInterruptsOffWhenTheyWereOff) {
+    g_interrupts = false;
+    StartRawCopy(kGuestBase, {0, 0, 640, 480, 1280, kRawDisplay});
+    EXPECT_EQ(g_presents, 1u);
+    EXPECT_FALSE(g_interrupts);
+}
+
+TEST_P(GxCopyTest, RawTextureCopyUsesItsRegistersAndKeepsTheSdkState) {
+    GX__SetTexCopySrc(0, 0, 16, 16);
+    GX__SetTexCopyDst(16, 16, GX_TF_RGB565, GX_FALSE);
+    Draw();
+    StartRawCopy(kGuestBase, {2, 4, 8, 8, 128, RawCopyFormat(GX_TF_RGBA8) | kRawClear});
+    GX__CopyTex(kGuestBase + 1024, GX_FALSE);
+    Drain();
+    ASSERT_EQ(stub::copyObservations.size(), 2u);
+    const auto& raw = stub::copyObservations[0];
+    EXPECT_EQ(raw.draws, 1u);
+    EXPECT_EQ(raw.rect.x, 2);
+    EXPECT_EQ(raw.rect.y, 4);
+    EXPECT_EQ(raw.rect.width, 8);
+    EXPECT_EQ(raw.rect.height, 8);
+    EXPECT_EQ(raw.format, GX_TF_RGBA8);
+    EXPECT_TRUE(raw.clearColor);
+    EXPECT_TRUE(raw.clearDepth);
+    const auto& sdk = stub::copyObservations[1];
+    EXPECT_EQ(sdk.rect.width, 16);
+    EXPECT_EQ(sdk.format, GX_TF_RGB565);
+    EXPECT_FALSE(sdk.clearColor);
+    EXPECT_TRUE(gxState().copyTextures.contains(GuestToHostPtr(kGuestBase)));
+    EXPECT_TRUE(gxState().copyTextures.contains(GuestToHostPtr(kGuestBase + 1024)));
+    EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase)).span, 256u);
+    EXPECT_EQ(g_presents, 0u);
+    EXPECT_EQ(g_readyXfb, 0u);
+    EXPECT_TRUE(g_interrupts);
+}
+
+TEST_P(GxCopyTest, RawTextureCopyKeepsItsPitchAndHalfScale) {
+    StartRawCopy(kGuestBase, {0, 0, 4, 8, 64, RawCopyFormat(GX_TF_RGB565)});
+    StartRawCopy(kGuestBase + 1024, {0, 0, 17, 17, 128, RawCopyFormat(GX_TF_RGBA8) | (1u << 9)});
+    Drain();
+    ASSERT_EQ(stub::copyObservations.size(), 2u);
+    const auto& strided = g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase));
+    EXPECT_EQ(strided.stride, 64u);
+    EXPECT_EQ(strided.rowBytes, 32u);
+    EXPECT_EQ(strided.span, 96u);
+    const auto& half = gxState().copyTextures.at(GuestToHostPtr(kGuestBase + 1024));
+    EXPECT_EQ(half.width, 8u);
+    EXPECT_EQ(half.height, 8u);
+    EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase + 1024)).span, 256u);
+}
+
+TEST_P(GxCopyTest, RawTextureCopyIsReadyForItsCpuConsumer) {
+    GX_HLE_ExpectCopy(kGuestBase, 256);
+    StartRawCopy(kGuestBase, {0, 0, 8, 8, 128, RawCopyFormat(GX_TF_RGBA8)});
+    EXPECT_EQ(g_downloads, 1u);
+    EXPECT_EQ(g_guestBytes[255], 0x5a);
+}
+
+TEST_P(GxCopyTest, RawCopyOfADepthBufferReadsDepth) {
+    StartRawCopy(kGuestBase, {0, 0, 16, 16, 128, RawCopyFormat(3), GX_PF_Z24});
+    Drain();
+    ASSERT_EQ(stub::copyObservations.size(), 1u);
+    EXPECT_EQ(stub::copyObservations.front().format, GX_TF_Z16);
+}
+
+TEST(GxDisplayCopyTest, RawCopyFormatsMatchTheSdkOnes) {
+    constexpr uint32_t intensity = 1u << 15;
+    for (const auto& [format, flags, expected] : std::initializer_list<std::array<uint32_t, 3>>{
+             {0x0, intensity, GX_TF_I4}, {0x1, intensity, GX_TF_I8}, {0x2, intensity, GX_TF_IA4},
+             {0x3, intensity, GX_TF_IA8}, {0x6, intensity, GX_CTF_YUVA8}, {0x0, 0, GX_CTF_R4},
+             {0x1, 0, GX_CTF_R8}, {0x3, 0, GX_CTF_RA8}, {0x4, 0, GX_TF_RGB565}, {0x5, 0, GX_TF_RGB5A3},
+             {0x6, 0, GX_TF_RGBA8}, {0x7, 0, GX_CTF_A8}, {0x8, 0, GX_CTF_R8}, {0xc, 0, GX_CTF_GB8}}) {
+        EXPECT_EQ(CopyFormatFromTrigger(RawCopyFormat(format) | flags, false), expected) << format;
+    }
+    for (const auto& [format, expected] : std::initializer_list<std::array<uint32_t, 2>>{
+             {0x0, GX_CTF_Z4}, {0x1, GX_TF_Z8}, {0x3, GX_TF_Z16}, {0x6, GX_TF_Z24X8}, {0x8, GX_TF_Z8},
+             {0x9, GX_CTF_Z8M}, {0xa, GX_CTF_Z8L}, {0xb, GX_TF_Z16}, {0xc, GX_CTF_Z16L}}) {
+        EXPECT_EQ(CopyFormatFromTrigger(RawCopyFormat(format), true), expected) << format;
+    }
 }
 
 bool WaitForDrawDones(uint32_t count) {

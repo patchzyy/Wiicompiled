@@ -2,7 +2,9 @@
 #include "physical_remotes.h"
 
 #include <algorithm>
+#include <cmath>
 #include <initializer_list>
+#include <numbers>
 #include <numeric>
 #include <span>
 #include <utility>
@@ -98,6 +100,52 @@ void CopyIr(std::vector<uint8_t>& report, const uint8_t* data) {
     }
 }
 
+constexpr bool IsMotionMode(uint8_t mode) { return mode == 4 || mode == 5 || mode == 7; }
+
+// zero, scale and range of the fast then the slow gyro, with a crc32 over both blocks
+constexpr std::array<uint8_t, 32> kMotionCalibration{
+    0x7C, 0xB0, 0x7C, 0xB0, 0x7C, 0xB0, 0x34, 0x12, 0xCB, 0xEE, 0x34, 0x12, 0xC8, 0x00, 0xF9, 0x20,
+    0x7C, 0xB0, 0x7C, 0xB0, 0x7C, 0xB0, 0x36, 0xB0, 0xC9, 0x50, 0x36, 0xB0, 0x2D, 0x00, 0x5F, 0xC3};
+constexpr int kGyroZero = 8192, kGyroLimit = 8000;
+constexpr float kDegree = std::numbers::pi_v<float> / 180;
+constexpr float kSlowLimit = 400 * kDegree;
+constexpr float kSlowCounts = 5400 / (270 * kDegree), kFastCounts = 5333 / (1200 * kDegree);
+
+// answers to a challenge of four: its root, and its root times the root of the public v
+constexpr std::array<uint8_t, 64> kChallengeRoot{2};
+constexpr std::array<uint8_t, 64> kChallengeProduct{
+    0x40, 0x2D, 0x73, 0x76, 0xAE, 0xB7, 0x12, 0x17, 0x0A, 0x2B, 0xDD, 0x10, 0x9D, 0x0B, 0xBC, 0xC7,
+    0xD1, 0x15, 0x1F, 0xE0, 0x3D, 0x44, 0x25, 0x2A, 0xCC, 0x09, 0x9B, 0x74, 0x69, 0xC8, 0x9F, 0x1F,
+    0xBF, 0x9E, 0xB7, 0x68, 0xEF, 0xDD, 0x4A, 0xB4, 0xCC, 0xAC, 0x87, 0xBF, 0x5B, 0x08, 0x54, 0x7E,
+    0x42, 0x0B, 0x76, 0x93, 0x57, 0xDB, 0x93, 0xF1, 0xF2, 0xFD, 0x85, 0x20, 0xE6, 0x44, 0x47, 0x55};
+constexpr uint8_t kChallenge = 0x50, kProgress = 0xF7;
+constexpr uint8_t kPreparing = 0x02, kChallengeReady = 0x0E, kAnswering = 0x14, kAnswerReady = 0x1A;
+
+Attitude operator*(const Attitude& a, const Attitude& b) {
+    return {a.w*b.w - a.x*b.x - a.y*b.y - a.z*b.z, a.w*b.x + a.x*b.w + a.y*b.z - a.z*b.y,
+            a.w*b.y - a.x*b.z + a.y*b.w + a.z*b.x, a.w*b.z + a.x*b.y - a.y*b.x + a.z*b.w};
+}
+
+// turning the remote moves the player's axes the other way in its view
+Attitude Turn(float x, float y, float z) {
+    const float angle = std::hypot(x, y, z);
+    if (angle == 0) return {};
+    const float scale = -std::sin(angle / 2) / angle;
+    return {std::cos(angle / 2), x * scale, y * scale, z * scale};
+}
+
+Attitude Aim(const RemoteMotion& motion, float swingLeft, float swingUp, IrPointer aim) {
+    // the camera sees 42 degrees across its 1024 columns
+    constexpr float kColumn = 42 * kDegree / 1024;
+    constexpr float kSwingTurn = 60 * kDegree;
+    const float pitch = motion.pitch + (aim.y - 384) * kColumn;
+    const float left = kSwingTurn * swingLeft, up = kSwingTurn * swingUp;
+    // a swing sweeps the tip toward its direction, wherever the tip points
+    return Turn(0, -motion.roll, 0) * Turn(pitch, 0, 0) *
+        Turn(-std::cos(pitch) * up, -std::sin(pitch) * left, std::cos(pitch) * left) *
+        Turn(0, 0, (aim.x - 512) * kColumn);
+}
+
 } // namespace VirtualDetail
 
 IrPointer IrPointer::FromSurface(float x, float y, uint32_t width, uint32_t height, float aspect) {
@@ -174,6 +222,9 @@ VirtualRemote::VirtualRemote() {
     using namespace VirtualDetail;
     Calibration(m_eeprom.data(), {127, 93, 0x03, 128, 93, 128, 162, 0xB8, 127, 162});
     Calibration(m_eeprom.data() + 0x16, {128, 128, 128, 0, 154, 154, 154, 0, 0});
+    m_motionPlus.fill(0xFF);
+    std::copy(kMotionCalibration.begin(), kMotionCalibration.end(), m_motionPlus.begin() + 0x20);
+    std::copy_n(std::array<uint8_t, 6>{0, 0, 0xA6, 0x20, 0, 5}.begin(), 6, m_motionPlus.begin() + 0xFA);
 }
 
 void VirtualRemote::Reset(Extension extension) {
@@ -185,6 +236,7 @@ void VirtualRemote::Reset(Extension extension) {
     if (extension == Extension::None) return;
 
     m_status = kAttached;
+    m_plugged = true;
     m_extension[0xFC] = 0xA4;
     m_extension[0xFD] = 0x20;
     auto* cal = m_extension.data() + 0x20;
@@ -239,6 +291,7 @@ void VirtualRemote::Output(const uint8_t* data, size_t size, const RemoteInput& 
         m_continuous = (flags & 4) != 0;
         if (!m_pendingRead) m_nextUs = 0;
         m_changes = {};
+        m_reporting = true;
         break;
     case 0x13:
     case 0x14: {
@@ -248,7 +301,7 @@ void VirtualRemote::Output(const uint8_t* data, size_t size, const RemoteInput& 
         break;
     }
     case 0x15:
-        m_replies.push_back({0x20, hi, lo, m_status, 0, 0, 0xC0});
+        PushStatus(hi, lo);
         return;
     case 0x16:
     case 0x17:
@@ -290,7 +343,12 @@ void VirtualRemote::Memory(const uint8_t* data, size_t size, uint8_t hi, uint8_t
         switch (data[2] & 0xFE) {
         case 0xA0: error = 8; break;
         case 0xA2: memory = m_speaker; break;
-        case 0xA4: if (m_status & kAttached) memory = m_extension; break;
+        case 0xA4:
+            if (m_switching) break;
+            if (m_motionMode) memory = m_motionPlus;
+            else if (m_plugged) memory = m_extension;
+            break;
+        case 0xA6: if (!m_switching && !m_motionMode) memory = m_motionPlus; break;
         case 0xB0: if (m_status & kCamera) memory = m_camera; break;
         }
     }
@@ -298,7 +356,9 @@ void VirtualRemote::Memory(const uint8_t* data, size_t size, uint8_t hi, uint8_t
     const bool extension = memory.data() == m_extension.data();
     if (write) {
         if (!error && offset + length > memory.size()) error = 7;
-        if (!error) {
+        if (!error && memory.data() == m_motionPlus.data()) {
+            for (size_t i = 0; i < length; ++i) WriteMotionPlus(static_cast<uint8_t>(offset + i), data[6 + i]);
+        } else if (!error) {
             std::copy_n(data + 6, length, memory.data() + offset);
             if (extension && offset < 0x50 && offset + length > 0x40) {
                 std::array<uint8_t, 16> key;
@@ -339,16 +399,170 @@ void VirtualRemote::Memory(const uint8_t* data, size_t size, uint8_t hi, uint8_t
     }
 }
 
+void VirtualRemote::PushStatus(uint8_t hi, uint8_t lo) {
+    m_replies.push_back({0x20, hi, lo, m_status, 0, 0, 0xC0});
+}
+
+void VirtualRemote::SwitchMotionPlus(uint8_t mode) {
+    // the status reports drop the game's queued commands, so give it no input to act on until then
+    m_nextMotionMode = mode;
+    m_switching = true;
+    m_switchUs = m_nowUs + 10'000;
+    m_reporting = false;
+}
+
+void VirtualRemote::WriteMotionPlus(uint8_t reg, uint8_t value) {
+    using namespace VirtualDetail;
+    if (m_switching) return;
+    if (!m_motionMode) {
+        if (reg == 0xFE && IsMotionMode(value)) SwitchMotionPlus(value);
+    } else if (reg == 0xFE && IsMotionMode(value)) {
+        m_motionMode = m_motionPlus[0xFE] = value;
+    } else if (reg == 0xFE || reg == 0xF0) {
+        SwitchMotionPlus(0);
+    } else if (reg == 0xF1 && m_motionPlus[kProgress] >= kChallengeReady) {
+        m_motionPlus[0xF1] = value;
+        m_motionPlus[kProgress] = kAnswering;
+        m_challengeUs = m_nowUs + (value ? 1'200'000 : 30'000);
+    }
+}
+
+void VirtualRemote::AdvanceMotionPlus(const RemoteInput& input, uint64_t nowUs) {
+    using namespace VirtualDetail;
+    m_nowUs = nowUs;
+    auto& progress = m_motionPlus[kProgress];
+    if (m_motionMode && nowUs >= m_challengeUs && (progress == kPreparing || progress == kAnswering)) {
+        auto* value = m_motionPlus.data() + kChallenge;
+        if (progress == kPreparing) {
+            std::fill_n(value, 64, 0);
+            value[0] = 4;
+            progress = kChallengeReady;
+        } else {
+            const auto& answer = m_motionPlus[0xF1] ? kChallengeProduct : kChallengeRoot;
+            std::copy(answer.begin(), answer.end(), value);
+            progress = kAnswerReady;
+        }
+    }
+    if (!m_switching || nowUs < m_switchUs) return;
+
+    m_switching = false;
+    m_motionMode = m_nextMotionMode;
+    auto plug = [&](bool attached) {
+        if (attached == ((m_status & kAttached) != 0)) return;
+        m_status ^= kAttached;
+        PushStatus(static_cast<uint8_t>((input.buttons & kButtonMask) >> 8),
+                   static_cast<uint8_t>(input.buttons & kButtonMask));
+        // the game has to pick a report again after an extension change
+        m_reporting = false;
+    };
+    plug(false);
+    // the extension restarts without encryption and in its first format
+    m_extension[0xF0] = 0x55;
+    m_extension[0xFE] = m_extension[0xFF];
+    auto* data = m_motionPlus.data();
+    data[0xFC] = m_motionMode ? 0xA4 : 0xA6;
+    data[0xFE] = m_motionMode;
+    if (m_motionMode) {
+        std::fill_n(data + 0xF0, 10, 0);
+        progress = kPreparing;
+        m_challengeUs = nowUs + 1'500'000;
+        if (m_plugged) {
+            std::copy_n(m_extension.begin() + 0x20, 16, data + 0x40);
+            data[0xF6] = m_extension[0xFE];
+            data[0xF8] = m_extension[0xFA];
+            data[0xF9] = m_extension[0xFF];
+        }
+        m_attitude.reset();
+        m_rate = {};
+        m_gyroFrame = false;
+    }
+    plug(m_motionMode || m_plugged);
+}
+
+void VirtualRemote::FollowMotion(const RemoteInput& input) {
+    using namespace VirtualDetail;
+    const float seconds = m_intervalUs * 1e-6f;
+    const bool alternate = m_plugged && m_motionMode != 4;
+    m_gyroFrame = !alternate || !m_gyroFrame;
+    if (input.pointer.x >= 0) m_aim = input.pointer;
+
+    // swing out at once, then ease back so the return isn't a second swing
+    auto swing = [&](float& turned, float target) {
+        const float back = std::abs(turned) - 3 * seconds;
+        const bool easing = turned * target >= 0 && std::abs(target) < back;
+        turned = easing ? std::copysign(back, turned) : target;
+    };
+    swing(m_swingLeft, input.motion.swingLeft);
+    swing(m_swingUp, input.motion.swingUp);
+    const auto target = Aim(input.motion, m_swingLeft, m_swingUp, m_aim);
+    if (!m_attitude) m_attitude = target;
+
+    auto& now = *m_attitude;
+    if (m_gyroFrame) {
+        // report whole counts and follow only what was reported, so the game's sum never drifts
+        auto left = target * Attitude{now.w, -now.x, -now.y, -now.z};
+        const float sine = std::hypot(left.x, left.y, left.z);
+        const float angle = 2 * std::atan2(sine, std::abs(left.w));
+        const float scale = sine > 0 ? std::copysign(angle / sine, -left.w) / 0.05f : 0.f;
+        const std::array error{left.x * scale, left.y * scale, left.z * scale};
+        auto* data = m_motionPlus.data();
+        std::fill_n(data, 6, 0);
+        // yaw, roll and pitch
+        constexpr int kAxis[]{2, 1, 0};
+        for (int i = 0; i < 3; ++i) {
+            const float rate = error[kAxis[i]];
+            const bool slow = std::abs(rate) <= kSlowLimit;
+            const float counts = slow ? kSlowCounts : kFastCounts;
+            const int value = static_cast<int>(std::clamp<long>(std::lround(rate * counts), -kGyroLimit, kGyroLimit));
+            m_rate[kAxis[i]] = value / counts;
+            const int raw = kGyroZero + value;
+            data[i] = static_cast<uint8_t>(raw);
+            data[3 + i] |= static_cast<uint8_t>((raw >> 8) << 2);
+            if (slow) data[i == 1 ? 4 : 3] |= i == 2 ? 1 : 2;
+        }
+        data[4] |= m_plugged;
+        data[5] |= 2;
+    }
+    now = Turn(m_rate[0] * seconds, m_rate[1] * seconds, m_rate[2] * seconds) * now;
+    const float length = std::sqrt(now.w*now.w + now.x*now.x + now.y*now.y + now.z*now.z);
+    now = {now.w / length, now.x / length, now.y / length, now.z / length};
+
+    // gravity follows the turn the game has seen
+    const std::array up{2 * (now.x*now.z + now.w*now.y), 2 * (now.y*now.z - now.w*now.x),
+                        1 - 2 * (now.x*now.x + now.y*now.y)};
+    for (int i = 0; i < 3; ++i) m_accel[i] = AccelSample(input.motion.force[i] + kGravity * up[i]);
+}
+
+void VirtualRemote::MotionPlusData(uint8_t* out, const RemoteInput& input) const {
+    if (m_gyroFrame) {
+        std::copy_n(m_motionPlus.begin(), 6, out);
+        return;
+    }
+    // passthrough gives up a few low bits to make room for the frame flags
+    const auto& data = input.extension;
+    std::copy(data.begin(), data.end(), out);
+    out[4] = static_cast<uint8_t>((data[4] & 0xFE) | 1);
+    if (m_motionMode == 5) {
+        out[5] = static_cast<uint8_t>(((data[4] & 1) << 7) | ((data[5] & 0x80) >> 1) | (data[5] & 0x20) |
+                                      ((data[5] & 8) << 1) | ((data[5] & 3) << 2));
+    } else {
+        out[0] = static_cast<uint8_t>((data[0] & 0xFE) | (data[5] & 1));
+        out[1] = static_cast<uint8_t>((data[1] & 0xFE) | ((data[5] >> 1) & 1));
+        out[5] = data[5] & 0xFC;
+    }
+}
+
 void VirtualRemote::Format(std::vector<uint8_t>& report, const RemoteInput& input) {
     using namespace VirtualDetail;
     const uint8_t mode = m_mode;
+    const auto& accel = m_motionMode ? m_accel : input.accel;
     const uint8_t hi = static_cast<uint8_t>((input.buttons & kButtonMask) >> 8);
     const uint8_t lo = static_cast<uint8_t>(input.buttons & kButtonMask);
     report.assign({mode, hi, lo});
     if (mode == 0x3E || mode == 0x3F) {
         const bool second = mode == 0x3F;
-        const auto axis = input.accel[second ? 1 : 0];
-        const int z = input.accel[2] >> (second ? 2 : 6);
+        const auto axis = accel[second ? 1 : 0];
+        const int z = accel[2] >> (second ? 2 : 6);
         // wpad reads the ninth x or y bit above the two z bits
         report[1] |= ((axis & 2) << 6) | ((z & 3) << 5);
         report[2] |= (z & 12) << 3;
@@ -361,9 +575,9 @@ void VirtualRemote::Format(std::vector<uint8_t>& report, const RemoteInput& inpu
     if (mode == 0x3D) report.resize(1);
     else if (mode & 1) {
         // core buttons carry two extra bits of x and one each of y and z
-        report[1] |= (input.accel[0] & 3) << 5;
-        report[2] |= ((input.accel[1] & 2) << 4) | ((input.accel[2] & 2) << 5);
-        for (auto axis : input.accel) report.push_back(static_cast<uint8_t>(axis >> 2));
+        report[1] |= (accel[0] & 3) << 5;
+        report[2] |= ((accel[1] & 2) << 4) | ((accel[2] & 2) << 5);
+        for (auto axis : accel) report.push_back(static_cast<uint8_t>(axis >> 2));
     }
     if (mode == 0x30 || mode == 0x31) return;
     if (HasIr(mode)) {
@@ -375,12 +589,18 @@ void VirtualRemote::Format(std::vector<uint8_t>& report, const RemoteInput& inpu
     report.resize(mode == 0x32 ? 11 : 22, 0xFF);
     if (m_status & kAttached) {
         auto* out = report.data() + offset;
+        if (m_motionMode) {
+            std::fill(report.begin() + offset, report.end(), 0);
+            MotionPlusData(out, input);
+            return;
+        }
         std::copy_n(m_extension.data(), report.size() - offset, out);
         if (m_extension[0xF0] == 0xAA && m_tables) m_tables->Encrypt(out, 0, report.size() - offset);
     }
 }
 
 bool VirtualRemote::Pop(std::vector<uint8_t>& report, const RemoteInput& input, uint64_t nowUs) {
+    AdvanceMotionPlus(input, nowUs);
     if (m_replies.empty() && m_pendingRead && nowUs >= m_nextUs) {
         // the first chunk is immediate. each continuation takes one input slot.
         const auto next = *m_pendingRead;
@@ -393,12 +613,14 @@ bool VirtualRemote::Pop(std::vector<uint8_t>& report, const RemoteInput& input, 
         m_replies.pop_front();
         return true;
     }
-    if (nowUs < m_nextUs) return false;
+    if (!m_reporting || nowUs < m_nextUs) return false;
     m_nextUs = nowUs + m_intervalUs;
     if (m_changes.PopPending(report)) return true;
     UpdateInput(input);
+    if (m_motionMode) FollowMotion(input);
     Format(report, input);
-    if (m_continuous) return true;
+    // a gyroscope never holds still, so its reports never stop
+    if (m_continuous || m_motionMode) return true;
     if (report[0] == 0x3E || report[0] == 0x3F) {
         std::vector<uint8_t> second;
         Format(second, input);

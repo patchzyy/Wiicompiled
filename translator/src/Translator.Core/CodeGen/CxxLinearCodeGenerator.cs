@@ -5,6 +5,7 @@ using System.Text;
 using Translator.Core.Analysis.Ssa;
 using Translator.Core.Analysis;
 using Translator.Core.Ir;
+using Translator.Core.Lifting;
 using Translator.Core.Analysis.Representation;
 using Translator.Core.Representation;
 using Translator.Core.Translation;
@@ -349,7 +350,7 @@ public sealed partial class CxxLinearCodeGenerator
             func, cfg,
             new LeafRegisterCache(
                 new SortedSet<int>(), new SortedSet<int>(Enumerable.Range(0, 32)),
-                new SortedSet<int>(), new SortedSet<int>()),
+                new SortedSet<int>(), new SortedSet<int> { 1 }),
             _guestAbiProvider);
         var guestJumpReturns = FindGuestJumpReturns(func);
         // A resume can jump to any label from any continuation call site. Each
@@ -655,6 +656,7 @@ public sealed partial class CxxLinearCodeGenerator
                             break;
 
                         case IrReturn ret:
+                            EmitUnpackReturn(body, "    ", localPaired);
                             AppendExitFlush(body, "    ");
                             body.AppendLine("    return;");
                             break;
@@ -707,6 +709,8 @@ public sealed partial class CxxLinearCodeGenerator
                             // dispatcher: publish the locals and never write
                             // them back afterwards.
                             AppendExitFlush(body, "        ");
+                            // the selector can also land in this function, past the listed cases
+                            EmitUnpackRegisters(body, "        ", AllFloatRegisters, localPaired);
                             body.AppendLine($"        InvokeIndirectJump({selectorExpr}, ctx);");
                             body.AppendLine("        return;");
                             body.AppendLine("    }");
@@ -727,6 +731,7 @@ public sealed partial class CxxLinearCodeGenerator
                                 // unreachable and must not write them back.
                                 if (term is not IrIndirectJump)
                                 {
+                                    EmitUnpackReturn(body, "    ", localPaired);
                                     AppendExitFlush(body, "    ");
                                 }
                                 body.AppendLine("    return;");

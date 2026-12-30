@@ -157,7 +157,10 @@ bool VI_HLE_IsAdvancingRetrace() { return false; }
 void VI_HLE_NoteGuestWait() {}
 void VI_HLE_PollRetrace(CpuContext*) {}
 void VI_HLE_WaitForNextRetracePoll() {}
-void Audio_HLE_PollDeferred() {}
+static uint32_t deferredAudioPolls;
+void Audio_HLE_PollDeferred() { ++deferredAudioPolls; }
+static unsigned deferredServices;
+void ServiceDeferredTiming() { ++deferredServices; }
 bool GxInterrupts::Process(CpuContext*)
 {
     if (failGxCallback) throw Memory::AccessViolation(kHandler, 4, "test callback failure");
@@ -702,13 +705,42 @@ void TestAlarms(CpuContext& cpu)
     Require(ProcessAlarmQueue(&cpu, 2) && fired.size() == 4 && fired[2] == kAlarm && fired[3] == kAlarm + 0x40,
             "equal deadlines lost fifo order across rollover");
     set(kAlarm, 0);
+    // a thread that only takes and releases locks still lets interrupts in.
+    GuestCallbacks::interruptEnables = 0;
+    for (uint32_t i = 0; i < GuestCallbacks::kInterruptEnablesPerService; ++i) {
+        Require(!GuestCallbacks::InterruptServiceDue(), "interrupts serviced too often");
+        OS__EnableInterrupts();
+        OS__RestoreInterrupts(OS__DisableInterrupts());
+    }
+    Require(GuestCallbacks::InterruptServiceDue(), "busy thread never services interrupts");
+    OS__DisableInterrupts();
+    GuestCallbacks::ServiceEnabledInterrupts();
+    Require(deferredServices == 0, "interrupts serviced while masked");
+    OS__EnableInterrupts();
+    GuestCallbacks::ServiceEnabledInterrupts();
+    Require(deferredServices == 1 && !GuestCallbacks::InterruptServiceDue(), "due interrupts were not serviced once");
     const int32_t outer = OS__DisableInterrupts();
     const int32_t inner = OS__DisableInterrupts();
     PPCMtdec_HLE();
+    Require(GuestCallbacks::InterruptServiceDue(), "pending interrupt would run on an unpublished stack");
     OS__RestoreInterrupts(inner);
     Require(fired.size() == 4 && Memory::Read32(kAlarmQueueAddr) == kAlarm, "masked decrementer delivered alarm");
     OS__RestoreInterrupts(outer);
     Require(fired.size() == 5 && cpu.gpr[6] == 0, "decrementer lost alarm or interrupted registers on restore");
+
+    // the dsp can finish while its interrupt is masked, and is delivered once a call publishes the stack.
+    const uint32_t pollsBefore = deferredAudioPolls;
+    OS____MaskInterrupts_HLE(kInterruptMaskDspDsp);
+    g_dspInterruptPending = true;
+    OS_HLE_RequestInterruptService();
+    GuestCallbacks::ServiceEnabledInterrupts();
+    Require(g_dspInterruptPending && deferredAudioPolls == pollsBefore, "masked dsp interrupt was delivered");
+    OS__RestoreInterrupts(OS__DisableInterrupts());
+    __OSUnmaskInterrupts_hle(kInterruptMaskDspDsp);
+    Require(g_dspInterruptPending && GuestCallbacks::InterruptServiceDue(), "unmasking lost the dsp interrupt");
+    OS__RestoreInterrupts(OS__DisableInterrupts());
+    Require(!g_dspInterruptPending && deferredAudioPolls == pollsBefore + 1, "dsp interrupt was not delivered once");
+    GuestCallbacks::ServiceEnabledInterrupts();
     set(kAlarm, 0);
     OS__DisableInterrupts();
     PPCMtdec_HLE();

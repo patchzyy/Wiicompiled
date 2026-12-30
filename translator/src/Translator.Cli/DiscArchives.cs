@@ -7,7 +7,7 @@ internal static class DiscArchives
 {
     private sealed record Archive(string Name, long Offset, long Size);
 
-    public static void Read(string root, Action<string, string, byte[]> add)
+    public static void Read(string root, Action<string, string, byte[]> add, Action<string, byte[]> addRel)
     {
         var index = Path.Combine(root, "archives.json");
         if (!TrackedFs.FileExists(Path.Combine(root, "disc-image.path")) || !TrackedFs.FileExists(index)) return;
@@ -23,12 +23,25 @@ internal static class DiscArchives
         {
             if (archive is not { Name.Length: > 0, Offset: >= 0, Size: >= 0 and <= uint.MaxValue } ||
                 archive.Offset > long.MaxValue - archive.Size ||
-                !archive.Name.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase) ||
                 archive.Name.Contains(':') || archive.Name.Split('/', '\\').Any(s => s is "" or "." or ".."))
                 throw new InvalidDataException("Invalid disc archive.");
             using var file = new Slice(archive, requests, replies);
-            foreach (var (name, data) in CpkModules.Read(file)) add(archive.Name, name, data);
+            if (archive.Name.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase))
+                foreach (var (name, data) in CpkModules.Read(file)) add(archive.Name, name, data);
+            else if (ReadRel(file) is { } rel)
+                addRel(archive.Name.Replace('/', Path.DirectorySeparatorChar), rel);
         }
+    }
+
+    public static byte[]? ReadRel(Stream file)
+    {
+        var start = new byte[Math.Min(file.Length, RelCompression.HeaderBytes)];
+        file.ReadExactly(start);
+        if (!RelCompression.IsRel(start)) return null;
+        var data = new byte[file.Length];
+        start.CopyTo(data, 0);
+        file.ReadExactly(data.AsSpan(start.Length));
+        return data;
     }
 
     // the cpk parser seeks to the tables and individual modules, skipping unrelated game data

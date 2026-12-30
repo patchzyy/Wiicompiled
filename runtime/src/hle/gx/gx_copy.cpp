@@ -1,6 +1,10 @@
 // gx_copy.cpp - Framebuffer Copy Operations
 #include "gx_internal.h"
+#include "gx_copy_regs.h"
+#include "guest_wait.h"
 #include "isa/big_endian.h"
+#include "vi_frame_cadence.h"
+#include "../os/os_interrupt.h"
 
 #include "settings_overlay.h"
 
@@ -22,6 +26,13 @@ struct CopyRequest {
     uint32_t size = 0;
 };
 thread_local CopyRequest g_expectedCopy;
+
+// what the sdk's setters last asked for, to put back after a raw copy used the same registers. recording thread only.
+struct DispCopyState {
+    uint16_t srcLeft = 0, srcTop = 0, srcWidth = 0, srcHeight = 0;
+    uint16_t dstWidth = 0, dstHeight = 0;
+    float yScale = 0;
+} g_dispCopyState;
 
 constexpr uint16_t CopyExtent(uint32_t size) {
     return static_cast<uint16_t>(((size - 1u) & 0x3ffu) + 1u);
@@ -189,12 +200,19 @@ PPC_NATIVE_OVERRIDE_VOID(GXPeekZ, GX__PeekZ, (uint32_t x, uint32_t y, uint32_t o
 // ============================================================================
 
 extern "C" void GX__SetDispCopySrc(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
-    GX_DEFER_CALL(GX__SetDispCopySrc, l, t, w, h);
-    GXSetDispCopySrc(l & 0x3ffu, t & 0x3ffu, CopyExtent(w), CopyExtent(h));
+    g_dispCopyState.srcLeft = l & 0x3ffu;
+    g_dispCopyState.srcTop = t & 0x3ffu;
+    g_dispCopyState.srcWidth = CopyExtent(w);
+    g_dispCopyState.srcHeight = CopyExtent(h);
+    GxWorker::Run([copy = g_dispCopyState] {
+        GXSetDispCopySrc(copy.srcLeft, copy.srcTop, copy.srcWidth, copy.srcHeight);
+    });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetDispCopySrc, GX__SetDispCopySrc, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
 
 extern "C" void GX__SetDispCopyDst(uint32_t w, uint32_t h) {
+    g_dispCopyState.dstWidth = (u16)w;
+    g_dispCopyState.dstHeight = (u16)h;
     GxWorker::Run([w, h] { GXSetDispCopyDst((u16)w, (u16)h); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetDispCopyDst, GX__SetDispCopyDst, (uint32_t w, uint32_t h), (w, h));
@@ -202,6 +220,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetDispCopyDst, GX__SetDispCopyDst, (uint32_t w, uint
 extern "C" uint32_t GX__SetDispCopyYScale(float scale) {
     // the return value uses the source height set by the preceding fifo commands
     GX_SYNC_INLINE();
+    g_dispCopyState.yScale = scale;
     return GXSetDispCopyYScale(scale);
 }
 PPC_NATIVE_OVERRIDE(GXSetDispCopyYScale, GX__SetDispCopyYScale, uint32_t, (float scale), (scale));
@@ -253,20 +272,38 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetDispCopyGamma, GX__SetDispCopyGamma, (uint32_t g),
 // Copy Execution
 // ============================================================================
 
-extern "C" void GX__CopyDisp(uint32_t da, uint32_t c) {
-    const auto present = VI_HLE_SetXfbReady(da, c & 1u);
+static XfbCopy XfbCopyFrom(uint32_t da, const DispCopyState& copy) {
+    XfbCopy xfb{da, (copy.dstWidth & 0x3ff0u) * 2u, copy.srcHeight};
+    if (copy.yScale >= 1.0f) xfb.lines = GXGetNumXfbLines(copy.srcHeight, copy.yScale);
+    xfb.antialiased = xfb.stride && xfb.lines && (g_copyRegs[GxCopyRegs::kPixelControl] & 7u) == GX_PF_RGB565_Z16;
+    return xfb;
+}
+
+// aurora tells the parts of a picture by where they go
+static void SetDisplayCopyAddress(uint32_t da) {
+    GXApplyBPReg(GxCopyRegs::kDestination, CanonicalizeGxMainRamAddress(da) >> 5);
+}
+
+template <typename Copy>
+static void CopyDisplay(const XfbCopy& xfb, bool clear, Copy copy) {
+    const auto present = VI_HLE_SetXfbReady(xfb, clear);
     EnsureAuroraFrameActive();
     if (GxWorker::ShouldDefer()) {
         // The copy is ordered with draws in Aurora's FIFO; frame end drains it.
-        GxWorker::Submit([da, c] {
-            GXCopyDisp(GuestToHostPtr(da), c & 1u);
-        });
+        GxWorker::Submit(copy);
     } else {
-        GXCopyDisp(GuestToHostPtr(da), c & 1u);
+        copy();
         // ImGui draw lists remain owned by the render worker until encoding completes.
         aurora_wait_for_frame_worker();
     }
     if (present != XfbPresent::Wait) GX_HLE_PresentDisplayCopy(present == XfbPresent::Paced);
+}
+
+extern "C" void GX__CopyDisp(uint32_t da, uint32_t c) {
+    CopyDisplay(XfbCopyFrom(da, g_dispCopyState), c & 1u, [da, c] {
+        SetDisplayCopyAddress(da);
+        GXCopyDisp(GuestToHostPtr(da), c & 1u);
+    });
 }
 
 void GX_HLE_PresentDisplayCopy(bool paced) {
@@ -319,17 +356,132 @@ void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy, uint32_t 
     if (adjust) GXSetTexCopyDst(copy.dstWidth, copy.dstHeight, format, copy.dstMipmap);
     GXSetTexCopySrc(copy.srcLeft, copy.srcTop, copy.srcWidth, copy.srcHeight);
 }
+
+// the size the game is about to read back from this copy, or 0
+uint32_t TakeReadbackSize(uint32_t da, const TexCopyState& copy) {
+    const auto expected = std::exchange(g_expectedCopy, {});
+    const bool color = !copy.dstMipmap && copy.dstFormat == GX_TF_RGBA8;
+    return color && expected.address == CanonicalizeGxMainRamAddress(da) ? expected.size : 0;
+}
 } // namespace
 
 extern "C" void GX__CopyTex(uint32_t da, uint32_t c) {
     // Begin the frame first so a deferred begin reaches the worker before the copy.
     EnsureAuroraFrameActive();
     const TexCopyState copy = g_texCopyState;
-    const auto expected = std::exchange(g_expectedCopy, {});
-    const bool color = !copy.dstMipmap && copy.dstFormat == GX_TF_RGBA8;
-    const uint32_t size = color && expected.address == CanonicalizeGxMainRamAddress(da) ? expected.size : 0;
+    const uint32_t size = TakeReadbackSize(da, copy);
 
     GxWorker::Run([da, c, copy, size] { ExecuteCopyTex(da, c, copy, size); });
     if (size) GxWorker::Sync();
 }
 PPC_NATIVE_OVERRIDE_VOID(GXCopyTex, GX__CopyTex, (uint32_t da, uint32_t c), (da, c));
+
+// ============================================================================
+// Copies Started By A Register Write
+// ============================================================================
+
+namespace {
+uint32_t CopyFormatFromTrigger(uint32_t trigger, bool depth) {
+    const uint32_t format = (trigger & 8u) | ((trigger >> 4) & 7u);
+    if (depth) {
+        switch (format) {
+        case 1: case 8: return GX_TF_Z8;
+        case 3: case 0xb: return GX_TF_Z16;
+        case 6: return GX_TF_Z24X8;
+        default: return format | _GX_TF_ZTF | _GX_TF_CTF;
+        }
+    }
+    // without the conversion to intensity the small formats take the color channels as they are
+    const bool intensity = (trigger & (1u << 15)) != 0;
+    if (format == GX_TF_RGB565 || format == GX_TF_RGB5A3 || (format == GX_TF_RGBA8 && !intensity) ||
+        (format <= GX_TF_IA8 && intensity)) {
+        return format;
+    }
+    return format == 1 ? GX_CTF_R8 : format | _GX_TF_CTF;
+}
+
+TexCopyState TexCopyFromRegisters(const GxCopyRegs& regs) {
+    const uint32_t source = regs[GxCopyRegs::kSource];
+    const uint32_t size = regs[GxCopyRegs::kSourceSize];
+    const uint32_t trigger = regs[GxCopyRegs::kTrigger];
+    TexCopyState copy;
+    copy.srcLeft = source & 0x3ffu;
+    copy.srcTop = (source >> 10) & 0x3ffu;
+    copy.srcWidth = (size & 0x3ffu) + 1u;
+    copy.srcHeight = ((size >> 10) & 0x3ffu) + 1u;
+    copy.dstFormat = CopyFormatFromTrigger(trigger, (regs[GxCopyRegs::kPixelControl] & 7u) == GX_PF_Z24);
+    copy.dstMipmap = (trigger >> 9) & 1u;
+    copy.dstHeight = std::max(copy.srcHeight >> copy.dstMipmap, 1);
+
+    // the register has the bytes in a row of tiles, the sdk's setter takes pixels
+    const auto rowBytes = [&](uint16_t width) {
+        return GXGetTexBufferSize(width, 1, copy.dstFormat, GX_FALSE, 0);
+    };
+    const uint16_t width = std::max(copy.srcWidth >> copy.dstMipmap, 1);
+    const uint32_t stride = (regs[GxCopyRegs::kStride] & 0x3ffu) << 5;
+    const uint32_t tileWidth = rowBytes(8) == rowBytes(1) ? 8 : 4;
+    copy.dstWidth = stride == rowBytes(width) ? width : stride / rowBytes(1) * tileWidth;
+    return copy;
+}
+
+void RestoreSdkCopyState(const TexCopyState& tex, const DispCopyState& disp) {
+    if (tex.srcWidth) GXSetTexCopySrc(tex.srcLeft, tex.srcTop, tex.srcWidth, tex.srcHeight);
+    if (tex.dstWidth) {
+        GXSetTexCopyDst(tex.dstWidth, tex.dstHeight, static_cast<GXTexFmt>(tex.dstFormat), tex.dstMipmap);
+    }
+    if (disp.srcWidth) GXSetDispCopySrc(disp.srcLeft, disp.srcTop, disp.srcWidth, disp.srcHeight);
+    if (disp.dstWidth) GXSetDispCopyDst(disp.dstWidth, disp.dstHeight);
+    if (disp.yScale > 0) GXSetDispCopyYScale(disp.yScale);
+}
+
+// a fifo store does not publish the guest's stack pointer, so nothing may run guest code until it returns.
+class BlockGuestCode {
+public:
+    BlockGuestCode() { OS_HLE_RestoreInterruptMirror(false); }
+    ~BlockGuestCode() { OS_HLE_RestoreInterruptMirror(m_interrupts); }
+    BlockGuestCode(const BlockGuestCode&) = delete;
+    BlockGuestCode& operator=(const BlockGuestCode&) = delete;
+
+private:
+    GuestWait::BlockCallbacks m_callbacks;
+    bool m_interrupts = OS_HLE_InterruptsEnabled();
+};
+} // namespace
+
+void GxCopyFromRegisters(const GxCopyRegs& regs) {
+    BlockGuestCode block;
+    const uint32_t trigger = regs[GxCopyRegs::kTrigger];
+    const uint32_t dest = 0x80000000u | (regs[GxCopyRegs::kDestination] << 5);
+    const bool clear = (trigger & (1u << 11)) != 0;
+    if ((trigger & (1u << 14)) != 0) {
+        DispCopyState raw = g_dispCopyState;
+        if (regs.Seen(GxCopyRegs::kSourceSize)) raw.srcHeight = ((regs[GxCopyRegs::kSourceSize] >> 10) & 0x3ffu) + 1u;
+        if (regs.Seen(GxCopyRegs::kStride)) raw.dstWidth = (regs[GxCopyRegs::kStride] & 0x3ffu) << 4;
+        // the scale is 256 divided by the register. the half keeps it from rounding down.
+        if (regs.Seen(GxCopyRegs::kYScale)) raw.yScale = 256.0f / ((regs[GxCopyRegs::kYScale] & 0x1ffu) + 0.5f);
+        CopyDisplay(XfbCopyFrom(dest, raw), clear, [dest, regs, trigger, tex = g_texCopyState, disp = g_dispCopyState] {
+            // a raw copy between these writes and this one may have put the sdk's values back
+            for (const uint8_t reg : {GxCopyRegs::kSource, GxCopyRegs::kSourceSize, GxCopyRegs::kStride,
+                                      GxCopyRegs::kYScale}) {
+                if (regs.Seen(reg)) GXApplyBPReg(reg, regs[reg]);
+            }
+            SetDisplayCopyAddress(dest);
+            uint8_t packet[5]{0x61};
+            BigEndian::Write32(packet + 1, (uint32_t{GxCopyRegs::kTrigger} << 24) | trigger);
+            GXCallDisplayList(packet, sizeof(packet));
+            RestoreSdkCopyState(tex, disp);
+        });
+        return;
+    }
+    EnsureAuroraFrameActive();
+    const TexCopyState copy = TexCopyFromRegisters(regs);
+    const uint32_t size = TakeReadbackSize(dest, copy);
+    GxWorker::Run([dest, clear, trigger, copy, size, tex = g_texCopyState, disp = g_dispCopyState] {
+        GXSetCopyClamp(static_cast<GXFBClamp>(trigger & 3u));
+        GXSetTexCopyDst(copy.dstWidth, copy.dstHeight, static_cast<GXTexFmt>(copy.dstFormat), copy.dstMipmap);
+        ExecuteCopyTex(dest, clear, copy, size);
+        GXSetCopyClamp(g_copyClamp);
+        RestoreSdkCopyState(tex, disp);
+    });
+    if (size) GxWorker::Sync();
+}

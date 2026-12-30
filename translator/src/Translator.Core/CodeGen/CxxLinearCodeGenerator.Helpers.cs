@@ -128,12 +128,6 @@ public sealed partial class CxxLinearCodeGenerator
         return abi.HasScalarFloatArgument(baseName);
     }
 
-    private static bool IsGuestPairedScalarFloatReturn(
-        IGuestFunctionAbiProvider guestAbiProvider,
-        string target) =>
-        guestAbiProvider.TryGetGuestFunctionAbi(target, out var abi) &&
-        abi.ReturnsPairedScalarFloat;
-
     private static bool IsPairedProducerTarget(string target) =>
         PpcFloatCallSemantics.IsPairedProducerTarget(target);
 

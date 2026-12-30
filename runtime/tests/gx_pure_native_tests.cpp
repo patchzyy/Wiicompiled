@@ -864,6 +864,37 @@ TEST_F(GxPureNativeTest, OtherFrameBeginsKeepServicingGuestCallbacks) {
     EXPECT_FALSE(GuestWait::t_callbacksBlocked);
 }
 
+// games save and restore state through the sdk's getters, which read these.
+TEST_F(GxPureNativeTest, SettersUpdateTheRegistersTheGettersRead) {
+    const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
+    const auto field = [gd](uint32_t offset, unsigned shift, uint32_t mask) {
+        return (Memory::Read32(gd + offset) >> shift) & mask;
+    };
+    for (uint32_t offset : {0x7cu, 0x220u, 0x22cu, 0x254u}) Memory::Write32(gd + offset, 0xa5a5a5a5);
+
+    for (uint32_t on : {1u, 0u}) {
+        GX__SetColorUpdate(on);
+        GX__SetAlphaUpdate(on ^ 1);
+        GX__SetDither(on);
+        EXPECT_EQ(field(0x220, 2, 7), on ? 3u : 4u);
+    }
+    EXPECT_EQ(Memory::Read32(gd + 0x220) & ~0x1cu, 0xa5a5a5a5 & ~0x1cu);
+
+    GX__SetPixelFmt(GX_PF_YUV420, GX_ZC_FAR);
+    EXPECT_EQ(field(0x22c, 0, 0x3f), 5u | GX_ZC_FAR << 3);
+    GX__SetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+    EXPECT_EQ(Memory::Read32(gd + 0x22c), (0xa5a5a5a5 & ~0x3fu) | 1u);
+
+    constexpr uint32_t cull[] = {0, 2, 1, 3};
+    for (uint32_t mode = 0; mode < 4; ++mode) {
+        GX__SetCullMode(mode);
+        EXPECT_EQ(field(0x254, 14, 3), cull[mode]);
+    }
+    GX__SetLineWidth(18, GX_TO_ONE);
+    GX__SetPointSize(33, GX_TO_HALF);
+    EXPECT_EQ(Memory::Read32(gd + 0x7c), (0xa5a5a5a5 & ~0x3fffffu) | GX_TO_HALF << 19 | GX_TO_ONE << 16 | 33u << 8 | 18u);
+}
+
 TEST_F(GxPureNativeTest, DrawDoneFlushesChannelStateBeforeTheInstalledHandler) {
     const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
     Memory::Write32(0x80003040u + 4u * 0x13u, 0x80006004u);

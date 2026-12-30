@@ -1,13 +1,25 @@
 #pragma once
 
+#include "guest_callback_state.h"
+
 #include <cstdint>
 
 struct CpuContext;
 
 inline constexpr uint32_t kInterruptMaskDspAi = 0x04000000u;
 inline constexpr uint32_t kInterruptMaskDspDsp = 0x01000000u;
+// set by the dsp core. it can finish while the guest has interrupts off and never polls again.
+inline constinit thread_local bool g_dspInterruptPending = false;
+
+// makes the next native call publish the guest's registers, so an interrupt can run on its stack.
+inline void OS_HLE_RequestInterruptService() noexcept {
+    GuestCallbacks::interruptEnables = GuestCallbacks::kInterruptEnablesPerService;
+}
 
 bool OS_HLE_InterruptMasked(uint32_t mask);
+bool OS_HLE_HasReadyThreads();
+// calls the handler the game installed for this interrupt. false when there is none.
+bool OS_HLE_DispatchInterrupt(uint32_t mask);
 void OS_HLE_RestoreInterruptMirror(bool enabled) noexcept;
 extern "C" void PPCMtdec_HLE();
 extern "C" int32_t OS__DisableInterrupts();

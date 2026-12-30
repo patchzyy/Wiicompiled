@@ -19,6 +19,7 @@ constexpr uint32_t HollywoodGpio_InitialValue(uint32_t address, char region, uin
     return address == 0xCC00206Cu && region == 'J' ? 2u : 0u;
 }
 
-// aligned access to the hardware registers that only latch. false for every other register.
+// what was last written to an aligned hardware register. false when nothing stands for that register,
+// though its value is still kept.
 bool HollywoodGpio_Read32(uint32_t address, uint32_t& value);
 bool HollywoodGpio_Write32(uint32_t address, uint32_t value);

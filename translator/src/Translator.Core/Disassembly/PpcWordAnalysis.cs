@@ -172,7 +172,7 @@ internal static class PpcInstructionPatterns
 /// Branch recognizers for raw image scanners. Separate linked/unlinked forms preserve the
 /// b/bl distinction and avoid accepting absolute or indirect branches.
 /// </summary>
-internal static class PpcControlFlow
+public static class PpcControlFlow
 {
     private const uint RelativeBranchMask = 0xFC000003u;
     private const uint RelativeBranch = 0x48000000u;
@@ -233,6 +233,10 @@ internal static class PpcControlFlow
     public static bool IsReturn(uint word) => word == 0x4E800020u;
 
     public static bool IsBctr(uint word) => word == 0x4E800420u;
+
+    /// <summary>Whether the next word can start a function: padding, blr, bctr, rfi or a plain branch.</summary>
+    public static bool EndsFunction(uint word) =>
+        word is 0 or 0x4E800020 or 0x4E800420 or 0x4C000064 || (word & 0xFC000001) == 0x48000000;
 
     private static uint DecodeRelative24Target(uint address, uint word)
     {

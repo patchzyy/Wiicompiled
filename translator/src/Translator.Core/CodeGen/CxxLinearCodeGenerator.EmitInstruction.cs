@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text;
 using Translator.Core.Analysis.Ssa;
 using Translator.Core.Ir;
+using Translator.Core.Lifting;
 using Translator.Core.Analysis.Representation;
 using Translator.Core.Analysis;
 using Translator.Core.Representation;
@@ -393,7 +394,7 @@ public sealed partial class CxxLinearCodeGenerator
                         break;
                     }
 
-                    if (TryEmitGuestJumpCall(sb, pad, call, addr, localFallthroughLr, localPaired, guestAbiProvider))
+                    if (TryEmitGuestJumpCall(sb, pad, addr, localFallthroughLr, localPaired))
                         break;
 
                     // Guest call boundary: CpuContext becomes authoritative for the callee. Argument normalization
@@ -408,8 +409,7 @@ public sealed partial class CxxLinearCodeGenerator
                     if (hasCallSiteVariant)
                     {
                         var siteOnly = !stateFreeCallSymbols.ContainsKey(addr);
-                        hasCallSiteVariant = (!siteOnly || (argumentNormalization.Length == 0 &&
-                                             !IsGuestPairedScalarFloatReturn(guestAbiProvider, call.Target))) &&
+                        hasCallSiteVariant = (!siteOnly || argumentNormalization.Length == 0) &&
                                              StateFreeCallCoversOutputs(addr, callSiteVariant!.Contract, guestAbiContracts, siteOnly);
                     }
                     var stateFreeSymbol = hasCallSiteVariant
@@ -429,25 +429,21 @@ public sealed partial class CxxLinearCodeGenerator
                         nonReturningCallTargets.Contains(addr) ||
                         (lrContinuationCallTargets.Contains(addr) && localFallthroughLr.HasValue);
                     // The explicit-state signature carries everything the callee reads/writes, so a resident caller
-                    // can pass host registers instead of spilling to CpuContext. Excluded: paired-single arg/return
+                    // can pass host registers instead of spilling to CpuContext. Excluded: paired-single argument
                     // normalization rewrites ctx->fpr[N] directly, and LR-continuation sites dispatch on ctx->lr
                     // after the callee writes it, so those keep the full boundary.
                     var marshalsStateFreeThroughResidency =
                         usesStateFreeCall &&
                         _activeResidency is not null &&
                         argumentNormalization.Length == 0 &&
-                        !resumesThroughLinkRegister &&
-                        !IsGuestPairedScalarFloatReturn(guestAbiProvider, call.Target);
+                        !resumesThroughLinkRegister;
                     if (marshalsStateFreeThroughResidency)
                     {
                         _nativeFprs?.FlushForCall(sb, ResidencyBoundarySync.Full);
                         EmitResidentStateFreeCall(
                             sb, pad, bufferBaseLength, addr, stateFreeSymbol!, stateFreeContract!,
                             localFallthroughLr, stateFreeAbiContracts, stateFreeCallSymbols);
-                        // Emits nothing for this shape (the paired-scalar return
-                        // case is excluded above); it still owns the f1
-                        // representation tag every guest call boundary applies.
-                        EmitNormalizeGuestCallFloatReturn(call.Target, sb, pad, localPaired, guestAbiProvider);
+                        localPaired["f1"] = false;
                         break;
                     }
                     // A resume through LR can run code outside this callee's
@@ -455,28 +451,20 @@ public sealed partial class CxxLinearCodeGenerator
                     var boundarySync = usesStateFreeCall || argumentNormalization.Length != 0 || resumesThroughLinkRegister
                         ? ResidencyBoundarySync.Full
                         : ResolveDirectCallBoundarySync(addr, guestAbiContracts, modOverridableCallTargets);
-                    var pairedReturn = IsGuestPairedScalarFloatReturn(guestAbiProvider, call.Target);
-                    _nativeFprs?.FlushForCall(sb, pairedReturn ? ResidencyBoundarySync.Full : boundarySync);
+                    _nativeFprs?.FlushForCall(sb, boundarySync);
                     if (!resumableBody && !resumesThroughLinkRegister &&
-                        !usesStateFreeCall && !pairedReturn && argumentNormalization.Length == 0 &&
+                        !usesStateFreeCall && argumentNormalization.Length == 0 &&
                         linkedAddressRemap is null && !modOverridableCallTargets.Contains(addr) &&
                         TryEmitGuardedConstantReturn(sb, pad, addr, guestAbiContracts, boundarySync))
                     {
-                        EmitNormalizeGuestCallFloatReturn(call.Target, sb, pad, localPaired, guestAbiProvider);
+                        localPaired["f1"] = false;
                         break;
                     }
-                    if (!boundarySync.IsFull && !pairedReturn &&
+                    if (!boundarySync.IsFull &&
                         TryEmitResidentNativeCall(sb, pad, addr, guestAbiContracts, boundarySync))
                     {
-                        EmitNormalizeGuestCallFloatReturn(call.Target, sb, pad, localPaired, guestAbiProvider);
+                        localPaired["f1"] = false;
                         break;
-                    }
-                    if (!boundarySync.IsFull && pairedReturn)
-                    {
-                        // The return normalization below rewrites ctx->fpr[1]
-                        // directly, so f1 has to be part of this boundary even if
-                        // the callee contract does not mention it.
-                        boundarySync = boundarySync.WithFpr(1);
                     }
                     AppendFlush(sb, pad, boundarySync);
                     sb.Append(argumentNormalization);
@@ -512,9 +500,8 @@ public sealed partial class CxxLinearCodeGenerator
                         // The callee may resume this body through a local LR
                         // continuation label, so the locals must be refreshed
                         // from the context it just wrote. The exit paths below
-                        // return without writing locals back. Both paths see the
-                        // same f1 return normalization an ordinary call applies.
-                        EmitNormalizeGuestCallFloatReturn(call.Target, sb, pad, localPaired, guestAbiProvider);
+                        // return without writing locals back.
+                        localPaired["f1"] = false;
                         AppendReload(sb, pad, boundarySync);
                         var fallbackPad = pad;
                         if (localFallthroughLr.HasValue)
@@ -545,7 +532,7 @@ public sealed partial class CxxLinearCodeGenerator
                         }
                         break;
                     }
-                    EmitNormalizeGuestCallFloatReturn(call.Target, sb, pad, localPaired, guestAbiProvider);
+                    localPaired["f1"] = false;
                     AppendReload(sb, pad, boundarySync);
                 }
                 else if (IsGuestCallTarget(call.Target))
@@ -554,7 +541,7 @@ public sealed partial class CxxLinearCodeGenerator
                     AppendFlush(sb, pad);
                     EmitNormalizeGuestCallFloatArguments(call.Target, call.Arguments, sb, pad, localPaired, guestAbiProvider);
                     sb.AppendLine($"{pad}{targetSymbol}(ctx);");
-                    EmitNormalizeGuestCallFloatReturn(call.Target, sb, pad, localPaired, guestAbiProvider);
+                    localPaired["f1"] = false;
                     AppendReload(sb, pad);
                 }
                 else
@@ -627,11 +614,10 @@ public sealed partial class CxxLinearCodeGenerator
                 {
                     var indirectTarget = IndirectBranchTarget(icall.Target, types);
                     AppendFlush(sb, pad);
+                    EmitUnpackRegisters(sb, pad, icall.Arguments, localPaired);
                     EmitIndirectDispatch(sb, pad, indirectTarget, jump: false);
                     AppendReload(sb, pad);
                     // f1 is the conventional scalar floating-point return.
-                    // Do not retag the other volatile FPRs: a callee that leaves
-                    // one untouched also leaves its packed payload untouched.
                     localPaired["f1"] = false;
                 }
                 break;
@@ -642,6 +628,7 @@ public sealed partial class CxxLinearCodeGenerator
                     // and this frame never observes registers again, so the
                     // locals must not be written back afterwards.
                     AppendExitFlush(sb, pad);
+                    EmitUnpackRegisters(sb, pad, PpcLifter.AbiCallArguments, localPaired);
                     EmitIndirectDispatch(sb, pad, jumpTarget, jump: true);
                     sb.AppendLine($"{pad}return;");
                 }
@@ -933,21 +920,29 @@ public sealed partial class CxxLinearCodeGenerator
         }
     }
 
-    private static void EmitNormalizeGuestCallFloatReturn(
-        string target,
-        StringBuilder sb,
-        string pad,
-        Dictionary<string, bool> localPaired,
-        IGuestFunctionAbiProvider guestAbiProvider)
-    {
-        if (IsGuestPairedScalarFloatReturn(guestAbiProvider, target))
-        {
-            sb.AppendLine($"{pad}ctx->fpr[1].d = PPC_PsToScalarInline(ctx->fpr[1].d);");
-        }
+    private static readonly IrValue[] AllFloatRegisters =
+        Enumerable.Range(0, 32).Select(static index => IrValue.Register($"f{index}")).ToArray();
 
-        // f1 is the conventional scalar floating-point return. Preserve the
-        // representation tags for f2-f13: ABI volatility does not mean that an
-        // untouched packed payload has magically become a scalar value.
-        localPaired["f1"] = false;
+    // an unknown callee reads every float register it is given as a scalar
+    private static void EmitUnpackRegisters(
+        StringBuilder sb, string pad, IReadOnlyList<IrValue> registers, Dictionary<string, bool> localPaired)
+    {
+        foreach (var value in registers)
+        {
+            if (value is not { Kind: "register", RegisterName: { } name }) continue;
+            var register = GetRegisterBaseName(name);
+            if (!localPaired.GetValueOrDefault(register)) continue;
+            var index = ParseFloatRegisterIndex(register);
+            sb.AppendLine($"{pad}ctx->fpr[{index}].d = PPC_PsToScalarInline(ctx->fpr[{index}].d);");
+            localPaired[register] = false;
+        }
+    }
+
+    // callers read f1 as a scalar, whichever way the function returned
+    private static void EmitUnpackReturn(StringBuilder sb, string pad, IReadOnlyDictionary<string, bool> localPaired)
+    {
+        if (!localPaired.GetValueOrDefault("f1")) return;
+        var f1 = _activeResidency is null ? "ctx->fpr[1].d" : _activeResidency.FprScalar(1, written: true);
+        sb.AppendLine($"{pad}{f1} = PPC_PsToScalarInline({f1});");
     }
 }

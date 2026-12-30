@@ -2,9 +2,11 @@
 #include "ax_dsp.h"
 #include "dsp_task.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 
 namespace WiiDsp {
 
@@ -69,9 +71,9 @@ void BootAndMail() {
     Check(!task.Boot(0, 0, 0, 0) && !task.Boot(0, 1, 0, 0) && !task.Boot(0, 4, 4095, 0),
           "reject invalid uploads");
     Check(task.Boot(0, 14, 16, 16) && task.loaded, "rom uploads program and enters fallback");
-    Check(task.InterruptReady(), "interrupt latched");
+    Check(task.InterruptPending(), "interrupt latched");
     task.AcknowledgeInterrupt();
-    Check(!task.InterruptReady() && task.ReadMail() == 0xdcd10000, "ack preserves mail");
+    Check(!task.InterruptPending() && task.ReadMail() == 0xdcd10000, "ack preserves mail");
 }
 
 void InstructionReload() {
@@ -117,13 +119,77 @@ void Interrupts() {
     c.iram[14] = 0x0008;
     c.iram[15] = 0x02ff; // rti
     const auto status = c.r[19];
+    c.r[19] &= ~0x0800;
     c.ExternalInterrupt();
+    Check((c.control & 2) && !c.exceptions, "masked external interrupt stays pending");
+    c.r[19] = status;
     Check(Run(c, 1) == 1 && c.pc == 15 && c.r[0] == 1 && !(c.r[19] & 0x0800),
           "enter external interrupt vector");
+    Check(!(c.control & 2), "accepted external interrupt clears the request");
     Check(Run(c, 1) == 1 && c.pc == 0 && c.r[19] == status, "return from interrupt");
     Check(Run(c, 8) == 1 && c.irq && host.interrupts == 1 && c.pc == 2,
           "host interrupt ends the run");
     Check(Run(c, 1) == 0 && !host.faults, "wait for host acknowledgement");
+}
+
+void InterruptsInsideLoops() {
+    TestHost host;
+    auto& c = host.core;
+    c.iram[14] = 0x0009; // iar $ar1
+    c.iram[15] = 0x02ff; // rti
+
+    c.iram[0] = 0;
+    c.iram[1] = 0x1305; // enable external interrupts
+    c.iram[2] = 0x0008; // iar $ar0
+    c.r[19] &= ~0x0800;
+    c.ExternalInterrupt();
+    Check(Run(c, 3) == 3 && c.pc == 15 && c.r[1] == 1 && !c.r[0] && c.r[12] == 2,
+          "pending interrupt taken right after the program enables it");
+
+    c.pc = 0;
+    c.r[1] = 0;
+    c.r[19] |= 0x0800;
+    c.sp = {};
+    c.iram[0] = 0x1003; // repeat iar $ar0 three times
+    c.iram[1] = 0x0008;
+    c.iram[2] = 0x0021;
+    Check(Run(c, 2) == 2 && c.r[0] == 1, "pause inside a single instruction loop");
+    c.ExternalInterrupt();
+    Check(Run(c, 16) == 5 && c.pc == 2 && c.r[0] == 3 && c.r[1] == 1, "loop continues after the interrupt");
+    Check(c.sp == std::array<u8, 4>{} && !host.faults, "interrupt restores the loop stacks");
+}
+
+void EmptyBlockLoop() {
+    TestHost host;
+    auto& c = host.core;
+    // the last word of the block is an operand that looks like a two-word lri.
+    c.iram = {0x1100, 3, 0x00e0, 0x0080, 0x0008, 0x0021};
+    Check(Run(c, 8) == 3 && c.pc == 5 && c.r[0] == 1 && !host.faults, "empty block ends after its last word");
+}
+
+void WaitInDataMemory() {
+    struct Task final : AxDspHle::DspTask {
+        u8 Read(u32) override { return 0; }
+        void Write(u32, u8) override {}
+        void Fault(const char* msg) override { Check(false, msg); }
+        void Load() {
+            Reset();
+            m_core.pc = 0;
+            // poll @0x10, then raise a host interrupt and halt
+            const u16 program[]{0x00de, 0x0010, 0xb100, 0x0295, 0, 0x16fb, 1, 0x0021};
+            const u16 handler[]{0x0e01, 0x00fe, 0x0010, 0x02ff}; // @0x10 = 1
+            std::copy(std::begin(program), std::end(program), m_core.iram.begin());
+            std::copy(std::begin(handler), std::end(handler), m_core.iram.begin() + 0x20);
+            m_core.iram[14] = 0x029f;
+            m_core.iram[15] = 0x20;
+        }
+    } task;
+    task.Load();
+    Check(task.Run(100'000) < 512 && !task.InterruptPending(), "polling its own memory counts as idle");
+    task.AssertInterrupt();
+    Check(task.InterruptRequested(), "cpu interrupt waits for the dsp");
+    task.Run(100'000);
+    Check(!task.InterruptRequested() && task.InterruptPending() && task.Halted(), "cpu interrupt ends the wait");
 }
 
 void BoundedDma() {
@@ -140,8 +206,10 @@ void BoundedDma() {
           "big-endian dma back to host");
     c.Store(0xffc9, 0);
     c.Store(0xffcb, 1);
+    Check(c.dram.back() == 0xabcd && !host.faults, "an odd length moves its last word");
+    c.Store(0xffcb, 3);
     c.Store(0xffcb, 4);
-    Check(host.faults == 2 && host.accesses == 4, "reject odd and overflowing dma before copying");
+    Check(host.faults == 2 && host.accesses == 6, "reject overflowing dma before copying");
     Check(!c.Load(0xffcb) && !c.Load(0xffc9), "rejected dma clears length and busy");
 }
 
@@ -200,6 +268,9 @@ int main() {
     InstructionReload();
     Loops();
     Interrupts();
+    InterruptsInsideLoops();
+    EmptyBlockLoop();
+    WaitInDataMemory();
     BoundedDma();
     AramAddressing();
     SampleOutput();

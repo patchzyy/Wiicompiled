@@ -5,6 +5,7 @@
 #include "memory_slow_test_support.h"
 
 #include <algorithm>
+#include <functional>
 
 #undef REGISTER_NATIVE_FUNCTION
 #define REGISTER_NATIVE_FUNCTION(symbol, fn)
@@ -23,6 +24,20 @@ constexpr uint32_t kGuestBase = 0x80001000;
 std::array<uint8_t, 4096> g_guestBytes{};
 std::vector<std::vector<uint8_t>> g_deferredBursts;
 std::vector<std::pair<uint32_t, uint32_t>> g_deferredWrites;
+
+struct StartedCopy {
+    uint32_t trigger;
+    uint32_t destination;
+    std::vector<uint8_t> encoded; // what aurora had been given by then
+    size_t deferredBursts;
+};
+std::vector<StartedCopy> g_startedCopies;
+}
+
+void GxCopyFromRegisters(const GxCopyRegs& regs) {
+    const auto* data = aurora::gx::fifo::get_buffer_data();
+    g_startedCopies.push_back({regs[GxCopyRegs::kTrigger], regs[GxCopyRegs::kDestination],
+                               {data, data + aurora::gx::fifo::get_buffer_size()}, g_deferredBursts.size()});
 }
 
 // Host seams; the runtime parser and Aurora encoder/decoder are linked unchanged.
@@ -40,6 +55,7 @@ void Commit() {}
 void FifoWriteSlow(uint32_t value, uint32_t size) { g_deferredWrites.emplace_back(value, size); }
 }
 void FifoBurst(const uint8_t* bytes, uint32_t size) { g_deferredBursts.emplace_back(bytes, bytes + size); }
+void Sync(PerfStats::WaitSite) {}
 }
 
 bool Memory::Contains(uint32_t address, size_t length) {
@@ -82,6 +98,9 @@ protected:
         g_dlRecordState = {};
         g_deferredBursts.clear();
         g_deferredWrites.clear();
+        g_startedCopies.clear();
+        g_copyRegs = {};
+        GxVtxShadow::g_tracker.Invalidate();
         GxWorker::detail::g_fifoRecord = {};
         GxWorker::detail::g_active = false;
         GxWorker::detail::t_onWorker = false;
@@ -95,6 +114,10 @@ protected:
         GxWorker::detail::g_active = false;
         GxWorker::detail::t_onWorker = false;
         GXFifoTest::TearDown();
+    }
+
+    static void follow_fifo() {
+        GxVtxShadow::g_tracker.Resync(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt, true);
     }
 
     void seed_cache() {
@@ -219,6 +242,162 @@ TEST_F(RuntimeFifoInvalidationTest, WholeCommandKeepsEachWriteAndTracksListLoads
     EXPECT_EQ(tracker.VtxDesc()[GX_VA_POS], GX_INDEX16);
     tracker.Invalidate();
     g_auroraFrameActive = false;
+}
+
+TEST_F(RuntimeFifoInvalidationTest, EfbCopyInABurstRunsBetweenItsNeighbours) {
+    follow_fifo();
+    const std::vector<uint8_t> before{0x61, 0x41, 0, 0, 1, 0x61, 0x4b, 0, 0, 0x80};
+    const std::vector<uint8_t> after{0x61, 0x42, 0, 0, 2, 0x48};
+    std::vector<uint8_t> stream = before;
+    stream.insert(stream.end(), {0x61, 0x52, 0, 0x48, 0x60});
+    stream.insert(stream.end(), after.begin(), after.end());
+    GX_HLE_FIFO_WriteBurst(stream.data(), stream.size());
+    ASSERT_EQ(g_startedCopies.size(), 1u);
+    EXPECT_EQ(g_startedCopies[0].trigger, 0x4860u);
+    EXPECT_EQ(g_startedCopies[0].destination, 0x80u);
+    EXPECT_EQ(g_startedCopies[0].encoded, before);
+    auto encoded = before;
+    encoded.insert(encoded.end(), after.begin(), after.end());
+    EXPECT_EQ(capture_fifo(), encoded);
+    EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+    EXPECT_TRUE(GxVtxShadow::g_tracker.Valid());
+}
+
+TEST_F(RuntimeFifoInvalidationTest, DeferredEfbCopySplitsItsBurst) {
+    follow_fifo();
+    GxWorker::detail::g_active = true;
+    g_auroraFrameActive = true;
+    const uint8_t stream[]{0x61, 0x41, 0, 0, 1, 0x61, 0x52, 0, 0x40, 0, 0x48, 0x61, 0x52, 0, 0, 0x60, 0};
+    GX_HLE_FIFO_WriteBurst(stream, sizeof(stream));
+    ASSERT_EQ(g_startedCopies.size(), 2u);
+    EXPECT_EQ(g_startedCopies[0].trigger, 0x4000u);
+    EXPECT_EQ(g_startedCopies[0].deferredBursts, 1u);
+    EXPECT_EQ(g_startedCopies[1].trigger, 0x60u);
+    EXPECT_EQ(g_startedCopies[1].deferredBursts, 2u);
+    EXPECT_EQ(g_deferredBursts, (std::vector<std::vector<uint8_t>>{
+        {stream, stream + 10}, {stream + 10, stream + 16}, {stream + 16, stream + 17}}));
+    g_auroraFrameActive = false;
+}
+
+TEST_F(RuntimeFifoInvalidationTest, EfbCopySplitOverWritesRunsOnce) {
+    follow_fifo();
+    GX_HLE_FIFO_Write8(0x61);
+    GX_HLE_FIFO_Write32(0x52004000);
+    ASSERT_EQ(g_startedCopies.size(), 1u);
+    EXPECT_EQ(g_startedCopies[0].trigger, 0x4000u);
+    // the last write also starts the next command
+    GX_HLE_FIFO_Write16(0x6152);
+    GX_HLE_FIFO_Write16(0x0000);
+    EXPECT_EQ(g_startedCopies.size(), 1u);
+    GX_HLE_FIFO_Write16(0x6048);
+    ASSERT_EQ(g_startedCopies.size(), 2u);
+    EXPECT_EQ(g_startedCopies[1].trigger, 0x60u);
+    EXPECT_TRUE(g_startedCopies[1].encoded.empty());
+    EXPECT_EQ(capture_fifo(), (std::vector<uint8_t>{0x48}));
+}
+
+TEST_F(RuntimeFifoInvalidationTest, EfbCopyRegistersAreFoundWithoutAValidShadow) {
+    ASSERT_FALSE(GxVtxShadow::g_tracker.Valid());
+    GX_HLE_FIFO_Write8(0x61);
+    GX_HLE_FIFO_Write32(0x4b000080);
+    EXPECT_TRUE(GxVtxShadow::g_tracker.Valid());
+    EXPECT_TRUE(g_startedCopies.empty());
+    GX_HLE_FIFO_Write8(0x61);
+    GX_HLE_FIFO_Write32(0x52004000);
+    ASSERT_EQ(g_startedCopies.size(), 1u);
+    EXPECT_EQ(g_startedCopies[0].destination, 0x80u);
+
+    GxVtxShadow::g_tracker.Invalidate();
+    const uint8_t stream[]{0x61, 0x41, 0, 0, 1, 0x61, 0x52, 0, 0x40, 0, 0x48};
+    GX_HLE_FIFO_WriteBurst(stream, sizeof(stream));
+    EXPECT_EQ(g_startedCopies.size(), 2u);
+    EXPECT_EQ(capture_fifo(), (std::vector<uint8_t>{0x61, 0x4b, 0, 0, 0x80, 0x61, 0x41, 0, 0, 1, 0x48}));
+}
+
+TEST_F(RuntimeFifoInvalidationTest, MaskedCopyRegisterKeepsItsOtherBits) {
+    follow_fifo();
+    const uint8_t stream[]{0x61, 0x4b, 0x12, 0x34, 0x56, 0x61, 0xfe, 0, 0, 0xff, 0x61, 0x4b, 0, 0, 0x80,
+                           0x61, 0x52, 0, 0x40, 0};
+    GX_HLE_FIFO_WriteBurst(stream, sizeof(stream));
+    ASSERT_EQ(g_startedCopies.size(), 1u);
+    EXPECT_EQ(g_startedCopies[0].destination, 0x123480u);
+}
+
+TEST_F(RuntimeFifoInvalidationTest, ACopyRegisterMaskCrossesTheEndOfAList) {
+    const uint8_t setsMask[]{0x61, 0xfe, 0, 0, 0xff};
+    const uint8_t usesMask[]{0x61, 0x41, 0, 0, 1};
+    const uint8_t destination[]{0x61, 0x4b, 0x12, 0x34, 0x56};
+    const uint8_t copy[]{0x61, 0x4b, 0, 0, 0x80, 0x61, 0x52, 0, 0x40, 0};
+    std::memcpy(g_guestBytes.data(), setsMask, sizeof(setsMask));
+    std::memcpy(g_guestBytes.data() + 32, usesMask, sizeof(usesMask));
+    g_auroraFrameActive = true;
+    follow_fifo();
+    for (int pass = 0; pass < 3; ++pass) {
+        g_startedCopies.clear();
+        GX_HLE_FIFO_WriteBurst(destination, sizeof(destination));
+        GX__CallDisplayList(kGuestBase, sizeof(setsMask));
+        GX_HLE_FIFO_WriteBurst(copy, sizeof(copy));
+        GX_HLE_FIFO_WriteBurst(setsMask, sizeof(setsMask));
+        GX__CallDisplayList(kGuestBase + 32, sizeof(usesMask));
+        GX_HLE_FIFO_WriteBurst(copy, sizeof(copy));
+        ASSERT_EQ(g_startedCopies.size(), 2u);
+        EXPECT_EQ(g_startedCopies[0].destination, 0x123480u);
+        EXPECT_EQ(g_startedCopies[1].destination, 0x80u);
+    }
+    g_auroraFrameActive = false;
+}
+
+TEST_F(RuntimeFifoInvalidationTest, ListWithEfbCopiesRunsInParts) {
+    const uint8_t list[]{
+        0x61, 0x41, 0, 0, 1, 0x61, 0x4b, 0, 0, 0x80, 0x61, 0x52, 0, 0x40, 0,
+        0x61, 0x4b, 0, 0, 0x90, 0x61, 0x52, 0, 0, 0x60,
+        0x61, 0x42, 0, 0, 2, 0,
+    };
+    constexpr std::array<uint8_t, 2> trigger{0x61, 0x52};
+    std::memcpy(g_guestBytes.data(), list, sizeof(list));
+    g_auroraFrameActive = true;
+    const std::function<void()> calls[]{
+        [&] { GX__CallDisplayList(kGuestBase, sizeof(list)); },
+        [&] { GX_HLE_FIFO_WriteCommand(0x40, kGuestBase, sizeof(list)); },
+        [&] {
+            const uint8_t call[]{0x40, 0x80, 0, 0x10, 0, 0, 0, 0, sizeof(list)};
+            GX_HLE_FIFO_WriteBurst(call, sizeof(call));
+        },
+    };
+    for (const auto& call : calls) {
+        for (int pass = 0; pass < 2; ++pass) {
+            g_startedCopies.clear();
+            GxNotifyDisplayListMemoryWrite(kGuestBase, sizeof(list));
+            follow_fifo();
+            call();
+            ASSERT_EQ(g_startedCopies.size(), 2u);
+            EXPECT_EQ(g_startedCopies[0].destination, 0x80u);
+            EXPECT_EQ(g_startedCopies[1].destination, 0x90u);
+            const auto& first = g_startedCopies[0].encoded;
+            ASSERT_GE(first.size(), 10u);
+            EXPECT_TRUE(std::equal(first.end() - 10, first.end(), list));
+            const auto bytes = capture_fifo();
+            ASSERT_GE(bytes.size(), 6u);
+            EXPECT_TRUE(std::equal(bytes.end() - 6, bytes.end(), std::end(list) - 6));
+            EXPECT_EQ(std::search(bytes.begin(), bytes.end(), trigger.begin(), trigger.end()), bytes.end());
+            EXPECT_EQ(g_hleGxState.fifoByteCount, 0u);
+            EXPECT_TRUE(GxVtxShadow::g_tracker.Valid());
+        }
+    }
+    g_auroraFrameActive = false;
+}
+
+TEST_F(RuntimeFifoInvalidationTest, RecordedEfbCopyWaitsForItsList) {
+    follow_fifo();
+    const uint8_t stream[]{0x61, 0x52, 0, 0x40, 0};
+    g_dlRecordState = {kGuestBase, 32, kGuestBase, 0, true};
+    GX_HLE_FIFO_WriteBurst(stream, sizeof(stream));
+    GX_HLE_FIFO_Write8(0x61);
+    GX_HLE_FIFO_Write32(0x52004000);
+    EXPECT_EQ(g_dlRecordState.count, 10u);
+    EXPECT_TRUE(std::equal(std::begin(stream), std::end(stream), g_guestBytes.begin()));
+    EXPECT_TRUE(g_startedCopies.empty());
+    EXPECT_EQ(g_copyRegs.seen, 0u);
 }
 
 TEST_F(RuntimeFifoInvalidationTest, CommandDuringRecordingIsStoredWithOriginalWidths) {

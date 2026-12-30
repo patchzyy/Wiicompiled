@@ -55,8 +55,7 @@ public sealed partial class CxxLinearCodeGenerator
     }
 
     private static bool TryEmitGuestJumpCall(
-        StringBuilder sb, string pad, IrCall call, uint address, uint? localFallthroughLr,
-        Dictionary<string, bool> localPaired, IGuestFunctionAbiProvider guestAbiProvider)
+        StringBuilder sb, string pad, uint address, uint? localFallthroughLr, Dictionary<string, bool> localPaired)
     {
         if (localFallthroughLr is { } returnAddress && GuestJumps.Current.TryGetSave(address, out var save))
         {
@@ -65,7 +64,7 @@ public sealed partial class CxxLinearCodeGenerator
             sb.AppendLine($"{pad}jump_frame.Mark(ctx);");
             RecordEmittedDirectCallTarget(save);
             sb.AppendLine($"{pad}InvokeDirectCpu<0x{save:X8}u>(ctx);");
-            EmitNormalizeGuestCallFloatReturn(call.Target, sb, pad, localPaired, guestAbiProvider);
+            localPaired["f1"] = false;
             sb.AppendLine($"{GuestJumpLabel(returnAddress)}: ;");
             AppendReload(sb, pad);
             return true;
@@ -78,7 +77,7 @@ public sealed partial class CxxLinearCodeGenerator
         RecordEmittedDirectCallTarget(restore);
         sb.AppendLine($"{pad}InvokeGuestLongjmp<0x{restore:X8}u>(ctx, {(ownsFrame ? "&jump_frame" : "nullptr")});");
         if (ownsFrame) sb.AppendLine($"{pad}goto guest_jump_entry;");
-        EmitNormalizeGuestCallFloatReturn(call.Target, sb, pad, localPaired, guestAbiProvider);
+        localPaired["f1"] = false;
         AppendReload(sb, pad);
         return true;
     }

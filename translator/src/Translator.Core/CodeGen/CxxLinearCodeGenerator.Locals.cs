@@ -420,7 +420,7 @@ public sealed partial class CxxLinearCodeGenerator
                     }
                 case IrIndirectCall icall when !string.IsNullOrWhiteSpace(icall.Destination):
                     {
-                        newOut &= ~f1Bit;
+                        newOut = ClearPairedArguments(icall.Arguments, newOut) & ~f1Bit;
                         var destBit = PairedFloatRegisterBit(icall.Destination);
                         if (destBit >= 0)
                         {
@@ -429,7 +429,7 @@ public sealed partial class CxxLinearCodeGenerator
                         break;
                     }
                 case IrIndirectCall icall:
-                    newOut &= ~f1Bit;
+                    newOut = ClearPairedArguments(icall.Arguments, newOut) & ~f1Bit;
                     break;
                 case IrAssign assign:
                     {
@@ -571,6 +571,16 @@ public sealed partial class CxxLinearCodeGenerator
         }
 
         return new PairedFlowStateMaps(inMap, outMap, beforeMap, packedMoveDestinations);
+    }
+
+    private static uint ClearPairedArguments(IReadOnlyList<IrValue> arguments, uint pairedMask)
+    {
+        foreach (var argument in arguments)
+        {
+            var bit = argument.RegisterName is { } name ? PairedFloatRegisterBit(name) : -1;
+            if (bit >= 0) pairedMask &= ~(1u << bit);
+        }
+        return pairedMask;
     }
 
     private static uint ClearPairedGuestScalarFloatArguments(

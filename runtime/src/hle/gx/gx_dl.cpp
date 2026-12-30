@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <new>
 #include <optional>
+#include <string_view>
 
 static_assert(GxVtxShadow::kMaxWorkerCachedListBytes == GxDisplayListScanCache::kMaxSourceBytes,
               "the vertex-table copy compares the lists this cache skips by write generation only");
@@ -1213,21 +1214,34 @@ extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t addr, uint32_t size) {
     GxGuestWrite::NotifyWrite(addr, size);
 }
 
+static bool MayHoldEfbCopy(uint32_t listAddr, uint32_t nbytes) {
+    constexpr uint8_t trigger[]{GX_LOAD_BP_REG_CMD, GxCopyRegs::kTrigger};
+    const auto* list = static_cast<const char*>(GuestToHostPtr(listAddr, nbytes));
+    return list && std::string_view(list, nbytes).find(std::string_view(reinterpret_cast<const char*>(trigger),
+                                                                        sizeof(trigger))) != std::string_view::npos;
+}
+
 // trackShadow is false when the FIFO parser makes the call, since the shadow already tracked the
 // CALL_DL command in the FIFO bytes.
 static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow) {
     if (nbytes == 0 || listAddr == 0) return;
+    // true when the list has an efb copy in it, which makes it more than one call.
     const auto trackListCall = [&] {
-        if (trackShadow && GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
-            GxVtxShadow::g_tracker.CallGuestDisplayList(listAddr, nbytes);
+        auto& tracker = GxVtxShadow::g_tracker;
+        if (!trackShadow || !GxVtxShadow::OnGameThread() ||
+            (!tracker.Valid() && !(MayHoldEfbCopy(listAddr, nbytes) && tracker.Recover()))) {
+            return false;
         }
+        const uint32_t copyEnd = tracker.CallGuestDisplayList(listAddr, nbytes);
+        if (copyEnd != 0) GxCallListAroundCopy(listAddr, nbytes, copyEnd);
+        return copyEnd != 0;
     };
     // List bytes and the arrays it indexes are GPU-side reads, so they are read when the worker runs.
     if (GxWorker::ShouldDefer()) {
         // The frame wait can run guest code that queues its own GX state first; track the list after
         // it so the copy applies changes in the worker's order.
         EnsureAuroraFrameActive();
-        trackListCall();
+        if (trackListCall()) return;
         GxWorker::Submit([=] { GX__CallDisplayList(listAddr, nbytes); });
         return;
     }
@@ -1243,7 +1257,7 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
         // the shadow is dropped instead if that wait could have run guest code after the walk.
         const bool frameWasActive = g_auroraFrameActive.load(std::memory_order_acquire);
         EnsureAuroraFrameActive();
-        trackListCall();
+        if (trackListCall()) return;
         if (!trackShadow && !frameWasActive && GxVtxShadow::OnGameThread()) {
             GxVtxShadow::g_tracker.Invalidate();
         }
@@ -1422,6 +1436,12 @@ extern "C" void GX__CallDisplayList(uint32_t listAddr, uint32_t nbytes) {
 }
 
 void GxCallDisplayListFromFifo(uint32_t listAddr, uint32_t nbytes) { CallDisplayList(listAddr, nbytes, false); }
+
+void GxCallListAroundCopy(uint32_t listAddr, uint32_t nbytes, uint32_t copyEnd) {
+    CallDisplayList(listAddr, copyEnd - 5u, false);
+    GxCopyFromRegisters(g_copyRegs);
+    CallDisplayList(listAddr + copyEnd, nbytes - copyEnd, true);
+}
 
 PPC_NATIVE_OVERRIDE_VOID(GXCallDisplayList, GX__CallDisplayList, (uint32_t listAddr, uint32_t nbytes), (listAddr, nbytes));
 

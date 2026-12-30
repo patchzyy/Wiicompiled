@@ -451,7 +451,8 @@ public class ResumableBodyCodeGenTests
             });
 
         Assert.DoesNotContain("InvokeDirectCpu<0x800215A0u>", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("PPC_PsToScalarInline(f1", code, StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            "PPC_PsToScalarInline(f1", code[..code.IndexOf("PPC_PsAdd", StringComparison.Ordinal)], StringComparison.Ordinal);
     }
 
     private static int CountOccurrences(string text, string value)

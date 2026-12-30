@@ -144,7 +144,7 @@ template <> struct KnownTypedNativeCpuCall<GUEST_ADDRESS_OF(#symbol)> { \
     static constexpr auto Entry = &fn; \
     static void Invoke(CpuContext* cpu) { \
         cpu->gpr[3] = static_cast<uint32_t>(fn(__VA_ARGS__)); \
-        if (GuestCallbacks::completionPump) GuestCallbacks::completionPump(); \
+        if (GuestCallbacks::InterruptServiceDue()) GuestCallbacks::ServiceEnabledInterrupts(); \
     } \
 }
 

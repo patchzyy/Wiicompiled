@@ -1,5 +1,6 @@
 // gx_pixel.cpp - Pixel Processing, Blending, and Fog
 #include "gx_internal.h"
+#include "gx_copy_regs.h"
 
 // ============================================================================
 // Blend Mode
@@ -13,14 +14,14 @@ extern "C" void GX__SetBlendMode(uint32_t t, uint32_t s, uint32_t d, uint32_t op
 PPC_NATIVE_OVERRIDE_VOID(GXSetBlendMode, GX__SetBlendMode, (uint32_t t, uint32_t s, uint32_t d, uint32_t op), (t, s, d, op));
 
 extern "C" void GX__SetColorUpdate(uint32_t en) {
-    GX_DEFER_CALL(GX__SetColorUpdate, en);
-    GXSetColorUpdate(en & 1u);
+    UpdateGxData(kGxDataBlendMode, 3, 1, en);
+    GxWorker::Run([en] { GXSetColorUpdate(en & 1u); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetColorUpdate, GX__SetColorUpdate, (uint32_t en), (en));
 
 extern "C" void GX__SetAlphaUpdate(uint32_t en) {
-    GX_DEFER_CALL(GX__SetAlphaUpdate, en);
-    GXSetAlphaUpdate(en & 1u);
+    UpdateGxData(kGxDataBlendMode, 4, 1, en);
+    GxWorker::Run([en] { GXSetAlphaUpdate(en & 1u); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetAlphaUpdate, GX__SetAlphaUpdate, (uint32_t en), (en));
 
@@ -45,14 +46,18 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetZCompLoc, GX__SetZCompLoc, (uint32_t bt), (bt));
 // ============================================================================
 
 extern "C" void GX__SetPixelFmt(uint32_t pf, uint32_t zf) {
-    GX_DEFER_CALL(GX__SetPixelFmt, pf, zf);
-    GXSetPixelFmt(static_cast<GXPixelFmt>(pf), static_cast<GXZFmt16>(zf));
+    // the register has one value for all yuv formats
+    constexpr uint8_t kHardwareFormat[]{0, 1, 2, 3, 4, 4, 4, 5};
+    UpdateGxData(kGxDataPixelControl, 0, 3, kHardwareFormat[pf & 7u]);
+    UpdateGxData(kGxDataPixelControl, 3, 3, zf);
+    if (!IsDisplayListActive()) g_copyRegs.SetPixelFormat(kHardwareFormat[pf & 7u]);
+    GxWorker::Run([pf, zf] { GXSetPixelFmt(static_cast<GXPixelFmt>(pf), static_cast<GXZFmt16>(zf)); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetPixelFmt, GX__SetPixelFmt, (uint32_t pf, uint32_t zf), (pf, zf));
 
 extern "C" void GX__SetDither(uint32_t d) {
-    GX_DEFER_CALL(GX__SetDither, d);
-    GXSetDither(d & 1u);
+    UpdateGxData(kGxDataBlendMode, 2, 1, d);
+    GxWorker::Run([d] { GXSetDither(d & 1u); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetDither, GX__SetDither, (uint32_t d), (d));
 
@@ -90,8 +95,9 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetZTexture, GX__SetZTexture, (uint32_t op, uint32_t 
 // ============================================================================
 
 extern "C" void GX__SetCullMode(uint32_t m) {
-    GX_DEFER_CALL(GX__SetCullMode, m);
-    GXSetCullMode(static_cast<GXCullMode>(m & 3u));
+    // the register swaps front and back
+    UpdateGxData(kGxDataGenMode, 14, 2, ((m & 1u) << 1) | ((m >> 1) & 1u));
+    GxWorker::Run([m] { GXSetCullMode(static_cast<GXCullMode>(m & 3u)); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetCullMode, GX__SetCullMode, (uint32_t m), (m));
 

@@ -15,6 +15,12 @@ enum class Extension { None, Nunchuk, Classic };
 inline constexpr uint8_t kNunchukOneG = 0xB3;
 inline constexpr uint8_t kNunchukStickRadius = 0x60;
 inline constexpr uint8_t kClassicStickRadius = 0x61;
+inline constexpr float kGravity = 9.80665f;
+
+// a ten-bit accelerometer sample
+inline uint16_t AccelSample(float acceleration, float countsPerG = 26.f) {
+    return static_cast<uint16_t>(std::clamp(std::lround(4*(128.f + acceleration * countsPerG / kGravity)), 0L, 1023L));
+}
 
 struct IrPointer {
     int16_t x = -1, y = -1;
@@ -29,11 +35,19 @@ struct IrPointer {
     static IrPointer FromSurface(float x, float y, uint32_t width, uint32_t height, float aspect);
 };
 
+// the movement behind the accelerometer samples, for the gyroscope
+struct RemoteMotion {
+    float roll{}, pitch{}; // radians. positive leans right and nose down
+    float swingLeft{}, swingUp{};
+    std::array<float, 3> force{}; // on top of gravity, along the remote's axes
+};
+
 struct RemoteInput {
     uint16_t buttons{};
     std::array<uint16_t, 3> accel{512, 512, 616}; // ten-bit samples
     std::array<uint8_t, 6> extension{};
     IrPointer pointer;
+    RemoteMotion motion;
     // format 2 uses ten-bit axes, format 3 rounds each axis to eight bits
     std::array<uint8_t, 7> classicAnalog{};
     std::array<uint8_t, 4> classicSticks8{};
@@ -56,9 +70,7 @@ RemoteInput MapRemoteInput(Extension extension, Read value, bool pointer, uint64
     out.buttons = (bits({"left", "right", "down", "up", "plus"}) << 8) |
         bits({"2", "1", "b", "a", "minus", nullptr, nullptr, "home"});
 
-    auto sample10 = [](float v) { return static_cast<uint16_t>(std::clamp(std::lround(4*v), 0L, 1023L)); };
     const float shake = (nowUs / 50000) % 2 ? 80.f : -80.f;
-    constexpr float kGravity = 9.80665f;
     constexpr float kSwing = 2.5f * kGravity;
     constexpr double kMaxTilt = 85.0 * std::numbers::pi / 180.0;
     auto tilt = [&](const char* positive, const char* negative) {
@@ -71,17 +83,22 @@ RemoteInput MapRemoteInput(Extension extension, Read value, bool pointer, uint64
     const float sinPitch = std::sin(pitch), cosPitch = std::cos(pitch);
 
     // with the buttons facing up, positive x points left and positive y points toward the player
-    const float x = kSwing * (value("swing_left") - value("swing_right"));
+    const float swingLeft = value("swing_left") - value("swing_right");
+    const float swingUp = value("swing_up") - value("swing_down");
+    const float x = kSwing * swingLeft;
     const float y = kSwing * (value("swing_back") - value("swing_forward"));
-    const float z = kGravity + kSwing * (value("swing_up") - value("swing_down"));
+    const float lift = kSwing * swingUp;
     // apply pitch then roll to gravity and swing. shake stays on the remote's axis, opposite the nunchuk.
     const float shakeZ = -shake * value("shake") / 26.f * kGravity;
-    auto accel = [&](float acceleration, float countsPerG = 26.f) {
-        return sample10(128.f + acceleration * countsPerG / kGravity);
+    auto tilted = [&](float z) {
+        return std::array{cosRoll*x - sinRoll*sinPitch*y + sinRoll*cosPitch*z,
+                          cosPitch*y + sinPitch*z,
+                          -sinRoll*x - cosRoll*sinPitch*y + cosRoll*cosPitch*z + shakeZ};
     };
-    out.accel = {accel(cosRoll*x - sinRoll*sinPitch*y + sinRoll*cosPitch*z),
-                 accel(cosPitch*y + sinPitch*z),
-                 accel(-sinRoll*x - cosRoll*sinPitch*y + cosRoll*cosPitch*z + shakeZ)};
+    const auto accel = tilted(kGravity + lift);
+    out.accel = {AccelSample(accel[0]), AccelSample(accel[1]), AccelSample(accel[2])};
+    // a shake also rocks the remote by about eight degrees
+    out.motion = {roll, pitch + 0.045f * shakeZ / kGravity, swingLeft, swingUp, tilted(lift)};
 
     if (pointer) {
         out.pointer = down("point_center") ? IrPointer::FromScreen(0, 0)
@@ -103,7 +120,7 @@ RemoteInput MapRemoteInput(Extension extension, Read value, bool pointer, uint64
         const auto sx = stick("nunchuk_right", "nunchuk_left", kNunchukStickRadius);
         const auto sy = stick("nunchuk_up", "nunchuk_down", kNunchukStickRadius);
         const float nunchukShake = shake * value("nunchuk_shake") / 26.f * kGravity;
-        const auto az = accel(kGravity + nunchukShake, kNunchukOneG - 128);
+        const auto az = AccelSample(kGravity + nunchukShake, kNunchukOneG - 128);
         data = {static_cast<uint8_t>(sampleAxis(sx, 128)), static_cast<uint8_t>(sampleAxis(sy, 128)),
                 128, 128, static_cast<uint8_t>(az >> 2),
                 static_cast<uint8_t>(((az & 3) << 6) | (3 ^ bits({"nunchuk_z", "nunchuk_c"})))};

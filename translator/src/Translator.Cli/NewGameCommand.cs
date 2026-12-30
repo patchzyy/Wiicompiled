@@ -130,7 +130,8 @@ internal static class NewGameCommand
             foreach (var archive in paths.Where(p => p.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase)))
                 foreach (var (moduleName, data) in CpkModules.Read(archive))
                     AddModule(Path.GetRelativePath(files, archive), moduleName, data);
-            DiscArchives.Read(disc, AddModule);
+            var unnamed = new Dictionary<string, byte[]>();
+            DiscArchives.Read(disc, AddModule, unnamed.Add);
             var hasRsos = rsoFiles.Count > 0 || paths.Any(path => ProjectInputs.UnwrappedPath(path).EndsWith(".rso", StringComparison.OrdinalIgnoreCase));
             var seen = new HashSet<string>(rsoFiles.Keys.Concat(selFiles.Keys), StringComparer.OrdinalIgnoreCase);
             void AddRel(string asset, byte[] raw)
@@ -168,7 +169,7 @@ internal static class NewGameCommand
                 var unwrapped = ProjectInputs.UnwrappedPath(relative);
                 var extension = Path.GetExtension(unwrapped).ToLowerInvariant();
                 var archive = Path.GetFileName(unwrapped).Equals("rels.arc", StringComparison.OrdinalIgnoreCase);
-                if ((extension == ".rel" || archive) && hasPlayer &&
+                if ((extension is ".rel" or ".bin" || archive) && hasPlayer &&
                     relative.Replace('\\', '/').StartsWith("sys/mpls_movie/", StringComparison.OrdinalIgnoreCase))
                 {
                     Console.WriteLine($"Skipping module for sys/mpls_movie/player.dol: {relative}");
@@ -178,6 +179,12 @@ internal static class NewGameCommand
                 {
                     foreach (var (member, data) in RelArchive.Read(path))
                         AddRel(Path.Combine(relative, member.Replace('/', Path.DirectorySeparatorChar)), data);
+                    continue;
+                }
+                if (extension == ".bin")
+                {
+                    using var file = TrackedFs.OpenRead(path);
+                    if (DiscArchives.ReadRel(file) is { } rel) unnamed.Add(relative, rel);
                     continue;
                 }
                 if (extension is not (".rel" or ".rso" or ".sel"))
@@ -209,6 +216,13 @@ internal static class NewGameCommand
                 if (!seen.Add(unwrapped))
                     throw new InvalidDataException($"Duplicate module path: {unwrapped}.");
                 (extension == ".rso" ? rsoFiles : selFiles).Add(relative, bytes);
+            }
+            // discs can ship debug builds of a renamed module, the dol names the one it loads
+            foreach (var variants in unnamed.GroupBy(m => BinaryPrimitives.ReadUInt32BigEndian(RelCompression.Decode(m.Value))))
+            {
+                var kept = variants.ToDictionary();
+                PreferReferenced(dol, kept);
+                foreach (var (path, data) in kept.OrderBy(m => m.Key, StringComparer.Ordinal)) AddRel(path, data);
             }
         }
 

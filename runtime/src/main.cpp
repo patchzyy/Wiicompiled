@@ -339,6 +339,15 @@ int DuplicateFileDescriptorTo(int sourceFd, int targetFd) {
 void CloseFileDescriptor(int fd) {
     _close(fd);
 }
+
+// _dup2 leaves a windowed app's standard handles pointing at the ones it closed
+void SetStandardHandles(int outFd, int errFd) {
+    const auto set = [](DWORD id, int fd) {
+        ::SetStdHandle(id, fd < 0 ? nullptr : reinterpret_cast<HANDLE>(_get_osfhandle(fd)));
+    };
+    set(STD_OUTPUT_HANDLE, outFd);
+    set(STD_ERROR_HANDLE, errFd);
+}
 #else
 int GetFileDescriptor(FILE* file) {
     return fileno(file);
@@ -355,6 +364,8 @@ int DuplicateFileDescriptorTo(int sourceFd, int targetFd) {
 void CloseFileDescriptor(int fd) {
     ::close(fd);
 }
+
+void SetStandardHandles(int, int) {}
 #endif
 
 bool InstallTranscriptPipe(int& outReadFd, int& outWriteFd, int targetFd) {
@@ -513,6 +524,7 @@ void InitializeProcessTranscript(int argc, char** argv) {
         if (state.savedStderrFd >= 0) {
             DuplicateFileDescriptorTo(state.savedStderrFd, GetFileDescriptor(stderr));
         }
+        SetStandardHandles(GetFileDescriptor(stdout), GetFileDescriptor(stderr));
         if (state.stdoutPipeReadFd >= 0) {
             CloseFileDescriptor(state.stdoutPipeReadFd);
             state.stdoutPipeReadFd = -1;
@@ -545,6 +557,7 @@ void InitializeProcessTranscript(int argc, char** argv) {
         restoreFailedSetup();
         return;
     }
+    SetStandardHandles(state.savedStdoutFd, state.savedStderrFd);
 
     state.enabled = true;
     state.stdoutThread = std::thread([&state]() {
@@ -572,6 +585,7 @@ void ShutdownProcessTranscript() {
     if (state.savedStderrFd >= 0) {
         DuplicateFileDescriptorTo(state.savedStderrFd, GetFileDescriptor(stderr));
     }
+    SetStandardHandles(GetFileDescriptor(stdout), GetFileDescriptor(stderr));
 
     if (state.stdoutPipeWriteFd >= 0) {
         CloseFileDescriptor(state.stdoutPipeWriteFd);
@@ -1290,7 +1304,7 @@ LONG CALLBACK SehLogger(EXCEPTION_POINTERS* info) {
         info->ExceptionRecord->NumberParameters >= 2 &&
         GuestFlat::HandleAccessViolation(
             reinterpret_cast<void*>(info->ExceptionRecord->ExceptionInformation[1]),
-            info->ExceptionRecord->ExceptionInformation[0] != 0)) {
+            info->ExceptionRecord->ExceptionInformation[0] != 0, info->ContextRecord)) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // First-chance software exceptions belong to their frame handlers.
@@ -1419,7 +1433,7 @@ void PosixMemoryFaultHandler(int sig, siginfo_t* info, void* ucontextVoid) {
     // Guest-space faults are the flat memory interception mechanism (MMIO, deferred EFB reads,
     // the executable-write guard, unmapped pages). Resolving one here means resuming the
     // faulting instruction, which just returning from the handler does.
-    if (faultAddress != nullptr && GuestFlat::HandleAccessViolation(faultAddress, isWrite)) {
+    if (faultAddress != nullptr && GuestFlat::HandleAccessViolation(faultAddress, isWrite, ucontextVoid)) {
         return;
     }
 

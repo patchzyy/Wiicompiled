@@ -186,7 +186,8 @@ u16 ReadSample(Core& c) {
 
 void RunDma(Core& c) {
     const u16 control = c.ifx[DmaControl];
-    const u16 length = c.ifx[DmaLength];
+    // whole words only, an odd length moves its last word too
+    const u32 length = (u32(c.ifx[DmaLength]) + 1) & ~1u;
     const u32 word = c.ifx[DmaDspAddress];
     const u32 address = WithLow(u32(c.ifx[DmaAddressHigh]) << 16, c.ifx[DmaAddressLow]);
     const bool iram = control & Iram;
@@ -194,7 +195,7 @@ void RunDma(Core& c) {
     auto& memory = iram ? c.iram : c.dram;
 
     // iram can't be read back
-    if ((iram && fromDsp) || length % 2 != 0 || word * 2 + length > memory.size() * 2) {
+    if ((iram && fromDsp) || word * 2 + length > memory.size() * 2) {
         c.host->Fault("unsupported dsp dma");
         return;
     }
@@ -215,14 +216,20 @@ void RunDma(Core& c) {
     c.host->Dma(control, address & PhysicalMask, u16(word * 2), length, data);
 }
 
+// reading the low half empties the mailbox
+u16 TakeMail(Core& c, u32& mail) {
+    if (mail & MailFull) ++c.effects;
+    mail &= ~MailFull;
+    return u16(mail);
+}
+
 u16 ReadPort(Core& c, u8 port) {
     auto& a = c.accel;
     switch (port) {
     case DspMailHigh: return u16(c.dspMail >> 16);
     case CpuMailHigh: return u16(c.cpuMail >> 16);
-    // reading the low half empties the mailbox
-    case DspMailLow: c.dspMail &= ~MailFull; return u16(c.dspMail);
-    case CpuMailLow: c.cpuMail &= ~MailFull; return u16(c.cpuMail);
+    case DspMailLow: return TakeMail(c, c.dspMail);
+    case CpuMailLow: return TakeMail(c, c.cpuMail);
 
     case StartHigh: return u16(a.start >> 16);
     case StartLow: return u16(a.start);
@@ -236,8 +243,8 @@ u16 ReadPort(Core& c, u8 port) {
     case History2: return u16(a.yn2);
     case Gain: return a.gain;
     case Input: return a.input;
-    case RawData: return ReadRaw(c);
-    case SampleData: return ReadSample(c);
+    case RawData: ++c.effects; return ReadRaw(c);
+    case SampleData: ++c.effects; return ReadSample(c);
 
     case DmaControl:
     case DmaLength:
@@ -328,6 +335,7 @@ u16 Core::Load(u16 address) {
 }
 
 void Core::Store(u16 address, u16 value) {
+    ++effects;
     switch (address >> 12) {
     case 0x0:
         dram[address] = value;
