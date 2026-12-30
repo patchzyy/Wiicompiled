@@ -375,20 +375,6 @@ else()
             target_compile_definitions(${t} PRIVATE NOMINMAX)
         endif()
     endforeach()
-
-    # Frame interpolation filters guest NaN/Inf matrices out of a std::sort
-    # comparator, which makes its std::isfinite guards load-bearing for memory
-    # safety, not just match quality. -ffinite-math-only (part of -ffast-math
-    # above) folds those guards to constants and poisons NaN float arguments
-    # via nofpclass, so this one file opts back out of the finite-math
-    # assumption; the file #errors if built without this. Source-scoped
-    # COMPILE_OPTIONS append after the target options, so this overrides the
-    # target's -ffast-math for exactly this TU.
-    if(TARGET aurora_gx)
-        set_source_files_properties("${MKW_AURORA_DIR}/lib/gx/frame_interpolation.cpp"
-            TARGET_DIRECTORY aurora_gx
-            PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only")
-    endif()
 endif()
 
 # Everything from here down is this project's own code, so this is where the
