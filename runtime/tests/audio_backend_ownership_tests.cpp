@@ -134,7 +134,6 @@ static void TestRateSwitch(AudioBackend& audio) {
 
 static void TestDmaRegisters() {
     AIDma dma;
-    Require(AIDma::InitialControl(0x17) == 0x62, "ai init did not preserve the stream rate and reset playback");
     dma.Configure(0xd012345fu, 0x10019fu);
     Require(dma.programmed.startAddr == 0x10123440u && dma.programmed.length == 384, "dma ignored register masks");
     Require(!dma.Poll(3000, false, false) && dma.BytesLeft() == 0, "dma advanced before enable");
@@ -149,18 +148,18 @@ static void TestDmaRegisters() {
     Require(!dma.Poll(1500, false, false), "dma completed early");
     dma.Stop();
     Require(!dma.enabled && !dma.Poll(5000, false, false), "disabled dma kept running");
-    dma.SetControl(0x02);
+    dma.SetRate(AIDma::HighRate);
     Require(dma.BytesLeft() == 160, "stopping dma cleared the remaining burst count");
     dma.Start();
     Require(dma.BytesLeft() == 352, "restarting dma did not reload the transfer");
     Require(dma.Poll(1000, false, false) && dma.BytesLeft() == 160, "restart retained stale progress");
     Require(dma.Poll(1000, false, false).has_value(), "48 kHz dma used the wrong period");
     Require(!dma.Poll(1000, false, false), "dma completed before rate switch");
-    dma.SetControl(0x42);
+    dma.SetRate(AIDma::DefaultRate);
     Require(dma.BytesLeft() == 160, "rate switch changed the number of frames in flight");
     Require(dma.Poll(1500, false, false).has_value(), "48 to 32 kHz switch lost dma progress");
     Require(!dma.Poll(1500, false, false), "dma completed before reverse rate switch");
-    dma.SetControl(0);
+    dma.SetRate(AIDma::HighRate);
     Require(dma.BytesLeft() == 160 && dma.Poll(1000, false, false), "32 to 48 kHz switch lost dma progress");
     dma.Advance(2000, false, false);
     Require(dma.BytesLeft() == 352, "register poll did not reload silently");
@@ -187,7 +186,7 @@ static void TestPendingDmaRate() {
     Require(startup && !startup->length && dma.TakeInterrupt(false), "empty startup lost its load interrupt");
     dma.Configure(0x1000, 384);
     dma.Advance(3000, false, false);
-    dma.SetControl(0);
+    dma.SetRate(AIDma::HighRate);
     const auto first = dma.Poll(0, false, false);
     const auto second = dma.Poll(2000, false, false);
     Require(first && first->sampleRate == 32000 && second && second->sampleRate == 48000,

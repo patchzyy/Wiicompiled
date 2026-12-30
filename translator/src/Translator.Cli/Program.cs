@@ -1180,6 +1180,12 @@ int RunTranslateRecursive(string? firstCommandArgument)
 
             LogPhase("interprocedural guest ABI");
 
+            var hardwareReport = ReportHardware(
+                canonicalGuestFunctions, guestAbiContracts, startAddr,
+                Path.Combine(Path.GetDirectoryName(Path.GetFullPath(outDir))!, "hardware_report.json"));
+            if (enabledFlags.Contains("--hardware-report-only")) return hardwareReport == 0 ? 0 : 1;
+            LogPhase("hardware report");
+
             // Calls to a registered native observe the native implementation's
             // contract, not the excluded PPC body that happens to share its address.
             foreach (var pair in nativeGuestEffects.Contracts)
@@ -3797,6 +3803,47 @@ IEnumerable<uint> DiscoverCallbackTargetsCore(
     string NormalizeReg(string reg) => reg.ToLowerInvariant();
 }
 
+// what a game can still run that needs the console's hardware. each one needs a native above it. a register
+// whose address only exists at run time can't be seen here, the runtime stops and names those.
+int ReportHardware(
+    IReadOnlyDictionary<uint, IrFunction> functions, IReadOnlyDictionary<uint, GuestAbiContract> contracts,
+    uint entryPoint, string path)
+{
+    var index = runtimeNativeIndex.Value;
+    var natives = index.Registrations
+        .Where(static entry => !entry.IsTranslatedOverride && entry.ModOverlay != NativeModOverlay.Wrapper)
+        .Select(static entry => entry.Address).ToHashSet();
+    // natives can call or install any guest function they name
+    var named = index.GuestNames.SelectMany(name => functionMap?.AddressesOf(name) ?? []);
+    var pointers = CollectDataSectionFunctionPointerTargets().Concat(rels.Value.SelectMany(static rel => rel.EntryPoints))
+        .Concat(named).Order();
+    var findings = HardwareReach.Find(functions, contracts, entryPoint, pointers, natives.Contains, StartsFunction);
+
+    // a word can look like a code address by chance. linkers pad between functions with zeros or nops
+    bool StartsFunction(uint address)
+    {
+        var before = address - sizeof(uint);
+        while (ReadCode(before) is 0 or 0x60000000) before -= sizeof(uint);
+        return ReadCode(before) is not { } last || PpcControlFlow.EndsFunction(last);
+    }
+
+    string Name(uint address) => functionMap?.NameOf(address) ?? $"0x{address:X8}";
+    static string Describe(HardwareAccess access) =>
+        $"{(access.IsWrite ? "write" : "read")}{access.SizeBytes * 8} {(access.Address is { } at ? $"0x{at:X8}" : "indexed")}";
+    JsonOutput.WriteIfChanged(path, findings.Select(finding => new
+    {
+        Address = $"0x{finding.Function:X8}",
+        Name = Name(finding.Function),
+        Accesses = finding.Accesses.Select(Describe),
+        Path = finding.Path.Select(Name)
+    }).ToArray(), JsonOutput.Indented);
+    Console.WriteLine($"[translator] Hardware access left without a native: {findings.Count:N0} function(s).");
+    foreach (var finding in findings)
+        Console.WriteLine($"[translator]   {string.Join(" > ", finding.Path.TakeLast(4).Select(Name))}: " +
+                          string.Join(", ", finding.Accesses.Take(4).Select(Describe)));
+    return findings.Count;
+}
+
 /// <summary>
 /// Function entry points stored as a data-section word (vtables, dispatch tables, callbacks). Not a
 /// discovery seeder; answers which mod-build winners must stay reachable via dispatch table, not a static call.
@@ -3922,9 +3969,12 @@ bool LooksLikeFunctionStart(uint address)
 bool FollowsFunctionEnd(uint address)
 {
     var last = address - sizeof(uint);
-    return image.Value.Contains(last, sizeof(uint)) && PpcControlFlow.EndsFunction(
-        BinaryPrimitives.ReadUInt32BigEndian(image.Value.Memory.AsSpan(image.Value.GetOffset(last, sizeof(uint)), sizeof(uint))));
+    return ReadCode(last) is { } word && PpcControlFlow.EndsFunction(word);
 }
+
+uint? ReadCode(uint address) => image.Value.Contains(address, sizeof(uint))
+    ? BinaryPrimitives.ReadUInt32BigEndian(image.Value.Memory.AsSpan(image.Value.GetOffset(address, sizeof(uint)), sizeof(uint)))
+    : null;
 
 List<AddressRange> BuildExecutableRanges()
 {
@@ -4016,6 +4066,7 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
         new("--production-source-bundle", "path"),
         new("--threads", "N"),
         new("--no-function-files"),
+        new("--hardware-report-only"),
         new("--bounded-ir"),
         new("--prune-stale"),
         new("--emit-build-shards", "generated/build_shards"),

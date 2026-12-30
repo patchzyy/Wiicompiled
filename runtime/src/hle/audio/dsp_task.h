@@ -81,7 +81,6 @@ public:
     }
     bool CpuMailFull() const { return (m_core.cpuMail & kMailFull) != 0; }
     bool HasMail() const { return (m_core.dspMail & kMailFull) != 0; }
-    uint32_t PeekMail() const { return m_core.dspMail; }
 
     uint32_t ReadMail() {
         const uint32_t mail = m_core.dspMail;

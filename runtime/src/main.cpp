@@ -1304,7 +1304,7 @@ LONG CALLBACK SehLogger(EXCEPTION_POINTERS* info) {
         info->ExceptionRecord->NumberParameters >= 2 &&
         GuestFlat::HandleAccessViolation(
             reinterpret_cast<void*>(info->ExceptionRecord->ExceptionInformation[1]),
-            info->ExceptionRecord->ExceptionInformation[0] != 0, info->ContextRecord)) {
+            info->ExceptionRecord->ExceptionInformation[0] != 0)) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // First-chance software exceptions belong to their frame handlers.
@@ -1433,7 +1433,7 @@ void PosixMemoryFaultHandler(int sig, siginfo_t* info, void* ucontextVoid) {
     // Guest-space faults are the flat memory interception mechanism (MMIO, deferred EFB reads,
     // the executable-write guard, unmapped pages). Resolving one here means resuming the
     // faulting instruction, which just returning from the handler does.
-    if (faultAddress != nullptr && GuestFlat::HandleAccessViolation(faultAddress, isWrite, ucontextVoid)) {
+    if (faultAddress != nullptr && GuestFlat::HandleAccessViolation(faultAddress, isWrite)) {
         return;
     }
 

@@ -43,16 +43,6 @@ struct GxDisplayCopy {
             return tvFormat == 8 ? VI_NON_INTERLACE : VI_PROGRESSIVE;
         }
 
-        uint16_t DisplayControl(uint16_t control) const {
-            const uint32_t format = tvFormat <= VI_DEBUG ? tvFormat : VI_NTSC;
-            const uint32_t scan = (scanMode != VI_INTERLACE ? 4u : 0u) | (scanMode == 3 ? 8u : 0u);
-            return static_cast<uint16_t>((control & ~0x30cu) | (format << 8) | scan);
-        }
-
-        uint16_t ClockSelect(uint16_t clock) const {
-            return static_cast<uint16_t>((clock & ~1u) | (ScanMode() == VI_PROGRESSIVE));
-        }
-
         std::chrono::microseconds Interval() const {
             return std::chrono::microseconds(Pal50() ? 20000 : 16666);
         }
@@ -86,14 +76,11 @@ struct GxDisplayCopy {
     ViDisplayBuffer display;
     XfbPieces pieces;
 
-    static uint32_t BootMode(uint32_t bootFormat, uint16_t control, uint16_t clock) {
-        uint32_t format = (control >> 8) & 3u;
-        // pal60 boots with a pal region and ntsc display timing.
-        if (bootFormat == VI_EURGB60 || (bootFormat == VI_PAL && format == VI_NTSC)) {
-            format = VI_EURGB60;
-        }
-        const uint32_t scan = (clock & 1u) ? VI_PROGRESSIVE : (control >> 2) & 1u;
-        return VI_TVMODE(format, scan);
+    // the mode the system menu leaves behind. a pal console set to 60 hz still starts games as pal.
+    static uint32_t BootMode(uint32_t bootFormat, bool pal60) {
+        if (bootFormat == VI_PAL && pal60) bootFormat = VI_EURGB60;
+        const bool known = bootFormat <= VI_DEBUG || bootFormat == VI_EURGB60;
+        return VI_TVMODE(known ? bootFormat : VI_NTSC, VI_INTERLACE);
     }
 
     void InitMode(uint32_t mode) {

@@ -14,7 +14,6 @@
 #include <stdexcept>
 #include <unordered_map>
 
-#include "host_access.h"
 #include "memory.h"
 #include "ppc_runtime.h"
 #include "recomp_mod_loader.h"
@@ -34,7 +33,6 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <ucontext.h>
 #include <unistd.h>
 #endif
 
@@ -564,7 +562,7 @@ LONG CALLBACK FlatGuestVectoredHandler(EXCEPTION_POINTERS* info) {
     }
     void* faultAddress = reinterpret_cast<void*>(record->ExceptionInformation[1]);
     const bool isWrite = record->ExceptionInformation[0] != 0;
-    if (HandleAccessViolation(faultAddress, isWrite, info->ContextRecord)) {
+    if (HandleAccessViolation(faultAddress, isWrite)) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -757,8 +755,8 @@ void Initialize(const std::vector<RegionRequest>& regions) {
     }
     MapWrapAliasesLocked();
 
-    // MMIO stays inaccessible in both directions, so accesses the translator did not recognise trap and
-    // reach the register model too.
+    // MMIO stays inaccessible in both directions so the vectored handler can report missing HLE; the old
+    // PAGE_READONLY read window that returned zero turned missing devices into silent hangs instead.
     if (!CommitPlaceholder(g_base + 0xCC000000u, 0x02000000u, kProtNone)) {
         throw std::runtime_error(LastErrorText("committing the no-access MMIO window"));
     }
@@ -884,76 +882,7 @@ void LogFaultSummary() noexcept {
     std::cerr.flush();
 }
 
-namespace {
-
-uint64_t LoadRegister(uint32_t address, unsigned size) {
-    switch (size) {
-    case 1: return MemoryInline::Read8Slow(address);
-    case 2: return MemoryInline::Read16Slow(address);
-    case 4: return MemoryInline::Read32Slow(address);
-    default: return MemoryInline::Read64Slow(address);
-    }
-}
-
-void StoreRegister(uint32_t address, unsigned size, uint64_t value) {
-    switch (size) {
-    case 1: return MemoryInline::Write8Slow(address, static_cast<uint8_t>(value));
-    case 2: return MemoryInline::Write16Slow(address, static_cast<uint16_t>(value));
-    case 4: return MemoryInline::Write32Slow(address, static_cast<uint32_t>(value));
-    default: return MemoryInline::Write64Slow(address, value);
-    }
-}
-
-// runs the trapped instruction against the register model and moves the thread past it.
-bool FinishRegisterAccess(uint32_t guestAddress, uintptr_t fault, void* hostContext) {
-#if defined(__x86_64__)
-    if (hostContext == nullptr) return false;
-    HostAccess::Registers cpu;
-#if defined(_WIN32)
-    auto& context = *static_cast<CONTEXT*>(hostContext);
-    static_assert(offsetof(CONTEXT, R15) - offsetof(CONTEXT, Rax) == sizeof(cpu.gpr) - sizeof(cpu.gpr[0]));
-    std::memcpy(cpu.gpr, &context.Rax, sizeof(cpu.gpr));
-    cpu.pc = context.Rip;
-    cpu.flags = context.EFlags;
-#else
-    constexpr int order[] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
-                             REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
-    auto& host = static_cast<ucontext_t*>(hostContext)->uc_mcontext.gregs;
-    for (size_t i = 0; i < std::size(order); ++i) cpu.gpr[i] = static_cast<uint64_t>(host[order[i]]);
-    cpu.pc = static_cast<uint64_t>(host[REG_RIP]);
-    cpu.flags = static_cast<uint32_t>(host[REG_EFL]);
-#endif
-    const bool finished = HostAccess::Complete(
-        cpu, fault,
-        [&](unsigned size) { return HostAccess::Swap(LoadRegister(guestAddress, size), size); },
-        [&](unsigned size, uint64_t value) { StoreRegister(guestAddress, size, HostAccess::Swap(value, size)); });
-    if (!finished) {
-        RT_LOG(RT_TAG_MEMORY) << "host instruction:" << std::hex << std::setfill('0');
-        for (int i = 0; i < 12; ++i) std::cerr << ' ' << std::setw(2) << +reinterpret_cast<const uint8_t*>(cpu.pc)[i];
-        std::cerr << std::dec << std::setfill(' ') << std::endl;
-        return false;
-    }
-#if defined(_WIN32)
-    std::memcpy(&context.Rax, cpu.gpr, sizeof(cpu.gpr));
-    context.Rip = cpu.pc;
-    context.EFlags = cpu.flags;
-#else
-    for (size_t i = 0; i < std::size(order); ++i) host[order[i]] = static_cast<greg_t>(cpu.gpr[i]);
-    host[REG_RIP] = static_cast<greg_t>(cpu.pc);
-    host[REG_EFL] = cpu.flags;
-#endif
-    return true;
-#else
-    (void)guestAddress;
-    (void)fault;
-    (void)hostContext;
-    return false;
-#endif
-}
-
-} // namespace
-
-bool HandleAccessViolation(void* faultAddress, bool isWrite, void* hostContext) noexcept {
+bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
     if (!g_initialized || faultAddress == nullptr) return false;
 
     const uintptr_t fault = reinterpret_cast<uintptr_t>(faultAddress);
@@ -1067,23 +996,33 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite, void* hostContext) 
         }
     }
 
-    // 4) MMIO. PAGE_NOACCESS makes both directions faults. The register model answers them, except for a GPU
-    //    FIFO store the translator failed to lower: drawing can't run from inside a fault.
+    // 4) MMIO. PAGE_NOACCESS makes both directions faults: a write has no backing device (including a GPU
+    //    FIFO store the translator failed to lower), and a read would have to invent a register value;
+    //    answering zero would turn a missing device into a silent hang, so both are reported instead.
     if (IsMmio(guestAddress)) {
         g_countMmio.fetch_add(1, std::memory_order_relaxed);
-        if (isWrite && IsGpuFifo(guestAddress)) {
+        if (IsGpuFifo(guestAddress)) {
+            if (isWrite) {
+                ReportFatalGuestFault(
+                    "GPU FIFO write reached the flat memory path", guestAddress, isWrite,
+                    "Gather-pipe stores must be lowered to GX_HLE_FIFO_Write*; the written value "
+                    "cannot be recovered from a fault. Fix the translator lowering for this "
+                    "store.");
+            }
             ReportFatalGuestFault(
-                "GPU FIFO write reached the flat memory path", guestAddress, isWrite,
-                "Gather-pipe stores must be lowered to GX_HLE_FIFO_Write*. Fix the translator "
-                "lowering for this store.");
+                "GPU FIFO read blocked", guestAddress, isWrite,
+                "The gather pipe is write-only; nothing can be read back from it. The guest code "
+                "that issued this load needs GX HLE, not a memory access.");
         }
-        try {
-            if (FinishRegisterAccess(guestAddress, fault, hostContext)) return true;
-        } catch (const std::exception& error) {
-            ReportFatalGuestFault("hardware register access blocked", guestAddress, isWrite, error.what());
+        if (isWrite) {
+            ReportFatalGuestFault("MMIO write blocked (non-GPU)", guestAddress, isWrite,
+                                  "Hardware registers have no backing store. Add HLE for this "
+                                  "device instead of letting the write land.");
         }
-        ReportFatalGuestFault("hardware register access blocked", guestAddress, isWrite,
-                              "This host instruction can't be finished against the register model.");
+        ReportFatalGuestFault("MMIO read blocked (non-GPU)", guestAddress, isWrite,
+                              "Hardware registers have no backing store. Answering zero would "
+                              "hang the caller in a status poll instead of reporting the gap; "
+                              "add HLE for this device.");
         return true;
     }
 

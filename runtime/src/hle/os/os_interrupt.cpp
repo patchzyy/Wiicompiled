@@ -335,6 +335,14 @@ PPC_NATIVE_OVERRIDE(OSExceptionInit, OS__ExceptionInit, uint32_t, (uint32_t r3, 
 REGISTER_NATIVE_FUNCTION(__OSSetInterruptHandler, __OSSetInterruptHandler_hle);
 REGISTER_NATIVE_FUNCTION(__OSUnmaskInterrupts, __OSUnmaskInterrupts_hle);
 
+// guest code that enters the exception handler itself. nothing on the host raises one.
+extern "C" void OS____DispatchInterrupt_HLE() { DeliverPendingInterrupts(); }
+PPC_NATIVE_OVERRIDE_VOID(__OSDispatchInterrupt, OS____DispatchInterrupt_HLE, (), ());
+
+// the reset and power buttons, which only report through ios
+extern "C" uint32_t OS____StateEventHandler_HLE(uint32_t, uint32_t) { return 0; }
+PPC_NATIVE_OVERRIDE(__OSStateEventHandler, OS____StateEventHandler_HLE, uint32_t, (uint32_t result, uint32_t argument), (result, argument));
+
 PPC_NATIVE_OVERRIDE(__OSMaskInterrupts, OS____MaskInterrupts_HLE, uint32_t, (uint32_t mask), (mask));
 
 // ----------------------------------------------------------------------------

@@ -12,7 +12,8 @@ namespace Translator.Core.NewGame;
 public sealed record SdkSignature(
     string Name, int Length, string Hash,
     Dictionary<int, string> Calls, Dictionary<int, string> Data, Dictionary<int, string> Pointers,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Context = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Context = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Registers = null)
 {
     public static (string[] Shared, HashSet<string> GameOnly) RuntimeNames(string source)
     {
@@ -38,9 +39,16 @@ public sealed record SdkSignature(
     {
         // a workspace holds just one region's disc at a time
         var entries = TrackedFs.FileExists(path) ? Read(path).Concat(signatures) : signatures;
-        var lines = entries.Select(entry => JsonSerializer.Serialize(entry)).Distinct().Order(StringComparer.Ordinal);
+        var known = entries.DistinctBy(entry => JsonSerializer.Serialize(entry)).ToLookup(s => (s.Name, s.Length, s.Hash));
+        // the same function can be described with less detail. that copy only makes matches ambiguous
+        var lines = known.SelectMany(group => group.Where(s => !group.Any(other => other != s && Covers(other, s))))
+            .Select(entry => JsonSerializer.Serialize(entry)).Order(StringComparer.Ordinal);
         FileOutput.WriteTextIfChanged(path, string.Join("\r\n", lines) + "\r\n");
     }
+
+    private static bool Covers(SdkSignature full, SdkSignature part) =>
+        (part.Context ?? full.Context) == full.Context && (part.Registers ?? full.Registers) == full.Registers &&
+        !part.Calls.Except(full.Calls).Any() && !part.Data.Except(full.Data).Any() && !part.Pointers.Except(full.Pointers).Any();
 
     public static IEnumerable<SdkSignature> Generate(
         DolFile dol, FunctionMap map, IEnumerable<string> runtimeNames,
@@ -73,7 +81,7 @@ public sealed record SdkSignature(
 
                 var code = new SignatureCode(words[..length], address, layout);
                 var context = required.Contains(name) ? SignatureCode.Context(sectionWords, offset, length, section.VirtualAddress, layout) : null;
-                var signature = new SdkSignature(name, length, code.Hash(length), [], [], [], context);
+                var signature = new SdkSignature(name, length, code.Hash(length), [], [], [], context, code.Registers);
                 functions.Add(address, signature);
                 if (required.Contains(name) || IsThunk(name)) needed.Add(address);
                 foreach (var (index, target) in code.References)
@@ -100,10 +108,13 @@ public sealed record SdkSignature(
         }
 
         // keep direct dependencies and global references, never the game's callers
+        var devices = functions.Values.Where(s => s.Registers != null).ToLookup(s => s.Registers);
         var hashes = functions.Where(pair => needed.Contains(pair.Key)).Select(pair => pair.Value.Hash).ToHashSet();
         var entries = functions.Where(pair => needed.Contains(pair.Key) ||
             pair.Value.Length >= 5 && hashes.Contains(pair.Value.Hash) && InLibrary(pair.Value.Name))
-            .Select(pair => pair.Value).ToArray();
+            .Select(pair => pair.Value)
+            // registers only tell functions apart when no other function here uses the same ones
+            .Select(s => s.Registers != null && devices[s.Registers].Count() > 1 ? s with { Registers = null } : s).ToArray();
         var included = entries.Select(entry => entry.Name).ToHashSet();
         foreach (var entry in entries)
             foreach (var (index, label) in entry.Calls)

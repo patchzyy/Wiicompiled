@@ -2,8 +2,7 @@
 // reboot, and booting another title or disc. A PC build has no system menu or
 // other titles, so returning to the menu or powering off closes the game and
 // every reboot or title launch starts the game again. Without these, the
-// launch paths fall into __OSReturnToMenuForError, which writes the video
-// hardware registers directly and stops the game as a crash.
+// launch paths fall into __OSReturnToMenuForError.
 
 #include "aurora_events.h"
 #include "hle_stubs.h"
@@ -228,6 +227,24 @@ extern "C" void OSExecv_HLE(CpuContext* ctx) {
 }
 
 PPC_NATIVE_OVERRIDE_VOID(OSExecv, OSExecv_HLE, (CpuContext* ctx), (ctx));
+
+// what sdk code without one of the calls above ends in
+extern "C" void OS_LeaveGame_HLE() {
+    CloseGame("The game handed the console over");
+}
+
+PPC_NATIVE_OVERRIDE_VOID(__OSReturnToMenuForError, OS_LeaveGame_HLE, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__OSLaunchMenu, OS_LeaveGame_HLE, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__OSShutdownToSBY, OS_LeaveGame_HLE, (), ());
+
+extern "C" void OS_HotReset_HLE() {
+    RestartGame("The game reset the console");
+}
+
+PPC_NATIVE_OVERRIDE_VOID(__OSHotReset, OS_HotReset_HLE, (), ());
+// only launches titles
+PPC_NATIVE_OVERRIDE_VOID(IOSIoctlvReboot, OS_HotReset_HLE, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__OSBootDolSimple, OS_HotReset_HLE, (), ());
 
 // SCGetMplsMoviePlay() (whether this console has shown the MotionPlus introduction)
 // that introduction is such a separate program, and leaves this setting on when it finishes

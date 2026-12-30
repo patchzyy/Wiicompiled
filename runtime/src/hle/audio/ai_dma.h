@@ -23,7 +23,7 @@ struct AIDmaCallback {
 
 struct AIDma {
     static constexpr uint32_t DefaultRate = 32000;
-    static constexpr uint32_t RateBit = 0x40;
+    static constexpr uint32_t HighRate = 48000;
     static constexpr uint32_t Channels = 2;
     static constexpr uint32_t BytesPerFrame = Channels * sizeof(int16_t);
 
@@ -46,15 +46,7 @@ struct AIDma {
     bool interruptPending = false;
     AudioDmaClock clock;
 
-    static uint32_t InitialControl(uint32_t control) {
-        constexpr uint32_t streamPlayback = 1u;
-        constexpr uint32_t streamInterrupts = 0x14u;
-        constexpr uint32_t resetCounter = 0x20u;
-        return (control & ~(streamPlayback | streamInterrupts)) | resetCounter | RateBit;
-    }
-
-    void SetControl(uint32_t control) {
-        const uint32_t rate = (control & RateBit) ? DefaultRate : 48000u;
+    void SetRate(uint32_t rate) {
         if (sampleRate != rate) {
             clock.ChangeSampleRate(sampleRate, rate);
             sampleRate = rate;

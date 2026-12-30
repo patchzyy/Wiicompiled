@@ -36,12 +36,11 @@ void AssertInterrupt();
 uint32_t CheckMailToDSP();
 uint32_t CheckMailFromDSP();
 // the top bit says whether the mail is new.
-uint32_t PeekMailFromDSP();
 uint32_t ReadMailFromDSP();
 uint32_t AssertTask(uint32_t taskPtr);
-// the mailbox and control registers, by their offset from 0xcc005000.
-uint16_t ReadRegister(uint32_t offset);
-void WriteRegister(uint32_t offset, uint16_t value);
+// the state and requests that sdk code handles in one 16-bit word.
+uint16_t ReadControl();
+void WriteControl(uint16_t value);
 // also gives a real program the time that went by since the last call.
 bool HasDeferredCallbacks(uint32_t elapsedMicros = 0);
 // true while a program other than AX runs on the dsp core.

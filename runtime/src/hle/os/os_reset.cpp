@@ -89,6 +89,17 @@ extern "C" void PPCHalt_HLE()
 
 PPC_NATIVE_OVERRIDE_VOID(PPCHalt, PPCHalt_HLE, (), ());
 
+// __OSUnhandledException(exception, context, dsisr, dar)
+extern "C" void OS_UnhandledException_HLE(uint32_t exception, uint32_t context, uint32_t, uint32_t address)
+{
+    uint32_t pc = 0;
+    Memory::TryRead32(context + 0x198, pc);
+    RT_LOGF(RT_TAG_OS, "Unhandled exception %u: pc=0x%08X address=0x%08X\n", exception, pc, address);
+    PPCHalt_HLE();
+}
+
+PPC_NATIVE_OVERRIDE_VOID(__OSUnhandledException, OS_UnhandledException_HLE, (uint32_t exception, uint32_t context, uint32_t dsisr, uint32_t dar), (exception, context, dsisr, dar));
+
 // OSPanic
 extern "C" void OS__Panic_HLE(CpuContext* ctx)
 {

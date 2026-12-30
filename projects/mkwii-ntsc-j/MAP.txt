@@ -7872,7 +7872,7 @@
 801a74fc OSGetPhysicalMem2Size
 801a7508 OSGetConsoleSimulatedMem1Size
 801a7514 OSGetConsoleSimulatedMem2Size
-801a7520 OnShutdown
+801a7520 OSMemory::OnShutdown
 801a755c MEMIntrruptHandler
 801a75a4 OSProtectRange
 801a766c ConfigMEM2_unk
@@ -8204,7 +8204,7 @@
 801ba570 VIConfigurePan
 801ba8c4 VIFlush
 801ba9d8 VISetNextFrameBuffer
-801baa44 VIGetNextFrameBuffer
+801baa44 VIGetCurrentFrameBuffer
 801baa4c VISetBlack
 801baac4 VIGetRetraceCount
 801baacc VIGetNextField

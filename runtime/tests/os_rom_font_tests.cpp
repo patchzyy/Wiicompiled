@@ -1,5 +1,4 @@
 #include "guest_abi/memory.h"
-#include "hle/hollywood_gpio.h"
 
 #include <array>
 #include <fstream>
@@ -10,16 +9,6 @@
 extern "C" int32_t OS____ReadROM_HLE(uint32_t buffer, uint32_t length, uint32_t offset);
 
 namespace {
-static_assert(HollywoodGpio_InitialValue(0xCC002000u, 'E', 0) == 1u);
-static_assert(HollywoodGpio_InitialValue(0xCC002000u, 'P', 1) == 0x101u);
-static_assert(HollywoodGpio_InitialValue(0xCC002000u, 'E', 2) == 0x201u);
-static_assert(HollywoodGpio_InitialValue(0xCC002000u, 'P', 5) == 1u);
-static_assert(HollywoodGpio_InitialValue(0xCC00206Cu, 'J', 0) == 2u);
-static_assert(HollywoodGpio_InitialValue(0xCC00206Cu, 'E', 0) == 0u);
-static_assert(HollywoodGpio_InitialValue(0xCC00206Cu, 'K', 0) == 0u);
-static_assert(HollywoodGpio_InitialValue(0xCC00206Cu, 'P', 1) == 0u);
-static_assert(HollywoodGpio_InitialValue(0xCC002068u, 'J', 0) == 0u);
-
 constexpr uint32_t kBuffer = 0x80004000u;
 using Bytes = std::array<uint8_t, 256>;
 Bytes g_output;

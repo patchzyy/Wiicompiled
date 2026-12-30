@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Translator.Core.Analysis;
 using Translator.Core.Disassembly;
 using Translator.Core.Loading;
 using Translator.Core.Parsing.Dol;
@@ -20,6 +21,11 @@ internal sealed class SignatureCode
     private readonly byte[] _masked;
     private readonly int _firstMaskedLis = int.MaxValue;
     public Dictionary<int, uint> References { get; } = new();
+    private readonly SortedSet<string> _registers = new(StringComparer.Ordinal);
+
+    // the hardware registers this code uses. no compiler or linker moves those, so they recognise a driver
+    // function whose instructions differ between sdk releases.
+    public string? Registers => _registers.Count == 0 ? null : string.Join(' ', _registers);
 
     public SignatureCode(ReadOnlySpan<uint> words, uint start, SignatureLayout layout)
     {
@@ -44,8 +50,8 @@ internal sealed class SignatureCode
             else if (op == 15) // lis
             {
                 var address = low is >= 0x8000 and <= 0x8200 || layout.FarAddressHighHalves.Contains(start + (uint)i * 4 + 2);
-                bases[first] = second == 0 && address ? low << 16 : 0;
-                if (bases[first] != 0)
+                bases[first] = second == 0 && (address || HardwareReach.IsRegister(low << 16)) ? low << 16 : 0;
+                if (bases[first] != 0 && address)
                 {
                     _firstMaskedLis = Math.Min(_firstMaskedLis, i);
                     masked &= 0xFFFF0000;
@@ -58,7 +64,14 @@ internal sealed class SignatureCode
                 var basis = bases[source];
                 if (basis == 0 && op != 24)
                     basis = source switch { 2 => layout.Boot.Sda2Base, 13 => layout.Boot.SdaBase, _ => 0 };
-                if ((source != 0 || op is 12 or 13 or 24) && basis != 0)
+                if (HardwareReach.IsRegister(basis))
+                {
+                    result = op == 24 ? basis | low : basis + (uint)(short)low;
+                    if (!HardwareReach.IsRegister(result)) result = 0;
+                    else
+                        _registers.Add($"{(op < 32 ? '&' : op is >= 36 and <= 39 or 44 or 45 or >= 52 ? 'w' : 'r')}{result:x8}");
+                }
+                else if ((source != 0 || op is 12 or 13 or 24) && basis != 0)
                 {
                     result = op == 24 ? basis | low : basis + (uint)(short)low;
                     References[i] = result;

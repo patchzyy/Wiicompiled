@@ -1,7 +1,6 @@
 #include "memory.h"
 #include "guest_function_imports.h"
 #include "guest_interrupt_context.h"
-#include "hle/hardware_registers.h"
 #include "hle/os/guest_interrupt_scope.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
@@ -28,8 +27,6 @@
 extern "C" uint32_t __OSSetInterruptHandler_hle(uint32_t interrupt, uint32_t handler);
 
 namespace {
-constexpr uint32_t kAIControl = 0xcd006c00u;
-constexpr uint32_t kAIVolume = 0xcd006c04u;
 constexpr uint32_t kBytesPerSample = sizeof(int16_t);
 
 constexpr std::chrono::microseconds kMaxCatchUp{AudioDmaClock::MaxCatchUpUs};
@@ -70,22 +67,14 @@ void InvokeAudioInterrupt(uint32_t callback, uint32_t stack, uint32_t task) {
 
 uint32_t ConsumeAudioPollDeltaMicros();
 
-uint32_t RefreshDmaRateLocked() {
-    // translated sdk code may change aidfr directly between polls.
-    if (g_ai.callback.initialized || !IsGuestSymbolKnown(GUEST_ADDRESS(AIInit))) g_ai.dma.SetControl(Memory::Read32(kAIControl));
-    return g_ai.dma.sampleRate;
-}
-
 void AdvanceDmaLocked() {
     if (!g_ai.dma.enabled) return;
-    RefreshDmaRateLocked();
     g_ai.dma.Advance(ConsumeAudioPollDeltaMicros(), false, g_ai.tickActive);
 }
 
-void WriteAIControlLocked(uint32_t control) {
+void SetDmaRateLocked(uint32_t rate) {
     AdvanceDmaLocked();
-    Memory::Write32(kAIControl, control);
-    g_ai.dma.SetControl(control);
+    g_ai.dma.SetRate(rate);
 }
 
 // Audio degradation is invisible to the player except as silence, so every
@@ -142,7 +131,7 @@ extern "C" void AIClockInit_HLE(uint32_t clock_mode)
     uint32_t rate;
     {
         std::lock_guard<std::mutex> lock(g_ai.mutex);
-        rate = RefreshDmaRateLocked();
+        rate = g_ai.dma.sampleRate;
     }
     if (!EnsureAudioBackend(rate)) {
         ReportAudioProblem("__AIClockInit", "audio backend init failed");
@@ -185,15 +174,14 @@ extern "C" void AIInit_HLE(uint32_t callback_stack_switch)
         std::lock_guard<std::mutex> lock(g_ai.mutex);
         unmask = g_ai.callback.Initialize(callback_stack_switch);
         if (unmask) {
-            WriteAIControlLocked(AIDma::InitialControl(Memory::Read32(kAIControl)));
-            Memory::Write32(kAIVolume, 0);
+            SetDmaRateLocked(AIDma::DefaultRate);
             Memory::TryWrite32(GUEST_ADDRESS(AI::sDmaCallback), 0);
             Memory::TryWrite32(GUEST_ADDRESS(AI::sCallbackStack), callback_stack_switch);
             Memory::TryWrite32(GUEST_ADDRESS(AI::sInitialized), 1);
             g_ai.loggedMissingCallback = false;
             g_ai.loggedAccessFailure = false;
         }
-        rate = RefreshDmaRateLocked();
+        rate = g_ai.dma.sampleRate;
     }
     if (unmask) InstallAudioHandler(unmask, GUEST_ADDRESS(__AIDHandler));
     if (!EnsureAudioBackend(rate)) {
@@ -281,7 +269,7 @@ extern "C" void AIStartDMA_HLE()
     uint32_t rate;
     {
         std::lock_guard<std::mutex> lock(g_ai.mutex);
-        rate = RefreshDmaRateLocked();
+        rate = g_ai.dma.sampleRate;
         if (!g_ai.dma.enabled) ConsumeAudioPollDeltaMicros();
         g_ai.dma.Start();
     }
@@ -341,16 +329,14 @@ PPC_NATIVE_OVERRIDE(AIGetDMALength, AIGetDMALength_HLE, uint32_t, (), ());
 extern "C" void AISetDSPSampleRate_HLE(uint32_t rate)
 {
     std::lock_guard<std::mutex> lock(g_ai.mutex);
-    const uint32_t control = Memory::Read32(kAIControl) & ~AIDma::RateBit;
-    WriteAIControlLocked(rate == 0 ? control | AIDma::RateBit : control);
+    SetDmaRateLocked(rate == 0 ? AIDma::DefaultRate : AIDma::HighRate);
 }
 PPC_NATIVE_OVERRIDE_VOID(AISetDSPSampleRate, AISetDSPSampleRate_HLE, (uint32_t rate), (rate));
 
 extern "C" uint32_t AIGetDSPSampleRate_HLE()
 {
     std::lock_guard<std::mutex> lock(g_ai.mutex);
-    // SDK AIGetDSPSampleRate returns AIDFR^1: 0 for 32 kHz, 1 for 48 kHz.
-    return (RefreshDmaRateLocked() == 48000u) ? 1u : 0u;
+    return g_ai.dma.sampleRate == AIDma::HighRate ? 1u : 0u;
 }
 PPC_NATIVE_OVERRIDE(AIGetDSPSampleRate, AIGetDSPSampleRate_HLE, uint32_t, (), ());
 
@@ -378,6 +364,17 @@ extern "C" uint32_t DSPReadMailFromDSP_HLE()
 }
 REGISTER_NATIVE_FUNCTION(DSPReadMailFromDSP, DSPReadMailFromDSP_HLE);
 
+// what sdk code does to the dsp between its calls: take or raise an interrupt, halt and resume.
+extern "C" uint16_t DSP_HLE_ReadControl()
+{
+    return AxDspHle::ReadControl();
+}
+
+extern "C" void DSP_HLE_WriteControl(uint16_t value)
+{
+    AxDspHle::WriteControl(value);
+}
+
 extern "C" void DSPAssertInt_HLE()
 {
     AxDspHle::AssertInterrupt();
@@ -399,7 +396,6 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
     {
         std::lock_guard<std::mutex> lock(g_ai.mutex);
         if (!g_ai.dma.enabled && !dspPending) return;
-        RefreshDmaRateLocked();
         block = g_ai.dma.Poll(deltaMicros, mixing, g_ai.tickActive);
         if (g_ai.tickActive) return;
         if (!block && (!dspPending || mixing) &&
@@ -457,9 +453,6 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
         } else {
             InvokeAudioInterrupt(callback, callbackStack, 0);
         }
-    } else if (!IsGuestSymbolKnown(GUEST_ADDRESS(AI::sDmaCallback))) {
-        // the callback is somewhere only the game's own handler knows
-        HardwareRegisters::Raise(HardwareRegisters::kDspAiInterrupt);
     }
 }
 
@@ -493,8 +486,6 @@ void Audio_HLE_Poll(CpuContext* ctx)
         g_gameHooks.tickAudio();
     }
     Audio_HLE_Tick(ctx, ConsumeAudioPollDeltaMicros());
-    CpuContextScope scope(ctx ? ctx : &GetPersistentCpuContext());
-    HardwareRegisters::ServiceInterrupts();
 }
 
 void Audio_HLE_PollDeferred()
@@ -505,5 +496,4 @@ void Audio_HLE_PollDeferred()
     }
 
     Audio_HLE_Tick(TryGetCpuContext(), ConsumeAudioPollDeltaMicros());
-    HardwareRegisters::ServiceInterrupts();
 }

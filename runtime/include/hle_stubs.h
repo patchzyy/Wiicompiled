@@ -26,13 +26,6 @@ void VI_HLE_SetLateTickStart(bool enabled);
 void VI_HLE_NoteDrawThread();
 void VI_HLE_NoteGuestWait();
 bool VI_HLE_IsAdvancingRetrace();
-// where the beam is in the frame, and the buffer it shows
-struct ViScan {
-    uint32_t halfLine;
-    uint32_t halfLineWidth;
-    uint32_t frameBuffer;
-};
-ViScan VI_HLE_Scan();
 void GX_HLE_PresentDisplayCopy(bool paced = true);
 enum class XfbPresent { Wait, Paced, OnCopy };
 struct XfbCopy;

@@ -130,10 +130,14 @@ public sealed partial class CxxLinearCodeGenerator
                     {
                         sb.AppendLine($"{pad}{dest} = {FlatAccessCall(GuestLoadHelper(8, isFloat: true), load.Address, RemapAddress(load.Address, types, localConstants, linkedAddressRemap), types)};");
                     }
+                    else if (InlinedDeviceCall(load.Address, load.SizeBytes, isWrite: false, addresses) is { } deviceRead)
+                    {
+                        sb.AppendLine($"{pad}{dest} = {deviceRead}();");
+                    }
                     else if (addresses.IsHardwareAccess(load.Address))
                     {
-                        // The flat view maps the MMIO window no-access, so a hardware register read would fault
-                        // without knowing its width. The checked read reaches the runtime's register HLE.
+                        // The flat view maps the MMIO window no-access. The checked read reports the register
+                        // and the function that needs a native.
                         sb.AppendLine($"{pad}{dest} = {CheckedMmioLoadHelper(load.SizeBytes)}({RemapAddress(load.Address, types, localConstants, linkedAddressRemap)});");
                     }
                     else
@@ -164,6 +168,12 @@ public sealed partial class CxxLinearCodeGenerator
                     var single = isFloatStore && store.SizeBytes == 4 ? _nativeFprs?.Read(store.Source, paired: false) : null;
                     if (!resumableBody && TryEmitKnownGpuFifoStore(store, srcExpr, single, isFloatStore, sb, pad, addresses.Constants))
                     {
+                        break;
+                    }
+
+                    if (InlinedDeviceCall(store.Address, store.SizeBytes, isWrite: true, addresses) is { } deviceWrite)
+                    {
+                        sb.AppendLine($"{pad}{deviceWrite}({srcExpr});");
                         break;
                     }
 
@@ -888,7 +898,22 @@ public sealed partial class CxxLinearCodeGenerator
         return false;
     }
 
-    private static bool IsGpuFifoAddress(uint address) =>
+    // sdk helpers that the console's compiler inlined into their callers, which leaves no function to replace.
+    // each one belongs to the native that owns the device.
+    internal static string? InlinedDeviceCall(IrAddress address, int sizeBytes, bool isWrite, AddressFacts facts) =>
+        facts.TryResolve(address, out var value)
+            ? (value, sizeBytes, isWrite) switch
+            {
+                (0xCC00206Eu, 2, false) => "VI_HLE_ReadCableStatus",
+                (0xCC00500Au, 2, false) => "DSP_HLE_ReadControl",
+                (0xCC00500Au, 2, true) => "DSP_HLE_WriteControl",
+                (0xCD0000C0u, 4, false) => "WPAD_HLE_ReadSensorBar",
+                (0xCD0000C0u, 4, true) => "WPAD_HLE_WriteSensorBar",
+                _ => null
+            }
+            : null;
+
+    internal static bool IsGpuFifoAddress(uint address) =>
         address >= 0xCC008000u && address < 0xCC008100u;
 
     private static void EmitNormalizeGuestCallFloatArguments(

@@ -3,8 +3,8 @@
 #include "gx/gx_interrupts.h"
 #include "os/guest_interrupt_scope.h"
 #include "os/os_interrupt.h"
-#include "hle/hardware_registers.h"
-#include "hle/hollywood_gpio.h"
+#include "game_info.h"
+#include "sc_settings.h"
 #include "os/os_host_call.h"
 #include "memory.h"
 #include "abi_bridge.h"
@@ -119,9 +119,6 @@ ViState g_vi;
 
 // Guest-side state addresses used by the SDK's VI globals.
 constexpr uint32_t kBootTvFormatAddr = 0x800000CCu;
-constexpr uint32_t kViDisplayControlAddr = kViDisplayControlWord + 2;
-constexpr uint32_t kViClockAddr = 0xCC00206Cu;
-constexpr uint32_t kViDtvStatusAddr = 0xCC00206Eu;
 const uint32_t kViInitializedFlagAddr   = GUEST_ADDRESS(VI::sInitialized);
 const uint32_t kViTvFormatAddr          = GUEST_ADDRESS(VI::sTvFormat);
 const uint32_t kViRenderWidthAddr       = GUEST_ADDRESS(VI::sHorVer);
@@ -246,19 +243,12 @@ void InitModeLocked(uint32_t mode) {
 void InitHardwareLocked(uint32_t mode) {
     Memory::Write32(kBootTvFormatAddr, mode >> 2);
     InitModeLocked(mode);
-    // hardware init enables the display without enabling stereo.
-    Memory::Write16(kViDisplayControlAddr, static_cast<uint16_t>(g_vi.output.current.DisplayControl(1) & ~8u));
-    Memory::Write16(kViClockAddr, (mode & VI_PROGRESSIVE) != 0);
 }
 
 void EnsureInitializedLocked() {
     if (g_vi.initialized) return;
-    const uint16_t control = Memory::Read16(kViDisplayControlAddr);
-    if (!(control & 1u)) {
-        InitHardwareLocked(VI_TVMODE_NTSC_INT);
-        return;
-    }
-    InitModeLocked(GxDisplayCopy::BootMode(Memory::Read32(kBootTvFormatAddr), control, Memory::Read16(kViClockAddr)));
+    const bool pal60 = RuntimeSc::EuRgb60Mode(kGame.RegionLetter()) != 0;
+    InitModeLocked(GxDisplayCopy::BootMode(Memory::Read32(kBootTvFormatAddr), pal60));
 }
 
 // Re-entry guard to prevent AdvanceRetrace calling itself via OSWakeupThread -> SelectThread
@@ -308,10 +298,6 @@ void LatchRetrace(CpuContext* ctx, Clock::time_point retraceStamp, RetraceState&
             g_vi.copies = {};
         } else {
             g_vi.copies.Latch(CanonicalizeGxMainRamAddress(output.frameBuffer));
-        }
-        if (output.tvFormat != oldFormat || output.scanMode != oldScan) {
-            Memory::Write16(kViDisplayControlAddr, output.DisplayControl(Memory::Read16(kViDisplayControlAddr)));
-            Memory::Write16(kViClockAddr, output.ClockSelect(Memory::Read16(kViClockAddr)));
         }
         holdXfb = g_vi.output.waitForFirstField && g_vi.output.display.ready;
         const auto interval = output.Interval();
@@ -369,14 +355,7 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
                 InvokeViInterrupt(*ctx, retraceValue, [postCb](CpuContext* cpu) { InvokeIndirectCpu(postCb, cpu); });
             }
         }
-        bool nativeCallbacks;
-        {
-            std::lock_guard<std::mutex> lock(g_viMutex);
-            nativeCallbacks = g_vi.preRetraceCallback || g_vi.postRetraceCallback;
-        }
         InvokeViInterrupt(*ctx, kViRetraceQueueAddr, OSWakeupThread_HLE);
-        // without the natives' callbacks, the game's own video driver can be the one that waits
-        if (!nativeCallbacks) HardwareRegisters::Retrace();
     }
 
     // VISetBlack(TRUE) keeps frame submission running but shows only the clear color: GX render work is
@@ -853,11 +832,21 @@ PPC_NATIVE_OVERRIDE_VOID(VISetPostRetraceCallback, VISetPostRetraceCallback_HLE,
 // -----------------------------------------------------------------------------
 // VIGetDTVStatus
 // -----------------------------------------------------------------------------
+// bit 0 is a component cable and bit 1 a japanese console, which selects the system font.
+extern "C" uint16_t VI_HLE_ReadCableStatus()
+{
+    return kGame.RegionLetter() == 'J' ? 2u : 0u;
+}
+
 extern "C" void VIGetDTVStatus_HLE(CpuContext* ctx)
 {
-    ViSetR3(ctx, Memory::Read16(kViDtvStatusAddr) & 1u);
+    ViSetR3(ctx, VI_HLE_ReadCableStatus() & 1u);
 }
 PPC_NATIVE_OVERRIDE_VOID(VIGetDTVStatus, VIGetDTVStatus_HLE, (CpuContext* ctx), (ctx));
+
+// settings for the chip that makes the analog video signal. it always answers.
+extern "C" uint32_t VISendI2CData_HLE(uint32_t, uint32_t, uint32_t) { return 1; }
+PPC_NATIVE_OVERRIDE(__VISendI2CData, VISendI2CData_HLE, uint32_t, (uint32_t device, uint32_t data, uint32_t length), (device, data, length));
 
 // -----------------------------------------------------------------------------
 // VIConfigure & related helpers: translate GXRenderModeObj into guest globals.
@@ -956,16 +945,18 @@ static GxDisplayCopy::Output CurrentViOutput(CpuContext* ctx) {
     return g_vi.output.current;
 }
 
-extern "C" void VIGetNextFrameBuffer_HLE(CpuContext* ctx) {
-    // the mapped getter reads the pointer committed by the retrace handler.
-    ViSetR3(ctx, CurrentViOutput(ctx).frameBuffer);
-}
-PPC_NATIVE_OVERRIDE_VOID(VIGetNextFrameBuffer, VIGetNextFrameBuffer_HLE, (CpuContext* ctx), (ctx));
-
 extern "C" void VIGetCurrentFrameBuffer_HLE(CpuContext* ctx) {
     ViSetR3(ctx, CurrentViOutput(ctx).frameBuffer);
 }
 PPC_NATIVE_OVERRIDE_VOID(VIGetCurrentFrameBuffer, VIGetCurrentFrameBuffer_HLE, (CpuContext* ctx), (ctx));
+
+// the buffer the last flush handed over
+extern "C" void VIGetNextFrameBuffer_HLE(CpuContext* ctx) {
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    EnsureInitializedLocked();
+    ViSetR3(ctx, g_vi.output.flushed.frameBuffer);
+}
+PPC_NATIVE_OVERRIDE_VOID(VIGetNextFrameBuffer, VIGetNextFrameBuffer_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void VIGetTvFormat_HLE(CpuContext* ctx) {
     ViSetR3(ctx, CurrentViOutput(ctx).TvFormat());
@@ -1025,15 +1016,6 @@ extern "C" void VIGetCurrentLine_HLE(CpuContext* ctx)
     ViSetR3(ctx, g_vi.output.current.CurrentLine(elapsed));
 }
 PPC_NATIVE_OVERRIDE_VOID(VIGetCurrentLine, VIGetCurrentLine_HLE, (CpuContext* ctx), (ctx));
-
-ViScan VI_HLE_Scan()
-{
-    std::lock_guard<std::mutex> lock(g_viMutex);
-    const auto& output = g_vi.output.current;
-    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - g_vi.lastRetrace);
-    const uint32_t fieldStart = output.scanMode == VI_INTERLACE && g_vi.secondField ? output.HalfLines() : 0;
-    return {fieldStart + output.CurrentHalfLine(elapsed), output.Pal50() ? 432u : 429u, output.frameBuffer};
-}
 
 extern "C" void VIWaitForRetrace_HLE(CpuContext* ctx)
 {

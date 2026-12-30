@@ -310,3 +310,8 @@ extern "C" void GX__Flush() {
     GXFlush();
 }
 PPC_NATIVE_OVERRIDE_VOID(GXFlush, GX__Flush, (), ());
+
+// both throw away the commands the gpu hasn't run yet, for a gpu that hangs. aurora's never does.
+extern "C" void GX__AbortFrame() {}
+PPC_NATIVE_OVERRIDE_VOID(GXAbortFrame, GX__AbortFrame, (), ());
+PPC_NATIVE_OVERRIDE_VOID(__GXAbort, GX__AbortFrame, (), ());

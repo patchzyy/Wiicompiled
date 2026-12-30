@@ -1,6 +1,5 @@
 #include "memory.h"
 #include "guest_abi/guest_symbols.h"
-#include "hle/hardware_registers.h"
 
 #include <algorithm>
 #include <array>
@@ -631,9 +630,24 @@ void Memory::Reset() {
     ClearPageTable();
 }
 
+namespace {
+// every device is replaced at the function that drives it, so nothing stands behind a register. answering
+// something would hang the game or let it run on with a wrong value.
+[[noreturn]] void ThrowRegisterAccess(uint32_t addr, size_t length, bool write) {
+    std::ostringstream reason;
+    if (MemoryInline::IsGpuFifoAddress(addr)) {
+        reason << "the graphics command pipe can't be read";
+    } else {
+        reason << "hardware register " << (write ? "write" : "read") << ", the function that does this needs a native";
+    }
+    reason << " (function 0x" << std::hex << std::uppercase << RecompMod::CurrentTranslatedExecutionAddress() << ")";
+    throw Memory::AccessViolation(addr, length, reason.str());
+}
+} // namespace
+
 uint8_t MemoryInline::Read8Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
-        return static_cast<uint8_t>(HardwareRegisters::Read(addr, sizeof(uint8_t)));
+        ThrowRegisterAccess(addr, sizeof(uint8_t), false);
     }
     ResolveDeferredReads(addr, sizeof(uint8_t));
     return ReadScalar<uint8_t>(addr);
@@ -641,7 +655,7 @@ uint8_t MemoryInline::Read8Slow(uint32_t addr) {
 
 uint16_t MemoryInline::Read16Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
-        return static_cast<uint16_t>(HardwareRegisters::Read(addr, sizeof(uint16_t)));
+        ThrowRegisterAccess(addr, sizeof(uint16_t), false);
     }
     ResolveDeferredReads(addr, sizeof(uint16_t));
     return ReadScalar<uint16_t>(addr);
@@ -649,7 +663,7 @@ uint16_t MemoryInline::Read16Slow(uint32_t addr) {
 
 uint32_t MemoryInline::Read32Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
-        return HardwareRegisters::Read(addr, sizeof(uint32_t));
+        ThrowRegisterAccess(addr, sizeof(uint32_t), false);
     }
     ResolveDeferredReads(addr, sizeof(uint32_t));
     const uint32_t value = ReadScalar<uint32_t>(addr);
@@ -658,8 +672,7 @@ uint32_t MemoryInline::Read32Slow(uint32_t addr) {
 
 uint64_t MemoryInline::Read64Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
-        const uint64_t high = Read32Slow(addr);
-        return (high << 32) | Read32Slow(addr + 4);
+        ThrowRegisterAccess(addr, sizeof(uint64_t), false);
     }
     ResolveDeferredReads(addr, sizeof(uint64_t));
     return ReadScalar<uint64_t>(addr);
@@ -679,7 +692,7 @@ void MemoryInline::Write8Slow(uint32_t addr, uint8_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        return HardwareRegisters::Write(addr, sizeof(val), val);
+        ThrowRegisterAccess(addr, sizeof(val), true);
     }
     WriteScalar(addr, val);
 }
@@ -695,7 +708,7 @@ void MemoryInline::Write16Slow(uint32_t addr, uint16_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        return HardwareRegisters::Write(addr, sizeof(val), val);
+        ThrowRegisterAccess(addr, sizeof(val), true);
     }
     WriteScalar(addr, val);
 }
@@ -711,7 +724,7 @@ void MemoryInline::Write32Slow(uint32_t addr, uint32_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        return HardwareRegisters::Write(addr, sizeof(val), val);
+        ThrowRegisterAccess(addr, sizeof(val), true);
     }
     WriteScalar(addr, val);
 }

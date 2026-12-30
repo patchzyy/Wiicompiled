@@ -1,7 +1,6 @@
 #include "wiimote_host.h"
 
 #include "controller_button_names.h"
-#include "hle/hollywood_gpio.h"
 #include "input_bindings.h"
 #include "physical_remotes.h"
 #include "remote_client.h"
@@ -51,12 +50,12 @@ RemoteBackend* client = nullptr;
 
 RemoteBackend& Backend() { return client ? *client : PhysicalRemotes(); }
 
-// only the guest thread can read the latched sensor bar power
+// only the guest thread touches the sensor bar power
+constexpr uint32_t kSensorBarPower = 1u << 8;
+uint32_t g_sensorBar = 0;
+
 IrPointer SensorBarPointer(IrPointer pointer) {
-    if (pointer.x < 0) return {};
-    uint32_t gpio = 0;
-    HollywoodGpio_Read32(kHollywoodGpioBOut, gpio);
-    return (gpio & (1u << 8)) ? pointer : IrPointer{};
+    return pointer.x >= 0 && (g_sensorBar & kSensorBarPower) ? pointer : IrPointer{};
 }
 
 IrPointer MousePointer() {
@@ -449,3 +448,15 @@ size_t WaitingRemotes() {
 }
 
 } // namespace Wiimote
+
+extern "C" uint32_t WPAD_HLE_ReadSensorBar() {
+    return Wiimote::HostDetail::g_sensorBar;
+}
+
+extern "C" void WPAD_HLE_WriteSensorBar(uint32_t value) {
+    using namespace Wiimote::HostDetail;
+    if ((g_sensorBar ^ value) & kSensorBarPower) {
+        RT_LOG(RT_TAG_HLE) << "Sensor bar power " << ((value & kSensorBarPower) ? "on" : "off") << std::endl;
+    }
+    g_sensorBar = value;
+}

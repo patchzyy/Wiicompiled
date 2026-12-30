@@ -186,4 +186,18 @@ public class FlatDisplacementCodeGenTests
         Assert.Contains("Memory::Read32(", code, StringComparison.Ordinal);
         Assert.DoesNotContain("Read32D<", code, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void InlinedDeviceHelpersCallTheirNative()
+    {
+        var code = Emit(
+            new IrAssign("r4", IrValue.Imm(0xCC000000)),
+            new IrLoad("r5", new IrAddress("r4", 0x500A), 2),
+            new IrStore(new IrAddress("r4", 0x500A), IrValue.Register("r5"), 2),
+            new IrReturn(null));
+
+        Assert.Contains("DSP_HLE_ReadControl();", code, StringComparison.Ordinal);
+        Assert.Contains("DSP_HLE_WriteControl(", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("Memory", code, StringComparison.Ordinal);
+    }
 }

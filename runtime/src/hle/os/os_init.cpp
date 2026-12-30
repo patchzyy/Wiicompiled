@@ -61,23 +61,6 @@ extern "C" void OSFatal_HLE(CpuContext* ctx) {
 
 REGISTER_NATIVE_FUNCTION_AS(OSFatal, OSFatal_HLE);
 
-// Serial Interface (SI) - GameCube controller ports; stubbed since we don't emulate the MMIO.
-
-// SIInit: skips MMIO setup at 0xCD006434 and controller detection.
-extern "C" void SIInit_HLE()
-{
-    RT_LOG(RT_TAG_OS) << "SIInit_HLE called: skipping MMIO register setup and controller detection" << std::endl;
-}
-
-// SISetSamplingRate: ignored, we don't emulate SI polling timing.
-extern "C" void HLE_SISetSamplingRate(uint32_t msec)
-{
-    RT_LOG(RT_TAG_OS) << "HLE_SISetSamplingRate called: msec=" << msec << ": Stubbed success." << std::endl;
-}
-
-REGISTER_NATIVE_FUNCTION(SIInit, SIInit_HLE);
-PPC_NATIVE_OVERRIDE_VOID(SISetSamplingRate, HLE_SISetSamplingRate, (uint32_t msec), (msec));
-
 // OS____InitMemoryProtection: real version touches MMU/MMIO we don't emulate;
 // no-op and return success so boot doesn't stall.
 extern "C" uint32_t OS____InitMemoryProtection_HLE(uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8)
@@ -88,6 +71,13 @@ extern "C" uint32_t OS____InitMemoryProtection_HLE(uint32_t r3, uint32_t r4, uin
 }
 
 PPC_NATIVE_OVERRIDE(__OSInitMemoryProtection, OS____InitMemoryProtection_HLE, uint32_t, (uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8), (r3, r4, r5, r6, r7, r8));
+
+// a game can guard its own code or data against writes. those checks only find bugs.
+extern "C" void OSProtectRange_HLE(uint32_t, uint32_t, uint32_t, uint32_t) {}
+PPC_NATIVE_OVERRIDE_VOID(OSProtectRange, OSProtectRange_HLE, (uint32_t channel, uint32_t address, uint32_t length, uint32_t control), (channel, address, length, control));
+
+extern "C" uint32_t OSMemory_OnShutdown_HLE(uint32_t, uint32_t) { return 1; }
+PPC_NATIVE_OVERRIDE(OSMemory::OnShutdown, OSMemory_OnShutdown_HLE, uint32_t, (uint32_t final, uint32_t event), (final, event));
 
 // OSGetConsoleType: standard Wii = 0x12, NDEV (expanded MEM2) = 0x10000012;
 // games can use the NDEV result to enable an extra-memory heap path.

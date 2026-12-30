@@ -610,35 +610,13 @@ TEST(GxDisplayCopyTest, RetraceExceptionRestoresTheAmbientContext) {
     EXPECT_EQ(TryGetCpuContext(), &caller);
 }
 
-TEST(GxDisplayCopyTest, BootModeDistinguishesPal60AndTheProgressiveClock) {
-    EXPECT_EQ(GxDisplayCopy::BootMode(VI_PAL, 0x101, 0), VI_TVMODE_PAL_INT);
-    EXPECT_EQ(GxDisplayCopy::BootMode(VI_PAL, 0x105, 0), VI_TVMODE_PAL_DS);
-    EXPECT_EQ(GxDisplayCopy::BootMode(VI_PAL, 0x105, 1), VI_TVMODE(VI_PAL, VI_PROGRESSIVE));
-    EXPECT_EQ(GxDisplayCopy::BootMode(VI_PAL, 0x001, 0), VI_TVMODE_EURGB60_INT);
-    EXPECT_EQ(GxDisplayCopy::BootMode(VI_PAL, 0x005, 1), VI_TVMODE(VI_EURGB60, VI_PROGRESSIVE));
-    EXPECT_EQ(GxDisplayCopy::BootMode(VI_EURGB60, 0x101, 0), VI_TVMODE_EURGB60_INT);
-    EXPECT_EQ(GxDisplayCopy::BootMode(VI_NTSC, 0x205, 0), VI_TVMODE_MPAL_DS);
-    EXPECT_EQ(GxDisplayCopy::BootMode(VI_NTSC, 0x001, 1), VI_TVMODE_NTSC_PROG);
-}
-
-TEST(GxDisplayCopyTest, DisplayControlAndBufferWaitForTheSameField) {
-    GxDisplayCopy state;
-    state.InitMode(VI_TVMODE_PAL_INT);
-    state.Select(kGuestBase);
-    state.Flush();
-    state.Latch(false);
-    state.ConfigureMode(VI_TVMODE(VI_EURGB60, VI_PROGRESSIVE), VI_PAL);
-    state.Select(kGuestBase + 512);
-    state.Flush();
-    state.Latch(true);
-    EXPECT_EQ(state.current.DisplayControl(0x11), 0x111u);
-    EXPECT_EQ(state.current.ClockSelect(0x81), 0x80u);
-    EXPECT_EQ(state.current.frameBuffer, kGuestBase);
-    EXPECT_EQ(state.flushed.frameBuffer, kGuestBase + 512);
-    state.Latch(false);
-    EXPECT_EQ(state.current.DisplayControl(0x111), 0x15u);
-    EXPECT_EQ(state.current.ClockSelect(0x80), 0x81u);
-    EXPECT_EQ(state.current.frameBuffer, kGuestBase + 512);
+TEST(GxDisplayCopyTest, BootModeFollowsTheConsoleFormatAndPal60Setting) {
+    EXPECT_EQ(GxDisplayCopy::BootMode(VI_NTSC, false), VI_TVMODE_NTSC_INT);
+    EXPECT_EQ(GxDisplayCopy::BootMode(VI_NTSC, true), VI_TVMODE_NTSC_INT);
+    EXPECT_EQ(GxDisplayCopy::BootMode(VI_PAL, false), VI_TVMODE_PAL_INT);
+    EXPECT_EQ(GxDisplayCopy::BootMode(VI_PAL, true), VI_TVMODE_EURGB60_INT);
+    EXPECT_EQ(GxDisplayCopy::BootMode(VI_EURGB60, false), VI_TVMODE_EURGB60_INT);
+    EXPECT_EQ(GxDisplayCopy::BootMode(0xFFFFFFFFu, false), VI_TVMODE_NTSC_INT);
 }
 
 TEST(GxDisplayCopyTest, BootFormatAndConfiguredScanModeLatchTogether) {
@@ -701,7 +679,6 @@ TEST(GxDisplayCopyTest, NtscAndMpalUseTheBootSignalAndDebugFormatsReportTheirFam
     state.ConfigureMode(VI_TVMODE(8, VI_PROGRESSIVE), VI_NTSC);
     EXPECT_EQ(mode.TvFormat(), VI_NTSC);
     EXPECT_EQ(mode.ScanMode(), VI_NON_INTERLACE);
-    EXPECT_EQ(mode.ClockSelect(1), 0u);
 }
 
 TEST(GxDisplayCopyTest, LineCounterUsesTheScanModeAndWrapsAtRetrace) {

@@ -2,6 +2,7 @@
 // Synchronous IOS functions are now in hle/storage/ which provides proper
 // NAND filesystem redirection to Dolphin's Wii directory.
 
+#include "guest_function_imports.h"
 #include "hle_stubs.h"
 #include "hle/bluetooth_hle.h"
 #include "hle/net/network.h"
@@ -115,6 +116,14 @@ extern "C" void IOS_IoctlAsync_HLE(CpuContext* ctx)
     const int32_t result = NAND_IOS_Ioctl_HLE(fd, cmd, inBuf, inLen, outBuf, outLen);
     CompleteAsync(ctx, callback, result, callbackArg);
 }
+// ios services are all native, so there are no messages to set up. other libraries still allocate from the
+// memory range that belongs to them.
+extern "C" void IPCCltInit_HLE(CpuContext* ctx) {
+    GUEST_FUNC(IPCInit)(ctx);
+    ctx->gpr[3] = 0;
+}
+PPC_NATIVE_OVERRIDE_VOID(IPCCltInit, IPCCltInit_HLE, (CpuContext* ctx), (ctx));
+
 PPC_NATIVE_OVERRIDE_VOID(IOS_IoctlAsync, IOS_IoctlAsync_HLE, (CpuContext* ctx), (ctx));
 
 // IOS_OpenAsync

@@ -16,7 +16,8 @@ public static class SdkMatcher
     {
         var rels = modules ?? [];
         var layout = new SignatureLayout(dol, rels);
-        var index = signatures.ToLookup(s => (s.Length, s.Hash));
+        var catalog = signatures.ToArray();
+        var index = catalog.ToLookup(s => (s.Length, s.Hash));
         var lengths = index.Select(group => group.Key.Length).Distinct().Order().ToArray();
         var sections = SdkSignature.CodeSections(dol, rels);
         Func<uint, bool> isCode = address => (address & 3) == 0 && sections.Any(s =>
@@ -127,8 +128,79 @@ public static class SdkMatcher
 
         foreach (var symbol in Resolve(candidates, Unambiguous(contextual)))
             symbols.TryAdd(symbol.Address, symbol.Name);
+        // a new name can identify the functions around it
+        var functions = ReadFunctions(sections, starts, layout, isCode);
+        while (MatchBehaviour(functions, catalog, symbols) is { Count: > 0 } found)
+            foreach (var symbol in found) symbols.Add(symbol.Address, symbol.Name);
         return starts.Concat(pointers).Concat(symbols.Keys).Distinct().Order()
             .Select(address => $"{address:x8} {symbols.GetValueOrDefault(address) ?? $"0x{address:x8}"}");
+    }
+
+    private sealed record Function(uint Address, string? Registers, uint[] Calls);
+
+    private static List<Function> ReadFunctions(IReadOnlyList<DolSection> sections, HashSet<uint> starts,
+        SignatureLayout layout, Func<uint, bool> isCode)
+    {
+        var functions = new List<Function>();
+        foreach (var section in sections)
+        {
+            var words = SignatureCode.Words(section.Data.Span);
+            var end = words.Length;
+            for (var i = words.Length - 1; i >= 0; i--)
+            {
+                var pc = section.VirtualAddress + (uint)i * 4;
+                if (!starts.Contains(pc)) continue;
+                var code = new SignatureCode(words.AsSpan(i, end - i), pc, layout);
+                var limit = section.VirtualAddress + (uint)end * 4;
+                functions.Add(new Function(pc, code.Registers, code.References.OrderBy(pair => pair.Key).Select(pair => pair.Value)
+                    .Where(target => isCode(target) && (target < pc || target >= limit)).ToArray()));
+                end = i;
+            }
+        }
+        return functions;
+    }
+
+    // another sdk release can compile a function differently. it still uses the same hardware registers and
+    // calls the same functions in the same order. anything that fits twice stays unnamed.
+    private static HashSet<Symbol> MatchBehaviour(IReadOnlyList<Function> functions,
+        IReadOnlyList<SdkSignature> signatures, IReadOnlyDictionary<uint, string> known)
+    {
+        const int enoughCalls = 4;
+        const int enoughRareCalls = 2;
+        const int commonCallers = 40;
+        // nearly everything saves registers and locks interrupts, so calling those says little
+        var common = functions.SelectMany(f => f.Calls.Distinct()).GroupBy(call => call)
+            .Where(group => group.Count() > commonCallers).Select(group => group.Key).ToHashSet();
+        var addresses = known.ToLookup(pair => pair.Value, pair => pair.Key);
+        var byRegisters = functions.Where(f => f.Registers != null).ToLookup(f => f.Registers);
+        var byCalls = functions.Where(f => f.Calls.Length >= enoughCalls).ToLookup(f => f.Calls.Length);
+        var matches = new HashSet<Symbol>();
+        foreach (var signature in signatures)
+        {
+            if (signature.Registers != null && byRegisters[signature.Registers].ToArray() is [var driver])
+            {
+                var expected = signature.Calls.Values.Where(addresses.Contains).ToArray();
+                // small getters can share one register. a call has to back that up
+                if (expected.All(call => addresses[call].Any(driver.Calls.Contains)) &&
+                    (expected.Length != 0 || signature.Registers.Contains(' ')))
+                    matches.Add(new Symbol(signature.Name, driver.Address));
+            }
+
+            var calls = signature.Calls.OrderBy(pair => pair.Key).Select(pair => pair.Value).ToArray();
+            foreach (var function in byCalls[calls.Length])
+            {
+                var pairs = calls.Zip(function.Calls, (name, address) => new Symbol(name, address)).ToArray();
+                bool IsKnown(Symbol call) => known.TryGetValue(call.Address, out var name) && name == call.Name;
+                var agreed = pairs.Where(IsKnown).Distinct().ToArray();
+                if (agreed.Length < enoughCalls || agreed.Count(call => !common.Contains(call.Address)) < enoughRareCalls ||
+                    pairs.Any(call => !IsKnown(call) && (known.ContainsKey(call.Address) || addresses.Contains(call.Name)))) continue;
+                matches.Add(new Symbol(signature.Name, function.Address));
+                matches.UnionWith(pairs);
+            }
+        }
+        matches = Unambiguous(matches);
+        matches.RemoveWhere(match => known.ContainsKey(match.Address) || addresses.Contains(match.Name));
+        return matches;
     }
 
     // the sdk rebases eight tables and three entry points on the object in r3.

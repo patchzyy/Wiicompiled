@@ -1,7 +1,5 @@
 #include "memory.h"
 #include "guest_flat_memory.h"
-#include "hle/hardware_registers.h"
-#include "host_access.h"
 #include "isa/ppc_isa_float.h"
 #include "isa/ppc_isa_fpenv.h"
 #include "isa/ppc_isa_quantized.h"
@@ -12,7 +10,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
-#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -24,7 +21,7 @@ std::atomic<bool> g_executableWriteGuardEnabled{false};
 std::atomic<uint8_t> g_executableWriteGuardPages[kExecutableWriteGuardPageCount]{};
 std::atomic<uint8_t> g_executableWriteGuardCoarsePages[kExecutableWriteGuardCoarsePageCount]{};
 std::atomic<uint8_t> g_executableWriteGuardMidPages[kExecutableWriteGuardMidPageCount]{};
-uint32_t CurrentTranslatedExecutionAddress() noexcept { return 0; }
+uint32_t CurrentTranslatedExecutionAddress() noexcept { return 0x80012340u; }
 bool HandleExecutableWrite(uint32_t, size_t, uint64_t) { return false; }
 }
 
@@ -32,16 +29,6 @@ void SystemBridge::DumpCpuState(const CpuContext*) {}
 void ShowRuntimeFatalPopup(std::string_view, std::string_view) noexcept { std::abort(); }
 const char* MissingGuestSymbolName(uint32_t) { return nullptr; }
 
-static std::map<uint32_t, uint8_t> registerBytes;
-uint32_t HardwareRegisters::Read(uint32_t address, uint32_t size) {
-    uint32_t value = 0;
-    for (uint32_t i = 0; i < size; ++i) value = (value << 8) | registerBytes[address + i];
-    return value;
-}
-void HardwareRegisters::Write(uint32_t address, uint32_t size, uint32_t value) {
-    for (uint32_t i = 0; i < size; ++i)
-        registerBytes[address + i] = static_cast<uint8_t>(value >> ((size - 1 - i) * 8));
-}
 static std::vector<uint32_t>* fifoFloats;
 extern "C" void GX_HLE_FIFO_WriteFloat(float value) {
     if (!fifoFloats) std::abort();
@@ -854,10 +841,7 @@ void OldPsqStorePairFloatStack(uint32_t address, double value) {
 struct WriteOutcome {
     bool threw = false;
     std::array<int, 24> bytes{};  // -1 marks an unmapped byte
-    std::map<uint32_t, uint8_t> registers;
-    bool operator==(const WriteOutcome& other) const {
-        return threw == other.threw && bytes == other.bytes && registers == other.registers;
-    }
+    bool operator==(const WriteOutcome& other) const { return threw == other.threw && bytes == other.bytes; }
 };
 
 template <typename Write>
@@ -867,13 +851,11 @@ WriteOutcome RunWrite(uint32_t address, Write write) {
     for (uint32_t i = 0; i < outcome.bytes.size(); ++i) {
         if (Memory::Contains(first + i, 1)) *Memory::GetPointer(first + i, 1) = 0x5A;
     }
-    registerBytes.clear();
     try {
         write();
     } catch (const Memory::AccessViolation&) {
         outcome.threw = true;
     }
-    outcome.registers = registerBytes;
     for (uint32_t i = 0; i < outcome.bytes.size(); ++i)
         outcome.bytes[i] = Memory::Contains(first + i, 1) ? *Memory::GetPointer(first + i, 1) : -1;
     return outcome;
@@ -1093,151 +1075,35 @@ void CheckDisplacementRoundTrip(uint32_t base, uint32_t seed) {
             "FlatWriteAfterReadFloat32D/KnownSingleD wrote the wrong bytes");
 }
 
-void TestHardwareRegisterLanes() {
+// nothing answers for a register, so the report has to say where to put the native.
+template <typename Access>
+void RequireRegisterReport(uint32_t address, size_t length, const char* kind, Access access) {
+    try {
+        access();
+    } catch (const Memory::AccessViolation& error) {
+        const std::string text = error.what();
+        Require(error.address() == address && error.length() == length && text.find(kind) != std::string::npos &&
+                    text.find("80012340") != std::string::npos,
+                "register report lacks the address, size, direction or function");
+        return;
+    }
+    throw std::runtime_error("a hardware register answered");
+}
+
+void TestHardwareRegistersReport() {
     constexpr uint32_t base = 0xCD0000C0u;
-    constexpr uint32_t doubleword = 0xCC002000u;
-    MemoryInline::FlatWrite32(base, 0x12345678u);
-    Require(Memory::Read8(base) == 0x12 && Memory::Read8(base + 1) == 0x34 &&
-                Memory::Read8(base + 2) == 0x56 && Memory::Read8(base + 3) == 0x78,
-            "hardware byte order");
-    MemoryInline::FlatWrite8D<1>(base, 0xAB);
-    MemoryInline::FlatWrite8(base + 3, 0xCD);
-    Require(Memory::Read16(base) == 0x12AB && Memory::Read16(base + 2) == 0x56CD,
-            "hardware byte writes changed adjacent bytes");
-    MemoryInline::FlatWrite16D<2>(base, 0xFEDC);
-    Require(Memory::Read32(base) == 0x12ABFEDCu, "hardware halfword write changed adjacent bytes");
-
-    MemoryInline::FlatWriteFloat32(base, 1.0 + 0x1.8p-24);
-    Require(Memory::Read32(base) == 0x3F800000u, "hardware stfs did not use guest narrowing");
-    Memory::Write32(base, 0xFFC12345u);
-    Require(PpcBitCastToU32Inline(Memory::ReadFloat32(base)) == 0xFFC12345u,
-            "hardware float read changed the register bits");
-
-    Memory::WriteFloat64(doubleword, PpcBitCastToDoubleInline(0xFFF8123456789ABCull));
-    Require(Memory::Read32(doubleword) == 0xFFF81234u && Memory::Read32(doubleword + 4) == 0x56789ABCu &&
-                Memory::Read64(doubleword) == 0xFFF8123456789ABCull,
-            "hardware doubleword did not address consecutive registers in guest order");
-}
-
-struct HostRun {
-    HostAccess::Registers cpu{};
-    uint64_t stored = 0;
-    unsigned loadSize = 0;
-    unsigned storeSize = 0;
-    bool finished = false;
-};
-
-// every register starts out as 0x1111111111111111 times its number, and memory reads as `memory`.
-template <size_t N>
-HostRun RunHost(const uint8_t (&code)[N], uint64_t fault, uint64_t memory) {
-    HostRun run;
-    for (uint64_t i = 0; i < 16; ++i) run.cpu.gpr[i] = i * 0x1111111111111111ull;
-    run.cpu.pc = reinterpret_cast<uint64_t>(code);
-    run.finished = HostAccess::Complete(
-        run.cpu, fault,
-        [&](unsigned size) { run.loadSize = size; return HostAccess::Low(memory, size); },
-        [&](unsigned size, uint64_t value) { run.storeSize = size; run.stored = value; });
-    Require(run.cpu.pc == reinterpret_cast<uint64_t>(code) + (run.finished ? N : 0),
-            "host decoder did not stop at the end of the instruction");
-    return run;
-}
-
-void TestHostAccess() {
-    constexpr uint64_t one = 0x1111111111111111ull;
-    constexpr uint32_t carry = 1, zero = 0x40, sign = 0x80, overflow = 0x800;
-    {
-        const uint8_t code[] = {0x8B, 0x04, 0x11}; // mov eax, [rcx+rdx]
-        const auto run = RunHost(code, 3 * one, 0xFFFFFFFF89ABCDEFull);
-        Require(run.finished && run.loadSize == 4 && run.cpu.gpr[0] == 0x89ABCDEFull, "mov r32, m");
-        Require(!RunHost(code, 3 * one + 1, 0).finished, "an access to another address was accepted");
+    for (uint32_t address : {0xCC003000u, base, 0xCD8000C0u}) {
+        RequireRegisterReport(address, 1, "read", [&] { Memory::Read8(address); });
+        RequireRegisterReport(address, 2, "read", [&] { Memory::Read16(address); });
+        RequireRegisterReport(address, 4, "read", [&] { Memory::Read32(address); });
+        RequireRegisterReport(address, 8, "read", [&] { Memory::Read64(address); });
     }
-    {
-        const uint8_t code[] = {0x66, 0x42, 0x8B, 0x5C, 0xA1, 0xFE}; // mov bx, [rcx+r12*4-2]
-        const auto run = RunHost(code, one + 12 * one * 4 - 2, 0xBEEF);
-        Require(run.finished && run.loadSize == 2 && run.cpu.gpr[3] == ((3 * one & ~0xFFFFull) | 0xBEEF), "mov r16, m");
-    }
-    {
-        const uint8_t code[] = {0x8A, 0xA1, 0x00, 0x01, 0x00, 0x00}; // mov ah, [rcx+0x100]
-        const auto run = RunHost(code, one + 0x100, 0x5A);
-        Require(run.finished && run.loadSize == 1 && run.cpu.gpr[0] == 0x5A00, "mov r8 high, m");
-    }
-    {
-        const uint8_t code[] = {0x40, 0x88, 0x31}; // mov [rcx], sil
-        const auto run = RunHost(code, one, 0);
-        Require(run.finished && run.storeSize == 1 && run.stored == 0x66, "mov m, r8 with rex");
-    }
-    {
-        const uint8_t code[] = {0x4D, 0x89, 0x4D, 0x00}; // mov [r13], r9
-        const auto run = RunHost(code, 13 * one, 0);
-        Require(run.finished && run.storeSize == 8 && run.stored == 9 * one, "mov m, r64");
-    }
-    {
-        const uint8_t code[] = {0x66, 0xC7, 0x01, 0x34, 0x12}; // mov word [rcx], 0x1234
-        const auto run = RunHost(code, one, 0);
-        Require(run.finished && run.storeSize == 2 && run.stored == 0x1234, "mov m16, imm");
-    }
-    {
-        const uint8_t code[] = {0x0F, 0xB7, 0x01}; // movzx eax, word [rcx]
-        Require(RunHost(code, one, 0x8001).cpu.gpr[0] == 0x8001, "movzx");
-    }
-    {
-        const uint8_t code[] = {0x48, 0x0F, 0xBE, 0x01}; // movsx rax, byte [rcx]
-        Require(RunHost(code, one, 0x80).cpu.gpr[0] == 0xFFFFFFFFFFFFFF80ull, "movsx");
-    }
-    {
-        const uint8_t code[] = {0x0F, 0x38, 0xF0, 0x01}; // movbe eax, [rcx]
-        Require(RunHost(code, one, 0x11223344).cpu.gpr[0] == 0x44332211, "movbe r, m");
-        const uint8_t store[] = {0x66, 0x0F, 0x38, 0xF1, 0x11}; // movbe [rcx], dx
-        const auto run = RunHost(store, one, 0);
-        Require(run.finished && run.storeSize == 2 && run.stored == 0x2222, "movbe m, r");
-    }
-    {
-        const uint8_t code[] = {0xF7, 0x01, 0x00, 0x00, 0x00, 0x80}; // test dword [rcx], 0x80000000
-        Require((RunHost(code, one, 0x80000000).cpu.flags & (zero | sign)) == sign, "test m, imm set");
-        Require((RunHost(code, one, 0x7FFFFFFF).cpu.flags & (zero | sign)) == zero, "test m, imm clear");
-    }
-    {
-        const uint8_t code[] = {0x83, 0x39, 0xFF}; // cmp dword [rcx], -1
-        Require((RunHost(code, one, 0xFFFFFFFF).cpu.flags & (zero | carry)) == zero, "cmp m, imm equal");
-        Require((RunHost(code, one, 1).cpu.flags & (zero | carry)) == carry, "cmp m, imm below");
-    }
-    {
-        const uint8_t code[] = {0x03, 0x11}; // add edx, [rcx]
-        const auto run = RunHost(code, one, 0x5DDDDDDE);
-        Require(run.cpu.gpr[2] == 0x80000000ull && (run.cpu.flags & (carry | sign | overflow)) == (sign | overflow),
-                "add r, m");
-    }
-    {
-        const uint8_t pcRelative[] = {0x8B, 0x05, 0, 0, 0, 0};
-        const uint8_t vector[] = {0x0F, 0x10, 0x01}; // movups xmm0, [rcx]
-        Require(!RunHost(pcRelative, 0, 0).finished && !RunHost(vector, one, 0).finished,
-                "an instruction that can't be finished was accepted");
-    }
-}
-
-// the windows handler comes with the mapping. posix hosts install theirs in main.cpp.
-void TestRegisterFaults() {
-#if defined(_WIN32) && defined(__x86_64__)
-    volatile uint32_t pointer = 0xCD0000C0u;
-    Memory::Write32(pointer, 0x12345679u);
-    Memory::Write32(pointer + 4, 0x89ABCDEFu);
-    Require(MemoryInline::FlatRead32(pointer) == 0x12345679u, "a trapped word read");
-    Require(MemoryInline::FlatRead16(pointer + 2) == 0x5679u, "a trapped halfword read");
-    Require(MemoryInline::FlatRead8(pointer + 1) == 0x34u, "a trapped byte read");
-    bool set = false;
-    if (MemoryInline::FlatRead32(pointer) & 1u) set = true;
-    Require(set, "a trapped status poll");
-
-    const uint32_t address = pointer;
-    const uint32_t before = MemoryInline::FlatRead32(address);
-    MemoryInline::FlatReadWitness(before);
-    MemoryInline::FlatWriteAfterRead32(address, before | 0x80000000u);
-    Require(Memory::Read32(address) == 0x92345679u, "a trapped word store lost its value");
-    MemoryInline::FlatWriteAfterRead16(address, 0xBEEFu);
-    MemoryInline::FlatWriteAfterRead8(address + 3, 0x42u);
-    Require(Memory::Read32(address) == 0xBEEF5642u && Memory::Read32(address + 4) == 0x89ABCDEFu,
-            "a trapped partial store changed other bytes");
-#endif
+    RequireRegisterReport(base, 4, "read", [] { Memory::ReadFloat32(base); });
+    RequireRegisterReport(base + 1, 1, "write", [] { MemoryInline::FlatWrite8D<1>(base, 0xAB); });
+    RequireRegisterReport(base + 2, 2, "write", [] { MemoryInline::FlatWrite16D<2>(base, 0xFEDC); });
+    RequireRegisterReport(base, 4, "write", [] { MemoryInline::FlatWrite32(base, 1); });
+    RequireRegisterReport(base, 4, "write", [] { MemoryInline::FlatWriteFloat32(base, 1.0); });
+    RequireRegisterReport(base, 4, "write", [] { Memory::WriteFloat64(base, 1.0); });
 }
 
 void TestGatherPage() {
@@ -1252,19 +1118,25 @@ void TestGatherPage() {
     Require(fifoWords == std::vector<uint32_t>{0x7FF81234u, 0x56789ABCu, 0x11223344u, 0x80000000u, 0u},
             "gather page lost or reordered store bits");
 
-    registerBytes.clear();
-    Memory::Write64(fifo + 0xFFC, 0xAABBCCDD11223344ull);
-    Require(fifoWords.size() == 6 && fifoWords.back() == 0xAABBCCDDu && registerBytes.size() == 4 &&
-                Memory::Read32(fifo + 0x1000) == 0x11223344u,
+    bool blocked = false;
+    try {
+        Memory::Write64(fifo + 0xFFC, 0xAABBCCDD11223344ull);
+    } catch (const Memory::AccessViolation& error) {
+        blocked = error.address() == fifo + 0x1000 && error.length() == 4;
+    }
+    Require(blocked && fifoWords.size() == 6 && fifoWords.back() == 0xAABBCCDDu,
             "gather page accepted a word beyond its end");
 
     constexpr std::array<uint8_t, 3> prefix{0x12, 0x34, 0x56};
     for (uint32_t count : {1u, 2u, 3u}) {
+        blocked = false;
         fifoBytes.clear();
-        registerBytes.clear();
-        Memory::Write32(fifo + 0x1000 - count, 0x12345678u);
-        Require(registerBytes.size() == 4 - count && registerBytes.begin()->first == fifo + 0x1000 &&
-                    fifoWords.size() == 6 && fifoBytes.size() == count &&
+        try {
+            Memory::Write32(fifo + 0x1000 - count, 0x12345678u);
+        } catch (const Memory::AccessViolation& error) {
+            blocked = error.address() == fifo + 0x1000;
+        }
+        Require(blocked && fifoWords.size() == 6 && fifoBytes.size() == count &&
                     std::memcmp(fifoBytes.data(), prefix.data(), count) == 0,
                 "unaligned write crossed the gather page");
     }
@@ -1477,9 +1349,7 @@ int main(int argc, char** argv) {
             TestSplitStores();
             TestFlatWriteAfterRead();
             TestNativeSingleStores();
-            TestHardwareRegisterLanes();
-            TestHostAccess();
-            TestRegisterFaults();
+            TestHardwareRegistersReport();
             TestGatherPage();
             TestDisplacementForms();
         }

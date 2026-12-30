@@ -183,11 +183,6 @@ public:
         return m_mailbox.Read();
     }
 
-    uint32_t PeekMailFromDSP() const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return m_mailbox.Peek();
-    }
-
 private:
     // What DispatchCommandList has to know about a command list before it is
     // allowed to leave the guest thread.
@@ -1660,12 +1655,6 @@ uint32_t ReadMailFromDSP() {
     return native ? native->ReadMail() : Instance().ReadMailFromDSP();
 }
 
-uint32_t PeekMailFromDSP() {
-    CheckMailFromDSP();
-    NativeDsp* native = Native();
-    return native ? native->PeekMail() : Instance().PeekMailFromDSP();
-}
-
 uint32_t AssertTask(uint32_t taskPtr) {
     // the sole active task already resumes on its next yield.
     return taskPtr == g_axTaskPtr ? taskPtr : 0;
@@ -1709,55 +1698,35 @@ void ServiceDeferredCallbacks() {
 
 namespace {
 
-enum DspRegister : uint32_t {
-    kToDspHigh = 0x0, kToDspLow = 0x2, kFromDspHigh = 0x4, kFromDspLow = 0x6, kDspControl = 0xa
+enum DspControlBit : uint16_t {
+    kReset = 0x1, kAssertInt = 0x2, kHaltDsp = 0x4, kAiInterrupt = 0x8, kAramInterrupt = 0x20, kDspInterrupt = 0x80
 };
-enum DspControlBit : uint16_t { kReset = 0x1, kAssertInt = 0x2, kHaltDsp = 0x4, kDspInterrupt = 0x80 };
 
-uint32_t g_mailToDsp = 0;
 uint16_t g_dspControl = 0;
 
 } // namespace
 
-uint16_t ReadRegister(uint32_t offset) {
-    switch (offset) {
-    case kToDspHigh: return static_cast<uint16_t>(CheckMailToDSP() << 15 | (g_mailToDsp >> 16 & 0x7fffu));
-    case kToDspLow: return static_cast<uint16_t>(g_mailToDsp);
-    case kFromDspHigh: return static_cast<uint16_t>(PeekMailFromDSP() >> 16);
-    case kFromDspLow: return static_cast<uint16_t>(ReadMailFromDSP());
-    case kDspControl: {
-        NativeDsp* native = Native();
-        if (!native) return g_dspControl;
-        if (native->InterruptRequested()) native->Run(kDspPollBudget);
-        return static_cast<uint16_t>(g_dspControl | (native->InterruptRequested() ? kAssertInt : 0) |
-                                     (native->Halted() ? kHaltDsp : 0) | (native->InterruptPending() ? kDspInterrupt : 0));
-    }
-    default: return 0;
-    }
+uint16_t ReadControl() {
+    NativeDsp* native = Native();
+    if (!native) return g_dspControl;
+    if (native->InterruptRequested()) native->Run(kDspPollBudget);
+    return static_cast<uint16_t>(g_dspControl | (native->InterruptRequested() ? kAssertInt : 0) |
+                                 (native->Halted() ? kHaltDsp : 0) | (native->InterruptPending() ? kDspInterrupt : 0));
 }
 
-void WriteRegister(uint32_t offset, uint16_t value) {
-    switch (offset) {
-    case kToDspHigh: g_mailToDsp = uint32_t{value} << 16 | (g_mailToDsp & 0xffffu); break;
-    case kToDspLow:
-        // the low half publishes the mail.
-        g_mailToDsp = (g_mailToDsp & 0xffff0000u) | value;
-        SendMailToDSP(g_mailToDsp);
-        break;
-    case kDspControl:
-        g_dspControl = value & ~(kReset | kAssertInt | kHaltDsp | kDspInterrupt);
-        // leaving reset starts the boot rom. DSPInit still has to install its handler after that.
-        if ((value & kReset) || (!g_dspStarted && !(value & kHaltDsp))) {
-            const bool initialized = g_dspInitialized;
-            Init();
-            g_dspInitialized = initialized;
-        }
-        if (NativeDsp* native = Native()) {
-            if (value & kDspInterrupt) native->AcknowledgeInterrupt();
-            if (value & kAssertInt) native->AssertInterrupt();
-            native->SetHalted(value & kHaltDsp);
-        }
-        break;
+void WriteControl(uint16_t value) {
+    // writing an interrupt's bit acknowledges it
+    g_dspControl = value & ~(kReset | kAssertInt | kHaltDsp | kAiInterrupt | kAramInterrupt | kDspInterrupt);
+    // leaving reset starts the boot rom. DSPInit still has to install its handler after that.
+    if ((value & kReset) || (!g_dspStarted && !(value & kHaltDsp))) {
+        const bool initialized = g_dspInitialized;
+        Init();
+        g_dspInitialized = initialized;
+    }
+    if (NativeDsp* native = Native()) {
+        if (value & kDspInterrupt) native->AcknowledgeInterrupt();
+        if (value & kAssertInt) native->AssertInterrupt();
+        native->SetHalted(value & kHaltDsp);
     }
 }
 

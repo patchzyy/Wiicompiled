@@ -521,6 +521,145 @@ public sealed class NewGameTests
         Assert.Equal("second", result.NameOf(0x80020038));
     }
 
+    private static readonly uint[] Prologue = [0x3C208001, 0x3C408002, 0x3DA08003];
+
+    // calls to targets, given as words from the start of the function they are in
+    private static DolFile Functions(params uint[][] functions)
+    {
+        var words = new List<uint>(Prologue);
+        var starts = new List<int>();
+        var at = Prologue.Length + functions.Length + 1;
+        foreach (var function in functions)
+        {
+            starts.Add(at);
+            at += function.Length;
+        }
+        foreach (var start in starts) words.Add(Branch(words.Count, start));
+        words.Add(0x4E800020);
+        // a call is written as the number of the function it goes to
+        foreach (var function in functions)
+            foreach (var word in function)
+                words.Add(word < (uint)functions.Length ? Branch(words.Count, starts[(int)word]) : word);
+        return SyntheticDolFactory.Create(0x80004000, sections: [SyntheticDolFactory.Text(0, 0x80004000, words.ToArray())]);
+
+        static uint Branch(int from, int to) => 0x48000001u | (uint)((to - from) * 4) & 0x03FFFFFC;
+    }
+
+    private static uint AddressOf(uint[][] functions, int index) =>
+        0x80004000u + 4 * (uint)(Prologue.Length + functions.Length + 1 + functions.Take(index).Sum(f => f.Length));
+
+    private static FunctionMap MatchFunctions(uint[][] source, string[] names, uint[][] target)
+    {
+        var map = FunctionMap.Parse(names.Select((name, i) => $"{AddressOf(source, i):x8} {name}"), "source");
+        var signatures = SdkSignature.Generate(Functions(source), map, names.Where(name => !name.StartsWith("other")), []);
+        return FunctionMap.Parse(SdkMatcher.CreateMap(Functions(target), signatures), "target");
+    }
+
+    private static uint[] Leaf(uint value) =>
+        [0x38600000 + value, 0x38800002, 0x38A00003, 0x38C00004, 0x38E00005, 0x4E800020];
+
+    // reads and writes two registers of one device. the second build uses another base register
+    private static readonly uint[] Driver = [0x3C60CD00, 0x80036814, 0x90036800, 0x4E800020];
+    private static readonly uint[] DriverRebuilt = [0x3C80CD00, 0x38000001, 0x80046814, 0x90046800, 0x4E800020];
+
+    [Fact]
+    public void RegistersIdentifyADriverThatWasCompiledDifferently()
+    {
+        uint[][] target = [Leaf(1), DriverRebuilt];
+        var result = MatchFunctions([Driver, Leaf(9)], ["driver", "other"], target);
+        Assert.Equal("driver", result.NameOf(AddressOf(target, 1)));
+
+        // the same registers in two functions prove nothing
+        result = MatchFunctions([Driver, Leaf(9)], ["driver", "other"], [DriverRebuilt, [0x38000001, .. DriverRebuilt]]);
+        Assert.Empty(result.AddressesOf("driver"));
+        result = MatchFunctions([Driver, [0x38000001, .. Driver]], ["driver", "other"], target);
+        Assert.Empty(result.AddressesOf("driver"));
+
+        // a write where the driver reads
+        result = MatchFunctions([Driver, Leaf(9)], ["driver", "other"], [[0x3C80CD00, 0x38000001, 0x90046814, 0x90046800, 0x4E800020]]);
+        Assert.Empty(result.AddressesOf("driver"));
+    }
+
+    [Fact]
+    public void RegistersDoNotOverrideAMissingCall()
+    {
+        uint[] caller = [0x3C60CD00, 0x80036814, 1, 0x4E800020];
+        string[] names = ["driver", "helper"];
+        uint[][] same = [[0x38000001, .. caller], Leaf(1)];
+        Assert.Equal("driver", MatchFunctions([caller, Leaf(1)], names, same).NameOf(AddressOf(same, 0)));
+        uint[][] without = [[0x38000001, 0x3C60CD00, 0x80036814, 0x4E800020], Leaf(1)];
+        var result = MatchFunctions([caller, Leaf(1)], names, without);
+        Assert.Equal("helper", result.NameOf(AddressOf(without, 1)));
+        Assert.Empty(result.AddressesOf("driver"));
+    }
+
+    [Fact]
+    public void CallsInTheSameOrderIdentifyACallerAndItsCallees()
+    {
+        string[] names = ["caller", "a", "b", "c", "d", "e"];
+        uint[] caller = [1, 2, 3, 4, 5, 0x4E800020];
+        uint[] rebuilt = [0x38000001, 1, 2, 3, 0x38000001, 4, 5, 0x4E800020];
+        uint[] changed = [0x38000001, .. Leaf(5)];
+        uint[][] source = [caller, Leaf(1), Leaf(2), Leaf(3), Leaf(4), Leaf(5)];
+
+        uint[][] target = [rebuilt, Leaf(1), Leaf(2), Leaf(3), Leaf(4), changed];
+        var result = MatchFunctions(source, names, target);
+        Assert.Equal("caller", result.NameOf(AddressOf(target, 0)));
+        Assert.Equal("e", result.NameOf(AddressOf(target, 5)));
+
+        uint[][] reordered = [[0x38000001, 2, 1, 3, 4, 5, 0x4E800020], .. target[1..]];
+        Assert.Empty(MatchFunctions(source, names, reordered).AddressesOf("caller"));
+        uint[][] twice = [.. target, rebuilt];
+        Assert.Empty(MatchFunctions(source, names, twice).AddressesOf("caller"));
+        // three known callees are too few
+        uint[][] unknown = [rebuilt, Leaf(1), Leaf(2), Leaf(3), [0x38000001, .. Leaf(4)], changed];
+        Assert.Empty(MatchFunctions(source, names, unknown).AddressesOf("caller"));
+    }
+
+    [Fact]
+    public void OneRegisterNeedsACallToBackItUp()
+    {
+        uint[] length = [0x3C60CC00, 0xA0635036, 0x5463043E, 0x4E800020];
+        uint[] enabled = [0x3C60CC00, 0xA0635036, 0x54638FFE, 0x4E800020];
+        Assert.Empty(MatchFunctions([length, Leaf(1)], ["length", "other"], [enabled, Leaf(1)]).AddressesOf("length"));
+        uint[][] target = [[.. enabled[..3], 1, 0x4E800020], Leaf(1)];
+        Assert.Equal("length", MatchFunctions([[.. length[..3], 1, 0x4E800020], Leaf(1)], ["length", "helper"], target)
+            .NameOf(AddressOf(target, 0)));
+    }
+
+    [Fact]
+    public void HelpersThatEverythingCallsDoNotIdentifyACaller()
+    {
+        string[] names = ["caller", "save", "disable", "restore", "rest", "a", "b"];
+        uint[] caller = [1, 2, 5, 6, 3, 4, 0x4E800020];
+        uint[][] helpers = [Leaf(1), Leaf(2), Leaf(3), Leaf(4)];
+        uint[][] target = [[0x38000001, .. caller], .. helpers, Leaf(15), Leaf(16)];
+        var users = Enumerable.Range(0, 41).Select(i => new uint[] { 0x38000100 + (uint)i, 1, 2, 3, 4, 0x4E800020 });
+        uint[][] source = [caller, .. helpers, Leaf(5), Leaf(6)];
+        Assert.Equal("caller", MatchFunctions(source, names, target).NameOf(AddressOf(target, 0)));
+        Assert.Empty(MatchFunctions(source, names, [.. target, .. users]).AddressesOf("caller"));
+    }
+
+    [Fact]
+    public void MergingDropsTheCopyWithLessDetail()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            var full = new SdkSignature("f", 5, "hash", new() { [1] = "a", [2] = "b" }, [], [], "context", "rcc003000");
+            var part = full with { Calls = new() { [1] = "a" }, Context = null, Registers = null };
+            var elsewhere = part with { Context = "another" };
+            var different = part with { Calls = new() { [1] = "c" } };
+            File.Delete(path);
+            SdkSignature.Merge(path, [part, elsewhere]);
+            SdkSignature.Merge(path, [full, different]);
+            SdkSignature.Merge(path, [part]);
+            var kept = SdkSignature.Read(path).Select(s => (s.Context, s.Registers, string.Join(",", s.Calls.Values))).ToHashSet();
+            Assert.Equal([("context", "rcc003000", "a,b"), ("another", null, "a"), (null, null, "c")], kept);
+        }
+        finally { File.Delete(path); }
+    }
+
     private static DolFile Image(uint high, uint low, uint call, uint copyOffset = 0) =>
         SyntheticDolFactory.Create(0x80004000, 0x80000000 + (high << 16), 0x100,
             SyntheticDolFactory.Text(0, 0x80004000,

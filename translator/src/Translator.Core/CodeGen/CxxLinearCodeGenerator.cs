@@ -1008,6 +1008,9 @@ public sealed partial class CxxLinearCodeGenerator
             TryGetKnownEffectiveAddress(address, Constants, out var value)
                 ? FlatWriteNeedsPolicy(value)
                 : IndexedMmio.Contains(address.Base);
+
+        public bool TryResolve(IrAddress address, out uint value) =>
+            TryGetKnownEffectiveAddress(address, Constants, out value);
     }
 
     internal static AddressFacts BuildAddressFacts(IrFunction func)
