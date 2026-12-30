@@ -58,7 +58,7 @@ public sealed class PairedFlowCodeGenTests
             code,
             StringComparison.Ordinal);
         Assert.Contains(
-            "PPC_PsNegInline(PPC_PsFromScalarInline(f5.d))",
+            "PPC_PsNegInline(PpcPackPairedInline(PpcNarrowPairedOperandInline(f5.d), fpr_ps1_5))",
             code,
             StringComparison.Ordinal);
     }

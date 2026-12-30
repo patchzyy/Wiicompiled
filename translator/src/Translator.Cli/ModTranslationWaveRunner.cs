@@ -39,10 +39,11 @@ static class ModTranslationWaveRunner
             var work = wave[index];
             try
             {
-                attempts[index] = new ModTranslationAttempt(
-                    work,
-                    translatorFactory().Translate(work.Address, work.Options),
-                    null);
+                var result = translatorFactory().Translate(work.Address, work.Options);
+                attempts[index] = result.Metrics.MissingInstructions is [var missing, ..]
+                    ? new ModTranslationAttempt(work, null,
+                        $"0x{work.Address:X8} {work.Options.PreferredName}: {MissingInstructionReport.Describe(missing)}")
+                    : new ModTranslationAttempt(work, result, null);
             }
             catch (Exception ex) when (ex is InvalidOperationException or ArgumentOutOfRangeException or PpcDisassemblyLimitExceededException)
             {

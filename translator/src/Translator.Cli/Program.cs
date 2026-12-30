@@ -630,6 +630,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
         // fall-through interior-entry detection for the base manifest.
         var translatedFlowCoverage = new Dictionary<uint, uint[]>();
         var translatedFunctionEnds = new Dictionary<uint, uint>();
+        var missingInstructions = new Dictionary<uint, IReadOnlyList<IrUndefined>>();
         // the map, the modules' entry points and code pointers in data give most function starts before
         // the first decode; the walk finds the rest.
         var knownStarts = FunctionSeeds.Collect(
@@ -927,6 +928,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
             count++;
             translated.Add(work.Address);
             translatedFunctionEnds[work.Address] = functionEnd;
+            missingInstructions[work.Address] = functionMetrics.MissingInstructions;
             translatedFlowCoverage[work.Address] = flowCoverage;
 
             foreach (var target in discoveryTargets)
@@ -1007,6 +1009,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 var repairedSummaries = new GqrFunctionSummary[boundaryRepairAddresses.Length];
                 var repairedEnds = new uint[boundaryRepairAddresses.Length];
                 var repairedCoverage = new uint[boundaryRepairAddresses.Length][];
+                var repairedMissing = new IReadOnlyList<IrUndefined>[boundaryRepairAddresses.Length];
                 IndexedParallel.For(boundaryRepairAddresses.Length, parallelOptions, i =>
                 {
                     var address = boundaryRepairAddresses[i];
@@ -1020,6 +1023,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                     canonicalIrStore.Put(address, repaired.Ssa.Function);
                     repairedEnds[i] = GetFunctionInstructionEnd(repaired);
                     repairedCoverage[i] = CoalesceInstructionRanges(repaired);
+                    repairedMissing[i] = repaired.Metrics.MissingInstructions;
                 });
                 for (var i = 0; i < boundaryRepairAddresses.Length; i++)
                 {
@@ -1027,10 +1031,14 @@ int RunTranslateRecursive(string? firstCommandArgument)
                     baseSummaries[address] = repairedSummaries[i];
                     translatedFunctionEnds[address] = repairedEnds[i];
                     translatedFlowCoverage[address] = repairedCoverage[i];
+                    missingInstructions[address] = repairedMissing[i];
                 }
             }
 
             LogPhase("boundary repair");
+
+            if (MissingInstructionReport.Print(missingInstructions.Values.SelectMany(static missing => missing), Console.Error))
+                return 1;
 
             // Entries another translation's own flow executes through. Branch
             // targets surface as block labels and are excluded downstream by the
@@ -1839,7 +1847,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
         if (unsupportedInstructionCount > 0)
         {
             Console.WriteLine(
-                $"[translator] {unsupportedInstructionCount:N0} unsupported instruction(s) became traps that stop the game when reached.");
+                $"[translator] {unsupportedInstructionCount:N0} unsupported instruction(s) aren't Wii instructions and became traps that stop the game when reached.");
         }
         if (pruneStale && emittedPaths is not null)
         {

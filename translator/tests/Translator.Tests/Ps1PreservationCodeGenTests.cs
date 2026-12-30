@@ -222,6 +222,68 @@ public sealed class Ps1PreservationCodeGenTests
         Assert.DoesNotContain("f5.d = PPC_PsFromScalarInline(", code);
     }
 
+    [Fact]
+    public void LoopKeepsAPairThatOnlyOneCaseLoads()
+    {
+        // skinning code loads its matrix in one case of a switch and uses it in the next pass.
+        var code = EmitBlocks([
+            new IrBasicBlock("entry", [new IrJump("loop")]),
+            new IrBasicBlock("loop", [new IrBranch("beq", "load", "use")]),
+            new IrBasicBlock("load", [Pair(31), new IrJump("loop")]),
+            new IrBasicBlock("use", [ReadPair(31), new IrBranch("beq", "loop", "exit")]),
+            new IrBasicBlock("exit", [new IrReturn(null)])
+        ]);
+
+        Assert.Contains("fpr_ps1_31 = PpcGetPs1Inline(f31.d);", code);
+        Assert.Contains("fpr_ps1_31 = PpcNarrowPairedOperandInline(f31.d);", code);
+        Assert.Contains($"PpcSetPairedFprInline(f7, {Repacked(31)});", code);
+        Assert.DoesNotContain("PPC_PsFromScalarInline(f31.d)", code);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void APathWithoutAPairFillsBothLanesWithItsOwnValue(bool emptyArm)
+    {
+        var code = EmitBlocks([
+            new IrBasicBlock("entry", [new IrLoad("f5", new IrAddress("r3", 0), 8),
+                new IrBranch("beq", "pair", emptyArm ? "merge" : "other")]),
+            new IrBasicBlock("pair", [Pair(5), new IrJump("merge")]),
+            .. emptyArm ? Array.Empty<IrBasicBlock>()
+                : [new IrBasicBlock("other", [new IrLoad("f5", new IrAddress("r4", 0), 8), new IrJump("merge")])],
+            new IrBasicBlock("merge", [ReadPair(5), new IrReturn(null)])
+        ]);
+
+        Assert.Equal(1, code.Split("fpr_ps1_5 = PpcNarrowPairedOperandInline(f5.d);").Length - 1);
+        Assert.Contains(Repacked(5), code);
+    }
+
+    [Fact]
+    public void ACallInOneArmFillsTheLaneItMayHaveChanged()
+    {
+        var code = EmitBlocks([
+            new IrBasicBlock("entry", [Pair(5), new IrLoad("f5", new IrAddress("r3", 0), 8),
+                new IrBranch("beq", "call", "merge")]),
+            new IrBasicBlock("call", [new IrCall("", "func_80002000", []), new IrJump("merge")]),
+            new IrBasicBlock("merge", [new IrCall("f7", "PPC_PsAdd", [F(5), F(5)]), new IrReturn(null)])
+        ]);
+
+        Assert.Equal(1, code.Split("fpr_ps1_5 = PpcNarrowPairedOperandInline(").Length - 1);
+        Assert.Contains(Repacked(5), code);
+    }
+
+    [Fact]
+    public void AnArgumentLeftAloneOnOnePathKeepsItsPackedValueInAMove()
+    {
+        var code = EmitBlocks([
+            new IrBasicBlock("entry", [new IrBranch("beq", "pair", "merge")]),
+            new IrBasicBlock("pair", [Pair(5), new IrJump("merge")]),
+            new IrBasicBlock("merge", [ReadPair(5), new IrReturn(null)])
+        ]);
+
+        Assert.DoesNotContain(Repacked(5), code);
+    }
+
     [Theory]
     [InlineData("PPC_PsqSt", 0, "PpcPsqStoreSource{f5.d, fpr_ps1_5}")]
     [InlineData("PPC_PsqSt", 1, "PpcPsqStoreSource{f5.d}")]

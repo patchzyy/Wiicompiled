@@ -594,7 +594,7 @@ public sealed partial class CxxLinearCodeGenerator
                             HasLocallyProvenStackFrameBase(block.Instructions, i, stackFacts);
                         _activeGpuFifoBurstSlot = gpuFifoBurstPlan.Slot(block.Label, i);
                         _knownSingleFprsBefore = before.Values;
-                        _ps1Before = (before.DefinedPs0 | before.DefinedPs1,
+                        _ps1Before = (before.Local,
                             before.DefinedPs1 & savedPs1, before.SeparatePs1 & savedPs1);
                         _nativeFprs?.BeginInstruction(body, block.Instructions[i], fprState.Values);
                         _directCallLiveAfter = directCallLiveAfter is not null &&
@@ -646,7 +646,9 @@ public sealed partial class CxxLinearCodeGenerator
                         EmitHoistedGqrReloads(body, "    ", block.Instructions[i], hoistedGqrIndices, gqrCalleeWriteMasks);
                     }
 
-                    _nativeFprs?.EndBlock(body, blockIndex, fprState.Values);
+                    _nativeFprs?.EndBlock(body, blockIndex, fprState);
+                    uint MissingPs1(string target) =>
+                        savedPs1 & knownSingleFacts.StateIn(target).DefinedPs1 & ~fprState.DefinedPs1;
                     switch (term)
                     {
                         case IrUndefined undef:
@@ -662,7 +664,7 @@ public sealed partial class CxxLinearCodeGenerator
                             break;
 
                         case IrJump jump:
-                            EmitNormalizePairedStateOnEdge(body, "    ", block.Label, jump.TargetLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In);
+                            EmitNormalizePairedStateOnEdge(body, "    ", block.Label, jump.TargetLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In, MissingPs1(jump.TargetLabel));
                             EmitGotoUnlessFallthrough(body, "    ", block.Label, jump.TargetLabel, nextBlockLabels, labelNames, signature.Name);
                             break;
 
@@ -679,11 +681,11 @@ public sealed partial class CxxLinearCodeGenerator
                             // only when it actually carries something.
                             var falseEdge = new StringBuilder();
                             EmitFusedCrEdge(falseEdge, fusedCompare, FusedCrMaterializeEdge.False, types, localPaired);
-                            EmitNormalizePairedStateOnEdge(falseEdge, "        ", block.Label, br.FalseLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In);
+                            EmitNormalizePairedStateOnEdge(falseEdge, "        ", block.Label, br.FalseLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In, MissingPs1(br.FalseLabel));
                             EmitGotoUnlessFallthrough(falseEdge, "        ", block.Label, br.FalseLabel, nextBlockLabels, labelNames, signature.Name);
                             body.AppendLine($"    if ({cond}) {{");
                             EmitFusedCrEdge(body, fusedCompare, FusedCrMaterializeEdge.True, types, localPaired);
-                            EmitNormalizePairedStateOnEdge(body, "        ", block.Label, br.TrueLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In);
+                            EmitNormalizePairedStateOnEdge(body, "        ", block.Label, br.TrueLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In, MissingPs1(br.TrueLabel));
                             EmitGotoUnlessFallthrough(body, "        ", block.Label, br.TrueLabel, nextBlockLabels, labelNames, signature.Name);
                             if (falseEdge.Length != 0)
                             {
@@ -700,7 +702,7 @@ public sealed partial class CxxLinearCodeGenerator
                             {
                                 var caseLabel = RequireLabel(jt.TargetLabel, labelNames, block.Label, signature.Name);
                                 body.AppendLine($"    case 0x{jt.TargetAddress:X8}u:");
-                                EmitNormalizePairedStateOnEdge(body, "        ", block.Label, jt.TargetLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In);
+                                EmitNormalizePairedStateOnEdge(body, "        ", block.Label, jt.TargetLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In, MissingPs1(jt.TargetLabel));
                                 body.AppendLine($"        goto {caseLabel};");
                                 body.AppendLine("        break;");
                             }
@@ -721,7 +723,7 @@ public sealed partial class CxxLinearCodeGenerator
                             var succ = cfg.Successors(block.Label).FirstOrDefault();
                             if (!string.IsNullOrWhiteSpace(succ))
                             {
-                                EmitNormalizePairedStateOnEdge(body, "    ", block.Label, succ!, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In);
+                                EmitNormalizePairedStateOnEdge(body, "    ", block.Label, succ!, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In, MissingPs1(succ!));
                                 EmitGotoUnlessFallthrough(body, "    ", block.Label, succ!, nextBlockLabels, labelNames, signature.Name);
                             }
                             else
@@ -1442,13 +1444,17 @@ public sealed partial class CxxLinearCodeGenerator
         string toLabel,
         IReadOnlyDictionary<string, HashSet<string>> pairedOut,
         IReadOnlyDictionary<string, HashSet<string>> pairedIn,
-        IReadOnlyDictionary<string, HashSet<string>>? liveIn)
+        IReadOnlyDictionary<string, HashSet<string>>? liveIn,
+        uint missingPs1)
     {
         // The edge's own register writes (normalization) and its target are what the dirty-register
         // dataflow needs; every emitted CFG edge goes through here.
         _activeResidency?.BeginEdge(sb, pad, fromLabel, toLabel);
         pairedOut.TryGetValue(fromLabel, out var fromSet);
         pairedIn.TryGetValue(toLabel, out var toSet);
+
+        // before the conversions below, those can drop the lane.
+        EmitPs1OnEdge(sb, pad, missingPs1, fromSet);
 
         fromSet ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         toSet ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);

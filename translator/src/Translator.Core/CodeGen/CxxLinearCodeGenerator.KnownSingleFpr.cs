@@ -173,8 +173,9 @@ public sealed partial class CxxLinearCodeGenerator
             !reachable[b] || b == entryIndex || predecessors[b].Count == 0;
 
         // Optimistic start for the greatest fixpoint, so a loop can keep a fact the body preserves.
+        // ps1 definitions are collected from any path, so those start empty.
         var all = new FprState(new(uint.MaxValue, uint.MaxValue, uint.MaxValue),
-            uint.MaxValue, uint.MaxValue, uint.MaxValue);
+            uint.MaxValue, 0, uint.MaxValue, uint.MaxValue);
         var inFacts = new FprState[blockCount];
         var outFacts = new FprState[blockCount];
         for (var i = 0; i < blockCount; i++)
@@ -417,8 +418,9 @@ public sealed partial class CxxLinearCodeGenerator
             }
         }
 
-        public void EndBlock(StringBuilder body, int index, KnownSingleFprs facts)
+        public void EndBlock(StringBuilder body, int index, FprState state)
         {
+            var (facts, definedPs1) = (state.Values, state.DefinedPs1);
             if (_pending == 0) return;
             var block = function.Blocks[index];
             var term = block.Instructions.LastOrDefault();
@@ -434,7 +436,9 @@ public sealed partial class CxxLinearCodeGenerator
                     mask &= ~(FprBit(compare.Left.RegisterName) | FprBit(compare.Right.RegisterName));
                 if (mask != 0 && DiamondJoin(index, branch) is var join and >= 0)
                 {
-                    _carried = mask & analysis.In(function.Blocks[join].Label).Single;
+                    // an arm that fills in ps1 at the join reads the resident register.
+                    _carried = mask & analysis.In(function.Blocks[join].Label).Single &
+                               ~(analysis.StateIn(function.Blocks[join].Label).DefinedPs1 & ~definedPs1);
                     if (_carried != 0) _join = join;
                     _pending &= ~_carried;
                 }

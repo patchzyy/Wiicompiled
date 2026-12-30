@@ -105,6 +105,9 @@ public sealed class TranslationMetrics
     public int IrBlockCount { get; internal set; }
     public int UnsupportedInstructionCount { get; internal set; }
 
+    /// <summary>The unsupported ones the Wii's CPU can execute, so not data that was decoded as code.</summary>
+    public IReadOnlyList<IrUndefined> MissingInstructions { get; internal set; } = [];
+
     /// <summary>Direct call sites replaced by a spliced leaf body.</summary>
     public int InlinedCallSites { get; internal set; }
 
@@ -301,19 +304,10 @@ public sealed class FunctionTranslator
             allowAdjustedReturns: options.LrContinuationCallTargets?.Contains(entryPoint) == true);
         if (metrics is not null)
         {
-            var unsupported = 0;
-            foreach (var instruction in lifted)
-            {
-                foreach (var ir in instruction.Ir)
-                {
-                    if (ir is IrUndefined)
-                    {
-                        unsupported++;
-                    }
-                }
-            }
-
-            metrics.UnsupportedInstructionCount = unsupported;
+            var unsupported = lifted.SelectMany(static instruction => instruction.Ir).OfType<IrUndefined>().ToArray();
+            metrics.UnsupportedInstructionCount = unsupported.Length;
+            metrics.MissingInstructions = unsupported
+                .Where(static ins => BroadwayInstructionSet.Contains(ins.RawInstruction)).ToArray();
         }
         liftSw.Stop();
         if (metrics is not null)
