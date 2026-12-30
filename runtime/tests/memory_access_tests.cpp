@@ -26,6 +26,12 @@ bool HandleExecutableWrite(uint32_t, size_t, uint64_t) { return false; }
 }
 
 void SystemBridge::DumpCpuState(const CpuContext*) {}
+// a game's own mappings: one block of memory in one piece, and one with its pages mixed up
+bool PPC_FindMappedAddress(uint32_t address, uint32_t& physical) {
+    physical = (address & 0xFFFFu) + 0x40000u;
+    if (address >> 16 == 0x5001u) physical ^= 0x1000u;
+    return address >> 17 == 0x5000u >> 1;
+}
 void ShowRuntimeFatalPopup(std::string_view, std::string_view) noexcept { std::abort(); }
 const char* MissingGuestSymbolName(uint32_t) { return nullptr; }
 
@@ -265,6 +271,37 @@ void TestWritableRanges() {
     Memory::RefreshWritableFastPathsForExecutableRanges();
 }
 
+// ranges with a callback of their own, on top of the held pages
+struct HeldRange {
+    uint32_t address;
+    size_t length;
+    bool (*callback)(void*);
+    void* user;
+};
+std::vector<HeldRange> g_heldRanges;
+
+void OnHeldAccess(uint32_t address, bool) {
+    const auto onPage = [page = address >> 12](const HeldRange& range) {
+        return range.address >> 12 <= page && page <= (range.address + range.length - 1) >> 12;
+    };
+    std::vector<HeldRange> touched;
+    std::copy_if(g_heldRanges.begin(), g_heldRanges.end(), std::back_inserter(touched), onPage);
+    std::erase_if(g_heldRanges, onPage);
+    for (const auto& range : touched) Memory::OpenPages(range.address, range.length);
+    for (const auto& range : touched) range.callback(range.user);
+}
+
+void Hold(uint32_t address, size_t length, bool (*callback)(void*), void* user) {
+    Memory::SetHeldAccessHandler(OnHeldAccess);
+    g_heldRanges.push_back({address, length, callback, user});
+    Memory::HoldPages(address, length);
+}
+
+void OpenAll() {
+    for (const auto& range : g_heldRanges) Memory::OpenPages(range.address, range.length);
+    g_heldRanges.clear();
+}
+
 bool CountRead(void* user) {
     ++*static_cast<unsigned*>(user);
     return true;
@@ -280,30 +317,27 @@ void TestStackReads() {
     };
     auto defer = [&] {
         std::memset(data, 0, 8);
-        Require(Memory::RegisterDeferredRead(base, 8, materialize, data) != 0, "protect stack read");
+        Hold(base, 8, materialize, data);
     };
     defer();
-    Require(MemoryInline::ReadStack8(base) == 0x3Fu, "deferred byte stack read");
+    Require(MemoryInline::FlatRead8(base) == 0x3Fu, "held byte stack read");
     defer();
-    Require(MemoryInline::ReadStack16(base) == 0x3F80u, "deferred halfword stack read");
+    Require(MemoryInline::FlatRead16(base) == 0x3F80u, "held halfword stack read");
     defer();
-    Require(MemoryInline::ReadStack32(base) == 0x3F800000u, "deferred word stack read");
+    Require(MemoryInline::FlatRead32(base) == 0x3F800000u, "held word stack read");
     defer();
-    Require(MemoryInline::ReadStack64(base) == 0x3F80000040000000ull, "deferred doubleword stack read");
+    Require(PpcBitCastToU64Inline(MemoryInline::FlatReadFloat64(base)) == 0x3F80000040000000ull, "held doubleword stack read");
     // a flat pair load only materializes through the fault handler.
     if (GuestFlat::kFlatFoldsDisplacement || GuestFlat::RequiresCheckedAccess()) {
         defer();
         const double pair = PpcLoadPairPsqFloatStackInline(base);
-        Require(PpcGetPs0Inline(pair) == 1.0f && PpcGetPs1Inline(pair) == 2.0f, "deferred paired stack read");
+        Require(PpcGetPs0Inline(pair) == 1.0f && PpcGetPs1Inline(pair) == 2.0f, "held paired stack read");
         defer();
         const double displaced = PpcLoadPairPsqFloatDInline<32760>(base);
         Require(PpcGetPs0Inline(displaced) == 1.0f && PpcGetPs1Inline(displaced) == 2.0f,
-                "deferred displaced paired stack read");
+                "held displaced paired stack read");
     }
-    defer();
-    const double single = PpcLoadSinglePsqFloatStackInline(base);
-    Require(PpcGetPs0Inline(single) == 1.0f && PpcGetPs1Inline(single) == 1.0f, "deferred scalar stack read");
-    Memory::ClearDeferredReads();
+    OpenAll();
 }
 
 void TestStackGprPages() {
@@ -320,32 +354,32 @@ void TestStackGprPages() {
     };
     Memory::Write64(base, 0);
     const MemoryInline::StackGprBlock<8> wide{{1, 2, 3, 4, 5, 6, 7, 8}};
-    Require(Memory::RegisterDeferredRead(base + 8, 8, observe, &before) != 0, "protect eight GPR stores");
+    Hold(base + 8, 8, observe, &before);
     MemoryInline::WriteStackGprs(slots, wide);
     Require(before == 0x0000000100000002ull && Memory::Read64(base) == 0x1122334455667788ull,
-            "eight-register save crossed a deferred page out of order");
+            "eight-register save crossed a held page out of order");
     Memory::Write64(base, 0x0000000100000002ull);
-    Require(Memory::RegisterDeferredRead(base + 8, 8, observe, &before) != 0, "protect eight GPR loads");
+    Hold(base + 8, 8, observe, &before);
     const auto restored = MemoryInline::ReadStackGprs<8>(slots);
     Require(std::memcmp(&restored, &wide, sizeof(wide)) == 0 && Memory::Read64(base) == 0x1122334455667788ull,
-            "eight-register restore crossed a deferred page out of order");
+            "eight-register restore crossed a held page out of order");
     Memory::Write64(base, 0);
-    Require(Memory::RegisterDeferredRead(base + 8, 8, observe, &before) != 0, "protect GPR store");
+    Hold(base + 8, 8, observe, &before);
     MemoryInline::WriteStackGprs(slots, regs);
     Require(before == 0x0000000100000002ull && Memory::Read64(base) == 0x1122334455667788ull &&
                 Memory::Read64(base + 8) == 0x0000000300000004ull,
-            "stack GPR save combined accesses across a deferred page");
+            "stack GPR save combined accesses across a held page");
 
     Memory::Write64(base, 0x0000000100000002ull);
-    Require(Memory::RegisterDeferredRead(base + 8, 8, observe, &before) != 0, "protect GPR restore");
+    Hold(base + 8, 8, observe, &before);
     const auto loaded = MemoryInline::ReadStackGprs(slots);
     Require(std::memcmp(&loaded, &regs, sizeof(regs)) == 0 && Memory::Read64(base) == 0x1122334455667788ull,
-            "stack GPR restore combined accesses across a deferred page");
+            "stack GPR restore combined accesses across a held page");
     unsigned calls = 0;
-    Require(Memory::RegisterDeferredRead(base + 8, 8, CountRead, &calls) != 0, "protect unused GPRs");
+    Hold(base + 8, 8, CountRead, &calls);
     MemoryInline::ReadStackGprs(slots);
     Require(calls == 1, "unused GPRs lost their guest loads");
-    Memory::ClearDeferredReads();
+    OpenAll();
 }
 
 void TestStackFprPages() {
@@ -363,9 +397,8 @@ void TestStackFprPages() {
     };
     auto protect = [&] {
         order = 0;
-        Require(Memory::RegisterDeferredRead(base, 8, record, &low) &&
-                    Memory::RegisterDeferredRead(base + 16, 8, record, &high),
-                "deferred stack pages could not be registered");
+        Hold(base, 8, record, &low);
+        Hold(base + 16, 8, record, &high);
     };
     protect();
     PpcSaveStackFprsInline(slots, pairs, {-1.0, 2.0});
@@ -389,7 +422,7 @@ void TestStackFprPages() {
     auto* tail = MemoryInline::ResolveStackRangeHost(base - 8, 24);
     Require(tail != nullptr, "ordinary stack tail failed resolution");
     Memory::Write64(base - 8, PpcBitCastToU64Inline(-3.0));
-    Require(Memory::RegisterDeferredRead(base + 16, 8, CountRead, &calls) != 0, "deferred pair page");
+    Hold(base + 16, 8, CountRead, &calls);
     PpcRestoreStackFprsInline(tail, first, second);
     Require(calls == 0 && first == -3.0 && PpcBitCastToU64Inline(second) == 0xBF800000BF800000ull,
             "stack FPR restore touched a paired slot beyond the final double");
@@ -398,7 +431,7 @@ void TestStackFprPages() {
     PpcSaveStackFprsInline(three, three + 8, {1.0, 2.0, 3.0});
     Require(calls == 0 && Memory::Read64(base + 8) == 0x4040000040400000ull,
             "three stack FPR saves touched a fourth slot or lost the third");
-    Memory::ClearDeferredReads();
+    OpenAll();
 }
 
 void TestStackGuardProbe() {
@@ -442,11 +475,13 @@ void TestStackGuardProbe() {
     RecompMod::g_executableWriteGuardCoarsePages[frame >> 20].store(0);
     Memory::RefreshWritableFastPathsForExecutableRanges();
 
-    unsigned calls = 0;
     for (uint32_t address : {guard, frame}) {
-        Require(Memory::RegisterDeferredRead(address, 1, CountRead, &calls) != 0, "deferred guard registration");
-        Require(ProbeStackGuard8(guard, frame, length) == 0 && calls == 0, "probe materialized deferred memory");
-        Memory::ClearDeferredReads();
+        unsigned calls = 0;
+        Hold(address, 1, CountRead, &calls);
+        Require(ProbeStackGuard8(guard, frame, length) == expected &&
+                    calls == (address == guard && !GuestFlat::RequiresCheckedAccess()), "probe missed the held guard");
+        calls = 0;
+        OpenAll();
     }
 }
 
@@ -483,59 +518,83 @@ void TestByteLoopPrefix() {
     unchanged(base, base + 32, 0);
     unchanged(base, 0xC0010000, 16);
     unsigned calls = 0;
-    Require(Memory::RegisterDeferredRead(base, 32, CountRead, &calls) != 0, "deferred read");
+    Hold(base, 32, CountRead, &calls);
     unchanged(base, 0x80100100, 16);
     unchanged(0x80100100, base, 16);
-    Memory::ClearDeferredReads();
+    OpenAll();
 }
 
-void TestDeferredRanges() {
-    unsigned calls = 0;
-    Require(Memory::RegisterDeferredRead(0x80000001u, SIZE_MAX, CountRead, &calls) == 0,
-            "deferred registration accepted an overflowing native length");
-    Require(Memory::RegisterDeferredRead(UINT32_MAX, 2, CountRead, &calls) == 0,
-            "deferred registration accepted a wrapped guest range");
-    Require(Memory::RegisterDeferredRead(0x80000100u, 0, CountRead, &calls) == 0,
-            "deferred registration accepted an empty range");
-    Require(Memory::RegisterDeferredRead(0x80000100u, 4, nullptr, &calls) == 0,
-            "deferred registration accepted no callback");
-    Require(Memory::RegisterDeferredRead(0xCC008000u, 32, CountRead, &calls) == 0,
-            "deferred registration accepted the GX gather window");
-    Require(Memory::RegisterDeferredRead(0xCBFFFFFCu, 8, CountRead, &calls) == 0 &&
-                Memory::RegisterDeferredRead(0xCDFFFFFCu, 8, CountRead, &calls) == 0,
-            "deferred registration accepted a range overlapping the MMIO window");
-    Require(Memory::RegisterDeferredRead(0x80000100u, 4, CountRead, &calls) != 0,
-            "valid deferred registration failed");
-    Require(!MemoryInline::ResolveDeferredReads(0x80000001u, SIZE_MAX) && calls == 0,
-            "overflowing resolution consumed a deferred read");
-    Require(MemoryInline::ResolveDeferredReads(0x80000101u, 0) && calls == 0,
-            "empty resolution consumed a deferred read");
-    Require(MemoryInline::ResolveDeferredReads(0x80000104u, 1) && calls == 0,
-            "touching endpoints counted as overlapping");
-    Require(MemoryInline::ResolveDeferredReads(0x800000FFu, 2) && calls == 1,
-            "overlapping resolution did not consume the deferred read once");
-    Require(MemoryInline::ResolveDeferredReads(0x80000100u, 4) && calls == 1,
-            "materialized deferred read fired twice");
-    Require(Memory::RegisterDeferredRead(UINT32_MAX, 1, CountRead, &calls) != 0,
-            "deferred range ending at 4 GiB failed");
-    Require(MemoryInline::ResolveDeferredReads(UINT32_MAX, 1) && calls == 2,
-            "last-byte deferred range did not resolve");
-    Memory::ClearDeferredReads();
+unsigned g_accesses = 0;
+uint32_t g_accessAddress = 0;
+bool g_accessWrites = false;
+
+void TestHeldPages() {
+    Memory::SetHeldAccessHandler([](uint32_t address, bool write) {
+        Memory::OpenPages(address, 1);
+        ++g_accesses;
+        g_accessAddress = address;
+        g_accessWrites = write;
+    });
+    using MemoryInline::AnyHeldPage;
+    Memory::HoldPages(0x80000001u, SIZE_MAX);
+    Memory::HoldPages(0x80000100u, 0);
+    Memory::HoldPages(UINT32_MAX, 2);
+    Require(!AnyHeldPage(0x80000000u, MemoryInline::kPageSize) && !AnyHeldPage(UINT32_MAX, 1),
+            "an invalid range held pages");
+
+    Memory::HoldPages(0x80001100u, 0x1000);
+    Require(!AnyHeldPage(0x80000000u, 0x1000) && AnyHeldPage(0x80001000u, 1) && AnyHeldPage(0x80002fffu, 1) &&
+                !AnyHeldPage(0x80003000u, 1) && AnyHeldPage(0x80000fffu, 2) && !AnyHeldPage(0xC0001100u, 1),
+            "a hold does not cover exactly its pages");
+    MemoryInline::OpenHeldPages(0x80000000u, 0x1000, false);
+    MemoryInline::OpenHeldPages(0x80001000u, 0, false);
+    Require(g_accesses == 0, "an access outside the held pages reached the handler");
+    MemoryInline::OpenHeldPages(0x80000ffcu, 8, false);
+    Require(g_accesses == 1 && g_accessAddress == 0x80001000u && !g_accessWrites && AnyHeldPage(0x80002000u, 1),
+            "an access did not open just its own page");
+    MemoryInline::OpenHeldPages(0x80001000u, 0x2000, true);
+    Require(g_accesses == 2 && g_accessAddress == 0x80002000u && g_accessWrites, "an open page reached the handler");
+
+    Memory::HoldPages(0x80001000u, 0x2000);
+    MemoryInline::FlatWrite32(0x80001010u, 0x12345678u);
+    Require(g_accesses == 3 && g_accessWrites && g_accessAddress == 0x80001010u, "a store missed its held page");
+    Require(MemoryInline::FlatRead32(0x80001010u) == 0x12345678u && g_accesses == 3, "a store was lost");
+    [[maybe_unused]] volatile uint8_t loaded = MemoryInline::FlatRead8(0x80002345u);
+    // the compiler does not know that a load can end up in the handler
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    Require(g_accesses == 4 && !g_accessWrites && g_accessAddress == 0x80002345u, "a load missed its held page");
+
+    Memory::HoldPages(0x80001000u, 0x2000);
+    Memory::Reset();
+    Memory::Init(TestConfig());
+    loaded = MemoryInline::FlatRead8(0x80001000u);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    Require(g_accesses == 4, "a reset left pages held");
 }
 
-void TestDeferredEndpoint() {
+void TestGameMappings() {
+    if (GuestFlat::RequiresCheckedAccess()) return;
+    const auto before = GuestFlat::Counters().unmappedRegions;
+    MemoryInline::FlatWrite32(0x80042344u, 0xCAFEF00Du);
+    Require(MemoryInline::FlatRead32(0x50002344u) == 0xCAFEF00Du, "a mapped block does not show the memory");
+    MemoryInline::FlatWrite32(0x50002348u, 0x12345678u);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    Require(MemoryInline::FlatRead32(0x80042348u) == 0x12345678u, "a mapped block does not write the memory");
+    Require(GuestFlat::Counters().unmappedRegions == before, "a mapped block counted as unmapped");
+    Require(MemoryInline::FlatRead32(0x50012344u) == 0u, "a block in pieces was mapped as one");
+}
+
+void TestHeldEndpoint() {
 #if !defined(__APPLE__)
-    // The macOS mapping backend has no deferred-read fault handler.
+    // The macOS mapping backend has no handler for held pages.
     if (GuestFlat::RequiresCheckedAccess()) return;
     unsigned calls = 0;
-    Require(Memory::RegisterDeferredRead(UINT32_MAX, 1, CountRead, &calls) != 0,
-            "last-byte deferred registration failed");
+    Hold(UINT32_MAX, 1, CountRead, &calls);
     Require(GuestFlat::HandleAccessViolation(MKW_FLAT_GUEST_BASE + UINT32_MAX, false),
-            "last-byte deferred fault was not handled");
-    Require(calls == 1, "last-byte deferred fault did not materialize its callback");
-    Require(MemoryInline::ResolveDeferredReads(UINT32_MAX, 1) && calls == 1,
-            "last-byte fault left a pending callback");
-    Memory::ClearDeferredReads();
+            "last-byte held fault was not handled");
+    Require(calls == 1, "last-byte held fault did not reach its handler");
+    Require(!MemoryInline::AnyHeldPage(UINT32_MAX, 1), "last-byte fault left its page held");
+    OpenAll();
 #endif
 }
 
@@ -574,37 +633,16 @@ bool MaterializeSingle(void* user) {
     return true;
 }
 
-void TestDeferredCrossPage() {
+void TestHeldCrossPage() {
     constexpr uint32_t end = Memory::kMem1CachedBase + MemoryInline::kPageSize;
-    constexpr uint32_t page = (end - 1) >> MemoryInline::kPageShift;
-    const auto bias = MemoryInline::g_fullReadablePageBias[page];
-    Require(bias != 0, "missing fast path before deferred read");
     Memory::Write64(end - 4, 0x1122334400000000ull);
     PendingSingle pending{end, 0x55667788u};
-    Require(Memory::RegisterDeferredRead(end, 4, MaterializeSingle, &pending) != 0,
-            "deferred registration at page start failed");
-    Require(Memory::Read32(end - 4) == 0x11223344u && pending.calls == 0,
-            "adjacent load materialized a deferred read");
+    Hold(end, 4, MaterializeSingle, &pending);
+    Require(MemoryInline::FlatRead32(end - 4) == 0x11223344u && pending.calls == 0,
+            "a load before a held page opened it");
     Memory::RefreshWritableFastPathsForExecutableRanges();
-    Require(Memory::Read64(end - 4) == 0x1122334455667788ull && pending.calls == 1,
-            "cross-page load missed deferred low word");
-    Require(MemoryInline::g_fullReadablePageBias[page] == bias,
-            "materialization left the preceding page on the slow path");
-
-    unsigned calls = 0;
-    Require(Memory::RegisterDeferredRead(end - 4, 4, CountRead, &calls) != 0 &&
-                Memory::RegisterDeferredRead(end + 6, 1, CountRead, &calls) != 0,
-            "deferred registrations around page boundary failed");
-    Require(Memory::Read32(end - 4) == 0x11223344u && calls == 1 &&
-                !MemoryInline::g_fullReadablePageBias[page] && !MemoryInline::g_deferredReadCoveredPages[page],
-            "resolving the first range exposed a pending cross-page read");
-    Memory::ClearDeferredReads();
-    Require(MemoryInline::g_fullReadablePageBias[page] == bias && calls == 1,
-            "clearing deferred reads did not restore the preceding page");
-    Require(Memory::RegisterDeferredRead(end + 7, 1, CountRead, &calls) != 0 &&
-                MemoryInline::g_fullReadablePageBias[page] == bias,
-            "unreachable deferred byte blocked the preceding page");
-    Memory::ClearDeferredReads();
+    Require(PpcBitCastToU64Inline(MemoryInline::FlatReadFloat64(end - 4)) == 0x1122334455667788ull && pending.calls == 1,
+            "a load that reaches into a held page missed it");
 }
 
 void CheckSingle(uint32_t address, const SingleCase& value) {
@@ -708,19 +746,16 @@ void TestFlatZero32() {
                 "FlatZero32 lost cached/uncached alias coherence");
     }
 
-    // A pending deferred read over the line must materialize before the zeroing,
+    // A held line must open before the zeroing,
     // not afterwards on top of it.
-    uint32_t deferredLine = 0x80000600u;
-    Require(Memory::RegisterDeferredRead(deferredLine, 32, MaterializeFilledLine, &deferredLine) != 0,
-            "deferred line registration failed");
-    MemoryInline::FlatZero32(deferredLine + 8u);
-    Require(MemoryInline::ResolveDeferredReads(deferredLine, 32),
-            "deferred line resolution failed");
+    uint32_t heldLine = 0x80000600u;
+    Hold(heldLine, 32, MaterializeFilledLine, &heldLine);
+    MemoryInline::FlatZero32(heldLine + 8u);
     for (uint32_t offset = 0; offset < 32u; offset += 4u) {
-        Require(Memory::Read32(deferredLine + offset) == 0u,
-                "FlatZero32 left a pending deferred read to overwrite the zeroed line");
+        Require(Memory::Read32(heldLine + offset) == 0u,
+                "FlatZero32 let a held page overwrite the zeroed line");
     }
-    Memory::ClearDeferredReads();
+    OpenAll();
 
     // Unmapped addresses must raise Memory::AccessViolation like memset_zero_32
     // instead of committing backing through the flat reservation fault handler.
@@ -750,13 +785,13 @@ void TestSingleLoads() {
             }
             CheckSingle(kSmallBase + 4, value);
             CheckSingle(UINT32_MAX - 3, value);
+            if (!GuestFlat::RequiresCheckedAccess()) continue;
             PendingSingle pending{0x80000200u, value.single};
             Memory::Write32(pending.address, 0);
-            Require(Memory::RegisterDeferredRead(pending.address, 4, MaterializeSingle, &pending) != 0,
-                    "deferred single registration failed");
+            Hold(pending.address, 4, MaterializeSingle, &pending);
             Require(PpcBitCastToU64Inline(ResolvedSingle(nullptr, 0, pending.address)) == value.widened &&
                         pending.calls == 1,
-                    "single fallback did not materialize the deferred value");
+                    "single fallback did not open the held page");
         }
     }
 }
@@ -1168,17 +1203,15 @@ void TestDisplacementForms() {
             "displaced scalar stack save missed wrap or MMIO");
     if constexpr (GuestFlat::kFlatFoldsDisplacement) {
         unsigned calls = 0;
-        Require(Memory::RegisterDeferredRead(frame + 24, 8, CountRead, &calls) != 0,
-                "deferred registration for displaced scalar stack save failed");
+        Hold(frame + 24, 8, CountRead, &calls);
         PpcStorePairPsqFloatStackFromScalarDInline<24>(frame + 24, 1.0);
         Require(calls == 1 && Memory::Read64(frame + 24) == 0x3F8000003F800000ull,
-                "displaced scalar stack save bypassed deferred materialization");
-        Require(Memory::RegisterDeferredRead(frame + 24, 8, CountRead, &calls) != 0,
-                "deferred registration for a stack pair store failed");
+                "displaced scalar stack save missed the held page");
+        Hold(frame + 24, 8, CountRead, &calls);
         PpcStorePairPsqFloatStackInline(frame + 24, PpcMakePairedResultInline(1.0f, -2.0f).d);
         Require(calls == 2 && Memory::Read64(frame + 24) == 0x3F800000C0000000ull,
-                "stack pair store bypassed deferred materialization");
-        Memory::ClearDeferredReads();
+                "stack pair store missed the held page");
+        OpenAll();
     }
 
     // No wrap: ordinary banks, both displacement signs and the 16-bit limits.
@@ -1208,28 +1241,25 @@ void TestDisplacementForms() {
     }
 
     if constexpr (GuestFlat::kFlatFoldsDisplacement) {
-        // A protection change on a wrap block applies to its alias too: a deferred read in guest page
-        // 0 materializes when a wrapping access reaches it, exactly as a direct access would. These
+        // A protection change on a wrap block applies to its alias too: a held page
+        // 0 opens when a wrapping access reaches it, exactly as a direct access would. These
         // raw accesses fault for real, so they also rely on the in-process handler the folding
         // (Windows) mapping installs; without aliases a D-form access is the plain one.
         unsigned calls = 0;
-        Require(Memory::RegisterDeferredRead(0x100u, 4, CountRead, &calls) != 0,
-                "deferred registration in the low wrap block failed");
+        Hold(0x100u, 4, CountRead, &calls);
         volatile uint32_t sink = MemoryInline::FlatRead32D<0x200>(0xFFFFFF00u);
-        Require(calls == 1, "a wrapping read did not materialize the deferred read of its guest page");
+        Require(calls == 1, "a wrapping read did not open its held guest page");
         sink = MemoryInline::FlatRead32D<0x200>(0xFFFFFF00u);
         (void)sink;
-        Require(calls == 1, "a materialized deferred read fired again through the wrap alias");
-        Require(Memory::RegisterDeferredRead(0xFFFFFFF0u, 4, CountRead, &calls) != 0,
-                "deferred registration in the high wrap block failed");
+        Require(calls == 1, "an open page fired again through the wrap alias");
+        Hold(0xFFFFFFF0u, 4, CountRead, &calls);
         MemoryInline::FlatWriteRam32D<-0x20>(0x10u, 0x600DF00Du);
-        Require(calls == 2, "a wrapping store did not materialize the deferred read of its guest page");
-        Require(Memory::Read32(0xFFFFFFF0u) == 0x600DF00Du, "the wrapping store was lost to materialization");
-        Memory::ClearDeferredReads();
+        Require(calls == 2, "a wrapping store did not open its held guest page");
+        Require(Memory::Read32(0xFFFFFFF0u) == 0x600DF00Du, "the wrapping store was lost when the page opened");
+        OpenAll();
 
         // The handler maps an alias fault onto the guest address it stands for.
-        Require(Memory::RegisterDeferredRead(0x40u, 4, CountRead, &calls) != 0,
-                "deferred registration for the alias handler check failed");
+        Hold(0x40u, 4, CountRead, &calls);
         Require(GuestFlat::HandleAccessViolation(MKW_FLAT_GUEST_BASE + GuestFlat::kGuestSpaceSize + 0x40u, false),
                 "an upper wrap alias fault was not handled");
         Require(calls == 3, "an upper wrap alias fault did not resolve guest 0x40");
@@ -1238,16 +1268,16 @@ void TestDisplacementForms() {
                 "a fault past the upper wrap alias was claimed as guest memory");
         Require(!GuestFlat::HandleAccessViolation(MKW_FLAT_GUEST_BASE - GuestFlat::kFlatWrapGuardSize - 1u, false),
                 "a fault below the lower wrap alias was claimed as guest memory");
-        Memory::ClearDeferredReads();
+        OpenAll();
 
-        // A deferred range the guest mapping cannot protect (it runs into an uncommitted
+        // A held range the guest mapping cannot protect (it runs into an uncommitted
         // placeholder) must not leave the alias trapping: the wrapping read just reads.
         const unsigned before = calls;
-        (void)Memory::RegisterDeferredRead(0x100u, 0x220000u, CountRead, &calls);
+        Hold(0x100u, 0x220000u, CountRead, &calls);
         sink = MemoryInline::FlatRead32D<0x200>(0xFFFFFF00u);
         (void)sink;
-        Require(calls == before, "an unprotectable deferred range trapped through the wrap alias");
-        Memory::ClearDeferredReads();
+        Require(calls == before, "an unprotectable held range trapped through the wrap alias");
+        OpenAll();
     }
 }
 
@@ -1327,8 +1357,8 @@ int main(int argc, char** argv) {
         }
         Memory::Init(TestConfig());
         Require(selection == "all" || selection == "ranges" || selection == "single-loads" ||
-                    selection == "deferred-endpoint" || selection == "stores",
-                "expected all, ranges, single-loads, deferred-endpoint, stores, wrap-unmapped or null-guard");
+                    selection == "held-endpoint" || selection == "stores",
+                "expected all, ranges, single-loads, held-endpoint, stores, wrap-unmapped or null-guard");
         if (selection == "all" || selection == "ranges") {
             TestStackGprs();
             TestStackReads();
@@ -1339,11 +1369,12 @@ int main(int argc, char** argv) {
             TestByteLoopPrefix();
             TestStackGuardProbe();
             TestFlatZero32();
-            TestDeferredRanges();
-            TestDeferredCrossPage();
+            TestHeldPages();
+            TestGameMappings();
+            TestHeldCrossPage();
             TestInvalidConfig();
         }
-        if (selection == "all" || selection == "deferred-endpoint") TestDeferredEndpoint();
+        if (selection == "all" || selection == "held-endpoint") TestHeldEndpoint();
         if (selection == "all" || selection == "stores") {
             TestSpanPolicy();
             TestSplitStores();

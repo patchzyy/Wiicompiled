@@ -1,4 +1,5 @@
 #include "audio_backend.h"
+#include "controller_speakers.h"
 
 #include "runtime_log.h"
 
@@ -19,6 +20,7 @@ float AudioBackend::EffectiveGainLocked() const {
 }
 
 void AudioBackend::ApplyGainLocked() {
+    ControllerSpeakers::muted = m_muted || m_silenced;
     if (m_stream && !SDL_SetAudioStreamGain(m_stream, EffectiveGainLocked())) {
         RT_LOG(RT_TAG_AUDIO) << "SDL_SetAudioStreamGain failed: " << SDL_GetError() << std::endl;
     }

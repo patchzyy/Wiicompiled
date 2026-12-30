@@ -167,8 +167,8 @@ uint8_t* HostPointer(uint32_t a) {
     return nullptr;
 }
 
-void ProtectDeferredRange(uint32_t, size_t) {}
-void UnprotectDeferredRange(uint32_t, size_t) {}
+void HoldPages(uint32_t, size_t) {}
+void OpenPages(uint32_t, size_t) {}
 void RegisterExecutableRange(uint32_t, uint32_t) {}
 FaultCounters Counters() { return {}; }
 void ArmNullGuard() {}

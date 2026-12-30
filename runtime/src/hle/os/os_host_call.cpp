@@ -25,6 +25,7 @@
 #include "os_internal.h"
 
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
+extern "C" void GxNotifyGuestCacheOp(uint32_t addr, uint32_t size, bool invalidate);
 
 namespace {
 
@@ -405,6 +406,16 @@ void NotifyGuestRamDmaWrite(uint32_t addr, uint32_t size)
         return;
     }
     GxNotifyGuestRamDmaWrite(addr, size);
+}
+
+void NotifyGuestCacheOp(uint32_t addr, uint32_t size, bool invalidate)
+{
+    // the worker's own writes reached memory without the page traps
+    if (t_deferredDmaWrites) {
+        NotifyGuestRamDmaWrite(addr, size);
+    } else {
+        GxNotifyGuestCacheOp(addr, size, invalidate);
+    }
 }
 
 } // namespace OsHostCall

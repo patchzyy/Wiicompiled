@@ -100,7 +100,7 @@ public static class GuestHelperEffectCatalog
         "PPC_PsMerge11", "PPC_PsMr", "PPC_PsMsub", "PPC_PsMul", "PPC_PsMuls0", "PPC_PsMuls1",
         "PPC_PsNabs", "PPC_PsNeg", "PPC_PsNmadd", "PPC_PsNmsub", "PPC_PsRes",
         "PPC_PsRsqrte", "PPC_PsSel", "PPC_PsSub", "PPC_PsSum0", "PPC_PsSum1",
-        "PPC_Mftb", "PPC_Mftbu", "PPC_TrapWord"
+        "PPC_Mftb", "PPC_Mftbu", "PPC_TrapWord", "PPC_ReadSegment", "PPC_WriteSegment"
     };
 
     // overflow helpers update xer through the current cpu context

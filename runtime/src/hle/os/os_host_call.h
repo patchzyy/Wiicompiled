@@ -39,5 +39,6 @@ void Shutdown();
 // DMA-class guest RAM writes from HLE natives. The worker defers them to the guest thread,
 // which owns the GX notification path.
 void NotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
+void NotifyGuestCacheOp(uint32_t addr, uint32_t size, bool invalidate);
 
 } // namespace OsHostCall

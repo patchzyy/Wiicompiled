@@ -64,8 +64,7 @@ void DcRangeOp(const char* label, uint32_t addr, uint32_t length, bool invalidat
         return;
     }
 
-    OsHostCall::NotifyGuestRamDmaWrite(range.start, range.size);
-    if (invalidate) GX_HLE_ExpectCopy(range.start, range.size);
+    OsHostCall::NotifyGuestCacheOp(range.start, range.size, invalidate);
 }
 } // namespace
 
@@ -141,6 +140,7 @@ bool CopyGuestRange(uint32_t dstAddr, uint32_t srcAddr, uint32_t len, const char
     try {
         auto* dst = ::Memory::GetPointer(dstAddr, len);
         auto* src = ::Memory::GetPointer(srcAddr, len);
+        MemoryInline::OpenHeldPages(srcAddr, len, false);
         std::memmove(dst, src, len);
         return true;
     } catch (const ::Memory::AccessViolation& e) {

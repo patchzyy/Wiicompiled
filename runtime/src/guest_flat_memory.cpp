@@ -74,7 +74,7 @@ size_t HostPageSize()
 #endif
 
 // Named, platform-neutral protection modes so every fault-interception call site below (the
-// MMIO window, the executable-write guard, deferred-EFB-read protection, the on-demand
+// MMIO window, the executable-write guard, held pages, the on-demand
 // unmapped-block commit) can stay identical text on both platforms; only ProtectRange() and
 // CommitPlaceholder() below branch on VirtualProtect vs. mprotect.
 #if defined(_WIN32)
@@ -167,11 +167,6 @@ std::vector<GuardedRange>& ExecutableRanges() {
 std::vector<uint8_t>& ExecutableProtectedPages() {
     static std::vector<uint8_t> pages(1u << 20, 0);  // 2^32 / 4 KiB
     return pages;
-}
-
-std::vector<GuardedRange>& DeferredRanges() {
-    static std::vector<GuardedRange> ranges;
-    return ranges;
 }
 
 #if !defined(_WIN32)
@@ -477,6 +472,31 @@ bool CommitWrapBlockLocked(uint64_t blockBase) {
 }
 #endif
 
+// A game can map its memory to more addresses. Only blocks that map in one piece can get a view, and it stays
+// when the game changes its mind. Caller holds StateMutex().
+bool MapGameBlockLocked(uint64_t blockBase) {
+    uint32_t physical = 0;
+    for (uint32_t offset = 0; offset < kAllocationGranularity; offset += kGuestPageSize) {
+        uint32_t page = 0;
+        if (!PPC_FindMappedAddress(static_cast<uint32_t>(blockBase) + offset, page)) return false;
+        if (offset == 0) physical = page;
+        if (page != physical + offset || physical % kAllocationGranularity != 0) return false;
+    }
+    for (const auto& region : MappedRegions()) {
+        const uint32_t start = region.guestBase & 0x1FFFFFFFu;
+        if (region.key.backing == Backing::Owned || physical < start ||
+            uint64_t{physical} - start + kAllocationGranularity > region.mappedSize) continue;
+        try {
+            MapSectionView(Sections()[region.key], region.sectionOffset + (physical - start), g_base + blockBase,
+                           kAllocationGranularity);
+        } catch (const std::exception&) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 void ApplyExecutableProtectionLocked() {
     if (g_base == nullptr || RequiresCheckedAccess()) return;
     auto& protectedPages = ExecutableProtectedPages();
@@ -640,6 +660,10 @@ void ReportUnmappedCommit(uint32_t guestAddress, uint64_t blockBase, bool isWrit
         std::cerr << " pc=0x" << cpu->pc << " lr=0x" << cpu->lr << " r1=0x" << cpu->gpr[1];
     }
     std::cerr << std::dec << std::nouppercase << " region#" << regionOrdinal << std::endl;
+    if (uint32_t physical = 0; guestAddress < Memory::kMem1CachedBase && PPC_FindMappedAddress(guestAddress, physical)) {
+        RT_LOG(RT_TAG_MEMORY) << "the game itself maps this address to physical 0x" << std::hex << physical
+                  << std::dec << ", in pieces too small to support" << std::endl;
+    }
 
     if (regionOrdinal <= kUnmappedCpuDumpLimit) {
         if (auto* cpu = TryGetCpuContext()) {
@@ -675,13 +699,7 @@ void Initialize(const std::vector<RegionRequest>& regions) {
                 "requested a different region layout. Restart the process instead of remapping.");
         }
         // Re-init keeps the mapping and restores the pristine interception
-        // state: deferred ranges are gone, executable pages stay protected.
-        for (const auto& range : DeferredRanges()) {
-            const uint64_t first = static_cast<uint64_t>(range.start) & ~(kHostPageSize - 1u);
-            const uint64_t last = RoundUp(range.end, kHostPageSize);
-            ProtectGuestRange(first, last - first, kProtReadWrite);
-        }
-        DeferredRanges().clear();
+        // state: executable pages stay protected.
         ZeroMappedStorage();
         ApplyExecutableProtectionLocked();
         ApplyNullGuardLocked();
@@ -788,35 +806,24 @@ uint8_t* HostPointer(uint32_t guestAddress) {
     return nullptr;
 }
 
-void ProtectDeferredRange(uint32_t address, size_t length) {
-    if (RequiresCheckedAccess() || !g_initialized || length == 0) return;
-    if (length > kGuestSpaceSize - address) return;
-    const uint64_t end = static_cast<uint64_t>(address) + length;
+void HoldPages(uint32_t address, size_t length) {
+    if (RequiresCheckedAccess() || !g_initialized) return;
     std::lock_guard<std::mutex> lock(StateMutex());
-    const uint64_t first = static_cast<uint64_t>(address) & ~(kHostPageSize - 1u);
-    const uint64_t last = RoundUp(end, kHostPageSize);
-    if (!ProtectGuestRange(first, last - first, kProtNone)) {
-        // An unmapped destination cannot be trapped; the checked path still
-        // clears the readable bias, so nothing silently reads stale bytes.
-        return;
-    }
-    DeferredRanges().push_back(GuardedRange{address, end});
+    ProtectGuestRange(address, length, kProtNone);
 }
 
-void UnprotectDeferredRange(uint32_t address, size_t length) {
-    if (RequiresCheckedAccess() || !g_initialized || length == 0) return;
-    if (length > kGuestSpaceSize - address) return;
+void OpenPages(uint32_t address, size_t length) {
+    if (RequiresCheckedAccess() || !g_initialized) return;
     std::lock_guard<std::mutex> lock(StateMutex());
-    auto& ranges = DeferredRanges();
-    const uint64_t end = static_cast<uint64_t>(address) + length;
-    const auto it = std::find_if(ranges.begin(), ranges.end(), [&](const GuardedRange& range) {
-        return range.start == address && range.end == end;
-    });
-    if (it == ranges.end()) return;
-    ranges.erase(it);
-    const uint64_t first = static_cast<uint64_t>(address) & ~(kHostPageSize - 1u);
-    const uint64_t last = RoundUp(end, kHostPageSize);
-    ProtectGuestRange(first, last - first, kProtReadWrite);
+    const auto& executable = ExecutableProtectedPages();
+    const uint64_t end = address + static_cast<uint64_t>(length);
+    for (uint64_t first = address; first < end;) {
+        const uint8_t guarded = executable[first / kHostPageSize];
+        uint64_t last = first + kHostPageSize;
+        while (last < end && executable[last / kHostPageSize] == guarded) last += kHostPageSize;
+        ProtectGuestRange(first, last - first, guarded ? kProtRead : kProtReadWrite);
+        first = last;
+    }
 }
 
 void RegisterExecutableRange(uint32_t start, uint32_t end) {
@@ -893,44 +900,11 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
     // Truncation maps a fault in either wrap alias onto the guest address it stands for.
     const uint32_t guestAddress = static_cast<uint32_t>(fault - base);
 
-    // 1) Deferred (EFB) read: materialize the pending copy and drop the trap for the whole 4 KiB page span,
-    //    not just the registered range, since protection is page-granular. Leaving a range registered but
-    //    unprotected would serve stale bytes without ever faulting again.
-    {
-        bool covered = false;
-        uint32_t rangeStart = 0;
-        uint64_t rangeEnd = 0;
-        uint64_t spanFirst = 0;
-        uint64_t spanLast = 0;
-        {
-            std::lock_guard<std::mutex> lock(StateMutex());
-            auto& ranges = DeferredRanges();
-            const auto it = std::find_if(ranges.begin(), ranges.end(), [&](const GuardedRange& r) {
-                const uint64_t first = static_cast<uint64_t>(r.start) & ~(kHostPageSize - 1u);
-                const uint64_t last = RoundUp(r.end, kHostPageSize);
-                return guestAddress >= first && guestAddress < last;
-            });
-            if (it != ranges.end()) {
-                covered = true;
-                rangeStart = it->start;
-                rangeEnd = it->end;
-                ranges.erase(it);
-                spanFirst = static_cast<uint64_t>(rangeStart) & ~(kHostPageSize - 1u);
-                spanLast = RoundUp(rangeEnd, kHostPageSize);
-                ProtectGuestRange(spanFirst, spanLast - spanFirst, kProtReadWrite);
-            }
-        }
-        if (covered) {
-            g_countEfb.fetch_add(1, std::memory_order_relaxed);
-            try {
-                MemoryInline::ResolveDeferredReads(
-                    static_cast<uint32_t>(spanFirst), static_cast<size_t>(spanLast - spanFirst));
-            } catch (const std::exception& error) {
-                ReportFatalGuestFault("deferred read materialization failed", guestAddress, isWrite,
-                                      error.what());
-            }
-            return true;
-        }
+    // 1) Held page. Its handler opens it, so the access goes through afterwards.
+    if (MemoryInline::g_heldPages[guestAddress / kHostPageSize] != 0) {
+        g_countEfb.fetch_add(1, std::memory_order_relaxed);
+        MemoryInline::OpenHeldPages(guestAddress, 1, isWrite);
+        return true;
     }
 
     // 2) Executable-write guard. Only writes trap (the pages are PAGE_READONLY),
@@ -1029,13 +1003,13 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
     // 5) Unmapped address: commit the block on demand (reproducing the old zero-fill sparse-map behavior)
     //    and report it, since a commit here means a wild guest pointer that would otherwise walk over silently.
     const uint64_t blockBase = static_cast<uint64_t>(guestAddress) & ~(kAllocationGranularity - 1u);
-    g_countUnmapped.fetch_add(1, std::memory_order_relaxed);
     bool committed = false;
+    bool gameBlock = false;
     {
         std::lock_guard<std::mutex> lock(StateMutex());
 #if defined(_WIN32)
         MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(g_base + blockBase, &mbi, sizeof(mbi)) == 0) return false;
+        if (VirtualQuery(g_base + guestAddress, &mbi, sizeof(mbi)) == 0) return false;
         // A fault in a wrap alias whose block is committed but which maps nothing would refault
         // forever on resume; aliases are mapped together with their block, so this is never ours.
         const bool viaWrapAlias = fault < base || fault - base >= kGuestSpaceSize;
@@ -1068,14 +1042,17 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
             if (!CommitWrapBlockLocked(blockBase)) return false;
         } else
 #endif
-        if (!CommitPlaceholder(g_base + blockBase, kAllocationGranularity, kProtReadWrite)) {
+        if (MapGameBlockLocked(blockBase)) {
+            gameBlock = true;
+        } else if (!CommitPlaceholder(g_base + blockBase, kAllocationGranularity, kProtReadWrite)) {
             return false;
         }
 #if !defined(_WIN32)
         UnmappedCommittedBlocks()[blockIndex] = 1;
 #endif
-        committed = true;
+        committed = !gameBlock;
     }
+    if (!gameBlock) g_countUnmapped.fetch_add(1, std::memory_order_relaxed);
     if (committed) {
         const uint32_t ordinal = g_countUnmappedRegions.fetch_add(1, std::memory_order_relaxed) + 1u;
         ReportUnmappedCommit(guestAddress, blockBase, isWrite, ordinal);

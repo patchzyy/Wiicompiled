@@ -676,7 +676,6 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
 
     const auto endFrameStart = Clock::now();
     // A paced present is GXCopyDisp's: the guest's next GXDrawDone is where it waits for the GPU.
-    GX_HLE_ClearCopyHint();
     uint32_t split = 0;
     uint32_t splitLines = 0;
     {

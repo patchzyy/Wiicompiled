@@ -23,6 +23,12 @@ extern "C" void OS_HLE_ServicePollLoop(uint32_t mayIdle);
 extern "C" uint32_t PPC_Mcrxr(uint32_t crField);
 extern "C" uint32_t PPC_ReadSpr(uint32_t spr);
 extern "C" void PPC_WriteSpr(uint32_t spr, uint32_t value);
+// the segment register is the top four bits of an address
+extern "C" uint32_t PPC_ReadSegment(uint32_t address);
+extern "C" void PPC_WriteSegment(uint32_t address, uint32_t value);
+// where the game's own mapping sends a data address. guest memory is mapped once and never follows
+// it, so this only tells whether the game expects something else.
+bool PPC_FindMappedAddress(uint32_t address, uint32_t& physical);
 
 // Whole-program GQR invariants (the translator's GQR0 == 0): translated code specializes every
 // psq_l/psq_st on such a register to the invariant value, so a write the translator could not

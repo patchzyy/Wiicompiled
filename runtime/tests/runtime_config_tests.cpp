@@ -34,6 +34,19 @@ bool SetsOffset(const std::string& original, const char* message) {
 } // namespace
 
 int main() {
+    {
+        std::istringstream input("[audio]\nvolume = 0.25\nps4_speaker_volume = 0.5\nps5_speaker_volume = 1\n"
+                                 "[controller]\nwii_speaker_volume = 89\n");
+        const auto config = RuntimeConfigFile::ParseConfig(input, "speakers.toml");
+        if (!Require(config.audioVolume == 0.25f && config.wiiSpeakerVolume == 89 &&
+                     config.speakerVolumes[0] == 0.5f && config.speakerVolumes[1] == 1.0f,
+                     "speaker gains were not independent")) return 1;
+        std::istringstream bad("[audio]\nps4_speaker_volume = true\nps5_speaker_volume = 2\n");
+        const auto invalid = RuntimeConfigFile::ParseConfig(bad, "invalid.toml");
+        for (const auto& gain : invalid.speakerVolumes) {
+            if (!Require(!gain, "invalid speaker gain accepted")) return 1;
+        }
+    }
     for (const auto& [text, expected] : {std::pair<const char*, std::optional<bool>>{"[system]\nextra_memory=true\n", true},
                                          {"[system]\nextra_memory=false\n", false},
                                          {"[system]\nextra_memory='yes'\n", std::nullopt}, {"system=1\n", std::nullopt}, {"", std::nullopt}}) {

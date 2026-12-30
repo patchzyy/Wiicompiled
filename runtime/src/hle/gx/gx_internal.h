@@ -30,6 +30,7 @@
 #include <array>
 #include <atomic>
 #include <set>
+#include <span>
 #include <map>
 #include <unordered_map>
 #include <vector>
@@ -417,11 +418,12 @@ TlutObjMeta& GetTlutObjMeta(uint32_t addr);
 GXTexObj* TryGetHostTexObj(uint32_t addr);
 GXTexObj* CreateHostTexObj(uint32_t addr);
 void MarkHostTexObjConstructed(uint32_t addr);
-void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size);
+// keep lists copies that are still the newest contents of the range.
+void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size, std::span<const uint32_t> keep = {});
 // Invalidates GPU-only GXCopyTex results when guest CPU writes are made visible
 // over their destination. This is the allocation-reuse generation boundary
 // for copy textures; it must be called for every data-cache store/flush range.
-void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size);
+void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size, std::span<const uint32_t> keep = {});
 GXTlutObj* CreateHostTlutObj(uint32_t addr);
 void MarkHostTlutObjConstructed(uint32_t addr);
 GXTlutObj* GetHostTlutObj(uint32_t addr);

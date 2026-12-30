@@ -35,7 +35,8 @@ uintptr_t MemoryInline::g_fullReadablePageBias[MemoryInline::kPageCount]{};
 uintptr_t MemoryInline::g_fullWritablePageBias[MemoryInline::kPageCount]{};
 const MemoryInline::SparseWritablePageTable*
     MemoryInline::g_sparseWritablePageTables[MemoryInline::kPageCount]{};
-uint8_t MemoryInline::g_deferredReadCoveredPages[MemoryInline::kPageCount]{};
+uint8_t MemoryInline::g_heldPages[MemoryInline::kPageCount * MemoryInline::kWritableSubPagesPerPage]{};
+uint8_t MemoryInline::g_heldCoarsePages[MemoryInline::kPageCount]{};
 template <typename T>
 T MemoryInline::ReadResolvedFallback(uint32_t addr) {
     if constexpr (sizeof(T) == 1) return Memory::Read8(addr);
@@ -65,70 +66,7 @@ template void MemoryInline::WriteResolvedFallback<uint64_t>(uint32_t, uint64_t);
 void MemoryInline::WriteResolvedFallbackFloat32(uint32_t addr, double val) { Memory::WriteFloat32(addr, val); }
 void MemoryInline::WriteResolvedFallbackFloat64(uint32_t addr, double val) { Memory::WriteFloat64(addr, val); }
 namespace {
-struct DeferredRead {
-    uint64_t token = 0;
-    uint32_t start = 0;
-    size_t length = 0;
-    Memory::DeferredReadCallback callback = nullptr;
-    void* user = nullptr;
-
-    uint32_t FirstReadPage() const {
-        // a scalar can start on the preceding page and still reach this range.
-        constexpr uint32_t reach = MemoryInline::kMaxFastScalarSize - 1;
-        return (start - std::min(start, reach)) >> MemoryInline::kPageShift;
-    }
-
-    uint32_t LastPage() const {
-        return static_cast<uint32_t>((static_cast<uint64_t>(start) + length - 1) >> MemoryInline::kPageShift);
-    }
-
-    void BlockFastReads() const {
-        for (uint32_t page = FirstReadPage(); page <= LastPage(); ++page) {
-            MemoryInline::g_fullReadablePageBias[page] = 0;
-            if (page >= (start >> MemoryInline::kPageShift))
-                MemoryInline::g_deferredReadCoveredPages[page] = 1;
-        }
-    }
-};
-
-std::mutex& DeferredReadMutex() {
-    static std::mutex mutex;
-    return mutex;
-}
-
-std::vector<DeferredRead>& DeferredReads() {
-    static std::vector<DeferredRead> reads;
-    return reads;
-}
-
-uint64_t& NextDeferredReadToken() {
-    static uint64_t token = 1;
-    return token;
-}
-
-bool RangesOverlap(uint32_t firstStart, size_t firstLength,
-                   uint32_t secondStart, size_t secondLength) {
-    if (firstLength == 0 || secondLength == 0)
-        return false;
-    return firstStart <= secondStart
-        ? static_cast<size_t>(secondStart - firstStart) < firstLength
-        : static_cast<size_t>(firstStart - secondStart) < secondLength;
-}
-
-void RefreshDeferredReadPage(uint32_t page) {
-    bool blocked = false;
-    bool covered = false;
-    for (const auto& read : DeferredReads()) {
-        if (page < read.FirstReadPage() || page > read.LastPage()) continue;
-        blocked = true;
-        if (page >= (read.start >> MemoryInline::kPageShift)) {
-            covered = true;
-            break;
-        }
-    }
-    MemoryInline::g_fullReadablePageBias[page] = blocked ? 0 : MemoryInline::g_fullPageBias[page];
-    MemoryInline::g_deferredReadCoveredPages[page] = covered ? 1 : 0;
-}
+Memory::HeldAccessHandler g_heldAccessHandler = nullptr;
 
 struct Region {
     Memory::RegionConfig config;
@@ -162,87 +100,69 @@ void ClearPageTable() {
         MemoryInline::g_fullPageBias[i] = 0;
         MemoryInline::g_fullReadablePageBias[i] = 0;
         MemoryInline::g_fullWritablePageBias[i] = 0;
-        MemoryInline::g_deferredReadCoveredPages[i] = 0;
         MemoryInline::g_sparseWritablePageTables[i] = nullptr;
         SparseWritablePageTableStorage()[i].reset();
     }
 }
 
+void RefreshHeldCoarsePage(uint32_t page) {
+    constexpr uint32_t subPages = MemoryInline::kWritableSubPagesPerPage;
+    const uint8_t* held = MemoryInline::g_heldPages + page * subPages;
+    MemoryInline::g_heldCoarsePages[page] = std::memchr(held, 1, subPages) != nullptr;
+    if (!GuestFlat::RequiresCheckedAccess()) return;
+    // hosts without page traps take the whole page off the fast paths. a scalar can start on it and reach the next.
+    const bool blocked = MemoryInline::g_heldCoarsePages[page] ||
+                         (page + 1 < MemoryInline::kPageCount && held[subPages]);
+    const uintptr_t bias = blocked ? 0 : MemoryInline::g_fullPageBias[page];
+    MemoryInline::g_fullReadablePageBias[page] = bias;
+    MemoryInline::g_fullWritablePageBias[page] =
+        RecompMod::g_executableWriteGuardCoarsePages[page].load(std::memory_order_relaxed) ? 0 : bias;
+    MemoryInline::g_sparseWritablePageTables[page] = blocked ? nullptr : SparseWritablePageTableStorage()[page].get();
+}
+
+// marks the 4 KiB pages of a range and returns it widened to them.
+std::pair<uint32_t, size_t> MarkPages(uint32_t addr, size_t length, bool held) {
+    if (length == 0 || length > GuestFlat::kGuestSpaceSize - addr) return {};
+    const uint32_t end = addr + static_cast<uint32_t>(length - 1);
+    const uint32_t first = addr >> MemoryInline::kWritableSubPageShift;
+    const size_t count = (end >> MemoryInline::kWritableSubPageShift) - first + 1u;
+    std::memset(MemoryInline::g_heldPages + first, held, count);
+    const uint32_t coarse = addr >> MemoryInline::kPageShift;
+    for (uint32_t page = coarse ? coarse - 1 : 0; page <= end >> MemoryInline::kPageShift; ++page)
+        RefreshHeldCoarsePage(page);
+    return {first << MemoryInline::kWritableSubPageShift, count << MemoryInline::kWritableSubPageShift};
+}
+
+void OpenAllPages() {
+    for (uint32_t page = 0; page < MemoryInline::kPageCount; ++page) {
+        if (!MemoryInline::g_heldCoarsePages[page]) continue;
+        for (uint32_t offset = 0; offset < MemoryInline::kPageSize; offset += MemoryInline::kWritableSubPageSize) {
+            const uint32_t addr = (page << MemoryInline::kPageShift) + offset;
+            if (MemoryInline::AnyHeldPage(addr, 1)) Memory::OpenPages(addr, 1);
+        }
+    }
+}
+
 } // namespace
 
-uint64_t Memory::RegisterDeferredRead(uint32_t addr, size_t length,
-                                      DeferredReadCallback callback, void* user) {
-    if (length == 0 || callback == nullptr ||
-        length > GuestFlat::kGuestSpaceSize - addr) {
-        return 0;
-    }
-    // The MMIO window has no backing store. Opening it for a deferred read would let a load
-    // there complete, and FlatWriteAfterRead* takes a completed load as proof that the
-    // address is not MMIO, so the paired store would skip GX HLE and land in memory.
-    if (addr < 0xCE000000u && static_cast<uint64_t>(addr) + length > 0xCC000000u) {
-        return 0;
-    }
+void Memory::SetHeldAccessHandler(HeldAccessHandler handler) { g_heldAccessHandler = handler; }
 
-    std::lock_guard lock{DeferredReadMutex()};
-    uint64_t token = NextDeferredReadToken()++;
-    if (token == 0) token = NextDeferredReadToken()++;
-    DeferredReads().push_back({token, addr, length, callback, user});
-    DeferredReads().back().BlockFastReads();
-    // Clearing the readable bias only intercepts the checked path. A flat read
-    // needs the host pages themselves to trap, which is what PAGE_NOACCESS on
-    // the guest view does; the vectored handler materializes the copy, restores
-    // the protection and re-runs the access.
-    GuestFlat::ProtectDeferredRange(addr, length);
-    return token;
+void Memory::HoldPages(uint32_t addr, size_t length) {
+    if (const auto [first, size] = MarkPages(addr, length, true); size) GuestFlat::HoldPages(first, size);
 }
 
-void Memory::ClearDeferredReads() {
-    std::lock_guard lock{DeferredReadMutex()};
-    auto& reads = DeferredReads();
-    std::vector<uint32_t> pages;
-    for (const auto& read : reads) {
-        for (uint32_t page = read.FirstReadPage(); page <= read.LastPage(); ++page) pages.push_back(page);
-        GuestFlat::UnprotectDeferredRange(read.start, read.length);
-    }
-    reads.clear();
-    std::sort(pages.begin(), pages.end());
-    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
-    for (uint32_t page : pages) RefreshDeferredReadPage(page);
+void Memory::OpenPages(uint32_t addr, size_t length) {
+    if (const auto [first, size] = MarkPages(addr, length, false); size) GuestFlat::OpenPages(first, size);
 }
 
-bool MemoryInline::ResolveDeferredReads(uint32_t addr, size_t length) {
-    if (length > GuestFlat::kGuestSpaceSize - addr)
-        return false;
-    std::vector<DeferredRead> matches;
-    std::vector<uint32_t> affectedPages;
-    {
-        std::lock_guard lock{DeferredReadMutex()};
-        auto& reads = DeferredReads();
-        for (auto it = reads.begin(); it != reads.end();) {
-            if (!RangesOverlap(addr, length, it->start, it->length)) {
-                ++it;
-                continue;
-            }
-            for (uint32_t page = it->FirstReadPage(); page <= it->LastPage(); ++page) affectedPages.push_back(page);
-            matches.push_back(*it);
-            // Idempotent: the vectored handler already dropped the protection
-            // for the range whose trap brought us here.
-            GuestFlat::UnprotectDeferredRange(it->start, it->length);
-            it = reads.erase(it);
-        }
-        std::sort(affectedPages.begin(), affectedPages.end());
-        affectedPages.erase(std::unique(affectedPages.begin(), affectedPages.end()), affectedPages.end());
-        for (uint32_t page : affectedPages) RefreshDeferredReadPage(page);
+void MemoryInline::OpenHeldPages(uint32_t addr, size_t length, bool write) {
+    if (length == 0 || length > GuestFlat::kGuestSpaceSize - addr) return;
+    const uint64_t end = static_cast<uint64_t>(addr) + length;
+    for (uint64_t at = addr; at < end; at = (at | (kWritableSubPageSize - 1u)) + 1u) {
+        if (!g_heldPages[at >> kWritableSubPageShift]) continue;
+        if (g_heldAccessHandler) g_heldAccessHandler(static_cast<uint32_t>(at), write);
+        else Memory::OpenPages(static_cast<uint32_t>(at), 1);
     }
-
-    // The range is removed before entering renderer code so any memory reads
-    // made while submitting the copy cannot recursively trigger it.
-    for (const auto& match : matches) {
-        if (!match.callback(match.user)) {
-            throw Memory::AccessViolation(addr, length, "deferred read materialization failed");
-        }
-    }
-    return true;
 }
 
 namespace {
@@ -293,7 +213,6 @@ void RefreshFastPathTables() {
     for (uint32_t page = 0; page < MemoryInline::kPageCount; ++page) {
         const uintptr_t bias = MemoryInline::g_fullPageBias[page];
         MemoryInline::g_fullReadablePageBias[page] = bias;
-        MemoryInline::g_deferredReadCoveredPages[page] = 0;
         MemoryInline::g_sparseWritablePageTables[page] = nullptr;
         sparseStorage[page].reset();
 
@@ -327,8 +246,11 @@ void RefreshFastPathTables() {
             sparseStorage[page] = std::move(sparse);
         }
     }
-    std::lock_guard lock{DeferredReadMutex()};
-    for (const auto& read : DeferredReads()) read.BlockFastReads();
+    for (uint32_t page = 0; page < MemoryInline::kPageCount; ++page) {
+        if (!MemoryInline::g_heldCoarsePages[page]) continue;
+        if (page) RefreshHeldCoarsePage(page - 1);
+        RefreshHeldCoarsePage(page);
+    }
 }
 
 Region* TryResolveRegion(uint32_t address, size_t length) {
@@ -587,6 +509,7 @@ void Memory::Init(const Config& config) {
         }
     }
     auto& regions = Regions();
+    OpenAllPages();
     regions.clear();
     ClearPageTable();
     regions.reserve(config.regions.size());
@@ -624,7 +547,7 @@ void Memory::Init(const Config& config) {
 }
 
 void Memory::Reset() {
-    ClearDeferredReads();
+    OpenAllPages();
     std::lock_guard<std::mutex> lock(RegionMutex());
     Regions().clear();
     ClearPageTable();
@@ -649,7 +572,7 @@ uint8_t MemoryInline::Read8Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
         ThrowRegisterAccess(addr, sizeof(uint8_t), false);
     }
-    ResolveDeferredReads(addr, sizeof(uint8_t));
+    OpenHeldPages(addr, sizeof(uint8_t), false);
     return ReadScalar<uint8_t>(addr);
 }
 
@@ -657,7 +580,7 @@ uint16_t MemoryInline::Read16Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
         ThrowRegisterAccess(addr, sizeof(uint16_t), false);
     }
-    ResolveDeferredReads(addr, sizeof(uint16_t));
+    OpenHeldPages(addr, sizeof(uint16_t), false);
     return ReadScalar<uint16_t>(addr);
 }
 
@@ -665,7 +588,7 @@ uint32_t MemoryInline::Read32Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
         ThrowRegisterAccess(addr, sizeof(uint32_t), false);
     }
-    ResolveDeferredReads(addr, sizeof(uint32_t));
+    OpenHeldPages(addr, sizeof(uint32_t), false);
     const uint32_t value = ReadScalar<uint32_t>(addr);
     return value;
 }
@@ -674,7 +597,7 @@ uint64_t MemoryInline::Read64Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
         ThrowRegisterAccess(addr, sizeof(uint64_t), false);
     }
-    ResolveDeferredReads(addr, sizeof(uint64_t));
+    OpenHeldPages(addr, sizeof(uint64_t), false);
     return ReadScalar<uint64_t>(addr);
 }
 
@@ -694,6 +617,7 @@ void MemoryInline::Write8Slow(uint32_t addr, uint8_t val) {
     if (IsMmioAddress(addr)) {
         ThrowRegisterAccess(addr, sizeof(val), true);
     }
+    OpenHeldPages(addr, sizeof(val), true);
     WriteScalar(addr, val);
 }
 
@@ -710,6 +634,7 @@ void MemoryInline::Write16Slow(uint32_t addr, uint16_t val) {
     if (IsMmioAddress(addr)) {
         ThrowRegisterAccess(addr, sizeof(val), true);
     }
+    OpenHeldPages(addr, sizeof(val), true);
     WriteScalar(addr, val);
 }
 
@@ -726,6 +651,7 @@ void MemoryInline::Write32Slow(uint32_t addr, uint32_t val) {
     if (IsMmioAddress(addr)) {
         ThrowRegisterAccess(addr, sizeof(val), true);
     }
+    OpenHeldPages(addr, sizeof(val), true);
     WriteScalar(addr, val);
 }
 
@@ -736,6 +662,7 @@ void MemoryInline::Write64Slow(uint32_t addr, uint64_t val) {
         Write32Slow(addr + 4, static_cast<uint32_t>(val));
         return;
     }
+    OpenHeldPages(addr, sizeof(val), true);
     WriteScalar(addr, val);
 }
 

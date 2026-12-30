@@ -30,8 +30,6 @@ void GX_HLE_PresentDisplayCopy(bool paced = true);
 enum class XfbPresent { Wait, Paced, OnCopy };
 struct XfbCopy;
 XfbPresent VI_HLE_SetXfbReady(const XfbCopy& copy, bool clear);
-void GX_HLE_ExpectCopy(uint32_t addr, uint32_t size);
-void GX_HLE_ClearCopyHint();
 void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros);
 void Audio_HLE_Poll(CpuContext* ctx);
 // Deferred twin of Audio_HLE_Poll for the long host waits that already service

@@ -150,6 +150,7 @@ public class PpcRuntimeHelperTests
         harness.AppendLine("#include <cstring>");
         harness.AppendLine("#include <iostream>");
         harness.AppendLine("#include <limits>");
+        harness.AppendLine("#include \"memory.h\"");
         harness.AppendLine("#include \"ppc_runtime.h\"");
         harness.AppendLine("extern \"C\" void GX_HLE_FIFO_Write8(uint8_t) {}");
         harness.AppendLine("extern \"C\" void GX_HLE_FIFO_Write16(uint16_t) {}");
@@ -200,6 +201,29 @@ public class PpcRuntimeHelperTests
                 if (cpu.gpr[4] != 0x18345678u) return 17;
                 if (cpu.gpr[5] != 0x1A345678u) return 18;
                 if (cpu.gpr[6] != 0x12345678u) return 19;
+
+                Memory::Init(Memory::kMem1Size);
+                uint32_t physical = 0;
+                if (!PPC_FindMappedAddress(0xD0001234u, physical) || physical != 0x10001234u) return 20;
+                if (PPC_ReadSpr(536) != 0x80001FFFu || PPC_FindMappedAddress(0x40000000u, physical)) return 21;
+                // a 1 MiB block, set up lower half first
+                PPC_WriteSpr(541, 0x00500002u);
+                PPC_WriteSpr(540, 0x4000001Fu);
+                if (!PPC_FindMappedAddress(0x400FFFFCu, physical) || physical != 0x005FFFFCu) return 22;
+                if (PPC_FindMappedAddress(0x40100000u, physical)) return 23;
+                // a 128 KiB page table: one page in each of its two hash groups
+                PPC_WriteSpr(25, 0x00200001u);
+                PPC_WriteSegment(0x70000000u, 0x00123456u);
+                if (PPC_ReadSegment(0x7FFFFFFFu) != 0x00123456u) return 24;
+                const uint32_t hash = 0x23456u ^ 0x1234u;
+                Memory::Write32(0x80200000u + (((hash >> 10) & 1u) << 16) + ((hash & 0x3FFu) << 6) + 8u, 0x80000000u | (0x123456u << 7) | 4u);
+                Memory::Write32(0x80200000u + (((hash >> 10) & 1u) << 16) + ((hash & 0x3FFu) << 6) + 12u, 0x00345002u);
+                if (!PPC_FindMappedAddress(0x71234ABCu, physical) || physical != 0x00345ABCu) return 25;
+                const uint32_t other = ~(0x23456u ^ 0x1235u);
+                Memory::Write32(0x80200000u + (((other >> 10) & 1u) << 16) + ((other & 0x3FFu) << 6), 0x80000040u | (0x123456u << 7) | 4u);
+                Memory::Write32(0x80200000u + (((other >> 10) & 1u) << 16) + ((other & 0x3FFu) << 6) + 4u, 0x00777002u);
+                if (!PPC_FindMappedAddress(0x71235010u, physical) || physical != 0x00777010u) return 26;
+                if (PPC_FindMappedAddress(0x71236000u, physical)) return 27;
             """);
         harness.AppendLine("    std::cout << \"ok\";");
         harness.AppendLine("    return 0;");

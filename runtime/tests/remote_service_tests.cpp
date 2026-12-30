@@ -96,6 +96,12 @@ int SDLCALL SDL_hid_write(SDL_hid_device*, const unsigned char* data, size_t siz
     std::lock_guard lock(mutex);
     static size_t nextId = 0;
     static bool unplug = false, stopped = false;
+    if (data[0] == 0x18) {
+        // an adapter that rejects sound must not cost the connection
+        if (data[2] == 0xFF) return -1;
+        reports.push_back({0x22, 0, 0, 0x18, data[2]});
+    }
+    if (data[0] == 0x10 && (data[1] & 1)) reports.push_back({0x22, 0, 0, 0x10, 1});
     if (data[0] == 0x15) {
         unplug = nextId == std::size(ids);
         reports.push_back({0x20, 0, 0, static_cast<uint8_t>(unplug ? 2 : 0), 0, 0, 0x60});
@@ -203,6 +209,33 @@ int main(int argc, char** argv) {
         CHECK(WaitUntil([&] { return client->Slot(0).extension == name; }));
     };
     exchangeReport();
+    auto playSound = [&](uint8_t first, uint8_t rumble = 0) {
+        Bytes sound(22);
+        sound[0] = 0x18;
+        sound[1] = 20 << 3 | rumble;
+        sound[2] = first;
+        client->SendOutputReport(0, sound.data(), sound.size());
+    };
+    // a burst outruns the 150 packets a second a remote can play
+    for (int i = 0; i < 40; ++i) playSound(static_cast<uint8_t>(i));
+    playSound(0xFF);
+    const uint8_t leds[] = {0x11, 0x12};
+    client->SendOutputReport(0, leds, sizeof(leds));
+    Bytes played, input;
+    CHECK(WaitUntil([&] {
+        while (client->PopInputReport(0, input)) {
+            if (input[0] != 0x22) continue;
+            if (input[3] == 0x11) return true;
+            played.push_back(input[4]);
+        }
+        return false;
+    }));
+    CHECK(played.size() >= 3 && played.size() < 20 && played.back() == 39);
+    CHECK(std::is_sorted(played.begin(), played.end()));
+    // a rejected sound still passes on its rumble
+    playSound(0xFF, 1);
+    playSound(0xFF);
+    CHECK(WaitUntil([&] { return client->PopInputReport(0, input) && input[0] == 0x22 && input[3] == 0x10; }));
     expectExtension("Nunchuk", {0x17, 4, 0xA4, 0, 0xFA, 0, 6});
     CHECK(std::getchar() == '\n');
     if (mode == "crash") std::_Exit(0);

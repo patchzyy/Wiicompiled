@@ -1000,9 +1000,44 @@ void TestMotionPlusPassthrough() {
     CHECK(blocked == pad.report);
 }
 
+void TestSpeaker() {
+    Pad pad;
+    pad.remote.Reset(Extension::None);
+    const auto play = [&] {
+        pad.Send({0x18, 0x10, 0x07, 0x80, 0xFF, 0xFF}); // two bytes, the rest is padding
+        return pad.remote.TakeSound();
+    };
+    const auto configure = [&](uint8_t format, uint8_t volume) {
+        pad.Send({0x16, 4, 0xA2, 0, 1, 7, 0, format, 0xD0, 0x07, volume, 0, 0});
+    };
+    configure(0, 127);
+    CHECK(play().empty());
+    pad.Send({0x14, 4});
+    CHECK((play() == std::vector<int16_t>{15, 253, 215, 249}));
+    CHECK(pad.remote.TakeSound().empty());
+    // the prediction carries on between packets, and starts over with a new setup
+    CHECK(play() != std::vector<int16_t>({15, 253, 215, 249}));
+    configure(0, 0);
+    CHECK(play() == std::vector<int16_t>(4, 0));
+    configure(0, 127);
+    CHECK((play() == std::vector<int16_t>{15, 253, 215, 249}));
+    pad.Send({0x19, 4});
+    CHECK(play().empty());
+    pad.Send({0x19, 0});
+    CHECK(play().size() == 4);
+    configure(0x40, 127);
+    CHECK(play().empty());
+    configure(0, 127);
+    pad.Send({0x18, 0xA0, 0x11}); // claims more than it carries
+    CHECK(pad.remote.TakeSound().size() == 2);
+    pad.Send({0x14, 0});
+    CHECK(play().empty());
+}
+
 } // namespace
 
 int main() {
+    TestSpeaker();
     TestSetup();
     TestPartialCalibration();
     TestExtensionReadTracking();

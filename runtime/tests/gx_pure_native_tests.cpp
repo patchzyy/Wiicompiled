@@ -40,7 +40,9 @@ void GxStream::PrepareImmediateDirectDraw() {}
 void GxWorkerReplayFifoWrite(uint32_t, uint32_t) {}
 extern "C" void GX_HLE_FIFO_Write32(uint32_t) {}
 void GxWorkerReplayFifoBurst(const uint8_t*, uint32_t) {}
-void InvalidateEfbCopyDestinationsForRange(uint32_t, uint32_t) {}
+void InvalidateEfbCopyDestinationsForRange(uint32_t, uint32_t, std::span<const uint32_t>) {}
+void GxCopyReadback::Overwritten(uint32_t, uint32_t) {}
+std::vector<uint32_t> GxCopyReadback::CacheOp(uint32_t, uint32_t, bool) { return {}; }
 extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t, uint32_t) {}
 void UpdateMkwDynamicAspectSurface(uint32_t, uint32_t) {}
 void VI_HLE_PollRetrace(CpuContext*) {}

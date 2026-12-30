@@ -298,6 +298,7 @@ void VirtualRemote::Output(const uint8_t* data, size_t size, const RemoteInput& 
         const uint8_t bit = data[0] == 0x13 ? kCamera : kSpeaker;
         if (flags & 4) m_status |= bit;
         else m_status &= ~bit;
+        if (bit == kSpeaker) m_decoder = {};
         break;
     }
     case 0x15:
@@ -315,13 +316,36 @@ void VirtualRemote::Output(const uint8_t* data, size_t size, const RemoteInput& 
         }
         Memory(data, size, hi, lo);
         return;
+    case 0x18:
+        Speaker(data, size);
+        return;
     case 0x19:
+        m_speakerMuted = (flags & 4) != 0;
+        break;
     case 0x1A:
         break;
     default:
         return;
     }
     if (flags & 2) m_replies.push_back({0x22, hi, lo, data[0], 0});
+}
+
+int VirtualRemote::SoundDecoder::Next(int code) {
+    static constexpr std::array<int, 8> scale{230, 230, 230, 230, 307, 409, 512, 614};
+    const int change = step * (2 * (code & 7) + 1) / 8;
+    sample = std::clamp(sample + (code & 8 ? -change : change), -32768, 32767);
+    step = std::clamp(step * scale[code & 7] >> 8, 127, 24576);
+    return sample;
+}
+
+void VirtualRemote::Speaker(const uint8_t* data, size_t size) {
+    // the sdk only ever sends 4-bit adpcm, which is format zero
+    if (!(m_status & VirtualDetail::kSpeaker) || m_speakerMuted || m_speaker[2] != 0) return;
+    const int volume = std::min<int>(m_speaker[5], 127);
+    for (const uint8_t codes : std::span(data + 2, std::min<size_t>(data[1] >> 3, size - 2))) {
+        for (const int code : {codes >> 4, codes & 15})
+            m_sound.push_back(static_cast<int16_t>(m_decoder.Next(code) * volume / 127));
+    }
 }
 
 void VirtualRemote::Memory(const uint8_t* data, size_t size, uint8_t hi, uint8_t lo) {
@@ -360,6 +384,7 @@ void VirtualRemote::Memory(const uint8_t* data, size_t size, uint8_t hi, uint8_t
             for (size_t i = 0; i < length; ++i) WriteMotionPlus(static_cast<uint8_t>(offset + i), data[6 + i]);
         } else if (!error) {
             std::copy_n(data + 6, length, memory.data() + offset);
+            if (memory.data() == m_speaker.data()) m_decoder = {};
             if (extension && offset < 0x50 && offset + length > 0x40) {
                 std::array<uint8_t, 16> key;
                 std::copy_n(memory.data() + 0x40, key.size(), key.begin());

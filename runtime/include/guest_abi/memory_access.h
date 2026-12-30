@@ -59,8 +59,7 @@ extern PageEntry g_pageTable[kPageCount];
 // page is contiguous. This permits any native access up to 8 bytes without a
 // per-access mask/limit check. Zero retains the general PageEntry fallback.
 extern uintptr_t g_fullPageBias[kPageCount];
-// Runtime-active readable biases. Deferred-read pages clear these entries once
-// instead of paying a mode branch on every translated read.
+// Runtime-active readable biases. Hosts without page traps clear them for held pages.
 extern uintptr_t g_fullReadablePageBias[kPageCount];
 // Same encoding, but only for pages proven not to contain executable bytes.
 // Executable-range registration invalidates entries before guest execution.
@@ -75,11 +74,15 @@ struct SparseWritablePageTable {
 };
 extern const SparseWritablePageTable* g_sparseWritablePageTables[kPageCount];
 
-// Nonzero while any registered deferred read overlaps the page. Small
-// mappings (e.g. the 16 KiB locked cache) have no coarse bias entry, so a
-// zero readable bias alone cannot distinguish "deferred content pending"
-// from "small but plain memory"; range resolution needs the explicit flag.
-extern uint8_t g_deferredReadCoveredPages[kPageCount];
+// Nonzero for every 4 KiB page Memory::HoldPages holds back, and for the 1 MiB pages that have one.
+extern uint8_t g_heldPages[kPageCount * kWritableSubPagesPerPage];
+extern uint8_t g_heldCoarsePages[kPageCount];
+
+inline bool AnyHeldPage(uint32_t addr, uint32_t length) {
+    const uint32_t first = addr >> kWritableSubPageShift;
+    const uint32_t last = (addr + (length - 1u)) >> kWritableSubPageShift;
+    return last < first || std::memchr(g_heldPages + first, 1, last - first + 1u) != nullptr;
+}
 
 MKW_MEMORY_NO_INLINE MKW_MEMORY_COLD uint8_t Read8Slow(uint32_t addr);
 MKW_MEMORY_NO_INLINE MKW_MEMORY_COLD uint16_t Read16Slow(uint32_t addr);
@@ -101,7 +104,8 @@ template <typename T>
 MKW_MEMORY_NO_INLINE MKW_MEMORY_COLD void WriteResolvedFallback(uint32_t addr, T value);
 MKW_MEMORY_NO_INLINE MKW_MEMORY_COLD void WriteResolvedFallbackFloat32(uint32_t addr, double val);
 MKW_MEMORY_NO_INLINE MKW_MEMORY_COLD void WriteResolvedFallbackFloat64(uint32_t addr, double val);
-bool ResolveDeferredReads(uint32_t addr, size_t length);
+// opens the held pages of a range as if the guest had touched them.
+MKW_MEMORY_NO_INLINE MKW_MEMORY_COLD void OpenHeldPages(uint32_t addr, size_t length, bool write);
 
 constexpr bool IsMmioAddress(uint32_t addr) {
     return addr >= 0xCC000000u && addr < 0xCE000000u;
@@ -251,6 +255,8 @@ MKW_MEMORY_FORCE_INLINE bool TryGetWritablePointerFast(
         return false;
     }
     if (encodedBias == 0) {
+        if (g_heldPages[firstExactPage] | g_heldPages[lastExactPage])
+            return false;
         const auto* subTable = g_sparseWritablePageTables[coarsePage];
         if (subTable != nullptr) {
             encodedBias = subTable->encodedBias[
@@ -289,7 +295,7 @@ MKW_MEMORY_FORCE_INLINE bool TryGetWritablePointerFast(
     return true;
 }
 
-// Flat form: guest_flat_memory.h's page protections already answer mapped/non-deferred/non-executable, so resolving is pure address arithmetic.
+// Flat form: guest_flat_memory.h's page protections already answer mapped/not held/non-executable, so resolving is pure address arithmetic.
 // Two checks stay inline: a wrapped guest address can't survive 64-bit `host + rangeOffset`, and an MMIO write's value isn't recoverable from a
 // fault record, so a write touching that window must resolve null and fall back to Memory::Write*. Checking both range endpoints is a complete
 // proof since length <= kPageSize (1 MiB) can't straddle the 32 MiB MMIO window.
@@ -301,7 +307,7 @@ MKW_MEMORY_FORCE_INLINE uint8_t* ResolveRangeHost(uint32_t base, int32_t minOffs
     if (GuestFlat::RequiresCheckedAccess()) {
         // A host page can cover multiple independently-special Wii pages.
         // Returning null keeps resolved accesses on the checked Memory::*
-        // path, which materializes deferred reads and applies write policy.
+        // path, which opens held pages and applies write policy.
         (void)needsWrite;
         return nullptr;
     }
@@ -810,8 +816,8 @@ MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat64(uint8_t* r, uint32_t o, uint32
 //
 // When a host VM page is larger than a 4 KiB Wii page, guest-view protections
 // cannot distinguish adjacent special Wii pages. The general FlatRead*/
-// FlatWrite* helpers then use the checked page-table path, which materializes
-// deferred reads and applies executable-write/MMIO policy before touching RAM.
+// FlatWrite* helpers then use the checked page-table path, which opens
+// held pages and applies executable-write/MMIO policy before touching RAM.
 // FlatWriteRam* remains direct because the translator emits it only for
 // addresses it has proven are ordinary RAM.
 
@@ -946,7 +952,7 @@ inline void CopyByteLoopPrefix(uint32_t& src, uint32_t& dst, uint32_t& count) {
     if (Step == 1 ? (to > from && to - from < count) : (from > to && from - to < count))
         return;
     if (!g_fullReadablePageBias[from >> kPageShift] || !g_fullWritablePageBias[to >> kPageShift] ||
-        g_deferredReadCoveredPages[to >> kPageShift])
+        AnyHeldPage(from, count) || AnyHeldPage(to, count))
         return;
 
     constexpr uint32_t skip = Step == 1 ? 0 : 1;
@@ -958,11 +964,9 @@ inline void CopyByteLoopPrefix(uint32_t& src, uint32_t& dst, uint32_t& count) {
 }
 
 MKW_MEMORY_NO_INLINE MKW_MEMORY_COLD inline void WriteZero32Slow(uint32_t alignedAddress) {
-    // These writes go through the host alias, which bypasses the guest view's
-    // deferred-read trap; materialize first so a later fault cannot overwrite
-    // the zeroed line with the pending copy.
-    if (g_deferredReadCoveredPages[alignedAddress >> kPageShift] != 0)
-        ResolveDeferredReads(alignedAddress, 32u);
+    // The host alias these writes use never traps.
+    if (g_heldPages[alignedAddress >> kWritableSubPageShift] != 0)
+        OpenHeldPages(alignedAddress, 32u, true);
     for (uint32_t offset = 0; offset < 32u; offset += 4u) {
         Memory::Write32(alignedAddress + offset, 0u);
     }
@@ -977,7 +981,7 @@ MKW_MEMORY_FORCE_INLINE void FlatZero32(uint32_t address) {
     const uint32_t aligned = address & ~31u;
     if (!GuestFlat::RequiresCheckedAccess()) [[likely]] {
         const uintptr_t encodedBias = g_fullWritablePageBias[aligned >> kPageShift];
-        if (encodedBias != 0 && g_deferredReadCoveredPages[aligned >> kPageShift] == 0) [[likely]] {
+        if (encodedBias != 0 && g_heldPages[aligned >> kWritableSubPageShift] == 0) [[likely]] {
             std::memset(reinterpret_cast<uint8_t*>((encodedBias - 1u) + aligned), 0, 32u);
             return;
         }

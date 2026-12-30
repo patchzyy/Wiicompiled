@@ -40,7 +40,9 @@ void BeginInline(PerfStats::WaitSite site) { Sync(site); ++detail::t_inlineDepth
 void EndInline() { --detail::t_inlineDepth; }
 } // namespace GxWorker
 
-void InvalidateEfbCopyDestinationsForRange(uint32_t address, uint32_t size) {
+void GxCopyReadback::Overwritten(uint32_t, uint32_t) {}
+std::vector<uint32_t> GxCopyReadback::CacheOp(uint32_t, uint32_t, bool) { return {}; }
+void InvalidateEfbCopyDestinationsForRange(uint32_t address, uint32_t size, std::span<const uint32_t>) {
     TextureBindingTest::retiredRanges.emplace_back(address, size);
 }
 extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t, uint32_t) {}

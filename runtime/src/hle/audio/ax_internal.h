@@ -89,8 +89,8 @@ extern std::atomic<uint8_t*> g_mixMem1;
 extern std::atomic<uint8_t*> g_mixMem2;
 
 // True only on the mix worker thread. Guest-thread callers keep the exact
-// fallback behaviour they had before (Memory::Read*/Write*, which materializes
-// deferred reads and reports access violations); the worker instead fails safe.
+// fallback behaviour they had before (Memory::Read*/Write*, which reports
+// access violations); the worker instead fails safe.
 extern thread_local bool t_onMixWorker;
 
 void ReportMixAddressOutOfRange(uint32_t addr, size_t bytes);

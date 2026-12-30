@@ -395,16 +395,24 @@ public class PpcLifterAdditionalCoverageTests
         Assert.Equal("PPC_WriteSpr", Assert.IsType<IrCall>(mtsprFallbackIr[1]).Target);
 
         var mtsr = Instruction(0, "mtsr", new PpcImmediateOperand(3), Gpr(16));
-        Assert.IsType<IrComment>(Assert.Single(Assert.Single(lifter.Lift(new[] { mtsr })).Ir));
+        AssertSegmentCall(mtsr, "PPC_WriteSegment", 0x30000000L, "r16");
 
         var mtsrin = Instruction(0, "mtsrin", Gpr(16), Gpr(17));
-        Assert.IsType<IrComment>(Assert.Single(Assert.Single(lifter.Lift(new[] { mtsrin })).Ir));
+        AssertSegmentCall(mtsrin, "PPC_WriteSegment", "r17", "r16");
 
-        var mfsr = Instruction(0, "mfsr", Gpr(17), new PpcImmediateOperand(3));
-        Assert.Equal(0, Assert.IsType<IrAssign>(Assert.Single(Assert.Single(lifter.Lift(new[] { mfsr })).Ir)).Value.Constant);
+        var mfsr = Instruction(0, "mfsr", Gpr(17), new PpcImmediateOperand(15));
+        Assert.Equal("r17", AssertSegmentCall(mfsr, "PPC_ReadSegment", (long)unchecked((int)0xF0000000)).Destination);
 
         var mfsrin = Instruction(0, "mfsrin", Gpr(18), Gpr(19));
-        Assert.Equal(0, Assert.IsType<IrAssign>(Assert.Single(Assert.Single(lifter.Lift(new[] { mfsrin })).Ir)).Value.Constant);
+        Assert.Equal("r18", AssertSegmentCall(mfsrin, "PPC_ReadSegment", "r19").Destination);
+
+        IrCall AssertSegmentCall(PpcInstruction ins, string target, params object[] arguments)
+        {
+            var call = Assert.IsType<IrCall>(Assert.Single(Assert.Single(lifter.Lift(new[] { ins })).Ir));
+            Assert.Equal(target, call.Target);
+            Assert.Equal(arguments, call.Arguments.Select(a => a.RegisterName ?? (object)a.Constant!.Value));
+            return call;
+        }
 
         var mulhwuDot = Instruction(0, "mulhwu.", Gpr(18), Gpr(19), Gpr(20));
         Assert.Contains(Assert.Single(lifter.Lift(new[] { mulhwuDot })).Ir, ins => ins is IrSetCrField);

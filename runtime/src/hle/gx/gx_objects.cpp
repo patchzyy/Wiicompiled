@@ -1,3 +1,4 @@
+#include "gx_copy_readback.h"
 #include "gx_internal.h"
 #include "runtime_log.h"
 
@@ -545,7 +546,7 @@ GXTexObj* TryGetHostTexObj(uint32_t addr) {
     return nullptr;
 }
 
-void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size) {
+void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size, std::span<const uint32_t> keep) {
     if (size == 0) {
         return;
     }
@@ -554,7 +555,7 @@ void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size) {
     // commonly fill and flush a newly recycled heap block before constructing
     // its texture object; the flush is the only authoritative indication that
     // an older GPU-only EFB copy at that address is no longer the source.
-    InvalidateEfbCopyDestinationsForRange(addr, size);
+    InvalidateEfbCopyDestinationsForRange(addr, size, keep);
 
     const uint64_t dirtyStart = CanonicalizeGxMainRamAddress(addr);
     const uint64_t dirtyEnd = dirtyStart + size;
@@ -594,6 +595,15 @@ void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size) {
 // Defined in gx_dl.cpp.
 extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t addr, uint32_t size);
 
+static void NotifyMemoryWrite(uint32_t addr, uint32_t size, std::vector<uint32_t> keep) {
+    // Ordered with recorded GX work: retiring EFB copy textures emits aurora commands.
+    GxWorker::Run([addr, size, keep = std::move(keep)] {
+        MarkTexObjsDirtyForRange(addr, size, keep);
+        MarkTlutObjsDirtyForRange(addr, size);
+    });
+    GxNotifyDisplayListMemoryWrite(addr, size);
+}
+
 // Single entry point for DMA-class host writes into guest RAM (DVD reads, DCZeroRange, locked
 // cache stores) that the SDK brackets with DCInvalidateRange rather than a flush, so the normal
 // DC flush/store interceptors never see them. Without this call, GX caches keyed on guest bytes
@@ -602,12 +612,15 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size) {
     if (size == 0) {
         return;
     }
-    // Ordered with recorded GX work: retiring EFB copy textures emits aurora commands.
-    GxWorker::Run([addr, size] {
-        MarkTexObjsDirtyForRange(addr, size);
-        MarkTlutObjsDirtyForRange(addr, size);
-    });
-    GxNotifyDisplayListMemoryWrite(addr, size);
+    GxCopyReadback::Overwritten(addr, size);
+    NotifyMemoryWrite(addr, size, {});
+}
+
+// A data-cache flush, store or invalidate. It only changes what the GPU sees where the CPU wrote.
+extern "C" void GxNotifyGuestCacheOp(uint32_t addr, uint32_t size, bool invalidate) {
+    if (size != 0) {
+        NotifyMemoryWrite(addr, size, GxCopyReadback::CacheOp(addr, size, invalidate));
+    }
 }
 
 GXTlutObj* CreateHostTlutObj(uint32_t addr) {

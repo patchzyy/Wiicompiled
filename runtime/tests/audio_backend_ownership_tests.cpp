@@ -1,4 +1,5 @@
 #include "audio_backend.h"
+#include "controller_speakers.h"
 #include "audio_dma_clock.h"
 #include "hle/audio/ai_dma.h"
 #include <SDL3/SDL_init.h>
@@ -347,7 +348,13 @@ int main() {
                     "retry lost or duplicated subsystem ownership");
         }
         failFormat = false;
+        using namespace ControllerSpeakers;
+        volume[PS4] = 0.75f;
         audio.SetMasterVolume(0.25f);
+        audio.SetMuted(true);
+        Require(Gain(PS4) == 0 && Gain(PS5) == 0, "mute left controller audio playing");
+        audio.SetMuted(false);
+        Require(Gain(PS4) == 0.75f && Gain(PS5) == 1.0f, "master volume or mute changed speaker levels");
         audio.SetSilenced(true);
         Require(gain == 0.0f && audio.Init(32000, 2) && gain == 0.0f,
                 "format replacement lost silence");

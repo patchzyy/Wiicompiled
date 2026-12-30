@@ -281,6 +281,7 @@
 {"Name":"GXLoadTexObjPreLoaded","Length":89,"Hash":"18d0d4505d514421b2181520621912f5","Calls":{},"Data":{"56":"__GXData","69":"__GXData"},"Pointers":{"56":"GX::sData","69":"GX::sData"}}
 {"Name":"GXLoadTlut","Length":37,"Hash":"64ee39bf16bb260625a08956a09877bd","Calls":{"12":"__GXFlushTextureState","21":"__GXFlushTextureState"},"Data":{"2":"__GXData"},"Pointers":{"2":"GX::sData"},"Context":"b24e4b65796de596d537678f50c22124"}
 {"Name":"GXLoadTlut","Length":37,"Hash":"ccfcdeebe989e509585c8cb2c00d9990","Calls":{"12":"__GXFlushTextureState","21":"__GXFlushTextureState"},"Data":{"2":"__GXData"},"Pointers":{"2":"GX::sData"}}
+{"Name":"GXPeekARGB","Length":6,"Hash":"a4931bb1d3f02a93fdd9112c90abdb88","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"GXPeekZ","Length":8,"Hash":"56cff3084e103550ecf0997db8d47e2a","Calls":{},"Data":{},"Pointers":{},"Context":"d9493bb04a2f44063be6303d73ec0d64"}
 {"Name":"GXPixModeSync","Length":9,"Hash":"a279a3fc17de4fea2507e469e374a280","Calls":{},"Data":{"4":"__GXData"},"Pointers":{"4":"GX::sData"},"Context":"f897c4e421e2ddf48a52ee8429cfa183"}
 {"Name":"GXPokeAlphaMode","Length":4,"Hash":"79fcfbee0bb4bbfe013c442e2cd1c09a","Calls":{},"Data":{"0":"__peReg"},"Pointers":{}}

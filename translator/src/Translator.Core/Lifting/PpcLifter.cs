@@ -1577,23 +1577,21 @@ public sealed partial class PpcLifter
 
             case "mtsr" when operands.Count == 2:
                 {
-                    var sr = ParseImmediate(operands[0]);
-                    // Move To Segment Register - no-op in HLE (no real MMU)
-                    return new[] { new IrComment($"mtsr {sr} @ 0x{ins.Address:X8} (no-op)") };
+                    var segment = IrValue.Imm(unchecked((int)((uint)ParseImmediate(operands[0]) << 28)));
+                    return new[] { new IrCall(string.Empty, "PPC_WriteSegment", new[] { segment, IrValue.Register(operands[1]) }) };
                 }
 
             case "mtsrin" when operands.Count == 2:
-                return new[] { new IrComment($"mtsrin @ 0x{ins.Address:X8} (no-op)") };
+                return new[] { new IrCall(string.Empty, "PPC_WriteSegment", new[] { IrValue.Register(operands[1]), IrValue.Register(operands[0]) }) };
 
             case "mfsr" when operands.Count == 2:
                 {
-                    var dest = operands[0];
-                    var sr = ParseImmediate(operands[1]);
-                    return new[] { new IrAssign(dest, IrValue.Imm(0)) };
+                    var segment = IrValue.Imm(unchecked((int)((uint)ParseImmediate(operands[1]) << 28)));
+                    return new[] { new IrCall(operands[0], "PPC_ReadSegment", new[] { segment }) };
                 }
 
             case "mfsrin" when operands.Count == 2:
-                return new[] { new IrAssign(operands[0], IrValue.Imm(0)) };
+                return new[] { new IrCall(operands[0], "PPC_ReadSegment", new[] { IrValue.Register(operands[1]) }) };
 
 
             case "stfd" when operands.Count == 2:

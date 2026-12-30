@@ -102,6 +102,7 @@ extern "C" void OSSuspendThread_HLE(CpuContext* cpu)
 }
 extern "C" void OSResumeThread_HLE(CpuContext*) { std::abort(); }
 
+extern "C" void GxNotifyGuestCacheOp(uint32_t, uint32_t, bool) {}
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t address, uint32_t size)
 {
     Require(std::this_thread::get_id() == guestThread, "worker notified gx directly");

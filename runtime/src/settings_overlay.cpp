@@ -2,6 +2,7 @@
 #include "settings_scale.h"
 #include "gx_worker.h"
 #include "audio_backend.h"
+#include "controller_speakers.h"
 #include "aurora_events.h"
 #include "controller_button_names.h"
 #include "controller_mapping_wizard.h"
@@ -999,6 +1000,27 @@ void DrawControllerSettings() {
     DrawRumbleSettings();
 }
 
+void DrawSpeakerSettings() {
+    int percent = static_cast<int>(std::lround(RuntimeConfigFile::WiiSpeakerVolume() / 1.27f));
+    if (ImGui::SliderInt("Wii Remote Speaker", &percent, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
+        RuntimeConfigFile::SetWiiSpeakerVolume(static_cast<int32_t>(std::lround(percent * 1.27f)));
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("The console's own setting, read when a game starts. Also applies to the PS4 and PS5 speakers.");
+    }
+    constexpr std::array<const char*, ControllerSpeakers::Count> labels{"PS4 Speaker", "PS5 Speaker"};
+    for (size_t i = 0; i < labels.size(); ++i) {
+        percent = static_cast<int>(std::lround(ControllerSpeakers::volume[i].load() * 100.0f));
+        if (ImGui::SliderInt(labels[i], &percent, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
+            ControllerSpeakers::volume[i] = percent / 100.0f;
+            RuntimeConfigFile::SetSpeakerVolume(i, percent / 100.0f);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Requires Windows and a USB connection to a DualShock 4 v2 or DualSense.");
+        }
+    }
+}
+
 void DrawAudioSettings() {
     ImGui::SetNextItemWidth(Scaled(220.0f));
     if (ImGui::SliderInt("Master", &g_audioVolumePercent, 0, 100, "%d%%")) {
@@ -1017,6 +1039,8 @@ void DrawAudioSettings() {
     ImGui::SameLine();
     DrawKeyBinding("Mute shortcut", g_muteHotkey, RebindKind::MuteHotkey, 0,
                    std::max(Scaled(60.0f), labelColumn - ImGui::GetCursorPosX()));
+    ImGui::Separator();
+    DrawSpeakerSettings();
     ImGui::Separator();
     if (ImGui::Checkbox("Mix audio on a worker thread", &g_audioMixWorker)) {
         // Applies immediately: SetMixWorkerEnabled joins any in-flight mix
@@ -1932,6 +1956,9 @@ void InitializeRuntimeSettings() noexcept {
     ApplyConfiguredMappings();
     AudioBackend::Instance().SetMasterVolume(static_cast<float>(g_audioVolumePercent) / 100.0f);
     AudioBackend::Instance().SetMuted(g_audioMuted);
+    for (size_t i = 0; i < ControllerSpeakers::Count; ++i) {
+        ControllerSpeakers::volume[i] = RuntimeConfigFile::Get().speakerVolumes[i].value_or(1.0f);
+    }
     if (g_gameHooks.applySettings) {
         g_gameHooks.applySettings();
     }

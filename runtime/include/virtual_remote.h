@@ -9,6 +9,7 @@
 #include <deque>
 #include <initializer_list>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace Wiimote {
@@ -61,8 +62,11 @@ public:
     void SetSniffInterval(uint16_t slots);
     void Output(const uint8_t* data, size_t size, const RemoteInput& input);
     bool Pop(std::vector<uint8_t>& report, const RemoteInput& input, uint64_t nowUs);
+    // what the game played since the last call, 6 kHz mono
+    std::vector<int16_t> TakeSound() { return std::exchange(m_sound, {}); }
 
 private:
+    void Speaker(const uint8_t* data, size_t size);
     void UpdateInput(const RemoteInput& input);
     void Memory(const uint8_t* data, size_t size, uint8_t hi, uint8_t lo);
     void Format(std::vector<uint8_t>& report, const RemoteInput& input);
@@ -73,6 +77,15 @@ private:
     void FollowMotion(const RemoteInput& input);
     void MotionPlusData(uint8_t* out, const RemoteInput& input) const;
 
+    // yamaha adpcm
+    struct SoundDecoder {
+        int sample = 0, step = 127;
+        int Next(int code);
+    };
+
+    bool m_speakerMuted = false;
+    SoundDecoder m_decoder;
+    std::vector<int16_t> m_sound;
     uint8_t m_status = 0;
     uint8_t m_mode = 0x30;
     bool m_continuous = false;

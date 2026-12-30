@@ -46,6 +46,7 @@ constexpr auto kAutoPairPause = std::chrono::seconds(4);
 constexpr int kReadTimeoutMs = 200;
 constexpr size_t kInputQueueLimit = 32;
 constexpr uint8_t kReportSpeakerData = 0x18;
+constexpr int kSoundQueueLimit = 6;
 
 enum class Phase : uint8_t {
     Waiting,    // available to the game
@@ -265,16 +266,14 @@ void Manager::SendOutputReport(size_t slot, const uint8_t* report, size_t size) 
     if (!remote || !remote->alive || size < 2) return;
     std::lock_guard lock(remote->mutex);
     if (remote->phase != Phase::Linked) return;
-    const bool rumble = (report[1] & 0x01) != 0;
-    const bool rumbleChanged = remote->gameRumble != rumble;
-    remote->gameRumble = rumble;
-    // speaker data still carries rumble changes even when we skip the audio
-    if (report[0] == kReportSpeakerData) {
-        if (!rumbleChanged) return;
-        remote->writes.push_back({0x10, static_cast<uint8_t>(rumble ? 0x01 : 0x00)});
-    } else {
-        remote->writes.emplace_back(report, report + size);
+    remote->gameRumble = (report[1] & 0x01) != 0;
+    // a stalled link drops the oldest sound, everything else stays in order
+    const auto isSound = [](const Report& queued) { return queued[0] == kReportSpeakerData; };
+    auto& writes = remote->writes;
+    if (report[0] == kReportSpeakerData && std::count_if(writes.begin(), writes.end(), isSound) >= kSoundQueueLimit) {
+        writes.erase(std::find_if(writes.begin(), writes.end(), isSound));
     }
+    writes.emplace_back(report, report + size);
     remote->writeCv.notify_one();
 }
 
@@ -725,8 +724,23 @@ void Manager::WriteLoop(std::shared_ptr<Remote> remote) {
     auto lastStatus = Clock::time_point{};
     bool blinkOn = false;
     bool appliedRumble = false;
+    auto nextSound = Clock::time_point{};
     const auto write = [&](const Report& report) {
-        if (SDL_hid_write(remote->device, report.data(), report.size()) < 0) {
+        const bool sound = report[0] == kReportSpeakerData;
+        if (sound) {
+            // the remote plays two samples per byte at 6 kHz and hardly buffers any
+            std::this_thread::sleep_until(nextSound);
+            nextSound = std::max(nextSound, Clock::now() - std::chrono::milliseconds(3)) +
+                        std::chrono::microseconds((report[1] >> 3) * 1'000'000 / 3'000);
+        }
+        bool written = SDL_hid_write(remote->device, report.data(), report.size()) >= 0;
+        if (!written && sound) {
+            // some adapters reject the sound even when everything else works
+            const uint8_t rumble[]{0x10, static_cast<uint8_t>(report[1] & 0x01)};
+            if ((rumble[1] != 0) == appliedRumble && Clock::now() - lastWrite < kKeepAlive) return true;
+            written = SDL_hid_write(remote->device, rumble, sizeof(rumble)) >= 0;
+        }
+        if (!written) {
             remote->alive = false;
             return false;
         }

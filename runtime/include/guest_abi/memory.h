@@ -9,7 +9,7 @@
 
 class Memory {
 public:
-    using DeferredReadCallback = bool (*)(void* user);
+    using HeldAccessHandler = void (*)(uint32_t addr, bool write);
 
     static constexpr size_t kMem1Size = 24u * 1024u * 1024u;
     static constexpr size_t kMem2Size = 128u * 1024u * 1024u;
@@ -107,9 +107,11 @@ public:
     static uint8_t* GetPointer(uint32_t addr, size_t length);
     static bool Contains(uint32_t addr, size_t length = 1);
 
-    static uint64_t RegisterDeferredRead(uint32_t addr, size_t length,
-                                         DeferredReadCallback callback, void* user);
-    static void ClearDeferredReads();
+    // Holds back the 4 KiB pages of a range. The first guest access to one opens it and calls the
+    // handler before it goes through. GetPointer is the host's own view and never traps.
+    static void SetHeldAccessHandler(HeldAccessHandler handler);
+    static void HoldPages(uint32_t addr, size_t length);
+    static void OpenPages(uint32_t addr, size_t length);
 
     // sizeBytes reports the storage actually allocated, which is not always the
     // configured size (aliased MEM1/MEM2 windows are clamped to what is behind

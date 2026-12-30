@@ -534,6 +534,7 @@ extern "C" int32_t NAND_IOS_Read_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t l
         LogNandError("IOS_Read", "invalid buffer 0x%08X length=%u", bufferPtr, length);
         return ISFS_EINVAL;
     }
+    MemoryInline::OpenHeldPages(bufferPtr, length, true);
     auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
     return NandFile::Read(handle->file, handle->mode, buffer, length).value_or(ISFS_EACCESS);
 }
@@ -551,6 +552,7 @@ extern "C" int32_t NAND_IOS_Write_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t 
         LogNandError("IOS_Write", "invalid buffer 0x%08X length=%u", bufferPtr, length);
         return ISFS_EINVAL;
     }
+    MemoryInline::OpenHeldPages(bufferPtr, length, false);
     const auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
     return NandFile::Write(handle->file, handle->mode, buffer, length).value_or(ISFS_EACCESS);
 }

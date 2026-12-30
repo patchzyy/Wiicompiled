@@ -1230,6 +1230,7 @@ void CancelSleepTimer(uint32_t thread) { if (g_sleepTimer == thread) g_sleepTime
 void ClearOutstandingPark(uint32_t thread) { if (g_outstandingPark == thread) g_outstandingPark = 0; }
 } // namespace OsHleInternal
 
+extern "C" void GxNotifyGuestCacheOp(uint32_t, uint32_t, bool) {}
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t address, uint32_t size)
 {
     CHECK(std::this_thread::get_id() == g_guestId);

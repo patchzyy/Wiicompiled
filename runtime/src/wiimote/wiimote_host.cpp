@@ -1,6 +1,7 @@
 #include "wiimote_host.h"
 
 #include "controller_button_names.h"
+#include "controller_speakers.h"
 #include "input_bindings.h"
 #include "physical_remotes.h"
 #include "remote_client.h"
@@ -25,6 +26,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 extern "C" bool PAD_HLE_RumbleEnabled();
@@ -185,6 +187,7 @@ public:
 private:
     bool ReadPhysical(size_t slot, std::vector<uint8_t>& report);
     std::array<ExtensionState, Bluetooth::kRemoteSlots> m_extensions{};
+    std::array<bool, Bluetooth::kRemoteSlots> m_rumble{};
     MouseIrReports m_mouseReports;
 };
 
@@ -192,6 +195,7 @@ void SampleMapped() {
     const int index = GamepadIndex(mapped->deviceId, mapped->device);
     auto* pad = index < 0 ? nullptr : PADGetSDLGamepadForIndex(index);
     mapped->Sample(pad);
+    ControllerSpeakers::SetPad(pad);
     int port = -1;
     if (mapped->exclusive && pad) {
         for (int i = 0; i < PAD_CHANMAX; ++i)
@@ -259,11 +263,21 @@ bool GameHost::ReadPhysical(size_t slot, std::vector<uint8_t>& report) {
 void GameHost::SendOutputReport(size_t slot, const uint8_t* report, size_t size) {
     if (auto* pad = Mapped(slot)) {
         std::lock_guard lock(pad->mutex);
-        if (pad->link == Bluetooth::LinkState::Ready) pad->protocol.Output(report, size, pad->GuestInput());
+        if (pad->link != Bluetooth::LinkState::Ready) return;
+        pad->protocol.Output(report, size, pad->GuestInput());
+        if (const auto sound = pad->protocol.TakeSound(); !sound.empty()) ControllerSpeakers::Submit(sound);
         return;
     }
     if (slot >= m_extensions.size() || size == 0) return;
     m_extensions[slot].ObserveOutput(report, size);
+    const uint8_t rumble = size >= 2 ? report[1] & 1 : 0;
+    const bool rumbleChanged = std::exchange(m_rumble[slot], rumble != 0) != (rumble != 0);
+    if (report[0] == 0x18 && ControllerSpeakers::muted) {
+        // speaker data can carry the only rumble change
+        const uint8_t change[]{0x10, rumble};
+        if (rumbleChanged) Backend().SendOutputReport(slot, change, sizeof(change));
+        return;
+    }
     if (slot == 0 && g_useMouse) {
         m_mouseReports.ObserveOutput(report, size);
         if (size >= 3 && report[0] == 0x12) {
@@ -294,6 +308,7 @@ void GameHost::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
     }
     if (state == Bluetooth::LinkState::Down) {
         m_extensions[slot] = {};
+        m_rumble[slot] = false;
         if (slot == 0) m_mouseReports = {};
     }
     Backend().OnLinkStateChanged(slot, state);
@@ -397,6 +412,7 @@ void Initialize() {
 }
 
 void Shutdown() {
+    ControllerSpeakers::Shutdown();
     if (client) DisconnectRemoteService();
     else if (g_enabled) StopPhysical();
 }

@@ -23,7 +23,8 @@ uint32_t lastWake = 0;
 void (*onSleep)(CpuContext*) = nullptr;
 uint32_t dmaAddress = 0;
 uint32_t dmaBytes = 0;
-uint32_t expectedCopy = 0, expectedSize = 0;
+uint32_t cacheOp = 0, cacheOpSize = 0;
+bool cacheOpInvalidates = false;
 const bool missingSymbols = std::getenv("MKW_TEST_MISSING_OS_SYMBOLS") != nullptr;
 bool completed = false;
 bool failGxCallback = false;
@@ -104,12 +105,15 @@ uint64_t MemoryInline::Read64Slow(uint32_t address)
 }
 void MemoryInline::Write16Slow(uint32_t address, uint16_t value) { BigEndian::Write16(Memory::GetPointer(address, 2), value); }
 void MemoryInline::Write32Slow(uint32_t address, uint32_t value) { BigEndian::Write32(Memory::GetPointer(address, 4), value); }
+void MemoryInline::OpenHeldPages(uint32_t, size_t, bool) {}
 void MemoryInline::Write64Slow(uint32_t address, uint64_t value) { BigEndian::Write64(Memory::GetPointer(address, 8), value); }
 
 extern "C" uint64_t PPC_ReadTimeBase() { return ticks; }
-void GX_HLE_ExpectCopy(uint32_t address, uint32_t size) {
-    expectedCopy = address;
-    expectedSize = size;
+extern "C" void GxNotifyGuestCacheOp(uint32_t address, uint32_t size, bool invalidate)
+{
+    cacheOp = address;
+    cacheOpSize = size;
+    cacheOpInvalidates = invalidate;
 }
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t address, uint32_t size)
 {
@@ -396,14 +400,15 @@ void TestCache(CpuContext& cpu)
     std::vector<DmaWrite> deferred;
     t_deferredDmaWrites = &deferred;
     dmaBytes = 0;
-    expectedSize = 0;
+    cacheOpSize = 0;
     DCFlushRange_HLE(dest + 31, 2);
-    Require(!expectedSize, "flush requested a readback");
     t_deferredDmaWrites = nullptr;
-    Require(!dmaBytes && deferred.size() == 1 && deferred[0].addr == dest && deferred[0].size == 64,
+    Require(!dmaBytes && !cacheOpSize && deferred.size() == 1 && deferred[0].addr == dest && deferred[0].size == 64,
             "worker flush bypassed deferred dma notifications");
     DCInvalidateRange_HLE(dest + 31, 2);
-    Require(expectedCopy == dest && expectedSize == 64, "invalidate missed the normalized copy range");
+    Require(cacheOp == dest && cacheOpSize == 64 && cacheOpInvalidates, "invalidate missed the normalized range");
+    DCStoreRange_HLE(dest, 32);
+    Require(cacheOpSize == 32 && !cacheOpInvalidates && !dmaBytes, "a store was reported as something else");
 }
 
 void TestPowerCallback(CpuContext& cpu)

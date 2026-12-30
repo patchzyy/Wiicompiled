@@ -8,8 +8,9 @@ PageEntry g_pageTable[kPageCount]{};
 uintptr_t g_fullPageBias[kPageCount]{};
 uintptr_t g_fullReadablePageBias[kPageCount]{};
 uintptr_t g_fullWritablePageBias[kPageCount]{};
+uint8_t g_heldPages[kPageCount * kWritableSubPagesPerPage]{};
 const SparseWritablePageTable* g_sparseWritablePageTables[kPageCount]{};
-uint8_t g_deferredReadCoveredPages[kPageCount]{};
+uint8_t g_heldCoarsePages[kPageCount]{};
 }
 
 namespace RecompMod {

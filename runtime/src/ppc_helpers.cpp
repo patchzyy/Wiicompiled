@@ -43,7 +43,55 @@ constexpr uint32_t kBroadwayXerMask = 0xE000FF7Fu; // so, ov, ca, byte compare a
 // dedup state has no business costing 4 KiB of .bss.
 std::bitset<2048> g_warnedSprRead{};
 std::bitset<2048> g_warnedSprWrite{};
-std::array<uint32_t, 2048> g_sprShadow{};
+
+constexpr uint32_t kSprSdr1 = 25u;
+constexpr uint32_t kSprDbat0 = 536u;
+constexpr uint32_t kSprDbat4 = 568u;
+
+// block mappings as the system leaves them for a game: both memories cached, and uncached for data
+std::array<uint32_t, 2048> g_sprShadow = [] {
+    std::array<uint32_t, 2048> spr{};
+    auto map = [&spr](uint32_t upper, uint32_t virtualBase, uint32_t physicalBase) {
+        spr[upper] = virtualBase | 0x1FFFu;     // 256 MiB
+        spr[upper + 1] = physicalBase | (virtualBase >= 0xC0000000u ? 0x2Au : 0x02u);
+    };
+    map(528, 0x80000000u, 0u); // IBAT0
+    map(560, 0x90000000u, 0x10000000u); // IBAT4
+    map(kSprDbat0, 0x80000000u, 0u);
+    map(kSprDbat0 + 2, 0xC0000000u, 0u);
+    map(kSprDbat4, 0x90000000u, 0x10000000u);
+    map(kSprDbat4 + 2, 0xD0000000u, 0x10000000u);
+    return spr;
+}();
+std::array<uint32_t, 16> g_segments{};
+
+bool IsBlockMapping(uint32_t spr)
+{
+    return (spr >= 528u && spr <= 543u) || (spr >= 560u && spr <= 575u);
+}
+
+bool FindInBlock(uint32_t upperSpr, uint32_t address, uint32_t& physical)
+{
+    const uint32_t upper = g_sprShadow[upperSpr];
+    const uint32_t offsetMask = ((upper & 0x1FFCu) << 15) | 0x1FFFFu;
+    if ((upper & 3u) == 0 || ((address ^ upper) & ~offsetMask) != 0)
+    {
+        return false;
+    }
+    physical = (g_sprShadow[upperSpr + 1] & ~offsetMask) | (address & offsetMask);
+    return true;
+}
+
+// our own view of guest memory has something else at an address
+bool ConflictsWithFixedView(uint32_t address, uint32_t physical)
+{
+    switch (address >> 28)
+    {
+        case 0x8: case 0x9: case 0xC: case 0xD: return physical != (address & 0x1FFFFFFFu);
+        case 0x0: case 0x1: case 0xE: return physical != address;
+        default: return false;
+    }
+}
 uint32_t g_reservationAddr = 0;
 bool g_hasReservation = false;
 const auto g_timeBaseStart = std::chrono::steady_clock::now();
@@ -104,6 +152,19 @@ inline void WarnOnce(std::bitset<N>& warned, uint32_t spr, const char* op)
         warned.set(spr);
     }
     RT_LOG(RT_TAG_RUNTIME) << "PPC_" << op << " unhandled SPR " << spr << " (defaulting to 0)" << std::endl;
+}
+
+// the upper half goes last when a block is set up, so both halves are final by then
+void CheckBlockMapping(uint32_t upperSpr)
+{
+    const uint32_t start = g_sprShadow[upperSpr] & 0xFFFE0000u;
+    uint32_t physical = 0;
+    if (FindInBlock(upperSpr, start, physical) && ConflictsWithFixedView(start, physical) && !g_warnedSprWrite.test(upperSpr))
+    {
+        g_warnedSprWrite.set(upperSpr);
+        RT_LOG(RT_TAG_RUNTIME) << "WARNING the game maps 0x" << std::hex << start << " to physical 0x" << physical
+                               << std::dec << " (SPR " << upperSpr << "), which is not supported" << std::endl;
+    }
 }
 
 } // namespace
@@ -474,7 +535,10 @@ extern "C" uint32_t PPC_ReadSpr(uint32_t spr)
         case 957:
         case 958:
             return shadowValue();
+        case kSprSdr1:
+            return shadowValue();
         default:
+            if (IsBlockMapping(spr)) return shadowValue();
             WarnOnce(g_warnedSprRead, spr, "ReadSpr");
             return shadowValue();
     }
@@ -515,8 +579,15 @@ extern "C" void PPC_WriteSpr(uint32_t spr, uint32_t value)
         case 956:
         case 957:
         case 958:
+        case kSprSdr1:
             break;
         default:
+            if (IsBlockMapping(spr))
+            {
+                g_sprShadow[spr] = value;
+                if ((spr & 1u) == 0) CheckBlockMapping(spr);
+                return;
+            }
             WarnOnce(g_warnedSprWrite, spr, "WriteSpr");
             break;
     }
@@ -525,6 +596,52 @@ extern "C" void PPC_WriteSpr(uint32_t spr, uint32_t value)
     {
         g_sprShadow[spr] = value;
     }
+}
+
+extern "C" uint32_t PPC_ReadSegment(uint32_t address)
+{
+    return g_segments[address >> 28];
+}
+
+extern "C" void PPC_WriteSegment(uint32_t address, uint32_t value)
+{
+    g_segments[address >> 28] = value;
+}
+
+bool PPC_FindMappedAddress(uint32_t address, uint32_t& physical)
+{
+    for (const uint32_t first : {kSprDbat0, kSprDbat4})
+    {
+        for (uint32_t spr = first; spr < first + 8u; spr += 2u)
+        {
+            if (FindInBlock(spr, address, physical)) return true;
+        }
+    }
+
+    const uint32_t segment = g_segments[address >> 28];
+    const uint32_t sdr1 = g_sprShadow[kSprSdr1];
+    if (sdr1 == 0 || (segment >> 31) != 0) return false;
+
+    const uint32_t page = (address >> 12) & 0xFFFFu;
+    const uint32_t hash = (segment & 0x7FFFFu) ^ page;
+    const uint32_t tag = 0x80000000u | ((segment & 0xFFFFFFu) << 7) | (page >> 10);
+    for (const uint32_t secondary : {0u, 1u})
+    {
+        const uint32_t bucket = secondary != 0 ? ~hash : hash;
+        const uint32_t group = (sdr1 & 0xFFFF0000u) | (((bucket >> 10) & sdr1 & 0x1FFu) << 16) | ((bucket & 0x3FFu) << 6);
+        for (uint32_t entry = group; entry < group + 64u; entry += 8u)
+        {
+            uint32_t found = 0;
+            uint32_t target = 0;
+            if (Memory::TryRead32(entry | 0x80000000u, found) && found == (tag | (secondary << 6)) &&
+                Memory::TryRead32((entry + 4u) | 0x80000000u, target))
+            {
+                physical = (target & 0xFFFFF000u) | (address & 0xFFFu);
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 extern "C" [[noreturn]] void PPC_GqrInvariantViolated(uint32_t index, uint32_t expected, uint32_t value)

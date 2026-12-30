@@ -182,6 +182,7 @@ extern "C" int32_t NANDRead_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32
         LogNandError("NANDRead", "invalid buffer 0x%08X length=%u", bufferPtr, length);
         return NAND_RESULT_INVALID;
     }
+    MemoryInline::OpenHeldPages(bufferPtr, length, true);
     auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
     return NandFile::Read(handle->file, handle->mode, buffer, length).value_or(NAND_RESULT_ACCESS);
 }
@@ -202,6 +203,7 @@ extern "C" int32_t NANDWrite_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint3
         LogNandError("NANDWrite", "invalid buffer 0x%08X length=%u", bufferPtr, length);
         return NAND_RESULT_INVALID;
     }
+    MemoryInline::OpenHeldPages(bufferPtr, length, false);
     const auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
     return NandFile::Write(handle->file, handle->mode, buffer, length).value_or(NAND_RESULT_ACCESS);
 }
