@@ -8,6 +8,11 @@ translator() { dotnet "$launcher/../translator/src/Translator.Cli/bin/Release/ne
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
+pul="$scratch/"$'path\nwith\\escapes'"/Binaries/Code.pul"
+mkdir -p "$(dirname "$pul")"
+printf 'test' > "$pul"
+[[ "$(mkw_sha256 "$pul")" == "$(mkw_sha256 < "$pul")" ]]
+
 workspace="$scratch/work space"
 directory="$workspace/projects/another game"
 mkdir -p "$directory" "$workspace/Assets"

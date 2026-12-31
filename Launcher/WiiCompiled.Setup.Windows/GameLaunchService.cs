@@ -41,14 +41,20 @@ internal static class GameLaunchService
         return installation.CheckRetroRewind(toolkitFingerprint, canonical, canonicalError);
     }
 
+    internal static void PrepareGameData(Installation installation)
+    {
+        if (!File.Exists(Path.Combine(installation.GameDataDirectory, "sys", "fst.bin")))
+            throw new InvalidDataException("The installed Mario Kart Wii game data is missing. Run the installer again.");
+        RuntimeConfiguration.EnsureDvdRoot(installation.ConfigPath, installation.GameDataDirectory);
+    }
+
     private static int LaunchInstalledProduct(Installation installation, BuildProfile profile)
     {
         var runtimeRoot = profile == BuildProfile.Base ? installation.BaseDirectory : installation.RetroDirectory;
         var runtime = profile == BuildProfile.Base ? installation.BaseExecutable : installation.RetroExecutable;
         if (!File.Exists(runtime))
             throw new FileNotFoundException("The installed recomp is missing. Run the installer again.", runtime);
-        if (!File.Exists(Path.Combine(installation.GameDataDirectory, "sys", "fst.bin")))
-            throw new InvalidDataException("The installed Mario Kart Wii game data is missing. Run the installer again.");
+        PrepareGameData(installation);
 
         var info = new ProcessStartInfo
         {

@@ -13,7 +13,7 @@
 # --native-prebuilt-dir so local-build.sh never compiles aurora-main from source at all.
 #
 # An AppImage mounts read-only, but local-build.sh writes generated/, native-build/, Assets/, etc.
-# into the workspace it's given. So AppRun (written below) copies the bundled workspace snapshot
+# into the workspace it's given. So AppRun copies the bundled workspace snapshot
 # out to a writable cache directory on first run, and only ever re-syncs the bundled directories
 # (runtime/, aurora-main/, projects/, local-build.sh) on a later run whose bundled version changed
 # - generated/native-build/Assets/PulsarPacks live only in that writable cache and are never
@@ -103,10 +103,13 @@ appdir="$workspace/Launcher/artifacts/appimage-build/AppDir"
 rm -rf "$appdir"
 mkdir -p "$appdir/usr/bin" "$appdir/workspace/Launcher"
 
+# both tools need the openssl 4 fallback added in .net 10.0.15 on hosts such as fedora 45
+appimage_runtime=(-p:WiiCompiledAppImage=true -p:RuntimeFrameworkVersion=10.0.16)
+
 echo "Publishing the installer (self-contained $dotnet_rid)..."
 publish_tmp="$workspace/Launcher/artifacts/appimage-build/publish"
 rm -rf "$publish_tmp"
-dotnet publish "$workspace/Launcher/WiiCompiled.Setup.Linux" -c Release -r "$dotnet_rid" \
+dotnet publish "$workspace/Launcher/WiiCompiled.Setup.Linux" -c Release -r "$dotnet_rid" "${appimage_runtime[@]}" \
     --self-contained -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
     -o "$publish_tmp"
 cp "$publish_tmp/WiiCompiled.Setup.Linux" "$appdir/usr/bin/wiicompiled-setup"
@@ -119,7 +122,7 @@ echo "Publishing the translator (self-contained $dotnet_rid)..."
 translator_publish_tmp="$workspace/Launcher/artifacts/appimage-build/publish-translator"
 rm -rf "$translator_publish_tmp"
 # ReadyToRun skips most of each build step's JIT warm-up; the AppImage itself is compressed.
-dotnet publish "$workspace/translator/src/Translator.Cli" -c Release -r "$dotnet_rid" \
+dotnet publish "$workspace/translator/src/Translator.Cli" -c Release -r "$dotnet_rid" "${appimage_runtime[@]}" \
     --self-contained -p:PublishSingleFile=true -p:PublishReadyToRun=true \
     -o "$translator_publish_tmp"
 cp "$translator_publish_tmp/Translator.Cli" "$appdir/usr/bin/translator-cli"
@@ -246,46 +249,8 @@ mkw_write_sync_manifest "$appdir/workspace" ||
     { echo "build-appimage.sh: the workspace sync manifest could not be written" >&2; exit 1; }
 
 echo "Writing AppRun..."
-cat > "$appdir/AppRun" <<'APPRUN'
-#!/bin/bash
-set -euo pipefail
-HERE="$(dirname "$(readlink -f "$0")")"
-CACHE="${XDG_DATA_HOME:-$HOME/.local/share}/WiiCompiled/workspace"
-mkdir -p "$CACHE"
-if [ ! -f "$CACHE/.bundle-version" ] || \
-   [ "$(cat "$HERE/workspace/.bundle-version")" != "$(cat "$CACHE/.bundle-version")" ]; then
-    # Unchanged files keep their timestamps so the incremental build survives the update.
-    source "$HERE/workspace/Launcher/build-cache.sh"
-    mkw_sync_tree "$HERE/workspace" "$CACHE" runtime aurora-main projects Launcher >&2
-    cp "$HERE/workspace/.bundle-version" "$CACHE/.bundle-version"
-fi
-# toolchain/ and native-prebuilt/ are NOT copied into the cache (they're large - ~500 MiB /
-# ~90 MiB - and local-build.sh only ever reads from them): $CACHE/toolchain and
-# $CACHE/native-prebuilt are symlinks re-pointed at the current mount on every single launch
-# (unconditionally, not gated on .bundle-version above, since the mount path itself - unlike the
-# bundled content - changes every run regardless). CMake bakes a compiler/tool path directly into
-# each build.ninja rule's command line and Ninja reruns any rule whose command line changed since
-# the last build (verified directly) - an AppImage's FUSE mount is at a fresh random
-# /tmp/.mount_XXXXXX every launch, so referencing $HERE straight would change that command line,
-# and therefore force a full rebuild, on every single run even though the compiler itself never
-# actually changed. A symlink keeps the *path string* CMake/Ninja see identical across runs while
-# what it resolves to tracks the current mount underneath (verified directly: CMake records
-# whatever path it's given as-is - including a symlink - without resolving it first).
-[ -L "$CACHE/toolchain" ] || rm -rf "$CACHE/toolchain"
-[ -L "$CACHE/native-prebuilt" ] || rm -rf "$CACHE/native-prebuilt"
-ln -sfn "$HERE/usr/toolchain" "$CACHE/toolchain"
-ln -sfn "$HERE/native-prebuilt" "$CACHE/native-prebuilt"
-exec "$HERE/usr/bin/wiicompiled-setup" --workspace "$CACHE" \
-    --translator-bin "$HERE/usr/bin/translator-cli" \
-    --disc-tool-bin "$HERE/usr/bin/nodtool" \
-    --cc "$CACHE/toolchain/bin/clang" \
-    --cxx "$CACHE/toolchain/bin/clang++" \
-    --fuse-ld lld \
-    --cmake "$CACHE/toolchain/bin/cmake" \
-    --ninja "$CACHE/toolchain/bin/ninja" \
-    --native-prebuilt-dir "$CACHE/native-prebuilt" "$@"
-APPRUN
-chmod +x "$appdir/AppRun"
+install -m 755 "$script_dir/AppRun.sh" "$appdir/AppRun"
+bash "$script_dir/Test-AppRun.sh" "$appdir/usr/bin/wiicompiled-setup"
 
 echo "Writing desktop entry and icon..."
 cat > "$appdir/wiicompiled-setup.desktop" <<'DESKTOP'

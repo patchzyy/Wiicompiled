@@ -309,6 +309,13 @@ extern "C" void GX__CopyDisp(uint32_t da, uint32_t c) {
 
 void GX_HLE_PresentDisplayCopy(bool paced) {
     ++g_gxFrameCount;
+    if (!g_auroraFrameActive.load(std::memory_order_acquire)) {
+        // drain the guest commands without drawing the overlay or ending an unopened frame.
+        GxWorker::ResetDrawWaits();
+        GxWorker::Run([] { AuroraGXSync(); });
+        GxWorker::Kick();
+        return;
+    }
     settings_overlay::Draw();
     VI_HLE_PresentFrame(true, paced);
 }

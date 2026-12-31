@@ -13,6 +13,7 @@ enum class Kind {
 struct Descriptor {
     Kind kind;
     std::string_view displayName;
+    std::span<const std::string_view> requiredDiscFiles{};
 };
 
 // Each public executable links exactly one small provider definition. Keeping

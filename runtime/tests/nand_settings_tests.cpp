@@ -105,7 +105,7 @@ int main() {
             input.read(reinterpret_cast<char*>(after.data()), after.size());
         }
         Require(after == fixture);
-        for (const auto serial : {"", "000000000", "1234567890", "123ABC789"}) {
+        for (const auto serial : {"", "000000000", "0000000000", "00000000001", "4294967296", "123ABC789"}) {
             (*settings)["SERNO"] = serial;
             Require(!RuntimeNandSettings::HasIdentity(*settings));
         }
@@ -134,12 +134,30 @@ int main() {
             }
             return bytes;
         };
+        const auto writeFixture = [&](const Bytes& bytes) {
+            std::ofstream output(path, std::ios::binary);
+            output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        };
+        for (const std::string serial : {"0123456789", "1234567890", "4294967295"}) {
+            const auto imported = encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=" + serial + "\r\nGAME=US\r\n");
+            writeFixture(imported);
+            const auto before = ReadBytes(path);
+            Require(Ensure(root, error, {}, 1800000123), "Accept an imported ten-digit serial within u32");
+            const auto identity = Read(root);
+            Require(identity && identity->at("SERNO") == serial && ReadBytes(path) == before,
+                    "Preserve the exact imported serial and settings");
+        }
+        const std::string noNewline = "AREA=USA\rCODE=LU\rGAME=US\rSERNO=987654321";
+        auto rawPadded = encrypt(noNewline);
+        std::fill(rawPadded.begin() + noNewline.size(), rawPadded.end(), 0);
+        const auto decodedSettings = Decode(rawPadded);
+        Require(HasIdentity(decodedSettings) && decodedSettings.at("SERNO") == "987654321",
+                "CR and raw padding terminate settings without extending the serial");
         const auto problemOf = [&](const Bytes& bytes) {
-            {
-                std::ofstream output(path, std::ios::binary);
-                output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-            }
+            writeFixture(bytes);
+            const auto before = ReadBytes(path);
             Require(!Ensure(root, error, {}, 1800000123), "Damaged settings must be rejected");
+            Require(ReadBytes(path) == before, "Never replace an invalid identity");
             const auto start = error.find('(') + 1;
             return error.substr(start, error.find(')') - start);
         };
@@ -153,7 +171,8 @@ int main() {
         Require(problemOf(encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=98765432A\r\nGAME=US\r\n")) == "SERNO not a number");
         Require(problemOf(encrypt("AREA=\r\nCODE=LU\r\nSERNO=000000000\r\n")) ==
                 "SERNO all zeros, AREA empty, GAME missing");
-        Require(problemOf(encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=9876543210\r\nGAME=US\r\n")) == "SERNO too long");
+        Require(problemOf(encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=9876543210\r\nGAME=US\r\n")) == "SERNO out of range");
+        Require(problemOf(encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=00000000001\r\nGAME=US\r\n")) == "SERNO too long");
         Require(problemOf(encrypt("AREA USA CODE LU SERNO 987654321")) ==
                 "SERNO missing, CODE missing, AREA missing, GAME missing");
         for (size_t i = 0; i < fixture.size(); ++i) {

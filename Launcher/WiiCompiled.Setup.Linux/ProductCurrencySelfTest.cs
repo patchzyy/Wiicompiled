@@ -260,6 +260,14 @@ internal static class ProductCurrencySelfTest
         try
         {
             Directory.CreateDirectory(Path.Combine(root, "runtime", "sub"));
+            if (!OperatingSystem.IsWindows())
+            {
+                var config = Path.Combine(root, "Config.toml");
+                var retro = Path.Combine(root, "install\n", "RetroRewind6");
+                RuntimeConfiguration.SetDvdRoot(config, Path.Combine(root, "DATA"));
+                RuntimeConfiguration.SetRetroRewindRoot(config, retro);
+                Check("fs: newline in installation path", RuntimeConfiguration.GetRetroRewindRoot(config) == retro);
+            }
             File.WriteAllText(Path.Combine(root, "runtime", "a.cpp"), "alpha");
             File.WriteAllText(Path.Combine(root, "runtime", "sub", "b.h"), "beta!!");
             var old = DateTime.UtcNow.AddMinutes(-5);

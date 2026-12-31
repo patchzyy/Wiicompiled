@@ -7,6 +7,7 @@
 #include <chrono>
 #include <deque>
 #include <istream>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -156,6 +157,17 @@ bool ReadImageRange(Reader& image, uint32_t startWords, uint32_t fileSize, uint3
     destination = std::move(bytes);
     failure = DvdReadContract::HostReadFailure::None;
     return true;
+}
+
+inline std::optional<std::string_view> MissingRequiredFile(
+    const DvdFstContract::Image& image, std::span<const std::string_view> requiredFiles) {
+    for (const auto path : requiredFiles) {
+        const auto it = image.pathToEntry.find(DvdFstContract::NormalizeLookupPath(std::string(path)));
+        if (it == image.pathToEntry.end()) return path;
+        const auto& entry = image.entries.at(it->second);
+        if (entry.isDirectory || !entry.size) return path;
+    }
+    return std::nullopt;
 }
 
 template <typename Entry>

@@ -48,7 +48,9 @@ jobs:
 
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: |
+            8.0.x
+            10.0.405
 
       # appimagetool ships as an AppImage itself and needs to self-mount via FUSE to run directly;
       # GitHub's ubuntu-latest runners don't have libfuse2 preinstalled.

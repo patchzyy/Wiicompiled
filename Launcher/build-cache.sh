@@ -26,7 +26,12 @@ mkw_lock_disc_assets() {
 }
 
 mkw_sha256() {
-    "${mkw_sha256_cmd[@]}" "$@" | awk '{print $1}'
+    # with a newline or backslash in a filename, sha256sum prefixes the digest with a backslash.
+    if (( $# == 1 )); then
+        "${mkw_sha256_cmd[@]}" < "$1"
+    else
+        "${mkw_sha256_cmd[@]}" "$@"
+    fi | awk '{print $1}'
 }
 
 # Linux package provenance uses sorted relative paths followed by their file digests.
@@ -138,6 +143,36 @@ mkw_toolchain_identity() {
         printf 'mbedtls %s\n' "$(mkw_digest_path "$workspace/runtime/cmake/MbedTLSPin.cmake")"
     } | mkw_sha256
 }
+
+# linux packages can replace system headers with mtimes older than the cached pch.
+# ninja misses that change, but clang rejects the pch when it next compiles a source.
+mkw_build_linux() (
+    set -o pipefail
+    shopt -s nullglob
+    cmake=$1
+    build_dir=$2
+    shift 2
+    command=("$cmake" --build "$build_dir" "$@")
+    pchs=("$build_dir"/CMakeFiles/*.dir/cmake_pch.*.pch)
+    if (( ${#pchs[@]} == 0 )); then
+        "${command[@]}"
+        exit $?
+    fi
+
+    log=$(mktemp) || exit 1
+    trap 'rm -f -- "$log"' EXIT
+    if "${command[@]}" 2>&1 | tee "$log"; then
+        exit 0
+    else
+        status=$?
+    fi
+    grep -Fq 'has been modified since the precompiled header' "$log" || exit "$status"
+
+    # several targets can share the changed header. retry once with fresh pchs.
+    echo "MKWCBUILD: A header changed. Rebuilding the cached precompiled headers and retrying."
+    rm -f -- "${pchs[@]}" || exit 1
+    "${command[@]}"
+)
 
 # match by main.dol for a build, or by disc id before the installer extracts it.
 # the caller supplies translator() and cmake_bin, including for a packaged setup, and project_name

@@ -160,6 +160,7 @@ protected:
         aurora::gfx::readback::set_supported(true);
         GXSetDrawDoneCallback(DrawDoneCallback);
         aurora::gx::fifo::begin_frame();
+        g_auroraFrameActive = true;
         if (GetParam()) {
             GxWorker::Start();
         }
@@ -174,6 +175,7 @@ protected:
         GxWorker::Stop();
         aurora::gx::fifo::drain();
         aurora::gx::fifo::end_frame();
+        g_auroraFrameActive = false;
         GXSetDrawDoneCallback(nullptr);
         AuroraResetCopyProbesForTesting();
         aurora::gx::texture::shutdown();
@@ -1097,6 +1099,23 @@ TEST_P(GxCopyTest, DisplayScaleUsesTheLastDisplaySourceHeight) {
     EXPECT_EQ(GX__SetDispCopyYScale(2.0f), 479u);
     Drain();
     EXPECT_EQ(aurora::gx::g_gxState.bpRegCache[0x4e] & 0x1ffu, 128u);
+}
+
+TEST_P(GxCopyTest, DisplayCopyWithoutAFrameDrainsCommandsAndSkipsPresentation) {
+    g_auroraFrameActive = false;
+    GxWorker::Run([] { GXSetDrawDone(); });
+    GX__CopyDisp(kGuestBase, GX_FALSE);
+    GxWorker::Sync();
+    EXPECT_EQ(g_readyXfb, kGuestBase);
+    EXPECT_EQ(g_drawDoneCallbacks.load(), 1u);
+    EXPECT_EQ(aurora::gx::fifo::get_buffer_size(), 0u);
+    EXPECT_EQ(g_overlayDraws, 0u);
+    EXPECT_EQ(g_presents, 0u);
+
+    g_auroraFrameActive = true;
+    GX__CopyDisp(kGuestBase + 512, GX_FALSE);
+    EXPECT_EQ(g_overlayDraws, 1u);
+    EXPECT_EQ(g_presents, 1u);
 }
 
 TEST_P(GxCopyTest, DisplayCopyRetainsPresentationAndInlineRenderWorkerJoin) {

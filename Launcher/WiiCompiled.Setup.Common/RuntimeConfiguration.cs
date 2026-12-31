@@ -54,6 +54,14 @@ public static class RuntimeConfiguration
     public static void SetDvdRoot(string configPath, string dvdRoot) =>
         SetPath(configPath, TryLoad(configPath) ?? SetAsideUnreadable(configPath), "dvd_root", dvdRoot);
 
+    public static void EnsureDvdRoot(string configPath, string dvdRoot)
+    {
+        var document = LoadForRepair(configPath);
+        if (Find(document, ["paths"], "dvd_root")?.Item.Value is StringValueSyntax path &&
+            !string.IsNullOrWhiteSpace(path.Value)) return;
+        SetPath(configPath, document, "dvd_root", dvdRoot);
+    }
+
     /// <summary>
     /// Records the one canonical Retro Rewind installation Wheel Wizard owns. The runtime builds its
     /// asset overlay by scanning this directory live at launch, so an asset-only Retro Rewind update
@@ -198,10 +206,7 @@ public static class RuntimeConfiguration
         if (!ResolveAgainstConfig(configPath, configured.Value!)
                 .Equals(Path.GetFullPath(expectedValue), StringComparison.OrdinalIgnoreCase))
             return;
-        var previous = entry.Previous?.EndOfLineToken ?? entry.Table?.EndOfLineToken;
-        if (previous is not null && entry.Item.EndOfLineToken?.TrailingTrivia is { } trivia)
-            (previous.TrailingTrivia ??= []).AddRange(trivia);
-        entry.Items.RemoveChild(entry.Item);
+        entry.Remove();
         Save(configPath, document);
     }
 
@@ -218,8 +223,7 @@ public static class RuntimeConfiguration
         return Parse(DefaultConfig);
     }
 
-    private sealed record Entry(
-        KeyValueSyntax Item, SyntaxList<KeyValueSyntax> Items, TableSyntax? Table, KeyValueSyntax? Previous);
+    private sealed record Entry(KeyValueSyntax Item, Action Remove);
 
     private static DocumentSyntax Parse(string text) => SyntaxParser.ParseStrict(text);
 
@@ -247,9 +251,25 @@ public static class RuntimeConfiguration
     private static string Part(BareKeyOrStringValueSyntax part) =>
         part is StringValueSyntax quoted ? quoted.Value! : ((BareKeySyntax)part).Key!.Text!;
 
+    private static InlineTableSyntax? InlineTable(DocumentSyntax document, string[] section) =>
+        document.KeyValues.FirstOrDefault(item => Parts(item.Key!).SequenceEqual(section))?.Value as InlineTableSyntax;
+
     /// <summary>Matches by TOML meaning, so <c>"dvd_root"</c> and <c>dvd_root</c> are the same key.</summary>
     private static Entry? Find(DocumentSyntax document, string[] section, string key)
     {
+        if (InlineTable(document, section) is { } inline)
+        {
+            foreach (var member in inline.Items)
+            {
+                if (!Parts(member.KeyValue!.Key!).SequenceEqual([key])) continue;
+                return new Entry(member.KeyValue, () =>
+                {
+                    inline.Items.RemoveChild(member);
+                    if (inline.Items.LastOrDefault() is { } last) last.Comma = null;
+                });
+            }
+            return null;
+        }
         string[] wanted = [.. section, key];
         var scopes = Tables(document)
             .Select(table => (Table: (TableSyntax?)table, Prefix: Parts(table.Name!), Items: table.Items))
@@ -260,7 +280,13 @@ public static class RuntimeConfiguration
             foreach (var item in items)
             {
                 if (prefix.Concat(Parts(item.Key!)).SequenceEqual(wanted))
-                    return new Entry(item, items, table, previous);
+                    return new Entry(item, () =>
+                    {
+                        var before = previous?.EndOfLineToken ?? table?.EndOfLineToken;
+                        if (before is not null && item.EndOfLineToken?.TrailingTrivia is { } trivia)
+                            (before.TrailingTrivia ??= []).AddRange(trivia);
+                        items.RemoveChild(item);
+                    });
                 previous = item;
             }
         }
@@ -269,6 +295,15 @@ public static class RuntimeConfiguration
 
     private static void Append(DocumentSyntax document, string[] section, KeyValueSyntax item)
     {
+        // toml disallows reopening an inline or dotted table with a [paths] header.
+        if (InlineTable(document, section) is { } inline)
+        {
+            if (inline.Items.LastOrDefault() is { } previous)
+                previous.Comma ??= new SyntaxToken(TokenKind.Comma, ", ");
+            item.EndOfLineToken = null;
+            inline.Items.Add(new InlineTableItemSyntax(item));
+            return;
+        }
         var text = document.ToString();
         var newline = text.Contains("\r\n") ? "\r\n" : "\n";
         var table = Tables(document).FirstOrDefault(t => Parts(t.Name!).SequenceEqual(section));
@@ -276,6 +311,15 @@ public static class RuntimeConfiguration
         {
             var name = new KeySyntax(section[0]);
             foreach (var part in section.Skip(1)) name.DotKeys.Add(new DottedKeyItemSyntax(part));
+            if (document.KeyValues.Any(kv => Parts(kv.Key!).Take(section.Length).SequenceEqual(section)))
+            {
+                name.DotKeys.Add(new DottedKeyItemSyntax(Part(item.Key!.Key!)));
+                item.Key = name;
+                document.KeyValues.Last().EndOfLineToken ??= NewLine(newline);
+                item.EndOfLineToken = NewLine(newline);
+                document.KeyValues.Add(item);
+                return;
+            }
             table = new TableSyntax(name) { EndOfLineToken = NewLine(newline) };
             var blankLine = text.EndsWith("\n\n") || text.EndsWith("\n\r\n");
             var gap = text.Length == 0 ? 0 : !text.EndsWith('\n') ? 2 : blankLine ? 0 : 1;

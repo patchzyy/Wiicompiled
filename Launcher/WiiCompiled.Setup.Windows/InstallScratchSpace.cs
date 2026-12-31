@@ -46,7 +46,7 @@ internal sealed class InstallScratchSpace : IDisposable
             foreach (var leftover in Directory.EnumerateDirectories(container, Pattern(installRoot)))
             {
                 reporter?.Diagnostic("Removing scratch space from an interrupted operation: " + leftover);
-                FileSystemUtilities.DeleteDirectoryIfExists(leftover);
+                TryCleanup(leftover, reporter);
             }
         }
     }
@@ -55,15 +55,19 @@ internal sealed class InstallScratchSpace : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        TryCleanup(Root, _reporter);
+    }
+
+    private static void TryCleanup(string root, IInstallReporter? reporter)
+    {
         try
         {
-            FileSystemUtilities.DeleteDirectoryIfExists(Root);
+            FileSystemUtilities.DeleteDirectoryIfExists(root);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // The next locked operation removes this exact tree. A transient AV/file-indexer handle
-            // must not turn an already committed installation into a reported failure.
-            _reporter?.Diagnostic("Scratch cleanup is pending and will be retried: " + ex.Message);
+            // each operation uses a new directory, so an old one can wait for the next lock.
+            reporter?.Diagnostic("Scratch cleanup is pending and will be retried: " + ex.Message);
         }
     }
 

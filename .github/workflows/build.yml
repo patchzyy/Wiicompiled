@@ -63,6 +63,10 @@ jobs:
         if: runner.os == 'Linux'
         run: bash Launcher/Test-AuroraPrebuilt.sh
 
+      - name: Test Linux precompiled header recovery
+        if: runner.os == 'Linux'
+        run: bash Launcher/Test-LinuxPch.sh
+
       - name: Configure without graphics dependencies or game assets
         run: >-
           cmake -S runtime -B build-platform -G Ninja

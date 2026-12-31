@@ -1,5 +1,6 @@
 #include "hle/dvd_contract.h"
 #include "hle/dvd_stream_cache.h"
+#include "runtime_product.h"
 #include "../src/hle/storage/dvd_read.h"
 #include "../src/hle/storage/es_view.h"
 
@@ -83,6 +84,28 @@ void ReplacedRegistrationsTakeNoSpace() {
     const auto& entry = Published(image, "/Race/Course/Course.szs");
     Require(entry.hostPath == "layer7/Course.szs" && entry.discOffsetWords == files.back().discOffsetWords,
             "the last registration did not win");
+}
+
+void RequiredFilesUseMergedDiscPaths() {
+    const auto required = RuntimeProduct::Active().requiredDiscFiles;
+    std::vector<RegisteredFile> files{
+        {"pack/Assets/ReplacedAssets.szs", "/Assets/ReplacedAssets.szs", 128},
+        {"pack/Assets/UIAssets.szs", "/Assets/UIAssets.szs", 128},
+    };
+    const auto missing = [&] {
+        return Dvd::MissingRequiredFile(DvdFstContract::BuildImage(files), required);
+    };
+    const RuntimeProduct::Descriptor base{RuntimeProduct::Kind::BaseGame, "base"};
+    Require(!Dvd::MissingRequiredFile(DvdFstContract::BuildImage(files), base.requiredDiscFiles),
+            "base game required an overlay");
+    Require(missing() == "/ReplacedAssets.szs", "unmapped pack folder accepted as a disc overlay");
+
+    files.push_back({"pack/Assets/ReplacedAssets.szs", "/ReplacedAssets.szs", 128});
+    Require(missing() == "/UIAssets.szs", "missing default UI archive accepted");
+    files.push_back({"override/ui.szs", "/uiassets.szs", 128});
+    Require(!missing(), "merged default assets required extra language archives");
+    files.push_back({"override/empty.szs", "/UIAssets.szs", 0});
+    Require(missing() == "/UIAssets.szs", "empty final override accepted");
 }
 
 void ProgramOffsetsUsePublishedFiles() {
@@ -480,6 +503,7 @@ int main() {
         }
     };
     run("linked image", ReadsLinkedFilesAtPartitionOffsets);
+    run("required disc files", RequiredFilesUseMergedDiscPaths);
     run("program offsets", ProgramOffsetsUsePublishedFiles);
     run("disc read padding", DiscReadsAllowOnlyFinalBlockPadding);
     run("read completion order", ReadCompletionsPreserveOrder);

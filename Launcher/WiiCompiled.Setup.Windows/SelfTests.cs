@@ -53,6 +53,7 @@ internal static partial class SelfTests
         Test("Portable install validation failure leaves no marker",
             TestPortableValidationFailureLeavesNoMarker, failures);
         Test("Portable configuration path resolution", TestPortableConfigPathResolution, failures);
+        Test("Missing disc path at launch", TestMissingLaunchPath, failures);
         Test("Portable relative path settings", TestPortableRelativePathSettings, failures);
         Test("Portable move healing", TestPortableMoveHealing, failures);
         Test("Install transaction rollback", TestInstallTransactionRollback, failures);
@@ -62,6 +63,7 @@ internal static partial class SelfTests
         Test("Build retries", TestBuildRetries, failures);
         Test("App Control block detection", TestAppControlBlockDetection, failures);
         Test("Install scratch recovery", TestInstallScratchRecovery, failures);
+        Test("Locked scratch cleanup is deferred", TestLockedScratchRecovery, failures);
         Test("Shortcut cleanup is best effort", TestShortcutCleanupIsBestEffort, failures);
         Test("Canonical Retro Rewind resolution", TestCanonicalRetroRewindResolution, failures);
         Test("Retro Rewind compile-inputs golden vector",
@@ -850,6 +852,70 @@ internal static partial class SelfTests
         }
     }
 
+    private static void TestMissingLaunchPath()
+    {
+        var root = Directory.CreateTempSubdirectory("mkwc-launch-");
+        try
+        {
+            PortableRoot.Create(root.FullName);
+            var install = new Installation(Path.Combine(root.FullName, "Install"));
+            var config = install.ConfigPath;
+            const string original = "[video]\nwidescreen = true\n[paths]\nretro_rewind_root = '../RetroRewind6'\n";
+            File.WriteAllText(config, original);
+            try
+            {
+                GameLaunchService.PrepareGameData(install);
+                throw new Exception("Missing game data was accepted.");
+            }
+            catch (InvalidDataException) { }
+            if (File.ReadAllText(config) != original)
+                throw new Exception("A missing installation changed the configuration.");
+
+            var sys = Directory.CreateDirectory(Path.Combine(install.GameDataDirectory, "sys"));
+            File.WriteAllBytes(Path.Combine(sys.FullName, "fst.bin"), [1]);
+            GameLaunchService.PrepareGameData(install);
+            if (RuntimeConfiguration.GetResolvedPath(config, "dvd_root") != install.GameDataDirectory ||
+                !File.ReadAllText(config).StartsWith(original, StringComparison.Ordinal))
+                throw new Exception("The installed game data path was not restored alongside existing settings.");
+
+            var custom = original + "dvd_root = '../custom' # intentional\n";
+            File.WriteAllText(config, custom);
+            GameLaunchService.PrepareGameData(install);
+            if (File.ReadAllText(config) != custom)
+                throw new Exception("Launch overwrote an explicit disc path.");
+
+            foreach (var paths in new[] { "paths.nand_root = '../NAND'", "paths = { nand_root = '../NAND' }" })
+            {
+                File.WriteAllText(config, paths + "\n[video]\nwidescreen = true\n");
+                GameLaunchService.PrepareGameData(install);
+                var repaired = File.ReadAllText(config);
+                if (RuntimeConfiguration.GetResolvedPath(config, "dvd_root") != install.GameDataDirectory ||
+                    RuntimeConfiguration.GetPath(config, "nand_root") != "../NAND" ||
+                    !repaired.Contains("widescreen = true", StringComparison.Ordinal))
+                    throw new Exception("Launch failed to repair the disc path alongside " + paths);
+                GameLaunchService.PrepareGameData(install);
+                if (File.ReadAllText(config) != repaired)
+                    throw new Exception("A second launch changed the repaired configuration.");
+                RuntimeConfiguration.RemoveDvdRootIfOwned(config, install.GameDataDirectory);
+                if (RuntimeConfiguration.GetPath(config, "dvd_root") != null ||
+                    RuntimeConfiguration.GetPath(config, "nand_root") != "../NAND")
+                    throw new Exception("Removing the repaired disc path changed other settings.");
+            }
+
+            const string damaged = "[paths]\ndvd_root = \"unfinished\n";
+            File.WriteAllText(config, damaged);
+            try
+            {
+                GameLaunchService.PrepareGameData(install);
+                throw new Exception("Launch accepted a malformed configuration.");
+            }
+            catch (InvalidDataException) { }
+            if (File.ReadAllText(config) != damaged || File.Exists(config + ".corrupt"))
+                throw new Exception("Launch replaced a malformed configuration.");
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
     /// <summary>
     /// The configuration location is a property of the installation, not of this process: an install
     /// under a portable root uses that root's UserData, everything else the shared per-user file.
@@ -1494,6 +1560,29 @@ internal static partial class SelfTests
             if (Directory.Exists(parent)) Directory.Delete(parent, recursive: true);
         }
     }
+
+    private static void TestLockedScratchRecovery() => WithTempDirectory("locked-scratch", parent =>
+    {
+        var install = Directory.CreateDirectory(Path.Combine(parent, "install")).FullName;
+        using var abandoned = InstallScratchSpace.CreateSibling(install);
+        using var removable = InstallScratchSpace.CreateInsideInstall(install);
+        var held = Path.Combine(abandoned.Root, "held.txt");
+        File.WriteAllText(held, "old build");
+        var diagnostics = new List<string>();
+        using (File.OpenRead(held))
+        using (InstallOperationLock.Acquire(install, new DelegatingInstallReporter(diagnostics.Add)))
+        {
+            if (!File.Exists(held) || !diagnostics.Any(line =>
+                    line.StartsWith("Scratch cleanup is pending", StringComparison.Ordinal)))
+                throw new Exception("A locked scratch directory was not reported for later cleanup.");
+            if (Directory.Exists(removable.Root))
+                throw new Exception("A locked scratch directory prevented cleanup of another directory.");
+        }
+
+        using var operation = InstallOperationLock.Acquire(install);
+        if (Directory.Exists(abandoned.Root))
+            throw new Exception("The next operation did not clean up the released scratch directory.");
+    });
 
     private static void TestCompileInputsFingerprint()
     {

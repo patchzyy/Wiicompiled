@@ -729,6 +729,14 @@ static void BuildAndPublishRuntimeFst(size_t vanillaEntryCount) {
         FailRuntimeFst(error.what());
     }
 
+    const auto& product = RuntimeProduct::Active();
+    if (const auto missing = Dvd::MissingRequiredFile(image, product.requiredDiscFiles)) {
+        FailDvd("dvd_missing_asset", "Required game data is missing",
+                "The file " + std::string(*missing) + " is missing or empty.\n\n"
+                "Disable any custom file overrides and use the launcher to repair or reinstall " +
+                std::string(product.displayName) + ", then try again.");
+    }
+
     std::vector<DVDFileEntry> indexedEntries;
     indexedEntries.reserve(image.entries.size());
     for (const DvdFstContract::IndexedEntry& entry : image.entries) {
@@ -869,14 +877,6 @@ static void InitDiscIndex()
     ScanDirectory(rootPath / "sys", "/sys/");
 
     const auto& overlays = RuntimeRiivolution::Overlays();
-    if (overlays.empty() && RuntimeProduct::IsRetroRewind()) {
-        RT_LOG(RT_TAG_DVD) << "WARNING: no Retro Rewind overlay root was found. "
-                     "File replacements (menu archives, karts, drivers, courses) will not apply "
-                     "and the game will look and play like the unmodded disc. Set "
-                     "[paths] retro_rewind_root in Config.toml "
-                     "with the RetroRewind6 folder."
-                  << std::endl;
-    }
     // RegisterFileEntry lets the last registration win, so apply the roots in
     // reverse discovery order: the explicitly configured root outranks the mod
     // manifest.

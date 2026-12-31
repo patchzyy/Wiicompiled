@@ -567,11 +567,11 @@ case "$profile" in
     retro-rewind) targets=(RetroRewind) ;;
     both) targets=(WiiCompiled RetroRewind) ;;
 esac
-build_args=(--build "$build")
+build_args=()
 for target in "${targets[@]}"; do build_args+=(--target "$target"); done
 build_args+=(--parallel "$global_jobs")
 log_step compile "Compiling ${targets[*]} locally"
-"$cmake_bin" "${build_args[@]}"
+mkw_build_linux "$cmake_bin" "$build" "${build_args[@]}"
 
 # ---------------------------------------------------------------------------
 # Publish: the Linux build statically links SDL3/Dawn/etc (verified this session), so unlike

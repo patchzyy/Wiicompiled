@@ -317,9 +317,11 @@ target_include_directories(mkw_u8_archive_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}
 target_compile_features(mkw_u8_archive_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_u8_archive_tests COMMAND mkw_u8_archive_tests)
 
-add_executable(mkw_dvd_contract_tests "${MKW_TEST_RUNTIME_DIR}/tests/dvd_contract_tests.cpp")
+add_executable(mkw_dvd_contract_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/dvd_contract_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/product/retro_rewind_product.cpp")
 target_include_directories(mkw_dvd_contract_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_dvd_contract_tests PRIVATE cxx_std_17)
+target_compile_features(mkw_dvd_contract_tests PRIVATE cxx_std_20)
 add_test(NAME mkw_dvd_contract_tests COMMAND mkw_dvd_contract_tests)
 
 add_executable(mkw_thp_decode_tests

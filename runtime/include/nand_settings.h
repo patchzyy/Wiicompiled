@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sc_serial_contract.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -34,15 +36,15 @@ inline std::filesystem::path FilePath(const std::filesystem::path& root) {
 inline Settings Decode(const Bytes& bytes) {
     uint32_t key = 0x73B5DBFAu;
     std::string decoded;
-    for (const uint8_t byte : bytes) {
-        const char value = static_cast<char>(byte ^ static_cast<uint8_t>(key));
+    // raw zero padding can terminate the last field without a newline.
+    const auto payloadEnd = std::find_if(bytes.rbegin(), bytes.rend(), [](uint8_t b) { return b != 0; }).base();
+    for (auto it = bytes.begin(); it != payloadEnd; ++it) {
+        const char value = static_cast<char>(*it ^ static_cast<uint8_t>(key));
         key = (key << 1) | (key >> 31);
         if (value == '\0') {
             break;
         }
-        if (value != '\r') {
-            decoded += value;
-        }
+        decoded += value == '\r' ? '\n' : value;
     }
     Settings settings;
     for (size_t start = 0; start < decoded.size();) {
@@ -64,7 +66,8 @@ inline Settings Decode(const Bytes& bytes) {
 // This ends up in crash reports: name the problem, never the value.
 inline std::string IdentityProblems(const Settings& settings) {
     std::string problems;
-    for (const auto& [name, maxSize] : {std::pair{"SERNO", 9u}, {"CODE", 5u}, {"AREA", 3u}, {"GAME", 2u}}) {
+    for (const auto& [name, maxSize] : {std::pair{"SERNO", RuntimeScSerial::kMaxDigits},
+                                        {"CODE", 5u}, {"AREA", 3u}, {"GAME", 2u}}) {
         const auto field = settings.find(name);
         const bool isSerial = std::string_view(name) == "SERNO";
         const char* problem = nullptr;
@@ -74,10 +77,14 @@ inline std::string IdentityProblems(const Settings& settings) {
             problem = "empty";
         } else if (field->second.size() > maxSize) {
             problem = "too long";
-        } else if (isSerial && field->second.find_first_not_of("0123456789") != std::string::npos) {
-            problem = "not a number";
-        } else if (isSerial && field->second.find_first_not_of('0') == std::string::npos) {
-            problem = "all zeros";
+        } else if (isSerial) {
+            const auto serial = RuntimeScSerial::Parse(field->second);
+            if (!serial) {
+                problem = field->second.find_first_not_of("0123456789") == std::string::npos
+                    ? "out of range" : "not a number";
+            } else if (*serial == 0) {
+                problem = "all zeros";
+            }
         }
         if (problem) {
             problems += (problems.empty() ? "" : ", ") + std::string(name) + " " + problem;

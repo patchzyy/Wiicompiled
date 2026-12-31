@@ -112,7 +112,8 @@ int main(int argc, char** argv) {
         };
         for (const auto& pair : {std::pair{"788600001", 788600001u}, {"788699999", 788699999u},
                  {"761800001", 761800001u}, {"761899999", 761899999u},
-                 {"012345678", 12345678u}, {"000000001", 1u}, {"999999999", 999999999u}}) {
+                 {"012345678", 12345678u}, {"000000001", 1u}, {"999999999", 999999999u},
+                 {"0123456789", 123456789u}, {"1234567890", 1234567890u}, {"4294967295", 4294967295u}}) {
             memory.fill(0xa5);
             writes = 0;
             Require(RuntimeScSerial::Write(pair.first, 4, contains, write32) == 1, "Accept an exactly four-byte output buffer");
@@ -120,7 +121,7 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < memory.size(); ++i)
                 if (i < 4 || i >= 8) Require(memory[i] == 0xa5, "Do not overwrite adjacent guest stack data");
         }
-        for (const char* serial : {"", "1234567890", "7886x1234", "-12345678", "+12345678"}) {
+        for (const char* serial : {"", "4294967296", "00000000001", "7886x1234", "-12345678", "+12345678"}) {
             writes = 0;
             Require(RuntimeScSerial::Write(serial, 4, contains, write32) == 0 && writes == 0, "Reject malformed serial without a write");
         }

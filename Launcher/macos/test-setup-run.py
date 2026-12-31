@@ -34,6 +34,37 @@ exit "${RESULT:-0}"
 '''
 
 
+class ThreadProbe(unittest.TestCase):
+    def test_setup_shows_both_compiler_errors_without_build_commands(self):
+        probe = HERE.parents[1] / 'runtime/cmake/MacOSThreads.cmake'
+        with tempfile.TemporaryDirectory(prefix='macos threads ') as tmp:
+            root = Path(tmp)
+            (root / 'CMakeLists.txt').write_text(r'''
+cmake_minimum_required(VERSION 3.25)
+project(ThreadProbe LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DPRIVATE_BUILD_FLAG -I\"${CMAKE_CURRENT_SOURCE_DIR}\"")
+include("${PROBE}")
+''')
+            (root / 'thread').write_text('''
+#if __cplusplus < 202002L
+#error wrong_standard
+#elif defined(_LIBCPP_ENABLE_EXPERIMENTAL)
+#error experimental_probe_failed
+#else
+#error standard_probe_failed
+#endif
+''')
+            (root / 'stop_token').touch()
+            result = subprocess.run(
+                ['cmake', '-G', 'Ninja', '-S', tmp, '-B', str(root / 'build'), f'-DPROBE={probe.as_posix()}'],
+                env=dict(os.environ, CXX=os.environ.get('CXX', 'clang++')), capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('standard_probe_failed', result.stderr)
+            self.assertIn('experimental_probe_failed', result.stderr)
+            self.assertNotIn('PRIVATE_BUILD_FLAG', result.stderr)
+
+
 @unittest.skipUnless(BASH and Path('/usr/bin/perl').exists(), 'requires Unix bash and Perl')
 class Lifecycle(unittest.TestCase):
     def setUp(self):
