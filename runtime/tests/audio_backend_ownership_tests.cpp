@@ -6,6 +6,7 @@
 
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 
 struct SDL_AudioStream { int id; };
 
@@ -26,6 +27,7 @@ int queuedBytes = 0;
 int availableBytes = 0;
 int inputRate = 0;
 int pushed = 0;
+int pushedBytes = 0;
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -77,22 +79,54 @@ extern "C" bool SDL_GetAudioStreamFormat(SDL_AudioStream*, SDL_AudioSpec*, SDL_A
 }
 extern "C" int SDL_GetAudioStreamAvailable(SDL_AudioStream*) { return availableBytes; }
 extern "C" int SDL_GetAudioStreamQueued(SDL_AudioStream*) { return queuedBytes; }
-extern "C" bool SDL_PutAudioStreamData(SDL_AudioStream*, const void*, int) { ++pushed; return true; }
+extern "C" bool SDL_PutAudioStreamData(SDL_AudioStream*, const void*, int bytes) {
+    ++pushed;
+    pushedBytes += bytes;
+    return true;
+}
+
+// plays 32 khz blocks against a 10 ms device and returns how often the device ran dry.
+static int Play(AudioBackend& audio, int blockMs, int burstMs, double deviceRate, int seconds) {
+    const std::vector<int16_t> block(blockMs * 64);
+    const int blocks = burstMs / blockMs;
+    double bytes = 0;
+    int dry = 0;
+    pushed = pushedBytes = 0;
+    for (int ms = 0; ms < seconds * 1000; ++ms) {
+        for (int i = 0; ms % burstMs == 0 && i < blocks; ++i) {
+            queuedBytes = static_cast<int>(bytes) & ~3;
+            availableBytes = 3 * queuedBytes; // 32 khz s16 to 48 khz f32
+            const int before = pushedBytes;
+            Require(audio.PushSamplesLE16(block.data(), block.size()), "failed to submit audio");
+            Require(pushedBytes > before, "steady playback dropped a block");
+            Require(speed >= 0.997f && speed <= 1.003f, "excessive clock correction");
+            bytes += pushedBytes - before;
+        }
+        if (ms % 10 != 9) continue;
+        bytes -= 1280 * deviceRate * speed;
+        if (bytes < 0) {
+            bytes = 0;
+            ++dry;
+        }
+    }
+    queuedBytes = availableBytes = 0;
+    return dry;
+}
 
 static void TestOutputDrift(AudioBackend& audio) {
-    int16_t block[192]{};
-    double bytes = 0;
-    for (int i = 0; i < 60000; ++i) {
-        queuedBytes = static_cast<int>(bytes);
-        availableBytes = 3 * queuedBytes; // 32 khz s16 to 48 khz f32
-        Require(audio.PushSamplesLE16(block, 192), "failed to submit audio");
-        Require(speed >= 1.0f && speed <= 1.003f, "excessive clock correction");
-        bytes += sizeof(block) * (1.0 - 0.999 * speed);
+    for (const double rate : {0.999, 1.0, 1.001}) {
+        for (const int burst : {3, 21}) {
+            Require(Play(audio, 3, burst, rate, 180) == 0, "bursts or device drift ran the output dry");
+        }
+        Require(Play(audio, 20, 20, rate, 180) == 0, "long blocks ran the output dry");
     }
-    Require(pushed == 60000 && speed > 1.0f && bytes < 12800, "device drift caused audio loss");
-    queuedBytes = availableBytes = 0;
+    Require(Play(audio, 60, 60, 1.0, 60) == 0, "the cushion left no room for a long block");
+    queuedBytes = 6400; // 50 ms
+    availableBytes = 3 * queuedBytes;
+    int16_t block[192]{};
     for (int i = 0; i < 100; ++i) audio.PushSamplesLE16(block, 192);
-    Require(speed == 1.0f, "normal playback stayed accelerated");
+    Require(speed == 1.0f, "normal playback stayed corrected");
+    queuedBytes = availableBytes = 0;
 }
 
 static void TestLongTransfer(AudioBackend& audio) {

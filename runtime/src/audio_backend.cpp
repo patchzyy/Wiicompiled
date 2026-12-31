@@ -10,6 +10,11 @@
 
 #include <SDL3/SDL_init.h>
 
+namespace {
+constexpr uint32_t kQueueLimitMs = 120;
+constexpr uint32_t kCushionMs = 40;
+}
+
 AudioBackend& AudioBackend::Instance() {
     static AudioBackend instance;
     return instance;
@@ -130,13 +135,11 @@ void AudioBackend::Shutdown() {
     m_convertBuffer.clear();
 }
 
-uint32_t AudioBackend::QueueLimitBytesLocked() const {
-    constexpr uint32_t queueMs = 120;
-
+uint32_t AudioBackend::QueueBytesLocked(uint32_t ms) const {
     const uint64_t bytesPerSecond = static_cast<uint64_t>(m_spec.freq) *
                                     static_cast<uint64_t>(m_spec.channels) *
                                     sizeof(int16_t);
-    return static_cast<uint32_t>((bytesPerSecond * queueMs) / 1000u);
+    return static_cast<uint32_t>((bytesPerSecond * ms) / 1000u);
 }
 
 bool AudioBackend::QueueHasCapacityLocked(int incomingBytes) {
@@ -158,10 +161,19 @@ bool AudioBackend::QueueHasCapacityLocked(int incomingBytes) {
         if (bytes < 0) return true;
         queued = static_cast<uint64_t>(bytes);
     }
-    const uint32_t maxQueued = QueueLimitBytesLocked();
-    // ease out device clock drift before it forces a whole block to be dropped.
+    const uint32_t maxQueued = QueueBytesLocked(kQueueLimitMs);
+    if (queued == 0 && incomingBytes > 0 && static_cast<uint32_t>(incomingBytes) < maxQueued) {
+        // blocks arrive in bursts, so an empty queue would run dry again before the next one.
+        const uint32_t cushion = std::min(QueueBytesLocked(kCushionMs), (maxQueued - incomingBytes) / 2) &
+                                 ~static_cast<uint32_t>(SDL_AUDIO_FRAMESIZE(m_spec) - 1);
+        m_silence.resize(cushion / sizeof(int16_t));
+        if (SDL_PutAudioStreamData(m_stream, m_silence.data(), static_cast<int>(cushion))) queued = cushion;
+    }
+    // ease out device clock drift before it drains the cushion or forces a whole block to be dropped.
+    constexpr float cushionFill = static_cast<float>(kCushionMs) / kQueueLimitMs;
     const float fill = static_cast<float>(queued) / maxQueued;
-    const float target = 1.0f + std::clamp((fill - 0.5f) * 0.012f, 0.0f, 0.003f);
+    const float target = 1.0f + std::clamp((fill - 0.5f) * 0.012f, 0.0f, 0.003f) +
+                         std::clamp((fill - cushionFill) * 0.012f, -0.003f, 0.0f);
     const float ratio = std::clamp(target, m_playbackRatio - 0.00005f, m_playbackRatio + 0.00005f);
     if (ratio != m_playbackRatio && SDL_SetAudioStreamFrequencyRatio(m_stream, ratio))
         m_playbackRatio = ratio;

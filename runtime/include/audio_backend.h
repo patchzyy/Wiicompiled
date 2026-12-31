@@ -33,7 +33,7 @@ private:
 
     bool EnsureInitializedLocked(uint32_t sampleRate, uint32_t channels);
     bool QueueHasCapacityLocked(int incomingBytes);
-    uint32_t QueueLimitBytesLocked() const;
+    uint32_t QueueBytesLocked(uint32_t ms) const;
     float EffectiveGainLocked() const;
     void ApplyGainLocked();
 
@@ -49,5 +49,6 @@ private:
     bool m_silenced = false;
     bool m_reportedDroppedBlock = false;
     float m_playbackRatio = 1.0f;
+    std::vector<int16_t> m_silence;
     std::vector<int16_t> m_convertBuffer;
 };
