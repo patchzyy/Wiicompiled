@@ -168,6 +168,7 @@ void WriteBack(uint32_t firstPage, uint32_t endPage) {
         grew = false;
         fetches.clear();
         for (auto& [start, copy] : g_copies) {
+            if (copy.pages.empty()) continue;
             const uint32_t first = FirstPage(start);
             const uint32_t end = first + static_cast<uint32_t>(copy.pages.size());
             if (first >= endPage || end <= firstPage) continue;

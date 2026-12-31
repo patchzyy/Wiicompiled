@@ -527,6 +527,19 @@ TEST_P(GxCopyTest, CopiesThatShareAPageArriveTogether) {
     EXPECT_EQ(g_guestBytes[0x180], 0x51);
 }
 
+TEST_P(GxCopyTest, ACopyThatReachedMemoryIsNotFetchedForItsNeighbour) {
+    // the second buffer starts on the last page of the first one
+    Copy(kGuestBase + 0x1800, GX_FALSE, GX_TF_RGBA8, 8, 16);
+    EXPECT_EQ(Read(kGuestBase + 0x1800), 0x68);
+    Write(kGuestBase + 0x1800, 7);
+    Flush(kGuestBase + 0x1800, 0x200);
+    Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 32, 48);
+    EXPECT_EQ(Read(kGuestBase), 0x50);
+    EXPECT_EQ(g_downloads, 2u);
+    EXPECT_EQ(g_guestBytes[0x1800], 7);
+    EXPECT_EQ(g_guestBytes[0x1801], 0x68);
+}
+
 TEST_P(GxCopyTest, RetraceCopyPresentsOnceAfterRecording) {
     g_present = XfbPresent::OnCopy;
     Draw();
