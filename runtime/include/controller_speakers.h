@@ -33,8 +33,8 @@ inline void Render(std::span<const int16_t> samples, int& previous, float gain, 
     }
 }
 
-void SetPad(SDL_Gamepad* gamepad);
-void Submit(std::span<const int16_t> samples);
+void SetPad(size_t slot, SDL_Gamepad* gamepad);
+void Submit(size_t slot, std::span<const int16_t> samples);
 void Shutdown();
 
 } // namespace ControllerSpeakers

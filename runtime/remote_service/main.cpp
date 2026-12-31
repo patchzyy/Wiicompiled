@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <iostream>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -23,7 +25,8 @@ using namespace Wiimote::Ipc;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
-std::atomic<bool> rumble{true}, reserveFirst{false}, autoPair{true}, inGame{false};
+std::atomic<bool> rumble{true}, autoPair{true}, inGame{false};
+std::atomic<uint8_t> reservedSlots{0};
 std::mutex commandMutex;
 std::vector<std::string> commands;
 std::atomic<bool> launcher{true};
@@ -46,6 +49,21 @@ uint8_t ExtensionId(const std::string& name) {
     return 4;
 }
 
+// four connection numbers in player order. zero is empty and p keeps a remote parked.
+bool AssignPlayers(std::string_view args, bool launch) {
+    PhysicalPlayers players;
+    for (auto& player : players) {
+        if (!args.starts_with(' ')) return false;
+        args.remove_prefix(1);
+        player.parked = args.starts_with('p');
+        if (player.parked) args.remove_prefix(1);
+        const auto [end, error] = std::from_chars(args.data(), args.data() + args.size(), player.connection);
+        if (error != std::errc{} || (player.parked && !player.connection)) return false;
+        args.remove_prefix(end - args.data());
+    }
+    return args.empty() && AssignPhysicalPlayers(players, launch);
+}
+
 Packet Text(Kind kind, const std::string& message) {
     Packet packet{kind};
     packet.size = static_cast<uint8_t>(std::min(packet.data.size(), message.size()));
@@ -64,7 +82,7 @@ class Service {
         enabled = value;
         if (value && !started) {
             StartPhysical(true, [] { return autoPair.load(); }, [] { return rumble.load(); },
-                          [] { return reserveFirst.load(); }, [] { return inGame.load(); });
+                          [] { return reservedSlots.load(); }, &inGame);
             started = true;
         } else if (!value && started && !playing) {
             StopPhysical(release);
@@ -74,15 +92,20 @@ class Service {
     }
 
     void Command(const std::string& line) {
-        if (line == "launch") {
-            if (!playing) {
+        if (line == "launch" || line.starts_with("launch ")) {
+            const bool withPlayers = line != "launch";
+            if (playing || (withPlayers && launched)) {
+                std::cout << "busy" << std::endl;
+            } else if (withPlayers && (!started || !AssignPlayers(std::string_view(line).substr(6), true))) {
+                std::cout << "stale" << std::endl;
+            } else {
                 // stays set while the game restarts
                 inGame = launched = true;
                 Enable(true);
                 // the launcher can exit while the game is still starting
                 launchUntil = Clock::now() + 20s;
+                std::cout << "launched" << std::endl;
             }
-            std::cout << (playing ? "busy" : "launched") << std::endl;
         } else if (line == "ended") {
             launchUntil = {};
             launched = false;
@@ -94,6 +117,13 @@ class Service {
             Enable(line.back() == '1');
         } else if (line == "pair" && started) {
             host.StartPairing();
+        } else if (started && !inGame && line.starts_with("assign ")) {
+            AssignPlayers(std::string_view(line).substr(6), false);
+        } else if (started && !inGame && line.starts_with("disconnect-id ")) {
+            const auto id = std::string_view(line).substr(14);
+            uint32_t connection = 0;
+            const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), connection);
+            if (error == std::errc{} && end == id.data() + id.size()) DisconnectPhysicalConnection(connection);
         } else if (started && line.size() == 12 && line.starts_with("disconnect ") &&
                    line.back() >= '0' && line.back() <= '3') {
             host.Disconnect(line.back() - '0');
@@ -114,12 +144,17 @@ class Service {
             const uint8_t extension = ExtensionId(slot.extension);
             // a game can put a remote to sleep and wake it again, but a new one won't find it
             if (!slot.attached || (slot.asleep && !playing)) line << "\t-";
-            else line << '\t' << plus << ',' << slot.battery << ',' << int(extension) << ',' << slot.connection;
+            else {
+                line << '\t' << plus << ',' << slot.battery << ',' << int(extension) << ',' << slot.connection;
+                if (slot.parked) line << ",p";
+            }
             if (playing) {
                 Packet p{Kind::Slot, i};
-                p.value = slot.attached | (slot.asleep << 1) | (plus << 2);
-                p.data[0] = static_cast<uint8_t>(slot.battery + 1);
-                p.data[1] = extension;
+                if (!slot.parked) {
+                    p.value = slot.attached | (slot.asleep << 1) | (plus << 2);
+                    p.data[0] = static_cast<uint8_t>(slot.battery + 1);
+                    p.data[1] = extension;
+                }
                 if (!channel.Send(p)) return false;
             }
         }
@@ -145,7 +180,9 @@ class Service {
 #if defined(_WIN32)
             timeBeginPeriod(1);
 #endif
-            return Status() && channel.Send({Kind::Welcome, 0, 0, kVersion});
+            Packet welcome{Kind::Welcome, 0, 0, kVersion};
+            welcome.data[0] = 1; // reserve accepts a mask for all four players
+            return Status() && channel.Send(welcome);
         }
         if (p.slot >= Bluetooth::kRemoteSlots) return false;
         switch (p.kind) {
@@ -164,7 +201,8 @@ class Service {
         case Kind::Rumble: rumble = p.value != 0; break;
         case Kind::AutoPair: autoPair = p.value != 0; break;
         case Kind::Reserve:
-            reserveFirst = p.value != 0;
+            if (p.value >= (1u << Bluetooth::kRemoteSlots)) return false;
+            reservedSlots = p.value;
             RefreshPhysicalReservation();
             break;
         default: return false;
@@ -213,7 +251,7 @@ class Service {
 #if defined(_WIN32)
         timeEndPeriod(1);
 #endif
-        reserveFirst = false;
+        reservedSlots = 0;
         rumble = autoPair = true;
         ResetPhysicalSession();
         inGame = launched;
@@ -223,6 +261,8 @@ class Service {
 public:
     int Run() {
         if (!channel.Listen()) return 1;
+        // older launchers ignore unrecognized lines and keep using the v1 snapshots
+        std::cout << "players-v1" << std::endl;
         Enable(true);
         std::thread reader(ReadCommands);
         for (;;) {

@@ -43,6 +43,17 @@ void CheckMappingGuid() {
     Require(MappingGuid("no-comma") == "no-comma", "line without fields");
 }
 
+void CheckGamepadIds() {
+    GamepadIds ids;
+    const auto guid = [](uint32_t instance) { return instance == 12 ? "other" : "pad"; };
+    ids.Refresh({11, 12, 8}, guid);
+    Require(ids.Get(8) == "pad" && ids.Get(11) == "pad:2" && ids.Get(12) == "other", "sdl connection order");
+    ids.Refresh({11, 12}, guid);
+    Require(ids.Get(8).empty() && ids.Get(11) == "pad:2", "disconnect stole another player's input");
+    ids.Refresh({11, 15}, guid);
+    Require(ids.Get(15) == "pad" && ids.Get(11) == "pad:2", "reconnect lost the open position");
+}
+
 } // namespace
 
 int main() {
@@ -50,6 +61,7 @@ int main() {
         CheckTriggerAxisBinding();
         CheckSameDeviceGuid();
         CheckMappingGuid();
+        CheckGamepadIds();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "controller_mapping_rules_tests failed: %s\n", error.what());
         return 1;

@@ -5,7 +5,7 @@
 namespace Wiimote {
 
 RemoteBackend* ConnectRemoteService(bool (*rumble)(), bool (*autoPair)());
-void ReserveRemoteSlot(bool reserved);
+void ReserveRemoteSlots(uint8_t mask);
 void DisconnectRemoteService();
 
 } // namespace Wiimote

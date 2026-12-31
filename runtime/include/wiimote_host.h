@@ -23,6 +23,7 @@ struct SlotInfo {
     std::string extension; // empty when none
     int battery = -1;      // 0..4 like the game's battery bars, -1 unknown
     uint32_t connection = 0; // new every time a remote connects to the pc
+    bool parked = false; // launcher keeps this remote connected without giving it to the game
 };
 
 struct PairingInfo {

@@ -27,5 +27,15 @@ if(Python3_Interpreter_FOUND AND TARGET SDL3::SDL3)
         target_compile_features(remote_pairing_test PRIVATE cxx_std_20)
         target_compile_definitions(remote_pairing_test PRIVATE NOMINMAX)
         add_test(NAME remote_pairing_windows COMMAND remote_pairing_test)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(remote_pairing_test "${_remote_root}/tests/remote_pairing_linux.cpp"
+            "${_remote_root}/src/wiimote/wiimote_platform_unix.cpp")
+        target_include_directories(remote_pairing_test PRIVATE "${_remote_root}/include"
+            "$<TARGET_PROPERTY:SDL3::SDL3,INTERFACE_INCLUDE_DIRECTORIES>")
+        target_compile_features(remote_pairing_test PRIVATE cxx_std_20)
+        target_link_libraries(remote_pairing_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+        add_test(NAME remote_pairing_linux COMMAND "${Python3_EXECUTABLE}"
+            "${_remote_root}/tests/remote_pairing_linux.py" $<TARGET_FILE:remote_pairing_test>)
+        set_tests_properties(remote_pairing_linux PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
     endif()
 endif()

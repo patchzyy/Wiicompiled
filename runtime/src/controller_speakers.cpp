@@ -163,9 +163,9 @@ struct State {
     std::vector<int16_t> samples;
 };
 
-State& Speaker() {
-    static auto* state = new State;
-    return *state;
+auto& Speakers() {
+    static auto* states = new std::array<State, 4>;
+    return *states;
 }
 
 void Run(State& state) {
@@ -205,8 +205,8 @@ void Run(State& state) {
 
 } // namespace
 
-void SetPad(SDL_Gamepad* gamepad) {
-    State& state = Speaker();
+void SetPad(size_t slot, SDL_Gamepad* gamepad) {
+    auto& state = Speakers()[slot];
     std::lock_guard lock(state.mutex);
     if (state.stopping) return;
     SDL_JoystickID id = gamepad ? SDL_GetGamepadID(gamepad) : 0;
@@ -233,8 +233,8 @@ void SetPad(SDL_Gamepad* gamepad) {
     state.wake.notify_one();
 }
 
-void Submit(std::span<const int16_t> samples) {
-    auto& state = Speaker();
+void Submit(size_t slot, std::span<const int16_t> samples) {
+    auto& state = Speakers()[slot];
     std::lock_guard lock(state.mutex);
     if (!state.ready) return;
     // never fall more than 40 ms behind
@@ -244,20 +244,20 @@ void Submit(std::span<const int16_t> samples) {
 }
 
 void Shutdown() {
-    auto& state = Speaker();
-    {
+    for (auto& state : Speakers()) {
         std::lock_guard lock(state.mutex);
         state.stopping = true;
         state.wake.notify_one();
     }
-    if (state.worker.joinable()) state.worker.join();
+    for (auto& state : Speakers())
+        if (state.worker.joinable()) state.worker.join();
 }
 
 } // namespace ControllerSpeakers
 #else
 namespace ControllerSpeakers {
-void SetPad(SDL_Gamepad*) {}
-void Submit(std::span<const int16_t>) {}
+void SetPad(size_t, SDL_Gamepad*) {}
+void Submit(size_t, std::span<const int16_t>) {}
 void Shutdown() {}
 } // namespace ControllerSpeakers
 #endif

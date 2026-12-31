@@ -51,10 +51,11 @@ std::atomic<bool> listening{false};
 struct {
     char name[2];
     std::atomic<bool> off;
+    std::atomic<int> leds{-1};
 } two[] = {{"a", false}, {"b", false}};
 const bool useTwo = std::getenv("TEST_REMOTE_TWO") != nullptr;
 const bool staysOn = std::getenv("TEST_REMOTE_STAYS_ON") != nullptr;
-std::atomic<int> firstLeds{-1};
+const bool showLeds = std::getenv("TEST_REMOTE_LEDS") != nullptr;
 auto& Named(std::string_view name) { return two[name == "b"]; }
 }
 
@@ -78,7 +79,11 @@ bool MaybeConnected(const std::string& address) {
 bool Usable(const SDL_hid_device_info&) { return true; }
 std::string NameFor(const std::string&, const SDL_hid_device_info&) { return "Nintendo RVL-CNT-01-TR"; }
 std::string AddressFor(const SDL_hid_device_info& info) { return useTwo ? info.path : "001122334455"; }
-std::string Notice() { return {}; }
+std::string Notice() {
+    if (!showLeds) return {};
+    // expose the last actual hid light report for each device, independently of its slot
+    return std::to_string(two[0].leds.load()) + "," + std::to_string(two[1].leds.load());
+}
 int DiscoverAndPair(const std::atomic<bool>&, std::string&, bool) { CHECK(false); return 0; }
 }
 
@@ -118,7 +123,8 @@ int SDLCALL SDL_hid_close(SDL_hid_device*) {
 
 int SDLCALL SDL_hid_write(SDL_hid_device* device, const unsigned char* data, size_t size) {
     if (useTwo) {
-        if (device == reinterpret_cast<SDL_hid_device*>(&two[0]) && data[0] == 0x11) firstLeds = data[1];
+        auto& remote = device == reinterpret_cast<SDL_hid_device*>(&two[1]) ? two[1] : two[0];
+        if (data[0] == 0x11) remote.leds = data[1];
         return static_cast<int>(size);
     }
     std::lock_guard lock(mutex);
@@ -176,7 +182,7 @@ int SDLCALL SDL_hid_read_timeout(SDL_hid_device* device, unsigned char* data, si
         if (remote.off) return -1;
         std::this_thread::sleep_for(std::chrono::milliseconds(std::min(ms, 20)));
         // press a on the second remote once the first one's player light goes out
-        if (!staysOn || &remote == &two[0] || firstLeds != 0) return 0;
+        if (!staysOn || &remote == &two[0] || two[0].leds != 0) return 0;
         const uint8_t press[] = {0x30, 0, 8};
         CHECK(size >= sizeof(press));
         std::copy(std::begin(press), std::end(press), data);
@@ -220,6 +226,58 @@ int main(int argc, char** argv) {
     }
     if (mode == "only-first") {
         CHECK(client->IsAttached(0) && !client->IsAttached(1) && client->Waiting() == 0);
+        Wiimote::DisconnectRemoteService();
+        return 0;
+    }
+    if (mode == "assigned" || mode == "parked" || mode == "hotplug") {
+        const auto attached = [&](unsigned mask) {
+            for (size_t i = 0; i < Bluetooth::kRemoteSlots; ++i) {
+                if (client->IsAttached(i) != bool(mask & (1u << i))) return false;
+            }
+            return true;
+        };
+        if (mode == "parked") {
+            CHECK(attached(0b1000));
+            CHECK(WaitUntil([&] { return client->ConsumeWake(3); }));
+            CHECK(!client->ConsumeWake(1));
+        } else if (mode == "hotplug") {
+            CHECK(attached(0b1010));
+            Wiimote::ReserveRemoteSlots(0b1000);
+            CHECK(WaitUntil([&] { return attached(0b0011); }));
+            std::puts("reserved");
+            std::fflush(stdout);
+            CHECK(std::getchar() == '\n');
+            CHECK(WaitUntil([&] { return attached(0b0011); }));
+        } else {
+            CHECK(attached(0b1010));
+            CHECK(WaitUntil([&] { return client->ConsumeWake(1); }));
+            CHECK(WaitUntil([&] { return client->ConsumeWake(3); }));
+            CHECK(std::getchar() == '\n');
+            CHECK(attached(0b1010));
+            Wiimote::ReserveRemoteSlots(0b1010);
+            CHECK(WaitUntil([&] { return attached(0b0101); }));
+            // a game using the old player-one reservation must not move a linked remote
+            client->OnLinkStateChanged(2, LinkState::Ready);
+            Wiimote::ReserveRemoteSlots(1);
+            CHECK(WaitUntil([&] { return attached(0b0110); }));
+            client->OnLinkStateChanged(2, LinkState::Down);
+            CHECK(WaitUntil([&] { return attached(0b1010); }));
+            Wiimote::ReserveRemoteSlots(0b1010);
+            CHECK(WaitUntil([&] { return attached(0b0101); }));
+            Wiimote::ReserveRemoteSlots(0b1111);
+            CHECK(WaitUntil([&] { return attached(0) && client->Waiting() == 2; }));
+            Wiimote::ReserveRemoteSlots(0);
+            CHECK(WaitUntil([&] { return attached(0b1010) && client->Waiting() == 0; }));
+            Wiimote::ReserveRemoteSlots(0b1010);
+            CHECK(WaitUntil([&] { return attached(0b0101); }));
+            client->OnLinkStateChanged(2, LinkState::Ready);
+            Wiimote::ReserveRemoteSlots(0);
+            CHECK(WaitUntil([&] { return attached(0b0110); }));
+            client->OnGuestDisconnect(2);
+            client->OnLinkStateChanged(2, LinkState::Down);
+            CHECK(WaitUntil([&] { return client->Slot(3).asleep && !client->Slot(2).attached; }));
+            CHECK(!client->ConsumeWake(3));
+        }
         Wiimote::DisconnectRemoteService();
         return 0;
     }

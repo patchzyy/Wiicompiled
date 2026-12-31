@@ -158,6 +158,24 @@ bool ReadImageRange(Reader& image, uint32_t startWords, uint32_t fileSize, uint3
     return true;
 }
 
+template <typename Entry>
+std::optional<uint32_t> ResolveFileOffsetWords(const std::vector<Entry>& entries,
+                                               const std::map<std::string, int32_t>& pathToEntry,
+                                               const std::string& path, std::optional<int32_t> relativeEntry) {
+    if (path.empty() || path.back() == '/') return std::nullopt;
+    int32_t index;
+    if (relativeEntry && path.front() != '/') {
+        index = *relativeEntry;
+    } else {
+        const auto it = pathToEntry.find(DvdFstContract::NormalizeLookupPath(path));
+        if (it == pathToEntry.end()) return std::nullopt;
+        index = it->second;
+    }
+    if (index < 0 || static_cast<size_t>(index) >= entries.size() || entries[index].isDirectory)
+        return std::nullopt;
+    return entries[index].discOffsetWords;
+}
+
 struct PublishedExtent {
     uint64_t startBytes;
     uint64_t endBytes;

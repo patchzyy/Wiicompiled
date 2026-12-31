@@ -56,6 +56,14 @@ struct ProgramState {
         return result;
     }
 
+    static bool PrepareExecArguments(const std::string& path, std::vector<std::string>& arguments, auto lookup) {
+        const auto words = path.empty() ? std::optional<uint32_t>{0} : lookup(path);
+        if (!words) return false;
+        // __OSExec formats DVDFileInfo.startAddr with %d.
+        arguments.insert(arguments.begin(), std::to_string(static_cast<int32_t>(*words)));
+        return true;
+    }
+
     bool Save(const std::filesystem::path& path) const {
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         out << kMagic << ' ' << resetCode << ' ' << regionStart << ' ' << region.size() << ' ' << arguments.size() << '\n';

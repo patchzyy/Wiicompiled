@@ -41,6 +41,82 @@ def expect_line(lines, expected):
     raise AssertionError(f"expected {expected!r}, last service line was {last!r}")
 
 
+def check_player_lights(service, client, env):
+    # positive numbers are players, a negative number is a parked helper slot
+    def layout(a, b, playing=False, second=2):
+        slots = ["-"] * 4
+        lights = []
+        for player, connection in ((a, 1), (b, second)):
+            slots[abs(player) - 1] = f"0,-1,0,{connection}" + (",p" if player < 0 else "")
+            lights.append(str(0 if player < 0 else 0x10 << (player - 1)))
+        return "\t".join(["v1", "0", "0", str(int(playing)), ",".join(lights), *slots])
+
+    with child(service, env=dict(env, TEST_REMOTE_TWO="1", TEST_REMOTE_LEDS="1"),
+               stdout=subprocess.PIPE, encoding="utf-8") as host:
+        lines = queue.Queue()
+        threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()
+
+        def send(*commands):
+            host.stdin.write("\n".join(commands) + "\n")
+            host.stdin.flush()
+
+        expect_line(lines, "players-v1")
+        expect_line(lines, layout(1, 2))
+        send("assign 0 2 0 1")
+        expect_line(lines, layout(4, 2))
+        send("assign 0 1 0 2")
+        expect_line(lines, layout(2, 4))
+
+        # reject partial, stale, duplicate and malformed commands before launch
+        send("assign 1 0 0 0", "assign 2 2 0 0", "assign 1 42 0 0", "assign 1 2 0",
+             "assign 1 2 0 0 0", "assign 4294967297 2 0 0", "assign 2 1 p0 0",
+             "launch", "assign 2 1 0 0", "launch")
+        expect_line(lines, "launched")
+        expect_line(lines, "launched")
+        with child(client, "assigned", env=env) as game:
+            expect_line(lines, layout(2, 4, playing=True))
+            send("assign 1 2 0 0", "launch")
+            expect_line(lines, "busy")
+            game.communicate("\n", timeout=5)
+        expect_line(lines, layout(2, 4))
+        send("ended", "assign 0 p1 0 2")
+        expect_line(lines, layout(-2, 4))
+        send("launch")
+        expect_line(lines, "launched")
+        subprocess.run([client, "parked"], env=env, check=True, timeout=5)
+        expect_line(lines, layout(-2, 4))
+
+        # restore the fourth player even if its device reconnects while a pad holds the slot
+        send("ended", "launch 0 1 0 2")
+        expect_line(lines, "launched")
+        with child(client, "hotplug", env=env, stdout=subprocess.PIPE) as game:
+            expect_line(lines, layout(2, 1, playing=True))
+            # the service can report the new layout before the client has read it.
+            if game.stdout.readline().strip() != "reserved":
+                raise AssertionError("game did not see the reserved slot")
+            send("disconnect 0")
+            expect_line(lines, layout(2, 1, playing=True, second=3))
+            game.communicate("\n", timeout=5)
+        expect_line(lines, layout(2, 4, second=3))
+        send("ended", "disconnect-id 2", "launch 0 1 0 2")
+        expect_line(lines, "stale")
+        send("launch 0 1 0 3")
+        expect_line(lines, "launched")
+        subprocess.run([client, "hotplug"], env=env, input="\n", text=True, check=True, timeout=5)
+        expect_line(lines, layout(2, 4, second=3))
+        host.stdin.close()
+
+    # disconnect the first device immediately after a swap, before the launcher sees the new slots
+    with child(service, env=dict(env, TEST_REMOTE_TWO="1"), stdout=subprocess.PIPE, encoding="utf-8") as host:
+        lines = queue.Queue()
+        threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()
+        expect_line(lines, "v1\t0\t0\t0\t\t0,-1,0,1\t0,-1,0,2\t-\t-")
+        host.stdin.write("assign 2 1 0 0\ndisconnect-id 1\n")
+        host.stdin.flush()
+        expect_line(lines, "v1\t0\t0\t0\t\t0,-1,0,2\t-\t-\t-")
+        host.stdin.close()
+
+
 def main(service, client):
     env = os.environ.copy()
     env.pop("WIICOMPILED_REMOTE_SESSION", None)
@@ -49,6 +125,7 @@ def main(service, client):
 
     env["WIICOMPILED_REMOTE_SESSION"] = uuid.uuid4().hex
     subprocess.run([client, "unavailable"], env=env, check=True, timeout=5)
+    check_player_lights(service, client, env)
     with child(service, env=dict(env, TEST_REMOTE_RECONNECT="1"), stdout=subprocess.PIPE, encoding="utf-8") as host:
         lines = queue.Queue()
         threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()

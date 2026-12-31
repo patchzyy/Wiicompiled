@@ -85,6 +85,29 @@ void ReplacedRegistrationsTakeNoSpace() {
             "the last registration did not win");
 }
 
+void ProgramOffsetsUsePublishedFiles() {
+    std::vector<RegisteredFile> files{
+        {{}, "/second.dol", 4096, 0x44000000},
+        {{}, "/bin/second.dol", 4096, 0},
+        {"mods/second.dol", "/bin/SECOND.dol", 8192, 0x12345678},
+        {"mods/extra.dol", "/bin/extra.dol", 1024, 0},
+    };
+    DvdFstContract::AssignSyntheticExtents(files, kDiscEnd);
+    const auto image = DvdFstContract::BuildImage(files);
+    const auto lookup = [&](const std::string& path, std::optional<int32_t> relative = std::nullopt) {
+        return Dvd::ResolveFileOffsetWords(image.entries, image.pathToEntry, path, relative);
+    };
+    Require(lookup("SECOND.dol") == 0x44000000u, "lost a linked file without a leading slash");
+    Require(lookup("/Bin/second.DOL") == 0x12345678u, "did not use the published replacement");
+    Require(lookup("bin/extra.dol") == files.back().discOffsetWords && files.back().discOffsetWords != 0,
+            "lost a synthetic extent");
+    const auto local = image.pathToEntry.at("/bin/second.dol");
+    Require(lookup("second.dol", local) == 0x12345678u, "ignored the sdk's current directory");
+    Require(!lookup("second.dol", -1) && !lookup("second.dol", 999), "failed relative lookup retried at root");
+    Require(!lookup("/missing.dol") && !lookup("/bin") && !lookup("/second.dol/"),
+            "opened a missing program or directory");
+}
+
 void DiscReadsAllowOnlyFinalBlockPadding() {
     Require(Dvd::FitsFileWindow(4, 32, 5), "allowed final sector rounding rejected");
     Require(!Dvd::FitsFileWindow(4, 33, 5), "read exceeded open subfile by a full block");
@@ -457,6 +480,7 @@ int main() {
         }
     };
     run("linked image", ReadsLinkedFilesAtPartitionOffsets);
+    run("program offsets", ProgramOffsetsUsePublishedFiles);
     run("disc read padding", DiscReadsAllowOnlyFinalBlockPadding);
     run("read completion order", ReadCompletionsPreserveOrder);
     run("read completion time", ReadsAreAnsweredInTime);

@@ -95,12 +95,14 @@ public:
         m_worker.join();
     }
 
-    void Reserve(bool reserved) {
+    void Reserve(uint8_t reserved) {
         std::lock_guard lock(m_mutex);
         if (m_state != State::Online || m_reserved == reserved) return;
         m_reserved = reserved;
-        if (reserved) m_slots[0] = {};
-        Queue({Kind::Reserve, 0, 0, reserved});
+        for (size_t i = 0; i < m_slots.size(); ++i)
+            if (reserved & (1u << i)) m_slots[i] = {};
+        // original v1 helpers interpret every nonzero value as a request for player one
+        Queue({Kind::Reserve, 0, 0, static_cast<uint8_t>(m_supportsMask ? reserved : reserved & 1u)});
     }
 
     bool IsAttached(size_t slot) const override {
@@ -136,7 +138,7 @@ public:
 
     void OnLinkStateChanged(size_t slot, LinkState state) override {
         std::lock_guard lock(m_mutex);
-        if (slot >= m_slots.size() || (slot == 0 && m_reserved) || m_state != State::Online) return;
+        if (slot >= m_slots.size() || (m_reserved & (1u << slot)) || m_state != State::Online) return;
         auto& remote = m_slots[slot];
         remote.input.clear();
         remote.wake = false;
@@ -218,7 +220,7 @@ private:
             m_waiting = packet.slot;
         } else if (packet.kind == Kind::Notice) {
             m_notice.assign(reinterpret_cast<const char*>(packet.data.data()), packet.size);
-        } else if (packet.slot < m_slots.size() && !(packet.slot == 0 && m_reserved)) {
+        } else if (packet.slot < m_slots.size() && !(m_reserved & (1u << packet.slot))) {
             auto& remote = m_slots[packet.slot];
             if (packet.kind == Kind::Slot) remote.Update(packet);
             if (packet.kind == Kind::Wake) remote.wake = true;
@@ -238,8 +240,10 @@ private:
                 continue;
             }
             if (packet.kind == Kind::Busy) return State::Detached;
-            if (packet.kind == Kind::Welcome)
+            if (packet.kind == Kind::Welcome) {
+                m_supportsMask = (packet.data[0] & 1) != 0;
                 return packet.value == Ipc::kVersion ? State::Online : State::Unavailable;
+            }
             Receive(packet);
         }
         return State::Unavailable;
@@ -299,7 +303,7 @@ private:
         std::lock_guard lock(m_mutex);
         m_slots = {};
         m_pairing = {};
-        m_reserved = false;
+        m_reserved = 0;
         m_waiting = 0;
         m_output.clear();
         m_notice.clear();
@@ -321,7 +325,8 @@ private:
     PairingInfo m_pairing;
     size_t m_waiting = 0;
     std::string m_notice;
-    bool m_reserved = false;
+    uint8_t m_reserved = 0;
+    bool m_supportsMask = false;
 };
 
 Client& Service() {
@@ -336,8 +341,8 @@ RemoteBackend* ConnectRemoteService(bool (*rumble)(), bool (*autoPair)()) {
     return client.Start(rumble, autoPair) ? &client : nullptr;
 }
 
-void ReserveRemoteSlot(bool reserved) {
-    ClientDetail::Service().Reserve(reserved);
+void ReserveRemoteSlots(uint8_t mask) {
+    ClientDetail::Service().Reserve(mask);
 }
 
 void DisconnectRemoteService() {

@@ -104,7 +104,6 @@ static DvdReadContract::StreamCache g_streamCache;
 #endif
 static std::map<std::string, int32_t> g_pathToEntry;
 static std::vector<Dvd::PublishedExtent> g_publishedExtents;
-static bool g_dvdInitialized = false;
 static bool g_partitionOpen = true;
 static Dvd::DriveRegisters g_drive;
 static Dvd::BootArea g_bootHeader{};
@@ -798,14 +797,14 @@ static void BuildAndPublishRuntimeFst(size_t vanillaEntryCount) {
 
 extern "C" const char* DVDResolveHostPathForTest(const char* dvdPath)
 {
-    static std::string resolved;
+    static thread_local std::string resolved;
     resolved.clear();
 
     if (!dvdPath || dvdPath[0] == '\0') {
         return nullptr;
     }
 
-    Dvd::EnsureDiscIndex();
+    if (!Dvd::EnsureDiscIndex()) return nullptr;
     const std::string normalized = NormalizePath(dvdPath);
     const auto it = g_pathToEntry.find(normalized);
     if (it == g_pathToEntry.end() ||
@@ -846,13 +845,8 @@ static void InitDvdCommandState()
     Memory::TryWrite32(GUEST_ADDRESS(DVD::sExecuting), 0); // executing command block
 }
 
-// the sdk opens /dev/di before it initializes its filesystem from low memory.
-void Dvd::EnsureDiscIndex()
+static void InitDiscIndex()
 {
-    static bool initializing = false;
-    if (g_dvdInitialized || initializing) return;
-    initializing = true;
-
     InitDvdCommandState();
     WriteDiscId(0x80000000);
 
@@ -897,9 +891,39 @@ void Dvd::EnsureDiscIndex()
     // Load FST mapping so real files keep their physical disc extents.
     LoadFstIndex();
     BuildAndPublishRuntimeFst(vanillaEntryCount);
+}
 
-    g_dvdInitialized = true;
-    initializing = false;
+// the sdk opens /dev/di before it initializes its filesystem from low memory.
+bool Dvd::EnsureDiscIndex()
+{
+    static std::once_flag once;
+    static thread_local bool initializing = false;
+    // a recursive open must not wait on itself or read a partial index.
+    if (initializing) return false;
+    std::call_once(once, [] {
+        struct InitScope {
+            InitScope() { initializing = true; }
+            ~InitScope() { initializing = false; }
+        } scope;
+        InitDiscIndex();
+    });
+    return true;
+}
+
+std::optional<uint32_t> Dvd::FileOffsetWords(const std::string& path, const CpuContext& ctx)
+{
+    if (!EnsureDiscIndex()) return std::nullopt;
+    std::optional<int32_t> relativeEntry;
+    // only the translated filesystem knows the current directory. r3 still holds the guest path.
+    const auto convert = GUEST_ADDRESS(DVDConvertPathToEntrynum);
+    uint32_t initialized;
+    if (!path.empty() && path.front() != '/' && IsGuestSymbolKnown(convert) &&
+        Memory::TryRead32(GUEST_ADDRESS(DVD::sInitialized), initialized) && initialized) {
+        CpuContext lookup = ctx;
+        if (TryDispatchResolvedCpuTarget(TranslatedFunctionRegistry::FindByAddressPtr(convert), &lookup))
+            relativeEntry = static_cast<int32_t>(lookup.gpr[3]);
+    }
+    return ResolveFileOffsetWords(g_fileEntries, g_pathToEntry, path, relativeEntry);
 }
 
 // FST-only DVD functions run translated so mods can override them safely.
@@ -955,6 +979,9 @@ static int32_t ReadOpenFile(uint32_t fileInfoPtr, uint32_t bufferPtr, int32_t le
     if (!Dvd::CanReadPartition(bufferPtr, uLength, g_partitionOpen)) {
         return DvdReadFatal(fileInfoPtr, "<invalid DVD read>", offset, uLength,
                             g_partitionOpen ? "invalid DVD read destination" : "DVD partition is closed");
+    }
+    if (!Dvd::EnsureDiscIndex()) {
+        return DvdReadFatal(fileInfoPtr, "<unmapped DVD range>", offset, uLength, "DVD index is not ready");
     }
     const auto read = Dvd::ResolveFileRead(g_publishedExtents, startWords, static_cast<uint32_t>(offset), uLength);
     if (!read) {
@@ -1101,7 +1128,7 @@ static bool ReadDisc(uint32_t buffer, uint32_t length, uint32_t offset, bool raw
     if (!buffer || !Memory::Contains(buffer, length)) return false;
     if (!raw && !g_partitionOpen) return false;
 
-    Dvd::EnsureDiscIndex();
+    if (!Dvd::EnsureDiscIndex()) return false;
     const uint64_t bytes = uint64_t{offset} * 4;
     if (raw || bytes + length <= g_bootHeader.size()) {
         if (raw && bytes + length > DiscSystemArea().size()) return false;

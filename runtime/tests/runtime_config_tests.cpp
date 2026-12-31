@@ -57,23 +57,39 @@ int main() {
     {
         std::istringstream input("[controller]\nwii_remotes=true\nwii_pointer_1='mouse'\nwii_pointer_2='bar'\n");
         const auto config = RuntimeConfigFile::ParseConfig(input);
-        if (!Require(config.virtualRemote.size() == 1 && config.virtualRemote.at("pointer") == "mouse",
+        if (!Require(config.virtualRemotes[0].size() == 1 && config.virtualRemotes[0].at("pointer") == "mouse" &&
+                     config.virtualRemotes[1].at("pointer") == "bar",
                      "physical pointer selection should work without a virtual extension")) return 1;
     }
     {
         std::istringstream input("[controller]\nwii_pointer_1='mouse'\nwii_pad_first_1='true'\n");
         const auto config = RuntimeConfigFile::ParseConfig(input);
-        if (!Require(config.virtualRemote.size() == 2 && config.virtualRemote.at("pointer") == "mouse" &&
-                     config.virtualRemote.at("pad_first") == "true", "a pad that comes first lost its pointer")) return 1;
+        if (!Require(config.virtualRemotes[0].size() == 2 && config.virtualRemotes[0].at("pointer") == "mouse" &&
+                     config.virtualRemotes[0].at("pad_first") == "true", "a pad that comes first lost its pointer")) return 1;
     }
     {
         std::istringstream input("[controller]\nwii_extension_1='nunchuk'\nwii_a_1='east,south'\n"
                                  "wii_point_left_1='left_stick_left'\nwii_b_1=45\nwii_b_2='west'\n"
                                  "gc_device_id_1='pad'\na_1='north'\nwii_remotes=true\n");
         const auto config = RuntimeConfigFile::ParseConfig(input);
-        if (!Require(config.gamecubeDevice == "pad" && config.virtualRemote.size() == 3 && config.virtualRemote.at("extension") == "nunchuk" &&
-                     config.virtualRemote.at("a") == "east,south" && config.virtualRemote.at("point_left") == "left_stick_left" &&
+        const auto& remote = config.virtualRemotes[0];
+        if (!Require(config.gamecubeDevices[0] == "pad" && remote.size() == 3 && remote.at("extension") == "nunchuk" &&
+                     remote.at("a") == "east,south" && remote.at("point_left") == "left_stick_left" &&
+                     config.virtualRemotes[1].at("b") == "west" &&
                      config.controllerPortButtons[0][0] == "north", "virtual and gamecube bindings overlapped")) return 1;
+    }
+    {
+        std::istringstream input("[controller]\nwii_extension_3='classic'\nwii_device_id_3='pad:2'\n"
+                                 "wii_classic_a_3='north'\ngc_device_id_4='pad'\na_4='south'\n"
+                                 "wii_extension_5='remote'\nwii_extension_0='nunchuk'\ngc_device_id_14='bad'\n"
+                                 "[wiiwizard_bindings]\nunassigned_gamepads=['pad:3','pad:4']\n");
+        const auto config = RuntimeConfigFile::ParseConfig(input);
+        const auto& ports = config.virtualRemotes;
+        if (!Require(ports[0].empty() && ports[1].empty() && ports[3].empty() && ports[2].size() == 3 &&
+                     ports[2].at("classic_a") == "north" && ports[2].at("device_id") == "pad:2" &&
+                     !config.gamecubeDevices[0] && config.gamecubeDevices[3] == "pad" &&
+                     config.unassignedGamepads == std::vector<std::string>{"pad:3", "pad:4"} &&
+                     config.controllerPortButtons[3][0] == "south", "sparse controller positions were lost")) return 1;
     }
     for (const auto* text : {"[paths]\ndvd_root = \"D:\\Games\\DATA\"\n",
                              "[paths]\nnand_root = \"D:\\Games\\NAND\"\n",

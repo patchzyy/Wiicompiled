@@ -82,7 +82,7 @@ struct BzIter {
     int dummy10;
     int dummy11;
     int pad1;
-    int pad2;
+    void* pad2;
     void* pad3;
 };
 }
@@ -113,12 +113,18 @@ struct Device {
 class BlueZ {
 public:
     bool Load() {
-        if (m_loaded) return m_conn != nullptr;
-        m_loaded = true;
         m_handle = dlopen("libdbus-1.so.3", RTLD_NOW | RTLD_LOCAL);
         if (m_handle == nullptr) return false;
         const bool ok = Bind(bus_get_private, "dbus_bus_get_private") &&
                         Bind(connection_set_exit_on_disconnect, "dbus_connection_set_exit_on_disconnect") &&
+                        Bind(connection_close, "dbus_connection_close") &&
+                        Bind(connection_unref, "dbus_connection_unref") &&
+                        Bind(connection_get_is_connected, "dbus_connection_get_is_connected") &&
+                        Bind(connection_send, "dbus_connection_send") &&
+                        Bind(connection_read_write, "dbus_connection_read_write") &&
+                        Bind(connection_pop_message, "dbus_connection_pop_message") &&
+                        Bind(message_get_reply_serial, "dbus_message_get_reply_serial") &&
+                        Bind(message_get_error_name, "dbus_message_get_error_name") &&
                         Bind(error_init, "dbus_error_init") && Bind(error_free, "dbus_error_free") &&
                         Bind(message_new_method_call, "dbus_message_new_method_call") &&
                         Bind(message_append_args, "dbus_message_append_args") &&
@@ -133,7 +139,20 @@ public:
                         Bind(message_iter_recurse, "dbus_message_iter_recurse") &&
                         Bind(message_iter_get_arg_type, "dbus_message_iter_get_arg_type") &&
                         Bind(message_iter_get_basic, "dbus_message_iter_get_basic");
-        if (!ok) return false;
+        return ok;
+    }
+
+    void Close() {
+        connection_close(m_conn);
+        connection_unref(m_conn);
+        m_conn = nullptr;
+    }
+
+    bool ConnectBus() {
+        if (m_conn != nullptr) {
+            if (connection_get_is_connected(m_conn)) return true;
+            Close();
+        }
         BzError error;
         error_init(&error);
         m_conn = bus_get_private(kBusSystem, &error);
@@ -143,9 +162,14 @@ public:
     }
 
     // org.freedesktop.DBus.ObjectManager.GetManagedObjects on org.bluez.
-    bool Objects(std::string& adapter, std::vector<Device>& devices) {
-        BzMessage* reply = Call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", kShortTimeoutMs);
+    bool Objects(std::string& adapter, std::vector<Device>& devices, std::string* error = nullptr) {
+        BzMessage* reply = Call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", kShortTimeoutMs,
+                                nullptr, error);
         if (reply == nullptr) return false;
+        // keep polling the selected adapter even if the object order changes.
+        const std::string selected = adapter;
+        const std::string prefix = selected + "/";
+        adapter.clear();
         BzIter root;
         BzIter objects;
         if (message_iter_init(reply, &root) && message_iter_get_arg_type(&root) == kTypeArray) {
@@ -156,7 +180,10 @@ public:
                 const char* path = nullptr;
                 message_iter_get_basic(&entry, &path);
                 message_iter_next(&entry);
-                ReadObject(path != nullptr ? path : "", entry, adapter, devices);
+                const std::string object = path != nullptr ? path : "";
+                if (selected.empty() || object == selected || object.starts_with(prefix)) {
+                    ReadObject(object, entry, adapter, devices);
+                }
                 message_iter_next(&objects);
             }
         }
@@ -172,18 +199,45 @@ public:
         return true;
     }
 
-    bool RemoveDevice(const std::string& adapter, const std::string& device) {
+    // only one request is outstanding on this private connection. don't block shutdown on a 30s reply.
+    bool DeviceCall(const std::string& path, const char* method, const std::atomic<bool>& cancel, std::string& error) {
+        error.clear();
+        if (cancel) return false;
+        BzMessage* message = message_new_method_call("org.bluez", path.c_str(), "org.bluez.Device1", method);
+        if (message == nullptr) return false;
+        uint32_t serial = 0;
+        const bool sent = connection_send(m_conn, message, &serial);
+        message_unref(message);
+        if (!sent) return false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kPairTimeoutMs);
+        while (!cancel && std::chrono::steady_clock::now() < deadline && connection_read_write(m_conn, 100)) {
+            while (BzMessage* reply = connection_pop_message(m_conn)) {
+                if (message_get_reply_serial(reply) != serial) {
+                    message_unref(reply);
+                    continue;
+                }
+                const char* name = message_get_error_name(reply);
+                error = name ? name : "";
+                message_unref(reply);
+                return error.empty();
+            }
+        }
+        error = "org.freedesktop.DBus.Error.NoReply";
+        return false;
+    }
+
+    bool RemoveDevice(const std::string& adapter, const std::string& device, std::string& error) {
         const char* path = device.c_str();
         BzMessage* reply = Call(adapter.c_str(), "org.bluez.Adapter1", "RemoveDevice", kShortTimeoutMs,
                                 [&](BzMessage* message) {
                                     return message_append_args(message, kTypeObjectPath, &path, kTypeInvalid) != 0;
-                                });
+                                }, &error);
         if (reply == nullptr) return false;
         message_unref(reply);
         return true;
     }
 
-    bool SetTrusted(const std::string& device) {
+    bool SetTrusted(const std::string& device, std::string& error) {
         BzMessage* reply = Call(device.c_str(), "org.freedesktop.DBus.Properties", "Set", kShortTimeoutMs,
                                 [&](BzMessage* message) {
                                     const char* interface = "org.bluez.Device1";
@@ -199,7 +253,7 @@ public:
                                     const uint32_t value = 1;
                                     message_iter_append_basic(&variant, kTypeBoolean, &value);
                                     return message_iter_close_container(&args, &variant) != 0;
-                                });
+                                }, &error);
         if (reply == nullptr) return false;
         message_unref(reply);
         return true;
@@ -302,11 +356,18 @@ private:
         }
     }
 
-    bool m_loaded = false;
     void* m_handle = nullptr;
     BzConnection* m_conn = nullptr;
     BzConnection* (*bus_get_private)(int, BzError*) = nullptr;
     void (*connection_set_exit_on_disconnect)(BzConnection*, unsigned int) = nullptr;
+    void (*connection_close)(BzConnection*) = nullptr;
+    void (*connection_unref)(BzConnection*) = nullptr;
+    unsigned int (*connection_get_is_connected)(BzConnection*) = nullptr;
+    unsigned int (*connection_send)(BzConnection*, BzMessage*, uint32_t*) = nullptr;
+    unsigned int (*connection_read_write)(BzConnection*, int) = nullptr;
+    BzMessage* (*connection_pop_message)(BzConnection*) = nullptr;
+    uint32_t (*message_get_reply_serial)(BzMessage*) = nullptr;
+    const char* (*message_get_error_name)(BzMessage*) = nullptr;
     void (*error_init)(BzError*) = nullptr;
     void (*error_free)(BzError*) = nullptr;
     BzMessage* (*message_new_method_call)(const char*, const char*, const char*, const char*) = nullptr;
@@ -330,7 +391,7 @@ std::timed_mutex g_busMutex;
 BlueZ* Bus() {
     static BlueZ bus;
     static const bool ok = bus.Load();
-    return ok ? &bus : nullptr;
+    return ok && bus.ConnectBus() ? &bus : nullptr;
 }
 
 // Cached: adapters rarely change and this is asked often.
@@ -352,6 +413,16 @@ bool RecentlyPaired(const std::string& path) {
 
 bool IsRemoteName(const std::string& name) {
     return name.rfind("Nintendo RVL-CNT-01", 0) == 0 && name.find("-UC") == std::string::npos;
+}
+
+bool PermissionDenied(const std::string& error) {
+    return error == "org.freedesktop.DBus.Error.AccessDenied" || error == "org.bluez.Error.NotAuthorized" ||
+           error == "org.freedesktop.PolicyKit1.Error.NotAuthorized";
+}
+
+bool DeviceGone(const std::string& error) {
+    return error == "org.freedesktop.DBus.Error.UnknownObject" || error == "org.freedesktop.DBus.Error.UnknownMethod" ||
+           error == "org.bluez.Error.DoesNotExist";
 }
 
 std::string DriverOf(const std::string& hidrawPath) {
@@ -397,8 +468,10 @@ bool HasPairedRemote() {
     std::string adapter;
     std::vector<Device> devices;
     BlueZ* bus = Bus();
-    return bus && bus->Objects(adapter, devices) && std::any_of(devices.begin(), devices.end(), [](const Device& d) {
-        return d.paired && IsRemoteName(d.name);
+    if (!bus || !bus->Objects(adapter, devices) || adapter.empty()) return false;
+    const std::string prefix = adapter + "/";
+    return std::any_of(devices.begin(), devices.end(), [&](const Device& d) {
+        return d.paired && d.path.starts_with(prefix) && IsRemoteName(d.name);
     });
 #else
     return false;
@@ -408,64 +481,96 @@ bool HasPairedRemote() {
 int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status, bool explicitPair) {
 #if defined(__linux__)
     std::lock_guard<std::timed_mutex> lock(g_busMutex);
+    if (cancel) return 0;
     BlueZ* bus = Bus();
     std::string adapter;
     std::vector<Device> devices;
+    std::string searchError;
+    constexpr const char* denied = "No permission to pair Wii Remotes. Check Bluetooth permissions.";
     // the launcher shows this reason while pairing isn't possible. the next check tries again.
     const auto fail = [&] {
         std::lock_guard<std::mutex> cacheLock(g_capabilitiesMutex);
         g_capabilities.pairing = false;
+        if (!PermissionDenied(searchError)) g_capabilities.powerOff = false;
         g_capabilitiesChecked = std::chrono::steady_clock::now();
         // only a requested search clears its message again
-        if (explicitPair) status = "Bluetooth is off or missing.";
+        if (explicitPair) status = PermissionDenied(searchError) ? denied : "Bluetooth is off or missing.";
         return 0;
     };
-    if (bus == nullptr || !bus->Objects(adapter, devices) || adapter.empty()) return fail();
+    if (bus == nullptr || !bus->Objects(adapter, devices, &searchError) || adapter.empty()) return fail();
     std::vector<std::string> handled;
+    std::vector<std::string> replaceable;
     for (const auto& device : devices) {
-        if (device.paired && (device.discovered || device.connected)) handled.push_back(device.path);
+        if (explicitPair && device.paired && !device.discovered && !device.connected && IsRemoteName(device.name)) {
+            replaceable.push_back(device.path);
+        }
     }
-    std::string startError;
+    if (cancel) return 0;
     // bluez can finish starting after the reply timeout. still run through stopdiscovery.
-    if (!bus->Simple(adapter, "org.bluez.Adapter1", "StartDiscovery", kShortTimeoutMs, &startError) &&
-        startError != "org.bluez.Error.InProgress" && startError != "org.freedesktop.DBus.Error.NoReply") {
-        std::cerr << "[hle] Bluetooth search failed (" << startError << ")" << std::endl;
+    if (!bus->Simple(adapter, "org.bluez.Adapter1", "StartDiscovery", kShortTimeoutMs, &searchError) &&
+        searchError != "org.bluez.Error.InProgress" && searchError != "org.freedesktop.DBus.Error.NoReply") {
+        std::cerr << "[hle] Bluetooth search failed (" << searchError << ")" << std::endl;
         return fail();
     }
     int connected = 0;
+    bool interrupted = false;
     const auto deadline = std::chrono::steady_clock::now() + kInquiryTime;
-    while (!cancel && std::chrono::steady_clock::now() < deadline) {
+    while (!cancel && !interrupted && std::chrono::steady_clock::now() < deadline) {
         devices.clear();
-        bus->Objects(adapter, devices);
+        std::string current = adapter;
+        searchError.clear();
+        if (!bus->Objects(current, devices, &searchError) || current != adapter) {
+            fail();
+            break;
+        }
+        // a new bond can reuse the path of a remote that disappeared during the search.
+        std::erase_if(replaceable, [&](const std::string& path) {
+            return std::none_of(devices.begin(), devices.end(), [&](const Device& d) {
+                return d.path == path && d.paired && !d.connected && IsRemoteName(d.name);
+            });
+        });
+        // refresh the snapshot after each operation, since pairing can take several seconds.
         for (const Device& device : devices) {
-            if (!IsRemoteName(device.name) || device.connected || !device.discovered) continue;
-            if (std::find(handled.begin(), handled.end(), device.path) != handled.end() || RecentlyPaired(device.path)) {
+            if (cancel) break;
+            if (!IsRemoteName(device.name) || device.connected) continue;
+            if (!device.discovered || std::find(handled.begin(), handled.end(), device.path) != handled.end() ||
+                RecentlyPaired(device.path)) {
                 continue;
             }
+            std::string error;
             if (device.paired) {
-                if (explicitPair) bus->RemoveDevice(adapter, device.path);
-                continue;
+                // never remove a bond another client just made, or retry a refused removal every poll.
+                if (!std::erase(replaceable, device.path)) continue;
+                if (!bus->RemoveDevice(adapter, device.path, error) && PermissionDenied(error)) status = denied;
+                break;
             }
             handled.push_back(device.path);
-            // bluez supplies the host address for sync
-            std::string error;
-            if (bus->Simple(device.path, "org.bluez.Device1", "Pair", kPairTimeoutMs, &error)) {
-                const bool trusted = bus->SetTrusted(device.path);
-                g_recent.emplace_back(device.path, std::chrono::steady_clock::now());
-                if (bus->Simple(device.path, "org.bluez.Device1", "Connect", kPairTimeoutMs, &error)) {
+            // bluez supplies the binary sync pin internally. agent1 strings can't carry arbitrary bytes.
+            if (bus->DeviceCall(device.path, "Pair", cancel, error) && !cancel) {
+                const bool trusted = bus->SetTrusted(device.path, error);
+                const bool ready = !DeviceGone(error) && bus->DeviceCall(device.path, "Connect", cancel, error);
+                if (!DeviceGone(error)) g_recent.emplace_back(device.path, std::chrono::steady_clock::now());
+                if (ready || error == "org.bluez.Error.AlreadyConnected") {
                     ++connected;
                     status = trusted ? "Wii Remote connected."
                                      : "Wii Remote connected. Trust it in Bluetooth settings to reconnect.";
                     std::cerr << "[hle] Wii Remote " << device.address << " paired" << std::endl;
-                    continue;
+                    break;
                 }
             }
-            status = "Could not pair the Wii Remote. Press its red SYNC button and try again.";
+            if (cancel) break;
+            status = PermissionDenied(error) ? denied
+                                             : "Could not pair the Wii Remote. Press its red SYNC button and try again.";
             std::cerr << "[hle] Wii Remote " << device.address << ": pairing failed (" << error << ")" << std::endl;
+            interrupted = error == "org.freedesktop.DBus.Error.NoReply";
+            break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        if (!cancel && !interrupted) std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
-    bus->Simple(adapter, "org.bluez.Adapter1", "StopDiscovery", kShortTimeoutMs);
+    // bluez watches the caller's lifetime and cancels its pending bond when it disconnects.
+    if (!bus->Simple(adapter, "org.bluez.Adapter1", "StopDiscovery", kShortTimeoutMs) || interrupted || cancel) {
+        bus->Close();
+    }
     return connected;
 #else
     (void)cancel;

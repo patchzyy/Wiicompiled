@@ -6,6 +6,7 @@
 
 #include "aurora_events.h"
 #include "guest_function_imports.h"
+#include "hle/storage/dvd.h"
 #include "hle_stubs.h"
 #include "memory.h"
 #include "os_exit.h"
@@ -262,13 +263,16 @@ ProgramState TakeState(CpuContext* ctx, std::vector<std::string> arguments) {
 
 // a program that isn't built counts as finished right away, and those hand
 // back by starting the main program again.
-[[noreturn]] void StartProgram(const char* request, CpuContext* ctx, std::vector<std::string> arguments) noexcept {
+void StartProgram(const char* request, CpuContext* ctx, std::vector<std::string> arguments) noexcept {
     const std::string path = ProgramState::ReadGuestText(ctx->gpr[3], 256);
+    const auto lookup = [ctx](const std::string& name) { return Dvd::FileOffsetWords(name, *ctx); };
+    if (!ProgramState::PrepareExecArguments(path, arguments, lookup)) {
+        RT_LOGF(RT_TAG_OS, "%s: could not open '%s' on the disc\n", request, path.c_str());
+        return;
+    }
     const auto mainProgram = MainProgram();
     const auto program = BuiltProgram(path);
     if (path.empty() || !program.empty() || !mainProgram.empty()) {
-        // the main dol has disc offset zero
-        arguments.insert(arguments.begin(), path.empty() ? "0" : path);
         Launch launch{.executable = program.empty() ? mainProgram : program};
         if (launch.executable.empty()) launch.executable = RuntimePlatform::ExecutablePath().value_or("");
         if (!program.empty())

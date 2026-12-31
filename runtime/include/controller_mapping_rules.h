@@ -3,13 +3,49 @@
 // SDL-free pieces of the controller mapping wizard, kept separate so they can
 // be unit tested.
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <map>
+#include <vector>
 
 namespace controller_mapping_rules {
+
+// match the launcher's guid ordinals at startup, then keep each surviving connection's name
+class GamepadIds {
+    std::map<uint32_t, std::string> ids;
+
+public:
+    template <class Guid>
+    void Refresh(const std::vector<uint32_t>& instances, Guid guid) {
+        if (instances.size() == ids.size() && std::all_of(instances.begin(), instances.end(),
+                [&](uint32_t id) { return ids.count(id); })) return;
+        std::map<uint32_t, std::string> next;
+        for (auto instance : instances) {
+            if (!instance) continue;
+            const auto old = ids.find(instance);
+            next[instance] = old == ids.end() ? std::string{} : old->second;
+        }
+        for (auto& [instance, id] : next) {
+            if (!id.empty()) continue;
+            const std::string base = guid(instance);
+            auto candidate = base;
+            for (int n = 2; std::any_of(next.begin(), next.end(),
+                     [&](const auto& pair) { return pair.second == candidate; }); ++n)
+                candidate = base + ":" + std::to_string(n);
+            id = std::move(candidate);
+        }
+        ids.swap(next);
+    }
+
+    std::string_view Get(uint32_t instance) const {
+        const auto it = ids.find(instance);
+        return it == ids.end() ? std::string_view{} : std::string_view(it->second);
+    }
+};
 
 // A raw axis reading closer to centre than this is treated as a centred rest.
 constexpr int32_t kCentredRestLimit = 16384;

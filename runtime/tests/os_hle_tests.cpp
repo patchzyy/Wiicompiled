@@ -821,9 +821,27 @@ void TestProgramState()
     });
     Require(args.size() == 65 && args[0] == std::string(300, 'x') && args.back().empty(), "truncated exec arguments");
 
+    const auto lookup = [](const std::string& path) -> std::optional<uint32_t> {
+        if (path == "/second.dol") return 0x44000000u;
+        if (path == "mod.dol") return 0x80000008u;
+        return std::nullopt;
+    };
+    std::vector<std::string> arguments{"", "two words\n"};
+    Require(!ProgramState::PrepareExecArguments("/missing.dol", arguments, lookup) && arguments.size() == 2,
+            "a failed open would still launch a program");
+    Require(ProgramState::PrepareExecArguments("/second.dol", arguments, lookup) &&
+            arguments == std::vector<std::string>{"1140850688", "", "two words\n"},
+            "exec did not prepend the decimal word offset to the caller's arguments");
+    std::vector<std::string> first;
+    Require(ProgramState::PrepareExecArguments("mod.dol", first, lookup) && first == std::vector<std::string>{"-2147483640"},
+            "exec lost signed decimal formatting for a high synthetic extent");
+    first.clear();
+    Require(ProgramState::PrepareExecArguments("", first, lookup) && first == std::vector<std::string>{"0"},
+            "main program required a file lookup");
+
     const auto path = std::filesystem::temp_directory_path() /
                       ("program-state-" + std::to_string(std::random_device{}()) + ".bin");
-    const ProgramState saved{{"/second.dol", "", "two words\n"}, region, {1, 0, 0x0a, 0xff}, 0x80000002u};
+    const ProgramState saved{arguments, region, {1, 0, 0x0a, 0xff}, 0x80000002u};
     Require(saved.Save(path), "could not save the program state");
     const auto state = ProgramState::Load(path);
     Require(state && state->arguments == saved.arguments && state->regionStart == region &&
