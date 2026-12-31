@@ -95,6 +95,12 @@ GXColor DecodeGxColor(uint32_t word) {
     return {u8(word >> 24), u8(word >> 16), u8(word >> 8), u8(word)};
 }
 void EnsureAuroraFrameActive() {}
+static unsigned g_pokeSnapshots;
+static uint32_t g_pokeChannels;
+extern "C" uint32_t AuroraRefreshPokes() {
+    ++g_pokeSnapshots;
+    return g_pokeChannels;
+}
 bool OS_HLE_InterruptsEnabled() noexcept { return g_interrupts; }
 void OS_HLE_RestoreInterruptMirror(bool enabled) noexcept { g_interrupts = enabled; }
 // every byte of a download names its copy's place in guest memory
@@ -142,6 +148,9 @@ protected:
         AuroraSetGxProducerThread();
         g_texCopyState = {};
         g_dispCopyState = {};
+        g_pokesPending = 0;
+        g_pokeChannels = AURORA_PEEK_COLOR | AURORA_PEEK_DEPTH;
+        g_pokeSnapshots = 0;
         g_copyRegs = {};
         g_copyClamp = GX_CLAMP_NONE;
         g_interrupts = true;
@@ -279,6 +288,38 @@ TEST_P(GxCopyTest, PeekARGBReturnsTheColorInGuestOrder) {
     EXPECT_EQ(g_guestBytes[8], 0x55u);
 }
 
+TEST_P(GxCopyTest, FirstPeekAfterPokesRefreshesBothChannelsOnce) {
+    GX__PeekZ(0, 0, kGuestBase);
+    EXPECT_EQ(g_pokeSnapshots, 0u);
+    GX__PokeARGB(0, 0, 0x11223344);
+    GX__PokeZ(0, 0, 0x818181);
+    GX__PeekARGB(0, 0, kGuestBase);
+    EXPECT_EQ(g_pokeSnapshots, 1u);
+    GX__PeekZ(0, 0, kGuestBase);
+    EXPECT_EQ(g_pokeSnapshots, 1u);
+    GX__PokeZ(0, 0, 0x123456);
+    GX__PeekZ(0, 0, kGuestBase);
+    EXPECT_EQ(g_pokeSnapshots, 2u);
+}
+
+TEST_P(GxCopyTest, DeferredDisplayCopyDoesNotConsumePokesOrFailedCaptures) {
+    g_present = XfbPresent::Wait;
+    GX__PokeZ(0, 0, 0x414141);
+    GX__CopyDisp(kGuestBase, GX_FALSE);
+    EXPECT_EQ(g_presents, 0u);
+    g_pokeChannels = 0;
+    GX__PeekZ(0, 0, kGuestBase);
+    EXPECT_EQ(g_pokeSnapshots, 1u);
+    g_pokeChannels = AURORA_PEEK_COLOR;
+    GX__PeekARGB(0, 0, kGuestBase);
+    GX__PeekARGB(0, 0, kGuestBase);
+    EXPECT_EQ(g_pokeSnapshots, 2u);
+    g_pokeChannels |= AURORA_PEEK_DEPTH;
+    GX__PeekZ(0, 0, kGuestBase);
+    GX__PeekZ(0, 0, kGuestBase);
+    EXPECT_EQ(g_pokeSnapshots, 3u);
+}
+
 TEST_P(GxCopyTest, PokesReachOnePixelInGuestOrder) {
     stub::clearDraws.clear();
     GX__PokeARGB(0x403, 0x804, 0x33FF0000);
@@ -289,10 +330,88 @@ TEST_P(GxCopyTest, PokesReachOnePixelInGuestOrder) {
     EXPECT_EQ(color.rect, (aurora::gfx::ClipRect{3, 4, 1, 1}));
     EXPECT_DOUBLE_EQ(color.color.r, 1.0);
     EXPECT_DOUBLE_EQ(color.color.g, 0.0);
-    EXPECT_DOUBLE_EQ(color.color.a, 0.2);
+    EXPECT_DOUBLE_EQ(color.color.a, 0x30 / 255.0);
     const auto& depth = stub::clearDraws[1];
     EXPECT_EQ(depth.rect, (aurora::gfx::ClipRect{5, 6, 1, 1}));
     EXPECT_FLOAT_EQ(depth.depth, 1.f); // the nearest one, reversed
+}
+
+TEST_P(GxCopyTest, PokesCaptureTheirOwnWriteMasksInWorkerOrder) {
+    constexpr uint32_t Color = 1, Alpha = 2, Depth = 4;
+    stub::clearDraws.clear();
+    GX__PokeColorUpdate(GX_FALSE);
+    GX__PokeARGB(1, 0, 0x11223344);
+    GX__PokeAlphaUpdate(GX_FALSE);
+    GX__PokeARGB(2, 0, 0x11223344);
+    GX__PokeZ(3, 0, 0x123456);
+    GX__PokeColorUpdate(GX_TRUE);
+    GX__PokeARGB(4, 0, 0x11223344);
+    Drain();
+
+    ASSERT_EQ(stub::clearDraws.size(), 3u);
+    EXPECT_EQ(stub::clearDraws[0].pipeline, Alpha);
+    EXPECT_EQ(stub::clearDraws[0].rect.x, 1);
+    EXPECT_EQ(stub::clearDraws[1].pipeline, Depth);
+    EXPECT_EQ(stub::clearDraws[2].pipeline, Color);
+    EXPECT_EQ(stub::clearDraws[2].rect.x, 4);
+    EXPECT_TRUE(aurora::gx::g_gxState.colorUpdate);
+    EXPECT_TRUE(aurora::gx::g_gxState.alphaUpdate);
+}
+
+TEST_P(GxCopyTest, PokeColorModesMatchAuroraInWorkerOrder) {
+    Drain();
+    GxWorker::Run([] {
+        GXPokeDither(GX_TRUE);
+        GXPokeBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_COPY);
+        GXPokeDstAlpha(GX_TRUE, 0x66);
+        GXPokeARGB(1, 0, 0x11223344);
+        GXPokeDither(GX_FALSE);
+        GXPokeBlendMode(GX_BM_LOGIC, GX_BL_ONE, GX_BL_ZERO, GX_LO_XOR);
+        GXPokeDstAlpha(GX_FALSE, 0);
+        GXPokeARGB(2, 0, 0x55667788);
+        GXPokeBlendMode(GX_BM_NONE, GX_BL_ZERO, GX_BL_ONE, GX_LO_SET);
+    });
+    GxWorker::Sync();
+    const auto expected = capture_fifo();
+    ASSERT_FALSE(expected.empty());
+
+    GX__PokeDither(3);
+    GX__PokeBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA | 8u, GX_BL_INVSRCALPHA | 8u, GX_LO_COPY);
+    GX__PokeDstAlpha(3, 0x166);
+    GX__PokeARGB(1, 0, 0x11223344);
+    GX__PokeDither(2);
+    GX__PokeBlendMode(GX_BM_LOGIC, GX_BL_ONE, GX_BL_ZERO, GX_LO_XOR | 16u);
+    GX__PokeDstAlpha(2, 0);
+    GX__PokeARGB(2, 0, 0x55667788);
+    GX__PokeBlendMode(GX_BM_NONE, GX_BL_ZERO, GX_BL_ONE, GX_LO_SET);
+    GxWorker::Sync();
+    EXPECT_EQ(capture_fifo(), expected);
+}
+
+TEST_P(GxCopyTest, PokeZModeMatchesAuroraInWorkerOrder) {
+    Drain();
+    GxWorker::Run([] {
+        GXPokeZMode(GX_TRUE, GX_LESS, GX_FALSE);
+        GXPokeZ(1, 0, 0x123456);
+        GXPokeZMode(GX_FALSE, GX_GREATER, GX_TRUE);
+        GXPokeZ(2, 0, 0x345678);
+        GXPokeZMode(GX_TRUE, GX_GEQUAL, GX_TRUE);
+        GXPokeZ(3, 0, 0x56789a);
+        GXPokeZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
+    });
+    GxWorker::Sync();
+    const auto expected = capture_fifo();
+    ASSERT_FALSE(expected.empty());
+
+    GX__PokeZMode(3, GX_LESS | 8u, 2);
+    GX__PokeZ(1, 0, 0x123456);
+    GX__PokeZMode(2, GX_GREATER | 8u, 3);
+    GX__PokeZ(2, 0, 0x345678);
+    GX__PokeZMode(3, GX_GEQUAL | 8u, 3);
+    GX__PokeZ(3, 0, 0x56789a);
+    GX__PokeZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
+    GxWorker::Sync();
+    EXPECT_EQ(capture_fifo(), expected);
 }
 
 TEST_P(GxCopyTest, CoPlanarReachesTheRenderer) {
@@ -1289,7 +1408,8 @@ TEST_P(GxCopyTest, RawTextureCopyUsesItsRegistersAndKeepsTheSdkState) {
     GX__SetTexCopySrc(0, 0, 16, 16);
     GX__SetTexCopyDst(16, 16, GX_TF_RGB565, GX_FALSE);
     Draw();
-    StartRawCopy(kGuestBase, {2, 4, 8, 8, 128, RawCopyFormat(GX_TF_RGBA8) | kRawClear});
+    constexpr uint32_t convert = (1u << 15) | (1u << 16) | (GX_GM_1_7 << 7);
+    StartRawCopy(kGuestBase, {2, 4, 8, 8, 128, RawCopyFormat(GX_TF_RGBA8) | kRawClear | convert});
     GX__CopyTex(kGuestBase + 1024, GX_FALSE);
     Drain();
     ASSERT_EQ(stub::copyObservations.size(), 2u);
@@ -1300,9 +1420,13 @@ TEST_P(GxCopyTest, RawTextureCopyUsesItsRegistersAndKeepsTheSdkState) {
     EXPECT_EQ(raw.rect.width, 8);
     EXPECT_EQ(raw.rect.height, 8);
     EXPECT_EQ(raw.format, GX_TF_RGBA8);
+    EXPECT_EQ(raw.options.gamma, GX_GM_1_7);
+    EXPECT_TRUE(raw.options.convertToYuv);
     EXPECT_TRUE(raw.clearColor);
     EXPECT_TRUE(raw.clearDepth);
     const auto& sdk = stub::copyObservations[1];
+    EXPECT_EQ(sdk.options.gamma, GX_GM_1_0);
+    EXPECT_FALSE(sdk.options.convertToYuv);
     EXPECT_EQ(sdk.rect.width, 16);
     EXPECT_EQ(sdk.format, GX_TF_RGB565);
     EXPECT_FALSE(sdk.clearColor);
@@ -1347,7 +1471,7 @@ TEST(GxDisplayCopyTest, RawCopyFormatsMatchTheSdkOnes) {
     constexpr uint32_t intensity = 1u << 15;
     for (const auto& [format, flags, expected] : std::initializer_list<std::array<uint32_t, 3>>{
              {0x0, intensity, GX_TF_I4}, {0x1, intensity, GX_TF_I8}, {0x2, intensity, GX_TF_IA4},
-             {0x3, intensity, GX_TF_IA8}, {0x6, intensity, GX_CTF_YUVA8}, {0x0, 0, GX_CTF_R4},
+             {0x3, intensity, GX_TF_IA8}, {0x6, intensity, GX_TF_RGBA8}, {0x0, 0, GX_CTF_R4},
              {0x1, 0, GX_CTF_R8}, {0x3, 0, GX_CTF_RA8}, {0x4, 0, GX_TF_RGB565}, {0x5, 0, GX_TF_RGB5A3},
              {0x6, 0, GX_TF_RGBA8}, {0x7, 0, GX_CTF_A8}, {0x8, 0, GX_CTF_R8}, {0xc, 0, GX_CTF_GB8}}) {
         EXPECT_EQ(CopyFormatFromTrigger(RawCopyFormat(format) | flags, false), expected) << format;

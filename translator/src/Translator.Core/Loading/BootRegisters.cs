@@ -31,11 +31,34 @@ public sealed record BootRegisters(uint StackTop, uint SdaBase, uint Sda2Base)
     {
         var values = new uint?[32];
         uint? stackTop = null;
+        var canReadInitialData = address == dol.EntryPoint;
+        var canCallSetup = false;
         for (var i = 0; i < MaxInstructions && dol.TryReadWord(address, out var word); i++)
         {
             var fields = new PpcWordFields(word);
             var first = fields.GprField0;
             var second = fields.GprField1;
+            if (canReadInitialData)
+            {
+                if (fields.PrimaryOpcode == 32 && first == 1 && second == 13 && // lwz r1,d(r13)
+                    values[13] is uint sda && values[2] is uint sda2 &&
+                    ReadInitialStack(dol, address, sda, fields.SignedImmediate16) is uint stack)
+                    return new BootRegisters(stack, sda, sda2);
+
+                // libogc skips its "_arg" block and calls hardware setup once before loading the bases.
+                // an arbitrary call could rewrite the stack slot before the load.
+                var skipsArguments = i == 0 && word == 0x48000024 &&
+                                     dol.TryReadWord(address + 4, out var magic) && magic == 0x5F617267;
+                canReadInitialData = fields.PrimaryOpcode switch
+                {
+                    18 => skipsArguments || (canCallSetup && PpcControlFlow.IsRelativeLinkedBranch(word)),
+                    14 or 15 => first is 2 or 13 && (second == 0 || second == first),
+                    24 or 25 => first is 2 or 13 && second == first,
+                    _ => false
+                };
+                canCallSetup = skipsArguments;
+            }
+
             switch (fields.PrimaryOpcode)
             {
                 case 14 or 15: // addi, addis
@@ -96,5 +119,27 @@ public sealed record BootRegisters(uint StackTop, uint SdaBase, uint Sda2Base)
             (stackTop ?? values[1]) is uint stack && values[2] is uint sda2 && values[13] is uint sda
                 ? new BootRegisters(stack, sda, sda2)
                 : null;
+    }
+
+    private static uint? ReadInitialStack(DolFile dol, uint address, uint sda, short displacement)
+    {
+        // the first call uses the adjusted stack. later startup code rewrites the slot and switches stacks.
+        if (!dol.ExecutableSections.Any(s => s.Range.Contains(address) && s.Range.End - address >= 12) ||
+            !dol.TryReadWord(address + 4, out var adjust) || adjust != 0x3821FFF8 || // addi r1,r1,-8
+            !dol.TryReadWord(address + 8, out var next) ||
+            !(PpcControlFlow.IsReturn(next) || (PpcControlFlow.IsRelativeLinkedBranch(next) && next != 0x48000005)))
+            return null;
+
+        const uint ramEnd = MemoryLayout.RamBase + MemoryLayout.RamSize;
+        var slot = (long)sda + displacement;
+        if (slot < MemoryLayout.RamBase || slot > ramEnd - sizeof(uint) ||
+            !dol.Sections.Any(s => s.Kind == SectionKind.Data && slot >= s.VirtualAddress && slot + sizeof(uint) <= s.Range.End) ||
+            !dol.TryReadWord((uint)slot, out var top))
+            return null;
+
+        if ((top & 7) != 0 || top <= MemoryLayout.RamBase + 8 || top > ramEnd)
+            return null;
+
+        return top - 8;
     }
 }

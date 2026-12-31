@@ -1446,6 +1446,73 @@ inline double PPC_PsToScalarInline(double value)
     return PpcWidenLaneInline(PpcGetPs0Inline(value));
 }
 
+// paired moves keep the double exponent and only reduce the significand.
+inline constexpr uint64_t kPpcPsMoveUnit = uint64_t{1} << 29;
+
+inline double PpcTruncatePsLaneInline(double value)
+{
+    return PpcBitCastToDoubleInline(PpcBitCastToU64Inline(value) & ~(kPpcPsMoveUnit - 1));
+}
+
+template <bool Sum1 = false>
+inline double PpcRoundPs0Inline(double value)
+{
+    constexpr uint64_t exponent = 0x7FF0000000000000ull;
+    constexpr uint64_t half = kPpcPsMoveUnit / 2;
+    const uint64_t bits = PpcBitCastToU64Inline(value);
+    const uint64_t tail = bits & (kPpcPsMoveUnit - 1);
+    uint64_t result = bits - tail;
+    // ps_sum1 runs the copied lane through the rounder even for a nan.
+    if (tail == 0 || (!Sum1 && (bits & exponent) == exponent))
+        return PpcBitCastToDoubleInline(result);
+
+    const auto mode = MkwGetHostFpControl() & kMkwFpControlRoundingMask;
+    const bool increment = mode == kMkwFpControlRoundingBits[0]
+        ? tail > half || (tail == half && (result & kPpcPsMoveUnit))
+        : mode == kMkwFpControlRoundingBits[2 + (bits >> 63)];
+    if (increment)
+    {
+        result += kPpcPsMoveUnit;
+        if ((bits & exponent) == 0)
+            result &= ~exponent;
+    }
+    return PpcBitCastToDoubleInline(result);
+}
+
+// retain the discarded bits until the read. the estimate unit distinguishes
+// a nonzero ps1 truncated to zero from an actual signed zero.
+struct PpcExtendedPs1
+{
+    double source = 0;
+
+    PpcExtendedPs1() = default;
+    PpcExtendedPs1(float lane) : source(PpcWidenLaneInline(lane)) {}
+    explicit PpcExtendedPs1(double lane) : source(lane) {}
+
+    double Value() const { return PpcTruncatePsLaneInline(source); }
+    operator float() const { return PpcNarrowPairedOperandInline(Value()); }
+
+    double ReciprocalInput() const
+    {
+        const uint64_t magnitude = PpcBitCastToU64Inline(source) & 0x7FFFFFFFFFFFFFFFull;
+        if (magnitude != 0 && magnitude < kPpcPsMoveUnit)
+            return -std::fabs(source);
+        return source;
+    }
+
+    // rsqrte uses the truncated fraction, including for nan payloads.
+    double RsqrteInput() const
+    {
+        const uint64_t magnitude = PpcBitCastToU64Inline(source) & 0x7FFFFFFFFFFFFFFFull;
+        return magnitude < kPpcPsMoveUnit ? ReciprocalInput() : Value();
+    }
+};
+
+inline double PpcPsSumLaneInline(double a, double b)
+{
+    return PpcWidenLaneInline(PpcForceSingleValueInline(PpcFaddInline(a, b)));
+}
+
 // a raw single load, which may still be a subnormal or a signaling nan.
 struct PpcLoadedSingle
 {

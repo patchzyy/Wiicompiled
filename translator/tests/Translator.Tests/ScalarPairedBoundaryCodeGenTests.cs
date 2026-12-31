@@ -264,6 +264,29 @@ public class ScalarPairedBoundaryCodeGenTests
         Assert.DoesNotContain("f2.d = f7.d", code, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("f1")]
+    [InlineData("f2")]
+    [InlineData("f3")]
+    public void DoubleArithmeticKeepsNanOperandPriorityWhenDestinationOverlaps(string destination)
+    {
+        var left = IrValue.Register("f1");
+        var right = IrValue.Register("f2");
+        var divide = Emit(new IrBinary(destination, left, right, "fdiv"));
+        var multiply = Emit(new IrBinary(destination, left, right, "mul"));
+
+        Assert.Contains($"{destination}.d = PpcFdivInline(f1.d, f2.d);", divide, StringComparison.Ordinal);
+        Assert.Contains($"{destination}.d = PpcFmulInline(f1.d, f2.d);", multiply, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void IntegerMultiplyStaysOnTheIntegerPath()
+    {
+        var code = Emit(new IrBinary("r3", IrValue.Register("r4"), IrValue.Register("r5"), "mul"));
+        Assert.Contains("r4 * r5", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("PpcFmulInline", code, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void EmitsArchitecturallyAccurateScalarFloatHelpers()
     {

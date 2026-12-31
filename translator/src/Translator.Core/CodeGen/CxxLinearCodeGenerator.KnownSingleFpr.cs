@@ -74,6 +74,7 @@ public sealed partial class CxxLinearCodeGenerator
         IReadOnlyDictionary<string, FprState> BlockIn,
         IReadOnlyDictionary<uint, GuestAbiContract>? Contracts = null,
         IReadOnlySet<uint>? Overridable = null,
+        IReadOnlySet<IrInstruction>? PackedWrites = null,
         bool Enabled = true)
     {
         public static readonly KnownSingleFprFacts None = new(new Dictionary<string, FprState>(), Enabled: false);
@@ -84,7 +85,7 @@ public sealed partial class CxxLinearCodeGenerator
 
         /// <summary>The facts after <paramref name="ins"/>; always empty when disabled.</summary>
         public FprState Transfer(IrInstruction ins, FprState facts) =>
-            Enabled ? facts.Transfer(ins, Contracts, Overridable) : default;
+            Enabled ? facts.Transfer(ins, Contracts, Overridable, PackedWrites) : default;
     }
 
     /// <summary>
@@ -123,7 +124,7 @@ public sealed partial class CxxLinearCodeGenerator
     /// </summary>
     internal static KnownSingleFprFacts ComputeKnownSingleFprFacts(
         IrFunction func, IrCfg cfg, IReadOnlyDictionary<uint, GuestAbiContract>? contracts = null,
-        IReadOnlySet<uint>? overridable = null)
+        IReadOnlySet<uint>? overridable = null, IGuestFunctionAbiProvider? abi = null)
     {
         var comparer = StringComparer.OrdinalIgnoreCase;
         var blocks = func.Blocks;
@@ -172,6 +173,8 @@ public sealed partial class CxxLinearCodeGenerator
         bool StartsUnknown(int b) =>
             !reachable[b] || b == entryIndex || predecessors[b].Count == 0;
 
+        var packedWrites = FindPackedArgumentWrites(func, predecessors, contracts, overridable, abi);
+
         // Optimistic start for the greatest fixpoint, so a loop can keep a fact the body preserves.
         // ps1 definitions are collected from any path, so those start empty.
         var all = new FprState(new(uint.MaxValue, uint.MaxValue, uint.MaxValue),
@@ -202,7 +205,7 @@ public sealed partial class CxxLinearCodeGenerator
                 var newOut = newIn;
                 foreach (var ins in blocks[b].Instructions)
                 {
-                    newOut = newOut.Transfer(ins, contracts, overridable);
+                    newOut = newOut.Transfer(ins, contracts, overridable, packedWrites);
                 }
 
                 if (newIn != inFacts[b] || newOut != outFacts[b])
@@ -220,7 +223,7 @@ public sealed partial class CxxLinearCodeGenerator
             blockIn.TryAdd(blocks[i].Label, inFacts[i]);
         }
 
-        return new KnownSingleFprFacts(blockIn, contracts, overridable);
+        return new KnownSingleFprFacts(blockIn, contracts, overridable, packedWrites);
     }
 
     /// <summary>One instruction's effect on the known-single facts.</summary>
@@ -320,11 +323,11 @@ public sealed partial class CxxLinearCodeGenerator
     private static uint FprBit(string? name) => KnownSingleFprBit(name) is var bit and >= 0 ? 1u << bit : 0u;
 
     // Only keep native locals that feed a single, paired or store instruction.
-    private static (uint Singles, uint Pairs, uint SavedPs1) CollectNativeFprs(
-        IrFunction func, KnownSingleFprFacts analysis, uint packedMoveDestinations)
+    private static (uint Singles, uint Pairs, uint SavedPs1, uint CopiedPs1, uint ExtendedPs1) CollectNativeFprs(
+        IrFunction func, KnownSingleFprFacts analysis, HashSet<IrInstruction> extendedMoves)
     {
         if (!analysis.Enabled) return default;
-        uint singles = 0, pairs = 0, savedPs1 = 0;
+        uint singles = 0, pairs = 0, savedPs1 = 0, copiedPs1 = 0, extendedPs1 = 0;
         var copies = new List<(uint Destination, uint Source)>();
         foreach (var block in func.Blocks)
         {
@@ -333,11 +336,19 @@ public sealed partial class CxxLinearCodeGenerator
             {
                 var facts = state.Values;
                 savedPs1 |= state.SeparatePs1 & PairedInputs(ins);
+                if (state.NeedsExtendedLanes(ins, analysis.PackedWrites))
+                {
+                    extendedMoves.Add(ins);
+                    if (ins is IrCall move)
+                        extendedPs1 |= FprBit(move.Destination);
+                }
+                if (ins is IrCall { Target: "PPC_PsSetResultFlags", Arguments: [_, var result] })
+                    savedPs1 |= state.WidePs1 & FprBit(result.RegisterName);
                 switch (ins)
                 {
                     case IrAssign assign when FprBit(assign.Destination) != 0:
                         copies.Add((FprBit(assign.Destination), FprBit(assign.Value.RegisterName)));
-                        savedPs1 |= packedMoveDestinations & state.DefinedPs1 & FprBit(assign.Destination);
+                        copiedPs1 |= state.DefinedPs1 & FprBit(assign.Destination);
                         break;
                     case IrBinary { Op: "fneg" or "fabs" } bin:
                         copies.Add((FprBit(bin.Destination), FprBit(bin.Left.RegisterName)));
@@ -383,7 +394,7 @@ public sealed partial class CxxLinearCodeGenerator
             changed = previous != (singles, pairs);
         }
 
-        return (singles, pairs, savedPs1);
+        return (singles, pairs, savedPs1, copiedPs1, extendedPs1);
     }
 
     [ThreadStatic]

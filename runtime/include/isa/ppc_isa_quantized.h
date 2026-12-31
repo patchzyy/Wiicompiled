@@ -1030,7 +1030,7 @@ extern "C" void PPC_PsqSt(uint32_t addr, double value, uint32_t w, uint32_t i);
 struct PpcPsqStoreSource
 {
     double ps0;
-    std::optional<float> ps1 = std::nullopt;
+    std::optional<PpcExtendedPs1> ps1 = std::nullopt;
 };
 
 inline double PpcPsqStoreValueInline(uint32_t, double pair)
@@ -1040,10 +1040,13 @@ inline double PpcPsqStoreValueInline(uint32_t, double pair)
 
 inline double PpcPsqStoreValueInline(uint32_t gqr, PpcPsqStoreSource source)
 {
-    const float ps0 = (gqr & 7u) == 0u
-        ? PpcBitCastToFloatInline(PpcConvertToSingleFTZInline(PpcBitCastToU64Inline(source.ps0)))
-        : PpcNarrowPairedOperandInline(source.ps0);
-    return PpcPackPairedInline(ps0, source.ps1.value_or(ps0));
+    const auto convert = [gqr](double value) {
+        return (gqr & 7u) == 0u
+            ? PpcBitCastToFloatInline(PpcConvertToSingleFTZInline(PpcBitCastToU64Inline(value)))
+            : PpcNarrowPairedOperandInline(value);
+    };
+    const float ps0 = convert(source.ps0);
+    return PpcPackPairedInline(ps0, source.ps1 ? convert(source.ps1->Value()) : ps0);
 }
 
 // SDK threads start GQR2..5 as unscaled U8, U16, S8 and S16. Guest code may

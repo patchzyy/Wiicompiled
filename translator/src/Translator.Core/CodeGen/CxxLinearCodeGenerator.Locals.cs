@@ -299,6 +299,7 @@ public sealed partial class CxxLinearCodeGenerator
         IrFunction func,
         IrCfg cfg,
         IGuestFunctionAbiProvider guestAbiProvider,
+        IReadOnlySet<IrInstruction> extendedMoves,
         IReadOnlyDictionary<string, IReadOnlySet<int>>? recordStatesBefore = null)
     {
         var comparer = StringComparer.OrdinalIgnoreCase;
@@ -407,7 +408,7 @@ public sealed partial class CxxLinearCodeGenerator
                             {
                                 break;
                             }
-                            if (IsPairedProducerTarget(call.Target))
+                            if (IsPairedProducerTarget(call.Target) && !extendedMoves.Contains(call))
                             {
                                 newOut |= 1u << destBit;
                             }
@@ -442,7 +443,7 @@ public sealed partial class CxxLinearCodeGenerator
                         if (assign.Value.Kind == "register" && assign.Value.RegisterName != null)
                         {
                             var srcBit = PairedFloatRegisterBit(assign.Value.RegisterName);
-                            if (srcBit >= 0 && (newOut & (1u << srcBit)) != 0)
+                            if (srcBit >= 0 && (newOut & (1u << srcBit)) != 0 && !extendedMoves.Contains(assign))
                             {
                                 if (srcBit != destBit)
                                     packedMoveDestinations |= 1u << destBit;

@@ -613,6 +613,33 @@ bool CheckPairedNanOrder()
     return ok;
 }
 
+// derived from dolphin hwtests f28077b1, cputest/nan.cpp (nanmul and nanmadd).
+bool CheckHwtestsInvalidProducts()
+{
+    const double a = PpcPackPairedBitsInline(0x7F800000u, 0xFF800000u);
+    const double b = PpcPackPairedBitsInline(0xFFC00010u, 0x3F800000u);
+    const double c0 = PpcPackPairedBitsInline(0, 0x7F800009u);
+    const double c1 = PpcPackPairedBitsInline(0x7F800008u, 0);
+    const auto check = [](const char* op, double result, uint64_t expected) {
+        const uint64_t bits = PpcBitCastToU64Inline(result);
+        if (bits == expected)
+            return true;
+        std::fprintf(stderr, "%s invalid product produced %016llx, expected %016llx\n", op,
+                     static_cast<unsigned long long>(bits), static_cast<unsigned long long>(expected));
+        return false;
+    };
+    constexpr uint64_t invalid = 0x7FC000007FC00000ull;
+    // the negative nan addend wins in ps0, even for the negated result.
+    constexpr uint64_t withAddend = 0xFFC000107FC00000ull;
+    bool ok = check("ps_muls0", PPC_PsMuls0Inline(a, c0), invalid);
+    ok &= check("ps_muls1", PPC_PsMuls1Inline(a, c1), invalid);
+    ok &= check("ps_madds0", PPC_PsMadds0Inline(a, c0, b), withAddend);
+    ok &= check("ps_madds1", PPC_PsMadds1Inline(a, c1, b), withAddend);
+    ok &= check("ps_madd", PPC_PsMaddInline(a, 0.0, b), withAddend);
+    ok &= check("ps_nmadd", PPC_PsNmaddInline(a, 0.0, b), withAddend);
+    return ok;
+}
+
 bool CheckPairedSums()
 {
     constexpr uint32_t lanes[] = {
@@ -680,7 +707,55 @@ bool CheckNegatedProductRounding()
     return ok;
 }
 
-// ps_merge* are pure lane moves: every lane's bits (NaN payloads, signalling NaNs, denormals) must pass through.
+bool CheckExtendedMoves()
+{
+    struct Move {
+        uint64_t input, truncated, nearest, up, down;
+    };
+    constexpr Move cases[] = {
+        {0x5000000010000000, 0x5000000000000000, 0x5000000000000000, 0x5000000020000000, 0x5000000000000000},
+        {0xD000000030000000, 0xD000000020000000, 0xD000000040000000, 0xD000000020000000, 0xD000000040000000},
+        {0x7FF400001FFFFFFF, 0x7FF4000000000000, 0x7FF4000000000000, 0x7FF4000000000000, 0x7FF4000000000000},
+        // these cases match dolphin hwtests f28077b1, cputest/pairedmove.cpp (ps_merge and ps_mr).
+        {0x3FFFFFFFFFFFFFFF, 0x3FFFFFFFE0000000, 0x4000000000000000, 0x4000000000000000, 0x3FFFFFFFE0000000},
+        {0x000FFFFFFFFFFFFF, 0x000FFFFFE0000000, 0, 0, 0x000FFFFFE0000000},
+        {0x0000000010000001, 0, 0x20000000, 0x20000000, 0},
+        {0x8000000000000001, 0x8000000000000000, 0x8000000000000000, 0x8000000000000000, 0x8000000020000000},
+        {0x7FEFFFFFFFFFFFFF, 0x7FEFFFFFE0000000, 0x7FF0000000000000, 0x7FF0000000000000, 0x7FEFFFFFE0000000},
+        {0x7FF5555555555555, 0x7FF5555540000000, 0x7FF5555540000000, 0x7FF5555540000000, 0x7FF5555540000000},
+    };
+    const uint32_t saved = MkwGetHostFpControl();
+    bool ok = true;
+    for (uint32_t mode = 0; mode < 8; ++mode) {
+        MkwApplyHostNiMode(mode);
+        for (const auto& test : cases) {
+            const uint64_t expected[] = {test.nearest, test.truncated, test.up, test.down};
+            const double value = PpcBitCastToDoubleInline(test.input);
+            if (PpcBitCastToU64Inline(PpcRoundPs0Inline(value)) != expected[mode & 3] ||
+                PpcBitCastToU64Inline(PpcExtendedPs1{value}.Value()) != test.truncated) {
+                std::fprintf(stderr, "paired move mismatch for %016llx, fpscr=%u\n",
+                             static_cast<unsigned long long>(test.input), mode);
+                ok = false;
+            }
+        }
+    }
+    MkwApplyHostNiMode(0);
+    const auto nan = PpcBitCastToDoubleInline(0x7FF400001FFFFFFFull);
+    ok &= PpcBitCastToU64Inline(PpcRoundPs0Inline<true>(nan)) == 0x7FF4000020000000ull;
+    // minimum subnormal matches dolphin hwtests f28077b1, cputest/pairedmove.cpp (ps_res and ps_rsqrte).
+    const PpcExtendedPs1 tiny{PpcBitCastToDoubleInline(1)};
+    ok &= PpcBitCastToU64Inline(PpcApproximateReciprocalInline(tiny.ReciprocalInput())) == 0xC7EFFFFFE0000000ull;
+    ok &= PpcBitCastToU64Inline(PpcApproximateReciprocalSquareRootInline(tiny.RsqrteInput())) == 0x7FF8000000000000ull;
+    ok &= PpcBitCastToU64Inline(PpcExtendedPs1{-0.0}.ReciprocalInput()) == 0x8000000000000000ull;
+    const PpcExtendedPs1 lowNan{PpcBitCastToDoubleInline(0x7FF0000000000001ull)};
+    const double reciprocal = PpcApproximateReciprocalInline(lowNan.ReciprocalInput());
+    ok &= PpcBitCastToU64Inline(PpcTruncatePsLaneInline(reciprocal)) == 0x7FF8000000000000ull;
+    ok &= PpcBitCastToU64Inline(PpcApproximateReciprocalSquareRootInline(lowNan.RsqrteInput())) == 0;
+    MkwRestoreHostMxcsr(saved);
+    return ok;
+}
+
+// packed single inputs already have the required precision.
 bool CheckPsMerges()
 {
     constexpr uint32_t lanes[] = {
@@ -741,8 +816,10 @@ int main()
     ok &= CheckPairArithmeticFollowsNiMode();
     ok &= CheckPairKeepsSubnormalOperandsUnderNi();
     ok &= CheckPairedNanOrder();
+    ok &= CheckHwtestsInvalidProducts();
     ok &= CheckPairedSums();
     ok &= CheckPsMerges();
+    ok &= CheckExtendedMoves();
     ok &= CheckNegatedProductRounding();
 #if defined(PPC_FMA_TEST_CRT_SOFTWARE_FMAF)
     // Also force the CRT's software fmaf for a second pass when this CPU has FMA3.

@@ -474,8 +474,16 @@ public sealed class KnownSingleFprCodeGenTests
             Single("PPC_PsMul", "f2", "f1", "f3"),
             new IrReturn(null))));
 
-        var assignment = code.Split('\n').Single(line => line.Contains("fpr_pair_1 = ", StringComparison.Ordinal));
-        Assert.Contains("PPC_PsFromScalarInline(f1.d)", assignment, StringComparison.Ordinal);
+        if (target == "PPC_PsMadd")
+        {
+            var assignment = code.Split('\n').Single(line => line.Contains("fpr_pair_1 = ", StringComparison.Ordinal));
+            Assert.Contains("PPC_PsFromScalarInline(f1.d)", assignment, StringComparison.Ordinal);
+        }
+        else
+        {
+            var read = code.IndexOf("PpcExtendedPs1{f1.d}.Value()", StringComparison.Ordinal);
+            Assert.True(read >= 0 && read < code.IndexOf("f1.d = movedPs0;", StringComparison.Ordinal), code);
+        }
         Assert.DoesNotContain("fpr_single_1", code, StringComparison.Ordinal);
     }
 

@@ -18,6 +18,10 @@ public sealed class Ps1PreservationCodeGenTests
 
     private static IrCall ReadPair(int source) => new("f7", "PPC_PsMr", [F(source)]);
 
+    private static IrCall ReadMovedPs1() => new("f10", "PPC_PsMerge11", [F(7), F(7)]);
+
+    private static string MovedPs1(int source) => $"PpcExtendedPs1{{fpr_ps1_{source}}}.Value()";
+
     private static string Repacked(int fpr) =>
         $"PpcPackPairedInline(PpcNarrowPairedOperandInline(f{fpr}.d), fpr_ps1_{fpr})";
 
@@ -54,7 +58,7 @@ public sealed class Ps1PreservationCodeGenTests
         Assert.Contains("fpr_ps1_1 = PpcGetPs1Inline(", code);
         Assert.Contains("PpcPackPairedInline(PpcGetPs0Inline(", code);
         Assert.Contains("PPC_PsToScalarInline(", code);
-        Assert.Contains("PpcPackPairedInline(PpcNarrowPairedOperandInline(", code);
+        Assert.Contains(MovedPs1(1), code);
         Assert.DoesNotContain("fpr_ps1_2", code);
     }
 
@@ -79,10 +83,13 @@ public sealed class Ps1PreservationCodeGenTests
             "lfd" => new IrLoad("f5", new IrAddress("r3", 0), 8),
             _ => new IrBinary("f5", F(5), op is "fneg" or "fabs" ? IrValue.Imm(0) : F(2), op)
         };
-        var code = Emit(Pair(5), write, ReadPair(5), new IrBinary("f6", F(5), F(2), "add"));
+        var code = Emit(Pair(5), write, ReadPair(5), ReadMovedPs1(), new IrBinary("f6", F(5), F(2), "add"));
 
         Assert.Contains("fpr_ps1_5 = PpcGetPs1Inline(f5.d);", code);
-        Assert.Contains($"PpcSetPairedFprInline(f7, {Repacked(5)});", code);
+        if (op is "fmr" or "fneg" or "fabs")
+            Assert.Contains(Repacked(5), code);
+        else
+            Assert.Contains(MovedPs1(5), code);
         Assert.Contains("f6.d = (f5.d + f2.d);", code);
         Assert.Equal(1, code.Split("fpr_ps1_5 = ").Length - 1);
     }
@@ -147,11 +154,11 @@ public sealed class Ps1PreservationCodeGenTests
     {
         var code = EmitBlocks([
             new IrBasicBlock("entry", [Pair(5), new IrJump("loop")]),
-            new IrBasicBlock("loop", [ReadPair(5), new IrLoad("f5", new IrAddress("r3", 0), 8),
+            new IrBasicBlock("loop", [ReadPair(5), ReadMovedPs1(), new IrLoad("f5", new IrAddress("r3", 0), 8),
                 new IrBranch("beq", "loop", "exit")]),
             new IrBasicBlock("exit", [new IrReturn(null)])
         ]);
-        Assert.Contains(Repacked(5), code);
+        Assert.Contains(MovedPs1(5), code);
         Assert.DoesNotContain("f5.d = PPC_PsFromScalarInline(f5.d);", code);
     }
 
@@ -180,11 +187,137 @@ public sealed class Ps1PreservationCodeGenTests
             new IrBinary("restore", IrValue.Register("r1"), IrValue.Imm(64), "add"),
             new IrCall("f31", "PPC_PsqL", [IrValue.Register("restore"), IrValue.Imm(0), IrValue.Imm(0)]),
             new IrLoad("f31", new IrAddress("r1", 56), 8),
-            ReadPair(31), new IrReturn(null)
+            ReadPair(31), ReadMovedPs1(), new IrReturn(null)
         ])], elideSpills);
 
         Assert.Contains("fpr_ps1_31 = PpcGetPs1Inline(f31.d);", code);
-        Assert.Contains(Repacked(31), code);
+        Assert.Contains(MovedPs1(31), code);
+    }
+
+    [Fact]
+    public void MixedExtendedMoveSplitsAnUntouchedPackedInputOnItsOwnEdge()
+    {
+        var code = EmitBlocks([
+            new IrBasicBlock("entry", [new IrBranch("beq", "write", "keep")]),
+            new IrBasicBlock("write", [new IrLoad("f3", new IrAddress("r3", 0), 8),
+                new IrCall("f5", "PPC_PsMerge00", [F(3), F(3)]), new IrJump("join")]),
+            new IrBasicBlock("keep", [new IrJump("join")]),
+            new IrBasicBlock("join", [ReadPair(5), ReadMovedPs1(), new IrReturn(null)])
+        ]);
+
+        var capture = code.IndexOf("fpr_ps1_5 = PpcGetPs1Inline(f5.d);", StringComparison.Ordinal);
+        var split = code.IndexOf("f5.d = PPC_PsToScalarInline(f5.d);", StringComparison.Ordinal);
+        Assert.True(capture >= 0 && split > capture, code);
+        Assert.Contains("PpcRoundPs0Inline(f5.d)", code);
+        Assert.Contains(MovedPs1(5), code);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void PairedArgumentsStayPackedOnlyWhenTheGuestCanReadThem(bool readsPair)
+    {
+        var callee = new IrFunction("callee", "entry", [new IrBasicBlock("entry", [
+            new IrCall("f2", "PPC_PsMr", [F(readsPair ? 7 : 6)]), new IrReturn(null)
+        ])]);
+        var contracts = new Dictionary<uint, GuestAbiContract> { [0x80002000] = GuestAbiContractAnalyzer.Analyze(callee) };
+        var caller = new IrFunction("caller", "entry", [
+            new IrBasicBlock("entry", [new IrLoad("f3", new IrAddress("r3", 0), 8),
+                new IrLoad("f4", new IrAddress("r3", 8), 8),
+                new IrCall("f7", "PPC_PsMerge00", [F(3), F(4)]), new IrJump("call")]),
+            new IrBasicBlock("call", [new IrCall("", "func_80002000", [F(6), F(7)]), new IrReturn(null)])
+        ]);
+        var code = new CxxLinearCodeGenerator().Emit(0x80001000, new SsaTransformer().Convert(caller),
+            new FunctionAbiClassification(caller.Name, ValueRepresentation.Void), new RepresentationEnvironment(),
+            guestAbiContracts: contracts);
+        Assert.Equal(readsPair, code.Contains("PPC_PsMerge00Inline("));
+        Assert.Equal(!readsPair, code.Contains("PpcRoundPs0Inline("));
+    }
+
+    [Fact]
+    public void PairedGuestArgumentKeepsItsSecondLaneThroughFmr()
+    {
+        var code = Emit(new IrLoad("f3", new IrAddress("r3", 0), 8),
+            new IrCall("f7", "PPC_PsMerge00", [F(3), F(3)]), Pair(6),
+            new IrAssign("f7", F(6)), new IrCall("", "func_80002000", [F(7)]));
+        Assert.Contains("PPC_PsMerge00Inline(", code);
+        Assert.Contains("PpcPackPairedInline(PpcGetPs0Inline(", code);
+        Assert.Contains(", fpr_ps1_7)", code);
+    }
+
+    private sealed class ScalarInputAbi : IGuestFunctionAbiProvider
+    {
+        public bool TryGetGuestFunctionAbi(string target, out GuestFunctionAbi abi)
+        {
+            abi = new GuestFunctionAbi(scalarFloatArgumentRegisters: ["f5"]);
+            return target == "func_80001000";
+        }
+    }
+
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 5)]
+    public void MixedExtendedMoveLeavesScalarInputsIntact(bool afterCall, int register)
+    {
+        var entry = new List<IrInstruction>();
+        if (afterCall) entry.Add(new IrCall("", "func_80002000", []));
+        entry.Add(new IrBranch("beq", "write", "keep"));
+        var body = new IrFunction("mixed_fpr", "entry", [
+            new IrBasicBlock("entry", entry),
+            new IrBasicBlock("write", [new IrLoad("f3", new IrAddress("r3", 0), 8),
+                new IrCall($"f{register}", "PPC_PsMerge00", [F(3), F(3)]), new IrJump("join")]),
+            new IrBasicBlock("keep", [new IrJump("join")]),
+            new IrBasicBlock("join", [new IrStore(new IrAddress("r3", 8), F(register), 8),
+                ReadPair(register), ReadMovedPs1(), new IrReturn(null)])
+        ]);
+        var code = new CxxLinearCodeGenerator(new ScalarInputAbi()).Emit(0x80001000, new SsaTransformer().Convert(body),
+            new FunctionAbiClassification(body.Name, ValueRepresentation.Void), new RepresentationEnvironment());
+        Assert.Contains($"fpr_ps1_{register} = PpcNarrowPairedOperandInline(", code);
+        Assert.DoesNotContain($"fpr_ps1_{register} = PpcGetPs1Inline(", code);
+        Assert.Contains(MovedPs1(register), code);
+    }
+
+    [Fact]
+    public void PairedComparisonsReadBothExtendedLanesWithoutFloatConversion()
+    {
+        var code = Emit(new IrLoad("f3", new IrAddress("r3", 0), 8),
+            new IrLoad("f4", new IrAddress("r3", 8), 8),
+            new IrCall("f5", "PPC_PsMerge00", [F(3), F(4)]),
+            new IrCall("f6", "PPC_PsMerge00", [F(4), F(3)]),
+            new IrCall("", "PPC_PsCmpo0", [IrValue.Imm(0), F(5), F(6)]),
+            new IrCall("", "PPC_PsCmpu1", [IrValue.Imm(1), F(5), F(6)]));
+        Assert.Contains(", f5.d, f6.d);", code);
+        Assert.Contains($", {MovedPs1(5)}, {MovedPs1(6)});", code);
+        Assert.DoesNotContain("PpcNarrowPairedOperandInline(", code);
+    }
+
+    [Fact]
+    public void ExtendedSumFlagsReadTheArithmeticLaneWhileTheCopyKeepsItsExponent()
+    {
+        var code = Emit(new IrLoad("f5", new IrAddress("r3", 0), 8),
+            new IrCall("f5", "PPC_PsSum1", [F(3), F(4), F(5)]),
+            new IrCall("", "PPC_PsSetResultFlags", [IrValue.Imm(1), F(5)]),
+            new IrStore(new IrAddress("r3", 8), F(5), 8));
+
+        Assert.Contains("PpcRoundPs0Inline<true>(f5.d)", code);
+        Assert.Contains("fpr_ps1_5 = PpcExtendedPs1{PpcPsSumLaneInline(", code);
+        Assert.Contains($"PPC_SetResultFlags(1, {MovedPs1(5)});", code);
+        Assert.DoesNotContain("PPC_PsToScalarInline(f5.d)", code);
+    }
+
+    [Theory]
+    [InlineData("PPC_PsRes", "PpcApproximateReciprocalInline", "ReciprocalInput")]
+    [InlineData("PPC_PsRsqrte", "PpcApproximateReciprocalSquareRootInline", "RsqrteInput")]
+    public void ExtendedEstimatesTruncateAfterTheLookup(string target, string estimate, string input)
+    {
+        var code = Emit(new IrLoad("f5", new IrAddress("r3", 0), 8),
+            new IrCall("f5", "PPC_PsMerge00", [F(5), F(5)]),
+            new IrCall("f7", target, [F(5)]), ReadMovedPs1());
+
+        Assert.Contains($"PpcTruncatePsLaneInline({estimate}(f5.d))", code);
+        Assert.Contains($"{estimate}(PpcExtendedPs1{{fpr_ps1_5}}.{input}())", code);
+        Assert.Contains(MovedPs1(7), code);
+        Assert.DoesNotContain("PPC_PsFromScalarInline(", code);
     }
 
     [Fact]
@@ -192,7 +325,7 @@ public sealed class Ps1PreservationCodeGenTests
     {
         var code = Emit(new IrLoad("f5", new IrAddress("r3", 0), 8), ReadPair(5),
             new IrBinary("f6", F(5), F(2), "add"));
-        Assert.Contains("PpcSetPairedFprInline(f7, PPC_PsFromScalarInline(f5.d));", code);
+        Assert.Contains("f7.d = PpcRoundPs0Inline(f5.d);", code);
         Assert.Contains("f6.d = (f5.d + f2.d);", code);
         Assert.DoesNotContain("fpr_ps1_5", code);
     }
@@ -213,11 +346,11 @@ public sealed class Ps1PreservationCodeGenTests
         var code = EmitBlocks([
             new IrBasicBlock("entry", [Pair(5), new IrBranch("beq", "overwrite", "merge")]),
             new IrBasicBlock("overwrite", [new IrLoad("f5", new IrAddress("r3", 0), 8), new IrJump("merge")]),
-            new IrBasicBlock("merge", [ReadPair(5), new IrBinary("f6", F(5), F(2), "add"), new IrReturn(null)])
+            new IrBasicBlock("merge", [ReadPair(5), ReadMovedPs1(), new IrBinary("f6", F(5), F(2), "add"), new IrReturn(null)])
         ]);
 
         Assert.Contains("f5.d = PPC_PsToScalarInline(f5.d);", code);
-        Assert.Contains(Repacked(5), code);
+        Assert.Contains(MovedPs1(5), code);
         Assert.Contains("f6.d = (f5.d + f2.d);", code);
         Assert.DoesNotContain("f5.d = PPC_PsFromScalarInline(", code);
     }
@@ -251,11 +384,11 @@ public sealed class Ps1PreservationCodeGenTests
             new IrBasicBlock("pair", [Pair(5), new IrJump("merge")]),
             .. emptyArm ? Array.Empty<IrBasicBlock>()
                 : [new IrBasicBlock("other", [new IrLoad("f5", new IrAddress("r4", 0), 8), new IrJump("merge")])],
-            new IrBasicBlock("merge", [ReadPair(5), new IrReturn(null)])
+            new IrBasicBlock("merge", [ReadPair(5), ReadMovedPs1(), new IrReturn(null)])
         ]);
 
         Assert.Equal(1, code.Split("fpr_ps1_5 = PpcNarrowPairedOperandInline(f5.d);").Length - 1);
-        Assert.Contains(Repacked(5), code);
+        Assert.Contains(MovedPs1(5), code);
     }
 
     [Fact]
@@ -307,11 +440,11 @@ public sealed class Ps1PreservationCodeGenTests
             new IrBinary("slot", IrValue.Register(register), IrValue.Imm(16), "add"),
             new IrCall("", "PPC_PsqStKnownGuarded_00000004",
                 [IrValue.Register("slot"), F(5), IrValue.Imm(1), IrValue.Imm(3)]),
-            ReadPair(5));
+            ReadPair(5), ReadMovedPs1());
         Assert.Contains($"{known}<1u, 3u, 0x00000004u>", code);
         Assert.Contains($"else {fallback}<1u, 3u>", code);
         Assert.Contains("PpcPsqStoreSource{f5.d}", code);
-        Assert.Contains(Repacked(5), code);
+        Assert.Contains(MovedPs1(5), code);
         Assert.DoesNotContain("PPC_PsFromScalarInline(f5.d)", code);
     }
 
@@ -325,12 +458,12 @@ public sealed class Ps1PreservationCodeGenTests
         var contracts = new Dictionary<uint, GuestAbiContract> { [address] = GuestAbiContractAnalyzer.Analyze(callee) };
         var function = new IrFunction("caller", "entry", [new IrBasicBlock("entry", [
             Pair(5), new IrLoad("f5", new IrAddress("r3", 0), 8),
-            new IrCall("", "func_80002000", []), ReadPair(5), new IrReturn(null)
+            new IrCall("", "func_80002000", []), ReadPair(5), ReadMovedPs1(), new IrReturn(null)
         ])]);
         var code = new CxxLinearCodeGenerator().Emit(0x80001000, new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void), new RepresentationEnvironment(),
             guestAbiContracts: contracts, modOverridableCallTargets: overridable ? new HashSet<uint> { address } : null);
-        Assert.Equal(!overridable, code.Contains(Repacked(5)));
+        Assert.Equal(!overridable, code.Contains(MovedPs1(5)));
     }
 
     [Fact]

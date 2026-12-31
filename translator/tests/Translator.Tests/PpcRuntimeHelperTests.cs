@@ -606,9 +606,34 @@ public class PpcRuntimeHelperTests
             (entry + 24, 0x4E800020u)); // blr
         var multiply = new FunctionTranslator(pairedInput).Translate(entry, new TranslationOptions("MultiplyPs0"));
 
+        var moveInput = TranslatorCppTestHarness.CreateImage(
+            (entry,      0xC8230000u), // lfd f1,0(r3)
+            (entry + 4,  0x10210C20u), // ps_merge00 f1,f1,f1
+            (entry + 8,  0xC8230008u), // lfd f1,8(r3)
+            (entry + 12, 0x10200850u), // ps_neg f1,f1
+            (entry + 16, 0x10410CE0u), // ps_merge11 f2,f1,f1
+            (entry + 20, 0xD8430018u), // stfd f2,24(r3)
+            (entry + 24, 0xE0630010u), // psq_l f3,16(r3),0,0
+            (entry + 28, 0x1023186Eu), // ps_sel f1,f3,f1,f3
+            (entry + 32, 0xD8230020u), // stfd f1,32(r3)
+            (entry + 36, 0x10210CE0u), // ps_merge11 f1,f1,f1
+            (entry + 40, 0xD8230028u), // stfd f1,40(r3)
+            (entry + 44, 0x4E800020u));
+        var move = new FunctionTranslator(moveInput).Translate(entry, new TranslationOptions("MoveExtendedPair"));
+
+        var scalarInput = TranslatorCppTestHarness.CreateImage(
+            (entry,      0xFC611024u), // fdiv f3,f1,f2
+            (entry + 4,  0xFC4100B2u), // fmul f2,f1,f2
+            (entry + 8,  0xD8630000u), // stfd f3,0(r3)
+            (entry + 12, 0xD8430008u), // stfd f2,8(r3)
+            (entry + 16, 0x4E800020u));
+        var scalar = new FunctionTranslator(scalarInput).Translate(entry, new TranslationOptions("DivideAndMultiply"));
+
         var harness = new StringBuilder();
         harness.AppendLine(fres.CxxCode);
         harness.AppendLine(multiply.CxxCode);
+        harness.AppendLine(move.CxxCode);
+        harness.AppendLine(scalar.CxxCode);
         harness.AppendLine("#include <cmath>");
         harness.AppendLine("#include <cstdint>");
         harness.AppendLine("#include <iostream>");
@@ -729,6 +754,40 @@ public class PpcRuntimeHelperTests
                     MultiplyPs0(&cpu);
                     if (Memory::Read32(base + 12) != 0x34800000u) return 52;
                     if (Memory::Read64(base + 16) != 0x7F0000007F000000ull) return 53;
+
+                    for (uint32_t mode = 0; mode < 4; ++mode) {
+                        CpuContext lanes{};
+                        lanes.gpr[3] = base;
+                        lanes.fpscr = ni | mode;
+                        CpuContextScope laneScope(&lanes);
+                        Memory::Write64(base, 0x1FFFFFFFFFFFFFFFull);
+                        Memory::Write64(base + 8, 0x5000000010000001ull);
+                        Memory::Write64(base + 16, 0x80000000BF800000ull);
+                        MoveExtendedPair(&lanes);
+                        const uint64_t expected = mode == 0 || mode == 3 ? 0xD000000020000000ull : 0xD000000000000000ull;
+                        if (Memory::Read64(base + 24) != 0x9FFFFFFFE0000000ull) return 61;
+                        if (Memory::Read64(base + 32) != expected) return 62;
+                        if (Memory::Read64(base + 40) != Bits(-1.0)) return 63;
+                    }
+
+                    const auto checkScalar = [&](double lhs, double rhs, uint64_t quotient, uint64_t product) {
+                        cpu.gpr[3] = base;
+                        cpu.fpr[1].d = lhs;
+                        cpu.fpr[2].d = rhs;
+                        DivideAndMultiply(&cpu);
+                        return Memory::Read64(base) == quotient && Memory::Read64(base + 8) == product;
+                    };
+                    constexpr uint64_t defaultNan = 0x7FF8000000000000ull;
+                    const double inf = std::numeric_limits<double>::infinity();
+                    if (!checkScalar(0.0, 0.0, defaultNan, Bits(0.0))) return 54;
+                    if (!checkScalar(-0.0, -0.0, defaultNan, Bits(0.0))) return 55;
+                    if (!checkScalar(inf, 0.0, Bits(inf), defaultNan)) return 56;
+                    if (!checkScalar(-inf, 0.0, Bits(-inf), defaultNan)) return 57;
+                    const double signaling = FromBits(0xFFF0000000000001ull);
+                    constexpr uint64_t quieted = 0xFFF8000000000001ull;
+                    if (!checkScalar(signaling, FromBits(defaultNan + 2), quieted, quieted)) return 58;
+                    if (!checkScalar(1.0, signaling, quieted, quieted)) return 59;
+                    if (!checkScalar(6.0, 2.0, Bits(3.0), Bits(12.0))) return 60;
                 }
             """);
         harness.AppendLine("    std::cout << \"ok\";");

@@ -13,29 +13,62 @@ public sealed partial class CxxLinearCodeGenerator
 
     // a double or scalar move replaces ps0 only. a single result writes both lanes.
     internal readonly record struct FprState(
-        KnownSingleFprs Values, uint DefinedPs0, uint DefinedPs1, uint Ps1OnAllPaths, uint Replicated)
+        KnownSingleFprs Values, uint DefinedPs0, uint DefinedPs1, uint Ps1OnAllPaths, uint Replicated,
+        uint WidePs0 = 0, uint WidePs1 = 0)
     {
         // a volatile register left alone on some path can still hold the caller's packed argument.
-        public uint Local => DefinedPs0 | Ps1OnAllPaths | (DefinedPs1 & ~VolatileFprs);
+        public uint Local => DefinedPs0 | Ps1OnAllPaths | WidePs1 | (DefinedPs1 & ~VolatileFprs);
 
         public uint SeparatePs1 => DefinedPs1 & ~(Replicated | Values.Paired);
 
         // ps1 only needs one path that defines it, the other edges into the join fill it in.
         public FprState Meet(FprState other) =>
             new(Values.Meet(other.Values), DefinedPs0 & other.DefinedPs0, DefinedPs1 | other.DefinedPs1,
-                Ps1OnAllPaths & other.Ps1OnAllPaths, Replicated & other.Replicated);
+                Ps1OnAllPaths & other.Ps1OnAllPaths, Replicated & other.Replicated,
+                WidePs0 | other.WidePs0, WidePs1 | other.WidePs1);
+
+        // a move fed by a local double may produce lanes outside the binary32 range.
+        public bool NeedsExtendedLanes(IrInstruction ins, IReadOnlySet<IrInstruction>? packedWrites)
+        {
+            if ((WidePs0 | WidePs1) == 0) return false;
+            if (ins is IrAssign copy) return (WidePs1 & FprBit(copy.Destination)) != 0;
+            return ins is IrCall call && IsPairedMove(call) &&
+                   ((WidePs0 | WidePs1) & PairedInputs(call)) != 0 && FprBit(call.Destination) != 0 &&
+                   packedWrites?.Contains(ins) != true;
+        }
 
         public FprState Transfer(IrInstruction ins, IReadOnlyDictionary<uint, GuestAbiContract>? contracts,
-            IReadOnlySet<uint>? overridable)
+            IReadOnlySet<uint>? overridable, IReadOnlySet<IrInstruction>? packedWrites)
         {
             var values = TransferKnownSingleFprs(ins, Values);
             var (both, scalar, unknown) = LaneWrites(ins, contracts, overridable);
             var ps0 = (DefinedPs0 & ~unknown) | both | scalar;
+            // guest returns use scalar f1, even when the caller has no callee contract.
+            if (ins is IrIndirectCall || ins is IrCall call && IsGuestCallTarget(call.Target))
+                ps0 |= unknown & (1u << 1);
             // a copy of an unclassified argument can still be carrying a packed input.
             if (ins is IrAssign assign && (DefinedPs0 & FprBit(assign.Value.RegisterName)) == 0)
                 ps0 &= ~scalar;
+            var extended = NeedsExtendedLanes(ins, packedWrites);
+            if (extended)
+                values = values with
+                {
+                    Paired = values.Paired & ~(both | scalar),
+                    Single = values.Single & ~scalar,
+                    Rounded = values.Rounded & ~scalar
+                };
+            var wide = scalar == 0 ? 0u : ins switch
+            {
+                IrAssign copy => (WidePs0 & FprBit(copy.Value.RegisterName)) != 0 ? scalar : 0u,
+                IrBinary { Op: "fabs" or "fneg" } sign =>
+                    (WidePs0 & FprBit(sign.Left.RegisterName)) != 0 ? scalar : 0u,
+                _ => scalar
+            };
+            var widePair = extended ? both : 0u;
             return new(values, ps0, (DefinedPs1 & ~unknown) | both, (Ps1OnAllPaths & ~unknown) | both,
-                (Replicated & ~(both | scalar | unknown)) | (both & values.Single));
+                (Replicated & ~(both | scalar | unknown)) | (both & values.Single),
+                (WidePs0 & ~(both | scalar | unknown)) | wide | widePair,
+                (WidePs1 & ~(both | unknown)) | widePair);
         }
     }
 
@@ -105,14 +138,24 @@ public sealed partial class CxxLinearCodeGenerator
     private static string Ps1Name(int bit) => $"fpr_ps1_{bit}";
 
     // an edge without a ps1 of its own uses what a paired read of the register would have seen there.
-    private static void EmitPs1OnEdge(StringBuilder body, string pad, uint missing, IReadOnlySet<string>? paired)
+    private static void EmitPs1OnEdge(StringBuilder body, string pad, uint missing, uint packedInputs,
+        IReadOnlySet<string>? paired)
     {
         for (; missing != 0; missing &= missing - 1)
         {
             var bit = BitOperations.TrailingZeroCount(missing);
             var value = _activeResidency?.FprScalar(bit, written: false) ?? CtxFprScalarName(bit);
-            var lane = paired?.Contains(FprRegisterName(bit)) == true ? "PpcGetPs1Inline" : "PpcNarrowPairedOperandInline";
+            var packed = paired?.Contains(FprRegisterName(bit)) == true;
+            var incoming = (packedInputs & (1u << bit)) != 0;
+            var lane = packed || incoming ? "PpcGetPs1Inline" : "PpcNarrowPairedOperandInline";
             body.AppendLine($"{pad}{Ps1Name(bit)} = {lane}({value});");
+            if (incoming && !packed)
+            {
+                // an untouched paired argument has no local paired tag. split it
+                // on this edge so the join sees the same representation on both arms.
+                var dest = _activeResidency?.FprScalar(bit, written: true) ?? CtxFprScalarName(bit);
+                body.AppendLine($"{pad}{dest} = PPC_PsToScalarInline({value});");
+            }
         }
     }
 

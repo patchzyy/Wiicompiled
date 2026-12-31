@@ -17,6 +17,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -28,6 +29,19 @@ struct DispCopyState {
     uint16_t dstWidth = 0, dstHeight = 0;
     float yScale = 0;
 } g_dispCopyState;
+
+// only a read following a batch of pixel writes needs a synchronous snapshot.
+uint32_t g_pokesPending = 0;
+
+void FlushPokesForPeek(uint32_t channel) {
+    if (GxWorker::OnWorker() || !(g_pokesPending & channel)) return;
+    GuestWait::BlockCallbacks block;
+    EnsureAuroraFrameActive();
+    uint32_t captured = 0;
+    GxWorker::Run([&captured] { captured = AuroraRefreshPokes(); });
+    GxWorker::Sync();
+    g_pokesPending &= ~captured;
+}
 
 constexpr uint16_t CopyExtent(uint32_t size) {
     return static_cast<uint16_t>(((size - 1u) & 0x3ffu) + 1u);
@@ -166,7 +180,7 @@ void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size, std::sp
 extern "C" void GX__PeekZ(uint32_t x, uint32_t y, uint32_t out) {
     auto* dest = static_cast<uint8_t*>(GuestToHostPtr(out, sizeof(uint32_t)));
     if (!dest) return;
-    // aurora returns the latest completed snapshot and requests the next one asynchronously
+    FlushPokesForPeek(AURORA_PEEK_DEPTH);
     uint32_t z = 0;
     GXPeekZ(x & 0x3ffu, y & 0x3ffu, &z);
     BigEndian::Write32(dest, z);
@@ -176,6 +190,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXPeekZ, GX__PeekZ, (uint32_t x, uint32_t y, uint32_t o
 extern "C" void GX__PeekARGB(uint32_t x, uint32_t y, uint32_t out) {
     auto* dest = static_cast<uint8_t*>(GuestToHostPtr(out, sizeof(uint32_t)));
     if (!dest) return;
+    FlushPokesForPeek(AURORA_PEEK_COLOR);
     uint32_t color = 0;
     GXPeekARGB(x & 0x3ffu, y & 0x3ffu, &color);
     BigEndian::Write32(dest, color);
@@ -183,14 +198,58 @@ extern "C" void GX__PeekARGB(uint32_t x, uint32_t y, uint32_t out) {
 PPC_NATIVE_OVERRIDE_VOID(GXPeekARGB, GX__PeekARGB, (uint32_t x, uint32_t y, uint32_t out), (x, y, out));
 
 extern "C" void GX__PokeARGB(uint32_t x, uint32_t y, uint32_t color) {
+    EnsureAuroraFrameActive();
     GxWorker::Run([=] { GXPokeARGB(x & 0x3ffu, y & 0x3ffu, color); });
+    g_pokesPending = AURORA_PEEK_COLOR | AURORA_PEEK_DEPTH;
 }
 PPC_NATIVE_OVERRIDE_VOID(GXPokeARGB, GX__PokeARGB, (uint32_t x, uint32_t y, uint32_t color), (x, y, color));
 
 extern "C" void GX__PokeZ(uint32_t x, uint32_t y, uint32_t z) {
+    EnsureAuroraFrameActive();
     GxWorker::Run([=] { GXPokeZ(x & 0x3ffu, y & 0x3ffu, z); });
+    g_pokesPending = AURORA_PEEK_COLOR | AURORA_PEEK_DEPTH;
 }
 PPC_NATIVE_OVERRIDE_VOID(GXPokeZ, GX__PokeZ, (uint32_t x, uint32_t y, uint32_t z), (x, y, z));
+
+extern "C" void GX__PokeColorUpdate(uint32_t en) {
+    GxWorker::Run([en] { GXPokeColorUpdate(en & 1u); });
+}
+PPC_NATIVE_OVERRIDE_VOID(GXPokeColorUpdate, GX__PokeColorUpdate, (uint32_t en), (en));
+
+extern "C" void GX__PokeAlphaUpdate(uint32_t en) {
+    GxWorker::Run([en] { GXPokeAlphaUpdate(en & 1u); });
+}
+PPC_NATIVE_OVERRIDE_VOID(GXPokeAlphaUpdate, GX__PokeAlphaUpdate, (uint32_t en), (en));
+
+extern "C" void GX__PokeAlphaMode(uint32_t func, uint32_t threshold) {
+    GxWorker::Run([=] { GXPokeAlphaMode(static_cast<GXCompare>(func & 7u), static_cast<u8>(threshold)); });
+}
+PPC_NATIVE_OVERRIDE_VOID(GXPokeAlphaMode, GX__PokeAlphaMode, (uint32_t func, uint32_t threshold), (func, threshold));
+
+extern "C" void GX__PokeDither(uint32_t en) {
+    GxWorker::Run([en] { GXPokeDither(en & 1u); });
+}
+PPC_NATIVE_OVERRIDE_VOID(GXPokeDither, GX__PokeDither, (uint32_t en), (en));
+
+extern "C" void GX__PokeBlendMode(uint32_t mode, uint32_t src, uint32_t dst, uint32_t op) {
+    GxWorker::Run([=] {
+        GXPokeBlendMode(static_cast<GXBlendMode>(mode & 3u), static_cast<GXBlendFactor>(src & 7u),
+                        static_cast<GXBlendFactor>(dst & 7u), static_cast<GXLogicOp>(op & 15u));
+    });
+}
+PPC_NATIVE_OVERRIDE_VOID(GXPokeBlendMode, GX__PokeBlendMode,
+                         (uint32_t mode, uint32_t src, uint32_t dst, uint32_t op), (mode, src, dst, op));
+
+extern "C" void GX__PokeZMode(uint32_t compare, uint32_t func, uint32_t update) {
+    GxWorker::Run([=] { GXPokeZMode(compare & 1u, static_cast<GXCompare>(func & 7u), update & 1u); });
+}
+PPC_NATIVE_OVERRIDE_VOID(GXPokeZMode, GX__PokeZMode,
+                         (uint32_t compare, uint32_t func, uint32_t update), (compare, func, update));
+
+extern "C" void GX__PokeDstAlpha(uint32_t en, uint32_t alpha) {
+    GxWorker::Run([=] { GXPokeDstAlpha(en & 1u, static_cast<u8>(alpha)); });
+}
+PPC_NATIVE_OVERRIDE_VOID(GXPokeDstAlpha, GX__PokeDstAlpha, (uint32_t en, uint32_t alpha), (en, alpha));
 
 extern "C" void GX__PokeAlphaRead(uint32_t mode) {
     GXPokeAlphaRead(static_cast<GXAlphaReadMode>(mode));
@@ -361,7 +420,7 @@ bool HasDepthProbe(const TexCopyState& copy, const EfbCopyRange& range) {
     return (copy.dstFormat & _GX_TF_ZTF) && range.PackedSize() <= kDepthProbeBytes;
 }
 
-void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy) {
+void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy, std::optional<uint32_t> trigger = {}) {
     // Flush dirty state without inserting a completion token before the ordered copy.
     GXFlush();
     const auto [srcWidth, srcHeight, width, height, range] = ExtentsOf(copy);
@@ -378,7 +437,8 @@ void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy) {
     const bool adjust = !stridedProbe && (targetWidth != copy.dstWidth || height != copy.dstHeight);
     GXSetTexCopySrc(copy.srcLeft, copy.srcTop, srcWidth, srcHeight);
     if (adjust) GXSetTexCopyDst(targetWidth, height, format, copy.dstMipmap);
-    GXCopyTex(GuestToHostPtr(da), c & 1u);
+    if (trigger) AuroraCopyTexWithControl(GuestToHostPtr(da), *trigger);
+    else GXCopyTex(GuestToHostPtr(da), c & 1u);
     RememberEfbCopyDestination(da, copy, range);
     if (adjust) GXSetTexCopyDst(copy.dstWidth, copy.dstHeight, format, copy.dstMipmap);
     GXSetTexCopySrc(copy.srcLeft, copy.srcTop, copy.srcWidth, copy.srcHeight);
@@ -417,7 +477,8 @@ uint32_t CopyFormatFromTrigger(uint32_t trigger, bool depth) {
     }
     // without the conversion to intensity the small formats take the color channels as they are
     const bool intensity = (trigger & (1u << 15)) != 0;
-    if (format == GX_TF_RGB565 || format == GX_TF_RGB5A3 || (format == GX_TF_RGBA8 && !intensity) ||
+    // a converted rgba8 copy still uses the same two-plane tile layout.
+    if (format == GX_TF_RGB565 || format == GX_TF_RGB5A3 || format == GX_TF_RGBA8 ||
         (format <= GX_TF_IA8 && intensity)) {
         return format;
     }
@@ -503,10 +564,8 @@ void GxCopyFromRegisters(const GxCopyRegs& regs) {
     EnsureAuroraFrameActive();
     const TexCopyState copy = TexCopyFromRegisters(regs);
     GxWorker::Run([dest, clear, trigger, copy, tex = g_texCopyState, disp = g_dispCopyState] {
-        GXSetCopyClamp(static_cast<GXFBClamp>(trigger & 3u));
         GXSetTexCopyDst(copy.dstWidth, copy.dstHeight, static_cast<GXTexFmt>(copy.dstFormat), copy.dstMipmap);
-        ExecuteCopyTex(dest, clear, copy);
-        GXSetCopyClamp(g_copyClamp);
+        ExecuteCopyTex(dest, clear, copy, trigger);
         RestoreSdkCopyState(tex, disp);
     });
     DeferCopyToMemory(dest, copy);

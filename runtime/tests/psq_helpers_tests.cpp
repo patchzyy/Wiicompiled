@@ -234,6 +234,24 @@ template <uint32_t W, uint32_t I> static void Check() {
     cpu->gqr[I] = savedGqr;
 }
 
+// derived from dolphin hwtests f28077b1, cputest/nan.cpp (ps_sum0 and ps_sum1).
+static void CheckHwtestsSumLanes() {
+    constexpr uint32_t addr = 32u;
+    BigEndian::Write64(PsqTestMemory::Pointer(addr), 0x7F8000087F800009ull);
+    const double c = PPC_PsqLGqrInline<0, 0>(0, addr);
+    const double a = PpcPackPairedBitsInline(0x7F800008u, 0x7F800005u);
+    const double b = PpcPackPairedBitsInline(0x7F800006u, 0x7FC00010u);
+    // only the sum quiets its first nan. the copied lane stays signaling.
+    Require(PpcBitCastToU64Inline(PPC_PsSum0Inline(a, b, c)) == 0x7FC000087F800009ull,
+            "ps_sum0 changed the nan payload or quieted the loaded ps1");
+    Require(PpcBitCastToU64Inline(PPC_PsSum1Inline(a, b, c)) == 0x7F8000087FC00008ull,
+            "ps_sum1 changed the nan payload or quieted the loaded ps0");
+    const double zero = PpcPackPairedBitsInline(0, 0x7F800005u);
+    const double negativeNan = PpcPackPairedBitsInline(0x7F800006u, 0xFFC00010u);
+    Require(PpcBitCastToU64Inline(PPC_PsSum1Inline(zero, negativeNan, c)) == 0x7F800008FFC00010ull,
+            "ps_sum1 lost the loaded ps0 or the negative nan addend");
+}
+
 static void CheckU8Scale0LiteralBytes() {
     struct Case {
         uint32_t ps0Bits;
@@ -443,6 +461,12 @@ template <uint32_t W, uint32_t Gqr> static void CheckScalarSourceRoutes() {
     constexpr uint32_t type = Gqr & 7u;
     CpuContext cpu{};
     cpu.gqr[index] = Gqr;
+    if constexpr (W == 0 && type == 0) {
+        const double large = PpcBitCastToDoubleInline(0x5000000000000000ull);
+        PPC_PsqStInline<W, index>(&cpu, addr, PpcPsqStoreSource{large, PpcExtendedPs1{large}});
+        Require(PsqTestMemory::ReadHost<uint64_t>(PsqTestMemory::Pointer(addr)) == 0x4000000040000000ull,
+                "float psq_st must convert both extended lanes with the same bit extraction");
+    }
     volatile double input = PpcBitCastToDoubleInline(0x3FFFFFFFFFFFFFFFull);
     volatile float rounded = static_cast<float>(input);
     const uint32_t first = type == 0 ? 0x3FFFFFFFu : PpcBitCastToU32Inline(rounded);
@@ -757,6 +781,7 @@ int main(int argc, char** argv) {
 #if defined(__x86_64__)
             MkwSetHostFpControl((MkwGetHostFpControl() & ~(3u << 13)) | (rounding << 13));
 #endif
+            CheckHwtestsSumLanes();
             CheckU8Scale0LiteralBytes();
             CheckU8PairStores();
             // Exhaustive lanes under both NI modes; the default and round-toward-zero MXCSR are enough to show

@@ -54,6 +54,54 @@ public class JumpTableAccuracyTests
         Assert.Equal(new[] { Entry + 0x40, Entry + 0x50 }, targets);
     }
 
+    [Fact]
+    public void RelativeWordTableCanOverwriteItsBaseWithTheTarget()
+    {
+        const uint table = Entry + 0xA220;
+        var image = TranslatorCppTestHarness.CreateImage(
+            (Entry, 0x28050001), (Entry + 4, 0x4181003C), // cmplwi r5,1 / bgt default
+            (Entry + 8, 0x3D208001), (Entry + 0x0C, 0x54A5103A), // lis r9 / slwi r5,r5,2
+            (Entry + 0x10, 0x3929A220), (Entry + 0x14, 0x7CE9282E), // addi r9 / lwzx r7,r9,r5
+            (Entry + 0x18, 0x7D274A14), (Entry + 0x1C, 0x7D2903A6), // add r9,r7,r9 / mtctr r9
+            (Entry + 0x20, Bctr), (Entry + 0x40, 0x4E800020), (Entry + 0x50, 0x4E800020),
+            (table, unchecked(Entry + 0x40 - table)), (table + 4, unchecked(Entry + 0x50 - table)));
+
+        using var disassembler = new PpcDisassembler();
+        var instructions = disassembler.DisassembleFunction(image, Entry);
+        var dispatch = instructions.Single(i => i.Address == Entry + 0x20);
+        Assert.False(dispatch.JumpTableBoundIsGuessed);
+        Assert.Equal(new[] { Entry + 0x40, Entry + 0x50 }, dispatch.BranchTargets);
+        Assert.Contains(instructions, i => i.Address == Entry + 0x50);
+    }
+
+    private static ProgramImage RelativeTable() => TranslatorCppTestHarness.CreateImage(
+        (Table, unchecked(Entry + 0x40 - Table)), (Table + 4, unchecked(Entry + 0x50 - Table)));
+
+    [Theory]
+    [InlineData(0x7D8C3A14u, 0x7D8903A6u)] // add r12,r12,r7 / mtctr r12
+    [InlineData(0x7D076214u, 0x7D0903A6u)] // add r8,r7,r12 / mtctr r8
+    public void FollowsBothOperandsOfTheRelativeAdd(uint add, uint mtctr)
+    {
+        Assert.True(Recognize([.. Guard, .. Base, 0x7CEC182E, add, mtctr, Bctr],
+            out var targets, out var guessed, RelativeTable()));
+        Assert.False(guessed);
+        Assert.Equal(new[] { Entry + 0x40, Entry + 0x50 }, targets);
+    }
+
+    [Theory]
+    [InlineData(0x38E00000u, 0x7D876214u, 0x60000000u)] // li r7,0
+    [InlineData(0x39800000u, 0x7D876214u, 0x60000000u)] // li r12,0
+    [InlineData(0x558C103Au, 0x7D876214u, 0x60000000u)] // slwi r12,r12,2 scales the base
+    [InlineData(0x60000000u, 0x7D875A14u, 0x60000000u)] // add r12,r7,r11 uses a different base
+    [InlineData(0x60000000u, 0x7D873A14u, 0x60000000u)] // add r12,r7,r7
+    [InlineData(0x60000000u, 0x7D876214u, 0x39800000u)] // li r12,0 after the add
+    public void RejectsBrokenRelativeAddressChains(uint before, uint add, uint after)
+    {
+        // lwzx r7,r12,r3 / ... / mtctr r12
+        Assert.False(Recognize([.. Guard, .. Base, 0x7CEC182E, before, add, after, 0x7D8903A6, Bctr],
+            out _, out _, RelativeTable()));
+    }
+
     [Theory]
     [InlineData(0x94850004u)] // stwu r4,4(r5)
     [InlineData(0xB8810010u)] // lmw r4,16(r1)

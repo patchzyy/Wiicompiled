@@ -338,8 +338,22 @@ public sealed partial class CxxLinearCodeGenerator
                 continuationLabelStarts[block.Label] = starts;
             }
         }
+        // a resume can enter after a proving load, so only use local facts in ordinary bodies.
+        var knownSingleFacts = resumableBody || needsInstructionContinuationLabels
+            ? KnownSingleFprFacts.None
+            : ComputeKnownSingleFprFacts(func, cfg, guestAbiContracts, modOverridableCallTargets, _guestAbiProvider);
+        var extendedMoves = new HashSet<IrInstruction>(ReferenceEqualityComparer.Instance);
+        var (nativeSingles, nativePairs, savedPs1, copiedPs1, extendedPs1) =
+            CollectNativeFprs(func, knownSingleFacts, extendedMoves);
+        uint scalarInputs = 0;
+        if (extendedPs1 != 0 && func.Blocks.Count > 1 &&
+            _guestAbiProvider.TryGetGuestFunctionAbi($"func_{entryPoint:X8}", out var entryAbi))
+        {
+            foreach (var name in entryAbi.ScalarFloatArgumentRegisters)
+                scalarInputs |= FprBit(name);
+        }
         var pairedFlow = ComputePairedFlowStates(
-            func, cfg, _guestAbiProvider,
+            func, cfg, _guestAbiProvider, extendedMoves,
             continuationLabelStarts.ToDictionary(
                 static pair => pair.Key,
                 static pair => (IReadOnlySet<int>)pair.Value.Keys.ToHashSet(),
@@ -377,13 +391,7 @@ public sealed partial class CxxLinearCodeGenerator
         // is only used when every target label expects scalar FPRs.
         var shareLrContinuationDispatch = continuationCallCount > 1 &&
             (resumeLabelPairedStates?.Values.All(static state => state.Count == 0) ?? true);
-        // Known-single FPR facts carry from one instruction to a later one, so a body that can
-        // be resumed mid-block (or has instruction continuation labels) gets none.
-        var knownSingleFacts = resumableBody || needsInstructionContinuationLabels
-            ? KnownSingleFprFacts.None
-            : ComputeKnownSingleFprFacts(func, cfg, guestAbiContracts, modOverridableCallTargets);
-        var (nativeSingles, nativePairs, savedPs1) =
-            CollectNativeFprs(func, knownSingleFacts, pairedFlow.PackedMoveDestinations);
+        savedPs1 |= copiedPs1 & pairedFlow.PackedMoveDestinations;
         var nextBlockLabels = BuildNextBlockLabelMap(func);
         var addresses = BuildAddressFacts(func);
         // Burst coalescing is planned once against the final IR so every
@@ -468,7 +476,7 @@ public sealed partial class CxxLinearCodeGenerator
                     if ((nativePairs & (1u << fpr)) != 0)
                         body.AppendLine($"    PpcPairVec {PairName(fpr)}{{}};");
                     if ((savedPs1 & (1u << fpr)) != 0)
-                        body.AppendLine($"    float {Ps1Name(fpr)}{{}};");
+                        body.AppendLine($"    {((extendedPs1 & (1u << fpr)) != 0 ? "PpcExtendedPs1" : "float")} {Ps1Name(fpr)}{{}};");
                 }
                 foreach (var guard in gqrEntryGuards)
                 {
@@ -617,12 +625,19 @@ public sealed partial class CxxLinearCodeGenerator
                                 };
                             }
                             var depth = i <= stackFallbackEnd ? 2 : 1;
-                            EmitInstruction(block.Label, directCallOrdinal, block.Instructions[i], body, bufferBaseLength, depth, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, addresses, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase, localFallthroughLr, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, resumeLabelPairedStates, stackRanges,
-                                i > 0 ? block.Instructions[i - 1] as IrBinary : null);
-                            if (savedPs1 != 0)
+                            if (extendedMoves.Count != 0 && extendedMoves.Contains(block.Instructions[i]))
                             {
-                                var writes = LaneWrites(block.Instructions[i], guestAbiContracts, modOverridableCallTargets).Both;
-                                EmitPs1Writes(body, writes & savedPs1, fprState.Values, nativeSingles, nativePairs);
+                                EmitExtendedMove(block.Instructions[i], body, IndentPad(depth), types, localPaired, savedPs1);
+                            }
+                            else
+                            {
+                                EmitInstruction(block.Label, directCallOrdinal, block.Instructions[i], body, bufferBaseLength, depth, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, addresses, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase, localFallthroughLr, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, resumeLabelPairedStates, stackRanges,
+                                    i > 0 ? block.Instructions[i - 1] as IrBinary : null);
+                                if (savedPs1 != 0)
+                                {
+                                    var writes = LaneWrites(block.Instructions[i], guestAbiContracts, modOverridableCallTargets).Both;
+                                    EmitPs1Writes(body, writes & savedPs1, fprState.Values, nativeSingles, nativePairs);
+                                }
                             }
                         }
                         finally
@@ -647,8 +662,18 @@ public sealed partial class CxxLinearCodeGenerator
                     }
 
                     _nativeFprs?.EndBlock(body, blockIndex, fprState);
-                    uint MissingPs1(string target) =>
-                        savedPs1 & knownSingleFacts.StateIn(target).DefinedPs1 & ~fprState.DefinedPs1;
+                    (uint Missing, uint PackedInputs) MissingPs1(string target)
+                    {
+                        var next = knownSingleFacts.StateIn(target);
+                        var missing = savedPs1 & next.DefinedPs1 & ~fprState.DefinedPs1;
+                        var packed = missing & next.WidePs1 & ~(fprState.DefinedPs0 | scalarInputs) & (VolatileFprs & ~1u);
+                        if (packed != 0 && pairedEdgeLiveness.In.TryGetValue(target, out var live))
+                        {
+                            for (var bit = 1; bit <= 13; ++bit)
+                                if (!live.Contains(FprRegisterName(bit))) packed &= ~(1u << bit);
+                        }
+                        return (missing, packed);
+                    }
                     switch (term)
                     {
                         case IrUndefined undef:
@@ -1445,7 +1470,7 @@ public sealed partial class CxxLinearCodeGenerator
         IReadOnlyDictionary<string, HashSet<string>> pairedOut,
         IReadOnlyDictionary<string, HashSet<string>> pairedIn,
         IReadOnlyDictionary<string, HashSet<string>>? liveIn,
-        uint missingPs1)
+        (uint Missing, uint PackedInputs) missingPs1)
     {
         // The edge's own register writes (normalization) and its target are what the dirty-register
         // dataflow needs; every emitted CFG edge goes through here.
@@ -1454,7 +1479,7 @@ public sealed partial class CxxLinearCodeGenerator
         pairedIn.TryGetValue(toLabel, out var toSet);
 
         // before the conversions below, those can drop the lane.
-        EmitPs1OnEdge(sb, pad, missingPs1, fromSet);
+        EmitPs1OnEdge(sb, pad, missingPs1.Missing, missingPs1.PackedInputs, fromSet);
 
         fromSet ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         toSet ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);

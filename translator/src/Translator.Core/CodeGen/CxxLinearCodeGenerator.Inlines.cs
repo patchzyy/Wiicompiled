@@ -180,6 +180,16 @@ public sealed partial class CxxLinearCodeGenerator
             return ToScalarFloatExpression(call.Arguments[index], types, localPaired);
         }
 
+        if (target == "PPC_PsSetResultFlags" && call.Arguments is [var laneIndex, var resultValue] &&
+            HasSeparatePs1(resultValue) && !IsPairedFloatValue(resultValue, localPaired))
+        {
+            var resultLane = laneIndex.Constant == 1
+                ? $"PpcExtendedPs1{{{Ps1Name(KnownSingleFprBit(resultValue.RegisterName))}}}.Value()"
+                : WrapForScalar(1);
+            sb.AppendLine($"{pad}PPC_SetResultFlags(1, {resultLane});");
+            return true;
+        }
+
         var guardedKnown = target.StartsWith("PPC_PsqLKnownGuarded_", StringComparison.OrdinalIgnoreCase) ||
                            target.StartsWith("PPC_PsqStKnownGuarded_", StringComparison.OrdinalIgnoreCase);
         var knownPrefix = target.StartsWith("PPC_PsqLKnownGuarded_", StringComparison.OrdinalIgnoreCase)
@@ -512,10 +522,18 @@ public sealed partial class CxxLinearCodeGenerator
                     // An empty destination selects the CR field in argument zero.
                     var lane = target.EndsWith("1", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
                     var laneHelper = lane == 0 ? "PpcGetPs0Inline" : "PpcGetPs1Inline";
-                    var left = WrapForPaired(1);
-                    var right = WrapForPaired(2);
+                    string CompareLane(int index)
+                    {
+                        var arg = call.Arguments[index];
+                        if (lane == 0 && (_ps1Before.Local & FprBit(arg.RegisterName)) != 0 &&
+                            !IsPairedFloatValue(arg, localPaired))
+                            return WrapForScalar(index);
+                        if (lane == 1 && HasSeparatePs1(arg) && !IsPairedFloatValue(arg, localPaired))
+                            return $"PpcExtendedPs1{{{Ps1Name(KnownSingleFprBit(arg.RegisterName))}}}.Value()";
+                        return $"PpcWidenLaneInline({laneHelper}({WrapForPaired(index)}))";
+                    }
                     EmitFloatCompare(sb, pad, $"static_cast<uint32_t>({GetArg(0)}) & 7u",
-                        $"PpcWidenLaneInline({laneHelper}({left}))", $"PpcWidenLaneInline({laneHelper}({right}))", dest);
+                        CompareLane(1), CompareLane(2), dest);
                     return true;
                 }
 

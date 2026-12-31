@@ -38,7 +38,7 @@ internal static class JumpTableDetector
             return false;
         }
 
-        var loadIndex = FindPreviousLoad(ordered, mtctrIndex, ctrOperand.Number);
+        var loadIndex = FindDispatchLoad(ordered, mtctrIndex, ctrOperand.Number, out var relative, out var shift);
         if (loadIndex < 0)
         {
             return false;
@@ -46,12 +46,8 @@ internal static class JumpTableDetector
 
         var load = ordered[loadIndex];
         var stride = load.Mnemonic switch { "lbzx" => 1, "lhzx" or "lhax" => 2, "lwzx" => 4, _ => 0 };
-        if (stride == 0 || !TryResolveTable(ordered, loadIndex, image, out var tableBase, out var indexReg, out var setupIndex))
-            return false;
-
-        var baseReg = (PpcRegisterOperand)load.Operands[1];
-        if (!TryResolveOffset(ordered, loadIndex, mtctrIndex, ctrOperand.Number, baseReg.Number, out var relative, out var shift) ||
-            (stride < 4 && !relative))
+        if (stride == 0 || (stride < 4 && !relative) ||
+            !TryResolveTable(ordered, loadIndex, image, out var tableBase, out var indexReg, out var setupIndex))
             return false;
 
         // some switches remap selectors through a compact table before indexing the word table
@@ -162,31 +158,54 @@ internal static class JumpTableDetector
         return true;
     }
 
-    private static bool TryResolveOffset(IReadOnlyList<PpcInstruction> ordered, int load, int mtctr,
-        int register, int tableBase, out bool relative, out int shift)
+    private static int FindDispatchLoad(IReadOnlyList<PpcInstruction> ordered, int mtctr,
+        int register, out bool relative, out int shift)
     {
         relative = false;
         shift = 0;
-        for (var i = load + 1; i < mtctr; i++)
+        var index = FindDefinition(mtctr, register);
+        if (index < 0 || ordered[index].Mnemonic != "add")
+            return index;
+
+        // the sum can overwrite either input or use a separate register
+        if (ordered[index].Operands is not [_, PpcRegisterOperand left, PpcRegisterOperand right] ||
+            left.Number == right.Number)
+            return -1;
+
+        relative = true;
+        index = FindDefinition(index, left.Number, right.Number);
+        if (index < 0)
+            return -1;
+
+        var scaledRegister = -1;
+        if (ordered[index].Mnemonic == "rlwinm" &&
+            ordered[index].Operands is [PpcRegisterOperand dest, PpcRegisterOperand src, PpcImmediateOperand { Value: 2 },
+                PpcImmediateOperand { Value: 0 }, PpcImmediateOperand { Value: 29 }] && dest.Number == src.Number)
         {
-            var ins = ordered[i];
-            if (DefinesGpr(ins, tableBase))
-                return false;
-            if (!DefinesGpr(ins, register))
-                continue;
-            if (!relative && ins.Mnemonic == "add" &&
-                ins.Operands is [_, PpcRegisterOperand left, PpcRegisterOperand right] &&
-                ((left.Number == register && right.Number == tableBase) ||
-                 (right.Number == register && left.Number == tableBase)))
-                relative = true;
-            else if (!relative && shift == 0 && ins.Mnemonic == "rlwinm" &&
-                     ins.Operands is [_, PpcRegisterOperand src, PpcImmediateOperand { Value: 2 },
-                         PpcImmediateOperand { Value: 0 }, PpcImmediateOperand { Value: 29 }] && src.Number == register)
-                shift = 2;
-            else
-                return false;
+            scaledRegister = dest.Number;
+            shift = 2;
+            index = FindDefinition(index, left.Number, right.Number);
         }
-        return relative || shift == 0;
+
+        if (index < 0 || ordered[index].Operands is not [PpcRegisterOperand offset, PpcRegisterOperand table, _] ||
+            (scaledRegister >= 0 && scaledRegister != offset.Number))
+            return -1;
+
+        return (offset.Number == left.Number && table.Number == right.Number) ||
+               (offset.Number == right.Number && table.Number == left.Number) ? index : -1;
+
+        int FindDefinition(int before, int first, int? second = null)
+        {
+            for (var i = before - 1; i >= 0 && mtctr - i <= MaxBacktrackInstructions; i--)
+            {
+                var ins = ordered[i];
+                if (!HasLocalFallthrough(ins, ordered[i + 1]))
+                    break;
+                if (DefinesGpr(ins, first) || (second.HasValue && DefinesGpr(ins, second.Value)))
+                    return i;
+            }
+            return -1;
+        }
     }
 
     private static int FindIndexLoad(IReadOnlyList<PpcInstruction> ordered, int load, int tracked)
@@ -233,20 +252,6 @@ internal static class JumpTableDetector
     private static bool HasLocalFallthrough(PpcInstruction ins, PpcInstruction next) =>
         ins.EndAddress == next.Address && !ins.IsCall && !ins.IsUnconditionalBranch &&
         (!ins.IsReturn || ins.IsConditionalBranch);
-
-    private static int FindPreviousLoad(IReadOnlyList<PpcInstruction> ordered, int startIndex, int register)
-    {
-        for (var i = startIndex - 1; i >= 0 && startIndex - i <= MaxBacktrackInstructions; i--)
-        {
-            var ins = ordered[i];
-            if (!HasLocalFallthrough(ins, ordered[i + 1]))
-                break;
-            if (ins.Mnemonic is ("lwzx" or "lwz" or "lbzx" or "lhzx" or "lhax") &&
-                ins.Operands.Count > 0 && ins.Operands[0] is PpcRegisterOperand dest && dest.Number == register)
-                return i;
-        }
-        return -1;
-    }
 
     private static int PreviousDefinition(IReadOnlyList<PpcInstruction> ordered, int startIndex, int register)
     {
@@ -584,7 +589,7 @@ internal static class JumpTableDetector
     {
         if (ins.Mnemonic == "nop")
             return false;
-        if (ins.Mnemonic is "rlwinm" or "rlwinm." or "andi." or "lbzx" or "lhzx" or
+        if (ins.Mnemonic is "rlwinm" or "rlwinm." or "andi." or "lbzx" or "lhzx" or "lhax" or "lwzx" or
             "lis" or "addi" or "ori" or "lwz" or "mflr" or "add")
             return ins.Operands.Count > 0 && ins.Operands[0] is PpcRegisterOperand target && target.Number == register;
 
