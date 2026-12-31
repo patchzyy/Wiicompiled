@@ -1900,7 +1900,7 @@ int RuntimeMain(int argc, char** argv) {
         // Shutdown fiber system
         OsHostCall::Shutdown();
         Fiber::GuestFiberManager::Shutdown();
-        WindowPlacementPersistence::Flush(true);
+        FlushPendingSettings();
         Wiimote::Shutdown();
         SteamInputLayout::Release();
         GxWorker::Stop();
@@ -1923,7 +1923,7 @@ int RuntimeMain(int argc, char** argv) {
         SetRuntimeExitCodeImpl(1);
         OsHostCall::Shutdown();
         Fiber::GuestFiberManager::Shutdown();
-        WindowPlacementPersistence::Flush(true);
+        FlushPendingSettings();
         Wiimote::Shutdown();
         GxWorker::Stop();
         aurora_shutdown();
@@ -1939,7 +1939,7 @@ int RuntimeMain(int argc, char** argv) {
         SetRuntimeExitCodeImpl(1);
         OsHostCall::Shutdown();
         Fiber::GuestFiberManager::Shutdown();
-        WindowPlacementPersistence::Flush(true);
+        FlushPendingSettings();
         Wiimote::Shutdown();
         GxWorker::Stop();
         aurora_shutdown();

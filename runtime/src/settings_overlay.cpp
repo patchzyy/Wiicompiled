@@ -85,6 +85,7 @@ bool g_rumbleEnabled = RuntimeConfigFile::RumbleEnabled(true);
 int g_controllerPort = 0;
 float g_resolutionScale = RuntimeConfigFile::ResolutionMultiplier(1.0f);
 int g_audioVolumePercent = static_cast<int>(std::lround(RuntimeConfigFile::AudioVolume(1.0f) * 100.0f));
+bool g_editingMasterVolume = false;
 bool g_audioMuted = RuntimeConfigFile::AudioMuted(false);
 int32_t g_muteHotkey = RuntimeConfigFile::MuteHotkey(SDL_SCANCODE_BACKSLASH);
 bool g_audioMixWorker = RuntimeConfigFile::AudioMixWorkerEnabled(true);
@@ -1026,8 +1027,10 @@ void DrawAudioSettings() {
     if (ImGui::SliderInt("Master", &g_audioVolumePercent, 0, 100, "%d%%")) {
         const float volume = static_cast<float>(g_audioVolumePercent) / 100.0f;
         AudioBackend::Instance().SetMasterVolume(volume);
-        RuntimeConfigFile::SetAudioVolume(volume);
+        RuntimeConfigFile::Mutable().audioVolume = volume;
+        MasterVolumeSave().Set(volume);
     }
+    g_editingMasterVolume = ImGui::IsItemActive();
     if (g_gameHooks.drawVolumeSettings) {
         g_gameHooks.drawVolumeSettings();
     }
@@ -2054,6 +2057,7 @@ void Draw() noexcept {
     PersistDisplayModeIfChanged();
     UpdateCursorAutoHide();
     UpdateBootShaderState();
+    g_editingMasterVolume = false;
     float menuHeight = 0.0f;
     if (g_topBarVisible || g_exitPromptOpen || g_restartPromptOpen || controller_mapping_wizard::IsActive() ||
         ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
@@ -2073,6 +2077,8 @@ void Draw() noexcept {
         ImGui::PopFont();
         ImGui::GetStyle() = originalStyle;
     }
+    // a closed popup also finishes the edit, even if the slider missed the mouse release
+    if (!g_editingMasterVolume) MasterVolumeSave().Flush();
     if (!StartupScreenVisible()) {
         DrawShaderCompilationStatus(menuHeight);
     }

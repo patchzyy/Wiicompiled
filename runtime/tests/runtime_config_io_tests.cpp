@@ -1,4 +1,5 @@
 #include "runtime_config.h"
+#include "volume_persistence.h"
 
 #include <iostream>
 #include <iterator>
@@ -65,6 +66,36 @@ int main() {
         config = toml::parse_str(Read(path));
         Require(config.at("controller").at("wii_accel_offsets").at("x").as_floating() == 0.5,
                 "new nested setting was lost");
+
+        // the frame thread must be able to finish an edit while another save owns the file
+        VolumePersistence volume(path);
+        std::promise<void> blocked, release;
+        auto blocker = std::async(std::launch::async, [&] {
+            std::lock_guard lock(RuntimeConfigFile::ConfigWriteMutex());
+            blocked.set_value();
+            return release.get_future().wait_for(std::chrono::seconds(5));
+        });
+        blocked.get_future().wait();
+        volume.Set(0.25f);
+        volume.Flush();
+        for (int i = 0; i <= 100; ++i) {
+            volume.Set(i / 100.0f);
+            volume.Flush();
+        }
+        volume.Set(0.75f);
+        release.set_value();
+        Require(blocker.get() == std::future_status::ready, "editing volume blocked on the config writer");
+        volume.Flush(true);
+        config = toml::parse_str(Read(path));
+        Require(config.at("audio").at("volume").as_floating() == 0.75 &&
+                config.at("controller").at("wii_accel_offsets").at("x").as_floating() == 0.5,
+                "volume at shutdown or an unrelated setting was lost");
+        {
+            VolumePersistence closing(path);
+            closing.Set(0.5f);
+        }
+        Require(toml::parse_str(Read(path)).at("audio").at("volume").as_floating() == 0.5,
+                "exiting mid-drag lost the volume");
 
         std::vector<std::thread> writers;
         std::atomic<unsigned> successes{0};

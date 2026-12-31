@@ -920,14 +920,6 @@ inline bool SetMuteHotkey(int32_t value) {
     return WriteSetting("audio", "mute_key", std::to_string(value));
 }
 
-inline bool SetAudioVolume(float value) {
-    value = std::clamp(value, 0.0f, 1.0f);
-    Mutable().audioVolume = value;
-    std::ostringstream formatted;
-    formatted << value;
-    return WriteSetting("audio", "volume", formatted.str());
-}
-
 inline bool SetMusicVolume(float value) {
     value = std::clamp(value, 0.0f, 1.0f);
     Mutable().audioMusicVolume = value;

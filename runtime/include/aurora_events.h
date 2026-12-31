@@ -5,6 +5,7 @@
 #include "steam_input_layout.h"
 #include "wiimote_host.h"
 #include "runtime_config.h"
+#include "volume_persistence.h"
 #include "gx_worker.h"
 #include "nand_commit.h"
 #include "perf_stats.h"
@@ -58,6 +59,11 @@ inline void Flush(bool force = false) {
 }
 } // namespace WindowPlacementPersistence
 
+inline void FlushPendingSettings() {
+    MasterVolumeSave().Flush(true);
+    WindowPlacementPersistence::Flush(true);
+}
+
 // The close event can be consumed while execution is inside a guest fiber
 // (for example, OSSleepThread).  Running normal C++/CRT shutdown from that
 // fiber re-enters runtime teardown and can fault while the fiber machinery is
@@ -68,7 +74,7 @@ inline void Flush(bool force = false) {
 inline void PrepareForAuroraWindowClose() noexcept {
     settings_overlay::ReleaseControllers();
     SteamInputLayout::Release();
-    WindowPlacementPersistence::Flush(true);
+    FlushPendingSettings();
     PerfStats::FlushTrace();
     // a parked nand call can still be copying or publishing its file.
     OsHostCall::Shutdown();
