@@ -169,6 +169,43 @@ public sealed class TranslateRecursiveRuntimeConfigTests
     }
 
     [Fact]
+    public void SwitchCasesStayInsideTheLoopThatOwnsThem()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"translator-switch-loop-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(root, "Assets"));
+        try
+        {
+            const uint entry = 0x80001000u;
+            File.WriteAllBytes(Path.Combine(root, "Assets", "main.dol"), SyntheticDolFactory.CreateBytes(entry,
+                sections:
+                [
+                    SyntheticDolFactory.Text(0, entry,
+                        0x3C208001u, 0x3C408000u, 0x3DA08000u, // lis r1, r2 and r13
+                        0x48000035u, 0x4E800020u), // bl 0x80001040; blr
+                    SyntheticDolFactory.Text(1, entry + 0x40,
+                        0x9421FFF0u, 0x3FE08000u, // stwu r1,-16(r1); lis r31,0x8000
+                        0x80030000u, 0x28000001u, 0x41810020u, // lwz r0,0(r3); cmplwi r0,1; bgt 0x80001070
+                        0x389F2000u, 0x5400103Au, 0x7C84002Eu, // addi r4,r31,0x2000; slwi r0,r0,2; lwzx r4,r4,r0
+                        0x7C8903A6u, 0x4E800420u, // mtctr r4; bctr
+                        0x90050000u, 0x4BFFFFDCu, // stw r0,0(r5); b 0x80001048
+                        0x38210010u, 0x4E800020u), // addi r1,r1,16; blr
+                    SyntheticDolFactory.Data(0, 0x80002000u, 0x80, 0x00, 0x10, 0x68, 0x80, 0x00, 0x10, 0x70)
+                ]));
+            var run = InvokeCliProcess(root, "translate-recursive", $"0x{entry:X8}", "--project",
+                WriteProject(root, entry), "--outdir", "out", "--output-metadata", "metadata.json");
+            Assert.True(run.ExitCode == 0, run.Output + run.Error);
+            Assert.False(File.Exists(Path.Combine(root, "out", "func_80001068.cpp")));
+            Assert.False(File.Exists(Path.Combine(root, "out", "func_80001048.cpp")));
+            Assert.Contains("goto loc_80001068;",
+                File.ReadAllText(Path.Combine(root, "out", "func_80001040.cpp")), StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void FunctionsThatNeedTheContextKeepTheOrdinaryCall()
     {
         var root = Path.Combine(Path.GetTempPath(), $"translator-context-call-{Guid.NewGuid():N}");

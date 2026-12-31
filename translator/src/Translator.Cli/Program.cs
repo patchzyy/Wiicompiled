@@ -665,8 +665,8 @@ int RunTranslateRecursive(string? firstCommandArgument)
         // on a decode or lift failure they are skipped with a count instead of
         // failing the run: unlike a walked call target, nothing proves the map
         // entry is really code, and one noisy line must not block a release.
-        var speculativeSeeds = new Queue<uint>(knownStarts);
         var speculativeSkips = new List<(uint Address, string Reason)>();
+        var switchCases = 0;
 
         var count = 0;
         var totals = new List<TranslationMetrics>();
@@ -741,24 +741,19 @@ int RunTranslateRecursive(string? firstCommandArgument)
         // isn't proven code; treat failures as soft, not fatal.
         void ProcessSpeculativeSeeds()
         {
-            while (speculativeSeeds.Count > 0)
+            // starts that set up a frame go first, so the owner of a switch is known before its cases
+            foreach (var seeds in knownStarts.ToLookup(address => !SetsUpFrame(address)).OrderBy(static group => group.Key))
             {
-                var batch = new List<(uint Address, int Depth, string Name)>(speculativeSeeds.Count);
-                var candidates = QueueBatch.Dequeue(
-                    speculativeSeeds,
-                    speculativeSeeds.Count,
-                    address => translated.Contains(address) || !visited.Add(address));
-                foreach (var address in candidates)
-                {
-                    batch.Add((address, 0, ResolveFunctionName(address, preferred: null, $"func_{address:X8}")));
-                }
-
+                var batch = seeds
+                    .Where(address => !translated.Contains(address) && visited.Add(address))
+                    .Select(address => (address, 0, ResolveFunctionName(address, preferred: null, $"func_{address:X8}")))
+                    .ToList();
                 if (batch.Count == 0)
                 {
                     continue;
                 }
 
-                TranslateBatch(batch, speculative: true);
+                TranslateBatch(batch, speculative: true, dropSwitchCases: seeds.Key);
                 ProcessQueue(speculative: true);
             }
         }
@@ -785,7 +780,8 @@ int RunTranslateRecursive(string? firstCommandArgument)
         // call target that will not decode is a translator bug and stops the run,
         // while an address the configured map claims - directly, or through the calls
         // decoded out of one - is dropped with a counted warning.
-        void TranslateBatch(List<(uint Address, int Depth, string Name)> batch, bool speculative = false)
+        void TranslateBatch(
+            List<(uint Address, int Depth, string Name)> batch, bool speculative = false, bool dropSwitchCases = false)
         {
             var metrics = new TranslationMetrics?[batch.Count];
             var entryPoints = new uint[batch.Count];
@@ -794,6 +790,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
             var summaries = new GqrFunctionSummary[batch.Count];
             var functionEnds = new uint[batch.Count];
             var flowCoverage = new uint[batch.Count][];
+            var backwardExits = new uint[batch.Count][];
 
             // Everything kept from a decode is derived in the decode's own pass, so the full
             // result is never retained; the few results a newly revealed boundary invalidates
@@ -815,9 +812,30 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 canonicalIrStore.Put(batch[i].Address, result.Ssa.Function);
                 functionEnds[i] = GetFunctionInstructionEnd(result);
                 flowCoverage[i] = CoalesceInstructionRanges(result);
+                backwardExits[i] = result.Instructions.Where(static ins => !ins.IsCall)
+                    .SelectMany(static ins => ins.BranchTargets).Where(target => target < result.EntryPoint).ToArray();
             }
 
             IndexedParallel.For(batch.Count, parallelOptions, i => Decode(i, findSwallowedSiblings: true));
+
+            if (dropSwitchCases)
+            {
+                // a case that jumps back into the function holding its switch would split that function there
+                var targeted = discoveryTargets.Where(static targets => targets is not null).SelectMany(static targets => targets).ToHashSet();
+                var owners = translatedFlowCoverage.Values.Concat(flowCoverage.Where(static ranges => ranges is not null)).ToArray();
+                var cases = Enumerable.Range(0, batch.Count).Where(i => metrics[i] is not null && !targeted.Contains(batch[i].Address))
+                    .Where(i => backwardExits[i].Any(target => !knownBaseFunctionEntryPoints.Contains(target) &&
+                        owners.Any(ranges => CoversInstruction(ranges, target) && CoversInstruction(ranges, batch[i].Address))))
+                    .ToArray();
+                foreach (var i in cases)
+                {
+                    metrics[i] = null;
+                    canonicalIrStore.Remove(batch[i].Address);
+                    knownBaseFunctionEntryPoints.Remove(batch[i].Address);
+                    visited.Remove(batch[i].Address);
+                }
+                switchCases += cases.Length;
+            }
 
             // Re-run only translations that swallowed a newly revealed sibling entry, or direct
             // branches could bypass a mod overlay registered there. The dedup filter keeps first sighting.
@@ -843,6 +861,13 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 if (metrics[i] is not { } functionMetrics) continue;
                 CommitResult(batch[i], functionMetrics, discoveryTargets[i], summaries[i], functionEnds[i], flowCoverage[i]);
             }
+        }
+
+        static bool CoversInstruction(uint[] coverage, uint address)
+        {
+            var index = Array.BinarySearch(coverage, address);
+            // even slots start a range, odd ones end it
+            return index >= 0 ? (index & 1) == 0 : (~index & 1) == 1;
         }
 
         // True when an instruction of the coalesced [start, end) coverage, other than the
@@ -971,7 +996,8 @@ int RunTranslateRecursive(string? firstCommandArgument)
         ProcessSpeculativeSeeds();
         Console.WriteLine(
             $"[translator] Function starts: {walkReachable:N0} reached by the call-graph walk, " +
-            $"{count - walkReachable:N0} added from the map and code pointers.");
+            $"{count - walkReachable:N0} added from the map and code pointers, " +
+            $"{switchCases:N0} switch case(s) left in their function.");
         if (speculativeSkips.Count != 0)
         {
             foreach (var (address, reason) in speculativeSkips.OrderBy(static skip => skip.Address).Take(20))
@@ -3973,6 +3999,8 @@ bool LooksLikeFunctionStart(uint address)
 
     return true;
 }
+
+bool SetsUpFrame(uint address) => ReadCode(address) is { } word && ((word & 0xFFFF8000) == 0x94218000 || word == 0x7C0802A6);
 
 bool FollowsFunctionEnd(uint address)
 {
