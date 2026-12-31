@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <vector>
 
-// where a texture copy lands in guest memory. rows of tiles are packed unless the copy has a stride.
+// where a copy lands in guest memory. rows are packed unless the copy has a stride.
 struct EfbCopyRange {
     uint32_t span = 0;
     uint32_t stride = 0;
@@ -25,11 +25,13 @@ struct EfbCopyRange {
     bool operator==(const EfbCopyRange&) const = default;
 };
 
-// Texture copies stay on the GPU. Their guest pages are held back, so the first time the game reads one the
+// Copies stay on the GPU. Their guest pages are held back, so the first time the game reads one the
 // copy is fetched and written to memory. All of this belongs to the thread that records GX commands.
 namespace GxCopyReadback {
-// a copy to addr was just recorded.
-void Defer(uint32_t addr, const EfbCopyRange& range);
+enum class Source { Texture, Display };
+
+// register display copies before submission so an older image can still be fetched
+void Defer(uint32_t addr, const EfbCopyRange& range, Source source = Source::Texture);
 
 // the game flushed or invalidated a range. returns the copies in it that still have the newest contents, by
 // physical address: the cpu wrote nothing there.

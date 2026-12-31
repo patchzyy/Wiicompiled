@@ -8,6 +8,7 @@
 #include "../os/os_interrupt.h"
 
 #include "settings_overlay.h"
+#include <aurora/xfb.hpp>
 
 #include <dolphin/gx.h>
 #include <dolphin/gx/GXAurora.h>
@@ -275,7 +276,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetDispCopyGamma, GX__SetDispCopyGamma, (uint32_t g),
 
 static XfbCopy XfbCopyFrom(uint32_t da, const DispCopyState& copy) {
     XfbCopy xfb{da, (copy.dstWidth & 0x3ff0u) * 2u, copy.srcHeight};
-    if (copy.yScale >= 1.0f) xfb.lines = GXGetNumXfbLines(copy.srcHeight, copy.yScale);
+    xfb.lines = aurora::xfb::num_lines(copy.srcHeight, aurora::xfb::y_scale_to_integer(copy.yScale));
     xfb.antialiased = xfb.stride && xfb.lines && (g_copyRegs[GxCopyRegs::kPixelControl] & 7u) == GX_PF_RGB565_Z16;
     return xfb;
 }
@@ -286,9 +287,21 @@ static void SetDisplayCopyAddress(uint32_t da) {
 }
 
 template <typename Copy>
-static void CopyDisplay(const XfbCopy& xfb, bool clear, Copy copy) {
+static void CopyDisplay(uint32_t da, const DispCopyState& state, bool clear, Copy copy) {
+    const XfbCopy xfb = XfbCopyFrom(da, state);
     const auto present = VI_HLE_SetXfbReady(xfb, clear);
     EnsureAuroraFrameActive();
+    // a YUYV word holds two pixels. the destination pitch can include padding.
+    const uint32_t rowBytes = std::min(((state.srcWidth + 1u) & ~1u) * 2u, xfb.stride);
+    EfbCopyRange range{};
+    if (rowBytes && xfb.lines) {
+        range.span = (xfb.lines - 1u) * xfb.stride + rowBytes;
+        if (rowBytes != xfb.stride) {
+            range.stride = xfb.stride;
+            range.rowBytes = rowBytes;
+        }
+    }
+    if (!GxWorker::OnWorker()) GxCopyReadback::Defer(da & ~31u, range, GxCopyReadback::Source::Display);
     if (GxWorker::ShouldDefer()) {
         // The copy is ordered with draws in Aurora's FIFO; frame end drains it.
         GxWorker::Submit(copy);
@@ -301,7 +314,7 @@ static void CopyDisplay(const XfbCopy& xfb, bool clear, Copy copy) {
 }
 
 extern "C" void GX__CopyDisp(uint32_t da, uint32_t c) {
-    CopyDisplay(XfbCopyFrom(da, g_dispCopyState), c & 1u, [da, c] {
+    CopyDisplay(da, g_dispCopyState, c & 1u, [da, c] {
         SetDisplayCopyAddress(da);
         GXCopyDisp(GuestToHostPtr(da), c & 1u);
     });
@@ -466,11 +479,14 @@ void GxCopyFromRegisters(const GxCopyRegs& regs) {
     const bool clear = (trigger & (1u << 11)) != 0;
     if ((trigger & (1u << 14)) != 0) {
         DispCopyState raw = g_dispCopyState;
-        if (regs.Seen(GxCopyRegs::kSourceSize)) raw.srcHeight = ((regs[GxCopyRegs::kSourceSize] >> 10) & 0x3ffu) + 1u;
+        if (regs.Seen(GxCopyRegs::kSourceSize)) {
+            raw.srcWidth = (regs[GxCopyRegs::kSourceSize] & 0x3ffu) + 1u;
+            raw.srcHeight = ((regs[GxCopyRegs::kSourceSize] >> 10) & 0x3ffu) + 1u;
+        }
         if (regs.Seen(GxCopyRegs::kStride)) raw.dstWidth = (regs[GxCopyRegs::kStride] & 0x3ffu) << 4;
         // the scale is 256 divided by the register. the half keeps it from rounding down.
         if (regs.Seen(GxCopyRegs::kYScale)) raw.yScale = 256.0f / ((regs[GxCopyRegs::kYScale] & 0x1ffu) + 0.5f);
-        CopyDisplay(XfbCopyFrom(dest, raw), clear, [dest, regs, trigger, tex = g_texCopyState, disp = g_dispCopyState] {
+        CopyDisplay(dest, raw, clear, [dest, regs, trigger, tex = g_texCopyState, disp = g_dispCopyState] {
             // a raw copy between these writes and this one may have put the sdk's values back
             for (const uint8_t reg : {GxCopyRegs::kSource, GxCopyRegs::kSourceSize, GxCopyRegs::kStride,
                                       GxCopyRegs::kYScale}) {

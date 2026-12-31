@@ -1,10 +1,11 @@
-// gx_copy_readback.cpp - gives texture copies back to the CPU when the game reads them
+// gx_copy_readback.cpp - gives copies back to the CPU when the game reads them
 #include "gx_copy_readback.h"
 
 #include "gx_internal.h"
 #include "guest_flat_memory.h"
 #include "guest_wait.h"
 
+#include <aurora/xfb.hpp>
 #include <dolphin/gx/GXAurora.h>
 #include <xxhash.h>
 
@@ -34,6 +35,7 @@ struct Page {
 
 struct GuestCopy {
     EfbCopyRange range;
+    GxCopyReadback::Source source;
     uint64_t order = 0;
     std::vector<Page> pages; // while the copy is held
     bool pending = false;    // memory does not have it yet
@@ -197,8 +199,13 @@ void WriteBack(uint32_t firstPage, uint32_t endPage) {
     EnsureAuroraFrameActive();
     GxWorker::Run([&fetches] {
         for (auto& fetch : fetches) {
-            fetch.ok = AuroraReadbackCopyToRam(GuestToHostPtr(Memory::kMem1CachedBase + fetch.start),
-                                               fetch.bytes.data(), static_cast<u32>(fetch.bytes.size()));
+            const auto size = static_cast<u32>(fetch.bytes.size());
+            if (fetch.copy->source == GxCopyReadback::Source::Display) {
+                fetch.ok = AuroraReadbackDisplayToRam(fetch.start, fetch.bytes.data(), size);
+            } else {
+                fetch.ok = AuroraReadbackCopyToRam(GuestToHostPtr(Memory::kMem1CachedBase + fetch.start),
+                                                   fetch.bytes.data(), size);
+            }
         }
     });
     GxWorker::Sync();
@@ -207,7 +214,8 @@ void WriteBack(uint32_t firstPage, uint32_t endPage) {
         if (fetch.ok) {
             Store(fetch);
         } else {
-            RT_LOGF(RT_TAG_GX, "could not read back the texture copy at 0x%08X\n",
+            RT_LOGF(RT_TAG_GX, "could not read back the %s copy at 0x%08X\n",
+                    fetch.copy->source == GxCopyReadback::Source::Display ? "display" : "texture",
                     Memory::kMem1CachedBase + fetch.start);
         }
     }
@@ -229,7 +237,10 @@ void OnHeldAccess(uint32_t addr, bool write) {
         if (state == PageState::Written) continue;
         copy.touched = true;
         const bool inside = copy.range.Overlaps(start, physical, uint64_t{physical} + 1u);
-        if ((write && inside && !copy.cpuReads) || !StillCopy(start, copy, index)) {
+        if (copy.source == GxCopyReadback::Source::Display) {
+            // opening even the padding hides the next pixel load on the same page
+            fetch = true;
+        } else if ((write && inside && !copy.cpuReads) || !StillCopy(start, copy, index)) {
             state = PageState::Written;
         } else if (inside && !write) {
             copy.cpuReads = kReadMemory;
@@ -247,18 +258,36 @@ void OnHeldAccess(uint32_t addr, bool write) {
     // only the game's own thread can wait for the GX worker
     if (fetch && GuestWait::t_runningGuest) WriteBack(page, page + 1);
 }
+// spill the oldest pending image before the renderer reuses its texture
+void ReserveDisplay(uint32_t start) {
+    struct Destination {
+        uint32_t address = UINT32_MAX;
+    };
+    static std::array<Destination, aurora::xfb::MaxCopies> recent;
+    auto slot = aurora::xfb::slot_for(recent, start);
+    if (slot->address != start && slot->address != UINT32_MAX) {
+        auto it = g_copies.find(slot->address);
+        if (it != g_copies.end() && it->second.source == GxCopyReadback::Source::Display) {
+            if (it->second.pending) WriteBack(FirstPage(it->first), EndPage(it->first, it->second.range.span));
+            Erase(it);
+        }
+    }
+    std::rotate(slot, slot + 1, recent.end());
+    recent.back().address = start;
+}
 } // namespace
 
 namespace GxCopyReadback {
-void Defer(uint32_t addr, const EfbCopyRange& range) {
+void Defer(uint32_t addr, const EfbCopyRange& range, Source source) {
     const uint32_t start = CanonicalizeGxMainRamAddress(addr);
-    if (!range.span || start >= Memory::kMem2PhysicalEnd || !GuestToHostPtr(addr, range.span)) return;
     std::lock_guard lock{g_copyMutex};
+    if (source == Source::Display) ReserveDisplay(start);
+    if (!range.span || start >= Memory::kMem2PhysicalEnd || !GuestToHostPtr(addr, range.span)) return;
     Memory::SetHeldAccessHandler(OnHeldAccess);
     for (auto it = g_copies.lower_bound(start); it != g_copies.end() && it->first - start < range.span;) {
         const auto next = std::next(it);
         const bool replaced = it->first == start
-            ? it->second.range != range
+            ? it->second.range != range || it->second.source != source
             : !range.stride && it->first - start + it->second.range.span <= range.span;
         if (replaced) Erase(it);
         it = next;
@@ -267,6 +296,7 @@ void Defer(uint32_t addr, const EfbCopyRange& range) {
     auto& copy = it->second;
     if (added) {
         copy.range = range;
+        copy.source = source;
         CountMegabytes(start, range.span, +1);
         copy.invalidated = start - g_lastInvalidate.start < g_lastInvalidate.size;
     }
@@ -276,7 +306,8 @@ void Defer(uint32_t addr, const EfbCopyRange& range) {
     if (copy.touched && copy.uselessHolds < kUselessHolds) ++copy.uselessHolds;
     // without page traps, holding a copy slows down a whole megabyte. an invalidate says the game means to read it.
     const bool costly = GuestFlat::RequiresCheckedAccess() || copy.uselessHolds == kUselessHolds;
-    if (costly && !copy.invalidated) {
+    // a game can read the displayed XFB directly without invalidating it first
+    if (source == Source::Texture && costly && !copy.invalidated) {
         Release(start, copy);
         copy.pending = true;
         return;
@@ -309,7 +340,7 @@ std::vector<uint32_t> CacheOp(uint32_t addr, uint32_t size, bool invalidate) {
         const auto range = std::views::iota(from, to);
         const auto all = std::views::iota(0u, static_cast<uint32_t>(copy.pages.size()));
         if (std::ranges::all_of(range, clean)) {
-            untouched.push_back(copyStart);
+            if (copy.source == Source::Texture) untouched.push_back(copyStart);
         } else if (GuestWait::t_runningGuest && std::ranges::any_of(all, clean)) {
             // the game wrote over a part of the copy and wants the gpu to see both
             WriteBack(first, first + static_cast<uint32_t>(copy.pages.size()));

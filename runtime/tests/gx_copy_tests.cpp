@@ -48,7 +48,7 @@ GxDisplayListState g_dlRecordState{};
 
 namespace {
 constexpr uint32_t kGuestBase = 0x80001000;
-std::array<uint8_t, 4 * 4096> g_guestBytes{};
+std::array<uint8_t, 10 * 4096> g_guestBytes{};
 std::set<uint32_t> g_heldPages;
 Memory::HeldAccessHandler g_heldHandler = nullptr;
 std::atomic<uint32_t> g_drawDoneCallbacks{0};
@@ -101,6 +101,11 @@ void OS_HLE_RestoreInterruptMirror(bool enabled) noexcept { g_interrupts = enabl
 extern "C" GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size) {
     ++g_downloads;
     std::memset(dest, 0x50 + static_cast<int>((static_cast<const uint8_t*>(copy) - g_guestBytes.data()) >> 8), size);
+    return GX_TRUE;
+}
+extern "C" GXBool AuroraReadbackDisplayToRam(u32 address, void* dest, u32 size) {
+    ++g_downloads;
+    std::memset(dest, 0x80 + (address >> 12), size);
     return GX_TRUE;
 }
 XfbPresent VI_HLE_SetXfbReady(const XfbCopy& copy, bool) {
@@ -386,6 +391,53 @@ TEST_P(GxCopyTest, CopyReachesMemoryOnceTheGameReadsIt) {
     Copy(kGuestBase, GX_FALSE);
     EXPECT_EQ(Read(kGuestBase + 0x40000000), 0x50) << "the uncached view missed the copy";
     EXPECT_EQ(g_downloads, 2u);
+}
+
+TEST_P(GxCopyTest, DirectLoadsFetchTheRequestedDisplayBufferWithoutAnInvalidate) {
+    constexpr uint32_t other = kGuestBase + 8192;
+    GX__SetDispCopySrc(0, 0, 640, 4);
+    GX__SetDispCopyDst(640, 4);
+    GX__SetDispCopyYScale(1.0f);
+    for (int i = 0; i < 10; ++i) {
+        GX__CopyDisp(kGuestBase, GX_FALSE);
+        GX__CopyDisp(other, GX_FALSE);
+    }
+    Drain();
+    EXPECT_EQ(g_downloads, 0u);
+    EXPECT_EQ(Read(kGuestBase | 0x40000000u), 0x81);
+    EXPECT_EQ(Read(kGuestBase + 4 * 1280 - 1), 0x81);
+    EXPECT_EQ(Read(kGuestBase + 4 * 1280), 0);
+    EXPECT_EQ(g_downloads, 1u);
+    EXPECT_EQ(Read(other), 0x83);
+    EXPECT_EQ(g_downloads, 2u);
+}
+
+TEST_P(GxCopyTest, DisplayCopiesPreserveRowPadding) {
+    GX__SetDispCopySrc(0, 0, 16, 4);
+    GX__SetDispCopyDst(32, 4);
+    GX__SetDispCopyYScale(1.0f);
+    GX__CopyDisp(kGuestBase, GX_FALSE);
+    EXPECT_EQ(Read(kGuestBase + 32), 0);
+    EXPECT_EQ(Read(kGuestBase), 0x81);
+    for (uint32_t row = 0; row < 4; ++row) {
+        EXPECT_EQ(g_guestBytes[row * 64 + 31], 0x81);
+        EXPECT_EQ(g_guestBytes[row * 64 + 32], 0);
+    }
+}
+
+TEST_P(GxCopyTest, DisplayBufferIsWrittenBackBeforeItsTextureIsRecycled) {
+    GX__SetDispCopySrc(0, 0, 16, 8);
+    GX__SetDispCopyDst(16, 6);
+    EXPECT_EQ(GX__SetDispCopyYScale(0.75f), 6u);
+    for (uint32_t i = 0; i < 8; ++i) GX__CopyDisp(kGuestBase + i * 4096, GX_FALSE);
+    GX__CopyDisp(kGuestBase, GX_FALSE);
+    EXPECT_EQ(g_downloads, 0u);
+    GX__CopyDisp(kGuestBase + 8 * 4096, GX_FALSE);
+    EXPECT_EQ(g_downloads, 1u);
+    EXPECT_EQ(g_guestBytes[4096 + 6 * 32 - 1], 0x82);
+    EXPECT_EQ(g_guestBytes[4096 + 6 * 32], 0);
+    EXPECT_EQ(Read(kGuestBase), 0x81);
+    EXPECT_EQ(Read(kGuestBase + 8 * 4096), 0x89);
 }
 
 TEST_P(GxCopyTest, EveryCopyFormatReachesMemory) {
@@ -1156,6 +1208,14 @@ void StartRawCopy(uint32_t address, const RawCopy& copy) {
     EXPECT_FALSE(regs.Load(0x4e000100u));
     EXPECT_TRUE(regs.Load(0x52000000u | copy.trigger));
     GxCopyFromRegisters(regs);
+}
+
+TEST_P(GxCopyTest, RawDisplayReadbackUsesTheRegisterWidthAndPitch) {
+    GX__SetDispCopySrc(0, 0, 640, 480);
+    StartRawCopy(kGuestBase, {0, 0, 16, 4, 64, kRawDisplay});
+    EXPECT_EQ(Read(kGuestBase + 3 * 64 + 31), 0x81);
+    EXPECT_EQ(g_guestBytes[32], 0);
+    EXPECT_EQ(g_guestBytes[3 * 64 + 32], 0);
 }
 
 TEST_P(GxCopyTest, DisplayCopiesTellTheirPlaceInTheFrameBuffer) {
