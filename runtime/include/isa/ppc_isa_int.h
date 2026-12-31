@@ -26,8 +26,9 @@ extern "C" void PPC_WriteSpr(uint32_t spr, uint32_t value);
 // the segment register is the top four bits of an address
 extern "C" uint32_t PPC_ReadSegment(uint32_t address);
 extern "C" void PPC_WriteSegment(uint32_t address, uint32_t value);
-// where the game's own mapping sends a data address. guest memory is mapped once and never follows
-// it, so this only tells whether the game expects something else.
+extern "C" void PPC_InvalidatePage(uint32_t address);
+extern "C" void PPC_ReturnFromInterrupt();
+// where the game's own mapping sends a data address. the fixed views of both memories never follow it.
 bool PPC_FindMappedAddress(uint32_t address, uint32_t& physical);
 
 // Whole-program GQR invariants (the translator's GQR0 == 0): translated code specializes every

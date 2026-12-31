@@ -3,6 +3,8 @@
 // by abi_bridge.h for generated code, so this TU asks for it directly.
 #include "isa/ppc_isa_cr.h"
 #include "isa/ppc_isa_fpscr.h"
+#include "isa/big_endian.h"
+#include "guest_flat_memory.h"
 #include "memory.h"
 #include "runtime_log.h"
 #include "timebase_contract.h"
@@ -17,6 +19,7 @@
 #include <ctime>
 #include <stdexcept>
 #include <limits>
+#include <utility>
 
 
 extern "C" void PPC_TrapWord(uint32_t trapOptions, uint32_t lhs, uint32_t rhs)
@@ -154,9 +157,21 @@ inline void WarnOnce(std::bitset<N>& warned, uint32_t spr, const char* op)
     RT_LOG(RT_TAG_RUNTIME) << "PPC_" << op << " unhandled SPR " << spr << " (defaulting to 0)" << std::endl;
 }
 
-// the upper half goes last when a block is set up, so both halves are final by then
-void CheckBlockMapping(uint32_t upperSpr)
+// games set the halves of a block in either order, so it only counts once both are in
+void CheckBlockMapping(uint32_t spr)
 {
+    static std::bitset<2048> written;
+    const uint32_t upperSpr = spr & ~1u;
+    if (spr == upperSpr && (g_sprShadow[spr] & 3u) == 0)
+    {
+        written.reset(upperSpr);
+        written.reset(upperSpr + 1u);
+        return;
+    }
+    written.set(spr);
+    if (!written.test(spr ^ 1u)) return;
+    written.reset(upperSpr);
+    written.reset(upperSpr + 1u);
     const uint32_t start = g_sprShadow[upperSpr] & 0xFFFE0000u;
     uint32_t physical = 0;
     if (FindInBlock(upperSpr, start, physical) && ConflictsWithFixedView(start, physical) && !g_warnedSprWrite.test(upperSpr))
@@ -584,8 +599,8 @@ extern "C" void PPC_WriteSpr(uint32_t spr, uint32_t value)
         default:
             if (IsBlockMapping(spr))
             {
-                g_sprShadow[spr] = value;
-                if ((spr & 1u) == 0) CheckBlockMapping(spr);
+                if (std::exchange(g_sprShadow[spr], value) != value) GuestFlat::DropAllGamePages();
+                CheckBlockMapping(spr);
                 return;
             }
             WarnOnce(g_warnedSprWrite, spr, "WriteSpr");
@@ -605,7 +620,12 @@ extern "C" uint32_t PPC_ReadSegment(uint32_t address)
 
 extern "C" void PPC_WriteSegment(uint32_t address, uint32_t value)
 {
-    g_segments[address >> 28] = value;
+    if (std::exchange(g_segments[address >> 28], value) != value) GuestFlat::DropAllGamePages();
+}
+
+extern "C" void PPC_InvalidatePage(uint32_t address)
+{
+    GuestFlat::DropGamePages(address);
 }
 
 bool PPC_FindMappedAddress(uint32_t address, uint32_t& physical)
@@ -629,14 +649,13 @@ bool PPC_FindMappedAddress(uint32_t address, uint32_t& physical)
     {
         const uint32_t bucket = secondary != 0 ? ~hash : hash;
         const uint32_t group = (sdr1 & 0xFFFF0000u) | (((bucket >> 10) & sdr1 & 0x1FFu) << 16) | ((bucket & 0x3FFu) << 6);
-        for (uint32_t entry = group; entry < group + 64u; entry += 8u)
+        // straight from the table, a normal read could end up back here
+        const uint8_t* const entries = GuestFlat::HostPointer(group | 0x80000000u);
+        for (uint32_t entry = 0; entries != nullptr && entry < 64u; entry += 8u)
         {
-            uint32_t found = 0;
-            uint32_t target = 0;
-            if (Memory::TryRead32(entry | 0x80000000u, found) && found == (tag | (secondary << 6)) &&
-                Memory::TryRead32((entry + 4u) | 0x80000000u, target))
+            if (BigEndian::Read32(entries + entry) == (tag | (secondary << 6)))
             {
-                physical = (target & 0xFFFFF000u) | (address & 0xFFFu);
+                physical = (BigEndian::Read32(entries + entry + 4u) & 0xFFFFF000u) | (address & 0xFFFu);
                 return true;
             }
         }

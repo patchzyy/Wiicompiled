@@ -30,7 +30,7 @@ struct FaultCounters {
     uint32_t efb = 0;       // access to a held page
     uint32_t xguard = 0;    // executable-page write trap
     uint32_t unmapped = 0;  // guest touches that landed outside every mapped region
-    uint32_t unmappedRegions = 0;  // distinct 64 KiB blocks committed on demand
+    uint32_t unmappedRegions = 0;  // distinct blocks committed on demand
     uint32_t nullDereferences = 0;  // guest accesses through a NULL pointer (low physical pages)
 };
 
@@ -58,6 +58,13 @@ void Initialize(const std::vector<RegionRequest>& regions);
 // outside every mapped region. This is what the page table and
 // Memory::GetPointer hand out.
 uint8_t* HostPointer(uint32_t guestAddress);
+
+// Guest-view pointer for memory the game maps itself in 4 KiB pages, or nullptr when it doesn't.
+uint8_t* GamePointer(uint32_t address, size_t length);
+// Forgets the pages of that kind that show something else now, for a tlbie of this address.
+void DropGamePages(uint32_t address);
+// The same for every page, after a change that needs no tlbie.
+void DropAllGamePages();
 
 // Memory::HoldPages for the guest view: no access goes through until the pages open again.
 void HoldPages(uint32_t address, size_t length);

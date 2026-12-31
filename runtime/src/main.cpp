@@ -371,7 +371,8 @@ void SetStandardHandles(int, int) {}
 bool InstallTranscriptPipe(int& outReadFd, int& outWriteFd, int targetFd) {
 #if defined(_WIN32)
     int pipeFds[2]{-1, -1};
-    if (_pipe(pipeFds, 8192, _O_BINARY) != 0) {
+    // Spawned helpers must not keep the transcript open; its reader waits for EOF on shutdown.
+    if (_pipe(pipeFds, 8192, _O_BINARY | _O_NOINHERIT) != 0) {
         return false;
     }
 #else
@@ -379,7 +380,6 @@ bool InstallTranscriptPipe(int& outReadFd, int& outWriteFd, int targetFd) {
     if (::pipe(pipeFds) != 0) {
         return false;
     }
-    // Spawned helpers must not keep the transcript open; its reader waits for EOF on shutdown.
     ::fcntl(pipeFds[0], F_SETFD, FD_CLOEXEC);
     ::fcntl(pipeFds[1], F_SETFD, FD_CLOEXEC);
 #endif
@@ -399,6 +399,10 @@ bool InstallTranscriptPipe(int& outReadFd, int& outWriteFd, int targetFd) {
         outWriteFd = -1;
         return false;
     }
+#if defined(_WIN32)
+    // _dup2 makes an inheritable copy of its own
+    ::SetHandleInformation(reinterpret_cast<HANDLE>(_get_osfhandle(targetFd)), HANDLE_FLAG_INHERIT, 0);
+#endif
     return true;
 }
 

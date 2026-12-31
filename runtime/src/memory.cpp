@@ -266,6 +266,16 @@ Region* TryResolveRegion(uint32_t address, size_t length) {
     return nullptr;
 }
 
+// memory the game maps itself. hosts with bigger pages can't show it in one piece, so only within a page there.
+uint8_t* GameMappedPointer(uint32_t address, size_t length) {
+    if (!GuestFlat::RequiresCheckedAccess()) return GuestFlat::GamePointer(address, length);
+    uint32_t physical = 0;
+    if ((address & (GuestFlat::kGuestPageSize - 1u)) + length > GuestFlat::kGuestPageSize ||
+        !PPC_FindMappedAddress(address, physical)) return nullptr;
+    const Region* region = TryResolveRegion(physical, length);
+    return region ? region->storagePtr + (physical - region->config.baseAddress) : nullptr;
+}
+
 Region& ResolveRegion(uint32_t address, size_t length) {
     if (Region* region = TryResolveRegion(address, length)) {
         return *region;
@@ -689,6 +699,12 @@ uint8_t* Memory::GetPointer(uint32_t addr, size_t length) {
     if (auto* ptr = MemoryInline::GetPointerFast(addr, length)) {
         return ptr;
     }
+    if (Region* region = TryResolveRegion(addr, length)) {
+        return region->storagePtr + (addr - region->config.baseAddress);
+    }
+    if (auto* ptr = GameMappedPointer(addr, length)) {
+        return ptr;
+    }
     auto& region = ResolveRegion(addr, length);
     auto offset = static_cast<size_t>(addr - region.config.baseAddress);
     return region.storagePtr + offset;
@@ -701,7 +717,7 @@ bool Memory::Contains(uint32_t addr, size_t length) {
     // Contains is a membership predicate: callers probe arbitrary guest values
     // (e.g. gfx-node slots that may hold floats), so a miss must stay silent
     // rather than take ResolveRegion's crash-dump path.
-    return TryResolveRegion(addr, length) != nullptr;
+    return TryResolveRegion(addr, length) != nullptr || GameMappedPointer(addr, length) != nullptr;
 }
 
 std::vector<Memory::RegionConfig> Memory::DescribeRegions() {

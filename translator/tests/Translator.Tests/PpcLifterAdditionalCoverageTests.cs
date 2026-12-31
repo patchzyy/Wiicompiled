@@ -195,7 +195,9 @@ public class PpcLifterAdditionalCoverageTests
         Assert.Equal("memset_zero_32", Assert.IsType<IrCall>(dcbzLIr[2]).Target);
 
         var rfi = Instruction(0, "rfi");
-        Assert.IsType<IrReturn>(Assert.Single(Assert.Single(lifter.Lift(new[] { rfi })).Ir));
+        var rfiIr = Assert.Single(lifter.Lift(new[] { rfi })).Ir;
+        Assert.Equal("PPC_ReturnFromInterrupt", Assert.IsType<IrCall>(rfiIr[0]).Target);
+        Assert.IsType<IrReturn>(rfiIr[1]);
 
         var lfdu = Instruction(0, "lfdu", new PpcRegisterOperand("f1", 1), new PpcDisplacementOperand(8, "r2", 2));
         var lfduIr = Assert.Single(lifter.Lift(new[] { lfdu })).Ir;
@@ -399,6 +401,8 @@ public class PpcLifterAdditionalCoverageTests
 
         var mtsrin = Instruction(0, "mtsrin", Gpr(16), Gpr(17));
         AssertSegmentCall(mtsrin, "PPC_WriteSegment", "r17", "r16");
+
+        AssertSegmentCall(Instruction(0, "tlbie", Gpr(20)), "PPC_InvalidatePage", "r20");
 
         var mfsr = Instruction(0, "mfsr", Gpr(17), new PpcImmediateOperand(15));
         Assert.Equal("r17", AssertSegmentCall(mfsr, "PPC_ReadSegment", (long)unchecked((int)0xF0000000)).Destination);

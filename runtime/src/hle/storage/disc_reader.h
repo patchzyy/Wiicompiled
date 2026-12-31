@@ -19,7 +19,14 @@ public:
         const char* reader = SDL_getenv("WIICOMPILED_DISC_READER_V1");
         if (!reader || !*reader) return false;
         const char* args[] = {reader, "--read-disc", root, nullptr};
-        process = SDL_CreateProcess(args, true);
+        // it would hold on to our log, which the game waits for when it closes
+        const SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, args);
+        SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDIN_NUMBER, SDL_PROCESS_STDIO_APP);
+        SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP);
+        SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDERR_NUMBER, SDL_PROCESS_STDIO_NULL);
+        process = SDL_CreateProcessWithProperties(props);
+        SDL_DestroyProperties(props);
         if (!process) return false;
         input = SDL_GetProcessInput(process);
         output = SDL_GetProcessOutput(process);

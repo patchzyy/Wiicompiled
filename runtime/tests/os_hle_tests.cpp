@@ -157,6 +157,7 @@ uint32_t Fiber::GuestFiberManager::GetCurrentGuestThread() { return kContext; }
 bool Fiber::GuestFiberManager::HasFiber(uint32_t) { return true; }
 bool Fiber::GuestFiberManager::IsTerminated(uint32_t) { return false; }
 void Fiber::GuestFiberManager::ResumeGuestThread(uint32_t) { std::abort(); }
+void ResumeGuestContext(CpuContext*, uint32_t) {}
 bool VI_HLE_IsAdvancingRetrace() { return false; }
 void VI_HLE_NoteGuestWait() {}
 void VI_HLE_PollRetrace(CpuContext*) {}
@@ -409,6 +410,12 @@ void TestCache(CpuContext& cpu)
     Require(cacheOp == dest && cacheOpSize == 64 && cacheOpInvalidates, "invalidate missed the normalized range");
     DCStoreRange_HLE(dest, 32);
     Require(cacheOpSize == 32 && !cacheOpInvalidates && !dmaBytes, "a store was reported as something else");
+
+    cpu.gpr[3] = kBase;
+    cpu.gpr[4] = 0x8000;
+    guest[0xF8] = 0x0E;
+    DCZeroRange_HLE(&cpu);
+    Require(guest[0xF8] == 0x0E, "zeroing the cache over the system's data reached memory");
 }
 
 void TestPowerCallback(CpuContext& cpu)
@@ -751,6 +758,15 @@ void TestAlarms(CpuContext& cpu)
     PPCMtdec_HLE();
     OS__EnableInterrupts();
     Require(fired.size() == 6 && cpu.gpr[6] == 0, "enabling interrupts lost pending decrementer");
+
+    // some code turns them back on with rfi
+    OS__DisableInterrupts();
+    cpu.srr1 = cpu.msr;
+    PPC_ReturnFromInterrupt();
+    Require(!OS_HLE_InterruptsEnabled(), "rfi turned on interrupts nobody asked for");
+    cpu.srr1 |= 0x8000u;
+    PPC_ReturnFromInterrupt();
+    Require(OS_HLE_InterruptsEnabled() && (cpu.msr & 0x8000u) != 0, "rfi left interrupts off");
 
     ticks = 5;
     Memory::Write64(0x800030d8, uint64_t(-10));

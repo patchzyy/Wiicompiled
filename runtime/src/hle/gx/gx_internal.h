@@ -120,7 +120,6 @@ extern float g_projectionVector[7];
 // GxTextureBindingContract::SamplerState, shared with the binding record so the
 // two field lists cannot drift; only the bookkeeping fields are added here.
 struct TexObjMeta : GxTextureBindingContract::SamplerState {
-    uint32_t userData = 0;
     bool needsUpload = true;
 };
 

@@ -694,8 +694,8 @@ public sealed partial class PpcLifter
 
             case "rfi":
                 // Return From Interrupt: in HLE, treat as return since exception vectors
-                // are typically stubbed. The OS would restore state from context.
-                return new[] { new IrReturn(null) };
+                // are typically stubbed. Games also turn interrupts back on with it.
+                return new IrInstruction[] { new IrCall(string.Empty, "PPC_ReturnFromInterrupt", Array.Empty<IrValue>()), new IrReturn(null) };
 
             case "neg" when operands.Count == 2:
             case "neg." when operands.Count == 2:
@@ -1584,6 +1584,9 @@ public sealed partial class PpcLifter
             case "mtsrin" when operands.Count == 2:
                 return new[] { new IrCall(string.Empty, "PPC_WriteSegment", new[] { IrValue.Register(operands[1]), IrValue.Register(operands[0]) }) };
 
+            case "tlbie" when operands.Count == 1:
+                return new[] { new IrCall(string.Empty, "PPC_InvalidatePage", new[] { IrValue.Register(operands[0]) }) };
+
             case "mfsr" when operands.Count == 2:
                 {
                     var segment = IrValue.Imm(unchecked((int)((uint)ParseImmediate(operands[1]) << 28)));
@@ -2219,7 +2222,7 @@ public sealed partial class PpcLifter
             case "dcba":
             case "xo_758": // dcba - Data Cache Block Allocate
             case "tlbie":
-            case "xo_306": // tlbie - no software TLB in this runtime
+            case "xo_306":
             case "tlbsync":
             case "xo_566": // tlbsync - no software TLB in this runtime
                 // Cache prefetch hint - no-op in HLE

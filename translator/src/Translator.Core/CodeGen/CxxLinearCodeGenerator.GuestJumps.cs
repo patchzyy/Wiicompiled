@@ -61,7 +61,7 @@ public sealed partial class CxxLinearCodeGenerator
         {
             _nativeFprs?.FlushForCall(sb, ResidencyBoundarySync.Full);
             AppendFlush(sb, pad);
-            sb.AppendLine($"{pad}jump_frame.Mark(ctx);");
+            sb.AppendLine($"{pad}jump_frame.{(GuestJumps.Current.SavesContext(save) ? "MarkContext" : "Mark")}(ctx);");
             RecordEmittedDirectCallTarget(save);
             sb.AppendLine($"{pad}InvokeDirectCpu<0x{save:X8}u>(ctx);");
             localPaired["f1"] = false;

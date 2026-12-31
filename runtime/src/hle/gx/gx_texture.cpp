@@ -439,20 +439,9 @@ extern "C" void GX__InitTexObjLODBias(uint32_t oa, float bias) {
 
 PPC_NATIVE_OVERRIDE_VOID(GXInitTexObjLODBias, GX__InitTexObjLODBias, (uint32_t oa, float bias), (oa, bias));
 
+// any value the game likes, not always a pointer. only the game reads it back.
 extern "C" void GX__InitTexObjUserData(uint32_t oa, uint32_t userData) {
-    InitTexObjSplit([=] {
-        std::lock_guard<std::mutex> guard(g_texObjMutex);
-        TexObjMeta& meta = GetTexObjMeta(oa);
-        meta.userData = userData;
-        // Aurora keeps an expanded host-side object, so mirror the pointer when
-        // that representation has already been constructed.
-        if (GXTexObj* obj = TryGetHostTexObj(oa)) {
-            GXInitTexObjUserData(obj, GuestToHostPtr(userData));
-        }
-    }, [=] {
-        // The RVL SDK stores this opaque guest pointer verbatim at GXTexObj + 0x10.
-        WriteGuest32(oa + 0x10, userData, "GXInitTexObjUserData");
-    });
+    WriteGuest32(oa + 0x10, userData, "GXInitTexObjUserData");
 }
 
 PPC_NATIVE_OVERRIDE_VOID(GXInitTexObjUserData, GX__InitTexObjUserData,
@@ -628,7 +617,7 @@ static void LoadTexObjImpl(uint32_t oa, uint32_t tid) {
             cached.minLod != meta.minLod || cached.maxLod != meta.maxLod ||
             cached.lodBias != meta.lodBias || cached.biasClamp != meta.biasClamp ||
             cached.edgeLod != meta.edgeLod || cached.maxAniso != meta.maxAniso ||
-            cached.tlut != meta.tlut || cached.userData != meta.userData) {
+            cached.tlut != meta.tlut) {
             needsInit = true;
         }
     }
@@ -651,7 +640,6 @@ static void LoadTexObjImpl(uint32_t oa, uint32_t tid) {
                                  meta.mipmap ? GX_TRUE : GX_FALSE);
                 }
                 ApplyHostTexObjLod(obj, meta);
-                GXInitTexObjUserData(obj, GuestToHostPtr(meta.userData));
             }
             MarkHostTexObjConstructed(oa);
             // Write through GetTexObjMeta so the DCStoreRange interval index is

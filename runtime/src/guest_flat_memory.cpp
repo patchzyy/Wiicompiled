@@ -13,6 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "memory.h"
 #include "ppc_runtime.h"
@@ -92,9 +93,11 @@ constexpr ProtectionFlags kProtReadWrite = PROT_READ | PROT_WRITE;
 #if defined(_WIN32)
 using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
 using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
+using UnmapViewOfFile2Fn = BOOL(WINAPI*)(HANDLE, PVOID, ULONG);
 
 VirtualAlloc2Fn g_virtualAlloc2 = nullptr;
 MapViewOfFile3Fn g_mapViewOfFile3 = nullptr;
+UnmapViewOfFile2Fn g_unmapViewOfFile2 = nullptr;
 #endif
 
 uint8_t* g_base = nullptr;
@@ -169,18 +172,6 @@ std::vector<uint8_t>& ExecutableProtectedPages() {
     return pages;
 }
 
-#if !defined(_WIN32)
-// Windows disambiguates a racing "unmapped touch" fault via VirtualQuery (did some other thread
-// already commit this 64 KiB block, and is it actually accessible enough to satisfy this access).
-// mprotect has no query counterpart, so this tracks the same fact ourselves: one bit per 64 KiB
-// block, set the first time this module ever commits it, checked-and-set under StateMutex() so
-// two threads racing on the same never-yet-committed block still report/commit exactly once.
-std::vector<uint8_t>& UnmappedCommittedBlocks() {
-    static std::vector<uint8_t> blocks(1u << 16, 0);  // 2^32 / 64 KiB
-    return blocks;
-}
-#endif
-
 std::atomic<uint32_t> g_countMmio{0};
 std::atomic<uint32_t> g_countEfb{0};
 std::atomic<uint32_t> g_countXGuard{0};
@@ -230,7 +221,7 @@ bool ProtectRange(uint8_t* address, uint64_t size, ProtectionFlags protection) {
 
 #if defined(_WIN32)
 void ResolvePlacementApi() {
-    if (g_virtualAlloc2 != nullptr && g_mapViewOfFile3 != nullptr) return;
+    if (g_virtualAlloc2 != nullptr && g_mapViewOfFile3 != nullptr && g_unmapViewOfFile2 != nullptr) return;
     HMODULE kernelBase = GetModuleHandleW(L"kernelbase.dll");
     if (kernelBase == nullptr) kernelBase = LoadLibraryW(L"kernelbase.dll");
     if (kernelBase != nullptr) {
@@ -238,8 +229,10 @@ void ResolvePlacementApi() {
             reinterpret_cast<VirtualAlloc2Fn>(GetProcAddress(kernelBase, "VirtualAlloc2"));
         g_mapViewOfFile3 =
             reinterpret_cast<MapViewOfFile3Fn>(GetProcAddress(kernelBase, "MapViewOfFile3"));
+        g_unmapViewOfFile2 =
+            reinterpret_cast<UnmapViewOfFile2Fn>(GetProcAddress(kernelBase, "UnmapViewOfFile2"));
     }
-    if (g_virtualAlloc2 == nullptr || g_mapViewOfFile3 == nullptr) {
+    if (g_virtualAlloc2 == nullptr || g_mapViewOfFile3 == nullptr || g_unmapViewOfFile2 == nullptr) {
         throw std::runtime_error(
             "Flat guest memory requires Windows 10 1803 or newer (VirtualAlloc2/MapViewOfFile3 "
             "are unavailable on this system).");
@@ -472,29 +465,68 @@ bool CommitWrapBlockLocked(uint64_t blockBase) {
 }
 #endif
 
-// A game can map its memory to more addresses. Only blocks that map in one piece can get a view, and it stays
-// when the game changes its mind. Caller holds StateMutex().
-bool MapGameBlockLocked(uint64_t blockBase) {
-    uint32_t physical = 0;
-    for (uint32_t offset = 0; offset < kAllocationGranularity; offset += kGuestPageSize) {
-        uint32_t page = 0;
-        if (!PPC_FindMappedAddress(static_cast<uint32_t>(blockBase) + offset, page)) return false;
-        if (offset == 0) physical = page;
-        if (page != physical + offset || physical % kAllocationGranularity != 0) return false;
+// Pages the game maps itself, with the memory they show. Grouped the way tlbie clears them.
+constexpr uint32_t kTlbSets = 64;
+std::array<std::unordered_map<uint32_t, uint32_t>, kTlbSets> g_gamePages;
+uint8_t g_gamePageMapped[1u << 20]{};
+bool g_gameMapsPages = false;
+// Pages a stray access committed. The game can still map them later.
+std::array<std::unordered_set<uint32_t>, kTlbSets> g_strayPages;
+
+// Makes a page fault again. Caller holds StateMutex().
+void ReleasePageLocked(uint32_t page) {
+#if defined(_WIN32)
+    if (g_gamePageMapped[page / kGuestPageSize] != 0) {
+        g_unmapViewOfFile2(GetCurrentProcess(), g_base + page, kMemPreservePlaceholder);
+    } else {
+        VirtualFree(g_base + page, kGuestPageSize, MEM_RELEASE | kMemPreservePlaceholder);
     }
+#else
+    mmap(g_base + page, kGuestPageSize, kProtNone, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+#endif
+    g_gamePageMapped[page / kGuestPageSize] = 0;
+}
+
+// Shows one page the way the game maps it. Caller holds StateMutex().
+bool MapGamePageLocked(uint32_t address) {
+    const uint32_t page = address & ~(kGuestPageSize - 1u);
+    uint32_t physical = 0;
+    if (WrapAliasFor(page & ~(kAllocationGranularity - 1u)) != nullptr || !PPC_FindMappedAddress(page, physical)) return false;
+    // the fixed views stay as they are
+    for (const auto& region : MappedRegions()) {
+        if (page >= region.guestBase && page - region.guestBase < region.mappedSize) return false;
+    }
+    if (g_strayPages[(page / kGuestPageSize) % kTlbSets].erase(page) != 0) ReleasePageLocked(page);
     for (const auto& region : MappedRegions()) {
         const uint32_t start = region.guestBase & 0x1FFFFFFFu;
         if (region.key.backing == Backing::Owned || physical < start ||
-            uint64_t{physical} - start + kAllocationGranularity > region.mappedSize) continue;
+            uint64_t{physical} - start + kGuestPageSize > region.mappedSize) continue;
         try {
-            MapSectionView(Sections()[region.key], region.sectionOffset + (physical - start), g_base + blockBase,
-                           kAllocationGranularity);
+            MapSectionView(Sections()[region.key], region.sectionOffset + (physical - start), g_base + page, kGuestPageSize);
         } catch (const std::exception&) {
             return false;
         }
+        g_gamePages[(page / kGuestPageSize) % kTlbSets][page] = physical;
+        g_gamePageMapped[page / kGuestPageSize] = 1;
+        g_gameMapsPages = true;
         return true;
     }
     return false;
+}
+
+// Forgets the pages of one tlb set that show something else now. Caller holds StateMutex().
+void DropChangedPagesLocked(uint32_t set) {
+    uint32_t physical = 0;
+    std::erase_if(g_gamePages[set], [&](const auto& entry) {
+        if (PPC_FindMappedAddress(entry.first, physical) && physical == entry.second) return false;
+        ReleasePageLocked(entry.first);
+        return true;
+    });
+    std::erase_if(g_strayPages[set], [&](uint32_t page) {
+        if (!PPC_FindMappedAddress(page, physical)) return false;
+        ReleasePageLocked(page);
+        return true;
+    });
 }
 
 void ApplyExecutableProtectionLocked() {
@@ -646,15 +678,15 @@ void ReportNullDereference(uint32_t guestAddress, bool isWrite, bool first) {
     std::cerr.flush();
 }
 
-// Logged once per newly committed 64 KiB block since a silent commit would hide a wild guest pointer bug.
+// Logged once per newly committed block since a silent commit would hide a wild guest pointer bug.
 // Called with StateMutex() released so the register dump (which reads guest memory) can't deadlock against it.
-void ReportUnmappedCommit(uint32_t guestAddress, uint64_t blockBase, bool isWrite,
+void ReportUnmappedCommit(uint32_t guestAddress, uint64_t blockBase, uint64_t blockSize, bool isWrite,
                           uint32_t regionOrdinal) {
     RT_LOG(RT_TAG_MEMORY) << "WARNING unmapped guest touch: no mapped region for 0x" << std::hex
               << std::uppercase << std::setw(8) << std::setfill('0') << guestAddress
               << std::setfill(' ') << " (" << (isWrite ? "write" : "read")
               << "); committed zero-filled block 0x" << blockBase << "-0x"
-              << (blockBase + kAllocationGranularity) << " active=0x"
+              << (blockBase + blockSize) << " active=0x"
               << RecompMod::CurrentTranslatedExecutionAddress();
     if (auto* cpu = TryGetCpuContext()) {
         std::cerr << " pc=0x" << cpu->pc << " lr=0x" << cpu->lr << " r1=0x" << cpu->gpr[1];
@@ -662,7 +694,7 @@ void ReportUnmappedCommit(uint32_t guestAddress, uint64_t blockBase, bool isWrit
     std::cerr << std::dec << std::nouppercase << " region#" << regionOrdinal << std::endl;
     if (uint32_t physical = 0; guestAddress < Memory::kMem1CachedBase && PPC_FindMappedAddress(guestAddress, physical)) {
         RT_LOG(RT_TAG_MEMORY) << "the game itself maps this address to physical 0x" << std::hex << physical
-                  << std::dec << ", in pieces too small to support" << std::endl;
+                  << std::dec << ", which is not memory" << std::endl;
     }
 
     if (regionOrdinal <= kUnmappedCpuDumpLimit) {
@@ -806,6 +838,27 @@ uint8_t* HostPointer(uint32_t guestAddress) {
     return nullptr;
 }
 
+uint8_t* GamePointer(uint32_t address, size_t length) {
+    if (!g_initialized || RequiresCheckedAccess() || length == 0 || length > kGuestSpaceSize - address) return nullptr;
+    const uint32_t last = (address + static_cast<uint32_t>(length - 1u)) / kGuestPageSize;
+    for (uint32_t page = address / kGuestPageSize; page <= last; ++page) {
+        if (g_gamePageMapped[page] != 0) continue;
+        std::lock_guard<std::mutex> lock(StateMutex());
+        if (g_gamePageMapped[page] == 0 && !MapGamePageLocked(page * kGuestPageSize)) return nullptr;
+    }
+    return g_base + address;
+}
+
+void DropGamePages(uint32_t address) {
+    std::lock_guard<std::mutex> lock(StateMutex());
+    DropChangedPagesLocked((address / kGuestPageSize) % kTlbSets);
+}
+
+void DropAllGamePages() {
+    std::lock_guard<std::mutex> lock(StateMutex());
+    for (uint32_t set = 0; set < kTlbSets; ++set) DropChangedPagesLocked(set);
+}
+
 void HoldPages(uint32_t address, size_t length) {
     if (RequiresCheckedAccess() || !g_initialized) return;
     std::lock_guard<std::mutex> lock(StateMutex());
@@ -880,7 +933,7 @@ void LogFaultSummary() noexcept {
     }
     RT_LOG(RT_TAG_MEMORY) << "WARNING shutdown summary: " << counters.unmapped
               << " unmapped guest touches across " << counters.unmappedRegions
-              << " distinct 64 KiB regions were absorbed by on-demand commits. Each one is a "
+              << " distinct regions were absorbed by on-demand commits. Each one is a "
                  "guest pointer that addressed nothing; search the log for "
                  "'[" RT_TAG_MEMORY "] WARNING unmapped guest touch' for the faulting addresses."
               << std::endl;
@@ -1002,11 +1055,11 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
 
     // 5) Unmapped address: commit the block on demand (reproducing the old zero-fill sparse-map behavior)
     //    and report it, since a commit here means a wild guest pointer that would otherwise walk over silently.
-    const uint64_t blockBase = static_cast<uint64_t>(guestAddress) & ~(kAllocationGranularity - 1u);
-    bool committed = false;
-    bool gameBlock = false;
+    uint64_t blockSize = kAllocationGranularity;
+    uint64_t blockBase = static_cast<uint64_t>(guestAddress) & ~(blockSize - 1u);
     {
         std::lock_guard<std::mutex> lock(StateMutex());
+        if (g_gamePageMapped[guestAddress / kGuestPageSize] != 0) return true; // another thread was first
 #if defined(_WIN32)
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(g_base + guestAddress, &mbi, sizeof(mbi)) == 0) return false;
@@ -1027,36 +1080,36 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
         }
 #else
         // mprotect has no VirtualQuery counterpart to ask "is this block already committed and
-        // how", so this module tracks the same fact itself (UnmappedCommittedBlocks, checked and
+        // how", so this module tracks the same fact itself (g_strayPages, checked and
         // set under this same lock): once a block has been committed READ|WRITE by an earlier
         // call here (this thread's or a racing one's), every subsequent fault on it is a no-op
         // resume - there is no POSIX equivalent of "committed but insufficiently permissioned"
         // for a block only this function ever touches.
-        const uint32_t blockIndex = static_cast<uint32_t>(blockBase / kAllocationGranularity);
-        if (UnmappedCommittedBlocks()[blockIndex] != 0) {
+        if (g_strayPages[(guestAddress / kGuestPageSize) % kTlbSets].contains(guestAddress & ~(kGuestPageSize - 1u))) {
             return true;
         }
 #endif
+        if (MapGamePageLocked(guestAddress)) return true;
 #if defined(_WIN32)
         if (WrapAliasFor(blockBase) != nullptr) {
             if (!CommitWrapBlockLocked(blockBase)) return false;
         } else
 #endif
-        if (MapGameBlockLocked(blockBase)) {
-            gameBlock = true;
-        } else if (!CommitPlaceholder(g_base + blockBase, kAllocationGranularity, kProtReadWrite)) {
-            return false;
+        {
+            // leave the rest of the block free for the game to map
+            if (g_gameMapsPages) {
+                blockSize = kGuestPageSize;
+                blockBase = static_cast<uint64_t>(guestAddress) & ~(blockSize - 1u);
+            }
+            if (!CommitPlaceholder(g_base + blockBase, blockSize, kProtReadWrite)) return false;
+            for (uint64_t page = blockBase; page < blockBase + blockSize; page += kGuestPageSize) {
+                g_strayPages[(page / kGuestPageSize) % kTlbSets].insert(static_cast<uint32_t>(page));
+            }
         }
-#if !defined(_WIN32)
-        UnmappedCommittedBlocks()[blockIndex] = 1;
-#endif
-        committed = !gameBlock;
     }
-    if (!gameBlock) g_countUnmapped.fetch_add(1, std::memory_order_relaxed);
-    if (committed) {
-        const uint32_t ordinal = g_countUnmappedRegions.fetch_add(1, std::memory_order_relaxed) + 1u;
-        ReportUnmappedCommit(guestAddress, blockBase, isWrite, ordinal);
-    }
+    g_countUnmapped.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t ordinal = g_countUnmappedRegions.fetch_add(1, std::memory_order_relaxed) + 1u;
+    ReportUnmappedCommit(guestAddress, blockBase, blockSize, isWrite, ordinal);
     return true;
 }
 

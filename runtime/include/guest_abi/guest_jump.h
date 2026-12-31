@@ -7,6 +7,7 @@
 // guest setjmp and longjmp. a translated function that calls setjmp keeps a GuestJumpFrame and can be
 // entered again after any of those calls. longjmp returns to the caller when it lands in the caller's
 // own frame, and unwinds as a GuestJump otherwise.
+// games with their own scheduler use OSSaveContext and OSLoadContext the same way.
 class GuestJumpFrame {
 public:
     GuestJumpFrame() = default;
@@ -18,6 +19,8 @@ public:
 
     // call right before guest setjmp, with its buffer in r3 and its return address in lr
     void Mark(const CpuContext* cpu);
+    // the same for OSSaveContext, with its context in r3
+    void MarkContext(const CpuContext* cpu);
     bool TakeLanding() noexcept { return std::exchange(landed_, false); }
     // call from the handler. passes on a jump that belongs to an outer frame.
     void Land(const struct GuestJump& jump, CpuContext* cpu);
@@ -38,6 +41,10 @@ struct GuestJump {
 
 // continues at the registers longjmp restored. only returns when that is inside frame.
 void ResumeGuestJump(CpuContext* cpu, uint32_t buffer, GuestJumpFrame* frame);
+
+// continues at the registers OSLoadContext restored, with the target in srr0. only returns when the
+// game did not save a context of its own first, so nothing has to come back to this stack.
+void ResumeGuestContext(CpuContext* cpu, uint32_t context);
 
 template <uint32_t Target>
 inline void InvokeGuestLongjmp(CpuContext* ctx, GuestJumpFrame* frame) {

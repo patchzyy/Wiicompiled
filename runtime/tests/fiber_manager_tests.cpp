@@ -1,6 +1,7 @@
 #include "abi_bridge.h"
 #include "fiber_manager.h"
 #include "game_info.h"
+#include "guest_abi/guest_jump.h"
 #include "guest_function_imports.h"
 #include "hle/os/os_internal.h"
 #include "hle/os/os_host_call.h"
@@ -1078,6 +1079,63 @@ void TestDirectSchedulerYield()
     CHECK(g_liveStacks.empty());
 }
 
+// a game that switches its own contexts: each side saves one, then loads the other's
+void SaveContext(GuestJumpFrame& frame, CpuContext* cpu, uint32_t context, uint32_t resumeAt)
+{
+    cpu->gpr[3] = context;
+    cpu->lr = resumeAt;
+    Memory::Write32(context + 0x198, resumeAt);
+    Memory::Write32(context + 0x4, cpu->gpr[1]);
+    frame.MarkContext(cpu);
+}
+
+void LoadContext(GuestJumpFrame& frame, CpuContext* cpu, uint32_t context)
+{
+    try {
+        cpu->lr = cpu->srr0 = Memory::Read32(context + 0x198);
+        cpu->gpr[1] = Memory::Read32(context + 0x4);
+        ResumeGuestContext(cpu, context);
+        CHECK(false);
+    } catch (const GuestJump& jump) {
+        frame.Land(jump, cpu);
+    }
+    CHECK(frame.TakeLanding());
+}
+
+void ContextSwitchEntry(CpuContext* cpu)
+{
+    for (;;) {
+        ++g_stage;
+        const uint32_t stack = cpu->gpr[1];
+        cpu->fpr[14].d = -1.0;
+        GuestJumpFrame frame;
+        SaveContext(frame, cpu, kSecondMutex, kCallback);
+        LoadContext(frame, cpu, kMutex);
+        CHECK(cpu->gpr[1] == stack && cpu->lr == kCallback && cpu->fpr[14].d == -1.0);
+    }
+}
+
+void TestGameContextSwitch()
+{
+    Fixture fixture;
+    Register(kOtherEntry, ContextSwitchEntry);
+    const uint32_t stack = g_cpu.gpr[1];
+    g_cpu.srr0 = kOtherEntry;
+    // nothing saved yet, so the caller keeps its stack
+    ResumeGuestContext(&g_cpu, kSecondMutex);
+    Memory::Write32(kSecondMutex + 0x198, kOtherEntry);
+    Memory::Write32(kSecondMutex + 0x4, stack - 0x1000);
+    g_cpu.fpr[14].d = 2.0;
+    for (int round = 1; round <= 3; ++round) {
+        GuestJumpFrame frame;
+        SaveContext(frame, &g_cpu, kMutex, kEntry);
+        LoadContext(frame, &g_cpu, kSecondMutex);
+        CHECK(g_stage == round);
+        CHECK(g_cpu.gpr[1] == stack && g_cpu.lr == kEntry && g_cpu.fpr[14].d == 2.0);
+        CHECK(TryGetCpuContext() == &g_cpu);
+    }
+}
+
 void DisabledSchedulerEntry(CpuContext* cpu)
 {
     Memory::Write32(kSchedulerIdleFlagAddr, 1);
@@ -1158,6 +1216,7 @@ const TranslatedFunctionInfo* TranslatedFunctionRegistry::FindByAddressPtr(uint3
     const auto it = g_entries.find(address);
     return it == g_entries.end() ? nullptr : &it->second;
 }
+void ReportMissingCpuTarget(uint32_t, CpuContext*) { std::abort(); }
 void InvokeIndirectCpu(uint32_t address, CpuContext* cpu)
 {
     const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(address);
@@ -1328,6 +1387,7 @@ int main()
     TestActiveReuse(false);
     TestActiveReuse(true);
     TestDirectSchedulerYield();
+    TestGameContextSwitch();
     TestDisabledSchedulerFallback(false);
     TestDisabledSchedulerFallback(true);
     TestNullAmbientAndSameFiber();

@@ -167,6 +167,9 @@ uint8_t* HostPointer(uint32_t a) {
     return nullptr;
 }
 
+uint8_t* GamePointer(uint32_t, size_t) { return nullptr; }
+void DropGamePages(uint32_t) {}
+void DropAllGamePages() {}
 void HoldPages(uint32_t, size_t) {}
 void OpenPages(uint32_t, size_t) {}
 void RegisterExecutableRange(uint32_t, uint32_t) {}

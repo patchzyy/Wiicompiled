@@ -162,6 +162,21 @@ extern "C" void DCZeroRange_HLE(CpuContext* ctx)
 
     const uint32_t alignedAddr = AlignDown32(addr);
     const uint32_t alignedLen = AlignUp32((addr - alignedAddr) + len);
+
+    // kachow kachow kachow kachow kachow 
+    // cars 2, my beloved
+    // kachow kachow kachow kachow kachow
+    // (kachow)
+    // ok but forreal, cars 2 zeroes the first 32kb of ram, but since the wii doesnt instantly write to ram but has cache
+    // the fuckers that made the game didnt want people to emulate the game, so they just go "jk" and throw the cache away causing it
+    // to never actually get written to ram.
+    // so on real hardware its fine but here it breaks, dolphin had the same issue (https://dolphin-emu.org/blog/2025/09/16/dolphin-progress-report-release-2509)
+    // anyways that was fun, a human comment!? in this codebase! that must be celebrated!!11 i thought this was AI slop??
+    // — here have some em-dashes !!! — — —— ——— —— !!! wow !!! This comment is load-bearing!
+    // smoke test!
+    if (alignedAddr == ::Memory::kMem1CachedBase) {
+        return;
+    }
     try {
         auto* dst = ::Memory::GetPointer(alignedAddr, alignedLen);
         std::memset(dst, 0, alignedLen);

@@ -160,7 +160,6 @@ TexObjMeta ExtractTexObjMetaFromGuest(uint32_t addr) {
         uint32_t word1 = ReadTexObj32(addr, 0x04);
         uint32_t word2 = ReadTexObj32(addr, 0x08);
         uint32_t word3 = ReadTexObj32(addr, 0x0C);
-        uint32_t word4 = ReadTexObj32(addr, 0x10);
         uint32_t word5 = ReadTexObj32(addr, 0x14);
         uint32_t word6 = ReadTexObj32(addr, 0x18);
         uint8_t flags = ReadTexObj8(addr, 0x1F);
@@ -170,7 +169,6 @@ TexObjMeta ExtractTexObjMetaFromGuest(uint32_t addr) {
         meta.width = (word2 & 0x3FF) + 1;
         meta.height = ((word2 >> 10) & 0x3FF) + 1;
         meta.dataAddr = CanonicalizeGxMainRamAddress((word3 & 0xFFFFFF) << 5);
-        meta.userData = word4;
         meta.mipmap = (flags & 1) != 0;
 
         meta.format = word5;

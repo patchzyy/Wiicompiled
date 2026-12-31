@@ -12,15 +12,21 @@
 namespace {
 using Fiber::GuestFiberManager;
 
-// every sdk version stores these two at the same place
-constexpr uint32_t kSavedLr = 0x0;
-constexpr uint32_t kSavedSp = 0x8;
+// where a buffer keeps its return address and stack pointer, the same in every sdk version
+struct SavedLayout {
+    uint32_t pc;
+    uint32_t sp;
+    bool operator==(const SavedLayout&) const = default;
+};
+constexpr SavedLayout kJumpBuffer{0x0, 0x8};
+constexpr SavedLayout kOsContext{0x198, 0x4};
 
 struct JumpPoint {
     GuestJumpFrame* frame;
     void* stack;
-    uint32_t lr;
+    uint32_t pc;
     uint32_t sp;
+    SavedLayout layout;
     // kept as host values, the buffer cannot tell a double from a pair
     std::array<PPC_FPR, 18> fpr;
 };
@@ -32,9 +38,10 @@ std::unordered_map<uint32_t, JumpPoint> g_points;
 // what the stack being switched to continues with
 CpuContext* g_jumpCpu = nullptr;
 GuestJumpFrame* g_landing = nullptr;
+uint32_t g_jumpTarget = 0;
 
-bool Matches(const JumpPoint& point, uint32_t lr, uint32_t sp) {
-    return point.lr == lr && point.sp == sp;
+bool Matches(const JumpPoint& point, uint32_t pc, uint32_t sp) {
+    return point.pc == pc && point.sp == sp;
 }
 
 // a parked stack is dead once the game reused or edited every buffer that leads back to it
@@ -43,7 +50,7 @@ bool KeepStack(void* stack) {
     return std::any_of(g_points.begin(), g_points.end(), [&](const auto& entry) {
         const auto& [buffer, point] = entry;
         return point.stack == stack &&
-            Matches(point, Memory::Read32(buffer + kSavedLr), Memory::Read32(buffer + kSavedSp));
+            Matches(point, Memory::Read32(buffer + point.layout.pc), Memory::Read32(buffer + point.layout.sp));
     });
 }
 
@@ -60,40 +67,26 @@ void RunContext(void*) noexcept {
     g_currentCpuContext = cpu;
     MkwApplyHostNiMode(cpu->fpscr);
     // a return from the entry branches to lr like any blr
-    for (;;) InvokeIndirectCpu(cpu->lr, cpu);
+    for (uint32_t target = g_jumpTarget;; target = cpu->lr) InvokeIndirectCpu(target, cpu);
 }
-} // namespace
 
-void GuestJumpFrame::Mark(const CpuContext* cpu) {
+void AddPoint(GuestJumpFrame* frame, const CpuContext* cpu, SavedLayout layout) {
     GuestFiberManager::OnStackRetired(ForgetStack);
-    JumpPoint point{this, GuestFiberManager::CurrentStack(), cpu->lr, cpu->gpr[1], {}};
+    JumpPoint point{frame, GuestFiberManager::CurrentStack(), cpu->lr, cpu->gpr[1], layout, {}};
     std::copy_n(cpu->fpr + 14, point.fpr.size(), point.fpr.begin());
     std::lock_guard<std::mutex> lock(g_mutex);
     g_points.insert_or_assign(cpu->gpr[3], point);
-    marked_ = true;
 }
 
-void GuestJumpFrame::Forget() noexcept {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    std::erase_if(g_points, [this](const auto& entry) { return entry.second.frame == this; });
-}
-
-void GuestJumpFrame::Land(const GuestJump& jump, CpuContext* cpu) {
-    if (jump.frame != this) throw;
-    // unwinding ran the register and context guards of the frames in between
-    *cpu = jump.cpu;
-    MkwApplyHostNiMode(cpu->fpscr);
-    landed_ = true;
-}
-
-void ResumeGuestJump(CpuContext* cpu, uint32_t buffer, GuestJumpFrame* frame) {
+// the frame to continue in, after switching to its stack
+GuestJumpFrame* SwitchToPoint(CpuContext* cpu, uint32_t buffer, uint32_t pc) {
     void* const stack = GuestFiberManager::CurrentStack();
     void* target = nullptr;
     GuestJumpFrame* landing = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         const auto found = g_points.find(buffer);
-        if (found != g_points.end() && Matches(found->second, cpu->lr, cpu->gpr[1])) {
+        if (found != g_points.end() && Matches(found->second, pc, cpu->gpr[1])) {
             landing = found->second.frame;
             target = found->second.stack;
             std::copy(found->second.fpr.begin(), found->second.fpr.end(), cpu->fpr + 14);
@@ -111,7 +104,8 @@ void ResumeGuestJump(CpuContext* cpu, uint32_t buffer, GuestJumpFrame* frame) {
         const CpuContext interruptedFile = *threadFile;
         g_jumpCpu = cpu;
         g_landing = landing;
-        if (!target || !GuestFiberManager::SwitchStack(target)) ReportMissingCpuTarget(cpu->lr, cpu);
+        g_jumpTarget = pc;
+        if (!target || !GuestFiberManager::SwitchStack(target)) ReportMissingCpuTarget(pc, cpu);
         // another jump came back to this stack
         if (g_jumpCpu != cpu) *cpu = *g_jumpCpu;
         // scratch registers do not replace the ones they interrupted
@@ -120,7 +114,49 @@ void ResumeGuestJump(CpuContext* cpu, uint32_t buffer, GuestJumpFrame* frame) {
         g_currentCpuContext = ambient;
         MkwApplyHostNiMode(cpu->fpscr);
     }
+    return landing;
+}
+} // namespace
 
+void GuestJumpFrame::Mark(const CpuContext* cpu) {
+    AddPoint(this, cpu, kJumpBuffer);
+    marked_ = true;
+}
+
+void GuestJumpFrame::MarkContext(const CpuContext* cpu) {
+    AddPoint(this, cpu, kOsContext);
+    marked_ = true;
+}
+
+void GuestJumpFrame::Forget() noexcept {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::erase_if(g_points, [this](const auto& entry) { return entry.second.frame == this; });
+}
+
+void GuestJumpFrame::Land(const GuestJump& jump, CpuContext* cpu) {
+    if (jump.frame != this) throw;
+    // unwinding ran the register and context guards of the frames in between
+    *cpu = jump.cpu;
+    MkwApplyHostNiMode(cpu->fpscr);
+    landed_ = true;
+}
+
+void ResumeGuestJump(CpuContext* cpu, uint32_t buffer, GuestJumpFrame* frame) {
+    GuestJumpFrame* const landing = SwitchToPoint(cpu, buffer, cpu->lr);
     if (landing != frame) throw GuestJump{landing, *cpu};
     frame->landed_ = true;
+}
+
+void ResumeGuestContext(CpuContext* cpu, uint32_t context) {
+    void* const stack = GuestFiberManager::CurrentStack();
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (std::none_of(g_points.begin(), g_points.end(), [&](const auto& entry) {
+                return entry.second.layout == kOsContext &&
+                    (entry.first == context || entry.second.stack == stack);
+            })) {
+            return;
+        }
+    }
+    throw GuestJump{SwitchToPoint(cpu, context, cpu->srr0), *cpu};
 }

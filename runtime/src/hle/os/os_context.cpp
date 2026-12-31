@@ -7,6 +7,7 @@
 #include <iostream>
 
 #include "abi_bridge.h"
+#include "guest_abi/guest_jump.h"
 #include "memory.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
@@ -89,8 +90,6 @@ extern "C" [[noreturn]] void OS__LoadContext_HLE(CpuContext* ctx)
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     const uint32_t guestContextAddr = cpu->gpr[3];
 
-    RT_LOG(RT_TAG_OS) << "OS__LoadContext_HLE called: ctx=0x" << std::hex << guestContextAddr << std::dec << std::endl;
-
     if (guestContextAddr == 0) {
         RT_LOG(RT_TAG_OS) << "OS__LoadContext: FATAL - null context address!" << std::endl;
         std::fflush(stderr);
@@ -143,13 +142,13 @@ extern "C" [[noreturn]] void OS__LoadContext_HLE(CpuContext* ctx)
         cpu->srr1 = ::Memory::Read32(guestContextAddr + 0x19Cu);
         cpu->pc = srr0;
 
-        RT_LOG(RT_TAG_OS) << "OS__LoadContext: jumping to target=0x" << std::hex << srr0 
-                  << " SP=0x" << cpu->gpr[1] << std::dec << std::endl;
-
         // broadway rfi restores selected srr1 bits and clears msr[13]
         constexpr uint32_t restoreMask = 0x87c0ffffu;
         cpu->msr = ((cpu->msr & ~restoreMask) | (cpu->srr1 & restoreMask)) & ~0x40000u;
         OS_HLE_RestoreInterruptMirror((cpu->msr & 0x8000u) != 0);
+        ResumeGuestContext(cpu, guestContextAddr);
+        RT_LOG(RT_TAG_OS) << "OS__LoadContext: jumping to target=0x" << std::hex << srr0
+                  << " SP=0x" << cpu->gpr[1] << std::dec << std::endl;
         InvokeIndirectJump(srr0, cpu);
 
         // If we get here, the function returned normally (shouldn't happen for context switches)

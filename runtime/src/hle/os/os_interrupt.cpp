@@ -167,6 +167,14 @@ extern "C" int32_t OS__RestoreInterrupts(int32_t level)
     return prev ? 1 : 0;
 }
 
+extern "C" void PPC_ReturnFromInterrupt()
+{
+    CpuContext* cpu = TryGetCpuContext();
+    if (cpu != nullptr && ((cpu->srr1 ^ cpu->msr) & 0x8000u) != 0) {
+        OS__RestoreInterrupts((cpu->srr1 & 0x8000u) != 0);
+    }
+}
+
 void GuestCallbacks::ServiceEnabledInterrupts()
 {
     if (completionPump) completionPump();

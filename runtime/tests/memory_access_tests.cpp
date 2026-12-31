@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // Link with memory.cpp and the platform's real guest_flat_memory implementation.
@@ -26,11 +27,15 @@ bool HandleExecutableWrite(uint32_t, size_t, uint64_t) { return false; }
 }
 
 void SystemBridge::DumpCpuState(const CpuContext*) {}
-// a game's own mappings: one block of memory in one piece, and one with its pages mixed up
+// a game's own mappings: one block with its pages mixed up, and memory in two places it can move or take away
+static uint32_t g_movingPage = 0x60000u;
 bool PPC_FindMappedAddress(uint32_t address, uint32_t& physical) {
-    physical = (address & 0xFFFFu) + 0x40000u;
-    if (address >> 16 == 0x5001u) physical ^= 0x1000u;
-    return address >> 17 == 0x5000u >> 1;
+    if (address >> 12 == 0x50010u || address >> 12 == 0x50050u) {
+        physical = g_movingPage + (address & 0xFFFu);
+        return g_movingPage != 0;
+    }
+    physical = ((address & 0xFFFFu) + 0x40000u) ^ 0x1000u;
+    return address >> 16 == 0x5000u;
 }
 void ShowRuntimeFatalPopup(std::string_view, std::string_view) noexcept { std::abort(); }
 const char* MissingGuestSymbolName(uint32_t) { return nullptr; }
@@ -574,14 +579,59 @@ void TestHeldPages() {
 
 void TestGameMappings() {
     if (GuestFlat::RequiresCheckedAccess()) return;
+    // touched before the game maps it
+    const uint32_t moving = std::exchange(g_movingPage, 0u);
+    Require(MemoryInline::FlatRead32(0x50010010u) == 0u, "an unmapped page is not empty");
+    g_movingPage = moving;
+    GuestFlat::DropGamePages(0x50010000u);
+
     const auto before = GuestFlat::Counters().unmappedRegions;
     MemoryInline::FlatWrite32(0x80042344u, 0xCAFEF00Du);
-    Require(MemoryInline::FlatRead32(0x50002344u) == 0xCAFEF00Du, "a mapped block does not show the memory");
-    MemoryInline::FlatWrite32(0x50002348u, 0x12345678u);
+    Require(MemoryInline::FlatRead32(0x50003344u) == 0xCAFEF00Du, "a mapped page does not show the memory");
+    MemoryInline::FlatWrite32(0x50003348u, 0x12345678u);
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    Require(MemoryInline::FlatRead32(0x80042348u) == 0x12345678u, "a mapped block does not write the memory");
-    Require(GuestFlat::Counters().unmappedRegions == before, "a mapped block counted as unmapped");
-    Require(MemoryInline::FlatRead32(0x50012344u) == 0u, "a block in pieces was mapped as one");
+    Require(MemoryInline::FlatRead32(0x80042348u) == 0x12345678u, "a mapped page does not write the memory");
+
+    // native code sees both pages in one piece, mapped before or not
+    MemoryInline::FlatWrite32(0x80045FFCu, 0x11111111u);
+    MemoryInline::FlatWrite32(0x80044000u, 0x22222222u);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    const uint8_t* across = Memory::GetPointer(0x50004FFCu, 8);
+    Require(across[0] == 0x11 && across[4] == 0x22, "native code does not see the mapped pages");
+    MemoryInline::FlatWrite32(0x80042360u, 0xFFFFFFFFu);
+    MemoryInline::FlatZero32(0x50003360u);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    Require(MemoryInline::FlatRead32(0x80042360u) == 0u, "dcbz missed a mapped page");
+    Require(!Memory::Contains(0x5000FFFCu, 0x1008u), "a range with a page missing passed");
+
+    MemoryInline::FlatWrite32(0x80060010u, 0xAAAAAAAAu);
+    MemoryInline::FlatWrite32(0x80061010u, 0xBBBBBBBBu);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    Require(MemoryInline::FlatRead32(0x50010010u) == 0xAAAAAAAAu, "the moving page is not mapped");
+    Require(MemoryInline::FlatRead32(0x50050010u) == 0xAAAAAAAAu, "the second moving page is not mapped");
+    GuestFlat::DropGamePages(0x50010000u);
+    Require(Memory::Contains(0x50010010u), "a page that did not change was dropped");
+    g_movingPage = 0x61000u;
+    GuestFlat::DropGamePages(0x50010000u);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    Require(MemoryInline::FlatRead32(0x50010010u) == 0xBBBBBBBBu, "a moved page still shows the old memory");
+    Require(MemoryInline::FlatRead32(0x50050010u) == 0xBBBBBBBBu, "a flush only dropped the page it named");
+    // a flush names no page, only the set they are in
+    g_movingPage = 0x60000u;
+    GuestFlat::DropGamePages(0x00010000u);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    Require(MemoryInline::FlatRead32(0x50010010u) == 0xAAAAAAAAu, "a flush kept the old memory");
+    Require(GuestFlat::Counters().unmappedRegions == before, "a mapped page counted as unmapped");
+
+    g_movingPage = 0;
+    GuestFlat::DropGamePages(0x50010000u);
+    Require(!Memory::Contains(0x50010010u), "a removed page is still mapped");
+    Require(MemoryInline::FlatRead32(0x50010010u) == 0u, "a removed page still shows the memory");
+    Require(MemoryInline::FlatRead32(0x50003344u) == 0xCAFEF00Du, "removing a page took another with it");
+    g_movingPage = 0x61000u;
+    GuestFlat::DropAllGamePages();
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    Require(MemoryInline::FlatRead32(0x50010010u) == 0xBBBBBBBBu, "a page mapped again stayed empty");
 }
 
 void TestHeldEndpoint() {
