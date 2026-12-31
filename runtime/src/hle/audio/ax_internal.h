@@ -525,6 +525,43 @@ inline void MixUpdatedVoice(AXPBWii& pb, ReadUpdate readUpdate, Mix mix) {
     }
 }
 
+// what the left and right sides of a voice mix from.
+struct VoiceSides {
+    const int16_t* left;
+    const int16_t* right;
+};
+
+// guest memory keeps the last samples of the previous mix, and those go in front of the voice.
+constexpr uint32_t kTimeDelayHistory = 32;
+
+template <typename Read, typename Write>
+inline VoiceSides DelayVoice(PBInitialTimeDelay& delay, int16_t* samples, uint32_t count, Read read, Write write) {
+    if (!delay.on) return {samples, samples};
+    int16_t* const history = samples - kTimeDelayHistory;
+    const uint32_t addr = Hilo(delay.addrMemHigh, delay.addrMemLow);
+    const int16_t* const tail = samples + count - kTimeDelayHistory;
+    if (uint8_t* guest = MixResolveRange(addr, kTimeDelayHistory * sizeof(int16_t))) {
+        for (uint32_t i = 0; i < kTimeDelayHistory; ++i) {
+            history[i] = static_cast<int16_t>(BigEndian::Read16(guest + i * 2));
+            BigEndian::Write16(guest + i * 2, static_cast<uint16_t>(tail[i]));
+        }
+    } else {
+        for (uint32_t i = 0; i < kTimeDelayHistory; ++i) {
+            history[i] = static_cast<int16_t>(read(addr + i * 2));
+        }
+        for (uint32_t i = 0; i < kTimeDelayHistory; ++i) {
+            write(addr + i * 2, static_cast<uint16_t>(tail[i]));
+        }
+    }
+    // a side moves one sample per mix, so a voice that turns doesn't click.
+    auto side = [history](uint16_t& offset, uint16_t target) {
+        const int16_t* start = history + std::min<uint32_t>(offset, kTimeDelayHistory);
+        if (offset != target) offset = static_cast<uint16_t>(offset > target ? offset - 1 : offset + 1);
+        return start;
+    };
+    return {side(delay.offsetLeft, delay.targetLeft), side(delay.offsetRight, delay.targetRight)};
+}
+
 enum class PBLayout {
     Unknown,
     SkipBiquadGapOnly,
@@ -546,6 +583,11 @@ inline PBLayout PBLayoutForUCode(uint32_t crc) {
     default:
         return PBLayout::Unknown;
     }
+}
+
+// the mixer has to know a program exactly. musyx and the gamecube's ax take the same mails with other commands.
+inline bool MixerKnowsUCode(uint32_t crc) {
+    return PBLayoutForUCode(crc) != PBLayout::Unknown;
 }
 
 inline bool UCodeUsesOldAxWiiCommands(uint32_t crc) {

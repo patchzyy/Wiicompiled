@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text;
 using Translator.Core.Loading;
 using Translator.Core.Translation;
@@ -247,6 +248,111 @@ public class PpcRuntimeHelperTests
 
         var runnerPath = RunnerPath(runnerBasePath);
         var (runExitCode, runOutput) = RunProcess(runnerPath, "", TimeSpan.FromSeconds(10));
+        Assert.True(runExitCode == 0, $"Runner failed ({runExitCode}). Output:\n{runOutput}");
+        Assert.Equal("ok", runOutput.Trim());
+    }
+
+    [Fact]
+    public void ResultFlagsMatchBroadwayWhereTheyAreRead()
+    {
+        const uint entry = 0x80001000u;
+        const uint readCondition = 0xFC900080u; // mcrfs cr1, 4
+        const uint readClass = 0xFC0C0080u;     // mcrfs cr0, 3
+        const uint mfcr = 0x7C600026u;          // mfcr r3
+        const uint blr = 0x4E800020u;
+        static string Code(string name, params uint[] words) =>
+            new FunctionTranslator(TranslatorCppTestHarness.CreateImage(
+                    words.Select((word, i) => (entry + 4 * (uint)i, word)).ToArray()))
+                .Translate(entry, new TranslationOptions(name)).CxxCode;
+
+        var root = ProjectPaths.FindRepositoryRoot();
+        var tempRoot = Path.Combine(root, "test_output", "ppc_result_flags");
+        Directory.CreateDirectory(tempRoot);
+        var harness = string.Concat(
+            Code("RoundFlags",
+                0xFC200818u,  // frsp f1, f1
+                0x2C030000u,  // cmpwi r3, 0
+                0x41820008u,  // beq +8
+                0x38800001u,  // li r4, 1
+                readCondition, readClass, mfcr, blr),
+            Code("AddFlags", 0xFC21102Au /* fadd f1, f1, f2 */, readCondition, readClass, mfcr, blr),
+            Code("CompareFlags",
+                0xFC600818u,  // frsp f3, f1
+                0xFF011000u,  // fcmpu cr6, f1, f2
+                readCondition, readClass, mfcr, blr),
+            Code("PairedFlags", 0x1021102Au /* ps_add f1, f1, f2 */, readCondition, readClass, mfcr, blr),
+            Code("SumFlags", 0x10211056u /* ps_sum1 f1, f1, f1, f2 */, readCondition, readClass, mfcr, blr),
+            Code("StatusFlags", 0xFC21102Au /* fadd f1, f1, f2 */, 0xFC60048Eu /* mffs f3 */, blr),
+            """
+
+            #include <cstdint>
+            #include <iostream>
+            #include <limits>
+            #include "memory.h"
+            #include "ppc_runtime.h"
+            extern "C" void GX_HLE_FIFO_Write8(uint8_t) {}
+            extern "C" void GX_HLE_FIFO_Write16(uint16_t) {}
+            extern "C" void GX_HLE_FIFO_Write32(uint32_t) {}
+            extern "C" void GX_HLE_FIFO_WriteFloat(float) {}
+            extern "C" void DumpRecentPcTrace(size_t) {}
+            int main() {
+                CpuContext cpu{};
+                CpuContextScope scope(&cpu);
+                int test = 0;
+                // cr0 ends in the class bit and cr1 holds the condition
+                const auto check = [&](void (*run)(CpuContext*), double a, double b, uint32_t flags) {
+                    ++test;
+                    cpu.cr = 0;
+                    cpu.fpscr = 0x1F000u ^ (flags << 12);
+                    cpu.gpr[3] = 0;
+                    cpu.fpr[1].d = a;
+                    cpu.fpr[2].d = b;
+                    run(&cpu);
+                    if (cpu.gpr[3] >> 24 == flags && cpu.fpscr == flags << 12) return true;
+                    std::cout << test << ": " << std::hex << cpu.gpr[3] << " " << cpu.fpscr;
+                    return false;
+                };
+                const double inf = std::numeric_limits<double>::infinity();
+                const double nan = std::numeric_limits<double>::quiet_NaN();
+                const struct { double value; uint32_t flags; } results[] = {
+                    {1.5, 0x04}, {-1.5, 0x08}, {0.0, 0x02}, {-0.0, 0x12}, {inf, 0x05}, {-inf, 0x09}, {nan, 0x11}};
+                for (const auto& result : results) {
+                    if (!check(RoundFlags, result.value, 0.0, result.flags)) return 1;
+                    if (!check(AddFlags, result.value, -0.0, result.flags)) return 1;
+                    const float value = static_cast<float>(result.value);
+                    if (!check(PairedFlags, PpcPackPairedInline(value, 1.0f), PpcPackPairedInline(-0.0f, 1.0f), result.flags)) return 1;
+                }
+                // ps_sum1 copies positive lane zero and adds into negative lane one
+                if (!check(SumFlags, PpcPackPairedInline(1.0f, 1.0f), PpcPackPairedInline(1.0f, -3.0f), 0x08)) return 1;
+                // a small double is only denormal once it is rounded to a single
+                if (!check(RoundFlags, 1e-40, 0.0, 0x14) || !check(RoundFlags, -1e-40, 0.0, 0x18)) return 1;
+                if (!check(AddFlags, 1e-40, 0.0, 0x04) || !check(AddFlags, 1e-310, 0.0, 0x14)) return 1;
+                // the compare keeps the class bit of the frsp before it
+                if (!check(CompareFlags, -0.0, 1.0, 0x18) || !check(CompareFlags, 2.0, 1.0, 0x04)) return 1;
+                if (!check(CompareFlags, 1.0, 1.0, 0x02) || !check(CompareFlags, nan, 1.0, 0x11)) return 1;
+
+                cpu.fpscr = 0;
+                cpu.fpr[1].d = -2.0;
+                cpu.fpr[2].d = 1.0;
+                StatusFlags(&cpu);
+                if (PPC_FprLowWordInline(cpu.fpr[3].d) != 0x8000u) return 1;
+                std::cout << "ok";
+                return 0;
+            }
+            """);
+
+        var harnessPath = Path.Combine(tempRoot, "harness_result_flags.cpp");
+        File.WriteAllText(harnessPath, harness);
+
+        var runnerBasePath = Path.Combine(tempRoot, "runner_result_flags");
+        var args = TranslatorCppTestHarness.BuildCompileArguments(
+            root, tempRoot, Array.Empty<string>(), harnessPath, runnerBasePath, includeDataSections: false);
+
+        var compiler = CppCompiler();
+        var (compileExitCode, compileOutput) = RunProcess(compiler, args, TimeSpan.FromSeconds(60));
+        Assert.True(compileExitCode == 0, $"{compiler} failed: {compileOutput}");
+
+        var (runExitCode, runOutput) = RunProcess(RunnerPath(runnerBasePath), "", TimeSpan.FromSeconds(10));
         Assert.True(runExitCode == 0, $"Runner failed ({runExitCode}). Output:\n{runOutput}");
         Assert.Equal("ok", runOutput.Trim());
     }

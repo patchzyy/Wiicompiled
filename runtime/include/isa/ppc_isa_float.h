@@ -1620,6 +1620,9 @@ extern "C" void PPC_Mtfsb0(uint32_t bit);
 extern "C" void PPC_Mtfsb1(uint32_t bit);
 extern "C" double PPC_Mffs();
 extern "C" uint32_t PPC_RecordFpscr(uint32_t cr);
+extern "C" void PPC_SetResultFlags(uint32_t isSingle, double result);
+extern "C" void PPC_PsSetResultFlags(uint32_t lane, double result);
+extern "C" void PPC_SetCompareFlags(uint32_t crField, uint32_t cr);
 
 extern "C" double PPC_PsAdd(double lhs, double rhs);
 extern "C" double PPC_PsSub(double lhs, double rhs);

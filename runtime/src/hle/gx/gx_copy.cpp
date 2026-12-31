@@ -181,6 +181,16 @@ extern "C" void GX__PeekARGB(uint32_t x, uint32_t y, uint32_t out) {
 }
 PPC_NATIVE_OVERRIDE_VOID(GXPeekARGB, GX__PeekARGB, (uint32_t x, uint32_t y, uint32_t out), (x, y, out));
 
+extern "C" void GX__PokeARGB(uint32_t x, uint32_t y, uint32_t color) {
+    GxWorker::Run([=] { GXPokeARGB(x & 0x3ffu, y & 0x3ffu, color); });
+}
+PPC_NATIVE_OVERRIDE_VOID(GXPokeARGB, GX__PokeARGB, (uint32_t x, uint32_t y, uint32_t color), (x, y, color));
+
+extern "C" void GX__PokeZ(uint32_t x, uint32_t y, uint32_t z) {
+    GxWorker::Run([=] { GXPokeZ(x & 0x3ffu, y & 0x3ffu, z); });
+}
+PPC_NATIVE_OVERRIDE_VOID(GXPokeZ, GX__PokeZ, (uint32_t x, uint32_t y, uint32_t z), (x, y, z));
+
 extern "C" void GX__PokeAlphaRead(uint32_t mode) {
     GXPokeAlphaRead(static_cast<GXAlphaReadMode>(mode));
 }

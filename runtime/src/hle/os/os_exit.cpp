@@ -5,11 +5,13 @@
 // launch paths fall into __OSReturnToMenuForError.
 
 #include "aurora_events.h"
+#include "guest_function_imports.h"
 #include "hle_stubs.h"
 #include "memory.h"
 #include "os_exit.h"
 #include "platform/host_platform.h"
 #include "ppc_runtime.h"
+#include "program_state.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #if defined(__linux__)
@@ -22,19 +24,36 @@
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_timer.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
 
 std::vector<std::string> g_launchArguments;
 constexpr char kSkippedProgram[] = "WIICOMPILED_SKIPPED_PROGRAM";
+// the executable to go back to, only set for the disc's other programs
+constexpr char kMainProgram[] = "WIICOMPILED_MAIN_PROGRAM";
+constexpr char kProgramState[] = "WIICOMPILED_PROGRAM_STATE";
+constexpr char kQuickSwitches[] = "WIICOMPILED_QUICK_SWITCHES";
+uint32_t g_resetCode = 0;
+
+struct Launch {
+    std::filesystem::path executable;
+    const char* skippedProgram = nullptr;
+    std::string mainProgram;
+    std::string stateFile;
+    int quickSwitches = 0;
+};
 
 [[noreturn]] void EndProcess() noexcept {
     std::fflush(stdout);
@@ -64,14 +83,27 @@ bool ReportRestart(const char* session, SDL_Process* process, int64_t started) n
     return false;
 }
 
-bool StartNewInstance(const char* skippedProgram) noexcept {
-    const auto executable = RuntimePlatform::ExecutablePath();
-    if (!executable) {
+std::filesystem::path StatePath(const std::string& name) {
+    return RuntimeConfigFile::ApplicationDataDirectory() / name;
+}
+
+const char* IncomingStateFile() {
+    const char* file = SDL_GetEnvironmentVariable(SDL_GetEnvironment(), kProgramState);
+    return file && ProgramState::IsStateFile(file) ? file : nullptr;
+}
+
+// empty when this is the main program
+std::filesystem::path MainProgram() {
+    const char* path = SDL_GetEnvironmentVariable(SDL_GetEnvironment(), kMainProgram);
+    return path ? RuntimeConfigFile::PathFromUtf8(path) : std::filesystem::path{};
+}
+
+bool StartNewInstance(const Launch& launch) noexcept {
+    if (launch.executable.empty()) {
         RT_LOGF(RT_TAG_OS, "Could not find the game executable to start again\n");
         return false;
     }
-    const auto utf8Path = executable->u8string();
-    const std::string path(utf8Path.begin(), utf8Path.end());
+    const std::string path = RuntimeConfigFile::PathToUtf8(launch.executable);
     std::vector<const char*> args;
     args.reserve(g_launchArguments.size() + 2);
     args.push_back(path.c_str());
@@ -86,8 +118,14 @@ bool StartNewInstance(const char* skippedProgram) noexcept {
     SDL_Environment* environment = SDL_CreateEnvironment(true);
     if (environment != nullptr) {
         if (!managed) SDL_UnsetEnvironmentVariable(environment, "WIICOMPILED_NO_FATAL_POPUP");
-        if (skippedProgram) SDL_SetEnvironmentVariable(environment, kSkippedProgram, skippedProgram, true);
-        else SDL_UnsetEnvironmentVariable(environment, kSkippedProgram);
+        const auto set = [environment](const char* name, const char* value) {
+            if (value && *value) SDL_SetEnvironmentVariable(environment, name, value, true);
+            else SDL_UnsetEnvironmentVariable(environment, name);
+        };
+        set(kSkippedProgram, launch.skippedProgram);
+        set(kMainProgram, launch.mainProgram.c_str());
+        set(kProgramState, launch.stateFile.c_str());
+        set(kQuickSwitches, launch.quickSwitches ? std::to_string(launch.quickSwitches).c_str() : nullptr);
 #if defined(__linux__)
         if (SDL_GetEnvironmentVariable(environment, LinuxGraphicsRetry::Marker)) {
             SDL_UnsetEnvironmentVariable(environment, LinuxGraphicsRetry::Marker);
@@ -138,28 +176,106 @@ bool StartNewInstance(const char* skippedProgram) noexcept {
     EndProcess();
 }
 
-[[noreturn]] void RestartGame(const char* request, const char* skippedProgram = nullptr) noexcept {
-    RT_LOGF(RT_TAG_OS, "%s: starting the game again\n", request);
-    // Waits for submitted save commits so the new instance reads them. A file still open for
-    // writing is not published, like a window close; the game finishes its saves before it exits.
-    PrepareForAuroraWindowClose();
-    if (!StartNewInstance(skippedProgram)) {
+// returns the file to hand over, empty when it could not be written
+std::string SaveState(const char* request, const ProgramState& state) {
+    const auto file = "program-state-" + std::to_string(RuntimePlatform::CurrentProcessId()) + ".bin";
+    if (state.Save(StatePath(file))) return file;
+    RT_LOGF(RT_TAG_OS, "%s: could not save the state for the next program\n", request);
+    return {};
+}
+
+[[noreturn]] void FinishLaunch(const char* request, const Launch& launch) noexcept {
+    if (!StartNewInstance(launch)) {
+        if (!launch.stateFile.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(StatePath(launch.stateFile), ignored);
+        }
         RT_LOGF(RT_TAG_OS, "%s: closing the game instead\n", request);
     }
     EndProcess();
 }
 
-// only the disc's main program is compiled. any other one counts as finished
-// right away, and those hand back by starting the main program again.
-[[noreturn]] void StartProgram(const char* request, uint32_t pathAddress) noexcept {
-    std::string path;
-    while (path.size() < 256 && Memory::Contains(pathAddress, 1)) {
-        const char c = static_cast<char>(*Memory::GetPointer(pathAddress++, 1));
-        if (!c) break;
-        path += c;
+[[noreturn]] void RestartGame(const char* request, const char* skippedProgram = nullptr,
+                              const ProgramState* state = nullptr) noexcept {
+    RT_LOGF(RT_TAG_OS, "%s: starting the game again\n", request);
+    // Waits for submitted save commits so the new instance reads them. A file still open for
+    // writing is not published, like a window close; the game finishes its saves before it exits.
+    PrepareForAuroraWindowClose();
+    // a reboot always starts the disc's main program
+    Launch launch{.executable = MainProgram(), .skippedProgram = skippedProgram};
+    if (launch.executable.empty()) launch.executable = RuntimePlatform::ExecutablePath().value_or("");
+    if (state) launch.stateFile = SaveState(request, *state);
+    FinishLaunch(request, launch);
+}
+
+// the disc's other programs sit next to this executable, named after their dol
+std::filesystem::path BuiltProgram(const std::string& path) {
+    const auto executable = RuntimePlatform::ExecutablePath();
+    std::string name = path.substr(path.find_last_of('/') + 1);
+    name.resize(std::min(name.size(), name.find_last_of('.')));
+    for (char& c : name) c = SDL_tolower(static_cast<unsigned char>(c));
+    if (!executable || name.empty() ||
+        name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-.") != std::string::npos) return {};
+#if defined(_WIN32)
+    name += ".exe";
+#endif
+    const auto program = executable->parent_path() / name;
+    std::error_code error;
+    return std::filesystem::is_regular_file(program, error) ? program : std::filesystem::path{};
+}
+
+ProgramState TakeState(CpuContext* ctx, std::vector<std::string> arguments) {
+    ProgramState state{.arguments = std::move(arguments)};
+    if (!IsGuestSymbolKnown(GUEST_ADDRESS(OSGetSaveRegion))) {
+        RT_LOGF(RT_TAG_OS, "MAP.txt does not name OSGetSaveRegion, the next program starts without the game's state\n");
+        return state;
     }
-    // an empty path is the main program itself
-    if (path.empty()) RestartGame(request);
+    const uint32_t result = (ctx->gpr[1] - 0x20u) & ~7u;
+    ctx->gpr[3] = result;
+    ctx->gpr[4] = result + 4;
+    GUEST_FUNC(OSGetSaveRegion)(ctx);
+    const uint32_t start = Memory::Read32(result);
+    const uint32_t end = Memory::Read32(result + 4);
+    if (start < end && Memory::Contains(start, end - start)) {
+        const uint8_t* bytes = Memory::GetPointer(start, end - start);
+        state.regionStart = start;
+        state.region.assign(bytes, bytes + (end - start));
+    }
+    return state;
+}
+
+[[noreturn]] void SwitchProgram(const char* request, const std::string& path, Launch launch,
+                                const ProgramState& state) noexcept {
+    RT_LOGF(RT_TAG_OS, "%s: '%s' continues in %s with %zu bytes of state\n", request, path.c_str(),
+            RuntimeConfigFile::PathToUtf8(launch.executable.filename()).c_str(), state.region.size());
+    // two programs that only start each other would go on forever
+    const char* quick = std::getenv(kQuickSwitches);
+    if (SDL_GetTicks() < 10'000) launch.quickSwitches = (quick ? std::atoi(quick) : 0) + 1;
+    if (launch.quickSwitches > 8) {
+        RT_LOGF(RT_TAG_OS, "%s: the game keeps switching between its programs\n", request);
+        CloseGame(request);
+    }
+    launch.stateFile = SaveState(request, state);
+    PrepareForAuroraWindowClose();
+    FinishLaunch(request, launch);
+}
+
+// a program that isn't built counts as finished right away, and those hand
+// back by starting the main program again.
+[[noreturn]] void StartProgram(const char* request, CpuContext* ctx, std::vector<std::string> arguments) noexcept {
+    const std::string path = ProgramState::ReadGuestText(ctx->gpr[3], 256);
+    const auto mainProgram = MainProgram();
+    const auto program = BuiltProgram(path);
+    if (path.empty() || !program.empty() || !mainProgram.empty()) {
+        // the main dol has disc offset zero
+        arguments.insert(arguments.begin(), path.empty() ? "0" : path);
+        Launch launch{.executable = program.empty() ? mainProgram : program};
+        if (launch.executable.empty()) launch.executable = RuntimePlatform::ExecutablePath().value_or("");
+        if (!program.empty())
+            launch.mainProgram = RuntimeConfigFile::PathToUtf8(
+                mainProgram.empty() ? *RuntimePlatform::ExecutablePath() : mainProgram);
+        SwitchProgram(request, path, std::move(launch), TakeState(ctx, std::move(arguments)));
+    }
     const char* skipped = std::getenv(kSkippedProgram);
     if (skipped && path == skipped && SDL_GetTicks() < 60'000) {
         RT_LOGF(RT_TAG_OS, "%s: the game can't continue without '%s', which isn't compiled\n", request, path.c_str());
@@ -176,6 +292,29 @@ void RememberLaunchArguments(int argc, char** argv) {
     g_launchArguments.assign(argv + 1, argv + argc);
 }
 
+void RestoreProgramState() {
+    const char* file = IncomingStateFile();
+    if (!file) return;
+    const auto state = ProgramState::Load(StatePath(file));
+    const bool empty = state && state->arguments.empty() && state->region.empty();
+    if (!state || (!empty && !state->Place(Memory::Read32(0x80003110u)))) {
+        RT_LOGF(RT_TAG_OS, "Could not restore the state of the previous program\n");
+        return;
+    }
+    g_resetCode = state->resetCode;
+    RT_LOGF(RT_TAG_OS, "Restored %zu bytes of state at 0x%08X from the previous program\n",
+            state->region.size(), state->regionStart);
+}
+
+void ForgetProgramState() {
+    const char* file = IncomingStateFile();
+    if (!file) return;
+    std::error_code ignored;
+    std::filesystem::remove(StatePath(file), ignored);
+}
+
+uint32_t ProgramResetCode() { return g_resetCode; }
+
 // OSReturnToMenu (HOME Menu "Wii Menu" and the game's exit-to-menu sections)
 extern "C" void OSReturnToMenu_HLE() {
     CloseGame("OSReturnToMenu");
@@ -191,12 +330,15 @@ extern "C" void OSShutdownSystem_HLE() {
 PPC_NATIVE_OVERRIDE_VOID(OSShutdownSystem, OSShutdownSystem_HLE, (), ());
 
 // OSRestart(resetCode) (HOME Menu "Reset")
-extern "C" void OSRestart_HLE(uint32_t resetCode) {
+extern "C" void OSRestart_HLE(CpuContext* ctx) {
+    const uint32_t resetCode = ctx->gpr[3];
     RT_LOGF(RT_TAG_OS, "OSRestart(resetCode=0x%08X)\n", resetCode);
-    RestartGame("OSRestart");
+    ProgramState state = TakeState(ctx, {"0"});
+    state.resetCode = resetCode | 0x80000000u;
+    RestartGame("OSRestart", nullptr, &state);
 }
 
-PPC_NATIVE_OVERRIDE_VOID(OSRestart, OSRestart_HLE, (uint32_t resetCode), (resetCode));
+PPC_NATIVE_OVERRIDE_VOID(OSRestart, OSRestart_HLE, (CpuContext* ctx), (ctx));
 
 // OSLaunchTitlel(titleIdHigh, titleIdLow, launchCode, ...) (the channel installer)
 extern "C" void OSLaunchTitlel_HLE(CpuContext* ctx) {
@@ -217,13 +359,19 @@ PPC_NATIVE_OVERRIDE_VOID(OSLaunchDiskl, OSLaunchDiskl_HLE, (CpuContext* ctx), (c
 
 // OSExecl(path, arg0, ...) and OSExecv(path, argv) (another program on the same disc)
 extern "C" void OSExecl_HLE(CpuContext* ctx) {
-    StartProgram("OSExecl", ctx->gpr[3]);
+    StartProgram("OSExecl", ctx, ProgramState::ReadArguments([ctx](uint32_t i) {
+        // r4 to r10, then the caller's stack
+        return i < 7 ? ctx->gpr[4 + i] : Memory::Read32(ctx->gpr[1] + 8 + (i - 7) * 4);
+    }));
 }
 
 PPC_NATIVE_OVERRIDE_VOID(OSExecl, OSExecl_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void OSExecv_HLE(CpuContext* ctx) {
-    StartProgram("OSExecv", ctx->gpr[3]);
+    const uint32_t list = ctx->gpr[4];
+    StartProgram("OSExecv", ctx, ProgramState::ReadArguments([list](uint32_t i) {
+        return list ? Memory::Read32(list + i * 4) : 0u;
+    }));
 }
 
 PPC_NATIVE_OVERRIDE_VOID(OSExecv, OSExecv_HLE, (CpuContext* ctx), (ctx));

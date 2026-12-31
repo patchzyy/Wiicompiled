@@ -124,6 +124,44 @@ void ReadCompletionsPreserveOrder() {
             "callback-free block reuse disturbed low-level completions");
 }
 
+void ReadsAreAnsweredInTime() {
+    const std::chrono::steady_clock::time_point start{std::chrono::seconds(1)};
+    std::deque<Dvd::PendingRead> queue;
+    for (int at : {1, 2, 2}) {
+        queue.push_back({0, 0x10, 1});
+        queue.back().due = start + std::chrono::milliseconds(at);
+    }
+    const auto minimum = std::chrono::milliseconds(1);
+    Require(Dvd::SoonestAnswer({0x100, 0x10, -1}) == minimum &&
+            Dvd::SoonestAnswer({0x100, 0x10, 0x69820}) > std::chrono::milliseconds(7), "large read answered at once");
+    const auto success = DvdReadContract::CompletionFor(true);
+    const auto error = DvdReadContract::CompletionFor(false);
+    Require(Dvd::SoonestAnswer({0, 0x10, success.callbackResult}, 0x80000) ==
+            Dvd::SoonestAnswer({0x100, 0x10, 0x80000}), "low-level read timed by interrupt code");
+    Require(Dvd::SoonestAnswer({0, 0x10, error.callbackResult}, 0x80000) == minimum,
+            "failed low-level read timed as a transfer");
+    Dvd::MarkAnsweredReads(queue, start);
+    Require(!queue.front().answered, "read answered while it was asked for");
+    Dvd::MarkAnsweredReads(queue, start + std::chrono::milliseconds(1));
+    Require(queue[0].answered && !queue[1].answered, "later read answered too early");
+    Dvd::MarkAnsweredReads(queue, start + std::chrono::milliseconds(2));
+    Require(queue[1].answered && queue[2].answered, "due reads held back");
+    queue.clear();
+    Dvd::PendingRead read{0x100, 0x10, 0};
+    read.due = start;
+    Dvd::QueueCompletion(queue, read);
+    read.due = start + std::chrono::milliseconds(5);
+    Dvd::QueueCompletion(queue, read);
+    Dvd::MarkAnsweredReads(queue, start);
+    Require(queue.size() == 1 && queue.front().answered, "repeated read put off its answer");
+    read.result = 32;
+    read.due = start + minimum;
+    Dvd::QueueCompletion(queue, read);
+    Require(!queue.front().answered, "callback replacement joined the current batch");
+    Dvd::MarkAnsweredReads(queue, start);
+    Require(!queue.front().answered, "new read inherited the old command's deadline");
+}
+
 void ReadChunkSizes() {
     Require(Dvd::LastReadChunk(0) == 0 && Dvd::LastReadChunk(31) == 31, "wrong short read size");
     Require(Dvd::LastReadChunk(0x80000) == 0x80000 && Dvd::LastReadChunk(0x100000) == 0x80000,
@@ -421,6 +459,7 @@ int main() {
     run("linked image", ReadsLinkedFilesAtPartitionOffsets);
     run("disc read padding", DiscReadsAllowOnlyFinalBlockPadding);
     run("read completion order", ReadCompletionsPreserveOrder);
+    run("read completion time", ReadsAreAnsweredInTime);
     run("read chunk sizes", ReadChunkSizes);
     run("dma result", DmaFailuresReturnDriveInterrupts);
     run("drive register reads", DriveRegisterReads);

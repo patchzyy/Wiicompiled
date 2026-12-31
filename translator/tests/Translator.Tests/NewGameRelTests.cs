@@ -39,6 +39,96 @@ public sealed class NewGameRelTests
     }
 
     [Fact]
+    public void GivesAnotherProgramItsOwnProjectAndModules()
+    {
+        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        var disc = PrepareDisc(workspace, "/sys/mpls_movie/player.dol");
+        var files = Path.Combine(disc, "files");
+        var movie = Path.Combine(files, "sys", "mpls_movie");
+        Directory.CreateDirectory(Path.Combine(movie, "rels"));
+        File.WriteAllBytes(Path.Combine(movie, "rels", "boot.rel"), Module(1, 1));
+        File.WriteAllBytes(Path.Combine(files, "boot.rel"), Module(1, 2));
+        var player = Dol("the player");
+        File.WriteAllBytes(Path.Combine(movie, "player.dol"), player);
+        File.WriteAllBytes(Path.Combine(files, "layer.dol"), Dol("suffix"));
+        var debug = Directory.CreateDirectory(Path.Combine(files, "debug"));
+        File.WriteAllBytes(Path.Combine(debug.FullName, "player.dol"), Dol("wrong player"));
+        File.WriteAllBytes(Path.Combine(files, "debug.dol"), Dol("nothing starts this one"));
+
+        workspace.RunChecked(["new-game", disc]);
+        var projects = Path.Combine(workspace.Root, "projects");
+        Assert.Equal(["test01", "test01-player"], Directory.GetDirectories(projects).Select(Path.GetFileName).Order());
+        var main = TranslationProjectConfig.Load(Path.Combine(projects, "test01", "recomp.yml"));
+        Assert.Equal(Module(1, 2), File.ReadAllBytes(Assert.Single(main.Inputs.Rels).Path));
+        var other = TranslationProjectConfig.Load(Path.Combine(projects, "test01-player", "recomp.yml"));
+        Assert.Equal(player, File.ReadAllBytes(other.Inputs.Dol.Path));
+        Assert.Equal("TEST01", other.Identity.GameId);
+        Assert.Equal(Module(1, 1), File.ReadAllBytes(Assert.Single(other.Inputs.Rels).Path));
+    }
+
+    [Fact]
+    public void ChecksForRsoModulesInEachProgramsFolder()
+    {
+        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        var disc = PrepareDisc(workspace, "/games/first.dol\0games/second.dol");
+        var files = Path.Combine(disc, "files");
+        var folder = Directory.CreateDirectory(Path.Combine(files, "games")).FullName;
+        File.WriteAllBytes(Path.Combine(files, "unrelated.sel"), [42]);
+        uint[] fields = [0x0C, 0x10, 0x30, 0x38, 0x40, 0x48, 0x4C, 0x54, 0x24, 0x28, 0x2C];
+        foreach (var name in new[] { "first", "second" })
+        {
+            var program = SyntheticDolFactory.CreateBytes(0x80004000, sections:
+            [
+                SyntheticDolFactory.Text(0, 0x80004000, [0x3C208001, 0x3C408000, 0x3DA08000, 0x4E800020,
+                    0x9421FFF0, 0x98030023, .. fields.SelectMany(field =>
+                        new[] { 0x80030000 | field, 0x7C001A14u, 0x90030000 | field }), 0x4E800020]),
+                SyntheticDolFactory.Data(1, 0x80006000, Encoding.ASCII.GetBytes(name + "\0shared.rso\0"))
+            ]);
+            File.WriteAllBytes(Path.Combine(folder, name + ".dol"), program);
+        }
+        File.WriteAllBytes(Path.Combine(folder, "shared.rso"), Rso());
+
+        workspace.RunChecked(["new-game", disc]);
+        TranslationProjectConfig Project(string name) =>
+            TranslationProjectConfig.Load(Path.Combine(workspace.Root, "projects", name, "recomp.yml"));
+        Assert.Empty(Project("test01").Inputs.Sels);
+        Assert.Single(Project("test01-first").Inputs.Rsos);
+        Assert.Single(Project("test01-second").Inputs.Rsos);
+    }
+
+    [Fact]
+    public void DropsSymbolTablesWhenTheLinkRetryDropsTheLastModule()
+    {
+        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        var disc = PrepareDisc(workspace, "");
+        var files = Path.Combine(disc, "files");
+        var old = Directory.CreateDirectory(Path.Combine(files, "old")).FullName;
+        // the two tables disagree on the one address the module needs
+        byte[] sel = [.. new byte[0x68], .. "_SDA_BASE_\0"u8];
+        (sel[0x43], sel[0x47], sel[0x4B], sel[0x5C], sel[0x62], sel[0x63]) = (0x58, 16, 0x68, 0x80, 0xFF, 0xF1);
+        File.WriteAllBytes(Path.Combine(files, "main.sel"), sel);
+        sel[0x5D] = 1;
+        File.WriteAllBytes(Path.Combine(old, "old.sel"), sel);
+        byte[] module = [.. Rso(), .. new byte[24], .. "_SDA_BASE_\0"u8];
+        (module[0x3B], module[0x3F], module[0x6F], module[0x73]) = (0x6C, 12, 0x68, 1);
+        (module[0x4F], module[0x53], module[0x57]) = (0x78, 12, 0x84);
+        File.WriteAllBytes(Path.Combine(old, "old.rso"), module);
+
+        workspace.RunChecked(["new-game", disc]);
+        var project = TranslationProjectConfig.Load(Path.Combine(workspace.Root, "projects", "test01", "recomp.yml"));
+        Assert.Empty(project.Inputs.Rsos);
+        Assert.Empty(project.Inputs.Sels);
+    }
+
+    private static byte[] Rso()
+    {
+        var module = new byte[0x6C];
+        (module[11], module[15], module[0x20], module[0x63], module[0x67]) = (2, 0x58, 1, 0x68, 4);
+        BinaryPrimitives.WriteUInt32BigEndian(module.AsSpan(0x68), 0x4E800020);
+        return module;
+    }
+
+    [Fact]
     public void FindsModulesWithAnotherExtensionByTheirHeader()
     {
         using var workspace = StepProvenanceWorkspace.Create(prepare: false);
@@ -117,13 +207,15 @@ public sealed class NewGameRelTests
         var disc = Path.Combine(workspace.Root, "disc");
         var sys = Directory.CreateDirectory(Path.Combine(disc, "sys")).FullName;
         File.WriteAllBytes(Path.Combine(sys, "boot.bin"), [.. "TEST01"u8, .. new byte[90]]);
-        File.WriteAllBytes(Path.Combine(sys, "main.dol"), SyntheticDolFactory.CreateBytes(0x80004000, sections:
-        [
-            SyntheticDolFactory.Text(0, 0x80004000, 0x3C208001, 0x3C408000, 0x3DA08000, 0x4E800020),
-            SyntheticDolFactory.Data(1, 0x80006000, Encoding.ASCII.GetBytes(player + "\0"))
-        ]));
+        File.WriteAllBytes(Path.Combine(sys, "main.dol"), Dol(player));
         return disc;
     }
+
+    private static byte[] Dol(string text) => SyntheticDolFactory.CreateBytes(0x80004000, sections:
+    [
+        SyntheticDolFactory.Text(0, 0x80004000, 0x3C208001, 0x3C408000, 0x3DA08000, 0x4E800020),
+        SyntheticDolFactory.Data(1, 0x80006000, Encoding.ASCII.GetBytes(text + "\0"))
+    ]);
 
     private static byte[] Module(byte id, byte variant) =>
         [0, 0, 0, id, .. new byte[12], 0, 0, 0, 0x48, .. new byte[51], variant];

@@ -480,7 +480,7 @@ public sealed class FunctionTranslator
         {
             entryLabel = irBlocks.Count > 0 ? irBlocks[0].Label : "entry";
         }
-        return new IrFunction(functionName, entryLabel, irBlocks);
+        return FloatResultFlags.Apply(new IrFunction(functionName, entryLabel, irBlocks));
     }
 
     /// <summary>

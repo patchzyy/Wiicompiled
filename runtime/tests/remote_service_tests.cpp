@@ -46,41 +46,64 @@ bool opened = false, closed = false;
 const bool reconnect = std::getenv("TEST_REMOTE_RECONNECT") != nullptr;
 std::atomic<bool> asleep{false};
 std::atomic<bool> listening{false};
+
+// two remotes, where only the second one comes back after it turns off
+struct {
+    char name[2];
+    std::atomic<bool> off;
+} two[] = {{"a", false}, {"b", false}};
+const bool useTwo = std::getenv("TEST_REMOTE_TWO") != nullptr;
+const bool staysOn = std::getenv("TEST_REMOTE_STAYS_ON") != nullptr;
+std::atomic<int> firstLeds{-1};
+auto& Named(std::string_view name) { return two[name == "b"]; }
 }
 
 namespace Wiimote::Platform {
-Capabilities Query() { return {reconnect, true}; }
+Capabilities Query() { return {reconnect, !staysOn}; }
 bool HasPairedRemote() { listening = true; return true; }
-bool PowerOff(const std::string&) {
+bool PowerOff(const std::string& address) {
+    if (useTwo) {
+        Named(address).off = true;
+        return true;
+    }
     if (reconnect) asleep = true;
     else CHECK(closed);
     return true;
 }
-bool MaybeConnected(const std::string&) {
+bool MaybeConnected(const std::string& address) {
+    if (useTwo) return address == "b" ? !Named(address).off.exchange(false) : !Named(address).off;
     // simulate a button wake on the same hid path with no device change notification
     return !reconnect || (listening && !asleep.exchange(false));
 }
 bool Usable(const SDL_hid_device_info&) { return true; }
 std::string NameFor(const std::string&, const SDL_hid_device_info&) { return "Nintendo RVL-CNT-01-TR"; }
-std::string AddressFor(const SDL_hid_device_info&) { return "001122334455"; }
+std::string AddressFor(const SDL_hid_device_info& info) { return useTwo ? info.path : "001122334455"; }
 std::string Notice() { return {}; }
 int DiscoverAndPair(const std::atomic<bool>&, std::string&, bool) { CHECK(false); return 0; }
 }
 
 int SDLCALL SDL_hid_init() { return 0; }
-int SDLCALL SDL_hid_exit() { CHECK(closed); return 0; }
+int SDLCALL SDL_hid_exit() { CHECK(closed || useTwo); return 0; }
 const char* SDLCALL SDL_GetError() { return ""; }
 Uint32 SDLCALL SDL_hid_device_change_count() { return 1; }
 void SDLCALL SDL_hid_free_enumeration(SDL_hid_device_info*) {}
 SDL_hid_device_info* SDLCALL SDL_hid_enumerate(unsigned short, unsigned short) {
     static char path[] = "remote";
-    static SDL_hid_device_info info{};
+    static SDL_hid_device_info info{}, second{};
+    if (useTwo) {
+        info.path = two[0].name;
+        second.path = two[1].name;
+        info.product_id = second.product_id = 0x0306;
+        info.next = &second;
+        return &info;
+    }
     info.path = path;
     info.product_id = 0x0330;
     return &info;
 }
 
-SDL_hid_device* SDLCALL SDL_hid_open_path(const char*) {
+SDL_hid_device* SDLCALL SDL_hid_open_path(const char* path) {
+    if (useTwo) return reinterpret_cast<SDL_hid_device*>(&Named(path));
     // one physical connection across every game
     if (reconnect && closed) opened = closed = false;
     CHECK(!std::exchange(opened, true));
@@ -88,11 +111,16 @@ SDL_hid_device* SDLCALL SDL_hid_open_path(const char*) {
 }
 
 int SDLCALL SDL_hid_close(SDL_hid_device*) {
+    if (useTwo) return 0;
     CHECK(opened && !std::exchange(closed, true));
     return 0;
 }
 
-int SDLCALL SDL_hid_write(SDL_hid_device*, const unsigned char* data, size_t size) {
+int SDLCALL SDL_hid_write(SDL_hid_device* device, const unsigned char* data, size_t size) {
+    if (useTwo) {
+        if (device == reinterpret_cast<SDL_hid_device*>(&two[0]) && data[0] == 0x11) firstLeds = data[1];
+        return static_cast<int>(size);
+    }
     std::lock_guard lock(mutex);
     static size_t nextId = 0;
     static bool unplug = false, stopped = false;
@@ -142,7 +170,18 @@ int SDLCALL SDL_hid_write(SDL_hid_device*, const unsigned char* data, size_t siz
     return static_cast<int>(size);
 }
 
-int SDLCALL SDL_hid_read_timeout(SDL_hid_device*, unsigned char* data, size_t size, int ms) {
+int SDLCALL SDL_hid_read_timeout(SDL_hid_device* device, unsigned char* data, size_t size, int ms) {
+    if (useTwo) {
+        const auto& remote = device == reinterpret_cast<SDL_hid_device*>(&two[1]) ? two[1] : two[0];
+        if (remote.off) return -1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(ms, 20)));
+        // press a on the second remote once the first one's player light goes out
+        if (!staysOn || &remote == &two[0] || firstLeds != 0) return 0;
+        const uint8_t press[] = {0x30, 0, 8};
+        CHECK(size >= sizeof(press));
+        std::copy(std::begin(press), std::end(press), data);
+        return sizeof(press);
+    }
     std::unique_lock lock(mutex);
     if (asleep) return -1;
     if (!ready.wait_for(lock, std::chrono::milliseconds(ms), [] { return !reports.empty(); })) return 0;
@@ -176,6 +215,11 @@ int main(int argc, char** argv) {
     CHECK(client);
     if (mode == "unavailable") {
         CHECK(!client->IsAttached(0) && !client->Notice().empty());
+        Wiimote::DisconnectRemoteService();
+        return 0;
+    }
+    if (mode == "only-first") {
+        CHECK(client->IsAttached(0) && !client->IsAttached(1) && client->Waiting() == 0);
         Wiimote::DisconnectRemoteService();
         return 0;
     }

@@ -2,7 +2,9 @@
 
 #include "hle/dvd_contract.h"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <deque>
 #include <istream>
 #include <string_view>
@@ -21,15 +23,42 @@ struct PendingRead {
     int32_t result;
     bool file = false;
     uint32_t executingBlock = 0;
+    bool answered = false;
+    // when the drive answers
+    std::chrono::steady_clock::time_point due{};
 };
 
 inline void QueueCompletion(std::deque<PendingRead>& pending, PendingRead read) {
     if (read.block) {
         const auto previous = std::find_if(pending.begin(), pending.end(),
             [&](const PendingRead& item) { return item.block == read.block; });
-        if (previous != pending.end()) pending.erase(previous);
+        if (previous != pending.end()) {
+            // a game that asks again and again still gets its answer
+            if (read.callback == previous->callback && read.result == previous->result && read.file == previous->file)
+                read.due = std::min(read.due, previous->due);
+            pending.erase(previous);
+        }
     }
     if (read.callback) pending.push_back(read);
+}
+
+// A drive never answers while the code that asked is still on its way to wait for it. Games count on that: they start a
+// read, get the next buffer ready and then sleep until the callback wakes them, without looking whether it already came
+// (Carnival Games). This is about ten times as fast as the drive.
+inline std::chrono::nanoseconds SoonestAnswer(const PendingRead& read, uint32_t dmaLength = 0) {
+    constexpr int64_t kNanosPerByte = 15;
+    // low-level callbacks receive an interrupt code, not the byte count
+    const uint32_t bytes = read.block ? std::max(read.result, 0)
+        : read.result == DvdReadContract::kInterruptTransferComplete ? dmaLength : 0;
+    return std::chrono::milliseconds(1) + std::chrono::nanoseconds(bytes * kNanosPerByte);
+}
+
+// a callback can remove a later read and queue another in its place
+inline void MarkAnsweredReads(std::deque<PendingRead>& pending, std::chrono::steady_clock::time_point now) {
+    for (auto& read : pending) {
+        if (read.due > now) break;
+        read.answered = true;
+    }
 }
 
 struct DriveRegisters {

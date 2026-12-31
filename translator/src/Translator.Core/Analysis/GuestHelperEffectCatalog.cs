@@ -125,6 +125,7 @@ public static class GuestHelperEffectCatalog
     private static readonly string[] FpscrAndGqrHelpers =
     {
         "PPC_Mffs", "PPC_Mtfsb0", "PPC_Mtfsb1", "PPC_Mtfsf", "PPC_Mtfsfi", "PPC_RecordFpscr",
+        "PPC_SetResultFlags", "PPC_PsSetResultFlags", "PPC_SetCompareFlags",
         "PPC_PsqL", "PPC_PsqSt",
         // Compares its explicit arguments and either returns or stops the program.
         "PPC_CheckGqrInvariant", "PPC_CheckSummaryOverflow"

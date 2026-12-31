@@ -11,6 +11,7 @@
 #include "abi_bridge.h"
 #include "memory.h"
 #include "hle_stubs.h"
+#include "os_exit.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
 #include "system_bridge.h"
@@ -100,17 +101,17 @@ extern "C" uint32_t OS__GetConsoleType(uint32_t /*r4*/, uint32_t /*r5*/, uint32_
 // Register the function
 PPC_NATIVE_OVERRIDE(OSGetConsoleType, OS__GetConsoleType, uint32_t, (uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8, uint32_t r31), (r4, r5, r6, r7, r8, r31));
 
-// OSGetResetCode: real version reads MMIO 0xCC003024; we always report
-// Cold Boot (0).
+// OSGetResetCode: real version reads MMIO 0xCC003024; we report
+// Cold Boot (0) unless a restart or another program of the disc started this one.
 extern "C" uint32_t OSGetResetCode_HLE()
 {
     // Log occasionally just to track boot flow
     static bool logged = false;
     if (!logged) {
-        RT_LOG(RT_TAG_OS) << "OSGetResetCode_HLE called: returning 0 (Cold Boot)" << std::endl;
+        RT_LOG(RT_TAG_OS) << "OSGetResetCode_HLE called: returning 0x" << std::hex << ProgramResetCode() << std::dec << std::endl;
         logged = true;
     }
-    return 0; 
+    return ProgramResetCode();
 }
 
 // Register the function
@@ -225,12 +226,11 @@ extern "C" void PPCMthid2_HLE(CpuContext* ctx)
 }
 PPC_NATIVE_OVERRIDE_VOID(PPCMthid2, PPCMthid2_HLE, (CpuContext* ctx), (ctx));
 
-PPC_SPR_STUB_BODY(PPCMfwpar_HLE,
-                  "PPCMfwpar called (stubbed) - Move From Write Pipe Address Register")
-PPC_NATIVE_OVERRIDE_VOID(PPCMfwpar, PPCMfwpar_HLE, (), ());
+// the write pipe stays at the gpu's address and is always empty, which games wait for
+extern "C" uint32_t PPCMfwpar_HLE() { return 0x0C008000u; }
+PPC_NATIVE_OVERRIDE(PPCMfwpar, PPCMfwpar_HLE, uint32_t, (), ());
 
-PPC_SPR_STUB_BODY(PPCMtwpar_HLE,
-                  "PPCMtwpar called (stubbed) - Move To Write Pipe Address Register")
+extern "C" void PPCMtwpar_HLE() {}
 PPC_NATIVE_OVERRIDE_VOID(PPCMtwpar, PPCMtwpar_HLE, (), ());
 
 PPC_SPR_STUB_BODY(PPCMthid4_HLE, "PPCMthid4 called (stubbed) - Move To HID4")

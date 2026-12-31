@@ -52,20 +52,60 @@ def main(service, client):
     with child(service, env=dict(env, TEST_REMOTE_RECONNECT="1"), stdout=subprocess.PIPE, encoding="utf-8") as host:
         lines = queue.Queue()
         threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()
-        attached = "v1\t1\t0\t0\t\t1,4,0\t-\t-\t-"
-        expect_line(lines, attached)
-        for _ in range(2):
+        # every connection has its own number, so a replaced remote can't pass for the old one
+        attached = "v1\t1\t0\t0\t\t1,4,0,{}\t-\t-\t-"
+        expect_line(lines, attached.format(1))
+        for connection in (2, 3):
             host.stdin.write("disconnect 0\n")
             host.stdin.flush()
             expect_line(lines, "v1\t1\t0\t0\t\t-\t-\t-\t-")
-            expect_line(lines, attached)
+            expect_line(lines, attached.format(connection))
+        host.stdin.close()
+
+    # a remote that comes back alone keeps its slot in a game, and is player one after it
+    with child(service, env=dict(env, TEST_REMOTE_TWO="1"), stdout=subprocess.PIPE, encoding="utf-8") as host:
+        lines = queue.Queue()
+        threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()
+        nobody, both, second, returned, first = (f"v1\t0\t0\t0\t\t{slots}\t-\t-" for slots in
+                                                 ("-\t-", "0,-1,0,1\t0,-1,0,2", "-\t0,-1,0,2", "-\t0,-1,0,3", "0,-1,0,4\t-"))
+        expect_line(lines, both)
+        for command, expected in (("launch", "launched"), ("disconnect 0", second), ("disconnect 1", nobody),
+                                  (None, returned), ("ended", None), ("disconnect 1", nobody), (None, first)):
+            if command:
+                host.stdin.write(command + "\n")
+                host.stdin.flush()
+            if expected:
+                expect_line(lines, expected)
+        host.stdin.close()
+
+    # without power off a disconnected remote only sleeps, and is player one when it wakes up alone
+    with child(service, env=dict(env, TEST_REMOTE_TWO="1", TEST_REMOTE_STAYS_ON="1"), stdout=subprocess.PIPE,
+               encoding="utf-8") as host:
+        lines = queue.Queue()
+        threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()
+        expect_line(lines, both)
+        for command, expected in (("disconnect 0", second), ("disconnect 1", nobody)):
+            host.stdin.write(command + "\n")
+            host.stdin.flush()
+            expect_line(lines, expected)
+        promoted = second.replace("-\t0,-1,0,2", "0,-1,0,2\t-")
+        expect_line(lines, promoted)
+        # closing a game must not wake the remote the launcher disconnected
+        for _ in range(2):
+            host.stdin.write("launch\n")
+            host.stdin.flush()
+            expect_line(lines, "launched")
+            subprocess.run([client, "only-first"], env=env, check=True, timeout=5)
+            expect_line(lines, promoted)
+            host.stdin.write("ended\n")
+            host.stdin.flush()
         host.stdin.close()
 
     with child(service, env=env, stdout=subprocess.PIPE, encoding="utf-8") as host:
         lines = queue.Queue()
         threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()
-        idle = "v1\t0\t0\t0\t\t1,4,0\t-\t-\t-"
-        playing = "v1\t0\t0\t1\t\t1,3,1\t-\t-\t-"
+        idle = "v1\t0\t0\t0\t\t1,4,0,1\t-\t-\t-"
+        playing = "v1\t0\t0\t1\t\t1,3,1,1\t-\t-\t-"
         expect_line(lines, idle)
         for mode in ("close", "crash", "close", "launcher-exit"):
             host.stdin.write("launch\n")

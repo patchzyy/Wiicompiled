@@ -26,6 +26,7 @@ void VI_HLE_SetLateTickStart(bool enabled);
 void VI_HLE_NoteDrawThread();
 void VI_HLE_NoteGuestWait();
 bool VI_HLE_IsAdvancingRetrace();
+uint32_t VI_HLE_TvFormat();
 void GX_HLE_PresentDisplayCopy(bool paced = true);
 enum class XfbPresent { Wait, Paced, OnCopy };
 struct XfbCopy;
@@ -41,6 +42,8 @@ void Audio_HLE_PollDeferred();
 bool OS_HLE_InterruptsEnabled() noexcept;
 extern "C" void OS_HLE_ProcessAlarmsDeferred(int maxToProcess);
 void OS_HLE_RescheduleAfterWait();
+// lets the other guest threads run for this long, as a synchronous device request does. does nothing where that can't be.
+void OS_HLE_BlockThread(uint64_t ticks);
 extern "C" void OS_HLE_BeginDeferredGuestCallbacks();
 extern "C" void OS_HLE_EndDeferredGuestCallbacks();
 

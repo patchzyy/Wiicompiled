@@ -52,6 +52,27 @@ enum NANDOpenFlag {
 
 namespace NandFile {
 
+// the file system moves whole clusters and keeps the last one.
+class ClusterCache {
+public:
+    static constexpr uint32_t kSize = 0x4000;
+
+    // how many clusters the flash has to move for this.
+    uint32_t Touch(int32_t fd, uint32_t offset, uint32_t length) {
+        if (length == 0) return 0;
+        const uint32_t first = offset / kSize;
+        const uint32_t last = (offset + length - 1) / kSize;
+        const bool kept = fd == m_fd && first == m_cluster;
+        m_fd = fd;
+        m_cluster = last;
+        return last - first + (kept ? 0 : 1);
+    }
+
+private:
+    int32_t m_fd = -1;
+    uint32_t m_cluster = 0;
+};
+
 inline uint8_t SafeOpenStage(uint32_t access) {
     return access == 1 ? 2 : 5;
 }
@@ -266,6 +287,7 @@ struct Handle {
     int32_t mode = 0;
     std::filesystem::path target;
     bool exclusive = false;
+    bool written = false;
     std::shared_ptr<std::atomic_bool> failed;
 };
 
@@ -415,6 +437,12 @@ inline std::optional<int32_t> Write(FILE* file, int32_t mode, const void* buffer
     if (mode == 3 && std::fseek(file, 0, SEEK_CUR) != 0) return std::nullopt;
     if (std::fwrite(buffer, 1, length, file) != length || std::fflush(file) != 0) return std::nullopt;
     return static_cast<int32_t>(length);
+}
+
+inline std::optional<int32_t> Write(Handle& handle, const void* buffer, uint32_t length) {
+    const auto moved = Write(handle.file, handle.mode, buffer, length);
+    if (moved && *moved > 0) handle.written = true;
+    return moved;
 }
 
 inline std::optional<int32_t> SeekTarget(int64_t position, int64_t size, int32_t offset, int32_t whence) {

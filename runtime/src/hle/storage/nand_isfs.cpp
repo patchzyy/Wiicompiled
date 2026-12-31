@@ -7,6 +7,7 @@
 #include "es_view.h"
 #include "nand_file.h"
 #include "nand_usage.h"
+#include "sdio_slot.h"
 
 #include "disc_info.h"
 #include "discord_presence.h"
@@ -70,7 +71,8 @@ static constexpr int32_t ISFS_DEV_FD = 1;
 static constexpr int32_t DI_DEV_FD = 2;
 static constexpr int32_t ES_DEV_FD = 3;
 static constexpr int32_t DOLPHIN_DEV_FD = 4;
-// devices that open but do nothing, like dolphin's stubs
+static constexpr int32_t SDIO_DEV_FD = 7; // bluetooth owns 5
+// opens but does nothing, like dolphin's stub
 static constexpr int32_t STUB_DEV_FD = 6;
 static constexpr int32_t IOS_NO_ENTRY = -6;
 static constexpr int32_t ES_EINVAL = -1017;
@@ -451,7 +453,10 @@ extern "C" int32_t NAND_IOS_Open_HLE(uint32_t pathPtr, uint32_t mode) {
             Dvd::EnsureDiscIndex();
             return DI_DEV_FD;
         }
-        if (std::strcmp(path, "/dev/sdio/slot1") == 0 || std::strcmp(path, "/dev/usb/oh1") == 0) {
+        if (std::strcmp(path, "/dev/sdio/slot0") == 0 || std::strcmp(path, "/dev/sdio/slot1") == 0) {
+            return SDIO_DEV_FD;
+        }
+        if (std::strcmp(path, "/dev/usb/oh1") == 0) {
             return STUB_DEV_FD;
         }
         if (std::strcmp(path, "/dev/es") == 0) {
@@ -502,7 +507,7 @@ PPC_NATIVE_OVERRIDE(IOS_Open, NAND_IOS_Open_HLE, int32_t, (uint32_t pathPtr, uin
 
 extern "C" int32_t NAND_IOS_Close_HLE(uint32_t fd) {
     if (fd == ISFS_DEV_FD || fd == DI_DEV_FD || fd == ES_DEV_FD || fd == DOLPHIN_DEV_FD ||
-        fd == STUB_DEV_FD) {
+        fd == SDIO_DEV_FD || fd == STUB_DEV_FD) {
         return ISFS_OK;
     }
     if (GetShaHandle(static_cast<int32_t>(fd))) {
@@ -554,7 +559,7 @@ extern "C" int32_t NAND_IOS_Write_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t 
     }
     MemoryInline::OpenHeldPages(bufferPtr, length, false);
     const auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
-    return NandFile::Write(handle->file, handle->mode, buffer, length).value_or(ISFS_EACCESS);
+    return NandFile::Write(*handle, buffer, length).value_or(ISFS_EACCESS);
 }
 PPC_NATIVE_OVERRIDE(IOS_Write, NAND_IOS_Write_HLE, int32_t, (uint32_t fd, uint32_t bufferPtr, uint32_t length), (fd, bufferPtr, length));
 
@@ -626,6 +631,7 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
 {
 
     if (fd == STUB_DEV_FD) return ISFS_OK;
+    if (fd == SDIO_DEV_FD) return EmptySdSlot::Ioctl(cmd, inBufPtr, inLen, outBufPtr, outLen);
     if (fd == DI_DEV_FD) {
         return Dvd::Ioctl(cmd, inBufPtr, inLen, outBufPtr, outLen);
     }
@@ -980,6 +986,7 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
 {
 
     if (fd == STUB_DEV_FD) return ISFS_OK;
+    if (fd == SDIO_DEV_FD) return EmptySdSlot::Ioctlv(cmd, numIn, numOut, vectorPtr);
     if (fd == DI_DEV_FD) {
         return Dvd::Ioctlv(cmd, numIn, numOut, vectorPtr);
     }

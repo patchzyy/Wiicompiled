@@ -155,6 +155,7 @@ struct MappedRemote {
     std::string device, deviceId;
     bool exclusive = false;
     bool preferPad = false;
+    bool remotePlayed = false;
     std::atomic<bool> reserved{false};
     std::atomic<bool> active{false};
     std::atomic<int> exclusivePort{-1};
@@ -205,7 +206,10 @@ void SampleMapped() {
     if (mapped->link == Bluetooth::LinkState::Down && mapped->connected != mapped->active) {
         // reserve before checking so the standalone scanner can't claim the slot in between
         mapped->reserved = mapped->connected;
-        if (mapped->connected && !mapped->preferPad && Backend().Slot(0).attached) {
+        const auto remote = Backend().Slot(0);
+        // one that already slept before the game started can't play. the game can still wake one it put to sleep.
+        const bool remotePlays = remote.attached && (!remote.asleep || mapped->remotePlayed);
+        if (mapped->connected && !mapped->preferPad && remotePlays) {
             mapped->reserved = false;
         } else {
             mapped->active = mapped->connected;
@@ -305,6 +309,7 @@ void GameHost::OnLinkStateChanged(size_t slot, Bluetooth::LinkState state) {
             }
             return;
         }
+        mapped->remotePlayed |= state == Bluetooth::LinkState::Ready;
     }
     if (state == Bluetooth::LinkState::Down) {
         m_extensions[slot] = {};
@@ -383,9 +388,11 @@ void Initialize() {
         const auto extension = type->second == "classic" ? Extension::Classic :
                                type->second == "nunchuk" ? Extension::Nunchuk : Extension::None;
         mapped = std::make_unique<MappedRemote>(extension);
-        mapped->preferPad = pointer != config.end() && pointer->second == "stick";
+        const auto padFirst = config.find("pad_first");
+        mapped->preferPad = (padFirst != config.end() && padFirst->second == "true") ||
+                            (pointer != config.end() && pointer->second == "stick");
         for (const auto& [key, sources] : config) {
-            if (key == "extension" || key == "pointer") continue;
+            if (key == "extension" || key == "pointer" || key == "pad_first") continue;
             if (key == "device_id") { mapped->deviceId = sources; continue; }
             if (key == "exclusive") { mapped->exclusive = sources == "true"; continue; }
             if (key == "device") { mapped->device = sources; continue; }

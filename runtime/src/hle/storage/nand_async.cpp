@@ -196,7 +196,11 @@ extern "C" int32_t NANDSafeClose_HLE(uint32_t fileInfoPtr) {
     if (!closed) return NAND_RESULT_INVALID;
     const int32_t fd = static_cast<int32_t>(Memory::Read32(fileInfoPtr));
     const int32_t result = CommitAndCloseFd("NANDSafeClose", fd);
-    if (result == NAND_RESULT_OK) NandMarkClosed(fileInfoPtr, *closed);
+    if (result == NAND_RESULT_OK) {
+        const bool written = Memory::Read8(fileInfoPtr + 0x88) >= 2;
+        NandMarkClosed(fileInfoPtr, *closed);
+        if (written) TakeFileTableTime();
+    }
     return result;
 }
 PPC_NATIVE_OVERRIDE(NANDSafeClose, NANDSafeClose_HLE, int32_t, (uint32_t fileInfoPtr), (fileInfoPtr));

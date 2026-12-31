@@ -57,6 +57,7 @@ void LogNandError(const char* func, const char* fmt, ...);
 inline bool NandValidAsyncCommand(uint32_t callback, uint32_t block) {
     return callback && block && Memory::Contains(block, 8);
 }
+void TakeFileTableTime();
 inline void NandMarkClosed(uint32_t fileInfoPtr, uint8_t mark) {
     if (mark == NAND_OPEN_FLAG_SAFE_CLOSED) {
         Memory::Write8(fileInfoPtr + 0x89, NandFile::SafeCloseStage(Memory::Read8(fileInfoPtr + 0x88)));

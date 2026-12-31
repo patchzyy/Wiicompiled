@@ -691,6 +691,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     if (split && presentedXfb) {
         GxWorker::Run([split, splitLines] { AuroraShowDisplayCopies(split, splitLines); });
     }
+    if (!presentedXfb) GxWorker::Run([] { AuroraShowBlack(); });
     const bool beginDeferred = EndAuroraFrame(/*deferSync=*/paceToRetrace);
     // Pacing can run guest callbacks that record the next frame.
     g_auroraFrameActive.store(false, std::memory_order_release);
@@ -772,7 +773,7 @@ XfbPresent VI_HLE_SetXfbReady(const XfbCopy& copy, bool clear) {
         g_vi.copies = {};
         return present ? XfbPresent::Paced : XfbPresent::Wait;
     }
-    return g_vi.copies.Copy(g_vi.output.display.ready, clear) ? XfbPresent::OnCopy : XfbPresent::Wait;
+    return g_vi.copies.Copy(g_vi.output.display.ready, clear, g_vi.output.pieces) ? XfbPresent::OnCopy : XfbPresent::Wait;
 }
 
 extern "C" void VIInit_HLE(CpuContext* ctx)
@@ -792,11 +793,24 @@ extern "C" void __VIInit_HLE(CpuContext* ctx)
 }
 PPC_NATIVE_OVERRIDE_VOID(__VIInit, __VIInit_HLE, (CpuContext* ctx), (ctx));
 
+// a retrace that is already due belongs to the callback before the new one. what a long stall leaves after that is
+// dropped, as only one can be pending on the console.
+static void DeliverDueRetraces() {
+    if (!OS_HLE_InterruptsEnabled() || VI_HLE_IsAdvancingRetrace()) return;
+    const auto cutoff = Clock::now();
+    VI_HLE_ProcessRetracesDeferred(8);
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    if (!g_vi.initialized) return;
+    const auto late = cutoff - g_vi.lastRetrace;
+    if (late >= g_vi.retraceInterval) g_vi.lastRetrace += late / g_vi.retraceInterval * g_vi.retraceInterval;
+}
+
 // -----------------------------------------------------------------------------
 // VISetPreRetraceCallback
 // -----------------------------------------------------------------------------
 extern "C" void VISetPreRetraceCallback_HLE(CpuContext* ctx)
 {
+    DeliverDueRetraces();
     const uint32_t newCb = ctx ? ctx->gpr[3] : 0;
     uint32_t prev = 0;
     {
@@ -815,6 +829,7 @@ PPC_NATIVE_OVERRIDE_VOID(VISetPreRetraceCallback, VISetPreRetraceCallback_HLE, (
 // -----------------------------------------------------------------------------
 extern "C" void VISetPostRetraceCallback_HLE(CpuContext* ctx)
 {
+    DeliverDueRetraces();
     const uint32_t newCb = ctx ? ctx->gpr[3] : 0;
     uint32_t prev = 0;
     {
@@ -956,6 +971,12 @@ extern "C" void VIGetNextFrameBuffer_HLE(CpuContext* ctx) {
     ViSetR3(ctx, g_vi.output.flushed.frameBuffer);
 }
 PPC_NATIVE_OVERRIDE_VOID(VIGetNextFrameBuffer, VIGetNextFrameBuffer_HLE, (CpuContext* ctx), (ctx));
+
+uint32_t VI_HLE_TvFormat() {
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    EnsureInitializedLocked();
+    return g_vi.output.current.TvFormat();
+}
 
 extern "C" void VIGetTvFormat_HLE(CpuContext* ctx) {
     ViSetR3(ctx, CurrentViOutput(ctx).TvFormat());

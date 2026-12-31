@@ -31,6 +31,8 @@ public sealed class PollLoops
         ["OSRestoreInterrupts"] = new(GprReads: 1u << 3),
         ["OSGetTime"] = new(Effect: Effect.ReadsClock),
         ["__OSGetSystemTime"] = new(Effect: Effect.ReadsClock),
+        // the break point the gpu stands at moves in an interrupt
+        ["GXReadDrawSync"] = new(Effect: Effect.ReadsClock),
         ["OSYieldThread"] = new(),
         ["OSWakeupThread"] = new(GprReads: 1u << 3),
         ["PPCSync"] = new(),
@@ -42,7 +44,8 @@ public sealed class PollLoops
     {
         "PPC_Cntlzw", "PPC_GetCarry", "PPC_UpdateCarryAdd", "PPC_UpdateCarrySub", "PPC_UpdateCarryShiftRight",
         "PPC_CrLogical", "PPC_CrSetBit", "PPC_Mcrf", "PPC_Fcmp", "PPC_ReadSpr",
-        "PPC_LoadHalfwordByteReverse", "PPC_LoadWordByteReverse"
+        "PPC_LoadHalfwordByteReverse", "PPC_LoadWordByteReverse",
+        "PPC_Fadds", "PPC_Fsubs", "PPC_Fmuls", "PPC_Fdivs"
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     // what a call may change under the EABI: r0, r3-r12, f0-f13, CR0, CR1, CR5-CR7, XER, CTR, LR, FPSCR
@@ -280,7 +283,7 @@ public sealed class PollLoops
         // a waiting loop may reset a register to a constant on every pass, but so may a small state
         // machine that ends by itself
         mayIdle = !CarriesRegister(function, body, header, constants: true);
-        return !IsClockRead(body) && !CarriesStackSlot(body, header) &&
+        return !IsClockRead(body) && !CarriesStackSlot(function, body, header) &&
                (mayIdle || !CarriesRegister(function, body, header, constants: false));
     }
 
@@ -346,11 +349,12 @@ public sealed class PollLoops
     }
 
     /// <summary>Whether an iteration may read a stack slot that an earlier one wrote.</summary>
-    private static bool CarriesStackSlot(IReadOnlyList<IrBasicBlock> body, string header)
+    private static bool CarriesStackSlot(IrFunction function, IReadOnlyList<IrBasicBlock> body, string header)
     {
         var stores = body.SelectMany(static block => block.Instructions).OfType<IrStore>().ToArray();
         if (stores.Length == 0) return false;
 
+        var stack = StackAddressFacts.Build(function);
         // the header runs before every other block on each iteration. a spill there
         // is available after an exit check, unlike a store on just one branch.
         var headerStores = body.Single(block => block.Label == header).Instructions.OfType<IrStore>()
@@ -362,11 +366,11 @@ public sealed class PollLoops
             {
                 if (instruction is IrStore store)
                     written.Add((store.Address.Offset, store.SizeBytes));
-                else if (instruction is IrLoad load && IsStackSlot(load.Address) &&
-                         !written.Contains((load.Address.Offset, load.SizeBytes)) &&
-                         (block.Label == header || !headerStores.Contains((load.Address.Offset, load.SizeBytes))) &&
-                         stores.Any(other => other.Address.Offset < load.Address.Offset + load.SizeBytes &&
-                                             load.Address.Offset < other.Address.Offset + other.SizeBytes))
+                else if (instruction is IrLoad load && stack.TryResolve(load.Address, out var offset) &&
+                         !written.Contains((offset, load.SizeBytes)) &&
+                         (block.Label == header || !headerStores.Contains((offset, load.SizeBytes))) &&
+                         stores.Any(other => other.Address.Offset < offset + load.SizeBytes &&
+                                             offset < other.Address.Offset + other.SizeBytes))
                     return true;
             }
         }

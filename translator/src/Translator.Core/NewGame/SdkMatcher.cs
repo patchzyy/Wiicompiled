@@ -203,25 +203,55 @@ public static class SdkMatcher
         return matches;
     }
 
-    // the sdk rebases eight tables and three entry points on the object in r3.
-    // the similar sel initializer has no module entry points.
+    // the sdk rebases eight tables and three entry points on the object in r3, or on a copy in unoptimized builds.
+    // the similar sel initializer has no module entry points, and the unlink twin subtracts the object.
     internal static bool IsRsoLocate(ReadOnlySpan<uint> words)
     {
         const uint tables = (1u << 3) | (1u << 4) | (1u << 12) | (1u << 14) |
             (1u << 16) | (1u << 18) | (1u << 19) | (1u << 21);
         const uint entries = (1u << 9) | (1u << 10) | (1u << 11);
-        uint loads = 0, stores = 0;
-        var bss = false;
-        foreach (var op in words[..Math.Min(words.Length, 128)])
+        Span<uint> loads = stackalloc uint[32];
+        Span<uint> stores = stackalloc uint[32];
+        loads.Clear();
+        stores.Clear();
+        uint objects = 1u << 3, bss = 0, added = 0, subtracted = 0;
+        foreach (var op in words[..Math.Min(words.Length, 160)])
         {
             if (op == 0x4E800020) break;
-            if ((op & 0xFC1FFFFF) == 0x98030023) bss = true;
-            if ((op & 0x001F0003) != 0x00030000 || (ushort)op > 0x54) continue;
+            var fields = new PpcWordFields(op);
+            var source = fields.GprField1;
+            if (PpcInstructionPatterns.TryGetOr(op, out var from, out var to, out var other))
+            {
+                // mr can copy the argument more than once before the loader uses it
+                if (from == other && (objects & (1u << from)) != 0) objects |= 1u << to;
+                else objects &= ~(1u << to);
+                continue;
+            }
+            // older compilers copy with addi rD, rA, 0
+            if ((op & 0xFC00FFFF) == 0x38000000 && source != 0)
+            {
+                if ((objects & (1u << source)) != 0) objects |= 1u << fields.GprField0;
+                else objects &= ~(1u << fields.GprField0);
+                continue;
+            }
+            if ((op & 0xFC0003FE) == 0x7C000214) added |= objects & ((1u << source) | (1u << fields.GprField2));
+            if ((op & 0xFC0003FE) == 0x7C000050) subtracted |= objects & (1u << source);
+            if (fields.PrimaryOpcode != 31)
+            {
+                if (PpcRegisterEffects.MayWriteGpr(op, fields.GprField0)) objects &= ~(1u << fields.GprField0);
+                if (PpcRegisterEffects.MayWriteGpr(op, source)) objects &= ~(1u << source);
+            }
+            if (source == 0 || (objects & (1u << source)) == 0) continue;
+            if ((op & 0xFC00FFFF) == 0x98000023) bss |= 1u << source;
+            if ((op & 3) != 0 || (ushort)op > 0x54) continue;
             var bit = 1u << ((ushort)op / 4);
-            if (op >> 26 == 32) loads |= bit;
-            if (op >> 26 == 36) stores |= bit;
+            if (op >> 26 == 32) loads[source] |= bit;
+            if (op >> 26 == 36) stores[source] |= bit;
         }
-        return bss && (loads & stores & (tables | entries)) == (tables | entries);
+        for (var i = 1; i < 32; i++)
+            if (((bss & ~subtracted) >> i & 1) != 0 && (i == 3 || (added & (1u << i)) != 0) &&
+                (loads[i] & stores[i] & (tables | entries)) == (tables | entries)) return true;
+        return false;
     }
 
     private static Candidate? Match(DolFile dol, IReadOnlyList<RelImage> rels,

@@ -212,8 +212,12 @@ static void ConcurrentSaveHandles(const fs::path& root) {
         Require(first >= 0 && second >= 0 && first != second, "concurrent opens failed");
         auto* a = table.Get(first)->file;
         auto* b = table.Get(second)->file;
-        Require(std::fseek(b, 2, SEEK_SET) == 0 && NandFile::Write(b, 2, "Y", 1) == 1 &&
-                NandFile::Write(a, 3, "X", 1) == 1, "independent writes failed");
+        Require(NandFile::Write(*table.Get(first), nullptr, 0) == 0 && !table.Get(first)->written,
+                "an unused writable descriptor incurred a file table write");
+        Require(std::fseek(b, 2, SEEK_SET) == 0 && NandFile::Write(*table.Get(second), "Y", 1) == 1 &&
+                table.Get(second)->written && !table.Get(first)->written &&
+                NandFile::Write(*table.Get(first), "X", 1) == 1 && table.Get(first)->written,
+                "independent writes failed");
         char bytes[3]{};
         Require(std::ftell(a) == 1 && std::ftell(b) == 3, "writers lost independent cursors");
         Require(NandFile::Read(a, 3, bytes, 3) == 3, "short read after write");
@@ -468,6 +472,14 @@ static void DrainOnExit(const char* self, const fs::path& root) {
     }
 }
 
+void TestClusterCache() {
+    NandFile::ClusterCache cache;
+    Require(cache.Touch(3, 0, 0x14000) == 5, "a read moves every cluster it touches");
+    Require(cache.Touch(3, 0x10000, 32) == 0 && cache.Touch(3, 0x13ff0, 32) == 1, "the last cluster is kept");
+    Require(cache.Touch(4, 0x14000, 32) == 1, "another file has other clusters");
+    Require(cache.Touch(4, 0, 0) == 0, "nothing moves for nothing");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "exit-child") {
         return ExitChild(argv[2]);
@@ -486,6 +498,7 @@ int main(int argc, char** argv) {
         ScratchCollisions(root);
         FailedCloseCannotBeRetriedAsSuccess(root);
         FileSeekBounds();
+        TestClusterCache();
         DirectoryUsage(root);
         AsyncCloseThenReopen(root);
 #ifndef _WIN32

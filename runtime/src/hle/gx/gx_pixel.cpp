@@ -102,8 +102,8 @@ extern "C" void GX__SetCullMode(uint32_t m) {
 PPC_NATIVE_OVERRIDE_VOID(GXSetCullMode, GX__SetCullMode, (uint32_t m), (m));
 
 extern "C" void GX__SetCoPlanar(uint32_t en) {
-    GX_DEFER_CALL(GX__SetCoPlanar, en);
-    GXSetCoPlanar(en & 1u);
+    UpdateGxData(kGxDataGenMode, 19, 1, en);
+    GxWorker::Run([en] { GXSetCoPlanar(en & 1u); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetCoPlanar, GX__SetCoPlanar, (uint32_t en), (en));
 

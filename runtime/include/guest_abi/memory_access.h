@@ -115,6 +115,9 @@ constexpr bool IsGpuFifoAddress(uint32_t addr) {
     return addr >= 0xCC008000u && addr < 0xCC009000u;
 }
 
+// where the sdk finds the processor interface: exception vectors that nothing installs here.
+constexpr uint32_t kPiRegs = 0x80001000u;
+
 // Page protections can't cover this: an MMIO write must reach GX HLE with its value or be
 // reported, and a fault record can't carry the value, so this mask/compare sits in front of
 // every flat store instead.

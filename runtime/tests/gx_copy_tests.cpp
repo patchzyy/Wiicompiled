@@ -3,6 +3,7 @@
 #include "../src/hle/gx/gx_display_copy.h"
 #include "gx_sync_support/copy_observation.h"
 #include "memory_slow_test_support.h"
+#include "gfx/clear.hpp"
 #include "gx/readback.hpp"
 #include "gx/texture.hpp"
 #include "__gx.h"
@@ -119,6 +120,10 @@ extern "C" void aurora_wait_for_frame_worker() { ++g_frameJoins; }
 namespace settings_overlay {
 void Draw() noexcept { ++g_overlayDraws; }
 } // namespace settings_overlay
+
+namespace aurora::gfx::testing {
+extern std::vector<clear::DrawData> clearDraws;
+} // namespace aurora::gfx::testing
 
 namespace {
 namespace stub = aurora::gfx::testing;
@@ -265,6 +270,31 @@ TEST_P(GxCopyTest, PeekARGBReturnsTheColorInGuestOrder) {
     EXPECT_EQ(BigEndian::Read32(g_guestBytes.data() + 4), 0xff122233u);
     EXPECT_EQ(g_guestBytes[3], 0x55u);
     EXPECT_EQ(g_guestBytes[8], 0x55u);
+}
+
+TEST_P(GxCopyTest, PokesReachOnePixelInGuestOrder) {
+    stub::clearDraws.clear();
+    GX__PokeARGB(0x403, 0x804, 0x33FF0000);
+    GX__PokeZ(5, 6, 0xFF000000);
+    Drain();
+    ASSERT_EQ(stub::clearDraws.size(), 2u);
+    const auto& color = stub::clearDraws[0];
+    EXPECT_EQ(color.rect, (aurora::gfx::ClipRect{3, 4, 1, 1}));
+    EXPECT_DOUBLE_EQ(color.color.r, 1.0);
+    EXPECT_DOUBLE_EQ(color.color.g, 0.0);
+    EXPECT_DOUBLE_EQ(color.color.a, 0.2);
+    const auto& depth = stub::clearDraws[1];
+    EXPECT_EQ(depth.rect, (aurora::gfx::ClipRect{5, 6, 1, 1}));
+    EXPECT_FLOAT_EQ(depth.depth, 1.f); // the nearest one, reversed
+}
+
+TEST_P(GxCopyTest, CoPlanarReachesTheRenderer) {
+    GX__SetCoPlanar(GX_TRUE);
+    Drain();
+    EXPECT_TRUE(aurora::gx::g_gxState.coplanar.enabled);
+    GX__SetCoPlanar(GX_FALSE);
+    Drain();
+    EXPECT_FALSE(aurora::gx::g_gxState.coplanar.enabled);
 }
 
 TEST_P(GxCopyTest, InterleavedDrawsClearsAndReusedDestinationsNeedNoCompletionTokens) {

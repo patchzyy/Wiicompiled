@@ -17,6 +17,8 @@
 #endif
 
 namespace AxDspHle {
+std::atomic<uint8_t*> g_mixMem1{nullptr};
+std::atomic<uint8_t*> g_mixMem2{nullptr};
 std::atomic<uint32_t> g_aramWindowGeneration{1};
 bool ResolveAramWindow(uint32_t, AramWindow&) { return false; }
 uint8_t ReadAramByteSlow(uint32_t addr) {
@@ -254,6 +256,73 @@ void TestVoiceUpdates() {
         return PBUpdate{7, 3};
     }, [&](uint32_t control) { controls.at(ms++) = control; });
     Require(reads == 1 && ms == 3 && controls[2] == 0x10003, "partially applied an oversized ax update list");
+}
+
+void TestVoiceTimeDelay() {
+    using namespace AxDspHle;
+    constexpr uint32_t count = kAxSamplesPerFrame;
+    constexpr uint32_t base = 0x00012340;
+    std::array<uint16_t, kTimeDelayHistory> memory{};
+    auto read = [&](uint32_t addr) { return memory.at((addr - base) / 2); };
+    auto write = [&](uint32_t addr, uint16_t value) { memory.at((addr - base) / 2) = value; };
+
+    PBInitialTimeDelay delay{};
+    delay.addrMemHigh = base >> 16;
+    delay.addrMemLow = base & 0xffff;
+    delay.targetLeft = 2;
+    delay.offsetRight = 32;
+    delay.targetRight = 31;
+    std::array<int16_t, kTimeDelayHistory + count> buffer{};
+    int16_t* const samples = buffer.data() + kTimeDelayHistory;
+    auto next = [&](int first) {
+        for (uint32_t i = 0; i < count; ++i) samples[i] = static_cast<int16_t>(first - int(i));
+        return DelayVoice(delay, samples, count, read, write);
+    };
+
+    VoiceSides sides = next(1000);
+    Require(sides.left == samples && sides.right == samples && !memory[0] && !delay.offsetLeft,
+            "a voice without a time delay changed");
+    delay.on = 1;
+    sides = next(1000);
+    Require(sides.left[0] == 0 && sides.left[32] == 1000 && sides.right[0] == 1000 && sides.right[95] == 905,
+            "wrong first delayed frame");
+    Require(delay.offsetLeft == 1 && delay.offsetRight == 31, "a time delay has to move one sample per mix");
+    sides = next(904);
+    Require(sides.left[0] == 935 && sides.left[31] == 904 && sides.right[0] == 905 && sides.right[1] == 904,
+            "a delayed voice lost the end of the previous frame");
+    next(-1);
+    Require(delay.offsetLeft == 2 && delay.offsetRight == 31, "a time delay moved past its target");
+    Require(memory[0] == uint16_t(-65) && memory[31] == uint16_t(-96), "wrong time delay history");
+    delay.offsetLeft = 0xffff;
+    Require(next(7).left == samples, "a time delay started outside of its history");
+
+    // old ax exchanges a full history each millisecond.
+    std::array<uint8_t, kTimeDelayHistory * 2> guest{};
+    delay.addrMemHigh = Memory::kMem2PhysicalBase >> 16;
+    delay.addrMemLow = 0;
+    delay.offsetLeft = delay.targetLeft = 0;
+    g_mixMem2.store(guest.data());
+    for (uint32_t i = 0; i < kTimeDelayHistory; ++i) {
+        BigEndian::Write16(guest.data() + i * 2, static_cast<uint16_t>(0x8000 + i));
+        samples[i] = static_cast<int16_t>(0x1234 + i);
+    }
+    sides = DelayVoice(delay, samples, 32, read, write);
+    g_mixMem2.store(nullptr);
+    for (uint32_t i = 0; i < kTimeDelayHistory; ++i) {
+        Require(sides.left[i] == -32768 + int(i), "wrong delayed sample from mem2");
+        Require(BigEndian::Read16(guest.data() + i * 2) == 0x1234 + i, "wrong delay history in mem2");
+    }
+}
+
+void TestMixerPrograms() {
+    using namespace AxDspHle;
+    for (uint32_t crc : {0x347112bau, 0x4cc52064u, 0xfa450138u, 0x7699af32u, 0xd9c4bf34u, 0xadbc06bdu}) {
+        Require(MixerKnowsUCode(crc), "a wii ax program left the mixer");
+    }
+    // musyx, gamecube ax, an early wii ax and a program outside of guest memory
+    for (uint32_t crc : {0x3389a79eu, 0x07f88145u, 0x5ef56da3u, 0u}) {
+        Require(!MixerKnowsUCode(crc), "the mixer took a program with other commands");
+    }
 }
 
 int32_t Wrap32(int64_t value) {
@@ -524,6 +593,8 @@ int main(int argc, char** argv) {
             TestDspMailbox();
             TestVoiceDepop();
             TestVoiceUpdates();
+            TestVoiceTimeDelay();
+            TestMixerPrograms();
             TestAdpcmSaturation();
             TestAdpcmHeader();
             TestPcmInput();

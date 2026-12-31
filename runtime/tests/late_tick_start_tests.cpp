@@ -119,12 +119,20 @@ void RetraceCopies() {
         Check(!copies.Copy(address, true), "ordinary copies must wait even on empty frames");
         flip(address, i >= 8, i < 8);
     }
-    for (unsigned i = 0; i < 12; ++i) {
+    copies = {};
+    for (unsigned i = 0; i < 16; ++i) {
         const unsigned address = 1 + i % 2;
-        Check(!copies.Copy(address, true), "half-rate copies must wait");
-        copies.Latch(3 - address);
+        Check(copies.Copy(address, true) == (i >= 4), "learn half-rate flips from nothing");
+        for (unsigned held = 0; held <= i % 3; ++held) copies.Latch(3 - address);
         flip(address);
     }
+    auto split = copies;
+    XfbPieces pieces;
+    pieces.Add({1, 1280, 240, true}, 480, {1, 2});
+    Check(!split.Copy(1, true, pieces), "a learned half-rate flip still waits for the bottom half");
+    Check(copies.Copy(1, true), "a slow frame doesn't lose the rhythm");
+    for (unsigned i = 0; i < 4; ++i) copies.Latch(2);
+    Check(!copies.pending && !copies.streak, "forget a copy that is never flipped to");
     Check(!copies.Copy(1, false), "a partial copy must wait");
     flip(1);
     for (const bool clear : {true, false}) {

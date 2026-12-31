@@ -171,6 +171,12 @@ target_include_directories(mkw_nand_guest_path_tests PRIVATE "${MKW_TEST_RUNTIME
 target_compile_features(mkw_nand_guest_path_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_nand_guest_path_tests COMMAND mkw_nand_guest_path_tests)
 
+add_executable(mkw_sdio_slot_tests "${MKW_TEST_RUNTIME_DIR}/tests/sdio_slot_tests.cpp")
+target_include_directories(mkw_sdio_slot_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
+target_compile_features(mkw_sdio_slot_tests PRIVATE cxx_std_20)
+set_target_properties(mkw_sdio_slot_tests PROPERTIES UNITY_BUILD OFF)
+add_test(NAME mkw_sdio_slot_tests COMMAND mkw_sdio_slot_tests)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(mkw_linux_graphics_retry_tests "${MKW_TEST_RUNTIME_DIR}/tests/linux_graphics_retry_tests.cpp")
     target_include_directories(mkw_linux_graphics_retry_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")

@@ -23,7 +23,7 @@ using namespace Wiimote::Ipc;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
-std::atomic<bool> rumble{true}, reserveFirst{false}, autoPair{true};
+std::atomic<bool> rumble{true}, reserveFirst{false}, autoPair{true}, inGame{false};
 std::mutex commandMutex;
 std::vector<std::string> commands;
 std::atomic<bool> launcher{true};
@@ -56,7 +56,7 @@ Packet Text(Kind kind, const std::string& message) {
 class Service {
     RemoteBackend& host = PhysicalRemotes();
     Channel channel;
-    bool enabled = true, started = false, connected = false, playing = false;
+    bool enabled = true, started = false, connected = false, playing = false, launched = false;
     Clock::time_point deadline{}, nextStatus{}, launchUntil{};
     std::string previous;
 
@@ -64,7 +64,7 @@ class Service {
         enabled = value;
         if (value && !started) {
             StartPhysical(true, [] { return autoPair.load(); }, [] { return rumble.load(); },
-                          [] { return reserveFirst.load(); });
+                          [] { return reserveFirst.load(); }, [] { return inGame.load(); });
             started = true;
         } else if (!value && started && !playing) {
             StopPhysical(release);
@@ -76,6 +76,8 @@ class Service {
     void Command(const std::string& line) {
         if (line == "launch") {
             if (!playing) {
+                // stays set while the game restarts
+                inGame = launched = true;
                 Enable(true);
                 // the launcher can exit while the game is still starting
                 launchUntil = Clock::now() + 20s;
@@ -83,6 +85,8 @@ class Service {
             std::cout << (playing ? "busy" : "launched") << std::endl;
         } else if (line == "ended") {
             launchUntil = {};
+            launched = false;
+            inGame = playing;
         } else if (line == "release") {
             if (!playing) Enable(false, true);
             std::cout << (playing ? "busy" : "released") << std::endl;
@@ -108,8 +112,9 @@ class Service {
             const SlotInfo slot = started ? host.Slot(i) : SlotInfo{};
             const bool plus = slot.model == "Wii Remote Plus";
             const uint8_t extension = ExtensionId(slot.extension);
-            if (!slot.attached) line << "\t-";
-            else line << '\t' << plus << ',' << slot.battery << ',' << int(extension);
+            // a game can put a remote to sleep and wake it again, but a new one won't find it
+            if (!slot.attached || (slot.asleep && !playing)) line << "\t-";
+            else line << '\t' << plus << ',' << slot.battery << ',' << int(extension) << ',' << slot.connection;
             if (playing) {
                 Packet p{Kind::Slot, i};
                 p.value = slot.attached | (slot.asleep << 1) | (plus << 2);
@@ -134,6 +139,7 @@ class Service {
             if (p.kind != Kind::Hello || p.value != kVersion ||
                 (!launcher && Clock::now() >= launchUntil)) return false;
             launchUntil = {};
+            inGame = true;
             Enable(true);
             playing = true;
 #if defined(_WIN32)
@@ -210,6 +216,7 @@ class Service {
         reserveFirst = false;
         rumble = autoPair = true;
         ResetPhysicalSession();
+        inGame = launched;
         Enable(enabled);
     }
 

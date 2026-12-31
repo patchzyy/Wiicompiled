@@ -54,6 +54,7 @@ public sealed class DspProgramGeneratorTests
     }
 
     [Theory]
+    [InlineData(new ushort[] { 0, 0, 0x029f, 0x0012, 0x029f, 0x0012, 0x029f, 0x0012, 0x029f, 0x0012, 0x029f, 0x0012, 0x029f, 0x0012, 0x029f, 0x0012 })]
     [InlineData(new ushort[] { 0x029f, 0x0012, 0, 0, 0x02ff, 0, 0x02ff, 0, 0x02ff, 0, 0x02ff, 0, 0x02ff, 0, 0x029f, 0x0012 })]
     [InlineData(new ushort[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0021, 0x02ff, 0x0021 })]
     [InlineData(new ushort[] { 0x0021, 0, 0x0021, 0, 0x0021, 0, 0x0021, 0, 0x0021, 0, 0x0021, 0, 0x0021, 0, 0x0021, 0 })]
@@ -73,6 +74,18 @@ public sealed class DspProgramGeneratorTests
         Assert.Equal(6, cpp.Split("    case 0x").Length - 1);
         Assert.Contains("RunOp<0x16fc>(c);", cpp);
         Assert.Contains("if (c.iram[4095] != 0x0021) return executed;", cpp);
+    }
+
+    [Fact]
+    public void CompilesShortUploadsWithAxVectorsInsideLargerSections()
+    {
+        var image = Image();
+        Bytes(0x16fc, 0xdcd1, 0x02df).CopyTo(image, 0x60 * 2);
+        new Random(2).NextBytes(image.AsSpan(0xe0));
+        var cpp = Generate(1, image);
+        var dispatch = cpp[cpp.IndexOf("switch (c.imageId)", StringComparison.Ordinal)..];
+        for (var length = 0xe0; length <= image.Length; length += 32)
+            Assert.Contains($"case 0x{UploadId(image.AsSpan(0, length)):x8}u:", dispatch);
     }
 
     [Fact]

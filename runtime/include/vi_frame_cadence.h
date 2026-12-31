@@ -92,18 +92,17 @@ struct ViRetraceCopies {
     unsigned streak = 0;
     bool selected = false;
     bool flushed = false;
-    bool held = false;
-    bool previousHeld = false;
+    unsigned held = 0; // retraces the next copy has waited for its flip
     bool clears = true; // a copy that suddenly leaves the efb alone may not be the whole picture
 
-    bool Copy(uint32_t address, bool clear) {
+    bool Copy(uint32_t address, bool clear, const XfbPieces& pieces = {}) {
         if (next || !address || clear != clears || address == current || address == pending) {
             clears = clear;
             Reset();
             return false;
         }
         (pending ? next : pending) = address;
-        return streak >= 3 && Known(address);
+        return streak >= 3 && Known(address) && !pieces.Unfinished(address);
     }
 
     void Select(uint32_t address, bool retracing) {
@@ -127,23 +126,27 @@ struct ViRetraceCopies {
     }
 
     void Latch(uint32_t address) {
-        if (address == current && !flushed && !held) {
-            held = true;
-            return;
+        if (!flushed && address != pending) {
+            // whatever is shown when nothing is known yet
+            if (!current) current = address;
+            if (address == current && held < 3) {
+                if (pending) ++held;
+                return;
+            }
         }
         if (!flushed || pending != address) {
             Reset();
             return;
         }
-        if (!Known(address) || (held && previousHeld)) streak = 0;
+        if (!Known(address)) streak = 0;
         else if (streak < 3) ++streak;
-        previousHeld = held;
         older = previous;
         previous = current;
         current = address;
         pending = next;
         next = 0;
-        selected = flushed = held = false;
+        selected = flushed = false;
+        held = 0;
     }
 
     bool Known(uint32_t address) const { return address == previous || address == older; }

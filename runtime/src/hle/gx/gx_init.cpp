@@ -15,6 +15,9 @@ extern "C" void __GX__SetTmemConfig(uint32_t mode);
 extern "C" void GX__InitFifoBase(uint32_t fa, uint32_t ba, uint32_t s);
 // GX__SetCPUFifo is already declared in gx_internal.h.
 extern "C" void GX__SetGPFifo(uint32_t fa);
+extern "C" void GX__SetViewport(float l, float t, float w, float h, float nz, float fz);
+extern "C" void GX__SetScissor(uint32_t l, uint32_t t, uint32_t w, uint32_t h);
+extern "C" void GX__SetCopyClamp(uint32_t c);
 extern "C" GXFifoObj* GXInit(void* base, u32 size);
 
 // ============================================================================
@@ -95,6 +98,12 @@ extern "C" uint32_t GX__Init(uint32_t fifoBase, uint32_t fifoSize)
         }
     } catch (...) {}
 
+    // games can rely on these without ever setting them
+    const uint32_t height = VI_HLE_TvFormat() == VI_PAL ? 528 : 480;
+    GX__SetViewport(0, 0, 640, static_cast<float>(height), 0, 1);
+    GX__SetScissor(0, 0, 640, height);
+    GX__SetCopyClamp(GX_CLAMP_TOP | GX_CLAMP_BOTTOM);
+
     __GX__SetTmemConfig(2);
     RT_LOGF(RT_TAG_GX, "GX initialized, FIFO at 0x%08X (base=0x%08X size=0x%08X)\n",
             kFifoObjAddr, fifoBase, fifoSize);
@@ -126,8 +135,9 @@ PPC_NATIVE_OVERRIDE_VOID(GXSetCPUFifo, GX__SetCPUFifo, (uint32_t fa), (fa));
 extern "C" void GX__SetGPFifo(uint32_t fa) { GX_SYNC_INLINE(); GXSetGPFifo((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj))); }
 PPC_NATIVE_OVERRIDE_VOID(GXSetGPFifo, GX__SetGPFifo, (uint32_t fa), (fa));
 
-extern "C" void __GX__SaveFifo(uint32_t fa) { GX_SYNC_INLINE(); GXSaveCPUFifo((GXFifoObj*)GuestToHostPtr(fa, sizeof(GXFifoObj))); }
-PPC_NATIVE_OVERRIDE_VOID(__GXSaveFifo, __GX__SaveFifo, (uint32_t fa), (fa));
+// copies the fifo pointers out of registers that never move here
+extern "C" void __GX__SaveFifo() {}
+PPC_NATIVE_OVERRIDE_VOID(__GXSaveFifo, __GX__SaveFifo, (), ());
 
 extern "C" uint32_t GX__GetCPUFifo(uint32_t fa) {
     GX_SYNC_INLINE();

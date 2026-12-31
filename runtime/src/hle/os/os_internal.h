@@ -135,6 +135,9 @@ void CancelSleepTimer(uint32_t threadPtr);
 void ClearOutstandingPark(uint32_t threadPtr);
 bool ProcessSleepTimers(CpuContext* cpu);
 
+// Defined in os_host_call.cpp: whether the running guest thread could sleep in OSSleepThread right now.
+bool CurrentThreadCanBlock(uint32_t& thread);
+
 // Defined in os_alarm.cpp.
 bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess);
 

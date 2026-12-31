@@ -372,7 +372,8 @@ bool OS_HLE_HasReadyThreads()
 
 void OS_HLE_RescheduleAfterWait()
 {
-    if (!OS_HLE_InterruptsEnabled() || !Fiber::GuestFiberManager::IsInitialized() || !HasSchedulerGlobals()) {
+    if (!OS_HLE_InterruptsEnabled() || !Fiber::GuestFiberManager::IsInitialized() || !HasSchedulerGlobals() ||
+        VI_HLE_IsAdvancingRetrace()) {
         return;
     }
 
@@ -382,8 +383,10 @@ void OS_HLE_RescheduleAfterWait()
         return;
     }
 
+    // also without a pending reschedule: a sleeping thread can be due by now
     GuestInterruptCallbackContext interrupt;
-    RunDeferredReschedule(interrupt.get());
+    interrupt.get()->gpr[3] = 0;
+    SelectThread_HLE(interrupt.get());
 }
 
 // deliver interrupts on guest loop back edges. workers and clock readers must not sleep.

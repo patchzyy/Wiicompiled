@@ -6,11 +6,12 @@
 #include "hle_stubs.h"
 #include "../os/os_interrupt.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <optional>
-#include <utility>
 #include <vector>
 
 namespace {
@@ -22,7 +23,7 @@ constexpr uint32_t kTokenInterrupt = 0x12u;
 constexpr uint32_t kFinishInterrupt = 0x13u;
 
 // exception vectors that nothing installs here, 0x100 bytes for each block of registers.
-constexpr uint32_t kPiRegs = 0x80001000u;
+using MemoryInline::kPiRegs;
 constexpr uint32_t kCpRegs = 0x80001100u;
 constexpr uint32_t kPeRegs = 0x80001200u;
 constexpr uint32_t kMemRegs = 0x80001300u;
@@ -36,7 +37,8 @@ constexpr uint16_t kFinishEnable = 2u;
 constexpr uint16_t kPeEnables = kTokenEnable | kFinishEnable;
 constexpr uint16_t kCpIdle = 0x000Cu;
 constexpr uint16_t kCpAtBreakPoint = 0x0010u;
-constexpr uint16_t kCpBreakPointEnabled = 0x0022u; // stop there and interrupt
+constexpr uint16_t kCpBreakPointStops = 0x0002u;
+constexpr uint16_t kCpBreakPointEnabled = 0x0020u | kCpBreakPointStops; // stop there and interrupt
 
 struct Event {
     uint32_t interrupt;
@@ -46,7 +48,10 @@ struct Event {
 std::mutex g_mutex;
 std::vector<Event> g_events;
 std::atomic<bool> g_pending{false};
-std::atomic<uint16_t> g_lastToken{0};
+// guest thread only
+std::deque<Event> g_reached;
+std::optional<uint16_t> g_stoppedAt;
+uint16_t g_lastToken = 0;
 uint16_t g_maskedPe = 0; // guest thread only
 std::optional<uint16_t> g_maskedBreakPoint;
 uint16_t g_breakPoint = 0; // guest thread only
@@ -55,22 +60,42 @@ void (*g_publish)() = nullptr;
 void Post(Event event) {
     std::lock_guard lock(g_mutex);
     g_events.push_back(event);
-    if (event.interrupt == kTokenInterrupt) {
-        g_lastToken.store(event.value, std::memory_order_release);
-    }
     g_pending.store(true, std::memory_order_release);
-}
-
-std::vector<Event> TakeEvents() {
-    std::lock_guard lock(g_mutex);
-    g_pending.store(false, std::memory_order_relaxed);
-    return std::exchange(g_events, {});
 }
 
 // the game may have disabled or moved the break point since
 bool IsBreakPointCurrent(uint16_t id) {
     return id == g_breakPoint &&
            (Memory::Read16(kCpControl) & kCpBreakPointEnabled) == kCpBreakPointEnabled;
+}
+
+// the sdk's handler only turns the interrupt off, the gpu still stands there after it
+bool StopsAt(uint16_t id) {
+    return id == g_breakPoint && (Memory::Read16(kCpControl) & kCpBreakPointStops);
+}
+
+// the gpu stands still at a break point until the game moves or disables it. whatever was drawn after
+// it has not happened yet, so a game that runs one frame ahead still reads the token of the last one.
+void Advance(bool finish = false) {
+    if (g_stoppedAt && (finish || !StopsAt(*g_stoppedAt))) {
+        g_stoppedAt.reset();
+        Memory::Write16(kCpStatus, kCpIdle);
+    }
+    if (g_stoppedAt || !g_pending.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(g_mutex);
+    size_t reached = 0;
+    while (reached < g_events.size() && !g_stoppedAt) {
+        const Event& event = g_events[reached++];
+        g_reached.push_back(event);
+        if (event.interrupt == kTokenInterrupt) {
+            g_lastToken = event.value;
+        } else if (event.interrupt == kCpInterrupt && !finish && StopsAt(event.value)) {
+            g_stoppedAt = event.value;
+            Memory::Write16(kCpStatus, kCpIdle | kCpAtBreakPoint);
+        }
+    }
+    g_events.erase(g_events.begin(), g_events.begin() + reached);
+    g_pending.store(!g_events.empty(), std::memory_order_relaxed);
 }
 
 // the sdk writes acknowledgements above the two readable enable bits.
@@ -115,11 +140,20 @@ bool RunHandler(const Event& event) {
     cpu->gpr[4] = Memory::Read32(kCurrentContext);
     InvokeIndirectCpu(handler, cpu);
     if (breakPoint) {
-        Memory::Write16(kCpStatus, kCpIdle);
+        if (!g_stoppedAt || !StopsAt(*g_stoppedAt)) Memory::Write16(kCpStatus, kCpIdle);
     } else {
         PeControl();
     }
     return true;
+}
+
+void DispatchReached() {
+    // a handler can wait for the gpu, so leave the rest in order for that wait
+    for (size_t left = g_reached.size(); left && !g_reached.empty(); --left) {
+        const Event event = g_reached.front();
+        g_reached.pop_front();
+        RunHandler(event);
+    }
 }
 
 bool DispatchMasked() {
@@ -143,9 +177,11 @@ void Init(void (*publish)()) {
     {
         std::lock_guard lock(g_mutex);
         g_events.clear();
-        g_lastToken.store(0, std::memory_order_release);
         g_pending.store(false, std::memory_order_relaxed);
     }
+    g_reached.clear();
+    g_stoppedAt.reset();
+    g_lastToken = 0;
     g_maskedPe = 0;
     g_maskedBreakPoint.reset();
     ++g_breakPoint;
@@ -169,6 +205,10 @@ uint16_t ArmBreakPoint(uint32_t address, uint16_t control) {
     Memory::Write16(kCpBreakPoint + 2u, static_cast<uint16_t>((address >> 16) & 0x3FFFu));
     Memory::Write16(kCpControl, control);
     g_maskedBreakPoint.reset();
+    if (g_stoppedAt) {
+        g_stoppedAt.reset();
+        Memory::Write16(kCpStatus, kCpIdle);
+    }
     return ++g_breakPoint;
 }
 
@@ -177,34 +217,36 @@ void ReachBreakPoint(uint16_t id) {
 }
 
 uint16_t LastToken() {
-    return g_lastToken.load(std::memory_order_acquire);
+    Advance();
+    return g_lastToken;
 }
 
 bool Process(CpuContext* cpu) {
     // a sleeping guest may be waiting for a finish still buffered on this thread
     if (g_publish) g_publish();
-    if (!g_maskedPe && !g_maskedBreakPoint && !g_pending.load(std::memory_order_acquire)) {
+    Advance();
+    if (!g_maskedPe && !g_maskedBreakPoint && g_reached.empty()) {
         return false;
     }
     CpuContextScope interrupted(cpu);
-    const bool dispatched = DispatchMasked();
-    if (!g_pending.load(std::memory_order_acquire)) return dispatched;
-    for (const Event& event : TakeEvents()) {
-        RunHandler(event);
+    bool dispatched = DispatchMasked();
+    if (dispatched) Advance();
+    // a handler that moves the break point lets the gpu run on to the next one
+    for (int stops = 0; stops < 8 && !g_reached.empty(); ++stops) {
+        DispatchReached();
+        dispatched = true;
+        Advance();
     }
-    return true;
+    return dispatched;
 }
 
 void FinishDraw() {
     DispatchMasked();
-    bool finished = false;
-    for (const Event& event : TakeEvents()) {
-        RunHandler(event);
-        finished |= event.interrupt == kFinishInterrupt;
+    Advance(true);
+    if (std::ranges::none_of(g_reached, [](const Event& event) { return event.interrupt == kFinishInterrupt; })) {
+        g_reached.push_back({kFinishInterrupt});
     }
-    if (!finished) {
-        RunHandler({kFinishInterrupt});
-    }
+    DispatchReached();
 }
 
 } // namespace GxInterrupts

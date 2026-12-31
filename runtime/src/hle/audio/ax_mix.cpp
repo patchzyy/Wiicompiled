@@ -632,7 +632,9 @@ private:
             AXPBWii pb{};
             ReadPB(pbAddr, pb);
             AXBuffers buffers = MixBuffers();
-            if (oldAxLayout && (pb.updates.num_updates[0] | pb.updates.num_updates[1] | pb.updates.num_updates[2]) != 0) {
+            // the old programs work per millisecond, which only shows with updates or a moving time delay.
+            if (oldAxLayout && (pb.updates.num_updates[0] | pb.updates.num_updates[1] | pb.updates.num_updates[2] |
+                                pb.initial_time_delay.on) != 0) {
                 MixUpdatedVoice(pb, [](uint32_t addr) {
                     return PBUpdate{MixRead16(addr), MixRead16(addr + 2)};
                 }, [&](uint32_t control) {
@@ -932,53 +934,58 @@ private:
         }
         Accelerator accel;
         accel.Setup(&pb);
-        std::array<int16_t, kAxSamplesPerFrame> samples{};
-        Resample(accel, pb, samples.data(), count, coeffs);
+        std::array<int16_t, kTimeDelayHistory + kAxSamplesPerFrame> buffer;
+        int16_t* const samples = buffer.data() + kTimeDelayHistory;
+        Resample(accel, pb, samples, count, coeffs);
         // Same wrapping 16-bit ramp as MixAdd, minus the accumulate. The two's
         // complement wrap of the int16 envelope is bit-identical to the uint16
         // wrap the kernel performs, so the value stored back is unchanged.
         pb.vol_env.cur_volume = static_cast<int16_t>(AxMixKernels::ScaleRamp(
-            samples.data(), count, static_cast<uint16_t>(pb.vol_env.cur_volume),
+            samples, count, static_cast<uint16_t>(pb.vol_env.cur_volume),
             static_cast<uint16_t>(pb.vol_env.cur_volume_delta)));
         if (pb.lpf.on) {
-            LowPassFilter(samples.data(), count, pb.lpf);
+            LowPassFilter(samples, count, pb.lpf);
         }
         if (newFilter && pb.biquad.on) {
-            BiquadFilter(samples.data(), count, pb.biquad);
+            BiquadFilter(samples, count, pb.biquad);
         }
 
-        auto mix = [&](uint32_t bit, uint32_t rampBit, int* out, VolumeData& vd, int16_t& dpop) {
+        const VoiceSides sides = DelayVoice(pb.initial_time_delay, samples, count, MixRead16, MixWrite16);
+        // aux c can carry the surround channels of dolby pro logic 2, which are never delayed.
+        const VoiceSides auxC = pb.mixer_control_hi & 0x8000 ? VoiceSides{samples, samples} : sides;
+        auto mix = [&](uint32_t bit, uint32_t rampBit, const int16_t* input, int* out, VolumeData& vd,
+                       int16_t& dpop) {
             if ((control & bit) == 0) {
                 return;
             }
-            MixAdd(out, samples.data(), count, vd, dpop, (control & rampBit) != 0);
+            MixAdd(out, input, count, vd, dpop, (control & rampBit) != 0);
         };
-        mix(MIX_MAIN_L, MIX_MAIN_L_RAMP, buffers[kBusMainL], pb.mixer.main_left, pb.dpop.main_left);
-        mix(MIX_MAIN_R, MIX_MAIN_R_RAMP, buffers[kBusMainR], pb.mixer.main_right, pb.dpop.main_right);
-        mix(MIX_MAIN_S, MIX_MAIN_S_RAMP, buffers[kBusMainS], pb.mixer.main_surround, pb.dpop.main_surround);
-        mix(MIX_AUXA_L, MIX_AUXA_L_RAMP, buffers[kBusAuxAL], pb.mixer.auxA_left, pb.dpop.auxA_left);
-        mix(MIX_AUXA_R, MIX_AUXA_R_RAMP, buffers[kBusAuxAR], pb.mixer.auxA_right, pb.dpop.auxA_right);
-        mix(MIX_AUXA_S, MIX_AUXA_S_RAMP, buffers[kBusAuxAS], pb.mixer.auxA_surround, pb.dpop.auxA_surround);
-        mix(MIX_AUXB_L, MIX_AUXB_L_RAMP, buffers[kBusAuxBL], pb.mixer.auxB_left, pb.dpop.auxB_left);
-        mix(MIX_AUXB_R, MIX_AUXB_R_RAMP, buffers[kBusAuxBR], pb.mixer.auxB_right, pb.dpop.auxB_right);
-        mix(MIX_AUXB_S, MIX_AUXB_S_RAMP, buffers[kBusAuxBS], pb.mixer.auxB_surround, pb.dpop.auxB_surround);
-        mix(MIX_AUXC_L, MIX_AUXC_L_RAMP, buffers[kBusAuxCL], pb.mixer.auxC_left, pb.dpop.auxC_left);
-        mix(MIX_AUXC_R, MIX_AUXC_R_RAMP, buffers[kBusAuxCR], pb.mixer.auxC_right, pb.dpop.auxC_right);
-        mix(MIX_AUXC_S, MIX_AUXC_S_RAMP, buffers[kBusAuxCS], pb.mixer.auxC_surround, pb.dpop.auxC_surround);
+        mix(MIX_MAIN_L, MIX_MAIN_L_RAMP, sides.left, buffers[kBusMainL], pb.mixer.main_left, pb.dpop.main_left);
+        mix(MIX_MAIN_R, MIX_MAIN_R_RAMP, sides.right, buffers[kBusMainR], pb.mixer.main_right, pb.dpop.main_right);
+        mix(MIX_MAIN_S, MIX_MAIN_S_RAMP, samples, buffers[kBusMainS], pb.mixer.main_surround, pb.dpop.main_surround);
+        mix(MIX_AUXA_L, MIX_AUXA_L_RAMP, sides.left, buffers[kBusAuxAL], pb.mixer.auxA_left, pb.dpop.auxA_left);
+        mix(MIX_AUXA_R, MIX_AUXA_R_RAMP, sides.right, buffers[kBusAuxAR], pb.mixer.auxA_right, pb.dpop.auxA_right);
+        mix(MIX_AUXA_S, MIX_AUXA_S_RAMP, samples, buffers[kBusAuxAS], pb.mixer.auxA_surround, pb.dpop.auxA_surround);
+        mix(MIX_AUXB_L, MIX_AUXB_L_RAMP, sides.left, buffers[kBusAuxBL], pb.mixer.auxB_left, pb.dpop.auxB_left);
+        mix(MIX_AUXB_R, MIX_AUXB_R_RAMP, sides.right, buffers[kBusAuxBR], pb.mixer.auxB_right, pb.dpop.auxB_right);
+        mix(MIX_AUXB_S, MIX_AUXB_S_RAMP, samples, buffers[kBusAuxBS], pb.mixer.auxB_surround, pb.dpop.auxB_surround);
+        mix(MIX_AUXC_L, MIX_AUXC_L_RAMP, auxC.left, buffers[kBusAuxCL], pb.mixer.auxC_left, pb.dpop.auxC_left);
+        mix(MIX_AUXC_R, MIX_AUXC_R_RAMP, auxC.right, buffers[kBusAuxCR], pb.mixer.auxC_right, pb.dpop.auxC_right);
+        mix(MIX_AUXC_S, MIX_AUXC_S_RAMP, samples, buffers[kBusAuxCS], pb.mixer.auxC_surround, pb.dpop.auxC_surround);
 
         if (pb.remote) {
             if (newFilter && pb.remote_iir.on) {
                 if (pb.remote_iir.on == 2) {
-                    BiquadFilter(samples.data(), count, pb.remote_iir.biquad);
+                    BiquadFilter(samples, count, pb.remote_iir.biquad);
                 } else {
-                    LowPassFilter(samples.data(), count, pb.remote_iir.lpf);
+                    LowPassFilter(samples, count, pb.remote_iir.lpf);
                 }
             }
 
             const uint32_t wmCount = count == kAxSamplesPerFrame ? 18u : 6u;
             std::array<int16_t, 18> wmSamples{};
             pb.remote_src.cur_addr_frac = static_cast<uint16_t>(ResampleAudio(
-                [&samples, count](uint32_t index) {
+                [samples, count](uint32_t index) {
                     return samples[std::min<uint32_t>(index, count - 1)];
                 },
                 wmSamples.data(), wmCount, pb.remote_src.last_samples, pb.remote_src.cur_addr_frac,
@@ -1466,14 +1473,10 @@ std::optional<bool> ForcedMixer() {
     return std::string_view(mode) != "native";
 }
 
-// the mixer only speaks AX, whose programs all compare their mail with 0xbabe. any other program runs for real.
+// programs the mixer does not know run for real.
 bool UsesMixer(const DspProgram& program) {
     if (const auto forced = ForcedMixer()) return *forced;
-    constexpr std::array<uint8_t, 4> loadCommand{0x00, 0x9f, 0xba, 0xbe}; // lri $ac1.m, #0xbabe
-    const uint8_t* code = MixResolveRange(program.address, program.length);
-    if (!code) return false;
-    const uint8_t* end = code + program.length;
-    return std::search(code, end, loadCommand.begin(), loadCommand.end()) != end;
+    return MixerKnowsUCode(HashEctorGuest(program.address, program.length));
 }
 
 DspProgram TaskProgram(uint32_t task) {

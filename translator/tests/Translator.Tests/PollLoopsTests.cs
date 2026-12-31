@@ -14,6 +14,7 @@ public sealed class PollLoopsTests
     private const uint DisableInterrupts = 0x80004300;
     private const uint RestoreInterrupts = 0x80004400;
     private const uint WakeupThread = 0x80004500;
+    private const uint ReadDrawSync = 0x80004600;
 
     private static readonly uint[] LeafLoop =
     [
@@ -332,6 +333,66 @@ public sealed class PollLoopsTests
         Assert.Equal(0, Mode(function!));
     }
 
+    // while (flag == 0) if (clock() >= limit) flag = 1;
+    private static uint[] WaitWithTimeout(uint step, uint compare) =>
+    [
+        0x3FC08040, // lis r30, 0x8040
+        0x48000020, // b check
+        step,       // loop
+        0x809E0004, // lwz r4, 4(r30)
+        compare,
+        0x41800010, // blt check
+        0x38000001, // li r0, 1
+        0x901E0000, // stw r0, 0(r30)
+        0x60000000, // nop
+        0x801E0000, // check: lwz r0, 0(r30)
+        0x2C000000, // cmpwi r0, 0
+        0x4182FFDC, // beq loop
+        0x4E800020  // blr
+    ];
+
+    [Theory]
+    [InlineData(0x7C6C42E6u, 0)] // mftb r3
+    [InlineData(0xEC6100B2u, 1)] // fmuls f3, f1, f2
+    public void WaitWhoseTimeoutDoesSomethingIsServiced(uint step, int mode)
+    {
+        var function = Service(out var count, (Entry, WaitWithTimeout(step, 0x7C032040))); // cmplw r3, r4
+
+        Assert.Equal(1, count);
+        Assert.Equal(mode, Mode(function!));
+        Validate(function!);
+    }
+
+    [Fact]
+    public void WaitForADrawTokenIsServiced()
+    {
+        var function = Service(out var count, (Entry,
+        [
+            0x9421FFF0, // stwu r1, -16(r1)
+            0x7C0802A6, // mflr r0
+            0x90010014, // stw r0, 20(r1)
+            0x480005F5, // loop: bl GXReadDrawSync
+            0x5460043E, // clrlwi r0, r3, 16
+            0x2800BEEF, // cmplwi r0, 0xbeef
+            0x4082FFF4, // bne loop
+            0x80010014, // lwz r0, 20(r1)
+            0x7C0803A6, // mtlr r0
+            0x38210010, // addi r1, r1, 16
+            0x4E800020  // blr
+        ]));
+
+        Assert.Equal(1, count);
+        Assert.Equal(0, Mode(function!));
+        Validate(function!);
+    }
+
+    [Fact]
+    public void WaitThatCountsItsPassesIsLeftAlone()
+    {
+        Assert.Null(Service(out var count, (Entry, WaitWithTimeout(0x38A50001, 0x7C052040)))); // addi r5, r5, 1; cmplw r5, r4
+        Assert.Equal(0, count);
+    }
+
     public static TheoryData<string, uint[]> LoopsWithProgress => new()
     {
         { "wake successive queues", [
@@ -388,6 +449,17 @@ public sealed class PollLoopsTests
             0x2C050000, // cmpwi r5, 0
             0x4182FFE8, // beq loop
             0x4E800020] },
+        { "float counter read through a stack pointer copy", [
+            0x9421FFF0, // stwu r1, -16(r1)
+            0x38810008, // addi r4, r1, 8
+            0xD0210008, // stfs f1, 8(r1)
+            0xC0240000, // loop: lfs f1, 0(r4)
+            0xEC21102A, // fadds f1, f1, f2
+            0xD0210008, // stfs f1, 8(r1)
+            0xFC011840, // fcmpo cr0, f1, f3
+            0x4180FFF0, // blt loop
+            0x38210010, // addi r1, r1, 16
+            0x4E800020] },
         { "counter on the stack", [
             0x3C808040, // lis r4, 0x8040
             0x80A10008, // loop: lwz r5, 8(r1)
@@ -413,18 +485,19 @@ public sealed class PollLoopsTests
     private static IrFunction? Service(out int count, params (uint Address, uint[] Code)[] functions)
     {
         var translator = new FunctionTranslator(TranslatorCppTestHarness.CreateImage(
-            [.. Words(functions), (DisableInterrupts, 0x4E800020), (RestoreInterrupts, 0x4E800020), (WakeupThread, 0x4E800020)]));
+            [.. Words(functions), (DisableInterrupts, 0x4E800020), (RestoreInterrupts, 0x4E800020), (WakeupThread, 0x4E800020), (ReadDrawSync, 0x4E800020)]));
         var bodies = functions.ToDictionary(
             static function => function.Address,
             function => translator.Discover(function.Address, Options).Ssa.Function);
         var loops = new PollLoops(
             bodies,
-            static address => address is DisableInterrupts or RestoreInterrupts or WakeupThread,
+            static address => address is DisableInterrupts or RestoreInterrupts or WakeupThread or ReadDrawSync,
             static name => name switch
             {
                 "OSDisableInterrupts" => [DisableInterrupts],
                 "OSRestoreInterrupts" => [RestoreInterrupts],
                 "OSWakeupThread" => [WakeupThread],
+                "GXReadDrawSync" => [ReadDrawSync],
                 _ => []
             });
         return loops.AddServiceCalls(Entry, out count);

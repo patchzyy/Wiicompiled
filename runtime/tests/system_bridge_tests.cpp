@@ -2,6 +2,7 @@
 #include "disc_info.h"
 #include "game_info.h"
 #include "guest_flat_memory.h"
+#include "os_exit.h"
 #include "system_bridge.h"
 #include "memory_slow_test_support.h"
 #include "recomp_mod_loader.h"
@@ -65,6 +66,7 @@ extern const char* const kGuestMapSymbolNames[] = {"ControlLoader::Load", "MainL
 void InitializeDataSections() { g_dataInitialized = true; }
 }
 void InitializePersistentCpuContext() { g_cpu = {}; }
+void RestoreProgramState() {}
 CpuContext& GetPersistentCpuContext() { return g_cpu; }
 std::optional<TranslatedFunctionInfo> FindNearestTranslatedFunction(uint32_t) { return std::nullopt; }
 const TranslatedFunctionInfo* TranslatedFunctionRegistry::FindByAddressPtr(uint32_t) { return nullptr; }

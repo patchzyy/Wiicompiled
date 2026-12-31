@@ -16,6 +16,11 @@ inline void OS_HLE_RequestInterruptService() noexcept {
     GuestCallbacks::interruptEnables = GuestCallbacks::kInterruptEnablesPerService;
 }
 
+namespace GuestCallbacks {
+// set when every guest thread sleeps, so nothing is left to do but wait for the completion pump.
+inline bool allAsleep = false;
+}
+
 bool OS_HLE_InterruptMasked(uint32_t mask);
 bool OS_HLE_HasReadyThreads();
 // calls the handler the game installed for this interrupt. false when there is none.

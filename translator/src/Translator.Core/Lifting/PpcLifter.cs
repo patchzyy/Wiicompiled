@@ -128,7 +128,9 @@ public sealed partial class PpcLifter
             var floating = TryLiftFloating(ins, mnemonic, ops, operands);
             if (floating != null)
             {
-                return floating;
+                return ShouldRecordFpscr(ins) && floating is not [.., IrCall { Target: "PPC_RecordFpscr" }]
+                    ? RecordFpscr([.. floating])
+                    : floating;
             }
 
             switch (mnemonic)
@@ -2576,8 +2578,10 @@ public sealed partial class PpcLifter
     private static IReadOnlyList<IrInstruction> RecordFpscr(params IrInstruction[] operations) =>
         [.. operations, new IrCall("cr", "PPC_RecordFpscr", [IrValue.Register("cr")])];
 
+    private static bool ShouldRecordFpscr(PpcInstruction ins) => (ins.Word & 1) != 0 || ins.Mnemonic.EndsWith('.');
+
     private static IReadOnlyList<IrInstruction> LiftWithFpscrRecord(PpcInstruction ins, params IrInstruction[] operations) =>
-        (ins.Word & 1) != 0 || ins.Mnemonic.EndsWith('.') ? RecordFpscr(operations) : operations;
+        ShouldRecordFpscr(ins) ? RecordFpscr(operations) : operations;
 
     private static IReadOnlyList<IrInstruction> LiftMtfsf(PpcInstruction ins)
     {

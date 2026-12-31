@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <utility>
 
 #include "abi_bridge.h"
 #include "memory.h"
@@ -12,6 +13,7 @@
 #include "runtime_log.h"
 #include "os_internal.h"
 #include "guest_function_imports.h"
+#include "os_interrupt.h"
 
 namespace {
 // a thread polling shared state under a mutex may never yield to the idle loop.
@@ -265,6 +267,7 @@ extern "C" void SelectThread_HLE(CpuContext* ctx)
                 if (::Memory::Read32(kSchedulerPendingFlagAddr) != 0) {
                     break;
                 }
+                if (GuestCallbacks::completionPump && !std::exchange(GuestCallbacks::allAsleep, true)) continue;
                 VI_HLE_WaitForNextRetracePoll();
             }
 

@@ -4,6 +4,8 @@
 
 #include <array>
 #include <cstdlib>
+#include <filesystem>
+#include <random>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -79,6 +81,7 @@ uint32_t TestSymbol(std::string_view name)
 #include "../src/hle/os/os_context.cpp"
 #include "../src/hle/os/os_host_call.cpp"
 #include "../src/hle/os/os_init.cpp"
+#include "../src/hle/os/program_state.h"
 #include "../src/hle/os/os_interrupt.cpp"
 #include "../src/hle/os/os_message.cpp"
 #include "../src/hle/os/os_sleep.cpp"
@@ -88,14 +91,17 @@ Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::s
     : std::runtime_error(std::string(reason)), address_(address), length_(length), reason_(reason) {}
 bool Memory::Contains(uint32_t address, size_t length)
 {
+    address &= ~0x40000000u;
     return address >= kBase && uint64_t(address - kBase) + length <= guest.size();
 }
 uint8_t* Memory::GetPointer(uint32_t address, size_t length)
 {
     Require(IsGuestSymbolKnown(address), "accessed a missing guest symbol");
     if (!Contains(address, length)) throw AccessViolation(address, length, "test memory bounds");
-    return guest.data() + (address - kBase);
+    return guest.data() + ((address & ~0x40000000u) - kBase);
 }
+uint32_t resetCode = 0;
+uint32_t ProgramResetCode() { return resetCode; }
 uint8_t MemoryInline::Read8Slow(uint32_t address) { return *Memory::GetPointer(address, 1); }
 uint16_t MemoryInline::Read16Slow(uint32_t address) { return BigEndian::Read16(Memory::GetPointer(address, 2)); }
 uint32_t MemoryInline::Read32Slow(uint32_t address) { return BigEndian::Read32(Memory::GetPointer(address, 4)); }
@@ -797,6 +803,67 @@ void TestAlarms(CpuContext& cpu)
     }
     Require(Memory::Read32(kSchedulerIdleFlagAddr) == 2, "callback failure leaked scheduler nesting");
 }
+
+void TestProgramState()
+{
+    constexpr uint32_t arenaHi = kBase + 0xF520, region = kBase + 0xA000;
+    Require(OSGetResetCode_HLE() == 0, "a normal start reported a reset code");
+    resetCode = ProgramState::kResetCode;
+    Require(OSGetResetCode_HLE() == 0xC0000000u, "a started program lost its reset code");
+
+    Require(ProgramState::IsStateFile("program-state-123.bin") && !ProgramState::IsStateFile("Config.toml") &&
+            !ProgramState::IsStateFile("program-state-../other.bin"), "unexpected state file name accepted");
+
+    std::fill_n(Memory::GetPointer(region, 301), 300, 'x');
+    *Memory::GetPointer(region + 300, 1) = 0;
+    const auto args = ProgramState::ReadArguments([](uint32_t i) {
+        return i == 0 ? region : i < 65 ? region + 300 : 0u;
+    });
+    Require(args.size() == 65 && args[0] == std::string(300, 'x') && args.back().empty(), "truncated exec arguments");
+
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("program-state-" + std::to_string(std::random_device{}()) + ".bin");
+    const ProgramState saved{{"/second.dol", "", "two words\n"}, region, {1, 0, 0x0a, 0xff}, 0x80000002u};
+    Require(saved.Save(path), "could not save the program state");
+    const auto state = ProgramState::Load(path);
+    Require(state && state->arguments == saved.arguments && state->regionStart == region &&
+            state->region == saved.region && state->resetCode == saved.resetCode,
+            "the program state changed in its file");
+    std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
+    Require(!ProgramState::Load(path), "a cut off program state was accepted");
+    const ProgramState restart{{"0"}, 0, {}, 0x80000002u};
+    Require(restart.Save(path), "could not save a restart without a region");
+    std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
+    Require(!ProgramState::Load(path), "an unterminated argument was accepted");
+    std::filesystem::remove(path);
+    Require(!ProgramState::Load(path), "a missing program state was accepted");
+
+    Require(state->Place(arenaHi), "the program state did not fit");
+    // walk it like the sdk's startup code
+    const uint32_t info = Memory::Read32(kBase + 0xF4);
+    const uint32_t list = info + Memory::Read32(info + 8);
+    Require(list % 32 == 0 && list < info && info < arenaHi && Memory::Read32(info + 0xC) == 0, "bad boot info layout");
+    Require(Memory::Read32(list) == 3, "wrong argument count");
+    Require(Memory::Read32(list + 16) == 0, "missing argv terminator");
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint32_t text = info + Memory::Read32(list + 4 + i * 4);
+        Require(text > list && text < info &&
+                reinterpret_cast<const char*>(Memory::GetPointer(text, 1)) == saved.arguments[i], "wrong argument");
+    }
+    const uint32_t params = Memory::Read32(kBase + 0x30F0);
+    Require(params > list && params + 0x1C <= arenaHi && Memory::Read32(params) == 1 &&
+            Memory::Read32(params + 4) == saved.resetCode, "bad exec parameters");
+    Require(Memory::Read32(params + 0x0C) == region && Memory::Read32(params + 0x10) == region + 4 &&
+            Memory::Read32(region) == 0x01000AFFu, "the save region was not restored");
+    Require(!ProgramState{{}, arenaHi - 0x80, {1}}.Place(arenaHi), "a region over the exec parameters was accepted");
+    Require(!ProgramState{{}, params | 0x40000000u, {1}}.Place(arenaHi), "an uncached alias overwrote exec parameters");
+    Require(restart.Place(arenaHi), "could not place a restart without a region");
+    const uint32_t restartInfo = Memory::Read32(kBase + 0xF4);
+    const uint32_t restartList = restartInfo + Memory::Read32(restartInfo + 8);
+    Require(Memory::Read32(restartList) == 1 && Memory::Read32(restartList + 8) == 0 &&
+            Memory::Read16(restartInfo + Memory::Read32(restartList + 4)) == 0x3000 &&
+            Memory::Read32(Memory::Read32(kBase + 0x30F0) + 4) == restart.resetCode, "bad main dol restart");
+}
 } // namespace
 
 int main()
@@ -811,6 +878,7 @@ int main()
             return 0;
         }
         TestInterruptMaskGroups();
+        TestProgramState();
         TestDeferredSchedulerNesting();
         TestPeriodicAlarmRange(cpu);
         TestOneShotAlarm(cpu);

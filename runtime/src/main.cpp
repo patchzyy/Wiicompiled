@@ -1808,6 +1808,7 @@ int RuntimeMain(int argc, char** argv) {
 #if defined(__linux__)
         g_graphicsRetry.Disarm();
 #endif
+        ForgetProgramState();
 #if defined(_WIN32)
         if (backend == "vulkan") {
             std::error_code markerError;

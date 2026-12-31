@@ -83,16 +83,16 @@ public static class DspProgramGenerator
     // 0 when there is no program here.
     private static int ShortestUpload(ReadOnlySpan<byte> data, int offset)
     {
-        // AX always uploads a full image.
-        if (HasAxVectors(data))
-            return ImageBytes;
-        if (offset % UploadAlignment != 0 || !HasVectors(data))
+        var ax = HasAxVectors(data);
+        if (!ax && (offset % UploadAlignment != 0 || !HasVectors(data)))
             return 0;
-        // the sdk's start-up stub fits in one block, and isn't worth compiling.
         var end = CodeEnd(data);
-        if (end <= BlockWords)
-            return 0;
-        return Math.Min((int)RelFile.AlignUp((uint)end * sizeof(ushort), UploadAlignment), data.Length);
+        var shortest = Math.Min((int)RelFile.AlignUp((uint)end * sizeof(ushort), UploadAlignment), data.Length);
+        // AX uploads a full image, others with its vectors may not.
+        if (ax)
+            return end == 0 ? ImageBytes : shortest;
+        // the sdk's start-up stub fits in one block, and isn't worth compiling.
+        return end <= BlockWords ? 0 : shortest;
     }
 
     // a reserved vector followed by seven absolute jumps into instruction ram.
@@ -173,12 +173,16 @@ public static class DspProgramGenerator
     // only the game's code knows how much it uploads, so list the image of every length it can be.
     private static List<uint> ImageIds(ReadOnlyMemory<byte> data, int shortest)
     {
-        var ids = new List<uint>();
-        for (var length = shortest; length <= data.Length; length += UploadAlignment)
+        var padded = Pad(data[..shortest]);
+        uint id = 0;
+        foreach (var value in padded)
+            id = BitOperations.RotateLeft(id ^ value, 3);
+        var ids = new List<uint> { id };
+        // each 32-byte line rotates the id by 96 bits, so only the bytes replacing halts change it.
+        for (var length = shortest + UploadAlignment; length <= data.Length; length += UploadAlignment)
         {
-            uint id = 0;
-            foreach (var value in Pad(data[..length]))
-                id = BitOperations.RotateLeft(id ^ value, 3);
+            for (var i = length - UploadAlignment; i < length; i++)
+                id = BitOperations.RotateLeft(id ^ padded[i] ^ data.Span[i], 3);
             ids.Add(id);
         }
         return ids;

@@ -25,6 +25,9 @@ Events g_calls;
 uint32_t g_interruptMask = 0;
 bool g_ackBoth = false;
 int g_breaks = 0;
+bool g_finishOnToken = false;
+bool g_releaseAtBreak = false;
+size_t g_callsAtBreak = 0;
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -33,9 +36,13 @@ void Require(bool condition, const char* message) {
 void Token(CpuContext* cpu) {
     Require(cpu->gpr[3] == 0x12 && cpu->gpr[4] == kContext, "wrong token interrupt arguments");
     Require(cpu == TryGetCpuContext(), "interrupt context was not made current");
-    cpu->gpr[12] = 0xBAD;
     const auto pe = Memory::Read32(GUEST_ADDRESS(__peReg));
     g_calls.push_back(Memory::Read16(pe + 0x0E));
+    if (std::exchange(g_finishOnToken, false)) {
+        g_drawDone();
+        GxInterrupts::FinishDraw();
+    }
+    cpu->gpr[12] = 0xBAD;
     Memory::Write16(pe + 0x0A, Memory::Read16(pe + 0x0A) | (g_ackBoth ? 12 : 4));
 }
 
@@ -51,6 +58,10 @@ void BreakPoint(CpuContext* cpu) {
     Require(cpu->gpr[3] == 0x11 && cpu->gpr[4] == kContext, "wrong cp interrupt arguments");
     const auto cp = Memory::Read32(GUEST_ADDRESS(__cpReg));
     Require(Memory::Read16(cp) & 0x10, "missing breakpoint status");
+    // like the sdk, which leaves the breakpoint itself on
+    Memory::Write16(cp + 2, Memory::Read16(cp + 2) & ~0x20);
+    if (g_releaseAtBreak) Memory::Write16(cp + 2, Memory::Read16(cp + 2) & ~2);
+    g_callsAtBreak = g_calls.size();
     ++g_breaks;
 }
 } // namespace
@@ -196,6 +207,50 @@ int main() {
         GxInterrupts::ArmBreakPoint(0x81234040, 0x23);
         g_interruptMask = 0;
         Require(!GxInterrupts::Process(&cpu) && g_breaks == 1, "superseded breakpoint was delivered");
+
+        g_calls.clear();
+        GxInterrupts::PostToken(20);
+        GxInterrupts::ReachBreakPoint(GxInterrupts::ArmBreakPoint(0x81234060, 0x23));
+        GxInterrupts::PostToken(21);
+        Require(GxInterrupts::LastToken() == 20, "token behind a breakpoint was readable");
+        Require(GxInterrupts::Process(&cpu) && g_calls == Events{20} && g_breaks == 2, "gpu ran past the breakpoint");
+        Require(!GxInterrupts::Process(&cpu), "stopped gpu kept the guest busy");
+        const auto cp = Memory::Read32(GUEST_ADDRESS(__cpReg));
+        Require(GxInterrupts::LastToken() == 20 && (Memory::Read16(cp) & 0x10), "the handler released the gpu");
+        const auto next = GxInterrupts::ArmBreakPoint(0x81234080, 0x23);
+        Require(!(Memory::Read16(cp) & 0x10), "moved breakpoint still reported the previous stop");
+        GxInterrupts::ReachBreakPoint(next);
+        GxInterrupts::PostToken(22);
+        Require(GxInterrupts::LastToken() == 21, "moving the breakpoint did not release its token");
+        Memory::Write16(cp + 2, Memory::Read16(cp + 2) & ~0x22);
+        Require(GxInterrupts::LastToken() == 22 && !(Memory::Read16(cp) & 0x10),
+                "disabling the breakpoint did not release its token");
+        Require(GxInterrupts::Process(&cpu) && g_calls == Events{20, 21, 22}, "released tokens were lost");
+        GxInterrupts::ReachBreakPoint(GxInterrupts::ArmBreakPoint(0x812340A0, 0x23));
+        GxInterrupts::PostToken(23);
+        GxInterrupts::FinishDraw();
+        Require(g_calls == Events{20, 21, 22, 23, std::nullopt}, "finished draw left tokens behind");
+
+        g_calls.clear();
+        g_finishOnToken = true;
+        GxInterrupts::PostToken(24);
+        GxInterrupts::ReachBreakPoint(GxInterrupts::ArmBreakPoint(0x812340C0, 0x23));
+        GxInterrupts::PostToken(25);
+        GxInterrupts::Process(&cpu);
+        Require(g_calls == Events{24, 25, std::nullopt} && g_callsAtBreak == 1,
+                "draw wait in a token handler overtook the breakpoint");
+        Require(!GxInterrupts::Process(&cpu), "nested draw wait left pending events");
+
+        g_calls.clear();
+        g_interruptMask = 0x4000;
+        GxInterrupts::ReachBreakPoint(GxInterrupts::ArmBreakPoint(0x812340E0, 0x23));
+        GxInterrupts::PostToken(26);
+        GxInterrupts::Process(&cpu);
+        Require(g_calls.empty(), "token passed a masked breakpoint");
+        g_interruptMask = 0;
+        g_releaseAtBreak = true;
+        Require(GxInterrupts::Process(&cpu) && g_calls == Events{26}, "unmasked handler did not release its token");
+        g_releaseAtBreak = false;
 
         g_calls.clear();
         GxInterrupts::PostToken(12);

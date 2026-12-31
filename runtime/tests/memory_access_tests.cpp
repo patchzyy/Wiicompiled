@@ -1,5 +1,6 @@
 #include "memory.h"
 #include "guest_flat_memory.h"
+#include "gx_guest_write.h"
 #include "isa/ppc_isa_float.h"
 #include "isa/ppc_isa_fpenv.h"
 #include "isa/ppc_isa_quantized.h"
@@ -1037,6 +1038,44 @@ void TestSplitStores() {
     Memory::RefreshWritableFastPathsForExecutableRanges();
 }
 
+void TestRedirectedPipe() {
+    constexpr uint32_t pipe = 0xCC008000u;
+    constexpr uint32_t end = MemoryInline::kPiRegs + 0x10u;
+    constexpr uint32_t write = MemoryInline::kPiRegs + 0x14u;
+    fifoWords.clear();
+    fifoBytes.clear();
+    Memory::Write32(end, 0x04000000u);
+    Memory::Write32(write, 0x00000400u);
+    MemoryInline::Write8Slow(pipe, 0x12u);
+    MemoryInline::Write8Slow(pipe, 0x34u);
+    MemoryInline::Write16Slow(pipe, 0x5678u);
+    MemoryInline::Write32Slow(pipe, 0x9ABCDEF0u);
+    MemoryInline::Write64Slow(pipe, 0x0011223344556677u);
+    MemoryInline::WriteFloat32Slow(pipe, 1.0);
+    Require(fifoWords.empty() && fifoBytes.empty(), "a redirected pipe reached the gpu");
+    Require(Memory::Read32(0x80000400u) == 0x12345678u, "redirected small stores");
+    Require(Memory::Read32(0x80000404u) == 0x9ABCDEF0u, "redirected word");
+    Require(Memory::Read64(0x80000408u) == 0x0011223344556677u, "redirected pair");
+    Require(Memory::Read32(0x80000410u) == 0x3F800000u, "redirected float");
+    Require(Memory::Read32(write) == 0x414u, "redirected pipe position");
+
+    constexpr uint32_t target = 0x90000400u;
+    const auto before = GxGuestWrite::GenerationForRange(target, 32);
+    unsigned calls = 0;
+    Hold(target, 32, CountRead, &calls);
+    Memory::Write32(write, 0x30000400u);
+    MemoryInline::FlatWrite32(pipe, 0x11223344u);
+    Require(calls == 1 && Memory::Read32(target) == 0x11223344u, "redirected write missed held MEM2");
+    Require(Memory::Read32(write) == 0x10000404u, "redirected pipe retained non-address bits");
+    Require(!GxGuestWrite::CanSkipDigest(before, GxGuestWrite::GenerationForRange(target, 32)),
+            "redirected write left a stale display list");
+
+    Memory::Write32(end, 0u);
+    MemoryInline::Write32Slow(pipe, 7u);
+    Require(fifoWords.size() == 1 && fifoWords[0] == 7u, "a restored pipe missed the gpu");
+    fifoWords.clear();
+}
+
 void TestNativeSingleStores() {
     constexpr uint32_t base = 0x80000400u;
     constexpr uint32_t fifo = 0xCC008000u;
@@ -1429,6 +1468,7 @@ int main(int argc, char** argv) {
             TestSpanPolicy();
             TestSplitStores();
             TestFlatWriteAfterRead();
+            TestRedirectedPipe();
             TestNativeSingleStores();
             TestHardwareRegistersReport();
             TestGatherPage();

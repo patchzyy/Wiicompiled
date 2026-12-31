@@ -328,6 +328,16 @@ extern "C" void OS__SleepTicks_HLE(CpuContext* ctx)
 }
 REGISTER_NATIVE_FUNCTION(OSSleepTicks, OS__SleepTicks_HLE);
 
+void OS_HLE_BlockThread(uint64_t ticks)
+{
+    CpuContext* cpu = TryGetCpuContext();
+    uint32_t thread = 0;
+    if (ticks == 0 || !cpu || !CurrentThreadCanBlock(thread)) return;
+    cpu->gpr[3] = static_cast<uint32_t>(ticks >> 32);
+    cpu->gpr[4] = static_cast<uint32_t>(ticks);
+    OS__SleepTicks_HLE(cpu);
+}
+
 namespace {
 // a wait must be able to switch away before its caller retries
 bool SchedulerCanSwitchAway()

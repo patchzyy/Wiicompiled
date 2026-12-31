@@ -163,19 +163,8 @@ bool EnsureWorker()
 // stack has room for the call below r1 plus the park stack below that.
 bool CanPark(const CpuContext* cpu, uint32_t stackReserve, uint32_t& thread, uint32_t& parkSp)
 {
-    if (!HasSchedulerGlobals() || !IsGuestSymbolKnown(kIdleThreadContextAddr) ||
-        !IsGuestSymbolKnown(GUEST_ADDRESS(OSSaveContext))) {
-        return false;
-    }
+    if (!CurrentThreadCanBlock(thread)) return false;
     try {
-        thread = ::Memory::Read32(kOSRunningContextAddr);
-        if (thread == 0 || Fiber::GuestFiberManager::GetCurrentGuestThread() != thread ||
-            ::Memory::Read32(kOSCurrentContextAddr) != thread ||
-            ::Memory::Read32(kSchedulerIdleFlagAddr) != 0 || !OS_HLE_InterruptsEnabled() ||
-            ::Memory::Read16(thread + kThreadStateOffset) != kThreadStateRunning ||
-            ::Memory::Read32(thread + kThreadSuspendOffset) != 0) {
-            return false;
-        }
         const uint32_t sp = cpu->gpr[1];
         const uint32_t stackBase = ::Memory::Read32(thread + kThreadStackBaseOffset);
         const uint32_t stackEnd = ::Memory::Read32(thread + kThreadStackEndOffset);
@@ -220,6 +209,24 @@ void ReplayDmaWrites(const std::vector<DmaWrite>& writes)
 
 } // namespace
 
+bool OsHleInternal::CurrentThreadCanBlock(uint32_t& thread)
+{
+    if (!HasSchedulerGlobals() || !IsGuestSymbolKnown(kIdleThreadContextAddr) ||
+        !IsGuestSymbolKnown(GUEST_ADDRESS(OSSaveContext)) || !Fiber::GuestFiberManager::IsInitialized()) {
+        return false;
+    }
+    try {
+        thread = ::Memory::Read32(kOSRunningContextAddr);
+        return thread != 0 && Fiber::GuestFiberManager::GetCurrentGuestThread() == thread &&
+               ::Memory::Read32(kOSCurrentContextAddr) == thread &&
+               ::Memory::Read32(kSchedulerIdleFlagAddr) == 0 && OS_HLE_InterruptsEnabled() &&
+               ::Memory::Read16(thread + kThreadStateOffset) == kThreadStateRunning &&
+               ::Memory::Read32(thread + kThreadSuspendOffset) == 0;
+    } catch (const ::Memory::AccessViolation&) {
+        return false;
+    }
+}
+
 namespace OsHostCall {
 
 bool Run(CpuContext* cpu, uint32_t address, std::function<void(CpuContext*)> entry, uint32_t stackReserve,
@@ -228,7 +235,6 @@ bool Run(CpuContext* cpu, uint32_t address, std::function<void(CpuContext*)> ent
     uint32_t thread = 0;
     uint32_t parkSp = 0;
     if (cpu != &GetPersistentCpuContext() || cpu != TryGetCpuContext() || entry == nullptr ||
-        !Fiber::GuestFiberManager::IsInitialized() ||
         !CanPark(cpu, stackReserve, thread, parkSp) || !EnsureWorker()) {
         return false;
     }

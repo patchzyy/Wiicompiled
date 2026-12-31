@@ -47,6 +47,33 @@ static FileHandle* ResolveNandFileHandle(const char* who, uint32_t fileInfoPtr) 
     return handle;
 }
 
+static NandFile::ClusterCache g_clusterCache;
+// time base ticks the console needs for one cluster, about 1.9 and 4.9 ms.
+constexpr uint64_t kClusterReadTicks = 115'000;
+constexpr uint64_t kClusterWriteTicks = 300'000;
+// two retraces are enough to be seen. nobody misses the rest of the console's wait for a large save.
+constexpr uint64_t kLongestFlashTicks = 2'025'000;
+
+// the calling thread sleeps for as long as the console's flash works. games start a save thread and look once a frame
+// whether it is busy, so one that is done within a frame is waited for forever (Wii Party).
+static int32_t TakeFlashTime(uint32_t fileInfoPtr, int32_t moved, uint64_t clusterTicks) {
+    if (moved <= 0) return moved;
+    uint32_t clusters = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_fdMutex);
+        const int32_t fd = static_cast<int32_t>(Memory::Read32(fileInfoPtr));
+        const FileHandle* handle = GetHandle(fd);
+        if (!handle || !handle->file) return moved;
+        const auto end = static_cast<uint32_t>(std::ftell(handle->file));
+        clusters = g_clusterCache.Touch(fd, end - static_cast<uint32_t>(moved), static_cast<uint32_t>(moved));
+    }
+    OS_HLE_BlockThread(std::min(clusters * clusterTicks, kLongestFlashTicks));
+    return moved;
+}
+
+// closing what was written makes the console write its file table, which alone takes 55 ms.
+void TakeFileTableTime() { OS_HLE_BlockThread(kLongestFlashTicks); }
+
 // ============================================================================
 // The synchronous RVL NAND* library
 // ============================================================================
@@ -151,9 +178,13 @@ extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr) {
     // reported to the guest instead of being swallowed, so NandUtil_close surfaces it as a
     // save error rather than a silent success on top of a half-written file.
     bool writable = false;
+    bool written = false;
     {
         std::lock_guard lock(g_fdMutex);
-        if (const auto* handle = GetHandle(fd)) writable = handle->mode >= 2;
+        if (const auto* handle = GetHandle(fd)) {
+            writable = handle->mode >= 2;
+            written = handle->written;
+        }
     }
     int32_t result = NAND_RESULT_UNKNOWN;
     auto close = [fd, &result](CpuContext*) { result = CommitAndCloseFd("NANDClose", fd); };
@@ -163,6 +194,7 @@ extern "C" int32_t NANDClose_HLE(uint32_t fileInfoPtr) {
     }
 
     NandMarkClosed(fileInfoPtr, NAND_OPEN_FLAG_CLOSED);
+    if (written) TakeFileTableTime();
     return NAND_RESULT_OK;
 }
 PPC_NATIVE_OVERRIDE(NANDClose, NANDClose_HLE, int32_t, (uint32_t fileInfoPtr), (fileInfoPtr));
@@ -186,7 +218,10 @@ extern "C" int32_t NANDRead_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32
     auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
     return NandFile::Read(handle->file, handle->mode, buffer, length).value_or(NAND_RESULT_ACCESS);
 }
-PPC_NATIVE_OVERRIDE(NANDRead, NANDRead_HLE, int32_t, (uint32_t fileInfoPtr, uint32_t bufferPtr, uint32_t length), (fileInfoPtr, bufferPtr, length));
+extern "C" int32_t NANDReadBlocking_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32_t length) {
+    return TakeFlashTime(fileInfoPtr, NANDRead_HLE(fileInfoPtr, bufferPtr, length), kClusterReadTicks);
+}
+PPC_NATIVE_OVERRIDE(NANDRead, NANDReadBlocking_HLE, int32_t, (uint32_t fileInfoPtr, uint32_t bufferPtr, uint32_t length), (fileInfoPtr, bufferPtr, length));
 
 extern "C" int32_t NANDWrite_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32_t length) {
     if (!fileInfoPtr) {
@@ -205,9 +240,12 @@ extern "C" int32_t NANDWrite_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint3
     }
     MemoryInline::OpenHeldPages(bufferPtr, length, false);
     const auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
-    return NandFile::Write(handle->file, handle->mode, buffer, length).value_or(NAND_RESULT_ACCESS);
+    return NandFile::Write(*handle, buffer, length).value_or(NAND_RESULT_ACCESS);
 }
-PPC_NATIVE_OVERRIDE(NANDWrite, NANDWrite_HLE, int32_t, (uint32_t fileInfoPtr, uint32_t bufferPtr, uint32_t length), (fileInfoPtr, bufferPtr, length));
+extern "C" int32_t NANDWriteBlocking_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32_t length) {
+    return TakeFlashTime(fileInfoPtr, NANDWrite_HLE(fileInfoPtr, bufferPtr, length), kClusterWriteTicks);
+}
+PPC_NATIVE_OVERRIDE(NANDWrite, NANDWriteBlocking_HLE, int32_t, (uint32_t fileInfoPtr, uint32_t bufferPtr, uint32_t length), (fileInfoPtr, bufferPtr, length));
 
 extern "C" int32_t NANDSeek_HLE(uint32_t fileInfoPtr, int32_t offset, int32_t whence) {
     if (!fileInfoPtr) {

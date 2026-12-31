@@ -329,6 +329,7 @@
 {"Name":"GXSetDispCopyYScale","Length":51,"Hash":"5c6306bdab7f617efa440c173cada5ea","Calls":{"5":"__cvt_fp2unsigned"},"Data":{"13":"__GXData"},"Pointers":{"13":"GX::sData"},"Context":"d38247543e84126d53eb6e31b49e2145"}
 {"Name":"GXSetDispCopyYScale","Length":51,"Hash":"b24f8791622e2862dae5cbd95e452552","Calls":{"5":"__cvt_fp2unsigned"},"Data":{"13":"__GXData"},"Pointers":{"13":"GX::sData"}}
 {"Name":"GXSetDither","Length":11,"Hash":"f73ca9679e78ebca848c52e520dcf5ae","Calls":{},"Data":{"0":"__GXData"},"Pointers":{"0":"GX::sData"},"Context":"90a3bc52e52dd00b9e5366215225e9fc"}
+{"Name":"GXSetDrawDone","Length":38,"Hash":"e93e9f48a21a6cb2a71d9675e8ac9f74","Calls":{"5":"OSDisableInterrupts","17":"__GXSetDirtyState","28":"PPCSync","31":"OSRestoreInterrupts"},"Data":{"11":"__GXData","29":"GX::sDrawDone"},"Pointers":{"11":"GX::sData"}}
 {"Name":"GXSetDrawDoneCallback","Length":17,"Hash":"a295eeef65cb658830a6640b76fc1243","Calls":{"7":"OSDisableInterrupts","9":"OSRestoreInterrupts"},"Data":{},"Pointers":{},"Context":"296e014bf477966df236c92b086004be"}
 {"Name":"GXSetDrawSync","Length":45,"Hash":"656eb00b2d54518545a26b427e587995","Calls":{"7":"OSDisableInterrupts","23":"__GXSetDirtyState","34":"PPCSync","36":"OSRestoreInterrupts"},"Data":{"13":"__GXData"},"Pointers":{"13":"GX::sData"}}
 {"Name":"GXSetDrawSync","Length":45,"Hash":"eb34758e6be23a388a1330dc1dcd5abf","Calls":{"7":"OSDisableInterrupts","23":"__GXSetDirtyState","34":"PPCSync","36":"OSRestoreInterrupts"},"Data":{"13":"__GXData"},"Pointers":{"13":"GX::sData"},"Context":"e73a54bf85d6ed29a3ae2ce33714183b"}
@@ -585,6 +586,7 @@
 {"Name":"OSExceptionInit","Length":22,"Hash":"e986a07ee3d28823b020adeefe8d93b4","Calls":{"4":"_savegpr_20","12":"OSExceptionVector"},"Data":{},"Pointers":{},"Context":"59c58e14743c4906aa0c84bf8e5d3451"}
 {"Name":"OSExceptionVector","Length":14,"Hash":"a5dde9928f1e8923e61b75a99fa89496","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"OSExceptionVector","Length":39,"Hash":"31233d7c7778b4625dc4fc4e18f055ec","Calls":{"31":"OSDefaultExceptionHandler"},"Data":{},"Pointers":{}}
+{"Name":"OSExecl","Length":86,"Hash":"44900be126b1b1f6d736b50bd09d2e12","Calls":{"26":"__OSStopPlayRecord","27":"__OSUnRegisterStateEvent","28":"OSDisableScheduler","30":"__OSShutdownDevices","31":"OSEnableScheduler","38":"OSAllocFromMEM1ArenaLo","50":"__va_arg","73":"OSReport"},"Data":{},"Pointers":{}}
 {"Name":"OSExecl","Length":86,"Hash":"6bd350c675cb4cb72b6e859f0ca0491c","Calls":{"26":"__OSStopPlayRecord","27":"__OSUnRegisterStateEvent","28":"OSDisableScheduler","30":"__OSShutdownDevices","31":"OSEnableScheduler","38":"OSAllocFromMEM1ArenaLo","50":"__va_arg","73":"OSReport"},"Data":{},"Pointers":{}}
 {"Name":"OSExitThread","Length":57,"Hash":"1b094bc4509279c520d7da00fcae55df","Calls":{"8":"OSDisableInterrupts","13":"OSClearContext","37":"__OSUnlockAllMutex","39":"OSWakeupThread","46":"SelectThread","48":"OSRestoreInterrupts"},"Data":{"41":"OS::sRunQueueHint","42":"OS::sRunQueueHint"},"Pointers":{},"Context":"68d8e6bbc5459e48d52ac2b89cde2b79"}
 {"Name":"OSFatal","Length":122,"Hash":"a0e12b4f85178d825dd5b690cba3d95f","Calls":{"8":"OSDisableInterrupts","14":"OSSetCurrentContext","15":"__OSStopAudioSystem","16":"VIInit","18":"__OSUnmaskInterrupts","20":"VISetBlack","21":"VIFlush","26":"OSEnableInterrupts","27":"VIGetRetraceCount","29":"VIGetRetraceCount","33":"OSGetTime","45":"OSGetTime","60":"OSDisableInterrupts","72":"EXISync","74":"EXIDeselect","76":"EXIUnlock","84":"EXIUnlock","92":"OSDefaultExceptionHandler"},"Data":{},"Pointers":{},"Registers":"rcd00680c"}
@@ -1027,6 +1029,7 @@
 {"Name":"__OSDispatchInterrupt","Length":192,"Hash":"baf1eef3642cc36394d29d2799ceeb96","Calls":{"15":"OSLoadContext","146":"OSGetTime","151":"OSDisableScheduler","157":"OSEnableScheduler","158":"__OSReschedule","160":"OSLoadContext","162":"OSLoadContext"},"Data":{"138":"OS::sInterruptHandlerTable"},"Pointers":{}}
 {"Name":"__OSEnableBarnacle","Length":111,"Hash":"c39891ff166b7650f12c10d36a0ddbad","Calls":{"8":"EXIGetID"},"Data":{},"Pointers":{}}
 {"Name":"__OSFPRInit","Length":74,"Hash":"ea1583dd3099b4b835b4e32a852bcc96","Calls":{},"Data":{},"Pointers":{}}
+{"Name":"__OSExec","Length":120,"Hash":"16947b4375eba48f42b903ce1947d2df","Calls":{"11":"OSGetSaveRegion","112":"__OSBootDolSimple"},"Data":{},"Pointers":{}}
 {"Name":"__OSGetDIConfig","Length":4,"Hash":"3ad10f436ffe1435fef44997dd5e10d5","Calls":{},"Data":{},"Pointers":{},"Registers":"rcd006024"}
 {"Name":"__OSGetEffectivePriority","Length":15,"Hash":"fa4bfaa455e8be87ac7556a299ccdd14","Calls":{},"Data":{},"Pointers":{}}
 {"Name":"__OSGetEffectivePriority","Length":16,"Hash":"de5e07cc1a15f8b5bc106d70091ad4ed","Calls":{},"Data":{},"Pointers":{}}

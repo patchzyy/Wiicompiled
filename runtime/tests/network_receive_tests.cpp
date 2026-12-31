@@ -47,6 +47,14 @@ int TestRecvFrom(NetworkHle::NativeSocket fd, char* data, int length, int flags,
 #include "../src/hle/net/network_socket.cpp"
 #undef recvfrom
 #include "../src/hle/net/network_deferred.cpp"
+#include "abi_bridge.h"
+#include "guest_function_imports.h"
+// the config code also starts the guest's NHTTP library, which has no part here
+#undef GUEST_FUNC
+#define GUEST_FUNC(symbol) ([](CpuContext*) {})
+#undef REGISTER_NATIVE_FUNCTION_AS
+#define REGISTER_NATIVE_FUNCTION_AS(symbol, function)
+#include "../src/hle/net/network_config.cpp"
 
 Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::string_view reason)
     : std::runtime_error(std::string(reason)), address_(address), length_(length), reason_(reason) {}
@@ -173,6 +181,15 @@ uint32_t MapNativeSocketTypeToWii(int) { return kWiiSockStream; }
 int32_t AddWiiSocket(NativeSocket, int, int, int) { throw std::runtime_error("unexpected socket allocation"); }
 std::string ReadGuestString(uint32_t, uint32_t) { return {}; }
 void ZeroMemoryRange(uint32_t address, uint32_t size) { std::memset(Memory::GetPointer(address, size), 0, size); }
+uint64_t RuntimeGeneratedUserId() { return 0x1122334455667788ull; }
+bool WriteReturn(uint32_t outBuf, uint32_t outLen, int32_t value) {
+    if (!outBuf || outLen < 4) return false;
+    Memory::Write32(outBuf, static_cast<uint32_t>(value));
+    return true;
+}
+bool WriteVectorReturn(const std::vector<IoVector>& out, size_t index, int32_t value) {
+    return index < out.size() && WriteReturn(out[index].address, out[index].size, value);
+}
 void CopyToGuest(uint32_t address, const void* data, uint32_t size) {
     std::memcpy(Memory::GetPointer(address, size), data, size);
 }
@@ -551,6 +568,29 @@ void TestSocketOptions() {
     }
 }
 
+int32_t KdResult(uint32_t command) {
+    ResetRequest();
+    Require(HandleKdIoctl(command, 0, 0, kData, 0x20) == 0, "a WiiConnect24 request failed in ios");
+    return static_cast<int32_t>(Memory::Read32(kData));
+}
+
+void TestWiiConnect24() {
+    // mail and downloads that never arrive
+    for (uint32_t command : {0x0Au, 0x0Bu, 0x0Cu, 0x0Eu})
+        Require(KdResult(command) == -39, "a WiiConnect24 service claimed to work");
+    Require(KdResult(0x10) == -39 && Memory::Read32(kData + 4) == 0,
+            "disabled registration returned stale data");
+    Memory::Write32(kData + 4, 0xA5A5A5A5u);
+    Require(HandleKdIoctl(0x10, 0, 0, kData, 4) == 0 && Memory::Read32(kData + 4) == 0xA5A5A5A5u,
+            "registration wrote past a short reply");
+    // suspending answers with the suspensions that were there already, resuming with the ones left
+    Require(KdResult(0x02) == 0 && KdResult(0x01) == 1 && KdResult(0x03) == 1 && KdResult(0x02) == 1 &&
+            KdResult(0x03) == 1 && KdResult(0x03) == 0 && KdResult(0x03) == 0, "wrong scheduler suspend count");
+    for (uint32_t command : {0x0Du, 0x1Eu, 0x22u, 0x28u})
+        Require(KdResult(command) == 0, "a WiiConnect24 request stopped working");
+    Require(KdResult(0x0F) == 0 && Memory::Read32(kData + 0x0C) == 1, "no generated user id");
+}
+
 void TestCloseAndShutdown(bool async) {
     for (int action = 0; action < 5; ++action) {
         Loopback connection;
@@ -593,6 +633,7 @@ int main() {
         TestCancellationAndModes();
         TestPollDescriptors();
         TestSocketOptions();
+        TestWiiConnect24();
         TestCloseAndShutdown(false);
         TestCloseAndShutdown(true);
     } catch (const std::exception& error) {

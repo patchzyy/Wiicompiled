@@ -61,13 +61,15 @@ uint32_t ReadGuestU32OrZero(uint32_t addr) {
 }
 
 uint32_t HashEctorGuest(uint32_t addr, uint32_t length) {
-    if (length == 0 || length > 0x10000u || !Memory::Contains(addr, length)) {
+    // the boot rom gets physical addresses.
+    const uint8_t* code = length <= 0x10000u ? MixResolveRange(addr, length) : nullptr;
+    if (!code) {
         return 0;
     }
 
     uint32_t crc = 0;
     for (uint32_t i = 0; i < length; ++i) {
-        crc ^= Memory::Read8(addr + i);
+        crc ^= code[i];
         crc = (crc << 3) | (crc >> 29);
     }
     return crc;

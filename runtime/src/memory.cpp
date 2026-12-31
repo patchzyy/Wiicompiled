@@ -1,5 +1,6 @@
 #include "memory.h"
 #include "guest_abi/guest_symbols.h"
+#include "gx_guest_write.h"
 
 #include <algorithm>
 #include <array>
@@ -576,6 +577,27 @@ namespace {
     reason << " (function 0x" << std::hex << std::uppercase << RecompMod::CurrentTranslatedExecutionAddress() << ")";
     throw Memory::AccessViolation(addr, length, reason.str());
 }
+
+// GXRedirectWriteGatherPipe points the cpu fifo at plain memory, so a game can stream data through the
+// pipe. it gives that fifo the end no real one has, and the caller always gets the pipe as a pointer.
+template <typename T>
+bool WriteRedirectedPipe(T value) {
+    constexpr uint32_t kFifoEnd = MemoryInline::kPiRegs + 0x10u;
+    constexpr uint32_t kFifoWrite = MemoryInline::kPiRegs + 0x14u;
+    constexpr uint32_t kRedirectedEnd = 0x04000000u;
+    const auto fifo = MemoryInline::ReadResolvedPair32(MemoryInline::GetPointerFast(kFifoEnd, 8), 0);
+    if (!fifo.valid || fifo.first != kRedirectedEnd) [[likely]] {
+        return false;
+    }
+    // pi ignores the top three bits. keep the byte offset within the gather line.
+    const uint32_t at = fifo.second & 0x1FFFFFFFu;
+    const uint32_t address = at | Memory::kMem1CachedBase;
+    MemoryInline::OpenHeldPages(address, sizeof(value), true);
+    MemoryInline::WriteGuestScalar(address, value);
+    GxGuestWrite::NotifyWrite(at, sizeof(value));
+    Memory::Write32(kFifoWrite, at + sizeof(value));
+    return true;
+}
 } // namespace
 
 uint8_t MemoryInline::Read8Slow(uint32_t addr) {
@@ -621,7 +643,7 @@ double MemoryInline::ReadFloat64Slow(uint32_t addr) {
 
 void MemoryInline::Write8Slow(uint32_t addr, uint8_t val) {
     if (IsGpuFifoAddress(addr)) {
-        GX_HLE_FIFO_Write8(val);
+        if (!WriteRedirectedPipe(val)) GX_HLE_FIFO_Write8(val);
         return;
     }
     if (IsMmioAddress(addr)) {
@@ -638,7 +660,7 @@ void MemoryInline::Write16Slow(uint32_t addr, uint16_t val) {
             Write8Slow(addr + 1, static_cast<uint8_t>(val));
             return;
         }
-        GX_HLE_FIFO_Write16(val);
+        if (!WriteRedirectedPipe(val)) GX_HLE_FIFO_Write16(val);
         return;
     }
     if (IsMmioAddress(addr)) {
@@ -655,7 +677,7 @@ void MemoryInline::Write32Slow(uint32_t addr, uint32_t val) {
             Write16Slow(addr + 2, static_cast<uint16_t>(val));
             return;
         }
-        GX_HLE_FIFO_Write32(val);
+        if (!WriteRedirectedPipe(val)) GX_HLE_FIFO_Write32(val);
         return;
     }
     if (IsMmioAddress(addr)) {
@@ -681,7 +703,7 @@ void MemoryInline::WriteFloat32Slow(uint32_t addr, double val) {
     // truncated integer.
     const uint32_t bits = ConvertPpcDoubleToSingleBits(val);
     if (IsGpuFifoAddress(addr) && IsGpuFifoAddress(addr + 3)) {
-        GX_HLE_FIFO_WriteFloat(PpcSingleBitsToFloat(bits));
+        if (!WriteRedirectedPipe(bits)) GX_HLE_FIFO_WriteFloat(PpcSingleBitsToFloat(bits));
         return;
     }
     Write32Slow(addr, bits);

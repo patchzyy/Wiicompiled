@@ -246,8 +246,11 @@ private:
             message_iter_get_basic(&entry, &interface);
             message_iter_next(&entry);
             const std::string name = interface != nullptr ? interface : "";
-            if (name == "org.bluez.Adapter1" && adapter.empty()) {
-                adapter = path;
+            if (name == "org.bluez.Adapter1") {
+                // an adapter that is off can't find or connect anything
+                ReadProperties(entry, [&](const std::string& key, int type, BzIter& value) {
+                    if (adapter.empty() && key == "Powered" && type == kTypeBoolean && ReadBool(value)) adapter = path;
+                });
             } else if (name == "org.bluez.Device1") {
                 Device device;
                 device.path = path;
@@ -258,7 +261,31 @@ private:
         }
     }
 
+    bool ReadBool(BzIter& value) {
+        uint32_t flag = 0;
+        message_iter_get_basic(&value, &flag);
+        return flag != 0;
+    }
+
     void ReadDevice(BzIter& properties, Device& device) {
+        ReadProperties(properties, [&](const std::string& name, int type, BzIter& value) {
+            if (type == kTypeString && (name == "Address" || name == "Name")) {
+                const char* text = nullptr;
+                message_iter_get_basic(&value, &text);
+                (name == "Address" ? device.address : device.name) = text != nullptr ? text : "";
+            } else if (type == kTypeBoolean) {
+                const bool flag = ReadBool(value);
+                if (name == "Paired") device.paired = flag;
+                if (name == "Connected") device.connected = flag;
+                if (name == "Trusted") device.trusted = flag;
+            } else if (type == kTypeInt16 && name == "RSSI") {
+                device.discovered = true;
+            }
+        });
+    }
+
+    template <typename Read>
+    void ReadProperties(BzIter& properties, Read read) {
         if (message_iter_get_arg_type(&properties) != kTypeArray) return;
         BzIter list;
         message_iter_recurse(&properties, &list);
@@ -270,21 +297,7 @@ private:
             message_iter_next(&entry);
             BzIter value;
             message_iter_recurse(&entry, &value);
-            const std::string name = key != nullptr ? key : "";
-            const int type = message_iter_get_arg_type(&value);
-            if (type == kTypeString && (name == "Address" || name == "Name")) {
-                const char* text = nullptr;
-                message_iter_get_basic(&value, &text);
-                (name == "Address" ? device.address : device.name) = text != nullptr ? text : "";
-            } else if (type == kTypeBoolean) {
-                uint32_t flag = 0;
-                message_iter_get_basic(&value, &flag);
-                if (name == "Paired") device.paired = flag != 0;
-                if (name == "Connected") device.connected = flag != 0;
-                if (name == "Trusted") device.trusted = flag != 0;
-            } else if (type == kTypeInt16 && name == "RSSI") {
-                device.discovered = true;
-            }
+            read(key != nullptr ? key : "", message_iter_get_arg_type(&value), value);
             message_iter_next(&list);
         }
     }
@@ -320,6 +333,11 @@ BlueZ* Bus() {
     return ok ? &bus : nullptr;
 }
 
+// Cached: adapters rarely change and this is asked often.
+std::mutex g_capabilitiesMutex;
+Capabilities g_capabilities;
+std::chrono::steady_clock::time_point g_capabilitiesChecked{};
+
 // A remote that was just paired needs a few seconds to connect; until then it
 // must not be taken for a stale pairing.
 std::vector<std::pair<std::string, std::chrono::steady_clock::time_point>> g_recent;
@@ -353,11 +371,9 @@ using namespace Detail;
 
 Capabilities Query() {
 #if defined(__linux__)
-    // Cached: adapters rarely change and this is asked often.
-    static std::mutex mutex;
-    static Capabilities cached;
-    static std::chrono::steady_clock::time_point checked{};
-    std::lock_guard<std::mutex> cacheLock(mutex);
+    auto& cached = g_capabilities;
+    auto& checked = g_capabilitiesChecked;
+    std::lock_guard<std::mutex> cacheLock(g_capabilitiesMutex);
     const auto now = std::chrono::steady_clock::now();
     if (checked == std::chrono::steady_clock::time_point{} || now - checked > std::chrono::seconds(10)) {
         // A search holds the bus for seconds; keep the cached answer rather than wait.
@@ -395,15 +411,27 @@ int DiscoverAndPair(const std::atomic<bool>& cancel, std::string& status, bool e
     BlueZ* bus = Bus();
     std::string adapter;
     std::vector<Device> devices;
-    if (bus == nullptr || !bus->Objects(adapter, devices) || adapter.empty()) {
-        status = "No Bluetooth adapter found.";
+    // the launcher shows this reason while pairing isn't possible. the next check tries again.
+    const auto fail = [&] {
+        std::lock_guard<std::mutex> cacheLock(g_capabilitiesMutex);
+        g_capabilities.pairing = false;
+        g_capabilitiesChecked = std::chrono::steady_clock::now();
+        // only a requested search clears its message again
+        if (explicitPair) status = "Bluetooth is off or missing.";
         return 0;
-    }
+    };
+    if (bus == nullptr || !bus->Objects(adapter, devices) || adapter.empty()) return fail();
     std::vector<std::string> handled;
     for (const auto& device : devices) {
         if (device.paired && (device.discovered || device.connected)) handled.push_back(device.path);
     }
-    bus->Simple(adapter, "org.bluez.Adapter1", "StartDiscovery", kShortTimeoutMs);
+    std::string startError;
+    // bluez can finish starting after the reply timeout. still run through stopdiscovery.
+    if (!bus->Simple(adapter, "org.bluez.Adapter1", "StartDiscovery", kShortTimeoutMs, &startError) &&
+        startError != "org.bluez.Error.InProgress" && startError != "org.freedesktop.DBus.Error.NoReply") {
+        std::cerr << "[hle] Bluetooth search failed (" << startError << ")" << std::endl;
+        return fail();
+    }
     int connected = 0;
     const auto deadline = std::chrono::steady_clock::now() + kInquiryTime;
     while (!cancel && std::chrono::steady_clock::now() < deadline) {

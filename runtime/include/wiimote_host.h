@@ -8,6 +8,7 @@
 #include "bluetooth/bt_controller.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace Wiimote {
@@ -21,6 +22,7 @@ struct SlotInfo {
     std::string model;     // "Wii Remote" / "Wii Remote Plus"
     std::string extension; // empty when none
     int battery = -1;      // 0..4 like the game's battery bars, -1 unknown
+    uint32_t connection = 0; // new every time a remote connects to the pc
 };
 
 struct PairingInfo {

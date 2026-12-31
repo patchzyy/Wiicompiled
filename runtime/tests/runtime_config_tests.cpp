@@ -61,6 +61,12 @@ int main() {
                      "physical pointer selection should work without a virtual extension")) return 1;
     }
     {
+        std::istringstream input("[controller]\nwii_pointer_1='mouse'\nwii_pad_first_1='true'\n");
+        const auto config = RuntimeConfigFile::ParseConfig(input);
+        if (!Require(config.virtualRemote.size() == 2 && config.virtualRemote.at("pointer") == "mouse" &&
+                     config.virtualRemote.at("pad_first") == "true", "a pad that comes first lost its pointer")) return 1;
+    }
+    {
         std::istringstream input("[controller]\nwii_extension_1='nunchuk'\nwii_a_1='east,south'\n"
                                  "wii_point_left_1='left_stick_left'\nwii_b_1=45\nwii_b_2='west'\n"
                                  "gc_device_id_1='pad'\na_1='north'\nwii_remotes=true\n");

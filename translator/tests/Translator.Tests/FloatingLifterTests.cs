@@ -102,14 +102,29 @@ public class FloatingLifterTests
         var instruction = FloatingInstruction(0, mnemonic, Fpr(1), Fpr(2), Fpr(3));
 
         var ir = Assert.Single(new PpcLifter().Lift(new[] { instruction })).Ir;
-        var binary = Assert.IsType<IrBinary>(Assert.Single(ir));
-        Assert.Equal("f1", binary.Destination);
-        Assert.Equal(op, binary.Op);
+        Assert.Collection(ir,
+            first => Assert.Equal(new IrBinary("f1", IrValue.Register("f2"), IrValue.Register("f3"), op), first),
+            AssertFpscrRecord);
+    }
+
+    [Theory]
+    [InlineData(59u, 25u, "PPC_Fmuls")]
+    [InlineData(59u, 29u, "PPC_Fmadds")]
+    [InlineData(63u, 29u, "PPC_Fmadd")]
+    [InlineData(63u, 26u, "PPC_Frsqrte")]
+    public void DottedArithmeticRecordsAfterWritingTheResult(uint primary, uint xo, string helper)
+    {
+        var frb = helper is "PPC_Fmuls" ? 0u : 2u << 11;
+        var fra = helper is "PPC_Frsqrte" ? 0u : 1u << 16;
+        var frc = helper is "PPC_Frsqrte" ? 0u : 3u << 6;
+        var ins = PpcDecoder.Decode(0x80000000, (primary << 26) | (4u << 21) | fra | frb | frc | (xo << 1) | 1u);
+        Assert.Collection(Assert.Single(new PpcLifter().Lift([ins])).Ir,
+            first => Assert.Equal(helper, Assert.IsType<IrCall>(first).Target),
+            AssertFpscrRecord);
     }
 
     [Theory]
     [InlineData("frsp", "frsp")]
-    [InlineData("frsp.", "frsp")]
     [InlineData("fneg", "fneg")]
     [InlineData("fabs", "fabs")]
     [InlineData("fctiw", "fctiw")]
@@ -127,6 +142,7 @@ public class FloatingLifterTests
     }
 
     [Theory]
+    [InlineData("frsp.", "frsp")]
     [InlineData("fneg.", "fneg")]
     [InlineData("fabs.", "fabs")]
     [InlineData("fctiw.", "fctiw")]

@@ -18,17 +18,33 @@ public sealed class SelSectionsTests
         Assert.Equal(Code, sections[2]);
     }
 
+    [Fact]
+    public void ReadsUnoptimizedSwitches()
+    {
+        // every case loads its own address, and the table's is loaded after the bgt
+        var sections = SelSections.Resolve(WithUnoptimizedSwitch());
+        Assert.Equal(2, sections.Count);
+        Assert.Equal(Code, sections[1]);
+        Assert.Equal(Bss + 0x920, sections[2]);
+    }
+
     [Theory]
     [InlineData(0x00000000u)]
     [InlineData(Code + 1)]
     [InlineData(Table)]
-    public void InvalidCaseDiscardsTheEntireSwitch(uint target)
-    {
-        var sections = SelSections.Resolve(WithSwitch(secondCase: target));
-        Assert.Equal(Code, sections[1]);
-        Assert.Equal(Bss, sections[7]);
-        Assert.False(sections.ContainsKey(2));
-    }
+    [InlineData(Code + 92)] // a branch, not a store
+    public void RejectsPartlyReadableSwitches(uint target) =>
+        Assert.Throws<InvalidDataException>(() => SelSections.Resolve(WithSwitch(secondCase: target)));
+
+    [Fact]
+    public void RejectsUnoptimizedCasesWithoutAStore() =>
+        Assert.Throws<InvalidDataException>(() => SelSections.Resolve(WithUnoptimizedSwitch(0x4E800020)));
+
+    [Theory]
+    [InlineData(0x907F0000u)] // lwzx replaced the table address in r3 with the case address
+    [InlineData(0x901F0000u)] // slwi replaced zero in r0 with the scaled index
+    public void RejectsCasesThatStoreDispatchRegisters(uint store) =>
+        Assert.Throws<InvalidDataException>(() => SelSections.Resolve(WithUnoptimizedSwitch(store, Code + 76)));
 
     [Fact]
     public void IgnoresUnrelatedSwitchesAndTruncatedTables()
@@ -49,6 +65,23 @@ public sealed class SelSectionsTests
         Assert.Equal(Bss, sections[7]);
         Assert.Equal(Bss + 0x100, sections[8]);
         Assert.Equal(Bss + 0x800, sections[9]);
+    }
+
+    private static DolFile WithUnoptimizedSwitch(uint lastStore = 0x901F0000, uint secondCase = Code + 68)
+    {
+        uint[] targets = [0, Code + 52, secondCase, Code + 84];
+        var table = new byte[targets.Length * 4];
+        for (var i = 0; i < targets.Length; i++)
+            BinaryPrimitives.WriteUInt32BigEndian(table.AsSpan(i * 4), targets[i]);
+
+        return Create(Code, Bss, 0x1000, Text(0, Code,
+            0x901E000C, 0x901E0040, 0x901E0054, 0x38000000, // li r0, 0
+            0x281D0003, 0x41810040, 0x3C608003, 0x3863A000, // cmplwi, bgt, lis and addi r3 for the table
+            0x57A0103A, 0x7C63002E, 0x7C6903A6, 0x4E800420, 0x4E800020,
+            0x3C608002, 0x38038040, 0x901F0000, 0x4800001C, // lis r3, addi r0, stw r0,0(r31)
+            0x3C608004, 0x38038920, lastStore, 0x4800000C,
+            0x801F0004, 0x901F0000, 0x48000004, 0x4E800020), // lwz r0,4(r31)
+            Data(5, Table, table));
     }
 
     private static DolFile WithSwitch(uint secondCase = Code + 64, bool related = true, bool truncated = false)

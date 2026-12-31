@@ -417,6 +417,26 @@ public sealed class NewGameTests
     }
 
     [Fact]
+    public void FindsAnUnoptimizedRsoLoaderButNotItsUnlinkTwin()
+    {
+        uint[] fields = [0x0C, 0x10, 0x30, 0x38, 0x40, 0x48, 0x4C, 0x54, 0x24, 0x28, 0x2C];
+        // the object is copied to r31, and add or subf moves each field
+        uint[] Rebase(uint op) => [0x9421FFF0, 0x7C7F1B78, 0x981F0023, .. fields.SelectMany(field =>
+            new[] { 0x801F0000 | field, op, 0x901F0000 | field }), 0x4E800020];
+
+        Assert.True(SdkMatcher.IsRsoLocate(Rebase(0x7C00FA14)));
+        Assert.False(SdkMatcher.IsRsoLocate(Rebase(0x60000000)));
+        Assert.False(SdkMatcher.IsRsoLocate(Rebase(0x7C1F0050)));
+        Assert.False(SdkMatcher.IsRsoLocate(Rebase(0x7C1F0051))); // subf.
+        var loader = Rebase(0x7C00FA14);
+        Assert.True(SdkMatcher.IsRsoLocate([loader[0], 0x7C7D1B78, 0x7FBFEB78, .. loader[2..]]));
+        loader[1] = 0x3BE30000; // addi r31,r3,0
+        Assert.True(SdkMatcher.IsRsoLocate(loader));
+        loader[1] = 0x7C9F2378; // mr r31,r4
+        Assert.False(SdkMatcher.IsRsoLocate(loader));
+    }
+
+    [Fact]
     public void ShortIdenticalFunctionsNeedMatchingCodeOnBothSides()
     {
         static DolFile Program(uint after) => SyntheticDolFactory.Create(0x80004000, 0, 0,

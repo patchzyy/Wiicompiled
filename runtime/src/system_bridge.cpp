@@ -24,6 +24,7 @@
 #include "disc_info.h"
 #include "guest_flat_memory.h"
 #include "memory.h"
+#include "os_exit.h"
 #include "ppc_runtime.h"
 #include "recomp_mod_loader.h"
 #include "rel_modules.h"
@@ -519,6 +520,7 @@ void SystemBridge::Initialize() {
     // initial memory state for .data, .rodata, .sdata, etc.
     RT_LOG(RT_TAG_RUNTIME) << "Initializing data sections from embedded DOL/REL data" << std::endl;
     InitializeDataSections();
+    RestoreProgramState();
 }
 
 void SystemBridge::WriteGuestMemorySnapshot(std::ostream& os, const std::filesystem::path& mem1Path) {

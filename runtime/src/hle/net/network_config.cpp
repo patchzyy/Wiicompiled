@@ -4,6 +4,8 @@
 #include "ppc_runtime.h"
 #include "guest_function_imports.h"
 
+#include <algorithm>
+
 namespace NetworkHle {
 
 static uint32_t GetNHttpSystemInfo(CpuContext* ctx, uint32_t& savedR3, uint32_t& savedR4, uint32_t& savedR5) {
@@ -87,14 +89,8 @@ static void WriteNcdConfig(uint32_t addr, uint32_t len) {
     }
 }
 
-enum class KdTrySuspendPhase {
-    Boot,
-    PostResumeProbe,
-    Ready,
-};
-
-static KdTrySuspendPhase g_kdTrySuspendPhase = KdTrySuspendPhase::Boot;
-static bool g_kdBootProbeSeen = false;
+// how often the scheduler is suspended. the sdk takes its own suspension for the open library off the answer.
+static int32_t g_kdSuspends = 0;
 
 // /dev/net/kd/time state, mirroring Dolphin's NetKDTimeDevice. Any negative
 // result here turns into NWC24's generic -42 ("Failed to synchronize time"),
@@ -154,20 +150,18 @@ int32_t HandleKdTimeIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t
     return ipcResult;
 }
 
+static constexpr int32_t kWc24ErrDisabled = -39;
+
 int32_t HandleKdIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t outBuf,
                              uint32_t outLen) {
     switch (cmd) {
     case 0x01: // NWC24 suspend scheduler
-        WriteReturn(outBuf, outLen, 0);
+    case 0x02: // try suspend scheduler
+        WriteReturn(outBuf, outLen, g_kdSuspends++);
         return 0;
     case 0x03: // resume scheduler
-        // MKW performs a suspend/user-ID/resume initialization cycle after its
-        // first boot-time try-suspend probe. The next probe still observes the
-        // scheduler transition as pending; later requests are operational.
-        if (g_kdBootProbeSeen && g_kdTrySuspendPhase == KdTrySuspendPhase::Boot) {
-            g_kdTrySuspendPhase = KdTrySuspendPhase::PostResumeProbe;
-        }
-        WriteReturn(outBuf, outLen, 0);
+        g_kdSuspends = std::max(g_kdSuspends - 1, 0);
+        WriteReturn(outBuf, outLen, g_kdSuspends);
         return 0;
     case 0x04: // time triggers
         // Dolphin writes the scheduler spans (minutes) after the result word;
@@ -183,21 +177,6 @@ int32_t HandleKdIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t out
     case 0x09: // unlock socket
     case 0x1E: // scheduler stat
         WriteReturn(outBuf, outLen, 0);
-        return 0;
-    case 0x02: // try suspend scheduler
-        // Our synchronous IOS bridge reuses the reply buffer, so acknowledging
-        // this like Dolphin does (unchanged output) leaks cmd 3's zero result
-        // into MKW's post-resume probe and makes the SDK panic. Preserve the
-        // two pending startup probes, then report success once ready.
-        if (g_kdTrySuspendPhase == KdTrySuspendPhase::Boot) {
-            g_kdBootProbeSeen = true;
-            WriteReturn(outBuf, outLen, -42);
-        } else if (g_kdTrySuspendPhase == KdTrySuspendPhase::PostResumeProbe) {
-            WriteReturn(outBuf, outLen, -42);
-            g_kdTrySuspendPhase = KdTrySuspendPhase::Ready;
-        } else {
-            WriteReturn(outBuf, outLen, 0);
-        }
         return 0;
     case 0x06: // startup socket
         if (outBuf && outLen) {
@@ -227,6 +206,16 @@ int32_t HandleKdIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t out
         } else {
             WriteReturn(outBuf, outLen, 0);
         }
+        return 0;
+    case 0x10: // register user id
+        if (outBuf && outLen >= 8) Memory::Write32(outBuf + 4, 0);
+        [[fallthrough]];
+    case 0x0A: // check mail
+    case 0x0B: // send mail
+    case 0x0C: // receive mail
+    case 0x0E: // download
+        // nothing ever arrives, so answer like a console with WiiConnect24 turned off.
+        WriteReturn(outBuf, outLen, kWc24ErrDisabled);
         return 0;
     default:
         WriteReturn(outBuf, outLen, 0);

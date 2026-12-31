@@ -24,7 +24,9 @@ public static class PpcFloatCallSemantics
         // Paired-single consumers expect their operands to already be in paired form.
         // PPC_PsqL consumes an address and returns paired output, while
         // PPC_StorePairedSingle writes raw paired payloads directly.
+        // the flag setter takes a raw pair and an integer lane selector.
         if (target.Equals("PPC_PsqL", StringComparison.OrdinalIgnoreCase) ||
+            target.Equals("PPC_PsSetResultFlags", StringComparison.OrdinalIgnoreCase) ||
             target.Equals("PPC_StorePairedSingle", StringComparison.OrdinalIgnoreCase))
         {
             return false;
@@ -58,6 +60,7 @@ public static class PpcFloatCallSemantics
         return target.Equals("PPC_Fctiwz", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_Stfiwx", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_Mtfsf", StringComparison.OrdinalIgnoreCase) ||
+               target.Equals("PPC_SetResultFlags", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_Fres", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_Fsqrt", StringComparison.OrdinalIgnoreCase) ||
                target.Equals("PPC_Frsqrte", StringComparison.OrdinalIgnoreCase) ||
