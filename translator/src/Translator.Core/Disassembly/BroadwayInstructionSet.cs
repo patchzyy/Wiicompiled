@@ -79,9 +79,6 @@ public static class BroadwayInstructionSet
                     12 or 13 or 25 => b != 0, // ps_muls0, ps_muls1, ps_mul
                     _ => false
                 };
-            case 10 or 11:
-            case 31 when fields.ExtendedOpcode is 0 or 32:
-                return (word & 0x00200000u) != 0; // a 64-bit compare
             case 19 when fields.ExtendedOpcode == 528:
                 return (word & 0x00800000u) == 0; // bcctr can't count down the register it jumps to
             case 31 when fields.ExtendedOpcode == 150:

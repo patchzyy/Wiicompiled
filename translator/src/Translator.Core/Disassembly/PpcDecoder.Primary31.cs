@@ -23,14 +23,11 @@ public static partial class PpcDecoder
 
         switch (xo)
         {
-            case 0: // cmp (cmpw)
+            case 0: // cmpw
             {
                 var crfD = GetField(word, 23, 3);
-                var lBit = GetField(word, 21, 1);
-                if (lBit != 0)
-                    mnemonic = "invalid_cmp";
-                else
-                    mnemonic = "cmpw";
+                // broadway ignores the length bit on all four integer compares.
+                mnemonic = "cmpw";
 
                 operands.Add(CrField(crfD));
                 operands.Add(Reg(ra));

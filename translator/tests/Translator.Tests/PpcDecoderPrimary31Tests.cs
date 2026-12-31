@@ -39,8 +39,9 @@ public class PpcDecoderPrimary31Tests
             op => AssertGpr(op, "r3"),
             op => AssertGpr(op, "r5"));
 
-        var invalidCmp = Decode((31u << 26) | (1u << 21));
-        Assert.Equal("invalid_cmp", invalidCmp.Mnemonic);
+        var withLengthBit = Decode(cmpw.Word | (1u << 21));
+        Assert.Equal("cmpw", withLengthBit.Mnemonic);
+        Assert.Equal(cmpw.OperandText, withLengthBit.OperandText);
 
         var tw = Decode(EncodeXoForm(31, 4, 5, 4));
         Assert.Equal("tw", tw.Mnemonic);

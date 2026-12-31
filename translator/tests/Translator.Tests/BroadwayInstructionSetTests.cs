@@ -26,13 +26,33 @@ public sealed class BroadwayInstructionSetTests
         Assert.Empty(missing);
     }
 
+    // verified on wii hardware with both values of the length bit, including beanwii's first cmpd.
+    [Theory]
+    [InlineData(0x7D358000u, false)]
+    [InlineData(0x7D358040u, true)]
+    [InlineData(0x2D358000u, false, -32768)]
+    [InlineData(0x29358000u, true, 32768)]
+    public void BroadwayIgnoresCompareLengthBit(uint word, bool isUnsigned, int? immediate = null)
+    {
+        var right = immediate.HasValue ? IrValue.Imm(immediate.Value) : IrValue.Register("r16");
+        var expected = new IrSetCrField(2, IrValue.Register("r21"), right, isUnsigned);
+        var lifter = new PpcLifter();
+        foreach (var encoding in new[] { word, word & ~0x00200000u })
+        {
+            Assert.True(BroadwayInstructionSet.Contains(encoding));
+            var decoded = PpcDecoder.Decode(0x80004204u, encoding);
+            var lifted = Assert.Single(lifter.Lift([decoded]));
+            Assert.Equal(expected, Assert.Single(lifted.Ir));
+        }
+    }
+
     [Theory]
     [InlineData(0x00000000u)] // padding
     [InlineData(0x04000000u)]
     [InlineData(0x7C0018CEu)] // lvx, an altivec load
     [InlineData(0x84000000u)] // lwzu r0,0(0)
     [InlineData(0x84630000u)] // lwzu r3,0(r3)
-    [InlineData(0x2C200000u)] // cmpdi
+    [InlineData(0x2C200000u, true)] // cmpwi r0, 0 with the length bit set
     [InlineData(0xEC000036u)]
     [InlineData(0x10000012u)]
     [InlineData(0x3F800000u, true)] // 1.0f reads as lis r28,0
