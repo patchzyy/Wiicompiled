@@ -107,7 +107,8 @@ if (unrecognizedOption is not null)
     WriteUsage(Console.Error, new[] { command });
     return 2;
 }
-var baseShardCount = TranslatedBuildShardOptions.DefaultBaseShardCount;
+// smaller files mean less to compile again after a translator update. 576 builds and runs as fast as 72.
+var baseShardCount = command == "translate" ? 576 : TranslatedBuildShardOptions.DefaultBaseShardCount;
 if (optionValues.GetValueOrDefault("--shards") is { } shardsOption &&
     (!int.TryParse(shardsOption, out baseShardCount) || baseShardCount < 1))
 {
