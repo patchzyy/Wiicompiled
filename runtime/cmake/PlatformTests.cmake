@@ -378,6 +378,11 @@ target_include_directories(mkw_sc_serial_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/
 target_compile_features(mkw_sc_serial_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_sc_serial_tests COMMAND mkw_sc_serial_tests)
 
+add_executable(mkw_sc_language_tests "${MKW_TEST_RUNTIME_DIR}/tests/sc_language_tests.cpp")
+target_include_directories(mkw_sc_language_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+target_compile_features(mkw_sc_language_tests PRIVATE cxx_std_17)
+add_test(NAME mkw_sc_language_tests COMMAND mkw_sc_language_tests)
+
 # The input expression engine is self-contained, so it can be exercised without
 # linking the runtime or SDL.
 add_executable(mkw_input_expr_tests

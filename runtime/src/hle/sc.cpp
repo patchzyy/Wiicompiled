@@ -1,6 +1,7 @@
 #include "hle_stubs.h"
 
 #include "console_identity.h"
+#include "sc_language_contract.h"
 #include "sc_serial_contract.h"
 #include <cstdlib>
 #include <cstddef>
@@ -79,6 +80,16 @@ extern "C" uint32_t SCGetProductArea_HLE()
 }
 
 PPC_NATIVE_OVERRIDE(801B23A0, SCGetProductArea_HLE, uint32_t, (), ());
+
+// 0x801B1D0C -> SCGetLanguage()
+// Returns: 0=JA, 1=EN, 2=DE, 3=FR, 4=ES, 5=IT, 6=NL
+extern "C" uint32_t SCGetLanguage_HLE()
+{
+    return RuntimeScLanguage::Resolve(RuntimeConfigFile::SystemLanguage(),
+                                      SCGetProductArea_HLE());
+}
+
+PPC_NATIVE_OVERRIDE(801B1D0C, SCGetLanguage_HLE, uint32_t, (), ());
 
 extern "C" uint32_t SCGetProductCode_HLE()
 {
