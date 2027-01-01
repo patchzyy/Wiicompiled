@@ -6,10 +6,13 @@ name: Package installers
 # produce a GitHub Release asset. This does NOT build the actual translated game executable:
 # that step requires the end user's own Mario Kart Wii dump (Assets/main.dol, Assets/StaticR.rel),
 # which is proprietary and not present in this repository or in CI.
+#
+# A pushed tag publishes: vX.Y.Z is a stable release with the setup files and the SDK, vX.Y.Z-nightly.N
+# a pre-release with only the SDK. Any other v* tag fails in the plan job.
 on:
   push:
     tags:
-      - '*'
+      - 'v*'
   workflow_dispatch:
     inputs:
       version:
@@ -22,15 +25,45 @@ permissions:
 
 concurrency:
   group: package-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # a release must not be stopped half way.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
+  plan:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    outputs:
+      kind: ${{ steps.plan.outputs.kind }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Test the release rules
+        shell: pwsh
+        run: ./Launcher/Test-Releases.ps1
+
+      # kind is stable, nightly or build. only a pushed tag can publish.
+      - name: Read the tag
+        id: plan
+        shell: pwsh
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          . ./Launcher/ReleaseRules.ps1
+          $plan = Get-ReleasePlan $env:TAG (Get-PinnedVersion)
+          "kind=$($plan.Kind)", "version=$($plan.Version)" | Tee-Object -FilePath $env:GITHUB_OUTPUT -Append
+
   recompilation:
     name: Recompilation test
+    needs: plan
     uses: ./.github/workflows/recomp-test.yml
 
   linux-appimage:
     name: Linux (AppImage, ${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.kind != 'nightly'
     strategy:
       fail-fast: false
       matrix:
@@ -77,6 +110,7 @@ jobs:
 
   windows-installer:
     name: Windows (installer exe)
+    needs: plan
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -94,6 +128,8 @@ jobs:
 
       - name: Package Windows SDK
         shell: pwsh
+        env:
+          SDK_VERSION: ${{ needs.plan.outputs.version }}
         run: ./Launcher/Package-Sdk.ps1
 
       - uses: actions/upload-artifact@v7
@@ -112,6 +148,8 @@ jobs:
 
   macos-setup-package:
     name: macOS (universal Setup.pkg)
+    needs: plan
+    if: needs.plan.outputs.kind != 'nightly'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -268,75 +306,85 @@ jobs:
           if-no-files-found: error
           archive: false
 
-  # Publishes the packaged installers as a GitHub Release whenever a v* tag is pushed. Wheel Wizard
-  # discovers updates from these releases, so the contract it relies on is enforced here: a full
-  # (non-prerelease) release whose tag is v<semver>, carrying the expected platform assets,
-  # produced by setup hosts that report that same version.
+  # Publishes the packaged installers and the SDK as a GitHub Release whenever a stable tag is pushed.
+  # Wheel Wizard discovers updates from these releases, so the contract it relies on is enforced here:
+  # a full (non-prerelease) release whose tag is v<semver>, carrying the expected platform assets,
+  # produced by setup hosts that report that same version. It refuses a setup with another --version,
+  # which is why the plan job compares the tag with the pinned version before anything is built.
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux-appimage, windows-installer, macos-setup-package, recompilation]
+    needs: [plan, linux-appimage, windows-installer, macos-setup-package, recompilation]
+    if: needs.plan.outputs.kind == 'stable'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      SDK_PUBLISH_RIDS: ${{ vars.SDK_PUBLISH_RIDS || 'win-x64' }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          submodules: recursive
-
-      # Wheel Wizard runs the downloaded setup with --version and refuses it when the reported
-      # version differs from the release tag, so a tag that was pushed without bumping the pinned
-      # version would ship an update nobody can install. Catch that before anything is published.
-      - name: Verify the tag matches the pinned setup version
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          version="${TAG#v}"
-          status=0
-          check() {
-            if ! grep -Fq "$2" "$1"; then
-              echo "::error file=$1::expected '$2' for tag $TAG"
-              status=1
-            fi
-          }
-          check Launcher/Directory.Build.props "<Version>$version</Version>"
-          exit $status
 
       # The build jobs upload with `archive: false`, which stores each installer as a raw file
       # rather than a zip (and names the artifact after the file). Only download-artifact v8 and
       # later understand such direct uploads; v7 tries to unzip everything and fails on them.
+      # v8 still unpacks a raw .zip, so the SDK needs skip-decompress.
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
+          skip-decompress: true
+
+      - name: Write sdk.json
+        shell: pwsh
+        run: ./Launcher/Write-SdkManifest.ps1 -PackageRoot artifacts -Version $env:VERSION -Commit (git rev-parse HEAD) -Rids $env:SDK_PUBLISH_RIDS
 
       - name: Publish release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          ls -lR artifacts
-          assets=()
-          for name in WiiCompiled-Setup.exe WiiCompiled-Setup-x86_64.AppImage WiiCompiled-Setup-aarch64.AppImage WiiCompiled-Setup.pkg WiiCompiled-Setup-macos.run; do
-            found="$(find artifacts -type f -name "$name" | head -n 1)"
-            [ -n "$found" ] && [ -s "$found" ] || { echo "::error::missing release asset $name"; exit 1; }
-            assets+=("$found")
-          done
-          sdk="$(find artifacts -type f -name WiiCompiled-SDK-win-x64.zip | head -n 1)"
-          [ -s "$sdk" ] || { echo "::error::missing SDK"; exit 1; }
-          # an approved sdk must keep the same hash when a release job is retried.
-          if existing=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); then
-            if ! grep -Fxq "$(basename "$sdk")" <<< "$existing"; then
-              gh release upload "$TAG" "$sdk" --repo "$GITHUB_REPOSITORY"
-            fi
-            gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$TAG" "$sdk" "${assets[@]}" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$TAG" \
-              --verify-tag \
-              --generate-notes
-          fi
+          GH_REPO: ${{ github.repository }}
+        run: ./Launcher/Publish-Release.ps1 -Tag $env:TAG -ArtifactRoot artifacts -Rids $env:SDK_PUBLISH_RIDS
+
+  # Publishes the SDK for WiiWizard's nightly channel. Only the SDK zips are downloaded, so a setup
+  # file cannot end up in a nightly.
+  nightly:
+    name: Publish nightly SDK
+    needs: [plan, windows-installer, recompilation]
+    if: needs.plan.outputs.kind == 'nightly'
+    runs-on: ubuntu-latest
+    # nightlies share one pointer, so they publish one at a time and none is dropped.
+    concurrency:
+      group: sdk-nightly
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      SDK_PUBLISH_RIDS: ${{ vars.SDK_PUBLISH_RIDS || 'win-x64' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: WiiCompiled-SDK-*
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Write sdk.json
+        shell: pwsh
+        run: ./Launcher/Write-SdkManifest.ps1 -PackageRoot artifacts -Version $env:VERSION -Commit (git rev-parse HEAD) -Rids $env:SDK_PUBLISH_RIDS
+
+      - name: Publish nightly
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: ./Launcher/Publish-Release.ps1 -Tag $env:TAG -ArtifactRoot artifacts -Rids $env:SDK_PUBLISH_RIDS

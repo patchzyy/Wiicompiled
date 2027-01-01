@@ -63,6 +63,11 @@ jobs:
         if: runner.os == 'Linux'
         run: bash Launcher/Test-AuroraPrebuilt.sh
 
+      - name: Test the release scripts
+        if: matrix.runner == 'ubuntu-24.04'
+        shell: pwsh
+        run: ./Launcher/Test-Releases.ps1
+
       - name: Test Linux precompiled header recovery
         if: runner.os == 'Linux'
         run: bash Launcher/Test-LinuxPch.sh

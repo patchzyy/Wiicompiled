@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
-    <!-- The one product version. Release tags must match it. -->
-    <Version>0.9.15</Version>
+    <!-- The one product version: the next stable release. Tags must match it, nightlies add -nightly.N. -->
+    <Version>0.10.0</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 </Project>
