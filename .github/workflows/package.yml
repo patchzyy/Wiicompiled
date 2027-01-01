@@ -130,7 +130,7 @@ jobs:
         shell: pwsh
         env:
           SDK_VERSION: ${{ needs.plan.outputs.version }}
-        run: ./Launcher/Package-Sdk.ps1
+        run: ./Launcher/Package-Sdk.ps1 -Version $env:SDK_VERSION
 
       - uses: actions/upload-artifact@v7
         with:
