@@ -65,6 +65,7 @@ internal static partial class SelfTests
         Write("BuildWorkspace/runtime/game/guest_symbols.cpp", "bindings");
         Write("BuildWorkspace/runtime/include/guest_abi/guest_symbols.h", "symbols");
         Write("BuildWorkspace/runtime/include/guest_abi/native_cpu_calls.inc", "native calls");
+        Write("BuildWorkspace/runtime/include/guest_abi/dispatch.h", "dispatch");
         Write("BuildWorkspace/" + ToolkitFingerprint.NativeConfigureFlagsFileName, "-DCMAKE_BUILD_TYPE=Release");
         Write("BuildWorkspace/Dependencies/native_prebuilt/provenance.json", "{\"BuiltUtc\":\"1\"}");
         Write("Toolkit/CMake/share/cmake-4.3/Modules/Foo.cmake", "module");
@@ -803,6 +804,8 @@ internal static partial class SelfTests
             "A guest symbol contract change kept a release translation.");
         ChangeRelease("BuildWorkspace/runtime/include/guest_abi/native_cpu_calls.inc", FakeProjects,
             "A native call contract change kept a release translation.");
+        ChangeRelease("BuildWorkspace/runtime/include/guest_abi/dispatch.h", FakeProjects,
+            "A call dispatch change kept a release translation.");
         var registrations = Components();
         File.WriteAllText(PathOf("BuildWorkspace/runtime/src/main.cpp"), "int main_changed();");
         WriteFakeNativeIndex(root, "\"a\"");

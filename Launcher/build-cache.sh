@@ -88,7 +88,7 @@ mkw_digest_path() {
 mkw_native_source_digest() {
     (
         cd "$1" || exit 1
-        find . -type f \( -iname '*.cpp' -o -iname '*.h' -o -iname '*.hpp' \) -print0 | LC_ALL=C sort -z |
+        find . -type f \( -iname '*.cpp' -o -iname '*.h' -o -iname '*.hpp' -o -path './games/*.inc' \) -print0 | LC_ALL=C sort -z |
             xargs -0 "${mkw_sha256_cmd[@]}" /dev/null
     ) | grep -v '  /dev/null$' | sed 's|  \./|  |' | mkw_sha256
 }
@@ -121,6 +121,7 @@ mkw_translation_identity() {
         printf 'script %s\n' "$(mkw_digest_path "$script")"
         printf 'symbols %s\n' "$(mkw_digest_path "$workspace/runtime/include/guest_abi/guest_symbols.h")"
         printf 'calls %s\n' "$(mkw_digest_path "$workspace/runtime/include/guest_abi/native_cpu_calls.inc")"
+        printf 'dispatch %s\n' "$(mkw_digest_path "$workspace/runtime/include/guest_abi/dispatch.h")"
         mkw_digest_tree "$workspace" "$directory"
         mkw_native_index_identity "$workspace"
     } | mkw_sha256

@@ -83,7 +83,8 @@ internal static class ToolkitFingerprint
         // The single source of the base-translation command lines.
         W + "LocalBuild.ps1",
         W + "runtime/include/guest_abi/guest_symbols.h",
-        W + "runtime/include/guest_abi/native_cpu_calls.inc"
+        W + "runtime/include/guest_abi/native_cpu_calls.inc",
+        W + "runtime/include/guest_abi/dispatch.h"
     ];
 
     private const string NativeSourcePrefix = W + "runtime/src/";
@@ -446,7 +447,9 @@ internal static class ToolkitFingerprint
         foreach (var (relative, hash) in sources)
         {
             if (!NativeIndexSourceExtensions.Any(extension =>
-                    relative.EndsWith(extension, StringComparison.OrdinalIgnoreCase)))
+                    relative.EndsWith(extension, StringComparison.OrdinalIgnoreCase)) &&
+                !(relative.StartsWith(NativeSourcePrefix + "games/", StringComparison.Ordinal) &&
+                  relative.EndsWith(".inc", StringComparison.Ordinal)))
                 continue;
             manifest.Append(hash).Append("  ").Append(relative, NativeSourcePrefix.Length,
                 relative.Length - NativeSourcePrefix.Length).Append('\n');

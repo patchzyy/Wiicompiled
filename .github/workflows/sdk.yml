@@ -2,6 +2,7 @@ name: SDK (Linux and macOS)
 
 # Packages the SDK WiiWizard builds games with, and uses each one to build and start a made-up game.
 # The Windows SDK comes from the files of the installer, so package.yml makes that one.
+# Only runs by hand, or for a release that publishes one of these platforms.
 on:
   workflow_call:
     inputs:
@@ -10,14 +11,6 @@ on:
         required: false
         type: string
   workflow_dispatch:
-  push:
-    branches: [generic-games]
-    paths:
-      - '.github/workflows/sdk.yml'
-      - 'Launcher/**'
-      - 'aurora-main'
-      - 'runtime/**'
-      - 'translator/**'
 
 permissions:
   contents: read

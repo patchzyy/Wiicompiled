@@ -60,10 +60,11 @@ jobs:
     needs: plan
     uses: ./.github/workflows/recomp-test.yml
 
-  # Linux and macOS. They stay artifacts of this run until SDK_PUBLISH_RIDS has them.
+  # Linux and macOS, skipped until SDK_PUBLISH_RIDS has one of them.
   sdk:
     name: SDK
     needs: plan
+    if: contains(vars.SDK_PUBLISH_RIDS, 'linux') || contains(vars.SDK_PUBLISH_RIDS, 'osx')
     uses: ./.github/workflows/sdk.yml
     with:
       version: ${{ needs.plan.outputs.version }}
@@ -139,6 +140,11 @@ jobs:
         env:
           SDK_VERSION: ${{ needs.plan.outputs.version }}
         run: ./Launcher/Package-Sdk.ps1 -Version $env:SDK_VERSION
+
+      # in the windows powershell that WiiWizard uses. only a tested SDK is uploaded.
+      - name: Test the Windows SDK
+        shell: powershell
+        run: ./Launcher/Test-Sdk.ps1 -WorkDirectory "$env:RUNNER_TEMP/sdk-test"
 
       - uses: actions/upload-artifact@v7
         with:
