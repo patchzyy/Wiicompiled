@@ -158,8 +158,16 @@ var baseTranslationExclusions = new Lazy<IReadOnlySet<uint>>(() =>
 // callers, baking vanilla code into the modded product (character-select corruption, LinkList panics).
 var modPatchProfiles = new Lazy<IReadOnlyList<Translator.Cli.Configuration.ProjectProfile>>(
     () => CollectModPatchProfiles(project, profile));
+// The Retro WFC payload patches base code like a Code.pul does, but no profile names a local copy of
+// it, so the caller passes the one translate-mod will use. Null without one.
+var localRetroWfcPayload = new Lazy<byte[]?>(() =>
+    optionValues.GetValueOrDefault("--retro-wfc-payload") is { } payloadPath && !string.IsNullOrWhiteSpace(payloadPath)
+        ? TrackedFs.ReadAllBytes(Path.GetFullPath(Path.Combine(root, payloadPath)))
+        : null);
+var retroWfcPatchedAddresses = new Lazy<IReadOnlySet<uint>?>(() =>
+    localRetroWfcPayload.Value is { } bytes ? ReadRetroWfcPatchedAddresses(bytes) : null);
 var modPatchedAddresses = new Lazy<IReadOnlySet<uint>>(() =>
-    BuildModPatchedAddresses(modPatchProfiles.Value));
+    BuildModPatchedAddresses(modPatchProfiles.Value, retroWfcPatchedAddresses.Value));
 var leafInliningBlockedTargets = new Lazy<IReadOnlySet<uint>>(() =>
     BuildLeafInliningBlockedTargets(
         modPatchedAddresses.Value, runtimeNativeGuestEffects.Value, baseTranslationExclusions.Value));
@@ -276,7 +284,7 @@ static int? EffectiveThreadCount(string? threadsText)
 }
 
 /// <summary>
-/// May the workspace's completed base translation be reused for the Code.pul about to build?
+/// May the workspace's completed base translation be reused for the Code.pul and payload about to build?
 /// Exit 0 = yes, 3 = no, anything else = error (also treat as no). Answering wrong in the permissive
 /// direction bakes vanilla code into a modded product, so every uncertainty exits non-zero.
 /// </summary>
@@ -310,16 +318,19 @@ int RunCheckBaseModAwareness()
             $"[translator] No usable mod-patch awareness detail beside {metadataPath}; the base must retranslate.");
         return 3;
     }
-    if (!awareness.CoversCodePul(profile.Name, codePul, out var reason))
+    if (!awareness.CoversCodePul(profile.Name, codePul, retroWfcPatchedAddresses.Value, out var reason))
     {
         Console.WriteLine($"[translator] The base translation cannot be reused for this Code.pul: {reason}.");
         return 3;
     }
     Console.WriteLine(
-        "[translator] This Code.pul patches exactly the translated functions the base translation was " +
+        "[translator] This mod patches exactly the translated functions the base translation was " +
         "built around; the completed base translation stays valid.");
     return 0;
 }
+
+IReadOnlySet<uint> ReadRetroWfcPatchedAddresses(byte[] payloadImage) =>
+    RetroWfcPayload.PatchedAddresses(payloadImage, RequireProject().Identity.GameId ?? string.Empty);
 
 // The runtime registers natives by PAL address; translated code needs the project region's.
 RuntimeNativeIndex ResolveRegionalNativeIndex(string nativeSourceDirectory, string? indexPath)
@@ -1762,16 +1773,18 @@ int RunTranslateRecursive(string? firstCommandArgument)
                         InvalidSsaFunctionCount: 0),
                     null,
                     bundleReference,
-                    BuildModPatchAwareness(modPatchProfiles.Value),
+                    BuildModPatchAwareness(
+                        modPatchProfiles.Value,
+                        localRetroWfcPayload.Value is { } payload ? ChecksumUtilities.Sha256Hex(payload) : null),
                     gqrInvariants);
-                // The digest stamp above answers "was this exact Code.pul present?". This record
-                // answers the question that actually decides reuse - "would a different Code.pul
-                // have changed anything here?" - by keeping the translated function ranges beside
-                // the patched addresses that landed inside them.
+                // The digest stamp above answers "were this exact Code.pul and payload present?". This
+                // record answers the question that actually decides reuse - "would different ones have
+                // changed anything here?" - by keeping the translated function ranges beside the patched
+                // addresses that landed inside them.
                 completedModAwareness = BaseTranslationModAwareness.Create(
                     null,
                     completedOutputMetadata.Functions.Count,
-                    BuildModPatchAwarenessDetail(modPatchProfiles.Value),
+                    BuildModPatchAwarenessDetail(modPatchProfiles.Value, retroWfcPatchedAddresses.Value),
                     translatedFunctionEnds);
             }
         }
@@ -1967,6 +1980,40 @@ int RunTranslateModCore(string? outputDirectoryOverride)
             "[translator] Enforcing base GQR invariants on mod code: " +
             string.Join(", ", modGqrInvariants.Select(static pair => $"{pair.Key} == 0x{pair.Value:X8}")) + ".");
     }
+    var skipRetroWfc = enabledFlags.Contains("--skip-retro-wfc");
+    var explicitRetroWfcPayloadSpec = optionValues.GetValueOrDefault("--retro-wfc-payload");
+    var retroWfcPayloadSpec = skipRetroWfc
+        ? null
+        : explicitRetroWfcPayloadSpec ??
+          (profile?.EnableRetroWfc == true ? profile.RetroWfcPayload : null);
+    var requestedRetroWfc = !string.IsNullOrWhiteSpace(retroWfcPayloadSpec);
+    if (requestedRetroWfc && profile?.EnableRetroWfc != true)
+    {
+        Console.Error.WriteLine("[translator] Retro WFC lowering is project-specific and requires a profile with enable_retro_wfc: true.");
+        return 1;
+    }
+    TrackedFs.CreateDirectory(outDir);
+    byte[]? payloadImage = null;
+    IReadOnlySet<uint>? payloadPatchedAddresses = null;
+    if (!string.IsNullOrWhiteSpace(retroWfcPayloadSpec))
+    {
+        try
+        {
+            payloadImage = LoadBinaryInput(retroWfcPayloadSpec, outDir, "retro_wfc_payload.bin");
+            TrackedFs.WriteAllBytes(Path.Combine(outDir, "retro_wfc_payload.bin"), payloadImage);
+            payloadPatchedAddresses = ReadRetroWfcPatchedAddresses(payloadImage);
+        }
+        catch (Exception ex) when (ex is IOException or System.Net.Http.HttpRequestException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Failed to read Retro WFC payload '{retroWfcPayloadSpec}': {ex.Message}");
+            return 1;
+        }
+        catch (InvalidDataException ex)
+        {
+            Console.Error.WriteLine($"Failed to parse Retro WFC payload '{retroWfcPayloadSpec}': {ex.Message}");
+            return 2;
+        }
+    }
     // The base translation bakes mod-safety decisions (leaf-inlining blocks, residency fences)
     // around the patch set it knew about; a base tree that never saw this Code.pul can splice
     // mod-patched callee bodies inline, silently running vanilla code where the mod's hooks must
@@ -1975,8 +2022,11 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     {
         var guardedBaseMetadata = ReadBaseMetadataCached(baseTranslationOutputMetadataPath);
         var codePulSha256 = ChecksumUtilities.Sha256HexOfFile(codePul);
+        var payloadSha256 = payloadImage is null ? null : ChecksumUtilities.Sha256Hex(payloadImage);
         var baseKnowsThisPul = guardedBaseMetadata.ModPatchAwareness is { } awareness &&
-            awareness.Any(entry => string.Equals(entry.CodePulSha256, codePulSha256, StringComparison.OrdinalIgnoreCase));
+            awareness.Any(entry =>
+                string.Equals(entry.CodePulSha256, codePulSha256, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(entry.RetroWfcPayloadSha256, payloadSha256, StringComparison.OrdinalIgnoreCase));
         // A different Code.pul is not automatically a different base translation. The decisions the
         // stamp above protects are made from the patched addresses alone, so a pul that patches the
         // same translated functions produces the same base tree - and the awareness record beside
@@ -1989,11 +2039,11 @@ int RunTranslateModCore(string? outputDirectoryOverride)
             if (awarenessDetail is not null &&
                 awarenessDetail.TranslatedFunctionCount == guardedBaseMetadata.Functions.Count)
             {
-                if (awarenessDetail.CoversCodePul(profile.Name, codePul, out var mismatch))
+                if (awarenessDetail.CoversCodePul(profile.Name, codePul, payloadPatchedAddresses, out var mismatch))
                 {
                     Console.WriteLine(
-                        "[translator] The base translation predates this Code.pul but patches the same " +
-                        "translated functions, so its mod-safety decisions still hold.");
+                        "[translator] The base translation was built around the same patched functions, " +
+                        "so its mod-safety decisions hold for this Code.pul.");
                     baseKnowsThisPul = true;
                 }
                 else
@@ -2007,10 +2057,11 @@ int RunTranslateModCore(string? outputDirectoryOverride)
         {
             Console.Error.WriteLine(
                 $"[translator] The base translation ({baseTranslationOutputMetadataPath}) was produced without " +
-                $"awareness of this mod's Code.pul (sha256 {codePulSha256}). Its leaf-inlining and residency " +
+                $"awareness of everything this mod patches (Code.pul sha256 {codePulSha256}" +
+                (payloadPatchedAddresses is null ? "" : ", Retro WFC payload") + "). Its leaf-inlining and residency " +
                 "decisions may bypass the mod's patches, which silently breaks the modded product. " +
                 "Retranslate the base with this mod's Code.pul present (it is picked up automatically from " +
-                "every enabled project profile), then re-run translate-mod.");
+                "every enabled project profile) and the same --retro-wfc-payload, then re-run translate-mod.");
             return 1;
         }
     }
@@ -2019,18 +2070,6 @@ int RunTranslateModCore(string? outputDirectoryOverride)
         Console.Error.WriteLine(
             $"[translator] Warning: no base translation output metadata at {baseTranslationOutputMetadataPath}; " +
             "cannot verify the base translation is aware of this mod's patch set.");
-    }
-    var skipRetroWfc = enabledFlags.Contains("--skip-retro-wfc");
-    var explicitRetroWfcPayloadSpec = optionValues.GetValueOrDefault("--retro-wfc-payload");
-    var retroWfcPayloadSpec = skipRetroWfc
-        ? null
-        : explicitRetroWfcPayloadSpec ??
-          (profile?.EnableRetroWfc == true ? profile.RetroWfcPayload : null);
-    var requestedRetroWfc = !string.IsNullOrWhiteSpace(retroWfcPayloadSpec);
-    if (requestedRetroWfc && profile?.EnableRetroWfc != true)
-    {
-        Console.Error.WriteLine("[translator] Retro WFC lowering is project-specific and requires a profile with enable_retro_wfc: true.");
-        return 1;
     }
     var modName = optionValues.GetValueOrDefault("--mod-name")
         ?? (!string.IsNullOrWhiteSpace(modRoot) ? Path.GetFileName(Path.GetFullPath(modRoot)) : "Pulsar Mod");
@@ -2048,7 +2087,6 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     var moduleLinkBase = moduleLinkBaseText is not null
         ? ParseAddress(moduleLinkBaseText)
         : profile?.ModuleLinkBase ?? 0x803992E0u;
-    TrackedFs.CreateDirectory(outDir);
 
     var pul = KamekPulFile.Load(codePul);
     var selected = pul.SelectRegion(region);
@@ -2073,20 +2111,8 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     RetroWfcContractLoweringPlan? retroWfcLoweringPlan = null;
     RetroWfcPayloadLoadResult? retroWfcPayload = null;
 
-    if (!string.IsNullOrWhiteSpace(retroWfcPayloadSpec))
+    if (payloadImage is not null)
     {
-        byte[] payloadImage;
-        try
-        {
-            payloadImage = LoadBinaryInput(retroWfcPayloadSpec, outDir, "retro_wfc_payload.bin");
-            TrackedFs.WriteAllBytes(Path.Combine(outDir, "retro_wfc_payload.bin"), payloadImage);
-        }
-        catch (Exception ex) when (ex is IOException or System.Net.Http.HttpRequestException or UnauthorizedAccessException)
-        {
-            Console.Error.WriteLine($"Failed to read Retro WFC payload '{retroWfcPayloadSpec}': {ex.Message}");
-            return 1;
-        }
-
         var helperModuleOffset = AlignUp(checked(selected.CodeSize + selected.BssSize), 0x20u);
         try
         {
@@ -3953,7 +3979,8 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
         new("--prune-stale"),
         new("--emit-build-shards", "generated/build_shards"),
         new("--native-source-dir", "path"),
-        new("--native-index", "path")
+        new("--native-index", "path"),
+        new("--retro-wfc-payload", "path")
     }),
     "translate-mod" => (null, new CommandOption[]
     {
@@ -3975,7 +4002,8 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
     "check-base-mod-awareness" => (null, new CommandOption[]
     {
         new("--translation-output-metadata", "path"),
-        new("--code-pul", "path")
+        new("--code-pul", "path"),
+        new("--retro-wfc-payload", "path")
     }),
     "validate-retro-wfc-payload" => (null, new CommandOption[]
     {
@@ -4247,14 +4275,16 @@ static IReadOnlyList<Translator.Cli.Configuration.ProjectProfile> CollectModPatc
 /// <summary>
 /// The mod-patch awareness stamp recorded into the base translation output
 /// metadata: one entry per profile whose patch set shaped this translation.
-/// translate-mod refuses a base tree whose stamp does not cover its Code.pul.
+/// translate-mod refuses a base tree whose stamp does not cover its Code.pul and payload.
 /// </summary>
 static IReadOnlyList<BaseTranslationModPatchAwareness> BuildModPatchAwareness(
-    IReadOnlyList<Translator.Cli.Configuration.ProjectProfile> patchProfiles) =>
+    IReadOnlyList<Translator.Cli.Configuration.ProjectProfile> patchProfiles,
+    string? retroWfcPayloadSha256) =>
     patchProfiles
-        .Select(static patchProfile => new BaseTranslationModPatchAwareness(
+        .Select(patchProfile => new BaseTranslationModPatchAwareness(
             patchProfile.Name,
-            ChecksumUtilities.Sha256HexOfFile(patchProfile.CodePul!)))
+            ChecksumUtilities.Sha256HexOfFile(patchProfile.CodePul!),
+            patchProfile.EnableRetroWfc ? retroWfcPayloadSha256 : null))
         .ToArray();
 
 /// <summary>
@@ -4263,28 +4293,37 @@ static IReadOnlyList<BaseTranslationModPatchAwareness> BuildModPatchAwareness(
 /// could actually see, which is what lets a later Code.pul reuse the completed base tree.
 /// </summary>
 static IReadOnlyList<(string Profile, string Region, string CodePulSha256, IReadOnlySet<uint> PatchedAddresses)>
-    BuildModPatchAwarenessDetail(IReadOnlyList<Translator.Cli.Configuration.ProjectProfile> patchProfiles) =>
+    BuildModPatchAwarenessDetail(
+        IReadOnlyList<Translator.Cli.Configuration.ProjectProfile> patchProfiles,
+        IReadOnlySet<uint>? retroWfcPatchedAddresses) =>
     patchProfiles
-        .Select(static patchProfile => (
+        .Select(patchProfile => (
             Profile: patchProfile.Name,
             Region: patchProfile.Region ?? string.Empty,
             CodePulSha256: ChecksumUtilities.Sha256HexOfFile(patchProfile.CodePul!),
-            PatchedAddresses: BaseTranslationModAwareness.PatchedAddresses(
-                patchProfile.CodePul!, patchProfile.Region ?? string.Empty)))
+            PatchedAddresses: ProfilePatchedAddresses(patchProfile, retroWfcPatchedAddresses)))
         .ToArray();
 
+static IReadOnlySet<uint> ProfilePatchedAddresses(
+    Translator.Cli.Configuration.ProjectProfile patchProfile,
+    IReadOnlySet<uint>? retroWfcPatchedAddresses) =>
+    BaseTranslationModAwareness.PatchedAddresses(
+        patchProfile.CodePul!,
+        patchProfile.Region ?? string.Empty,
+        patchProfile.EnableRetroWfc ? retroWfcPatchedAddresses : null);
+
 /// <summary>
-/// Union of every absolute Kamek command address across the given profiles'
-/// Code.pul files: the addresses whose runtime winner can be a mod overlay.
+/// Union of every address the given profiles' Code.pul files and Retro WFC payload
+/// patch: the addresses whose runtime winner can be a mod overlay.
 /// </summary>
 static IReadOnlySet<uint> BuildModPatchedAddresses(
-    IReadOnlyList<Translator.Cli.Configuration.ProjectProfile> patchProfiles)
+    IReadOnlyList<Translator.Cli.Configuration.ProjectProfile> patchProfiles,
+    IReadOnlySet<uint>? retroWfcPatchedAddresses)
 {
     var patched = new HashSet<uint>();
     foreach (var patchProfile in patchProfiles)
     {
-        patched.UnionWith(BaseTranslationModAwareness.PatchedAddresses(
-            patchProfile.CodePul!, patchProfile.Region ?? string.Empty));
+        patched.UnionWith(ProfilePatchedAddresses(patchProfile, retroWfcPatchedAddresses));
     }
 
     return patched;

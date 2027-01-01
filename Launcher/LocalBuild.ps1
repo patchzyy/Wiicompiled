@@ -305,39 +305,33 @@ try {
                 Copy-Item -LiteralPath $sourcePul -Destination $stagedPul -Force
             }
         }
+        # The payload patches base functions too, so every step that weighs the mod's patches gets it.
+        $retroWfcPayloadArguments = @()
+        if ($hasOfflineRetroWfc) {
+            $offlinePayload = Join-Path $RetroWfcOfflineDirectory $retroWfcPayloadFile
+            Assert-File $offlinePayload 'Offline Retro-WFC shared payload'
+            $retroWfcPayloadArguments = @('--retro-wfc-payload', $offlinePayload)
+        }
 
         if ($reuseBase -and $buildsRetro) {
-            # The base translation bakes leaf-inlining and residency decisions around the mod patch
-            # sets it knew about when it ran, and it records that knowledge as a modPatchAwareness
-            # stamp. A base tree that never saw this Code.pul would silently bake vanilla code into
-            # the modded product, so it may only be reused once that has been ruled out.
+            # The base translation bakes leaf-inlining and residency decisions around the addresses
+            # the mod patches, and records the ones it knew about. A base tree that never saw this
+            # Code.pul and payload would silently bake vanilla code into the modded product, so it
+            # may only be reused once that has been ruled out. New files that patch the same
+            # translated functions still produce the same base tree. Only the translator can decide
+            # that, and it fails closed, so anything but exit 0 retranslates.
             $retroCodePul = Join-Path $retroRoot 'Binaries\Code.pul'
             Assert-File $retroCodePul 'Retro Rewind Code.pul'
-            $pulSha = Get-MkwFileSha256 $retroCodePul
-            # The metadata file is tens of megabytes of machine-written JSON; a raw substring probe
-            # for the uniquely named stamp field avoids a multi-minute ConvertFrom-Json parse.
-            $rawMetadata = [IO.File]::ReadAllText($baseMetadata)
-            if (-not $rawMetadata.Contains('"codePulSha256":"' + $pulSha + '"')) {
-                # A different Code.pul is not automatically a different base translation: the base
-                # reads a pul for one thing, the addresses it patches, so a pul that patches the
-                # same translated functions produces the same base tree. Only the translator can
-                # decide that - it takes parsing the Kamek patch set against the recorded translated
-                # function ranges - and it fails closed, so anything but exit 0 retranslates.
-                $modAware = $true
-                try {
-                    Invoke-Checked $translator @(
-                        'check-base-mod-awareness', '--project', $project, '--profile', 'retro-rewind',
-                        '--translation-output-metadata', $baseMetadata, '--code-pul', $retroCodePul
-                    ) 'Checking whether the base translation covers the new Code.pul' `
-                        -TimeoutSeconds $translatorTimeoutSeconds
-                } catch {
-                    Write-Host "MKWCBUILD: $($_.Exception.Message)"
-                    $modAware = $false
-                }
-                if (-not $modAware) {
-                    Write-MkwBuildStep 'retranslate-base' 'The base translation is stale; retranslating the base game for the new Code.pul'
-                    $reuseBase = $false
-                }
+            try {
+                Invoke-Checked $translator (@(
+                    'check-base-mod-awareness', '--project', $project, '--profile', 'retro-rewind',
+                    '--translation-output-metadata', $baseMetadata, '--code-pul', $retroCodePul
+                ) + $retroWfcPayloadArguments) 'Checking whether the base translation covers this Code.pul and payload' `
+                    -TimeoutSeconds $translatorTimeoutSeconds
+            } catch {
+                Write-Host "MKWCBUILD: $($_.Exception.Message)"
+                Write-MkwBuildStep 'retranslate-base' 'The base translation is stale; retranslating the base game for the new mod patches'
+                $reuseBase = $false
             }
         }
 
@@ -364,7 +358,7 @@ try {
                 '--outdir', $functions, '--output-metadata', $baseMetadata,
                 '--production-source-bundle', (Join-Path $generated 'base_translation_sources.bin'),
                 '--no-function-files', '--prune-stale', '--threads', $translatorThreads
-            )
+            ) + $retroWfcPayloadArguments
             if ($fuseBuildShards) {
                 $translateArguments += @('--emit-build-shards', $shards,
                     '--native-source-dir', (Join-Path $Workspace 'runtime\src'))
@@ -406,13 +400,8 @@ try {
             )
             if ($SkipRetroWfcPayload) {
                 $translateModArguments += '--skip-retro-wfc'
-            } elseif (-not [string]::IsNullOrWhiteSpace($RetroWfcOfflineDirectory)) {
-                $offlineRoot = [IO.Path]::GetFullPath($RetroWfcOfflineDirectory)
-                $offlinePayload = Join-Path $offlineRoot $retroWfcPayloadFile
-                Assert-File $offlinePayload 'Offline Retro-WFC shared payload'
-                $translateModArguments += @('--retro-wfc-payload', $offlinePayload)
             } else {
-                throw 'Retro Rewind requires either -RetroWfcOfflineDirectory or -SkipRetroWfcPayload.'
+                $translateModArguments += $retroWfcPayloadArguments
             }
             [IO.Directory]::CreateDirectory($stepProvenance) | Out-Null
             $translateModArguments += @('--provenance-file', (Join-Path $stepProvenance 'translate-mod.json'))
