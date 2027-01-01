@@ -92,6 +92,13 @@ else()
     set(MKW_HOST_GUARD_X86_PROFILE "${MKW_X86_CPU_PROFILE}")
 endif()
 
+# an SDK is used on other computers than the one that built it, so it picks a fixed level.
+set(MKW_ARM_CPU "native" CACHE STRING "ARM CPU to build for (native, apple-m1 or armv8-a)")
+set_property(CACHE MKW_ARM_CPU PROPERTY STRINGS native apple-m1 armv8-a)
+if(NOT MKW_ARM_CPU MATCHES "^(native|apple-m1|armv8-a)$")
+    message(FATAL_ERROR "MKW_ARM_CPU must be native, apple-m1 or armv8-a (got '${MKW_ARM_CPU}')")
+endif()
+
 set(MKW_SETUP_VERSION "" CACHE STRING "WiiCompiled version recorded in the runtime log")
 
 option(MKW_PLATFORM_TESTS_ONLY "Build host-platform tests without graphics dependencies or game assets" OFF)
@@ -416,10 +423,10 @@ set(MKW_RUNTIME_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/RuntimeLibrary.cmake")
 
 # The prebuilt export also carries the game-independent runtime as a static
-# archive (x86_64 only; AArch64 compiles it locally with -mcpu=native). It is
+# archive (except when MKW_ARM_CPU is native, which only suits this computer). It is
 # defined here, after the project definitions, so its flags match the products'.
 if(MKW_NATIVE_PREBUILT_EXPORT_DIR AND NOT MKW_NATIVE_PREBUILT_DIR)
-    if(MKW_HOST_IS_X86_64)
+    if(NOT MKW_CPU_PROFILE STREQUAL "native")
         mkw_add_runtime_library(mkw_runtime STATIC ${SOURCES})
         set_target_properties(mkw_runtime PROPERTIES EXCLUDE_FROM_ALL ON)
         # every game folder gets its own archive beside it

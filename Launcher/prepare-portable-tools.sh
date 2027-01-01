@@ -89,25 +89,7 @@ toolchain_dir="$destination/toolchain-$arch"
 downloads="$script_dir/artifacts/downloads"
 mkdir -p "$downloads"
 
-sha256_of() { sha256sum "$1" | awk '{print $1}'; }
-
-download_verified() {
-    # $1 = destination path, $2 = URL, $3 = expected sha256
-    local dest=$1 url=$2 expected=$3
-    if [[ -f "$dest" ]] && [[ "$(sha256_of "$dest")" == "$expected" ]]; then return; fi
-    echo "prepare-portable-tools.sh: downloading $(basename "$dest")..."
-    local tmp="$dest.partial"
-    rm -f "$tmp"
-    curl -fL --progress-bar -o "$tmp" "$url"
-    local actual
-    actual=$(sha256_of "$tmp")
-    if [[ "$actual" != "$expected" ]]; then
-        echo "prepare-portable-tools.sh: $(basename "$dest") hash mismatch: expected $expected, got $actual" >&2
-        rm -f "$tmp"
-        exit 1
-    fi
-    mv "$tmp" "$dest"
-}
+source "$script_dir/download-verified.sh"
 
 if [[ -x "$toolchain_dir/bin/clang" && -x "$toolchain_dir/bin/ninja" && -x "$toolchain_dir/bin/cmake" \
       && -f "$toolchain_dir/libstdc++/lib/libstdc++.so" ]]; then

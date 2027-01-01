@@ -68,7 +68,7 @@ expect_reject "--sysroot swallowing --disconnected" "--sysroot" \
 
 # A following flag is not a valid value for any value-taking option.
 for option in --arch --output-dir --stage-dir --parallel --toolchain-dir \
-              --ninja-bin --cmake-bin --llvm-dir --sysroot; do
+              --ninja-bin --cmake-bin --llvm-dir --sysroot --cpu-profile --gcc-install-dir; do
     expect_reject "$option with an option-like value" "$option" \
         --arch x86_64 "$option" --keep-stage
 done
@@ -83,6 +83,16 @@ expect_reject "--arch with an empty value" "--arch" --arch ""
 expect_reject "--output-dir with an empty value" "--output-dir" --arch x86_64 --output-dir ""
 expect_reject "--sysroot swallowing -h" "--sysroot" --arch x86_64 --sysroot -h
 
+# A CPU level of the other architecture would otherwise only fail after the build started.
+if output=$("$script_under_test" --arch aarch64 --cpu-profile v3 2>&1) ||
+    [[ "$output" != *"--cpu-profile v3 does not exist for aarch64"* ]]; then
+    echo "FAIL: --cpu-profile of another architecture: $output"
+    failed=$((failed + 1))
+else
+    echo "PASS: --cpu-profile of another architecture"
+    passed=$((passed + 1))
+fi
+
 # Valid command lines and flag-only options keep working.
 expect_parse_ok "full valid option set parses" \
     --arch x86_64 --parallel 4 --keep-stage --reuse-stage --disconnected --print-fingerprint-only
@@ -90,6 +100,9 @@ expect_parse_ok "explicit paths parse" \
     --arch aarch64 --output-dir /tmp/np-out --stage-dir /tmp/np-stage \
     --toolchain-dir /tmp/np-tools --ninja-bin /tmp/np-ninja --cmake-bin /tmp/np-cmake \
     --llvm-dir /tmp/np-llvm --sysroot /tmp/np-sysroot --print-fingerprint-only
+expect_parse_ok "a fixed CPU level parses" \
+    --arch aarch64 --cpu-profile armv8-a --gcc-install-dir /usr/lib/gcc/aarch64-linux-gnu/13 \
+    --print-fingerprint-only
 expect_parse_ok "flag-only options parse" \
     --arch x86_64 --keep-stage --reuse-stage --disconnected --print-fingerprint-only
 

@@ -14,12 +14,20 @@ endif()
 # Windows, Linux and Intel macOS x86_64 use the selected profile. AArch64
 # builds are compiled locally for the host that will run them, so both Linux
 # and Apple Silicon use the compiler's native CPU tuning rather than leaving
-# target-specific performance on the table.
+# target-specific performance on the table. MKW_ARM_CPU picks a fixed level instead.
+# MKW_CPU_PROFILE names the result, and is native when no archive can stand in for it.
 if(MKW_HOST_IS_X86_64)
+    set(MKW_CPU_PROFILE "${MKW_X86_CPU_PROFILE}")
     set(MKW_BASELINE_ARCH_FLAG -march=x86-64-${MKW_X86_CPU_PROFILE})
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-    set(MKW_BASELINE_ARCH_FLAG -mcpu=native)
+    set(MKW_CPU_PROFILE "${MKW_ARM_CPU}")
+    if(MKW_ARM_CPU STREQUAL "armv8-a")
+        set(MKW_BASELINE_ARCH_FLAG -march=armv8-a)
+    else()
+        set(MKW_BASELINE_ARCH_FLAG -mcpu=${MKW_ARM_CPU})
+    endif()
 else()
+    set(MKW_CPU_PROFILE native)
     set(MKW_BASELINE_ARCH_FLAG "")
 endif()
 
@@ -142,7 +150,7 @@ endfunction()
 # Sets in the caller what is left to compile (MKW_RUNTIME_COMPILE, see
 # mkw_runtime_compile_scope), the archive to link for the game's own folder, and the
 # identity of the archives in use. An archive replaces objects only when it was built
-# from exactly this workspace's inputs for the same x86-64 profile.
+# from exactly this workspace's inputs for the same CPU profile.
 function(mkw_select_runtime_provider game_dir)
     set(_archive "${MKW_NP_RUNTIME_ARCHIVE_PATH}")
     set(_exists FALSE)
@@ -150,18 +158,17 @@ function(mkw_select_runtime_provider game_dir)
         set(_exists TRUE)
     endif()
     set(_fingerprint "")
-    if(_exists AND MKW_USE_PREBUILT_RUNTIME AND MKW_HOST_IS_X86_64 AND
-       MKW_NP_RUNTIME_CPU_PROFILE STREQUAL MKW_X86_CPU_PROFILE)
+    if(_exists AND MKW_USE_PREBUILT_RUNTIME AND
+       MKW_NP_RUNTIME_CPU_PROFILE STREQUAL MKW_CPU_PROFILE)
         mkw_runtime_fingerprint(_fingerprint "${MKW_RUNTIME_SOURCE_DIR}"
-            "${MKW_CPPWINRT_INCLUDE_DIR}" "${MKW_X86_CPU_PROFILE}")
+            "${MKW_CPPWINRT_INCLUDE_DIR}" "${MKW_CPU_PROFILE}")
     endif()
     mkw_runtime_prebuilt_decision(_use _reason
         ARCHIVE "${_archive}"
         ENABLED "${MKW_USE_PREBUILT_RUNTIME}"
-        X86_64 "${MKW_HOST_IS_X86_64}"
         ARCHIVE_EXISTS "${_exists}"
         PACKAGE_PROFILE "${MKW_NP_RUNTIME_CPU_PROFILE}"
-        PROFILE "${MKW_X86_CPU_PROFILE}"
+        PROFILE "${MKW_CPU_PROFILE}"
         PACKAGE_FINGERPRINT "${MKW_NP_RUNTIME_FINGERPRINT}"
         FINGERPRINT "${_fingerprint}")
     if(NOT MKW_NATIVE_PREBUILT_DIR)

@@ -60,6 +60,14 @@ jobs:
     needs: plan
     uses: ./.github/workflows/recomp-test.yml
 
+  # Linux and macOS. They stay artifacts of this run until SDK_PUBLISH_RIDS has them.
+  sdk:
+    name: SDK
+    needs: plan
+    uses: ./.github/workflows/sdk.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+
   linux-appimage:
     name: Linux (AppImage, ${{ matrix.arch }})
     needs: plan
@@ -313,8 +321,12 @@ jobs:
   # which is why the plan job compares the tag with the pinned version before anything is built.
   release:
     name: Publish GitHub Release
-    needs: [plan, linux-appimage, windows-installer, macos-setup-package, recompilation]
-    if: needs.plan.outputs.kind == 'stable'
+    needs: [plan, linux-appimage, windows-installer, macos-setup-package, recompilation, sdk]
+    # an SDK that failed has no artifact, which stops the publish step when it is one to publish.
+    if: >-
+      !cancelled() && needs.plan.outputs.kind == 'stable' &&
+      needs.linux-appimage.result == 'success' && needs.windows-installer.result == 'success' &&
+      needs.macos-setup-package.result == 'success' && needs.recompilation.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -352,8 +364,11 @@ jobs:
   # file cannot end up in a nightly.
   nightly:
     name: Publish nightly SDK
-    needs: [plan, windows-installer, recompilation]
-    if: needs.plan.outputs.kind == 'nightly'
+    needs: [plan, windows-installer, recompilation, sdk]
+    # see the release job
+    if: >-
+      !cancelled() && needs.plan.outputs.kind == 'nightly' &&
+      needs.windows-installer.result == 'success' && needs.recompilation.result == 'success'
     runs-on: ubuntu-latest
     # nightlies share one pointer, so they publish one at a time and none is dropped.
     concurrency:

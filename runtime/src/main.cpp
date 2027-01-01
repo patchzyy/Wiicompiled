@@ -1610,6 +1610,12 @@ int RuntimeMain(int argc, char** argv) {
     // Must run before the transcript duplicates stdout/stderr: it decides what
     // those descriptors are mirrored to now that the products are GUI-subsystem.
     AttachParentConsoleForDiagnostics();
+    // the sdk tests start a finished game with this, which needs no game files or graphics.
+    if (argc == 2 && std::string_view(argv[1]) == "--version") {
+        const std::string version = ReadInstalledSetupVersion();
+        std::cout << RuntimeProduct::Active().displayName << (version.empty() ? "" : " ") << version << std::endl;
+        return EXIT_SUCCESS;
+    }
 #if defined(_WIN32)
     ConfigureWindowsFatalDialogBehavior();
     InstallSehLogger();

@@ -71,3 +71,10 @@ fi
 cp 'workspace[old]/aurora-main/CMakeLists.txt' producer/aurora-main/
 output=$(bash producer/Launcher/Prepare-NativePrebuilt.sh "${producer_args[@]}")
 [[ "$output" =~ aurora_fingerprint=[0-9a-f]{64} ]]
+# an aarch64 package only has a runtime when it is built for a fixed cpu level.
+[[ "$output" != *runtime_fingerprint=* ]]
+if output=$(bash producer/Launcher/Prepare-NativePrebuilt.sh "${producer_args[@]}" --cpu-profile armv8-a 2>&1); then
+    echo 'accepted a package without a runtime fingerprint' >&2
+    exit 1
+fi
+[[ "$output" == *'printed no runtime fingerprint'* ]]

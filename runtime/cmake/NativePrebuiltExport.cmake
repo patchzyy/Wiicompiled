@@ -184,10 +184,10 @@ file(WRITE "${MKW_NATIVE_PREBUILT_EXPORT_DIR}/meta.txt"
     "library_targets=${_mkw_np_lib_targets_csv}\n")
 if(TARGET mkw_runtime)
     mkw_runtime_fingerprint(_mkw_np_runtime_fingerprint "${CMAKE_CURRENT_SOURCE_DIR}"
-        "${MKW_CPPWINRT_INCLUDE_DIR}" "${MKW_X86_CPU_PROFILE}")
+        "${MKW_CPPWINRT_INCLUDE_DIR}" "${MKW_CPU_PROFILE}")
     file(APPEND "${MKW_NATIVE_PREBUILT_EXPORT_DIR}/meta.txt"
         "runtime_fingerprint=${_mkw_np_runtime_fingerprint}\n"
-        "runtime_cpu_profile=${MKW_X86_CPU_PROFILE}\n")
+        "runtime_cpu_profile=${MKW_CPU_PROFILE}\n")
 endif()
 
 message(STATUS "Native prebuilt export: ${MKW_NATIVE_PREBUILT_EXPORT_DIR}")

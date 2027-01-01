@@ -16,6 +16,8 @@
 # maintainer's own machine (network access needed once, here, not shipped to anyone), so a plain
 # networked configure is exactly as reproducible - what actually makes the harvested archives safe
 # to link into any consumer's own build is the pinned compiler below, not an offline source cache.
+#
+# package-sdk.sh also runs this on macOS, with Apple's compiler and a newer bash than the system's.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -35,6 +37,8 @@ reuse_stage=0
 parallel=0
 print_fingerprint_only=0
 disconnected=0
+cpu_profile=""
+gcc_install_dir=""
 
 usage() {
     cat <<'EOF'
@@ -47,6 +51,10 @@ Usage: Prepare-NativePrebuilt.sh --arch {x86_64|aarch64} [options]
   --reuse-stage           Reuse an existing staging build directory (maintainer iteration aid: a
                           re-harvest does not recompile aurora from scratch)
   --parallel N            Ninja build parallelism (default: nproc)
+  --cpu-profile PROFILE   CPU level of the runtime archives: v2 or v3 (default) for x86_64; native
+                          (default, builds no archives), apple-m1 or armv8-a for aarch64
+  --gcc-install-dir DIR   GCC installation whose libstdc++ the archives are compiled against
+                          (default: the newest one of this machine)
   --print-fingerprint-only  Print the provenance inputs as "key=value" lines and
                           exit, without configuring/building/harvesting anything - lets a caller
                           (build-appimage.sh) decide whether an existing package is still current
@@ -85,6 +93,8 @@ while [[ $# -gt 0 ]]; do
         --llvm-dir) require_value "$@"; llvm_dir=$2; shift 2 ;;
         --sysroot) require_value "$@"; sysroot=$2; shift 2 ;;
         --disconnected) disconnected=1; shift ;;
+        --cpu-profile) require_value "$@"; cpu_profile=$2; shift 2 ;;
+        --gcc-install-dir) require_value "$@"; gcc_install_dir=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Prepare-NativePrebuilt.sh: unknown argument: $1" >&2; exit 1 ;;
     esac
@@ -94,12 +104,23 @@ case "$arch" in
     x86_64|aarch64) ;;
     *) echo "Prepare-NativePrebuilt.sh: --arch must be x86_64 or aarch64" >&2; usage; exit 1 ;;
 esac
+case "$arch-$cpu_profile" in
+    x86_64-|x86_64-v[23]|aarch64-|aarch64-native|aarch64-apple-m1|aarch64-armv8-a) ;;
+    *) echo "Prepare-NativePrebuilt.sh: --cpu-profile $cpu_profile does not exist for $arch" >&2; exit 1 ;;
+esac
 
 fail() { echo "Prepare-NativePrebuilt.sh: error: $*" >&2; exit 1; }
 assert_file() { [[ -f "$1" ]] || fail "$2 is missing: $1"; }
 assert_dir() { [[ -d "$1" ]] || fail "$2 is missing: $1"; }
-sha256_of() { sha256sum "$1" | awk '{print $1}'; }
+sha256_of() { mkw_sha256 "$1"; }
 normalize() { readlink -f "$1"; }
+
+macos=0
+if [[ "$(uname -s)" == Darwin ]]; then
+    macos=1
+    # newer versions have a sha256sum with fewer options than the one mkw_fingerprint_tree expects.
+    mkw_sha256_cmd=(shasum -a 256)
+fi
 
 # Environment check: Ensure the `SOURCE_DATE_EPOCH` value is not invalid
 # before trying to build anything (fail-fast)
@@ -115,6 +136,7 @@ fi
 toolchain_dir="${toolchain_dir:-$script_dir/artifacts/portable-tools/toolchain-$arch}"
 cc="${llvm_dir:-$toolchain_dir}/bin/clang"
 cxx="${llvm_dir:-$toolchain_dir}/bin/clang++"
+if (( macos )); then cc=/usr/bin/clang cxx=/usr/bin/clang++; fi
 cmake_bin="${cmake_bin:-$toolchain_dir/bin/cmake}"
 ninja_bin="${ninja_bin:-$toolchain_dir/bin/ninja}"
 runtime_source="$workspace/runtime"
@@ -125,12 +147,12 @@ assert_file "$ninja_bin" "Portable Ninja"
 assert_file "$cc" "Portable C compiler"
 assert_file "$cxx" "Portable C++ compiler"
 assert_file "$aurora_source/CMakeLists.txt" "aurora-main source tree"
-clang_binary=$(normalize "${llvm_dir:-$toolchain_dir}/bin/clang-22")
-assert_file "$clang_binary" "Portable clang driver binary"
+if (( ! macos )); then
+    clang_binary=$(normalize "${llvm_dir:-$toolchain_dir}/bin/clang-22")
+    assert_file "$clang_binary" "Portable clang driver binary"
+fi
 
-(( parallel > 0 )) || parallel=$(nproc)
-
-
+(( parallel > 0 )) || parallel=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)
 
 # The fixed (path-independent) half of the configure command line - identical for every
 # harvest, which is what lets one package be valid regardless of where it was built.
@@ -178,7 +200,29 @@ if [[ -n "$sysroot" ]]; then
         -DCMAKE_SYSROOT="$sysroot"
     )
 fi
-flag_fingerprint=$(printf '%s\n' "${fixed_configure_flags[@]}" | sha256sum | awk '{print $1}')
+if [[ -n "$cpu_profile" && "$arch" == x86_64 ]]; then
+    fixed_configure_flags+=(-DMKW_X86_CPU_PROFILE="$cpu_profile")
+elif [[ -n "$cpu_profile" ]]; then
+    fixed_configure_flags+=(-DMKW_ARM_CPU="$cpu_profile")
+fi
+if [[ -n "$gcc_install_dir" ]]; then
+    fixed_configure_flags+=(
+        -DCMAKE_C_FLAGS="--gcc-install-dir=$gcc_install_dir"
+        -DCMAKE_CXX_FLAGS="--gcc-install-dir=$gcc_install_dir"
+    )
+fi
+# what belongs to this machine alone stays out of the fingerprint.
+machine_configure_flags=(-DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld")
+if (( macos )); then
+    osx_arch=$arch
+    [[ "$arch" != aarch64 ]] || osx_arch=arm64
+    fixed_configure_flags+=(
+        -DCMAKE_OSX_ARCHITECTURES="$osx_arch"
+        -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+    )
+    machine_configure_flags=(-DCMAKE_OSX_SYSROOT="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)")
+fi
+flag_fingerprint=$(printf '%s\n' "${fixed_configure_flags[@]}" | mkw_sha256)
 
 aurora_fingerprint=$(mkw_fingerprint_tree "$aurora_source" extern build)
 [[ -n "$aurora_fingerprint" ]] || fail "The aurora source tree could not be fingerprinted: $aurora_source"
@@ -188,17 +232,29 @@ third_party_fingerprint=$(mkw_fingerprint_tree "$runtime_source/third_party")
 [[ -n "$third_party_fingerprint" ]] || fail "The vendored third-party tree could not be fingerprinted: $runtime_source/third_party"
 mbedtls_fingerprint=$(sha256_of "$runtime_source/cmake/MbedTLSPin.cmake")
 
-compiler_sha256=$(sha256_of "$cc")
-cxx_sha256=$(sha256_of "$cxx")
+if (( macos )); then
+    # the ones in /usr/bin only start these.
+    compiler_sha256=$(sha256_of "$(/usr/bin/xcrun --find clang)")
+    cxx_sha256=$(sha256_of "$(/usr/bin/xcrun --find clang++)")
+else
+    compiler_sha256=$(sha256_of "$cc")
+    cxx_sha256=$(sha256_of "$cxx")
+fi
 # Append the CXX SHA256 if it doesn't match the hash of CC
 if [[ "${cxx_sha256}" != "${compiler_sha256}" ]]; then
     compiler_sha256="${compiler_sha256}:${cxx_sha256}"
 fi
 
-# The game-independent runtime ships precompiled on x86_64 only; aarch64 compiles it locally.
+# The game-independent runtime ships precompiled, except for aarch64 without a fixed CPU level.
 runtime_fingerprint=""
+profile_args=()
 if [[ "$arch" == x86_64 ]]; then
-    runtime_fingerprint=$("$cmake_bin" -DMKW_RUNTIME_DIR="$runtime_source" \
+    profile_args=(-DMKW_X86_CPU_PROFILE="${cpu_profile:-v3}")
+elif [[ -n "$cpu_profile" && "$cpu_profile" != native ]]; then
+    profile_args=(-DMKW_ARM_CPU="$cpu_profile")
+fi
+if [[ ${#profile_args[@]} -gt 0 ]]; then
+    runtime_fingerprint=$("$cmake_bin" -DMKW_RUNTIME_DIR="$runtime_source" "${profile_args[@]}" \
         -P "$runtime_source/cmake/RuntimeFingerprint.cmake" | sed -n 's/^runtime_fingerprint=\([0-9a-f]\{64\}\)$/\1/p')
     [[ -n "$runtime_fingerprint" ]] || fail "RuntimeFingerprint.cmake printed no runtime fingerprint"
 fi
@@ -232,7 +288,7 @@ echo "Prepare-NativePrebuilt.sh: configuring the aurora/third-party staging buil
     "${fixed_configure_flags[@]}" \
     -DCMAKE_C_COMPILER="$cc" -DCMAKE_CXX_COMPILER="$cxx" \
     -DCMAKE_MAKE_PROGRAM="$ninja_bin" \
-    -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+    "${machine_configure_flags[@]}" \
     -DMKW_AURORA_DIR="$aurora_source" \
     -DMKW_BUILD_PRODUCTS=OFF -DMKW_NATIVE_PREBUILT_EXPORT_DIR="$export_dir"
 
@@ -339,9 +395,52 @@ split_list "${probe_compile[FLAGS]:-}" _probe_flags
 split_list "${control_compile[FLAGS]:-}" _control_flags
 subtract_multiset _probe_flags _control_flags compile_options_raw
 
-split_list "${probe_link[LINK_LIBRARIES]:-}" _probe_link
-split_list "${control_link[LINK_LIBRARIES]:-}" _control_link
+# apple's clang takes some link flags as two words, which stay together as one cmake list item.
+join_link_words() {
+    # $1 = input array name, $2 = result array name (both namerefs)
+    local -n words_ref=$1 joined_ref=$2
+    local i=0 word
+    joined_ref=()
+    while (( i < ${#words_ref[@]} )); do
+        word=${words_ref[i]}
+        case "$word" in
+            -framework|-weak_framework) i=$((i + 1)); word+=" ${words_ref[i]}" ;;
+            -Xlinker)
+                i=$((i + 1))
+                word="-Wl,${words_ref[i]}"
+                while [[ "${words_ref[i + 1]:-}" == -Xlinker && "${words_ref[i + 2]:-}" != -* ]]; do
+                    i=$((i + 2))
+                    word+=",${words_ref[i]}"
+                done ;;
+        esac
+        joined_ref+=("$word")
+        i=$((i + 1))
+    done
+}
+
+split_list "${probe_link[LINK_LIBRARIES]:-}" _probe_link_words
+split_list "${control_link[LINK_LIBRARIES]:-}" _control_link_words
+join_link_words _probe_link_words _probe_link
+join_link_words _control_link_words _control_link
 subtract_multiset _probe_link _control_link link_items
+
+package_link_options=()
+if (( macos )); then
+    # aurora links the newest frameworks weakly, with link options that are not in the library list.
+    split_list "${probe_link[LINK_FLAGS]:-}" _probe_link_flag_words
+    split_list "${control_link[LINK_FLAGS]:-}" _control_link_flag_words
+    join_link_words _probe_link_flag_words _probe_link_flags
+    join_link_words _control_link_flag_words _control_link_flags
+    subtract_multiset _probe_link_flags _control_link_flags _link_flags
+    for item in "${_link_flags[@]}"; do
+        case "$item" in
+            *framework*) package_link_options+=("$item") ;;
+            -Wl,-dependency_info,*) ;;
+            *) fail "Unexpected link flag: $item" ;;
+        esac
+    done
+    [[ ${#package_link_options[@]} -gt 0 ]] || fail "The probe does not link Metal weakly"
+fi
 
 [[ ${#include_arguments[@]} -gt 0 ]] || fail "The aurora compile interface is empty; the probe did not link aurora."
 [[ ${#link_items[@]} -gt 0 ]] || fail "The aurora link interface is empty; the probe did not link aurora."
@@ -597,6 +696,9 @@ generated_cmake="$output_dir/native_prebuilt.cmake"
     format_cmake_block MKW_NP_COMPILE_DEFINITIONS "${package_definitions[@]}"
     format_cmake_block MKW_NP_COMPILE_OPTIONS "${package_compile_options[@]}"
     format_cmake_block MKW_NP_LINK_LIBRARIES "${package_link_items[@]}"
+    if [[ ${#package_link_options[@]} -gt 0 ]]; then
+        format_cmake_block MKW_NP_LINK_OPTIONS "${package_link_options[@]}"
+    fi
     format_cmake_block MKW_NP_MBEDTLS_LIBRARIES "${mbedtls_refs[@]}"
     echo 'set(MKW_NP_MBEDTLS_INCLUDE_DIR "@PKG@/include/mbedtls")'
     printf 'set(MKW_NP_MBEDTLS_FINGERPRINT "%s")\n' "$mbedtls_fingerprint"

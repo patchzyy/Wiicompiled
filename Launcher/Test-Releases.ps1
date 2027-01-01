@@ -124,10 +124,10 @@ function Add-Release([string]$Tag, [bool]$Prerelease, [bool]$Draft = $false) {
 }
 
 # returns the calls that changed something.
-function Publish([string]$Tag) {
+function Publish([string]$Tag, [string]$Rids) {
     [IO.File]::WriteAllText((Join-Path $root 'sdk.json'), "{`"version`":`"$($Tag.Substring(1))`"}")
     $global:fakeGh.Calls.Clear()
-    & (Join-Path $PSScriptRoot 'Publish-Release.ps1') -Tag $Tag -ArtifactRoot $root | Out-Null
+    & (Join-Path $PSScriptRoot 'Publish-Release.ps1') -Tag $Tag -ArtifactRoot $root -Rids $Rids | Out-Null
     return @($global:fakeGh.Calls | Where-Object { $_ -match '^release (create|upload|delete|edit) ' })
 }
 
@@ -215,6 +215,21 @@ try {
     Assert-Equal $releases['nightly'].Files['sdk.json'] $pointer 'A lost pointer is restored'
     Publish "$stable-nightly.13" | Out-Null
     Assert-Equal $releases['nightly'].Files['sdk.json'] $releases["$stable-nightly.13"].Files['sdk.json'] 'The moved pointer'
+
+    # the other platforms are in the folder as well, and only go out once they are chosen.
+    $rids = 'win-x64', 'linux-x64', 'linux-arm64', 'osx-arm64', 'osx-x64'
+    foreach ($rid in $rids) { Write-Package (New-Info $rid) $rid | Out-Null }
+    Publish "$stable-nightly.14" | Out-Null
+    Assert-Equal (Get-FileNames "$stable-nightly.14") ($sdk | Sort-Object) 'Files while only Windows is published'
+    Write-Manifest ($rids -join ',')
+    $manifest = [IO.File]::ReadAllText((Join-Path $root 'sdk.json')) | ConvertFrom-Json
+    Assert-Equal @($manifest.platforms.PSObject.Properties.Name) $rids 'Every platform in sdk.json'
+    Publish "$stable-nightly.15" ($rids -join ',') | Out-Null
+    Assert-Equal (Get-FileNames "$stable-nightly.15") (@($rids | ForEach-Object { "WiiCompiled-SDK-$_.zip" }) +
+        'sdk.json' | Sort-Object) 'Files of every platform'
+    [IO.File]::Delete((Join-Path $root 'WiiCompiled-SDK-osx-x64.zip'))
+    Assert-Refused { Publish "$stable-nightly.16" 'win-x64,osx-x64' } 'missing' 'Publishing a platform that failed'
+    Assert-Equal $releases.Contains("$stable-nightly.16") $false 'A release without all of its platforms'
 
     # the draft of an interrupted run is replaced.
     $changes = @(Publish $stable)

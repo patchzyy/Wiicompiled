@@ -56,35 +56,15 @@ foreach ($relative in $sourceFiles | Sort-Object -Unique) {
     Copy-Item -LiteralPath (Join-Path $repoRoot $relative) -Destination $destination
 }
 
-# load the boot registers, return 42.
 # Guest functions the runtime calls directly resolve through the registry at run time, so the
 # product links without any game code.
 [uint32]$entry = 0x80001000L
-$textSize = 0x18
-$dataOffset = 0x100 + $textSize
-$dol = [byte[]]::new($dataOffset + 4)
-function Write-BigEndian32([int]$Offset, [uint32]$Value) {
-    $dol[$Offset] = [byte](($Value -shr 24) -band 255)
-    $dol[$Offset + 1] = [byte](($Value -shr 16) -band 255)
-    $dol[$Offset + 2] = [byte](($Value -shr 8) -band 255)
-    $dol[$Offset + 3] = [byte]($Value -band 255)
+$dol = [byte[]]::new(0x11C)
+foreach ($line in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'test-game.txt')) {
+    if ($line -notmatch '^([0-9A-F]{3}) ([0-9A-F]{8}) ') { continue }
+    $offset = [Convert]::ToInt32($Matches[1], 16)
+    foreach ($i in 0..3) { $dol[$offset + $i] = [Convert]::ToByte($Matches[2].Substring($i * 2, 2), 16) }
 }
-Write-BigEndian32 0x00 0x100       # text[0] file offset
-Write-BigEndian32 0x48 $entry      # text[0] guest address
-Write-BigEndian32 0x90 $textSize   # text[0] length
-Write-BigEndian32 0x1C $dataOffset # data[0] file offset
-Write-BigEndian32 0x64 0x80600000L # data[0] guest address
-Write-BigEndian32 0xAC 4           # data[0] length
-Write-BigEndian32 0xD8 0x80601000L # BSS address
-Write-BigEndian32 0xDC 32          # BSS length
-Write-BigEndian32 0xE0 $entry      # entry point
-Write-BigEndian32 0x100 0x3C208070 # lis r1,0x8070
-Write-BigEndian32 0x104 0x3C408060 # lis r2,0x8060
-Write-BigEndian32 0x108 0x3DA08060 # lis r13,0x8060
-Write-BigEndian32 0x10C 0x38600028 # li r3,40
-Write-BigEndian32 0x110 0x38630002 # addi r3,r3,2
-Write-BigEndian32 0x114 0x4E800020 # blr
-Write-BigEndian32 $dataOffset 0x12345678
 $assets = Join-Path $stage 'Assets'
 $project = Join-Path $stage 'projects/ci-synthetic-dol'
 [IO.Directory]::CreateDirectory($assets) | Out-Null

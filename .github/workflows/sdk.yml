@@ -1,0 +1,105 @@
+name: SDK (Linux and macOS)
+
+# Packages the SDK WiiWizard builds games with, and uses each one to build and start a made-up game.
+# The Windows SDK comes from the files of the installer, so package.yml makes that one.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Empty for the version in Launcher/Directory.Build.props
+        required: false
+        type: string
+  workflow_dispatch:
+  push:
+    branches: [generic-games]
+    paths:
+      - '.github/workflows/sdk.yml'
+      - 'Launcher/**'
+      - 'aurora-main'
+      - 'runtime/**'
+      - 'translator/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  package:
+    name: ${{ matrix.rid }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            runner: ubuntu-24.04
+          - rid: linux-arm64
+            runner: ubuntu-24.04-arm
+          - rid: osx-arm64
+            runner: macos-15
+          - rid: osx-x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      RID: ${{ matrix.rid }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.405
+
+      # the same as for the AppImage, which builds the same SDL.
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libstdc++-13-dev git make \
+            pkg-config cmake ninja-build gnome-desktop-testing libasound2-dev libpulse-dev \
+            libaudio-dev libfribidi-dev libjack-dev libsndio-dev libx11-dev libxext-dev \
+            libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libxkbcommon-dev libdrm-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev \
+            libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libudev-dev libthai-dev libusb-1.0-0-dev \
+            libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
+
+      - name: Install a newer bash (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install bash
+          brew --prefix bash | sed 's@$@/bin@' >> "$GITHUB_PATH"
+
+      - name: Package the SDK
+        shell: bash
+        env:
+          SDK_VERSION: ${{ inputs.version }}
+        run: bash Launcher/package-sdk.sh "$RID" ${SDK_VERSION:+--version "$SDK_VERSION"}
+
+      # a clean container shows that the SDK brings its own compiler, headers and libraries.
+      - name: Test the SDK (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD:/checkout:ro" ubuntu:24.04 bash -c '
+            apt-get update &&
+            apt-get install -y --no-install-recommends unzip libicu74 libssl3t64 &&
+            bash /checkout/Launcher/test-sdk.sh "/checkout/Launcher/dist/WiiCompiled-SDK-$1.zip" /tmp/sdk-test
+          ' test-sdk "$RID"
+
+      - name: Test the SDK (macOS)
+        if: runner.os == 'macOS'
+        run: /bin/bash Launcher/test-sdk.sh "Launcher/dist/WiiCompiled-SDK-$RID.zip" "$RUNNER_TEMP/sdk-test"
+
+      # only a tested SDK gets here, so a broken one can never be published.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: WiiCompiled-SDK-${{ matrix.rid }}
+          path: Launcher/dist/WiiCompiled-SDK-${{ matrix.rid }}.zip
+          if-no-files-found: error
+          archive: false

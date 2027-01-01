@@ -2,7 +2,8 @@
 # rule deciding whether a precompiled runtime archive may replace compiling it. Script mode prints
 # exactly one stdout line, runtime_fingerprint=<sha256 hex>:
 #   cmake -DMKW_RUNTIME_DIR=<abs runtime dir> [-DMKW_CPPWINRT_INCLUDE_DIR=<dir>]
-#         [-DMKW_X86_CPU_PROFILE=v2|v3] [-DCMAKE_OSX_DEPLOYMENT_TARGET=<ver>]
+#         [-DMKW_X86_CPU_PROFILE=v2|v3 | -DMKW_ARM_CPU=apple-m1|armv8-a]
+#         [-DCMAKE_OSX_DEPLOYMENT_TARGET=<ver>]
 #         -P runtime/cmake/RuntimeFingerprint.cmake
 #
 # Inputs: src/ without src/games/, include/, cmake/ and CMakeLists.txt (sorted relative
@@ -114,7 +115,7 @@ function(mkw_runtime_fingerprint out_var runtime_dir cppwinrt_dir cpu_profile)
         file(SHA256 "${cppwinrt_dir}/winrt/base.h" _hash)
         string(APPEND _manifest "cppwinrt:winrt/base.h ${_hash}\n")
     endif()
-    string(APPEND _manifest "x86_cpu_profile ${cpu_profile}\n")
+    string(APPEND _manifest "cpu_profile ${cpu_profile}\n")
     string(APPEND _manifest "osx_deployment_target ${CMAKE_OSX_DEPLOYMENT_TARGET}\n")
     string(SHA256 _fingerprint "${_manifest}")
     set(${out_var} "${_fingerprint}" PARENT_SCOPE)
@@ -128,18 +129,18 @@ if(POLICY CMP0174)
 endif()
 function(mkw_runtime_prebuilt_decision out_use out_reason)
     cmake_parse_arguments(PARSE_ARGV 2 _d ""
-        "ARCHIVE;ENABLED;X86_64;ARCHIVE_EXISTS;PACKAGE_PROFILE;PROFILE;PACKAGE_FINGERPRINT;FINGERPRINT" "")
+        "ARCHIVE;ENABLED;ARCHIVE_EXISTS;PACKAGE_PROFILE;PROFILE;PACKAGE_FINGERPRINT;FINGERPRINT" "")
     set(_use FALSE)
     if(NOT _d_ARCHIVE)
         set(_reason "the native prebuilt package has no runtime archive")
     elseif(NOT _d_ENABLED)
         set(_reason "MKW_USE_PREBUILT_RUNTIME is OFF")
-    elseif(NOT _d_X86_64)
-        set(_reason "the precompiled runtime is x86_64-only")
+    elseif(_d_PROFILE STREQUAL "native")
+        set(_reason "this build is tuned for the computer it runs on")
     elseif(NOT _d_ARCHIVE_EXISTS)
         set(_reason "the runtime archive is missing: ${_d_ARCHIVE}")
     elseif(NOT _d_PACKAGE_PROFILE STREQUAL _d_PROFILE)
-        set(_reason "the package was built for x86-64-${_d_PACKAGE_PROFILE}, this build targets x86-64-${_d_PROFILE}")
+        set(_reason "the package was built for ${_d_PACKAGE_PROFILE}, this build targets ${_d_PROFILE}")
     elseif(NOT _d_PACKAGE_FINGERPRINT)
         set(_reason "the package records no runtime fingerprint")
     elseif(NOT _d_FINGERPRINT OR NOT _d_PACKAGE_FINGERPRINT STREQUAL _d_FINGERPRINT)
@@ -158,14 +159,18 @@ if(_mkw_fingerprint_script)
     if(NOT MKW_RUNTIME_DIR OR NOT IS_DIRECTORY "${MKW_RUNTIME_DIR}")
         message(FATAL_ERROR "Pass -DMKW_RUNTIME_DIR=<runtime directory>")
     endif()
-    if(NOT MKW_X86_CPU_PROFILE)
-        set(MKW_X86_CPU_PROFILE "v3")
+    if(MKW_ARM_CPU)
+        set(_mkw_cpu_profile "${MKW_ARM_CPU}")
+    elseif(MKW_X86_CPU_PROFILE)
+        set(_mkw_cpu_profile "${MKW_X86_CPU_PROFILE}")
+    else()
+        set(_mkw_cpu_profile "v3")
     endif()
     # Same default runtime/CMakeLists.txt forces on every platform before project().
     if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
         set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0")
     endif()
-    mkw_runtime_fingerprint(_mkw_fingerprint "${MKW_RUNTIME_DIR}" "${MKW_CPPWINRT_INCLUDE_DIR}" "${MKW_X86_CPU_PROFILE}")
+    mkw_runtime_fingerprint(_mkw_fingerprint "${MKW_RUNTIME_DIR}" "${MKW_CPPWINRT_INCLUDE_DIR}" "${_mkw_cpu_profile}")
     # message() writes to stderr; the echo child inherits stdout.
     execute_process(COMMAND "${CMAKE_COMMAND}" -E echo "runtime_fingerprint=${_mkw_fingerprint}")
 endif()

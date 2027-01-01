@@ -1,0 +1,18 @@
+# the main.dol of a made-up game for Test-Recompilation.ps1 and test-sdk.sh, as file offset and value.
+# it has one function at 80001000, which loads the boot registers and returns 42.
+000 00000100 text[0] file offset
+048 80001000 text[0] guest address
+090 00000018 text[0] length
+01C 00000118 data[0] file offset
+064 80600000 data[0] guest address
+0AC 00000004 data[0] length
+0D8 80601000 BSS address
+0DC 00000020 BSS length
+0E0 80001000 entry point
+100 3C208070 lis r1,0x8070
+104 3C408060 lis r2,0x8060
+108 3DA08060 lis r13,0x8060
+10C 38600028 li r3,40
+110 38630002 addi r3,r3,2
+114 4E800020 blr
+118 12345678 data[0]

@@ -22,7 +22,7 @@ function(expect_different actual other what)
 endfunction()
 
 # runs a script with the arguments in ARGN. it must fail with a message matching expected, or
-# succeed when that is empty.
+# succeed when that is empty. leaves the output in script_output.
 function(expect_script script expected)
     execute_process(COMMAND "${CMAKE_COMMAND}" "-DMKW_RUNTIME_DIR=${runtime}" ${ARGN} -P "${modules}/${script}"
         RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE output)
@@ -31,6 +31,7 @@ function(expect_script script expected)
     elseif(NOT expected STREQUAL "" AND (result EQUAL 0 OR NOT output MATCHES "${expected}"))
         message(FATAL_ERROR "${script} ${ARGN} did not report '${expected}':\n${output}")
     endif()
+    set(script_output "${output}" PARENT_SCOPE)
 endfunction()
 
 function(write_runtime)
@@ -111,6 +112,40 @@ file(CONFIGURE OUTPUT "${games}/ABC/extra.inc" CONTENT "1,\n2,\n" NEWLINE_STYLE 
 file(SHA256 "${games}/ABC/extra.inc" crlf)
 expect_different("${lf}" "${crlf}" "line ends of the test file")
 expect_changed("other line ends")
+
+# --- cpu levels
+function(expect_runtime_archive packaged wanted fingerprint expected)
+    mkw_runtime_prebuilt_decision(usable reason ARCHIVE lib/libmkw_runtime.a ENABLED TRUE ARCHIVE_EXISTS TRUE
+        PACKAGE_PROFILE "${packaged}" PROFILE "${wanted}" PACKAGE_FINGERPRINT 1234 FINGERPRINT "${fingerprint}")
+    if(expected STREQUAL "" AND NOT usable)
+        message(FATAL_ERROR "a runtime for ${packaged} was refused by ${wanted}: ${reason}")
+    elseif(NOT expected STREQUAL "" AND (usable OR NOT reason MATCHES "${expected}"))
+        message(FATAL_ERROR "a runtime for ${packaged} was not refused by ${wanted} with '${expected}': ${reason}")
+    endif()
+endfunction()
+
+set(seen "")
+foreach(level IN ITEMS v2 v3 apple-m1 armv8-a)
+    expect_runtime_archive(${level} ${level} 1234 "")
+    expect_runtime_archive(${level} native 1234 "tuned for the computer")
+    expect_runtime_archive(${level} ${level} 5678 "runtime sources differ")
+    # the script Prepare-NativePrebuilt.sh starts has to agree with a configured build
+    set(option MKW_ARM_CPU)
+    if(level MATCHES "^v")
+        set(option MKW_X86_CPU_PROFILE)
+    endif()
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 12.0)
+    mkw_runtime_fingerprint(fingerprint "${runtime}" "" ${level})
+    expect_script(RuntimeFingerprint.cmake "" -D${option}=${level})
+    expect_equal("${script_output}" "runtime_fingerprint=${fingerprint}\n" "script for ${level}")
+    if(fingerprint IN_LIST seen)
+        message(FATAL_ERROR "${level} has the fingerprint of another level")
+    endif()
+    list(APPEND seen "${fingerprint}")
+endforeach()
+unset(CMAKE_OSX_DEPLOYMENT_TARGET)
+expect_runtime_archive(v3 v2 1234 "was built for v3, this build targets v2")
+expect_runtime_archive(apple-m1 armv8-a 1234 "was built for apple-m1, this build targets armv8-a")
 
 # --- manifest
 write_runtime()
