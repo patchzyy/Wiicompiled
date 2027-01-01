@@ -32,7 +32,7 @@ public class BaseTranslationModAwarenessTests
 
         var awareness = Awareness(original.Path);
 
-        Assert.True(awareness.CoversCodePul("retro-rewind", candidate.Path, out var reason), reason);
+        Assert.True(awareness.CoversCodePul("retro-rewind", candidate.Path, null, out var reason), reason);
     }
 
     [Fact]
@@ -43,7 +43,7 @@ public class BaseTranslationModAwarenessTests
 
         var awareness = Awareness(original.Path);
 
-        Assert.False(awareness.CoversCodePul("retro-rewind", candidate.Path, out var reason));
+        Assert.False(awareness.CoversCodePul("retro-rewind", candidate.Path, null, out var reason));
         Assert.Contains("80543BB8", reason, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -57,7 +57,44 @@ public class BaseTranslationModAwarenessTests
 
         var awareness = Awareness(original.Path);
 
-        Assert.False(awareness.CoversCodePul("retro-rewind", candidate.Path, out _));
+        Assert.False(awareness.CoversCodePul("retro-rewind", candidate.Path, null, out _));
+    }
+
+    [Fact]
+    public void ReusesTheBaseTranslationOnlyForAPayloadWithTheSameHooks()
+    {
+        using var pul = TemporaryPul(Absolute(KamekCommandId.BranchLink, 0x80005F40));
+        var hooks = new HashSet<uint> { 0x80543BB8 };
+        // The extra hook is outside every translated function, so the translation could not have seen it.
+        var outside = new HashSet<uint> { 0x80543BB8, 0x80700000 };
+        var moved = new HashSet<uint> { 0x80543BBC };
+
+        var withPayload = Awareness(pul.Path, hooks);
+        Assert.Equal([0x80005F40u, 0x80543BB8u], withPayload.Profiles[0].ConsequentialPatchedAddresses);
+        Assert.True(withPayload.CoversCodePul("retro-rewind", pul.Path, hooks, out var reason), reason);
+        Assert.True(withPayload.CoversCodePul("retro-rewind", pul.Path, outside, out reason), reason);
+        Assert.False(withPayload.CoversCodePul("retro-rewind", pul.Path, moved, out reason));
+        Assert.Contains("80543BBC", reason, StringComparison.OrdinalIgnoreCase);
+
+        var withoutPayload = Awareness(pul.Path);
+        Assert.True(withoutPayload.CoversCodePul("retro-rewind", pul.Path, null, out reason), reason);
+        Assert.False(withoutPayload.CoversCodePul("retro-rewind", pul.Path, hooks, out _));
+    }
+
+    [Fact]
+    public void RecordsFromBeforeThePayloadCountedAreNotUsable()
+    {
+        using var pul = TemporaryPul(Absolute(KamekCommandId.BranchLink, 0x80005F40));
+        using var record = new TemporaryFile();
+        BaseTranslationModAwarenessFile.WriteIfChangedAtomic(record.Path, Awareness(pul.Path));
+        Assert.NotNull(BaseTranslationModAwarenessFile.TryRead(record.Path));
+
+        var current = $"\"formatVersion\":{BaseTranslationModAwareness.CurrentFormatVersion}";
+        var text = File.ReadAllText(record.Path);
+        Assert.Contains(current, text, StringComparison.Ordinal);
+        File.WriteAllText(record.Path, text.Replace(current, "\"formatVersion\":1", StringComparison.Ordinal));
+
+        Assert.Null(BaseTranslationModAwarenessFile.TryRead(record.Path));
     }
 
     [Fact]
@@ -66,7 +103,7 @@ public class BaseTranslationModAwarenessTests
         using var original = TemporaryPul(Absolute(KamekCommandId.BranchLink, 0x80005F40));
         var awareness = Awareness(original.Path);
 
-        Assert.False(awareness.CoversCodePul("some-other-mod", original.Path, out var reason));
+        Assert.False(awareness.CoversCodePul("some-other-mod", original.Path, null, out var reason));
         Assert.Contains("retro-rewind", reason, StringComparison.Ordinal);
     }
 
@@ -84,7 +121,7 @@ public class BaseTranslationModAwarenessTests
             ],
             FunctionEnds);
 
-        Assert.False(awareness.CoversCodePul("retro-rewind", first.Path, out var reason));
+        Assert.False(awareness.CoversCodePul("retro-rewind", first.Path, null, out var reason));
         Assert.Contains("2 mod profile", reason, StringComparison.Ordinal);
     }
 
@@ -104,7 +141,7 @@ public class BaseTranslationModAwarenessTests
             Assert.Equal(4, round.TranslatedFunctionRanges.Count);
             // Only the patch inside a translated function is recorded as consequential.
             Assert.Equal([0x80005F40u], round.Profiles[0].ConsequentialPatchedAddresses);
-            Assert.True(round.CoversCodePul("retro-rewind", original.Path, out var reason), reason);
+            Assert.True(round.CoversCodePul("retro-rewind", original.Path, null, out var reason), reason);
         }
         finally
         {
@@ -112,10 +149,11 @@ public class BaseTranslationModAwarenessTests
         }
     }
 
-    private static BaseTranslationModAwareness Awareness(string codePulPath) =>
+    private static BaseTranslationModAwareness Awareness(
+        string codePulPath, IReadOnlySet<uint>? retroWfcPatchedAddresses = null) =>
         BaseTranslationModAwareness.Create(null, FunctionEnds.Count,
             [("retro-rewind", "P", new string('a', 64),
-                BaseTranslationModAwareness.PatchedAddresses(codePulPath, "P"))],
+                BaseTranslationModAwareness.PatchedAddresses(codePulPath, "P", retroWfcPatchedAddresses))],
             FunctionEnds);
 
     private static TemporaryFile TemporaryPul(params byte[][] commands)
@@ -125,7 +163,7 @@ public class BaseTranslationModAwarenessTests
         return file;
     }
 
-    private static byte[] BuildChunk(byte[] code, byte[][] commands)
+    internal static byte[] BuildChunk(byte[] code, byte[][] commands)
     {
         var chunkSize = KamekChunk.HeaderSize + code.Length + commands.Sum(command => command.Length);
         var data = new byte[chunkSize];
@@ -144,7 +182,7 @@ public class BaseTranslationModAwarenessTests
         return data;
     }
 
-    private static byte[] Absolute(KamekCommandId id, uint address)
+    internal static byte[] Absolute(KamekCommandId id, uint address)
     {
         var data = new byte[12];
         BinaryPrimitives.WriteUInt32BigEndian(data.AsSpan(0), ((uint)(byte)id << 24) | 0x00FFFFFEu);

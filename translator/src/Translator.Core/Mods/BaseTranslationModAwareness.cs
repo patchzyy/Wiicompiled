@@ -7,7 +7,8 @@ namespace Translator.Core.Mods;
 /// <summary>
 /// A base translation only really depends on the Kamek patch addresses that land inside a translated
 /// function. This record stores those ranges plus which patched addresses fell inside them, so reuse
-/// can key on that instead of retranslating on every Code.pul digest change.
+/// can key on that instead of retranslating on every Code.pul digest change. A mod that also loads the
+/// Retro WFC payload is patched by both, so its hooks count exactly like the Code.pul's.
 /// </summary>
 public sealed record BaseTranslationModAwareness(
     string Format,
@@ -33,7 +34,8 @@ public sealed record BaseTranslationModAwareness(
     IReadOnlyList<uint> TranslatedFunctionRanges)
 {
     public const string CurrentFormat = "mkw-base-translation-mod-awareness";
-    public const int CurrentFormatVersion = 1;
+    // v2: the patched addresses include the Retro WFC payload's hooks
+    public const int CurrentFormatVersion = 2;
 
     /// <summary>The file name this record is always written under, beside the output metadata.</summary>
     public const string FileName = "base_translation_mod_awareness.json";
@@ -62,9 +64,11 @@ public sealed record BaseTranslationModAwareness(
     }
 
     /// <summary>Whether a base translation carrying this record may be reused for
-    /// <paramref name="codePulPath"/> under <paramref name="profileName"/>. Everything unexpected
+    /// <paramref name="codePulPath"/> plus the payload hooks in <paramref name="retroWfcPatchedAddresses"/>
+    /// (null without a payload) under <paramref name="profileName"/>. Everything unexpected
     /// answers false with a reason, since a wrong "yes" silently mis-translates the product.</summary>
-    public bool CoversCodePul(string profileName, string codePulPath, out string reason)
+    public bool CoversCodePul(
+        string profileName, string codePulPath, IReadOnlySet<uint>? retroWfcPatchedAddresses, out string reason)
     {
         reason = string.Empty;
         if (Profiles.Count != 1)
@@ -87,7 +91,8 @@ public sealed record BaseTranslationModAwareness(
         IReadOnlyList<uint> candidate;
         try
         {
-            candidate = Consequential(PatchedAddresses(codePulPath, recorded.Region), TranslatedFunctionRanges);
+            candidate = Consequential(PatchedAddresses(codePulPath, recorded.Region, retroWfcPatchedAddresses),
+                TranslatedFunctionRanges);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException)
         {
@@ -97,21 +102,25 @@ public sealed record BaseTranslationModAwareness(
 
         if (candidate.Count != recorded.ConsequentialPatchedAddresses.Count)
         {
-            reason = $"it patches {candidate.Count} translated function address(es), " +
+            reason = $"the mod patches {candidate.Count} translated function address(es), " +
                 $"against the {recorded.ConsequentialPatchedAddresses.Count} this translation was built around";
             return false;
         }
         for (var i = 0; i < candidate.Count; i++)
         {
             if (candidate[i] == recorded.ConsequentialPatchedAddresses[i]) continue;
-            reason = $"it moves a patch onto translated function address 0x{candidate[i]:X8}";
+            reason = $"the mod moves a patch onto translated function address 0x{candidate[i]:X8}";
             return false;
         }
         return true;
     }
 
-    /// <summary>The absolute Kamek command addresses one Code.pul applies in one region.</summary>
-    public static IReadOnlySet<uint> PatchedAddresses(string codePulPath, string region)
+    /// <summary>
+    /// The absolute Kamek command addresses one Code.pul applies in one region, joined with the
+    /// addresses the Retro WFC payload patches when the mod loads one.
+    /// </summary>
+    public static IReadOnlySet<uint> PatchedAddresses(
+        string codePulPath, string region, IReadOnlySet<uint>? retroWfcPatchedAddresses = null)
     {
         var chunk = KamekPulFile.Load(codePulPath).SelectRegion(region);
         var patched = new HashSet<uint>();
@@ -119,6 +128,7 @@ public sealed record BaseTranslationModAwareness(
         {
             if (command.AddressIsAbsolute) patched.Add(command.Address);
         }
+        if (retroWfcPatchedAddresses is not null) patched.UnionWith(retroWfcPatchedAddresses);
         return patched;
     }
 

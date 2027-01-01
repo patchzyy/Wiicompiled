@@ -103,11 +103,13 @@ public sealed record TranslationQualityMetadata(
 /// <summary>
 /// Records that the base translation knows one mod profile's patch set (leaf-inlining blocks and
 /// residency fences at every address the mod can win). A mod translation must refuse a base tree
-/// whose awareness doesn't cover its own Code.pul, or it silently bakes in vanilla code paths.
+/// whose awareness doesn't cover its own Code.pul and payload, or it silently bakes in vanilla code paths.
 /// </summary>
 public sealed record BaseTranslationModPatchAwareness(
     string Profile,
-    string CodePulSha256);
+    string CodePulSha256,
+    /// <summary>Null without a payload, and in older metadata, whose base never knew one.</summary>
+    string? RetroWfcPayloadSha256 = null);
 
 public sealed record BaseTranslationFunctionMetadata(
     string RelativePath,
