@@ -1,6 +1,9 @@
 # the rules of runtime/src/games and the fingerprints and archives that depend on them, tried on a
 # made-up runtime in TEST_DIR.
 cmake_minimum_required(VERSION 3.25)
+if(NOT TEST_DIR)
+    message(FATAL_ERROR "Pass -DTEST_DIR=<new folder>")
+endif()
 set(modules "${CMAKE_CURRENT_LIST_DIR}/../cmake")
 include("${modules}/NativePrebuiltGames.cmake")
 
