@@ -285,8 +285,7 @@ internal static class ToolkitFingerprint
                 continue;
             // User-owned inputs staged into the workspace's build caches (a profile's Code.pul under
             // PulsarPacks) are not release content, exactly as for the whole-project identity:
-            // LocalBuild.ps1 decides their effect itself through the base translation's
-            // modPatchAwareness stamp and check-base-mod-awareness.
+            // LocalBuild.ps1 decides their effect itself through check-base-mod-awareness.
             if (IsWorkspaceCacheContent(relative)) continue;
             if (!IsPayloadContent(relative) || !hashes.TryGetValue(relative, out var hash)) return null;
             subset[relative] = hash;

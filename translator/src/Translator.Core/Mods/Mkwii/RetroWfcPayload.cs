@@ -42,6 +42,34 @@ public static class RetroWfcPayload
     private const uint SupportedStaticConsumerFormat = 1;
 
     private sealed record PendingBranchBack(int RecordIndex, uint PayloadOffset, uint DestinationAddress);
+    private readonly record struct PatchRecord(int Index, byte Type, uint Address, uint Arg0, uint Arg1);
+
+    /// <summary>
+    /// Every base instruction word the payload's active patches write. Needs no base manifest, so the
+    /// base translation itself can ask before one exists.
+    /// </summary>
+    public static IReadOnlySet<uint> PatchedAddresses(byte[] payloadImage, string baseGameId)
+    {
+        ArgumentNullException.ThrowIfNull(payloadImage);
+        ArgumentNullException.ThrowIfNull(baseGameId);
+
+        ReadHeader(payloadImage, baseGameId);
+        var patched = new HashSet<uint>();
+        foreach (var patch in ReadPatchRecords(payloadImage))
+        {
+            if (patch.Type == 0)
+            {
+                RequireRange(payloadImage, patch.Arg0, patch.Arg1, $"patch #{patch.Index} source bytes");
+            }
+            var end = (ulong)patch.Address + PatchSize(patch);
+            // byte patches can start inside an instruction, so count whole words
+            for (ulong word = patch.Address & ~3u; word < end; word += 4)
+            {
+                patched.Add((uint)word);
+            }
+        }
+        return patched;
+    }
 
     public static RetroWfcPayloadLoadResult Parse(
         byte[] payloadImage,
@@ -53,47 +81,17 @@ public static class RetroWfcPayload
         ArgumentNullException.ThrowIfNull(payloadImage);
         ArgumentNullException.ThrowIfNull(baseManifest);
 
-        RequireRange(payloadImage, 0, HeaderInfoOffset + InfoSizeV3, "payload header");
-        if (!payloadImage.AsSpan(0, 12).SequenceEqual("WWFC/Payload"u8))
-        {
-            throw new InvalidDataException("Retro WFC payload has an invalid magic value.");
-        }
-
-        var totalSize = ReadU32(payloadImage, 0x0C);
-        if (totalSize != payloadImage.Length)
-        {
-            throw new InvalidDataException(
-                $"Retro WFC payload header size 0x{totalSize:X} does not match the supplied image size 0x{payloadImage.Length:X}.");
-        }
-
-        var formatVersion = ReadInfo(payloadImage, 0x00);
-        var compatibleVersion = ReadInfo(payloadImage, 0x04);
-        if (formatVersion < SupportedPayloadFormat || compatibleVersion > SupportedPayloadFormat)
-        {
-            throw new InvalidDataException(
-                $"Retro WFC payload format {formatVersion} (compatible with {compatibleVersion}) cannot be read by format {SupportedPayloadFormat}.");
-        }
-
-        var game = Encoding.ASCII.GetString(payloadImage, HeaderInfoOffset + 0x08, 0x0C).TrimEnd('\0');
-        ValidateGame(game, baseManifest.GameId);
-        for (var offset = HeaderInfoOffset + 0x3C; offset < HeaderInfoOffset + 0x50; offset += 4)
-        {
-            if (ReadU32(payloadImage, offset) != 0)
-            {
-                throw new InvalidDataException($"Retro WFC payload reserved info word at 0x{offset:X} must be zero.");
-            }
-        }
+        var (formatVersion, game) = ReadHeader(payloadImage, baseManifest.GameId);
 
         var gotStart = ReadInfo(payloadImage, 0x18);
         var gotEnd = ReadInfo(payloadImage, 0x1C);
         var fixupStart = ReadInfo(payloadImage, 0x20);
         var fixupEnd = ReadInfo(payloadImage, 0x24);
-        var patchStart = ReadInfo(payloadImage, 0x28);
         var patchEnd = ReadInfo(payloadImage, 0x2C);
         var staticInfoOffset = ReadInfo(payloadImage, 0x70);
         ValidateAlignedRange(payloadImage, gotStart, gotEnd, 4, "GOT");
         ValidateAlignedRange(payloadImage, fixupStart, fixupEnd, 4, "fixup table");
-        ValidateAlignedRange(payloadImage, patchStart, patchEnd, PatchRecordSize, "patch list");
+        var patchRecords = ReadPatchRecords(payloadImage);
 
         RequireRange(payloadImage, staticInfoOffset, 0x10, "static-consumer descriptor");
         var staticInfoVersion = ReadU32(payloadImage, staticInfoOffset);
@@ -116,21 +114,9 @@ public static class RetroWfcPayload
         var semanticTargets = new Dictionary<string, RetroWfcSemanticActionTarget>(StringComparer.Ordinal);
         var contractRecords = new List<Dictionary<string, object?>>();
         var pendingBranchBacks = new List<PendingBranchBack>();
-        var recordCount = checked((int)((patchEnd - patchStart) / PatchRecordSize));
 
-        for (var index = 0; index < recordCount; index++)
+        foreach (var (index, type, address, arg0, arg1) in patchRecords)
         {
-            var offset = checked((int)patchStart + index * PatchRecordSize);
-            var level = payloadImage[offset];
-            var type = payloadImage[offset + 1];
-            var address = ReadU32(payloadImage, offset + 4);
-            var arg0 = ReadU32(payloadImage, offset + 8);
-            var arg1 = ReadU32(payloadImage, offset + 12);
-            if ((level & 0x10) != 0 || address == 0)
-            {
-                continue;
-            }
-
             switch (type)
             {
                 case 0:
@@ -172,7 +158,7 @@ public static class RetroWfcPayload
                         executableEnd);
                     break;
                 default:
-                    throw new InvalidDataException($"Retro WFC patch #{index} has unsupported type {type}.");
+                    throw UnsupportedPatchType(index, type);
             }
         }
 
@@ -225,6 +211,81 @@ public static class RetroWfcPayload
             callbacks);
         return new RetroWfcPayloadLoadResult(summary, relocatedImage, loweringPlan);
     }
+
+    private static (uint FormatVersion, string Game) ReadHeader(byte[] payloadImage, string baseGameId)
+    {
+        RequireRange(payloadImage, 0, HeaderInfoOffset + InfoSizeV3, "payload header");
+        if (!payloadImage.AsSpan(0, 12).SequenceEqual("WWFC/Payload"u8))
+        {
+            throw new InvalidDataException("Retro WFC payload has an invalid magic value.");
+        }
+
+        var totalSize = ReadU32(payloadImage, 0x0C);
+        if (totalSize != payloadImage.Length)
+        {
+            throw new InvalidDataException(
+                $"Retro WFC payload header size 0x{totalSize:X} does not match the supplied image size 0x{payloadImage.Length:X}.");
+        }
+
+        var formatVersion = ReadInfo(payloadImage, 0x00);
+        var compatibleVersion = ReadInfo(payloadImage, 0x04);
+        if (formatVersion < SupportedPayloadFormat || compatibleVersion > SupportedPayloadFormat)
+        {
+            throw new InvalidDataException(
+                $"Retro WFC payload format {formatVersion} (compatible with {compatibleVersion}) cannot be read by format {SupportedPayloadFormat}.");
+        }
+
+        var game = Encoding.ASCII.GetString(payloadImage, HeaderInfoOffset + 0x08, 0x0C).TrimEnd('\0');
+        ValidateGame(game, baseGameId);
+        for (var offset = HeaderInfoOffset + 0x3C; offset < HeaderInfoOffset + 0x50; offset += 4)
+        {
+            if (ReadU32(payloadImage, offset) != 0)
+            {
+                throw new InvalidDataException($"Retro WFC payload reserved info word at 0x{offset:X} must be zero.");
+            }
+        }
+        return (formatVersion, game);
+    }
+
+    /// <summary>The patch list without the records the payload itself would skip.</summary>
+    private static IReadOnlyList<PatchRecord> ReadPatchRecords(byte[] payloadImage)
+    {
+        var patchStart = ReadInfo(payloadImage, 0x28);
+        var patchEnd = ReadInfo(payloadImage, 0x2C);
+        ValidateAlignedRange(payloadImage, patchStart, patchEnd, PatchRecordSize, "patch list");
+
+        var records = new List<PatchRecord>();
+        var recordCount = checked((int)((patchEnd - patchStart) / PatchRecordSize));
+        for (var index = 0; index < recordCount; index++)
+        {
+            var offset = checked((int)patchStart + index * PatchRecordSize);
+            var level = payloadImage[offset];
+            var address = ReadU32(payloadImage, offset + 4);
+            if ((level & 0x10) != 0 || address == 0)
+            {
+                continue;
+            }
+            records.Add(new PatchRecord(
+                index,
+                payloadImage[offset + 1],
+                address,
+                ReadU32(payloadImage, offset + 8),
+                ReadU32(payloadImage, offset + 12)));
+        }
+        return records;
+    }
+
+    /// <summary>How many bytes of the base game one patch overwrites.</summary>
+    private static uint PatchSize(PatchRecord patch) => patch.Type switch
+    {
+        0 => patch.Arg1,
+        1 or 2 or 3 or 6 => 4,
+        4 or 5 => 16,
+        _ => throw UnsupportedPatchType(patch.Index, patch.Type),
+    };
+
+    private static InvalidDataException UnsupportedPatchType(int index, byte type) =>
+        new($"Retro WFC patch #{index} has unsupported type {type}.");
 
     private static void AddStaticBytePatch(
         byte[] payloadImage,
