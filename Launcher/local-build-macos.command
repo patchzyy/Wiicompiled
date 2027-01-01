@@ -170,6 +170,13 @@ if (( builds_retro )); then
         cp -f "$retro_root/Binaries/Code.pul" "$stage/Code.pul"
     fi
 fi
+# The payload patches base functions too, so every step that weighs the mod's patches gets it.
+retro_wfc_args=()
+if (( builds_retro && ! skip_retro_wfc )); then
+    payload_file=$(mkw_retro_wfc_payload_file "$project") || fail "$project pins no Retro-WFC payload"
+    assert_file "$retro_wfc/$payload_file" 'Offline Retro-WFC payload'
+    retro_wfc_args=(--retro-wfc-payload "$retro_wfc/$payload_file")
+fi
 
 translation_provenance="$generated/translation-provenance.json"
 translation_fingerprint=$(mkw_translation_identity "$workspace" "${translator_bin:-$(dirname "${translator_dll:-}")}" "$script_dir/local-build-macos.command")
@@ -178,10 +185,8 @@ if [[ "$(mkw_read_identity "$translation_provenance" TranslationFingerprint)" ==
     reuse_base=1
 fi
 if (( reuse_base && builds_retro )); then
-    # A base tree that never saw this Code.pul would bake vanilla code into the modded product.
-    pul_sha=$(mkw_sha256 "$retro_root/Binaries/Code.pul")
-    if ! grep -q "\"codePulSha256\":\"$pul_sha\"" "$metadata" && \
-       ! translator check-base-mod-awareness --project "$project" --profile retro-rewind --translation-output-metadata "$metadata" --code-pul "$retro_root/Binaries/Code.pul"; then
+    # A base tree that never saw this Code.pul and payload would bake vanilla code into the modded product.
+    if ! translator check-base-mod-awareness --project "$project" --profile retro-rewind --translation-output-metadata "$metadata" --code-pul "$retro_root/Binaries/Code.pul" ${retro_wfc_args[@]+"${retro_wfc_args[@]}"}; then
         reuse_base=0
     fi
 fi
@@ -192,7 +197,7 @@ if (( reuse_base )); then
     step reuse-base-translation 'Reusing the completed base translation'
 else
     rm -f "$translation_provenance" "$step_provenance/emit-build-shards.json"; mkdir -p "$functions" "$manifest_dir"
-    args=(translate-recursive "$entry_point" --project "$project" --outdir "$functions" --output-metadata "$metadata" --production-source-bundle "$generated/base_translation_sources.bin" --no-function-files --prune-stale --threads "$translator_threads")
+    args=(translate-recursive "$entry_point" --project "$project" --outdir "$functions" --output-metadata "$metadata" --production-source-bundle "$generated/base_translation_sources.bin" --no-function-files --prune-stale --threads "$translator_threads" ${retro_wfc_args[@]+"${retro_wfc_args[@]}"})
     if (( fuse_build_shards )); then args+=(--emit-build-shards "$shards" --native-source-dir "$workspace/runtime/src"); fi
     step translate-base 'Translating the user-owned base game'
     translator "${args[@]}"
@@ -203,7 +208,7 @@ fi
 mkdir -p "$step_provenance"
 if (( builds_retro )); then
     mod_out="$workspace/build/mods/retro_rewind_full_cpp"; args=(translate-mod --project "$project" --profile retro-rewind --base-manifest "$manifest" --base-translation-output-metadata "$metadata" --code-pul "$retro_root/Binaries/Code.pul" --mod-root "$retro_root" --mod-name 'Retro Rewind' --region "$region" --out "$mod_out" --prefer-cached-inputs --emit-cpp --threads "$translator_threads" --provenance-file "$step_provenance/translate-mod.json")
-    if (( skip_retro_wfc )); then args+=(--skip-retro-wfc); else payload_file=$(mkw_retro_wfc_payload_file "$project") || fail "$project pins no Retro-WFC payload"; offline_payload="$retro_wfc/$payload_file"; assert_file "$offline_payload" 'Offline Retro-WFC payload'; args+=(--retro-wfc-payload "$offline_payload"); fi
+    if (( skip_retro_wfc )); then args+=(--skip-retro-wfc); else args+=("${retro_wfc_args[@]}"); fi
     step translate-mod 'Translating Retro Rewind'; translator "${args[@]}"
 fi
 step generate-data-init 'Generating local game data initialization'; translator generate-data-init --project "$project" --provenance-file "$step_provenance/generate-data-init.json"

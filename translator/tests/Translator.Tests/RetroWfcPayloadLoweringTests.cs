@@ -55,6 +55,42 @@ public class RetroWfcPayloadLoweringTests
     }
 
     [Theory]
+    // type, address, size, then the instruction words it covers
+    [InlineData(0, 0x80001004u, 4u, new[] { 0x80001004u })]
+    [InlineData(0, 0x80001004u, 12u, new[] { 0x80001004u, 0x80001008u, 0x8000100Cu })]
+    [InlineData(0, 0x80001006u, 2u, new[] { 0x80001004u })]
+    [InlineData(0, 0x80001006u, 4u, new[] { 0x80001004u, 0x80001008u })]
+    [InlineData(1, 0x80001004u, 0u, new[] { 0x80001004u })]
+    [InlineData(2, 0x80001004u, 0u, new[] { 0x80001004u })]
+    [InlineData(3, 0x80001004u, 0u, new[] { 0x80001004u })]
+    [InlineData(4, 0x80001004u, 12u, new[] { 0x80001004u, 0x80001008u, 0x8000100Cu, 0x80001010u })]
+    [InlineData(5, 0x80001004u, 12u, new[] { 0x80001004u, 0x80001008u, 0x8000100Cu, 0x80001010u })]
+    [InlineData(6, 0x80001004u, 0u, new[] { 0x80001004u })]
+    public void PatchedAddressesCoverEveryWordAPatchWrites(int type, uint address, uint arg1, uint[] expected)
+    {
+        var payload = BuildSharedPayloadFixture();
+        SetFirstPatch(payload, (byte)type, address, arg1);
+
+        var patched = RetroWfcPayload.PatchedAddresses(payload, "RMCP01");
+
+        // The fixture's second record is a pointer write.
+        Assert.Equal(expected.Append(0x80002000u), patched.Order());
+        Assert.Throws<InvalidDataException>(() => RetroWfcPayload.PatchedAddresses(payload, "RMCE01"));
+    }
+
+    [Theory]
+    [InlineData(0x10, 0x80001004u)]
+    [InlineData(0, 0u)]
+    public void PatchedAddressesLeaveOutSkippedRecords(int level, uint address)
+    {
+        var payload = BuildSharedPayloadFixture();
+        SetFirstPatch(payload, 3, address, 0);
+        payload[0x1BC] = (byte)level;
+
+        Assert.Equal(0x80002000u, Assert.Single(RetroWfcPayload.PatchedAddresses(payload, "RMCP01")));
+    }
+
+    [Theory]
     [InlineData("RMCP01", "P", "RMCPD00")]
     [InlineData("RMCE01", "E", "RMCED00")]
     [InlineData("RMCJ01", "J", "RMCJD00")]
@@ -89,6 +125,14 @@ public class RetroWfcPayloadLoweringTests
         Assert.All(result.LoweringPlan.ExecutableHooks, hook => Assert.NotNull(hook.TargetAddress));
         Assert.All(result.LoweringPlan.StaticPointers, pointer => Assert.NotNull(pointer.TargetAddress));
         Assert.NotEmpty(result.Summary.InitializationCallbacks);
+
+        // The base translation reads the patch list on its own, so it has to see what lowering sees.
+        var lowered = result.LoweringPlan.StaticBytePatches
+            .SelectMany(patch => Enumerable.Range(0, patch.Size).Select(offset => (patch.Address + (uint)offset) & ~3u))
+            .Concat(result.LoweringPlan.ExecutableHooks
+                .SelectMany(hook => Enumerable.Range(0, hook.InstructionCount).Select(word => hook.Address + (uint)word * 4)))
+            .Concat(result.LoweringPlan.StaticPointers.Select(pointer => pointer.Address));
+        Assert.Equal(lowered.Distinct().Order(), RetroWfcPayload.PatchedAddresses(payload, gameId).Order());
     }
 
     private static BaseManifest TestManifest() =>
@@ -153,7 +197,14 @@ public class RetroWfcPayloadLoweringTests
             ],
             "ranges.json");
 
-    private static byte[] BuildSharedPayloadFixture()
+    internal static void SetFirstPatch(byte[] payload, byte type, uint address, uint arg1)
+    {
+        payload[0x1BC + 1] = type;
+        WriteU32(payload, 0x1BC + 4, address);
+        WriteU32(payload, 0x1BC + 12, arg1);
+    }
+
+    internal static byte[] BuildSharedPayloadFixture()
     {
         var payload = new byte[0x240];
         Encoding.ASCII.GetBytes("WWFC/Payload").CopyTo(payload, 0);
@@ -195,6 +246,6 @@ public class RetroWfcPayloadLoweringTests
     private static uint ReadU32(byte[] image, int offset) =>
         BinaryPrimitives.ReadUInt32BigEndian(image.AsSpan(offset, 4));
 
-    private static void WriteU32(byte[] image, int offset, uint value) =>
+    internal static void WriteU32(byte[] image, int offset, uint value) =>
         BinaryPrimitives.WriteUInt32BigEndian(image.AsSpan(offset, 4), value);
 }
