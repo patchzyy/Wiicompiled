@@ -23,7 +23,6 @@ struct PendingRead {
     uint32_t callback;
     int32_t result;
     bool file = false;
-    uint32_t executingBlock = 0;
     bool answered = false;
     // when the drive answers
     std::chrono::steady_clock::time_point due{};

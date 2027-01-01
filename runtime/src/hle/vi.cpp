@@ -1,7 +1,4 @@
 #include "hle_stubs.h"
-#include "game_hooks.h"
-#include "gx/gx_interrupts.h"
-#include "os/guest_interrupt_scope.h"
 #include "os/os_interrupt.h"
 #include "game_info.h"
 #include "sc_settings.h"
@@ -283,11 +280,8 @@ struct RetraceState {
     bool isBlack = false;
 };
 
-thread_local RetraceState* s_pendingSwap = nullptr;
-
 void LatchRetrace(CpuContext* ctx, Clock::time_point retraceStamp, RetraceState& state) {
-    // a swap polled inside the post callback can also latch a retrace. exchange
-    // inputs once here, before either callback and without holding the vi lock.
+    // exchange inputs once here, before either callback and without holding the vi lock.
     if (Netplay::Active()) {
         const auto due = std::max(retraceStamp, Clock::now());
         {
@@ -381,10 +375,6 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
             // Guard: only invoke callback if sSystem is initialized
             // EGG's callback dereferences sSystem which must be non-null
             if (!IsGuestSymbolKnown(kEggSSystemAddr) || Memory::Read32(kEggSSystemAddr) != 0) {
-                struct PostScope {
-                    ~PostScope() { s_pendingSwap = nullptr; }
-                } post;
-                if (g_gameHooks.pollSwapDuringPostRetrace) s_pendingSwap = &state;
                 InvokeViInterrupt(*ctx, retraceValue, [postCb](CpuContext* cpu) { InvokeIndirectCpu(postCb, cpu); });
             }
         }
@@ -465,27 +455,7 @@ bool VI_HLE_IsAdvancingRetrace() {
 // Advance every retrace whose interval has already elapsed. Safe to call from
 // busy loops (GX drawing, the scheduler's idle spin) to keep VBlank ticking.
 void VI_HLE_PollRetrace(CpuContext* ctx) {
-    if (!OS_HLE_InterruptsEnabled()) return;
-    if (VI_HLE_IsAdvancingRetrace()) {
-        if (!s_pendingSwap || !ctx) return;
-        // the outer callback owns presentation and the wakeup, even if a swap falls due inside it
-        auto* pending = s_pendingSwap;
-        s_pendingSwap = nullptr;
-        {
-            GuestInterruptScope scope;
-            GxInterrupts::Process(ctx);
-        }
-        Clock::time_point due;
-        bool ready;
-        {
-            std::lock_guard lock(g_viMutex);
-            due = g_vi.lastRetrace + g_vi.retraceInterval;
-            ready = g_vi.RetraceDue(Clock::now());
-        }
-        if (ready) LatchRetrace(ctx, due, *pending);
-        s_pendingSwap = pending;
-        return;
-    }
+    if (VI_HLE_IsAdvancingRetrace() || !OS_HLE_InterruptsEnabled()) return;
     // Idle time: begin a deferred frame as soon as the worker has finished the last one, so the
     // worker's half of the begin overlaps the wait instead of the next draw.
     BeginDeferredAuroraFrameIfCaughtUp();
