@@ -2,12 +2,14 @@ using System.Buffers.Binary;
 using System.Text;
 using Translator.Cli.Configuration;
 using Translator.Core;
+using Translator.Core.CodeGen;
 using Translator.Core.IO;
 using Translator.Core.Loading;
 using Translator.Core.NewGame;
 using Translator.Core.Parsing.Dol;
 using Translator.Core.Parsing.Rel;
 using YamlDotNet.Serialization;
+using YamlDotNet.Serialization.NamingConventions;
 
 internal static class NewGameCommand
 {
@@ -18,13 +20,15 @@ internal static class NewGameCommand
     {
         try
         {
+            var refresh = args[0] == "new-game" && args.Contains("--refresh");
+            if (refresh) args = args.Where(static arg => arg != "--refresh").ToArray();
             switch (args)
             {
                 case ["new-game", var disc]:
-                    Create(disc, null);
+                    Create(disc, null, refresh);
                     break;
                 case ["new-game", var folder, "--name", var name]:
-                    Create(folder, name);
+                    Create(folder, name, refresh);
                     break;
                 case ["make-signatures", "--project", var project]:
                     MakeSignatures(TranslationProjectConfig.Load(project));
@@ -200,7 +204,7 @@ internal static class NewGameCommand
         return false;
     }
 
-    private static void Create(string folder, string? name)
+    private static void Create(string folder, string? name, bool refresh)
     {
         var root = TrackedFs.GetCurrentDirectory();
         var catalog = Catalog(root);
@@ -224,8 +228,8 @@ internal static class NewGameCommand
         foreach (var folderName in programs.Select(program => $"{name}-{program.Stem}").Prepend(name))
         {
             var project = Path.Combine(root, "projects", folderName);
-            if (TrackedFs.DirectoryExists(project))
-                throw new IOException($"Project folder already exists: {project}. Choose another --name.");
+            if (!refresh && TrackedFs.DirectoryExists(project))
+                throw new IOException($"Project folder already exists: {project}. Choose another --name, or update it with --refresh.");
         }
 
         CreateProject(root, disc, id, title, name, main, programs);
@@ -396,7 +400,13 @@ internal static class NewGameCommand
         }
         RemoveCopies();
 
-        IReadOnlyList<RelImage> Link() => RsoLinker.Link(dol, modules.Values.Select(module => (module.File, (uint?)null)),
+        var dolHash = ChecksumUtilities.Sha256HexOfFile(dolPath);
+        var version = GameVersionFiles.Find(root, id, dolHash, relFiles, rsoFiles, selFiles);
+        uint? FixedAddress(string path) => version is not null && version.Addresses.TryGetValue(path, out var address) ? address : null;
+        IReadOnlyList<RelImage> Link() => RsoLinker.Link(dol, modules.Values.Select(module =>
+                FixedAddress(module.Path) is { } address
+                    ? (RelFile.Parse(module.Path, relFiles[module.Path]), address)
+                    : (module.File, (uint?)null)),
             rsoFiles.Select(module => ProjectInputs.Decode(module.Key, module.Value)),
             selFiles.Select(module => ProjectInputs.Decode(module.Key, module.Value)));
 
@@ -420,7 +430,7 @@ internal static class NewGameCommand
         var manifest = new Dictionary<string, object>
         {
             ["game_id"] = id,
-            ["dol_sha256"] = ChecksumUtilities.Sha256HexOfFile(dolPath)
+            ["dol_sha256"] = dolHash
         };
         void AddInputs(string field, Dictionary<string, byte[]> inputs)
         {
@@ -428,15 +438,29 @@ internal static class NewGameCommand
             manifest[field] = inputs.Select(module => new
             {
                 path = DiscPath(module.Key),
-                sha256 = ChecksumUtilities.Sha256Hex(module.Value)
+                sha256 = ChecksumUtilities.Sha256Hex(module.Value),
+                address = FixedAddress(module.Key) is { } address ? $"0x{address:X8}" : null
             }).ToArray();
         }
         AddInputs("rels", relFiles);
         AddInputs("rsos", rsoFiles);
         AddInputs("sels", selFiles);
-        var yaml = $"# {title}\n" + new SerializerBuilder().WithQuotingNecessaryStrings().Build().Serialize(manifest);
+        if (version?.Profiles is { } profiles) manifest["profiles"] = profiles;
+        var yaml = $"# {title}\n" + new SerializerBuilder().WithQuotingNecessaryStrings()
+            .WithNamingConvention(UnderscoredNamingConvention.Instance)
+            .ConfigureDefaultValuesHandling(DefaultValuesHandling.OmitNull).Build().Serialize(manifest);
         var lines = SdkMatcher.CreateMap(dol, SdkSignature.Read(Catalog(root)), rels).ToArray();
+        if (version is not null)
+            lines = MapFixes.Apply(lines, version.Fixes,
+                rels.Where(rel => version.Addresses.Values.Contains(rel.BaseAddress)).Select(rel => rel.Range).ToArray(), Console.Out);
         var map = FunctionMap.Parse(lines, project);
+        if (version is not null)
+        {
+            var sources = Path.Combine(root, "runtime", "src");
+            RuntimeConfigGenerator.CheckGuestSymbols(
+                RuntimeNativeIndexBuilder.Build(sources, id).WithNativeCallCatalog(sources), map);
+            Console.WriteLine($"Using {version.Name} from games/{id[..3]}.");
+        }
         var runtime = RuntimeNames(root).Shared;
         var outputs = relFiles.Keys.Concat(rsoFiles.Keys).Concat(selFiles.Keys).Append("main.dol")
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -445,22 +469,23 @@ internal static class NewGameCommand
                 if (outputs.Contains(parent))
                     throw new InvalidDataException($"Asset path conflict: {parent} is also a file.");
 
+        // a refresh only touches what changed, so the next translate and build can reuse the rest
+        var verb = TrackedFs.DirectoryExists(project) ? "Refreshed" : "Created";
         var assets = Path.Combine(project, "Assets");
-        TrackedFs.CreateDirectory(assets);
-        TrackedFs.Copy(dolPath, Path.Combine(assets, "main.dol"), overwrite: false);
+        if (TrackedFs.OutputDirectoryExists(assets))
+            foreach (var path in TrackedFs.EnumerateOutputFiles(assets, "*", SearchOption.AllDirectories).ToArray())
+                if (!outputs.Contains(Path.GetRelativePath(assets, path))) TrackedFs.Delete(path);
+        FileOutput.WriteBytesIfChanged(Path.Combine(assets, "main.dol"), TrackedFs.ReadAllBytes(dolPath));
         foreach (var (relative, bytes) in relFiles.Concat(rsoFiles).Concat(selFiles))
-        {
-            var path = Path.Combine(assets, relative);
-            TrackedFs.CreateDirectory(Path.GetDirectoryName(path)!);
-            using var output = TrackedFs.CreateNew(path, 4096);
-            output.Write(bytes);
-        }
+            FileOutput.WriteBytesIfChanged(Path.Combine(assets, relative), bytes);
 
-        WriteNew(Path.Combine(project, "MAP.txt"), string.Join(Environment.NewLine, lines) + Environment.NewLine);
-        var config = Path.Combine(project, "recomp.yml");
-        WriteNew(config, yaml);
+        FileOutput.WriteTextIfChanged(Path.Combine(project, "MAP.txt"), string.Join(Environment.NewLine, lines) + Environment.NewLine);
+        var applied = Path.Combine(project, GameVersionFiles.AppliedFileName);
+        if (version is not null) FileOutput.WriteTextIfChanged(applied, version.Name);
+        else if (TrackedFs.OutputFileExists(applied)) TrackedFs.Delete(applied);
+        FileOutput.WriteTextIfChanged(Path.Combine(project, "recomp.yml"), yaml);
         var extras = rsoFiles.Count > 0 ? $", {rsoFiles.Count} RSOs, {selFiles.Count} SELs" : "";
-        Console.WriteLine($"Created projects/{name} with main.dol, {relFiles.Count} RELs{extras}, recomp.yml and MAP.txt.");
+        Console.WriteLine($"{verb} projects/{name} with main.dol, {relFiles.Count} RELs{extras}, recomp.yml and MAP.txt.");
         Console.WriteLine($"Found {runtime.Count(symbol => map.AddressesOf(symbol).Count != 0)} of {runtime.Length} runtime symbols.");
         string[] boot = ["OSCreateThread", "OSResumeThread", "OSDisableInterrupts",
             "OSRestoreInterrupts", "DVDLowRead", "IOS_Open", "VIInit", "GXInit"];
@@ -468,12 +493,6 @@ internal static class NewGameCommand
         var missing = boot.Where(symbol => runtime.Contains(symbol) && map.AddressesOf(symbol).Count == 0).ToArray();
         if (missing.Length != 0)
             Console.WriteLine($"Check these boot functions in MAP.txt: {string.Join(", ", missing)}.");
-    }
-
-    private static void WriteNew(string path, string content)
-    {
-        using var stream = TrackedFs.CreateNew(path, 4096);
-        stream.Write(Encoding.UTF8.GetBytes(content));
     }
 
     private static (string Id, string Title) ReadHeader(string path)

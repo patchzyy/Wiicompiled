@@ -28,6 +28,7 @@ endfunction()
 
 set(MKW_TEST_GAME_DIR "${CMAKE_CURRENT_BINARY_DIR}/test_game")
 mkw_test_guest_symbols("${MKW_TEST_GAME_DIR}/generated/guest_symbols.inc")
+mkw_test_guest_symbols("${MKW_TEST_GAME_DIR}/generated/guest_symbols_translated.inc")
 add_library(mkw_test_game STATIC
     "${MKW_TEST_RUNTIME_DIR}/game/guest_symbols.cpp"
     "${MKW_TEST_RUNTIME_DIR}/tests/test_game.cpp")

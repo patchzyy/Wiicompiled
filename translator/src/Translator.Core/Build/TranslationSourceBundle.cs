@@ -76,7 +76,7 @@ public sealed class TranslationSourceBundle
                 writer.Write(sourceBytes);
             }
         }
-        TrackedFs.Move(temporary, fullPath, overwrite: true);
+        FileOutput.MoveIfChanged(temporary, fullPath);
     }
 
     public static TranslationSourceBundleWriter CreateWriter(string path, int entryCount) => new(path, entryCount, Magic, FormatVersion);
@@ -240,7 +240,7 @@ public sealed class TranslationSourceBundleWriter : IDisposable
         if (_written != _expectedCount)
             throw new InvalidOperationException($"Translation source bundle expected {_expectedCount} entries but received {_written}.");
         _writer.Dispose();
-        TrackedFs.Move(_temporary, _path, overwrite: true);
+        FileOutput.MoveIfChanged(_temporary, _path);
         _completed = true;
     }
 

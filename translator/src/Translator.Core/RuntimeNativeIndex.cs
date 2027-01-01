@@ -55,6 +55,9 @@ public sealed record RuntimeNativeIndex(
     string[] GuestNames,
     string? GameFolder = null)
 {
+    /// <summary>The guest names the headers of translated code use. Known once <see cref="WithNativeCallCatalog"/> read them.</summary>
+    public string[] TranslatedGuestNames { get; init; } = [];
+
     public RuntimeNativeGuestEffectSet ToGuestEffectSet()
     {
         var contracts = Effects.ToDictionary(static entry => entry.Address, static entry => entry.Contract);
@@ -86,10 +89,12 @@ public sealed record RuntimeNativeIndex(
         var dispatch = TrackedFs.FileExists(dispatchPath)
             ? NativeSourceParsing.StripCommentsAndLiterals(TrackedFs.ReadAllText(dispatchPath))
             : string.Empty;
+        var translated = RuntimeNativeIndexBuilder.GuestNamesIn(catalog + dispatch).Distinct()
+            .Order(StringComparer.Ordinal).ToArray();
         var named = this with
         {
-            GuestNames = GuestNames.Union(RuntimeNativeIndexBuilder.GuestNamesIn(catalog + dispatch))
-                .Order(StringComparer.Ordinal).ToArray()
+            GuestNames = GuestNames.Union(translated).Order(StringComparer.Ordinal).ToArray(),
+            TranslatedGuestNames = translated
         };
         // Do not infer platform-dependent registrations from an unevaluated branch.
         if (Regex.IsMatch(catalog, @"^\s*#\s*(?:if(?!\s+defined\(MKW_TRANSLATED_CODE\)\s*$)|elif|else)",
@@ -170,8 +175,8 @@ public sealed record RuntimeNativeIndex(
 public static class RuntimeNativeIndexBuilder
 {
     /// <summary>Every source file <see cref="Build"/> and the index digest read under <paramref name="nativeSourceDirectory"/>.</summary>
-    public static IEnumerable<string> EnumerateSourceFiles(string nativeSourceDirectory) =>
-        NativeSourceParsing.EnumerateSourcePaths(Path.GetFullPath(nativeSourceDirectory));
+    public static IEnumerable<string> EnumerateSourceFiles(string nativeSourceDirectory, string? gameId = null) =>
+        NativeSourceParsing.EnumerateSourcePaths(Path.GetFullPath(nativeSourceDirectory), gameId?[..3]);
 
     /// <summary>Scans the shared sources and, when a game id is given, that game's own folder.</summary>
     public static RuntimeNativeIndex Build(string nativeSourceDirectory, string? gameId = null)
@@ -181,8 +186,7 @@ public static class RuntimeNativeIndexBuilder
         if (!TrackedFs.DirectoryExists(sourceRoot))
             return new RuntimeNativeIndex([], [], [], [], gameFolder);
 
-        var sources = NativeSourceParsing.ReadDirectory(sourceRoot)
-            .Where(source => source.GameFolder is null || source.GameFolder == gameFolder).ToArray();
+        var sources = NativeSourceParsing.ReadDirectory(sourceRoot, gameFolder);
         var effects = RuntimeNativeGuestEffectAnalyzer.AnalyzeSources(sources);
         var abis = RuntimeNativeFunctionAbiProvider.AnalyzeVoidStubAbis(sources);
         return new RuntimeNativeIndex(
@@ -213,7 +217,7 @@ public static class RuntimeNativeIndexBuilder
             return Build(sourceRoot, gameId);
 
         var expectedDigest = TrackedFs.DirectoryExists(sourceRoot)
-            ? RuntimeNativeIndexFile.ComputeSourceDigest(sourceRoot)
+            ? RuntimeNativeIndexFile.ComputeSourceDigest(sourceRoot, gameId)
             : null;
         if (RuntimeNativeIndexFile.TryLoad(indexPath, expectedDigest, gameId?[..3], out var index, out var reason))
             return index;

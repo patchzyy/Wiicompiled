@@ -118,6 +118,7 @@ foreach ($address in @($entry)) {
 }
 Invoke-Checked $dotnet @($translator, 'generate-data-init', '--project', $manifest) 'Generating synthetic data and runtime configuration'
 Assert-File (Join-Path $stage 'generated/guest_symbols.inc') 'Generated guest symbol bindings'
+Assert-File (Join-Path $stage 'generated/guest_symbols_translated.inc') 'Guest symbols of translated code'
 Invoke-Checked $dotnet @($translator, 'emit-build-shards', '--project', $manifest) 'Emitting the production build graph'
 
 $nativeBuild = Join-Path $stage 'native-build'

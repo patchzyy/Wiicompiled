@@ -94,6 +94,8 @@ public sealed class StepProvenanceGateTests
         {
             var symbols = Path.Combine(workspace.Root, "generated", "guest_symbols.inc");
             Assert.Contains(record.Outputs, output => output.Path == symbols);
+            Assert.Contains(record.Outputs, output => output.Path ==
+                Path.Combine(workspace.Root, "generated", "guest_symbols_translated.inc"));
             Assert.Contains("GUEST_SYMBOL(caller, 0x80004000u)", File.ReadAllText(symbols));
         }
         Assert.Equal(workspace.StepArguments(step), record.Arguments);

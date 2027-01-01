@@ -15,10 +15,14 @@ public sealed record TranslatedBuildShardOptions(
     string NativeSourceDirectory,
     string? RetroResolvedProfilePath = null,
     string? RetroCppDirectory = null,
-    int BaseShardCount = 72,
+    int BaseShardCount = TranslatedBuildShardOptions.DefaultBaseShardCount,
     int ModShardCount = 48,
     int RegistrationShardCount = 16,
-    RuntimeNativeIndex? NativeIndex = null);
+    RuntimeNativeIndex? NativeIndex = null)
+{
+    /// <summary>What translate uses without --shards.</summary>
+    public const int DefaultBaseShardCount = 72;
+}
 
 /// <summary>
 /// Per-shard compile-cost spread for one partition. Frozen membership does not
@@ -870,12 +874,14 @@ public static partial class TranslatedBuildShardEmitter
         return new ShardBoundaryResolution(table, path, Reused: false);
     }
 
-    // a table left behind by another game would pile most functions into its last shard.
+    // a table left behind by another game would pile most functions into its last shard. one huge function
+    // can't be split, so a small new neighbour of it is no reason to throw the table away.
     private static bool FitsFunctions(ShardBoundaryTable table, IReadOnlyList<FunctionRecord> functions)
     {
         var average = functions.Sum(static function => function.CompileCostWeight) / table.StartAddresses.Count;
         return PartitionFrozenBoundaries(functions, table)
-            .All(shard => shard.Count < 2 || shard.Sum(static function => function.CompileCostWeight) <= 4 * average);
+            .All(shard => shard.Count < 2 || shard.Sum(static function => function.CompileCostWeight) -
+                shard.Max(static function => function.CompileCostWeight) <= 4 * average);
     }
 
     private static ShardBoundaryTable? ReadShardBoundaryTable(string path, int expectedShardCount)
@@ -971,7 +977,6 @@ public static partial class TranslatedBuildShardEmitter
             if (group.Count == 0) continue;
             var identity = string.Join("\n", group.Select(record => $"{record.Address:X8}:{record.Symbol}:{record.SourceFingerprint}"));
             var hash = ChecksumUtilities.Sha256Hex(Encoding.UTF8.GetBytes($"{profile}\n{identity}"));
-            var path = Path.Combine(directory, $"registration_{index:D2}_{hash[..16]}.cpp");
             var source = new StringBuilder();
             source.AppendLine("// Translator-owned bulk registration; do not edit.");
             source.AppendLine("#include \"guest_abi/guest_abi.h\"");
@@ -1000,7 +1005,14 @@ public static partial class TranslatedBuildShardEmitter
             source.AppendLine("};");
             source.AppendLine("const BulkTranslatedFunctionRegistrar kRegistrar(kRecords, std::size(kRecords));");
             source.AppendLine("} // namespace");
-            WriteIfChanged(path, source.ToString());
+            // the name follows the function bodies, which these records don't hold. an equal file keeps its
+            // name, so it isn't compiled again.
+            var content = source.ToString();
+            var bytes = Encoding.UTF8.GetBytes(content);
+            var path = TrackedFs.EnumerateOutputFiles(directory, $"registration_{index:D2}_*.cpp")
+                .Order(StringComparer.Ordinal).FirstOrDefault(existing => FileOutput.ContentEquals(existing, bytes))
+                ?? Path.Combine(directory, $"registration_{index:D2}_{hash[..16]}.cpp");
+            WriteIfChanged(path, content);
             paths.Add(path);
         }
         return paths;

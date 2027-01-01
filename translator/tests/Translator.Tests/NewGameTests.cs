@@ -82,7 +82,8 @@ public sealed class NewGameTests
         Assert.Contains("not a usable .rel", malformed.Error);
 
         workspace.RunChecked(["translate", "--project", project.SourcePath, "--threads", "1"]);
-        foreach (var output in new[] { "build_shards/shards.cmake", "data_sections_init.cpp", "dsp_programs.cpp", "guest_symbols.inc", "RuntimeConfig.h" })
+        foreach (var output in new[] { "build_shards/shards.cmake", "data_sections_init.cpp", "dsp_programs.cpp", "guest_symbols.inc",
+                     "guest_symbols_translated.inc", "RuntimeConfig.h" })
             Assert.True(File.Exists(Path.Combine(workspace.Root, "generated", output)), output);
 
         var staged = Directory.CreateDirectory(Path.Combine(workspace.Root, "projects", "staged")).FullName;

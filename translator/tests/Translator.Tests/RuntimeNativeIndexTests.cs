@@ -299,12 +299,62 @@ public sealed class RuntimeNativeIndexTests
             Assert.DoesNotContain("Engine::Update", other.GuestNames);
 
             var indexPath = Path.Combine(root, RuntimeNativeIndexFile.DefaultFileName);
-            RuntimeNativeIndexFile.Write(indexPath, own, RuntimeNativeIndexFile.ComputeSourceDigest(sources));
+            RuntimeNativeIndexFile.Write(indexPath, own, RuntimeNativeIndexFile.ComputeSourceDigest(sources, "ABCE01"));
             var diagnostics = new StringWriter();
             AssertIndexEqual(own, RuntimeNativeIndexBuilder.Resolve(sources, indexPath, diagnostics, "ABCP01"));
             Assert.Equal("", diagnostics.ToString());
             AssertIndexEqual(other, RuntimeNativeIndexBuilder.Resolve(sources, indexPath, diagnostics, "XYZE01"));
             Assert.Contains("made for another game", diagnostics.ToString());
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void OnlySourcesOfTheGameItselfAreReadFromGameFolders()
+    {
+        var root = CreateFixture();
+        try
+        {
+            var sources = Path.Combine(root, "src");
+            void WriteHook(string file, string name)
+            {
+                var path = Path.Combine(sources, "games", file);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, $"REGISTER_NATIVE_FUNCTION({name}, Hook);\n");
+            }
+            string Digest(string? gameId) => RuntimeNativeIndexFile.ComputeSourceDigest(sources, gameId);
+
+            var shared = Digest(null);
+            WriteHook("ABC/hook.cpp", "Own::Hook");
+            var own = Digest("ABCE01");
+            Assert.NotEqual(shared, own);
+
+            foreach (var ignored in new[]
+                     {
+                         "ABC/tests/test.cpp", "ABC/tools/src/tool.cpp", "ABC/.github/hidden.cpp", "ABC/src/.cache/hidden.cpp",
+                         "ABC/.hidden.cpp", "ABC/README.md", "ABC/game.json", "ABC/ABCE01-0/map-fixes.txt", "XYZ/hook.cpp", "stray.cpp"
+                     })
+                WriteHook(ignored, "Ignored::Hook");
+            Assert.Equal(own, Digest("ABCE01"));
+            Assert.Equal(own, Digest("ABCP01"));
+            Assert.Equal(shared, Digest(null));
+            Assert.Equal(shared, Digest("QQQE01"));
+            Assert.DoesNotContain("Ignored::Hook", RuntimeNativeIndexBuilder.Build(sources, "ABCE01").GuestNames);
+
+            foreach (var (file, name) in new[]
+                     {
+                         ("ABC/hook.h", "Own::H"), ("ABC/hook.hpp", "Own::Hpp"), ("ABC/table.inc", "Own::Inc"),
+                         ("ABC/src/deep/more.cpp", "Own::Deep")
+                     })
+            {
+                var before = Digest("ABCE01");
+                WriteHook(file, name);
+                Assert.NotEqual(before, Digest("ABCE01"));
+                Assert.Contains(name, RuntimeNativeIndexBuilder.Build(sources, "ABCE01").GuestNames);
+            }
         }
         finally
         {

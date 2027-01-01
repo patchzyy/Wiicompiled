@@ -222,7 +222,7 @@ public sealed class NewGameRelTests
         Assert.Contains("mpls_movie", run.Error);
     }
 
-    private static string PrepareDisc(StepProvenanceWorkspace workspace, string player)
+    internal static string PrepareDisc(StepProvenanceWorkspace workspace, string player)
     {
         workspace.RunChecked(["make-signatures", "--project", workspace.Project]);
         var disc = Path.Combine(workspace.Root, "disc");
@@ -232,7 +232,7 @@ public sealed class NewGameRelTests
         return disc;
     }
 
-    private static byte[] Dol(string text) => SyntheticDolFactory.CreateBytes(0x80004000, sections:
+    internal static byte[] Dol(string text) => SyntheticDolFactory.CreateBytes(0x80004000, sections:
     [
         SyntheticDolFactory.Text(0, 0x80004000, 0x3C208001, 0x3C408000, 0x3DA08000, 0x4E800020),
         SyntheticDolFactory.Data(1, 0x80006000, Encoding.ASCII.GetBytes(text + "\0"))

@@ -45,24 +45,7 @@ internal sealed record TranslationProjectConfig(
     public static TranslationProjectConfig Parse(string path)
     {
         var sourcePath = Path.GetFullPath(path);
-        if (!TrackedFs.FileExists(sourcePath))
-            throw new FileNotFoundException("Translation project manifest not found.", sourcePath);
-
-        var deserializer = new DeserializerBuilder()
-            .WithNamingConvention(UnderscoredNamingConvention.Instance)
-            .WithDuplicateKeyChecking()
-            .Build();
-        ProjectDto dto;
-        try
-        {
-            dto = deserializer.Deserialize<ProjectDto>(TrackedFs.ReadAllText(sourcePath))
-                ?? throw new InvalidDataException($"Translation project manifest is empty: {sourcePath}");
-        }
-        catch (YamlException ex)
-        {
-            throw new InvalidDataException($"{sourcePath} line {ex.Start.Line}: {ex.GetBaseException().Message}", ex);
-        }
-
+        var dto = ReadManifest(sourcePath);
         var directory = Path.GetDirectoryName(sourcePath)!;
         var root = WorkspaceFor(directory);
         var gameId = Require(dto.GameId, "game_id");
@@ -117,6 +100,27 @@ internal sealed record TranslationProjectConfig(
 
         return new TranslationProjectConfig(sourcePath, root, identity, new ProjectInputs(dol, rels, rsos, sels),
             Path.Combine(directory, "MAP.txt"), runtime, output, profiles);
+    }
+
+    // also reads the recomp.yml of a game's version folder, which has the same fields
+    internal static ProjectDto ReadManifest(string sourcePath)
+    {
+        if (!TrackedFs.FileExists(sourcePath))
+            throw new FileNotFoundException("Translation project manifest not found.", sourcePath);
+
+        var deserializer = new DeserializerBuilder()
+            .WithNamingConvention(UnderscoredNamingConvention.Instance)
+            .WithDuplicateKeyChecking()
+            .Build();
+        try
+        {
+            return deserializer.Deserialize<ProjectDto>(TrackedFs.ReadAllText(sourcePath))
+                ?? throw new InvalidDataException($"Translation project manifest is empty: {sourcePath}");
+        }
+        catch (YamlException ex)
+        {
+            throw new InvalidDataException($"{sourcePath} line {ex.Start.Line}: {ex.GetBaseException().Message}", ex);
+        }
     }
 
     private static string WorkspaceFor(string project)
@@ -185,7 +189,7 @@ internal sealed record TranslationProjectConfig(
         foreach (var profile in Profiles.Values)
             Add(profile.CodePul);
         Add(Runtime.NativeIndex);
-        foreach (var source in RuntimeNativeIndexBuilder.EnumerateSourceFiles(Runtime.NativeRegistrationRoot))
+        foreach (var source in RuntimeNativeIndexBuilder.EnumerateSourceFiles(Runtime.NativeRegistrationRoot, Identity.GameId))
             Add(source);
         Add(RuntimeNativeIndex.NativeCallCatalogPath(Runtime.NativeRegistrationRoot));
         Add(RuntimeNativeIndex.DispatchHeaderPath(Runtime.NativeRegistrationRoot));
@@ -211,7 +215,7 @@ internal sealed record TranslationProjectConfig(
             throw new InvalidDataException($"Configured {label} SHA-256 does not match {input.Path}. Expected {input.Sha256}, got {actual}.");
     }
 
-    private static string Hash(string? value, string field)
+    internal static string Hash(string? value, string field)
     {
         var hash = Require(value, field).Trim();
         if (hash.Length != 64 || !hash.All(char.IsAsciiHexDigit))
@@ -222,7 +226,7 @@ internal sealed record TranslationProjectConfig(
     private static string ResolvePath(string root, string value) =>
         Path.GetFullPath(TrackedFs.ExpandEnvironmentVariables(value), root);
 
-    private static string Require(string? value, string field) =>
+    internal static string Require(string? value, string field) =>
         !string.IsNullOrWhiteSpace(value) ? value : throw new InvalidDataException($"Translation project requires {field}.");
 
     // Riivolution declarations are verbatim distribution metadata, not paths on this machine:
@@ -275,7 +279,7 @@ internal sealed record TranslationProjectConfig(
         }
     }
 
-    private static uint? ParseOptionalUInt32(string? value, string field)
+    internal static uint? ParseOptionalUInt32(string? value, string field)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
         var text = value.Trim();
@@ -290,7 +294,7 @@ internal sealed record TranslationProjectConfig(
             : throw new InvalidDataException($"Invalid unsigned integer '{value}' for {field}.");
     }
 
-    private sealed class ProjectDto
+    internal sealed class ProjectDto
     {
         public string? GameId { get; init; }
         public string? DolSha256 { get; init; }
@@ -300,31 +304,31 @@ internal sealed record TranslationProjectConfig(
         public Dictionary<string, ProfileDto>? Profiles { get; init; }
     }
 
-    private class BinaryInputDto
+    internal class BinaryInputDto
     {
         public string? Path { get; init; }
         public string? Sha256 { get; init; }
     }
 
-    private sealed class RelInputDto : BinaryInputDto
+    internal sealed class RelInputDto : BinaryInputDto
     {
         public string? Address { get; init; }
     }
 
-    private sealed class ProfileDto
+    internal sealed class ProfileDto
     {
         public string? ModRoot { get; init; }
         public bool RetroWfc { get; init; }
         public RiivolutionDto? Riivolution { get; init; }
     }
 
-    private sealed class RiivolutionDto
+    internal sealed class RiivolutionDto
     {
         public string? Xml { get; init; }
         public List<RiivolutionOptionDto>? Options { get; init; }
     }
 
-    private sealed class RiivolutionOptionDto
+    internal sealed class RiivolutionOptionDto
     {
         public string? Section { get; init; }
         public string? Option { get; init; }

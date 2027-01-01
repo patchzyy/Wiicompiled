@@ -41,8 +41,8 @@ var (optionValues, enabledFlags, firstCommandArgument, helpRequested, unrecogniz
     ParseCommandLineOptions(command, args);
 if (command is "new-game" or "make-signatures") return helpRequested ? ShowCommandHelp(command) : NewGameCommand.Run(args, CommandUsage(command));
 // these queries also run in workspaces without disc inputs
-if (command is "list-translation-inputs" or "project-info")
-    return RunProjectQuery(command, optionValues.GetValueOrDefault("--project"), helpRequested, unrecognizedOption);
+if (command is "list-translation-inputs" or "project-info" or "native-index-hash")
+    return RunProjectQuery(command, optionValues, helpRequested, unrecognizedOption);
 // Opt-in skip gate. Started before the project is loaded, so the project file, function map
 // and pinned inputs are read under the recorder like everything else the step touches.
 StepProvenanceSession? provenanceSession = null;
@@ -105,6 +105,13 @@ if (unrecognizedOption is not null)
 {
     Console.Error.WriteLine($"Unrecognized option '{unrecognizedOption}' for command '{command}'.");
     WriteUsage(Console.Error, new[] { command });
+    return 2;
+}
+var baseShardCount = TranslatedBuildShardOptions.DefaultBaseShardCount;
+if (optionValues.GetValueOrDefault("--shards") is { } shardsOption &&
+    (!int.TryParse(shardsOption, out baseShardCount) || baseShardCount < 1))
+{
+    Console.Error.WriteLine("--shards requires a positive number.");
     return 2;
 }
 var preferCachedInputs = enabledFlags.Contains("--prefer-cached-inputs");
@@ -224,8 +231,9 @@ finally
     provenanceSession?.Finish(commandExitCode);
 }
 
-static int RunProjectQuery(string command, string? projectPath, bool helpRequested, string? unrecognizedOption)
+static int RunProjectQuery(string command, IReadOnlyDictionary<string, string> options, bool helpRequested, string? unrecognizedOption)
 {
+    var projectPath = options.GetValueOrDefault("--project");
     if (helpRequested) return ShowCommandHelp(command);
     if (unrecognizedOption is not null)
     {
@@ -243,6 +251,14 @@ static int RunProjectQuery(string command, string? projectPath, bool helpRequest
         var config = TranslationProjectConfig.Parse(projectPath);
         if (command == "project-info")
             Console.WriteLine(config.ProjectInfoJson());
+        else if (command == "native-index-hash")
+        {
+            var sources = Path.GetFullPath(options.GetValueOrDefault("--native-source-dir") ?? config.Runtime.NativeRegistrationRoot);
+            if (!TrackedFs.DirectoryExists(sources))
+                throw new DirectoryNotFoundException($"native source directory not found: {sources}");
+            Console.WriteLine(RuntimeNativeIndexFile.ComputeContentHash(
+                RuntimeNativeIndexBuilder.Build(sources, config.Identity.GameId)));
+        }
         else
         {
             var output = new StringBuilder();
@@ -432,8 +448,9 @@ int RunEmitNativeIndex()
     }
 
     // Digest first: sources edited mid-scan leave a stale digest, which only forces a rescan.
-    var digest = RuntimeNativeIndexFile.ComputeSourceDigest(nativeSourcePath);
-    var index = RuntimeNativeIndexBuilder.Build(nativeSourcePath, RequireProject().Identity.GameId);
+    var gameId = RequireProject().Identity.GameId;
+    var digest = RuntimeNativeIndexFile.ComputeSourceDigest(nativeSourcePath, gameId);
+    var index = RuntimeNativeIndexBuilder.Build(nativeSourcePath, gameId);
     var outputPath = Path.GetFullPath(output);
     var changed = RuntimeNativeIndexFile.Write(outputPath, index, digest);
     Console.WriteLine($"[translator] native index {(changed ? "written" : "unchanged")}: {outputPath}");
@@ -1914,6 +1931,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                         Path.GetFullPath(outDir),
                         Path.GetFullPath(buildShardsOutput),
                         nativeSourcePath,
+                        BaseShardCount: baseShardCount,
                         NativeIndex: nativeIndex),
                     completedOutputMetadata,
                     TranslationSourceBundle.FromEncodedEntries(completedShardSources));
@@ -4070,7 +4088,8 @@ static string[] KnownCommands() => new[]
     "validate-retro-wfc-payload",
     "make-signatures",
     "project-info",
-    "list-translation-inputs"
+    "list-translation-inputs",
+    "native-index-hash"
 };
 
 /// <summary>
@@ -4093,7 +4112,8 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
     }),
     "translate" => (null, new CommandOption[]
     {
-        new("--threads", "N")
+        new("--threads", "N"),
+        new("--shards", "N")
     }),
     "translate-recursive" => ("[<start_addr>]", new CommandOption[]
     {
@@ -4154,10 +4174,15 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
         new("--out", "generated/build_shards"),
         new("--provenance-file", "path")
     }),
-    "new-game" => ("<extracted disc folder>", new CommandOption[] { new("--name", "<folder name>") }),
+    "new-game" => ("<extracted disc folder>", new CommandOption[] { new("--name", "<folder name>"), new("--refresh") }),
     "make-signatures" or "list-translation-inputs" or "project-info" => (null, new CommandOption[]
     {
         new("--project", "path/to/recomp.yml", Required: true)
+    }),
+    "native-index-hash" => (null, new CommandOption[]
+    {
+        new("--project", "path/to/recomp.yml", Required: true),
+        new("--native-source-dir", "path")
     }),
     "emit-native-index" => (null, new CommandOption[]
     {
@@ -4263,8 +4288,11 @@ void WriteRuntimeConfig(DolFile dol)
         $"[translator] Entry 0x{dol.EntryPoint:X8}, stack 0x{registers.StackTop:X8}, " +
         $"r13 0x{registers.SdaBase:X8}, r2 0x{registers.Sda2Base:X8}");
 
+    var generated = Path.GetDirectoryName(configPath)!;
     var missing = RuntimeConfigGenerator.WriteGuestSymbols(
-        Path.Combine(Path.GetDirectoryName(configPath)!, "guest_symbols.inc"), runtimeNativeIndex.Value, functionMap);
+        Path.Combine(generated, "guest_symbols.inc"), runtimeNativeIndex.Value, functionMap);
+    RuntimeConfigGenerator.WriteTranslatedGuestSymbols(
+        Path.Combine(generated, "guest_symbols_translated.inc"), runtimeNativeIndex.Value, functionMap);
     if (missing.Count > 0)
         Console.WriteLine($"[translator] Unbound runtime symbols ({missing.Count}): {string.Join(", ", missing)}");
 }

@@ -48,6 +48,26 @@ public sealed class ListTranslationInputsTests
     }
 
     [Fact]
+    public void ListLeavesOutTheFoldersOfOtherGames()
+    {
+        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        string Source(string file)
+        {
+            var path = Path.Combine(workspace.Root, "runtime", "src", "games", Path.Combine(file.Split('/')));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, "// a source\n");
+            return path;
+        }
+        var own = new[] { Source("TES/hook.cpp"), Source("TES/src/deep/table.inc") };
+        var others = new[] { Source("TES/tests/hook.cpp"), Source("ABC/hook.cpp") };
+
+        var listed = ListInputs(workspace);
+
+        Assert.All(own, path => Assert.Contains(path, listed));
+        Assert.All(others, path => Assert.DoesNotContain(path, listed));
+    }
+
+    [Fact]
     public void ListNeedsNoDiscPinsAndFollowsTheOutputContract()
     {
         using var workspace = StepProvenanceWorkspace.Create(prepare: false);

@@ -33,6 +33,20 @@ public static class FileOutput
         return true;
     }
 
+    /// <summary>Publishes a file that was streamed to <paramref name="temporary"/>, unless the target already holds the same bytes.</summary>
+    public static bool MoveIfChanged(string temporary, string path)
+    {
+        var fullPath = Path.GetFullPath(path);
+        if (TrackedFs.OutputFileExists(fullPath) && FilesEqual(temporary, fullPath))
+        {
+            TrackedFs.KeepOutput(fullPath);
+            TrackedFs.Delete(temporary);
+            return false;
+        }
+        TrackedFs.Move(temporary, fullPath, overwrite: true);
+        return true;
+    }
+
     /// <summary>
     /// Byte-compares an existing file against in-memory content without materializing it, since
     /// generated payloads are hundreds of megabytes in aggregate.
