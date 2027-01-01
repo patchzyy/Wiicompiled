@@ -1,20 +1,103 @@
-# Content identity of the game-independent runtime and the rule deciding whether
-# a precompiled runtime archive may replace compiling it. Script mode prints
+# Content identity of the game-independent runtime and of each game folder, and the
+# rule deciding whether a precompiled runtime archive may replace compiling it. Script mode prints
 # exactly one stdout line, runtime_fingerprint=<sha256 hex>:
 #   cmake -DMKW_RUNTIME_DIR=<abs runtime dir> [-DMKW_CPPWINRT_INCLUDE_DIR=<dir>]
 #         [-DMKW_X86_CPU_PROFILE=v2|v3] [-DCMAKE_OSX_DEPLOYMENT_TARGET=<ver>]
 #         -P runtime/cmake/RuntimeFingerprint.cmake
 #
-# Inputs: src/, include/, cmake/ and CMakeLists.txt (sorted relative paths and
-# content hashes), winrt/base.h, the CPU profile and the macOS deployment target.
+# Inputs: src/ without src/games/, include/, cmake/ and CMakeLists.txt (sorted relative
+# paths and content hashes), winrt/base.h, the CPU profile and the macOS deployment target.
 # third_party/ has its own package fingerprint; game/ is per-user. Dot-files
 # differ between machines.
+
+include("${CMAKE_CURRENT_LIST_DIR}/GameFolders.cmake")
+
+# text counts with lf line ends, so every platform gets the same value.
+function(mkw_hash_file out_var file)
+    if(file MATCHES "\\.(cpp|h|hpp|inc|c|S|cmake|txt|json|jsonl|yml|cs|csproj|in|rc|pem|md)$")
+        file(READ "${file}" _text)
+        string(REPLACE "\r\n" "\n" _text "${_text}")
+        string(SHA256 _hash "${_text}")
+    else()
+        file(SHA256 "${file}" _hash)
+    endif()
+    set(${out_var} "${_hash}" PARENT_SCOPE)
+endfunction()
+
+# one "<path> <sha256>" line for each of the files in ARGN, which are relative to root.
+function(mkw_hash_lines out_var root)
+    set(_files ${ARGN})
+    list(SORT _files COMPARE STRING CASE SENSITIVE)
+    set(_lines "")
+    foreach(_file IN LISTS _files)
+        if(NOT EXISTS "${root}/${_file}")
+            message(FATAL_ERROR "Fingerprint input is missing: ${root}/${_file}")
+        endif()
+        mkw_hash_file(_hash "${root}/${_file}")
+        string(APPEND _lines "${_file} ${_hash}\n")
+    endforeach()
+    set(${out_var} "${_lines}" PARENT_SCOPE)
+endfunction()
+
+function(mkw_hash_files out_var header root)
+    mkw_hash_lines(_lines "${root}" ${ARGN})
+    string(SHA256 _hash "${header}\n${_lines}")
+    set(${out_var} "${_hash}" PARENT_SCOPE)
+endfunction()
+
+# the code of one game folder, or nothing when it has none to compile.
+function(mkw_game_fingerprint out_var game_dir)
+    set(_hash "")
+    mkw_game_sources(_sources "${game_dir}")
+    if(_sources)
+        mkw_game_code_files(_files "${game_dir}")
+        mkw_hash_files(_hash "wiicompiled-game-code-v1" "${game_dir}" ${_files})
+    endif()
+    set(${out_var} "${_hash}" PARENT_SCOPE)
+endfunction()
+
+function(mkw_game_version_fingerprint out_var version_dir)
+    mkw_game_version_files(_files "${version_dir}")
+    mkw_hash_files(_hash "wiicompiled-game-version-v1" "${version_dir}" ${_files})
+    set(${out_var} "${_hash}" PARENT_SCOPE)
+endfunction()
+
+# the games object of sdk-info.json. call mkw_check_games first.
+function(mkw_games_manifest out_var games_dir)
+    set(_manifest "{}")
+    mkw_game_folders(_games "${games_dir}")
+    foreach(_game IN LISTS _games)
+        set(_dir "${games_dir}/${_game}")
+        file(READ "${_dir}/game.json" _json)
+        string(JSON _ids ERROR_VARIABLE _missing GET "${_json}" ids)
+        if(_missing)
+            string(JSON _json SET "${_json}" ids "{}")
+        endif()
+        mkw_game_fingerprint(_code "${_dir}")
+        if(_code)
+            string(JSON _json SET "${_json}" code "\"${_code}\"")
+        else()
+            string(JSON _json SET "${_json}" code null)
+        endif()
+        set(_entries "{}")
+        mkw_game_version_folders(_versions "${_dir}")
+        foreach(_version IN LISTS _versions)
+            mkw_game_version_dol(_dol "${_dir}/${_version}")
+            mkw_game_version_fingerprint(_data "${_dir}/${_version}")
+            string(JSON _entries SET "${_entries}" "${_version}" "{\"dol\": \"${_dol}\", \"data\": \"${_data}\"}")
+        endforeach()
+        string(JSON _json SET "${_json}" versions "${_entries}")
+        string(JSON _manifest SET "${_manifest}" "${_game}" "${_json}")
+    endforeach()
+    set(${out_var} "${_manifest}" PARENT_SCOPE)
+endfunction()
 
 function(mkw_runtime_fingerprint_inputs out_var runtime_dir)
     get_filename_component(_root "${runtime_dir}" ABSOLUTE)
     file(GLOB_RECURSE _files LIST_DIRECTORIES false RELATIVE "${_root}"
         "${_root}/src/*" "${_root}/include/*" "${_root}/cmake/*")
     list(FILTER _files EXCLUDE REGEX "(^|/)\\.")
+    list(FILTER _files EXCLUDE REGEX "^src/games/")
     list(APPEND _files "CMakeLists.txt")
     list(SORT _files COMPARE STRING CASE SENSITIVE)
     set(${out_var} "${_files}" PARENT_SCOPE)
@@ -23,14 +106,7 @@ endfunction()
 function(mkw_runtime_fingerprint out_var runtime_dir cppwinrt_dir cpu_profile)
     get_filename_component(_root "${runtime_dir}" ABSOLUTE)
     mkw_runtime_fingerprint_inputs(_files "${_root}")
-    set(_manifest "")
-    foreach(_file IN LISTS _files)
-        if(NOT EXISTS "${_root}/${_file}")
-            message(FATAL_ERROR "Runtime fingerprint input is missing: ${_root}/${_file}")
-        endif()
-        file(SHA256 "${_root}/${_file}" _hash)
-        string(APPEND _manifest "${_file} ${_hash}\n")
-    endforeach()
+    mkw_hash_lines(_manifest "${_root}" ${_files})
     if(cppwinrt_dir)
         if(NOT EXISTS "${cppwinrt_dir}/winrt/base.h")
             message(FATAL_ERROR "MKW_CPPWINRT_INCLUDE_DIR does not contain winrt/base.h: ${cppwinrt_dir}")
@@ -77,11 +153,8 @@ function(mkw_runtime_prebuilt_decision out_use out_reason)
 endfunction()
 cmake_policy(POP)
 
-if(CMAKE_SCRIPT_MODE_FILE)
-    get_filename_component(_mkw_script "${CMAKE_SCRIPT_MODE_FILE}" REALPATH)
-    get_filename_component(_mkw_self "${CMAKE_CURRENT_LIST_FILE}" REALPATH)
-endif()
-if(CMAKE_SCRIPT_MODE_FILE AND _mkw_script STREQUAL _mkw_self)
+mkw_started_as_script(_mkw_fingerprint_script "${CMAKE_CURRENT_LIST_FILE}")
+if(_mkw_fingerprint_script)
     if(NOT MKW_RUNTIME_DIR OR NOT IS_DIRECTORY "${MKW_RUNTIME_DIR}")
         message(FATAL_ERROR "Pass -DMKW_RUNTIME_DIR=<runtime directory>")
     endif()

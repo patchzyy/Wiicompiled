@@ -699,6 +699,12 @@ total_bytes = sum(c["Bytes"] for c in contents)
 print(f"  files: {len(contents)}; size: {total_bytes / (1024 * 1024):.1f} MiB")
 PY
 
+# the archives of the game folders name the package they belong to, so they come after provenance.json.
+if [[ -n "$runtime_archive_ref" ]]; then
+    "$cmake_bin" -DACTION=harvest -DPACKAGE_DIR="$output_dir" -DEXPORT_DIR="$export_dir" \
+        -P "$runtime_source/cmake/NativePrebuiltGames.cmake"
+fi
+
 if [[ "$keep_stage" -eq 0 ]]; then rm -rf "$stage_dir"; fi
 
 echo ""

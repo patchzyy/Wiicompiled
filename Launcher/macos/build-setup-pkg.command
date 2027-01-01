@@ -160,6 +160,9 @@ for source in aurora-main projects/mkwii projects/mkwii-ntsc-j projects/mkwii-nt
         fail "aurora-main is empty; run git submodule update --init --recursive"
     copy_clean "$workspace/$source" "$resources/workspace/$source"
 done
+# other games' folders would only make a Mario Kart Wii installation look outdated.
+"$cmake_root/bin/cmake" -DACTION=stage -DGAMES=RMC -DOUTPUT_DIR="$resources/workspace/runtime/src/games" \
+    -P "$workspace/runtime/cmake/GameFolders.cmake" || fail 'the game folder could not be staged'
 # Setup bundles contain materialized sources and must work without Git.
 find "$resources/workspace" -name .git -prune -exec rm -rf {} +
 # The translation identity (build-cache.sh) covers the runtime's native registrations through this

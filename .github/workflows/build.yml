@@ -91,6 +91,9 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: Check the game folders
+        run: cmake -DACTION=check -P runtime/cmake/GameFolders.cmake
+
       - name: Test Unix disc extraction
         run: dotnet test translator/tests/Translator.Tests -c Release --filter FullyQualifiedName~DiscExtractionTests
 
