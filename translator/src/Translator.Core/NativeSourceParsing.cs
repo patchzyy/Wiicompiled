@@ -14,10 +14,18 @@ internal sealed record NativeSourceFile(string FullPath, string RelativePath, st
 
 internal static class NativeSourceParsing
 {
-    public static IReadOnlyList<NativeSourceFile> ReadDirectory(string directory)
+    /// <summary>The shared sources and every game folder, whatever is in it. Only maintainer tools want this.</summary>
+    public static IReadOnlyList<NativeSourceFile> ReadDirectory(string directory) =>
+        Read(directory, IsCpp);
+
+    /// <summary>What one game is built from: the shared sources and its own folder, if it has one.</summary>
+    public static IReadOnlyList<NativeSourceFile> ReadDirectory(string directory, string? gameFolder) =>
+        Read(directory, relative => IsSource(relative, gameFolder));
+
+    private static IReadOnlyList<NativeSourceFile> Read(string directory, Func<string, bool> include)
     {
         var root = Path.GetFullPath(directory);
-        return EnumerateSourcePaths(root)
+        return Enumerate(root, include)
             .Order(StringComparer.OrdinalIgnoreCase)
             .Select(path => new NativeSourceFile(
                 path,
@@ -26,17 +34,27 @@ internal static class NativeSourceParsing
             .ToArray();
     }
 
-    /// <summary>Every file the scanner reads; the native index digest covers exactly this set.</summary>
-    public static IEnumerable<string> EnumerateSourcePaths(string root)
-    {
-        if (!TrackedFs.DirectoryExists(root))
-            return [];
+    /// <summary>Every file the scanner reads for one game; the native index digest covers exactly this set.</summary>
+    public static IEnumerable<string> EnumerateSourcePaths(string root, string? gameFolder) =>
+        Enumerate(root, relative => IsSource(relative, gameFolder));
 
-        return TrackedFs.EnumerateFiles(root, "*.*", SearchOption.AllDirectories)
-            .Where(static path => path.EndsWith(".cpp", StringComparison.OrdinalIgnoreCase) ||
-                                  path.EndsWith(".h", StringComparison.OrdinalIgnoreCase) ||
-                                  path.EndsWith(".hpp", StringComparison.OrdinalIgnoreCase));
+    private static IEnumerable<string> Enumerate(string root, Func<string, bool> include) =>
+        TrackedFs.DirectoryExists(root)
+            ? TrackedFs.EnumerateFiles(root, "*.*", SearchOption.AllDirectories).Where(path => include(RelativePath(root, path)))
+            : [];
+
+    // a game folder can be someone's whole repository, so only its top level and src/ count.
+    // runtime/cmake/GameFolders.cmake compiles the same files.
+    private static bool IsSource(string relative, string? gameFolder)
+    {
+        var parts = relative.Split('/');
+        if (parts[0] != "games") return IsCpp(relative);
+        return gameFolder is not null && parts.Length > 2 && parts[1] == gameFolder &&
+               (parts.Length == 3 || parts[2] == "src") && !parts.Skip(2).Any(static part => part.StartsWith('.')) &&
+               Path.GetExtension(relative) is ".cpp" or ".h" or ".hpp" or ".inc";
     }
+
+    private static bool IsCpp(string path) => Path.GetExtension(path).ToLowerInvariant() is ".cpp" or ".h" or ".hpp";
 
     public static string RelativePath(string root, string path) =>
         Path.GetRelativePath(root, path).Replace('\\', '/');

@@ -5,10 +5,12 @@
 //
 //   GUEST_ADDRESS(OS::sAlarmQueue)     the address of that symbol in the running game
 //
-// the translator writes generated/guest_symbols.inc from MAP.txt. translated code sees the
-// addresses as constants; the runtime library gets them at link time from runtime/game, so it can
-// be compiled once for all games. a symbol the map does not have gets an address in an unmapped
-// range: a native bound to it is not registered, and touching it as data names it in the crash log.
+// the translator writes two files from MAP.txt. the runtime library gets its addresses at link time
+// from generated/guest_symbols.inc, through runtime/game, so it can be compiled once for all games.
+// translated code sees them as constants from generated/guest_symbols_translated.inc. that one only
+// has the names the guest abi headers use, so a new name in the runtime does not recompile the game.
+// a symbol the map does not have gets an address in an unmapped range: a native bound to it is not
+// registered, and touching it as data names it in the crash log.
 
 #include <algorithm>
 #include <cstddef>
@@ -37,14 +39,16 @@ std::span<const GuestSymbolCopy> GuestSymbolCopies();
 
 #if defined(MKW_TRANSLATED_CODE)
 
+// left undefined, so a name the generated file does not have is a compile error
 template <GuestSymbolName Name>
-inline constexpr uint32_t kGuestAddress = 0;
+struct TranslatedGuestSymbol;
 
-#define GUEST_SYMBOL(name, address) template <> inline constexpr uint32_t kGuestAddress<#name> = address;
-#include "generated/guest_symbols.inc"
+#define GUEST_SYMBOL(name, value) \
+    template <> struct TranslatedGuestSymbol<#name> { static constexpr uint32_t kAddress = value; };
+#include "generated/guest_symbols_translated.inc"
 #undef GUEST_SYMBOL
 
-#define GUEST_ADDRESS_OF(text) (::kGuestAddress<text>)
+#define GUEST_ADDRESS_OF(text) (::TranslatedGuestSymbol<text>::kAddress)
 
 #else
 

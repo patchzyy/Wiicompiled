@@ -361,6 +361,9 @@ public sealed class TranslatedBuildShardEmitterTests
             Assert.Contains("\"0x80004000\"", frozenMap);
             var before = BaseCommonShards();
             Assert.Equal(2, before.Length);
+            string Registration() => Assert.Single(Directory.GetFiles(Path.Combine(output, "base_registration"), "*.cpp"));
+            var registration = Registration();
+            File.SetLastWriteTimeUtc(registration, DateTime.UnixEpoch);
 
             // Only the last function's body changes, and it changes enough to
             // move every greedy cut point behind it. Frozen membership keeps the
@@ -373,6 +376,9 @@ public sealed class TranslatedBuildShardEmitterTests
             var after = BaseCommonShards();
             Assert.Equal(2, after.Length);
             Assert.Single(before.Intersect(after, StringComparer.Ordinal));
+            // the registration records don't hold the body, so that file is not compiled again either.
+            Assert.Equal(registration, Registration());
+            Assert.Equal(DateTime.UnixEpoch, File.GetLastWriteTimeUtc(registration));
 
             // Discarding the recorded table is the only thing that moves a boundary.
             File.Delete(mapPath);
@@ -404,13 +410,15 @@ public sealed class TranslatedBuildShardEmitterTests
                 metadataPath, functions, Path.Combine(root, "out"), native,
                 BaseShardCount: 8, ModShardCount: 1, RegistrationShardCount: 1);
 
-            TranslatedBuildShardResult EmitGame(uint firstAddress)
+            TranslatedBuildShardResult EmitGame(uint firstAddress, uint huge = 0, uint extra = 0)
             {
                 var entries = new List<BaseTranslationFunctionMetadata>();
-                for (var address = firstAddress; address < firstAddress + 16 * 0x1000; address += 0x1000)
+                var addresses = Enumerable.Range(0, 16).Select(index => firstAddress + (uint)index * 0x1000);
+                foreach (var address in (extra == 0 ? addresses : addresses.Append(extra)).Order())
                 {
                     var relative = $"func_{address:X8}.cpp";
-                    var source = $"extern \"C\" void func_{address:X8}(CpuContext*) {{}}\n" +
+                    var source = (address == huge ? $"// {new string('x', 100_000)}\n" : "") +
+                                 $"extern \"C\" void func_{address:X8}(CpuContext*) {{}}\n" +
                                  $"// RECOMP_REGISTRATION base 0x{address:X8} func_{address:X8} preserves=true fpr_mask=0x00000000\n";
                     Write(Path.Combine(functions, relative), source);
                     entries.Add(Metadata(relative, address, source));
@@ -424,6 +432,12 @@ public sealed class TranslatedBuildShardEmitterTests
             EmitGame(0x80001000);
             Assert.True(EmitGame(0x80001000).BaseCommonBoundariesReused);
             Assert.False(EmitGame(0x81000000).BaseCommonBoundariesReused);
+
+            // one function too big for any shard keeps its table when it gets a small neighbour
+            const uint big = 0x82008000;
+            File.Delete(EmitGame(0x82000000).BaseCommonShardMapPath!);
+            EmitGame(0x82000000, big);
+            Assert.True(EmitGame(0x82000000, big, big + 0x100).BaseCommonBoundariesReused);
         }
         finally
         {

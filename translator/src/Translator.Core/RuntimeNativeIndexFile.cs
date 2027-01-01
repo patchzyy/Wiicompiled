@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Translator.Core.Analysis;
 using Translator.Core.IO;
+using Translator.Core.Loading;
 
 namespace Translator.Core;
 
@@ -14,7 +15,7 @@ namespace Translator.Core;
 public static class RuntimeNativeIndexFile
 {
     public const string Format = "wiicompiled-runtime-native-index";
-    public const int FormatVersion = 3;
+    public const int FormatVersion = 4;
     // Bump whenever the scanner or the ABI/effect analyzers can produce different output for the same sources.
     public const int ExtractorVersion = 4;
     public const string DefaultFileName = "native-index.json";
@@ -28,13 +29,13 @@ public static class RuntimeNativeIndexFile
 
     /// <summary>
     /// Lowercase hex SHA-256 over one <c>"&lt;file sha256&gt;  &lt;relative path&gt;\n"</c> line per
-    /// scanned file, ordered by relative path (ordinal, '/' separators).
+    /// file scanned for the game, ordered by relative path (ordinal, '/' separators).
     /// </summary>
-    public static string ComputeSourceDigest(string nativeSourceDirectory)
+    public static string ComputeSourceDigest(string nativeSourceDirectory, string? gameId = null)
     {
         var root = Path.GetFullPath(nativeSourceDirectory);
         var manifest = new StringBuilder();
-        foreach (var (relative, path) in NativeSourceParsing.EnumerateSourcePaths(root)
+        foreach (var (relative, path) in RuntimeNativeIndexBuilder.EnumerateSourceFiles(root, gameId)
                      .Select(path => (Relative: NativeSourceParsing.RelativePath(root, path), Path: path))
                      .OrderBy(static item => item.Relative, StringComparer.Ordinal))
         {
@@ -43,6 +44,17 @@ public static class RuntimeNativeIndexFile
                 .Append("  ").Append(relative).Append('\n');
         }
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(manifest.ToString()))).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Lowercase hex SHA-256 of the written index without its source digest line. While it stays the same,
+    /// a runtime change needs no new translation. Launcher/build-cache.sh hashes the file the same way.
+    /// </summary>
+    public static string ComputeContentHash(RuntimeNativeIndex index)
+    {
+        var lines = Encoding.UTF8.GetString(Serialize(index, string.Empty)).Split('\n')
+            .Where(static line => !line.StartsWith("  \"sourceDigest\":", StringComparison.Ordinal));
+        return ChecksumUtilities.Sha256Hex(Encoding.UTF8.GetBytes(string.Join('\n', lines)));
     }
 
     public static byte[] Serialize(RuntimeNativeIndex index, string sourceDigest)
@@ -149,15 +161,15 @@ public static class RuntimeNativeIndexFile
             reason = "empty";
             return false;
         }
+        if (document.GameFolder != gameFolder)
+        {
+            reason = "made for another game";
+            return false;
+        }
         if (expectedSourceDigest is not null &&
             !string.Equals(document.SourceDigest, expectedSourceDigest, StringComparison.OrdinalIgnoreCase))
         {
             reason = "native sources changed";
-            return false;
-        }
-        if (document.GameFolder != gameFolder)
-        {
-            reason = "made for another game";
             return false;
         }
 

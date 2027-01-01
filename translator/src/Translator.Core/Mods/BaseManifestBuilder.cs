@@ -106,19 +106,20 @@ public static partial class BaseManifestBuilder
     private static Dictionary<string, uint> WriteDolExecutableImage(DolFile dol, string path)
     {
         var offsets = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
-        using var output = TrackedFs.Create(path);
+        using var output = new MemoryStream();
         foreach (var section in dol.Sections.Where(s => s.IsExecutable && s.Size > 0).OrderBy(s => s.VirtualAddress))
         {
             offsets[section.Name] = checked((uint)output.Position);
             output.Write(section.Data.Span);
         }
+        FileOutput.WriteBytesIfChanged(path, output.ToArray());
         return offsets;
     }
 
     private static Dictionary<int, uint> WriteRelExecutableImage(RelFile rel, RelImage relImage, string path)
     {
         var offsets = new Dictionary<int, uint>();
-        using var output = TrackedFs.Create(path);
+        using var output = new MemoryStream();
         foreach (var section in rel.Sections.Where(s => s.Executable && s.Size > 0).OrderBy(s => s.FileOffset))
         {
             if (section.FileOffset + section.Size > relImage.Data.Length)
@@ -129,6 +130,7 @@ public static partial class BaseManifestBuilder
             offsets[section.Index] = checked((uint)output.Position);
             output.Write(relImage.Data.AsSpan(checked((int)section.FileOffset), checked((int)section.Size)));
         }
+        FileOutput.WriteBytesIfChanged(path, output.ToArray());
         return offsets;
     }
 

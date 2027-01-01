@@ -9,7 +9,7 @@ $forbiddenNames = @(
     'WiiCompiled.exe', 'RetroRewind.exe', 'mkw_recompiled.exe',
     'main.dol', 'StaticR.rel', 'Code.pul', 'base_translation_sources.bin',
     'data_sections_init.cpp', 'data_sections_init_blobs.S', 'mkwii_base_manifest.json',
-    'base_manifest.json', 'guest_symbols.inc', 'rel_modules.inc', 'guest_symbol_table.cpp', 'generated_func_aliases.cpp', 'translated_function_decls.h'
+    'base_manifest.json', 'guest_symbols.inc', 'guest_symbols_translated.inc', 'rel_modules.inc', 'guest_symbol_table.cpp', 'generated_func_aliases.cpp', 'translated_function_decls.h'
 )
 $forbiddenExtensions = @('.iso', '.gcm', '.gcz', '.ciso', '.wbfs', '.wia', '.rvz', '.dol', '.rel', '.pul')
 $forbiddenSegments = @(
