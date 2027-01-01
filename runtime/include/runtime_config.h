@@ -23,6 +23,7 @@
 #include <toml.hpp>
 #include "platform/host_platform.h"
 #include "host_file.h"
+#include "sc_language_contract.h"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -85,6 +86,7 @@ struct RuntimeUserConfig {
     std::optional<bool> steamInputOverride;
     std::optional<uint32_t> steamInputAppId;
     std::optional<bool> networkEnabled;
+    std::optional<std::string> systemLanguage;
     std::optional<bool> discordPresenceEnabled;
     // The application ID of the WiiCompiled Discord application. This is only
     // used by the base product; Retro Rewind supplies its own ID through the
@@ -544,6 +546,14 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
         config.steamInputAppId = *value;
     }
     config.networkEnabled = FindConfigValue<bool>(document, "network", "enabled");
+    if (auto value = FindConfigValue<std::string>(document, "system", "language")) {
+        if (RuntimeScLanguage::IsSupported(*value)) {
+            config.systemLanguage = RuntimeScLanguage::Normalize(*value);
+        } else {
+            std::cerr << "[runtime] Unknown system.language=\"" << *value
+                      << "\", using auto" << std::endl;
+        }
+    }
     config.discordPresenceEnabled = FindConfigValue<bool>(document, "discord", "enabled");
     config.discordClientId = FindConfigValue<std::string>(document, "discord", "client_id");
 
@@ -1214,6 +1224,10 @@ inline std::string RetroRewindRoot(std::string fallback = "") {
     return Get().retroRewindRoot.value_or(std::move(fallback));
 }
 
+inline std::string SystemLanguage(std::string_view fallback = "auto") {
+    return Get().systemLanguage.value_or(std::string(fallback));
+}
+
 inline bool DiscordPresenceEnabled(bool fallback = true) {
     return Get().discordPresenceEnabled.value_or(fallback);
 }
@@ -1250,6 +1264,9 @@ inline void LogLoadedConfig() {
             }
             if (config.graphicsApi) {
                 std::cout << " graphics_api=" << *config.graphicsApi;
+            }
+            if (config.systemLanguage) {
+                std::cout << " language=" << *config.systemLanguage;
             }
             if (config.frameInterpolationFps) {
                 std::cout << " frame_interpolation_fps=" << *config.frameInterpolationFps;

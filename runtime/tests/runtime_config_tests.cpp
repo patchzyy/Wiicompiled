@@ -234,5 +234,23 @@ int main() {
                      RuntimeConfigFile::PortControllerButtonKey(4, 0).empty() &&
                      RuntimeConfigFile::PortControllerButtonKey(0, 12).empty(),
                  "per-port button key layout is wrong")) return 1;
+    {
+        std::istringstream input("[system]\nlanguage = \" IT \"\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "lang-it.toml");
+        if (!Require(config.systemLanguage == std::optional<std::string>{"it"},
+                     "valid system.language was not normalized and loaded")) return 1;
+    }
+    {
+        std::istringstream input("[system]\nlanguage = \"auto\"\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "lang-auto.toml");
+        if (!Require(config.systemLanguage == std::optional<std::string>{"auto"},
+                     "system.language=auto was not loaded")) return 1;
+    }
+    {
+        std::istringstream input("[system]\nlanguage = \"klingon\"\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "lang-bad.toml");
+        if (!Require(!config.systemLanguage,
+                     "unknown system.language was accepted")) return 1;
+    }
     return 0;
 }
