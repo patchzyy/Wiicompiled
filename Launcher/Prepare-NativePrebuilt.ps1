@@ -428,6 +428,12 @@ $provenance = [ordered]@{
 $provenance | ConvertTo-Json -Depth 6 |
     Set-Content -LiteralPath (Join-Path $package 'provenance.json') -Encoding UTF8
 
+# the archives of the game folders name the package they belong to, so they come after provenance.json.
+Invoke-Checked $cmake @('-DACTION=harvest', "-DPACKAGE_DIR=$(ConvertTo-MkwCMakePath $package)",
+    "-DEXPORT_DIR=$(ConvertTo-MkwCMakePath $exportDirectory)",
+    '-P', (Join-Path $runtimeSource 'cmake/NativePrebuiltGames.cmake')) `
+    'Packaging the precompiled game folders' -LogPrefix 'MKWNP'
+
 if (-not $KeepStage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 
 $totalBytes = ($contents | Measure-Object -Property Bytes -Sum).Sum

@@ -1,9 +1,9 @@
 # The native runtime (runtime/src). One definition serves three uses: the OBJECT
 # library the products link from source, the STATIC archives the native prebuilt
-# export ships (mkw_runtime and one mkw_runtime_<folder> per src/games folder), and
-# those archives imported in place of compiling them (mkw_runtime_prebuilt).
+# export ships (mkw_runtime and one mkw_runtime_<folder> per src/games folder with
+# code), and those archives imported in place of compiling them (mkw_runtime_prebuilt).
 
-include("${CMAKE_CURRENT_LIST_DIR}/RuntimeFingerprint.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/NativePrebuiltGames.cmake")
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     set(MKW_HOST_IS_X86_64 TRUE)
@@ -139,10 +139,11 @@ function(mkw_import_prebuilt_runtime target archive)
     mkw_runtime_link_dependencies(${target} INTERFACE)
 endfunction()
 
-# Sets MKW_RUNTIME_USE_PREBUILT in the caller. The archive replaces the
-# runtime's objects only when it was built from exactly this workspace's
-# runtime inputs for the same x86-64 profile.
-function(mkw_select_runtime_provider)
+# Sets in the caller what is left to compile (MKW_RUNTIME_COMPILE, see
+# mkw_runtime_compile_scope), the archive to link for the game's own folder, and the
+# identity of the archives in use. An archive replaces objects only when it was built
+# from exactly this workspace's inputs for the same x86-64 profile.
+function(mkw_select_runtime_provider game_dir)
     set(_archive "${MKW_NP_RUNTIME_ARCHIVE_PATH}")
     set(_exists FALSE)
     if(_archive AND EXISTS "${_archive}")
@@ -179,5 +180,37 @@ function(mkw_select_runtime_provider)
     else()
         message(STATUS "Native runtime: compiled from source (${_reason})")
     endif()
-    set(MKW_RUNTIME_USE_PREBUILT ${_use} PARENT_SCOPE)
+
+    set(_game_fingerprint "")
+    set(_game_archive "")
+    if(_use)
+        mkw_game_fingerprint(_game_fingerprint "${game_dir}")
+    endif()
+    if(_game_fingerprint)
+        get_filename_component(_game "${game_dir}" NAME)
+        mkw_game_prebuilt_decision(_game_archive _reason "${MKW_NP_PACKAGE_DIR}" "${_game}" "${_game_fingerprint}")
+        if(_game_archive)
+            message(STATUS "Game folder: precompiled archive ${_game_archive} (${_reason})")
+        else()
+            message(STATUS "Game folder: compiled from source (${_reason})")
+        endif()
+        mkw_game_code_files(_inputs "${game_dir}")
+        list(TRANSFORM _inputs PREPEND "${game_dir}/")
+        set_property(DIRECTORY "${CMAKE_SOURCE_DIR}" APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_inputs})
+    endif()
+
+    mkw_runtime_compile_scope(_scope "${_use}" "${_game_fingerprint}" "${_game_archive}")
+    if(MKW_REQUIRE_PREBUILT_RUNTIME AND NOT _scope STREQUAL "NONE")
+        message(FATAL_ERROR "The precompiled runtime cannot be used: ${_reason}")
+    endif()
+    set(_identity "")
+    if(_use)
+        mkw_native_package_id(_package "${MKW_NP_PACKAGE_DIR}")
+        set(_identity "${_package}\n${MKW_NP_RUNTIME_FINGERPRINT}\n${_game_fingerprint}\n")
+        set_property(DIRECTORY "${CMAKE_SOURCE_DIR}" APPEND PROPERTY
+            CMAKE_CONFIGURE_DEPENDS "${MKW_NP_PACKAGE_DIR}/provenance.json")
+    endif()
+    set(MKW_RUNTIME_COMPILE ${_scope} PARENT_SCOPE)
+    set(MKW_GAME_RUNTIME_ARCHIVE "${_game_archive}" PARENT_SCOPE)
+    set(MKW_RUNTIME_PREBUILT_IDENTITY "${_identity}" PARENT_SCOPE)
 endfunction()

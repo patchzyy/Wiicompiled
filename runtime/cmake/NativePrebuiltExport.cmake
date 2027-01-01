@@ -87,10 +87,19 @@ mkw_collect_buildsystem_targets("${_mkw_np_aurora_dir}" _mkw_np_all_targets)
 # the scan above cannot see it; it is appended explicitly. The type and closure
 # checks below still apply to it.
 list(APPEND _mkw_np_all_targets "mkw_cryptopp")
-# The game-independent runtime archive and those of the game folders (RuntimeLibrary.cmake).
-# They are outside the probe closure, so they ship only when the harvester builds them explicitly.
+# The game-independent runtime archive (RuntimeLibrary.cmake). It is outside the probe
+# closure, so it ships only when the harvester builds it explicitly. Building it also
+# builds the archives of the game folders, which NativePrebuiltGames.cmake harvests.
 if(TARGET mkw_runtime)
-    list(APPEND _mkw_np_all_targets "mkw_runtime" ${MKW_GAME_RUNTIME_TARGETS})
+    list(APPEND _mkw_np_all_targets "mkw_runtime")
+    set(_mkw_np_game_lines "")
+    foreach(_game IN LISTS MKW_RUNTIME_GAMES)
+        mkw_game_fingerprint(_fingerprint "${CMAKE_CURRENT_SOURCE_DIR}/src/games/${_game}")
+        string(APPEND _mkw_np_game_lines
+            "${_game}|${_fingerprint}|$<TARGET_LINKER_FILE:mkw_runtime_${_game}>\n")
+    endforeach()
+    file(GENERATE OUTPUT "${MKW_NATIVE_PREBUILT_EXPORT_DIR}/games.txt"
+        CONTENT "${_mkw_np_game_lines}")
 endif()
 if(NOT MKW_PLATFORM_WINDOWS)
     set(_mkw_np_mbedtls_targets mbedtls mbedx509 mbedcrypto)

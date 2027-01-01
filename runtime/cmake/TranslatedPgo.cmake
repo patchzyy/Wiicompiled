@@ -25,7 +25,7 @@ set_property(CACHE MKW_TRANSLATED_PGO PROPERTY STRINGS AUTO OFF GENERATE)
 set(MKW_TRANSLATED_PGO_PROFILE "" CACHE FILEPATH
     "Translated-code profile: a .profdata file, or a .tar.xz holding exactly one (empty: the one runtime/pgo has for this game)")
 
-# Filled below and consumed by PublicProducts.cmake.
+# Filled below and consumed by TranslatedCode.cmake and PublicProducts.cmake.
 set(MKW_TRANSLATED_PGO_COMPILE_OPTIONS "")
 set(MKW_TRANSLATED_PGO_GENERATE OFF)
 set(MKW_TRANSLATED_PGO_ORDER "")

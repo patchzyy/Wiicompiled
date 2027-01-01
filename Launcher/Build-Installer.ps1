@@ -131,6 +131,12 @@ function Get-RuntimeSourceFingerprint([string]$RuntimeDirectory, [string]$Depend
     if (-not $line) { throw "RuntimeFingerprint.cmake printed no fingerprint: $($output -join ' ')" }
     return "$line".Substring('runtime_fingerprint='.Length)
 }
+function Test-GameArchives([string]$PackageDirectory, [string]$RuntimeDirectory) {
+    & (Join-Path $portableTools 'CMake\bin\cmake.exe') '-DACTION=check' `
+        "-DPACKAGE_DIR=$(ConvertTo-MkwCMakePath $PackageDirectory)" "-DMKW_RUNTIME_DIR=$(ConvertTo-MkwCMakePath $RuntimeDirectory)" `
+        -P (Join-Path $repoRoot 'runtime\cmake\NativePrebuiltGames.cmake') | Out-Host
+    return $LASTEXITCODE -eq 0
+}
 function Test-NativePrebuiltCurrent([string]$PackageDirectory) {
     $provenancePath = Join-Path $PackageDirectory 'provenance.json'
     if (-not (Test-Path -LiteralPath $provenancePath -PathType Leaf)) { return $false }
@@ -160,7 +166,8 @@ function Test-NativePrebuiltCurrent([string]$PackageDirectory) {
            ($null -ne $recordedThirdParty) -and
            ($recordedThirdParty.Value -eq (Get-MkwThirdPartySourceFingerprint (Join-Path $repoRoot 'runtime\third_party'))) -and
            ($null -ne $recordedRuntime) -and
-           ($recordedRuntime.Value -eq (Get-RuntimeSourceFingerprint (Join-Path $repoRoot 'runtime') $dependencySources))
+           ($recordedRuntime.Value -eq (Get-RuntimeSourceFingerprint (Join-Path $repoRoot 'runtime') $dependencySources)) -and
+           (Test-GameArchives $PackageDirectory (Join-Path $repoRoot 'runtime'))
 }
 $nativePrebuiltPackage = Join-Path $dependencySources 'native_prebuilt'
 if (-not (Test-NativePrebuiltCurrent $nativePrebuiltPackage)) {
@@ -277,6 +284,10 @@ Copy-Item -Path (Join-Path $vcRuntime '*.dll') -Destination (Join-Path $toolkit 
 Copy-Item -Path (Join-Path $vcRuntime '*.dll') -Destination $toolkit
 
 Copy-Directory (Join-Path $repoRoot 'runtime') (Join-Path $workspace 'runtime')
+# other games' folders would only make a Mario Kart Wii installation look outdated.
+Invoke-Checked (Join-Path $portableTools 'CMake\bin\cmake.exe') @('-DACTION=stage', '-DGAMES=RMC',
+    "-DOUTPUT_DIR=$(ConvertTo-MkwCMakePath (Join-Path $workspace 'runtime\src\games'))",
+    '-P', (Join-Path $repoRoot 'runtime\cmake\GameFolders.cmake')) 'Staging the game folder'
 Copy-Directory (Join-Path $repoRoot 'aurora-main') (Join-Path $workspace 'aurora-main')
 # Source trees can contain ignored developer build directories. They are never release inputs.
 $runtimeDeveloperBuild = Join-Path $workspace 'runtime\build'
@@ -297,6 +308,8 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'NativeBuildFlags.ps1') -Destina
     ((Get-MkwNativeFixedConfigureFlags) -join "`n"), [Text.UTF8Encoding]::new($false))
 [IO.Directory]::CreateDirectory((Join-Path $workspace 'Dependencies')) | Out-Null
 foreach ($name in $requiredDependencies) { Copy-Directory (Join-Path $dependencySources $name) (Join-Path $workspace "Dependencies\$name") }
+Get-ChildItem -LiteralPath (Join-Path $workspace 'Dependencies\native_prebuilt\games') -Directory |
+    Where-Object Name -ne 'RMC' | Remove-Item -Recurse -Force
 
 # The translation identity covers the runtime's native registrations through this index (see
 # ToolkitFingerprint), so it is extracted from exactly the staged runtime sources.
@@ -311,6 +324,9 @@ $packagedRuntimeFingerprint = (Get-Content -LiteralPath (Join-Path $workspace 'D
     ConvertFrom-Json).RuntimeSourceFingerprint
 if ($stagedRuntimeFingerprint -ne $packagedRuntimeFingerprint) {
     throw "The staged runtime ($stagedRuntimeFingerprint) does not match the precompiled runtime archive ($packagedRuntimeFingerprint)."
+}
+if (-not (Test-GameArchives (Join-Path $workspace 'Dependencies\native_prebuilt') (Join-Path $workspace 'runtime'))) {
+    throw 'The staged game folder does not match its precompiled archive.'
 }
 # Users' builds run LocalBuild.ps1 under Windows PowerShell 5.1, whatever shell built this
 # installer, so the staged package is accepted (or not) exactly the way theirs will be.

@@ -173,6 +173,15 @@ print(1 if all(provenance.get(v) == current.get(k) for k, v in fields.items()) e
 PY
     )
 fi
+# the archives of the game folders, which like the runtime are only precompiled on x86_64.
+check_game_archives() {
+    "$workspace/Launcher/artifacts/portable-tools/toolchain-$appimagetool_arch/bin/cmake" -DACTION=check \
+        -DPACKAGE_DIR="$1" -DMKW_RUNTIME_DIR="$2" -P "$workspace/runtime/cmake/NativePrebuiltGames.cmake"
+}
+if [[ "$package_current" == "1" && "$appimagetool_arch" == x86_64 ]] &&
+    ! check_game_archives "$native_prebuilt_dir" "$workspace/runtime"; then
+    package_current=0
+fi
 if [[ "$package_current" == "1" ]]; then
     echo "Native prebuilt package is current; reusing $native_prebuilt_dir"
 else
@@ -181,12 +190,18 @@ else
 fi
 mkdir -p "$appdir/native-prebuilt"
 cp -a "$native_prebuilt_dir/." "$appdir/native-prebuilt/"
+if [[ -d "$appdir/native-prebuilt/games" ]]; then
+    find "$appdir/native-prebuilt/games" -mindepth 1 -maxdepth 1 ! -name RMC -exec rm -rf {} +
+fi
 
 echo "Staging the bundled workspace snapshot..."
 mkdir -p "$appdir/workspace/projects"
 for dir in runtime aurora-main projects/mkwii projects/mkwii-ntsc-j projects/mkwii-ntsc-u; do
     cp -r "$workspace/$dir" "$appdir/workspace/$dir"
 done
+# other games' folders would only make a Mario Kart Wii installation look outdated.
+"$workspace/Launcher/artifacts/portable-tools/toolchain-$appimagetool_arch/bin/cmake" -DACTION=stage -DGAMES=RMC \
+    -DOUTPUT_DIR="$appdir/workspace/runtime/src/games" -P "$workspace/runtime/cmake/GameFolders.cmake"
 # Ship source bytes, never submodule checkout pointers or embedded Git databases.
 find "$appdir/workspace" -name .git -prune -exec rm -rf {} +
 # Mirrors Build-Installer.ps1's own staging exclusions exactly: aurora-main/extern/CMakeLists.txt
@@ -219,6 +234,7 @@ if [[ "$appimagetool_arch" == x86_64 ]]; then
         echo "build-appimage.sh: the bundled runtime ($staged_runtime_fingerprint) does not match the precompiled runtime archive ($packaged_runtime_fingerprint)" >&2
         exit 1
     fi
+    check_game_archives "$appdir/native-prebuilt" "$appdir/workspace/runtime"
 fi
 
 # AppRun re-syncs runtime/aurora-main/projects/local-build.sh into the writable cache only when

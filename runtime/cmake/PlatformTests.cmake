@@ -520,6 +520,7 @@ set_target_properties(mkw_audio_backend_ownership_tests mkw_network_receive_test
 add_test(NAME mkw_network_receive_tests COMMAND mkw_network_receive_tests)
 add_test(NAME mkw_windows_seh_order_tests COMMAND "${CMAKE_COMMAND}" "-DSEH_SOURCE=${MKW_TEST_RUNTIME_DIR}/src/main.cpp" -P "${MKW_TEST_RUNTIME_DIR}/tests/windows_seh_order_tests.cmake")
 add_test(NAME mkw_os_exit_order_tests COMMAND "${CMAKE_COMMAND}" -P "${MKW_TEST_RUNTIME_DIR}/tests/os_exit_order_tests.cmake")
+add_test(NAME mkw_game_folders_tests COMMAND "${CMAKE_COMMAND}" "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/game_folders_tests" -P "${MKW_TEST_RUNTIME_DIR}/tests/game_folders_tests.cmake")
 set_tests_properties(mkw_fiber_manager_tests mkw_network_receive_tests PROPERTIES TIMEOUT 60)
 
 target_link_libraries(mkw_nand_settings_tests PRIVATE Threads::Threads)

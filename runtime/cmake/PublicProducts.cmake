@@ -43,35 +43,7 @@ if(NOT _runtime_config MATCHES "GAME_ID\\[\\] = \"([A-Za-z0-9]+)\"")
 endif()
 set(MKW_GAME_ID "${CMAKE_MATCH_1}")
 include("${CMAKE_CURRENT_LIST_DIR}/TranslatedPgo.cmake")
-
-set(MKW_TRANSLATED_VECTOR_OPTIONS -fno-slp-vectorize)
-if(MKW_PLATFORM_WINDOWS AND MKW_HOST_IS_X86_64 AND MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    include(CheckCXXCompilerFlag)
-    check_cxx_compiler_flag("-mllvm -enable-ipra" MKW_SUPPORTS_TRANSLATED_IPRA)
-    if(MKW_SUPPORTS_TRANSLATED_IPRA)
-        # Pack adjacent register copies and keep live values across local helper calls.
-        set(MKW_TRANSLATED_VECTOR_OPTIONS -fslp-vectorize "SHELL:-mllvm -enable-ipra")
-    endif()
-    if(MKW_TRANSLATED_X86_PROFILE STREQUAL "v4")
-        # LLVM's greedy allocator rematerializes high XMM constants at nearly every cold call.
-        check_cxx_compiler_flag("-O2 -mllvm -regalloc=basic" MKW_SUPPORTS_OPTIMIZED_BASIC_REGALLOC)
-        if(MKW_SUPPORTS_OPTIMIZED_BASIC_REGALLOC)
-            list(APPEND MKW_TRANSLATED_VECTOR_OPTIONS "SHELL:-mllvm -regalloc=basic")
-        endif()
-    endif()
-endif()
-
-function(mkw_apply_translated_compile_options target)
-    target_compile_options(${target} PRIVATE
-        -O2 ${MKW_TRANSLATED_PPC_FP_OPTIONS} ${MKW_TRANSLATED_VECTOR_OPTIONS} -mllvm -hot-cold-split=true -w -pipe)
-    # state-free bodies are System V on Windows, and Windows writes exception frames below RSP
-    if(MKW_PLATFORM_WINDOWS)
-        target_compile_options(${target} PRIVATE -mno-red-zone)
-    endif()
-    if(MKW_TRANSLATED_PGO_COMPILE_OPTIONS)
-        target_compile_options(${target} PRIVATE ${MKW_TRANSLATED_PGO_COMPILE_OPTIONS})
-    endif()
-endfunction()
+mkw_select_translated_options()
 
 # Translated shard TUs are the memory-hungry compiles; everything else in the build is
 # comparatively small. A dedicated Ninja job pool caps how many of them run at once so the
@@ -82,52 +54,37 @@ if(MKW_TRANSLATED_COMPILE_JOBS GREATER 0)
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS "mkw_translated=${MKW_TRANSLATED_COMPILE_JOBS}")
 endif()
 
-# Translated shards build for MKW_TRANSLATED_X86_PROFILE, which equals the runtime profile unless
-# MKW_TRANSLATED_X86_CPU_PROFILE raises it. Applied where the baseline arch goes, so the default
-# command line is unchanged.
-function(mkw_apply_translated_arch target)
-    if(NOT MKW_HOST_IS_X86_64)
-        mkw_apply_baseline_arch(${target})
-        return()
-    endif()
-    target_compile_options(${target} PRIVATE -march=x86-64-${MKW_TRANSLATED_X86_PROFILE})
-    if(MKW_TRANSLATED_X86_PROFILE STREQUAL "v2")
-        target_compile_definitions(${target} PRIVATE MKW_X86_CPU_PROFILE_V2=1)
-    endif()
-endfunction()
-
 function(mkw_bound_translated_compiles target)
     if(MKW_TRANSLATED_COMPILE_JOBS GREATER 0)
         set_property(TARGET ${target} PROPERTY JOB_POOL_COMPILE mkw_translated)
     endif()
 endfunction()
 
-function(mkw_configure_translated_target target)
-    mkw_configure_object_target(${target})
-    target_compile_features(${target} PRIVATE cxx_std_20)
-    target_compile_definitions(${target} PRIVATE MKW_TRANSLATED_CODE=1)
-    mkw_apply_translated_compile_options(${target})
-    mkw_bound_translated_compiles(${target})
-endfunction()
-
 # the game being built may have its own folder of runtime sources
 string(SUBSTRING "${MKW_GAME_ID}" 0 3 MKW_GAME_FOLDER)
-file(GLOB_RECURSE MKW_GAME_SOURCES CONFIGURE_DEPENDS "${MKW_RUNTIME_SOURCE_DIR}/src/games/${MKW_GAME_FOLDER}/*.cpp")
+set(MKW_GAME_DIR "${MKW_RUNTIME_SOURCE_DIR}/src/games/${MKW_GAME_FOLDER}")
+file(GLOB _game_entries "${MKW_GAME_DIR}/*")
+if(IS_DIRECTORY "${MKW_GAME_DIR}" AND NOT _game_entries)
+    message(FATAL_ERROR
+        "${MKW_GAME_DIR} is empty. Run git submodule update --init runtime/src/games/${MKW_GAME_FOLDER}")
+endif()
+mkw_game_sources(MKW_GAME_SOURCES "${MKW_GAME_DIR}")
 
-mkw_select_runtime_provider()
-if(MKW_RUNTIME_USE_PREBUILT)
+mkw_select_runtime_provider("${MKW_GAME_DIR}")
+if(MKW_RUNTIME_COMPILE STREQUAL "ALL")
+    mkw_add_runtime_library(mkw_runtime_common OBJECT ${SOURCES} ${MKW_GAME_SOURCES})
+else()
     set(MKW_RUNTIME_PREBUILT_TARGETS mkw_runtime_prebuilt)
     mkw_import_prebuilt_runtime(mkw_runtime_prebuilt "${MKW_NP_RUNTIME_ARCHIVE_PATH}")
-    if(MKW_GAME_SOURCES)
-        string(REGEX REPLACE "(\\.[a-z]+)$" "_${MKW_GAME_FOLDER}\\1" _game_archive "${MKW_NP_RUNTIME_ARCHIVE_PATH}")
-        mkw_import_prebuilt_runtime(mkw_game_runtime_prebuilt "${_game_archive}")
+    if(MKW_GAME_RUNTIME_ARCHIVE)
+        mkw_import_prebuilt_runtime(mkw_game_runtime_prebuilt "${MKW_GAME_RUNTIME_ARCHIVE}")
         list(APPEND MKW_RUNTIME_PREBUILT_TARGETS mkw_game_runtime_prebuilt)
+    elseif(MKW_RUNTIME_COMPILE STREQUAL "GAME")
+        mkw_add_runtime_library(mkw_game_runtime OBJECT ${MKW_GAME_SOURCES})
     endif()
-    # A replacement archive can carry an older mtime than the last link, so relink on fingerprint change.
+    # A replacement archive can carry an older mtime than the last link, so relink when its identity changes.
     set(MKW_RUNTIME_PREBUILT_STAMP "${CMAKE_BINARY_DIR}/mkw_runtime_prebuilt.stamp")
-    file(CONFIGURE OUTPUT "${MKW_RUNTIME_PREBUILT_STAMP}" CONTENT "${MKW_NP_RUNTIME_FINGERPRINT}\n")
-else()
-    mkw_add_runtime_library(mkw_runtime_common OBJECT ${SOURCES} ${MKW_GAME_SOURCES})
+    file(CONFIGURE OUTPUT "${MKW_RUNTIME_PREBUILT_STAMP}" CONTENT "${MKW_RUNTIME_PREBUILT_IDENTITY}")
 endif()
 
 add_library(mkw_game_data OBJECT ${MKW_GAME_DATA_SOURCES})
@@ -222,6 +179,9 @@ function(mkw_configure_product target)
         # linkers resolve the runtime's references to translated functions.
         target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${MKW_RUNTIME_PREBUILT_TARGETS}>")
         set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${MKW_RUNTIME_PREBUILT_STAMP}")
+    endif()
+    if(TARGET mkw_game_runtime)
+        target_sources(${target} PRIVATE $<TARGET_OBJECTS:mkw_game_runtime>)
     endif()
     target_sources(${target} PRIVATE $<TARGET_OBJECTS:mkw_game_data>)
     if(MKW_TRANSLATED_PGO_GENERATE)
@@ -383,6 +343,8 @@ function(mkw_add_product_icon target)
     if(MKW_PLATFORM_WINDOWS)
         add_library(${target}_icon OBJECT "${MKW_RUNTIME_SOURCE_DIR}/resources/${target}.rc")
         target_sources(${target} PRIVATE $<TARGET_OBJECTS:${target}_icon>)
+        set_property(SOURCE "${MKW_RUNTIME_SOURCE_DIR}/resources/${target}.rc" APPEND PROPERTY
+            OBJECT_DEPENDS "${MKW_RUNTIME_SOURCE_DIR}/resources/${target}.ico")
     elseif(MKW_PLATFORM_LINUX)
         set(icon "${MKW_RUNTIME_SOURCE_DIR}/resources/${target}.png")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${icon}")
@@ -394,9 +356,30 @@ function(mkw_add_product_icon target)
     endif()
 endfunction()
 
+# puts a product alone in play/. the folder is emptied before each link, so nothing of an older
+# build stays behind. the support files are copied after linking, so a change to them links again.
+function(mkw_use_play_folder target)
+    set(_play "${CMAKE_BINARY_DIR}/play")
+    set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_play}")
+    add_custom_command(TARGET ${target} PRE_LINK
+        COMMAND ${CMAKE_COMMAND} -E rm -rf "${_play}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_play}" VERBATIM)
+    file(GLOB_RECURSE _assets LIST_DIRECTORIES false RELATIVE "${MKW_RUNTIME_SOURCE_DIR}"
+        CONFIGURE_DEPENDS "${MKW_RUNTIME_SOURCE_DIR}/assets/*")
+    mkw_hash_files(_hash "assets" "${MKW_RUNTIME_SOURCE_DIR}" ${_assets})
+    set(_stamp "${CMAKE_BINARY_DIR}/play_assets.stamp")
+    file(CONFIGURE OUTPUT "${_stamp}" CONTENT "${_hash}\n")
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${_stamp}")
+    list(TRANSFORM _assets PREPEND "${MKW_RUNTIME_SOURCE_DIR}/")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_assets})
+endfunction()
+
 add_executable(WiiCompiled "${MKW_BASE_PRODUCT_SOURCE}")
 mkw_configure_product(WiiCompiled)
 mkw_add_product_icon(WiiCompiled)
+if(MKW_PLAY_FOLDER)
+    mkw_use_play_folder(WiiCompiled)
+endif()
 target_sources(WiiCompiled PRIVATE $<TARGET_OBJECTS:mkw_base_registration>)
 target_precompile_headers(WiiCompiled PRIVATE
     "${MKW_RUNTIME_SOURCE_DIR}/include/mkw_pch.h")
@@ -423,7 +406,7 @@ else()
     message(STATUS "RetroRewind target disabled (run translate-mod and emit-build-shards)")
 endif()
 
-# mkw_runtime_common gets the same flags from mkw_add_runtime_library.
+# mkw_runtime_common and mkw_game_runtime get the same flags from mkw_add_runtime_library.
 set(MKW_ALL_BUILD_TARGETS
     mkw_game_data mkw_base_shared mkw_base_registration mkw_base_sensitive mkw_retro_sensitive
     mkw_retro_rewind_functions mkw_retro_registration WiiCompiled RetroRewind)
@@ -434,6 +417,7 @@ foreach(target IN LISTS MKW_ALL_BUILD_TARGETS)
     if(TARGET ${target})
         if(target IN_LIST MKW_TRANSLATED_BUILD_TARGETS)
             mkw_apply_translated_arch(${target})
+            mkw_bound_translated_compiles(${target})
         else()
             mkw_apply_baseline_arch(${target})
         endif()
