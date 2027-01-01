@@ -3,6 +3,8 @@
 #include "hle/controller_status_contract.h"
 #include "game_hooks.h"
 #include "input_bindings.h"
+#include "netplay_input.h"
+#include "netplay_session.h"
 #include "wiimote_host.h"
 
 #include <atomic>
@@ -15,8 +17,8 @@ namespace {
 
 std::atomic<bool> g_rumbleEnabled{true};
 
-void WritePadStatus(uint32_t base, const PADStatus& status) {
-    const auto guestStatus = PadStatusContract::Encode({
+PadStatusContract::GuestStatus EncodePadStatus(const PADStatus& status) {
+    return PadStatusContract::Encode({
         status.button,
         status.stickX,
         status.stickY,
@@ -28,11 +30,31 @@ void WritePadStatus(uint32_t base, const PADStatus& status) {
         status.analogB,
         status.err,
     });
+}
+
+void WritePadStatus(uint32_t base, const PadStatusContract::GuestStatus& guestStatus) {
     uint8_t* dst = Memory::GetPointer(base, guestStatus.size());
     std::memcpy(dst, guestStatus.data(), guestStatus.size());
 }
 
+uint32_t ReadLocalPads(PADStatus* statuses) {
+    const uint32_t mask = PADRead(statuses);
+    InputBindings::Apply(statuses);
+    if (g_gameHooks.adjustPads) g_gameHooks.adjustPads(statuses);
+    return mask;
+}
+
 } // namespace
+
+Netplay::InputDetail::Pad Netplay::InputDetail::CapturePad() {
+    if (!LocalPadConnected() || !PADInit()) return {};
+    // aurora loads the saved keyboard mode on first init. leave its bindings intact.
+    PADSetKeyboardActive(0, FALSE);
+    PADStatus statuses[PAD_CHANMAX]{};
+    const uint32_t mask = ReadLocalPads(statuses);
+    if (statuses[0].err != PAD_ERR_NONE) return {};
+    return {EncodePadStatus(statuses[0]), (mask & PAD_CHAN0_BIT) != 0};
+}
 
 extern "C" bool PAD_HLE_RumbleEnabled()
 {
@@ -60,15 +82,18 @@ extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
 
     // aurora resolves button pulls while preserving native trigger travel and input capture.
     PADStatus statuses[PAD_CHANMAX]{};
-    uint32_t rumbleMask = PADRead(statuses);
-
-    InputBindings::Apply(statuses);
-    if (g_gameHooks.adjustPads) {
-        g_gameHooks.adjustPads(statuses);
-    }
+    const bool synchronized = Netplay::Active();
+    uint32_t rumbleMask = synchronized ? 0 : ReadLocalPads(statuses);
 
     try {
         for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
+            const auto address = statusPtr + static_cast<uint32_t>(i * PadStatusContract::kGuestStatusSize);
+            if (synchronized) {
+                const auto& pad = Netplay::InputDetail::PadForSlot(i);
+                if (pad.rumble) rumbleMask |= PAD_CHAN0_BIT >> i;
+                WritePadStatus(address, pad.status);
+                continue;
+            }
             const s8 error = Wiimote::OwnsGamepad(i) ? PAD_ERR_NO_CONTROLLER : statuses[i].err;
             if (error != PAD_ERR_NONE) {
                 statuses[i] = {};
@@ -78,8 +103,7 @@ extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
                     rumbleMask &= ~(PAD_CHAN0_BIT >> i);
                 }
             }
-            WritePadStatus(statusPtr + static_cast<uint32_t>(i * PadStatusContract::kGuestStatusSize),
-                           statuses[i]);
+            WritePadStatus(address, EncodePadStatus(statuses[i]));
         }
     } catch (const Memory::AccessViolation&) {
         return 0;
@@ -103,6 +127,12 @@ PPC_NATIVE_OVERRIDE(PADRecalibrate, PAD__Recalibrate_HLE, uint32_t, (uint32_t ma
 
 extern "C" void PAD__ControlMotor_HLE(int32_t chan, uint32_t command)
 {
+    if (Netplay::Active()) {
+        if (chan < 0 || chan >= PAD_CHANMAX || static_cast<unsigned>(chan) != Netplay::LocalSlot() ||
+            !Netplay::InputDetail::LocalPadConnected()) return;
+        if (command == PAD_MOTOR_RUMBLE && !Netplay::InputDetail::PadForSlot(chan).rumble) return;
+        chan = 0;
+    }
     if (command == PAD_MOTOR_RUMBLE && !g_rumbleEnabled.load(std::memory_order_relaxed)) {
         command = PAD_MOTOR_STOP;
     }

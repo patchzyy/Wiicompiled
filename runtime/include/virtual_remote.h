@@ -61,7 +61,7 @@ public:
     void Reset(Extension extension);
     void SetSniffInterval(uint16_t slots);
     void Output(const uint8_t* data, size_t size, const RemoteInput& input);
-    bool Pop(std::vector<uint8_t>& report, const RemoteInput& input, uint64_t nowUs);
+    bool Pop(std::vector<uint8_t>& report, const RemoteInput& input, uint64_t nowUs, bool measuredAccel = false);
     // what the game played since the last call, 6 kHz mono
     std::vector<int16_t> TakeSound() { return std::exchange(m_sound, {}); }
 
@@ -74,7 +74,7 @@ private:
     void SwitchMotionPlus(uint8_t mode);
     void WriteMotionPlus(uint8_t reg, uint8_t value);
     void AdvanceMotionPlus(const RemoteInput& input, uint64_t nowUs);
-    void FollowMotion(const RemoteInput& input);
+    void FollowMotion(const RemoteInput& input, bool measuredAccel);
     void MotionPlusData(uint8_t* out, const RemoteInput& input) const;
 
     // yamaha adpcm

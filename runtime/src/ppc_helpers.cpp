@@ -6,6 +6,7 @@
 #include "isa/big_endian.h"
 #include "guest_flat_memory.h"
 #include "memory.h"
+#include "netplay_clock.h"
 #include "runtime_log.h"
 #include "timebase_contract.h"
 
@@ -137,6 +138,7 @@ uint64_t InitialTimeBase()
 const uint64_t g_timeBaseOrigin = InitialTimeBase();
 
 uint64_t GetTimeBase() {
+    if (const auto ticks = Netplay::Clock::Read()) return ticks;
     const auto elapsed = std::chrono::steady_clock::now() - g_timeBaseStart;
     const auto nanoseconds =
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();

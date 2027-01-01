@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "netplay_clock.h"
 #include "guest_function_imports.h"
 #include "guest_interrupt_context.h"
 #include "hle/os/guest_interrupt_scope.h"
@@ -301,6 +302,7 @@ extern "C" uint32_t AIGetDMABytesLeft_HLE()
         std::lock_guard<std::mutex> lock(g_ai.mutex);
         if (!g_ai.dma.enabled) return g_ai.dma.BytesLeft();
         // a guest can spin on this register without ever entering the scheduler.
+        Netplay::Clock::Poll();
         AdvanceDmaLocked();
         if (g_ai.tickActive || (!g_ai.dma.startPending && !g_ai.dma.completed && !g_ai.dma.interruptPending)) {
             return g_ai.dma.BytesLeft();
@@ -458,16 +460,16 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
 
 namespace {
 
-// Wall-clock delta since the previous poll, from whichever pump ran it. All
+// elapsed time since the previous poll, from whichever pump ran it. All
 // pumps live on the guest thread, so the one thread_local cursor is shared and
 // no interval is ever counted twice or dropped between them.
 uint32_t ConsumeAudioPollDeltaMicros()
 {
     using Clock = std::chrono::steady_clock;
-    static thread_local Clock::time_point lastPoll = Clock::now();
+    static thread_local Clock::time_point lastPoll = Netplay::Clock::Now();
 
     // even a zero delta can service a block left over from an earlier poll.
-    const Clock::time_point now = Clock::now();
+    const Clock::time_point now = Netplay::Clock::Now();
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - lastPoll);
     if (elapsed.count() < 0 || elapsed > kMaxCatchUp) {
         lastPoll = now;

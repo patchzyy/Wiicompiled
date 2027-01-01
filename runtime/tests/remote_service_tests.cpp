@@ -200,9 +200,9 @@ int SDLCALL SDL_hid_read_timeout(SDL_hid_device* device, unsigned char* data, si
 
 #else
 
-static bool WaitUntil(auto ready) {
+static bool WaitUntil(auto ready, std::chrono::seconds timeout = std::chrono::seconds(2)) {
     using namespace std::chrono_literals;
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
         if (ready()) return true;
         std::this_thread::sleep_for(1ms);
@@ -226,6 +226,28 @@ int main(int argc, char** argv) {
     }
     if (mode == "only-first") {
         CHECK(client->IsAttached(0) && !client->IsAttached(1) && client->Waiting() == 0);
+        Wiimote::DisconnectRemoteService();
+        return 0;
+    }
+    if (mode == "netplay-reconnect") {
+        CHECK(client->IsAttached(1) && WaitUntil([&] { return client->ConsumeWake(0); }));
+        client->OnLinkStateChanged(0, LinkState::Ready);
+        client->Disconnect(0);
+        // the guest stalls until the same device has already reconnected
+        CHECK(WaitUntil([&] { return !client->IsAttached(0) && client->Waiting() == 1; }, std::chrono::seconds(6)));
+        CHECK(!client->IsAttached(2) && !client->IsAttached(3));
+        client->OnLinkStateChanged(0, LinkState::Down);
+        CHECK(WaitUntil([&] { return client->ConsumeWake(0); }));
+        CHECK(client->IsAttached(1));
+        Wiimote::DisconnectRemoteService();
+        return 0;
+    }
+    if (mode == "netplay-reserved" || mode == "normal-reuse") {
+        CHECK(!client->IsAttached(0) && client->IsAttached(1));
+        Wiimote::ReserveRemoteSlots(0b0010);
+        const bool pinned = mode == "netplay-reserved";
+        CHECK(WaitUntil([&] { return client->IsAttached(pinned ? 2 : 0); }));
+        CHECK(!client->IsAttached(pinned ? 0 : 2));
         Wiimote::DisconnectRemoteService();
         return 0;
     }

@@ -121,6 +121,7 @@ void RiivoAddRoot(std::vector<RuntimeRiivolution::Overlay>& overlays, fs::path r
 }
 
 std::vector<RuntimeRiivolution::Overlay> RiivoDiscoverRoots() {
+    if (RuntimeConfigFile::NetplayRequested()) return {};
     std::vector<RuntimeRiivolution::Overlay> overlays;
 
     // Discovery order is precedence order: DVDInit applies the roots in

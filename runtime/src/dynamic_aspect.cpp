@@ -1,5 +1,6 @@
 #include "aurora_events.h"
 #include "game_hooks.h"
+#include "netplay_clock.h"
 
 #include <atomic>
 
@@ -14,6 +15,11 @@ bool g_policyDirty = false;
 
 void FitCanvas(uint32_t surfaceWidth, uint32_t surfaceHeight) {
     if (g_gameHooks.fitCanvas == nullptr) {
+        return;
+    }
+    // match the guest's widescreen setting independently of the local viewport.
+    if (Netplay::Clock::Enabled()) {
+        g_gameHooks.fitCanvas(1280, 720, true);
         return;
     }
     if (g_forceAspect) {
@@ -32,6 +38,7 @@ void UpdateMkwDynamicAspectSurface(uint32_t surfaceWidth, uint32_t surfaceHeight
         g_policyDirty = true;
     }
     if (surfaceWidth == 0 || surfaceHeight == 0) {
+        if (Netplay::Clock::Enabled()) FitCanvas(surfaceWidth, surfaceHeight);
         return;
     }
     if (g_policyDirty) {

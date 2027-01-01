@@ -4,6 +4,7 @@
 #include "gx_sync_support/copy_observation.h"
 #include "memory_slow_test_support.h"
 #include "gfx/clear.hpp"
+#include "gfx/readback/readback.hpp"
 #include "gx/readback.hpp"
 #include "gx/texture.hpp"
 #include "__gx.h"
@@ -94,7 +95,9 @@ uint32_t MemoryInline::Read32Slow(uint32_t address) {
 GXColor DecodeGxColor(uint32_t word) {
     return {u8(word >> 24), u8(word >> 16), u8(word >> 8), u8(word)};
 }
-void EnsureAuroraFrameActive() {}
+void EnsureAuroraFrameActive() {
+    if (Netplay::Clock::Enabled()) g_auroraFrameActive = true;
+}
 static unsigned g_pokeSnapshots;
 static uint32_t g_pokeChannels;
 extern "C" uint32_t AuroraRefreshPokes() {
@@ -109,8 +112,14 @@ extern "C" GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size
     std::memset(dest, 0x50 + static_cast<int>((static_cast<const uint8_t*>(copy) - g_guestBytes.data()) >> 8), size);
     return GX_TRUE;
 }
+extern "C" GXBool AuroraReadbackWaitDisplay(AuroraReadbackStream stream, void* dest, u32 size) {
+    AuroraReadbackDest result{.key = 0, .dest = dest, .size = size};
+    return AuroraReadbackGet(stream, &result, 1);
+}
+static bool g_displayFailed;
 extern "C" GXBool AuroraReadbackDisplayToRam(u32 address, void* dest, u32 size) {
     ++g_downloads;
+    if (g_displayFailed) return GX_FALSE;
     std::memset(dest, 0x80 + (address >> 12), size);
     return GX_TRUE;
 }
@@ -186,6 +195,11 @@ protected:
         });
     }
     void TearDown() override {
+        GxWorker::Sync();
+        aurora::g_config.inlineFifo = false;
+        Netplay::Clock::ticks = 0;
+        Netplay::invalidFrame = false;
+        g_displayFailed = false;
         GxWorker::Stop();
         aurora::gx::fifo::drain();
         aurora::gx::fifo::end_frame();
@@ -286,6 +300,17 @@ TEST_P(GxCopyTest, PeekARGBReturnsTheColorInGuestOrder) {
     EXPECT_EQ(BigEndian::Read32(g_guestBytes.data() + 4), 0xff122233u);
     EXPECT_EQ(g_guestBytes[3], 0x55u);
     EXPECT_EQ(g_guestBytes[8], 0x55u);
+}
+
+TEST_P(GxCopyTest, NetplayPeeksRequestCurrentPixelsAndStopOnFailure) {
+    Netplay::Clock::Start();
+    GX__PeekARGB(0, 0, kGuestBase);
+    EXPECT_EQ(g_pokeSnapshots, 1u);
+    EXPECT_FALSE(Netplay::invalidFrame);
+    g_pokeChannels = AURORA_PEEK_COLOR;
+    GX__PeekZ(0, 0, kGuestBase);
+    EXPECT_EQ(g_pokeSnapshots, 2u);
+    EXPECT_TRUE(Netplay::invalidFrame);
 }
 
 TEST_P(GxCopyTest, FirstPeekAfterPokesRefreshesBothChannelsOnce) {
@@ -531,6 +556,65 @@ TEST_P(GxCopyTest, DirectLoadsFetchTheRequestedDisplayBufferWithoutAnInvalidate)
     EXPECT_EQ(g_downloads, 2u);
 }
 
+TEST_P(GxCopyTest, FailedDisplayReadCannotSilentlyContinueNetplay) {
+    GX__SetDispCopySrc(0, 0, 16, 4);
+    GX__SetDispCopyDst(16, 4);
+    GX__SetDispCopyYScale(1.0f);
+    g_displayFailed = true;
+    GX__CopyDisp(kGuestBase, GX_FALSE);
+    Read(kGuestBase);
+    EXPECT_FALSE(Netplay::invalidFrame);
+    Netplay::Clock::Start();
+    GX__CopyDisp(kGuestBase, GX_FALSE);
+    Read(kGuestBase);
+    EXPECT_TRUE(Netplay::invalidFrame);
+}
+
+TEST_P(GxCopyTest, BusyDisplayPageUsesOnlyTheLatestCompletedCopy) {
+    constexpr uint32_t size = 4 * 1280;
+    constexpr uint32_t neighbour = kGuestBase + size + 96;
+    GX__SetDispCopySrc(0, 0, 640, 4);
+    GX__SetDispCopyDst(640, 4);
+    GX__SetDispCopyYScale(1.0f);
+    Netplay::Clock::Start();
+    GX__CopyDisp(kGuestBase, GX_FALSE);
+    EXPECT_EQ(Read(neighbour), 0);
+    EXPECT_EQ(g_downloads, 1u);
+    EXPECT_EQ(g_frameJoins, 0u);
+    EXPECT_TRUE(stub::readbackJobs.empty());
+
+    GX__CopyDisp(kGuestBase, GX_FALSE);
+    if (GetParam()) {
+        Drain();
+        EXPECT_TRUE(stub::readbackJobs.empty());
+        EXPECT_EQ(Read(kGuestBase), 0x81);
+        EXPECT_EQ(g_downloads, 2u);
+        return;
+    }
+    namespace rb = aurora::gfx::readback;
+    ASSERT_EQ(stub::readbackJobs.size(), 1u);
+    rb::complete_job(*stub::readbackJobs.back(), std::vector<uint8_t>(size, 0x63));
+    Write(neighbour, 0x22);
+    EXPECT_EQ(Read(kGuestBase), 0x63);
+    EXPECT_EQ(Read(kGuestBase + size - 1), 0x63);
+    EXPECT_EQ(Read(neighbour), 0x22);
+    EXPECT_EQ(g_downloads, 1u);
+
+    GX__CopyDisp(kGuestBase, GX_FALSE);
+    GX__CopyDisp(kGuestBase, GX_FALSE);
+    ASSERT_EQ(stub::readbackJobs.size(), 3u);
+    rb::complete_job(*stub::readbackJobs[1], std::vector<uint8_t>(size, 0x44));
+    EXPECT_EQ(Read(kGuestBase | 0x40000000u), 0x81);
+    EXPECT_EQ(g_downloads, 2u) << "early read must wait for the current pixels";
+    rb::complete_job(*stub::readbackJobs[2], std::vector<uint8_t>(size, 0x99));
+    EXPECT_EQ(Read(kGuestBase), 0x81);
+
+    for (unsigned i = 0; i < kReadMemory + 5; ++i) GX__CopyDisp(kGuestBase, GX_FALSE);
+    EXPECT_EQ(stub::readbackJobs.size(), 3u + kReadMemory);
+    EXPECT_EQ(Read(neighbour), 0x22);
+    EXPECT_EQ(g_downloads, 3u);
+}
+
 TEST_P(GxCopyTest, DisplayCopiesPreserveRowPadding) {
     GX__SetDispCopySrc(0, 0, 16, 4);
     GX__SetDispCopyDst(32, 4);
@@ -714,6 +798,24 @@ TEST_P(GxCopyTest, ReplacedCopiesAreNeverFetched) {
     EXPECT_EQ(g_downloads, 1u);
     Drain();
     EXPECT_FALSE(HasTexture(kGuestBase + 0x1000));
+}
+
+TEST_P(GxCopyTest, DisplayNeighbourDoesNotForceAnotherBufferOnAnUntouchedPage) {
+    constexpr uint32_t size = 4 * 1280;
+    constexpr uint32_t other = kGuestBase + size + 32;
+    GX__SetDispCopySrc(0, 0, 640, 4);
+    GX__SetDispCopyDst(640, 4);
+    GX__SetDispCopyYScale(1.0f);
+    GX__CopyDisp(kGuestBase, GX_FALSE);
+    GX__CopyDisp(other, GX_FALSE);
+    Drain();
+    EXPECT_EQ(Read(other + size + 32), 0);
+    EXPECT_EQ(g_downloads, 1u);
+    EXPECT_EQ(Read(other + size - 1), 0x82);
+    EXPECT_EQ(g_guestBytes[size - 1], 0);
+    EXPECT_EQ(Read(kGuestBase + size - 1), 0x81);
+    EXPECT_EQ(g_downloads, 2u);
+    EXPECT_TRUE(g_heldPages.empty());
 }
 
 TEST_P(GxCopyTest, CopiesThatShareAPageArriveTogether) {
@@ -986,6 +1088,31 @@ TEST_P(GxCopyTest, DepthProbeReadsBackWithoutTheWait) {
     EXPECT_FALSE(stub::readbackJobs.empty());
     EXPECT_EQ(g_guestBytes[probe - kGuestBase], 0xff);
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
+}
+
+TEST_P(GxCopyTest, NetplayDepthProbesBelongToTheirOwnCopy) {
+    Netplay::Clock::Start();
+    aurora::g_config.inlineFifo = true;
+    g_guestBytes.fill(0x55);
+#if !defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
+    GuestFlat::g_requiresCheckedAccess = true;
+#endif
+    GX__SetTexCopySrc(0, 0, 8, 8);
+    GX__SetTexCopyDst(64, 64, GX_TF_Z8, GX_FALSE);
+    GX__CopyTex(kGuestBase, GX_FALSE);
+    Drain();
+#if !defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
+    GuestFlat::g_requiresCheckedAccess = false;
+#endif
+    EXPECT_TRUE(stub::readbackJobs.empty());
+    EXPECT_EQ(g_guestBytes[0], 0x55);
+    EXPECT_EQ(aurora::gx::g_gxState.copyTextures.at(GuestToHostPtr(kGuestBase)).width, 8u);
+    EXPECT_EQ(Read(kGuestBase + 0x400), 0x55);
+    EXPECT_EQ(Read(kGuestBase), 0x50);
+    EXPECT_EQ(Read(kGuestBase + 32), 0x55);
+    EXPECT_EQ(Read(kGuestBase + 256), 0x50);
+    EXPECT_EQ(g_downloads, 1u);
+    EXPECT_FALSE(Netplay::invalidFrame);
 }
 
 TEST_P(GxCopyTest, StridedDepthDoesNotBecomeAPackedProbe) {
@@ -1287,6 +1414,18 @@ TEST_P(GxCopyTest, DisplayCopyWithoutAFrameDrainsCommandsAndSkipsPresentation) {
     GX__CopyDisp(kGuestBase + 512, GX_FALSE);
     EXPECT_EQ(g_overlayDraws, 1u);
     EXPECT_EQ(g_presents, 1u);
+}
+
+TEST_P(GxCopyTest, NetplayReacquiresFrameForLatchedDisplayCopy) {
+    g_auroraFrameActive = false;
+    GxWorker::Run([] { GXSetDrawDone(); });
+    Netplay::Clock::Start();
+    GX_HLE_PresentDisplayCopy(true);
+    Netplay::Clock::ticks = 0;
+    EXPECT_EQ(g_drawDoneCallbacks.load(), 1u);
+    EXPECT_EQ(g_overlayDraws, 1u);
+    EXPECT_EQ(g_presents, 1u);
+    EXPECT_EQ(g_gxFrameCount, 1);
 }
 
 TEST_P(GxCopyTest, DisplayCopyRetainsPresentationAndInlineRenderWorkerJoin) {

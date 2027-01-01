@@ -32,6 +32,7 @@ constexpr size_t kSiteCount = static_cast<size_t>(WaitSite::Count);
 constexpr std::array<const char*, kSiteCount> kSiteNames{
     "Other", "GXDrawDone", "GXGetVtx", "EndFrameSync",
     "BeginFrameSync", "FrameSlot", "VI", "AudioJoin", "GxRingBackpressure", "Events",
+    "Netplay", "DisplayCopy", "InlineBegin", "GxReadback", "DiscRead",
 };
 
 thread_local Clock::duration t_wait{};

@@ -1,9 +1,14 @@
 // gx_copy.cpp - Framebuffer Copy Operations
 #include "gx_internal.h"
+#include "netplay_probe.h"
 #include "gx_copy_readback.h"
 #include "gx_copy_regs.h"
 #include "guest_wait.h"
 #include "isa/big_endian.h"
+#include "netplay_clock.h"
+#include "netplay_session.h"
+#include "perf_stats.h"
+#include "runtime_log.h"
 #include "vi_frame_cadence.h"
 #include "../os/os_interrupt.h"
 
@@ -30,16 +35,24 @@ struct DispCopyState {
     float yScale = 0;
 } g_dispCopyState;
 
-// only a read following a batch of pixel writes needs a synchronous snapshot.
+// offline, only a read following a batch of pixel writes needs a synchronous snapshot.
 uint32_t g_pokesPending = 0;
 
 void FlushPokesForPeek(uint32_t channel) {
-    if (GxWorker::OnWorker() || !(g_pokesPending & channel)) return;
+    if (Netplay::Clock::Enabled()) {
+        static std::once_flag depth, color;
+        std::call_once(channel == AURORA_PEEK_DEPTH ? depth : color, [channel] {
+            RT_LOGF(RT_TAG_GX, "netplay readback at gx frame %d: %s\n", g_gxFrameCount,
+                    channel == AURORA_PEEK_DEPTH ? "GXPeekZ" : "GXPeekARGB");
+        });
+    }
+    if (GxWorker::OnWorker() || (!Netplay::Clock::Enabled() && !(g_pokesPending & channel))) return;
     GuestWait::BlockCallbacks block;
     EnsureAuroraFrameActive();
     uint32_t captured = 0;
     GxWorker::Run([&captured] { captured = AuroraRefreshPokes(); });
     GxWorker::Sync();
+    if (Netplay::Clock::Enabled() && !(captured & channel)) Netplay::invalidFrame.store(true, std::memory_order_relaxed);
     g_pokesPending &= ~captured;
 }
 
@@ -347,6 +360,7 @@ static void SetDisplayCopyAddress(uint32_t da) {
 
 template <typename Copy>
 static void CopyDisplay(uint32_t da, const DispCopyState& state, bool clear, Copy copy) {
+    if (Netplay::Probe::current) Netplay::Probe::current->Add(0x1000000 | unsigned(clear));
     const XfbCopy xfb = XfbCopyFrom(da, state);
     const auto present = VI_HLE_SetXfbReady(xfb, clear);
     EnsureAuroraFrameActive();
@@ -366,8 +380,13 @@ static void CopyDisplay(uint32_t da, const DispCopyState& state, bool clear, Cop
         GxWorker::Submit(copy);
     } else {
         copy();
-        // ImGui draw lists remain owned by the render worker until encoding completes.
-        aurora_wait_for_frame_worker();
+        if (Netplay::Clock::Enabled() && !GxWorker::OnWorker()) {
+            // the inline fifo has consumed guest memory. the frozen frame owns its remaining draws.
+            GxCopyReadback::PrefetchDisplay(da & ~31u);
+        } else {
+            PerfStats::WaitScope wait{PerfStats::WaitSite::DisplayCopy};
+            aurora_wait_for_frame_worker();
+        }
     }
     if (present != XfbPresent::Wait) GX_HLE_PresentDisplayCopy(present == XfbPresent::Paced);
 }
@@ -381,6 +400,8 @@ extern "C" void GX__CopyDisp(uint32_t da, uint32_t c) {
 
 void GX_HLE_PresentDisplayCopy(bool paced) {
     ++g_gxFrameCount;
+    // vi can present a latched copy without going through CopyDisplay again.
+    if (Netplay::Clock::Enabled()) EnsureAuroraFrameActive();
     if (!g_auroraFrameActive.load(std::memory_order_acquire)) {
         // drain the guest commands without drawing the overlay or ending an unopened frame.
         GxWorker::ResetDrawWaits();
@@ -414,7 +435,7 @@ CopyExtents ExtentsOf(const TexCopyState& copy) {
     return out;
 }
 
-// aurora writes the smallest depth copies back by itself, a few frames late
+// offline, aurora writes the smallest depth copies back by itself a few frames late.
 bool HasDepthProbe(const TexCopyState& copy, const EfbCopyRange& range) {
     constexpr uint32_t kDepthProbeBytes = 256;
     return (copy.dstFormat & _GX_TF_ZTF) && range.PackedSize() <= kDepthProbeBytes;
@@ -432,7 +453,7 @@ void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy, std::opti
         (format == GX_TF_RGB5A3 || format == GX_TF_RGB565 || format == GX_TF_RGBA8);
     const auto targetWidth = partial ? copy.dstWidth : width;
     // a packed depth probe would write through the guest's row padding.
-    const bool stridedProbe = HasDepthProbe(copy, range) && range.stride &&
+    const bool stridedProbe = !Netplay::Clock::Enabled() && HasDepthProbe(copy, range) && range.stride &&
         range.stride != range.rowBytes && range.span != range.rowBytes;
     const bool adjust = !stridedProbe && (targetWidth != copy.dstWidth || height != copy.dstHeight);
     GXSetTexCopySrc(copy.srcLeft, copy.srcTop, srcWidth, srcHeight);
@@ -447,7 +468,12 @@ void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy, std::opti
 // memory gets the copy once the game looks at it.
 void DeferCopyToMemory(uint32_t da, const TexCopyState& copy) {
     const auto range = ExtentsOf(copy).range;
-    if (range.span && !HasDepthProbe(copy, range) && !GxWorker::OnWorker()) GxCopyReadback::Defer(da, range);
+    if (!range.span || GxWorker::OnWorker()) return;
+    if (!HasDepthProbe(copy, range)) {
+        GxCopyReadback::Defer(da, range);
+    } else if (Netplay::Clock::Enabled()) {
+        GxCopyReadback::Defer(da, range, GxCopyReadback::Source::DepthProbe);
+    }
 }
 } // namespace
 

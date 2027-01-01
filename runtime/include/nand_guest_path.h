@@ -1,11 +1,31 @@
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
 
 namespace RuntimeNandGuestPath {
+
+inline bool Aliases(const std::filesystem::path& path, const std::filesystem::path& candidate) {
+    std::error_code ec;
+    return !candidate.empty() && std::filesystem::equivalent(path, candidate, ec);
+}
+
+inline bool Includes(const std::filesystem::path& path, const std::filesystem::path& candidate) {
+    if (path.empty() || candidate.empty()) return false;
+    if (std::mismatch(path.begin(), path.end(), candidate.begin(), candidate.end()).first == path.end() ||
+        Aliases(path, candidate)) return true;
+    // a directory may have another spelling on a case-insensitive host.
+    std::error_code ec;
+    if (!std::filesystem::is_directory(path, ec)) return false;
+    for (auto parent = candidate.parent_path(); !parent.empty(); parent = parent.parent_path()) {
+        if (Aliases(path, parent)) return true;
+        if (parent == parent.root_path()) break;
+    }
+    return false;
+}
 
 inline std::string_view WorkingDirectory(std::string_view buffer) {
     const auto end = buffer.find('\0');

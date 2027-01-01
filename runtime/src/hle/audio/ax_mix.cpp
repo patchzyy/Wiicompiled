@@ -11,6 +11,7 @@
 #include "hle_stubs.h"
 #include "isa/big_endian.h"
 #include "memory.h"
+#include "netplay_clock.h"
 #include "ppc_runtime.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
@@ -324,7 +325,8 @@ private:
             PushMail(kDspSync);
         }
 
-        const bool deferred = m_mixWorkerEnabled && scan.auxInputs.canDefer && EnsureMixWorker();
+        const bool deferred = m_mixWorkerEnabled && scan.auxInputs.canDefer &&
+                              !Netplay::Clock::Enabled() && EnsureMixWorker();
         m_deferredAux = deferred;
         m_auxInCount = 0;
         if (deferred) {
@@ -1468,6 +1470,7 @@ void SelectProgram(bool runsProgram) {
 
 // WIICOMPILED_DSP forces the real program (native) or the mixer (anything else).
 std::optional<bool> ForcedMixer() {
+    if (Netplay::Clock::Enabled()) return std::nullopt;
     static const char* const mode = std::getenv("WIICOMPILED_DSP");
     if (!mode) return std::nullopt;
     return std::string_view(mode) != "native";

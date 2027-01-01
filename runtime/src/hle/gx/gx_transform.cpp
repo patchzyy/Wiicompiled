@@ -1,5 +1,6 @@
 // gx_transform.cpp - Viewport, Projection, and Matrix Functions
 #include "gx_stream_common.h"
+#include "netplay_probe.h"
 #include "game_hooks.h"
 #include <dolphin/gx/GXCommandList.h>
 
@@ -151,6 +152,7 @@ extern "C" void GX__LoadPosMtxImm(uint32_t ma, uint32_t id) {
     const void* raw = GuestToHostPtr(ma, 48);
     if (!raw) return;
     const auto mtx = GxStream::ReadBEF32Array<12>(raw);
+    if (Netplay::Probe::current) Netplay::Probe::current->Position(mtx);
     if (IsDisplayListActive()) {
         RecordImmediateMtx(mtx, id * 4, 3, 4);
         return;
@@ -167,6 +169,7 @@ static void LoadIndexedMtx(uint16_t index, uint32_t id) {
     constexpr size_t words = Attr == GX_POS_MTX_ARRAY ? 12 : 9;
     const auto apply = [id, index](const std::array<float, words>& src, const void* raw) {
         if constexpr (Attr == GX_POS_MTX_ARRAY) {
+            if (Netplay::Probe::current) Netplay::Probe::current->Position(src);
             GXLoadPosMtxImm(src.data(), id);
             if (g_hleGxState.matrixObject) {
                 GXSetPosMtxObject(id, g_hleGxState.matrixObject, index);

@@ -7,6 +7,27 @@ namespace Translator.Tests;
 
 public sealed class NewGameRelTests
 {
+    [Fact]
+    public void OrdersModulesAndSelectsCopiesBySlashSeparatedDiscPath()
+    {
+        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        var disc = PrepareDisc(workspace, "");
+        var files = Path.Combine(disc, "files");
+        var nested = Directory.CreateDirectory(Path.Combine(files, "a")).FullName;
+        File.WriteAllBytes(Path.Combine(files, "a0.rel"), Module(2, 1));
+        File.WriteAllBytes(Path.Combine(nested, "b.rel"), Module(3, 1));
+        var copy = LoadableModule(1);
+        File.WriteAllBytes(Path.Combine(files, "a0.bin"), copy);
+        File.WriteAllBytes(Path.Combine(nested, "b.bin"), copy);
+
+        workspace.RunChecked(["new-game", disc]);
+        var directory = Path.Combine(workspace.Root, "projects", "test01");
+        var project = TranslationProjectConfig.Load(Path.Combine(directory, "recomp.yml"));
+        var assets = Path.Combine(directory, "Assets");
+        Assert.Equal(["a/b.rel", "a0.rel", "a/b.bin"],
+            project.Inputs.Rels.Select(rel => Path.GetRelativePath(assets, rel.Path).Replace('\\', '/')));
+    }
+
     [Theory]
     [InlineData("/sys/mpls_movie/player.dol", true)]
     [InlineData("sys/mpls_movie/player.dol", false)]

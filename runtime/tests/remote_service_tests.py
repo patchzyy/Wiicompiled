@@ -117,6 +117,46 @@ def check_player_lights(service, client, env):
         host.stdin.close()
 
 
+def check_netplay_remote(service, client, env):
+    with child(service, env=dict(env, TEST_REMOTE_TWO="1"), stdout=subprocess.PIPE, encoding="utf-8") as host:
+        lines = queue.Queue()
+        threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()
+
+        def send(command):
+            host.stdin.write(command + "\n")
+            host.stdin.flush()
+
+        def launch(command, mode):
+            send(command)
+            expect_line(lines, "launched")
+            subprocess.run([client, mode], env=env, check=True, timeout=10)
+
+        expect_line(lines, "netplay-v1")
+        idle = "v1\t0\t0\t0\t\t{}\t{}\t-\t-"
+        expect_line(lines, idle.format("0,-1,0,1", "0,-1,0,2"))
+        for invalid in ("", " p2 1 0 0", " 0 1 2 0", " 3 1 0 0"):
+            send("launch-netplay" + invalid)
+            expect_line(lines, "stale")
+
+        launch("launch-netplay 2 1 0 0", "netplay-reconnect")
+        expect_line(lines, idle.format("0,-1,0,3", "0,-1,0,1"))
+        send("ended")
+
+        # lose the selected connection before the game even opens the channel
+        send("launch-netplay 1 3 0 0")
+        expect_line(lines, "launched")
+        send("disconnect 0")
+        # wait for a full rescan, so a dead handle cannot mask a slot takeover
+        send("disconnect 1")
+        missing = idle.format("-", "0,-1,0,4")
+        expect_line(lines, missing)
+        subprocess.run([client, "netplay-reserved"], env=env, check=True, timeout=5)
+        expect_line(lines, missing)
+        send("ended")
+        launch("launch 0 4 0 0", "normal-reuse")
+        host.stdin.close()
+
+
 def main(service, client):
     env = os.environ.copy()
     env.pop("WIICOMPILED_REMOTE_SESSION", None)
@@ -126,6 +166,7 @@ def main(service, client):
     env["WIICOMPILED_REMOTE_SESSION"] = uuid.uuid4().hex
     subprocess.run([client, "unavailable"], env=env, check=True, timeout=5)
     check_player_lights(service, client, env)
+    check_netplay_remote(service, client, env)
     with child(service, env=dict(env, TEST_REMOTE_RECONNECT="1"), stdout=subprocess.PIPE, encoding="utf-8") as host:
         lines = queue.Queue()
         threading.Thread(target=read_status, args=(host.stdout, lines), daemon=True).start()

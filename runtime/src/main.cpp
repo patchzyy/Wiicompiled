@@ -86,6 +86,8 @@
 #endif
 #include "runtime_product.h"
 #include "recomp_mod_loader.h"
+#include "nand_path.h"
+#include "netplay_session.h"
 #include <aurora/aurora.h>
 #include <aurora/gfx.h>
 #include <dolphin/gx/GXAurora.h>
@@ -1660,6 +1662,20 @@ int RuntimeMain(int argc, char** argv) {
             ShutdownProcessTranscript();
             return EXIT_FAILURE;
         }
+        if (RuntimeConfigFile::NetplayRequested()) {
+            if (RecompMod::HasRegisteredMods()) {
+                throw std::invalid_argument("Netplay requires an unmodified game build.");
+            }
+            const auto startup = Netplay::Initialize();
+            if (startup == Netplay::Startup::Closed) {
+                ShutdownProcessTranscript();
+                return EXIT_SUCCESS;
+            }
+            if (startup != Netplay::Startup::Ready) {
+                throw std::runtime_error("Could not join the local WiiWizard session.");
+            }
+            (void)RuntimeNandPath::DiscoverNandRootPath();
+        }
         RuntimeConfigFile::LogLoadedConfig();
         if (!g_headless && RuntimeConfigFile::DiscordPresenceEnabled()) {
             DiscordPresence::Initialize(RuntimeConfigFile::DiscordClientId(), DiscInfo::Title());
@@ -1717,6 +1733,7 @@ int RuntimeMain(int argc, char** argv) {
             auroraConfig.windowPosX, auroraConfig.windowPosY);
         auroraConfig.allowJoystickBackgroundEvents = !g_headless;
         auroraConfig.startHidden = g_headless;
+        auroraConfig.inlineFifo = Netplay::Active();
         auroraConfig.disableCopyFilter = RuntimeConfigFile::DisableCopyFilter(true);
         // Dolphin-style custom textures. Aurora indexes <userPath>/texture_replacements
         // once during aurora_initialize, so both knobs only take effect on the next launch.
@@ -1801,8 +1818,10 @@ int RuntimeMain(int argc, char** argv) {
 
 #if defined(__linux__)
         auto& transcript = GetProcessTranscriptState();
-        g_graphicsRetry.Arm(argv, {transcript.savedStdoutFd, transcript.stdoutPipeWriteFd},
-                            {transcript.savedStderrFd, transcript.stderrPipeWriteFd});
+        if (!Netplay::Active()) {
+            g_graphicsRetry.Arm(argv, {transcript.savedStdoutFd, transcript.stdoutPipeWriteFd},
+                                {transcript.savedStderrFd, transcript.stderrPipeWriteFd});
+        }
 #endif
         const AuroraInfo auroraInfo = aurora_initialize(0, nullptr, &auroraConfig);
 #if defined(__linux__)

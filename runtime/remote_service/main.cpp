@@ -50,7 +50,7 @@ uint8_t ExtensionId(const std::string& name) {
 }
 
 // four connection numbers in player order. zero is empty and p keeps a remote parked.
-bool AssignPlayers(std::string_view args, bool launch) {
+bool AssignPlayers(std::string_view args, PlayerAssignment assignment) {
     PhysicalPlayers players;
     for (auto& player : players) {
         if (!args.starts_with(' ')) return false;
@@ -61,7 +61,7 @@ bool AssignPlayers(std::string_view args, bool launch) {
         if (error != std::errc{} || (player.parked && !player.connection)) return false;
         args.remove_prefix(end - args.data());
     }
-    return args.empty() && AssignPhysicalPlayers(players, launch);
+    return args.empty() && AssignPhysicalPlayers(players, assignment);
 }
 
 Packet Text(Kind kind, const std::string& message) {
@@ -92,11 +92,15 @@ class Service {
     }
 
     void Command(const std::string& line) {
-        if (line == "launch" || line.starts_with("launch ")) {
+        constexpr std::string_view netplayLaunch = "launch-netplay";
+        const bool netplay = line == netplayLaunch || line.starts_with("launch-netplay ");
+        if (netplay || line == "launch" || line.starts_with("launch ")) {
             const bool withPlayers = line != "launch";
+            const auto assignment = netplay ? PlayerAssignment::LaunchNetplay : PlayerAssignment::Launch;
+            const auto args = std::string_view(line).substr(netplay ? netplayLaunch.size() : 6);
             if (playing || (withPlayers && launched)) {
                 std::cout << "busy" << std::endl;
-            } else if (withPlayers && (!started || !AssignPlayers(std::string_view(line).substr(6), true))) {
+            } else if (withPlayers && (!started || !AssignPlayers(args, assignment))) {
                 std::cout << "stale" << std::endl;
             } else {
                 // stays set while the game restarts
@@ -109,6 +113,7 @@ class Service {
         } else if (line == "ended") {
             launchUntil = {};
             launched = false;
+            if (!playing) ReleaseNetplayRemote();
             inGame = playing;
         } else if (line == "release") {
             if (!playing) Enable(false, true);
@@ -118,7 +123,7 @@ class Service {
         } else if (line == "pair" && started) {
             host.StartPairing();
         } else if (started && !inGame && line.starts_with("assign ")) {
-            AssignPlayers(std::string_view(line).substr(6), false);
+            AssignPlayers(std::string_view(line).substr(6), PlayerAssignment::Update);
         } else if (started && !inGame && line.starts_with("disconnect-id ")) {
             const auto id = std::string_view(line).substr(14);
             uint32_t connection = 0;
@@ -253,6 +258,7 @@ class Service {
 #endif
         reservedSlots = 0;
         rumble = autoPair = true;
+        if (!launched) ReleaseNetplayRemote();
         ResetPhysicalSession();
         inGame = launched;
         Enable(enabled);
@@ -263,6 +269,7 @@ public:
         if (!channel.Listen()) return 1;
         // older launchers ignore unrecognized lines and keep using the v1 snapshots
         std::cout << "players-v1" << std::endl;
+        std::cout << "netplay-v1" << std::endl;
         Enable(true);
         std::thread reader(ReadCommands);
         for (;;) {

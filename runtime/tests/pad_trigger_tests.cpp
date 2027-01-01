@@ -10,6 +10,10 @@ namespace {
 std::array<PADStatus, PAD_CHANMAX> g_hostPads{};
 u32 g_rumble = PAD_CHAN0_BIT | PAD_CHAN1_BIT;
 bool g_initialized = false;
+bool g_netplay = false;
+bool g_keyboard = false;
+uint32_t g_selected = 7, g_assigned = 7;
+u32 g_motorPort = PAD_CHANMAX;
 
 // raw buttons can stay held while aurora has captured their input.
 [[maybe_unused]] bool TestGamepadButton(SDL_Gamepad*, SDL_GamepadButton button) {
@@ -21,6 +25,15 @@ bool g_initialized = false;
 #include "../src/hle/input/pad.cpp"
 #undef SDL_GetGamepadButton
 
+namespace Netplay {
+InputDetail::LocalController controller;
+std::array<InputDetail::Pad, 4> replayPads{};
+bool Active() noexcept { return g_netplay; }
+unsigned LocalSlot() noexcept { return 3; }
+bool InputDetail::LocalPadConnected() { return controller.UsesPad(g_selected, g_assigned); }
+const InputDetail::Pad& InputDetail::PadForSlot(size_t slot) { return replayPads.at(slot); }
+}
+
 namespace Wiimote {
 bool OwnsGamepad(uint32_t port) { return port == 1; }
 }
@@ -31,12 +44,14 @@ void Apply(PADStatus*) noexcept {}
 }
 
 BOOL PADInit() { g_initialized = true; return TRUE; }
+void PADSetKeyboardActive(u32 port, BOOL active) { if (port == 0) g_keyboard = active != FALSE; }
 BOOL PADReset(u32) { return TRUE; }
 BOOL PADRecalibrate(u32) { return TRUE; }
-void PADControlMotor(u32, u32) {}
+void PADControlMotor(u32 port, u32) { g_motorPort = port; }
 u32 PADRead(PADStatus* pads) {
     if (!g_initialized) return 0;
     std::copy(g_hostPads.begin(), g_hostPads.end(), pads);
+    if (g_keyboard) pads[0] = {};
     return g_rumble;
 }
 s32 PADGetIndexForPort(u32 port) { return port == 0 ? 0 : -1; }
@@ -119,5 +134,46 @@ int main() {
     host.err = PAD_ERR_NONE;
     Check(PAD__Read_HLE(1) == (PAD_CHAN0_BIT | PAD_CHAN2_BIT) && pads[6] == 255 && pads[10] == 0,
           "reconnection restores input and rumble");
+
+    using Netplay::InputDetail::LocalController;
+    using Netplay::InputDetail::CapturePad;
+    g_keyboard = true;
+    Check(PAD__Read_HLE(1) == (PAD_CHAN0_BIT | PAD_CHAN2_BIT) && g_keyboard && pads[6] == 0,
+          "offline reads leave the saved keyboard mode active");
+    g_netplay = true;
+    Check(PAD__Read_HLE(1) == 0 && ClearedWithError(pads, 0xff), "netplay waits for the first synchronized sample");
+    for (auto selector : {"", "mapped:", "gamecube:", "invalid:pad", "physical", "mapped:pad:2"}) {
+        Netplay::controller = LocalController::Parse(selector);
+        const auto sample = CapturePad();
+        Check(ClearedWithError(sample.status.data(), 0xff) && !sample.rumble && g_keyboard,
+              "headless and remote sessions never submit an extra gamecube pad");
+    }
+    Check(Netplay::controller.source == LocalController::Source::Mapped && Netplay::controller.deviceId == "pad:2",
+          "mapped remotes keep the selected gamepad ordinal");
+    Check(LocalController::Parse("physical").source == LocalController::Source::Physical,
+          "physical input stays on the launcher's remote slot");
+    Netplay::controller = LocalController::Parse("gamecube:pad:2");
+    g_assigned = 8;
+    Check(ClearedWithError(CapturePad().status.data(), 0xff) && g_keyboard,
+          "an unrelated pad on port zero cannot take over");
+    g_selected = g_assigned = 0;
+    Check(ClearedWithError(CapturePad().status.data(), 0xff), "no controller stays disconnected in keyboard mode");
+    g_selected = g_assigned = 12;
+    Netplay::replayPads[3] = CapturePad();
+    Check(!g_keyboard && Netplay::controller.deviceId == "pad:2" && Netplay::replayPads[3].status[6] == 255,
+          "the selected gamepad reconnects with its mapping despite saved keyboard mode");
+    Netplay::replayPads[1] = Netplay::replayPads[3];
+    host.triggerLeft = 0;
+    Check(PAD__Read_HLE(1) == (PAD_CHAN1_BIT | PAD_CHAN3_BIT) && ClearedWithError(pads, 0xff) &&
+          hidden[6] == 255 && pads[3 * PadStatusContract::kGuestStatusSize + 6] == 255,
+          "the local mapping cannot override synchronized slots between retraces");
+    PAD__ControlMotor_HLE(1, PAD_MOTOR_RUMBLE);
+    Check(g_motorPort == PAD_CHANMAX, "a remote player's rumble stays off local hardware");
+    g_assigned = 13;
+    PAD__ControlMotor_HLE(3, PAD_MOTOR_RUMBLE);
+    Check(g_motorPort == PAD_CHANMAX, "delayed rumble cannot reach a replacement gamepad");
+    g_assigned = g_selected;
+    PAD__ControlMotor_HLE(3, PAD_MOTOR_RUMBLE);
+    Check(g_motorPort == 0, "netplay routes local rumble to the source controller");
     return g_failures == 0 ? 0 : 1;
 }

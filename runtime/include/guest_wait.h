@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hle_stubs.h"
+#include "netplay_clock.h"
 
 namespace GuestWait {
 
@@ -34,7 +35,8 @@ inline void ServiceGuestTiming() {
     // processor and the GX worker. The pumps below run guest callbacks on the guest stack and
     // touch the alarm queue and other single-threaded guest state, so only the guest thread may
     // run them.
-    if (!t_runningGuest || t_callbacksBlocked) {
+    // a renderer stall is local to this peer and must not schedule guest work.
+    if (!t_runningGuest || t_callbacksBlocked || Netplay::Clock::Enabled()) {
         return;
     }
     // Aurora can block inside FIFO drains before control returns to GX HLE, for as long as a

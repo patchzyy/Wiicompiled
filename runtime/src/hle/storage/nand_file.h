@@ -2,6 +2,7 @@
 
 #include "host_file.h"
 #include "nand_commit.h"
+#include "nand_guest_path.h"
 #include "nand_settings.h"
 
 #include <algorithm>
@@ -86,24 +87,8 @@ inline std::optional<uint8_t> SafeClosedFlag(uint8_t mark, uint8_t access) {
     return std::nullopt;
 }
 
-inline bool Aliases(const std::filesystem::path& path, const std::filesystem::path& candidate) {
-    std::error_code ec;
-    return !candidate.empty() && std::filesystem::equivalent(path, candidate, ec);
-}
-
-inline bool Includes(const std::filesystem::path& path, const std::filesystem::path& candidate) {
-    if (path.empty() || candidate.empty()) return false;
-    if (std::mismatch(path.begin(), path.end(), candidate.begin(), candidate.end()).first == path.end() ||
-        Aliases(path, candidate)) return true;
-    // a directory may have another spelling on a case-insensitive host.
-    std::error_code ec;
-    if (!std::filesystem::is_directory(path, ec)) return false;
-    for (auto parent = candidate.parent_path(); !parent.empty(); parent = parent.parent_path()) {
-        if (Aliases(path, parent)) return true;
-        if (parent == parent.root_path()) break;
-    }
-    return false;
-}
+using RuntimeNandGuestPath::Aliases;
+using RuntimeNandGuestPath::Includes;
 
 inline void RenameNoReplace(const std::filesystem::path& from, const std::filesystem::path& to,
                             std::error_code& error) {
@@ -289,6 +274,7 @@ struct Handle {
     bool exclusive = false;
     bool written = false;
     std::shared_ptr<std::atomic_bool> failed;
+    NandCommit::Storage storage = NandCommit::Storage::Persistent;
 };
 
 class Table {
@@ -309,7 +295,7 @@ class Table {
             }
         }
         return NandCommit::Request{who, handle.file, std::move(handle.path),
-                                   std::move(handle.target), handle.mode >= 2, std::move(handle.failed)};
+                                   std::move(handle.target), handle.mode >= 2, std::move(handle.failed), handle.storage};
     }
 
 public:
@@ -348,12 +334,16 @@ public:
         return NAND_RESULT_UNKNOWN;
     }
 
-    int32_t Open(const std::filesystem::path& path, int32_t mode, OpenKind kind) {
+    int32_t Open(const std::filesystem::path& path, int32_t mode, OpenKind kind,
+                 NandCommit::Storage storage = NandCommit::Storage::Persistent) {
         namespace fs = std::filesystem;
         NandCommit::WaitForPendingCommits();
         const bool safeWrite = kind == OpenKind::Safe && mode >= 2;
-        bool seed = kind != OpenKind::Ios && mode >= 2;
+        // only persistent saves need a recovery copy for plain writes. safe opens
+        // always keep their exclusive shadow until close, even on temporary nand.
+        bool seed = safeWrite || (kind == OpenKind::Plain && mode >= 2 && storage == NandCommit::Storage::Persistent);
         Handle handle;
+        handle.storage = storage;
         handle.path = path;
         handle.mode = mode;
         for (const auto& entry : handles) {
@@ -372,6 +362,7 @@ public:
                 handle.path = live.path;
                 handle.target = live.target;
                 handle.failed = live.failed;
+                handle.storage = live.storage;
                 seed = false;
                 break;
             } else if (Aliases(path, live.path) || Aliases(path, live.target)) {

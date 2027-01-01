@@ -12,6 +12,7 @@
 
 #include "abi_bridge.h"
 #include "memory.h"
+#include "netplay_clock.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "fiber_manager.h"
@@ -63,10 +64,8 @@ void ClearOutstandingPark(uint32_t threadPtr)
 
 void ScheduleSleepTimer(uint32_t threadPtr, uint64_t ticks)
 {
-    using Clock = std::chrono::steady_clock;
-
     const auto duration = TimeBaseContract::TicksToDuration(ticks);
-    const auto deadline = Clock::now() + duration;
+    const auto deadline = Netplay::Clock::Now() + duration;
 
     std::lock_guard<std::mutex> lock(gSleepTimerMutex);
     std::erase_if(gSleepTimers, [threadPtr](const SleepTimerEntry& entry) {
@@ -92,7 +91,7 @@ bool ProcessSleepTimers(CpuContext* cpu)
     bool processedAny = false;
     constexpr size_t kMaxTimersPerCall = 64;
     size_t processedCount = 0;
-    const auto now = Clock::now();
+    const auto now = Netplay::Clock::Now();
     while (processedCount < kMaxTimersPerCall) {
         SleepTimerEntry timer{0, {}};
         {
@@ -176,6 +175,7 @@ bool ProcessSleepTimers(CpuContext* cpu)
             std::lock_guard<std::mutex> lock(gOutstandingParkMutex);
             outstanding.assign(gOutstandingParks.begin(), gOutstandingParks.end());
         }
+        if (Netplay::Clock::Enabled()) std::sort(outstanding.begin(), outstanding.end());
         // Decide who to heal under the lock, but resume OUTSIDE it: the resume
         // re-enters the scheduler and thus this function, and holding the lock
         // across it is a guaranteed self-deadlock.
@@ -191,7 +191,7 @@ bool ProcessSleepTimers(CpuContext* cpu)
                     ++it;
                 }
             }
-            const auto reconcileNow = Clock::now();
+            const auto reconcileNow = Netplay::Clock::Now();
             for (const uint32_t threadPtr : outstanding) {
                 if (SleepTimerIsPending(threadPtr)) {
                     strandFirstSeen.erase(threadPtr);

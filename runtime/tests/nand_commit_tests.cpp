@@ -1,4 +1,5 @@
 #include "nand_commit.h"
+#include "netplay_config.h"
 #include "../src/hle/storage/nand_file.h"
 #include "../src/hle/storage/nand_usage.h"
 
@@ -461,12 +462,67 @@ static int ExitChild(const fs::path& root) {
     std::exit(0);
 }
 
-static void DrainOnExit(const char* self, const fs::path& root) {
-    std::string command = "\"" + std::string(self) + "\" exit-child \"" + root.string() + "\"";
+static void TemporarySaves(const fs::path& root) {
+    using NandFile::OpenKind;
+    constexpr auto temporary = NandCommit::Storage::Temporary;
+    NandFile::Table table;
+    const auto path = root / "session.bin";
+    const auto shadow = root / "session.bin.nandsafe.tmp";
+    WriteFile(path, "abcdef");
+    const auto writer = table.Open(path, 3, OpenKind::Plain, temporary);
+    Require(writer >= 0 && !fs::exists(shadow) && table.Get(writer)->target.empty(),
+            "plain session open copied the file");
+    const auto reader = table.Open(path, 1, OpenKind::Ios, temporary);
+    Require(reader >= 0 && table.Open(path, 2, OpenKind::Safe, temporary) == NAND_RESULT_OPENFD,
+            "exclusive session writer stole an open file");
+    char buffer[6]{};
+    Require(NandFile::Write(*table.Get(writer), "x", 1) == 1 &&
+            NandFile::Read(table.Get(reader)->file, 1, buffer, 6) == 6 &&
+            std::string_view(buffer, 6) == "xbcdef", "session reader missed a plain write");
+    Require(table.Close("read", reader) == 0 && table.Close("write", writer) == 0, "plain session close failed");
+    const auto safe = table.Open(path, 3, OpenKind::Safe, temporary);
+    Require(safe >= 0 && fs::exists(shadow) && table.Open(path, 1, OpenKind::Plain, temporary) == NAND_RESULT_OPENFD,
+            "session safe open lost its private shadow");
+    Require(NandFile::Write(*table.Get(safe), "y", 1) == 1 && ReadFile(path) == "xbcdef",
+            "session safe write published early");
+    const auto close = table.CloseAsync("safe", safe);
+    Require(close && close->done.load() && close->result == 0 && ReadFile(path) == "ybcdef" && !fs::exists(shadow),
+            "session safe close did not publish before its callback");
+    const auto failed = table.Open(path, 3, OpenKind::Safe, temporary);
+    Require(failed >= 0 && NandFile::Write(*table.Get(failed), "z", 1) == 1, "failed shadow setup");
+    table.Get(failed)->failed->store(true);
+    Require(table.Close("failed", failed) < 0 && ReadFile(path) == "ybcdef" && !fs::exists(shadow),
+            "session safe close published a failed write");
+    const auto normal = table.Open(path, 3, OpenKind::Plain);
+    Require(normal >= 0 && fs::exists(shadow) && table.Close("normal", normal) == 0,
+            "session environment disabled recovery on persistent storage");
+}
+
+static int NetplayChild(const fs::path& root) {
+#ifdef _WIN32
+    if (_wputenv_s(L"WIICOMPILED_NETPLAY_V1", L"fixture") ||
+        _wputenv_s(L"WIICOMPILED_NETPLAY_NAND", root.c_str())) return 1;
+#else
+    if (setenv("WIICOMPILED_NETPLAY_V1", "fixture", 1) ||
+        setenv("WIICOMPILED_NETPLAY_NAND", root.c_str(), 1)) return 1;
+#endif
+    if (RuntimeConfigFile::NetplayDirectory() != root) return 1;
+    TemporarySaves(root);
+    const auto target = root / "netplay-save";
+    const auto pending = NandCommit::CommitAsync(ShadowClose(target, "new"));
+    return pending->done.load() && pending->result == 0 && ReadFile(target) == "new" ? 0 : 1;
+}
+
+static void RunChild(const char* self, const fs::path& root, const char* mode) {
+    std::string command = "\"" + std::string(self) + "\" " + mode + " \"" + root.string() + "\"";
 #ifdef _WIN32
     command = "\"" + command + "\""; // cmd.exe strips the outer pair
 #endif
-    Require(std::system(command.c_str()) == 0, "exit child ran");
+    Require(std::system(command.c_str()) == 0, mode);
+}
+
+static void DrainOnExit(const char* self, const fs::path& root) {
+    RunChild(self, root, "exit-child");
     for (int i = 0; i < 16; ++i) {
         Require(ReadFile(root / std::to_string(i)) == std::string(256 * 1024, char('a' + i)), "drained at exit");
     }
@@ -481,6 +537,9 @@ void TestClusterCache() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "netplay-child") {
+        return NetplayChild(argv[2]);
+    }
     if (argc == 3 && std::string(argv[1]) == "exit-child") {
         return ExitChild(argv[2]);
     }
@@ -505,6 +564,7 @@ int main(int argc, char** argv) {
         FailedWriteKeepsOriginal(root);
 #endif
         DrainOnExit(argv[0], root);
+        RunChild(argv[0], root, "netplay-child");
         std::cout << "nand commit tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << "\n";

@@ -13,6 +13,7 @@
 #define PPC_NATIVE_OVERRIDE_VOID(...)
 #include "../src/hle/gx/gx_worker.cpp"
 #include "../src/hle/gx/gx_frame.cpp"
+#include "../src/dynamic_aspect.cpp"
 #include "../src/hle/gx/gx_utils.cpp"
 #include "../src/hle/gx/gx_objects.cpp"
 #include "../src/hle/gx/gx_texture.cpp"
@@ -44,7 +45,8 @@ void InvalidateEfbCopyDestinationsForRange(uint32_t, uint32_t, std::span<const u
 void GxCopyReadback::Overwritten(uint32_t, uint32_t) {}
 std::vector<uint32_t> GxCopyReadback::CacheOp(uint32_t, uint32_t, bool) { return {}; }
 extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t, uint32_t) {}
-void UpdateMkwDynamicAspectSurface(uint32_t, uint32_t) {}
+void VILockAspectRatio(int, int) {}
+void VIUnlockAspectRatio() {}
 void VI_HLE_PollRetrace(CpuContext*) {}
 namespace Wiimote {
 void SampleGamepad() {}
@@ -83,18 +85,25 @@ void PerfStats::OnGxWorkerFrame() noexcept {}
 // join its render worker and run the registered callback meanwhile.
 static AuroraFrameWorkerWaitCallback g_auroraWait = nullptr;
 static bool g_presentable = true;
+static unsigned g_failedBegins = 0;
+static unsigned g_eventPumps = 0;
 static void JoinRenderWorker() {
     if (g_auroraWait != nullptr) {
         g_auroraWait();
     }
 }
 const AuroraEvent* aurora_update() {
+    ++g_eventPumps;
     JoinRenderWorker();
     static const AuroraEvent none{};
     return &none;
 }
 AuroraDisplayMode aurora_get_display_mode() { return AURORA_DISPLAY_MODE_WINDOWED; }
-bool aurora_begin_frame() { return true; }
+bool aurora_begin_frame() {
+    if (!g_failedBegins) return true;
+    --g_failedBegins;
+    return false;
+}
 bool aurora_begin_frame_window() {
     JoinRenderWorker();
     return g_presentable;
@@ -206,6 +215,41 @@ protected:
 
     size_t began = 0;
 };
+
+TEST_F(GxPureNativeTest, NetplayRetriesInlineFrameAcquisitionWithoutAdvancingGuestTime) {
+    GxWorker::Stop();
+    g_failedBegins = 3;
+    g_eventPumps = 0;
+    EXPECT_FALSE(BeginAuroraFrame());
+    EXPECT_EQ(g_eventPumps, 0u);
+
+    Netplay::Clock::Start();
+    EXPECT_TRUE(BeginAuroraFrame());
+    EXPECT_TRUE(g_auroraFrameActive);
+    EXPECT_EQ(g_eventPumps, 2u);
+    EXPECT_EQ(Netplay::Clock::Peek(), Netplay::Clock::kEpoch);
+    Netplay::Clock::ticks = 0;
+    SetAuroraFrameGxBegun(false);
+}
+
+TEST_F(GxPureNativeTest, NetplayKeepsGuestCanvasFixedAcrossLocalAspectChanges) {
+    static std::vector<std::array<uint32_t, 3>> calls;
+    calls.clear();
+    g_gameHooks.fitCanvas = [](uint32_t width, uint32_t height, bool wide) {
+        calls.push_back({width, height, wide});
+    };
+    Netplay::Clock::Start();
+    ConfigureMkwDynamicAspect(false, true, 640, 480);
+    SetMkwForceAspect(false);
+    UpdateMkwDynamicAspectSurface(3440, 1440);
+    UpdateMkwDynamicAspectSurface(0, 0);
+    Netplay::Clock::ticks = 0;
+    ConfigureMkwDynamicAspect(true, false, 1920, 1200);
+    g_gameHooks.fitCanvas = nullptr;
+
+    EXPECT_EQ(calls, (std::vector<std::array<uint32_t, 3>>{
+        {1280, 720, 1}, {1280, 720, 1}, {1280, 720, 1}, {1920, 1200, 1}}));
+}
 
 TEST_F(GxPureNativeTest, ArrayStrideIsOneByteAndZeroKeepsTheBase) {
     uint32_t base = 0, stride = 0;

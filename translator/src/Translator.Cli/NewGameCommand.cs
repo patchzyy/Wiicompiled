@@ -88,16 +88,18 @@ internal static class NewGameCommand
         return false;
     }
 
+    private static string DiscPath(string path) => path.Replace('\\', '/');
+
     // the programs the main one can start. discs also hold stray dols that nothing names.
     private static List<DiscProgram> FindPrograms(string files, DiscProgram main)
     {
         var programs = new List<DiscProgram>();
         if (!TrackedFs.DirectoryExists(files)) return programs;
+        string Relative(string path) => DiscPath(Path.GetRelativePath(files, path));
         var left = TrackedFs.EnumerateFiles(files, "*", SearchOption.AllDirectories)
-            .Where(path => path.EndsWith(".dol", StringComparison.OrdinalIgnoreCase)).Order(StringComparer.Ordinal).ToList();
+            .Where(path => path.EndsWith(".dol", StringComparison.OrdinalIgnoreCase)).OrderBy(Relative, StringComparer.Ordinal).ToList();
         if (left.Count == 0) return programs;
         var names = left.ToLookup(path => Path.GetFileName(path));
-        string Relative(string path) => Path.GetRelativePath(files, path).Replace('\\', '/');
         var known = new HashSet<string> { ChecksumUtilities.Sha256HexOfFile(main.File) };
         var callers = new Queue<DiscProgram>([main]);
         while (callers.TryDequeue(out var caller))
@@ -256,7 +258,7 @@ internal static class NewGameCommand
         var dol = program.Dol;
         var files = Path.Combine(disc, "files");
         // a program in a folder of its own keeps its modules there
-        DiscProgram? Owner(string path) => programs.Where(p => p.Holds(path.Replace('\\', '/'))).MaxBy(p => p.Folder.Length);
+        DiscProgram? Owner(string path) => programs.Where(p => p.Holds(DiscPath(path))).MaxBy(p => p.Folder.Length);
         bool IsMine(string path) => (Owner(path)?.Folder ?? "") == program.Folder;
         var relFiles = new Dictionary<string, byte[]>();
         var modules = new Dictionary<string, (string Path, RelFile File)>();
@@ -264,7 +266,10 @@ internal static class NewGameCommand
         var selFiles = new Dictionary<string, byte[]>();
         if (TrackedFs.DirectoryExists(files))
         {
-            var paths = TrackedFs.EnumerateFiles(files, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal).ToArray();
+            // discovery order decides which copies survive and where the linker places them
+            var paths = TrackedFs.EnumerateFiles(files, "*", SearchOption.AllDirectories)
+                .Select(path => (File: path, Relative: Path.GetRelativePath(files, path)))
+                .OrderBy(path => DiscPath(path.Relative), StringComparer.Ordinal).ToArray();
             void AddModule(string archive, string moduleName, byte[] data)
             {
                 if (!IsMine(archive)) return;
@@ -273,16 +278,16 @@ internal static class NewGameCommand
                 if (!target.TryAdd(asset, data))
                     throw new InvalidDataException($"Duplicate module path: {asset}.");
             }
-            foreach (var archive in paths.Where(p => p.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase)))
+            foreach (var (archive, relative) in paths.Where(p => p.Relative.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase)))
                 foreach (var (moduleName, data) in CpkModules.Read(archive))
-                    AddModule(Path.GetRelativePath(files, archive), moduleName, data);
+                    AddModule(relative, moduleName, data);
             var unnamed = new Dictionary<string, byte[]>();
             DiscArchives.Read(disc, AddModule, (path, data) =>
             {
                 if (IsMine(path)) unnamed.Add(path, data);
             });
             var hasRsos = rsoFiles.Count > 0 || paths.Any(path =>
-                ProjectInputs.UnwrappedPath(path).EndsWith(".rso", StringComparison.OrdinalIgnoreCase) && IsMine(Path.GetRelativePath(files, path)));
+                ProjectInputs.UnwrappedPath(path.Relative).EndsWith(".rso", StringComparison.OrdinalIgnoreCase) && IsMine(path.Relative));
             var seen = new HashSet<string>(rsoFiles.Keys.Concat(selFiles.Keys), StringComparer.OrdinalIgnoreCase);
             void AddRel(string asset, byte[] raw)
             {
@@ -313,9 +318,8 @@ internal static class NewGameCommand
                 return data.StartsWith("sys/mpls_movie/player.dol\0"u8) || data.StartsWith("/sys/mpls_movie/player.dol\0"u8) ||
                     data.IndexOf("\0sys/mpls_movie/player.dol\0"u8) >= 0 || data.IndexOf("\0/sys/mpls_movie/player.dol\0"u8) >= 0;
             });
-            foreach (var path in paths)
+            foreach (var (path, relative) in paths)
             {
-                var relative = Path.GetRelativePath(files, path);
                 var unwrapped = ProjectInputs.UnwrappedPath(relative);
                 var extension = Path.GetExtension(unwrapped).ToLowerInvariant();
                 var archive = Path.GetFileName(unwrapped).Equals("rels.arc", StringComparison.OrdinalIgnoreCase);
@@ -326,7 +330,7 @@ internal static class NewGameCommand
                     continue;
                 }
                 if ((extension is ".rel" or ".bin" || archive) && hasPlayer &&
-                    relative.Replace('\\', '/').StartsWith("sys/mpls_movie/", StringComparison.OrdinalIgnoreCase))
+                    DiscPath(relative).StartsWith("sys/mpls_movie/", StringComparison.OrdinalIgnoreCase))
                 {
                     Console.WriteLine($"Skipping module for sys/mpls_movie/player.dol: {relative}");
                     continue;
@@ -378,7 +382,7 @@ internal static class NewGameCommand
             {
                 var kept = variants.ToDictionary();
                 PreferReferenced(dol, kept);
-                foreach (var (path, data) in kept.OrderBy(m => m.Key, StringComparer.Ordinal)) AddRel(path, data);
+                foreach (var (path, data) in kept.OrderBy(m => DiscPath(m.Key), StringComparer.Ordinal)) AddRel(path, data);
             }
         }
 
@@ -423,7 +427,7 @@ internal static class NewGameCommand
             if (inputs.Count == 0) return;
             manifest[field] = inputs.Select(module => new
             {
-                path = module.Key.Replace('\\', '/'),
+                path = DiscPath(module.Key),
                 sha256 = ChecksumUtilities.Sha256Hex(module.Value)
             }).ToArray();
         }

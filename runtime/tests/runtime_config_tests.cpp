@@ -35,6 +35,38 @@ bool SetsOffset(const std::string& original, const char* message) {
 
 int main() {
     {
+        using RuntimeConfigFile::ParseNetplayDirectory;
+        const std::filesystem::path token("fixture"), path("session"), empty;
+        if (!Require(!ParseNetplayDirectory(nullptr, nullptr) &&
+                     ParseNetplayDirectory(token.c_str(), path.c_str()) == path &&
+                     ParseNetplayDirectory(nullptr, path.c_str()) == empty &&
+                     ParseNetplayDirectory(token.c_str(), nullptr) == empty &&
+                     ParseNetplayDirectory(empty.c_str(), path.c_str()) == empty &&
+                     ParseNetplayDirectory(token.c_str(), empty.c_str()) == empty,
+                     "partial netplay environment fell back to the offline profile")) return 1;
+
+        std::istringstream input(
+            "[network]\nenabled=true\n[discord]\nenabled=true\n"
+            "[paths]\noverlay_roots=['custom']\nretro_rewind_root='pack'\ndvd_root='disc'\n"
+            "[video]\nwidescreen=false\nresolution_multiplier=2.0\nvsync=true\n"
+            "frame_interpolation_fps=120\ngx_worker=true\ntexture_replacements=true\ntexture_dumps=true\n"
+            "[audio]\nmix_worker=true\n[system]\nextra_memory=true\n"
+            "[controller]\nwii_sensor_bar='above'\nwii_ir_sensitivity=5\nwii_speaker_volume=0\nwii_rumble=false\n");
+        const auto offline = RuntimeConfigFile::ParseConfig(input);
+        auto session = offline;
+        RuntimeConfigFile::ApplyNetplayDefaults(session);
+        if (!Require(offline.loadError.empty() && offline.networkEnabled == true && offline.overlayRoots.size() == 1 &&
+                     session.networkEnabled == false && session.discordPresenceEnabled == false &&
+                     session.overlayRoots.empty() && !session.retroRewindRoot && session.textureReplacements == false &&
+                     session.textureDumps == false && session.extraMemory == true && session.gxWorker == false &&
+                     session.audioMixWorker == false && session.wiiSensorBarAbove == false &&
+                     session.wiiIrSensitivity == 3 && session.wiiSpeakerVolume == 0x59 && session.wiiRumble == true,
+                     "netplay inherited personalized console settings, workers or mods")) return 1;
+        if (!Require(session.dvdRoot == "disc" && session.widescreen == false && session.resolutionMultiplier == 2.0f &&
+                     session.vsync == true && session.frameInterpolationFps == 120,
+                     "netplay changed the local game or display settings")) return 1;
+    }
+    {
         std::istringstream input("[audio]\nvolume = 0.25\nps4_speaker_volume = 0.5\nps5_speaker_volume = 1\n"
                                  "[controller]\nwii_speaker_volume = 89\n");
         const auto config = RuntimeConfigFile::ParseConfig(input, "speakers.toml");
@@ -77,6 +109,15 @@ int main() {
                      remote.at("a") == "east,south" && remote.at("point_left") == "left_stick_left" &&
                      config.virtualRemotes[1].at("b") == "west" &&
                      config.controllerPortButtons[0][0] == "north", "virtual and gamecube bindings overlapped")) return 1;
+    }
+    {
+        std::istringstream input("[controller]\na_1='east,west'\nb_1='disabled'\nx='south'\ny_1='west'\nz_1='north'\n"
+                                 "[wiiwizard_bindings]\na_1='east,west'\nb_1='disabled'\nx_1='south'\ny_1='east'\nz_2='north'\n");
+        auto config = RuntimeConfigFile::ParseConfig(input);
+        RuntimeConfigFile::ApplyNetplayDefaults(config);
+        if (!Require(config.launcherPlayerOneButtons == std::array<bool, 12>{true, true} &&
+                     config.controllerPortButtons[0][0] == "east,west" && config.controllerPortButtons[0][1] == "disabled",
+                     "only explicit p1 launcher bindings should override wii u pro defaults")) return 1;
     }
     {
         std::istringstream input("[controller]\nwii_extension_3='classic'\nwii_device_id_3='pad:2'\n"

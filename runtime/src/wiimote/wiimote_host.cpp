@@ -4,10 +4,14 @@
 #include "controller_mapping_rules.h"
 #include "controller_speakers.h"
 #include "input_bindings.h"
+#include "netplay_clock.h"
+#include "netplay_input.h"
+#include "netplay_session.h"
 #include "physical_remotes.h"
 #include "remote_client.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
+#include "settings_overlay.h"
 #include "virtual_remote.h"
 #include "wiimote_extension.h"
 
@@ -16,6 +20,7 @@
 #include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_video.h>
 #include <aurora/aurora.h>
+#include <xxhash.h>
 
 #include <algorithm>
 #include <array>
@@ -25,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -38,6 +44,9 @@ bool get_present_aspect_ratio(float& aspect) noexcept;
 
 namespace aurora::gamepad {
 bool get_mouse_pointer(float* x, float* y) noexcept;
+Sint32 get_instance_for_player(uint32_t player) noexcept;
+void set_session_gamepad(std::optional<SDL_JoystickID> instance) noexcept;
+void controller_rumble(uint32_t instance, uint16_t low, uint16_t high, uint16_t duration_ms) noexcept;
 }
 
 namespace Wiimote {
@@ -50,6 +59,12 @@ std::array<bool, Bluetooth::kRemoteSlots> g_useMouse{};
 std::atomic<IrPointer> g_mouse{};
 std::atomic<bool> g_autoPair{true};
 RemoteBackend* client = nullptr;
+
+using Source = Netplay::InputDetail::LocalController::Source;
+Netplay::InputDetail::LocalController localController;
+std::atomic<SDL_JoystickID> localPad{};
+Netplay::InputDetail::PhysicalSource physicalSource;
+std::atomic<bool> localRumble{false};
 
 RemoteBackend& Backend() { return client ? *client : PhysicalRemotes(); }
 
@@ -80,8 +95,31 @@ IrPointer MousePointer() {
 }
 
 controller_mapping_rules::GamepadIds gamepadIds;
+controller_mapping_rules::NetplayGamepad netplayGamepad;
 std::atomic<uint8_t> parkedPorts{};
 bool trackGamepads = false;
+
+std::string GamepadGuid(uint32_t instance) {
+    char guid[33]{};
+    SDL_GUIDToString(SDL_GetGamepadGUIDForID(instance), guid, sizeof(guid));
+    return guid;
+}
+
+void RefreshNetplayGamepad() {
+    // include pads awaiting their SDL add event, even before aurora opens them.
+    int count = 0;
+    auto* ids = SDL_GetGamepads(&count);
+    const auto& selector = localController.deviceId;
+    netplayGamepad.Refresh(selector, ids, ids ? count : 0, [&](uint32_t instance) {
+        auto key = GamepadGuid(instance);
+        if (selector.find('@') != selector.npos) {
+            if (const char* path = SDL_GetGamepadPathForID(instance); path && *path)
+                key += "@" + std::to_string(XXH3_64bits(path, std::string_view(path).size()));
+        }
+        return key;
+    });
+    SDL_free(ids);
+}
 
 void RefreshGamepadIds() {
     static std::vector<uint32_t> instances;
@@ -89,11 +127,7 @@ void RefreshGamepadIds() {
     const auto count = PADCount();
     for (uint32_t i = 0; i < count; ++i)
         if (auto* pad = PADGetSDLGamepadForIndex(i)) instances.push_back(SDL_GetGamepadID(pad));
-    gamepadIds.Refresh(instances, [](uint32_t instance) {
-        char guid[33]{};
-        SDL_GUIDToString(SDL_GetGamepadGUIDForID(instance), guid, sizeof(guid));
-        return std::string(guid);
-    });
+    if (gamepadIds.Refresh(instances, GamepadGuid) && Netplay::Active()) RefreshNetplayGamepad();
 }
 
 int GamepadIndex(size_t slot, const std::string& id, const std::string& name = {}) {
@@ -103,6 +137,7 @@ int GamepadIndex(size_t slot, const std::string& id, const std::string& name = {
     }
     const auto count = PADCount();
     auto matches = [&](SDL_Gamepad* pad) {
+        if (Netplay::Active()) return netplayGamepad.Matches(SDL_GetGamepadID(pad)) && SDL_GamepadConnected(pad);
         if (id.empty()) {
             const char* label = SDL_GetGamepadName(pad);
             return label && name == label;
@@ -150,7 +185,7 @@ struct MappedRemote {
     }
 
     static uint64_t NowUs() {
-        return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+        return std::chrono::duration_cast<std::chrono::microseconds>(Netplay::Clock::Now().time_since_epoch()).count();
     }
 
     RemoteInput GuestInput() const {
@@ -214,6 +249,28 @@ void SampleMapped(size_t slot) {
     auto* pad = index < 0 ? nullptr : PADGetSDLGamepadForIndex(index);
     mapped->Sample(pad, g_useMouse[slot]);
     ControllerSpeakers::SetPad(slot, pad);
+    if (localController.source == Source::Mapped) {
+        // keep the slot reserved while the selected gamepad is unplugged.
+        mapped->reserved = true;
+        mapped->active = true;
+
+        // keep the sdl handle on the event thread and bound rumble across hotplug
+        static SDL_JoystickID vibrating = 0;
+        static Clock::time_point refresh;
+        const auto id = pad ? SDL_GetGamepadID(pad) : 0;
+        if (!id) localRumble = false;
+        const auto requested = id && localRumble && PAD_HLE_RumbleEnabled() ? id : 0;
+        if (vibrating && vibrating != requested) aurora::gamepad::controller_rumble(vibrating, 0, 0, 0);
+        if (requested) {
+            const auto now = Clock::now();
+            if (vibrating != requested || now >= refresh) {
+                aurora::gamepad::controller_rumble(requested, 0x8000, 0x8000, 250);
+                refresh = now + std::chrono::milliseconds(150);
+            }
+        }
+        vibrating = requested;
+        return;
+    }
     int port = -1;
     if (mapped->exclusive && pad) {
         for (int i = 0; i < PAD_CHANMAX; ++i)
@@ -374,10 +431,18 @@ void ConfigureSdlHints(bool enabled) {
     }
 }
 
-void SampleGamepad() {
-    if (std::any_of(g_useMouse.begin(), g_useMouse.end(), [](bool enabled) { return enabled; })) g_mouse = MousePointer();
-    g_autoPair = RuntimeConfigFile::WiiAutoPairEnabled();
-    if (trackGamepads) RefreshGamepadIds();
+static void AssignGameCubePads() {
+    if (Netplay::Active()) {
+        if (localController.source != Source::GameCube) return;
+        const int index = GamepadIndex(0, localController.deviceId);
+        auto* pad = index < 0 ? nullptr : PADGetSDLGamepadForIndex(index);
+        const auto id = pad ? SDL_GetGamepadID(pad) : 0;
+        if (localPad != id) aurora::gamepad::set_session_gamepad(id);
+        // the first capture after hotplug can precede the next overlay draw.
+        if (id) settings_overlay::ApplyConfiguredMappings();
+        localPad = id;
+        return;
+    }
     const auto& devices = RuntimeConfigFile::Get().gamecubeDevices;
     static std::array<SDL_JoystickID, PAD_CHANMAX> previous{};
     for (size_t slot = 0; slot < devices.size(); ++slot) {
@@ -402,6 +467,13 @@ void SampleGamepad() {
         }
         parkedPorts = parked;
     }
+}
+
+void SampleGamepad() {
+    if (std::any_of(g_useMouse.begin(), g_useMouse.end(), [](bool enabled) { return enabled; })) g_mouse = MousePointer();
+    g_autoPair = RuntimeConfigFile::WiiAutoPairEnabled();
+    if (trackGamepads) RefreshGamepadIds();
+    AssignGameCubePads();
     const auto before = ReservedSlots();
     for (size_t i = 0; i < mappings.size(); ++i)
         if (mappings[i]) SampleMapped(i);
@@ -420,8 +492,9 @@ static void ConfigurePlayer(size_t slot) {
     const auto& config = RuntimeConfigFile::Get().virtualRemotes[slot];
     const auto pointer = config.find("pointer");
     g_useMouse[slot] = pointer != config.end() && pointer->second == "mouse";
+    if (Netplay::Active() && localController.source != Source::Mapped) return;
     auto type = config.find("extension");
-    const bool physical = pointer != config.end() && pointer->second == "bar";
+    const bool physical = !Netplay::Active() && pointer != config.end() && pointer->second == "bar";
     if (!physical && type != config.end() && (type->second == "remote" || type->second == "nunchuk" || type->second == "classic")) {
         const auto extension = type->second == "classic" ? Extension::Classic :
                                type->second == "nunchuk" ? Extension::Nunchuk : Extension::None;
@@ -445,15 +518,24 @@ static void ConfigurePlayer(size_t slot) {
                                      button(comma == std::string::npos ? "" : names.substr(comma + 1))};
             mapped->pointer |= key.starts_with("point_");
         }
+        if (localController.source == Source::Mapped) mapped->deviceId = localController.deviceId;
     }
 }
 
 void Initialize() {
     const auto& config = RuntimeConfigFile::Get();
-    trackGamepads = !config.unassignedGamepads.empty();
-    for (size_t i = 0; i < mappings.size(); ++i) {
-        ConfigurePlayer(i);
-        trackGamepads |= config.gamecubeDevices[i].has_value() || (mappings[i] && !mappings[i]->deviceId.empty());
+    if (Netplay::Active()) {
+        if (const char* input = std::getenv("WIICOMPILED_NETPLAY_INPUT"))
+            localController = Netplay::InputDetail::LocalController::Parse(input);
+        trackGamepads = !localController.deviceId.empty();
+        aurora::gamepad::set_session_gamepad(0);
+        ConfigurePlayer(0);
+    } else {
+        trackGamepads = !config.unassignedGamepads.empty();
+        for (size_t i = 0; i < mappings.size(); ++i) {
+            ConfigurePlayer(i);
+            trackGamepads |= config.gamecubeDevices[i].has_value() || (mappings[i] && !mappings[i]->deviceId.empty());
+        }
     }
     const auto autoPair = [] { return g_autoPair.load(); };
     if (g_enabled) {
@@ -462,17 +544,20 @@ void Initialize() {
     }
     SampleGamepad();
     if (g_enabled && !client) {
-        StartPhysical(false, autoPair, PAD_HLE_RumbleEnabled, ReservedSlots);
+        StartPhysical(false, autoPair, PAD_HLE_RumbleEnabled, ReservedSlots, nullptr,
+                      Netplay::Active() && localController.source == Source::Physical);
     }
 }
 
 void Shutdown() {
+    aurora::gamepad::set_session_gamepad(std::nullopt);
     ControllerSpeakers::Shutdown();
     if (client) DisconnectRemoteService();
     else if (g_enabled) StopPhysical();
 }
 
 Bluetooth::RemoteHost& Host() {
+    if (Netplay::Active()) return Netplay::InputDetail::ReplayHost();
     static GameHost host;
     return host;
 }
@@ -519,6 +604,55 @@ size_t WaitingRemotes() {
 }
 
 } // namespace Wiimote
+
+namespace Netplay::InputDetail {
+
+bool LocalPadConnected() {
+    using namespace Wiimote::HostDetail;
+    const auto id = localPad.load();
+    return id && localController.UsesPad(id, aurora::gamepad::get_instance_for_player(0));
+}
+
+Remote CaptureRemote() {
+    using namespace Wiimote::HostDetail;
+    if (localController.source == Source::Mapped) {
+        const auto& pad = mappings[0];
+        if (!pad) return {};
+        std::lock_guard lock(pad->mutex);
+        if (!pad->connected || pad->asleep) return {};
+        return {true, pad->extension, pad->input};
+    }
+    if (localController.source != Source::Physical || !g_enabled) return {};
+    auto remote = physicalSource.Capture(Backend(), LocalSlot(), g_useMouse[0]);
+    if (!remote.connected) return {};
+    if (InputBindings::InputBlocked()) {
+        remote.input = Wiimote::MapRemoteInput(remote.extension, [](const char*) { return 0.f; }, false, 0);
+    } else if (g_useMouse[0]) {
+        remote.input.pointer = g_mouse.load();
+    }
+    return remote;
+}
+
+Wiimote::IrPointer SensorBarPointer(Wiimote::IrPointer pointer) {
+    return Wiimote::HostDetail::SensorBarPointer(pointer);
+}
+
+void LocalOutput(bool rumble, std::span<const int16_t> sound) {
+    using namespace Wiimote::HostDetail;
+    if (Mapped(0)) {
+        localRumble = rumble;
+        if (!sound.empty()) ControllerSpeakers::Submit(0, sound);
+    } else if (localController.source == Source::Physical && g_enabled) {
+        physicalSource.Rumble(Backend(), rumble);
+    }
+}
+
+void LocalInquiry(bool active) {
+    using namespace Wiimote::HostDetail;
+    if (localController.source == Source::Physical && g_enabled) Backend().OnGuestInquiry(active);
+}
+
+} // namespace Netplay::InputDetail
 
 extern "C" uint32_t WPAD_HLE_ReadSensorBar() {
     return Wiimote::HostDetail::g_sensorBar;

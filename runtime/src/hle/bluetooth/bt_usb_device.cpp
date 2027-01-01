@@ -3,6 +3,7 @@
 #include "bluetooth/bt_controller.h"
 #include "hle/runtime_parse_helpers.h"
 #include "memory.h"
+#include "netplay_clock.h"
 #include "runtime_log.h"
 #include "wiimote_host.h"
 
@@ -59,7 +60,7 @@ Device& Dev() {
 
 uint64_t NowUs() {
     using namespace std::chrono;
-    return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+    return static_cast<uint64_t>(duration_cast<microseconds>(Netplay::Clock::Now().time_since_epoch()).count());
 }
 
 Bluetooth::Controller& ControllerFor(Device& device) {

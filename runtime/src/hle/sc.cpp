@@ -36,6 +36,8 @@ REGISTER_NATIVE_WRAPPER_AS(SCCheckStatus, SCCheckStatus_HLE);
 // Returns: 0 = 4:3, 1 = 16:9
 extern "C" uint32_t SCGetAspectRatio_HLE()
 {
+    // keep the guest console fixed while each renderer keeps its local display settings.
+    if (RuntimeConfigFile::NetplayRequested()) return 1u;
     return RuntimeConfigFile::WidescreenEnabled(true) ? 1u : 0u;
 }
 

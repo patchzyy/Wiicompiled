@@ -81,13 +81,17 @@ inline void PrepareForAuroraWindowClose() noexcept {
     NandCommit::WaitForPendingCommits();
 }
 
-[[noreturn]] inline void ExitForAuroraWindowClose() noexcept {
+[[noreturn]] inline void ExitFromGameLoop(int status) noexcept {
     PrepareForAuroraWindowClose();
 #if defined(_WIN32)
-    ::ExitProcess(0);
+    ::ExitProcess(static_cast<UINT>(status));
 #else
-    std::_Exit(EXIT_SUCCESS);
+    std::_Exit(status);
 #endif
+}
+
+[[noreturn]] inline void ExitForAuroraWindowClose() noexcept {
+    ExitFromGameLoop(EXIT_SUCCESS);
 }
 
 // Update cached Aurora window/framebuffer dimensions based on pending events.
@@ -160,6 +164,7 @@ extern std::atomic_bool g_auroraFrameActive;
 void GxWorkerBeginFrame();
 void GxWorkerEndFrame(AuroraImguiFrame* imgui);
 void SetAuroraFrameGxBegun(bool begun);
+bool RetryNetplayAuroraFrame();
 
 // Set by a frame end that left the GX worker finishing the frame: the next frame begins (and joins
 // the worker) only once the game records GX work, calls GXDrawDone, or idles with the worker done.
@@ -207,8 +212,11 @@ inline bool BeginAuroraFrame() {
         }
         return true;
     }
-    if (!aurora_begin_frame()) {
-        return false;
+    {
+        PerfStats::WaitScope wait{PerfStats::WaitSite::InlineBegin};
+        if (!aurora_begin_frame() && !RetryNetplayAuroraFrame()) {
+            return false;
+        }
     }
     SetAuroraFrameGxBegun(true);
     g_auroraFrameActive.store(true, std::memory_order_release);

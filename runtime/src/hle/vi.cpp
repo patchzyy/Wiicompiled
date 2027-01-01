@@ -7,6 +7,8 @@
 #include "sc_settings.h"
 #include "os/os_host_call.h"
 #include "memory.h"
+#include "netplay_clock.h"
+#include "netplay_session.h"
 #include "abi_bridge.h"
 #include "guest_interrupt_context.h"
 #include "gx/gx_display_copy.h"
@@ -108,9 +110,20 @@ struct ViState {
     uint32_t postRetraceCallback = 0;
     bool secondField = false;
     Clock::time_point lastRetrace = Clock::now();
+    Netplay::Clock::Pacing pacing;
+    Netplay::Clock::Retrace guestRetrace;
     std::chrono::microseconds retraceInterval{16666us}; // ~60 Hz
     GxDisplayCopy output;
     bool latchedUnshown = false; // the last retrace latched a copy that hasn't been presented
+
+    uint64_t GuestDeadline() const {
+        return guestRetrace.Deadline(output.current.Pal50());
+    }
+
+    bool RetraceDue(Clock::time_point now) const {
+        if (Netplay::Clock::Enabled()) return Netplay::Clock::Peek() >= GuestDeadline();
+        return now >= lastRetrace + retraceInterval;
+    }
 };
 
 std::mutex g_viMutex;
@@ -237,6 +250,8 @@ void InitModeLocked(uint32_t mode) {
     g_vi.initialized = true;
     g_vi.retraceInterval = g_vi.output.current.Interval();
     g_vi.lastRetrace = Clock::now();
+    g_vi.pacing = {};
+    g_vi.guestRetrace.last = Netplay::Clock::Peek();
     WriteGuestStateLocked(true);
 }
 
@@ -271,11 +286,29 @@ struct RetraceState {
 thread_local RetraceState* s_pendingSwap = nullptr;
 
 void LatchRetrace(CpuContext* ctx, Clock::time_point retraceStamp, RetraceState& state) {
+    // a swap polled inside the post callback can also latch a retrace. exchange
+    // inputs once here, before either callback and without holding the vi lock.
+    if (Netplay::Active()) {
+        const auto due = std::max(retraceStamp, Clock::now());
+        {
+            PerfStats::WaitScope wait{PerfStats::WaitSite::Netplay};
+            Netplay::Synchronize();
+        }
+        // only the part that displaced a retrace can slow the measured game cadence.
+        if (const auto resumed = Clock::now(); resumed > due) {
+            aurora_report_producer_wait(std::chrono::duration_cast<std::chrono::nanoseconds>(resumed - due).count());
+        }
+        SleepPreciselyUntil(retraceStamp, true);
+    }
     auto& [postCb, retraceValue, xfbMatches, holdXfb, isBlack] = state;
     uint32_t preCb = 0;
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
         EnsureInitializedLocked();
+        if (Netplay::Clock::Enabled()) {
+            retraceStamp = g_vi.pacing.Stamp(retraceStamp, Clock::now(), g_vi.retraceInterval);
+            g_vi.guestRetrace.Latch(g_vi.output.current.Pal50());
+        }
         g_vi.retraceCount++;
         g_vi.secondField = !g_vi.secondField;
         g_vi.lastRetrace = retraceStamp;
@@ -396,7 +429,7 @@ bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)
                 return advancedAny;
             }
             target = g_vi.lastRetrace + g_vi.retraceInterval;
-            if (now < target) {
+            if (!g_vi.RetraceDue(now)) {
                 return advancedAny;
             }
         }
@@ -404,6 +437,7 @@ bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)
 
         AdvanceRetrace(ctx, target, serviceAurora);
         advancedAny = true;
+        if (Netplay::Clock::Enabled()) break;
     }
 
     return advancedAny;
@@ -442,11 +476,13 @@ void VI_HLE_PollRetrace(CpuContext* ctx) {
             GxInterrupts::Process(ctx);
         }
         Clock::time_point due;
+        bool ready;
         {
             std::lock_guard lock(g_viMutex);
             due = g_vi.lastRetrace + g_vi.retraceInterval;
+            ready = g_vi.RetraceDue(Clock::now());
         }
-        if (Clock::now() >= due) LatchRetrace(ctx, due, *pending);
+        if (ready) LatchRetrace(ctx, due, *pending);
         s_pendingSwap = pending;
         return;
     }
@@ -489,6 +525,16 @@ void VI_HLE_WaitForNextRetracePoll() {
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
         EnsureInitializedLocked();
+        if (Netplay::Clock::Enabled()) {
+            // a callback waiting on a timer can outlive the next vi. the outer
+            // retrace guard prevents delivering that vi until the callback exits.
+            if (VI_HLE_IsAdvancingRetrace()) {
+                Netplay::Clock::AdvanceTo(Netplay::Clock::Peek() + Netplay::Clock::kMillisecond);
+            } else {
+                Netplay::Clock::IdleUntilPoll(g_vi.GuestDeadline());
+            }
+            return;
+        }
         retraceDeadline = g_vi.lastRetrace + g_vi.retraceInterval;
     }
 
@@ -538,8 +584,19 @@ void HoldUntil(Clock::time_point deadline) {
     }
 }
 
-void PaceToRetraceBoundary(Clock::time_point deadline) {
-    HoldUntil(deadline);
+void PaceToRetraceBoundary(Clock::time_point deadline, uint64_t guestDeadline) {
+    if (Netplay::Clock::Enabled()) {
+        // keep the same guest service points even if the host is already late.
+        while (Netplay::Clock::Peek() < guestDeadline) {
+            Netplay::Clock::IdleUntilPoll(guestDeadline);
+            if (Netplay::Clock::Peek() >= guestDeadline) break;
+            OS_HLE_ProcessAlarmsDeferred(8);
+            Audio_HLE_PollDeferred();
+            OS_HLE_RescheduleAfterWait();
+        }
+    } else {
+        HoldUntil(deadline);
+    }
     VI_HLE_ProcessRetracesDeferred(1);
 }
 
@@ -617,6 +674,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     OsHostCall::OnPresent();
     const auto sequenceStart = Clock::now();
     Clock::time_point paceDeadline{};
+    uint64_t guestDeadline = 0;
     bool paceThisFrame = false;
     bool yieldThisFrame = false;
     PerfStats::FrameTiming timing;
@@ -628,6 +686,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
             std::lock_guard<std::mutex> lock(g_viMutex);
             EnsureInitializedLocked();
             paceDeadline = g_vi.lastRetrace + g_vi.retraceInterval;
+            guestDeadline = g_vi.GuestDeadline();
             frame = g_vi.cadence.Present(CurrentGuestThread(), g_vi.retraceCount);
             baseNanos = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -702,7 +761,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     timing.endFrameMs = std::chrono::duration<float, std::milli>(Clock::now() - endFrameStart).count();
     timing.paced = paceThisFrame;
     if (paceThisFrame) {
-        PaceToRetraceBoundary(paceDeadline);
+        PaceToRetraceBoundary(paceDeadline, guestDeadline);
         timing.paceLateMs = std::chrono::duration<float, std::milli>(Clock::now() - paceDeadline).count();
         std::lock_guard<std::mutex> lock(g_viMutex);
         g_vi.cadence.Begin(g_vi.retraceCount);
@@ -715,7 +774,8 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         Audio_HLE_PollDeferred();
         OS_HLE_RescheduleAfterWait();
     }
-    if (paceToRetrace && !yieldThisFrame && s_lateTickStart.load(std::memory_order_relaxed)) {
+    if (paceToRetrace && !yieldThisFrame && s_lateTickStart.load(std::memory_order_relaxed) &&
+        !Netplay::Clock::Enabled()) {
         HoldForLateTickStart(timing.missedRetrace);
     }
     {
@@ -768,7 +828,9 @@ XfbPresent VI_HLE_SetXfbReady(const XfbCopy& copy, bool clear) {
     const bool present = g_vi.output.Copy(copy);
     g_vi.latchedUnshown = false;
     if (previous != g_vi.output.flushed.frameBuffer) WriteGuestStateLocked();
-    if (present || !aurora_get_frame_interpolation_fps() || g_vi.output.pendingSelection ||
+    // interpolation may differ between peers. use the same copy and flip decisions on both.
+    if (present || (!Netplay::Clock::Enabled() && !aurora_get_frame_interpolation_fps()) ||
+        g_vi.output.pendingSelection ||
         g_vi.output.waitForFirstField || g_vi.output.current.black || VI_HLE_IsAdvancingRetrace()) {
         g_vi.copies = {};
         return present ? XfbPresent::Paced : XfbPresent::Wait;
@@ -799,6 +861,7 @@ static void DeliverDueRetraces() {
     if (!OS_HLE_InterruptsEnabled() || VI_HLE_IsAdvancingRetrace()) return;
     const auto cutoff = Clock::now();
     VI_HLE_ProcessRetracesDeferred(8);
+    if (Netplay::Clock::Enabled()) return;
     std::lock_guard<std::mutex> lock(g_viMutex);
     if (!g_vi.initialized) return;
     const auto late = cutoff - g_vi.lastRetrace;
@@ -953,6 +1016,7 @@ extern "C" void VISetNextFrameBuffer_HLE(CpuContext* ctx)
 PPC_NATIVE_OVERRIDE_VOID(VISetNextFrameBuffer, VISetNextFrameBuffer_HLE, (CpuContext* ctx), (ctx));
 
 static GxDisplayCopy::Output CurrentViOutput(CpuContext* ctx) {
+    Netplay::Clock::Poll();
     VI_HLE_PollRetrace(ctx);
     std::lock_guard<std::mutex> lock(g_viMutex);
     EnsureInitializedLocked();
@@ -1003,6 +1067,7 @@ PPC_NATIVE_OVERRIDE_VOID(VISetBlack, VISetBlack_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void VIGetRetraceCount_HLE(CpuContext* ctx)
 {
+    Netplay::Clock::Poll();
     VI_HLE_PollRetrace(ctx);
     uint32_t count = 0;
     {
@@ -1017,6 +1082,7 @@ PPC_NATIVE_OVERRIDE_VOID(VIGetRetraceCount, VIGetRetraceCount_HLE, (CpuContext* 
 
 extern "C" void VIGetNextField_HLE(CpuContext* ctx)
 {
+    Netplay::Clock::Poll();
     VI_HLE_PollRetrace(ctx);
     bool fieldOdd = false;
     {
@@ -1032,7 +1098,10 @@ extern "C" void VIGetCurrentLine_HLE(CpuContext* ctx)
 {
     std::lock_guard<std::mutex> lock(g_viMutex);
     EnsureInitializedLocked();
-    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - g_vi.lastRetrace);
+    const auto elapsed = Netplay::Clock::Enabled()
+        ? std::chrono::duration_cast<std::chrono::microseconds>(
+            TimeBaseContract::TicksToDuration(Netplay::Clock::Read() - g_vi.guestRetrace.last))
+        : std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - g_vi.lastRetrace);
     ViSetR3(ctx, g_vi.output.current.CurrentLine(elapsed));
 }
 PPC_NATIVE_OVERRIDE_VOID(VIGetCurrentLine, VIGetCurrentLine_HLE, (CpuContext* ctx), (ctx));
@@ -1077,7 +1146,7 @@ extern "C" void VIWaitForRetrace_HLE(CpuContext* ctx)
         }
 
         const auto now = Clock::now();
-        if (now < target) {
+        if (!Netplay::Clock::Enabled() && now < target) {
             SleepPreciselyUntil(target, true);
         }
         AdvanceRetrace(cpu, target, true);

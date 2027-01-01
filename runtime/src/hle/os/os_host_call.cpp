@@ -19,6 +19,7 @@
 #include "guest_abi/exec_guard.h"
 #include "hle_stubs.h"
 #include "memory.h"
+#include "netplay_clock.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
 #include "os_context.h"
@@ -232,6 +233,8 @@ namespace OsHostCall {
 bool Run(CpuContext* cpu, uint32_t address, std::function<void(CpuContext*)> entry, uint32_t stackReserve,
          std::function<void()> onCancel)
 {
+    // let the caller run inline so worker completion cannot change the wakeup order.
+    if (Netplay::Clock::Enabled()) return false;
     uint32_t thread = 0;
     uint32_t parkSp = 0;
     if (cpu != &GetPersistentCpuContext() || cpu != TryGetCpuContext() || entry == nullptr ||

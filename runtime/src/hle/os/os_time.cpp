@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "netplay_clock.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
@@ -17,6 +18,8 @@ uint64_t TimeToSystemTime(uint64_t ticks)
 
 uint64_t ReadSystemTime()
 {
+    // inspecting an alarm queue shouldn't advance the clock.
+    if (Netplay::Clock::Enabled()) return TimeToSystemTime(Netplay::Clock::Peek());
     return TimeToSystemTime(PPC_ReadTimeBase());
 }
 } // namespace OsHleInternal
@@ -41,7 +44,7 @@ extern "C" void OS____GetSystemTime(CpuContext* ctx)
     const int32_t level = OS__DisableInterrupts();
     uint64_t now = 0;
     try {
-        now = ReadSystemTime();
+        now = TimeToSystemTime(PPC_ReadTimeBase());
     } catch (const ::Memory::AccessViolation& e) {
         LogMemoryError(RT_TAG_OS, "OS____GetSystemTime", e);
         now = PPC_ReadTimeBase();

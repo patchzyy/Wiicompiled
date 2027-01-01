@@ -3,6 +3,7 @@
 #include "runtime_config.h"
 #include "game_info.h"
 #include "nand_settings.h"
+#include "netplay_nand.h"
 #include "runtime_log.h"
 #include "system_bridge.h"
 
@@ -32,13 +33,17 @@ inline std::optional<std::filesystem::path> ExistingDirectory(const std::filesys
         RT_LOGF(RT_TAG_NAND, "ERROR: %s: %s\n", message,
                 RuntimeConfigFile::PathToUtf8(path).c_str());
     }
-    RT_LOGF(RT_TAG_NAND, "Set [paths] nand_root in Config.toml.\n");
+    const char* advice = RuntimeConfigFile::NetplayRequested()
+        ? "Start a new netplay session from WiiWizard."
+        : "Set [paths] nand_root in Config.toml and try again.";
+    RT_LOGF(RT_TAG_NAND, "%s\n", advice);
     std::string details = message ? message : "The configured NAND could not be initialized.";
     if (!path.empty()) {
         details += "\n\nPath: ";
         details += RuntimeConfigFile::PathToUtf8(path);
     }
-    details += "\n\nSet [paths] nand_root in Config.toml and try again.";
+    details += "\n\n";
+    details += advice;
     // Same fatal idiom as the DVD and OS paths: crash artifacts first so the run
     // folder always has them, then a non-zero exit code, the popup, and the
     // "already reported" latch so the atexit handler does not stack a second
@@ -66,6 +71,7 @@ inline std::optional<std::filesystem::path> BootstrapPayloadPath() {
         }
     }
 
+    if (RuntimeConfigFile::NetplayRequested()) return std::nullopt;
     // This makes developer-tree launches work without changing their release layout.
     for (auto base = std::filesystem::current_path(); !base.empty();) {
         const auto candidate = base / "runtime" / "assets" / "wii";
@@ -96,6 +102,11 @@ inline bool CopyBootstrapFile(const std::filesystem::path& sourceRoot,
         return false;
     }
     std::filesystem::copy_file(source, destination, std::filesystem::copy_options::none, ec);
+    if (!ec && RuntimeConfigFile::NetplayRequested()) {
+        // packaged files can be read-only. the guest owns its session copies.
+        std::filesystem::permissions(destination, std::filesystem::perms::owner_read |
+                                      std::filesystem::perms::owner_write, std::filesystem::perm_options::add, ec);
+    }
     return !ec;
 }
 
@@ -122,6 +133,8 @@ inline bool SeedMissingBootstrapFiles(const std::filesystem::path& root) {
     }
     std::error_code ec;
     for (const std::string_view file : kBootstrapFiles) {
+        // the host readme has platform-specific line endings and no guest data.
+        if (RuntimeConfigFile::NetplayRequested() && file == "shared2/wc24/mbox/Readme.txt") continue;
         const std::filesystem::path relativePath{std::string(file)};
         ec.clear();
         if (!CopyBootstrapFile(*payload, root, relativePath, ec)) {
@@ -167,6 +180,17 @@ inline std::filesystem::path CreateManagedNandRoot() {
 
 inline std::filesystem::path ResolveNandRootPath() {
     const std::string configPath = RuntimeConfigFile::NandRoot();
+    if (const auto& directory = RuntimeConfigFile::NetplayDirectory()) {
+        const auto configured = configPath.empty() ? std::filesystem::path{} : ResolveConfiguredPath(configPath);
+        const auto root = RuntimeNetplayNand::ClaimRoot(*directory, ManagedNandRootPath(), configured);
+        if (!root) FailNandRoot("Netplay requires a separate, empty temporary directory");
+        std::error_code ec;
+        if (!std::filesystem::create_directory(*root / "tmp", ec) || !SeedMissingBootstrapFiles(*root) ||
+            !RuntimeNetplayNand::WriteSysconf(*root, kGame.RegionLetter())) {
+            FailNandRoot("Unable to initialize the temporary netplay NAND");
+        }
+        return *root;
+    }
     if (!configPath.empty()) {
         const auto path = ResolveConfiguredPath(configPath);
         if (auto existing = ExistingDirectory(path)) {
@@ -186,8 +210,9 @@ inline std::filesystem::path DiscoverNandRootPath() {
         const auto resolved = ResolveNandRootPath();
         std::string error;
         const ConsoleRegion console = ConsoleRegionOf(kGame.RegionLetter());
+        const auto serialSeed = RuntimeConfigFile::NetplayRequested() ? RuntimeNetplayNand::kSerialSeed : std::time(nullptr);
         if (!RuntimeNandSettings::Ensure(resolved, error,
-                {console.area, console.model, console.productCode, console.video, console.gameRegion})) {
+                {console.area, console.model, console.productCode, console.video, console.gameRegion}, serialSeed)) {
             FailNandRoot(error.c_str(), RuntimeNandSettings::FilePath(resolved));
         }
         return resolved;

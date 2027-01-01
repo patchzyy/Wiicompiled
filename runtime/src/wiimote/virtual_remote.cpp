@@ -504,7 +504,7 @@ void VirtualRemote::AdvanceMotionPlus(const RemoteInput& input, uint64_t nowUs) 
     plug(m_motionMode || m_plugged);
 }
 
-void VirtualRemote::FollowMotion(const RemoteInput& input) {
+void VirtualRemote::FollowMotion(const RemoteInput& input, bool measuredAccel) {
     using namespace VirtualDetail;
     const float seconds = m_intervalUs * 1e-6f;
     const bool alternate = m_plugged && m_motionMode != 4;
@@ -551,6 +551,12 @@ void VirtualRemote::FollowMotion(const RemoteInput& input) {
     now = Turn(m_rate[0] * seconds, m_rate[1] * seconds, m_rate[2] * seconds) * now;
     const float length = std::sqrt(now.w*now.w + now.x*now.x + now.y*now.y + now.z*now.z);
     now = {now.w / length, now.x / length, now.y / length, now.z / length};
+
+    // a physical accelerometer already includes gravity, even when the gyro is virtual
+    if (measuredAccel) {
+        m_accel = input.accel;
+        return;
+    }
 
     // gravity follows the turn the game has seen
     const std::array up{2 * (now.x*now.z + now.w*now.y), 2 * (now.y*now.z - now.w*now.x),
@@ -624,7 +630,7 @@ void VirtualRemote::Format(std::vector<uint8_t>& report, const RemoteInput& inpu
     }
 }
 
-bool VirtualRemote::Pop(std::vector<uint8_t>& report, const RemoteInput& input, uint64_t nowUs) {
+bool VirtualRemote::Pop(std::vector<uint8_t>& report, const RemoteInput& input, uint64_t nowUs, bool measuredAccel) {
     AdvanceMotionPlus(input, nowUs);
     if (m_replies.empty() && m_pendingRead && nowUs >= m_nextUs) {
         // the first chunk is immediate. each continuation takes one input slot.
@@ -642,7 +648,7 @@ bool VirtualRemote::Pop(std::vector<uint8_t>& report, const RemoteInput& input, 
     m_nextUs = nowUs + m_intervalUs;
     if (m_changes.PopPending(report)) return true;
     UpdateInput(input);
-    if (m_motionMode) FollowMotion(input);
+    if (m_motionMode) FollowMotion(input, measuredAccel);
     Format(report, input);
     // a gyroscope never holds still, so its reports never stop
     if (m_continuous || m_motionMode) return true;

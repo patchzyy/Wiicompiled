@@ -1,5 +1,6 @@
 // gx_vertex.cpp - Vertex Descriptor and Attribute Functions
 #include "gx_internal.h"
+#include "netplay_probe.h"
 #include "game_hooks.h"
 #include "gx_stream_common.h"
 
@@ -10,6 +11,7 @@
 #include "fiber_manager.h"
 #include "hle_stubs.h"
 #include "guest_interrupt_context.h"
+#include "netplay_clock.h"
 #include "runtime_log.h"
 
 #include <cstdio>
@@ -366,7 +368,8 @@ void ServiceDeferredTiming() {
         return;
     }
 
-    const auto now = std::chrono::steady_clock::now();
+    Netplay::Clock::Poll();
+    const auto now = Netplay::Clock::Now();
     if (now < g_nextDeferredTimingPoll) {
         return;
     }
@@ -400,6 +403,7 @@ static void GxBeginImpl(uint32_t t, uint32_t vf, uint32_t nv);
 extern "C" void GX__Begin_HLE(uint32_t t, uint32_t vf, uint32_t nv) {
     const uint8_t opcode = static_cast<uint8_t>(t | vf);
     nv = static_cast<uint16_t>(nv);
+    if (Netplay::Probe::current) Netplay::Probe::current->Add((uint32_t(opcode) << 16) | nv);
     if(IsDisplayListActive()){
         FlushDisplayListLayout();
         WriteDisplayListData(opcode, 1);

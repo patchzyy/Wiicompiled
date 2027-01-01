@@ -37,6 +37,19 @@ target_compile_features(mkw_test_game PUBLIC cxx_std_20)
 # Keep these independent from Aurora's BUILD_TESTING option: they validate the
 # project's host-platform contracts, not Aurora's third-party test suite.
 enable_testing()
+
+foreach(test IN ITEMS netplay_input netplay_clock)
+    add_executable(mkw_${test}_tests "${MKW_TEST_RUNTIME_DIR}/tests/${test}_tests.cpp")
+    target_include_directories(mkw_${test}_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+    target_compile_features(mkw_${test}_tests PRIVATE cxx_std_20)
+    set_target_properties(mkw_${test}_tests PROPERTIES UNITY_BUILD OFF)
+    add_test(NAME mkw_${test}_tests COMMAND mkw_${test}_tests)
+endforeach()
+target_sources(mkw_netplay_input_tests PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/src/netplay_input.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/wiimote/virtual_remote.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/wiimote/wiimote_ext_crypto.cpp")
+
 if(MKW_BUILD_PSQ_TESTS)
     add_executable(mkw_psq_helpers_tests
         "${MKW_TEST_RUNTIME_DIR}/tests/psq_helpers_tests.cpp"
@@ -506,6 +519,7 @@ endif()
 set_target_properties(mkw_audio_backend_ownership_tests mkw_network_receive_tests PROPERTIES UNITY_BUILD OFF)
 add_test(NAME mkw_network_receive_tests COMMAND mkw_network_receive_tests)
 add_test(NAME mkw_windows_seh_order_tests COMMAND "${CMAKE_COMMAND}" "-DSEH_SOURCE=${MKW_TEST_RUNTIME_DIR}/src/main.cpp" -P "${MKW_TEST_RUNTIME_DIR}/tests/windows_seh_order_tests.cmake")
+add_test(NAME mkw_os_exit_order_tests COMMAND "${CMAKE_COMMAND}" -P "${MKW_TEST_RUNTIME_DIR}/tests/os_exit_order_tests.cmake")
 set_tests_properties(mkw_fiber_manager_tests mkw_network_receive_tests PROPERTIES TIMEOUT 60)
 
 target_link_libraries(mkw_nand_settings_tests PRIVATE Threads::Threads)

@@ -1,4 +1,5 @@
 #include "nand_settings.h"
+#include "netplay_nand.h"
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +17,71 @@ static void Require(bool condition, const char* message = "NAND settings check f
 static std::string ReadBytes(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+static void NetplayProfiles(const std::filesystem::path& sandbox) {
+    namespace fs = std::filesystem;
+    using RuntimeNetplayNand::ClaimRoot;
+    const auto managed = sandbox / "managed";
+    const auto configured = sandbox / "custom";
+    const auto dirty = sandbox / "dirty";
+    const auto empty = sandbox / "empty";
+    for (const auto& dir : {managed, configured, dirty, empty}) fs::create_directories(dir);
+    { std::ofstream(dirty / "keys.bin") << "private"; }
+    Require(!ClaimRoot(managed, managed, configured) && !ClaimRoot(configured, managed, configured),
+            "empty offline profiles must remain untouched");
+    fs::create_directory(configured / "child");
+    Require(!ClaimRoot(configured / "child", managed, configured) && !ClaimRoot(empty, managed, empty / "offline"),
+            "temporary and offline profile trees must be disjoint");
+    Require(!ClaimRoot({}, managed, configured) && !ClaimRoot("relative", managed, configured) &&
+            !ClaimRoot(sandbox / "missing", managed, configured) && !ClaimRoot(dirty / "keys.bin", managed, configured) &&
+            !ClaimRoot(dirty, managed, configured) && !ClaimRoot(dirty / ".." / "empty", managed, configured) &&
+            fs::is_empty(managed) && fs::is_empty(configured / "child") && ReadBytes(dirty / "keys.bin") == "private",
+            "invalid netplay path accepted or modified");
+    std::error_code ec;
+    fs::create_directory_symlink(empty, sandbox / "alias", ec);
+    if (!ec) Require(!ClaimRoot(sandbox / "alias", managed, configured), "linked netplay directory accepted");
+
+    std::atomic<unsigned> winners{0};
+    std::vector<std::thread> contenders;
+    for (int i = 0; i < 4; ++i) {
+        contenders.emplace_back([&] { if (ClaimRoot(empty, managed, configured)) ++winners; });
+    }
+    for (auto& thread : contenders) thread.join();
+    Require(winners == 1 && !ClaimRoot(empty, managed, configured), "two launches shared one nand");
+
+    for (char region : {'P', 'E', 'J', 'K'}) {
+        const auto console = ConsoleRegionOf(region);
+        std::string first;
+        for (const auto peer : {"one", "two"}) {
+            const auto directory = sandbox / std::string(1, region) / peer;
+            fs::create_directories(directory);
+            const auto root = ClaimRoot(directory, managed, configured);
+            std::string error;
+            Require(root && RuntimeNetplayNand::WriteSysconf(*root, region) &&
+                    RuntimeNandSettings::Ensure(*root, error,
+                        {console.area, console.model, console.productCode, console.video, console.gameRegion},
+                        RuntimeNetplayNand::kSerialSeed), "could not initialize session console");
+            const auto settings = RuntimeNandSettings::Read(*root);
+            Require(settings && settings->at("SERNO") == "000000001" && settings->at("AREA") == console.area,
+                    "guest identity depended on the host");
+            const auto sysconf = ReadBytes(*root / "shared2/sys/SYSCONF");
+            Require(sysconf.size() == 0x4000 && sysconf.substr(0, 4) == "SCv0" && sysconf.substr(0x3ffc) == "SCed",
+                    "invalid sysconf envelope");
+            const auto* raw = reinterpret_cast<const uint8_t*>(sysconf.data());
+            Require(BigEndian::Read16(raw + 4) == 3 && BigEndian::Read16(raw + 6) == 14 &&
+                    BigEndian::Read16(raw + 8) == 23 && BigEndian::Read16(raw + 10) == 31 &&
+                    BigEndian::Read16(raw + 12) == 40, "invalid sysconf offset table");
+            Require(sysconf[14] == 0x66 && sysconf.substr(15, 7) == "IPL.LNG" &&
+                    sysconf[22] == (region == 'J' ? 0 : region == 'K' ? 9 : 1), "invalid guest language entry");
+            Require(sysconf[23] == 0x65 && sysconf.substr(24, 6) == "IPL.AR" && sysconf[30] == 1 &&
+                    sysconf[31] == 0x66 && sysconf.substr(32, 7) == "IPL.E60" && sysconf[39] == (region == 'P'),
+                    "guest video settings did not match the console");
+            const auto bytes = sysconf + ReadBytes(RuntimeNandSettings::FilePath(*root));
+            if (first.empty()) first = bytes;
+            Require(bytes == first, "peer console files differ");
+        }
+    }
 }
 
 int main() {
@@ -43,6 +109,7 @@ int main() {
         std::string error;
         Require(!RuntimeNandSettings::Read(root));
         Require(!std::filesystem::exists(root));
+        NetplayProfiles(root / "netplay");
         std::filesystem::create_directories(path.parent_path());
         const auto scratchParent = root / "scratch-collisions";
         std::filesystem::create_directories(scratchParent / ".setting-init-fixed-0");

@@ -12,6 +12,8 @@
 #include "hle/dvd_stream_cache.h"
 #include "hle/runtime_parse_helpers.h"
 #include "memory.h"
+#include "netplay_clock.h"
+#include "perf_stats.h"
 
 // Defined in hle/gx/gx_objects.cpp. DVD reads are DMA-class writes to guest
 // RAM: the game brackets them with DCInvalidateRange (not a flush), so the GX
@@ -141,6 +143,7 @@ static void CopyToGuestAsDma(uint32_t dest, const uint8_t* data, size_t size) {
 template <typename Copy>
 static bool ReadHostRange(const DVDFileEntry& entry, uint32_t offset, uint32_t length,
                           DvdReadContract::HostReadFailure& failure, Copy copy) {
+    PerfStats::WaitScope wait{PerfStats::WaitSite::DiscRead};
 #ifdef _WIN32
     if (entry.discStream && !entry.hostPath.empty()) {
         if (auto view = g_streamCache.Read(entry.hostPath, entry.size, offset, length)) {
@@ -327,7 +330,7 @@ static bool PumpReadCompletions() {
     if (!OS_HLE_InterruptsEnabled()) return false;
     // nothing is gained by the wait when every thread already sleeps
     const auto now = GuestCallbacks::allAsleep
-        ? std::chrono::steady_clock::time_point::max() : std::chrono::steady_clock::now();
+        ? std::chrono::steady_clock::time_point::max() : Netplay::Clock::Now();
     if (!DeliverReadCompletions(now)) return false;
     GuestCallbacks::allAsleep = false;
     return true;
@@ -345,7 +348,7 @@ static void FinishAsyncRead(Dvd::PendingRead read, uint32_t dmaLength = 0) {
             Memory::Write32(read.block + DVD_CB_OFFSET_STATE, DVD_STATE_WAITING);
         }
     }
-    read.due = std::chrono::steady_clock::now() + Dvd::SoonestAnswer(read, dmaLength);
+    read.due = Netplay::Clock::Now() + Dvd::SoonestAnswer(read, dmaLength);
     Dvd::QueueCompletion(g_pendingReads, read);
     GuestCallbacks::allAsleep = false;
     GuestCallbacks::completionPump = g_pendingReads.empty() ? nullptr : PumpReadCompletions;

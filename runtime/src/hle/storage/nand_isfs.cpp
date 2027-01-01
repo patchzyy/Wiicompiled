@@ -442,6 +442,11 @@ extern "C" int32_t NAND_IOS_Open_HLE(uint32_t pathPtr, uint32_t mode) {
     
     // Handle special device paths
     if (std::strncmp(path, "/dev/", 5) == 0) {
+        // kd and dolphin can also expose host clocks, even with sockets disabled.
+        if (RuntimeConfigFile::NetplayRequested() &&
+            (pathStorage.starts_with("/dev/net/") || pathStorage == "/dev/dolphin")) {
+            return IOS_NO_ENTRY;
+        }
         if (std::strcmp(path, "/dev/fs") == 0) {
             CreateDirectoryPath(GetNandBasePath() / CurrentNandDataDir().substr(1));
             for (const char* name : {"tmp", "sys", "ticket", "shared1", "shared2", "import", "meta", "wfs"}) {
@@ -1002,6 +1007,7 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
     }
 
     if (fd == DOLPHIN_DEV_FD) {
+        if (RuntimeConfigFile::NetplayRequested()) return IOS_NO_ENTRY;
         return HandleDolphinIoctlv(cmd, numIn, numOut, vectorPtr);
     }
 

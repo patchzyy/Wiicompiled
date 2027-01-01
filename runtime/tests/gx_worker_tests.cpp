@@ -14,6 +14,7 @@ static unsigned g_windowBegins = 0;
 static unsigned g_gxBegins = 0;
 extern "C" bool aurora_begin_frame_window() { ++g_windowBegins; return true; }
 extern "C" bool aurora_begin_frame() { std::abort(); }
+bool RetryNetplayAuroraFrame() { std::abort(); }
 
 void UpdateMkwDynamicAspectSurface(uint32_t, uint32_t) { std::abort(); }
 void SetAuroraFrameGxBegun(bool) { std::abort(); }

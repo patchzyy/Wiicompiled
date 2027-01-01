@@ -11,13 +11,16 @@
 
 namespace NandCommit {
 
+enum class Storage { Persistent, Temporary };
+
 struct Request {
     const char* who = "";
     FILE* file = nullptr;              // closed by the commit
     std::filesystem::path path;        // the handle's file (scratch file of a shadow)
     std::filesystem::path commitPath;  // non-empty: atomically replace this with `path`
-    bool writable = false;             // fsync before closing
+    bool writable = false;
     std::shared_ptr<std::atomic_bool> failed; // shared by all streams on this shadow
+    Storage storage = Storage::Persistent;
 };
 
 // Flush, close and publish. On failure the shadow is dropped, the target is untouched and a

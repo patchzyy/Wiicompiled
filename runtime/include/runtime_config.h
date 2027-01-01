@@ -24,6 +24,7 @@
 #include "game_info.h"
 #include "platform/host_platform.h"
 #include "host_file.h"
+#include "netplay_config.h"
 #include "controller_speakers.h"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -108,6 +109,7 @@ struct RuntimeUserConfig {
     // A port falls back to the shared controllerButtons entry while its override is unset, so
     // configs written before per-port bindings keep applying to every port unchanged.
     std::array<std::array<std::optional<std::string>, 12>, 4> controllerPortButtons;
+    std::array<bool, 12> launcherPlayerOneButtons{};
     std::optional<bool> rumbleEnabled;
     // Shake a motion controller to press the D-pad, like shaking a Wii Remote.
     std::optional<bool> motionTrick;
@@ -474,6 +476,10 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
             for (size_t index = 0; index < buttonKeys.size(); ++index) {
                 if (button == buttonKeys[index]) {
                     config.controllerPortButtons[port][index] = value.as_string();
+                    if (port == 0) {
+                        const auto saved = FindConfigValue<std::string>(document, "wiiwizard_bindings", key);
+                        config.launcherPlayerOneButtons[index] = saved && *saved == value.as_string();
+                    }
                     break;
                 }
             }
@@ -646,8 +652,29 @@ inline RuntimeUserConfig LoadConfigFile() {
     return file ? ParseConfig(file, PathToUtf8(ResolveConfigPath())) : RuntimeUserConfig{};
 }
 
+inline void ApplyNetplayDefaults(RuntimeUserConfig& config) {
+    config.networkEnabled = false;
+    config.discordPresenceEnabled = false;
+    config.overlayRoots.clear();
+    config.retroRewindRoot.reset();
+    config.textureReplacements = false;
+    config.textureDumps = false;
+    config.gxWorker = false;
+    config.audioMixWorker = false;
+    // the launcher verifies the memory setting with every peer before boot.
+    config.extraMemory = config.extraMemory.value_or(false);
+    config.wiiSensorBarAbove = false;
+    config.wiiIrSensitivity = 3;
+    config.wiiSpeakerVolume = 0x59;
+    config.wiiRumble = true;
+}
+
 inline const RuntimeUserConfig& Get() {
-    static RuntimeUserConfig config = LoadConfigFile();
+    static RuntimeUserConfig config = [] {
+        auto loaded = LoadConfigFile();
+        if (NetplayRequested()) ApplyNetplayDefaults(loaded);
+        return loaded;
+    }();
     return config;
 }
 
@@ -964,6 +991,7 @@ inline bool SetAudioMuted(bool value) {
 }
 
 inline bool SetAudioMixWorker(bool value) {
+    if (NetplayRequested()) return false;
     Mutable().audioMixWorker = value;
     return WriteSetting("audio", "mix_worker", value ? "true" : "false");
 }
@@ -1102,6 +1130,7 @@ inline bool WiiSensorBarAbove(bool fallback = false) {
 }
 
 inline bool SetWiiSensorBarAbove(bool value) {
+    if (NetplayRequested()) return false;
     Mutable().wiiSensorBarAbove = value;
     return WriteSetting("controller", "wii_sensor_bar", value ? "\"above\"" : "\"below\"");
 }
@@ -1111,6 +1140,7 @@ inline int32_t WiiIrSensitivity(int32_t fallback = 3) {
 }
 
 inline bool SetWiiIrSensitivity(int32_t value) {
+    if (NetplayRequested()) return false;
     Mutable().wiiIrSensitivity = value;
     return WriteSetting("controller", "wii_ir_sensitivity", std::to_string(value));
 }
@@ -1121,6 +1151,7 @@ inline int32_t WiiSpeakerVolume(int32_t fallback = 0x59) {
 
 inline bool SetWiiSpeakerVolume(int32_t value) {
     Mutable().wiiSpeakerVolume = value;
+    if (NetplayRequested()) return true;
     return WriteSetting("controller", "wii_speaker_volume", std::to_string(value));
 }
 
@@ -1135,6 +1166,7 @@ inline bool WiiRumbleEnabled(bool fallback = true) {
 
 inline bool SetWiiRumbleEnabled(bool value) {
     Mutable().wiiRumble = value;
+    if (NetplayRequested()) return true;
     return WriteSetting("controller", "wii_rumble", value ? "true" : "false");
 }
 
@@ -1311,7 +1343,7 @@ inline void LogLoadedConfig() {
             if (config.discordPresenceEnabled) {
                 std::cout << " discord_enabled=" << (*config.discordPresenceEnabled ? "true" : "false");
             }
-            if (config.nandRoot) {
+            if (config.nandRoot && !NetplayRequested()) {
                 std::cout << " nand_root=" << *config.nandRoot;
             }
             if (config.retroRewindRoot) {

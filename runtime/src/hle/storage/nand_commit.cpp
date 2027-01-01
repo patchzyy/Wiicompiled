@@ -1,5 +1,6 @@
 
 #include "nand_commit.h"
+#include "netplay_config.h"
 
 #include <condition_variable>
 #include <deque>
@@ -34,9 +35,7 @@ bool RemoveFile(const std::filesystem::path& path) {
     return std::filesystem::remove(path, ec) && !ec;
 }
 
-// Push the CRT buffer out and then force the OS to put it on the platter, so the data is
-// durable before the rename that publishes it.
-bool FlushFileToDisk(FILE* file) {
+bool FlushFile(FILE* file, Storage storage) {
     // a previous write or flush may already have failed with the buffer now empty.
     if (!file || std::ferror(file)) {
         return false;
@@ -44,6 +43,8 @@ bool FlushFileToDisk(FILE* file) {
     if (std::fflush(file) != 0) {
         return false;
     }
+    // a session nand is discarded at exit. still check write errors before publication.
+    if (storage == Storage::Temporary) return true;
 #ifdef _WIN32
     const int osFd = _fileno(file);
     if (osFd < 0) {
@@ -62,10 +63,10 @@ bool FlushFileToDisk(FILE* file) {
 // Replace `targetPath` with `tempPath` in one step. Either the old or the new contents
 // survive a crash; there is no window where the target is truncated or partial.
 bool AtomicReplaceHostFile(const char* who, const std::filesystem::path& tempPath,
-                           const std::filesystem::path& targetPath) {
+                           const std::filesystem::path& targetPath, Storage storage) {
 #ifdef _WIN32
-    if (MoveFileExW(tempPath.c_str(), targetPath.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    const DWORD flags = MOVEFILE_REPLACE_EXISTING | (storage == Storage::Persistent ? MOVEFILE_WRITE_THROUGH : 0);
+    if (MoveFileExW(tempPath.c_str(), targetPath.c_str(), flags)) {
         return true;
     }
     LogNandError(who, "ERROR: MoveFileEx('%s' -> '%s') failed (err=%lu)",
@@ -80,6 +81,7 @@ bool AtomicReplaceHostFile(const char* who, const std::filesystem::path& tempPat
                 HostPathText(tempPath).c_str(), HostPathText(targetPath).c_str());
         return false;
     }
+    if (storage == Storage::Temporary) return true;
     // Durably record the directory entry so the rename itself survives a crash.
     const std::string directory = targetPath.parent_path().string();
     const int dirFd = open(directory.c_str(), O_RDONLY);
@@ -151,7 +153,7 @@ int32_t CommitNow(const Request& request) noexcept {
 
     // Only writable handles get the fsync: _commit/FlushFileBuffers fails on a handle that
     // was opened read-only.
-    const bool flushed = !request.writable || FlushFileToDisk(request.file);
+    const bool flushed = !request.writable || FlushFile(request.file, request.storage);
     const bool closed = request.file && std::fclose(request.file) == 0;
     if ((!flushed || !closed) && request.failed) request.failed->store(true);
     const bool failed = !flushed || !closed || (request.failed && request.failed->load());
@@ -171,7 +173,7 @@ int32_t CommitNow(const Request& request) noexcept {
         return kResultUnknown;
     }
 
-    if (!AtomicReplaceHostFile(request.who, request.path, request.commitPath)) {
+    if (!AtomicReplaceHostFile(request.who, request.path, request.commitPath, request.storage)) {
         RemoveFile(request.path);
         return kResultUnknown;
     }
@@ -181,7 +183,8 @@ int32_t CommitNow(const Request& request) noexcept {
 
 std::shared_ptr<Pending> CommitAsync(Request request) {
     auto pending = std::make_shared<Pending>();
-    if (!StartWorker()) {
+    // keep the queued guest callback, but don't let host io reorder its completion.
+    if (RuntimeConfigFile::NetplayRequested() || !StartWorker()) {
         pending->result = CommitNow(request);
         pending->done.store(true, std::memory_order_release);
         return pending;

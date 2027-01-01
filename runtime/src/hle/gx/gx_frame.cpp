@@ -1,6 +1,7 @@
 #include "gx_internal.h"
 #include "gx_vtx_shadow.h"
 #include "guest_wait.h"
+#include "netplay_clock.h"
 #include "runtime_log.h"
 #include <dolphin/gd/GDGeometry.h>
 #include <dolphin/gx/GXAurora.h>
@@ -126,6 +127,21 @@ void WriteDisplayListData(uint32_t val, uint32_t sizeBytes) {
     }
 }
 
+bool RetryNetplayAuroraFrame() {
+    if (!Netplay::Clock::Enabled()) return false;
+
+    // a local surface loss must not skip a guest present or delay fifo interrupts.
+    GuestWait::BlockCallbacks block;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    do {
+        UpdateAuroraAndProcessEvents();
+        if (aurora_begin_frame()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (std::chrono::steady_clock::now() < deadline);
+    RT_LOGF(RT_TAG_GX, "could not begin a frame for 30 seconds, closing netplay session\n");
+    ExitForAuroraWindowClose();
+}
+
 void BeginNextAuroraFrameWithRetry(std::chrono::milliseconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     uint32_t attempts = 0;
@@ -189,7 +205,13 @@ void EnsureAuroraFrameActive() {
         BeginDeferredAuroraFrame();
     }
     if (!g_auroraFrameActive.load(std::memory_order_acquire)) {
-        BeginNextAuroraFrameWithRetry();
+        if (Netplay::Clock::Enabled()) {
+            // BeginAuroraFrame handles retries for every netplay caller, including vi.
+            UpdateAuroraAndProcessEvents();
+            BeginAuroraFrame();
+        } else {
+            BeginNextAuroraFrameWithRetry();
+        }
     }
 }
 

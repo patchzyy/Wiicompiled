@@ -196,6 +196,13 @@ std::atomic<uint8_t> g_executableWriteGuardPages[kExecutableWriteGuardPageCount]
 std::atomic<uint8_t> g_executableWriteGuardCoarsePages[kExecutableWriteGuardCoarsePageCount]{};
 std::atomic<uint8_t> g_executableWriteGuardMidPages[kExecutableWriteGuardMidPageCount]{};
 
+bool HasRegisteredMods() {
+    std::lock_guard<std::mutex> lock(ModMutex());
+    return !MemoryInitializers().empty() || !PostRelInitializers().empty() ||
+           !OverlayRoots().empty() || !RiivolutionXmlPath().empty() || !RiivolutionSelections().empty() ||
+           !Reservations().empty() || !ExecutableRanges().empty();
+}
+
 void RegisterMemoryInitializer(InitializerFn fn) {
     if (!fn) {
         return;

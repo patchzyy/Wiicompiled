@@ -6,6 +6,7 @@
 
 #include "abi_bridge.h"
 #include "memory.h"
+#include "netplay_clock.h"
 #include "guest_callback_state.h"
 #include "guest_interrupt_context.h"
 #include "hle_stubs.h"
@@ -395,6 +396,7 @@ extern "C" void OS_HLE_ServicePollLoop(uint32_t mayIdle)
     if (!OS_HLE_InterruptsEnabled()) {
         return;
     }
+    Netplay::Clock::Poll();
     if (VI_HLE_IsAdvancingRetrace()) {
         if (!mayIdle || !g_gameHooks.pollSwapDuringPostRetrace) return;
         GuestInterruptCallbackContext interrupt;
@@ -406,7 +408,7 @@ extern "C" void OS_HLE_ServicePollLoop(uint32_t mayIdle)
     constexpr int kSpinsBeforeService = 8;
     static int spins = 0;
     static auto lastSpin = std::chrono::steady_clock::time_point{};
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = Netplay::Clock::Now();
     static auto lastService = now;
     constexpr auto interval = std::chrono::microseconds(100);
     if (now - lastSpin >= interval) spins = 0;
@@ -431,7 +433,7 @@ extern "C" void OS_HLE_ServicePollLoop(uint32_t mayIdle)
         cpu->gpr[3] = 0;
         SelectThread_HLE(cpu);
     }
-    lastService = lastSpin = std::chrono::steady_clock::now();
+    lastService = lastSpin = Netplay::Clock::Now();
 }
 
 extern "C" void OS_HLE_BeginDeferredGuestCallbacks()

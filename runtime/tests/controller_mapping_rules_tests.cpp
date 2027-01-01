@@ -54,6 +54,44 @@ void CheckGamepadIds() {
     Require(ids.Get(15) == "pad" && ids.Get(11) == "pad:2", "reconnect lost the open position");
 }
 
+void CheckNetplayGamepad() {
+    const uint32_t reordered[] = {7, 11};
+    const uint32_t replacement[] = {11, 12};
+    const uint32_t reconnected[] = {11, 12, 15};
+    const auto key = [](uint32_t id) {
+        return id == 7 || id == 15 ? "pad@42" : id == 11 ? "pad@10" : "other@42";
+    };
+    NetplayGamepad chosen;
+    chosen.Refresh("pad@42", reordered, 2, key);
+    Require(chosen.Matches(7) && !chosen.Matches(11), "launcher ordinal overrode the selected path");
+    chosen.Refresh("pad@42", replacement, 2, key);
+    Require(!chosen.Matches(11) && !chosen.Matches(12) && !chosen.Matches(0), "matched only guid or path");
+    chosen.Refresh("pad@42", reconnected, 3, key);
+    Require(chosen.Matches(15), "unique path could not reconnect");
+
+    const auto same = [](uint32_t) { return "pad"; };
+    GamepadIds ids;
+    NetplayGamepad missing;
+    if (ids.Refresh({}, same)) missing.Refresh("pad", nullptr, 0, same);
+    Require(!ids.Refresh({}, same), "unchanged empty snapshot caused another scan");
+    if (ids.Refresh({11}, same)) missing.Refresh("pad", replacement, 1, same);
+    Require(!missing.Matches(11), "new pad took over a pathless selection missing at startup");
+
+    NetplayGamepad single;
+    single.Refresh("pad", reordered, 1, same);
+    single.Refresh("pad", replacement, 1, same);
+    Require(single.Matches(7) && !single.Matches(11), "pathless pad switched connections");
+    NetplayGamepad ambiguous;
+    ambiguous.Refresh("pad", reordered, 2, same);
+    ambiguous.Refresh("pad", replacement, 1, same);
+    Require(!ambiguous.Matches(7) && !ambiguous.Matches(11), "ambiguous pads resolved by arrival order");
+    NetplayGamepad shared;
+    const uint32_t collision[] = {7, 15};
+    shared.Refresh("pad@42", collision, 2, key);
+    shared.Refresh("pad@42", collision, 1, key);
+    Require(!shared.Matches(7) && !shared.Matches(15), "duplicate path switched to the survivor");
+}
+
 } // namespace
 
 int main() {
@@ -62,6 +100,7 @@ int main() {
         CheckSameDeviceGuid();
         CheckMappingGuid();
         CheckGamepadIds();
+        CheckNetplayGamepad();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "controller_mapping_rules_tests failed: %s\n", error.what());
         return 1;

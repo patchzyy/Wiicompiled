@@ -12,6 +12,7 @@
 #include "perf_stats.h"
 #include "pacing_warning.h"
 #include "runtime_config.h"
+#include "netplay_session.h"
 #include "runtime_log.h"
 #include "wiimote_host.h"
 
@@ -237,6 +238,8 @@ void SetTopBarVisible(bool visible) {
     g_topBarVisible = visible;
 }
 
+} // namespace
+
 void ApplyConfiguredMappings() {
     for (uint32_t port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
         const int32_t controllerIndex = PADGetIndexForPort(port);
@@ -247,13 +250,14 @@ void ApplyConfiguredMappings() {
         if (controllerIndex < 0) {
             continue;
         }
-        // The [controller] bindings are positional and describe whatever pad the
-        // user set them up with (usually an Xbox layout: a = south), so they are
-        // per-port overrides over a shared fallback. A Wii U Pro Controller has a
-        // fixed, known layout (A on the east position) that aurora already maps
-        // by name; applying configured bindings on top swaps A/B and X/Y.
-        if (const char* name = PADGetNameForControllerIndex(static_cast<uint32_t>(controllerIndex));
-            name != nullptr && std::string_view(name).find("Wii U Pro") != std::string_view::npos) {
+        // keep aurora's wii u pro layout except for explicit launcher edits to local p1.
+        const char* name = PADGetNameForControllerIndex(static_cast<uint32_t>(controllerIndex));
+        bool wiiUPro = name && std::string_view(name).find("Wii U Pro") != std::string_view::npos;
+        if (Netplay::Active() && port == 0) {
+            uint32_t vendor, product;
+            PADGetVidPid(port, &vendor, &product);
+            wiiUPro |= vendor == 0x057e && product == 0x0330;
+        } else if (wiiUPro) {
             continue;
         }
 
@@ -262,6 +266,7 @@ void ApplyConfiguredMappings() {
             continue;
         }
         for (size_t i = 0; i < kControllerButtons.size(); ++i) {
+            if (wiiUPro && !RuntimeConfigFile::Get().launcherPlayerOneButtons[i]) continue;
             const auto& configured = RuntimeConfigFile::PortControllerButton(port, i);
             if (!configured) {
                 continue;
@@ -287,6 +292,7 @@ void ApplyConfiguredMappings() {
     }
 }
 
+namespace {
 bool g_wiiRemotesEnabled = RuntimeConfigFile::WiiRemotesEnabled();
 const bool g_wiiRemotesAtLaunch = g_wiiRemotesEnabled;
 bool g_wiiRemotesSaveFailed = false;
@@ -359,6 +365,7 @@ void DrawWiiRemoteSetup() {
         ImGui::SetTooltip("While no Wii Remote is connected, keep searching for one in pairing mode.\n"
                           "Searching can briefly disturb Bluetooth headphones.");
     }
+    ImGui::BeginDisabled(RuntimeConfigFile::NetplayRequested());
     ImGui::SetNextItemWidth(Scaled(160.0f));
     int sensorBar = g_wiiSensorBarAbove ? 1 : 0;
     if (ImGui::Combo("Sensor bar", &sensorBar, "Below TV\0Above TV\0")) {
@@ -375,6 +382,7 @@ void DrawWiiRemoteSetup() {
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("The sensor bar sensitivity from the Wii settings.\nTakes effect the next time the game starts.");
     }
+    ImGui::EndDisabled();
     if (ImGui::Checkbox("Use Wii Remotes", &g_wiiRemotesEnabled)) {
         g_wiiRemotesSaveFailed = !RuntimeConfigFile::SetWiiRemotesEnabled(g_wiiRemotesEnabled);
         if (g_wiiRemotesSaveFailed) g_wiiRemotesEnabled = !g_wiiRemotesEnabled;
@@ -953,6 +961,12 @@ void DrawPlayerRow(uint32_t port) {
 
 void DrawControllerSettings() {
     ImGui::Dummy(ImVec2(Scaled(460.0f), 0.0f));
+    if (Netplay::Active()) {
+        ImGui::SeparatorText("Netplay");
+        ImGui::Text("You are Player %u.", Netplay::LocalSlot() + 1);
+        ImGui::TextWrapped("Your local P1 controller is assigned to this player. Change controllers in WiiWizard before starting a game.");
+        return;
+    }
     for (uint32_t port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
         DrawPlayerRow(port);
     }
@@ -1002,6 +1016,7 @@ void DrawControllerSettings() {
 }
 
 void DrawSpeakerSettings() {
+    ImGui::BeginDisabled(RuntimeConfigFile::NetplayRequested());
     int percent = static_cast<int>(std::lround(RuntimeConfigFile::WiiSpeakerVolume() / 1.27f));
     if (ImGui::SliderInt("Wii Remote Speaker", &percent, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
         RuntimeConfigFile::SetWiiSpeakerVolume(static_cast<int32_t>(std::lround(percent * 1.27f)));
@@ -1009,6 +1024,7 @@ void DrawSpeakerSettings() {
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("The console's own setting, read when a game starts. Also applies to the PS4 and PS5 speakers.");
     }
+    ImGui::EndDisabled();
     constexpr std::array<const char*, ControllerSpeakers::Count> labels{"PS4 Speaker", "PS5 Speaker"};
     for (size_t i = 0; i < labels.size(); ++i) {
         percent = static_cast<int>(std::lround(ControllerSpeakers::volume[i].load() * 100.0f));
@@ -1045,6 +1061,7 @@ void DrawAudioSettings() {
     ImGui::Separator();
     DrawSpeakerSettings();
     ImGui::Separator();
+    ImGui::BeginDisabled(RuntimeConfigFile::NetplayRequested());
     if (ImGui::Checkbox("Mix audio on a worker thread", &g_audioMixWorker)) {
         // Applies immediately: SetMixWorkerEnabled joins any in-flight mix
         // before switching, so the change never lands mid-frame.
@@ -1056,6 +1073,7 @@ void DrawAudioSettings() {
             "Runs the AX/DSP voice mix off the game thread. Turn this off if you "
             "suspect an audio problem; the mix then runs inline as it used to.");
     }
+    ImGui::EndDisabled();
     if (g_gameHooks.drawAudioSettings) {
         g_gameHooks.drawAudioSettings();
     }
@@ -1995,7 +2013,7 @@ void HandleEvents(const AuroraEvent* events) noexcept {
         if (ev->type != AURORA_SDL_EVENT) {
             continue;
         }
-        controller_mapping_wizard::HandleSdlEvent(ev->sdl);
+        if (!Netplay::Active()) controller_mapping_wizard::HandleSdlEvent(ev->sdl);
         if (g_rebind.active && (IsToggleKey(ev->sdl, SDL_SCANCODE_BACKSPACE) ||
                                 IsToggleKey(ev->sdl, SDL_SCANCODE_DELETE))) {
             CompleteRebind(g_rebind.kind == RebindKind::Controller ? PAD_NATIVE_BUTTON_DISABLED
@@ -2072,7 +2090,7 @@ void Draw() noexcept {
         menuHeight = DrawTopBar();
         DrawExitPrompt();
         DrawRestartPrompt();
-        controller_mapping_wizard::Draw();
+        if (!Netplay::Active()) controller_mapping_wizard::Draw();
         io.FontGlobalScale = originalScale;
         ImGui::PopFont();
         ImGui::GetStyle() = originalStyle;

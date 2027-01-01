@@ -4,6 +4,10 @@
 #include "gx_internal.h"
 #include "guest_flat_memory.h"
 #include "guest_wait.h"
+#include "netplay_clock.h"
+#include "netplay_session.h"
+#include "perf_stats.h"
+#include "runtime_log.h"
 
 #include <aurora/xfb.hpp>
 #include <dolphin/gx/GXAurora.h>
@@ -44,6 +48,7 @@ struct GuestCopy {
     bool invalidated = false;
     uint8_t cpuReads = 0;
     uint8_t uselessHolds = 0;
+    AuroraReadbackStream displayStream = 0;
 };
 
 // keyed by physical address. a translated function on the host-call thread can touch a held page too.
@@ -94,8 +99,16 @@ bool HeldByOther(uint32_t start, uint32_t page) {
     });
 }
 
+void DiscardPrefetch(GuestCopy& copy) {
+    if (copy.displayStream) {
+        AuroraReadbackDestroyStream(copy.displayStream);
+        copy.displayStream = 0;
+    }
+}
+
 // lets go of a copy without fetching it.
 void Release(uint32_t start, GuestCopy& copy) {
+    DiscardPrefetch(copy);
     const uint32_t first = FirstPage(start);
     const uint32_t count = static_cast<uint32_t>(copy.pages.size());
     for (uint32_t i = 0; i < count;) {
@@ -143,6 +156,14 @@ struct Fetch {
 
 // writes one copy, skipping what the cpu put there since.
 void Store(const Fetch& fetch) {
+    if (Netplay::Clock::Enabled()) {
+        static std::once_flag display, texture;
+        const bool xfb = fetch.copy->source == GxCopyReadback::Source::Display;
+        std::call_once(xfb ? display : texture, [xfb] {
+            RT_LOGF(RT_TAG_GX, "netplay readback at gx frame %d: %s copy to ram\n", g_gxFrameCount,
+                    xfb ? "display" : "texture");
+        });
+    }
     const auto& range = fetch.copy->range;
     const uint32_t rowBytes = range.stride ? range.rowBytes : range.span;
     const uint32_t stride = range.stride ? range.stride : range.span;
@@ -163,20 +184,22 @@ void Store(const Fetch& fetch) {
     GxGuestWrite::NotifyWrite(fetch.start, range.span);
 }
 
-// fetches every copy that shares pages with the given ones, oldest first.
+// fetch every copy on the opened pages and follow actual overlapping bytes.
+// a disjoint buffer sharing a page at the far end stays held by its own copy.
 void WriteBack(uint32_t firstPage, uint32_t endPage) {
     std::vector<Fetch> fetches;
+    uint32_t from = firstPage * kPageSize;
+    uint32_t to = endPage * kPageSize;
     for (bool grew = true; grew;) {
         grew = false;
         fetches.clear();
         for (auto& [start, copy] : g_copies) {
             if (copy.pages.empty()) continue;
-            const uint32_t first = FirstPage(start);
-            const uint32_t end = first + static_cast<uint32_t>(copy.pages.size());
-            if (first >= endPage || end <= firstPage) continue;
-            grew |= first < firstPage || end > endPage;
-            firstPage = std::min(firstPage, first);
-            endPage = std::max(endPage, end);
+            const uint32_t end = start + copy.range.span;
+            if (start >= to || end <= from) continue;
+            grew |= start < from || end > to;
+            from = std::min(from, start);
+            to = std::max(to, end);
             fetches.push_back({start, &copy});
         }
     }
@@ -200,6 +223,11 @@ void WriteBack(uint32_t firstPage, uint32_t endPage) {
     GxWorker::Run([&fetches] {
         for (auto& fetch : fetches) {
             const auto size = static_cast<u32>(fetch.bytes.size());
+            PerfStats::WaitScope wait{PerfStats::WaitSite::GxReadback};
+            if (const auto stream = fetch.copy->displayStream) {
+                fetch.ok = AuroraReadbackWaitDisplay(stream, fetch.bytes.data(), size);
+                if (fetch.ok) continue;
+            }
             if (fetch.copy->source == GxCopyReadback::Source::Display) {
                 fetch.ok = AuroraReadbackDisplayToRam(fetch.start, fetch.bytes.data(), size);
             } else {
@@ -214,6 +242,7 @@ void WriteBack(uint32_t firstPage, uint32_t endPage) {
         if (fetch.ok) {
             Store(fetch);
         } else {
+            if (Netplay::Clock::Enabled()) Netplay::invalidFrame.store(true, std::memory_order_relaxed);
             RT_LOGF(RT_TAG_GX, "could not read back the %s copy at 0x%08X\n",
                     fetch.copy->source == GxCopyReadback::Source::Display ? "display" : "texture",
                     Memory::kMem1CachedBase + fetch.start);
@@ -237,8 +266,9 @@ void OnHeldAccess(uint32_t addr, bool write) {
         if (state == PageState::Written) continue;
         copy.touched = true;
         const bool inside = copy.range.Overlaps(start, physical, uint64_t{physical} + 1u);
-        if (copy.source == GxCopyReadback::Source::Display) {
+        if (copy.source != GxCopyReadback::Source::Texture) {
             // opening even the padding hides the next pixel load on the same page
+            copy.cpuReads = kReadMemory;
             fetch = true;
         } else if ((write && inside && !copy.cpuReads) || !StillCopy(start, copy, index)) {
             state = PageState::Written;
@@ -302,17 +332,42 @@ void Defer(uint32_t addr, const EfbCopyRange& range, Source source) {
     }
     copy.order = ++g_order;
     copy.pending = true;
+    // a result from the previous use of this address is never valid for the new copy.
+    DiscardPrefetch(copy);
     if (!copy.pages.empty() && !copy.touched) return;
     if (copy.touched && copy.uselessHolds < kUselessHolds) ++copy.uselessHolds;
     // without page traps, holding a copy slows down a whole megabyte. an invalidate says the game means to read it.
     const bool costly = GuestFlat::RequiresCheckedAccess() || copy.uselessHolds == kUselessHolds;
-    // a game can read the displayed XFB directly without invalidating it first
+    // a game can read the displayed xfb or a small depth probe without invalidating it first.
     if (source == Source::Texture && costly && !copy.invalidated) {
         Release(start, copy);
         copy.pending = true;
         return;
     }
     Hold(start, copy);
+}
+
+void PrefetchDisplay(uint32_t addr) {
+    const uint32_t start = CanonicalizeGxMainRamAddress(addr);
+    AuroraReadbackStream stream;
+    uint32_t size;
+    {
+        std::lock_guard lock{g_copyMutex};
+        const auto it = g_copies.find(start);
+        if (it == g_copies.end()) return;
+        auto& copy = it->second;
+        if (!copy.pending || copy.source != Source::Display || !copy.cpuReads || copy.displayStream) return;
+        --copy.cpuReads;
+        size = copy.range.PackedSize();
+        stream = copy.displayStream = AuroraReadbackCreateStream();
+    }
+    // a busy neighbour can repeatedly hit the first or last page of the xfb.
+    // capture with the draw. an early load still takes the synchronous path.
+    if (stream && !AuroraReadbackCaptureDisplay(stream, start, size)) {
+        std::lock_guard lock{g_copyMutex};
+        const auto it = g_copies.find(start);
+        if (it != g_copies.end() && it->second.displayStream == stream) DiscardPrefetch(it->second);
+    }
 }
 
 std::vector<uint32_t> CacheOp(uint32_t addr, uint32_t size, bool invalidate) {
@@ -340,7 +395,7 @@ std::vector<uint32_t> CacheOp(uint32_t addr, uint32_t size, bool invalidate) {
         const auto range = std::views::iota(from, to);
         const auto all = std::views::iota(0u, static_cast<uint32_t>(copy.pages.size()));
         if (std::ranges::all_of(range, clean)) {
-            if (copy.source == Source::Texture) untouched.push_back(copyStart);
+            if (copy.source != Source::Display) untouched.push_back(copyStart);
         } else if (GuestWait::t_runningGuest && std::ranges::any_of(all, clean)) {
             // the game wrote over a part of the copy and wants the gpu to see both
             WriteBack(first, first + static_cast<uint32_t>(copy.pages.size()));

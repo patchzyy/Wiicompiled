@@ -24,6 +24,11 @@ enum class WaitSite : uint8_t {
     GxRingBackpressure,
     // Not a wait: the host event pump (SDL, window, input), timed so frame traces can see it.
     Events,
+    Netplay,
+    DisplayCopy,
+    InlineBegin,
+    GxReadback,
+    DiscRead,
     Count,
 };
 

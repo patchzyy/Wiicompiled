@@ -17,12 +17,15 @@ namespace controller_mapping_rules {
 // match the launcher's guid ordinals at startup, then keep each surviving connection's name
 class GamepadIds {
     std::map<uint32_t, std::string> ids;
+    bool initialized = false;
 
 public:
     template <class Guid>
-    void Refresh(const std::vector<uint32_t>& instances, Guid guid) {
-        if (instances.size() == ids.size() && std::all_of(instances.begin(), instances.end(),
-                [&](uint32_t id) { return ids.count(id); })) return;
+    bool Refresh(const std::vector<uint32_t>& instances, Guid guid) {
+        // even an empty first snapshot must pin a pathless netplay selection.
+        if (initialized && instances.size() == ids.size() && std::all_of(instances.begin(), instances.end(),
+                [&](uint32_t id) { return ids.count(id); })) return false;
+        initialized = true;
         std::map<uint32_t, std::string> next;
         for (auto instance : instances) {
             if (!instance) continue;
@@ -39,12 +42,39 @@ public:
             id = std::move(candidate);
         }
         ids.swap(next);
+        return true;
     }
 
     std::string_view Get(uint32_t instance) const {
         const auto it = ids.find(instance);
         return it == ids.end() ? std::string_view{} : std::string_view(it->second);
     }
+};
+
+// only a unique path can identify the same pad across SDL connections.
+class NetplayGamepad {
+    uint32_t selected = 0;
+    bool pinned = false;
+
+public:
+    template <class Identity>
+    void Refresh(std::string_view selector, const uint32_t* instances, int count, Identity identity) {
+        if (pinned) return;
+        uint32_t match = 0;
+        for (int i = 0; i < count; ++i) {
+            if (identity(instances[i]) != selector) continue;
+            if (match) {
+                // a shared path must never transfer control to the surviving twin.
+                pinned = true;
+                return;
+            }
+            match = instances[i];
+        }
+        selected = match;
+        pinned = selector.find('@') == selector.npos;
+    }
+
+    bool Matches(uint32_t instance) const { return instance && selected == instance; }
 };
 
 // A raw axis reading closer to centre than this is treated as a centred rest.

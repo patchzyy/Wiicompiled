@@ -51,8 +51,10 @@ NandFile::Table g_fileHandles;
 std::mutex g_fdMutex;
 
 int32_t OpenFd(const std::filesystem::path& path, int32_t mode, NandFile::OpenKind kind) {
+    const bool temporary = RuntimeConfigFile::NetplayRequested() && NandFile::Includes(GetNandBasePath(), path);
     std::lock_guard<std::mutex> lock(g_fdMutex);
-    return g_fileHandles.Open(path, mode, kind);
+    return g_fileHandles.Open(path, mode, kind,
+                              temporary ? NandCommit::Storage::Temporary : NandCommit::Storage::Persistent);
 }
 
 FileHandle* GetHandle(int32_t fd) {
@@ -129,7 +131,8 @@ struct NandSessionTemp {
 // they are appended as relative components instead of replacing the root. Empty when a
 // component could leave the root (see nand_guest_path.h).
 static std::filesystem::path BuildHostNandPath(const std::string& wiiPathStr) {
-    if (wiiPathStr == "/tmp" || wiiPathStr.starts_with("/tmp/")) {
+    // netplay already owns the whole nand, including /tmp.
+    if (!RuntimeConfigFile::NetplayRequested() && (wiiPathStr == "/tmp" || wiiPathStr.starts_with("/tmp/"))) {
         static const NandSessionTemp session;
         if (session.path.empty()) return {};
         return RuntimeNandGuestPath::AppendBelowRoot(session.path, std::string_view(wiiPathStr).substr(4))

@@ -7,6 +7,8 @@
 
 #include "abi_bridge.h"
 #include "memory.h"
+#include "netplay_clock.h"
+#include "netplay_probe.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "fiber_manager.h"
@@ -21,7 +23,8 @@ void ServiceMutexPoll()
 {
     using Clock = std::chrono::steady_clock;
     static thread_local Clock::time_point nextPoll{};
-    const auto now = Clock::now();
+    Netplay::Clock::Poll();
+    const auto now = Netplay::Clock::Now();
     if (now < nextPoll || VI_HLE_IsAdvancingRetrace() || !HasSchedulerGlobals() ||
         !Fiber::GuestFiberManager::IsInitialized() ||
         static_cast<int32_t>(Memory::Read32(kSchedulerIdleFlagAddr)) > 0 ||
@@ -260,7 +263,7 @@ extern "C" void SelectThread_HLE(CpuContext* ctx)
                     break;
                 }
                 VI_HLE_PollRetrace(cpu);
-                if (Fiber::GuestFiberManager::IsInitialized()) {
+                if (!Netplay::Clock::Enabled() && Fiber::GuestFiberManager::IsInitialized()) {
                     Fiber::GuestFiberManager::ProcessTimerEvents(cpu);
                 }
                 ProcessAlarmQueue(cpu, 8);
@@ -351,6 +354,7 @@ extern "C" void SelectThread_HLE(CpuContext* ctx)
 
     // Update running context
     ::Memory::Write32(kOSRunningContextAddr, nextThread);
+    if (auto* probe = Netplay::Probe::current) probe->Add(nextThread);
     
     // Set as current context
     OS__SetCurrentContext(nextThread);
@@ -413,6 +417,7 @@ extern "C" void OSYieldThread_HLE(CpuContext* ctx)
 
     // a yield can pick the same thread indefinitely without entering the idle loop.
     if (level && IsGuestSymbolKnown(kSchedulerIdleFlagAddr)) {
+        Netplay::Clock::Poll();
         VI_HLE_ProcessRetracesDeferred(8);
         OS_HLE_ProcessAlarmsDeferred(8);
         Audio_HLE_PollDeferred();

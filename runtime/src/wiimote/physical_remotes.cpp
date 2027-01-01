@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -163,10 +164,12 @@ bool IsWaiting(const std::shared_ptr<Remote>& remote) {
 
 class Manager final : public RemoteBackend {
 public:
-    void Start(bool shared, bool (*autoPair)(), bool (*rumble)(), uint8_t (*reservedSlots)(), std::atomic<bool>* inGame);
+    void Start(bool shared, bool (*autoPair)(), bool (*rumble)(), uint8_t (*reservedSlots)(),
+               std::atomic<bool>* inGame, bool netplay);
     void Stop(bool releaseOnly);
     void ResetSession();
-    bool AssignPlayers(const PhysicalPlayers& players, bool launch);
+    bool AssignPlayers(const PhysicalPlayers& players, PlayerAssignment assignment);
+    void ReleaseNetplayRemote();
     void DisconnectConnection(uint32_t connection);
     void AssignWaiting();
 
@@ -215,6 +218,8 @@ private:
     std::array<Bluetooth::LinkState, Bluetooth::kRemoteSlots> m_links{};
     std::vector<std::shared_ptr<Remote>> m_waiting;
     std::map<std::string, size_t> m_lastSlot;
+    // standalone netplay starts with an empty key until player one connects
+    std::optional<std::string> m_netplayKey;
     uint32_t m_connections = 0;
     std::map<std::string, Clock::time_point> m_cooldown;
     std::set<std::string> m_refusedLogged;
@@ -351,7 +356,8 @@ const char* Manager::DeviceName(size_t slot) const {
     return remote && remote->plus ? "Nintendo RVL-CNT-01-TR" : "Nintendo RVL-CNT-01";
 }
 
-void Manager::Start(bool shared, bool (*autoPair)(), bool (*rumble)(), uint8_t (*reservedSlots)(), std::atomic<bool>* inGame) {
+void Manager::Start(bool shared, bool (*autoPair)(), bool (*rumble)(), uint8_t (*reservedSlots)(),
+                    std::atomic<bool>* inGame, bool netplay) {
     if (m_running.exchange(true)) return;
     m_shared = shared;
     m_autoPair = autoPair;
@@ -364,6 +370,7 @@ void Manager::Start(bool shared, bool (*autoPair)(), bool (*rumble)(), uint8_t (
         m_running = false;
         return;
     }
+    if (netplay) m_netplayKey.emplace();
     m_scanner = std::thread([this] { ScanLoop(); });
     m_discovery = std::thread([this] { DiscoveryLoop(); });
     const std::string notice = Platform::Notice();
@@ -400,6 +407,7 @@ void Manager::Stop(bool releaseOnly) {
         }
         remotes.insert(remotes.end(), m_waiting.begin(), m_waiting.end());
         m_waiting.clear();
+        m_netplayKey.reset();
         m_displaced = {};
         m_links.fill(Bluetooth::LinkState::Down);
         m_lastEnumerate = {};
@@ -588,6 +596,7 @@ void Manager::Open(const SDL_hid_device_info& info) {
 
 void Manager::Assign(size_t slot, const std::shared_ptr<Remote>& remote, bool parked) {
     m_slots[slot] = remote;
+    if (slot == 0 && m_netplayKey && m_netplayKey->empty()) *m_netplayKey = remote->Key();
     if (m_shared) {
         std::lock_guard lock(remote->mutex);
         remote->parked = parked;
@@ -597,9 +606,12 @@ void Manager::Assign(size_t slot, const std::shared_ptr<Remote>& remote, bool pa
     }
 }
 
-bool Manager::AssignPlayers(const PhysicalPlayers& players, bool launch) {
+bool Manager::AssignPlayers(const PhysicalPlayers& players, PlayerAssignment assignment) {
     std::lock_guard lock(m_mutex);
     if (!m_shared || !BetweenGames() || m_reservedSlots()) return false;
+    const bool launch = assignment != PlayerAssignment::Update;
+    const bool netplay = assignment == PlayerAssignment::LaunchNetplay;
+    if (netplay && (!players[0].connection || players[0].parked)) return false;
     VacateInactiveSlots();
     if (launch && std::find(m_slots.begin(), m_slots.end(), nullptr) != m_slots.end() &&
         std::any_of(m_waiting.begin(), m_waiting.end(), IsWaiting)) return false;
@@ -627,8 +639,14 @@ bool Manager::AssignPlayers(const PhysicalPlayers& players, bool launch) {
         }
     }
     // commit the handoff under the same lock as the connection check
+    if (netplay) m_netplayKey = m_slots[0]->Key();
     if (launch) *m_inGame = true;
     return true;
+}
+
+void Manager::ReleaseNetplayRemote() {
+    std::lock_guard lock(m_mutex);
+    m_netplayKey.reset();
 }
 
 bool Manager::Displaced(const std::shared_ptr<Remote>& remote) const {
@@ -707,7 +725,8 @@ void Manager::VacateInactiveSlots() {
 
 void Manager::AssignWaiting() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    const auto reserved = m_reservedSlots();
+    uint8_t reserved = m_reservedSlots();
+    if (m_netplayKey) reserved &= 0xfe;
     UpdateReservations(reserved);
     const bool betweenGames = BetweenGames();
     if (betweenGames) VacateInactiveSlots();
@@ -722,8 +741,9 @@ void Manager::AssignWaiting() {
         const auto& key = remote->Key();
         size_t slot = Bluetooth::kRemoteSlots;
         const auto last = m_lastSlot.find(key);
-        // wait for the guest to notice the old remote went away
+        // keep both the slot and the key reserved until the guest drops the old link
         const auto free = [&](size_t i) {
+            if (m_netplayKey && !m_netplayKey->empty() && (i == 0) != (key == *m_netplayKey)) return false;
             return !(reserved & (1u << i)) && !m_slots[i] && m_displaced[i].expired() &&
                    m_links[i] == Bluetooth::LinkState::Down;
         };
@@ -742,7 +762,12 @@ void Manager::AssignWaiting() {
         // the connection may have changed while a gamepad held the original slot
         if (last != m_lastSlot.end() && (reserved & (1u << last->second)) && !m_slots[last->second] &&
             m_displaced[last->second].expired()) m_displaced[last->second] = remote;
-        if (slot == Bluetooth::kRemoteSlots) return;
+        if (slot == Bluetooth::kRemoteSlots) {
+            // a later device may be the only one allowed in the remaining slot
+            if (!m_netplayKey) return;
+            ++it;
+            continue;
+        }
         Assign(slot, remote);
         if (!Displaced(remote)) m_lastSlot[key] = slot;
         it = m_waiting.erase(it);
@@ -1037,12 +1062,17 @@ RemoteBackend& PhysicalRemotes() {
     return PhysicalDetail::TheManager();
 }
 
-void StartPhysical(bool shared, bool (*autoPair)(), bool (*rumble)(), uint8_t (*reservedSlots)(), std::atomic<bool>* inGame) {
-    PhysicalDetail::TheManager().Start(shared, autoPair, rumble, reservedSlots, inGame);
+void StartPhysical(bool shared, bool (*autoPair)(), bool (*rumble)(), uint8_t (*reservedSlots)(),
+                   std::atomic<bool>* inGame, bool netplay) {
+    PhysicalDetail::TheManager().Start(shared, autoPair, rumble, reservedSlots, inGame, netplay);
 }
 
-bool AssignPhysicalPlayers(const PhysicalPlayers& players, bool launch) {
-    return PhysicalDetail::TheManager().AssignPlayers(players, launch);
+bool AssignPhysicalPlayers(const PhysicalPlayers& players, PlayerAssignment assignment) {
+    return PhysicalDetail::TheManager().AssignPlayers(players, assignment);
+}
+
+void ReleaseNetplayRemote() {
+    PhysicalDetail::TheManager().ReleaseNetplayRemote();
 }
 
 void DisconnectPhysicalConnection(uint32_t connection) {

@@ -28,10 +28,13 @@ struct EfbCopyRange {
 // Copies stay on the GPU. Their guest pages are held back, so the first time the game reads one the
 // copy is fetched and written to memory. All of this belongs to the thread that records GX commands.
 namespace GxCopyReadback {
-enum class Source { Texture, Display };
+enum class Source { Texture, Display, DepthProbe };
 
 // register display copies before submission so an older image can still be fetched
 void Defer(uint32_t addr, const EfbCopyRange& range, Source source = Source::Texture);
+
+// after recording an inline display copy whose page the game has been touching
+void PrefetchDisplay(uint32_t addr);
 
 // the game flushed or invalidated a range. returns the copies in it that still have the newest contents, by
 // physical address: the cpu wrote nothing there.
