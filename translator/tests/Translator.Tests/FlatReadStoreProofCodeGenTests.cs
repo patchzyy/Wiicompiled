@@ -21,19 +21,11 @@ public class FlatReadStoreProofCodeGenTests
     private static string Emit(IrBasicBlock[] blocks)
     {
         var function = new IrFunction("flat_read_store_proof", blocks[0].Label, blocks);
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["r3"] = ValueRepresentation.UInt32,
-            ["r4"] = ValueRepresentation.UInt32,
-            ["r5"] = ValueRepresentation.UInt32,
-            ["f1"] = ValueRepresentation.Float64,
-            ["f2"] = ValueRepresentation.Float64
-        });
         return new CxxLinearCodeGenerator().Emit(
             0x80001000u,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            types);
+            new RepresentationEnvironment());
     }
 
     [Fact]
@@ -72,66 +64,55 @@ public class FlatReadStoreProofCodeGenTests
         Assert.Contains("MemoryInline::FlatReadWitness(r5);", code, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void ADifferentOffsetIsNotProven()
+    public static TheoryData<IrInstruction[]> UnprovenStores => new()
     {
         // 8(r4) not being MMIO says nothing about 12(r4) when r4 + 8 sits just below 0xCC000000.
-        var code = Emit(
+        new IrInstruction[]
+        {
             new IrLoad("r5", new IrAddress("r4", 8), 4),
-            new IrStore(new IrAddress("r4", 12), IrValue.Register("r5"), 4),
-            new IrReturn(null));
-
-        Assert.Contains("MemoryInline::FlatWrite32D<12>(r4, r5);", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("FlatReadWitness", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void RedefiningTheBaseBetweenLoadAndStoreEndsTheProof()
-    {
-        var code = Emit(
+            new IrStore(new IrAddress("r4", 12), IrValue.Register("r5"), 4)
+        },
+        // the base changes between the load and the store
+        new IrInstruction[]
+        {
             new IrLoad("r5", new IrAddress("r4", 0), 4),
             new IrBinary("r4", IrValue.Register("r4"), IrValue.Imm(4), "add"),
-            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4),
-            new IrReturn(null));
-
-        Assert.Contains("MemoryInline::FlatWrite32(r4, r5);", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("FlatWriteAfterRead", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void ALoadIntoItsOwnBaseProvesNothing()
-    {
-        var code = Emit(
+            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4)
+        },
+        // the load replaces its own base
+        new IrInstruction[]
+        {
             new IrLoad("r4", new IrAddress("r4", 0), 4),
-            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4),
-            new IrReturn(null));
-
-        Assert.Contains("MemoryInline::FlatWrite32(r4, r5);", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("FlatWriteAfterRead", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void ACallBetweenLoadAndStoreEndsTheProof()
-    {
-        var code = Emit(
+            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4)
+        },
+        new IrInstruction[]
+        {
             new IrLoad("r5", new IrAddress("r4", 0), 4),
             new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()),
-            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4),
-            new IrReturn(null));
-
-        Assert.DoesNotContain("FlatWriteAfterRead", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("FlatReadWitness", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void AFloatLoadIsNotAWitness()
-    {
-        var code = Emit(
+            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4)
+        },
+        // only integer loads leave a witness
+        new IrInstruction[]
+        {
             new IrLoad("f1", new IrAddress("r4", 0), 4),
-            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4),
-            new IrReturn(null));
+            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4)
+        },
+        // the checked MMIO load can answer a hardware register, so it is no proof
+        new IrInstruction[]
+        {
+            new IrAssign("r4", IrValue.Imm(0xCD006000)),
+            new IrLoad("r5", new IrAddress("r4", 0), 4),
+            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4)
+        }
+    };
 
-        Assert.Contains("MemoryInline::FlatWrite32(r4, r5);", code, StringComparison.Ordinal);
+    [Theory]
+    [MemberData(nameof(UnprovenStores))]
+    public void OnlyAnEarlierIntegerReadOfTheSameRamAddressProvesAStore(IrInstruction[] instructions)
+    {
+        var code = Emit([.. instructions, new IrReturn(null)]);
+
+        Assert.Contains("MemoryInline::FlatWrite32", code, StringComparison.Ordinal);
         Assert.DoesNotContain("FlatWriteAfterRead", code, StringComparison.Ordinal);
     }
 
@@ -240,21 +221,5 @@ public class FlatReadStoreProofCodeGenTests
         });
 
         Assert.Contains(helper, code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void AKnownMmioAddressKeepsTheCheckedLoadAndTheGuardedStore()
-    {
-        // The checked MMIO load can answer a hardware register, so it is no proof.
-        var code = Emit(
-            new IrAssign("r4", IrValue.Imm(0xCD006000)),
-            new IrLoad("r5", new IrAddress("r4", 0), 4),
-            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4),
-            new IrReturn(null));
-
-        Assert.Contains("Memory::Read32(", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWrite32(", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("FlatWriteAfterRead", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("FlatReadWitness", code, StringComparison.Ordinal);
     }
 }

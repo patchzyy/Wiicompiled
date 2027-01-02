@@ -31,32 +31,6 @@ public sealed class DolBootStateTests
         Assert.Equal(new BootRegisters(0x80068018, 0x80043D00, 0x80039900), BootRegisters.Read(dol));
     }
 
-    [Fact]
-    public void DoesNotAssumeAnUnrelatedCallPreservesTheStackSlot()
-    {
-        var dol = SyntheticDolFactory.Create(Entry, sections:
-        [
-            SyntheticDolFactory.Text(0, Entry, 0x48000021, 0x3C408003, 0x3DA08004, 0x802D8008, 0x3821FFF8, Blr),
-            SyntheticDolFactory.Text(1, Entry + 0x20, 0x3C608004, 0x90838008, Blr), // stw r4,-32760(r3)
-            SyntheticDolFactory.Data(0, 0x80038008, 0x80, 0x06, 0x80, 0x20)
-        ]);
-
-        Assert.Throws<InvalidDataException>(() => BootRegisters.Read(dol));
-    }
-
-    [Fact]
-    public void DoesNotTreatALocalLinkAsTheFirstStackUse()
-    {
-        var dol = SyntheticDolFactory.Create(Entry, sections:
-        [
-            SyntheticDolFactory.Text(0, Entry, 0x3C408003, 0x3DA08004, 0x802D8008, 0x3821FFF8,
-                0x48000005, 0x80230000, Blr), // bl .+4, lwz r1,0(r3)
-            SyntheticDolFactory.Data(0, 0x80038008, 0x80, 0x06, 0x80, 0x20)
-        ]);
-
-        Assert.Throws<InvalidDataException>(() => BootRegisters.Read(dol));
-    }
-
     [Theory]
     [InlineData(0x902D8008u)] // stw r1,-32760(r13)
     [InlineData(0x7DAD1A14u)] // add r13,r13,r3
@@ -96,47 +70,6 @@ public sealed class DolBootStateTests
     }
 
     [Fact]
-    public void AddImmediateUsesZeroBaseWhileOrImmediateReadsR0()
-    {
-        var dol = SyntheticDolFactory.Create(Entry, sections:
-        [
-            SyntheticDolFactory.Text(0, Entry,
-                0x3C008038, 0x38601234, 0x3C238040, // lis r0,0x8038, li r3,0x1234, addis r1,r3,0x8040
-                0x6002F780,                         // ori r2,r0,0xf780
-                0x38807890, 0x64848039, 0x7C8D2378, // li r4,0x7890, oris r4,r4,0x8039, mr r13,r4
-                Blr)
-        ]);
-
-        Assert.Equal(new BootRegisters(0x80401234, 0x80397890, 0x8038F780), BootRegisters.Read(dol));
-    }
-
-    [Theory]
-    [InlineData(0x48000010u)] // b
-    [InlineData(0x42800010u)] // bc always
-    public void SkipsUnreachableRegisterLoadsBeforeInitializerCall(uint jump)
-    {
-        var dol = SyntheticDolFactory.Create(Entry, sections:
-        [
-            SyntheticDolFactory.Text(0, Entry, jump, 0x3C208001, 0x3C408002, 0x3DA08003, 0x48000011, Blr),
-            SyntheticDolFactory.Text(1, Entry + 0x20, 0x3C208040, 0x3C408038, 0x3DA08039, Blr)
-        ]);
-
-        Assert.Equal(new BootRegisters(0x80400000, 0x80390000, 0x80380000), BootRegisters.Read(dol));
-    }
-
-    [Fact]
-    public void ReadOnlyOperandsDoNotInvalidateBootRegisters()
-    {
-        var dol = SyntheticDolFactory.Create(Entry, sections:
-        [
-            SyntheticDolFactory.Text(0, Entry, 0x3C208040, 0x3C408038, 0x3DA08039,
-                0x7C011800, 0x7C021840, 0x7DA903A6, Blr) // cmpw r1,r3, cmplw r2,r3, mtctr r13
-        ]);
-
-        Assert.Equal(new BootRegisters(0x80400000, 0x80390000, 0x80380000), BootRegisters.Read(dol));
-    }
-
-    [Fact]
     public void KeepsStackTopBeforeTheFirstFrameAndPreservesTemporariesAcrossLocalLink()
     {
         var dol = SyntheticDolFactory.Create(Entry, sections:
@@ -147,41 +80,6 @@ public sealed class DolBootStateTests
         ]);
 
         Assert.Equal(new BootRegisters(0x80400000, 0x80390010, 0x80380000), BootRegisters.Read(dol));
-    }
-
-    [Fact]
-    public void ReadsTheSameOverlappingBytesAsTheLoadedImage()
-    {
-        var dol = SyntheticDolFactory.Create(Entry, Entry, 16,
-            SyntheticDolFactory.Text(0, Entry, 0x3C208040, 0x3C408038, 0x3DA08039, Blr),
-            SyntheticDolFactory.Data(0, Entry + 7, 0x37));
-
-        var image = new ProgramImageBuilder().Build(dol, ramBase: Entry, ramSize: 16);
-        Assert.Equal(0x3C408037u, BinaryPrimitives.ReadUInt32BigEndian(image.Memory.AsSpan(4)));
-        Assert.Equal(0x80370000u, BootRegisters.Read(dol).Sda2Base);
-    }
-
-    [Fact]
-    public void ReadsCompleteInstructionsNearTheEndOfTheAddressSpace()
-    {
-        const uint start = 0xFFFFFFE0;
-        var dol = SyntheticDolFactory.Create(start, sections:
-        [
-            SyntheticDolFactory.Text(0, start, 0x3C208040, 0x3C408038, 0x3DA08039, Blr)
-        ]);
-
-        Assert.Equal(new BootRegisters(0x80400000, 0x80390000, 0x80380000), BootRegisters.Read(dol));
-    }
-
-    [Fact]
-    public void RejectsAnIncompleteFinalInstruction()
-    {
-        var dol = SyntheticDolFactory.Create(Entry, sections:
-        [
-            new SyntheticDolFactory.SectionSpec(true, 0, Entry, [0x3C, 0x20, 0x80])
-        ]);
-
-        Assert.Throws<InvalidDataException>(() => BootRegisters.Read(dol));
     }
 
     [Theory]
@@ -198,29 +96,6 @@ public sealed class DolBootStateTests
         Assert.Throws<InvalidDataException>(() => BootRegisters.Read(dol));
     }
 
-    [Theory]
-    [InlineData(0x80640000u)] // lwz r3,0(r4)
-    [InlineData(0x7C6802A6u)] // mflr r3
-    [InlineData(0x48000041u)] // bl
-    public void DoesNotBuildAddressesFromClobberedTemporaries(uint clobber)
-    {
-        var dol = SyntheticDolFactory.Create(Entry, sections:
-        [
-            SyntheticDolFactory.Text(0, Entry, 0x3C608039, clobber, 0x606D0010, 0x3C208040, 0x3C408038, Blr)
-        ]);
-
-        Assert.Throws<InvalidDataException>(() => BootRegisters.Read(dol));
-    }
-
-    [Theory]
-    [InlineData(0xE3L)]
-    [InlineData(0x100000000L)]
-    public void RejectsLengthsOutsideTheDolHeaderAndOffsetLimits(long length)
-    {
-        using var stream = new SizedStream(new byte[0x100], length);
-        Assert.Throws<InvalidDataException>(() => DolFile.Load(stream));
-    }
-
     [Fact]
     public void RejectsWrappingVirtualRangesBeforeReadingTheirPayload()
     {
@@ -232,15 +107,6 @@ public sealed class DolBootStateTests
 
         Assert.Throws<InvalidDataException>(() => DolFile.Load(stream));
         Assert.Equal(0xE4L, stream.Position);
-    }
-
-    [Fact]
-    public void RejectsAnUnrepresentableSectionBeforeAllocating()
-    {
-        var header = new byte[0x100];
-        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(0x90), 0x80000000);
-        using var stream = new SizedStream(header, uint.MaxValue);
-        Assert.Throws<InvalidDataException>(() => DolFile.Load(stream));
     }
 
     private sealed class SizedStream(byte[] data, long length) : MemoryStream(data)

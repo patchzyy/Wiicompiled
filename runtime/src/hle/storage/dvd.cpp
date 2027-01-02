@@ -742,30 +742,6 @@ static void BuildAndPublishRuntimeFst(size_t vanillaEntryCount) {
     g_fstImage.resize((fstSize + 31u) & ~31u);
 }
 
-extern "C" const char* DVDResolveHostPathForTest(const char* dvdPath)
-{
-    static thread_local std::string resolved;
-    resolved.clear();
-
-    if (!dvdPath || dvdPath[0] == '\0') {
-        return nullptr;
-    }
-
-    if (!Dvd::EnsureDiscIndex()) return nullptr;
-    const std::string normalized = NormalizePath(dvdPath);
-    const auto it = g_pathToEntry.find(normalized);
-    if (it == g_pathToEntry.end() ||
-        it->second < 0 ||
-        it->second >= static_cast<int32_t>(g_fileEntries.size()) ||
-        g_fileEntries[it->second].isDirectory) {
-        return nullptr;
-    }
-
-    if (g_fileEntries[it->second].hostPath.empty()) return nullptr;
-    resolved = HostPathText(g_fileEntries[it->second].hostPath);
-    return resolved.c_str();
-}
-
 // ============================================================================
 // High-Level DVD API
 // ============================================================================

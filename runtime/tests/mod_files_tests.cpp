@@ -1,4 +1,5 @@
 #include "../src/hle/storage/pack_files.h"
+#include "test_check.h"
 
 #include "build_record.h"
 #include "netplay_config.h"
@@ -19,10 +20,6 @@ namespace {
 using Bytes = std::vector<uint8_t>;
 using Failure = DvdReadContract::HostReadFailure;
 constexpr uint32_t kBlock = ModDescription::kBlockSize;
-
-void Require(bool condition, const std::string& message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 template <typename Error>
 bool Throws(const std::function<void()>& action) {

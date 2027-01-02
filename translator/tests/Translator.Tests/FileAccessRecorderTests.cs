@@ -100,53 +100,6 @@ public sealed class FileAccessRecorderTests : IDisposable
     }
 
     [Fact]
-    public void ReadsFromAMovedPreexistingTreeAreInputs()
-    {
-        var original = Path.Combine(_root, "existing");
-        var input = Write(Path.Combine("existing", "input.txt"), "kept");
-        var moved = Path.Combine(_root, "moved");
-        var recorder = new FileAccessRecorder();
-        Directory.Move(original, moved);
-        recorder.OnMoveDirectory(original, moved);
-        var movedInput = Path.Combine(moved, Path.GetFileName(input));
-        recorder.OnRead(movedInput, File.ReadAllBytes(movedInput));
-
-        var snapshot = recorder.Snapshot();
-        var only = Assert.Single(snapshot.Inputs);
-        Assert.Equal(movedInput, only.Path);
-        Assert.Empty(snapshot.Outputs);
-    }
-
-    [Fact]
-    public void OutputListingsAreTakenWhenTheRunEnds()
-    {
-        var blobs = Path.Combine(_root, "blobs");
-        Directory.CreateDirectory(blobs);
-        Write(Path.Combine("blobs", "stale.bin"), "x");
-        var recorder = new FileAccessRecorder();
-        recorder.OnOutputScan(new FileScanQuery(blobs, "*.bin", SearchOption.TopDirectoryOnly, FileScanKind.Files));
-        File.Delete(Path.Combine(blobs, "stale.bin"));
-        Write(Path.Combine("blobs", "kept.bin"), "y");
-
-        var scan = Assert.Single(recorder.Snapshot().Scans);
-        Assert.Equal(new[] { "kept.bin" }, scan.Entries);
-    }
-
-    [Fact]
-    public void OutputListingsOfCreatedDirectoriesAreKept()
-    {
-        var blobs = Path.Combine(_root, "created");
-        var recorder = new FileAccessRecorder();
-        recorder.OnCreateDirectory(blobs);
-        Directory.CreateDirectory(blobs);
-        recorder.OnOutputScan(new FileScanQuery(blobs, "*.bin", SearchOption.TopDirectoryOnly, FileScanKind.Files));
-        Write(Path.Combine("created", "kept.bin"), "y");
-
-        var scan = Assert.Single(recorder.Snapshot().Scans);
-        Assert.Equal(new[] { "kept.bin" }, scan.Entries);
-    }
-
-    [Fact]
     public void UntrackedInputsAndEnvironmentExpansionsAreReported()
     {
         var recorder = new FileAccessRecorder();

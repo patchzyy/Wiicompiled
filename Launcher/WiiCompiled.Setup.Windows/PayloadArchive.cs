@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Runtime.ExceptionServices;
@@ -9,9 +8,6 @@ using WiiCompiled.Builder;
 using WiiCompiled.Setup.Common;
 
 namespace WiiCompiled.Setup.Windows;
-
-/// <summary>The size and hash of one payload file, computed from its extracted bytes.</summary>
-internal sealed record PayloadFileIdentity(long Size, string Sha256);
 
 internal sealed class PayloadArchive : IDisposable
 {
@@ -71,23 +67,6 @@ internal sealed class PayloadArchive : IDisposable
         }
     }
 
-    /// <summary>Opens a bare payload ZIP; used by self-tests that build a payload on disk.</summary>
-    internal static PayloadArchive OpenZip(string path)
-    {
-        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        try
-        {
-            var slice = new SliceStream(stream, 0, stream.Length);
-            var zip = new ZipArchive(slice, ZipArchiveMode.Read, leaveOpen: true);
-            return new PayloadArchive(stream, slice, zip, path, 0, stream.Length);
-        }
-        catch
-        {
-            stream.Dispose();
-            throw;
-        }
-    }
-
     public PayloadManifest ReadManifest()
     {
         var entry = FindEntry(InstalledLayout.PayloadManifestFileName)
@@ -96,7 +75,7 @@ internal sealed class PayloadArchive : IDisposable
         return ParseManifest(stream);
     }
 
-    internal static PayloadManifest ParseManifest(Stream stream)
+    private static PayloadManifest ParseManifest(Stream stream)
     {
         var manifest = JsonSerializer.Deserialize<PayloadManifest>(stream,
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
@@ -105,7 +84,7 @@ internal sealed class PayloadArchive : IDisposable
         return manifest;
     }
 
-    internal static void ValidateManifest(PayloadManifest manifest)
+    private static void ValidateManifest(PayloadManifest manifest)
     {
         if (manifest.SchemaVersion != PayloadManifest.CurrentSchemaVersion)
             throw new InvalidDataException($"Unsupported payload schema {manifest.SchemaVersion}.");
@@ -162,7 +141,7 @@ internal sealed class PayloadArchive : IDisposable
         var hashed = HashDirectory(InstalledLayout.SdkDirectoryName);
         var problems = description.Files
             .Where(file => !hashed.TryGetValue(prefix + file.Key, out var found) ||
-                           !found.Sha256.Equals(file.Value, StringComparison.OrdinalIgnoreCase))
+                           !found.Equals(file.Value, StringComparison.OrdinalIgnoreCase))
             .Select(file => $"{file.Key} is missing or changed")
             .Concat(hashed.Keys.Where(name => name != SdkDescriptionEntry && !description.Files.ContainsKey(name[prefix.Length..]))
                 .Select(name => $"{name} is not part of the SDK"))
@@ -183,23 +162,20 @@ internal sealed class PayloadArchive : IDisposable
         return content.ToArray();
     }
 
-    public PayloadFileIdentity ExtractEntry(string entryName, string destination)
+    public void ExtractEntry(string entryName, string destination)
     {
         var entry = FindEntry(entryName)
                     ?? throw new InvalidDataException($"Payload entry is missing: {entryName}");
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        return ExtractHashed(entry, destination);
+        Extract(entry, destination);
     }
 
     /// <summary>
-    /// Extracts every entry under <paramref name="prefix"/>. Each file's SHA-256 and size are computed
-    /// from the bytes as they stream out of the archive (never trusting the ZIP CRC) and, when
-    /// <paramref name="identities"/> is given, recorded under the entry's payload path. Large directories are extracted by several
+    /// Extracts every entry under <paramref name="prefix"/>. Large directories are extracted by several
     /// workers, each reading through its own handle on the payload: the cost is per file (create,
     /// write, close and the antivirus scan on close), not bandwidth.
     /// </summary>
-    public void ExtractDirectory(string prefix, string destination,
-        IDictionary<string, PayloadFileIdentity>? identities = null, int? workerCount = null)
+    public void ExtractDirectory(string prefix, string destination)
     {
         prefix = NormalizeEntryName(prefix).TrimEnd('/') + "/";
         var destinationRoot = Path.GetFullPath(destination).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
@@ -224,12 +200,10 @@ internal sealed class PayloadArchive : IDisposable
                      .Distinct(StringComparer.OrdinalIgnoreCase))
             Directory.CreateDirectory(directory);
 
-        var extracted = new PayloadFileIdentity[work.Count];
-        var workers = workerCount ?? Math.Min(Environment.ProcessorCount, 8);
+        var workers = Math.Min(Environment.ProcessorCount, 8);
         if (work.Count < ParallelExtractionThreshold || workers < 2)
         {
-            for (var i = 0; i < work.Count; i++)
-                extracted[i] = ExtractHashed(entries[work[i].Index], work[i].Output);
+            foreach (var item in work) Extract(entries[item.Index], item.Output);
         }
         else
         {
@@ -247,7 +221,7 @@ internal sealed class PayloadArchive : IDisposable
                             var entry = workerEntries[work[i].Index];
                             if (!string.Equals(NormalizeEntryName(entry.FullName), work[i].Name, StringComparison.Ordinal))
                                 throw new InvalidDataException("The installation payload changed while it was being extracted.");
-                            extracted[i] = ExtractHashed(entry, work[i].Output);
+                            Extract(entry, work[i].Output);
                         }
                         return archive;
                     },
@@ -260,9 +234,6 @@ internal sealed class PayloadArchive : IDisposable
                 ExceptionDispatchInfo.Capture(ex.Flatten().InnerExceptions[0]).Throw();
             }
         }
-        if (identities is null) return;
-        for (var i = 0; i < work.Count; i++)
-            identities[work[i].Name] = extracted[i];
     }
 
     private sealed record WorkerArchive(FileStream Stream, ZipArchive Zip) : IDisposable
@@ -274,11 +245,6 @@ internal sealed class PayloadArchive : IDisposable
         }
     }
 
-    private int _workerArchivesOpened;
-
-    /// <summary>How many worker readers extraction has opened; zero while it has only run on the caller's thread.</summary>
-    internal int WorkerArchivesOpened => Volatile.Read(ref _workerArchivesOpened);
-
     /// <summary>A second, independent reader of this payload for one extraction worker.</summary>
     private WorkerArchive OpenWorkerArchive()
     {
@@ -286,7 +252,6 @@ internal sealed class PayloadArchive : IDisposable
         try
         {
             var zip = new ZipArchive(new SliceStream(stream, _offset, _length), ZipArchiveMode.Read, leaveOpen: true);
-            Interlocked.Increment(ref _workerArchivesOpened);
             return new WorkerArchive(stream, zip);
         }
         catch
@@ -296,56 +261,30 @@ internal sealed class PayloadArchive : IDisposable
         }
     }
 
-    /// <summary>
-    /// The identity of every file entry under <paramref name="prefix"/>, hashed exactly as
-    /// <see cref="ExtractDirectory"/> hashes it but without writing anything, keyed the same way.
-    /// </summary>
-    public Dictionary<string, PayloadFileIdentity> HashDirectory(string prefix)
+    /// <summary>The SHA-256 of every file entry under <paramref name="prefix"/>, by the entry's payload path.</summary>
+    private Dictionary<string, string> HashDirectory(string prefix)
     {
         prefix = NormalizeEntryName(prefix).TrimEnd('/') + "/";
-        var identities = new Dictionary<string, PayloadFileIdentity>(StringComparer.Ordinal);
+        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var entry in _zip.Entries)
         {
             var normalizedEntry = NormalizeEntryName(entry.FullName);
             if (!normalizedEntry.StartsWith(prefix, StringComparison.Ordinal) || normalizedEntry.EndsWith('/'))
                 continue;
-            identities[normalizedEntry] = CopyHashed(entry, output: null);
+            using var input = entry.Open();
+            hashes[normalizedEntry] = Convert.ToHexString(SHA256.HashData(input)).ToLowerInvariant();
         }
-        return identities;
+        return hashes;
     }
 
-    private static PayloadFileIdentity ExtractHashed(ZipArchiveEntry entry, string outputPath)
+    private static void Extract(ZipArchiveEntry entry, string outputPath)
     {
         using var output = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16);
-        var identity = CopyHashed(entry, output);
+        using (var input = entry.Open()) input.CopyTo(output);
         // Stamped through the open handle once every byte is written, instead of reopening the
         // file by path (a second open, and a second antivirus scan, per file).
         output.Flush();
         File.SetLastWriteTimeUtc(output.SafeFileHandle, NormalizedPayloadTimestampUtc);
-        return identity;
-    }
-
-    private static PayloadFileIdentity CopyHashed(ZipArchiveEntry entry, Stream? output)
-    {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        long size = 0;
-        var buffer = ArrayPool<byte>.Shared.Rent(1 << 16);
-        try
-        {
-            using var input = entry.Open();
-            int read;
-            while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
-            {
-                hash.AppendData(buffer, 0, read);
-                output?.Write(buffer, 0, read);
-                size += read;
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
-        return new PayloadFileIdentity(size, Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant());
     }
 
     private static string NormalizeEntryName(string value) => value.Replace('\\', '/').TrimStart('/');

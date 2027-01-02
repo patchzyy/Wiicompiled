@@ -58,7 +58,8 @@ GuestRamAlias ResolveAlias(uint32_t guestBase, size_t size) noexcept {
         if (const void* host = Memory::GetPointer(guestBase, 1)) {
             return {host, static_cast<uint64_t>(size), guestBase};
         }
-    } catch (...) {
+    } catch (const Memory::AccessViolation& e) {
+        LogMemoryError(RT_TAG_GX, "guest write hooks", e);
     }
     return {};
 }

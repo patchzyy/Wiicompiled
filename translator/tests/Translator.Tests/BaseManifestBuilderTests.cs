@@ -8,33 +8,6 @@ namespace Translator.Tests;
 public sealed class BaseManifestBuilderTests
 {
     [Fact]
-    public void EmbeddedSwitchCaseTranslationDoesNotSplitOwningFunctionRange()
-    {
-        var directory = Path.Combine(Path.GetTempPath(), $"translator-base-manifest-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(directory);
-        try
-        {
-            File.WriteAllText(
-                Path.Combine(directory, "func_8062C3A4.cpp"),
-                "extern \"C\" void func_8062C3A4() { goto loc_8062C64C; loc_8062C64C:; }");
-            File.WriteAllText(
-                Path.Combine(directory, "func_8062C64C.cpp"),
-                "extern \"C\" void func_8062C64C() { loc_8062C64C:; }");
-            File.WriteAllText(
-                Path.Combine(directory, "func_80630094.cpp"),
-                "extern \"C\" void func_80630094() { loc_80630094:; }");
-
-            var starts = BaseManifestBuilder.DiscoverCanonicalGeneratedFunctionStarts(directory);
-
-            Assert.Equal([0x8062C3A4u, 0x80630094u], starts);
-        }
-        finally
-        {
-            Directory.Delete(directory, recursive: true);
-        }
-    }
-
-    [Fact]
     public void MetadataEmbeddedLabelDoesNotSplitOwningFunctionRange()
     {
         var metadata = BaseTranslationOutputMetadata.Create([

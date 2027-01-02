@@ -1,4 +1,5 @@
 #include "u8_archive.h"
+#include "test_check.h"
 
 #include <algorithm>
 #include <iostream>
@@ -6,9 +7,6 @@
 #include <stdexcept>
 
 namespace {
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 void Word(std::vector<uint8_t>& data, size_t offset, uint32_t value) {
     for (unsigned i = 0; i < 4; ++i) data.at(offset + i) = static_cast<uint8_t>(value >> ((3 - i) * 8));
 }

@@ -97,7 +97,7 @@ extern "C" uint32_t GX__Init(uint32_t fifoBase, uint32_t fifoSize)
                 Memory::Write32(gd + 0x134 + i * 0x10, (r + 7) << 24);
             }
         }
-    } catch (...) {}
+    } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXInit", e); }
 
     // games can rely on these without ever setting them
     const uint32_t height = VI_HLE_TvFormat() == VI_PAL ? 528 : 480;
@@ -172,8 +172,8 @@ extern "C" void __GX__FifoInit()
         __OSUnmaskInterrupts_hle(kCpInterruptMask);
     }
 
-    try { Memory::Write32(kGxCurrentThreadPtrAddr, OS__GetCurrentThread_hle()); } catch (const ::Memory::AccessViolation&) {}
-    try { Memory::Write32(kGxThreadQueueAddr, 0); } catch (const ::Memory::AccessViolation&) {}
+    try { Memory::Write32(kGxCurrentThreadPtrAddr, OS__GetCurrentThread_hle()); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("__GXFifoInit", e); }
+    try { Memory::Write32(kGxThreadQueueAddr, 0); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("__GXFifoInit", e); }
 
     auto zeroBlock = [](uint32_t addr, size_t sizeBytes) {
         for (size_t offset = 0; offset < sizeBytes; offset += 4) {
@@ -181,11 +181,11 @@ extern "C" void __GX__FifoInit()
         }
     };
 
-    try { zeroBlock(kCpuFifoObjAddr, kFifoObjSize); } catch (const ::Memory::AccessViolation&) {}
-    try { zeroBlock(kGpFifoObjAddr, kFifoObjSize); } catch (const ::Memory::AccessViolation&) {}
+    try { zeroBlock(kCpuFifoObjAddr, kFifoObjSize); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("__GXFifoInit", e); }
+    try { zeroBlock(kGpFifoObjAddr, kFifoObjSize); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("__GXFifoInit", e); }
 
-    try { Memory::Write8(kFifoWrapFlagAddr, 0); } catch (const ::Memory::AccessViolation&) {}
-    try { Memory::Write8(kFifoWrapFlag2Addr, 0); } catch (const ::Memory::AccessViolation&) {}
+    try { Memory::Write8(kFifoWrapFlagAddr, 0); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("__GXFifoInit", e); }
+    try { Memory::Write8(kFifoWrapFlag2Addr, 0); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("__GXFifoInit", e); }
 }
 
 extern "C" void __GX__PEInit()
@@ -208,14 +208,14 @@ extern "C" void __GX__PEInit()
         __OSUnmaskInterrupts_hle(kPeFinishInterruptMask);
     }
 
-    try { Memory::Write32(kPeThreadQueueAddr, 0); } catch (const ::Memory::AccessViolation&) {}
+    try { Memory::Write32(kPeThreadQueueAddr, 0); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("__GXPEInit", e); }
     try {
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
         if (gd) {
             const uint16_t cur = Memory::Read16(gd + 0x0Au);
             Memory::Write16(gd + 0x0Au, static_cast<uint16_t>(cur | 0x000Fu));
         }
-    } catch (const ::Memory::AccessViolation&) {}
+    } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("__GXPEInit", e); }
 }
 PPC_NATIVE_OVERRIDE_VOID(__GXPEInit, __GX__PEInit, (), ());
 
@@ -256,7 +256,11 @@ extern "C" void GX__BeginDisplayList(uint32_t la, uint32_t s) {
         BeginDisplayListRecording(la, s);
         GX__GetCPUFifo(GUEST_ADDRESS(GX::sDisplayListOldCpuFifo));
         GX__SetCPUFifo(GUEST_ADDRESS(GX::sDisplayListFifo));
-    } catch (...) {}
+    } catch (const ::Memory::AccessViolation& e) {
+        LogGxMemoryError("GXBeginDisplayList", e);
+    } catch (const std::exception& e) {
+        if (IsFirstGxError("GXBeginDisplayList failed")) RT_LOGF(RT_TAG_GX, "GXBeginDisplayList failed: %s\n", e.what());
+    }
 }
 PPC_NATIVE_OVERRIDE_VOID(GXBeginDisplayList, GX__BeginDisplayList, (uint32_t la, uint32_t s), (la, s));
 

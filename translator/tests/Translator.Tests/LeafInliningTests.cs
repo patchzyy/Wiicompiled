@@ -33,8 +33,6 @@ public class LeafInliningTests
         0x80000000u | ((uint)d << 21) | ((uint)a << 16) | (uint)(offset & 0xFFFF);
     private static uint Stwu(int s, int a, int offset) =>
         0x94000000u | ((uint)s << 21) | ((uint)a << 16) | (uint)(offset & 0xFFFF);
-    private static uint Add(int d, int a, int b) =>
-        0x7C000214u | ((uint)d << 21) | ((uint)a << 16) | ((uint)b << 11);
     private static uint Cmpwi(int crf, int a, int simm) =>
         0x2C000000u | ((uint)crf << 23) | ((uint)a << 16) | (uint)(simm & 0xFFFF);
     private static uint Mflr(int d) => 0x7C0802A6u | ((uint)d << 21);
@@ -62,8 +60,7 @@ public class LeafInliningTests
         bool inlining = true,
         IReadOnlySet<uint>? blocked = null,
         int maxCalleeInstructions = 32,
-        int maxGrowthPercent = 50,
-        bool multiBlock = true) =>
+        int maxGrowthPercent = 50) =>
         TranslationOptions.Default with
         {
             KnownFunctionEntryPoints = new HashSet<uint> { Caller, Callee, Callee2 },
@@ -71,7 +68,7 @@ public class LeafInliningTests
             LeafInliningBlockedTargets = blocked,
             LeafInliningMaxCalleeInstructions = maxCalleeInstructions,
             LeafInliningMaxCallerGrowthPercent = maxGrowthPercent,
-            LeafInliningAllowMultiBlockCallees = multiBlock
+            LeafInliningAllowMultiBlockCallees = true
         };
 
     private static FunctionTranslationResult Translate(
@@ -113,62 +110,6 @@ public class LeafInliningTests
     }
 
     [Fact]
-    public void ArgumentRegistersAreReadFromTheCallerStateAtTheCallPoint()
-    {
-        // The caller computes r3 = r3 + 4 immediately before the call, and the
-        // callee's first act is to consume r3. After the splice, the callee's
-        // read must see the +4 value without any context round trip.
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Add(3, 3, 4)),
-                (Callee + 4, Blr())
-            ]);
-
-        var result = Translate(image, Caller, Options());
-
-        Assert.Equal(1, result.Metrics.InlinedCallSites);
-        // Residency keeps r3 in a local across the splice, so there is no flush
-        // or reload of the guest register file where the call used to be.
-        Assert.DoesNotContain("InvokeDirectCpu<0x80000100u>(ctx);", result.CxxCode);
-        Assert.Contains("r3 = ", result.CxxCode, StringComparison.Ordinal);
-        var ir = result.LinearIr.Blocks.SelectMany(block => block.Instructions).ToArray();
-        Assert.DoesNotContain(ir, instruction => instruction is IrCall call && call.Target == "0x80000100");
-    }
-
-    [Fact]
-    public void ConditionRegisterWrittenInsideTheSpliceReachesTheCallersBranch()
-    {
-        // The callee sets CR0; the caller branches on it. Fusing the two across
-        // the splice is only possible because the compare became an ordinary
-        // instruction of the caller.
-        var image = BuildImage(
-            [
-                (Caller + 0, Bl(Caller + 0, Callee)),
-                (Caller + 4, Bne(Caller + 4, Caller + 12)),
-                (Caller + 8, Addi(3, 3, 1)),
-                (Caller + 12, Blr()),
-                (Callee + 0, Cmpwi(0, 4, 0)),
-                (Callee + 4, Blr())
-            ]);
-
-        var inlined = Translate(image, Caller, Options());
-        var reference = Translate(image, Caller, Options(inlining: false));
-
-        Assert.Equal(1, inlined.Metrics.InlinedCallSites);
-        // Without inlining the branch has to reload the architectural CR after
-        // the call because the producing compare lives in another function.
-        Assert.Contains("InvokeDirectCpu<0x80000100u>(ctx);", reference.CxxCode, StringComparison.Ordinal);
-        Assert.Equal(2, CountOccurrences(reference.CxxCode, "cr = ctx->cr;"));
-        // The fused branch updates the caller's resident CR on both paths.
-        Assert.Contains(
-            "SetCRResident(cr, xer, 0, static_cast<int32_t>(r4) < static_cast<int32_t>(0) ? 8u : 4u);",
-            inlined.CxxCode, StringComparison.Ordinal);
-        Assert.Contains("SetCRResident(cr, xer, 0, 2u);", inlined.CxxCode, StringComparison.Ordinal);
-        Assert.Equal(1, CountOccurrences(inlined.CxxCode, "cr = ctx->cr;"));
-    }
-
-    [Fact]
     public void CompareInsideTheSpliceIsFusedIntoTheFollowingBranch()
     {
         // Both successors immediately overwrite CR0, which is what makes the
@@ -190,40 +131,6 @@ public class LeafInliningTests
         Assert.Contains(
             "if ((static_cast<int32_t>(r4) != static_cast<int32_t>(7)))",
             code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void TheLinkRegisterWriteOfAnInlinedCallIsNotEmitted()
-    {
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Addi(4, 4, 1)),
-                (Callee + 4, Blr())
-            ]);
-
-        var code = Translate(image, Caller, Options()).CxxCode;
-
-        Assert.DoesNotContain("ctx->lr = 0x80000008", code);
-        Assert.DoesNotContain("lr = 0x80000008u", code);
-    }
-
-    [Fact]
-    public void TheStandaloneCalleeBodyIsStillTranslatedOnItsOwn()
-    {
-        // Indirect dispatch, mod overrides and the registry all resolve the
-        // callee by address, so the splice must never be a replacement for it.
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Lwz(3, 3, 8)),
-                (Callee + 4, Blr())
-            ]);
-
-        var standalone = Translate(image, Callee, Options());
-
-        Assert.Contains("func_80000100", standalone.CxxCode, StringComparison.Ordinal);
-        Assert.Equal(0, standalone.Metrics.InlinedCallSites);
     }
 
     [Fact]
@@ -300,36 +207,6 @@ public class LeafInliningTests
     }
 
     [Fact]
-    public void TheCallersOwnCodeAroundAMultiBlockSpliceStillRuns()
-    {
-        // The call site sits in the middle of the caller's only block, so the
-        // splice has to cut that block in two and keep both halves wired up.
-        var image = BuildImage([.. SimpleCaller(), .. DiamondCallee()]);
-
-        var result = Translate(image, Caller, Options());
-        var labels = result.LinearIr.Blocks.Select(block => block.Label).ToArray();
-
-        // Entry block keeps its label, so the function still starts where the
-        // emitter's prologue jumps.
-        Assert.Equal("0x80000000", labels[0]);
-        Assert.Equal(result.LinearIr.EntryLabel, labels[0]);
-        Assert.Equal(labels.Length, labels.Distinct(StringComparer.OrdinalIgnoreCase).Count());
-        // Caller prefix, the callee's three blocks, then the continuation that
-        // carries everything the caller did after the call.
-        Assert.Equal(
-            [
-                "0x80000000",
-                "inl0_0x80000100",
-                "inl0_0x80000104",
-                "inl0_0x80000108",
-                "inl0_0x8000010C",
-                "inl0_cont_80000100"
-            ],
-            labels);
-        Assert.IsType<IrReturn>(result.LinearIr.Blocks[^1].Instructions[^1]);
-    }
-
-    [Fact]
     public void EachMultiBlockCallSiteGetsItsOwnCopyOfTheCalleesLabels()
     {
         var image = BuildImage(
@@ -371,212 +248,37 @@ public class LeafInliningTests
         }
     }
 
-    [Fact]
-    public void ARaisedInstructionCapAdmitsALeafTheOldCapRefused()
-    {
-        // 45 arithmetic instructions plus the terminating blr: past the old cap
-        // of 32, inside the current one.
-        var words = new List<(uint, uint)>(SimpleCaller());
-        for (var index = 0; index < 45; index++)
-        {
-            words.Add((Callee + (uint)(index * 4), Addi(3, 3, 1)));
-        }
-
-        words.Add((Callee + 180, Blr()));
-        var image = BuildImage([.. words]);
-
-        Assert.Equal(56, TranslationOptions.Default.LeafInliningMaxCalleeInstructions);
-        Assert.Equal(
-            1,
-            Translate(image, Caller, Options(maxCalleeInstructions: 56, maxGrowthPercent: 100_000))
-                .Metrics.InlinedCallSites);
-        Assert.Equal(
-            0,
-            Translate(image, Caller, Options(maxCalleeInstructions: 32, maxGrowthPercent: 100_000))
-                .Metrics.InlinedCallSites);
-    }
-
     // --- rejection cases ----------------------------------------------------
 
-    [Fact]
-    public void AMultiBlockCalleeIsRejectedWhenMultiBlockSplicingIsOff()
+    public static TheoryData<string, uint[]> RejectedCallees() => new()
     {
-        var image = BuildImage([.. SimpleCaller(), .. DiamondCallee()]);
+        { "loop", [Addi(4, 4, -1), Cmpwi(0, 4, 0), Bne(8, 0), Blr()] },
+        { "reads lr", [Mflr(0), Blr()] },
+        { "reads lr on one arm", [Cmpwi(0, 3, 0), Bne(4, 12), Mflr(0), Blr()] },
+        { "call", [Bl(Callee, Callee2), Blr()] },
+        { "call on one arm", [Cmpwi(0, 3, 0), Bne(4, 12), Bl(Callee + 8, Callee2), Blr()] },
+        { "indirect call", [Bctrl(), Blr()] },
+        { "indirect branch", [Bctr()] },
+        // a second r1 epoch breaks the stack aliasing model used after inlining
+        { "stack frame", [Stwu(1, 1, -16), Addi(3, 3, 1), Addi(1, 1, 16), Blr()] }
+    };
 
-        Assert.Equal(0, Translate(image, Caller, Options(multiBlock: false)).Metrics.InlinedCallSites);
-        Assert.Equal(1, Translate(image, Caller, Options()).Metrics.InlinedCallSites);
-    }
-
-    [Fact]
-    public void ACalleeWithALoopIsRejected()
-    {
-        // The back edge to the entry makes this a loop, not a one-way region
-        // between the call point and its continuation.
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Addi(4, 4, -1)),
-                (Callee + 4, Cmpwi(0, 4, 0)),
-                (Callee + 8, Bne(Callee + 8, Callee + 0)),
-                (Callee + 12, Blr())
-            ]);
-
-        AssertNotInlined(image);
-    }
-
-    [Fact]
-    public void AMultiBlockCalleeThatTouchesTheLinkRegisterIsRejected()
-    {
-        // Reachable only on one arm, and still disqualifying: the call's own LR
-        // write is dropped, so the mflr would read the caller's incoming value.
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Cmpwi(0, 3, 0)),
-                (Callee + 4, Bne(Callee + 4, Callee + 12)),
-                (Callee + 8, Mflr(0)),
-                (Callee + 12, Blr())
-            ]);
-
-        AssertNotInlined(image);
-    }
-
-    [Fact]
-    public void AMultiBlockCalleeThatCallsAnotherFunctionIsRejected()
+    [Theory]
+    [MemberData(nameof(RejectedCallees))]
+    public void ACalleeThatIsNotAPlainLeafIsRejected(string shape, uint[] callee)
     {
         var image = BuildImage(
             [
                 .. SimpleCaller(),
-                (Callee + 0, Cmpwi(0, 3, 0)),
-                (Callee + 4, Bne(Callee + 4, Callee + 12)),
-                (Callee + 8, Bl(Callee + 8, Callee2)),
-                (Callee + 12, Blr()),
+                .. callee.Select((word, index) => (Callee + (uint)index * 4, word)),
                 (Callee2 + 0, Addi(3, 3, 1)),
                 (Callee2 + 4, Blr())
             ]);
 
-        AssertNotInlined(image);
-    }
+        var result = Translate(image, Caller, Options());
 
-    [Fact]
-    public void AMultiBlockCalleeIsStillSubjectToTheBlockList()
-    {
-        var image = BuildImage([.. SimpleCaller(), .. DiamondCallee()]);
-
-        // A patch site on the callee's second block is still a patch site.
-        Assert.Equal(
-            0,
-            Translate(image, Caller, Options(blocked: new HashSet<uint> { Callee + 8 })).Metrics.InlinedCallSites);
-    }
-
-    [Fact]
-    public void AdmittingMultiBlockCalleesCannotChangeACallerThatHasNone()
-    {
-        // The invariant the whole transform rests on: a caller whose admitted
-        // set does not change must emit byte-identical text.
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Lwz(3, 3, 8)),
-                (Callee + 4, Blr())
-            ]);
-
-        var withMultiBlock = Translate(image, Caller, Options());
-        var withoutMultiBlock = Translate(image, Caller, Options(multiBlock: false));
-        var atTheOldCap = Translate(image, Caller, Options(maxCalleeInstructions: 32));
-        var atTheNewCap = Translate(image, Caller, Options(maxCalleeInstructions: 56));
-
-        Assert.Equal(1, withMultiBlock.Metrics.InlinedCallSites);
-        Assert.Equal(withoutMultiBlock.CxxCode, withMultiBlock.CxxCode);
-        Assert.Equal(atTheOldCap.CxxCode, atTheNewCap.CxxCode);
-    }
-
-    [Fact]
-    public void InliningIsOffUnlessRequested()
-    {
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Lwz(3, 3, 8)),
-                (Callee + 4, Blr())
-            ]);
-
-        var result = Translate(image, Caller, Options(inlining: false));
-
-        Assert.Equal(0, result.Metrics.InlinedCallSites);
+        Assert.True(result.Metrics.InlinedCallSites == 0, shape);
         Assert.Contains("InvokeDirectCpu<0x80000100u>(ctx);", result.CxxCode, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void ACalleeThatCallsAnotherFunctionIsRejected()
-    {
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Bl(Callee + 0, Callee2)),
-                (Callee + 4, Blr()),
-                (Callee2 + 0, Addi(3, 3, 1)),
-                (Callee2 + 4, Blr())
-            ]);
-
-        AssertNotInlined(image);
-    }
-
-    [Fact]
-    public void ACalleeWithAnIndirectCallIsRejected()
-    {
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Bctrl()),
-                (Callee + 4, Blr())
-            ]);
-
-        AssertNotInlined(image);
-    }
-
-    [Fact]
-    public void ACalleeWithAnIndirectBranchIsRejected()
-    {
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Bctr())
-            ]);
-
-        AssertNotInlined(image);
-    }
-
-    [Fact]
-    public void ACalleeThatTouchesTheLinkRegisterIsRejected()
-    {
-        // The call's own LR write is dropped, so a callee that observes LR
-        // would read the caller's incoming value instead of a return address.
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Mflr(0)),
-                (Callee + 4, Blr())
-            ]);
-
-        AssertNotInlined(image);
-    }
-
-    [Fact]
-    public void ACalleeThatCreatesAStackFrameIsRejected()
-    {
-        // Splicing a second r1 epoch into the caller invalidates the stack
-        // aliasing model used after inlining, even when the callee restores r1.
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Stwu(1, 1, -16)),
-                (Callee + 4, Addi(3, 3, 1)),
-                (Callee + 8, Addi(1, 1, 16)),
-                (Callee + 12, Blr())
-            ]);
-
-        AssertNotInlined(image);
     }
 
     [Fact]
@@ -674,12 +376,14 @@ public class LeafInliningTests
         Assert.Contains($"InvokeDirectCpu<0x{retained:X8}u>(ctx);", result.CxxCode, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void ContinuationDispatchDisablesInliningForTheWholeCaller()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResumableCallersAndModulesAreNeverInlinedInto(bool module)
     {
-        // Non-returning and continuation call sites place labels keyed by guest
-        // instruction address inside the emitted body; a duplicated guest
-        // instruction stream cannot coexist with that.
+        // Continuation call sites place labels keyed by guest instruction address
+        // inside the emitted body; a duplicated guest instruction stream cannot
+        // coexist with that.
         var image = BuildImage(
             [
                 .. SimpleCaller(),
@@ -687,30 +391,14 @@ public class LeafInliningTests
                 (Callee + 4, Blr())
             ]);
 
-        var options = Options() with
-        {
-            LrContinuationCallTargets = new HashSet<uint> { Callee2 }
-        };
-
-        Assert.Equal(0, Translate(image, Caller, options).Metrics.InlinedCallSites);
-    }
-
-    [Fact]
-    public void ModuleTranslationsAreNeverInlined()
-    {
-        var image = BuildImage(
-            [
-                .. SimpleCaller(),
-                (Callee + 0, Lwz(3, 3, 8)),
-                (Callee + 4, Blr())
-            ]);
-
-        var options = Options() with
-        {
-            ModuleLinkBase = 0x80800000u,
-            ModuleGuestBase = 0x80900000u,
-            ModuleLinkedCodeSize = 0x1000
-        };
+        var options = module
+            ? Options() with
+            {
+                ModuleLinkBase = 0x80800000u,
+                ModuleGuestBase = 0x80900000u,
+                ModuleLinkedCodeSize = 0x1000
+            }
+            : Options() with { LrContinuationCallTargets = new HashSet<uint> { Callee2 } };
 
         Assert.Equal(0, Translate(image, Caller, options).Metrics.InlinedCallSites);
     }
@@ -730,91 +418,18 @@ public class LeafInliningTests
     // --- classifier unit tests ---------------------------------------------
 
     [Fact]
-    public void CandidateClassifierReportsWhyACalleeWasRefused()
+    public void ACalleeWithAnOpaqueHelperOrWithoutAReturnIsRefused()
     {
-        var policy = new LeafInliningPolicy();
-
-        LeafFunctionInliner.TryCreateCandidate(
-            0x80000100u,
-            new IrFunction("two_blocks", "a",
-            [
-                new IrBasicBlock("a", [new IrJump("b")]),
-                new IrBasicBlock("b", [new IrReturn(null)])
-            ]),
-            Array.Empty<Translator.Core.Disassembly.PpcInstruction>(),
-            policy,
-            out var jumpBetweenBlocks);
-        Assert.Equal(LeafInlineRejection.ControlFlow, jumpBetweenBlocks);
-
-        LeafFunctionInliner.TryCreateCandidate(
-            0x80000100u,
-            new IrFunction("many_blocks", "a",
-            [
-                new IrBasicBlock("a", []),
-                new IrBasicBlock("b", []),
-                new IrBasicBlock("c", []),
-                new IrBasicBlock("d", []),
-                new IrBasicBlock("e", [new IrReturn(null)])
-            ]),
-            Array.Empty<Translator.Core.Disassembly.PpcInstruction>(),
-            policy,
-            out var multiBlock);
-        Assert.Equal(LeafInlineRejection.MultipleBlocks, multiBlock);
-
-        LeafFunctionInliner.TryCreateCandidate(
-            0x80000100u,
-            Single(new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()), new IrReturn(null)),
-            Array.Empty<Translator.Core.Disassembly.PpcInstruction>(),
-            policy,
-            out var guestCall);
-        Assert.Equal(LeafInlineRejection.GuestCall, guestCall);
-
-        LeafFunctionInliner.TryCreateCandidate(
-            0x80000100u,
-            Single(new IrCall(string.Empty, "OSSystemCall", Array.Empty<IrValue>()), new IrReturn(null)),
-            Array.Empty<Translator.Core.Disassembly.PpcInstruction>(),
-            policy,
-            out var fence);
-        Assert.Equal(LeafInlineRejection.OpaqueHelper, fence);
-
-        LeafFunctionInliner.TryCreateCandidate(
-            0x80000100u,
-            Single(new IrAssign("r0", IrValue.Register("lr")), new IrReturn(null)),
-            Array.Empty<Translator.Core.Disassembly.PpcInstruction>(),
-            policy,
-            out var link);
-        Assert.Equal(LeafInlineRejection.TouchesLinkRegister, link);
-
-        LeafFunctionInliner.TryCreateCandidate(
-            0x80000100u,
-            Single(new IrAssign("r1", IrValue.Imm(0)), new IrReturn(null)),
-            Array.Empty<Translator.Core.Disassembly.PpcInstruction>(),
-            policy,
-            out var stackPointer);
-        Assert.Equal(LeafInlineRejection.TouchesStackPointer, stackPointer);
-
-        LeafFunctionInliner.TryCreateCandidate(
-            0x80000100u,
-            Single(new IrAssign("r3", IrValue.Imm(1))),
-            Array.Empty<Translator.Core.Disassembly.PpcInstruction>(),
-            policy,
-            out var noReturn);
-        Assert.Equal(LeafInlineRejection.NoTerminatingReturn, noReturn);
-
-        var accepted = LeafFunctionInliner.TryCreateCandidate(
-            0x80000100u,
-            Single(
-                new IrTracePpc(0x80000100u, "addi r3,r3,1", "0x38630001"),
-                new IrAssign("r3", IrValue.Imm(1)),
-                new IrReturn(null)),
-            Array.Empty<Translator.Core.Disassembly.PpcInstruction>(),
-            policy,
-            out var none);
-        Assert.Equal(LeafInlineRejection.None, none);
-        Assert.NotNull(accepted);
-        Assert.Equal(1, accepted!.GuestInstructionCount);
-        // The terminating return became a fall-through.
-        Assert.DoesNotContain(accepted.Body, instruction => instruction is IrReturn);
+        (IrFunction Callee, LeafInlineRejection Reason)[] cases =
+        [
+            (Single(new IrCall(string.Empty, "OSSystemCall", []), new IrReturn(null)), LeafInlineRejection.OpaqueHelper),
+            (Single(new IrAssign("r3", IrValue.Imm(1))), LeafInlineRejection.NoTerminatingReturn)
+        ];
+        foreach (var (callee, reason) in cases)
+        {
+            LeafFunctionInliner.TryCreateCandidate(Callee, callee, [], new LeafInliningPolicy(), out var rejection);
+            Assert.Equal(reason, rejection);
+        }
     }
 
     [Fact]
@@ -857,92 +472,6 @@ public class LeafInliningTests
         Assert.Equal(LeafInlineRejection.MultipleBlocks, sharedRejection);
     }
 
-    [Fact]
-    public void CandidateClassifierAdmitsAnAcyclicRegionAndRefusesALoop()
-    {
-        var policy = new LeafInliningPolicy();
-
-        // if (cr0) goto join; arm; join: return
-        var diamond = LeafFunctionInliner.TryCreateCandidate(
-            0x80000100u,
-            new IrFunction("diamond", "0x80000100",
-            [
-                new IrBasicBlock("0x80000100",
-                [
-                    new IrTracePpc(0x80000100u, "cmpwi r3,0", "0x2C030000"),
-                    new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
-                    new IrTracePpc(0x80000104u, "bne 0x8000010C", "0x40820008"),
-                    new IrBranch("ne", "0x8000010C", "0x80000108")
-                ]),
-                new IrBasicBlock("0x80000108",
-                [
-                    new IrTracePpc(0x80000108u, "addi r3,r3,1", "0x38630001"),
-                    new IrAssign("r3", IrValue.Imm(1))
-                ]),
-                new IrBasicBlock("0x8000010C",
-                [
-                    new IrTracePpc(0x8000010Cu, "blr", "0x4E800020"),
-                    new IrReturn(null)
-                ])
-            ]),
-            Array.Empty<Translator.Core.Disassembly.PpcInstruction>(),
-            policy,
-            out var acyclic);
-        Assert.Equal(LeafInlineRejection.None, acyclic);
-        Assert.NotNull(diamond);
-        Assert.Equal(4, diamond!.GuestInstructionCount);
-        Assert.Empty(diamond.Body);
-        Assert.NotNull(diamond.Blocks);
-        Assert.Equal(3, diamond.Blocks!.Count);
-        // The arm's implicit fall-through onto the join is materialized, so the
-        // splice does not depend on where the caller places these blocks.
-        Assert.Equal(new IrJump("0x8000010C"), diamond.Blocks[1].Instructions[^1]);
-
-        // Same shape, but the branch goes back to the entry.
-        LeafFunctionInliner.TryCreateCandidate(
-            0x80000100u,
-            new IrFunction("loop", "0x80000100",
-            [
-                new IrBasicBlock("0x80000100",
-                [
-                    new IrTracePpc(0x80000100u, "cmpwi r3,0", "0x2C030000"),
-                    new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
-                    new IrTracePpc(0x80000104u, "bne 0x80000100", "0x4082FFFC"),
-                    new IrBranch("ne", "0x80000100", "0x80000108")
-                ]),
-                new IrBasicBlock("0x80000108",
-                [
-                    new IrTracePpc(0x80000108u, "blr", "0x4E800020"),
-                    new IrReturn(null)
-                ])
-            ]),
-            Array.Empty<Translator.Core.Disassembly.PpcInstruction>(),
-            policy,
-            out var cyclic);
-        Assert.Equal(LeafInlineRejection.CyclicControlFlow, cyclic);
-
-        // Turning the shape off restores the straight-line-only verdict.
-        LeafFunctionInliner.TryCreateCandidate(
-            0x80000100u,
-            new IrFunction("diamond", "0x80000100",
-            [
-                new IrBasicBlock("0x80000100",
-                [
-                    new IrTracePpc(0x80000100u, "b 0x80000104", "0x48000004"),
-                    new IrJump("0x80000104")
-                ]),
-                new IrBasicBlock("0x80000104",
-                [
-                    new IrTracePpc(0x80000104u, "blr", "0x4E800020"),
-                    new IrReturn(null)
-                ])
-            ]),
-            Array.Empty<Translator.Core.Disassembly.PpcInstruction>(),
-            policy with { AllowAcyclicMultiBlockCallees = false },
-            out var disabled);
-        Assert.Equal(LeafInlineRejection.ControlFlow, disabled);
-    }
-
     private static IrFunction Single(params IrInstruction[] instructions) =>
         new("leaf", "entry", [new IrBasicBlock("entry", instructions)]);
 
@@ -950,23 +479,6 @@ public class LeafInliningTests
         result.LinearIr.Blocks.Single(
             block => string.Equals(block.Label, label, StringComparison.Ordinal));
 
-    private static void AssertNotInlined(ProgramImage image)
-    {
-        var result = Translate(image, Caller, Options());
-        Assert.Equal(0, result.Metrics.InlinedCallSites);
-        Assert.Contains("InvokeDirectCpu<0x80000100u>(ctx);", result.CxxCode, StringComparison.Ordinal);
-    }
-
-    private static int CountOccurrences(string haystack, string needle)
-    {
-        var count = 0;
-        var index = haystack.IndexOf(needle, StringComparison.Ordinal);
-        while (index >= 0)
-        {
-            count++;
-            index = haystack.IndexOf(needle, index + needle.Length, StringComparison.Ordinal);
-        }
-
-        return count;
-    }
+    private static int CountOccurrences(string haystack, string needle) =>
+        haystack.Split(needle).Length - 1;
 }

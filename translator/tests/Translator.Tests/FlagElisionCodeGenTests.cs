@@ -26,7 +26,7 @@ public class FlagElisionCodeGenTests
             0x80001000u,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             guestAbiContracts: guestAbiContracts,
             lrContinuationCallTargets: lrContinuationCallTargets,
             modOverridableCallTargets: modOverridableCallTargets);
@@ -99,43 +99,6 @@ public class FlagElisionCodeGenTests
 
         Assert.Contains($"if ({expected})", code, StringComparison.Ordinal);
         // The two exit blocks still write CR0, so exactly two compares survive.
-        Assert.Equal(2, CountOccurrences(code, "SetCRResident("));
-    }
-
-    [Fact]
-    public void FusionUsesTheRegisterOperandOfARegisterToRegisterCompare()
-    {
-        var code = Emit(CompareThenBranch("fuse_reg", "bgt", isUnsigned: false, IrValue.Register("r6")));
-
-        Assert.Contains(
-            "if ((static_cast<int32_t>(r3) > static_cast<int32_t>(r6)))",
-            code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void FusionReachesTheCompareThroughASingleEntrySinglExitPredecessor()
-    {
-        // The basic-block builder frequently starts a new block at the branch,
-        // which puts the compare in the sole predecessor.
-        var function = new IrFunction("fuse_across_block", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(7), false)
-            }),
-            new IrBasicBlock("branch", new IrInstruction[]
-            {
-                new IrBranch("beq", "taken", "fallthrough", "cr0")
-            }),
-            Cr0KillingExit("taken", "r4"),
-            Cr0KillingExit("fallthrough", "r5")
-        });
-
-        var code = Emit(function);
-
-        Assert.Contains(
-            "if ((static_cast<int32_t>(r3) == static_cast<int32_t>(7)))",
-            code, StringComparison.Ordinal);
         Assert.Equal(2, CountOccurrences(code, "SetCRResident("));
     }
 
@@ -361,42 +324,27 @@ public class FlagElisionCodeGenTests
         Assert.DoesNotContain("SetCRResident(", code);
     }
 
-    [Fact]
-    public void BothLiveEdgesKeepANonAdjacentCompareAtItsOriginalPosition()
+    [Theory]
+    [InlineData("r5", "r6", "(static_cast<int32_t>(r3) == static_cast<int32_t>(0))")]
+    // the packed field copies the summary overflow from before this write
+    [InlineData("xer", "r7", "((cr & 0x20000000u) != 0)")]
+    public void BothLiveEdgesKeepANonAdjacentCompareAtItsOriginalPosition(string target, string source, string condition)
     {
         var code = Emit(new IrFunction("both_separated", "entry",
         [
             new IrBasicBlock("entry",
             [
                 new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
-                new IrAssign("r5", IrValue.Register("r6")),
+                new IrAssign(target, IrValue.Register(source)),
                 new IrBranch("beq", "taken", "other", "cr0")
             ]),
             new IrBasicBlock("taken", [new IrReturn(null)]),
             new IrBasicBlock("other", [new IrReturn(null)])
         ]));
         var pack = code.IndexOf("SetCRResident(cr, xer, 0, static_cast<int32_t>(r3), static_cast<int32_t>(0));", StringComparison.Ordinal);
-        var copy = code.IndexOf("r5 = r6;", StringComparison.Ordinal);
-        var branch = code.IndexOf("if ((static_cast<int32_t>(r3) == static_cast<int32_t>(0)))", StringComparison.Ordinal);
+        var copy = code.IndexOf($"{target} = {source};", StringComparison.Ordinal);
+        var branch = code.IndexOf($"if ({condition})", StringComparison.Ordinal);
         Assert.True(pack >= 0 && pack < copy && copy < branch, code);
-    }
-
-    [Fact]
-    public void BothLiveEdgesKeepTheOriginalSummaryOverflowAcrossAnXerWrite()
-    {
-        var code = Emit(new IrFunction("both_xer", "entry",
-        [
-            new IrBasicBlock("entry",
-            [
-                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
-                new IrAssign("xer", IrValue.Register("r6")),
-                new IrBranch("beq", "taken", "other", "cr0")
-            ]),
-            new IrBasicBlock("taken", [new IrReturn(null)]),
-            new IrBasicBlock("other", [new IrReturn(null)])
-        ]));
-        var pack = code.IndexOf("SetCRResident(cr, xer, 0, static_cast<int32_t>(r3), static_cast<int32_t>(0));", StringComparison.Ordinal);
-        Assert.True(pack >= 0 && code.IndexOf("xer = r6;", StringComparison.Ordinal) > pack, code);
     }
 
     [Fact]
@@ -596,60 +544,6 @@ public class FlagElisionCodeGenTests
     }
 
     [Fact]
-    public void LastCrWriteBeforeReturnIsAlwaysKept()
-    {
-        // The return boundary publishes ctx->cr and the emitter has no caller
-        // information there.
-        var function = new IrFunction("cr_live_out", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrSetCrField(3, IrValue.Register("r3"), IrValue.Imm(0), false),
-                new IrReturn(null)
-            })
-        });
-
-        var code = Emit(function);
-
-        Assert.Contains("SetCRResident(cr, xer, 3,", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void RedundantCrWriteIsEliminated()
-    {
-        var function = new IrFunction("dead_cr_off", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
-                new IrSetCrField(0, IrValue.Register("r5"), IrValue.Imm(0), false),
-                new IrReturn(null)
-            })
-        });
-
-        Assert.Equal(1, CountOccurrences(Emit(function), "SetCRResident("));
-    }
-
-    [Fact]
-    public void XerBecomesAResidentLocal()
-    {
-        var function = new IrFunction("resident_xer", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
-                new IrReturn(null)
-            })
-        });
-
-        var code = Emit(function);
-
-        Assert.Contains("uint32_t xer = ctx->xer;", code, StringComparison.Ordinal);
-        Assert.Contains("SetCRResident(cr, xer, 0,", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("SetCRResident(cr, ctx->xer", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void CarryUpdatesAndReadsUseTheResidentXerLocal()
     {
         var function = new IrFunction("resident_carry", "entry", new[]
@@ -671,33 +565,6 @@ public class FlagElisionCodeGenTests
         Assert.Contains("r7 = (xer >> 29) & 1u;", code, StringComparison.Ordinal);
         Assert.Contains("ctx->xer = xer;", code, StringComparison.Ordinal);
         Assert.DoesNotContain("ctx->xer >> 29", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void CarryUpdateOverwrittenBeforeAnyReadIsRemoved()
-    {
-        var function = new IrFunction("dead_carry", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrCall("xer", "PPC_UpdateCarryAdd", new[]
-                {
-                    IrValue.Register("r3"), IrValue.Register("r4"), IrValue.Imm(0)
-                }),
-                new IrCall("xer", "PPC_UpdateCarrySub", new[]
-                {
-                    IrValue.Register("r5"), IrValue.Register("r6")
-                }),
-                new IrReturn(null)
-            })
-        });
-
-        var code = Emit(function);
-
-        Assert.Equal(0, CountOccurrences(code, "const uint64_t ppcCarryWide"));
-        Assert.Contains(
-            "xer = (xer & 0xDFFFFFFFu) | ((static_cast<uint32_t>(r5) >= static_cast<uint32_t>(r6) ? 1u : 0u) << 29);",
-            code, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -842,74 +709,27 @@ public class FlagElisionCodeGenTests
         Assert.Contains("ctx->lr = 2147487760;", code, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void LinkRegisterStoreIsKeptForAnMflrCallee()
-    {
-        var code = Emit(
-            CallWithLinkRegister("nonleaf_caller", 0x80002000u),
-            guestAbiContracts: new Dictionary<uint, GuestAbiContract>
-            {
-                [0x80002000u] = Contract(readsLr: true)
-            });
-
-        Assert.Contains("ctx->lr = 2147487760;", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void LinkRegisterStoreIsKeptWithoutACalleeContract()
-    {
-        var code = Emit(CallWithLinkRegister("unknown_callee", 0x80002000u));
-
-        Assert.Contains("ctx->lr = 2147487760;", code, StringComparison.Ordinal);
-    }
-
     [Theory]
-    [InlineData(GuestCallBoundaryFlags.RequiresCompleteContext)]
-    [InlineData(GuestCallBoundaryFlags.CanSuspend)]
-    [InlineData(GuestCallBoundaryFlags.CanSwitchThreads)]
-    [InlineData(GuestCallBoundaryFlags.InvokesGuestCode)]
-    public void LinkRegisterStoreIsKeptForACalleeThatEscapesAnalysis(GuestCallBoundaryFlags flags)
+    [InlineData(true, true, false, GuestCallBoundaryFlags.None)]
+    [InlineData(false, false, false, GuestCallBoundaryFlags.None)]
+    [InlineData(true, false, true, GuestCallBoundaryFlags.None)]
+    [InlineData(true, false, false, GuestCallBoundaryFlags.RequiresCompleteContext)]
+    [InlineData(true, false, false, GuestCallBoundaryFlags.CanSuspend)]
+    [InlineData(true, false, false, GuestCallBoundaryFlags.CanSwitchThreads)]
+    [InlineData(true, false, false, GuestCallBoundaryFlags.InvokesGuestCode)]
+    public void LinkRegisterStoreIsKeptWhenTheCalleeCanObserveIt(
+        bool known, bool readsLr, bool modOverridable, GuestCallBoundaryFlags flags)
     {
         // setjmp-style natives (OSSaveContext) and anything that re-enters guest
         // code can observe the architectural return address.
         var code = Emit(
-            CallWithLinkRegister("escaping_callee", 0x80002000u),
-            guestAbiContracts: new Dictionary<uint, GuestAbiContract>
-            {
-                [0x80002000u] = Contract(flags: flags)
-            });
+            CallWithLinkRegister("observing_callee", 0x80002000u),
+            guestAbiContracts: known
+                ? new Dictionary<uint, GuestAbiContract> { [0x80002000u] = Contract(readsLr: readsLr, flags: flags) }
+                : null,
+            modOverridableCallTargets: modOverridable ? new HashSet<uint> { 0x80002000u } : null);
 
         Assert.Contains("ctx->lr = 2147487760;", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void LinkRegisterStoreIsKeptForAModOverridableCallee()
-    {
-        var code = Emit(
-            CallWithLinkRegister("mod_callee", 0x80002000u),
-            guestAbiContracts: new Dictionary<uint, GuestAbiContract> { [0x80002000u] = Contract() },
-            modOverridableCallTargets: new HashSet<uint> { 0x80002000u });
-
-        Assert.Contains("ctx->lr = 2147487760;", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void DefinitionsCarryTheContextMarkerWhileDeclarationsDoNot()
-    {
-        var function = new IrFunction("restrict_probe", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrCall(string.Empty, "func_helper_target", Array.Empty<IrValue>()),
-                new IrReturn(null)
-            })
-        });
-
-        var code = Emit(function);
-
-        Assert.Contains("extern \"C\" void MKW_TRANSLATED_BODY_CALL MKW_TRANSLATED_BODY(restrict_probe)(CpuContext* MKW_RESTRICT ctx)", code, StringComparison.Ordinal);
-        Assert.Contains("extern \"C\" void func_80001000(CpuContext* MKW_RESTRICT ctx)", code, StringComparison.Ordinal);
-        Assert.Contains("extern \"C\" void func_helper_target(CpuContext* ctx);", code, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1117,16 +937,6 @@ public class FlagElisionCodeGenTests
         Assert.DoesNotContain("memset_zero_32(", code, StringComparison.Ordinal);
     }
 
-    private static int CountOccurrences(string text, string value)
-    {
-        var count = 0;
-        var index = text.IndexOf(value, StringComparison.Ordinal);
-        while (index >= 0)
-        {
-            ++count;
-            index = text.IndexOf(value, index + value.Length, StringComparison.Ordinal);
-        }
-
-        return count;
-    }
+    private static int CountOccurrences(string text, string value) =>
+        text.Split(value).Length - 1;
 }

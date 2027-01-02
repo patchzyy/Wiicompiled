@@ -30,20 +30,20 @@ internal static class GameLaunchService
 
     /// <summary>The same check WheelWizard gets, so a missing Retro Rewind folder fails here instead of
     /// starting a vanilla-looking game.</summary>
-    internal static Task<ProductState> InspectForLaunchAsync(Installation installation, ProductKind product, SdkTools tools,
+    private static Task<ProductState> InspectForLaunchAsync(Installation installation, ProductKind product, SdkTools tools,
         CancellationToken cancellationToken) =>
         product == ProductKind.Base
             ? installation.InspectBaseAsync(tools, cancellationToken)
             : installation.InspectRetroRewindAsync(tools, null, cancellationToken);
 
-    internal static void PrepareGameData(Installation installation)
+    private static void PrepareGameData(Installation installation)
     {
         if (!File.Exists(Path.Combine(installation.GameDataDirectory, "sys", "fst.bin")))
             throw new InvalidDataException("The installed Mario Kart Wii game data is missing. Run the installer again.");
         RuntimeConfiguration.EnsureDvdRoot(installation.ConfigPath, installation.GameDataDirectory);
     }
 
-    internal static ProcessStartInfo CreateStartInfo(Installation installation, ProductKind product, ProductState state)
+    private static ProcessStartInfo CreateStartInfo(Installation installation, ProductKind product, ProductState state)
     {
         var info = new ProcessStartInfo
         {

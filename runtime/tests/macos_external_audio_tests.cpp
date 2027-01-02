@@ -1,10 +1,10 @@
 #include "external_audio_macos.h"
+#include "test_check.h"
 
 #include <CoreAudio/CoreAudio.h>
 #include <unistd.h>
 #include <cstring>
 #include <iostream>
-#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -17,10 +17,6 @@ std::vector<Process> processes;
 bool supported = true;
 bool queryFailed = false;
 int sizeRaces = 0;
-
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 void Expect(bool available, bool playing, const char* message) {
     const auto status = MusicAttenuation::QueryMacOSExternalAudio();

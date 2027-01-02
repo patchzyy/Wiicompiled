@@ -19,7 +19,7 @@ void short_name(Bytes &out, sv name) {
 }
 } // namespace
 
-Bytes write_coff(Obj &o) {
+Bytes write_coff(const Obj &o) {
     const auto definitions = o.definitions();
     const Bytes constants = object_constants();
     Section sections[] = {

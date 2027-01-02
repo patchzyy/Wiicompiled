@@ -2,17 +2,11 @@
 #include "netplay_input.h"
 #include "physical_remotes.h"
 #include "virtual_remote.h"
+#include "test_check.h"
 
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
 #include <string_view>
 #include <utility>
-
-#define CHECK(condition) do { if (!(condition)) { \
-    std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); \
-    std::exit(EXIT_FAILURE); \
-} } while (0)
 
 namespace Netplay::InputDetail {
 

@@ -1,4 +1,5 @@
 #include "../src/hle/gx/gx_dl_cache.h"
+#include "test_check.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -28,10 +29,6 @@ void operator delete(void* memory) noexcept { std::free(memory); }
 void operator delete(void* memory, size_t) noexcept { std::free(memory); }
 
 namespace {
-
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 struct Record {
     uint32_t listAddr = 0;

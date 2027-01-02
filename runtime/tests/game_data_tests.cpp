@@ -7,6 +7,7 @@
 #include "recomp_mod_loader.h"
 #include "rel_modules.h"
 #include "runtime_product.h"
+#include "test_check.h"
 
 #include <cstdio>
 #include <iostream>
@@ -39,10 +40,6 @@ Calls& Recorded() {
 
 CpuContext g_cpu{};
 std::vector<std::pair<uint32_t, uint32_t>> g_invoked;
-
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 std::string Hex(uint32_t value) {
     char text[16];

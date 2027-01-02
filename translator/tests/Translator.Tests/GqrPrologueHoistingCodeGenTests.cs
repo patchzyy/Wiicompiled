@@ -24,7 +24,7 @@ public class GqrPrologueHoistingCodeGenTests
             0x80001000u,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             gqrCalleeWriteMasks: gqrCalleeWriteMasks);
 
     private static IrCall PsqLoad(int index, string address = "r4") =>
@@ -67,24 +67,14 @@ public class GqrPrologueHoistingCodeGenTests
     [Fact]
     public void ChangingGqrZeroPreventsEntrySpecialization()
     {
-        var code = Emit(Function("changed",
-            PsqLoad(0), PsqLoad(0), PsqStore(0),
-            new IrAssign("gqr0", IrValue.Register("r6")), PsqStore(0), new IrReturn(null)));
-
-        Assert.DoesNotContain("_gqr_impl", code);
-        Assert.Equal(2, CountOccurrences(code, "mkw_gqr0 = ctx->gqr[0];"));
-    }
-
-    [Fact]
-    public void HelperThatCanChangeGqrZeroPreventsEntrySpecialization()
-    {
-        foreach (var helper in new[]
+        foreach (var change in new IrInstruction[]
         {
+            new IrAssign("gqr0", IrValue.Register("r6")),
             new IrCall(string.Empty, "PPC_WriteSpr", [IrValue.Imm(912), IrValue.Register("r5")]),
             new IrCall(string.Empty, "Fiber_YieldToScheduler", [])
         })
         {
-            var code = Emit(Function("changed", PsqLoad(0), helper, PsqLoad(0), PsqStore(0), new IrReturn(null)));
+            var code = Emit(Function("changed", PsqLoad(0), change, PsqLoad(0), PsqStore(0), new IrReturn(null)));
             Assert.DoesNotContain("_gqr_impl", code);
             Assert.Equal(2, CountOccurrences(code, "mkw_gqr0 = ctx->gqr[0];"));
         }
@@ -102,140 +92,34 @@ public class GqrPrologueHoistingCodeGenTests
     }
 
     [Fact]
-    public void MtsprToTheGraphicsQuantizationRegisterReloadsTheLocal()
+    public void OnlyWhatCanWriteTheRegisterReloadsTheLocal()
     {
-        var code = Emit(Function("mtspr_reload",
-            PsqLoad(3),
-            new IrAssign("gqr3", IrValue.Register("r5")),
-            PsqLoad(3),
-            new IrReturn(null)));
+        var call = new IrCall(string.Empty, "func_80002000", []);
+        (IrInstruction Between, byte? CalleeMask, bool Reloads)[] cases =
+        [
+            (new IrAssign("gqr3", IrValue.Register("r5")), null, true),
+            (new IrAssign("gqr6", IrValue.Register("r5")), null, false),
+            (new IrCall(string.Empty, "PPC_WriteSpr", [IrValue.Imm(915), IrValue.Register("r5")]), null, true),
+            (new IrCall(string.Empty, "PPC_WriteSpr", [IrValue.Imm(9), IrValue.Register("r5")]), null, false),
+            (call, null, true),
+            (call, 0b0000_1000, true),
+            (call, 0b0100_0000, false),
+            (new IrIndirectCall(string.Empty, IrValue.Register("ctr"), []), null, true),
+            (new IrCall(string.Empty, "Fiber_YieldToScheduler", []), null, true),
+            (new IrCall("r5", "PPC_Cntlzw", [IrValue.Register("r6")]), null, false),
+            (new IrCall("f2", "PPC_PsMr", [IrValue.Register("f1")]), null, false),
+            (PsqStore(3), null, false)
+        ];
 
-        // Prologue read plus the mtspr's own write, then the reload.
-        Assert.Contains("[[maybe_unused]] uint32_t mkw_gqr3 = ctx->gqr[3];", code, StringComparison.Ordinal);
-        Assert.Contains("mkw_gqr3 = ctx->gqr[3];", code, StringComparison.Ordinal);
-        Assert.Equal(2, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
-    }
+        foreach (var (between, mask, reloads) in cases)
+        {
+            var code = Emit(
+                Function("reload", PsqLoad(3), between, PsqLoad(3), new IrReturn(null)),
+                mask is { } writes ? new Dictionary<uint, byte> { [0x80002000u] = writes } : null);
 
-    [Fact]
-    public void MtsprToADifferentIndexDoesNotReloadTheOther()
-    {
-        var code = Emit(Function("unrelated_mtspr",
-            PsqLoad(3),
-            new IrAssign("gqr6", IrValue.Register("r5")),
-            PsqLoad(3),
-            new IrReturn(null)));
-
-        Assert.Equal(1, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
-    }
-
-    [Fact]
-    public void GuestCallWithoutAWriteMaskReloadsConservatively()
-    {
-        var code = Emit(Function("call_reload",
-            PsqLoad(3),
-            new IrCall(string.Empty, "func_80002000", []),
-            PsqLoad(3),
-            new IrReturn(null)));
-
-        Assert.Equal(2, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
-    }
-
-    [Fact]
-    public void IndirectCallAlwaysReloads()
-    {
-        var code = Emit(Function("indirect_reload",
-            PsqLoad(3),
-            new IrIndirectCall(string.Empty, IrValue.Register("ctr"), []),
-            PsqLoad(3),
-            new IrReturn(null)));
-
-        Assert.Equal(2, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
-    }
-
-    [Fact]
-    public void CalleeWriteMaskProvingTheRegisterUntouchedSkipsTheReload()
-    {
-        var code = Emit(
-            Function("masked_call",
-                PsqLoad(3),
-                new IrCall(string.Empty, "func_80002000", []),
-                PsqLoad(3),
-                new IrReturn(null)),
-            gqrCalleeWriteMasks: new Dictionary<uint, byte> { [0x80002000u] = 0b0100_0000 });
-
-        Assert.Equal(1, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
-    }
-
-    [Fact]
-    public void CalleeWriteMaskCoveringTheRegisterStillReloads()
-    {
-        var code = Emit(
-            Function("masked_call_hit",
-                PsqLoad(3),
-                new IrCall(string.Empty, "func_80002000", []),
-                PsqLoad(3),
-                new IrReturn(null)),
-            gqrCalleeWriteMasks: new Dictionary<uint, byte> { [0x80002000u] = 0b0000_1000 });
-
-        Assert.Equal(2, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
-    }
-
-    [Fact]
-    public void RuntimeHelperCallsDoNotForceAReload()
-    {
-        var code = Emit(Function("helper_call",
-            PsqLoad(3),
-            new IrCall("r5", "PPC_Cntlzw", [IrValue.Register("r6")]),
-            PsqLoad(3),
-            new IrReturn(null)));
-
-        Assert.Equal(1, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
-    }
-
-    [Fact]
-    public void GenericSprWriterTargetingAGqrForcesAReload()
-    {
-        var code = Emit(Function("write_spr",
-            PsqLoad(3),
-            new IrCall(string.Empty, "PPC_WriteSpr", [IrValue.Imm(915), IrValue.Register("r5")]),
-            PsqLoad(3),
-            new IrReturn(null)));
-
-        Assert.Equal(2, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
-    }
-
-    [Fact]
-    public void GenericSprWriterTargetingAnUnrelatedSprDoesNotReload()
-    {
-        var code = Emit(Function("write_spr_other",
-            PsqLoad(3),
-            new IrCall(string.Empty, "PPC_WriteSpr", [IrValue.Imm(9), IrValue.Register("r5")]),
-            PsqLoad(3),
-            new IrReturn(null)));
-
-        Assert.Equal(1, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
-    }
-
-    [Fact]
-    public void SchedulerBoundaryHelpersForceAReload()
-    {
-        var code = Emit(Function("scheduler_boundary",
-            PsqLoad(3),
-            new IrCall(string.Empty, "Fiber_YieldToScheduler", []),
-            PsqLoad(3),
-            new IrReturn(null)));
-
-        Assert.Equal(2, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
-    }
-
-    [Fact]
-    public void AnotherPairedAccessDoesNotForceAReload()
-    {
-        // PPC_PsqL/PPC_PsqSt read the register; they never write it.
-        var code = Emit(Function("psq_only",
-            PsqLoad(3), PsqLoad(3), PsqStore(3), new IrReturn(null)));
-
-        Assert.Equal(1, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
+            Assert.Contains("[[maybe_unused]] uint32_t mkw_gqr3 = ctx->gqr[3];", code, StringComparison.Ordinal);
+            Assert.True(CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];") == (reloads ? 2 : 1), $"{between}\n{code}");
+        }
     }
 
     [Fact]
@@ -253,44 +137,27 @@ public class GqrPrologueHoistingCodeGenTests
         Assert.DoesNotContain("mkw_gqr0", code, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void ThreeGuardedSitesAreEnoughToVersionTheFunction()
+    [Theory]
+    [InlineData(2, false)]
+    [InlineData(3, true)]
+    public void ThreeGuardedSitesAreEnoughToVersionTheFunction(int sites, bool versioned)
     {
-        var instructions = Enumerable.Range(0, 3)
+        var instructions = Enumerable.Range(0, sites)
             .Select(_ => (IrInstruction)PsqLoad(5))
             .Append(new IrReturn(null))
             .ToArray();
 
         var code = new CxxLinearCodeGenerator().Emit(0x80001000u,
-            new SsaTransformer().Convert(Function("versioned_three", instructions)),
-            new FunctionAbiClassification("versioned_three", ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new SsaTransformer().Convert(Function("guarded", instructions)),
+            new FunctionAbiClassification("guarded", ValueRepresentation.Void),
+            new RepresentationEnvironment(),
             gqrEntryConstants: new Dictionary<string, uint> { ["gqr5"] = 0x00070007u },
             gqrConstantsRequireRuntimeGuard: true);
 
-        Assert.Contains("template <bool gqr_entry_profile>", code, StringComparison.Ordinal);
-        Assert.Contains("versioned_three_gqr_impl<true>(ctx);", code, StringComparison.Ordinal);
-        Assert.Contains("versioned_three_gqr_impl<false>(ctx);", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("const bool gqr_entry_5_00070007", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void TwoGuardedSitesStayOnTheRuntimeGuard()
-    {
-        var instructions = Enumerable.Range(0, 2)
-            .Select(_ => (IrInstruction)PsqLoad(5))
-            .Append(new IrReturn(null))
-            .ToArray();
-
-        var code = new CxxLinearCodeGenerator().Emit(0x80001000u,
-            new SsaTransformer().Convert(Function("unversioned_two", instructions)),
-            new FunctionAbiClassification("unversioned_two", ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
-            gqrEntryConstants: new Dictionary<string, uint> { ["gqr5"] = 0x00070007u },
-            gqrConstantsRequireRuntimeGuard: true);
-
-        Assert.DoesNotContain("_gqr_impl", code, StringComparison.Ordinal);
-        Assert.Contains("const bool gqr_entry_5_00070007", code, StringComparison.Ordinal);
+        Assert.Equal(versioned, code.Contains("template <bool gqr_entry_profile>", StringComparison.Ordinal));
+        Assert.Equal(versioned, code.Contains("guarded_gqr_impl<true>(ctx);", StringComparison.Ordinal));
+        Assert.Equal(versioned, code.Contains("guarded_gqr_impl<false>(ctx);", StringComparison.Ordinal));
+        Assert.Equal(!versioned, code.Contains("const bool gqr_entry_5_00070007", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -310,28 +177,6 @@ public class GqrPrologueHoistingCodeGenTests
         Assert.DoesNotContain("PPC_PsqStResolvedInline<", code, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void PsMrDoesNotReloadHoistedGqr()
-    {
-        var code = Emit(Function("ps_mr_pure",
-            PsqLoad(3),
-            new IrCall("f2", "PPC_PsMr", [IrValue.Register("f1")]),
-            PsqLoad(3),
-            new IrReturn(null)));
-
-        Assert.Equal(1, CountOccurrences(code, "mkw_gqr3 = ctx->gqr[3];"));
-    }
-
-    private static int CountOccurrences(string text, string value)
-    {
-        var count = 0;
-        var index = text.IndexOf(value, StringComparison.Ordinal);
-        while (index >= 0)
-        {
-            ++count;
-            index = text.IndexOf(value, index + value.Length, StringComparison.Ordinal);
-        }
-
-        return count;
-    }
+    private static int CountOccurrences(string text, string value) =>
+        text.Split(value).Length - 1;
 }

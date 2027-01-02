@@ -1,4 +1,5 @@
 #include "motion_trick_detector.h"
+#include "test_check.h"
 
 #include <cmath>
 #include <cstdio>
@@ -12,15 +13,7 @@ using MotionTrick::ShakeDetector;
 
 namespace {
 
-int g_failures = 0;
 constexpr uint64_t kFrameUs = 16'667;
-
-void Check(bool ok, const std::string& what) {
-    if (!ok) {
-        std::printf("  FAIL: %s\n", what.c_str());
-        ++g_failures;
-    }
-}
 
 // Written as raw bits so no float operation under -ffast-math can drop them.
 void SetBits(float& target, uint32_t bits) {
@@ -68,7 +61,7 @@ struct Run {
 void TestRestNeverFires() {
     Run run;
     run.Feed(AtRest(), 600);
-    Check(run.fired.empty(), "controller at rest fired a trick");
+    Require(run.fired.empty(), "controller at rest fired a trick");
 }
 
 void TestSteeringWobbleNeverFires() {
@@ -76,15 +69,15 @@ void TestSteeringWobbleNeverFires() {
     for (int i = 0; i < 600; ++i) {
         run.Feed(Gyro(1.5f * std::sin(i * 0.2f), 2.0f * std::sin(i * 0.13f), 2.5f * std::cos(i * 0.17f)));
     }
-    Check(run.fired.empty(), "steering wobble fired a trick");
+    Require(run.fired.empty(), "steering wobble fired a trick");
 }
 
 void TestOneFlickOneTrick() {
     Run run;
     run.Flick(Gyro(10.0f, 0.0f, 0.0f));
     run.Feed(AtRest(), 60);
-    Check(run.fired.size() == 1, "one flick did not give exactly one trick");
-    Check(!run.fired.empty() && run.fired[0] == Direction::Up, "upward flick was not Up");
+    Require(run.fired.size() == 1, "one flick did not give exactly one trick");
+    Require(!run.fired.empty() && run.fired[0] == Direction::Up, "upward flick was not Up");
 }
 
 void TestReturnStrokeIsIgnored() {
@@ -92,7 +85,7 @@ void TestReturnStrokeIsIgnored() {
     run.Flick(Gyro(10.0f, 0.0f, 0.0f));
     run.Flick(Gyro(-9.0f, 0.0f, 0.0f));
     run.Feed(AtRest(), 60);
-    Check(run.fired.size() == 1, "bringing the controller back gave a second trick");
+    Require(run.fired.size() == 1, "bringing the controller back gave a second trick");
 }
 
 void TestSeparateFlicksBothFire() {
@@ -101,7 +94,7 @@ void TestSeparateFlicksBothFire() {
     run.Feed(AtRest(), 40);
     run.Flick(Gyro(10.0f, 0.0f, 0.0f));
     run.Feed(AtRest(), 40);
-    Check(run.fired.size() == 2, "two separate flicks did not give two tricks");
+    Require(run.fired.size() == 2, "two separate flicks did not give two tricks");
 }
 
 void TestSustainedShakeFiresOnce() {
@@ -109,7 +102,7 @@ void TestSustainedShakeFiresOnce() {
     for (int i = 0; i < 120; ++i) {
         run.Feed(Gyro(i % 2 == 0 ? 12.0f : -12.0f, 0.0f, 0.0f));
     }
-    Check(run.fired.size() == 1, "continuous shaking fired more than once");
+    Require(run.fired.size() == 1, "continuous shaking fired more than once");
 }
 
 void TestDirections() {
@@ -128,7 +121,7 @@ void TestDirections() {
     for (const auto& c : cases) {
         Run run;
         run.Flick(c.peak);
-        Check(run.fired.size() == 1 && run.fired[0] == c.expected, std::string("wrong direction for ") + c.name);
+        Require(run.fired.size() == 1 && run.fired[0] == c.expected, std::string("wrong direction for ") + c.name);
     }
 }
 
@@ -136,17 +129,17 @@ void TestSensitivity() {
     Run low;
     low.detector.SetSensitivity(1);
     low.Flick(Gyro(6.0f, 0.0f, 0.0f));
-    Check(low.fired.empty(), "sensitivity 1 fired on a small flick");
+    Require(low.fired.empty(), "sensitivity 1 fired on a small flick");
 
     Run high;
     high.detector.SetSensitivity(5);
     high.Flick(Gyro(6.0f, 0.0f, 0.0f));
-    Check(high.fired.size() == 1, "sensitivity 5 missed a small flick");
+    Require(high.fired.size() == 1, "sensitivity 5 missed a small flick");
 
     Run clamped;
     clamped.detector.SetSensitivity(99);
     clamped.Flick(Gyro(6.0f, 0.0f, 0.0f));
-    Check(clamped.fired.size() == 1, "out of range sensitivity was not clamped");
+    Require(clamped.fired.size() == 1, "out of range sensitivity was not clamped");
 }
 
 void TestAccelOnlyController() {
@@ -155,13 +148,13 @@ void TestAccelOnlyController() {
     rest.hasAccel = true;
     rest.accel[1] = 9.80665f;
     run.Feed(rest, 120);
-    Check(run.fired.empty(), "gravity alone fired a trick");
+    Require(run.fired.empty(), "gravity alone fired a trick");
 
     MotionSample jolt = rest;
     jolt.accel[1] = 35.0f;
     run.Feed(jolt);
     run.Feed(rest, 60);
-    Check(run.fired.size() == 1 && run.fired[0] == Direction::Up, "accelerometer jolt did not give Up");
+    Require(run.fired.size() == 1 && run.fired[0] == Direction::Up, "accelerometer jolt did not give Up");
 }
 
 void TestGyroOnlyController() {
@@ -174,8 +167,8 @@ void TestGyroOnlyController() {
     run.Feed(rest, 60);
     run.Flick(flick);
     run.Feed(rest, 60);
-    Check(run.fired.size() == 2 && run.fired[0] == Direction::Up && run.fired[1] == Direction::Up,
-          "repeated gyro-only flicks did not give two Up tricks");
+    Require(run.fired.size() == 2 && run.fired[0] == Direction::Up && run.fired[1] == Direction::Up,
+            "repeated gyro-only flicks did not give two Up tricks");
 }
 
 void TestGyroPadIgnoresAccel() {
@@ -184,14 +177,14 @@ void TestGyroPadIgnoresAccel() {
     jolt.accel[1] = 40.0f;
     bump.Feed(jolt, 3);
     bump.Feed(AtRest(), 60);
-    Check(bump.fired.empty(), "an accelerometer bump on a gyro pad fired a trick");
+    Require(bump.fired.empty(), "an accelerometer bump on a gyro pad fired a trick");
 
     Run flick;
     MotionSample sideways = Gyro(0.0f, 10.0f, 0.0f);
     sideways.accel[1] = 40.0f;
     flick.Feed(sideways);
-    Check(flick.fired.size() == 1 && flick.fired[0] == Direction::Left,
-          "a jolt changed the direction of a sideways flick");
+    Require(flick.fired.size() == 1 && flick.fired[0] == Direction::Left,
+            "a jolt changed the direction of a sideways flick");
 }
 
 void TestNoSensorsNeverFires() {
@@ -200,7 +193,7 @@ void TestNoSensorsNeverFires() {
     none.gyro[0] = 50.0f;
     none.accel[1] = 80.0f;
     run.Feed(none, 60);
-    Check(run.fired.empty(), "a sample without sensors fired a trick");
+    Require(run.fired.empty(), "a sample without sensors fired a trick");
 }
 
 void TestBadDataIgnored() {
@@ -217,9 +210,9 @@ void TestBadDataIgnored() {
             run.Feed(accel, 10);
         }
     }
-    Check(run.fired.empty(), "NaN or infinite sensor data fired a trick");
+    Require(run.fired.empty(), "NaN or infinite sensor data fired a trick");
     run.Flick(Gyro(10.0f, 0.0f, 0.0f));
-    Check(run.fired.size() == 1, "detector did not recover after NaN data");
+    Require(run.fired.size() == 1, "detector did not recover after NaN data");
 }
 
 } // namespace
@@ -238,10 +231,6 @@ int main() {
     TestGyroPadIgnoresAccel();
     TestNoSensorsNeverFires();
     TestBadDataIgnored();
-    if (g_failures != 0) {
-        std::printf("%d failure(s)\n", g_failures);
-        return 1;
-    }
     std::printf("motion trick tests passed\n");
     return 0;
 }

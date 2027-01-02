@@ -1,20 +1,29 @@
 // small programs made of ops, and plain c++ that runs them. what the tests of every backend share
 #pragma once
-#include "ir.h"
+#include "object.h"
+#include "testing.h"
 #include <bit>
 #include <cstddef>
-#include <initializer_list>
 #include <map>
 #include <random>
-#include <stdexcept>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef near
+#undef far
+#else
+#include <sys/mman.h>
+#endif
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
 
 inline constexpr u32 ram = 0x80001000;
 inline constexpr size_t page = 4096;
-
-inline void check(bool good, const std::string &why) {
-    if (!good)
-        throw std::runtime_error(why);
-}
 
 template <class T> u64 raw(T v) {
     u64 bits = 0;
@@ -121,6 +130,113 @@ struct Code : Func {
         if (!warmEnd)
             warmEnd = int(ops.size());
     }
+};
+
+// keeps more values alive than there are registers, so the code between has to use stack slots
+struct Pressure {
+    Code &code;
+    const int first, rounds; // the first register of both kinds, and how often each value goes back
+    std::vector<int> ints, reals;
+    Pressure(Code &c, int from, int intCount, int realCount, int times = 1) : code(c), first(from), rounds(times) {
+        for (int i = 0; i < intCount; ++i)
+            ints.push_back(code.gpr(first + i));
+        for (int i = 0; i < realCount; ++i)
+            reals.push_back(code.fpr(first + i));
+    }
+    void release() {
+        for (int round = 0; round < rounds; ++round) {
+            for (size_t i = 0; i < ints.size(); ++i)
+                code.gpr(first + int(i), ints[i]);
+            for (size_t i = 0; i < reals.size(); ++i)
+                code.fpr(first + int(i), reals[i]);
+        }
+    }
+};
+
+// what only the test of a backend knows
+const std::map<std::string, const void *> &externals(); // functions the code may call
+Bytes farJump(const void *to);
+void relocate(const Reloc &r, u8 *at, u64 to);
+
+// a loaded object: text, constants and jumps to functions outside its reach, with the data behind it in memory that
+// stays writable. only the newest one can run
+class Image {
+    static constexpr size_t textSize = 4 << 20, dataSize = 1 << 16;
+    struct Memory {
+        u8 *text, *data;
+        Memory() {
+#ifdef _WIN32
+            void *got = VirtualAlloc(nullptr, textSize + dataSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            check(got, "executable memory");
+#else
+            constexpr int rights = PROT_READ | PROT_WRITE | PROT_EXEC;
+#ifdef __APPLE__
+            void *got = mmap(nullptr, textSize, rights, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+#else
+            void *got = mmap(nullptr, textSize + dataSize, rights, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+            check(got != MAP_FAILED, "executable memory");
+#endif
+            text = static_cast<u8 *>(got);
+            data = text + textSize;
+#ifdef __APPLE__
+            got = mmap(data, dataSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            check(got != MAP_FAILED, "data memory");
+            data = static_cast<u8 *>(got);
+            const i64 distance = data - text;
+            check(distance < i64(1) << 31 && distance > -(i64(1) << 31), "data out of reach");
+#endif
+        }
+    };
+    static const Memory &memory() {
+        static const Memory both;
+        return both;
+    }
+    static void writable([[maybe_unused]] bool on) {
+#ifdef __APPLE__
+        pthread_jit_write_protect_np(!on);
+#endif
+    }
+    std::map<std::string, u8 *> symbols;
+
+  public:
+    explicit Image(const Obj &o) {
+        const auto [text, data] = memory();
+        u8 *const begin = text, *next = text;
+        writable(true);
+        auto place = [&](const Bytes &bytes) {
+            next = begin + ((next - begin + 15) & ~15);
+            check(next + bytes.size() < begin + textSize, "image size");
+            std::copy(bytes.begin(), bytes.end(), next);
+            return std::exchange(next, next + bytes.size());
+        };
+        place(o.text);
+        u8 *const constants = place(object_constants());
+        check(o.data.size() <= dataSize, "image data");
+        std::copy(o.data.begin(), o.data.end(), data);
+        const auto definitions = o.definitions();
+        std::map<u32, u8 *> address{{SYM_CONST, constants}, {SYM_DATA, data}, {SYM_TEXT, text}};
+        for (u32 i = 0; i < o.names.size(); ++i) {
+            if (definitions[i] >= 0) {
+                address[i] = symbols[o.names[i]] = begin + definitions[i];
+                continue;
+            }
+            auto found = externals().find(o.names[i]);
+            check(found != externals().end(), "unknown symbol " + o.names[i]);
+            address[i] = place(farJump(found->second));
+        }
+        for (const Reloc &r : o.rt)
+            relocate(r, text + r.off, u64(address.at(r.sym)));
+        for (const Reloc &r : o.rd)
+            relocate(r, data + r.off, u64(address.at(r.sym)));
+        writable(false);
+#ifdef __APPLE__
+        sys_icache_invalidate(text, size_t(next - text));
+#else
+        __builtin___clear_cache(reinterpret_cast<char *>(text), reinterpret_cast<char *>(next));
+#endif
+    }
+    const void *entry(const std::string &name) const { return symbols.at(name); }
 };
 
 // says what integer ops do. a backend's test adds its memory, and the other ops its programs have
@@ -303,7 +419,7 @@ class Generator {
     virtual int field(int v) { return v; }
     virtual void statement() {
         const int d = value(), a = value();
-        switch (pick(20)) {
+        switch (pick(21)) {
         case 0: code.op(O_MOV, d, a); break;
         case 1: code.op(O_MOVI, d).imm = number(); break;
         case 2:
@@ -415,6 +531,28 @@ class Generator {
             o.imm = 1 + pick(63);
             o.sz = 8;
             code.op(O_EXT, d, l).sub = E_MOV32;
+            break;
+        }
+        case 20: { // words that only move between the context and memory, maybe with something in the way
+            const int count = any<int>({2, 4, 8}), from = pick(24), other = pick(32), way = pick(4);
+            const bool load = pick(2);
+            std::vector<int> words;
+            for (int i = 0; i < count; ++i)
+                words.push_back(load ? code.reg() : code.gpr(from + i));
+            if (!load && way == 0)
+                code.gpr(other, a);
+            if (!load && way == 1)
+                code.op(O_MOV, d, words[size_t(pick(count))]);
+            Op &o = code.list(load ? O_LDW : O_STW, -1, "", words);
+            o.a = base;
+            o.imm = pick(256) * 4;
+            o.sz = u8(count * 4);
+            if (load && way == 0)
+                code.gpr(other, a);
+            for (int i = 0; load && i < count; ++i)
+                code.gpr(from + i, words[size_t(i)]);
+            if (load && way == 1)
+                code.op(O_MOV, d, words[size_t(pick(count))]);
             break;
         }
         }

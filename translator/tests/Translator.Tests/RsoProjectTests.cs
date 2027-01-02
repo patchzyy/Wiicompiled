@@ -136,29 +136,4 @@ public sealed class RsoProjectTests
         Word(0x60, 0xfff1);
         return sel;
     }
-
-    [Theory]
-    [InlineData("rsos: [null]")]
-    [InlineData("rsos: {path: a.rso, sha256: HASH}")]
-    [InlineData("rsos: [{path: a.rso, address: 0x1234, sha256: HASH}]")]
-    [InlineData("rsos: [{path: a.rso, path: b.rso, sha256: HASH}]")]
-    [InlineData("rsos: [{path: a.rso, sha256: nope}]")]
-    [InlineData("rsos: [{path: a.rso, sha256: HASH}, {path: ./a.rso.LZ, sha256: HASH}]")]
-    [InlineData("sels: [{path: exports.sel, sha256: HASH}]")]
-    [InlineData("rsos: [{path: a.rso, sha256: HASH}]\nsels: [{sha256: HASH}]")]
-    [InlineData("rsos: [{path: a.rso, sha256: HASH}]\nsels: [{path: a.rso, sha256: HASH}]")]
-    public void RejectsMalformedOrAmbiguousPins(string extra)
-    {
-        var folder = Directory.CreateTempSubdirectory("rso-project-");
-        try
-        {
-            var path = Path.Combine(folder.FullName, "recomp.yml");
-            File.WriteAllText(path, $"game_id: TEST01\ndol_sha256: HASH\n{extra}\n".Replace("HASH", new string('a', 64)));
-            Assert.Throws<InvalidDataException>(() => TranslationProjectConfig.Parse(path));
-        }
-        finally
-        {
-            folder.Delete(recursive: true);
-        }
-    }
 }

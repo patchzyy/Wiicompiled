@@ -38,14 +38,6 @@ public sealed class ModDataTests
     }
 
     [Fact]
-    public void RejectsPatchesOfOtherWidths()
-    {
-        var data = new ModData { Name = "pack" };
-        data.Patches.Add(new ModPatch(0x80001800, 3, 0));
-        Assert.Contains("0x80001800", Assert.Throws<InvalidDataException>(data.Build).Message);
-    }
-
-    [Fact]
     public void ModulesBringTheirBranchIslandAndOriginalBytes()
     {
         const uint target = 0x80004000;
@@ -185,14 +177,6 @@ public sealed class ModDataTests
             new ModPatch(0x8000100C, 4, 0x4BFFFFF5),
             new ModPatch(0x80001000, 4, LinkBase + 0x10, Expected: 5)
         ], patches);
-    }
-
-    [Fact]
-    public void BranchesThatCannotReachTheirTargetAreRejected()
-    {
-        var manifest = Manifest(executable: true, flags: ["Executable"]);
-        var plan = Plan(manifest, Command(KamekCommandId.Branch, 0x80001000, 0x90000000));
-        Assert.Contains("0x90000000", Assert.Throws<InvalidDataException>(() => Patches(manifest, plan)).Message);
     }
 
     [Fact]

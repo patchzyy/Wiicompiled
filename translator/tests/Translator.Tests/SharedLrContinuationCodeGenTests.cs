@@ -22,14 +22,10 @@ public class SharedLrContinuationCodeGenTests
                 new IrReturn(null)
             })
         });
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["lr"] = ValueRepresentation.UInt32
-        });
 
         var code = new CxxLinearCodeGenerator().Emit(0x80001000,
             new SsaTransformer().Convert(function),
-            new FunctionAbiClassification("single_lr_continuation", ValueRepresentation.Void), types,
+            new FunctionAbiClassification("single_lr_continuation", ValueRepresentation.Void), new RepresentationEnvironment(),
             lrContinuationCallTargets: new HashSet<uint> { 0x81800000u });
 
         Assert.DoesNotContain("lr_continuation_dispatch:", code);
@@ -57,13 +53,9 @@ public class SharedLrContinuationCodeGenTests
                 new IrAssign("r3", IrValue.Imm(1)), new IrReturn(null)
             })
         });
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["lr"] = ValueRepresentation.UInt32, ["r3"] = ValueRepresentation.UInt32
-        });
         var code = new CxxLinearCodeGenerator().Emit(0x80001000,
             new SsaTransformer().Convert(function),
-            new FunctionAbiClassification("shared_lr_continuation", ValueRepresentation.Void), types,
+            new FunctionAbiClassification("shared_lr_continuation", ValueRepresentation.Void), new RepresentationEnvironment(),
             lrContinuationCallTargets: new HashSet<uint> { 0x81800000u });
 
         Assert.Equal(1, code.Split("switch (ctx->lr & ~3u)").Length - 1);

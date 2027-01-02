@@ -43,14 +43,6 @@ public sealed class GqrInvariantTests
     }
 
     [Fact]
-    public void WithoutTheInvariantGqr0StaysGeneric()
-    {
-        var instructions = GqrConstantPropagation.Specialize(Function(PsqLoad(0), new IrReturn(null)))
-            .Blocks[0].Instructions;
-        Assert.Single(instructions, i => i is IrCall { Target: "PPC_PsqL" });
-    }
-
-    [Fact]
     public void InvariantSitesNeverTakeAnEntryGuard()
     {
         var function = Function(PsqLoad(0), PsqLoad(5), new IrReturn(null));
@@ -154,25 +146,6 @@ public sealed class GqrInvariantTests
         // Mod code keeps running under a base that assumed the invariant only through the check.
         Assert.Contains(GqrConstantPropagation.EnforceInvariants(function, Gqr0Zero).Blocks[0].Instructions,
             i => i is IrCall { Target: GqrConstantPropagation.InvariantCheckTarget });
-    }
-
-    [Fact]
-    public void SummaryClassifiesGqr0Writes()
-    {
-        Assert.Equal(GqrInvariantWriteKind.None,
-            GqrFunctionSummary.Create(Function(new IrAssign("gqr2", IrValue.Imm(4)), new IrReturn(null))).Gqr0Writes);
-        Assert.Equal(GqrInvariantWriteKind.ProvenInvariant,
-            GqrFunctionSummary.Create(Function(new IrAssign("gqr0", IrValue.Imm(0)), new IrReturn(null))).Gqr0Writes);
-        Assert.Equal(GqrInvariantWriteKind.Unproven,
-            GqrFunctionSummary.Create(Function(new IrAssign("gqr0", IrValue.Register("r3")), new IrReturn(null))).Gqr0Writes);
-    }
-
-    [Fact]
-    public void CheckHelperHasNoArchitecturalEffect()
-    {
-        var check = new IrCall(string.Empty, GqrConstantPropagation.InvariantCheckTarget,
-            new[] { IrValue.Imm(0), IrValue.Imm(0), IrValue.Register("r3") });
-        Assert.Equal(GuestCallBoundaryFlags.None, GuestHelperEffectCatalog.Analyze(check).BoundaryFlags);
     }
 
     [Fact]

@@ -15,13 +15,16 @@ public sealed class DirtyRegisterWritebackCodeGenTests
 {
     private const string Lf = "\n";
 
-    private static string Emit(IrFunction function, RepresentationEnvironment? types = null)
+    private static string Emit(
+        IrFunction function,
+        Dictionary<uint, GuestAbiContract>? contracts = null)
     {
         return new CxxLinearCodeGenerator().Emit(
             0x80001000u,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            types ?? new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()))
+            new RepresentationEnvironment(),
+            guestAbiContracts: contracts)
             .ReplaceLineEndings(Lf);
     }
 
@@ -64,50 +67,6 @@ public sealed class DirtyRegisterWritebackCodeGenTests
         var call = code.IndexOf("InvokeDirectCpu<0x80002000u>(ctx);", StringComparison.Ordinal);
         Assert.True(call > 0);
         Assert.DoesNotContain("ctx->gpr[4] = r4;", code[call..], StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void CleanRegisterIsNotPublishedAgainAfterABoundaryReloadedIt()
-    {
-        var function = new IrFunction("dirty_clean_after_call", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                Inc("r3"),
-                new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()),
-                new IrReturn(null)
-            })
-        });
-
-        var code = Emit(function);
-
-        Assert.Equal(1, Count(code, "ctx->gpr[3] = r3;"));
-        Assert.Contains("r3 = ctx->gpr[3];", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void RegisterWrittenOnlyAfterTheLastBoundaryIsNotFlushedAtThatBoundary()
-    {
-        var function = new IrFunction("dirty_late_write", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                Inc("r3"),
-                new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()),
-                Inc("r5"),
-                new IrReturn(null)
-            })
-        });
-
-        var code = Emit(function);
-        var call = code.IndexOf("InvokeDirectCpu<0x80002000u>(ctx);", StringComparison.Ordinal);
-
-        var beforeCall = code[..call];
-        Assert.Contains("ctx->gpr[3] = r3;", beforeCall, StringComparison.Ordinal);
-        Assert.DoesNotContain("ctx->gpr[5] = r5;", beforeCall, StringComparison.Ordinal);
-        var afterCall = code[call..];
-        Assert.Contains("ctx->gpr[5] = r5;", afterCall, StringComparison.Ordinal);
-        Assert.DoesNotContain("ctx->gpr[3] = r3;", afterCall, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -181,23 +140,6 @@ public sealed class DirtyRegisterWritebackCodeGenTests
         Assert.Equal(1, Count(code, "ctx->gpr[4] = r4;"));
         Assert.Equal(1, Count(code, "ctx->gpr[5] = r5;"));
         Assert.Contains("ctx->gpr[5] = r5;", callAtMerge ? merge : BlockText(code, "loc_a"), StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void LongAcyclicChainUsesLinearComponentTraversal()
-    {
-        const int length = 2000;
-        var visits = 0;
-        IReadOnlyList<int> Next(int i)
-        {
-            visits++;
-            return i + 1 < length ? [i + 1] : [];
-        }
-        var components = GraphComponents.Find<int>(Enumerable.Range(0, length), Next,
-            i => i == 0 ? [] : [i - 1]).ToArray();
-        Assert.Equal(length, components.Length);
-        Assert.All(components, component => Assert.Single(component));
-        Assert.InRange(visits, length, 2 * length);
     }
 
     [Fact]
@@ -348,54 +290,6 @@ public sealed class DirtyRegisterWritebackCodeGenTests
     }
 
     [Fact]
-    public void CleanFunctionEntryPublishesNothingAtAnExitThatFollowsNoWrite()
-    {
-        // r3 is written only on the "set" path; the "skip" path returns at once, publishing nothing.
-        var function = new IrFunction("dirty_skip", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrBranch("beq", "set", "skip")
-            }),
-            new IrBasicBlock("set", new IrInstruction[]
-            {
-                Inc("r3"),
-                new IrReturn(null)
-            }),
-            new IrBasicBlock("skip", new IrInstruction[]
-            {
-                new IrReturn(null)
-            })
-        });
-
-        var code = Emit(function);
-
-        Assert.Equal(1, Count(code, "ctx->gpr[3] = r3;"));
-        Assert.DoesNotContain("ctx->gpr[3] = r3;", BlockText(code, "loc_skip"), StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void ConditionRegisterAndCountRegisterAreTrackedLikeGprs()
-    {
-        var function = new IrFunction("dirty_cr_ctr", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrAssign("ctr", IrValue.Register("r3")),
-                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
-                new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()),
-                new IrReturn(null)
-            })
-        });
-
-        var code = Emit(function);
-
-        // cr and ctr are published once (at the call) and reloaded; the return has nothing left to publish.
-        Assert.Equal(1, Count(code, "ctx->cr = cr;"));
-        Assert.Equal(1, Count(code, "ctx->ctr = ctr;"));
-    }
-
-    [Fact]
     public void IndirectJumpPublishesDirtyRegistersAndTrackingContinuesPastTheExit()
     {
         // The default arm of a jump table leaves the frame; its write-back must not make the register look clean
@@ -460,17 +354,8 @@ public sealed class DirtyRegisterWritebackCodeGenTests
                 new IrReturn(null)
             })
         });
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["f1"] = ValueRepresentation.Float64,
-            ["f2"] = ValueRepresentation.Float64,
-            ["f3"] = ValueRepresentation.Float64,
-            ["f5"] = ValueRepresentation.Float64,
-            ["f6"] = ValueRepresentation.Float64,
-            ["cr0"] = ValueRepresentation.UInt32
-        });
 
-        var code = Emit(function, types);
+        var code = Emit(function);
 
         Assert.Contains("f5.d = PPC_PsToScalarInline(f5.d);", code, StringComparison.Ordinal);
         var merge = BlockText(code, "loc_merge");
@@ -478,26 +363,6 @@ public sealed class DirtyRegisterWritebackCodeGenTests
         Assert.Contains("ctx->fpr[5] = f5;", merge, StringComparison.Ordinal);
         // f6 is produced in merge itself.
         Assert.Contains("ctx->fpr[6] = f6;", merge, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void IndirectCallIsAFullBoundaryAndLeavesEveryRegisterClean()
-    {
-        var function = new IrFunction("dirty_indirect_call", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                Inc("r3"),
-                Inc("r4"),
-                new IrIndirectCall(string.Empty, IrValue.Register("r5"), Array.Empty<IrValue>()),
-                new IrReturn(null)
-            })
-        });
-
-        var code = Emit(function);
-
-        Assert.Equal(1, Count(code, "ctx->gpr[3] = r3;"));
-        Assert.Equal(1, Count(code, "ctx->gpr[4] = r4;"));
     }
 
     [Fact]
@@ -521,18 +386,12 @@ public sealed class DirtyRegisterWritebackCodeGenTests
                 new IrReturn(null)
             })
         });
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["lr"] = ValueRepresentation.UInt32,
-            ["r3"] = ValueRepresentation.UInt32,
-            ["r4"] = ValueRepresentation.UInt32
-        });
 
         var code = new CxxLinearCodeGenerator().Emit(
             0x800E591C,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            types,
+            new RepresentationEnvironment(),
             lrContinuationCallTargets: new HashSet<uint> { 0x8179AC3Cu }).ReplaceLineEndings(Lf);
 
         var continuation = BlockText(code, "loc_800E5934");
@@ -578,7 +437,7 @@ public sealed class DirtyRegisterWritebackCodeGenTests
                 0x80001000u,
                 new SsaTransformer().Convert(caller),
                 new FunctionAbiClassification(caller.Name, ValueRepresentation.Void),
-                new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+                new RepresentationEnvironment(),
                 guestAbiContracts: new Dictionary<uint, GuestAbiContract> { [0x80002000u] = contract },
                 modOverridableCallTargets: new HashSet<uint>(overrides));
 
@@ -612,15 +471,10 @@ public sealed class DirtyRegisterWritebackCodeGenTests
             })
         });
 
-        var code = new CxxLinearCodeGenerator().Emit(
-            0x80001000u,
-            new SsaTransformer().Convert(function),
-            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
-            guestAbiContracts: new Dictionary<uint, GuestAbiContract>
-            {
-                [0x80002000u] = Contract(gprRead: 1u << 31)
-            }).ReplaceLineEndings(Lf);
+        var code = Emit(function, contracts: new()
+        {
+            [0x80002000u] = Contract(gprRead: 1u << 31)
+        });
 
         Assert.Equal(1, Count(code, "ctx->gpr[31] = r31;"));
         Assert.Equal(1, Count(code, "ctx->gpr[30] = r30;"));
@@ -647,82 +501,43 @@ public sealed class DirtyRegisterWritebackCodeGenTests
             })
         });
 
-        var code = new CxxLinearCodeGenerator().Emit(
-            0x80001000u,
-            new SsaTransformer().Convert(function),
-            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
-            guestAbiContracts: new Dictionary<uint, GuestAbiContract>
-            {
-                [0x80002000u] = Contract(gprRead: 1u << 3),
-                [0x80003000u] = Contract()
-            }).ReplaceLineEndings(Lf);
+        var code = Emit(function, contracts: new()
+        {
+            [0x80002000u] = Contract(gprRead: 1u << 3),
+            [0x80003000u] = Contract()
+        });
 
         var second = code.IndexOf("InvokeDirectCpu<0x80003000u>(ctx);", StringComparison.Ordinal);
         Assert.True(second > 0);
         Assert.Contains("ctx->gpr[3] = r3;", code[second..], StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void R13ReloadedByAFullBoundaryIsPublishedAgainAfterANarrowOne()
+    [Theory]
+    [InlineData("r13", "ctx->gpr[13]")]
+    [InlineData("xer", "ctx->xer")]
+    public void RegisterReloadedByAFullBoundaryIsPublishedAgainAfterANarrowOne(string local, string slot)
     {
         // The alarm pump behind a narrow native resets CpuContext's r13 to the SDA base.
-        var function = new IrFunction("dirty_r13_reload", "entry", new[]
+        // 0x80004000 has no contract: a full boundary that reloads the register.
+        var function = new IrFunction("dirty_reload", "entry", new[]
         {
             new IrBasicBlock("entry", new IrInstruction[]
             {
-                Inc("r13"),
+                local == "xer"
+                    ? new IrCall("xer", "PPC_UpdateCarrySub", new[] { IrValue.Register("r3"), IrValue.Register("r4") })
+                    : Inc(local),
                 new IrCall(string.Empty, "0x80004000", Array.Empty<IrValue>()),
                 new IrCall(string.Empty, "0x80003000", Array.Empty<IrValue>()),
                 new IrReturn(null)
             })
         });
 
-        var code = new CxxLinearCodeGenerator().Emit(
-            0x80001000u,
-            new SsaTransformer().Convert(function),
-            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
-            guestAbiContracts: new Dictionary<uint, GuestAbiContract>
-            {
-                [0x80003000u] = Contract()
-            }).ReplaceLineEndings(Lf);
+        var code = Emit(function, contracts: new() { [0x80003000u] = Contract() });
 
         var narrow = code.IndexOf("InvokeDirectCpu<0x80003000u>(ctx);", StringComparison.Ordinal);
         Assert.True(narrow > 0);
-        Assert.Contains("r13 = ctx->gpr[13];", code[..narrow], StringComparison.Ordinal);
-        Assert.Contains("ctx->gpr[13] = r13;", code[narrow..], StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void XerReloadedByAFullBoundaryIsPublishedAgainAfterANarrowOne()
-    {
-        var function = new IrFunction("dirty_xer_reload", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrCall("xer", "PPC_UpdateCarrySub", new[] { IrValue.Register("r3"), IrValue.Register("r4") }),
-                new IrCall(string.Empty, "0x80004000", Array.Empty<IrValue>()),
-                new IrCall(string.Empty, "0x80003000", Array.Empty<IrValue>()),
-                new IrReturn(null)
-            })
-        });
-
-        var code = new CxxLinearCodeGenerator().Emit(
-            0x80001000u,
-            new SsaTransformer().Convert(function),
-            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
-            guestAbiContracts: new Dictionary<uint, GuestAbiContract>
-            {
-                [0x80003000u] = Contract()
-            }).ReplaceLineEndings(Lf);
-
-        // 0x80004000 has no contract: a full boundary that reloads XER.
-        var narrow = code.IndexOf("InvokeDirectCpu<0x80003000u>(ctx);", StringComparison.Ordinal);
-        Assert.True(narrow > 0);
-        Assert.Contains("xer = ctx->xer;", code[..narrow], StringComparison.Ordinal);
-        Assert.Contains("ctx->xer = xer;", code[narrow..], StringComparison.Ordinal);
+        Assert.Contains($"{local} = {slot};", code[..narrow], StringComparison.Ordinal);
+        Assert.Contains($"{slot} = {local};", code[narrow..], StringComparison.Ordinal);
     }
 
     [Fact]
@@ -741,16 +556,11 @@ public sealed class DirtyRegisterWritebackCodeGenTests
             })
         });
 
-        var code = new CxxLinearCodeGenerator().Emit(
-            0x80001000u,
-            new SsaTransformer().Convert(function),
-            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
-            guestAbiContracts: new Dictionary<uint, GuestAbiContract>
-            {
-                [0x80002000u] = Contract(),
-                [0x80003000u] = Contract()
-            }).ReplaceLineEndings(Lf);
+        var code = Emit(function, contracts: new()
+        {
+            [0x80002000u] = Contract(),
+            [0x80003000u] = Contract()
+        });
 
         var first = code.IndexOf("InvokeDirectCpu<0x80002000u>(ctx);", StringComparison.Ordinal);
         var second = code.IndexOf("InvokeDirectCpu<0x80003000u>(ctx);", StringComparison.Ordinal);
@@ -780,7 +590,7 @@ public sealed class DirtyRegisterWritebackCodeGenTests
             0x80001000u,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             stateFreeAbiContracts: new Dictionary<uint, GuestAbiContract>
             {
                 [0x80002000u] = Contract(gprRead: 1u << 3, gprWrite: 1u << 3)

@@ -63,7 +63,7 @@ public sealed class GuardedReturnCodeGenTests
         return new CxxLinearCodeGenerator().EmitWithFacts(
             0x80001000, new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             guestAbiContracts: contract is null ? null : new Dictionary<uint, GuestAbiContract> { [Callee] = contract },
             modOverridableCallTargets: patched ? new HashSet<uint> { Callee } : null,
             lrContinuationCallTargets: resumes ? new HashSet<uint> { Callee } : null,

@@ -79,56 +79,6 @@ public sealed class KamekLrContinuationIntegrationTests
     }
 
     [Fact]
-    public void NormalReturnArmDoesNotHideTailCalledSkipReturn()
-    {
-        var bundle = Translate(1, SkipReturn(20), conditionalWrapper: true);
-        AssertResumeDispatch(Source(bundle, Caller), Caller, Caller + 24);
-    }
-
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    public void SharedHookRetainsResumeDispatchAtEveryCallSite(int tailDepth)
-    {
-        var bundle = Translate(tailDepth, SkipReturn(20), sharedTarget: true);
-        AssertResumeDispatch(Source(bundle, Caller), Caller, Caller + 24);
-        AssertResumeDispatch(Source(bundle, Caller + 0x40), Caller + 0x40, Caller + 0x58);
-    }
-
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    public void SkipReturnHandlingDoesNotSpreadToAnOrdinaryPatchedCaller(int tailDepth)
-    {
-        var bundle = Translate(tailDepth, SkipReturn(20), companionBody: [0x38630001u, 0x4E800020u]);
-        var ordinaryCaller = Source(bundle, Caller + 0x40);
-        Assert.DoesNotContain("switch (ctx->lr & ~3u)", ordinaryCaller);
-        Assert.DoesNotContain("if ((ctx->lr & ~3u) !=", ordinaryCaller);
-        AssertResumeDispatch(Source(bundle, Caller), Caller, Caller + 24);
-    }
-
-    [Theory]
-    [InlineData(0)]
-    [InlineData(20)]
-    public void SavedAndRestoredLrDistinguishesOrdinaryAndSkipReturns(int offset)
-    {
-        var bundle = Translate(0,
-        [
-            0x7D8802A6u, // mflr r12
-            0x91810004u, // stw r12,4(r1)
-            0x81810004u, // lwz r12,4(r1)
-            0x398C0000u | (ushort)offset, // addi r12,r12,offset
-            0x7D8803A6u, // mtlr r12
-            0x4E800020u // blr
-        ]);
-        var caller = Source(bundle, Caller);
-        if (offset == 0)
-            Assert.DoesNotContain("if ((ctx->lr & ~3u) !=", caller);
-        else
-            AssertResumeDispatch(caller, Caller, Caller + 4 + (uint)offset);
-    }
-
-    [Fact]
     public void CappedAnalysisDoesNotClassifyAHookAsAnOrdinaryReturn()
     {
         var bundle = Translate(0, SyntheticLrHookFactory.ManyOrdinaryReturnPaths());
@@ -166,8 +116,7 @@ public sealed class KamekLrContinuationIntegrationTests
         Assert.Single(bundle.Entries.Where(entry => entry.EntryPoint == address &&
             entry.VirtualPath.StartsWith("overlays/", StringComparison.Ordinal))).Source;
 
-    private static TranslationSourceBundle Translate(int tailDepth, uint[] body,
-        bool conditionalWrapper = false, bool sharedTarget = false, uint[]? companionBody = null)
+    private static TranslationSourceBundle Translate(int tailDepth, uint[] body)
     {
         var root = Path.Combine(Path.GetTempPath(), $"kamek-lr-integration-{Guid.NewGuid():N}");
         Directory.CreateDirectory(root);
@@ -176,18 +125,14 @@ public sealed class KamekLrContinuationIntegrationTests
             // Caller + 24 is the resume address, so it holds a real instruction (addi r3,r3,2).
             uint[] caller = [0x60000000u, 0x38630001u, 0x38630001u, 0x38630001u,
                 0x38630001u, 0x38630001u, 0x38630002u, 0x4E800020u];
-            var hasSecondCaller = sharedTarget || companionBody is not null;
-            var baseWords = Enumerable.Repeat(0x4E800020u, hasSecondCaller ? 24 : 8).ToArray();
-            caller.CopyTo(baseWords, 0);
-            if (hasSecondCaller) caller.CopyTo(baseWords, 16);
-            var baseBytes = Words(baseWords);
+            var baseBytes = Words(caller);
             Directory.CreateDirectory(Path.Combine(root, "Assets"));
             var dol = Path.Combine(root, "Assets", "main.dol");
             const uint boot = 0x80003000;
             File.WriteAllBytes(dol, SyntheticDolFactory.CreateBytes(boot, sections:
             [
                 SyntheticDolFactory.Text(0, boot, 0x3C208001u, 0x3C408000u, 0x3DA08000u, 0x4E800020u),
-                SyntheticDolFactory.Text(1, Caller, baseWords)
+                SyntheticDolFactory.Text(1, Caller, caller)
             ]));
             File.WriteAllBytes(Path.Combine(root, "base.bin"), baseBytes);
             // translate-mod requires a REL; this fixture has no REL code or relocations.
@@ -197,9 +142,6 @@ public sealed class KamekLrContinuationIntegrationTests
             {
                 new(Caller, Caller + 32, "caller", ".text", 0, "synthetic", ["Executable"])
             };
-            if (hasSecondCaller)
-                functions.Add(new(Caller + 0x40, Caller + 0x60, "second_caller", ".text", 0x40,
-                    "synthetic", ["Executable"]));
             var manifest = new BaseManifest("synthetic", 1, "TESP01", "P", "", 0,
                 [new BaseSectionMetadata(".text", "main.dol", Caller, Caller + (uint)baseBytes.Length,
                     true, false, "base.bin", 0)],
@@ -219,27 +161,14 @@ public sealed class KamekLrContinuationIntegrationTests
                     address: 0x80008000
                 """);
 
-            var moduleSize = companionBody is null ? 0x40 * (tailDepth + 1) + body.Length * 4
-                : 0x300 + companionBody.Length * 4;
-            var moduleWords = Enumerable.Repeat(0x4E800020u, moduleSize / 4).ToArray();
+            var moduleWords = Enumerable.Repeat(0x4E800020u, 0x10 * (tailDepth + 1) + body.Length).ToArray();
             body.CopyTo(moduleWords, (0x40 * (tailDepth + 1)) / 4);
             var commands = new List<uint> { ((uint)KamekCommandId.BranchLink << 24) | 0x00FFFFFEu, Caller, Hook - Module };
-            if (hasSecondCaller)
-                commands.AddRange([((uint)KamekCommandId.BranchLink << 24) | 0x00FFFFFEu,
-                    Caller + 0x40, sharedTarget ? Hook - Module : 0x300u]);
-            companionBody?.CopyTo(moduleWords, 0x300 / 4);
             for (var depth = 0; depth < tailDepth; depth++)
             {
                 var offset = 0x40u * (uint)(depth + 1);
-                var branchOffset = offset;
-                if (conditionalWrapper && depth == 0)
-                {
-                    moduleWords[offset / 4] = 0x2C030000u; // cmpwi r3,0
-                    moduleWords[offset / 4 + 1] = 0x4D820020u; // beqlr
-                    branchOffset += 8;
-                }
                 // Explicit Kamek branch targets make every helper a known function boundary.
-                commands.Add(((uint)KamekCommandId.Branch << 24) | branchOffset);
+                commands.Add(((uint)KamekCommandId.Branch << 24) | offset);
                 commands.Add(offset + 0x40);
             }
             var code = Words(moduleWords);

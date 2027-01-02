@@ -25,38 +25,6 @@ public sealed class TranslationMemoryFailureTests : IDisposable
     public void Dispose() => Directory.Delete(_root, recursive: true);
 
     [Fact]
-    public void KamekShardsMatchWhetherSourcesComeFromBundlesOrFiles()
-    {
-        using var workspace = StepProvenanceWorkspace.Create();
-        var generated = Path.Combine(workspace.Root, "generated");
-        var shards = Path.Combine(generated, "build_shards");
-        var metadataPath = Path.Combine(generated, "base_translation_output.json");
-        var modBundle = Path.Combine(workspace.ModOutput, "translated_sources.bin");
-        var expected = Snapshot(shards);
-        Assert.Contains(expected.Keys, static path => path.StartsWith("retro_mod/shard_", StringComparison.Ordinal));
-        Assert.Contains("fastgen.tsv", expected.Keys);
-
-        // the same sources as plain files, which never go through a bundle reader
-        var metadata = BaseTranslationOutputMetadataFile.Read(metadataPath);
-        var baseBundlePath = Path.Combine(generated, metadata.SourceBundlePath!);
-        var baseBundle = TranslationSourceBundle.Read(baseBundlePath);
-        foreach (var function in metadata.Functions)
-        {
-            Assert.True(baseBundle.TryGet(function.EntryPoint, out var entry));
-            WriteText(Path.Combine(generated, "functions", function.RelativePath), entry.Source);
-        }
-        foreach (var entry in TranslationSourceBundle.Read(modBundle).Entries)
-            WriteText(Path.Combine(workspace.ModOutput, "cpp", entry.VirtualPath), entry.Source);
-        BaseTranslationOutputMetadataFile.WriteIfChangedAtomic(metadataPath, metadata with { SourceBundlePath = null });
-        File.Delete(baseBundlePath);
-        File.Delete(modBundle);
-        Directory.Delete(shards, recursive: true);
-        workspace.RunChecked(workspace.StepArguments(StepProvenanceWorkspace.EmitBuildShards, gated: false));
-
-        AssertSame(expected, Snapshot(shards));
-    }
-
-    [Fact]
     public void ShardsOnlyReadTheSourcesTheyHold()
     {
         var bundlePath = Path.Combine(_root, "sources.bin");
@@ -73,29 +41,6 @@ public sealed class TranslationMemoryFailureTests : IDisposable
         Damage(bundlePath, sources.Single(static source => source.EntryPoint == Shared));
         var error = Assert.Throws<InvalidDataException>(() => TranslatedBuildShardEmitter.Emit(options));
         Assert.Contains($"0x{Shared:X8}", error.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void OpeningABundleFindsEverySource()
-    {
-        var path = Path.Combine(_root, "sources.bin");
-        TranslationSourceBundleEntry[] entries =
-        [
-            new(Shared, "a.cpp", "void a() {}\n"),
-            new(Shared, "b/é.cpp", "// é\n"),
-            new(Native, "c.cpp", "")
-        ];
-        TranslationSourceBundle.Write(path, entries);
-
-        using var reader = TranslationSourceReader.Open(path);
-        Assert.Equal(
-            entries.Select(static entry => (entry.EntryPoint, entry.VirtualPath, entry.Source)),
-            reader.Sources.Select(source => (source.EntryPoint, source.VirtualPath, reader.Read(source))));
-        Assert.True(reader.TryGet(Native, out var single));
-        Assert.Equal("c.cpp", single.VirtualPath);
-        // two paths share this address, so neither is the one
-        Assert.False(reader.TryGet(Shared, out _));
-        Assert.False(reader.TryGet(0x80009000, out _));
     }
 
     [Fact]

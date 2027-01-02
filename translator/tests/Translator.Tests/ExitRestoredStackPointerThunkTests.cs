@@ -31,7 +31,7 @@ public sealed class ExitRestoredStackPointerThunkTests
             0x80001000u,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             guestAbiContracts: new Dictionary<uint, GuestAbiContract>());
 
     private static IrFunction RestoreThrough(string name, int startRegister) =>
@@ -74,7 +74,7 @@ public sealed class ExitRestoredStackPointerThunkTests
                 var code = new CxxLinearCodeGenerator().Emit(
                     0x80001000u, new SsaTransformer().Convert(function),
                     new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-                    new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+                    new RepresentationEnvironment(),
                     emitStateFreeLeafVariant: true,
                     stateFreeCallSymbols: new Dictionary<uint, string> { [0x80001000u] = "thunk_native" });
                 Assert.Contains("uint32_t cached_r11 = native_r11;", code, StringComparison.Ordinal);

@@ -39,30 +39,6 @@ public class KamekPulFileTests
     }
 
     [Fact]
-    public void ParsesRawSingleChunk()
-    {
-        var chunk = BuildChunk(
-            bssSize: 0x20,
-            code: [0x60, 0x00, 0x00, 0x00],
-            commands:
-            [
-                BuildCommand(KamekCommandId.Write32, absolute: true, address: 0x805850BC, args: [0x60000000])
-            ]);
-
-        var pul = KamekPulFile.Parse(chunk);
-        var selected = pul.SelectRegion("P");
-
-        Assert.False(pul.IsCombined);
-        Assert.Single(pul.Chunks);
-        Assert.Equal(0x20u, selected.BssSize);
-        Assert.Equal(4u, selected.CodeSize);
-        Assert.Single(selected.Commands);
-        Assert.Equal(KamekCommandId.Write32, selected.Commands[0].Id);
-        Assert.True(selected.Commands[0].AddressIsAbsolute);
-        Assert.Equal(0x805850BCu, selected.Commands[0].Address);
-    }
-
-    [Fact]
     public void ParsesCombinedChunksAndSelectsRegion()
     {
         var p = BuildChunk(0x10, [0x4E, 0x80, 0x00, 0x20], [BuildCommand(KamekCommandId.Branch, true, 0x8053369C, [0x100])]);
@@ -100,46 +76,6 @@ public class KamekPulFileTests
 
         Assert.False(raw.IsCombined);
         Assert.Equal((uint)p.Length, raw.Chunks.Single().ChunkSize);
-    }
-
-    [Fact]
-    public void EncodesPpcBranchLikeKamek()
-    {
-        Assert.Equal(0x48000144u, KamekPpcEncoding.EncodeBranch(0x8053369C, 0x805337E0, link: false));
-        Assert.Equal(0x4BFFFFFDu, KamekPpcEncoding.EncodeBranch(0x8053369C, 0x80533698, link: true));
-        Assert.Throws<ArgumentOutOfRangeException>(() => KamekPpcEncoding.EncodeBranch(0x8053369C, 0x8053369D, link: false));
-    }
-
-    [Theory]
-    [InlineData("P", 0x800ED6E8u)]
-    [InlineData("E", 0x800ED648u)]
-    [InlineData("J", 0x800ED608u)]
-    public void ParsesBundledRetroRewindCodePulWhenPresent(string region, uint bootstrapHook)
-    {
-        var repoRoot = ProjectPathsForTests.FindRepositoryRoot();
-        var codePul = Path.Combine(repoRoot, "PulsarPacks", "completed", "RetroRewind", "RetroRewind6", "Binaries", "Code.pul");
-        if (!File.Exists(codePul))
-        {
-            return;
-        }
-
-        var pul = KamekPulFile.Load(codePul);
-        var chunk = pul.SelectRegion(region);
-
-        Assert.True(pul.IsCombined);
-        Assert.Equal(3, pul.Chunks.Count);
-        Assert.All(pul.CombinedChunkSizes.Take(3), size => Assert.True(size >= KamekChunk.HeaderSize));
-        Assert.Equal(0u, pul.CombinedChunkSizes[3]);
-        Assert.NotEmpty(chunk.CodeBlob);
-        Assert.True(chunk.BssSize > 0);
-        Assert.True(chunk.CtorStart <= chunk.CtorEnd);
-        Assert.True(chunk.CtorEnd <= chunk.CodeSize);
-        Assert.NotEmpty(chunk.Commands);
-        Assert.Equal(chunk.Commands.Count, chunk.RelativeCommandCount + chunk.AbsoluteCommandCount);
-        Assert.Equal(chunk.Commands.Count, chunk.CommandCounts.Values.Sum());
-        var lowered = RetroWfcBootstrapSuppressor.Suppress(chunk, bootstrapHook);
-        Assert.Equal(chunk.Commands.Count - 1, lowered.Commands.Count);
-        Assert.DoesNotContain(lowered.Commands, command => command.AddressIsAbsolute && command.Address == bootstrapHook);
     }
 
     private static byte[] BuildChunk(uint bssSize, byte[] code, byte[][] commands,

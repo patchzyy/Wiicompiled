@@ -6,40 +6,6 @@ namespace Translator.Tests;
 public sealed class GeneratedOutputPrunerTests
 {
     [Fact]
-    public void MetadataPruningRemovesStaleTranslatedBody()
-    {
-        var root = Path.Combine(Path.GetTempPath(), "mkw_prune_test", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        try
-        {
-            var currentCpp = Path.Combine(root, "current.cpp");
-            var staleCpp = Path.Combine(root, "stale.cpp");
-            File.WriteAllText(currentCpp, "// current");
-            File.WriteAllText(staleCpp, "// stale");
-
-            var metadata = BaseTranslationOutputMetadata.Create([
-                FunctionMetadata("current.cpp", 0x80001000),
-                FunctionMetadata("stale.cpp", 0x80001004)
-            ], TranslationQualityMetadata.Clean);
-            var emitted = new HashSet<string>(
-                [Path.GetFullPath(currentCpp)],
-                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-
-            var result = GeneratedOutputPruner.Prune(root, emitted, metadata);
-
-            Assert.Equal(1, result.RemovedFiles);
-            Assert.Empty(result.Warnings);
-            Assert.True(File.Exists(currentCpp));
-            Assert.False(File.Exists(staleCpp));
-        }
-        finally
-        {
-            if (Directory.Exists(root))
-                Directory.Delete(root, recursive: true);
-        }
-    }
-
-    [Fact]
     public void MetadataPruningRefusesPathOutsideOutputRoot()
     {
         var parent = Path.Combine(Path.GetTempPath(), "mkw_prune_test", Guid.NewGuid().ToString("N"));

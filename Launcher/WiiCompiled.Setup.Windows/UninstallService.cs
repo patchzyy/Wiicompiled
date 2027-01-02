@@ -41,6 +41,25 @@ internal static class UninstallService
             TryCleanup("remove the Add/Remove Programs entry", quiet,
                 ShellIntegration.UnregisterUninstaller);
 
+        var lastError = RemoveInstallation(installDirectory, quiet);
+
+        var current = Environment.ProcessPath;
+        if (current is not null) MoveFileEx(current, null, MoveFileFlags.DelayUntilReboot);
+        if (lastError is not null)
+        {
+            if (!quiet)
+                Console.Error.WriteLine("Uninstall could not remove every file. " + lastError.Message);
+            return 1;
+        }
+
+        if (!quiet)
+            Console.Out.WriteLine("WiiCompiled was removed from this computer.");
+        return 0;
+    }
+
+    /// <summary>Removes the folder and the settings that point to it. Returns what kept it from deleting every file.</summary>
+    internal static Exception? RemoveInstallation(string installDirectory, bool quiet)
+    {
         var installation = new Installation(installDirectory);
         string? configPath = null;
         TryCleanup("locate the runtime configuration", quiet,
@@ -77,19 +96,7 @@ internal static class UninstallService
                 Thread.Sleep(250);
             }
         }
-
-        var current = Environment.ProcessPath;
-        if (current is not null) MoveFileEx(current, null, MoveFileFlags.DelayUntilReboot);
-        if (lastError is not null)
-        {
-            if (!quiet)
-                Console.Error.WriteLine("Uninstall could not remove every file. " + lastError.Message);
-            return 1;
-        }
-
-        if (!quiet)
-            Console.Out.WriteLine("WiiCompiled was removed from this computer.");
-        return 0;
+        return lastError;
     }
 
     private static void TryCleanup(string description, bool quiet, Action cleanup)

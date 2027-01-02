@@ -323,7 +323,8 @@ extern "C" void OSSetAlarm_HLE(CpuContext* ctx)
     try {
         ::Memory::Write64(alarm + kAlarmPeriodOffset, 0);
         LinkAlarm(alarm, fireTime, handler);
-    } catch (const ::Memory::AccessViolation&) {
+    } catch (const ::Memory::AccessViolation& e) {
+        LogMemoryError(RT_TAG_OS, "OSSetAlarm", e);
     }
 
     OS__RestoreInterrupts(level);

@@ -5,6 +5,7 @@
 #include "memory.h"
 #include "gx_guest_write.h"
 #include "ppc_runtime.h"
+#include "runtime_log.h"
 #include "aurora_events.h"
 #include "gx_texture_binding_contract.h"
 
@@ -30,6 +31,7 @@
 #include <array>
 #include <atomic>
 #include <set>
+#include <string_view>
 #include <span>
 #include <map>
 #include <unordered_map>
@@ -74,6 +76,20 @@ extern "C" uint32_t __OSUnmaskInterrupts_hle(uint32_t mask);
 extern "C" uint32_t OS__GetCurrentThread_hle();
 extern "C" void GX__SetCPUFifo(uint32_t fifoAddr);
 extern "C" void GX__SetDirtyState();
+
+// games can hit these every frame, so each place only logs its first failure.
+inline bool IsFirstGxError(const char* who) {
+    static std::mutex mutex;
+    static std::set<std::string_view> logged;
+    std::lock_guard<std::mutex> guard(mutex);
+    return logged.insert(who).second;
+}
+
+inline void LogGxMemoryError(const char* who, const ::Memory::AccessViolation& e) {
+    // the game doesn't have the variable, so there is nothing to keep up to date
+    if (!IsGuestSymbolKnown(e.address())) return;
+    if (IsFirstGxError(who)) LogMemoryError(RT_TAG_GX, who, e);
+}
 
 // the sdk's getters read the game's copy of the registers. update it in call order, not on the worker.
 inline void UpdateGxData(uint32_t offset, unsigned shift, unsigned bits, uint32_t value) {

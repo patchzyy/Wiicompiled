@@ -5,10 +5,11 @@
 #include "guest_function_imports.h"
 #include "hle/os/os_internal.h"
 #include "hle/os/os_host_call.h"
+#include "test_check.h"
 #include <chrono>
 #include <thread>
 #include "hle_stubs.h"
-#include "memory_slow_test_support.h"
+#include "guest_memory_stubs.h"
 #include "nand_commit.h"
 
 // Count native stack lifetimes while exercising the platform's real handoff.
@@ -17,7 +18,6 @@
 #undef HostContext
 
 #include <array>
-#include <cstdio>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
@@ -38,15 +38,6 @@ void LogNandError(const char*, const char*, ...) { std::abort(); }
 extern "C" uint32_t PPC_Cntlzw(uint32_t value) { return PPC_CntlzwInline(value); }
 
 namespace {
-void Check(bool condition, const char* expression, int line)
-{
-    if (!condition) {
-        std::fprintf(stderr, "fiber regression at line %d: %s\n", line, expression);
-        std::_Exit(1);
-    }
-}
-#define CHECK(expression) Check((expression), #expression, __LINE__)
-
 std::unordered_set<void*> g_liveStacks;
 size_t g_created = 0;
 size_t g_destroyed = 0;
@@ -1312,8 +1303,6 @@ void InvokeIndirectCpu(uint32_t address, CpuContext* cpu)
 [[noreturn]] void InvokeIndirectJump(uint32_t, CpuContext*) { std::abort(); }
 void ShowRuntimeFatalPopup(std::string_view, std::string_view) noexcept { std::abort(); }
 
-Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::string_view reason)
-    : std::runtime_error(std::string(reason)), address_(address), length_(length), reason_(reason) {}
 bool Memory::Contains(uint32_t address, size_t length)
 {
     address &= ~0x40000000u;
@@ -1326,32 +1315,6 @@ uint8_t* Memory::GetPointer(uint32_t address, size_t length)
     return g_memory.data() + ((address & ~0x40000000u) - 0x80000000);
 }
 uint8_t* Memory::GetPointer(uint32_t address) { return GetPointer(address, 1); }
-uint8_t MemoryInline::Read8Slow(uint32_t address) { return *Memory::GetPointer(address, 1); }
-uint16_t MemoryInline::Read16Slow(uint32_t address)
-{
-    const uint8_t* p = Memory::GetPointer(address, 2);
-    return static_cast<uint16_t>((p[0] << 8) | p[1]);
-}
-uint32_t MemoryInline::Read32Slow(uint32_t address)
-{
-    const uint8_t* p = Memory::GetPointer(address, 4);
-    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
-}
-void MemoryInline::Write8Slow(uint32_t address, uint8_t value) { *Memory::GetPointer(address, 1) = value; }
-void MemoryInline::Write16Slow(uint32_t address, uint16_t value)
-{
-    uint8_t* p = Memory::GetPointer(address, 2);
-    p[0] = static_cast<uint8_t>(value >> 8);
-    p[1] = static_cast<uint8_t>(value);
-}
-void MemoryInline::Write32Slow(uint32_t address, uint32_t value)
-{
-    uint8_t* p = Memory::GetPointer(address, 4);
-    p[0] = static_cast<uint8_t>(value >> 24);
-    p[1] = static_cast<uint8_t>(value >> 16);
-    p[2] = static_cast<uint8_t>(value >> 8);
-    p[3] = static_cast<uint8_t>(value);
-}
 
 namespace OsHleInternal {
 std::atomic<bool> g_interrupts_enabled{true};

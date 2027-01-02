@@ -12,24 +12,7 @@ public sealed class InferredGuestFunctionAbiProviderDeterminismTests
     private const uint FunctionB = MemoryLayout.RamBase + 0x10;
 
     [Fact]
-    public void MutuallyRecursiveFunctions_AreIndependentOfRootRequestOrder()
-    {
-        var forward = CreateProvider();
-        forward.Prewarm(new[] { FunctionA, FunctionB });
-        var forwardA = GetSnapshot(forward, FunctionA);
-        var forwardB = GetSnapshot(forward, FunctionB);
-
-        var reverse = CreateProvider();
-        reverse.Prewarm(new[] { FunctionB, FunctionA });
-        var reverseB = GetSnapshot(reverse, FunctionB);
-        var reverseA = GetSnapshot(reverse, FunctionA);
-
-        Assert.Equal(forwardA, reverseA);
-        Assert.Equal(forwardB, reverseB);
-    }
-
-    [Fact]
-    public void MutuallyRecursiveFunctions_AreDeterministicUnderConcurrentRequests()
+    public void MutuallyRecursiveFunctions_AreIndependentOfRequestOrderAndConcurrency()
     {
         var expectedProvider = CreateProvider();
         expectedProvider.Prewarm(new[] { FunctionA, FunctionB });

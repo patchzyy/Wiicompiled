@@ -91,8 +91,7 @@ void EndDisplayListRecording(bool saveContext) {
     try {
         Memory::Write32(kDlWritePtrAddr, g_dlRecordState.writePtr);
         Memory::Write32(kDlCountAddr, g_dlRecordState.count);
-    } catch (const Memory::AccessViolation&) {
-    }
+    } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("EndDisplayListRecording", e); }
 }
 
 void WriteDisplayListData(uint32_t val, uint32_t sizeBytes) {

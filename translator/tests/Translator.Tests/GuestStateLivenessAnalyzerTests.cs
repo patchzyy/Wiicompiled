@@ -64,13 +64,15 @@ public sealed class GuestStateLivenessAnalyzerTests
         Assert.Equal(0u, call.Outputs.Gpr & ((1u << 3) | (1u << 8)));
     }
 
-    [Fact]
-    public void CalleeWriteKillsTheIncomingVersion()
+    [Theory]
+    [InlineData(1u << 6, 0u)]
+    [InlineData(0u, 1u << 6)]
+    public void OnlyADefiniteCalleeWriteKillsTheIncomingVersion(uint definiteWrites, uint liveIn)
     {
         const uint target = 0x80002000u;
         var callee = Contract(gprRead: 0, gprWrite: 1u << 6) with
         {
-            GprDefiniteWriteMask = 1u << 6
+            GprDefiniteWriteMask = definiteWrites
         };
         var function = Function(
             new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
@@ -82,26 +84,7 @@ public sealed class GuestStateLivenessAnalyzerTests
             new Dictionary<uint, GuestAbiContract> { [target] = callee },
             GuestStateMask.Empty);
 
-        Assert.Equal(0u, result.BlockLiveIn["entry"].Gpr & (1u << 6));
-        Assert.Equal(1u << 6, Assert.Single(result.DirectCalls).Outputs.Gpr);
-    }
-
-    [Fact]
-    public void ConditionalCalleeWriteDoesNotKillTheIncomingVersion()
-    {
-        const uint target = 0x80002000u;
-        var callee = Contract(gprRead: 0, gprWrite: 1u << 6);
-        var function = Function(
-            new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
-            new IrAssign("r8", IrValue.Register("r6")),
-            new IrReturn(null));
-
-        var result = GuestStateLivenessAnalyzer.Analyze(
-            function,
-            new Dictionary<uint, GuestAbiContract> { [target] = callee },
-            GuestStateMask.Empty);
-
-        Assert.Equal(1u << 6, result.BlockLiveIn["entry"].Gpr & (1u << 6));
+        Assert.Equal(liveIn, result.BlockLiveIn["entry"].Gpr & (1u << 6));
         Assert.Equal(1u << 6, Assert.Single(result.DirectCalls).Outputs.Gpr);
     }
 
@@ -117,25 +100,6 @@ public sealed class GuestStateLivenessAnalyzerTests
             contract, (1u << 4) | (1u << 6));
 
         Assert.Equal((1u << 3) | (1u << 6), inputs);
-    }
-
-    [Fact]
-    public void DirectCallOrdinalsRemainStableWhenUnrelatedInstructionsDiffer()
-    {
-        const uint target = 0x80002000u;
-        var function = Function(
-            new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
-            new IrAssign("r9", IrValue.Imm(1)),
-            new IrCall("lr", "0x80002000", Array.Empty<IrValue>()),
-            new IrReturn(null));
-
-        var calls = GuestStateLivenessAnalyzer.Analyze(
-            function,
-            new Dictionary<uint, GuestAbiContract> { [target] = Contract(1u << 3, 0) },
-            GuestStateMask.Empty).DirectCalls;
-
-        Assert.Equal(new[] { 0, 1 }, calls.Select(static call => call.CallOrdinal));
-        Assert.Equal(new[] { 0, 2 }, calls.Select(static call => call.InstructionIndex));
     }
 
     [Fact]

@@ -1,7 +1,8 @@
 #include "../src/hle/gx/gx_interrupts.h"
 #include "../src/hle/gx/gx_display_copy.h"
 #include "abi_bridge.h"
-#include "memory_slow_test_support.h"
+#include "guest_memory_stubs.h"
+#include "test_check.h"
 
 #include <dolphin/gx/GXManage.h>
 
@@ -32,10 +33,6 @@ uint16_t g_tokenAtBreak = 0;
 bool g_releaseAtBreak = false;
 size_t g_callsAtBreak = 0;
 GxDisplayCopy g_display;
-
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 void Token(CpuContext* cpu) {
     Require(cpu->gpr[3] == 0x12 && cpu->gpr[4] == kContext, "wrong token interrupt arguments");
@@ -170,11 +167,6 @@ uint8_t* Memory::GetPointer(uint32_t address, size_t length) {
     Require(Contains(address, length), "unmapped guest address");
     return g_memory.data() + (address - kMem1CachedBase);
 }
-
-uint16_t MemoryInline::Read16Slow(uint32_t addr) { return BigEndian::Read16(Memory::GetPointer(addr, 2)); }
-uint32_t MemoryInline::Read32Slow(uint32_t addr) { return BigEndian::Read32(Memory::GetPointer(addr, 4)); }
-void MemoryInline::Write16Slow(uint32_t addr, uint16_t value) { BigEndian::Write16(Memory::GetPointer(addr, 2), value); }
-void MemoryInline::Write32Slow(uint32_t addr, uint32_t value) { BigEndian::Write32(Memory::GetPointer(addr, 4), value); }
 
 int main() {
     try {

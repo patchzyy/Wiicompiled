@@ -1,6 +1,7 @@
 #include "hle_stubs.h"
 #include "hle/guest_printf.h"
 #include "memory.h"
+#include "runtime_log.h"
 
 #include <charconv>
 #include <cstdint>
@@ -40,7 +41,8 @@ extern "C" uint32_t ConsoleWrite_HLE(
     } catch (const Memory::AccessViolation&) {
         try {
             Memory::Write32(lengthPtr, 0);
-        } catch (const Memory::AccessViolation&) {
+        } catch (const Memory::AccessViolation& e) {
+            LogMemoryError(RT_TAG_HLE, "__write_console", e);
         }
         return 1;
     }

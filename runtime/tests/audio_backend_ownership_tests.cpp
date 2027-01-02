@@ -2,6 +2,7 @@
 #include "controller_speakers.h"
 #include "audio_dma_clock.h"
 #include "hle/audio/ai_dma.h"
+#include "test_check.h"
 #include <SDL3/SDL_init.h>
 
 #include <iostream>
@@ -29,9 +30,6 @@ int inputRate = 0;
 int pushed = 0;
 int pushedBytes = 0;
 
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 }
 
 extern "C" const char* SDL_GetError() { return "injected failure"; }

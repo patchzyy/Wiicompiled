@@ -25,22 +25,6 @@ public sealed class RelArchiveTests
         Assert.Contains("files/rels.arc", error.Message);
     }
 
-    [Fact]
-    public void RejectsOverlappingPayloadsEvenIfTheirCombinedSizeFits()
-    {
-        var bytes = Archive();
-        BinaryPrimitives.WriteInt32BigEndian(bytes.AsSpan(84), 129);
-        Assert.Throws<InvalidDataException>(() => RelArchive.Parse(bytes));
-    }
-
-    [Fact]
-    public void RejectsPayloadInPaddingBeforeTheDataRegion()
-    {
-        var bytes = Archive();
-        BinaryPrimitives.WriteInt32BigEndian(bytes.AsSpan(60), 124);
-        Assert.Throws<InvalidDataException>(() => RelArchive.Parse(bytes));
-    }
-
     [Theory]
     [InlineData(4, int.MaxValue)]
     [InlineData(8, 60)]

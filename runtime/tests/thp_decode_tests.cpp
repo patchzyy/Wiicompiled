@@ -3,12 +3,12 @@
 #include "hle/os/os_internal.h"
 #include "hle_stubs.h"
 #include "memory_slow_test_support.h"
+#include "test_check.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <iterator>
-#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -55,10 +55,6 @@ uint32_t TestSymbol(std::string_view name)
     return kMissingGuestSymbols;
 }
 
-void Require(bool condition, const char* message)
-{
-    if (!condition) throw std::runtime_error(message);
-}
 } // namespace
 
 #undef GUEST_ADDRESS_OF

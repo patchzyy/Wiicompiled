@@ -8,6 +8,7 @@
 #include "recomp_mod_loader.h"
 #include "runtime_config.h"
 #include "runtime_product.h"
+#include "test_check.h"
 
 #include <algorithm>
 #include <iostream>
@@ -23,9 +24,6 @@ bool g_dataInitialized = false;
 bool g_lowMemoryMapped = false;
 std::unordered_map<uint32_t, uint32_t> g_initialWords;
 
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 }
 
 Memory::Config Memory::Config::WiiDefaults() { return {{{"MEM2", kMem2CachedBase, kMem2Size}}}; }

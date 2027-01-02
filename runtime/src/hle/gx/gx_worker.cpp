@@ -108,18 +108,6 @@ constexpr auto& g_abandon = detail::g_flags.abandon;
 constexpr auto& g_exited = detail::g_flags.exited;
 std::thread* g_thread = nullptr;
 
-#if defined(MKW_GX_WORKER_TESTING)
-bool g_testEnabled = true;
-bool g_testWakeEachRecord = false;
-std::atomic<uint64_t> g_testNotifications{0};
-std::atomic<uint64_t> g_testWaits{0};
-uint64_t g_testHeavyFences = 0;
-uint64_t g_testWakes = 0; // Producer only.
-bool g_testAcknowledgeRecord = false; // Worker only.
-std::atomic<uint64_t> g_testAccountedTail{0};
-void (*g_testBeforeTailRecheck)() = nullptr;
-#endif
-
 constexpr size_t AlignUp(size_t value) { return (value + detail::kAlign - 1) & ~(detail::kAlign - 1); }
 
 inline void CpuRelax() {
@@ -143,9 +131,6 @@ constexpr uint64_t kPublishBytes = 2048;
 
 // ring backpressure can wait on a record in the middle of a batch.
 inline void HeavyFence() {
-#if defined(MKW_GX_WORKER_TESTING)
-    ++g_testHeavyFences;
-#endif
 #if MKW_GX_ASYMMETRIC_FENCE
     FlushProcessWriteBuffers();
 #endif
@@ -162,9 +147,6 @@ inline void HeavyFence() {
         g_consumerWaiting.store(false, std::memory_order_relaxed);
         // Taking the lock keeps the notify from landing between the worker's recheck and its wait.
         { std::lock_guard lock{g_headMutex}; }
-#if defined(MKW_GX_WORKER_TESTING)
-        ++g_testWakes;
-#endif
         g_headCv.notify_one();
     }
 }
@@ -191,18 +173,7 @@ void WaitForTail(uint64_t minTail, bool service, PerfStats::WaitSite site) {
             if (minTail != g_published) {
                 HeavyFence();
             }
-#if defined(MKW_GX_WORKER_TESTING)
-            if (g_testWakeEachRecord) {
-                g_waitTarget.store(0, std::memory_order_seq_cst);
-            }
-            if (g_testBeforeTailRecheck != nullptr) {
-                g_testBeforeTailRecheck();
-            }
-#endif
             if (g_tail.load(std::memory_order_seq_cst) < minTail) {
-#if defined(MKW_GX_WORKER_TESTING)
-                g_testWaits.fetch_add(1, std::memory_order_relaxed);
-#endif
                 WaitTailBriefly(lock);
             }
             g_waitTarget.store(kNotWaiting, std::memory_order_relaxed);
@@ -265,9 +236,6 @@ void PublishTail(uint64_t tail, bool batchEnd) {
     }
     if (tail >= g_waitTarget.load(std::memory_order_seq_cst)) {
         std::lock_guard lock{g_tailMutex};
-#if defined(MKW_GX_WORKER_TESTING)
-        g_testNotifications.fetch_add(1, std::memory_order_relaxed);
-#endif
         g_tailCv.notify_all();
     }
 }
@@ -335,12 +303,6 @@ void WorkerMain() {
             }
             tail += header->size;
             PublishTail(tail, tail == head);
-#if defined(MKW_GX_WORKER_TESTING)
-            if (g_testAcknowledgeRecord) {
-                g_testAcknowledgeRecord = false;
-                g_testAccountedTail.store(tail, std::memory_order_release);
-            }
-#endif
         }
     }
 }
@@ -511,11 +473,7 @@ void Start() {
     if (Active()) {
         return;
     }
-#if defined(MKW_GX_WORKER_TESTING)
-    const bool enabled = g_testEnabled;
-#else
     const bool enabled = RuntimeConfigFile::GxWorkerEnabled(true);
-#endif
     if (!enabled) {
         RT_LOGF(RT_TAG_GX, "GX worker disabled\n");
         return;

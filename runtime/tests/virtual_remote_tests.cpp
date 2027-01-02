@@ -1,5 +1,6 @@
 #include "virtual_remote.h"
 #include "wiimote_extension.h"
+#include "test_check.h"
 
 #include <algorithm>
 #include <array>
@@ -15,11 +16,6 @@ namespace {
 
 using Bytes = std::vector<uint8_t>;
 using Wiimote::Extension;
-
-#define CHECK(cond) do { if (!(cond)) { \
-    std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
-    std::exit(EXIT_FAILURE); \
-} } while (0)
 
 struct Pad {
     Wiimote::VirtualRemote remote;

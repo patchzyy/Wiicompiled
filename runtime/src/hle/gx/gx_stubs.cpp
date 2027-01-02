@@ -21,7 +21,7 @@ static void FlushGuestDirtyState(bool drawSync) {
         if (!gd) return;
         if (Memory::Read32(gd + 0x5FCu)) GX__SetDirtyState();
         if (drawSync) Memory::Write16(gd + 2, 0);
-    } catch (const Memory::AccessViolation&) {}
+    } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("FlushGuestDirtyState", e); }
 }
 
 extern "C" void GX__SetDrawSync(uint32_t token) {
@@ -72,7 +72,7 @@ extern "C" void GX__DrawDone() {
     {
         GX_SYNC_INLINE(PerfStats::WaitSite::GXDrawDone);
         FlushGuestDirtyState(false);
-        try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
+        try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXDrawDone", e); }
         {
             PerfStats::WaitScope wait{PerfStats::WaitSite::GXDrawDone};
             GXDrawDone();
@@ -85,7 +85,7 @@ extern "C" void GX__DrawDone() {
         // the sdk handler owns the flag, including while its interrupt is masked.
         constexpr uint32_t finishHandler = 0x80003040u + 4u * 0x13u;
         if (!Memory::Read32(finishHandler)) {
-            try { Memory::Write8(kGxDrawDoneFlagAddr, 1); } catch (...) {}
+            try { Memory::Write8(kGxDrawDoneFlagAddr, 1); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXDrawDone", e); }
         }
     }
     OS_HLE_RescheduleAfterWait();
@@ -93,7 +93,7 @@ extern "C" void GX__DrawDone() {
 PPC_NATIVE_OVERRIDE_VOID(GXDrawDone, GX__DrawDone, (), ());
 
 extern "C" void GX__PixModeSync() {
-    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
+    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXPixModeSync", e); }
     GxWorker::Run([] { GXPixModeSync(); });
 }
 PPC_NATIVE_OVERRIDE_VOID(GXPixModeSync, GX__PixModeSync, (), ());
@@ -111,7 +111,7 @@ PPC_NATIVE_OVERRIDE_VOID(__GXInitRevisionBits, __GX__InitRevisionBits, (), ());
 
 extern "C" void __GX__SetSUTexRegs() {
     GxWorker::Run([] { __GXSetSUTexRegs(); });
-    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
+    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("__GXSetSUTexRegs", e); }
 }
 PPC_NATIVE_OVERRIDE_VOID(__GXSetSUTexRegs, __GX__SetSUTexRegs, (), ());
 
@@ -123,7 +123,7 @@ PPC_NATIVE_OVERRIDE_VOID(__GXSetTmemConfig, __GX__SetTmemConfig, (uint32_t mode)
 
 extern "C" void __GX__FlushTextureState() {
     // BP texture state flush - Aurora handles via API
-    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
+    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("__GXFlushTextureState", e); }
 }
 PPC_NATIVE_OVERRIDE_VOID(__GXFlushTextureState, __GX__FlushTextureState, (), ());
 
@@ -139,7 +139,7 @@ extern "C" void GX__SetDispCopyFrame2Field(uint32_t f) {
             Memory::Write32(gd + 0x23Cu, (Memory::Read32(gd + 0x23Cu) & 0xFFFFCFFFu) | ((f & 3u) << 12));
             Memory::Write32(gd + 0x24Cu, Memory::Read32(gd + 0x24Cu) & 0xFFFFCFFFu);
         }
-    } catch (...) {}
+    } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXSetDispCopyFrame2Field", e); }
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetDispCopyFrame2Field, GX__SetDispCopyFrame2Field, (uint32_t f), (f));
 
@@ -155,7 +155,7 @@ extern "C" void GX__SetCopyClamp(uint32_t c) {
             Memory::Write32(gd + 0x23Cu, (Memory::Read32(gd + 0x23Cu) & 0xFFFFFFFCu) | clamp);
             Memory::Write32(gd + 0x24Cu, (Memory::Read32(gd + 0x24Cu) & 0xFFFFFFFCu) | clamp);
         }
-    } catch (...) {}
+    } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXSetCopyClamp", e); }
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetCopyClamp, GX__SetCopyClamp, (uint32_t c), (c));
 
@@ -164,7 +164,7 @@ extern "C" void GX__ClearBoundingBox() {
     try {
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
         if (gd) Memory::Write16(gd + 2, 0);
-    } catch (...) {}
+    } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXClearBoundingBox", e); }
 }
 PPC_NATIVE_OVERRIDE_VOID(GXClearBoundingBox, GX__ClearBoundingBox, (), ());
 
@@ -187,7 +187,7 @@ PPC_NATIVE_OVERRIDE_VOID(GXReadBoundingBox, GX__ReadBoundingBox,
 
 extern "C" void GX__SetDirtyState() {
     if (IsDisplayListActive()) FlushDisplayListLayout();
-    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write32(gd + 0x5FCu, 0); } catch (...) {}
+    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write32(gd + 0x5FCu, 0); } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXSetDirtyState", e); }
 }
 PPC_NATIVE_OVERRIDE_VOID(__GXSetDirtyState, GX__SetDirtyState, (), ());
 

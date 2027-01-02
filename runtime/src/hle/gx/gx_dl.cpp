@@ -543,6 +543,8 @@ static void StoreDlScanCache(uint32_t listAddr, uint32_t nbytes, uint64_t layout
     s_cache.Insert(key, std::move(record), incomingBytes);
 } catch (const std::bad_alloc&) {
     // The current draw still has its scan results and stream.
+    static std::atomic_flag logged;
+    if (!logged.test_and_set()) RT_LOGF(RT_TAG_GX, "not enough memory to cache a display list\n");
 }
 
 static void BuildScanVertexLayout(GXVtxFmt vtxfmt, std::array<ScanAttrStep, 26>& indexedSteps,
@@ -1428,7 +1430,11 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
         InvalidateAppliedAuroraState();
         ParseDisplayList(bytes.Data(), nbytes);
         InvalidateAppliedAuroraState();
-    } catch (...) {}
+    } catch (const ::Memory::AccessViolation& e) {
+        LogGxMemoryError("GXCallDisplayList", e);
+    } catch (const std::exception& e) {
+        if (IsFirstGxError("GXCallDisplayList failed")) RT_LOGF(RT_TAG_GX, "GXCallDisplayList failed: %s\n", e.what());
+    }
 }
 
 extern "C" void GX__CallDisplayList(uint32_t listAddr, uint32_t nbytes) {

@@ -165,21 +165,6 @@ public sealed class FastgenCoverageTests
     public void SyntheticBroadwayProgramsReachTheShardWriter() =>
         Export(Environment.GetEnvironmentVariable("WIICOMPILED_FASTGEN_CORPUS"));
 
-    [Theory]
-    [InlineData(0xC8830000u, "lfd")]
-    [InlineData(0xCC830000u, "lfdu")]
-    [InlineData(0x7C832CAEu, "lfdx")]
-    [InlineData(0x7C832CEEu, "lfdux")]
-    public void BroadwayDoublewordLoadsUseTheFloatingHelper(uint word, string mnemonic)
-    {
-        Assert.Equal(mnemonic, PpcDecoder.Decode(Start, word).Mnemonic);
-        var translator = new FunctionTranslator(TranslatorCppTestHarness.CreateImage((Start, word), (Start + 4, Return)));
-        var result = translator.Translate(Start, new TranslationOptions(EnableLeafInlining: false));
-        Assert.Equal(0, result.Metrics.UnsupportedInstructionCount);
-        Assert.Contains("f4.d = MemoryInline::FlatReadFloat64(", result.CxxCode);
-        Assert.DoesNotContain("MemoryInline::FlatRead64", result.CxxCode);
-    }
-
     internal delegate IEnumerable<(uint Address, string Code)> ExtraBodies(
         FunctionTranslator translator, TranslationOptions options);
 

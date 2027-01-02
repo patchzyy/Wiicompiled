@@ -406,7 +406,8 @@ Handoff OpenSteamUrl(const std::string& url, bool bounded) {
             if (Clock::now() >= deadline) {
                 try {
                     std::thread([child] { waitpid(child, nullptr, 0); }).detach();
-                } catch (...) {
+                } catch (const std::exception& e) {
+                    RT_LOG(RT_TAG_RUNTIME) << "Steam Input: could not wait for the helper: " << e.what() << std::endl;
                 }
                 return Handoff::Unconfirmed;
             }
@@ -595,7 +596,8 @@ void Release() noexcept {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
         }
-    } catch (...) {
+    } catch (const std::exception& e) {
+        RT_LOG(RT_TAG_RUNTIME) << "Steam Input: could not release the controller layout: " << e.what() << std::endl;
     }
     state->released.store(true);
 }

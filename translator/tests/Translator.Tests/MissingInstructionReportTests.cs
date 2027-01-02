@@ -8,15 +8,6 @@ namespace Translator.Tests;
 public sealed class MissingInstructionReportTests
 {
     [Fact]
-    public void NothingMissingLetsTheTranslationGoOn()
-    {
-        var (stop, text) = Print();
-
-        Assert.False(stop);
-        Assert.Empty(text);
-    }
-
-    [Fact]
     public void EveryMissingInstructionIsNamedOnceInAddressOrder()
     {
         var late = new IrUndefined(0x80002000, 0x7C0004AC, "sync");

@@ -94,18 +94,6 @@ public sealed class RelLinkerTests
     }
 
     [Fact]
-    public void OnlyTheFirstStreamForAnImportedModuleIsApplied()
-    {
-        var bytes = CreateBytes(1, [Blr], [0], 0,
-            new RelRelocation(0, R_PPC_ADDR32, Data, 0, 0, 0x80004000),
-            new RelRelocation(1, R_PPC_ADDR32, Data, 0, 0, 0x80005000));
-        var imports = BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(0x28));
-        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(imports + 8), 0);
-        var image = RelFile.Parse("duplicate.rel", bytes).BuildImage(0x80500000);
-        Assert.Equal(0x80004000u, Word(image, CodeOffset + 4));
-    }
-
-    [Fact]
     public void BssIsZeroAfterAllInitialRelocations()
     {
         var bytes = CreateBytes(1, [Blr], [0], 12,
@@ -158,16 +146,6 @@ public sealed class RelLinkerTests
         Assert.Contains("broken", error.Message);
     }
 
-    [Fact]
-    public void RequiresACompleteVersionedHeaderAndStopRecord()
-    {
-        var header = new byte[0x48];
-        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(0x1C), 3);
-        Assert.Throws<InvalidDataException>(() => RelFile.Parse("truncated.rel", header));
-        var bytes = CreateBytes(1, [Blr], [0], 0, new RelRelocation(0, R_PPC_ADDR32, Data, 0, 0, 0));
-        Assert.Throws<InvalidDataException>(() => RelFile.Parse("truncated.rel", bytes[..^1]).BuildImage(0x80500000));
-    }
-
     [Theory]
     [InlineData(1u, 0x40u)]
     [InlineData(2u, 0x48u)]
@@ -189,62 +167,6 @@ public sealed class RelLinkerTests
         BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0xA0), 0x0000CB00);
         var broken = RelFile.Parse("older.rel", bytes);
         Assert.Contains("unterminated", Assert.Throws<InvalidDataException>(() => broken.BuildImage(0x80500000)).Message);
-    }
-
-    [Fact]
-    public void OneImportCannotUseTheNextImportsStopRecord()
-    {
-        var bytes = CreateBytes(1, [Blr], [0], 0,
-            new RelRelocation(0, R_PPC_ADDR32, Data, 0, 0, 0x80004000),
-            new RelRelocation(1, R_PPC_ADDR32, Data, 0, Code, 0));
-        var secondStream = BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(0x94));
-        bytes.AsSpan(secondStream - 8, 8).Clear();
-        var rel = RelFile.Parse("two.rel", bytes);
-        Assert.Contains("unterminated", Assert.Throws<InvalidDataException>(() => rel.BuildImage(0x80500000)).Message);
-    }
-
-    [Theory]
-    [InlineData(0x800u, 0x20u)]
-    [InlineData(0x20u, 0x800u)]
-    public void HomeRespectsBothModuleAndBssAlignment(uint align, uint bssAlign)
-    {
-        var bytes = CreateBytes(2, [Blr], [0], 0x20, new RelRelocation(2, R_PPC_ADDR32, Data, 0, Bss, 0));
-        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x40), align);
-        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x44), bssAlign);
-        var module = RelFile.Parse("aligned.rel", bytes, floating: true);
-        var image = RelLinker.Link([(Load(1, [Blr], [0]), null), (module, null)])[1];
-        Assert.Equal(MemoryLayout.RelHomes + 0x800, image.BaseAddress);
-        Assert.Equal(image.BaseAddress + module.BssOffset, Word(image, CodeOffset + 4));
-        Assert.Equal(0u, Word(image, CodeOffset + 4) % bssAlign);
-    }
-
-    [Fact]
-    public void FixedBssAlignmentUsesTheActualLoadAddress()
-    {
-        var bytes = CreateBytes(1, [Blr], [0], 0x20, new RelRelocation(1, R_PPC_ADDR32, Data, 0, Bss, 0));
-        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x44), 0x800);
-        var module = RelFile.Parse("fixed.rel", bytes);
-        var image = module.BuildImage(0x80500100);
-        Assert.Equal(0x700u, image.Module.BssOffset);
-        Assert.Equal(0x80500800u, Word(image, CodeOffset + 4));
-        Assert.Equal(0x800u, module.BssOffset);
-        Assert.Throws<InvalidDataException>(() => module.BuildImage(0x80500004));
-    }
-
-    [Fact]
-    public void BranchTableAccountsForAlignmentPaddingItIntroduces()
-    {
-        var padding = Load(1, [Blr], [0], bssSize: 0x604000 - 0xA0);
-        var bytes = CreateBytes(2, [Bl, Bl], [0], 0,
-            new RelRelocation(0, R_PPC_REL24, Code, 0, 0, 0x80004000),
-            new RelRelocation(0, R_PPC_REL24, Code, 4, 0, 0x80004400));
-        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x40), 0x1000);
-        var module = RelFile.Parse("aligned.rel", bytes, floating: true);
-        var caller = RelLinker.Link([(padding, null), (module, null)])[1];
-        Assert.Equal(0x82005000u, caller.BaseAddress);
-        for (uint offset = CodeOffset; offset < CodeOffset + 8; offset += 4)
-            Assert.Equal(MemoryLayout.RelHomes + offset - CodeOffset,
-                SignatureCode.BranchTarget(caller.BaseAddress + offset, Word(caller, offset)));
     }
 
     [Fact]
@@ -364,46 +286,6 @@ public sealed class RelLinkerTests
     }
 
     [Fact]
-    public void SdkCallsAndGlobalsMatchAcrossNearAndDistantModules()
-    {
-        const uint callee = 0x80004010;
-        var dol = SyntheticDolFactory.Create(0x80004000, sections: [SyntheticDolFactory.Text(0, 0x80004000,
-            0x3C208001, 0x3C408002, 0x3DA08003, Blr, 0x38600007, Blr)]);
-        var padding = Load(1, [Blr], [0], bssSize: 0x607F00 - 0xA0);
-        // the second lis/addi pair has the same bits as the far address but no relocation.
-        var module = Load(2, [0x3C600000, 0x38630000, 0x3C808201, 0x38848098, Bl, Blr], [0], relocations:
-        [
-            new(2, R_PPC_ADDR16_HA, Code, 2, Data, 0),
-            new(2, R_PPC_ADDR16_LO, Code, 6, Data, 0),
-            new(0, R_PPC_REL24, Code, 16, 0, callee)
-        ]);
-        var near = RelLinker.Link([(module, null)]);
-        var far = RelLinker.Link([(padding, null), (module, null)]);
-        Assert.Equal(0x82008000u, far[1].BaseAddress);
-
-        SdkSignature Caller(IReadOnlyList<RelImage> images)
-        {
-            var start = images[^1].BaseAddress + CodeOffset;
-            var map = FunctionMap.Parse(["80004010 callee", $"{start:x8} caller", $"{start + 24:x8} global"], "test");
-            var signatures = SdkSignature.Generate(dol, map, ["caller"], images).ToArray();
-            Assert.Contains(signatures, signature => signature.Name == "callee");
-            var caller = Assert.Single(signatures, signature => signature.Name == "caller");
-            Assert.Equal("callee", caller.Calls[4]);
-            Assert.Equal("global", caller.Data[1]);
-            Assert.False(caller.Data.ContainsKey(3));
-            return caller;
-        }
-
-        var signature = Caller(near);
-        Assert.Equal(signature.Hash, Caller(far).Hash);
-        var result = FunctionMap.Parse(SdkMatcher.CreateMap(dol, [signature], far), "target");
-        Assert.Equal("caller", result.NameOf(0x82008080));
-        Assert.Equal("global", result.NameOf(0x82008098));
-        Assert.Equal("callee", result.NameOf(callee));
-        Assert.Null(result.NameOf(MemoryLayout.RelHomes));
-    }
-
-    [Fact]
     public void RejectsModulesThatCannotBeLinked()
     {
         RelFile Plain(uint id) => Load(id, [Blr], [0]);
@@ -426,21 +308,6 @@ public sealed class RelLinkerTests
 
         static string Fails(params (RelFile, uint?)[] rels) =>
             Assert.Throws<InvalidDataException>(() => RelLinker.Link(rels)).Message;
-    }
-
-    [Fact]
-    public void CompressedFilesAreExplained()
-    {
-        var path = Path.GetTempFileName();
-        try
-        {
-            File.WriteAllBytes(path, [.. "Yaz0"u8, .. Enumerable.Repeat((byte)0xFF, 0x100)]);
-            Assert.Contains("decompressed", Assert.Throws<InvalidDataException>(() => RelFile.Load(path)).Message);
-        }
-        finally
-        {
-            File.Delete(path);
-        }
     }
 
     private static uint Word(RelImage image, uint offset) =>

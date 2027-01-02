@@ -1,6 +1,6 @@
 #include "hle_stubs.h"
-#include "isa/big_endian.h"
-#include "memory_slow_test_support.h"
+#include "guest_memory_stubs.h"
+#include "test_check.h"
 
 #include <array>
 #include <cstdlib>
@@ -32,11 +32,6 @@ bool completed = false;
 bool failGxCallback = false;
 bool hasDefaultPower = true;
 bool hasInsertAlarm = true;
-
-void Require(bool condition, const char* message)
-{
-    if (!condition) throw std::runtime_error(message);
-}
 
 uint32_t TestSymbol(std::string_view name)
 {
@@ -87,8 +82,6 @@ uint32_t TestSymbol(std::string_view name)
 #include "../src/hle/os/os_sleep.cpp"
 #include "../src/hle/os/os_time.cpp"
 
-Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::string_view reason)
-    : std::runtime_error(std::string(reason)), address_(address), length_(length), reason_(reason) {}
 bool Memory::Contains(uint32_t address, size_t length)
 {
     address &= ~0x40000000u;
@@ -102,17 +95,7 @@ uint8_t* Memory::GetPointer(uint32_t address, size_t length)
 }
 uint32_t resetCode = 0;
 uint32_t ProgramResetCode() { return resetCode; }
-uint8_t MemoryInline::Read8Slow(uint32_t address) { return *Memory::GetPointer(address, 1); }
-uint16_t MemoryInline::Read16Slow(uint32_t address) { return BigEndian::Read16(Memory::GetPointer(address, 2)); }
-uint32_t MemoryInline::Read32Slow(uint32_t address) { return BigEndian::Read32(Memory::GetPointer(address, 4)); }
-uint64_t MemoryInline::Read64Slow(uint32_t address)
-{
-    return (uint64_t(Read32Slow(address)) << 32) | Read32Slow(address + 4);
-}
-void MemoryInline::Write16Slow(uint32_t address, uint16_t value) { BigEndian::Write16(Memory::GetPointer(address, 2), value); }
-void MemoryInline::Write32Slow(uint32_t address, uint32_t value) { BigEndian::Write32(Memory::GetPointer(address, 4), value); }
 void MemoryInline::OpenHeldPages(uint32_t, size_t, bool) {}
-void MemoryInline::Write64Slow(uint32_t address, uint64_t value) { BigEndian::Write64(Memory::GetPointer(address, 8), value); }
 
 extern "C" uint64_t PPC_ReadTimeBase() { return ticks; }
 extern "C" void GxNotifyGuestCacheOp(uint32_t address, uint32_t size, bool invalidate)

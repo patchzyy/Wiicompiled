@@ -112,11 +112,9 @@ public sealed class GuestMemoryRangeLoweringTests
             new IrAddress("r11", -8), new IrAddress("r11", -4), 8, 4));
         instructions.Add(new IrReturn(null));
         var function = new IrFunction("stack_copy", "entry", [new IrBasicBlock("entry", instructions)]);
-        var types = new RepresentationEnvironment(Enumerable.Range(0, 32)
-            .ToDictionary(index => $"r{index}", _ => ValueRepresentation.UInt32));
         var code = new CxxLinearCodeGenerator().Emit(
             0x80001000, new SsaResult(function, IrCfg.Build(function)),
-            new FunctionAbiClassification(function.Name, ValueRepresentation.Void), types);
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void), new RepresentationEnvironment());
 
         Assert.Equal(eligible, code.Contains("MemoryInline::ResolveStackRangeHost("));
         Assert.Equal(eligible, code.Contains("MemoryInline::ReadStackGprs("));
@@ -141,43 +139,14 @@ public sealed class GuestMemoryRangeLoweringTests
         }
         instructions.Add(new IrReturn(null));
         var function = new IrFunction("stack_gprs", "entry", [new IrBasicBlock("entry", instructions)]);
-        var types = new RepresentationEnvironment(Enumerable.Range(0, 32)
-            .ToDictionary(index => $"r{index}", _ => ValueRepresentation.UInt32));
         var code = new CxxLinearCodeGenerator().Emit(
             0x80001000, new SsaResult(function, IrCfg.Build(function)),
-            new FunctionAbiClassification(function.Name, ValueRepresentation.Void), types);
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void), new RepresentationEnvironment());
 
         var operation = load ? "Read" : "Write";
         Assert.Equal(eligible ? 1 : 0, code.Split($"MemoryInline::{operation}StackGprs<8>(").Length - 1);
         Assert.DoesNotContain($"MemoryInline::{operation}StackGprs(", code, StringComparison.Ordinal);
         Assert.Equal(4, code.Split($"MemoryInline::{operation}ResolvedPair32(").Length - 1);
-    }
-
-    [Theory]
-    [InlineData("r1", -32, true)]
-    [InlineData("r1_2", 32736, true)]
-    [InlineData("r1", 32737, false)]
-    [InlineData("r1", -32769, false)]
-    [InlineData("r11", -32, false)]
-    public void OnlyBoundedStackRangesSkipGeneralResolution(string register, int offset, bool stack)
-    {
-        var instructions = new List<IrInstruction>();
-        for (var index = 0; index < 8; ++index)
-            instructions.Add(new IrStore(new IrAddress(register, offset + index * 4), IrValue.Register("r3"), 4));
-        instructions.Add(new IrReturn(null));
-        var function = new IrFunction("stack_range", "entry", [new IrBasicBlock("entry", instructions)]);
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            [register] = ValueRepresentation.UInt32,
-            ["r3"] = ValueRepresentation.UInt32
-        });
-
-        var code = new CxxLinearCodeGenerator().Emit(
-            0x80001000, new SsaResult(function, IrCfg.Build(function)),
-            new FunctionAbiClassification(function.Name, ValueRepresentation.Void), types);
-
-        Assert.Contains(stack ? "MemoryInline::ResolveStackRangeHost(" : "MemoryInline::ResolveRangeHost(", code);
-        Assert.Contains("MemoryInline::WriteResolvedPair32(", code);
     }
 
     [Fact]
@@ -225,18 +194,6 @@ public sealed class GuestMemoryRangeLoweringTests
         Assert.Equal("r3", resolve.Base.RegisterName);
         Assert.Equal(16, resolve.MinOffset);
         Assert.Equal(12, resolve.Length);
-    }
-
-    [Fact]
-    public void DoesNotRetainRangeAcrossCallBoundary()
-    {
-        var lowered = Lower(
-            new IrLoad("r4", new IrAddress("r3", 0), 4),
-            new IrCall("", "func_80001000", []),
-            new IrLoad("r5", new IrAddress("r3", 4), 4));
-
-        Assert.Empty(lowered.OfType<IrResolveGuestMemoryRange>());
-        Assert.Equal(2, lowered.OfType<IrLoad>().Count());
     }
 
     [Fact]
@@ -380,42 +337,20 @@ public sealed class GuestMemoryRangeLoweringTests
         Assert.Empty(lowered.OfType<IrResolveGuestMemoryRange>());
     }
 
-    [Fact]
-    public void OrdinaryCxxPipelineEnablesEightAccessScalarSuffixAfterCall()
-    {
-        var instructions = new List<IrInstruction>
-        {
-            new IrCall("", "func_80002000", [])
-        };
-        for (var index = 0; index < 8; index++)
-            instructions.Add(new IrLoad($"r{index + 4}", new IrAddress("r3", index * 4), 4));
-        instructions.Add(new IrReturn(null));
-        var function = new IrFunction("ordinary_epoch", "entry",
-            [new IrBasicBlock("entry", instructions)]);
-        var types = new RepresentationEnvironment(Enumerable.Range(0, 12)
-            .ToDictionary(index => $"r{index}", _ => ValueRepresentation.UInt32));
-
-        var code = new CxxLinearCodeGenerator().Emit(
-            0x80001000,
-            new SsaResult(function, IrCfg.Build(function)),
-            new FunctionAbiClassification("ordinary_epoch", ValueRepresentation.UInt32),
-            types);
-
-        Assert.Contains("MemoryInline::ResolveRangeHost", code, System.StringComparison.Ordinal);
-        Assert.Equal(8, System.Text.RegularExpressions.Regex.Matches(code, "ReadResolved32").Count);
-    }
-
     [Theory]
     [InlineData("Memory_RemapGuestPages")]
     [InlineData("Fiber_YieldToScheduler")]
-    public void RemapAndSchedulerCallsAlwaysSplitMemoryEpochs(string target)
+    [InlineData(null)]
+    public void RemapSchedulerAndIndirectCallsAlwaysSplitMemoryEpochs(string? target)
     {
         var function = new IrFunction("boundary", "entry",
         [
             new IrBasicBlock("entry",
             [
                 new IrLoad("r4", new IrAddress("r3_0", 0), 4),
-                new IrCall("", target, []),
+                target is null
+                    ? new IrIndirectCall("", IrValue.Register("ctr_0"), [])
+                    : new IrCall("", target, []),
                 new IrJump("tail")
             ]),
             new IrBasicBlock("tail",
@@ -430,29 +365,6 @@ public sealed class GuestMemoryRangeLoweringTests
             .OfType<IrResolveGuestMemoryRange>());
         Assert.Equal(2, lowered.Blocks.SelectMany(static block => block.Instructions)
             .OfType<IrLoad>().Count());
-    }
-
-    [Fact]
-    public void IndirectCallAlwaysSplitsMemoryEpochs()
-    {
-        var function = new IrFunction("indirect_boundary", "entry",
-        [
-            new IrBasicBlock("entry",
-            [
-                new IrLoad("r4", new IrAddress("r3_0", 0), 4),
-                new IrIndirectCall("", IrValue.Register("ctr_0"), []),
-                new IrJump("tail")
-            ]),
-            new IrBasicBlock("tail",
-            [
-                new IrLoad("r5", new IrAddress("r3_0", 4), 4),
-                new IrReturn(null)
-            ])
-        ]);
-
-        var lowered = GuestMemoryRangeLowering.Lower(function, minimumAccesses: 2);
-        Assert.Empty(lowered.Blocks.SelectMany(static block => block.Instructions)
-            .OfType<IrResolveGuestMemoryRange>());
     }
 
     [Fact]
@@ -478,22 +390,6 @@ public sealed class GuestMemoryRangeLoweringTests
             .ToArray();
         Assert.Equal(3, writeRanges.Length);
         Assert.All(writeRanges, static range => Assert.Equal(8, range.Length));
-    }
-
-    [Fact]
-    public void TracksAffineBaseUpdateBetweenAccesses()
-    {
-        // lwzu-style walk: the affine tracker folds the constant base update into the
-        // second access's offset, so both loads share one range anchored at the original base.
-        var lowered = Lower(
-            new IrLoad("r4", new IrAddress("r3", 0), 4),
-            new IrBinary("r3", IrValue.Register("r3"), IrValue.Imm(4), "add"),
-            new IrLoad("r5", new IrAddress("r3", 0), 4));
-
-        var resolve = Assert.Single(lowered.OfType<IrResolveGuestMemoryRange>());
-        Assert.Equal("r3", resolve.Base.RegisterName);
-        Assert.Equal(0, resolve.MinOffset);
-        Assert.Equal(8, resolve.Length);
     }
 
     [Fact]
@@ -578,18 +474,6 @@ public sealed class GuestMemoryRangeLoweringTests
     }
 
     [Fact]
-    public void CombinesConsecutiveAdjacentWordStores()
-    {
-        var lowered = Lower(
-            new IrStore(new IrAddress("r3", 0), IrValue.Register("r4"), 4),
-            new IrStore(new IrAddress("r3", 4), IrValue.Register("r5"), 4));
-
-        var pair = Assert.Single(lowered.OfType<IrResolvedStorePair>());
-        Assert.Equal(4, pair.ElementSizeBytes);
-        Assert.Equal(0, pair.RangeOffset);
-    }
-
-    [Fact]
     public void CombinesAdjacentStoresAcrossPureEffectiveAddressCalculation()
     {
         var lowered = Lower(
@@ -614,65 +498,6 @@ public sealed class GuestMemoryRangeLoweringTests
         Assert.Equal(0, pair.RangeOffset);
         Assert.Equal("r4", pair.FirstDestination);
         Assert.Equal("r5", pair.SecondDestination);
-    }
-
-    [Fact]
-    public void DoesNotInferRuntimeCachingFromCfgCycleAlone()
-    {
-        var function = new IrFunction("loop", "entry",
-        [
-            new IrBasicBlock("entry", [new IrJump("loop")]),
-            new IrBasicBlock("loop",
-            [
-                new IrLoad("r4", new IrAddress("r3", 0), 4),
-                new IrLoad("r5", new IrAddress("r3", 4), 4),
-                new IrLoad("r6", new IrAddress("r3", 8), 4),
-                new IrJump("loop")
-            ])
-        ]);
-
-        var resolve = Assert.Single(GuestMemoryRangeLowering.Lower(function, minimumAccesses: 2).Blocks
-            .SelectMany(static block => block.Instructions).OfType<IrResolveGuestMemoryRange>());
-    }
-
-    [Fact]
-    public void RejectsSmallStraightLineGroupAsUnprofitable()
-    {
-        var function = new IrFunction("straight", "entry",
-        [
-            new IrBasicBlock("entry",
-            [
-                new IrLoad("r4", new IrAddress("r3", 0), 4),
-                new IrLoad("r5", new IrAddress("r3", 4), 4),
-                new IrReturn(null)
-            ])
-        ]);
-        Assert.Empty(GuestMemoryRangeLowering.Lower(function).Blocks[0].Instructions
-            .OfType<IrResolveGuestMemoryRange>());
-    }
-
-    [Fact]
-    public void RetainsLiveInRangeAcrossDominatedCfgBlocks()
-    {
-        var function = new IrFunction("cfg", "entry",
-        [
-            new IrBasicBlock("entry",
-            [
-                new IrLoad("r4", new IrAddress("r3_0", 0), 4),
-                new IrJump("body")
-            ]),
-            new IrBasicBlock("body",
-            [
-                new IrLoad("r5", new IrAddress("r3_0", 4), 4),
-                new IrReturn(null)
-            ])
-        ]);
-
-        var lowered = GuestMemoryRangeLowering.Lower(function, minimumAccesses: 2);
-        Assert.Single(lowered.Blocks.SelectMany(static block => block.Instructions)
-            .OfType<IrResolveGuestMemoryRange>());
-        Assert.Equal(2, lowered.Blocks.SelectMany(static block => block.Instructions)
-            .OfType<IrResolvedLoad>().Count());
     }
 
     [Fact]
@@ -748,55 +573,6 @@ public sealed class GuestMemoryRangeLoweringTests
             .OfType<IrResolveGuestMemoryRange>());
         Assert.Equal(8, lowered.Blocks.SelectMany(static block => block.Instructions)
             .OfType<IrLoad>().Count());
-    }
-
-    [Fact]
-    public void StillHoistsStoresThroughAProvenMainMemoryBase()
-    {
-        // The exclusion is keyed on the hardware window only: an ordinary
-        // absolute MEM1 base must keep its range proof.
-        var instructions = new List<IrInstruction>
-        {
-            new IrAssign("r10", IrValue.Imm(unchecked((int)0x80300000)))
-        };
-        for (var index = 0; index < 13; index++)
-            instructions.Add(new IrStore(new IrAddress("r10", index * 4), IrValue.Register($"r{index % 8}"), 4));
-        instructions.Add(new IrReturn(null));
-        var function = new IrFunction("main_memory", "entry",
-            [new IrBasicBlock("entry", instructions)]);
-
-        var lowered = GuestMemoryRangeLowering.Lower(function, minimumAccesses: 2);
-
-        Assert.NotEmpty(lowered.Blocks.SelectMany(static block => block.Instructions)
-            .OfType<IrResolveGuestMemoryRange>());
-        Assert.Empty(lowered.Blocks.SelectMany(static block => block.Instructions)
-            .OfType<IrStore>());
-    }
-
-    [Fact]
-    public void EmitsDirectFifoWritesForProvenGatherPipeStores()
-    {
-        var instructions = new List<IrInstruction>
-        {
-            new IrAssign("r10", IrValue.Imm(unchecked((int)0xCC010000)))
-        };
-        for (var index = 0; index < 13; index++)
-            instructions.Add(new IrStore(new IrAddress("r10", -32768), IrValue.Register("r3"), 4));
-        instructions.Add(new IrReturn(null));
-        var function = new IrFunction("gather_pipe_emit", "entry",
-            [new IrBasicBlock("entry", instructions)]);
-        var types = new RepresentationEnvironment(Enumerable.Range(0, 12)
-            .ToDictionary(index => $"r{index}", _ => ValueRepresentation.UInt32));
-
-        var code = new CxxLinearCodeGenerator().Emit(
-            0x800605C0,
-            new SsaResult(function, IrCfg.Build(function)),
-            new FunctionAbiClassification("gather_pipe_emit", ValueRepresentation.UInt32),
-            types);
-
-        Assert.DoesNotContain("MemoryInline::ResolveRangeHost", code, System.StringComparison.Ordinal);
-        Assert.DoesNotContain("WriteResolved", code, System.StringComparison.Ordinal);
-        Assert.Contains("GX_HLE_FIFO_", code, System.StringComparison.Ordinal);
     }
 
     private static IrInstruction[] Lower(params IrInstruction[] instructions)

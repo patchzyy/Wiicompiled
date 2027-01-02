@@ -1,6 +1,7 @@
 #include "hle/guest_printf.h"
 #include "isa/big_endian.h"
-#include "memory_slow_test_support.h"
+#include "guest_memory_stubs.h"
+#include "test_check.h"
 
 #include <array>
 #include <iostream>
@@ -11,21 +12,16 @@ namespace {
 constexpr uint32_t base = 0x80004000;
 std::array<uint8_t, 1024> memory;
 
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
-
 void Check(const std::string& format, const std::string& expected,
            const std::vector<uint32_t>& words = {}, const std::vector<uint64_t>& pairs = {},
-           const std::vector<double>& floats = {}) {
+           const std::vector<double>& floats = {}, int line = __builtin_LINE()) {
     size_t word = 0, pair = 0, fp = 0, count = 0;
     const auto text = RuntimeHle::FormatGuestPrintf(
         format, count, [&] { return words.at(word++); }, [&] { return pairs.at(pair++); },
         [&] { return floats.at(fp++); }, {});
-    if (text != expected || count != expected.size())
-        throw std::runtime_error("incorrect output or count for " + format);
+    Require(text == expected && count == expected.size(), "incorrect output or count for " + format, __FILE__, line);
     Require(word == words.size() && pair == pairs.size() && fp == floats.size(),
-            "wrong number of guest arguments consumed");
+            "wrong number of guest arguments consumed by " + format, __FILE__, line);
 }
 
 void TestCountStores() {
@@ -59,20 +55,12 @@ void TestStrings() {
 }
 } // namespace
 
-Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::string_view reason)
-    : std::runtime_error(std::string(reason)), address_(address), length_(length) {}
-
 uint8_t* Memory::GetPointer(uint32_t address, size_t length) {
     const uint32_t offset = address - base;
     if (offset > memory.size() || length > memory.size() - offset)
         throw AccessViolation(address, length, "unexpected guest address");
     return memory.data() + offset;
 }
-
-uint16_t MemoryInline::Read16Slow(uint32_t addr) { return BigEndian::Read16(Memory::GetPointer(addr, 2)); }
-uint32_t MemoryInline::Read32Slow(uint32_t addr) { return BigEndian::Read32(Memory::GetPointer(addr, 4)); }
-void MemoryInline::Write16Slow(uint32_t addr, uint16_t value) { BigEndian::Write16(Memory::GetPointer(addr, 2), value); }
-void MemoryInline::Write32Slow(uint32_t addr, uint32_t value) { BigEndian::Write32(Memory::GetPointer(addr, 4), value); }
 
 int main() {
     try {

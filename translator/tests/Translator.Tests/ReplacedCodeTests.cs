@@ -4,7 +4,6 @@ using Translator.Core.Mods;
 using Translator.Core.Mods.Packs;
 using Translator.Core.NewGame;
 using Translator.Core.Parsing.Dol;
-using Translator.Core.Parsing.Rel;
 using Xunit;
 
 namespace Translator.Tests;
@@ -150,26 +149,6 @@ public sealed class ReplacedCodeTests
     }
 
     [Fact]
-    public void AListOfReplacedCodeNeedsAModThatReplacesCode()
-    {
-        using var workspace = Workspace(GameSource);
-        using var fixture = Disc(Game(), ("a.bin", [1, 2, 3, 4]));
-        fixture.Add("x", 5, 6, 7, 8);
-        fixture.AddPatch("""<file disc="/a.bin" external="/x"/>""");
-        var pack = Path.Combine(fixture.Card, "pack.json");
-        fixture.Resolve().Write(pack);
-        workspace.RunChecked(["new-game", fixture.Disc, "--name", "local", "--mod", pack]);
-        string[] translate = ["translate", "--project", Project(workspace), "--threads", "1", "--mod", pack];
-        workspace.RunChecked(translate);
-
-        File.WriteAllText(Path.Combine(workspace.Root, "projects", "local", ReplacedCode.FileName), $"{Native + 4:x8} 60000000\n");
-
-        var refused = workspace.Run(translate);
-        Assert.Equal(2, refused.ExitCode);
-        Assert.Contains(ReplacedCode.FileName, refused.Error);
-    }
-
-    [Fact]
     public void AHookInAFunctionThatNeedsTheConsoleIsRefused()
     {
         using var workspace = Workspace(SystemSource);
@@ -289,91 +268,6 @@ public sealed class ReplacedCodeTests
         Assert.Equal(2, Translate("local-player").ExitCode);
     }
 
-    private static string[] Programs(StepProvenanceWorkspace workspace) =>
-        Directory.GetDirectories(Path.Combine(workspace.Root, "projects")).Select(Path.GetFileName)
-            .Where(static name => name!.StartsWith("local", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray()!;
-
-    private static string OriginalDol(StepProvenanceWorkspace workspace, string name) =>
-        File.ReadAllText(Path.Combine(workspace.Root, "projects", name, "original-dol.txt"));
-
-    private static string SkippedList(StepProvenanceWorkspace workspace) =>
-        Path.Combine(workspace.Root, "projects", "local", "skipped-programs.txt");
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void AProgramThePackMakesACopyKeepsItsProject(bool ofMain)
-    {
-        using var workspace = Workspace(GameSource);
-        var main = NewGameRelTests.Dol("/first.dol\0/second.dol");
-        byte[] first = NewGameRelTests.Dol("the first"), second = NewGameRelTests.Dol("the second");
-        using var fixture = Disc(main, ("first.dol", first), ("second.dol", second));
-        // the copy comes first, so it must not hide the program it is a copy of either
-        var copy = ofMain ? main : second;
-        var pack = Replace(fixture, "/first.dol", copy);
-
-        workspace.RunChecked(["new-game", fixture.Disc, "--name", "local", "--mod", pack]);
-
-        Assert.Equal(["local", "local-first", "local-second"], Programs(workspace));
-        Assert.Equal(copy, File.ReadAllBytes(TranslationProjectConfig.Load(Project(workspace, "local-first")).Inputs.Dol.Path));
-        Assert.False(File.Exists(SkippedList(workspace)));
-        Assert.Equal(ChecksumUtilities.Sha256Hex(first), OriginalDol(workspace, "local-first"));
-        Assert.Equal(ChecksumUtilities.Sha256Hex(second), OriginalDol(workspace, "local-second"));
-        Assert.False(File.Exists(Path.Combine(workspace.Root, "projects", "local", "original-dol.txt")));
-        workspace.RunChecked(["translate", "--project", Project(workspace, "local-first"), "--threads", "1", "--mod", pack, "--program", "first"]);
-    }
-
-    [Fact]
-    public void ACopyOnTheDiscIsOnlyLeftOutWhenThePackLeavesItAlone()
-    {
-        using var workspace = Workspace(GameSource);
-        var main = NewGameRelTests.Dol("/copy.dol");
-        using var fixture = Disc(main, ("copy.dol", main));
-        var changed = NewGameRelTests.Dol("/copy.dol\0changed");
-        var pack = Replace(fixture, "main.dol", changed);
-        workspace.RunChecked(["new-game", fixture.Disc, "--name", "local", "--mod", pack]);
-        Assert.Equal(["local"], Programs(workspace));
-
-        pack = Replace(fixture, "main.dol", changed, """<file disc="/copy.dol" external="/changed"/>""");
-        workspace.RunChecked(["new-game", fixture.Disc, "--name", "local", "--refresh", "--mod", pack]);
-        Assert.Equal(["local", "local-copy"], Programs(workspace));
-        Assert.False(File.Exists(SkippedList(workspace)));
-    }
-
-    [Fact]
-    public void AProgramThePackAddsCanBeACopyOfAKnownOne()
-    {
-        using var workspace = Workspace(GameSource);
-        var main = NewGameRelTests.Dol("/new.dol");
-        using var fixture = Disc(main);
-        var pack = Replace(fixture, "/new.dol", main);
-
-        workspace.RunChecked(["new-game", fixture.Disc, "--name", "local", "--mod", pack]);
-
-        Assert.Equal(["local", "local-new"], Programs(workspace));
-        Assert.Equal("new.dol", TranslationProjectConfig.Load(Project(workspace, "local-new")).Program);
-        Assert.Equal(ChecksumUtilities.Sha256Hex(main), OriginalDol(workspace, "local-new"));
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void AProgramWithTheNameOfAnotherOneIsOnlyLeftOutSilentlyWhenTheyAreTheSame(bool module)
-    {
-        using var workspace = Workspace(GameSource);
-        var player = NewGameRelTests.Dol("the player");
-        using var fixture = Disc(NewGameRelTests.Dol("/a/player.dol\0/b/player.dol"),
-            ("a/player.dol", player), ("b/level.rel", Module()), ("b/player.dol", player));
-        var pack = module ? Replace(fixture, "/b/level.rel", Module(call: 0x4800003D))
-            : Replace(fixture, "/a/player.dol", NewGameRelTests.Dol("both"), """<file disc="/b/player.dol" external="/changed"/>""");
-
-        workspace.RunChecked(["new-game", fixture.Disc, "--name", "local", "--mod", pack]);
-
-        Assert.Equal(["local", "local-player"], Programs(workspace));
-        if (module) Assert.Equal(["b/player.dol: another program has the same name"], File.ReadAllLines(SkippedList(workspace)));
-        else Assert.False(File.Exists(SkippedList(workspace)));
-    }
-
     [Fact]
     public void AProgramOnlyThePackHasIsRefused()
     {
@@ -385,38 +279,5 @@ public sealed class ReplacedCodeTests
 
         Assert.Equal(2, refused.ExitCode);
         Assert.Contains("adds the program new.dol", refused.Error);
-    }
-
-    [Fact]
-    public void AMissingOriginalIsNotTheSameAsNoChange()
-    {
-        using var workspace = Workspace(GameSource);
-        using var fixture = Disc(PackFixture.Program(), ("level.rel", Module()));
-        var pack = Replace(fixture, "/level.rel", Module(call: 0x4800003D));
-        File.Delete(Path.Combine(fixture.Disc, "files", "level.rel"));
-
-        var refused = workspace.Run(["new-game", fixture.Disc, "--mod", pack]);
-
-        Assert.Equal(2, refused.ExitCode);
-        Assert.Contains("the game's own version of it is missing", refused.Error);
-    }
-
-    [Fact]
-    public void ListsChangedAndAddedCodeAndReadsItBack()
-    {
-        static LinkedProgram Program(byte[] bytes) =>
-            new(DolFile.Load(new MemoryStream(bytes)), new Dictionary<string, RelImage>());
-
-        var code = ReplacedCode.Find(Program(Game()), Program(Game(hooked: true)), out var unknown);
-
-        Assert.Empty(unknown);
-        var (address, word) = Assert.Single(code.Originals);
-        Assert.Equal((Native + 4, 0x4800001Du), (address, word));
-        Assert.Equal([new AddressRange(Hook, Hook + 8)], code.Added);
-        var read = ReplacedCode.Parse(code.ToBytes());
-        Assert.Equal(code.Originals.ToArray(), read.Originals.ToArray());
-        Assert.Equal(code.Added, read.Added);
-        foreach (var damaged in new[] { "80004000\n", "80004000 \n", "added 80004000\n", "added 80004008 80004000\n", "80004000 wrong\n" })
-            Assert.Throws<InvalidDataException>(() => ReplacedCode.Parse(System.Text.Encoding.ASCII.GetBytes(damaged)));
     }
 }

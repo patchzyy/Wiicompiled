@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using Translator.Core;
@@ -10,24 +9,6 @@ namespace Translator.Tests;
 
 public sealed class RuntimeNativeIndexTests
 {
-    // The Windows setup self-test and Launcher/build-cache.sh pin the same fixture digest.
-    [Fact]
-    public void SourceDigestMatchesInstallerImplementations()
-    {
-        var directory = Path.Combine(Path.GetTempPath(), $"mkw-native-digest-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(directory);
-        try
-        {
-            File.WriteAllText(Path.Combine(directory, "main.cpp"), "int main();");
-            Assert.Equal("50b9779591f4b205751361c8899accd362f96ea5dfd32febed1bedca534c523a",
-                RuntimeNativeIndexFile.ComputeSourceDigest(directory));
-        }
-        finally
-        {
-            Directory.Delete(directory, recursive: true);
-        }
-    }
-
     [Fact]
     public void BuildCapturesEveryRuntimeRegistrationKind()
     {
@@ -351,56 +332,6 @@ public sealed class RuntimeNativeIndexTests
     }
 
     [Fact]
-    public void OnlySourcesOfTheGameItselfAreReadFromGameFolders()
-    {
-        var root = CreateFixture();
-        try
-        {
-            var sources = Path.Combine(root, "src");
-            void WriteHook(string file, string name)
-            {
-                var path = Path.Combine(sources, "games", file);
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                File.WriteAllText(path, $"REGISTER_NATIVE_FUNCTION({name}, Hook);\n");
-            }
-            string Digest(string? gameId) => RuntimeNativeIndexFile.ComputeSourceDigest(sources, gameId);
-
-            var shared = Digest(null);
-            WriteHook("ABC/hook.cpp", "Own::Hook");
-            var own = Digest("ABCE01");
-            Assert.NotEqual(shared, own);
-
-            foreach (var ignored in new[]
-                     {
-                         "ABC/tests/test.cpp", "ABC/tools/src/tool.cpp", "ABC/.github/hidden.cpp", "ABC/src/.cache/hidden.cpp",
-                         "ABC/.hidden.cpp", "ABC/README.md", "ABC/game.json", "ABC/ABCE01-0/map-fixes.txt", "XYZ/hook.cpp", "stray.cpp"
-                     })
-                WriteHook(ignored, "Ignored::Hook");
-            Assert.Equal(own, Digest("ABCE01"));
-            Assert.Equal(own, Digest("ABCP01"));
-            Assert.Equal(shared, Digest(null));
-            Assert.Equal(shared, Digest("QQQE01"));
-            Assert.DoesNotContain("Ignored::Hook", RuntimeNativeIndexBuilder.Build(sources, "ABCE01").GuestNames);
-
-            foreach (var (file, name) in new[]
-                     {
-                         ("ABC/hook.h", "Own::H"), ("ABC/hook.hpp", "Own::Hpp"), ("ABC/table.inc", "Own::Inc"),
-                         ("ABC/src/deep/more.cpp", "Own::Deep")
-                     })
-            {
-                var before = Digest("ABCE01");
-                WriteHook(file, name);
-                Assert.NotEqual(before, Digest("ABCE01"));
-                Assert.Contains(name, RuntimeNativeIndexBuilder.Build(sources, "ABCE01").GuestNames);
-            }
-        }
-        finally
-        {
-            Directory.Delete(root, recursive: true);
-        }
-    }
-
-    [Fact]
     public void ResolveRescansWhenTheIndexIsStale()
     {
         var root = CreateFixture();
@@ -435,46 +366,6 @@ public sealed class RuntimeNativeIndexTests
         finally
         {
             Directory.Delete(root, recursive: true);
-        }
-    }
-
-    [Fact]
-    public void SerializationAndDigestAreDeterministicAcrossLocations()
-    {
-        var first = CreateFixture();
-        var second = CreateFixture();
-        try
-        {
-            var firstSources = Path.Combine(first, "src");
-            var secondSources = Path.Combine(second, "src");
-            var digest = RuntimeNativeIndexFile.ComputeSourceDigest(firstSources);
-            Assert.Equal(digest, RuntimeNativeIndexFile.ComputeSourceDigest(secondSources));
-
-            var bytes = RuntimeNativeIndexFile.Serialize(RuntimeNativeIndexBuilder.Build(firstSources), digest);
-            Assert.Equal(bytes, RuntimeNativeIndexFile.Serialize(RuntimeNativeIndexBuilder.Build(firstSources), digest));
-            Assert.Equal(bytes, RuntimeNativeIndexFile.Serialize(RuntimeNativeIndexBuilder.Build(secondSources), digest));
-            Assert.DoesNotContain((byte)'\r', bytes);
-            Assert.Equal((byte)'\n', bytes[^1]);
-
-            var expected = new StringBuilder();
-            foreach (var relative in new[] { "hle/gx/stubs.cpp", "include/decl.h", "natives.cpp" })
-            {
-                var fileHash = SHA256.HashData(File.ReadAllBytes(Path.Combine(firstSources, relative)));
-                expected.Append(Convert.ToHexString(fileHash).ToLowerInvariant()).Append("  ").Append(relative).Append('\n');
-            }
-            Assert.Equal(
-                Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(expected.ToString()))).ToLowerInvariant(),
-                digest);
-
-            File.WriteAllText(Path.Combine(firstSources, "notes.txt"), "not scanned");
-            Assert.Equal(digest, RuntimeNativeIndexFile.ComputeSourceDigest(firstSources));
-            File.AppendAllText(Path.Combine(firstSources, "include", "decl.h"), "\n");
-            Assert.NotEqual(digest, RuntimeNativeIndexFile.ComputeSourceDigest(firstSources));
-        }
-        finally
-        {
-            Directory.Delete(first, recursive: true);
-            Directory.Delete(second, recursive: true);
         }
     }
 

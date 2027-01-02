@@ -1,16 +1,10 @@
 #include "wiimote_platform.h"
+#include "test_check.h"
 
 #include <windows.h>
 #include <bluetoothapis.h>
 
-#include <cstdio>
-#include <cstdlib>
 #include <cwchar>
-
-#define CHECK(cond) do { if (!(cond)) { \
-    std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
-    std::exit(EXIT_FAILURE); \
-} } while (0)
 
 namespace {
 struct Adapter {

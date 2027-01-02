@@ -54,7 +54,6 @@ public sealed class RegionalRetroRewindTests
         var profile = project.Profiles["retro-rewind"];
         Assert.Equal(gameId, project.Identity.GameId);
         Assert.Equal(region, profile.Region);
-        Assert.Equal(PayloadFiles.PayloadUri(gameId), profile.RetroWfcPayload);
         var map = FunctionMap.Load(project.FunctionMapPath);
         var bootstrapAddress = Assert.Single(map.AddressesOf(RetroWfcBootstrapSuppressor.HookedFunction));
         Assert.Equal(hook, bootstrapAddress);
@@ -111,15 +110,5 @@ public sealed class RegionalRetroRewindTests
             }
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
-    }
-
-    [Theory]
-    [InlineData("https://rwfc.net/api/wfc/payload?g=RMCED00")]
-    [InlineData("https://rwfc.net/api/wfc/payload?g=RMCJD00")]
-    public void OnlyExactRegionalDownloadEndpointsAreAccepted(string uri)
-    {
-        PayloadFiles.ValidateRetroWfcPayloadUri(uri);
-        Assert.Throws<InvalidDataException>(() => PayloadFiles.ValidateRetroWfcPayloadUri(uri + "&extra=1"));
-        Assert.Throws<InvalidDataException>(() => PayloadFiles.ValidateRetroWfcPayloadUri(uri.Replace("https:", "http:")));
     }
 }

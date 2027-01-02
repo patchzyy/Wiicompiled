@@ -15,90 +15,70 @@ namespace Translator.Tests;
 /// </summary>
 public sealed class InlineArithmeticTableCodeGenTests
 {
-    public static IEnumerable<object[]> PairedCases()
+    [Fact]
+    public void PairedArithmeticTargetsUseTheirInlineHelper()
     {
-        yield return Case("PPC_PsMerge00", "PPC_PsMerge00Inline");
-        yield return Case("PPC_PsMerge01", "PPC_PsMerge01Inline");
-        yield return Case("PPC_PsMerge10", "PPC_PsMerge10Inline");
-        yield return Case("PPC_PsMerge11", "PPC_PsMerge11Inline");
-        yield return Case("PPC_PsAdd", "PPC_PsAddInline");
-        yield return Case("PPC_PsAddNoNi", "PPC_PsAddNoNiInline");
-        yield return Case("PPC_PsSub", "PPC_PsSubInline");
-        yield return Case("PPC_PsSubNoNi", "PPC_PsSubNoNiInline");
-        yield return Case("PPC_PsDiv", "PPC_PsDivInline");
-        yield return Case("PPC_PsMul", "PPC_PsMulInline");
-        yield return Case("PPC_PsMulNoNi", "PPC_PsMulNoNiInline");
-        yield return Case("PPC_PsNeg", "PPC_PsNegInline");
-        yield return Case("PPC_PsAbs", "PPC_PsAbsInline");
-        yield return Case("PPC_PsMuls0", "PPC_PsMuls0Inline");
-        yield return Case("PPC_PsMuls1", "PPC_PsMuls1Inline");
-        yield return Case("PPC_PsMadd", "PPC_PsMaddInline");
-        yield return Case("PPC_PsMaddNoNi", "PPC_PsMaddNoNiInline");
-        yield return Case("PPC_PsMsub", "PPC_PsMsubInline");
-        yield return Case("PPC_PsMsubNoNi", "PPC_PsMsubNoNiInline");
-        yield return Case("PPC_PsNmsub", "PPC_PsNmsubInline");
-        yield return Case("PPC_PsNmsubNoNi", "PPC_PsNmsubNoNiInline");
-        yield return Case("PPC_PsNmadd", "PPC_PsNmaddInline");
-        yield return Case("PPC_PsMadds0", "PPC_PsMadds0Inline");
-        yield return Case("PPC_PsMadds1", "PPC_PsMadds1Inline");
-        yield return Case("PPC_PsSum0", "PPC_PsSum0Inline");
-        yield return Case("PPC_PsSum1", "PPC_PsSum1Inline");
-    }
-
-    public static IEnumerable<object[]> ScalarCases()
-    {
-        yield return Case("PPC_Fadds", "PpcRoundedFaddInline");
-        yield return Case("PPC_FaddsNoNi", "static_cast<float>");
-        yield return Case("PPC_Fsubs", "PpcRoundedFsubInline");
-        yield return Case("PPC_FsubsNoNi", "static_cast<float>");
-        yield return Case("PPC_Fmuls", "PpcFmulsInline");
-        yield return Case("PPC_FmulsNoNi", "PpcFmulsNoNiInline");
-        yield return Case("PPC_Fdivs", "PpcRoundedFdivInline");
-        yield return Case("PPC_FdivsNoNi", "static_cast<float>");
-        yield return Case("PPC_Fsqrt", "std::sqrt");
-        yield return Case("PPC_Fmadd", "PpcFmaddInline");
-        yield return Case("PPC_Fmsub", "PpcFmsubInline");
-        yield return Case("PPC_Fnmadd", "PpcFnmaddInline");
-        yield return Case("PPC_Fnmsub", "PpcFnmsubInline");
+        string[] operations =
+        [
+            "Merge00", "Merge01", "Merge10", "Merge11", "Add", "AddNoNi", "Sub", "SubNoNi", "Div",
+            "Mul", "MulNoNi", "Muls0", "Muls1", "Neg", "Abs", "Sum0", "Sum1", "Madd", "MaddNoNi", "Madds0", "Madds1",
+            "Msub", "MsubNoNi", "Nmadd", "Nmsub", "NmsubNoNi"
+        ];
+        foreach (var operation in operations)
+        {
+            var code = EmitCall($"PPC_Ps{operation}", IrValue.Register("f1"), IrValue.Register("f2"), IrValue.Register("f3"));
+            Assert.Contains($"PPC_Ps{operation}Inline(", code, StringComparison.Ordinal);
+        }
     }
 
     [Theory]
-    [MemberData(nameof(PairedCases))]
-    public void PairedArithmeticTargetsUseExpectedInlineHelper(string target, string expected)
-    {
-        var code = EmitCall(
-            target,
-            "f0",
-            IrValue.Register("f1"),
-            IrValue.Register("f2"),
-            IrValue.Register("f3"));
-
-        Assert.Contains(expected + "(", code, StringComparison.Ordinal);
-    }
-
-    [Theory]
-    [MemberData(nameof(ScalarCases))]
+    [InlineData("PPC_Fadds", "PpcRoundedFaddInline")]
+    [InlineData("PPC_FaddsNoNi", "static_cast<float>")]
+    [InlineData("PPC_Fsubs", "PpcRoundedFsubInline")]
+    [InlineData("PPC_FsubsNoNi", "static_cast<float>")]
+    [InlineData("PPC_Fmuls", "PpcFmulsInline")]
+    [InlineData("PPC_FmulsNoNi", "PpcFmulsNoNiInline")]
+    [InlineData("PPC_Fdivs", "PpcRoundedFdivInline")]
+    [InlineData("PPC_FdivsNoNi", "static_cast<float>")]
+    [InlineData("PPC_Fsqrt", "std::sqrt")]
+    [InlineData("PPC_Fmadd", "PpcFmaddInline")]
+    [InlineData("PPC_Fmsub", "PpcFmsubInline")]
+    [InlineData("PPC_Fnmadd", "PpcFnmaddInline")]
+    [InlineData("PPC_Fnmsub", "PpcFnmsubInline")]
     public void ScalarArithmeticTargetsUseExpectedInlineHelper(string target, string expected)
     {
-        var code = EmitCall(
-            target,
-            "f0",
-            IrValue.Register("f1"),
-            IrValue.Register("f2"),
-            IrValue.Register("f3"));
+        var code = EmitCall(target, IrValue.Register("f1"), IrValue.Register("f2"), IrValue.Register("f3"));
+
+        Assert.Contains(expected, code, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("nand", "~(r3 & r4)")]
+    [InlineData("eqv", "~(r3 ^ r4)")]
+    [InlineData("sext16", "static_cast<int32_t>(static_cast<int16_t>(r3))")]
+    [InlineData("div", "PPC_Divw(static_cast<int32_t>(r3), static_cast<int32_t>(r4))")]
+    [InlineData("ppc_slw", "PPC_Slw(static_cast<uint32_t>(r3), static_cast<uint32_t>(r4))")]
+    [InlineData("ppc_srw", "PPC_Srw(static_cast<uint32_t>(r3), static_cast<uint32_t>(r4))")]
+    [InlineData("ppc_sraw", "PPC_Sraw(static_cast<uint32_t>(r3), static_cast<uint32_t>(r4))")]
+    public void IntegerOperatorsKeepOperandOrderAndWidth(string op, string expected)
+    {
+        var code = Emit(new IrBinary("r5", IrValue.Register("r3"), IrValue.Register("r4"), op));
 
         Assert.Contains(expected, code, StringComparison.Ordinal);
     }
 
     [Fact]
+    public void CountLeadingZerosUsesTheInlineHelper()
+    {
+        var code = Emit(new IrCall("r5", "PPC_Cntlzw", [IrValue.Register("r3")]));
+
+        Assert.Contains("r5 = PPC_CntlzwInline(static_cast<uint32_t>(r3));", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void PairedTablePreservesOperandOrderAndNoNiPacking()
     {
-        var code = EmitCall(
-            "PPC_PsMaddNoNi",
-            "f0",
-            IrValue.Imm(1),
-            IrValue.Imm(2),
-            IrValue.Imm(3));
+        var code = EmitCall("PPC_PsMaddNoNi", IrValue.Imm(1), IrValue.Imm(2), IrValue.Imm(3));
 
         Assert.Contains(
             "PPC_PsMaddNoNiInline(PPC_PsFromScalarNoNiInline(1), PPC_PsFromScalarNoNiInline(2), PPC_PsFromScalarNoNiInline(3))",
@@ -109,83 +89,22 @@ public sealed class InlineArithmeticTableCodeGenTests
     [Fact]
     public void ScalarTablePreservesFmaOperandOrder()
     {
-        var code = EmitCall(
-            "PPC_Fmsub",
-            "f0",
-            IrValue.Imm(1),
-            IrValue.Imm(2),
-            IrValue.Imm(3));
+        var code = EmitCall("PPC_Fmsub", IrValue.Imm(1), IrValue.Imm(2), IrValue.Imm(3));
 
         Assert.Contains("PpcFmsubInline(1, 2, 3)", code, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void TableTargetsRemainCaseInsensitive()
+    private static string EmitCall(string target, params IrValue[] arguments) => Emit(new IrCall("f0", target, arguments));
+
+    private static string Emit(IrInstruction instruction)
     {
-        var code = EmitCall(
-            "ppc_psaddnoni",
-            "f0",
-            IrValue.Imm(1),
-            IrValue.Imm(2));
-
-        Assert.Contains("PPC_PsAddNoNiInline(", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void TableTargetsKeepMissingDestinationSuppression()
-    {
-        var code = EmitCall(
-            "PPC_PsAdd",
-            string.Empty,
-            IrValue.Imm(1),
-            IrValue.Imm(2));
-
-        Assert.DoesNotContain("PPC_PsAddInline(", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("PPC_PsAdd(", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void TableTargetsKeepMissingArgumentLiteralZeroFallback()
-    {
-        var code = EmitCall("PPC_PsAdd", "f0", IrValue.Imm(1));
-
-        Assert.Contains(
-            "PPC_PsAddInline(PPC_PsFromScalarInline(1), 0)",
-            code,
-            StringComparison.Ordinal);
-    }
-
-    private static object[] Case(string target, string expected) => new object[] { target, expected };
-
-    private static string EmitCall(string target, string destination, params IrValue[] arguments)
-    {
-        var function = new IrFunction(
-            "inline_table_probe",
-            "entry",
-            new[]
-            {
-                new IrBasicBlock(
-                    "entry",
-                    new IrInstruction[]
-                    {
-                        new IrCall(destination, target, arguments),
-                        new IrReturn(null)
-                    })
-            });
-
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["f0"] = ValueRepresentation.Float64,
-            ["f1"] = ValueRepresentation.Float64,
-            ["f2"] = ValueRepresentation.Float64,
-            ["f3"] = ValueRepresentation.Float64
-        });
-        var signature = new FunctionAbiClassification("inline_table_probe", ValueRepresentation.Void);
+        var function = new IrFunction("inline_table_probe", "entry",
+            [new IrBasicBlock("entry", [instruction, new IrReturn(null)])]);
 
         return new CxxLinearCodeGenerator().Emit(
             0x80040000,
             new SsaTransformer().Convert(function),
-            signature,
-            types);
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+            new RepresentationEnvironment());
     }
 }

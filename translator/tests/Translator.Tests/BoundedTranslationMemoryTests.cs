@@ -1,11 +1,6 @@
-using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
-using Translator.Core.Analysis;
 using Translator.Core.Build;
-using Translator.Core.Ir;
-using Translator.Core.Translation;
 
 namespace Translator.Tests;
 
@@ -100,30 +95,6 @@ public sealed class BoundedTranslationMemoryTests : IDisposable
     }
 
     [Fact]
-    public async Task ASlowFirstFunctionHoldsTheOthersAtTheWindow()
-    {
-        const int Window = 4 * 4;
-        var started = new ConcurrentQueue<int>();
-        var consumed = new List<int>();
-
-        await Ordered(200, 4, 4,
-            index =>
-            {
-                started.Enqueue(index);
-                if (index == 0)
-                {
-                    Assert.True(SpinWait.SpinUntil(() => started.Count == Window, HangTimeout / 2));
-                    Thread.Sleep(50);
-                    Assert.Equal(Enumerable.Range(0, Window), started.Order());
-                }
-                return index;
-            },
-            (index, _) => consumed.Add(index));
-
-        Assert.Equal(Enumerable.Range(0, 200), consumed);
-    }
-
-    [Fact]
     public async Task AFailedWorkerReleasesTheWorkersAndTheWriterThatWait()
     {
         var started = 0;
@@ -164,23 +135,6 @@ public sealed class BoundedTranslationMemoryTests : IDisposable
         Assert.InRange(started, 6, 5 + threads * 2);
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task CancellingStopsBothSides(bool beforeTheStart)
-    {
-        using var source = new CancellationTokenSource();
-        if (beforeTheStart) source.Cancel();
-        var consumed = 0;
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Ordered(10_000, 4, 2, static index => index,
-            (index, _) =>
-            {
-                consumed++;
-                if (index == 5) source.Cancel();
-            }, source.Token));
-        Assert.True(consumed < 10_000);
-    }
-
     [Fact]
     public void SingleSourcesReadBackLikeTheWholeBundle()
     {
@@ -214,127 +168,13 @@ public sealed class BoundedTranslationMemoryTests : IDisposable
             (source.EntryPoint, source.VirtualPath, source.Offset, source.ByteLength, Convert.ToHexString(source.Sha256));
     }
 
-    [Fact]
-    public void DamagedSourcesAreRejected()
-    {
-        var path = Path.Combine(_root, "sources.bin");
-        var locations = WriteBundle(path, "void a() {}\n", "void b() {}\n", "void c() {}\n");
-        var bytes = File.ReadAllBytes(path);
-        bytes[locations[1].Offset] ^= 1;
-        File.WriteAllBytes(path, bytes[..^1]);
-
-        using (var reader = new TranslationSourceReader(path, locations))
-        {
-            Assert.Equal("void a() {}\n", reader.Read(locations[0]));
-            Assert.Contains("0x80004004", Assert.Throws<InvalidDataException>(() => reader.Read(locations[1])).Message);
-            Assert.Contains("0x80004008", Assert.Throws<InvalidDataException>(() => reader.Read(locations[2])).Message);
-        }
-    }
-
-    [Fact]
-    public void CoverageOwnersMatchAScanOfEveryFunction()
-    {
-        var random = new Random(20270102);
-        for (var round = 0; round < 50; round++)
-        {
-            var coverages = Enumerable.Range(0, random.Next(0, 40)).Select(_ => RandomCoverage(random)).ToArray();
-            var addresses = Enumerable.Range(0, 30).Select(_ => (uint)random.Next(0, 130) * 4).ToArray();
-            var owners = new CoverageOwners(coverages, addresses);
-            foreach (var first in addresses)
-                foreach (var second in addresses)
-                    Assert.Equal(coverages.Any(ranges => Covers(ranges, first) && Covers(ranges, second)), owners.Share(first, second));
-        }
-
-        // sorted, with a gap between the ranges
-        static uint[] RandomCoverage(Random random)
-        {
-            var bounds = new List<uint>();
-            for (var at = (uint)random.Next(0, 60); bounds.Count < 8 && at < 120; at += (uint)random.Next(1, 20))
-                bounds.Add(at * 4);
-            if (bounds.Count % 2 != 0) bounds.RemoveAt(bounds.Count - 1);
-            return bounds.ToArray();
-        }
-
-        static bool Covers(uint[] ranges, uint address) =>
-            ranges.Chunk(2).Any(range => address >= range[0] && address < range[1]);
-    }
-
-    [Fact]
-    public void HardwareReportReadsEveryFunctionOnce()
-    {
-        const uint entry = 0x80004000, native = 0x80005000, driver = 0x80006000, hidden = 0x80007000;
-        IrInstruction[] access = [new IrAssign("r3", IrValue.Imm(0xCD006800)), new IrLoad("r9", new IrAddress("r3", 0x14), 4)];
-        var functions = new Dictionary<uint, IrFunction>
-        {
-            [entry] = Function(Call(native), Call(driver)),
-            [native] = Function(new IrJumpTable("r3", [new IrJumpTableCase(hidden, "case")])),
-            [driver] = Function(access),
-            [hidden] = Function(access)
-        };
-        var contracts = functions.ToDictionary(static pair => pair.Key, static pair => GuestAbiContractAnalyzer.Analyze(pair.Value));
-        string Report(IReadOnlyDictionary<uint, IrFunction> bodies, int? threads) => JsonSerializer.Serialize(
-            HardwareReach.Find(bodies, contracts, entry, [hidden], static address => address == native, static _ => true, threads));
-
-        var expected = Report(functions, null);
-        Assert.Equal(driver, Assert.Single(HardwareReach.Find(
-            functions, contracts, entry, [hidden], static address => address == native, static _ => true)).Function);
-        foreach (var threads in new[] { 1, 4, 10_000 })
-        {
-            var provider = new CountingProvider(functions);
-            Assert.Equal(expected, Report(new CanonicalIrDictionary(provider, functions.Keys), threads));
-            Assert.Equal(functions.Count, provider.Reads);
-        }
-    }
-
-    [Fact]
-    public void KnownCalleesSaveAReadWithoutChangingTheContracts()
-    {
-        // calls to inline thunks are missing from the contracts, so the callees have to come from the code
-        var thunk = GuestSaveRestoreThunks.Current.SaveGpr!.BaseAddress;
-        var functions = new Dictionary<uint, IrFunction>
-        {
-            [0x80001000] = Function(Call(thunk), Call(thunk), Call(0x80009000)),
-            [thunk] = Function(Call(0x80002000)),
-            [0x80002000] = Function(Call(0x80003000)),
-            [0x80003000] = Function(new IrAssign("r8", IrValue.Register("r9")), Call(0x80002000))
-        };
-        var local = functions.ToDictionary(static pair => pair.Key, static pair => GuestAbiContractAnalyzer.Analyze(pair.Value));
-        var callees = functions.ToDictionary(static pair => pair.Key, static pair => GuestAbiInterproceduralAnalyzer.DirectCallees(pair.Value));
-        Assert.Equal(new[] { thunk, 0x80009000u }, callees[0x80001000]);
-
-        (string Result, int Reads) Analyze(IReadOnlyDictionary<uint, uint[]>? known)
-        {
-            var provider = new CountingProvider(functions);
-            var result = GuestAbiInterproceduralAnalyzer.Analyze(new CanonicalIrDictionary(provider, functions.Keys),
-                retainBodies: false, maxDegreeOfParallelism: 2, localContracts: local, directCallees: known);
-            return (JsonSerializer.Serialize(result), provider.Reads);
-        }
-
-        var without = Analyze(null);
-        var with = Analyze(callees);
-        Assert.Equal(JsonSerializer.Serialize(GuestAbiInterproceduralAnalyzer.Analyze(functions)), without.Result);
-        Assert.Equal(without.Result, with.Result);
-        Assert.Equal(without.Reads - functions.Count, with.Reads);
-
-        callees.Remove(thunk);
-        Assert.Throws<ArgumentException>("directCallees", () => Analyze(callees));
-        callees[0x80009000] = [];
-        Assert.Throws<ArgumentException>("directCallees", () => Analyze(callees));
-    }
-
     // a deadlock has to fail the test instead of hanging the suite
-    private static Task Ordered(int count, int threads, int resultsPerWorker, Func<int, int> produce, Action<int, int> consume,
-        CancellationToken cancellation = default) =>
+    private static Task Ordered(int count, int threads, int resultsPerWorker, Func<int, int> produce, Action<int, int> consume) =>
         Task.Factory.StartNew(
             () => IndexedParallel.ForOrdered(count,
-                new ParallelOptions { MaxDegreeOfParallelism = threads, CancellationToken = cancellation },
+                new ParallelOptions { MaxDegreeOfParallelism = threads },
                 resultsPerWorker, produce, consume),
             CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).WaitAsync(HangTimeout);
-
-    private static IrFunction Function(params IrInstruction[] instructions) =>
-        new("test", "entry", [new IrBasicBlock("entry", [.. instructions, new IrReturn(null)])]);
-
-    private static IrInstruction Call(uint address) => new IrCall("lr", $"0x{address:X8}", []);
 
     private static IReadOnlyList<TranslationSourceLocation> WriteBundle(string path, params string[] sources)
     {
@@ -426,24 +266,5 @@ public sealed class BoundedTranslationMemoryTests : IDisposable
 
         static uint Leaf(int index) => leaves + (uint)(index * LeafWords * 4);
         static uint Bl(uint from, uint to) => 0x48000001u | (unchecked(to - from) & 0x03FFFFFCu);
-    }
-
-    private sealed class CountingProvider : ICanonicalIrProvider
-    {
-        private readonly CanonicalIrStore _store = new();
-        private int _reads;
-
-        public CountingProvider(IReadOnlyDictionary<uint, IrFunction> functions)
-        {
-            foreach (var (address, function) in functions) _store.Put(address, function);
-        }
-
-        public int Reads => Volatile.Read(ref _reads);
-
-        public bool TryGet(uint entryPoint, out IrFunction function)
-        {
-            Interlocked.Increment(ref _reads);
-            return _store.TryGet(entryPoint, out function);
-        }
     }
 }

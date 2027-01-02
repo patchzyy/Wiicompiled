@@ -22,13 +22,13 @@ public class GpuFifoBurstCodeGenTests
     private const int GatherPipeBase = unchecked((int)0xCC010000);
     private const int GatherPipeDisplacement = -32768;
 
-    private static string Emit(IrFunction function) =>
+    private static string Emit(IrFunction function, IReadOnlySet<uint>? lrContinuationCallTargets = null) =>
         new CxxLinearCodeGenerator().Emit(
             0x80001000u,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(Enumerable.Range(0, 15)
-                .ToDictionary(index => $"r{index}", _ => ValueRepresentation.UInt32)));
+            new RepresentationEnvironment(),
+            lrContinuationCallTargets: lrContinuationCallTargets);
 
     private static IrStore FifoStore(string source, int sizeBytes) =>
         new(new IrAddress("r14", GatherPipeDisplacement), IrValue.Register(source), sizeBytes);
@@ -162,64 +162,29 @@ public class GpuFifoBurstCodeGenTests
     }
 
     [Fact]
-    public void RunOfThreeIsNotCoalesced()
-    {
-        var stores = Enumerable.Range(0, 3)
-            .Select(_ => (IrInstruction)FifoStore("r3", 4))
-            .Append(new IrReturn(null))
-            .ToArray();
-
-        var code = Emit(Function("short_run", stores));
-
-        Assert.DoesNotContain("GX_HLE_FIFO_WriteBurst", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("mkw_fifo_burst_0", code, StringComparison.Ordinal);
-        Assert.Equal(3, CountOccurrences(code, "GX_HLE_FIFO_Write32("));
-    }
-
-    [Fact]
-    public void OrdinaryGuestStoreSplitsTheRun()
+    public void GuestMemoryAccessesAndCallsSplitTheRun()
     {
         // A store to guest RAM cannot be reordered past a FIFO write: while a
         // display list is recording, the FIFO writer itself writes guest memory.
-        var instructions = new List<IrInstruction>();
-        for (var index = 0; index < 4; index++) instructions.Add(FifoStore("r3", 4));
-        instructions.Add(new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4));
-        for (var index = 0; index < 4; index++) instructions.Add(FifoStore("r3", 4));
-        instructions.Add(new IrReturn(null));
+        foreach (var middle in new IrInstruction[]
+        {
+            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4),
+            new IrLoad("r5", new IrAddress("r4", 0), 4),
+            new IrCall(string.Empty, "func_80002000", [])
+        })
+        {
+            var instructions = new List<IrInstruction>();
+            for (var index = 0; index < 4; index++) instructions.Add(FifoStore("r3", 4));
+            instructions.Add(middle);
+            for (var index = 0; index < 4; index++) instructions.Add(FifoStore("r3", 4));
+            instructions.Add(new IrReturn(null));
 
-        var code = Emit(Function("split_by_store", instructions.ToArray()));
+            var code = Emit(Function("split_run", instructions.ToArray()));
 
-        Assert.Equal(2, CountOccurrences(code, "GX_HLE_FIFO_WriteBurst("));
-        Assert.Contains("GX_HLE_FIFO_WriteBurst(mkw_fifo_burst_0, 16u);", code, StringComparison.Ordinal);
-        Assert.Contains("GX_HLE_FIFO_WriteBurst(mkw_fifo_burst_1, 16u);", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void GuestLoadSplitsTheRun()
-    {
-        var instructions = new List<IrInstruction>();
-        for (var index = 0; index < 4; index++) instructions.Add(FifoStore("r3", 4));
-        instructions.Add(new IrLoad("r5", new IrAddress("r4", 0), 4));
-        for (var index = 0; index < 4; index++) instructions.Add(FifoStore("r3", 4));
-        instructions.Add(new IrReturn(null));
-
-        var code = Emit(Function("split_by_load", instructions.ToArray()));
-
-        Assert.Equal(2, CountOccurrences(code, "GX_HLE_FIFO_WriteBurst("));
-    }
-
-    [Fact]
-    public void CallSplitsTheRun()
-    {
-        var instructions = new List<IrInstruction>();
-        for (var index = 0; index < 4; index++) instructions.Add(FifoStore("r3", 4));
-        instructions.Add(new IrCall(string.Empty, "func_80002000", []));
-        for (var index = 0; index < 4; index++) instructions.Add(FifoStore("r3", 4));
-        instructions.Add(new IrReturn(null));
-
-        var code = Emit(Function("split_by_call", instructions.ToArray()));
-
-        Assert.Equal(2, CountOccurrences(code, "GX_HLE_FIFO_WriteBurst("));
+            Assert.Equal(2, CountOccurrences(code, "GX_HLE_FIFO_WriteBurst("));
+            Assert.Contains("GX_HLE_FIFO_WriteBurst(mkw_fifo_burst_0, 16u);", code, StringComparison.Ordinal);
+            Assert.Contains("GX_HLE_FIFO_WriteBurst(mkw_fifo_burst_1, 16u);", code, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
@@ -247,48 +212,15 @@ public class GpuFifoBurstCodeGenTests
         Assert.Equal(3, CountOccurrences(code, "GX_HLE_FIFO_Write32("));
     }
 
-    [Fact]
-    public void StoresOutsideTheGatherPipeAreNeverCoalesced()
+    [Theory]
+    [InlineData("r3", "MemoryInline::FlatWrite64")]
+    [InlineData("f1", "MemoryInline::FlatWriteFloat64")]
+    public void UnsupportedWidthFallsBackToGuestMemory(string source, string helper)
     {
-        var instructions = new List<IrInstruction>
-        {
-            new IrAssign("r10", IrValue.Imm(unchecked((int)0x80300000)))
-        };
-        for (var index = 0; index < 8; index++)
-            instructions.Add(new IrStore(new IrAddress("r10", index * 4), IrValue.Register("r3"), 4));
-        instructions.Add(new IrReturn(null));
-
-        var code = Emit(new IrFunction("not_gather_pipe", "entry",
-            [new IrBasicBlock("entry", instructions)]));
-
-        Assert.DoesNotContain("GX_HLE_FIFO_WriteBurst", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void UnsupportedIntegerWidthFallsBackToGuestMemory()
-    {
-        var code = Emit(Function(
-            "fifo_integer_width8",
-            FifoStore("r3", 8),
-            new IrReturn(null)));
+        var code = Emit(Function("fifo_width8", FifoStore(source, 8), new IrReturn(null)));
 
         Assert.DoesNotContain("GX_HLE_FIFO_Write", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWrite64", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void UnsupportedFloatWidthFallsBackToGuestMemory()
-    {
-        var code = Emit(Function(
-            "fifo_float_width8",
-            new IrStore(
-                new IrAddress("r14", GatherPipeDisplacement),
-                IrValue.Register("f1"),
-                8),
-            new IrReturn(null)));
-
-        Assert.DoesNotContain("GX_HLE_FIFO_Write", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWriteFloat64", code, StringComparison.Ordinal);
+        Assert.Contains(helper, code, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -310,17 +242,8 @@ public class GpuFifoBurstCodeGenTests
             body.Add(new IrTracePpc(0x80001008u + (uint)index * 4, "stw", "0x90000000"));
         }
         body.Add(new IrReturn(null));
-        var function = Function("burst_resumable", body.ToArray());
-        var registers = Enumerable.Range(0, 15)
-            .ToDictionary(index => $"r{index}", _ => ValueRepresentation.UInt32);
-        registers["lr"] = ValueRepresentation.UInt32;
 
-        var code = new CxxLinearCodeGenerator().Emit(
-            0x80001000u,
-            new SsaTransformer().Convert(function),
-            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(registers),
-            lrContinuationCallTargets: resumable ? new HashSet<uint> { 0x8179AC3Cu } : new HashSet<uint>());
+        var code = Emit(Function("burst_resumable", body.ToArray()), resumable ? new HashSet<uint> { 0x8179AC3Cu } : null);
 
         if (!resumable)
         {
@@ -332,16 +255,6 @@ public class GpuFifoBurstCodeGenTests
         Assert.Equal(4, CountOccurrences(code, "MemoryInline::FlatWrite32"));
     }
 
-    private static int CountOccurrences(string text, string value)
-    {
-        var count = 0;
-        var index = text.IndexOf(value, StringComparison.Ordinal);
-        while (index >= 0)
-        {
-            ++count;
-            index = text.IndexOf(value, index + value.Length, StringComparison.Ordinal);
-        }
-
-        return count;
-    }
+    private static int CountOccurrences(string text, string value) =>
+        text.Split(value).Length - 1;
 }

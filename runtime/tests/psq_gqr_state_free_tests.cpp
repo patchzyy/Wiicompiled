@@ -1,12 +1,9 @@
 #include "isa/ppc_isa_quantized.h"
+#include "test_check.h"
 
 #include <cstdio>
 #include <initializer_list>
 #include <stdexcept>
-
-static void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 template <uint32_t W>
 static double ReferenceLoad(uint32_t type, uint32_t scale, uint32_t address) {

@@ -4,6 +4,7 @@
 #include "memory.h"
 #include "memory_slow_test_support.h"
 #include "runtime_config.h"
+#include "test_check.h"
 
 #include <algorithm>
 #include <array>
@@ -21,10 +22,6 @@ uint32_t MemoryInline::Read32Slow(uint32_t) { throw std::runtime_error("unexpect
 
 namespace {
 namespace fs = std::filesystem;
-
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 void Write(const fs::path& path, std::span<const uint8_t> bytes) {
     std::ofstream file(path, std::ios::binary);

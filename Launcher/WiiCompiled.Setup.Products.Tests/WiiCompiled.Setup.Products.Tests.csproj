@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework Condition="$([MSBuild]::IsOSPlatform('Windows'))">net8.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
@@ -18,5 +19,12 @@
   <ItemGroup>
     <ProjectReference Include="../WiiCompiled.Setup.Products/WiiCompiled.Setup.Products.csproj" />
     <ProjectReference Include="../WiiCompiled.Setup.Linux/WiiCompiled.Setup.Linux.csproj" />
+  </ItemGroup>
+  <!-- the windows setup only builds and runs on windows -->
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+    <ProjectReference Include="../WiiCompiled.Setup.Windows/WiiCompiled.Setup.Windows.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="!$([MSBuild]::IsOSPlatform('Windows'))">
+    <Compile Remove="WindowsSetupTests.cs" />
   </ItemGroup>
 </Project>

@@ -8,6 +8,7 @@
 #include "gx/readback.hpp"
 #include "gx/texture.hpp"
 #include "__gx.h"
+#include "runtime_config.h"
 
 #include <atomic>
 #include <chrono>
@@ -49,6 +50,13 @@ GxDisplayListState g_dlRecordState{};
 
 namespace {
 constexpr uint32_t kGuestBase = 0x80001000;
+// a 32x32 RGBA8 copy here covers the second half of one page and the first half of the next.
+constexpr uint32_t kCopy = kGuestBase + 0x800;
+constexpr uint32_t kSecondPage = kCopy + 0x800;
+// neighbours of that copy on its two pages, and the one behind a 48x40 copy on its last page.
+constexpr uint32_t kBefore = kGuestBase + 16;
+constexpr uint32_t kAfter = kGuestBase + 0x1900;
+constexpr uint32_t kAfterLarge = kGuestBase + 0x2ff0;
 std::array<uint8_t, 10 * 4096> g_guestBytes{};
 std::set<uint32_t> g_heldPages;
 Memory::HeldAccessHandler g_heldHandler = nullptr;
@@ -64,6 +72,12 @@ bool g_interrupts = true;
 bool g_presentCouldRunGuestCode = false;
 
 void DrawDoneCallback() { ++g_drawDoneCallbacks; }
+
+// every byte of a download names its copy's place in guest memory.
+uint8_t PixelOf(uint32_t copy) { return static_cast<uint8_t>(0x50 + ((copy - kGuestBase) >> 8)); }
+uint8_t DisplayPixelOf(uint32_t copy) {
+    return static_cast<uint8_t>(0x80 + (CanonicalizeGxMainRamAddress(copy) >> 12));
+}
 } // namespace
 
 void* GuestToHostPtr(uint32_t address, size_t length) {
@@ -103,10 +117,10 @@ extern "C" uint32_t AuroraRefreshPokes() {
 }
 bool OS_HLE_InterruptsEnabled() noexcept { return g_interrupts; }
 void OS_HLE_RestoreInterruptMirror(bool enabled) noexcept { g_interrupts = enabled; }
-// every byte of a download names its copy's place in guest memory
 extern "C" GXBool AuroraReadbackCopyToRam(const void* copy, void* dest, u32 size) {
     ++g_downloads;
-    std::memset(dest, 0x50 + static_cast<int>((static_cast<const uint8_t*>(copy) - g_guestBytes.data()) >> 8), size);
+    const auto offset = static_cast<const uint8_t*>(copy) - g_guestBytes.data();
+    std::memset(dest, PixelOf(kGuestBase + static_cast<uint32_t>(offset)), size);
     return GX_TRUE;
 }
 extern "C" GXBool AuroraReadbackWaitDisplay(AuroraReadbackStream stream, void* dest, u32 size) {
@@ -117,7 +131,7 @@ static bool g_displayFailed;
 extern "C" GXBool AuroraReadbackDisplayToRam(u32 address, void* dest, u32 size) {
     ++g_downloads;
     if (g_displayFailed) return GX_FALSE;
-    std::memset(dest, 0x80 + (address >> 12), size);
+    std::memset(dest, DisplayPixelOf(address), size);
     return GX_TRUE;
 }
 XfbPresent VI_HLE_SetXfbReady(const XfbCopy& copy, bool) {
@@ -145,8 +159,10 @@ extern std::vector<clear::DrawData> clearDraws;
 namespace {
 namespace stub = aurora::gfx::testing;
 
-class GxCopyTest : public GXFifoTest, public ::testing::WithParamInterface<bool> {
+class GxCopyTest : public GXFifoTest {
 protected:
+    virtual bool UsesWorker() const { return true; }
+
     void SetUp() override {
         aurora::gx::fifo::init();
         GXFifoTest::SetUp();
@@ -163,9 +179,7 @@ protected:
         g_presentCouldRunGuestCode = false;
         g_gxFrameCount = 0;
         g_present = XfbPresent::Paced;
-        g_downloads = 0;
-        GxCopyReadback::Overwritten(kGuestBase, g_guestBytes.size());
-        g_guestBytes.fill(0);
+        ResetCopies();
         GuestWait::t_runningGuest = true;
         g_drawDoneCallbacks = 0;
         g_frameJoins = g_readyXfb = g_presents = g_overlayDraws = 0;
@@ -181,9 +195,8 @@ protected:
         GXSetDrawDoneCallback(DrawDoneCallback);
         aurora::gx::fifo::begin_frame();
         g_auroraFrameActive = true;
-        if (GetParam()) {
-            GxWorker::Start();
-        }
+        RuntimeConfigFile::Mutable().gxWorker = UsesWorker();
+        GxWorker::Start();
         GxWorker::Run([] {
             GXSetColorUpdate(GX_TRUE);
             GXSetAlphaUpdate(GX_TRUE);
@@ -207,6 +220,12 @@ protected:
         aurora::gfx::readback::shutdown();
         aurora::gfx::readback::set_supported(false);
         GXFifoTest::TearDown();
+    }
+    // also starts each case of a table like a new test.
+    static void ResetCopies() {
+        GxCopyReadback::Overwritten(kGuestBase, g_guestBytes.size());
+        g_guestBytes.fill(0);
+        g_downloads = 0;
     }
     void Drain() {
         GxWorker::Sync();
@@ -248,7 +267,7 @@ protected:
         GX__SetTexCopyDst(pitch ? pitch : width, height, GX_TF_RGBA8, GX_FALSE);
         GX__CopyTex(address, GX_FALSE);
         for (int i = 0; !g_heldPages.empty() && i < 99; ++i) {
-            Write(kGuestBase + 16, 1);
+            Write(kBefore, 1);
             GX__CopyTex(address, GX_FALSE);
         }
         ASSERT_TRUE(g_heldPages.empty());
@@ -259,9 +278,17 @@ protected:
         GX__SetTexCopyDst(width, height, format, GX_FALSE);
         GX__CopyTex(address, clear);
     }
+    // one page of pixels.
+    void CopyPage(uint32_t address) { Copy(address, GX_FALSE, GX_TF_RGBA8, 32, 32); }
 };
 
-TEST_P(GxCopyTest, CopyFilterOnlyReadsEnabledArraysAtCallTime) {
+// netplay and [video] gx_worker = false run GX on the game thread.
+class GxCopyInlineTest : public GxCopyTest {
+protected:
+    bool UsesWorker() const override { return false; }
+};
+
+TEST_F(GxCopyTest, CopyFilterOnlyReadsEnabledArraysAtCallTime) {
     constexpr uint32_t unmapped = kGuestBase + sizeof(g_guestBytes);
     const auto& regs = aurora::gx::g_gxState.bpRegCache;
     std::fill_n(g_guestBytes.begin(), 24, 3);
@@ -280,7 +307,7 @@ TEST_P(GxCopyTest, CopyFilterOnlyReadsEnabledArraysAtCallTime) {
     EXPECT_EQ(regs[0x54] & 0xffffffu, 8u | (8u << 6) | (8u << 12));
 }
 
-TEST_P(GxCopyTest, PeekZReturnsCompletedDepthInGuestOrderAndRequestsAnotherSnapshot) {
+TEST_F(GxCopyTest, PeekZReturnsCompletedDepthInGuestOrderAndRequestsAnotherSnapshot) {
     namespace peek = aurora::gfx::depth_peek::testing;
     g_guestBytes.fill(0x55);
     GX__PeekZ(0, 0, kGuestBase + 4);
@@ -299,7 +326,7 @@ TEST_P(GxCopyTest, PeekZReturnsCompletedDepthInGuestOrderAndRequestsAnotherSnaps
     EXPECT_EQ(g_frameJoins, 0u);
 }
 
-TEST_P(GxCopyTest, PeekARGBReturnsTheColorInGuestOrder) {
+TEST_F(GxCopyTest, PeekARGBReturnsTheColorInGuestOrder) {
     g_guestBytes.fill(0x55);
     GX__PokeAlphaRead(GX_READ_NONE);
     GX__PeekARGB(0x412, 0x822, kGuestBase + 4);
@@ -311,7 +338,7 @@ TEST_P(GxCopyTest, PeekARGBReturnsTheColorInGuestOrder) {
     EXPECT_EQ(g_guestBytes[8], 0x55u);
 }
 
-TEST_P(GxCopyTest, NetplayPeeksRequestCurrentPixelsAndStopOnFailure) {
+TEST_F(GxCopyInlineTest, NetplayPeeksRequestCurrentPixelsAndStopOnFailure) {
     Netplay::Clock::Start();
     GX__PeekARGB(0, 0, kGuestBase);
     EXPECT_EQ(g_pokeSnapshots, 1u);
@@ -322,7 +349,7 @@ TEST_P(GxCopyTest, NetplayPeeksRequestCurrentPixelsAndStopOnFailure) {
     EXPECT_TRUE(Netplay::invalidFrame);
 }
 
-TEST_P(GxCopyTest, FirstPeekAfterPokesRefreshesBothChannelsOnce) {
+TEST_F(GxCopyTest, FirstPeekAfterPokesRefreshesBothChannelsOnce) {
     GX__PeekZ(0, 0, kGuestBase);
     EXPECT_EQ(g_pokeSnapshots, 0u);
     GX__PokeARGB(0, 0, 0x11223344);
@@ -336,7 +363,7 @@ TEST_P(GxCopyTest, FirstPeekAfterPokesRefreshesBothChannelsOnce) {
     EXPECT_EQ(g_pokeSnapshots, 2u);
 }
 
-TEST_P(GxCopyTest, DeferredDisplayCopyDoesNotConsumePokesOrFailedCaptures) {
+TEST_F(GxCopyTest, DeferredDisplayCopyDoesNotConsumePokesOrFailedCaptures) {
     g_present = XfbPresent::Wait;
     GX__PokeZ(0, 0, 0x414141);
     GX__CopyDisp(kGuestBase, GX_FALSE);
@@ -354,7 +381,7 @@ TEST_P(GxCopyTest, DeferredDisplayCopyDoesNotConsumePokesOrFailedCaptures) {
     EXPECT_EQ(g_pokeSnapshots, 3u);
 }
 
-TEST_P(GxCopyTest, PokesReachOnePixelInGuestOrder) {
+TEST_F(GxCopyTest, PokesReachOnePixelInGuestOrder) {
     stub::clearDraws.clear();
     GX__PokeARGB(0x403, 0x804, 0x33FF0000);
     GX__PokeZ(5, 6, 0xFF000000);
@@ -370,7 +397,7 @@ TEST_P(GxCopyTest, PokesReachOnePixelInGuestOrder) {
     EXPECT_FLOAT_EQ(depth.depth, 1.f); // the nearest one, reversed
 }
 
-TEST_P(GxCopyTest, PokesCaptureTheirOwnWriteMasksInWorkerOrder) {
+TEST_F(GxCopyTest, PokesCaptureTheirOwnWriteMasksInWorkerOrder) {
     constexpr uint32_t Color = 1, Alpha = 2, Depth = 4;
     stub::clearDraws.clear();
     GX__PokeColorUpdate(GX_FALSE);
@@ -392,7 +419,7 @@ TEST_P(GxCopyTest, PokesCaptureTheirOwnWriteMasksInWorkerOrder) {
     EXPECT_TRUE(aurora::gx::g_gxState.alphaUpdate);
 }
 
-TEST_P(GxCopyTest, PokeColorModesMatchAuroraInWorkerOrder) {
+TEST_F(GxCopyTest, PokeColorModesMatchAuroraInWorkerOrder) {
     Drain();
     GxWorker::Run([] {
         GXPokeDither(GX_TRUE);
@@ -422,7 +449,7 @@ TEST_P(GxCopyTest, PokeColorModesMatchAuroraInWorkerOrder) {
     EXPECT_EQ(capture_fifo(), expected);
 }
 
-TEST_P(GxCopyTest, PokeZModeMatchesAuroraInWorkerOrder) {
+TEST_F(GxCopyTest, PokeZModeMatchesAuroraInWorkerOrder) {
     Drain();
     GxWorker::Run([] {
         GXPokeZMode(GX_TRUE, GX_LESS, GX_FALSE);
@@ -448,7 +475,7 @@ TEST_P(GxCopyTest, PokeZModeMatchesAuroraInWorkerOrder) {
     EXPECT_EQ(capture_fifo(), expected);
 }
 
-TEST_P(GxCopyTest, CoPlanarReachesTheRenderer) {
+TEST_F(GxCopyTest, CoPlanarReachesTheRenderer) {
     GX__SetCoPlanar(GX_TRUE);
     Drain();
     EXPECT_TRUE(aurora::gx::g_gxState.coplanar.enabled);
@@ -457,7 +484,7 @@ TEST_P(GxCopyTest, CoPlanarReachesTheRenderer) {
     EXPECT_FALSE(aurora::gx::g_gxState.coplanar.enabled);
 }
 
-TEST_P(GxCopyTest, InterleavedDrawsClearsAndReusedDestinationsNeedNoCompletionTokens) {
+TEST_F(GxCopyTest, InterleavedDrawsClearsAndReusedDestinationsNeedNoCompletionTokens) {
     Draw();
     Copy(kGuestBase, GX_TRUE);
     Draw();
@@ -486,7 +513,7 @@ TEST_P(GxCopyTest, InterleavedDrawsClearsAndReusedDestinationsNeedNoCompletionTo
     EXPECT_EQ(g_drawDoneCallbacks.load(), 1u);
 }
 
-TEST_P(GxCopyTest, ReadbackIsRecordedAfterItsCopyWithoutAnImplicitFence) {
+TEST_F(GxCopyTest, ReadbackIsRecordedAfterItsCopyWithoutAnImplicitFence) {
     Draw();
     Copy(kGuestBase, GX_FALSE);
     const auto stream = AuroraReadbackCreateStream();
@@ -509,7 +536,7 @@ TEST_P(GxCopyTest, ReadbackIsRecordedAfterItsCopyWithoutAnImplicitFence) {
     AuroraReadbackDestroyStream(stream);
 }
 
-TEST_P(GxCopyTest, CopyStillFlushesUnpublishedDirtyState) {
+TEST_F(GxCopyTest, CopyStillFlushesUnpublishedDirtyState) {
     GxWorker::Run([] {
         GXClearVtxDesc();
         GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
@@ -529,24 +556,24 @@ void InvalidateInOrder(uint32_t address, uint32_t size) {
     GxWorker::Run([address, size] { InvalidateEfbCopyDestinationsForRange(address, size); });
 }
 
-TEST_P(GxCopyTest, CopyReachesMemoryOnceTheGameReadsIt) {
+TEST_F(GxCopyTest, CopyReachesMemoryOnceTheGameReadsIt) {
     Draw();
     Copy(kGuestBase, GX_FALSE);
     Drain();
     EXPECT_EQ(g_downloads, 0u);
     EXPECT_EQ(g_guestBytes[255], 0);
-    EXPECT_EQ(Read(kGuestBase + 255), 0x50);
-    EXPECT_EQ(g_guestBytes[0], 0x50);
+    EXPECT_EQ(Read(kGuestBase + 255), PixelOf(kGuestBase));
+    EXPECT_EQ(g_guestBytes[0], PixelOf(kGuestBase));
     EXPECT_EQ(g_guestBytes[256], 0);
-    EXPECT_EQ(Read(kGuestBase + 3), 0x50);
+    EXPECT_EQ(Read(kGuestBase + 3), PixelOf(kGuestBase));
     EXPECT_EQ(g_downloads, 1u);
     EXPECT_TRUE(g_heldPages.empty());
     Copy(kGuestBase, GX_FALSE);
-    EXPECT_EQ(Read(kGuestBase + 0x40000000), 0x50) << "the uncached view missed the copy";
+    EXPECT_EQ(Read(kGuestBase + 0x40000000), PixelOf(kGuestBase)) << "the uncached view missed the copy";
     EXPECT_EQ(g_downloads, 2u);
 }
 
-TEST_P(GxCopyTest, DirectLoadsFetchTheRequestedDisplayBufferWithoutAnInvalidate) {
+TEST_F(GxCopyTest, DirectLoadsFetchTheRequestedDisplayBufferWithoutAnInvalidate) {
     constexpr uint32_t other = kGuestBase + 8192;
     GX__SetDispCopySrc(0, 0, 640, 4);
     GX__SetDispCopyDst(640, 4);
@@ -557,15 +584,15 @@ TEST_P(GxCopyTest, DirectLoadsFetchTheRequestedDisplayBufferWithoutAnInvalidate)
     }
     Drain();
     EXPECT_EQ(g_downloads, 0u);
-    EXPECT_EQ(Read(kGuestBase | 0x40000000u), 0x81);
-    EXPECT_EQ(Read(kGuestBase + 4 * 1280 - 1), 0x81);
+    EXPECT_EQ(Read(kGuestBase | 0x40000000u), DisplayPixelOf(kGuestBase));
+    EXPECT_EQ(Read(kGuestBase + 4 * 1280 - 1), DisplayPixelOf(kGuestBase));
     EXPECT_EQ(Read(kGuestBase + 4 * 1280), 0);
     EXPECT_EQ(g_downloads, 1u);
-    EXPECT_EQ(Read(other), 0x83);
+    EXPECT_EQ(Read(other), DisplayPixelOf(kGuestBase + 0x2000));
     EXPECT_EQ(g_downloads, 2u);
 }
 
-TEST_P(GxCopyTest, FailedDisplayReadCannotSilentlyContinueNetplay) {
+TEST_F(GxCopyInlineTest, FailedDisplayReadCannotSilentlyContinueNetplay) {
     GX__SetDispCopySrc(0, 0, 16, 4);
     GX__SetDispCopyDst(16, 4);
     GX__SetDispCopyYScale(1.0f);
@@ -579,7 +606,7 @@ TEST_P(GxCopyTest, FailedDisplayReadCannotSilentlyContinueNetplay) {
     EXPECT_TRUE(Netplay::invalidFrame);
 }
 
-TEST_P(GxCopyTest, BusyDisplayPageUsesOnlyTheLatestCompletedCopy) {
+TEST_F(GxCopyInlineTest, BusyDisplayPageUsesOnlyTheLatestCompletedCopy) {
     constexpr uint32_t size = 4 * 1280;
     constexpr uint32_t neighbour = kGuestBase + size + 96;
     GX__SetDispCopySrc(0, 0, 640, 4);
@@ -593,13 +620,6 @@ TEST_P(GxCopyTest, BusyDisplayPageUsesOnlyTheLatestCompletedCopy) {
     EXPECT_TRUE(stub::readbackJobs.empty());
 
     GX__CopyDisp(kGuestBase, GX_FALSE);
-    if (GetParam()) {
-        Drain();
-        EXPECT_TRUE(stub::readbackJobs.empty());
-        EXPECT_EQ(Read(kGuestBase), 0x81);
-        EXPECT_EQ(g_downloads, 2u);
-        return;
-    }
     namespace rb = aurora::gfx::readback;
     ASSERT_EQ(stub::readbackJobs.size(), 1u);
     rb::complete_job(*stub::readbackJobs.back(), std::vector<uint8_t>(size, 0x63));
@@ -613,10 +633,10 @@ TEST_P(GxCopyTest, BusyDisplayPageUsesOnlyTheLatestCompletedCopy) {
     GX__CopyDisp(kGuestBase, GX_FALSE);
     ASSERT_EQ(stub::readbackJobs.size(), 3u);
     rb::complete_job(*stub::readbackJobs[1], std::vector<uint8_t>(size, 0x44));
-    EXPECT_EQ(Read(kGuestBase | 0x40000000u), 0x81);
+    EXPECT_EQ(Read(kGuestBase | 0x40000000u), DisplayPixelOf(kGuestBase));
     EXPECT_EQ(g_downloads, 2u) << "early read must wait for the current pixels";
     rb::complete_job(*stub::readbackJobs[2], std::vector<uint8_t>(size, 0x99));
-    EXPECT_EQ(Read(kGuestBase), 0x81);
+    EXPECT_EQ(Read(kGuestBase), DisplayPixelOf(kGuestBase));
 
     for (unsigned i = 0; i < kReadMemory + 5; ++i) GX__CopyDisp(kGuestBase, GX_FALSE);
     EXPECT_EQ(stub::readbackJobs.size(), 3u + kReadMemory);
@@ -624,20 +644,20 @@ TEST_P(GxCopyTest, BusyDisplayPageUsesOnlyTheLatestCompletedCopy) {
     EXPECT_EQ(g_downloads, 3u);
 }
 
-TEST_P(GxCopyTest, DisplayCopiesPreserveRowPadding) {
+TEST_F(GxCopyTest, DisplayCopiesPreserveRowPadding) {
     GX__SetDispCopySrc(0, 0, 16, 4);
     GX__SetDispCopyDst(32, 4);
     GX__SetDispCopyYScale(1.0f);
     GX__CopyDisp(kGuestBase, GX_FALSE);
     EXPECT_EQ(Read(kGuestBase + 32), 0);
-    EXPECT_EQ(Read(kGuestBase), 0x81);
+    EXPECT_EQ(Read(kGuestBase), DisplayPixelOf(kGuestBase));
     for (uint32_t row = 0; row < 4; ++row) {
-        EXPECT_EQ(g_guestBytes[row * 64 + 31], 0x81);
+        EXPECT_EQ(g_guestBytes[row * 64 + 31], DisplayPixelOf(kGuestBase));
         EXPECT_EQ(g_guestBytes[row * 64 + 32], 0);
     }
 }
 
-TEST_P(GxCopyTest, DisplayBufferIsWrittenBackBeforeItsTextureIsRecycled) {
+TEST_F(GxCopyTest, DisplayBufferIsWrittenBackBeforeItsTextureIsRecycled) {
     GX__SetDispCopySrc(0, 0, 16, 8);
     GX__SetDispCopyDst(16, 6);
     EXPECT_EQ(GX__SetDispCopyYScale(0.75f), 6u);
@@ -646,672 +666,588 @@ TEST_P(GxCopyTest, DisplayBufferIsWrittenBackBeforeItsTextureIsRecycled) {
     EXPECT_EQ(g_downloads, 0u);
     GX__CopyDisp(kGuestBase + 8 * 4096, GX_FALSE);
     EXPECT_EQ(g_downloads, 1u);
-    EXPECT_EQ(g_guestBytes[4096 + 6 * 32 - 1], 0x82);
+    EXPECT_EQ(g_guestBytes[4096 + 6 * 32 - 1], DisplayPixelOf(kGuestBase + 0x1000));
     EXPECT_EQ(g_guestBytes[4096 + 6 * 32], 0);
-    EXPECT_EQ(Read(kGuestBase), 0x81);
-    EXPECT_EQ(Read(kGuestBase + 8 * 4096), 0x89);
+    EXPECT_EQ(Read(kGuestBase), DisplayPixelOf(kGuestBase));
+    EXPECT_EQ(Read(kGuestBase + 8 * 4096), DisplayPixelOf(kGuestBase + 0x8000));
 }
 
-TEST_P(GxCopyTest, EveryCopyFormatReachesMemory) {
+TEST_F(GxCopyTest, EveryCopyFormatReachesMemory) {
     for (const auto format : {GX_TF_I4, GX_TF_I8, GX_TF_IA8, GX_TF_RGB565, GX_TF_RGB5A3, GX_TF_Z24X8}) {
         g_guestBytes.fill(0);
         Copy(kGuestBase, GX_FALSE, format, 64, 64);
         const auto size = GXGetTexBufferSize(64, 64, format, GX_FALSE, 0);
-        EXPECT_EQ(Read(kGuestBase + size - 1), 0x50) << format;
+        EXPECT_EQ(Read(kGuestBase + size - 1), PixelOf(kGuestBase)) << format;
         if (size < g_guestBytes.size()) EXPECT_EQ(g_guestBytes[size], 0) << format;
     }
 }
 
-TEST_P(GxCopyTest, StridedCopyLeavesItsPaddingAlone) {
+TEST_F(GxCopyTest, StridedCopyLeavesItsPaddingAlone) {
     GX__SetTexCopySrc(0, 0, 8, 8);
     GX__SetTexCopyDst(16, 8, GX_TF_RGB565, GX_FALSE);
     GX__CopyTex(kGuestBase, GX_FALSE);
-    EXPECT_EQ(Read(kGuestBase), 0x50);
-    EXPECT_EQ(g_guestBytes[63], 0x50);
+    EXPECT_EQ(Read(kGuestBase), PixelOf(kGuestBase));
+    EXPECT_EQ(g_guestBytes[63], PixelOf(kGuestBase));
     EXPECT_EQ(g_guestBytes[64], 0);
     EXPECT_EQ(g_guestBytes[127], 0);
-    EXPECT_EQ(g_guestBytes[128], 0x50);
-    EXPECT_EQ(g_guestBytes[191], 0x50);
+    EXPECT_EQ(g_guestBytes[128], PixelOf(kGuestBase));
+    EXPECT_EQ(g_guestBytes[191], PixelOf(kGuestBase));
     EXPECT_EQ(g_guestBytes[192], 0);
 }
 
-TEST_P(GxCopyTest, StridedDepthIsFetchedAtItsOwnSize) {
+TEST_F(GxCopyTest, StridedDepthIsFetchedAtItsOwnSize) {
     GX__SetTexCopySrc(0, 0, 32, 32);
     GX__SetTexCopyDst(64, 32, GX_TF_Z24X8, GX_FALSE);
     GX__CopyTex(kGuestBase, GX_FALSE);
     Drain();
     EXPECT_EQ(aurora::gx::g_gxState.copyTextures.at(GuestToHostPtr(kGuestBase)).width, 32u);
-    EXPECT_EQ(Read(kGuestBase), 0x50);
+    EXPECT_EQ(Read(kGuestBase), PixelOf(kGuestBase));
     EXPECT_EQ(g_guestBytes[512], 0);
 }
 
-TEST_P(GxCopyTest, SmallDepthProbesKeepTheirOwnReadback) {
+TEST_F(GxCopyTest, SmallDepthProbesKeepTheirOwnReadback) {
     Copy(kGuestBase, GX_FALSE, GX_TF_Z24X8, 8, 8);
     EXPECT_TRUE(g_heldPages.empty());
     Copy(kGuestBase, GX_FALSE, GX_TF_Z24X8, 16, 8);
     EXPECT_FALSE(g_heldPages.empty());
 }
 
-TEST_P(GxCopyTest, NeighboursOfACopyDoNotFetchIt) {
-    constexpr uint32_t copy = kGuestBase + 0x800; // spans pages 0 to 2
-    Copy(copy, GX_FALSE, GX_TF_RGBA8, 48, 40);
+TEST_F(GxCopyTest, NeighboursOfACopyDoNotFetchIt) {
+    Copy(kCopy, GX_FALSE, GX_TF_RGBA8, 48, 40);
     ASSERT_EQ(g_heldPages.size(), 6u);
-    Write(kGuestBase + 16, 1);
-    Read(kGuestBase + 0x2ff0);
+    Write(kBefore, 1);
+    Read(kAfterLarge);
     EXPECT_EQ(g_downloads, 0u);
     EXPECT_EQ(g_heldPages.size(), 2u);
     // the outer pages are busy, so the next copy leaves them open
-    Copy(copy, GX_FALSE, GX_TF_RGBA8, 48, 40);
+    Copy(kCopy, GX_FALSE, GX_TF_RGBA8, 48, 40);
     EXPECT_EQ(g_heldPages.size(), 2u);
-    EXPECT_EQ(Read(kGuestBase + 0x1000), 0x58);
-    EXPECT_EQ(g_guestBytes[0x800], 0x58);
+    EXPECT_EQ(Read(kGuestBase + 0x1000), PixelOf(kCopy));
+    EXPECT_EQ(g_guestBytes[0x800], PixelOf(kCopy));
     EXPECT_EQ(g_guestBytes[16], 1);
     EXPECT_EQ(g_downloads, 1u);
     // a destination the game reads is held whole, and a busy neighbour may not hide the next read
     g_guestBytes[0x800] = 0;
-    Copy(copy, GX_FALSE, GX_TF_RGBA8, 48, 40);
+    Copy(kCopy, GX_FALSE, GX_TF_RGBA8, 48, 40);
     EXPECT_EQ(g_heldPages.size(), 6u);
-    Write(kGuestBase + 16, 2);
-    EXPECT_EQ(Read(copy), 0x58);
+    Write(kBefore, 2);
+    EXPECT_EQ(Read(kCopy), PixelOf(kCopy));
 }
 
-TEST_P(GxCopyTest, InvalidateRearmsAPageOpenedByANeighbour) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    Copy(address, GX_FALSE);
+TEST_F(GxCopyTest, InvalidateRearmsAPageOpenedByANeighbour) {
+    Copy(kCopy, GX_FALSE);
     for (int i = 0; i < 2; ++i) {
-        Write(kGuestBase + 16, 1);
+        Write(kBefore, 1);
         ASSERT_TRUE(g_heldPages.empty());
-        Flush(address, 256, true);
+        Flush(kCopy, 256, true);
         EXPECT_EQ(g_heldPages.size(), 2u);
     }
-    EXPECT_EQ(Read(address), 0x58);
+    EXPECT_EQ(Read(kCopy), PixelOf(kCopy));
     EXPECT_EQ(g_guestBytes[16], 1);
     EXPECT_EQ(g_downloads, 1u);
     EXPECT_TRUE(g_heldPages.empty());
 }
 
-TEST_P(GxCopyTest, ANewCopyReplacesCpuDataThatPredatesTheInvalidate) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    CopyUntilUnheld(address, 32, 32);
-    Write(address + 0xf8, 0x81);
-    Flush(address + 0x800, 32, true);
-    Copy(address, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    EXPECT_EQ(Read(address + 0xf8), 0x58);
+TEST_F(GxCopyTest, ANewCopyReplacesCpuDataThatPredatesTheInvalidate) {
+    CopyUntilUnheld(kCopy, 32, 32);
+    Write(kCopy + 0xf8, 0x81);
+    Flush(kSecondPage, 32, true);
+    CopyPage(kCopy);
+    EXPECT_EQ(Read(kCopy + 0xf8), PixelOf(kCopy));
 }
 
-TEST_P(GxCopyTest, ReusedBufferKeepsBytesWrittenBeforeRearming) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    Copy(address, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Write(kGuestBase + 16, 1);
-    Write(address + 0x10, 0);
-    Flush(address + 0x800, 32, true);
-    Write(address + 0x800, 7);
-    Flush(address + 0x800, 32);
-    EXPECT_EQ(Read(address + 0x10), 0);
-    EXPECT_EQ(Read(address + 0x800), 7);
-}
-
-TEST_P(GxCopyTest, AnOldInvalidateDoesNotSurviveOpeningThePage) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    for (bool rearm : {false, true}) {
-        Copy(address, GX_FALSE, GX_TF_RGBA8, 32, 32);
-        Flush(address, 0x1000, true);
-        Write(kGuestBase + 16, 1);
-        Write(address + 0x10, 0);
-        if (rearm) Flush(address + 0x200, 32, true);
-        Write(address + 0x800, 7);
-        Flush(address + 0x800, 32);
-        EXPECT_EQ(Read(address + 0x10), 0);
+TEST_F(GxCopyTest, AReusedBufferKeepsTheBytesTheCpuWrote) {
+    struct Case {
+        const char* name;
+        bool unheld;
+        uint32_t invalidatedBefore; // bytes from the start of the copy
+        uint32_t rearmed;           // the line invalidated between the two writes
+        bool flushWholeCopy;
+    };
+    for (const Case& test : {
+             Case{"rearmed on the other page", false, 0, kSecondPage, false},
+             Case{"an old invalidate", false, 0x1000, 0, false},
+             Case{"an old invalidate, rearmed", false, 0x1000, kCopy + 0x200, false},
+             Case{"an unheld copy rearmed while clean", true, 32, 0, false},
+             Case{"written back and invalidated as a whole", false, 0, 0, true},
+         }) {
+        SCOPED_TRACE(test.name);
+        ResetCopies();
+        if (test.unheld) {
+            CopyUntilUnheld(kCopy, 32, 32);
+        } else {
+            CopyPage(kCopy);
+        }
+        if (test.invalidatedBefore) Flush(kCopy, test.invalidatedBefore, true);
+        Write(kBefore, 1);
+        Write(kCopy + 0x10, 0);
+        if (test.rearmed) Flush(test.rearmed, 32, true);
+        Write(kSecondPage, 7);
+        if (test.flushWholeCopy) {
+            Flush(kCopy, 0x1000);
+            Flush(kCopy, 0x1000, true);
+        } else {
+            Flush(kSecondPage, 32);
+        }
+        EXPECT_EQ(Read(kCopy + 0x10), 0);
+        EXPECT_EQ(Read(kSecondPage), 7);
     }
 }
 
-TEST_P(GxCopyTest, SplitInvalidationOfAReusedCopyDownloadsOnce) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    Copy(address, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Write(kGuestBase + 16, 1);
-    Write(address + 0xf8, 0x81);
-    Write(kGuestBase + 0x1900, 1);
-    Flush(address, 0x800, true);
+TEST_F(GxCopyTest, SplitInvalidationOfAReusedCopyDownloadsOnce) {
+    CopyPage(kCopy);
+    Write(kBefore, 1);
+    Write(kCopy + 0xf8, 0x81);
+    Write(kAfter, 1);
+    Flush(kCopy, 0x800, true);
     // the renderer has retired the texture and samples the untouched half from ram
-    EXPECT_EQ(g_guestBytes[0x1000], 0x58);
-    Write(address + 0x900, 0x12);
-    Flush(address + 0x800, 0x800);
-    Flush(address + 0x800, 0x800, true);
-    EXPECT_EQ(Read(address + 0xf8), 0x81);
-    EXPECT_EQ(Read(address + 0x800), 0x58);
-    EXPECT_EQ(Read(address + 0x900), 0x12);
-    EXPECT_EQ(Read(address + 0x940), 0x58);
+    EXPECT_EQ(g_guestBytes[0x1000], PixelOf(kCopy));
+    Write(kCopy + 0x900, 0x12);
+    Flush(kSecondPage, 0x800);
+    Flush(kSecondPage, 0x800, true);
+    EXPECT_EQ(Read(kCopy + 0xf8), 0x81);
+    EXPECT_EQ(Read(kSecondPage), PixelOf(kCopy));
+    EXPECT_EQ(Read(kCopy + 0x900), 0x12);
+    EXPECT_EQ(Read(kCopy + 0x940), PixelOf(kCopy));
     EXPECT_EQ(g_downloads, 1u);
 }
 
-TEST_P(GxCopyTest, UnheldCopyLosesOnlyWrittenCacheLinesAfterDownload) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    CopyUntilUnheld(address, 32, 32);
-    Write(address + 0xf8, 0x81);
-    Flush(address + 0x800, 32, true);
-    ASSERT_EQ(Read(address + 0x800), 0x58);
-    Write(address + 0x900, 0x12);
-    InvalidateInOrder(address + 0xfe0, 32);
-    Flush(address + 0x900, 0x700, true);
-    EXPECT_EQ(Read(address + 0x900), 0x12);
-    EXPECT_EQ(Read(address + 0x940), 0x58);
-    EXPECT_EQ(Read(address + 0xfc0), 0x58);
-    EXPECT_EQ(Read(address + 0xfe0), 0);
+TEST_F(GxCopyTest, UnheldCopyLosesOnlyWrittenCacheLinesAfterDownload) {
+    CopyUntilUnheld(kCopy, 32, 32);
+    Write(kCopy + 0xf8, 0x81);
+    Flush(kSecondPage, 32, true);
+    ASSERT_EQ(Read(kSecondPage), PixelOf(kCopy));
+    Write(kCopy + 0x900, 0x12);
+    InvalidateInOrder(kCopy + 0xfe0, 32);
+    Flush(kCopy + 0x900, 0x700, true);
+    EXPECT_EQ(Read(kCopy + 0x900), 0x12);
+    EXPECT_EQ(Read(kCopy + 0x940), PixelOf(kCopy));
+    EXPECT_EQ(Read(kCopy + 0xfc0), PixelOf(kCopy));
+    EXPECT_EQ(Read(kCopy + 0xfe0), 0);
     EXPECT_EQ(g_downloads, 1u);
 }
 
-TEST_P(GxCopyTest, RearmingCleanMiddleDoesNotLoseDrawnOnTexturesLastPage) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    Copy(address, GX_FALSE, GX_TF_RGBA8, 48, 40);
-    Write(kGuestBase + 16, 1);
-    Write(kGuestBase + 0x2ff0, 1);
-    Flush(address + 0x1000, 32, true);
-    Write(address + 0x10, 7);
-    Flush(address, 0x1e00);
-    EXPECT_EQ(Read(address + 0x10), 7);
-    EXPECT_EQ(Read(kGuestBase + 0x2000), 0x58);
+TEST_F(GxCopyTest, SplitFlushPublishesOnlyItsRangesBeforeWriteBack) {
+    CopyPage(kCopy);
+    Write(kBefore, 1);
+    Write(kCopy + 0x10, 0);
+    Write(kSecondPage, 7);
+    Flush(kCopy, 32);
+    Flush(kCopy + 0x40, 0x7c0);
+    Flush(kSecondPage, 0x800);
+    Flush(kCopy, 0x1000, true);
+    EXPECT_EQ(Read(kCopy + 0x10), 0);
+    EXPECT_EQ(Read(kCopy + 0x20), PixelOf(kCopy));
+    EXPECT_EQ(Read(kCopy + 0x40), 0);
+    EXPECT_EQ(Read(kSecondPage), 7);
 }
 
-TEST_P(GxCopyTest, FlushRetiresPixelsDeferredByTheSameWriteBack) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    Copy(address, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Write(kGuestBase + 16, 1);
-    Write(address + 0x10, 0);
-    Write(address + 0x800, 7);
-    Flush(address, 0x1000);
-    Flush(address, 0x1000, true);
-    EXPECT_EQ(Read(address + 0x10), 0);
-    EXPECT_EQ(Read(address + 0x800), 7);
+TEST_F(GxCopyTest, DrawingAfterRearmingACleanCopyPreservesOtherPages) {
+    CopyUntilUnheld(kCopy, 32, 32);
+    Flush(kCopy, 32, true);
+    Write(kCopy + 0x10, 7);
+    Flush(kCopy, 32);
+    EXPECT_EQ(g_guestBytes[0x1000], PixelOf(kCopy));
+    EXPECT_EQ(Read(kCopy + 0x10), 7);
 }
 
-TEST_P(GxCopyTest, SplitFlushPublishesOnlyItsRangesBeforeWriteBack) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    Copy(address, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Write(kGuestBase + 16, 1);
-    Write(address + 0x10, 0);
-    Write(address + 0x800, 7);
-    Flush(address, 32);
-    Flush(address + 0x40, 0x7c0);
-    Flush(address + 0x800, 0x800);
-    Flush(address, 0x1000, true);
-    EXPECT_EQ(Read(address + 0x10), 0);
-    EXPECT_EQ(Read(address + 0x20), 0x58);
-    EXPECT_EQ(Read(address + 0x40), 0);
-    EXPECT_EQ(Read(address + 0x800), 7);
+TEST_F(GxCopyTest, AnotherCopyOnARearmedPageStillExposesBufferReuse) {
+    struct Case {
+        bool editRearmedPage, reuseBuffer;
+    };
+    for (const auto& [editRearmedPage, reuseBuffer] : {Case{false, true}, Case{true, true}, Case{true, false}}) {
+        SCOPED_TRACE(::testing::Message() << "edit " << editRearmedPage << ", reuse " << reuseBuffer);
+        ResetCopies();
+        CopyPage(kCopy);
+        Write(kAfter, 1);
+        Flush(kSecondPage, 32, true);
+        if (editRearmedPage) Write(kSecondPage + 0x20, 9);
+        Copy(kGuestBase + 0x1a00, GX_FALSE);
+        Write(kBefore, 1);
+        if (reuseBuffer) {
+            Write(kCopy + 0x10, 0);
+        } else {
+            Write(kAfter, 2);
+        }
+        Write(kSecondPage, 7);
+        Flush(kCopy, 32);
+        Flush(kSecondPage, 32);
+        EXPECT_EQ(Read(kCopy + 0x10), reuseBuffer ? 0 : PixelOf(kCopy));
+        if (editRearmedPage) EXPECT_EQ(Read(kSecondPage + 0x20), 9);
+    }
 }
 
-TEST_P(GxCopyTest, DrawingAfterRearmingACleanCopyPreservesOtherPages) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    CopyUntilUnheld(address, 32, 32);
-    Flush(address, 32, true);
-    Write(address + 0x10, 7);
-    Flush(address, 32);
-    EXPECT_EQ(g_guestBytes[0x1000], 0x58);
-    EXPECT_EQ(Read(address + 0x10), 7);
-}
-
-TEST_P(GxCopyTest, ReuseAfterRearmingACleanCopyLeavesTheOpenPageAlone) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    CopyUntilUnheld(address, 32, 32);
-    Flush(address, 32, true);
-    Write(kGuestBase + 16, 1);
-    Write(address + 0x10, 0);
-    Write(address + 0x800, 7);
-    Flush(address + 0x800, 32);
-    EXPECT_EQ(Read(address + 0x10), 0);
-    EXPECT_EQ(Read(address + 0x800), 7);
-}
-
-TEST_P(GxCopyTest, AnotherCopyHoldingARearmedPageExposesBufferReuse) {
-    constexpr uint32_t a = kGuestBase + 0x800;
-    Copy(a, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Write(kGuestBase + 0x1900, 1);
-    Flush(a + 0x800, 32, true);
-    Copy(kGuestBase + 0x1a00, GX_FALSE);
-    Write(kGuestBase + 16, 1);
-    Write(a + 0x10, 0);
-    Write(a + 0x800, 7);
-    Flush(a, 32);
-    Flush(a + 0x800, 32);
-    EXPECT_EQ(Read(a + 0x10), 0);
-}
-
-TEST_P(GxCopyTest, AnotherHoldExposesReuseAfterAWriteToTheRearmedPage) {
-    constexpr uint32_t a = kGuestBase + 0x800;
-    Copy(a, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Write(kGuestBase + 0x1900, 1);
-    Flush(a + 0x800, 32, true);
-    Write(a + 0x820, 9);
-    Copy(kGuestBase + 0x1a00, GX_FALSE);
-    Write(kGuestBase + 16, 1);
-    Write(a + 0x10, 0);
-    Write(a + 0x800, 7);
-    Flush(a, 32);
-    Flush(a + 0x800, 32);
-    EXPECT_EQ(Read(a + 0x10), 0);
-    EXPECT_EQ(Read(a + 0x820), 9);
-}
-
-TEST_P(GxCopyTest, AWriteOutsideTheRearmedCopyDoesNotSignalReuse) {
-    constexpr uint32_t a = kGuestBase + 0x800;
-    Copy(a, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Write(kGuestBase + 0x1900, 1);
-    Flush(a + 0x800, 32, true);
-    Write(a + 0x820, 9);
-    Copy(kGuestBase + 0x1a00, GX_FALSE);
-    Write(kGuestBase + 16, 1);
-    Write(kGuestBase + 0x1900, 2);
-    Write(a + 0x800, 7);
-    Flush(a, 32);
-    Flush(a + 0x800, 32);
-    EXPECT_EQ(Read(a + 0x10), 0x58);
-    EXPECT_EQ(Read(a + 0x820), 9);
-}
-
-TEST_P(GxCopyTest, FirstHoldOfADirtyUnheldCopyExposesReuseOnTheSharedPage) {
-    constexpr uint32_t b = kGuestBase + 0x400, a = kGuestBase + 0x1800;
-    CopyUntilUnheld(b, 32, 32);
-    Write(b + 0x10, 7);
-    Write(a + 0x810, 0x33);
-    Copy(a, GX_FALSE, GX_TF_RGBA8, 32, 32);
+TEST_F(GxCopyTest, FirstHoldOfADirtyUnheldCopyExposesReuseOnTheSharedPage) {
+    constexpr uint32_t lower = kGuestBase + 0x400, upper = kGuestBase + 0x1800;
+    CopyUntilUnheld(lower, 32, 32);
+    Write(lower + 0x10, 7);
+    Write(upper + 0x810, 0x33);
+    CopyPage(upper);
     Write(kGuestBase + 0x1700, 1);
-    Flush(b + 0xc00, 32, true);
+    Flush(lower + 0xc00, 32, true);
     Write(kGuestBase + 0x2900, 1);
-    Write(a + 0x810, 0x33);
-    Write(a, 7);
-    Flush(a + 0x800, 32);
-    Flush(a, 32);
-    EXPECT_EQ(Read(a + 0x810), 0x33);
-    EXPECT_EQ(Read(a), 7);
+    Write(upper + 0x810, 0x33);
+    Write(upper, 7);
+    Flush(upper + 0x800, 32);
+    Flush(upper, 32);
+    EXPECT_EQ(Read(upper + 0x810), 0x33);
+    EXPECT_EQ(Read(upper), 7);
     EXPECT_TRUE(g_heldPages.empty());
-    EXPECT_EQ(Read(b + 0x10), 7);
+    EXPECT_EQ(Read(lower + 0x10), 7);
 }
 
-TEST_P(GxCopyTest, FirstHoldOfABusyEdgeDoesNotImplyReuseOfItsNeighbour) {
-    constexpr uint32_t b = kGuestBase + 0x400, a = kGuestBase + 0x2800;
+TEST_F(GxCopyTest, FirstHoldOfABusyEdgeDoesNotImplyReuseOfItsNeighbour) {
+    constexpr uint32_t lower = kGuestBase + 0x400, upper = kGuestBase + 0x2800;
     Flush(kGuestBase + 0x5000, 32, true);
-    Copy(b, GX_FALSE, GX_TF_RGBA8, 48, 40);
+    Copy(lower, GX_FALSE, GX_TF_RGBA8, 48, 40);
     for (int i = 0; !g_heldPages.empty() && i < 99; ++i) {
-        Write(kGuestBase + 16, 1);
-        Write(b + 0x1000, 7);
-        Copy(b, GX_FALSE, GX_TF_RGBA8, 48, 40);
+        Write(kBefore, 1);
+        Write(lower + 0x1000, 7);
+        Copy(lower, GX_FALSE, GX_TF_RGBA8, 48, 40);
     }
     ASSERT_TRUE(g_heldPages.empty());
-    Copy(a, GX_FALSE, GX_TF_RGBA8, 32, 32);
+    CopyPage(upper);
     Write(kGuestBase + 0x2700, 1);
-    Write(b + 0x10, 7);
-    Flush(b + 0x1000, 32, true);
+    Write(lower + 0x10, 7);
+    Flush(lower + 0x1000, 32, true);
     Write(kGuestBase + 0x3900, 1);
-    Write(a, 7);
-    Flush(a, 32);
-    EXPECT_EQ(Read(a), 7);
-    EXPECT_EQ(Read(kGuestBase + 0x3000), 0x78);
+    Write(upper, 7);
+    Flush(upper, 32);
+    EXPECT_EQ(Read(upper), 7);
+    EXPECT_EQ(Read(kGuestBase + 0x3000), PixelOf(upper));
 }
 
-TEST_P(GxCopyTest, ReleasingADirtyCopyLeavesOtherHoldsOnTheSharedPage) {
-    constexpr uint32_t b = kGuestBase + 0x400, c = kGuestBase + 0x1500, a = kGuestBase + 0x1800;
-    CopyUntilUnheld(b, 32, 32);
-    Write(b + 0xc10, 7);
-    Copy(c, GX_FALSE);
-    Copy(a, GX_FALSE, GX_TF_RGBA8, 32, 32);
+TEST_F(GxCopyTest, ReleasingADirtyCopyLeavesOtherHoldsOnTheSharedPage) {
+    constexpr uint32_t lower = kGuestBase + 0x400, middle = kGuestBase + 0x1500, upper = kGuestBase + 0x1800;
+    CopyUntilUnheld(lower, 32, 32);
+    Write(lower + 0xc10, 7);
+    Copy(middle, GX_FALSE);
+    CopyPage(upper);
     Write(kGuestBase + 0x1700, 1);
-    Flush(c, 32, true);
-    Flush(a, 32, true);
-    Flush(b, 32, true);
+    Flush(middle, 32, true);
+    Flush(upper, 32, true);
+    Flush(lower, 32, true);
     ASSERT_EQ(g_heldPages.size(), 6u);
 
-    InvalidateInOrder(b, 32);
+    InvalidateInOrder(lower, 32);
     EXPECT_EQ(g_heldPages.size(), 4u);
-    InvalidateInOrder(c, 32);
+    InvalidateInOrder(middle, 32);
     EXPECT_EQ(g_heldPages.size(), 4u);
     Write(kGuestBase + 0x2900, 1);
-    Write(a, 7);
-    Flush(a, 32);
-    EXPECT_EQ(Read(a + 0x810), 0x68);
-    EXPECT_EQ(Read(b + 0xc10), 7);
+    Write(upper, 7);
+    Flush(upper, 32);
+    EXPECT_EQ(Read(upper + 0x810), PixelOf(upper));
+    EXPECT_EQ(Read(lower + 0xc10), 7);
     EXPECT_TRUE(g_heldPages.empty());
 }
 
-TEST_P(GxCopyTest, OnlyIndependentHoldsCountWhenSeveralCopiesRearmTheSamePage) {
-    constexpr uint32_t a = kGuestBase + 0x800;
+TEST_F(GxCopyTest, OnlyIndependentHoldsCountWhenSeveralCopiesRearmTheSamePage) {
     for (bool release : {false, true}) {
-        Copy(a, GX_FALSE, GX_TF_RGBA8, 32, 32);
+        CopyPage(kCopy);
         Copy(kGuestBase + 0x200, GX_FALSE);
-        Write(kGuestBase + 16, 1);
+        Write(kBefore, 1);
         Flush(kGuestBase + 0x200, 32, true);
-        Flush(a, 32, true);
+        Flush(kCopy, 32, true);
         Copy(kGuestBase + 0x400, GX_FALSE);
         if (release) InvalidateInOrder(kGuestBase + 0x400, 256);
 
-        Write(kGuestBase + 0x1900, 1);
-        Write(a + 0x810, 0);
-        Write(a, 7);
-        Flush(a + 0x800, 32);
-        Flush(a, 32);
-        EXPECT_EQ(Read(a + 0x810), release ? 0x58 : 0);
+        Write(kAfter, 1);
+        Write(kCopy + 0x810, 0);
+        Write(kCopy, 7);
+        Flush(kSecondPage, 32);
+        Flush(kCopy, 32);
+        EXPECT_EQ(Read(kCopy + 0x810), release ? PixelOf(kCopy) : 0);
     }
 }
 
-TEST_P(GxCopyTest, StridedReplacementKeepsPendingPixelsBetweenItsRows) {
-    constexpr uint32_t a = kGuestBase + 0x800;
-    CopyUntilUnheld(a, 32, 32);
-    Write(a + 0xf8, 0x81);
-    Flush(a + 0x800, 32, true);
-    ASSERT_EQ(Read(a + 0x800), 0x58);
+TEST_F(GxCopyTest, StridedReplacementKeepsPendingPixelsBetweenItsRows) {
+    CopyUntilUnheld(kCopy, 32, 32);
+    Write(kCopy + 0xf8, 0x81);
+    Flush(kSecondPage, 32, true);
+    ASSERT_EQ(Read(kSecondPage), PixelOf(kCopy));
 
     GX__SetTexCopySrc(0, 0, 8, 40);
     GX__SetTexCopyDst(16, 40, GX_TF_RGBA8, GX_FALSE);
-    GX__CopyTex(a, GX_FALSE);
-    Flush(a + 0x880, 32, true);
-    EXPECT_EQ(Read(a + 0x880), 0x58);
+    GX__CopyTex(kCopy, GX_FALSE);
+    Flush(kCopy + 0x880, 32, true);
+    EXPECT_EQ(Read(kCopy + 0x880), PixelOf(kCopy));
 }
 
-TEST_P(GxCopyTest, SuccessiveReplacementsKeepOnlyUnclaimedPixels) {
-    constexpr uint32_t a = kGuestBase + 0x800;
-    CopyUntilUnheld(a, 32, 32);
-    Write(a + 0xf8, 0x81);
-    Flush(a + 0x800, 32, true);
-    ASSERT_EQ(Read(a + 0x800), 0x58);
+TEST_F(GxCopyTest, SuccessiveReplacementsKeepOnlyUnclaimedPixels) {
+    CopyUntilUnheld(kCopy, 32, 32);
+    Write(kCopy + 0xf8, 0x81);
+    Flush(kSecondPage, 32, true);
+    ASSERT_EQ(Read(kSecondPage), PixelOf(kCopy));
 
     GX__SetTexCopySrc(0, 0, 8, 40);
     GX__SetTexCopyDst(16, 40, GX_TF_RGBA8, GX_FALSE);
-    GX__CopyTex(a, GX_FALSE);
-    Copy(a, GX_FALSE);
-    Copy(a + 0x8c0, GX_FALSE, GX_TF_RGBA8, 4, 4);
-    InvalidateInOrder(a + 0x8a0, 32);
-    Flush(a + 0x820, 0xe0, true);
-    EXPECT_EQ(Read(a + 0x8c0), 0x60);
-    EXPECT_EQ(Read(a + 0x820), 0);
-    EXPECT_EQ(Read(a + 0x880), 0x58);
-    EXPECT_EQ(Read(a + 0x8a0), 0);
+    GX__CopyTex(kCopy, GX_FALSE);
+    Copy(kCopy, GX_FALSE);
+    Copy(kCopy + 0x8c0, GX_FALSE, GX_TF_RGBA8, 4, 4);
+    InvalidateInOrder(kCopy + 0x8a0, 32);
+    Flush(kCopy + 0x820, 0xe0, true);
+    EXPECT_EQ(Read(kCopy + 0x8c0), PixelOf(kCopy + 0x8c0));
+    EXPECT_EQ(Read(kCopy + 0x820), 0);
+    EXPECT_EQ(Read(kCopy + 0x880), PixelOf(kCopy));
+    EXPECT_EQ(Read(kCopy + 0x8a0), 0);
 }
 
-TEST_P(GxCopyTest, PendingPixelsNeverReplaceANewerOverlappingCopy) {
-    constexpr uint32_t newer = kGuestBase + 0x400, older = kGuestBase + 0x800;
+TEST_F(GxCopyTest, PendingPixelsNeverReplaceANewerOverlappingCopy) {
+    constexpr uint32_t newer = kGuestBase + 0x400, older = kCopy;
     CopyUntilUnheld(newer, 32, 32);
-    Copy(older, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Copy(newer, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Write(kGuestBase + 16, 1);
+    CopyPage(older);
+    CopyPage(newer);
+    Write(kBefore, 1);
     Write(kGuestBase + 0x1700, 7);
     Flush(kGuestBase + 0x1700, 32);
     Flush(newer, 0x1000, true);
-    EXPECT_EQ(Read(kGuestBase + 0x900), 0x54);
+    EXPECT_EQ(Read(kGuestBase + 0x900), PixelOf(newer));
     EXPECT_EQ(Read(kGuestBase + 0x1700), 7);
 }
 
-TEST_P(GxCopyTest, LateReadOfAnOlderUnheldCopyKeepsNewerPendingPixels) {
-    constexpr uint32_t older = kGuestBase + 0x400, newer = kGuestBase + 0x800;
-    CopyUntilUnheld(older, 32, 32);
-    Copy(newer, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Write(kGuestBase + 16, 1);
-    Write(kGuestBase + 0x1700, 7);
-    Flush(kGuestBase + 0x1700, 32);
+TEST_F(GxCopyTest, OlderUnheldCopyAndNewerPendingPixelsSurviveEitherInvalidateOrder) {
+    constexpr uint32_t older = kGuestBase + 0x400, newer = kCopy;
+    for (const bool newerFirst : {false, true}) {
+        SCOPED_TRACE(newerFirst);
+        ResetCopies();
+        CopyUntilUnheld(older, 32, 32);
+        CopyPage(newer);
+        Write(kBefore, 1);
+        Write(kGuestBase + 0x1700, 7);
+        Flush(kGuestBase + 0x1700, 32);
 
-    Flush(older, 32, true);
-    EXPECT_EQ(Read(older), 0x54);
-    Flush(newer + 0x100, 32, true);
-    EXPECT_EQ(Read(newer + 0x100), 0x58);
-    EXPECT_EQ(Read(newer + 0x120), 0);
+        if (newerFirst) Flush(newer + 0x100, 32, true);
+        Flush(older, 32, true);
+        EXPECT_EQ(Read(older), PixelOf(older));
+        if (!newerFirst) Flush(newer + 0x100, 32, true);
+        EXPECT_EQ(Read(newer + 0x100), PixelOf(newer));
+        EXPECT_EQ(Read(newer + 0x120), 0);
+    }
 }
 
-TEST_P(GxCopyTest, NewerReadbackKeepsTheUncoveredPartOfAnOlderUnheldCopy) {
-    constexpr uint32_t older = kGuestBase + 0x400, newer = kGuestBase + 0x800;
+TEST_F(GxCopyTest, NewerReadbackKeepsTheUncoveredPartOfAnOlderUnheldCopy) {
+    constexpr uint32_t older = kGuestBase + 0x400, newer = kCopy;
     CopyUntilUnheld(older, 32, 32);
-    Copy(newer, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    ASSERT_EQ(Read(newer), 0x58);
+    CopyPage(newer);
+    ASSERT_EQ(Read(newer), PixelOf(newer));
     Flush(older, 32, true);
-    EXPECT_EQ(Read(older), 0x54);
-    EXPECT_EQ(Read(newer), 0x58);
-    EXPECT_EQ(Read(older + 0xfff), 0x58);
+    EXPECT_EQ(Read(older), PixelOf(older));
+    EXPECT_EQ(Read(newer), PixelOf(newer));
+    EXPECT_EQ(Read(older + 0xfff), PixelOf(newer));
 }
 
-TEST_P(GxCopyTest, PendingReadbackKeepsTheOlderCopyRearmedByTheSameInvalidate) {
-    constexpr uint32_t older = kGuestBase + 0x400, newer = kGuestBase + 0x800;
-    CopyUntilUnheld(older, 32, 32);
-    Copy(newer, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Write(kGuestBase + 16, 1);
-    Write(kGuestBase + 0x1700, 7);
-    Flush(kGuestBase + 0x1700, 32);
-
-    Flush(newer + 0x100, 32, true);
-    Flush(older, 32, true);
-    EXPECT_EQ(Read(older), 0x54);
-    EXPECT_EQ(Read(newer + 0x100), 0x58);
-    EXPECT_EQ(Read(newer + 0x120), 0);
-}
-
-TEST_P(GxCopyTest, StridedReadbackPreservesDirtyPagesAndLeavesCleanGapsForTheOlderCopy) {
-    constexpr uint32_t older = kGuestBase + 0x400, newer = kGuestBase + 0x800;
+TEST_F(GxCopyTest, StridedReadbackPreservesDirtyPagesAndLeavesCleanGapsForTheOlderCopy) {
+    constexpr uint32_t older = kGuestBase + 0x400, newer = kCopy;
     CopyUntilUnheld(older, 32, 32);
     Write(older + 16, 7);
     GX__SetTexCopySrc(0, 0, 8, 40);
     GX__SetTexCopyDst(16, 40, GX_TF_RGBA8, GX_FALSE);
     GX__CopyTex(newer, GX_FALSE);
-    ASSERT_EQ(Read(newer), 0x58);
+    ASSERT_EQ(Read(newer), PixelOf(newer));
     Flush(newer + 0x800, 0x100, true);
-    EXPECT_EQ(Read(newer + 0x880), 0x54);
-    EXPECT_EQ(Read(newer + 0x800), 0x58);
+    EXPECT_EQ(Read(newer + 0x880), PixelOf(older));
+    EXPECT_EQ(Read(newer + 0x800), PixelOf(newer));
     EXPECT_EQ(Read(newer + 0x980), 0);
     EXPECT_EQ(Read(older + 16), 7);
     EXPECT_EQ(Read(older), 0);
 }
 
-TEST_P(GxCopyTest, PlainFlushKeepsAnInvalidateOnAStillHeldPage) {
-    constexpr uint32_t a = kGuestBase + 0x800;
-    CopyUntilUnheld(a, 32, 32);
-    Write(a + 0xf8, 0x81);
-    Flush(a + 0x800, 32, true);
-    Flush(a + 0x800, 32);
-    EXPECT_EQ(Read(a + 0x800), 0x58);
-    EXPECT_EQ(Read(a + 0xf8), 0x81);
+TEST_F(GxCopyTest, WiderFlushPublishesOnlyTheGapsBetweenHeldRequests) {
+    CopyUntilUnheld(kCopy, 32, 32);
+    Write(kCopy + 0xf8, 0x81);
+    Flush(kCopy + 0x820, 32, true);
+    Flush(kCopy + 0x860, 32, true);
+    Flush(kSecondPage, 0xa0);
+    EXPECT_EQ(Read(kCopy + 0x820), PixelOf(kCopy));
+    EXPECT_EQ(Read(kCopy + 0x860), PixelOf(kCopy));
+    Flush(kSecondPage, 0xc0, true);
+    EXPECT_EQ(Read(kSecondPage), 0);
+    EXPECT_EQ(Read(kCopy + 0x840), 0);
+    EXPECT_EQ(Read(kCopy + 0x880), 0);
+    EXPECT_EQ(Read(kCopy + 0x8a0), PixelOf(kCopy));
 }
 
-TEST_P(GxCopyTest, WiderFlushPublishesOnlyTheGapsBetweenHeldRequests) {
-    constexpr uint32_t a = kGuestBase + 0x800;
-    CopyUntilUnheld(a, 32, 32);
-    Write(a + 0xf8, 0x81);
-    Flush(a + 0x820, 32, true);
-    Flush(a + 0x860, 32, true);
-    Flush(a + 0x800, 0xa0);
-    EXPECT_EQ(Read(a + 0x820), 0x58);
-    EXPECT_EQ(Read(a + 0x860), 0x58);
-    Flush(a + 0x800, 0xc0, true);
-    EXPECT_EQ(Read(a + 0x800), 0);
-    EXPECT_EQ(Read(a + 0x840), 0);
-    EXPECT_EQ(Read(a + 0x880), 0);
-    EXPECT_EQ(Read(a + 0x8a0), 0x58);
-}
-
-TEST_P(GxCopyTest, LaterInvalidatesOnlyFillRequestedAndUnchangedPixels) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    CopyUntilUnheld(address, 32, 32);
-    Write(address + 0xf8, 0x81);
-    Flush(address + 0x800, 32, true);
-    EXPECT_EQ(Read(address + 0x800), 0x58);
-    EXPECT_EQ(Read(address + 0x820), 0);
-    Write(address + 0x808, 0);
-    Flush(address + 0x810, 48, true);
-    EXPECT_EQ(Read(address + 0x808), 0);
-    EXPECT_EQ(Read(address + 0x820), 0x58);
-    Write(address + 0x840, 0x12);
-    Flush(address + 0x840, 32, true);
-    EXPECT_EQ(Read(address + 0x840), 0x12);
+TEST_F(GxCopyTest, LaterInvalidatesOnlyFillRequestedAndUnchangedPixels) {
+    CopyUntilUnheld(kCopy, 32, 32);
+    Write(kCopy + 0xf8, 0x81);
+    Flush(kSecondPage, 32, true);
+    EXPECT_EQ(Read(kSecondPage), PixelOf(kCopy));
+    EXPECT_EQ(Read(kCopy + 0x820), 0);
+    Write(kCopy + 0x808, 0);
+    Flush(kCopy + 0x810, 48, true);
+    EXPECT_EQ(Read(kCopy + 0x808), 0);
+    EXPECT_EQ(Read(kCopy + 0x820), PixelOf(kCopy));
+    Write(kCopy + 0x840, 0x12);
+    Flush(kCopy + 0x840, 32, true);
+    EXPECT_EQ(Read(kCopy + 0x840), 0x12);
     EXPECT_EQ(g_downloads, 1u);
 }
 
-TEST_P(GxCopyTest, FlushOfADrawnOnBufferKeepsTheCleanOpenEdge) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    Copy(address, GX_FALSE, GX_TF_RGBA8, 48, 40);
-    Write(kGuestBase + 16, 1);
-    Write(kGuestBase + 0x2ff0, 1);
-    Write(address + 0x10, 7);
-    Flush(address, 0x1e00);
-    EXPECT_EQ(Read(address + 0x10), 7);
-    EXPECT_EQ(Read(kGuestBase + 0x2000), 0x58);
+TEST_F(GxCopyTest, FlushOfADrawnOnBufferKeepsTheCleanOpenEdge) {
+    for (const bool rearmMiddle : {false, true}) {
+        SCOPED_TRACE(rearmMiddle);
+        ResetCopies();
+        Copy(kCopy, GX_FALSE, GX_TF_RGBA8, 48, 40);
+        Write(kBefore, 1);
+        Write(kAfterLarge, 1);
+        if (rearmMiddle) Flush(kCopy + 0x1000, 32, true);
+        Write(kCopy + 0x10, 7);
+        Flush(kCopy, 0x1e00);
+        EXPECT_EQ(Read(kCopy + 0x10), 7);
+        EXPECT_EQ(Read(kGuestBase + 0x2000), PixelOf(kCopy));
+    }
 }
 
-TEST_P(GxCopyTest, PartialInvalidationDoesNotReleaseTheRestOfAReusedPage) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    Copy(address, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Write(kGuestBase + 16, 1);
-    Write(address + 0x10, 0);
-    Flush(address + 0x200, 32, true);
-    Flush(address + 0x230, 16, true);
-    Flush(address + 0x210, 32, true);
-    Write(address + 0x800, 7);
-    Flush(address + 0x800, 32);
-    EXPECT_EQ(Read(address + 0x10), 0);
-    EXPECT_EQ(Read(address + 0x1ff), 0);
-    EXPECT_EQ(Read(address + 0x200), 0x58);
-    EXPECT_EQ(Read(address + 0x23f), 0x58);
-    EXPECT_EQ(Read(address + 0x240), 0);
-    EXPECT_EQ(Read(address + 0x800), 7);
+TEST_F(GxCopyTest, PartialInvalidationDoesNotReleaseTheRestOfAReusedPage) {
+    CopyPage(kCopy);
+    Write(kBefore, 1);
+    Write(kCopy + 0x10, 0);
+    Flush(kCopy + 0x200, 32, true);
+    Flush(kCopy + 0x230, 16, true);
+    Flush(kCopy + 0x210, 32, true);
+    Write(kSecondPage, 7);
+    Flush(kSecondPage, 32);
+    EXPECT_EQ(Read(kCopy + 0x10), 0);
+    EXPECT_EQ(Read(kCopy + 0x1ff), 0);
+    EXPECT_EQ(Read(kCopy + 0x200), PixelOf(kCopy));
+    EXPECT_EQ(Read(kCopy + 0x23f), PixelOf(kCopy));
+    EXPECT_EQ(Read(kCopy + 0x240), 0);
+    EXPECT_EQ(Read(kSecondPage), 7);
 }
 
-TEST_P(GxCopyTest, InvalidateAcrossDirtyAndCleanPagesStillFetchesCleanBytes) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    Copy(address, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Write(kGuestBase + 16, 1);
-    Write(address + 0xf8, 0x81);
-    Write(kGuestBase + 0x1900, 1);
-    Flush(address, 0x1000, true);
-    EXPECT_EQ(Read(address + 0xf8), 0x81);
-    EXPECT_EQ(Read(address + 0x800), 0x58);
+TEST_F(GxCopyTest, InvalidateAcrossDirtyAndCleanPagesStillFetchesCleanBytes) {
+    CopyPage(kCopy);
+    Write(kBefore, 1);
+    Write(kCopy + 0xf8, 0x81);
+    Write(kAfter, 1);
+    Flush(kCopy, 0x1000, true);
+    EXPECT_EQ(Read(kCopy + 0xf8), 0x81);
+    EXPECT_EQ(Read(kSecondPage), PixelOf(kCopy));
 }
 
-TEST_P(GxCopyTest, InvalidateRestoresTheTrapAfterAHostRead) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    Copy(address, GX_FALSE);
+TEST_F(GxCopyTest, InvalidateRestoresTheTrapAfterAHostRead) {
+    Copy(kCopy, GX_FALSE);
     GuestWait::t_runningGuest = false;
-    Read(address);
+    Read(kCopy);
     GuestWait::t_runningGuest = true;
     EXPECT_EQ(g_downloads, 0u);
-    Flush(address, 32, true);
-    EXPECT_EQ(Read(address), 0x58);
+    Flush(kCopy, 32, true);
+    EXPECT_EQ(Read(kCopy), PixelOf(kCopy));
 }
 
-TEST_P(GxCopyTest, RepeatingACopyAfterOneBusyEdgeReleasesTheOtherEdge) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    for (const uint32_t neighbour : {kGuestBase + 16, kGuestBase + 0x2ff0}) {
-        Copy(address, GX_FALSE, GX_TF_RGBA8, 48, 40);
+TEST_F(GxCopyTest, RepeatingACopyAfterOneBusyEdgeReleasesTheOtherEdge) {
+    for (const uint32_t neighbour : {kBefore, kAfterLarge}) {
+        Copy(kCopy, GX_FALSE, GX_TF_RGBA8, 48, 40);
         ASSERT_EQ(g_heldPages.size(), 6u);
         Write(neighbour, 1);
         ASSERT_EQ(g_heldPages.size(), 4u);
-        Copy(address, GX_FALSE, GX_TF_RGBA8, 48, 40);
+        Copy(kCopy, GX_FALSE, GX_TF_RGBA8, 48, 40);
         EXPECT_EQ(g_heldPages.size(), 2u);
-        InvalidateInOrder(address, 32);
+        InvalidateInOrder(kCopy, 32);
         EXPECT_TRUE(g_heldPages.empty());
     }
     EXPECT_EQ(g_downloads, 0u);
 }
 
-TEST_P(GxCopyTest, ACopyNobodyReadsIsNotHeldForever) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    CopyUntilUnheld(address, 8, 8);
-    Write(address, 7);
-    Copy(address, GX_FALSE);
+TEST_F(GxCopyTest, ACopyNobodyReadsIsNotHeldForever) {
+    CopyUntilUnheld(kCopy, 8, 8);
+    Write(kCopy, 7);
+    Copy(kCopy, GX_FALSE);
     EXPECT_TRUE(g_heldPages.empty());
     EXPECT_EQ(g_downloads, 0u);
     // the usual warning before a read brings back the newest copy
-    Flush(address, 256, true);
-    EXPECT_EQ(Read(address), 0x58);
-    Copy(address, GX_FALSE);
+    Flush(kCopy, 256, true);
+    EXPECT_EQ(Read(kCopy), PixelOf(kCopy));
+    Copy(kCopy, GX_FALSE);
     EXPECT_FALSE(g_heldPages.empty());
 }
 
-TEST_P(GxCopyTest, LateInvalidateDoesNotOverwriteAReusedAllocation) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    CopyUntilUnheld(address, 16, 16);
+TEST_F(GxCopyTest, LateInvalidateDoesNotOverwriteAReusedAllocation) {
+    CopyUntilUnheld(kCopy, 16, 16);
     // the new object sets its pointers before invalidating the first matrix buffer
-    Write(address + 0xf8, 0x81);
-    Write(address + 0x340, 0x46);
-    Flush(address + 0x200, 0x80, true);
-    EXPECT_EQ(Read(address + 0xf8), 0x81);
-    EXPECT_EQ(Read(address + 0x340), 0x46);
+    Write(kCopy + 0xf8, 0x81);
+    Write(kCopy + 0x340, 0x46);
+    Flush(kCopy + 0x200, 0x80, true);
+    EXPECT_EQ(Read(kCopy + 0xf8), 0x81);
+    EXPECT_EQ(Read(kCopy + 0x340), 0x46);
     EXPECT_EQ(g_downloads, 0u);
     EXPECT_TRUE(g_heldPages.empty());
 }
 
-TEST_P(GxCopyTest, LateInvalidatePreservesUntouchedPagesOfAnUnheldCopy) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    CopyUntilUnheld(address, 32, 32);
-    Write(address + 0xf8, 0x81);
-    Flush(address + 0x800, 32, true);
-    EXPECT_EQ(Read(address + 0x800), 0x58);
-    EXPECT_EQ(Read(address + 0xf8), 0x81);
+TEST_F(GxCopyTest, LateInvalidateFetchesTheUntouchedPageOfAnUnheldCopy) {
+    struct Case {
+        bool flushAgain, readDirtyFirst;
+    };
+    for (const auto& [flushAgain, readDirtyFirst] : {Case{false, false}, Case{true, false}, Case{false, true}}) {
+        SCOPED_TRACE(::testing::Message() << "flush " << flushAgain << ", dirty first " << readDirtyFirst);
+        ResetCopies();
+        CopyUntilUnheld(kCopy, 32, 32);
+        Write(kCopy + 0xf8, 0x81);
+        Flush(kSecondPage, 32, true);
+        if (flushAgain) Flush(kSecondPage, 32);
+        if (readDirtyFirst) EXPECT_EQ(Read(kCopy + 0xf8), 0x81);
+        EXPECT_EQ(Read(kSecondPage), PixelOf(kCopy));
+        EXPECT_EQ(Read(kCopy + 0xf8), 0x81);
+    }
+}
+
+TEST_F(GxCopyTest, WritingBackAnOlderCopyDoesNotCancelTheNewerUnheldOne) {
+    CopyUntilUnheld(kCopy, 32, 32);
+    CopyPage(kGuestBase);
+    CopyPage(kCopy);
+    EXPECT_EQ(Read(kGuestBase), PixelOf(kGuestBase));
+    Flush(kCopy, 32, true);
+    EXPECT_EQ(Read(kCopy), PixelOf(kCopy));
+}
+
+TEST_F(GxCopyTest, LateInvalidateOfADirtyPagePreservesAReusedBuffer) {
+    CopyUntilUnheld(kCopy, 32, 32);
+    Write(kCopy + 0xf8, 0x81);
+    Write(kCopy + 0x900, 0);
+    Flush(kCopy, 0x80, true);
+    EXPECT_EQ(Read(kCopy + 0x900), 0);
+    EXPECT_EQ(Read(kCopy + 0xf8), 0x81);
+}
+
+TEST_F(GxCopyTest, LateInvalidateIgnoresWritesToTileRowPadding) {
+    CopyUntilUnheld(kCopy, 8, 8, 16);
+    Write(kCopy + 128, 7);
+    Flush(kCopy, 32, true);
+    EXPECT_EQ(Read(kCopy), PixelOf(kCopy));
+    EXPECT_EQ(Read(kCopy + 128), 7);
+    EXPECT_EQ(Read(kCopy + 256), PixelOf(kCopy));
     EXPECT_EQ(g_downloads, 1u);
 }
 
-TEST_P(GxCopyTest, WritingBackAnOlderCopyDoesNotCancelTheNewerUnheldOne) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    CopyUntilUnheld(address, 32, 32);
-    Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    Copy(address, GX_FALSE, GX_TF_RGBA8, 32, 32);
-    EXPECT_EQ(Read(kGuestBase), 0x50);
-    Flush(address, 32, true);
-    EXPECT_EQ(Read(address), 0x58);
-}
-
-TEST_P(GxCopyTest, LateInvalidateOfADirtyPagePreservesAReusedBuffer) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    CopyUntilUnheld(address, 32, 32);
-    Write(address + 0xf8, 0x81);
-    Write(address + 0x900, 0);
-    Flush(address, 0x80, true);
-    EXPECT_EQ(Read(address + 0x900), 0);
-    EXPECT_EQ(Read(address + 0xf8), 0x81);
-}
-
-TEST_P(GxCopyTest, ReadingADirtyPageFirstStillFetchesTheInvalidatedPage) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    CopyUntilUnheld(address, 32, 32);
-    Write(address + 0xf8, 0x81);
-    Flush(address + 0x800, 32, true);
-    EXPECT_EQ(Read(address + 0xf8), 0x81);
-    EXPECT_EQ(Read(address + 0x800), 0x58);
-}
-
-TEST_P(GxCopyTest, LateInvalidateIgnoresWritesToTileRowPadding) {
-    constexpr uint32_t address = kGuestBase + 0x800;
-    CopyUntilUnheld(address, 8, 8, 16);
-    Write(address + 128, 7);
-    Flush(address, 32, true);
-    EXPECT_EQ(Read(address), 0x58);
-    EXPECT_EQ(Read(address + 128), 7);
-    EXPECT_EQ(Read(address + 256), 0x58);
-    EXPECT_EQ(g_downloads, 1u);
-}
-
-TEST_P(GxCopyTest, CpuWritesSurviveALaterFetch) {
+TEST_F(GxCopyTest, CpuWritesSurviveALaterFetch) {
     Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 48, 64);
     Write(kGuestBase + 0x1010, 7);
     EXPECT_EQ(g_downloads, 0u);
-    EXPECT_EQ(Read(kGuestBase), 0x50);
+    EXPECT_EQ(Read(kGuestBase), PixelOf(kGuestBase));
     EXPECT_EQ(g_guestBytes[0x1010], 7);
-    EXPECT_EQ(g_guestBytes[0x2000], 0x50);
+    EXPECT_EQ(g_guestBytes[0x2000], PixelOf(kGuestBase));
 
     // a native writes through the host's view, which has no traps
     Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 48, 64);
     g_guestBytes[0x1020] = 9;
     EXPECT_EQ(Read(kGuestBase + 0x1020), 9);
     EXPECT_EQ(g_downloads, 1u);
-    EXPECT_EQ(Read(kGuestBase + 0x2000), 0x50);
+    EXPECT_EQ(Read(kGuestBase + 0x2000), PixelOf(kGuestBase));
     EXPECT_EQ(g_guestBytes[0x1020], 9);
 }
 
-TEST_P(GxCopyTest, DrawingOnACopyTheGameReadsKeepsTheRestOfThePage) {
+TEST_F(GxCopyTest, DrawingOnACopyTheGameReadsKeepsTheRestOfThePage) {
     Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 48, 64);
-    EXPECT_EQ(Read(kGuestBase), 0x50);
+    EXPECT_EQ(Read(kGuestBase), PixelOf(kGuestBase));
     g_guestBytes.fill(0);
     Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 48, 64);
     Write(kGuestBase + 0x1010, 7);
     EXPECT_EQ(Read(kGuestBase + 0x1010), 7);
-    EXPECT_EQ(Read(kGuestBase + 0x1011), 0x50);
-    EXPECT_EQ(Read(kGuestBase + 0x2000), 0x50);
+    EXPECT_EQ(Read(kGuestBase + 0x1011), PixelOf(kGuestBase));
+    EXPECT_EQ(Read(kGuestBase + 0x2000), PixelOf(kGuestBase));
 }
 
-TEST_P(GxCopyTest, WorkerDoesNotWaitForItselfNextToACopy) {
-    if (!GetParam()) GTEST_SKIP() << "only the worker can wait for itself";
+TEST_F(GxCopyTest, WorkerDoesNotWaitForItselfNextToACopy) {
     if (!GuestFlat::RequiresCheckedAccess()) GTEST_SKIP() << "the worker never meets a held page here";
     Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 48, 64);
     const auto held = g_heldPages.size();
@@ -1319,10 +1255,10 @@ TEST_P(GxCopyTest, WorkerDoesNotWaitForItselfNextToACopy) {
     GxWorker::Sync();
     EXPECT_EQ(g_heldPages.size(), held);
     EXPECT_EQ(g_downloads, 0u);
-    EXPECT_EQ(Read(kGuestBase), 0x50);
+    EXPECT_EQ(Read(kGuestBase), PixelOf(kGuestBase));
 }
 
-TEST_P(GxCopyTest, CacheOpsOnlyRetireCopiesTheCpuWroteOver) {
+TEST_F(GxCopyTest, CacheOpsOnlyRetireCopiesTheCpuWroteOver) {
     Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 48, 64);
     Flush(kGuestBase, 0x3000);
     Flush(kGuestBase, 0x3000, true);
@@ -1335,23 +1271,23 @@ TEST_P(GxCopyTest, CacheOpsOnlyRetireCopiesTheCpuWroteOver) {
     Drain();
     EXPECT_FALSE(HasTexture(kGuestBase));
     EXPECT_EQ(g_downloads, 1u);
-    EXPECT_EQ(g_guestBytes[0], 0x50);
+    EXPECT_EQ(g_guestBytes[0], PixelOf(kGuestBase));
     EXPECT_EQ(g_guestBytes[0x1010], 7);
 }
 
-TEST_P(GxCopyTest, ReplacedCopiesAreNeverFetched) {
+TEST_F(GxCopyTest, ReplacedCopiesAreNeverFetched) {
     Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 48, 64);
     InvalidateInOrder(kGuestBase + 0x100, 32);
     EXPECT_TRUE(g_heldPages.empty());
     Copy(kGuestBase + 0x1000, GX_FALSE);
     Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 48, 64);
-    EXPECT_EQ(Read(kGuestBase + 0x1000), 0x50);
+    EXPECT_EQ(Read(kGuestBase + 0x1000), PixelOf(kGuestBase));
     EXPECT_EQ(g_downloads, 1u);
     Drain();
     EXPECT_FALSE(HasTexture(kGuestBase + 0x1000));
 }
 
-TEST_P(GxCopyTest, DisplayNeighbourDoesNotForceAnotherBufferOnAnUntouchedPage) {
+TEST_F(GxCopyTest, DisplayNeighbourDoesNotForceAnotherBufferOnAnUntouchedPage) {
     constexpr uint32_t size = 4 * 1280;
     constexpr uint32_t other = kGuestBase + size + 32;
     GX__SetDispCopySrc(0, 0, 640, 4);
@@ -1362,41 +1298,41 @@ TEST_P(GxCopyTest, DisplayNeighbourDoesNotForceAnotherBufferOnAnUntouchedPage) {
     Drain();
     EXPECT_EQ(Read(other + size + 32), 0);
     EXPECT_EQ(g_downloads, 1u);
-    EXPECT_EQ(Read(other + size - 1), 0x82);
+    EXPECT_EQ(Read(other + size - 1), DisplayPixelOf(kGuestBase + 0x1000));
     EXPECT_EQ(g_guestBytes[size - 1], 0);
-    EXPECT_EQ(Read(kGuestBase + size - 1), 0x81);
+    EXPECT_EQ(Read(kGuestBase + size - 1), DisplayPixelOf(kGuestBase));
     EXPECT_EQ(g_downloads, 2u);
     EXPECT_TRUE(g_heldPages.empty());
 }
 
-TEST_P(GxCopyTest, CopiesThatShareAPageArriveTogether) {
+TEST_F(GxCopyTest, CopiesThatShareAPageArriveTogether) {
     Copy(kGuestBase, GX_FALSE);
     Copy(kGuestBase + 0x100, GX_FALSE);
-    EXPECT_EQ(Read(kGuestBase), 0x50);
-    EXPECT_EQ(g_guestBytes[0x100], 0x51);
+    EXPECT_EQ(Read(kGuestBase), PixelOf(kGuestBase));
+    EXPECT_EQ(g_guestBytes[0x100], PixelOf(kGuestBase + 0x100));
     EXPECT_EQ(g_downloads, 2u);
     // where they overlap, the later copy wins
     Copy(kGuestBase + 0x100, GX_FALSE, GX_TF_RGBA8, 8, 16);
     Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 8, 12);
-    EXPECT_EQ(Read(kGuestBase + 0x2f0), 0x51);
-    EXPECT_EQ(g_guestBytes[0x17f], 0x50);
-    EXPECT_EQ(g_guestBytes[0x180], 0x51);
+    EXPECT_EQ(Read(kGuestBase + 0x2f0), PixelOf(kGuestBase + 0x100));
+    EXPECT_EQ(g_guestBytes[0x17f], PixelOf(kGuestBase));
+    EXPECT_EQ(g_guestBytes[0x180], PixelOf(kGuestBase + 0x100));
 }
 
-TEST_P(GxCopyTest, ACopyThatReachedMemoryIsNotFetchedForItsNeighbour) {
+TEST_F(GxCopyTest, ACopyThatReachedMemoryIsNotFetchedForItsNeighbour) {
     // the second buffer starts on the last page of the first one
     Copy(kGuestBase + 0x1800, GX_FALSE, GX_TF_RGBA8, 8, 16);
-    EXPECT_EQ(Read(kGuestBase + 0x1800), 0x68);
+    EXPECT_EQ(Read(kGuestBase + 0x1800), PixelOf(kGuestBase + 0x1800));
     Write(kGuestBase + 0x1800, 7);
     Flush(kGuestBase + 0x1800, 0x200);
     Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 32, 48);
-    EXPECT_EQ(Read(kGuestBase), 0x50);
+    EXPECT_EQ(Read(kGuestBase), PixelOf(kGuestBase));
     EXPECT_EQ(g_downloads, 2u);
     EXPECT_EQ(g_guestBytes[0x1800], 7);
-    EXPECT_EQ(g_guestBytes[0x1801], 0x68);
+    EXPECT_EQ(g_guestBytes[0x1801], PixelOf(kGuestBase + 0x1800));
 }
 
-TEST_P(GxCopyTest, RetraceCopyPresentsOnceAfterRecording) {
+TEST_F(GxCopyTest, RetraceCopyPresentsOnceAfterRecording) {
     g_present = XfbPresent::OnCopy;
     Draw();
     GX__CopyDisp(kGuestBase, GX_TRUE);
@@ -1404,12 +1340,10 @@ TEST_P(GxCopyTest, RetraceCopyPresentsOnceAfterRecording) {
     EXPECT_EQ(g_presents, 1u);
     EXPECT_EQ(g_overlayDraws, 1u);
     EXPECT_EQ(g_gxFrameCount, 1);
+    EXPECT_EQ(g_frameJoins, 0u);
 }
 
-TEST_P(GxCopyTest, CopyIsRecordedBehindABusyWorkerWithItsCallTimeState) {
-    if (!GetParam()) {
-        GTEST_SKIP() << "only the worker defers copies";
-    }
+TEST_F(GxCopyTest, CopyIsRecordedBehindABusyWorkerWithItsCallTimeState) {
     std::atomic<bool> release{false};
     GxWorker::Submit([&release] {
         while (!release.load(std::memory_order_acquire)) {
@@ -1458,7 +1392,7 @@ TEST_P(GxCopyTest, CopyIsRecordedBehindABusyWorkerWithItsCallTimeState) {
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
 }
 
-TEST_P(GxCopyTest, CopyAfterAnInvalidationRegistersTheDestinationAgain) {
+TEST_F(GxCopyTest, CopyAfterAnInvalidationRegistersTheDestinationAgain) {
     Copy(kGuestBase, GX_FALSE);
     InvalidateInOrder(kGuestBase, 256);
     Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 4, 4);
@@ -1469,7 +1403,7 @@ TEST_P(GxCopyTest, CopyAfterAnInvalidationRegistersTheDestinationAgain) {
               GXGetTexBufferSize(4, 4, GX_TF_RGBA8, GX_FALSE, 0));
 }
 
-TEST_P(GxCopyTest, FullCopyRetiresOnlyCompletelyOverwrittenDestinations) {
+TEST_F(GxCopyTest, FullCopyRetiresOnlyCompletelyOverwrittenDestinations) {
     Copy(kGuestBase + 64, GX_FALSE, GX_TF_RGBA8, 4, 4);
     Copy(kGuestBase + 192, GX_FALSE, GX_TF_RGBA8, 4, 8);
     Copy(kGuestBase + 320, GX_FALSE, GX_TF_RGBA8, 4, 4);
@@ -1488,7 +1422,7 @@ TEST_P(GxCopyTest, FullCopyRetiresOnlyCompletelyOverwrittenDestinations) {
     EXPECT_FALSE(AnyEfbCopyBucketLocked(CanonicalizeGxMainRamAddress(kGuestBase), 384));
 }
 
-TEST_P(GxCopyTest, StridedCopyIgnoresUnwrittenRowsAndAdjacentTiles) {
+TEST_F(GxCopyTest, StridedCopyIgnoresUnwrittenRowsAndAdjacentTiles) {
     constexpr uint32_t stride = 8192;
     constexpr uint32_t rowBytes = 256;
     constexpr uint32_t second = kGuestBase + rowBytes;
@@ -1512,7 +1446,7 @@ TEST_P(GxCopyTest, StridedCopyIgnoresUnwrittenRowsAndAdjacentTiles) {
     EXPECT_TRUE(g_efbCopyDestinations.empty());
 }
 
-TEST_P(GxCopyTest, ReusingSameSpanReplacesRowLayout) {
+TEST_F(GxCopyTest, ReusingSameSpanReplacesRowLayout) {
     GX__SetTexCopySrc(0, 0, 4, 8);
     GX__SetTexCopyDst(12, 8, GX_TF_RGBA8, GX_FALSE);
     GX__CopyTex(kGuestBase, GX_FALSE);
@@ -1526,7 +1460,7 @@ TEST_P(GxCopyTest, ReusingSameSpanReplacesRowLayout) {
     EXPECT_TRUE(g_efbCopyDestinations.empty());
 }
 
-TEST_P(GxCopyTest, HalfScaleUsesSourceDimensionsAndKeepsDestinationPitch) {
+TEST_F(GxCopyTest, HalfScaleUsesSourceDimensionsAndKeepsDestinationPitch) {
     GX__SetTexCopySrc(0, 0, 17, 17);
     GX__SetTexCopyDst(16, 16, GX_TF_RGBA8, 3);
     GX__CopyTex(kGuestBase, GX_FALSE);
@@ -1551,7 +1485,7 @@ TEST_P(GxCopyTest, HalfScaleUsesSourceDimensionsAndKeepsDestinationPitch) {
     EXPECT_TRUE(g_efbCopyDestinations.empty());
 }
 
-TEST_P(GxCopyTest, ShorterSourceLeavesTheNextTileRowAlone) {
+TEST_F(GxCopyTest, ShorterSourceLeavesTheNextTileRowAlone) {
     Copy(kGuestBase + 128, GX_FALSE, GX_TF_RGBA8, 4, 4);
     GX__SetTexCopySrc(0, 0, 8, 4);
     GX__SetTexCopyDst(8, 16, GX_TF_RGBA8, GX_FALSE);
@@ -1563,7 +1497,7 @@ TEST_P(GxCopyTest, ShorterSourceLeavesTheNextTileRowAlone) {
     EXPECT_EQ(gxState().copyTextures.at(GuestToHostPtr(kGuestBase)).height, 4u);
 }
 
-TEST_P(GxCopyTest, IntensityCopyClipsToEfbBeforeComputingTileRows) {
+TEST_F(GxCopyTest, IntensityCopyClipsToEfbBeforeComputingTileRows) {
     GX__SetTexCopySrc(1024 + 632, 1024 + 520, 1024 + 16, 16);
     GX__SetTexCopyDst(32, 32, GX_TF_I8, 2);
     GX__CopyTex(kGuestBase, GX_FALSE);
@@ -1586,7 +1520,7 @@ TEST_P(GxCopyTest, IntensityCopyClipsToEfbBeforeComputingTileRows) {
     EXPECT_EQ(range.span, 160u);
 }
 
-TEST_P(GxCopyTest, PixelWriteMasksAndCopyClearUseBitZero) {
+TEST_F(GxCopyTest, PixelWriteMasksAndCopyClearUseBitZero) {
     GX__SetDither(2);
     GX__SetZCompLoc(2);
     GX__SetDstAlpha(2, 0x134);
@@ -1620,7 +1554,7 @@ TEST_P(GxCopyTest, PixelWriteMasksAndCopyClearUseBitZero) {
     EXPECT_EQ(regs[0xf5] & 0xffffffu, 9u);
 }
 
-TEST_P(GxCopyTest, InvalidationRetiresTheQueuedCopyBeforeLaterConsumers) {
+TEST_F(GxCopyTest, InvalidationRetiresTheQueuedCopyBeforeLaterConsumers) {
     Copy(kGuestBase, GX_FALSE);
     Copy(kGuestBase + 512, GX_FALSE);
     InvalidateInOrder(kGuestBase, 256);
@@ -1631,8 +1565,8 @@ TEST_P(GxCopyTest, InvalidationRetiresTheQueuedCopyBeforeLaterConsumers) {
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
 }
 
-TEST_P(GxCopyTest, DepthProbeReadsBackWithoutTheWait) {
-    const auto probe = kGuestBase + (GetParam() ? 2048u : 3072u);
+TEST_F(GxCopyTest, DepthProbeReadsBackWithoutTheWait) {
+    constexpr uint32_t probe = kGuestBase + 2048;
     Copy(probe, GX_FALSE, GX_TF_Z8, 4, 4);
     Drain();
     ASSERT_EQ(stub::copyObservations.size(), 1u);
@@ -1641,7 +1575,7 @@ TEST_P(GxCopyTest, DepthProbeReadsBackWithoutTheWait) {
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
 }
 
-TEST_P(GxCopyTest, NetplayDepthProbesBelongToTheirOwnCopy) {
+TEST_F(GxCopyInlineTest, NetplayDepthProbesBelongToTheirOwnCopy) {
     Netplay::Clock::Start();
     aurora::g_config.inlineFifo = true;
     g_guestBytes.fill(0x55);
@@ -1653,14 +1587,14 @@ TEST_P(GxCopyTest, NetplayDepthProbesBelongToTheirOwnCopy) {
     EXPECT_EQ(g_guestBytes[0], 0x55);
     EXPECT_EQ(aurora::gx::g_gxState.copyTextures.at(GuestToHostPtr(kGuestBase)).width, 8u);
     EXPECT_EQ(Read(kGuestBase + 0x400), 0x55);
-    EXPECT_EQ(Read(kGuestBase), 0x50);
+    EXPECT_EQ(Read(kGuestBase), PixelOf(kGuestBase));
     EXPECT_EQ(Read(kGuestBase + 32), 0x55);
-    EXPECT_EQ(Read(kGuestBase + 256), 0x50);
+    EXPECT_EQ(Read(kGuestBase + 256), PixelOf(kGuestBase));
     EXPECT_EQ(g_downloads, 1u);
     EXPECT_FALSE(Netplay::invalidFrame);
 }
 
-TEST_P(GxCopyTest, StridedDepthDoesNotBecomeAPackedProbe) {
+TEST_F(GxCopyTest, StridedDepthDoesNotBecomeAPackedProbe) {
     g_guestBytes.fill(0x55);
     GX__SetTexCopySrc(0, 0, 8, 8);
     GX__SetTexCopyDst(64, 64, GX_TF_Z8, GX_FALSE);
@@ -1932,7 +1866,7 @@ TEST(GxDisplayCopyTest, AdjacentWholeBuffersStaySeparate) {
     EXPECT_FALSE(state.Copy({kFirst + kLine, 2 * kLine, 240}));
 }
 
-TEST_P(GxCopyTest, DisplayScaleUsesTheLastDisplaySourceHeight) {
+TEST_F(GxCopyTest, DisplayScaleUsesTheLastDisplaySourceHeight) {
     GX__SetDispCopySrc(0, 0, 640, 1024 + 240);
     EXPECT_EQ(GX__SetDispCopyYScale(1.0f), 240u);
     GX__SetDispCopySrc(0, 0, 640, 480);
@@ -1944,7 +1878,7 @@ TEST_P(GxCopyTest, DisplayScaleUsesTheLastDisplaySourceHeight) {
     EXPECT_EQ(aurora::gx::g_gxState.bpRegCache[0x4e] & 0x1ffu, 128u);
 }
 
-TEST_P(GxCopyTest, DisplayCopyWithoutAFrameDrainsCommandsAndSkipsPresentation) {
+TEST_F(GxCopyTest, DisplayCopyWithoutAFrameDrainsCommandsAndSkipsPresentation) {
     g_auroraFrameActive = false;
     GxWorker::Run([] { GXSetDrawDone(); });
     GX__CopyDisp(kGuestBase, GX_FALSE);
@@ -1961,7 +1895,7 @@ TEST_P(GxCopyTest, DisplayCopyWithoutAFrameDrainsCommandsAndSkipsPresentation) {
     EXPECT_EQ(g_presents, 1u);
 }
 
-TEST_P(GxCopyTest, NetplayReacquiresFrameForLatchedDisplayCopy) {
+TEST_F(GxCopyInlineTest, NetplayReacquiresFrameForLatchedDisplayCopy) {
     g_auroraFrameActive = false;
     GxWorker::Run([] { GXSetDrawDone(); });
     Netplay::Clock::Start();
@@ -1973,7 +1907,7 @@ TEST_P(GxCopyTest, NetplayReacquiresFrameForLatchedDisplayCopy) {
     EXPECT_EQ(g_gxFrameCount, 1);
 }
 
-TEST_P(GxCopyTest, DisplayCopyRetainsPresentationAndInlineRenderWorkerJoin) {
+TEST_F(GxCopyInlineTest, DisplayCopyPresentsAndJoinsTheRenderWorker) {
     Draw();
     GxWorker::Run([] {
         GXSetDispCopySrc(0, 0, 640, 480);
@@ -1988,7 +1922,7 @@ TEST_P(GxCopyTest, DisplayCopyRetainsPresentationAndInlineRenderWorkerJoin) {
     EXPECT_EQ(g_presents, 1u);
     EXPECT_EQ(g_overlayDraws, 1u);
     EXPECT_EQ(g_gxFrameCount, 1);
-    EXPECT_EQ(g_frameJoins, GetParam() ? 0u : 1u);
+    EXPECT_EQ(g_frameJoins, 1u);
     EXPECT_EQ(g_drawDoneCallbacks.load(), 0u);
 }
 
@@ -2013,15 +1947,15 @@ void StartRawCopy(uint32_t address, const RawCopy& copy) {
     GxCopyFromRegisters(regs);
 }
 
-TEST_P(GxCopyTest, RawDisplayReadbackUsesTheRegisterWidthAndPitch) {
+TEST_F(GxCopyTest, RawDisplayReadbackUsesTheRegisterWidthAndPitch) {
     GX__SetDispCopySrc(0, 0, 640, 480);
     StartRawCopy(kGuestBase, {0, 0, 16, 4, 64, kRawDisplay});
-    EXPECT_EQ(Read(kGuestBase + 3 * 64 + 31), 0x81);
+    EXPECT_EQ(Read(kGuestBase + 3 * 64 + 31), DisplayPixelOf(kGuestBase));
     EXPECT_EQ(g_guestBytes[32], 0);
     EXPECT_EQ(g_guestBytes[3 * 64 + 32], 0);
 }
 
-TEST_P(GxCopyTest, DisplayCopiesTellTheirPlaceInTheFrameBuffer) {
+TEST_F(GxCopyTest, DisplayCopiesTellTheirPlaceInTheFrameBuffer) {
     g_copyRegs.SetPixelFormat(GX_PF_RGB565_Z16);
     GX__SetDispCopySrc(0, 0, 640, 242);
     GX__SetDispCopyDst(640, 480);
@@ -2048,7 +1982,7 @@ TEST_P(GxCopyTest, DisplayCopiesTellTheirPlaceInTheFrameBuffer) {
               CanonicalizeGxMainRamAddress(kGuestBase + 512) >> 5);
 }
 
-TEST_P(GxCopyTest, RawDisplayCopyPresentsOnceAndKeepsTheSdkState) {
+TEST_F(GxCopyTest, RawDisplayCopyPresentsOnceAndKeepsTheSdkState) {
     GX__SetDispCopySrc(0, 0, 640, 480);
     GX__SetDispCopyDst(640, 480);
     GX__SetDispCopyYScale(1.0f);
@@ -2081,14 +2015,14 @@ TEST_P(GxCopyTest, RawDisplayCopyPresentsOnceAndKeepsTheSdkState) {
     EXPECT_EQ(g_presents, 2u);
 }
 
-TEST_P(GxCopyTest, RawCopyKeepsInterruptsOffWhenTheyWereOff) {
+TEST_F(GxCopyTest, RawCopyKeepsInterruptsOffWhenTheyWereOff) {
     g_interrupts = false;
     StartRawCopy(kGuestBase, {0, 0, 640, 480, 1280, kRawDisplay});
     EXPECT_EQ(g_presents, 1u);
     EXPECT_FALSE(g_interrupts);
 }
 
-TEST_P(GxCopyTest, RawTextureCopyUsesItsRegistersAndKeepsTheSdkState) {
+TEST_F(GxCopyTest, RawTextureCopyUsesItsRegistersAndKeepsTheSdkState) {
     GX__SetTexCopySrc(0, 0, 16, 16);
     GX__SetTexCopyDst(16, 16, GX_TF_RGB565, GX_FALSE);
     Draw();
@@ -2122,7 +2056,7 @@ TEST_P(GxCopyTest, RawTextureCopyUsesItsRegistersAndKeepsTheSdkState) {
     EXPECT_TRUE(g_interrupts);
 }
 
-TEST_P(GxCopyTest, RawTextureCopyKeepsItsPitchAndHalfScale) {
+TEST_F(GxCopyTest, RawTextureCopyKeepsItsPitchAndHalfScale) {
     StartRawCopy(kGuestBase, {0, 0, 4, 8, 64, RawCopyFormat(GX_TF_RGB565)});
     StartRawCopy(kGuestBase + 1024, {0, 0, 17, 17, 128, RawCopyFormat(GX_TF_RGBA8) | (1u << 9)});
     Drain();
@@ -2137,14 +2071,14 @@ TEST_P(GxCopyTest, RawTextureCopyKeepsItsPitchAndHalfScale) {
     EXPECT_EQ(g_efbCopyDestinations.at(CanonicalizeGxMainRamAddress(kGuestBase + 1024)).span, 256u);
 }
 
-TEST_P(GxCopyTest, RawTextureCopyIsReadyForItsCpuConsumer) {
+TEST_F(GxCopyTest, RawTextureCopyIsReadyForItsCpuConsumer) {
     StartRawCopy(kGuestBase, {0, 0, 8, 8, 128, RawCopyFormat(GX_TF_RGBA8)});
     EXPECT_EQ(g_downloads, 0u);
-    EXPECT_EQ(Read(kGuestBase + 255), 0x50);
+    EXPECT_EQ(Read(kGuestBase + 255), PixelOf(kGuestBase));
     EXPECT_EQ(g_downloads, 1u);
 }
 
-TEST_P(GxCopyTest, RawCopyOfADepthBufferReadsDepth) {
+TEST_F(GxCopyTest, RawCopyOfADepthBufferReadsDepth) {
     StartRawCopy(kGuestBase, {0, 0, 16, 16, 128, RawCopyFormat(3), GX_PF_Z24});
     Drain();
     ASSERT_EQ(stub::copyObservations.size(), 1u);
@@ -2179,10 +2113,7 @@ bool WaitForDrawDones(uint32_t count) {
 }
 
 // The display-list cache hands Aurora its stored prompt-publish answer instead of a rescan.
-TEST_P(GxCopyTest, PromptPublishHintAppliesOnlyToTheNextCallOfItsList) {
-    if (GetParam()) {
-        GTEST_SKIP() << "drives Aurora's FIFO from the test thread";
-    }
+TEST_F(GxCopyInlineTest, PromptPublishHintAppliesOnlyToTheNextCallOfItsList) {
     alignas(32) std::array<u8, 64> drawDoneList{};
     GXBeginDisplayList(drawDoneList.data(), static_cast<u32>(drawDoneList.size()));
     GXSetDrawDone();
@@ -2214,6 +2145,4 @@ TEST_P(GxCopyTest, PromptPublishHintAppliesOnlyToTheNextCallOfItsList) {
     EXPECT_TRUE(WaitForDrawDones(3));
     Drain();
 }
-
-INSTANTIATE_TEST_SUITE_P(WorkerDisabledAndEnabled, GxCopyTest, ::testing::Bool());
 } // namespace

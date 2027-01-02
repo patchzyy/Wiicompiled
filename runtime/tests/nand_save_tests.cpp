@@ -1,4 +1,5 @@
 #include "nand_save_probe.h"
+#include "test_check.h"
 
 #include <algorithm>
 #include <chrono>
@@ -13,10 +14,6 @@
 namespace fs = std::filesystem;
 using RuntimeNandSave::ReadAction;
 using RuntimeNandSave::Contents;
-
-static void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 static void Write(const fs::path& path, const std::string& bytes) {
     fs::create_directories(path.parent_path());

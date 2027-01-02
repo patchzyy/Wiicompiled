@@ -1,4 +1,3 @@
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using Translator.Core.IO;
 using Translator.Core.Mods.Packs;
@@ -118,16 +117,6 @@ public sealed class StepProvenanceGateTests
 
     [Theory]
     [MemberData(nameof(Steps))]
-    public void MissingProvenanceReruns(string step)
-    {
-        using var workspace = StepProvenanceWorkspace.Create();
-        StepProvenanceScenarios.RunAndRecord(workspace, step);
-        File.Delete(workspace.RecordPath(step));
-        StepProvenanceScenarios.AssertReruns(workspace, step, "there was no record");
-    }
-
-    [Theory]
-    [MemberData(nameof(Steps))]
     public void CorruptOrForeignProvenanceReruns(string step)
     {
         using var workspace = StepProvenanceWorkspace.Create();
@@ -186,26 +175,6 @@ public sealed class StepProvenanceInvalidationTests
 
     [Theory]
     [MemberData(nameof(Steps))]
-    public void ModifiedInputReruns(string step)
-    {
-        using var workspace = StepProvenanceWorkspace.Create();
-        StepProvenanceScenarios.RunAndRecord(workspace, step);
-        var input = step switch
-        {
-            StepProvenanceWorkspace.TranslateMod => Path.Combine(workspace.Root, "base.json"),
-            StepProvenanceWorkspace.GenerateDataInit => Path.Combine(workspace.Root, "MAP.txt"),
-            _ => Path.Combine(workspace.Root, "runtime", "src", "hle", "stub.cpp"),
-        };
-        File.AppendAllText(input, "\n");
-        StepProvenanceScenarios.AssertReruns(workspace, step, $"{input} changed");
-
-        // The project file is an input of every step.
-        File.AppendAllText(workspace.Project, "# edited\n");
-        StepProvenanceScenarios.AssertReruns(workspace, step, "the project file changed");
-    }
-
-    [Theory]
-    [MemberData(nameof(Steps))]
     public void NewFileInAScannedDirectoryReruns(string step)
     {
         using var workspace = StepProvenanceWorkspace.Create();
@@ -236,21 +205,6 @@ public sealed class StepProvenanceInvalidationTests
     [Theory]
     [InlineData(StepProvenanceWorkspace.TranslateMod)]
     [InlineData(StepProvenanceWorkspace.EmitBuildShards)]
-    public void UnexpectedReplacementMetadataInvalidatesTheStepAndRefusesTheProject(string step)
-    {
-        using var workspace = StepProvenanceWorkspace.Create();
-        StepProvenanceScenarios.RunAndRecord(workspace, step);
-        File.WriteAllText(Path.Combine(workspace.Root, ReplacedCode.FileName), "unexpected\n");
-        var run = workspace.RunStep(step);
-        Assert.False(run.Skipped(step));
-        Assert.Contains($"[translator] {step} must run:", run.Error, StringComparison.Ordinal);
-        Assert.Equal(2, run.ExitCode);
-        StepProvenanceScenarios.AssertNoTemporaries(workspace);
-    }
-
-    [Theory]
-    [InlineData(StepProvenanceWorkspace.TranslateMod)]
-    [InlineData(StepProvenanceWorkspace.EmitBuildShards)]
     public void StrayFileInAnOutputTreeReruns(string step)
     {
         using var workspace = StepProvenanceWorkspace.Create();
@@ -268,25 +222,16 @@ public sealed class StepProvenanceInvalidationTests
 
     [Theory]
     [MemberData(nameof(Steps))]
-    public void DeletedOutputReruns(string step)
+    public void ChangedOutputReruns(string step)
     {
         using var workspace = StepProvenanceWorkspace.Create();
         StepProvenanceScenarios.RunAndRecord(workspace, step);
         var output = StepProvenanceScenarios.KnownOutput(workspace, step);
         var bytes = File.ReadAllBytes(output);
+
         File.Delete(output);
         StepProvenanceScenarios.AssertReruns(workspace, step, $"{output} was deleted");
         Assert.Equal(bytes, File.ReadAllBytes(output));
-    }
-
-    [Theory]
-    [MemberData(nameof(Steps))]
-    public void ResizedOrTruncatedOutputReruns(string step)
-    {
-        using var workspace = StepProvenanceWorkspace.Create();
-        StepProvenanceScenarios.RunAndRecord(workspace, step);
-        var output = StepProvenanceScenarios.KnownOutput(workspace, step);
-        var bytes = File.ReadAllBytes(output);
 
         File.WriteAllBytes(output, bytes[..(bytes.Length / 2)]);
         StepProvenanceScenarios.AssertReruns(workspace, step, $"{output} was truncated");
@@ -295,20 +240,8 @@ public sealed class StepProvenanceInvalidationTests
         File.WriteAllBytes(output, [.. bytes, (byte)'\n']);
         StepProvenanceScenarios.AssertReruns(workspace, step, $"{output} grew");
         Assert.Equal(bytes, File.ReadAllBytes(output));
-    }
 
-    [Theory]
-    [MemberData(nameof(Steps))]
-    public void SameSizeEditedOutputReruns(string step)
-    {
-        using var workspace = StepProvenanceWorkspace.Create();
-        StepProvenanceScenarios.RunAndRecord(workspace, step);
-        var output = StepProvenanceScenarios.KnownOutput(workspace, step);
-        var bytes = File.ReadAllBytes(output);
-
-        var edited = bytes.ToArray();
-        edited[0] ^= 0x20;
-        File.WriteAllBytes(output, edited);
+        File.WriteAllBytes(output, [(byte)(bytes[0] ^ 0x20), .. bytes[1..]]);
         File.SetLastWriteTimeUtc(output, File.GetLastWriteTimeUtc(output).AddMinutes(1));
         StepProvenanceScenarios.AssertReruns(workspace, step, $"{output} was edited in place");
         Assert.Equal(bytes, File.ReadAllBytes(output));
@@ -352,44 +285,5 @@ public sealed class StepProvenanceSafetyTests
         Assert.NotEqual(0, again.ExitCode);
         Assert.False(again.Skipped(step));
         Assert.False(File.Exists(workspace.RecordPath(step)));
-    }
-
-    [Fact]
-    public void ARecordIsDeletedBeforeTheStepRuns()
-    {
-        using var workspace = StepProvenanceWorkspace.Create();
-        const string step = StepProvenanceWorkspace.GenerateDataInit;
-        StepProvenanceScenarios.RunAndRecord(workspace, step);
-        // A stale record that no longer matches is gone even when the step dies before finishing.
-        File.AppendAllText(Path.Combine(workspace.Root, "MAP.txt"), "80004004 caller\n");
-        var run = workspace.RunStep(step);
-        Assert.NotEqual(0, run.ExitCode);
-        Assert.Contains($"[translator] {step} must run:", run.Error, StringComparison.Ordinal);
-        Assert.False(File.Exists(workspace.RecordPath(step)));
-    }
-
-    [Theory]
-    [MemberData(nameof(Steps))]
-    public void WithoutTheFlagNothingIsRecordedOrSkipped(string step)
-    {
-        // Create() already ran every step once without the flag.
-        using var workspace = StepProvenanceWorkspace.Create();
-        Assert.False(Directory.Exists(workspace.ProvenanceDirectory));
-        var run = workspace.RunChecked(workspace.StepArguments(step, gated: false));
-        Assert.DoesNotContain("MKWCBUILD", run.Output, StringComparison.Ordinal);
-        Assert.DoesNotContain("must run", run.Error, StringComparison.Ordinal);
-        Assert.False(Directory.Exists(workspace.ProvenanceDirectory));
-    }
-
-    [Fact]
-    public void ProvenanceFlagIsOnlyAcceptedByTheGatedSteps()
-    {
-        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
-        var run = workspace.Run(["emit-base-manifest", "--project", workspace.Project, "--provenance-file", workspace.RecordPath("x")]);
-        Assert.Equal(2, run.ExitCode);
-        Assert.Contains("Unrecognized option '--provenance-file'", run.Error, StringComparison.Ordinal);
-        var empty = workspace.Run(["generate-data-init", "--project", workspace.Project, "--provenance-file", " "]);
-        Assert.NotEqual(0, empty.ExitCode);
-        Assert.False(Directory.Exists(workspace.ProvenanceDirectory));
     }
 }

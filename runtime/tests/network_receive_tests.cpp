@@ -1,7 +1,8 @@
 #include "../src/hle/net/network_internal.h"
 #include "fiber_manager.h"
 #include "gx_guest_write.h"
-#include "memory_slow_test_support.h"
+#include "guest_memory_stubs.h"
+#include "test_check.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -22,10 +23,6 @@ bool deviceOpen = true;
 int wakeups = 0;
 int injectedReadError = 0;
 std::vector<std::tuple<uint32_t, int32_t, uint32_t>> callbacks;
-
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 int TestRecvFrom(NetworkHle::NativeSocket fd, char* data, int length, int flags,
                   sockaddr* from, socklen_t* fromLength) {
@@ -56,8 +53,6 @@ int TestRecvFrom(NetworkHle::NativeSocket fd, char* data, int length, int flags,
 #define REGISTER_NATIVE_FUNCTION_AS(symbol, function)
 #include "../src/hle/net/network_config.cpp"
 
-Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::string_view reason)
-    : std::runtime_error(std::string(reason)), address_(address), length_(length), reason_(reason) {}
 bool Memory::Contains(uint32_t address, size_t length) {
     return !(invalidOutput && address == kData) && address >= kBase &&
         static_cast<uint64_t>(address - kBase) + length <= guest.size();
@@ -65,29 +60,6 @@ bool Memory::Contains(uint32_t address, size_t length) {
 uint8_t* Memory::GetPointer(uint32_t address, size_t length) {
     if (!Contains(address, length)) throw AccessViolation(address, length, "test mapping");
     return guest.data() + address - kBase;
-}
-uint8_t MemoryInline::Read8Slow(uint32_t address) { return *Memory::GetPointer(address, 1); }
-uint16_t MemoryInline::Read16Slow(uint32_t address) {
-    return static_cast<uint16_t>((Memory::Read8(address) << 8) | Memory::Read8(address + 1));
-}
-uint32_t MemoryInline::Read32Slow(uint32_t address) {
-    return (static_cast<uint32_t>(Memory::Read16(address)) << 16) | Memory::Read16(address + 2);
-}
-uint64_t MemoryInline::Read64Slow(uint32_t address) {
-    return (static_cast<uint64_t>(Memory::Read32(address)) << 32) | Memory::Read32(address + 4);
-}
-void MemoryInline::Write8Slow(uint32_t address, uint8_t value) { *Memory::GetPointer(address, 1) = value; }
-void MemoryInline::Write16Slow(uint32_t address, uint16_t value) {
-    Memory::Write8(address, static_cast<uint8_t>(value >> 8));
-    Memory::Write8(address + 1, static_cast<uint8_t>(value));
-}
-void MemoryInline::Write32Slow(uint32_t address, uint32_t value) {
-    Memory::Write16(address, static_cast<uint16_t>(value >> 16));
-    Memory::Write16(address + 2, static_cast<uint16_t>(value));
-}
-void MemoryInline::Write64Slow(uint32_t address, uint64_t value) {
-    Memory::Write32(address, static_cast<uint32_t>(value >> 32));
-    Memory::Write32(address + 4, static_cast<uint32_t>(value));
 }
 bool Fiber::GuestFiberManager::IsTerminated(uint32_t) { return terminated; }
 uint64_t Fiber::GuestFiberManager::GetThreadGeneration(uint32_t) { return threadGeneration; }

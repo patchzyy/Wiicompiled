@@ -332,8 +332,7 @@ extern "C" void GX__InitTexObjCI(uint32_t oa, uint32_t da, uint32_t w, uint32_t 
         try {
             uint8_t flags = Memory::Read8(oa + 0x1F);
             Memory::Write8(oa + 0x1F, static_cast<uint8_t>(flags & 0xFD));
-        } catch (...) {
-        }
+        } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXInitTexObjCI", e); }
     });
 }
 
@@ -372,8 +371,7 @@ extern "C" void GX__InitTexObjWrapMode(uint32_t oa, uint32_t ws, uint32_t wt) {
             uint32_t word0 = Memory::Read32(oa + 0x00);
             word0 = (word0 & ~0xFu) | (ws & 0x3u) | ((wt & 0x3u) << 2);
             Memory::Write32(oa + 0x00, word0);
-        } catch (...) {
-        }
+        } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXInitTexObjWrapMode", e); }
     });
 }
 
@@ -389,8 +387,7 @@ extern "C" void GX__InitTexObjTlut(uint32_t oa, uint32_t tl) {
         // Keep guest GXTexObj coherent for later GXLoadTexObj from memory.
         try {
             Memory::Write32(oa + 0x18, tl);
-        } catch (...) {
-        }
+        } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXInitTexObjTlut", e); }
     });
 }
 
@@ -411,7 +408,7 @@ extern "C" void GX__InitTexObjFilter(uint32_t oa, uint32_t minFilter, uint32_t m
     }, [=] {
         try {
             Memory::Write32(oa, SetGuestFilterBits(Memory::Read32(oa), minFilter, magFilter));
-        } catch (...) {}
+        } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXInitTexObjFilter", e); }
     });
 }
 
@@ -433,7 +430,7 @@ extern "C" void GX__InitTexObjLODBias(uint32_t oa, float bias) {
             int8_t biasScaled = static_cast<int8_t>(clampedBias * 32.0f);
             word0 = (word0 & 0xFFFE01FF) | ((static_cast<uint32_t>(static_cast<uint8_t>(biasScaled)) & 0xFF) << 9);
             Memory::Write32(oa + 0x00, word0);
-        } catch (...) {}
+        } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXInitTexObjLODBias", e); }
     });
 }
 
@@ -709,8 +706,7 @@ static void LoadTexObj(uint32_t oa, uint32_t region, uint32_t tid) {
                 Memory::Write8(region, 0x8c | bank);
                 Memory::Write8(region + 4, 0x90 | bank);
             }
-        } catch (...) {
-        }
+        } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("LoadTexObj", e); }
     }
     if (IsDisplayListActive()) {
         if (!bytes) return;
@@ -742,7 +738,7 @@ static void LoadTexObj(uint32_t oa, uint32_t region, uint32_t tid) {
             Memory::Write32(gd + 0x5FCu, Memory::Read32(gd + 0x5FCu) | 1u);
             Memory::Write16(gd + 2, 0);
         }
-    } catch (...) {}
+    } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("LoadTexObj registers", e); }
 }
 
 extern "C" void GX__LoadTexObj(uint32_t oa, uint32_t tid) {
@@ -887,8 +883,8 @@ extern "C" void GX__InvalidateTexAll() {
 }
 PPC_NATIVE_OVERRIDE_VOID(GXInvalidateTexAll, GX__InvalidateTexAll, (), ());
 
-extern "C" void GX__SetTexCoordScaleManually(uint32_t c, uint32_t en, uint32_t ss, uint32_t ts) { GxWorker::Run([c, en, ss, ts] { GXSetTexCoordScaleManually((GXTexCoordID)c, (GXBool)en, (u16)ss, (u16)ts); }); try{ uint32_t gd=Memory::Read32(kGXDataPtrAddr); if(gd){ Memory::Write32(gd+0x5E4u, (Memory::Read32(gd+0x5E4u)&~(1u<<c))|((en&1u)<<c)); if(en){ uint32_t sa=gd+0x108u+c*4u, ta=gd+0x128u+c*4u; Memory::Write32(sa, (Memory::Read32(sa)&0xFFFF0000u)|((ss-1)&0xFFFFu)); Memory::Write32(ta, (Memory::Read32(ta)&0xFFFF0000u)|((ts-1)&0xFFFFu)); Memory::Write16(gd+2, 0); } } }catch(...){} }
+extern "C" void GX__SetTexCoordScaleManually(uint32_t c, uint32_t en, uint32_t ss, uint32_t ts) { GxWorker::Run([c, en, ss, ts] { GXSetTexCoordScaleManually((GXTexCoordID)c, (GXBool)en, (u16)ss, (u16)ts); }); try{ uint32_t gd=Memory::Read32(kGXDataPtrAddr); if(gd){ Memory::Write32(gd+0x5E4u, (Memory::Read32(gd+0x5E4u)&~(1u<<c))|((en&1u)<<c)); if(en){ uint32_t sa=gd+0x108u+c*4u, ta=gd+0x128u+c*4u; Memory::Write32(sa, (Memory::Read32(sa)&0xFFFF0000u)|((ss-1)&0xFFFFu)); Memory::Write32(ta, (Memory::Read32(ta)&0xFFFF0000u)|((ts-1)&0xFFFFu)); Memory::Write16(gd+2, 0); } } }catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXSetTexCoordScaleManually", e); } }
 PPC_NATIVE_OVERRIDE_VOID(GXSetTexCoordScaleManually, GX__SetTexCoordScaleManually, (uint32_t c, uint32_t en, uint32_t ss, uint32_t ts), (c, en, ss, ts));
 
-extern "C" void GX__SetTexCoordBias(uint32_t c, uint32_t se, uint32_t te) { GxWorker::Run([c, se, te] { GXSetTexCoordBias((GXTexCoordID)c, (GXBool)se, (GXBool)te); }); try{ uint32_t gd=Memory::Read32(kGXDataPtrAddr); if(gd){ uint32_t sa=gd+0x108u+c*4u, ta=gd+0x128u+c*4u; Memory::Write32(sa, (Memory::Read32(sa)&0xFFFEFFFFu)|((se&1u)<<16)); Memory::Write32(ta, (Memory::Read32(ta)&0xFFFEFFFFu)|((te&1u)<<16)); if(Memory::Read32(gd+0x5E4u)&(1u<<c)) Memory::Write16(gd+2, 0); } }catch(...){} }
+extern "C" void GX__SetTexCoordBias(uint32_t c, uint32_t se, uint32_t te) { GxWorker::Run([c, se, te] { GXSetTexCoordBias((GXTexCoordID)c, (GXBool)se, (GXBool)te); }); try{ uint32_t gd=Memory::Read32(kGXDataPtrAddr); if(gd){ uint32_t sa=gd+0x108u+c*4u, ta=gd+0x128u+c*4u; Memory::Write32(sa, (Memory::Read32(sa)&0xFFFEFFFFu)|((se&1u)<<16)); Memory::Write32(ta, (Memory::Read32(ta)&0xFFFEFFFFu)|((te&1u)<<16)); if(Memory::Read32(gd+0x5E4u)&(1u<<c)) Memory::Write16(gd+2, 0); } }catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXSetTexCoordBias", e); } }
 PPC_NATIVE_OVERRIDE_VOID(GXSetTexCoordBias, GX__SetTexCoordBias, (uint32_t c, uint32_t se, uint32_t te), (c, se, te));

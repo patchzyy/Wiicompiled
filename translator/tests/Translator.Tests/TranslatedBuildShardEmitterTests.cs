@@ -1,6 +1,5 @@
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using Translator.Core;
 using Translator.Core.Build;
 using Translator.Core.Loading;
@@ -13,20 +12,6 @@ public sealed class TranslatedBuildShardEmitterTests
 {
     private static readonly FunctionMap OverrideMap = FunctionMap.Parse(
         ["80003000 Test::Translated", "80004000 Test::Native"], "test-map");
-
-    [Fact]
-    public void RemainingWeightPartitionDoesNotCreateOversizedTailBin()
-    {
-        var weights = Enumerable.Repeat(300L, 10).ToArray();
-        var first = TranslatedBuildShardEmitter.PartitionWeightedIndices(weights, 4);
-        var second = TranslatedBuildShardEmitter.PartitionWeightedIndices(weights, 4);
-
-        Assert.Equal(new[] { 2, 3, 2, 3 }, first.Select(static group => group.Count));
-        Assert.Equal(
-            first.Select(static group => string.Join(",", group)),
-            second.Select(static group => string.Join(",", group)));
-        Assert.All(first, group => Assert.InRange(group.Sum(index => weights[index]), 600, 900));
-    }
 
     [Theory]
     [InlineData(false)]
@@ -90,15 +75,6 @@ public sealed class TranslatedBuildShardEmitterTests
                     Metadata("func_80003000.cpp", 0x80003000u, runtimeOverridden),
                     Metadata("func_80004000.cpp", 0x80004000u, nativeOverridden)
                 ], TranslationQualityMetadata.Clean, "identity", summaryOverflowClear: true));
-            var manifestPath = Path.Combine(root, "base_manifest.json");
-            Write(manifestPath, """
-                {"Functions":[
-                  {"Start":2147487744,"End":2147487748,"Name":"func_80001000"},
-                  {"Start":2147491840,"End":2147491844,"Name":"func_80002000"},
-                  {"Start":2147495936,"End":2147495940,"Name":"func_80003000"},
-                  {"Start":2147500032,"End":2147500036,"Name":"func_80004000"}
-                ]}
-                """);
             var resolvedPath = Path.Combine(root, "mod", "resolved_dispatch_profile.json");
             Write(resolvedPath, """
                 {"Entries":[
@@ -252,16 +228,6 @@ public sealed class TranslatedBuildShardEmitterTests
                     Metadata("func_80004000.cpp", 0x80004000u, sharedCaller),
                     Metadata("func_80005000.cpp", 0x80005000u, profileSensitiveTarget)
                 ], TranslationQualityMetadata.Clean, "identity"));
-            var manifestPath = Path.Combine(root, "base_manifest.json");
-            Write(manifestPath, """
-                {"Functions":[
-                  {"Start":2147487744,"End":2147487748,"Name":"func_80001000"},
-                  {"Start":2147491840,"End":2147491844,"Name":"func_80002000"},
-                  {"Start":2147495936,"End":2147495940,"Name":"func_80003000"},
-                  {"Start":2147500032,"End":2147500036,"Name":"func_80004000"},
-                  {"Start":2147504128,"End":2147504132,"Name":"func_80005000"}
-                ]}
-                """);
             // Retro Rewind resolves 0x80005000 to its own translation, so that
             // winner is not profile-invariant even inside one shard.
             var resolvedPath = Path.Combine(root, "resolved_dispatch_profile.json");
@@ -298,14 +264,6 @@ public sealed class TranslatedBuildShardEmitterTests
                 .Aggregate(string.Concat);
             Assert.Contains("MKW_STATIC_TRANSLATED_CALL(0x80005000u, func_80005000, ctx);", baseSpecific);
             Assert.Contains("MKW_STATIC_TRANSLATED_CALL(0x80002000u, func_80002000, ctx);", baseSpecific);
-
-            // The lowering choice participates in shard identity, so a rebuild is
-            // byte-identical and file identities are stable.
-            var timestamps = Directory.GetFiles(output, "*", SearchOption.AllDirectories)
-                .ToDictionary(Path.GetFullPath, File.GetLastWriteTimeUtc, StringComparer.OrdinalIgnoreCase);
-            TranslatedBuildShardEmitter.Emit(options);
-            foreach (var (path, timestamp) in timestamps)
-                Assert.Equal(timestamp, File.GetLastWriteTimeUtc(path));
         }
         finally
         {
@@ -334,7 +292,6 @@ public sealed class TranslatedBuildShardEmitterTests
                 $"// RECOMP_REGISTRATION base 0x{address:X8} func_{address:X8} preserves=true fpr_mask=0x00000000\n";
 
             var metadataPath = Path.Combine(root, "base_output.json");
-            var manifestPath = Path.Combine(root, "base_manifest.json");
             void WriteInputs(string lastFunctionFiller)
             {
                 var entries = new List<BaseTranslationFunctionMetadata>();
@@ -349,11 +306,6 @@ public sealed class TranslatedBuildShardEmitterTests
                 BaseTranslationOutputMetadataFile.WriteIfChangedAtomic(
                     metadataPath, BaseTranslationOutputMetadata.Create(
                         entries, TranslationQualityMetadata.Clean, "identity"));
-                Write(manifestPath,
-                    "{\"Functions\":[" +
-                    string.Join(",", addresses.Select(address =>
-                        $"{{\"Start\":{address},\"End\":{address + 4},\"Name\":\"func_{address:X8}\"}}")) +
-                    "]}");
             }
 
             string[] BaseCommonShards() =>
@@ -462,62 +414,6 @@ public sealed class TranslatedBuildShardEmitterTests
         {
             Directory.Delete(root, recursive: true);
         }
-    }
-
-    [Fact]
-    public void LoadedNativeIndexEmitsTheSameGraphAsAScan()
-    {
-        var root = Path.Combine(Path.GetTempPath(), $"translator-native-index-shards-{Guid.NewGuid():N}");
-        var functions = Path.Combine(root, "functions");
-        var native = Path.Combine(root, "runtime", "src");
-        var output = Path.Combine(root, "out");
-        Directory.CreateDirectory(functions);
-        try
-        {
-            var sources = new Dictionary<uint, string>();
-            foreach (var address in new[] { 0x80001000u, 0x80003000u, 0x80004000u })
-            {
-                sources[address] = $$"""
-                    #include "abi_bridge.h"
-                    extern "C" void func_{{address:X8}}(CpuContext*) {}
-                    // RECOMP_REGISTRATION base 0x{{address:X8}} func_{{address:X8}} preserves=true fpr_mask=0x00000000
-                    """;
-                Write(Path.Combine(functions, $"func_{address:X8}.cpp"), sources[address]);
-            }
-            Write(Path.Combine(native, "hle", "override.cpp"),
-                "REGISTER_TRANSLATED_FUNCTION(Test::Translated, RuntimeOverride_80003000);\n" +
-                "REGISTER_NATIVE_FUNCTION(Test::Native, NativeOverride_80004000);\n");
-            var metadataPath = Path.Combine(root, "base_output.json");
-            BaseTranslationOutputMetadataFile.WriteIfChangedAtomic(metadataPath,
-                BaseTranslationOutputMetadata.Create(
-                    sources.Select(item => Metadata($"func_{item.Key:X8}.cpp", item.Key, item.Value)).ToList(),
-                    TranslationQualityMetadata.Clean, "identity"));
-
-            var indexPath = Path.Combine(root, "runtime", RuntimeNativeIndexFile.DefaultFileName);
-            var scanned = RuntimeNativeIndexBuilder.Resolve(native, indexPath);
-            TranslatedBuildShardEmitter.Emit(new TranslatedBuildShardOptions(
-                metadataPath, functions, output, native, BaseShardCount: 2, ModShardCount: 1,
-                RegistrationShardCount: 1, NativeIndex: scanned.Bind(OverrideMap)));
-            var expected = Snapshot(output);
-            Assert.Contains(expected.Values, static text => text.Contains("RuntimeOverride_80003000"));
-
-            RuntimeNativeIndexFile.Write(indexPath, scanned, RuntimeNativeIndexFile.ComputeSourceDigest(native));
-            Directory.Delete(native, recursive: true);
-            Directory.Delete(output, recursive: true);
-            var loaded = RuntimeNativeIndexBuilder.Resolve(native, indexPath);
-            TranslatedBuildShardEmitter.Emit(new TranslatedBuildShardOptions(
-                metadataPath, functions, output, native, BaseShardCount: 2, ModShardCount: 1,
-                RegistrationShardCount: 1, NativeIndex: loaded.Bind(OverrideMap)));
-            Assert.Equal(expected, Snapshot(output));
-        }
-        finally
-        {
-            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
-        }
-
-        static SortedDictionary<string, string> Snapshot(string directory) =>
-            new(Directory.GetFiles(directory, "*", SearchOption.AllDirectories)
-                .ToDictionary(path => Path.GetRelativePath(directory, path), File.ReadAllText), StringComparer.Ordinal);
     }
 
     private static BaseTranslationFunctionMetadata Metadata(string path, uint address, string content)

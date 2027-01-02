@@ -105,7 +105,6 @@
 // Defined in `runtime/src/hle/vi.cpp` (used by GX/VI HLE).
 extern std::atomic_bool g_auroraFrameActive;
 extern "C" int g_gxFrameCount;
-extern "C" const char* DVDResolveHostPathForTest(const char* dvdPath);
 bool OS_HLE_InterruptsEnabled() noexcept;
 
 namespace {
@@ -1018,6 +1017,7 @@ void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) 
         WriteCrashSummary(category, details);
     } catch (...) {
         // Reporting a crash must never throw or mask the original failure.
+        RT_LOGF(RT_TAG_RUNTIME, "could not write the crash summary\n");
     }
     if (g_headless) {
         return;
@@ -1054,6 +1054,7 @@ void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) 
 #endif
     } catch (...) {
         // Reporting a crash must never throw or mask the original failure.
+        RT_LOGF(RT_TAG_RUNTIME, "could not show the crash message\n");
     }
 }
 
@@ -1065,6 +1066,7 @@ void WriteCrashArtifacts(std::string_view reason, std::string_view extraDetails,
         WriteFatalLogImpl(reason, extraDetails, missingGuestTarget);
     } catch (...) {
         // Crash reporting must never mask the original failure.
+        RT_LOGF(RT_TAG_RUNTIME, "could not write the crash log\n");
     }
 }
 
@@ -1077,6 +1079,7 @@ void WriteCrashArtifacts(std::string_view reason, std::string_view extraDetails,
         SystemBridge::DumpCrashHeuristics(std::cerr, cpu, &target);
         SystemBridge::DumpCpuState(cpu);
     } catch (...) {
+        RT_LOGF(RT_TAG_RUNTIME, "could not dump the crash state\n");
     }
     std::fflush(stderr);
 

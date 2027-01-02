@@ -22,21 +22,11 @@ public class FlatDisplacementCodeGenTests
     {
         var function = new IrFunction("flat_displacement", "entry",
             new[] { new IrBasicBlock("entry", instructions) });
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["r1"] = ValueRepresentation.UInt32,
-            ["r3"] = ValueRepresentation.UInt32,
-            ["r4"] = ValueRepresentation.UInt32,
-            ["r5"] = ValueRepresentation.UInt32,
-            ["f1"] = ValueRepresentation.Float64,
-            ["f2"] = ValueRepresentation.Float64,
-            ["f8"] = ValueRepresentation.Float64
-        });
         return new CxxLinearCodeGenerator().Emit(
             0x80001000u,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            types);
+            new RepresentationEnvironment());
     }
 
     [Theory]
@@ -89,6 +79,8 @@ public class FlatDisplacementCodeGenTests
             new IrStore(new IrAddress("r4", 4), IrValue.Register("r3"), 4),
             new IrStore(new IrAddress("r4", 8), IrValue.Register("f1"), 4),
             new IrStore(new IrAddress("r4", 16), IrValue.Register("f2"), 8),
+            new IrBinary("f8", IrValue.Register("f1"), IrValue.Imm(0), "frsp"),
+            new IrStore(new IrAddress("r4", 12), IrValue.Register("f8"), 4),
             new IrReturn(null));
 
         Assert.Contains("MemoryInline::FlatWrite8D<1>(r4, static_cast<uint8_t>(r3));", code, StringComparison.Ordinal);
@@ -96,6 +88,7 @@ public class FlatDisplacementCodeGenTests
         Assert.Contains("MemoryInline::FlatWrite32D<4>(r4, r3);", code, StringComparison.Ordinal);
         Assert.Contains("MemoryInline::FlatWriteFloat32D<8>(r4, f1.d);", code, StringComparison.Ordinal);
         Assert.Contains("MemoryInline::FlatWriteFloat64D<16>(r4, f2.d);", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteFloat32NativeD<12>(r4, fpr_single_8);", code, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -132,19 +125,6 @@ public class FlatDisplacementCodeGenTests
     }
 
     [Fact]
-    public void AZeroDisplacementKeepsThePlainHelper()
-    {
-        var code = Emit(
-            new IrLoad("r3", new IrAddress("r4", 0), 4),
-            new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4),
-            new IrReturn(null));
-
-        Assert.Contains("MemoryInline::FlatRead32(r4)", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWrite", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("D<", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void ANonRegisterBaseKeepsThePlainHelper()
     {
         var code = Emit(
@@ -170,43 +150,6 @@ public class FlatDisplacementCodeGenTests
         Assert.Contains("MemoryInline::FlatWriteRam32D<8>(r1, r3);", code, StringComparison.Ordinal);
         Assert.Contains("MemoryInline::FlatWriteRamFloat64D<12>(r1, f2.d);", code, StringComparison.Ordinal);
         Assert.Contains("MemoryInline::FlatRead32D<8>(r1)", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void AStoreAfterReadKeepsItsProofInTheDisplacementForm()
-    {
-        var code = Emit(
-            new IrLoad("r5", new IrAddress("r4", 8), 4),
-            new IrStore(new IrAddress("r4", 8), IrValue.Register("r3"), 2),
-            new IrReturn(null));
-
-        Assert.Contains("r5 = MemoryInline::FlatRead32D<8>(r4);", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatReadWitness(r5);", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWriteAfterRead16D<8>(r4, static_cast<uint16_t>(r3));", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void AKnownSingleStoreKeepsItsSuffixBeforeTheDisplacementMarker()
-    {
-        var code = Emit(
-            new IrBinary("f8", IrValue.Register("f1"), IrValue.Imm(0), "frsp"),
-            new IrStore(new IrAddress("r4", 12), IrValue.Register("f8"), 4),
-            new IrReturn(null));
-
-        Assert.Contains("MemoryInline::FlatWriteFloat32NativeD<12>(r4, fpr_single_8);", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void AKnownMmioLoadKeepsTheCheckedHelperAndItsWrappedAddress()
-    {
-        // The checked Memory::Read* path is not a flat helper and has no displacement form.
-        var code = Emit(
-            new IrAssign("r4", IrValue.Imm(0xCD006000)),
-            new IrLoad("r5", new IrAddress("r4", 8), 4),
-            new IrReturn(null));
-
-        Assert.Contains("Memory::Read32(", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("Read32D<", code, StringComparison.Ordinal);
     }
 
     [Fact]

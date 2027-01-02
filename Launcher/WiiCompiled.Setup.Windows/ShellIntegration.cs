@@ -46,12 +46,10 @@ internal static class ShellIntegration
         }
     }
 
-    public static void RemoveShortcuts() => RemoveShortcuts(ShortcutPaths());
-
-    internal static void RemoveShortcuts(IEnumerable<string> shortcutPaths)
+    public static void RemoveShortcuts()
     {
         var failures = new List<Exception>();
-        foreach (var path in shortcutPaths)
+        foreach (var path in ShortcutPaths())
             DeleteFileBestEffort(path, failures);
 
         if (failures.Count != 0)

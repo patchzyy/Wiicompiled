@@ -287,4 +287,4 @@ public:
 };
 } // namespace
 
-Bytes write_macho(Obj &o) { return Writer(o).write(); }
+Bytes write_macho(const Obj &o) { return Writer(o).write(); }

@@ -30,12 +30,6 @@ public class ResolvedMemoryLeafCacheCodeGenTests
                     new IrReturn(IrValue.Register("r3"))
                 })
             });
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["r2"] = ValueRepresentation.UInt32,
-            ["r3"] = ValueRepresentation.UInt32,
-            ["r13"] = ValueRepresentation.UInt32
-        });
 
         // Register residency owns every primary body and achieves the property
         // under test (an address base used only by resolved operations promoted
@@ -45,7 +39,7 @@ public class ResolvedMemoryLeafCacheCodeGenTests
             0x80006202,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification("resolved_memory_register_cache", ValueRepresentation.UInt32),
-            types);
+            new RepresentationEnvironment());
 
         Assert.Contains("uint32_t r2 = ctx->gpr[2];", code, StringComparison.Ordinal);
         Assert.Contains("uint32_t r13 = ctx->gpr[13];", code, StringComparison.Ordinal);

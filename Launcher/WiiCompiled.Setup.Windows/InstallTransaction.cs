@@ -362,7 +362,7 @@ internal sealed class InstallTransaction : IDisposable
         }
     }
 
-    internal static bool IsTransientLock(Exception ex) =>
+    private static bool IsTransientLock(Exception ex) =>
         ex is IOException or UnauthorizedAccessException &&
         (ex.HResult & 0xFFFF) is 5 or 32 or 33; // ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION
 

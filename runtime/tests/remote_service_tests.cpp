@@ -3,6 +3,7 @@
 #else
 #include "remote_client.h"
 #endif
+#include "test_check.h"
 
 #include <algorithm>
 #include <atomic>
@@ -13,11 +14,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-
-#define CHECK(cond) do { if (!(cond)) { \
-    std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
-    std::_Exit(EXIT_FAILURE); \
-} } while (0)
 
 using Bluetooth::LinkState;
 using Bytes = std::vector<uint8_t>;

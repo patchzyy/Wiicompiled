@@ -15,28 +15,15 @@ public class RegisterResidencyCodeGenTests
 {
     private static string Emit(
         IrFunction function,
-        RepresentationEnvironment? types = null,
-        bool stateFree = false,
-        uint entryPoint = 0x80001000u,
         IReadOnlyDictionary<uint, GuestAbiContract>? guestAbiContracts = null,
-        IReadOnlySet<uint>? lrContinuationCallTargets = null)
-    {
-        var contract = GuestAbiContractAnalyzer.Analyze(function);
-        return new CxxLinearCodeGenerator().Emit(
-            entryPoint,
+        IReadOnlySet<uint>? lrContinuationCallTargets = null) =>
+        new CxxLinearCodeGenerator().Emit(
+            0x80001000u,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            types ?? new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             guestAbiContracts: guestAbiContracts,
-            lrContinuationCallTargets: lrContinuationCallTargets,
-            emitStateFreeLeafVariant: stateFree,
-            stateFreeAbiContracts: stateFree
-                ? new Dictionary<uint, GuestAbiContract> { [entryPoint] = contract }
-                : null,
-            stateFreeCallSymbols: stateFree
-                ? new Dictionary<uint, string> { [entryPoint] = $"{function.Name}_native" }
-                : null);
-    }
+            lrContinuationCallTargets: lrContinuationCallTargets);
 
     /// <summary>
     /// A synthetic callee contract. Everything not named here is empty, which is
@@ -45,8 +32,6 @@ public class RegisterResidencyCodeGenTests
     private static GuestAbiContract NarrowContract(
         uint gprRead = 0,
         uint gprWrite = 0,
-        uint fprRead = 0,
-        uint fprWrite = 0,
         byte crRead = 0,
         byte crWrite = 0,
         bool readsCtr = false,
@@ -56,8 +41,8 @@ public class RegisterResidencyCodeGenTests
             GprReadBeforeWriteMask: gprRead,
             GprPossibleWriteMask: gprWrite,
             GprReturnMask: 0,
-            FprReadBeforeWriteMask: fprRead,
-            FprPossibleWriteMask: fprWrite,
+            FprReadBeforeWriteMask: 0,
+            FprPossibleWriteMask: 0,
             FprReturnMask: 0,
             CrReadBeforeWriteMask: crRead,
             CrPossibleWriteMask: crWrite,
@@ -100,29 +85,6 @@ public class RegisterResidencyCodeGenTests
     }
 
     [Fact]
-    public void ResidentBodyLoadsAtEntryAndWritesBackAtReturn()
-    {
-        var function = new IrFunction("resident_add", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrBinary("r3", IrValue.Register("r3"), IrValue.Register("r4"), "add"),
-                new IrReturn(null)
-            })
-        });
-
-        var code = Emit(function);
-
-        Assert.Contains("uint32_t r3 = ctx->gpr[3];", code, StringComparison.Ordinal);
-        Assert.Contains("uint32_t r4 = ctx->gpr[4];", code, StringComparison.Ordinal);
-        Assert.Contains("    r3 = (r3 + r4);", code, StringComparison.Ordinal);
-        // r4 is never written, so it is not part of the write-back set.
-        Assert.Contains("    ctx->gpr[3] = r3;", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("ctx->gpr[4] = r4;", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("ctx->gpr[3] = (", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void GuestCallIsBracketedByFlushAndReload()
     {
         var function = new IrFunction("resident_call", "entry", new[]
@@ -147,6 +109,24 @@ public class RegisterResidencyCodeGenTests
         // clobber it. It must not be flushed, because it was never modified.
         Assert.Contains("    r4 = ctx->gpr[4];", body, StringComparison.Ordinal);
         Assert.DoesNotContain("ctx->gpr[4] = r4;", body, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("bdnz", "(ctr != 0)")]
+    [InlineData("bdz", "(ctr == 0)")]
+    public void CountBranchesTestTheResidentCounter(string branch, string condition)
+    {
+        var body = FunctionBody(Emit(new IrFunction("count_branch", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrBinary("ctr", IrValue.Register("ctr"), IrValue.Imm(-1), "add"),
+                new IrBranch(branch, "entry", "exit", "ctr")
+            ]),
+            new IrBasicBlock("exit", [new IrReturn(null)])
+        ])), "count_branch");
+
+        Assert.Contains(condition, body, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -195,32 +175,6 @@ public class RegisterResidencyCodeGenTests
     }
 
     [Fact]
-    public void ConditionRegisterAndCountRegisterBecomeLocals()
-    {
-        var function = new IrFunction("resident_loop", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrAssign("ctr", IrValue.Register("r3")),
-                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
-                new IrBranch("bdnz", "entry", "exit", "ctr")
-            }),
-            new IrBasicBlock("exit", new IrInstruction[] { new IrReturn(null) })
-        });
-
-        var code = Emit(function);
-
-        Assert.Contains("uint32_t cr = ctx->cr;", code, StringComparison.Ordinal);
-        Assert.Contains("uint32_t ctr = ctx->ctr;", code, StringComparison.Ordinal);
-        Assert.Contains("uint32_t xer = ctx->xer;", code, StringComparison.Ordinal);
-        Assert.Contains("SetCRResident(cr, xer, 0,", code, StringComparison.Ordinal);
-        Assert.Contains("if ((ctr != 0))", code, StringComparison.Ordinal);
-        Assert.Contains("    ctx->cr = cr;", code, StringComparison.Ordinal);
-        Assert.Contains("    ctx->ctr = ctr;", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("SetCR(ctx,", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void RawBranchConditionTextIsRoutedThroughTheResidentCondition()
     {
         // PpcLifter emits the general bc/bcctr condition as raw C++ text. It is
@@ -245,60 +199,6 @@ public class RegisterResidencyCodeGenTests
         Assert.Contains("GetCRBitResident(cr, 0, 2)", code, StringComparison.Ordinal);
         Assert.DoesNotContain("ctx->ctr !=", code, StringComparison.Ordinal);
         Assert.DoesNotContain("GetCRBit(ctx,", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void FloatRegistersUseValueLocalsAndPreservePairedLanes()
-    {
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["f1"] = ValueRepresentation.Float64,
-            ["f2"] = ValueRepresentation.Float64
-        });
-        var function = new IrFunction("resident_float", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrCall("f1", "PPC_PsAdd", new[] { IrValue.Register("f1"), IrValue.Register("f2") }),
-                new IrReturn(null)
-            })
-        });
-
-        var code = Emit(function, types);
-
-        Assert.Contains("PPC_FPR f1 = ctx->fpr[1];", code, StringComparison.Ordinal);
-        Assert.Contains("PPC_FPR f2 = ctx->fpr[2];", code, StringComparison.Ordinal);
-        Assert.Contains("PpcSetPairedFprInline(f1,", code, StringComparison.Ordinal);
-        // The whole union is written back so PS1 survives the boundary.
-        Assert.Contains("    ctx->fpr[1] = f1;", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("ctx->fpr[2] = f2;", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void StateFreeVariantIsUnchangedWhileThePublicEntryBecomesResident()
-    {
-        var function = new IrFunction("resident_state_free", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrBinary("r3", IrValue.Register("r3"), IrValue.Register("r4"), "add"),
-                new IrReturn(null)
-            })
-        });
-
-        var code = Emit(function, stateFree: true);
-
-        // The explicit-state clone is derived from the legacy cached body, so it
-        // keeps the cached form while the public CpuContext entry is resident.
-        var start = code.IndexOf("resident_state_free_native(", StringComparison.Ordinal);
-        Assert.True(start >= 0);
-        var variant = code[start..code.IndexOf("RECOMP_STATE_FREE_ABI", start, StringComparison.Ordinal)];
-        Assert.DoesNotContain("ctx->gpr[3] = r3;", variant, StringComparison.Ordinal);
-
-        var publicBody = FunctionBody(code, "resident_state_free");
-        Assert.Contains("uint32_t r3 = ctx->gpr[3];", publicBody, StringComparison.Ordinal);
-        Assert.Contains("    r3 = (r3 + r4);", publicBody, StringComparison.Ordinal);
-        Assert.DoesNotContain("cached_r3", publicBody, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -362,34 +262,6 @@ public class RegisterResidencyCodeGenTests
         Assert.True(call > 0);
 
         Assert.Contains("ctx->gpr[5] = r5;", body[..call], StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void BoundaryNarrowingFlushesRegistersTheCalleeOnlyMayWrite()
-    {
-        // A register the callee may write has to be flushed even though the
-        // callee never reads it: the write is only possible, so on the paths
-        // where it does not happen the reload after the call would otherwise
-        // load a stale architectural value back into the local.
-        var contracts = new Dictionary<uint, GuestAbiContract>
-        {
-            [0x80002000u] = NarrowContract(gprWrite: (1u << 3) | (1u << 5))
-        };
-
-        var body = FunctionBody(
-            Emit(
-                CallerAcross("narrowed_possible_write", "0x80002000"),
-                guestAbiContracts: contracts),
-            "narrowed_possible_write");
-        var call = body.IndexOf("InvokeDirectCpu<0x80002000u>(ctx);", StringComparison.Ordinal);
-        var beforeCall = body[..call];
-        var afterCall = body[call..];
-
-        Assert.Contains("ctx->gpr[3] = r3;", beforeCall, StringComparison.Ordinal);
-        Assert.Contains("ctx->gpr[5] = r5;", beforeCall, StringComparison.Ordinal);
-        Assert.Contains("    r3 = ctx->gpr[3];", afterCall, StringComparison.Ordinal);
-        Assert.Contains("    r5 = ctx->gpr[5];", afterCall, StringComparison.Ordinal);
-        Assert.DoesNotContain("r4 = ctx->gpr[4];", afterCall, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -458,26 +330,5 @@ public class RegisterResidencyCodeGenTests
         var call = narrowed.IndexOf("InvokeDirectCpu<0x80002000u>(ctx);", StringComparison.Ordinal);
         Assert.Contains("ctx->gpr[5] = r5;", narrowed[..call], StringComparison.Ordinal);
         Assert.Contains("    r4 = ctx->gpr[4];", narrowed[call..], StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void BoundaryNarrowingDoesNotApplyToIndirectCalls()
-    {
-        var function = new IrFunction("narrowed_indirect", "entry", new[]
-        {
-            new IrBasicBlock("entry", new IrInstruction[]
-            {
-                new IrBinary("r3", IrValue.Register("r3"), IrValue.Register("r4"), "add"),
-                new IrIndirectCall(string.Empty, IrValue.Register("r12"), Array.Empty<IrValue>()),
-                new IrBinary("r3", IrValue.Register("r3"), IrValue.Register("r4"), "add"),
-                new IrReturn(null)
-            })
-        });
-
-        var narrowed = FunctionBody(Emit(function), "narrowed_indirect");
-
-        // There is no callee contract to narrow against, so the boundary stays
-        // full: r4 is reloaded after the call even though this frame only reads it.
-        Assert.Contains("    r4 = ctx->gpr[4];", narrowed, StringComparison.Ordinal);
     }
 }

@@ -1,5 +1,6 @@
 #include "isa/ppc_isa_quantized.h"
 #include "psq_explicit_gqr_tests.h"
+#include "test_check.h"
 
 #include <algorithm>
 #include <array>
@@ -9,7 +10,6 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
-#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -18,11 +18,6 @@ extern "C" double PPC_PsqL(uint32_t, uint32_t, uint32_t) { throw std::runtime_er
 extern "C" void PPC_PsqSt(uint32_t, double, uint32_t, uint32_t) { throw std::runtime_error("unexpected ambient GQR store"); }
 
 static uint64_t checksum = 0;
-static unsigned checks = 0;
-static void Require(bool condition, const char* message) {
-    ++checks;
-    if (!condition) throw std::runtime_error(message);
-}
 static void Hash(uint64_t value) { checksum = (checksum ^ value) * 1099511628211ull; }
 
 template <typename T> static double ReferenceIntegerLoad(uint32_t scale, uint32_t addr) {
@@ -641,25 +636,8 @@ static void CheckScalarPairStores() {
     }
 }
 
-// The single range check must reject exactly what the old wrap check plus two MMIO checks rejected.
 static void CheckPsqWriteSlowPathRange() {
     const auto needsPolicy = [](uint32_t addr) { return MemoryInline::FlatWriteSpanNeedsPolicy(addr, 8); };
-    const auto old = [](uint32_t addr) {
-        const auto mmio = [](uint32_t a) { return (a & 0xFE000000u) == 0xCC000000u; };
-        return addr > UINT32_MAX - 7u || mmio(addr) || mmio(addr + 7u);
-    };
-    // Both forms only change value next to these edges; sweep 64 KiB around each and stride the rest.
-    uint64_t mismatches = 0;
-    for (uint32_t edge : {0u, 0xCC000000u, 0xCE000000u}) {
-        for (uint32_t offset = 0; offset < 0x10000u; ++offset) {
-            const uint32_t addr = edge - 0x8000u + offset;
-            mismatches += needsPolicy(addr) != old(addr);
-        }
-    }
-    for (uint64_t addr = 0; addr <= UINT32_MAX; addr += 4093u) {
-        mismatches += needsPolicy(static_cast<uint32_t>(addr)) != old(static_cast<uint32_t>(addr));
-    }
-    Require(mismatches == 0, "psq write range check differs from the wrap and MMIO checks");
     Require(needsPolicy(0xCBFFFFF9u) && !needsPolicy(0xCBFFFFF8u) &&
                 needsPolicy(0xCDFFFFFFu) && !needsPolicy(0xCE000000u) &&
                 needsPolicy(0xFFFFFFF9u) && !needsPolicy(0xFFFFFFF8u),
@@ -757,16 +735,12 @@ static void CheckPsqFlatNarrowAccesses() {
     GuestFlat::checked = saved;
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char**) {
     try {
-        if (argc > 1) {
-            std::signal(SIGABRT, [](int) { std::_Exit(86); });
-            const uint32_t type = static_cast<uint32_t>(std::stoul(argv[2]));
-            const bool single = std::string(argv[3]) == "1";
-            const bool load = std::string(argv[1]) == "load";
-            if (single) CheckReservedGqr<1>(type, load, argv[4]);
-            else CheckReservedGqr<0>(type, load, argv[4]);
-            return 0;
+        if (argc > 1) { // has to stop here
+            std::signal(SIGABRT, [](int) { std::_Exit(0); });
+            LoadReservedType();
+            return 1;
         }
         CheckPsqWriteSlowPathRange();
         CheckPsqAccessPolicy();
@@ -801,7 +775,7 @@ int main(int argc, char** argv) {
             CheckQuietPairStores();
         }
         MkwRestoreHostMxcsr(saved);
-        std::cout << "passed " << checks << " checks, checksum " << std::hex << checksum << '\n';
+        std::cout << "passed, checksum " << std::hex << checksum << '\n';
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

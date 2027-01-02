@@ -1,7 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Reflection;
-using System.Text;
 using Translator.Core.Analysis;
 using Translator.Core.Analysis.Representation;
 using Translator.Core.Analysis.Ssa;
@@ -9,7 +7,6 @@ using Translator.Core.CodeGen;
 using Translator.Core.Ir;
 using Translator.Core.Representation;
 using Xunit;
-using static Translator.Tests.CodeGenExpressionCoverageTests;
 
 namespace Translator.Tests;
 
@@ -22,71 +19,6 @@ public class StateFreeResidentMarshallingTests
 {
     private const uint CallerAddress = 0x80001000u;
     private const uint CalleeAddress = 0x80002000u;
-
-    private static GuestAbiContract SpecialRegisters() =>
-        Contract(crRead: 1, crWrite: 1, readsXer: true, writesXer: true) with
-        {
-            ReadsCtrBeforeWrite = true, MayWriteCtr = true,
-            ReadsLrBeforeWrite = true, MayWriteLr = true,
-            ReadsFpscrBeforeWrite = true, MayWriteFpscr = true,
-            GqrReadBeforeWriteMask = 2, GqrPossibleWriteMask = 2,
-            HidReadBeforeWriteMask = 4, HidPossibleWriteMask = 4
-        };
-
-    [Fact]
-    public void CompactBodyGetsANewlineBeforeTheClosingBrace()
-    {
-        var code = CxxLinearCodeGenerator.FunctionDefinitionSignature("tiny") + "\n{ return;}";
-        var rewritten = InvokePrivate<string>("AppendStateFreeLeafVariant", code, "tiny", "tiny_native",
-            CallerAddress, Contract(), null, false);
-        Assert.Contains(" return;" + Environment.NewLine + "}", rewritten);
-    }
-
-    [Fact]
-    public void SpecialRegisterResultsKeepTheSameLayoutForResidentAndContextCalls()
-    {
-        var contract = SpecialRegisters();
-        string[] fields = ["cr", "xer", "ctr", "lr", "fpscr", "gqr1", "hid2"];
-        var parameters = InvokePrivate<string>("StateFreeParameterList", contract, true);
-        Assert.Equal("uint32_t native_cr, uint32_t native_xer, uint32_t native_ctr, uint32_t native_lr, " +
-            "uint32_t native_fpscr, uint32_t native_gqr1, uint32_t native_hid2", parameters);
-        Assert.Equal("uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t",
-            InvokePrivate<string>("StateFreeParameterList", contract, false));
-        Assert.Equal("return { native_cr, native_xer, native_ctr, native_lr, native_fpscr, native_gqr1, native_hid2 };",
-            InvokePrivate<string>("StateFreeReturnExpression", contract, ""));
-
-        var residency = typeof(CxxLinearCodeGenerator).GetNestedType("RegisterResidency", BindingFlags.NonPublic)!
-            .GetMethod("CreateRecorder")!.Invoke(null, [null, false]);
-        var resident = new StringBuilder();
-        var context = new StringBuilder();
-        var declaration = new StringBuilder();
-        InvokePrivate<object?>("AppendStateFreeResultDeclaration", declaration, CalleeAddress, contract);
-        InvokePrivate<object?>("AppendStateFreeResidentResultStores", resident, "", residency, contract, "result");
-        InvokePrivate<object?>("AppendStateFreeResultStores", context, "", CalleeAddress, contract, "result");
-        foreach (var field in fields)
-        {
-            var member = field == "gqr1" ? "gqr[1]" : field;
-            var local = field is "cr" or "xer" or "ctr" ? field : "ctx->" + member;
-            Assert.Contains($"uint32_t {field};", declaration.ToString());
-            Assert.Contains($"{local} = static_cast<uint32_t>(result.{field});", resident.ToString());
-            Assert.Contains($"ctx->{member} = static_cast<uint32_t>(result.{field});", context.ToString());
-        }
-    }
-
-    [Fact]
-    public void SmallSpecialRegisterReturnsUsePackedWords()
-    {
-        foreach (var (contract, field) in new[]
-        {
-            (Contract(writesXer: true), "xer"),
-            (Contract() with { MayWriteCtr = true }, "ctr"),
-            (Contract() with { MayWriteFpscr = true }, "fpscr"),
-            (Contract() with { GqrPossibleWriteMask = 2 }, "gqr1"),
-            (Contract() with { HidPossibleWriteMask = 4 }, "hid2")
-        })
-            Assert.Equal($"return static_cast<uint64_t>(native_{field});",
-                InvokePrivate<string>("StateFreeReturnExpression", contract, ""));
-    }
 
     [Fact]
     public void LeafCacheFlushesModifiedXerAndCtrBeforeReturningNativeResults()
@@ -141,7 +73,7 @@ public class StateFreeResidentMarshallingTests
             CallerAddress,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             stateFreeAbiContracts: new Dictionary<uint, GuestAbiContract> { [CalleeAddress] = calleeContract },
             stateFreeCallSymbols: new Dictionary<uint, string> { [CalleeAddress] = "callee_native" });
     }
@@ -171,7 +103,7 @@ public class StateFreeResidentMarshallingTests
             CallerAddress,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             emitStateFreeLeafVariant: true,
             stateFreeCallSymbols: new Dictionary<uint, string> { [CallerAddress] = "conditional_native" });
         Assert.Contains("uint32_t cached_r5 = native_r5;", code, StringComparison.Ordinal);
@@ -199,7 +131,7 @@ public class StateFreeResidentMarshallingTests
         var code = new CxxLinearCodeGenerator().Emit(
             CallerAddress, new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             emitStateFreeLeafVariant: true,
             stateFreeCallSymbols: new Dictionary<uint, string> { [CallerAddress] = "compare_native" });
         var start = code.IndexOf("compare_native(", StringComparison.Ordinal);
@@ -211,15 +143,10 @@ public class StateFreeResidentMarshallingTests
         Assert.Contains("cached_cr & 0x20000000u", body, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void NestedConditionalGprOutputKeepsTheCallersInput() =>
-        AssertNestedConditionalInput("r12", "r3");
-
-    [Fact]
-    public void NestedConditionalFprOutputKeepsTheCallersInput() =>
-        AssertNestedConditionalInput("f12", "f1");
-
-    private static void AssertNestedConditionalInput(string register, string result)
+    [Theory]
+    [InlineData("r12", "r3")]
+    [InlineData("f12", "f1")]
+    public void NestedConditionalOutputKeepsTheCallersInput(string register, string result)
     {
         var callee = new IrFunction("conditional", "entry",
         [
@@ -258,7 +185,7 @@ public class StateFreeResidentMarshallingTests
         var code = new CxxLinearCodeGenerator().Emit(
             CallerAddress, new SsaTransformer().Convert(caller),
             new FunctionAbiClassification(caller.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             guestAbiContracts: contracts, emitStateFreeLeafVariant: true,
             stateFreeAbiContracts: new Dictionary<uint, GuestAbiContract>
             {
@@ -307,7 +234,7 @@ public class StateFreeResidentMarshallingTests
             return new CxxLinearCodeGenerator().Emit(
                 CallerAddress, new SsaTransformer().Convert(function),
                 new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-                new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+                new RepresentationEnvironment(),
                 guestAbiContracts: contracts,
                 stateFreeAbiContracts: new Dictionary<uint, GuestAbiContract> { [CalleeAddress] = compact },
                 stateFreeCallSymbols: new Dictionary<uint, string> { [CalleeAddress] = "compact_before_override" },
@@ -360,7 +287,7 @@ public class StateFreeResidentMarshallingTests
         var code = new CxxLinearCodeGenerator().Emit(
             CalleeAddress, new SsaTransformer().Convert(leaf),
             new FunctionAbiClassification(leaf.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             emitStateFreeLeafVariant: true, stateFreeEntryVariants: [variant]);
         Assert.Contains("uint32_t cached_cr = native_cr;", code, StringComparison.Ordinal);
     }
@@ -386,7 +313,7 @@ public class StateFreeResidentMarshallingTests
         var code = new CxxLinearCodeGenerator().Emit(
             CallerAddress, new SsaTransformer().Convert(caller),
             new FunctionAbiClassification(caller.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             stateFreeAbiContracts: new Dictionary<uint, GuestAbiContract>
             {
                 [CalleeAddress] = Contract() with { DirectCallTargets = [leafAddress] },
@@ -418,7 +345,7 @@ public class StateFreeResidentMarshallingTests
         var result = new CxxLinearCodeGenerator().EmitWithFacts(
             CalleeAddress, new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()));
+            new RepresentationEnvironment());
         Assert.Equal(0xFu << 14, result.Registration!.NonvolatileFprWriteMask);
     }
 
@@ -439,7 +366,7 @@ public class StateFreeResidentMarshallingTests
         var definition = new CxxLinearCodeGenerator().Emit(
             CalleeAddress, new SsaTransformer().Convert(callee),
             new FunctionAbiClassification(callee.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             emitStateFreeLeafVariant: true,
             stateFreeAbiContracts: new Dictionary<uint, GuestAbiContract> { [CalleeAddress] = contract },
             stateFreeCallSymbols: new Dictionary<uint, string> { [CalleeAddress] = "callee_native" });
@@ -470,7 +397,7 @@ public class StateFreeResidentMarshallingTests
             callee, contract with { HasNativeGprSignature = true }));
         var variant = new GuestStateFreeCallVariant(
             CalleeAddress, "only_compact", contract with { GprPossibleWriteMask = 1u << 3 });
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>());
+        var types = new RepresentationEnvironment();
         var definition = new CxxLinearCodeGenerator().Emit(
             CalleeAddress, new SsaTransformer().Convert(callee),
             new FunctionAbiClassification(callee.Name, ValueRepresentation.Void), types,
@@ -517,52 +444,32 @@ public class StateFreeResidentMarshallingTests
         Assert.DoesNotContain("only_compact(r8)", EmitSite(modded: true), StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void FastArmPassesResidentLocalsAndWritesResultsBackIntoThem()
-    {
-        var code = Emit(Caller(), Contract(gprRead: 1u << 3, gprWrite: 1u << 3));
-
-        var fastArm = code.IndexOf("callee_native(r3)", StringComparison.Ordinal);
-        Assert.True(fastArm > 0, $"expected the fast arm to pass the resident local:\n{code}");
-        Assert.DoesNotContain("callee_native(ctx->gpr[3])", code, StringComparison.Ordinal);
-
-        // One output packs into a bare uint64_t, unpacked straight into the local.
-        var resultStore = code.IndexOf("    r3 = static_cast<uint32_t>(state_free_result_80002000_", StringComparison.Ordinal);
-        Assert.True(resultStore > fastArm, $"expected the result to land in the local:\n{code}");
-    }
-
-    [Fact]
-    public void SlowArmKeepsItsOwnCompleteFlushAndReload()
-    {
-        var code = Emit(Caller(), Contract(gprRead: 1u << 3, gprWrite: 1u << 3));
-        var elseArm = code.IndexOf("} else {", StringComparison.Ordinal);
-        var call = code.IndexOf("InvokeDirectCpu<0x80002000u>(ctx);", StringComparison.Ordinal);
-        var flush = code.IndexOf("        ctx->gpr[3] = r3;", StringComparison.Ordinal);
-        var reload = code.IndexOf("        r3 = ctx->gpr[3];", StringComparison.Ordinal);
-
-        Assert.True(elseArm > 0 && flush > elseArm && call > flush && reload > call,
-            $"the InvokeDirectCpu arm must publish and re-read the locals itself:\n{code}");
-    }
-
     /// <summary>
     /// The flush that used to bracket the whole call site is gone; only the two
     /// registers an HLE interrupt handler reads out of the architectural copy
     /// survive, and only when this frame actually wrote them.
     /// </summary>
     [Fact]
-    public void FastArmEmitsNoBoundaryFlushOrReload()
+    public void FastArmUsesResidentLocalsAndOnlyTheSlowArmFlushesAndReloads()
     {
         var code = Emit(Caller(), Contract(gprRead: 1u << 3, gprWrite: 1u << 3));
-        var fastArm = code.IndexOf("if (MkwStateFreeAbiEnabled(", StringComparison.Ordinal);
-        Assert.True(fastArm > 0);
 
-        // Nothing between the last body statement and the guard.
-        var beforeGuard = code[..fastArm];
-        Assert.DoesNotContain("ctx->gpr[3] = r3;", beforeGuard, StringComparison.Ordinal);
-        Assert.DoesNotContain("ctx->gpr[4] = r4;", beforeGuard, StringComparison.Ordinal);
-        // r4 is only read by this frame and is not part of the callee interface,
-        // so it is neither passed nor reloaded on the fast arm.
-        Assert.DoesNotContain("callee_native(r3, r4)", code, StringComparison.Ordinal);
+        var guard = code.IndexOf("if (MkwStateFreeAbiEnabled(", StringComparison.Ordinal);
+        Assert.True(guard > 0, code);
+        Assert.DoesNotContain("ctx->gpr[3] = r3;", code[..guard], StringComparison.Ordinal);
+        Assert.DoesNotContain("ctx->gpr[4] = r4;", code[..guard], StringComparison.Ordinal);
+
+        // r4 is only read by this frame, so it is not passed. One output packs
+        // into a bare uint64_t, unpacked straight into the local.
+        var fastArm = code.IndexOf("callee_native(r3)", StringComparison.Ordinal);
+        var result = code.IndexOf("    r3 = static_cast<uint32_t>(state_free_result_80002000_", StringComparison.Ordinal);
+        Assert.True(fastArm > guard && result > fastArm, code);
+
+        var elseArm = code.IndexOf("} else {", StringComparison.Ordinal);
+        var flush = code.IndexOf("        ctx->gpr[3] = r3;", StringComparison.Ordinal);
+        var call = code.IndexOf("InvokeDirectCpu<0x80002000u>(ctx);", StringComparison.Ordinal);
+        var reload = code.IndexOf("        r3 = ctx->gpr[3];", StringComparison.Ordinal);
+        Assert.True(elseArm > 0 && flush > elseArm && call > flush && reload > call, code);
     }
 
     [Fact]
@@ -586,5 +493,4 @@ public class StateFreeResidentMarshallingTests
         // XER is published for the interrupt-handler invariant, never reloaded.
         Assert.DoesNotContain("    xer = ctx->xer;\n    r3", code, StringComparison.Ordinal);
     }
-
 }

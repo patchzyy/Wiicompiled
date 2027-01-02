@@ -39,21 +39,12 @@ public class LeafFprStackElisionCodeGenTests
                     new IrReturn(null)
                 })
             });
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["r1"] = ValueRepresentation.UInt32,
-            ["f1"] = ValueRepresentation.Float64,
-            ["f2"] = ValueRepresentation.Float64,
-            ["f31"] = ValueRepresentation.Float64,
-            ["save_ps1"] = ValueRepresentation.UInt32,
-            ["restore_ps1"] = ValueRepresentation.UInt32
-        });
 
         var code = new CxxLinearCodeGenerator().Emit(
             0x80006221,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification("leaf_fpr_abi_spill_elision", ValueRepresentation.Void),
-            types,
+            new RepresentationEnvironment(),
             enableLeafAbiSpillElision: true);
 
         Assert.Contains("double leaf_stack_saved_f31_entry", code, StringComparison.Ordinal);

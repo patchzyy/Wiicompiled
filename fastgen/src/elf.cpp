@@ -323,7 +323,7 @@ public:
 };
 } // namespace
 
-Bytes write_elf(Obj &o) {
+Bytes write_elf(const Obj &o) {
     const auto definitions = o.definitions();
     Section s[Count] = {
         {"", 0, 0, 0},

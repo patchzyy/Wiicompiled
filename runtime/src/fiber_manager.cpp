@@ -856,7 +856,8 @@ void GuestFiberManager::FiberProc(void* param) noexcept
     if (!alreadyTerminated) {
         try {
             isRunningThread = Memory::Read32(kOSRunningContextAddr) == guestThreadAddr;
-        } catch (const Memory::AccessViolation&) {
+        } catch (const Memory::AccessViolation& e) {
+            LogMemoryError(RT_TAG_OS, "guest thread exit", e);
         }
     }
     if (isRunningThread) {

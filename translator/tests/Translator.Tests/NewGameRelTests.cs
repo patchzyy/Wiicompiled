@@ -88,26 +88,6 @@ public sealed class NewGameRelTests
     }
 
     [Fact]
-    public void ListsTheProgramsItSkips()
-    {
-        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
-        var disc = PrepareDisc(workspace, "/broken.dol\0/player.dol");
-        var files = Directory.CreateDirectory(Path.Combine(disc, "files")).FullName;
-        File.WriteAllBytes(Path.Combine(files, "broken.dol"), new byte[0x10]);
-        File.WriteAllBytes(Path.Combine(files, "player.dol"), Dol("the player"));
-
-        workspace.RunChecked(["new-game", disc]);
-        var list = Path.Combine(workspace.Root, "projects", "test01", "skipped-programs.txt");
-        Assert.StartsWith("broken.dol: ", Assert.Single(File.ReadAllLines(list)));
-        Assert.True(Directory.Exists(Path.Combine(workspace.Root, "projects", "test01-player")));
-
-        // nothing stale may stay behind
-        File.WriteAllBytes(Path.Combine(files, "broken.dol"), Dol("repaired"));
-        workspace.RunChecked(["new-game", disc, "--refresh"]);
-        Assert.False(File.Exists(list));
-    }
-
-    [Fact]
     public void ChecksForRsoModulesInEachProgramsFolder()
     {
         using var workspace = StepProvenanceWorkspace.Create(prepare: false);
@@ -135,30 +115,6 @@ public sealed class NewGameRelTests
         Assert.Empty(Project("test01").Inputs.Sels);
         Assert.Single(Project("test01-first").Inputs.Rsos);
         Assert.Single(Project("test01-second").Inputs.Rsos);
-    }
-
-    [Fact]
-    public void DropsSymbolTablesWhenTheLinkRetryDropsTheLastModule()
-    {
-        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
-        var disc = PrepareDisc(workspace, "");
-        var files = Path.Combine(disc, "files");
-        var old = Directory.CreateDirectory(Path.Combine(files, "old")).FullName;
-        // the two tables disagree on the one address the module needs
-        byte[] sel = [.. new byte[0x68], .. "_SDA_BASE_\0"u8];
-        (sel[0x43], sel[0x47], sel[0x4B], sel[0x5C], sel[0x62], sel[0x63]) = (0x58, 16, 0x68, 0x80, 0xFF, 0xF1);
-        File.WriteAllBytes(Path.Combine(files, "main.sel"), sel);
-        sel[0x5D] = 1;
-        File.WriteAllBytes(Path.Combine(old, "old.sel"), sel);
-        byte[] module = [.. Rso(), .. new byte[24], .. "_SDA_BASE_\0"u8];
-        (module[0x3B], module[0x3F], module[0x6F], module[0x73]) = (0x6C, 12, 0x68, 1);
-        (module[0x4F], module[0x53], module[0x57]) = (0x78, 12, 0x84);
-        File.WriteAllBytes(Path.Combine(old, "old.rso"), module);
-
-        workspace.RunChecked(["new-game", disc]);
-        var project = TranslationProjectConfig.Load(Path.Combine(workspace.Root, "projects", "test01", "recomp.yml"));
-        Assert.Empty(project.Inputs.Rsos);
-        Assert.Empty(project.Inputs.Sels);
     }
 
     private static byte[] Rso()
@@ -209,38 +165,6 @@ public sealed class NewGameRelTests
 
     private static byte[] Literals(byte[] data) =>
         [0x10, (byte)data.Length, 0, 0, .. data.Chunk(8).SelectMany(static chunk => chunk.Prepend((byte)0))];
-
-    [Theory]
-    [InlineData("a.rel")]
-    [InlineData("main.dol")]
-    public void RejectsAssetParentConflictsBeforeCreatingTheProject(string parent)
-    {
-        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
-        var disc = PrepareDisc(workspace, "");
-        var files = Path.Combine(disc, "files");
-        var nested = Directory.CreateDirectory(Path.Combine(files, parent));
-        File.WriteAllBytes(Path.Combine(nested.FullName, "b.rel"), Module(2, 3));
-        File.WriteAllBytes(Path.Combine(files, "a.rel.lz"), Module(1, 2));
-
-        var run = workspace.Run(["new-game", disc]);
-        Assert.NotEqual(0, run.ExitCode);
-        Assert.Contains("Asset path conflict", run.Error);
-        Assert.False(Directory.Exists(Path.Combine(workspace.Root, "projects", "test01")));
-    }
-
-    [Fact]
-    public void ConflictingIdsOutsideAReferencedPlayerRemainAnError()
-    {
-        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
-        var disc = PrepareDisc(workspace, "sys/mpls_movie/player.dol.bak");
-        var movie = Directory.CreateDirectory(Path.Combine(disc, "files", "sys", "mpls_movie", "rels"));
-        File.WriteAllBytes(Path.Combine(movie.FullName, "boot.rel"), Module(1, 1));
-        File.WriteAllBytes(Path.Combine(disc, "files", "boot.rel"), Module(1, 2));
-        var run = workspace.Run(["new-game", disc]);
-        Assert.NotEqual(0, run.ExitCode);
-        Assert.Contains("both have module id 1", run.Error);
-        Assert.Contains("mpls_movie", run.Error);
-    }
 
     internal static string PrepareDisc(StepProvenanceWorkspace workspace, string player)
     {

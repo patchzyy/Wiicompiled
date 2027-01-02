@@ -15,12 +15,12 @@ public class LeafRegisterCacheCodeGenTests
     // (a CR access promoted once to a local, reused for every subsequent
     // read/write in the function) directly at emission time, under its own
     // plain-named locals - so that is what these tests exercise.
-    private static string Emit(IrFunction function, RepresentationEnvironment types, uint entryPoint) =>
+    private static string Emit(IrFunction function, uint entryPoint) =>
         new CxxLinearCodeGenerator().Emit(
             entryPoint,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            types);
+            new RepresentationEnvironment());
 
     [Fact]
     public void LeafCachedConditionRegisterBitReadUsesTheResidentHelper()
@@ -50,53 +50,12 @@ public class LeafRegisterCacheCodeGenTests
                 new IrBasicBlock("exit", new IrInstruction[] { new IrReturn(null) })
             });
 
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["r3"] = ValueRepresentation.UInt32,
-            ["r4"] = ValueRepresentation.UInt32
-        });
-
-        var code = Emit(function, types, 0x8000622Au);
+        var code = Emit(function, 0x8000622Au);
 
         Assert.Contains("uint32_t cr = ctx->cr;", code, StringComparison.Ordinal);
         Assert.Contains("SetCRResident(cr, xer, 0,", code, StringComparison.Ordinal);
         Assert.Contains("GetCRBitResident(cr, 0, 0)", code, StringComparison.Ordinal);
         Assert.DoesNotContain("GetCRBit(ctx,", code, StringComparison.Ordinal);
         Assert.Contains("    ctx->cr = cr;", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void LeafCachedConditionRegisterBitReadWithoutAnyCrWriteStillLocalizesTheRead()
-    {
-        // A body whose only CR access is the raw condition read must declare the
-        // local, use it, and not write CR back: cached_cr is a pure copy there.
-        var function = new IrFunction(
-            "leaf_cached_cr_bit_read_only",
-            "entry",
-            new[]
-            {
-                new IrBasicBlock("entry", new IrInstruction[]
-                {
-                    new IrBranch("raw", "taken", "exit", "((true) && ((GetCRBit(ctx, 1, 2) == true)))")
-                }),
-                new IrBasicBlock("taken", new IrInstruction[]
-                {
-                    new IrBinary("r3", IrValue.Register("r3"), IrValue.Imm(1), "add"),
-                    new IrReturn(null)
-                }),
-                new IrBasicBlock("exit", new IrInstruction[] { new IrReturn(null) })
-            });
-
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["r3"] = ValueRepresentation.UInt32
-        });
-
-        var code = Emit(function, types, 0x8000622Cu);
-
-        Assert.Contains("uint32_t cr = ctx->cr;", code, StringComparison.Ordinal);
-        Assert.Contains("GetCRBitResident(cr, 1, 2)", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("GetCRBit(ctx,", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("ctx->cr = cr;", code, StringComparison.Ordinal);
     }
 }

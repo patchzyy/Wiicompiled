@@ -1,6 +1,7 @@
 #include "sc_serial_contract.h"
 #include "sc_settings.h"
 #include "nand_settings.h"
+#include "test_check.h"
 
 #include <algorithm>
 #include <array>
@@ -8,10 +9,6 @@
 #include <iomanip>
 #include <stdexcept>
 #include <string>
-
-static void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 static uint32_t ReadWord(const unsigned char* bytes) {
     return (uint32_t(bytes[0]) << 24) | (uint32_t(bytes[1]) << 16) |

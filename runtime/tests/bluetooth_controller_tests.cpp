@@ -1,9 +1,9 @@
 #include "bluetooth/bt_controller.h"
 #include "bluetooth/bt_sdp.h"
+#include "test_check.h"
 
 #include <array>
 #include <cstdio>
-#include <cstdlib>
 #include <deque>
 #include <vector>
 
@@ -13,16 +13,6 @@ using Bytes = std::vector<uint8_t>;
 using Bluetooth::BdAddr;
 using Bluetooth::Controller;
 using Bluetooth::LinkState;
-
-int g_failures = 0;
-
-#define CHECK(cond)                                                                    \
-    do {                                                                               \
-        if (!(cond)) {                                                                 \
-            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
-            ++g_failures;                                                              \
-        }                                                                              \
-    } while (0)
 
 struct FakeHost : Bluetooth::RemoteHost {
     std::array<bool, Bluetooth::kRemoteSlots> attached{};
@@ -820,10 +810,6 @@ int main() {
     TestPageDeadline();
     TestInquiryAndPaging();
     TestSdp();
-    if (g_failures != 0) {
-        std::fprintf(stderr, "%d check(s) failed\n", g_failures);
-        return EXIT_FAILURE;
-    }
     std::printf("bluetooth controller tests passed\n");
-    return EXIT_SUCCESS;
+    return 0;
 }

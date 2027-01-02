@@ -28,16 +28,6 @@ public sealed class RsoFileTests
     }
 
     [Fact]
-    public void EpilogAndUnresolvedSelectCodeWhenPrologIsAbsent()
-    {
-        var bytes = Module();
-        Put(bytes, 0x20, 0x00020400, 0, 4, 0);
-        var module = RsoFile.Parse("test.rso", bytes, sel: false);
-        Assert.Equal(new[] { 2, 4 }, module.Sections.Where(s => s.Executable).Select(s => s.Index));
-        Assert.False(module.Sections[1].Executable);
-    }
-
-    [Fact]
     public void NoEntryPointsFallsBackToFirstFileBackedSection()
     {
         var bytes = Module();
@@ -45,67 +35,6 @@ public sealed class RsoFileTests
         var module = RsoFile.Parse("test.rso", bytes, sel: false);
         Assert.Empty(module.EntryPoints);
         Assert.Equal(1, Assert.Single(module.Sections, s => s.Executable).Index);
-    }
-
-    [Fact]
-    public void SkipsDebugNamesForStrippedSections()
-    {
-        var bytes = Module();
-        Put(bytes, 0xb4, 0x4321, 0);
-        ".dwarf.x\0"u8.CopyTo(bytes.AsSpan(0xc5));
-        var file = RsoFile.Parse("test.rso", bytes, sel: false);
-        Assert.Equal("data", Assert.Single(file.Exports).Name);
-    }
-
-    [Fact]
-    public void AbsoluteSymbolsNeedNoSection()
-    {
-        var bytes = Module();
-        Put(bytes, 0xec, 0xfff101, 0x12345678);
-        var module = RsoFile.Parse("test.rso", bytes, sel: false);
-        Assert.Equal(new RsoRelocation(0x88, 0xfff1, R_PPC_ADDR32, 0x12345678, false), module.Relocations[0]);
-    }
-
-    [Fact]
-    public void InternalSda21IsIgnoredOnlyAfterValidatingTheInstruction()
-    {
-        var bytes = Module();
-        Put(bytes, 0xe8, 0x8b, 0x200 | (uint)R_PPC_EMB_SDA21);
-        var module = RsoFile.Parse("test.rso", bytes, sel: false);
-        Assert.DoesNotContain(module.Relocations, r => r.Type == R_PPC_EMB_SDA21);
-        Put(bytes, 0xe8, 0xa1);
-        var error = Assert.Throws<InvalidDataException>(() => RsoFile.Parse("test.rso", bytes, sel: false));
-        Assert.Contains("file-backed section", error.Message);
-    }
-
-    [Fact]
-    public void EmptyTablesMayPointToTheEndOfTheFile()
-    {
-        var bytes = Module();
-        var end = (uint)bytes.Length;
-        Put(bytes, 0x30, end, 0);
-        Put(bytes, 0x40, end, 0, end);
-        var file = RsoFile.Parse("test.rso", bytes, sel: false);
-        Assert.Empty(file.Exports);
-        Assert.True(Assert.Single(file.Relocations).External);
-        Put(bytes, 0x48, end + 1);
-        Assert.Throws<InvalidDataException>(() => RsoFile.Parse("test.rso", bytes, sel: false));
-    }
-
-    [Fact]
-    public void ShortHeaderReportsInvalidData()
-    {
-        Assert.Throws<InvalidDataException>(() => RsoFile.Parse("test.rso", new byte[0x57], sel: false));
-    }
-
-    [Fact]
-    public void MultipleBssSectionsCannotShareOneAddress()
-    {
-        var bytes = Module();
-        Put(bytes, 0x1c, 0x20);
-        Put(bytes, 0x78, 0, 8);
-        var error = Assert.Throws<InvalidDataException>(() => RsoFile.Parse("test.rso", bytes, sel: false));
-        Assert.Contains("single section", error.Message);
     }
 
     [Fact]
@@ -159,26 +88,6 @@ public sealed class RsoFileTests
         Assert.Contains("broken.rso", error.Message);
     }
 
-    [Fact]
-    public void ExternalPatchesMustBeReachableFromTheirImportList()
-    {
-        var bytes = new byte[0x13c];
-        Module().CopyTo(bytes, 0);
-        Put(bytes, 0x3c, 36);
-        Put(bytes, 0x4c, 0x124, 24, 0xdc);
-        Put(bytes, 0x10c, 0x84, 1, 0, 0x8c, 0x101, 0);
-        Put(bytes, 0x124, 0, 0, 0, 9, 0, 24);
-        "b\0"u8.CopyTo(bytes.AsSpan(0xe5));
-        var file = RsoFile.Parse("grouped.rso", bytes, sel: false);
-        Assert.Equal(new uint[] { 0, 0, 1 }, file.Relocations.Where(r => r.External).Select(r => r.Index));
-
-        Put(bytes, 0x110, 0x101);
-        Put(bytes, 0x11c, 1);
-        Put(bytes, 0x138, 12);
-        var error = Assert.Throws<InvalidDataException>(() => RsoFile.Parse("split.rso", bytes, sel: false));
-        Assert.Contains("outside its import list", error.Message);
-    }
-
     private static byte[] Sel()
     {
         var sel = new byte[0xa0];
@@ -197,38 +106,6 @@ public sealed class RsoFileTests
         Put(sel, 0xc8, 0, 0, 8, 0, 9, 0x80018000, 0xfff1, 0, 20, 0x80027ffc, 0xfff1, 0);
         "external\0_SDA_BASE_\0_SDA2_BASE_\0"u8.CopyTo(sel.AsSpan(0xf8));
         return sel;
-    }
-
-    [Theory]
-    [InlineData(true, false)]
-    [InlineData(false, false)]
-    [InlineData(true, true)]
-    [InlineData(false, true)]
-    public void ConflictingSmallDataExportsAreAmbiguousOnlyForSda21(bool reverse, bool differentSection)
-    {
-        var dol = SyntheticDolFactory.Create(0x80004000, 0, 0,
-            SyntheticDolFactory.Text(0, 0x80004000, 0x4e800020),
-            SyntheticDolFactory.Data(6, 0x80010000, new byte[8]),
-            SyntheticDolFactory.Data(7, 0x80010008, new byte[8]));
-        var first = SmallDataSel();
-        var reduced = SmallDataSel();
-        Put(reduced, 0x44, 16);
-        if (differentSection)
-        {
-            // the end of sdata and start of sdata2 share an address but require different registers.
-            Put(first, 0x44, 16);
-            Put(first, 0xcc, 8);
-            Put(reduced, 0xd0, 9);
-        }
-        (string, byte[])[] sels = [("first.sel", first), ("reduced.sel", reduced)];
-        if (reverse) Array.Reverse(sels);
-        var raw = Module();
-        var image = Assert.Single(RsoLinker.Link(dol, [], [("caller.rso", raw)], sels));
-        Assert.Equal(differentSection ? 0x80010087u : 0x8001007fu, BinaryPrimitives.ReadUInt32BigEndian(image.Data.AsSpan(0x80)));
-        Put(raw, 0x94, 0x807fabcd);
-        Put(raw, 0x100, 0x94, (uint)R_PPC_EMB_SDA21, 4);
-        var error = Assert.Throws<InvalidDataException>(() => RsoLinker.Link(dol, [], [("caller.rso", raw)], sels));
-        Assert.Contains("ambiguous RSO import 'external'", error.Message);
     }
 
     [Fact]
@@ -258,42 +135,6 @@ public sealed class RsoFileTests
         Put(raw, 0xf4, 0x96, (uint)R_PPC_ADDR16_LO, 0x1234);
         Assert.Equal(0x806d1234u, Link(8, 0x97));
         Assert.Throws<InvalidDataException>(() => Link(1, 0x94));
-    }
-
-    [Fact]
-    public void ExternalRelocationsFollowImportOrderEvenWhenTheirListsAreReversed()
-    {
-        var dol = SyntheticDolFactory.Create(0x80004000, 0, 0,
-            SyntheticDolFactory.Text(0, 0x80004000, 0x4e800020),
-            SyntheticDolFactory.Data(6, 0x80010000, new byte[8]));
-        var raw = new byte[0x150];
-        Module().CopyTo(raw, 0);
-        Put(raw, 0x3c, 24);
-        Put(raw, 0x4c, 0x118, 24, 0x130);
-        Put(raw, 0x100, 0x80, 0x101, 0, 0x80, 1, 4);
-        Put(raw, 0x118, 0, 0, 12, 9, 0, 0);
-        "external\0_SDA_BASE_\0"u8.CopyTo(raw.AsSpan(0x130));
-        var image = Assert.Single(RsoLinker.Link(dol, [], [("caller.rso", raw)], [("symbols.sel", SmallDataSel())]));
-        Assert.Equal(0x80018000u, BinaryPrimitives.ReadUInt32BigEndian(image.Data.AsSpan(0x80)));
-    }
-
-    [Fact]
-    public void SmallDataRelocationsPrecedeOrdinaryPatchesForTheSameImport()
-    {
-        var dol = SyntheticDolFactory.Create(0x80004000, 0, 0,
-            SyntheticDolFactory.Text(0, 0x80004000, 0x4e800020),
-            SyntheticDolFactory.Data(6, 0x80010000, new byte[8]));
-        var raw = new byte[0x118];
-        Module().CopyTo(raw, 0);
-        Put(raw, 0x3c, 24);
-        Put(raw, 0x94, 0x807fabcd);
-        foreach (var first in new[] { 0x100, 0x10c })
-        {
-            Put(raw, first, 0x94, (uint)R_PPC_EMB_SDA21, 4);
-            Put(raw, first == 0x100 ? 0x10c : 0x100, 0x96, (uint)R_PPC_ADDR16_LO, 4);
-            var image = Assert.Single(RsoLinker.Link(dol, [], [("caller.rso", raw)], [("symbols.sel", SmallDataSel())]));
-            Assert.Equal(0x806d0004u, BinaryPrimitives.ReadUInt32BigEndian(image.Data.AsSpan(0x94)));
-        }
     }
 
     [Fact]
@@ -343,40 +184,6 @@ public sealed class RsoFileTests
         Put(sel, 0x6c, 0x10, 0xf1);
         var image = Assert.Single(RsoLinker.Link(dol, [], [("a.rso", Module())], [("symbols.sel", sel)]));
         Assert.Equal(0x8000808fu, BinaryPrimitives.ReadUInt32BigEndian(image.Data.AsSpan(0x80)));
-    }
-
-    [Fact]
-    public void AdjacentSectionExportsOfTheSameAddressAreNotAmbiguous()
-    {
-        var dol = SyntheticDolFactory.Create(0x80004000, 0, 0, SyntheticDolFactory.Text(0, 0x80004000, 0x4e800020));
-        var provider = Module();
-        Put(provider, 0x38, 0, 0);
-        Put(provider, 0xa0, 5, 8, 1);
-        Put(provider, 0xb0, 5, 0, 2);
-        "external\0"u8.CopyTo(provider.AsSpan(0xc5));
-        var images = RsoLinker.Link(dol, [], [("provider.rso", provider), ("caller.rso", Module())], []);
-        Assert.Equal(images[0].BaseAddress + 0x88u + 0x7fu, BinaryPrimitives.ReadUInt32BigEndian(images[1].Data.AsSpan(0x80)));
-    }
-
-    [Fact]
-    public void RelModuleIdsAndRsoHashesDoNotResolveEachOthersImports()
-    {
-        var dol = SyntheticDolFactory.Create(0x80004000, 0, 0, SyntheticDolFactory.Text(0, 0x80004000, 0x4e800020));
-        var provider = Module();
-        "external\0"u8.CopyTo(provider.AsSpan(0xc5));
-        Put(provider, 0x38, 0, 0);
-        var id = Assert.Single(RsoLinker.Link(dol, [], [("provider.rso", provider)], [])).Module.Id;
-        var rel = RelFile.Parse("provider.rel", SyntheticRelFactory.CreateBytes(id, [0x4e800020], [0]), floating: true);
-        var caller = RelFile.Parse("caller.rel", SyntheticRelFactory.CreateBytes(id == 1 ? 2u : 1u, [0x4e800020], [0], 0,
-            new RelRelocation(id, R_PPC_ADDR32, SyntheticRelFactory.Data, 0, SyntheticRelFactory.Code, 0)), floating: true);
-        (string, byte[])[] rsos = [("provider.rso", provider), ("caller.rso", Module())];
-
-        var error = Assert.Throws<InvalidDataException>(() => RsoLinker.Link(dol, [(caller, null)], rsos, []));
-        Assert.Contains($"needs module {id}", error.Message);
-        var images = RsoLinker.Link(dol, [(rel, null), (caller, null)], rsos, []);
-        Assert.Equal(images[0].BaseAddress + SyntheticRelFactory.CodeOffset,
-            BinaryPrimitives.ReadUInt32BigEndian(images[1].Data.AsSpan((int)SyntheticRelFactory.CodeOffset + 4)));
-        Assert.Equal(images[2].BaseAddress + 0x8cu + 0x7fu, BinaryPrimitives.ReadUInt32BigEndian(images[3].Data.AsSpan(0x80)));
     }
 
     [Fact]

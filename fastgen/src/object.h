@@ -164,6 +164,6 @@ struct Obj {
     }
 };
 
-std::vector<u8> write_coff(Obj &o);
-std::vector<u8> write_elf(Obj &o);
-std::vector<u8> write_macho(Obj &o);
+std::vector<u8> write_coff(const Obj &o);
+std::vector<u8> write_elf(const Obj &o);
+std::vector<u8> write_macho(const Obj &o);

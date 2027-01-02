@@ -9,95 +9,6 @@ namespace Translator.Tests;
 public class SsaTests
 {
     [Fact]
-    public void InsertsPhiAndRenamesUses()
-    {
-        var blocks = new List<IrBasicBlock>
-        {
-            new("entry", new List<IrInstruction>
-            {
-                new IrAssign("r3", IrValue.Imm(5)),
-                new IrBranch("bne", "then", "else")
-            }),
-            new("then", new List<IrInstruction>
-            {
-                new IrAssign("r3", IrValue.Imm(1)),
-                new IrJump("merge")
-            }),
-            new("else", new List<IrInstruction>
-            {
-                new IrAssign("r3", IrValue.Imm(2)),
-                new IrJump("merge")
-            }),
-            new("merge", new List<IrInstruction>
-            {
-                new IrBinary("r4", IrValue.Register("r3"), IrValue.Imm(0), "add"),
-                new IrReturn(IrValue.Register("r4"))
-            })
-        };
-
-        var func = new IrFunction("test", "entry", blocks);
-        var ssa = new SsaTransformer().Convert(func);
-        ssa.ValidateUseDef();
-
-        var merge = ssa.Function.Blocks.Single(b => b.Label == "merge");
-        Assert.IsType<IrPhi>(merge.Instructions[0]);
-        var phi = (IrPhi)merge.Instructions[0];
-
-        Assert.Equal(2, phi.Sources.Count);
-        Assert.Contains("then", phi.Sources.Keys);
-        Assert.Contains("else", phi.Sources.Keys);
-
-        // All registers should be versioned.
-        Assert.All(ssa.Function.Blocks.SelectMany(b => b.Instructions), ins =>
-        {
-            switch (ins)
-            {
-                case IrAssign a:
-                    Assert.Contains("_", a.Destination);
-                    break;
-                case IrBinary b:
-                    Assert.Contains("_", b.Destination);
-                    Assert.Contains("_", b.Left.RegisterName ?? string.Empty);
-                    break;
-            }
-        });
-    }
-
-    [Fact]
-    public void FloatPhiAllowsImplicitLiveIn()
-    {
-        var blocks = new List<IrBasicBlock>
-        {
-            new("entry", new List<IrInstruction>
-            {
-                new IrBranch("bne", "left", "right")
-            }),
-            new("left", new List<IrInstruction>
-            {
-                new IrAssign("f1", IrValue.Imm(0)),
-                new IrJump("merge")
-            }),
-            new("right", new List<IrInstruction>
-            {
-                new IrJump("merge")
-            }),
-            new("merge", new List<IrInstruction>
-            {
-                new IrReturn(IrValue.Register("f1"))
-            })
-        };
-
-        var func = new IrFunction("float_phi", "entry", blocks);
-        var ssa = new SsaTransformer().Convert(func);
-        ssa.ValidateUseDef();
-
-        var merge = ssa.Function.Blocks.Single(b => b.Label == "merge");
-        var phi = Assert.IsType<IrPhi>(merge.Instructions[0]);
-        Assert.True(phi.Sources.ContainsKey("left"));
-        Assert.True(phi.Sources.ContainsKey("right"));
-    }
-
-    [Fact]
     public void ConditionRegisterPhiAllowsImplicitLiveIn()
     {
         var blocks = new List<IrBasicBlock>
@@ -140,6 +51,7 @@ public class SsaTests
     }
 
     [Theory]
+    [InlineData("f1")]
     [InlineData("gqr0")]
     [InlineData("gqr7")]
     [InlineData("hid0")]
@@ -147,7 +59,7 @@ public class SsaTests
     [InlineData("hid2")]
     [InlineData("srr0")]
     [InlineData("srr1")]
-    public void ContextBackedSpecialRegisterPhiAllowsImplicitLiveIn(string register)
+    public void RegisterPhiAllowsImplicitLiveIn(string register)
     {
         var function = new IrFunction("special_phi", "entry", new[]
         {

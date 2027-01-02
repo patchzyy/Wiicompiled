@@ -200,9 +200,7 @@ TexObjMeta ExtractTexObjMetaFromGuest(uint32_t addr) {
         meta.minFilter = filterLut[(word0 >> 5) & 7];
         meta.magFilter = (word0 >> 4) & 1;
 
-    } catch (...) {
-        // If we can't read the guest memory, return empty meta
-    }
+    } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("ExtractTexObjMetaFromGuest", e); }
     return meta;
 }
 

@@ -31,10 +31,9 @@ public sealed class Ps1PreservationCodeGenTests
     private static string EmitBlocks(IrBasicBlock[] blocks, bool elideSpills = false)
     {
         var function = new IrFunction("mixed_fpr", "entry", blocks);
-        var types = Enumerable.Range(0, 32).ToDictionary(i => $"f{i}", _ => (ValueRepresentation)ValueRepresentation.Float64);
         return new CxxLinearCodeGenerator().Emit(0x80001000, new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(types), enableLeafAbiSpillElision: elideSpills);
+            new RepresentationEnvironment(), enableLeafAbiSpillElision: elideSpills);
     }
 
     [Fact]

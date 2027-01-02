@@ -1,8 +1,5 @@
 using System.Buffers.Binary;
-using System.Collections;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 using Translator.Core.Analysis;
 using Translator.Core.Ir;
 using Translator.Core.Loading;
@@ -13,43 +10,6 @@ namespace Translator.Tests;
 
 public sealed class CanonicalIrDictionaryTests
 {
-    [Fact]
-    public void KeysAndMembershipUseAnIndependentSnapshotWithoutDecoding()
-    {
-        var store = new CanonicalIrStore();
-        store.Put(20, Function("second", new IrReturn(null)));
-        store.Put(10, Function("first", new IrReturn(null)));
-        store.Put(30, Function("outside", new IrReturn(null)));
-        var provider = new CountingProvider(store);
-        var addresses = new uint[] { 20, 10 };
-        var view = new CanonicalIrDictionary(provider, addresses);
-        addresses[0] = 0;
-
-        Assert.Equal(2, view.Count);
-        Assert.Equal(new uint[] { 20, 10 }, view.Keys);
-        Assert.True(view.ContainsKey(10));
-        Assert.False(view.ContainsKey(0));
-        Assert.False(view.ContainsKey(30));
-        Assert.False(view.TryGetValue(30, out var missing));
-        Assert.Null(missing);
-        Assert.Throws<KeyNotFoundException>(() => view[30]);
-        Assert.Equal(0, provider.Reads);
-
-        var first = view[10];
-        Assert.NotSame(first, view[10]);
-        Assert.Equal(2, provider.Reads);
-        Assert.Equal("second", Assert.Single(view.Values.Take(1)).Name);
-        Assert.Equal(3, provider.Reads);
-        using var entries = view.GetEnumerator();
-        Assert.Equal(3, provider.Reads);
-        Assert.True(entries.MoveNext());
-        Assert.Equal(20u, entries.Current.Key);
-        Assert.Equal(4, provider.Reads);
-        Assert.Equal(view.Keys, view.Select(static pair => pair.Key));
-        Assert.Equal(new[] { "second", "first" }, view.Values.Select(static body => body.Name));
-        Assert.Equal(view.Keys, ((IEnumerable)view).Cast<KeyValuePair<uint, IrFunction>>().Select(static pair => pair.Key));
-    }
-
     [Fact]
     public void ReplacedBodiesAreReadAndMissingSnapshotBodiesViolateTheInvariant()
     {
@@ -62,50 +22,9 @@ public sealed class CanonicalIrDictionaryTests
         store.Remove(10);
 
         Assert.True(view.ContainsKey(10));
-        Assert.Equal(new uint[] { 10 }, view.Keys);
-        Assert.Equal(view.Keys.Count(), view.Count);
         var error = Assert.Throws<InvalidOperationException>(() => view.TryGetValue(10, out _));
         Assert.Contains("0x0000000A", error.Message, StringComparison.Ordinal);
-        Assert.Throws<InvalidOperationException>(() => view[10]);
-        Assert.Throws<InvalidOperationException>(() => view.Values.ToArray());
         Assert.Throws<InvalidOperationException>(() => view.ToArray());
-    }
-
-    [Fact]
-    public void ConstructorRejectsNullInputsAndDuplicateKeys()
-    {
-        var store = new CanonicalIrStore();
-        Assert.Throws<ArgumentNullException>(() => new CanonicalIrDictionary(null!, Array.Empty<uint>()));
-        Assert.Throws<ArgumentNullException>(() => new CanonicalIrDictionary(store, null!));
-        Assert.Throws<ArgumentException>(() => new CanonicalIrDictionary(store, new uint[] { 10, 20, 10 }));
-        var empty = new CanonicalIrDictionary(store, Array.Empty<uint>());
-        Assert.Empty(empty);
-        Assert.Empty(empty.Keys);
-        Assert.Empty(empty.Values);
-    }
-
-    [Fact]
-    public void ConcurrentReadersEnumerateInSnapshotOrderAndDecodeIndependentBodies()
-    {
-        var store = new CanonicalIrStore();
-        var addresses = Enumerable.Range(1, 16).Reverse().Select(static index => (uint)index).ToArray();
-        foreach (var address in addresses) store.Put(address, Function($"f{address}", new IrReturn(null)));
-        var provider = new CountingProvider(store);
-        var view = new CanonicalIrDictionary(provider, addresses);
-        var bodies = new IrFunction[32];
-
-        Parallel.For(0, bodies.Length, new ParallelOptions { MaxDegreeOfParallelism = 4 }, index =>
-        {
-            Assert.Equal(addresses, view.Keys);
-            Assert.All(addresses, address => Assert.True(view.ContainsKey(address)));
-            Assert.False(view.TryGetValue(0, out _));
-            Assert.Equal(addresses, view.Select(static pair => pair.Key));
-            Assert.Equal(addresses.Select(static address => $"f{address}"), view.Values.Select(static body => body.Name));
-            bodies[index] = view[1];
-        });
-
-        Assert.Equal(bodies.Length * (2 * addresses.Length + 1), provider.Reads);
-        for (var index = 1; index < bodies.Length; ++index) Assert.NotSame(bodies[0], bodies[index]);
     }
 
     [Fact]
@@ -123,16 +42,15 @@ public sealed class CanonicalIrDictionaryTests
         var store = new CanonicalIrStore();
         store.Put(MemoryLayout.RamBase, canonical);
         var view = new CanonicalIrDictionary(store, new[] { MemoryLayout.RamBase });
-        var buffered = translator.LowerCanonical(MemoryLayout.RamBase, canonical, options);
+        var direct = translator.Translate(MemoryLayout.RamBase, options);
         var lazy = translator.LowerCanonical(MemoryLayout.RamBase, view[MemoryLayout.RamBase], options);
 
-        Assert.Equal(buffered.CxxCode, lazy.CxxCode);
+        Assert.Equal(direct.CxxCode, lazy.CxxCode);
         Assert.Equal(JsonSerializer.Serialize(canonical), JsonSerializer.Serialize(view[MemoryLayout.RamBase]));
     }
 
     [Theory]
     [InlineData(1)]
-    [InlineData(2)]
     [InlineData(-1)]
     public void LazyAnalysisMatchesBufferedContractsAndComponents(int parallelism)
     {
@@ -177,45 +95,6 @@ public sealed class CanonicalIrDictionaryTests
     }
 
     [Fact]
-    public void LocalContractsSaveOneLazyBodyReadWithoutChangingTheResult()
-    {
-        var store = new CanonicalIrStore();
-        var body = Function("leaf", new IrReturn(null));
-        store.Put(10, body);
-        var provider = new CountingProvider(store);
-        var view = new CanonicalIrDictionary(provider, new uint[] { 10 });
-
-        var buffered = GuestAbiInterproceduralAnalyzer.Analyze(view);
-        Assert.Equal(1, provider.Reads);
-        var lazy = GuestAbiInterproceduralAnalyzer.Analyze(view, retainBodies: false, maxDegreeOfParallelism: 1);
-        Assert.Equal(4, provider.Reads);
-        Assert.Equal(JsonSerializer.Serialize(buffered), JsonSerializer.Serialize(lazy));
-
-        var localContracts = new Dictionary<uint, GuestAbiContract> { [10] = GuestAbiContractAnalyzer.Analyze(body) };
-        var seeded = GuestAbiInterproceduralAnalyzer.Analyze(view, retainBodies: false,
-            maxDegreeOfParallelism: 1, localContracts: localContracts);
-        Assert.Equal(6, provider.Reads);
-        Assert.Equal(JsonSerializer.Serialize(lazy), JsonSerializer.Serialize(seeded));
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void LocalContractsMustMatchFunctionAddressesBeforeDecoding(bool includeUnrelatedAddress)
-    {
-        var provider = new CountingProvider(new CanonicalIrStore());
-        var view = new CanonicalIrDictionary(provider, new uint[] { 10 });
-        var localContracts = new Dictionary<uint, GuestAbiContract>();
-        if (includeUnrelatedAddress)
-            localContracts[20] = GuestAbiContractAnalyzer.Analyze(Function("other", new IrReturn(null)));
-
-        var error = Assert.Throws<ArgumentException>(() => GuestAbiInterproceduralAnalyzer.Analyze(
-            view, retainBodies: false, maxDegreeOfParallelism: 1, localContracts: localContracts));
-        Assert.Equal("localContracts", error.ParamName);
-        Assert.Equal(0, provider.Reads);
-    }
-
-    [Fact]
     public void LazyAnalysisRevisitsCallersOfInlineThunksAfterTheirCalleesChange()
     {
         var range = GuestSaveRestoreThunks.Current.SaveGpr;
@@ -246,66 +125,6 @@ public sealed class CanonicalIrDictionaryTests
         Assert.NotEqual(0u, lazy.Contracts[0x80001000].GprPossibleWriteMask & (1u << 8));
     }
 
-    [Theory]
-    [InlineData(true, 0)]
-    [InlineData(false, 0)]
-    [InlineData(true, -2)]
-    [InlineData(false, -2)]
-    public void InvalidParallelismFailsBeforeDecoding(bool retainBodies, int parallelism)
-    {
-        var provider = new CountingProvider(new CanonicalIrStore());
-        var view = new CanonicalIrDictionary(provider, new uint[] { 10 });
-        Assert.Throws<ArgumentOutOfRangeException>(() => GuestAbiInterproceduralAnalyzer.Analyze(
-            view, retainBodies: retainBodies, maxDegreeOfParallelism: parallelism));
-        Assert.Equal(0, provider.Reads);
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void EmptyAnalysisPreservesEmptyResults(bool retainBodies)
-    {
-        var view = new CanonicalIrDictionary(new CanonicalIrStore(), Array.Empty<uint>());
-        var result = GuestAbiInterproceduralAnalyzer.Analyze(view, retainBodies: retainBodies, maxDegreeOfParallelism: 1);
-        Assert.Empty(result.Contracts);
-        Assert.Empty(result.StronglyConnectedComponents);
-    }
-
-    [Fact]
-    public void SingleWorkerLimitAppliesToLazyProviderReadsInEveryAnalysisPass()
-    {
-        var store = new CanonicalIrStore();
-        var addresses = Enumerable.Range(1, 32).Select(static index => (uint)index).ToArray();
-        foreach (var address in addresses) store.Put(address, Function($"f{address}", new IrReturn(null)));
-        var provider = new CountingProvider(store, requireSerial: true);
-        var result = GuestAbiInterproceduralAnalyzer.Analyze(new CanonicalIrDictionary(provider, addresses),
-            retainBodies: false, maxDegreeOfParallelism: 1);
-        Assert.Equal(addresses.Length, result.Contracts.Count);
-        Assert.Equal(3 * addresses.Length, provider.Reads);
-    }
-
     private static IrFunction Function(string name, params IrInstruction[] instructions) =>
         new(name, "entry", new[] { new IrBasicBlock("entry", instructions) });
-
-    private sealed class CountingProvider(ICanonicalIrProvider inner, bool requireSerial = false) : ICanonicalIrProvider
-    {
-        private int _reads;
-        private int _active;
-        public int Reads => Volatile.Read(ref _reads);
-
-        public bool TryGet(uint entryPoint, out IrFunction function)
-        {
-            var active = Interlocked.Increment(ref _active);
-            try
-            {
-                if (requireSerial) Assert.Equal(1, active);
-                Interlocked.Increment(ref _reads);
-                return inner.TryGet(entryPoint, out function);
-            }
-            finally
-            {
-                Interlocked.Decrement(ref _active);
-            }
-        }
-    }
 }

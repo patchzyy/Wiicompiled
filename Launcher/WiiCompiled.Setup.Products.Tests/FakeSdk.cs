@@ -8,7 +8,6 @@ namespace WiiCompiled.Setup.Products.Tests;
 
 /// <summary>
 /// made-up games and an sdk whose tools only pretend to work, so a whole installation can be tested in a second.
-/// the self-tests of the windows setup use it too.
 /// </summary>
 internal sealed class FakeSdk
 {

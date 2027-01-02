@@ -2,6 +2,7 @@
 #include "netplay_config.h"
 #include "../src/hle/storage/nand_file.h"
 #include "../src/hle/storage/nand_usage.h"
+#include "test_check.h"
 
 #include <chrono>
 #include <cstdarg>
@@ -25,10 +26,6 @@ void LogNandError(const char* func, const char* fmt, ...) {
     va_end(args);
 }
 std::string HostPathText(const fs::path& path) { return path.string(); }
-
-static void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 static void WriteFile(const fs::path& path, const std::string& bytes) {
     std::ofstream(path, std::ios::binary | std::ios::trunc) << bytes;

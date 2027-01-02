@@ -40,189 +40,121 @@ target_compile_features(mkw_test_game PUBLIC cxx_std_20)
 # project's host-platform contracts, not Aurora's third-party test suite.
 enable_testing()
 
-foreach(test IN ITEMS netplay_input netplay_clock)
-    add_executable(mkw_${test}_tests "${MKW_TEST_RUNTIME_DIR}/tests/${test}_tests.cpp")
-    target_include_directories(mkw_${test}_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-    target_compile_features(mkw_${test}_tests PRIVATE cxx_std_20)
-    set_target_properties(mkw_${test}_tests PROPERTIES UNITY_BUILD OFF)
-    add_test(NAME mkw_${test}_tests COMMAND mkw_${test}_tests)
-endforeach()
-target_sources(mkw_netplay_input_tests PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/src/netplay_input.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/wiimote/virtual_remote.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/wiimote/wiimote_ext_crypto.cpp")
+find_package(Threads REQUIRED)
 
-add_executable(mkw_netplay_session_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/netplay_session_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/netplay_session.cpp")
-target_include_directories(mkw_netplay_session_tests PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/tests/netplay_session_support" "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_netplay_session_tests PRIVATE cxx_std_20)
-target_link_libraries(mkw_netplay_session_tests PRIVATE Threads::Threads)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+    set(MKW_TEST_X86 TRUE)
+    set(MKW_TEST_CPU_FLAGS -march=x86-64-${MKW_X86_CPU_PROFILE})
+endif()
+if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+    set(MKW_TEST_CAN_RUN TRUE)
+endif()
 if(MKW_PLATFORM_WINDOWS)
-    target_link_libraries(mkw_netplay_session_tests PRIVATE ws2_32)
+    set(MKW_TEST_REGISTRY_LIBRARY advapi32)
+    set(MKW_TEST_SOCKET_LIBRARY ws2_32)
+endif()
+# the float model of translated code.
+set(MKW_TEST_STRICT_FLOAT -fno-fast-math -ffp-contract=off)
+
+# Builds one test program, as C++20 unless STD says otherwise. SOURCES and INCLUDES may be relative
+# to the runtime directory, and INCLUDES are searched before include/.
+function(mkw_add_test_program target)
+    cmake_parse_arguments(PARSE_ARGV 1 arg "" "STD" "SOURCES;INCLUDES;LIBRARIES;DEFINITIONS;OPTIONS")
+    if(NOT arg_STD)
+        set(arg_STD 20)
+    endif()
+    list(APPEND arg_INCLUDES include)
+    list(TRANSFORM arg_SOURCES PREPEND "${MKW_TEST_RUNTIME_DIR}/" REGEX "^(tests|src)/")
+    list(TRANSFORM arg_INCLUDES PREPEND "${MKW_TEST_RUNTIME_DIR}/" REGEX "^(tests/|src|include|third_party)")
+    add_executable(${target} ${arg_SOURCES})
+    target_include_directories(${target} BEFORE PRIVATE ${arg_INCLUDES})
+    target_compile_features(${target} PRIVATE cxx_std_${arg_STD})
+    target_compile_definitions(${target} PRIVATE ${arg_DEFINITIONS})
+    target_compile_options(${target} PRIVATE ${arg_OPTIONS})
+    target_link_libraries(${target} PRIVATE ${arg_LIBRARIES})
+    set_target_properties(${target} PROPERTIES UNITY_BUILD OFF)
+endfunction()
+
+# The same, and runs it without arguments.
+function(mkw_add_test target)
+    mkw_add_test_program(${target} ${ARGN})
+    add_test(NAME ${target} COMMAND ${target})
+endfunction()
+
+mkw_add_test(mkw_netplay_input_tests SOURCES
+    tests/netplay_input_tests.cpp
+    src/netplay_input.cpp
+    src/wiimote/virtual_remote.cpp
+    src/wiimote/wiimote_ext_crypto.cpp)
+mkw_add_test(mkw_netplay_clock_tests SOURCES tests/netplay_clock_tests.cpp)
+
+mkw_add_test(mkw_netplay_session_tests
+    SOURCES tests/netplay_session_tests.cpp src/netplay_session.cpp
+    INCLUDES tests/netplay_session_support
+    LIBRARIES Threads::Threads ${MKW_TEST_SOCKET_LIBRARY})
+if(MKW_PLATFORM_WINDOWS)
     target_compile_definitions(mkw_netplay_session_tests PRIVATE NOMINMAX)
 endif()
-set_target_properties(mkw_netplay_session_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_netplay_session_tests COMMAND mkw_netplay_session_tests)
 set_tests_properties(mkw_netplay_session_tests PROPERTIES TIMEOUT 30)
 
 # the tests-only build has no crypto++
 if(TARGET mkw::cryptopp)
-    add_executable(mkw_mod_files_tests
-        "${MKW_TEST_RUNTIME_DIR}/tests/mod_files_tests.cpp"
-        "${MKW_TEST_RUNTIME_DIR}/src/hle/storage/pack_files.cpp")
-    target_include_directories(mkw_mod_files_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-    target_compile_features(mkw_mod_files_tests PRIVATE cxx_std_20)
-    target_link_libraries(mkw_mod_files_tests PRIVATE mkw::cryptopp)
-    set_target_properties(mkw_mod_files_tests PROPERTIES UNITY_BUILD OFF)
-    add_test(NAME mkw_mod_files_tests COMMAND mkw_mod_files_tests)
+    mkw_add_test(mkw_mod_files_tests
+        SOURCES tests/mod_files_tests.cpp src/hle/storage/pack_files.cpp
+        LIBRARIES mkw::cryptopp)
 endif()
 
 if(MKW_BUILD_PSQ_TESTS)
-    add_executable(mkw_psq_helpers_tests
-        "${MKW_TEST_RUNTIME_DIR}/tests/psq_helpers_tests.cpp"
-        "${MKW_TEST_RUNTIME_DIR}/src/ppc_quantized.cpp")
-    target_include_directories(mkw_psq_helpers_tests PRIVATE
-        "${MKW_TEST_RUNTIME_DIR}/tests/psq_memory"
-        "${MKW_TEST_RUNTIME_DIR}/include/isa"
-        "${MKW_TEST_RUNTIME_DIR}/include")
-    target_compile_features(mkw_psq_helpers_tests PRIVATE cxx_std_17)
-    target_compile_options(mkw_psq_helpers_tests PRIVATE
-        -O2 -fno-fast-math -ffp-contract=off -fno-slp-vectorize)
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
-        target_compile_options(mkw_psq_helpers_tests PRIVATE
-            -march=x86-64-${MKW_X86_CPU_PROFILE})
-    endif()
-    set_target_properties(mkw_psq_helpers_tests PROPERTIES UNITY_BUILD OFF)
-    add_test(NAME mkw_psq_helpers_tests COMMAND mkw_psq_helpers_tests)
-    add_test(NAME mkw_psq_reserved_tests COMMAND "${CMAKE_COMMAND}"
-        "-DPSQ_TEST_EXECUTABLE=$<TARGET_FILE:mkw_psq_helpers_tests>"
-        -P "${MKW_TEST_RUNTIME_DIR}/tests/psq_reserved_tests.cmake")
-
-    add_executable(mkw_psq_gqr_state_free_tests
-        "${MKW_TEST_RUNTIME_DIR}/tests/psq_gqr_state_free_tests.cpp"
-        "${MKW_TEST_RUNTIME_DIR}/src/ppc_quantized.cpp")
-    target_include_directories(mkw_psq_gqr_state_free_tests PRIVATE
-        "${MKW_TEST_RUNTIME_DIR}/tests/psq_memory"
-        "${MKW_TEST_RUNTIME_DIR}/include/isa"
-        "${MKW_TEST_RUNTIME_DIR}/include")
-    target_compile_features(mkw_psq_gqr_state_free_tests PRIVATE cxx_std_17)
-    target_compile_options(mkw_psq_gqr_state_free_tests PRIVATE
-        -O2 -fno-fast-math -ffp-contract=off -fno-slp-vectorize)
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
-        target_compile_options(mkw_psq_gqr_state_free_tests PRIVATE
-            -march=x86-64-${MKW_X86_CPU_PROFILE})
-    endif()
-    set_target_properties(mkw_psq_gqr_state_free_tests PROPERTIES UNITY_BUILD OFF)
-    add_test(NAME mkw_psq_gqr_state_free_tests COMMAND mkw_psq_gqr_state_free_tests)
+    foreach(test IN ITEMS psq_helpers_tests psq_gqr_state_free_tests)
+        mkw_add_test(mkw_${test} STD 17
+            SOURCES tests/${test}.cpp src/ppc_quantized.cpp
+            INCLUDES tests/psq_memory include/isa
+            OPTIONS -O2 ${MKW_TEST_STRICT_FLOAT} -fno-slp-vectorize ${MKW_TEST_CPU_FLAGS})
+    endforeach()
+    add_test(NAME mkw_psq_reserved_tests COMMAND mkw_psq_helpers_tests reserved-type)
 endif()
 
-add_executable(mkw_ppc_cr_logical_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/ppc_cr_logical_tests.cpp")
-target_include_directories(mkw_ppc_cr_logical_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_ppc_cr_logical_tests PRIVATE cxx_std_17)
-target_compile_options(mkw_ppc_cr_logical_tests PRIVATE
-    -fno-fast-math -ffp-contract=off)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
-    target_compile_options(mkw_ppc_cr_logical_tests PRIVATE -march=x86-64-${MKW_X86_CPU_PROFILE})
-endif()
-set_target_properties(mkw_ppc_cr_logical_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_ppc_cr_logical_tests COMMAND mkw_ppc_cr_logical_tests)
-
-add_executable(mkw_platform_paths_tests "${MKW_TEST_RUNTIME_DIR}/tests/platform_paths_tests.cpp")
-target_link_libraries(mkw_platform_paths_tests PRIVATE mkw_platform)
-target_compile_features(mkw_platform_paths_tests PRIVATE cxx_std_17)
-add_test(NAME mkw_platform_paths_tests COMMAND mkw_platform_paths_tests)
-
-add_executable(mkw_settings_scale_tests "${MKW_TEST_RUNTIME_DIR}/tests/settings_scale_tests.cpp")
-target_include_directories(mkw_settings_scale_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_settings_scale_tests PRIVATE cxx_std_17)
-add_test(NAME mkw_settings_scale_tests COMMAND mkw_settings_scale_tests)
-
-add_executable(mkw_controller_mapping_rules_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/controller_mapping_rules_tests.cpp")
-target_include_directories(mkw_controller_mapping_rules_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_controller_mapping_rules_tests PRIVATE cxx_std_17)
-add_test(NAME mkw_controller_mapping_rules_tests COMMAND mkw_controller_mapping_rules_tests)
-
-add_executable(mkw_discord_presence_protocol_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/discord_presence_protocol_tests.cpp")
-target_include_directories(mkw_discord_presence_protocol_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_discord_presence_protocol_tests PRIVATE cxx_std_17)
-add_test(NAME mkw_discord_presence_protocol_tests COMMAND mkw_discord_presence_protocol_tests)
-
-add_executable(mkw_controller_speakers_tests "${MKW_TEST_RUNTIME_DIR}/tests/controller_speakers_tests.cpp")
-target_include_directories(mkw_controller_speakers_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_controller_speakers_tests PRIVATE cxx_std_20)
-add_test(NAME mkw_controller_speakers_tests COMMAND mkw_controller_speakers_tests)
-
-add_executable(mkw_runtime_config_tests "${MKW_TEST_RUNTIME_DIR}/tests/runtime_config_tests.cpp")
-target_include_directories(mkw_runtime_config_tests PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/include"
-    "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
-target_compile_features(mkw_runtime_config_tests PRIVATE cxx_std_20)
-add_test(NAME mkw_runtime_config_tests COMMAND mkw_runtime_config_tests)
-
-add_executable(mkw_pacing_warning_tests "${MKW_TEST_RUNTIME_DIR}/tests/pacing_warning_tests.cpp")
-target_include_directories(mkw_pacing_warning_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_pacing_warning_tests PRIVATE cxx_std_17)
-add_test(NAME mkw_pacing_warning_tests COMMAND mkw_pacing_warning_tests)
+mkw_add_test(mkw_ppc_cr_logical_tests STD 17
+    SOURCES tests/ppc_cr_logical_tests.cpp
+    OPTIONS ${MKW_TEST_STRICT_FLOAT} ${MKW_TEST_CPU_FLAGS})
+mkw_add_test(mkw_platform_paths_tests STD 17 SOURCES tests/platform_paths_tests.cpp LIBRARIES mkw_platform)
+mkw_add_test(mkw_controller_mapping_rules_tests STD 17 SOURCES tests/controller_mapping_rules_tests.cpp)
+mkw_add_test(mkw_discord_presence_protocol_tests STD 17 SOURCES tests/discord_presence_protocol_tests.cpp)
+mkw_add_test(mkw_controller_speakers_tests SOURCES tests/controller_speakers_tests.cpp)
+foreach(test IN ITEMS runtime_config_tests runtime_config_io_tests)
+    mkw_add_test(mkw_${test}
+        SOURCES tests/${test}.cpp
+        INCLUDES third_party/toml11
+        LIBRARIES mkw_test_game Threads::Threads ${MKW_TEST_REGISTRY_LIBRARY})
+endforeach()
 
 if(MKW_PLATFORM_MACOS)
-    set(MKW_MEMORY_TEST_MAPPING_SOURCE "${MKW_TEST_RUNTIME_DIR}/src/guest_flat_memory_macos.cpp")
+    set(MKW_MEMORY_TEST_MAPPING_SOURCE src/guest_flat_memory_macos.cpp)
 else()
-    set(MKW_MEMORY_TEST_MAPPING_SOURCE "${MKW_TEST_RUNTIME_DIR}/src/guest_flat_memory.cpp")
+    set(MKW_MEMORY_TEST_MAPPING_SOURCE src/guest_flat_memory.cpp)
 endif()
-add_executable(mkw_memory_access_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/memory_access_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/memory.cpp"
-    "${MKW_MEMORY_TEST_MAPPING_SOURCE}")
-target_include_directories(mkw_memory_access_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_memory_access_tests PRIVATE cxx_std_20)
-target_compile_options(mkw_memory_access_tests PRIVATE -fno-fast-math -ffp-contract=off)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
-    # The psq stack-store comparison includes the SSSE3 psq helpers.
-    target_compile_options(mkw_memory_access_tests PRIVATE -march=x86-64-${MKW_X86_CPU_PROFILE})
-endif()
+mkw_add_test(mkw_memory_access_tests
+    SOURCES tests/memory_access_tests.cpp src/memory.cpp ${MKW_MEMORY_TEST_MAPPING_SOURCE}
+    LIBRARIES Threads::Threads
+    OPTIONS ${MKW_TEST_STRICT_FLOAT} ${MKW_TEST_CPU_FLAGS})
 if(MKW_PLATFORM_WINDOWS)
     target_link_libraries(mkw_memory_access_tests PRIVATE dbghelp)
 endif()
-add_test(NAME mkw_memory_access_tests COMMAND mkw_memory_access_tests)
-set_tests_properties(mkw_memory_access_tests PROPERTIES TIMEOUT 60)
 add_test(NAME mkw_memory_access_wrap_unmapped_tests COMMAND mkw_memory_access_tests wrap-unmapped)
-set_tests_properties(mkw_memory_access_wrap_unmapped_tests PROPERTIES TIMEOUT 60)
 add_test(NAME mkw_memory_access_null_guard_tests COMMAND mkw_memory_access_tests null-guard)
-set_tests_properties(mkw_memory_access_null_guard_tests PROPERTIES TIMEOUT 60)
+set_tests_properties(mkw_memory_access_tests mkw_memory_access_wrap_unmapped_tests mkw_memory_access_null_guard_tests
+    PROPERTIES TIMEOUT 60)
 
-add_executable(mkw_nand_save_tests "${MKW_TEST_RUNTIME_DIR}/tests/nand_save_tests.cpp")
-target_include_directories(mkw_nand_save_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_nand_save_tests PRIVATE cxx_std_17)
-add_test(NAME mkw_nand_save_tests COMMAND mkw_nand_save_tests)
-
-add_executable(mkw_nand_commit_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/nand_commit_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/hle/storage/nand_commit.cpp")
-target_include_directories(mkw_nand_commit_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_nand_commit_tests PRIVATE cxx_std_17)
-target_link_libraries(mkw_nand_commit_tests PRIVATE Threads::Threads)
-add_test(NAME mkw_nand_commit_tests COMMAND mkw_nand_commit_tests)
-
-add_executable(mkw_nand_guest_path_tests "${MKW_TEST_RUNTIME_DIR}/tests/nand_guest_path_tests.cpp")
-target_include_directories(mkw_nand_guest_path_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_nand_guest_path_tests PRIVATE cxx_std_17)
-add_test(NAME mkw_nand_guest_path_tests COMMAND mkw_nand_guest_path_tests)
-
-add_executable(mkw_sdio_slot_tests "${MKW_TEST_RUNTIME_DIR}/tests/sdio_slot_tests.cpp")
-target_include_directories(mkw_sdio_slot_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_compile_features(mkw_sdio_slot_tests PRIVATE cxx_std_20)
-set_target_properties(mkw_sdio_slot_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_sdio_slot_tests COMMAND mkw_sdio_slot_tests)
+mkw_add_test(mkw_nand_save_tests STD 17 SOURCES tests/nand_save_tests.cpp)
+mkw_add_test(mkw_nand_commit_tests STD 17
+    SOURCES tests/nand_commit_tests.cpp src/hle/storage/nand_commit.cpp
+    LIBRARIES Threads::Threads)
+mkw_add_test(mkw_nand_guest_path_tests STD 17 SOURCES tests/nand_guest_path_tests.cpp)
+mkw_add_test(mkw_nand_settings_tests STD 17 SOURCES tests/nand_settings_tests.cpp LIBRARIES Threads::Threads)
+mkw_add_test(mkw_sdio_slot_tests SOURCES tests/sdio_slot_tests.cpp INCLUDES src)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_executable(mkw_linux_graphics_retry_tests "${MKW_TEST_RUNTIME_DIR}/tests/linux_graphics_retry_tests.cpp")
-    target_include_directories(mkw_linux_graphics_retry_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-    target_compile_features(mkw_linux_graphics_retry_tests PRIVATE cxx_std_17)
+    mkw_add_test_program(mkw_linux_graphics_retry_tests STD 17 SOURCES tests/linux_graphics_retry_tests.cpp)
     add_test(NAME mkw_linux_graphics_retry_tests COMMAND mkw_linux_graphics_retry_tests --test)
     add_test(NAME mkw_linux_graphics_retry_abort COMMAND mkw_linux_graphics_retry_tests --abort)
     add_test(NAME mkw_linux_graphics_retry_failed_exec COMMAND mkw_linux_graphics_retry_tests --failed-exec)
@@ -230,32 +162,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                          mkw_linux_graphics_retry_failed_exec PROPERTIES TIMEOUT 10)
 endif()
 
-add_executable(mkw_log_paths_tests "${MKW_TEST_RUNTIME_DIR}/tests/log_paths_tests.cpp")
-target_include_directories(mkw_log_paths_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_log_paths_tests PRIVATE cxx_std_17)
-add_test(NAME mkw_log_paths_tests COMMAND mkw_log_paths_tests)
-
-add_executable(mkw_nand_settings_tests "${MKW_TEST_RUNTIME_DIR}/tests/nand_settings_tests.cpp")
-find_package(Threads REQUIRED)
-target_link_libraries(mkw_memory_access_tests PRIVATE Threads::Threads)
-target_link_libraries(mkw_runtime_config_tests PRIVATE mkw_test_game Threads::Threads)
-
-add_executable(mkw_host_file_tests "${MKW_TEST_RUNTIME_DIR}/tests/host_file_tests.cpp")
-target_include_directories(mkw_host_file_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_host_file_tests PRIVATE cxx_std_17)
-target_link_libraries(mkw_host_file_tests PRIVATE Threads::Threads)
-add_test(NAME mkw_host_file_tests COMMAND mkw_host_file_tests)
-
-add_executable(mkw_system_bridge_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/system_bridge_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/system_bridge.cpp")
-target_include_directories(mkw_system_bridge_tests BEFORE PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/tests/system_bridge_support"
-    "${MKW_TEST_RUNTIME_DIR}/include"
-    "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
-target_link_libraries(mkw_system_bridge_tests PRIVATE mkw_test_game)
-set_target_properties(mkw_system_bridge_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_system_bridge_tests COMMAND mkw_system_bridge_tests)
+mkw_add_test(mkw_log_paths_tests STD 17 SOURCES tests/log_paths_tests.cpp)
+mkw_add_test(mkw_host_file_tests STD 17
+    SOURCES tests/host_file_tests.cpp
+    LIBRARIES Threads::Threads ${MKW_TEST_REGISTRY_LIBRARY})
+mkw_add_test(mkw_system_bridge_tests
+    SOURCES tests/system_bridge_tests.cpp src/system_bridge.cpp
+    INCLUDES tests/system_bridge_support third_party/toml11
+    LIBRARIES mkw_test_game)
 
 enable_language(ASM)
 set(_data "${MKW_TEST_RUNTIME_DIR}/tests/game_data")
@@ -265,179 +179,95 @@ target_compile_definitions(mkw_game_data_fixture PRIVATE "MKW_SETUP_VERSION=\"1.
 set_property(SOURCE "${MKW_TEST_RUNTIME_DIR}/tests/game_data_support/game_data.S" APPEND PROPERTY
     OBJECT_DEPENDS "${_data}/game_data.bin;${_data}/mod_data.bin")
 foreach(test IN ITEMS mkw_game_data_tests mkw_game_data_without_prolog_tests)
-    add_executable(${test}
-        "${MKW_TEST_RUNTIME_DIR}/tests/game_data_tests.cpp"
-        "${MKW_TEST_RUNTIME_DIR}/src/game_data.cpp"
-        "${MKW_TEST_RUNTIME_DIR}/src/mod_data.cpp"
-        "${MKW_TEST_RUNTIME_DIR}/src/product/product.cpp"
-        $<TARGET_OBJECTS:mkw_game_data_fixture>)
-    target_include_directories(${test} BEFORE PRIVATE
-        "${MKW_TEST_RUNTIME_DIR}/tests/game_data_support"
-        "${MKW_TEST_RUNTIME_DIR}/include")
-    target_compile_features(${test} PRIVATE cxx_std_20)
-    set_target_properties(${test} PROPERTIES UNITY_BUILD OFF)
-    add_test(NAME ${test} COMMAND ${test})
+    mkw_add_test(${test}
+        SOURCES
+            tests/game_data_tests.cpp
+            src/game_data.cpp
+            src/mod_data.cpp
+            src/product/product.cpp
+            $<TARGET_OBJECTS:mkw_game_data_fixture>
+        INCLUDES tests/game_data_support)
 endforeach()
 target_compile_definitions(mkw_game_data_without_prolog_tests PRIVATE MKW_TEST_WITHOUT_PROLOG=1)
 
-add_executable(mkw_guest_printf_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/guest_printf_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/hle/c_stdio.cpp")
-target_include_directories(mkw_guest_printf_tests BEFORE PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/tests/os_link_support"
-    "${MKW_TEST_RUNTIME_DIR}/include"
-    "${MKW_TEST_RUNTIME_DIR}/src")
-target_compile_features(mkw_guest_printf_tests PRIVATE cxx_std_20)
-set_target_properties(mkw_guest_printf_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_guest_printf_tests COMMAND mkw_guest_printf_tests)
+mkw_add_test(mkw_guest_printf_tests
+    SOURCES tests/guest_printf_tests.cpp src/hle/c_stdio.cpp
+    INCLUDES tests/os_link_support src)
 
-add_executable(mkw_disc_info_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/disc_info_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/disc_info.cpp")
-target_include_directories(mkw_disc_info_tests BEFORE PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/tests/disc_info_support"
-    "${MKW_TEST_RUNTIME_DIR}/include")
-target_link_libraries(mkw_disc_info_tests PRIVATE mkw_test_game)
-target_compile_features(mkw_disc_info_tests PRIVATE cxx_std_20)
-set_target_properties(mkw_disc_info_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_disc_info_tests COMMAND mkw_disc_info_tests)
+mkw_add_test(mkw_disc_info_tests
+    SOURCES tests/disc_info_tests.cpp src/disc_info.cpp
+    INCLUDES tests/disc_info_support
+    LIBRARIES mkw_test_game)
 add_test(NAME mkw_disc_info_fallback_tests COMMAND mkw_disc_info_tests fallback)
 
-add_executable(mkw_os_link_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/os_link_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/hle/os/os_link.cpp")
-target_include_directories(mkw_os_link_tests BEFORE PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/tests/os_link_support"
-    "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_os_link_tests PRIVATE cxx_std_20)
-set_target_properties(mkw_os_link_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_os_link_tests COMMAND mkw_os_link_tests)
+mkw_add_test(mkw_os_link_tests
+    SOURCES tests/os_link_tests.cpp src/hle/os/os_link.cpp
+    INCLUDES tests/os_link_support)
 
-add_executable(mkw_os_hle_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/os_hle_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
-target_include_directories(mkw_os_hle_tests PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_link_libraries(mkw_os_hle_tests PRIVATE mkw_test_game Threads::Threads)
-set_target_properties(mkw_os_hle_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_os_hle_tests COMMAND mkw_os_hle_tests)
+mkw_add_test(mkw_os_hle_tests
+    SOURCES tests/os_hle_tests.cpp src/abi_bridge.cpp
+    INCLUDES src
+    LIBRARIES mkw_test_game Threads::Threads)
 add_test(NAME mkw_os_missing_symbols_tests COMMAND mkw_os_hle_tests)
 set_tests_properties(mkw_os_missing_symbols_tests PROPERTIES ENVIRONMENT "MKW_TEST_MISSING_OS_SYMBOLS=1")
 
-add_executable(mkw_os_rom_font_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/os_rom_font_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/hle/os/os_rom_font.cpp")
-target_include_directories(mkw_os_rom_font_tests BEFORE PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/tests/os_link_support"
-    "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
-target_link_libraries(mkw_os_rom_font_tests PRIVATE mkw_platform mkw_test_game)
-set_target_properties(mkw_os_rom_font_tests PROPERTIES UNITY_BUILD OFF)
+mkw_add_test_program(mkw_os_rom_font_tests
+    SOURCES tests/os_rom_font_tests.cpp src/hle/os/os_rom_font.cpp
+    INCLUDES tests/os_link_support third_party/toml11
+    LIBRARIES mkw_platform mkw_test_game)
 add_test(NAME mkw_os_rom_font_tests COMMAND mkw_os_rom_font_tests
     WORKING_DIRECTORY "${MKW_TEST_RUNTIME_DIR}/assets/wii")
 
 if(MKW_PLATFORM_WINDOWS)
-    add_executable(mkw_host_file_recovery_tests "${MKW_TEST_RUNTIME_DIR}/tests/host_file_recovery_tests.cpp")
-    target_include_directories(mkw_host_file_recovery_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-    target_compile_features(mkw_host_file_recovery_tests PRIVATE cxx_std_17)
-    target_link_libraries(mkw_host_file_recovery_tests PRIVATE advapi32)
-    add_test(NAME mkw_host_file_recovery_tests COMMAND mkw_host_file_recovery_tests)
-    add_executable(mkw_state_free_abi_tests "${MKW_TEST_RUNTIME_DIR}/tests/state_free_abi_tests.cpp")
-    target_include_directories(mkw_state_free_abi_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-    target_link_libraries(mkw_state_free_abi_tests PRIVATE mkw_test_game)
-    target_compile_options(mkw_state_free_abi_tests PRIVATE -O2 -mno-red-zone)
-    add_test(NAME mkw_state_free_abi_tests COMMAND mkw_state_free_abi_tests)
+    mkw_add_test(mkw_host_file_recovery_tests STD 17
+        SOURCES tests/host_file_recovery_tests.cpp
+        LIBRARIES ${MKW_TEST_REGISTRY_LIBRARY})
+    mkw_add_test(mkw_state_free_abi_tests
+        SOURCES tests/state_free_abi_tests.cpp
+        LIBRARIES mkw_test_game
+        OPTIONS -O2 -mno-red-zone)
 endif()
 
-add_executable(mkw_direct_indirect_dispatch_tests "${MKW_TEST_RUNTIME_DIR}/tests/direct_indirect_dispatch_tests.cpp")
-target_include_directories(mkw_direct_indirect_dispatch_tests PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_link_libraries(mkw_direct_indirect_dispatch_tests PRIVATE mkw_test_game)
-add_test(NAME mkw_direct_indirect_dispatch_tests COMMAND mkw_direct_indirect_dispatch_tests)
-
-add_executable(mkw_fpr_guard_tests "${MKW_TEST_RUNTIME_DIR}/tests/fpr_guard_tests.cpp")
-target_include_directories(mkw_fpr_guard_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_link_libraries(mkw_fpr_guard_tests PRIVATE mkw_test_game)
-add_test(NAME mkw_fpr_guard_tests COMMAND mkw_fpr_guard_tests)
-
-add_executable(mkw_indirect_dispatch_registry_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/indirect_dispatch_registry_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
-target_include_directories(mkw_indirect_dispatch_registry_tests PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_link_libraries(mkw_indirect_dispatch_registry_tests PRIVATE mkw_test_game)
-set_target_properties(mkw_indirect_dispatch_registry_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_indirect_dispatch_registry_tests COMMAND mkw_indirect_dispatch_registry_tests)
-add_test(NAME mkw_summary_overflow_stop_test COMMAND mkw_indirect_dispatch_registry_tests summary-overflow)
-add_executable(mkw_indirect_dispatch_registry_crosscheck_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/indirect_dispatch_registry_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
-target_include_directories(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_link_libraries(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE mkw_test_game)
+mkw_add_test(mkw_direct_indirect_dispatch_tests
+    SOURCES tests/direct_indirect_dispatch_tests.cpp
+    INCLUDES src
+    LIBRARIES mkw_test_game)
+mkw_add_test(mkw_fpr_guard_tests SOURCES tests/fpr_guard_tests.cpp LIBRARIES mkw_test_game)
+foreach(test IN ITEMS mkw_indirect_dispatch_registry_tests mkw_indirect_dispatch_registry_crosscheck_tests)
+    mkw_add_test(${test}
+        SOURCES tests/indirect_dispatch_registry_tests.cpp src/abi_bridge.cpp
+        INCLUDES src
+        LIBRARIES mkw_test_game)
+endforeach()
 target_compile_definitions(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE MKW_INDIRECT_DISPATCH_CROSSCHECK)
-set_target_properties(mkw_indirect_dispatch_registry_crosscheck_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_indirect_dispatch_registry_crosscheck_tests COMMAND mkw_indirect_dispatch_registry_crosscheck_tests)
+add_test(NAME mkw_summary_overflow_stop_test COMMAND mkw_indirect_dispatch_registry_tests summary-overflow)
 
-add_executable(mkw_u8_archive_tests "${MKW_TEST_RUNTIME_DIR}/tests/u8_archive_tests.cpp")
-target_include_directories(mkw_u8_archive_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_u8_archive_tests PRIVATE cxx_std_17)
-add_test(NAME mkw_u8_archive_tests COMMAND mkw_u8_archive_tests)
+mkw_add_test(mkw_u8_archive_tests STD 17 SOURCES tests/u8_archive_tests.cpp)
+mkw_add_test(mkw_dvd_contract_tests SOURCES tests/dvd_contract_tests.cpp)
 
-add_executable(mkw_dvd_contract_tests "${MKW_TEST_RUNTIME_DIR}/tests/dvd_contract_tests.cpp")
-target_include_directories(mkw_dvd_contract_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_dvd_contract_tests PRIVATE cxx_std_20)
-add_test(NAME mkw_dvd_contract_tests COMMAND mkw_dvd_contract_tests)
-
-add_executable(mkw_thp_decode_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/thp_decode_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/hle/os/os_host_call.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
-target_include_directories(mkw_thp_decode_tests PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_link_libraries(mkw_thp_decode_tests PRIVATE mkw_test_game Threads::Threads)
-set_target_properties(mkw_thp_decode_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_thp_decode_tests COMMAND mkw_thp_decode_tests)
+mkw_add_test(mkw_thp_decode_tests
+    SOURCES tests/thp_decode_tests.cpp src/hle/os/os_host_call.cpp src/abi_bridge.cpp
+    INCLUDES src
+    LIBRARIES mkw_test_game Threads::Threads)
 add_test(NAME mkw_thp_missing_helper_tests COMMAND mkw_thp_decode_tests missing)
 add_test(NAME mkw_thp_mod_helper_tests COMMAND mkw_thp_decode_tests mod)
 set_tests_properties(mkw_thp_decode_tests mkw_thp_missing_helper_tests mkw_thp_mod_helper_tests
     PROPERTIES ENVIRONMENT "MKW_THP_HOST_DECODE=1" TIMEOUT 30)
 
-add_executable(mkw_runtime_config_io_tests "${MKW_TEST_RUNTIME_DIR}/tests/runtime_config_io_tests.cpp")
-target_include_directories(mkw_runtime_config_io_tests PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
-target_compile_features(mkw_runtime_config_io_tests PRIVATE cxx_std_20)
-target_link_libraries(mkw_runtime_config_io_tests PRIVATE mkw_test_game Threads::Threads)
-add_test(NAME mkw_runtime_config_io_tests COMMAND mkw_runtime_config_io_tests)
-if(MKW_PLATFORM_WINDOWS)
-    target_link_libraries(mkw_runtime_config_tests PRIVATE advapi32)
-    target_link_libraries(mkw_host_file_tests PRIVATE advapi32)
-    target_link_libraries(mkw_runtime_config_io_tests PRIVATE advapi32)
-endif()
-
 if(TARGET SDL3::SDL3)
-    add_executable(mkw_pad_trigger_tests "${MKW_TEST_RUNTIME_DIR}/tests/pad_trigger_tests.cpp")
-    target_include_directories(mkw_pad_trigger_tests PRIVATE
-        "${MKW_TEST_RUNTIME_DIR}/tests/pad_trigger_support"
-        "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_AURORA_DIR}/include")
-    target_compile_definitions(mkw_pad_trigger_tests PRIVATE TARGET_PC=1 AURORA)
-    target_compile_features(mkw_pad_trigger_tests PRIVATE cxx_std_20)
-    target_link_libraries(mkw_pad_trigger_tests PRIVATE SDL3::SDL3)
-    set_target_properties(mkw_pad_trigger_tests PROPERTIES UNITY_BUILD OFF)
-    add_test(NAME mkw_pad_trigger_tests COMMAND mkw_pad_trigger_tests)
+    mkw_add_test(mkw_pad_trigger_tests
+        SOURCES tests/pad_trigger_tests.cpp
+        INCLUDES tests/pad_trigger_support "${MKW_AURORA_DIR}/include"
+        LIBRARIES SDL3::SDL3
+        DEFINITIONS TARGET_PC=1 AURORA)
 endif()
 
 if(TARGET "${AURORA_SDL3_TARGET}")
-    add_executable(mkw_gx_interrupts_tests
-        "${MKW_TEST_RUNTIME_DIR}/tests/gx_interrupts_tests.cpp"
-        "${MKW_TEST_RUNTIME_DIR}/src/hle/gx/gx_interrupts.cpp")
-    target_include_directories(mkw_gx_interrupts_tests PRIVATE
-        "${MKW_TEST_RUNTIME_DIR}/include"
-        "${MKW_TEST_RUNTIME_DIR}/third_party/toml11"
-        "${MKW_AURORA_DIR}/include")
-    target_compile_definitions(mkw_gx_interrupts_tests PRIVATE AURORA TARGET_PC=1 NOMINMAX)
-    target_link_libraries(mkw_gx_interrupts_tests PRIVATE mkw_test_game Threads::Threads ${AURORA_SDL3_TARGET})
-    set_target_properties(mkw_gx_interrupts_tests PROPERTIES UNITY_BUILD OFF)
-    add_test(NAME mkw_gx_interrupts_tests COMMAND mkw_gx_interrupts_tests)
+    mkw_add_test(mkw_gx_interrupts_tests
+        SOURCES tests/gx_interrupts_tests.cpp src/hle/gx/gx_interrupts.cpp
+        INCLUDES third_party/toml11 "${MKW_AURORA_DIR}/include"
+        LIBRARIES mkw_test_game Threads::Threads ${AURORA_SDL3_TARGET}
+        DEFINITIONS AURORA TARGET_PC=1 NOMINMAX)
 endif()
 
 if(TARGET gx_fifo_tests)
@@ -475,6 +305,7 @@ if(TARGET gx_fifo_tests)
     add_executable(mkw_gx_sync_tests
         "${MKW_TEST_RUNTIME_DIR}/tests/gx_worker_tests.cpp"
         "${MKW_TEST_RUNTIME_DIR}/tests/gx_copy_tests.cpp"
+        "${MKW_TEST_RUNTIME_DIR}/src/hle/gx/gx_worker.cpp"
         "${MKW_AURORA_DIR}/tests/gx_test_stubs.cpp"
         ${_mkw_gx_encoder_sources})
     target_compile_definitions(mkw_gx_sync_tests PRIVATE MKW_GX_COPY_TESTING=1)
@@ -482,7 +313,6 @@ if(TARGET gx_fifo_tests)
         "${MKW_TEST_RUNTIME_DIR}/tests/gx_pure_native_tests.cpp"
         "${MKW_AURORA_DIR}/tests/gx_test_stubs.cpp"
         ${_mkw_gx_encoder_sources})
-    target_compile_definitions(mkw_gx_pure_native_tests PRIVATE MKW_GX_WORKER_TESTING=1)
     target_include_directories(mkw_gx_pure_native_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/src")
     foreach(_mkw_gx_test IN ITEMS mkw_gx_texture_binding_tests mkw_gx_sync_tests mkw_gx_pure_native_tests)
         target_include_directories(${_mkw_gx_test} PRIVATE
@@ -496,153 +326,96 @@ if(TARGET gx_fifo_tests)
         set_tests_properties(${_mkw_gx_test} PROPERTIES TIMEOUT 120)
     endforeach()
 
-    add_executable(mkw_gx_dl_cache_tests "${MKW_TEST_RUNTIME_DIR}/tests/gx_dl_cache_tests.cpp")
-    target_include_directories(mkw_gx_dl_cache_tests PRIVATE
-        "${MKW_TEST_RUNTIME_DIR}/include"
-        "${MKW_TEST_RUNTIME_DIR}/third_party/toml11"
-        "${MKW_AURORA_DIR}/include")
-    target_compile_definitions(mkw_gx_dl_cache_tests PRIVATE AURORA TARGET_PC=1 NOMINMAX)
-    target_link_libraries(mkw_gx_dl_cache_tests PRIVATE mkw_test_game xxHash::xxhash ${AURORA_SDL3_TARGET})
-    set_target_properties(mkw_gx_dl_cache_tests PROPERTIES UNITY_BUILD OFF)
-    add_test(NAME mkw_gx_dl_cache_tests COMMAND mkw_gx_dl_cache_tests)
+    mkw_add_test(mkw_gx_dl_cache_tests
+        SOURCES tests/gx_dl_cache_tests.cpp
+        INCLUDES third_party/toml11 "${MKW_AURORA_DIR}/include"
+        LIBRARIES mkw_test_game xxHash::xxhash ${AURORA_SDL3_TARGET}
+        DEFINITIONS AURORA TARGET_PC=1 NOMINMAX)
 endif()
 
-add_executable(mkw_dsp_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/dsp_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/hle/audio/dsp_io.cpp")
-target_include_directories(mkw_dsp_tests PRIVATE
-    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src/hle/audio")
-target_compile_features(mkw_dsp_tests PRIVATE cxx_std_20)
-add_test(NAME mkw_dsp_tests COMMAND mkw_dsp_tests)
+mkw_add_test(mkw_dsp_tests SOURCES tests/dsp_tests.cpp src/hle/audio/dsp_io.cpp INCLUDES src/hle/audio)
 
 function(mkw_add_ax_mix_test target)
-    add_executable(${target} "${MKW_TEST_RUNTIME_DIR}/tests/ax_mix_kernels_tests.cpp")
-    target_include_directories(${target} PRIVATE
-        "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src/hle/audio")
-    target_compile_features(${target} PRIVATE cxx_std_17)
-    set_target_properties(${target} PROPERTIES UNITY_BUILD OFF)
-    if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+    mkw_add_test_program(${target} STD 17
+        SOURCES tests/ax_mix_kernels_tests.cpp
+        INCLUDES src/hle/audio
+        ${ARGN})
+    if(MKW_TEST_CAN_RUN)
         add_test(NAME ${target} COMMAND ${target})
     endif()
 endfunction()
 
-mkw_add_ax_mix_test(mkw_ax_mix_kernels_tests)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-    target_compile_definitions(mkw_ax_mix_kernels_tests PRIVATE MKW_AX_MIX_REQUIRE_NEON=1)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
-    target_compile_options(mkw_ax_mix_kernels_tests PRIVATE -march=x86-64-v2)
+if(MKW_TEST_X86)
+    mkw_add_ax_mix_test(mkw_ax_mix_kernels_tests OPTIONS -march=x86-64-v2)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    mkw_add_ax_mix_test(mkw_ax_mix_kernels_tests DEFINITIONS MKW_AX_MIX_REQUIRE_NEON=1)
+else()
+    mkw_add_ax_mix_test(mkw_ax_mix_kernels_tests)
 endif()
 
-add_executable(mkw_fiber_manager_tests
-  "${MKW_TEST_RUNTIME_DIR}/tests/fiber_manager_tests.cpp"
-  "${MKW_TEST_RUNTIME_DIR}/src/fiber_manager.cpp"
-  "${MKW_TEST_RUNTIME_DIR}/src/guest_jump.cpp"
-  "${MKW_TEST_RUNTIME_DIR}/src/hle/os/os_scheduler.cpp"
-  "${MKW_TEST_RUNTIME_DIR}/src/hle/os/os_host_call.cpp"
-  "${MKW_TEST_RUNTIME_DIR}/src/hle/storage/nand_callbacks.cpp"
-  "${MKW_TEST_RUNTIME_DIR}/src/hle/os/os_thread.cpp")
-target_include_directories(mkw_fiber_manager_tests PRIVATE
-  "${MKW_TEST_RUNTIME_DIR}/tests/fiber_support"
-  "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src"
-  "${MKW_TEST_RUNTIME_DIR}/third_party"
-  "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
-target_compile_features(mkw_fiber_manager_tests PRIVATE cxx_std_20)
-target_link_libraries(mkw_fiber_manager_tests PRIVATE mkw_test_game Threads::Threads)
+mkw_add_test(mkw_fiber_manager_tests
+    SOURCES
+        tests/fiber_manager_tests.cpp
+        src/fiber_manager.cpp
+        src/guest_jump.cpp
+        src/hle/os/os_scheduler.cpp
+        src/hle/os/os_host_call.cpp
+        src/hle/storage/nand_callbacks.cpp
+        src/hle/os/os_thread.cpp
+    INCLUDES tests/fiber_support src third_party third_party/toml11
+    LIBRARIES mkw_test_game Threads::Threads)
 if(MKW_PLATFORM_MACOS_ARM64)
-  enable_language(ASM)
-  target_sources(mkw_fiber_manager_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/src/platform/macos/co_switch.S")
+    target_sources(mkw_fiber_manager_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/src/platform/macos/co_switch.S")
 elseif(TARGET mkw::libco)
-  target_link_libraries(mkw_fiber_manager_tests PRIVATE mkw::libco)
+    target_link_libraries(mkw_fiber_manager_tests PRIVATE mkw::libco)
 endif()
-set_target_properties(mkw_fiber_manager_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_fiber_manager_tests COMMAND mkw_fiber_manager_tests)
-add_executable(mkw_audio_backend_ownership_tests "${MKW_TEST_RUNTIME_DIR}/tests/audio_backend_ownership_tests.cpp" "${MKW_TEST_RUNTIME_DIR}/src/audio_backend.cpp")
-target_include_directories(mkw_audio_backend_ownership_tests BEFORE PRIVATE "${MKW_TEST_RUNTIME_DIR}/tests/host_io" "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_compile_features(mkw_audio_backend_ownership_tests PRIVATE cxx_std_20)
-add_test(NAME mkw_audio_backend_ownership_tests COMMAND mkw_audio_backend_ownership_tests)
-add_executable(mkw_network_receive_tests "${MKW_TEST_RUNTIME_DIR}/tests/network_receive_tests.cpp")
-target_include_directories(mkw_network_receive_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_compile_features(mkw_network_receive_tests PRIVATE cxx_std_20)
-target_link_libraries(mkw_network_receive_tests PRIVATE mkw_test_game Threads::Threads)
-if(MKW_PLATFORM_WINDOWS)
-  target_link_libraries(mkw_network_receive_tests PRIVATE ws2_32)
-endif()
-set_target_properties(mkw_audio_backend_ownership_tests mkw_network_receive_tests PROPERTIES UNITY_BUILD OFF)
-add_test(NAME mkw_network_receive_tests COMMAND mkw_network_receive_tests)
-add_test(NAME mkw_windows_seh_order_tests COMMAND "${CMAKE_COMMAND}" "-DSEH_SOURCE=${MKW_TEST_RUNTIME_DIR}/src/main.cpp" -P "${MKW_TEST_RUNTIME_DIR}/tests/windows_seh_order_tests.cmake")
-add_test(NAME mkw_os_exit_order_tests COMMAND "${CMAKE_COMMAND}" -P "${MKW_TEST_RUNTIME_DIR}/tests/os_exit_order_tests.cmake")
-add_test(NAME mkw_game_folders_tests COMMAND "${CMAKE_COMMAND}" "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/game_folders_tests" -P "${MKW_TEST_RUNTIME_DIR}/tests/game_folders_tests.cmake")
+mkw_add_test(mkw_audio_backend_ownership_tests
+    SOURCES tests/audio_backend_ownership_tests.cpp src/audio_backend.cpp
+    INCLUDES tests/host_io src)
+mkw_add_test(mkw_network_receive_tests
+    SOURCES tests/network_receive_tests.cpp
+    INCLUDES src
+    LIBRARIES mkw_test_game Threads::Threads ${MKW_TEST_SOCKET_LIBRARY})
 set_tests_properties(mkw_fiber_manager_tests mkw_network_receive_tests PROPERTIES TIMEOUT 60)
 
-target_link_libraries(mkw_nand_settings_tests PRIVATE Threads::Threads)
-target_include_directories(mkw_nand_settings_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_nand_settings_tests PRIVATE cxx_std_17)
-add_test(NAME mkw_nand_settings_tests COMMAND mkw_nand_settings_tests)
+add_test(NAME mkw_game_folders_tests COMMAND "${CMAKE_COMMAND}"
+    "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/game_folders_tests"
+    -P "${MKW_TEST_RUNTIME_DIR}/tests/game_folders_tests.cmake")
 
-add_executable(mkw_sc_serial_tests "${MKW_TEST_RUNTIME_DIR}/tests/sc_serial_tests.cpp")
-target_include_directories(mkw_sc_serial_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_sc_serial_tests PRIVATE cxx_std_17)
-add_test(NAME mkw_sc_serial_tests COMMAND mkw_sc_serial_tests)
-
-# The input expression engine is self-contained, so it can be exercised without
-# linking the runtime or SDL.
-add_executable(mkw_input_expr_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/test_expr.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/input_expr.cpp")
-target_include_directories(mkw_input_expr_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_input_expr_tests PRIVATE cxx_std_17)
-add_test(NAME mkw_input_expr_tests COMMAND mkw_input_expr_tests)
-
-add_executable(mkw_motion_trick_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/motion_trick_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/games/RMC/motion_trick_detector.cpp")
-target_include_directories(mkw_motion_trick_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/src/games/RMC")
-target_compile_features(mkw_motion_trick_tests PRIVATE cxx_std_17)
+mkw_add_test(mkw_sc_serial_tests STD 17 SOURCES tests/sc_serial_tests.cpp)
+mkw_add_test(mkw_input_expr_tests STD 17 SOURCES tests/test_expr.cpp src/input_expr.cpp)
 # Match the runtime's float model so the bad-data guard is tested as shipped.
-target_compile_options(mkw_motion_trick_tests PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffast-math>)
-add_test(NAME mkw_motion_trick_tests COMMAND mkw_motion_trick_tests)
+mkw_add_test(mkw_motion_trick_tests STD 17
+    SOURCES tests/motion_trick_tests.cpp src/games/RMC/motion_trick_detector.cpp
+    INCLUDES src/games/RMC
+    OPTIONS $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffast-math>)
 
 # The known-single float helpers are header-only; check them against the generic
 # single-precision forms with the flags translated shards use. x86 builds one binary per
 # CPU profile below (v2 has no FMA3), every other host one for its own ISA.
 function(mkw_add_known_single_test target)
-    add_executable(${target} "${MKW_TEST_RUNTIME_DIR}/tests/ppc_known_single_tests.cpp")
-    target_include_directories(${target} PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-    target_compile_features(${target} PRIVATE cxx_std_17)
-    target_compile_options(${target} PRIVATE -O2 -fno-fast-math -ffp-contract=off -fno-slp-vectorize)
+    mkw_add_test_program(${target} STD 17
+        SOURCES tests/ppc_known_single_tests.cpp
+        OPTIONS -O2 ${MKW_TEST_STRICT_FLOAT} -fno-slp-vectorize ${ARGN})
 endfunction()
-if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+if(NOT MKW_TEST_X86)
     mkw_add_known_single_test(mkw_ppc_known_single_tests)
-    if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+    if(MKW_TEST_CAN_RUN)
         add_test(NAME mkw_ppc_known_single_tests COMMAND mkw_ppc_known_single_tests)
     endif()
 endif()
 
-add_executable(mkw_late_tick_start_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/late_tick_start_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/late_tick_start.cpp")
-target_include_directories(mkw_late_tick_start_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_late_tick_start_tests PRIVATE cxx_std_20)
-add_test(NAME mkw_late_tick_start_tests COMMAND mkw_late_tick_start_tests)
-
-# The emulated Bluetooth controller is pure host code.
-add_executable(mkw_bluetooth_controller_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/bluetooth_controller_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/hle/bluetooth/bt_controller.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/hle/bluetooth/bt_remote_link.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/hle/bluetooth/bt_sdp.cpp")
-target_include_directories(mkw_bluetooth_controller_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(mkw_bluetooth_controller_tests PRIVATE cxx_std_20)
-add_test(NAME mkw_bluetooth_controller_tests COMMAND mkw_bluetooth_controller_tests)
-
-add_executable(virtual_remote_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/virtual_remote_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/wiimote/virtual_remote.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/wiimote/wiimote_extension.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/wiimote/wiimote_ext_crypto.cpp")
-target_include_directories(virtual_remote_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-target_compile_features(virtual_remote_tests PRIVATE cxx_std_20)
-add_test(NAME virtual_remote_tests COMMAND virtual_remote_tests)
+mkw_add_test(mkw_late_tick_start_tests SOURCES tests/late_tick_start_tests.cpp src/late_tick_start.cpp)
+mkw_add_test(mkw_bluetooth_controller_tests SOURCES
+    tests/bluetooth_controller_tests.cpp
+    src/hle/bluetooth/bt_controller.cpp
+    src/hle/bluetooth/bt_remote_link.cpp
+    src/hle/bluetooth/bt_sdp.cpp)
+mkw_add_test(virtual_remote_tests SOURCES
+    tests/virtual_remote_tests.cpp
+    src/wiimote/virtual_remote.cpp
+    src/wiimote/wiimote_extension.cpp
+    src/wiimote/wiimote_ext_crypto.cpp)
 
 include("${CMAKE_CURRENT_LIST_DIR}/RemoteServiceTests.cmake")
 
@@ -650,30 +423,19 @@ include("${CMAKE_CURRENT_LIST_DIR}/RemoteServiceTests.cmake")
 # of fiber_manager.cpp. Exercise the Linux libco handoff directly so future
 # refactors cannot silently remove its headers, implementation, or link edge.
 if(MKW_PLATFORM_LINUX)
-    add_executable(mkw_linux_host_context_tests
-        "${MKW_TEST_RUNTIME_DIR}/tests/host_context_tests.cpp"
-        "${MKW_TEST_RUNTIME_DIR}/src/host_context.cpp")
-    target_include_directories(mkw_linux_host_context_tests PRIVATE
-        "${MKW_TEST_RUNTIME_DIR}/include"
-        "${MKW_TEST_RUNTIME_DIR}/third_party/libco")
-    target_compile_features(mkw_linux_host_context_tests PRIVATE cxx_std_17)
-    target_link_libraries(mkw_linux_host_context_tests PRIVATE mkw::libco)
-    add_test(NAME mkw_linux_host_context_tests COMMAND mkw_linux_host_context_tests)
+    mkw_add_test(mkw_linux_host_context_tests STD 17
+        SOURCES tests/host_context_tests.cpp src/host_context.cpp
+        INCLUDES third_party/libco
+        LIBRARIES mkw::libco)
+elseif(MKW_PLATFORM_WINDOWS)
+    mkw_add_test(mkw_windows_host_context_tests STD 17
+        SOURCES tests/host_context_tests.cpp src/host_context.cpp)
 endif()
 
-if(MKW_PLATFORM_WINDOWS)
-    add_executable(mkw_windows_host_context_tests
-        "${MKW_TEST_RUNTIME_DIR}/tests/host_context_tests.cpp"
-        "${MKW_TEST_RUNTIME_DIR}/src/host_context.cpp")
-    target_include_directories(mkw_windows_host_context_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-    target_compile_features(mkw_windows_host_context_tests PRIVATE cxx_std_17)
-    add_test(NAME mkw_windows_host_context_tests COMMAND mkw_windows_host_context_tests)
-endif()
-
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+if(MKW_TEST_X86)
     # Probe at the base ISA, including OS support for AVX register state. Cross
     # builds execute target code only through a configured emulator.
-    if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+    if(MKW_TEST_CAN_RUN)
         include(CheckCXXSourceRuns)
         include(CMakePushCheckState)
         cmake_push_check_state(RESET)
@@ -702,26 +464,19 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
         ]=] MKW_HOST_SUPPORTS_X86_V3)
         cmake_pop_check_state()
     endif()
-    if((NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR) AND MKW_HOST_SUPPORTS_X86_V3)
-        mkw_add_ax_mix_test(mkw_ax_mix_kernels_v3_tests)
-        target_compile_options(mkw_ax_mix_kernels_v3_tests PRIVATE -march=x86-64-v3)
+    if(MKW_TEST_CAN_RUN AND MKW_HOST_SUPPORTS_X86_V3)
+        mkw_add_ax_mix_test(mkw_ax_mix_kernels_v3_tests OPTIONS -march=x86-64-v3)
     endif()
 
     # Compile the same oracle cases for both paths. The v2 binary proves the
     # scalar fallback stays free of FMA; the v3 binary checks the existing
     # vector intrinsic path against the same strict result.
     foreach(profile IN ITEMS v2 v3)
-        add_executable(mkw_ppc_pair_fma_${profile}_tests
-            "${MKW_TEST_RUNTIME_DIR}/tests/ppc_pair_fma_tests.cpp")
-        target_include_directories(mkw_ppc_pair_fma_${profile}_tests PRIVATE
-            "${MKW_TEST_RUNTIME_DIR}/include")
-        target_compile_features(mkw_ppc_pair_fma_${profile}_tests PRIVATE cxx_std_17)
-        target_compile_options(mkw_ppc_pair_fma_${profile}_tests PRIVATE
-            -march=x86-64-${profile} -fno-fast-math -ffp-contract=off)
-        mkw_add_known_single_test(mkw_ppc_known_single_${profile}_tests)
-        target_compile_options(mkw_ppc_known_single_${profile}_tests PRIVATE -march=x86-64-${profile})
-        if((NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR) AND
-           (profile STREQUAL "v2" OR MKW_HOST_SUPPORTS_X86_V3))
+        mkw_add_test_program(mkw_ppc_pair_fma_${profile}_tests STD 17
+            SOURCES tests/ppc_pair_fma_tests.cpp
+            OPTIONS -march=x86-64-${profile} ${MKW_TEST_STRICT_FLOAT})
+        mkw_add_known_single_test(mkw_ppc_known_single_${profile}_tests -march=x86-64-${profile})
+        if(MKW_TEST_CAN_RUN AND (profile STREQUAL "v2" OR MKW_HOST_SUPPORTS_X86_V3))
             add_test(NAME mkw_ppc_pair_fma_${profile}_tests COMMAND mkw_ppc_pair_fma_${profile}_tests)
             add_test(NAME mkw_ppc_known_single_${profile}_tests COMMAND mkw_ppc_known_single_${profile}_tests)
         endif()
@@ -743,42 +498,20 @@ if(MKW_PLATFORM_MACOS)
     # Exercise the public host-memory contracts separately from translated products.
     if(MKW_PLATFORM_MACOS_ARM64)
         # Apple Silicon's context ABI is implemented by the local assembly backend.
-        enable_language(ASM)
-        add_executable(mkw_macos_context_abi_tests
-            "${MKW_TEST_RUNTIME_DIR}/tests/macos_context_abi_tests.cpp"
-            "${MKW_TEST_RUNTIME_DIR}/src/platform/macos/co_switch.S")
-        target_compile_features(mkw_macos_context_abi_tests PRIVATE cxx_std_17)
-        add_test(NAME mkw_macos_context_abi_tests COMMAND mkw_macos_context_abi_tests)
-
-        add_executable(mkw_macos_host_context_tests
-            "${MKW_TEST_RUNTIME_DIR}/tests/host_context_tests.cpp"
-            "${MKW_TEST_RUNTIME_DIR}/src/host_context.cpp"
-            "${MKW_TEST_RUNTIME_DIR}/src/platform/macos/co_switch.S")
-        target_include_directories(mkw_macos_host_context_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+        mkw_add_test(mkw_macos_context_abi_tests STD 17
+            SOURCES tests/macos_context_abi_tests.cpp src/platform/macos/co_switch.S)
+        mkw_add_test(mkw_macos_host_context_tests STD 17
+            SOURCES tests/host_context_tests.cpp src/host_context.cpp src/platform/macos/co_switch.S)
     else()
         # Intel macOS follows the same System V AMD64 libco path as Linux.
-        add_executable(mkw_macos_host_context_tests
-            "${MKW_TEST_RUNTIME_DIR}/tests/host_context_tests.cpp"
-            "${MKW_TEST_RUNTIME_DIR}/src/host_context.cpp")
-        target_include_directories(mkw_macos_host_context_tests PRIVATE
-            "${MKW_TEST_RUNTIME_DIR}/include"
-            "${MKW_TEST_RUNTIME_DIR}/third_party/libco")
-        target_link_libraries(mkw_macos_host_context_tests PRIVATE mkw::libco)
+        mkw_add_test(mkw_macos_host_context_tests STD 17
+            SOURCES tests/host_context_tests.cpp src/host_context.cpp
+            INCLUDES third_party/libco
+            LIBRARIES mkw::libco)
     endif()
-    target_compile_features(mkw_macos_host_context_tests PRIVATE cxx_std_17)
-    add_test(NAME mkw_macos_host_context_tests COMMAND mkw_macos_host_context_tests)
-
-    add_executable(mkw_macos_guest_flat_memory_tests
-        "${MKW_TEST_RUNTIME_DIR}/tests/macos_guest_flat_memory_tests.cpp"
-        "${MKW_TEST_RUNTIME_DIR}/src/guest_flat_memory_macos.cpp")
-    target_include_directories(mkw_macos_guest_flat_memory_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-    target_compile_features(mkw_macos_guest_flat_memory_tests PRIVATE cxx_std_17)
-    add_test(NAME mkw_macos_guest_flat_memory_tests COMMAND mkw_macos_guest_flat_memory_tests)
-
-    add_executable(mkw_macos_external_audio_tests
-        "${MKW_TEST_RUNTIME_DIR}/tests/macos_external_audio_tests.cpp"
-        "${MKW_TEST_RUNTIME_DIR}/src/games/RMC/external_audio_macos.cpp")
-    target_include_directories(mkw_macos_external_audio_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/src/games/RMC")
-    target_compile_features(mkw_macos_external_audio_tests PRIVATE cxx_std_17)
-    add_test(NAME mkw_macos_external_audio_tests COMMAND mkw_macos_external_audio_tests)
+    mkw_add_test(mkw_macos_guest_flat_memory_tests STD 17
+        SOURCES tests/macos_guest_flat_memory_tests.cpp src/guest_flat_memory_macos.cpp)
+    mkw_add_test(mkw_macos_external_audio_tests STD 17
+        SOURCES tests/macos_external_audio_tests.cpp src/games/RMC/external_audio_macos.cpp
+        INCLUDES src/games/RMC)
 endif()

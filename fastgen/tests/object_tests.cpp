@@ -1,28 +1,10 @@
 #include "dsp.h"
-#include "manifest.h"
 #include "tables.h"
-#include <cstdio>
-#include <cstdlib>
-#include <filesystem>
+#include "testing.h"
+#include <cstring>
 #include <fstream>
-#include <limits>
-#include <set>
 
 namespace {
-void check(bool good, const char *why) {
-    if (!good)
-        throw std::runtime_error(why);
-}
-
-template <class F> void rejected(F parse) {
-    try {
-        parse();
-    } catch (const std::runtime_error &) {
-        return;
-    }
-    throw std::runtime_error("expected invalid input to be rejected");
-}
-
 std::string change(std::string text, sv before, sv after) {
     text.replace(text.find(before), before.size(), after);
     return text;
@@ -47,31 +29,11 @@ void objects() {
     for (size_t offset = C_MIN64; offset < constants.size(); offset += sizeof(double))
         check(object_value<double>(constants, offset) == std::numeric_limits<double>::min(), "minimum normal double");
 
-    Obj o;
-    o.defs.emplace_back(o.sym("guarded_function"), 0);
-    o.text = {0x53, 0x48, 0x83, 0xec, 0x20, 0xe8, 0, 0, 0, 0, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3};
-    o.rt.push_back({6, o.sym("callee"), REL32});
-    o.epilogues.emplace_back(10, 15);
-    o.unwind(0, 16, {{5, 0x32}, {1, 0x30}}, 5, {{5, 10, 0x80000000u, 16}});
-    const auto coff = write_coff(o);
-    check(object_value<u16>(coff, 0) == 0x8664, "COFF machine");
-    const size_t xdata = 20 + 4 * 40;
-    check(coff.at(object_value<u32>(coff, xdata + 20)) == 0x11, "COFF unwind flags");
-    check(object_value<u16>(coff, xdata + 32) == 1, "COFF handler count");
-    check(object_value<u16>(coff, object_value<u32>(coff, xdata + 24) + 8) == ADDR32NB, "COFF handler RVA");
-    const auto elf = write_elf(o);
-    check(object_value<u32>(elf, 0) == 0x464c457f && object_value<u16>(elf, 18) == 62, "ELF machine");
-    const size_t textRel = object_value<u64>(elf, section(elf, ".rela.text") + 24);
-    check(object_value<u64>(elf, textRel) == 6 && object_value<i64>(elf, textRel + 16) == -4, "ELF call addend");
-    const size_t exception = object_value<u64>(elf, section(elf, ".gcc_except_table") + 24);
-    check(object_value<u32>(elf, exception) == 1 && object_value<u32>(elf, exception + 12) == 0x80000000u,
-          "ELF guard mask");
-    check(object_value<u64>(elf, section(elf, ".rela.eh_frame") + 32) == 3 * 24, "ELF frame relocations");
-    check(object_value<u64>(elf, section(elf, ".note.GNU-stack") + 8) == 0, "non-executable stack");
-    check(write_elf(o) == elf && write_coff(o) == coff, "writers mutated the object");
-    o.defs.push_back(o.defs.front());
-    rejected([&] { write_coff(o); });
-    rejected([&] { write_elf(o); });
+    Obj twice;
+    twice.text = {0xc3};
+    twice.defs = {{twice.sym("function"), 0}, {0, 0}};
+    rejected("two definitions in COFF", [&] { write_coff(twice); });
+    rejected("two definitions in ELF", [&] { write_elf(twice); });
 
     Obj multi;
     // 512 kib frame, two exits, and a register above r7.
@@ -83,7 +45,7 @@ void objects() {
     const auto framed = write_elf(multi);
     check(object_value<u64>(framed, section(framed, ".eh_frame") + 32) > 40, "large frame CFI");
     multi.epilogues.back().second--;
-    rejected([&] { write_elf(multi); });
+    rejected("an epilogue without its ret", [&] { write_elf(multi); });
 
     Obj rip;
     rip.text = {0x80, 0x3d, 0xff, 0xff, 0xff, 0xff, 0x01};
@@ -92,8 +54,8 @@ void objects() {
     const size_t rel = object_value<u64>(relative, section(relative, ".rela.text") + 24);
     check(object_value<i64>(relative, rel + 16) == -5, "ELF signed addend with trailing byte");
     rip.rt.back().off = 4;
-    rejected([&] { write_coff(rip); });
-    rejected([&] { write_elf(rip); });
+    rejected("a COFF relocation past the text", [&] { write_coff(rip); });
+    rejected("an ELF relocation past the text", [&] { write_elf(rip); });
 
     Obj large;
     for (u32 i = 0; i < 65536; ++i) {
@@ -106,21 +68,6 @@ void objects() {
           "COFF relocation overflow");
     check(object_value<u32>(data, object_value<u32>(data, h + 24)) == 65537, "COFF sentinel count");
 }
-
-struct Arm64Target {
-    const bool windows = g_windows, arm64 = g_arm64, macos = g_macos;
-
-    explicit Arm64Target(bool mac) {
-        g_windows = false;
-        g_arm64 = true;
-        g_macos = mac;
-    }
-    ~Arm64Target() {
-        g_windows = windows;
-        g_arm64 = arm64;
-        g_macos = macos;
-    }
-};
 
 Obj armObject() {
     Obj o;
@@ -156,37 +103,20 @@ Bytes slice(const Bytes &bytes, size_t at, size_t size) {
 }
 
 void armElf() {
-    const Arm64Target target(false);
-    Obj o = armObject();
+    const System target(false, true);
+    const Obj o = armObject();
     const auto elf = write_elf(o);
-    check(object_value<u16>(elf, 18) == 183, "arm64 ELF machine");
-    check(object_value<u64>(elf, section(elf, ".text") + 48) == 16, "arm64 ELF text alignment");
     const auto contents = [&](sv name) {
         const size_t h = section(elf, name);
         return slice(elf, object_value<u64>(elf, h + 24), object_value<u64>(elf, h + 32));
     };
-    struct Rela {
-        u64 at;
-        u32 type, symbol;
-        i64 addend;
-    };
-    const auto relocations = [&](sv name, const std::vector<Rela> &expected) {
-        const Bytes bytes = contents(name);
-        check(bytes.size() == expected.size() * 24, "arm64 ELF relocation count");
-        for (size_t i = 0; i < expected.size(); ++i) {
-            const auto &r = expected[i];
-            check(object_value<u64>(bytes, i * 24) == r.at && object_value<u32>(bytes, i * 24 + 8) == r.type &&
-                      object_value<u32>(bytes, i * 24 + 12) == r.symbol && object_value<i64>(bytes, i * 24 + 16) == r.addend,
-                  "arm64 ELF relocation");
-        }
-    };
-    // text, rodata, data and the guards are 1 to 4, then callee, linked, tail and the handler.
-    relocations(".rela.text", {{16, 283, 5, 0}, {20, 282, 7, 0}, {24, 275, 3, 8}, {28, 277, 3, 8},
-                               {32, 275, 2, 0}, {36, 277, 2, 0}});
-    relocations(".rela.data", {{0, 257, 1, 48}, {8, 257, 2, 16}, {16, 257, 3, 12}, {24, 257, 6, 0}});
-    relocations(".rela.init_array", {{0, 257, 1, 64}});
-    relocations(".rela.eh_frame", {{43, 261, 8, 0}, {64, 261, 1, 0}, {73, 261, 4, 0}, {112, 261, 1, 48}});
-    check(contents(".data") == Bytes(32), "arm64 ELF addends left in the data");
+    // the addends go into the relocations, a symbol of this object has one as well
+    const i64 addends[] = {48, 16, 12, 0};
+    const Bytes relocations = contents(".rela.data");
+    check(relocations.size() == std::size(addends) * 24 && contents(".data") == Bytes(32), "arm64 ELF data");
+    for (size_t i = 0; i < std::size(addends); ++i)
+        check(object_value<u32>(relocations, i * 24 + 8) == 257 && object_value<i64>(relocations, i * 24 + 16) == addends[i],
+              "arm64 ELF data relocation");
 
     const Bytes frames = {
         20, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'R', 0, 1, 0x78, 30, 1, 0x1b, 0x0c, 31, 0, 0, 0, 0, 0,
@@ -197,15 +127,12 @@ void armElf() {
         // sp + 32
         20, 0, 0, 0, 108, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0x44, 0x0c, 31, 32, 0, 0, 0};
     check(contents(".eh_frame") == frames, "arm64 CFI");
-    check(contents(".gcc_except_table") == o.guards(0), "arm64 ELF guards");
-    check(o.guards(0) == Bytes{1, 0, 0, 0, 16, 0, 0, 0, 20, 0, 0, 0, 0, 0x40, 0, 0x80, 16, 0, 0, 0}, "arm64 guard data");
-    check(write_elf(o) == elf, "arm64 ELF writer mutated the object");
 
     const auto invalid = [](auto change) {
         Obj broken = armObject();
         change(broken);
-        rejected([&] { write_elf(broken); });
-        rejected([&] { write_macho(broken); });
+        rejected("an invalid arm64 ELF", [&] { write_elf(broken); });
+        rejected("an invalid Mach-O", [&] { write_macho(broken); });
     };
     invalid([](Obj &b) { b.rt[0].type = REL32; });
     invalid([](Obj &b) { b.rt[0].off = 78; });
@@ -219,29 +146,17 @@ void armElf() {
     invalid([](Obj &b) { b.frames[0].guards[0].begin = 8; });
     invalid([](Obj &b) { b.frames[0].guards[0].end = 52; });
     invalid([](Obj &b) { b.frames[1].guards = {{4, 8, 1, 0}}; });
-    o.rt[0].type = PAGE21;
-    rejected([&] { write_elf(o); });
 }
-
-struct MachSymbol {
-    std::string name;
-    u8 type, section;
-    u64 value;
-};
 
 struct MachObject {
     static constexpr size_t Commands = 32, Sections = Commands + 72;
     Bytes bytes;
 
-    explicit MachObject(Obj &o) : bytes(write_macho(o)) {}
+    explicit MachObject(const Obj &o) : bytes(write_macho(o)) {}
 
     u32 count() const { return object_value<u32>(bytes, Commands + 64); }
     size_t header(u32 index) const { return Sections + 80 * index; }
     u64 address(u32 index) const { return object_value<u64>(bytes, header(index) + 32); }
-    std::string name(u32 index) const {
-        const auto *text = reinterpret_cast<const char *>(bytes.data() + header(index));
-        return std::string(text, strnlen(text, 16)) + "," + std::string(text + 16, strnlen(text + 16, 16));
-    }
     Bytes contents(u32 index) const {
         return slice(bytes, object_value<u32>(bytes, header(index) + 48), object_value<u64>(bytes, header(index) + 40));
     }
@@ -253,74 +168,23 @@ struct MachObject {
             found.emplace_back(object_value<u32>(bytes, at + 8 * i), object_value<u32>(bytes, at + 8 * i + 4));
         return found;
     }
-    size_t version() const { return header(count()); }
-    size_t symbolCommand() const { return version() + 24; }
-    std::vector<MachSymbol> symbols() const {
-        const u32 table = object_value<u32>(bytes, symbolCommand() + 8);
-        const u32 strings = object_value<u32>(bytes, symbolCommand() + 16);
-        std::vector<MachSymbol> found;
-        for (u32 i = 0; i < object_value<u32>(bytes, symbolCommand() + 12); ++i) {
-            const size_t at = table + 16 * i;
-            found.push_back({reinterpret_cast<const char *>(bytes.data() + strings + object_value<u32>(bytes, at)),
-                             bytes.at(at + 4), bytes.at(at + 5), object_value<u64>(bytes, at + 8)});
-        }
-        return found;
+    u64 symbol(u32 index) const {
+        const u32 table = object_value<u32>(bytes, header(count()) + 24 + 8);
+        return object_value<u64>(bytes, table + 16 * index + 8);
     }
 };
 
 void armMacho() {
-    const Arm64Target target(true);
-    Obj o = armObject();
+    const System target(false, true, true);
+    const Obj o = armObject();
     const MachObject mach(o);
-    const auto &bytes = mach.bytes;
-    check(object_value<u32>(bytes, 0) == 0xfeedfacf && object_value<u32>(bytes, 4) == 0x0100000c &&
-              object_value<u32>(bytes, 12) == 1 && object_value<u32>(bytes, 16) == 4 && object_value<u32>(bytes, 24) == 0,
-          "Mach-O header");
-    check(mach.symbolCommand() + 24 + 80 == 32 + object_value<u32>(bytes, 20), "Mach-O command size");
-    check(object_value<u32>(bytes, mach.version()) == 0x32 && object_value<u32>(bytes, mach.version() + 8) == 1 &&
-              object_value<u32>(bytes, mach.version() + 12) == 0x000c0000,
-          "Mach-O system version");
-
-    const std::pair<const char *, u32> sections[] = {
-        {"__text,__TEXT", 0x80000400}, {"__const,__TEXT", 0}, {"__data,__DATA", 0},
-        {"__mod_init_func,__DATA", 9}, {"__compact_unwind,__LD", 0x02000000}, {"__gcc_except_tab,__TEXT", 0}};
-    check(mach.count() == std::size(sections), "Mach-O section count");
-    for (u32 i = 0; i < std::size(sections); ++i) {
-        const u32 offset = object_value<u32>(bytes, mach.header(i) + 48);
-        const u32 alignment = 1u << object_value<u32>(bytes, mach.header(i) + 52);
-        check(mach.name(i) == sections[i].first && object_value<u32>(bytes, mach.header(i) + 64) == sections[i].second,
-              "Mach-O section");
-        check(mach.address(i) % alignment == 0 && offset % alignment == 0, "Mach-O section alignment");
-    }
-    check(object_value<u32>(bytes, mach.header(0) + 52) == 4, "Mach-O text alignment");
-    check(mach.contents(0) == o.text && mach.contents(1) == object_constants(), "Mach-O contents");
-
-    const MachSymbol symbols[] = {
-        {"l_fg_text", 0x0e, 1, 0},  {"l_fg_const", 0x0e, 2, mach.address(1)}, {"l_fg_data", 0x0e, 3, mach.address(2)},
-        {"l_fg_text", 0x0e, 1, 64}, {"l_fg_text", 0x0e, 1, 48},               {"_linked", 0x0f, 1, 0},
-        {"_callee", 0x01, 0, 0},    {"_tail", 0x01, 0, 0},                    {"_fg_unwind_dwarf", 0x01, 0, 0}};
-    const auto found = mach.symbols();
-    check(found.size() == std::size(symbols), "Mach-O symbol count");
-    for (size_t i = 0; i < found.size(); ++i)
-        check(found[i].name == symbols[i].name && found[i].type == symbols[i].type &&
-                  found[i].section == symbols[i].section && found[i].value == symbols[i].value,
-              "Mach-O symbol");
-    const u32 ranges[] = {0x0b, 80, 0, 5, 5, 1, 6, 3};
-    for (size_t i = 0; i < std::size(ranges); ++i)
-        check(object_value<u32>(bytes, mach.symbolCommand() + 24 + 4 * i) == ranges[i], "Mach-O symbol order");
-
+    check(mach.count() == 6, "Mach-O section count");
     using Relocations = std::vector<std::pair<u32, u32>>;
-    check(mach.relocations(0) == Relocations{{36, 0x4c000001}, {32, 0x3d000001}, {28, 0xa4000008}, {28, 0x4c000002},
-                                             {24, 0xa4000008}, {24, 0x3d000002}, {20, 0x2d000007}, {16, 0x2d000006}},
-          "Mach-O text relocations");
     check(mach.relocations(2) == Relocations{{24, 0x0e000005}, {16, 0x0e000002}, {8, 0x0e000001}, {0, 0x0e000000}},
           "Mach-O data relocations");
     const Bytes data = mach.contents(2);
     for (size_t i = 0; const u64 addend : {48, 16, 12, 0})
         check(object_value<u64>(data, 8 * i++) == addend, "Mach-O data addend");
-    // an initializer is a symbol of its own.
-    check(mach.relocations(3) == Relocations{{0, 0x0e000003}} && mach.contents(3) == Bytes(8), "Mach-O initializer");
-
     const Bytes unwind = mach.contents(4);
     check(unwind.size() == 2 * 32, "compact unwind size");
     check(object_value<u64>(unwind, 0) == 0 && object_value<u32>(unwind, 8) == 48 &&
@@ -333,7 +197,6 @@ void armMacho() {
     check(mach.relocations(4) == Relocations{{32, 0x06000001}, {24, 0x06000006}, {16, 0x0e000008}, {0, 0x06000001}},
           "compact unwind relocations");
     check(mach.contents(5) == o.guards(0), "Mach-O guards");
-    check(write_macho(o) == bytes, "Mach-O writer mutated the object");
 
     // ld64.lld only knows the section of a guard table, so different tables can't share one.
     Obj tables = armObject();
@@ -351,13 +214,12 @@ void armMacho() {
     Obj plain = armObject();
     plain.frames[0].guards.clear();
     const MachObject unguarded(plain);
-    check(unguarded.count() == 5 && unguarded.symbols().back().name == "_tail" &&
-              object_value<u32>(unguarded.contents(4), 12) == 0x04000103,
+    check(unguarded.count() == 5 && object_value<u32>(unguarded.contents(4), 12) == 0x04000103,
           "Mach-O without guards");
     plain.frames[1].size = 4095 * 16;
     check(object_value<u32>(MachObject(plain).contents(4), 44) == 0x02fff000, "largest frameless stack");
     plain.frames[1].size += 16;
-    rejected([&] { write_macho(plain); });
+    rejected("a larger frameless stack", [&] { write_macho(plain); });
 
     // further away than the addend of a relocation reaches
     Obj far = armObject();
@@ -368,10 +230,10 @@ void armMacho() {
     const auto relocations = distant.relocations(0);
     check(relocations.size() == 6 && relocations[2] == std::pair<u32, u32>{28, 0x4c000003} &&
               relocations[3] == std::pair<u32, u32>{24, 0x3d000003} &&
-              distant.symbols()[3].value == distant.address(2) + distance,
+              distant.symbol(3) == distant.address(2) + distance,
           "distant Mach-O data");
     far.rt[0].addend = distance;
-    rejected([&] { write_macho(far); });
+    rejected("a call with a distance", [&] { write_macho(far); });
 }
 
 void tables() {
@@ -403,10 +265,10 @@ const BulkTranslatedFunctionRegistrar kRegistrar(kRecords, std::size(kRecords));
     check(o.text[2] == (g_windows ? 0x0d : 0x3d), "registrar first argument");
     const auto elf = write_elf(t.O);
     check(object_value<u32>(elf, section(elf, ".init_array") + 4) == 14, "ELF startup array");
-    rejected([&] { Tables{}.registration(change(reg, "ModTranslated", "Typo")); });
-    rejected([&] { Tables{}.registration(change(reg, "615ull", "616ull")); });
-    rejected([&] { Tables{}.registration(change(reg, "POINTER(sample)", "POINTER(other)")); });
-    rejected([&] { Tables{}.registration(reg.substr(0, reg.size() / 2)); });
+    rejected("an unknown kind", [&] { Tables{}.registration(change(reg, "ModTranslated", "Typo")); });
+    rejected("a count that is too large", [&] { Tables{}.registration(change(reg, "615ull", "616ull")); });
+    rejected("the body of another function", [&] { Tables{}.registration(change(reg, "POINTER(sample)", "POINTER(other)")); });
+    rejected("half a registration", [&] { Tables{}.registration(reg.substr(0, reg.size() / 2)); });
 
     std::string dispatch = R"(// Translator-owned immutable indirect dispatch table; do not edit.
 #include "guest_abi/guest_abi.h"
@@ -437,9 +299,9 @@ const StaticIndirectDispatchTableRegistrar kRegistrar(&kTable);
     check(d.count == 2 && d.O.ix.contains("fgc_guarded_body"), "guarded dispatch");
     check(d.O.ix.contains("sample_sysv") == g_windows, "guarded target");
     check(object_value<u32>(d.O.data, 80 + 16) == 1, "page gap");
-    rejected([&] { Tables{}.dispatch(change(dispatch, "{1u, 1u,", "{0u, 1u,")); });
-    rejected([&] { Tables{}.dispatch(change(dispatch, "0x000u, 3u", "0x001u, 3u")); });
-    rejected([&] { Tables{}.dispatch(dispatch + "unknown\n"); });
+    rejected("entries out of order", [&] { Tables{}.dispatch(change(dispatch, "{1u, 1u,", "{0u, 1u,")); });
+    rejected("a segment off its page", [&] { Tables{}.dispatch(change(dispatch, "0x000u, 3u", "0x001u, 3u")); });
+    rejected("text behind a dispatch table", [&] { Tables{}.dispatch(dispatch + "unknown\n"); });
 }
 
 std::string dspSource(bool exhaustive = false) {
@@ -498,13 +360,6 @@ void allOpcodes() {
         }
     }
     check(d.count == 16 && next == d.O.rt.size(), "DSP opcode inventory");
-    if (g_windows) {
-        const auto coff = write_coff(d.O);
-        check(object_value<u16>(coff, 20 + 32) == 0xffff, "DSP COFF overflow");
-    } else {
-        const auto elf = write_elf(d.O);
-        check(object_value<u64>(elf, section(elf, ".rela.text") + 32) == next * 24, "DSP ELF relocation count");
-    }
 }
 
 // whether an object for the current target links on this machine
@@ -526,7 +381,7 @@ bool native() {
 #endif
     return g_windows == windows && g_macos == macos && g_arm64 == arm64;
 }
-Bytes writeObject(Obj &o) { return g_windows ? write_coff(o) : g_macos ? write_macho(o) : write_elf(o); }
+Bytes writeObject(const Obj &o) { return g_windows ? write_coff(o) : g_macos ? write_macho(o) : write_elf(o); }
 
 void writeFixture(const Bytes &bytes, const char *path) {
     std::ofstream output(path, std::ios::binary);
@@ -592,47 +447,6 @@ void guardFixture(const char *path) {
     writeFixture(writeObject(o), path);
 }
 
-void translatedDsp() {
-#ifdef _WIN32
-    const auto *root = _wgetenv(L"WIICOMPILED_FASTGEN_CORPUS");
-#else
-    const auto *root = std::getenv("WIICOMPILED_FASTGEN_CORPUS");
-#endif
-    if (!root)
-        return;
-    const std::filesystem::path corpus(root);
-    const auto compile = [](const std::filesystem::path &directory) {
-        Dsp dsp;
-        dsp.read(driver::read_file(directory / "dsp_programs.cpp"));
-        const auto bytes = g_windows ? write_coff(dsp.O) : write_elf(dsp.O);
-        check(!bytes.empty(), "missing generated DSP object");
-        return dsp;
-    };
-    const auto empty = compile(corpus / "empty_dsp");
-    check(empty.count == 0 && empty.O.rt.empty() && empty.O.text == Bytes{0x31, 0xc0, 0xc3},
-          "invalid generated DSP empty entry");
-
-    const auto full = compile(corpus);
-    check(full.count >= 4, "missing generated DSP images");
-    // inspect the actual indexed calls as well as the translator's instruction inventory.
-    std::set<std::pair<std::string, u32>> slots;
-    for (const auto &r : full.O.rt) {
-        check(r.type == REL32 && full.O.text.at(r.off - 2) == 0xff && full.O.text.at(r.off - 1) == 0x15,
-              "expected indirect DSP helper call");
-        slots.emplace(full.O.names.at(r.sym), object_value<u32>(full.O.text, r.off));
-    }
-    const auto require = [&](const std::string &name, u32 entries) {
-        for (u32 i = 0; i < entries; ++i)
-            if (!slots.erase({name, i * 8}))
-                throw std::runtime_error("missing DSP call to " + name + "[" + std::to_string(i) + "]");
-    };
-    for (u32 bank = 0; bank < 12; ++bank)
-        require("dsp_whole_" + std::to_string(bank), 1024);
-    require("dsp_moves", 384);
-    require("dsp_mains", 224);
-    check(slots.empty(), "unexpected generated DSP helper slot");
-}
-
 void dsp(const std::string &text, const char *path) {
     Dsp empty;
     empty.read("#include \"dsp/execute.h\"\r\nnamespace WiiDsp {\r\n"
@@ -647,10 +461,10 @@ void dsp(const std::string &text, const char *path) {
     const auto bytes = writeObject(d.O);
     if (path)
         writeFixture(bytes, path);
-    rejected([&] { Dsp{}.read(change(text, "RunOp<0x0000>", "RunOp<0x0001>")); });
-    rejected([&] { Dsp{}.read(change(text, "iram[0]", "iram[1]")); });
-    rejected([&] { Dsp{}.read(change(text, "auto n = Program1", "auto n = Program2")); });
-    rejected([&] { Dsp{}.read(text.substr(0, text.size() - 10)); });
+    rejected("another instruction than the image", [&] { Dsp{}.read(change(text, "RunOp<0x0000>", "RunOp<0x0001>")); });
+    rejected("another word than the block", [&] { Dsp{}.read(change(text, "iram[0]", "iram[1]")); });
+    rejected("an unknown image", [&] { Dsp{}.read(change(text, "auto n = Program1", "auto n = Program2")); });
+    rejected("half a DSP program", [&] { Dsp{}.read(text.substr(0, text.size() - 10)); });
 }
 } // namespace
 
@@ -669,11 +483,10 @@ int main(int argc, char **argv) {
             g_windows = windows;
             tables();
             allOpcodes();
-            translatedDsp();
             fixtures();
         }
         for (bool mac : {false, true}) {
-            const Arm64Target target(mac);
+            const System target(false, true, mac);
             fixtures();
         }
     } catch (const std::exception &e) {

@@ -1,8 +1,9 @@
 #include "isa/big_endian.h"
-#include "memory_slow_test_support.h"
+#include "guest_memory_stubs.h"
 #include "rel_modules.h"
 #include "recomp_mod_loader.h"
 #include "translated_code.h"
+#include "test_check.h"
 
 #include <algorithm>
 #include <array>
@@ -183,18 +184,14 @@ uint8_t* Host(uint32_t address, size_t length) {
     throw std::runtime_error("test touched unmapped memory");
 }
 
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
-
 template <typename Action>
-void RequireThrows(Action action, const char* message) {
+void RequireThrows(Action action, const char* message, int line = __builtin_LINE()) {
     try {
         action();
     } catch (const std::runtime_error&) {
         return;
     }
-    throw std::runtime_error(message);
+    Require(false, message, __FILE__, line);
 }
 
 // what the game reads from the disc: the same header, but sections nobody relocated
@@ -275,7 +272,7 @@ void TestCodeCoverage() {
         Require(hits == (start == 0x81A01004u ? 1 : 3), "wrong alias count");
         index.Remove(code);
         index.Intersections(start, size, [](const auto&, uint32_t, size_t, size_t) {
-            throw std::runtime_error("unloaded code was still indexed");
+            Require(false, "unloaded code was still indexed");
         });
         std::vector<int> seen(size);
         for (uint32_t slice = 0; slice < TranslatedCode::kSlices; ++slice) {
@@ -649,10 +646,6 @@ bool Memory::Contains(uint32_t address, size_t length) {
         if (address >= start && address - start + length <= bytes.size()) return true;
     return false;
 }
-uint8_t MemoryInline::Read8Slow(uint32_t address) { return *Host(address, 1); }
-uint32_t MemoryInline::Read32Slow(uint32_t address) { return BigEndian::Read32(Host(address, 4)); }
-void MemoryInline::Write8Slow(uint32_t address, uint8_t value) { *Host(address, 1) = value; }
-void MemoryInline::Write32Slow(uint32_t address, uint32_t value) { BigEndian::Write32(Host(address, 4), value); }
 
 int main() {
     g_memory[0x80003000u].resize(0x1000);

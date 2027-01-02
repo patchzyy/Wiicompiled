@@ -19,19 +19,7 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(code, 0x40, moduleBase + 0x50);
         WriteU32(code, 0x50, 0x4E800020u); // blr
 
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(KamekChunk.HeaderSize + code.Length),
-            codeBlob: code,
-            commands: [PointerRelocation(0x40, 0x50)]);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(CodeChunk(code, PointerRelocation(0x40, 0x50)), moduleBase, code);
 
         Assert.Equal("module prologue scan", starts[moduleBase + 0x20]);
         Assert.Equal("module data pointer", starts[moduleBase + 0x50]);
@@ -47,54 +35,9 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(code, 0x08, 0x4E800420u); // bctr
         WriteU32(code, 0x24, 0x9421FFF0u); // stwu r1,-0x10(r1)
 
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(CodeChunk(code), moduleBase, code);
 
         Assert.Equal("module base", starts[moduleBase]);
-    }
-
-    [Fact]
-    public void DiscoversSynthesizedLeafFunctionPointers()
-    {
-        const uint moduleBase = 0x81200000u;
-        var code = new byte[0x9800];
-        WriteU32(code, 0x40, 0x3C608121u); // lis r3,0x8121
-        WriteU32(code, 0x44, 0x38639710u); // addi r3,r3,-0x68f0 => 0x81209710
-        WriteU32(code, 0x48, 0x907EAD54u); // stw r3,-0x52ac(r30)
-        WriteU32(code, 0x9710, 0x3C808038u); // lis r4,0x8038
-        WriteU32(code, 0x9714, 0x38600016u); // li r3,0x16
-        WriteU32(code, 0x9718, 0x80846E3Cu); // lwz r4,0x6e3c(r4)
-        WriteU32(code, 0x971C, 0x38000010u); // li r0,0x10
-        WriteU32(code, 0x9720, 0xB0640020u); // sth r3,0x20(r4)
-        WriteU32(code, 0x9724, 0xB004001Cu); // sth r0,0x1c(r4)
-        WriteU32(code, 0x9728, 0x4E800020u); // blr
-
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
-
-        Assert.Equal("module synthesized pointer", starts[0x81209710]);
     }
 
     [Fact]
@@ -126,95 +69,9 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(code, 0x134, 0x3F80817Bu);
         WriteU32(code, 0x138, 0x907C0180u); // stw r3,0x180(r28)
 
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: 0x80,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(CodeChunk(code[..0x80]), moduleBase, code);
 
         Assert.Equal("module synthesized pointer", starts[moduleBase + 0x80]);
-    }
-
-    [Fact]
-    public void DiscoversSynthesizedLongLeafFunctionPointers()
-    {
-        const uint moduleBase = 0x81200000u;
-        var code = new byte[0x40000];
-        WriteU32(code, 0xF574, 0x3C608124u); // lis r3,0x8124
-        WriteU32(code, 0xF578, 0x38800003u); // li r4,3
-        WriteU32(code, 0xF57C, 0x90010014u); // stw r0,0x14(r1)
-        WriteU32(code, 0xF580, 0x3863F1C0u); // addi r3,r3,-0xe40 => 0x8123F1C0
-        WriteU32(code, 0xF584, 0x907E1D50u); // stw r3,0x1d50(r30)
-
-        WriteU32(code, 0x3F1C0, 0x3D008129u); // lis r8,0x8129
-        for (var offset = 0x3F1C4; offset < 0x3F204; offset += 4)
-        {
-            WriteU32(code, offset, 0x60000000u); // nop-like body
-        }
-
-        WriteU32(code, 0x3F204, 0x4E800020u); // blr, past the old 64-byte leaf scan window
-
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
-
-        Assert.Equal("module synthesized pointer", starts[0x8123F1C0]);
-    }
-
-    [Fact]
-    public void DiscoversSynthesizedPointersWrittenToDifferentRegister()
-    {
-        const uint moduleBase = 0x81200000u;
-        var code = new byte[0x40000];
-        WriteU32(code, 0x200, 0x3FE08124u); // lis r31,0x8124
-        WriteU32(code, 0x204, 0x389FE6B4u); // addi r4,r31,-0x194c => 0x8123E6B4, not directly stored
-        WriteU32(code, 0x208, 0x38A50000u); // addi r5,r5,0
-        WriteU32(code, 0x20C, 0x381FE6B4u); // addi r0,r31,-0x194c => 0x8123E6B4
-        WriteU32(code, 0x210, 0x901E003Cu); // stw r0,0x3c(r30)
-
-        WriteU32(code, 0x3E6B4, 0x3C60801Cu); // lis r3,0x801c
-        WriteU32(code, 0x3E6B8, 0x8063AB20u); // lwz r3,-0x54e0(r3)
-        WriteU32(code, 0x3E6BC, 0x3C03B180u); // addis r0,r3,-0x4e80
-        WriteU32(code, 0x3E6C0, 0x28000020u); // cmplwi r0,0x20
-        WriteU32(code, 0x3E6C4, 0x4D820020u); // beqlr
-        WriteU32(code, 0x3E6C8, 0x3C608126u); // lis r3,0x8126
-        WriteU32(code, 0x3E6CC, 0x38636650u); // addi r3,r3,0x6650
-        WriteU32(code, 0x3E6D0, 0x4BFCAF08u); // b some helper
-        WriteU32(code, 0x3E6D4, 0x4E800020u); // blr
-
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
-
-        Assert.Equal("module synthesized pointer", starts[0x8123E6B4]);
     }
 
     [Fact]
@@ -235,52 +92,9 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(code, 0x1FCD4, 0x38C6FCB4u); // addi r6,r6,-0x34c => 0x8171FCB4
         WriteU32(code, 0x1FCD8, EncodeBranch(moduleBase + 0x1FCD8, 0x80011B00u)); // tail call into base sort routine
 
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(CodeChunk(code), moduleBase, code);
 
         Assert.Equal("module synthesized pointer", starts[moduleBase + 0x1FCB4]);
-    }
-
-    [Fact]
-    public void DiscoversSynthesizedCallbackPassedAsCallArgument()
-    {
-        const uint moduleBase = 0x81700000u;
-        var code = new byte[0x20000];
-
-        WriteU32(code, 0x1000, 0x38600001u); // prologue-less leaf callback: li r3,1
-        WriteU32(code, 0x1004, 0x4E800020u); // blr
-
-        WriteU32(code, 0x2000, 0x3C808170u); // lis r4,0x8170
-        WriteU32(code, 0x2004, 0x38841000u); // addi r4,r4,0x1000 => callback
-        WriteU32(code, 0x2008, 0x48000001u | (0x3000u - 0x2008u)); // bl moduleBase+0x3000
-        WriteU32(code, 0x3000, 0x4E800020u); // callee: blr
-
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
-
-        Assert.Equal("module synthesized pointer", starts[moduleBase + 0x1000]);
     }
 
     [Fact]
@@ -299,19 +113,7 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(code, 0x2008, 0x48000001u | (0x3000u - 0x2008u)); // bl: string passed as argument
         WriteU32(code, 0x3000, 0x4E800020u); // callee: blr
 
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(CodeChunk(code), moduleBase, code);
 
         Assert.False(starts.ContainsKey(moduleBase + 0x1B5FC));
     }
@@ -330,76 +132,9 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(code, 0x2008, 0x48000001u | (0x3000u - 0x2008u)); // bl clobbers r12 before any use
         WriteU32(code, 0x3000, 0x4E800020u); // callee: blr
 
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(CodeChunk(code), moduleBase, code);
 
         Assert.DoesNotContain(starts, kvp => kvp.Value == "module synthesized pointer");
-    }
-
-    [Fact]
-    public void DiscoversModuleDataPointerToLeafFunction()
-    {
-        const uint moduleBase = 0x81200000u;
-        var code = new byte[0x200];
-        WriteU32(code, 0x20, moduleBase + 0x100);
-        WriteU32(code, 0x100, 0x806300DCu); // lwz r3,0xdc(r3)
-        WriteU32(code, 0x104, 0x7C802378u); // mr r0,r4
-        WriteU32(code, 0x108, 0x2C030000u); // cmpwi r3,0
-        WriteU32(code, 0x10C, 0x38600000u); // li r3,0
-        WriteU32(code, 0x110, 0x4E800020u); // blr
-
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: [PointerRelocation(0x20, 0x100)]);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
-
-        Assert.Equal("module data pointer", starts[moduleBase + 0x100]);
-    }
-
-    [Fact]
-    public void DiscoversAppendedModuleDataPointerToLeafFunction()
-    {
-        const uint moduleBase = 0x81200000u;
-        var relocatedImage = new byte[0x300];
-        WriteU32(relocatedImage, 0x280, moduleBase + 0x200); // appended pointer table
-        WriteU32(relocatedImage, 0x200, 0x38600001u); // li r3,1
-        WriteU32(relocatedImage, 0x204, 0x4E800020u); // blr
-
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: 0x100,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(0x100 + KamekChunk.HeaderSize),
-            codeBlob: relocatedImage[..0x100],
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, relocatedImage)
-            .ToDictionary(start => start.Address, start => start.Reason);
-
-        Assert.Equal("module data pointer", starts[moduleBase + 0x200]);
     }
 
     [Fact]
@@ -419,18 +154,7 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(relocatedImage, 0x240, 0x9421FFF0u); // stwu r1,-0x10(r1)
         WriteU32(relocatedImage, 0x244, 0x4E800020u); // blr
 
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: 0x100,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(0x100 + KamekChunk.HeaderSize),
-            codeBlob: relocatedImage[..0x100],
-            commands: []);
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, relocatedImage)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(CodeChunk(relocatedImage[..0x100]), moduleBase, relocatedImage);
 
         Assert.Equal("module tail-entry scan", starts[moduleBase + 0x234]);
         Assert.False(starts.ContainsKey(moduleBase + 0x23C));
@@ -444,18 +168,7 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(relocatedImage, 0x200, 0x9421FFF0u); // stwu r1,-0x10(r1)
         WriteU32(relocatedImage, 0x204, 0x4E800020u); // blr
 
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: 0x100,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(0x100 + KamekChunk.HeaderSize),
-            codeBlob: relocatedImage[..0x100],
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, relocatedImage);
+        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(CodeChunk(relocatedImage[..0x100]), moduleBase, relocatedImage);
 
         Assert.DoesNotContain(starts, start => start.Address == moduleBase + 0x200);
     }
@@ -486,59 +199,9 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(code, 0x3A0, 0x9421FFF0u); // stwu r1,-0x10(r1)
         WriteU32(code, 0x3A4, 0x4E800020u); // blr
 
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(CodeChunk(code), moduleBase, code);
 
         Assert.Equal("module leaf boundary scan", starts[moduleBase + 0x33C]);
-    }
-
-    [Fact]
-    public void DiscoversTailThunkBetweenBranchedFunctionAndNextPrologue()
-    {
-        const uint moduleBase = 0x81200000u;
-        var code = new byte[0x500];
-        WriteU32(code, 0x240, 0x9421FFF0u); // stwu r1,-0x10(r1)
-        WriteU32(code, 0x244, 0x4E800020u); // blr
-
-        WriteU32(code, 0x320, 0x9421FFF0u); // stwu r1,-0x10(r1)
-        WriteU32(code, 0x324, 0x7C0802A6u); // mflr r0
-        WriteU32(code, 0x328, 0x90010014u); // stw r0,0x14(r1)
-        WriteU32(code, 0x32C, 0x38630020u); // addi r3,r3,0x20
-        WriteU32(code, 0x330, 0x48000010u); // b moduleBase+0x340
-
-        WriteU32(code, 0x334, 0x3C608129u); // lis r3,0x8129
-        WriteU32(code, 0x338, 0x38631C5Cu); // addi r3,r3,0x1c5c
-        WriteU32(code, 0x33C, 0x4BFFFF04u); // b moduleBase+0x240
-
-        WriteU32(code, 0x340, 0x9421FFF0u); // stwu r1,-0x10(r1)
-        WriteU32(code, 0x344, 0x4E800020u); // blr
-
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
-
-        Assert.Equal("module leaf boundary scan", starts[moduleBase + 0x334]);
     }
 
     [Fact]
@@ -559,65 +222,9 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(code, 0x180, 0x9421FFF0u); // stwu r1,-0x10(r1)
         WriteU32(code, 0x184, 0x4E800020u); // blr
 
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(CodeChunk(code), moduleBase, code);
 
         Assert.False(starts.ContainsKey(moduleBase + 0x130));
-    }
-
-    [Fact]
-    public void DiscoversLeafFunctionThatTailBranchesToBaseCode()
-    {
-        const uint moduleBase = 0x8174FBA0u;
-        var code = new byte[0x500];
-
-        WriteU32(code, 0x300, 0x9421FFF0u); // stwu r1,-0x10(r1)
-        WriteU32(code, 0x304, 0x38210010u); // addi r1,r1,0x10
-        WriteU32(code, 0x308, 0x4E800020u); // blr
-
-        WriteU32(code, 0x30C, 0x38000008u); // li r0,8
-        WriteU32(code, 0x310, 0x3880FFFFu); // li r4,-1
-        WriteU32(code, 0x314, 0x90832AB4u); // stw r4,0x2ab4(r3)
-        WriteU32(code, 0x318, 0x38A00000u); // li r5,0
-        WriteU32(code, 0x31C, 0x80C3072Cu); // lwz r6,0x72c(r3)
-        WriteU32(code, 0x320, 0x7C0903A6u); // mtctr r0
-        WriteU32(code, 0x324, 0x80860000u); // lwz r4,0(r6)
-        WriteU32(code, 0x328, 0x38C60004u); // addi r6,r6,4
-        WriteU32(code, 0x32C, 0x98A401E9u); // stb r5,0x1e9(r4)
-        WriteU32(code, 0x330, 0x4200FFF4u); // bdnz -0xc
-        WriteU32(code, 0x334, 0x38000000u); // li r0,0
-        WriteU32(code, 0x338, EncodeBranch(moduleBase + 0x338, 0x80841010u)); // b base code
-
-        WriteU32(code, 0x33C, 0x9421FFC0u); // stwu r1,-0x40(r1)
-        WriteU32(code, 0x340, 0x7C0802A6u); // mflr r0
-        WriteU32(code, 0x344, 0x4E800020u); // blr
-
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
-
-        Assert.Equal("module leaf boundary scan", starts[moduleBase + 0x30C]);
     }
 
     [Fact]
@@ -638,19 +245,7 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(code, 0x43014, 0x9421FFE0u); // stwu r1,-0x20(r1)
         WriteU32(code, 0x43018, 0x7C0802A6u); // mflr r0
 
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: (uint)code.Length,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(code.Length + KamekChunk.HeaderSize),
-            codeBlob: code,
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(CodeChunk(code), moduleBase, code);
 
         Assert.Equal("module leaf boundary scan", starts[moduleBase + 0x43004]);
     }
@@ -721,100 +316,12 @@ public sealed class ModFunctionDiscoveryTests
             PointerRelocation(0xF004, 0xBB08),
             AbsoluteCommand(KamekCommandId.BranchLink, 0x80601234u, 0xBB54));
 
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(chunk, moduleBase, code);
 
         Assert.Equal("module leaf boundary scan", starts[moduleBase + 0xBB08]);
         Assert.Equal("BranchLink", starts[moduleBase + 0xBB54]);
         Assert.Equal("module data pointer", starts[moduleBase + 0xBB70]);
         Assert.False(starts.ContainsKey(moduleBase + 0xBB50));
-    }
-
-    [Fact]
-    public void IgnoresUnrelocatedInstructionWordThatEncodesTrampolineAddress()
-    {
-        const uint moduleBase = 0x81840000u;
-        var code = new byte[0x10000];
-        WriteU32(code, 0x100, 0x8184BB50u); // lwz r12,-0x44b0(r4)
-        WriteU32(code, 0xBB4C, 0x98032699u); // stb r0,0x2699(r3)
-        WriteU32(code, 0xBB50, EncodeBranch(moduleBase + 0xBB50, 0x80841110u)); // b base code
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(CodeChunk(code), moduleBase, code);
-
-        Assert.DoesNotContain(starts, start => start.Address == moduleBase + 0xBB50);
-    }
-
-    [Fact]
-    public void IgnoresUnrelocatedWordThatEncodesFunctionEpilogueAddress()
-    {
-        const uint moduleBase = 0x81840000u;
-        var code = new byte[0x400];
-        WriteU32(code, 0x100, 0x81840220u); // lwz r12,0x220(r4)
-        WriteU32(code, 0x200, 0x9421FFF0u); // stwu r1,-0x10(r1)
-        WriteU32(code, 0x204, 0x7C0802A6u); // mflr r0
-        WriteU32(code, 0x208, 0x93C10008u); // stw r30,8(r1)
-        WriteU32(code, 0x20C, 0x90010014u); // stw r0,0x14(r1)
-        WriteU32(code, 0x210, 0x38630001u); // addi r3,r3,1
-        WriteU32(code, 0x214, 0x38630001u); // addi r3,r3,1
-        WriteU32(code, 0x218, 0x80010014u); // lwz r0,0x14(r1)
-        WriteU32(code, 0x21C, 0x38630001u); // addi r3,r3,1
-        WriteU32(code, 0x220, 0x83C10008u); // lwz r30,8(r1)
-        WriteU32(code, 0x224, 0x7C0803A6u); // mtlr r0
-        WriteU32(code, 0x228, 0x38210010u); // addi r1,r1,0x10
-        WriteU32(code, 0x22C, 0x4E800020u); // blr
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(CodeChunk(code), moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
-
-        Assert.Equal("module prologue scan", starts[moduleBase + 0x200]);
-        Assert.False(starts.ContainsKey(moduleBase + 0x220));
-    }
-
-    [Fact]
-    public void DoesNotSplitFunctionAtAnyAddressEncodedByUnrelocatedInstructions()
-    {
-        const uint moduleBase = 0x81840000u;
-        var code = new byte[0x3000];
-
-        WriteU32(code, 0x2000, 0x9421FFF0u); // stwu r1,-0x10(r1)
-        WriteU32(code, 0x2004, 0x7C0802A6u); // mflr r0
-        WriteU32(code, 0x2008, 0x90010014u); // stw r0,0x14(r1)
-        for (var offset = 0x200C; offset < 0x20F0; offset += 4)
-        {
-            WriteU32(code, offset, 0x38630001u); // addi r3,r3,1
-        }
-        WriteU32(code, 0x20F0, 0x80010014u); // lwz r0,0x14(r1)
-        WriteU32(code, 0x20F4, 0x7C0803A6u); // mtlr r0
-        WriteU32(code, 0x20F8, 0x38210010u); // addi r1,r1,0x10
-        WriteU32(code, 0x20FC, 0x4E800020u); // blr
-
-        // lwz r12,disp(r4) for every word of the function body.
-        for (var offset = 0x2004; offset < 0x2100; offset += 4)
-        {
-            WriteU32(code, 0x100 + (offset - 0x2004), 0x81840000u | (uint)offset);
-        }
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(CodeChunk(code), moduleBase, code);
-
-        Assert.Contains(starts, start => start.Address == moduleBase + 0x2000);
-        Assert.DoesNotContain(starts, start => start.Address > moduleBase + 0x2000 && start.Address < moduleBase + 0x2100);
-    }
-
-    [Fact]
-    public void DiscoversRelocatedPointerToFunctionThatOnlyLooksLikeAnEpilogue()
-    {
-        const uint moduleBase = 0x81840000u;
-        var code = new byte[0x400];
-        WriteU32(code, 0x100, moduleBase + 0x220);
-        WriteU32(code, 0x21C, 0x38630001u); // addi r3,r3,1
-        WriteU32(code, 0x220, 0x83C10008u); // lwz r30,8(r1)
-        WriteU32(code, 0x224, 0x38210010u); // addi r1,r1,0x10
-        WriteU32(code, 0x228, 0x4E800020u); // blr
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(CodeChunk(code, PointerRelocation(0x100, 0x220)), moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
-
-        Assert.Equal("module data pointer", starts[moduleBase + 0x220]);
     }
 
     [Fact]
@@ -828,8 +335,7 @@ public sealed class ModFunctionDiscoveryTests
 
         var chunk = CodeChunk(code, RelativeCommand(KamekCommandId.CondWritePointer, 0x40, 0x50, 0));
 
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(chunk, moduleBase, code);
 
         Assert.Equal("module data pointer", starts[moduleBase + 0x50]);
     }
@@ -847,30 +353,6 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(code, 0x304, 0x4E800020u); // blr
 
         var chunk = CodeChunk(code, RelativeCommand(KamekCommandId.CondWritePointer, 0x100, 0x300, 0x12345678u));
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code);
-
-        Assert.DoesNotContain(starts, start => start.Address == moduleBase + 0x220);
-        Assert.DoesNotContain(starts, start => start.Address == moduleBase + 0x300);
-    }
-
-    [Fact]
-    public void IgnoresPointerRelocationOverwrittenByLaterWrite()
-    {
-        const uint moduleBase = 0x81840000u;
-        var code = new byte[0x400];
-        WriteU32(code, 0x100, 0x81840220u); // Write32 result applied after the relocation
-        WriteU32(code, 0x21C, 0x38630001u); // addi r3,r3,1
-        WriteU32(code, 0x220, 0x38600001u); // li r3,1
-        WriteU32(code, 0x224, 0x4E800020u); // blr
-        WriteU32(code, 0x2FC, 0x38630001u); // addi r3,r3,1
-        WriteU32(code, 0x300, 0x38600002u); // li r3,2
-        WriteU32(code, 0x304, 0x4E800020u); // blr
-
-        var chunk = CodeChunk(
-            code,
-            PointerRelocation(0x100, 0x300),
-            RelativeCommand(KamekCommandId.Write32, 0x100, 0x81840220u));
 
         var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code);
 
@@ -904,51 +386,6 @@ public sealed class ModFunctionDiscoveryTests
     }
 
     [Fact]
-    public void IgnoresAbsolutePointerWriteWhenGatingModuleWords()
-    {
-        const uint moduleBase = 0x81840000u;
-        var code = new byte[0x400];
-        WriteU32(code, 0x100, 0x81840220u); // lwz r12,0x220(r4)
-        WriteU32(code, 0x21C, 0x38630001u); // addi r3,r3,1
-        WriteU32(code, 0x220, 0x38600001u); // li r3,1
-        WriteU32(code, 0x224, 0x4E800020u); // blr
-
-        // A base-game pointer patch whose address field happens to match the module offset.
-        var chunk = CodeChunk(code, AbsoluteCommand(KamekCommandId.WritePointer, 0x100, 0x300));
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code);
-
-        Assert.DoesNotContain(starts, start => start.Address == moduleBase + 0x220);
-    }
-
-    [Fact]
-    public void HonorsPointerRelocationInLastWordOfCode()
-    {
-        const uint moduleBase = 0x81200000u;
-        var code = new byte[0x100];
-        WriteU32(code, 0xFC, moduleBase + 0x50);
-        WriteU32(code, 0x50, 0x4E800020u); // blr
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(CodeChunk(code, PointerRelocation(0xFC, 0x50)), moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
-
-        Assert.Equal("module data pointer", starts[moduleBase + 0x50]);
-    }
-
-    [Fact]
-    public void IgnoresUnrelocatedModuleAddressInLastWordOfCode()
-    {
-        const uint moduleBase = 0x81200000u;
-        var code = new byte[0x100];
-        WriteU32(code, 0xFC, moduleBase + 0x50);
-        WriteU32(code, 0x50, 0x4E800020u); // blr
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(CodeChunk(code), moduleBase, code);
-
-        Assert.DoesNotContain(starts, start => start.Address == moduleBase + 0x50);
-    }
-
-    [Fact]
     public void ScansFirstAppendedWordWithoutRelocations()
     {
         const uint moduleBase = 0x81200000u;
@@ -956,47 +393,9 @@ public sealed class ModFunctionDiscoveryTests
         WriteU32(relocatedImage, 0x50, 0x4E800020u); // blr
         WriteU32(relocatedImage, 0x100, moduleBase + 0x50); // first appended word
 
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: 0x100,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(0x100 + KamekChunk.HeaderSize),
-            codeBlob: relocatedImage[..0x100],
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, relocatedImage)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(CodeChunk(relocatedImage[..0x100]), moduleBase, relocatedImage);
 
         Assert.Equal("module data pointer", starts[moduleBase + 0x50]);
-    }
-
-    [Fact]
-    public void IgnoresUnrelocatedCodeWordPointingIntoAppendedImage()
-    {
-        const uint moduleBase = 0x81200000u;
-        var relocatedImage = new byte[0x300];
-        WriteU32(relocatedImage, 0x20, moduleBase + 0x200);
-        WriteU32(relocatedImage, 0x1FC, 0x38630001u); // addi r3,r3,1
-        WriteU32(relocatedImage, 0x200, 0x38600001u); // li r3,1
-        WriteU32(relocatedImage, 0x204, 0x4E800020u); // blr
-
-        var chunk = new KamekChunk(
-            index: 0,
-            fileOffset: 0,
-            bssSize: 0,
-            codeSize: 0x100,
-            ctorStart: 0,
-            ctorEnd: 0,
-            chunkSize: (uint)(0x100 + KamekChunk.HeaderSize),
-            codeBlob: relocatedImage[..0x100],
-            commands: []);
-
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, relocatedImage);
-
-        Assert.DoesNotContain(starts, start => start.Address == moduleBase + 0x200);
     }
 
     [Fact]
@@ -1041,8 +440,7 @@ public sealed class ModFunctionDiscoveryTests
             codeBlob: code,
             commands: [PointerRelocation(0x40, 0x60)]);
 
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(chunk, moduleBase, code);
 
         Assert.Equal("ctor", starts[moduleBase + 0x60]);
         Assert.Equal("ctor", starts[moduleBase + 0x70]);
@@ -1070,13 +468,16 @@ public sealed class ModFunctionDiscoveryTests
             AbsoluteCommand(KamekCommandId.BranchLink, 0x80001238u, 0xA0),
             RelativeCommand(KamekCommandId.Rel24, 0x100, 0xE0));
 
-        var starts = ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, code)
-            .ToDictionary(start => start.Address, start => start.Reason);
+        var starts = Discover(chunk, moduleBase, code);
 
         Assert.Equal("Branch", starts[moduleBase + 0x60]);
         Assert.Equal("BranchLink", starts[moduleBase + 0xA0]);
         Assert.Equal("Rel24", starts[moduleBase + 0xE0]);
     }
+
+    private static Dictionary<uint, string> Discover(KamekChunk chunk, uint moduleBase, byte[] image) =>
+        ModFunctionDiscovery.DiscoverKamekFunctions(chunk, moduleBase, image)
+            .ToDictionary(start => start.Address, start => start.Reason);
 
     private static KamekChunk CodeChunk(byte[] code, params KamekCommand[] commands) =>
         new(

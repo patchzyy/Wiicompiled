@@ -29,7 +29,7 @@ public sealed class CallSiteSpillElisionCodeGenTests
                 0x80001000u,
                 new SsaTransformer().Convert(function),
                 new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-                new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+                new RepresentationEnvironment(),
                 guestAbiContracts: contracts,
                 modOverridableCallTargets: modOverridableCallTargets),
             function.Name);
@@ -126,98 +126,38 @@ public sealed class CallSiteSpillElisionCodeGenTests
             StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void RegisterOverwrittenAfterTheCallIsNeitherFlushedNorReloaded()
+    [Theory]
+    // The caller assigns r5 again before reading it, so neither value is ever observed.
+    [InlineData(false, false, false, false, false, false)]
+    [InlineData(true, false, false, false, true, false)]
+    // On the path where the callee leaves r5 alone the reload must see the caller's own value.
+    [InlineData(false, false, true, false, true, true)]
+    [InlineData(false, true, true, false, false, true)]
+    // A mod overlay can replace the callee with code this contract does not describe.
+    [InlineData(false, false, false, true, true, true)]
+    public void ClobberedRegisterIsSyncedOnlyWhereItsValueIsObserved(
+        bool calleeReads, bool definitelyWritten, bool readAfter, bool modOverridable, bool flushed, bool reloaded)
     {
-        // The callee may clobber r5, but this caller assigns r5 again before reading it or
-        // returning, so the callee's value is never observed and the old local value is never
-        // published.
-        var function = Function("dead_after_call",
+        var function = Function("clobbered_register",
             Inc("r5"),
             Call(),
-            new IrAssign("r5", IrValue.Imm(7)),
+            readAfter
+                ? new IrBinary("r3", IrValue.Register("r3"), IrValue.Register("r5"), "add")
+                : new IrAssign("r5", IrValue.Imm(7)),
             new IrReturn(null));
+        var contract = Contract(
+            gprRead: calleeReads ? 1u << 5 : 0,
+            gprWrite: 1u << 5,
+            gprDefinite: definitelyWritten ? 1u << 5 : 0);
 
-        var body = Emit(function, new Dictionary<uint, GuestAbiContract> { [Callee] = Contract(gprWrite: 1u << 5) });
+        var body = Emit(
+            function,
+            new Dictionary<uint, GuestAbiContract> { [Callee] = contract },
+            modOverridable ? new HashSet<uint> { Callee } : null);
         var (before, after) = SplitAtCall(body);
 
-        Assert.DoesNotContain("ctx->gpr[5] = r5;", before, StringComparison.Ordinal);
-        Assert.DoesNotContain("r5 = ctx->gpr[5];", after, StringComparison.Ordinal);
-        // The exit still publishes the caller's final r5 for whoever called this body.
-        Assert.Contains("ctx->gpr[5] = r5;", after, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void RegisterTheCalleeReadsIsFlushedEvenWhenDeadAfterTheCall()
-    {
-        var function = Function("read_by_callee",
-            Inc("r5"),
-            Call(),
-            new IrAssign("r5", IrValue.Imm(7)),
-            new IrReturn(null));
-
-        var body = Emit(function, new Dictionary<uint, GuestAbiContract>
-        {
-            [Callee] = Contract(gprRead: 1u << 5, gprWrite: 1u << 5)
-        });
-        var (before, after) = SplitAtCall(body);
-
-        Assert.Contains("ctx->gpr[5] = r5;", before, StringComparison.Ordinal);
-        Assert.DoesNotContain("r5 = ctx->gpr[5];", after, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void ClobberedRegisterTheCallerReadsKeepsItsFlushAndReload()
-    {
-        // The callee only may write r5, and the caller reads r5 afterwards: on the path where the
-        // callee leaves r5 alone the reload must see the caller's own value.
-        var function = Function("read_after_call",
-            Inc("r5"),
-            Call(),
-            new IrBinary("r3", IrValue.Register("r3"), IrValue.Register("r5"), "add"),
-            new IrReturn(null));
-
-        var body = Emit(function, new Dictionary<uint, GuestAbiContract> { [Callee] = Contract(gprWrite: 1u << 5) });
-        var (before, after) = SplitAtCall(body);
-
-        Assert.Contains("ctx->gpr[5] = r5;", before, StringComparison.Ordinal);
-        Assert.Contains("r5 = ctx->gpr[5];", after, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void RegisterReachingTheExitStaysLiveForUnknownCallers()
-    {
-        // No later instruction reads r5, but the exit publishes the whole context to any caller,
-        // indirect dispatch included, so the callee's possible write has to reach CpuContext.
-        var function = Function("live_at_exit",
-            Inc("r5"),
-            Call(),
-            new IrReturn(null));
-
-        var body = Emit(function, new Dictionary<uint, GuestAbiContract> { [Callee] = Contract(gprWrite: 1u << 5) });
-        var (before, after) = SplitAtCall(body);
-
-        Assert.Contains("ctx->gpr[5] = r5;", before, StringComparison.Ordinal);
-        Assert.Contains("r5 = ctx->gpr[5];", after, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void DefinitelyWrittenGprIsReloadedWithoutAFlush()
-    {
-        var function = Function("definite_write",
-            Inc("r5"),
-            Call(),
-            new IrBinary("r3", IrValue.Register("r3"), IrValue.Register("r5"), "add"),
-            new IrReturn(null));
-
-        var body = Emit(function, new Dictionary<uint, GuestAbiContract>
-        {
-            [Callee] = Contract(gprWrite: 1u << 5, gprDefinite: 1u << 5)
-        });
-        var (before, after) = SplitAtCall(body);
-
-        Assert.DoesNotContain("ctx->gpr[5] = r5;", before, StringComparison.Ordinal);
-        Assert.Contains("r5 = ctx->gpr[5];", after, StringComparison.Ordinal);
+        Assert.Equal(flushed, before.Contains("ctx->gpr[5] = r5;", StringComparison.Ordinal));
+        Assert.Equal(reloaded, after.Contains("r5 = ctx->gpr[5];", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -355,26 +295,6 @@ public sealed class CallSiteSpillElisionCodeGenTests
     }
 
     [Fact]
-    public void ModOverridableCalleeKeepsTheFullBoundary()
-    {
-        // A mod overlay can replace the callee with code this contract does not describe.
-        var function = Function("mod_overridable",
-            Inc("r5"),
-            Call(),
-            new IrAssign("r5", IrValue.Imm(7)),
-            new IrReturn(null));
-
-        var body = Emit(
-            function,
-            new Dictionary<uint, GuestAbiContract> { [Callee] = Contract(gprWrite: 1u << 5) },
-            new HashSet<uint> { Callee });
-        var (before, after) = SplitAtCall(body);
-
-        Assert.Contains("ctx->gpr[5] = r5;", before, StringComparison.Ordinal);
-        Assert.Contains("r5 = ctx->gpr[5];", after, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void CallerOfAPatchedFunctionKeepsTheFullBoundary()
     {
         // The callee calls a patched function. Its contract only covers the base body of that
@@ -402,22 +322,25 @@ public sealed class CallSiteSpillElisionCodeGenTests
     }
 
     [Theory]
-    [InlineData("0x80003000")]
-    [InlineData("mod_overridable_later")]
-    public void LaterCallWithoutAPreciseContractKeepsEarlierValuesLive(string laterKind)
+    [InlineData("unknown", "InvokeDirectCpu<0x80003000u>(ctx);")]
+    [InlineData("mod_overridable", "InvokeDirectCpu<0x80003000u>(ctx);")]
+    [InlineData("indirect", "InvokeIndirectCpu")]
+    public void LaterCallWithoutAPreciseContractKeepsEarlierValuesLive(string laterKind, string laterCall)
     {
-        // The second call either has no contract or targets a mod-overridable function, so it may
-        // read r5 from CpuContext: the first call must reload r5 after the callee's possible write.
+        // The second call may read r5 from CpuContext: the first call must reload r5 after the
+        // callee's possible write.
         const uint later = 0x80003000u;
         var function = Function("opaque_later",
             Inc("r5"),
             Call(),
-            Call("0x80003000"),
+            laterKind == "indirect"
+                ? new IrIndirectCall("lr", IrValue.Register("ctr"), Array.Empty<IrValue>())
+                : Call("0x80003000"),
             new IrAssign("r5", IrValue.Imm(7)),
             new IrReturn(null));
         var contracts = new Dictionary<uint, GuestAbiContract> { [Callee] = Contract(gprWrite: 1u << 5) };
         HashSet<uint>? overridable = null;
-        if (laterKind != "0x80003000")
+        if (laterKind == "mod_overridable")
         {
             contracts[later] = Contract();
             overridable = new HashSet<uint> { later };
@@ -425,45 +348,10 @@ public sealed class CallSiteSpillElisionCodeGenTests
 
         var body = Emit(function, contracts, overridable);
         var (before, afterFirst) = SplitAtCall(body);
-        var (betweenCalls, _) = SplitAtCall(afterFirst, "InvokeDirectCpu<0x80003000u>(ctx);");
+        var (betweenCalls, _) = SplitAtCall(afterFirst, laterCall);
 
         Assert.Contains("ctx->gpr[5] = r5;", before, StringComparison.Ordinal);
         Assert.Contains("r5 = ctx->gpr[5];", betweenCalls, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void IndirectCallAfterTheDirectCallKeepsEveryValueLive()
-    {
-        var function = Function("indirect_later",
-            Inc("r5"),
-            Call(),
-            new IrIndirectCall("lr", IrValue.Register("ctr"), Array.Empty<IrValue>()),
-            new IrAssign("r5", IrValue.Imm(7)),
-            new IrReturn(null));
-
-        var body = Emit(function, new Dictionary<uint, GuestAbiContract> { [Callee] = Contract(gprWrite: 1u << 5) });
-        var (before, after) = SplitAtCall(body);
-
-        Assert.Contains("ctx->gpr[5] = r5;", before, StringComparison.Ordinal);
-        Assert.Contains("r5 = ctx->gpr[5];", after[..after.IndexOf("InvokeIndirectCpu", StringComparison.Ordinal)],
-            StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void PublicBodyExitPublishesEveryWrittenRegister()
-    {
-        // Every translated body is reachable through the indirect dispatch table and from mod and
-        // host code, so its exit writes back all dirty registers even if every known caller ignores
-        // them, here a volatile GPR and FPR no PPC caller would read.
-        var function = Function("public_exit",
-            Inc("r5"),
-            new IrBinary("f3", IrValue.Register("f3"), IrValue.Register("f4"), "add"),
-            new IrReturn(null));
-
-        var body = Emit(function, new Dictionary<uint, GuestAbiContract> { [Callee] = Contract() });
-
-        Assert.Contains("ctx->gpr[5] = r5;", body, StringComparison.Ordinal);
-        Assert.Contains("ctx->fpr[3] = f3;", body, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -534,21 +422,12 @@ public sealed class CallSiteSpillElisionCodeGenTests
             new IrBasicBlock("pop", new IrInstruction[] { AdjustStack(32), new IrReturn(null) }),
             new IrBasicBlock("keep", new IrInstruction[] { new IrReturn(null) })
         });
+        // Decoding stopped after the frame push, so the block has no return and no successor.
+        var implicitExit = Function("implicit_exit_frame", AdjustStack(-32));
 
-        foreach (var function in new[] { unbalanced, loaded, oneBranch })
+        foreach (var function in new[] { unbalanced, loaded, oneBranch, implicitExit })
             Assert.Contains("ctx->gpr[1] = r1;", Emit(function, new Dictionary<uint, GuestAbiContract>()),
                 StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void StackPointerWriteBackStaysAtAnImplicitExit()
-    {
-        // Decoding stopped after the frame push, so the block has no return and no successor. The
-        // emitter still flushes and returns there, with r1 below its entry value.
-        var function = Function("implicit_exit_frame", AdjustStack(-32));
-
-        Assert.Contains("ctx->gpr[1] = r1;", Emit(function, new Dictionary<uint, GuestAbiContract>()),
-            StringComparison.Ordinal);
     }
 
     [Fact]
@@ -567,56 +446,31 @@ public sealed class CallSiteSpillElisionCodeGenTests
         Assert.Contains("ctx->gpr[1] = r1;", after, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void CalleeXerIsReloadedEvenWhenDeadBecauseTheNextCallPublishesXer()
+    [Theory]
+    [InlineData("xer", "ctx->xer")]
+    [InlineData("r1", "ctx->gpr[1]")]
+    public void RegisterEveryCallPublishesIsReloadedEvenWhenDead(string local, string slot)
     {
-        // XER is dead after the first call (mtxer overwrites it), but every call flushes XER for
-        // interrupt handlers. Without a reload the second call would publish the old local over
-        // the first callee's XER.
+        // The register is dead after the first call (the caller overwrites it), but every call
+        // flushes it for interrupt handlers. Without a reload the second call would publish the
+        // old local over the first callee's value.
         const uint second = 0x80003000u;
-        var function = Function("xer_across_calls",
-            new IrAssign("xer", IrValue.Register("r4")),
+        var function = Function("published_across_calls",
+            new IrAssign(local, IrValue.Register("r4")),
             Call(),
             Call("0x80003000"),
-            new IrAssign("xer", IrValue.Register("r3")),
+            new IrAssign(local, IrValue.Register("r3")),
             new IrReturn(null));
         var contracts = new Dictionary<uint, GuestAbiContract>
         {
-            [Callee] = Contract() with { MayWriteXer = true },
+            [Callee] = local == "xer" ? Contract() with { MayWriteXer = true } : Contract(gprWrite: 1u << 1),
             [second] = Contract()
         };
 
-        var body = Emit(function, contracts);
-        var (_, after) = SplitAtCall(body);
-        var secondCall = after.IndexOf("InvokeDirectCpu<0x80003000u>(ctx);", StringComparison.Ordinal);
-        Assert.True(secondCall > 0);
-        Assert.Contains("xer = ctx->xer;", after[..secondCall], StringComparison.Ordinal);
-        Assert.DoesNotContain("ctx->xer = xer;", after[..secondCall], StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void CalleeStackPointerIsReloadedEvenWhenDeadBecauseTheNextCallPublishesIt()
-    {
-        // Same as XER for r1, which every direct call flushes for HLE interrupt delivery.
-        const uint second = 0x80003000u;
-        var function = Function("r1_across_calls",
-            new IrAssign("r1", IrValue.Register("r4")),
-            Call(),
-            Call("0x80003000"),
-            new IrAssign("r1", IrValue.Register("r3")),
-            new IrReturn(null));
-        var contracts = new Dictionary<uint, GuestAbiContract>
-        {
-            [Callee] = Contract(gprWrite: 1u << 1),
-            [second] = Contract()
-        };
-
-        var body = Emit(function, contracts);
-        var (_, after) = SplitAtCall(body);
-        var secondCall = after.IndexOf("InvokeDirectCpu<0x80003000u>(ctx);", StringComparison.Ordinal);
-        Assert.True(secondCall > 0);
-        Assert.Contains("r1 = ctx->gpr[1];", after[..secondCall], StringComparison.Ordinal);
-        Assert.DoesNotContain("ctx->gpr[1] = r1;", after[..secondCall], StringComparison.Ordinal);
+        var (_, after) = SplitAtCall(Emit(function, contracts));
+        var (between, _) = SplitAtCall(after, "InvokeDirectCpu<0x80003000u>(ctx);");
+        Assert.Contains($"{local} = {slot};", between, StringComparison.Ordinal);
+        Assert.DoesNotContain($"{slot} = {local};", between, StringComparison.Ordinal);
     }
 
     [Fact]

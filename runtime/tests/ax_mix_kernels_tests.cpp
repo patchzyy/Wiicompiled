@@ -1,5 +1,6 @@
 #include "ax_mix_kernels.h"
 #include "ax_internal.h"
+#include "test_check.h"
 
 #include <algorithm>
 #include <array>
@@ -61,17 +62,16 @@ uint32_t g_random = 0x12345678u;
 
 char g_case[192]{};
 
+// says which randomized case failed.
+void RequireCase(bool condition, const char* message, int line = __builtin_LINE()) {
+    if (!condition) Require(false, std::string(g_case) + ": " + message, __FILE__, line);
+}
+
 uint32_t NextRandom() {
     g_random ^= g_random << 13;
     g_random ^= g_random >> 17;
     g_random ^= g_random << 5;
     return g_random;
-}
-
-void Require(bool condition, const char* message) {
-    if (condition) return;
-    if (g_case[0]) std::fprintf(stderr, "%s: ", g_case);
-    throw std::runtime_error(message);
 }
 
 void TestMonoMix() {
@@ -382,16 +382,16 @@ void TestRamps(const Backend& backend, uint32_t count, size_t offset,
     }
     auto mixed = initial;
     int16_t dpop = -23456;
-    Require(backend.mix(mixed.data() + offset, input.data() + offset, count,
+    RequireCase(backend.mix(mixed.data() + offset, input.data() + offset, count,
                         volume, delta, dpop) == expectedVolume, "mix final volume");
-    Require(mixed == expectedMix, "mix output or sentinel");
-    Require(dpop == expectedDpop, "mix de-pop sample");
-    Require(input == original, "mix modified its source");
+    RequireCase(mixed == expectedMix, "mix output or sentinel");
+    RequireCase(dpop == expectedDpop, "mix de-pop sample");
+    RequireCase(input == original, "mix modified its source");
 
     auto scaled = input;
-    Require(backend.scale(scaled.data() + offset, count, volume, delta) == expectedVolume,
-            "scale final volume");
-    Require(scaled == expectedScale, "scale output or prefix");
+    RequireCase(backend.scale(scaled.data() + offset, count, volume, delta) == expectedVolume,
+                "scale final volume");
+    RequireCase(scaled == expectedScale, "scale output or prefix");
 }
 
 void TestAccum(const Backend& backend, uint32_t count, size_t offset, unsigned pattern) {
@@ -416,8 +416,8 @@ void TestAccum(const Backend& backend, uint32_t count, size_t offset, unsigned p
     }
     auto actual = initial;
     backend.accum(actual.data() + offset, source.data() + offset, ramp.data() + offset, count);
-    Require(actual == expected, "aux accumulation or sentinel");
-    Require(source == originalSource && ramp == originalRamp, "aux modified its source");
+    RequireCase(actual == expected, "aux accumulation or sentinel");
+    RequireCase(source == originalSource && ramp == originalRamp, "aux modified its source");
 
     auto aliased = initial;
     expected = initial;
@@ -426,7 +426,7 @@ void TestAccum(const Backend& backend, uint32_t count, size_t offset, unsigned p
             FloorQ15(static_cast<int64_t>(initial[offset + i]) * ramp[offset + i]));
     }
     backend.accum(aliased.data() + offset, aliased.data() + offset, ramp.data() + offset, count);
-    Require(aliased == expected, "aux in-place accumulation");
+    RequireCase(aliased == expected, "aux in-place accumulation");
 }
 
 void TestAccumEdges(const Backend& backend) {
@@ -441,8 +441,8 @@ void TestAccumEdges(const Backend& backend) {
         const int32_t expected = Wrap32(static_cast<int64_t>(initial) +
             FloorQ15(static_cast<int64_t>(source) * gain));
         backend.accum(dst.data(), src.data(), ramp.data(), 17);
-        Require(std::all_of(dst.begin(), dst.end(), [expected](int32_t v) { return v == expected; }),
-                "aux full-width edge");
+        RequireCase(std::all_of(dst.begin(), dst.end(), [expected](int32_t v) { return v == expected; }),
+                    "aux full-width edge");
     }
 }
 
@@ -463,8 +463,8 @@ void TestEndian(const Backend& backend, size_t count, size_t offset) {
     }
     auto bytes = std::vector<uint8_t>(expected.size(), 0xa5);
     backend.store(bytes.data() + offset, source.data() + offset, count);
-    Require(bytes == expected, "big-endian store or sentinel");
-    Require(source == original, "store modified its source");
+    RequireCase(bytes == expected, "big-endian store or sentinel");
+    RequireCase(source == original, "store modified its source");
 
     // Drop the trailing sentinel before loading to expose overreads to ASan.
     std::vector<uint8_t> loadBytes(expected.begin(), expected.end() - 1);
@@ -472,8 +472,8 @@ void TestEndian(const Backend& backend, size_t count, size_t offset) {
     auto expectedWords = loaded;
     std::copy(source.begin() + offset, source.end(), expectedWords.begin() + offset);
     backend.load(loaded.data() + offset, loadBytes.data() + offset, count);
-    Require(loaded == expectedWords, "big-endian load or sentinel");
-    Require(std::equal(loadBytes.begin(), loadBytes.end(), expected.begin()), "load modified source");
+    RequireCase(loaded == expectedWords, "big-endian load or sentinel");
+    RequireCase(std::equal(loadBytes.begin(), loadBytes.end(), expected.begin()), "load modified source");
 }
 
 void TestBackend(const Backend& backend) {

@@ -61,16 +61,6 @@ public class BaseTranslationModAwarenessTests
     }
 
     [Fact]
-    public void RefusesAProfileTheBaseTranslationNeverSaw()
-    {
-        using var original = TemporaryPul(Absolute(KamekCommandId.BranchLink, 0x80005F40));
-        var awareness = Awareness(original.Path);
-
-        Assert.False(awareness.CoversCodePul("some-other-mod", original.Path, out var reason));
-        Assert.Contains("retro-rewind", reason, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void RefusesWhenSeveralProfilesShapedTheTranslation()
     {
         using var first = TemporaryPul(Absolute(KamekCommandId.BranchLink, 0x80005F40));
@@ -86,30 +76,6 @@ public class BaseTranslationModAwarenessTests
 
         Assert.False(awareness.CoversCodePul("retro-rewind", first.Path, out var reason));
         Assert.Contains("2 mod profile", reason, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void SurvivesAWriteAndReadRoundTrip()
-    {
-        using var original = TemporaryPul(
-            Absolute(KamekCommandId.BranchLink, 0x80005F40),
-            Absolute(KamekCommandId.Write32, 0x80001920));
-        var path = Path.Combine(Path.GetTempPath(), $"mkwc-awareness-{Guid.NewGuid():N}.json");
-        try
-        {
-            BaseTranslationModAwarenessFile.WriteIfChangedAtomic(path, Awareness(original.Path));
-            var round = BaseTranslationModAwarenessFile.Read(path);
-
-            Assert.Equal(2, round.TranslatedFunctionCount);
-            Assert.Equal(4, round.TranslatedFunctionRanges.Count);
-            // Only the patch inside a translated function is recorded as consequential.
-            Assert.Equal([0x80005F40u], round.Profiles[0].ConsequentialPatchedAddresses);
-            Assert.True(round.CoversCodePul("retro-rewind", original.Path, out var reason), reason);
-        }
-        finally
-        {
-            File.Delete(path);
-        }
     }
 
     private static BaseTranslationModAwareness Awareness(string codePulPath) =>

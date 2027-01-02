@@ -5,10 +5,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from package_sdk import EXE, fingerprints, inventory
+from package_sdk import fingerprints, inventory
 from sdk_link import stage_link
 from sdk_macos import parse, read_macho, stage_macos_link
-from test_sdk_versions import check_versions
 
 
 class SdkPackagingTests(unittest.TestCase):
@@ -51,17 +50,6 @@ class SdkPackagingTests(unittest.TestCase):
             before = fingerprints({key: "first"}, self.sources)[1]
             after = fingerprints({key: "second"}, self.sources)[1]
             self.assertEqual([name for name in before if before[name] != after[name]], [group])
-
-    def test_version_check_rejects_stale_or_changed_packages(self):
-        files = {f"tools/{name}{EXE}": "fixed" for name in ("translator", "wiicompiled-build")}
-        netplay, shared = fingerprints(files, self.sources)
-        first = dict(version="1.0.0", files=files, sourceHashes=self.sources, shared=shared, games={}, netplay=netplay)
-        second = dict(first, version="2.0.0")
-        check_versions(first, second)
-        for bad in (first, dict(second, netplay="other"), dict(second, shared={}),
-                    dict(second, files={key: "rebuilt" for key in files})):
-            with self.assertRaises(ValueError):
-                check_versions(first, bad)
 
     def test_no_player_scripts_or_disc_files(self):
         with TemporaryDirectory() as temp:

@@ -6,6 +6,7 @@
 // Win64 public entry, a body calling a body directly, and a host call through a raw dispatch record.
 #include "guest_abi/guest_abi.h"
 #include "isa/ppc_isa_config.h"
+#include "test_check.h"
 
 #include <windows.h>
 
@@ -22,14 +23,6 @@ volatile uint8_t* g_guardedPage = nullptr;
 jmp_buf g_jump;
 void* g_walkCaller = nullptr;
 bool g_walkFoundCaller = false;
-
-int g_failures = 0;
-void Require(bool condition, const char* message) {
-    if (!condition) {
-        std::fprintf(stderr, "%s\n", message);
-        ++g_failures;
-    }
-}
 
 LONG CALLBACK CommitGuardedPage(EXCEPTION_POINTERS* info) {
     const auto* record = info->ExceptionRecord;
@@ -276,6 +269,6 @@ int main() {
 
     CheckTranslatedBodies();
 
-    if (g_failures == 0) std::printf("state-free ABI checks passed\n");
-    return g_failures == 0 ? 0 : 1;
+    std::printf("state-free ABI checks passed\n");
+    return 0;
 }

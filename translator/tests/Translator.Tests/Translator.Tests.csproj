@@ -30,29 +30,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="..\..\..\Launcher\WiiCompiled.Setup.Linux\DiscTool.cs" Link="Extraction\DiscTool.cs" />
-    <Compile Include="..\..\..\Launcher\WiiCompiled.Setup.Linux\ProjectManifest.cs" Link="Extraction\ProjectManifest.cs" />
-    <Compile Include="..\..\..\Launcher\WiiCompiled.Setup.Linux\InstallStages.cs" Link="Extraction\InstallStages.cs" />
-    <Compile Include="..\..\..\Launcher\WiiCompiled.Setup.Linux\InstallTransaction.cs" Link="Extraction\InstallTransaction.cs" />
     <Content Include="TestAssets\RetroWfcPayload\binary\payload.RMC?D00.bin" CopyToOutputDirectory="PreserveNewest" />
-  </ItemGroup>
-
-  <!--
-    The default suite is intentionally binary-free and host-compiler-free. These
-    files need either MKWii game data or a working host C++ toolchain, so they are
-    excluded until they are moved into a separate asset-backed integration project.
-    Every excluded file still compiles against this repository; the ones that did
-    not (they referenced a REL base-address constant that does not exist here) were
-    deleted rather than left as permanently broken source.
-  -->
-  <ItemGroup>
-    <Compile Remove="MtxIntegrationTests.cs" />
-    <Compile Remove="CodeGenInlineCoverageTests.cs" />
-    <Compile Remove="CodeGenTests.cs" />
-    <Compile Remove="DolFileTests.cs" />
-    <Compile Remove="BasicBlockTests.cs" />
-    <Compile Remove="PpcDisassemblerTests.cs" />
-    <Compile Remove="PpcRuntimeHelperTests.cs" />
   </ItemGroup>
 
 </Project>

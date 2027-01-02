@@ -72,7 +72,7 @@ extern "C" void GX__SetZScaleOffset(float s, float o) {
             Memory::WriteFloat32(gd + 0x560u, 1.0f + kZ24Scale * s);
             Memory::Write32(gd + 0x5FCu, Memory::Read32(gd + 0x5FCu) | 0x10000000u);
         }
-    } catch (...) {}
+    } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXSetZScaleOffset", e); }
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetZScaleOffset, GX__SetZScaleOffset, (float s, float o), (s, o));
 
@@ -81,7 +81,7 @@ extern "C" void GX__SetScissorBoxOffset(int32_t xo, int32_t yo) {
     try {
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
         if (gd) Memory::Write16(gd + 2, 0);
-    } catch (...) {}
+    } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXSetScissorBoxOffset", e); }
 }
 PPC_NATIVE_OVERRIDE_VOID(GXSetScissorBoxOffset, GX__SetScissorBoxOffset, (int32_t xo, int32_t yo), (xo, yo));
 
@@ -97,7 +97,7 @@ extern "C" void GX__SetScissor(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
         Memory::Write32(gd+0x148, ((sx<<12)&0x7ff000u)|(sy&0x7ffu)|(r148&0xff800800u));
         Memory::Write32(gd+0x14c, ((ex<<12)&0x7ff000u)|(ey&0x7ffu)|(r14c&0xff800800u));
         Memory::Write16(gd+2, 0);
-    } } catch(...) {}
+    } } catch (const ::Memory::AccessViolation& e) { LogGxMemoryError("GXSetScissor", e); }
     // No viewport replay here: aurora recomputes viewport and scissor together
     // on every scissor change (set_logical_scissor -> apply_logical_render_state),
     // so re-issuing the current viewport would be duplicate work.

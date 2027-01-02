@@ -32,11 +32,6 @@ public class LrContinuationCodeGenTests
                 })
             });
 
-        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
-        {
-            ["lr"] = ValueRepresentation.UInt32,
-            ["r3"] = ValueRepresentation.UInt32
-        });
         var signature = new FunctionAbiClassification("lr_continuation_call", ValueRepresentation.Void);
 
         var ssa = new SsaTransformer().Convert(function);
@@ -44,7 +39,7 @@ public class LrContinuationCodeGenTests
             0x800E591C,
             ssa,
             signature,
-            types,
+            new RepresentationEnvironment(),
             lrContinuationCallTargets: new HashSet<uint> { 0x8179AC3Cu });
 
         var callIndex = code.IndexOf("InvokeDirectCpu<0x8179AC3Cu>(ctx);", StringComparison.Ordinal);
@@ -76,15 +71,9 @@ public class LrContinuationCodeGenTests
             new IrCall(string.Empty, "0x8179AC3C", Array.Empty<IrValue>()),
             new IrTracePpc(entry, "bl", "0x48000001")
         };
-        var registers = new Dictionary<string, ValueRepresentation>
-        {
-            ["lr"] = ValueRepresentation.UInt32,
-            ["r4"] = ValueRepresentation.UInt32
-        };
         for (var i = 0; i < 8; i++)
         {
             var destination = $"r{5 + i}";
-            registers[destination] = ValueRepresentation.UInt32;
             instructions.Add(new IrLoad(destination, new IrAddress("r4", i * 4), 4));
             instructions.Add(new IrTracePpc(entry + 4 + (uint)i * 4, "lwz", "0x80000000"));
         }
@@ -96,7 +85,7 @@ public class LrContinuationCodeGenTests
             entry,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification("resumable_loads", ValueRepresentation.Void),
-            new RepresentationEnvironment(registers),
+            new RepresentationEnvironment(),
             lrContinuationCallTargets: resumable ? new HashSet<uint> { 0x8179AC3Cu } : new HashSet<uint>());
 
         if (!resumable)

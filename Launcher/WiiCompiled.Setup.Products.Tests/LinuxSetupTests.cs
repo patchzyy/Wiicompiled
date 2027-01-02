@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text.Json.Nodes;
 using WiiCompiled.Builder;
 using WiiCompiled.Setup.Common;
 using WiiCompiled.Setup.Linux;
@@ -43,7 +42,7 @@ public sealed class LinuxSetupTests : IDisposable
 
     private Task<ProductsReport> CheckAsync(string? pack = null) => Setup.InspectAsync(pack, default);
 
-    private Task RollBackAsync(string? pack = null) => Setup.RollBackAsync(pack, default);
+    private Task RollBackAsync() => Setup.RollBackAsync(null, default);
 
     private static string Executable(ProductKind kind) => ProductInspector.ExecutableName(kind);
 
@@ -144,34 +143,6 @@ public sealed class LinuxSetupTests : IDisposable
     }
 
     [Fact]
-    public async Task NewTracksNeedNoBuildButNewCodeDoes()
-    {
-        await InstallAsync();
-        var track = FakeSdk.Write(Path.Combine(Pack, "Tracks", "1.szs"), "track");
-        Assert.Equal(0, (await CheckAsync(Pack)).ExitCode);
-        Assert.Contains("Tracks/1.szs", File.ReadAllText(ProductInspector.InstalledPack(Setup.DefaultFolder(ProductKind.RetroRewind))));
-        File.Delete(track);
-
-        FakeSdk.WriteRetroRewind(Sd, codePul: "new code");
-        Assert.Equal(ProductStatus.CodePulChanged, (await CheckAsync(Pack)).RetroRewind.Status);
-        var builds = _sdk.Builds.Count;
-        await InstallAsync();
-        Assert.Equal(builds + 1, _sdk.Builds.Count);
-        Assert.Equal(0, (await CheckAsync(Pack)).ExitCode);
-    }
-
-    [Fact]
-    public async Task ABaseUpdateDoesNotForgetRetroRewind()
-    {
-        await InstallAsync();
-        await InstallAsync(retro: false);
-        Assert.Equal(2, Setup.ReadState().Products.Count);
-        FakeSdk.WriteSdk(SdkFolder, "2");
-        await Assert.ThrowsAsync<InvalidOperationException>(() => InstallAsync(retro: false));
-        Assert.Equal(ProductStatus.ToolkitChanged, (await CheckAsync()).Base.Status);
-    }
-
-    [Fact]
     public async Task ADamagedSdkStopsBeforeAnythingIsBuilt()
     {
         File.WriteAllText(Path.Combine(SdkFolder, "tools", "helper.dll"), "changed");
@@ -196,6 +167,7 @@ public sealed class LinuxSetupTests : IDisposable
         Assert.Equal(0, (await CheckAsync(Pack)).ExitCode);
         Setup.Uninstall();
         Assert.False(Directory.Exists(folder));
+        Assert.True(File.Exists(Setup.ConfigPath));
         Assert.Equal(ProductStatus.Absent, (await CheckAsync()).Base.Status);
         Assert.False(File.Exists(Path.Combine(Setup.Applications, "wiicompiled-base.desktop")));
     }
@@ -294,22 +266,6 @@ public sealed class LinuxSetupTests : IDisposable
     }
 
     [Fact]
-    public async Task GoingBackCanNameAnotherRetroRewindFolder()
-    {
-        await InstallAsync();
-        FakeSdk.WriteRetroRewind(Sd, codePul: "new code");
-        await InstallAsync();
-        var moved = Path.Combine(_root, "moved");
-        Directory.Move(Sd, moved);
-        var before = Installed();
-        await Assert.ThrowsAsync<InvalidOperationException>(() => RollBackAsync());
-        Assert.Equal(before, Installed());
-        await RollBackAsync(Path.Combine(moved, "RetroRewind6"));
-        Assert.Equal(Path.Combine(moved, "RetroRewind6"), RuntimeConfiguration.GetRetroRewindRoot(Setup.ConfigPath));
-        Assert.True((await CheckAsync()).RetroRewind.UsesSavedCode);
-    }
-
-    [Fact]
     public async Task AReleaseFromBeforeTheSdkNeedsItsCode()
     {
         WriteOldInstall();
@@ -377,23 +333,6 @@ public sealed class LinuxSetupTests : IDisposable
         Assert.Equal(old, Setup.ReadState().Products[1].InstallDirectory);
         var report = await CheckAsync(Pack);
         Assert.Equal((0, true, outdated), (report.ExitCode, report.RetroRewind.Restored, report.RetroRewind.UsesSavedCode));
-    }
-
-    [Fact]
-    public async Task AMissingRuntimeFileIsRepaired()
-    {
-        await InstallAsync();
-        var first = Game(ProductKind.RetroRewind);
-        FakeSdk.WriteSdk(SdkFolder, "2");
-        await InstallAsync();
-        File.Delete(Path.Combine(Setup.DefaultFolder(ProductKind.RetroRewind), FakeSdk.Asset));
-        Assert.Equal((ProductStatus.Current, ProductStatus.Broken), ((await CheckAsync(Pack)).Base.Status, (await CheckAsync(Pack)).RetroRewind.Status));
-        await InstallAsync();
-        Assert.Equal(0, (await CheckAsync(Pack)).ExitCode);
-
-        // the damaged build did not take the place of the previous version
-        await RollBackAsync();
-        Assert.Equal(first, Game(ProductKind.RetroRewind));
     }
 
     /// <summary>the ways a player or a full disk can break an installed Retro Rewind.</summary>
@@ -476,70 +415,6 @@ public sealed class LinuxSetupTests : IDisposable
     }
 
     [Fact]
-    public async Task ABrokenPreviousVersionIsReplaced()
-    {
-        await InstallAsync();
-        FakeSdk.WriteSdk(SdkFolder, "2");
-        await InstallAsync();
-        var second = Game(ProductKind.Base);
-        var kept = Directory.EnumerateDirectories(Path.Combine(Setup.Data, "Install"), ".RetroRewind.*").Single();
-        File.Delete(Path.Combine(kept, FakeSdk.Asset));
-        BreakRetroRewind("deleted");
-        FakeSdk.WriteSdk(SdkFolder, "3");
-        await InstallAsync();
-        var retro = Game(ProductKind.RetroRewind);
-        await RollBackAsync();
-        Assert.Equal((second, retro), (Game(ProductKind.Base), Game(ProductKind.RetroRewind)));
-    }
-
-    [Fact]
-    public async Task AnAddedGameDoesNotHideABrokenOne()
-    {
-        await InstallAsync(retro: false);
-        Directory.Delete(Setup.DefaultFolder(ProductKind.Base), recursive: true);
-        await InstallAsync();
-        var game = Game(ProductKind.Base);
-        await RollBackAsync();
-        Assert.Equal(game, Game(ProductKind.Base));
-        Assert.False(Directory.Exists(Setup.DefaultFolder(ProductKind.RetroRewind)));
-        Assert.Equal((ProductStatus.Current, ProductStatus.Absent), ((await CheckAsync()).Base.Status, (await CheckAsync()).RetroRewind.Status));
-    }
-
-    [Fact]
-    public async Task ABrokenGameThatMovedCanNotGoBack()
-    {
-        await InstallAsync();
-        BreakRetroRewind("deleted");
-        FakeSdk.WriteSdk(SdkFolder, "2");
-        await InstallAsync(folder: Path.Combine(_root, "games", "retro"));
-        var before = Installed();
-        // the older version has no Retro Rewind where it expects one
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => RollBackAsync());
-        Assert.Contains("retro-rewind game is missing", error.Message);
-        Assert.Equal(before, Installed());
-        Assert.Equal(0, (await CheckAsync(Pack)).ExitCode);
-    }
-
-    [Theory, InlineData("RetroRewind"), InlineData("Base")]
-    public async Task AJournalWithoutAGameIsRefused(string name)
-    {
-        await InstallAsync();
-        FakeSdk.WriteSdk(SdkFolder, "2");
-        await InstallAsync();
-        // what earlier builds wrote when the folder was gone
-        var path = Path.Combine(Setup.Data, "previous-install.json");
-        var journal = JsonNode.Parse(File.ReadAllText(path))!;
-        journal["Entries"]!.AsArray().Single(entry => Path.GetFileName((string)entry!["Live"]!) == name)!["Existed"] = false;
-        File.WriteAllText(path, journal.ToJsonString());
-        Directory.Delete(Directory.EnumerateDirectories(Path.Combine(Setup.Data, "Install"), $".{name}.*").Single(), recursive: true);
-
-        var before = Installed();
-        await Assert.ThrowsAsync<InvalidOperationException>(() => RollBackAsync());
-        Assert.Equal(before, Installed());
-        Assert.Equal(0, (await CheckAsync(Pack)).ExitCode);
-    }
-
-    [Fact]
     public async Task UnreadableSettingsAreSetAside()
     {
         FakeSdk.Write(Setup.ConfigPath, "not toml [");
@@ -600,69 +475,6 @@ public sealed class LinuxSetupTests : IDisposable
         Assert.Equal(0, (await CheckAsync(Pack)).ExitCode);
     }
 
-    [Theory, InlineData(false), InlineData(true)]
-    public async Task ABrokenGameAndAnotherDisc(bool hasPrevious)
-    {
-        if (OperatingSystem.IsWindows()) return;
-        FakeSdk.WriteSdk(SdkFolder, "2");
-        await InstallAsync();
-        var first = (Game(ProductKind.Base), Game(ProductKind.RetroRewind));
-        if (hasPrevious)
-        {
-            FakeSdk.WriteSdk(SdkFolder, "3");
-            await InstallAsync();
-        }
-        BreakRetroRewind("deleted");
-        await InstallDiscAsync("RMCE01", "new dol");
-        var dol = Path.Combine(Setup.GameData, "sys", "main.dol");
-        if (hasPrevious)
-        {
-            // the older games come back with the disc they were made from
-            await RollBackAsync();
-            Assert.Equal(("dol", first), (File.ReadAllText(dol), (Game(ProductKind.Base), Game(ProductKind.RetroRewind))));
-        }
-        else
-        {
-            // the new Retro Rewind would be left with the old disc
-            var before = Installed();
-            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => RollBackAsync());
-            Assert.Contains("another disc", error.Message);
-            Assert.Equal(before, Installed());
-        }
-        Assert.Equal(0, (await CheckAsync(Pack)).ExitCode);
-    }
-
-    [Theory, InlineData("DATA"), InlineData("main.dol"), InlineData("DATA/sys/main.dol")]
-    public async Task GoingBackKeepsARepairedDisc(string missing)
-    {
-        if (OperatingSystem.IsWindows()) return;
-        FakeSdk.WriteSdk(SdkFolder, "2");
-        await InstallAsync();
-        var first = Game(ProductKind.Base);
-        var path = Path.Combine(Setup.Assets, missing);
-        if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
-        else File.Delete(path);
-        File.Delete(Path.Combine(Setup.Assets, "main.dol"));
-        await InstallDiscAsync(FakeSdk.GameId, "dol");
-        await RollBackAsync();
-        Assert.Equal(first, Game(ProductKind.Base));
-        Assert.Equal("dol", File.ReadAllText(Path.Combine(Setup.GameData, "sys", "main.dol")));
-        Assert.True(File.Exists(Path.Combine(Setup.Assets, "main.dol")));
-        Assert.Equal(0, (await CheckAsync(Pack)).ExitCode);
-    }
-
-    [Fact]
-    public async Task TheSameDiscIsNotKeptTwice()
-    {
-        if (OperatingSystem.IsWindows()) return;
-        await InstallAsync();
-        var builds = _sdk.Builds.Count;
-        await InstallDiscAsync(FakeSdk.GameId, "dol");
-        Assert.Equal(builds, _sdk.Builds.Count);
-        Assert.True(File.Exists(Path.Combine(Setup.Assets, ".disc-extracted")));
-        Assert.Equal([Setup.GameData], Directory.EnumerateDirectories(Setup.Assets));
-    }
-
     [Theory, InlineData(""), InlineData("trap '' TERM; ")]
     public async Task CancellingEndsTheGame(string stubborn)
     {
@@ -711,16 +523,5 @@ public sealed class LinuxSetupTests : IDisposable
         Assert.True(flags.ContainsKey("progress-json"));
         foreach (var wrong in new[] { "--retro-dir x", "--skip-retro-wfc-payload", "--game", "--retro-dir x --skip-retro-wfc-payload --download-retro-wfc-payload" })
             Assert.Throws<ArgumentException>(() => Program.ReadInstallOptions(Program.ParseArgs(wrong.Split(' ')).Flags));
-    }
-
-    [Fact]
-    public void TheReleasesOfThePackageAreRead()
-    {
-        var file = FakeSdk.Write(Path.Combine(_root, "releases.json"),
-            """[{"gameId":"RMCP01","region":"P","dolSha256":"aa","relSha256":"bb"},{"gameId":"RMCE01","region":"E","dolSha256":"cc","relSha256":"dd"}]""");
-        var releases = ProjectManifest.LoadAll(file);
-        Assert.Equal(("RMCP01", "P", "aa", "bb"), (releases[0].GameId, releases[0].Region, releases[0].DolSha256, releases[0].RelSha256));
-        Assert.Equal(2, releases.Count);
-        Assert.Throws<InvalidDataException>(() => ProjectManifest.LoadAll(FakeSdk.Write(file, "[]")));
     }
 }

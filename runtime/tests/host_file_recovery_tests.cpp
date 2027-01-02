@@ -64,10 +64,9 @@ BOOL TestDeleteFile(LPCWSTR path) {
 #undef MoveFileExW
 #undef ReplaceFileW
 
+#include "test_check.h"
+
 namespace {
-void Require(bool value, const char* message) {
-    if (!value) throw std::runtime_error(message);
-}
 std::string Read(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};

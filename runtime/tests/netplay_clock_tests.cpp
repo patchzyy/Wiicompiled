@@ -1,19 +1,12 @@
 #include "netplay_clock.h"
+#include "test_check.h"
 
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
 
 namespace {
 namespace Clock = Netplay::Clock;
 using namespace std::chrono_literals;
 using TimeBaseContract::kTicksPerSecond;
-
-void Require(bool condition, const char* message) {
-    if (condition) return;
-    std::fprintf(stderr, "%s\n", message);
-    std::exit(1);
-}
 
 void Offline() {
     Clock::Poll();

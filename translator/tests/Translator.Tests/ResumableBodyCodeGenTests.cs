@@ -25,7 +25,7 @@ public class ResumableBodyCodeGenTests
                 new IrTracePpc(0x80001010, "stfd", "0xD8A30000"),
                 new IrBranch("ne", "0x80001010", "0x80001018")]),
             new IrBasicBlock("0x80001018", [new IrReturn(null)])] };
-        var code = Emit(function, true, new() { ["f5"] = ValueRepresentation.Float64 });
+        var code = Emit(function, true);
         Assert.Contains("FlatWriteFloat64", code);
         Assert.DoesNotContain("PPC_PsFromScalarInline", code);
     }
@@ -52,7 +52,6 @@ public class ResumableBodyCodeGenTests
     private static string Emit(
         IrFunction function,
         bool resumable,
-        Dictionary<string, ValueRepresentation>? registers = null,
         uint? moduleLinkBase = null,
         uint? moduleGuestBase = null,
         uint moduleLinkedCodeSize = 0,
@@ -63,7 +62,7 @@ public class ResumableBodyCodeGenTests
             Entry,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(registers ?? new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             lrContinuationCallTargets: resumable ? new HashSet<uint> { Hook } : new HashSet<uint>(),
             moduleLinkBase: moduleLinkBase,
             moduleGuestBase: moduleGuestBase,
@@ -83,99 +82,53 @@ public class ResumableBodyCodeGenTests
         return code[label..];
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void FctiwLowWordIsReloadedFromTheStackSlot(bool resumable)
+    public static TheoryData<string, IrInstruction[]> RememberedValues => new()
     {
-        // A resume at the load must read the slot, not a word taken from f0 before the hook ran.
-        var code = Emit(Body("fctiw_resumable",
-                new IrInstruction[] { new IrBinary("f0", IrValue.Register("f1"), IrValue.Imm(0), "fctiwz") },
-                new IrInstruction[] { new IrStore(new IrAddress("r1", -16), IrValue.Register("f0"), 8) },
-                new IrInstruction[] { new IrLoad("r3", new IrAddress("r1", -12), 4) }),
-            resumable,
-            new Dictionary<string, ValueRepresentation>
-            {
-                ["lr"] = ValueRepresentation.UInt32,
-                ["r1"] = ValueRepresentation.UInt32,
-                ["r3"] = ValueRepresentation.UInt32,
-                ["f0"] = ValueRepresentation.Float64,
-                ["f1"] = ValueRepresentation.Float64
-            });
-
-        if (!resumable)
+        // the word taken from f0 in place of the stack slot
         {
-            Assert.Contains("fctiwzword", code, StringComparison.Ordinal);
-            return;
-        }
-
-        Assert.DoesNotContain("fctiwzword", code, StringComparison.Ordinal);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void DoubleBuiltFromWordsIsReloadedFromTheStackSlot(bool resumable)
-    {
-        var code = Emit(Body("fpr_words_resumable",
-                new IrInstruction[] { new IrStore(new IrAddress("r1", -16), IrValue.Register("r3"), 4) },
-                new IrInstruction[] { new IrStore(new IrAddress("r1", -12), IrValue.Register("r4"), 4) },
-                new IrInstruction[] { new IrLoad("f1", new IrAddress("r1", -16), 8) }),
-            resumable,
-            new Dictionary<string, ValueRepresentation>
-            {
-                ["lr"] = ValueRepresentation.UInt32,
-                ["r1"] = ValueRepresentation.UInt32,
-                ["r3"] = ValueRepresentation.UInt32,
-                ["r4"] = ValueRepresentation.UInt32,
-                ["f1"] = ValueRepresentation.Float64
-            });
-
-        Assert.Equal(!resumable, code.Contains("PpcPackPairedBitsInline", StringComparison.Ordinal));
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void GqrIsReadAtTheUse(bool resumable)
-    {
-        // A resume past the GQR write must not use the value that write would have set.
-        var code = Emit(Body("gqr_specialize_resumable",
-                new IrInstruction[] { new IrAssign("r3", IrValue.Imm(0x00040004)) },
-                new IrInstruction[] { new IrAssign("gqr2", IrValue.Register("r3")) },
-                new IrInstruction[]
-                {
-                    new IrCall("f1", "PPC_PsqL", new[] { IrValue.Register("r4"), IrValue.Imm(0), IrValue.Imm(2) })
-                }),
-            resumable);
-
-        if (!resumable)
+            "fctiwzword",
+            [
+                new IrBinary("f0", IrValue.Register("f1"), IrValue.Imm(0), "fctiwz"),
+                new IrStore(new IrAddress("r1", -16), IrValue.Register("f0"), 8),
+                new IrLoad("r3", new IrAddress("r1", -12), 4)
+            ]
+        },
+        // the double built from two stored words
         {
-            Assert.Contains("Known", code, StringComparison.Ordinal);
-            return;
+            "PpcPackPairedBitsInline",
+            [
+                new IrStore(new IrAddress("r1", -16), IrValue.Register("r3"), 4),
+                new IrStore(new IrAddress("r1", -12), IrValue.Register("r4"), 4),
+                new IrLoad("f1", new IrAddress("r1", -16), 8)
+            ]
+        },
+        // the gqr value a skipped write would have set
+        {
+            "Known",
+            [
+                new IrAssign("r3", IrValue.Imm(0x00040004)),
+                new IrAssign("gqr2", IrValue.Register("r3")),
+                new IrCall("f1", "PPC_PsqL", [IrValue.Register("r4"), IrValue.Imm(0), IrValue.Imm(2)])
+            ]
+        },
+        // the gqr hoisted into a local
+        {
+            "mkw_gqr0",
+            [
+                new IrCall("f1", "PPC_PsqL", [IrValue.Register("r4"), IrValue.Imm(0), IrValue.Imm(0)]),
+                new IrCall("f1", "PPC_PsqL", [IrValue.Register("r4"), IrValue.Imm(0), IrValue.Imm(0)])
+            ]
         }
-
-        Assert.DoesNotContain("Known", code, StringComparison.Ordinal);
-    }
+    };
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void GqrIsNotHoistedIntoALocal(bool resumable)
+    [MemberData(nameof(RememberedValues))]
+    public void AResumeNeverUsesAValueRememberedFromASkippedInstruction(string remembered, IrInstruction[] instructions)
     {
-        var psqLoad = new IrCall("f1", "PPC_PsqL", new[] { IrValue.Register("r4"), IrValue.Imm(0), IrValue.Imm(0) });
-        var code = Emit(Body("gqr_hoist_resumable",
-                new IrInstruction[] { psqLoad },
-                new IrInstruction[] { psqLoad }),
-            resumable);
+        var body = Body("remembered_resumable", instructions.Select(instruction => new[] { instruction }).ToArray());
 
-        if (!resumable)
-        {
-            Assert.Contains("mkw_gqr0", code, StringComparison.Ordinal);
-            return;
-        }
-
-        Assert.DoesNotContain("mkw_gqr0", code, StringComparison.Ordinal);
+        Assert.Contains(remembered, Emit(body, resumable: false), StringComparison.Ordinal);
+        Assert.DoesNotContain(remembered, Emit(body, resumable: true), StringComparison.Ordinal);
     }
 
     [Theory]
@@ -187,14 +140,7 @@ public class ResumableBodyCodeGenTests
                 new IrInstruction[] { new IrAssign("r4", IrValue.Imm(0xCD006800)) },
                 new IrInstruction[] { new IrBinary("r4", IrValue.Register("r4"), IrValue.Register("r3"), "add") },
                 new IrInstruction[] { new IrLoad("r5", new IrAddress("r4", 0), 4) }),
-            resumable,
-            new Dictionary<string, ValueRepresentation>
-            {
-                ["lr"] = ValueRepresentation.UInt32,
-                ["r3"] = ValueRepresentation.UInt32,
-                ["r4"] = ValueRepresentation.UInt32,
-                ["r5"] = ValueRepresentation.UInt32
-            });
+            resumable);
 
         Assert.Contains("Memory::Read32(", resumable ? ResumedAt(code, Entry + 12) : code, StringComparison.Ordinal);
     }
@@ -207,13 +153,7 @@ public class ResumableBodyCodeGenTests
         var code = Emit(Body("ram_store_resumable",
                 new IrInstruction[] { new IrAssign("r4", IrValue.Imm(unchecked((int)0x80400000u))) },
                 new IrInstruction[] { new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4) }),
-            resumable,
-            new Dictionary<string, ValueRepresentation>
-            {
-                ["lr"] = ValueRepresentation.UInt32,
-                ["r4"] = ValueRepresentation.UInt32,
-                ["r5"] = ValueRepresentation.UInt32
-            });
+            resumable);
 
         if (!resumable)
         {
@@ -235,14 +175,7 @@ public class ResumableBodyCodeGenTests
                 new IrInstruction[] { new IrAssign("r4", IrValue.Register("r1")) },
                 new IrInstruction[] { new IrStore(new IrAddress("r4", 0), IrValue.Register("r5"), 4) },
                 new IrInstruction[] { new IrStore(new IrAddress("r1", 8), IrValue.Register("r5"), 4) }),
-            resumable,
-            new Dictionary<string, ValueRepresentation>
-            {
-                ["lr"] = ValueRepresentation.UInt32,
-                ["r1"] = ValueRepresentation.UInt32,
-                ["r4"] = ValueRepresentation.UInt32,
-                ["r5"] = ValueRepresentation.UInt32
-            });
+            resumable);
 
         if (!resumable)
         {
@@ -281,14 +214,7 @@ public class ResumableBodyCodeGenTests
                     new IrCall(string.Empty, "PPC_PsqSt",
                         new[] { IrValue.Register("r4"), IrValue.Register("f1"), IrValue.Imm(0), IrValue.Imm(0) })
                 }),
-            resumable,
-            new Dictionary<string, ValueRepresentation>
-            {
-                ["lr"] = ValueRepresentation.UInt32,
-                ["r1"] = ValueRepresentation.UInt32,
-                ["r4"] = ValueRepresentation.UInt32,
-                ["f1"] = ValueRepresentation.Float64
-            });
+            resumable);
 
         if (useStack)
         {
@@ -316,15 +242,7 @@ public class ResumableBodyCodeGenTests
                     new IrCall("f14", "PPC_PsqL", new[] { IrValue.Register("psq_addr"), IrValue.Imm(0), IrValue.Imm(0) })
                 },
                 new IrInstruction[] { new IrLoad("f14", new IrAddress("r1", 0), 8) }),
-            resumable,
-            new Dictionary<string, ValueRepresentation>
-            {
-                ["lr"] = ValueRepresentation.UInt32,
-                ["r1"] = ValueRepresentation.UInt32,
-                ["r4"] = ValueRepresentation.UInt32,
-                ["psq_addr"] = ValueRepresentation.UInt32,
-                ["f14"] = ValueRepresentation.Float64
-            });
+            resumable);
 
         if (!resumable)
         {
@@ -345,12 +263,6 @@ public class ResumableBodyCodeGenTests
                 new IrInstruction[] { new IrAssign("r4", IrValue.Imm(1)) },
                 new IrInstruction[] { new IrAssign("r3", IrValue.Register("r4")) }),
             resumable,
-            new Dictionary<string, ValueRepresentation>
-            {
-                ["lr"] = ValueRepresentation.UInt32,
-                ["r3"] = ValueRepresentation.UInt32,
-                ["r4"] = ValueRepresentation.UInt32
-            },
             guestAbiContracts: new Dictionary<uint, GuestAbiContract> { [Hook] = EmptyContract() });
 
         if (!resumable)
@@ -375,7 +287,6 @@ public class ResumableBodyCodeGenTests
         var code = Emit(Body("state_free_resumable",
                 new IrInstruction[] { new IrCall(string.Empty, $"0x{callee:X8}", Array.Empty<IrValue>()) }),
             resumable,
-            new Dictionary<string, ValueRepresentation> { ["lr"] = ValueRepresentation.UInt32 },
             guestAbiContracts: new Dictionary<uint, GuestAbiContract>
             {
                 [Hook] = EmptyContract(),
@@ -406,15 +317,7 @@ public class ResumableBodyCodeGenTests
                 },
                 new IrInstruction[] { new IrCall(string.Empty, "0x80021544", Array.Empty<IrValue>()) },
                 new IrInstruction[] { new IrStore(new IrAddress("r5", 0), IrValue.Register("f23"), 4) }),
-            resumable: true,
-            new Dictionary<string, ValueRepresentation>
-            {
-                ["lr"] = ValueRepresentation.UInt32,
-                ["r4"] = ValueRepresentation.UInt32,
-                ["r5"] = ValueRepresentation.UInt32,
-                ["r11"] = ValueRepresentation.UInt32,
-                ["f23"] = ValueRepresentation.Float64
-            });
+            resumable: true);
 
         Assert.DoesNotContain("InvokeDirectCpu<0x80021544u>", code, StringComparison.Ordinal);
         // The store label expects scalar f23, so neither the fallthrough nor a resume converts it.
@@ -440,32 +343,15 @@ public class ResumableBodyCodeGenTests
                 {
                     new IrCall("f2", "PPC_PsAdd", new[] { IrValue.Register("f1"), IrValue.Register("f1") })
                 }),
-            resumable: true,
-            new Dictionary<string, ValueRepresentation>
-            {
-                ["lr"] = ValueRepresentation.UInt32,
-                ["r4"] = ValueRepresentation.UInt32,
-                ["r11"] = ValueRepresentation.UInt32,
-                ["f1"] = ValueRepresentation.Float64,
-                ["f2"] = ValueRepresentation.Float64
-            });
+            resumable: true);
 
         Assert.DoesNotContain("InvokeDirectCpu<0x800215A0u>", code, StringComparison.Ordinal);
         Assert.DoesNotContain(
             "PPC_PsToScalarInline(f1", code[..code.IndexOf("PPC_PsAdd", StringComparison.Ordinal)], StringComparison.Ordinal);
     }
 
-    private static int CountOccurrences(string text, string value)
-    {
-        var count = 0;
-        for (var index = text.IndexOf(value, StringComparison.Ordinal);
-             index >= 0;
-             index = text.IndexOf(value, index + value.Length, StringComparison.Ordinal))
-        {
-            count++;
-        }
-        return count;
-    }
+    private static int CountOccurrences(string text, string value) =>
+        text.Split(value).Length - 1;
 
     [Theory]
     [InlineData(false)]
@@ -478,12 +364,6 @@ public class ResumableBodyCodeGenTests
                 new IrInstruction[] { new IrAssign("r4", IrValue.Imm(unchecked((int)(linkBase + 0x10)))) },
                 new IrInstruction[] { new IrLoad("r5", new IrAddress("r4", 8), 4) }),
             resumable,
-            new Dictionary<string, ValueRepresentation>
-            {
-                ["lr"] = ValueRepresentation.UInt32,
-                ["r4"] = ValueRepresentation.UInt32,
-                ["r5"] = ValueRepresentation.UInt32
-            },
             moduleLinkBase: linkBase,
             moduleGuestBase: guestBase,
             moduleLinkedCodeSize: 0x1000);
@@ -516,14 +396,7 @@ public class ResumableBodyCodeGenTests
                 {
                     new IrCall("f2", "PPC_PsAdd", new[] { IrValue.Register("f1"), IrValue.Register("f1") })
                 }),
-            resumable: true,
-            new Dictionary<string, ValueRepresentation>
-            {
-                ["lr"] = ValueRepresentation.UInt32,
-                ["r4"] = ValueRepresentation.UInt32,
-                ["f1"] = ValueRepresentation.Float64,
-                ["f2"] = ValueRepresentation.Float64
-            });
+            resumable: true);
 
         var caseStart = code.IndexOf($"case 0x{Entry + 8:X8}u:", StringComparison.Ordinal);
         Assert.True(caseStart >= 0, code);

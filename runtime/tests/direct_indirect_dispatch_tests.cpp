@@ -4,6 +4,7 @@
 #define MKW_TRANSLATED_CODE 1
 #include "guest_abi/guest_abi.h"
 #include "direct_indirect_dispatch.h"
+#include "test_check.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -28,14 +29,6 @@ constexpr uint32_t kOptions = GUEST_ADDRESS(EGG::ScnRenderer::CreatePath);
 template <> struct KnownTypedNativeCpuCall<kOptions> : KnownTypedNativeCpuCall<0x80001100u> {};
 
 namespace {
-
-int g_failures = 0;
-void Require(bool condition, const char* message) {
-    if (!condition) {
-        std::fprintf(stderr, "FAIL: %s\n", message);
-        ++g_failures;
-    }
-}
 
 MKW_PPC_NO_INLINE void ClearCarry() {
     g_currentCpuContext->xer &= ~(1u << 29);
@@ -286,10 +279,6 @@ int main() {
     TestNullAndGuarded();
     TestLimits();
     TestMatchesHashOverRealisticSpread();
-    if (g_failures != 0) {
-        std::fprintf(stderr, "%d failure(s)\n", g_failures);
-        return 1;
-    }
     std::printf("ok\n");
     return 0;
 }

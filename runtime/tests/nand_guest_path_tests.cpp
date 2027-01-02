@@ -1,4 +1,5 @@
 #include "nand_guest_path.h"
+#include "test_check.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -6,10 +7,6 @@
 namespace fs = std::filesystem;
 using RuntimeNandGuestPath::AppendBelowRoot;
 using RuntimeNandGuestPath::IsSafeComponent;
-
-static void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 // Lexical containment: every accepted path must still start with the root's components.
 static bool IsBelow(const fs::path& root, const fs::path& path) {

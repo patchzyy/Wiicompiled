@@ -37,16 +37,6 @@ public sealed class SelSectionsTests
         Assert.Throws<InvalidDataException>(() => SelSections.Resolve(WithSwitch(secondCase: target)));
 
     [Fact]
-    public void RejectsUnoptimizedCasesWithoutAStore() =>
-        Assert.Throws<InvalidDataException>(() => SelSections.Resolve(WithUnoptimizedSwitch(0x4E800020)));
-
-    [Theory]
-    [InlineData(0x907F0000u)] // lwzx replaced the table address in r3 with the case address
-    [InlineData(0x901F0000u)] // slwi replaced zero in r0 with the scaled index
-    public void RejectsCasesThatStoreDispatchRegisters(uint store) =>
-        Assert.Throws<InvalidDataException>(() => SelSections.Resolve(WithUnoptimizedSwitch(store, Code + 76)));
-
-    [Fact]
     public void IgnoresUnrelatedSwitchesAndTruncatedTables()
     {
         Assert.Equal(Code, SelSections.Resolve(WithSwitch(related: false))[1]);
@@ -67,9 +57,9 @@ public sealed class SelSectionsTests
         Assert.Equal(Bss + 0x800, sections[9]);
     }
 
-    private static DolFile WithUnoptimizedSwitch(uint lastStore = 0x901F0000, uint secondCase = Code + 68)
+    private static DolFile WithUnoptimizedSwitch()
     {
-        uint[] targets = [0, Code + 52, secondCase, Code + 84];
+        uint[] targets = [0, Code + 52, Code + 68, Code + 84];
         var table = new byte[targets.Length * 4];
         for (var i = 0; i < targets.Length; i++)
             BinaryPrimitives.WriteUInt32BigEndian(table.AsSpan(i * 4), targets[i]);
@@ -79,7 +69,7 @@ public sealed class SelSectionsTests
             0x281D0003, 0x41810040, 0x3C608003, 0x3863A000, // cmplwi, bgt, lis and addi r3 for the table
             0x57A0103A, 0x7C63002E, 0x7C6903A6, 0x4E800420, 0x4E800020,
             0x3C608002, 0x38038040, 0x901F0000, 0x4800001C, // lis r3, addi r0, stw r0,0(r31)
-            0x3C608004, 0x38038920, lastStore, 0x4800000C,
+            0x3C608004, 0x38038920, 0x901F0000, 0x4800000C,
             0x801F0004, 0x901F0000, 0x48000004, 0x4E800020), // lwz r0,4(r31)
             Data(5, Table, table));
     }

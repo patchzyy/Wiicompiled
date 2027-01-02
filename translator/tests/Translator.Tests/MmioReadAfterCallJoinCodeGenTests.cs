@@ -142,6 +142,6 @@ public class MmioReadAfterCallJoinCodeGenTests
             0x80001000,
             ssa,
             new FunctionAbiClassification("mmio_read_after_call_join", ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()));
+            new RepresentationEnvironment());
     }
 }

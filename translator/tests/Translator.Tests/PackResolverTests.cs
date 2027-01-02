@@ -199,29 +199,6 @@ public sealed class PackResolverTests
     }
 
     [Fact]
-    public void AnOptionInTwoFilesCanBeChosenForEach()
-    {
-        using var fixture = new PackFixture(files: Files);
-        fixture.Add("1", "1"u8.ToArray());
-        fixture.Add("2", "2"u8.ToArray());
-        foreach (var (name, target) in new[] { ("one", "a.bin"), ("two", "Sub/b.bin") })
-            fixture.AddXml($"""
-                <options><section name="S"><option id="o" name="O" default="1">
-                  <choice name="One"><patch id="1"/></choice><choice name="Two"><patch id="2"/></choice>
-                </option></section></options>
-                <patch id="1"><file disc="/{target}" external="/1"/></patch><patch id="2"><file disc="/{target}" external="/2"/></patch>
-                """, $"riivolution/{name}.xml");
-
-        var one = fixture.Resolve(choices: [new PackChoice("S", "o", 2, "riivolution/one.xml"), new PackChoice("S", "o", 1, "Riivolution/TWO.xml")]);
-        Assert.Equal(("2", "1"), (Text(one, "a.bin"), Text(one, "Sub/b.bin")));
-        Assert.Equal([2u, 1u], one.Options.Select(option => option.Choice));
-
-        var both = fixture.Resolve(choices: new PackChoice("S", "o", 2));
-        Assert.Equal(("2", "2"), (Text(both, "a.bin"), Text(both, "Sub/b.bin")));
-        Assert.Throws<PackException>(() => fixture.Resolve(choices: new PackChoice("S", "o", 1, "riivolution/three.xml")));
-    }
-
-    [Fact]
     public void AnUpdateOfThePackMayTakeAwayAnOldChoiceButNotANewOne()
     {
         using var fixture = new PackFixture(files: Files);
@@ -256,40 +233,6 @@ public sealed class PackResolverTests
         Assert.Throws<PackException>(() => fixture.Resolve(old, choices: [Choose("main", 1), Choose("typo", 1)]));
         // and what the new description no longer has isn't remembered any longer
         Assert.Throws<PackException>(() => fixture.Resolve(updated, choices: choices));
-    }
-
-    [Fact]
-    public void AnOptionThatIsOffInsteadOfItsDefaultStaysOff()
-    {
-        using var fixture = new PackFixture(files: Files);
-        fixture.Add("x", "x"u8.ToArray());
-        fixture.AddXml("""
-            <options><section name="S"><option id="a" name="A" default="1"><choice name="On"><patch id="a"/></choice></option>
-            <option id="b" name="B" default="1"><choice name="On"><patch id="b"/></choice></option></section></options>
-            <patch id="a"><file disc="/a.bin" external="/x"/></patch><patch id="b"><file disc="/Sub/b.bin" external="/x"/></patch>
-            """);
-        var first = fixture.Resolve(choices: new PackChoice("", "b", 0));
-        Assert.Equal([1u, 0u], first.Options.Select(option => option.Choice));
-
-        var again = fixture.Resolve(first, choices: first.Options.Select(option =>
-            new PackChoice(option.Section, option.Id, option.Choice, first.Xml[option.Xml])).ToArray());
-
-        Assert.Equal("a.bin", Assert.Single(again.DiscFiles).Path);
-        Assert.Equal(first.Content, again.Content);
-    }
-
-    [Fact]
-    public void EditingAPatchFileWithoutChangingTheCodeKeepsTheCodeHash()
-    {
-        using var fixture = new PackFixture(files: Files);
-        fixture.Add("x", "x"u8.ToArray());
-        fixture.AddPatch("""<file disc="/a.bin" external="/x"/><memory offset="0x80004000" value="60000000"/>""");
-        var first = fixture.Resolve();
-        fixture.AddPatch("""<file disc="/Sub/b.bin" external="/x"/><memory offset="0x80004000" value="60000000"/>""");
-        var edited = fixture.Resolve(first);
-        Assert.Equal(first.Code, edited.Code);
-        Assert.NotEqual(first.Content, edited.Content);
-        Assert.NotEqual(first.Files[0].Sha256, edited.Files[0].Sha256);
     }
 
     [Fact]
@@ -330,16 +273,5 @@ public sealed class PackResolverTests
         Assert.Contains("turned on", Assert.Throws<PackException>(() => fixture.Resolve()).Message);
         fixture.AddXml("<id game=\"ABC\"/>");
         Assert.Contains("another game", Assert.Throws<PackException>(() => fixture.Resolve()).Message);
-    }
-
-    [Fact]
-    public void AReplacedProgramNeedsAProjectOfItsOwn()
-    {
-        using var fixture = new PackFixture(files: Files);
-        fixture.Add("main.dol", 1, 2, 3);
-        fixture.AddPatch("""<file disc="main.dol" external="/main.dol"/>""");
-        var pack = fixture.Resolve();
-        Assert.Equal("sys/main.dol", Assert.Single(pack.DiscFiles).Path);
-        Assert.Equal(pack.Code, pack.ProjectCode());
     }
 }

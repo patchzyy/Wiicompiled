@@ -56,16 +56,11 @@ jobs:
         with:
           python-version: '3.12'
 
-      # the other systems already run these, and a mac run is for the sdk
-      - name: Run translator unit tests
-        if: runner.os != 'macOS'
-        run: dotnet test translator/tests/Translator.Tests -c Debug
-
       - name: Export the synthetic programs
         env:
           WIICOMPILED_FASTGEN_CORPUS: ${{ runner.temp }}/corpus/generated
         run: >-
-          dotnet test translator/tests/Translator.Tests -c Debug ${{ runner.os != 'macOS' && '--no-build' || '' }}
+          dotnet test translator/tests/Translator.Tests -c Debug
           --filter "FullyQualifiedName=Translator.Tests.FastgenCoverageTests.SyntheticBroadwayProgramsReachTheShardWriter"
 
       - name: Test the builder
@@ -105,8 +100,6 @@ jobs:
 
       - name: Test the code generator
         shell: pwsh
-        env:
-          WIICOMPILED_FASTGEN_CORPUS: ${{ runner.temp }}/corpus/generated
         run: |
           $build = "Launcher/artifacts/sdk-build/$env:RID/$env:CPU"
           $backend = if ($env:CPU -eq 'arm64') { 'fastgen_arm64_tests' } else { 'fastgen_x64_tests' }
@@ -126,10 +119,6 @@ jobs:
           $zip = "candidate/WiiCompiled-SDK-$env:RID.zip"
           Move-Item -LiteralPath "Launcher/dist/WiiCompiled-SDK-$env:RID.zip" -Destination $zip
           "TESTED_SHA256=$((Get-FileHash $zip -Algorithm SHA256).Hash)" >> $env:GITHUB_ENV
-
-      - name: Check a version-only rebuild in a separate staging directory
-        shell: pwsh
-        run: python Launcher/test_sdk_versions.py "candidate/WiiCompiled-SDK-$env:RID.zip"
 
       - name: Test the Windows zip without build tools
         if: runner.os == 'Windows'

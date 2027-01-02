@@ -8,7 +8,6 @@ internal enum AppMode
     Uninstall,
     SilentUninstall,
     UninstallWorker,
-    SelfTest,
     LaunchBase,
     LaunchRetro,
     CheckProducts,
@@ -62,7 +61,6 @@ internal sealed class CommandLine
                 case "--uninstall": result.Mode = AppMode.Uninstall; break;
                 case "--silent-uninstall": result.Mode = AppMode.SilentUninstall; result.Quiet = true; break;
                 case "--uninstall-worker": result.Mode = AppMode.UninstallWorker; break;
-                case "--self-test": result.Mode = AppMode.SelfTest; break;
                 case "--launch-base": result.Mode = AppMode.LaunchBase; break;
                 case "--launch-retro": result.Mode = AppMode.LaunchRetro; break;
                 case "--check-products": result.Mode = AppMode.CheckProducts; break;

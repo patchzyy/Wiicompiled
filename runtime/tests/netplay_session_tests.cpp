@@ -12,13 +12,13 @@
 #include "netplay_input.h"
 #include "netplay_session.h"
 #include "system_bridge.h"
+#include "test_check.h"
 
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -32,10 +32,6 @@ std::vector<std::string> events;
 std::string details;
 int exitCode = 0;
 std::future<bool> hungUp;
-
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 #if defined(_WIN32)
 using Socket = SOCKET;
@@ -138,13 +134,7 @@ int main() {
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 1;
 #endif
-    try {
-        FailedReadbackTellsThePlayerAndLeavesFirst();
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "%s\n", error.what());
-        // the launcher thread may still wait for a game that never came
-        std::_Exit(1);
-    }
+    FailedReadbackTellsThePlayerAndLeavesFirst();
     std::puts("netplay session tests passed");
     return 0;
 }

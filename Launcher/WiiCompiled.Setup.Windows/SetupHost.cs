@@ -3,7 +3,7 @@ using WiiCompiled.Setup.Products;
 
 namespace WiiCompiled.Setup.Windows;
 
-/// <summary>Everything an operation uses outside its own folders. Self-tests replace parts of it.</summary>
+/// <summary>Everything an operation uses outside its own folders. Tests replace parts of it.</summary>
 internal sealed record SetupHost
 {
     public SdkTools Tools { get; init; } = new();

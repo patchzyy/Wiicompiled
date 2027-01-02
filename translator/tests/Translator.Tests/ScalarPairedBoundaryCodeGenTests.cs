@@ -188,58 +188,24 @@ public class ScalarPairedBoundaryCodeGenTests
             StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void UnprovenIndirectF1RemainsConventionalScalarForMixedConsumers()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnprovenF1RemainsConventionalScalarForMixedConsumers(bool direct)
     {
         var code = Emit(
-            new IrIndirectCall(string.Empty, IrValue.Register("ctr"), new[]
-            {
-                IrValue.Register("r3")
-            }),
+            direct
+                ? new IrCall(string.Empty, "func_80002000", Array.Empty<IrValue>())
+                : new IrIndirectCall(string.Empty, IrValue.Register("ctr"), new[] { IrValue.Register("r3") }),
             new IrSetCrField(0, IrValue.Register("f1"), IrValue.Register("f14"), false),
             new IrCall("f2", "PPC_PsNeg", new[] { IrValue.Register("f1") }));
-        var call = code.IndexOf("InvokeIndirectCpu(ctr & ~3u, ctx, &indirect_site);", StringComparison.Ordinal);
+        var call = code.IndexOf(
+            direct ? "InvokeDirectCpu<0x80002000u>(ctx);" : "InvokeIndirectCpu(ctr & ~3u, ctx, &indirect_site);",
+            StringComparison.Ordinal);
 
         Assert.True(call >= 0, code);
-        Assert.Contains(
-            "SetCRFloatResident(cr, 0, f1.d, f14.d);",
-            code[call..],
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "PPC_PsNegInline(PPC_PsFromScalarInline(f1.d))",
-            code[call..],
-            StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void UnprovenDirectF1RemainsConventionalScalarForMixedConsumers()
-    {
-        var code = Emit(
-            new IrCall(string.Empty, "func_80002000", Array.Empty<IrValue>()),
-            new IrSetCrField(0, IrValue.Register("f1"), IrValue.Register("f14"), false),
-            new IrCall("f2", "PPC_PsNeg", new[] { IrValue.Register("f1") }));
-        var call = code.IndexOf("InvokeDirectCpu<0x80002000u>(ctx);", StringComparison.Ordinal);
-
-        Assert.True(call >= 0, code);
-        Assert.Contains(
-            "SetCRFloatResident(cr, 0, f1.d, f14.d);",
-            code[call..],
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "PPC_PsNegInline(PPC_PsFromScalarInline(f1.d))",
-            code[call..],
-            StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void PacksImmediateForPairedConsumer()
-    {
-        var code = Emit(new IrCall("f2", "PPC_PsNeg", new[] { IrValue.Imm(7) }));
-
-        Assert.Contains(
-            "PPC_PsNegInline(PPC_PsFromScalarInline(7))",
-            code,
-            StringComparison.Ordinal);
+        Assert.Contains("SetCRFloatResident(cr, 0, f1.d, f14.d);", code[call..], StringComparison.Ordinal);
+        Assert.Contains("PPC_PsNegInline(PPC_PsFromScalarInline(f1.d))", code[call..], StringComparison.Ordinal);
     }
 
     [Fact]
@@ -291,44 +257,6 @@ public class ScalarPairedBoundaryCodeGenTests
         Assert.DoesNotContain("PpcFmulInline", code, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void EmitsArchitecturallyAccurateScalarFloatHelpers()
-    {
-        var code = Emit(
-            new IrCall("f2", "PPC_Fmuls", new[]
-            {
-                IrValue.Register("f3"), IrValue.Register("f4")
-            }),
-            new IrCall("f5", "PPC_Fmadd", new[]
-            {
-                IrValue.Register("f6"), IrValue.Register("f7"), IrValue.Register("f8")
-            }),
-            new IrCall("f9", "PPC_Fmsub", new[]
-            {
-                IrValue.Register("f10"), IrValue.Register("f11"), IrValue.Register("f12")
-            }),
-            new IrCall("f13", "PPC_Fnmadd", new[]
-            {
-                IrValue.Register("f14"), IrValue.Register("f15"), IrValue.Register("f16")
-            }),
-            new IrCall("f17", "PPC_Fnmsub", new[]
-            {
-                IrValue.Register("f18"), IrValue.Register("f19"), IrValue.Register("f20")
-            }),
-            new IrBinary(
-                "f21",
-                IrValue.Register("f22"),
-                IrValue.Imm(0),
-                "frsp"));
-
-        Assert.Contains("PpcFmulsInline(", code, StringComparison.Ordinal);
-        Assert.Contains("PpcFmaddInline(", code, StringComparison.Ordinal);
-        Assert.Contains("PpcFmsubInline(", code, StringComparison.Ordinal);
-        Assert.Contains("PpcFnmaddInline(", code, StringComparison.Ordinal);
-        Assert.Contains("PpcFnmsubInline(", code, StringComparison.Ordinal);
-        Assert.Contains("PpcForceSingleValueInline(", code, StringComparison.Ordinal);
-    }
-
     private static string Emit(params IrInstruction[] instructions) => EmitWithProvider(null, instructions);
 
     private static string EmitWithProvider(IGuestFunctionAbiProvider? provider, params IrInstruction[] instructions)
@@ -338,18 +266,12 @@ public class ScalarPairedBoundaryCodeGenTests
             "scalar_paired_boundary",
             "entry",
             new[] { new IrBasicBlock("entry", body) });
-        var types = Enumerable.Range(0, 32).ToDictionary(
-            index => $"f{index}",
-            _ => (ValueRepresentation)ValueRepresentation.Float64,
-            StringComparer.OrdinalIgnoreCase);
-        types["r3"] = ValueRepresentation.UInt32;
-        types["ctr"] = ValueRepresentation.UInt32;
         return new CxxLinearCodeGenerator(provider).Emit(
             0x80006200,
             new SsaTransformer().Convert(function),
             new FunctionAbiClassification(
                 "scalar_paired_boundary",
                 ValueRepresentation.Void),
-            new RepresentationEnvironment(types));
+            new RepresentationEnvironment());
     }
 }

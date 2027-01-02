@@ -1,5 +1,6 @@
 #include "isa/ppc_isa_cr.h"
 #include "isa/ppc_isa_int.h"
+#include "test_check.h"
 
 #include <array>
 #include <cfenv>
@@ -11,10 +12,6 @@
 #include <stdexcept>
 
 namespace {
-
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 double FromBits(uint64_t bits) {
     double value;

@@ -1,4 +1,5 @@
 #include "discord_presence_protocol.h"
+#include "test_check.h"
 
 #include <cstdio>
 #include <stdexcept>
@@ -8,10 +9,6 @@ namespace {
 
 using namespace DiscordPresence;
 using namespace DiscordPresence::Protocol;
-
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 bool Contains(const std::string& text, const std::string& needle) {
     return text.find(needle) != std::string::npos;

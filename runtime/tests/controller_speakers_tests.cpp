@@ -1,9 +1,7 @@
 #include "controller_speakers.h"
+#include "test_check.h"
 
 #include <algorithm>
-#include <cstdio>
-
-#define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "failed: %s\n", #expr); return 1; } } while (0)
 
 int main() {
     using namespace ControllerSpeakers;

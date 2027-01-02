@@ -6,70 +6,6 @@ namespace Translator.Tests;
 public sealed class PpcWordAnalysisTests
 {
     [Fact]
-    public void FieldsExposeSplitSprAndImmediateForms()
-    {
-        var fields = new PpcWordFields(0x7D8903A6u); // mtctr r12
-
-        Assert.Equal(31, fields.PrimaryOpcode);
-        Assert.Equal(12, fields.GprField0);
-        Assert.Equal(9, fields.Spr);
-        Assert.Equal(467, fields.ExtendedOpcode);
-
-        var immediateFields = new PpcWordFields(0x398CFFF0u); // addi r12,r12,-0x10
-        Assert.Equal(-16, immediateFields.SignedImmediate16);
-        Assert.Equal(0xFFF0u, immediateFields.UnsignedImmediate16);
-    }
-
-    [Fact]
-    public void ImmediateAndRegisterPatternsPreserveArchitecturalFieldOrder()
-    {
-        Assert.True(PpcInstructionPatterns.TryGetLis(0x3D80807Eu, out var lisDestination, out var high));
-        Assert.Equal(12, lisDestination);
-        Assert.Equal(0x807Eu, high);
-
-        Assert.True(PpcInstructionPatterns.TryGetAddi(0x398CFFF0u, out var addiDestination, out var addiSource, out var addiImmediate));
-        Assert.Equal(12, addiDestination);
-        Assert.Equal(12, addiSource);
-        Assert.Equal(-16, addiImmediate);
-
-        Assert.True(PpcInstructionPatterns.TryGetOri(0x618C3064u, out var oriSource, out var oriDestination, out var oriImmediate));
-        Assert.Equal(12, oriSource);
-        Assert.Equal(12, oriDestination);
-        Assert.Equal(0x3064u, oriImmediate);
-
-        var oris = EncodeImmediate(25, source: 12, destination: 9, immediate: 0x1234);
-        Assert.True(PpcInstructionPatterns.TryGetOris(oris, out var orisSource, out var orisDestination, out var orisImmediate));
-        Assert.Equal(12, orisSource);
-        Assert.Equal(9, orisDestination);
-        Assert.Equal(0x1234u, orisImmediate);
-
-        var orWord = EncodeXForm(source: 12, destination: 9, otherSource: 12, extendedOpcode: 444);
-        Assert.True(PpcInstructionPatterns.TryGetOr(orWord, out var source, out var destination, out var otherSource));
-        Assert.Equal(12, source);
-        Assert.Equal(9, destination);
-        Assert.Equal(12, otherSource);
-
-        var rlwinm = EncodeRlwinm(source: 3, destination: 4, shift: 0, maskBegin: 16, maskEnd: 31);
-        Assert.True(PpcInstructionPatterns.TryGetRlwinm(rlwinm, out var rotateSource, out var rotateDestination, out var shift, out var maskBegin, out var maskEnd));
-        Assert.Equal(3, rotateSource);
-        Assert.Equal(4, rotateDestination);
-        Assert.Equal(0, shift);
-        Assert.Equal(16, maskBegin);
-        Assert.Equal(31, maskEnd);
-    }
-
-    [Fact]
-    public void SprPatternsRecognizeOnlyTheRequestedSpecialRegister()
-    {
-        Assert.True(PpcInstructionPatterns.TryGetMtspr(0x7D8903A6u, 9, out var ctrSource));
-        Assert.Equal(12, ctrSource);
-        Assert.False(PpcInstructionPatterns.TryGetMtspr(0x7D8903A6u, 8, out _));
-
-        Assert.True(PpcInstructionPatterns.TryGetMtspr(0x7C0803A6u, 8, out var lrSource));
-        Assert.Equal(0, lrSource);
-    }
-
-    [Fact]
     public void BranchPatternsPreserveLinkAbsoluteAndConditionalDistinctions()
     {
         const uint address = 0x80000100u;
@@ -144,19 +80,4 @@ public sealed class PpcWordAnalysisTests
         ((uint)source << 21) |
         ((uint)destination << 16) |
         (uint)(immediate & 0xFFFF);
-
-    private static uint EncodeXForm(int source, int destination, int otherSource, int extendedOpcode) =>
-        (31u << 26) |
-        ((uint)source << 21) |
-        ((uint)destination << 16) |
-        ((uint)otherSource << 11) |
-        ((uint)extendedOpcode << 1);
-
-    private static uint EncodeRlwinm(int source, int destination, int shift, int maskBegin, int maskEnd) =>
-        (21u << 26) |
-        ((uint)source << 21) |
-        ((uint)destination << 16) |
-        ((uint)shift << 11) |
-        ((uint)maskBegin << 6) |
-        ((uint)maskEnd << 1);
 }

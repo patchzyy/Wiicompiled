@@ -1,12 +1,11 @@
 #pragma once
 
-#include "../memory_slow_test_support.h"
+#include "../guest_memory_stubs.h"
 
 #include <array>
 #include <cstring>
 #include <utility>
 #include <vector>
-
 
 namespace TextureBindingTest {
 std::array<uint8_t, 4 * 1024 * 1024> memory{};
@@ -28,9 +27,6 @@ uint8_t* Pointer(uint32_t address, size_t length) {
 }
 } // namespace TextureBindingTest
 
-Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::string_view reason)
-    : std::runtime_error(std::string(reason)), address_(address), length_(length), reason_(reason) {}
-
 bool Memory::Contains(uint32_t address, size_t length) {
     ++TextureBindingTest::rangeChecks;
     try {
@@ -43,19 +39,6 @@ bool Memory::Contains(uint32_t address, size_t length) {
 uint8_t* Memory::GetPointer(uint32_t address) { return TextureBindingTest::Pointer(address, 1); }
 uint8_t* Memory::GetPointer(uint32_t address, size_t length) { return TextureBindingTest::Pointer(address, length); }
 
-uint8_t MemoryInline::Read8Slow(uint32_t address) { return *TextureBindingTest::Pointer(address, 1); }
-uint16_t MemoryInline::Read16Slow(uint32_t address) { return BigEndian::Read16(TextureBindingTest::Pointer(address, 2)); }
-uint32_t MemoryInline::Read32Slow(uint32_t address) { return BigEndian::Read32(TextureBindingTest::Pointer(address, 4)); }
-uint64_t MemoryInline::Read64Slow(uint32_t address) {
-    return (static_cast<uint64_t>(Read32Slow(address)) << 32) | Read32Slow(address + 4);
-}
-void MemoryInline::Write8Slow(uint32_t address, uint8_t value) { *TextureBindingTest::Pointer(address, 1) = value; }
-void MemoryInline::Write16Slow(uint32_t address, uint16_t value) {
-    BigEndian::Write16(TextureBindingTest::Pointer(address, 2), value);
-}
-void MemoryInline::Write32Slow(uint32_t address, uint32_t value) {
-    BigEndian::Write32(TextureBindingTest::Pointer(address, 4), value);
-}
 void MemoryInline::WriteFloat32Slow(uint32_t address, double value) {
     const float narrowed = static_cast<float>(value);
     uint32_t bits;

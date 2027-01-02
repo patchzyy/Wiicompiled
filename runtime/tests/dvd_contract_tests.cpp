@@ -3,6 +3,7 @@
 #include "runtime_product.h"
 #include "../src/hle/storage/dvd_read.h"
 #include "../src/hle/storage/es_view.h"
+#include "test_check.h"
 
 #include <chrono>
 #include <filesystem>
@@ -11,7 +12,6 @@
 #include <iostream>
 #include <set>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -21,10 +21,6 @@ using DvdFstContract::RegisteredFile;
 constexpr uint64_t kDiscEnd = UINT64_C(0x118240000);
 constexpr uint64_t kAddressSpace = UINT64_C(4) << 32;
 constexpr uint32_t kLarge = 0xF0000000u;
-
-void Require(bool condition, const std::string& message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 uint64_t Start(const RegisteredFile& file) {
     return static_cast<uint64_t>(file.discOffsetWords) * 4u;
@@ -595,41 +591,32 @@ void StreamViewsSurviveEviction() {
 } // namespace
 
 int main() {
-    int failures = 0;
-    const auto run = [&](const char* name, void (*test)()) {
-        try {
-            test();
-        } catch (const std::exception& error) {
-            std::cerr << "FAILED " << name << ": " << error.what() << '\n';
-            ++failures;
-        }
-    };
-    run("linked image", ReadsLinkedFilesAtPartitionOffsets);
-    run("required disc files", RequiredFilesUseMergedDiscPaths);
-    run("program offsets", ProgramOffsetsUsePublishedFiles);
-    run("disc read padding", DiscReadsAllowOnlyFinalBlockPadding);
-    run("read completion order", ReadCompletionsPreserveOrder);
-    run("read completion time", ReadsAreAnsweredInTime);
-    run("read chunk sizes", ReadChunkSizes);
-    run("dma result", DmaFailuresReturnDriveInterrupts);
-    run("drive register reads", DriveRegisterReads);
-    run("disc id", DiscIdPreservesRevisionAndStreamingFlags);
-    run("disc metadata views", DiscMetadataViews);
-    run("boot file placement", BootFilesUsePartitionAddresses);
-    run("partition reads", PartitionReadsSpanDiscContents);
-    run("fst name bounds", FstNamesStayWithinTheStringTable);
-    run("wii disc offsets", WiiReadsUseWordOffsetsAndByteLengths);
-    run("shared host file", SharedHostFileSharesOneExtent);
-    run("replaced registrations", ReplacedRegistrationsTakeNoSpace);
-    run("content past the address space", ContentPastTheAddressSpaceStillBoots);
-    run("filled space", FilledSpaceLeavesRoomForMinimalExtents);
-    run("placed files", PlacedFilesKeepTheirOffsets);
-    run("folder order", FolderOrderDoesNotMoveFiles);
-    run("system files", OnlyDiscFilesCountAsSystemFiles);
-    run("room layout", RoomsShareOneDiscLayout);
+    ReadsLinkedFilesAtPartitionOffsets();
+    RequiredFilesUseMergedDiscPaths();
+    ProgramOffsetsUsePublishedFiles();
+    DiscReadsAllowOnlyFinalBlockPadding();
+    ReadCompletionsPreserveOrder();
+    ReadsAreAnsweredInTime();
+    ReadChunkSizes();
+    DmaFailuresReturnDriveInterrupts();
+    DriveRegisterReads();
+    DiscIdPreservesRevisionAndStreamingFlags();
+    DiscMetadataViews();
+    BootFilesUsePartitionAddresses();
+    PartitionReadsSpanDiscContents();
+    FstNamesStayWithinTheStringTable();
+    WiiReadsUseWordOffsetsAndByteLengths();
+    SharedHostFileSharesOneExtent();
+    ReplacedRegistrationsTakeNoSpace();
+    ContentPastTheAddressSpaceStillBoots();
+    FilledSpaceLeavesRoomForMinimalExtents();
+    PlacedFilesKeepTheirOffsets();
+    FolderOrderDoesNotMoveFiles();
+    OnlyDiscFilesCountAsSystemFiles();
+    RoomsShareOneDiscLayout();
 #ifdef _WIN32
-    run("stream cache", StreamViewsSurviveEviction);
+    StreamViewsSurviveEviction();
 #endif
-    if (failures == 0) std::cout << "dvd contract tests passed\n";
-    return failures == 0 ? 0 : 1;
+    std::cout << "dvd contract tests passed\n";
+    return 0;
 }

@@ -1,5 +1,6 @@
 #include "nand_settings.h"
 #include "netplay_nand.h"
+#include "test_check.h"
 
 #include <algorithm>
 #include <chrono>
@@ -7,12 +8,6 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
-
-static void Require(bool condition, const char* message = "NAND settings check failed") {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
 
 static std::string ReadBytes(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
@@ -107,8 +102,8 @@ int main() {
         }
         Require(EncodeNew("000000001") == golden, "Exact Dolphin writer golden fixture");
         std::string error;
-        Require(!RuntimeNandSettings::Read(root));
-        Require(!std::filesystem::exists(root));
+        CHECK(!RuntimeNandSettings::Read(root));
+        CHECK(!std::filesystem::exists(root));
         NetplayProfiles(root / "netplay");
         std::filesystem::create_directories(path.parent_path());
         const auto scratchParent = root / "scratch-collisions";
@@ -162,29 +157,29 @@ int main() {
             output.write(reinterpret_cast<const char*>(fixture.data()), fixture.size());
         }
         auto settings = RuntimeNandSettings::Read(root);
-        Require(settings && RuntimeNandSettings::HasIdentity(*settings));
-        Require(settings->at("SERNO") == "987654321" && settings->at("CODE") == "LU");
-        Require(settings->at("AREA") == "USA" && settings->at("GAME") == "US");
+        CHECK(settings && RuntimeNandSettings::HasIdentity(*settings));
+        CHECK(settings->at("SERNO") == "987654321" && settings->at("CODE") == "LU");
+        CHECK(settings->at("AREA") == "USA" && settings->at("GAME") == "US");
         Require(Ensure(root, error, {}, 1800000123), "Existing imported NAND must work");
         std::array<uint8_t, 256> after{};
         {
             std::ifstream input(path, std::ios::binary);
             input.read(reinterpret_cast<char*>(after.data()), after.size());
         }
-        Require(after == fixture);
+        CHECK(after == fixture);
         for (const auto serial : {"", "000000000", "0000000000", "00000000001", "4294967296", "123ABC789"}) {
             (*settings)["SERNO"] = serial;
-            Require(!RuntimeNandSettings::HasIdentity(*settings));
+            CHECK(!RuntimeNandSettings::HasIdentity(*settings));
         }
         (*settings)["SERNO"] = "012345678";
-        Require(RuntimeNandSettings::HasIdentity(*settings));
+        CHECK(RuntimeNandSettings::HasIdentity(*settings));
         (*settings)["CODE"] = "TOOLONG";
-        Require(!RuntimeNandSettings::HasIdentity(*settings));
+        CHECK(!RuntimeNandSettings::HasIdentity(*settings));
         (*settings)["CODE"] = "LEH";
         settings->erase("GAME");
-        Require(!RuntimeNandSettings::HasIdentity(*settings));
+        CHECK(!RuntimeNandSettings::HasIdentity(*settings));
         std::filesystem::resize_file(path, 128);
-        Require(!RuntimeNandSettings::Read(root));
+        CHECK(!RuntimeNandSettings::Read(root));
         const auto damaged = ReadBytes(path);
         Require(!Ensure(root, error, {}, 1800000123), "Do not replace a truncated identity");
         Require(ReadBytes(path) == damaged, "Damaged file must remain untouched");
@@ -229,18 +224,18 @@ int main() {
             return error.substr(start, error.find(')') - start);
         };
         Bytes repeated{};
-        Require(problemOf(repeated) == "file is all zeros");
+        CHECK(problemOf(repeated) == "file is all zeros");
         repeated.fill(0xFF);
-        Require(problemOf(repeated) == "file is one repeated byte");
+        CHECK(problemOf(repeated) == "file is one repeated byte");
         Bytes unencrypted{};
         std::copy(plain.begin(), plain.end(), unencrypted.begin());
-        Require(problemOf(unencrypted) == "file is not encrypted");
-        Require(problemOf(encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=98765432A\r\nGAME=US\r\n")) == "SERNO not a number");
-        Require(problemOf(encrypt("AREA=\r\nCODE=LU\r\nSERNO=000000000\r\n")) ==
+        CHECK(problemOf(unencrypted) == "file is not encrypted");
+        CHECK(problemOf(encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=98765432A\r\nGAME=US\r\n")) == "SERNO not a number");
+        CHECK(problemOf(encrypt("AREA=\r\nCODE=LU\r\nSERNO=000000000\r\n")) ==
                 "SERNO all zeros, AREA empty, GAME missing");
-        Require(problemOf(encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=9876543210\r\nGAME=US\r\n")) == "SERNO out of range");
-        Require(problemOf(encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=00000000001\r\nGAME=US\r\n")) == "SERNO too long");
-        Require(problemOf(encrypt("AREA USA CODE LU SERNO 987654321")) ==
+        CHECK(problemOf(encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=9876543210\r\nGAME=US\r\n")) == "SERNO out of range");
+        CHECK(problemOf(encrypt("AREA=USA\r\nCODE=LU\r\nSERNO=00000000001\r\nGAME=US\r\n")) == "SERNO too long");
+        CHECK(problemOf(encrypt("AREA USA CODE LU SERNO 987654321")) ==
                 "SERNO missing, CODE missing, AREA missing, GAME missing");
         for (size_t i = 0; i < fixture.size(); ++i) {
             for (unsigned value = 0; value < 256; ++value) {

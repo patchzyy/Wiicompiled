@@ -4,6 +4,7 @@
 // MKW_INDIRECT_DISPATCH_CROSSCHECK, which checks every lookup against the record lookup.
 #include "abi_bridge.h"
 #include "system_bridge.h"
+#include "test_check.h"
 
 #include <csignal>
 #include <cstdint>
@@ -28,14 +29,6 @@ void FatalMissingGuestTarget(uint32_t target, CpuContext*) noexcept {
 } // namespace RuntimeCrash
 
 namespace {
-
-int g_failures = 0;
-void Require(bool condition, const char* message) {
-    if (!condition) {
-        std::fprintf(stderr, "FAIL: %s\n", message);
-        ++g_failures;
-    }
-}
 
 uint32_t g_ran = 0;
 uint32_t g_seenExecution = 0;
@@ -290,10 +283,6 @@ int main(int argc, char**) {
         Require(TryGetCpuContext() == nullptr, "no context: no context is left behind");
     }
 
-    if (g_failures != 0) {
-        std::fprintf(stderr, "%d failure(s)\n", g_failures);
-        return 1;
-    }
     std::printf("ok\n");
     return 0;
 }

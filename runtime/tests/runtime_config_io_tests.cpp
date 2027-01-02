@@ -1,5 +1,6 @@
 #include "runtime_config.h"
 #include "volume_persistence.h"
+#include "test_check.h"
 
 #include <iostream>
 #include <iterator>
@@ -7,9 +8,6 @@
 #include <thread>
 
 namespace {
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 std::string Read(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};

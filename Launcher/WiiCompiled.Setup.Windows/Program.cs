@@ -6,9 +6,7 @@ using WiiCompiled.Setup.Products;
 
 internal static class Program
 {
-    private static int Main(string[] args) => Run(args, PlatformChecks.EnsureSupportedHost);
-
-    internal static int Run(string[] args, Action ensureSupportedHost)
+    private static int Main(string[] args)
     {
         var progressJson = CommandLine.WantsProgressJson(args);
 
@@ -44,10 +42,7 @@ internal static class Program
                 return ConsoleCommands.Help();
 
             // Version and help stay available so callers can identify the setup on any host.
-            ensureSupportedHost();
-
-            if (command.Mode == AppMode.SelfTest)
-                return SelfTests.Run();
+            PlatformChecks.EnsureSupportedHost();
 
             if (command.Mode == AppMode.VerifyInputs)
                 return ConsoleCommands.VerifyInputs(command);

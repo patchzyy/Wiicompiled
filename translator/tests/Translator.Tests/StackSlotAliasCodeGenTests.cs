@@ -348,13 +348,15 @@ public sealed class StackSlotAliasCodeGenTests
     }
 
     [Fact]
-    public void IndirectExitCanReadTheSpill()
+    public void GuestCodeAfterTheReloadCanReadTheSpill()
     {
-        var code = EmitBlocks(new IrBasicBlock("entry", [
+        var indirectExit = EmitBlocks(new IrBasicBlock("entry", [
             ConvertWord(), Spill(), Reload(), new IrIndirectJump(Reg("ctr"))
         ]));
+        var guestCall = Emit(ConvertWord(), Spill(), Reload(), new IrCall("", "func_80002000", []));
 
-        Assert.Contains("FlatWriteRamFloat64D<-16>", code);
+        Assert.Contains("FlatWriteRamFloat64D<-16>", indirectExit);
+        Assert.Contains("FlatWriteRamFloat64D<-16>", guestCall);
     }
 
     [Fact]

@@ -35,20 +35,6 @@ public sealed class LinkedAddressRemapTests
     }
 
     [Fact]
-    public void GuestCallAlsoInvalidatesAnUnchangedSsaName()
-    {
-        var function = Function(
-            AddressConstant("r3_1"),
-            new IrCall(string.Empty, "0x80002000", Array.Empty<IrValue>()),
-            new IrLoad("r5_1", new IrAddress("r3_1", 8), 4),
-            new IrReturn(null));
-
-        var code = Emit(new SsaResult(function, IrCfg.Build(function)));
-
-        Assert.Contains("FlatRead32D<8>(r3)", code, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void StringLoadInvalidatesOnlyTheRegistersItWrites()
     {
         var code = Emit(

@@ -24,7 +24,7 @@ public sealed class RegisterResidencyAccuracyTests
         return new CxxLinearCodeGenerator().Emit(
             0x80001000, new SsaTransformer().Convert(caller),
             new FunctionAbiClassification(caller.Name, ValueRepresentation.Void),
-            new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>()),
+            new RepresentationEnvironment(),
             guestAbiContracts: contracts,
             stateFreeAbiContracts: stateFree ? contracts : null,
             stateFreeCallSymbols: stateFree ? new Dictionary<uint, string> { [Target] = "store_native" } : null);

@@ -64,31 +64,6 @@ internal static class InputValidation
                 $"{RegionFromGameId(release.GameId)} ({release.GameId})")) +
             $". The selected image is {header.GameId} ({header.InternalName}, {header.Region}).");
 
-    // Forwarding wrappers over WiiCompiled.Setup.Common.RetroWfcPayload that require the game id,
-    // so no caller here can silently fall back to one region's payload.
-    public static string ValidateStagedRetroWfcPayloadDirectory(string stagedDirectory, string gameId,
-        RSAParameters? signingKey = null) =>
-        RetroWfcPayload.ValidateStagedRetroWfcPayloadDirectory(stagedDirectory, gameId, signingKey);
-
-    public static string ResolveRetroWfcPayloadFile(string stagedDirectory, string gameId,
-        RSAParameters? signingKey = null) =>
-        RetroWfcPayload.ResolveRetroWfcPayloadFile(stagedDirectory, gameId, signingKey);
-
-    public static string ComputeRetroWfcPayloadSha256(string stagedDirectory, string gameId,
-        RSAParameters? signingKey = null) =>
-        RetroWfcPayload.ComputeRetroWfcPayloadSha256(stagedDirectory, gameId, signingKey);
-
-    public static void ValidateRetroWfcPayloadUri(string uriText) =>
-        RetroWfcPayload.ValidateRetroWfcPayloadUri(uriText);
-
-    public static Task<RetroWfcPayloadSnapshot> DownloadRetroWfcPayloadAsync(string uriText,
-        string destinationDirectory, CancellationToken cancellationToken) =>
-        RetroWfcPayload.DownloadRetroWfcPayloadAsync(uriText, destinationDirectory, cancellationToken);
-
-    internal static bool IsTransientRetroWfcDownloadFailure(Exception exception,
-        CancellationToken cancellationToken) =>
-        RetroWfcPayload.IsTransientRetroWfcDownloadFailure(exception, cancellationToken);
-
     public static string Sha256File(string path)
     {
         using var stream = File.OpenRead(path);

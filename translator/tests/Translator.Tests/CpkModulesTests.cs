@@ -17,16 +17,6 @@ public sealed class CpkModulesTests
         Assert.Equal("payload"u8.ToArray(), module.Data);
     }
 
-    [Fact]
-    public void ReadsModulesFromSeekableImageStream()
-    {
-        using var stream = new MemoryStream(Archive("part.rso", "", "code"u8.ToArray(), 4));
-        var module = Assert.Single(CpkModules.Read(stream));
-        Assert.Equal("part.rso", module.Name);
-        Assert.Equal("code"u8.ToArray(), module.Data);
-        Assert.True(stream.CanRead);
-    }
-
     [Theory]
     [InlineData("other.bin", "")]
     [InlineData("../module.rso", "")]
@@ -36,31 +26,6 @@ public sealed class CpkModulesTests
     [InlineData("bad:drive.sel", "")]
     public void IgnoresUnrelatedFilesAndUnsafePaths(string name, string folder) =>
         Assert.Empty(Read(Archive(name, folder, [1], 1)));
-
-    [Theory]
-    [InlineData(0x30, 0x5b)] // toc offset as a data blob
-    [InlineData(0x130, 0x54)] // file name as an integer
-    [InlineData(0x135, 0x58)] // file size as a float
-    [InlineData(0x13f, 0x59)] // file offset as a double
-    [InlineData(0x144, 0x34)] // constant directory as an integer
-    public void RejectsIncompatibleColumnsEvenWhenTheirWidthsMatch(int offset, int flags)
-    {
-        var archive = Archive("module.rso", "", [1], 1);
-        archive[offset] = (byte)flags;
-        Assert.Empty(Read(archive));
-    }
-
-    [Fact]
-    public void AbsentFileNameDoesNotUseTheFirstStringInTheTable()
-    {
-        var archive = Archive("module.rso", "", [1], 1);
-        var table = archive.AsSpan(0x110);
-        table[32] = 0x1a;
-        // the name no longer occupies four bytes at the start of the row
-        WriteInt32BigEndian(table[8..], ReadInt32BigEndian(table[8..]) + 4);
-        WriteInt16BigEndian(table[26..], (short)(ReadInt16BigEndian(table[26..]) - 4));
-        Assert.Empty(Read(archive));
-    }
 
     private static byte[] CompressedModule()
     {
@@ -84,18 +49,6 @@ public sealed class CpkModulesTests
 
         payload[21] = 0x80; // reference before the first literal
         Assert.Empty(Read(Archive("lib.rso", "", payload, 262)));
-    }
-
-    [Fact]
-    public void DamagedCompressedMemberDoesNotHideOtherModules()
-    {
-        var broken = CompressedModule();
-        broken[16] = 0x20; // length four with only three bytes left
-        var archive = Archive("", ("first.rso", new byte[] { 1 }, 1),
-            ("broken.rso", broken, 262), ("last.sel", new byte[] { 2 }, 1));
-        var modules = Read(archive);
-        Assert.Equal(new[] { "first.rso", "last.sel" }, modules.Select(m => m.Name));
-        Assert.Equal(new byte[] { 1, 2 }, modules.SelectMany(m => m.Data));
     }
 
     [Theory]

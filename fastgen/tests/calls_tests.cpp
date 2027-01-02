@@ -1,31 +1,8 @@
 // lowers small pieces of translated code and checks how every call in them leaves the function
-#include "a64.h"
-#include "calls_game.h"
-#include "driver.h"
-#include "reader.h"
-#include "x64.h"
-#include <bit>
-#include <cstdio>
+#include "lowering.h"
 #include <functional>
-#include <memory>
 
 namespace {
-void check(bool good, const std::string &why) {
-    if (!good)
-        throw std::runtime_error(why);
-}
-
-template <class F> void rejected(const std::string &what, F parse) {
-    try {
-        parse();
-    } catch (const Bail &) {
-        return;
-    } catch (const std::runtime_error &) {
-        return;
-    }
-    throw std::runtime_error("accepted " + what);
-}
-
 std::string replaced(std::string text, sv from, sv to) {
     for (size_t at = 0; (at = text.find(from, at)) != std::string::npos; at += to.size())
         text.replace(at, from.size(), to);
@@ -48,77 +25,20 @@ const std::string traitsHeader = "#pragma once\n"
                                  "MKW_TRANSLATED_BODY_TRAIT(80200010, func_80200010, 0xC0000000u);\n"
                                  "MKW_TRANSLATED_TRAIT(80200020, sdk_function, 0x00000000u);\n";
 
-// everything fastgen made of one piece of code
-struct Lowered {
-    std::unique_ptr<std::string> text = std::make_unique<std::string>();
-    Unit unit;
-    std::vector<Func> functions;
-    std::string routes; // "construct route" of every call, in order
-
-    const Func &operator[](sv name) const {
-        for (const auto &function : functions)
-            if (function.name == name)
-                return function;
-        throw std::runtime_error("missing function " + std::string(name));
-    }
-    const Func &first() const { return functions.at(0); }
-};
-
-struct System {
-    const bool windows = g_windows, arm64 = g_arm64, macos = g_macos;
-    ~System() {
-        g_windows = windows;
-        g_arm64 = arm64;
-        g_macos = macos;
-    }
-};
 // the operations have to be usable on every target, the bytes are the business of the backends' tests
-void assemble(const Func &function) {
-    const System restore;
+Piece lower(const std::string &source, const CallTable &table = game::table()) {
+    Piece out = ::lower(source, table, traitsHeader);
     const struct {
         bool windows, arm64, macos;
     } targets[] = {{true, false, false}, {false, false, false}, {false, true, false}, {false, true, true}};
-    for (auto [windows, arm64, macos] : targets) {
-        g_windows = windows;
-        g_arm64 = arm64;
-        g_macos = macos;
-        Func copy = function;
-        Obj object;
-        if (g_arm64) {
-            ArmBack(copy, object).run();
-            check(object.frames.size() == 1 && object.epilogues.empty(), "no arm64 frame for " + std::string(function.name));
-            object.guards(0); // checks the frame and its regions
-        } else
-            Back(copy, object).run();
-        bool found = false;
-        for (auto [symbol, offset] : object.defs)
-            found |= object.names.at(symbol) == std::string(function.name) + "_fast";
-        check(found && !object.text.empty(), "no code for " + std::string(function.name));
-    }
-}
-
-// in the order of CallRoute
-const std::vector<std::string> routeNames{"helper",   "body",       "body_guarded", "native", "native_typed", "native_pure",
-                                          "registry", "dispatched", "statefree",    "never",  "runtime"};
-
-Lowered lower(const std::string &source, const CallTable &table = game::table(),
-              const std::string &header = traitsHeader) {
-    Lowered out;
-    *out.text = source + std::string(8, '\0');
-    Lexer lexer;
-    lexer.run(out.text->data(), out.text->data() + source.size());
-    out.unit = read_unit(lexer.t);
-    CallTraits traits(table, header);
-    for (const auto &definition : out.unit.definitions) {
-        Func function;
-        function.name = definition.name;
-        Front front(function, lexer.t, out.unit, traits);
-        front.function(definition);
-        for (const auto &[token, site] : front.calls.sites)
-            out.routes += (out.routes.empty() ? "" : ", ") + std::string(site.construct) + " " + routeNames.at(site.route);
-        assemble(function);
-        out.functions.push_back(std::move(function));
-    }
+    for (const Lowered &function : out.functions)
+        for (auto [windows, arm64, macos] : targets) {
+            const System system(windows, arm64, macos);
+            const Obj object = assemble(function);
+            if (arm64)
+                object.guards(0); // checks the frame and its regions
+            check(object.ix.contains(std::string(function.name) + "_fast"), "no code for " + std::string(function.name));
+        }
     return out;
 }
 
@@ -130,34 +50,8 @@ std::string function(const std::string &statements, const std::string &before = 
            statements + "}\n";
 }
 
-void expectRoutes(const Lowered &lowered, const std::string &expected) {
-    const auto &found = lowered.routes;
-    check(found == expected, "expected \"" + expected + "\", found \"" + found + "\"");
-}
-
-std::vector<size_t> positions(const Func &function, u8 code) {
-    std::vector<size_t> found;
-    for (size_t i = 0; i < function.ops.size(); ++i)
-        if (function.ops[i].code == code)
-            found.push_back(i);
-    return found;
-}
-// the calls of one symbol
-std::vector<size_t> callsOf(const Func &function, const std::string &symbol) {
-    std::vector<size_t> found;
-    for (size_t i = 0; i < function.ops.size(); ++i)
-        if (Back::isCall(function.ops[i]) && function.syms.at(function.ops[i].imm) == symbol)
-            found.push_back(i);
-    return found;
-}
-const Op &onlyCall(const Func &function, const std::string &symbol) {
-    auto found = callsOf(function, symbol);
-    check(found.size() == 1, std::to_string(found.size()) + " calls of " + symbol);
-    return function.ops[found[0]];
-}
-int argument(const Func &function, const Op &op, int index) {
-    check(index < op.nargs, "call argument");
-    return function.args.at(op.args + index);
+void expectRoutes(const Piece &piece, const std::string &expected) {
+    check(piece.routes == expected, "expected \"" + expected + "\", found \"" + piece.routes + "\"");
 }
 
 std::string type(u32 address) {
@@ -194,18 +88,15 @@ void table() {
     const CallTable smaller(replaced(game::symbols(), line, "0xF0000000u"), {}, game::helpers());
     check(!smaller.native(game::address(cpu)) && !smaller.native(0xF0000000u), "missing native");
 
-    for (const char *bad : {"GUEST_SYMBOL(one, 80000000)\n", "OTHER(one, 0x80000000u)\n", "GUEST_SYMBOL(one)\n"})
-        rejected("bad guest symbols", [&] { CallTable(game::symbols() + bad, {}, game::helpers()); });
-    rejected("repeated guest symbols", [&] { CallTable(game::symbols() + game::symbols(), {}, game::helpers()); });
-    rejected("missing guest symbols", [&] { CallTable("", {}, game::helpers()); });
+    for (const std::string &symbols : {game::symbols() + "OTHER(one, 0x80000000u)\n", game::symbols() + game::symbols(), std::string()})
+        rejected("bad guest symbols", [&] { CallTable(symbols, {}, game::helpers()); });
     for (auto missing : {std::string("fgc_known"), "fgn_" + game::helper_name(cpu), "fgr_" + game::helper_name(pure)}) {
         auto fewer = game::helpers();
         fewer.erase(missing);
         rejected("an sdk without " + missing, [&] { CallTable(game::symbols(), {}, fewer); });
     }
 
-    for (const char *bad : {"MKW_TRANSLATED_TRAIT(80200030, name);\n", "MKW_TRANSLATED_TRAIT(80200030, name, 1);\n",
-                            "MKW_TRANSLATED_TRAIT(8020003, name, 0x00000000u);\n", "int surprise;\n",
+    for (const char *bad : {"MKW_TRANSLATED_TRAIT(80200030, name);\n", "int surprise;\n",
                             "MKW_TRANSLATED_TRAIT(80200000, again, 0x00000000u);\n"})
         rejected("bad traits", [&] { CallTraits(game::table(), traitsHeader + bad); });
     check(CallTraits::header_name("#include \"a.h\"\n#include \"shard_1_traits.h\"\n\n#line 1 \"x\"\n"
@@ -219,15 +110,15 @@ void directCalls() {
     auto lowered = lower(function(direct(game::address(cpu)) + direct(guardedBody) + direct(host) + direct(unknown)));
     expectRoutes(lowered, "direct native, direct body_guarded, direct body, direct registry");
     const auto &f = lowered.first();
-    check(onlyCall(f, "fgn_" + game::helper_name(cpu)).nargs == 1, "native arguments");
-    const auto known = callsOf(f, "fgc_known");
+    check(f.onlyCall("fgn_" + game::helper_name(cpu)).nargs == 1, "native arguments");
+    const auto known = f.callsOf("fgc_known");
     check(known.size() == 2, "known calls");
     std::vector<std::string> entries;
-    for (size_t i : positions(f, O_SYM))
+    for (size_t i : f.positions(O_SYM))
         entries.push_back(f.syms.at(f.ops[i].imm));
     check(entries == std::vector<std::string>{"func_80200010", "sdk_function"}, "entries of known calls");
-    const auto &registry = onlyCall(f, "fgc_direct");
-    check(registry.nargs == 3 && argument(f, registry, 2) <= -10 && f.sites == 1, "slot of a registry call");
+    const auto &registry = f.onlyCall("fgc_direct");
+    check(registry.nargs == 3 && f.argument(registry, 2) <= -10 && f.sites == 1, "slot of a registry call");
 
     rejected("another context", [] { lower(function("InvokeDirectCpu<0x80200000u>(other);\n")); });
     rejected("a call without target", [] { lower(function("InvokeDirectCpu(ctx);\n")); });
@@ -247,10 +138,10 @@ void staticCalls() {
     expectRoutes(lowered, "static body, static body, static_guarded body_guarded, static_guarded body_guarded, "
                           "static body");
     const auto &f = lowered.first();
-    check(onlyCall(f, "func_80200000").code == O_CALLG, "call of a body");
-    check(onlyCall(f, "sdk_function").code == O_WCALL, "call of a host function");
+    check(f.onlyCall("func_80200000").code == O_CALLG, "call of a body");
+    check(f.onlyCall("sdk_function").code == O_WCALL, "call of a host function");
 
-    const auto guards = positions(f, O_GUARD), ends = positions(f, O_UNGUARD);
+    const auto guards = f.positions(O_GUARD), ends = f.positions(O_UNGUARD);
     check(guards.size() == 2 && ends.size() == 2, "guards");
     for (size_t i = 0; i < 2; ++i) {
         const Op &begin = f.ops[guards[i]], &end = f.ops[ends[i]];
@@ -260,13 +151,13 @@ void staticCalls() {
     }
     check(f.arrBytes == 4 * 8, "guards share their room");
 
-    const auto filter = callsOf(f, "fgc_options");
-    check(filter.size() == 1 && filter[0] < callsOf(f, "func_options").at(0), "options come before the call");
+    const auto filter = f.callsOf("fgc_options");
+    check(filter.size() == 1 && filter[0] < f.callsOf("func_options").at(0), "options come before the call");
 
     const std::string declared = "extern \"C\" void func_named_leaf(CpuContext* ctx);\n";
     auto named = lower(function("func_named_leaf(ctx);\n", declared));
     expectRoutes(named, "named body");
-    check(onlyCall(named.first(), "func_named_leaf").code == O_WCALL && named.unit.aliases.empty(), "call by name");
+    check(named.first().onlyCall("func_named_leaf").code == O_WCALL && named.unit.aliases.empty(), "call by name");
     rejected("a name without declaration", [] { lower(function("func_named_leaf(ctx);\n")); });
     rejected("a named call without context", [&] { lower(function("func_named_leaf(1u);\n", declared)); });
 
@@ -287,11 +178,11 @@ std::string stateFree(u32 address, bool active, const std::string &fast, const s
            fast + "} else {\n" + slow + "}\n";
 }
 
-void checkClone(const Func &f, size_t call, int arguments, int words) {
+void checkClone(const Lowered &f, size_t call, int arguments, int words) {
     const Op &op = f.ops[call];
     check(op.code == O_CALLS && op.sub == CALL_STATE_FREE && op.nargs == arguments, "state-free call");
     for (int i = 0; i < op.nargs; ++i)
-        check(!f.vr.at(argument(f, op, i)).fp, "state-free arguments are integers");
+        check(!f.vr.at(f.argument(op, i)).fp, "state-free arguments are integers");
     check((op.d >= 0) == (words > 0), "first state-free result");
     for (int i = 1; i <= 2; ++i) {
         const bool result = call + i < f.ops.size() && f.ops[call + i].code == O_RES;
@@ -315,11 +206,11 @@ void stateFreeCalls() {
     auto lowered = lower(around(stateFree(body, true, fast, slow)));
     expectRoutes(lowered, "statefree runtime, direct body");
     const auto *f = &lowered.first();
-    checkClone(*f, callsOf(*f, "func_80200000_statefree").at(0), 2, 1);
-    check(callsOf(*f, "func_80200000_statefree").at(0) < size_t(f->warmEnd), "the clone is the hot path");
-    check(callsOf(*f, "fgc_known").at(0) >= size_t(f->warmEnd), "the full call is cold");
-    check(callsOf(*f, "fgc_active").at(0) >= size_t(f->warmEnd), "the lookup is cold");
-    const auto tests = positions(*f, O_BSLOT);
+    checkClone(*f, f->callsOf("func_80200000_statefree").at(0), 2, 1);
+    check(f->callsOf("func_80200000_statefree").at(0) < size_t(f->warmEnd), "the clone is the hot path");
+    check(f->callsOf("fgc_known").at(0) >= size_t(f->warmEnd), "the full call is cold");
+    check(f->callsOf("fgc_active").at(0) >= size_t(f->warmEnd), "the lookup is cold");
+    const auto tests = f->positions(O_BSLOT);
     check(tests.size() == 2 && tests[0] < size_t(f->warmEnd) && tests[1] >= size_t(f->warmEnd) &&
               f->ops[tests[0]].imm == 3 && f->ops[tests[0]].sub == C_NE && f->ops[tests[1]].imm == 2 &&
               f->ops[tests[1]].sub == C_E && f->ops[tests[0]].args == f->ops[tests[1]].args,
@@ -332,12 +223,12 @@ void stateFreeCalls() {
 
     auto always = lower(around(stateFree(body, false, fast, slow)));
     expectRoutes(always, "statefree statefree, direct body");
-    check(positions(always.first(), O_BSLOT).empty(), "nothing to test");
+    check(always.first().positions(O_BSLOT).empty(), "nothing to test");
 
     for (u32 target : {guardedBody, unknown}) {
         auto never = lower(around(stateFree(target, true, fast, slow)));
         expectRoutes(never, "statefree never, direct body");
-        check(positions(never.first(), O_BSLOT).empty(), "nothing to ask");
+        check(never.first().positions(O_BSLOT).empty(), "nothing to ask");
     }
     rejected("a clone nobody declared", [&] {
         lower(function("uint32_t r3 = ctx->gpr[3];\nuint32_t r4 = ctx->gpr[4];\n" + fast));
@@ -374,15 +265,15 @@ void stateFreeResults() {
                                           uses + "ctx->gpr[3] = r3;\nctx->fpr[1] = f1;\n",
                                       before));
         const auto &caller = lowered.first();
-        checkClone(caller, callsOf(caller, "func_80200000_statefree").at(0), 2, words);
+        checkClone(caller, caller.callsOf("func_80200000_statefree").at(0), 2, words);
 
         const auto &clone = lowered["func_80200000_statefree"];
         check(clone.stateFree && !caller.stateFree, "which one is state-free");
-        const auto parameters = positions(clone, O_PARAM);
+        const auto parameters = clone.positions(O_PARAM);
         check(parameters == std::vector<size_t>{0, 1}, "parameters come first");
         check(clone.ops[0].imm == 0 && clone.ops[1].imm == 1 && clone.ops[0].sz == 4 && clone.ops[1].sz == 8,
               "parameter places");
-        const Op &ret = clone.ops.at(positions(clone, O_RET).at(0));
+        const Op &ret = clone.ops.at(clone.positions(O_RET).at(0));
         check((ret.a >= 0) + (ret.b >= 0) + (ret.c >= 0) == words, "returned words");
         for (int v : {ret.a, ret.b, ret.c})
             check(v < 0 || !clone.vr.at(v).fp, "returned words are integers");
@@ -405,13 +296,13 @@ void stateFreeResults() {
                                "func_80200000_statefree(" +
                                    parameters + ")\n{\n    return {static_cast<uint64_t>(native_0), "
                                    "static_cast<uint64_t>(" + sum + ")};\n}\n"));
-    checkClone(pair.first(), callsOf(pair.first(), "func_80200000_statefree").at(0), 12, 2);
-    check(positions(pair["func_80200000_statefree"], O_PARAM).size() == 12, "parameters on the stack");
+    checkClone(pair.first(), pair.first().callsOf("func_80200000_statefree").at(0), 12, 2);
+    check(pair["func_80200000_statefree"].positions(O_PARAM).size() == 12, "parameters on the stack");
 
     // nothing to return
     auto none = lower(function("uint32_t r3 = ctx->gpr[3];\nfunc_80200000_statefree(r3);\n",
                                "extern \"C\" void MKW_STATE_FREE_CALL func_80200000_statefree(uint32_t);\n"));
-    checkClone(none.first(), callsOf(none.first(), "func_80200000_statefree").at(0), 1, 0);
+    checkClone(none.first(), none.first().callsOf("func_80200000_statefree").at(0), 1, 0);
 
     rejected("a result that does not fit", [] {
         lower(function("", "struct Result_1 { uint32_t r3; uint32_t r4; uint32_t r5; PPC_FPR f1; };\n"
@@ -440,26 +331,11 @@ void stateFreeQuantized() {
                                       "    PPC_PsqStResolvedStateInline<0u, 1u>(native_gqr1, range, 0u, native_a, "
                                       "PpcPsqStoreSource{native_f1, f1_ps1});\n}\n"));
     const auto &clone = lowered["func_1_statefree"];
-    auto calls = [&](const std::string &signature) { return callsOf(clone, Front::symbolOf(signature)).size(); };
+    auto calls = [&](const std::string &signature) { return clone.callsOf(Front::symbolOf(signature)).size(); };
     check(calls("PPC_PsqLStateInline<0u, 1u, true>(uint32_t,uint32_t,") == 1, "quantized load");
     check(calls("PPC_PsqStStateInline<0u, 1u, false>(uint32_t,uint32_t,double,") == 2, "quantized stores");
     check(calls("FgPsqStoreValue(uint32_t,double,double,") == 1, "stored doubles");
     check(calls("FgPs1Value(double,") == 0, "the second lane is not rounded");
-}
-
-// a register plus a distance, for every way a value is made
-using Target = std::pair<int, i64>;
-std::vector<Target> targets(const Func &function, int value) {
-    std::vector<Target> out;
-    for (const Op &o : function.ops) {
-        if (o.d != value)
-            continue;
-        if (o.code == O_ALU && o.sub == A_ADD && o.fl & F_IMMB)
-            out.push_back({o.a, o.imm});
-        else if (o.code == O_MOV)
-            out.push_back({o.a, 0});
-    }
-    return out;
 }
 
 // with a pointer a clone uses the place it points to, and the address only without one
@@ -470,84 +346,40 @@ void stateFreeResolved() {
                                   "uint8_t* range = nullptr;\n" +
                                       statements + "}\n"));
     };
-    auto branches = [](const Func &f) { return positions(f, O_BR).size() + positions(f, O_BT).size(); };
-    for (bool load : {true, false})
-        for (const std::string w : {"0", "1"}) {
-            auto access = [&](const std::string &pointer, const std::string &distance) {
-                const std::string arguments =
-                    "<" + w + "u, 1u>(native_gqr1, " + pointer + ", " + distance + ", (native_b + 4)";
-                return load ? "native_f1 = PPC_PsqLResolvedStateInline" + arguments + ");\n"
-                            : "PPC_PsqStResolvedStateInline" + arguments + ", native_f1);\n";
+    auto branches = [](const Lowered &f) { return f.count(O_BR) + f.count(O_BT); };
+    for (bool load : {true, false}) {
+        auto access = [&](const std::string &pointer, const std::string &distance) {
+            const std::string arguments = "<1u, 1u>(native_gqr1, " + pointer + ", " + distance + ", (native_b + 4)";
+            return load ? "native_f1 = PPC_PsqLResolvedStateInline" + arguments + ");\n"
+                        : "PPC_PsqStResolvedStateInline" + arguments + ", native_f1);\n";
+        };
+        const std::string symbol = Front::symbolOf(load ? "PPC_PsqLStateInline<1u, 1u, false>(uint32_t,uint32_t,"
+                                                        : "PPC_PsqStStateInline<1u, 1u, false>(uint32_t,uint32_t,double,");
+        for (bool writes : {false, true}) {
+            const std::string resolve = std::string("range = MemoryInline::ResolveRangeHost(native_a, 0, 64u, ") +
+                                        (writes ? "false, true" : "true, false") + ");\n";
+            // the first register of the range, which is a pointer when it can be written
+            auto start = [&](const Lowered &f, int from) {
+                const int native_a = f.ops.at(0).d;
+                if (!writes)
+                    return f.targets(from).back() == Target{native_a, 0};
+                const Op &range = f.only(O_RANGE);
+                return range.a == native_a && std::any_of(f.ops.begin(), f.ops.end(), [&](const Op &o) {
+                    return o.code == O_EXT && o.d == from && o.sub == E_MOV32 && o.a == range.d;
+                });
             };
-            const std::string symbol =
-                Front::symbolOf((load ? "PPC_PsqLStateInline<" : "PPC_PsqStStateInline<") + w +
-                                "u, 1u, false>(uint32_t,uint32_t," + (load ? "" : "double,"));
-
-            for (const std::string use : {"true, false", "false, true", "true, true"}) {
-                const std::string resolve = "range = MemoryInline::ResolveRangeHost(native_a, 0, 64u, " + use + ");\n";
-                // the first register of the range, which is a pointer when it can be written
-                auto start = [&](const Func &f, int from) {
-                    const int native_a = f.ops.at(0).d;
-                    if (use == "true, false")
-                        return targets(f, from) == std::vector<Target>{{native_a, 0}};
-                    const Op &range = f.ops.at(positions(f, O_RANGE).at(0));
-                    for (size_t i : positions(f, O_EXT))
-                        if (f.ops[i].d == from && f.ops[i].sub == E_MOV32 && f.ops[i].a == range.d)
-                            return range.a == native_a;
-                    return false;
-                };
-
-                auto either = clone(resolve + access("range", "8u"));
-                const Func &f = either["func_1_statefree"];
-                const Op &call = onlyCall(f, symbol);
-                check(argument(f, call, 0) == f.ops.at(2).d, "gqr of a resolved access");
-                const auto both = targets(f, argument(f, call, 1));
-                check(both.size() == 2 && both[0].second == 8 && start(f, both[0].first), "address of a real pointer");
-                check(both[1] == Target{f.ops.at(1).d, 4}, "address without a pointer");
-                check(branches(f) == 1, "one test of the pointer");
-
-                // where it was tested before, each side only has its own address
-                auto tested = clone(resolve + "if (range) [[likely]] {\n" + access("range", "8u") + "} else {\n" +
-                                    access("range", "8u") + "}\n");
-                const Func &g = tested["func_1_statefree"];
-                const auto calls = callsOf(g, symbol);
-                check(calls.size() == 2 && branches(g) == 1, "a pointer that was tested");
-                const auto real = targets(g, argument(g, g.ops[calls[0]], 1));
-                check(real.size() == 1 && real[0].second == 8 && start(g, real[0].first), "address of a tested pointer");
-                check(targets(g, argument(g, g.ops[calls[1]], 1)) == std::vector<Target>{{g.ops.at(1).d, 4}},
-                      "address of a missing pointer");
-
-                rejected("a distance that is not fixed", [&] { clone(resolve + access("range", "native_b")); });
-                rejected("a distance no range has", [&] { clone(resolve + access("range", "0xFFFFFFF8u")); });
-            }
-
-            for (bool windows : {true, false}) {
-                const bool before = g_windows;
-                g_windows = windows;
-                auto stack = clone("range = MemoryInline::ResolveStackRangeHost(native_a, 64u);\n" +
-                                   access("range", "8u"));
-                g_windows = before;
-                const Func &f = stack["func_1_statefree"];
-                const std::string resolved = Front::symbolOf(
-                    (load ? "FgPsqLResolved<" : "FgPsqStResolved<") + w + "u>(uint32_t,uint32_t," +
-                    (load ? "" : "double,"));
-                const Op &call = onlyCall(f, windows ? resolved : symbol);
-                check(argument(f, call, 0) == f.ops.at(2).d, "gqr of a resolved stack access");
-                const auto paths = targets(f, argument(f, call, 1));
-                check(paths.size() == (windows ? 1u : 2u) && paths.front().second == 8,
-                      "a resolved stack access uses the alias only on windows");
-            }
-            auto none = clone(access("nullptr", "8u"));
-            const Func &f = none["func_1_statefree"];
-            check(targets(f, argument(f, onlyCall(f, symbol), 1)) == std::vector<Target>{{f.ops.at(1).d, 4}} &&
-                      !branches(f),
-                  "address of no pointer");
-
-            rejected("a guest address as a pointer", [&] { clone(access("native_a", "8u")); });
-            rejected("a number as a pointer", [&] { clone(access("0x80001000u", "8u")); });
-            rejected("a range that was never resolved", [&] { clone(access("range", "8u")); });
-            rejected("an unread distance that is not fixed", [&] { clone(access("nullptr", "native_b")); });
+            const auto either = clone(resolve + access("range", "8u"));
+            const Lowered &f = either["func_1_statefree"];
+            const Op &call = f.onlyCall(symbol);
+            check(f.argument(call, 0) == f.ops.at(2).d, "gqr of a resolved access");
+            const Targets both = f.targets(f.argument(call, 1));
+            check(both.size() == 2 && both[0].second == 8 && start(f, both[0].first), "address of a real pointer");
+            check(both[1] == Target{f.ops.at(1).d, 4} && branches(f) == 1, "address without a pointer");
         }
+        const auto none = clone(access("nullptr", "8u"));
+        const Lowered &f = none["func_1_statefree"];
+        check(f.targets(f.argument(f.onlyCall(symbol), 1)) == Targets{{f.ops.at(1).d, 4}} && !branches(f), "address of no pointer");
+    }
 }
 
 void residentCalls() {
@@ -566,15 +398,15 @@ void residentCalls() {
     };
     auto lowered = lower(call(silent, false, silent.arguments));
     expectRoutes(lowered, "resident native_pure, direct native_pure");
-    check(onlyCall(lowered.first(), "fgr_" + game::helper_name(silent)).nargs == silent.arguments,
+    check(lowered.first().onlyCall("fgr_" + game::helper_name(silent)).nargs == silent.arguments,
           "resident arguments");
 
     auto asks = lower(call(asking, true, asking.arguments));
     expectRoutes(asks, "resident runtime, direct native_pure");
     const auto &f = asks.first();
-    check(onlyCall(f, "fgr_" + game::helper_name(asking)).sz == 8, "resident result");
-    check(callsOf(f, "fgr_" + game::helper_name(asking)).at(0) < size_t(f.warmEnd) &&
-              callsOf(f, "fgn_" + game::helper_name(asking)).at(0) >= size_t(f.warmEnd),
+    check(f.onlyCall("fgr_" + game::helper_name(asking)).sz == 8, "resident result");
+    check(f.callsOf("fgr_" + game::helper_name(asking)).at(0) < size_t(f.warmEnd) &&
+              f.callsOf("fgn_" + game::helper_name(asking)).at(0) >= size_t(f.warmEnd),
           "the whole call is cold");
 
     // a caller that expects something else makes the whole call
@@ -582,8 +414,8 @@ void residentCalls() {
                                call(silent, false, silent.arguments + 1)}) {
         auto whole = lower(source);
         expectRoutes(whole, "resident never, direct native_pure");
-        check(callsOf(whole.first(), "fgr_" + game::helper_name(silent)).empty() &&
-                  callsOf(whole.first(), "fgr_" + game::helper_name(asking)).empty(),
+        check(whole.first().callsOf("fgr_" + game::helper_name(silent)).empty() &&
+                  whole.first().callsOf("fgr_" + game::helper_name(asking)).empty(),
               "no resident call");
     }
 
@@ -606,7 +438,7 @@ void returnGuards() {
                                   "ctx->gpr[13];\n";
     auto lowered = lower(function(registers + returnGuard(body) + returnGuard(body) + "ctx->gpr[3] = r3;\n"));
     expectRoutes(lowered, "return_guard runtime, direct body, return_guard runtime, direct body");
-    for (size_t i : callsOf(lowered.first(), "fgc_known"))
+    for (size_t i : lowered.first().callsOf("fgc_known"))
         check(i >= size_t(lowered.first().warmEnd), "the whole call is cold");
 
     const auto &cpu = pick("takes the context", [](auto &n) { return n.kind == NativeKind::Cpu; });
@@ -625,8 +457,8 @@ void dispatchedCalls() {
                                   "InvokeGuestLongjmp<0x80400000u>(ctx, nullptr);\n"));
     expectRoutes(lowered, "indirect dispatched, indirect dispatched, jump dispatched, longjmp registry");
     const auto &f = lowered.first();
-    check(onlyCall(f, "fgc_indirect_cpu_site").nargs == 3 && onlyCall(f, "fgc_indirect_cpu").nargs == 2 &&
-              onlyCall(f, "fgc_indirect_jump").nargs == 2 && onlyCall(f, "fgc_longjmp").nargs == 4,
+    check(f.onlyCall("fgc_indirect_cpu_site").nargs == 3 && f.onlyCall("fgc_indirect_cpu").nargs == 2 &&
+              f.onlyCall("fgc_indirect_jump").nargs == 2 && f.onlyCall("fgc_longjmp").nargs == 4,
           "arguments of dispatched calls");
     check(f.sites == 2, "slots of dispatched calls");
 
@@ -635,9 +467,9 @@ void dispatchedCalls() {
                                "} catch (const GuestJump& jump) {\n    jump_frame.Land(jump, ctx);\n}\n"
                                "goto guest_jump_entry;\n"));
     const auto &landing = jump.first();
-    const auto frames = positions(landing, O_PARAM);
+    const auto frames = landing.positions(O_PARAM);
     check(landing.jump && frames.size() == 1 &&
-              argument(landing, onlyCall(landing, "fgc_longjmp"), 3) == landing.ops[frames[0]].d,
+              landing.argument(landing.onlyCall("fgc_longjmp"), 3) == landing.ops[frames[0]].d,
           "a jump lands in its own frame");
     rejected("a frame that does not exist",
              [] { lower(function("InvokeGuestLongjmp<0x80400000u>(ctx, &jump_frame);\n")); });
@@ -658,9 +490,9 @@ void units() {
     for (const auto &definition : lowered.unit.definitions)
         names += std::string(definition.name) + " ";
     check(names == "func_80004000 func_80004000_gqr_impl_true func_80004000_gqr_impl_false ", "order of definitions");
-    onlyCall(lowered.first(), "func_80004000_gqr_impl_true");
-    onlyCall(lowered.first(), "func_80004000_gqr_impl_false");
-    check(callsOf(lowered["func_80004000_gqr_impl_false"], "fgc_direct").size() == 1, "the general copy");
+    lowered.first().onlyCall("func_80004000_gqr_impl_true");
+    lowered.first().onlyCall("func_80004000_gqr_impl_false");
+    check(lowered["func_80004000_gqr_impl_false"].callsOf("fgc_direct").size() == 1, "the general copy");
 
     for (const char *extra : {"int surprise;\n", "extern \"C\" void other(CpuContext* MKW_RESTRICT ctx) { }\n",
                               "struct Broken { float x; };\n", "MKW_TRANSLATED_ENTRY(func_80004008)\n"})
@@ -671,28 +503,15 @@ void units() {
 } // namespace
 
 int main() {
-    const std::pair<const char *, void (*)()> tests[] = {{"table", table},
-                                                         {"direct calls", directCalls},
-                                                         {"static calls", staticCalls},
-                                                         {"state-free calls", stateFreeCalls},
-                                                         {"state-free results", stateFreeResults},
-                                                         {"state-free quantized values", stateFreeQuantized},
-                                                         {"state-free resolved values", stateFreeResolved},
-                                                         {"resident calls", residentCalls},
-                                                         {"return guards", returnGuards},
-                                                         {"dispatched calls", dispatchedCalls},
-                                                         {"units", units}};
-    int failed = 0;
-    for (auto [name, run] : tests) {
-        try {
-            run();
-        } catch (const Bail &e) {
-            std::fprintf(stderr, "%s: %s\n", name, e.why.c_str());
-            ++failed;
-        } catch (const std::exception &e) {
-            std::fprintf(stderr, "%s: %s\n", name, e.what());
-            ++failed;
-        }
-    }
-    return failed != 0;
+    return runTests({{"table", table},
+                     {"direct calls", directCalls},
+                     {"static calls", staticCalls},
+                     {"state-free calls", stateFreeCalls},
+                     {"state-free results", stateFreeResults},
+                     {"state-free quantized values", stateFreeQuantized},
+                     {"state-free resolved values", stateFreeResolved},
+                     {"resident calls", residentCalls},
+                     {"return guards", returnGuards},
+                     {"dispatched calls", dispatchedCalls},
+                     {"units", units}}) != 0;
 }

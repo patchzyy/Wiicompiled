@@ -161,7 +161,7 @@ protected:
         GXFifoTest::SetUp();
         TextureBindingTest::memory.fill(0);
         Memory::Write32(kGXDataPtrAddr, 0x80003000);
-        GxWorker::g_testEnabled = true;
+        RuntimeConfigFile::Mutable().gxWorker = true;
         GxWorker::Start();
         g_presentable = true;
     }

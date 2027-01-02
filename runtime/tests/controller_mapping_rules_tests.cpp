@@ -1,4 +1,5 @@
 #include "controller_mapping_rules.h"
+#include "test_check.h"
 
 #include <cstdio>
 #include <stdexcept>
@@ -7,10 +8,6 @@
 namespace {
 
 using namespace controller_mapping_rules;
-
-void Require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 void CheckTriggerAxisBinding() {
     // Rests at the bottom of its range and rises when pulled: a full axis.

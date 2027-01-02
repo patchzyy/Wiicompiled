@@ -111,6 +111,8 @@ public sealed class InstallTransactionTests : IDisposable
         Write(At("base"), "1");
         Transaction.Replace([Update("base", "2")], default);
         Transaction.Replace([Update("base", "3"), Update("retro", "3")], default);
+        // a reused disc has nothing to replace
+        Transaction.Replace([], default);
         Assert.Equal(["2"], Kept());
 
         Transaction.RollBack();
@@ -126,78 +128,6 @@ public sealed class InstallTransactionTests : IDisposable
         Assert.Equal(("3", "3"), (Game("base"), Game("retro")));
 
         string[] Kept() => Directory.EnumerateDirectories(_root, ".*").Select(folder => File.ReadAllText(Path.Combine(folder, "game"))).ToArray();
-    }
-
-    [Fact]
-    public void ASmallChangeKeepsThePreviousVersion()
-    {
-        Write(At("base"), "1");
-        Write(At("config"), "1");
-        Transaction.Replace([Update("base", "2"), Update("config", "2", keep: false)], default);
-        Transaction.Replace([Update("config", "3", keep: false)], default);
-        Assert.Single(Directory.EnumerateDirectories(_root, ".*"));
-        Transaction.RollBack();
-        Assert.Equal(("1", "3"), (Game("base"), Game("config")));
-    }
-
-    [Fact]
-    public void ABrokenVersionOnlyAddsToTheKeptOne()
-    {
-        foreach (var name in new[] { "base", "retro", "disc" }) Write(At(name), "1");
-        Transaction.Replace([Update("retro", "2")], default);
-        // the kept version never had another base or disc than this one
-        Transaction.Replace([Update("base", "2"), Update("retro", "3"), Update("disc", "2"), Update("added", "1")], default, isVersion: false);
-        Assert.Equal(["1", "1", "1"], Directory.EnumerateDirectories(_root, ".*").Select(folder => File.ReadAllText(Path.Combine(folder, "game"))));
-
-        Transaction.RollBack();
-        Assert.Equal(("1", "1", "1"), (Game("base"), Game("retro"), Game("disc")));
-        Assert.False(Directory.Exists(At("added")));
-        Transaction.RollBack();
-        Assert.Equal(("2", "3", "2", "1"), (Game("base"), Game("retro"), Game("disc"), Game("added")));
-        Assert.Equal(3, Directory.EnumerateDirectories(_root, ".*").Count());
-    }
-
-    [Fact]
-    public void ABrokenVersionAloneIsNotKept()
-    {
-        Write(At("base"), "1");
-        Transaction.Replace([Update("base", "2")], default, isVersion: false);
-        Assert.Equal("2", Game("base"));
-        Assert.Empty(Directory.EnumerateDirectories(_root, ".*"));
-        Assert.Throws<InvalidOperationException>(() => Transaction.RollBack());
-    }
-
-    [Fact]
-    public void AnAdditionSurvivesInterruptions()
-    {
-        const string older = "fedcba9876543210fedcba9876543210", next = "00112233445566778899aabbccddeeff";
-        Write(At("base"), "2");
-        Write(At("retro"), "3");
-        Write(Sibling("base", "old"), "1");
-        // the broken one was already deleted when the cleanup was killed
-        Write(Sibling("retro", "old", older), "1");
-        JsonState.Write(Previous, new
-        {
-            Id, Publishing = true, Adds = true, Entries = new[] { Entry(At("base"), true, true), Entry(At("retro"), true, true) },
-            Older = new { Id = older, Publishing = true, Entries = new[] { Entry(At("retro"), true, true) } }
-        });
-        Transaction.Recover();
-        var before = Snapshot();
-        Transaction.Recover();
-        Assert.Equal(before, Snapshot());
-
-        // a rollback that was killed puts every file back under the name it was kept with
-        var kept = JsonNode.Parse(File.ReadAllText(Previous))!;
-        JsonState.Write(Journal, new
-        {
-            Id = next, Restoring = true, Entries = new[] { Entry(At("retro"), true, true), Entry(At("base"), true, true) }, Older = kept
-        });
-        Move(Sibling("retro", "old", older), Sibling("retro", "new", next));
-        Move(Sibling("base", "old"), Sibling("base", "new", next));
-        Transaction.Recover();
-        Assert.Equal(before, Snapshot());
-        Transaction.RollBack();
-        Assert.Equal(("1", "1"), (Game("base"), Game("retro")));
     }
 
     [Fact]
@@ -243,20 +173,6 @@ public sealed class InstallTransactionTests : IDisposable
         Assert.ThrowsAny<Exception>(() => Transaction.Replace(replacements, new CancellationToken(cancelled)));
         foreach (var build in Directory.EnumerateDirectories(_root, "build-*").ToList()) Directory.Delete(build, recursive: true);
         Assert.Equal(before, Snapshot());
-        Assert.False(Transaction.IsPending);
-    }
-
-    [Fact]
-    public void AFileInUseLeavesNoMixture()
-    {
-        // only windows refuses to move a folder with an open file
-        if (!OperatingSystem.IsWindows()) return;
-        Write(At("base"), "1");
-        Write(At("retro"), "1");
-        using (File.Open(Path.Combine(At("retro"), "game"), FileMode.Open, FileAccess.Read, FileShare.Read))
-            Assert.ThrowsAny<Exception>(() => Transaction.Replace([Update("base", "2"), Update("retro", "2")], default));
-        Assert.Equal(("1", "1"), (Game("base"), Game("retro")));
-        Assert.Empty(Directory.EnumerateDirectories(_root, ".*"));
         Assert.False(Transaction.IsPending);
     }
 

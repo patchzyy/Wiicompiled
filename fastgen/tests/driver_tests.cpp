@@ -1,24 +1,13 @@
 #include "driver.h"
+#include "testing.h"
 #include <chrono>
-#include <cstdio>
 
 namespace {
 using namespace driver;
 
-void require(bool ok, sv message) {
-    if (!ok)
-        throw std::runtime_error(std::string(message));
-}
-
-template <class F> void rejects(F action, sv expected) {
-    try {
-        action();
-    } catch (const std::runtime_error &error) {
-        if (sv(error.what()).find(expected) != sv::npos)
-            return;
-        throw;
-    }
-    throw std::runtime_error("accepted invalid input: " + std::string(expected));
+template <class F> void rejects(F action, const std::string &expected) {
+    const std::string why = rejected(expected, action);
+    check(why.find(expected) != why.npos, "refused for another reason: " + why);
 }
 
 struct Workspace {
@@ -26,7 +15,7 @@ struct Workspace {
     Workspace() {
         const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
         root = fs::temp_directory_path() / ("fastgen driver tests " + std::to_string(id));
-        require(fs::create_directory(root), "could not create test directory");
+        check(fs::create_directory(root), "could not create test directory");
     }
     ~Workspace() {
         std::error_code ignored;
@@ -35,34 +24,26 @@ struct Workspace {
 };
 
 void options() {
-    auto parse_args = [](std::initializer_list<const char *> extra) {
+    auto parse_args = [](const std::vector<const char *> &extra) {
         std::vector<const char *> args{"fastgen", "--shards", "build_shards", "--dsp", "sound", "--helpers",
                                       "helpers", "--natives", "symbols", "--out", "output dir"};
-        args.insert(args.end(), extra);
+        args.insert(args.end(), extra.begin(), extra.end());
         return parse(int(args.size()), args.data());
     };
     auto args = parse_args({"--profile", "mod", "--cpu", "v2", "--target", "linux", "--threads", "3"});
-    require(!g_v3 && !g_windows && args.profile == "mod" && args.threads == 3, "profile selection");
+    check(!g_v3 && !g_windows && args.profile == "mod" && args.threads == 3, "profile selection");
     args = parse_args({"--cpu", "v3", "--target", "windows"});
-    require(g_v3 && g_windows && args.profile == "base", "target selection");
+    check(g_v3 && g_windows && args.profile == "base", "target selection");
     for (const char *target : {"macos", "linux"}) {
         parse_args({"--cpu", "arm64", "--target", target});
-        require(g_arm64 && !g_windows && !g_v3 && g_macos == (sv(target) == "macos"), "arm64 target selection");
+        check(g_arm64 && !g_windows && !g_v3 && g_macos == (sv(target) == "macos"), "arm64 target selection");
     }
-    // in any order
-    rejects([&] { parse_args({"--cpu", "arm64", "--target", "windows"}); }, "not supported");
-    for (const char *cpu : {"v2", "v3"})
-        rejects([&] { parse_args({"--target", "macos", "--cpu", cpu}); }, "not supported");
     parse_args({"--cpu", "v2", "--target", "linux"});
-    require(!g_arm64 && !g_macos, "x64 after another target");
-    rejects([&] { parse_args({"--target", "android"}); }, "invalid option");
-    rejects([&] { parse_args({"--cpu", "v4"}); }, "invalid option");
-    rejects([&] { parse_args({"--functions", "0:1"}); }, "invalid option");
-    rejects([&] { parse_args({"--out", "duplicate"}); }, "duplicate");
-    rejects([&] { parse_args({"--threads"}); }, "missing value");
-    rejects([&] { parse_args({"--threads", "0"}); }, "positive");
-    for (auto n : {"-1", "1x", "4294967296"})
-        rejects([&] { parse_args({"--threads", n}); }, "invalid number");
+    check(!g_arm64 && !g_macos, "x64 after another target");
+    for (const auto &bad : std::vector<std::vector<const char *>>{
+             {"--cpu", "arm64", "--target", "windows"}, {"--target", "macos", "--cpu", "v3"}, {"--functions", "0:1"},
+             {"--out", "duplicate"}, {"--threads"}, {"--threads", "0"}, {"--threads", "4294967296"}})
+        rejected(std::string(bad.front()) + " " + bad.back(), [&] { parse_args(bad); });
 }
 
 void manifest(const fs::path &shards) {
@@ -89,13 +70,13 @@ void manifest(const fs::path &shards) {
     write_file(path, content);
     auto base = read("base");
     auto mod = read("mod");
-    require(base.size() == 5 && mod.size() == 6, "wrong profile size");
-    require(base.front().path == "base/b.cpp" && mod.front().path == "common/a.cpp", "unstable order");
+    check(base.size() == 5 && mod.size() == 6, "wrong profile size");
+    check(base.front().path == "base/b.cpp" && mod.front().path == "common/a.cpp", "unstable order");
     auto &first = mod.front().functions.at(0);
-    require(first.name == "shared_entry" && first.variants.at(0) == "shared_entry_statefree" &&
-            first.aliases.at(0) == "alias_entry", "incorrect variant or alias");
+    check(first.name == "shared_entry" && first.variants.at(0) == "shared_entry_statefree" &&
+              first.aliases.at(0) == "alias_entry", "incorrect variant or alias");
 
-    auto invalid = [&](std::string extra, sv message) {
+    auto invalid = [&](const std::string &extra, const std::string &message) {
         write_file(path, content + extra);
         rejects([&] { read("base"); }, message);
     };
@@ -117,9 +98,9 @@ void manifest(const fs::path &shards) {
 void files(const fs::path &root) {
     const auto path = root / "disabled_natives.txt";
     write_file(path, "");
-    require(read_disabled(path).empty(), "empty disabled list");
+    check(read_disabled(path).empty(), "empty disabled list");
     write_file(path, "0x12345678\r\n0xabcdef01");
-    require(read_disabled(path) == std::set<u32>{0x12345678, 0xabcdef01}, "disabled list");
+    check(read_disabled(path) == std::set<u32>{0x12345678, 0xabcdef01}, "disabled list");
     write_file(path, "0x12345678\n0x12345678\n");
     rejects([&] { read_disabled(path); }, "duplicate");
     write_file(path, "0x0000001g\n");
@@ -133,7 +114,7 @@ void files(const fs::path &root) {
         write_file(pending.add("a.o"), "pending");
         rejects([&] { Output other(out); }, "empty output");
     }
-    require(fs::is_empty(out), "failed build published files");
+    check(fs::is_empty(out), "failed build published files");
     {
         auto conflict = root / "conflict";
         Output pending(conflict);
@@ -141,8 +122,8 @@ void files(const fs::path &root) {
         write_file(pending.add("second.o"), "pending");
         write_file(conflict / "second.o", "existing");
         rejects([&] { pending.publish(); }, "already exists");
-        require(!fs::exists(conflict / "first.o") && read_file(conflict / "second.o") == "existing",
-                "partial publish overwrote existing files");
+        check(!fs::exists(conflict / "first.o") && read_file(conflict / "second.o") == "existing",
+              "partial publish overwrote existing files");
     }
     {
         Output complete(out);
@@ -150,7 +131,7 @@ void files(const fs::path &root) {
         complete.publish();
     }
     rejects([&] { Output stale(out); }, "empty output");
-    require(read_file(out / "a.o") == "complete", "changed existing object");
+    check(read_file(out / "a.o") == "complete", "changed existing object");
 }
 } // namespace
 

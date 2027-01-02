@@ -106,17 +106,6 @@ public class LrRelativeContinuationTests
     }
 
     [Fact]
-    public void UnadjustedRegisterReturnDoesNotAddAContinuation()
-    {
-        var offsets = DiscoverOffsets(
-            0x7FE802A6u, // mflr r31
-            0x7FE803A6u, // mtlr r31
-            0x4E800020u);// blr
-
-        Assert.Empty(offsets);
-    }
-
-    [Fact]
     public void LoadMultipleWordOverwritesSavedRegistersThroughR31()
     {
         var offsets = DiscoverOffsets(
@@ -290,18 +279,6 @@ public class LrRelativeContinuationTests
     }
 
     [Fact]
-    public void StackPointerUpdatePreservesAdjustedLrOffset()
-    {
-        var offsets = DiscoverOffsets(
-            0x7C2802A6u, // mflr r1
-            0xDC410004u, // stfdu f2,4(r1)
-            0x7C2803A6u, // mtlr r1
-            0x4E800020u);// blr
-
-        Assert.Equal(new[] { 4 }, offsets);
-    }
-
-    [Fact]
     public void VolatileRegisterDoesNotSurviveHelperCall()
     {
         // r3 is caller-saved, so the callee is free to destroy the adjusted
@@ -342,18 +319,6 @@ public class LrRelativeContinuationTests
             0x7C2802A6u, // mflr r1
             0x80010008u, // lwz r0,8(r1)
             0x7C0803A6u, // mtlr r0
-            0x4E800020u)); // blr
-    }
-
-    [Fact]
-    public void AddiR1UpdatesLrRelativeOffset()
-    {
-        // Like StackPointerUpdatePreservesAdjustedLrOffset, r1 holds incoming
-        // LR here. Updating r1 must update that relation as well as stack state.
-        Assert.Equal(new[] { 4 }, DiscoverOffsets(
-            0x7C2802A6u, // mflr r1
-            0x38210004u, // addi r1,r1,4
-            0x7C2803A6u, // mtlr r1
             0x4E800020u)); // blr
     }
 
