@@ -1,263 +1,289 @@
-// writes the dispatch table and the function registrations as data
 #pragma once
 #include "object.h"
+#include "table_reader.h"
+#include "target.h"
+#include <array>
+
 struct Tables {
     Obj O;
-    std::vector<u8> &D = O.data, &X = O.text;
-    void p32(u32 v) {
-        for (int i = 0; i < 4; i++)
-            D.push_back(u8(v >> 8 * i));
-    }
-    void p64(u64 v) {
-        p32(u32(v));
-        p32(u32(v >> 32));
-    }
-    void ptr(u32 sym, u64 add = 0) {
-        O.rd.push_back({u32(D.size()), sym, 1});
-        p64(add);
-    }
-    void ext(const std::string &s) { ptr(O.sym(s)); }
-    void x(std::initializer_list<int> l) {
-        for (int v : l)
-            X.push_back(u8(v));
-    }
-    void x32(u32 v) {
-        for (int i = 0; i < 4; i++)
-            X.push_back(u8(v >> 8 * i));
-    }
-    void unwind(u32 beg, std::vector<int> c, int pl) {
-        while (O.xdata.size() & 3)
-            O.xdata.push_back(0);
-        u32 at = u32(O.xdata.size());
-        for (int v : {1, pl, int(c.size() / 2), 0})
-            O.xdata.push_back(u8(v));
-        for (int v : c)
-            O.xdata.push_back(u8(v));
-        if (c.size() & 2) {
-            O.xdata.push_back(0);
-            O.xdata.push_back(0);
-        }
-        u32 p = u32(O.pdata.size()), v[3] = {beg, u32(X.size()), at};
-        O.pdata.resize(p + 12);
-        memcpy(&O.pdata[p], v, 12);
-        O.rp.push_back({p, 0, 3});
-        O.rp.push_back({p + 4, 0, 3});
-        O.rp.push_back({p + 8, 1, 3});
-    }
-    void ctor(const char *fn, u32 table, u64 count) { // runs fn(table, count) before main
-        while (X.size() & 15)
-            X.push_back(0xCC);
-        u32 beg = u32(X.size());
-        x({0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x0D});
-        O.rt.push_back({u32(X.size()), SYM_DATA, 4});
-        x32(table);
-        x({0xBA});
-        x32(u32(count));
-        x({0xE8});
-        O.rt.push_back({u32(X.size()), O.sym(fn), 4});
-        x32(0);
-        x({0x48, 0x83, 0xC4, 0x28, 0xC3});
-        unwind(beg, {4, 0x42}, 4);
-        for (int i = 0; i < 8; i++)
-            O.ctors.push_back(u8(u64(beg) >> 8 * i));
-        O.rc.push_back({u32(O.ctors.size() - 8), SYM_TEXT, 1});
-    }
-    u32 guarded(const std::string &fn, u32 mask) { // saves the named fprs around the body
-        while (X.size() & 15)
-            X.push_back(0xCC);
-        u32 beg = u32(X.size());
-        std::vector<int> r;
-        for (int i = 14; i < 32; i++)
-            if (mask >> i & 1)
-                r.push_back(152 + i * 8);
-        u32 fr = u32((r.size() + 1) / 2 * 16);
-        x({0x53, 0x48, 0x81, 0xEC});
-        x32(fr);
-        u32 pl = u32(X.size()) - beg;
-        x({0x48, 0x89, 0xFB});
-        for (size_t i = 0; i < r.size(); i++) {
-            x({0x48, 0x8B, 0x83});
-            x32(r[i]);
-            x({0x48, 0x89, 0x84, 0x24});
-            x32(u32(i * 8));
-        }
-        x({0xE8});
-        O.rt.push_back({u32(X.size()), O.sym(fn + "_sysv"), 4});
-        x32(0);
-        for (size_t i = 0; i < r.size(); i++) {
-            x({0x48, 0x8B, 0x84, 0x24});
-            x32(u32(i * 8));
-            x({0x48, 0x89, 0x83});
-            x32(r[i]);
-        }
-        x({0x48, 0x81, 0xC4});
-        x32(fr);
-        x({0x5B, 0xC3});
-        unwind(beg, {int(pl), 0x01, int(fr / 8 & 255), int(fr / 8 >> 8), 1, 0x30}, int(pl));
-        return beg;
-    }
-    static u32 num(const char *&p) {
-        while (*p == ' ' || *p == ',' || *p == '{')
-            p++;
-        char *e;
-        u32 v = u32(strtoul(p, &e, 0));
-        p = e;
-        while (*p == 'u' || *p == 'l')
-            p++;
-        return v;
-    }
-    static std::string name(const char *&p) {
-        while (!Lexer::idc(*p))
-            p++;
-        const char *s = p;
-        while (Lexer::idc(*p))
-            p++;
-        return std::string(s, p - s);
-    }
-    bool dispatch(const std::string &s) {
-        const char *p = strstr(s.c_str(), "const RawDispatchRecord kEntries[] = {");
-        if (!p)
-            return false;
-        p = strchr(p, '\n') + 1;
-        u32 entries = 0;
-        u64 n = 0;
-        for (; *p != '}'; p = strchr(p, '\n') + 1) {
-            const char *q = p;
-            while (*q == ' ')
-                q++;
-            bool g = *q == 'M';
-            if (!g && *q != '{')
-                return false;
-            if (g)
-                q = strchr(q, '(') + 1;
-            u32 a = num(q);
-            std::string f = name(q);
-            u32 m = num(q);
-            if (!g && name(q) != "false")
-                return false;
-            bool body = g || (q = strchr(q, ','), q && !strncmp(q, ", MKW_TRANSLATED_BODY_POINTER(", 30));
-            p32(a);
-            p32(0);
-            ext(f);
-            p32(m);
-            p32(0);
-            if (body)
-                ext(f + "_sysv");
-            else
-                p64(0);
-            if (g) {
-                u32 t = guarded(f, m);
-                ptr(SYM_TEXT, t);
-            } else
-                p64(0);
-            n++;
-        }
-        std::map<std::string, u32> pages;
-        while ((p = strchr(p, '\n') + 1), !strncmp(p, "const StaticIndirectDispatchPage ", 33)) {
-            const char *q = p + 33;
-            pages[name(q)] = u32(D.size());
-            p = strchr(p, '\n') + 1;
-            for (; *p != '}'; p = strchr(p, '\n') + 1) {
-                const char *r = p;
-                u32 a = num(r), c = num(r);
-                p32(a);
-                p32(c);
+    size_t count = 0;
+    std::vector<std::string> registrations;
+
+private:
+    struct Declaration {
+        bool body;
+        bool used;
+    };
+    std::unordered_map<std::string, Declaration> declarations;
+
+    void header(TableReader &r, bool dispatch) {
+        r.line(dispatch ? "// Translator-owned immutable indirect dispatch table; do not edit."
+                        : "// Translator-owned bulk registration; do not edit.");
+        r.line("#include \"guest_abi/guest_abi.h\"");
+        r.line(dispatch ? "#include <iterator>" : "#include <cstddef>");
+        while (r.take("extern \"C\" void ")) {
+            auto symbol = r.identifier();
+            r.line("(CpuContext* ctx);");
+            const bool body = r.take("MKW_DECLARE_TRANSLATED_BODY(");
+            if (body) {
+                r.expect(symbol);
+                r.line(");");
             }
+            if (!declarations.emplace(symbol, Declaration{body, false}).second)
+                r.fail("duplicate declaration " + symbol);
         }
-        if (strncmp(p, "const StaticIndirectDispatchSegment kSegments[256]", 50))
-            return false;
-        p = strchr(p, '\n') + 1;
-        u32 segs = u32(D.size());
-        for (; *p != '}'; p = strchr(p, '\n') + 1) {
-            const char *q = p;
-            std::string f = name(q);
-            u32 a = num(q), c = num(q);
-            if (f == "nullptr")
+        r.line("namespace {");
+    }
+
+    bool readBody(TableReader &r, const std::string &symbol, bool guarded = false) {
+        bool body = guarded;
+        if (!guarded && r.take(", MKW_TRANSLATED_BODY_POINTER(")) {
+            r.expect(symbol);
+            r.expect(")");
+            body = true;
+        }
+        const auto it = declarations.find(symbol);
+        if (it == declarations.end() || it->second.body != body)
+            r.fail("declaration mismatch for " + symbol);
+        it->second.used = true;
+        return body;
+    }
+
+    void footer(TableReader &r) const {
+        if (!count)
+            r.fail("empty table");
+        for (const auto &[symbol, declaration] : declarations)
+            if (!declaration.used)
+                r.fail("unused declaration " + symbol);
+        r.line("} // namespace");
+        r.finish();
+    }
+
+    void p32(u32 value) { append_value(O.data, value); }
+    void p64(u64 value) { append_value(O.data, value); }
+    u32 offset() const { return object_offset(O.data.size()); }
+    void ptr(u32 symbol, u64 addend = 0) {
+        O.rd.push_back({offset(), symbol, ADDR64});
+        p64(addend);
+    }
+
+    void x(std::initializer_list<u8> bytes) { O.text.insert(O.text.end(), bytes); }
+    void relative(u32 symbol, u32 addend = 0) {
+        O.rt.push_back({object_offset(O.text.size()), symbol, REL32});
+        append_value(O.text, addend);
+    }
+
+    void ctor(const char *function, u32 table, u32 length) {
+        align_bytes(O.text, 16, 0xcc);
+        O.rc.push_back({object_offset(O.ctors.size()), SYM_TEXT, ADDR64});
+        append_value(O.ctors, u64(O.text.size()));
+        // tail call the host registrar with table and count.
+        x({0x48, 0x8d, u8(g_windows ? 0x0d : 0x3d)});
+        relative(SYM_DATA, table);
+        x({u8(g_windows ? 0xba : 0xbe)});
+        append_value(O.text, length);
+        x({0xe9});
+        relative(O.sym(function));
+    }
+
+    static std::string bodyName(const std::string &symbol) {
+        return g_windows ? symbol + "_sysv" : symbol;
+    }
+
+    void guarded(const std::string &symbol, u32 mask) {
+        align_bytes(O.text, 16, 0xcc);
+        ptr(SYM_TEXT, O.text.size());
+        // the prebuilt sysv helper owns the guard, including exceptional returns.
+        x({0x48, 0x8d, 0x35}); // rsi = body
+        relative(O.sym(bodyName(symbol)));
+        x({0xba});
+        append_value(O.text, mask);
+        x({0xe9});
+        relative(O.sym("fgc_guarded_body"));
+    }
+
+    struct Segment {
+        u32 offset = 0, first = 0, pages = 0;
+    };
+
+    u32 pageTables(TableReader &r, const std::vector<u32> &addresses) {
+        // validate page ranges against the actual sorted dispatch entries.
+        std::array<Segment, 256> segments{};
+        size_t next = 0;
+        while (next < addresses.size()) {
+            const u32 segment = addresses[next] >> 24;
+            const u32 first = (addresses[next] >> 12) & 0xfff;
+            auto &desc = segments[segment];
+            desc.offset = offset();
+            desc.first = first;
+            r.expect("const StaticIndirectDispatchPage kPages_");
+            if (r.number(16, 2) != segment)
+                r.fail("wrong page table segment");
+            r.line("[] = {");
+            while (next < addresses.size() && (addresses[next] >> 24) == segment) {
+                const size_t start = next;
+                const u32 page = (segment << 12) + first + desc.pages++;
+                while (next < addresses.size() && (addresses[next] >> 12) == page)
+                    ++next;
+                const u32 length = object_offset(next - start);
+                r.expect("    {");
+                const u32 index = r.number();
+                r.expect("u, ");
+                if (r.number() != length || index != (length ? start : 0) || length > 1024)
+                    r.fail("page does not match dispatch entries");
+                r.line("u, 0u},");
+                p32(index);
+                p32(length);
+            }
+            r.line("};");
+        }
+        r.line("const StaticIndirectDispatchSegment kSegments[256] = {");
+        const u32 at = offset();
+        for (u32 i = 0; i < segments.size(); ++i) {
+            const auto &desc = segments[i];
+            if (!desc.pages) {
+                r.line("    {nullptr, 0u, 0u},");
                 p64(0);
-            else
-                ptr(SYM_DATA, pages.at(f));
-            p32(a | c << 16);
+            } else {
+                r.expect("    {kPages_");
+                if (r.number(16, 2) != i)
+                    r.fail("wrong segment reference");
+                r.expect(", 0x");
+                if (r.number(16, 3) != desc.first)
+                    r.fail("wrong first page");
+                r.expect("u, ");
+                if (r.number() != desc.pages)
+                    r.fail("wrong page count");
+                r.line("u},");
+                ptr(SYM_DATA, desc.offset);
+            }
+            p32(desc.first | (desc.pages << 16));
             p32(0);
         }
-        p = strchr(p, '\n') + 1;
-        const char *q = strchr(p, '"');
-        if (!q)
-            return false;
-        const char *e = strchr(q + 1, '"');
-        std::string nm(q + 1, e - q - 1);
-        bool so = strstr(e, "true}") && strstr(e, "true}") < strchr(e, '\n');
-        u32 ns = u32(D.size());
-        for (char c : nm)
-            D.push_back(u8(c));
-        do
-            D.push_back(0);
-        while (D.size() & 7);
-        u32 t = u32(D.size());
-        ptr(SYM_DATA, ns);
-        ptr(SYM_DATA, segs);
-        ptr(SYM_DATA, entries);
-        p64(n);
-        p64(so);
-        ctor("_Z35RegisterStaticIndirectDispatchTablePK27StaticIndirectDispatchTable", t, 0);
+        r.line("};");
+        return at;
+    }
+
+public:
+    bool dispatch(const std::string &text) {
+        TableReader r(text, "indirect dispatch");
+        header(r, true);
+        r.line("const RawDispatchRecord kEntries[] = {");
+        std::vector<u32> addresses;
+        while (!r.starts("};")) {
+            const bool guard = r.take("    MKW_GUARDED_INDIRECT_RECORD(");
+            if (!guard)
+                r.expect("    {");
+            const u32 address = r.hex32();
+            if ((address & 3) || (!addresses.empty() && address <= addresses.back()))
+                r.fail("unaligned or unordered dispatch address");
+            addresses.push_back(address);
+            r.expect(guard ? ", " : ", &");
+            const auto symbol = r.identifier();
+            r.expect(", ");
+            const u32 mask = r.hex32();
+            if (!guard)
+                r.expect(", false");
+            const bool body = readBody(r, symbol, guard);
+            if ((mask & 0x3fff) || (body && (guard != (mask != 0))))
+                r.fail("invalid dispatch guard");
+            r.line(guard ? ")," : "},");
+            p64(address);
+            ptr(O.sym(symbol));
+            p64(mask);
+            if (body && g_windows)
+                ptr(O.sym(bodyName(symbol)));
+            else
+                p64(0);
+            if (guard)
+                guarded(symbol, mask);
+            else
+                p64(0);
+        }
+        count = addresses.size();
+        r.line("};");
+        const u32 segments = pageTables(r, addresses);
+        r.expect("const StaticIndirectDispatchTable kTable{");
+        const auto profile = r.quoted();
+        r.expect(", kSegments, kEntries, std::size(kEntries), ");
+        const bool clear = r.boolean();
+        r.line("};");
+        r.line("const StaticIndirectDispatchTableRegistrar kRegistrar(&kTable);");
+        footer(r);
+        const u32 name = offset();
+        O.data.insert(O.data.end(), profile.begin(), profile.end());
+        O.data.push_back(0);
+        align_bytes(O.data, 8);
+        const u32 table = offset();
+        ptr(SYM_DATA, name);
+        ptr(SYM_DATA, segments);
+        ptr(SYM_DATA);
+        p64(count);
+        p64(clear);
+        ctor("_Z35RegisterStaticIndirectDispatchTablePK27StaticIndirectDispatchTable", table, 0);
         return true;
     }
-    bool registration(const std::string &s) {
-        const char *p = strstr(s.c_str(), "const BulkTranslatedFunctionRecord kRecords[] = {");
-        if (!p)
-            return false;
-        p = strchr(p, '\n') + 1;
-        u32 t = u32(D.size());
-        u64 n = 0;
-        std::string str;
-        std::vector<std::pair<u32, u32>> fix;
-        for (; *p != '}'; p = strchr(p, '\n') + 1) {
-            const char *q = p;
-            u32 a = num(q);
-            std::string nm = name(q), f = name(q);
-            if (name(q) != "FunctionKind")
-                return false;
-            std::string k = name(q);
-            int kind = k == "BaseTranslated" ? 0 : k == "ModTranslated" ? 1 : 2;
-            bool pres = name(q) == "true";
-            u32 mask = num(q), prio = num(q);
-            while (*q == ' ' || *q == ',')
-                q++;
-            char *e;
-            u64 mod = strtoull(q, &e, 0);
-            q = e;
-            while (*q == 'u' || *q == 'l')
-                q++;
-            bool dyn = name(q) == "true";
-            bool body = !strncmp(q, ", MKW_TRANSLATED_BODY_POINTER(", 30);
-            p32(a);
-            p32(0);
-            fix.push_back({u32(D.size()), u32(str.size())});
-            p64(0);
-            str += nm;
-            str += '\0';
-            ext(f);
-            p32(u32(kind) | u32(pres) << 8);
+
+    bool registration(const std::string &text) {
+        TableReader r(text, "bulk registration");
+        header(r, false);
+        r.line("const BulkTranslatedFunctionRecord kRecords[] = {");
+        Bytes strings;
+        std::vector<u32> nameOffsets;
+        while (!r.starts("};")) {
+            r.expect("    {");
+            const u32 address = r.hex32();
+            r.expect(", ");
+            const auto name = r.quoted();
+            r.expect(", &");
+            const auto symbol = r.identifier();
+            registrations.push_back(symbol);
+            r.expect(", FunctionKind::");
+            const bool mod = r.take("ModTranslated");
+            if (!mod)
+                r.expect("BaseTranslated");
+            r.expect(", ");
+            const bool preserves = r.boolean();
+            r.expect(", ");
+            const u32 mask = r.hex32();
+            r.expect(", ");
+            const u32 priority = r.number();
+            r.expect("u, ");
+            const u64 module = r.number<u64>();
+            r.expect("ull, ");
+            const bool dynamic = r.boolean();
+            const bool body = readBody(r, symbol);
+            r.line("},");
+            p64(address);
+            nameOffsets.push_back(offset());
+            ptr(SYM_DATA, strings.size());
+            strings.insert(strings.end(), name.begin(), name.end());
+            strings.push_back(0);
+            ptr(O.sym(symbol));
+            p32(u32(mod) | (u32(preserves) << 8));
             p32(mask);
-            p32(prio);
-            p32(0);
-            p64(mod);
-            p64(dyn);
-            if (body)
-                ext(f + "_fast");
+            p64(priority);
+            p64(module);
+            p64(dynamic);
+            if (body && g_windows)
+                ptr(O.sym(bodyName(symbol)));
             else
                 p64(0);
-            n++;
+            ++count;
         }
-        u32 sb = u32(D.size());
-        D.insert(D.end(), str.begin(), str.end());
-        while (D.size() & 7)
-            D.push_back(0);
-        for (auto &x : fix) {
-            u64 v = sb + x.second;
-            memcpy(&D[x.first], &v, 8);
-            O.rd.push_back({x.first, SYM_DATA, 1});
+        r.line("};");
+        r.line("const BulkTranslatedFunctionRegistrar kRegistrar(kRecords, std::size(kRecords));");
+        footer(r);
+        const u32 base = offset();
+        for (u32 pos : nameOffsets) {
+            const u64 value = base + object_value<u64>(O.data, pos);
+            std::memcpy(O.data.data() + pos, &value, 8);
         }
-        ctor("_Z31RegisterBulkTranslatedFunctionsPK28BulkTranslatedFunctionRecordy", t, n);
+        O.data.insert(O.data.end(), strings.begin(), strings.end());
+        align_bytes(O.data, 8);
+        ctor(g_windows ? "_Z31RegisterBulkTranslatedFunctionsPK28BulkTranslatedFunctionRecordy"
+                       : "_Z31RegisterBulkTranslatedFunctionsPK28BulkTranslatedFunctionRecordm",
+             0, object_offset(count));
         return true;
     }
 };

@@ -96,6 +96,19 @@ inline std::string NormalizeLookupPath(const std::string& input) {
     return path;
 }
 
+// A folder is listed in whatever order the host file system likes. Made-up offsets follow the
+// registration order, so give it one that is the same everywhere.
+inline std::vector<RegisteredFile> InPathOrder(std::vector<RegisteredFile> files) {
+    std::map<std::pair<std::string, std::string>, RegisteredFile> ordered;
+    for (RegisteredFile& file : files) {
+        const auto key = std::pair(NormalizeLookupPath(file.dvdPath), file.dvdPath);
+        ordered.emplace(key, std::move(file));
+    }
+    files.clear();
+    for (auto& [key, file] : ordered) files.push_back(std::move(file));
+    return files;
+}
+
 namespace Detail {
 
 struct TreeNode {

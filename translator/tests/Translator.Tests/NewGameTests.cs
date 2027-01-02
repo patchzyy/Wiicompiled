@@ -82,7 +82,7 @@ public sealed class NewGameTests
         Assert.Contains("not a usable .rel", malformed.Error);
 
         workspace.RunChecked(["translate", "--project", project.SourcePath, "--threads", "1"]);
-        foreach (var output in new[] { "build_shards/shards.cmake", "data_sections_init.cpp", "dsp_programs.cpp", "guest_symbols.inc",
+        foreach (var output in new[] { "build_shards/shards.cmake", "game_data.bin", "dsp_programs.cpp", "guest_symbols.inc",
                      "guest_symbols_translated.inc", "RuntimeConfig.h" })
             Assert.True(File.Exists(Path.Combine(workspace.Root, "generated", output)), output);
 
@@ -428,6 +428,8 @@ public sealed class NewGameTests
         Assert.True(SdkMatcher.IsRsoLocate(Rebase(0x7C00FA14)));
         Assert.False(SdkMatcher.IsRsoLocate(Rebase(0x60000000)));
         Assert.False(SdkMatcher.IsRsoLocate(Rebase(0x7C1F0050)));
+        Assert.True(SdkMatcher.IsRsoLocate(Rebase(0x7C1F0050), undo: true));
+        Assert.False(SdkMatcher.IsRsoLocate(Rebase(0x7C00FA14), undo: true));
         Assert.False(SdkMatcher.IsRsoLocate(Rebase(0x7C1F0051))); // subf.
         var loader = Rebase(0x7C00FA14);
         Assert.True(SdkMatcher.IsRsoLocate([loader[0], 0x7C7D1B78, 0x7FBFEB78, .. loader[2..]]));

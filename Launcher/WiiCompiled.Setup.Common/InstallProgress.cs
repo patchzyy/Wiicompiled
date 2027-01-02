@@ -3,8 +3,8 @@ using System.Text.Json;
 namespace WiiCompiled.Setup.Common;
 
 /// <summary>
-/// Where an installation reports what it is doing. Progress is coarse and monotonic; raw translator
-/// and compiler output is a diagnostic, never progress, because it is unbounded and machine-hostile.
+/// Where an installation reports what it is doing. Progress is coarse and monotonic; raw tool
+/// output is a diagnostic, never progress, because it is unbounded and machine-hostile.
 /// </summary>
 public interface IInstallReporter
 {
@@ -126,6 +126,7 @@ public static class InstallFailureCodes
     public static string? For(Exception exception) => exception switch
     {
         AppControlBlockedException => AppControlBlocked,
+        ToolkitIntegrityException => ToolkitIntegrity,
         _ when AppControlBlockedException.IsPolicyBlock(exception) => AppControlBlocked,
         InsufficientDiskSpaceException => DiskFull,
         IOException { HResult: unchecked((int)0x80070070) or unchecked((int)0x80070027) } => DiskFull,
@@ -135,7 +136,13 @@ public static class InstallFailureCodes
     };
 }
 
-internal sealed class InsufficientDiskSpaceException(string message) : IOException(message);
+public sealed class InsufficientDiskSpaceException(string message, Exception? inner = null) : IOException(message, inner);
+
+/// <summary>
+/// The installed SDK is missing, damaged or changed, for example because antivirus software quarantined
+/// one of its files. Only the release's setup can restore it.
+/// </summary>
+public sealed class ToolkitIntegrityException(string message, Exception? inner = null) : InvalidOperationException(message, inner);
 
 public sealed class AppControlBlockedException(string message, Exception? inner = null)
     : InvalidOperationException(message, inner)
@@ -166,123 +173,4 @@ public sealed class ConsoleInstallReporter : IInstallReporter
         Console.Out.WriteLine(line);
         _log?.Invoke(line);
     }
-}
-
-/// <summary>Build step identifiers from the build scripts' <c>MKWCBUILD:STEP:&lt;id&gt;</c> lines. The
-/// id is the contract; LocalBuild.ps1 emits these exactly and Test-PinnedFacts.ps1 fails the release if
-/// the two sets disagree, so progress never depends on matching reworded English prose.</summary>
-public static class BuildStepIds
-{
-    public const string ReuseBaseTranslation = "reuse-base-translation";
-    public const string RetranslateBase = "retranslate-base";
-    public const string TranslateBase = "translate-base";
-    public const string EmitBaseManifest = "emit-base-manifest";
-    public const string TranslateMod = "translate-mod";
-    public const string GenerateDataInit = "generate-data-init";
-    public const string EmitBuildShards = "emit-build-shards";
-    public const string ConfigureNative = "configure-native";
-    public const string Compile = "compile";
-}
-
-/// <summary>
-/// Maps one local translate-and-compile run onto a slice of the overall percentage. The build
-/// scripts announce every step they start with an <c>MKWCBUILD:</c> prefix, so the slice can advance
-/// on real events instead of on a timer.
-/// </summary>
-public sealed class BuildProgressWindow
-{
-    private const string Marker = "MKWCBUILD:";
-    private const string StepMarker = "STEP:";
-
-    /// <summary>The fraction the compile step reaches; beyond it, Ninja's counter drives progress.</summary>
-    private const double CompileFraction = 0.58;
-
-    private static readonly (string Id, double Fraction, string Message)[] Steps =
-    [
-        (BuildStepIds.ReuseBaseTranslation, 0.30, "Reusing the completed base translation"),
-        (BuildStepIds.RetranslateBase, 0.05, "The base translation is stale; retranslating it"),
-        (BuildStepIds.TranslateBase, 0.08, "Translating Mario Kart Wii"),
-        (BuildStepIds.EmitBaseManifest, 0.34, "Creating the translation manifest"),
-        (BuildStepIds.TranslateMod, 0.38, "Translating the Retro Rewind Code.pul"),
-        (BuildStepIds.GenerateDataInit, 0.44, "Generating game data initialization"),
-        (BuildStepIds.EmitBuildShards, 0.48, "Preparing the native build"),
-        (BuildStepIds.ConfigureNative, 0.52, "Configuring the compiler"),
-        (BuildStepIds.Compile, CompileFraction, "Compiling the game. This is the longest step"),
-    ];
-
-    private readonly IInstallReporter _reporter;
-    private readonly string _stage;
-    private readonly int _start;
-    private readonly int _end;
-    private double _fraction;
-    private string _message = "Preparing the local build";
-    private int _reportedPercent = -1;
-
-    public BuildProgressWindow(IInstallReporter reporter, string stage, int start, int end)
-    {
-        _reporter = reporter;
-        _stage = stage;
-        _start = start;
-        _end = end;
-    }
-
-    public void Observe(string line)
-    {
-        var index = line.IndexOf(Marker, StringComparison.Ordinal);
-        if (index >= 0)
-        {
-            var text = line[(index + Marker.Length)..].Trim();
-            if (text.StartsWith(StepMarker, StringComparison.Ordinal))
-            {
-                var identifier = text[StepMarker.Length..];
-                var end = identifier.IndexOf(' ');
-                if (end >= 0) identifier = identifier[..end];
-                foreach (var (id, fraction, message) in Steps)
-                {
-                    if (!id.Equals(identifier, StringComparison.Ordinal)) continue;
-                    if (fraction > _fraction)
-                    {
-                        _fraction = fraction;
-                        _message = message;
-                        Emit();
-                    }
-                    return;
-                }
-            }
-        }
-
-        // Anything else - an unknown step identifier, a plain MKWCBUILD note, or raw tool output -
-        // stays a diagnostic.
-        _reporter.Diagnostic(line);
-        // Ninja prefixes every edge with [done/total]; how many edges there are depends on how much
-        // of the build is already up to date, so follow the counter rather than counting lines.
-        if (_fraction >= CompileFraction && TryParseNinjaProgress(line, out var done, out var total))
-        {
-            _fraction = Math.Max(_fraction, CompileFraction + (0.97 - CompileFraction) * done / total);
-            Emit();
-        }
-    }
-
-    private static bool TryParseNinjaProgress(string line, out int done, out int total)
-    {
-        done = total = 0;
-        if (!line.StartsWith('[')) return false;
-        var close = line.IndexOf(']');
-        var slash = line.IndexOf('/');
-        return close > 0 && slash > 0 && slash < close
-            && int.TryParse(line.AsSpan(1, slash - 1), out done)
-            && int.TryParse(line.AsSpan(slash + 1, close - slash - 1), out total)
-            && total > 0 && done <= total;
-    }
-
-    private void Emit()
-    {
-        var percent = Interpolate(_fraction);
-        if (percent == _reportedPercent) return;
-        _reportedPercent = percent;
-        _reporter.Progress(_stage, _message, percent);
-    }
-
-    private int Interpolate(double fraction) =>
-        (int)Math.Round(_start + (_end - _start) * Math.Clamp(fraction, 0, 1));
 }

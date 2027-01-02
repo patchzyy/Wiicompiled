@@ -67,6 +67,28 @@ public sealed class GuestThunkCodeGenTests
             StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(0x8002156Cu, "WriteResolved32")]
+    [InlineData(0x800215B8u, "ReadResolved32")]
+    [InlineData(0x800214F8u, "WriteResolvedFloat64")]
+    [InlineData(0x80021544u, "ReadResolvedFloat64")]
+    public void StackBasedThunkUsesResolvedAccessOfTheRegisterWidth(uint address, string helper)
+    {
+        var function = new IrFunction("stack_thunk", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrBinary("r11", IrValue.Register("r1"), IrValue.Imm(96), "add"),
+                new IrCall(string.Empty, $"func_{address:X8}", []),
+                new IrReturn(null)
+            ])
+        ]);
+        var code = new CxxLinearCodeGenerator().Emit(
+            0x80004000, new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void), new RepresentationEnvironment());
+        Assert.Contains($"MemoryInline::{helper}(guest_thunk_stack, 0u,", code);
+    }
+
     private static string Emit(
         string name,
         uint thunkAddress,

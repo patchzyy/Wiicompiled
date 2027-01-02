@@ -89,7 +89,7 @@ public static class GuestHelperEffectCatalog
 
     private static readonly string[] PureHelpers =
     {
-        "memset_zero_32", "PPC_Cntlzw", "PPC_Eciwx", "PPC_Ecowx", "PPC_Lwarx",
+        "memset_zero_32", "PpcValidateCacheLine", "PPC_Cntlzw", "PPC_Eciwx", "PPC_Ecowx", "PPC_Lwarx",
         "PPC_LoadHalfwordByteReverse", "PPC_LoadWordByteReverse",
         "PPC_StoreHalfwordByteReverse", "PPC_StoreWordByteReverse", "PPC_Stfiwx",
         "PPC_Fadds", "PPC_Fdivs", "PPC_Fmadd", "PPC_Fmadds", "PPC_Fmsub", "PPC_Fmsubs",

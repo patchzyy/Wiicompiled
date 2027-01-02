@@ -13,8 +13,8 @@ internal enum AppMode
     LaunchRetro,
     CheckProducts,
     RepairProducts,
+    Rollback,
     Version,
-    EmitPayloadIdentities,
     VerifyPayload
 }
 
@@ -32,7 +32,6 @@ internal sealed record ModeRules
     public bool RequiresRetroDirectory { get; init; }
     public bool AcceptsPayloadMode { get; init; }
     public bool RequiresInstallDirectory { get; init; }
-    public bool RequiresPayloadRoot { get; init; }
     public bool AcceptsPortable { get; init; }
 }
 
@@ -45,7 +44,6 @@ internal sealed class CommandLine
     public string? InstallDirectory { get; private set; }
     public bool Quiet { get; private set; }
     public bool ProgressJson { get; private set; }
-    public string? PayloadRootPath { get; private set; }
     public bool Portable { get; private set; }
 
     public static bool WantsProgressJson(string[] args) =>
@@ -69,10 +67,9 @@ internal sealed class CommandLine
                 case "--launch-retro": result.Mode = AppMode.LaunchRetro; break;
                 case "--check-products": result.Mode = AppMode.CheckProducts; break;
                 case "--repair-products": result.Mode = AppMode.RepairProducts; break;
+                case "--rollback": result.Mode = AppMode.Rollback; break;
                 case "--portable": result.Portable = true; break;
-                case "--emit-payload-identities": result.Mode = AppMode.EmitPayloadIdentities; break;
                 case "--verify-payload": result.Mode = AppMode.VerifyPayload; break;
-                case "--payload-root": result.PayloadRootPath = RequireValue(args, ref i); break;
                 case "--quiet": result.Quiet = true; break;
                 case "--progress-json": result.ProgressJson = true; break;
                 case "--game": result.GamePath = RequireValue(args, ref i); break;
@@ -122,6 +119,11 @@ internal sealed class CommandLine
             AcceptsProgressJson = true, AcceptsRetroDirectory = true, RequiresRetroDirectory = true,
             AcceptsPayloadMode = true, RequiresInstallDirectory = true
         },
+        [AppMode.Rollback] = new ModeRules
+        {
+            Flag = "--rollback",
+            AcceptsProgressJson = true, AcceptsRetroDirectory = true, RequiresInstallDirectory = true
+        },
         [AppMode.LaunchBase] = new ModeRules { Flag = "--launch-base" },
         [AppMode.LaunchRetro] = new ModeRules { Flag = "--launch-retro" },
         [AppMode.Uninstall] = new ModeRules { Flag = "--uninstall", RequiresInstallDirectory = true },
@@ -132,10 +134,6 @@ internal sealed class CommandLine
         [AppMode.UninstallWorker] = new ModeRules
         {
             Flag = "--uninstall-worker", RequiresInstallDirectory = true
-        },
-        [AppMode.EmitPayloadIdentities] = new ModeRules
-        {
-            Flag = "--emit-payload-identities", RequiresPayloadRoot = true
         },
         [AppMode.VerifyPayload] = new ModeRules { Flag = "--verify-payload" }
     };
@@ -152,7 +150,6 @@ internal sealed class CommandLine
         Reject(GamePath is not null && !rules.AcceptsGame, "--game");
         Reject(RetroDirectoryPath is not null && !rules.AcceptsRetroDirectory, "--retro-dir");
         Reject(ProgressJson && !rules.AcceptsProgressJson, "--progress-json");
-        Reject(PayloadRootPath is not null && !rules.RequiresPayloadRoot, "--payload-root");
         Reject(Portable && !rules.AcceptsPortable, "--portable");
         Reject(RetroWfcPayloadMode != RetroWfcPayloadMode.NotApplicable && !rules.AcceptsPayloadMode,
             "A Retro-WFC payload option");
@@ -162,8 +159,6 @@ internal sealed class CommandLine
         if (rules.RequiresRetroDirectory && string.IsNullOrWhiteSpace(RetroDirectoryPath))
             throw new ArgumentException(
                 $"--retro-dir is required with {rules.Flag}. Supply Wheel Wizard's canonical Retro Rewind folder.");
-        if (rules.RequiresPayloadRoot && string.IsNullOrWhiteSpace(PayloadRootPath))
-            throw new ArgumentException($"--payload-root is required with {rules.Flag}.");
 
         // A portable installation has no default location so the caller must state where that root is.
         if (Portable && string.IsNullOrWhiteSpace(InstallDirectory))

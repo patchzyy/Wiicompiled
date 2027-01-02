@@ -3,6 +3,7 @@
 // directly: BT.DINF registers the four virtual remotes of the emulated
 // controller, and the console settings come from Config.toml.
 
+#include "recomp_mod_loader.h"
 #include "bluetooth/bt_controller.h"
 #include "hle_stubs.h"
 #include "memory.h"
@@ -24,6 +25,7 @@ constexpr const char kRemoteName[] = "Nintendo RVL-CNT-01";
 
 void Fill(uint32_t buffer, uint32_t size, uint8_t value) {
     std::memset(Memory::GetPointer(buffer, size), value, size);
+    RecompMod::ValidateExecutableRange(buffer, size);
 }
 
 void WriteEntry(uint32_t buffer, uint32_t index, size_t slot) {
@@ -34,6 +36,7 @@ void WriteEntry(uint32_t buffer, uint32_t index, size_t slot) {
         Memory::Write8(entry + static_cast<uint32_t>(i), addr[addr.size() - 1 - i]);
     }
     std::memcpy(Memory::GetPointer(entry + 6, sizeof(kRemoteName)), kRemoteName, sizeof(kRemoteName));
+    RecompMod::ValidateExecutableRange(entry + 6, sizeof(kRemoteName));
 }
 
 void SetReturn(CpuContext* ctx, uint32_t value) {

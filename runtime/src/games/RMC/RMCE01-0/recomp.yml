@@ -1,0 +1,7 @@
+# Mario Kart Wii NTSC-U
+game_id: RMCE01
+dol_sha256: d2beec1b1645fcd134efe9e7e63774b546667764ed8d431029daccd725995694
+rels:
+  - path: rel/StaticR.rel
+    sha256: 1168107f8fdef27a356df76036db55afe4fbf7752606dbac991726701133a617
+    address: 0x8050BF60

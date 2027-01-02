@@ -2,8 +2,10 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using Translator.Cli.Configuration;
+using Translator.Core;
 using Translator.Core.Loading;
 using Translator.Core.Mods.Mkwii;
+using Translator.Core.NewGame;
 using Translator.Core.Parsing.Kamek;
 using PayloadFiles = WiiCompiled.Setup.Common.RetroWfcPayload;
 
@@ -11,6 +13,35 @@ namespace Translator.Tests;
 
 public sealed class RegionalRetroRewindTests
 {
+    [Theory]
+    [InlineData("mkwii", "RMCP01")]
+    [InlineData("mkwii-ntsc-u", "RMCE01")]
+    [InlineData("mkwii-ntsc-j", "RMCJ01")]
+    public void AutomaticProjectsKeepTheRegionalRuntimeBindings(string directory, string gameId)
+    {
+        var root = ProjectPathsForTests.FindRepositoryRoot();
+        var game = Path.Combine(root, "runtime", "src", "games", "RMC");
+        var fixes = MapFixes.Read(Path.Combine(game, gameId + "-0", MapFixes.FileName));
+        var retail = FunctionMap.Load(Path.Combine(root, "projects", directory, "MAP.txt"));
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var fix in fixes)
+        {
+            Assert.NotNull(fix.Name);
+            Assert.True(names.Add(fix.Name), fix.Name);
+            Assert.Equal(fix.Address, Assert.Single(retail.AddressesOf(fix.Name)));
+        }
+
+        // these come from the shared sdk matcher or an offset from a matched function
+        string[] shared = ["IOS_Open+0x4", "OSReceiveMessage", "OSSendMessage"];
+        var required = Directory.EnumerateFiles(game)
+            .Where(path => Path.GetExtension(path) is ".h" or ".cpp")
+            .SelectMany(path => RuntimeNativeIndexBuilder.GuestNamesIn(File.ReadAllText(path)))
+            .Except(shared);
+        Assert.Contains(RetroWfcBootstrapSuppressor.HookedFunction, names);
+        Assert.Contains("DVDConvertPathToEntrynum", names);
+        Assert.Empty(required.Except(names));
+    }
+
     [Theory]
     [InlineData("mkwii", "RMCP01", "P", 0x800ED6E8u, 0x80399180u, 0x80601C60u, 0x4BD977A4u)]
     [InlineData("mkwii-ntsc-u", "RMCE01", "E", 0x800ED648u, 0x80394E00u, 0x805DD380u, 0x4BDB7D04u)]

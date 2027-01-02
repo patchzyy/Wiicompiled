@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Numerics;
 using System.Text;
 using Translator.Core.IO;
@@ -44,7 +45,19 @@ public static class DspProgramGenerator
         }
         source.AppendLine("}");
         FileOutput.WriteTextIfChanged(outputPath, source.ToString());
+        FileOutput.WriteTextIfChanged(outputPath + ".count", programs.Count.ToString(CultureInfo.InvariantCulture));
         return programs.Count;
+    }
+
+    internal static int ReadProgramCount(string outputPath)
+    {
+        if (!TrackedFs.FileExists(outputPath)) return 0;
+        var path = outputPath + ".count";
+        // each program emits at least one case per word. reject impossible counts before allocating the manifest.
+        if (!int.TryParse(TrackedFs.ReadAllText(path), NumberStyles.None, CultureInfo.InvariantCulture, out var count) ||
+            count > TrackedFs.FileLength(outputPath) / ImageWords)
+            throw new InvalidDataException($"Invalid DSP program count in '{path}'.");
+        return count;
     }
 
     private static IEnumerable<ReadOnlyMemory<byte>> DataSections(DolFile dol, IReadOnlyList<RelImage> modules)

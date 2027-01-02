@@ -6,13 +6,13 @@ internal static class ShellIntegration
 {
     private const string ShortcutFileName = "wiicompiled (base) (beta).lnk";
 
-    public static void RegisterUninstaller(string installDirectory, bool retroInstalled)
+    public static void RegisterUninstaller(string installDirectory, InstallState state)
     {
         using var key = Registry.CurrentUser.CreateSubKey(ProductInfo.UninstallKey, writable: true)
                         ?? throw new InvalidOperationException("Could not register the uninstaller.");
         var cli = Path.Combine(installDirectory, ProductInfo.SetupCopyName);
         key.SetValue("DisplayName", ProductInfo.Name);
-        key.SetValue("DisplayVersion", ProductInfo.Version);
+        key.SetValue("DisplayVersion", state.SetupVersion);
         key.SetValue("Publisher", "WiiCompiled");
         key.SetValue("InstallLocation", installDirectory);
         key.SetValue("DisplayIcon", cli);
@@ -21,7 +21,7 @@ internal static class ShellIntegration
         key.SetValue("NoModify", 1, RegistryValueKind.DWord);
         key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
         key.SetValue("EstimatedSize", EstimateSizeKb(installDirectory), RegistryValueKind.DWord);
-        key.SetValue("Comments", retroInstalled ? "Includes the Retro Rewind profile" : "WiiCompiled");
+        key.SetValue("Comments", state.RetroRewindInstalled ? "Includes the Retro Rewind profile" : "WiiCompiled");
     }
 
     public static void UnregisterUninstaller() =>

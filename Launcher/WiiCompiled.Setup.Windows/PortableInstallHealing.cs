@@ -11,8 +11,7 @@ internal static class PortableInstallHealing
 {
     /// <summary>
     /// Reconciles a moved portable installation with its recorded location: the state file adopts the
-    /// directory it was actually found in, and the native build tree is discarded because its
-    /// CMake cache holds absolute paths from the old location. Returns whether anything was healed.
+    /// directory it was actually found in. Returns whether anything was healed.
     /// </summary>
     public static bool HealMovedInstall(Installation installation, IInstallReporter? reporter = null)
     {
@@ -38,17 +37,9 @@ internal static class PortableInstallHealing
         state.InstallDir = installation.Root;
         JsonState.Write(installation.InstallStatePath, state);
 
-        // The configured native build directory bakes absolute source, toolchain, and output paths
-        // into CMakeCache.txt. After a move it is unusable and would fail the next configure rather
-        // than being reused, so it is removed and reconfigured from scratch on the next build.
-        var nativeBuild = Path.Combine(installation.WorkspaceDirectory, "native-build");
-        var hadNativeBuild = Directory.Exists(nativeBuild);
-        if (hadNativeBuild) FileSystemUtilities.DeleteDirectoryIfExists(nativeBuild);
-
         reporter?.Diagnostic(
             $"This portable installation moved from {previous} to {installation.Root}. " +
-            "The recorded location was updated" +
-            (hadNativeBuild ? " and the location-bound native build cache was discarded." : "."));
+            "The recorded location was updated.");
         return true;
     }
 }

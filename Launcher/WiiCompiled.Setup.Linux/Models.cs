@@ -4,7 +4,6 @@ namespace WiiCompiled.Setup.Linux;
 
 internal static class ProductInfo
 {
-    public const string Name = "WiiCompiled";
     public static readonly string Version =
         typeof(ProductInfo).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!
             .InformationalVersion;
@@ -22,14 +21,18 @@ internal sealed class ProductInstallRecord
 }
 
 /// <summary>
-/// The whole flat state document this tool keeps at ~/.local/share/WiiCompiled/install-state.json.
-/// Deliberately not a fingerprint tree: local-build.sh already does its own incremental-rebuild
-/// caching, so this only needs to remember where things were installed and what they were built
-/// against, not decide when to rebuild.
+/// The state document at ~/.local/share/WiiCompiled/install-state.json, which Wheel Wizard reads too.
+/// It only says where things are. What a product was made from is in its own build.json.
 /// </summary>
 internal sealed class InstallState
 {
     public int SchemaVersion { get; set; } = 1;
     public string Workspace { get; set; } = "";
-    public List<ProductInstallRecord> Products { get; set; } = new();
+    public List<ProductInstallRecord> Products { get; set; } = [];
+}
+
+/// <summary>The local-build.json next to Retro Rewind, for a Wheel Wizard without <c>check-products</c>.</summary>
+internal sealed record LocalBuild(int SchemaVersion, string Profile, string CodePulSha256)
+{
+    public const string FileName = "local-build.json";
 }

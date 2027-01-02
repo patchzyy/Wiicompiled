@@ -55,6 +55,11 @@ public static partial class GeneratedMarkers
 
     private static string Bool(bool value) => value ? "true" : "false";
 
+    internal const string StateFreePrefix = "// RECOMP_STATE_FREE_ABI ";
+
+    [GeneratedRegex(@"^" + StateFreePrefix + @"address=0x(?<address>[0-9A-Fa-f]{8}) symbol=(?<symbol>[A-Za-z_][A-Za-z0-9_]*) ", RegexOptions.CultureInvariant)]
+    internal static partial Regex StateFreePattern();
+
     [GeneratedRegex(@"RECOMP_GUEST_ABI gpr_read=0x(?<gr>[0-9A-Fa-f]{8}) gpr_write=0x(?<gw>[0-9A-Fa-f]{8}) gpr_return=0x(?<gret>[0-9A-Fa-f]{8}) fpr_read=0x(?<fr>[0-9A-Fa-f]{8}) fpr_write=0x(?<fw>[0-9A-Fa-f]{8}) fpr_return=0x(?<fret>[0-9A-Fa-f]{8}) cr_read=0x(?<crr>[0-9A-Fa-f]{2}) cr_write=0x(?<crw>[0-9A-Fa-f]{2}) xer_read=(?<xr>[01]) xer_write=(?<xw>[01]) fence=(?<fence>[01])", RegexOptions.CultureInvariant)]
     public static partial Regex GuestAbiPattern();
 

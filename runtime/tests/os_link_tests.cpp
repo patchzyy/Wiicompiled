@@ -1,6 +1,8 @@
 #include "isa/big_endian.h"
 #include "memory_slow_test_support.h"
 #include "rel_modules.h"
+#include "recomp_mod_loader.h"
+#include "translated_code.h"
 
 #include <algorithm>
 #include <array>
@@ -149,13 +151,23 @@ uint32_t ModuleId(const RsoBytes& raw) {
     return id;
 }
 
-const RelModule kModules[] = {
-    {7, kRelHomes, kRelHomes + kBss, kRelHomes + kSize, kImages[0].data()},
+const auto kRawRel = [] {
+    auto data = MakeImage(7);
+    std::fill(data.begin() + 0x80, data.begin() + kBss, uint8_t{0xEE});
+    return data;
+}();
+
+const RelCodeRange kText[] = {{kRelHomes + 0x80, kRelHomes + 0x90}};
+const RelCodeRange kRsoText[] = {{kRsoHome + 0x80, kRsoHome + 0x90}};
+RelModule kModules[] = {
+    {7, kRelHomes, kRelHomes + kBss, kRelHomes + kSize, kImages[0].data(), 0,
+     kRawRel.data(), kRawRel.size(), kText, 1},
     {9, kRelHomes + 0x100, kRelHomes + 0x100 + kBss, kRelHomes + 0x100 + kSize, kImages[1].data()},
     {11, kFixedHome, kFixedHome + kBss, kFixedHome + kSize, kImages[2].data()},
     {13, kRelHomes + 0x200, kRelHomes + 0x200 + kBss, kRelHomes + 0x200 + kSize, kWithImports.data()},
     {17, kConsumer, kConsumer + kBss, kConsumer + kSize, kConsumerImage.data()},
-    {ModuleId(kDiscA), kRsoHome, kRsoHome + kBss, kRsoHome + kSize, kImages[3].data(), sizeof(RsoBytes)},
+    {ModuleId(kDiscA), kRsoHome, kRsoHome + kBss, kRsoHome + kSize, kImages[3].data(), sizeof(RsoBytes),
+     kDiscA.data(), kDiscA.size(), kRsoText, 1},
     {ModuleId(kDiscB), kRsoHome + 0x100, kRsoHome + 0x100 + kBss, kRsoHome + 0x100 + kSize, kImages[3].data(), sizeof(RsoBytes)},
     {ModuleId(kCrossSection), kRsoHome + 0x200, kRsoHome + 0x200 + kBss, kRsoHome + 0x200 + kSize, kImages[3].data(), sizeof(RsoBytes)},
     {ModuleId(kEmptyInternal), kRsoHome + 0x300, kRsoHome + 0x300 + kBss, kRsoHome + 0x300 + kSize,
@@ -208,6 +220,76 @@ void RequireLinked(uint32_t header, uint32_t home) {
     Require(Memory::Read32(header + 0x48) == header + kBss, "fix size was not rebased");
     Require(Filled(home + 0x80, 0x20, 0x11), "sections were not copied to the home");
     Require(Filled(home + kBss, kSize - kBss, 0), "bss was not cleared");
+}
+
+bool g_guarded = false;
+std::vector<RecompMod::TranslatedCode> g_code;
+
+void TestGuardedLink() {
+    g_guarded = true;
+    for (uint32_t field : {0x80u, 0x90u, 0xBFu}) {
+        LoadFile(kHeapA, kImages[0]);
+        Memory::Write8(kHeapA + field, 0x77);
+        RequireThrows([] { OSLink_HLE(kHeapA, kHeapA + 0x800); }, "changed module payload accepted");
+        Require(g_code.empty() && !Memory::Read32(kHead), "failed link published code");
+    }
+    LoadFile(kHeapA, kImages[0]);
+    for (int i = 0; i < 2; ++i) {
+        Require(OSLink_HLE(kHeapA, kHeapA + 0x800) == 1, "verified rel failed to link");
+        Require(g_code.size() == 1 && g_code.front().start == kRelHomes + 0x80 &&
+                g_code.front().expected[0] == 0x11, "incorrect linked image or guard location");
+        OSUnlink_HLE(kHeapA);
+        Require(g_code.empty(), "unloaded code stayed guarded");
+        Memory::Write8(kRelHomes + 0x80, 0x88);
+    }
+    std::copy(kDiscA.begin(), kDiscA.end(), Host(kHeapA, kDiscA.size()));
+    Memory::Write8(kHeapA + 0xFB, 1);
+    RequireThrows([] { RSOLocateObject_HLE(kHeapA, kHeapA + 0x800, 0); }, "changed rso tail accepted");
+    Memory::Write8(kHeapA + 0xFB, 0);
+    Require(RSOLocateObject_HLE(kHeapA, kHeapA + 0x800, 0) == 1 && g_code.size() == 1 &&
+            g_code.front().start == kRsoHome + 0x80, "verified rso did not publish code");
+    g_guarded = false;
+}
+
+void TestCodeCoverage() {
+    using RecompMod::TranslatedCode;
+    const RecompMod::RsoLinkField branch{0, 0x03FFFFFC, 0x100};
+    uint8_t before[] = {0x48, 0, 0, 1};
+    uint8_t after[] = {0x48, 0, 1, 0};
+    Require(!branch.Accept(before, after), "an altered link bit was accepted");
+    after[3] = 1;
+    Require(branch.Accept(before, after) && BigEndian::Read32(before) == 0x48000101, "valid rso link failed");
+    constexpr uint32_t size = 0x4123;
+    std::vector<uint8_t> live(size);
+    for (uint32_t start : {0x80001004u, 0x90001004u, 0x81A01004u}) {
+        TranslatedCode code{start, start + size, 0, "test", live.data(), live};
+        RecompMod::CodeIndex index;
+        index.Add(code);
+        int hits = 0;
+        for (const uint32_t base : {0u, 0x80000000u, 0xC0000000u}) {
+            index.Intersections((start & 0x3FFFFFFF) + base - 1, 4, [&](const auto&, uint32_t, size_t offset, size_t length) {
+                Require(offset == 0 && length == 3, "incorrect alias intersection");
+                ++hits;
+            });
+        }
+        Require(hits == (start == 0x81A01004u ? 1 : 3), "wrong alias count");
+        index.Remove(code);
+        index.Intersections(start, size, [](const auto&, uint32_t, size_t, size_t) {
+            throw std::runtime_error("unloaded code was still indexed");
+        });
+        std::vector<int> seen(size);
+        for (uint32_t slice = 0; slice < TranslatedCode::kSlices; ++slice) {
+            code.CheckFrame(slice, 1, [&](size_t offset, size_t length) {
+                for (size_t i = offset; i < offset + length; ++i) ++seen.at(i);
+            });
+        }
+        for (uint32_t i = 0; i < size; ++i)
+            Require(seen[i] == (i < 0xFFC || i >= 0x3FFC ? TranslatedCode::kSlices : 1), "scan missed bytes");
+        live[13] = 1;
+        Require(code.Difference(8, 6) == 13 && !code.Difference(8, 5), "wrong first mismatch");
+        live[13] = 0;
+        Require(!code.Difference(0, size), "a transient, restored store affected the next frame");
+    }
 }
 
 void TestLinkAndUnlink() {
@@ -302,6 +384,43 @@ void LoadConsumer() {
     PutRecord(0x118, 0x0000CB00, 0);
     PutRecord(0x120, 0x0000CB00, 0);
     PutRecord(0x128, 0x0000CB00, 0);
+}
+
+void TestGuardedProvider() {
+    LoadConsumer();
+    LoadFile(kHeapB, kImages[1]);
+    const std::vector<uint8_t> provider(Host(kHeapB, kSize), Host(kHeapB, kSize) + kSize);
+    const std::vector<uint8_t> consumer(Host(kHeapA, 0x130), Host(kHeapA, 0x130) + 0x130);
+    const RelCodeRange text[] = {{kConsumer + 0x80, kConsumer + 0x90}};
+    auto& supplier = kModules[1];
+    auto& client = kModules[4];
+    const auto previousSupplier = supplier;
+    const auto previousClient = client;
+    supplier.original = provider.data();
+    supplier.originalSize = static_cast<uint32_t>(provider.size());
+    client.original = consumer.data();
+    client.originalSize = static_cast<uint32_t>(consumer.size());
+    client.code = text;
+    client.codeCount = 1;
+    g_guarded = true;
+
+    for (int pass = 0; pass < 2; ++pass) {
+        Require(OSLink_HLE(kHeapA, kHeapA + 0x120, 1) == 1, "retained consumer did not link");
+        Require(g_code.size() == 1 && BigEndian::Read32(g_code[0].expected.data()) == 0x48000001,
+                "unresolved import was guarded as linked");
+        Memory::Write32(kHeapA + 0xC4, 8);
+        RequireThrows([] { OSLink_HLE(kHeapB, kHeapB + 0x800); }, "changed live relocation accepted");
+        Memory::Write32(kHeapA + 0xC4, 4);
+        Require(OSLink_HLE(kHeapB, kHeapB + 0x800) == 1, "verified provider did not link");
+        Require(BigEndian::Read32(g_code[0].expected.data()) == kCall, "late import was not reflected");
+        OSUnlink_HLE(kHeapB);
+        Require(BigEndian::Read32(g_code[0].expected.data()) == 0x48000019, "unresolved branch was not reflected");
+        OSUnlink_HLE(kHeapA);
+        Require(g_code.empty(), "a released module remained executable");
+    }
+    supplier = previousSupplier;
+    client = previousClient;
+    g_guarded = false;
 }
 
 void TestProviderLifetime() {
@@ -494,6 +613,34 @@ void TestInvalidRso() {
 }
 } // namespace
 
+namespace RecompMod {
+bool CodeValidationEnabled() noexcept { return g_guarded; }
+std::string_view CodeValidationName() noexcept { return "guard test"; }
+void RegisterRsoObject(uint32_t, const RelModule&) {}
+void CheckExecutableWrite(uint32_t address, size_t length, uint64_t) {
+    CodeIndex index;
+    for (auto& code : g_code) index.Add(code);
+    index.Intersections(address, length, [](const auto&, uint32_t, size_t, size_t) {
+        throw std::runtime_error("overlapping module");
+    });
+}
+void RegisterExecutableRange(uint32_t start, uint32_t end, std::string name, uint32_t owner) {
+    auto* live = Host(start, end - start);
+    g_code.push_back({start, end, owner, std::move(name), live, {live, live + (end - start)}});
+}
+void UnregisterModuleCode(uint32_t owner) {
+    std::erase_if(g_code, [&](const TranslatedCode& code) { return code.owner == owner; });
+}
+void ApplyLinkPatch(uint32_t address, const uint8_t* bytes, size_t length) {
+    CodeIndex index;
+    for (auto& code : g_code) index.Add(code);
+    index.Intersections(address, length, [&](auto& code, uint32_t at, size_t offset, size_t size) {
+        std::copy_n(bytes + (at - address), size, code.expected.data() + offset);
+    });
+    std::copy_n(bytes, length, Host(address, length));
+}
+} // namespace RecompMod
+
 std::span<const RelModule> RelModules() { return kModules; }
 
 uint8_t* Memory::GetPointer(uint32_t address, size_t length) { return Host(address, length); }
@@ -522,6 +669,9 @@ int main() {
         TestUnknownModules();
         TestRso();
         TestInvalidRso();
+        TestCodeCoverage();
+        TestGuardedProvider();
+        TestGuardedLink();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

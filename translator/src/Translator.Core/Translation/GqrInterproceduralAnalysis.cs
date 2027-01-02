@@ -31,8 +31,10 @@ public static class GqrInterproceduralAnalysis
     /// merge is a commutative/associative intersection, so visit order never affects the result.</summary>
     public static GqrInterproceduralResult Analyze(
         IReadOnlyDictionary<uint, GqrFunctionSummary> functions,
-        IEnumerable<uint> roots)
+        IEnumerable<uint> roots,
+        int? maxDegreeOfParallelism = null)
     {
+        var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism ?? Environment.ProcessorCount };
         var writeMasks = ComputeCompactWriteMasks(functions);
         var rootSet = roots.Where(functions.ContainsKey).ToHashSet();
         var reachable = ComputeCompactReachable(functions, rootSet);
@@ -61,7 +63,7 @@ public static class GqrInterproceduralAnalysis
 
         // Call-site shape (which sites exist and where they point) is invariant;
         // only the constants flowing into them change between rounds.
-        var contributions = BuildCompactCallSites(summaries, indices);
+        var contributions = BuildCompactCallSites(summaries, indices, parallelOptions);
 
         // Reverse index (callee -> contributing call sites) in CSR form. A callee
         // only has to be re-merged when one of its callers was re-evaluated, and
@@ -110,7 +112,7 @@ public static class GqrInterproceduralAnalysis
                 throw new InvalidOperationException("Interprocedural compact GQR entry propagation did not converge.");
 
             EvaluateCompactCallers(
-                summaries, entryMasks, entryValues, writeMasks, indices, contributions, dirty, dirtyCount);
+                summaries, entryMasks, entryValues, writeMasks, indices, contributions, dirty, dirtyCount, parallelOptions);
 
             var affectedCount = 0;
             for (var d = 0; d < dirtyCount; d++)
@@ -222,7 +224,8 @@ public static class GqrInterproceduralAnalysis
 
     private static CompactCallSites[] BuildCompactCallSites(
         GqrFunctionSummary[] summaries,
-        Dictionary<uint, int> indices)
+        Dictionary<uint, int> indices,
+        ParallelOptions parallelOptions)
     {
         var result = new CompactCallSites[summaries.Length];
         void Build(int index)
@@ -245,7 +248,7 @@ public static class GqrInterproceduralAnalysis
         }
 
         if (summaries.Length >= ParallelRoundThreshold)
-            Parallel.For(0, summaries.Length, CreateParallelOptions(), Build);
+            Parallel.For(0, summaries.Length, parallelOptions, Build);
         else
             for (var i = 0; i < summaries.Length; i++) Build(i);
         return result;
@@ -259,7 +262,8 @@ public static class GqrInterproceduralAnalysis
         Dictionary<uint, int> indices,
         CompactCallSites[] contributions,
         int[] dirty,
-        int dirtyCount)
+        int dirtyCount,
+        ParallelOptions parallelOptions)
     {
         if (dirtyCount <= 0) return;
 
@@ -279,13 +283,10 @@ public static class GqrInterproceduralAnalysis
         // Re-evaluating a caller only reads that caller's summary and the frozen
         // entry snapshot, and only writes that caller's own contribution buffer.
         if (dirtyCount >= ParallelRoundThreshold)
-            Parallel.For(0, dirtyCount, CreateParallelOptions(), Evaluate);
+            Parallel.For(0, dirtyCount, parallelOptions, Evaluate);
         else
             for (var slot = 0; slot < dirtyCount; slot++) Evaluate(slot);
     }
-
-    private static ParallelOptions CreateParallelOptions() =>
-        new() { MaxDegreeOfParallelism = Environment.ProcessorCount };
 
     /// <summary>
     /// Runs the per-block must-constant fixpoint for a single function and records

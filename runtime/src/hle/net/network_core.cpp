@@ -1,7 +1,12 @@
+#include "recomp_mod_loader.h"
 #include "network_internal.h"
 
+#include "build_record.h"
 #include "console_identity.h"
+#include "game_hooks.h"
 #include "hle/net/network.h"
+#include "network_replay_tap.h"
+#include "replay.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "runtime_product.h"
@@ -38,6 +43,7 @@ void CopyToGuest(uint32_t addr, const void* data, uint32_t size) {
     uint8_t* out = Memory::GetPointer(addr, size);
     if (out) {
         std::memcpy(out, data, size);
+        RecompMod::ValidateExecutableRange(addr, size);
     }
 }
 
@@ -646,6 +652,18 @@ void WritePollResults(uint32_t outAddress,
 
 using namespace NetworkHle;
 
+// why the guest gets no connection, or null when it may have one
+static const char* OfflineReason() {
+    if (!RuntimeConfigFile::NetworkEnabled(true)) return "networking is disabled in Config.toml";
+    // the launcher sets this for a single start
+    if (const char* offline = std::getenv("WIICOMPILED_OFFLINE"); offline && std::string_view(offline) == "1")
+        return "the launcher started this game offline";
+    // a played recording never reaches another player.
+    if (g_gameHooks.sharedOnline && !RuntimeBuild::Current().proven && !Replay::Playing())
+        return "this build has code that hasn't been tested yet";
+    return nullptr;
+}
+
 extern "C" int32_t Network_HLE_OpenDevice(const char* path, uint32_t mode) {
     if (!path) {
         return -101;
@@ -653,13 +671,13 @@ extern "C" int32_t Network_HLE_OpenDevice(const char* path, uint32_t mode) {
     const bool isIpTop = std::strcmp(path, "/dev/net/ip/top") == 0;
     const bool isSsl = std::strcmp(path, "/dev/net/ssl") == 0;
     // KD and NCD provide local identity/configuration services even offline.
-    if ((isIpTop || isSsl) && !RuntimeConfigFile::NetworkEnabled(true)) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
-            NetFail("networking is disabled in Config.toml; online play is unavailable");
+    if (isIpTop || isSsl) {
+        static const char* const offline = OfflineReason();
+        if (offline) {
+            static std::once_flag reported;
+            std::call_once(reported, [] { NetFail("%s; online play is unavailable", offline); });
+            return 0;
         }
-        return 0;
     }
     DeviceKind kind;
     if (std::strcmp(path, "/dev/net/kd/request") == 0) {
@@ -704,8 +722,11 @@ extern "C" int32_t Network_HLE_Ioctl(uint32_t fd, uint32_t cmd, uint32_t inBuf, 
         return HandleKdIoctl(cmd, inBuf, inLen, outBuf, outLen);
     case DeviceKind::KdTime:
         return HandleKdTimeIoctl(cmd, inBuf, inLen, outBuf, outLen);
-    case DeviceKind::IpTop:
-        return HandleIpTopIoctl(cmd, inBuf, inLen, outBuf, outLen);
+    case DeviceKind::IpTop: {
+        const IoVector in[]{{inBuf, inLen}}, out[]{{outBuf, outLen}};
+        return NetworkReplay::Direct(*device, cmd, in, out,
+                                     [&] { return HandleIpTopIoctl(cmd, inBuf, inLen, outBuf, outLen); });
+    }
     case DeviceKind::NcdManage:
         return 0;
     case DeviceKind::Ssl:
@@ -737,7 +758,7 @@ extern "C" int32_t Network_HLE_Ioctlv(uint32_t fd, uint32_t cmd, uint32_t numIn,
     case DeviceKind::NcdManage:
         return HandleNcdIoctlv(cmd, in, out);
     case DeviceKind::IpTop:
-        return HandleIpTopIoctlv(cmd, in, out);
+        return NetworkReplay::Direct(*device, cmd, in, out, [&] { return HandleIpTopIoctlv(cmd, in, out); });
     case DeviceKind::KdRequest:
         return HandleKdIoctlv(cmd, in, out);
     case DeviceKind::KdTime: {
@@ -748,7 +769,8 @@ extern "C" int32_t Network_HLE_Ioctlv(uint32_t fd, uint32_t cmd, uint32_t numIn,
         return HandleKdTimeIoctl(cmd, inBuf, inLen, outBuf, outLen);
     }
     case DeviceKind::Ssl:
-        return HandleSslIoctlv(cmd, in, out);
+        // ssl has it the other way around: answers go into the first vectors.
+        return NetworkReplay::Direct(*device, cmd, out, in, [&] { return HandleSslIoctlv(cmd, in, out); });
     }
     return -101;
 }

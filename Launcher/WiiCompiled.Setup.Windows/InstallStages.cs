@@ -1,3 +1,5 @@
+using WiiCompiled.Setup.Products;
+
 namespace WiiCompiled.Setup.Windows;
 
 /// <summary>
@@ -10,8 +12,8 @@ internal static class InstallStages
     public const string Validate = "validate";
     public const string ExtractToolkit = "extract-toolkit";
     public const string ExtractDisc = "extract-disc";
-    public const string PrepareRetro = "prepare-retro";
-    public const string BuildBase = "build-base";
-    public const string BuildRetro = "build-retro";
+    public const string PrepareRetro = RetroRewindPreparation.Stage;
+    public const string BuildBase = ProductUpdater.BaseStage;
+    public const string BuildRetro = ProductUpdater.RetroRewindStage;
     public const string Publish = "publish";
 }

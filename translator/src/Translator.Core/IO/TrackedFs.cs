@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Translator.Core.IO;
 
@@ -19,6 +20,9 @@ namespace Translator.Core.IO;
 public static class TrackedFs
 {
     private static volatile FileAccessRecorder? _recorder;
+
+    public static TextWriter RedirectedWriter(Stream stream) =>
+        new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
 
     /// <summary>The recorder every access is reported to, or null when nothing records.</summary>
     public static FileAccessRecorder? Recorder => _recorder;
@@ -148,6 +152,20 @@ public static class TrackedFs
         return entries;
     }
 
+    /// <summary>What is directly in a folder, or nothing when there is no such folder.</summary>
+    public static IReadOnlyList<(string Name, bool IsDirectory)> ListDirectory(string path) => !DirectoryExists(path) ? [] :
+    [
+        .. EnumerateDirectories(path).Select(static entry => (Path.GetFileName(entry), true)),
+        .. EnumerateFiles(path, "*").Select(static entry => (Path.GetFileName(entry), false))
+    ];
+
+    /// <summary>The time is only good for telling whether a file is still the one an earlier run has hashed.</summary>
+    public static (long Size, DateTime ModifiedUtc) FileStamp(string path)
+    {
+        var info = new FileInfo(path);
+        return (info.Length, info.LastWriteTimeUtc);
+    }
+
     public static string GetCurrentDirectory()
     {
         var directory = Directory.GetCurrentDirectory();
@@ -266,6 +284,17 @@ public static class TrackedFs
     public static FileStream OpenOutputForCompare(string path, int bufferSize) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize, FileOptions.SequentialScan);
 
+    /// <summary>
+    /// Opens a file to read parts of it again. The command must have written it or read it through an
+    /// input member already, since this records nothing.
+    /// </summary>
+    public static ReadBackFile OpenForReadBack(string path)
+    {
+        if (_recorder?.WantsContent(path) == true)
+            throw new InvalidOperationException($"'{path}' has to be read as an input first.");
+        return new ReadBackFile(File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.RandomAccess));
+    }
+
     public static DateTime GetOutputLastWriteTimeUtc(string path) => File.GetLastWriteTimeUtc(path);
 
     public static void SetLastWriteTimeUtc(string path, DateTime lastWriteTimeUtc) =>
@@ -293,4 +322,27 @@ public static class TrackedFs
         recorder.OnOutputScan(new FileScanQuery(path, "*", SearchOption.TopDirectoryOnly, FileScanKind.Directories));
         return entries;
     }
+}
+
+/// <summary>Reads parts of one file. Safe to use from many threads at once.</summary>
+public sealed class ReadBackFile : IDisposable
+{
+    private readonly SafeFileHandle _handle;
+
+    internal ReadBackFile(SafeFileHandle handle) => _handle = handle;
+
+    /// <summary>Fills <paramref name="destination"/> from <paramref name="offset"/>; returns less than its length only at the end of the file.</summary>
+    public int Read(long offset, Span<byte> destination)
+    {
+        var total = 0;
+        while (total < destination.Length)
+        {
+            var read = RandomAccess.Read(_handle, destination[total..], offset + total);
+            if (read == 0) break;
+            total += read;
+        }
+        return total;
+    }
+
+    public void Dispose() => _handle.Dispose();
 }

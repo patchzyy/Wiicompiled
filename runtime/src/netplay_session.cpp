@@ -17,6 +17,7 @@
 #include "netplay_probe.h"
 #include "aurora_events.h"
 #include "isa/big_endian.h"
+#include "system_bridge.h"
 
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_init.h>
@@ -81,6 +82,16 @@ public:
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         address.sin_port = htons(port);
         return connect(socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0;
+    }
+
+    // the launcher sees the game leave now. the destructor still frees the socket.
+    void Hangup() {
+        if (socket == kInvalid) return;
+#if defined(_WIN32)
+        shutdown(socket, SD_BOTH);
+#else
+        shutdown(socket, SHUT_RDWR);
+#endif
     }
 
     bool Send(std::span<const uint8_t> bytes) {
@@ -187,8 +198,19 @@ bool Active() noexcept { return active.load(std::memory_order_acquire); }
 unsigned LocalSlot() noexcept { return localSlot; }
 uint64_t Frame() noexcept { return frame; }
 
+void EndSession(const char* reason) {
+    // the logs and the popup take time, and the other players are waiting for this one
+    bridge.Hangup();
+    RuntimeCrash::WriteCrashArtifacts("netplay", reason);
+    SetRuntimeExitCode(EXIT_FAILURE);
+    ShowRuntimeFatalPopup("netplay stopped", reason);
+    MarkFatalErrorReported();
+    ExitFromGameLoop(EXIT_FAILURE);
+}
+
 void Synchronize() {
-    if (invalidFrame.load(std::memory_order_relaxed)) ExitFromGameLoop(EXIT_FAILURE);
+    if (invalidFrame.load(std::memory_order_relaxed))
+        EndSession("A picture the game needs could not be read back from the graphics card.");
     const auto local = CaptureInput();
     std::array<uint8_t, 24 + sizeof(InputPacket)> request{};
     BigEndian::Write64(request.data(), frame);

@@ -148,7 +148,7 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
                 _cache[address] = abi;
                 return true;
             }
-            catch
+            catch (Exception ex) when (!MemoryFailure.IsCauseOf(ex))
             {
                 abi = GuestFunctionAbi.Empty;
                 _cache[address] = abi;
@@ -173,7 +173,7 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
                 abi = Analyze(address);
                 succeeded = true;
             }
-            catch
+            catch (Exception ex) when (!MemoryFailure.IsCauseOf(ex))
             {
                 // Whether Analyze throws can itself depend on values this frame consumed, so the fallback
                 // follows the same taint rule as a success: a tainted frame publishes nothing.
@@ -294,9 +294,9 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
         {
             TryGetGuestFunctionAbi(FunctionTargetName(address), out _);
         }
-        catch
+        catch (Exception ex) when (!MemoryFailure.IsCauseOf(ex))
         {
-            // Phase A is pure speculation: anything that escapes here leaves the address uncached, and
+            // Phase A is pure speculation: anything else that escapes here leaves the address uncached, and
             // phase B reproduces the original sequential behaviour (including rethrowing) for it. Never
             // let it tear down the parallel loop, which the sequential prewarm could not have done.
         }
@@ -351,7 +351,7 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
             var signature = new FunctionAbiClassifier().Classify($"func_{entryPoint:X8}", WithoutThunkCalls(ssa.Function), types);
             writesFloatReturnRegister = signature.ReturnRepresentation is ValueRepresentation { IsFloat: true };
         }
-        catch
+        catch (Exception ex) when (!MemoryFailure.IsCauseOf(ex))
         {
             writesFloatReturnRegister = false;
         }

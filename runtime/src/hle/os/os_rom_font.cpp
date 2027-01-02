@@ -1,6 +1,7 @@
 // the console keeps its two system fonts in the boot ROM. the runtime ships free
 // replacements in the same format and serves them from the same place.
 
+#include "recomp_mod_loader.h"
 #include "guest_abi/memory.h"
 #include "hle_stubs.h"
 #include "nand_path.h"
@@ -58,6 +59,7 @@ extern "C" int32_t OS____ReadROM_HLE(uint32_t buffer, uint32_t length, uint32_t 
             std::memcpy(out + (begin - offset), font.data.data() + (begin - font.romOffset), end - begin);
         }
     }
+    RecompMod::ValidateExecutableRange(buffer, length);
     return 1;
 }
 

@@ -1,0 +1,27 @@
+{
+  "cxx": "D:/toolchain/bin/clang++.exe",
+  "cache": "D:/exam/cache",
+  "host_ghz": 4.1,
+  "native_tests": ["D:/build/runtime-v3"],
+  "fastgen_tests": "D:/build/sdk/v3/fastgen",
+  "accuracy_data": "D:/AgentBuilds/Wiicompiled",
+  "emulator": ["D:/sde/sde.exe", "-nhm", "--"],
+  "evidence": "D:/exam/evidence",
+  "games": {
+    "mario-kart": {
+      "disc": "D:/games/mario-kart/DATA",
+      "replay": ["D:/exam/cases/mario-kart-menus.json"],
+      "speed": ["D:/exam/cases/mario-kart-race.json"],
+      "soak": ["D:/exam/cases/mario-kart-race.json"]
+    },
+    "retro-rewind": {
+      "disc": "D:/games/mario-kart/DATA",
+      "mod": "D:/exam/retro-rewind/pack.json",
+      "payload": "D:/exam/retro-rewind/payload.bin",
+      "replay": ["D:/exam/cases/retro-rewind-menus.json", "D:/exam/cases/retro-rewind-race.json",
+                 "D:/exam/cases/retro-rewind-custom-track.json"],
+      "speed": ["D:/exam/cases/retro-rewind-speed.json"],
+      "soak": ["D:/exam/cases/retro-rewind-race.json"]
+    }
+  }
+}

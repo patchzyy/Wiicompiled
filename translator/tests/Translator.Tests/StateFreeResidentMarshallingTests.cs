@@ -1,5 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Text;
 using Translator.Core.Analysis;
 using Translator.Core.Analysis.Representation;
 using Translator.Core.Analysis.Ssa;
@@ -7,6 +9,7 @@ using Translator.Core.CodeGen;
 using Translator.Core.Ir;
 using Translator.Core.Representation;
 using Xunit;
+using static Translator.Tests.CodeGenExpressionCoverageTests;
 
 namespace Translator.Tests;
 
@@ -19,6 +22,93 @@ public class StateFreeResidentMarshallingTests
 {
     private const uint CallerAddress = 0x80001000u;
     private const uint CalleeAddress = 0x80002000u;
+
+    private static GuestAbiContract SpecialRegisters() =>
+        Contract(crRead: 1, crWrite: 1, readsXer: true, writesXer: true) with
+        {
+            ReadsCtrBeforeWrite = true, MayWriteCtr = true,
+            ReadsLrBeforeWrite = true, MayWriteLr = true,
+            ReadsFpscrBeforeWrite = true, MayWriteFpscr = true,
+            GqrReadBeforeWriteMask = 2, GqrPossibleWriteMask = 2,
+            HidReadBeforeWriteMask = 4, HidPossibleWriteMask = 4
+        };
+
+    [Fact]
+    public void CompactBodyGetsANewlineBeforeTheClosingBrace()
+    {
+        var code = CxxLinearCodeGenerator.FunctionDefinitionSignature("tiny") + "\n{ return;}";
+        var rewritten = InvokePrivate<string>("AppendStateFreeLeafVariant", code, "tiny", "tiny_native",
+            CallerAddress, Contract(), null, false);
+        Assert.Contains(" return;" + Environment.NewLine + "}", rewritten);
+    }
+
+    [Fact]
+    public void SpecialRegisterResultsKeepTheSameLayoutForResidentAndContextCalls()
+    {
+        var contract = SpecialRegisters();
+        string[] fields = ["cr", "xer", "ctr", "lr", "fpscr", "gqr1", "hid2"];
+        var parameters = InvokePrivate<string>("StateFreeParameterList", contract, true);
+        Assert.Equal("uint32_t native_cr, uint32_t native_xer, uint32_t native_ctr, uint32_t native_lr, " +
+            "uint32_t native_fpscr, uint32_t native_gqr1, uint32_t native_hid2", parameters);
+        Assert.Equal("uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t",
+            InvokePrivate<string>("StateFreeParameterList", contract, false));
+        Assert.Equal("return { native_cr, native_xer, native_ctr, native_lr, native_fpscr, native_gqr1, native_hid2 };",
+            InvokePrivate<string>("StateFreeReturnExpression", contract, ""));
+
+        var residency = typeof(CxxLinearCodeGenerator).GetNestedType("RegisterResidency", BindingFlags.NonPublic)!
+            .GetMethod("CreateRecorder")!.Invoke(null, [null, false]);
+        var resident = new StringBuilder();
+        var context = new StringBuilder();
+        var declaration = new StringBuilder();
+        InvokePrivate<object?>("AppendStateFreeResultDeclaration", declaration, CalleeAddress, contract);
+        InvokePrivate<object?>("AppendStateFreeResidentResultStores", resident, "", residency, contract, "result");
+        InvokePrivate<object?>("AppendStateFreeResultStores", context, "", CalleeAddress, contract, "result");
+        foreach (var field in fields)
+        {
+            var member = field == "gqr1" ? "gqr[1]" : field;
+            var local = field is "cr" or "xer" or "ctr" ? field : "ctx->" + member;
+            Assert.Contains($"uint32_t {field};", declaration.ToString());
+            Assert.Contains($"{local} = static_cast<uint32_t>(result.{field});", resident.ToString());
+            Assert.Contains($"ctx->{member} = static_cast<uint32_t>(result.{field});", context.ToString());
+        }
+    }
+
+    [Fact]
+    public void SmallSpecialRegisterReturnsUsePackedWords()
+    {
+        foreach (var (contract, field) in new[]
+        {
+            (Contract(writesXer: true), "xer"),
+            (Contract() with { MayWriteCtr = true }, "ctr"),
+            (Contract() with { MayWriteFpscr = true }, "fpscr"),
+            (Contract() with { GqrPossibleWriteMask = 2 }, "gqr1"),
+            (Contract() with { HidPossibleWriteMask = 4 }, "hid2")
+        })
+            Assert.Equal($"return static_cast<uint64_t>(native_{field});",
+                InvokePrivate<string>("StateFreeReturnExpression", contract, ""));
+    }
+
+    [Fact]
+    public void LeafCacheFlushesModifiedXerAndCtrBeforeReturningNativeResults()
+    {
+        var function = new IrFunction("special", "entry",
+        [
+            new IrBasicBlock("entry",
+            [
+                new IrAssign("xer", IrValue.Register("r3")),
+                new IrAssign("ctr", IrValue.Register("r4")),
+                new IrReturn(null)
+            ])
+        ]);
+        var code = new CxxLinearCodeGenerator().Emit(
+            CallerAddress, new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void), new RepresentationEnvironment(),
+            emitStateFreeLeafVariant: true,
+            stateFreeCallSymbols: new Dictionary<uint, string> { [CallerAddress] = "special_native" });
+        Assert.Contains("uint32_t cached_xer = native_xer;", code);
+        Assert.Contains("uint32_t cached_ctr = native_ctr;", code);
+        Assert.Contains("return { static_cast<uint64_t>(cached_xer), static_cast<uint64_t>(cached_ctr) };", code);
+    }
 
     private static GuestAbiContract Contract(
         uint gprRead = 0,

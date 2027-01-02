@@ -445,9 +445,7 @@ public sealed partial class CxxLinearCodeGenerator
                 if (!hasDest)
                     return false;
                 {
-                    var carrySource = _activeResidency is null
-                        ? "ctx->xer"
-                        : _activeResidency.Xer(written: false);
+                    var carrySource = ReadXer();
                     sb.AppendLine($"{pad}{dest} = ({carrySource} >> 29) & 1u;");
                 }
                 return true;

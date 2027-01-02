@@ -82,6 +82,11 @@ internal sealed class InstallScratchSpace : IDisposable
         return new InstallScratchSpace(root, reporter);
     }
 
+    /// <summary>Whether a path is scratch of this installation, like one whose cleanup is still pending.</summary>
+    public static bool IsScratch(string installDirectory, string path) =>
+        Path.GetFileName(path).StartsWith(Pattern(InstallOperationPaths.NormalizeRoot(installDirectory)).TrimEnd('*'),
+            StringComparison.Ordinal);
+
     private static string Pattern(string installRoot) =>
         $".mkwc-scratch-{InstallOperationPaths.GetScopeId(installRoot)}-*";
 }

@@ -15,7 +15,7 @@ public sealed record HardwareFinding(uint Function, IReadOnlyList<HardwareAccess
 /// </summary>
 public static class HardwareReach
 {
-    private sealed record Body(HardwareAccess[] Accesses, uint[] References);
+    private sealed record Body(HardwareAccess[] Accesses, uint[] References, uint[] NativeCases);
 
     public static IReadOnlyList<HardwareFinding> Find(
         IReadOnlyDictionary<uint, IrFunction> functions,
@@ -23,11 +23,15 @@ public static class HardwareReach
         uint entryPoint,
         IEnumerable<uint> pointers,
         Func<uint, bool> isNative,
-        Func<uint, bool> isEntry)
+        Func<uint, bool> isEntry,
+        int? maxDegreeOfParallelism = null)
     {
         var addresses = functions.Keys.Order().ToArray();
-        var bodies = addresses.AsParallel().Select(address => (address, Body: Read(address))).ToDictionary(
-            static pair => pair.address, static pair => pair.Body);
+        // reading a function can decode it, so everything needed from it is taken in one pass
+        var bodies = addresses.AsParallel()
+            .WithDegreeOfParallelism(Math.Clamp(maxDegreeOfParallelism ?? Environment.ProcessorCount, 1, 512))
+            .Select(address => (address, Body: Read(address)))
+            .ToDictionary(static pair => pair.address, static pair => pair.Body);
         var parents = new Dictionary<uint, uint?>();
         var queue = new Queue<uint>();
         void Visit(uint address, uint? parent)
@@ -36,9 +40,7 @@ public static class HardwareReach
         }
 
         // the cases of a switch are only reached through the function they belong to
-        var cases = functions.Where(pair => isNative(pair.Key))
-            .SelectMany(static pair => pair.Value.Blocks).SelectMany(static block => block.Instructions)
-            .OfType<IrJumpTable>().SelectMany(static table => table.Cases).Select(static entry => entry.TargetAddress).ToHashSet();
+        var cases = bodies.Values.SelectMany(static body => body.NativeCases).ToHashSet();
         Visit(entryPoint, null);
         foreach (var pointer in pointers)
             if (!cases.Contains(pointer) && isEntry(pointer)) Visit(pointer, null);
@@ -56,7 +58,9 @@ public static class HardwareReach
             // a function address taken here can be called later
             var references = contracts[address].DirectCallTargets
                 .Concat(facts.Constants.Values.Where(value => functions.ContainsKey(value) && isEntry(value))).Distinct().Order().ToArray();
-            return new Body(Accesses(function, facts).Distinct().ToArray(), references);
+            uint[] nativeCases = !isNative(address) ? [] : function.Blocks.SelectMany(static block => block.Instructions)
+                .OfType<IrJumpTable>().SelectMany(static table => table.Cases).Select(static entry => entry.TargetAddress).ToArray();
+            return new Body(Accesses(function, facts).Distinct().ToArray(), references, nativeCases);
         }
 
         uint[] PathTo(uint address)

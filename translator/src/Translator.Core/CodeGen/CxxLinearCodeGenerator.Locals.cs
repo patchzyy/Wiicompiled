@@ -13,6 +13,7 @@ namespace Translator.Core.CodeGen;
 public sealed partial class CxxLinearCodeGenerator
 {
     internal const int MinimumGuardedGqrVersioningSites = 3;
+    internal const string GqrTemplate = "template <bool gqr_entry_profile>";
 
     private static readonly IReadOnlyDictionary<string, uint> FloatPairEntry =
         new Dictionary<string, uint> { ["gqr0"] = 0 };
@@ -139,7 +140,7 @@ public sealed partial class CxxLinearCodeGenerator
             var line = originalLine;
             if (!inFunction && string.Equals(line, functionDecl, StringComparison.Ordinal))
             {
-                rewritten.AppendLine("template <bool gqr_entry_profile>");
+                rewritten.AppendLine(GqrTemplate);
                 rewritten.AppendLine($"MKW_PPC_NO_INLINE static void MKW_TRANSLATED_BODY_CALL {implementationName}({parameters})");
                 pendingFunctionOpen = true;
                 continue;

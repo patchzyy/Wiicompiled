@@ -10,6 +10,7 @@
 #include "ax_dsp.h"
 #include "ax_internal.h"
 #include "game_hooks.h"
+#include "replay.h"
 #include "runtime_log.h"
 
 #include <algorithm>
@@ -92,7 +93,9 @@ bool EnsureAudioBackend(uint32_t sampleRate) {
 
 bool PushAudioBlock(uint32_t startAddr, uint32_t bytes) {
     if (Memory::Contains(startAddr, bytes)) {
-        return AudioBackend::Instance().PushWiiAiSamplesBE16(Memory::GetPointer(startAddr, bytes), bytes);
+        const uint8_t* block = Memory::GetPointer(startAddr, bytes);
+        if (Replay::observer) Replay::observer->Audio(block, bytes);
+        return AudioBackend::Instance().PushWiiAiSamplesBE16(block, bytes);
     }
 
     const uint32_t sampleCount = bytes / kBytesPerSample;
@@ -114,6 +117,7 @@ bool PushAudioBlock(uint32_t startAddr, uint32_t bytes) {
     for (uint32_t i = 0; i + 1 < sampleCount; i += 2) {
         std::swap(samples[i], samples[i + 1]);
     }
+    if (Replay::observer) Replay::observer->Audio(samples.data(), samples.size() * kBytesPerSample);
     return AudioBackend::Instance().PushSamplesLE16(samples.data(), samples.size());
 }
 

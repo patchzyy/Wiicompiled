@@ -1,4 +1,3 @@
-# Sourced by prepare-portable-tools.sh and prepare-sdk-toolchain.sh. works with macos's bash 3.2.
 source "$(dirname "${BASH_SOURCE[0]}")/build-cache.sh"
 
 download_verified() {

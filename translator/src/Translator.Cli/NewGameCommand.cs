@@ -1,10 +1,10 @@
-using System.Buffers.Binary;
 using System.Text;
 using Translator.Cli.Configuration;
 using Translator.Core;
 using Translator.Core.CodeGen;
 using Translator.Core.IO;
 using Translator.Core.Loading;
+using Translator.Core.Mods.Packs;
 using Translator.Core.NewGame;
 using Translator.Core.Parsing.Dol;
 using Translator.Core.Parsing.Rel;
@@ -22,13 +22,19 @@ internal static class NewGameCommand
         {
             var refresh = args[0] == "new-game" && args.Contains("--refresh");
             if (refresh) args = args.Where(static arg => arg != "--refresh").ToArray();
+            PackDescription? pack = null;
+            if (args[0] == "new-game" && Array.IndexOf(args, "--mod") is > 0 and var option && option + 1 < args.Length)
+            {
+                pack = PackDescription.Read(args[option + 1]);
+                args = [.. args[..option], .. args[(option + 2)..]];
+            }
             switch (args)
             {
                 case ["new-game", var disc]:
-                    Create(disc, null, refresh);
+                    Create(disc, null, refresh, pack);
                     break;
                 case ["new-game", var folder, "--name", var name]:
-                    Create(folder, name, refresh);
+                    Create(folder, name, refresh, pack);
                     break;
                 case ["make-signatures", "--project", var project]:
                     MakeSignatures(TranslationProjectConfig.Load(project));
@@ -39,6 +45,11 @@ internal static class NewGameCommand
             }
             return 0;
         }
+        catch (PackException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 2;
+        }
         catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or
             InvalidOperationException or UnauthorizedAccessException or NotSupportedException or System.Text.Json.JsonException)
         {
@@ -47,19 +58,12 @@ internal static class NewGameCommand
         }
     }
 
-    // a dol of the disc. the main program has no path, the others are relative to the files folder.
-    private sealed record DiscProgram(string Path, string File, DolFile Dol)
-    {
-        public string Stem => System.IO.Path.GetFileNameWithoutExtension(Path).ToLowerInvariant();
-        public string Folder => Path.Contains('/') ? Path[..Path.LastIndexOf('/')] : "";
-        public bool Holds(string path) => Folder.Length > 0 && path.StartsWith(Folder + "/", StringComparison.OrdinalIgnoreCase);
-    }
-
     private static (string[] Shared, HashSet<string> GameOnly) RuntimeNames(string root) =>
         SdkSignature.RuntimeNames(Path.Combine(root, "runtime", "src"));
 
     private static void MakeSignatures(TranslationProjectConfig project)
     {
+        project.RequireOwnCode();
         var dol = DolFile.Load(project.Inputs.Dol.Path);
         var map = FunctionMap.Load(project.FunctionMapPath);
         var rels = project.Inputs.Link(dol);
@@ -92,40 +96,53 @@ internal static class NewGameCommand
         return false;
     }
 
-    private static string DiscPath(string path) => path.Replace('\\', '/');
+    private static string DiscPath(string path) => DiscContents.DiscPath(path);
 
     // the programs the main one can start. discs also hold stray dols that nothing names.
-    private static List<DiscProgram> FindPrograms(string files, DiscProgram main)
+    private static List<DiscProgram> FindPrograms(DiscContents disc, DiscProgram main, List<string> skipped)
     {
         var programs = new List<DiscProgram>();
-        if (!TrackedFs.DirectoryExists(files)) return programs;
-        string Relative(string path) => DiscPath(Path.GetRelativePath(files, path));
-        var left = TrackedFs.EnumerateFiles(files, "*", SearchOption.AllDirectories)
-            .Where(path => path.EndsWith(".dol", StringComparison.OrdinalIgnoreCase)).OrderBy(Relative, StringComparer.Ordinal).ToList();
+        var left = disc.Paths.Where(path => path.EndsWith(".dol", StringComparison.OrdinalIgnoreCase)).ToList();
         if (left.Count == 0) return programs;
         var names = left.ToLookup(path => Path.GetFileName(path));
-        var known = new HashSet<string> { ChecksumUtilities.Sha256HexOfFile(main.File) };
+        var known = new HashSet<string> { main.Original.Hash };
         var callers = new Queue<DiscProgram>([main]);
         while (callers.TryDequeue(out var caller))
         {
-            foreach (var path in left.Where(path => NamesProgram(caller.Dol, Relative(path),
+            foreach (var path in left.Where(path => NamesProgram(caller.Dol, DiscPath(path),
                 unique: names[Path.GetFileName(path)].Count() == 1)).ToArray())
             {
                 left.Remove(path);
-                // the main program is often on the disc a second time
-                if (!known.Add(ChecksumUtilities.Sha256HexOfFile(path))) continue;
-                DolFile dol;
-                try { dol = DolFile.Load(path); }
+                var bytes = disc.ReadAllBytes(path);
+                var isChanged = disc.IsChanged(path);
+                var hasChangedModules = disc.HasChangedModules(path);
+                // the main program is often on the disc a second time. that's no reason to drop one a pack changed,
+                // because the game still starts it by its own name
+                if (!isChanged && !known.Add(ChecksumUtilities.Sha256Hex(bytes)) && !hasChangedModules) continue;
+                DiscProgram program;
+                try { program = DiscProgram.Load(DiscPath(path), bytes); }
                 catch (InvalidDataException ex)
                 {
-                    Console.Error.WriteLine($"Skipping program {path}: {ex.Message}");
+                    Skip(skipped, DiscPath(path), ex.Message);
                     continue;
                 }
-                var program = new DiscProgram(Relative(path), path, dol);
-                if (programs.Any(other => other.Stem == program.Stem))
+                if (programs.Find(other => other.Stem == program.Stem) is { } namesake)
                 {
-                    Console.WriteLine($"Skipping second program with the same name: {program.Path}");
+                    // the game finds the built program by this name, so one is enough when they are the same
+                    if (namesake.Hash != program.Hash || hasChangedModules) Skip(skipped, program.Path, "another program has the same name");
                     continue;
+                }
+                if (isChanged)
+                {
+                    var original = disc.Original.Exists(path) ? DiscProgram.Load(program.Path, disc.Original.ReadAllBytes(path))
+                        // or the pack added a copy of a program that is known already
+                        : programs.Prepend(main).FirstOrDefault(other => program.Hash == other.Hash || program.Hash == other.Original.Hash)?.Original;
+                    program = program with
+                    {
+                        Original = original ??
+                            throw new PackException($"The mod adds the program {program.Path} to the game, and WiiCompiled can't tell which of its functions are the game's.")
+                    };
+                    known.Add(program.Original.Hash);
                 }
                 programs.Add(program);
                 callers.Enqueue(program);
@@ -134,77 +151,13 @@ internal static class NewGameCommand
         return programs;
     }
 
-    // a sel states the small data base of the one program its modules were linked for
-    private static bool KeepOwnModules(DolFile dol, Dictionary<string, byte[]> rsos, Dictionary<string, byte[]> sels)
+    private static void Skip(List<string> skipped, string path, string reason)
     {
-        static RsoFile Parse(KeyValuePair<string, byte[]> module, bool sel)
-        {
-            var (path, data) = ProjectInputs.Decode(module.Key, module.Value);
-            return RsoFile.Parse(path, data, sel);
-        }
-        static string? Folder(string path) => Path.GetDirectoryName(path);
-
-        var sda = BootRegisters.Read(dol).SdaBase;
-        var own = sels.Select(sel => (sel.Key, File: Parse(sel, sel: true)))
-            .Where(sel => sel.File.Exports.All(s => s.Name != "_SDA_BASE_" || s.Value == sda)).ToDictionary(sel => sel.Key, sel => sel.File);
-        if (own.Count == sels.Count) return false;
-
-        var folders = sels.Keys.ToLookup(Folder, own.ContainsKey);
-        foreach (var path in rsos.Keys.ToArray())
-        {
-            var folder = Folder(path);
-            while (folder != null && !folders.Contains(folder)) folder = Folder(folder);
-            if (folder != null && !folders[folder].Contains(true)) rsos.Remove(path);
-        }
-        foreach (var path in sels.Keys.Except(own.Keys).ToArray()) sels.Remove(path);
-
-        // a leftover of an older build can need functions the final program lost. the console can't link it either.
-        var modules = rsos.ToDictionary(rso => rso.Key, rso => Parse(rso, sel: false));
-        while (true)
-        {
-            var names = own.Values.Concat(modules.Values).SelectMany(file => file.Exports).Select(s => s.Name).ToHashSet();
-            var broken = modules.Where(m => m.Value.Imports.Any(s => !names.Contains(s.Name))).Select(m => m.Key).ToArray();
-            if (broken.Length == 0) return true;
-            foreach (var path in broken)
-            {
-                Console.WriteLine($"Skipping module that can't link: {path}");
-                modules.Remove(path);
-                rsos.Remove(path);
-            }
-        }
+        Console.Error.WriteLine($"Skipping program {path}: {reason}");
+        skipped.Add($"{path}: {reason.ReplaceLineEndings(" ")}");
     }
 
-    private static bool PreferReferenced(DolFile dol, Dictionary<string, byte[]> files)
-    {
-        if (files.Count < 2) return false;
-        var unused = files.Keys.Where(path =>
-        {
-            var name = Encoding.UTF8.GetBytes(Path.GetFileName(ProjectInputs.UnwrappedPath(path)) + "\0");
-            return !dol.Sections.Any(s => s.HasData && s.Data.Span.IndexOf(name) >= 0);
-        }).ToArray();
-        if (unused.Length == 0 || unused.Length == files.Count) return false;
-        foreach (var path in unused)
-        {
-            Console.WriteLine($"Skipping unreferenced module variant: {path}");
-            files.Remove(path);
-        }
-        return true;
-    }
-
-    // some resource files also use .rel. their endian marker occupies the module's section count.
-    private static bool IsReloResource(ReadOnlySpan<byte> data)
-    {
-        while (data.Length >= 20 && data.StartsWith("RELO"u8) && BinaryPrimitives.ReadUInt32BigEndian(data[12..]) == 0x44332211)
-        {
-            var size = BinaryPrimitives.ReadInt32BigEndian(data[4..]);
-            if (size < 20 || size > data.Length) return false;
-            if (size == data.Length) return true;
-            data = data[size..];
-        }
-        return false;
-    }
-
-    private static void Create(string folder, string? name, bool refresh)
+    private static void Create(string folder, string? name, bool refresh, PackDescription? pack)
     {
         var root = TrackedFs.GetCurrentDirectory();
         var catalog = Catalog(root);
@@ -222,9 +175,14 @@ internal static class NewGameCommand
             name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name.IndexOfAny(['/', '\\', ':']) >= 0)
             throw new ArgumentException("--name must be a single project folder name.");
 
-        var dolPath = Path.Combine(disc, "sys", "main.dol");
-        var main = new DiscProgram("", dolPath, DolFile.Load(dolPath));
-        var programs = FindPrograms(Path.Combine(disc, "files"), main);
+        if (pack is not null && pack.GameId != id) throw new PackException($"The mod is for {pack.GameId} and this game is {id}.");
+        pack?.CheckCode();
+        var contents = new DiscContents(disc, pack);
+        var main = DiscProgram.Load("", contents.ReadProgram());
+        if (contents.IsChanged(DiscTree.MainProgram))
+            main = main with { Original = DiscProgram.Load("", contents.Original.ReadProgram()) };
+        var skipped = new List<string>();
+        var programs = FindPrograms(contents, main, skipped);
         foreach (var folderName in programs.Select(program => $"{name}-{program.Stem}").Prepend(name))
         {
             var project = Path.Combine(root, "projects", folderName);
@@ -232,237 +190,101 @@ internal static class NewGameCommand
                 throw new IOException($"Project folder already exists: {project}. Choose another --name, or update it with --refresh.");
         }
 
-        CreateProject(root, disc, id, title, name, main, programs);
-        Console.WriteLine($"""
-            Next:
-              dotnet run --project translator/src/Translator.Cli -c Release -- translate --project "projects/{name}/recomp.yml"
-              cmake -S runtime -B native-build -G Ninja -DCMAKE_BUILD_TYPE=Release
-              cmake --build native-build --target WiiCompiled
-            The first start writes Config.toml; set its dvd_root to "{disc}".
-            """);
+        CreateProject(root, contents, id, title, name, main, programs);
+        Console.WriteLine($"Prepared {id} in projects/{name}.");
         foreach (var program in programs)
         {
             try
             {
-                CreateProject(root, disc, id, title, $"{name}-{program.Stem}", program, programs);
-                Console.WriteLine($"The game starts {program.Path} as a separate program. Build that project the same way and put it next to the game's executable, named {program.Stem}.");
+                CreateProject(root, contents, id, title, $"{name}-{program.Stem}", program, programs);
+                Console.WriteLine($"Prepared {program.Path} in projects/{name}-{program.Stem}.");
             }
-            catch (Exception ex)
+            // only a program that can't be translated is skipped. a full disk or a bad mod stops everything.
+            catch (Exception ex) when (ex is EndOfStreamException or
+                not (IOException or UnauthorizedAccessException or OutOfMemoryException or PackException))
             {
-                Console.Error.WriteLine($"Skipping program {program.Path}: {ex.Message}");
+                Skip(skipped, program.Path, ex.Message);
             }
         }
+        // a build tells the player about these
+        var list = Path.Combine(root, "projects", name, "skipped-programs.txt");
+        if (skipped.Count > 0) FileOutput.WriteTextIfChanged(list, string.Join('\n', skipped) + "\n");
+        else if (TrackedFs.OutputFileExists(list)) TrackedFs.Delete(list);
     }
 
-    private static void CreateProject(string root, string disc, string id, string title, string name,
+    private static void CreateProject(string root, DiscContents disc, string id, string title, string name,
         DiscProgram program, List<DiscProgram> programs)
     {
         var project = Path.Combine(root, "projects", name);
-        var dolPath = program.File;
-        var dol = program.Dol;
-        var files = Path.Combine(disc, "files");
-        // a program in a folder of its own keeps its modules there
-        DiscProgram? Owner(string path) => programs.Where(p => p.Holds(DiscPath(path))).MaxBy(p => p.Folder.Length);
-        bool IsMine(string path) => (Owner(path)?.Folder ?? "") == program.Folder;
-        var relFiles = new Dictionary<string, byte[]>();
-        var modules = new Dictionary<string, (string Path, RelFile File)>();
-        var rsoFiles = new Dictionary<string, byte[]>();
-        var selFiles = new Dictionary<string, byte[]>();
-        if (TrackedFs.DirectoryExists(files))
+        // a pack changes what runs, but the map and the game's version are still those of the game's own files
+        var isChanged = disc.ProjectCode is not null;
+        var own = new ProgramModules(isChanged ? disc.Original : disc, program, program.Original.Dol, programs);
+        var version = GameVersionFiles.Find(root, id, program.Original.Hash, own.Rels, own.Rsos, own.Sels);
+        var addresses = version?.Addresses ?? new Dictionary<string, uint>();
+        T ReadChanged<T>(Func<T> read)
         {
-            // discovery order decides which copies survive and where the linker places them
-            var paths = TrackedFs.EnumerateFiles(files, "*", SearchOption.AllDirectories)
-                .Select(path => (File: path, Relative: Path.GetRelativePath(files, path)))
-                .OrderBy(path => DiscPath(path.Relative), StringComparer.Ordinal).ToArray();
-            void AddModule(string archive, string moduleName, byte[] data)
+            try { return read(); }
+            catch (InvalidDataException ex)
             {
-                if (!IsMine(archive)) return;
-                var target = moduleName.EndsWith(".rso", StringComparison.OrdinalIgnoreCase) ? rsoFiles : selFiles;
-                var asset = Path.Combine(archive, moduleName);
-                if (!target.TryAdd(asset, data))
-                    throw new InvalidDataException($"Duplicate module path: {asset}.");
-            }
-            foreach (var (archive, relative) in paths.Where(p => p.Relative.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase)))
-                foreach (var (moduleName, data) in CpkModules.Read(archive))
-                    AddModule(relative, moduleName, data);
-            var unnamed = new Dictionary<string, byte[]>();
-            DiscArchives.Read(disc, AddModule, (path, data) =>
-            {
-                if (IsMine(path)) unnamed.Add(path, data);
-            });
-            var hasRsos = rsoFiles.Count > 0 || paths.Any(path =>
-                ProjectInputs.UnwrappedPath(path.Relative).EndsWith(".rso", StringComparison.OrdinalIgnoreCase) && IsMine(path.Relative));
-            var seen = new HashSet<string>(rsoFiles.Keys.Concat(selFiles.Keys), StringComparer.OrdinalIgnoreCase);
-            void AddRel(string asset, byte[] raw)
-            {
-                var (path, data) = ProjectInputs.Decode(asset, raw);
-                if (IsReloResource(data))
-                {
-                    Console.WriteLine($"Skipping RELO resource: {asset}");
-                    return;
-                }
-                var file = RelFile.Parse(path, data, floating: true);
-                if (!modules.TryAdd(file.Identity, (path, file)))
-                {
-                    var first = modules[file.Identity].Path;
-                    if (!data.AsSpan().SequenceEqual(relFiles[first]))
-                        throw new InvalidDataException($"{first} and {path} both have module id {file.Id} and the same header but different contents.");
-                    Console.WriteLine($"Skipping identical REL copy: {asset}");
-                    return;
-                }
-                if (!seen.Add(path))
-                    throw new InvalidDataException($"Duplicate module path: {path}.");
-                relFiles.Add(path, data);
-            }
-
-            // the motionplus movie player has a separate dol and its own module ids.
-            var hasPlayer = program.Path.Length == 0 && dol.Sections.Any(s =>
-            {
-                var data = s.Data.Span;
-                return data.StartsWith("sys/mpls_movie/player.dol\0"u8) || data.StartsWith("/sys/mpls_movie/player.dol\0"u8) ||
-                    data.IndexOf("\0sys/mpls_movie/player.dol\0"u8) >= 0 || data.IndexOf("\0/sys/mpls_movie/player.dol\0"u8) >= 0;
-            });
-            foreach (var (path, relative) in paths)
-            {
-                var unwrapped = ProjectInputs.UnwrappedPath(relative);
-                var extension = Path.GetExtension(unwrapped).ToLowerInvariant();
-                var archive = Path.GetFileName(unwrapped).Equals("rels.arc", StringComparison.OrdinalIgnoreCase);
-                if (!IsMine(relative))
-                {
-                    if (extension is ".rel" or ".bin" or ".rso" or ".sel" || archive)
-                        Console.WriteLine($"Skipping module for {Owner(relative)?.Path ?? "the main program"}: {relative}");
-                    continue;
-                }
-                if ((extension is ".rel" or ".bin" || archive) && hasPlayer &&
-                    DiscPath(relative).StartsWith("sys/mpls_movie/", StringComparison.OrdinalIgnoreCase))
-                {
-                    Console.WriteLine($"Skipping module for sys/mpls_movie/player.dol: {relative}");
-                    continue;
-                }
-                if (archive)
-                {
-                    foreach (var (member, data) in RelArchive.Read(path))
-                        AddRel(Path.Combine(relative, member.Replace('/', Path.DirectorySeparatorChar)), data);
-                    continue;
-                }
-                if (extension == ".bin")
-                {
-                    using var file = TrackedFs.OpenRead(path);
-                    if (DiscArchives.ReadRel(file) is { } rel) unnamed.Add(relative, rel);
-                    continue;
-                }
-                if (extension is not (".rel" or ".rso" or ".sel"))
-                {
-                    var file = Path.GetFileName(unwrapped);
-                    if (file.Contains(".rso.", StringComparison.OrdinalIgnoreCase) ||
-                        hasRsos && file.Contains(".sel.", StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidDataException($"Unsupported RSO or SEL wrapper: {path}");
-                    if (file.Contains(".rel.", StringComparison.OrdinalIgnoreCase))
-                        Console.Error.WriteLine($"Skipping unsupported REL wrapper: {path}");
-                    continue;
-                }
-                if (extension == ".sel" && !hasRsos)
-                    continue;
-                var bytes = TrackedFs.ReadAllBytes(path);
-                if (bytes.AsSpan().StartsWith("Yay0"u8) || bytes.AsSpan().StartsWith("BZh"u8) ||
-                    bytes is [0x1F, 0x8B, ..])
-                {
-                    if (extension != ".rel")
-                        throw new InvalidDataException($"Unsupported RSO or SEL wrapper: {path}");
-                    Console.Error.WriteLine($"Skipping unsupported REL wrapper: {path}");
-                    continue;
-                }
-                if (extension == ".rel")
-                {
-                    AddRel(relative, bytes);
-                    continue;
-                }
-                if (!seen.Add(unwrapped))
-                    throw new InvalidDataException($"Duplicate module path: {unwrapped}.");
-                (extension == ".rso" ? rsoFiles : selFiles).Add(relative, bytes);
-            }
-            // discs can ship debug builds of a renamed module, the dol names the one it loads
-            foreach (var variants in unnamed.GroupBy(m => BinaryPrimitives.ReadUInt32BigEndian(RelCompression.Decode(m.Value))))
-            {
-                var kept = variants.ToDictionary();
-                PreferReferenced(dol, kept);
-                foreach (var (path, data) in kept.OrderBy(m => DiscPath(m.Key), StringComparer.Ordinal)) AddRel(path, data);
+                throw new PackException($"The mod's version of the game's modules can't be used: {ex.Message.ReplaceLineEndings(" ")}", ex);
             }
         }
-
-        if (programs.Count > 0 && rsoFiles.Count > 0) KeepOwnModules(dol, rsoFiles, selFiles);
-        var allRsos = rsoFiles.ToArray();
-        void RemoveCopies()
+        var modules = !isChanged ? own : ReadChanged(() =>
         {
-            var copies = new HashSet<string>();
-            foreach (var (path, data) in rsoFiles.ToArray())
-                if (!copies.Add(ChecksumUtilities.Sha256Hex(RelCompression.Decode(data)))) rsoFiles.Remove(path);
-        }
-        RemoveCopies();
-
-        var dolHash = ChecksumUtilities.Sha256HexOfFile(dolPath);
-        var version = GameVersionFiles.Find(root, id, dolHash, relFiles, rsoFiles, selFiles);
-        uint? FixedAddress(string path) => version is not null && version.Addresses.TryGetValue(path, out var address) ? address : null;
-        IReadOnlyList<RelImage> Link() => RsoLinker.Link(dol, modules.Values.Select(module =>
-                FixedAddress(module.Path) is { } address
-                    ? (RelFile.Parse(module.Path, relFiles[module.Path]), address)
-                    : (module.File, (uint?)null)),
-            rsoFiles.Select(module => ProjectInputs.Decode(module.Key, module.Value)),
-            selFiles.Select(module => ProjectInputs.Decode(module.Key, module.Value)));
-
-        // some discs contain competing debug and retail symbol tables. prefer a set named by the dol.
-        IReadOnlyList<RelImage> rels;
-        try { rels = Link(); }
-        catch (InvalidDataException) when (rsoFiles.Count > 0 && selFiles.Count > 1)
-        {
-            if (PreferReferenced(dol, selFiles)) PreferReferenced(dol, rsoFiles);
-            else
-            {
-                // or the other programs weren't extracted with the rest of the disc
-                foreach (var (path, data) in allRsos) rsoFiles.TryAdd(path, data);
-                if (!KeepOwnModules(dol, rsoFiles, selFiles)) throw;
-                RemoveCopies();
-            }
-            rels = Link();
-        }
-
-        if (rsoFiles.Count == 0) selFiles.Clear();
+            var changed = new ProgramModules(disc, program, program.Dol, programs);
+            changed.AlignWith(own);
+            return changed;
+        });
+        var original = new LinkedProgram(program.Original.Dol, own.Link(addresses));
+        var linked = isChanged ? new LinkedProgram(program.Dol, ReadChanged(() => modules.Link(addresses))) : original;
+        IReadOnlyList<string> unknown = [];
+        var replaced = isChanged ? ReplacedCode.Find(original, linked, out unknown) : null;
         var manifest = new Dictionary<string, object>
         {
             ["game_id"] = id,
-            ["dol_sha256"] = dolHash
+            ["dol_sha256"] = program.Hash
         };
-        void AddInputs(string field, Dictionary<string, byte[]> inputs)
+        if (program.Path.Length > 0) manifest["program"] = program.Path;
+        if (disc.ProjectCode is { } modCode) manifest["mod_code"] = modCode;
+        var replacedBytes = replaced?.ToBytes();
+        if (replacedBytes is not null) manifest["replaced_code_sha256"] = ChecksumUtilities.Sha256Hex(replacedBytes);
+        void AddInputs(string field, IReadOnlyDictionary<string, byte[]> inputs)
         {
             if (inputs.Count == 0) return;
             manifest[field] = inputs.Select(module => new
             {
                 path = DiscPath(module.Key),
                 sha256 = ChecksumUtilities.Sha256Hex(module.Value),
-                address = FixedAddress(module.Key) is { } address ? $"0x{address:X8}" : null
+                address = addresses.TryGetValue(module.Key, out var address) ? $"0x{address:X8}" : null
             }).ToArray();
         }
-        AddInputs("rels", relFiles);
-        AddInputs("rsos", rsoFiles);
-        AddInputs("sels", selFiles);
+        AddInputs("rels", modules.Rels);
+        AddInputs("rsos", modules.Rsos);
+        AddInputs("sels", modules.Sels);
         if (version?.Profiles is { } profiles) manifest["profiles"] = profiles;
         var yaml = $"# {title}\n" + new SerializerBuilder().WithQuotingNecessaryStrings()
             .WithNamingConvention(UnderscoredNamingConvention.Instance)
             .ConfigureDefaultValuesHandling(DefaultValuesHandling.OmitNull).Build().Serialize(manifest);
-        var lines = SdkMatcher.CreateMap(dol, SdkSignature.Read(Catalog(root)), rels).ToArray();
+        var lines = SdkMatcher.CreateMap(original.Dol, SdkSignature.Read(Catalog(root)), original.Modules.Values.ToArray()).ToArray();
         if (version is not null)
             lines = MapFixes.Apply(lines, version.Fixes,
-                rels.Where(rel => version.Addresses.Values.Contains(rel.BaseAddress)).Select(rel => rel.Range).ToArray(), Console.Out);
+                original.Modules.Values.Where(rel => addresses.Values.Contains(rel.BaseAddress)).Select(rel => rel.Range).ToArray(), Console.Out);
+        RuntimeNativeIndex Natives()
+        {
+            var sources = Path.Combine(root, "runtime", "src");
+            return RuntimeNativeIndexBuilder.Build(sources, id).WithNativeCallCatalog(sources);
+        }
+        if (replaced is not null)
+            lines = PackMap.Adapt(lines, original, linked, replaced, unknown,
+                Natives().GuestNames.Select(static symbol => symbol.Split("+0x", 2)[0]).ToHashSet());
         var map = FunctionMap.Parse(lines, project);
         if (version is not null)
         {
-            var sources = Path.Combine(root, "runtime", "src");
-            RuntimeConfigGenerator.CheckGuestSymbols(
-                RuntimeNativeIndexBuilder.Build(sources, id).WithNativeCallCatalog(sources), map);
+            RuntimeConfigGenerator.CheckGuestSymbols(Natives(), map);
             Console.WriteLine($"Using {version.Name} from games/{id[..3]}.");
         }
         var runtime = RuntimeNames(root).Shared;
-        var outputs = relFiles.Keys.Concat(rsoFiles.Keys).Concat(selFiles.Keys).Append("main.dol")
+        var outputs = modules.All.Select(static module => module.Key).Append("main.dol")
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var path in outputs)
             for (var parent = Path.GetDirectoryName(path); !string.IsNullOrEmpty(parent); parent = Path.GetDirectoryName(parent))
@@ -475,21 +297,26 @@ internal static class NewGameCommand
         if (TrackedFs.OutputDirectoryExists(assets))
             foreach (var path in TrackedFs.EnumerateOutputFiles(assets, "*", SearchOption.AllDirectories).ToArray())
                 if (!outputs.Contains(Path.GetRelativePath(assets, path))) TrackedFs.Delete(path);
-        FileOutput.WriteBytesIfChanged(Path.Combine(assets, "main.dol"), TrackedFs.ReadAllBytes(dolPath));
-        foreach (var (relative, bytes) in relFiles.Concat(rsoFiles).Concat(selFiles))
+        FileOutput.WriteBytesIfChanged(Path.Combine(assets, "main.dol"), program.Bytes);
+        foreach (var (relative, bytes) in modules.All)
             FileOutput.WriteBytesIfChanged(Path.Combine(assets, relative), bytes);
 
         FileOutput.WriteTextIfChanged(Path.Combine(project, "MAP.txt"), string.Join(Environment.NewLine, lines) + Environment.NewLine);
         var applied = Path.Combine(project, GameVersionFiles.AppliedFileName);
         if (version is not null) FileOutput.WriteTextIfChanged(applied, version.Name);
         else if (TrackedFs.OutputFileExists(applied)) TrackedFs.Delete(applied);
+        // a build writes down which program of the disc this was, so an update finds the same version files
+        if (program.Path.Length > 0) FileOutput.WriteTextIfChanged(Path.Combine(project, "original-dol.txt"), program.Original.Hash);
+        var changes = Path.Combine(project, ReplacedCode.FileName);
+        if (replacedBytes is not null) FileOutput.WriteBytesIfChanged(changes, replacedBytes);
+        else if (TrackedFs.OutputFileExists(changes)) TrackedFs.Delete(changes);
         FileOutput.WriteTextIfChanged(Path.Combine(project, "recomp.yml"), yaml);
-        var extras = rsoFiles.Count > 0 ? $", {rsoFiles.Count} RSOs, {selFiles.Count} SELs" : "";
-        Console.WriteLine($"{verb} projects/{name} with main.dol, {relFiles.Count} RELs{extras}, recomp.yml and MAP.txt.");
+        var extras = modules.Rsos.Count > 0 ? $", {modules.Rsos.Count} RSOs, {modules.Sels.Count} SELs" : "";
+        Console.WriteLine($"{verb} projects/{name} with main.dol, {modules.Rels.Count} RELs{extras}, recomp.yml and MAP.txt.");
         Console.WriteLine($"Found {runtime.Count(symbol => map.AddressesOf(symbol).Count != 0)} of {runtime.Length} runtime symbols.");
         string[] boot = ["OSCreateThread", "OSResumeThread", "OSDisableInterrupts",
             "OSRestoreInterrupts", "DVDLowRead", "IOS_Open", "VIInit", "GXInit"];
-        if (relFiles.Count > 0) boot = [.. boot, "Link", "OSUnlink"];
+        if (modules.Rels.Count > 0) boot = [.. boot, "Link", "OSUnlink"];
         var missing = boot.Where(symbol => runtime.Contains(symbol) && map.AddressesOf(symbol).Count == 0).ToArray();
         if (missing.Length != 0)
             Console.WriteLine($"Check these boot functions in MAP.txt: {string.Join(", ", missing)}.");

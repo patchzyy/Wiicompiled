@@ -51,6 +51,8 @@ std::atomic<bool> g_pending{false};
 // guest thread only
 std::deque<Event> g_reached;
 std::optional<uint16_t> g_stoppedAt;
+bool g_waitForVi = false;
+uint32_t g_drawWait = 0;
 uint16_t g_lastToken = 0;
 uint16_t g_maskedPe = 0; // guest thread only
 std::optional<uint16_t> g_maskedBreakPoint;
@@ -118,7 +120,8 @@ bool RunHandler(const Event& event) {
     }
     if (breakPoint) {
         if (!IsBreakPointCurrent(event.value)) return false;
-        if (masked) {
+        // the cp status is already visible to a guest polling with interrupts off.
+        if (masked || (g_waitForVi && VI_HLE_ReplacingImplicitBuffer())) {
             g_maskedBreakPoint = event.value;
             return false;
         }
@@ -181,6 +184,8 @@ void Init(void (*publish)()) {
     }
     g_reached.clear();
     g_stoppedAt.reset();
+    g_waitForVi = false;
+    g_drawWait = 0;
     g_lastToken = 0;
     g_maskedPe = 0;
     g_maskedBreakPoint.reset();
@@ -205,6 +210,9 @@ uint16_t ArmBreakPoint(uint32_t address, uint16_t control) {
     Memory::Write16(kCpBreakPoint + 2u, static_cast<uint16_t>((address >> 16) & 0x3FFFu));
     Memory::Write16(kCpControl, control);
     g_maskedBreakPoint.reset();
+    // startup copies can leave an inferred front buffer. let vi latch the game's
+    // first explicit choice before a later fifo marker reports that frame done.
+    g_waitForVi = VI_HLE_ReplacingImplicitBuffer();
     if (g_stoppedAt) {
         g_stoppedAt.reset();
         Memory::Write16(kCpStatus, kCpIdle);
@@ -241,9 +249,13 @@ bool Process(CpuContext* cpu) {
 }
 
 void FinishDraw() {
+    const uint32_t wait = ++g_drawWait;
+    g_waitForVi = false;
     DispatchMasked();
     Advance(true);
-    if (std::ranges::none_of(g_reached, [](const Event& event) { return event.interrupt == kFinishInterrupt; })) {
+    // a nested draw wait in a resumed handler already drained this finish.
+    if (wait == g_drawWait &&
+        std::ranges::none_of(g_reached, [](const Event& event) { return event.interrupt == kFinishInterrupt; })) {
         g_reached.push_back({kFinishInterrupt});
     }
     DispatchReached();

@@ -18,14 +18,16 @@ public static class GuestAbiInterproceduralAnalyzer
 {
     /// <remarks>
     /// If supplied, <paramref name="localContracts"/> must come from the same bodies analyzed
-    /// without callee contracts and cover exactly the supplied function addresses.
+    /// without callee contracts and cover exactly the supplied function addresses. The same goes for
+    /// <paramref name="directCallees"/> and <see cref="DirectCallees"/>.
     /// </remarks>
     public static GuestAbiInterproceduralResult Analyze(
         IReadOnlyDictionary<uint, IrFunction> functions,
         IReadOnlyDictionary<uint, GuestAbiContract>? externalContracts = null,
         bool retainBodies = true,
         int? maxDegreeOfParallelism = null,
-        IReadOnlyDictionary<uint, GuestAbiContract>? localContracts = null)
+        IReadOnlyDictionary<uint, GuestAbiContract>? localContracts = null,
+        IReadOnlyDictionary<uint, uint[]>? directCallees = null)
     {
         externalContracts ??= new Dictionary<uint, GuestAbiContract>();
         var addresses = functions.Keys.OrderBy(static address => address).ToArray();
@@ -50,6 +52,19 @@ public static class GuestAbiInterproceduralAnalyzer
                 if (!localContracts.TryGetValue(addresses[index], out var contract))
                     throw new ArgumentException($"Missing local contract for 0x{addresses[index]:X8}.", nameof(localContracts));
                 current[index] = contract;
+            }
+        }
+
+        var calleesByIndex = new uint[addresses.Length][];
+        if (directCallees is not null)
+        {
+            if (directCallees.Count != addresses.Length)
+                throw new ArgumentException("Direct callees must match the function addresses.", nameof(directCallees));
+            for (var index = 0; index < addresses.Length; ++index)
+            {
+                if (!directCallees.TryGetValue(addresses[index], out var callees))
+                    throw new ArgumentException($"Missing direct callees for 0x{addresses[index]:X8}.", nameof(directCallees));
+                calleesByIndex[index] = callees;
             }
         }
 
@@ -81,25 +96,16 @@ public static class GuestAbiInterproceduralAnalyzer
         // rounds still see a snapshot fixed at round start, preserving the original fixed point.
         // The edge scan itself is a read-only IR walk, collected in parallel per ordinal then
         // stitched serially in ascending caller order to match the single-threaded result.
-        var directCallees = new int[addresses.Length][];
-        Parallel.For(
-            0,
-            addresses.Length,
-            parallelOptions,
-            static () => new HashSet<int>(),
-            (index, _, scratch) =>
-            {
-                scratch.Clear();
-                CollectDirectCallees(Body(index), ordinals, scratch);
-                directCallees[index] = scratch.ToArray();
-                return scratch;
-            },
-            static _ => { });
+        if (directCallees is null)
+            Parallel.For(0, addresses.Length, parallelOptions, index => calleesByIndex[index] = DirectCallees(Body(index)));
 
         var callers = new List<int>?[addresses.Length];
         for (var index = 0; index < addresses.Length; ++index)
         {
-            foreach (var callee in directCallees[index]) (callers[callee] ??= new List<int>()).Add(index);
+            foreach (var callee in calleesByIndex[index])
+            {
+                if (ordinals.TryGetValue(callee, out var ordinal)) (callers[ordinal] ??= new List<int>()).Add(index);
+            }
         }
 
         // Keep the decoded body's own summary, but callers see the dispatch winner in every round.
@@ -206,27 +212,22 @@ public static class GuestAbiInterproceduralAnalyzer
     }
 
     /// <summary>
-    /// Ordinals of functions this one calls directly, from raw IR rather than
+    /// Every address this function calls directly, once, from raw IR rather than
     /// <see cref="GuestAbiContract.DirectCallTargets"/>, which omits inline save/restore thunks
     /// that the analyzer still consults when they happen to have a contract.
     /// </summary>
-    private static void CollectDirectCallees(
-        IrFunction function,
-        Dictionary<uint, int> ordinals,
-        HashSet<int> result)
+    public static uint[] DirectCallees(IrFunction function)
     {
+        var result = new HashSet<uint>();
         foreach (var block in function.Blocks)
         {
             foreach (var instruction in block.Instructions)
             {
-                if (instruction is IrCall call &&
-                    GuestTargetParser.TryParseAddress(call.Target, out var target) &&
-                    ordinals.TryGetValue(target, out var ordinal))
-                {
-                    result.Add(ordinal);
-                }
+                if (instruction is IrCall call && GuestTargetParser.TryParseAddress(call.Target, out var target))
+                    result.Add(target);
             }
         }
+        return result.ToArray();
     }
 
     private static bool Equivalent(GuestAbiContract left, GuestAbiContract right) =>

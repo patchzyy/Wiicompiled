@@ -9,6 +9,42 @@ namespace Translator.Tests;
 public sealed class PairedFlowCodeGenTests
 {
     [Fact]
+    public void LiveVoidTemporaryCannotBecomeACxxLocal()
+    {
+        var function = new IrFunction("void_local", "entry", [Block("entry",
+            new IrAssign("temporary", IrValue.Register("r3")),
+            new IrAssign("r4", IrValue.Register("temporary")),
+            new IrReturn(null))]);
+        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>
+        {
+            ["temporary"] = ValueRepresentation.Void
+        });
+        var error = Assert.Throws<InvalidOperationException>(() => new CxxLinearCodeGenerator().Emit(
+            0x80006000, new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void), types));
+        Assert.Contains("void local temporary", error.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PairedJoinOnlyUnpacksThePredecessorThatNeedsIt(bool bothPaired)
+    {
+        IrInstruction pair = new IrCall("f5", "PPC_PsMul", [IrValue.Register("f1"), IrValue.Register("f2")]);
+        var code = Emit(
+            Block("entry", new IrBranch("beq", "left", "right")),
+            Block("left", pair, new IrJump("join")),
+            Block("right", bothPaired
+                ? new IrCall("f5", "PPC_PsAdd", [IrValue.Register("f1"), IrValue.Register("f2")])
+                : new IrAssign("f5", IrValue.Register("f3")), new IrJump("join")),
+            Block("join", new IrCall("f6", "PPC_PsNeg", [IrValue.Register("f5")]), new IrReturn(null)));
+
+        Assert.DoesNotContain("f5.d = PPC_PsFromScalarInline(f5.d);", code);
+        const string unpack = "f5.d = PPC_PsToScalarInline(f5.d);";
+        Assert.Equal(bothPaired ? 0 : 1, code.Split(unpack).Length - 1);
+    }
+
+    [Fact]
     public void MixedScalarAndPairedPredecessorsNormalizeLiveFprOnTheEdge()
     {
         var function = new IrFunction(

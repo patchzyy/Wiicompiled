@@ -88,6 +88,26 @@ public sealed class NewGameRelTests
     }
 
     [Fact]
+    public void ListsTheProgramsItSkips()
+    {
+        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        var disc = PrepareDisc(workspace, "/broken.dol\0/player.dol");
+        var files = Directory.CreateDirectory(Path.Combine(disc, "files")).FullName;
+        File.WriteAllBytes(Path.Combine(files, "broken.dol"), new byte[0x10]);
+        File.WriteAllBytes(Path.Combine(files, "player.dol"), Dol("the player"));
+
+        workspace.RunChecked(["new-game", disc]);
+        var list = Path.Combine(workspace.Root, "projects", "test01", "skipped-programs.txt");
+        Assert.StartsWith("broken.dol: ", Assert.Single(File.ReadAllLines(list)));
+        Assert.True(Directory.Exists(Path.Combine(workspace.Root, "projects", "test01-player")));
+
+        // nothing stale may stay behind
+        File.WriteAllBytes(Path.Combine(files, "broken.dol"), Dol("repaired"));
+        workspace.RunChecked(["new-game", disc, "--refresh"]);
+        Assert.False(File.Exists(list));
+    }
+
+    [Fact]
     public void ChecksForRsoModulesInEachProgramsFolder()
     {
         using var workspace = StepProvenanceWorkspace.Create(prepare: false);

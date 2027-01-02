@@ -1,60 +1,38 @@
-// Riivolution overlay loading: host-IO shim around hle/riivolution_contract.h. Discovers DVD
-// overlay roots (Config.toml/CLI/recomp mod manifest), parses each root's XML, applies option
-// selections, and exposes the resulting disc mappings (dvd.cpp) and savegame redirect (nand_fs.cpp).
-//
-// SPDX-License-Identifier: GPL-2.0-or-later
+// The mod of this build and the overlay folders from Config.toml. A Riivolution pack was resolved by
+// the translator (pack.json, see hle/mod_description.h); the runtime only serves the result.
 
 #pragma once
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
+class PackFiles;
+
 namespace RuntimeRiivolution {
-
-struct Mapping {
-    enum class Kind {
-        File,         // discPath is a file path
-        Folder,       // discPath is a directory prefix
-        FolderByName, // no disc path: replace disc files matching by filename
-    };
-
-    Kind kind = Kind::File;
-    std::string discPath;
-    std::filesystem::path hostPath;
-    bool recursive = true;
-    // Riivolution 'create': when false, only files already present on the disc
-    // may be replaced; nothing new is added.
-    bool create = false;
-};
-
-struct PatchSet {
-    // In Dolphin's application order (per active patch: files, then folders);
-    // a later mapping for the same disc path wins.
-    std::vector<Mapping> mappings;
-    uint32_t skippedExternals = 0; // externals that do not exist on the host
-};
-
-struct Overlay {
-    std::filesystem::path root;
-    // nullopt: the root carries no Riivolution XML and is a plain disc-shaped
-    // overlay directory.
-    std::optional<PatchSet> patches;
-};
 
 struct SaveRedirect {
     std::filesystem::path hostDirectory;
     bool clone = false;
 };
 
-// Discovered overlay roots in precedence order (highest priority first), each
-// with its active Riivolution mappings. Loaded once, thread-safe.
-const std::vector<Overlay>& Overlays();
+// Checks the mod description, the files the translated code came from and the overlay folders.
+// Throws a std::runtime_error for the player. Runs before the game starts.
+void Initialize();
 
-// The active <savegame> redirect from the highest-priority overlay that has
-// one, resolved to a host directory (Dolphin semantics: the whole NAND
-// /title/<id>/data directory is redirected there).
+// null for a game without a mod
+const std::shared_ptr<PackFiles>& Pack();
+
+// names the mod, its options and its exact files. empty without one
+std::string ModId();
+
+// folders that look like the disc, highest priority first. they outrank the mod.
+const std::vector<std::filesystem::path>& OverlayRoots();
+
+// where the game's /title/<id>/data goes instead of the NAND. never set in a room: those saves
+// belong to the session.
 const std::optional<SaveRedirect>& GetSaveRedirect();
 
 } // namespace RuntimeRiivolution

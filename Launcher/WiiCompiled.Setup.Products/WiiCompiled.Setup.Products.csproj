@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Authors>patchzy</Authors>
+    <Product>WiiCompiled</Product>
+    <Description>Checks and builds the installed games for both the Windows and Linux setup</Description>
+    <DebugType>embedded</DebugType>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="WiiCompiled.Setup.Products.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../WiiCompiled.Setup.Common/WiiCompiled.Setup.Common.csproj" />
+    <ProjectReference Include="../../builder/WiiCompiled.Builder/WiiCompiled.Builder.csproj" />
+  </ItemGroup>
+</Project>

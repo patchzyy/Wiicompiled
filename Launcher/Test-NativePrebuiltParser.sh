@@ -156,14 +156,10 @@ value_options_of() {
     case $1 in
         prepare-portable-tools.sh)
             echo "--arch --destination" ;;
-        local-build.sh)
-            echo "--workspace --profile --output-dir --base-output-dir --retro-rewind-package-dir --retro-wfc-offline-dir --parallel --cc --cxx --fuse-ld --cmake --ninja --dotnet --translator-dll --translator-bin --native-prebuilt-dir --sysroot --setup-version --x86-cpu-profile" ;;
-        local-build-macos.command)
-            echo "--workspace --profile --output-dir --base-output-dir --game --nodtool --retro-rewind-package-dir --retro-wfc-offline-dir --parallel --cmake --ninja --dotnet --translator-bin --setup-version" ;;
     esac
 }
 
-for script_name in prepare-portable-tools.sh local-build.sh local-build-macos.command; do
+for script_name in prepare-portable-tools.sh; do
     script=$launcher_dir/$script_name
     first_option=""
     for option in $(value_options_of "$script_name"); do

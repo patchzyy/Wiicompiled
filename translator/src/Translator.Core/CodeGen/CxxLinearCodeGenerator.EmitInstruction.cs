@@ -204,17 +204,7 @@ public sealed partial class CxxLinearCodeGenerator
                     }
                     else
                     {
-                        // Memory::Write8/Write16 take uint8_t/uint16_t, so cast to
-                        // the exact parameter type instead of widening to
-                        // uint32_t and letting the call narrow it again. The
-                        // stored bytes are identical either way. Write64 keeps a
-                        // 32-bit cast: it has no 64-bit integer producer here.
-                        var integerSource = store.SizeBytes switch
-                        {
-                            4 => srcExpr,
-                            1 or 2 => $"static_cast<uint{Bits(store.SizeBytes)}_t>({srcExpr})",
-                            _ => $"static_cast<uint32_t>({srcExpr})"
-                        };
+                        var integerSource = IntegerStoreExpression(store.SizeBytes, srcExpr);
                         sb.AppendLine($"{pad}{FlatAccessCall(StoreHelper(store.SizeBytes, isFloat: false), store.Address, RemapAddress(store.Address, types, localConstants, linkedAddressRemap), types, integerSource)};");
                     }
                 }
@@ -655,9 +645,8 @@ public sealed partial class CxxLinearCodeGenerator
                 break;
             case IrUndefined undef:
                 {
-                    var details = undef.Reason == null
-                        ? $"{undef.Disassembly}"
-                        : $"{undef.Disassembly} | {undef.Reason}";
+                    var disassembly = undef.Disassembly;
+                    var details = undef.Reason == null ? disassembly : $"{disassembly} | {undef.Reason}";
                     var escaped = EscapeForCxxLiteral(details);
                     sb.AppendLine($"{pad}UNDEFINED(0x{undef.Address:X8}u, 0x{undef.RawInstruction:X8}u, \"{escaped}\");");
                 }
@@ -763,6 +752,13 @@ public sealed partial class CxxLinearCodeGenerator
         return true;
     }
 
+    private static string IntegerStoreExpression(int sizeBytes, string source) => sizeBytes switch
+    {
+        4 => source,
+        1 or 2 or 8 => $"static_cast<uint{Bits(sizeBytes)}_t>({source})",
+        _ => throw new InvalidOperationException($"unsupported integer store width {sizeBytes}")
+    };
+
     private static bool TryEmitStackStore(
         IrStore store,
         string srcExpr,
@@ -790,8 +786,7 @@ public sealed partial class CxxLinearCodeGenerator
             return true;
         }
 
-        var bits = Bits(store.SizeBytes);
-        var integerSource = bits == 32 ? srcExpr : $"static_cast<uint{bits}_t>({srcExpr})";
+        var integerSource = IntegerStoreExpression(store.SizeBytes, srcExpr);
         sb.AppendLine($"{pad}{FlatAccessCall(StackStoreHelper(store.SizeBytes, isFloat: false), store.Address, address, types, integerSource)};");
         return true;
     }

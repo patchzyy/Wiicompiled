@@ -26,6 +26,7 @@ void VI_HLE_SetLateTickStart(bool enabled);
 void VI_HLE_NoteDrawThread();
 void VI_HLE_NoteGuestWait();
 bool VI_HLE_IsAdvancingRetrace();
+bool VI_HLE_ReplacingImplicitBuffer();
 uint32_t VI_HLE_TvFormat();
 void GX_HLE_PresentDisplayCopy(bool paced = true);
 enum class XfbPresent { Wait, Paced, OnCopy };

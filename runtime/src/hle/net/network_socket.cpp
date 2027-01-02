@@ -1,3 +1,4 @@
+#include "recomp_mod_loader.h"
 #include "network_internal.h"
 #include "gx_guest_write.h"
 
@@ -108,6 +109,7 @@ int32_t ReceiveFromNow(uint32_t fd, uint32_t flags, uint32_t dataAddress,
         NetFail("recv fd=%u failed to restore host socket mode host=%d", fd, NativeLastError());
     }
     if (ret > 0) {
+        RecompMod::ValidateExecutableRange(dataAddress, static_cast<size_t>(ret));
         GxGuestWrite::NotifyWrite(dataAddress, static_cast<uint32_t>(ret));
     }
     if (ret >= 0 && fromAddress) {

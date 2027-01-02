@@ -347,11 +347,14 @@ void TranslatedFunctionRegistry::RegisterSymbol(TranslatedFunctionInfo info) {
         return;
     }
     for (const GuestSymbolCopy& copy : GuestSymbolCopies()) {
-        if (std::string_view(copy.name) == info.name) {
+        if (std::string_view(copy.name) == info.name && !IsNativeDisabled(copy.address)) {
             TranslatedFunctionInfo duplicate = info;
             duplicate.address = copy.address;
             Register(std::move(duplicate));
         }
+    }
+    if (IsNativeDisabled(info.address)) {
+        return;
     }
     Register(std::move(info));
 }

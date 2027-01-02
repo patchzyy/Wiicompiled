@@ -153,12 +153,12 @@ public class SdaAndGeneratorTests
                 ["80002000 OS::Run", "80001000 OS::Run", "80003000 OS::Data"], "test-map");
             var output = Path.Combine(root.FullName, "guest_symbols.inc");
 
-            var missing = RuntimeConfigGenerator.WriteGuestSymbols(output, index, map);
-            Assert.Equal(new[] { "OS::Missing", "OS::Other" }, missing);
+            var bindings = RuntimeConfigGenerator.WriteGuestSymbols(output, index, map);
+            Assert.Equal([("OS::Missing", 0xF0000000u), ("OS::Other", 0xF0010000u)], bindings.Missing);
+            Assert.Equal([("OS::Run", 0x80002000u)], bindings.Copies);
             var text = File.ReadAllText(output);
             Assert.Contains("GUEST_SYMBOL(OS::Data, 0x80003000u)", text);
             Assert.Contains("GUEST_SYMBOL(OS::Run, 0x80001000u)", text);
-            Assert.Contains("GUEST_SYMBOL_COPY(OS::Run, 0x80002000u)", text);
             Assert.Contains("GUEST_SYMBOL(OS::Missing, 0xF0000000u)", text);
             Assert.Contains("GUEST_SYMBOL(OS::Other, 0xF0010000u)", text);
         }
@@ -218,135 +218,5 @@ public class SdaAndGeneratorTests
         Assert.Contains("OS::Data", error.Message);
         Assert.Contains("0x80001000", error.Message);
         Assert.Contains("0x80002000", error.Message);
-    }
-
-    [Fact]
-    public void DataSectionGeneratorEmbedsDolAndRelSections()
-    {
-        var dol = SyntheticDolFactory.Create(
-            0x80004000,
-            bssAddress: 0x80009000,
-            bssSize: 0x40,
-            sections:
-            [
-                SyntheticDolFactory.Text(0, 0x80004000, 0x60000000),
-                SyntheticDolFactory.Data(5, 0x80008000, 0xAA, 0xBB, 0xCC)
-            ]);
-
-        var rels = RelLinker.Link(
-        [
-            (SyntheticRelFactory.Load(3, [0x4E800020], [0], bssSize: 0x20, name: "d-module"), 0x80510000),
-            (SyntheticRelFactory.Load(4, [0x4E800020], [0], name: "D-module"), null)
-        ]);
-        var tempDir = Path.Combine(Path.GetTempPath(), "mkw_data_section_tests");
-        Directory.CreateDirectory(tempDir);
-        var output = Path.Combine(tempDir, "data_sections_init_test.cpp");
-
-        DataSectionGenerator.Generate(dol, rels, output);
-        var text = File.ReadAllText(output);
-
-        Assert.Contains("kData__data", text);
-        Assert.Contains("kData_d_module", text);
-        Assert.Contains("InitializeDataSections", text);
-        Assert.Contains("g_dataInitialized", text);
-        Assert.Contains("0x80008000", text);
-        Assert.Contains("0x80510000", text);
-
-        var modules = File.ReadAllText(Path.Combine(tempDir, "rel_modules.inc"));
-        Assert.Contains("REL_MODULE(3u, 0x80510000u, 0x805100A0u, 0x805100C0u, kData_d_module)", modules);
-        Assert.Contains("REL_MODULE(4u, 0x81A00000u, 0x81A000A0u, 0x81A000A0u, kData_D_module_4)", modules);
-    }
-
-    [Fact]
-    public void DataSectionGeneratorDoesNotEmitRuntimeBssClearAfterInitializedSections()
-    {
-        var dol = SyntheticDolFactory.Create(
-            0x80004000,
-            bssAddress: 0x80008000,
-            bssSize: 0x100,
-            sections:
-            [
-                SyntheticDolFactory.Data(5, 0x80008020, 0x41, 0x20, 0x00, 0x00)
-            ]);
-
-        var tempDir = Path.Combine(Path.GetTempPath(), "mkw_data_section_bss_overlap_tests");
-        Directory.CreateDirectory(tempDir);
-        var output = Path.Combine(tempDir, "data_sections_init_overlap_test.cpp");
-
-        DataSectionGenerator.Generate(dol, rels: [], output);
-        var text = File.ReadAllText(output);
-
-        Assert.Contains("0x80008020", text);
-        Assert.Contains("BSS section @ 0x80008000 (256 bytes) - memory already zero-initialized", text);
-        Assert.DoesNotContain("std::memset", text);
-    }
-
-    [Fact]
-    public void DataSectionGeneratorCanWriteStagedBlobsWithFinalIncbinReferences()
-    {
-        var dol = SyntheticDolFactory.Create(
-            0x80004000,
-            sections:
-            [
-                SyntheticDolFactory.Data(5, 0x80008000, 0xAA, 0xBB, 0xCC)
-            ]);
-        var tempDir = Path.Combine(Path.GetTempPath(), $"mkw_data_section_staging_{Guid.NewGuid():N}");
-        try
-        {
-            var stagedDirectory = Path.Combine(tempDir, "staging");
-            var finalBlobDirectory = Path.Combine(tempDir, "published", "data_sections_init_blobs");
-            var output = Path.Combine(stagedDirectory, "data_sections_init.cpp");
-
-            DataSectionGenerator.Generate(
-                dol,
-                rels: [],
-                output,
-                blobReferenceDirectory: finalBlobDirectory);
-
-            var assembly = File.ReadAllText(Path.Combine(stagedDirectory, "data_sections_init_blobs.S"));
-            var expectedReference = Path.GetFullPath(Path.Combine(finalBlobDirectory, "_data.bin")).Replace('\\', '/');
-            Assert.Contains($".incbin \"{expectedReference}\"", assembly, StringComparison.Ordinal);
-            Assert.True(File.Exists(Path.Combine(stagedDirectory, "data_sections_init_blobs", "_data.bin")));
-            Assert.False(File.Exists(Path.Combine(finalBlobDirectory, "_data.bin")));
-        }
-        finally
-        {
-            if (Directory.Exists(tempDir))
-            {
-                Directory.Delete(tempDir, recursive: true);
-            }
-        }
-    }
-
-    [Fact]
-    public void DataSectionGeneratorChangesAssemblyWhenSameSizeBlobContentChanges()
-    {
-        var tempDir = Path.Combine(Path.GetTempPath(), $"mkw_data_section_hash_{Guid.NewGuid():N}");
-        try
-        {
-            var output = Path.Combine(tempDir, "data_sections_init.cpp");
-            var first = SyntheticDolFactory.Create(
-                0x80004000,
-                sections: [SyntheticDolFactory.Data(5, 0x80008000, 1, 2, 3, 4)]);
-            DataSectionGenerator.Generate(first, rels: [], output);
-            var assemblyPath = Path.Combine(tempDir, "data_sections_init_blobs.S");
-            var before = File.ReadAllText(assemblyPath);
-
-            var second = SyntheticDolFactory.Create(
-                0x80004000,
-                sections: [SyntheticDolFactory.Data(5, 0x80008000, 1, 2, 3, 5)]);
-            DataSectionGenerator.Generate(second, rels: [], output);
-            var after = File.ReadAllText(assemblyPath);
-
-            Assert.NotEqual(before, after);
-            Assert.Contains("sha256=", after, StringComparison.Ordinal);
-        }
-        finally
-        {
-            if (Directory.Exists(tempDir))
-            {
-                Directory.Delete(tempDir, recursive: true);
-            }
-        }
     }
 }

@@ -2,6 +2,7 @@
 
 using System.Reflection;
 using System.Runtime.InteropServices;
+using WiiCompiled.Setup.Products;
 
 internal static class Program
 {
@@ -51,22 +52,22 @@ internal static class Program
             if (command.Mode == AppMode.VerifyInputs)
                 return ConsoleCommands.VerifyInputs(command);
 
-            if (command.Mode == AppMode.EmitPayloadIdentities)
-                return ConsoleCommands.EmitPayloadIdentities(command);
-
             if (command.Mode == AppMode.VerifyPayload)
                 return ConsoleCommands.VerifyPayload();
 
             if (command.Mode == AppMode.CheckProducts)
             {
                 using var cancellationSignal = CancellationSignal.ObserveEnvironment();
-                return ConsoleCommands.CheckProducts(command, cancellationSignal.Token);
+                return ConsoleCommands.CheckProducts(command, cancellationSignal.Token).GetAwaiter().GetResult();
             }
 
             if (command.Mode is AppMode.LaunchBase or AppMode.LaunchRetro)
+            {
+                using var cancellationSignal = CancellationSignal.ObserveEnvironment();
                 return GameLaunchService.LaunchAsync(
-                    command.Mode == AppMode.LaunchBase ? BuildProfile.Base : BuildProfile.RetroRewind)
-                    .GetAwaiter().GetResult();
+                    command.Mode == AppMode.LaunchBase ? ProductKind.Base : ProductKind.RetroRewind,
+                    cancellationSignal.Token).GetAwaiter().GetResult();
+            }
 
             if (command.Mode is AppMode.SilentInstall or AppMode.RepairProducts)
             {
@@ -77,6 +78,12 @@ internal static class Program
                     ? ConsoleCommands.Install(command, cancellationSignal.Token).GetAwaiter().GetResult()
                     : ConsoleCommands.RepairProducts(command, cancellationSignal.Token)
                         .GetAwaiter().GetResult();
+            }
+
+            if (command.Mode == AppMode.Rollback)
+            {
+                using var cancellationSignal = CancellationSignal.ObserveEnvironment();
+                return ConsoleCommands.Rollback(command, cancellationSignal.Token).GetAwaiter().GetResult();
             }
 
             if (command.Mode is AppMode.Uninstall or AppMode.SilentUninstall)

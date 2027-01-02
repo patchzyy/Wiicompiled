@@ -5,6 +5,7 @@
 
 namespace RuntimeProduct {
 
+// mod_data.bin holds these numbers
 enum class Kind {
     BaseGame,
     RetroRewind,
@@ -16,13 +17,17 @@ struct Descriptor {
     std::span<const std::string_view> requiredDiscFiles{};
 };
 
-// Each public executable links exactly one small provider definition. Keeping
-// this selection out of target-wide preprocessor definitions lets the native
-// runtime be compiled once and shared by every product.
+// the mod data names the product, so the native runtime is compiled once and shared by all of them.
 const Descriptor& Active() noexcept;
 
 #if defined(__linux__)
-std::span<const unsigned char> IconPng() noexcept;
+// linked next to the game data
+extern "C" const unsigned char kProductIcon[];
+extern "C" const unsigned char kProductIconEnd[];
+
+inline std::span<const unsigned char> IconPng() noexcept {
+    return {kProductIcon, kProductIconEnd};
+}
 #endif
 
 inline bool IsRetroRewind() noexcept {

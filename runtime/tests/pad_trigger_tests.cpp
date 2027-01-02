@@ -175,5 +175,35 @@ int main() {
     g_assigned = g_selected;
     PAD__ControlMotor_HLE(3, PAD_MOTOR_RUMBLE);
     Check(g_motorPort == 0, "netplay routes local rumble to the source controller");
+
+    g_netplay = false;
+    PADSetKeyboardActive(0, FALSE);
+    host.triggerLeft = 77;
+    Netplay::replayPads = {};
+    PAD__Read_HLE(1);
+    const std::array<uint8_t, PAD_CHANMAX * PadStatusContract::kGuestStatusSize> offline = [&] {
+        std::array<uint8_t, PAD_CHANMAX * PadStatusContract::kGuestStatusSize> copy{};
+        std::copy_n(pads, copy.size(), copy.begin());
+        return copy;
+    }();
+    const auto captured = Netplay::InputDetail::CaptureLocalPads();
+    for (size_t i = 0; i < captured.size(); ++i) {
+        Check(std::equal(captured[i].status.begin(), captured[i].status.end(),
+                         offline.begin() + i * PadStatusContract::kGuestStatusSize),
+              "a recording keeps every port as an offline game sees it");
+    }
+    Check(captured[0].status[6] == 77 && captured[2].rumble && !captured[1].rumble, "a recording keeps the connected pads");
+
+    for (const auto mode : {Replay::Mode::Record, Replay::Mode::Play}) {
+        Replay::mode = mode;
+        Netplay::replayPads = captured;
+        host.triggerLeft = 5;
+        PAD__Read_HLE(1);
+        Check(pads[6] == 77, "a replay only shows the inputs of this frame");
+        g_motorPort = PAD_CHANMAX;
+        PAD__ControlMotor_HLE(0, PAD_MOTOR_RUMBLE);
+        Check((g_motorPort == 0) == (mode == Replay::Mode::Record), "a playback leaves the real controllers alone");
+    }
+    Replay::mode = Replay::Mode::Off;
     return g_failures == 0 ? 0 : 1;
 }

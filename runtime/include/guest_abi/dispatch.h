@@ -32,7 +32,7 @@ uint32_t FilterScnRendererPathMaskOption(uint32_t pathMask) noexcept;
 // always reaches InvokeIndirectCpuSlow, which applies the options; the fast
 // path every other indirect call takes never tests for them.
 inline bool HasRuntimeCallOptions(uint32_t target) {
-    return target == GUEST_ADDRESS(EGG::ScnRenderer::CreatePath);
+    return target == GUEST_ADDRESS(EGG::ScnRenderer::CreatePath) && IsGuestSymbolKnown(target);
 }
 
 inline void ApplyRuntimeCallOptions(uint32_t target, CpuContext* ctx) {

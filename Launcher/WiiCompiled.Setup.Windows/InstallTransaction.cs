@@ -8,17 +8,31 @@ internal enum InstallTransactionEntryKind
     File
 }
 
-/// <summary>An exact prepared-path to live-path replacement made by an install transaction.</summary>
+/// <summary>
+/// An exact prepared-path to live-path replacement made by an install transaction. Without a prepared path
+/// the live one is only taken away.
+/// </summary>
 internal sealed record InstallTransactionEntry(
     string PreparedPath,
     string DestinationPath,
     InstallTransactionEntryKind Kind)
 {
+    /// <summary>What is replaced is damaged, so it is not worth going back to.</summary>
+    public bool Damaged { get; init; }
+
+    public bool IsRemoval => PreparedPath.Length == 0;
+
     public static InstallTransactionEntry Directory(string preparedPath, string destinationPath) =>
         new(preparedPath, destinationPath, InstallTransactionEntryKind.Directory);
 
     public static InstallTransactionEntry File(string preparedPath, string destinationPath) =>
         new(preparedPath, destinationPath, InstallTransactionEntryKind.File);
+
+    /// <summary>Takes away an existing path.</summary>
+    public static InstallTransactionEntry Removal(string destinationPath) =>
+        new("", destinationPath, System.IO.Directory.Exists(destinationPath)
+            ? InstallTransactionEntryKind.Directory
+            : InstallTransactionEntryKind.File);
 }
 
 /// <summary>
@@ -33,6 +47,8 @@ internal sealed class InstallTransaction : IDisposable
     // the first move of an update and its commit, and a document from another version has always
     // been rejected rather than interpreted, so the rename needs no read compatibility - it only
     // needs to be visible as a version change.
+    // Setups that only know the older fields can still undo this journal and the other way around, and
+    // an update can be interrupted with either one in place. So new fields must stay optional.
     private const int SchemaVersion = 3;
 
     private readonly string _journalPath;
@@ -87,7 +103,8 @@ internal sealed class InstallTransaction : IDisposable
             {
                 if (entry.OriginalExisted)
                     Move(entry.DestinationPath, entry.BackupPath, entry.Kind);
-                Move(entry.PreparedPath, entry.DestinationPath, entry.Kind);
+                if (entry.PreparedPath.Length != 0)
+                    Move(entry.PreparedPath, entry.DestinationPath, entry.Kind);
             }
 
             _journal.State = TransactionState.Published;
@@ -126,11 +143,13 @@ internal sealed class InstallTransaction : IDisposable
 
     /// <summary>
     /// Makes the published paths authoritative. Cleanup failure is non-fatal: the committed journal
-    /// makes the next lock acquisition finish deleting only this transaction's exact backup paths.
+    /// makes the next lock acquisition finish with only this transaction's exact backup paths.
     /// </summary>
-    public void Commit()
+    /// <param name="replaced">What happens to the files this transaction replaced.</param>
+    public void Commit(ReplacedFiles replaced = ReplacedFiles.Delete)
     {
         EnsureActive(TransactionState.Published);
+        _journal.Replaced = replaced;
         _journal.State = TransactionState.Committed;
         WriteJournal();
         _finished = true;
@@ -160,7 +179,7 @@ internal sealed class InstallTransaction : IDisposable
             reporter?.Diagnostic("Finishing cleanup from the previous completed update operation...");
             TryCleanCommitted(journalPath, journal, reporter);
             if (File.Exists(journalPath))
-                throw new IOException("The previous committed update's exact backup could not be removed.");
+                throw new IOException("The files replaced by the previous committed update could not be put away.");
             return;
         }
 
@@ -225,16 +244,23 @@ internal sealed class InstallTransaction : IDisposable
         for (var index = 0; index < entries.Count; index++)
         {
             var requested = entries[index];
-            var prepared = Path.GetFullPath(requested.PreparedPath);
+            var prepared = requested.IsRemoval ? "" : Path.GetFullPath(requested.PreparedPath);
             var destination = Path.GetFullPath(requested.DestinationPath);
             EnsureDestinationInScope(root, destination);
-            if (FileSystemUtilities.PathsOverlap(prepared, destination))
-                throw new InvalidOperationException("A prepared path and its destination must not overlap.");
-
-            if (!Exists(prepared, requested.Kind))
-                throw new FileNotFoundException("A prepared transaction entry is missing.", prepared);
-            if (ExistsAsOtherKind(prepared, requested.Kind))
-                throw new InvalidDataException($"The prepared path has the wrong entry type: {prepared}");
+            if (requested.IsRemoval)
+            {
+                if (!Exists(destination, requested.Kind))
+                    throw new FileNotFoundException("A path to remove is missing.", destination);
+            }
+            else
+            {
+                if (FileSystemUtilities.PathsOverlap(prepared, destination))
+                    throw new InvalidOperationException("A prepared path and its destination must not overlap.");
+                if (!Exists(prepared, requested.Kind))
+                    throw new FileNotFoundException("A prepared transaction entry is missing.", prepared);
+                if (ExistsAsOtherKind(prepared, requested.Kind))
+                    throw new InvalidDataException($"The prepared path has the wrong entry type: {prepared}");
+            }
             if (ExistsAsOtherKind(destination, requested.Kind))
                 throw new InvalidDataException($"The destination has the wrong entry type: {destination}");
 
@@ -242,10 +268,9 @@ internal sealed class InstallTransaction : IDisposable
             {
                 if (FileSystemUtilities.PathsOverlap(destination, previous.DestinationPath))
                     throw new InvalidOperationException("Transaction destinations must not overlap.");
-                if (FileSystemUtilities.PathsOverlap(prepared, previous.PreparedPath))
+                if (Overlap(prepared, previous.PreparedPath))
                     throw new InvalidOperationException("Transaction prepared paths must not overlap.");
-                if (FileSystemUtilities.PathsOverlap(prepared, previous.DestinationPath) ||
-                    FileSystemUtilities.PathsOverlap(destination, previous.PreparedPath))
+                if (Overlap(prepared, previous.DestinationPath) || Overlap(destination, previous.PreparedPath))
                     throw new InvalidOperationException("Transaction sources and destinations must not overlap.");
             }
 
@@ -255,10 +280,15 @@ internal sealed class InstallTransaction : IDisposable
                 DestinationPath = destination,
                 BackupPath = Path.Combine(workRoot, "backup", index.ToString("D4")),
                 Kind = requested.Kind,
-                OriginalExisted = Exists(destination, requested.Kind)
+                OriginalExisted = Exists(destination, requested.Kind),
+                Damaged = requested.Damaged
             });
         }
         return normalized;
+
+        // a removal has no prepared path
+        static bool Overlap(string left, string right) =>
+            left.Length != 0 && right.Length != 0 && FileSystemUtilities.PathsOverlap(left, right);
     }
 
     private static void ValidateJournal(string expectedRoot, TransactionJournal journal)
@@ -347,14 +377,17 @@ internal sealed class InstallTransaction : IDisposable
     {
         try
         {
+            if (journal is { State: TransactionState.Committed, Replaced: not ReplacedFiles.Delete })
+                PreviousBuild.Keep(journal.InstallRoot, journal.TransactionId, journal.Replaced, journal.Entries
+                    .Where(entry => !entry.Damaged)
+                    .Select(entry => new ReplacedPath(entry.DestinationPath, entry.BackupPath, entry.Kind, entry.OriginalExisted)));
             FileSystemUtilities.DeleteDirectoryIfExists(journal.WorkRoot);
             File.Delete(journalPath);
         }
         catch (Exception ex)
         {
             reporter?.Diagnostic(
-                "The update committed successfully, but its exact previous-version backup could not yet be " +
-                "removed: " + ex.Message);
+                "The update committed successfully, but the files it replaced could not be put away yet: " + ex.Message);
         }
     }
 
@@ -371,6 +404,7 @@ internal sealed class InstallTransaction : IDisposable
         public bool RuntimeConfigMutationPlanned { get; set; }
         public bool RuntimeConfigExisted { get; set; }
         public byte[]? RuntimeConfigContents { get; set; }
+        public ReplacedFiles Replaced { get; set; }
     }
 
     private sealed class TransactionJournalEntry
@@ -382,6 +416,7 @@ internal sealed class InstallTransaction : IDisposable
         public string BackupPath { get; set; } = "";
         public InstallTransactionEntryKind Kind { get; set; }
         public bool OriginalExisted { get; set; }
+        public bool Damaged { get; set; }
     }
 
     private enum TransactionState

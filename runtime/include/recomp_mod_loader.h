@@ -3,7 +3,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,47 +15,33 @@ namespace RecompMod {
 
 using InitializerFn = void (*)();
 
-bool HasRegisteredMods();
-
 struct MemoryReservation {
     uint32_t start = 0;
     uint32_t end = 0;
     std::string name;
 };
 
-// Two initializer phases, both emitted by the translator's mod data-patch
-// writer. (A third, plain RegisterInitializer/RunInitializers pair existed with
-// no registrant on either side and was removed.)
+// memory patches must finish before guest initializers run.
 void RegisterMemoryInitializer(InitializerFn fn);
 void RunMemoryInitializers();
 void RegisterPostRelInitializer(InitializerFn fn);
 void RunPostRelInitializers();
-
-// The generated call site passes a UTF-8 literal; it is decoded once here and
-// stays a path from then on.
-void RegisterDvdOverlayRoot(std::string root);
-const std::vector<std::filesystem::path>& DvdOverlayRoots();
-
-// Riivolution settings pinned by the distribution's recomp.yml. The XML path is
-// relative to the pack/overlay root; option selections use Riivolution's 1-based
-// choice index (0 disables the option).
-struct RiivolutionOptionSelection {
-    std::string section;
-    std::string option;
-    uint32_t choice = 0;
-};
-
-void RegisterRiivolutionXml(const char* packRelativePath);
-void RegisterRiivolutionOption(const char* sectionName, const char* optionName, unsigned int choice);
-const std::string& RiivolutionXml();
-const std::vector<RiivolutionOptionSelection>& RiivolutionOptionSelections();
 
 void RegisterMemoryReservation(uint32_t start, uint32_t end, std::string name);
 const std::vector<MemoryReservation>& MemoryReservations();
 
 uint32_t CurrentTranslatedExecutionAddress() noexcept;
 
-void RegisterExecutableRange(uint32_t start, uint32_t end, std::string name);
+void EnableCodeValidation(std::string name);
+void PrepareCodeValidation();
+std::string_view CodeValidationName() noexcept;
+bool CodeValidationEnabled() noexcept;
+void RegisterExecutableRange(uint32_t start, uint32_t end, std::string name, uint32_t owner = 0);
+void UnregisterModuleCode(uint32_t owner);
+void ValidateAllExecutableCode();
+void ValidateExecutableFrame();
+void CompareExecutableRange(uint32_t address, size_t length);
+void ApplyLinkPatch(uint32_t address, const uint8_t* bytes, size_t length);
 bool HandleExecutableWrite(uint32_t address, size_t length, uint64_t value);
 void CheckExecutableWrite(uint32_t address, size_t length, uint64_t value);
 
@@ -109,6 +94,11 @@ inline bool ExecutableWriteGuardMayHit(uint32_t address, size_t length) noexcept
         }
     }
     return false;
+}
+
+inline void ValidateExecutableRange(uint32_t address, size_t length) {
+    if (ExecutableWriteGuardMayHit(address, length))
+        CompareExecutableRange(address, length);
 }
 
 } // namespace RecompMod

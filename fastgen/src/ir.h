@@ -1,4 +1,4 @@
-// fastgen: turns the translator's output directly into x64 machine code. prototype.
+// the operations between the reader and the writers. an op states everything the writer needs
 #pragma once
 #include <cstdint>
 #include <cstring>
@@ -13,6 +13,11 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int64_t i64;
+
+// what is not understood stops the build, it is never skipped
+struct Bail {
+    std::string why;
+};
 
 enum Ty : u8 {
     T_VOID,
@@ -29,10 +34,11 @@ enum Ty : u8 {
     T_F32,
     T_F64,
     T_PAIR,
+    T_EXT, // second lane that kept more than a float, held as its double
     T_CTX
 };
 inline bool isF(Ty t) {
-    return t >= T_F32 && t <= T_PAIR;
+    return t >= T_F32 && t <= T_EXT;
 }
 inline bool is64(Ty t) {
     return t >= T_U64 && t <= T_PTR;
@@ -93,7 +99,7 @@ enum OpCode : u8 {
     O_LDCX,
     O_STCX,
     O_LDG,
-    O_STG,
+    O_STG, // with F_HOST through pointer c, or to a and imm when that is null. c = -1: it always is
     O_STGI, // guest memory
     O_LDP,
     O_STP,
@@ -144,7 +150,15 @@ enum OpCode : u8 {
     O_WCALL,
     O_CALLB,
     O_CALLG,
-    O_WIT
+    O_WIT,
+    // calls, the contract of x64 and the calls half of the reader
+    O_CALLS, // imm = symbol, args/nargs, d = result word 0. a function with plain arguments
+    O_RES,   // d = result word sub (1 or 2) of the O_CALLS right before it
+    O_BSLOT, // compares the 32 bits of call site slot args with imm, jumps to lab on sub
+    O_SYM,   // d = address of host function imm
+    // imm = mask, args = place in the local arrays. the calls between the two are one unwind region
+    O_GUARD,  // keeps ctx->fpr of every mask bit, lowest first, 8 bytes each
+    O_UNGUARD // and puts them back, which an exception does as well
 };
 struct Op {
     u8 code, sub, sz, fl;
@@ -155,3 +169,38 @@ struct Op {
 };
 // fl bits
 enum { F_IMMB = 1, F_CHK = 2, F_PURE = 4, F_NEG = 8, F_SUBT = 16, F_HOST = 32, F_MIN = 64, F_COLDBR = 128 };
+
+struct VReg {
+    u8 fp;
+    u8 sz;
+    bool var; // written more than once, or read later than the next op
+};
+
+struct Func {
+    sv name;
+    std::vector<Op> ops;
+    std::vector<VReg> vr;
+    std::vector<int> args; // operand lists of calls and wide accesses
+    std::vector<std::string> syms;
+    std::unordered_map<std::string, int> symIx;
+    int nlab = 0, arrBytes = 0, sites = 0;
+    int warmEnd = 0;        // ops from here on rarely run
+    bool jump = false;      // calls setjmp, its argument is the landing frame
+    bool stateFree = false; // plain arguments and results, no CpuContext
+
+    void reset() {
+        ops.clear();
+        vr.clear();
+        args.clear();
+        syms.clear();
+        symIx.clear();
+        nlab = arrBytes = sites = warmEnd = 0;
+        jump = stateFree = false;
+    }
+    int sym(const std::string &s) {
+        auto [found, added] = symIx.try_emplace(s, int(syms.size()));
+        if (added)
+            syms.push_back(s);
+        return found->second;
+    }
+};

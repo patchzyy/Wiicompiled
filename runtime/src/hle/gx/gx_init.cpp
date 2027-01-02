@@ -1,4 +1,5 @@
 // gx_init.cpp - GX Initialization and FIFO Management
+#include "recomp_mod_loader.h"
 #include "gx_internal.h"
 #include "gx_interrupts.h"
 #include "gx_vtx_shadow.h"
@@ -148,6 +149,7 @@ extern "C" uint32_t GX__GetCPUFifo(uint32_t fa) {
     auto* dest = GuestToHostPtr(fa, stateBytes);
     if (!dest) return 0;
     std::memmove(dest, fifo, stateBytes);
+    RecompMod::ValidateExecutableRange(fa, stateBytes);
     return 1;
 }
 PPC_NATIVE_OVERRIDE(GXGetCPUFifo, GX__GetCPUFifo, uint32_t, (uint32_t fa), (fa));
@@ -235,7 +237,11 @@ extern "C" void GX__BeginDisplayList(uint32_t la, uint32_t s) {
         uint32_t gd = Memory::Read32(kGXDataPtrAddr);
         if (!gd) return;
         if (Memory::Read32(gd + 0x5FCu)) GX__SetDirtyState();
-        if (Memory::Read8(gd + 0x5F9u)) std::memcpy(Memory::GetPointer(GUEST_ADDRESS(GX::sDisplayListSavedData), 0x600), Memory::GetPointer(gd, 0x600), 0x600);
+        if (Memory::Read8(gd + 0x5F9u)) {
+            const uint32_t saved = GUEST_ADDRESS(GX::sDisplayListSavedData);
+            std::memcpy(Memory::GetPointer(saved, 0x600), Memory::GetPointer(gd, 0x600), 0x600);
+            RecompMod::ValidateExecutableRange(saved, 0x600);
+        }
         Memory::Write32((GUEST_ADDRESS(GX::sDisplayListFifo) + 0x4u), la + s - 4u);
         Memory::Write32((GUEST_ADDRESS(GX::sDisplayListFifo) + 0x1Cu), 0);
         Memory::Write8(kDlFifoAddr + kDlWrapFlagOffset, 0);
@@ -276,6 +282,7 @@ extern "C" uint32_t GX__EndDisplayList() {
                 std::memcpy(Memory::GetPointer(gd, 0x600),
                             Memory::GetPointer(GUEST_ADDRESS(GX::sDisplayListSavedData), 0x600),
                             0x600);
+                RecompMod::ValidateExecutableRange(gd, 0x600);
                 Memory::Write32(gd + 0x08u, savedWord8);
                 OS__RestoreInterrupts(interruptLevel);
             }

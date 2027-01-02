@@ -118,7 +118,7 @@ public sealed class CpkModulesTests
         try
         {
             File.WriteAllBytes(path, archive);
-            return CpkModules.Read(path).ToArray();
+            return CpkModules.Read(() => File.OpenRead(path)).ToArray();
         }
         finally { File.Delete(path); }
     }

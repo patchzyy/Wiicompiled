@@ -15,7 +15,11 @@ namespace {
 [[maybe_unused]] const bool g_mkwiiHooksInstalled = [] {
     // a region without its own map still plays, just without these extras
     if (!IsGuestSymbolKnown(GUEST_ADDRESS(EGG::Screen::sTVModeInfo))) {
-        g_gameHooks = {.title = "Mario Kart Wii", .windowTitle = RuntimeProduct::Active().displayName};
+        g_gameHooks = {
+            .title = "Mario Kart Wii",
+            .windowTitle = RuntimeProduct::Active().displayName,
+            .sharedOnline = true,
+        };
         return false;
     }
     g_gameHooks = {
@@ -26,6 +30,7 @@ namespace {
         .options = "--race[=<course id>] or --race-cpu",
         .parseOption = BootRace::ParseArgument,
         .startsUnattended = BootRace::Requested,
+        .sharedOnline = true,
         .fitCanvas = Mkwii::FitCanvas,
         .beforeOffscreenDraw = Mkwii::KeepOffscreenScale,
         .paneHandover = true,

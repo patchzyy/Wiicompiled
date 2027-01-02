@@ -16,4 +16,7 @@ unsigned LocalSlot() noexcept;
 uint64_t Frame() noexcept;
 void Synchronize();
 
+// stops the game with a message for the player. the others see this player leave.
+[[noreturn]] void EndSession(const char* reason);
+
 } // namespace Netplay

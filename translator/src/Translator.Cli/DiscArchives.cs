@@ -7,12 +7,21 @@ internal static class DiscArchives
 {
     private sealed record Archive(string Name, long Offset, long Size);
 
-    public static void Read(string root, Action<string, string, byte[]> add, Action<string, byte[]> addRel)
+    /// <summary>The archives <see cref="Read"/> gets from the image, by their path below the files folder.</summary>
+    public static IEnumerable<string> Names(string root) => ReadIndex(root).Select(static archive => archive.Name);
+
+    private static Archive[] ReadIndex(string root)
     {
         var index = Path.Combine(root, "archives.json");
-        if (!TrackedFs.FileExists(Path.Combine(root, "disc-image.path")) || !TrackedFs.FileExists(index)) return;
-        var archives = JsonSerializer.Deserialize<Archive[]>(TrackedFs.ReadAllBytes(index))
-            ?? throw new InvalidDataException("Missing archive index.");
+        if (!TrackedFs.FileExists(Path.Combine(root, "disc-image.path")) || !TrackedFs.FileExists(index)) return [];
+        return JsonSerializer.Deserialize<Archive[]>(TrackedFs.ReadAllBytes(index)) ?? throw new InvalidDataException("Missing archive index.");
+    }
+
+    /// <param name="isReplaced">Whether a pack brings its own version of an archive, which then isn't in the image.</param>
+    public static void Read(string root, Func<string, bool> isReplaced, Action<string, string, byte[]> add, Action<string, byte[]> addRel)
+    {
+        var archives = ReadIndex(root);
+        if (archives.Length == 0) return;
         using var process = TrackedFs.OpenDiscReader(root);
         using var requests = process.StandardInput.BaseStream;
         using var replies = process.StandardOutput.BaseStream;
@@ -25,6 +34,7 @@ internal static class DiscArchives
                 archive.Offset > long.MaxValue - archive.Size ||
                 archive.Name.Contains(':') || archive.Name.Split('/', '\\').Any(s => s is "" or "." or ".."))
                 throw new InvalidDataException("Invalid disc archive.");
+            if (isReplaced(archive.Name)) continue;
             using var file = new Slice(archive, requests, replies);
             if (archive.Name.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase))
                 foreach (var (name, data) in CpkModules.Read(file)) add(archive.Name, name, data);

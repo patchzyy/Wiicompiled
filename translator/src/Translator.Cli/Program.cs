@@ -23,6 +23,7 @@ using Translator.Core.Disassembly;
 using Translator.Core.Loading;
 using Translator.Core.Mods;
 using Translator.Core.Mods.Mkwii;
+using Translator.Core.Mods.Packs;
 using Translator.Core.Ir;
 using Translator.Core.IO;
 using Translator.Core.Parsing.Kamek;
@@ -35,11 +36,21 @@ using Translator.Core.Translation;
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
 CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.InvariantCulture;
+// the launchers read utf8, which isn't what a pipe gets on windows
+if (Console.IsOutputRedirected) Console.SetOut(TrackedFs.RedirectedWriter(Console.OpenStandardOutput()));
+if (Console.IsErrorRedirected) Console.SetError(TrackedFs.RedirectedWriter(Console.OpenStandardError()));
 
 var command = args.Length > 0 ? args[0] : "info";
 var (optionValues, enabledFlags, firstCommandArgument, helpRequested, unrecognizedOption) =
     ParseCommandLineOptions(command, args);
 if (command is "new-game" or "make-signatures") return helpRequested ? ShowCommandHelp(command) : NewGameCommand.Run(args, CommandUsage(command));
+if (command is "mod-options" or "resolve-mod")
+{
+    if (helpRequested) return ShowCommandHelp(command);
+    if (unrecognizedOption is null) return ModCommands.Run(command, optionValues, CommandUsage(command));
+    Console.Error.WriteLine($"Unrecognized option '{unrecognizedOption}' for command '{command}'.");
+    return 1;
+}
 // these queries also run in workspaces without disc inputs
 if (command is "list-translation-inputs" or "project-info" or "native-index-hash")
     return RunProjectQuery(command, optionValues, helpRequested, unrecognizedOption);
@@ -79,13 +90,16 @@ try
     project = string.IsNullOrWhiteSpace(projectOption) ? null
         : command == "emit-native-index" ? TranslationProjectConfig.Parse(projectOption)
         : TranslationProjectConfig.Load(projectOption);
+    // the code of a mod needs the checks that come with it
+    if (command != "emit-native-index" && !optionValues.ContainsKey("--mod")) project?.RequireOwnCode();
     profile = project?.GetProfile(profileOption);
 }
-catch (InvalidDataException ex)
+catch (Exception ex) when (ex is InvalidDataException or PackException)
 {
     Console.Error.WriteLine(ex.Message);
-    provenanceSession?.Finish(1);
-    return 1;
+    var exitCode = ex is PackException ? PackException.ExitCode : 1;
+    provenanceSession?.Finish(exitCode);
+    return exitCode;
 }
 // The function map is the project's function-start oracle. Loading it here
 // also publishes the CodeWarrior save/restore thunk ranges, which three static
@@ -116,10 +130,14 @@ if (optionValues.GetValueOrDefault("--shards") is { } shardsOption &&
     return 2;
 }
 var preferCachedInputs = enabledFlags.Contains("--prefer-cached-inputs");
-var runtimeNativeIndex = new Lazy<RuntimeNativeIndex>(() => ResolveNativeIndex(
-    RequireProject().Runtime.NativeRegistrationRoot, RequireProject().Runtime.NativeIndex));
+var mod = new Lazy<PackTranslation?>(() => command == "translate" && optionValues.TryGetValue("--mod", out var pack)
+    ? new PackTranslation(pack, optionValues.GetValueOrDefault("--program"), optionValues.GetValueOrDefault("--payload"), RequireProject(), functionMap) : null);
 var dolFile = new Lazy<DolFile>(LoadDol);
 var rels = new Lazy<IReadOnlyList<RelImage>>(LoadRels);
+// the natives a mod needs out of its way. all consumers of the index have to agree on them.
+var disabledNatives = new Lazy<IReadOnlySet<uint>>(FindDisabledNatives);
+var runtimeNativeIndex = new Lazy<RuntimeNativeIndex>(() => ResolveNativeIndex(
+    RequireProject().Runtime.NativeRegistrationRoot, RequireProject().Runtime.NativeIndex).Without(disabledNatives.Value));
 var image = new Lazy<ProgramImage>(LoadImage);
 var canonicalIrStore = new CanonicalIrStore();
 // Hoisted out of the translator factory so the base pipeline can prewarm the
@@ -144,7 +162,8 @@ var translator = new Lazy<FunctionTranslator>(() =>
         providers.Add(nativeAbi);
     providers.Add(inferredAbi);
     var abiProvider = new CompositeGuestFunctionAbiProvider(providers.ToArray());
-    return new FunctionTranslator(image.Value, abiProvider);
+    return new FunctionTranslator(image.Value, abiProvider,
+        enabledFlags.Contains("--guard-code") || optionValues.ContainsKey("--mod"));
 });
 // The runtime source index is built lazily once and shared by every consumer,
 // so ABI/effect analysis never rescans the C++ within one translator run.
@@ -159,13 +178,19 @@ var baseTranslationExclusions = new Lazy<IReadOnlySet<uint>>(() =>
 // profile's patch set, not just --profile. The launcher reuses one profile-less base for both vanilla
 // and Retro Rewind; keying on --profile alone let mod-patched callees get leaf-inlined into base
 // callers, baking vanilla code into the modded product (character-select corruption, LinkList panics).
+// A translation with --mod is for that one alone.
 var modPatchProfiles = new Lazy<IReadOnlyList<Translator.Cli.Configuration.ProjectProfile>>(
-    () => RequireProject().Profiles.Values
+    () => mod.Value is { } only ? (only.Profile is { } own ? [own] : []) : RequireProject().Profiles.Values
         .Where(p => TrackedFs.FileExists(p.CodePul))
         .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
         .ToArray());
 var modPatchedAddresses = new Lazy<IReadOnlySet<uint>>(() =>
-    BuildModPatchedAddresses(modPatchProfiles.Value));
+{
+    var patched = BuildModPatchedAddresses(modPatchProfiles.Value);
+    // the commands only name the first word of a patch, and a payload has patches of its own
+    return mod.Value is { Profile: not null } only
+        ? patched.Concat(only.Overlays(image.Value).Words.Keys).ToHashSet() : patched;
+});
 var leafInliningBlockedTargets = new Lazy<IReadOnlySet<uint>>(() =>
     BuildLeafInliningBlockedTargets(
         modPatchedAddresses.Value, runtimeNativeGuestEffects.Value, baseTranslationExclusions.Value));
@@ -193,6 +218,8 @@ BaseTranslationOutputMetadata ReadBaseMetadataCached(string path)
     return metadata;
 }
 string? translateModPublishedOutputDirectory = null;
+// the instructions of each function of the last base translation, as pairs of start and end
+IReadOnlyDictionary<uint, uint[]> translatedCode = new Dictionary<uint, uint[]>();
 List<AddressRange>? _executableRanges = null;
 // Callback discovery now runs on the discovery worker pool, so the range cache
 // must be built by exactly one thread and published only once it is complete.
@@ -222,10 +249,22 @@ try
     };
     return commandExitCode;
 }
-catch (Exception ex) when (command is "translate" or "translate-recursive" && IndexedParallel.IsOutOfMemory(ex))
+catch (Exception ex) when (command is "translate" or "translate-recursive" && MemoryFailure.IsCauseOf(ex))
 {
     Console.Error.WriteLine("Not enough memory for base translation.");
     return commandExitCode = 14;
+}
+catch (PackException ex)
+{
+    Console.Error.WriteLine(ex.Message);
+    return commandExitCode = PackException.ExitCode;
+}
+catch (Exception ex) when (command is "translate")
+{
+    // the builder shows the last line to the player
+    Console.Error.WriteLine(ex);
+    Console.Error.WriteLine($"translate failed: {ex.Message.ReplaceLineEndings(" ")}");
+    return commandExitCode;
 }
 finally
 {
@@ -364,7 +403,9 @@ int RunEmitBuildShards()
             nativeSourcePath,
             string.IsNullOrWhiteSpace(resolvedProfile) ? null : Path.GetFullPath(resolvedProfile),
             string.IsNullOrWhiteSpace(retroCpp) ? null : Path.GetFullPath(retroCpp),
-            NativeIndex: nativeIndex));
+            BaseShardCount: baseShardCount,
+            NativeIndex: nativeIndex,
+            MaxDegreeOfParallelism: EffectiveThreadCount(optionValues.GetValueOrDefault("--threads"))));
         ReportBuildShards(result);
         return 0;
     }
@@ -579,16 +620,71 @@ int RunValidateRetroWfcPayload()
     }
 }
 
-// everything a game without mods needs before the native build
+// everything a game needs before the native build, with or without a mod
 int RunTranslate()
 {
+    if (!optionValues.ContainsKey("--mod") && new[] { "--payload", "--program" }.FirstOrDefault(optionValues.ContainsKey) is { } modOption)
+    {
+        Console.Error.WriteLine($"{modOption} needs --mod.");
+        return 1;
+    }
     var generated = RequireProject().Output.Root;
+    var shards = Path.Combine(generated, "build_shards");
+    // fastgen and the runtime leave out the same natives as this translation
+    FileOutput.WriteTextIfChanged(Path.Combine(generated, "disabled_natives.txt"),
+        string.Concat(disabledNatives.Value.Order().Select(static address => $"0x{address:x8}\n")));
     optionValues["--output-metadata"] = Path.Combine(generated, "base_translation_output.json");
     optionValues["--production-source-bundle"] = Path.Combine(generated, "base_translation_sources.bin");
-    optionValues["--emit-build-shards"] = Path.Combine(generated, "build_shards");
+    // the shards of a mod with a module also need the translation of that
+    if (mod.Value?.Profile is null) optionValues["--emit-build-shards"] = shards;
     enabledFlags.UnionWith(["--no-function-files", "--prune-stale"]);
+    // the shard manifest includes the dsp programs, even on a clean build.
+    WriteDspPrograms(dolFile.Value, rels.Value, generated);
     var exitCode = RunTranslateRecursive(null);
-    return exitCode != 0 ? exitCode : RunGenerateDataInit();
+    if (exitCode != 0) return exitCode;
+    if (mod.Value is { Profile: { } own } withModule) exitCode = TranslateModule(withModule.Pack, own);
+    // after the shards, which remove the data of an earlier mod
+    else mod.Value?.CreateData(rels.Value, translatedCode).Write(Path.Combine(shards, ModData.FileName));
+    return exitCode != 0 ? exitCode : RunGenerateDataInit(generateDsp: false);
+}
+
+// the translation of a kamek module and its patches, on top of the base that was made for them
+int TranslateModule(PackDescription pack, ProjectProfile own)
+{
+    profile = own;
+    // the base is written by now, and the module needs the memory
+    canonicalIrStore.Clear();
+    optionValues["--translation-output-metadata"] = optionValues["--output-metadata"];
+    optionValues["--base-manifest"] = RequireProject().Output.BaseManifest;
+    optionValues["--mod-name"] = pack.Name;
+    enabledFlags.Add("--emit-cpp");
+    var exitCode = RunEmitBaseManifest();
+    if (exitCode == 0) exitCode = RunTranslateMod();
+    if (exitCode == PackException.ExitCode)
+        throw new PackException($"{pack.Name} changes the game in a way WiiCompiled can't translate yet.");
+    if (exitCode != 0) return exitCode;
+    optionValues["--resolved-profile"] = Path.Combine(own.Output, "resolved_dispatch_profile.json");
+    optionValues["--retro-cpp-dir"] = Path.Combine(own.Output, "cpp");
+    return RunEmitBuildShards();
+}
+
+IReadOnlySet<uint> FindDisabledNatives()
+{
+    if (mod.Value is not { } pack) return new HashSet<uint>();
+    var loadedProject = RequireProject();
+    var patched = new ProgramImageBuilder().Build(dolFile.Value, rels.Value, loadedProject.Memory.Base, loadedProject.Memory.Size);
+    var (changes, natives) = pack.Resolve(
+        ResolveNativeIndex(loadedProject.Runtime.NativeRegistrationRoot, loadedProject.Runtime.NativeIndex),
+        functionMap, patched, BuildExecutableRanges());
+    // these are written inline, which a patch would not reach
+    if (changes.Words.Keys.Any(GuestSaveRestoreThunks.Current.Contains)) GuestSaveRestoreThunks.Current = GuestSaveRestoreThunks.None;
+    Console.WriteLine($"[translator] {pack.Pack.Name}: {changes.Words.Count:N0} changed word(s) of code, {natives.Disabled.Count:N0} native(s) left out.");
+    foreach (var address in natives.Disabled.Order())
+        Console.WriteLine($"[translator]   0x{address:X8} {functionMap?.NameOf(address)}".TrimEnd());
+    foreach (var note in natives.Notes) Console.WriteLine($"[translator]   {note}");
+    foreach (var patch in pack.Patched.Skipped)
+        Console.WriteLine($"[translator]   The {patch.Kind} patch for {patch.Address} finds nothing to change in this game.");
+    return natives.Disabled;
 }
 
 int RunTranslateRecursive(string? firstCommandArgument)
@@ -601,8 +697,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
     var boundedIr = enabledFlags.Contains("--bounded-ir");
     if (!emitFunctionFiles && string.IsNullOrWhiteSpace(productionSourceBundlePath))
         throw new ArgumentException("--no-function-files requires --production-source-bundle.");
-    // Runs emit-build-shards in this process once the metadata and bundle are written, straight
-    // from the sources still in memory. Only the base graph: a mod's shards need translate-mod's
+    // Runs emit-build-shards in this process once the metadata and bundle are written. Only the base graph: a mod's shards need translate-mod's
     // output, which can only exist after this step, so those builds keep the separate command.
     var buildShardsOutput = optionValues.GetValueOrDefault("--emit-build-shards");
     if (buildShardsOutput is not null)
@@ -683,7 +778,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
         // on a decode or lift failure they are skipped with a count instead of
         // failing the run: unlike a walked call target, nothing proves the map
         // entry is really code, and one noisy line must not block a release.
-        var speculativeSkips = new List<(uint Address, string Reason)>();
+        var speculativeStarts = new SpeculativeStarts();
         var switchCases = 0;
 
         var count = 0;
@@ -701,7 +796,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
         var baseOutputPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         BaseTranslationOutputMetadata? completedOutputMetadata = null;
         BaseTranslationModAwareness? completedModAwareness = null;
-        TranslationSourceBundleEntry[]? completedShardSources = null;
+        IReadOnlyList<TranslationSourceLocation>? bundledSources = null;
 
         void TrackEmittedPath(string path)
         {
@@ -840,11 +935,16 @@ int RunTranslateRecursive(string? firstCommandArgument)
             {
                 // a case that jumps back into the function holding its switch would split that function there
                 var targeted = discoveryTargets.Where(static targets => targets is not null).SelectMany(static targets => targets).ToHashSet();
-                var owners = translatedFlowCoverage.Values.Concat(flowCoverage.Where(static ranges => ranges is not null)).ToArray();
-                var cases = Enumerable.Range(0, batch.Count).Where(i => metrics[i] is not null && !targeted.Contains(batch[i].Address))
-                    .Where(i => backwardExits[i].Any(target => !knownBaseFunctionEntryPoints.Contains(target) &&
-                        owners.Any(ranges => CoversInstruction(ranges, target) && CoversInstruction(ranges, batch[i].Address))))
+                var exits = Enumerable.Range(0, batch.Count).Where(i => metrics[i] is not null && !targeted.Contains(batch[i].Address))
+                    .Select(i => (Index: i, batch[i].Address,
+                        Targets: backwardExits[i].Where(target => !knownBaseFunctionEntryPoints.Contains(target)).ToArray()))
+                    .Where(static exit => exit.Targets.Length != 0)
                     .ToArray();
+                var owners = new CoverageOwners(
+                    translatedFlowCoverage.Values.Concat(flowCoverage.Where(static ranges => ranges is not null)),
+                    exits.SelectMany(static exit => exit.Targets.Append(exit.Address)));
+                var cases = exits.Where(exit => exit.Targets.Any(target => owners.Share(target, exit.Address)))
+                    .Select(static exit => exit.Index).ToArray();
                 foreach (var i in cases)
                 {
                     metrics[i] = null;
@@ -881,13 +981,6 @@ int RunTranslateRecursive(string? firstCommandArgument)
             }
         }
 
-        static bool CoversInstruction(uint[] coverage, uint address)
-        {
-            var index = Array.BinarySearch(coverage, address);
-            // even slots start a range, odd ones end it
-            return index >= 0 ? (index & 1) == 0 : (~index & 1) == 1;
-        }
-
         // True when an instruction of the coalesced [start, end) coverage, other than the
         // entry, starts at one of the sorted addresses.
         static bool CoversInteriorInstruction(uint[] coverage, uint entry, uint[] sortedAddresses)
@@ -910,22 +1003,17 @@ int RunTranslateRecursive(string? firstCommandArgument)
         {
             if (!speculative)
             {
-                return TranslateWork(work);
-            }
-
-            try
-            {
-                return TranslateWork(work);
-            }
-            catch (Exception ex)
-            {
-                lock (speculativeSkips)
+                try
                 {
-                    speculativeSkips.Add((work.Address, ex.Message));
+                    return TranslateWork(work);
                 }
-
-                return null;
+                catch (InvalidOperationException ex)
+                {
+                    throw new InvalidOperationException($"0x{work.Address:X8} {work.Name}: {ex.Message}", ex);
+                }
             }
+
+            return speculativeStarts.Attempt(work.Address, () => TranslateWork(work));
         }
 
         static IEnumerable<uint> DiscoverSwallowedSiblingEntries(FunctionDiscoveryResult result)
@@ -1016,9 +1104,10 @@ int RunTranslateRecursive(string? firstCommandArgument)
             $"[translator] Function starts: {walkReachable:N0} reached by the call-graph walk, " +
             $"{count - walkReachable:N0} added from the map and code pointers, " +
             $"{switchCases:N0} switch case(s) left in their function.");
+        var speculativeSkips = speculativeStarts.Skipped;
         if (speculativeSkips.Count != 0)
         {
-            foreach (var (address, reason) in speculativeSkips.OrderBy(static skip => skip.Address).Take(20))
+            foreach (var (address, reason) in speculativeSkips.Take(20))
             {
                 Console.WriteLine($"[translator]   skipped 0x{address:X8}: {reason}");
             }
@@ -1109,7 +1198,8 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 knownStarts.Where(address => !walkTranslated.Contains(address)));
             var gqrAnalysis = GqrInterproceduralAnalysis.Analyze(
                 baseSummaries,
-                gqrUnknownEntryRoots);
+                gqrUnknownEntryRoots,
+                maxThreads);
             var directGqrTargets = baseSummaries.Values
                 .SelectMany(summary => summary.DirectGuestTargets)
                 .Where(baseSummaries.ContainsKey)
@@ -1118,7 +1208,8 @@ int RunTranslateRecursive(string? firstCommandArgument)
             guardedRoots.Add(startAddr);
             var guardedGqrAnalysis = GqrInterproceduralAnalysis.Analyze(
                 baseSummaries,
-                guardedRoots);
+                guardedRoots,
+                maxThreads);
             var gqrSpecializedFunctions = gqrAnalysis.EntryConstants.Count(pair => pair.Value.Count != 0);
             var gqrSpecializedRegisters = gqrAnalysis.EntryConstants.Sum(pair => pair.Value.Count);
             var guardedGqrFunctions = guardedGqrAnalysis.EntryConstants.Count(pair =>
@@ -1177,6 +1268,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 : new CanonicalIrDictionary(canonicalIrStore, emissionAddresses);
             Console.WriteLine($"[translator] Canonical IR mode: {(bufferedGuestFunctions is null ? "bounded" : "buffered")}.");
             var irInstructionCounts = new Dictionary<uint, int>(emissionAddresses.Length);
+            var directGuestCallees = new Dictionary<uint, uint[]>(emissionAddresses.Length);
             // Each slot is an independent pure decode plus contract analysis, so
             // compute them in parallel into position-indexed arrays and fill the
             // dictionaries afterwards in the original ascending order. Dictionary
@@ -1184,6 +1276,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
             // these maps is byte-for-byte the same as the serial version.
             var canonicalByIndex = boundedIr ? null : new IrFunction[emissionAddresses.Length];
             var localContractByIndex = new GuestAbiContract[emissionAddresses.Length];
+            var directCalleesByIndex = new uint[emissionAddresses.Length][];
             var irInstructionCountByIndex = new int[emissionAddresses.Length];
             IndexedParallel.For(emissionAddresses.Length, parallelOptions, i =>
             {
@@ -1197,6 +1290,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 }
                 if (canonicalByIndex is not null) canonicalByIndex[i] = canonicalSsa;
                 localContractByIndex[i] = GuestAbiContractAnalyzer.Analyze(canonicalSsa);
+                directCalleesByIndex[i] = GuestAbiInterproceduralAnalyzer.DirectCallees(canonicalSsa);
                 irInstructionCountByIndex[i] = canonicalSsa.Blocks.Sum(block => block.Instructions.Count);
             });
             for (var i = 0; i < emissionAddresses.Length; i++)
@@ -1205,6 +1299,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 if (bufferedGuestFunctions is not null) bufferedGuestFunctions[address] = canonicalByIndex![i];
                 localGuestAbiContracts[address] = localContractByIndex[i];
                 irInstructionCounts[address] = irInstructionCountByIndex[i];
+                directGuestCallees[address] = directCalleesByIndex[i];
             }
 
             LogPhase("canonical decode + local contracts");
@@ -1212,14 +1307,15 @@ int RunTranslateRecursive(string? firstCommandArgument)
             // Compose guest calls in execution order. This preserves a callee
             // input only when it is still read-before-write at the caller entry,
             // rather than retaining every descendant dependency forever.
-            // The local contracts were just derived from these exact bodies, so the analyzer
-            // starts from them in both IR modes instead of re-analyzing every function.
+            // The local contracts and callees were just derived from these exact bodies, so the
+            // analyzer starts from them in both IR modes instead of re-analyzing every function.
             var interproceduralGuestAbi = GuestAbiInterproceduralAnalyzer.Analyze(
                 canonicalGuestFunctions,
                 nativeGuestEffects.Contracts,
                 retainBodies: !boundedIr,
-                maxDegreeOfParallelism: boundedIr ? maxThreads : null,
-                localContracts: localGuestAbiContracts);
+                maxDegreeOfParallelism: maxThreads,
+                localContracts: localGuestAbiContracts,
+                directCallees: directGuestCallees);
             var guestAbiContracts = interproceduralGuestAbi.Contracts
                 .ToDictionary(static pair => pair.Key, static pair => pair.Value);
             var recursiveComponents = interproceduralGuestAbi.StronglyConnectedComponents
@@ -1234,7 +1330,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
 
             var hardwareReport = ReportHardware(
                 canonicalGuestFunctions, guestAbiContracts, startAddr,
-                Path.Combine(Path.GetDirectoryName(Path.GetFullPath(outDir))!, "hardware_report.json"));
+                Path.Combine(Path.GetDirectoryName(Path.GetFullPath(outDir))!, "hardware_report.json"), maxThreads);
             if (enabledFlags.Contains("--hardware-report-only")) return hardwareReport == 0 ? 0 : 1;
             LogPhase("hardware report");
 
@@ -1284,11 +1380,12 @@ int RunTranslateRecursive(string? firstCommandArgument)
             // behavior; native internal entries return only this union of
             // call-site-live values.
             var demandedStateFreeOutputs = new Dictionary<uint, GuestStateMask>();
-            var stateLivenessByFunction = new Dictionary<uint, GuestStateLivenessResult>(emissionAddresses.Length);
             // The per-function liveness solve is pure; only the demanded-output
             // union is order sensitive, so that stays sequential in ascending
-            // address order below.
-            var livenessByIndex = new GuestStateLivenessResult[emissionAddresses.Length];
+            // address order below. Only the call sites are kept, the live sets of every
+            // block in the game are far larger.
+            var directCallsByIndex = new IReadOnlyList<GuestCallSiteStateContract>[emissionAddresses.Length];
+            var contextFreeByIndex = new bool[emissionAddresses.Length];
             var callContractsByIndex = new GuestAbiContract[emissionAddresses.Length];
             IndexedParallel.For(emissionAddresses.Length, parallelOptions, i =>
             {
@@ -1303,16 +1400,18 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 // let compact descendant variants drop live volatile GPR/FPR/CR/LR effects (e.g. f2-f4
                 // through 0x8022F80C -> 0x80085040) that aren't source-language return values.
                 var exitLive = GuestStateLivenessAnalyzer.MaterializedContextExit(contract);
-                livenessByIndex[i] = GuestStateLivenessAnalyzer.Analyze(
-                    function, guestAbiContracts, exitLive);
+                directCallsByIndex[i] = GuestStateLivenessAnalyzer.Analyze(
+                    function, guestAbiContracts, exitLive).DirectCalls;
+                // needs the body too, so it is answered here instead of decoding it again
+                contextFreeByIndex[i] = !residentTranslationExclusions.Contains(address) &&
+                                        !localGuestAbiContracts[address].HasFullSynchronizationFence &&
+                                        GuestStateLivenessAnalyzer.CanDeconstructWithoutContext(function);
             });
             for (var i = 0; i < emissionAddresses.Length; i++)
             {
                 var address = emissionAddresses[i];
-                var liveness = livenessByIndex[i];
                 guestAbiContracts[address] = callContractsByIndex[i];
-                stateLivenessByFunction[address] = liveness;
-                foreach (var call in liveness.DirectCalls)
+                foreach (var call in directCallsByIndex[i])
                 {
                     demandedStateFreeOutputs[call.Target] = demandedStateFreeOutputs
                         .GetValueOrDefault(call.Target)
@@ -1374,14 +1473,13 @@ int RunTranslateRecursive(string? firstCommandArgument)
             var componentByAddress = components
                 .SelectMany(static (component, index) => component.Select(address => (address, index)))
                 .ToDictionary(static pair => pair.address, static pair => pair.index);
+            var contextFreeFunctions = emissionAddresses.Where((_, index) => contextFreeByIndex[index]).ToHashSet();
             var eligibleComponents = components
                 .Select((component, index) => new
                 {
                     index,
                     eligible = component.All(address =>
-                        !residentTranslationExclusions.Contains(address) &&
-                        !localGuestAbiContracts[address].HasFullSynchronizationFence &&
-                        GuestStateLivenessAnalyzer.CanDeconstructWithoutContext(canonicalGuestFunctions[address]) &&
+                        contextFreeFunctions.Contains(address) &&
                         (!directlyCalledGuestFunctions.Contains(address) ||
                          CxxLinearCodeGenerator.StateFreeFitsRegisterBudget(PlannedStateFreeContract(address))))
                 })
@@ -1601,8 +1699,8 @@ int RunTranslateRecursive(string? firstCommandArgument)
                     CxxLinearCodeGenerator.CanSpecializeLeafAtCallSites(
                         canonicalGuestFunctions[address], guestAbiContracts[address]))
                 .ToHashSet();
-            var callsByTarget = stateLivenessByFunction
-                .SelectMany(pair => pair.Value.DirectCalls.Select(call => (Caller: pair.Key, Call: call)))
+            var callsByTarget = emissionAddresses
+                .SelectMany((address, index) => directCallsByIndex[index].Select(call => (Caller: address, Call: call)))
                 .Where(item => stateFreeAbiFunctions.Contains(item.Call.Target) ||
                                specializedLeaves.Contains(item.Call.Target))
                 .GroupBy(static item => item.Call.Target)
@@ -1703,151 +1801,61 @@ int RunTranslateRecursive(string? firstCommandArgument)
             using var bundleWriter = productionSourceBundlePath is null
                 ? null
                 : TranslationSourceBundle.CreateWriter(productionSourceBundlePath, emissionAddresses.Length);
-            // Emission is one barrier-free parallel pass: waves used to re-synchronise every few
-            // hundred functions and ran only as fast as the slowest straggler. Now each worker
-            // publishes into an index slot and a single writer appends in ascending index order,
-            // so the bundle stays byte-identical without workers ever waiting on each other.
-            var collectSources = bundleWriter is not null;
-            // Each source is UTF-8 encoded and hashed exactly once, on the emitting worker: the
-            // metadata digest, the bundle record, the function file and the in-process shard
-            // emission all share those bytes instead of encoding and hashing it again apiece.
-            var pendingSources = new byte[]?[collectSources ? emissionAddresses.Length : 0];
-            var pendingHashes = new byte[]?[pendingSources.Length];
-            var shardSources = buildShardsOutput is null
-                ? null
-                : new TranslationSourceBundleEntry[emissionAddresses.Length];
-            // `emissionDone[i]` is published with a release write after the source
-            // slot is filled, so the writer's acquire read of it also makes the
-            // source visible. `completionPulse` only wakes the writer; it carries
-            // no state of its own.
-            var emissionDone = new bool[pendingSources.Length];
+            // Emission is one barrier-free parallel pass. Workers take the functions in ascending
+            // order and a single writer appends them in that same order, so the bundle is always the
+            // same bytes and only the little that is emitted but not written yet stays in memory.
             var unsupportedByIndex = new int[emissionAddresses.Length];
-            using var completionPulse = new ManualResetEventSlim(false);
-            var emissionAborted = false;
-            Task? pendingBundleWrite = null;
-            try
+            // Each source is UTF-8 encoded and hashed exactly once, on the emitting worker: the
+            // metadata digest, the bundle record and the function file all share those bytes.
+            (byte[] Source, byte[]? Hash) EmitFunction(int i)
             {
-                if (bundleWriter is not null && emissionAddresses.Length != 0)
+                var address = emissionAddresses[i];
+                var work = baseWork[address];
+                var options = BuildEmissionOptions(address, stateFreeAbiContracts);
+                if (!canonicalIrStore.TryGet(address, out var canonicalSsa))
+                    throw new InvalidOperationException($"Missing canonical SSA for final lowering at 0x{address:X8}.");
+                unsupportedByIndex[i] = canonicalSsa.Blocks.Sum(block =>
+                    block.Instructions.Count(static instruction => instruction is IrUndefined));
+                var emitted = translator.Value.LowerCanonical(address, canonicalSsa, options);
+                var path = work.Path;
+                var sourceBytes = Encoding.UTF8.GetBytes(emitted.CxxCode);
+                var sourceHash = outputMetadata is not null || bundleWriter is not null ? SHA256.HashData(sourceBytes) : null;
+                if (outputMetadata is not null)
                 {
-                    TranslationSourceBundleWriter writer = bundleWriter;
-                    // A dedicated thread rather than a pool thread: this task now
-                    // lives for the whole emission and spends most of it blocked
-                    // waiting on the next index, which is exactly the shape the
-                    // thread pool is worst at while the parallel pass saturates it.
-                    pendingBundleWrite = Task.Factory.StartNew(
-                        () =>
-                        {
-                            for (var nextToWrite = 0; nextToWrite < emissionAddresses.Length; nextToWrite++)
-                            {
-                                while (!Volatile.Read(ref emissionDone[nextToWrite]))
-                                {
-                                    // Reset before re-testing so a completion signalled
-                                    // between the test and the wait can never be lost,
-                                    // and re-test the abort flag so a failed emission
-                                    // never leaves this task waiting on an index that
-                                    // will never arrive.
-                                    completionPulse.Reset();
-                                    if (Volatile.Read(ref emissionDone[nextToWrite])) break;
-                                    if (Volatile.Read(ref emissionAborted)) return;
-                                    completionPulse.Wait();
-                                }
-
-                                var address = emissionAddresses[nextToWrite];
-                                writer.WriteEncoded(
-                                    address,
-                                    Path.GetRelativePath(outDir, baseWork[address].Path).Replace('\\', '/'),
-                                    pendingSources[nextToWrite]!,
-                                    pendingHashes[nextToWrite]!);
-                                // Drop the reference once appended so completed-but-
-                                // unwritten source stays bounded by how far the writer
-                                // trails the workers.
-                                pendingSources[nextToWrite] = null;
-                                pendingHashes[nextToWrite] = null;
-                            }
-                        },
-                        CancellationToken.None,
-                        TaskCreationOptions.LongRunning,
-                        TaskScheduler.Default);
-                }
-
-                try
-                {
-                    IndexedParallel.For(emissionAddresses.Length, parallelOptions, i =>
+                    var metadata = BaseTranslationFunctionMetadata.FromTranslation(
+                        outDir, path, emitted, sourceBytes.LongLength, ChecksumUtilities.ToHex(sourceHash!));
+                    if (interiorEntryPoints.Contains(address))
                     {
-                        var address = emissionAddresses[i];
-                        var work = baseWork[address];
-                        var options = BuildEmissionOptions(address, stateFreeAbiContracts);
-                        if (!canonicalIrStore.TryGet(address, out var canonicalSsa))
-                            throw new InvalidOperationException($"Missing canonical SSA for final lowering at 0x{address:X8}.");
-                        unsupportedByIndex[i] = canonicalSsa.Blocks.Sum(block =>
-                            block.Instructions.Count(static instruction => instruction is IrUndefined));
-                        var emitted = translator.Value.LowerCanonical(address, canonicalSsa, options);
-                        var path = work.Path;
-                        var sourceBytes = Encoding.UTF8.GetBytes(emitted.CxxCode);
-                        var needsDigest = outputMetadata is not null || collectSources || shardSources is not null;
-                        var sourceHash = needsDigest ? SHA256.HashData(sourceBytes) : null;
-                        var sourceHashHex = sourceHash is null ? null : ChecksumUtilities.ToHex(sourceHash);
-                        if (outputMetadata is not null)
-                        {
-                            var metadata = BaseTranslationFunctionMetadata.FromTranslation(
-                                outDir, path, emitted, sourceBytes.LongLength, sourceHashHex!);
-                            if (interiorEntryPoints.Contains(address))
-                            {
-                                metadata = metadata with { InteriorToOtherTranslation = true };
-                            }
-                            outputMetadata[i] = metadata;
-                        }
-                        if (shardSources is not null)
-                        {
-                            // Exactly what reading this entry back from the bundle would yield.
-                            shardSources[i] = new TranslationSourceBundleEntry(
-                                address,
-                                Path.GetRelativePath(outDir, path).Replace('\\', '/'),
-                                TranslationSourceBundle.Utf8RoundTrip(emitted.CxxCode, sourceBytes),
-                                sourceHashHex,
-                                sourceBytes.LongLength);
-                        }
-                        if (collectSources)
-                        {
-                            pendingSources[i] = sourceBytes;
-                            pendingHashes[i] = sourceHash;
-                            Volatile.Write(ref emissionDone[i], true);
-                            completionPulse.Set();
-                        }
-                        if (emitFunctionFiles)
-                        {
-                            if (FileOutput.WriteBytesIfChanged(path, sourceBytes)) Interlocked.Increment(ref filesUpdated);
-                            else Interlocked.Increment(ref filesUnchanged);
-                            TrackEmittedPath(path);
-                        }
-                    });
+                        metadata = metadata with { InteriorToOtherTranslation = true };
+                    }
+                    outputMetadata[i] = metadata;
                 }
-                catch
+                if (emitFunctionFiles)
                 {
-                    // Release the writer before unwinding: the index it is waiting
-                    // on may never complete now.
-                    Volatile.Write(ref emissionAborted, true);
-                    completionPulse.Set();
-                    throw;
+                    if (FileOutput.WriteBytesIfChanged(path, sourceBytes)) Interlocked.Increment(ref filesUpdated);
+                    else Interlocked.Increment(ref filesUnchanged);
+                    TrackEmittedPath(path);
                 }
+                return (sourceBytes, sourceHash);
+            }
 
-                var last = pendingBundleWrite;
-                pendingBundleWrite = null;
-                last?.GetAwaiter().GetResult();
-            }
-            finally
+            if (bundleWriter is null)
             {
-                // Only reached with work still in flight when emission itself threw.
-                // Wait without observing the writer's own fault so the original
-                // failure propagates, but never let the task outlive the writer the
-                // enclosing `using` is about to dispose.
-                if (pendingBundleWrite is not null)
-                {
-                    Task.WaitAny(pendingBundleWrite);
-                }
+                IndexedParallel.For(emissionAddresses.Length, parallelOptions, i => EmitFunction(i));
             }
-            bundleWriter?.Complete();
-            completedShardSources = shardSources;
+            else
+            {
+                // one huge function can take seconds, and the other workers should rarely wait for it
+                const int SourcesPerWorker = 1024;
+                IndexedParallel.ForOrdered(emissionAddresses.Length, parallelOptions, SourcesPerWorker, EmitFunction,
+                    (i, source) => bundleWriter.WriteEncoded(
+                        emissionAddresses[i],
+                        Path.GetRelativePath(outDir, baseWork[emissionAddresses[i]].Path).Replace('\\', '/'),
+                        source.Source,
+                        source.Hash!));
+                bundleWriter.Complete();
+                bundledSources = bundleWriter.Sources;
+            }
             LogPhase("emission wave + bundle write");
             if (outputMetadata is not null)
             {
@@ -1886,6 +1894,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
             return index < boundaries.Length && boundaries[index] < end;
         }
 
+        translatedCode = translatedFlowCoverage;
         Console.WriteLine($"Recursively translated {count} functions.");
         var unsupportedInstructionCount = totals.Sum(item => item.UnsupportedInstructionCount);
         if (unsupportedInstructionCount > 0)
@@ -1920,12 +1929,15 @@ int RunTranslateRecursive(string? firstCommandArgument)
         {
             // After the metadata and bundle are on disk, so every file a standalone
             // emit-build-shards would read already holds what is handed over here.
-            if (completedOutputMetadata is null || completedShardSources is null)
+            if (completedOutputMetadata is null)
                 throw new InvalidOperationException("--emit-build-shards needs at least one translated function.");
             var shardStart = Stopwatch.StartNew();
             try
             {
                 var (nativeSourcePath, nativeIndex) = ResolveShardNativeIndex();
+                using var sources = bundledSources is null
+                    ? null
+                    : new TranslationSourceReader(productionSourceBundlePath!, bundledSources);
                 var shardResult = TranslatedBuildShardEmitter.Emit(
                     new TranslatedBuildShardOptions(
                         Path.GetFullPath(outputMetadataPath!),
@@ -1933,9 +1945,10 @@ int RunTranslateRecursive(string? firstCommandArgument)
                         Path.GetFullPath(buildShardsOutput),
                         nativeSourcePath,
                         BaseShardCount: baseShardCount,
-                        NativeIndex: nativeIndex),
+                        NativeIndex: nativeIndex,
+                        MaxDegreeOfParallelism: maxThreads),
                     completedOutputMetadata,
-                    TranslationSourceBundle.FromEncodedEntries(completedShardSources));
+                    sources);
                 ReportBuildShards(shardResult);
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException)
@@ -2026,7 +2039,20 @@ void PreserveTranslateModFailureDiagnostics(string stagingDirectory, string publ
     TrackedFs.WriteAllText(
         Path.Combine(diagnosticsDirectory, "failure.txt"),
         $"translate-mod exited with code {exitCode}. Preserved {copied} top-level diagnostic file(s).{Environment.NewLine}");
-    Console.Error.WriteLine($"[translator] Preserved failure diagnostics: {diagnosticsDirectory}");
+    // the last line of the error output stays the reason
+    Console.WriteLine($"[translator] Preserved failure diagnostics: {diagnosticsDirectory}");
+}
+
+int ReportModFailures(string outDir, IReadOnlyList<string> failures)
+{
+    TrackedFs.WriteAllText(
+        Path.Combine(outDir, "translation_failures.txt"),
+        string.Concat(failures.Select(failure => failure + Environment.NewLine)));
+    foreach (var failure in failures) Console.Error.WriteLine($"[translator]   {failure}");
+    Console.Error.WriteLine(failures.Count == 1
+        ? $"translate-mod failed: {failures[0]}"
+        : $"translate-mod failed: {failures.Count:N0} problems, the first is {failures[0]}");
+    return 3;
 }
 
 int RunTranslateModCore(string? outputDirectoryOverride)
@@ -2322,7 +2348,10 @@ int RunTranslateModCore(string? outputDirectoryOverride)
         .Select(g => new ModFunctionStart(g.Key, string.Join("; ", g.Select(s => s.Reason).Distinct(StringComparer.Ordinal))))
         .OrderBy(s => s.Address)
         .ToList();
-    var cppFailureCount = 0;
+    var failures = overlayBuild.Diagnostics
+        .Select(patch => $"0x{patch.Address:X8} {patch.CommandId} {patch.Target}: {patch.Detail}")
+        .ToList();
+    var translatedInstructions = new HashSet<uint>();
     var emitCpp = enabledFlags.Contains("--emit-cpp");
     var maxThreads = optionValues.GetValueOrDefault("--threads") is { } threadsText
         ? Math.Max(1, ParseInt(threadsText))
@@ -2335,7 +2364,7 @@ int RunTranslateModCore(string? outputDirectoryOverride)
             kamekFunctionStarts,
             moduleGuestBase,
             checked(overlayBuild.ModuleGuestBase + (uint)relocatedModuleImage.Length));
-        cppFailureCount = EmitModCpp(
+        failures.AddRange(EmitModCpp(
             outDir,
             baseManifest,
             overlayBuild,
@@ -2348,45 +2377,46 @@ int RunTranslateModCore(string? outputDirectoryOverride)
             nonReturningModuleCallTargets,
             maxThreads,
             modGqrInvariants,
-            modSummaryOverflowClear);
+            modSummaryOverflowClear,
+            translatedInstructions));
     }
 
     LogModPhase("mod C++ emission");
-    var dvdOverlayRoots = ModDvdOverlayRoots.Discover(modRoot);
-    var riivolutionOptions = profile?.Riivolution?.Options
-        .Select(option => new ModRiivolutionOption(option.Section, option.Option, option.Choice))
-        .ToList();
-    var emitFullInitializerSet = emitCpp &&
-        cppFailureCount == 0;
-    ModDataPatchWriter.Write(
-        Path.Combine(outDir, "cpp", "mod_data_patches.cpp"),
+    if (failures.Count != 0) return ReportModFailures(outDir, failures);
+    var moduleEnd = checked(moduleGuestBase + (uint)relocatedModuleImage.Length);
+    var isRetroRewind = string.Equals(profile?.Name, "retro-rewind", StringComparison.OrdinalIgnoreCase);
+    var modData = new ModData
+    {
+        Name = isRetroRewind ? ModProduct.RetroRewind.DisplayName : modName,
+        Product = isRetroRewind ? ModProduct.RetroRewind : null,
+        AfterModules = true
+    };
+    var initCall = retroWfcPayload is null || retroWfcInitializerTarget is null
+        ? null
+        : new ModInitCall(
+            retroWfcInitializerTarget.Value,
+            retroWfcPayload.Summary.HelperModuleBase,
+            retroWfcPayload.Summary.InitializationSuccessReturnValue,
+            "Retro WFC helper initialization");
+    KamekModData.Add(
+        modData,
+        new KamekModule(
+            moduleLinkBase,
+            relocatedModuleImage,
+            sourceKamekCodeSha1,
+            selected.CodeSize,
+            selected.BssSize,
+            new AddressRange(checked(moduleGuestBase + selected.CtorStart), checked(moduleGuestBase + selected.CtorEnd)),
+            KamekModData.Join(translatedInstructions.Where(address => address >= moduleGuestBase && address < moduleEnd))),
         patchPlan,
-        moduleLinkBase,
         baseManifest,
-        dvdOverlayRoots,
-        relocatedModuleImage,
-        sourceKamekCodeSha1,
-        retroWfcLoweringPlan?.StaticPointers,
-        selected.CodeSize,
-        selected.BssSize,
-        checked(moduleGuestBase + selected.CtorStart),
-        checked(moduleGuestBase + selected.CtorEnd),
-        emitFullInitializerSet,
-        emitFullInitializerSet ? retroWfcInitializerTarget : null,
-        emitFullInitializerSet
-            ? retroWfcPayload?.Summary.HelperModuleBase
-            : null,
-        emitFullInitializerSet
-            ? retroWfcPayload?.Summary.InitializationSuccessReturnValue
-            : null,
-        Path.Combine(
-            translateModPublishedOutputDirectory ?? outDir,
-            "cpp",
-            "mod_data_patches_blobs"),
-        profile?.Riivolution?.Xml,
-        riivolutionOptions);
+        project is null ? [] : rels.Value,
+        retroWfcLoweringPlan?.StaticPointers ?? [],
+        initCall,
+        emitCpp);
+    modData.Write(Path.Combine(outDir, "cpp", ModData.FileName));
 
-    if (emitCpp && cppFailureCount == 0)
+    if (emitCpp)
     {
         WriteResolvedDispatchProfile(
             outDir,
@@ -2410,8 +2440,7 @@ int RunTranslateModCore(string? outputDirectoryOverride)
     Console.WriteLine($"  continuations: {continuationPlan.Entries.Count:N0}");
     Console.WriteLine($"  discovered module functions: {kamekFunctionStarts.Count:N0}");
     Console.WriteLine($"  data patches: {patchPlan.DataPatches.Count():N0}");
-    Console.WriteLine($"  dvd overlay roots: {dvdOverlayRoots.Count:N0}");
-    return overlayBuild.Diagnostics.Count == 0 && cppFailureCount == 0 ? 0 : 3;
+    return 0;
 }
 
 void WriteResolvedDispatchProfile(
@@ -2429,7 +2458,6 @@ void WriteResolvedDispatchProfile(
     // registers per function at compile time any more.
     var baseRegistration = GeneratedMarkers.BaseRegistrationPattern();
     var modRegistration = GeneratedMarkers.ModRegistrationPattern();
-    var nativeRegistration = GeneratedMarkers.NativeFunctionRegistrationPattern();
     var guestAbiMetadata = GeneratedMarkers.GuestAbiPattern();
 
     IEnumerable<string> BaseFiles()
@@ -2460,12 +2488,13 @@ void WriteResolvedDispatchProfile(
                 var bundlePath = Path.IsPathRooted(metadata.SourceBundlePath)
                     ? metadata.SourceBundlePath
                     : Path.Combine(Path.GetDirectoryName(metadataPath)!, metadata.SourceBundlePath);
-                foreach (var entry in TranslationSourceBundle.Read(bundlePath).Entries)
-                    yield return (Path.Combine(baseFunctionsDir, entry.VirtualPath), entry.Source);
+                using var bundle = TranslationSourceReader.Open(bundlePath);
+                foreach (var source in bundle.Sources)
+                    yield return (Path.Combine(baseFunctionsDir, source.VirtualPath), bundle.Read(source));
                 yield break;
             }
         }
-        foreach (var source in ReadFiles(BaseFiles())) yield return source;
+        foreach (var file in ReadFiles(BaseFiles())) yield return file;
     }
 
     IEnumerable<(string File, string Text)> ModSources()
@@ -2473,12 +2502,13 @@ void WriteResolvedDispatchProfile(
         var bundlePath = Path.Combine(Path.GetDirectoryName(modCppDir)!, "translated_sources.bin");
         if (TrackedFs.FileExists(bundlePath))
         {
-            foreach (var entry in TranslationSourceBundle.Read(bundlePath).Entries)
-                yield return (Path.Combine(modCppDir, entry.VirtualPath), entry.Source);
+            using var bundle = TranslationSourceReader.Open(bundlePath);
+            foreach (var source in bundle.Sources)
+                yield return (Path.Combine(modCppDir, source.VirtualPath), bundle.Read(source));
             yield break;
         }
-        foreach (var source in ReadFiles(TrackedFs.EnumerateFiles(modCppDir, "*.cpp", SearchOption.AllDirectories)))
-            yield return source;
+        foreach (var file in ReadFiles(TrackedFs.EnumerateFiles(modCppDir, "*.cpp", SearchOption.AllDirectories)))
+            yield return file;
     }
 
     void ReadTranslated(
@@ -2584,22 +2614,6 @@ void WriteResolvedDispatchProfile(
             false, 0xFFFFC000u, true, Path.GetFullPath(sourceFile)));
     }
 
-    // Generated mod support sources can own native winners too. Keep these in
-    // the same resolved profile as runtime-native registrations so direct-call
-    // traits and immutable indirect dispatch tables cannot bypass them.
-    var modDataPatchesPath = Path.Combine(modCppDir, "mod_data_patches.cpp");
-    if (TrackedFs.FileExists(modDataPatchesPath))
-    {
-        var text = Regex.Replace(TrackedFs.ReadAllText(modDataPatchesPath), @"//[^\r\n]*", string.Empty);
-        foreach (Match match in nativeRegistration.Matches(text))
-        {
-            AddNative(
-                GuestTargetParser.ParseHexAddress(match.Groups["address"].Value),
-                match.Groups["symbol"].Value,
-                modDataPatchesPath);
-        }
-    }
-
     foreach (var registration in runtimeNativeIndex.Value.Registrations
                  .Where(static registration => !registration.IsTranslatedOverride))
     {
@@ -2686,7 +2700,7 @@ void WriteResolvedDispatchProfile(
     Console.WriteLine($"[translator] resolved dispatch profile: {resolved.Length:N0} winning address(es)");
 }
 
-int EmitModCpp(
+IReadOnlyList<string> EmitModCpp(
     string outDir,
     BaseManifest baseManifest,
     OverlayBuildResult overlayBuild,
@@ -2699,14 +2713,15 @@ int EmitModCpp(
     IReadOnlySet<uint> nonReturningCallTargets,
     int maxThreads,
     IReadOnlyDictionary<string, uint> modGqrInvariants,
-    bool modSummaryOverflowClear)
+    bool modSummaryOverflowClear,
+    HashSet<uint> translatedInstructions)
 {
     var modImage = BuildSyntheticModProgramImage(outDir, overlayBuild);
     var inferredAbi = new InferredGuestFunctionAbiProvider(modImage);
     var abiProvider = declaredNativeAbi.Value is { } nativeAbi
         ? new CompositeGuestFunctionAbiProvider(nativeAbi, inferredAbi)
         : new CompositeGuestFunctionAbiProvider(inferredAbi);
-    var modTranslator = new FunctionTranslator(modImage, abiProvider);
+    var modTranslator = new FunctionTranslator(modImage, abiProvider, guardCode: true);
     var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = maxThreads };
     // Each wave drains its whole queue: a wave is a barrier that publishes newly discovered
     // entries, and draining everything makes the output independent of any wave size.
@@ -2810,6 +2825,7 @@ int EmitModCpp(
                 attempt.Work.Address,
                 virtualPath,
                 attempt.Result.CxxCode);
+            translatedInstructions.UnionWith(attempt.Result.Instructions.Select(static instruction => instruction.Address));
             translated++;
             onSuccess?.Invoke(attempt.Result, attempt.Work);
         }
@@ -3082,13 +3098,9 @@ int EmitModCpp(
         Path.Combine(outDir, "translated_sources.bin"),
         bundledModSources.Values);
 
-    foreach (var failure in unresolved)
-    {
-        Console.Error.WriteLine($"[translator]   unresolved: {failure}");
-    }
     Console.WriteLine($"  emitted C++ functions: {translated:N0}");
     Console.WriteLine($"  C++ translation failures: {unresolved.Count:N0}");
-    return unresolved.Count;
+    return unresolved;
 }
 
 static string ModuleFunctionName(uint address)
@@ -3258,7 +3270,8 @@ int RunEmitBaseManifest()
         region,
         loadedProject.Identity.BaseManifestStem,
         loadedProject.Memory.Base,
-        dolFile.Value.MemoryRange.Start,
+        // not the code a mod puts below the program
+        (mod.Value?.Program ?? dolFile.Value).MemoryRange.Start,
         Path.GetFileName(loadedProject.Inputs.Dol.Path),
         Path.GetFileName(relPath),
         outputMetadata);
@@ -3299,39 +3312,31 @@ static void WriteDspPrograms(DolFile dol, IReadOnlyList<RelImage> modules, strin
     Console.WriteLine($"[translator] DSP programs: {count} -> {path}");
 }
 
-int RunGenerateDataInit()
+int RunGenerateDataInit(bool generateDsp = true)
 {
     var loadedProject = RequireProject();
     var output = loadedProject.Output.DataInitializer;
     var dol = dolFile.Value;
-    WriteRuntimeConfig(dol);
+    var symbols = WriteRuntimeConfig(dol);
 
-    // Generate the data section initializer
-    var outputDir = Path.GetDirectoryName(output);
-    if (!string.IsNullOrEmpty(outputDir))
-    {
-        TrackedFs.CreateDirectory(outputDir);
-    }
-    DataSectionGenerator.Generate(
-        dol,
+    var outputDir = Path.GetDirectoryName(output)!;
+    TrackedFs.CreateDirectory(outputDir);
+    GameDataFile.Write(output, new GameDataInputs(
+        loadedProject.Identity.GameId,
+        BootRegisters.Read(dol),
+        mod.Value?.Patched.WithStartup() ?? dol,
         rels.Value,
-        output,
-        loadedProject.Identity.Id);
-    WriteDspPrograms(dol, rels.Value, outputDir ?? ".");
-    
-    // Emit the guest symbol table for crash-report symbolization. The function
-    // map is already the project's authoritative name source; the runtime only
-    // consults this table on the fatal-crash path.
-    var guestSymbolOutput = Path.Combine(string.IsNullOrEmpty(outputDir) ? "." : outputDir, "guest_symbol_table.cpp");
-    var guestSymbolCount = EmitGuestSymbolTable(functionMap, guestSymbolOutput);
+        symbols,
+        functionMap,
+        ReadDisabledNatives(Path.Combine(outputDir, "disabled_natives.txt"))));
+    if (generateDsp) WriteDspPrograms(dol, rels.Value, outputDir);
 
     // Calculate total size
     var dolDataSize = dol.Sections.Where(s => s.HasData).Sum(s => s.Size);
     var relDataSize = rels.Value.Sum(rel => rel.Data.Length);
     var totalSize = dolDataSize + relDataSize;
 
-    Console.WriteLine($"[translator] Generated data section initializer: {output}");
-    Console.WriteLine($"[translator] Guest symbol table: {guestSymbolCount:N0} named entries -> {guestSymbolOutput}");
+    Console.WriteLine($"[translator] Generated game data: {output}");
     Console.WriteLine($"[translator] DOL sections: {dolDataSize:N0} bytes");
     Console.WriteLine($"[translator] REL data: {relDataSize:N0} bytes");
     Console.WriteLine($"[translator] Total embedded: {totalSize:N0} bytes ({totalSize / 1024.0 / 1024.0:F2} MB)");
@@ -3339,75 +3344,6 @@ int RunGenerateDataInit()
     return 0;
 }
 
-// Writes generated/guest_symbol_table.cpp: sorted guest addresses paired with function-map names,
-// skipping unnamed rows. Reuses the map already loaded at startup rather than re-parsing the file;
-// the hand-rolled loop this replaced split on spaces only and silently lost tab-separated entries.
-int EmitGuestSymbolTable(FunctionMap? map, string outputPath)
-{
-    var entries = new SortedDictionary<uint, string>();
-    if (map is not null)
-    {
-        foreach (var address in map.Addresses)
-        {
-            if (map.NameOf(address) is { } name)
-            {
-                entries[address] = name;
-            }
-        }
-    }
-
-    var sb = new StringBuilder(entries.Count * 48 + 1024);
-    sb.Append("// Auto-generated by generate-data-init from the project's function map.\n");
-    sb.Append("// Guest address -> symbol name table, consumed by the crash reporter.\n");
-    sb.Append("#include <cstdint>\n\n");
-    sb.Append("extern \"C\" {\n\n");
-    // The extern declarations force external linkage: namespace-scope const
-    // objects are internal-linkage by default in C++, even inside extern "C".
-    sb.Append("extern const uint32_t kGuestMapSymbolCount;\n");
-    sb.Append("extern const uint32_t kGuestMapSymbolAddresses[];\n");
-    sb.Append("extern const char* const kGuestMapSymbolNames[];\n\n");
-    sb.Append("const uint32_t kGuestMapSymbolCount = ")
-      .Append(entries.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))
-      .Append("u;\n\n");
-    sb.Append("const uint32_t kGuestMapSymbolAddresses[] = {\n");
-    if (entries.Count == 0)
-    {
-        sb.Append("    0u,\n");
-    }
-    foreach (var entry in entries)
-    {
-        sb.Append("    0x").Append(entry.Key.ToString("X8", System.Globalization.CultureInfo.InvariantCulture)).Append("u,\n");
-    }
-    sb.Append("};\n\n");
-    sb.Append("const char* const kGuestMapSymbolNames[] = {\n");
-    if (entries.Count == 0)
-    {
-        sb.Append("    \"\",\n");
-    }
-    foreach (var entry in entries)
-    {
-        sb.Append("    \"");
-        foreach (var ch in entry.Value)
-        {
-            if (ch == '\\' || ch == '"')
-            {
-                sb.Append('\\').Append(ch);
-            }
-            else if (ch < 0x20 || ch > 0x7E)
-            {
-                sb.Append('?');
-            }
-            else
-            {
-                sb.Append(ch);
-            }
-        }
-        sb.Append("\",\n");
-    }
-    sb.Append("};\n\n} // extern \"C\"\n");
-    FileOutput.WriteTextIfChanged(outputPath, sb.ToString());
-    return entries.Count;
-}
 
 static uint GetFunctionInstructionEnd(FunctionDiscoveryResult result)
 {
@@ -3860,7 +3796,7 @@ IEnumerable<uint> DiscoverCallbackTargetsCore(
 // whose address only exists at run time can't be seen here, the runtime stops and names those.
 int ReportHardware(
     IReadOnlyDictionary<uint, IrFunction> functions, IReadOnlyDictionary<uint, GuestAbiContract> contracts,
-    uint entryPoint, string path)
+    uint entryPoint, string path, int maxThreads)
 {
     var index = runtimeNativeIndex.Value;
     var natives = index.Registrations
@@ -3870,7 +3806,7 @@ int ReportHardware(
     var named = index.GuestNames.SelectMany(name => functionMap?.AddressesOf(name) ?? []);
     var pointers = CollectDataSectionFunctionPointerTargets().Concat(rels.Value.SelectMany(static rel => rel.EntryPoints))
         .Concat(named).Order();
-    var findings = HardwareReach.Find(functions, contracts, entryPoint, pointers, natives.Contains, StartsFunction);
+    var findings = HardwareReach.Find(functions, contracts, entryPoint, pointers, natives.Contains, StartsFunction, maxThreads);
 
     // a word can look like a code address by chance. linkers pad between functions with zeros or nops
     bool StartsFunction(uint address)
@@ -4077,6 +4013,8 @@ static string[] KnownCommands() => new[]
 {
     "info",
     "new-game",
+    "mod-options",
+    "resolve-mod",
     "translate",
     "generate-data-init",
     "generate-dsp",
@@ -4113,11 +4051,33 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
     }),
     "translate" => (null, new CommandOption[]
     {
+        new("--guard-code"),
         new("--threads", "N"),
-        new("--shards", "N")
+        new("--shards", "N"),
+        new("--bounded-ir"),
+        new("--mod", "pack.json"),
+        new("--payload", "payload.bin"),
+        new("--program", "name")
+    }),
+    "mod-options" => (null, new CommandOption[]
+    {
+        new("--disc", "extracted disc folder", Required: true),
+        new("--pack", "mod folder", Required: true),
+        new("--options", "choices.json")
+    }),
+    "resolve-mod" => (null, new CommandOption[]
+    {
+        new("--disc", "extracted disc folder", Required: true),
+        new("--pack", "mod folder", Required: true),
+        new("--out", "pack.json", Required: true),
+        new("--options", "choices.json"),
+        new("--name", "text"),
+        new("--product", PackDescription.RetroRewind),
+        new("--previous", "pack.json")
     }),
     "translate-recursive" => ("[<start_addr>]", new CommandOption[]
     {
+        new("--guard-code"),
         new("--outdir", "path"),
         new("--output-metadata", "path"),
         new("--production-source-bundle", "path"),
@@ -4175,7 +4135,7 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
         new("--out", "generated/build_shards"),
         new("--provenance-file", "path")
     }),
-    "new-game" => ("<extracted disc folder>", new CommandOption[] { new("--name", "<folder name>"), new("--refresh") }),
+    "new-game" => ("<extracted disc folder>", new CommandOption[] { new("--name", "<folder name>"), new("--refresh"), new("--mod", "pack.json") }),
     "make-signatures" or "list-translation-inputs" or "project-info" => (null, new CommandOption[]
     {
         new("--project", "path/to/recomp.yml", Required: true)
@@ -4279,7 +4239,7 @@ ProgramImage LoadImage()
 }
 
 // everything the runtime has to know about this game, next to each other in generated/.
-void WriteRuntimeConfig(DolFile dol)
+GuestSymbolBindings WriteRuntimeConfig(DolFile dol)
 {
     var loadedProject = RequireProject();
     var configPath = loadedProject.Output.RuntimeConfig;
@@ -4290,18 +4250,23 @@ void WriteRuntimeConfig(DolFile dol)
         $"r13 0x{registers.SdaBase:X8}, r2 0x{registers.Sda2Base:X8}");
 
     var generated = Path.GetDirectoryName(configPath)!;
-    var missing = RuntimeConfigGenerator.WriteGuestSymbols(
+    var symbols = RuntimeConfigGenerator.WriteGuestSymbols(
         Path.Combine(generated, "guest_symbols.inc"), runtimeNativeIndex.Value, functionMap);
     RuntimeConfigGenerator.WriteTranslatedGuestSymbols(
         Path.Combine(generated, "guest_symbols_translated.inc"), runtimeNativeIndex.Value, functionMap);
-    if (missing.Count > 0)
-        Console.WriteLine($"[translator] Unbound runtime symbols ({missing.Count}): {string.Join(", ", missing)}");
+    var missing = symbols.Missing.Select(static symbol => symbol.Name).ToArray();
+    if (missing.Length > 0)
+        Console.WriteLine($"[translator] Unbound runtime symbols ({missing.Length}): {string.Join(", ", missing)}");
+    return symbols;
 }
 
-DolFile LoadDol()
-{
-    return DolFile.Load(RequireProject().Inputs.Dol.Path);
-}
+// the natives a resolved pack took out of play, one address per line.
+static IReadOnlyCollection<uint> ReadDisabledNatives(string path) => !TrackedFs.FileExists(path)
+    ? []
+    : TrackedFs.ReadLines(path).Where(static line => line.Length != 0).Select(ParseAddress).ToArray();
+
+DolFile LoadDol() => mod.Value?.Patched.Dol ?? DolFile.Load(RequireProject().Inputs.Dol.Path);
+
 
 IReadOnlyList<RelImage> LoadRels()
 {

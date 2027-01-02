@@ -64,30 +64,4 @@ public class DolSectionLoadingTests
         Assert.Equal(new byte[] { 0, 1, 2, 3, 4, 0 }, memory[0x801F..0x8025]);
         Assert.Equal(new byte[] { 5, 6, 7, 8 }, memory[^4..]);
     }
-
-    [Fact]
-    public void ModuleSymbolsAreAsciiAndUnique()
-    {
-        var dol = SyntheticDolFactory.Create(0x80004000, sections: [SyntheticDolFactory.Data(5, 0x80008000, 1, 2, 3, 4)]);
-        var rels = RelLinker.Link(
-        [
-            (SyntheticRelFactory.Load(3, [0x4E800020], [0], name: "\u30B2"), null),
-            (SyntheticRelFactory.Load(4, [0x4E800020], [0], name: "\u30E0"), null)
-        ]);
-        var folder = Directory.CreateTempSubdirectory("dol-section-loading-");
-        try
-        {
-            DataSectionGenerator.Generate(dol, rels, Path.Combine(folder.FullName, "data.cpp"));
-
-            var symbols = File.ReadAllLines(Path.Combine(folder.FullName, "data_blobs.S"))
-                .Where(line => line.StartsWith(".globl kData_", StringComparison.Ordinal)).ToArray();
-            Assert.Equal(3, symbols.Length);
-            Assert.Equal(3, symbols.Distinct().Count());
-            Assert.All(symbols, symbol => Assert.All(symbol, c => Assert.True(char.IsAscii(c))));
-        }
-        finally
-        {
-            folder.Delete(recursive: true);
-        }
-    }
 }

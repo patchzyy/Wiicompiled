@@ -4,6 +4,7 @@ using System.Reflection;
 using Translator.Core.Disassembly;
 using Translator.Core.Ir;
 using Translator.Core.Lifting;
+using Translator.Core.Translation;
 using Xunit;
 
 namespace Translator.Tests;
@@ -20,6 +21,53 @@ public class PpcLifterHelperCoverageTests
     }
 
     private static PpcRegisterOperand Gpr(int index) => new($"r{index}", index);
+
+    [Theory]
+    [InlineData("icbi", 982)]
+    [InlineData("dcbi", 470)]
+    [InlineData("dcbf", 86)]
+    [InlineData("dcbst", 54)]
+    public void CacheOperationsCheckEffectiveAddressOnlyWithPack(string mnemonic, int xo)
+    {
+        foreach (var form in new[] { mnemonic, $"xo_{xo}" })
+        foreach (var ra in new[] { 0, 13 })
+        {
+            var word = (uint)(31 << 26 | ra << 16 | 7 << 11 | xo << 1);
+            var instruction = PpcInstruction.Synthetic(0x80004000, word, form, []);
+            var plain = Assert.Single(new PpcLifter().Lift([instruction])).Ir;
+            Assert.IsType<IrComment>(Assert.Single(plain));
+            var guarded = Assert.Single(new PpcLifter { GuardCode = true }.Lift([instruction])).Ir;
+            var call = Assert.IsType<IrCall>(guarded[^1]);
+            Assert.Equal("PpcValidateCacheLine", call.Target);
+            var argument = Assert.Single(call.Arguments);
+            if (ra == 0)
+            {
+                Assert.Single(guarded);
+                Assert.Equal("r7", argument.RegisterName);
+            }
+            else
+            {
+                var add = Assert.IsType<IrBinary>(guarded[0]);
+                Assert.Equal("r13", add.Left.RegisterName);
+                Assert.Equal("r7", add.Right.RegisterName);
+                Assert.Equal("add", add.Op);
+                Assert.Equal(add.Destination, argument.RegisterName);
+            }
+        }
+    }
+
+    [Fact]
+    public void CacheLoopsTranslateWithPack()
+    {
+        // li r0,4096; li r3,0; mtctr r0; loop: dcbf r3,r31; sync; icbi r3,r31; isync; addi r3,r3,32; bdnz loop; blr
+        uint[] words = [0x38001000, 0x38600000, 0x7C0903A6, 0x7C03F8AC, 0x7C0004AC, 0x7C03FFAC, 0x4C00012C,
+            0x38630020, 0x4200FFEC, 0x4E800020];
+        const uint start = 0x80004000;
+        var image = TranslatorCppTestHarness.CreateImage(
+            words.Select((word, index) => (start + (uint)index * 4, word)).ToArray());
+        var source = new FunctionTranslator(image, guardCode: true).Translate(start).CxxCode;
+        Assert.Equal(2, source.Split("PpcValidateCacheLine(").Length - 1);
+    }
 
     [Fact]
     public void HelperMethods_ReadParseAndNormalizeRegisters()

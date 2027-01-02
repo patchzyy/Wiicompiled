@@ -37,8 +37,19 @@ AT(BulkTranslatedFunctionRecord, moduleId, 40);
 AT(BulkTranslatedFunctionRecord, mustRemainDynamicallyDispatchable, 48);
 AT(BulkTranslatedFunctionRecord, body, 56);
 static_assert(sizeof(BulkTranslatedFunctionRecord) == 64);
+// and the address space its loads and stores are written for
+static_assert(GuestFlat::kFixedFlatGuestBase == 1ull << 44);
+#ifndef MKW_GUEST_FLAT_FIXED_PAGE_SIZE
+#error "fastgen checks pages of a fixed size"
+#endif
+static_assert(MemoryInline::kFlatMmioReadsTrap && MemoryInline::kWritableSubPageSize == 4096);
+#ifdef _WIN32
+static_assert(GuestFlat::kFlatFoldsDisplacement);
+#else
+static_assert(!GuestFlat::kFlatFoldsDisplacement);
+#endif
 extern "C" void fg_enter(CpuContext *c, MkwTranslatedBodyEntry b) {
-    MkwEnterTranslatedBody(c, b);
+    b(c);
 }
 #define S(x)                                                                                                           \
     PpcLoadedSingle {                                                                                                  \
@@ -137,6 +148,19 @@ FG void fgc_w32(uint32_t a, uint32_t v) {
 FG void fgc_w64(uint32_t a, uint64_t v) {
     MemoryInline::FlatWriteFloat64(a, PpcBitCastToDoubleInline(v));
 }
+// a range without a pointer. these refuse an address without memory, a flat write would leave that to the fault handler
+FG void fgc_m8(uint32_t a, uint32_t v) {
+    Memory::Write8(a, uint8_t(v));
+}
+FG void fgc_m16(uint32_t a, uint32_t v) {
+    Memory::Write16(a, uint16_t(v));
+}
+FG void fgc_m32(uint32_t a, uint32_t v) {
+    Memory::Write32(a, v);
+}
+FG void fgc_m64(uint32_t a, uint64_t v) {
+    Memory::Write64(a, v);
+}
 FG double fgc_psql(uint32_t a) {
     return PpcLoadPairPsqFloatDInline<0>(a);
 }
@@ -145,36 +169,6 @@ FG void fgc_psqst(uint32_t a, double v) {
 }
 FG void fgc_psqscp(uint32_t a, double v) {
     PpcStorePairPsqFloatStackFromScalarDInline<0>(a, v);
-}
-// generic calls: the target and the call site's cache slot come from the caller
-enum : uintptr_t { kUnresolved = 1, kMissing = 2 };
-static const TranslatedFunctionInfo *FgResolve(uint32_t t, std::atomic<uintptr_t> *s) {
-    const auto *i = TranslatedFunctionRegistry::FindByAddressPtr(t);
-    if (TranslatedFunctionRegistry::IsLookupPublished())
-        s->store(i ? reinterpret_cast<uintptr_t>(i) : uintptr_t(kMissing), std::memory_order_release);
-    return i;
-}
-static inline const TranslatedFunctionInfo *FgInfo(uint32_t t, std::atomic<uintptr_t> *s) {
-    const uintptr_t v = s->load(std::memory_order_acquire);
-    return v > kMissing    ? reinterpret_cast<const TranslatedFunctionInfo *>(v)
-           : v == kMissing ? nullptr
-                           : FgResolve(t, s);
-}
-FG void fgc_direct(CpuContext *c, uint32_t t, std::atomic<uintptr_t> *s) {
-    ApplyRuntimeCallOptions(t, c);
-    if (!TryDispatchResolvedCpuTarget(FgInfo(t, s), c))
-        ReportMissingCpuTarget(t, c);
-}
-static void FgLongjmp(CpuContext *c, uint32_t t, std::atomic<uintptr_t> *s, GuestJumpFrame *f) {
-    const uint32_t buffer = c->gpr[3];
-    const auto *info = FgInfo(t, s);
-    if (!info || !info->rawCpuInvoker)
-        ReportMissingCpuTarget(t, c);
-    info->rawCpuInvoker(c);
-    ResumeGuestJump(c, buffer, f);
-}
-FG void fgc_longjmp(CpuContext *c, uint32_t t, std::atomic<uintptr_t> *s, GuestJumpFrame *f) {
-    FgLongjmp(c, t, s, f);
 }
 // the translated body of a function that calls setjmp, entered again after every jump that lands in it
 FG void fgc_jumprun(CpuContext *c, __attribute__((sysv_abi)) void (*body)(CpuContext *, GuestJumpFrame *)) {

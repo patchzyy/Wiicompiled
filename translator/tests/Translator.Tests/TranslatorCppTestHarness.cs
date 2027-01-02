@@ -23,8 +23,7 @@ internal static class TranslatorCppTestHarness
         string tempRoot,
         IEnumerable<string> generatedFiles,
         string harnessPath,
-        string outputPath,
-        bool includeDataSections = true)
+        string outputPath)
     {
         var supportSource = EnsureSupportSource(tempRoot);
         var runtimeSources = LeanRuntimeSources.Select(path => Path.Combine(repoRoot, path));
@@ -33,56 +32,16 @@ internal static class TranslatorCppTestHarness
         args.Append("-D_CRT_SECURE_NO_WARNINGS ");
         args.Append("-march=x86-64-v3 ");
         args.Append("-fno-fast-math -ffp-contract=off ");
-        if (!RuntimeHeadersDefineRestrictMacro(repoRoot))
-        {
-            // Fallback for the window between an emitter change using MKW_RESTRICT and the runtime
-            // headers defining it. Stops firing once headers catch up, so it can't hide a real regression.
-            args.Append("-DMKW_RESTRICT=__restrict ");
-        }
         args.Append("-Wno-error=unused-but-set-variable ");
         args.Append(string.Join(' ', runtimeSources.Select(Quote))).Append(' ');
         args.Append(Quote(supportSource)).Append(' ');
         args.Append(string.Join(' ', generatedFiles.Select(Quote))).Append(' ');
-
-        if (includeDataSections)
-        {
-            var dataSectionsInit = Path.Combine(repoRoot, "generated", "data_sections_init.cpp");
-            if (File.Exists(dataSectionsInit))
-            {
-                args.Append(Quote(dataSectionsInit)).Append(' ');
-            }
-
-            var dataSectionsBlobs = Path.Combine(repoRoot, "generated", "data_sections_init_blobs.S");
-            if (File.Exists(dataSectionsBlobs))
-            {
-                args.Append(Quote(dataSectionsBlobs)).Append(' ');
-            }
-        }
 
         args.Append(Quote(harnessPath)).Append(' ');
         args.Append($"-I{Quote(Path.Combine(repoRoot, "runtime", "include"))} ");
         args.Append($"-I{Quote(Path.Combine(repoRoot, "generated"))} ");
         args.Append($"-o {Quote(outputPath)}");
         return args.ToString();
-    }
-
-    private static bool RuntimeHeadersDefineRestrictMacro(string repoRoot)
-    {
-        var includeDirectory = Path.Combine(repoRoot, "runtime", "include");
-        if (!Directory.Exists(includeDirectory))
-        {
-            return false;
-        }
-
-        foreach (var header in Directory.EnumerateFiles(includeDirectory, "*.h", SearchOption.AllDirectories))
-        {
-            if (File.ReadAllText(header).Contains("define MKW_RESTRICT", StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     public static ProgramImage CreateImage(params (uint Address, uint Value)[] words)

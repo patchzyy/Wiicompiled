@@ -1,8 +1,6 @@
 # Canonical native (CMake) configure flags, plus the shared helpers (file assertions, checked
-# process spawn, file hashing) both LocalBuild.ps1 and Prepare-NativePrebuilt.ps1 dot-source.
-# They MUST stay byte-identical: the prebuilt package ships static archives linked into objects
-# the user's machine compiles, so any flag divergence is an ABI/ODR hazard, not just a rebuild.
-# The flag fingerprint below is recorded in the package provenance and re-checked before use.
+# process spawn, file hashing) of the scripts that build the SDK and the prebuilt package.
+# None of this ships to players.
 
 Set-StrictMode -Version 3.0
 
@@ -26,8 +24,7 @@ function Get-MkwToolchainPath([string]$ToolchainRoot) {
     <#
     The scrubbed PATH a bundled-toolchain build runs with. The bundled toolchain must be the only
     one visible, or an ambient Visual Studio/MSYS install on PATH could pull in its own headers,
-    libraries, or linker. Shared by LocalBuild.ps1 and Prepare-NativePrebuilt.ps1 since the
-    installed Toolkit and the maintainer portable-tools tree share the same subdirectory layout.
+    libraries, or linker. The root is what Prepare-PortableTools.ps1 makes.
     #>
     if ([string]::IsNullOrWhiteSpace($ToolchainRoot)) { throw 'A toolchain root is required.' }
     $root = [IO.Path]::GetFullPath($ToolchainRoot)
@@ -38,60 +35,6 @@ function Get-MkwToolchainPath([string]$ToolchainRoot) {
         (Join-Path $env:SystemRoot 'System32'),
         $env:SystemRoot
     ) -join ';')
-}
-
-function Get-MkwBuildSafePath([string]$Path, [string]$Kind, [string]$MarkerFile) {
-    <#
-    The Windows native build passes workspace paths through CMake, Ninja response files and
-    clang, which do not all interpret quotes the same way. Keep those paths plain even when the
-    user's install directory contains an apostrophe, ampersand or other punctuation.
-    #>
-    if ([string]::IsNullOrWhiteSpace($Path)) { throw "A $Kind path is required." }
-    $full = [IO.Path]::GetFullPath($Path)
-    # A drive root keeps its separator: "C:" is relative to the current directory on that drive.
-    if ($full -ne [IO.Path]::GetPathRoot($full)) { $full = $full.TrimEnd('\') }
-    if ($full -cmatch '^[A-Za-z0-9 ._\\:-]+$') { return $full }
-
-    Assert-File (Join-Path $full $MarkerFile) "$Kind marker"
-
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($full.ToLowerInvariant()))
-    } finally { $sha.Dispose() }
-    $linkName = "$Kind-" + ((($bytes[0..7]) | ForEach-Object { $_.ToString('x2') }) -join '')
-
-    $failures = @()
-    foreach ($base in @($env:ProgramData, $env:PUBLIC)) {
-        if ([string]::IsNullOrWhiteSpace($base) -or $base -cnotmatch '^[A-Za-z0-9._\\:-]+$') { continue }
-        $link = Join-Path (Join-Path $base 'WiiCompiled') $linkName
-        try {
-            [IO.Directory]::CreateDirectory((Split-Path -Parent $link)) | Out-Null
-            $junction = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
-            if ($null -eq $junction) {
-                # Windows PowerShell expands -Target as a wildcard and consumes backticks.
-                $target = $full
-                if ($PSVersionTable.PSEdition -eq 'Desktop') {
-                    $target = [WildcardPattern]::Escape($full.Replace('`', '``'))
-                }
-                $junction = New-Item -ItemType Junction -Path $link -Target $target -ErrorAction Stop
-            }
-            # A different installation can have the same marker. Never replace an unexpected link.
-            if ($junction.LinkType -ne 'Junction' -or
-                @($junction.Target).Count -ne 1 -or
-                -not [string]::Equals([IO.Path]::GetFullPath(@($junction.Target)[0]),
-                    $full, [StringComparison]::OrdinalIgnoreCase)) {
-                throw "Path is not the expected junction: $link"
-            }
-            Assert-File (Join-Path $link $MarkerFile) "$Kind junction marker"
-            Write-Host "MKWCBUILD: Building the $Kind through $link, because $full contains characters the native build cannot quote reliably"
-            return $link
-        } catch {
-            $failures += "$link ($($_.Exception.Message))"
-        }
-    }
-    throw ("The $Kind path $full cannot be passed safely to the native build, and no junction " +
-        'to it could be created: ' + ($failures -join '; ') + '. Install to a path of plain ' +
-        'letters, digits and spaces, or make a safe junction location available.')
 }
 
 function Get-TranslationProject([string]$Translator, [string]$ProjectFile) {
@@ -146,7 +89,7 @@ function Resolve-ProjectForAssets([string]$Translator, [string]$Workspace, [stri
 }
 
 function Invoke-Checked([string]$FilePath, [string[]]$Arguments, [string]$Description,
-    [string]$LogPrefix = 'MKWCBUILD', [string]$StepId = '', [bool]$WaitForProcessTree = $true,
+    [string]$LogPrefix = 'MKWCBUILD', [bool]$WaitForProcessTree = $true,
     [int]$TimeoutSeconds = 0) {
     <#
     Runs a build tool and turns a non-zero exit code into a described failure. By default,
@@ -154,12 +97,9 @@ function Invoke-Checked([string]$FilePath, [string[]]$Arguments, [string]$Descri
     hand off to an extracted child that PowerShell's call operator would not wait for. Callers that
     need to avoid waiting on unrelated descendants can opt into the call-operator path.
     Start-Process doesn't publish $LASTEXITCODE, so this sets it manually for callers that check it.
-    -StepId emits the machine-readable form the installer's progress bar consumes (BuildStepIds in
-    WiiCompiled.Setup/InstallProgress.cs); the human sentence stays on the same log line.
     -TimeoutSeconds waits on the process itself and kills its tree when time runs out.
     #>
-    if ($StepId) { Write-Host "${LogPrefix}:STEP:${StepId} $Description" }
-    else { Write-Host "${LogPrefix}: $Description" }
+    Write-Host "${LogPrefix}: $Description"
     $quotedArguments = @($Arguments | ForEach-Object {
         if ($_.Contains('"')) { throw "A native build argument contains an unsupported quote: $_" }
         # Backslashes directly before the closing quote would otherwise escape it.
@@ -304,58 +244,6 @@ function Get-MkwAuroraSourceFingerprint([string]$AuroraDirectory) {
     ships those trees separately.
     #>
     return Get-MkwSourceTreeFingerprint $AuroraDirectory @('extern', 'build')
-}
-
-function Resolve-MkwNativePrebuiltDirectory([string]$DependenciesDirectory, [string]$ToolchainBin,
-    [string]$AuroraDirectory, [string]$ThirdPartyDirectory) {
-    <#
-    The shipped precompiled aurora/third-party package, verified against its recorded provenance
-    (exact compiler, exact flags, sources) before use. Anything unexpected falls back to building
-    from source. Shared with Build-Installer.ps1, which runs it against the staged payload under
-    powershell.exe so a package users would reject never ships.
-    #>
-    $package = Join-Path $DependenciesDirectory 'native_prebuilt'
-    $provenancePath = Join-Path $package 'provenance.json'
-    if (-not (Test-Path -LiteralPath $provenancePath -PathType Leaf)) {
-        Write-Host 'MKWCBUILD: No precompiled aurora package was shipped; building it from source'
-        return ''
-    }
-    try {
-        $provenance = Get-Content -LiteralPath $provenancePath -Raw | ConvertFrom-Json
-        if ($provenance.CompilerSha256 -ne (Get-MkwFileSha256 (Join-Path $ToolchainBin 'clang-22.exe'))) {
-            Write-Host 'MKWCBUILD: The precompiled aurora package was built by a different compiler; building it from source'
-            return ''
-        }
-        if ($provenance.FlagFingerprint -ne (Get-MkwNativeFlagFingerprint)) {
-            Write-Host 'MKWCBUILD: The precompiled aurora package was built with different flags; building it from source'
-            return ''
-        }
-        # The archives embed Dawn's headers and link its import library; a different Dawn is an
-        # ABI mismatch that only shows up as a crash inside the GPU backend.
-        $recordedDawn = $provenance.PSObject.Properties['DawnRuntimeSha256']
-        if ($null -eq $recordedDawn -or
-            $recordedDawn.Value -ne (Get-MkwDawnRuntimeSha256 $DependenciesDirectory)) {
-            Write-Host 'MKWCBUILD: The precompiled aurora package was built against a different Dawn; building it from source'
-            return ''
-        }
-        $recordedAurora = $provenance.PSObject.Properties['AuroraSourceFingerprint']
-        if ($null -eq $recordedAurora -or
-            $recordedAurora.Value -ne (Get-MkwAuroraSourceFingerprint $AuroraDirectory)) {
-            Write-Host 'MKWCBUILD: The precompiled aurora package was built from different aurora sources; building it from source'
-            return ''
-        }
-        $recordedThirdParty = $provenance.PSObject.Properties['ThirdPartySourceFingerprint']
-        if ($null -eq $recordedThirdParty -or
-            $recordedThirdParty.Value -ne (Get-MkwThirdPartySourceFingerprint $ThirdPartyDirectory)) {
-            Write-Host 'MKWCBUILD: The precompiled aurora package was built from different vendored third-party sources; building it from source'
-            return ''
-        }
-    } catch {
-        Write-Host "MKWCBUILD: The precompiled aurora package could not be validated ($($_.Exception.Message)); building it from source"
-        return ''
-    }
-    Write-Host 'MKWCBUILD: Using the precompiled aurora and third-party libraries'
-    return $package
 }
 
 function ConvertTo-MkwCMakePath([string]$Path) {

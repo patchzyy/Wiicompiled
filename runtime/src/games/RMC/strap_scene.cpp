@@ -45,10 +45,10 @@ REGISTER_NATIVE_WRAPPER_AS(EGG::ColorFader::calc, EGG_ColorFader_calc_FastBoot);
 // gates have completed. Accepting that check advances on the first eligible
 // frame without depending on a Code.pul function address or guest controller
 // hardware.
-extern "C" uint32_t StrapScene__CheckInput_Skip(uint32_t scenePtr)
+// Retro Rewind has its own version, which this replaces as well.
+extern "C" void StrapScene__CheckInput_Skip(CpuContext* ctx)
 {
-    (void)scenePtr;
     settings_overlay::NotifyStrapInputAccepted();
-    return 1;
+    ctx->gpr[3] = 1;
 }
-PPC_NATIVE_OVERRIDE(StrapScene::CheckInput, StrapScene__CheckInput_Skip, uint32_t, (uint32_t scenePtr), (scenePtr));
+REGISTER_NATIVE_REPLACEMENT_AS(StrapScene::CheckInput, StrapScene__CheckInput_Skip);

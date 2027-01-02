@@ -184,6 +184,8 @@ int main(int argc, char**) {
     TranslatedFunctionRegistry::Finalize();
     const uint32_t missing = GUEST_ADDRESS(Test::Missing);
     Require(!IsGuestSymbolKnown(missing), "the missing symbol has a poison address");
+    Require(!HasRuntimeCallOptions(missing) && HasRuntimeCallOptions(kOptions),
+            "only a known runtime option target can change a call");
     Require(TranslatedFunctionRegistry::FindByAddressPtr(missing) == nullptr,
             "a native missing from the map is not registered");
     for (int pass = 0; pass < 2; ++pass) {

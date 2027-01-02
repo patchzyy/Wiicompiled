@@ -6,8 +6,8 @@
 // before that and starts its own code right after, like Kamek does on a console.
 extern "C" void RunStaticRProlog(CpuContext* ctx) {
     RecompMod::RunMemoryInitializers();
-    GUEST_FUNC(RelProlog)(ctx);
+    GUEST_NEXT(RelProlog)(ctx);
     RecompMod::RunPostRelInitializers();
 }
 
-REGISTER_NATIVE_FUNCTION_AS(RelProlog, RunStaticRProlog);
+REGISTER_NATIVE_WRAPPER_AS(RelProlog, RunStaticRProlog);

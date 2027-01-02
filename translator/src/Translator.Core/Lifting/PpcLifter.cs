@@ -13,6 +13,8 @@ namespace Translator.Core.Lifting;
 /// </summary>
 public sealed partial class PpcLifter
 {
+    public bool GuardCode { get; init; }
+
     public IReadOnlyList<LiftedInstruction> Lift(
         IReadOnlyList<PpcInstruction> instructions,
         bool allowUnsupported = false,
@@ -89,7 +91,7 @@ public sealed partial class PpcLifter
     private static IrBinary MoveXer(string destination, string source) =>
         new(destination, IrValue.Register(source), IrValue.Imm(0xE000FF7Fu), "and");
 
-    private static IReadOnlyList<IrInstruction> LiftInstruction(
+    private IReadOnlyList<IrInstruction> LiftInstruction(
         PpcInstruction ins,
         HashSet<uint> validAddresses,
         IReadOnlySet<uint> lrMatchingBctrReturns,
@@ -651,11 +653,27 @@ public sealed partial class PpcLifter
                     };
                 }
 
-            case "icbi":
-            case "dcbi":
-            case "dcbf":
-                // Cache invalidate/flush - no-op in HLE (no real cache)
-                return new[] { new IrComment($"{mnemonic} @ 0x{ins.Address:X8} (no-op)") };
+            case "icbi" or "xo_982":
+            case "dcbi" or "xo_470":
+            case "dcbf" or "xo_86":
+            case "dcbst" or "xo_54":
+                {
+                    if (!GuardCode)
+                        return new[] { new IrComment($"{mnemonic} @ 0x{ins.Address:X8} (no-op)") };
+
+                    // raw xo forms need not have decoded operands. ra=0 denotes a zero base.
+                    var word = ReadRawInstruction(ins);
+                    var ra = (word >> 16) & 31;
+                    var rb = IrValue.Register($"r{(word >> 11) & 31}");
+                    if (ra == 0)
+                        return [new IrCall(string.Empty, "PpcValidateCacheLine", [rb])];
+
+                    var address = $"addr_{ins.Address:X8}_loc";
+                    return [
+                        new IrBinary(address, IrValue.Register($"r{ra}"), rb, "add"),
+                        new IrCall(string.Empty, "PpcValidateCacheLine", [IrValue.Register(address)])
+                    ];
+                }
 
             case "lfd" when operands.Count == 2:
                 {
@@ -2133,11 +2151,6 @@ public sealed partial class PpcLifter
                     return instructions;
                 }
 
-            case "xo_54": // dcbst
-            case "dcbst":
-                // Data Cache Block Store - no-op in HLE (no real cache)
-                return new[] { new IrComment($"dcbst @ 0x{ins.Address:X8} (no-op)") };
-
             case "xo_138": // adde
                 // adde rD, rA, rB
                 // Opcode 31, XO 138
@@ -2212,10 +2225,6 @@ public sealed partial class PpcLifter
                     
                     return LiftCompare($"cr{crfD}", IrValue.Register($"r{rA}"), IrValue.Register($"r{rB}"), "sub", isUnsigned: false);
                 }
-
-            case "xo_470": // dcbi
-                // Data Cache Block Invalidate - no-op in HLE (no real cache)
-                return new[] { new IrComment($"dcbi @ 0x{ins.Address:X8} (no-op)") };
 
             case "dcbt":
             case "xo_278": // dcbt - Data Cache Block Touch (prefetch hint)
@@ -2475,10 +2484,6 @@ public sealed partial class PpcLifter
             case "mtsr":
                 // Move To Segment Register - no-op in HLE (no real MMU)
                 return new[] { new IrComment($"mtsr @ 0x{ins.Address:X8} (no-op)") };
-
-            case "xo_86": // dcbf
-                // Data Cache Block Flush - no-op in HLE (no real cache)
-                return new[] { new IrComment($"dcbf @ 0x{ins.Address:X8} (no-op)") };
 
             case "opc_17": // sc
                 return new[] { new IrCall(string.Empty, "OSSystemCall", Array.Empty<IrValue>()) };

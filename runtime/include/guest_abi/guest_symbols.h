@@ -37,6 +37,9 @@ struct GuestSymbolCopy {
 };
 std::span<const GuestSymbolCopy> GuestSymbolCopies();
 
+// a pack changed the function at this address, so the translated one has to run instead of ours.
+bool IsNativeDisabled(uint32_t address);
+
 #if defined(MKW_TRANSLATED_CODE)
 
 // left undefined, so a name the generated file does not have is a compile error

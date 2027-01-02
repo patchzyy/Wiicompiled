@@ -6,8 +6,11 @@
 #include <array>
 #include <chrono>
 #include <deque>
+#include <filesystem>
 #include <istream>
+#include <map>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -104,6 +107,60 @@ inline uint32_t BootFileOffset(const BootArea& boot, std::string_view path) {
     if (path == "/sys/apploader.img") return boot.size() / 4;
     if (path == "/sys/main.dol") return BigEndian::Read32(boot.data() + 0x420);
     return 0;
+}
+
+// the parts of a disc that are no files there. anything else in this folder is the player's own.
+inline std::vector<DvdFstContract::RegisteredFile> SystemFiles(const std::filesystem::path& discRoot) {
+    std::vector<DvdFstContract::RegisteredFile> files;
+    for (const std::string name : {"apploader.img", "bi2.bin", "boot.bin", "fst.bin", "main.dol"}) {
+        const auto path = discRoot / "sys" / name;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec)) continue;
+        const auto size = std::filesystem::file_size(path, ec);
+        if (!ec) files.push_back({path, "/sys/" + name, static_cast<uint32_t>(size)});
+    }
+    return files;
+}
+
+// Players in a room have the same files, but one can play from an image and another from a folder
+// or a copy with its files elsewhere. Puts everything where the paths say, for the boot header as
+// well, and leaves out what differs by copy. The room check ignores exactly the same things.
+// The results only carry paths, sizes and offsets.
+inline std::vector<DvdFstContract::RegisteredFile> ArrangeForRoom(
+    const std::vector<DvdFstContract::RegisteredFile>& files, BootArea& boot, uint32_t fstCapacity) {
+    std::map<std::string, DvdFstContract::RegisteredFile> byPath;
+    for (const auto& file : files) {
+        const auto path = DvdFstContract::CanonicalizePath(file.dvdPath);
+        const auto name = path.substr(path.rfind('/') + 1);
+        if (name == ".DS_Store" || name == "Thumbs.db" || name == "desktop.ini") continue;
+        const auto key = DvdFstContract::NormalizeLookupPath(path);
+        if (key == "/sys/boot.bin" || key == "/sys/fst.bin") continue;
+        byPath[key] = {{}, path, file.size};
+    }
+
+    uint64_t next = boot.size();
+    const auto place = [&](const char* path) -> uint32_t {
+        const auto it = byPath.find(path);
+        if (it == byPath.end()) return 0;
+        const auto words = static_cast<uint32_t>(next / 4);
+        it->second.discOffsetWords = words;
+        next = (next + std::max<uint64_t>(it->second.size, 4) + 31) & ~uint64_t{31};
+        return words;
+    };
+    place("/sys/apploader.img");
+    BigEndian::Write32(boot.data() + 0x420, place("/sys/main.dol"));
+    BigEndian::Write32(boot.data() + 0x424, static_cast<uint32_t>(next / 4));
+    std::fill(boot.begin() + 0x428, boot.begin() + kBi2Address, uint8_t{0});
+
+    std::vector<DvdFstContract::RegisteredFile> arranged;
+    arranged.reserve(byPath.size());
+    for (auto& [key, file] : byPath) {
+        // no two of them may share a place, whatever they share on this host
+        file.hostPath = std::to_string(arranged.size());
+        arranged.push_back(std::move(file));
+    }
+    DvdFstContract::AssignSyntheticExtents(arranged, next + fstCapacity);
+    return arranged;
 }
 
 inline std::optional<size_t> FstReadOffset(const BootArea& boot, size_t size,

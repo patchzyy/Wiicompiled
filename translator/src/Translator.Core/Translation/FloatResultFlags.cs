@@ -78,7 +78,7 @@ public static class FloatResultFlags
     {
         // the flags do not survive a guest call
         IrIndirectCall => Fprf.All,
-        IrCall { Target: "memset_zero_32" } => Fprf.None,
+        IrCall { Target: "memset_zero_32" or "PpcValidateCacheLine" } => Fprf.None,
         IrCall call when !call.Target.StartsWith("PPC_", StringComparison.Ordinal) => Fprf.All,
         IrCall { Target: "PPC_Mtfsfi" } move => Field(move.Arguments[0].Constant),
         // fpscr bits 15 through 19 are the five result flags, most significant first

@@ -39,6 +39,28 @@ public class FlatDisplacementCodeGenTests
             types);
     }
 
+    [Theory]
+    [InlineData("r1", "FlatWriteRam64")]
+    [InlineData("r3", "FlatWrite64")]
+    public void WideImmediateKeepsItsUpperWord(string register, string helper)
+    {
+        var code = Emit(
+            new IrStore(new IrAddress(register, -8), IrValue.Imm(0x0123456789ABCDEF), 8),
+            new IrReturn(null));
+        Assert.Contains($"MemoryInline::{helper}D<-8>({register}, static_cast<uint64_t>(81985529216486895));", code);
+    }
+
+    [Theory]
+    [InlineData("r1")]
+    [InlineData("r4")]
+    public void RejectsAnIntegerStoreWithoutAFlatMemoryHelper(string register)
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => Emit(
+            new IrStore(new IrAddress(register, 8), IrValue.Register("r3"), 3),
+            new IrReturn(null)));
+        Assert.Contains("unsupported integer store width 3", error.Message);
+    }
+
     [Fact]
     public void EveryLoadWidthUsesTheDisplacementHelper()
     {

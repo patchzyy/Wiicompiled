@@ -18,10 +18,7 @@ namespace Translator.Core.CodeGen;
 /// </summary>
 public sealed partial class CxxLinearCodeGenerator
 {
-    /// <summary>
-    /// <c>MKW_RESTRICT</c> tells the host compiler guest memory via <c>Memory::</c> cannot alias ctx, so
-    /// resident locals stay in host registers. Restrict isn't part of the type, so forward decls use plain <c>CpuContext* ctx</c>.
-    /// </summary>
+    // keep the fastgen spelling even though helpers can alias the context
     internal const string CpuContextDefinitionParameter = "CpuContext* MKW_RESTRICT ctx";
 
     /// <summary>
@@ -449,75 +446,15 @@ public sealed partial class CxxLinearCodeGenerator
             _reusableFunctionBodyBuilder = null;
             try
             {
-                body.AppendLine("{");
-                if (guestJumpReturns.Length != 0) AppendGuestJumpEntry(body);
-                foreach (var local in orderedLocals)
-                {
-                    var representation = types.Get(local);
-                    var type = RepresentationFormatter.ToCxx(representation);
-                    var initValue = RepresentationFormatter.DefaultValue(representation);
-                    var valueSuffix = string.IsNullOrWhiteSpace(initValue) ? string.Empty : $" = {initValue}";
-                    // ABI preservation locals stay in the native stack frame on purpose: a
-                    // callee-saved host register would raise pressure in exactly the call-heavy
-                    // paths this targets, and a volatile slot still beats guest address translation + byte swapping.
-                    var qualifier = local.StartsWith("abi_saved_lr_", StringComparison.Ordinal)
-                        ? "volatile "
-                        : string.Empty;
-                    body.AppendLine($"    {qualifier}{type} {local}{valueSuffix};");
-                }
-                foreach (var resolve in guestRangeResolves)
-                {
-                    body.AppendLine($"    uint8_t* {resolve.Destination} = nullptr;");
-                }
-                for (var fpr = 0; fpr < 32; fpr++)
-                {
-                    if ((nativeSingles & (1u << fpr)) != 0)
-                        body.AppendLine($"    float {SingleName(fpr)}{{}};");
-                    if ((nativePairs & (1u << fpr)) != 0)
-                        body.AppendLine($"    PpcPairVec {PairName(fpr)}{{}};");
-                    if ((savedPs1 & (1u << fpr)) != 0)
-                        body.AppendLine($"    {((extendedPs1 & (1u << fpr)) != 0 ? "PpcExtendedPs1" : "float")} {Ps1Name(fpr)}{{}};");
-                }
-                foreach (var guard in gqrEntryGuards)
-                {
-                    body.AppendLine($"    const bool {GqrEntryGuardName(guard.Index, guard.Value)} = ctx->gqr[{guard.Index}u] == 0x{guard.Value:X8}u;");
-                }
-                foreach (var run in gpuFifoBurstPlan.Runs)
-                {
-                    body.AppendLine(run.IsCommand
-                        ? $"    uint32_t {run.BufferName}[3];"
-                        : $"    uint8_t {run.BufferName}[{run.TotalBytes}];");
-                }
-                if (orderedLocals.Length > 0 || guestRangeResolves.Length > 0 ||
-                    gqrEntryGuards.Count > 0 || gpuFifoBurstPlan.Runs.Count > 0)
-                {
-                    body.AppendLine();
-                }
-                if (residency is not null)
-                {
-                    var beforeEntryLoads = body.Length;
-                    residency.AppendEntryLoads(body);
-                    if (body.Length != beforeEntryLoads)
-                    {
-                        body.AppendLine();
-                    }
-                }
-                EmitHoistedGqrPrologue(body, hoistedGqrIndices);
-
-                if (guestJumpReturns.Length != 0) AppendGuestJumpDispatch(body, guestJumpReturns);
-                body.AppendLine($"    goto {labelNames[func.EntryLabel]};");
-                body.AppendLine();
+                EmitBodyDeclarations(body, types, guestJumpReturns.Length != 0, orderedLocals, guestRangeResolves,
+                    nativeSingles, nativePairs, savedPs1, extendedPs1, gqrEntryGuards, gpuFifoBurstPlan);
+                EmitBodyEntry(body, residency, hoistedGqrIndices, guestJumpReturns, entryPoint, labelNames[func.EntryLabel]);
 
                 for (var blockIndex = 0; blockIndex < func.Blocks.Count; ++blockIndex)
                 {
                     var block = func.Blocks[blockIndex];
                     var localConstants = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
-                    var label = labelNames[block.Label];
-                    RecordEmittedLocalLabel(label);
-                    _activeResidency?.BeginBlock(block.Label);
-                    _nativeFprs?.BeginBlock(blockIndex);
-                    body.AppendLine($"{label}:");
-                    body.AppendLine("{");
+                    BeginBodyBlock(body, labelNames[block.Label], block.Label, blockIndex);
                     if (!resumableBody && !emitStateFreeLeafVariant && linkedAddressRemap is null)
                     {
                         EmitByteCopyPrefix(func.Blocks, blockIndex, body, types);
@@ -557,18 +494,7 @@ public sealed partial class CxxLinearCodeGenerator
                         if (continuationLabelsByStart is not null &&
                             continuationLabelsByStart.TryGetValue(i, out var continuationLabel))
                         {
-                            // A resume reaches this label from another call site
-                            // in the state the flow gives it, so the fallthrough is
-                            // brought to that same state.
-                            var labelPaired = resumeLabelPairedStates![continuationLabel];
-                            EmitConvertPairedState(body, "    ", localPaired, labelPaired);
-                            localPaired.Clear();
-                            foreach (var reg in labelPaired)
-                            {
-                                localPaired[reg] = true;
-                            }
-                            RecordEmittedLocalLabel(continuationLabel);
-                            body.AppendLine($"{continuationLabel}: ;");
+                            EmitContinuationLabel(body, continuationLabel, localPaired, resumeLabelPairedStates![continuationLabel]);
                         }
 
                         // Advanced for every position, suppressed ones included, so it
@@ -650,14 +576,7 @@ public sealed partial class CxxLinearCodeGenerator
                         }
                         if (linkedAddressRemap is not null)
                             UpdateKnownUIntConstants(block.Instructions[i], localConstants);
-                        if (i == stackFallbackEnd) body.AppendLine("    }");
-                        if (gpuFifoBurstPlan.Completion(block.Label, i) is { } completedBurst)
-                        {
-                            var buffer = completedBurst.BufferName;
-                            body.AppendLine(completedBurst.IsCommand
-                                ? $"    GX_HLE_FIFO_WriteCommand({buffer}[0], {buffer}[1], {buffer}[2]);"
-                                : $"    GX_HLE_FIFO_WriteBurst({buffer}, {completedBurst.TotalBytes}u);");
-                        }
+                        FinishInstructionGroup(body, i == stackFallbackEnd, gpuFifoBurstPlan.Completion(block.Label, i));
                         EmitHoistedGqrReloads(body, "    ", block.Instructions[i], hoistedGqrIndices, gqrCalleeWriteMasks);
                     }
 
@@ -678,14 +597,11 @@ public sealed partial class CxxLinearCodeGenerator
                     {
                         case IrUndefined undef:
                             EmitInstruction(block.Label, -1, undef, body, bufferBaseLength, 1, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, addresses, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase: false, localFallthroughLr: null, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, resumeLabelPairedStates);
-                            AppendExitFlush(body, "    ");
-                            body.AppendLine("    return;");
+                            EmitBodyReturn(body, null);
                             break;
 
                         case IrReturn ret:
-                            EmitUnpackReturn(body, "    ", localPaired);
-                            AppendExitFlush(body, "    ");
-                            body.AppendLine("    return;");
+                            EmitBodyReturn(body, localPaired);
                             break;
 
                         case IrJump jump:
@@ -708,39 +624,21 @@ public sealed partial class CxxLinearCodeGenerator
                             EmitFusedCrEdge(falseEdge, fusedCompare, FusedCrMaterializeEdge.False, types, localPaired);
                             EmitNormalizePairedStateOnEdge(falseEdge, "        ", block.Label, br.FalseLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In, MissingPs1(br.FalseLabel));
                             EmitGotoUnlessFallthrough(falseEdge, "        ", block.Label, br.FalseLabel, nextBlockLabels, labelNames, signature.Name);
-                            body.AppendLine($"    if ({cond}) {{");
-                            EmitFusedCrEdge(body, fusedCompare, FusedCrMaterializeEdge.True, types, localPaired);
+                            EmitBranchStart(body, cond, fusedCompare, types, localPaired);
                             EmitNormalizePairedStateOnEdge(body, "        ", block.Label, br.TrueLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In, MissingPs1(br.TrueLabel));
                             EmitGotoUnlessFallthrough(body, "        ", block.Label, br.TrueLabel, nextBlockLabels, labelNames, signature.Name);
-                            if (falseEdge.Length != 0)
-                            {
-                                body.AppendLine("    } else {");
-                                body.Append(falseEdge);
-                            }
-                            body.AppendLine("    }");
+                            EmitBranchEnd(body, falseEdge);
                             break;
 
                         case IrJumpTable table:
-                            var selectorExpr = IndirectBranchTarget(IrValue.Register(table.Selector), types);
-                            body.AppendLine($"    switch ({selectorExpr}) {{");
+                            var selectorExpr = BeginJumpTable(body, table, types);
                             foreach (var jt in table.Cases)
                             {
                                 var caseLabel = RequireLabel(jt.TargetLabel, labelNames, block.Label, signature.Name);
-                                body.AppendLine($"    case 0x{jt.TargetAddress:X8}u:");
-                                EmitNormalizePairedStateOnEdge(body, "        ", block.Label, jt.TargetLabel, pairedOut, pairedIn, resumableBody ? null : pairedEdgeLiveness.In, MissingPs1(jt.TargetLabel));
-                                body.AppendLine($"        goto {caseLabel};");
-                                body.AppendLine("        break;");
+                                EmitJumpTableCase(body, jt, caseLabel, block.Label, pairedFlow,
+                                    resumableBody ? null : pairedEdgeLiveness.In, MissingPs1(jt.TargetLabel));
                             }
-                            body.AppendLine("    default:");
-                            // Unlisted selectors leave this frame through the
-                            // dispatcher: publish the locals and never write
-                            // them back afterwards.
-                            AppendExitFlush(body, "        ");
-                            // the selector can also land in this function, past the listed cases
-                            EmitUnpackRegisters(body, "        ", AllFloatRegisters, localPaired);
-                            body.AppendLine($"        InvokeIndirectJump({selectorExpr}, ctx);");
-                            body.AppendLine("        return;");
-                            body.AppendLine("    }");
+                            EndJumpTable(body, selectorExpr, localPaired);
                             break;
 
                         default:
@@ -756,34 +654,18 @@ public sealed partial class CxxLinearCodeGenerator
                                 // An indirect jump already published the locals
                                 // and returned; the trailing return below is
                                 // unreachable and must not write them back.
-                                if (term is not IrIndirectJump)
-                                {
-                                    EmitUnpackReturn(body, "    ", localPaired);
-                                    AppendExitFlush(body, "    ");
-                                }
-                                body.AppendLine("    return;");
+                                if (term is IrIndirectJump)
+                                    EmitBodyReturn(body, null, flush: false);
+                                else
+                                    EmitBodyReturn(body, localPaired);
                             }
                             break;
                     }
 
-                    body.AppendLine("}");
-                    body.AppendLine();
+                    EndBodyBlock(body);
                 }
 
-                if (shareLrContinuationDispatch)
-                {
-                    // Every call site has already reloaded the callee's state.
-                    // Keep the complete local target set, but emit it only once.
-                    body.AppendLine("    return;");
-                    body.AppendLine("lr_continuation_dispatch:");
-                    EmitLocalLrContinuationDispatch(body, "    ", labelNames);
-                    body.AppendLine($"    if (TranslatedFunctionRegistry::FindByAddressPtr({LrBranchTarget}) != nullptr) {{");
-                    body.AppendLine($"        InvokeIndirectCpu({LrBranchTarget}, ctx);");
-                    body.AppendLine("    }");
-                    body.AppendLine("    return;");
-                }
-                if (guestJumpReturns.Length != 0) AppendGuestJumpExit(body);
-                body.Append('}');
+                EmitBodyExit(body, shareLrContinuationDispatch, labelNames, guestJumpReturns.Length != 0);
                 // The residency discovery pass only exists for its side effects
                 // on the recorder; materializing its text costs a full copy of
                 // the largest string this translator builds.
@@ -937,9 +819,7 @@ public sealed partial class CxxLinearCodeGenerator
             // the original cached register values and receives GQRs explicitly.
             code = AppendStateFreeLeafVariant(
                 code, implementationName, stateFreeSymbol, entryPoint, exactContract,
-                out var primaryStateFreeFacts,
-                boundaryContextTargets: new HashSet<uint>(),
-                guestAbiContracts: guestAbiContracts);
+                out var primaryStateFreeFacts);
             stateFreeFacts = primaryStateFreeFacts;
         }
         if (emitStateFreeLeafVariant)
@@ -1452,14 +1332,17 @@ public sealed partial class CxxLinearCodeGenerator
             if (fromIsPaired == toIsPaired)
                 continue;
 
-            var regIndex = ParseFloatRegisterIndex(reg);
-            var regExpr = _activeResidency is null
-                ? $"ctx->fpr[{regIndex}].d"
-                : _activeResidency.FprScalar(regIndex, written: true);
-            sb.AppendLine(toIsPaired
-                ? $"{pad}{regExpr} = PPC_PsFromScalarInline({regExpr});"
-                : $"{pad}{regExpr} = PPC_PsToScalarInline({regExpr});");
+            EmitPairedConversion(sb, pad, reg, toIsPaired);
         }
+    }
+
+    private static void EmitPairedConversion(StringBuilder sb, string pad, string reg, bool toPaired)
+    {
+        var index = ParseFloatRegisterIndex(reg);
+        var value = ScalarFprDestination(index);
+        sb.AppendLine(toPaired
+            ? $"{pad}{value} = PPC_PsFromScalarInline({value});"
+            : $"{pad}{value} = PPC_PsToScalarInline({value});");
     }
 
     private static void EmitNormalizePairedStateOnEdge(
@@ -1484,8 +1367,11 @@ public sealed partial class CxxLinearCodeGenerator
         fromSet ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         toSet ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        // a block's input is the intersection of its predecessor outputs. only a resume can add a tag.
+        if (!toSet.IsSubsetOf(fromSet))
+            throw new InvalidOperationException($"inconsistent paired state on edge {fromLabel} -> {toLabel}");
         var candidateRegs = new HashSet<string>(fromSet, StringComparer.OrdinalIgnoreCase);
-        candidateRegs.UnionWith(toSet);
+        candidateRegs.ExceptWith(toSet);
         // Without liveness every mismatch is converted: CFG liveness does not
         // see a resume that reads the register later.
         if (liveIn is not null)
@@ -1501,20 +1387,7 @@ public sealed partial class CxxLinearCodeGenerator
                      .OrderBy(ParseFloatRegisterIndex)
                      .ThenBy(r => r, StringComparer.OrdinalIgnoreCase))
         {
-            var fromPaired = fromSet.Contains(reg);
-            var toPaired = toSet.Contains(reg);
-            if (fromPaired == toPaired)
-                continue;
-
-            var regIndex = ParseFloatRegisterIndex(reg);
-            // A CFG edge is not a call boundary: the resident local is the
-            // authoritative representation that has to be normalized here.
-            var regExpr = _activeResidency is null
-                ? $"ctx->fpr[{regIndex}].d"
-                : _activeResidency.FprScalar(regIndex, written: true);
-            sb.AppendLine(toPaired
-                ? $"{pad}{regExpr} = PPC_PsFromScalarInline({regExpr});"
-                : $"{pad}{regExpr} = PPC_PsToScalarInline({regExpr});");
+            EmitPairedConversion(sb, pad, reg, toPaired: false);
         }
 
         _activeResidency?.EndEdge();

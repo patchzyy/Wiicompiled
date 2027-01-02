@@ -1,23 +1,19 @@
-name: SDK (Linux and macOS)
+name: SDK
 
-# Packages the SDK WiiWizard builds games with, and uses each one to build and start a made-up game.
-# The Windows SDK comes from the files of the installer, so package.yml makes that one.
-# Only runs by hand, or for a release that publishes one of these platforms.
 on:
   workflow_call:
     inputs:
       version:
-        description: Empty for the version in Launcher/Directory.Build.props
         required: false
         type: string
+      installers:
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: sdk-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   package:
@@ -28,16 +24,17 @@ jobs:
         include:
           - rid: linux-x64
             runner: ubuntu-24.04
-          - rid: linux-arm64
-            runner: ubuntu-24.04-arm
-          - rid: osx-arm64
-            runner: macos-15
-          - rid: osx-x64
-            runner: macos-15-intel
+            installer: WiiCompiled-Setup-x86_64.AppImage
+            compiler: Launcher/artifacts/portable-tools/toolchain-x86_64/bin/clang++
+          - rid: win-x64
+            runner: windows-latest
+            installer: WiiCompiled-Setup.exe
+            compiler: Launcher/artifacts/portable-tools/llvm-mingw/bin/x86_64-w64-mingw32-clang++.exe
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       RID: ${{ matrix.rid }}
+      SDK_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -50,12 +47,76 @@ jobs:
             8.0.x
             10.0.405
 
-      # the same as for the AppImage, which builds the same SDL.
-      - name: Install dependencies (Linux)
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Run translator unit tests
+        run: dotnet test translator/tests/Translator.Tests -c Debug
+
+      - name: Collect coverage from the exported corpus alone
+        env:
+          WIICOMPILED_FASTGEN_CORPUS: ${{ runner.temp }}/corpus/generated
+        run: >-
+          dotnet test translator/tests/Translator.Tests -c Debug --no-build
+          --filter "FullyQualifiedName=Translator.Tests.FastgenCoverageTests.SyntheticBroadwayProgramsReachTheShardWriter"
+          --collect:"XPlat Code Coverage" --logger "trx;LogFileName=fastgen.trx"
+          --results-directory "${{ runner.temp }}/corpus-coverage"
+
+      - name: Export the register pressure programs
+        env:
+          WIICOMPILED_FASTGEN_PRESSURE: ${{ runner.temp }}/pressure/generated
+        run: >-
+          dotnet test translator/tests/Translator.Tests -c Debug --no-build
+          --filter "FullyQualifiedName=Translator.Tests.FastgenPressureTests.ExportPressureCorpus"
+
+      - name: Export the extra code generation cases
+        env:
+          WIICOMPILED_FASTGEN_EXTRA: ${{ runner.temp }}/extra/generated
+        run: >-
+          dotnet test translator/tests/Translator.Tests -c Debug --no-build
+          --filter "FullyQualifiedName=Translator.Tests.FastgenExtraTests.ExportExtraCorpus"
+
+      - name: Export the detailed code generation cases
+        env:
+          WIICOMPILED_FASTGEN_DETAIL: ${{ runner.temp }}/detail/generated
+        run: >-
+          dotnet test translator/tests/Translator.Tests -c Debug --no-build
+          --filter "FullyQualifiedName=Translator.Tests.FastgenDetailTests.ExportDetailCorpus"
+
+      - name: Test the coverage checks
+        run: python -B -m unittest discover -s translator/tests -p "test_verify_fastgen_*.py"
+
+      - name: Check all emission sites
+        run: >-
+          python translator/tests/verify_fastgen_coverage.py "${{ runner.temp }}/corpus-coverage"
+          --corpus "${{ runner.temp }}/corpus/generated"
+
+      - name: Check helper calls in the exported shards
+        run: python translator/tests/verify_fastgen_helpers.py "${{ runner.temp }}/corpus/generated"
+
+      - name: Test the exam checks
+        shell: pwsh
+        run: |
+          foreach ($suite in 'tests/exam','tests/exam/functions','tests/exam/replay','tests/exam/counted','tests/exam/accuracy') {
+            python -B -m unittest discover -s $suite
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+      - name: Test the builder
+        run: dotnet test builder/WiiCompiled.Builder.Tests -c Release
+
+      - name: Test SDK packaging
+        run: python -m unittest discover -s Launcher -p test_sdk_package.py
+
+      - name: Test installer product handling
+        run: dotnet test Launcher/WiiCompiled.Setup.Products.Tests -c Release
+
+      - name: Install native dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libstdc++-13-dev git make \
+          sudo apt-get install -y build-essential libstdc++-13-dev zlib1g-dev git make libfuse2t64 \
             pkg-config cmake ninja-build gnome-desktop-testing libasound2-dev libpulse-dev \
             libaudio-dev libfribidi-dev libjack-dev libsndio-dev libx11-dev libxext-dev \
             libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
@@ -63,36 +124,121 @@ jobs:
             libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libudev-dev libthai-dev libusb-1.0-0-dev \
             libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
 
-      - name: Install a newer bash (macOS)
-        if: runner.os == 'macOS'
+      - name: Package the Windows SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          brew install bash
-          brew --prefix bash | sed 's@$@/bin@' >> "$GITHUB_PATH"
+          ./Launcher/Prepare-PortableTools.ps1
+          ./Launcher/Prepare-Dependencies.ps1
+          ./Launcher/Package-Sdk.ps1 -Version $env:SDK_VERSION -Parallel 4
 
-      - name: Package the SDK
-        shell: bash
+      - name: Package the Linux SDK
+        if: runner.os == 'Linux'
+        run: bash Launcher/package-sdk.sh "$RID" ${SDK_VERSION:+--version "$SDK_VERSION"} --parallel 4
+
+      - name: Test the code generator
+        shell: pwsh
         env:
-          SDK_VERSION: ${{ inputs.version }}
-        run: bash Launcher/package-sdk.sh "$RID" ${SDK_VERSION:+--version "$SDK_VERSION"}
+          WIICOMPILED_FASTGEN_CORPUS: ${{ runner.temp }}/corpus/generated
+        run: |
+          $build = "Launcher/artifacts/sdk-build/$env:RID/v2"
+          $tests = 'fastgen_object_tests','fastgen_driver_tests','fastgen_x64_tests','fastgen_calls_tests','fastgen_reader_tests'
+          $cmake = if ($IsWindows) { 'Launcher/artifacts/portable-tools/CMake/bin/cmake.exe' } else { 'Launcher/artifacts/portable-tools/toolchain-x86_64/bin/cmake' }
+          & $cmake --build $build --parallel 4 --target fastgen_tests fastgen_link_tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($test in $tests) {
+            & "$build/fastgen/$test"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $cxx = (Resolve-Path "${{ matrix.compiler }}").Path
+          foreach ($cpu in 'v2','v3') {
+            & $cxx -std=c++20 "-march=x86-64-$cpu" -Iruntime/include "-I$env:RUNNER_TEMP/corpus" -c "$env:WIICOMPILED_FASTGEN_CORPUS/empty_dsp/dsp_programs.cpp" -o "$env:RUNNER_TEMP/empty-dsp-$cpu.o"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
 
-      # a clean container shows that the SDK brings its own compiler, headers and libraries.
-      - name: Test the SDK (Linux)
+      - name: Record the candidate
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path candidate | Out-Null
+          $zip = "candidate/WiiCompiled-SDK-$env:RID.zip"
+          Move-Item -LiteralPath "Launcher/dist/WiiCompiled-SDK-$env:RID.zip" -Destination $zip
+          "TESTED_SHA256=$((Get-FileHash $zip -Algorithm SHA256).Hash)" >> $env:GITHUB_ENV
+
+      - name: Check a version-only rebuild in a separate staging directory
+        shell: pwsh
+        run: python Launcher/test_sdk_versions.py "candidate/WiiCompiled-SDK-$env:RID.zip"
+
+      - name: Test the Windows zip without build tools
+        if: runner.os == 'Windows'
+        run: ./Launcher/Test-Sdk.ps1 -SdkPath "candidate/WiiCompiled-SDK-$env:RID.zip" -WorkDirectory "$env:RUNNER_TEMP/sdk-test"
+
+      - name: Test the Linux zip without development packages
         if: runner.os == 'Linux'
         run: |
-          docker run --rm -v "$PWD:/checkout:ro" ubuntu:24.04 bash -c '
-            apt-get update &&
-            apt-get install -y --no-install-recommends unzip libicu74 libssl3t64 &&
-            bash /checkout/Launcher/test-sdk.sh "/checkout/Launcher/dist/WiiCompiled-SDK-$1.zip" /tmp/sdk-test
-          ' test-sdk "$RID"
+          docker run --rm -v "$PWD:/checkout:ro" ubuntu:24.04 bash -ec '
+            apt-get update
+            apt-get install -y --no-install-recommends python3 libicu74 libssl3t64 libstdc++6
+            bash /checkout/Launcher/test-sdk.sh /checkout/candidate/WiiCompiled-SDK-linux-x64.zip /tmp/sdk-test
+          '
 
-      - name: Test the SDK (macOS)
-        if: runner.os == 'macOS'
-        run: /bin/bash Launcher/test-sdk.sh "Launcher/dist/WiiCompiled-SDK-$RID.zip" "$RUNNER_TEMP/sdk-test"
+      - name: Compare base and mod functions and compile call assertions on v2 and v3
+        id: functions
+        shell: pwsh
+        run: |
+          $sdk = "$env:RUNNER_TEMP/exam-sdk"
+          $zip = "candidate/WiiCompiled-SDK-$env:RID.zip"
+          if ($IsWindows) {
+            Expand-Archive -LiteralPath $zip -DestinationPath $sdk
+          } else {
+            unzip -q $zip -d $sdk
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $fastgen = if ($IsWindows) { "$sdk/tools/fastgen.exe" } else { "$sdk/tools/fastgen" }
+          $generated = "$env:RUNNER_TEMP/corpus/generated"
+          $cxx = (Resolve-Path "${{ matrix.compiler }}").Path
+          foreach ($profile in 'base','mod') {
+            python fastgen/tests/driver_integration.py $fastgen "$sdk/lib/v2/helpers.txt" $generated --profile $profile
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          python -B tests/exam/synthetic.py --sdk $sdk --generated $generated --pressure "$env:RUNNER_TEMP/pressure/generated" --extra "$env:RUNNER_TEMP/extra/generated" --detail "$env:RUNNER_TEMP/detail/generated" --cxx $cxx --out "$env:RUNNER_TEMP/functions"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      # only a tested SDK gets here, so a broken one can never be published.
+      # only made-up programs, never a game. the name keeps it out of the candidate, which takes WiiCompiled-*
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.functions.outcome != 'skipped' }}
+        with:
+          name: function-comparison-${{ matrix.rid }}
+          path: ${{ runner.temp }}/functions/evidence
+          if-no-files-found: warn
+
+      - name: Build the installer from the tested zip
+        if: inputs.installers
+        shell: pwsh
+        run: |
+          $sdk = "$env:RUNNER_TEMP/exam-sdk"
+          if ($IsWindows) {
+            ./Launcher/Build-Installer.ps1 -SdkDirectory $sdk -ToolkitReleaseTag "v$env:SDK_VERSION"
+          } else {
+            bash Launcher/build-appimage.sh --sdk-dir $sdk
+          }
+
+      - name: Verify the tested file is unchanged
+        shell: pwsh
+        run: |
+          $zip = "candidate/WiiCompiled-SDK-$env:RID.zip"
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -cne $env:TESTED_SHA256) { throw 'The tested SDK changed.' }
+
       - uses: actions/upload-artifact@v7
         with:
           name: WiiCompiled-SDK-${{ matrix.rid }}
-          path: Launcher/dist/WiiCompiled-SDK-${{ matrix.rid }}.zip
+          path: candidate/WiiCompiled-SDK-${{ matrix.rid }}.zip
+          if-no-files-found: error
+          archive: false
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.installers
+        with:
+          name: WiiCompiled-Setup-${{ matrix.rid }}
+          path: Launcher/dist/${{ matrix.installer }}
           if-no-files-found: error
           archive: false

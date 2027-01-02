@@ -135,7 +135,7 @@ bool Requested() {
 extern "C" void ArgumentParser_Parse(CpuContext* ctx) {
     static bool consumed = false;
     if (!g_course || consumed) {
-        GUEST_FUNC(NdevArgsExtractor::ExtractAllArgs)(ctx);
+        GUEST_NEXT(NdevArgsExtractor::ExtractAllArgs)(ctx);
         return;
     }
     consumed = true;
@@ -155,7 +155,7 @@ extern "C" void ArgumentParser_Parse(CpuContext* ctx) {
     RT_LOGF("boot-race", "booting into 1P VS on course 0x%02X%s\n", *g_course, g_cpuDriven ? " (CPU driven)" : "");
     ctx->gpr[3] = kSectionP1Vs;
 }
-REGISTER_NATIVE_FUNCTION_AS(NdevArgsExtractor::ExtractAllArgs, ArgumentParser_Parse);
+REGISTER_NATIVE_WRAPPER_AS(NdevArgsExtractor::ExtractAllArgs, ArgumentParser_Parse);
 
 // --race-cpu hands the local racer to the CPU driver while it keeps its camera and HUD.
 

@@ -1,3 +1,4 @@
+#include "recomp_mod_loader.h"
 #include "hle_stubs.h"
 
 #include "console_identity.h"
@@ -73,6 +74,7 @@ extern "C" uint32_t SCGetProductCode_HLE()
     }
     std::memcpy(Memory::GetPointer(kProductCodeAddress, size),
                 productCode.c_str(), size);
+    RecompMod::ValidateExecutableRange(kProductCodeAddress, size);
     return kProductCodeAddress;
 }
 

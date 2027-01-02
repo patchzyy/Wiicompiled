@@ -3,7 +3,8 @@
 #include <atomic>
 #include <cstdint>
 
-#define MKW_RESTRICT __restrict
+// helpers also access ctx through the current thread, so it can alias
+#define MKW_RESTRICT
 #if defined(__x86_64__)
 #include <immintrin.h>
 #elif defined(__aarch64__)
@@ -56,10 +57,14 @@ inline constexpr bool MkwStateFreeAbiEnabled(uint32_t) noexcept
 #endif
 #define MKW_PPC_COLD __attribute__((cold))
 
-// Only leaf helpers can preserve vectors. Calls may clear the upper YMM lanes.
+// clang can emit vzeroupper even before a preserve_all leaf returns.
 #if defined(__x86_64__) && defined(__clang__)
 #define MKW_PPC_COLD_PRESERVE MKW_PPC_NO_INLINE MKW_PPC_COLD __attribute__((preserve_most))
+#if defined(__AVX__)
+#define MKW_PPC_COLD_LEAF MKW_PPC_COLD_PRESERVE
+#else
 #define MKW_PPC_COLD_LEAF MKW_PPC_NO_INLINE MKW_PPC_COLD __attribute__((preserve_all))
+#endif
 #else
 #define MKW_PPC_COLD_PRESERVE MKW_PPC_NO_INLINE MKW_PPC_COLD
 #define MKW_PPC_COLD_LEAF MKW_PPC_NO_INLINE MKW_PPC_COLD

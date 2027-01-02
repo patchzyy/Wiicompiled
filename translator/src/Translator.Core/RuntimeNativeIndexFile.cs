@@ -15,7 +15,8 @@ namespace Translator.Core;
 public static class RuntimeNativeIndexFile
 {
     public const string Format = "wiicompiled-runtime-native-index";
-    public const int FormatVersion = 4;
+    public const int FormatVersion = 6;
+    public const string SdkFileName = "sdk-natives.json";
     // Bump whenever the scanner or the ABI/effect analyzers can produce different output for the same sources.
     public const int ExtractorVersion = 4;
     public const string DefaultFileName = "native-index.json";
@@ -101,7 +102,8 @@ public static class RuntimeNativeIndexFile
                     Contract = ToDto(entry.GuestName, entry.Contract)
                 })
                 .ToList(),
-            GuestNames = index.GuestNames.ToList()
+            GuestNames = index.GuestNames.ToList(),
+            TranslatedGuestNames = index.TranslatedGuestNames.ToList()
         };
 
         // Indented output uses the platform newline on net8; pin it so the bytes are identical everywhere.
@@ -196,7 +198,11 @@ public static class RuntimeNativeIndexFile
                         Present(entry.GuestName, "guestName"), FromDto(Present(entry.Contract, "contract")), entry.IsPrecise))
                     .ToArray(),
                 Present(document.GuestNames, "guestNames").Select(static name => Present(name, "guestName")).ToArray(),
-                document.GameFolder);
+                document.GameFolder)
+            {
+                TranslatedGuestNames = Present(document.TranslatedGuestNames, "translatedGuestNames")
+                    .Select(static name => Present(name, "translatedGuestName")).ToArray()
+            };
         }
         catch (FormatException ex)
         {
@@ -235,7 +241,8 @@ public static class RuntimeNativeIndexFile
             ReadsLrBeforeWrite = contract.ReadsLrBeforeWrite,
             MayWriteLr = contract.MayWriteLr,
             BoundaryFlags = (int)contract.BoundaryFlags,
-            HasNativeGprSignature = contract.HasNativeGprSignature
+            HasNativeGprSignature = contract.HasNativeGprSignature,
+            IsCallbackFreeLeaf = contract.IsCallbackFreeLeaf
         };
         // Any unrepresented fields would be lost on load.
         if (!FromDto(dto).Equals(contract))
@@ -253,7 +260,8 @@ public static class RuntimeNativeIndexFile
             dto.ReadsLrBeforeWrite, dto.MayWriteLr,
             (GuestCallBoundaryFlags)dto.BoundaryFlags, Array.Empty<uint>())
         {
-            HasNativeGprSignature = dto.HasNativeGprSignature
+            HasNativeGprSignature = dto.HasNativeGprSignature,
+            IsCallbackFreeLeaf = dto.IsCallbackFreeLeaf
         };
 
     private sealed class IndexDocument
@@ -267,6 +275,7 @@ public static class RuntimeNativeIndexFile
         public required List<AbiDto> VoidStubAbis { get; init; }
         public required List<EffectDto> Effects { get; init; }
         public required List<string> GuestNames { get; init; }
+        public required List<string> TranslatedGuestNames { get; init; }
     }
 
     private sealed class RegistrationDto
@@ -311,5 +320,6 @@ public static class RuntimeNativeIndexFile
         public required bool MayWriteLr { get; init; }
         public required int BoundaryFlags { get; init; }
         public required bool HasNativeGprSignature { get; init; }
+        public required bool IsCallbackFreeLeaf { get; init; }
     }
 }

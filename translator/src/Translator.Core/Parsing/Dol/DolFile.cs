@@ -53,6 +53,9 @@ public sealed class DolFile
         return true;
     }
 
+    /// <summary>This program with other contents. The entry point and the cleared memory stay the same.</summary>
+    public DolFile WithSections(IReadOnlyList<DolSection> sections) => new(sections, EntryPoint, BssAddress, BssSize);
+
     public static DolFile Load(string path)
     {
         using var stream = TrackedFs.OpenRead(path);

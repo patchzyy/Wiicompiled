@@ -15,7 +15,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/GameFolders.cmake")
 
 # text counts with lf line ends, so every platform gets the same value.
 function(mkw_hash_file out_var file)
-    if(file MATCHES "\\.(cpp|h|hpp|inc|c|S|cmake|txt|json|jsonl|yml|cs|csproj|in|rc|pem|md)$")
+    if(file MATCHES "\\.(cpp|h|hpp|inc|c|S|cmake|txt|json|jsonl|yml|cs|csproj|props|targets|resx|in|rc|pem|md|py|def)$")
         file(READ "${file}" _text)
         string(REPLACE "\r\n" "\n" _text "${_text}")
         string(SHA256 _hash "${_text}")

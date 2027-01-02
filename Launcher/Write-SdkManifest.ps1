@@ -1,4 +1,4 @@
-# writes sdk.json from the sdk-info.json inside each SDK zip that will be published.
+# combine the metadata from the tested archives into the download manifest.
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory)][string]$PackageRoot,
@@ -10,6 +10,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ReleaseRules.ps1')
+Assert-ReleaseCommit $Commit
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
 # compares by content, so the key order of the packaging scripts does not matter.
@@ -32,7 +33,7 @@ function Assert-Fields($Object, [string[]]$Names, [string]$Description) {
 
 $hash = '\A[0-9a-fA-F]{64}\z'
 $common = @('schema', 'version', 'commit', 'minWiiWizard', 'guestAbi', 'buildId', 'netplay', 'games')
-$fingerprints = @('compile', 'translator', 'runtime', 'native', 'glue', 'toolchain')
+$fingerprints = @('compile', 'translator', 'runtime', 'native', 'glue')
 $first = $null
 $platforms = [ordered]@{}
 
@@ -41,8 +42,8 @@ foreach ($rid in Get-PublishRids $Rids) {
     $path = Get-ReleaseFile $PackageRoot $file
     $archive = [IO.Compression.ZipFile]::OpenRead($path)
     try {
-        $entry = $archive.GetEntry('sdk-info.json')
-        if (-not $entry) { throw "$file has no sdk-info.json." }
+        $entry = $archive.GetEntry('sdk.json')
+        if (-not $entry) { throw "$file has no sdk.json." }
         $reader = [IO.StreamReader]::new($entry.Open())
         try { $info = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
         [long]$installedSize = ($archive.Entries | Measure-Object Length -Sum).Sum
@@ -50,14 +51,15 @@ foreach ($rid in Get-PublishRids $Rids) {
         $archive.Dispose()
     }
 
-    Assert-Fields $info ($common + 'rid', 'shared') "sdk-info.json in $file"
+    Assert-Fields $info ($common + 'rid', 'shared') "sdk.json in $file"
     Assert-Fields $info.shared $fingerprints "'shared' in $file"
-    if ($info.schema -ne 1) { throw "$file has unknown schema $($info.schema)." }
+    if ($info.schema -ne 2) { throw "$file has unknown schema $($info.schema)." }
     if ($info.version -cne $Version) { throw "$file has version $($info.version), expected $Version." }
+    Assert-ReleaseCommit $info.commit
     if ($info.commit -cne $Commit) { throw "$file was built from $($info.commit), expected $Commit." }
     if ($info.rid -cne $rid) { throw "$file was built for $($info.rid)." }
     foreach ($value in @($info.buildId, $info.netplay) + @($fingerprints | ForEach-Object { $info.shared.$_ })) {
-        if ($value -notmatch $hash) { throw "$file has an invalid hash in sdk-info.json: '$value'" }
+        if ($value -notmatch $hash) { throw "$file has an invalid hash in sdk.json: '$value'" }
     }
 
     if (-not $first) { $first = $info }
@@ -77,7 +79,7 @@ foreach ($rid in Get-PublishRids $Rids) {
 }
 
 $manifest = [ordered]@{
-    schema = 1
+    schema = 2
     version = $Version
     commit = $Commit
     published = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [cultureinfo]::InvariantCulture)

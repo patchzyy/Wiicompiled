@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using Translator.Cli.Configuration;
 using Translator.Core.Loading;
@@ -211,6 +212,8 @@ internal sealed record CliRun(int ExitCode, string Output, string Error)
             WorkingDirectory = workingDirectory,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             ArgumentList = { typeof(TranslationProjectConfig).Assembly.Location }
         };
         foreach (var argument in arguments) startInfo.ArgumentList.Add(argument);

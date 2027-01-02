@@ -38,6 +38,59 @@ function Test-NewerRelease($Release, $Other) {
         ($Release.Base -eq $Other.Base -and $Release.Number -gt $Other.Number)
 }
 
+function Assert-ReleaseCommit($Commit) {
+    if ($Commit -isnot [string] -or $Commit -cnotmatch '\A[0-9a-f]{40}\z') {
+        throw 'A full commit SHA is required.'
+    }
+}
+
+function Invoke-Gh([string[]]$Arguments) {
+    $output = gh @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "gh $($Arguments[0..1] -join ' ') failed with exit code $LASTEXITCODE." }
+    return $output
+}
+
+function Get-ReleaseTagCommit([string]$Tag, [switch]$AllowMissing) {
+    # query the repository gh will publish to, even if a local tag or branch has the same name
+    $path = "repos/{owner}/{repo}/git/matching-refs/tags/$Tag"
+    $refs = Invoke-Gh @('api', $path) | ConvertFrom-Json
+    $exact = @(foreach ($item in $refs) { if ($item.ref -ceq "refs/tags/$Tag") { $item } })
+    if ($exact.Count -eq 0 -and $AllowMissing) { return }
+    if ($exact.Count -ne 1) { throw "Expected one remote tag named $Tag." }
+    $object = $exact[0].object
+    # annotated tags can point to other annotated tags
+    $visited = @{}
+    while ($object.type -ceq 'tag') {
+        Assert-ReleaseCommit $object.sha
+        if ($visited.ContainsKey($object.sha)) { throw "Circular tag reference for $Tag." }
+        $visited[$object.sha] = $true
+        $tagObject = Invoke-Gh @('api', "repos/{owner}/{repo}/git/tags/$($object.sha)") | ConvertFrom-Json
+        $object = $tagObject.object
+    }
+    if ($object.type -cne 'commit') { throw "Tag $Tag does not point to a commit." }
+    Assert-ReleaseCommit $object.sha
+    return $object.sha
+}
+
+function Assert-ReleaseTagCommit([string]$Tag, [string]$Commit, [switch]$AllowMissing) {
+    Assert-ReleaseCommit $Commit
+    $actual = Get-ReleaseTagCommit $Tag -AllowMissing:$AllowMissing
+    if ($actual -and $actual -cne $Commit) {
+        throw "Tag $Tag points to $actual, expected $Commit."
+    }
+}
+
+function Get-CandidatePlan([string]$Version, [string]$Ref, [string]$Commit, [string]$PinnedVersion) {
+    Assert-ReleaseCommit $Commit
+    $tagged = $Ref.StartsWith('refs/tags/', [StringComparison]::Ordinal)
+    $tag = if ($tagged) { $Ref.Substring('refs/tags/'.Length) } elseif ($Version) { "v$Version" } else { '' }
+    $plan = Get-ReleasePlan $tag $PinnedVersion
+    if ($Version -and $Version -cne $plan.Version) { throw "Requested version $Version differs from $tag." }
+    # a branch build can prepare a candidate before the owner creates its tag
+    if ($tag) { Assert-ReleaseTagCommit $tag $Commit -AllowMissing:(!$tagged) }
+    return $plan
+}
+
 # release notes of a stable version start at the last stable one, not at a nightly.
 function Select-PreviousTag([string[]]$Tags, $Release) {
     $Tags | ForEach-Object { Read-ReleaseTag $_ } |
@@ -52,13 +105,13 @@ function Select-OldNightlies([string[]]$Tags, [string]$Current, [int]$Keep = 10)
         Where-Object Tag -cne $Current | Select-Object -ExpandProperty Tag
 }
 
-# the value of SDK_PUBLISH_RIDS. platforms that are left out stay CI artifacts.
+# the platform list in a candidate
 function Get-PublishRids([string]$Value) {
-    $known = @('win-x64', 'linux-x64', 'linux-arm64', 'osx-arm64', 'osx-x64')
+    $known = @('win-x64', 'linux-x64')
     $rids = @($Value -split '[,\s]+' | Where-Object { $_ } | Select-Object -Unique)
     if ($rids.Count -eq 0) { return 'win-x64' }
     foreach ($rid in $rids) {
-        if ($known -cnotcontains $rid) { throw "SDK_PUBLISH_RIDS has an unknown platform: $rid" }
+        if ($known -cnotcontains $rid) { throw "The candidate has an unknown platform: $rid" }
     }
     return $rids
 }

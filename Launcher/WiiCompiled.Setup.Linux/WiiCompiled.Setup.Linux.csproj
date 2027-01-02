@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
@@ -9,13 +9,16 @@
     <RootNamespace>WiiCompiled.Setup.Linux</RootNamespace>
     <Authors>patchzy</Authors>
     <Product>WiiCompiled</Product>
-    <Description>Command-line installer and launcher for WiiCompiled on Linux and macOS</Description>
+    <Description>Command-line installer and launcher for WiiCompiled on Linux</Description>
     <DebugType>embedded</DebugType>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\WiiCompiled.Setup.Common\WiiCompiled.Setup.Common.csproj" />
+    <InternalsVisibleTo Include="WiiCompiled.Setup.Products.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../WiiCompiled.Setup.Products/WiiCompiled.Setup.Products.csproj" />
     <Using Include="WiiCompiled.Setup.Common" />
   </ItemGroup>
 </Project>

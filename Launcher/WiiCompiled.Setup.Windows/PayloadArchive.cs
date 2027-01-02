@@ -5,8 +5,13 @@ using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using WiiCompiled.Builder;
+using WiiCompiled.Setup.Common;
 
 namespace WiiCompiled.Setup.Windows;
+
+/// <summary>The size and hash of one payload file, computed from its extracted bytes.</summary>
+internal sealed record PayloadFileIdentity(long Size, string Sha256);
 
 internal sealed class PayloadArchive : IDisposable
 {
@@ -83,38 +88,6 @@ internal sealed class PayloadArchive : IDisposable
         }
     }
 
-    /// <summary>
-    /// The shipped per-file inventory, or null when this payload has none or it does not describe
-    /// the manifest's toolkit. Without it every install falls back to extracting and re-hashing.
-    /// </summary>
-    public PayloadInventory? TryReadInventory(PayloadManifest manifest, Action<string>? diagnostic = null)
-    {
-        var entry = FindEntry(PayloadInventory.FileName);
-        if (entry is null)
-        {
-            diagnostic?.Invoke("This payload has no file inventory; installed files are re-hashed instead.");
-            return null;
-        }
-        try
-        {
-            using var stream = entry.Open();
-            var inventory = PayloadInventory.Parse(stream);
-            if (!inventory.ToolkitFingerprint.Equals(manifest.ToolkitFingerprint, StringComparison.Ordinal) ||
-                !inventory.ToolkitPackageFingerprint.Equals(manifest.ToolkitPackageFingerprint,
-                    StringComparison.Ordinal))
-            {
-                diagnostic?.Invoke("The payload inventory does not describe this release; it is ignored.");
-                return null;
-            }
-            return inventory;
-        }
-        catch (Exception ex) when (ex is InvalidDataException or JsonException or IOException)
-        {
-            diagnostic?.Invoke("The payload inventory is unreadable and is ignored: " + ex.Message);
-            return null;
-        }
-    }
-
     public PayloadManifest ReadManifest()
     {
         var entry = FindEntry(InstalledLayout.PayloadManifestFileName)
@@ -136,12 +109,6 @@ internal sealed class PayloadArchive : IDisposable
     {
         if (manifest.SchemaVersion != PayloadManifest.CurrentSchemaVersion)
             throw new InvalidDataException($"Unsupported payload schema {manifest.SchemaVersion}.");
-        // The payload identities are the release-computed replacement for hashing the whole
-        // toolkit on the user's machine; a payload without them was packaged incorrectly.
-        if (string.IsNullOrWhiteSpace(manifest.ToolkitFingerprint) ||
-            string.IsNullOrWhiteSpace(manifest.ToolkitPackageFingerprint) ||
-            string.IsNullOrWhiteSpace(manifest.RuntimeAssetsFingerprint))
-            throw new InvalidDataException("The payload manifest is missing its content identities.");
         if (manifest.SupportedReleases is not { Count: > 0 })
             throw new InvalidDataException("The payload manifest names no supported game release.");
         foreach (var release in manifest.SupportedReleases)
@@ -159,13 +126,61 @@ internal sealed class PayloadArchive : IDisposable
     private static bool IsSha256(string value) =>
         value.Length == 64 && value.All(char.IsAsciiHexDigit);
 
-    /// <summary>Extracts nodtool and the runtime DLLs it loads; returns the nodtool path.</summary>
+    /// <summary>Extracts nodtool and the DLLs it may load; returns the nodtool path.</summary>
     public string ExtractDiscTool(string directory)
     {
+        const string tools = InstalledLayout.SdkDirectoryName + "/tools/";
+        foreach (var name in _zip.Entries.Select(entry => NormalizeEntryName(entry.FullName))
+                     .Where(name => name.StartsWith(tools, StringComparison.Ordinal) && name.EndsWith(".dll", StringComparison.Ordinal)))
+            ExtractEntry(name, Path.Combine(directory, Path.GetFileName(name)));
         var tool = Path.Combine(directory, "nodtool.exe");
-        ExtractEntry(InstalledLayout.ToolkitEntryPrefix + "nodtool.exe", tool);
-        ExtractDirectory(InstalledLayout.ToolkitEntryPrefix + "Redist", directory);
+        ExtractEntry(tools + "nodtool.exe", tool);
         return tool;
+    }
+
+    /// <summary>Whether the SDK in this folder has the same description as the one in this payload.</summary>
+    public bool IsSameSdk(string directory)
+    {
+        var installed = Path.Combine(directory, Sdk.FileName);
+        try
+        {
+            return File.Exists(installed) && File.ReadAllBytes(installed).AsSpan().SequenceEqual(ReadEntry(SdkDescriptionEntry));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Checks that the payload's SDK is complete and unchanged; returns its number of files.</summary>
+    public int VerifySdk()
+    {
+        var description = JsonSerializer.Deserialize<SdkDescription>(ReadEntry(SdkDescriptionEntry),
+                              new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+                          ?? throw new InvalidDataException("The payload's SDK description is invalid.");
+        const string prefix = InstalledLayout.SdkDirectoryName + "/";
+        var hashed = HashDirectory(InstalledLayout.SdkDirectoryName);
+        var problems = description.Files
+            .Where(file => !hashed.TryGetValue(prefix + file.Key, out var found) ||
+                           !found.Sha256.Equals(file.Value, StringComparison.OrdinalIgnoreCase))
+            .Select(file => $"{file.Key} is missing or changed")
+            .Concat(hashed.Keys.Where(name => name != SdkDescriptionEntry && !description.Files.ContainsKey(name[prefix.Length..]))
+                .Select(name => $"{name} is not part of the SDK"))
+            .Take(10).ToList();
+        if (problems.Count > 0)
+            throw new InvalidDataException("The payload does not match its SDK description: " + string.Join("; ", problems) + ".");
+        return description.Files.Count;
+    }
+
+    private const string SdkDescriptionEntry = InstalledLayout.SdkDirectoryName + "/" + Sdk.FileName;
+
+    private byte[] ReadEntry(string entryName)
+    {
+        var entry = FindEntry(entryName) ?? throw new InvalidDataException($"Payload entry is missing: {entryName}");
+        using var content = new MemoryStream();
+        using var stream = entry.Open();
+        stream.CopyTo(content);
+        return content.ToArray();
     }
 
     public PayloadFileIdentity ExtractEntry(string entryName, string destination)
@@ -176,22 +191,10 @@ internal sealed class PayloadArchive : IDisposable
         return ExtractHashed(entry, destination);
     }
 
-    /// <summary>Extracts the given inventory units below <paramref name="staging"/> at their payload paths.</summary>
-    public void ExtractUnits(IEnumerable<string> units, string staging, IDictionary<string, PayloadFileIdentity> identities)
-    {
-        foreach (var unit in units)
-        {
-            var destination = Path.Combine(staging, unit.TrimEnd('/').Replace('/', Path.DirectorySeparatorChar));
-            if (unit.EndsWith('/')) ExtractDirectory(unit, destination, identities);
-            else identities[unit] = ExtractEntry(unit, destination);
-        }
-    }
-
     /// <summary>
     /// Extracts every entry under <paramref name="prefix"/>. Each file's SHA-256 and size are computed
     /// from the bytes as they stream out of the archive (never trusting the ZIP CRC) and, when
-    /// <paramref name="identities"/> is given, recorded under the entry's payload path so the caller
-    /// can verify them against the shipped inventory. Large directories are extracted by several
+    /// <paramref name="identities"/> is given, recorded under the entry's payload path. Large directories are extracted by several
     /// workers, each reading through its own handle on the payload: the cost is per file (create,
     /// write, close and the antivirus scan on close), not bandwidth.
     /// </summary>
@@ -344,9 +347,6 @@ internal sealed class PayloadArchive : IDisposable
         }
         return new PayloadFileIdentity(size, Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant());
     }
-
-    internal static void NormalizeExtractedTimestamp(string path) =>
-        File.SetLastWriteTimeUtc(path, NormalizedPayloadTimestampUtc);
 
     private static string NormalizeEntryName(string value) => value.Replace('\\', '/').TrimStart('/');
     private ZipArchiveEntry? FindEntry(string name)

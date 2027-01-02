@@ -8,10 +8,13 @@
 #include "isa/big_endian.h"
 #include "dvd_read.h"
 #include "disc_reader.h"
+#include "pack_files.h"
 #include "hle/dvd_stream_cache.h"
 #include "hle/runtime_parse_helpers.h"
 #include "memory.h"
 #include "netplay_clock.h"
+#include "netplay_config.h"
+#include "netplay_session.h"
 #include "perf_stats.h"
 
 // Defined in hle/gx/gx_objects.cpp. DVD reads are DMA-class writes to guest
@@ -37,6 +40,7 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 #include <vector>
 #include <string>
 #include <map>
+#include <memory>
 #include <unordered_set>
 #include <filesystem>
 #include <iostream>
@@ -89,6 +93,10 @@ struct DVDFileEntry {
     uint32_t discOffsetWords = 0;
     bool isDirectory = false;
     bool discStream = false;
+    uint32_t imageOffsetWords = 0; // where a linked image has it, which a room hides from the game
+    // what a file is put together from. null for a plain host file or original disc file.
+    std::shared_ptr<const std::vector<ModDescription::Part>> parts = nullptr;
+    int32_t original = -1; // the disc file under the parts, in g_originalFiles
 };
 
 struct FstFileEntry {
@@ -99,6 +107,7 @@ struct FstFileEntry {
 
 // Global State
 static std::vector<DVDFileEntry> g_fileEntries;
+static std::vector<DVDFileEntry> g_originalFiles;
 static Dvd::DiscReader g_discReader;
 #ifdef _WIN32
 static DvdReadContract::StreamCache g_streamCache;
@@ -136,7 +145,39 @@ static void CopyToGuestAsDma(uint32_t dest, const uint8_t* data, size_t size) {
         }
         done += chunk;
     }
+    RecompMod::ValidateExecutableRange(dest, size);
     GxNotifyGuestRamDmaWrite(dest, static_cast<uint32_t>(size));
+}
+
+static bool ReadStoredRange(const DVDFileEntry& entry, uint32_t offset, uint32_t length,
+                            std::vector<uint8_t>& bytes, DvdReadContract::HostReadFailure& failure) {
+    return entry.hostPath.empty()
+        ? Dvd::ReadImageRange(g_discReader, entry.imageOffsetWords, entry.size, offset, length, bytes, failure)
+        : DvdReadContract::ReadExact(entry.hostPath, offset, length, bytes, failure);
+}
+
+static bool ReadPatchedRange(const DVDFileEntry& entry, uint32_t offset, uint32_t length,
+                             std::vector<uint8_t>& bytes, DvdReadContract::HostReadFailure& failure) {
+    using From = ModDescription::Part::From;
+    failure = DvdReadContract::HostReadFailure::ShortRead;
+    std::vector<uint8_t> staged(length);
+    const auto read = [&](const ModDescription::Part& part, uint32_t at, uint32_t count, uint8_t* dest) {
+        if (part.from == From::Zero) return true; // staged starts out as zeroes
+        std::vector<uint8_t> piece;
+        const bool ok = part.from == From::Pack
+            ? RuntimeRiivolution::Pack()->Read(part.file, part.offset + at, count, piece, failure)
+            : ReadStoredRange(g_originalFiles[entry.original], part.offset + at, count, piece, failure);
+        if (ok) std::copy(piece.begin(), piece.end(), dest);
+        return ok;
+    };
+    try {
+        if (!ModDescription::ReadParts(*entry.parts, offset, length, staged.data(), read)) return false;
+    } catch (const ChangedPackFile& error) {
+        // every player must get the same bytes, so the room can't go on without them.
+        Netplay::EndSession(error.what());
+    }
+    bytes = std::move(staged);
+    return true;
 }
 
 template <typename Copy>
@@ -152,9 +193,8 @@ static bool ReadHostRange(const DVDFileEntry& entry, uint32_t offset, uint32_t l
     }
 #endif
     std::vector<uint8_t> bytes;
-    const bool ok = entry.hostPath.empty()
-        ? Dvd::ReadImageRange(g_discReader, entry.discOffsetWords, entry.size, offset, length, bytes, failure)
-        : DvdReadContract::ReadExact(entry.hostPath, offset, length, bytes, failure);
+    const bool ok = entry.parts ? ReadPatchedRange(entry, offset, length, bytes, failure)
+                                : ReadStoredRange(entry, offset, length, bytes, failure);
     if (!ok) return false;
     copy(bytes.data());
     return true;
@@ -507,178 +547,71 @@ static void RegisterFileEntry(std::string dvdPath, const fs::path& hostPath, uin
     g_pathToEntry[key] = entryNum;
 }
 
-// True when a disc path already has an entry (vanilla disc or an earlier
-// overlay registration). Uses the same canonicalization as RegisterFileEntry.
-static bool DvdEntryExists(const std::string& dvdPath) {
-    return g_pathToEntry.find(NormalizePath(DvdFstContract::CanonicalizePath(dvdPath))) !=
-           g_pathToEntry.end();
-}
-
-// Walk `root` and hand every entry to `visit`. Uses the error_code iterator forms so an
-// unreadable entry doesn't abort the rest of the overlay. `announceErrors` keeps the
-// disc-index scan noisy and the by-name mapping quiet, matching each caller's old behavior.
-template <typename Visit>
-static void WalkDirectory(const fs::path& root, bool recursive, bool announceErrors, Visit&& visit) {
+// Registers every file below root. An entry that can't be read doesn't stop the others.
+static void ScanDirectory(const fs::path& root, const std::string& virtualPrefix) {
+    const auto warn = [](const fs::path& path, const std::error_code& error) {
+        RT_LOG(RT_TAG_DVD) << "WARNING: cannot index " << HostPathText(path) << ": " << error.message() << std::endl;
+    };
     std::error_code ec;
+    if (!fs::exists(root, ec)) return;
 
-    if (!recursive) {
-        for (const auto& entry : fs::directory_iterator(
-                 root, fs::directory_options::skip_permission_denied, ec)) {
-            if (ec) {
-                break;
-            }
-            visit(entry);
-        }
-        return;
-    }
-
+    std::vector<DvdFstContract::RegisteredFile> files;
     fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
-    if (ec) {
-        if (announceErrors) {
-            RT_LOG(RT_TAG_DVD) << "WARNING: cannot enumerate " << HostPathText(root) << ": "
-                      << ec.message() << std::endl;
-        }
-        return;
-    }
-
-    const fs::recursive_directory_iterator end;
-    while (it != end) {
-        const fs::directory_entry entry = *it;
-
-        it.increment(ec);
-        if (ec) {
-            if (announceErrors) {
-                RT_LOG(RT_TAG_DVD) << "WARNING: stopped enumerating " << HostPathText(root) << ": "
-                          << ec.message() << std::endl;
-                return;
-            }
-            visit(entry);
-            return;
-        }
-
-        visit(entry);
-    }
-}
-
-// Helper: Scan directory and build file index.
-// addNewFiles=false is Riivolution's create="false": only files already on
-// the disc may be replaced, nothing new is added.
-static void ScanDirectory(const fs::path& root, const std::string& virtualPrefix,
-                          bool recursive = true, bool addNewFiles = true) {
-    std::error_code ec;
-    if (!fs::exists(root, ec)) {
-        return;
-    }
-
-    const auto registerEntry = [&](const fs::directory_entry& entry) {
+    for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
         std::error_code entryEc;
-        if (!entry.is_regular_file(entryEc) || entryEc) {
-            return;
-        }
-
-        const std::uintmax_t size = fs::file_size(entry.path(), entryEc);
+        if (!it->is_regular_file(entryEc) || entryEc) continue;
+        const std::uintmax_t size = it->file_size(entryEc);
+        const fs::path relative = entryEc ? fs::path{} : fs::relative(it->path(), root, entryEc);
         if (entryEc) {
-            RT_LOG(RT_TAG_DVD) << "WARNING: skipping " << HostPathText(entry.path()) << ": "
-                      << entryEc.message() << std::endl;
-            return;
+            warn(it->path(), entryEc);
+            continue;
         }
-
-        const fs::path relative = fs::relative(entry.path(), root, entryEc);
-        if (entryEc) {
-            return;
-        }
-
-        std::string prefix = virtualPrefix.empty() ? "/" : virtualPrefix;
-        if (prefix.back() != '/' && prefix.back() != '\\') {
-            prefix += "/";
-        }
-        std::string dvdPath = prefix + HostPathText(relative);
-        if (!addNewFiles && !DvdEntryExists(dvdPath)) {
-            return;
-        }
-        RegisterFileEntry(std::move(dvdPath), entry.path(), static_cast<uint32_t>(size));
-    };
-
-    WalkDirectory(root, recursive, /*announceErrors=*/true, registerEntry);
+        files.push_back({it->path(), virtualPrefix + HostPathText(relative), static_cast<uint32_t>(size)});
+    }
+    if (ec) warn(root, ec);
+    for (const auto& file : DvdFstContract::InPathOrder(std::move(files)))
+        RegisterFileEntry(file.dvdPath, file.hostPath, file.size);
 }
 
-// Riivolution <folder> without a disc path: replace disc files that share a
-// filename with a file in the external folder (Dolphin's
-// FindFilenameNodeInFST behavior, applied across the whole index).
-static void ApplyFolderByNameMapping(const RuntimeRiivolution::Mapping& mapping) {
-    // Snapshot the current index: matches by filename may only target entries
-    // that exist before this mapping, and RegisterFileEntry appends.
-    std::map<std::string, std::vector<std::string>> discPathsByName;
-    const size_t entryCount = g_fileEntries.size();
-    for (size_t i = 0; i < entryCount; ++i) {
-        const std::string& dvdPath = g_fileEntries[i].dvdPath;
-        const size_t lastSlash = dvdPath.rfind('/');
-        std::string name = lastSlash == std::string::npos ? dvdPath : dvdPath.substr(lastSlash + 1);
-        RuntimeHle::LowerInPlace(name);
-        if (!name.empty()) {
-            discPathsByName[name].push_back(dvdPath);
-        }
-    }
-
-    uint32_t replaced = 0;
-    const auto applyEntry = [&](const fs::directory_entry& entry) {
-        std::error_code entryEc;
-        if (!entry.is_regular_file(entryEc) || entryEc) {
-            return;
-        }
-        std::string name = HostPathText(entry.path().filename());
-        RuntimeHle::LowerInPlace(name);
-        const auto matches = discPathsByName.find(name);
-        if (matches == discPathsByName.end()) {
-            return;
-        }
-        const std::uintmax_t size = fs::file_size(entry.path(), entryEc);
-        if (entryEc) {
-            return;
-        }
-        for (const std::string& dvdPath : matches->second) {
-            RegisterFileEntry(dvdPath, entry.path(), static_cast<uint32_t>(size));
-            ++replaced;
-        }
-    };
-
-    WalkDirectory(mapping.hostPath, mapping.recursive, /*announceErrors=*/false, applyEntry);
-
-    RT_LOG(RT_TAG_DVD) << HostPathText(mapping.hostPath) << ": replaced " << replaced
-              << " disc file(s) by filename" << std::endl;
+[[noreturn]] static void FailPack(const std::string& details) {
+    FailDvd("mod_files", "The mod can't be used", details + " Start the game from the launcher, which updates it.");
 }
 
-static void ScanOverlayRoot(const RuntimeRiivolution::Overlay& overlay) {
-    if (!overlay.patches) {
-        // Fallback for mod roots that mirror the disc filesystem directly (not a
-        // Riivolution pack, which wouldn't map anything useful this way).
-        RT_LOG(RT_TAG_DVD) << HostPathText(overlay.root)
-                  << ": no Riivolution XML found, treating the root as a disc-shaped overlay"
-                  << std::endl;
-        ScanDirectory(overlay.root, "/");
-        return;
-    }
-
-    for (const auto& mapping : overlay.patches->mappings) {
-        switch (mapping.kind) {
-        case RuntimeRiivolution::Mapping::Kind::File: {
-            if (!mapping.create && !DvdEntryExists(mapping.discPath)) {
-                break;
-            }
+// Puts the files the mod adds or changes over the disc, as its description lists them.
+static void RegisterPackFiles(const PackFiles& pack) {
+    using From = ModDescription::Part::From;
+    const auto& mod = pack.Mod();
+    for (const auto& file : mod.discFiles) {
+        if (const auto whole = pack.WholeFile(file)) {
+            const auto hostPath = pack.HostPath(*whole);
             std::error_code ec;
-            const std::uintmax_t size = fs::file_size(mapping.hostPath, ec);
-            if (!ec) {
-                RegisterFileEntry(mapping.discPath, mapping.hostPath, static_cast<uint32_t>(size));
+            const auto size = fs::file_size(hostPath, ec);
+            if (ec || size > UINT32_MAX) FailPack("'" + mod.files[*whole].path + "' of " + mod.name + " is missing.");
+            RegisterFileEntry(file.path, hostPath, static_cast<uint32_t>(size));
+            continue;
+        }
+
+        const auto previous = g_pathToEntry.find(NormalizePath(file.path));
+        const bool usesDisc = std::any_of(file.parts.begin(), file.parts.end(),
+                                          [](const auto& part) { return part.from == From::Disc; });
+        int32_t original = -1;
+        if (usesDisc) {
+            if (previous == g_pathToEntry.end()) FailPack(mod.name + " changes '" + file.path + "', which is not on this disc.");
+            const DVDFileEntry& disc = g_fileEntries[previous->second];
+            for (const auto& part : file.parts) {
+                if (part.from == From::Disc && uint64_t{part.offset} + part.size > disc.size)
+                    FailPack(mod.name + " was prepared for another '" + file.path + "'.");
             }
-            break;
+            original = static_cast<int32_t>(g_originalFiles.size());
+            g_originalFiles.push_back(disc);
         }
-        case RuntimeRiivolution::Mapping::Kind::Folder:
-            ScanDirectory(mapping.hostPath, mapping.discPath, mapping.recursive, mapping.create);
-            break;
-        case RuntimeRiivolution::Mapping::Kind::FolderByName:
-            ApplyFolderByNameMapping(mapping);
-            break;
-        }
+
+        // errors name the first pack file
+        const auto first = std::find_if(file.parts.begin(), file.parts.end(),
+                                        [](const auto& part) { return part.from == From::Pack; });
+        RegisterFileEntry(file.path, first == file.parts.end() ? fs::path{} : pack.HostPath(first->file), file.size);
+        g_fileEntries.back().parts = std::make_shared<const std::vector<ModDescription::Part>>(file.parts);
+        g_fileEntries.back().original = original;
     }
 }
 
@@ -703,7 +636,9 @@ static void BuildAndPublishRuntimeFst(size_t vanillaEntryCount) {
     std::vector<DvdFstContract::RegisteredFile> registrations;
     registrations.reserve(g_fileEntries.size());
     for (const DVDFileEntry& entry : g_fileEntries) {
-        registrations.push_back({entry.hostPath, entry.dvdPath, entry.size, entry.discOffsetWords});
+        // files of one host file share a disc range. a patched file is only ever equal to itself.
+        const auto source = entry.parts ? RuntimeConfigFile::PathFromUtf8("patched:" + entry.dvdPath) : entry.hostPath;
+        registrations.push_back({source, entry.dvdPath, entry.size, entry.discOffsetWords});
     }
 
     uint64_t discEndBytes = g_bootHeader.size();
@@ -714,7 +649,9 @@ static void BuildAndPublishRuntimeFst(size_t vanillaEntryCount) {
     DvdFstContract::Image image;
     try {
         // Give runtime-added files synthetic disc ranges so reads can find them.
-        if (const size_t minimal = DvdFstContract::AssignSyntheticExtents(registrations, discEndBytes)) {
+        if (RuntimeConfigFile::NetplayRequested()) {
+            registrations = Dvd::ArrangeForRoom(registrations, g_bootHeader, g_dvdFstReservedSize);
+        } else if (const size_t minimal = DvdFstContract::AssignSyntheticExtents(registrations, discEndBytes)) {
             RT_LOG(RT_TAG_DVD) << "WARNING: " << minimal
                       << " file(s) do not fit the 16 GiB disc offset range whole; they open and "
                          "read normally, but not through absolute disc offsets"
@@ -736,12 +673,18 @@ static void BuildAndPublishRuntimeFst(size_t vanillaEntryCount) {
     std::vector<DVDFileEntry> indexedEntries;
     indexedEntries.reserve(image.entries.size());
     for (const DvdFstContract::IndexedEntry& entry : image.entries) {
-        // Keep overlay files replaceable while the game is running.
+        auto& indexed = indexedEntries.emplace_back(
+            DVDFileEntry{{}, entry.dvdPath, entry.size, entry.discOffsetWords, entry.isDirectory});
+        if (entry.isDirectory) continue;
         const auto key = NormalizePath(entry.dvdPath);
-        const bool discStream = !entry.isDirectory && (key.ends_with(".thp") || key.ends_with(".brstm")) &&
-                                static_cast<size_t>(g_pathToEntry.at(key)) < vanillaEntryCount;
-        indexedEntries.push_back({entry.hostPath, entry.dvdPath, entry.size,
-                                  entry.discOffsetWords, entry.isDirectory, discStream});
+        const auto registered = static_cast<size_t>(g_pathToEntry.at(key));
+        const DVDFileEntry& file = g_fileEntries[registered];
+        indexed.hostPath = file.hostPath;
+        indexed.parts = file.parts;
+        indexed.original = file.original;
+        indexed.imageOffsetWords = file.imageOffsetWords;
+        // Keep overlay files replaceable while the game is running.
+        indexed.discStream = (key.ends_with(".thp") || key.ends_with(".brstm")) && registered < vanillaEntryCount;
     }
     g_fileEntries = std::move(indexedEntries);
     g_pathToEntry = std::move(image.pathToEntry);
@@ -863,26 +806,25 @@ static void InitDiscIndex()
                     "Locate the matching image in WiiWizard or extract the game files in Settings.");
         }
         // an empty host path reads the original extent. overlays still register real files last.
-        for (const auto& file : g_fstFiles)
+        for (const auto& file : g_fstFiles) {
             RegisterFileEntry(file.dvdPath, {}, static_cast<uint32_t>(file.end - file.start));
+            // a patched file still reads the rest of it from here
+            g_fileEntries.back().imageOffsetWords = static_cast<uint32_t>(file.start / 4u);
+        }
     } else {
         ScanDirectory(rootPath / "files", "/");
     }
 
-    // Map "<dvd_root>/sys" -> "/sys/" (e.g. main.dol, bi2.bin)
-    ScanDirectory(rootPath / "sys", "/sys/");
+    for (const auto& file : Dvd::SystemFiles(rootPath)) RegisterFileEntry(file.dvdPath, file.hostPath, file.size);
 
-    const auto& overlays = RuntimeRiivolution::Overlays();
-    // RegisterFileEntry lets the last registration win, so apply the roots in
-    // reverse discovery order: the explicitly configured root outranks the mod
-    // manifest.
     const size_t vanillaEntryCount = g_fileEntries.size();
-    for (auto overlay = overlays.rbegin(); overlay != overlays.rend(); ++overlay) {
-        ScanOverlayRoot(*overlay);
-    }
+    if (const auto& pack = RuntimeRiivolution::Pack()) RegisterPackFiles(*pack);
+    // the last registration of a path wins, so the first root in Config.toml comes last.
+    const auto& overlays = RuntimeRiivolution::OverlayRoots();
+    for (auto root = overlays.rbegin(); root != overlays.rend(); ++root) ScanDirectory(*root, "/");
     RT_LOG(RT_TAG_DVD) << "disc index: " << vanillaEntryCount << " disc file(s), "
-              << (g_fileEntries.size() - vanillaEntryCount) << " overlay registration(s) from "
-              << overlays.size() << " root(s)" << std::endl;
+              << (g_fileEntries.size() - vanillaEntryCount) << " file(s) from the mod and "
+              << overlays.size() << " overlay root(s)" << std::endl;
 
     // Load FST mapping so real files keep their physical disc extents.
     LoadFstIndex();
@@ -1284,7 +1226,8 @@ int32_t Ioctl(uint32_t cmd, uint32_t input, uint32_t inputSize, uint32_t output,
         if (const auto status = StartDma(output, outputSize, 0x40); status != kInterruptTransferComplete) return status;
         std::array<uint8_t, 0x40> bca{};
         std::ifstream file(GetDvdRoot() / "disc" / "bca.bin", std::ios::binary);
-        if (!file.read(reinterpret_cast<char*>(bca.data()), bca.size())) {
+        // not every copy has it, so nobody in a room does
+        if (RuntimeConfigFile::NetplayRequested() || !file.read(reinterpret_cast<char*>(bca.data()), bca.size())) {
             bca.fill(0);
             bca[0x33] = 1;
         }
@@ -1303,7 +1246,9 @@ static int32_t PartitionParameters(uint32_t cmd, const std::array<IoVector, 10>&
     const auto certPath = GetDvdRoot() / "cert.bin";
     std::error_code ec;
     const auto certSize = fs::file_size(certPath, ec);
-    if (ec || certSize > UINT32_MAX || tmd.empty() || ticket.empty()) return DriveError(0x031100);
+    // not every copy has the certificates and hashes, so nobody in a room does
+    if (RuntimeConfigFile::NetplayRequested() || ec || certSize > UINT32_MAX || tmd.empty() || ticket.empty())
+        return DriveError(0x031100);
 
     if (cmd == 0x92) {
         if (!HasBytes(vec[1], 4) || !HasBytes(vec[2], 4)) return kBadArgument;

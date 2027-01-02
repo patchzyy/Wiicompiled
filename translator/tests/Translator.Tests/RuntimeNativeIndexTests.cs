@@ -92,6 +92,12 @@ public sealed class RuntimeNativeIndexTests
             Assert.Contains("Test::Declared", bound.GuestNames);
             Assert.DoesNotContain(bound.Registrations, r => r.GuestName == "Test::Declared");
 
+            var without = bound.Without(new HashSet<uint> { 0x80002000u });
+            Assert.Equal([0x80001004u, 0x80003000u], without.Registrations.Select(r => r.Address));
+            Assert.Equal([0x80001004u, 0x80003000u], without.Effects.Select(e => e.Address));
+            Assert.Equal(0x80003000u, Assert.Single(without.VoidStubAbis).Address);
+            Assert.Equal(bound.GuestNames, without.GuestNames);
+
             var unbound = index.Bind(null);
             Assert.Empty(unbound.Registrations);
             Assert.Empty(unbound.VoidStubAbis);
@@ -205,11 +211,14 @@ public sealed class RuntimeNativeIndexTests
         var path = Path.Combine(Path.GetTempPath(), $"mkw-native-index-{Guid.NewGuid():N}.json");
         try
         {
-            var bytes = RuntimeNativeIndexFile.Serialize(built, "digest");
-            File.WriteAllBytes(path, bytes);
-            Assert.True(RuntimeNativeIndexFile.TryLoad(path, "digest", "RMC", out var loaded, out var reason), reason);
-            AssertIndexEqual(built, loaded);
-            Assert.Equal(bytes, RuntimeNativeIndexFile.Serialize(loaded, "digest"));
+            foreach (var index in new[] { built, refined })
+            {
+                var bytes = RuntimeNativeIndexFile.Serialize(index, "digest");
+                File.WriteAllBytes(path, bytes);
+                Assert.True(RuntimeNativeIndexFile.TryLoad(path, "digest", "RMC", out var loaded, out var reason), reason);
+                AssertIndexEqual(index, loaded);
+                Assert.Equal(bytes, RuntimeNativeIndexFile.Serialize(loaded, "digest"));
+            }
         }
         finally
         {
@@ -234,6 +243,35 @@ public sealed class RuntimeNativeIndexTests
                 $"{wrapper.Symbol} is a wrapper but never calls GUEST_NEXT({name})");
             Assert.False(Regex.IsMatch(source, $@"GUEST_FUNC\(\s*{name}\s*\)"),
                 $"{wrapper.Symbol} is a wrapper but calls GUEST_FUNC({name})");
+        }
+    }
+
+    [Fact]
+    public void PackagedIndexesKeepTranslatedNamesAndSelectOnlyTheMatchingGame()
+    {
+        var root = CreateFixture();
+        try
+        {
+            var shared = RuntimeNativeIndexBuilder.Build(Path.Combine(root, "src")) with
+            {
+                TranslatedGuestNames = ["Test::Translated"]
+            };
+            var game = shared with { GameFolder = "ABC", GuestNames = [.. shared.GuestNames, "GameOnly"] };
+            var sdk = Directory.CreateDirectory(Path.Combine(root, "sdk", "src")).FullName;
+            var folder = Directory.CreateDirectory(Path.Combine(sdk, "games", "ABC")).FullName;
+            var path = Path.Combine(folder, RuntimeNativeIndexFile.SdkFileName);
+            RuntimeNativeIndexFile.Write(Path.Combine(sdk, RuntimeNativeIndexFile.SdkFileName), shared, "shared");
+            RuntimeNativeIndexFile.Write(path, game, "game");
+            AssertIndexEqual(game, RuntimeNativeIndexBuilder.Resolve(sdk, null, gameId: "ABCP01").WithNativeCallCatalog(sdk));
+            AssertIndexEqual(shared, RuntimeNativeIndexBuilder.Build(sdk, "DEFE01"));
+            Assert.Equal(shared.GuestNames, Core.NewGame.SdkSignature.RuntimeNames(sdk).Shared);
+            Assert.Equal(path, Assert.Single(RuntimeNativeIndexBuilder.EnumerateSourceFiles(sdk, "ABCJ01")));
+            RuntimeNativeIndexFile.Write(path, shared, "wrong");
+            Assert.Throws<InvalidDataException>(() => RuntimeNativeIndexBuilder.Build(sdk, "ABCP01"));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
         }
     }
 
@@ -466,6 +504,7 @@ public sealed class RuntimeNativeIndexTests
     private static void AssertIndexEqual(RuntimeNativeIndex expected, RuntimeNativeIndex actual)
     {
         Assert.Equal(expected.GuestNames, actual.GuestNames);
+        Assert.Equal(expected.TranslatedGuestNames, actual.TranslatedGuestNames);
         Assert.Equal(expected.Registrations, actual.Registrations);
         Assert.Equal(expected.Effects, actual.Effects);
         Assert.Equal(expected.VoidStubAbis.Length, actual.VoidStubAbis.Length);

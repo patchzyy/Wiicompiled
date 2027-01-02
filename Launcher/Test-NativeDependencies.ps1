@@ -29,7 +29,8 @@ $systemDlls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordin
 ) | ForEach-Object { [void]$systemDlls.Add($_) }
 
 $redistributableDlls = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-$redistDirectory = Join-Path ([System.IO.Path]::GetFullPath($PayloadRoot)) 'Toolkit\Redist'
+# the builder puts these next to every game
+$redistDirectory = Join-Path ([System.IO.Path]::GetFullPath($PayloadRoot)) 'Sdk\assets\common'
 if (Test-Path -LiteralPath $redistDirectory -PathType Container) {
     Get-ChildItem -LiteralPath $redistDirectory -Filter '*.dll' -File |
         ForEach-Object { [void]$redistributableDlls.Add($_.Name) }

@@ -22,6 +22,9 @@
 #include "ppc_isa_config.h"
 #include "ppc_isa_fpscr.h"
 #include "guest_abi/cpu_context.h"
+#if defined(__x86_64__) && !defined(__FMA__)
+#include "ppc_isa_soft_fma.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -552,46 +555,34 @@ inline double PpcFctiwInline(double value, uint32_t rounding, uint32_t* fpscr = 
     return PpcPackIntegerWordInline(word, negative);
 }
 
-// Bit-identical std::fma(float) without an FMA instruction: a float product is exact in double.
-// Halfway sums, results <= FLT_MIN and subnormal/non-finite operands fall back to std::fma.
-inline float PpcFusedMultiplyAddFloatViaDoubleInline(float a, float c, float b)
-{
-    const auto isNormalOrZero = [](float value) {
-        const uint32_t absBits = PpcBitCastToU32Inline(value) & 0x7FFFFFFFu;
-        return absBits == 0u || (absBits - 0x00800000u) < 0x7F000000u;
-    };
-    if (isNormalOrZero(a) && isNormalOrZero(c) && isNormalOrZero(b)) [[likely]] {
-        const double sum =
-            static_cast<double>(a) * static_cast<double>(c) + static_cast<double>(b);
-        const uint64_t bits = PpcBitCastToU64Inline(sum);
-        const uint64_t magnitude = bits & 0x7FFFFFFFFFFFFFFFULL;
-        constexpr uint64_t kFloatMinNormal = 0x3810000000000000ULL;
-        // Double bits below a normal float's LSB, and the halfway pattern within them.
-        constexpr uint64_t kBelowFloatLsbMask = 0x1FFFFFFFULL;
-        constexpr uint64_t kFloatHalfway = 0x10000000ULL;
-        if ((magnitude == 0 || magnitude > kFloatMinNormal) &&
-            (bits & kBelowFloatLsbMask) != kFloatHalfway) [[likely]]
-            return static_cast<float>(sum);
-    }
-    return std::fma(a, c, b);
-}
-
-// On v2, std::fma is a CRT call that is ~12x slower in software without hardware FMA (THP decode).
-// Use the double path there; CPUs with FMA3/FMA4 keep the CRT's hardware path.
 inline float PpcFusedMultiplyAddFloatInline(float a, float c, float b)
 {
     a = PpcFpModeOperandInline(a);
-#if defined(__x86_64__) && !defined(__FMA__) && !(defined(__GLIBC__) && defined(__FMA4__))
-    bool crtHasHardwareFma = __builtin_cpu_supports("fma");
-#if defined(__GLIBC__)
-    // glibc's fmaf also dispatches to FMA4.
-    crtHasHardwareFma = crtHasHardwareFma ||
-                        (__builtin_cpu_supports("fma4") && __builtin_cpu_supports("avx"));
-#endif
-    if (!crtHasHardwareFma)
-        return PpcFusedMultiplyAddFloatViaDoubleInline(a, c, b);
-#endif
+#if defined(__x86_64__) && !defined(__FMA__)
+    // every finite single product is exact in double. directed rounding
+    // composes, and nearest can double-round only at a midpoint.
+    if ((PpcBitCastToU32Inline(a) << 1) < 0xff000000u &&
+        (PpcBitCastToU32Inline(c) << 1) < 0xff000000u &&
+        (PpcBitCastToU32Inline(b) << 1) < 0xff000000u) [[likely]] {
+        const double sum = static_cast<double>(a) * static_cast<double>(c) + static_cast<double>(b);
+        const uint64_t magnitude = PpcBitCastToU64Inline(sum) & 0x7fffffffffffffffULL;
+        if ((magnitude == 0 || magnitude > 0x3810000000000000ULL) &&
+            (magnitude & 0x1fffffffULL) != 0x10000000ULL) [[likely]]
+            return static_cast<float>(sum);
+    }
+    return PpcSoftFma::Fused<float>(a, c, b);
+#else
     return std::fma(a, c, b);
+#endif
+}
+
+inline double PpcFusedMultiplyAddDoubleInline(double a, double c, double b)
+{
+#if defined(__x86_64__) && !defined(__FMA__)
+    return PpcSoftFma::Fused<double>(a, c, b);
+#else
+    return std::fma(a, c, b);
+#endif
 }
 
 // The addend a lane FMA sees; a NaN subtractor stays unnegated so its sign matches Gekko/vfmsub.
@@ -683,7 +674,7 @@ MKW_PPC_COLD_PRESERVE inline double PpcFmulExceptional(double a, double c, doubl
     const double y = PpcBitCastToDoubleInline(largerBits);
     const double sign = PpcBitCastToDoubleInline(aBits ^ cBits);
     // check the exact product against 2^-1022 before rounding, at the same scale.
-    if (std::fma(x, y, -0x1p-894) < 0.0)
+    if (PpcFusedMultiplyAddDoubleInline(x, y, -0x1p-894) < 0.0)
         return std::copysign(0.0, sign);
     return (std::copysign(x, sign) * y) * 0x1p-128;
 }
@@ -709,12 +700,15 @@ inline float PpcAccurateSingleMaddInline(double a, double c, double b)
 {
     // Gekko single-precision fused operations keep the full precision of A
     // and B, round C to a 25-bit significand, and round only the final result
-    // to float32.  A double FMA is almost sufficient, but an exact result just
-    // beyond a float32 halfway point can be rounded to a double tie first.
-    // Recover the direction of that discarded error for those tie cases.
+    // to float32.
     const double roundedC = SingleMultiplier ? c : PpcForce25BitInline(c);
-    const double signedB = Subtract ? -b : b;
     a = PpcFpModeOperandInline(a);
+#if defined(__x86_64__) && !defined(__FMA__)
+    const double signedB = Subtract && (PpcBitCastToU64Inline(b) << 1) <= 0xffe0000000000000ULL ? -b : b;
+    return PpcSoftFma::Fused<float>(a, roundedC, signedB);
+#else
+    // a double fma can round to a float midpoint. recover the lost side for those ties.
+    const double signedB = Subtract ? -b : b;
     double result = std::fma(a, roundedC, signedB);
     const uint64_t resultBits = PpcBitCastToU64Inline(result);
     constexpr uint64_t kDiscardedMask = 0x000000001FFFFFFFULL;
@@ -754,6 +748,7 @@ inline float PpcAccurateSingleMaddInline(double a, double c, double b)
     }
     // above 2^-126 there is nothing left to flush.
     return static_cast<float>(result);
+#endif
 }
 
 inline double PpcFmulsNoNiInline(double a, double c)
@@ -891,7 +886,7 @@ template <bool Subtract, bool Negate>
 inline double PpcDoubleMaddInline(double a, double c, double b)
 {
     a = PpcFpModeOperandInline(a);
-    const double result = std::fma(a, c, Subtract ? -b : b);
+    const double result = PpcFusedMultiplyAddDoubleInline(a, c, Subtract ? -b : b);
     if ((PpcBitCastToU64Inline(result) << 1) > 0xFFE0000000000000ull) [[unlikely]]
         return PpcArithmeticNanResult(a, b, c);
     // a negated fma rounds before the final sign change.

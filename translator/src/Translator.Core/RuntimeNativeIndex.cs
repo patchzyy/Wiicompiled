@@ -160,6 +160,14 @@ public sealed record RuntimeNativeIndex(
             : entries.SelectMany(entry => BindingAddresses(map, name(entry)).Select(address => at(entry, address))).ToArray();
     }
 
+    /// <summary>This bound index without the natives that leave their address to the game.</summary>
+    public RuntimeNativeIndex Without(IReadOnlySet<uint> addresses) => addresses.Count == 0 ? this : this with
+    {
+        Registrations = Registrations.Where(entry => !addresses.Contains(entry.Address)).ToArray(),
+        VoidStubAbis = VoidStubAbis.Where(entry => !addresses.Contains(entry.Address)).ToArray(),
+        Effects = Effects.Where(entry => !addresses.Contains(entry.Address)).ToArray()
+    };
+
     internal static IReadOnlyList<uint> BindingAddresses(FunctionMap map, string name)
     {
         // a guest safe open leaves a temporary file only the guest close knows how to publish.
@@ -174,15 +182,39 @@ public sealed record RuntimeNativeIndex(
 
 public static class RuntimeNativeIndexBuilder
 {
+    private static string? SdkIndexPath(string root, string? gameFolder)
+    {
+        var shared = Path.Combine(root, RuntimeNativeIndexFile.SdkFileName);
+        if (!TrackedFs.FileExists(shared)) return null;
+        var game = gameFolder is null ? null : Path.Combine(root, "games", gameFolder, RuntimeNativeIndexFile.SdkFileName);
+        return game is not null && TrackedFs.FileExists(game) ? game : shared;
+    }
+
+    // the sdk already scanned the native sources and the call catalog before packaging
+    internal static RuntimeNativeIndex? ReadSdkIndex(string root, string? gameFolder = null)
+    {
+        var path = SdkIndexPath(root, gameFolder);
+        if (path is null) return null;
+        var expected = path == Path.Combine(root, RuntimeNativeIndexFile.SdkFileName) ? null : gameFolder;
+        if (!RuntimeNativeIndexFile.TryLoad(path, null, expected, out var index, out var reason))
+            throw new InvalidDataException($"Invalid SDK native index {path}: {reason}.");
+        return index with { GameFolder = gameFolder };
+    }
+
     /// <summary>Every source file <see cref="Build"/> and the index digest read under <paramref name="nativeSourceDirectory"/>.</summary>
-    public static IEnumerable<string> EnumerateSourceFiles(string nativeSourceDirectory, string? gameId = null) =>
-        NativeSourceParsing.EnumerateSourcePaths(Path.GetFullPath(nativeSourceDirectory), gameId?[..3]);
+    public static IEnumerable<string> EnumerateSourceFiles(string nativeSourceDirectory, string? gameId = null)
+    {
+        var root = Path.GetFullPath(nativeSourceDirectory);
+        var game = gameId?[..3];
+        return SdkIndexPath(root, game) is { } index ? [index] : NativeSourceParsing.EnumerateSourcePaths(root, game);
+    }
 
     /// <summary>Scans the shared sources and, when a game id is given, that game's own folder.</summary>
     public static RuntimeNativeIndex Build(string nativeSourceDirectory, string? gameId = null)
     {
         var gameFolder = gameId?[..3];
         var sourceRoot = Path.GetFullPath(nativeSourceDirectory);
+        if (ReadSdkIndex(sourceRoot, gameFolder) is { } packaged) return packaged;
         if (!TrackedFs.DirectoryExists(sourceRoot))
             return new RuntimeNativeIndex([], [], [], [], gameFolder);
 

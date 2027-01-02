@@ -72,7 +72,7 @@ endfunction()
 function(mkw_runtime_link_dependencies target scope)
     target_link_libraries(${target} ${scope}
         aurora::gx aurora::pad aurora::si aurora::vi aurora::mtx)
-    target_link_libraries(${target} ${scope} mkw_platform mkw::pugixml mkw::toml11 mkw::cryptopp mkw::mbedtls)
+    target_link_libraries(${target} ${scope} mkw_platform mkw::toml11 mkw::cryptopp mkw::mbedtls)
     if(MKW_PLATFORM_WINDOWS)
         target_link_libraries(${target} ${scope} shell32 windowsapp bthprops advapi32 cfgmgr32)
     elseif(MKW_PLATFORM_LINUX OR MKW_PLATFORM_MACOS_X86_64)

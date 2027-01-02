@@ -5,6 +5,18 @@ using WiiCompiled.Setup.Common;
 
 namespace WiiCompiled.Setup.Linux;
 
+/// <param name="Folder">Has DATA and copies of its main.dol and StaticR.rel.</param>
+/// <param name="IsNew">It is still next to the installed one.</param>
+internal sealed record ExtractedDisc(ProjectManifest Release, string Folder, bool IsNew) : IDisposable
+{
+    public string Data => Path.Combine(Folder, "DATA");
+
+    public void Dispose()
+    {
+        if (IsNew) DiscTool.TryDeleteStage(Folder);
+    }
+}
+
 /// <summary>
 /// Validates and extracts the user's own Mario Kart Wii disc via `nodtool` (see
 /// WiiCompiled.Setup.Common/NodToolProvider.cs) - a prebuilt, MIT/Apache-2.0-licensed CLI from
@@ -13,8 +25,11 @@ namespace WiiCompiled.Setup.Linux;
 /// </summary>
 internal static class DiscTool
 {
-    /// <summary>Validates and extracts the disc, returning the supported release it is.</summary>
-    public static async Task<ProjectManifest> ValidateAndExtractAsync(
+    /// <summary>
+    /// Validates and extracts the disc next to the installed one, which stays until the games for the new
+    /// one are ready. Dispose the result to remove what was not published.
+    /// </summary>
+    public static async Task<ExtractedDisc> ValidateAndExtractAsync(
         string isoPath, IReadOnlyList<ProjectManifest> releases, string assetsDirectory, string workspace,
         string? nodToolBin, IInstallReporter reporter, CancellationToken cancellationToken)
     {
@@ -38,8 +53,10 @@ internal static class DiscTool
         {
             cancellationToken.ThrowIfCancellationRequested();
             reporter.Progress(InstallStages.ExtractDisc, "Reusing the verified extracted disc", 6);
-            return manifest;
+            return new ExtractedDisc(manifest, assetsDirectory, IsNew: false);
         }
+        // a link or a folder of somebody else can't be replaced, which is better known before the extraction
+        for (var i = 0; i < PublishedNames.Length; i++) HasValidEntry(Path.Combine(assetsDirectory, PublishedNames[i]), i);
 
         reporter.Progress(InstallStages.ExtractDisc, "Extracting the disc image", 4);
         var staging = Path.Combine(assetsDirectory, ".disc-stage-" + Guid.NewGuid().ToString("N"));
@@ -75,17 +92,30 @@ internal static class DiscTool
             File.Copy(relPath, Path.Combine(staging, "StaticR.rel"));
             File.WriteAllText(Path.Combine(staging, ExtractionMarker), ExtractionRecord(dolSha, dataDir));
             cancellationToken.ThrowIfCancellationRequested();
-            Publish(staging, assetsDirectory);
             reporter.Progress(InstallStages.ExtractDisc, "Disc validated and extracted", 6);
-            return manifest;
+            return new ExtractedDisc(manifest, staging, IsNew: true);
         }
-        finally
+        catch
         {
             TryDeleteStage(staging);
+            throw;
         }
     }
 
-    /// <summary>The release already extracted into Assets, chosen by its main.dol like local-build.sh.</summary>
+    /// <summary>What puts a new extraction in the place of the installed one.</summary>
+    /// <param name="keep">Whether the installed games are kept too. They need their own release of the disc.</param>
+    public static IEnumerable<Replacement> Replace(string assetsDirectory, ExtractedDisc disc, bool keep)
+    {
+        if (!disc.IsNew) return [];
+        // a second copy of the same release would only cost space, and a disc with missing files is no way back
+        var (dol, dataDol) = (Path.Combine(assetsDirectory, "main.dol"), Path.Combine(assetsDirectory, "DATA", "sys", "main.dol"));
+        var keepDisc = keep && File.Exists(dol) && File.Exists(dataDol) && File.Exists(Path.Combine(assetsDirectory, "StaticR.rel")) &&
+                       Sha256Of(dol) is var installed && installed != disc.Release.DolSha256 && Sha256Of(dataDol) == installed;
+        return PublishedNames.Select(name =>
+            new Replacement(Path.Combine(assetsDirectory, name), Path.Combine(disc.Folder, name), keepDisc));
+    }
+
+    /// <summary>The release already extracted into Assets, chosen by its main.dol.</summary>
     public static ProjectManifest SelectExtracted(IReadOnlyList<ProjectManifest> releases, string assetsDirectory)
     {
         if (!File.Exists(Path.Combine(assetsDirectory, "main.dol")) || !File.Exists(Path.Combine(assetsDirectory, "StaticR.rel")))
@@ -145,7 +175,7 @@ internal static class DiscTool
         return record.ToString();
     }
 
-    private static string Sha256Of(string path)
+    internal static string Sha256Of(string path)
     {
         using var stream = File.OpenRead(path);
         return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
@@ -275,6 +305,7 @@ internal static class DiscTool
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "getpgid", SetLastError = true)]
     private static extern int GetProcessGroup(int pid);
 
+    // earlier setups published the disc on their own, and may have been interrupted
     private const string PublicationDirectory = ".disc-publication";
     private const string RetiredDirectory = ".disc-publication-complete";
     private static readonly string[] PublishedNames = ["DATA", "main.dol", "StaticR.rel", ExtractionMarker];
@@ -508,7 +539,7 @@ internal static class DiscTool
         }
     }
 
-    private static void TryDeleteStage(string stage)
+    internal static void TryDeleteStage(string stage)
     {
         var owner = JsonState.TryRead<StageOwner>(Path.Combine(stage, "owner.json"));
         if (owner?.Child is not null && !owner.Child.IsGone()) return;
@@ -522,45 +553,6 @@ internal static class DiscTool
         public Publication() { }
         public bool? Committed { get; set; }
         public bool[] Originals { get; set; } = [];
-    }
-
-    private static void Publish(string staging, string assetsDirectory)
-    {
-        var root = Path.Combine(assetsDirectory, PublicationDirectory);
-        var journal = Path.Combine(root, "journal.json");
-        var state = new Publication
-        {
-            Committed = false,
-            Originals = PublishedNames.Select((name, i) => HasValidEntry(Path.Combine(assetsDirectory, name), i)).ToArray()
-        };
-        var prepared = Path.Combine(staging, "publication");
-        JsonState.Write(Path.Combine(prepared, "journal.json"), state);
-        Directory.Move(prepared, root);
-        try
-        {
-            for (var i = 0; i < PublishedNames.Length; i++)
-            {
-                var live = Path.Combine(assetsDirectory, PublishedNames[i]);
-                if (state.Originals[i]) MoveEntry(live, Path.Combine(root, PublishedNames[i]), i);
-                MoveEntry(Path.Combine(staging, PublishedNames[i]), live, i);
-            }
-            state.Committed = true;
-            JsonState.Write(journal, state);
-        }
-        catch (Exception failure)
-        {
-            try { RecoverPublication(assetsDirectory); }
-            catch (Exception recoveryFailure)
-            {
-                throw new AggregateException("Disc publication failed; recovery was retained for retry.",
-                    failure, recoveryFailure);
-            }
-            throw;
-        }
-        // A committed journal is authoritative even when backup cleanup must wait for a retry.
-        try { RecoverPublication(assetsDirectory); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
     }
 
     private static void RecoverPublication(string assetsDirectory)

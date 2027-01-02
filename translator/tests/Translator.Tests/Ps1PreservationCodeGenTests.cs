@@ -90,7 +90,7 @@ public sealed class Ps1PreservationCodeGenTests
             Assert.Contains(Repacked(5), code);
         else
             Assert.Contains(MovedPs1(5), code);
-        Assert.Contains("f6.d = (f5.d + f2.d);", code);
+        Assert.Contains("f6.d = PpcFaddInline(f5.d, f2.d);", code);
         Assert.Equal(1, code.Split("fpr_ps1_5 = ").Length - 1);
     }
 
@@ -326,7 +326,7 @@ public sealed class Ps1PreservationCodeGenTests
         var code = Emit(new IrLoad("f5", new IrAddress("r3", 0), 8), ReadPair(5),
             new IrBinary("f6", F(5), F(2), "add"));
         Assert.Contains("f7.d = PpcRoundPs0Inline(f5.d);", code);
-        Assert.Contains("f6.d = (f5.d + f2.d);", code);
+        Assert.Contains("f6.d = PpcFaddInline(f5.d, f2.d);", code);
         Assert.DoesNotContain("fpr_ps1_5", code);
     }
 
@@ -351,7 +351,7 @@ public sealed class Ps1PreservationCodeGenTests
 
         Assert.Contains("f5.d = PPC_PsToScalarInline(f5.d);", code);
         Assert.Contains(MovedPs1(5), code);
-        Assert.Contains("f6.d = (f5.d + f2.d);", code);
+        Assert.Contains("f6.d = PpcFaddInline(f5.d, f2.d);", code);
         Assert.DoesNotContain("f5.d = PPC_PsFromScalarInline(", code);
     }
 

@@ -55,6 +55,29 @@ public class RetroWfcPayloadLoweringTests
     }
 
     [Theory]
+    [InlineData(0, "AABBCCDD", false)]
+    [InlineData(1, "497FF200", false)]
+    [InlineData(2, "497FF200", true)]
+    [InlineData(3, "497FF201", false)]
+    [InlineData(4, "3D808180618C02007D8903A64E800420", false)]
+    [InlineData(5, "3D808180618C02007D8903A64E800421", false)]
+    public void GamePatchesAreTheWordsThePayloadWrites(int type, string expected, bool returns)
+    {
+        var payload = BuildSharedPayloadFixture();
+        payload[0x1BC + 1] = (byte)type;
+        // the size of the bytes, or the register for the jump
+        WriteU32(payload, 0x1BC + 12, type == 0 ? 4u : 12u);
+        WriteU32(payload, 0x200, 0xAABBCCDD);
+
+        var patches = RetroWfcPayload.ReadGamePatches(payload, 0x81800000u).ToArray();
+
+        Assert.Equal([0x80001000u, 0x80002000u], patches.Select(patch => patch.Address));
+        Assert.Equal(expected, Convert.ToHexString(patches[0].Bytes));
+        Assert.Equal(returns ? 0x80001004u : (uint?)null, patches[0].ReturnPoint);
+        Assert.Equal("81800204", Convert.ToHexString(patches[1].Bytes));
+    }
+
+    [Theory]
     [InlineData("RMCP01", "P", "RMCPD00")]
     [InlineData("RMCE01", "E", "RMCED00")]
     [InlineData("RMCJ01", "J", "RMCJD00")]

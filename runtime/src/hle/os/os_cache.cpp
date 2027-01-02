@@ -1,5 +1,6 @@
 // Data/instruction/locked cache maintenance HLE.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -10,6 +11,7 @@
 #include "ppc_runtime.h"
 #include "runtime_log.h"
 #include "os_host_call.h"
+#include "recomp_mod_loader.h"
 
 // ============================================================================
 // Data cache maintenance (DCInvalidate/Flush/Store)
@@ -57,13 +59,22 @@ bool ValidateCacheRange(const char* label, const CacheRange& range)
     return true;
 }
 
+void ValidateCodeLines(uint32_t addr, uint32_t length)
+{
+    if (!length || !RecompMod::g_executableWriteGuardEnabled.load(std::memory_order_relaxed)) return;
+    constexpr uint64_t space = uint64_t{1} << 32;
+    const auto first = addr & ~(kCacheLineSize - 1);
+    const auto last = (uint64_t(addr) + length + kCacheLineSize - 1) & ~(uint64_t(kCacheLineSize) - 1);
+    RecompMod::ValidateExecutableRange(first, std::min(last, space) - first);
+    if (last > space) RecompMod::ValidateExecutableRange(0, last - space);
+}
+
 void DcRangeOp(const char* label, uint32_t addr, uint32_t length, bool invalidate = false)
 {
+    ValidateCodeLines(addr, length);
     CacheRange range{};
-    if (!NormalizeCacheRange(addr, length, range) || !ValidateCacheRange(label, range)) {
-        return;
-    }
-
+    if (!NormalizeCacheRange(addr, length, range)) return;
+    if (!ValidateCacheRange(label, range)) return;
     OsHostCall::NotifyGuestCacheOp(range.start, range.size, invalidate);
 }
 } // namespace
@@ -99,12 +110,14 @@ PPC_NATIVE_OVERRIDE_VOID(DCStoreRange, DCStoreRange_HLE, (uint32_t addr, uint32_
 PPC_NATIVE_OVERRIDE_VOID(DCFlushRangeNoSync, DCFlushRangeNoSync, (uint32_t addr, uint32_t length), (addr, length));
 PPC_NATIVE_OVERRIDE_VOID(DCStoreRangeNoSync, DCStoreRangeNoSync, (uint32_t addr, uint32_t length), (addr, length));
 
-// ----------------------------------------------------------------------------
-// CPU Cache Maintenance Stubs (DC/IC/LC)
-// These are safe to no-op because the host CPU handles caching.
-// ----------------------------------------------------------------------------
-extern "C" void Cache_Maintenance_Stub()
+extern "C" void ICInvalidateRange_HLE(uint32_t addr, uint32_t length)
 {
+    ValidateCodeLines(addr, length);
+}
+
+extern "C" void ICFlashInvalidate_HLE()
+{
+    RecompMod::ValidateAllExecutableCode();
 }
 
 namespace {
@@ -142,6 +155,7 @@ bool CopyGuestRange(uint32_t dstAddr, uint32_t srcAddr, uint32_t len, const char
         auto* src = ::Memory::GetPointer(srcAddr, len);
         MemoryInline::OpenHeldPages(srcAddr, len, false);
         std::memmove(dst, src, len);
+        RecompMod::ValidateExecutableRange(dstAddr, len);
         return true;
     } catch (const ::Memory::AccessViolation& e) {
         RT_LOG(RT_TAG_OS) << opName << ": memory access failed @0x" << std::hex << e.address()
@@ -180,6 +194,7 @@ extern "C" void DCZeroRange_HLE(CpuContext* ctx)
     try {
         auto* dst = ::Memory::GetPointer(alignedAddr, alignedLen);
         std::memset(dst, 0, alignedLen);
+        RecompMod::ValidateExecutableRange(alignedAddr, alignedLen);
         OsHostCall::NotifyGuestRamDmaWrite(alignedAddr, alignedLen);
     } catch (const ::Memory::AccessViolation& e) {
         RT_LOG(RT_TAG_OS) << "DCZeroRange: memory access failed @0x" << std::hex << e.address()
@@ -267,8 +282,8 @@ extern "C" void OS____CacheInit(CpuContext* cpu)
 
 PPC_NATIVE_OVERRIDE_VOID(DCEnable, DCEnable_HLE, (CpuContext* cpu), (cpu));
 PPC_NATIVE_OVERRIDE_VOID(DCZeroRange, DCZeroRange_HLE, (CpuContext* ctx), (ctx)); // DCZeroRange
-PPC_NATIVE_OVERRIDE_VOID(ICInvalidateRange, Cache_Maintenance_Stub, (), ()); // ICInvalidateRange
-PPC_NATIVE_OVERRIDE_VOID(ICFlashInvalidate, Cache_Maintenance_Stub, (), ()); // ICFlashInvalidate
+PPC_NATIVE_OVERRIDE_VOID(ICInvalidateRange, ICInvalidateRange_HLE, (uint32_t addr, uint32_t length), (addr, length)); // ICInvalidateRange
+PPC_NATIVE_OVERRIDE_VOID(ICFlashInvalidate, ICFlashInvalidate_HLE, (), ()); // ICFlashInvalidate
 PPC_NATIVE_OVERRIDE_VOID(ICEnable, ICEnable_HLE, (CpuContext* cpu), (cpu));
 PPC_NATIVE_OVERRIDE_VOID(__LCEnable, LCEnable_HLE, (CpuContext* ctx), (ctx));
 PPC_NATIVE_OVERRIDE_VOID(LCEnable, LCEnable_HLE, (CpuContext* ctx), (ctx));

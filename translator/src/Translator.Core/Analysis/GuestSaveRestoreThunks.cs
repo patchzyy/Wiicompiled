@@ -48,6 +48,10 @@ public sealed class GuestSaveRestoreThunks
 
     public bool IsEmpty => SaveGpr is null && RestGpr is null && SaveFpr is null && RestFpr is null;
 
+    /// <summary>Whether an address is in one of the ranges or the return behind it.</summary>
+    public bool Contains(uint address) => new[] { SaveGpr, RestGpr, SaveFpr, RestFpr }.Any(range => range is not null &&
+        address >= range.BaseAddress && address < range.BaseAddress + (uint)(range.LastRegister - range.FirstRegister + 2) * 4);
+
     public static GuestSaveRestoreThunks FromFunctionMap(FunctionMap map) =>
         new(
             ResolveRange(map, "_savegpr_"),

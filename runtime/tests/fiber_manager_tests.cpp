@@ -1099,7 +1099,7 @@ void LoadContext(GuestJumpFrame& frame, CpuContext* cpu, uint32_t context)
     } catch (const GuestJump& jump) {
         frame.Land(jump, cpu);
     }
-    CHECK(frame.TakeLanding());
+    CHECK(frame.TakeLanding(cpu, kOtherEntry));
 }
 
 void ContextSwitchEntry(CpuContext* cpu)
@@ -1134,6 +1134,87 @@ void TestGameContextSwitch()
         CHECK(g_cpu.gpr[1] == stack && g_cpu.lr == kEntry && g_cpu.fpr[14].d == 2.0);
         CHECK(TryGetCpuContext() == &g_cpu);
     }
+}
+
+void SaveJump(GuestJumpFrame& frame, CpuContext* cpu, uint32_t buffer, uint32_t pc)
+{
+    cpu->gpr[3] = buffer;
+    cpu->lr = pc;
+    frame.Mark(cpu);
+    Memory::Write32(buffer, pc);
+    Memory::Write32(buffer + 8, cpu->gpr[1]);
+    cpu->gpr[3] = 0;
+}
+
+void LoadJump(CpuContext* cpu, uint32_t buffer, GuestJumpFrame* frame)
+{
+    cpu->lr = Memory::Read32(buffer);
+    cpu->gpr[1] = Memory::Read32(buffer + 8);
+    cpu->gpr[3] = 1;
+    ResumeGuestJump(cpu, buffer, frame);
+}
+
+constexpr uint32_t kCoroutineSp = 0x800fdff8;
+
+void CoroutineEntry(CpuContext* cpu)
+{
+    GuestJumpFrame unrelated;
+    CHECK(!unrelated.TakeLanding(cpu, kOtherEntry));
+    GuestJumpFrame frame;
+    if (!frame.TakeLanding(cpu, kEntry)) {
+        CHECK(g_stage == 0);
+        SaveJump(frame, cpu, kOutput, kEntry + 4);
+        Memory::Write32(kOutput + 8, kCoroutineSp);
+        SaveJump(frame, cpu, kObject, kEntry + 8);
+        Memory::Write32(kObject + 8, kCoroutineSp);
+        ++g_stage;
+        return;
+    }
+
+    CHECK(!frame.TakeLanding(cpu, kEntry));
+    CHECK(cpu->gpr[1] == kCoroutineSp && cpu->gpr[3] == 1);
+    if (cpu->lr == kEntry + 4) {
+        CHECK(g_stage == 1);
+        ++g_stage;
+        SaveJump(frame, cpu, kOutput, kEntry + 12);
+        LoadJump(cpu, kMutex, &frame);
+        CHECK(frame.TakeLanding(cpu, kEntry));
+        CHECK(g_stage == 2 && cpu->lr == kEntry + 12 && cpu->gpr[1] == kCoroutineSp);
+    } else {
+        CHECK(g_stage == 3 && cpu->lr == kEntry + 8);
+    }
+    ++g_stage;
+    LoadJump(cpu, kMutex, &frame);
+    CHECK(false);
+}
+
+void TestSetjmpCoroutine()
+{
+    Fixture fixture;
+    Register(kEntry, CoroutineEntry);
+    Register(kOtherEntry, [](CpuContext* cpu) {
+        CHECK(g_stage == 4 && cpu->lr == kOtherEntry && cpu->gpr[1] == kCoroutineSp);
+        ++g_stage;
+        LoadJump(cpu, kMutex, nullptr);
+        CHECK(false);
+    });
+    const uint32_t stack = g_cpu.gpr[1];
+    InvokeIndirectCpu(kEntry, &g_cpu);
+    CHECK(g_stage == 1);
+
+    GuestJumpFrame scheduler;
+    CHECK(!scheduler.TakeLanding(&g_cpu, kCallback));
+    SaveJump(scheduler, &g_cpu, kMutex, kCallback + 4);
+    auto resume = [&](uint32_t buffer, int stage) {
+        LoadJump(&g_cpu, buffer, &scheduler);
+        CHECK(scheduler.TakeLanding(&g_cpu, kCallback));
+        CHECK(g_stage == stage && g_cpu.lr == kCallback + 4 && g_cpu.gpr[1] == stack);
+    };
+    resume(kOutput, 2);
+    resume(kOutput, 3); // resume the live frame
+    Memory::Write32(kOutput, kOtherEntry);
+    resume(kObject, 4); // the second landing reuses the retired stack's guest sp
+    resume(kOutput, 5); // a replaced pc enters an ordinary function
 }
 
 void DisabledSchedulerEntry(CpuContext* cpu)
@@ -1388,6 +1469,7 @@ int main()
     TestActiveReuse(true);
     TestDirectSchedulerYield();
     TestGameContextSwitch();
+    TestSetjmpCoroutine();
     TestDisabledSchedulerFallback(false);
     TestDisabledSchedulerFallback(true);
     TestNullAmbientAndSameFiber();

@@ -9,9 +9,3 @@ profiles:
   retro-rewind:
     mod_root: PulsarPacks/completed/RetroRewind/RetroRewind6
     retro_wfc: true
-    riivolution:
-      xml: xml/RetroRewind6.xml
-      options:
-        - section: Retro Rewind
-          option: Pack
-          choice: 1

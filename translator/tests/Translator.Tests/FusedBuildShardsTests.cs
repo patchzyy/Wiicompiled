@@ -36,6 +36,7 @@ public sealed class FusedBuildShardsTests
 
         Assert.Contains(twoStep.Keys, static path => path.StartsWith("build_shards/", StringComparison.Ordinal));
         Assert.Contains("build_shards/shards.cmake", twoStep.Keys);
+        Assert.Contains("build_shards/fastgen.tsv", twoStep.Keys);
         Assert.Equal(twoStep.Keys, fused.Keys);
         foreach (var (path, bytes) in twoStep)
             Assert.True(bytes.AsSpan().SequenceEqual(fused[path]), $"{path} differs between the fused and the separate shard step.");

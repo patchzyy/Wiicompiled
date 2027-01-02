@@ -31,6 +31,7 @@ mkw_test_guest_symbols("${MKW_TEST_GAME_DIR}/generated/guest_symbols.inc")
 mkw_test_guest_symbols("${MKW_TEST_GAME_DIR}/generated/guest_symbols_translated.inc")
 add_library(mkw_test_game STATIC
     "${MKW_TEST_RUNTIME_DIR}/game/guest_symbols.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/tests/test_symbols.cpp"
     "${MKW_TEST_RUNTIME_DIR}/tests/test_game.cpp")
 target_include_directories(mkw_test_game PRIVATE "${MKW_TEST_RUNTIME_DIR}/include" PUBLIC "${MKW_TEST_GAME_DIR}")
 target_compile_features(mkw_test_game PUBLIC cxx_std_20)
@@ -50,6 +51,45 @@ target_sources(mkw_netplay_input_tests PRIVATE
     "${MKW_TEST_RUNTIME_DIR}/src/netplay_input.cpp"
     "${MKW_TEST_RUNTIME_DIR}/src/wiimote/virtual_remote.cpp"
     "${MKW_TEST_RUNTIME_DIR}/src/wiimote/wiimote_ext_crypto.cpp")
+
+add_executable(mkw_netplay_session_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/netplay_session_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/netplay_session.cpp")
+target_include_directories(mkw_netplay_session_tests PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/tests/netplay_session_support" "${MKW_TEST_RUNTIME_DIR}/include")
+target_compile_features(mkw_netplay_session_tests PRIVATE cxx_std_20)
+target_link_libraries(mkw_netplay_session_tests PRIVATE Threads::Threads)
+if(MKW_PLATFORM_WINDOWS)
+    target_link_libraries(mkw_netplay_session_tests PRIVATE ws2_32)
+    target_compile_definitions(mkw_netplay_session_tests PRIVATE NOMINMAX)
+endif()
+set_target_properties(mkw_netplay_session_tests PROPERTIES UNITY_BUILD OFF)
+add_test(NAME mkw_netplay_session_tests COMMAND mkw_netplay_session_tests)
+set_tests_properties(mkw_netplay_session_tests PROPERTIES TIMEOUT 30)
+
+foreach(test IN ITEMS replay network_replay_log)
+    add_executable(mkw_${test}_tests "${MKW_TEST_RUNTIME_DIR}/tests/${test}_tests.cpp")
+    target_include_directories(mkw_${test}_tests PRIVATE
+        "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src" "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
+    target_compile_features(mkw_${test}_tests PRIVATE cxx_std_20)
+    set_target_properties(mkw_${test}_tests PROPERTIES UNITY_BUILD OFF)
+    add_test(NAME mkw_${test}_tests COMMAND mkw_${test}_tests)
+endforeach()
+if(MKW_PLATFORM_WINDOWS)
+    target_link_libraries(mkw_replay_tests PRIVATE advapi32)
+endif()
+
+# the tests-only build has no crypto++
+if(TARGET mkw::cryptopp)
+    add_executable(mkw_mod_files_tests
+        "${MKW_TEST_RUNTIME_DIR}/tests/mod_files_tests.cpp"
+        "${MKW_TEST_RUNTIME_DIR}/src/hle/storage/pack_files.cpp")
+    target_include_directories(mkw_mod_files_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+    target_compile_features(mkw_mod_files_tests PRIVATE cxx_std_20)
+    target_link_libraries(mkw_mod_files_tests PRIVATE mkw::cryptopp)
+    set_target_properties(mkw_mod_files_tests PROPERTIES UNITY_BUILD OFF)
+    add_test(NAME mkw_mod_files_tests COMMAND mkw_mod_files_tests)
+endif()
 
 if(MKW_BUILD_PSQ_TESTS)
     add_executable(mkw_psq_helpers_tests
@@ -228,6 +268,30 @@ target_include_directories(mkw_system_bridge_tests BEFORE PRIVATE
 target_link_libraries(mkw_system_bridge_tests PRIVATE mkw_test_game)
 set_target_properties(mkw_system_bridge_tests PROPERTIES UNITY_BUILD OFF)
 add_test(NAME mkw_system_bridge_tests COMMAND mkw_system_bridge_tests)
+
+enable_language(ASM)
+set(_data "${MKW_TEST_RUNTIME_DIR}/tests/game_data")
+add_library(mkw_game_data_fixture OBJECT "${MKW_TEST_RUNTIME_DIR}/game/game_data.S")
+target_compile_definitions(mkw_game_data_fixture PRIVATE "MKW_SETUP_VERSION=\"1.2.3\""
+    "MKW_GAME_DATA=\"${_data}/game_data.bin\"" "MKW_MOD_DATA=\"${_data}/mod_data.bin\"")
+set_property(SOURCE "${MKW_TEST_RUNTIME_DIR}/game/game_data.S" APPEND PROPERTY
+    OBJECT_DEPENDS "${_data}/game_data.bin;${_data}/mod_data.bin")
+foreach(test IN ITEMS mkw_game_data_tests mkw_game_data_without_prolog_tests)
+    add_executable(${test}
+        "${MKW_TEST_RUNTIME_DIR}/tests/game_data_tests.cpp"
+        "${MKW_TEST_RUNTIME_DIR}/src/game_data.cpp"
+        "${MKW_TEST_RUNTIME_DIR}/src/mod_data.cpp"
+        "${MKW_TEST_RUNTIME_DIR}/src/product/product.cpp"
+        $<TARGET_OBJECTS:mkw_game_data_fixture>)
+    target_include_directories(${test} BEFORE PRIVATE
+        "${MKW_TEST_RUNTIME_DIR}/tests/game_data_support"
+        "${MKW_TEST_RUNTIME_DIR}/include")
+    target_compile_features(${test} PRIVATE cxx_std_20)
+    set_target_properties(${test} PROPERTIES UNITY_BUILD OFF)
+    add_test(NAME ${test} COMMAND ${test})
+endforeach()
+target_compile_definitions(mkw_game_data_without_prolog_tests PRIVATE MKW_TEST_WITHOUT_PROLOG=1)
+
 add_executable(mkw_guest_printf_tests
     "${MKW_TEST_RUNTIME_DIR}/tests/guest_printf_tests.cpp"
     "${MKW_TEST_RUNTIME_DIR}/src/hle/c_stdio.cpp")
@@ -331,9 +395,7 @@ target_include_directories(mkw_u8_archive_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}
 target_compile_features(mkw_u8_archive_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_u8_archive_tests COMMAND mkw_u8_archive_tests)
 
-add_executable(mkw_dvd_contract_tests
-    "${MKW_TEST_RUNTIME_DIR}/tests/dvd_contract_tests.cpp"
-    "${MKW_TEST_RUNTIME_DIR}/src/product/retro_rewind_product.cpp")
+add_executable(mkw_dvd_contract_tests "${MKW_TEST_RUNTIME_DIR}/tests/dvd_contract_tests.cpp")
 target_include_directories(mkw_dvd_contract_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
 target_compile_features(mkw_dvd_contract_tests PRIVATE cxx_std_20)
 add_test(NAME mkw_dvd_contract_tests COMMAND mkw_dvd_contract_tests)
@@ -514,6 +576,12 @@ add_executable(mkw_network_receive_tests "${MKW_TEST_RUNTIME_DIR}/tests/network_
 target_include_directories(mkw_network_receive_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
 target_compile_features(mkw_network_receive_tests PRIVATE cxx_std_20)
 target_link_libraries(mkw_network_receive_tests PRIVATE mkw_test_game Threads::Threads)
+# the tests-only build has no xxhash
+if(TARGET xxHash::xxhash)
+  target_include_directories(mkw_network_receive_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
+  target_compile_definitions(mkw_network_receive_tests PRIVATE MKW_TEST_NETWORK_REPLAY=1)
+  target_link_libraries(mkw_network_receive_tests PRIVATE xxHash::xxhash)
+endif()
 if(MKW_PLATFORM_WINDOWS)
   target_link_libraries(mkw_network_receive_tests PRIVATE ws2_32)
 endif()

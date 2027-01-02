@@ -6,9 +6,9 @@ namespace Translator.Core.NewGame;
 
 public static class RelArchive
 {
-    public static IEnumerable<(string Name, byte[] Data)> Read(string path)
+    /// <param name="path">Only for messages.</param>
+    public static IEnumerable<(string Name, byte[] Data)> Read(Stream file, string path)
     {
-        using var file = TrackedFs.OpenRead(path);
         if (file.Length > 0x8000000) throw new InvalidDataException($"REL archive too large: {path}.");
         var bytes = new byte[file.Length];
         file.ReadExactly(bytes);

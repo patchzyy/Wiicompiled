@@ -7,16 +7,29 @@
 
 namespace BigEndian {
 
+template <typename T>
+inline T SwapIfLittleEndian(T value) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return value;
+#else
+    static_assert(sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8);
+    if constexpr (sizeof(T) == 2) return __builtin_bswap16(value);
+    if constexpr (sizeof(T) == 4) return __builtin_bswap32(value);
+    if constexpr (sizeof(T) == 8) return __builtin_bswap64(value);
+#endif
+}
+
+// keep each guest scalar access at its stated width, even on unaligned host pointers
 inline uint16_t Read16(const uint8_t* src) {
-    return (static_cast<uint16_t>(src[0]) << 8) |
-           static_cast<uint16_t>(src[1]);
+    uint16_t value;
+    std::memcpy(&value, src, sizeof(value));
+    return SwapIfLittleEndian(value);
 }
 
 inline uint32_t Read32(const uint8_t* src) {
-    return (static_cast<uint32_t>(src[0]) << 24) |
-           (static_cast<uint32_t>(src[1]) << 16) |
-           (static_cast<uint32_t>(src[2]) << 8) |
-           static_cast<uint32_t>(src[3]);
+    uint32_t value;
+    std::memcpy(&value, src, sizeof(value));
+    return SwapIfLittleEndian(value);
 }
 
 inline float ReadFloat32(const uint8_t* src) {
@@ -28,20 +41,18 @@ inline float ReadFloat32(const uint8_t* src) {
 }
 
 inline void Write16(uint8_t* dst, uint16_t value) {
-    dst[0] = static_cast<uint8_t>(value >> 8);
-    dst[1] = static_cast<uint8_t>(value);
+    value = SwapIfLittleEndian(value);
+    std::memcpy(dst, &value, sizeof(value));
 }
 
 inline void Write32(uint8_t* dst, uint32_t value) {
-    dst[0] = static_cast<uint8_t>(value >> 24);
-    dst[1] = static_cast<uint8_t>(value >> 16);
-    dst[2] = static_cast<uint8_t>(value >> 8);
-    dst[3] = static_cast<uint8_t>(value);
+    value = SwapIfLittleEndian(value);
+    std::memcpy(dst, &value, sizeof(value));
 }
 
 inline void Write64(uint8_t* dst, uint64_t value) {
-    Write32(dst, static_cast<uint32_t>(value >> 32));
-    Write32(dst + sizeof(uint32_t), static_cast<uint32_t>(value));
+    value = SwapIfLittleEndian(value);
+    std::memcpy(dst, &value, sizeof(value));
 }
 
 inline void WriteFloat32(uint8_t* dst, float value) {

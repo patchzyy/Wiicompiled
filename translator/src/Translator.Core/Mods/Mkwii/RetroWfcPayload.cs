@@ -29,6 +29,9 @@ public sealed record RetroWfcPayloadLoadResult(
     byte[] RelocatedImage,
     RetroWfcContractLoweringPlan LoweringPlan);
 
+/// <param name="ReturnPoint">Where a hook continues in the game, if the payload says so.</param>
+public sealed record RetroWfcGamePatch(uint Address, byte[] Bytes, uint? ReturnPoint);
+
 /// <summary>
 /// Reads the normal WWFC payload format directly. The only recomp-specific
 /// extension is the static-consumer descriptor referenced by payload info v3.
@@ -224,6 +227,53 @@ public static class RetroWfcPayload
             executableEnd,
             callbacks);
         return new RetroWfcPayloadLoadResult(summary, relocatedImage, loweringPlan);
+    }
+
+    /// <summary>
+    /// What the payload's patch list writes into the game when the payload is at <paramref name="payloadBase"/>.
+    /// Unlike <see cref="Parse"/> this needs no translated base, so the base can already respect it.
+    /// </summary>
+    public static IEnumerable<RetroWfcGamePatch> ReadGamePatches(ReadOnlySpan<byte> payload, uint payloadBase)
+    {
+        var image = payload.ToArray();
+        RequireRange(image, 0, HeaderInfoOffset + InfoSizeV3, "payload header");
+        var start = ReadInfo(image, 0x28);
+        var end = ReadInfo(image, 0x2C);
+        ValidateAlignedRange(image, start, end, PatchRecordSize, "patch list");
+        var patches = new List<RetroWfcGamePatch>();
+        for (var offset = start; offset < end; offset += PatchRecordSize)
+        {
+            var type = image[offset + 1];
+            var address = ReadU32(image, offset + 4);
+            var value = ReadU32(image, offset + 8);
+            var argument = ReadU32(image, offset + 12);
+            if ((image[offset] & 0x10) != 0 || address == 0) continue;
+
+            var target = (value & 0x80000000u) != 0 ? value : checked(payloadBase + value);
+            var branch = 0x48000000u | (target - address & 0x03FFFFFCu);
+            var register = argument & 31;
+            uint[] words = type switch
+            {
+                0 => [],
+                1 or 2 => [branch],
+                3 => [branch | 1],
+                // lis, ori, mtctr, then bctr or bctrl
+                4 or 5 =>
+                [
+                    0x3C000000u | register << 21 | target >> 16,
+                    0x60000000u | register << 21 | register << 16 | target & 0xFFFF,
+                    0x7C0903A6u | register << 21,
+                    type == 4 ? 0x4E800420u : 0x4E800421u
+                ],
+                6 => [target],
+                _ => throw new InvalidDataException($"Retro WFC patch at 0x{address:X8} has unsupported type {type}.")
+            };
+            if (type == 0) RequireRange(image, value, argument, "patch source bytes");
+            var bytes = type == 0 ? image.AsSpan((int)value, (int)argument).ToArray() : new byte[words.Length * 4];
+            for (var i = 0; i < words.Length; i++) BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(i * 4), words[i]);
+            patches.Add(new RetroWfcGamePatch(address, bytes, type == 2 ? address + 4 : null));
+        }
+        return patches;
     }
 
     private static void AddStaticBytePatch(

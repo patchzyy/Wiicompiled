@@ -1,3 +1,4 @@
+#include "recomp_mod_loader.h"
 #include "network_internal.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
@@ -17,37 +18,6 @@
 #endif
 
 namespace NetworkHle {
-
-enum SslError {
-    SSL_OK = 0,
-    SSL_ERR_FAILED = -1,
-    SSL_ERR_RAGAIN = -2,
-    SSL_ERR_WAGAIN = -3,
-    SSL_ERR_SYSCALL = -5,
-    SSL_ERR_ZERO = -6,
-    SSL_ERR_ID = -8,
-    SSL_ERR_VCOMMONNAME = -9,
-};
-
-enum SslIoctlv {
-    IOCTLV_NET_SSL_NEW = 0x01,
-    IOCTLV_NET_SSL_CONNECT = 0x02,
-    IOCTLV_NET_SSL_DOHANDSHAKE = 0x03,
-    IOCTLV_NET_SSL_READ = 0x04,
-    IOCTLV_NET_SSL_WRITE = 0x05,
-    IOCTLV_NET_SSL_SHUTDOWN = 0x06,
-    IOCTLV_NET_SSL_SETCLIENTCERT = 0x07,
-    IOCTLV_NET_SSL_SETCLIENTCERTDEFAULT = 0x08,
-    IOCTLV_NET_SSL_REMOVECLIENTCERT = 0x09,
-    IOCTLV_NET_SSL_SETROOTCA = 0x0A,
-    IOCTLV_NET_SSL_SETROOTCADEFAULT = 0x0B,
-    IOCTLV_NET_SSL_DOHANDSHAKEEX = 0x0C,
-    IOCTLV_NET_SSL_SETBUILTINROOTCA = 0x0D,
-    IOCTLV_NET_SSL_SETBUILTINCLIENTCERT = 0x0E,
-    IOCTLV_NET_SSL_DISABLEVERIFYOPTIONFORDEBUG = 0x0F,
-    IOCTLV_NET_SSL_DEBUGGETVERSION = 0x14,
-    IOCTLV_NET_SSL_DEBUGGETTIME = 0x15,
-};
 
 constexpr int kMaxSslSessions = 4;
 
@@ -1010,6 +980,7 @@ int32_t HandleSslIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const std
         auto* data = Memory::GetPointer(in[1].address, in[1].size);
         SslSession& readSession = g_sslSessions[sslId];
         const int32_t result = SslRead(readSession, data, in[1].size);
+        if (result > 0) RecompMod::ValidateExecutableRange(in[1].address, static_cast<size_t>(result));
         if (result < 0 && result != SSL_ERR_RAGAIN && result != readSession.lastLoggedReadError) {
             readSession.lastLoggedReadError = result;
             NetFail("SSL_READ host=%s FAILED ssl_err=%d%s",

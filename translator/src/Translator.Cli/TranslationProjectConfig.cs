@@ -2,8 +2,10 @@ using System.Buffers.Binary;
 using System.Globalization;
 using System.Text.Json;
 using Translator.Core;
+using Translator.Core.CodeGen;
 using Translator.Core.IO;
 using Translator.Core.Loading;
+using Translator.Core.Mods.Packs;
 using Translator.Core.NewGame;
 using Translator.Core.Parsing.Dol;
 using Translator.Core.Parsing.Rel;
@@ -26,6 +28,43 @@ internal sealed record TranslationProjectConfig(
 {
     // mem1 plus the two mib reserved for mod code
     public ProjectMemory Memory { get; } = new(MemoryLayout.RamBase, MemoryLayout.RamSize + 2 * 1024 * 1024);
+
+    /// <summary>The code hash of the mod whose program or modules the inputs are, if they aren't the game's own.</summary>
+    public string? ModCode { get; private init; }
+
+    /// <summary>The path on the disc of the program this project is for. Null for the one the disc starts with.</summary>
+    public string? Program { get; private init; }
+
+    /// <summary>What the mod changed in the code of the inputs. Only there with a <see cref="ModCode"/>.</summary>
+    private string ReplacedCodePath => Path.Combine(Path.GetDirectoryName(SourcePath)!, ReplacedCode.FileName);
+    private string? ReplacedCodeSha256 { get; init; }
+
+    /// <summary>Makes sure the inputs are the game's own, for a translation that knows of no mod.</summary>
+    /// <exception cref="PackException">They are the ones of a mod, which needs its checks.</exception>
+    public void RequireOwnCode()
+    {
+        if (ModCode is not null || ReplacedCodeSha256 is not null || TrackedFs.FileExists(ReplacedCodePath))
+            throw new PackException("This project was made with a mod. Choose that mod too, or make the project again without it.");
+    }
+
+    /// <summary>What the mod of this project changed in its inputs. Null when that's nothing.</summary>
+    /// <exception cref="PackException">The project doesn't say that, or says something else than new-game did.</exception>
+    public ReplacedCode? ReadReplacedCode()
+    {
+        var exists = TrackedFs.FileExists(ReplacedCodePath);
+        if (ModCode is null && ReplacedCodeSha256 is null && !exists) return null;
+        var contents = ModCode is not null && exists ? TrackedFs.ReadAllBytes(ReplacedCodePath) : null;
+        try
+        {
+            if (contents is not null && ChecksumUtilities.Sha256Hex(contents).Equals(ReplacedCodeSha256, StringComparison.OrdinalIgnoreCase))
+                return ReplacedCode.Parse(contents);
+        }
+        catch (InvalidDataException ex) { throw Damaged(ex); }
+        throw Damaged(null);
+
+        static PackException Damaged(Exception? inner) =>
+            new($"The project's {ReplacedCode.FileName} is missing or isn't the one it was made with. Make the project again with this mod.", inner);
+    }
 
     public static TranslationProjectConfig Load(string path)
     {
@@ -79,7 +118,7 @@ internal sealed record TranslationProjectConfig(
             generated,
             Path.Combine(generated, "functions"),
             Path.Combine(generated, "RuntimeConfig.h"),
-            Path.Combine(generated, "data_sections_init.cpp"),
+            Path.Combine(generated, GameDataFile.FileName),
             Path.Combine(root, "build", "base", $"{identity.BaseManifestStem}_manifest.json"));
 
         var profiles = new Dictionary<string, ProjectProfile>(StringComparer.OrdinalIgnoreCase);
@@ -94,12 +133,14 @@ internal sealed record TranslationProjectConfig(
             profiles.Add(name, new ProjectProfile(
                 name, modRoot, identity.Region,
                 Path.Combine(root, "build", "mods", name.Replace('-', '_') + "_full_cpp"),
-                profile.RetroWfc ? RetroWfcPayload.PayloadUri(gameId) : null,
-                ResolveRiivolution(profile.Riivolution, name)));
+                profile.RetroWfc ? RetroWfcPayload.PayloadUri(gameId) : null));
         }
 
         return new TranslationProjectConfig(sourcePath, root, identity, new ProjectInputs(dol, rels, rsos, sels),
-            Path.Combine(directory, "MAP.txt"), runtime, output, profiles);
+            Path.Combine(directory, "MAP.txt"), runtime, output, profiles)
+        {
+            ModCode = dto.ModCode, ReplacedCodeSha256 = dto.ReplacedCodeSha256, Program = dto.Program
+        };
     }
 
     // also reads the recomp.yml of a game's version folder, which has the same fields
@@ -186,6 +227,7 @@ internal sealed record TranslationProjectConfig(
 
         Add(SourcePath);
         Add(FunctionMapPath);
+        Add(ReplacedCodePath);
         foreach (var profile in Profiles.Values)
             Add(profile.CodePul);
         Add(Runtime.NativeIndex);
@@ -229,56 +271,6 @@ internal sealed record TranslationProjectConfig(
     internal static string Require(string? value, string field) =>
         !string.IsNullOrWhiteSpace(value) ? value : throw new InvalidDataException($"Translation project requires {field}.");
 
-    // Riivolution declarations are verbatim distribution metadata, not paths on this machine:
-    // the XML lives inside the pack the runtime mounts, so it stays a forward-slashed
-    // pack-relative string and is never resolved against the workspace root.
-    private static ProjectRiivolution? ResolveRiivolution(RiivolutionDto? dto, string profileName)
-    {
-        if (dto is null)
-        {
-            return null;
-        }
-
-        var xml = NormalizePackRelativePath(dto.Xml);
-        if (xml.Length == 0)
-        {
-            throw new InvalidDataException($"Translation project requires profiles.{profileName}.riivolution.xml.");
-        }
-
-        var entries = dto.Options ?? [];
-        var options = new List<ProjectRiivolutionOption>(entries.Count);
-        for (var index = 0; index < entries.Count; index++)
-        {
-            var field = $"profiles.{profileName}.riivolution.options[{index}]";
-            var entry = entries[index];
-            options.Add(new ProjectRiivolutionOption(
-                entry?.Section?.Trim() ?? string.Empty,
-                Require(entry?.Option, $"{field}.option").Trim(),
-                ParseOptionalUInt32(entry?.Choice, $"{field}.choice") ?? 0));
-        }
-
-        return new ProjectRiivolution(xml, options);
-    }
-
-    private static string NormalizePackRelativePath(string? value)
-    {
-        var text = (value ?? string.Empty).Trim().Replace('\\', '/');
-        while (true)
-        {
-            if (text.StartsWith("./", StringComparison.Ordinal))
-            {
-                text = text[2..];
-                continue;
-            }
-            if (text.StartsWith("/", StringComparison.Ordinal))
-            {
-                text = text[1..];
-                continue;
-            }
-            return text;
-        }
-    }
-
     internal static uint? ParseOptionalUInt32(string? value, string field)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
@@ -298,6 +290,9 @@ internal sealed record TranslationProjectConfig(
     {
         public string? GameId { get; init; }
         public string? DolSha256 { get; init; }
+        public string? ModCode { get; init; }
+        public string? ReplacedCodeSha256 { get; init; }
+        public string? Program { get; init; }
         public List<RelInputDto>? Rels { get; init; }
         public List<BinaryInputDto>? Rsos { get; init; }
         public List<BinaryInputDto>? Sels { get; init; }
@@ -319,20 +314,6 @@ internal sealed record TranslationProjectConfig(
     {
         public string? ModRoot { get; init; }
         public bool RetroWfc { get; init; }
-        public RiivolutionDto? Riivolution { get; init; }
-    }
-
-    internal sealed class RiivolutionDto
-    {
-        public string? Xml { get; init; }
-        public List<RiivolutionOptionDto>? Options { get; init; }
-    }
-
-    internal sealed class RiivolutionOptionDto
-    {
-        public string? Section { get; init; }
-        public string? Option { get; init; }
-        public string? Choice { get; init; }
     }
 }
 
@@ -377,16 +358,7 @@ internal sealed record ProjectProfile(
     string ModRoot,
     string Region,
     string Output,
-    string? RetroWfcPayload,
-    ProjectRiivolution? Riivolution)
+    string? RetroWfcPayload)
 {
     public string CodePul => Path.Combine(ModRoot, "Binaries", "Code.pul");
 }
-
-internal sealed record ProjectRiivolution(
-    string Xml,
-    IReadOnlyList<ProjectRiivolutionOption> Options);
-internal sealed record ProjectRiivolutionOption(
-    string Section,
-    string Option,
-    uint Choice);

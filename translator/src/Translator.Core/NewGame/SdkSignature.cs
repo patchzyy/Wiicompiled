@@ -17,6 +17,8 @@ public sealed record SdkSignature(
 {
     public static (string[] Shared, HashSet<string> GameOnly) RuntimeNames(string source)
     {
+        if (RuntimeNativeIndexBuilder.ReadSdkIndex(source) is { } packaged)
+            return (packaged.GuestNames, []);
         var shared = new HashSet<string>();
         var games = new HashSet<string>();
         foreach (var file in NativeSourceParsing.ReadDirectory(source))

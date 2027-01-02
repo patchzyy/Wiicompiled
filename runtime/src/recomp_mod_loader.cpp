@@ -1,28 +1,33 @@
 #include "recomp_mod_loader.h"
-#include "guest_abi/guest_symbols.h"
+#include "game_data.h"
+#include "rel_modules.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <list>
 #include <mutex>
-#include <optional>
 #include <sstream>
-#include <filesystem>
+#include <unordered_map>
 
 #include "memory.h"
-#include "ppc_runtime.h"
-#include "runtime_config.h"
+#include "netplay_clock.h"
+#include "translated_code.h"
 #include "runtime_log.h"
 #include "system_bridge.h"
 
 namespace {
 
-struct ExecutableRange {
-    uint32_t start = 0;
-    uint32_t end = 0;
-    std::string name;
-};
+using RecompMod::TranslatedCode;
+
+std::atomic<bool> g_codeValidation{false};
+thread_local std::span<const RecompMod::RsoLinkField> g_linkFields;
+
+std::string& PackName() {
+    static std::string name;
+    return name;
+}
 
 std::vector<RecompMod::InitializerFn>& MemoryInitializers() {
     static std::vector<RecompMod::InitializerFn> initializers;
@@ -32,21 +37,6 @@ std::vector<RecompMod::InitializerFn>& MemoryInitializers() {
 std::vector<RecompMod::InitializerFn>& PostRelInitializers() {
     static std::vector<RecompMod::InitializerFn> initializers;
     return initializers;
-}
-
-std::vector<std::filesystem::path>& OverlayRoots() {
-    static std::vector<std::filesystem::path> roots;
-    return roots;
-}
-
-std::string& RiivolutionXmlPath() {
-    static std::string path;
-    return path;
-}
-
-std::vector<RecompMod::RiivolutionOptionSelection>& RiivolutionSelections() {
-    static std::vector<RecompMod::RiivolutionOptionSelection> selections;
-    return selections;
 }
 
 std::vector<RecompMod::MemoryReservation>& Reservations() {
@@ -69,122 +59,74 @@ bool& PostRelInitializersRan() {
     return ran;
 }
 
-std::vector<ExecutableRange>& ExecutableRanges() {
-    static std::vector<ExecutableRange> ranges;
+std::list<TranslatedCode>& ExecutableRanges() {
+    static std::list<TranslatedCode> ranges;
     return ranges;
 }
 
-void MarkExecutableGuardPages(uint32_t start, uint32_t end) {
-    if (end <= start) {
-        return;
-    }
+RecompMod::CodeIndex& CodeByAddress() {
+    static RecompMod::CodeIndex index;
+    return index;
+}
 
+template <typename Visit>
+void VisitGuestCode(uint32_t address, size_t length, Visit visit) {
+    CodeByAddress().Intersections(address, length, visit);
+    for (const auto& alias : GuestFlat::ExecutableAliases(address, length))
+        CodeByAddress().Intersections(alias.physical, alias.length, visit);
+}
+
+void ReserveGuardPages(uint32_t start, uint32_t end) {
+    if (end <= start) throw std::runtime_error("Invalid translated code range.");
+    TranslatedCode::ForAliases(start, end, [](uint32_t first, uint32_t last) {
+        using namespace RecompMod;
+        for (uint32_t page = first >> kExecutableWriteGuardCoarsePageShift;
+             page <= (last - 1) >> kExecutableWriteGuardCoarsePageShift; ++page)
+            g_executableWriteGuardCoarsePages[page].store(1, std::memory_order_relaxed);
+        for (uint32_t page = first >> kExecutableWriteGuardMidPageShift;
+             page <= (last - 1) >> kExecutableWriteGuardMidPageShift; ++page)
+            g_executableWriteGuardMidPages[page].store(1, std::memory_order_relaxed);
+    });
+}
+
+void MarkExecutableGuardPages(uint32_t start, uint32_t end, bool active = true) {
+    // neighbors may share a partial page. publish only the first and last change.
+    static std::unordered_map<uint32_t, size_t> refs;
     const uint32_t firstPage = start >> RecompMod::kExecutableWriteGuardPageShift;
     const uint32_t lastPage = (end - 1) >> RecompMod::kExecutableWriteGuardPageShift;
     for (uint32_t page = firstPage; page <= lastPage; ++page) {
-        RecompMod::g_executableWriteGuardPages[page].store(1, std::memory_order_relaxed);
-    }
-    const uint32_t firstCoarsePage = start >> RecompMod::kExecutableWriteGuardCoarsePageShift;
-    const uint32_t lastCoarsePage = (end - 1) >> RecompMod::kExecutableWriteGuardCoarsePageShift;
-    for (uint32_t page = firstCoarsePage; page <= lastCoarsePage; ++page) {
-        RecompMod::g_executableWriteGuardCoarsePages[page].store(1, std::memory_order_relaxed);
-        // Keep ordinary data stores on a single biased-page lookup. A page
-        // containing any executable bytes retains the exact guard hierarchy.
-        MemoryInline::g_fullWritablePageBias[page] = 0;
-    }
-    const uint32_t firstMidPage = start >> RecompMod::kExecutableWriteGuardMidPageShift;
-    const uint32_t lastMidPage = (end - 1) >> RecompMod::kExecutableWriteGuardMidPageShift;
-    for (uint32_t page = firstMidPage; page <= lastMidPage; ++page) {
-        RecompMod::g_executableWriteGuardMidPages[page].store(1, std::memory_order_relaxed);
-    }
-}
-
-void AddExecutableRangeLocked(uint32_t start, uint32_t end, std::string name) {
-    if (end <= start) {
-        return;
-    }
-
-    auto& ranges = ExecutableRanges();
-    const auto duplicate = std::find_if(ranges.begin(), ranges.end(), [&](const ExecutableRange& range) {
-        return range.start == start && range.end == end && range.name == name;
-    });
-    if (duplicate != ranges.end()) {
-        return;
-    }
-
-    ranges.push_back({start, end, std::move(name)});
-    MarkExecutableGuardPages(start, end);
-    // Flat guest accesses never consult the guard tables, so the host pages
-    // fully covered by the range become read-only in the guest view. Native
-    // runtime writers use the unprotected host alias and are unaffected.
-    GuestFlat::RegisterExecutableRange(start, end);
-    RecompMod::g_executableWriteGuardEnabled.store(true, std::memory_order_release);
-}
-
-void AddMem1AliasesLocked(uint32_t start, uint32_t end, const std::string& name) {
-    if (end <= start) {
-        return;
-    }
-
-    const uint64_t length = static_cast<uint64_t>(end) - start;
-    auto addFromOffset = [&](uint32_t offset) {
-        if (offset + length > 24ull * 1024ull * 1024ull) {
-            return;
+        if (active) {
+            if (refs[page]++) continue;
+        } else {
+            if (--refs.at(page)) continue;
+            refs.erase(page);
         }
-        AddExecutableRangeLocked(0x80000000u + offset, static_cast<uint32_t>(0x80000000ull + offset + length), name + " [cached]");
-        AddExecutableRangeLocked(0xC0000000u + offset, static_cast<uint32_t>(0xC0000000ull + offset + length), name + " [uncached]");
-    };
-
-    if (start < 0x01800000u && end <= 0x01800000u) {
-        addFromOffset(start);
-    } else if (start >= 0x80000000u && end <= 0x81800000u) {
-        addFromOffset(start - 0x80000000u);
-    } else if (start >= 0xC0000000u && end <= 0xC1800000u) {
-        addFromOffset(start - 0xC0000000u);
+        RecompMod::g_executableWriteGuardPages[page].store(active, std::memory_order_release);
     }
 }
 
-void AddMem2AliasesLocked(uint32_t start, uint32_t end, const std::string& name) {
-    if (end <= start) {
-        return;
-    }
-
-    const uint64_t length = static_cast<uint64_t>(end) - start;
-    auto addFromOffset = [&](uint32_t offset) {
-        if (offset + length > Memory::kMem2Size) {
-            return;
-        }
-        AddExecutableRangeLocked(Memory::kMem2CachedBase + offset,
-                                 static_cast<uint32_t>(Memory::kMem2CachedBase + offset + length),
-                                 name + " [cached]");
-        AddExecutableRangeLocked(Memory::kMem2UncachedBase + offset,
-                                 static_cast<uint32_t>(Memory::kMem2UncachedBase + offset + length),
-                                 name + " [uncached]");
-    };
-
-    if (start >= Memory::kMem2PhysicalBase && end <= Memory::kMem2PhysicalEnd) {
-        addFromOffset(start - Memory::kMem2PhysicalBase);
-    } else if (start >= Memory::kMem2CachedBase && end <= Memory::kMem2CachedEnd) {
-        addFromOffset(start - Memory::kMem2CachedBase);
-    } else if (start >= Memory::kMem2UncachedBase && end <= Memory::kMem2UncachedEnd) {
-        addFromOffset(start - Memory::kMem2UncachedBase);
-    }
+[[noreturn]] void CodeFailure(const TranslatedCode& code, uint32_t address, const char* reason) {
+    std::ostringstream message;
+    message << "The game stopped because " << reason << " at 0x"
+            << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << address
+            << " in " << code.name << " (" << PackName() << ")."
+            << " Runtime executable patches are unsupported.";
+    std::cerr << message.str() << std::endl;
+    ShowRuntimeFatalPopup("Unsupported executable write", message.str());
+    std::abort();
 }
 
-bool Intersects(uint32_t address, size_t length, const ExecutableRange& range) {
-    const uint64_t writeStart = address;
-    const uint64_t writeEnd = writeStart + length;
-    return writeStart < range.end && writeEnd > range.start;
-}
-
-std::optional<ExecutableRange> FindExecutableRange(uint32_t address, size_t length) {
-    std::lock_guard<std::mutex> lock(ModMutex());
-    for (const auto& range : ExecutableRanges()) {
-        if (Intersects(address, length, range)) {
-            return range;
-        }
+void Compare(TranslatedCode& code, size_t offset, size_t length) {
+    while (const auto changed = code.Difference(offset, length)) {
+        const uint32_t at = code.start + *changed;
+        const bool accepted = std::any_of(g_linkFields.begin(), g_linkFields.end(), [&](const auto& field) {
+            if (at < field.address || at - field.address >= field.Width() || field.address < code.start ||
+                field.address + field.Width() > code.end) return false;
+            const auto pos = field.address - code.start;
+            return field.Accept(code.expected.data() + pos, code.live + pos);
+        });
+        if (!accepted) CodeFailure(code, at, "translated code changed");
     }
-    return std::nullopt;
 }
 
 } // namespace
@@ -195,13 +137,6 @@ std::atomic<bool> g_executableWriteGuardEnabled{false};
 std::atomic<uint8_t> g_executableWriteGuardPages[kExecutableWriteGuardPageCount]{};
 std::atomic<uint8_t> g_executableWriteGuardCoarsePages[kExecutableWriteGuardCoarsePageCount]{};
 std::atomic<uint8_t> g_executableWriteGuardMidPages[kExecutableWriteGuardMidPageCount]{};
-
-bool HasRegisteredMods() {
-    std::lock_guard<std::mutex> lock(ModMutex());
-    return !MemoryInitializers().empty() || !PostRelInitializers().empty() ||
-           !OverlayRoots().empty() || !RiivolutionXmlPath().empty() || !RiivolutionSelections().empty() ||
-           !Reservations().empty() || !ExecutableRanges().empty();
-}
 
 void RegisterMemoryInitializer(InitializerFn fn) {
     if (!fn) {
@@ -223,11 +158,25 @@ void RunMemoryInitializers() {
         pending = MemoryInitializers();
     }
 
-    for (auto* fn : pending) {
-        fn();
-    }
-
     if (!pending.empty()) {
+        // a delayed pack can patch a module that OSLink already guarded.
+        ValidateAllExecutableCode();
+        for (auto* fn : pending) fn();
+        if (CodeValidationEnabled()) {
+            std::lock_guard lock(ModMutex());
+            const auto commit = [](uint32_t address, size_t length) {
+                CodeByAddress().Intersections(address, length, [](TranslatedCode& code, uint32_t, size_t offset, size_t size) {
+                    std::copy_n(code.live + offset, size, code.expected.data() + offset);
+                });
+            };
+            for (const auto& write : kModData.writes.In(&kModData))
+                commit(write.address, write.bytes.size);
+            for (const auto& zero : kModData.zeros.In(&kModData))
+                commit(zero.start, zero.end - zero.start);
+            for (const auto& patch : kModData.patches.In(&kModData))
+                commit(patch.address, patch.width);
+            for (auto& code : ExecutableRanges()) Compare(code, 0, code.expected.size());
+        }
         RT_LOG(RT_TAG_MOD) << "Ran " << pending.size() << " recomp mod memory initializer(s)" << std::endl;
     }
 }
@@ -261,64 +210,6 @@ void RunPostRelInitializers() {
     }
 }
 
-void RegisterDvdOverlayRoot(std::string root) {
-    if (root.empty()) {
-        return;
-    }
-
-    // Documented exception to the "relative to Config.toml" rule: overlay roots
-    // are registered by mod code shipped beside the executable, so they resolve
-    // against the executable directory instead.
-    const std::filesystem::path base =
-        RuntimeConfigFile::ExecutableDirectory().value_or(std::filesystem::current_path());
-    std::filesystem::path resolved = RuntimeConfigFile::ResolveRelativeTo(base, root);
-
-    std::lock_guard<std::mutex> lock(ModMutex());
-    auto& roots = OverlayRoots();
-    const auto it = std::find(roots.begin(), roots.end(), resolved);
-    if (it == roots.end()) {
-        roots.push_back(std::move(resolved));
-    }
-}
-
-const std::vector<std::filesystem::path>& DvdOverlayRoots() {
-    return OverlayRoots();
-}
-
-void RegisterRiivolutionXml(const char* packRelativePath) {
-    if (!packRelativePath || packRelativePath[0] == '\0') {
-        return;
-    }
-
-    std::lock_guard<std::mutex> lock(ModMutex());
-    RiivolutionXmlPath() = packRelativePath;
-}
-
-void RegisterRiivolutionOption(const char* sectionName, const char* optionName, unsigned int choice) {
-    if (!optionName || optionName[0] == '\0') {
-        return;
-    }
-
-    std::lock_guard<std::mutex> lock(ModMutex());
-    auto& selections = RiivolutionSelections();
-    const auto existing = std::find_if(selections.begin(), selections.end(), [&](const RiivolutionOptionSelection& selection) {
-        return selection.section == (sectionName ? sectionName : "") && selection.option == optionName;
-    });
-    if (existing != selections.end()) {
-        existing->choice = choice;
-        return;
-    }
-    selections.push_back({sectionName ? sectionName : "", optionName, choice});
-}
-
-const std::string& RiivolutionXml() {
-    return RiivolutionXmlPath();
-}
-
-const std::vector<RiivolutionOptionSelection>& RiivolutionOptionSelections() {
-    return RiivolutionSelections();
-}
-
 void RegisterMemoryReservation(uint32_t start, uint32_t end, std::string name) {
     if (end <= start) {
         return;
@@ -348,83 +239,173 @@ uint32_t CurrentTranslatedExecutionAddress() noexcept {
     return g_currentTranslatedExecutionAddress;
 }
 
-void RegisterExecutableRange(uint32_t start, uint32_t end, std::string name) {
-    if (end <= start) {
-        return;
+void EnableCodeValidation(std::string name) {
+    std::lock_guard lock(ModMutex());
+    PackName() = name.empty() ? "Riivolution" : std::move(name);
+    g_codeValidation.store(true, std::memory_order_release);
+}
+
+bool CodeValidationEnabled() noexcept {
+    return g_codeValidation.load(std::memory_order_acquire);
+}
+
+std::string_view CodeValidationName() noexcept {
+    return PackName();
+}
+
+void PrepareCodeValidation() {
+    if (!CodeValidationEnabled()) return;
+    // set up the writable fast paths once, before workers can see the tables.
+    // loading and unloading then change only the exact atomic guard bits.
+    for (const auto& module : RelModules()) {
+        if (!module.original || !module.originalSize)
+            throw std::runtime_error("Missing original module bytes for " + PackName());
+        for (const auto& code : std::span(module.code, module.codeCount))
+            ReserveGuardPages(code.start, code.end);
     }
 
-    {
-        std::lock_guard<std::mutex> lock(ModMutex());
-        if (name.empty()) {
-            std::ostringstream fallback;
-            fallback << "0x" << std::hex << std::uppercase << start << "-0x" << end;
-            name = fallback.str();
-        }
-
-        AddExecutableRangeLocked(start, end, name);
-        AddMem1AliasesLocked(start, end, name);
-        AddMem2AliasesLocked(start, end, name);
+    const auto sections = kGameData.sections.In(&kGameData);
+    for (const auto& code : kModData.executableRanges.In(&kModData)) {
+        ReserveGuardPages(code.start, code.end);
+        if (!kModData.afterModules) continue;
+        // a delayed pack still needs guards on the sections present at boot.
+        if (std::any_of(sections.begin(), sections.end(), [&](const auto& section) {
+                return code.start >= section.address && code.end - section.address <= section.bytes.size;
+            }))
+            RegisterExecutableRange(code.start, code.end, code.name.In(&kModData));
     }
-
-    // Memory mappings can already exist when a mod publishes its executable
-    // sections. Reclassify the startup-only writable fast path now; otherwise
-    // a formerly homogeneous data page could retain a stale direct-write bias.
     Memory::RefreshWritableFastPathsForExecutableRanges();
 }
 
-[[noreturn]] void ReportForbiddenExecutableWrite(uint32_t address, size_t length, uint64_t value,
-                                                 const ExecutableRange& range);
+void RegisterExecutableRange(uint32_t start, uint32_t end, std::string name, uint32_t owner) {
+    if (end <= start) throw std::runtime_error("Invalid executable range.");
+    auto* live = Memory::GetPointer(start, end - start);
+    std::lock_guard lock(ModMutex());
+    // delayed startup visits the dol twice: once before boot, once with the patches.
+    if (const auto* code = CodeByAddress().At(start);
+        !owner && code && !code->owner && code->start == start && code->end == end && code->name == name)
+        return;
+    CodeByAddress().Intersections(start, end - start, [&](const TranslatedCode& code, uint32_t at, size_t, size_t) {
+        std::ostringstream why;
+        why << "Overlapping translated code for " << PackName() << " at 0x"
+            << std::hex << at << " (" << name << ", " << code.name << ").";
+        throw std::runtime_error(why.str());
+    });
+    auto& code = ExecutableRanges().emplace_back(TranslatedCode{
+        start, end, owner, std::move(name), live, {live, live + (end - start)}});
+    CodeByAddress().Add(code);
+    code.ForAliases([](uint32_t first, uint32_t last) {
+        MarkExecutableGuardPages(first, last);
+        GuestFlat::RegisterExecutableRange(first, last);
+    });
+    g_executableWriteGuardEnabled.store(true, std::memory_order_release);
+}
+
+void UnregisterModuleCode(uint32_t owner) {
+    if (!owner) return;
+    std::lock_guard lock(ModMutex());
+    auto& ranges = ExecutableRanges();
+    std::erase_if(ranges, [&](TranslatedCode& code) {
+        if (code.owner != owner) return false;
+        Compare(code, 0, code.expected.size());
+        code.ForAliases([](uint32_t first, uint32_t last) {
+            MarkExecutableGuardPages(first, last, false);
+            GuestFlat::UnregisterExecutableRange(first, last);
+        });
+        CodeByAddress().Remove(code);
+        return true;
+    });
+    g_executableWriteGuardEnabled.store(!ranges.empty(), std::memory_order_release);
+}
+
+void CompareExecutableRange(uint32_t address, size_t length) {
+    std::lock_guard lock(ModMutex());
+    VisitGuestCode(address, length, [](TranslatedCode& code, uint32_t, size_t offset, size_t size) {
+        Compare(code, offset, size);
+    });
+}
+
+void ValidateAllExecutableCode() {
+    if (!g_executableWriteGuardEnabled.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(ModMutex());
+    for (auto& code : ExecutableRanges()) Compare(code, 0, code.expected.size());
+}
+
+void ValidateExecutableFrame() {
+    if (!g_executableWriteGuardEnabled.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(ModMutex());
+    static uint32_t slice = 0;
+    const auto now = Netplay::Clock::Now();
+    static auto previous = now;
+    // at least one slice per retrace, catching up after slow frames on either clock.
+    const auto elapsed = std::chrono::ceil<std::chrono::milliseconds>(now - previous).count();
+    previous = now;
+    const auto count = static_cast<uint32_t>(std::clamp<int64_t>((elapsed + 32) / 33, 1, TranslatedCode::kSlices));
+    for (auto& code : ExecutableRanges()) {
+        code.CheckFrame(slice, count, [&](size_t offset, size_t size) { Compare(code, offset, size); });
+    }
+    slice = (slice + count) % TranslatedCode::kSlices;
+}
+
+void ApplyLinkPatch(uint32_t address, const uint8_t* bytes, size_t length) {
+    auto* target = Memory::GetPointer(address, length);
+    std::lock_guard lock(ModMutex());
+    CodeByAddress().Intersections(address, length, [&](TranslatedCode& code, uint32_t at, size_t offset, size_t size) {
+        Compare(code, offset, size);
+        std::copy_n(bytes + (at - address), size, code.expected.data() + offset);
+    });
+    std::memcpy(target, bytes, length);
+}
+
+void RunRsoLinker(CpuContext* ctx, void (*body)(CpuContext*), std::span<const RsoLinkField> fields) {
+    if (fields.empty()) return body(ctx);
+    // guest sdk code retains its own list, callback and symbol resolution semantics.
+    // only original relocation fields may change, even if a flush happens inside it.
+    struct LinkScope {
+        std::span<const RsoLinkField> previous = g_linkFields;
+        std::vector<std::pair<uint32_t, uint32_t>> pages;
+
+        ~LinkScope() {
+            for (auto [first, last] : pages) GuestFlat::RegisterExecutableRange(first, last);
+            g_linkFields = previous;
+        }
+    } scope;
+    {
+        std::lock_guard lock(ModMutex());
+        for (auto& code : ExecutableRanges()) {
+            if (std::none_of(fields.begin(), fields.end(), [&](const auto& field) {
+                    return field.address >= code.start && field.address < code.end;
+                })) continue;
+            Compare(code, 0, code.expected.size());
+            code.ForAliases([&](uint32_t first, uint32_t last) {
+                scope.pages.emplace_back(first, last);
+                GuestFlat::UnregisterExecutableRange(first, last);
+            });
+        }
+    }
+    g_linkFields = fields;
+    body(ctx);
+    ValidateAllExecutableCode();
+}
 
 bool HandleExecutableWrite(uint32_t address, size_t length, uint64_t value) {
-    if (!ExecutableWriteGuardMayHit(address, length)) {
-        return false;
-    }
-
-    const auto hit = FindExecutableRange(address, length);
-    if (!hit.has_value()) {
-        return false;
-    }
-
-    ReportForbiddenExecutableWrite(address, length, value, *hit);
+    CheckExecutableWrite(address, length, value);
+    return false;
 }
 
-void CheckExecutableWrite(uint32_t address, size_t length, uint64_t value) {
-    if (!ExecutableWriteGuardMayHit(address, length)) {
-        return;
+void CheckExecutableWrite(uint32_t address, size_t length, uint64_t) {
+    if (!ExecutableWriteGuardMayHit(address, length)) return;
+    for (const auto& field : g_linkFields) {
+        if (address >= field.address && uint64_t(address) + length <= field.address + field.Width()) return;
     }
-
-    const auto hit = FindExecutableRange(address, length);
-    if (!hit.has_value()) {
-        return;
-    }
-
-    ReportForbiddenExecutableWrite(address, length, value, *hit);
-}
-
-[[noreturn]] void ReportForbiddenExecutableWrite(uint32_t address, size_t length, uint64_t value,
-                                                 const ExecutableRange& range) {
-    RT_LOG(RT_TAG_MOD) << "FATAL unsupported executable write" << std::endl;
-    std::cerr << "  address: 0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << address << std::endl;
-    std::cerr << "  value:   0x" << std::setw(16) << value << std::endl;
-    std::cerr << "  width:   " << std::dec << length << std::endl;
-    std::cerr << "  range:   0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << range.start
-              << "-0x" << std::setw(8) << range.end << " " << range.name << std::dec << std::endl;
-
-    if (auto* cpu = TryGetCpuContext()) {
-        std::cerr << "  caller pc: 0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << cpu->pc << std::endl;
-        std::cerr << "  caller lr: 0x" << std::setw(8) << cpu->lr << std::dec << std::endl;
-        SystemBridge::DumpCpuState(cpu);
-    } else {
-        std::cerr << "  caller pc: unavailable" << std::endl;
-    }
-
-    std::cerr << "  reason: executable runtime writes are forbidden" << std::endl;
-    std::ostringstream message;
-    message << "The game stopped because translated code attempted to write to executable memory at 0x"
-            << std::hex << std::uppercase << address
-            << ". Runtime executable patches are not supported in this build.";
-    ShowRuntimeFatalPopup("forbidden executable memory write", message.str());
-    std::abort();
+    std::lock_guard lock(ModMutex());
+    VisitGuestCode(address, length, [](const TranslatedCode& code, uint32_t at, size_t, size_t) {
+        CodeFailure(code, at, "the game attempted to overwrite translated code");
+    });
 }
 
 } // namespace RecompMod
+
+extern "C" void ValidateTranslatedCacheLine(uint32_t address) {
+    RecompMod::ValidateExecutableRange(address, 32);
+}

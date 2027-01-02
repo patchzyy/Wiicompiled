@@ -716,6 +716,11 @@ int CheckScalarNaNs()
     const double c = PpcBitCastToDoubleInline(0x7FF8000300000000ull);
     const double inf = std::numeric_limits<double>::infinity();
     int failures = 0;
+    for (auto op : {PpcFaddInline, PpcFsubInline, PpcFmulInline, PpcFdivInline}) {
+        if (PpcBitCastToU64Inline(op(a, b)) != 0x7FF8000100000000ull ||
+            PpcBitCastToU64Inline(op(b, a)) != 0xFFF8000200000000ull)
+            ++failures;
+    }
     for (auto op : {GenericFadds, GenericFsubs, GenericFmuls, GenericFdivs,
                     RoundedFadds, RoundedFsubs, RoundedFmuls, RoundedFdivs}) {
         if (PpcBitCastToU64Inline(op(a, b)) != 0x7FF8000100000000ull ||
@@ -740,6 +745,30 @@ int CheckScalarNaNs()
         }
     }
     return failures;
+}
+
+int CheckColdCalls()
+{
+#if defined(__AVX__) && defined(__clang__)
+    // keep all four doubles live across each helper, as in translated code.
+    auto check = [](auto operation) {
+        __m256d live = _mm256_set_pd(4.0, 3.0, 2.0, 1.0);
+        asm volatile("" : "+x"(live));
+        volatile float value = operation();
+        asm volatile("" : "+x"(live));
+        (void)value;
+        return _mm256_movemask_pd(_mm256_cmp_pd(live, _mm256_set_pd(4.0, 3.0, 2.0, 1.0), _CMP_EQ_OQ)) == 15;
+    };
+    for (double input : {std::numeric_limits<double>::quiet_NaN(), 0x1p-130}) {
+        if (!check([&] { return PpcForceSingleValueSlowInline(input); }) ||
+            !check([&] { return PpcRoundedFaddInline(input, input); }) ||
+            !check([&] { return PpcFaddsSingleInline(static_cast<float>(input), static_cast<float>(input)); })) {
+            std::fprintf(stderr, "cold floating point helper lost the upper vector lanes\n");
+            return 1;
+        }
+    }
+#endif
+    return 0;
 }
 
 int CheckMultiplyUnderflow(bool niActive)
@@ -1159,6 +1188,7 @@ int main()
         failures += CheckMixedChains(niActive);
         failures += CheckMixedMaddNaNs();
         failures += CheckScalarNaNs();
+        failures += CheckColdCalls();
         failures += CheckNiRecheck();
         failures += CheckShadowStoreBits(niActive);
     }

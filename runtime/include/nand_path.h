@@ -33,7 +33,9 @@ inline std::optional<std::filesystem::path> ExistingDirectory(const std::filesys
         RT_LOGF(RT_TAG_NAND, "ERROR: %s: %s\n", message,
                 RuntimeConfigFile::PathToUtf8(path).c_str());
     }
-    const char* advice = RuntimeConfigFile::NetplayRequested()
+    const char* advice = RuntimeConfigFile::ReplayRequested()
+        ? "Check the session file named by WIICOMPILED_REPLAY."
+        : RuntimeConfigFile::NetplayRequested()
         ? "Start a new netplay session from WiiWizard."
         : "Set [paths] nand_root in Config.toml and try again.";
     RT_LOGF(RT_TAG_NAND, "%s\n", advice);
@@ -102,7 +104,7 @@ inline bool CopyBootstrapFile(const std::filesystem::path& sourceRoot,
         return false;
     }
     std::filesystem::copy_file(source, destination, std::filesystem::copy_options::none, ec);
-    if (!ec && RuntimeConfigFile::NetplayRequested()) {
+    if (!ec && RuntimeConfigFile::IsolatedSession()) {
         // packaged files can be read-only. the guest owns its session copies.
         std::filesystem::permissions(destination, std::filesystem::perms::owner_read |
                                       std::filesystem::perms::owner_write, std::filesystem::perm_options::add, ec);
@@ -134,7 +136,7 @@ inline bool SeedMissingBootstrapFiles(const std::filesystem::path& root) {
     std::error_code ec;
     for (const std::string_view file : kBootstrapFiles) {
         // the host readme has platform-specific line endings and no guest data.
-        if (RuntimeConfigFile::NetplayRequested() && file == "shared2/wc24/mbox/Readme.txt") continue;
+        if (RuntimeConfigFile::IsolatedSession() && file == "shared2/wc24/mbox/Readme.txt") continue;
         const std::filesystem::path relativePath{std::string(file)};
         ec.clear();
         if (!CopyBootstrapFile(*payload, root, relativePath, ec)) {
@@ -178,8 +180,37 @@ inline std::filesystem::path CreateManagedNandRoot() {
     return root;
 }
 
+// recordings can be read-only. the run owns its copies.
+inline bool CopyWritable(const std::filesystem::path& from, const std::filesystem::path& to) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::copy(from, to, fs::copy_options::recursive, ec);
+    if (ec) return false;
+    for (fs::recursive_directory_iterator it(to, ec), end; !ec && it != end; it.increment(ec)) {
+        fs::permissions(it->path(), fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::add, ec);
+        if (ec) return false;
+    }
+    return !ec;
+}
+
+inline std::filesystem::path CreateReplayNandRoot(const std::filesystem::path& configured) {
+    const auto* plan = Replay::CurrentPlan();
+    if (!plan) FailNandRoot(Replay::CurrentSession().error.c_str());
+    const auto root = RuntimeNetplayNand::ClaimRoot(plan->work, ManagedNandRootPath(), configured);
+    if (!root) FailNandRoot("A replay needs an existing, empty work folder of its own", plan->work);
+    const bool started = plan->nand.empty() ? RuntimeNetplayNand::WriteSysconf(*root, kGame.RegionLetter())
+                                            : CopyWritable(plan->nand, *root);
+    std::error_code ec;
+    std::filesystem::create_directories(*root / "tmp", ec);
+    if (!started || ec || !SeedMissingBootstrapFiles(*root)) FailNandRoot("Unable to prepare the NAND of this replay", *root);
+    return *root;
+}
+
 inline std::filesystem::path ResolveNandRootPath() {
     const std::string configPath = RuntimeConfigFile::NandRoot();
+    if (RuntimeConfigFile::ReplayRequested()) {
+        return CreateReplayNandRoot(configPath.empty() ? std::filesystem::path{} : ResolveConfiguredPath(configPath));
+    }
     if (const auto& directory = RuntimeConfigFile::NetplayDirectory()) {
         const auto configured = configPath.empty() ? std::filesystem::path{} : ResolveConfiguredPath(configPath);
         const auto root = RuntimeNetplayNand::ClaimRoot(*directory, ManagedNandRootPath(), configured);
@@ -210,7 +241,7 @@ inline std::filesystem::path DiscoverNandRootPath() {
         const auto resolved = ResolveNandRootPath();
         std::string error;
         const ConsoleRegion console = ConsoleRegionOf(kGame.RegionLetter());
-        const auto serialSeed = RuntimeConfigFile::NetplayRequested() ? RuntimeNetplayNand::kSerialSeed : std::time(nullptr);
+        const auto serialSeed = RuntimeConfigFile::IsolatedSession() ? RuntimeNetplayNand::kSerialSeed : std::time(nullptr);
         if (!RuntimeNandSettings::Ensure(resolved, error,
                 {console.area, console.model, console.productCode, console.video, console.gameRegion}, serialSeed)) {
             FailNandRoot(error.c_str(), RuntimeNandSettings::FilePath(resolved));

@@ -1,19 +1,38 @@
-# publishes one tag from package.yml with gh. a release that is already out never changes.
+# publish a previously examined candidate without rebuilding or rewriting any files.
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory)][string]$Tag,
     [Parameter(Mandatory)][string]$ArtifactRoot,
+    [Parameter(Mandatory)][string[]]$Report,
     [string]$Rids
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ReleaseRules.ps1')
 $release = Get-ReleasePlan $Tag (Get-PinnedVersion)
-
-function Invoke-Gh([string[]]$Arguments) {
-    $output = gh @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "gh $($Arguments[0..2] -join ' ') failed with exit code $LASTEXITCODE." }
-    return $output
+if ($release.Kind -eq 'build') { throw 'A release tag is required.' }
+$verify = @((Join-Path $PSScriptRoot '../tests/exam/exam.py'), 'verify', '--candidate', $ArtifactRoot)
+foreach ($file in $Report) { $verify += @('--report', $file) }
+& python @verify
+if ($LASTEXITCODE -ne 0) { throw 'The candidate did not pass the exam.' }
+$manifestPath = Get-ReleaseFile $ArtifactRoot 'sdk.json'
+$manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+if ($manifest.version -cne $release.Version) { throw "The examined candidate is not for $Tag." }
+Assert-ReleaseCommit $manifest.commit
+foreach ($file in $Report) {
+    $exam = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+    Assert-ReleaseCommit $exam.commit
+    Assert-ReleaseCommit $exam.sdk.commit
+    if ($exam.commit -cne $manifest.commit -or $exam.sdk.commit -cne $manifest.commit -or
+        $exam.sdk.version -cne $manifest.version -or $exam.sdk.buildId -cne $manifest.buildId) {
+        throw "Exam report $file does not match the candidate commit and SDK."
+    }
+}
+$platforms = @($manifest.platforms.PSObject.Properties.Name)
+if (-not $platforms.Count) { throw 'The examined candidate has no platforms.' }
+$examinedRids = @(Get-PublishRids ($platforms -join ','))
+if ($Rids -and (Compare-Object $examinedRids @(Get-PublishRids $Rids))) {
+    throw 'The requested platforms differ from the examined candidate.'
 }
 
 function Get-Releases {
@@ -39,17 +58,17 @@ function Get-Assets([string]$Name) {
 }
 
 $releases = @(Get-Releases)
+Assert-ReleaseTagCommit $Tag $manifest.commit
 $published = Test-Published $releases $Tag
 if ($published) {
     Write-Host "$Tag is already published and stays as it is."
 } else {
-    $assets = @(Get-PublishRids $Rids | ForEach-Object { Get-ReleaseFile $ArtifactRoot "WiiCompiled-SDK-$_.zip" })
-    $assets += Get-ReleaseFile $ArtifactRoot 'sdk.json'
-    $options = @('--title', $Tag, '--verify-tag', '--generate-notes')
+    $assets = @($examinedRids | ForEach-Object { Get-ReleaseFile $ArtifactRoot "WiiCompiled-SDK-$_.zip" })
+    $assets += $manifestPath
+    $options = @('--title', $Tag, '--verify-tag', '--target', $manifest.commit, '--generate-notes')
     if ($release.Kind -eq 'stable') {
         # Wheel Wizard looks for exactly these names.
-        foreach ($name in 'WiiCompiled-Setup.exe', 'WiiCompiled-Setup-x86_64.AppImage',
-            'WiiCompiled-Setup-aarch64.AppImage', 'WiiCompiled-Setup.pkg', 'WiiCompiled-Setup-macos.run') {
+        foreach ($name in 'WiiCompiled-Setup.exe', 'WiiCompiled-Setup-x86_64.AppImage') {
             $assets += Get-ReleaseFile $ArtifactRoot $name
         }
     } else {
@@ -82,19 +101,33 @@ function Get-PublishedSdk([string]$Name) {
 try {
     $new = Get-PublishedSdk $Tag
     if (-not $new.Release -or $new.Release.Tag -cne $Tag) { throw "sdk.json of $Tag has another version." }
+    if ((Get-FileHash -LiteralPath $new.File).Hash -cne (Get-FileHash -LiteralPath $manifestPath).Hash) {
+        throw "Published sdk.json of $Tag differs from the examined candidate."
+    }
     $current = $Tag
     if (Test-Published $releases 'nightly') {
         $old = $null
         # the file is gone when an earlier upload was interrupted.
-        if ((Get-Assets 'nightly').Names -ccontains 'sdk.json') { $old = (Get-PublishedSdk 'nightly').Release }
-        if (-not $old -or (Test-NewerRelease $release $old)) {
-            Invoke-Gh @('release', 'upload', 'nightly', $new.File, '--clobber')
+        $pointer = Get-Assets 'nightly'
+        if (-not $pointer.IsPrerelease) { throw 'The nightly pointer is not a pre-release.' }
+        if ($pointer.Names -ccontains 'sdk.json') { $old = Get-PublishedSdk 'nightly' }
+        if ($old -and $old.Release -and (Test-NewerRelease $old.Release $release)) {
+            $current = $old.Release.Tag
         } else {
-            $current = $old.Tag
+            # only the rolling alias moves, and only by fast-forward
+            if ((Get-ReleaseTagCommit 'nightly') -cne $manifest.commit) {
+                Invoke-Gh @('api', '--method', 'PATCH', 'repos/{owner}/{repo}/git/refs/tags/nightly',
+                    '-f', "sha=$($manifest.commit)") | Out-Null
+                Assert-ReleaseTagCommit 'nightly' $manifest.commit
+            }
+            if (-not $old -or (Get-FileHash -LiteralPath $old.File).Hash -cne (Get-FileHash -LiteralPath $new.File).Hash) {
+                Invoke-Gh @('release', 'upload', 'nightly', $new.File, '--clobber')
+            }
         }
     } else {
+        Assert-ReleaseTagCommit 'nightly' $manifest.commit -AllowMissing
         Remove-Drafts $releases 'nightly'
-        Invoke-Gh @('release', 'create', 'nightly', $new.File, '--target', 'main', '--prerelease', '--latest=false',
+        Invoke-Gh @('release', 'create', 'nightly', $new.File, '--target', $manifest.commit, '--prerelease', '--latest=false',
             '--title', 'Nightly', '--notes', 'Points WiiWizard to the newest nightly SDK.')
     }
     Write-Host "nightly points to $current"

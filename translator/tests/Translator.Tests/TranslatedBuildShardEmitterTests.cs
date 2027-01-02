@@ -48,6 +48,8 @@ public sealed class TranslatedBuildShardEmitterTests
                 extern "C" void func_80001000(CpuContext* ctx) {
                     InvokeDirectCpu<0x80002000u>(ctx);
                 }
+                // RECOMP_STATE_FREE_ABI address=0x80001000 symbol=caller_specialized gpr_in=0x00000000
+                // RECOMP_STATE_FREE_ABI address=0x80001000 symbol=caller_default gpr_in=0x00000000
                 // RECOMP_REGISTRATION base 0x80001000 func_80001000 preserves=true fpr_mask=0x00000000
                 """;
             const string target = """
@@ -115,6 +117,23 @@ public sealed class TranslatedBuildShardEmitterTests
             Assert.Equal(1, first.ProfileSensitiveCallerCount);
             Assert.Equal(1, first.ModFunctionCount);
             Assert.False(File.Exists(Path.Combine(root, "mod", "code.map")));
+
+            var inventory = File.ReadAllLines(Path.Combine(output, "fastgen.tsv"));
+            Assert.Equal("fastgen\t1", inventory[0]);
+            var rows = inventory.Skip(1).Select(row => row.Split('\t')).ToArray();
+            Assert.All(rows, row => Assert.Equal(4, row.Length));
+            Assert.Equal("shared\tdsp\tdsp_programs.cpp\t-", inventory[^1]);
+            Assert.Equal(Directory.GetFiles(output, "*.cpp", SearchOption.AllDirectories)
+                    .Select(path => Path.GetRelativePath(output, path).Replace('\\', '/')).Order(StringComparer.Ordinal),
+                rows.Where(row => row[1] != "dsp").Select(row => row[2]).Distinct().Order(StringComparer.Ordinal));
+            Assert.Equal(new[]
+            {
+                "shared function func_80002000",
+                "base function func_80001000", "base variant caller_specialized", "base variant caller_default",
+                "mod function func_80001000", "mod variant caller_specialized", "mod variant caller_default",
+                "mod function rr_80002000",
+                "base registration 2", "base dispatch 3", "mod registration 3", "mod dispatch 3", "shared dsp -"
+            }, rows.Select(row => $"{row[0]} {row[1]} {row[3]}"));
 
             var shard = Directory.GetFiles(Path.Combine(output, "base_portable_sensitive"), "*.cpp").Single();
             var shardText = File.ReadAllText(shard);

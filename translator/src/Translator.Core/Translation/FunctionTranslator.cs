@@ -156,6 +156,7 @@ public sealed record FunctionDiscoveryResult(
 public sealed class FunctionTranslator
 {
     private readonly ProgramImage _image;
+    private readonly bool _guardCode;
     private readonly IGuestFunctionAbiProvider _guestAbiProvider;
 
     /// <summary>
@@ -167,8 +168,10 @@ public sealed class FunctionTranslator
 
     public FunctionTranslator(
         ProgramImage image,
-        IGuestFunctionAbiProvider? guestAbiProvider = null)
+        IGuestFunctionAbiProvider? guestAbiProvider = null,
+        bool guardCode = false)
     {
+        _guardCode = guardCode;
         _image = image;
         _guestAbiProvider = guestAbiProvider ?? new InferredGuestFunctionAbiProvider(_image);
     }
@@ -294,7 +297,7 @@ public sealed class FunctionTranslator
         }
 
         // Lift to linear IR.
-        var lifter = new PpcLifter();
+        var lifter = new PpcLifter { GuardCode = _guardCode };
         var liftSw = Stopwatch.StartNew();
         var lifted = lifter.Lift(
             instructions,

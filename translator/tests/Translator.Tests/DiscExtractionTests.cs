@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using WiiCompiled.Setup.Common;
@@ -17,6 +16,26 @@ public sealed class DiscExtractionTests : IDisposable
     };
 
     public DiscExtractionTests() => Directory.CreateDirectory(_root);
+
+    [Fact]
+    public void EmptyPublicationKeepsTheLastRollback()
+    {
+        var transaction = new InstallTransaction(Path.Combine(_root, "setup"));
+        var live = Path.Combine(_root, "main.dol");
+        var incoming = Path.Combine(_root, "new.dol");
+        File.WriteAllText(live, "original");
+        File.WriteAllText(incoming, "replacement");
+        transaction.Replace([new Replacement(live, incoming, true)], CancellationToken.None);
+        var published = Snapshot();
+
+        transaction.Replace([], CancellationToken.None);
+        Assert.Throws<OperationCanceledException>(() => transaction.Replace([], new CancellationToken(true)));
+        Assert.Equal(published, Snapshot());
+        transaction.RollBack();
+        Assert.Equal("original", File.ReadAllText(live));
+        transaction.RollBack();
+        Assert.Equal("replacement", File.ReadAllText(live));
+    }
 
     [Theory]
     [InlineData("exit")]
@@ -417,8 +436,14 @@ public sealed class DiscExtractionTests : IDisposable
         if (OperatingSystem.IsWindows()) return;
         var stage = Directory.CreateDirectory(Path.Combine(_root, ".extract-stage-99999999")).FullName;
         var tool = Path.Combine(_root, "nodtool");
-        File.Copy("/bin/sleep", tool);
-        using var writer = Process.Start(new ProcessStartInfo(tool, "30") { UseShellExecute = false })!;
+        // some coreutils builds choose the applet from the executable name
+        File.Copy("/bin/sh", tool);
+        using var writer = Process.Start(new ProcessStartInfo(tool)
+        {
+            ArgumentList = { "-c", "read -r line" },
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+        })!;
         try
         {
             using var lease = DiscTool.OpenAssets(_root);
@@ -426,7 +451,7 @@ public sealed class DiscExtractionTests : IDisposable
         }
         finally
         {
-            writer.Kill();
+            writer.StandardInput.Close();
             await writer.WaitForExitAsync();
         }
         using (DiscTool.OpenAssets(_root)) { }
@@ -518,6 +543,9 @@ public sealed class DiscExtractionTests : IDisposable
 
     [Theory]
     [InlineData(null)]
+    [InlineData("")]
+    [InlineData("10")]
+    [InlineData("true")]
     [InlineData("10x0")]
     public void InvalidShellJournalBlocksCliWithoutChangingAssets(string? bits)
     {
@@ -684,27 +712,9 @@ public sealed class DiscExtractionTests : IDisposable
     }
 
     [Fact]
-    public async Task ShellRefusesPendingCliPublicationBeforeStartingNodtool()
+    public void ShellJournalRestoresPartialOriginalsAtEveryPublicationBoundary()
     {
-        if (OperatingSystem.IsWindows()) return;
-        Seed(clean: true);
-        Interrupt(3, originals: true, committed: false);
-        File.WriteAllText(Path.Combine(_root, "image"), "disc");
-        var prior = Snapshot();
-        var result = await RunShell();
-        Assert.NotEqual(0, result.Code);
-        Assert.Contains("CLI disc extraction is active or pending", result.Error);
-        Assert.Equal(prior, Snapshot());
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task ShellJournalRestoresPartialOriginalsAtEveryPublicationBoundary(bool useCli)
-    {
-        if (!useCli && OperatingSystem.IsWindows()) return;
         string[] names = ["DATA", ".data-manifest", "main.dol", "StaticR.rel"];
-        File.WriteAllText(Path.Combine(_root, "image"), "disc");
         for (var mask = 0; mask < 16; mask++)
         for (var moves = 0; moves <= 8; moves++)
         {
@@ -729,7 +739,7 @@ public sealed class DiscExtractionTests : IDisposable
                 }
                 if (moves > 2 * i + 1) WriteEntry(live, names[i], "new");
             }
-            await RecoverShellJournal(useCli);
+            using (DiscTool.OpenAssets(_root)) { }
             Assert.Equal(prior, Snapshot());
         }
 
@@ -744,80 +754,19 @@ public sealed class DiscExtractionTests : IDisposable
         }
     }
 
-    [Theory]
-    [InlineData("")]
-    [InlineData("10")]
-    [InlineData("true")]
-    public async Task ShellInvalidJournalPreservesAllEntries(string originals)
+    [Fact]
+    public void ShellCommittedJournalRetainsNewAssets()
     {
-        if (OperatingSystem.IsWindows()) return;
         Seed(clean: true);
-        File.WriteAllText(Path.Combine(_root, "image"), "disc");
-        var journal = Path.Combine(_root, ".disc-shell-publication");
-        Directory.CreateDirectory(journal);
-        File.WriteAllText(Path.Combine(journal, "originals"), originals);
-        var prior = Snapshot();
-        var result = await RunShell();
-        Assert.NotEqual(0, result.Code);
-        Assert.Contains("invalid extraction journal", result.Error);
-        Assert.Equal(prior, Snapshot());
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task ShellCommittedJournalRetainsNewAssets(bool useCli)
-    {
-        if (!useCli && OperatingSystem.IsWindows()) return;
-        Seed(clean: true);
-        File.WriteAllText(Path.Combine(_root, "image"), "disc");
         File.WriteAllText(Path.Combine(_root, ".data-manifest"), "new");
         var journal = Path.Combine(_root, ".disc-shell-publication");
         Directory.CreateDirectory(journal);
         File.WriteAllText(Path.Combine(journal, "originals"), "1111");
         File.WriteAllText(Path.Combine(journal, "committed"), "");
         File.WriteAllText(Path.Combine(journal, "main.dol"), "old");
-        await RecoverShellJournal(useCli);
+        using (DiscTool.OpenAssets(_root)) { }
         Assert.Equal("dol", File.ReadAllText(Path.Combine(_root, "main.dol")));
         Assert.False(Directory.Exists(journal));
-    }
-
-    private async Task RecoverShellJournal(bool useCli)
-    {
-        if (useCli)
-        {
-            using var lease = DiscTool.OpenAssets(_root);
-        }
-        else if (!OperatingSystem.IsWindows())
-        {
-            var result = await RunShell();
-            Assert.NotEqual(0, result.Code);
-            Assert.Contains("nodtool could not read", result.Error);
-        }
-    }
-
-    [UnsupportedOSPlatform("windows")]
-    private async Task<(int Code, string Error)> RunShell()
-    {
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Launcher", "macos", "extract-disc.command")))
-            directory = directory.Parent;
-        Assert.NotNull(directory);
-        var script = Path.Combine(directory!.FullName, "Launcher", "macos", "extract-disc.command");
-        var nodtool = Path.Combine(_root, "nodtool");
-        File.WriteAllText(nodtool, "#!/bin/sh\nexit 1\n");
-        File.SetUnixFileMode(nodtool, UnixFileMode.UserRead | UnixFileMode.UserExecute | UnixFileMode.UserWrite);
-        var start = new ProcessStartInfo("/bin/bash")
-        {
-            ArgumentList = { script, "--game", Path.Combine(_root, "image"), "--assets-dir", _root, "--nodtool", nodtool },
-            RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false
-        };
-        using var process = Process.Start(start)!;
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
-        await stdout;
-        return (process.ExitCode, await stderr);
     }
 
     private void Interrupt(int moves, bool originals, bool committed, bool markerMissing = false, bool[]? flags = null)
@@ -918,8 +867,10 @@ public sealed class DiscExtractionTests : IDisposable
                 File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
         using var lease = DiscTool.OpenAssets(_root);
-        return await DiscTool.ValidateAndExtractAsync(mode, [Release], _root, _root, script,
+        using var disc = await DiscTool.ValidateAndExtractAsync(mode, [Release], _root, _root, script,
             new DelegatingInstallReporter(_ => { }), token);
+        new InstallTransaction(Path.Combine(_root, "setup")).Replace(DiscTool.Replace(_root, disc, keep: false), token);
+        return disc.Release;
     }
 
     private void Seed(bool clean = false)

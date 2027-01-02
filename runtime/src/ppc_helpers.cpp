@@ -7,6 +7,7 @@
 #include "guest_flat_memory.h"
 #include "memory.h"
 #include "netplay_clock.h"
+#include "replay_config.h"
 #include "runtime_log.h"
 #include "timebase_contract.h"
 
@@ -114,6 +115,8 @@ constexpr int64_t DaysFromCivil(int64_t y, unsigned m, unsigned d)
 // The Wii RTC holds local time; the OS counts ticks from 2000-01-01.
 uint64_t InitialTimeBase()
 {
+    // every recording and playback starts on the same date.
+    if (RuntimeConfigFile::ReplayRequested()) return Netplay::Clock::kEpoch;
     const std::time_t now = std::time(nullptr);
     std::tm local{};
 #if defined(_WIN32)
@@ -1001,6 +1004,7 @@ extern "C" int32_t memset_zero_32(int32_t address)
     try {
         // Try fast path: get direct pointer to memory
         uint8_t* ptr = Memory::GetPointer(static_cast<uint32_t>(address), 32);
+        RecompMod::CheckExecutableWrite(static_cast<uint32_t>(address), 32, 0);
         std::memset(ptr, 0, 32);
     } catch (...) {
         // Fallback or MMIO (rare for dcbz): write using scalar helpers

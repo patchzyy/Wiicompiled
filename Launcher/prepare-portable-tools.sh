@@ -91,7 +91,8 @@ mkdir -p "$downloads"
 
 source "$script_dir/download-verified.sh"
 
-if [[ -x "$toolchain_dir/bin/clang" && -x "$toolchain_dir/bin/ninja" && -x "$toolchain_dir/bin/cmake" \
+if [[ -x "$toolchain_dir/bin/clang" && -x "$toolchain_dir/bin/llvm-objdump" \
+      && -x "$toolchain_dir/bin/ninja" && -x "$toolchain_dir/bin/cmake" \
       && -f "$toolchain_dir/libstdc++/lib/libstdc++.so" ]]; then
     echo "prepare-portable-tools.sh: reusing existing toolchain at $toolchain_dir"
     exit 0
@@ -122,12 +123,13 @@ src="$extract_root/${llvm_archive_name%.tar.xz}"
 
 echo "prepare-portable-tools.sh: pruning to the minimal compile+link toolchain..."
 
-# clang: the real driver executable plus the clang/clang++ symlinks CMake/local-build.sh invoke.
-# Stripped: debug symbols are dead weight for a bundled compiler nobody will debug.
+# keep the C++ driver name when the exam resolves its compiler path
 cp -a "$src/bin/clang-22" "$work/bin/"
 strip "$work/bin/clang-22"
 ln -s clang-22 "$work/bin/clang"
-ln -s clang "$work/bin/clang++"
+ln "$work/bin/clang-22" "$work/bin/clang++"
+cp -L "$src/bin/llvm-objdump" "$work/bin/"
+strip "$work/bin/llvm-objdump"
 
 # lld: linked via -fuse-ld=lld, which clang resolves by looking for ld.lld next to itself first -
 # see local-build.sh's --fuse-ld option.

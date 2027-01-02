@@ -1,5 +1,6 @@
 
 #include "nand_commit.h"
+#include "netplay_clock.h"
 #include "netplay_config.h"
 
 #include <condition_variable>
@@ -184,7 +185,7 @@ int32_t CommitNow(const Request& request) noexcept {
 std::shared_ptr<Pending> CommitAsync(Request request) {
     auto pending = std::make_shared<Pending>();
     // keep the queued guest callback, but don't let host io reorder its completion.
-    if (RuntimeConfigFile::NetplayRequested() || !StartWorker()) {
+    if (RuntimeConfigFile::NetplayRequested() || Netplay::Clock::Enabled() || !StartWorker()) {
         pending->result = CommitNow(request);
         pending->done.store(true, std::memory_order_release);
         return pending;

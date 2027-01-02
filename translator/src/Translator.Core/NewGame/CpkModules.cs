@@ -6,11 +6,11 @@ namespace Translator.Core.NewGame;
 
 public static class CpkModules
 {
-    public static IEnumerable<(string Name, byte[] Data)> Read(string path)
+    public static IEnumerable<(string Name, byte[] Data)> Read(Func<Stream> open)
     {
         try
         {
-            using var file = TrackedFs.OpenRead(path);
+            using var file = open();
             return Read(file);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

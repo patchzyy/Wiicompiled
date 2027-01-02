@@ -1,4 +1,5 @@
 #include "guest_abi/memory.h"
+#include "exec_guard_test_support.h"
 
 #include <array>
 #include <fstream>

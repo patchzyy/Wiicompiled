@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>wiicompiled-build</AssemblyName>
+    <RootNamespace>WiiCompiled.Builder.Cli</RootNamespace>
+    <Product>WiiCompiled</Product>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="WiiCompiled.Builder.Tests" />
+    <ProjectReference Include="../WiiCompiled.Builder/WiiCompiled.Builder.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,6 +1,8 @@
 // OSLink and OSUnlink for modules the translator already linked. the game loads a .rel wherever it
 // likes and keeps its header there, but the code, data and bss live at the module's home.
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -14,6 +16,8 @@
 #include "isa/big_endian.h"
 #include "memory.h"
 #include "rel_modules.h"
+#include "recomp_mod_loader.h"
+#include "translated_code.h"
 #include "runtime_log.h"
 
 namespace {
@@ -44,6 +48,7 @@ void Rebase(uint32_t address, uint32_t base) { Memory::Write32(address, base + M
 
 [[noreturn]] void Fail(uint32_t header, const char* why) {
     std::ostringstream message;
+    if (RecompMod::CodeValidationEnabled()) message << "Pack " << RecompMod::CodeValidationName() << ": ";
     message << "The game loaded REL module " << Memory::Read32(header) << " at 0x" << std::hex << std::uppercase
             << header << ", " << why;
     throw std::runtime_error(message.str());
@@ -64,6 +69,108 @@ uint32_t SectionTableEnd(const RelModule& module) {
     if (table < kAlign || table > size || count > (size - table) / 8)
         throw std::runtime_error("Invalid REL section table.");
     return table + count * 8;
+}
+
+struct RetainedRel {
+    uint32_t header;
+    uint32_t imports;
+    uint32_t size;
+};
+
+// only a previously verified fixed link can account for missing bytes on a relink.
+std::unordered_map<uint32_t, RetainedRel> g_retained;
+std::unordered_map<uint32_t, RetainedRel> g_linked;
+
+void VerifyLiveImports(const RelModule& module, uint32_t header) {
+    const auto it = g_linked.find(module.home);
+    if (it == g_linked.end() || it->second.header != header ||
+        it->second.imports != Memory::Read32(header + kImports) ||
+        it->second.size != Memory::Read32(header + kImportSize))
+        Fail(header, "with a changed import table.");
+    const auto& link = it->second;
+    const uint32_t table = BigEndian::Read32(module.original + kImports);
+    const uint32_t file = link.imports - table;
+    for (uint32_t pos = 0; pos < link.size; pos += 8) {
+        const auto* expected = module.original + table + pos;
+        uint32_t stream = BigEndian::Read32(expected + 4);
+        if (Memory::Read32(link.imports + pos) != BigEndian::Read32(expected) ||
+            Memory::Read32(link.imports + pos + 4) != file + stream)
+            Fail(header, "with a changed relocation pointer.");
+        const uint32_t id = BigEndian::Read32(expected);
+        if (!id || id == module.id) continue;
+        for (;;) {
+            if (stream > module.originalSize || module.originalSize - stream < 8 ||
+                std::memcmp(ModuleRange(file, stream, 8), module.original + stream, 8))
+                Fail(header, "with a changed relocation stream.");
+            if (module.original[stream + 2] == 203) break;
+            stream += 8;
+        }
+    }
+}
+
+bool MatchesOriginal(const RelModule& module, uint32_t header) {
+    if (g_linked.contains(module.home)) return false;
+    const auto* raw = module.original;
+    const auto size = module.originalSize;
+    if (!raw || size < SectionTableEnd(module)) return false;
+    const auto word = [&](uint32_t field) { return BigEndian::Read32(raw + field); };
+    const auto same = [&](uint32_t base, uint32_t from, uint32_t to) {
+        return from <= to && to <= size && Memory::Contains(base, to) &&
+               !std::memcmp(ModuleRange(base, from, to - from), raw + from, to - from);
+    };
+    const uint32_t moved = Memory::Read32(header + kImports) - word(kImports);
+    const uint32_t file = header + moved;
+    const uint32_t imports = word(kImports);
+    const uint32_t retained = Memory::Read32(header + kImportSize);
+    const uint32_t total = word(kImportSize);
+    if (retained > total || imports > size || total > size - imports || retained % 8) return false;
+
+    // the game may have copied the resident part and rebased its two table pointers.
+    if (!same(header, 0, kRelocations) ||
+        Memory::Read32(header + kRelocations) != word(kRelocations) + moved ||
+        !same(header, kEntrySections, SectionTableEnd(module))) return false;
+    const bool shortened = retained != total;
+    if (shortened) {
+        const auto prior = g_retained.find(module.home);
+        if (prior == g_retained.end() || prior->second.header != header ||
+            prior->second.imports != file + imports || prior->second.size != retained) return false;
+    }
+    if (!moved && !shortened) return same(header, 0, size);
+
+    // check what actually gets copied as well as the detached file.
+    const uint32_t table = word(kSectionTable);
+    for (uint32_t i = 1; i < word(kSectionCount); ++i) {
+        const uint32_t entry = table + i * 8;
+        const uint32_t offset = word(entry) & ~1u;
+        const uint32_t length = word(entry + 4);
+        if (offset && length && (offset > size || length > size - offset ||
+                                 !same(header, offset, offset + length))) return false;
+    }
+    if (!shortened && (!same(file, 0, imports) || !same(file, imports + total, size))) return false;
+    for (uint32_t entry = imports; entry < imports + retained; entry += 8) {
+        const auto* item = ModuleRange(file, entry, 8);
+        uint32_t stream = word(entry + 4);
+        if (BigEndian::Read32(item) != word(entry) || BigEndian::Read32(item + 4) != stream + moved)
+            return false;
+        if (shortened) {
+            for (;;) {
+                if (stream > size || size - stream < 8 || !same(file, stream, stream + 8)) return false;
+                if (raw[stream + 2] == 203) break;
+                stream += 8;
+            }
+        }
+    }
+    return true;
+}
+
+void RegisterModule(const RelModule& module) {
+    if (!RecompMod::CodeValidationEnabled()) return;
+    const auto name = std::string(module.rsoSize ? "RSO " : "REL ") + std::to_string(module.id);
+    for (const auto& code : std::span(module.code, module.codeCount)) {
+        if (code.start < module.home || code.end > module.bss || code.start >= code.end)
+            throw std::runtime_error("Invalid module code range.");
+        RecompMod::RegisterExecutableRange(code.start, code.end, name, module.home);
+    }
 }
 
 // ids can repeat, so the header and section table say which file this is
@@ -91,12 +198,17 @@ bool Matches(const RelModule& module, uint32_t header) {
 const RelModule& FindModule(uint32_t header) {
     const uint32_t id = Memory::Read32(header);
     bool listed = false;
+    bool changed = false;
     const RelModule* shortened = nullptr;
     bool ambiguous = false;
     for (const RelModule& module : RelModules()) {
         if (module.rsoSize || module.id != id) continue;
         listed = true;
         if (!Matches(module, header)) continue;
+        if (RecompMod::CodeValidationEnabled() && !MatchesOriginal(module, header)) {
+            changed = true;
+            continue;
+        }
         if (Memory::Read32(header + kImportSize) == BigEndian::Read32(module.image + kImportSize))
             return module;
         if (shortened) ambiguous = true;
@@ -104,6 +216,7 @@ const RelModule& FindModule(uint32_t header) {
     }
     if (ambiguous) Fail(header, "with an ambiguous fixed module header.");
     if (shortened) return *shortened;
+    if (changed) Fail(header, "but its bytes do not match the translated module or it is already loaded.");
     Fail(header, listed ? "but it is not a file recomp.yml names, or it is already linked."
                         : "which is not listed under rels in recomp.yml.");
 }
@@ -123,7 +236,10 @@ const RelModule& FindLinkedModule(uint32_t header) {
             const uint32_t home = offset & ~1u ? module.home + offset : size ? module.bss : offset;
             linked = Memory::Read32(header + entry) == home && Memory::Read32(header + entry + 4) == size;
         }
-        if (linked) return module;
+        if (linked) {
+            if (RecompMod::CodeValidationEnabled()) VerifyLiveImports(module, header);
+            return module;
+        }
     }
     Fail(header, "but it is not linked.");
 }
@@ -149,13 +265,18 @@ void RebaseImports(const RelModule& module, uint32_t header, uint32_t table, uin
 
 // keep the translated homes, but expose a cross-module reference only while its provider is linked.
 struct ImportPatch {
-    uint8_t* target;
+    uint32_t address;
     uint32_t mask;  // zero for a halfword
     uint32_t value;
 
     void Apply() const {
-        if (!mask) BigEndian::Write16(target, static_cast<uint16_t>(value));
-        else BigEndian::Write32(target, (BigEndian::Read32(target) & ~mask) | (value & mask));
+        const size_t length = mask ? 4 : 2;
+        auto* target = Memory::GetPointer(address, length);
+        std::array<uint8_t, 4> bytes;
+        if (!mask) BigEndian::Write16(bytes.data(), static_cast<uint16_t>(value));
+        else BigEndian::Write32(bytes.data(), (BigEndian::Read32(target) & ~mask) | (value & mask));
+        if (RecompMod::CodeValidationEnabled()) RecompMod::ApplyLinkPatch(address, bytes.data(), length);
+        else std::memcpy(target, bytes.data(), length);
     }
 };
 
@@ -213,10 +334,14 @@ void CollectPatches(std::vector<ImportPatch>& patches, const RelModule& module, 
             if (type == 5) value >>= 16;
             if (type == 6) value = (value + 0x8000u) >> 16;
             if (type >= 10) value -= address;
-        } else if (type == 10 && Memory::Read8(header + kEntrySections + 2)) {
-            value = Memory::Read32(header + kEntryPoints + 8) - address;
+        } else if (type == 10 && module.image[kEntrySections + 2]) {
+            const auto index = module.image[kEntrySections + 2];
+            const uint32_t unresolved = GetSection(module, index).address +
+                                        BigEndian::Read32(module.image + kEntryPoints + 8);
+            value = unresolved - address;
         }
-        patches.push_back({ModuleRange(section.address, static_cast<uint32_t>(offset), width), mask, value});
+        ModuleRange(section.address, static_cast<uint32_t>(offset), width);
+        patches.push_back({address, mask, value});
     }
 }
 
@@ -276,13 +401,24 @@ const RelModule& FindRso(uint32_t header) {
             std::memcmp(ModuleRange(header, table, count * 8), module.image + table, count * 8) != 0) continue;
         if (module.rsoSize < kRsoHeader) continue;
         const auto* file = ModuleRange(header, 0, module.rsoSize);
-        uint32_t id = 2166136261u;
-        for (uint32_t i = 8; i < module.rsoSize; ++i) id = (id ^ file[i]) * 16777619u;
-        if (id != module.id) continue;
+        if (RecompMod::CodeValidationEnabled()) {
+            // the first two words are live list links, not part of the object payload.
+            if (!module.original || module.originalSize != module.rsoSize ||
+                std::memcmp(file + 8, module.original + 8, module.rsoSize - 8)) continue;
+        } else {
+            uint32_t id = 2166136261u;
+            for (uint32_t i = 8; i < module.rsoSize; ++i) id = (id ^ file[i]) * 16777619u;
+            if (id != module.id) continue;
+        }
         if (match) throw std::runtime_error("Ambiguous RSO header and section table.");
         match = &module;
     }
-    if (!match) throw std::runtime_error("Unknown or already linked RSO.");
+    if (!match) {
+        std::ostringstream why;
+        if (RecompMod::CodeValidationEnabled()) why << "Pack " << RecompMod::CodeValidationName() << ": ";
+        why << "Unknown, changed or already linked RSO at 0x" << std::hex << std::uppercase << header;
+        throw std::runtime_error(why.str());
+    }
     return *match;
 }
 
@@ -299,6 +435,11 @@ extern "C" uint32_t RSOLocateObject_HLE(uint32_t header, uint32_t bss, uint32_t 
     if (bssSize != module.end - module.bss) throw std::runtime_error("Invalid RSO bss size.");
     auto* home = ModuleRange(module.home, 0, module.end - module.home);
     auto* guestBss = mode < 2 && bssSize ? ModuleRange(bss, 0, bssSize) : nullptr;
+    if (RecompMod::CodeValidationEnabled()) {
+        RecompMod::CheckExecutableWrite(header, module.rsoSize, 0);
+        RecompMod::CheckExecutableWrite(module.home, module.end - module.home, 0);
+        if (guestBss) RecompMod::CheckExecutableWrite(bss, bssSize, 0);
+    }
 
     // metadata stays in the original allocation for the guest's cross-module linker.
     const auto records = [&](uint32_t field, uint32_t stride) -> std::span<uint8_t> {
@@ -386,6 +527,8 @@ extern "C" uint32_t RSOLocateObject_HLE(uint32_t header, uint32_t bss, uint32_t 
     // the guest may reuse the internal relocations for bss. mode 2 clears it after linking.
     std::memset(home + imageSize, 0, bssSize);
     if (guestBss) std::memset(guestBss, 0, bssSize);
+    RegisterModule(module);
+    if (RecompMod::CodeValidationEnabled()) RecompMod::RegisterRsoObject(header, module);
     RT_LOG(RT_TAG_OS) << "Located RSO at 0x" << std::hex << header << " in translated memory at 0x"
                       << module.home << std::dec << std::endl;
     return 1;
@@ -408,6 +551,11 @@ extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t fixed) {
         Fail(header, "not where recomp.yml says. Remove the module's address there and translate again.");
     }
     auto* guestBss = bssSize && bss != module.bss ? ModuleRange(bss, 0, bssSize) : nullptr;
+    if (RecompMod::CodeValidationEnabled()) {
+        RecompMod::CheckExecutableWrite(header, SectionTableEnd(module), 0);
+        RecompMod::CheckExecutableWrite(module.home, module.end - module.home, 0);
+        if (guestBss) RecompMod::CheckExecutableWrite(bss, bssSize, 0);
+    }
     const auto patches = ImportChanges(module, header, true);
     RebaseImports(module, header, header + Memory::Read32(header + kImports), Memory::Read32(header + kImportSize),
                   header, fixed != 0);
@@ -452,6 +600,11 @@ extern "C" uint32_t OSLink_HLE(uint32_t header, uint32_t bss, uint32_t fixed) {
     if (bssSize) std::memset(Memory::GetPointer(module.bss, bssSize), 0, bssSize);
     if (guestBss) std::memset(guestBss, 0, bssSize);
 
+    RegisterModule(module);
+    if (RecompMod::CodeValidationEnabled()) {
+        g_retained.erase(module.home);
+        g_linked[module.home] = {header, Memory::Read32(header + kImports), Memory::Read32(header + kImportSize)};
+    }
     RT_LOG(RT_TAG_OS) << "Linked REL module " << module.id << " from 0x" << std::hex << header << " at 0x"
                       << module.home << std::dec << std::endl;
     return 1;
@@ -472,6 +625,24 @@ extern "C" uint32_t OSUnlink_HLE(uint32_t header) {
     Memory::Write32(prev != 0 ? prev + kNext : kModuleListHead, next);
     Memory::Write32(next != 0 ? next + kPrev : kModuleListTail, prev);
     for (const auto& patch : patches) patch.Apply();
+
+    if (RecompMod::CodeValidationEnabled()) {
+        RecompMod::UnregisterModuleCode(module.home);
+        g_linked.erase(module.home);
+        if (size != BigEndian::Read32(module.original + kImportSize))
+            g_retained[module.home] = {header, imports, size};
+        // a non-floating module was linked over its own file. restore the original
+        // section payload so a second link sees the same input as the first.
+        if (module.home == header) {
+            const uint32_t table = BigEndian::Read32(module.original + kSectionTable);
+            for (uint32_t entry = table + 8; entry < SectionTableEnd(module); entry += 8) {
+                const uint32_t offset = BigEndian::Read32(module.original + entry) & ~1u;
+                const uint32_t length = BigEndian::Read32(module.original + entry + 4);
+                if (offset && length)
+                    std::memcpy(ModuleRange(header, offset, length), module.original + offset, length);
+            }
+        }
+    }
 
     // back to file offsets, so the game can link the same copy again
     const uint32_t tableEnd = SectionTableEnd(module);

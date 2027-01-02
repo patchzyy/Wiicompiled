@@ -17,7 +17,7 @@ public sealed class ProductionTranslationPolicyTests
         Assert.Equal(generated, output.Root);
         Assert.Equal(Path.Combine(generated, "functions"), output.Functions);
         Assert.Equal(Path.Combine(generated, "RuntimeConfig.h"), output.RuntimeConfig);
-        Assert.Equal(Path.Combine(generated, "data_sections_init.cpp"), output.DataInitializer);
+        Assert.Equal(Path.Combine(generated, "game_data.bin"), output.DataInitializer);
         Assert.Equal(Path.Combine(root, "build", "base", "mkwii_base_manifest.json"), output.BaseManifest);
 
         var profile = project.Profiles["retro-rewind"];

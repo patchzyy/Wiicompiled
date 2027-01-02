@@ -1,3 +1,4 @@
+using System.Buffers;
 using Translator.Core.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -112,35 +113,45 @@ public sealed class TranslationSourceBundle
 
     public static TranslationSourceBundle Read(string path)
     {
+        using var reader = TranslationSourceReader.Open(path);
+        return new TranslationSourceBundle(reader.Sources.Select(source => new TranslationSourceBundleEntry(
+            source.EntryPoint,
+            source.VirtualPath,
+            reader.Read(source),
+            ChecksumUtilities.ToHex(source.Sha256),
+            source.ByteLength)).ToArray());
+    }
+
+    /// <summary>Checks the layout of a whole bundle, but skips over the sources themselves.</summary>
+    internal static IReadOnlyList<TranslationSourceLocation> ReadLocations(string path)
+    {
         using var stream = TrackedFs.OpenRead(path);
         using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: false);
+        var end = stream.Length;
         if (!reader.ReadBytes(Magic.Length).SequenceEqual(Magic) || reader.ReadInt32() != FormatVersion)
             throw new InvalidDataException($"Unsupported translation source bundle '{path}'.");
         var count = reader.ReadInt32();
-        if (count < 0) throw new InvalidDataException("Negative translation source bundle entry count.");
-        var entries = new List<TranslationSourceBundleEntry>(count);
+        // address, path length, source length and digest
+        const int SmallestEntry = 3 * sizeof(int) + SHA256.HashSizeInBytes;
+        if (count < 0 || count > (end - stream.Position) / SmallestEntry)
+            throw new InvalidDataException($"The entry count of translation source bundle '{path}' doesn't fit its size.");
+        var sources = new List<TranslationSourceLocation>(count);
         var identities = new HashSet<(uint, string)>();
         for (var i = 0; i < count; i++)
         {
             var address = reader.ReadUInt32();
             var virtualPath = Encoding.UTF8.GetString(ReadBoundedBytes(reader, 1 << 20));
             var sourceLength = reader.ReadInt32();
-            var hash = reader.ReadBytes(32);
-            if (sourceLength < 0) throw new InvalidDataException("Negative translation source length.");
-            var sourceBytes = reader.ReadBytes(sourceLength);
-            if (sourceBytes.Length != sourceLength || !SHA256.HashData(sourceBytes).SequenceEqual(hash))
+            var hash = reader.ReadBytes(SHA256.HashSizeInBytes);
+            if (hash.Length != SHA256.HashSizeInBytes || sourceLength < 0 || sourceLength > end - stream.Position)
                 throw new InvalidDataException($"Translation source 0x{address:X8} is truncated or corrupt.");
             if (!identities.Add((address, virtualPath)))
                 throw new InvalidDataException($"Duplicate translation source 0x{address:X8} '{virtualPath}'.");
-            entries.Add(new TranslationSourceBundleEntry(
-                address,
-                virtualPath,
-                Encoding.UTF8.GetString(sourceBytes),
-                ChecksumUtilities.ToHex(hash),
-                sourceLength));
+            sources.Add(new TranslationSourceLocation(address, virtualPath, stream.Position, sourceLength, hash));
+            stream.Seek(sourceLength, SeekOrigin.Current);
         }
-        if (stream.Position != stream.Length) throw new InvalidDataException("Translation source bundle has trailing data.");
-        return new TranslationSourceBundle(entries);
+        if (stream.Position != end) throw new InvalidDataException("Translation source bundle has trailing data.");
+        return sources;
     }
 
     private static byte[] ReadBoundedBytes(BinaryReader reader, int maximum)
@@ -153,13 +164,72 @@ public sealed class TranslationSourceBundle
     }
 }
 
+/// <summary>Where one source sits in a written bundle.</summary>
+public readonly record struct TranslationSourceLocation(
+    uint EntryPoint, string VirtualPath, long Offset, int ByteLength, byte[] Sha256);
+
+/// <summary>
+/// Reads single sources from a bundle, so generated code doesn't have to be in memory until its shard is
+/// emitted. Every read is checked against the digest in the bundle. Safe to use from many threads at once.
+/// </summary>
+public sealed class TranslationSourceReader : IDisposable
+{
+    private readonly ReadBackFile _file;
+    // null marks an address that more than one path carries, which can't be looked up
+    private readonly Dictionary<uint, TranslationSourceLocation?> _byEntryPoint;
+
+    /// <summary>For a bundle this process has just written.</summary>
+    /// <param name="sources">The <see cref="TranslationSourceBundleWriter.Sources"/> of the completed bundle.</param>
+    public TranslationSourceReader(string path, IReadOnlyList<TranslationSourceLocation> sources)
+    {
+        Sources = sources;
+        _byEntryPoint = new Dictionary<uint, TranslationSourceLocation?>(sources.Count);
+        foreach (var source in sources)
+        {
+            if (!_byEntryPoint.TryAdd(source.EntryPoint, source)) _byEntryPoint[source.EntryPoint] = null;
+        }
+        _file = TrackedFs.OpenForReadBack(path);
+    }
+
+    /// <summary>For any bundle on disk. Only its headers are read here.</summary>
+    public static TranslationSourceReader Open(string path) => new(path, TranslationSourceBundle.ReadLocations(path));
+
+    public IReadOnlyList<TranslationSourceLocation> Sources { get; }
+
+    public bool TryGet(uint entryPoint, out TranslationSourceLocation source)
+    {
+        var match = _byEntryPoint.GetValueOrDefault(entryPoint);
+        source = match.GetValueOrDefault();
+        return match.HasValue;
+    }
+
+    public string Read(TranslationSourceLocation source)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(source.ByteLength);
+        try
+        {
+            var bytes = buffer.AsSpan(0, source.ByteLength);
+            if (_file.Read(source.Offset, bytes) != bytes.Length || !SHA256.HashData(bytes).AsSpan().SequenceEqual(source.Sha256))
+                throw new InvalidDataException($"Translation source 0x{source.EntryPoint:X8} is truncated or corrupt.");
+            return Encoding.UTF8.GetString(bytes);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    public void Dispose() => _file.Dispose();
+}
+
 public sealed class TranslationSourceBundleWriter : IDisposable
 {
     private readonly string _path;
     private readonly string _temporary;
     private readonly int _expectedCount;
     private readonly BinaryWriter _writer;
-    private int _written;
+    private readonly List<TranslationSourceLocation> _sources;
+    private long _position;
     private bool _completed;
     private (uint Address, string Path)? _previous;
 
@@ -171,11 +241,16 @@ public sealed class TranslationSourceBundleWriter : IDisposable
         SweepAbandonedTemporaries(_path);
         _temporary = $"{_path}.tmp.{Guid.NewGuid():N}";
         _expectedCount = entryCount;
+        _sources = new List<TranslationSourceLocation>(entryCount);
         _writer = new BinaryWriter(TrackedFs.Create(_temporary), Encoding.UTF8, leaveOpen: false);
         _writer.Write(magic);
         _writer.Write(version);
         _writer.Write(entryCount);
+        _position = magic.Length + 2 * sizeof(int);
     }
+
+    /// <summary>Every source written so far. They can be read from the target path after <see cref="Complete"/>.</summary>
+    public IReadOnlyList<TranslationSourceLocation> Sources => _sources;
 
     /// <summary>
     /// A killed run leaves its in-progress temporary behind, and those orphans are
@@ -217,7 +292,7 @@ public sealed class TranslationSourceBundleWriter : IDisposable
     /// </summary>
     public void WriteEncoded(uint entryPoint, string virtualPathText, byte[] sourceBytes, byte[] sha256)
     {
-        if (_completed || _written >= _expectedCount) throw new InvalidOperationException("Translation source bundle writer is complete.");
+        if (_completed || _sources.Count >= _expectedCount) throw new InvalidOperationException("Translation source bundle writer is complete.");
         if (sha256.Length != SHA256.HashSizeInBytes) throw new ArgumentException("Expected a SHA-256 digest.", nameof(sha256));
         var virtualPath = virtualPathText.Replace('\\', '/');
         if (_previous is { } previous &&
@@ -232,13 +307,16 @@ public sealed class TranslationSourceBundleWriter : IDisposable
         _writer.Write(sha256);
         _writer.Write(sourceBytes);
         _previous = (entryPoint, virtualPath);
-        _written++;
+        // address, path length, path, source length and digest come before the source
+        var offset = _position + sizeof(uint) + sizeof(int) + pathBytes.Length + sizeof(int) + sha256.Length;
+        _sources.Add(new TranslationSourceLocation(entryPoint, virtualPath, offset, sourceBytes.Length, sha256));
+        _position = offset + sourceBytes.Length;
     }
 
     public void Complete()
     {
-        if (_written != _expectedCount)
-            throw new InvalidOperationException($"Translation source bundle expected {_expectedCount} entries but received {_written}.");
+        if (_sources.Count != _expectedCount)
+            throw new InvalidOperationException($"Translation source bundle expected {_expectedCount} entries but received {_sources.Count}.");
         _writer.Dispose();
         FileOutput.MoveIfChanged(_temporary, _path);
         _completed = true;

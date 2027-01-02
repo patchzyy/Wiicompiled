@@ -144,7 +144,7 @@ public sealed partial class CxxLinearCodeGenerator
         for (; missing != 0; missing &= missing - 1)
         {
             var bit = BitOperations.TrailingZeroCount(missing);
-            var value = _activeResidency?.FprScalar(bit, written: false) ?? CtxFprScalarName(bit);
+            var value = ScalarFprSource(bit);
             var packed = paired?.Contains(FprRegisterName(bit)) == true;
             var incoming = (packedInputs & (1u << bit)) != 0;
             var lane = packed || incoming ? "PpcGetPs1Inline" : "PpcNarrowPairedOperandInline";
@@ -153,7 +153,7 @@ public sealed partial class CxxLinearCodeGenerator
             {
                 // an untouched paired argument has no local paired tag. split it
                 // on this edge so the join sees the same representation on both arms.
-                var dest = _activeResidency?.FprScalar(bit, written: true) ?? CtxFprScalarName(bit);
+                var dest = ScalarFprDestination(bit);
                 body.AppendLine($"{pad}{dest} = PPC_PsToScalarInline({value});");
             }
         }
@@ -171,10 +171,8 @@ public sealed partial class CxxLinearCodeGenerator
             var paired = (after.Paired & mask) != 0;
             var value = (mask & (paired ? nativePairs : nativeSingles)) != 0
                 ? paired ? $"PpcGetPs1Inline({PairName(bit)})" : SingleName(bit)
-                : paired ? $"PpcGetPs1Inline({Storage()})" : $"PpcNarrowPairedOperandInline({Storage()})";
+                : paired ? $"PpcGetPs1Inline({ScalarFprSource(bit)})" : $"PpcNarrowPairedOperandInline({ScalarFprSource(bit)})";
             body.AppendLine($"    {Ps1Name(bit)} = {value};");
-
-            string Storage() => _activeResidency?.FprScalar(bit, written: false) ?? CtxFprScalarName(bit);
         }
     }
 }

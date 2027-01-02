@@ -50,6 +50,7 @@ public sealed class DspProgramGeneratorTests
         var path = Path.Combine(workspace.Root, "dsp_programs.cpp");
         var dol = SyntheticDolFactory.Create(0, sections: [SyntheticDolFactory.Data(0, 0x80008000, data)]);
         Assert.Equal(expectedPrograms, DspProgramGenerator.Generate(dol, path));
+        Assert.Equal(expectedPrograms, DspProgramGenerator.ReadProgramCount(path));
         return File.ReadAllText(path);
     }
 
@@ -199,6 +200,27 @@ public sealed class DspProgramGeneratorTests
     }
 
     [Fact]
+    public void CleanTranslationInventoriesEachDistinctDspImageBeforePublishingShards()
+    {
+        using var workspace = StepProvenanceWorkspace.Create(prepare: false);
+        var disc = NewGameRelTests.PrepareDisc(workspace, "");
+        var second = Image();
+        second[^1] = 1;
+        File.WriteAllBytes(Path.Combine(disc, "sys", "main.dol"), SyntheticDolFactory.CreateBytes(0x80004000, sections:
+        [
+            SyntheticDolFactory.Text(0, 0x80004000, 0x3C208001, 0x3C408000, 0x3DA08000, 0x4E800020),
+            SyntheticDolFactory.Data(1, 0x80006000, [.. Image(), .. second, .. Image()])
+        ]));
+        workspace.RunChecked(["new-game", disc]);
+        var project = Path.Combine(workspace.Root, "projects", "test01", "recomp.yml");
+        workspace.RunChecked(["translate", "--project", project, "--threads", "1"]);
+
+        var rows = File.ReadAllLines(Path.Combine(workspace.Root, "generated", "build_shards", "fastgen.tsv"));
+        Assert.Equal(new[] { "shared\tdsp\tdsp_programs.cpp\t0", "shared\tdsp\tdsp_programs.cpp\t1" },
+            rows.Where(line => line.Contains("\tdsp\t", StringComparison.Ordinal)));
+    }
+
+    [Fact]
     public void DispatchesByFullBigEndianHashAndRetainsCollidingPrograms()
     {
         using var workspace = StepProvenanceWorkspace.Create(prepare: false);
@@ -214,6 +236,7 @@ public sealed class DspProgramGeneratorTests
         ]);
         var path = Path.Combine(workspace.Root, "dsp_programs.cpp");
         Assert.Equal(3, DspProgramGenerator.Generate(dol, path));
+        Assert.Equal(3, DspProgramGenerator.ReadProgramCount(path));
         var cpp = File.ReadAllText(path);
         Assert.Contains("switch (c.imageId)", cpp);
         // AX images are only known by their full size.
@@ -245,7 +268,10 @@ public sealed class DspProgramGeneratorTests
         ]);
         var path = Path.Combine(workspace.Root, "dsp_programs.cpp");
         File.WriteAllText(path, "stale");
+        File.WriteAllText(path + ".count", "-1");
+        Assert.Throws<InvalidDataException>(() => DspProgramGenerator.ReadProgramCount(path));
         Assert.Equal(0, DspProgramGenerator.Generate(dol, path));
+        Assert.Equal(0, DspProgramGenerator.ReadProgramCount(path));
         var cpp = File.ReadAllText(path);
         Assert.Contains("unsigned RunCompiled(Core&, unsigned) { return 0; }", cpp);
         Assert.DoesNotContain("stale", cpp);

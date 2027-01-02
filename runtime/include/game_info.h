@@ -4,9 +4,9 @@
 #include <string_view>
 
 // what the runtime knows about the translated game. the translator reads all of it from the disc's
-// own files; runtime/game defines it per game, so the runtime itself stays game-independent.
+// own files and it is the start of kGameData, so the runtime itself stays game-independent.
 struct GameInfo {
-    const char* id;      // six-letter disc id
+    char id[8];          // six-letter disc id
     uint32_t entryPoint;
     uint32_t stackTop;   // initial r1; the MEM1 arena starts right after the stack
     uint32_t sdaBase;    // _SDA_BASE_, loaded into r13

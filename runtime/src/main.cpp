@@ -87,7 +87,11 @@
 #include "runtime_product.h"
 #include "recomp_mod_loader.h"
 #include "nand_path.h"
+#include "netplay_clock.h"
 #include "netplay_session.h"
+#include "replay.h"
+#include "build_record.h"
+#include "hle/storage/riivolution.h"
 #include <aurora/aurora.h>
 #include <aurora/gfx.h>
 #include <dolphin/gx/GXAurora.h>
@@ -167,7 +171,7 @@ private:
 #endif
 } // namespace
 
-extern const char* const kMkwSetupVersion;
+extern "C" const char kMkwSetupVersion[];
 
 namespace {
 
@@ -1646,7 +1650,10 @@ int RuntimeMain(int argc, char** argv) {
                                             ", use Config.toml through the installed host.");
             }
         }
-        const bool unattended = g_gameHooks.startsUnattended && g_gameHooks.startsUnattended();
+        // a broken session file is reported below.
+        const auto* replay = Replay::CurrentPlan();
+        const bool scripted = RuntimeConfigFile::ReplayRequested() && (!replay || !replay->inputs.empty());
+        const bool unattended = scripted || (g_gameHooks.startsUnattended && g_gameHooks.startsUnattended());
         if (g_headless && g_gameHooks.startsUnattended && !unattended) {
             throw std::invalid_argument(std::string("--headless needs ") + g_gameHooks.options);
         }
@@ -1668,10 +1675,17 @@ int RuntimeMain(int argc, char** argv) {
             ShutdownProcessTranscript();
             return EXIT_FAILURE;
         }
+        if (RuntimeConfigFile::NetplayRequested() && !RuntimeBuild::Current().proven) {
+            throw std::runtime_error("This build has code that hasn't been tested yet, so it can't be used in netplay "
+                                     "rooms. Update the game and try again.");
+        }
+        if (RuntimeConfigFile::ReplayRequested()) {
+            Replay::Initialize();
+            Replay::Begin(RuntimeNandPath::DiscoverNandRootPath(), RuntimeRiivolution::ModId(),
+                          RuntimeRiivolution::OverlayRoots());
+        }
+        RuntimeRiivolution::Initialize();
         if (RuntimeConfigFile::NetplayRequested()) {
-            if (RecompMod::HasRegisteredMods()) {
-                throw std::invalid_argument("Netplay requires an unmodified game build.");
-            }
             const auto startup = Netplay::Initialize();
             if (startup == Netplay::Startup::Closed) {
                 ShutdownProcessTranscript();
@@ -1739,7 +1753,7 @@ int RuntimeMain(int argc, char** argv) {
             auroraConfig.windowPosX, auroraConfig.windowPosY);
         auroraConfig.allowJoystickBackgroundEvents = !g_headless;
         auroraConfig.startHidden = g_headless;
-        auroraConfig.inlineFifo = Netplay::Active();
+        auroraConfig.inlineFifo = Netplay::Clock::Enabled();
         auroraConfig.disableCopyFilter = RuntimeConfigFile::DisableCopyFilter(true);
         // Dolphin-style custom textures. Aurora indexes <userPath>/texture_replacements
         // once during aurora_initialize, so both knobs only take effect on the next launch.
@@ -1824,7 +1838,7 @@ int RuntimeMain(int argc, char** argv) {
 
 #if defined(__linux__)
         auto& transcript = GetProcessTranscriptState();
-        if (!Netplay::Active()) {
+        if (!RuntimeConfigFile::IsolatedSession()) {
             g_graphicsRetry.Arm(argv, {transcript.savedStdoutFd, transcript.stdoutPipeWriteFd},
                                 {transcript.savedStderrFd, transcript.stderrPipeWriteFd});
         }

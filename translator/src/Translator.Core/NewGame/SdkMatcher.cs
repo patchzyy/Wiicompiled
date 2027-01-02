@@ -83,6 +83,7 @@ public static class SdkMatcher
         var candidates = new List<Candidate>();
         var contextual = new HashSet<Symbol>();
         var locate = new List<uint>();
+        var unlocate = new List<uint>();
         var hasRso = rels.Any(image => image.Module.IsRso);
         foreach (var section in sections)
         {
@@ -92,9 +93,12 @@ public static class SdkMatcher
             for (var i = words.Length - 1; i >= 0; i--)
             {
                 var pc = section.VirtualAddress + (uint)i * 4;
-                if (scanLoader && frames.Contains(pc) && starts.Contains(pc) &&
-                    IsRsoLocate(words.AsSpan(i, end - i)))
-                    locate.Add(pc);
+                if (scanLoader && frames.Contains(pc) && starts.Contains(pc))
+                {
+                    var body = words.AsSpan(i, end - i);
+                    if (IsRsoLocate(body)) locate.Add(pc);
+                    else if (IsRsoLocate(body, undo: true)) unlocate.Add(pc);
+                }
                 if (words[i] != 0 && possible.Contains(pc) && lengths.Length != 0)
                 {
                     // a standalone blr can also finish the preceding function
@@ -124,6 +128,7 @@ public static class SdkMatcher
             if (locate.Count != 1)
                 throw new InvalidDataException($"Expected one RSO object loader in the DOL, found {locate.Count}.");
             symbols[locate[0]] = "RSOLocateObject";
+            if (unlocate.Count == 1) symbols[unlocate[0]] = "RSOUnLocateObject";
         }
 
         foreach (var symbol in Resolve(candidates, Unambiguous(contextual)))
@@ -205,7 +210,7 @@ public static class SdkMatcher
 
     // the sdk rebases eight tables and three entry points on the object in r3, or on a copy in unoptimized builds.
     // the similar sel initializer has no module entry points, and the unlink twin subtracts the object.
-    internal static bool IsRsoLocate(ReadOnlySpan<uint> words)
+    internal static bool IsRsoLocate(ReadOnlySpan<uint> words, bool undo = false)
     {
         const uint tables = (1u << 3) | (1u << 4) | (1u << 12) | (1u << 14) |
             (1u << 16) | (1u << 18) | (1u << 19) | (1u << 21);
@@ -249,8 +254,13 @@ public static class SdkMatcher
             if (op >> 26 == 36) stores[source] |= bit;
         }
         for (var i = 1; i < 32; i++)
-            if (((bss & ~subtracted) >> i & 1) != 0 && (i == 3 || (added & (1u << i)) != 0) &&
-                (loads[i] & stores[i] & (tables | entries)) == (tables | entries)) return true;
+        {
+            var register = 1u << i;
+            var rebased = undo
+                ? (subtracted & register) != 0
+                : (bss & ~subtracted & register) != 0 && (i == 3 || (added & register) != 0);
+            if (rebased && (loads[i] & stores[i] & (tables | entries)) == (tables | entries)) return true;
+        }
         return false;
     }
 

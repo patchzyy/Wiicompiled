@@ -6,6 +6,12 @@ Set-StrictMode -Version 3.0
 
 $packages = @(
     [pscustomobject]@{
+        Name = 'Redist'; File = 'Microsoft.VC.14.51.CRT.Redist.X64.base-14.51.36247.zip'
+        Uri = 'https://download.visualstudio.microsoft.com/download/pr/3984a6ef-2ffc-4c07-962e-bf9e9b862819/24a1c8dba0376d9b008ac2ba430d13c06664fc6f163511fd7866485030e289af/Microsoft.VC.14.51.CRT.Redist.X64.base.vsix'
+        Sha256 = '24a1c8dba0376d9b008ac2ba430d13c06664fc6f163511fd7866485030e289af'
+        Root = 'Contents/VC/Redist/MSVC/14.51.36231/x64/Microsoft.VC145.CRT'
+    },
+    [pscustomobject]@{
         Name = 'llvm-mingw'; File = 'llvm-mingw-20260616-ucrt-x86_64.zip'
         Uri = 'https://github.com/mstorsjo/llvm-mingw/releases/download/20260616/llvm-mingw-20260616-ucrt-x86_64.zip'
         Sha256 = 'b9b68a4d276e16fa25802aaba458e4638f64b3884c290aaccdc2d87083b6ca35'

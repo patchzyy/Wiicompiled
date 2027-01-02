@@ -55,12 +55,17 @@ inline constexpr uintptr_t kFixedFlatGuestBase = 0x0000'0010'0000'0000ull;
 // d into the addressing mode. The two differ only when base + d wraps past 0 or 2^32, and then by
 // exactly 4 GiB, so guest_flat_memory.cpp maps a kFlatWrapGuardSize alias on each side of the
 // reservation that behaves exactly as the guest block it wraps onto: guest 0xFFFF0000.. below the
-// base and guest 0x00000000.. above base + 4 GiB. Only the Windows x86-64 mapping provides those
-// aliases; every other host wraps in 32 bits as before.
+// base and guest 0x00000000.. above base + 4 GiB. Only Windows x86-64 folds the displacement.
 #if defined(_WIN32) && defined(__x86_64__)
 inline constexpr bool kFlatFoldsDisplacement = true;
 #else
 inline constexpr bool kFlatFoldsDisplacement = false;
+#endif
+// even after the address wraps in 32 bits, a single unaligned load or store can cross the end
+#if defined(__linux__) && defined(__x86_64__)
+inline constexpr bool kFlatWrapsAccess = true;
+#else
+inline constexpr bool kFlatWrapsAccess = kFlatFoldsDisplacement;
 #endif
 inline constexpr uint64_t kFlatWrapGuardSize = 0x10000;  // one allocation granule, covers |d| <= 32 KiB + 8
 

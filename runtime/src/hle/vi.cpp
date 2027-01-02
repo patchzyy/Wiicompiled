@@ -5,7 +5,9 @@
 #include "os/os_host_call.h"
 #include "memory.h"
 #include "netplay_clock.h"
+#include "recomp_mod_loader.h"
 #include "netplay_session.h"
+#include "replay.h"
 #include "abi_bridge.h"
 #include "guest_interrupt_context.h"
 #include "gx/gx_display_copy.h"
@@ -293,7 +295,14 @@ void LatchRetrace(CpuContext* ctx, Clock::time_point retraceStamp, RetraceState&
             aurora_report_producer_wait(std::chrono::duration_cast<std::chrono::nanoseconds>(resumed - due).count());
         }
         SleepPreciselyUntil(retraceStamp, true);
+    } else if (Replay::Active()) {
+        Replay::Synchronize();
+        if (Netplay::Clock::Enabled()) {
+            if (Replay::Unthrottled()) retraceStamp = std::min(retraceStamp, Clock::now());
+            else SleepPreciselyUntil(retraceStamp, true);
+        }
     }
+    RecompMod::ValidateExecutableFrame();
     auto& [postCb, retraceValue, xfbMatches, holdXfb, isBlack] = state;
     uint32_t preCb = 0;
     {
@@ -450,6 +459,11 @@ void VI_HLE_ForceRetrace(CpuContext* ctx) {
 
 bool VI_HLE_IsAdvancingRetrace() {
     return s_inAdvanceRetrace.load(std::memory_order_acquire);
+}
+
+bool VI_HLE_ReplacingImplicitBuffer() {
+    std::lock_guard lock(g_viMutex);
+    return g_vi.output.ReplacingImplicitBuffer();
 }
 
 // Advance every retrace whose interval has already elapsed. Safe to call from

@@ -12,6 +12,8 @@
 #include "disc_info.h"
 #include "discord_presence.h"
 #include "isa/big_endian.h"
+#include "netplay_clock.h"
+#include "replay.h"
 #include "runtime_log.h"
 
 #include <array>
@@ -149,6 +151,7 @@ static bool WriteGuestBytes(uint32_t address, uint32_t size, const uint8_t* data
     }
     uint8_t* out = Memory::GetPointer(address, dataSize);
     std::memcpy(out, data, dataSize);
+    RecompMod::ValidateExecutableRange(address, dataSize);
     return true;
 }
 
@@ -161,6 +164,9 @@ using DolphinClock = std::chrono::steady_clock;
 static const DolphinClock::time_point g_dolphinElapsedStart = DolphinClock::now();
 
 static uint32_t DolphinElapsedMilliseconds() {
+    if (const auto ticks = Netplay::Clock::Read()) {
+        return static_cast<uint32_t>((ticks - Netplay::Clock::kEpoch) / Netplay::Clock::kMillisecond);
+    }
     return static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(DolphinClock::now() - g_dolphinElapsedStart).count());
 }
@@ -344,9 +350,9 @@ static int32_t HandleDolphinIoctlv(uint32_t cmd, uint32_t numIn, uint32_t numOut
             if (!singleOut(8u, out)) {
                 return ISFS_EINVAL;
             }
-            const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            const int64_t hostNow = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
-            const uint64_t value = static_cast<uint64_t>(nowMs);
+            const uint64_t value = static_cast<uint64_t>(Replay::UnixMilliseconds().value_or(hostNow));
             Memory::Write32(out.address, static_cast<uint32_t>(value >> 32));
             Memory::Write32(out.address + 4u, static_cast<uint32_t>(value));
             return ISFS_OK;
@@ -546,7 +552,9 @@ extern "C" int32_t NAND_IOS_Read_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t l
     }
     MemoryInline::OpenHeldPages(bufferPtr, length, true);
     auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
-    return NandFile::Read(handle->file, handle->mode, buffer, length).value_or(ISFS_EACCESS);
+    const auto result = NandFile::Read(handle->file, handle->mode, buffer, length);
+    if (length) RecompMod::ValidateExecutableRange(bufferPtr, length);
+    return result.value_or(ISFS_EACCESS);
 }
 PPC_NATIVE_OVERRIDE(IOS_Read, NAND_IOS_Read_HLE, int32_t, (uint32_t fd, uint32_t bufferPtr, uint32_t length), (fd, bufferPtr, length));
 

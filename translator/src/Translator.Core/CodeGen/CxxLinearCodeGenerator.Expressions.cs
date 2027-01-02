@@ -22,6 +22,8 @@ public sealed partial class CxxLinearCodeGenerator
 
         return bin.Op switch
         {
+            "add" when IsFloatRegister(bin.Destination) => $"PpcFaddInline({left}, {right})",
+            "sub" when IsFloatRegister(bin.Destination) => $"PpcFsubInline({left}, {right})",
             "add" => $"({left} + {right})",
             "sub" => $"({left} - {right})",
             "and" => $"({left} & {right})",
@@ -122,23 +124,27 @@ public sealed partial class CxxLinearCodeGenerator
             return val.Constant.Value.ToString();
         }
 
-        if (val.Kind != "register" || val.RegisterName == null)
-        {
-            return "0";
-        }
-
-        var name = val.RegisterName;
-        if (IsCpuRegister(name))
-        {
-            return RegisterToReadExpression(name, types);
-        }
-
-        return name;
+        var name = val.Kind == "register" ? val.RegisterName : null;
+        return name is not null && !IsCpuRegister(name) ? name : RegisterToReadExpression(name, types);
     }
 
-    private static string RegisterToCtxRead(string name, RepresentationEnvironment types)
+    private static string ReadCr() => _activeResidency is null ? "ctx->cr" : _activeResidency.Cr(written: false);
+    private static string ReadXer() => _activeResidency is null ? "ctx->xer" : _activeResidency.Xer(written: false);
+    private static string ScalarFprSource(int index) =>
+        _activeResidency is null ? CtxFprScalarName(index) : _activeResidency.FprScalar(index, written: false);
+    private static string ScalarFprDestination(int index) =>
+        _activeResidency is null ? CtxFprScalarName(index) : _activeResidency.FprScalar(index, written: true);
+
+    private static bool TryGetGqrIndex(ReadOnlySpan<char> baseName, out int index)
     {
-        var baseName = BaseRegisterSpan(name);
+        index = -1;
+        return baseName.StartsWith("gqr".AsSpan(), StringComparison.OrdinalIgnoreCase) &&
+               int.TryParse(baseName[3..], out index) && index is >= 0 and < 8;
+    }
+
+    private static string RegisterToCtxRead(string? name, RepresentationEnvironment types)
+    {
+        var baseName = name is null ? default : BaseRegisterSpan(name);
         var residency = _activeResidency;
 
         if (baseName.Length > 1 && baseName[0] == 'r' && int.TryParse(baseName[1..], out var gpr) && gpr is >= 0 and < 32)
@@ -148,7 +154,7 @@ public sealed partial class CxxLinearCodeGenerator
 
         if (baseName.Length > 1 && baseName[0] == 'f' && int.TryParse(baseName[1..], out var fpr) && fpr is >= 0 and < 32)
         {
-            var storage = residency is null ? CtxFprScalarName(fpr) : residency.FprScalar(fpr, written: false);
+            var storage = ScalarFprSource(fpr);
             return _nativeFprs?.ReadPending(fpr) ?? storage;
         }
 
@@ -158,28 +164,27 @@ public sealed partial class CxxLinearCodeGenerator
             if (crField is >= 0 and <= 7)
             {
                 var shift = (7 - crField) * 4;
-                var crExpr = residency is null ? "ctx->cr" : residency.Cr(written: false);
+                var crExpr = ReadCr();
                 return $"(({crExpr} >> {shift}) & 0xF)";
             }
         }
 
         if (SpanEqualsIgnoreCase(baseName, "lr")) return "ctx->lr";
         if (SpanEqualsIgnoreCase(baseName, "ctr")) return residency is null ? "ctx->ctr" : residency.Ctr(written: false);
-        if (SpanEqualsIgnoreCase(baseName, "cr")) return residency is null ? "ctx->cr" : residency.Cr(written: false);
-        if (SpanEqualsIgnoreCase(baseName, "xer")) return residency is null ? "ctx->xer" : residency.Xer(written: false);
+        if (SpanEqualsIgnoreCase(baseName, "cr")) return ReadCr();
+        if (SpanEqualsIgnoreCase(baseName, "xer")) return ReadXer();
         if (SpanEqualsIgnoreCase(baseName, "srr0")) return "ctx->srr0";
         if (SpanEqualsIgnoreCase(baseName, "srr1")) return "ctx->srr1";
         if (SpanEqualsIgnoreCase(baseName, "msr")) return "ctx->msr";
         if (SpanEqualsIgnoreCase(baseName, "hid0")) return "ctx->hid0";
         if (SpanEqualsIgnoreCase(baseName, "hid1")) return "ctx->hid1";
         if (SpanEqualsIgnoreCase(baseName, "hid2")) return "ctx->hid2";
-        if (baseName.StartsWith("gqr".AsSpan(), StringComparison.OrdinalIgnoreCase))
+        if (TryGetGqrIndex(baseName, out var gqrIdx))
         {
-            return int.TryParse(baseName[3..], out var gqrIdx) && gqrIdx is >= 0 and < 8
-                ? $"ctx->gqr[{gqrIdx}]"
-                : "0";
+            return $"ctx->gqr[{gqrIdx}]";
         }
 
+        // missing operands and unrecognized context registers read as zero.
         return "0";
     }
 
@@ -205,7 +210,7 @@ public sealed partial class CxxLinearCodeGenerator
 
         if (baseName.Length > 1 && baseName[0] == 'f' && int.TryParse(baseName[1..], out var fpr) && fpr is >= 0 and < 32)
         {
-            return residency is null ? CtxFprScalarName(fpr) : residency.FprScalar(fpr, written: true);
+            return ScalarFprDestination(fpr);
         }
 
         if (baseName.Length == 3 && baseName.StartsWith("cr".AsSpan(), StringComparison.OrdinalIgnoreCase) && char.IsDigit(baseName[2]))
@@ -223,11 +228,9 @@ public sealed partial class CxxLinearCodeGenerator
         if (SpanEqualsIgnoreCase(baseName, "hid0")) return "ctx->hid0";
         if (SpanEqualsIgnoreCase(baseName, "hid1")) return "ctx->hid1";
         if (SpanEqualsIgnoreCase(baseName, "hid2")) return "ctx->hid2";
-        if (baseName.StartsWith("gqr".AsSpan(), StringComparison.OrdinalIgnoreCase))
+        if (TryGetGqrIndex(baseName, out var gqrIdx))
         {
-            return int.TryParse(baseName[3..], out var gqrIdx) && gqrIdx is >= 0 and < 8
-                ? $"ctx->gqr[{gqrIdx}]"
-                : name;
+            return $"ctx->gqr[{gqrIdx}]";
         }
 
         return name;
@@ -262,9 +265,7 @@ public sealed partial class CxxLinearCodeGenerator
             if (mask != 0)
             {
                 var shiftedMask = mask << fieldShift;
-                var crExpr = _activeResidency is null
-                    ? "ctx->cr"
-                    : _activeResidency.Cr(written: false);
+                var crExpr = ReadCr();
                 return $"(({crExpr} & 0x{shiftedMask:X8}u) {(set ? "!=" : "==")} 0)";
             }
         }
@@ -380,7 +381,7 @@ public sealed partial class CxxLinearCodeGenerator
         _ => 32
     };
 
-    private static string RegisterToReadExpression(string name, RepresentationEnvironment types)
+    private static string RegisterToReadExpression(string? name, RepresentationEnvironment types)
     {
         return RegisterToCtxRead(name, types);
     }

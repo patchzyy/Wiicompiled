@@ -47,6 +47,7 @@ void GuestFlat::ArmNullGuard() {}
 bool GuestFlat::FirstNullDereference(NullDereference&) noexcept { return false; }
 
 namespace RecompMod {
+void PrepareCodeValidation() {}
 const std::vector<MemoryReservation>& MemoryReservations() {
     static const std::vector<MemoryReservation> empty;
     return empty;
@@ -59,12 +60,18 @@ const Descriptor& Active() noexcept {
     return descriptor;
 }
 }
-extern "C" {
-extern const uint32_t kGuestMapSymbolCount = 2;
-extern const uint32_t kGuestMapSymbolAddresses[] = {GUEST_ADDRESS(ControlLoader::Load), GUEST_ADDRESS(MainLayout::Build)};
-extern const char* const kGuestMapSymbolNames[] = {"ControlLoader::Load", "MainLayout::Build"};
-void InitializeDataSections() { g_dataInitialized = true; }
+const char* GuestMapSymbolFloor(uint32_t address, uint32_t* symbolStart) {
+    const char* name = nullptr;
+    for (const auto& [start, symbol] : {std::pair{GUEST_ADDRESS(ControlLoader::Load), "ControlLoader::Load"},
+                                        std::pair{GUEST_ADDRESS(MainLayout::Build), "MainLayout::Build"}}) {
+        if (address < start || address - start >= 0x10000u) continue;
+        if (symbolStart) *symbolStart = start;
+        name = symbol;
+    }
+    return name;
 }
+void InitializeDataSections() { g_dataInitialized = true; }
+void ApplyStartupModData() { Require(g_dataInitialized, "mod data is applied on top of the game"); }
 void InitializePersistentCpuContext() { g_cpu = {}; }
 void RestoreProgramState() {}
 CpuContext& GetPersistentCpuContext() { return g_cpu; }

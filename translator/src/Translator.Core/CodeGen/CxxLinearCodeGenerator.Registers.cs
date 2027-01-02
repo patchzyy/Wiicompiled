@@ -25,73 +25,57 @@ public sealed partial class CxxLinearCodeGenerator
 
     /// <summary>Canonical <c>r0</c>..<c>r31</c> / <c>f0</c>..<c>f31</c> spellings, interned so the
     /// dataflow passes and residency emitter stop reformatting them per instruction per iteration.</summary>
-    private static readonly string[] GprRegisterNames = CreateRegisterNames("r");
-    private static readonly string[] FprRegisterNames = CreateRegisterNames("f");
+    private static readonly string[] GprRegisterNames = CreateRegisterNames(FormatGprRegister);
+    private static readonly string[] FprRegisterNames = CreateRegisterNames(FormatFprRegister);
 
     /// <summary>Scalar (PS0) spelling of a resident FPR local: <c>f0.d</c>..<c>f31.d</c>.</summary>
-    private static readonly string[] FprScalarLocalNames = CreateFprScalarLocalNames();
-
-    private static string[] CreateFprScalarLocalNames()
-    {
-        var names = new string[32];
-        for (var index = 0; index < names.Length; index++)
-        {
-            names[index] = "f" + index.ToString(CultureInfo.InvariantCulture) + ".d";
-        }
-
-        return names;
-    }
+    private static readonly string[] FprScalarLocalNames = CreateRegisterNames(FormatFprScalarLocal);
 
     /// <summary>Architectural <c>CpuContext</c> spellings used when no residency is active.</summary>
-    private static readonly string[] CtxGprNames = CreateCtxNames("ctx->gpr[", "]");
-    private static readonly string[] CtxFprScalarNames = CreateCtxNames("ctx->fpr[", "].d");
+    private static readonly string[] CtxGprNames = CreateRegisterNames(FormatCtxGpr);
+    private static readonly string[] CtxFprScalarNames = CreateRegisterNames(FormatCtxFprScalar);
 
-    private static string[] CreateCtxNames(string prefix, string suffix)
+    private static string[] CreateRegisterNames(Func<int, string> format)
     {
         var names = new string[32];
         for (var index = 0; index < names.Length; index++)
         {
-            names[index] = prefix + index.ToString(CultureInfo.InvariantCulture) + suffix;
+            names[index] = format(index);
         }
 
         return names;
     }
+
+    private static string FormatGprRegister(int index) => "r" + index.ToString(CultureInfo.InvariantCulture);
+    private static string FormatFprRegister(int index) => "f" + index.ToString(CultureInfo.InvariantCulture);
+    private static string FormatFprScalarLocal(int index) => "f" + index.ToString(CultureInfo.InvariantCulture) + ".d";
+    private static string FormatCtxGpr(int index) => "ctx->gpr[" + index.ToString(CultureInfo.InvariantCulture) + "]";
+    private static string FormatCtxFprScalar(int index) => "ctx->fpr[" + index.ToString(CultureInfo.InvariantCulture) + "].d";
 
     private static string CtxGprName(int index) =>
         (uint)index < (uint)CtxGprNames.Length
             ? CtxGprNames[index]
-            : "ctx->gpr[" + index.ToString(CultureInfo.InvariantCulture) + "]";
+            : FormatCtxGpr(index);
 
     private static string CtxFprScalarName(int index) =>
         (uint)index < (uint)CtxFprScalarNames.Length
             ? CtxFprScalarNames[index]
-            : "ctx->fpr[" + index.ToString(CultureInfo.InvariantCulture) + "].d";
+            : FormatCtxFprScalar(index);
 
     private static string FprScalarLocalName(int index) =>
         (uint)index < (uint)FprScalarLocalNames.Length
             ? FprScalarLocalNames[index]
-            : FprRegisterName(index) + ".d";
-
-    private static string[] CreateRegisterNames(string prefix)
-    {
-        var names = new string[32];
-        for (var index = 0; index < names.Length; index++)
-        {
-            names[index] = prefix + index.ToString(CultureInfo.InvariantCulture);
-        }
-
-        return names;
-    }
+            : FormatFprScalarLocal(index);
 
     private static string GprRegisterName(int index) =>
         (uint)index < (uint)GprRegisterNames.Length
             ? GprRegisterNames[index]
-            : "r" + index.ToString(CultureInfo.InvariantCulture);
+            : FormatGprRegister(index);
 
     private static string FprRegisterName(int index) =>
         (uint)index < (uint)FprRegisterNames.Length
             ? FprRegisterNames[index]
-            : "f" + index.ToString(CultureInfo.InvariantCulture);
+            : FormatFprRegister(index);
 
     private static bool IsAsciiDigit(char value) => (uint)(value - '0') <= 9u;
 

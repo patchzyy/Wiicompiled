@@ -14,7 +14,12 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
+    <!-- the self-tests install made-up games with it -->
+    <Compile Include="..\WiiCompiled.Setup.Products.Tests\FakeSdk.cs" Link="FakeSdk.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\WiiCompiled.Setup.Common\WiiCompiled.Setup.Common.csproj" />
+    <ProjectReference Include="..\WiiCompiled.Setup.Products\WiiCompiled.Setup.Products.csproj" />
     <Using Include="WiiCompiled.Setup.Common" />
   </ItemGroup>
 </Project>

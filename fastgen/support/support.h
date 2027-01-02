@@ -6,8 +6,8 @@
 #include <cstddef>
 #define FG extern "C" __attribute__((sysv_abi))
 
-static bool fgc_landing(uint8_t *f) {
-    return reinterpret_cast<GuestJumpFrame *>(f)->TakeLanding();
+static bool fgc_landing(uint8_t *f, CpuContext *c, uint32_t owner) {
+    return reinterpret_cast<GuestJumpFrame *>(f)->TakeLanding(c, owner);
 }
 static void fgc_mark(uint8_t *f, CpuContext *c) {
     reinterpret_cast<GuestJumpFrame *>(f)->Mark(c);
@@ -41,12 +41,41 @@ template <unsigned W, unsigned T, typename S> static inline void FgPsqSt(uint32_
     else
         PpcStoreSinglePsqQuantizedFastInline<typename FgQ<T>::type>(a, v, s);
 }
+// a resolved range that can run through the alias behind the address space, so the address is not tested again
+template <unsigned W> static inline double FgPsqLResolved(uint32_t gqr, uint32_t a) {
+    return PPC_PsqLResolvedStateFallback<W>(gqr, MKW_FLAT_GUEST_BASE + a, 0, a);
+}
+template <unsigned W> static inline void FgPsqStResolved(uint32_t gqr, uint32_t a, double v) {
+    PPC_PsqStResolvedStateFallback<W>(gqr, MKW_FLAT_GUEST_BASE + a, 0, a, v);
+}
 static float FgPs1Value(double v) {
     PpcExtendedPs1 p(v);
     return p;
 }
-static void FgUndefined(uint32_t pc, uint32_t word) {
-    static char text[64];
-    std::snprintf(text, sizeof text, "UNIMPLEMENTED 0x%08X: 0x%08X", pc, word);
-    PPC_Undefined(pc, word, text);
+// what a paired store writes, still holding the original doubles
+static double FgPsqStoreValue(uint32_t gqr, double ps0) {
+    return PpcPsqStoreValueInline(gqr, PpcPsqStoreSource{ps0});
+}
+static double FgPsqStoreValue(uint32_t gqr, double ps0, double ps1) {
+    return PpcPsqStoreValueInline(gqr, PpcPsqStoreSource{ps0, PpcExtendedPs1{ps1}});
+}
+static double FgPs1ReciprocalInput(double v) {
+    return PpcExtendedPs1{v}.ReciprocalInput();
+}
+static double FgPs1RsqrteInput(double v) {
+    return PpcExtendedPs1{v}.RsqrteInput();
+}
+// a native that takes plain values. -1 = the caller has to flush its registers and make the whole call.
+template <uint32_t Target, typename... A> static inline int64_t FgResident(A... a) {
+    using Entry = decltype(KnownTypedNativeCpuCall<Target>::Entry);
+    static_assert(std::is_invocable_v<Entry, A...>);
+    if constexpr (std::is_void_v<std::invoke_result_t<Entry, A...>>)
+        return TryInvokeResidentNativeCpu<Target>(nullptr, a...) ? 0 : -1;
+    else {
+        uint32_t result = 0;
+        return TryInvokeResidentNativeCpu<Target>(&result, a...) ? int64_t(result) : -1;
+    }
+}
+static void FgUndefined(uint32_t pc, uint32_t word, uint8_t *text) {
+    PPC_Undefined(pc, word, reinterpret_cast<const char *>(text));
 }

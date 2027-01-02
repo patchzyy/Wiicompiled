@@ -9,6 +9,7 @@
 #include "netplay_session.h"
 #include "physical_remotes.h"
 #include "remote_client.h"
+#include "replay.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "settings_overlay.h"
@@ -557,7 +558,7 @@ void Shutdown() {
 }
 
 Bluetooth::RemoteHost& Host() {
-    if (Netplay::Active()) return Netplay::InputDetail::ReplayHost();
+    if (Netplay::Active() || Replay::Active()) return Netplay::InputDetail::ReplayHost();
     static GameHost host;
     return host;
 }
@@ -613,24 +614,42 @@ bool LocalPadConnected() {
     return id && localController.UsesPad(id, aurora::gamepad::get_instance_for_player(0));
 }
 
-Remote CaptureRemote() {
+static Remote CaptureMapped(Wiimote::HostDetail::MappedRemote* pad) {
+    if (!pad) return {};
+    std::lock_guard lock(pad->mutex);
+    if (!pad->connected || pad->asleep) return {};
+    return {true, pad->extension, pad->input};
+}
+
+static Remote CapturePhysical(PhysicalSource& source, unsigned player, bool mouse) {
     using namespace Wiimote::HostDetail;
-    if (localController.source == Source::Mapped) {
-        const auto& pad = mappings[0];
-        if (!pad) return {};
-        std::lock_guard lock(pad->mutex);
-        if (!pad->connected || pad->asleep) return {};
-        return {true, pad->extension, pad->input};
-    }
-    if (localController.source != Source::Physical || !g_enabled) return {};
-    auto remote = physicalSource.Capture(Backend(), LocalSlot(), g_useMouse[0]);
+    if (!g_enabled) return {};
+    auto remote = source.Capture(Backend(), player, mouse);
     if (!remote.connected) return {};
     if (InputBindings::InputBlocked()) {
         remote.input = Wiimote::MapRemoteInput(remote.extension, [](const char*) { return 0.f; }, false, 0);
-    } else if (g_useMouse[0]) {
+    } else if (mouse) {
         remote.input.pointer = g_mouse.load();
     }
     return remote;
+}
+
+Remote CaptureRemote() {
+    using namespace Wiimote::HostDetail;
+    if (localController.source == Source::Mapped) return CaptureMapped(mappings[0].get());
+    if (localController.source != Source::Physical) return {};
+    return CapturePhysical(physicalSource, LocalSlot(), g_useMouse[0]);
+}
+
+Remote CaptureLocalRemote(size_t slot) {
+    using namespace Wiimote::HostDetail;
+    static std::array<PhysicalSource, Bluetooth::kRemoteSlots> sources{
+        PhysicalSource(0), PhysicalSource(1), PhysicalSource(2), PhysicalSource(3)};
+    if (auto* mapped = Mapped(slot)) {
+        sources[slot].Release(Backend());
+        return CaptureMapped(mapped);
+    }
+    return CapturePhysical(sources[slot], static_cast<unsigned>(slot), g_useMouse[slot]);
 }
 
 Wiimote::IrPointer SensorBarPointer(Wiimote::IrPointer pointer) {
@@ -649,7 +668,7 @@ void LocalOutput(bool rumble, std::span<const int16_t> sound) {
 
 void LocalInquiry(bool active) {
     using namespace Wiimote::HostDetail;
-    if (localController.source == Source::Physical && g_enabled) Backend().OnGuestInquiry(active);
+    if ((localController.source == Source::Physical || Replay::Active()) && g_enabled) Backend().OnGuestInquiry(active);
 }
 
 } // namespace Netplay::InputDetail

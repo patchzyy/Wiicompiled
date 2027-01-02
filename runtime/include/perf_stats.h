@@ -9,7 +9,8 @@
 // wait count and time per frame for every site that waited (on whichever thread blocked: FrameSlot
 // is the GX worker, the rest the game thread) and the CPU time of the game and GX worker threads.
 // MKW_FRAME_TRACE=<prefix>: writes <prefix>.frames.csv (one row per guest frame: pacing slack,
-// seal time, per-site waits) and <prefix>.presents.csv (one row per surface present).
+// seal time, per-site waits, cumulative thread counters) and <prefix>.presents.csv (one row per surface present).
+// a missing counter is -1. MKW_INSTRUCTION_COUNTER selects the configured windows pmc slot.
 namespace PerfStats {
 
 enum class WaitSite : uint8_t {
@@ -67,6 +68,7 @@ inline constexpr size_t kFrameHistorySize = 240;
 size_t CopyFrameHistory(FrameSample* samples, size_t capacity) noexcept;
 // Called by the GX worker once per frame; records its thread CPU time for the next log window.
 void OnGxWorkerFrame() noexcept;
+void OnAudioWorkerStart() noexcept;
 
 class WaitScope {
 public:

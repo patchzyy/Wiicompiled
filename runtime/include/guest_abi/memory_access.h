@@ -10,6 +10,12 @@
 #include <cstdint>
 #include <cstring>
 
+extern "C" void ValidateTranslatedCacheLine(uint32_t address);
+
+inline void PpcValidateCacheLine(uint32_t address) {
+    ValidateTranslatedCacheLine(address & ~31u);
+}
+
 // Hooks for GX HLE FIFO handling
 extern "C" {
     void GX_HLE_FIFO_WriteFloat(float val);
@@ -884,6 +890,12 @@ MKW_MEMORY_FORCE_INLINE void FlatWrite32(uint32_t address, uint32_t value) {
     FlatStore<uint32_t>(address, value);
 }
 
+MKW_MEMORY_FORCE_INLINE void FlatWrite64(uint32_t address, uint64_t value) {
+    if (GuestFlat::RequiresCheckedAccess()) { Memory::Write64(address, value); return; }
+    if (FlatWriteNeedsPolicy(address)) [[unlikely]] { ColdWrite<Write64Slow>(address, value); return; }
+    FlatStore<uint64_t>(address, value);
+}
+
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32(uint32_t address, double value) {
     if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, value); return; }
@@ -1009,6 +1021,10 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteRam32(uint32_t address, uint32_t value) {
     FlatStore<uint32_t>(address, value);
 }
 
+MKW_MEMORY_FORCE_INLINE void FlatWriteRam64(uint32_t address, uint64_t value) {
+    FlatStore<uint64_t>(address, value);
+}
+
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32(uint32_t address, double value) {
     FlatStore<uint32_t>(address, ConvertPpcDoubleToSingleBits(value));
@@ -1066,6 +1082,11 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead16(uint32_t address, uint16_t val
 MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead32(uint32_t address, uint32_t value) {
     if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite32(address, value); return; }
     FlatStore<uint32_t>(address, value);
+}
+
+MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead64(uint32_t address, uint64_t value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite64(address, value); return; }
+    FlatStore<uint64_t>(address, value);
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32(uint32_t address, double value) {
@@ -1188,6 +1209,11 @@ template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWrite32D(uint32_t base, ui
         return ColdWrite<FlatWrite32>(FlatDispAddress<D>(base), value);
     FlatStoreD<uint32_t, D>(base, value);
 }
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWrite64D(uint32_t base, uint64_t value) {
+    if (GuestFlat::RequiresCheckedAccess() || FlatDispMayWriteMmio(base)) [[unlikely]]
+        return ColdWrite<FlatWrite64>(FlatDispAddress<D>(base), value);
+    FlatStoreD<uint64_t, D>(base, value);
+}
 template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32D(uint32_t base, double value) {
     if (GuestFlat::RequiresCheckedAccess() || FlatDispMayWriteMmio(base)) [[unlikely]]
         return ColdWrite<FlatWriteFloat32>(FlatDispAddress<D>(base), value);
@@ -1224,6 +1250,9 @@ template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRam16D(uint32_t base,
 template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRam32D(uint32_t base, uint32_t value) {
     FlatStoreD<uint32_t, D>(base, value);
 }
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRam64D(uint32_t base, uint64_t value) {
+    FlatStoreD<uint64_t, D>(base, value);
+}
 template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32D(uint32_t base, double value) {
     FlatStoreD<uint32_t, D>(base, ConvertPpcDoubleToSingleBits(value));
 }
@@ -1255,6 +1284,10 @@ template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead16D(uint32_t
 template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead32D(uint32_t base, uint32_t value) {
     if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite32D<D>(base, value); return; }
     FlatStoreD<uint32_t, D>(base, value);
+}
+template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterRead64D(uint32_t base, uint64_t value) {
+    if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWrite64D<D>(base, value); return; }
+    FlatStoreD<uint64_t, D>(base, value);
 }
 template <int32_t D> MKW_MEMORY_FORCE_INLINE void FlatWriteAfterReadFloat32D(uint32_t base, double value) {
     if (!kFlatMmioReadsTrap || GuestFlat::RequiresCheckedAccess()) { FlatWriteFloat32D<D>(base, value); return; }

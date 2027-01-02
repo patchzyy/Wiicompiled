@@ -35,9 +35,9 @@ public sealed partial class CxxLinearCodeGenerator
     }
 
     // the entry loads before this already took the registers longjmp restored
-    private static void AppendGuestJumpDispatch(StringBuilder sb, IReadOnlyList<uint> returns)
+    private static void AppendGuestJumpDispatch(StringBuilder sb, IReadOnlyList<uint> returns, uint entryPoint)
     {
-        sb.AppendLine("    if (jump_frame.TakeLanding()) {");
+        sb.AppendLine($"    if (jump_frame.TakeLanding(ctx, 0x{entryPoint:X8}u)) {{");
         sb.AppendLine("        switch (ctx->lr) {");
         foreach (var address in returns)
             sb.AppendLine($"        case 0x{address:X8}u: goto {GuestJumpLabel(address)};");

@@ -274,7 +274,11 @@ public class ScalarPairedBoundaryCodeGenTests
         var right = IrValue.Register("f2");
         var divide = Emit(new IrBinary(destination, left, right, "fdiv"));
         var multiply = Emit(new IrBinary(destination, left, right, "mul"));
+        var add = Emit(new IrBinary(destination, left, right, "add"));
+        var subtract = Emit(new IrBinary(destination, left, right, "sub"));
 
+        Assert.Contains($"{destination}.d = PpcFaddInline(f1.d, f2.d);", add, StringComparison.Ordinal);
+        Assert.Contains($"{destination}.d = PpcFsubInline(f1.d, f2.d);", subtract, StringComparison.Ordinal);
         Assert.Contains($"{destination}.d = PpcFdivInline(f1.d, f2.d);", divide, StringComparison.Ordinal);
         Assert.Contains($"{destination}.d = PpcFmulInline(f1.d, f2.d);", multiply, StringComparison.Ordinal);
     }

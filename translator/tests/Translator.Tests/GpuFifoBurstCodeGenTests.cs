@@ -42,6 +42,14 @@ public class GpuFifoBurstCodeGenTests
         ]);
 
     [Fact]
+    public void IsolatedHalfwordStoreUsesTheSixteenBitFifoHelper()
+    {
+        var code = Emit(Function("halfword", FifoStore("r3", 2), new IrReturn(null)));
+        Assert.Contains("GX_HLE_FIFO_Write16(", code);
+        Assert.DoesNotContain("GX_HLE_FIFO_WriteBurst(", code);
+    }
+
+    [Fact]
     public void ThirteenMixedWidthStoresBecomeOneBurstWithBigEndianLayout()
     {
         // Alternating byte/word fields, the shape a GD command header plus its

@@ -21,7 +21,8 @@ public:
     void Mark(const CpuContext* cpu);
     // the same for OSSaveContext, with its context in r3
     void MarkContext(const CpuContext* cpu);
-    bool TakeLanding() noexcept { return std::exchange(landed_, false); }
+    // called on entry, before any guest instruction, with this body's guest address
+    bool TakeLanding(const CpuContext* cpu, uint32_t owner) noexcept;
     // call from the handler. passes on a jump that belongs to an outer frame.
     void Land(const struct GuestJump& jump, CpuContext* cpu);
 
@@ -29,6 +30,7 @@ private:
     friend void ResumeGuestJump(CpuContext* cpu, uint32_t buffer, GuestJumpFrame* frame);
     void Forget() noexcept;
 
+    uint32_t owner_ = 0;
     bool marked_ = false;
     bool landed_ = false;
 };

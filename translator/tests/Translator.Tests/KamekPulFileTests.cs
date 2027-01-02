@@ -30,7 +30,7 @@ public class KamekPulFileTests
             Assert.Equal(0, Assert.IsType<int>(entryPoint.Invoke(null, [args])));
             var module = Assert.Single(Directory.GetFiles(Path.Combine(output, "overlay_images"), "*.bin"));
             Assert.Equal(code, File.ReadAllBytes(module));
-            Assert.True(File.Exists(Path.Combine(output, "cpp", "mod_data_patches.cpp")));
+            Assert.True(File.Exists(Path.Combine(output, "cpp", ModData.FileName)));
         }
         finally
         {

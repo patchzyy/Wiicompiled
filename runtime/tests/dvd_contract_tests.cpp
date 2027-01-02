@@ -4,6 +4,9 @@
 #include "../src/hle/storage/dvd_read.h"
 #include "../src/hle/storage/es_view.h"
 
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <set>
@@ -87,7 +90,7 @@ void ReplacedRegistrationsTakeNoSpace() {
 }
 
 void RequiredFilesUseMergedDiscPaths() {
-    const auto required = RuntimeProduct::Active().requiredDiscFiles;
+    static constexpr std::string_view required[]{"/ReplacedAssets.szs", "/UIAssets.szs"};
     std::vector<RegisteredFile> files{
         {"pack/Assets/ReplacedAssets.szs", "/Assets/ReplacedAssets.szs", 128},
         {"pack/Assets/UIAssets.szs", "/Assets/UIAssets.szs", 128},
@@ -451,6 +454,105 @@ void PlacedFilesKeepTheirOffsets() {
     Require(Start(files[2]) == 0x4060, "an empty file did not get its own extent");
     Require(Start(files[3]) == 0x4080, "synthetic extents are not packed");
 }
+
+void FolderOrderDoesNotMoveFiles() {
+    const std::vector<RegisteredFile> listed{
+        {"m/b", "/b", 64}, {"m/A", "/A", 32}, {"m/a", "/a", 96}, {"m/c/d", "/c/d", 1}, {"m/C/e", "/C/e", 2},
+    };
+    std::vector<uint8_t> expected;
+    for (size_t turn = 0; turn < listed.size() * 2; ++turn) {
+        auto files = listed;
+        std::rotate(files.begin(), files.begin() + turn % files.size(), files.end());
+        if (turn >= files.size()) std::reverse(files.begin(), files.end());
+        files = DvdFstContract::InPathOrder(files);
+        Require(files.size() == listed.size(), "sorting lost a file");
+        DvdFstContract::AssignSyntheticExtents(files, kDiscEnd);
+        const auto bytes = DvdFstContract::BuildImage(files).bytes;
+        if (expected.empty()) expected = bytes;
+        Require(bytes == expected, "the folder's order reached the game");
+    }
+}
+
+void OnlyDiscFilesCountAsSystemFiles() {
+    const auto root = std::filesystem::temp_directory_path() /
+        ("wiicomp-dvd-sys-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root / "sys/apploader.img"); // a folder is no file
+    const auto list = [&] {
+        std::string names;
+        for (const auto& file : Dvd::SystemFiles(root)) names += file.dvdPath + ":" + std::to_string(file.size) + " ";
+        return names;
+    };
+    for (const char* name : {"main.dol", "fst.bin", "boot.bin", "bi2.bin"}) std::ofstream(root / "sys" / name) << name;
+    const auto before = list();
+    std::ofstream(root / "sys/a note.txt") << "mine";
+    std::ofstream(root / "sys/zz.bin") << "mine";
+    const auto after = list();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    Require(before == "/sys/bi2.bin:7 /sys/boot.bin:8 /sys/fst.bin:7 /sys/main.dol:8 ", "wrong system files: " + before);
+    Require(after == before, "an extra file next to the system files reached the game");
+}
+
+// one player has an image, the other a folder that was made from a rebuilt disc
+void RoomsShareOneDiscLayout() {
+    constexpr uint32_t kFstCapacity = 0x200000;
+    Dvd::BootArea imageBoot{}, folderBoot{};
+    for (auto* boot : {&imageBoot, &folderBoot}) {
+        std::copy_n("RTSP01", 6, boot->begin());
+        boot->back() = 7;
+    }
+    BigEndian::Write32(imageBoot.data() + 0x420, 0x10000);
+    BigEndian::Write32(imageBoot.data() + 0x424, 0x20000);
+    BigEndian::Write32(imageBoot.data() + 0x428, 0x30);
+    BigEndian::Write32(folderBoot.data() + 0x420, 0x55555);
+    BigEndian::Write32(folderBoot.data() + 0x424, 0x66666);
+    BigEndian::Write32(folderBoot.data() + 0x434, 0x77777);
+
+    // files of an image have no host path, and two of them can have the same size
+    std::vector<RegisteredFile> image{
+        {{}, "/Race/b.szs", 100, 0x40000}, {{}, "/Race/a.szs", 100, 0x50000}, {{}, "/empty", 0, 0},
+        {{}, "/Race/Thumbs.db", 9, 0x60000},
+        {"i/apploader.img", "/sys/apploader.img", 0x1001, 0x2440 / 4}, {"i/bi2.bin", "/sys/bi2.bin", 0x2000},
+        {"i/boot.bin", "/sys/boot.bin", 0x440}, {"i/fst.bin", "/sys/fst.bin", 500}, {"i/main.dol", "/sys/main.dol", 0x4321, 0x10000},
+        {"patched:/Race/a.szs", "/race/A.szs", 200, 0},
+    };
+    std::vector<RegisteredFile> folder{
+        {"f/main.dol", "/sys/main.dol", 0x4321, 0x55555}, {"f/fst.bin", "/sys/fst.bin", 480}, {"f/boot.bin", "/sys/boot.bin", 0x2440},
+        {"f/bi2.bin", "/sys/bi2.bin", 0x2000}, {"f/apploader.img", "/sys/apploader.img", 0x1001, 0x2440 / 4},
+        {"f/empty", "/empty", 0, 0x123}, {"f/a", "/Race/a.szs", 100, 0x111}, {"f/b", "/Race/b.szs", 100, 0x99999},
+        {"f/.DS_Store", "/.DS_Store", 1}, {"f/desktop.ini", "/Race/desktop.ini", 2},
+        {"patched:/Race/a.szs", "/race/A.szs", 200, 0x111},
+    };
+    const auto first = Dvd::ArrangeForRoom(image, imageBoot, kFstCapacity);
+    const auto second = Dvd::ArrangeForRoom(folder, folderBoot, kFstCapacity);
+    const auto table = DvdFstContract::BuildImage(first);
+    Require(table.bytes == DvdFstContract::BuildImage(second).bytes, "two players got different file tables");
+    Require(imageBoot == folderBoot && imageBoot.back() == 7 && imageBoot[0] == 'R', "two players got different boot headers");
+    for (const char* hidden : {"/sys/boot.bin", "/sys/fst.bin", "/Race/Thumbs.db", "/.DS_Store", "/Race/desktop.ini"})
+        Require(!table.pathToEntry.contains(DvdFstContract::NormalizeLookupPath(hidden)), "a room shows a player's own file");
+
+    const auto& dol = Published(table, "/sys/main.dol");
+    Require(Published(table, "/race/a.szs").size == 200, "the mod's file did not win");
+    Require(Published(table, "/sys/apploader.img").discOffsetWords == 0x2440 / 4 &&
+            dol.discOffsetWords == Dvd::BootFileOffset(imageBoot, "/sys/main.dol") &&
+            Dvd::FstReadOffset(imageBoot, 64, BigEndian::Read32(imageBoot.data() + 0x424), 64) == 0,
+            "the boot header points elsewhere");
+
+    // the table itself lies between the program and the files
+    std::vector<std::pair<uint64_t, uint64_t>> ranges{{0, imageBoot.size()}};
+    const uint64_t fst = uint64_t{BigEndian::Read32(imageBoot.data() + 0x424)} * 4;
+    ranges.emplace_back(fst, fst + kFstCapacity);
+    for (const auto& file : first) ranges.emplace_back(Start(file), Start(file) + std::max<uint64_t>(file.size, 1));
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i)
+        Require(ranges[i - 1].second <= ranges[i].first && ranges[i].first % 32 == 0, "two parts of the disc overlap");
+
+    // what the room check does compare still shows
+    folder[7].size = 101;
+    Require(DvdFstContract::BuildImage(Dvd::ArrangeForRoom(folder, folderBoot, kFstCapacity)).bytes != table.bytes,
+            "another file size went unnoticed");
+}
+
 #ifdef _WIN32
 void StreamViewsSurviveEviction() {
     const auto root = std::filesystem::temp_directory_path() /
@@ -522,6 +624,9 @@ int main() {
     run("content past the address space", ContentPastTheAddressSpaceStillBoots);
     run("filled space", FilledSpaceLeavesRoomForMinimalExtents);
     run("placed files", PlacedFilesKeepTheirOffsets);
+    run("folder order", FolderOrderDoesNotMoveFiles);
+    run("system files", OnlyDiscFilesCountAsSystemFiles);
+    run("room layout", RoomsShareOneDiscLayout);
 #ifdef _WIN32
     run("stream cache", StreamViewsSurviveEviction);
 #endif

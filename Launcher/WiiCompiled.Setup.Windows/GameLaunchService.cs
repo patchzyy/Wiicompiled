@@ -1,45 +1,40 @@
 using System.Diagnostics;
+using WiiCompiled.Setup.Common;
+using WiiCompiled.Setup.Products;
 
 namespace WiiCompiled.Setup.Windows;
 
 internal static class GameLaunchService
 {
-    public static Task<int> LaunchAsync(BuildProfile profile)
+    private const int CancelledExitCode = 130;
+
+    /// <summary>Starts an installed game with this process' environment and waits for it. Cancelling ends the game.</summary>
+    public static async Task<int> LaunchAsync(ProductKind product, CancellationToken cancellationToken)
     {
         var installation = new Installation(AppContext.BaseDirectory);
         using var operation = InstallOperationLock.Acquire(installation.Root);
         // A portable installation the user moved is reconciled before anything is read from its
-        // recorded location. Launch never needs the discarded native build tree.
-        PortableInstallHealing.HealMovedInstall(installation,
-            new DelegatingInstallReporter(Console.Error.WriteLine));
-        EnsureProductIsCurrent(installation, profile);
-        return Task.FromResult(LaunchInstalledProduct(installation, profile));
+        // recorded location.
+        PortableInstallHealing.HealMovedInstall(installation, new DelegatingInstallReporter(Console.Error.WriteLine));
+        try
+        {
+            var state = await InspectForLaunchAsync(installation, product, new SdkTools(), cancellationToken);
+            state.EnsureLaunchable();
+            return await RunAsync(installation, product, state, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return CancelledExitCode;
+        }
     }
 
-    private static void EnsureProductIsCurrent(Installation installation, BuildProfile profile)
-    {
-        var state = InspectProductForLaunch(installation, profile);
-
-        if (state.Status == ProductStatus.Current) return;
-        if (state.Status == ProductStatus.Absent)
-            throw new InvalidDataException(
-                "Retro Rewind is not installed. Install Retro Rewind through Wheel Wizard first.");
-
-        throw new InvalidDataException(string.IsNullOrWhiteSpace(state.Detail)
-            ? "This product must be repaired through Wheel Wizard before it can be launched."
-            : state.Detail);
-    }
-
-    /// <summary>Validates the executable, inputs, build provenance, runtime assets, payload cache, and the
-    /// canonical Retro Rewind root, so a missing/invalid root fails launch instead of starting a vanilla-looking game.</summary>
-    internal static ProductState InspectProductForLaunch(Installation installation, BuildProfile profile)
-    {
-        var toolkitFingerprint = installation.ResolveToolkitFingerprint();
-        if (profile == BuildProfile.Base)
-            return installation.CheckBase(toolkitFingerprint);
-        var canonical = installation.ResolveCanonicalCompileInputs(null, out var canonicalError);
-        return installation.CheckRetroRewind(toolkitFingerprint, canonical, canonicalError);
-    }
+    /// <summary>The same check WheelWizard gets, so a missing Retro Rewind folder fails here instead of
+    /// starting a vanilla-looking game.</summary>
+    internal static Task<ProductState> InspectForLaunchAsync(Installation installation, ProductKind product, SdkTools tools,
+        CancellationToken cancellationToken) =>
+        product == ProductKind.Base
+            ? installation.InspectBaseAsync(tools, cancellationToken)
+            : installation.InspectRetroRewindAsync(tools, null, cancellationToken);
 
     internal static void PrepareGameData(Installation installation)
     {
@@ -48,23 +43,26 @@ internal static class GameLaunchService
         RuntimeConfiguration.EnsureDvdRoot(installation.ConfigPath, installation.GameDataDirectory);
     }
 
-    private static int LaunchInstalledProduct(Installation installation, BuildProfile profile)
+    internal static ProcessStartInfo CreateStartInfo(Installation installation, ProductKind product, ProductState state)
     {
-        var runtimeRoot = profile == BuildProfile.Base ? installation.BaseDirectory : installation.RetroDirectory;
-        var runtime = profile == BuildProfile.Base ? installation.BaseExecutable : installation.RetroExecutable;
-        if (!File.Exists(runtime))
-            throw new FileNotFoundException("The installed recomp is missing. Run the installer again.", runtime);
-        PrepareGameData(installation);
-
         var info = new ProcessStartInfo
         {
-            FileName = runtime,
-            WorkingDirectory = runtimeRoot,
+            FileName = product == ProductKind.Base ? installation.BaseExecutable : installation.RetroExecutable,
+            WorkingDirectory = installation.Folders.Of(product),
             UseShellExecute = false
         };
-        using var process = Process.Start(info) ?? throw new InvalidOperationException("Could not start the recomp.");
-        process.WaitForExit();
-        return process.ExitCode;
+        // a game the player went back to may need the code files it was built from
+        state.ApplyTo(info);
+        return info;
     }
 
+    private static async Task<int> RunAsync(Installation installation, ProductKind product, ProductState state,
+        CancellationToken cancellationToken)
+    {
+        PrepareGameData(installation);
+        using var process = Process.Start(CreateStartInfo(installation, product, state))
+                            ?? throw new InvalidOperationException("Could not start the recomp.");
+        await ProcessRunner.WaitForExitAsync(process, cancellationToken);
+        return process.ExitCode;
+    }
 }

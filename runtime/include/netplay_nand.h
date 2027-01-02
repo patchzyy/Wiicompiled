@@ -3,6 +3,7 @@
 #include "game_info.h"
 #include "isa/big_endian.h"
 #include "nand_guest_path.h"
+#include "nand_settings.h"
 #include "sc_settings.h"
 
 #include <array>
@@ -49,6 +50,28 @@ inline std::optional<std::filesystem::path> ClaimRoot(const std::filesystem::pat
     const auto root = parent / "NAND";
     if (!fs::create_directory(root, ec)) return std::nullopt;
     return root;
+}
+
+// why a network recording can't start from this nand, or null when it can. it goes online, so it has
+// to be a throwaway console of its own.
+inline const char* CaptureProblem(const std::filesystem::path& nand, const std::filesystem::path& managed,
+                                  const std::filesystem::path& configured) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto path = fs::canonical(nand, ec);
+    if (ec) return "it can't be opened";
+    for (const auto* own : {&managed, &configured}) {
+        if (own->empty()) continue;
+        const auto other = fs::weakly_canonical(*own, ec);
+        if (ec || RuntimeNandGuestPath::Includes(other, path) || RuntimeNandGuestPath::Includes(path, other))
+            return "it is the player's own";
+    }
+    if (fs::exists(path.parent_path() / "recording.toml", ec) || ec) return "it belongs to another recording";
+    const auto settings = RuntimeNandSettings::Read(path);
+    if (!settings || !RuntimeNandSettings::HasIdentity(*settings)) return "it has no console identity (setting.txt)";
+    if (settings->at("SERNO") == RuntimeNandSettings::GenerateSerial(kSerialSeed))
+        return "it has the serial number that all offline recordings and rooms share";
+    return nullptr;
 }
 
 // seed the guest sdk's own settings reader as well as the hle accessors.

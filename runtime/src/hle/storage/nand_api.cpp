@@ -216,7 +216,9 @@ extern "C" int32_t NANDRead_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32
     }
     MemoryInline::OpenHeldPages(bufferPtr, length, true);
     auto* buffer = length ? Memory::GetPointer(bufferPtr, length) : nullptr;
-    return NandFile::Read(handle->file, handle->mode, buffer, length).value_or(NAND_RESULT_ACCESS);
+    const auto result = NandFile::Read(handle->file, handle->mode, buffer, length);
+    if (length) RecompMod::ValidateExecutableRange(bufferPtr, length);
+    return result.value_or(NAND_RESULT_ACCESS);
 }
 extern "C" int32_t NANDReadBlocking_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32_t length) {
     return TakeFlashTime(fileInfoPtr, NANDRead_HLE(fileInfoPtr, bufferPtr, length), kClusterReadTicks);

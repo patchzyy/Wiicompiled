@@ -1,368 +1,149 @@
-// Riivolution overlay loading (host-IO shim). See riivolution.h.
-//
-// Ported behavior from Dolphin Emulator's DiscIO/RiivolutionParser and
-// RiivolutionPatcher (https://github.com/dolphin-emu/dolphin).
-// Copyright 2021 Dolphin Emulator Project
-// SPDX-License-Identifier: GPL-2.0-or-later
+// Loads the resolved mod and the overlay folders. See riivolution.h.
 
 #include "hle/storage/riivolution.h"
-#include "game_info.h"
-#include "guest_abi/guest_symbols.h"
 
-#include "hle/riivolution_contract.h"
-#include "hle/runtime_parse_helpers.h"
-#include "memory.h"
+#include "build_record.h"
+#include "game_data.h"
 #include "nand_path.h"
-#include "recomp_mod_loader.h"
+#include "netplay_config.h"
+#include "pack_files.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
-#include "runtime_product.h"
+
+#include <cryptopp/sha.h>
 
 #include <algorithm>
-#include <cctype>
+#include <array>
 #include <fstream>
 #include <iostream>
-#include <mutex>
-#include <sstream>
-#include <system_error>
+#include <iterator>
+#include <stdexcept>
+#include <string>
 
 namespace fs = std::filesystem;
 
+namespace RuntimeRiivolution {
 namespace {
 
-struct RiivoState {
-    std::vector<RuntimeRiivolution::Overlay> overlays;
-    std::optional<RuntimeRiivolution::SaveRedirect> saveRedirect;
-};
-
-std::once_flag g_riivoOnce;
-RiivoState g_riivoState;
-
-std::optional<std::string> RiivoReadFile(const fs::path& path) {
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream.is_open()) {
-        return std::nullopt;
-    }
-    std::ostringstream buffer;
-    buffer << stream.rdbuf();
-    return buffer.str();
-}
-
-// Six-character game ID from guest low memory, falling back to the translated game's.
-std::string RiivoGameId() {
-    const uint32_t code = RuntimeHle::CurrentGameCode(kGame.Code());
-    std::string id(6, '\0');
-    id[0] = static_cast<char>((code >> 24) & 0xffu);
-    id[1] = static_cast<char>((code >> 16) & 0xffu);
-    id[2] = static_cast<char>((code >> 8) & 0xffu);
-    id[3] = static_cast<char>(code & 0xffu);
-
-    uint16_t maker = 0;
-    if (Memory::Contains(0x80000004u, 2u)) {
-        maker = Memory::Read16(0x80000004u);
-    }
-    const char makerHi = static_cast<char>((maker >> 8) & 0xffu);
-    const char makerLo = static_cast<char>(maker & 0xffu);
-    if (std::isalnum(static_cast<unsigned char>(makerHi)) &&
-        std::isalnum(static_cast<unsigned char>(makerLo))) {
-        id[4] = makerHi;
-        id[5] = makerLo;
-    } else {
-        id[4] = '0';
-        id[5] = '1';
-    }
-    return id;
-}
-
-// Every narrow path string here is UTF-8, including the ones the XML halves of
-// resolved paths are concatenated with.
 using RuntimeConfigFile::PathFromUtf8;
 using RuntimeConfigFile::PathToUtf8;
 
-std::string RiivoGenericText(const fs::path& path) {
-    const std::u8string text = path.generic_u8string();
-    return std::string(text.begin(), text.end());
+struct State {
+    std::shared_ptr<PackFiles> pack;
+    std::vector<fs::path> overlayRoots;
+    std::optional<SaveRedirect> saveRedirect;
+};
+
+std::string ReadDescription(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("The description of the mod is missing. Build this game again.");
+    return std::string(std::istreambuf_iterator<char>(input), {});
 }
 
-std::string RiivoComparablePath(const fs::path& path) {
-    std::string text = RiivoGenericText(path.lexically_normal());
-#ifdef _WIN32
-    RuntimeHle::LowerInPlace(text);
-#endif
+// the launcher hands over the hash as well, so the players' agreement and this file can't differ.
+std::string ReadSessionDescription(const RuntimeConfigFile::NetplayMod& session) {
+    const auto text = ReadDescription(session.path);
+    ModDescription::Digest digest;
+    CryptoPP::SHA256().CalculateDigest(digest.data(), reinterpret_cast<const uint8_t*>(text.data()), text.size());
+    if (ModDescription::ParseDigest(session.sha256) != digest)
+        throw std::runtime_error("The mod description of this netplay session was changed. Start a new session.");
     return text;
 }
 
-void RiivoAddRoot(std::vector<RuntimeRiivolution::Overlay>& overlays, fs::path root,
-                  const char* source) {
-    std::error_code ec;
-    if (!fs::is_directory(root, ec)) {
-        RT_LOG(RT_TAG_RIIVOLUTION) << "rejected overlay root (" << (source ? source : "unknown")
-                  << "): " << PathToUtf8(root) << " is not a reachable directory" << std::endl;
-        return;
-    }
-
-    fs::path normalized = fs::weakly_canonical(root, ec);
-    if (ec) {
-        normalized = root.lexically_normal();
-    }
-
-    const std::string comparable = RiivoComparablePath(normalized);
-    const auto duplicate =
-        std::find_if(overlays.begin(), overlays.end(), [&](const RuntimeRiivolution::Overlay& overlay) {
-            return RiivoComparablePath(overlay.root) == comparable;
-        });
-    if (duplicate != overlays.end()) {
-        return;
-    }
-
-    RT_LOG(RT_TAG_RIIVOLUTION) << "overlay root (" << (source ? source : "unknown")
-              << "): " << PathToUtf8(normalized) << std::endl;
-    overlays.push_back({std::move(normalized), std::nullopt});
-}
-
-std::vector<RuntimeRiivolution::Overlay> RiivoDiscoverRoots() {
-    if (RuntimeConfigFile::NetplayRequested()) return {};
-    std::vector<RuntimeRiivolution::Overlay> overlays;
-
-    // Discovery order is precedence order: DVDInit applies the roots in
-    // reverse, so an explicitly configured root (command line first, then
-    // Config.toml) always outranks the mod manifest.
-    for (const auto& root : RuntimeConfigFile::OverlayRoots()) {
-        // A relative overlay root resolves against the config file that named
-        // it, never against whatever working directory the process happened
-        // to be started in.
-        RiivoAddRoot(overlays, RuntimeNandPath::ResolveConfiguredPath(root),
-                     "command line or Config.toml");
-    }
-
-    // The one canonical Retro Rewind installation setup recorded. Only the
-    // Retro Rewind product applies it: overlaying the base product with the
-    // pack's menu archives made "base game" boot as a half-Retro-Rewind build.
-    if (const auto retroRewindRoot =
-            RuntimeProduct::IsRetroRewind() ? RuntimeConfigFile::RetroRewindRoot() : std::string{};
-        !retroRewindRoot.empty()) {
-        RiivoAddRoot(overlays, RuntimeNandPath::ResolveConfiguredPath(retroRewindRoot),
-                     "canonical Retro Rewind installation");
-    }
-
-    for (const auto& root : RecompMod::DvdOverlayRoots()) {
-        RiivoAddRoot(overlays, root, "recomp mod manifest");
-    }
-
-    return overlays;
-}
-
-// The Riivolution XMLs describing an overlay root, plus the SD-root directory
-// that absolute external paths resolve against.
-struct RiivoXmlSet {
-    fs::path sdRoot;
-    std::vector<fs::path> xmlFiles;
-};
-
-std::optional<RiivoXmlSet> RiivoFindXmls(const fs::path& overlayRoot) {
-    std::error_code ec;
-
-    // Distribution-pinned XML from recomp.yml: a path relative to the pack
-    // folder. The pack folder sits inside the virtual SD root (e.g.
-    // <sd>/RetroRewind6), so externals resolve against the root's parent.
-    const std::string& configured = RecompMod::RiivolutionXml();
-    if (!configured.empty()) {
-        const fs::path configuredXml = overlayRoot / PathFromUtf8(configured);
-        if (fs::is_regular_file(configuredXml, ec)) {
-            return RiivoXmlSet{overlayRoot.parent_path(), {configuredXml}};
-        }
-    }
-
-    // Dolphin-style discovery: the overlay root is itself a virtual SD root
-    // carrying <root>/riivolution/*.xml.
-    const fs::path xmlDirectory = overlayRoot / "riivolution";
-    if (fs::is_directory(xmlDirectory, ec)) {
-        std::vector<fs::path> xmlFiles;
-        for (const auto& entry : fs::directory_iterator(xmlDirectory, ec)) {
-            if (ec) {
-                break;
-            }
-            if (entry.is_regular_file(ec) && entry.path().extension() == ".xml") {
-                xmlFiles.push_back(entry.path());
-            }
-        }
-        if (!xmlFiles.empty()) {
-            // Sort so the same folder always produces the same disc.
-            std::sort(xmlFiles.begin(), xmlFiles.end());
-            return RiivoXmlSet{overlayRoot, std::move(xmlFiles)};
-        }
-    }
-
-    return std::nullopt;
-}
-
-std::vector<RiivolutionContract::OptionSelection> RiivoManifestSelections() {
-    std::vector<RiivolutionContract::OptionSelection> selections;
-    for (const auto& selection : RecompMod::RiivolutionOptionSelections()) {
-        selections.push_back({selection.section, selection.option, selection.choice});
-    }
-    return selections;
-}
-
-void RiivoCollectMappings(const RiivolutionContract::Patch& patch, const std::string& sdRootGeneric,
-                          const std::string& xmlDirGeneric, RuntimeRiivolution::PatchSet& set) {
-    const std::string patchRoot =
-        RiivolutionContract::ResolvePatchRoot(sdRootGeneric, xmlDirGeneric, patch.root);
-    std::error_code ec;
-
-    // Dolphin applies each patch's file patches first, then its folder
-    // patches; with last-registration-wins that means folders shadow files
-    // within one patch, and later patches shadow earlier ones.
-    for (const auto& file : patch.filePatches) {
-        if (file.disc.empty()) {
-            ++set.skippedExternals;
-            continue;
-        }
-        const auto resolved =
-            RiivolutionContract::MakeAbsoluteFromRelative(sdRootGeneric, patchRoot, file.external);
-        if (!resolved) {
-            ++set.skippedExternals;
-            continue;
-        }
-        const fs::path hostFile = PathFromUtf8(*resolved);
-        if (!fs::is_regular_file(hostFile, ec)) {
-            ++set.skippedExternals;
-            continue;
-        }
-        set.mappings.push_back(
-            {RuntimeRiivolution::Mapping::Kind::File, file.disc, hostFile, true, file.create});
-    }
-
-    for (const auto& folder : patch.folderPatches) {
-        const auto resolved =
-            RiivolutionContract::MakeAbsoluteFromRelative(sdRootGeneric, patchRoot, folder.external);
-        if (!resolved) {
-            ++set.skippedExternals;
-            continue;
-        }
-        const fs::path hostFolder = PathFromUtf8(*resolved);
-        if (!fs::is_directory(hostFolder, ec)) {
-            ++set.skippedExternals;
-            continue;
-        }
-        const auto kind = folder.disc.empty() ? RuntimeRiivolution::Mapping::Kind::FolderByName
-                                              : RuntimeRiivolution::Mapping::Kind::Folder;
-        set.mappings.push_back({kind, folder.disc, hostFolder, folder.recursive, folder.create});
+// a pack is resolved for one disc. its filters and file table mean nothing on another one.
+void CheckGame(const ModDescription::Description& mod) {
+    std::array<char, 8> header{};
+    std::ifstream boot(RuntimeConfigFile::ResolvedDvdRoot() / "sys" / "boot.bin", std::ios::binary);
+    if (!boot.read(header.data(), header.size()))
+        throw std::runtime_error("The game files can't be read. Repair this game in the launcher.");
+    if (mod.gameId != std::string_view(header.data(), 6) ||
+        mod.disc != static_cast<uint8_t>(header[6]) || mod.revision != static_cast<uint8_t>(header[7])) {
+        throw std::runtime_error(mod.name + " was prepared for another version of this game. Build it again.");
     }
 }
 
-std::optional<RuntimeRiivolution::PatchSet> RiivoLoadPatchSet(const fs::path& overlayRoot,
-                                                              RiivoState& state) {
-    const auto xmlSet = RiivoFindXmls(overlayRoot);
-    if (!xmlSet) {
-        return std::nullopt;
-    }
+std::shared_ptr<PackFiles> LoadPack() {
+    const bool netplay = RuntimeConfigFile::NetplayRequested();
+    const auto& session = RuntimeConfigFile::SessionMod();
+    if (netplay && !session) throw std::runtime_error("This netplay session was started without a mod.");
 
-    const std::string gameId = RiivoGameId();
-    const std::string sdRootGeneric = RiivoGenericText(xmlSet->sdRoot);
-    const auto manifestSelections = RiivoManifestSelections();
+    const auto directory = RuntimeConfigFile::ExecutableDirectory();
+    if (!directory) throw std::runtime_error("The folder of this game is unknown.");
+    const auto inputs = *directory / "inputs";
+    const auto text = netplay ? ReadSessionDescription(*session) : ReadDescription(inputs / "pack.json");
+    const auto snapshot = RuntimeConfigFile::ModSnapshotRequested() ? inputs / "files" : fs::path{};
 
-    // Dolphin-compatible remembered choices; a recomp.yml pin overrides them.
-    std::optional<RiivolutionContract::Config> config;
-    const fs::path configXml =
-        xmlSet->sdRoot / "riivolution" / "config" / (gameId.substr(0, 4) + ".xml");
-    if (const auto configText = RiivoReadFile(configXml)) {
-        config = RiivolutionContract::ParseConfigString(*configText);
-    }
-
-    RuntimeRiivolution::PatchSet set;
-    for (const fs::path& xmlFile : xmlSet->xmlFiles) {
-        const auto text = RiivoReadFile(xmlFile);
-        if (!text) {
-            RT_LOG(RT_TAG_RIIVOLUTION) << "WARNING: cannot read " << PathToUtf8(xmlFile)
-                      << std::endl;
-            continue;
-        }
-
-        auto disc = RiivolutionContract::ParseString(*text);
-        if (!disc) {
-            RT_LOG(RT_TAG_RIIVOLUTION) << "WARNING: " << PathToUtf8(xmlFile)
-                      << " is not a valid Riivolution XML (version 1 wiidisc); ignoring it"
-                      << std::endl;
-            continue;
-        }
-        if (!disc->IsValidForGame(gameId, std::nullopt, std::nullopt)) {
-            RT_LOG(RT_TAG_RIIVOLUTION) << PathToUtf8(xmlFile) << ": not valid for " << gameId
-                      << ", skipped" << std::endl;
-            continue;
-        }
-
-        if (config) {
-            RiivolutionContract::ApplyConfigDefaults(*disc, *config);
-        }
-        RiivolutionContract::ApplySelections(*disc, manifestSelections);
-
-        const auto activePatches = disc->GeneratePatches(gameId);
-        const std::string xmlDirGeneric = RiivoGenericText(xmlFile.parent_path());
-
-        const size_t before = set.mappings.size();
-        for (const auto& patch : activePatches) {
-            RiivoCollectMappings(patch, sdRootGeneric, xmlDirGeneric, set);
-        }
-
-        // Highest-priority overlay with a <savegame> wins.
-        if (!state.saveRedirect) {
-            if (const auto* savegame = RiivolutionContract::FindSavegamePatch(activePatches)) {
-                if (const auto resolvedSave = RiivolutionContract::MakeAbsoluteFromRelative(
-                        sdRootGeneric, xmlDirGeneric, savegame->external)) {
-                    state.saveRedirect =
-                        RuntimeRiivolution::SaveRedirect{PathFromUtf8(*resolvedSave),
-                                                         savegame->clone};
-                    RT_LOG(RT_TAG_RIIVOLUTION) << "savegame redirect: "
-                              << PathToUtf8(state.saveRedirect->hostDirectory)
-                              << (savegame->clone ? " (clone)" : "") << std::endl;
-                }
-            }
-        }
-
-        // A pack whose XML parses but activates nothing is the most confusing
-        // failure this layer has: the game boots, plays, and quietly shows
-        // vanilla content. Always say what happened.
-        RT_LOG(RT_TAG_RIIVOLUTION) << PathToUtf8(xmlFile) << ": " << activePatches.size()
-                  << " active patch(es), " << (set.mappings.size() - before) << " mapping(s)"
-                  << std::endl;
-        if (activePatches.empty()) {
-            RT_LOG(RT_TAG_RIIVOLUTION) << "WARNING: " << PathToUtf8(xmlFile)
-                      << " has no enabled options for " << gameId
-                      << "; check the riivolution option selections (recomp.yml) or "
-                      << sdRootGeneric << "/riivolution/config/" << gameId.substr(0, 4) << ".xml"
-                      << std::endl;
-        }
-    }
-
-    if (set.skippedExternals != 0) {
-        RT_LOG(RT_TAG_RIIVOLUTION) << PathToUtf8(overlayRoot) << ": skipped "
-                  << set.skippedExternals << " mapping(s) whose external path does not exist"
-                  << std::endl;
-    }
-
-    return set;
+    auto pack = std::make_shared<PackFiles>(ModDescription::Parse(text), netplay, snapshot);
+    const auto& mod = pack->Mod();
+    if (mod.code != RuntimeBuild::Current().modCode)
+        throw std::runtime_error("This game was built with another version or other options of " + mod.name +
+                                 ". Build it again.");
+    CheckGame(mod);
+    pack->CheckCodeFiles();
+    RT_LOG(RT_TAG_RIIVOLUTION) << mod.name << ": " << mod.discFiles.size() << " disc file(s) from " << mod.root
+                               << (snapshot.empty() ? "" : ", code from this build's own copies") << std::endl;
+    return pack;
 }
 
-void RiivoInitialize() {
-    g_riivoState.overlays = RiivoDiscoverRoots();
-    for (auto& overlay : g_riivoState.overlays) {
-        overlay.patches = RiivoLoadPatchSet(overlay.root, g_riivoState);
+std::vector<fs::path> LoadOverlayRoots() {
+    std::vector<fs::path> roots;
+    for (const auto& configured : RuntimeConfigFile::OverlayRoots()) {
+        const auto root = RuntimeNandPath::ResolveConfiguredPath(configured);
+        std::error_code ec;
+        if (!fs::is_directory(root, ec)) {
+            RT_LOG(RT_TAG_RIIVOLUTION) << "skipped overlay root " << PathToUtf8(root)
+                                       << ": not a reachable directory" << std::endl;
+            continue;
+        }
+        // patches have to be in the translated code. leaving them out would start half a mod.
+        if (fs::is_directory(root / "riivolution", ec))
+            throw std::runtime_error("The overlay folder " + PathToUtf8(root) +
+                                     " is a Riivolution pack. Add it to this game in the launcher instead.");
+        const bool known = std::any_of(roots.begin(), roots.end(),
+                                       [&](const fs::path& other) { return fs::equivalent(root, other, ec); });
+        if (known) continue;
+        RT_LOG(RT_TAG_RIIVOLUTION) << "overlay root: " << PathToUtf8(root) << std::endl;
+        roots.push_back(root);
     }
+    return roots;
+}
+
+State Load() {
+    State state;
+    // a mod that only replaces files leaves nothing in the executable
+    if (HasModData() || !RuntimeBuild::Current().modCode.empty()) {
+        state.pack = LoadPack();
+    } else if (RuntimeConfigFile::NetplayRequested() && RuntimeConfigFile::SessionMod()) {
+        throw std::runtime_error("This netplay session needs a build with the mod.");
+    }
+    if (RuntimeConfigFile::NetplayRequested()) return state;
+
+    state.overlayRoots = LoadOverlayRoots();
+    if (state.pack && state.pack->Mod().save) {
+        const auto& mod = state.pack->Mod();
+        const auto* replay = Replay::CurrentPlan();
+        state.saveRedirect = {replay ? Replay::SaveFolder(*replay) : PathFromUtf8(mod.root) / PathFromUtf8(mod.save->path),
+                              mod.save->clone};
+        RT_LOG(RT_TAG_RIIVOLUTION) << "savegame redirect: " << PathToUtf8(state.saveRedirect->hostDirectory)
+                                   << (mod.save->clone ? " (clone)" : "") << std::endl;
+    }
+    return state;
+}
+
+const State& Loaded() {
+    static const State state = Load();
+    return state;
 }
 
 } // namespace
 
-namespace RuntimeRiivolution {
-
-const std::vector<Overlay>& Overlays() {
-    std::call_once(g_riivoOnce, RiivoInitialize);
-    return g_riivoState.overlays;
+void Initialize() { (void)Loaded(); }
+const std::shared_ptr<PackFiles>& Pack() { return Loaded().pack; }
+std::string ModId() {
+    const auto& pack = Pack();
+    return pack ? pack->Mod().code + "-" + pack->Mod().content : std::string{};
 }
-
-const std::optional<SaveRedirect>& GetSaveRedirect() {
-    std::call_once(g_riivoOnce, RiivoInitialize);
-    return g_riivoState.saveRedirect;
-}
+const std::vector<fs::path>& OverlayRoots() { return Loaded().overlayRoots; }
+const std::optional<SaveRedirect>& GetSaveRedirect() { return Loaded().saveRedirect; }
 
 } // namespace RuntimeRiivolution

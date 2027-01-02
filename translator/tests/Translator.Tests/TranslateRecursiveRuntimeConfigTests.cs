@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using System.Threading.Tasks;
 using Translator.Cli.Configuration;
+using Translator.Core;
 using Translator.Core.Loading;
 using Translator.Core.Mods;
 using Xunit;
@@ -14,10 +15,10 @@ public sealed class TranslateRecursiveRuntimeConfigTests
     public void DetectsMemoryFailuresAcrossTranslationWorkers()
     {
         var nested = new AggregateException(new OutOfMemoryException(), new OutOfMemoryException());
-        Assert.True(IndexedParallel.IsOutOfMemory(new OutOfMemoryException()));
-        Assert.True(IndexedParallel.IsOutOfMemory(nested));
-        Assert.True(IndexedParallel.IsOutOfMemory(new AggregateException(new IOException(), nested)));
-        Assert.False(IndexedParallel.IsOutOfMemory(new AggregateException(new IOException(), new InvalidDataException())));
+        Assert.True(MemoryFailure.IsCauseOf(new OutOfMemoryException()));
+        Assert.True(MemoryFailure.IsCauseOf(nested));
+        Assert.True(MemoryFailure.IsCauseOf(new AggregateException(new IOException(), nested)));
+        Assert.False(MemoryFailure.IsCauseOf(new AggregateException(new IOException(), new InvalidDataException())));
     }
 
     [Fact]

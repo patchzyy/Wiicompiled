@@ -71,6 +71,7 @@ struct GxDisplayCopy {
     Output flushed;
     Output current;
     bool pendingSelection = false;
+    bool latchedSelection = false;
     bool scanModeChanged = false;
     bool waitForFirstField = false;
     ViDisplayBuffer display;
@@ -134,11 +135,16 @@ struct GxDisplayCopy {
         return display.Flush(CanonicalizeGxMainRamAddress(flushed.frameBuffer)) && !waitForFirstField;
     }
 
+    bool ReplacingImplicitBuffer() const {
+        return !latchedSelection && display.selected && current.frameBuffer && current.frameBuffer != flushed.frameBuffer;
+    }
+
     bool Latch(bool secondField) {
         // a scan change holds all shadow registers until the first field
         if (waitForFirstField && secondField) return false;
         waitForFirstField = false;
         current = flushed;
+        if (display.selected) latchedSelection = true;
         pieces.Retrace();
         const uint32_t shown = CanonicalizeGxMainRamAddress(current.frameBuffer);
         return display.Ready(shown) && !pieces.Unfinished(shown);

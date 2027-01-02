@@ -1,81 +1,54 @@
+# a setup contains the SDK, its own host and licenses. no games, nothing made from one, and no build tools.
 [CmdletBinding()]
 param([Parameter(Mandatory)] [string]$PayloadRoot)
 
 $ErrorActionPreference = 'Stop'
-$PayloadRoot = [IO.Path]::GetFullPath($PayloadRoot)
-if (-not (Test-Path -LiteralPath $PayloadRoot -PathType Container)) { throw "Payload does not exist: $PayloadRoot" }
+Set-StrictMode -Version 3.0
+
+$root = [IO.Path]::GetFullPath($PayloadRoot).TrimEnd('\')
+if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw "Payload does not exist: $root" }
 
 $forbiddenNames = @(
-    'WiiCompiled.exe', 'RetroRewind.exe', 'mkw_recompiled.exe',
-    'main.dol', 'StaticR.rel', 'Code.pul', 'base_translation_sources.bin',
-    'data_sections_init.cpp', 'data_sections_init_blobs.S', 'mkwii_base_manifest.json',
-    'base_manifest.json', 'guest_symbols.inc', 'guest_symbols_translated.inc', 'rel_modules.inc', 'guest_symbol_table.cpp', 'generated_func_aliases.cpp', 'translated_function_decls.h'
+    'WiiCompiled.exe', 'RetroRewind.exe', 'build.json', 'pack.json', 'payload.bin',
+    'main.dol', 'StaticR.rel', 'Code.pul', 'boot.bin', 'fst.bin', 'base_translation_sources.bin',
+    'game_data.bin', 'mod_data.bin', 'fastgen.tsv', 'RuntimeConfig.h', 'guest_symbols.inc',
+    'guest_symbols_translated.inc', 'rel_modules.inc', 'dsp_programs.cpp'
 )
-$forbiddenExtensions = @('.iso', '.gcm', '.gcz', '.ciso', '.wbfs', '.wia', '.rvz', '.dol', '.rel', '.pul')
-$forbiddenSegments = @(
-    '\BuildWorkspace\generated\', '\BuildWorkspace\runtime\build\', '\GameAssets\', '\BuildWorkspace\Assets\',
-    '\BuildWorkspace\PulsarPacks\', '\BuildWorkspace\build\base\', '\BuildWorkspace\build\mods\'
+$forbiddenExtensions = @(
+    '.iso', '.gcm', '.gcz', '.ciso', '.wbfs', '.wia', '.rvz', '.dol', '.rel', '.rso', '.pul', '.szs',
+    '.ps1', '.psm1', '.bat', '.cmd', '.sh', '.command', '.cmake', '.ninja', '.c', '.cpp', '.h', '.hpp', '.pch'
 )
+$buildTools = '^(clang|cmake|ctest|cpack|ninja|llvm-|lldb|x86_64-w64-mingw32-).*\.exe$'
+$libraries = @('.obj', '.o', '.lib', '.a')
+
 $violations = [Collections.Generic.List[string]]::new()
-foreach ($file in Get-ChildItem -LiteralPath $PayloadRoot -Recurse -File) {
-    $rootPrefix = $PayloadRoot.TrimEnd('\') + '\'
-    if (-not $file.FullName.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Payload enumeration escaped its root: $($file.FullName)"
-    }
-    $relative = '\' + $file.FullName.Substring($rootPrefix.Length).Replace('/', '\')
-    $underCompiler = $relative.StartsWith('\Toolkit\llvm-mingw\', [StringComparison]::OrdinalIgnoreCase)
-    $underPinnedDependency = $relative.StartsWith('\BuildWorkspace\Dependencies\', [StringComparison]::OrdinalIgnoreCase)
-    if ($forbiddenNames -contains $file.Name -or $forbiddenExtensions -contains $file.Extension.ToLowerInvariant()) {
+foreach ($file in Get-ChildItem -LiteralPath $root -Recurse -File -Force) {
+    $relative = $file.FullName.Substring($root.Length + 1)
+    if ($relative -notmatch '^(Sdk\\|licenses\\|host\\WiiCompiled-Setup\.exe$|payload-manifest\.json$)') {
+        $violations.Add("$relative (not a part of a setup)")
+    } elseif ($forbiddenNames -contains $file.Name -or $forbiddenExtensions -contains $file.Extension) {
         $violations.Add($relative)
-        continue
-    }
-    if ($forbiddenSegments | Where-Object { $relative.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) {
-        $violations.Add($relative)
-        continue
-    }
-    if (-not $underCompiler -and -not $underPinnedDependency -and $file.Extension -in @('.obj','.o','.lib','.a')) {
-        $violations.Add("$relative (precompiled object/library outside the licensed compiler payload)")
+    } elseif ($file.Name -match $buildTools) {
+        $violations.Add("$relative (build tool)")
+    } elseif ($libraries -contains $file.Extension -and -not $relative.StartsWith('Sdk\lib\', [StringComparison]::OrdinalIgnoreCase)) {
+        $violations.Add("$relative (library outside Sdk\lib)")
     }
 }
 if ($violations.Count -gt 0) {
-    throw "Release payload contains forbidden game-derived or precompiled artifacts:`n$($violations -join "`n")"
+    throw "The payload contains files that must not ship:`n$($violations -join "`n")"
 }
 
-# Build-Installer.ps1 prunes unused tool payload; the license texts and the x86_64 target runtime
-# files must survive it.
-$toolkitRoot = Join-Path $PayloadRoot 'Toolkit'
-$missingRequired = [Collections.Generic.List[string]]::new()
-function Test-RequiredPattern([string]$Directory, [string]$Filter, [string]$Description, [switch]$Directories) {
-    $found = @()
-    if (Test-Path -LiteralPath $Directory -PathType Container) {
-        $found = @(Get-ChildItem -LiteralPath $Directory -Filter $Filter -Force |
-            Where-Object { $_.PSIsContainer -eq [bool]$Directories })
-        if ($Directories) {
-            $found = @($found | Where-Object { @(Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Force).Count -gt 0 })
-        } else {
-            $found = @($found | Where-Object { $_.Length -gt 0 })
-        }
-    }
-    if ($found.Count -eq 0) { $missingRequired.Add("$Description ($Directory\$Filter)") }
-}
-$cmakeDocs = @(Get-ChildItem -LiteralPath (Join-Path $toolkitRoot 'CMake\doc') -Directory -Filter 'cmake*' -ErrorAction SilentlyContinue)
-if ($cmakeDocs.Count -eq 0) { $missingRequired.Add('CMake license documentation (Toolkit\CMake\doc\cmake*)') }
-foreach ($docs in $cmakeDocs) {
-    Test-RequiredPattern $docs.FullName 'LICENSE.rst' 'CMake license'
-    Test-RequiredPattern $docs.FullName 'cm*' 'CMake bundled-library licenses' -Directories
-}
-$cmakeShares = @(Get-ChildItem -LiteralPath (Join-Path $toolkitRoot 'CMake\share') -Directory -Filter 'cmake-*' -ErrorAction SilentlyContinue)
-if ($cmakeShares.Count -eq 0) { $missingRequired.Add('CMake modules (Toolkit\CMake\share\cmake-*)') }
-foreach ($share in $cmakeShares) {
-    Test-RequiredPattern $share.FullName 'Licenses' 'CMake module licenses' -Directories
-    Test-RequiredPattern $share.FullName 'Modules' 'CMake modules' -Directories
-}
-$sysroot = Join-Path $toolkitRoot 'llvm-mingw\x86_64-w64-mingw32'
-Test-RequiredPattern (Join-Path $toolkitRoot 'llvm-mingw') 'LICENSE.TXT' 'LLVM-MinGW license'
-Test-RequiredPattern (Join-Path $sysroot 'share\mingw32') 'COPYING*' 'mingw-w64 licenses'
-Test-RequiredPattern (Join-Path $sysroot 'bin') 'libc++.dll' 'x86_64 libc++ runtime'
-Test-RequiredPattern (Join-Path $sysroot 'bin') 'libunwind.dll' 'x86_64 libunwind runtime'
-if ($missingRequired.Count -gt 0) {
-    throw "Release payload is missing required license or runtime files:`n$($missingRequired -join "`n")"
-}
-Write-Host "Payload boundary audit passed: no translated game executable, game input, generated shard, or generated data was packaged; required licenses and target runtimes are present."
+$required = @(
+    'payload-manifest.json', 'host\WiiCompiled-Setup.exe', 'Sdk\sdk.json',
+    'Sdk\tools\translator.exe', 'Sdk\tools\fastgen.exe', 'Sdk\tools\ld.lld.exe', 'Sdk\tools\nodtool.exe',
+    'Sdk\lib\v2\link.json', 'Sdk\lib\v3\link.json',
+    'licenses\WiiCompiled-LICENSE.txt', 'licenses\THIRD-PARTY-NOTICES.md', 'licenses\Aurora-LICENSE.txt',
+    'licenses\nodtool-LICENSE-MIT.txt', 'licenses\LLVM-MinGW-LICENSE.txt', 'licenses\CppWinRT-LICENSE.txt',
+    'licenses\Microsoft-VC-Runtime.txt'
+)
+$missing = @($required | Where-Object {
+    $item = Get-Item -LiteralPath (Join-Path $root $_) -Force -ErrorAction SilentlyContinue
+    -not $item -or $item.Length -eq 0
+})
+if ($missing.Count -gt 0) { throw "The payload is missing required files:`n$($missing -join "`n")" }
+Write-Host 'Payload boundary audit passed: no game, generated data, build tool or script was packaged, and the licenses are there.'

@@ -156,8 +156,8 @@ public static class FileSystemUtilities
     }
 
     /// <summary>
-    /// The local build nests deep paths (llvm-mingw headers, CMake object directories) below the
-    /// installation, so the root itself has to stay well inside the classic path limit.
+    /// Builds and extracted games nest deep paths below the installation, so the root itself has to
+    /// stay well inside the classic path limit.
     /// </summary>
     private const int MaximumLocationLength = 180;
 

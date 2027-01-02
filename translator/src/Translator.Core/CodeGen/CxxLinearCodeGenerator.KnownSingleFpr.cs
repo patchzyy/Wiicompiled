@@ -621,7 +621,7 @@ public sealed partial class CxxLinearCodeGenerator
             {
                 var bit = System.Numerics.BitOperations.TrailingZeroCount(writes);
                 writes &= writes - 1;
-                var dest = _activeResidency is null ? CtxFprScalarName(bit) : _activeResidency.FprScalar(bit, written: true);
+                var dest = ScalarFprDestination(bit);
                 body.AppendLine($"    {dest} = {Materialize(bit, facts)};");
             }
         }

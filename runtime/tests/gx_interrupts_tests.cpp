@@ -1,4 +1,5 @@
 #include "../src/hle/gx/gx_interrupts.h"
+#include "../src/hle/gx/gx_display_copy.h"
 #include "abi_bridge.h"
 #include "memory_slow_test_support.h"
 
@@ -26,8 +27,11 @@ uint32_t g_interruptMask = 0;
 bool g_ackBoth = false;
 int g_breaks = 0;
 bool g_finishOnToken = false;
+bool g_finishOnBreak = false;
+uint16_t g_tokenAtBreak = 0;
 bool g_releaseAtBreak = false;
 size_t g_callsAtBreak = 0;
+GxDisplayCopy g_display;
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -58,13 +62,79 @@ void BreakPoint(CpuContext* cpu) {
     Require(cpu->gpr[3] == 0x11 && cpu->gpr[4] == kContext, "wrong cp interrupt arguments");
     const auto cp = Memory::Read32(GUEST_ADDRESS(__cpReg));
     Require(Memory::Read16(cp) & 0x10, "missing breakpoint status");
+    g_tokenAtBreak = GxInterrupts::LastToken();
     // like the sdk, which leaves the breakpoint itself on
     Memory::Write16(cp + 2, Memory::Read16(cp + 2) & ~0x20);
     if (g_releaseAtBreak) Memory::Write16(cp + 2, Memory::Read16(cp + 2) & ~2);
     g_callsAtBreak = g_calls.size();
     ++g_breaks;
+    if (std::exchange(g_finishOnBreak, false)) {
+        g_drawDone();
+        GxInterrupts::FinishDraw();
+    }
+}
+
+void CheckFirstSelection(CpuContext* cpu) {
+    constexpr uint32_t front = 0x80400000, back = 0x80500000;
+    const int before = g_breaks;
+    g_calls.clear();
+    g_display.Copy({front});
+    g_display.Copy({back});
+    g_display.Latch(false);
+    g_display.Select(front);
+    Require(!g_display.ReplacingImplicitBuffer(), "unflushed selection affected the fifo");
+    g_display.ConfigureMode(VI_TVMODE_NTSC_PROG, VI_NTSC);
+    g_display.Flush();
+    GxInterrupts::PostToken(27);
+    GxInterrupts::ReachBreakPoint(GxInterrupts::ArmBreakPoint(0x81234100, 0x23));
+    GxInterrupts::PostToken(28);
+    const auto cp = Memory::Read32(GUEST_ADDRESS(__cpReg));
+    Require(GxInterrupts::LastToken() == 27 && (Memory::Read16(cp) & 0x10) && g_breaks == before,
+            "polling before vi latched did not see the stopped gpu");
+    Require(GxInterrupts::Process(cpu) && g_calls == Events{27} && g_breaks == before,
+            "breakpoint saw the inferred front buffer or blocked earlier work");
+    g_display.Latch(true);
+    Require(g_display.current.frameBuffer == back && !GxInterrupts::Process(cpu) && GxInterrupts::LastToken() == 27,
+            "fifo advanced before the first field latched");
+    g_display.Latch(false);
+    g_releaseAtBreak = true;
+    Require(g_display.current.frameBuffer == front && GxInterrupts::Process(cpu) && g_breaks == before + 1 &&
+                g_callsAtBreak == 1 && g_calls == Events{27, 28},
+            "first selection did not release the breakpoint and following token in order");
+
+    g_display.Select(back);
+    g_display.Flush();
+    GxInterrupts::ReachBreakPoint(GxInterrupts::ArmBreakPoint(0x81234120, 0x23));
+    Require(GxInterrupts::Process(cpu) && g_breaks == before + 2, "ordinary flip delayed the next breakpoint");
+    g_display = {};
+    g_display.Copy({front});
+    g_display.Select(back);
+    g_display.Flush();
+    Require(g_display.ReplacingImplicitBuffer(), "missing startup flip for draw finish");
+    GxInterrupts::ReachBreakPoint(GxInterrupts::ArmBreakPoint(0x81234140, 0x23));
+    GxInterrupts::PostToken(29);
+    GxInterrupts::Process(cpu);
+    Require(g_breaks == before + 2 && GxInterrupts::LastToken() == 28, "callback beat the pending flip");
+    GxInterrupts::FinishDraw();
+    Require(g_tokenAtBreak == 28, "resumed breakpoint saw a later token before releasing the gpu");
+    Require(g_breaks == before + 3 && g_calls == Events{27, 28, 29, std::nullopt} && !GxInterrupts::Process(cpu),
+            "explicit draw finish did not release the startup breakpoint");
+    g_calls.clear();
+    GxInterrupts::ReachBreakPoint(GxInterrupts::ArmBreakPoint(0x81234160, 0x23));
+    GxInterrupts::Process(cpu);
+    g_finishOnBreak = true;
+    g_drawDone();
+    GxInterrupts::FinishDraw();
+    Require(g_breaks == before + 4 && g_calls == Events{std::nullopt, std::nullopt} && !GxInterrupts::Process(cpu),
+            "nested draw wait in a delayed breakpoint duplicated a finish");
+    g_display = {};
+    g_releaseAtBreak = false;
 }
 } // namespace
+
+bool VI_HLE_ReplacingImplicitBuffer() {
+    return g_display.ReplacingImplicitBuffer();
+}
 
 bool OS_HLE_InterruptMasked(uint32_t mask) {
     return (g_interruptMask & mask) != 0;
@@ -251,6 +321,8 @@ int main() {
         g_releaseAtBreak = true;
         Require(GxInterrupts::Process(&cpu) && g_calls == Events{26}, "unmasked handler did not release its token");
         g_releaseAtBreak = false;
+
+        CheckFirstSelection(&cpu);
 
         g_calls.clear();
         GxInterrupts::PostToken(12);

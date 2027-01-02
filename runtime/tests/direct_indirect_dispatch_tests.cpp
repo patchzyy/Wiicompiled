@@ -37,6 +37,22 @@ void Require(bool condition, const char* message) {
     }
 }
 
+MKW_PPC_NO_INLINE void ClearCarry() {
+    g_currentCpuContext->xer &= ~(1u << 29);
+}
+
+MKW_PPC_NO_INLINE uint32_t CarryAfterHelper(CpuContext* MKW_RESTRICT ctx) {
+    ctx->xer |= 1u << 29;
+    ClearCarry();
+    return (ctx->xer >> 29) & 1u;
+}
+
+void TestHelperContextAlias() {
+    CpuContext cpu{};
+    CpuContextScope scope(&cpu);
+    Require(CarryAfterHelper(&cpu) == 0, "translated code sees the helper's carry update");
+}
+
 void TestResidentNativeDispatch() {
     uint32_t r3 = 0xFFFFFFFFu;
     Require(TryInvokeResidentNativeCpu<0x80001100u>(&r3, r3) && r3 == 0xFFFFFFFEu,
@@ -260,6 +276,7 @@ void TestMatchesHashOverRealisticSpread() {
 } // namespace
 
 int main() {
+    TestHelperContextAlias();
     TestResidentNativeDispatch();
     TestRegistrationAndCall();
     TestReplacementKeepsHashPrecedence();

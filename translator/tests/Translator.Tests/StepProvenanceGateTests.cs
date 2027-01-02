@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Translator.Core.IO;
+using Translator.Core.Mods.Packs;
 
 namespace Translator.Tests;
 
@@ -21,8 +22,8 @@ internal static class StepProvenanceScenarios
     /// <summary>One output each step always writes.</summary>
     public static string KnownOutput(StepProvenanceWorkspace workspace, string step) => step switch
     {
-        StepProvenanceWorkspace.TranslateMod => Path.Combine(workspace.ModOutput, "cpp", "mod_data_patches.cpp"),
-        StepProvenanceWorkspace.GenerateDataInit => Path.Combine(workspace.Root, "generated", "data_sections_init.cpp"),
+        StepProvenanceWorkspace.TranslateMod => Path.Combine(workspace.ModOutput, "cpp", "mod_data.bin"),
+        StepProvenanceWorkspace.GenerateDataInit => Path.Combine(workspace.Root, "generated", "game_data.bin"),
         StepProvenanceWorkspace.EmitBuildShards => Path.Combine(workspace.Root, "generated", "build_shards", "shards.cmake"),
         _ => throw new ArgumentOutOfRangeException(nameof(step))
     };
@@ -209,15 +210,11 @@ public sealed class StepProvenanceInvalidationTests
     {
         using var workspace = StepProvenanceWorkspace.Create();
         var record = StepProvenanceScenarios.RunAndRecord(workspace, step);
-        var added = step == StepProvenanceWorkspace.GenerateDataInit
-            ? Path.Combine(workspace.Root, "generated", "data_sections_init_blobs", "added.bin")
-            : Path.Combine(workspace.Root, "runtime", "src", "hle", "added.cpp");
+        var added = Path.Combine(workspace.Root, "runtime", "src", "hle", "added.cpp");
         Assert.Contains(record.Scans, scan => scan.Directory == Path.GetDirectoryName(added) ||
                                               (scan.Recursive && added.StartsWith(scan.Directory + Path.DirectorySeparatorChar)));
         File.WriteAllText(added, "// added after the record\n");
         StepProvenanceScenarios.AssertReruns(workspace, step, $"{added} was added");
-        if (step == StepProvenanceWorkspace.GenerateDataInit)
-            Assert.False(File.Exists(added), "the rerun prunes the stale blob it was invalidated by");
     }
 
     [Theory]
@@ -227,11 +224,28 @@ public sealed class StepProvenanceInvalidationTests
         using var workspace = StepProvenanceWorkspace.Create();
         var record = StepProvenanceScenarios.RunAndRecord(workspace, step);
         var missing = record.Probes.FirstOrDefault(probe => !probe.IsDirectory && !probe.Exists &&
+            Path.GetFileName(probe.Path) != ReplacedCode.FileName &&
             probe.Path.StartsWith(workspace.Root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
         Assert.True(missing is not null, $"{step} recorded no missing file inside the workspace");
         Directory.CreateDirectory(Path.GetDirectoryName(missing!.Path)!);
-        File.WriteAllText(missing.Path, "created after the record\n");
+        File.WriteAllText(missing.Path, Path.GetFileName(missing.Path) == "disabled_natives.txt"
+            ? "80004000\n" : "created after the record\n");
         StepProvenanceScenarios.AssertReruns(workspace, step, $"{missing.Path} was created");
+    }
+
+    [Theory]
+    [InlineData(StepProvenanceWorkspace.TranslateMod)]
+    [InlineData(StepProvenanceWorkspace.EmitBuildShards)]
+    public void UnexpectedReplacementMetadataInvalidatesTheStepAndRefusesTheProject(string step)
+    {
+        using var workspace = StepProvenanceWorkspace.Create();
+        StepProvenanceScenarios.RunAndRecord(workspace, step);
+        File.WriteAllText(Path.Combine(workspace.Root, ReplacedCode.FileName), "unexpected\n");
+        var run = workspace.RunStep(step);
+        Assert.False(run.Skipped(step));
+        Assert.Contains($"[translator] {step} must run:", run.Error, StringComparison.Ordinal);
+        Assert.Equal(2, run.ExitCode);
+        StepProvenanceScenarios.AssertNoTemporaries(workspace);
     }
 
     [Theory]

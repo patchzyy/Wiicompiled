@@ -209,6 +209,49 @@ public sealed class KnownSingleFprCodeGenTests
     }
 
     [Fact]
+    public void NativeSingleStoreRoundsOnlyAnUnknownMultiplier()
+    {
+        var code = Emit(Function(Block("entry",
+            new IrBinary("f2", IrValue.Register("f6"), IrValue.Imm(0), "frsp_noni"),
+            Stfs("f2"),
+            Single("PPC_Fmuls", "f3", "f1", "f2"), Stfs("f3", 4),
+            Single("PPC_Fmuls", "f4", "f1", "f5"), Stfs("f4", 8),
+            new IrReturn(null))));
+        Assert.Contains("fpr_single_2 = static_cast<float>(f6.d);", code);
+        Assert.Contains("fpr_single_3 = PpcRoundedFmulInline(", code);
+        Assert.Contains("fpr_single_4 = PpcRoundedFmulInline(f1.d, PpcForce25BitInline(f5.d));", code);
+        Assert.Equal(1, code.Split("PpcForce25BitInline(").Length - 1);
+    }
+
+    [Fact]
+    public void ResolvedStoresNarrowOnlySubwordIntegerValues()
+    {
+        var code = Emit(Function(Block("entry",
+            new IrResolveGuestMemoryRange("guest_range_0", IrValue.Register("r4"), 0, 16, false, true),
+            new IrResolvedStore("guest_range_0", new IrAddress("r4", 0), 0, IrValue.Register("r5"), 1),
+            new IrResolvedStore("guest_range_0", new IrAddress("r4", 2), 2, IrValue.Register("r6"), 2),
+            new IrResolvedStore("guest_range_0", new IrAddress("r4", 4), 4, IrValue.Register("r7"), 4),
+            new IrResolvedStore("guest_range_0", new IrAddress("r4", 8), 8, IrValue.Register("f8"), 8),
+            new IrReturn(null))));
+        Assert.Contains("WriteResolved8(guest_range_0, 0u, r4, static_cast<uint8_t>(r5));", code);
+        Assert.Contains("WriteResolved16(guest_range_0, 2u, (r4 + 2), static_cast<uint16_t>(r6));", code);
+        Assert.Contains("WriteResolved32(guest_range_0, 4u, (r4 + 4), r7);", code);
+        Assert.Contains("WriteResolvedFloat64(guest_range_0, 8u, (r4 + 8), f8.d);", code);
+    }
+
+    [Fact]
+    public void GuardedResolvedStoreKeepsBothTheSpecializationAndTheGenericFallback()
+    {
+        var address = IrValue.Register("r3");
+        var code = Emit(Function(Block("entry",
+            new IrResolveGuestMemoryRange("range", address, 0, 8, false, true),
+            new IrResolvedPsqStore("range", address, 0, IrValue.Register("f1"), 0, 2, 4, GuardKnownGqr: true),
+            new IrReturn(null))));
+        Assert.Contains("PPC_PsqStKnownResolvedInline<0u, 2u, 0x00000004u>", code);
+        Assert.Contains("PPC_PsqStResolvedGqrInline<0u, 2u>", code);
+    }
+
+    [Fact]
     public void RoundedOperandsSelectTheSingleArithmeticAndStoreForms()
     {
         var code = Emit(Function(Block("entry",

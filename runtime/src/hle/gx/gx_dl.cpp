@@ -4,6 +4,7 @@
 #include "gx_vtx_shadow.h"
 #include "gx_dl_cache.h"
 #include "isa/big_endian.h"
+#include "netplay_probe.h"
 
 #include <dolphin/gx/GXAurora.h>
 
@@ -1225,6 +1226,7 @@ static bool MayHoldEfbCopy(uint32_t listAddr, uint32_t nbytes) {
 // CALL_DL command in the FIFO bytes.
 static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow) {
     if (nbytes == 0 || listAddr == 0) return;
+    if (Netplay::Probe::current) Netplay::Probe::current->List(listAddr, nbytes);
     // true when the list has an efb copy in it, which makes it more than one call.
     const auto trackListCall = [&] {
         auto& tracker = GxVtxShadow::g_tracker;

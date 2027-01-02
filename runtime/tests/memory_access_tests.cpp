@@ -1,6 +1,7 @@
 #include "memory.h"
 #include "guest_flat_memory.h"
 #include "gx_guest_write.h"
+#include "isa/big_endian.h"
 #include "isa/ppc_isa_float.h"
 #include "isa/ppc_isa_fpenv.h"
 #include "isa/ppc_isa_quantized.h"
@@ -16,6 +17,11 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__) && defined(__x86_64__)
+#include <signal.h>
+#include <ucontext.h>
+#endif
 
 // Link with memory.cpp and the platform's real guest_flat_memory implementation.
 namespace RecompMod {
@@ -115,6 +121,22 @@ void TestStackGprs() {
     CheckStackGprs<4>({{0x0102ABCDu, 0xFFFFFFFFu, 0x800000FFu, 0x12345678u}});
     CheckStackGprs<8>({{0x0102ABCDu, 0xFFFFFFFFu, 0x800000FFu, 0x12345678u,
                         0xABCDEF21u, 0x87654321u, 0x10203040u, 0xF0E0D0C0u}});
+}
+
+void TestUnalignedBigEndianScalars() {
+    std::array<uint8_t, 16> bytes{};
+    bytes.front() = 0xaa;
+    bytes.back() = 0xbb;
+    BigEndian::Write16(bytes.data(), 1, 0x1234);
+    BigEndian::Write32(bytes.data(), 3, 0x89abcdef);
+    BigEndian::Write64(bytes.data(), 7, 0x0102030405060708ull);
+    const std::array<uint8_t, 16> expected{
+        0xaa, 0x12, 0x34, 0x89, 0xab, 0xcd, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 0xbb};
+    Require(bytes == expected, "unaligned big-endian stores changed byte order or adjacent bytes");
+    Require(BigEndian::Read16(bytes.data() + 1) == 0x1234, "unaligned big-endian halfword");
+    Require(BigEndian::Read32(bytes.data() + 3) == 0x89abcdef, "unaligned big-endian word");
+    BigEndian::WriteFloat32(bytes.data() + 3, -0.0f);
+    Require(BigEndian::Read32(bytes.data() + 3) == 0x80000000, "negative zero lost its sign");
 }
 
 void TestRanges() {
@@ -612,16 +634,27 @@ void TestGameMappings() {
     Require(MemoryInline::FlatRead32(0x50050010u) == 0xAAAAAAAAu, "the second moving page is not mapped");
     GuestFlat::DropGamePages(0x50010000u);
     Require(Memory::Contains(0x50010010u), "a page that did not change was dropped");
+    RecompMod::g_executableWriteGuardPages[0x60].store(1);
+    GuestFlat::RegisterExecutableRange(0x60000u, 0x61000u);
+    const auto guarded = GuestFlat::ExecutableAliases(0x50010FFCu, 8);
+    Require(guarded.size() == 1 && guarded.front().physical == 0x60FFCu && guarded.front().length == 4,
+            "existing game mapping missed the guard or crossed its page");
     g_movingPage = 0x61000u;
     GuestFlat::DropGamePages(0x50010000u);
     std::atomic_signal_fence(std::memory_order_seq_cst);
     Require(MemoryInline::FlatRead32(0x50010010u) == 0xBBBBBBBBu, "a moved page still shows the old memory");
     Require(MemoryInline::FlatRead32(0x50050010u) == 0xBBBBBBBBu, "a flush only dropped the page it named");
+    Require(GuestFlat::ExecutableAliases(0x50010000u, 0x41000u).empty(), "a moved mapping kept a stale guard");
     // a flush names no page, only the set they are in
     g_movingPage = 0x60000u;
     GuestFlat::DropGamePages(0x00010000u);
     std::atomic_signal_fence(std::memory_order_seq_cst);
     Require(MemoryInline::FlatRead32(0x50010010u) == 0xAAAAAAAAu, "a flush kept the old memory");
+    Require(GuestFlat::ExecutableAliases(0x50010010u, 4).size() == 1, "a new mapping missed an active guard");
+    RecompMod::g_executableWriteGuardPages[0x60].store(0);
+    GuestFlat::UnregisterExecutableRange(0x60000u, 0x61000u);
+    Require(GuestFlat::ExecutableAliases(0x50010010u, 4).empty(), "unloading left a mapped alias guarded");
+    MemoryInline::FlatWrite32(0x50010010u, 0xAAAAAAAAu);
     Require(GuestFlat::Counters().unmappedRegions == before, "a mapped page counted as unmapped");
 
     g_movingPage = 0;
@@ -647,6 +680,29 @@ void TestHeldEndpoint() {
     Require(!MemoryInline::AnyHeldPage(UINT32_MAX, 1), "last-byte fault left its page held");
     OpenAll();
 #endif
+}
+
+void TestAccessAcrossEnd() {
+    if (!GuestFlat::kFlatWrapsAccess || GuestFlat::RequiresCheckedAccess()) return;
+    constexpr uint32_t start = 0xFFFFFFF9u;
+    constexpr uint64_t bits = 0x400921FB54442D18ull;
+    MemoryInline::FlatWrite64(start, bits);
+    Require(MemoryInline::FlatRead8(0) == 0x18, "straddling store did not wrap to the first byte");
+    MemoryInline::FlatWrite8(0, 0x19);
+    Require(MemoryInline::FlatReadFloat64(start) == PpcBitCastToDoubleInline(bits + 1),
+            "straddling load did not share the first byte");
+
+    auto* const upper = MKW_FLAT_GUEST_BASE + GuestFlat::kGuestSpaceSize;
+    unsigned calls = 0;
+    Hold(0, 1, CountRead, &calls);
+    Require(GuestFlat::HandleAccessViolation(upper, false) && calls == 1,
+            "straddling load did not open guest page zero");
+    Require(!GuestFlat::HandleAccessViolation(upper + GuestFlat::kFlatWrapGuardSize, false),
+            "claimed a fault beyond the upper alias");
+    if (!GuestFlat::kFlatFoldsDisplacement)
+        Require(!GuestFlat::HandleAccessViolation(MKW_FLAT_GUEST_BASE - 1, false),
+                "claimed a fault below a non-folding mapping");
+    OpenAll();
 }
 
 struct SingleCase { uint32_t single; uint64_t widened; };
@@ -1427,6 +1483,18 @@ void TestNullGuard() {
 
 int main(int argc, char** argv) {
     try {
+#if defined(__linux__) && defined(__x86_64__)
+        // the game installs this in main.cpp, which the standalone test doesn't link
+        struct sigaction action {};
+        sigemptyset(&action.sa_mask);
+        action.sa_flags = SA_SIGINFO;
+        action.sa_sigaction = [](int sig, siginfo_t* info, void* context) {
+            const bool write = (static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_ERR] & 2) != 0;
+            if (!GuestFlat::HandleAccessViolation(info->si_addr, write)) std::_Exit(128 + sig);
+        };
+        Require(sigaction(SIGSEGV, &action, nullptr) == 0 && sigaction(SIGBUS, &action, nullptr) == 0,
+                "could not install guest memory fault handlers");
+#endif
         const std::string_view selection = argc > 1 ? argv[1] : "all";
         if (selection == "wrap-unmapped") {
             // Neither wrap block is mapped: drop bank 0 and the top region.
@@ -1449,6 +1517,7 @@ int main(int argc, char** argv) {
                     selection == "held-endpoint" || selection == "stores",
                 "expected all, ranges, single-loads, held-endpoint, stores, wrap-unmapped or null-guard");
         if (selection == "all" || selection == "ranges") {
+            TestUnalignedBigEndianScalars();
             TestStackGprs();
             TestStackReads();
             TestStackGprPages();
@@ -1463,7 +1532,10 @@ int main(int argc, char** argv) {
             TestHeldCrossPage();
             TestInvalidConfig();
         }
-        if (selection == "all" || selection == "held-endpoint") TestHeldEndpoint();
+        if (selection == "all" || selection == "held-endpoint") {
+            TestHeldEndpoint();
+            TestAccessAcrossEnd();
+        }
         if (selection == "all" || selection == "stores") {
             TestSpanPolicy();
             TestSplitStores();

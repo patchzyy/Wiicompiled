@@ -315,16 +315,11 @@ public sealed class RelLinkerTests
             Assert.Equal(offset == 0 ? target : target + 0x88, SignatureCode.BranchTarget(island + (uint)offset, word));
         }
 
-        var dir = Directory.CreateTempSubdirectory();
-        try
-        {
-            DataSectionGenerator.Generate(dol, images, Path.Combine(dir.FullName, "data.cpp"));
-            Assert.Equal(code, File.ReadAllBytes(Path.Combine(dir.FullName, "data_blobs", "rel_branches.bin")));
-            Assert.True(File.Exists(Path.Combine(dir.FullName, "data_blobs", "rel_branches_2.bin")));
-            Assert.True(File.Exists(Path.Combine(dir.FullName, "data_blobs", "REL_BRANCHES_2_2.bin")));
-            Assert.Equal(2, File.ReadLines(Path.Combine(dir.FullName, "rel_modules.inc")).Count(l => l.StartsWith("REL_MODULE(")));
-        }
-        finally { dir.Delete(recursive: true); }
+        var startup = GameDataFileTests.Sections(GameDataFileTests.Build(dol, images));
+        Assert.Equal(
+            [(target, ".init"), (island, "branch island"), (images[0].BaseAddress, "rel_branches_2"), (caller.BaseAddress, "REL_BRANCHES")],
+            startup.Select(section => (section.Address, section.Name)));
+        Assert.Equal(code, startup[1].Bytes);
 
         static uint Branch(RelImage rel, uint offset, bool link)
         {

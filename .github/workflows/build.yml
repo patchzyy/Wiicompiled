@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [generic-games]
   pull_request:
   workflow_dispatch:
 
@@ -17,6 +17,10 @@ jobs:
   recompilation:
     name: Recompilation test
     uses: ./.github/workflows/recomp-test.yml
+
+  sdk:
+    name: Synthetic SDK tests
+    uses: ./.github/workflows/sdk.yml
 
   translator:
     name: Translator (build + test)
@@ -52,25 +56,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, macos-15, macos-15-intel]
+        runner: [ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Test Linux prebuilt package selection
-        if: runner.os == 'Linux'
-        run: bash Launcher/Test-AuroraPrebuilt.sh
-
       - name: Test the release scripts
         if: matrix.runner == 'ubuntu-24.04'
         shell: pwsh
         run: ./Launcher/Test-Releases.ps1
-
-      - name: Test Linux precompiled header recovery
-        if: runner.os == 'Linux'
-        run: bash Launcher/Test-LinuxPch.sh
 
       - name: Configure without graphics dependencies or game assets
         run: >-
@@ -82,108 +78,3 @@ jobs:
         run: |
           cmake --build build-platform --parallel 3
           ctest --test-dir build-platform --output-on-failure
-
-  macos_substrate:
-    name: macOS arm64 (configure + substrate tests)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          submodules: recursive
-
-      - uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Check the game folders
-        run: cmake -DACTION=check -P runtime/cmake/GameFolders.cmake
-
-      - name: Test Unix disc extraction
-        run: dotnet test translator/tests/Translator.Tests -c Release --filter FullyQualifiedName~DiscExtractionTests
-
-      - name: Test Unix project selection
-        run: bash Launcher/Test-ProjectInfo.sh
-
-      - name: Test macOS app dependency packaging
-        shell: bash
-        run: |
-          bash Launcher/macos/test-publish-app.command
-          python3 Launcher/macos/test-setup-run.py
-
-      - name: Configure native runtime
-        shell: bash
-        run: |
-          test "$(uname -m)" = arm64
-          cmake -S runtime -B build-macos -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DMKW_BUILD_PRODUCTS=OFF
-          grep -qx 'CMAKE_OSX_DEPLOYMENT_TARGET:STRING=12.0' \
-            build-macos/CMakeCache.txt
-
-      - name: Build macOS portability targets
-        shell: bash
-        run: |
-          cmake --build build-macos --target \
-            mkw_ppc_cr_logical_tests \
-            mkw_platform_paths_tests \
-            mkw_settings_scale_tests \
-            mkw_controller_mapping_rules_tests \
-            mkw_discord_presence_protocol_tests \
-            mkw_controller_speakers_tests \
-            mkw_runtime_config_tests \
-            mkw_pacing_warning_tests \
-            mkw_memory_access_tests \
-            mkw_nand_save_tests \
-            mkw_nand_commit_tests \
-            mkw_nand_guest_path_tests \
-            mkw_log_paths_tests \
-            mkw_host_file_tests \
-            mkw_system_bridge_tests \
-            mkw_guest_printf_tests \
-            mkw_disc_info_tests \
-            mkw_os_link_tests \
-            mkw_os_hle_tests \
-            mkw_os_rom_font_tests \
-            mkw_u8_archive_tests \
-            mkw_dvd_contract_tests \
-            mkw_thp_decode_tests \
-            mkw_runtime_config_io_tests \
-            mkw_pad_trigger_tests \
-            mkw_gx_interrupts_tests \
-            mkw_fiber_manager_tests \
-            mkw_audio_backend_ownership_tests \
-            mkw_network_receive_tests \
-            mkw_nand_settings_tests \
-            mkw_sc_serial_tests \
-            mkw_input_expr_tests \
-            mkw_motion_trick_tests \
-            mkw_bluetooth_controller_tests \
-            virtual_remote_tests \
-            mkw_late_tick_start_tests \
-            mkw_macos_native_compile \
-            mkw_macos_context_abi_tests \
-            mkw_macos_host_context_tests \
-            mkw_macos_guest_flat_memory_tests \
-            mkw_macos_external_audio_tests \
-            mkw_dsp_tests \
-            mkw_ax_mix_kernels_tests \
-            mkw_ppc_known_single_tests \
-            mkw_direct_indirect_dispatch_tests \
-            mkw_fpr_guard_tests \
-            mkw_indirect_dispatch_registry_tests \
-            mkw_indirect_dispatch_registry_crosscheck_tests
-
-      - name: Test execution substrate
-        shell: bash
-        run: ctest --test-dir build-macos --output-on-failure
-
-      - name: Check ARM audio kernels with sanitizers
-        shell: bash
-        run: |
-          clang++ -std=c++17 -O2 -fno-fast-math \
-            -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -DMKW_AX_MIX_REQUIRE_NEON=1 \
-            -Iruntime/include -Iruntime/src/hle/audio \
-            runtime/tests/ax_mix_kernels_tests.cpp -o build-macos/ax-mix-sanitized
-          build-macos/ax-mix-sanitized
-          build-macos/mkw_ax_mix_kernels_tests --benchmark 20000

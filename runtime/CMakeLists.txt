@@ -61,6 +61,11 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
 endif()
 
 option(MKW_BUILD_PRODUCTS "Build translated WiiCompiled product targets" ON)
+option(MKW_BUILD_SDK "Build the native SDK for one x86-64 profile" OFF)
+if(MKW_BUILD_SDK AND MKW_PLATFORM_WINDOWS)
+    # apply to fastgen and every locally built dependency, including SDL
+    add_link_options(-Wl,--no-insert-timestamp)
+endif()
 option(MKW_BUILD_PSQ_TESTS "Build focused PSQ ISA tests" OFF)
 option(MKW_BUILD_AURORA_TESTS "Build integrated Aurora regression tests" OFF)
 set(MKW_X86_CPU_PROFILE "v3" CACHE STRING
@@ -70,27 +75,8 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" AND
    NOT MKW_X86_CPU_PROFILE MATCHES "^(v2|v3)$")
     message(FATAL_ERROR "MKW_X86_CPU_PROFILE must be v2 or v3 (got '${MKW_X86_CPU_PROFILE}')")
 endif()
-# Experimental: translated shards alone may target a higher profile than the runtime and the
-# prebuilt archive, which keep MKW_X86_CPU_PROFILE. The startup guard then checks the higher one.
-set(MKW_TRANSLATED_X86_CPU_PROFILE "inherit" CACHE STRING
-    "x86-64 CPU profile for translated shards only (inherit, v2, v3 or v4)")
-set_property(CACHE MKW_TRANSLATED_X86_CPU_PROFILE PROPERTY STRINGS inherit v2 v3 v4)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" AND
-   NOT MKW_TRANSLATED_X86_CPU_PROFILE MATCHES "^(inherit|v2|v3|v4)$")
-    message(FATAL_ERROR
-        "MKW_TRANSLATED_X86_CPU_PROFILE must be inherit, v2, v3 or v4 (got '${MKW_TRANSLATED_X86_CPU_PROFILE}')")
-endif()
-if(MKW_TRANSLATED_X86_CPU_PROFILE STREQUAL "inherit")
-    set(MKW_TRANSLATED_X86_PROFILE "${MKW_X86_CPU_PROFILE}")
-else()
-    set(MKW_TRANSLATED_X86_PROFILE "${MKW_TRANSLATED_X86_CPU_PROFILE}")
-endif()
-# The profile names order lexically, so the guard checks the higher of the two.
-if(MKW_TRANSLATED_X86_PROFILE STRGREATER MKW_X86_CPU_PROFILE)
-    set(MKW_HOST_GUARD_X86_PROFILE "${MKW_TRANSLATED_X86_PROFILE}")
-else()
-    set(MKW_HOST_GUARD_X86_PROFILE "${MKW_X86_CPU_PROFILE}")
-endif()
+set(MKW_TRANSLATED_X86_PROFILE "${MKW_X86_CPU_PROFILE}")
+set(MKW_HOST_GUARD_X86_PROFILE "${MKW_X86_CPU_PROFILE}")
 
 # an SDK is used on other computers than the one that built it, so it picks a fixed level.
 set(MKW_ARM_CPU "native" CACHE STRING "ARM CPU to build for (native, apple-m1 or armv8-a)")
@@ -146,15 +132,6 @@ endif()
 # from-source target below and the prebuilt import in cmake/NativePrebuilt.cmake
 # consume this one definition.
 set(MKW_CRYPTOPP_INTERFACE_DEFINITIONS CRYPTOPP_DISABLE_ASM CRYPTOPP_NO_GLOBAL_BYTE)
-
-# Riivolution XML is parsed with pugixml, matching the parser used by Dolphin.
-# The four upstream files from v1.15 (ee86beb30e4973f5feffe3ce63bfa4fbadf72f38)
-# are vendored so builds remain usable with FETCHCONTENT_FULLY_DISCONNECTED.
-add_library(mkw_pugixml STATIC third_party/pugixml/pugixml.cpp)
-add_library(mkw::pugixml ALIAS mkw_pugixml)
-target_include_directories(mkw_pugixml PUBLIC third_party/pugixml)
-target_compile_features(mkw_pugixml PUBLIC cxx_std_17)
-set_target_properties(mkw_pugixml PROPERTIES UNITY_BUILD OFF)
 
 # Runtime configuration is real TOML, parsed by toml11 rather than a project-
 # specific line parser. Keep it header-only and vendored so disconnected release
@@ -403,14 +380,11 @@ else()
     list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/guest_flat_memory_macos.cpp")
 endif()
 set(MKW_PLATFORM_SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/platform/host_platform.cpp")
-set(MKW_BASE_PRODUCT_SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/product/base_product.cpp")
-set(MKW_RETRO_REWIND_PRODUCT_SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/product/retro_rewind_product.cpp")
 # The host ISA guard is the one translation unit that must not receive the
 # x86-64-v3 flags, so it gets its own object library instead of riding along in
 # the runtime library. See cmake/PublicProducts.cmake and the file's own header.
 set(MKW_CPU_BASELINE_SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/host_cpu_baseline.cpp")
-list(REMOVE_ITEM SOURCES ${MKW_BASE_PRODUCT_SOURCE} ${MKW_RETRO_REWIND_PRODUCT_SOURCE}
-     ${MKW_CPU_BASELINE_SOURCE} ${MKW_PLATFORM_SOURCE})
+list(REMOVE_ITEM SOURCES ${MKW_CPU_BASELINE_SOURCE} ${MKW_PLATFORM_SOURCE})
 
 # The installers only build the products: registering ~25 test executables and running the host
 # x86-64-v3 probe would add configure time to every fresh install for targets nobody builds there.
@@ -425,7 +399,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/cmake/RuntimeLibrary.cmake")
 # The prebuilt export also carries the game-independent runtime as a static
 # archive (except when MKW_ARM_CPU is native, which only suits this computer). It is
 # defined here, after the project definitions, so its flags match the products'.
-if(MKW_NATIVE_PREBUILT_EXPORT_DIR AND NOT MKW_NATIVE_PREBUILT_DIR)
+if((MKW_NATIVE_PREBUILT_EXPORT_DIR OR MKW_BUILD_SDK) AND NOT MKW_NATIVE_PREBUILT_DIR)
     if(NOT MKW_CPU_PROFILE STREQUAL "native")
         mkw_add_runtime_library(mkw_runtime STATIC ${SOURCES})
         set_target_properties(mkw_runtime PROPERTIES EXCLUDE_FROM_ALL ON)
@@ -443,7 +417,13 @@ if(MKW_NATIVE_PREBUILT_EXPORT_DIR AND NOT MKW_NATIVE_PREBUILT_DIR)
             list(APPEND MKW_RUNTIME_GAMES ${_game})
         endforeach()
     endif()
-    include("${CMAKE_CURRENT_LIST_DIR}/cmake/NativePrebuiltExport.cmake")
+    if(MKW_NATIVE_PREBUILT_EXPORT_DIR)
+        include("${CMAKE_CURRENT_LIST_DIR}/cmake/NativePrebuiltExport.cmake")
+    endif()
+endif()
+
+if(MKW_BUILD_SDK)
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/Sdk.cmake")
 endif()
 
 # The translator emits the complete, content-addressed source graph. Consuming
@@ -491,7 +471,7 @@ else()
         target_compile_definitions(mkw_macos_native_compile PRIVATE SDL_MAIN_HANDLED TARGET_PC)
         target_link_libraries(mkw_macos_native_compile PRIVATE
             aurora::gx aurora::pad aurora::si aurora::vi aurora::mtx
-            mkw::pugixml mkw::toml11 mkw::cryptopp mkw::mbedtls)
+            mkw::toml11 mkw::cryptopp mkw::mbedtls)
         if(MKW_PLATFORM_MACOS_X86_64)
             target_link_libraries(mkw_macos_native_compile PRIVATE mkw::libco)
             target_compile_options(mkw_macos_native_compile PRIVATE

@@ -1,5 +1,5 @@
 <Project>
-  <PropertyGroup>
+  <PropertyGroup Condition="'$(WiiCompiledSdkTool)' != 'true'">
     <!-- The one product version: the next stable release. Tags must match it, nightlies add -nightly.N. -->
     <Version>0.10.0</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>

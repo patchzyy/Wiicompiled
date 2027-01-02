@@ -24,11 +24,6 @@ public sealed class GameVersionFilesTests
             profiles:
               hack:
                 mod_root: mods/hack
-                riivolution:
-                  xml: riivolution/hack.xml
-                  options:
-                    - option: Pack
-                      choice: 2
 
             """, fixes: """
             # names can have spaces
@@ -51,8 +46,6 @@ public sealed class GameVersionFilesTests
         Assert.Equal(new uint?[] { null, 0x80500000 }, project.Inputs.Rels.Select(rel => rel.LoadAddress));
         var profile = Assert.Single(project.Profiles).Value;
         Assert.Equal(Path.Combine(workspace.Root, "mods", "hack"), profile.ModRoot);
-        Assert.Equal("riivolution/hack.xml", profile.Riivolution!.Xml);
-        Assert.Equal(new ProjectRiivolutionOption("", "Pack", 2), Assert.Single(profile.Riivolution.Options));
 
         var lines = File.ReadAllLines(project.FunctionMapPath);
         Assert.Contains("80004000 Engine::Start(no heap)", lines);

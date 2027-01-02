@@ -148,6 +148,7 @@ void TestValidation() {
 
 // use the real hid implementation as a local physical device
 struct Device final : Bluetooth::RemoteHost {
+    size_t slot = 0;
     bool attached = true, ready = false;
     Wiimote::VirtualRemote protocol;
     Wiimote::RemoteInput input;
@@ -157,10 +158,10 @@ struct Device final : Bluetooth::RemoteHost {
     bool delayId = false, dropStream = false;
     Bytes pendingId;
     uint8_t leds = 0;
-    bool IsAttached(size_t slot) const override { return slot == 0 && attached; }
+    bool IsAttached(size_t index) const override { return index == slot && attached; }
     bool ConsumeWake(size_t) override { return false; }
-    bool PopInputReport(size_t slot, Bytes& report) override {
-        CHECK(ready && slot == 0);
+    bool PopInputReport(size_t index, Bytes& report) override {
+        CHECK(ready && index == slot);
         if (!delayId && !pendingId.empty()) {
             report = std::exchange(pendingId, {});
             return true;
@@ -173,14 +174,14 @@ struct Device final : Bluetooth::RemoteHost {
         }
         return false;
     }
-    void SendOutputReport(size_t slot, const uint8_t* data, size_t size) override {
-        CHECK(ready && slot == 0 && size >= 2 && size <= 22);
+    void SendOutputReport(size_t index, const uint8_t* data, size_t size) override {
+        CHECK(ready && index == slot && size >= 2 && size <= 22);
         last.assign(data, data + size);
         if (data[0] == 0x11) leds = data[1];
         protocol.Output(data, size, input);
     }
-    void OnLinkStateChanged(size_t slot, LinkState state) override {
-        CHECK(slot == 0);
+    void OnLinkStateChanged(size_t index, LinkState state) override {
+        CHECK(index == slot);
         ready = state == LinkState::Ready;
     }
     void OnGuestDisconnect(size_t) override {}
@@ -210,6 +211,26 @@ void TestPhysical() {
         CHECK(source.Capture(device, 3, false).connected);
         device.attached = false;
         CHECK(!source.Capture(device, 3, false).connected && !device.ready);
+    }
+}
+
+// a recording has one of these for every remote
+void TestPhysicalSlots() {
+    for (size_t slot = 0; slot < 4; ++slot) {
+        PhysicalSource source(slot);
+        Device device;
+        device.slot = slot;
+        device.input.buttons = 0x0800;
+        const auto remote = source.Capture(device, static_cast<unsigned>(slot), true);
+        CHECK(remote.connected && remote.input.buttons == 0x0800 && device.leds == 0x10 << slot);
+        source.Rumble(device, true);
+        CHECK(device.last == Bytes({0x10, 1}));
+        device.attached = false;
+        CHECK(!source.Capture(device, static_cast<unsigned>(slot), true).connected && !device.ready);
+        // the slot survives a reconnect
+        device.attached = true;
+        device.nowUs += 16'667;
+        CHECK(source.Capture(device, static_cast<unsigned>(slot), true).connected && device.ready);
     }
 }
 
@@ -364,6 +385,7 @@ int main() {
     TestReplay();
     TestValidation();
     TestPhysical();
+    TestPhysicalSlots();
     TestStalePhysicalInput();
     TestPhysicalMotionPlus();
     TestLostPhysicalStatus();

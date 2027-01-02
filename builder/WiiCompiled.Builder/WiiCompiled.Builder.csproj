@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Product>WiiCompiled</Product>
+    <Description>Builds a playable game from the player's own files with a downloaded SDK</Description>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- turns the data of a game into object files -->
+    <Compile Include="../Objects/**/*.cs" LinkBase="Objects" />
+    <InternalsVisibleTo Include="WiiCompiled.Builder.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../Launcher/WiiCompiled.Setup.Common/WiiCompiled.Setup.Common.csproj" />
+    <!-- finds the modules of a game the same way as the translator -->
+    <ProjectReference Include="../../translator/src/Translator.Core/Translator.Core.csproj" />
+  </ItemGroup>
+</Project>

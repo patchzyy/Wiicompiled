@@ -155,6 +155,7 @@ public sealed class RelFile
         ? Id.ToString("X8")
         : Id.ToString("X8") + Convert.ToHexString(_raw.AsSpan(0x0C, (int)(Word(0x10) + Word(0x0C) * 8) - 0x0C));
 
+    internal byte[] OriginalBytes => _raw;
     public uint FileSize => (uint)_raw.Length;
 
     /// <summary>Bytes the module takes in memory, bss included.</summary>

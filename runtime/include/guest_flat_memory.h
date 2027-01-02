@@ -74,6 +74,13 @@ void OpenPages(uint32_t address, size_t length);
 // become PAGE_READONLY in the guest view. Registration order does not matter -
 // ranges registered before the mapping exists are re-applied by Initialize.
 void RegisterExecutableRange(uint32_t start, uint32_t end);
+void UnregisterExecutableRange(uint32_t start, uint32_t end);
+
+struct CodeAlias {
+    uint32_t physical;
+    size_t length;
+};
+std::vector<CodeAlias> ExecutableAliases(uint32_t address, size_t length);
 
 FaultCounters Counters();
 

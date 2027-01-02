@@ -9,11 +9,14 @@ namespace {
 template <u16 Op> void Whole(Core &c) {
     Execute(c, Op);
 }
+// the caller keeps the pending writes in a 32 byte slot
+static_assert(sizeof(WriteBack) <= 32 && alignof(WriteBack) <= 16);
+// the same order as Execute: the counter moves first, a parallel move can read it
 template <u16 Word> void Move(Core &c, WriteBack *p) {
+    ++c.pc;
     *p = Parallel(c, Word);
 }
 template <u16 Op> void Main(Core &c, const WriteBack *p) {
-    ++c.pc;
     if (!Transfer(c, Op) && !Branch(c, Op) && !Arithmetic(c, Op) && !Multiply(c, Op)) {
         c.host->Fault("unknown dsp opcode");
         c.control |= 4;

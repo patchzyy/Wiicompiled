@@ -143,6 +143,8 @@ public class FlagElisionCodeGenTests
     [InlineData("blt", "if ((f1.d < f2.d))")]
     [InlineData("bge", "if ((!(f1.d < f2.d)))")]
     [InlineData("beq", "if ((f1.d == f2.d))")]
+    [InlineData("bne", "if ((!(f1.d == f2.d)))")]
+    [InlineData("bgt", "if ((f1.d > f2.d))")]
     [InlineData("ble", "if ((!(f1.d > f2.d)))")]
     public void FloatCompareFusionKeepsThePowerPcBitSemantics(string condition, string expected)
     {
@@ -892,7 +894,7 @@ public class FlagElisionCodeGenTests
     }
 
     [Fact]
-    public void DefinitionsCarryRestrictWhileDeclarationsDoNot()
+    public void DefinitionsCarryTheContextMarkerWhileDeclarationsDoNot()
     {
         var function = new IrFunction("restrict_probe", "entry", new[]
         {
@@ -907,8 +909,6 @@ public class FlagElisionCodeGenTests
 
         Assert.Contains("extern \"C\" void MKW_TRANSLATED_BODY_CALL MKW_TRANSLATED_BODY(restrict_probe)(CpuContext* MKW_RESTRICT ctx)", code, StringComparison.Ordinal);
         Assert.Contains("extern \"C\" void func_80001000(CpuContext* MKW_RESTRICT ctx)", code, StringComparison.Ordinal);
-        // Top-level restrict is not part of the function type, so forward
-        // declarations stay plain and still match.
         Assert.Contains("extern \"C\" void func_helper_target(CpuContext* ctx);", code, StringComparison.Ordinal);
     }
 

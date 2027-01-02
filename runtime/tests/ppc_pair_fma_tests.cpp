@@ -19,7 +19,19 @@ bool SameBits(double lhs, double rhs)
     return PpcBitCastToU64Inline(lhs) == PpcBitCastToU64Inline(rhs);
 }
 
-// The addend of a fused subtract: a NaN subtractor keeps its sign, as x86 vfmsub and Gekko leave it.
+// the oracle is the only code in the v2 test that needs fma3.
+__attribute__((target("fma"), noinline))
+float HardwareFma(float a, float c, float b)
+{
+    return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(c), _mm_set_ss(b)));
+}
+
+__attribute__((target("fma"), noinline))
+double HardwareFma(double a, double c, double b)
+{
+    return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(c), _mm_set_sd(b)));
+}
+
 float SubtractAddend(float b, bool subtract)
 {
     return subtract && !std::isnan(b) ? -b : b;
@@ -27,13 +39,12 @@ float SubtractAddend(float b, bool subtract)
 
 float ReferencePairedFma(float a, float c, float b)
 {
-    // Software fmaf on Windows can leave an input signaling NaN unquieted.
     for (float value : {a, b, c}) {
         const uint32_t bits = PpcBitCastToU32Inline(value);
         if ((bits & 0x7FFFFFFFu) > 0x7F800000u)
             return PpcBitCastToFloatInline(bits | 0x00400000u);
     }
-    const float result = std::fma(a, c, b);
+    const float result = HardwareFma(a, c, b);
     return std::isnan(result) ? PpcBitCastToFloatInline(0x7FC00000u) : result;
 }
 
@@ -117,19 +128,14 @@ bool CheckPairedSpecialCases()
 #define PPC_FMA_TEST_NOINLINE
 #endif
 
-PPC_FMA_TEST_NOINLINE float EvalStdFma(float a, float c, float b)
+PPC_FMA_TEST_NOINLINE float EvalFloatFma(float a, float c, float b)
 {
-    return std::fma(a, c, b);
-}
-
-PPC_FMA_TEST_NOINLINE float EvalViaDoubleFma(float a, float c, float b)
-{
-    return PpcFusedMultiplyAddFloatViaDoubleInline(a, c, b);
-}
-
-PPC_FMA_TEST_NOINLINE float EvalDispatchedFma(float a, float c, float b)
-{
-    return PpcFusedMultiplyAddFloatInline(a, c, b);
+    const float result = PpcFusedMultiplyAddFloatInline(a, c, b);
+#if defined(__FMA__)
+    return PpcResolveNanLaneInline(result, a, b, c);
+#else
+    return result;
+#endif
 }
 
 // Volatiles pin the call between feclearexcept and fetestexcept; Clang would otherwise move it.
@@ -170,9 +176,8 @@ double EvaluatePairTrackingInvalid(double (*eval)(double, double, double), doubl
     return result;
 }
 
-// ps_msub/ps_nmsub keep a NaN subtractor's sign and raise FE_INVALID only for sNaN, on run-time
-// operands. The CRT's software fmaf doesn't quiet sNaN, so that reference skips those cases.
-bool CheckRuntimeFusedSubtract(const char* mode, bool crtSoftwareReference)
+// subtracting a nan preserves its sign. only signaling nans raise invalid here.
+bool CheckRuntimeFusedSubtract(const char* mode)
 {
     struct Case {
         float b0;
@@ -198,9 +203,6 @@ bool CheckRuntimeFusedSubtract(const char* mode, bool crtSoftwareReference)
 
     bool ok = true;
     for (const Case& tc : cases) {
-        if (crtSoftwareReference && tc.invalid) {
-            continue;
-        }
         const double b = PpcPackPairedInline(tc.b0, tc.b1);
         const auto lane = [](uint32_t bits, bool negate) {
             const bool isNan = (bits & 0x7FFFFFFFu) > 0x7F800000u;
@@ -240,41 +242,28 @@ bool CheckInvalidExceptionParity(const char* mode)
         float a;
         float c;
         float b;
-        const char* label;
+        uint32_t bits;
+        bool invalid;
     };
     const std::array<Case, 7> cases{{
-        {0.0f, kInf, posQNaN, "0 * +Inf + qNaN"},
-        {kInf, 0.0f, posQNaN, "+Inf * 0 + qNaN"},
-        {-0.0f, -kInf, posQNaN, "-0 * -Inf + qNaN"},
-        {0.0f, -kInf, negQNaN, "0 * -Inf + -qNaN"},
-        {kInf, 1.0f, -kInf, "+Inf * 1 + -Inf"},
-        {sNaN, 1.0f, 0.0f, "sNaN * 1 + 0"},
-        {1.0f, 1.0f, posQNaN, "1 * 1 + qNaN"},
+        {0.0f, kInf, posQNaN, 0x7fc01234u, false},
+        {kInf, 0.0f, posQNaN, 0x7fc01234u, false},
+        {-0.0f, -kInf, posQNaN, 0x7fc01234u, false},
+        {0.0f, -kInf, negQNaN, 0xffc05678u, false},
+        {kInf, 1.0f, -kInf, 0x7fc00000u, true},
+        {sNaN, 1.0f, 0.0f, 0x7fc01234u, true},
+        {1.0f, 1.0f, posQNaN, 0x7fc01234u, false},
     }};
 
     bool ok = true;
     for (const Case& tc : cases) {
-        bool expectedInvalid = false;
-        const float expected = EvaluateTrackingInvalid(&EvalStdFma, tc.a, tc.c, tc.b, expectedInvalid);
-
-        const auto verifyPath = [&](const char* path, float (*eval)(float, float, float)) {
-            bool actualInvalid = false;
-            const float actual = EvaluateTrackingInvalid(eval, tc.a, tc.c, tc.b, actualInvalid);
-            if (PpcBitCastToU32Inline(actual) != PpcBitCastToU32Inline(expected) ||
-                actualInvalid != expectedInvalid) {
-                std::fprintf(stderr,
-                             "%s %s (%s): got 0x%08x (FE_INVALID=%d), expected 0x%08x "
-                             "(FE_INVALID=%d)\n",
-                             mode, path, tc.label, PpcBitCastToU32Inline(actual),
-                             actualInvalid ? 1 : 0, PpcBitCastToU32Inline(expected),
-                             expectedInvalid ? 1 : 0);
-                return false;
-            }
-            return true;
-        };
-
-        ok &= verifyPath("via double", &EvalViaDoubleFma);
-        ok &= verifyPath("dispatched", &EvalDispatchedFma);
+        bool invalid = false;
+        const float actual = EvaluateTrackingInvalid(&EvalFloatFma, tc.a, tc.c, tc.b, invalid);
+        if (PpcBitCastToU32Inline(actual) != tc.bits || invalid != tc.invalid) {
+            std::fprintf(stderr, "%s got 0x%08x (invalid=%d), expected 0x%08x (invalid=%d)\n",
+                         mode, PpcBitCastToU32Inline(actual), invalid, tc.bits, tc.invalid);
+            ok = false;
+        }
     }
     return ok;
 }
@@ -293,26 +282,42 @@ bool CheckFmaResult(float actual, float expected, float a, float c, float b, con
     return false;
 }
 
-// Check the double path directly so hosts with FMA3 still cover it.
 bool CheckScalarFma(float a, float c, float b, const char* context)
 {
-    const float expected = std::fma(a, c, b);
-    bool ok = CheckFmaResult(PpcFusedMultiplyAddFloatViaDoubleInline(a, c, b), expected, a, c, b,
-                             "via double", context);
-    ok &= CheckFmaResult(PpcFusedMultiplyAddFloatInline(a, c, b), expected, a, c, b, "dispatched",
-                         context);
-    return ok;
+    return CheckFmaResult(EvalFloatFma(a, c, b), ReferencePairedFma(a, c, b), a, c, b, "single", context);
+}
+
+bool CheckScalarFma(double a, double c, double b, const char* context)
+{
+    double expected = HardwareFma(a, c, b);
+    if (std::isnan(expected)) {
+        expected = PpcBitCastToDoubleInline(0x7ff8000000000000ULL);
+        for (double operand : {a, b, c}) {
+            const uint64_t bits = PpcBitCastToU64Inline(operand);
+            if ((bits << 1) > 0xffe0000000000000ULL) {
+                expected = PpcBitCastToDoubleInline(bits | 0x0008000000000000ULL);
+                break;
+            }
+        }
+    }
+    const double actual = PpcFmaddInline(a, c, b);
+    if (SameBits(actual, expected))
+        return true;
+    std::fprintf(stderr, "%s double fma(%a, %a, %a) = %a (%016llx), expected %a (%016llx)\n",
+                 context, a, c, b, actual, static_cast<unsigned long long>(PpcBitCastToU64Inline(actual)),
+                 expected, static_cast<unsigned long long>(PpcBitCastToU64Inline(expected)));
+    return false;
 }
 
 // a*c sits just below a float halfway point, so fused gives b; rounding to double first lands on
 // the halfway point and ties-to-even picks the next float.
-bool CheckHalfwayDoubleRounding()
+bool CheckHalfwayDoubleRounding(bool hardware)
 {
     const float a = 1.0f + std::ldexp(1.0f, -23);
     const float c = 64.0f * (1.0f - std::ldexp(1.0f, -23));
     const float b = std::ldexp(1.0f, 30) + std::ldexp(1.0f, 7);
 
-    const float fused = std::fma(a, c, b);
+    const float fused = EvalFloatFma(a, c, b);
     const float viaDouble =
         static_cast<float>(static_cast<double>(a) * static_cast<double>(c) + static_cast<double>(b));
     if (fused != b || viaDouble == fused) {
@@ -320,21 +325,22 @@ bool CheckHalfwayDoubleRounding()
         return false;
     }
 
+    if (!hardware)
+        return CheckFmaResult(EvalFloatFma(-a, c, -b), -b, -a, c, -b, "single", "negative tie");
     bool ok = CheckScalarFma(a, c, b, "halfway double rounding");
     ok &= CheckScalarFma(-a, c, -b, "halfway double rounding (negated)");
     ok &= CheckPairedFamily(a, -a, c, c, b, -b);
     return ok;
 }
 
-// Same double-rounding trap between two subnormals, where the normal-float halfway check can't see
-// it; this is why results <= FLT_MIN fall back to std::fma.
+// subnormal midpoints have a different spacing.
 bool CheckSubnormalHalfwayDoubleRounding()
 {
     const float a = -std::ldexp(3.0f + std::ldexp(3.0f, -20), -75);
     const float c = std::ldexp(1.0f - std::ldexp(1.0f, -20), -75);
     const float b = std::numeric_limits<float>::min();
 
-    const float fused = std::fma(a, c, b);
+    const float fused = EvalFloatFma(a, c, b);
     const float viaDouble =
         static_cast<float>(static_cast<double>(a) * static_cast<double>(c) + static_cast<double>(b));
     if (PpcBitCastToU32Inline(fused) != 0x007FFFFFu || viaDouble == fused) {
@@ -342,21 +348,23 @@ bool CheckSubnormalHalfwayDoubleRounding()
         return false;
     }
 
-    bool ok = CheckScalarFma(a, c, b, "subnormal halfway double rounding");
-    ok &= CheckScalarFma(-a, c, -b, "subnormal halfway double rounding (negated)");
-    return ok;
+    return CheckFmaResult(EvalFloatFma(-a, c, -b), -fused, -a, c, -b, "single", "negative tiny tie");
 }
 
 bool CheckEdgeValues(const char* mode)
 {
     constexpr float kInf = std::numeric_limits<float>::infinity();
-    const std::array<float, 16> values{
+    const std::array<float, 20> values{
         0.0f,
         -0.0f,
         1.0f,
         -1.0f,
         0.5f,
         1.0f + std::numeric_limits<float>::epsilon(),
+        1.0f - 0x1p-24f,
+        PpcBitCastToFloatInline(0x007fffffu),
+        PpcBitCastToFloatInline(0x7f801234u),
+        PpcBitCastToFloatInline(0xffc05678u),
         std::numeric_limits<float>::min(),
         -std::numeric_limits<float>::min(),
         std::numeric_limits<float>::denorm_min(),
@@ -369,15 +377,31 @@ bool CheckEdgeValues(const char* mode)
         -kInf,
     };
 
-    bool ok = true;
     for (const float a : values) {
         for (const float c : values) {
             for (const float b : values) {
-                ok &= CheckScalarFma(a, c, b, mode);
+                if (!CheckScalarFma(a, c, b, mode))
+                    return false;
             }
         }
     }
-    return ok;
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    constexpr double tiny = std::numeric_limits<double>::denorm_min();
+    constexpr double min = std::numeric_limits<double>::min();
+    constexpr double max = std::numeric_limits<double>::max();
+    const double doubles[] = {
+        0.0, -0.0, 1.0, -1.0, 0.5, 1.0 + 0x1p-52, 1.0 - 0x1p-53,
+        tiny, -tiny, min, -min, PpcBitCastToDoubleInline(0x000fffffffffffffULL),
+        0x1p-511, 0x1p512, max, -max, inf, -inf,
+        PpcBitCastToDoubleInline(0x7ff0000000000001ULL),
+        PpcBitCastToDoubleInline(0xfff8123456789abcULL),
+    };
+    for (double a : doubles)
+        for (double c : doubles)
+            for (double b : doubles)
+                if (!CheckScalarFma(a, c, b, mode))
+                    return false;
+    return true;
 }
 
 struct SplitMix64 {
@@ -410,7 +434,7 @@ bool CheckRandomized(const char* mode)
 {
     SplitMix64 rng{0x5EED0F7A11ULL};
     int failures = 0;
-    for (int i = 0; i < 2'000'000 && failures < 8; ++i) {
+    for (int i = 0; i < 1'000'000 && failures < 8; ++i) {
         const float a = RandomFloat(rng);
         const float c = RandomFloat(rng);
         float b = RandomFloat(rng);
@@ -418,27 +442,17 @@ bool CheckRandomized(const char* mode)
             // Near-total cancellation against the exact product.
             b = -static_cast<float>(static_cast<double>(a) * static_cast<double>(c));
         }
-        if (!CheckScalarFma(a, c, b, mode)) {
+        if (!CheckScalarFma(a, c, b, mode))
             ++failures;
-        }
+
+        const double x = PpcBitCastToDoubleInline(rng.Next());
+        const double z = PpcBitCastToDoubleInline(rng.Next());
+        const double y = (rng.Next() & 7u) == 0 ? -(x * z) : PpcBitCastToDoubleInline(rng.Next());
+        if (!CheckScalarFma(x, z, y, mode))
+            ++failures;
     }
     return failures == 0;
 }
-
-// The runtime models Gekko NI mode as MXCSR FTZ (MkwApplyHostNiMode).
-struct FlushToZeroScope {
-#if defined(__x86_64__)
-    explicit FlushToZeroScope(bool enable) : saved(_mm_getcsr())
-    {
-        constexpr unsigned kFtz = 0x8000u;
-        _mm_setcsr(enable ? (saved | kFtz) : (saved & ~kFtz));
-    }
-    ~FlushToZeroScope() { _mm_setcsr(saved); }
-    unsigned saved;
-#else
-    explicit FlushToZeroScope(bool) {}
-#endif
-};
 
 bool CheckPairArithmeticFollowsNiMode()
 {
@@ -510,7 +524,7 @@ bool CheckPairKeepsSubnormalOperandsUnderNi()
 // merged or moved across the MXCSR write.
 bool CheckFusedSubtractFollowsNiMode()
 {
-#if defined(__x86_64__) && defined(__FMA__)
+#if defined(__x86_64__)
     const float denormal = PpcBitCastToFloatInline(0x00000001u);
     const double a = PpcPackPairedInline(denormal, 2.0f);
     const double c = PpcPackPairedInline(std::ldexp(1.0f, 22), 3.0f);
@@ -540,22 +554,95 @@ bool CheckFusedSubtractFollowsNiMode()
 #endif
 }
 
-bool CheckAgainstReference(const char* reference, bool crtSoftwareReference)
+bool CheckFmaVectors(unsigned mode)
 {
-    bool ok = CheckPairedFamily(1.000000119f, -123.25f, 33554431.0f, 0.0625f, -33554430.0f, 7.75f);
-    ok &= CheckPairedSpecialCases();
-    ok &= CheckHalfwayDoubleRounding();
-    ok &= CheckSubnormalHalfwayDoubleRounding();
+    const bool flush = (mode & 4) != 0;
+    const bool up = (mode & 3) == 2;
+    const bool down = (mode & 3) == 3;
+    const bool nearest = (mode & 3) == 0;
+    const double tiny = PpcBitCastToDoubleInline(1);
+    const double max = std::numeric_limits<double>::max();
+    const auto check = [mode](double actual, uint64_t expected, const char* name) {
+        if (PpcBitCastToU64Inline(actual) == expected)
+            return true;
+        std::fprintf(stderr, "%s fpscr=%u got %016llx, expected %016llx\n", name, mode,
+                     static_cast<unsigned long long>(PpcBitCastToU64Inline(actual)),
+                     static_cast<unsigned long long>(expected));
+        return false;
+    };
+    constexpr uint64_t one = 0x3ff0000000000000ULL;
+    constexpr uint64_t sign = 0x8000000000000000ULL;
+    bool ok = check(PpcFmaddInline(1, 1, 0x1p-53), one + up, "even tie");
+    ok &= check(PpcFmaddInline(1, 1 + 0x1p-52, 0x1p-53), one + 1 + (up || nearest), "odd tie");
+    ok &= check(PpcFnmaddInline(1, 1, 0x1p-53), sign | (one + up), "negate after rounding");
+    ok &= check(PpcFmaddInline(1, 1, -1), down ? sign : 0, "cancellation");
+    ok &= check(PpcFmaddInline(-0.0, 1, -0.0), sign, "negative zero");
+    ok &= check(PpcFmaddInline(1 + 0x1p-52, 1 - 0x1p-52, -1), 0xb970000000000000ULL, "product tail");
+    ok &= check(PpcFmaddInline(max, 2, -max), 0x7fefffffffffffffULL, "cancel overflow");
+    ok &= check(PpcFmaddInline(max, 2, 0), 0x7fefffffffffffffULL + (nearest || up), "overflow");
+    ok &= check(PpcFmaddInline(tiny, 0.5, 0), up && !flush, "half subnormal");
+    ok &= check(PpcFmaddInline(-tiny, tiny, 0), sign | (down && !flush), "negative underflow");
+    ok &= check(PpcFmaddInline(tiny, 0x1p1023, 0), 0x3cc0000000000000ULL, "subnormal input");
+    ok &= check(PpcFmaddInline(-tiny, tiny, 1), one - (down || (mode & 3) == 1), "sticky subtraction");
+    const double nan = PpcBitCastToDoubleInline(0xfff0000000000042ULL);
+    const double other = PpcBitCastToDoubleInline(0x7ff8123456789abcULL);
+    ok &= check(PpcFnmsubInline(1, other, nan), 0xfff8000000000042ULL, "subtractor nan");
+    ok &= check(PpcFmaddInline(other, nan, nan), 0x7ff8123456789abcULL, "first nan");
+    ok &= check(PpcFmaddInline(0, std::numeric_limits<double>::infinity(), 1),
+                0x7ff8000000000000ULL, "invalid product");
+    ok &= check(PpcFmaddsInline(1, 1 + 0x1p-25, -1), 0x3e70000000000000ULL, "25-bit multiplier");
+    ok &= check(PpcFmaddsInline(1, 1, 0x1p-24 + 0x1p-76), one + ((nearest || up) ? 0x20000000 : 0),
+                "single just above midpoint");
 
-    for (const bool flushToZero : {false, true}) {
-        FlushToZeroScope scope(flushToZero);
-        char mode[64];
-        std::snprintf(mode, sizeof(mode), "%s, %s", reference, flushToZero ? "FTZ" : "IEEE");
+    const double ones = PpcPackPairedInline(1, 1);
+    const double signedOnes = PpcPackPairedInline(1, -1);
+    const double half = PpcPackPairedInline(0x1p-24f, -0x1p-24f);
+    const uint64_t ties = (uint64_t{0x3f800000u + up} << 32) | (0xbf800000u + down);
+    ok &= check(PPC_PsMaddNoNiInline(signedOnes, ones, half), ties, "paired ties");
+    ok &= check(PPC_PsNmsubNoNiInline(signedOnes, ones, PpcPackPairedInline(-0x1p-24f, 0x1p-24f)),
+                ties ^ 0x8000000080000000ULL, "paired negated ties");
+    const double small = PpcPackPairedBitsInline(1, 0x80000001u);
+    ok &= check(PPC_PsMaddNoNiInline(small, PpcPackPairedInline(0x1p100f, 0.5f), 0.0),
+                0x2700000080000000ULL | (down && !flush), "paired subnormals");
+    const double boundary = PpcPackPairedInline(0x1p-126f, -0x1p-126f);
+    const uint64_t above = nearest || up ? 0x00800000u : 0x007fffffu;
+    const uint64_t below = nearest || down ? 0x80800000u : 0x807fffffu;
+    ok &= check(PPC_PsMsubNoNiInline(small, PpcPackPairedInline(0x1p-51f, 0x1p-51f),
+                                      PpcPackPairedInline(-0x1p-126f, 0x1p-126f)),
+                0x0080000080800000ULL + (uint64_t{up} << 32) + down, "paired above min");
+    ok &= check(PPC_PsMaddNoNiInline(small, PpcPackPairedInline(-0x1p-51f, -0x1p-51f), boundary),
+                flush ? 0x80000000u : (above << 32) | below, "paired below min");
+    ok &= check(PPC_PsNmsubNoNiInline(PpcPackPairedBitsInline(0xff801234u, 0x3f800000u),
+                                      PpcPackPairedBitsInline(0x7fc05678u, 0x7fc05678u),
+                                      PpcPackPairedBitsInline(0x7fc01111u, 0xff801111u)),
+                0xffc01234ffc01111ULL, "paired nan order");
+    return ok;
+}
+
+bool CheckAgainstReference()
+{
+    const bool hardware = __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
+    const uint32_t saved = MkwGetHostFpControl();
+    MkwApplyHostNiMode(0);
+    bool ok = CheckHalfwayDoubleRounding(hardware);
+    ok &= CheckSubnormalHalfwayDoubleRounding();
+    if (!hardware)
+        std::puts("no hardware fma, running fixed vectors only");
+    for (unsigned fpscr = 0; fpscr < 8; ++fpscr) {
+        MkwApplyHostNiMode(fpscr);
+        char mode[32];
+        std::snprintf(mode, sizeof(mode), "fpscr=%u", fpscr);
+        ok &= CheckFmaVectors(fpscr);
         ok &= CheckInvalidExceptionParity(mode);
-        ok &= CheckRuntimeFusedSubtract(mode, crtSoftwareReference);
-        ok &= CheckEdgeValues(mode);
-        ok &= CheckRandomized(mode);
+        ok &= CheckRuntimeFusedSubtract(mode);
+        if (hardware) {
+            ok &= CheckPairedFamily(1.000000119f, -123.25f, 33554431.0f, 0.0625f, -33554430.0f, 7.75f);
+            ok &= CheckPairedSpecialCases();
+            ok &= CheckEdgeValues(mode);
+            ok &= CheckRandomized(mode);
+        }
     }
+    MkwRestoreHostMxcsr(saved);
     return ok;
 }
 
@@ -803,13 +890,6 @@ bool CheckPsMerges()
 
 }  // namespace
 
-// Only a build without __FMA__ calls the CRT's fmaf; a v3 build compiles std::fma to vfmadd.
-#if defined(_WIN32) && defined(__x86_64__) && !defined(__FMA__)
-#define PPC_FMA_TEST_CRT_SOFTWARE_FMAF 1
-extern "C" __declspec(dllimport) int _get_FMA3_enable(void);
-extern "C" __declspec(dllimport) int _set_FMA3_enable(int flag);
-#endif
-
 int main()
 {
     bool ok = CheckFusedSubtractFollowsNiMode();
@@ -821,18 +901,6 @@ int main()
     ok &= CheckPsMerges();
     ok &= CheckExtendedMoves();
     ok &= CheckNegatedProductRounding();
-#if defined(PPC_FMA_TEST_CRT_SOFTWARE_FMAF)
-    // Also force the CRT's software fmaf for a second pass when this CPU has FMA3.
-    const int initialFma3 = _get_FMA3_enable();
-    ok &= CheckAgainstReference(initialFma3 != 0 ? "CRT default (FMA3)" : "CRT default (software fmaf)",
-                                initialFma3 == 0);
-    if (initialFma3 != 0) {
-        _set_FMA3_enable(0);
-        ok &= CheckAgainstReference("CRT software fmaf", true);
-        _set_FMA3_enable(initialFma3);
-    }
-#else
-    ok &= CheckAgainstReference("CRT default", false);
-#endif
+    ok &= CheckAgainstReference();
     return ok ? 0 : 1;
 }

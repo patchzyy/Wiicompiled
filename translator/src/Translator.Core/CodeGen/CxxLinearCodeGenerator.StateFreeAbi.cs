@@ -64,12 +64,6 @@ public sealed partial class CxxLinearCodeGenerator
 
         public static readonly Regex ContextWord = new(@"\bctx\b", Options);
 
-        public static readonly Regex BoundaryDirectCall = new(
-            @"(?m)^(?<pad>\s*)InvokeDirectCpu<0x(?<address>[0-9A-Fa-f]{8})u>\(ctx\);\s*$", Options);
-
-        public static readonly Regex BoundaryDirectCallAddress = new(
-            @"\bInvokeDirectCpu<0x([0-9A-Fa-f]{8})u>\(ctx\);", Options);
-
         /// <summary>
         /// <c>uint32_t cached_&lt;name&gt;</c> declarations, found in a single scan (the old
         /// per-register pattern ending in <c>\b</c> matched the same complete identifiers).
@@ -613,9 +607,7 @@ public sealed partial class CxxLinearCodeGenerator
         uint entryPoint,
         GuestAbiContract contract,
         out GuestStateFreeEmissionFacts facts,
-        bool preferInline = false,
-        IReadOnlySet<uint>? boundaryContextTargets = null,
-        IReadOnlyDictionary<uint, GuestAbiContract>? guestAbiContracts = null)
+        bool preferInline = false)
     {
         if (!IsStateFreeCallSafe(contract))
             throw new InvalidOperationException($"State-free ABI at 0x{entryPoint:X8} crosses a full-context boundary.");
@@ -747,17 +739,6 @@ public sealed partial class CxxLinearCodeGenerator
             if (((contract.HidReadBeforeWriteMask | contract.HidPossibleWriteMask) & (1 << hid)) != 0)
                 body = body.Replace($"ctx->hid{hid}", $"native_hid{hid}", StringComparison.Ordinal);
 
-        if (boundaryContextTargets is { Count: > 0 })
-        {
-            var boundaryContracts = guestAbiContracts ?? throw new InvalidOperationException(
-                $"State-free boundary contracts are missing for 0x{entryPoint:X8}.");
-            body = EnsureStateFreeBoundarySpecialLocals(
-                body, entryPoint, boundaryContextTargets, boundaryContracts);
-            body = RewriteStateFreeBoundaryCalls(
-                body, entryPoint, boundaryContextTargets,
-                boundaryContracts);
-        }
-
         // Generic PSQ helpers need only the selected GQR value. Keep that value
         // in the native signature instead of reintroducing CpuContext solely to
         // read one array element inside an otherwise direct memory operation.
@@ -809,12 +790,11 @@ public sealed partial class CxxLinearCodeGenerator
         var bodyAttribute = preferInline ? "MKW_PPC_ALWAYS_INLINE_BODY" : "MKW_PPC_NO_INLINE";
         variant.AppendLine($"extern \"C\" {bodyAttribute} {StateFreeReturnType(entryPoint, contract)} {StateFreeCallingConvention(contract)}{stateFreeSymbol}({StateFreeParameterList(contract, includeNames: true)})");
         variant.AppendLine("{");
-        variant.Append(body);
-        if (!body.EndsWith('\n')) variant.AppendLine();
+        CxxSource.AppendBlock(variant, body);
         variant.AppendLine("}");
         facts = new GuestStateFreeEmissionFacts(
             entryPoint, stateFreeSymbol, contract, StateFreeGprInputMask(contract));
-        variant.AppendLine($"// RECOMP_STATE_FREE_ABI address=0x{entryPoint:X8} symbol={stateFreeSymbol} " +
+        variant.AppendLine($"{GeneratedMarkers.StateFreePrefix}address=0x{entryPoint:X8} symbol={stateFreeSymbol} " +
                            $"gpr_in=0x{StateFreeGprInputMask(contract):X8} gpr_out=0x{contract.GprPossibleWriteMask:X8} " +
                            $"fpr_in=0x{contract.FprReadBeforeWriteMask:X8} fpr_out=0x{contract.FprPossibleWriteMask:X8} " +
                            $"cr_in=0x{contract.CrReadBeforeWriteMask:X2} cr_out=0x{contract.CrPossibleWriteMask:X2} " +
@@ -822,133 +802,4 @@ public sealed partial class CxxLinearCodeGenerator
                            $"xer_in={(contract.ReadsXerBeforeWrite ? 1 : 0)} ctr_in={(contract.ReadsCtrBeforeWrite ? 1 : 0)} lr_in={(contract.ReadsLrBeforeWrite ? 1 : 0)}");
         return code.Insert(closeBrace + 1, variant.ToString());
     }
-
-    private static string RewriteStateFreeBoundaryCalls(
-        string body,
-        uint entryPoint,
-        IReadOnlySet<uint> boundaryTargets,
-        IReadOnlyDictionary<uint, GuestAbiContract> contracts)
-    {
-        // The body is fixed for the whole rewrite, so the cached-local inventory
-        // is collected once instead of once per register per matched call site.
-        var declared = CollectStateFreeCachedDeclarations(body);
-        return StateFreePatterns.BoundaryDirectCall.Replace(body, match =>
-        {
-            var address = uint.Parse(match.Groups["address"].Value,
-                System.Globalization.NumberStyles.HexNumber,
-                System.Globalization.CultureInfo.InvariantCulture);
-            if (!boundaryTargets.Contains(address))
-                return match.Value;
-            if (!contracts.TryGetValue(address, out var boundary) || boundary.HasFullSynchronizationFence)
-                throw new InvalidOperationException(
-                    $"Fused state-free boundary 0x{entryPoint:X8} -> 0x{address:X8} has no precise contract.");
-
-            var pad = match.Groups["pad"].Value;
-            var replacement = new StringBuilder();
-            string CurrentGpr(int index) =>
-                declared.Contains($"cached_r{index}") ? $"cached_r{index}" : $"native_r{index}";
-            string CurrentFpr(int index) =>
-                declared.Contains($"cached_f{index}") ? $"cached_f{index}" : $"native_f{index}";
-            var inputGprs = boundary.GprReadBeforeWriteMask | boundary.GprPossibleWriteMask;
-            var inputFprs = boundary.FprReadBeforeWriteMask | boundary.FprPossibleWriteMask;
-            for (var gpr = 0; gpr < 32; ++gpr)
-                if ((inputGprs & (1u << gpr)) != 0)
-                    replacement.AppendLine($"{pad}fused_boundary_ctx->gpr[{gpr}] = {CurrentGpr(gpr)};");
-            for (var fpr = 0; fpr < 32; ++fpr)
-                if ((inputFprs & (1u << fpr)) != 0)
-                    replacement.AppendLine($"{pad}fused_boundary_ctx->fpr[{fpr}] = {CurrentFpr(fpr)};");
-            if (boundary.CrReadBeforeWriteMask != 0 || boundary.CrPossibleWriteMask != 0)
-                replacement.AppendLine($"{pad}fused_boundary_ctx->cr = cached_cr;");
-            if (boundary.ReadsXerBeforeWrite || boundary.MayWriteXer)
-                replacement.AppendLine($"{pad}fused_boundary_ctx->xer = cached_xer;");
-            if (boundary.ReadsCtrBeforeWrite || boundary.MayWriteCtr)
-                replacement.AppendLine($"{pad}fused_boundary_ctx->ctr = cached_ctr;");
-            if (boundary.ReadsLrBeforeWrite || boundary.MayWriteLr)
-                replacement.AppendLine($"{pad}fused_boundary_ctx->lr = native_lr;");
-            if (boundary.ReadsFpscrBeforeWrite || boundary.MayWriteFpscr)
-                replacement.AppendLine($"{pad}fused_boundary_ctx->fpscr = native_fpscr;");
-            for (var gqr = 0; gqr < 8; ++gqr)
-                if (((boundary.GqrReadBeforeWriteMask | boundary.GqrPossibleWriteMask) & (1 << gqr)) != 0)
-                    replacement.AppendLine($"{pad}fused_boundary_ctx->gqr[{gqr}] = native_gqr{gqr};");
-            for (var hid = 0; hid < 3; ++hid)
-                if (((boundary.HidReadBeforeWriteMask | boundary.HidPossibleWriteMask) & (1 << hid)) != 0)
-                    replacement.AppendLine($"{pad}fused_boundary_ctx->hid{hid} = native_hid{hid};");
-
-            replacement.AppendLine($"{pad}InvokeDirectCpu<0x{address:X8}u>(fused_boundary_ctx);");
-
-            for (var gpr = 0; gpr < 32; ++gpr)
-                if ((boundary.GprPossibleWriteMask & (1u << gpr)) != 0)
-                    replacement.AppendLine($"{pad}{CurrentGpr(gpr)} = fused_boundary_ctx->gpr[{gpr}];");
-            for (var fpr = 0; fpr < 32; ++fpr)
-                if ((boundary.FprPossibleWriteMask & (1u << fpr)) != 0)
-                    replacement.AppendLine($"{pad}{CurrentFpr(fpr)} = fused_boundary_ctx->fpr[{fpr}];");
-            if (boundary.CrPossibleWriteMask != 0)
-                replacement.AppendLine($"{pad}cached_cr = fused_boundary_ctx->cr;");
-            if (boundary.MayWriteXer)
-                replacement.AppendLine($"{pad}cached_xer = fused_boundary_ctx->xer;");
-            if (boundary.MayWriteCtr)
-                replacement.AppendLine($"{pad}cached_ctr = fused_boundary_ctx->ctr;");
-            if (boundary.MayWriteLr)
-                replacement.AppendLine($"{pad}native_lr = fused_boundary_ctx->lr;");
-            if (boundary.MayWriteFpscr)
-                replacement.AppendLine($"{pad}native_fpscr = fused_boundary_ctx->fpscr;");
-            for (var gqr = 0; gqr < 8; ++gqr)
-                if ((boundary.GqrPossibleWriteMask & (1 << gqr)) != 0)
-                    replacement.AppendLine($"{pad}native_gqr{gqr} = fused_boundary_ctx->gqr[{gqr}];");
-            for (var hid = 0; hid < 3; ++hid)
-                if ((boundary.HidPossibleWriteMask & (1 << hid)) != 0)
-                    replacement.AppendLine($"{pad}native_hid{hid} = fused_boundary_ctx->hid{hid};");
-            return replacement.ToString().TrimEnd();
-        });
-    }
-
-    private static string EnsureStateFreeBoundarySpecialLocals(
-        string body,
-        uint entryPoint,
-        IReadOnlySet<uint> boundaryTargets,
-        IReadOnlyDictionary<uint, GuestAbiContract> contracts)
-    {
-        var needsCr = false;
-        var needsXer = false;
-        var needsCtr = false;
-        // Collected in one pass; the per-target patterns only differed in the
-        // literal address, and the address text they matched is captured here.
-        var presentBoundaryAddresses = new HashSet<string>(StringComparer.Ordinal);
-        foreach (Match match in StateFreePatterns.BoundaryDirectCallAddress.Matches(body))
-        {
-            presentBoundaryAddresses.Add(match.Groups[1].Value);
-        }
-
-        foreach (var address in boundaryTargets)
-        {
-            // The selector owns one boundary set for the whole fused region,
-            // while this method is producing one member clone. Only calls that
-            // actually occur in this member contribute to its local residency
-            // and signature requirements.
-            if (!presentBoundaryAddresses.Contains(address.ToString("X8", System.Globalization.CultureInfo.InvariantCulture)))
-                continue;
-            if (!contracts.TryGetValue(address, out var boundary) || boundary.HasFullSynchronizationFence)
-                throw new InvalidOperationException(
-                    $"Fused state-free boundary 0x{entryPoint:X8} -> 0x{address:X8} has no precise contract.");
-            needsCr |= boundary.CrReadBeforeWriteMask != 0 || boundary.CrPossibleWriteMask != 0;
-            needsXer |= boundary.ReadsXerBeforeWrite || boundary.MayWriteXer;
-            needsCtr |= boundary.ReadsCtrBeforeWrite || boundary.MayWriteCtr;
-        }
-
-        // A region's interprocedural contract can make special state live solely because an outlined
-        // descendant observes it, even when the root body never created the usual cached local. Derive
-        // these locals from the precise boundary contracts rather than incidental root-body instructions.
-        var declarations = new StringBuilder();
-        var declared = needsCr || needsXer || needsCtr
-            ? CollectStateFreeCachedDeclarations(body)
-            : null;
-        if (needsCr && !declared!.Contains("cached_cr"))
-            declarations.AppendLine("    uint32_t cached_cr = native_cr;");
-        if (needsXer && !declared!.Contains("cached_xer"))
-            declarations.AppendLine("    uint32_t cached_xer = native_xer;");
-        if (needsCtr && !declared!.Contains("cached_ctr"))
-            declarations.AppendLine("    uint32_t cached_ctr = native_ctr;");
-        return declarations.Length == 0 ? body : declarations + body;
-    }
-
 }

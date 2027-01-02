@@ -15,13 +15,6 @@ macro(mkw_select_translated_options)
             # Pack adjacent register copies and keep live values across local helper calls.
             set(MKW_TRANSLATED_VECTOR_OPTIONS -fslp-vectorize "SHELL:-mllvm -enable-ipra")
         endif()
-        if(MKW_TRANSLATED_X86_PROFILE STREQUAL "v4")
-            # LLVM's greedy allocator rematerializes high XMM constants at nearly every cold call.
-            check_cxx_compiler_flag("-O2 -mllvm -regalloc=basic" MKW_SUPPORTS_OPTIMIZED_BASIC_REGALLOC)
-            if(MKW_SUPPORTS_OPTIMIZED_BASIC_REGALLOC)
-                list(APPEND MKW_TRANSLATED_VECTOR_OPTIONS "SHELL:-mllvm -regalloc=basic")
-            endif()
-        endif()
     endif()
 endmacro()
 
@@ -37,18 +30,8 @@ function(mkw_apply_translated_compile_options target)
     endif()
 endfunction()
 
-# Translated shards build for MKW_TRANSLATED_X86_PROFILE, which equals the runtime profile unless
-# MKW_TRANSLATED_X86_CPU_PROFILE raises it. Applied where the baseline arch goes, so the default
-# command line is unchanged.
 function(mkw_apply_translated_arch target)
-    if(NOT MKW_HOST_IS_X86_64)
-        mkw_apply_baseline_arch(${target})
-        return()
-    endif()
-    target_compile_options(${target} PRIVATE -march=x86-64-${MKW_TRANSLATED_X86_PROFILE})
-    if(MKW_TRANSLATED_X86_PROFILE STREQUAL "v2")
-        target_compile_definitions(${target} PRIVATE MKW_X86_CPU_PROFILE_V2=1)
-    endif()
+    mkw_apply_baseline_arch(${target})
 endfunction()
 
 function(mkw_configure_translated_target target)

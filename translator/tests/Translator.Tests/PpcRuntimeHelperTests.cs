@@ -239,8 +239,7 @@ public class PpcRuntimeHelperTests
             tempRoot,
             Array.Empty<string>(),
             harnessPath,
-            runnerBasePath,
-            includeDataSections: false);
+            runnerBasePath);
 
         var compiler = CppCompiler();
         var (compileExitCode, compileOutput) = RunProcess(compiler, args, TimeSpan.FromSeconds(60));
@@ -346,7 +345,7 @@ public class PpcRuntimeHelperTests
 
         var runnerBasePath = Path.Combine(tempRoot, "runner_result_flags");
         var args = TranslatorCppTestHarness.BuildCompileArguments(
-            root, tempRoot, Array.Empty<string>(), harnessPath, runnerBasePath, includeDataSections: false);
+            root, tempRoot, Array.Empty<string>(), harnessPath, runnerBasePath);
 
         var compiler = CppCompiler();
         var (compileExitCode, compileOutput) = RunProcess(compiler, args, TimeSpan.FromSeconds(60));
@@ -479,8 +478,7 @@ public class PpcRuntimeHelperTests
             tempRoot,
             Array.Empty<string>(),
             harnessPath,
-            runnerBasePath,
-            includeDataSections: false);
+            runnerBasePath);
 
         var compiler = CppCompiler();
         var (compileExitCode, compileOutput) = RunProcess(compiler, args, TimeSpan.FromSeconds(60));
@@ -566,8 +564,7 @@ public class PpcRuntimeHelperTests
             tempRoot,
             Array.Empty<string>(),
             harnessPath,
-            runnerBasePath,
-            includeDataSections: false);
+            runnerBasePath);
 
         var compiler = CppCompiler();
         var (compileExitCode, compileOutput) = RunProcess(compiler, args, TimeSpan.FromSeconds(60));
@@ -803,8 +800,7 @@ public class PpcRuntimeHelperTests
             tempRoot,
             Array.Empty<string>(),
             harnessPath,
-            runnerBasePath,
-            includeDataSections: false);
+            runnerBasePath);
 
         var compiler = CppCompiler();
         var (compileExitCode, compileOutput) = RunProcess(compiler, args, TimeSpan.FromSeconds(60));
@@ -958,8 +954,7 @@ public class PpcRuntimeHelperTests
             tempRoot,
             Array.Empty<string>(),
             harnessPath,
-            runnerBasePath,
-            includeDataSections: false);
+            runnerBasePath);
 
         var compiler = CppCompiler();
         var (compileExitCode, compileOutput) = RunProcess(compiler, args, TimeSpan.FromSeconds(60));

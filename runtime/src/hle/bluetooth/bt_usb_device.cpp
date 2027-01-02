@@ -1,3 +1,4 @@
+#include "recomp_mod_loader.h"
 #include "hle/bluetooth_hle.h"
 
 #include "bluetooth/bt_controller.h"
@@ -85,6 +86,7 @@ void Complete(HeldRead& read, const std::vector<uint8_t>& data) {
     }
     if (size != 0) {
         std::memcpy(Memory::GetPointer(read.buffer, size), data.data(), size);
+        RecompMod::ValidateExecutableRange(read.buffer, size);
     }
     read.active = false;
     NandQueueIosCallback(read.callback, static_cast<int32_t>(size), read.callbackArg);

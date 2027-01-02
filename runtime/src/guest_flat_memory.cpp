@@ -9,7 +9,9 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -53,14 +55,10 @@ constexpr DWORD kMemPreservePlaceholder = 0x00000002;
 constexpr size_t kAllocationGranularity = 0x10000;  // 64 KiB
 constexpr size_t kHostPageSize = 0x1000;
 
-// Wrap aliases for displacement-folded accesses (flat_memory.h, kFlatFoldsDisplacement). An access
-// to `base + d` that wraps past 0 or 2^32 lands exactly 4 GiB away from its guest address, inside
-// one of two kWrapGuard aliases at the ends of the reservation: host [g_base - kWrapGuard, g_base)
-// stands for guest [2^32 - kWrapGuard, 2^32) and host [g_base + 4 GiB, + kWrapGuard) for guest
-// [0, kWrapGuard). Each alias maps the same storage as its guest block, mirrors every protection
-// change made to that block, and its faults are handled under the wrapped guest address, so a
-// wrapped access behaves exactly as the 32-bit-wrapped one. Zero where nothing folds.
-constexpr uint64_t kWrapGuard = kFlatFoldsDisplacement ? kFlatWrapGuardSize : 0;
+// an unaligned access can straddle 4 GiB. the upper view shares guest page zero and
+// its protections. only displacement folding can address below the reservation.
+constexpr uint64_t kWrapGuard = kFlatWrapsAccess ? kFlatWrapGuardSize : 0;
+constexpr uint64_t kLowerWrap = kFlatFoldsDisplacement ? kFlatWrapGuardSize : 0;
 static_assert(kWrapGuard == 0 || kWrapGuard == kAllocationGranularity,
               "a wrap alias is exactly one placeholder granule");
 
@@ -156,13 +154,10 @@ std::vector<MappedRegion>& MappedRegions() {
     return regions;
 }
 
-struct GuardedRange {
-    uint32_t start = 0;
-    uint64_t end = 0;
-};
+using GuardedRange = std::pair<uint32_t, uint32_t>;
 
-std::vector<GuardedRange>& ExecutableRanges() {
-    static std::vector<GuardedRange> ranges;
+std::set<GuardedRange>& ExecutableRanges() {
+    static std::set<GuardedRange> ranges;
     return ranges;
 }
 
@@ -308,7 +303,7 @@ void EnsureReservation() {
     }
 #endif
 
-    g_base = static_cast<uint8_t*>(reserved) + kWrapGuard;
+    g_base = static_cast<uint8_t*>(reserved) + kLowerWrap;
 }
 
 #if defined(_WIN32)
@@ -386,7 +381,7 @@ uint8_t* WrapAliasFor(uint64_t blockBase) {
         return nullptr;
     } else {
         if (blockBase == 0) return g_base + kGuestSpaceSize;
-        if (blockBase == kGuestSpaceSize - kWrapGuard) return g_base - kWrapGuard;
+        if (kLowerWrap && blockBase == kGuestSpaceSize - kLowerWrap) return g_base - kLowerWrap;
         return nullptr;
     }
 }
@@ -429,14 +424,15 @@ bool ProtectGuestRange(uint64_t guestFirst, uint64_t size, ProtectionFlags prote
 void MapWrapAliasesLocked() {
     if constexpr (kWrapGuard != 0) {
         for (const uint64_t blockBase : {uint64_t{0}, kGuestSpaceSize - kWrapGuard}) {
+            auto* const alias = WrapAliasFor(blockBase);
+            if (!alias) continue;
             for (const auto& region : MappedRegions()) {
                 if (blockBase < region.guestBase ||
                     blockBase + kWrapGuard > region.guestBase + region.mappedSize) {
                     continue;
                 }
                 const auto& section = Sections()[region.key];
-                MapSectionView(section, region.sectionOffset + (blockBase - region.guestBase),
-                               WrapAliasFor(blockBase), kWrapGuard);
+                MapSectionView(section, region.sectionOffset + (blockBase - region.guestBase), alias, kWrapGuard);
                 WrapAliasMapped(blockBase) = true;
                 break;
             }
@@ -444,32 +440,78 @@ void MapWrapAliasesLocked() {
     }
 }
 
-#if defined(_WIN32)
 // Commits an unmapped wrap block as shared storage mapped both at the block and at its alias, so
 // the two views stay one memory. Caller holds StateMutex().
 bool CommitWrapBlockLocked(uint64_t blockBase) {
     Section section;
     section.size = kWrapGuard;
+#if defined(_WIN32)
     section.handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                         static_cast<DWORD>(kWrapGuard), nullptr);
     if (section.handle == nullptr) return false;
+#else
+    section.fd = memfd_create("wiicompiled-guest-wrap", MFD_CLOEXEC);
+    if (section.fd < 0) return false;
+    if (ftruncate(section.fd, static_cast<off_t>(kWrapGuard)) != 0) {
+        close(section.fd);
+        return false;
+    }
+#endif
     try {
         MapSectionView(section, 0, g_base + blockBase, kWrapGuard);
         MapSectionView(section, 0, WrapAliasFor(blockBase), kWrapGuard);
     } catch (const std::exception&) {
+#if defined(_WIN32)
+        CloseHandle(section.handle);
+#else
+        close(section.fd);
+#endif
         return false;
     }
     WrapSections().push_back(section);
     WrapAliasMapped(blockBase) = true;
     return true;
 }
-#endif
 
 // Pages the game maps itself, with the memory they show. Grouped the way tlbie clears them.
 constexpr uint32_t kTlbSets = 64;
 std::array<std::unordered_map<uint32_t, uint32_t>, kTlbSets> g_gamePages;
 uint8_t g_gamePageMapped[1u << 20]{};
 bool g_gameMapsPages = false;
+std::map<uint32_t, uint32_t> g_codeAliases;
+std::atomic<bool> g_haveCodeAliases{false};
+
+void UpdateCodeAliasLocked(uint32_t page, uint32_t physical) {
+    const auto index = page / kGuestPageSize;
+    const auto source = physical / kGuestPageSize;
+    auto& guarded = RecompMod::g_executableWriteGuardPages[index];
+    if (RecompMod::g_executableWriteGuardPages[source].load(std::memory_order_acquire)) {
+        g_codeAliases[page] = physical;
+        g_haveCodeAliases.store(true, std::memory_order_release);
+        RecompMod::g_executableWriteGuardCoarsePages[page >> RecompMod::kExecutableWriteGuardCoarsePageShift].store(1);
+        RecompMod::g_executableWriteGuardMidPages[page >> RecompMod::kExecutableWriteGuardMidPageShift].store(1);
+        guarded.store(1, std::memory_order_release);
+    } else {
+        if (!guarded.load(std::memory_order_relaxed)) return;
+        g_codeAliases.erase(page);
+        g_haveCodeAliases.store(!g_codeAliases.empty(), std::memory_order_release);
+        guarded.store(0, std::memory_order_release);
+    }
+    auto& pages = ExecutableProtectedPages();
+    if (pages[index] != pages[source]) {
+        if (!ProtectGuestRange(page, kGuestPageSize, pages[source] ? kProtRead : kProtReadWrite))
+            throw std::runtime_error("Cannot update a mapped executable guest page.");
+        pages[index] = pages[source];
+    }
+}
+
+void RefreshCodeAliasesLocked(uint32_t start, uint32_t end) {
+    if (!g_gameMapsPages || start >= Memory::kMem2PhysicalEnd) return;
+    for (const auto& set : g_gamePages)
+        for (const auto& [page, physical] : set)
+            if (physical < end && physical + kGuestPageSize > start) UpdateCodeAliasLocked(page, physical);
+}
+
 // Pages a stray access committed. The game can still map them later.
 std::array<std::unordered_set<uint32_t>, kTlbSets> g_strayPages;
 
@@ -484,6 +526,11 @@ void ReleasePageLocked(uint32_t page) {
 #else
     mmap(g_base + page, kGuestPageSize, kProtNone, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
 #endif
+    if (g_codeAliases.erase(page)) {
+        g_haveCodeAliases.store(!g_codeAliases.empty(), std::memory_order_release);
+        RecompMod::g_executableWriteGuardPages[page / kGuestPageSize].store(0);
+        ExecutableProtectedPages()[page / kGuestPageSize] = 0;
+    }
     g_gamePageMapped[page / kGuestPageSize] = 0;
 }
 
@@ -509,6 +556,7 @@ bool MapGamePageLocked(uint32_t address) {
         g_gamePages[(page / kGuestPageSize) % kTlbSets][page] = physical;
         g_gamePageMapped[page / kGuestPageSize] = 1;
         g_gameMapsPages = true;
+        UpdateCodeAliasLocked(page, physical);
         return true;
     }
     return false;
@@ -529,23 +577,22 @@ void DropChangedPagesLocked(uint32_t set) {
     });
 }
 
-void ApplyExecutableProtectionLocked() {
+void ProtectExecutableRangeLocked(uint32_t start, uint32_t end) {
     if (g_base == nullptr || RequiresCheckedAccess()) return;
     auto& protectedPages = ExecutableProtectedPages();
-    for (const auto& range : ExecutableRanges()) {
-        // Only pages fully inside the range are protected: edge pages often share a page with data
-        // (MKW's THP buffers do), so guarding them would fault legitimate stores; their writes still go through the checked path.
-        const uint64_t first = RoundUp(range.start, kHostPageSize);
-        const uint64_t last = static_cast<uint64_t>(range.end) & ~(kHostPageSize - 1u);
-        if (last <= first) continue;
-        for (uint64_t page = first; page < last; page += kHostPageSize) {
-            const uint32_t pageIndex = static_cast<uint32_t>(page >> 12);
-            if (protectedPages[pageIndex] != 0) continue;
-            if (ProtectGuestRange(page, kHostPageSize, kProtRead)) {
-                protectedPages[pageIndex] = 1;
-            }
-        }
+    // partial pages can also contain writable data. the retrace checks those.
+    for (uint64_t page = RoundUp(start, kHostPageSize); page + kHostPageSize <= end; page += kHostPageSize) {
+        const size_t index = page / kHostPageSize;
+        if (protectedPages[index]) continue;
+        if (MemoryInline::g_heldPages[index] ||
+            (page < kNullGuardSize && g_nullGuardPages[index] == NullGuard::Trapping) ||
+            ProtectGuestRange(page, kHostPageSize, kProtRead))
+            protectedPages[index] = 1;
     }
+}
+
+void ApplyExecutableProtectionLocked() {
+    for (const auto& [first, last] : ExecutableRanges()) ProtectExecutableRangeLocked(first, last);
 }
 
 // Traps the guest view of the low physical MEM1 pages. Translated code only reaches them through
@@ -882,14 +929,42 @@ void OpenPages(uint32_t address, size_t length) {
 void RegisterExecutableRange(uint32_t start, uint32_t end) {
     if (RequiresCheckedAccess() || end <= start) return;
     std::lock_guard<std::mutex> lock(StateMutex());
-    auto& ranges = ExecutableRanges();
-    if (std::any_of(ranges.begin(), ranges.end(), [&](const GuardedRange& range) {
-            return range.start == start && range.end == end;
-        })) {
-        return;
+    if (ExecutableRanges().emplace(start, end).second) {
+        ProtectExecutableRangeLocked(start, end);
+        RefreshCodeAliasesLocked(start, end);
     }
-    ranges.push_back(GuardedRange{start, end});
-    ApplyExecutableProtectionLocked();
+}
+
+void UnregisterExecutableRange(uint32_t start, uint32_t end) {
+    if (RequiresCheckedAccess() || end <= start) return;
+    std::lock_guard<std::mutex> lock(StateMutex());
+    if (!ExecutableRanges().erase({start, end}) || !g_base) return;
+    auto& protectedPages = ExecutableProtectedPages();
+    for (uint64_t page = RoundUp(start, kHostPageSize); page + kHostPageSize <= end; page += kHostPageSize) {
+        const size_t index = page / kHostPageSize;
+        if (!protectedPages[index]) continue;
+        // held pages stay closed until OpenPages restores their current permission.
+        if (!MemoryInline::g_heldPages[index] &&
+            !(page < kNullGuardSize && g_nullGuardPages[index] == NullGuard::Trapping) &&
+            !ProtectGuestRange(page, kHostPageSize, kProtReadWrite))
+            throw std::runtime_error("Cannot release an executable guest page.");
+        protectedPages[index] = 0;
+    }
+    RefreshCodeAliasesLocked(start, end);
+}
+
+std::vector<CodeAlias> ExecutableAliases(uint32_t address, size_t length) {
+    if (!g_haveCodeAliases.load(std::memory_order_acquire)) return {};
+    std::lock_guard lock(StateMutex());
+    std::vector<CodeAlias> result;
+    const auto end = uint64_t(address) + length;
+    auto it = g_codeAliases.lower_bound(address & ~(kGuestPageSize - 1u));
+    for (; it != g_codeAliases.end() && it->first < end; ++it) {
+        const auto first = std::max(address, it->first);
+        const auto last = std::min<uint64_t>(end, uint64_t(it->first) + kGuestPageSize);
+        result.push_back({it->second + (first - it->first), last - first});
+    }
+    return result;
 }
 
 FaultCounters Counters() {
@@ -947,8 +1022,8 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
 
     const uintptr_t fault = reinterpret_cast<uintptr_t>(faultAddress);
     const uintptr_t base = reinterpret_cast<uintptr_t>(g_base);
-    const uintptr_t lowest = base - kWrapGuard;
-    if (fault < lowest || fault - lowest >= kGuestSpaceSize + 2u * kWrapGuard) return false;
+    const uintptr_t lowest = base - kLowerWrap;
+    if (fault < lowest || fault - lowest >= kGuestSpaceSize + kLowerWrap + kWrapGuard) return false;
 
     // Truncation maps a fault in either wrap alias onto the guest address it stands for.
     const uint32_t guestAddress = static_cast<uint32_t>(fault - base);
@@ -1090,21 +1165,18 @@ bool HandleAccessViolation(void* faultAddress, bool isWrite) noexcept {
         }
 #endif
         if (MapGamePageLocked(guestAddress)) return true;
-#if defined(_WIN32)
         if (WrapAliasFor(blockBase) != nullptr) {
-            if (!CommitWrapBlockLocked(blockBase)) return false;
-        } else
-#endif
-        {
+            if (WrapAliasMapped(blockBase) || !CommitWrapBlockLocked(blockBase)) return false;
+        } else {
             // leave the rest of the block free for the game to map
             if (g_gameMapsPages) {
                 blockSize = kGuestPageSize;
                 blockBase = static_cast<uint64_t>(guestAddress) & ~(blockSize - 1u);
             }
             if (!CommitPlaceholder(g_base + blockBase, blockSize, kProtReadWrite)) return false;
-            for (uint64_t page = blockBase; page < blockBase + blockSize; page += kGuestPageSize) {
-                g_strayPages[(page / kGuestPageSize) % kTlbSets].insert(static_cast<uint32_t>(page));
-            }
+        }
+        for (uint64_t page = blockBase; page < blockBase + blockSize; page += kGuestPageSize) {
+            g_strayPages[(page / kGuestPageSize) % kTlbSets].insert(static_cast<uint32_t>(page));
         }
     }
     g_countUnmapped.fetch_add(1, std::memory_order_relaxed);
