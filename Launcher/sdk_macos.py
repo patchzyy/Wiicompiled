@@ -20,6 +20,8 @@ HOMEBREW = ("/opt/homebrew/", "/usr/local/")
 TARGET = "arm64-macos"
 # the linker and the code generator add these themselves
 IMPLICIT = {"dyld_stub_binder", "_objc_msgSend", "___gxx_personality_v0", "__Unwind_Resume"}
+# every game brings these
+GAME = {"__ZN6WiiDsp11RunCompiledERNS_4CoreEj", "_kGame", "_kGameData", "_kMkwSetupVersion", "_kModData"}
 
 # options of the system linker and how many values follow them
 SYSTEM_OPTIONS = {"-syslibroot": 1, "-framework": 1, "-weak_framework": 1, "-needed_framework": 1}
@@ -233,6 +235,7 @@ def check_staged(game, probe, origin, wanted):
         raise ValueError(f"nothing defines {sorted(missing - wanted)}")
     if game["oldest"] != probe["oldest"] or game["oldest"] > OLDEST:
         raise ValueError(f"the game would need macOS {game['oldest']}")
-    # a game defines these itself. anything else in the list is a mistake
     names = sorted(name for name in missing if not name.startswith("__ZN11GuestSymbolI"))
+    if set(names) - GAME:
+        raise ValueError(f"the runtime lacks {sorted(set(names) - GAME)}")
     print(f"{len(origin)} symbols come from macOS, a game has to define {len(names)}: {' '.join(names)}")

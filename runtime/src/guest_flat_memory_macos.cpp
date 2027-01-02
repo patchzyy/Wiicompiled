@@ -171,6 +171,8 @@ void DropAllGamePages() {}
 void HoldPages(uint32_t, size_t) {}
 void OpenPages(uint32_t, size_t) {}
 void RegisterExecutableRange(uint32_t, uint32_t) {}
+void UnregisterExecutableRange(uint32_t, uint32_t) {}
+std::vector<CodeAlias> ExecutableAliases(uint32_t, size_t) { return {}; }
 FaultCounters Counters() { return {}; }
 void ArmNullGuard() {}
 bool FirstNullDereference(NullDereference&) noexcept { return false; }

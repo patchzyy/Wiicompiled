@@ -178,9 +178,9 @@ class SdkPackagingTests(unittest.TestCase):
 
             compile_to(build / "sdk_probe.cpp.o", "int main(void) { return 0; }")
             archive(build / "libmkw_runtime.a", """
-                extern int puts(const char*), guest(void), helper(void), builtin(void); extern void* _Znwm(unsigned long);
+                extern int puts(const char*), kGame(void), helper(void), builtin(void); extern void* _Znwm(unsigned long);
                 extern char window __asm("_OBJC_CLASS_$_NSWindow"); void* windows[] = {&window};
-                int main(void) { return puts(_Znwm(4)) + guest() + helper() + builtin(); }""")
+                int main(void) { return puts(_Znwm(4)) + kGame() + helper() + builtin(); }""")
             archive(build / "libfastgen_support.a", "int helper(void) { return 1; }")
             archive(tools / "libclang_rt.osx.a", "int builtin(void) { return 1; }")
             # only the archive of this game needs coreaudio
@@ -210,11 +210,11 @@ class SdkPackagingTests(unittest.TestCase):
             for symbol in ("_puts", "__Znwm", "_OBJC_CLASS_$_NSWindow", "_AudioStart"):
                 self.assertEqual(stubs.count(f"'{symbol}'"), 1)
             self.assertNotIn("used", stubs)
-            self.assertNotIn("_guest", stubs)
+            self.assertNotIn("_kGame", stubs)
             self.assertRegex((destination / "system/libc++.1.tbd").read_text(encoding="utf-8"), r"weak-symbols: *\[ '__Znwm' \]")
 
             # the same thing the builder does
-            compile_to(build / "game.o", "int guest(void) { return 2; }")
+            compile_to(build / "game.o", "int kGame(void) { return 2; }")
             final = []
             for part in line:
                 final.append({"{objects}": str(build / "game.o"), "{game-runtime}": str(destination / "games/ABC/libmkw_runtime.a")}.get(
