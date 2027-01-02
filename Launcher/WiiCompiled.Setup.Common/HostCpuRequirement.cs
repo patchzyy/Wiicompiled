@@ -3,39 +3,46 @@ using System.Runtime.Intrinsics.X86;
 
 namespace WiiCompiled.Setup.Common;
 
-public enum X86CpuProfile
+/// <summary>The processor levels an SDK can have prebuilt parts for.</summary>
+public enum CpuLevel
 {
+    /// <summary>x86-64-v2.</summary>
     V2,
-    V3
+
+    /// <summary>x86-64-v3.</summary>
+    V3,
+
+    /// <summary>Every 64-bit ARM processor of the system.</summary>
+    Arm64
 }
 
 // Setup-time copy of runtime/src/host_cpu_baseline.cpp, checked before anything is built.
 public static class HostCpuRequirement
 {
-    private readonly record struct Feature(string Name, uint Leaf, int Register, int Bit, X86CpuProfile Profile);
+    private readonly record struct Feature(string Name, uint Leaf, int Register, int Bit, CpuLevel Profile);
 
     // Same table and order as the runtime: register 0..3 = eax, ebx, ecx, edx.
     private static readonly Feature[] Features =
     [
-        new("SSE3", 1, 2, 0, X86CpuProfile.V2),
-        new("SSSE3", 1, 2, 9, X86CpuProfile.V2),
-        new("CMPXCHG16B", 1, 2, 13, X86CpuProfile.V2),
-        new("SSE4.1", 1, 2, 19, X86CpuProfile.V2),
-        new("SSE4.2", 1, 2, 20, X86CpuProfile.V2),
-        new("POPCNT", 1, 2, 23, X86CpuProfile.V2),
-        new("LAHF-SAHF", 0x80000001u, 2, 0, X86CpuProfile.V2),
-        new("FMA", 1, 2, 12, X86CpuProfile.V3),
-        new("MOVBE", 1, 2, 22, X86CpuProfile.V3),
-        new("OSXSAVE", 1, 2, 27, X86CpuProfile.V3),
-        new("AVX", 1, 2, 28, X86CpuProfile.V3),
-        new("F16C", 1, 2, 29, X86CpuProfile.V3),
-        new("BMI1", 7, 1, 3, X86CpuProfile.V3),
-        new("AVX2", 7, 1, 5, X86CpuProfile.V3),
-        new("BMI2", 7, 1, 8, X86CpuProfile.V3),
-        new("LZCNT", 0x80000001u, 2, 5, X86CpuProfile.V3),
+        new("SSE3", 1, 2, 0, CpuLevel.V2),
+        new("SSSE3", 1, 2, 9, CpuLevel.V2),
+        new("CMPXCHG16B", 1, 2, 13, CpuLevel.V2),
+        new("SSE4.1", 1, 2, 19, CpuLevel.V2),
+        new("SSE4.2", 1, 2, 20, CpuLevel.V2),
+        new("POPCNT", 1, 2, 23, CpuLevel.V2),
+        new("LAHF-SAHF", 0x80000001u, 2, 0, CpuLevel.V2),
+        new("FMA", 1, 2, 12, CpuLevel.V3),
+        new("MOVBE", 1, 2, 22, CpuLevel.V3),
+        new("OSXSAVE", 1, 2, 27, CpuLevel.V3),
+        new("AVX", 1, 2, 28, CpuLevel.V3),
+        new("F16C", 1, 2, 29, CpuLevel.V3),
+        new("BMI1", 7, 1, 3, CpuLevel.V3),
+        new("AVX2", 7, 1, 5, CpuLevel.V3),
+        new("BMI2", 7, 1, 8, CpuLevel.V3),
+        new("LZCNT", 0x80000001u, 2, 5, CpuLevel.V3),
     ];
 
-    public static void EnsureSupported(X86CpuProfile profile)
+    public static void EnsureSupported(CpuLevel profile)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return;
@@ -48,17 +55,19 @@ public static class HostCpuRequirement
     }
 
     // The highest profile this machine runs; builds fall back to v2 when v3 is missing.
-    public static X86CpuProfile SelectBuildProfile() =>
-        RuntimeInformation.ProcessArchitecture != Architecture.X64
-            ? X86CpuProfile.V3
-            : SelectBuildProfile(CpuId, Avx.IsSupported);
+    public static CpuLevel SelectBuildProfile() => RuntimeInformation.ProcessArchitecture switch
+    {
+        Architecture.Arm64 => CpuLevel.Arm64,
+        Architecture.X64 => SelectBuildProfile(CpuId, Avx.IsSupported),
+        _ => CpuLevel.V3
+    };
 
-    public static X86CpuProfile SelectBuildProfile(Func<uint, uint[]> cpuid, bool osSavesAvxState) =>
-        FindMissingFeatures(X86CpuProfile.V3, cpuid, osSavesAvxState).Count == 0
-            ? X86CpuProfile.V3
-            : X86CpuProfile.V2;
+    public static CpuLevel SelectBuildProfile(Func<uint, uint[]> cpuid, bool osSavesAvxState) =>
+        FindMissingFeatures(CpuLevel.V3, cpuid, osSavesAvxState).Count == 0
+            ? CpuLevel.V3
+            : CpuLevel.V2;
 
-    public static IReadOnlyList<string> FindMissingFeatures(X86CpuProfile profile,
+    public static IReadOnlyList<string> FindMissingFeatures(CpuLevel profile,
         Func<uint, uint[]> cpuid, bool osSavesAvxState)
     {
         var maxBasic = cpuid(0)[0];
@@ -75,13 +84,13 @@ public static class HostCpuRequirement
                 missing.Add(feature.Name);
         }
 
-        if (missing.Count == 0 && profile >= X86CpuProfile.V3 && !osSavesAvxState)
+        if (missing.Count == 0 && profile >= CpuLevel.V3 && !osSavesAvxState)
             missing.Add("operating system support for AVX register state (XCR0 YMM bits)");
         return missing;
     }
 
-    public static string Describe(X86CpuProfile profile, IReadOnlyList<string> missing) =>
-        profile == X86CpuProfile.V2
+    public static string Describe(CpuLevel profile, IReadOnlyList<string> missing) =>
+        profile == CpuLevel.V2
             ? "This build needs a processor that supports the x86-64-v2 instruction set.\n\n" +
               "Missing on this machine: " + string.Join(", ", missing) + "\n\n" +
               "x86-64-v2 covers Intel Core processors from Nehalem (2008) onward and AMD processors " +

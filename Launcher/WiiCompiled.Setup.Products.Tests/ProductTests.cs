@@ -125,7 +125,7 @@ public sealed class ProductTests : IDisposable
     public async Task AnotherProcessorRebuildsEverything()
     {
         await UpdateAsync();
-        _sdk.Cpu = X86CpuProfile.V2;
+        _sdk.Cpu = CpuLevel.V2;
         Assert.Equal(ProductStatus.ToolkitChanged, (await CheckBaseAsync()).Status);
     }
 
@@ -341,10 +341,10 @@ public sealed class ProductTests : IDisposable
         FakeSdk.WriteSdk(Folders.Sdk, "2");
         WriteCode("new code");
         var inspector = new ProductInspector(_sdk.Tools, Folders) { Restored = RestoredBuilds.Accept };
-        _sdk.Cpu = X86CpuProfile.V2;
+        _sdk.Cpu = CpuLevel.V2;
         Assert.Equal(ProductStatus.ToolkitChanged, (await inspector.CheckBaseAsync(default)).Status);
         Assert.Equal(ProductStatus.ToolkitChanged, (await GoBackAsync()).Status);
-        _sdk.Cpu = X86CpuProfile.V3;
+        _sdk.Cpu = CpuLevel.V3;
         Assert.Equal(ProductStatus.Current, (await inspector.CheckBaseAsync(default)).Status);
         Assert.Equal(ProductStatus.Current, (await GoBackAsync()).Status);
         Assert.Equal((true, true), ((await CheckBaseAsync()).Restored, (await RefreshAsync()).UsesSavedCode));

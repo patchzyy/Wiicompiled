@@ -10,7 +10,17 @@ on:
         required: false
         type: boolean
         default: false
+      macos:
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Also package and test osx-arm64
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,17 +31,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - rid: linux-x64
-            runner: ubuntu-24.04
-            installer: WiiCompiled-Setup-x86_64.AppImage
-          - rid: win-x64
-            runner: windows-latest
-            installer: WiiCompiled-Setup.exe
-    runs-on: ${{ matrix.runner }}
+        # macos never runs for a normal push, only when it is asked for
+        rid: ${{ fromJSON(inputs.macos && '["linux-x64","linux-arm64","win-x64","osx-arm64"]' || '["linux-x64","linux-arm64","win-x64"]') }}
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","win-x64":"windows-latest","osx-arm64":"macos-15"}')[matrix.rid] }}
     timeout-minutes: 120
     env:
       RID: ${{ matrix.rid }}
+      # the level the tools are built for
+      CPU: ${{ endsWith(matrix.rid, '-arm64') && 'arm64' || 'v2' }}
       SDK_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v7
@@ -49,23 +56,27 @@ jobs:
         with:
           python-version: '3.12'
 
+      # the other systems already run these, and a mac run is for the sdk
       - name: Run translator unit tests
+        if: runner.os != 'macOS'
         run: dotnet test translator/tests/Translator.Tests -c Debug
 
       - name: Export the synthetic programs
         env:
           WIICOMPILED_FASTGEN_CORPUS: ${{ runner.temp }}/corpus/generated
         run: >-
-          dotnet test translator/tests/Translator.Tests -c Debug --no-build
+          dotnet test translator/tests/Translator.Tests -c Debug ${{ runner.os != 'macOS' && '--no-build' || '' }}
           --filter "FullyQualifiedName=Translator.Tests.FastgenCoverageTests.SyntheticBroadwayProgramsReachTheShardWriter"
 
       - name: Test the builder
+        if: runner.os != 'macOS'
         run: dotnet test builder/WiiCompiled.Builder.Tests -c Release
 
       - name: Test SDK packaging
         run: python -m unittest discover -s Launcher -p test_sdk_package.py
 
       - name: Test installer product handling
+        if: runner.os != 'macOS'
         run: dotnet test Launcher/WiiCompiled.Setup.Products.Tests -c Release
 
       - name: Install native dependencies
@@ -88,8 +99,8 @@ jobs:
           ./Launcher/Prepare-Dependencies.ps1
           ./Launcher/Package-Sdk.ps1 -Version $env:SDK_VERSION -Parallel 4
 
-      - name: Package the Linux SDK
-        if: runner.os == 'Linux'
+      - name: Package the Linux or macOS SDK
+        if: runner.os != 'Windows'
         run: bash Launcher/package-sdk.sh "$RID" ${SDK_VERSION:+--version "$SDK_VERSION"} --parallel 4
 
       - name: Test the code generator
@@ -97,9 +108,10 @@ jobs:
         env:
           WIICOMPILED_FASTGEN_CORPUS: ${{ runner.temp }}/corpus/generated
         run: |
-          $build = "Launcher/artifacts/sdk-build/$env:RID/v2"
-          $tests = 'fastgen_object_tests','fastgen_driver_tests','fastgen_x64_tests','fastgen_calls_tests','fastgen_reader_tests'
-          $cmake = if ($IsWindows) { 'Launcher/artifacts/portable-tools/CMake/bin/cmake.exe' } else { 'Launcher/artifacts/portable-tools/toolchain-x86_64/bin/cmake' }
+          $build = "Launcher/artifacts/sdk-build/$env:RID/$env:CPU"
+          $backend = if ($env:CPU -eq 'arm64') { 'fastgen_arm64_tests' } else { 'fastgen_x64_tests' }
+          $tests = 'fastgen_object_tests','fastgen_driver_tests',$backend,'fastgen_calls_tests','fastgen_reader_tests'
+          $cmake = if ($IsWindows) { 'Launcher/artifacts/portable-tools/CMake/bin/cmake.exe' } else { (Get-Item Launcher/artifacts/portable-tools/toolchain-*/bin/cmake).FullName }
           & $cmake --build $build --parallel 4 --target fastgen_tests fastgen_link_tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($test in $tests) {
@@ -129,8 +141,12 @@ jobs:
           docker run --rm -v "$PWD:/checkout:ro" ubuntu:24.04 bash -ec '
             apt-get update
             apt-get install -y --no-install-recommends python3 libicu74 libssl3t64 libstdc++6
-            bash /checkout/Launcher/test-sdk.sh /checkout/candidate/WiiCompiled-SDK-linux-x64.zip /tmp/sdk-test
-          '
+            bash /checkout/Launcher/test-sdk.sh "/checkout/candidate/WiiCompiled-SDK-$1.zip" /tmp/sdk-test
+          ' test-sdk "$RID"
+
+      - name: Test the macOS zip without Xcode's linker or SDK
+        if: runner.os == 'macOS'
+        run: bash Launcher/test-sdk.sh "candidate/WiiCompiled-SDK-$RID.zip" "$RUNNER_TEMP/sdk-test"
 
       - name: Compile the synthetic programs with the packaged code generator
         shell: pwsh
@@ -146,12 +162,31 @@ jobs:
           $fastgen = if ($IsWindows) { "$sdk/tools/fastgen.exe" } else { "$sdk/tools/fastgen" }
           $generated = "$env:RUNNER_TEMP/corpus/generated"
           foreach ($profile in 'base','mod') {
-            python fastgen/tests/driver_integration.py $fastgen "$sdk/lib/v2/helpers.txt" $generated --profile $profile
+            python fastgen/tests/driver_integration.py $fastgen "$sdk/lib/$env:CPU/helpers.txt" $generated --profile $profile
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
 
+      # last, so a failure doesn't hide how the packaging went
+      - name: Test the builder on macOS
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: dotnet test builder/WiiCompiled.Builder.Tests -c Release
+
+      # enough to repeat the link on another computer
+      - name: Keep the link inputs of a failed macOS build
+        if: ${{ failure() && runner.os == 'macOS' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: osx-arm64-link-inputs
+          path: |
+            Launcher/artifacts/sdk-build/osx-arm64/arm64/**/*.a
+            Launcher/artifacts/sdk-build/osx-arm64/arm64/sdk-link.json
+            Launcher/artifacts/sdk-build/osx-arm64/arm64/sdk-bin/
+            Launcher/artifacts/sdk-build/osx-arm64/arm64/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ runner.temp }}/sdk-test/*.log
+
+      # only the x64 systems have an installer
       - name: Build the installer from the tested zip
-        if: inputs.installers
+        if: inputs.installers && endsWith(matrix.rid, '-x64')
         shell: pwsh
         run: |
           $sdk = "$env:RUNNER_TEMP/tested-sdk"
@@ -175,9 +210,9 @@ jobs:
           archive: false
 
       - uses: actions/upload-artifact@v7
-        if: inputs.installers
+        if: inputs.installers && endsWith(matrix.rid, '-x64')
         with:
           name: WiiCompiled-Setup-${{ matrix.rid }}
-          path: Launcher/dist/${{ matrix.installer }}
+          path: Launcher/dist/${{ runner.os == 'Windows' && 'WiiCompiled-Setup.exe' || 'WiiCompiled-Setup-x86_64.AppImage' }}
           if-no-files-found: error
           archive: false

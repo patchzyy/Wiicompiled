@@ -1,4 +1,5 @@
 // lowers small pieces of translated code and checks how every call in them leaves the function
+#include "a64.h"
 #include "calls_game.h"
 #include "driver.h"
 #include "reader.h"
@@ -63,21 +64,37 @@ struct Lowered {
     const Func &first() const { return functions.at(0); }
 };
 
-// the operations of both targets have to be usable, the bytes are the x64 tests' business
-void assemble(const Func &function) {
-    const bool before = g_windows;
-    for (bool windows : {true, false}) {
+struct System {
+    const bool windows = g_windows, arm64 = g_arm64, macos = g_macos;
+    ~System() {
         g_windows = windows;
+        g_arm64 = arm64;
+        g_macos = macos;
+    }
+};
+// the operations have to be usable on every target, the bytes are the business of the backends' tests
+void assemble(const Func &function) {
+    const System restore;
+    const struct {
+        bool windows, arm64, macos;
+    } targets[] = {{true, false, false}, {false, false, false}, {false, true, false}, {false, true, true}};
+    for (auto [windows, arm64, macos] : targets) {
+        g_windows = windows;
+        g_arm64 = arm64;
+        g_macos = macos;
         Func copy = function;
         Obj object;
-        Back back(copy, object);
-        back.run();
+        if (g_arm64) {
+            ArmBack(copy, object).run();
+            check(object.frames.size() == 1 && object.epilogues.empty(), "no arm64 frame for " + std::string(function.name));
+            object.guards(0); // checks the frame and its regions
+        } else
+            Back(copy, object).run();
         bool found = false;
         for (auto [symbol, offset] : object.defs)
             found |= object.names.at(symbol) == std::string(function.name) + "_fast";
         check(found && !object.text.empty(), "no code for " + std::string(function.name));
     }
-    g_windows = before;
 }
 
 // in the order of CallRoute

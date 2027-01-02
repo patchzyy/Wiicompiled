@@ -1,11 +1,11 @@
 // calls whose target is only known by its address. fastgen passes the address and the cache slot of the
 // call site, so one copy serves every game. built like the runtime, not like translated code: the
 // addresses of guest symbols come from the game it is linked with.
+#include "abi.h"
 #include "guest_abi/guest_abi.h"
 #ifdef MKW_TRANSLATED_CODE
 #error "this file would compare against stand-in addresses"
 #endif
-#define FG extern "C" __attribute__((sysv_abi))
 
 // every slot is 8 bytes and starts as 1, which is also what IndirectDispatchSite starts with
 static_assert(sizeof(IndirectDispatchSite) == 8 && sizeof(std::atomic<uintptr_t>) == 8);

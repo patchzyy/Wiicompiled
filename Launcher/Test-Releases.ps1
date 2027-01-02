@@ -45,6 +45,7 @@ Assert-Equal (Test-NewerRelease $sorted[0] $sorted[0]) $false 'A release is not 
 # --- Platforms.
 Assert-Equal @(Get-PublishRids '') @('win-x64') 'Default platforms'
 Assert-Equal @(Get-PublishRids 'win-x64, linux-x64 win-x64') @('win-x64', 'linux-x64') 'Platform list'
+Assert-Equal @(Get-PublishRids 'linux-arm64,osx-arm64') @('linux-arm64', 'osx-arm64') 'ARM platforms'
 Assert-Refused { Get-PublishRids 'win-x64,linux' } 'unknown platform' 'An unknown platform'
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ('sdk-release-' + [guid]::NewGuid().ToString('N'))
@@ -212,7 +213,8 @@ try {
     Write-Package $null 'linux-x64' | Out-Null
     Assert-Refused { Write-Manifest 'win-x64,linux-x64' } 'no sdk.json' 'A package without sdk.json'
     Write-Manifest 'win-x64'
-    Assert-Refused { Write-Manifest 'win-x64,osx-arm64' } 'unknown platform' 'A missing package'
+    Assert-Refused { Write-Manifest 'win-x64,osx-x64' } 'unknown platform' 'A platform without an SDK'
+    Assert-Refused { Write-Manifest 'win-x64,osx-arm64' } 'missing' 'A missing package'
 
     # --- Publishing.
     $setup = 'WiiCompiled-Setup.exe', 'WiiCompiled-Setup-x86_64.AppImage'

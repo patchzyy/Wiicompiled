@@ -16,8 +16,8 @@ int main() {
         std::cerr << "guest address space did not become active\n";
         return 1;
     }
-    if (GuestFlat::RequiresCheckedAccess() !=
-        (static_cast<size_t>(getpagesize()) > GuestFlat::kGuestPageSize)) {
+    if (!GuestFlat::RequiresCheckedAccess() &&
+        static_cast<size_t>(getpagesize()) > GuestFlat::kGuestPageSize) {
         std::cerr << "guest access mode does not reflect the host page size\n";
         return 1;
     }

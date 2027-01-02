@@ -32,13 +32,15 @@ internal sealed class ObjectSection(string name, int alignment)
 /// <param name="Global">Whether other object files can use it.</param>
 internal sealed record ObjectSymbol(string Name, int Offset, int Size, bool Global = true);
 
-/// <summary>An x86-64 object file with nothing but data in it. The same input always gives the same bytes.</summary>
+/// <summary>An object file with nothing but data in it. The same input always gives the same bytes.</summary>
 internal static class ObjectFile
 {
     public static byte[] Build(ObjectTarget target, IReadOnlyList<ObjectSection> sections) => target switch
     {
         ObjectTarget.Windows => Coff.Build(sections),
-        ObjectTarget.Linux => Elf.Build(sections),
+        ObjectTarget.Linux => Elf.Build(sections, Elf.X64),
+        ObjectTarget.LinuxArm64 => Elf.Build(sections, Elf.Arm64),
+        ObjectTarget.MacOSArm64 => MachO.Build(sections),
         _ => throw new ArgumentOutOfRangeException(nameof(target))
     };
 

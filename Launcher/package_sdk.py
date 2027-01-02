@@ -1,4 +1,4 @@
-"""Assemble one SDK from the two native builds. Nothing in this module ships to players."""
+"""Assemble one SDK from the native builds of its processor levels. Nothing in this module ships to players."""
 
 import argparse
 import hashlib
@@ -15,14 +15,20 @@ import time
 import zipfile
 
 from sdk_link import stage_link
+from sdk_macos import stage_macos_link
 
 
 LAUNCHER = Path(__file__).resolve().parent
 REPO = LAUNCHER.parent
 WINDOWS = os.name == "nt"
-RID = "win-x64" if WINDOWS else "linux-x64"
+MACOS = platform.system() == "Darwin"
+ARM = platform.machine().lower() in ("arm64", "aarch64")
+RIDS = ("win-x64", "linux-x64", "linux-arm64", "osx-arm64")
+RID = ("win" if WINDOWS else "osx" if MACOS else "linux") + ("-arm64" if ARM else "-x64")
 EXE = ".exe" if WINDOWS else ""
-CPUS = ["v3", "v2"]
+# the best one first. the tools are built for the last one, so they run everywhere
+CPUS = ["arm64"] if ARM else ["v3", "v2"]
+LINKER = "ld64.lld" if MACOS else "ld.lld"
 
 
 def digest(path):
@@ -47,8 +53,10 @@ def maintainer_tool(build, name):
 
 def stage_tools(args, stage):
     tools = stage / "tools"
-    copy(args.llvm / ("ld.lld" + EXE), tools / ("ld.lld" + EXE))
-    copy(args.build / "v2" / "fastgen" / ("fastgen" + EXE), tools / ("fastgen" + EXE))
+    copy(args.llvm / (LINKER + EXE), tools / (LINKER + EXE))
+    if MACOS:
+        copy(args.llvm / "libLLVM.dylib", tools / "libLLVM.dylib")
+    copy(args.build / CPUS[-1] / "fastgen" / ("fastgen" + EXE), tools / ("fastgen" + EXE))
     if WINDOWS:
         for name in ("libLLVM-22.dll", "libc++.dll", "libunwind.dll", "libwinpthread-1.dll"):
             copy(args.llvm / name, tools / name)
@@ -72,7 +80,7 @@ def stage_tools(args, stage):
     resolver = maintainer_tool(args.build, "WiiCompiled.Setup.Common.Cli")
     nod = subprocess.check_output([*resolver, "--workspace", REPO], text=True).splitlines()[-1]
     copy(Path(nod), tools / ("nodtool" + EXE))
-    for name in ("translator", "wiicompiled-build", "fastgen", "ld.lld", "nodtool"):
+    for name in ("translator", "wiicompiled-build", "fastgen", LINKER, "nodtool"):
         (tools / (name + EXE)).chmod(0o755)
 
 
@@ -91,10 +99,11 @@ def stage_assets(args, stage):
             "Microsoft Visual C++ Runtime\nhttps://visualstudio.microsoft.com/license-terms/\n", encoding="utf-8")
     else:
         copy(LAUNCHER / "artifacts/downloads/LLVM-22.1.8-LICENSE.TXT", licenses / "LLVM-LICENSE.txt")
-        for package in ("libc6-dev", "gcc-13-base"):
-            copy(Path("/usr/share/doc") / package / "copyright", licenses / (package + "-copyright.txt"))
-        for name in ("GPL-2", "GPL-3", "LGPL-2.1"):
-            copy(Path("/usr/share/common-licenses") / name, licenses / (name + ".txt"))
+        if not MACOS:
+            for package in ("libc6-dev", "gcc-13-base"):
+                copy(Path("/usr/share/doc") / package / "copyright", licenses / (package + "-copyright.txt"))
+            for name in ("GPL-2", "GPL-3", "LGPL-2.1"):
+                copy(Path("/usr/share/common-licenses") / name, licenses / (name + ".txt"))
         copy(assets / "certs/cacert.pem", common / "cacert.pem")
 
     dsp = assets / "dsp/dsp_coef.bin"
@@ -115,7 +124,6 @@ def stage_profile(args, stage, cpu, games):
     build = args.build / cpu
     destination = stage / "lib" / cpu
     destination.mkdir(parents=True)
-    stage_link(build, destination, WINDOWS)
     copy(build / "fastgen/support/helpers.txt", destination / "helpers.txt")
     archives = set()
     for line in (build / "sdk-games.txt").read_text(encoding="utf-8").splitlines():
@@ -124,6 +132,10 @@ def stage_profile(args, stage, cpu, games):
         copy(Path(path), destination / "games" / game / "libmkw_runtime.a")
     if archives != {game for game, info in games.items() if info["code"]}:
         raise ValueError(f"{cpu} game archives disagree with the game folders: {archives}")
+    if MACOS:
+        stage_macos_link(build, destination, args.llvm, "/usr/bin/clang")
+    else:
+        stage_link(build, destination, WINDOWS)
 
     if WINDOWS:
         assets = stage / "assets" / cpu
@@ -234,8 +246,8 @@ def main():
     parser.add_argument("--dependencies", type=Path, required=WINDOWS)
     parser.add_argument("--version", default="")
     args = parser.parse_args()
-    if platform.system() not in ("Linux", "Windows") or platform.machine().lower() not in ("x86_64", "amd64"):
-        parser.error("requires x86-64 Windows or Linux")
+    if RID not in RIDS:
+        parser.error(f"there is no {RID} SDK, only {', '.join(RIDS)}")
     stage = args.stage.absolute()
     if stage.exists() and (stage.is_symlink() or not (stage / "sdk.json").is_file()):
         parser.error(f"refusing to replace an unrelated directory: {stage}")

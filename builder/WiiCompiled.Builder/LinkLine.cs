@@ -13,6 +13,7 @@ internal static class LinkLine
     public const string FileName = "link.json";
     private const int KnownSchema = 1;
     private const string Objects = "{objects}", Runtime = "{game-runtime}", Output = "{out}";
+    private const string ForceLoad = "-force_load";
 
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -35,10 +36,15 @@ internal static class LinkLine
         // the order decides the layout of the program, so it can't depend on the file system
         var objects = files.Objects.OrderBy(path => Path.GetFileName(path), StringComparer.Ordinal).Select(Portable).ToArray();
         string[] runtime = files.Runtime == null ? [] : [Portable(files.Runtime)];
-        foreach (var argument in arguments)
+        for (var index = 0; index < arguments.Count; index++)
+        {
+            var argument = arguments[index];
+            // macos has this option per archive, so it goes together with the file
+            if (argument == ForceLoad && runtime.Length == 0 && arguments.ElementAtOrDefault(index + 1) == Runtime) continue;
             if (argument == Objects) foreach (var file in objects) yield return file;
             else if (argument == Runtime) foreach (var file in runtime) yield return file;
             else yield return Fill(argument, files);
+        }
     }
 
     private static string Fill(string argument, LinkFiles files)

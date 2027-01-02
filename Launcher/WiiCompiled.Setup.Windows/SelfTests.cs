@@ -1122,29 +1122,29 @@ internal static partial class SelfTests
                 throw new Exception($"{what}: expected [{expected}], got [{string.Join(", ", actual)}].");
         }
 
-        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V2, nehalem, false), "",
+        Expect(HostCpuRequirement.FindMissingFeatures(CpuLevel.V2, nehalem, false), "",
             "A v2 processor was rejected for the v2 build");
-        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V3, nehalem, false),
+        Expect(HostCpuRequirement.FindMissingFeatures(CpuLevel.V3, nehalem, false),
             "FMA, MOVBE, OSXSAVE, AVX, F16C, BMI1, AVX2, BMI2, LZCNT", "A v2 processor for the v3 build");
-        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V3, haswell, true), "",
+        Expect(HostCpuRequirement.FindMissingFeatures(CpuLevel.V3, haswell, true), "",
             "A v3 processor was rejected");
-        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V2, haswell, false), "",
+        Expect(HostCpuRequirement.FindMissingFeatures(CpuLevel.V2, haswell, false), "",
             "A v3 processor was rejected for the v2 build");
-        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V3, haswell, false),
+        Expect(HostCpuRequirement.FindMissingFeatures(CpuLevel.V3, haswell, false),
             "operating system support for AVX register state (XCR0 YMM bits)", "Disabled AVX state");
-        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V3, Cpu(6, v3Leaf1, v3Leaf7, 1u | (1u << 5)), true),
+        Expect(HostCpuRequirement.FindMissingFeatures(CpuLevel.V3, Cpu(6, v3Leaf1, v3Leaf7, 1u | (1u << 5)), true),
             "BMI1, AVX2, BMI2", "Unavailable leaf 7");
-        Expect(HostCpuRequirement.FindMissingFeatures(X86CpuProfile.V2, Cpu(11, v2Leaf1, 0, 0), false),
+        Expect(HostCpuRequirement.FindMissingFeatures(CpuLevel.V2, Cpu(11, v2Leaf1, 0, 0), false),
             "LAHF-SAHF", "Missing LAHF/SAHF");
 
-        if (HostCpuRequirement.SelectBuildProfile(nehalem, false) != X86CpuProfile.V2)
+        if (HostCpuRequirement.SelectBuildProfile(nehalem, false) != CpuLevel.V2)
             throw new Exception("A v2 processor was not given the v2 build.");
-        if (HostCpuRequirement.SelectBuildProfile(haswell, true) != X86CpuProfile.V3)
+        if (HostCpuRequirement.SelectBuildProfile(haswell, true) != CpuLevel.V3)
             throw new Exception("A v3 processor was not given the v3 build.");
-        if (HostCpuRequirement.SelectBuildProfile(haswell, false) != X86CpuProfile.V2)
+        if (HostCpuRequirement.SelectBuildProfile(haswell, false) != CpuLevel.V2)
             throw new Exception("A v3 processor without AVX state was given the v3 build.");
 
-        var message = HostCpuRequirement.Describe(X86CpuProfile.V3, ["AVX2"]);
+        var message = HostCpuRequirement.Describe(CpuLevel.V3, ["AVX2"]);
         if (!message.Contains("x86-64-v3") || !message.Contains("Missing on this machine: AVX2"))
             throw new Exception("The unsupported-processor message lost its detail.");
     }

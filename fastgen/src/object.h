@@ -1,5 +1,6 @@
 #pragma once
 #include "ir.h"
+#include <bit>
 #include <limits>
 #include <stdexcept>
 
@@ -47,16 +48,30 @@ inline Bytes object_constants() {
     return ro;
 }
 
-// relocation numbers match amd64 coff. addends are stored in the section bytes.
-enum : u16 { ADDR64 = 1, ADDR32NB = 3, REL32 = 4 };
+// the first numbers match amd64 coff, their addends are stored in the section bytes.
+// the arm64 ones are for a whole instruction: bl or b, adrp, and the add behind an adrp
+enum : u16 { ADDR64 = 1, ADDR32NB = 3, REL32 = 4, BRANCH26 = 32, PAGE21, PAGEOFF12 };
 struct Reloc {
     u32 off;
     u32 sym;
     u16 type;
+    u32 addend = 0; // arm64 only, from the start of the symbol or section
 };
 
 struct GuardRegion {
     u32 begin, end, mask, offset;
+};
+
+// the frame of an arm64 function. the saved registers are right below the frame record: the first of a pair has the
+// higher address, x19 and up come first and d8 and up follow. functions without calls may have no record
+struct ArmFrame {
+    u32 begin, end;
+    u32 prologue;       // bytes until the frame is complete
+    bool linked;        // x29 and x30 are saved and x29 points at them
+    u8 gprs = 0;        // pairs: bit 0 = x19 and x20 .. bit 4 = x27 and x28
+    u8 fprs = 0;        // pairs: bit 0 = d8 and d9 .. bit 3 = d14 and d15
+    u32 size = 0;       // everything below the caller's stack, a multiple of 16
+    std::vector<GuardRegion> guards{}; // from begin, the offsets are from the stack pointer of the body
 };
 
 struct Obj {
@@ -66,6 +81,7 @@ struct Obj {
     std::unordered_map<std::string, u32> ix;
     std::vector<std::pair<u32, u32>> defs; // symbol, text offset
     std::vector<std::pair<u32, u32>> epilogues; // first stack adjustment, ret
+    std::vector<ArmFrame> frames;               // in place of pdata, xdata and epilogues on arm64
 
     u32 sym(const std::string &s) {
         const auto [it, inserted] = ix.try_emplace(s, object_offset(names.size()));
@@ -84,6 +100,31 @@ struct Obj {
             at[id] = off;
         }
         return at;
+    }
+
+    bool guarded() const {
+        return !rx.empty() ||
+               std::any_of(frames.begin(), frames.end(), [](const ArmFrame &f) { return !f.guards.empty(); });
+    }
+
+    // checks an arm64 frame and returns what its unwind handler reads, nothing without guards
+    Bytes guards(size_t index) const {
+        const ArmFrame &f = frames.at(index);
+        const u32 saved = 16 * (u32(f.linked) + u32(std::popcount(f.gprs)) + u32(std::popcount(f.fprs)));
+        if (f.begin >= f.end || f.end > text.size() || f.prologue > f.end - f.begin || f.size % 16 || f.size < saved ||
+            f.gprs >= 1 << 5 || f.fprs >= 1 << 4 || (index && f.begin < frames[index - 1].end))
+            throw std::runtime_error("invalid arm64 frame");
+        Bytes out;
+        if (f.guards.empty())
+            return out;
+        append_value(out, object_offset(f.guards.size()));
+        for (const auto &guard : f.guards) {
+            if (!f.linked || guard.begin >= guard.end || guard.end > f.end - f.begin || guard.begin < f.prologue)
+                throw std::runtime_error("invalid FPR guard range");
+            for (u32 value : {guard.begin, guard.end, guard.mask, guard.offset})
+                append_value(out, value);
+        }
+        return out;
     }
 
     // reverse prologue order, including the extra slots of large stack allocations.
@@ -125,3 +166,4 @@ struct Obj {
 
 std::vector<u8> write_coff(Obj &o);
 std::vector<u8> write_elf(Obj &o);
+std::vector<u8> write_macho(Obj &o);

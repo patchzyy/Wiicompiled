@@ -1,11 +1,14 @@
 #pragma once
 #include "manifest.h"
 #include "target.h"
-#include <cpuid.h>
 #include <thread>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 namespace driver {
 inline bool host_v3() {
+#if defined(__x86_64__)
     unsigned a, b, c, d;
     constexpr unsigned features = bit_AVX | bit_OSXSAVE | bit_F16C | bit_FMA | bit_MOVBE;
     if (!__get_cpuid(1, &a, &b, &c, &d) || (c & features) != features)
@@ -16,6 +19,9 @@ inline bool host_v3() {
         return false;
     constexpr unsigned extended = bit_AVX2 | bit_BMI | bit_BMI2;
     return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & extended) == extended;
+#else
+    return false;
+#endif
 }
 
 struct Options {
@@ -26,7 +32,7 @@ struct Options {
 
 constexpr char usage[] =
     "fastgen --shards <generated/build_shards> --dsp <dsp_programs.cpp> --natives <guest_symbols_translated.inc> "
-    "--helpers <helpers.txt> --out <empty folder> [--target windows|linux] [--cpu v2|v3] [--threads n] "
+    "--helpers <helpers.txt> --out <empty folder> [--target windows|linux|macos] [--cpu v2|v3|arm64] [--threads n] "
     "[--profile base|mod] [--manifest <fastgen.tsv>] [--disabled-natives <disabled_natives.txt>]";
 
 template <class Char> Options parse(int argc, Char **argv) {
@@ -35,6 +41,16 @@ template <class Char> Options parse(int argc, Char **argv) {
     g_windows = true;
 #else
     g_windows = false;
+#endif
+#ifdef __APPLE__
+    g_macos = true;
+#else
+    g_macos = false;
+#endif
+#ifdef __aarch64__
+    g_arm64 = true;
+#else
+    g_arm64 = false;
 #endif
     g_v3 = host_v3();
     std::set<std::string> seen;
@@ -68,16 +84,20 @@ template <class Char> Options parse(int argc, Char **argv) {
                 throw std::runtime_error("expected a positive thread count");
         } else if (key == "--profile" && (text == "base" || text == "mod"))
             options.profile = text;
-        else if (key == "--target" && (text == "windows" || text == "linux"))
+        else if (key == "--target" && (text == "windows" || text == "linux" || text == "macos")) {
             g_windows = text == "windows";
-        else if (key == "--cpu" && (text == "v2" || text == "v3"))
+            g_macos = text == "macos";
+        } else if (key == "--cpu" && (text == "v2" || text == "v3" || text == "arm64")) {
             g_v3 = text == "v3";
-        else
+            g_arm64 = text == "arm64";
+        } else
             throw std::runtime_error("invalid option or value: " + key + " " + text);
     }
     if (options.shards.empty() || options.dsp.empty() || options.helpers.empty() || options.natives.empty() ||
         options.out.empty())
         throw std::runtime_error(usage);
+    if (g_arm64 ? g_windows : g_macos)
+        throw std::runtime_error("this processor is not supported on the target");
     if (options.manifest.empty())
         options.manifest = options.shards / "fastgen.tsv";
     if (options.disabled.empty())

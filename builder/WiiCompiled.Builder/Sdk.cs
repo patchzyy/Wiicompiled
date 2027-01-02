@@ -1,5 +1,5 @@
-using System.Runtime.InteropServices;
 using System.Text.Json;
+using WiiCompiled.Builder.Objects;
 using WiiCompiled.Setup.Common;
 
 namespace WiiCompiled.Builder;
@@ -21,29 +21,25 @@ public sealed class Sdk
 {
     public const string FileName = "sdk.json";
     private const int KnownSchema = 2;
-    private static readonly string[] Tools = ["translator", "fastgen", "ld.lld", "nodtool"];
 
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     public string Root { get; }
     public SdkDescription Info { get; }
+    public SdkPlatform Platform { get; }
 
-    private Sdk(string root, SdkDescription info) => (Root, Info) = (root, info);
-
-    public static string Rid => OperatingSystem.IsWindows() ? "win-x64" : "linux-x64";
+    private Sdk(string root, SdkDescription info, SdkPlatform platform) => (Root, Info, Platform) = (root, info, platform);
 
     /// <param name="root">null finds the sdk this program was started from.</param>
     public static Sdk Open(string? root)
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !OperatingSystem.IsWindows() && !OperatingSystem.IsLinux())
-            throw new BuildException(BuildError.Unsupported, "Games can only be built on 64-bit Windows and Linux PCs.");
-
+        var platform = SdkPlatform.Current;
         // the program is in the sdk's tools folder
         root = Disk.FullPath(root ?? Path.Combine(AppContext.BaseDirectory, ".."));
         var info = Read(Path.Combine(root, FileName));
-        if (info.Rid != Rid)
-            throw new BuildException(BuildError.SdkDamaged, $"This WiiCompiled SDK is for {info.Rid}, but this computer needs {Rid}.");
-        return new Sdk(root, info);
+        if (info.Rid != platform.Rid)
+            throw new BuildException(BuildError.SdkDamaged, $"This WiiCompiled SDK is for {info.Rid}, but this computer needs {platform.Rid}.");
+        return new Sdk(root, info, platform);
     }
 
     private static SdkDescription Read(string path)
@@ -83,18 +79,18 @@ public sealed class Sdk
     public string Tool(string name) => Require(Path.Combine("tools", OperatingSystem.IsWindows() ? name + ".exe" : name));
 
     /// <summary>the prebuilt parts for one processor level, relative to the sdk.</summary>
-    public static string LibraryName(X86CpuProfile cpu) => Path.Combine("lib", ShortName(cpu));
+    public static string LibraryName(CpuLevel cpu) => Path.Combine("lib", ShortName(cpu));
 
-    public static string ShortName(X86CpuProfile cpu) => cpu == X86CpuProfile.V3 ? "v3" : "v2";
+    public static string ShortName(CpuLevel cpu) => cpu.ToString().ToLowerInvariant();
 
-    public static string LongName(X86CpuProfile cpu) => "x86-64-" + ShortName(cpu);
+    public static string LongName(CpuLevel cpu) => cpu == CpuLevel.Arm64 ? ShortName(cpu) : "x86-64-" + ShortName(cpu);
 
     /// <param name="wanted">null takes the best one both the sdk and this computer have.</param>
-    public X86CpuProfile SelectCpu(X86CpuProfile? wanted, Func<X86CpuProfile> best)
+    public CpuLevel SelectCpu(CpuLevel? wanted, Func<CpuLevel> best)
     {
         // another level can be asked for to test it, this program itself already needs v2
         var cpu = wanted ?? best();
-        if (wanted == null && !Info.Cpus.Contains(ShortName(cpu))) cpu = X86CpuProfile.V2;
+        if (wanted == null && cpu == CpuLevel.V3 && !Info.Cpus.Contains(ShortName(cpu))) cpu = CpuLevel.V2;
         return Info.Cpus.Contains(ShortName(cpu)) ? cpu
             : throw new BuildException(BuildError.Unsupported, $"This WiiCompiled SDK has no {LongName(cpu)} files.");
     }
@@ -104,7 +100,8 @@ public sealed class Sdk
     /// <summary>makes sure that every file arrived whole and that the tools can run here.</summary>
     internal async Task CheckAsync(RunTool run, CancellationToken ct)
     {
-        foreach (var name in Tools) Tool(name);
+        string[] tools = ["translator", "fastgen", Platform.Linker, "nodtool"];
+        foreach (var name in tools) Tool(name);
         await Parallel.ForEachAsync(Info.Files, ct, (entry, _) =>
         {
             if (!string.Equals(Disk.Hash(Require(entry.Key)), entry.Value, StringComparison.OrdinalIgnoreCase))
@@ -113,7 +110,9 @@ public sealed class Sdk
         }).ConfigureAwait(false);
 
         // the output doesn't matter. a tool that can't start here throws.
-        foreach (var name in Tools)
-            if ((await run(new ToolCall(name, Tool(name), ["--help"], Root), ct).ConfigureAwait(false)).OutOfMemory) throw ToolRunner.OutOfMemory();
+        foreach (var name in tools)
+            if ((await run(new ToolCall(name, Tool(name), ["--help"], Root), ct).ConfigureAwait(false)).OutOfMemory)
+                // macos stops a program with a broken signature the same way
+                throw Platform.Objects == ObjectTarget.MacOSArm64 ? Damaged($"{name} can't start") : ToolRunner.OutOfMemory();
     }
 }

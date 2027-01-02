@@ -7,6 +7,11 @@ on:
         description: Candidate version, empty for the selected tag or pinned development version
         required: false
         type: string
+      platforms:
+        description: Platforms to publish. linux-arm64 and osx-arm64 are only published when they are added here
+        required: false
+        type: string
+        default: win-x64,linux-x64
 
 permissions:
   contents: read
@@ -17,6 +22,7 @@ jobs:
     outputs:
       version: ${{ steps.plan.outputs.version }}
       installers: ${{ steps.plan.outputs.installers }}
+      platforms: ${{ steps.plan.outputs.platforms }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -29,11 +35,13 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ inputs.version }}
+          PLATFORMS: ${{ inputs.platforms }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           . ./Launcher/ReleaseRules.ps1
           $plan = Get-CandidatePlan $env:VERSION $env:GITHUB_REF $env:GITHUB_SHA (Get-PinnedVersion)
+          "platforms=$(@(Get-PublishRids $env:PLATFORMS) -join ',')" >> $env:GITHUB_OUTPUT
           "version=$($plan.Version)" >> $env:GITHUB_OUTPUT
           "installers=$(($plan.Kind -ne 'nightly').ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 
@@ -43,6 +51,7 @@ jobs:
     with:
       version: ${{ needs.plan.outputs.version }}
       installers: ${{ needs.plan.outputs.installers == 'true' }}
+      macos: ${{ contains(needs.plan.outputs.platforms, 'osx-arm64') }}
 
   candidate:
     needs: [plan, sdk]
@@ -62,13 +71,14 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           EXPECTED_VERSION: ${{ needs.plan.outputs.version }}
+          PLATFORMS: ${{ needs.plan.outputs.platforms }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           . ./Launcher/ReleaseRules.ps1
           $plan = Get-CandidatePlan $env:VERSION $env:GITHUB_REF $env:GITHUB_SHA (Get-PinnedVersion)
           if ($plan.Version -cne $env:EXPECTED_VERSION) { throw 'The candidate version changed during the build.' }
-          ./Launcher/Write-SdkManifest.ps1 -PackageRoot candidate -Version $plan.Version -Commit $env:GITHUB_SHA -Rids 'win-x64,linux-x64'
+          ./Launcher/Write-SdkManifest.ps1 -PackageRoot candidate -Version $plan.Version -Commit $env:GITHUB_SHA -Rids $env:PLATFORMS
           Get-ChildItem candidate -File | Get-FileHash -Algorithm SHA256 | Format-Table -AutoSize
       - uses: actions/upload-artifact@v7
         with:

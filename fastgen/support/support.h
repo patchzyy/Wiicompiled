@@ -1,10 +1,10 @@
 // what every helper file needs
 #pragma once
+#include "abi.h"
 #include "guest_abi/guest_abi.h"
 #include "guest_abi/guest_jump.h"
 #include <cstdio>
 #include <cstddef>
-#define FG extern "C" __attribute__((sysv_abi))
 
 static bool fgc_landing(uint8_t *f, CpuContext *c, uint32_t owner) {
     return reinterpret_cast<GuestJumpFrame *>(f)->TakeLanding(c, owner);
@@ -42,11 +42,14 @@ template <unsigned W, unsigned T, typename S> static inline void FgPsqSt(uint32_
         PpcStoreSinglePsqQuantizedFastInline<typename FgQ<T>::type>(a, v, s);
 }
 // a resolved range that can run through the alias behind the address space, so the address is not tested again
+static inline uint8_t *FgHost(uint32_t a) {
+    return GuestFlat::RequiresCheckedAccess() ? nullptr : MKW_FLAT_GUEST_BASE + a;
+}
 template <unsigned W> static inline double FgPsqLResolved(uint32_t gqr, uint32_t a) {
-    return PPC_PsqLResolvedStateFallback<W>(gqr, MKW_FLAT_GUEST_BASE + a, 0, a);
+    return PPC_PsqLResolvedStateFallback<W>(gqr, FgHost(a), 0, a);
 }
 template <unsigned W> static inline void FgPsqStResolved(uint32_t gqr, uint32_t a, double v) {
-    PPC_PsqStResolvedStateFallback<W>(gqr, MKW_FLAT_GUEST_BASE + a, 0, a, v);
+    PPC_PsqStResolvedStateFallback<W>(gqr, FgHost(a), 0, a, v);
 }
 static float FgPs1Value(double v) {
     PpcExtendedPs1 p(v);

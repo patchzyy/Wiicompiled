@@ -17,9 +17,17 @@ struct Region {
     uint32_t saved; // from the stack pointer of the function's body
 };
 
+// translated code keeps the context in x19, or 128 bytes below rbx. the registers are dwarf numbers
+#ifdef __aarch64__
+[[maybe_unused]] constexpr int contextRegister = 19;
+constexpr uint64_t contextBias = 0;
+#else
+[[maybe_unused]] constexpr int contextRegister = 3;
+constexpr uint64_t contextBias = 128;
+#endif
+
 void restore(const void *data, uint64_t returnOffset, const void *stack, uint64_t pinned) {
-    // translated code keeps the context 128 bytes below rbx
-    auto *cpu = reinterpret_cast<CpuContext *>(pinned - 128);
+    auto *cpu = reinterpret_cast<CpuContext *>(pinned - contextBias);
     const auto *bytes = static_cast<const char *>(data);
     uint32_t count;
     std::memcpy(&count, bytes, sizeof count);
@@ -47,15 +55,15 @@ extern "C" EXCEPTION_DISPOSITION fg_unwind_seh(EXCEPTION_RECORD *record, void *s
     return ExceptionContinueSearch;
 }
 #else
-extern "C" _Unwind_Reason_Code fg_unwind_dwarf(int version, _Unwind_Action actions, _Unwind_Exception_Class,
+extern "C" _Unwind_Reason_Code fg_unwind_dwarf(int version, _Unwind_Action actions, uint64_t,
                                                _Unwind_Exception *, _Unwind_Context *frame) {
-    constexpr int rbx = 3; // dwarf number
     if (version != 1)
         return _URC_FATAL_PHASE1_ERROR;
     if (actions & _UA_CLEANUP_PHASE)
         restore(reinterpret_cast<const void *>(_Unwind_GetLanguageSpecificData(frame)),
                 _Unwind_GetIP(frame) - _Unwind_GetRegionStart(frame),
-                reinterpret_cast<const void *>(_Unwind_GetCFA(frame)), _Unwind_GetGR(frame, rbx));
+                // the cfa of the call that is being left, so the stack pointer of this function
+                reinterpret_cast<const void *>(_Unwind_GetCFA(frame)), _Unwind_GetGR(frame, contextRegister));
     return _URC_CONTINUE_UNWIND;
 }
 #endif

@@ -45,6 +45,17 @@ void options() {
     require(!g_v3 && !g_windows && args.profile == "mod" && args.threads == 3, "profile selection");
     args = parse_args({"--cpu", "v3", "--target", "windows"});
     require(g_v3 && g_windows && args.profile == "base", "target selection");
+    for (const char *target : {"macos", "linux"}) {
+        parse_args({"--cpu", "arm64", "--target", target});
+        require(g_arm64 && !g_windows && !g_v3 && g_macos == (sv(target) == "macos"), "arm64 target selection");
+    }
+    // in any order
+    rejects([&] { parse_args({"--cpu", "arm64", "--target", "windows"}); }, "not supported");
+    for (const char *cpu : {"v2", "v3"})
+        rejects([&] { parse_args({"--target", "macos", "--cpu", cpu}); }, "not supported");
+    parse_args({"--cpu", "v2", "--target", "linux"});
+    require(!g_arm64 && !g_macos, "x64 after another target");
+    rejects([&] { parse_args({"--target", "android"}); }, "invalid option");
     rejects([&] { parse_args({"--cpu", "v4"}); }, "invalid option");
     rejects([&] { parse_args({"--functions", "0:1"}); }, "invalid option");
     rejects([&] { parse_args({"--out", "duplicate"}); }, "duplicate");

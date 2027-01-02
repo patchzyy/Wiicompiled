@@ -2,7 +2,7 @@
 #pragma once
 #include "reader_values.h"
 #include "target.h"
-#include "x64_ops.h"
+#include "ops.h"
 #include <span>
 
 // a guest address. without a base disp is all of it
@@ -67,7 +67,7 @@ struct MemoryReader : Values {
             o.lab = int(u32(x.imm));
         }
         // a fixed address only needs a check when it is a device register
-        if (check && (a.base >= 0 || (u32(a.disp) & 0xfe000000u) == 0xcc000000u))
+        if (check && (a.base >= 0 || checkedMemory() || (u32(a.disp) & 0xfe000000u) == 0xcc000000u))
             o.fl |= F_CHK;
         return o;
     }
@@ -82,7 +82,7 @@ struct MemoryReader : Values {
     }
     void store(Place to, int sz, Val x) {
         if (!to.host) {
-            store(to.at, sz, x, false);
+            store(to.at, sz, x, checkedMemory());
             return;
         }
         Op &o = store(Addr{}, sz, x, false);
@@ -146,7 +146,8 @@ struct MemoryReader : Values {
         const bool read = take("FlatRead"), write = !read && take("FlatWrite");
         if (!read && !write)
             bail("helper" + quote(n->s));
-        const bool checked = write && !take("Ram") && !take("AfterRead");
+        const bool ram = write && take("Ram"), afterRead = write && take("AfterRead");
+        const bool checked = write && !ram && (!afterRead || checkedMemory());
         i64 more = 0;
         const bool near = name.ends_with('D');
         arguments(n, read ? 1 : 2, near);

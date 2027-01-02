@@ -1,4 +1,5 @@
 #pragma once
+#include "a64_asm.h"
 #include "object.h"
 #include "table_reader.h"
 #include "target.h"
@@ -14,9 +15,12 @@ private:
     static constexpr u32 Pc = 72, Control = 74, Exceptions = 76, Iram = 78, Irq = 29532, Image = 29544;
     static constexpr u32 Words = 4096, Block = 64;
     static constexpr auto Entry = "_ZN6WiiDsp11RunCompiledERNS_4CoreEj";
+    // arm64: three registers that survive calls, and the frame with the 32 byte WriteBack at its bottom
+    enum { ArmCore = 19, ArmBudget, ArmExecuted, ArmScratch = 9, ArmFrameSize = 80 };
     using Program = std::array<u16, Words>;
     std::vector<u32> exits;
     std::vector<u32> programs;
+    u32 armPrologue = 0;
 
     u32 pos() const { return object_offset(O.text.size()); }
     void emit(std::initializer_list<u8> bytes) { O.text.insert(O.text.end(), bytes); }
@@ -30,6 +34,10 @@ private:
     }
 
     void fix(u32 at, u32 target) {
+        if (g_arm64) {
+            Arm(O).link(at, target);
+            return;
+        }
         const i64 delta = i64(target) - (at + 4);
         if (delta < INT32_MIN || delta > INT32_MAX)
             throw std::runtime_error("DSP branch out of range");
@@ -37,12 +45,70 @@ private:
         std::memcpy(O.text.data() + at, &displacement, 4);
     }
 
-    void exitIf(u8 condition) {
+    // jumps return what fix needs to set their target
+    u32 jump() {
+        if (g_arm64) {
+            Arm(O).op(0x14000000);
+            return pos() - 4;
+        }
+        emit({0xe9});
+        return hole();
+    }
+    u32 jumpIf(u8 condition) {
+        if (g_arm64) {
+            Arm(O).op(0x54000000 | (condition == C_E ? Arm::EQ : condition == C_NE ? Arm::NE : Arm::HS));
+            return pos() - 4;
+        }
         emit({0x0f, u8(0x80 | condition)});
-        exits.push_back(hole());
+        return hole();
+    }
+    void exit() { exits.push_back(jump()); }
+    void exitIf(u8 condition) { exits.push_back(jumpIf(condition)); }
+
+    void exitUnless(u32 offset, u16 value) {
+        if (g_arm64) {
+            Arm a(O);
+            a.ldr(ArmScratch, ArmCore, offset, 2);
+            a.cmpi(ArmScratch, value);
+        } else if (offset == Pc) {
+            emit({0x66, 0x81, 0x7b, Pc});
+            word(value);
+        } else {
+            emit({0x66, 0x81, 0xbb});
+            dword(offset);
+            word(value);
+        }
+        exitIf(C_NE);
+    }
+    // leaves when the byte has any of these bits
+    void exitWhen(u32 offset, u8 bits = 0xff) {
+        if (g_arm64) {
+            Arm a(O);
+            a.ldr(ArmScratch, ArmCore, offset, 1);
+            a.tsti(ArmScratch, bits);
+        } else if (bits != 0xff)
+            emit({0xf6, 0x43, u8(offset), bits});
+        else if (offset < 128)
+            emit({0x80, 0x7b, u8(offset), 0});
+        else {
+            emit({0x80, 0xbb});
+            dword(offset);
+            emit({0});
+        }
+        exitIf(C_NE);
     }
 
     void operation(const std::string &table, u32 index, bool writeBack = false) {
+        if (g_arm64) {
+            Arm a(O);
+            a.mov(0, ArmCore, 1);
+            if (writeBack)
+                a.movSp(1, Arm::SP);
+            a.address(ArmScratch, O.sym(table), index * 8);
+            a.ldr(ArmScratch, ArmScratch, 0, 8);
+            a.blr(ArmScratch);
+            return;
+        }
         // core in rcx/rdi, WriteBack in the local area above win64 shadow space.
         emit({0x48, 0x89, u8(g_windows ? 0xd9 : 0xdf)});
         if (writeBack)
@@ -64,10 +130,40 @@ private:
         operation("dsp_mains", main, true);
     }
 
+    u32 enterArm() {
+        Arm a(O);
+        a.align();
+        const u32 begin = pos();
+        a.addi(Arm::SP, Arm::SP, -ArmFrameSize, 1);
+        a.pair(false, false, 29, Arm::LR, Arm::SP, 64);
+        a.addi(29, Arm::SP, 64, 1);
+        a.pair(false, false, 20, 19, Arm::SP, 48);
+        a.pair(false, false, 22, 21, Arm::SP, 32);
+        armPrologue = pos() - begin;
+        a.mov(ArmCore, 0, 1);
+        a.mov(ArmBudget, 1);
+        return begin;
+    }
+
+    void leaveArm(u32 begin) {
+        Arm a(O);
+        a.pair(true, false, 22, 21, Arm::SP, 32);
+        a.pair(true, false, 20, 19, Arm::SP, 48);
+        a.pair(true, false, 29, Arm::LR, Arm::SP, 64);
+        a.addi(Arm::SP, Arm::SP, ArmFrameSize, 1);
+        a.ret();
+        ArmFrame frame{begin, pos(), armPrologue, true};
+        frame.gprs = 3;
+        frame.size = ArmFrameSize;
+        O.frames.push_back(frame);
+    }
+
     u32 enter() {
+        exits.clear();
+        if (g_arm64)
+            return enterArm();
         align_bytes(O.text, 16, 0xcc);
         const u32 begin = pos();
-        exits.clear();
         // rbx = core, r12d = budget, r13d = executed. all three survive host calls.
         emit({0x53, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xec, 0x40});
         emit({0x48, 0x89, u8(g_windows ? 0xcb : 0xfb)});
@@ -78,6 +174,10 @@ private:
     void leave(u32 begin) {
         for (const auto exit : exits)
             fix(exit, pos());
+        if (g_arm64) {
+            leaveArm(begin);
+            return;
+        }
         const u32 epilogue = pos();
         emit({0x48, 0x83, 0xc4, 0x40, 0x41, 0x5d, 0x41, 0x5c, 0x5b});
         O.epilogues.emplace_back(epilogue, pos());
@@ -85,56 +185,73 @@ private:
         O.unwind(begin, pos(), {{9, 0x72}, {5, 0xd0}, {3, 0xc0}, {1, 0x30}}, 9);
     }
 
+    // executed = 0, and the instruction at the counter unless that is outside
+    void start(u32 &outside, u32 &table) {
+        if (g_arm64) {
+            Arm a(O);
+            a.movi(ArmExecuted, 0);
+            a.ldr(ArmScratch, ArmCore, Pc, 2);
+            a.cmpi(ArmScratch, Words);
+            outside = jumpIf(C_AE);
+            table = pos();
+            a.adr(10);
+            a.accessIndexed(true, false, ArmScratch, 10, ArmScratch, 4, Arm::UXTW, true);
+            a.arith(Arm::SUB, 10, 10, ArmScratch, 1);
+            a.br(10);
+            return;
+        }
+        emit({0x45, 0x31, 0xed, 0x0f, 0xb7, 0x43, Pc, 0x3d});
+        dword(Words);
+        outside = jumpIf(C_AE);
+        emit({0x48, 0x8d, 0x0d});
+        table = hole();
+        emit({0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0});
+    }
+
     void program(const Program &words) {
         const u32 begin = enter();
         programs.push_back(begin);
-        emit({0x45, 0x31, 0xed, 0x0f, 0xb7, 0x43, Pc, 0x3d});
-        dword(Words);
-        emit({0x0f, 0x80 | C_AE});
-        const u32 outside = hole();
-        emit({0x48, 0x8d, 0x0d});
-        const u32 table = hole();
-        emit({0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0});
+        u32 outside, table;
+        start(outside, table);
 
         std::array<u32, Words> entry{};
         for (u32 pc = 0; pc < Words; ++pc) {
             entry[pc] = pos();
-            emit({0x66, 0x81, 0xbb});
-            dword(Iram + 2 * pc);
-            word(words[pc]);
-            exitIf(C_NE);
+            exitUnless(Iram + 2 * pc, words[pc]);
             instruction(words[pc]);
-            emit({0x41, 0xff, 0xc5}); // ++executed
+            if (g_arm64)
+                Arm(O).addi(ArmExecuted, ArmExecuted, 1);
+            else
+                emit({0x41, 0xff, 0xc5}); // ++executed
             if ((pc + 1) % Block == 0) {
-                emit({0xe9});
-                exits.push_back(hole());
+                exit();
                 continue;
             }
-            emit({0x45, 0x39, 0xe5});
+            if (g_arm64)
+                Arm(O).cmp(ArmExecuted, ArmBudget);
+            else
+                emit({0x45, 0x39, 0xe5});
             exitIf(C_E);
-            emit({0x66, 0x81, 0x7b, Pc});
-            word(u16(pc + 1));
-            exitIf(C_NE);
-            emit({0x80, 0x7b, Exceptions, 0});
-            exitIf(C_NE);
-            emit({0x80, 0xbb});
-            dword(Irq);
-            emit({0});
-            exitIf(C_NE);
-            emit({0xf6, 0x43, Control, 4});
-            exitIf(C_NE);
+            exitUnless(Pc, u16(pc + 1));
+            exitWhen(Exceptions);
+            exitWhen(Irq);
+            exitWhen(Control, 4);
         }
         fix(outside, pos());
         for (const auto exit : exits)
             fix(exit, pos());
         exits.clear();
-        emit({0x44, 0x89, 0xe8}); // return executed
+        if (g_arm64)
+            Arm(O).mov(0, ArmExecuted);
+        else
+            emit({0x44, 0x89, 0xe8}); // return executed
         leave(begin);
         align_bytes(O.text, 4, 0xcc);
         const u32 base = pos();
         fix(table, base);
+        // the entries are before the table, arm64 subtracts
         for (const auto target : entry)
-            dword(target - base);
+            dword(g_arm64 ? base - target : target - base);
     }
 
     static void index(TableReader &r, u32 expected) {
@@ -191,16 +308,65 @@ private:
         program(words);
     }
 
+    void returnZero() {
+        if (g_arm64)
+            Arm(O).movi(0, 0);
+        else
+            emit({0x31, 0xc0});
+    }
+
+    void loadImage() {
+        if (g_arm64) {
+            Arm(O).ldr(ArmScratch, ArmCore, Image, 4);
+            return;
+        }
+        emit({0x8b, 0x83});
+        dword(Image);
+    }
+
+    u32 unlessImage(u32 id) {
+        if (g_arm64)
+            Arm(O).cmpi(ArmScratch, id);
+        else {
+            emit({0x3d});
+            dword(id);
+        }
+        return jumpIf(C_NE);
+    }
+
+    // leaves when the program executed something
+    void tryProgram(u32 target) {
+        u32 call;
+        if (g_arm64) {
+            Arm a(O);
+            a.mov(0, ArmCore, 1);
+            a.mov(1, ArmBudget);
+            call = pos();
+            a.op(0x94000000);
+            a.cmpi(0, 0);
+        } else {
+            emit({0x48, 0x89, u8(g_windows ? 0xd9 : 0xdf)});
+            emit({0x44, 0x89, u8(g_windows ? 0xe2 : 0xe6), 0xe8});
+            call = hole();
+            emit({0x85, 0xc0});
+        }
+        fix(call, target);
+        exitIf(C_NE);
+    }
+
     void dispatch(TableReader &r) {
         r.line("unsigned RunCompiled(Core& c, unsigned budget) {");
         r.line("    if (!budget) return 0;");
         r.line("    switch (c.imageId) {");
         const u32 begin = enter();
         O.defs.emplace_back(O.sym(Entry), begin);
-        emit({0x31, 0xc0, 0x45, 0x85, 0xe4}); // zero budget
+        returnZero();
+        if (g_arm64)
+            Arm(O).cmpi(ArmBudget, 0);
+        else
+            emit({0x45, 0x85, 0xe4});
         exitIf(C_E);
-        emit({0x8b, 0x83});
-        dword(Image);
+        loadImage();
         std::unordered_set<u32> images;
         std::vector<bool> used(programs.size(), false);
         while (r.take("    case ")) {
@@ -208,10 +374,7 @@ private:
             if (!images.insert(id).second)
                 r.fail("duplicate DSP image id");
             r.line(":");
-            emit({0x3d});
-            dword(id);
-            emit({0x0f, 0x85});
-            const u32 next = hole();
+            const u32 next = unlessImage(id);
             // hash collisions try each matching image until one actually executes.
             std::unordered_set<u32> candidates;
             while (r.take("        if (auto n = Program")) {
@@ -220,18 +383,12 @@ private:
                     r.fail("invalid DSP image candidate");
                 used[id] = true;
                 r.line("(c, budget)) return n;");
-                emit({0x48, 0x89, u8(g_windows ? 0xd9 : 0xdf)});
-                emit({0x44, 0x89, u8(g_windows ? 0xe2 : 0xe6), 0xe8});
-                const u32 call = hole();
-                fix(call, programs[id]);
-                emit({0x85, 0xc0});
-                exitIf(C_NE);
+                tryProgram(programs[id]);
             }
             if (candidates.empty())
                 r.fail("missing DSP image candidate");
             r.line("        return 0;");
-            emit({0xe9});
-            exits.push_back(hole());
+            exit();
             fix(next, pos());
         }
         if (std::find(used.begin(), used.end(), false) != used.end())
@@ -239,7 +396,7 @@ private:
         r.line("    default: return 0;");
         r.line("    }");
         r.line("}");
-        emit({0x31, 0xc0});
+        returnZero();
         leave(begin);
     }
 
@@ -251,7 +408,11 @@ public:
         if (r.starts("unsigned RunCompiled(Core&,")) {
             r.line("unsigned RunCompiled(Core&, unsigned) { return 0; }");
             O.defs.emplace_back(O.sym(Entry), pos());
-            emit({0x31, 0xc0, 0xc3});
+            returnZero();
+            if (g_arm64)
+                Arm(O).ret();
+            else
+                emit({0xc3});
         } else {
             r.line("namespace {");
             r.line("template<u16 op> [[gnu::noinline]] void RunOp(Core& c) { ExecuteFixed<op>(c); }");

@@ -38,11 +38,11 @@ AT(BulkTranslatedFunctionRecord, mustRemainDynamicallyDispatchable, 48);
 AT(BulkTranslatedFunctionRecord, body, 56);
 static_assert(sizeof(BulkTranslatedFunctionRecord) == 64);
 // and the address space its loads and stores are written for
+static_assert(MemoryInline::kWritableSubPageSize == 4096);
+#ifdef __x86_64__
 static_assert(GuestFlat::kFixedFlatGuestBase == 1ull << 44);
-#ifndef MKW_GUEST_FLAT_FIXED_PAGE_SIZE
-#error "fastgen checks pages of a fixed size"
-#endif
-static_assert(MemoryInline::kFlatMmioReadsTrap && MemoryInline::kWritableSubPageSize == 4096);
+static_assert(!GuestFlat::RequiresCheckedAccess());
+static_assert(MemoryInline::kFlatMmioReadsTrap);
 #ifdef _WIN32
 static_assert(GuestFlat::kFlatFoldsDisplacement);
 #else
@@ -51,6 +51,19 @@ static_assert(!GuestFlat::kFlatFoldsDisplacement);
 extern "C" void fg_enter(CpuContext *c, MkwTranslatedBodyEntry b) {
     b(c);
 }
+#else
+static_assert(GuestFlat::RequiresCheckedAccess());
+// fg_enter of wrappers_arm64.S sets this base and the two page tables
+#ifdef __APPLE__
+static_assert(GuestFlat::kFixedFlatGuestBase == 0x80ull << 32);
+#else
+static_assert(GuestFlat::kFixedFlatGuestBase == 0x10ull << 32);
+#endif
+static_assert(!GuestFlat::kFlatFoldsDisplacement);
+static_assert(MemoryInline::kPageShift == 20 && MemoryInline::kMaxFastScalarSize == 8);
+static_assert(sizeof(MemoryInline::g_fullReadablePageBias) == 4096 * 8 &&
+              sizeof(MemoryInline::g_fullWritablePageBias) == 4096 * 8);
+#endif
 #define S(x)                                                                                                           \
     PpcLoadedSingle {                                                                                                  \
         x                                                                                                              \
@@ -161,6 +174,30 @@ FG void fgc_m32(uint32_t a, uint32_t v) {
 FG void fgc_m64(uint32_t a, uint64_t v) {
     Memory::Write64(a, v);
 }
+#ifdef __aarch64__
+// reads that the page tables leave to the runtime
+FG uint32_t fgc_r8(uint32_t a) {
+    return Memory::Read8(a);
+}
+FG uint32_t fgc_r16(uint32_t a) {
+    return Memory::Read16(a);
+}
+FG uint32_t fgc_r32(uint32_t a) {
+    return Memory::Read32(a);
+}
+FG uint64_t fgc_r64(uint32_t a) {
+    return Memory::Read64(a);
+}
+// several registers in one go, each word is an access of its own
+FG void fgc_l(uint32_t a, uint32_t *words, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++)
+        words[i] = Memory::Read32(a + 4 * i);
+}
+FG void fgc_s(uint32_t a, const uint32_t *words, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++)
+        Memory::Write32(a + 4 * i, words[i]);
+}
+#endif
 FG double fgc_psql(uint32_t a) {
     return PpcLoadPairPsqFloatDInline<0>(a);
 }
@@ -171,7 +208,7 @@ FG void fgc_psqscp(uint32_t a, double v) {
     PpcStorePairPsqFloatStackFromScalarDInline<0>(a, v);
 }
 // the translated body of a function that calls setjmp, entered again after every jump that lands in it
-FG void fgc_jumprun(CpuContext *c, __attribute__((sysv_abi)) void (*body)(CpuContext *, GuestJumpFrame *)) {
+FG void fgc_jumprun(CpuContext *c, FG_CALL void (*body)(CpuContext *, GuestJumpFrame *)) {
     GuestJumpFrame frame;
     for (;;) {
         try {

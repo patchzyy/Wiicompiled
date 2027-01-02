@@ -13,7 +13,7 @@ internal sealed class Options
             --payload <file>           the Retro WFC payload for Retro Rewind
             --project <recomp.yml>     use this project instead of the automatic one
             --sdk <folder>             default: the sdk this program is in
-            --cpu auto|v3|v2           default: the best one for this computer
+            --cpu auto|v3|v2|arm64     default: the best one for this computer
             --threads <number>         default: all of them
             --work <new folder>        default: next to the output
             --keep-work                don't remove the work folder
@@ -77,11 +77,12 @@ internal sealed class Options
 
     private string Required(string name) => _values.GetValueOrDefault(name) ?? throw Usage($"{name} is missing.");
 
-    private X86CpuProfile? ReadCpu() => _values.GetValueOrDefault(Cpu) switch
+    private CpuLevel? ReadCpu() => _values.GetValueOrDefault(Cpu) switch
     {
         null or "auto" => null,
-        "v3" => X86CpuProfile.V3,
-        "v2" => X86CpuProfile.V2,
+        "v3" => CpuLevel.V3,
+        "v2" => CpuLevel.V2,
+        "arm64" => CpuLevel.Arm64,
         var other => throw Usage($"--cpu can't be '{other}'.")
     };
 

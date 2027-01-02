@@ -15,7 +15,7 @@ public sealed class CommandLineTests
             "--threads", "3", "--work", "w", "--keep-work", "--log", "l", "--progress", "json", "--cancel-on-stdin-close"]).Request();
         Assert.Equal(new BuildRequest("d", "o")
         {
-            Mod = "m", Payload = "p", Project = "r", Sdk = "s", Cpu = X86CpuProfile.V2, Threads = 3, Work = "w", KeepWork = true, Log = "l"
+            Mod = "m", Payload = "p", Project = "r", Sdk = "s", Cpu = CpuLevel.V2, Threads = 3, Work = "w", KeepWork = true, Log = "l"
         }, request);
     }
 

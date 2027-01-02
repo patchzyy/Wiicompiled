@@ -386,12 +386,15 @@ public sealed class GameBuilderTests : IDisposable
         Assert.Single(_tools.Translated);
     }
 
+    // every system has its own linker
+    private static bool Is(ToolCall call, string tool) => call.Name == (tool == "linker" ? SdkPlatform.Current.Linker : tool);
+
     [Theory]
     [InlineData("fastgen")]
-    [InlineData("ld.lld")]
+    [InlineData("linker")]
     public async Task Other_tools_without_memory_say_so(string tool)
     {
-        _tools.Instead = call => call.Name == tool ? new ToolResult(-1, [], OutOfMemory: true) : null;
+        _tools.Instead = call => Is(call, tool) ? new ToolResult(-1, [], OutOfMemory: true) : null;
         Assert.Contains("memory", (await Fails(BuildError.OutOfMemory)).Message);
     }
 
@@ -406,10 +409,10 @@ public sealed class GameBuilderTests : IDisposable
 
     [Theory]
     [InlineData("fastgen", BuildStep.Compile)]
-    [InlineData("ld.lld", BuildStep.Link)]
+    [InlineData("linker", BuildStep.Link)]
     public async Task A_failed_tool_names_its_step_and_keeps_the_log(string tool, BuildStep step)
     {
-        _tools.Instead = call => call.Name == tool ? new ToolResult(2, ["first", "the real problem"]) : null;
+        _tools.Instead = call => Is(call, tool) ? new ToolResult(2, ["first", "the real problem"]) : null;
         var error = await Fails(BuildError.BuildFailed);
         Assert.Equal(step, error.Step);
         Assert.Contains("the real problem", error.Message);
@@ -420,7 +423,7 @@ public sealed class GameBuilderTests : IDisposable
     [Fact]
     public async Task A_removed_program_is_not_a_finished_build()
     {
-        _tools.Instead = call => call.Name == "ld.lld" ? new ToolResult(0, []) : null;
+        _tools.Instead = call => call.Name == SdkPlatform.Current.Linker ? new ToolResult(0, []) : null;
         await Fails(BuildError.FilesBlocked);
     }
 
@@ -665,12 +668,12 @@ public sealed class GameBuilderTests : IDisposable
     [Theory]
     [InlineData("translate")]
     [InlineData("fastgen")]
-    [InlineData("ld.lld")]
+    [InlineData("linker")]
     public async Task A_game_is_not_finished_without_its_other_program(string tool)
     {
         _files.WriteProgram("player");
         _tools.Programs.Add("player");
-        _tools.Instead = call => call.Name == tool || call.Arguments[0] == tool ? new ToolResult(1, ["the real problem"]) : null;
+        _tools.Instead = call => Is(call, tool) || call.Arguments[0] == tool ? new ToolResult(1, ["the real problem"]) : null;
         var error = await Fails(BuildError.BuildFailed);
         Assert.Contains("player", error.Message);
         Assert.Contains("the real problem", error.Message);
@@ -863,7 +866,7 @@ public sealed class GameBuilderTests : IDisposable
 
         var built = (await Build(request)).Record.Fingerprint;
         Assert.Equal(built, await Fingerprint(request));
-        Assert.NotEqual(built, await Fingerprint(request with { Cpu = X86CpuProfile.V2 }));
+        Assert.NotEqual(built, await Fingerprint(request with { Cpu = CpuLevel.V2 }));
         Assert.NotEqual(built, await Fingerprint(request with { Mod = null }));
         Assert.NotEqual(built, await Fingerprint(request with { Project = _files.WriteProject() }));
         Assert.NotEqual(built, await Fingerprint(request with { Payload = _files.Write("payload.bin", "payload") }));
@@ -954,7 +957,7 @@ public sealed class GameBuilderTests : IDisposable
     public async Task Players_with_other_processors_can_share_a_room()
     {
         var v3 = (await Build()).Record;
-        var v2 = (await Build(_files.Request() with { Output = Path.Combine(_files.Root, "games", "v2"), Cpu = X86CpuProfile.V2 })).Record;
+        var v2 = (await Build(_files.Request() with { Output = Path.Combine(_files.Root, "games", "v2"), Cpu = CpuLevel.V2 })).Record;
         Assert.Equal(v3.Identity, v2.Identity);
         Assert.NotEqual(v3.Fingerprint, v2.Fingerprint);
         var mod = (await Build(_files.Request() with { Output = Path.Combine(_files.Root, "games", "mod"), Mod = _files.WritePack() })).Record;

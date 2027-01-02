@@ -4,7 +4,7 @@ using WiiCompiled.Setup.Common;
 namespace WiiCompiled.Builder;
 
 /// <summary>everything a build is made from, and the hashes that tell builds apart.</summary>
-internal sealed record BuildSources(Sdk Sdk, X86CpuProfile Cpu, GameDisc Disc, GameProject? Project, ModPack? Mod, string? Payload)
+internal sealed record BuildSources(Sdk Sdk, CpuLevel Cpu, GameDisc Disc, GameProject? Project, ModPack? Mod, string? Payload)
 {
     private SdkGame? Game => Sdk.Game(Disc.Id);
 
@@ -19,7 +19,7 @@ internal sealed record BuildSources(Sdk Sdk, X86CpuProfile Cpu, GameDisc Disc, G
     public string? FindData(string dol) =>
         Project != null ? null : Game?.Versions.Values.FirstOrDefault(version => version.Dol == dol)?.Data;
 
-    public static BuildSources Read(Sdk sdk, X86CpuProfile cpu, string disc, string? project, string? mod, string? payload, CancellationToken ct)
+    public static BuildSources Read(Sdk sdk, CpuLevel cpu, string disc, string? project, string? mod, string? payload, CancellationToken ct)
     {
         var game = GameDisc.Read(disc, ct);
         var pack = mod == null ? null : ModPack.Read(mod);

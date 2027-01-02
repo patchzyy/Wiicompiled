@@ -47,16 +47,25 @@ public sealed class GameObjectsTests : IDisposable
         "_ZN11GuestSymbolIXtl15GuestSymbolNameILy10EEtlA10_cLc65ELc73ELc83ELc116ELc111ELc112ELc68ELc77ELc65EEEEE7addressE")]
     [InlineData("A::b", ObjectTarget.Linux,
         "_ZN11GuestSymbolIXtl15GuestSymbolNameILm5EEtlA5_cLc65ELc58ELc58ELc98EEEEE7addressE")]
+    [InlineData("A::b", ObjectTarget.MacOSArm64,
+        "_ZN11GuestSymbolIXtl15GuestSymbolNameILm5EEtlA5_cLc65ELc58ELc58ELc98EEEEE7addressE")]
     public void Guest_symbols_have_the_names_clang_gives_them(string name, ObjectTarget target, string expected) =>
         Assert.Equal(expected, GuestSymbols.Mangle(name, target));
 
     [Theory]
     [InlineData(ObjectTarget.Windows)]
     [InlineData(ObjectTarget.Linux)]
+    [InlineData(ObjectTarget.LinuxArm64)]
+    [InlineData(ObjectTarget.MacOSArm64)]
     public void The_runtime_finds_every_symbol(ObjectTarget target)
     {
         var file = File.ReadAllBytes(Write(target, mod: true)[0]);
-        var symbols = target == ObjectTarget.Windows ? CoffSymbols(file) : ElfSymbols(file);
+        var symbols = target switch
+        {
+            ObjectTarget.Windows => CoffSymbols(file),
+            ObjectTarget.MacOSArm64 => MachOSymbols(file),
+            _ => ElfSymbols(file)
+        };
 
         Assert.Equal(symbols["kGameData"], symbols["kGame"]);
         foreach (var (name, path) in new[] { ("kGameData", GameData), ("kModData", ModData) })
@@ -72,8 +81,8 @@ public sealed class GameObjectsTests : IDisposable
             Assert.Equal(0, symbol.Value % 4);
             Assert.Equal(address, BinaryPrimitives.ReadUInt32LittleEndian(file.AsSpan(symbol.File)));
         }
-        Assert.Equal(target == ObjectTarget.Linux, symbols.ContainsKey("kProductIcon"));
-        if (target == ObjectTarget.Linux)
+        Assert.Equal(target != ObjectTarget.Windows, symbols.ContainsKey("kProductIcon"));
+        if (target != ObjectTarget.Windows)
             Assert.Equal("RetroRewind", Encoding.ASCII.GetString(file[symbols["kProductIcon"].File..symbols["kProductIconEnd"].File]));
     }
 
@@ -129,8 +138,16 @@ public sealed class GameObjectsTests : IDisposable
     }
 
     [Theory]
+    [InlineData(ObjectTarget.Linux, 62)]
+    [InlineData(ObjectTarget.LinuxArm64, 183)]
+    public void Linux_objects_name_their_processor(ObjectTarget target, int machine) =>
+        Assert.Equal(machine, Short(File.ReadAllBytes(Write(target)[0]), 18));
+
+    [Theory]
     [InlineData(ObjectTarget.Windows)]
     [InlineData(ObjectTarget.Linux)]
+    [InlineData(ObjectTarget.LinuxArm64)]
+    [InlineData(ObjectTarget.MacOSArm64)]
     public void The_same_input_gives_the_same_bytes(ObjectTarget target) =>
         Assert.Equal(Write(target, mod: true).Select(File.ReadAllBytes), Write(target, mod: true).Select(File.ReadAllBytes));
 
@@ -238,6 +255,30 @@ public sealed class GameObjectsTests : IDisposable
         return Enumerable.Range(1, symbols.Size / 24 - 1).Select(i => symbols.Offset + i * 24).ToDictionary(
             entry => Name(file, strings + Int(file, entry)),
             entry => (sections[Short(file, entry + 6)].Offset + Long(file, entry + 8), Long(file, entry + 8)));
+    }
+
+    private static Dictionary<string, (int File, int Value)> MachOSymbols(byte[] file)
+    {
+        Assert.Equal([unchecked((int)0xFEEDFACF), 0x0100000C, 0, 1], new[] { 0, 4, 8, 12 }.Select(offset => Int(file, offset)));
+        var commands = new Dictionary<int, int>();
+        var next = 32;
+        for (var i = 0; i < Int(file, 16); i++, next += Int(file, next + 4)) commands.Add(Int(file, next), next);
+        Assert.Equal(32 + Int(file, 20), next);
+
+        var section = commands[0x19] + 72;
+        Assert.Equal(("__const", "__TEXT"), (Name(file, section), Name(file, section + 16)));
+        Assert.Equal(1, Int(file, commands[0x32] + 8));
+        Assert.Equal(0xC0000, Int(file, commands[0x32] + 12));
+        var table = commands[2];
+        var (symbols, strings) = (Int(file, table + 8), Int(file, table + 16));
+        Assert.Equal(file.Length, strings + Int(file, table + 20));
+        return Enumerable.Range(0, Int(file, table + 12)).Select(i => symbols + i * 16).ToDictionary(entry =>
+        {
+            Assert.Equal((0x0F, 1), (file[entry + 4], file[entry + 5]));
+            var name = Name(file, strings + Int(file, entry));
+            Assert.Equal('_', name[0]);
+            return name[1..];
+        }, entry => (Int(file, section + 48) + Long(file, entry + 8), Long(file, entry + 8)));
     }
 
     // follows the folders like windows does, with the relocations a linker would apply

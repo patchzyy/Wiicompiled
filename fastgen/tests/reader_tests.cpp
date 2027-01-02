@@ -1,4 +1,5 @@
 // lowers small made up pieces of translated code and checks the operations they become
+#include "a64.h"
 #include "driver.h"
 #include "reader.h"
 #include "x64.h"
@@ -77,7 +78,10 @@ Lowered read(const std::string &statements, size_t which = 0) {
         }
         Func copy = out.function;
         Obj object;
-        Back(copy, object).run();
+        if (g_arm64)
+            ArmBack(copy, object).run();
+        else
+            Back(copy, object).run();
     } catch (const Bail &bail) {
         out.error = bail.why.empty() ? "no reason" : bail.why;
         if (token) {
@@ -349,9 +353,15 @@ const Op &endTest(const Lowered &code, i64 length) {
     return test;
 }
 struct System {
-    const bool before = g_windows;
-    explicit System(bool windows) { g_windows = windows; }
-    ~System() { g_windows = before; }
+    const bool before = g_windows, arm64 = g_arm64;
+    explicit System(bool windows, bool arm = false) {
+        g_windows = windows;
+        g_arm64 = arm;
+    }
+    ~System() {
+        g_windows = before;
+        g_arm64 = arm64;
+    }
 };
 
 // ranges that run past the end of the address space have no pointer
@@ -922,6 +932,50 @@ void missingContext() {
     // everywhere else it has to be there
     reject("ctx->fpr[1].d = PPC_PsqLKnownInline<0u, 1u, 0x00000000u>(nullptr, 0x80001000u);", 1);
 }
+
+// on arm64 an access asks for its own page, whatever the c++ proved about it on x64. only ram stores stay as they are
+void arm64Accesses() {
+    const System system(false, true);
+    const auto checks = [](const Lowered &code) { return (code.only(O_STG).fl & (F_CHK | F_HOST)) == F_CHK; };
+    for (const std::string size : {"8", "16", "32", "Float32", "Float64"}) {
+        const std::string value = size.starts_with("Float") ? "f1.d" : size == "32" ? "r4" : "static_cast<uint" + size + "_t>(r4)";
+        const auto write = [&](const std::string &kind, const std::string &address) {
+            return with("MemoryInline::FlatWrite" + kind + size + "(" + address + ", " + value + ");");
+        };
+        check(checks(write("", "(r3 + 2)")), "store of " + size);
+        check(checks(write("AfterRead", "r3")), "store of " + size + " after a read");
+        check(checks(write("", "0x80001000u")) && checks(write("AfterRead", "0x80001000u")), "fixed store of " + size);
+        check(checks(write("", "0xCC008000u")), "device store of " + size);
+        for (const char *address : {"r1", "(r1 + 8)", "0x80001000u"})
+            check(!(write("Ram", address).only(O_STG).fl & (F_CHK | F_HOST)), "ram store of " + size + " is checked");
+    }
+    const auto known = with("MemoryInline::FlatReadWitness(MemoryInline::FlatRead32(r3));\n"
+                            "MemoryInline::FlatWriteAfterRead32(r3, 7u);");
+    check(known.only(O_WIT).a == known.only(O_LDG).d && checks(known), "store behind its witness");
+
+    // a range without a pointer can be missing, like on linux. the store through it is checked, the other one refuses
+    const std::string stack = openRange + "range = MemoryInline::ResolveStackRangeHost((r1 + 16), 112u);\n";
+    const auto store = with(stack + "MemoryInline::WriteResolvedFloat64(range, 8u, (r3 + 4), f1.d);");
+    endTest(store, 112);
+    check(store.count(O_STG) == 2, "stores to a stack range");
+    for (const Op &o : store.function.ops)
+        if (o.code == O_STG && store.warm(o))
+            check((o.fl & (F_CHK | F_HOST)) == F_CHK && o.imm == 8, "store through the range");
+        else if (o.code == O_STG)
+            check(refused(o) && o.imm == 4, "store to the other address");
+    const auto halves = with(stack + "if (!MemoryInline::WriteResolvedPair16(range, 8u, ((static_cast<uint32_t>(r4) << 16) | "
+                                     "static_cast<uint32_t>(static_cast<uint16_t>(r5))))) {\n    r3 = 1u;\n}\n");
+    check(checks(halves) && halves.only(O_STG).sz == 4, "two halves in one store");
+
+    // and one with a pointer keeps it, the backend takes the address out of that
+    const std::string pointer = openRange + "range = MemoryInline::ResolveRangeHost(r3, 0, 112u, true, true);\n";
+    const auto through = with(pointer + "MemoryInline::WriteResolved32(range, 4u, (r3 + 4), r4);");
+    const Op &o = through.only(O_STG);
+    check((o.fl & (F_CHK | F_HOST | F_PURE)) == F_HOST && o.c == through.only(O_RANGE).d && o.args == 4, "store through a pointer");
+    check(through.function.vr.at(size_t(o.c)).sz == 8 && o.a >= 0 && o.imm == 4, "address of a store through a pointer");
+    const auto read = with(pointer + "r4 = MemoryInline::ReadResolved32(range, 4u, (r3 + 4));");
+    check(read.only(O_LDP).imm == 4 && read.calls("Memory::Read32(uint32_t,") == 1, "read through a pointer");
+}
 } // namespace
 
 int main() {
@@ -931,15 +985,26 @@ int main() {
         {"missing ranges", missingRanges}, {"quantized ranges", quantizedRanges},
         {"saved floats", savedFloats}, {"restored floats", restoredFloats}, {"resolved pairs", resolvedPairs},
         {"statements", statements}, {"arguments", arguments},   {"landing", landing},       {"unknown code", unknownCode},
-        {"discarded", discarded},   {"directives", directives}, {"missing context", missingContext}};
+        {"discarded", discarded},   {"directives", directives}, {"missing context", missingContext},
+        {"arm64 accesses", arm64Accesses}};
+    // these expect the same of every processor
+    const std::pair<const char *, void (*)()> shared[] = {
+        {"loads", loads},         {"numbers", numbers},     {"floats", floats},       {"conditions", conditions},
+        {"statements", statements}, {"arguments", arguments}, {"landing", landing},   {"discarded", discarded},
+        {"missing context", missingContext}};
     int failed = 0;
-    for (auto [name, run] : tests) {
+    const auto run = [&](const std::string &name, void (*test)()) {
         try {
-            run();
+            test();
         } catch (const std::exception &e) {
-            std::fprintf(stderr, "%s: %s\n", name, e.what());
+            std::fprintf(stderr, "%s: %s\n", name.c_str(), e.what());
             ++failed;
         }
-    }
+    };
+    for (auto [name, test] : tests)
+        run(name, test);
+    const System system(false, true);
+    for (auto [name, test] : shared)
+        run(name + std::string(" on arm64"), test);
     return failed != 0;
 }

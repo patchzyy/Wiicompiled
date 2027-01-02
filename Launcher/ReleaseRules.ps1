@@ -107,7 +107,7 @@ function Select-OldNightlies([string[]]$Tags, [string]$Current, [int]$Keep = 10)
 
 # the platform list in a candidate
 function Get-PublishRids([string]$Value) {
-    $known = @('win-x64', 'linux-x64')
+    $known = @('win-x64', 'linux-x64', 'linux-arm64', 'osx-arm64')
     $rids = @($Value -split '[,\s]+' | Where-Object { $_ } | Select-Object -Unique)
     if ($rids.Count -eq 0) { return 'win-x64' }
     foreach ($rid in $rids) {

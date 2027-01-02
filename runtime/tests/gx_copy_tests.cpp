@@ -82,9 +82,6 @@ void Memory::HoldPages(uint32_t address, size_t length) {
 void Memory::OpenPages(uint32_t address, size_t length) {
     for (uint32_t page = address >> 12; page <= (address + length - 1) >> 12; ++page) g_heldPages.erase(page);
 }
-#if !defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
-bool GuestFlat::g_requiresCheckedAccess = false;
-#endif
 bool Memory::Contains(uint32_t address, size_t length) { return GuestToHostPtr(address, length) != nullptr; }
 void MemoryInline::Write32Slow(uint32_t address, uint32_t value) { BigEndian::Write32(static_cast<uint8_t*>(GuestToHostPtr(address, 4)), value); }
 uint32_t MemoryInline::Read32Slow(uint32_t address) {
@@ -1315,19 +1312,14 @@ TEST_P(GxCopyTest, DrawingOnACopyTheGameReadsKeepsTheRestOfThePage) {
 
 TEST_P(GxCopyTest, WorkerDoesNotWaitForItselfNextToACopy) {
     if (!GetParam()) GTEST_SKIP() << "only the worker can wait for itself";
-#if defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
-    GTEST_SKIP() << "the worker never meets a held page here";
-#else
+    if (!GuestFlat::RequiresCheckedAccess()) GTEST_SKIP() << "the worker never meets a held page here";
     Copy(kGuestBase, GX_FALSE, GX_TF_RGBA8, 48, 64);
     const auto held = g_heldPages.size();
-    GuestFlat::g_requiresCheckedAccess = true;
     GxWorker::Run([] { g_heldHandler(kGuestBase + 0x10, false); });
     GxWorker::Sync();
-    GuestFlat::g_requiresCheckedAccess = false;
     EXPECT_EQ(g_heldPages.size(), held);
     EXPECT_EQ(g_downloads, 0u);
     EXPECT_EQ(Read(kGuestBase), 0x50);
-#endif
 }
 
 TEST_P(GxCopyTest, CacheOpsOnlyRetireCopiesTheCpuWroteOver) {
@@ -1653,16 +1645,10 @@ TEST_P(GxCopyTest, NetplayDepthProbesBelongToTheirOwnCopy) {
     Netplay::Clock::Start();
     aurora::g_config.inlineFifo = true;
     g_guestBytes.fill(0x55);
-#if !defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
-    GuestFlat::g_requiresCheckedAccess = true;
-#endif
     GX__SetTexCopySrc(0, 0, 8, 8);
     GX__SetTexCopyDst(64, 64, GX_TF_Z8, GX_FALSE);
     GX__CopyTex(kGuestBase, GX_FALSE);
     Drain();
-#if !defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
-    GuestFlat::g_requiresCheckedAccess = false;
-#endif
     EXPECT_TRUE(stub::readbackJobs.empty());
     EXPECT_EQ(g_guestBytes[0], 0x55);
     EXPECT_EQ(aurora::gx::g_gxState.copyTextures.at(GuestToHostPtr(kGuestBase)).width, 8u);

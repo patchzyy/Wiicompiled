@@ -2,6 +2,8 @@
 #pragma once
 #include "ir.h"
 #include <charconv>
+#include <cmath>
+#include <cstdlib>
 
 enum Tk : u8 { K_ID, K_NUM, K_FNUM, K_STR, K_P, K_END };
 enum : u8 { NUM_UNSIGNED = 1, NUM_LONG = 2, NUM_FLOAT = 4 };
@@ -135,11 +137,12 @@ struct Lexer {
         p = read.ptr;
         const bool real = !hex && (*p == '.' || *p == 'e');
         if (real) {
-            double number = 0;
-            auto whole = std::from_chars(start, end, number);
-            if (whole.ec != std::errc{})
+            // from_chars can't read these on a mac
+            char *after = nullptr;
+            const double number = std::strtod(start, &after);
+            if (after > end || !std::isfinite(number))
                 fail("number");
-            p = whole.ptr;
+            p = after;
             std::memcpy(&value, &number, sizeof value);
         }
         u8 suffix = 0;

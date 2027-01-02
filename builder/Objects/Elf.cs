@@ -4,6 +4,7 @@ namespace WiiCompiled.Builder.Objects;
 
 internal static class Elf
 {
+    public const ushort X64 = 62, Arm64 = 183;
     private const int FileHeaderSize = 64;
     private const int SectionHeaderSize = 64;
     private const int SymbolSize = 24;
@@ -14,7 +15,7 @@ internal static class Elf
 
     private sealed record Header(string Name, uint Type, ulong Flags, long Offset, long Size, int Link, int Info, int Alignment, int EntrySize);
 
-    public static byte[] Build(IReadOnlyList<ObjectSection> sections)
+    public static byte[] Build(IReadOnlyList<ObjectSection> sections, ushort machine)
     {
         if (sections.Any(section => section.Relocations.Count != 0))
             throw new NotSupportedException("Only COFF objects can have relocations here.");
@@ -79,7 +80,7 @@ internal static class Elf
         writer.Write(new byte[] { 0x7F, (byte)'E', (byte)'L', (byte)'F', 2, 1, 1, 0 }); // 64 bit, little-endian, version 1
         writer.Write(0ul);
         writer.Write((ushort)1); // relocatable
-        writer.Write((ushort)62); // x86-64
+        writer.Write(machine);
         writer.Write(1);
         writer.Write(0ul);
         writer.Write(0ul);

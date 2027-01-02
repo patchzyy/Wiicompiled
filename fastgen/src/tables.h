@@ -1,4 +1,5 @@
 #pragma once
+#include "a64_asm.h"
 #include "object.h"
 #include "table_reader.h"
 #include "target.h"
@@ -73,17 +74,36 @@ private:
         append_value(O.text, addend);
     }
 
-    void ctor(const char *function, u32 table, u32 length) {
-        align_bytes(O.text, 16, 0xcc);
-        O.rc.push_back({object_offset(O.ctors.size()), SYM_TEXT, ADDR64});
-        append_value(O.ctors, u64(O.text.size()));
-        // tail call the host registrar with table and count.
-        x({0x48, 0x8d, u8(g_windows ? 0x0d : 0x3d)});
-        relative(SYM_DATA, table);
-        x({u8(g_windows ? 0xba : 0xbe)});
-        append_value(O.text, length);
+    void alignText() {
+        if (g_arm64)
+            Arm(O).align();
+        else
+            align_bytes(O.text, 16, 0xcc);
+    }
+
+    // leaves the rest to a function of the runtime, with an address and a number as its arguments. they are the first
+    // two of a host function, or follow the context of an fgc helper.
+    void tailCall(const std::string &function, bool helper, u32 symbol, u32 at, u32 number) {
+        if (g_arm64) {
+            Arm a(O);
+            a.address(helper, symbol, at);
+            a.movi(helper + 1, number);
+            a.jump(function);
+            return;
+        }
+        x({0x48, 0x8d, u8(helper ? 0x35 : g_windows ? 0x0d : 0x3d)});
+        relative(symbol, at);
+        x({u8(helper || g_windows ? 0xba : 0xbe)});
+        append_value(O.text, number);
         x({0xe9});
         relative(O.sym(function));
+    }
+
+    void ctor(const char *function, u32 table, u32 length) {
+        alignText();
+        O.rc.push_back({object_offset(O.ctors.size()), SYM_TEXT, ADDR64});
+        append_value(O.ctors, u64(O.text.size()));
+        tailCall(function, false, SYM_DATA, table, length);
     }
 
     static std::string bodyName(const std::string &symbol) {
@@ -91,15 +111,10 @@ private:
     }
 
     void guarded(const std::string &symbol, u32 mask) {
-        align_bytes(O.text, 16, 0xcc);
+        alignText();
         ptr(SYM_TEXT, O.text.size());
-        // the prebuilt sysv helper owns the guard, including exceptional returns.
-        x({0x48, 0x8d, 0x35}); // rsi = body
-        relative(O.sym(bodyName(symbol)));
-        x({0xba});
-        append_value(O.text, mask);
-        x({0xe9});
-        relative(O.sym("fgc_guarded_body"));
+        // the prebuilt helper owns the guard, including exceptional returns.
+        tailCall("fgc_guarded_body", true, O.sym(bodyName(symbol)), 0, mask);
     }
 
     struct Segment {

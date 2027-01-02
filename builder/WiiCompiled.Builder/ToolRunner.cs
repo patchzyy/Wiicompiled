@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace WiiCompiled.Builder;
@@ -95,7 +96,8 @@ internal sealed class ToolRunner(TextWriter log) : IDisposable
     private static BuildException StartError(ToolCall call, Win32Exception error)
     {
         var missing = OperatingSystem.IsWindows() ? error.NativeErrorCode is 2 or 3 : error.NativeErrorCode == 2;
-        var foreign = OperatingSystem.IsWindows() ? error.NativeErrorCode is 193 or 216 : error.NativeErrorCode == 8;
+        var foreign = OperatingSystem.IsWindows() ? error.NativeErrorCode is 193 or 216
+            : error.NativeErrorCode == 8 || OperatingSystem.IsMacOS() && error.NativeErrorCode == 86;
         if (missing) return Sdk.Damaged($"{call.Name} is missing", error);
         if (foreign) return Sdk.Damaged($"{call.Name} can't run on this system", error);
         return new BuildException(BuildError.FilesBlocked, OperatingSystem.IsWindows()
@@ -108,9 +110,11 @@ internal sealed class ToolRunner(TextWriter log) : IDisposable
     {
         var (damaged, cpu) = OperatingSystem.IsWindows()
             ? (unchecked((uint)exitCode) is 0xC0000135 or 0xC0000139 or 0xC000007B or 0xC0000142, unchecked((uint)exitCode) == 0xC000001D)
-            : (exitCode == 127, exitCode == 128 + 4);
+            // macos aborts a program when a library of it is missing
+            : (exitCode == 127 || OperatingSystem.IsMacOS() && call.Arguments is ["--help"] && exitCode == 128 + 6, exitCode == 128 + 4);
         if (damaged) throw Sdk.Damaged($"{call.Name} can't start");
-        if (cpu) throw new BuildException(BuildError.Unsupported, $"This processor can't run {call.Name}. WiiCompiled needs x86-64-v2.");
+        if (cpu) throw new BuildException(BuildError.Unsupported, $"This processor can't run {call.Name}." +
+            (RuntimeInformation.ProcessArchitecture == Architecture.X64 ? " WiiCompiled needs x86-64-v2." : ""));
     }
 
     private static bool RanOutOfMemory(int exitCode, IEnumerable<string> errors)

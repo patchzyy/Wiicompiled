@@ -1,12 +1,21 @@
 // control flow, liveness, dead code and register allocation
 #pragma once
-#include "x64_asm.h"
-#include "x64_ops.h"
+#include "ops.h"
+#include <algorithm>
 #include <bit>
+#include <span>
+
+// the registers a processor has for values. rows 0-31 are general ones, 32-63 hold floats
+struct Machine {
+    std::span<const int> order; // best first
+    u64 kept;                   // have to be saved before they are used
+    u64 (*clobbered)(const Op &call);
+};
 
 struct Alloc {
     Func &F;
-    explicit Alloc(Func &function) : F(function) {}
+    const Machine &machine;
+    Alloc(Func &function, const Machine &target) : F(function), machine(target) {}
 
     struct Block {
         int b, e, s0 = -1, s1 = -1;
@@ -17,7 +26,7 @@ struct Alloc {
     // register, or -(slot + 2) for a stack slot. -1 = never used
     std::vector<int> loc;
     int slots = 0, spilled = 0;
-    u32 used = 0;
+    u64 used = 0; // rows
 
     bool sp(int v) const { return loc[v] < -1; }
 
@@ -620,9 +629,6 @@ struct Alloc {
                 mark(row, a, e);
         }
     };
-    static constexpr int order[] = {RSI, RDI, R8, R9, R10, R11, RBP, R12, R13, R14};
-    static constexpr int kept[] = {RBP, R12, R13, R14};
-
     std::vector<Interval> intervals(std::vector<int> &calls) {
         auto &P = F.ops;
         const int nv = int(F.vr.size());
@@ -696,16 +702,11 @@ struct Alloc {
         std::vector<int> calls;
         std::vector<Interval> list = intervals(calls);
         Occupancy regs{int(F.ops.size()) * 2 / 64 + 2, {}};
-        regs.bits.assign(size_t(32) * regs.words, 0);
+        regs.bits.assign(size_t(64) * regs.words, 0);
         for (int i : calls) {
             const int at = i * 2 + 1;
-            // the win64 callee keeps rsi, rdi and xmm6-15
-            const bool win = F.ops[i].code == O_WCALL && g_windows;
-            for (int r : {RSI, RDI, R8, R9, R10, R11})
-                if (!win || r >= R8)
-                    regs.mark(r, at, at + 1);
-            for (int r = 3; r < (win ? 6 : 16); r++)
-                regs.mark(16 + r, at, at + 1);
+            for (u64 m = machine.clobbered(F.ops[i]); m; m &= m - 1)
+                regs.mark(std::countr_zero(m), at, at + 1);
         }
         std::vector<int> priority;
         std::vector<float> score(list.size());
@@ -721,33 +722,26 @@ struct Alloc {
             const Interval &q = list[k];
             const bool fp = F.vr[q.v].fp;
             int row = -1;
-            if (q.hint >= 0 && loc[q.hint] >= 0 && F.vr[q.hint].fp == fp &&
-                regs.fits(loc[q.hint] + (fp ? 16 : 0), q))
-                row = loc[q.hint] + (fp ? 16 : 0);
-            if (row < 0 && fp) {
-                for (int x = 16 + 3; x < 32 && row < 0; x++)
-                    if (regs.fits(x, q))
-                        row = x;
-            } else if (row < 0) {
-                for (int x : order) {
-                    const bool mustSave = std::find(std::begin(kept), std::end(kept), x) != std::end(kept);
-                    // not worth a push and a pop
-                    if (mustSave && !(used >> x & 1) && q.weight < 2.5f)
-                        continue;
-                    if (regs.fits(x, q)) {
-                        row = x;
-                        break;
-                    }
-                }
+            const int bank = fp ? 32 : 0;
+            if (q.hint >= 0 && loc[q.hint] >= 0 && F.vr[q.hint].fp == fp && regs.fits(loc[q.hint] + bank, q))
+                row = loc[q.hint] + bank;
+            for (size_t n = 0; n < machine.order.size() && row < 0; n++) {
+                const int x = machine.order[n];
+                if ((x & 32) != bank)
+                    continue;
+                // not worth a push and a pop
+                if (machine.kept >> x & 1 && !(used >> x & 1) && q.weight < 2.5f)
+                    continue;
+                if (regs.fits(x, q))
+                    row = x;
             }
             if (row < 0) {
                 stack.push_back(k);
                 continue;
             }
             regs.mark(row, q);
-            loc[q.v] = row & 15;
-            if (!fp)
-                used |= 1u << row;
+            loc[q.v] = row & 31;
+            used |= 1ull << row;
         }
         // values that are never live together share a slot
         spilled = int(stack.size());

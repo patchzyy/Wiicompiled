@@ -1,11 +1,22 @@
 // turns the ops of one function into x86-64 code for windows and linux, v2 and v3
 #pragma once
+#include "plan.h"
 #include "x64_frame.h"
-#include "x64_plan.h"
+
+inline constexpr int x64Order[] = {RSI,     RDI,     R8,      R9,      R10,     R11,     RBP,     R12,
+                                   R13,     R14,     32 + 3,  32 + 4,  32 + 5,  32 + 6,  32 + 7,  32 + 8,
+                                   32 + 9,  32 + 10, 32 + 11, 32 + 12, 32 + 13, 32 + 14, 32 + 15};
+inline u64 x64Clobbered(const Op &o) {
+    constexpr u64 always = 1u << R8 | 1u << R9 | 1u << R10 | 1u << R11;
+    if (o.code == O_WCALL && g_windows) // the win64 callee keeps rsi, rdi and xmm6-15
+        return always | 0x38ull << 32;
+    return always | 1u << RSI | 1u << RDI | 0xfff8ull << 32;
+}
+inline constexpr Machine x64Machine{x64Order, 1u << RBP | 1u << R12 | 1u << R13 | 1u << R14, x64Clobbered};
 
 // inside the code rbx = ctx + 128 and r15 = the flat guest base. rax, rcx, rdx and xmm0-2 are scratch
 struct Back : Asm, Plan {
-    Back(Func &function, Obj &object) : Asm(object), Plan(function) {}
+    Back(Func &function, Obj &object) : Asm(object), Plan(function, x64Machine) {}
 
     int frameSize = 0;
 
@@ -178,9 +189,7 @@ private:
         slotArea = area;
         i64 size = area + i64(slots) * 8;
         frame = Frame{};
-        for (int r : kept)
-            if (used >> r & 1)
-                frame.saved |= 1u << r;
+        frame.saved = u32(used & machine.kept);
         if (aligned && (8 + frame.pushes() * 8 + size) & 15)
             size += 8;
         if (size > 1 << 30)
@@ -657,29 +666,6 @@ private:
     }
 
     // ---- calls
-    template <class G> void parallelMove(std::vector<std::pair<int, int>> &moves, int tmp, G move) {
-        while (!moves.empty()) {
-            bool any = false;
-            for (size_t i = 0; i < moves.size() && !any; i++) {
-                const int d = moves[i].first;
-                bool blocked = false;
-                for (size_t j = 0; j < moves.size(); j++)
-                    blocked |= j != i && moves[j].second == d;
-                if (blocked)
-                    continue;
-                move(d, moves[i].second);
-                moves.erase(moves.begin() + i);
-                any = true;
-            }
-            if (any)
-                continue;
-            const int s = moves[0].second;
-            move(tmp, s);
-            for (auto &m : moves)
-                if (m.second == s)
-                    m.second = tmp;
-        }
-    }
     void arguments(const Op &o) {
         struct Late {
             int reg, v;
@@ -729,12 +715,6 @@ private:
     }
     const std::string &symbol(const Op &o) const { return F.syms.at(size_t(o.imm)); }
 
-    size_t following(size_t i) const {
-        do
-            i++;
-        while (i < F.ops.size() && F.ops[i].code == O_NOP);
-        return i;
-    }
     bool tailCall(size_t i) const {
         const Op &o = F.ops[i];
         const size_t next = following(i);
@@ -816,17 +796,6 @@ private:
         bind(back);
         return size_t(r.last);
     }
-    bool jumpsToNext(size_t i) const {
-        for (size_t k = i + 1; k < F.ops.size(); k++) {
-            const Op &o = F.ops[k];
-            if (o.code == O_LABEL && o.lab == F.ops[i].lab)
-                return true;
-            if (o.code != O_LABEL && o.code != O_NOP)
-                return false;
-        }
-        return false;
-    }
-
     // ---- compares
     // immediates are sign extended from 32 bits
     static i64 immediate(const Op &o) {

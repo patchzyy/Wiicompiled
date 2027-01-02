@@ -15,7 +15,7 @@ def capture(command):
     for line in trace.stderr.splitlines():
         if line.lstrip().startswith('"'):
             args = shlex.split(line)
-            if Path(args[0]).name.lower() in ("ld.lld.exe", "ld.lld", "lld"):
+            if Path(args[0]).name.lower() in ("ld.lld.exe", "ld.lld", "ld64.lld", "lld"):
                 subprocess.run(command, check=True)
                 Path("sdk-link.json").write_text(json.dumps(args[1:]), encoding="utf-8")
                 return
@@ -35,7 +35,7 @@ def stage_link(build, destination, windows):
                 raise ValueError(f"conflicting link inputs {staged[name]} and {path}")
             return
         staged[name] = path.resolve()
-        if not windows and name in ("libc.so", "libm.so"):
+        if not windows and name in ("libc.so", "libm.so") and not path.read_bytes().startswith(b"\x7fELF"):
             # ubuntu's linker scripts name their inputs by absolute path
             def localize(match):
                 dependency = Path(match.group())
@@ -100,10 +100,14 @@ def stage_link(build, destination, windows):
 
     result.extend(["--pdb={pdb}", "--Xlink=/pdbaltpath:%_PDB%", "--Xlink=/lldmap:{map}", "--no-insert-timestamp"]
                   if windows else ["--build-id=sha1", "-Map={map}"])
+    write_manifest(destination, result)
+
+
+def write_manifest(destination, arguments):
     for placeholder in ("{objects}", "{game-runtime}", "{out}", "{cpu}/libfastgen_support.a"):
-        if result.count(placeholder) != 1:
-            raise ValueError(f"expected one {placeholder} in {result}")
-    manifest = json.dumps({"schema": 1, "arguments": result}, indent=2)
+        if arguments.count(placeholder) != 1:
+            raise ValueError(f"expected one {placeholder} in {arguments}")
+    manifest = json.dumps({"schema": 1, "arguments": arguments}, indent=2)
     (destination / "link.json").write_text(manifest + "\n", encoding="utf-8")
 
 

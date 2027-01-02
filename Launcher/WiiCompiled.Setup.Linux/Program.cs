@@ -39,7 +39,7 @@ internal static class Program
             {
                 case "install":
                     // CPUs without x86-64-v3 get an x86-64-v2 build.
-                    HostCpuRequirement.EnsureSupported(X86CpuProfile.V2);
+                    HostCpuRequirement.EnsureSupported(CpuLevel.V2);
                     await new Installer(installation, ProjectManifest.LoadAll(releases), reporter)
                         .InstallAsync(ReadInstallOptions(flags), token);
                     ndjson?.Success(installation.Data);

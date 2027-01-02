@@ -40,9 +40,6 @@
 #endif
 
 namespace GuestFlat {
-#if !defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
-bool g_requiresCheckedAccess = false;
-#endif
 namespace {
 
 #if defined(_WIN32)
@@ -61,16 +58,6 @@ constexpr uint64_t kWrapGuard = kFlatWrapsAccess ? kFlatWrapGuardSize : 0;
 constexpr uint64_t kLowerWrap = kFlatFoldsDisplacement ? kFlatWrapGuardSize : 0;
 static_assert(kWrapGuard == 0 || kWrapGuard == kAllocationGranularity,
               "a wrap alias is exactly one placeholder granule");
-
-// Only hosts that can expose a page larger than 4 KiB need to discover their
-// size at runtime; see RequiresCheckedAccess() in guest_flat_memory.h.
-#if !defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
-size_t HostPageSize()
-{
-    const long size = sysconf(_SC_PAGESIZE);
-    return size > 0 ? static_cast<size_t>(size) : kGuestPageSize;
-}
-#endif
 
 // Named, platform-neutral protection modes so every fault-interception call site below (the
 // MMIO window, the executable-write guard, held pages, the on-demand
@@ -766,10 +753,6 @@ bool IsActive() {
 
 void Initialize(const std::vector<RegionRequest>& regions) {
     std::lock_guard<std::mutex> lock(StateMutex());
-
-#if !defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
-    g_requiresCheckedAccess = HostPageSize() > kGuestPageSize;
-#endif
 
     if (g_initialized) {
         if (!SameLayout(g_activeRegions, regions)) {

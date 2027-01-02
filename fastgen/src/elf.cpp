@@ -1,4 +1,5 @@
 #include "object.h"
+#include "target.h"
 #include <array>
 
 namespace {
@@ -7,6 +8,9 @@ enum : u16 {
     ExceptionTable, Count
 };
 enum : u32 { Absolute64 = 1, Pc32 = 2, Plt32 = 4 };
+enum : u32 {
+    ArmAbsolute64 = 257, ArmPc32 = 261, ArmPage21 = 275, ArmPageOffset12 = 277, ArmJump26 = 282, ArmCall26 = 283
+};
 // the first three local symbol indices match their section indices.
 constexpr u32 exceptionSymbol = Data + 1;
 constexpr u32 firstGlobal = exceptionSymbol + 1;
@@ -45,6 +49,16 @@ void rela(Bytes &out, u64 offset, u32 sym, u32 type, i64 addend) {
     append_value(out, addend);
 }
 
+u32 instruction_type(u16 type, u32 instruction) {
+    if (type == BRANCH26 && (instruction & 0x7c000000) == 0x14000000)
+        return instruction >> 31 ? ArmCall26 : ArmJump26;
+    if (type == PAGE21 && (instruction & 0x9f000000) == 0x90000000)
+        return ArmPage21;
+    if (type == PAGEOFF12 && (instruction & 0xffc00000) == 0x91000000)
+        return ArmPageOffset12;
+    throw std::runtime_error("unsupported ELF relocation");
+}
+
 void relocate(Bytes &bytes, Bytes &out, const std::vector<Reloc> &relocs, size_t globals) {
     out.reserve(relocs.size() * 24);
     for (const Reloc &r : relocs) {
@@ -59,8 +73,10 @@ void relocate(Bytes &bytes, Bytes &out, const std::vector<Reloc> &relocs, size_t
             index = firstGlobal + r.sym;
         }
         if (r.type == ADDR64) {
-            rela(out, r.off, index, Absolute64, object_value<i64>(bytes, r.off));
+            rela(out, r.off, index, g_arm64 ? u32(ArmAbsolute64) : u32(Absolute64), object_value<i64>(bytes, r.off) + r.addend);
             std::memset(bytes.data() + r.off, 0, 8);
+        } else if (g_arm64) {
+            rela(out, r.off, index, instruction_type(r.type, object_value<u32>(bytes, r.off)), r.addend);
         } else if (r.type == REL32) {
             // coff counts from the end of the field, elf from its beginning.
             const i64 addend = i64(object_value<int32_t>(bytes, r.off)) - 4;
@@ -111,7 +127,9 @@ std::vector<Step> prologue(const Obj &o, u32 at, u32 begin, u32 end) {
 }
 
 class Cfi {
-    Bytes &out;
+    Bytes &out, &relocs, &lsda;
+    const u32 personality;
+    u32 guardedCie = 0;
     u32 pc = 0;
     u32 cfa = 8;
     static constexpr u8 dwarf[] = {0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15};
@@ -180,25 +198,79 @@ class Cfi {
         cfa = saved;
     }
 
-public:
-    explicit Cfi(Bytes &bytes) : out(bytes) {}
+    void relative(u32 sym, i64 addend) {
+        rela(relocs, out.size(), sym, g_arm64 ? u32(ArmPc32) : u32(Pc32), addend);
+        append_value(out, u32(0));
+    }
 
-    void emit(const Obj &o, Bytes &relocs, Bytes &lsda, u32 personality) {
+    void cies(bool guarded) {
+        // at the start of a function the cfa is rsp+8 with rip at cfa-8, or sp with the return address in x30.
+        const Bytes entry = g_arm64 ? Bytes{0x0c, 31, 0} : Bytes{0x0c, 7, 8, 0x90, 1};
+        const u8 returnAddress = g_arm64 ? 30 : 16;
+        // cie: zR, code alignment 1, data alignment -8, pcrel sdata4.
+        out = {0, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'R', 0, 1, 0x78, returnAddress, 1, 0x1b};
+        out.insert(out.end(), entry.begin(), entry.end());
+        finish(0);
+        if (!guarded)
+            return;
+        // a direct pcrel reference to the statically linked personality.
+        guardedCie = object_offset(out.size());
+        out.insert(out.end(), {0, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'P', 'L', 'R', 0, 1, 0x78, returnAddress, 7, 0x1b});
+        relative(personality, 0);
+        out.insert(out.end(), {0x1b, 0x1b});
+        out.insert(out.end(), entry.begin(), entry.end());
+        finish(guardedCie);
+    }
+
+    // everything of a fde before its instructions
+    size_t open(u32 begin, u32 end, const Bytes &guards) {
+        if (!guards.empty() && !guardedCie)
+            throw std::runtime_error("invalid guard data");
+        const size_t start = out.size();
+        append_value(out, u32(0));
+        append_value(out, object_offset(start + 4 - (guards.empty() ? 0 : guardedCie)));
+        relative(Text, begin);
+        append_value(out, end - begin);
+        out.push_back(guards.empty() ? 0 : 4);
+        if (!guards.empty()) {
+            relative(exceptionSymbol, i64(lsda.size()));
+            lsda.insert(lsda.end(), guards.begin(), guards.end());
+        }
+        pc = begin;
+        return start;
+    }
+
+    void arm(const Obj &o) {
+        if (o.frames.empty())
+            return;
+        cies(o.guarded());
+        for (size_t i = 0; i < o.frames.size(); ++i) {
+            const ArmFrame &f = o.frames[i];
+            const size_t start = open(f.begin, f.end, o.guards(i));
+            // exceptions only come from calls, so the steps of the prologue don't matter.
+            advance(f.begin + f.prologue);
+            out.push_back(0x0c); // def_cfa
+            out.push_back(f.linked ? 29 : 31);
+            uleb(f.linked ? 16 : f.size);
+            u32 slot = 0;
+            if (f.linked) {
+                out.insert(out.end(), {0x80 | 29, 2, 0x80 | 30, 1}); // offset
+                slot = 2;
+            }
+            for (u8 reg = 0; reg < 10; ++reg)
+                if (f.gprs >> (reg / 2) & 1)
+                    out.insert(out.end(), {u8(0x80 | (19 + reg)), u8(++slot)});
+            for (u8 reg = 0; reg < 8; ++reg)
+                if (f.fprs >> (reg / 2) & 1)
+                    out.insert(out.end(), {5, u8(72 + reg), u8(++slot)}); // offset_extended, v0 is 64
+            finish(start);
+        }
+    }
+
+    void x64(const Obj &o) {
         if (o.pdata.empty())
             return;
-        // cie: zR, code alignment 1, data alignment -8, rip at cfa-8, pcrel sdata4.
-        out = {0, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'R', 0, 1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1};
-        finish(0);
-        u32 guardedCie = 0;
-        if (!o.rx.empty()) {
-            // a direct pcrel reference to the statically linked personality.
-            guardedCie = object_offset(out.size());
-            out.insert(out.end(), {0, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'P', 'L', 'R', 0, 1, 0x78, 16, 7, 0x1b});
-            rela(relocs, out.size(), personality, Pc32, 0);
-            append_value(out, u32(0));
-            out.insert(out.end(), {0x1b, 0x1b, 0x0c, 7, 8, 0x90, 1});
-            finish(guardedCie);
-        }
+        cies(o.guarded());
         auto ep = o.epilogues.begin();
         for (size_t p = 0; p < o.pdata.size(); p += 12) {
             const u32 begin = object_value<u32>(o.pdata, p);
@@ -207,27 +279,16 @@ public:
                 throw std::runtime_error("invalid ELF frame range");
             const u32 descriptor = object_value<u32>(o.pdata, p + 8);
             const auto steps = prologue(o, descriptor, begin, end);
-            const bool guarded = o.xdata[descriptor] == 0x11;
-            const size_t start = out.size();
-            append_value(out, u32(0));
-            append_value(out, object_offset(start + 4 - (guarded ? guardedCie : 0)));
-            rela(relocs, out.size(), Text, Pc32, begin);
-            append_value(out, u32(0));
-            append_value(out, end - begin);
-            if (guarded) {
+            Bytes guards;
+            if (o.xdata[descriptor] == 0x11) {
                 const size_t slots = o.xdata[descriptor + 2];
                 const size_t data = size_t(descriptor) + 8 + ((slots + 1) & ~size_t(1)) * 2;
                 const size_t limit = data + 4 + 16ull * object_value<u32>(o.xdata, data);
-                if (!guardedCie || limit > o.xdata.size())
+                if (limit > o.xdata.size())
                     throw std::runtime_error("invalid guard data");
-                out.push_back(4);
-                rela(relocs, out.size(), exceptionSymbol, Pc32, i64(lsda.size()));
-                append_value(out, u32(0));
-                lsda.insert(lsda.end(), o.xdata.begin() + data, o.xdata.begin() + limit);
-            } else {
-                out.push_back(0);
+                guards.assign(o.xdata.begin() + data, o.xdata.begin() + limit);
             }
-            pc = begin;
+            const size_t start = open(begin, end, guards);
             cfa = 8;
             for (auto it = steps.rbegin(); it != steps.rend(); ++it) {
                 adjust(it->pc, cfa + it->bytes);
@@ -247,6 +308,17 @@ public:
         }
         if (ep != o.epilogues.end())
             throw std::runtime_error("missing epilogue frame");
+    }
+
+public:
+    Cfi(Bytes &frames, Bytes &relocations, Bytes &exceptions, u32 handler)
+        : out(frames), relocs(relocations), lsda(exceptions), personality(handler) {}
+
+    void emit(const Obj &o) {
+        if (g_arm64)
+            arm(o);
+        else
+            x64(o);
     }
 };
 } // namespace
@@ -291,14 +363,15 @@ Bytes write_elf(Obj &o) {
     relocate(s[Text].bytes, s[TextRel].bytes, o.rt, o.names.size());
     relocate(s[Data].bytes, s[DataRel].bytes, o.rd, o.names.size());
     relocate(s[Init].bytes, s[InitRel].bytes, o.rc, o.names.size());
-    if (!o.rx.empty())
+    if (o.guarded())
         symbol(symbols, add_string(strings, "fg_unwind_dwarf"), 0x10, Null);
-    Cfi(s[Frames].bytes).emit(o, s[FrameRel].bytes, s[ExceptionTable].bytes, object_offset(firstGlobal + o.names.size()));
+    const u32 personality = object_offset(firstGlobal + o.names.size());
+    Cfi(s[Frames].bytes, s[FrameRel].bytes, s[ExceptionTable].bytes, personality).emit(o);
 
     Bytes out = {0x7f, 'E', 'L', 'F', 2, 1, 1};
     out.resize(16);
     append_value(out, u16(1));  // relocatable
-    append_value(out, u16(62)); // x86-64
+    append_value(out, u16(g_arm64 ? 183 : 62)); // aarch64 or x86-64
     append_value(out, u32(1));
     out.resize(52);
     append_value(out, u16(64));

@@ -19,7 +19,7 @@ public record BuildInputs(string Disc)
     public string? Project { get; init; }
 
     /// <summary>null picks the best one this computer can run.</summary>
-    public X86CpuProfile? Cpu { get; init; }
+    public CpuLevel? Cpu { get; init; }
 }
 
 /// <param name="Output">a folder that doesn't exist yet or is empty. it only appears when the build is complete.</param>
@@ -43,4 +43,4 @@ public readonly record struct BuildProgress(BuildStep Step, double Fraction, str
 public sealed record BuildResult(string Folder, string Executable, BuildRecord Record, IReadOnlyDictionary<BuildStep, double> Seconds);
 
 /// <param name="Value">a game with the same value in its build.json is up to date.</param>
-public sealed record BuildFingerprint(string Value, string GameId, X86CpuProfile Cpu);
+public sealed record BuildFingerprint(string Value, string GameId, CpuLevel Cpu);

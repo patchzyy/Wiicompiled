@@ -50,7 +50,7 @@ internal sealed class TestFiles : IDisposable
 
     public void WriteSdk(Func<Dictionary<string, object?>, object>? change = null)
     {
-        foreach (var tool in new[] { "translator", "fastgen", "ld.lld", "nodtool" }) Write($"sdk/tools/{tool}{Suffix}", tool);
+        foreach (var tool in new[] { "translator", "fastgen", SdkPlatform.Current.Linker, "nodtool" }) Write($"sdk/tools/{tool}{Suffix}", tool);
         foreach (var cpu in new[] { "v2", "v3" })
         {
             Write($"sdk/lib/{cpu}/helpers.txt", "helper");
@@ -70,7 +70,7 @@ internal sealed class TestFiles : IDisposable
         var hash = new string('a', 64);
         var info = new Dictionary<string, object?>
         {
-            ["schema"] = 2, ["version"] = "1.2.3", ["buildId"] = "build", ["netplay"] = hash, ["guestAbi"] = 1, ["rid"] = Builder.Sdk.Rid,
+            ["schema"] = 2, ["version"] = "1.2.3", ["buildId"] = "build", ["netplay"] = hash, ["guestAbi"] = 1, ["rid"] = SdkPlatform.Current.Rid,
             ["cpus"] = new[] { "v3", "v2" }, ["shared"] = new Dictionary<string, string> { ["runtime"] = "r1", ["compile"] = "c1" },
             ["games"] = new Dictionary<string, object>
             {
@@ -215,7 +215,7 @@ internal sealed class FakeTools
     /// <summary>runs instead of a tool. null lets the tool do its normal work.</summary>
     public Func<ToolCall, ToolResult?>? Instead { get; set; }
 
-    public X86CpuProfile BestCpu { get; set; } = X86CpuProfile.V3;
+    public CpuLevel BestCpu { get; set; } = CpuLevel.V3;
 
     public BuildHost Host => new(() => BestCpu, WriteObjects, (call, ct) =>
     {
@@ -277,7 +277,7 @@ internal sealed class FakeTools
                 File.WriteAllText(Path.Combine(output, "shard_0.o"), "code");
                 File.WriteAllText(Path.Combine(output, "objects.txt"), "shard_0.o\n");
                 break;
-            case ("ld.lld", var response) when response.StartsWith('@'):
+            case (var linker, var response) when linker == SdkPlatform.Current.Linker && response.StartsWith('@'):
                 var lines = File.ReadAllLines(response[1..]).Select(line => line.Trim('"')).ToList();
                 File.WriteAllText(lines[lines.IndexOf("-o") + 1], "program");
                 break;

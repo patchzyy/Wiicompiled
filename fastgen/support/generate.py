@@ -95,6 +95,8 @@ fixed = []
 for source in ('support.cpp', 'dispatch.cpp', 'guards.cpp'):
     text = (Path(__file__).parent / source).read_text(encoding='utf8')
     fixed += re.findall(r'^FG [^(;]*?\b(fgc_\w+)\(', text, re.M)
+# fgs_l4 and the like share two helpers, but fastgen checks the name that matches the wrapper
+fixed += [f'fgc_{way}{count}' for way in 'ls' for count in (4, 8)]
 write('helpers.txt', ''.join(k + '\n' for k in sorted([k for k, _ in items] + fixed)))
 for k in range(PARTS):
     write(f'helpers_{k}.cpp', '#include "support.h"\n' + ''.join(v + '\n' for _, v in items[k::PARTS]))

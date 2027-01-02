@@ -1,6 +1,7 @@
 // rewrites decided after allocation: shared store checks, merged fills, copies without byte swaps
 #pragma once
-#include "x64_alloc.h"
+#include "alloc.h"
+#include "target.h"
 
 struct Plan : Alloc {
     using Alloc::Alloc;
@@ -215,12 +216,54 @@ struct Plan : Alloc {
         zone.assign(F.ops.size(), -1);
         action.assign(F.ops.size(), NORMAL);
         for (const Block &block : blocks) {
-            if (!block.reach)
+            if (!block.reach || checkedMemory()) // there every access asks for its own page
                 continue;
             if (block.b < F.warmEnd)
                 findRegions(block);
             findFills(block);
         }
         findCopies();
+    }
+
+    // ---- what every writer needs
+    size_t following(size_t i) const {
+        do
+            i++;
+        while (i < F.ops.size() && F.ops[i].code == O_NOP);
+        return i;
+    }
+    bool jumpsToNext(size_t i) const {
+        for (size_t k = i + 1; k < F.ops.size(); k++) {
+            const Op &o = F.ops[k];
+            if (o.code == O_LABEL && o.lab == F.ops[i].lab)
+                return true;
+            if (o.code != O_LABEL && o.code != O_NOP)
+                return false;
+        }
+        return false;
+    }
+    // all of them happen at once, tmp breaks a circle
+    template <class G> static void parallelMove(std::vector<std::pair<int, int>> &moves, int tmp, G move) {
+        while (!moves.empty()) {
+            bool any = false;
+            for (size_t i = 0; i < moves.size() && !any; i++) {
+                const int d = moves[i].first;
+                bool blocked = false;
+                for (size_t j = 0; j < moves.size(); j++)
+                    blocked |= j != i && moves[j].second == d;
+                if (blocked)
+                    continue;
+                move(d, moves[i].second);
+                moves.erase(moves.begin() + i);
+                any = true;
+            }
+            if (any)
+                continue;
+            const int s = moves[0].second;
+            move(tmp, s);
+            for (auto &m : moves)
+                if (m.second == s)
+                    m.second = tmp;
+        }
     }
 };

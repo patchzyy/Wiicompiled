@@ -5,7 +5,7 @@ namespace WiiCompiled.Builder;
 
 /// <summary>the parts of this computer a build uses. tests replace them.</summary>
 /// <param name="Run">null runs the real tools.</param>
-internal sealed record BuildHost(Func<X86CpuProfile> BestCpu, Func<GameObjectRequest, CancellationToken, IReadOnlyList<string>> WriteObjects,
+internal sealed record BuildHost(Func<CpuLevel> BestCpu, Func<GameObjectRequest, CancellationToken, IReadOnlyList<string>> WriteObjects,
     RunTool? Run = null, long MemoryBudget = long.MaxValue)
 {
     public static BuildHost Default => new(HostCpuRequirement.SelectBuildProfile, GameObjects.Write,
@@ -46,10 +46,10 @@ public static class GameBuilder
 
     /// <summary>makes sure that an sdk arrived whole and that its tools can run here.</summary>
     /// <returns>the opened sdk and the processor level a build would use.</returns>
-    public static Task<(Sdk Sdk, X86CpuProfile Cpu)> CheckSdkAsync(string? folder, CancellationToken ct = default) =>
+    public static Task<(Sdk Sdk, CpuLevel Cpu)> CheckSdkAsync(string? folder, CancellationToken ct = default) =>
         CheckSdkAsync(folder, BuildHost.Default, ct);
 
-    internal static Task<(Sdk Sdk, X86CpuProfile Cpu)> CheckSdkAsync(string? folder, BuildHost host, CancellationToken ct) => Task.Run(async () =>
+    internal static Task<(Sdk Sdk, CpuLevel Cpu)> CheckSdkAsync(string? folder, BuildHost host, CancellationToken ct) => Task.Run(async () =>
     {
         try
         {

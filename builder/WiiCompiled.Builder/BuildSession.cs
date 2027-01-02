@@ -388,7 +388,7 @@ internal sealed class BuildSession(BuildRequest request, BuildHost host, IProgre
             "--shards", Shards, "--dsp", Path.Combine(Generated, "dsp_programs.cpp"),
             "--natives", Path.Combine(Generated, "guest_symbols_translated.inc"),
             "--helpers", sdk.Require($"lib/{cpu}/helpers.txt"), "--out", CodeObjects,
-            "--target", OperatingSystem.IsWindows() ? "windows" : "linux", "--cpu", cpu, "--threads", Threads,
+            "--target", sdk.Platform.Target, "--cpu", cpu, "--threads", Threads,
             "--profile", program.IsMain && sources.Mod?.Kamek != null ? "mod" : "base",
             "--disabled-natives", Path.Combine(Generated, "disabled_natives.txt"), "--manifest", Path.Combine(Shards, "fastgen.tsv")
         ], ct).ConfigureAwait(false);
@@ -399,7 +399,7 @@ internal sealed class BuildSession(BuildRequest request, BuildHost host, IProgre
         IReadOnlyList<string> data;
         try
         {
-            data = host.WriteObjects(new GameObjectRequest(Generated, folder, OperatingSystem.IsWindows() ? ObjectTarget.Windows : ObjectTarget.Linux,
+            data = host.WriteObjects(new GameObjectRequest(Generated, folder, sdk.Platform.Objects,
                 sdk.Info.Version, program.Pack != null, program.Pack, sdk.Folder("resources")), ct);
         }
         catch (InvalidDataException ex)
@@ -424,7 +424,7 @@ internal sealed class BuildSession(BuildRequest request, BuildHost host, IProgre
         var response = Path.Combine(_work, "link.rsp");
         LinkLine.WriteResponse(response, LinkLine.Expand(arguments, new LinkFiles(sdk.Root, sdk.Folder(library), objects, runtime,
             executable, Path.ChangeExtension(executable, ".pdb"), Path.Combine(_work, "link.map"))));
-        var result = await RunAsync(sdk, "ld.lld", [$"@{response}"], ct, sdk.Folder(library)).ConfigureAwait(false);
+        var result = await RunAsync(sdk, sdk.Platform.Linker, [$"@{response}"], ct, sdk.Folder(library)).ConfigureAwait(false);
         if (result.ExitCode != 0) throw Failed(program, "put together", result);
         if (!File.Exists(executable))
             throw new BuildException(BuildError.FilesBlocked, "The finished game is gone. Your security software may have removed it.");

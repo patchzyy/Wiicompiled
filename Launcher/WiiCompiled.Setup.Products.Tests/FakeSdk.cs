@@ -27,7 +27,7 @@ internal sealed class FakeSdk
     /// <summary>what the translator answers instead of reading the pack.</summary>
     public ToolOutput? Refusal { get; set; }
 
-    public X86CpuProfile Cpu { get; set; } = X86CpuProfile.V3;
+    public CpuLevel Cpu { get; set; } = CpuLevel.V3;
 
     public SdkTools Tools => new()
     {
@@ -55,7 +55,7 @@ internal sealed class FakeSdk
     /// <param name="nodtool">a script that can be run, where a disc has to be extracted.</param>
     public static void WriteSdk(string folder, string shared = "1", string? nodtool = null)
     {
-        foreach (var tool in new[] { "translator", "fastgen", "ld.lld", "nodtool" })
+        foreach (var tool in new[] { "translator", "fastgen", SdkPlatform.Current.Linker, "nodtool" })
             Write(Path.Combine(folder, "tools", tool + (OperatingSystem.IsWindows() ? ".exe" : "")), tool + shared);
         if (nodtool != null) Write(Path.Combine(folder, "tools", "nodtool"), nodtool);
         Write(Path.Combine(folder, "tools", "helper.dll"), "helper");
@@ -66,7 +66,7 @@ internal sealed class FakeSdk
         var files = Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
             .ToDictionary(path => Path.GetRelativePath(folder, path).Replace('\\', '/'), Hash);
         Write(Path.Combine(folder, Sdk.FileName), JsonSerializer.Serialize(new SdkDescription(2, "1.0.0", "build" + shared,
-            new string('a', 64), 1, Sdk.Rid, ["v2", "v3"], new Dictionary<string, string> { ["runtime"] = shared },
+            new string('a', 64), 1, SdkPlatform.Current.Rid, ["v2", "v3"], new Dictionary<string, string> { ["runtime"] = shared },
             new Dictionary<string, SdkGame> { ["RMC"] = new("code", new Dictionary<string, SdkGameVersion>()) }, files), Json));
     }
 

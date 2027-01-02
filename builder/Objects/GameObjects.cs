@@ -5,11 +5,17 @@ namespace WiiCompiled.Builder.Objects;
 
 public enum ObjectTarget
 {
-    /// <summary>COFF, .obj.</summary>
+    /// <summary>x86-64 COFF, .obj.</summary>
     Windows,
 
-    /// <summary>ELF, .o.</summary>
-    Linux
+    /// <summary>x86-64 ELF, .o.</summary>
+    Linux,
+
+    /// <summary>AArch64 ELF, .o.</summary>
+    LinuxArm64,
+
+    /// <summary>arm64 Mach-O, .o.</summary>
+    MacOSArm64
 }
 
 /// <param name="Generated">What the translator wrote for the game.</param>

@@ -1,5 +1,6 @@
 // runs the emitted code of every target on this machine and compares it with plain c++
 #include "driver.h"
+#include "programs.h"
 #include "reader.h"
 #include "x64.h"
 #include <array>
@@ -25,13 +26,7 @@
 
 namespace {
 constexpr u64 flat = 1ull << 44;
-constexpr u32 ram = 0x80001000, top = 0xfffff000;
-constexpr size_t page = 4096;
-
-void check(bool good, const std::string &why) {
-    if (!good)
-        throw std::runtime_error(why);
-}
+constexpr u32 top = 0xfffff000;
 
 struct Write {
     u32 address;
@@ -41,18 +36,6 @@ struct Write {
 };
 std::vector<Write> writes; // what reached the slow store helpers
 int helperCalls = 0;
-
-template <class T> u64 raw(T v) {
-    u64 bits = 0;
-    std::memcpy(&bits, &v, sizeof v);
-    return bits;
-}
-template <class T> T value(u64 bits) {
-    T v;
-    std::memcpy(&v, &bits, sizeof v);
-    return v;
-}
-template <class T> bool same(T a, T b) { return raw(a) == raw(b); }
 
 __attribute__((target("fma"))) float fused(float a, float c, float b) {
     return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(c), _mm_set_ss(b)));
@@ -271,100 +254,6 @@ class Image {
     }
 };
 
-struct Context {
-    u32 gpr[32]{}, rest[6]{};
-    double fpr[32]{};
-    u32 more[64]{};
-};
-static_assert(offsetof(Context, fpr) == 152);
-
-struct Code : Func {
-    explicit Code(sv title = "f") { name = title; }
-    int reg(u8 size = 4) { return value(false, size); }
-    int real(u8 size = 8) { return value(true, size); }
-    int value(bool fp, u8 size) {
-        VReg v{};
-        v.fp = fp;
-        v.sz = size;
-        vr.push_back(v);
-        return int(vr.size()) - 1;
-    }
-    Op &op(u8 code, int d = -1, int a = -1, int b = -1, int c = -1) {
-        Op o{};
-        o.code = code;
-        o.sz = 4;
-        o.d = d;
-        o.a = a;
-        o.b = b;
-        o.c = c;
-        o.e = o.lab = -1;
-        ops.push_back(o);
-        return ops.back();
-    }
-    Op &imm(u8 code, int d, int a, i64 v) {
-        Op &o = op(code, d, a);
-        o.imm = v;
-        o.fl = F_IMMB;
-        return o;
-    }
-    int constant(u32 v) {
-        const int d = reg();
-        op(O_MOVI, d).imm = v;
-        return d;
-    }
-    int gpr(int n) {
-        const int d = reg();
-        op(O_LDC, d).imm = n * 4;
-        return d;
-    }
-    void gpr(int n, int v) { op(O_STC, -1, v).imm = n * 4; }
-    int fpr(int n) { return loadFpr(n, 8); }
-    int loadFpr(int n, u8 size) {
-        const int d = real(size);
-        Op &o = op(O_LDC, d);
-        o.imm = 152 + n * 8;
-        o.sz = size;
-        return d;
-    }
-    void fpr(int n, int v) {
-        const u8 size = vr[v].sz;
-        Op &o = op(O_STC, -1, v);
-        o.imm = 152 + n * 8;
-        o.sz = size;
-    }
-    Op &store(int base, i64 disp, int v, u8 size, u8 flags = F_CHK) {
-        Op &o = op(O_STG, -1, base, v);
-        o.imm = disp;
-        o.sz = size;
-        o.fl = flags;
-        return o;
-    }
-    Op &storeImm(int base, i64 disp, u32 v, u8 size, u8 flags = F_CHK) {
-        Op &o = store(base, disp, -1, size, flags | F_IMMB);
-        o.lab = int(v);
-        return o;
-    }
-    Op &load(int d, int base, i64 disp, u8 size) {
-        Op &o = op(O_LDG, d, base);
-        o.imm = disp;
-        o.sz = size;
-        return o;
-    }
-    Op &list(u8 code, int d, const std::string &target, std::vector<int> values) {
-        const int at = int(args.size()), target_ = target.empty() ? 0 : sym(target);
-        args.insert(args.end(), values.begin(), values.end());
-        Op &o = op(code, d);
-        o.imm = target_;
-        o.args = at;
-        o.nargs = int(values.size());
-        return o;
-    }
-    void finish() {
-        op(O_RET);
-        warmEnd = int(ops.size());
-    }
-};
-
 // keeps more values alive than there are registers, so the code between has to use stack slots
 struct Pressure {
     Code &code;
@@ -429,316 +318,22 @@ void execute(const Obj &o, Context &context, const std::string &name = "f") {
 void execute(const Code &code, Context &context) { execute(emit({code}), context); }
 
 // ---- random integer programs against an interpreter
-struct Interpreter {
-    const Code &code;
-    Context &context;
+struct Pages : Interpreter {
     std::vector<u8> &memory; // ram pages
-    std::vector<u64> v;
+    Pages(const Code &program, Context &registers, std::vector<u8> &bytes)
+        : Interpreter(program, &registers, flat), memory(bytes) {}
 
-    u32 swap(u32 x, int size) { return size == 1 ? u8(x) : size == 2 ? __builtin_bswap16(u16(x)) : __builtin_bswap32(x); }
-    static bool holds(int cc, u64 a, u64 b, bool test, bool wide) {
-        const i64 sa = wide ? i64(a) : int32_t(a), sb = wide ? i64(b) : int32_t(b);
-        const u64 both = a & b;
-        switch (cc) {
-        case C_B: return !test && a < b;
-        case C_AE: return test || a >= b;
-        case C_E: return test ? !both : a == b;
-        case C_NE: return test ? both : a != b;
-        case C_BE: return test ? !both : a <= b;
-        case C_A: return test ? both : a > b;
-        case C_L: return sa < sb;
-        case C_GE: return sa >= sb;
-        case C_LE: return sa <= sb;
-        case C_G: return sa > sb;
-        }
-        throw std::runtime_error("condition");
+    static u32 swap(u32 x, int size) {
+        return size == 1 ? u8(x) : size == 2 ? __builtin_bswap16(u16(x)) : __builtin_bswap32(x);
     }
-    u64 second(const Op &o) const { return o.fl & F_IMMB ? (o.sz == 8 ? u64(o.imm) : u32(o.imm)) : v[o.b]; }
-
-    void run() {
-        v.assign(code.vr.size(), 0);
-        std::map<int, size_t> labels;
-        for (size_t i = 0; i < code.ops.size(); ++i)
-            if (code.ops[i].code == O_LABEL)
-                labels[code.ops[i].lab] = i;
-        for (size_t i = 0; i < code.ops.size(); ++i) {
-            const Op &o = code.ops[i];
-            const bool wide = o.sz == 8;
-            auto set = [&](u64 x) { v[o.d] = code.vr[o.d].sz == 8 ? x : u32(x); };
-            switch (o.code) {
-            case O_LABEL: break;
-            case O_RET: return;
-            case O_JMP: i = labels.at(o.lab); break;
-            case O_BR:
-            case O_BT:
-                if (holds(o.sub, v[o.a], second(o), o.code == O_BT, wide))
-                    i = labels.at(o.lab);
-                break;
-            case O_SET:
-            case O_SETT: set(holds(o.sub, v[o.a], second(o), o.code == O_SETT, wide)); break;
-            case O_SEL: set(holds(o.sub, v[o.a], second(o), o.fl & F_NEG, wide) ? v[o.c] : v[o.e]); break;
-            case O_MOV: set(v[o.a]); break;
-            case O_MOVI: set(wide ? u64(o.imm) : u32(o.imm)); break;
-            case O_ALU: {
-                const u64 a = v[o.a], b = second(o);
-                set(o.sub == A_ADD ? a + b : o.sub == A_SUB ? a - b : o.sub == A_AND ? a & b : o.sub == A_OR ? a | b : a ^ b);
-                break;
-            }
-            case O_IMUL: set(v[o.a] * second(o)); break;
-            case O_NOT: set(~v[o.a]); break;
-            case O_NEG: set(0 - v[o.a]); break;
-            case O_SH:
-                set(o.sub == S_ROL   ? std::rotl(u32(v[o.a]), int(o.imm))
-                    : o.sub == S_SHL ? v[o.a] << o.imm
-                    : o.sub == S_SHR ? v[o.a] >> o.imm
-                    : wide           ? u64(i64(v[o.a]) >> o.imm)
-                                     : u64(int32_t(v[o.a]) >> o.imm));
-                break;
-            case O_SHV: {
-                const int count = v[o.b] & (o.fl & F_CHK ? 63 : 31);
-                set(o.sub == S_ROL ? std::rotl(u32(v[o.a]), count) : o.sub == S_SHL ? v[o.a] << count : v[o.a] >> count);
-                break;
-            }
-            case O_CLZ: set(std::countl_zero(u32(v[o.a]))); break;
-            case O_EXT: {
-                const u64 a = v[o.a];
-                set(o.sub == E_ZX8    ? u8(a)
-                    : o.sub == E_ZX16 ? u16(a)
-                    : o.sub == E_SX8  ? u64(int8_t(a))
-                    : o.sub == E_SX16 ? u64(int16_t(a))
-                    : o.sub == E_SX32 ? u64(i64(int32_t(a)))
-                                      : u32(a));
-                break;
-            }
-            case O_CRI: {
-                u32 x = (u32(v[o.a]) & ~(0xfu << o.lab)) | u32(second(o)) << o.lab;
-                if (o.c >= 0)
-                    x |= u32(v[o.c]) >> 31 << o.lab;
-                set(x);
-                break;
-            }
-            case O_CRT: {
-                const u32 a = u32(v[o.b]), b = o.fl & F_IMMB ? u32(o.imm) : u32(v[o.c]);
-                const bool less = o.sub ? int32_t(a) < int32_t(b) : a < b;
-                u32 x = (u32(v[o.a]) & ~(0xfu << o.lab)) | (a == b ? 2u : less ? 8u : 4u) << o.lab;
-                if (o.e >= 0)
-                    x |= u32(v[o.e]) >> 31 << o.lab;
-                set(x);
-                break;
-            }
-            case O_LDC: set(context.gpr[o.imm / 4]); break;
-            case O_STC: context.gpr[o.imm / 4] = u32(v[o.a]); break;
-            case O_STCI: context.gpr[o.lab / 4] = u32(o.imm); break;
-            case O_RANGE: set(flat + u32(v[o.a] + o.imm)); break;
-            case O_LDG: {
-                u32 x = 0;
-                std::memcpy(&x, &memory.at(u32(v[o.a] + o.imm) - ram), o.sz);
-                set(swap(x, o.sz));
-                break;
-            }
-            case O_STG: {
-                const u32 x = swap(o.fl & F_IMMB ? u32(o.lab) : u32(v[o.b]), o.sz);
-                const u64 at = o.fl & F_HOST ? v[o.c] + o.args - flat : u32(v[o.a] + o.imm);
-                std::memcpy(&memory.at(at - ram), &x, o.sz);
-                break;
-            }
-            default: throw std::runtime_error("interpreter op " + std::to_string(o.code));
-            }
-        }
+    u64 read(const Op &o, u32 address) override {
+        u32 x = 0;
+        std::memcpy(&x, &memory.at(address - ram), o.sz);
+        return swap(x, o.sz);
     }
-};
-
-class Generator {
-    std::mt19937 random;
-    Code code;
-    std::vector<int> ints, longs;
-    int base = -1, range = -1;
-
-    int pick(int n) { return int(random() % u32(n)); }
-    template <class T> T any(std::initializer_list<T> list) { return list.begin()[pick(int(list.size()))]; }
-    int value() { return ints[pick(int(ints.size()))]; }
-    int wide() { return longs[pick(int(longs.size()))]; }
-    u32 number() {
-        return any<u32>({0u, 1u, 2u, 0xffu, 0x7fu, 0x80u, 0xffffu, 0x7fffffffu, 0x80000000u, 0xffffffffu, u32(random()),
-                         u32(random()) & 0xffffu});
-    }
-    void operand(Op &o) {
-        if (pick(2)) {
-            o.fl |= F_IMMB;
-            o.imm = int32_t(number());
-        } else
-            o.b = value();
-    }
-    u8 condition(bool test) {
-        return test ? any<u8>({C_E, C_NE}) : any<u8>({C_B, C_AE, C_E, C_NE, C_BE, C_A, C_L, C_GE, C_LE, C_G});
-    }
-    void statement() {
-        const int d = value(), a = value();
-        switch (pick(20)) {
-        case 0: code.op(O_MOV, d, a); break;
-        case 1: code.op(O_MOVI, d).imm = number(); break;
-        case 2:
-        case 3:
-        case 4: {
-            Op &o = code.op(O_ALU, d, a);
-            o.sub = any<u8>({A_ADD, A_SUB, A_AND, A_OR, A_XOR});
-            operand(o);
-            break;
-        }
-        case 5: operand(code.op(O_IMUL, d, a)); break;
-        case 6: {
-            Op &o = code.op(O_SH, d, a);
-            o.sub = any<u8>({S_ROL, S_SHL, S_SHR, S_SAR});
-            o.imm = 1 + pick(31);
-            break;
-        }
-        case 7: {
-            const int count = value();
-            Op &o = code.op(O_SHV, d, a, count);
-            o.sub = any<u8>({S_ROL, S_SHL, S_SHR});
-            o.fl = o.sub != S_ROL && pick(2) ? F_CHK : 0;
-            break;
-        }
-        case 8: code.op(any<u8>({O_NOT, O_NEG, O_CLZ}), d, a); break;
-        case 9: code.op(O_EXT, d, a).sub = any<u8>({E_ZX8, E_ZX16, E_SX8, E_SX16, E_MOV32}); break;
-        case 10: {
-            const bool test = pick(2);
-            Op &o = code.op(test ? O_SETT : O_SET, d, a);
-            o.sub = condition(test);
-            operand(o);
-            break;
-        }
-        case 11: {
-            const int x = value(), y = value();
-            Op &o = code.op(O_SEL, d, a);
-            operand(o);
-            o.c = x;
-            o.e = y;
-            o.fl |= pick(2) ? F_NEG : 0;
-            o.sub = condition(o.fl & F_NEG);
-            break;
-        }
-        case 12: {
-            const int so = pick(2) ? value() : -1;
-            Op &o = code.op(O_CRI, d, a);
-            if (pick(2)) {
-                o.fl = F_IMMB;
-                o.imm = pick(16);
-            } else
-                o.b = value();
-            o.c = so;
-            o.lab = pick(8) * 4;
-            break;
-        }
-        case 13: {
-            const int x = value(), so = pick(2) ? value() : -1;
-            Op &o = code.op(O_CRT, d, a, x);
-            if (pick(2)) {
-                o.fl = F_IMMB;
-                o.imm = int32_t(number());
-            } else
-                o.c = value();
-            o.e = so;
-            o.sub = u8(pick(2));
-            o.lab = pick(8) * 4;
-            break;
-        }
-        case 14:
-        case 15: {
-            const u8 size = any<u8>({1, 2, 4});
-            code.load(d, base, pick(256) * 4, size);
-            if (pick(2))
-                store(d, size);
-            break;
-        }
-        case 16:
-        case 17: {
-            const u8 size = any<u8>({1, 2, 4});
-            const int count = 1 + pick(10), kind = pick(3), at = pick(64) * 4;
-            const u32 constant = number();
-            for (int i = 0; i < count; ++i) { // runs of neighbours, some of them equal
-                if (kind == 0)
-                    code.storeImm(base, at + i * size, pick(8) ? constant : number(), size, pick(4) ? F_CHK : 0);
-                else if (kind == 1)
-                    code.store(base, at + i * size, a, size, pick(4) ? F_CHK : 0);
-                else {
-                    Op &o = code.store(base, at + i * size, pick(8) ? a : value(), size, F_HOST);
-                    o.c = range;
-                    o.args = at + i * size;
-                }
-            }
-            break;
-        }
-        case 18: {
-            const int l = wide(), m = wide();
-            code.op(O_EXT, l, a).sub = E_SX32;
-            Op &o = code.op(O_ALU, m, m, l);
-            o.sub = any<u8>({A_ADD, A_SUB, A_XOR});
-            o.sz = 8;
-            break;
-        }
-        case 19: {
-            const int l = wide();
-            Op &o = code.op(O_SH, l, wide());
-            o.sub = any<u8>({S_SHL, S_SHR, S_SAR});
-            o.imm = 1 + pick(63);
-            o.sz = 8;
-            code.op(O_EXT, d, l).sub = E_MOV32;
-            break;
-        }
-        }
-    }
-    void store(int v, u8 size) { code.store(base, pick(256) * 4, v, size, pick(2) ? F_CHK : 0); }
-    void block(int depth) {
-        for (int i = 3 + pick(8); i > 0; --i) {
-            const int kind = depth ? pick(10) : 9;
-            if (kind == 0) { // if, else
-                const int other = code.nlab++, end = code.nlab++;
-                branch(other);
-                block(depth - 1);
-                code.op(O_JMP).lab = end;
-                code.op(O_LABEL).lab = other;
-                block(depth - 1);
-                code.op(O_LABEL).lab = end;
-            } else if (kind == 1) { // loop
-                const int counter = code.constant(u32(1 + pick(4))), head = code.nlab++;
-                code.op(O_LABEL).lab = head;
-                block(depth - 1);
-                code.imm(O_ALU, counter, counter, 1).sub = A_SUB;
-                Op &o = code.imm(O_BR, -1, counter, 0);
-                o.sub = C_NE;
-                o.lab = head;
-            } else
-                statement();
-        }
-    }
-    void branch(int to) {
-        const bool test = pick(2);
-        Op &o = code.op(test ? O_BT : O_BR, -1, value());
-        o.sub = condition(test);
-        operand(o);
-        o.lab = to;
-    }
-
-  public:
-    explicit Generator(u32 seed) : random(seed) {}
-    Code make(int count) {
-        for (int i = 0; i < count; ++i)
-            ints.push_back(code.gpr(i));
-        for (int i = 0; i < 4; ++i) {
-            longs.push_back(code.reg(8));
-            code.op(O_EXT, longs.back(), value()).sub = E_SX32;
-        }
-        base = code.constant(ram);
-        range = code.reg(8);
-        Op &o = code.op(O_RANGE, range, base);
-        o.lab = 4096;
-        o.sz = 8;
-        block(3);
-        for (int i = 0; i < count; ++i)
-            code.gpr(i, ints[i]);
-        code.finish();
-        return code;
+    void write(const Op &o, u32 address, u64 v) override {
+        const u32 x = swap(u32(v), o.sz);
+        std::memcpy(&memory.at(address - ram), &x, o.sz);
     }
 };
 
@@ -755,7 +350,7 @@ void randomPrograms() {
             x = u8(random());
         Context expected = start, actual = start;
         after = before;
-        Interpreter{code, expected, after, {}}.run();
+        Pages(code, expected, after).run();
         std::memcpy(host(ram), before.data(), before.size());
         execute(code, actual);
         const std::string where = "program " + std::to_string(seed);

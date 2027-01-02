@@ -20,6 +20,14 @@ public sealed class LinkLineTests : IDisposable
         Assert.Equal(["/work/game/a.o", "/work/code/b.o"], LinkLine.Expand(["{objects}", "{game-runtime}"], Parts(null)));
     }
 
+    [Fact]
+    public void An_archive_option_goes_together_with_the_archive()
+    {
+        string[] template = ["-force_load", "{cpu}/lib.a", "-force_load", "{game-runtime}", "-o", "{out}"];
+        Assert.Equal(["-force_load", "/sdk/lib/v3/lib.a", "-force_load", "/games/lib.a", "-o", "/out/Game"], LinkLine.Expand(template, Parts("/games/lib.a")));
+        Assert.Equal(["-force_load", "/sdk/lib/v3/lib.a", "-o", "/out/Game"], LinkLine.Expand(template, Parts(null)));
+    }
+
     [Theory]
     [InlineData("""{"schema":1,"arguments":["{out}","{objects}"]}""")]
     [InlineData("""{"schema":1,"arguments":["{out}","{objects}","{objects}","{game-runtime}"]}""")]

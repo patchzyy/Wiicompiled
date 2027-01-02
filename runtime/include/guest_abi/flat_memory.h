@@ -42,13 +42,9 @@ inline constexpr uintptr_t kFixedFlatGuestBase = 0x0000'0010'0000'0000ull;
 // configuration, guest-view page protection cannot safely represent per-Wii-
 // page MMIO, deferred-read, or executable-write state, so general translated
 // accesses must use the checked Memory::* path.
-// Windows user mode and x86-64 always use a 4 KiB base page, so those builds
-// fold this to a compile-time false: it appears in every flat access and must
-// not become a hot-path load. Only AArch64, where the page size is a kernel
-// configuration (4/16/64 KiB), has to probe it at runtime.
-#if defined(_WIN32) || defined(__x86_64__)
-#define MKW_GUEST_FLAT_FIXED_PAGE_SIZE 1
-#endif
+// Windows user mode and x86-64 always use a 4 KiB base page. AArch64 kernels use 4, 16 or 64 KiB, and
+// its translated code reads through the page tables, which never trap, so it takes the checked path for
+// every size. This appears in every flat access, so it is a constant.
 
 // D-form accesses (`base + d`, d a signed 16-bit displacement) may skip the 32-bit wrap of
 // base + d and address host base + zext(base) + sext(d) directly, which lets the host compiler fold
@@ -69,11 +65,10 @@ inline constexpr bool kFlatWrapsAccess = kFlatFoldsDisplacement;
 #endif
 inline constexpr uint64_t kFlatWrapGuardSize = 0x10000;  // one allocation granule, covers |d| <= 32 KiB + 8
 
-#if defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
+#if defined(_WIN32) || defined(__x86_64__)
 inline constexpr bool RequiresCheckedAccess() noexcept { return false; }
 #else
-extern bool g_requiresCheckedAccess;
-inline bool RequiresCheckedAccess() noexcept { return g_requiresCheckedAccess; }
+inline constexpr bool RequiresCheckedAccess() noexcept { return true; }
 #endif
 
 } // namespace GuestFlat

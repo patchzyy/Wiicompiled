@@ -52,7 +52,7 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
     message(FATAL_ERROR "WiiCompiled only supports Release builds")
 endif()
 
-option(MKW_BUILD_SDK "Build the native SDK for one x86-64 profile" OFF)
+option(MKW_BUILD_SDK "Build the native SDK for one processor level" OFF)
 if(MKW_BUILD_SDK AND MKW_PLATFORM_WINDOWS)
     # apply to fastgen and every locally built dependency, including SDL
     add_link_options(-Wl,--no-insert-timestamp)

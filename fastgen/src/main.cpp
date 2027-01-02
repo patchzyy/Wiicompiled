@@ -1,4 +1,5 @@
 // translate the selected shard graph, then publish its objects and inventory together
+#include "a64.h"
 #include "driver.h"
 #include "dsp.h"
 #include "reader.h"
@@ -21,7 +22,7 @@ void finish_object(Job &job, Obj &object) {
     if (object.text.empty())
         throw std::runtime_error("empty object");
     job.bytes = object.text.size();
-    auto bytes = g_windows ? write_coff(object) : write_elf(object);
+    auto bytes = g_windows ? write_coff(object) : g_macos ? write_macho(object) : write_elf(object);
     write_file(job.output, {reinterpret_cast<const char *>(bytes.data()), bytes.size()});
 
     std::vector<bool> defined(object.names.size());
@@ -120,8 +121,10 @@ void compile_chunk(sv chunk, const Function &expected, CallTraits &traits, Lexer
             }
 
             size_t first = object.defs.size();
-            Back back(function, object);
-            back.run();
+            if (g_arm64)
+                ArmBack(function, object).run();
+            else
+                Back(function, object).run();
             check_definition(object, first, definition, expected);
         }
     } catch (...) {
@@ -219,7 +222,13 @@ void compile_all(std::vector<Job> &jobs, const Options &options, const CallTable
         }
     };
     {
-        std::vector<std::jthread> workers;
+        // older apple libraries have no jthread
+        struct Workers : std::vector<std::thread> {
+            ~Workers() {
+                for (auto &thread : *this)
+                    thread.join();
+            }
+        } workers;
         auto count = std::min<size_t>(options.threads, jobs.size());
         for (size_t i = 1; i < count; ++i)
             workers.emplace_back(worker);
