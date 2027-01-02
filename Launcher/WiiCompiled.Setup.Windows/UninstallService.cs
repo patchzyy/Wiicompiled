@@ -8,6 +8,7 @@ internal static class UninstallService
 {
     public static void StartWorker(string installDirectory, bool quiet = false)
     {
+        new Installation(installDirectory).EnsureCanUninstall();
         var source = Environment.ProcessPath ?? throw new InvalidOperationException("Cannot locate the uninstaller.");
         var temporary = Path.Combine(Path.GetTempPath(), $"WiiCompiled-Uninstall-{Guid.NewGuid():N}.exe");
         File.Copy(source, temporary, overwrite: true);
@@ -28,6 +29,7 @@ internal static class UninstallService
     public static int RunWorker(string installDirectory, bool quiet)
     {
         installDirectory = Path.GetFullPath(installDirectory);
+        new Installation(installDirectory).EnsureCanUninstall();
         Thread.Sleep(750);
         TryCleanup("remove shortcuts", quiet, ShellIntegration.RemoveShortcuts);
 

@@ -315,6 +315,11 @@ public sealed class WindowsSetupTests : IDisposable
         var config = Setup.ConfigPath;
         var save = FakeSdk.Write(Path.Combine(Portable, "UserData", "NAND", "rksys.dat"), "save");
         File.AppendAllText(config, "\n[video]\nwidescreen = true\n");
+        // the folder around the setup is not one, and its files belong to the player
+        Assert.Throws<InvalidOperationException>(() => UninstallService.RunWorker(Portable, quiet: true));
+        Assert.Throws<InvalidOperationException>(() => UninstallService.StartWorker(Portable, quiet: true));
+        Assert.True(File.Exists(save));
+        Setup.EnsureCanUninstall();
         // the whole uninstaller would also remove the shortcuts of the real user
         Assert.Null(UninstallService.RemoveInstallation(Setup.Root, quiet: true));
         Assert.False(Directory.Exists(Setup.Root));

@@ -47,6 +47,13 @@ internal sealed class Installation
                 "Choose an empty folder, or move those files away and run setup again.");
     }
 
+    /// <summary>Refuses to uninstall a folder that no setup made. One that is already gone or empty is fine.</summary>
+    public void EnsureCanUninstall()
+    {
+        if (!Directory.Exists(Root) || WasInstalled || !Directory.EnumerateFileSystemEntries(Root).Any()) return;
+        throw new InvalidOperationException($"{Root} is not a WiiCompiled installation, so nothing was removed.");
+    }
+
     // damaged installations count too, setup is what repairs them
     private bool WasInstalled =>
         ReadInstallState() is { SchemaVersion: > 0 } ||
