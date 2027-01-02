@@ -94,9 +94,7 @@ void manifest(const fs::path &shards) {
     invalid("shared\tdsp\tdsp_programs.cpp\t2", "consecutive");
     invalid("mod\tregistration\tmod/r.cpp\t3", "duplicate");
     invalid("base\tfunction\tbase/b.cpp\tother\textra", "four tab-separated");
-    invalid("shared\tauxiliary\tcommon/a.cpp\tprobe", "audit mode");
-    auto audit = read_manifest(path, shards, "mod", true);
-    require(!audit.front().functions.at(1).registered, "expected auxiliary definition");
+    invalid("shared\tauxiliary\tcommon/new.cpp\tprobe", "unknown record type");
     invalid("mod\tfunction\tmod/missing.cpp\tother", "missing shard");
     write_file(path, "fastgen\t2\n");
     rejects([&] { read("base"); }, "version");

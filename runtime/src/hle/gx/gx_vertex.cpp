@@ -403,7 +403,7 @@ static void GxBeginImpl(uint32_t t, uint32_t vf, uint32_t nv);
 extern "C" void GX__Begin_HLE(uint32_t t, uint32_t vf, uint32_t nv) {
     const uint8_t opcode = static_cast<uint8_t>(t | vf);
     nv = static_cast<uint16_t>(nv);
-    if (Netplay::Probe::current) Netplay::Probe::current->Draw((uint32_t(opcode) << 16) | nv);
+    if (Netplay::Probe::current) Netplay::Probe::current->Add((uint32_t(opcode) << 16) | nv);
     if(IsDisplayListActive()){
         FlushDisplayListLayout();
         WriteDisplayListData(opcode, 1);

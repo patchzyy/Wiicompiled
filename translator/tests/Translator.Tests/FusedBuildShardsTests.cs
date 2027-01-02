@@ -18,7 +18,7 @@ public sealed class FusedBuildShardsTests
         var shards = Path.Combine(generated, "build_shards");
         var nativeSources = Path.Combine(workspace.Root, "runtime", "src");
 
-        // Both runs write to the same paths: shards.cmake records the absolute shard root.
+        // Both runs write to the same paths: their records hold absolute paths.
         workspace.RunChecked(workspace.TranslateBaseArguments());
         workspace.RunChecked(
         [
@@ -35,7 +35,6 @@ public sealed class FusedBuildShardsTests
         var fused = Snapshot(generated);
 
         Assert.Contains(twoStep.Keys, static path => path.StartsWith("build_shards/", StringComparison.Ordinal));
-        Assert.Contains("build_shards/shards.cmake", twoStep.Keys);
         Assert.Contains("build_shards/fastgen.tsv", twoStep.Keys);
         Assert.Equal(twoStep.Keys, fused.Keys);
         foreach (var (path, bytes) in twoStep)

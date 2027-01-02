@@ -2,10 +2,8 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest import mock
 
-import package_sdk
-from package_sdk import CPUS, EXE, REPO, fingerprints, inventory, proven_kinds
+from package_sdk import EXE, fingerprints, inventory
 from sdk_link import stage_link
 from test_sdk_versions import check_versions
 
@@ -14,25 +12,14 @@ class SdkPackagingTests(unittest.TestCase):
     sources = {group: group for group in ("compile", "translator", "glue", "runtime", "native")}
 
     def test_shared_fingerprints_exclude_other_games(self):
-        files = {"tools/fastgen": "first", "lib/v2/kinds.txt": "proven", "assets/common/dsp_coef.bin": "dsp"}
+        files = {"tools/fastgen": "first", "lib/v2/helpers.txt": "helpers", "assets/common/dsp_coef.bin": "dsp"}
         before = fingerprints(files, self.sources)
         files.update({"lib/v2/games/ABC/libmkw_runtime.a": "code", "assets/games/ABC/icon": "icon",
                       "workspace/runtime/src/games/ABC/ABCP01-0/recomp.yml": "version"})
         self.assertEqual(before, fingerprints(files, self.sources))
-        for key in ("lib/v3/libfastgen_support.a", "lib/v2/helpers.txt", "lib/v2/kinds.txt",
+        for key in ("lib/v3/libfastgen_support.a", "lib/v2/helpers.txt",
                     "lib/v3/link.json", "tools/ld.lld", "tools/fastgen"):
             self.assertNotEqual(before[1]["compile"], fingerprints({**files, key: "second"}, self.sources)[1]["compile"])
-
-    def test_every_system_ships_its_own_proven_kinds(self):
-        with TemporaryDirectory() as temp:
-            root = Path(temp)
-            (root / "v3.txt").write_text("a list for every system", encoding="utf-8")
-            for rid in ("win-x64", "linux-x64"):
-                (root / rid).mkdir()
-                (root / rid / "v3.txt").write_text(rid, encoding="utf-8")
-                with mock.patch.object(package_sdk, "RID", rid):
-                    self.assertEqual(proven_kinds(root, "v3").read_text(encoding="utf-8"), rid)
-                    self.assertTrue(all(proven_kinds(REPO / "tests/exam/kinds", cpu).is_file() for cpu in CPUS))
 
     def test_source_changes_affect_their_component_and_netplay(self):
         netplay, shared = fingerprints({}, self.sources)

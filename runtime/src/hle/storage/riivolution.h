@@ -25,9 +25,6 @@ void Initialize();
 // null for a game without a mod
 const std::shared_ptr<PackFiles>& Pack();
 
-// names the mod, its options and its exact files. empty without one
-std::string ModId();
-
 // folders that look like the disc, highest priority first. they outrank the mod.
 const std::vector<std::filesystem::path>& OverlayRoots();
 

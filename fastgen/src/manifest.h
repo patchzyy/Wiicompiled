@@ -68,7 +68,6 @@ inline bool identifier(sv name) {
 
 struct Function {
     std::string name;
-    bool registered;
     std::vector<std::string> variants, aliases;
 };
 
@@ -98,8 +97,7 @@ inline bool shard_path(sv path) {
 }
 
 // both profiles can contain a definition with the same name, but neither can shadow shared code
-inline std::vector<Source> read_manifest(const fs::path &manifest, const fs::path &shards, sv profile,
-                                         bool audit = false) {
+inline std::vector<Source> read_manifest(const fs::path &manifest, const fs::path &shards, sv profile) {
     std::map<std::string, Source, std::less<>> files;
     std::unordered_set<std::string> baseNames, modNames;
     Source *previous = nullptr;
@@ -114,10 +112,8 @@ inline std::vector<Source> read_manifest(const fs::path &manifest, const fs::pat
             throw std::runtime_error("unknown profile: " + std::string(scope));
         if (type == "dsp" ? (scope != "shared" || path != "dsp_programs.cpp") : !shard_path(path))
             throw std::runtime_error("invalid source path: " + std::string(path));
-        if (type == "auxiliary" && !audit)
-            throw std::runtime_error("auxiliary definitions are only allowed in audit mode");
         bool attached = type == "variant" || type == "alias";
-        sv category = attached || type == "auxiliary" ? "function" : type;
+        sv category = attached ? "function" : type;
         auto [it, first] = files.try_emplace(std::string(path));
         Source &source = it->second;
         if (first) {
@@ -135,7 +131,7 @@ inline std::vector<Source> read_manifest(const fs::path &manifest, const fs::pat
                 (scope != "base" && !modNames.insert(name).second))
                 throw std::runtime_error("duplicate symbol: " + name);
             if (!attached)
-                source.functions.push_back({std::move(name), type == "function", {}, {}});
+                source.functions.push_back({std::move(name), {}, {}});
             else if (&source != previous || source.functions.empty())
                 throw std::runtime_error("missing preceding function for " + name);
             else if (type == "alias")

@@ -1,8 +1,5 @@
 #include "perf_stats.h"
 
-#include "gx_worker.h"
-#include "perf_thread.h"
-#include "replay.h"
 #include "runtime_log.h"
 
 #include <aurora/gfx.h>
@@ -82,7 +79,6 @@ bool LoggingEnabled() noexcept {
 std::array<std::atomic<int64_t>, kSiteCount> g_frameSiteNs{};
 
 struct FrameTrace {
-    ThreadMeter game, gx, audio;
     std::FILE* frames = nullptr;
     std::FILE* presents = nullptr;
     Clock::time_point start{};
@@ -185,9 +181,7 @@ FrameTrace* Trace() noexcept {
             std::fprintf(state.frames, ",w_%s", name);
         }
         std::fprintf(state.frames, ",pictures,skip_due,skip_admit,late_frames,low_match,delay_ms,prep_ms,gpu_ms,stalls,stride,vblank_ms,refresh_ms,"
-                                  "matchable,matches,frozen,moved,turned,spinning,changed,flat,placed,carried,particles,new_particles,cuts,"
-                                  "replay_frame,game_ns,game_ticks,game_instructions,gx_ns,gx_ticks,gx_instructions,"
-                                  "audio_ns,audio_ticks,audio_instructions\n");
+                                  "matchable,matches,frozen,moved,turned,spinning,changed,flat,placed,carried,particles,new_particles,cuts\n");
         std::fprintf(state.presents, "t_ms,interval_ms,wait_ms,interpolated,late_ms,slack_ms,wake_late_ms,acquire_ms,call_ms,acq_start_ms,content_ms\n");
         std::thread(WriterMain, &state).detach();
         return &state;
@@ -204,8 +198,6 @@ double MsSince(Clock::time_point start, uint64_t nanos) noexcept {
 
 void WriteTrace(Clock::time_point now, double intervalMs, double busyMs, const FrameTiming& timing) noexcept {
     FrameTrace& trace = *Trace();
-    thread_local ThreadMeter::Registration game(trace.game);
-    const ThreadSample samples[] = {trace.game.Read(), trace.gx.Read(), trace.audio.Read()};
     const double t = std::chrono::duration<double, std::milli>(now - trace.start).count();
     Appendf(trace.framesBuf, "%llu,%.3f,%.3f,%.3f,%u,%d,%.3f,%.3f,%.3f",
             static_cast<unsigned long long>(trace.frameIndex++), t, intervalMs, busyMs, timing.retracesElapsed,
@@ -233,16 +225,10 @@ void WriteTrace(Clock::time_point now, double intervalMs, double busyMs, const F
             pictures.delayMs, pictures.preparationMs, pictures.pictureWorkMs,
             static_cast<unsigned long long>(pictures.stalls), pictures.stride,
             vblankNanos != 0 ? MsSince(trace.start, vblankNanos) : 0.0, static_cast<double>(periodNanos) / 1e6);
-    Appendf(trace.framesBuf, ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%llu", diag.matchable, diag.matches, diag.frozen,
+    Appendf(trace.framesBuf, ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%llu\n", diag.matchable, diag.matches, diag.frozen,
             diag.frozenMoved, diag.frozenTurned, diag.spinning, diag.changed, diag.flat, diag.placed, diag.carried,
             diag.particles, diag.newParticles,
             static_cast<unsigned long long>(diag.cuts));
-    Appendf(trace.framesBuf, ",%lld", Replay::Active() ? static_cast<long long>(Replay::Frame()) : -1LL);
-    for (const auto& sample : samples) {
-        Appendf(trace.framesBuf, ",%lld,%lld,%lld", static_cast<long long>(sample.cpuNs),
-                static_cast<long long>(sample.ticks), static_cast<long long>(sample.instructions));
-    }
-    trace.framesBuf += '\n';
 
     // Enough for a multi-frame stall at 360 FPS; the trace drops rows past this.
     static std::array<AuroraPresentSample, 256> presents{};
@@ -399,17 +385,8 @@ void AddWait(WaitSite site, Clock::duration wait) noexcept {
 }
 
 void OnGxWorkerFrame() noexcept {
-    if (TraceEnabled() && GxWorker::OnWorker()) {
-        thread_local ThreadMeter::Registration gx(Trace()->gx);
-    }
     if (LoggingEnabled()) {
         g_gxWorkerCpuTicks.store(ThreadCpuTicks(), std::memory_order_relaxed);
-    }
-}
-
-void OnAudioWorkerStart() noexcept {
-    if (TraceEnabled()) {
-        thread_local ThreadMeter::Registration audio(Trace()->audio);
     }
 }
 

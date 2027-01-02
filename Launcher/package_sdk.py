@@ -111,18 +111,12 @@ def stage_assets(args, stage):
     copy(REPO / catalog, stage / "workspace" / catalog)
 
 
-def proven_kinds(folder, cpu):
-    # fastgen writes other code for each system, so a list only counts for its own
-    return folder / RID / (cpu + ".txt")
-
-
 def stage_profile(args, stage, cpu, games):
     build = args.build / cpu
     destination = stage / "lib" / cpu
     destination.mkdir(parents=True)
     stage_link(build, destination, WINDOWS)
     copy(build / "fastgen/support/helpers.txt", destination / "helpers.txt")
-    copy(proven_kinds(args.kinds_dir, cpu), destination / "kinds.txt")
     archives = set()
     for line in (build / "sdk-games.txt").read_text(encoding="utf-8").splitlines():
         game, path = line.split("|", 1)
@@ -185,8 +179,7 @@ def fingerprints(files, sources):
             group = "runtime"
         elif name.startswith("resources/"):
             group = "glue"
-        elif name.startswith("tools/") or name.endswith(("/link.json", "/helpers.txt", "/kinds.txt",
-                                                          "/libfastgen_support.a")):
+        elif name.startswith("tools/") or name.endswith(("/link.json", "/helpers.txt", "/libfastgen_support.a")):
             group = "compile"
         else:
             group = "native"
@@ -240,8 +233,6 @@ def main():
     parser.add_argument("--redist", type=Path, required=WINDOWS)
     parser.add_argument("--dependencies", type=Path, required=WINDOWS)
     parser.add_argument("--version", default="")
-    parser.add_argument("--kinds-dir", type=Path, default=REPO / "tests/exam/kinds",
-                        help="folder with <system>/<processor>.txt")
     args = parser.parse_args()
     if platform.system() not in ("Linux", "Windows") or platform.machine().lower() not in ("x86_64", "amd64"):
         parser.error("requires x86-64 Windows or Linux")

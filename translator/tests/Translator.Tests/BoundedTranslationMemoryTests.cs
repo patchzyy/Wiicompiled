@@ -29,7 +29,7 @@ public sealed class BoundedTranslationMemoryTests : IDisposable
         string[] bundled = ["--production-source-bundle", Path.Combine(generated, "base_translation_sources.bin"), "--no-function-files"];
         string[] fused = ["--emit-build-shards", shards, "--native-source-dir", nativeSources];
 
-        // the paths stay the same for every run, since shards.cmake holds the shard folder
+        // the paths stay the same for every run, since the records hold absolute paths
         (SortedDictionary<string, byte[]> Files, string Output) Translate(bool bounded, int threads, params string[] extra)
         {
             if (Directory.Exists(generated)) Directory.Delete(generated, recursive: true);

@@ -20,7 +20,7 @@ set(_probe "${CMAKE_CURRENT_BINARY_DIR}/sdk_probe.cpp")
 file(CONFIGURE OUTPUT "${_probe}" CONTENT "int main() { return 0; }\n")
 add_executable(mkw_sdk_probe EXCLUDE_FROM_ALL "${_probe}" $<TARGET_OBJECTS:mkw_sdk_cpu>)
 target_link_libraries(mkw_sdk_probe PRIVATE mkw_runtime fastgen_support)
-mkw_runtime_link_dependencies(mkw_sdk_probe PRIVATE)
+mkw_runtime_link_dependencies(mkw_sdk_probe)
 set(_capture "${MKW_RUNTIME_SOURCE_DIR}/../Launcher/sdk_link.py")
 set_target_properties(mkw_sdk_probe PROPERTIES
     CXX_LINKER_LAUNCHER "${Python3_EXECUTABLE};${_capture}"

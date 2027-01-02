@@ -5,10 +5,7 @@ using Translator.Core.Translation;
 
 namespace Translator.Tests;
 
-/// <summary>
-/// Programs for the runtime helpers and template arguments the opcode sweep does not reach.
-/// verify_fastgen_helpers.py reads the exported text and reports every form that is still missing.
-/// </summary>
+/// <summary>Programs for the runtime helpers and template arguments the opcode sweep does not reach.</summary>
 internal static class FastgenHelperCorpus
 {
     private const uint First = 0x80100000;

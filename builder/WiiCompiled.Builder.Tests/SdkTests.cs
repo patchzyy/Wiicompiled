@@ -25,7 +25,7 @@ public sealed class SdkTests : IDisposable
     [Fact]
     public async Task A_changed_or_missing_file_is_found()
     {
-        var path = Path.Combine(_files.Sdk, "lib", "v3", "kinds.txt");
+        var path = Path.Combine(_files.Sdk, "lib", "v3", "helpers.txt");
         File.WriteAllText(path, "changed");
         Assert.Equal(BuildError.SdkDamaged, await CheckFails());
         File.Delete(path);

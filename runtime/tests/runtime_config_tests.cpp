@@ -65,27 +65,6 @@ int main() {
         if (!Require(session.dvdRoot == "disc" && session.widescreen == false && session.resolutionMultiplier == 2.0f &&
                      session.vsync == true && session.frameInterpolationFps == 120,
                      "netplay changed the local game or display settings")) return 1;
-
-        Replay::Plan plan;
-        plan.recording = true;
-        plan.network = true;
-        auto replay = offline;
-        RuntimeConfigFile::ApplyReplaySettings(replay, plan);
-        if (!Require(replay.networkEnabled == true && replay.discordPresenceEnabled == false &&
-                     replay.overlayRoots == offline.overlayRoots && replay.gxWorker == offline.gxWorker &&
-                     replay.vsync == offline.vsync && replay.wiiIrSensitivity == 5 && replay.wiiRumble == false,
-                     "recording on the player's clock changed how the game runs")) return 1;
-        plan.recording = plan.network = false;
-        plan.virtualClock = true;
-        plan.source = Replay::Recording{"RMCE01", false, false, {false, true, false, true, 2, 7}};
-        replay = offline;
-        RuntimeConfigFile::ApplyReplaySettings(replay, plan);
-        if (!Require(replay.networkEnabled == false && replay.gxWorker == false && replay.audioMixWorker == false &&
-                     replay.vsync == false && replay.extraMemory == false && replay.widescreen == true &&
-                     replay.wiiSensorBarAbove == false && replay.wiiRumble == true && replay.wiiIrSensitivity == 2 &&
-                     replay.wiiSpeakerVolume == 7 && replay.wiiRemotes == false &&
-                     replay.overlayRoots == offline.overlayRoots,
-                     "playback didn't use the recorded settings")) return 1;
     }
     {
         std::istringstream input("[audio]\nvolume = 0.25\nps4_speaker_volume = 0.5\nps5_speaker_volume = 1\n"

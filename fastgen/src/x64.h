@@ -9,29 +9,9 @@ struct Back : Asm, Plan {
 
     int frameSize = 0;
 
-    // where the code of every op went, see places.h. only kept for an audit, the code is the same without it
-    enum class Path : u8 {
-        Normal,
-        Checked, // the copy of a shared check's region
-        Run,     // one store of a run that shares its value
-        Split    // one store of a fill that reaches a second page
-    };
-    struct Trace {
-        int op; // -1 = something else starts here
-        Path path;
-        bool leaves; // what follows may not run
-        int slow;    // label of its slow path, -1 = none or several
-    };
-    static bool silent(const Op &o) { return o.code == O_NOP || o.code == O_WIT; } // never has code, so no kind either
-    bool audit = false;
-    std::vector<Trace> traces; // each with three marks: begin, behind the last jump to a slow path, end
-
-    std::vector<bool> tails; // calls that were left as a jump
-
     void run() {
         allocate();
         plan();
-        tails.assign(F.ops.size(), false);
         layout();
         siteBase = i64(O.data.size());
         for (int i = 0; i < F.sites; i++)
@@ -47,7 +27,6 @@ struct Back : Asm, Plan {
         stubs.clear();
         colds.clear();
         open.clear();
-        traces.clear();
         const size_t firstReloc = O.rt.size();
         frame.enter(*this);
         for (size_t i = 0; i < F.ops.size(); i++)
@@ -63,12 +42,6 @@ struct Back : Asm, Plan {
     }
 
 private:
-    struct Start { // of the code of one op
-        size_t jump, stub;
-        u32 at;
-    };
-    Start start() const { return {jumps.size(), stubs.size(), here()}; }
-
     static constexpr int flatBase = R15;
     static constexpr i64 flatValue = 1ll << 44;
     static constexpr u32 mmio = 0xcc000000u, mmioSize = 0x02000000u;
@@ -456,13 +429,11 @@ private:
             store_raw(m, RDX, sz);
     }
     // every store of a run on its own, a register is already spread
-    void singles(const Fill &f, Start from, Path path) {
+    void singles(const Fill &f) {
         Mem m = target(f);
         for (int i : f.members) {
             storePart(f, m, F.ops[i].sz);
             m.disp += F.ops[i].sz;
-            trace(size_t(i), from, path);
-            from = start();
         }
     }
     // all of it at once, only inside one page
@@ -498,11 +469,10 @@ private:
     void fill(size_t i) {
         const Fill &f = fills[action[i]];
         const Op &o = F.ops[i];
-        const Start from = start();
         if (f.value >= 0)
             spread(f);
         if (f.way == Fill::Run) {
-            singles(f, from, Path::Run);
+            singles(f);
             return;
         }
         int back = -1;
@@ -517,7 +487,6 @@ private:
         wideStores(f);
         if (back >= 0)
             bind(back);
-        trace(i, from);
     }
     void twoWords(const Op &o) {
         const int first = F.args[o.args], second = F.args[o.args + 1];
@@ -611,44 +580,16 @@ private:
         const Region r = regions[cold.region];
         const u32 begin = here();
         bind(cold.label);
-        traceBreak();
         open = cold.open;
         for (int i = r.first; i <= r.last; i++) {
-            const Start from = start();
             if (r.range && i == r.first)
                 nullHost(F.ops[i]);
             else
                 emit(F.ops[i]);
-            trace(size_t(i), from, Path::Checked);
         }
         jmp(cold.back);
         open.clear();
         protect(cold.open, begin);
-    }
-    void trace(size_t i, const Start &from, Path path = Path::Normal) {
-        if (!audit || silent(F.ops[i]))
-            return;
-        u32 past = from.at;
-        int slow = -1;
-        for (size_t k = from.jump; k < jumps.size(); k++) {
-            const int to = jumps[k].label;
-            bool slowPath = !colds.empty() && colds.back().label == to;
-            for (size_t s = from.stub; s < stubs.size(); s++)
-                slowPath |= stubs[s].label == to;
-            if (!slowPath)
-                continue;
-            slow = past == from.at || slow == to ? to : -1;
-            past = jumps[k].pos + jumps[k].size();
-        }
-        const Op &o = F.ops[i];
-        traces.push_back({int(i), path, isBranch(o) || isCall(o) || o.code == O_RET || mayCall(i), slow});
-        marks.insert(marks.end(), {from.at, past, here()});
-    }
-    void traceBreak() {
-        if (!audit)
-            return;
-        traces.push_back({-1, Path::Normal, true, -1});
-        marks.insert(marks.end(), 3, here());
     }
     void nullHost(const Op &o) {
         rr(0x33, RAX, RAX);
@@ -708,9 +649,7 @@ private:
             rr(0x33, RAX, RAX);
             break;
         case Stub::Split:
-            traceBreak();
-            singles(fills[s.fill], start(), Path::Split);
-            traceBreak();
+            singles(fills[s.fill]);
             break;
         }
         jmp(s.back);
@@ -838,25 +777,15 @@ private:
         const Op &o = F.ops[i];
         if (zone[i] >= 0)
             return hotRegion(zone[i]);
-        const Start from = start();
-        if (o.code == O_PARAM) {
-            const size_t last = parameters(i);
-            for (size_t k = i; k <= last; k++)
-                if (F.ops[k].code == O_PARAM)
-                    trace(k, from);
-            return last;
-        }
-        if (o.code == O_JMP && jumpsToNext(i)) {
-            trace(i, from);
+        if (o.code == O_PARAM)
+            return parameters(i);
+        if (o.code == O_JMP && jumpsToNext(i))
             return i;
-        }
         if ((o.code == O_CALLG || o.code == O_CALLS) && open.empty() && tailCall(i)) {
             if (o.code == O_CALLS)
                 arguments(o);
             frame.leave(*this);
             jump(symbol(o) + "_fast");
-            tails[i] = true;
-            trace(i, from); // but not the return, it has no code of its own here
             return following(i);
         }
         emitHot(i);
@@ -869,28 +798,22 @@ private:
             fill(i);
             return;
         }
-        const Start from = start();
         emit(F.ops[i]);
-        trace(i, from);
     }
     size_t hotRegion(int index) {
         const Region r = regions[index];
         const int fail = label(), back = label();
         colds.push_back({fail, back, index, open});
-        traceBreak();
         size_t i = size_t(r.first);
-        if (r.range) {
-            const Start from = start();
-            resolve(F.ops[i], fail);
-            trace(i++, from);
-        } else
+        if (r.range)
+            resolve(F.ops[i++], fail);
+        else
             regionCheck(r, fail);
         current = &regions[index];
         for (; i <= size_t(r.last); i++)
             emitHot(i);
         current = nullptr;
         bind(back);
-        traceBreak();
         return size_t(r.last);
     }
     bool jumpsToNext(size_t i) const {

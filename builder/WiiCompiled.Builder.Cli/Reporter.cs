@@ -20,8 +20,6 @@ internal sealed class Reporter(Stream output, bool json) : IProgress<BuildProgre
 
     public void Result(BuildResult result)
     {
-        if (result.Record.UnprovenKinds.Count > 0)
-            Warn("unproven-code", $"This game uses {result.Record.UnprovenKinds.Count} kinds of machine code that were never tested. It may have errors, and online play is off.");
         foreach (var program in result.Record.SkippedPrograms)
             Warn("missing-program", $"A part of this game can't be played. The game skips it: {program}");
         var seconds = result.Seconds.ToDictionary(entry => Name(entry.Key), entry => Math.Round(entry.Value, 2));

@@ -25,7 +25,6 @@
 #include "platform/host_platform.h"
 #include "host_file.h"
 #include "netplay_config.h"
-#include "replay_plan.h"
 #include "controller_speakers.h"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -670,34 +669,10 @@ inline void ApplyNetplayDefaults(RuntimeUserConfig& config) {
     config.wiiRumble = true;
 }
 
-inline void ApplyReplaySettings(RuntimeUserConfig& config, const Replay::Plan& plan) {
-    config.networkEnabled = plan.network;
-    config.discordPresenceEnabled = false;
-    if (plan.virtualClock) {
-        config.gxWorker = false;
-        config.audioMixWorker = false;
-    }
-    // a new recording is played with the developer's own settings and controllers.
-    if (!plan.source) return;
-    if (plan.virtualClock) config.vsync = false;
-    const auto& settings = plan.source->settings;
-    config.extraMemory = settings.extraMemory;
-    config.widescreen = settings.widescreen;
-    config.wiiSensorBarAbove = settings.sensorBarAbove;
-    config.wiiRumble = settings.rumble;
-    config.wiiIrSensitivity = settings.irSensitivity;
-    config.wiiSpeakerVolume = settings.speakerVolume;
-    config.wiiRemotes = false;
-    config.virtualRemotes = {};
-    config.gamecubeDevices = {};
-    config.unassignedGamepads.clear();
-}
-
 inline const RuntimeUserConfig& Get() {
     static RuntimeUserConfig config = [] {
         auto loaded = LoadConfigFile();
         if (NetplayRequested()) ApplyNetplayDefaults(loaded);
-        if (const auto* plan = Replay::CurrentPlan()) ApplyReplaySettings(loaded, *plan);
         return loaded;
     }();
     return config;
@@ -783,8 +758,6 @@ inline bool WriteSettingFile(const std::filesystem::path& path, std::string_view
 }
 
 inline bool WriteSetting(std::string_view section, std::string_view key, std::string_view value) {
-    // a replay runs with settings that aren't the player's.
-    if (ReplayRequested()) return true;
     return WriteSettingFile(ResolveConfigPath(), section, key, value);
 }
 
@@ -1018,7 +991,7 @@ inline bool SetAudioMuted(bool value) {
 }
 
 inline bool SetAudioMixWorker(bool value) {
-    if (IsolatedSession()) return false;
+    if (NetplayRequested()) return false;
     Mutable().audioMixWorker = value;
     return WriteSetting("audio", "mix_worker", value ? "true" : "false");
 }
@@ -1157,7 +1130,7 @@ inline bool WiiSensorBarAbove(bool fallback = false) {
 }
 
 inline bool SetWiiSensorBarAbove(bool value) {
-    if (IsolatedSession()) return false;
+    if (NetplayRequested()) return false;
     Mutable().wiiSensorBarAbove = value;
     return WriteSetting("controller", "wii_sensor_bar", value ? "\"above\"" : "\"below\"");
 }
@@ -1167,7 +1140,7 @@ inline int32_t WiiIrSensitivity(int32_t fallback = 3) {
 }
 
 inline bool SetWiiIrSensitivity(int32_t value) {
-    if (IsolatedSession()) return false;
+    if (NetplayRequested()) return false;
     Mutable().wiiIrSensitivity = value;
     return WriteSetting("controller", "wii_ir_sensitivity", std::to_string(value));
 }
@@ -1370,7 +1343,7 @@ inline void LogLoadedConfig() {
             if (config.discordPresenceEnabled) {
                 std::cout << " discord_enabled=" << (*config.discordPresenceEnabled ? "true" : "false");
             }
-            if (config.nandRoot && !IsolatedSession()) {
+            if (config.nandRoot && !NetplayRequested()) {
                 std::cout << " nand_root=" << *config.nandRoot;
             }
             if (config.retroRewindRoot) {

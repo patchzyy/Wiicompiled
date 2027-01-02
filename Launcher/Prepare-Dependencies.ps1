@@ -2,8 +2,7 @@
 # prebuilt Dawn package and generated C++/WinRT headers) that Build-Installer.ps1 ships inside the
 # installer so the user's build runs with FETCHCONTENT_FULLY_DISCONNECTED=ON. Every pin is the one
 # aurora-main's own CMake declares; the Pin fields below are asserted against those files so the
-# two cannot drift apart silently. native_prebuilt is not fetched here - Prepare-NativePrebuilt.ps1
-# compiles it from these trees.
+# two cannot drift apart silently.
 [CmdletBinding()]
 param(
     [string]$Destination,

@@ -55,9 +55,6 @@ int TestRecvFrom(NetworkHle::NativeSocket fd, char* data, int length, int flags,
 #undef REGISTER_NATIVE_FUNCTION_AS
 #define REGISTER_NATIVE_FUNCTION_AS(symbol, function)
 #include "../src/hle/net/network_config.cpp"
-#ifdef MKW_TEST_NETWORK_REPLAY
-#include "../src/hle/net/network_replay.cpp"
-#endif
 
 Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::string_view reason)
     : std::runtime_error(std::string(reason)), address_(address), length_(length), reason_(reason) {}
@@ -204,17 +201,6 @@ bool CopiedPollSocketIsStillValid(const NetworkPollContract::CopiedDescriptor& d
 }
 int ProbeConnectSettled(NativeSocket, int) { return 0; }
 int32_t ClassifySettledConnect(NativeSocket) { return 0; }
-}
-
-namespace {
-int divergences = 0;
-int requestDifferences = 0;
-}
-std::optional<int64_t> Replay::UnixMilliseconds() { return std::nullopt; }
-void Replay::RequestDiffers() noexcept { ++requestDifferences; }
-void Replay::Diverged(const std::string& reason) {
-    ++divergences;
-    throw std::runtime_error(reason);
 }
 
 namespace {
@@ -632,65 +618,6 @@ void TestCloseAndShutdown(bool async) {
         Require(Memory::Read8(kData) == 0xA5, "teardown touched receive data");
     }
 }
-
-#ifdef MKW_TEST_NETWORK_REPLAY
-void TestReplay(bool async, bool exact) {
-    namespace fs = std::filesystem;
-    const auto file = fs::temp_directory_path() / ("wiicomp-network-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
-    const auto stop = [] {
-        delete std::exchange(NetworkReplay::tap, nullptr);
-        NetworkReplay::recorder = nullptr;
-        NetworkReplay::player = nullptr;
-    };
-    {
-        Loopback connection;
-        ResetRequest();
-        Replay::frame = 10;
-        NetworkReplay::Record(file);
-        const auto started = Start(async);
-        Require(started.disposition == StartDisposition::Started, "recorded receive was not parked");
-        Pump();
-        connection.Send("abc");
-        Replay::frame = 14;
-        Pump();
-        ExpectResult(started.token, 3, async);
-        NetworkReplay::Flush();
-        stop();
-    }
-
-    // no socket is left, so everything below comes from the recording
-    ResetRequest();
-    requestDifferences = divergences = 0;
-    Replay::frame = 100;
-    NetworkReplay::Play(file, exact);
-    const auto started = Start(async);
-    Require(started.disposition == StartDisposition::Started, "played receive was not parked");
-    Pump();
-    Require(wakeups == 0 && callbacks.empty() && Memory::Read8(kData) == 0xA5, "played answer came too early");
-    Require(NetworkReplay::Missed(100).has_value() == exact, "an answer that never came went unnoticed");
-    Replay::frame = 104;
-    Pump();
-    ExpectResult(started.token, 3, async);
-    Require(std::memcmp(Memory::GetPointer(kData, 3), "abc", 3) == 0 && Memory::Read8(kData + 3) == 0xA5,
-            "played receive wrote the wrong output range");
-    Require(!requestDifferences && !divergences, "the same request was seen as another one");
-    Require(!NetworkReplay::Missed(104), "a complete playback missed something");
-
-    // another request than the recorded one
-    stop();
-    ResetRequest(0x10);
-    NetworkReplay::Play(file, exact);
-    Start(async);
-    Require(requestDifferences == 1 && !divergences, "a changed request went unnoticed");
-    try { Start(async); } catch (const std::runtime_error&) {}
-    Require(divergences == (exact ? 1 : 0), "a receive too many was judged wrongly");
-    stop();
-    GetDeferredNetworkStore().pendingReplays.clear();
-    std::error_code ec;
-    fs::remove(file, ec);
-}
-#endif
 }
 
 int main() {
@@ -709,10 +636,6 @@ int main() {
         TestWiiConnect24();
         TestCloseAndShutdown(false);
         TestCloseAndShutdown(true);
-#ifdef MKW_TEST_NETWORK_REPLAY
-        for (const bool async : {false, true})
-            for (const bool exact : {false, true}) TestReplay(async, exact);
-#endif
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -10,7 +10,6 @@ namespace WiiCompiled.Builder.Tests;
 /// <summary>a temporary folder with a made-up game, mod and sdk. nothing in it comes from a real one.</summary>
 internal sealed class TestFiles : IDisposable
 {
-    public const string Kind = "add r64 reg none f0 s0", OtherKind = "call r64 mem direct f1 s1";
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     private static readonly string Suffix = OperatingSystem.IsWindows() ? ".exe" : "";
 
@@ -55,7 +54,6 @@ internal sealed class TestFiles : IDisposable
         foreach (var cpu in new[] { "v2", "v3" })
         {
             Write($"sdk/lib/{cpu}/helpers.txt", "helper");
-            Write($"sdk/lib/{cpu}/kinds.txt", Kind + "\n");
             Write($"sdk/lib/{cpu}/link.json",
                 """{"schema":1,"arguments":["-o","{out}","{objects}","{cpu}/libmkw_runtime.a","{game-runtime}","--pdb={pdb}"]}""");
             Write($"sdk/lib/{cpu}/games/TST/libmkw_runtime.a", "archive");
@@ -198,7 +196,6 @@ internal sealed class FakeTools
 {
     public List<ToolCall> Calls { get; } = [];
     public List<GameObjectRequest> Objects { get; } = [];
-    public string Kinds { get; set; } = TestFiles.Kind;
 
     /// <summary>the other programs new-game makes a project for.</summary>
     public List<string> Programs { get; } = [];
@@ -279,7 +276,6 @@ internal sealed class FakeTools
             case ("fastgen", _) when Option(call, "--out") is { } output:
                 File.WriteAllText(Path.Combine(output, "shard_0.o"), "code");
                 File.WriteAllText(Path.Combine(output, "objects.txt"), "shard_0.o\n");
-                File.WriteAllText(Path.Combine(output, "kinds.txt"), Kinds + "\n");
                 break;
             case ("ld.lld", var response) when response.StartsWith('@'):
                 var lines = File.ReadAllLines(response[1..]).Select(line => line.Trim('"')).ToList();

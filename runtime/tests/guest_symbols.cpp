@@ -1,4 +1,4 @@
-// for builds that clang links. GuestSymbols.cs writes the same symbols for everyone else.
+// guest symbols for the tests, like GuestSymbols.cs writes them for a game.
 #include "guest_abi/guest_symbols.h"
 
 #define GUEST_SYMBOL(name, value) template <> const uint32_t GuestSymbol<#name>::address = value;

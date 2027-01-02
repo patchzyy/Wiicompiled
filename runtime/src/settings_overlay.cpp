@@ -365,7 +365,7 @@ void DrawWiiRemoteSetup() {
         ImGui::SetTooltip("While no Wii Remote is connected, keep searching for one in pairing mode.\n"
                           "Searching can briefly disturb Bluetooth headphones.");
     }
-    ImGui::BeginDisabled(RuntimeConfigFile::IsolatedSession());
+    ImGui::BeginDisabled(RuntimeConfigFile::NetplayRequested());
     ImGui::SetNextItemWidth(Scaled(160.0f));
     int sensorBar = g_wiiSensorBarAbove ? 1 : 0;
     if (ImGui::Combo("Sensor bar", &sensorBar, "Below TV\0Above TV\0")) {
@@ -1016,7 +1016,7 @@ void DrawControllerSettings() {
 }
 
 void DrawSpeakerSettings() {
-    ImGui::BeginDisabled(RuntimeConfigFile::IsolatedSession());
+    ImGui::BeginDisabled(RuntimeConfigFile::NetplayRequested());
     int percent = static_cast<int>(std::lround(RuntimeConfigFile::WiiSpeakerVolume() / 1.27f));
     if (ImGui::SliderInt("Wii Remote Speaker", &percent, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
         RuntimeConfigFile::SetWiiSpeakerVolume(static_cast<int32_t>(std::lround(percent * 1.27f)));
@@ -1061,7 +1061,7 @@ void DrawAudioSettings() {
     ImGui::Separator();
     DrawSpeakerSettings();
     ImGui::Separator();
-    ImGui::BeginDisabled(RuntimeConfigFile::IsolatedSession());
+    ImGui::BeginDisabled(RuntimeConfigFile::NetplayRequested());
     if (ImGui::Checkbox("Mix audio on a worker thread", &g_audioMixWorker)) {
         // Applies immediately: SetMixWorkerEnabled joins any in-flight mix
         // before switching, so the change never lands mid-frame.

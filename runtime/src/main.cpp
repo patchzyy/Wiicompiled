@@ -89,8 +89,6 @@
 #include "nand_path.h"
 #include "netplay_clock.h"
 #include "netplay_session.h"
-#include "replay.h"
-#include "build_record.h"
 #include "hle/storage/riivolution.h"
 #include <aurora/aurora.h>
 #include <aurora/gfx.h>
@@ -1650,10 +1648,7 @@ int RuntimeMain(int argc, char** argv) {
                                             ", use Config.toml through the installed host.");
             }
         }
-        // a broken session file is reported below.
-        const auto* replay = Replay::CurrentPlan();
-        const bool scripted = RuntimeConfigFile::ReplayRequested() && (!replay || !replay->inputs.empty());
-        const bool unattended = scripted || (g_gameHooks.startsUnattended && g_gameHooks.startsUnattended());
+        const bool unattended = g_gameHooks.startsUnattended && g_gameHooks.startsUnattended();
         if (g_headless && g_gameHooks.startsUnattended && !unattended) {
             throw std::invalid_argument(std::string("--headless needs ") + g_gameHooks.options);
         }
@@ -1674,15 +1669,6 @@ int RuntimeMain(int argc, char** argv) {
             SetRuntimeExitCode(EXIT_FAILURE);
             ShutdownProcessTranscript();
             return EXIT_FAILURE;
-        }
-        if (RuntimeConfigFile::NetplayRequested() && !RuntimeBuild::Current().proven) {
-            throw std::runtime_error("This build has code that hasn't been tested yet, so it can't be used in netplay "
-                                     "rooms. Update the game and try again.");
-        }
-        if (RuntimeConfigFile::ReplayRequested()) {
-            Replay::Initialize();
-            Replay::Begin(RuntimeNandPath::DiscoverNandRootPath(), RuntimeRiivolution::ModId(),
-                          RuntimeRiivolution::OverlayRoots());
         }
         RuntimeRiivolution::Initialize();
         if (RuntimeConfigFile::NetplayRequested()) {
@@ -1838,7 +1824,7 @@ int RuntimeMain(int argc, char** argv) {
 
 #if defined(__linux__)
         auto& transcript = GetProcessTranscriptState();
-        if (!RuntimeConfigFile::IsolatedSession()) {
+        if (!RuntimeConfigFile::NetplayRequested()) {
             g_graphicsRetry.Arm(argv, {transcript.savedStdoutFd, transcript.stdoutPipeWriteFd},
                                 {transcript.savedStderrFd, transcript.stderrPipeWriteFd});
         }

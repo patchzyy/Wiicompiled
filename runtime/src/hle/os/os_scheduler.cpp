@@ -9,7 +9,6 @@
 #include "memory.h"
 #include "netplay_clock.h"
 #include "netplay_probe.h"
-#include "replay.h"
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "fiber_manager.h"
@@ -356,7 +355,6 @@ extern "C" void SelectThread_HLE(CpuContext* ctx)
     // Update running context
     ::Memory::Write32(kOSRunningContextAddr, nextThread);
     if (auto* probe = Netplay::Probe::current) probe->Add(nextThread);
-    if (Replay::observer) Replay::observer->Switch(runningContext, nextThread, *cpu);
     
     // Set as current context
     OS__SetCurrentContext(nextThread);

@@ -34,9 +34,6 @@ public sealed record ProductState(ProductStatus Status, string Detail = "")
     /// <summary>the runtime reads the code files next to the game when this is 1.</summary>
     public const string SavedCodeVariable = "WIICOMPILED_MOD_SNAPSHOT";
 
-    /// <summary>kinds of machine code in this build that were never compared with the reference compiler.</summary>
-    public IReadOnlyList<string> UnprovenKinds { get; init; } = [];
-
     /// <summary>the player went back to this build, so a newer one is no reason to replace it.</summary>
     public bool Restored { get; init; }
 
@@ -107,7 +104,6 @@ public sealed record ProductsReport(string InstallDirectory, ProductState Base, 
 
     private static object Describe(ProductState state) => new
     {
-        status = state.Reason, detail = state.Detail, unprovenKinds = state.UnprovenKinds,
-        restored = state.Restored, modSnapshot = state.UsesSavedCode
+        status = state.Reason, detail = state.Detail, restored = state.Restored, modSnapshot = state.UsesSavedCode
     };
 }

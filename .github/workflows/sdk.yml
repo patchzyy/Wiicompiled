@@ -25,11 +25,9 @@ jobs:
           - rid: linux-x64
             runner: ubuntu-24.04
             installer: WiiCompiled-Setup-x86_64.AppImage
-            compiler: Launcher/artifacts/portable-tools/toolchain-x86_64/bin/clang++
           - rid: win-x64
             runner: windows-latest
             installer: WiiCompiled-Setup.exe
-            compiler: Launcher/artifacts/portable-tools/llvm-mingw/bin/x86_64-w64-mingw32-clang++.exe
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -54,54 +52,12 @@ jobs:
       - name: Run translator unit tests
         run: dotnet test translator/tests/Translator.Tests -c Debug
 
-      - name: Collect coverage from the exported corpus alone
+      - name: Export the synthetic programs
         env:
           WIICOMPILED_FASTGEN_CORPUS: ${{ runner.temp }}/corpus/generated
         run: >-
           dotnet test translator/tests/Translator.Tests -c Debug --no-build
           --filter "FullyQualifiedName=Translator.Tests.FastgenCoverageTests.SyntheticBroadwayProgramsReachTheShardWriter"
-          --collect:"XPlat Code Coverage" --logger "trx;LogFileName=fastgen.trx"
-          --results-directory "${{ runner.temp }}/corpus-coverage"
-
-      - name: Export the register pressure programs
-        env:
-          WIICOMPILED_FASTGEN_PRESSURE: ${{ runner.temp }}/pressure/generated
-        run: >-
-          dotnet test translator/tests/Translator.Tests -c Debug --no-build
-          --filter "FullyQualifiedName=Translator.Tests.FastgenPressureTests.ExportPressureCorpus"
-
-      - name: Export the extra code generation cases
-        env:
-          WIICOMPILED_FASTGEN_EXTRA: ${{ runner.temp }}/extra/generated
-        run: >-
-          dotnet test translator/tests/Translator.Tests -c Debug --no-build
-          --filter "FullyQualifiedName=Translator.Tests.FastgenExtraTests.ExportExtraCorpus"
-
-      - name: Export the detailed code generation cases
-        env:
-          WIICOMPILED_FASTGEN_DETAIL: ${{ runner.temp }}/detail/generated
-        run: >-
-          dotnet test translator/tests/Translator.Tests -c Debug --no-build
-          --filter "FullyQualifiedName=Translator.Tests.FastgenDetailTests.ExportDetailCorpus"
-
-      - name: Test the coverage checks
-        run: python -B -m unittest discover -s translator/tests -p "test_verify_fastgen_*.py"
-
-      - name: Check all emission sites
-        run: >-
-          python translator/tests/verify_fastgen_coverage.py "${{ runner.temp }}/corpus-coverage"
-          --corpus "${{ runner.temp }}/corpus/generated"
-
-      - name: Check helper calls in the exported shards
-        run: python translator/tests/verify_fastgen_helpers.py "${{ runner.temp }}/corpus/generated"
-
-      - name: Test the exam checks
-        shell: pwsh
-        run: |
-          foreach ($suite in 'tests/exam','tests/exam/functions','tests/exam/replay','tests/exam/counted','tests/exam/accuracy') {
-            python -B -m unittest discover -s $suite
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
 
       - name: Test the builder
         run: dotnet test builder/WiiCompiled.Builder.Tests -c Release
@@ -150,11 +106,6 @@ jobs:
             & "$build/fastgen/$test"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          $cxx = (Resolve-Path "${{ matrix.compiler }}").Path
-          foreach ($cpu in 'v2','v3') {
-            & $cxx -std=c++20 "-march=x86-64-$cpu" -Iruntime/include "-I$env:RUNNER_TEMP/corpus" -c "$env:WIICOMPILED_FASTGEN_CORPUS/empty_dsp/dsp_programs.cpp" -o "$env:RUNNER_TEMP/empty-dsp-$cpu.o"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
 
       - name: Record the candidate
         shell: pwsh
@@ -181,11 +132,10 @@ jobs:
             bash /checkout/Launcher/test-sdk.sh /checkout/candidate/WiiCompiled-SDK-linux-x64.zip /tmp/sdk-test
           '
 
-      - name: Compare base and mod functions and compile call assertions on v2 and v3
-        id: functions
+      - name: Compile the synthetic programs with the packaged code generator
         shell: pwsh
         run: |
-          $sdk = "$env:RUNNER_TEMP/exam-sdk"
+          $sdk = "$env:RUNNER_TEMP/tested-sdk"
           $zip = "candidate/WiiCompiled-SDK-$env:RID.zip"
           if ($IsWindows) {
             Expand-Archive -LiteralPath $zip -DestinationPath $sdk
@@ -195,27 +145,16 @@ jobs:
           }
           $fastgen = if ($IsWindows) { "$sdk/tools/fastgen.exe" } else { "$sdk/tools/fastgen" }
           $generated = "$env:RUNNER_TEMP/corpus/generated"
-          $cxx = (Resolve-Path "${{ matrix.compiler }}").Path
           foreach ($profile in 'base','mod') {
             python fastgen/tests/driver_integration.py $fastgen "$sdk/lib/v2/helpers.txt" $generated --profile $profile
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          python -B tests/exam/synthetic.py --sdk $sdk --generated $generated --pressure "$env:RUNNER_TEMP/pressure/generated" --extra "$env:RUNNER_TEMP/extra/generated" --detail "$env:RUNNER_TEMP/detail/generated" --cxx $cxx --out "$env:RUNNER_TEMP/functions"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-
-      # only made-up programs, never a game. the name keeps it out of the candidate, which takes WiiCompiled-*
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && steps.functions.outcome != 'skipped' }}
-        with:
-          name: function-comparison-${{ matrix.rid }}
-          path: ${{ runner.temp }}/functions/evidence
-          if-no-files-found: warn
 
       - name: Build the installer from the tested zip
         if: inputs.installers
         shell: pwsh
         run: |
-          $sdk = "$env:RUNNER_TEMP/exam-sdk"
+          $sdk = "$env:RUNNER_TEMP/tested-sdk"
           if ($IsWindows) {
             ./Launcher/Build-Installer.ps1 -SdkDirectory $sdk -ToolkitReleaseTag "v$env:SDK_VERSION"
           } else {

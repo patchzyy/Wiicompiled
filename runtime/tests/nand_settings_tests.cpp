@@ -19,35 +19,6 @@ static std::string ReadBytes(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
-// a network recording goes online, so it needs a console of its own.
-static void CaptureProfiles(const std::filesystem::path& sandbox) {
-    namespace fs = std::filesystem;
-    using RuntimeNetplayNand::CaptureProblem;
-    const auto managed = sandbox / "capture-managed";
-    const auto configured = sandbox / "capture-custom";
-    const auto make = [&](const fs::path& root, std::time_t serial) {
-        std::string error;
-        fs::create_directories(root);
-        Require(RuntimeNandSettings::Ensure(root, error, {}, serial), "could not prepare a capture nand");
-        return root;
-    };
-    make(managed, 11);
-    make(configured / "inner", 12);
-    const auto good = make(sandbox / "capture", 13);
-    Require(!CaptureProblem(good, managed, configured) && !CaptureProblem(good, managed, {}), "prepared nand refused");
-    Require(CaptureProblem(managed, managed, configured) && CaptureProblem(configured / "inner", managed, configured) &&
-            CaptureProblem(sandbox, managed, configured), "a recording went online as the player");
-    Require(CaptureProblem(make(sandbox / "capture-shared", RuntimeNetplayNand::kSerialSeed), managed, configured),
-            "a recording went online with the shared serial");
-    fs::create_directories(sandbox / "capture-empty");
-    Require(CaptureProblem(sandbox / "capture-empty", managed, configured) &&
-            CaptureProblem(sandbox / "capture-missing", managed, configured), "nand without an identity accepted");
-    const auto recorded = make(sandbox / "recording/nand", 14);
-    Require(!CaptureProblem(recorded, managed, configured), "prepared nand refused");
-    { std::ofstream(sandbox / "recording/recording.toml") << "game"; }
-    Require(CaptureProblem(recorded, managed, configured), "a recorded console went online again");
-}
-
 static void NetplayProfiles(const std::filesystem::path& sandbox) {
     namespace fs = std::filesystem;
     using RuntimeNetplayNand::ClaimRoot;
@@ -138,7 +109,6 @@ int main() {
         std::string error;
         Require(!RuntimeNandSettings::Read(root));
         Require(!std::filesystem::exists(root));
-        CaptureProfiles(root / "capture");
         NetplayProfiles(root / "netplay");
         std::filesystem::create_directories(path.parent_path());
         const auto scratchParent = root / "scratch-collisions";

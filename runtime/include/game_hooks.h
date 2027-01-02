@@ -27,10 +27,6 @@ struct GameHooks {
     bool (*parseOption)(std::string_view argument) = nullptr;
     bool (*startsUnattended)() = nullptr;
 
-    // people play this game online with consoles and other emulators, so a build with unproven code
-    // stays offline.
-    bool sharedOnline = false;
-
     // makes the game draw for a window of this shape; without it the picture keeps its aspect ratio.
     void (*fitCanvas)(uint32_t width, uint32_t height, bool widescreen) = nullptr;
 

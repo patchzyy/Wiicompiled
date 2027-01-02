@@ -1,4 +1,4 @@
-// for builds that clang links. GameObjects.cs writes the same symbols for everyone else.
+// game data for the tests, laid out like GameObjects.cs writes it.
 #if defined(__APPLE__)
 #define SYMBOL(name) _##name
 .section __TEXT,__const
@@ -30,14 +30,6 @@ SYMBOL(kModData):
 .globl SYMBOL(kMkwSetupVersion)
 SYMBOL(kMkwSetupVersion):
 .asciz MKW_SETUP_VERSION
-
-#if defined(MKW_PRODUCT_ICON)
-.globl SYMBOL(kProductIcon)
-.globl SYMBOL(kProductIconEnd)
-SYMBOL(kProductIcon):
-.incbin MKW_PRODUCT_ICON
-SYMBOL(kProductIconEnd):
-#endif
 
 #if defined(__ELF__)
 .section .note.GNU-stack,"",@progbits

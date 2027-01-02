@@ -470,7 +470,7 @@ void ReportBuildShards(TranslatedBuildShardResult result)
             $"min {balance.MinCompileCostWeight:N0}, mean {balance.MeanCompileCostWeight:N0}, " +
             $"max {balance.MaxCompileCostWeight:N0} (max/min {balance.SpreadRatio:F2}x)");
     }
-    Console.WriteLine($"  CMake graph: {result.CMakeManifestPath}");
+    Console.WriteLine($"  manifest: {result.ManifestPath}");
 }
 
 int RunEmitNativeIndex()

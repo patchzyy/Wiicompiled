@@ -13,7 +13,6 @@
 #include "discord_presence.h"
 #include "isa/big_endian.h"
 #include "netplay_clock.h"
-#include "replay.h"
 #include "runtime_log.h"
 
 #include <array>
@@ -352,7 +351,7 @@ static int32_t HandleDolphinIoctlv(uint32_t cmd, uint32_t numIn, uint32_t numOut
             }
             const int64_t hostNow = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
-            const uint64_t value = static_cast<uint64_t>(Replay::UnixMilliseconds().value_or(hostNow));
+            const uint64_t value = static_cast<uint64_t>(hostNow);
             Memory::Write32(out.address, static_cast<uint32_t>(value >> 32));
             Memory::Write32(out.address + 4u, static_cast<uint32_t>(value));
             return ISFS_OK;

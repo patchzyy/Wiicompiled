@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   recompilation:
-    name: Recompilation test
+    name: Windows runtime tests
     uses: ./.github/workflows/recomp-test.yml
 
   sdk:
@@ -72,7 +72,7 @@ jobs:
         run: >-
           cmake -S runtime -B build-platform -G Ninja
           -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-          -DMKW_BUILD_PRODUCTS=OFF -DMKW_PLATFORM_TESTS_ONLY=ON
+          -DMKW_PLATFORM_TESTS_ONLY=ON
 
       - name: Build and run host-platform tests
         run: |

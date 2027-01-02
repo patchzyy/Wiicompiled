@@ -40,7 +40,6 @@ public sealed class GameBuilderTests : IDisposable
         Assert.Equal(TestFiles.Sha256("game: test\n"u8.ToArray()), record.Modules);
         Assert.Equal(TestFiles.Sha256("program"u8.ToArray()), record.ExeSha256);
         Assert.Equal(["0x80001234"], record.DisabledNatives);
-        Assert.Empty(record.UnprovenKinds);
         Assert.Null(record.Mod);
         var names = Directory.EnumerateFiles(_files.Output, "*", SearchOption.AllDirectories)
             .Select(path => Path.GetRelativePath(_files.Output, path)).Order(StringComparer.Ordinal);
@@ -59,7 +58,7 @@ public sealed class GameBuilderTests : IDisposable
         [
             "schema", "sdkVersion", "sdkBuildId", "netplay", "guestAbi", "rid", "cpu", "gameId", "disc", "revision", "dol", "modules",
             "versionFolder", "project", "mod", "executable", "exeSha256", "programs", "skippedPrograms", "files", "fingerprint", "identity", "shared", "code", "data",
-            "disabledNatives", "unprovenKinds", "builtUtc"
+            "disabledNatives", "builtUtc"
         ];
         Assert.Equal(expected, json.RootElement.EnumerateObject().Select(property => property.Name));
     }
@@ -88,13 +87,6 @@ public sealed class GameBuilderTests : IDisposable
         var work = Path.Combine(_files.Root, "work");
         await Build(_files.Request() with { Work = work, KeepWork = true });
         Assert.Equal(hasCode, File.ReadAllText(Path.Combine(work, "link.rsp")).Contains("games/TST/libmkw_runtime.a"));
-    }
-
-    [Fact]
-    public async Task Code_that_was_never_tested_is_reported()
-    {
-        _tools.Kinds = $"{TestFiles.Kind}\n{TestFiles.OtherKind}";
-        Assert.Equal([TestFiles.OtherKind], (await Build()).Record.UnprovenKinds);
     }
 
     [Theory]
@@ -600,12 +592,6 @@ public sealed class GameBuilderTests : IDisposable
     {
         _files.WriteProgram("player");
         _tools.Programs.Add("player");
-        // only the second program has code that was never tested
-        _tools.Instead = call =>
-        {
-            if (call.Arguments[0] == "translate") _tools.Kinds = _tools.Translated.Last() == "local" ? TestFiles.Kind : TestFiles.OtherKind;
-            return null;
-        };
         var result = await Build(_files.Request() with { Mod = _files.WritePack(), Payload = _files.Write("payload.bin", "payload") });
 
         Assert.Equal(["local-player", "local"], _tools.Translated);
@@ -623,7 +609,6 @@ public sealed class GameBuilderTests : IDisposable
         Assert.Equal(program.ExeSha256, TestFiles.Sha256(File.ReadAllBytes(Path.Combine(_files.Output, program.Executable))));
         Assert.Contains(program.Executable, result.Record.Files.Keys);
         Assert.StartsWith("RetroRewind", result.Executable);
-        Assert.Equal([TestFiles.OtherKind], result.Record.UnprovenKinds);
     }
 
     [Fact]

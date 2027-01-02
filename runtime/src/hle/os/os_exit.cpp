@@ -89,7 +89,7 @@ std::filesystem::path StatePath(const std::string& name) {
 }
 
 const char* IncomingStateFile() {
-    if (RuntimeConfigFile::IsolatedSession()) return nullptr;
+    if (RuntimeConfigFile::NetplayRequested()) return nullptr;
     const char* file = SDL_GetEnvironmentVariable(SDL_GetEnvironment(), kProgramState);
     return file && ProgramState::IsStateFile(file) ? file : nullptr;
 }
@@ -174,7 +174,6 @@ bool StartNewInstance(const Launch& launch) noexcept {
 
 [[noreturn]] void CloseGame(const char* request) noexcept {
     RT_LOGF(RT_TAG_OS, "%s: closing the game\n", request);
-    (void)Replay::Ending(Replay::End::Game, request, EXIT_SUCCESS);
     PrepareForAuroraWindowClose();
     EndProcess();
 }
@@ -200,8 +199,8 @@ std::string SaveState(const char* request, const ProgramState& state) {
 
 [[noreturn]] void RestartGame(const char* request, const char* skippedProgram = nullptr,
                               const ProgramState* state = nullptr) noexcept {
-    // a new process cannot reuse the room's one-use connection or a replay's folder.
-    if (RuntimeConfigFile::IsolatedSession()) CloseGame(request);
+    // a new process cannot reuse the room's one-use connection.
+    if (RuntimeConfigFile::NetplayRequested()) CloseGame(request);
     RT_LOGF(RT_TAG_OS, "%s: starting the game again\n", request);
     // Waits for submitted save commits so the new instance reads them. A file still open for
     // writing is not published, like a window close; the game finishes its saves before it exits.
@@ -274,7 +273,7 @@ void StartProgram(const char* request, CpuContext* ctx, std::vector<std::string>
         RT_LOGF(RT_TAG_OS, "%s: could not open '%s' on the disc\n", request, path.c_str());
         return;
     }
-    if (RuntimeConfigFile::IsolatedSession()) CloseGame(request);
+    if (RuntimeConfigFile::NetplayRequested()) CloseGame(request);
     const auto mainProgram = MainProgram();
     const auto program = BuiltProgram(path);
     if (path.empty() || !program.empty() || !mainProgram.empty()) {
@@ -342,7 +341,7 @@ PPC_NATIVE_OVERRIDE_VOID(OSShutdownSystem, OSShutdownSystem_HLE, (), ());
 extern "C" void OSRestart_HLE(CpuContext* ctx) {
     const uint32_t resetCode = ctx->gpr[3];
     RT_LOGF(RT_TAG_OS, "OSRestart(resetCode=0x%08X)\n", resetCode);
-    if (RuntimeConfigFile::IsolatedSession()) CloseGame("OSRestart");
+    if (RuntimeConfigFile::NetplayRequested()) CloseGame("OSRestart");
     ProgramState state = TakeState(ctx, {"0"});
     state.resetCode = resetCode | 0x80000000u;
     RestartGame("OSRestart", nullptr, &state);

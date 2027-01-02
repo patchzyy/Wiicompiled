@@ -21,14 +21,13 @@ inline bool host_v3() {
 struct Options {
     fs::path shards, dsp, natives, helpers, out, disabled, manifest;
     std::string profile = "base";
-    bool audit = false;
     unsigned threads = std::max(1u, std::thread::hardware_concurrency());
 };
 
 constexpr char usage[] =
     "fastgen --shards <generated/build_shards> --dsp <dsp_programs.cpp> --natives <guest_symbols_translated.inc> "
     "--helpers <helpers.txt> --out <empty folder> [--target windows|linux] [--cpu v2|v3] [--threads n] "
-    "[--profile base|mod] [--audit 0|1] [--manifest <fastgen.tsv>] [--disabled-natives <disabled_natives.txt>]";
+    "[--profile base|mod] [--manifest <fastgen.tsv>] [--disabled-natives <disabled_natives.txt>]";
 
 template <class Char> Options parse(int argc, Char **argv) {
     Options options;
@@ -63,8 +62,6 @@ template <class Char> Options parse(int argc, Char **argv) {
             options.manifest = value;
         else if (key == "--disabled-natives")
             options.disabled = value;
-        else if (key == "--audit" && (text == "0" || text == "1"))
-            options.audit = text == "1";
         else if (key == "--threads") {
             options.threads = parse_number(text);
             if (!options.threads)

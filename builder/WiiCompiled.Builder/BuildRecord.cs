@@ -71,8 +71,6 @@ public sealed record BuildRecord
     public required string? Data { get; init; }
     public required IReadOnlyList<string> DisabledNatives { get; init; }
 
-    /// <summary>kinds of machine code in any program of this game that were never compared with the reference compiler.</summary>
-    public required IReadOnlyList<string> UnprovenKinds { get; init; }
     public required DateTime BuiltUtc { get; init; }
 
     /// <summary>null when the folder has no complete build.</summary>

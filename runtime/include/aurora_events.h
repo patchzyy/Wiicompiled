@@ -9,7 +9,6 @@
 #include "gx_worker.h"
 #include "nand_commit.h"
 #include "perf_stats.h"
-#include "replay.h"
 
 #include <aurora/aurora.h>
 #include <aurora/event.h>
@@ -83,8 +82,6 @@ inline void PrepareForAuroraWindowClose() noexcept {
 }
 
 [[noreturn]] inline void ExitFromGameLoop(int status) noexcept {
-    status = status == EXIT_SUCCESS ? Replay::Ending(Replay::End::Window, "the window was closed", status)
-                                    : Replay::Ending(Replay::End::Error, "the game stopped on an error", status);
     PrepareForAuroraWindowClose();
 #if defined(_WIN32)
     ::ExitProcess(static_cast<UINT>(status));

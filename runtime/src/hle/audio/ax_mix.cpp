@@ -1299,7 +1299,6 @@ private:
 
     void MixWorkerMain() {
         t_onMixWorker = true;
-        PerfStats::OnAudioWorkerStart();
         for (;;) {
             {
                 std::unique_lock<std::mutex> lock(m_mixMutex);

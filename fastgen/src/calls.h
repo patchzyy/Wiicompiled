@@ -24,12 +24,6 @@ enum CallRoute : u8 {
     CALL_RUNTIME,
 };
 
-inline sv call_route_name(u8 route) {
-    static constexpr sv names[] = {"helper",      "body",     "body_guarded", "native",    "native_typed", "native_pure",
-                                   "registry",    "dispatched", "statefree",  "never",     "runtime"};
-    return route < std::size(names) ? names[route] : throw std::runtime_error("unknown call route");
-}
-
 namespace calls {
 inline u32 number(sv text, int base) {
     u32 value = 0;
@@ -119,8 +113,6 @@ class CallTable {
             if (found == addresses.end())
                 throw std::runtime_error("the generated symbols do not have " + std::string(info.symbol));
             u32 address = found->second;
-            if (info.options)
-                optionSymbols.push_back(info.symbol);
             if (address >= firstMissing)
                 continue;
             if (info.options)
@@ -136,22 +128,18 @@ class CallTable {
         return found == natives.end() ? nullptr : &found->second;
     }
     bool options(u32 address) const { return withOptions.contains(address); }
-    bool is_disabled(u32 address) const { return disabled.contains(address); }
-    const std::vector<sv> &option_symbols() const { return optionSymbols; }
 
   private:
     std::unordered_map<u32, Native> natives;
     std::set<u32> disabled, withOptions;
-    std::vector<sv> optionSymbols;
 };
 
 struct CallSite {
     sv construct;
-    u32 target = 0; // 0 = not known before it runs
     u8 route = CALL_HELPER;
 };
 
-// the functions the translator bound for one shard, and a record of what became of every call in it
+// the functions the translator bound for one shard
 class CallTraits {
   public:
     struct Translated {
@@ -173,7 +161,7 @@ class CallTraits {
         return name;
     }
 
-    CallTraits(const CallTable &table, sv header) : table(table), header(header) {
+    CallTraits(const CallTable &table, sv header) : table(table) {
         calls::lines(header, [&](sv line) {
             if (line == "#pragma once")
                 return;
@@ -209,59 +197,7 @@ class CallTraits {
         return CALL_REGISTRY;
     }
 
-    void record(sv function, const std::map<size_t, CallSite> &found) {
-        u32 number = 0;
-        for (const auto &[token, site] : found) {
-            sites += std::string(function) + "\t" + std::to_string(number++) + "\t" + std::string(site.construct) +
-                     "\t" + (site.target ? calls::hex(site.target) : "-") + "\t" +
-                     std::string(call_route_name(site.route)) + "\n";
-            if (site.target)
-                targets.insert(site.target);
-        }
-    }
-    // also the targets a condition asked about
-    void ask(u32 target) { targets.insert(target); }
-
-    std::string calls_tsv() const { return sites; }
-
-    // a source file that only compiles when clang agrees with every answer given for this shard
-    std::string static_checks() const {
-        std::string text = "#include \"guest_abi/guest_abi.h\"\n";
-        calls::lines(header, [&](sv line) {
-            if (line != "#pragma once")
-                text += std::string(line) + "\n";
-        });
-        auto check = [&](const std::string &condition, bool expected) {
-            text += "static_assert((" + condition + ") == " + (expected ? "true" : "false") + ");\n";
-        };
-        for (u32 target : targets) {
-            const auto argument = "<" + calls::hex(target) + "u>";
-            auto known = translated(target);
-            check("KnownTranslatedCpuCall" + argument + "::kAvailable", known);
-            if (known)
-                check("KnownTranslatedCpuCall" + argument + "::kNonvolatileFprWriteMask == " + calls::hex(known->mask) +
-                          "u && !KnownTranslatedCpuCall" + argument + "::kMustRemainDynamicallyDispatchable",
-                      true);
-            std::string options;
-            for (sv symbol : table.option_symbols())
-                options += (options.empty() ? "" : " || ") + calls::hex(target) + "u == GUEST_ADDRESS_OF(\"" +
-                           std::string(symbol) + "\")";
-            if (!options.empty())
-                check(options, table.options(target));
-            if (table.is_disabled(target))
-                continue; // replaced by the installed pack, the headers do not know
-            auto found = native(target);
-            auto typed = "KnownTypedNativeCpuCall" + argument;
-            check("KnownNativeCpuCall" + argument + "::kAvailable", found && found->info->kind == NativeKind::Cpu);
-            check(typed + "::kAvailable", found && found->info->kind == NativeKind::Typed);
-            check("IsPureTypedNativeCpuCall<" + typed + ">::value", found && found->info->pure);
-        }
-        return text;
-    }
-
   private:
     const CallTable &table;
-    std::string header, sites;
     std::unordered_map<u32, Translated> traits;
-    std::set<u32> targets;
 };

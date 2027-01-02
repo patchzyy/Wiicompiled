@@ -1,5 +1,4 @@
 #include "network_internal.h"
-#include "network_replay_tap.h"
 #include "guest_abi/guest_symbols.h"
 
 #include "fiber_manager.h"
@@ -43,8 +42,6 @@ struct DeferredNetworkRoute {
     uint64_t threadGeneration = 0;
     uint32_t callback = 0;
     uint32_t callbackArg = 0;
-    // set while recording or playing the network
-    uint32_t replayCall = 0;
 };
 
 // This is deliberately a host-only value object. Guest strings, vectors and
@@ -156,7 +153,6 @@ struct DeferredNetworkStore {
     std::vector<DeferredPollWork> pendingPolls;
     std::vector<DeferredConnectWork> pendingConnects;
     std::vector<DeferredReceiveWork> pendingReceives;
-    std::vector<DeferredNetworkRoute> pendingReplays;
     std::mutex resultMutex;
     std::unordered_map<uint64_t, int32_t> syncResults;
     std::mutex schedulerThreadMutex;
@@ -719,7 +715,6 @@ static bool InitializeDeferredSyncRoute(DeferredNetworkRoute& route, uint32_t wa
     route.waitQueue = waitQueue;
     route.expectedThread = expectedThread;
     route.threadGeneration = Fiber::GuestFiberManager::GetThreadGeneration(expectedThread);
-    if (NetworkReplay::tap) route.replayCall = NetworkReplay::tap->Call();
     // ABA cookie: thread/stack addresses are reused after cancellation.
     Memory::Write64(waitQueue + 8u, nextToken);
     return true;
@@ -731,7 +726,6 @@ static void InitializeDeferredAsyncRoute(DeferredNetworkRoute& route, uint32_t c
     route.kind = DeferredNetworkCompletionKind::AsyncCallback;
     route.callback = callback;
     route.callbackArg = callbackArg;
-    if (NetworkReplay::tap) route.replayCall = NetworkReplay::tap->Call();
 }
 
 using DeferredStartOutcome = NetworkDeferredContract::StartOutcome;
@@ -851,84 +845,22 @@ static DeferredStartOutcome RunDeferredEntry(int32_t accessViolationResult,
     }
 }
 
-// a played recording answers instead of `start`, on the same completion route.
-template <typename InitializeRoute, typename Start>
-static DeferredStartOutcome StartOrReplay(uint32_t cmd, std::span<const IoVector> in, std::span<const IoVector> out,
-                                          InitializeRoute initializeRoute, Start&& start) {
-    auto* tap = NetworkReplay::tap;
-    if (!tap) return start();
-    const NetworkReplay::Request request{DeviceKind::IpTop, cmd, in, out};
-    if (!tap->Playing()) {
-        const DeferredStartOutcome outcome = start();
-        tap->Started(request, outcome);
-        return outcome;
-    }
-    const DeferredStartOutcome outcome = tap->Start(request);
-    if (outcome.disposition != NetworkDeferredContract::StartDisposition::Started) return outcome;
-    DeferredNetworkRoute route;
-    if (!initializeRoute(route)) return DeferredStartOutcome::Immediate(-SO_EINVAL);
-    GetDeferredNetworkStore().pendingReplays.push_back(route);
-    return DeferredStartOutcome::Started(route.token);
-}
-
-// empty for a malformed request, which the real call then rejects.
-static std::vector<IoVector> ReadRequestVectors(uint32_t numIn, uint32_t numOut, uint32_t vectorPtr) {
-    const uint64_t count = static_cast<uint64_t>(numIn) + numOut;
-    if (!NetworkReplay::tap || !count || count > kMaxIoVectors ||
-        !Memory::Contains(vectorPtr, static_cast<size_t>(count) * 8u)) return {};
-    return ReadVectors(vectorPtr, static_cast<uint32_t>(count));
-}
-
-template <typename InitializeRoute, typename Start>
-static DeferredStartOutcome StartOrReplayVectors(uint32_t cmd, uint32_t numIn, uint32_t numOut, uint32_t vectorPtr,
-                                                 InitializeRoute initializeRoute, Start&& start) {
-    const auto vectors = ReadRequestVectors(numIn, numOut, vectorPtr);
-    const auto inputs = std::span(vectors).first(vectors.empty() ? 0 : numIn);
-    return StartOrReplay(cmd, inputs, std::span(vectors).subspan(inputs.size()), initializeRoute, start);
-}
-
 // SO_CONNECT, SO_POLL and the scalar DNS commands all arrive through ioctl and
 // are distinguished by which Prepare* claims them.
 template <typename InitializeRoute>
 static DeferredStartOutcome StartScalarDeferredIoctl(
     uint32_t fd, uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t outBuf, uint32_t outLen,
     InitializeRoute initializeRoute) {
-    const IoVector in[]{{inBuf, inLen}}, out[]{{outBuf, outLen}};
-    return StartOrReplay(cmd, in, out, initializeRoute, [&] {
-        auto connect = PrepareDeferredConnect(fd, cmd, inBuf, inLen);
-        if (IsApplicable(connect)) {
-            return StartDeferred(std::move(connect), initializeRoute, InstallDeferredConnect);
-        }
-        auto poll = PrepareDeferredPoll(fd, cmd, inBuf, inLen, outBuf, outLen);
-        if (IsApplicable(poll)) {
-            return StartDeferred(std::move(poll), initializeRoute, InstallDeferredPoll);
-        }
-        return StartDeferred(PrepareDeferredScalarDns(fd, cmd, inBuf, inLen, outBuf, outLen),
-                             initializeRoute, InstallDeferredDns);
-    });
-}
-
-template <typename InitializeRoute>
-static DeferredStartOutcome StartVectorDeferredIoctl(
-    uint32_t fd, uint32_t cmd, uint32_t numIn, uint32_t numOut, uint32_t vectorPtr,
-    InitializeRoute initializeRoute) {
-    if (IsIpTopCommand(fd, cmd, IOCTLV_SO_RECVFROM)) {
-        return RunDeferredEntry(-SO_EINVAL, -SO_EINVAL, [&] {
-            return StartOrReplayVectors(cmd, numIn, numOut, vectorPtr, initializeRoute, [&] {
-                return StartDeferred(PrepareDeferredReceive(fd, numIn, numOut, vectorPtr),
-                                     initializeRoute, InstallDeferredReceive);
-            });
-        });
+    auto connect = PrepareDeferredConnect(fd, cmd, inBuf, inLen);
+    if (IsApplicable(connect)) {
+        return StartDeferred(std::move(connect), initializeRoute, InstallDeferredConnect);
     }
-    if (!IsIpTopCommand(fd, cmd, IOCTLV_SO_GETADDRINFO)) {
-        return DeferredStartOutcome::NotApplicable();
+    auto poll = PrepareDeferredPoll(fd, cmd, inBuf, inLen, outBuf, outLen);
+    if (IsApplicable(poll)) {
+        return StartDeferred(std::move(poll), initializeRoute, InstallDeferredPoll);
     }
-    return RunDeferredEntry(-SO_EINVAL, SO_ERROR_HOST_NOT_FOUND, [&] {
-        return StartOrReplayVectors(cmd, numIn, numOut, vectorPtr, initializeRoute, [&] {
-            return StartDeferred(PrepareDeferredGetAddrInfo(fd, cmd, numIn, numOut, vectorPtr),
-                                 initializeRoute, InstallDeferredDns);
-        });
-    });
+    return StartDeferred(PrepareDeferredScalarDns(fd, cmd, inBuf, inLen, outBuf, outLen),
+                         initializeRoute, InstallDeferredDns);
 }
 
 NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlSync(
@@ -947,7 +879,19 @@ NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlSync(
 NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlvSync(
     uint32_t fd, uint32_t cmd, uint32_t numIn, uint32_t numOut,
     uint32_t vectorPtr, uint32_t waitQueue) {
-    return StartVectorDeferredIoctl(fd, cmd, numIn, numOut, vectorPtr, SyncRoute(waitQueue));
+    if (IsIpTopCommand(fd, cmd, IOCTLV_SO_RECVFROM)) {
+        return RunDeferredEntry(-SO_EINVAL, -SO_EINVAL, [&] {
+            return StartDeferred(PrepareDeferredReceive(fd, numIn, numOut, vectorPtr),
+                                 SyncRoute(waitQueue), InstallDeferredReceive);
+        });
+    }
+    if (!IsIpTopCommand(fd, cmd, IOCTLV_SO_GETADDRINFO)) {
+        return DeferredStartOutcome::NotApplicable();
+    }
+    return RunDeferredEntry(-SO_EINVAL, SO_ERROR_HOST_NOT_FOUND, [&] {
+        return StartDeferred(PrepareDeferredGetAddrInfo(fd, cmd, numIn, numOut, vectorPtr),
+                             SyncRoute(waitQueue), InstallDeferredDns);
+    });
 }
 
 NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlAsync(
@@ -966,7 +910,19 @@ NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlAsync(
 NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlvAsync(
     uint32_t fd, uint32_t cmd, uint32_t numIn, uint32_t numOut,
     uint32_t vectorPtr, uint32_t callback, uint32_t callbackArg) {
-    return StartVectorDeferredIoctl(fd, cmd, numIn, numOut, vectorPtr, AsyncRoute(callback, callbackArg));
+    if (IsIpTopCommand(fd, cmd, IOCTLV_SO_RECVFROM)) {
+        return RunDeferredEntry(-SO_EINVAL, -SO_EINVAL, [&] {
+            return StartDeferred(PrepareDeferredReceive(fd, numIn, numOut, vectorPtr),
+                                 AsyncRoute(callback, callbackArg), InstallDeferredReceive);
+        });
+    }
+    if (!IsIpTopCommand(fd, cmd, IOCTLV_SO_GETADDRINFO)) {
+        return DeferredStartOutcome::NotApplicable();
+    }
+    return RunDeferredEntry(-SO_EINVAL, SO_ERROR_HOST_NOT_FOUND, [&] {
+        return StartDeferred(PrepareDeferredGetAddrInfo(fd, cmd, numIn, numOut, vectorPtr),
+                             AsyncRoute(callback, callbackArg), InstallDeferredDns);
+    });
 }
 
 bool Network_HLE_TakeSyncResult(uint64_t token, int32_t* result) {
@@ -1014,7 +970,6 @@ static bool DeferredNetworkWaiterIsValid(const DeferredNetworkRoute& route) {
 
 static void DeliverDeferredNetworkResult(CpuContext* cpu, DeferredNetworkStore& store,
                                          const DeferredNetworkRoute& route, int32_t result) {
-    if (route.replayCall && !NetworkReplay::tap->Playing()) NetworkReplay::tap->Completed(route.replayCall, result);
     if (route.kind == DeferredNetworkCompletionKind::SyncWaitQueue) {
         {
             std::lock_guard<std::mutex> lock(store.resultMutex);
@@ -1123,21 +1078,6 @@ static std::optional<int32_t> ProbeDeferredReceive(const DeferredReceiveWork& wo
     return result;
 }
 
-static bool DeliverReplayedResults(CpuContext* cpu, DeferredNetworkStore& store, NetworkReplay::Tap& tap) {
-    bool handledAny = false;
-    while (const auto call = tap.NextReady()) {
-        const auto it = std::find_if(store.pendingReplays.begin(), store.pendingReplays.end(),
-                                     [&](const auto& route) { return route.replayCall == *call; });
-        if (it == store.pendingReplays.end()) continue;
-        const DeferredNetworkRoute route = *it;
-        store.pendingReplays.erase(it);
-        if (route.kind == DeferredNetworkCompletionKind::SyncWaitQueue && !DeferredNetworkWaiterIsValid(route)) continue;
-        DeliverDeferredNetworkResult(cpu, store, route, tap.WriteAnswer());
-        handledAny = true;
-    }
-    return handledAny;
-}
-
 bool Network_HLE_ProcessCompletions(CpuContext* cpu) {
     if (!cpu) {
         return false;
@@ -1146,10 +1086,6 @@ bool Network_HLE_ProcessCompletions(CpuContext* cpu) {
 
     std::deque<DeferredDnsCompletion> ready;
     DeferredNetworkStore& store = GetDeferredNetworkStore();
-    if (auto* tap = NetworkReplay::tap) {
-        tap->Pump();
-        if (tap->Playing()) return DeliverReplayedResults(cpu, store, *tap);
-    }
     {
         std::lock_guard<std::mutex> lock(store.completedMutex);
         ready.swap(store.completed);

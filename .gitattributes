@@ -5,7 +5,6 @@
 *.patch -text
 translator/tests/Translator.Tests/TestAssets/**/*.bin binary
 runtime/tests/game_data/*.bin binary
-tests/exam/kinds/**/*.txt text eol=lf
 
 # regional symbol maps
 projects/mkwii-ntsc-*/MAP.txt linguist-generated=true

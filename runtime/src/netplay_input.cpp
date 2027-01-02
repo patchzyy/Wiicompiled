@@ -58,20 +58,20 @@ Remote ReadPhysical(const uint8_t* data, Extension extension, bool mouse) {
 
 void PhysicalSource::Release(Bluetooth::RemoteHost& device) {
     if (!linked) return;
-    device.OnLinkStateChanged(slot, Bluetooth::LinkState::Down);
-    *this = PhysicalSource(slot);
+    device.OnLinkStateChanged(0, Bluetooth::LinkState::Down);
+    *this = {};
 }
 
 void PhysicalSource::Rumble(Bluetooth::RemoteHost& device, bool enabled) {
     if (!linked || rumble == enabled) return;
     rumble = enabled;
     const uint8_t report[]{0x10, static_cast<uint8_t>(enabled)};
-    device.SendOutputReport(slot, report, sizeof(report));
+    device.SendOutputReport(0, report, sizeof(report));
 }
 
 Remote PhysicalSource::Capture(Bluetooth::RemoteHost& device, unsigned localSlot, bool mouse,
                                std::chrono::steady_clock::time_point now) {
-    if (!device.IsAttached(slot) || localSlot >= Bluetooth::kRemoteSlots) {
+    if (!device.IsAttached(0) || localSlot >= Bluetooth::kRemoteSlots) {
         Release(device);
         return {};
     }
@@ -79,12 +79,12 @@ Remote PhysicalSource::Capture(Bluetooth::RemoteHost& device, unsigned localSlot
         std::array<uint8_t, 22> report{};
         std::copy(bytes.begin(), bytes.end(), report.begin());
         if (rumble) report[1] |= 1;
-        device.SendOutputReport(slot, report.data(), report[0] == 0x16 ? report.size() : bytes.size());
+        device.SendOutputReport(0, report.data(), report[0] == 0x16 ? report.size() : bytes.size());
     };
-    if (device.ConsumeWake(slot)) Release(device);
+    if (device.ConsumeWake(0)) Release(device);
     if (!linked) {
         linked = true;
-        device.OnLinkStateChanged(slot, Bluetooth::LinkState::Ready);
+        device.OnLinkStateChanged(0, Bluetooth::LinkState::Ready);
         send({0x11, static_cast<uint8_t>(0x10u << localSlot)});
         if (!mouse) {
             // basic ir with the wii's level 3 sensitivity
@@ -112,7 +112,7 @@ Remote PhysicalSource::Capture(Bluetooth::RemoteHost& device, unsigned localSlot
     };
     if (probeRetryFrames && --probeRetryFrames == 0) probeExtension();
     std::vector<uint8_t> report;
-    for (size_t n = 0; n < 32 && device.PopInputReport(slot, report); ++n) {
+    for (size_t n = 0; n < 32 && device.PopInputReport(0, report); ++n) {
         if (report.size() == 7 && report[0] == 0x20) {
             sample = {};
             statusRetryFrames = 0;

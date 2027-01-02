@@ -5,6 +5,8 @@
 
 template <class Front> class CallReader {
   public:
+    std::map<size_t, CallSite> sites; // by token, which is source order
+
     CallReader(Front &front, const Unit &unit, CallTraits &traits) : f(front), unit(unit), traits(traits) {}
 
     void begin(const Definition &next) {
@@ -32,10 +34,6 @@ template <class Front> class CallReader {
         }
         for (auto [variable, bits] : floats)
             f.wr(variable, fromBits(bits));
-    }
-
-    void finish() {
-        traits.record(f.F.name, sites);
     }
 
     // at the start of a statement. false when it is not about a call.
@@ -135,7 +133,7 @@ template <class Front> class CallReader {
             if (!n->targs.empty())
                 f.bail("call target");
             context(n, 0, 1);
-            site("named", 0, CALL_BODY);
+            site("named", CALL_BODY);
             const int symbol = f.F.sym(std::string(s));
             Op &o = list(O_WCALL, {kContext});
             o.imm = symbol;
@@ -161,7 +159,7 @@ template <class Front> class CallReader {
             if (frame->k != N_NUM || frame->ty != (own ? T_VOID : T_PTR)) // &jump_frame or nullptr
                 f.bail("jump frame use");
             u32 to = target(n);
-            site("longjmp", to, CALL_REGISTRY);
+            site("longjmp", CALL_REGISTRY);
             helper("fgc_longjmp", CALL_REGISTRY,
                    {kContext, word(to), slot(), own ? f.jumpReg : f.reg(f.K(T_PTR, 0))});
             return true;
@@ -265,13 +263,12 @@ template <class Front> class CallReader {
     const Definition *definition = nullptr;
     std::unordered_map<sv, Result> results;
     std::unordered_map<u32, int> activeSlots;
-    std::map<size_t, CallSite> sites; // by token, which is source order
     size_t at = 0;
     int guardArea = -1;
 
-    void site(sv construct, u32 to, CallRoute route) { site(at, construct, to, route); }
-    void site(size_t token, sv construct, u32 to, CallRoute route) {
-        if (!sites.emplace(token, CallSite{construct, to, route}).second)
+    void site(sv construct, CallRoute route) { site(at, construct, route); }
+    void site(size_t token, sv construct, CallRoute route) {
+        if (!sites.emplace(token, CallSite{construct, route}).second)
             f.bail("call read twice");
     }
 
@@ -338,7 +335,7 @@ template <class Front> class CallReader {
 
     void direct(u32 to) {
         auto route = traits.direct(to);
-        site("direct", to, route);
+        site("direct", route);
         if (auto native = traits.native(to)) {
             helper("fgn_" + native->name, route, {kContext});
         } else if (auto known = traits.translated(to)) {
@@ -358,7 +355,7 @@ template <class Front> class CallReader {
         context(n, 1, cached ? 3 : 2);
         if (!n->targs.empty())
             f.bail("call target");
-        site(jump ? "jump" : "indirect", 0, CALL_DISPATCHED);
+        site(jump ? "jump" : "indirect", CALL_DISPATCHED);
         std::vector<int> values{f.reg(f.cast(f.ev(n->args[0]), T_U32)), kContext};
         if (cached) {
             const Node *cache = n->args[2];
@@ -401,7 +398,7 @@ template <class Front> class CallReader {
         f.need(';');
 
         auto route = guarded ? CALL_BODY_GUARDED : CALL_BODY;
-        site(guarded ? "static_guarded" : "static", to, route);
+        site(guarded ? "static_guarded" : "static", route);
         if (traits.options(to))
             helper("fgc_options", CALL_HELPER, {kContext, word(to)});
         if (guarded)
@@ -542,13 +539,11 @@ template <class Front> class CallReader {
                 f.need('(');
                 u32 to = number();
                 f.need(')');
-                traits.ask(to);
                 value = word == "MkwStateFreeAbiEnabled" || traits.options(to);
             } else {
                 f.need('<');
                 u32 to = number();
                 f.need('>');
-                traits.ask(to);
                 if (word == "IsBaseTranslatedCpuTargetActive") {
                     f.need('(');
                     f.need(')');
@@ -643,11 +638,10 @@ template <class Front> class CallReader {
     void stateFreeCondition() {
         at = f.p;
         f.p += 2;
-        u32 to = u32(f.T[f.p + 2].v);
         auto condition = conjunction();
         f.need(')');
         f.attr();
-        site("statefree", to, condition.route(CALL_STATE_FREE));
+        site("statefree", condition.route(CALL_STATE_FREE));
         if (!condition.possible) {
             f.skipStmt();
             otherwise();
@@ -674,7 +668,6 @@ template <class Front> class CallReader {
         sv name = f.T[f.p + 1].s;
         f.p += 2;
         f.need('=');
-        u32 to = f.T[f.p + 2].k == K_NUM ? u32(f.T[f.p + 2].v) : 0;
         auto condition = conjunction();
         f.need('?');
         Node *probe = f.expr();
@@ -683,7 +676,7 @@ template <class Front> class CallReader {
             f.bail("return guard");
         f.need(')');
         f.attr();
-        site("return_guard", to, condition.possible ? CALL_RUNTIME : CALL_NEVER);
+        site("return_guard", condition.possible ? CALL_RUNTIME : CALL_NEVER);
         int slow = f.lab(), end = f.lab();
         if (condition.possible)
             for (u32 target : condition.active)
@@ -732,7 +725,7 @@ template <class Front> class CallReader {
         bool possible = native && native->info->pure && !traits.options(to) && native->info->result == wanted &&
                         native->info->arguments == n->args.size() - 1;
         bool declines = possible && native->info->interrupts;
-        site("resident", to, !possible ? CALL_NEVER : declines ? CALL_RUNTIME : CALL_NATIVE_PURE);
+        site("resident", !possible ? CALL_NEVER : declines ? CALL_RUNTIME : CALL_NATIVE_PURE);
         std::vector<int> values;
         auto read = [&] {
             for (size_t i = 1; i < n->args.size(); ++i)

@@ -1,7 +1,6 @@
 #include "network_internal.h"
 
 #include "abi_bridge.h"
-#include "replay.h"
 #include "ppc_runtime.h"
 #include "guest_function_imports.h"
 
@@ -99,13 +98,9 @@ static int32_t g_kdSuspends = 0;
 static int64_t g_kdTimeUtcDiff = 0;
 static uint64_t g_kdTimeRtc = 0;
 
-static int64_t UtcSeconds() {
-    if (const auto now = Replay::UnixMilliseconds()) return *now / 1000;
-    return static_cast<int64_t>(std::time(nullptr));
-}
-
 static uint64_t KdAdjustedUtcSeconds() {
-    return static_cast<uint64_t>(UtcSeconds() + g_kdTimeUtcDiff);
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    return static_cast<uint64_t>(now + g_kdTimeUtcDiff);
 }
 
 int32_t HandleKdTimeIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t outBuf,
@@ -130,7 +125,8 @@ int32_t HandleKdTimeIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t
     case IOCTL_NW24_SET_UNIVERSAL_TIME:
         if (inBuf && inLen >= 8) {
             const uint64_t requestedUtc = Memory::Read64(inBuf);
-            g_kdTimeUtcDiff = static_cast<int64_t>(requestedUtc) - UtcSeconds();
+            const int64_t now = static_cast<int64_t>(std::time(nullptr));
+            g_kdTimeUtcDiff = static_cast<int64_t>(requestedUtc) - now;
         }
         break;
     case IOCTL_NW24_SET_RTC_COUNTER:

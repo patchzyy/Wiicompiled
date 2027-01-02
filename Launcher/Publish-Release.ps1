@@ -1,9 +1,8 @@
-# publish a previously examined candidate without rebuilding or rewriting any files.
+# publish a previously built candidate without rebuilding or rewriting any files.
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory)][string]$Tag,
     [Parameter(Mandatory)][string]$ArtifactRoot,
-    [Parameter(Mandatory)][string[]]$Report,
     [string]$Rids
 )
 
@@ -11,28 +10,15 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ReleaseRules.ps1')
 $release = Get-ReleasePlan $Tag (Get-PinnedVersion)
 if ($release.Kind -eq 'build') { throw 'A release tag is required.' }
-$verify = @((Join-Path $PSScriptRoot '../tests/exam/exam.py'), 'verify', '--candidate', $ArtifactRoot)
-foreach ($file in $Report) { $verify += @('--report', $file) }
-& python @verify
-if ($LASTEXITCODE -ne 0) { throw 'The candidate did not pass the exam.' }
 $manifestPath = Get-ReleaseFile $ArtifactRoot 'sdk.json'
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-if ($manifest.version -cne $release.Version) { throw "The examined candidate is not for $Tag." }
+if ($manifest.version -cne $release.Version) { throw "The candidate is not for $Tag." }
 Assert-ReleaseCommit $manifest.commit
-foreach ($file in $Report) {
-    $exam = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
-    Assert-ReleaseCommit $exam.commit
-    Assert-ReleaseCommit $exam.sdk.commit
-    if ($exam.commit -cne $manifest.commit -or $exam.sdk.commit -cne $manifest.commit -or
-        $exam.sdk.version -cne $manifest.version -or $exam.sdk.buildId -cne $manifest.buildId) {
-        throw "Exam report $file does not match the candidate commit and SDK."
-    }
-}
 $platforms = @($manifest.platforms.PSObject.Properties.Name)
-if (-not $platforms.Count) { throw 'The examined candidate has no platforms.' }
-$examinedRids = @(Get-PublishRids ($platforms -join ','))
-if ($Rids -and (Compare-Object $examinedRids @(Get-PublishRids $Rids))) {
-    throw 'The requested platforms differ from the examined candidate.'
+if (-not $platforms.Count) { throw 'The candidate has no platforms.' }
+$candidateRids = @(Get-PublishRids ($platforms -join ','))
+if ($Rids -and (Compare-Object $candidateRids @(Get-PublishRids $Rids))) {
+    throw 'The requested platforms differ from the candidate.'
 }
 
 function Get-Releases {
@@ -63,7 +49,15 @@ $published = Test-Published $releases $Tag
 if ($published) {
     Write-Host "$Tag is already published and stays as it is."
 } else {
-    $assets = @($examinedRids | ForEach-Object { Get-ReleaseFile $ArtifactRoot "WiiCompiled-SDK-$_.zip" })
+    $assets = @(foreach ($rid in $candidateRids) {
+        # launchers refuse a zip that isn't the one in sdk.json
+        $zip = Get-ReleaseFile $ArtifactRoot "WiiCompiled-SDK-$rid.zip"
+        $listed = $manifest.platforms.$rid
+        if ((Get-Item -LiteralPath $zip).Length -ne $listed.size -or (Get-FileHash -LiteralPath $zip).Hash -ne $listed.sha256) {
+            throw "WiiCompiled-SDK-$rid.zip is not the file that sdk.json describes."
+        }
+        $zip
+    })
     $assets += $manifestPath
     $options = @('--title', $Tag, '--verify-tag', '--target', $manifest.commit, '--generate-notes')
     if ($release.Kind -eq 'stable') {
@@ -102,7 +96,7 @@ try {
     $new = Get-PublishedSdk $Tag
     if (-not $new.Release -or $new.Release.Tag -cne $Tag) { throw "sdk.json of $Tag has another version." }
     if ((Get-FileHash -LiteralPath $new.File).Hash -cne (Get-FileHash -LiteralPath $manifestPath).Hash) {
-        throw "Published sdk.json of $Tag differs from the examined candidate."
+        throw "Published sdk.json of $Tag differs from the candidate."
     }
     $current = $Tag
     if (Test-Published $releases 'nightly') {

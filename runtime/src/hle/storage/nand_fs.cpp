@@ -131,8 +131,8 @@ struct NandSessionTemp {
 // they are appended as relative components instead of replacing the root. Empty when a
 // component could leave the root (see nand_guest_path.h).
 static std::filesystem::path BuildHostNandPath(const std::string& wiiPathStr) {
-    // an isolated session already owns the whole nand, including /tmp.
-    if (!RuntimeConfigFile::IsolatedSession() && (wiiPathStr == "/tmp" || wiiPathStr.starts_with("/tmp/"))) {
+    // netplay already owns the whole nand, including /tmp.
+    if (!RuntimeConfigFile::NetplayRequested() && (wiiPathStr == "/tmp" || wiiPathStr.starts_with("/tmp/"))) {
         static const NandSessionTemp session;
         if (session.path.empty()) return {};
         return RuntimeNandGuestPath::AppendBelowRoot(session.path, std::string_view(wiiPathStr).substr(4))

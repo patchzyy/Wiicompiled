@@ -48,10 +48,9 @@ Assert-Equal @(Get-PublishRids 'win-x64, linux-x64 win-x64') @('win-x64', 'linux
 Assert-Refused { Get-PublishRids 'win-x64,linux' } 'unknown platform' 'An unknown platform'
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ('sdk-release-' + [guid]::NewGuid().ToString('N'))
-$reports = @("$root.v2.json", "$root.v3.json")
 $global:fakeGh = @{
     Releases = [ordered]@{}; Calls = [Collections.Generic.List[string]]::new()
-    Refs = @{}; Tags = @{}; ReportCommit = 'c' * 40; SdkCommit = 'c' * 40
+    Refs = @{}; Tags = @{}; Commit = 'c' * 40
 }
 
 function New-Info([string]$Rid) {
@@ -129,7 +128,7 @@ function global:gh {
             $target = $args[[Array]::IndexOf($args, '--target') + 1]
             if ($tag -ceq 'nightly') {
                 $global:fakeGh.Refs['nightly'] = @{ type = 'commit'; sha = $target }
-            } elseif ($args -cnotcontains '--verify-tag' -or $target -cne $global:fakeGh.ReportCommit) {
+            } elseif ($args -cnotcontains '--verify-tag' -or $target -cne $global:fakeGh.Commit) {
                 throw 'Missing or wrong release target.'
             }
             $files = @{}
@@ -152,29 +151,14 @@ function Add-Release([string]$Tag, [bool]$Prerelease, [bool]$Draft = $false) {
     $global:fakeGh.Releases[$Tag] = @{ Draft = $Draft; Prerelease = $Prerelease; Files = @{ 'sdk.json' = '{}' } }
 }
 
-function python {
-    if ($args[1] -ne 'verify' -or $args[2] -ne '--candidate' -or $args[3] -ne $root -or
-        $args[4] -ne '--report' -or $args[5] -ne $reports[0] -or
-        $args[6] -ne '--report' -or $args[7] -ne $reports[1]) { throw 'Wrong exam invocation.' }
-    $global:LASTEXITCODE = $global:fakeGh.ExamExit
-}
-
 # returns the calls that changed something.
 function Publish([string]$Tag, [string]$Rids) {
     $file = Join-Path $root 'sdk.json'
     $candidate = [IO.File]::ReadAllText($file) | ConvertFrom-Json
     $candidate.version = $Tag.Substring(1)
     [IO.File]::WriteAllText($file, (ConvertTo-Json -InputObject $candidate -Depth 10))
-    $exam = @{
-        commit = $candidate.commit
-        sdk = @{ commit = $candidate.commit; version = $candidate.version; buildId = $candidate.buildId }
-    }
-    [IO.File]::WriteAllText($reports[0], (ConvertTo-Json -InputObject $exam -Depth 4))
-    $exam.commit = $global:fakeGh.ReportCommit
-    $exam.sdk.commit = $global:fakeGh.SdkCommit
-    [IO.File]::WriteAllText($reports[1], (ConvertTo-Json -InputObject $exam -Depth 4))
     $global:fakeGh.Calls.Clear()
-    & (Join-Path $PSScriptRoot 'Publish-Release.ps1') -Tag $Tag -ArtifactRoot $root -Rids $Rids -Report $reports | Out-Null
+    & (Join-Path $PSScriptRoot 'Publish-Release.ps1') -Tag $Tag -ArtifactRoot $root -Rids $Rids | Out-Null
     return @($global:fakeGh.Calls | Where-Object { $_ -match '^(release (create|upload|delete|edit)|api --method PATCH) ' })
 }
 
@@ -254,20 +238,9 @@ try {
     foreach ($number in 11..16) { $refs["$stable-nightly.$number"] = @{ type = 'commit'; sha = $commit } }
     Assert-Equal (Get-CandidatePlan '' "$tagRef-nightly.12" $commit $version).Version "$version-nightly.12" 'Nightly dispatch'
 
-    $global:fakeGh.ExamExit = 1
-    Assert-Refused { Publish $stable } 'did not pass the exam' 'An unverified candidate'
-    Assert-Equal $global:fakeGh.Calls.Count 0 'No GitHub calls before verification'
-    $global:fakeGh.ExamExit = 0
-
     Add-Release 'v0.9.15' $false
     Add-Release $stable $false $true
     foreach ($number in 1..11) { Add-Release "$stable-nightly.$number" $true }
-    foreach ($key in 'ReportCommit', 'SdkCommit') {
-        $global:fakeGh[$key] = $other
-        Assert-Refused { Publish $stable } 'does not match the candidate' "Wrong $key"
-        Assert-Equal $global:fakeGh.Calls.Count 0 'No GitHub calls for mismatched reports'
-        $global:fakeGh[$key] = $commit
-    }
     Assert-Refused { Publish $stable } 'points to' 'Another commit with the same version'
     Assert-Equal $releases[$stable].Draft $true 'A wrong commit leaves the existing draft alone'
     $refs.Remove($stable)
@@ -286,7 +259,7 @@ try {
     Assert-Equal $releases["$stable-nightly.12"].Prerelease $true 'A nightly is a pre-release'
     Assert-Equal (Get-FileNames "$stable-nightly.12") ($sdk | Sort-Object) 'Files of a nightly'
     Assert-Equal $releases['nightly'].Prerelease $true 'The pointer is a pre-release'
-    Assert-Equal $refs['nightly'].sha $commit 'The pointer targets the examined commit'
+    Assert-Equal $refs['nightly'].sha $commit 'The pointer targets the released commit'
     Assert-Equal $releases['nightly'].Files['sdk.json'] $releases["$stable-nightly.12"].Files['sdk.json'] 'The pointer'
     Assert-Equal @($releases.Keys | Where-Object { $_ -like '*-nightly.*' }) `
         @(3..12 | ForEach-Object { "$stable-nightly.$_" }) 'Ten nightlies are kept'
@@ -304,7 +277,7 @@ try {
     Assert-Refused { Publish "$stable-nightly.12" } 'points to' 'A moved tag on rerun'
     $refs["$stable-nightly.12"] = @{ type = 'commit'; sha = $commit }
     $releases["$stable-nightly.12"].Files['sdk.json'] = $pointer.Replace($commit, $other)
-    Assert-Refused { Publish "$stable-nightly.12" } 'differs from the examined candidate' 'Different published manifest'
+    Assert-Refused { Publish "$stable-nightly.12" } 'differs from the candidate' 'Different published manifest'
     $releases["$stable-nightly.12"].Files['sdk.json'] = $pointer
     $releases['nightly'].Files.Remove('sdk.json')
     Publish "$stable-nightly.12" | Out-Null
@@ -317,6 +290,7 @@ try {
     # the other platforms are in the folder as well, and only go out once they are chosen.
     $rids = 'win-x64', 'linux-x64'
     foreach ($rid in $rids) { Write-Package (New-Info $rid) $rid | Out-Null }
+    Write-Manifest 'win-x64'
     Publish "$stable-nightly.14" | Out-Null
     Assert-Equal (Get-FileNames "$stable-nightly.14") ($sdk | Sort-Object) 'Files while only Windows is published'
     Write-Manifest ($rids -join ',')
@@ -327,6 +301,9 @@ try {
     Publish "$stable-nightly.15" | Out-Null
     Assert-Equal (Get-FileNames "$stable-nightly.15") (@($rids | ForEach-Object { "WiiCompiled-SDK-$_.zip" }) +
         'sdk.json' | Sort-Object) 'Files of every platform'
+    [IO.File]::AppendAllText((Join-Path $root 'WiiCompiled-SDK-linux-x64.zip'), 'x')
+    Assert-Refused { Publish "$stable-nightly.16" } 'not the file that sdk.json describes' 'Another zip than sdk.json lists'
+    Assert-Equal $releases.Contains("$stable-nightly.16") $false 'A release with the wrong zip'
     [IO.File]::Delete((Join-Path $root 'WiiCompiled-SDK-linux-x64.zip'))
     Assert-Refused { Publish "$stable-nightly.16" 'win-x64,linux-x64' } 'missing' 'Publishing a platform that failed'
     Assert-Equal $releases.Contains("$stable-nightly.16") $false 'A release without all of its platforms'
@@ -346,7 +323,6 @@ try {
 } finally {
     Remove-Item -LiteralPath Function:\gh
     Remove-Variable -Name fakeGh -Scope Global
-    foreach ($file in $reports) { if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) } }
     if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }
 }
 Write-Host 'Release checks passed: tags, platforms, sdk.json and publishing.'

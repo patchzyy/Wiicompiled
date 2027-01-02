@@ -53,23 +53,21 @@ public sealed record TranslatedBuildShardResult(
     int ModFunctionCount,
     int BaseShardCount,
     int ModShardCount,
-    string CMakeManifestPath,
+    string ManifestPath,
     string? BaseCommonShardMapPath = null,
     bool BaseCommonBoundariesReused = false,
     TranslatedShardBalance? BaseCommonBalance = null);
 
 /// <summary>
-/// Emits the only generated-C++ membership consumed by CMake. The small
-/// per-function files remain useful translator artifacts, but compiler and
-/// linker topology is expressed as deterministic, content-addressed shards.
+/// Emits the generated C++ that fastgen compiles, as deterministic, content-addressed shards,
+/// and the list of them. The small per-function files remain useful translator artifacts.
 /// </summary>
 public static partial class TranslatedBuildShardEmitter
 {
     private const string ShardBoundaryFormat = "mkw-base-common-shard-boundaries";
     private const int ShardBoundaryVersion = 1;
     // Translator-owned state, not a build product: it lives beside the shards it describes so a
-    // checkout carries its frozen membership with its sources. Not a prune candidate, same as
-    // shards.cmake.
+    // checkout carries its frozen membership with its sources. Not a prune candidate.
     private const string BaseCommonShardMapFileName = "base_common_shard_map.json";
 
     private sealed class FunctionRecord
@@ -314,22 +312,9 @@ public static partial class TranslatedBuildShardEmitter
         var baseTables = baseRegistration.Select(static table => table.Path).ToArray();
         var modTables = rrRegistration.Select(static table => table.Path).ToArray();
         CopyModData(options.RetroCppDirectory, outputRoot);
-        var cmakeManifestPath = Path.Combine(outputRoot, "shards.cmake");
-        WriteCMakeManifest(
-            cmakeManifestPath,
-            outputRoot,
-            commonBase.Length,
-            portableCommonBase.Length,
-            activeBase.Length,
-            modRecords.Count,
-            sensitiveTargets.Count,
-            sensitiveCallers.Count,
-            shards,
-            baseTables,
-            modTables);
         PruneStaleShardSources(outputRoot, shards, baseTables, modTables);
         var dsp = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(options.BaseMetadataPath))!, "dsp_programs.cpp");
-        WriteFastgenManifest(outputRoot, shards, baseRegistration, rrRegistration, DspProgramGenerator.ReadProgramCount(dsp));
+        var manifestPath = WriteFastgenManifest(outputRoot, shards, baseRegistration, rrRegistration, DspProgramGenerator.ReadProgramCount(dsp));
 
         return new TranslatedBuildShardResult(
             baseRecords.Count,
@@ -339,7 +324,7 @@ public static partial class TranslatedBuildShardEmitter
             modRecords.Count,
             shards.Count(shard => shard.Partition.StartsWith("base_", StringComparison.Ordinal)),
             shards.Count(shard => shard.Partition == "retro_mod"),
-            cmakeManifestPath,
+            manifestPath,
             baseCommonBoundaries?.Path,
             baseCommonBoundaries?.Reused ?? false,
             MeasureBalance(baseCommonShards));
@@ -1220,7 +1205,7 @@ public static partial class TranslatedBuildShardEmitter
             TrackedFs.Delete(target);
     }
 
-    private static void WriteFastgenManifest(
+    private static string WriteFastgenManifest(
         string outputRoot,
         IReadOnlyList<ShardInfo> shards,
         IReadOnlyList<TableInfo> baseTables,
@@ -1260,58 +1245,9 @@ public static partial class TranslatedBuildShardEmitter
         if (dspCount == 0) output.Append(dsp).Append("-\n");
         for (var index = 0; index < dspCount; ++index)
             output.Append(dsp).Append(index.ToString(CultureInfo.InvariantCulture)).Append('\n');
-        WriteIfChanged(Path.Combine(outputRoot, "fastgen.tsv"), output.ToString());
-    }
-
-    private static void WriteCMakeManifest(
-        string path,
-        string outputRoot,
-        int sharedBaseCount,
-        int portableSharedBaseCount,
-        int activeBaseCount,
-        int modCount,
-        int sensitiveTargetCount,
-        int sensitiveCallerCount,
-        IReadOnlyList<ShardInfo> shards,
-        IReadOnlyList<string> baseRegistration,
-        IReadOnlyList<string> rrRegistration)
-    {
-        var output = new StringBuilder();
-        output.AppendLine("# Translator-owned stable shard graph; do not edit.");
-        output.AppendLine($"set(MKW_TRANSLATED_SHARD_ROOT \"{CMakePath(outputRoot)}\")");
-        output.AppendLine($"set(MKW_BASE_FUNCTION_COUNT {activeBaseCount})");
-        output.AppendLine($"set(MKW_SHARED_BASE_FUNCTION_COUNT {sharedBaseCount})");
-        output.AppendLine($"set(MKW_PORTABLE_SHARED_BASE_FUNCTION_COUNT {portableSharedBaseCount})");
-        output.AppendLine($"set(MKW_PROFILE_SENSITIVE_TARGET_COUNT {sensitiveTargetCount})");
-        output.AppendLine($"set(MKW_PROFILE_SENSITIVE_CALLER_COUNT {sensitiveCallerCount})");
-        output.AppendLine($"set(MKW_RETRO_REWIND_FUNCTION_COUNT {modCount})");
-        // Ninja seeds ready edges in manifest order.  Put longest predicted jobs
-        // first (LPT) so a large shard cannot become a serial tail.
-        IEnumerable<string> Scheduled(string partition) => shards
-            .Where(shard => shard.Partition == partition)
-            .OrderByDescending(static shard => shard.CompileCostWeight)
-            .ThenBy(static shard => shard.Fingerprint, StringComparer.Ordinal)
-            .Select(static shard => shard.Path);
-        AppendCMakeList(output, "MKW_BASE_COMMON_SHARDS", Scheduled("base_common"), preserveOrder: true);
-        AppendCMakeList(output, "MKW_BASE_PORTABLE_SENSITIVE_SHARDS", Scheduled("base_portable_sensitive"), preserveOrder: true);
-        AppendCMakeList(output, "MKW_RETRO_PORTABLE_SENSITIVE_SHARDS", Scheduled("retro_portable_sensitive"), preserveOrder: true);
-        AppendCMakeList(output, "MKW_RETRO_MOD_SHARDS", Scheduled("retro_mod"), preserveOrder: true);
-        AppendCMakeList(output, "MKW_BASE_REGISTRATION_SOURCES", baseRegistration);
-        AppendCMakeList(output, "MKW_RETRO_REGISTRATION_SOURCES", rrRegistration);
-        output.AppendLine($"set(MKW_HAVE_RETRO_REWIND_SHARDS {(modCount > 0 ? "ON" : "OFF")})");
-        WriteIfChanged(path, output.ToString());
-    }
-
-    private static void AppendCMakeList(
-        StringBuilder output,
-        string name,
-        IEnumerable<string> values,
-        bool preserveOrder = false)
-    {
-        output.AppendLine($"set({name}");
-        var ordered = preserveOrder ? values : values.Order(StringComparer.OrdinalIgnoreCase);
-        foreach (var value in ordered) output.AppendLine($"  \"{CMakePath(value)}\"");
-        output.AppendLine(")");
+        var manifest = Path.Combine(outputRoot, "fastgen.tsv");
+        WriteIfChanged(manifest, output.ToString());
+        return manifest;
     }
 
     private static void PruneStaleShardSources(
@@ -1345,7 +1281,6 @@ public static partial class TranslatedBuildShardEmitter
         FileOutput.WriteTextIfChanged(path, content);
 
     private static string Bool(bool value) => value ? "true" : "false";
-    private static string CMakePath(string value) => Path.GetFullPath(value).Replace('\\', '/').Replace("\"", "\\\"");
     private static string Escape(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"");
     private static uint ParseHexUInt32(string value) => GuestTargetParser.ParseHexAddress(value);
 

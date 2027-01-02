@@ -1,4 +1,4 @@
-# the main.dol of a made-up game for Test-Recompilation.ps1 and test-sdk.sh, as file offset and value.
+# the main.dol of a made-up game for Test-Sdk.ps1 and test-sdk.sh, as file offset and value.
 # it has one function at 80001000, which loads the boot registers and returns 42.
 000 00000100 text[0] file offset
 048 80001000 text[0] guest address

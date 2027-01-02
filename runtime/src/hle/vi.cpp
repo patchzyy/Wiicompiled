@@ -7,7 +7,6 @@
 #include "netplay_clock.h"
 #include "recomp_mod_loader.h"
 #include "netplay_session.h"
-#include "replay.h"
 #include "abi_bridge.h"
 #include "guest_interrupt_context.h"
 #include "gx/gx_display_copy.h"
@@ -295,12 +294,6 @@ void LatchRetrace(CpuContext* ctx, Clock::time_point retraceStamp, RetraceState&
             aurora_report_producer_wait(std::chrono::duration_cast<std::chrono::nanoseconds>(resumed - due).count());
         }
         SleepPreciselyUntil(retraceStamp, true);
-    } else if (Replay::Active()) {
-        Replay::Synchronize();
-        if (Netplay::Clock::Enabled()) {
-            if (Replay::Unthrottled()) retraceStamp = std::min(retraceStamp, Clock::now());
-            else SleepPreciselyUntil(retraceStamp, true);
-        }
     }
     RecompMod::ValidateExecutableFrame();
     auto& [postCb, retraceValue, xfbMatches, holdXfb, isBlack] = state;

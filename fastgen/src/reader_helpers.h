@@ -10,7 +10,6 @@ struct Helpers : MemoryReader {
     virtual bool leaves(Node *n, Val &value) = 0; // calls of guest functions and everything around them
 
     int jumpReg = -1;
-    const std::set<std::string> *auditHelpers = nullptr;
 
     Node *contextWord(sv name) {
         Node *n = nn(N_CTXF);
@@ -157,12 +156,6 @@ struct Helpers : MemoryReader {
         std::snprintf(name, sizeof name, "fgh_%016llx", static_cast<unsigned long long>(hash));
         return name;
     }
-    std::string compiledHelper(const std::string &signature) {
-        const std::string name = symbolOf(signature);
-        if (auditHelpers && !auditHelpers->contains(name))
-            bail("missing SDK helper: " + signature + " (" + name + ")");
-        return name;
-    }
     Op &callHost(u8 code, const std::string &symbol, const std::vector<int> &values) {
         const int first = int(F.args.size()), name = F.sym(symbol);
         F.args.insert(F.args.end(), values.begin(), values.end());
@@ -190,7 +183,7 @@ struct Helpers : MemoryReader {
                                                           : "uint32_t,";
             registers.push_back(x.t == T_CTX ? context : reg(x));
         }
-        Op &o = callHost(O_HCALL, compiledHelper(signature), registers);
+        Op &o = callHost(O_HCALL, symbolOf(signature), registers);
         if (result == T_VOID)
             return {};
         o.sz = widthOf(result);
@@ -203,7 +196,7 @@ struct Helpers : MemoryReader {
         const int at = local(int(count) * 4);
         for (size_t i = 0; i < count; i++)
             storeLocal(at + int(i) * 4, word(n->args[i]));
-        callHost(O_HCALL, compiledHelper(std::string(n->s) + std::string(n->tstr) + "refs"), {localAddress(at).v});
+        callHost(O_HCALL, symbolOf(std::string(n->s) + std::string(n->tstr) + "refs"), {localAddress(at).v});
         for (size_t i = 0; i < changed; i++) {
             Op &o = op(O_LDS);
             o.imm = at + i64(i) * 4;

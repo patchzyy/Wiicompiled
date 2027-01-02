@@ -45,7 +45,6 @@ struct Front : Helpers {
                 p = known.token;
                 bail("missing label" + quote(name));
             }
-        calls.finish();
         moveCold();
     }
 

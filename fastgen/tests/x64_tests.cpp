@@ -1,7 +1,5 @@
 // runs the emitted code of every target on this machine and compares it with plain c++
 #include "driver.h"
-#include "kinds.h"
-#include "places.h"
 #include "reader.h"
 #include "x64.h"
 #include <array>
@@ -200,29 +198,9 @@ bool openSecond(u64 address) {
     holdSecond(false);
     return true;
 }
-// breakpoints in the emitted code, each is gone after its first hit
-std::map<u64, u8> watched; // address, the byte that belongs there
-std::set<u64> passed;
-void watch(u8 *at) {
-    if (watched.try_emplace(u64(at), *at).second)
-        *at = 0xcc;
-}
-bool pass(u64 address) {
-    auto found = watched.find(address);
-    if (found == watched.end())
-        return false;
-    *reinterpret_cast<u8 *>(address) = found->second;
-    watched.erase(found);
-    passed.insert(address);
-    return true;
-}
 #ifdef _WIN32
 LONG CALLBACK onFault(EXCEPTION_POINTERS *info) {
     const auto &record = *info->ExceptionRecord;
-    if (record.ExceptionCode == EXCEPTION_BREAKPOINT && pass(u64(record.ExceptionAddress))) {
-        info->ContextRecord->Rip = u64(record.ExceptionAddress);
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
     return record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && openSecond(record.ExceptionInformation[1])
                ? EXCEPTION_CONTINUE_EXECUTION
                : EXCEPTION_CONTINUE_SEARCH;
@@ -233,20 +211,11 @@ void onFault(int, siginfo_t *info, void *) {
     if (!openSecond(u64(info->si_addr)))
         signal(SIGSEGV, SIG_DFL);
 }
-void onBreakpoint(int, siginfo_t *, void *raw) {
-    auto &rip = static_cast<ucontext_t *>(raw)->uc_mcontext.gregs[REG_RIP];
-    if (pass(u64(rip) - 1))
-        --rip;
-    else
-        signal(SIGTRAP, SIG_DFL);
-}
 void handleFaults() {
     struct sigaction action{};
     action.sa_sigaction = onFault;
     action.sa_flags = SA_SIGINFO;
     check(!sigaction(SIGSEGV, &action, nullptr), "fault handler");
-    action.sa_sigaction = onBreakpoint;
-    check(!sigaction(SIGTRAP, &action, nullptr), "breakpoint handler");
 }
 #endif
 
@@ -437,20 +406,13 @@ void everyTarget(const std::function<void()> &test) {
 }
 
 Obj emit(std::vector<Code> functions, std::vector<int> *frames = nullptr) {
-    Obj o, audited;
-    for (Code function : functions) { // all code has to belong to a kind the audit lists
-        Back back(function, audited);
-        back.audit = true;
-        back.run();
-        driver::collect_places(back);
-    }
+    Obj o;
     for (Code &function : functions) {
         Back back(function, o);
         back.run();
         if (frames)
             frames->push_back(back.frameSize);
     }
-    check(audited.text == o.text, "the audit changed the code");
     u32 last = 0;
     for (auto [first, ret] : o.epilogues) {
         check(first >= last && ret > first, "epilogue order");
@@ -2031,158 +1993,6 @@ void siteSlots() {
     check(context.gpr[0] == 6, "call site slot");
 }
 
-// runs code with a breakpoint on everything that proves something.
-// key(back, op, path) says what an op that was proven counts as
-template <class G> auto provenBy(Code code, Context &context, G key) {
-    const Bytes plain = emit({code}).text; // also with an audit
-    Obj object;
-    Back back(code, object);
-    back.audit = true;
-    back.run();
-    check(object.text == plain, "the audit changed the code");
-    using Key = decltype(key(back, 0, Back::Path::Normal));
-    std::vector<std::pair<Key, Proof>> places;
-    each_place(back, [&](int op, Back::Path path, Proof proof) { places.push_back({key(back, op, path), proof}); });
-
-    writes.clear();
-    helperCalls = 0;
-    const Image image(object);
-    watched.clear();
-    passed.clear();
-    for (const auto &[op, proof] : places) {
-        watch(Image::text() + proof.at);
-        if (proof.slow)
-            watch(Image::text() + proof.slow);
-    }
-    image.call(g_windows ? "f_sysv" : "f", &context);
-    watched.clear();
-    auto ran = [](u32 offset) { return passed.contains(u64(Image::text() + offset)); };
-    std::set<Key> result;
-    for (const auto &[op, proof] : places)
-        if (ran(proof.at) && !(proof.slow && ran(proof.slow)))
-            result.insert(op);
-    return result;
-}
-// operations, true = the copy without a shared check
-std::set<std::pair<int, bool>> proven(const Code &code, Context &context) {
-    return provenBy(code, context, [](const Back &back, int op, Back::Path path) {
-        return std::pair<int, bool>(back.F.ops.at(size_t(op)).code, path == Back::Path::Checked);
-    });
-}
-// the kinds of stores up to their address
-std::set<std::string> provenStores(const Code &code, Context &context) {
-    auto names = provenBy(code, context, [](const Back &back, int op, Back::Path path) {
-        const auto kind = driver::kind_of(back, size_t(op), path);
-        if (kind.code != O_STG)
-            return std::string();
-        const auto line = kind.line();
-        size_t end = 0;
-        for (int word = 0; word < 3; ++word)
-            end = line.find(' ', end + 1);
-        return line.substr(0, end);
-    });
-    names.erase("");
-    return names;
-}
-
-void placesProveExecution() {
-    for (bool pressure : {false, true})
-        for (bool taken : {false, true}) { // the only clz is behind a branch
-            Code code;
-            const int rare = code.nlab++, end = code.nlab++, in = code.gpr(0);
-            Pressure values(code, pressure);
-            Op &branch = code.imm(O_BR, -1, in, 7);
-            branch.sub = C_E;
-            branch.lab = rare;
-            code.gpr(1, code.constant(5));
-            code.op(O_JMP).lab = end;
-            code.op(O_LABEL).lab = rare;
-            const int zeros = code.reg();
-            code.op(O_CLZ, zeros, in);
-            code.gpr(1, zeros);
-            code.op(O_LABEL).lab = end;
-            values.release();
-            code.finish();
-            Context context;
-            context.gpr[0] = taken ? 7 : 8;
-            const auto ran = proven(code, context);
-            check(context.gpr[1] == (taken ? 29 : 5), "result with breakpoints");
-            check(ran.contains({O_CLZ, false}) == taken, "code behind a branch");
-            check(ran.contains({O_JMP, false}) != taken, "the other side of the branch");
-            check(ran.contains({O_BR, false}) && ran.contains({O_RET, false}), "code that always runs");
-        }
-
-    for (bool shared : {false, true}) // a helper that does all the work proves nothing about the store
-        for (u32 base : {ram, 0xcc008000u}) {
-            Code code;
-            const int p = code.gpr(0), v = code.gpr(1);
-            code.store(p, 0, v, 4);
-            if (shared)
-                code.store(p, 8, v, 4);
-            code.finish();
-            Context context;
-            context.gpr[0] = base;
-            const auto ran = proven(code, context);
-            check(writes.size() == (base == ram ? 0u : shared ? 2u : 1u), "slow stores with breakpoints");
-            check(ran.contains({O_STG, false}) == (base == ram), "store behind its check");
-            check(!ran.contains({O_STG, true}), "copy without a shared check");
-        }
-
-    for (bool witness : {false, true}) // both copies of a shared check have ops without any code
-        for (u32 base : {ram, 0xcc008000u}) {
-            Code code;
-            const int p = code.gpr(0), v = code.gpr(1), other = code.gpr(2), loaded = code.reg();
-            code.store(p, 0, v, 4);
-            code.constant(5); // nothing uses it
-            code.load(loaded, other, 0, 4);
-            if (witness)
-                code.op(O_WIT, -1, loaded);
-            else
-                code.gpr(3, loaded);
-            code.store(p, 8, v, 4);
-            code.finish();
-            Context context;
-            context.gpr[0] = base;
-            context.gpr[2] = ram + 64;
-            const auto ran = proven(code, context);
-            check(writes.size() == (base == ram ? 0u : 2u), "slow stores around an empty op");
-            check(ran.contains({O_LDG, base != ram}) && !ran.contains({O_LDG, base == ram}), "the copy that ran");
-            for (bool cold : {false, true})
-                check(!ran.contains({O_NOP, cold}) && !ran.contains({O_WIT, cold}), "empty op proves something");
-        }
-
-    for (bool exact : {false, true}) // no code is left behind the check of an addition
-        for (bool pressure : {false, true}) {
-            Code code;
-            const int a = code.fpr(1), b = code.fpr(2), sum = code.real();
-            Pressure values(code, pressure);
-            code.op(O_FBIN, sum, a, b).sz = 8;
-            code.fpr(3, sum);
-            code.fpr(4, a);
-            code.fpr(5, b);
-            values.release();
-            code.finish();
-            Context context;
-            context.fpr[1] = 1.5;
-            context.fpr[2] = exact ? 2.0 : std::nan("");
-            const auto ran = proven(code, context);
-            check(helperCalls == !exact && (!exact || context.fpr[3] == 3.5), "addition with breakpoints");
-            check(ran.contains({O_FBIN, false}) == exact, "addition that kept its result");
-        }
-
-    // setjmp functions have their body behind another entry
-    Code code;
-    code.jump = true;
-    const int frame = code.reg(8);
-    code.op(O_PARAM, frame).imm = 1;
-    const int marker = code.reg();
-    code.op(O_LDP, marker, frame);
-    code.gpr(3, marker);
-    code.finish();
-    Context context;
-    check(proven(code, context).contains({O_LDP, false}), "body of a setjmp function");
-}
-
 // a shared check may not let a pair over the end either
 void sharedPairsAtTheEnd() {
     constexpr u64 bits = 0x3fc0000040200000u, swapped = __builtin_bswap64(bits);
@@ -2233,338 +2043,7 @@ void sharedPairsAtTheEnd() {
                     check(writes == (crosses ? std::vector<Write>{{base, raw(context.fpr[1])}} : std::vector<Write>{}),
                           "helper for a shared pair" + where);
             }
-            Context context;
-            context.gpr[0] = ram + 64;
-            check(proven(code, context).contains({operation, false}), "pairs share their check where they can");
         }
-}
-
-// wide stores and the single ones out of line each prove only themselves, whatever page the run starts on
-void placesOfRuns() {
-    for (RunBase base : {FromGuest, FromRange})
-        for (int value : {FromRegister, FromConstant})
-            for (int size : {1, 4})
-                for (int count : {8, 9, 17})
-                    for (bool pressure : {false, true}) {
-                        if (base == FromGuest && !g_windows)
-                            continue;
-                        const RunCase run{size, count, Rising, value, nullptr};
-                        const Code code = runCode(run, base, 0, pressure);
-                        const int bytes = size * count, flags = (base == FromRange ? 32 : 2) | (value == FromConstant);
-                        const std::string end = "." + std::to_string(flags) + " " + std::to_string(size * 8) + " ",
-                                          first = base == FromRange ? "host" : "base",
-                                          last = base == FromRange ? "host" : "offset";
-                        auto both = [&](const std::string &tag) {
-                            const std::string name = "stg" + tag + ".shared.0" + end;
-                            return std::set<std::string>{name + first, name + last};
-                        };
-                        for (int front : {bytes + 1, bytes, bytes - 1, size, 1, 0}) {
-                            const bool inside = front >= bytes || !front;
-                            const u32 start = second - u32(front);
-                            std::memset(host(start - 8), 0xee, size_t(bytes) + 16);
-                            Context context;
-                            context.gpr[0] = start;
-                            context.gpr[1] = 0xc1b2a394;
-                            const auto ran = provenStores(code, context);
-                            const auto want = count > 8 ? inside ? std::set<std::string>{"stg.fill.shared.0" + end + last} : both(".split")
-                                              : value == FromRegister && size > 1 ? both(".run") : both("");
-                            const std::string where = std::to_string(count) + " x " + std::to_string(size) + " flags " +
-                                                      std::to_string(flags) + " from -" + std::to_string(front);
-                            std::string names;
-                            for (const auto &name : ran)
-                                names += ", " + name;
-                            check(ran == want, "proof of " + where + names);
-                            const u32 word = value == FromConstant ? runConstant : 0xc1b2a394;
-                            for (int i = -8; i < bytes + 8; ++i) {
-                                const u8 byte = i < 0 || i >= bytes ? 0xee : u8(word >> 8 * (size - 1 - i % size));
-                                check(*host(start + u32(i)) == byte, "stored bytes of " + where);
-                            }
-                        }
-                    }
-}
-
-// how the kinds of one operation start, with the number of places that prove them
-std::map<std::string, size_t> kindsOf(Code code, u8 operation) {
-    Obj object;
-    Back back(code, object);
-    back.audit = true;
-    back.run();
-    std::map<std::string, size_t> found;
-    for (const auto &[kind, proofs] : driver::collect_places(back))
-        if (kind.code == operation) {
-            const auto line = kind.line();
-            found[line.substr(0, line.find(' '))] += proofs.size();
-        }
-    return found;
-}
-
-// a refused range only leaves a null in the copy with every check. that says nothing about resolving one
-void kindsOfRanges() {
-    for (int stores : {1, 2}) {
-        Code code;
-        const int p = code.gpr(0), v = code.gpr(1), h = code.reg(8);
-        Op &range = code.op(O_RANGE, h, p);
-        range.lab = 32;
-        range.sz = 8;
-        for (int i = 0; i < stores; ++i) {
-            Op &o = code.store(p, i * 8, v, 4, F_HOST);
-            o.c = h;
-            o.args = i * 8;
-        }
-        code.finish();
-        // a lone store has no shared check, so its range is an ordinary one
-        const std::map<std::string, size_t> want =
-            stores == 1 ? std::map<std::string, size_t>{{"range.0.0", 1}}
-                        : std::map<std::string, size_t>{{"range.shared.0.0", 1}, {"range.null.0.0", 1}};
-        check(kindsOf(code, O_RANGE) == want, "kinds of a range");
-    }
-    // a store that is only a call does not prove one that looks at its pointer
-    Code code;
-    const int p = code.gpr(0), v = code.gpr(1);
-    code.store(p, 0, v, 4, F_HOST);
-    code.finish();
-    Obj object;
-    Back back(code, object);
-    back.audit = true;
-    back.run();
-    size_t found = 0;
-    for (const auto &[kind, proofs] : driver::collect_places(back))
-        if (kind.code == O_STG)
-            found += kind.address == driver::Address::None && proofs.size() == 1;
-    check(found == 1, "kind of a store without a pointer");
-}
-
-// what ran of one operation: how its kind starts and where its operands are.
-// spilled says which of a, b and c has to be in a stack slot
-std::set<std::string> provenOperands(const Code &code, Context &context, u8 operation, std::array<bool, 3> spilled) {
-    auto names = provenBy(code, context, [&](const Back &back, int op, Back::Path path) {
-        const Op &o = back.F.ops.at(size_t(op));
-        if (o.code != operation)
-            return std::string();
-        const int operands[] = {o.a, o.b, o.c};
-        for (size_t i = 0; i < spilled.size(); ++i)
-            check((operands[i] >= 0 && back.sp(operands[i])) == spilled[i], "operand " + std::to_string(i) + " in a slot");
-        const auto line = driver::kind_of(back, size_t(op), path).line();
-        return line.substr(0, line.find(' ')) + line.substr(line.rfind(' '));
-    });
-    names.erase("");
-    return names;
-}
-
-// only what the proven code reads can make it a spilled kind
-void kindsOfSpills() {
-    using Names = std::set<std::string>;
-    // one use behind a call is not worth a saved register, so a value from before it gets a slot
-    auto clobber = [](Code &code) {
-        const int zero = code.constant(0), wide = code.reg(8);
-        code.op(O_EXT, wide, zero).sub = E_SX32;
-        const int x = code.fpr(1), y = code.loadFpr(2, 4);
-        code.list(O_HCALL, -1, "many", {zero, zero, zero, zero, zero, zero, zero, wide, x, y});
-    };
-    auto context = [](bool valid) {
-        Context c;
-        c.gpr[0] = ram + 32;
-        c.gpr[1] = 42;
-        c.gpr[2] = valid ? ram : 0xcc008000u;
-        return c;
-    };
-    for (bool value : {false, true}) // or the guest address, which only the call for a null pointer reads
-        for (bool pointer : {false, true})
-            for (bool valid : {false, true}) {
-                Code code;
-                const int before = code.gpr(value ? 1 : 0);
-                clobber(code);
-                const int behind = code.gpr(value ? 0 : 1);
-                int h = -1;
-                if (pointer) {
-                    const int p = code.gpr(2);
-                    h = code.reg(8);
-                    Op &range = code.op(O_RANGE, h, p);
-                    range.lab = 4;
-                    range.sz = 8;
-                }
-                code.store(value ? behind : before, 0, value ? before : behind, 4, F_HOST).c = h;
-                code.finish();
-                std::memset(host(ram), 0xee, page);
-                Context c = context(valid);
-                const auto ran = provenOperands(code, c, O_STG, {!value, value, false});
-                // without a pointer the call is all there is, and it reads both
-                const Names want = !pointer ? Names{"stg.0.32 spilled"}
-                                   : !valid ? Names{}
-                                   : value  ? Names{"stg.0.32 spilled"}
-                                            : Names{"stg.0.32 register"};
-                check(ran == want, std::string(value ? "spilled value" : "spilled address") +
-                                       (pointer ? " of a store" : " of a store without a pointer"));
-                const bool direct = pointer && valid;
-                check(writes == (direct ? std::vector<Write>{} : std::vector<Write>{{ram + 32, 42, true}}),
-                      "where a store with a spilled operand went");
-                check(*host(ram + 3) == (direct ? 42 : 0xee), "byte of a store with a spilled operand");
-            }
-
-    // a refused range does not read its address again in the copy with every check
-    for (bool valid : {false, true}) {
-        Code code;
-        const int p = code.gpr(2);
-        clobber(code);
-        const int a = code.gpr(0), v = code.gpr(1), h = code.reg(8);
-        Op &range = code.op(O_RANGE, h, p);
-        range.lab = 8;
-        range.sz = 8;
-        for (int i = 0; i < 2; ++i) {
-            Op &o = code.store(a, i * 4, v, 4, F_HOST);
-            o.c = h;
-            o.args = i * 4;
-        }
-        code.finish();
-        Context c = context(valid);
-        const auto ran = provenOperands(code, c, O_RANGE, {true, false, false});
-        check(ran == Names{valid ? "range.shared.0.0 spilled" : "range.null.0.0 register"}, "spilled address of a range");
-        check(writes.size() == (valid ? 0u : 2u), "stores of a range with a spilled address");
-    }
-}
-
-// every store that has code of its own is counted, in all copies of a run
-void kindsOfRuns() {
-    using Names = std::map<std::string, size_t>;
-    for (RunBase base : {FromGuest, FromRange})
-        for (int value : {FromRegister, FromConstant})
-            for (int count : {8, 9}) {
-                if (base == FromGuest && !g_windows)
-                    continue;
-                const std::string end = ".0." + std::to_string((base == FromRange ? 32 : 2) | (value == FromConstant));
-                Names want{{"stg" + end, size_t(count)}};
-                if (count > 8) {
-                    want["stg.fill.shared" + end] = 1;
-                    want["stg.split.shared" + end] = size_t(count);
-                } else
-                    want[(value == FromRegister ? "stg.run.shared" : "stg.shared") + end] = size_t(count);
-                check(kindsOf(runCode({4, count, Rising, value, nullptr}, base), O_STG) == want, "kinds of a run" + end);
-            }
-
-    // the page of a fixed address is known. stores that can't leave share their place
-    auto fixed = [](int value, int count, u32 start, const std::string &name) {
-        check(kindsOf(runCode({4, count, Rising, value, nullptr}, FromFixed, start), O_STG) == Names{{name, 1}},
-              "kinds of a run at a fixed address, not " + name);
-    };
-    fixed(FromConstant, 2, second - 8, "stg.join.0.1");
-    fixed(FromConstant, 2, second - 4, "stg.0.1");
-    fixed(FromConstant, 4, second - 16, "stg.fill.0.1");
-    fixed(FromRegister, 4, second - 16, "stg.fill.0.0");
-    fixed(FromRegister, 4, second - 12, "stg.run.0.0");
-    fixed(FromRegister, 17, second - 12, "stg.run.0.0");
-}
-
-// floats and integers of one size move through other registers, so neither proves the other
-void kindsOfValues() {
-    for (bool real : {false, true})
-        for (u8 size : {4, 8}) {
-            const std::string tag = real ? ".float" : "", where = tag + " " + std::to_string(size * 8);
-            auto expect = [&](const Code &code, u8 operation, const std::set<std::string> &want) {
-                std::set<std::string> names;
-                for (const auto &[name, places] : kindsOf(code, operation)) {
-                    check(places > 0, name + where + ": no place");
-                    names.insert(name);
-                }
-                check(names == want, "kinds of a value" + where + " in operation " + std::to_string(operation));
-            };
-            auto value = [&](Code &code, u8 from) -> Op & {
-                const int v = real ? code.real(size) : code.reg(size);
-                Op &o = code.op(from, v);
-                o.sz = size;
-                return o;
-            };
-            auto keep = [&](Code &code, int v) {
-                Op &o = code.op(O_STC, -1, v);
-                o.imm = 160;
-                o.sz = size;
-            };
-
-            for (u8 from : {O_LDC, O_LDG, O_LDP}) {
-                Code code;
-                int at = -1;
-                if (from == O_LDG)
-                    at = code.gpr(0);
-                else if (from == O_LDP) {
-                    const int p = code.gpr(0);
-                    at = code.reg(8);
-                    code.op(O_RANGE, at, p).lab = 32;
-                }
-                Op &load = value(code, from);
-                load.a = at;
-                load.imm = from == O_LDC ? 152 : 0;
-                keep(code, load.d);
-                code.finish();
-                expect(code, from, {std::string(driver::operations[from]) + tag + ".0.0"});
-                expect(code, O_STC, {"stc" + tag + ".0.0"});
-            }
-            {
-                Code code; // the value stays in guest byte order
-                const int p = code.gpr(0);
-                Op &load = value(code, O_LDG);
-                load.a = p;
-                code.store(p, 16, load.d, size);
-                code.finish();
-                expect(code, O_LDG, {"ldg.copy" + tag + ".0.0"});
-                expect(code, O_STG, {"stg.copy" + tag + ".0.2"});
-            }
-            for (int stores : {1, 2}) { // two share their check, the copy behind it has both
-                Code code;
-                const int p = code.gpr(0);
-                Op &load = value(code, O_LDC);
-                load.imm = 152;
-                const int v = load.d;
-                for (int i = 0; i < stores; ++i)
-                    code.store(p, i * 16, v, size);
-                code.finish();
-                std::set<std::string> want{"stg" + tag + ".0.2"};
-                if (stores == 2)
-                    want.insert("stg.shared" + tag + ".0.2");
-                expect(code, O_STG, want);
-            }
-            if (size == 4) {
-                Code code;
-                const int p = code.gpr(0), h = code.reg(8);
-                Op &load = value(code, O_LDC);
-                load.imm = 152;
-                const int v = load.d;
-                code.op(O_RANGE, h, p).lab = 32;
-                for (int i = 0; i < 4; ++i) {
-                    Op &o = code.store(p, i * 4, v, 4, F_HOST);
-                    o.c = h;
-                    o.args = i * 4;
-                }
-                code.finish();
-                expect(code, O_STG, {"stg" + tag + ".0.32", "stg.run.shared" + tag + ".0.32"});
-            }
-        }
-
-    Code code; // a constant is neither
-    Op &o = code.store(code.gpr(0), 0, -1, 4, F_CHK | F_IMMB);
-    o.lab = 5;
-    code.finish();
-    check(kindsOf(code, O_STG) == std::map<std::string, size_t>{{"stg.0.3", 1}}, "kinds of a constant store");
-}
-
-// a call at the end is a jump behind the released frame, that proves no call that returns
-void kindsOfCalls() {
-    for (u8 operation : {O_CALLG, O_CALLS})
-        for (bool framed : {false, true})
-            for (bool last : {false, true}) {
-                Code code;
-                code.arrBytes = framed ? 64 : 0;
-                code.list(operation, -1, "g", {});
-                if (!last)
-                    code.gpr(1, code.constant(5));
-                code.finish();
-                const auto name = std::string(driver::operations[operation]) + (last ? ".tail" : "") + ".0.0";
-                check(kindsOf(code, operation) == std::map<std::string, size_t>{{name, 1}}, "kinds of " + name);
-                // the tag has to agree with the code
-                const Obj object = emit({code});
-                bool jumps = false;
-                for (auto [first, end] : object.epilogues)
-                    jumps |= object.text[end] == 0xe9;
-                check(jumps == (last && framed), "code of " + name);
-            }
 }
 
 void rejectsNewInstructionsOnV2() {
@@ -2617,13 +2096,6 @@ int main() {
         {"setjmp entry", setjmpEntry},
         {"guards", guards},
         {"call site slots", siteSlots},
-        {"places prove execution", placesProveExecution},
-        {"places of runs", placesOfRuns},
-        {"kinds of ranges", kindsOfRanges},
-        {"kinds of spills", kindsOfSpills},
-        {"kinds of runs", kindsOfRuns},
-        {"kinds of values", kindsOfValues},
-        {"kinds of calls", kindsOfCalls},
     };
     int failed = 0;
     try {

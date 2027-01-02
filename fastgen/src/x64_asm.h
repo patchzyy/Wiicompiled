@@ -451,7 +451,6 @@ struct Asm {
     // other offsets of this function that move with the code
     std::vector<std::pair<u32, u32>> epilogues;
     std::vector<GuardRegion> guards;
-    std::vector<u32> marks; // for the audit
 
     int label() {
         labels.push_back(0);
@@ -473,7 +472,6 @@ struct Asm {
         jumps.clear();
         epilogues.clear();
         guards.clear();
-        marks.clear();
         labels.assign(count, 0);
     }
     void align() { align_bytes(X, 16, 0xcc); }
@@ -509,8 +507,6 @@ struct Asm {
             for (size_t i = firstReloc; i < O.rt.size(); ++i)
                 move(O.rt[i].off);
             for (u32 &pos : labels)
-                move(pos);
-            for (u32 &pos : marks)
                 move(pos);
             for (Jump &j : jumps)
                 move(j.pos);

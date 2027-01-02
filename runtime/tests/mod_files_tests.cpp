@@ -97,15 +97,12 @@ void JsonReader() {
 }
 
 void BuildRecords() {
-    const auto proven = BuildRecord::Parse(R"({"schema":1,"mod":{"code":"abc"},"unprovenKinds":[]})");
-    Require(proven.proven && proven.modCode == "abc", "a proven build was refused");
-    const auto base = BuildRecord::Parse(R"({"schema":1,"mod":null,"unprovenKinds":["fmadd"]})");
-    Require(!base.proven && base.modCode.empty(), "an unproven build was accepted");
-    Require(!BuildRecord::Parse(std::nullopt).proven, "a missing record proves nothing");
-    for (const char* bad : {"", "{}", R"({"schema":1})", R"({"schema":2,"unprovenKinds":[]})",
-                            R"({"schema":1,"unprovenKinds":null})", R"({"schema":1,"unprovenKinds":{}})",
-                            R"({"schema":1,"unprovenKinds":[])"}) {
-        Require(!BuildRecord::Parse(bad).proven, std::string("a damaged record was trusted: ") + bad);
+    Require(BuildRecord::Parse(R"({"schema":1,"mod":{"code":"abc"}})").modCode == "abc", "the mod of a build was lost");
+    Require(BuildRecord::Parse(R"({"schema":1,"mod":null})").modCode.empty(), "a build got a mod");
+    Require(BuildRecord::Parse(std::nullopt).modCode.empty(), "a missing record named a mod");
+    for (const char* bad : {"", "{}", R"({"schema":2,"mod":{"code":"abc"}})", R"({"schema":1,"mod":{"code":1}})",
+                            R"({"schema":1,"mod":{"code":"abc"})"}) {
+        Require(BuildRecord::Parse(bad).modCode.empty(), std::string("a damaged record was trusted: ") + bad);
     }
 }
 

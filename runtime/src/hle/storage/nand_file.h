@@ -4,7 +4,6 @@
 #include "nand_commit.h"
 #include "nand_guest_path.h"
 #include "nand_settings.h"
-#include "replay.h"
 
 #include <algorithm>
 #include <map>
@@ -432,13 +431,8 @@ inline std::optional<int32_t> Write(FILE* file, int32_t mode, const void* buffer
 }
 
 inline std::optional<int32_t> Write(Handle& handle, const void* buffer, uint32_t length) {
-    const int64_t position = Replay::observer ? std::ftell(handle.file) : 0;
     const auto moved = Write(handle.file, handle.mode, buffer, length);
-    if (moved && *moved > 0) {
-        handle.written = true;
-        if (Replay::observer)
-            Replay::observer->SaveWrite(handle.target.empty() ? handle.path : handle.target, position, buffer, length);
-    }
+    if (moved && *moved > 0) handle.written = true;
     return moved;
 }
 

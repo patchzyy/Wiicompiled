@@ -6,7 +6,6 @@ param(
     [string]$StageDirectory = (Join-Path $PSScriptRoot 'artifacts/sdk/win-x64'),
     [string]$OutputPath = (Join-Path $PSScriptRoot 'dist/WiiCompiled-SDK-win-x64.zip'),
     [string]$VcRuntimeDirectory,
-    [string]$KindsDirectory,
     [string]$Version,
     [int]$Parallel = [Environment]::ProcessorCount,
     [switch]$NativeOnly
@@ -37,7 +36,7 @@ try {
             -CxxCompiler (Join-Path $llvm 'x86_64-w64-mingw32-clang++.exe') `
             -ResourceCompiler (Join-Path $llvm 'x86_64-w64-mingw32-windres.exe') `
             -DependenciesDirectory $dependencies -AdditionalArguments @(
-                '-DMKW_BUILD_PRODUCTS=OFF', '-DMKW_BUILD_PLATFORM_TESTS=OFF', '-DMKW_BUILD_SDK=ON',
+                '-DMKW_BUILD_PLATFORM_TESTS=OFF', '-DMKW_BUILD_SDK=ON',
                 "-DMKW_X86_CPU_PROFILE=$cpu", "-DCMAKE_ASM_COMPILER=$(ConvertTo-MkwCMakePath $cc)",
                 "-DPython3_EXECUTABLE=$(ConvertTo-MkwCMakePath $python)")
         & $cmake @configure
@@ -57,6 +56,5 @@ Assert-File (Join-Path $VcRuntimeDirectory 'msvcp140.dll') 'Visual C++ standard 
 $package = @('--build', $build, '--stage', $StageDirectory, '--output', $OutputPath,
     '--cmake', $cmake, '--llvm', $llvm, '--redist', $VcRuntimeDirectory, '--dependencies', $dependencies)
 if ($Version) { $package += @('--version', $Version) }
-if ($KindsDirectory) { $package += @('--kinds-dir', $KindsDirectory) }
 & $python (Join-Path $PSScriptRoot 'package_sdk.py') @package
 if ($LASTEXITCODE) { throw 'SDK packaging failed' }

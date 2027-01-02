@@ -121,9 +121,7 @@ State Load() {
     state.overlayRoots = LoadOverlayRoots();
     if (state.pack && state.pack->Mod().save) {
         const auto& mod = state.pack->Mod();
-        const auto* replay = Replay::CurrentPlan();
-        state.saveRedirect = {replay ? Replay::SaveFolder(*replay) : PathFromUtf8(mod.root) / PathFromUtf8(mod.save->path),
-                              mod.save->clone};
+        state.saveRedirect = {PathFromUtf8(mod.root) / PathFromUtf8(mod.save->path), mod.save->clone};
         RT_LOG(RT_TAG_RIIVOLUTION) << "savegame redirect: " << PathToUtf8(state.saveRedirect->hostDirectory)
                                    << (mod.save->clone ? " (clone)" : "") << std::endl;
     }
@@ -139,10 +137,6 @@ const State& Loaded() {
 
 void Initialize() { (void)Loaded(); }
 const std::shared_ptr<PackFiles>& Pack() { return Loaded().pack; }
-std::string ModId() {
-    const auto& pack = Pack();
-    return pack ? pack->Mod().code + "-" + pack->Mod().content : std::string{};
-}
 const std::vector<fs::path>& OverlayRoots() { return Loaded().overlayRoots; }
 const std::optional<SaveRedirect>& GetSaveRedirect() { return Loaded().saveRedirect; }
 

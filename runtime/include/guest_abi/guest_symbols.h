@@ -6,7 +6,7 @@
 //   GUEST_ADDRESS(OS::sAlarmQueue)     the address of that symbol in the running game
 //
 // the translator writes two files from MAP.txt. the runtime library gets its addresses at link time
-// from generated/guest_symbols.inc, through runtime/game, so it can be compiled once for all games.
+// from generated/guest_symbols.inc, so it can be compiled once for all games.
 // translated code sees them as constants from generated/guest_symbols_translated.inc. that one only
 // has the names the guest abi headers use, so a new name in the runtime does not recompile the game.
 // a symbol the map does not have gets an address in an unmapped range: a native bound to it is not

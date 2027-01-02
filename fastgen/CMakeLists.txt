@@ -42,24 +42,6 @@ target_include_directories(fastgen_calls_table PRIVATE src support "${_generated
 target_compile_options(fastgen_calls_table PRIVATE -O2 -march=x86-64-v2)
 target_compile_definitions(fastgen_calls_table PRIVATE MKW_TRANSLATED_CODE=1 NOMINMAX)
 
-# keep the names in the exam report in sync with the reader
-set(_all_ops)
-foreach(_header src/ir.h src/x64_ops.h)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_header}")
-    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${_header}" _text)
-    string(REGEX REPLACE "//[^\n]*" "" _text "${_text}")
-    string(REGEX MATCHALL "O_[A-Z0-9_]+" _ops "${_text}")
-    list(APPEND _all_ops ${_ops})
-endforeach()
-list(REMOVE_DUPLICATES _all_ops)
-set(_names "")
-foreach(_op IN LISTS _all_ops)
-    string(SUBSTRING "${_op}" 2 -1 _name)
-    string(TOLOWER "${_name}" _name)
-    string(APPEND _names "names[${_op}] = \"${_name}\";\n")
-endforeach()
-file(GENERATE OUTPUT "${_generated}/operation_names.inc" CONTENT "${_names}")
-
 # the driver must run on either tier, regardless of the code it emits
 set(_writers src/coff.cpp src/elf.cpp)
 add_executable(fastgen src/main.cpp ${_writers} $<TARGET_OBJECTS:fastgen_calls_table>)

@@ -30,7 +30,7 @@ set(MKW_TEST_GAME_DIR "${CMAKE_CURRENT_BINARY_DIR}/test_game")
 mkw_test_guest_symbols("${MKW_TEST_GAME_DIR}/generated/guest_symbols.inc")
 mkw_test_guest_symbols("${MKW_TEST_GAME_DIR}/generated/guest_symbols_translated.inc")
 add_library(mkw_test_game STATIC
-    "${MKW_TEST_RUNTIME_DIR}/game/guest_symbols.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/tests/guest_symbols.cpp"
     "${MKW_TEST_RUNTIME_DIR}/tests/test_symbols.cpp"
     "${MKW_TEST_RUNTIME_DIR}/tests/test_game.cpp")
 target_include_directories(mkw_test_game PRIVATE "${MKW_TEST_RUNTIME_DIR}/include" PUBLIC "${MKW_TEST_GAME_DIR}")
@@ -66,18 +66,6 @@ endif()
 set_target_properties(mkw_netplay_session_tests PROPERTIES UNITY_BUILD OFF)
 add_test(NAME mkw_netplay_session_tests COMMAND mkw_netplay_session_tests)
 set_tests_properties(mkw_netplay_session_tests PROPERTIES TIMEOUT 30)
-
-foreach(test IN ITEMS replay network_replay_log)
-    add_executable(mkw_${test}_tests "${MKW_TEST_RUNTIME_DIR}/tests/${test}_tests.cpp")
-    target_include_directories(mkw_${test}_tests PRIVATE
-        "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src" "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
-    target_compile_features(mkw_${test}_tests PRIVATE cxx_std_20)
-    set_target_properties(mkw_${test}_tests PROPERTIES UNITY_BUILD OFF)
-    add_test(NAME mkw_${test}_tests COMMAND mkw_${test}_tests)
-endforeach()
-if(MKW_PLATFORM_WINDOWS)
-    target_link_libraries(mkw_replay_tests PRIVATE advapi32)
-endif()
 
 # the tests-only build has no crypto++
 if(TARGET mkw::cryptopp)
@@ -271,10 +259,10 @@ add_test(NAME mkw_system_bridge_tests COMMAND mkw_system_bridge_tests)
 
 enable_language(ASM)
 set(_data "${MKW_TEST_RUNTIME_DIR}/tests/game_data")
-add_library(mkw_game_data_fixture OBJECT "${MKW_TEST_RUNTIME_DIR}/game/game_data.S")
+add_library(mkw_game_data_fixture OBJECT "${MKW_TEST_RUNTIME_DIR}/tests/game_data_support/game_data.S")
 target_compile_definitions(mkw_game_data_fixture PRIVATE "MKW_SETUP_VERSION=\"1.2.3\""
     "MKW_GAME_DATA=\"${_data}/game_data.bin\"" "MKW_MOD_DATA=\"${_data}/mod_data.bin\"")
-set_property(SOURCE "${MKW_TEST_RUNTIME_DIR}/game/game_data.S" APPEND PROPERTY
+set_property(SOURCE "${MKW_TEST_RUNTIME_DIR}/tests/game_data_support/game_data.S" APPEND PROPERTY
     OBJECT_DEPENDS "${_data}/game_data.bin;${_data}/mod_data.bin")
 foreach(test IN ITEMS mkw_game_data_tests mkw_game_data_without_prolog_tests)
     add_executable(${test}
@@ -576,12 +564,6 @@ add_executable(mkw_network_receive_tests "${MKW_TEST_RUNTIME_DIR}/tests/network_
 target_include_directories(mkw_network_receive_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
 target_compile_features(mkw_network_receive_tests PRIVATE cxx_std_20)
 target_link_libraries(mkw_network_receive_tests PRIVATE mkw_test_game Threads::Threads)
-# the tests-only build has no xxhash
-if(TARGET xxHash::xxhash)
-  target_include_directories(mkw_network_receive_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/third_party/toml11")
-  target_compile_definitions(mkw_network_receive_tests PRIVATE MKW_TEST_NETWORK_REPLAY=1)
-  target_link_libraries(mkw_network_receive_tests PRIVATE xxHash::xxhash)
-endif()
 if(MKW_PLATFORM_WINDOWS)
   target_link_libraries(mkw_network_receive_tests PRIVATE ws2_32)
 endif()

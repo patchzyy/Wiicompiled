@@ -68,9 +68,7 @@ public sealed class ProductTests : IDisposable
         Assert.NotNull(_sdk.Builds[1].Payload);
         Assert.Empty(await UpdateAsync(payload: Payload()));
         Assert.Equal(ProductStatus.Current, (await CheckBaseAsync()).Status);
-        var retro = await CheckRetroAsync();
-        Assert.Equal(ProductStatus.Current, retro.Status);
-        Assert.Equal(["add r64 reg"], retro.UnprovenKinds);
+        Assert.Equal(ProductStatus.Current, (await CheckRetroAsync()).Status);
     }
 
     [Fact]
@@ -529,7 +527,7 @@ public sealed class ProductTests : IDisposable
     [Fact]
     public void TheReportIsWhatWheelWizardReads()
     {
-        var report = new ProductsReport("folder", new ProductState(ProductStatus.Current) { UnprovenKinds = ["kind"] },
+        var report = new ProductsReport("folder", new ProductState(ProductStatus.Current),
             new ProductState(ProductStatus.CodePulChanged, "changed"));
         var json = JsonDocument.Parse(report.ToJson("1.0.0")).RootElement;
         Assert.Equal("products", json.GetProperty("type").GetString());
@@ -537,7 +535,6 @@ public sealed class ProductTests : IDisposable
         Assert.Equal("folder", json.GetProperty("installDir").GetString());
         Assert.True(json.GetProperty("rebuildRequired").GetBoolean());
         Assert.Equal("current", json.GetProperty("base").GetProperty("status").GetString());
-        Assert.Equal("kind", json.GetProperty("base").GetProperty("unprovenKinds")[0].GetString());
         Assert.Equal("code-pul-changed", json.GetProperty("retroRewind").GetProperty("status").GetString());
         Assert.Equal("changed", json.GetProperty("retroRewind").GetProperty("detail").GetString());
         Assert.False(json.GetProperty("retroRewind").GetProperty("restored").GetBoolean());

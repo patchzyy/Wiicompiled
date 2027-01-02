@@ -289,7 +289,7 @@ function(mkw_check_games runtime_dir)
     endforeach()
 
     set(_patterns "")
-    foreach(_folder IN ITEMS src include game)
+    foreach(_folder IN ITEMS src include)
         foreach(_extension IN ITEMS cpp h hpp inc)
             list(APPEND _patterns "${_root}/${_folder}/*.${_extension}")
         endforeach()

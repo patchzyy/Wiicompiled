@@ -52,7 +52,7 @@ struct Lowered {
     std::unique_ptr<std::string> text = std::make_unique<std::string>();
     Unit unit;
     std::vector<Func> functions;
-    std::string sites, checks;
+    std::string routes; // "construct route" of every call, in order
 
     const Func &operator[](sv name) const {
         for (const auto &function : functions)
@@ -80,6 +80,10 @@ void assemble(const Func &function) {
     g_windows = before;
 }
 
+// in the order of CallRoute
+const std::vector<std::string> routeNames{"helper",   "body",       "body_guarded", "native", "native_typed", "native_pure",
+                                          "registry", "dispatched", "statefree",    "never",  "runtime"};
+
 Lowered lower(const std::string &source, const CallTable &table = game::table(),
               const std::string &header = traitsHeader) {
     Lowered out;
@@ -91,12 +95,13 @@ Lowered lower(const std::string &source, const CallTable &table = game::table(),
     for (const auto &definition : out.unit.definitions) {
         Func function;
         function.name = definition.name;
-        Front(function, lexer.t, out.unit, traits).function(definition);
+        Front front(function, lexer.t, out.unit, traits);
+        front.function(definition);
+        for (const auto &[token, site] : front.calls.sites)
+            out.routes += (out.routes.empty() ? "" : ", ") + std::string(site.construct) + " " + routeNames.at(site.route);
         assemble(function);
         out.functions.push_back(std::move(function));
     }
-    out.sites = traits.calls_tsv();
-    out.checks = traits.static_checks();
     return out;
 }
 
@@ -108,20 +113,8 @@ std::string function(const std::string &statements, const std::string &before = 
            statements + "}\n";
 }
 
-// "construct route" of every call, in order
-std::string routes(const Lowered &lowered) {
-    std::string out;
-    calls::lines(lowered.sites, [&](sv line) {
-        std::vector<sv> cells;
-        for (size_t tab; (tab = line.find('\t')) != sv::npos; line.remove_prefix(tab + 1))
-            cells.push_back(line.substr(0, tab));
-        check(cells.size() == 4, "cells of a call site");
-        out += (out.empty() ? "" : ", ") + std::string(cells[2]) + " " + std::string(line);
-    });
-    return out;
-}
 void expectRoutes(const Lowered &lowered, const std::string &expected) {
-    auto found = routes(lowered);
+    const auto &found = lowered.routes;
     check(found == expected, "expected \"" + expected + "\", found \"" + found + "\"");
 }
 
@@ -658,26 +651,6 @@ void units() {
     rejected("nothing at all", [] { lower(""); });
 }
 
-void audit() {
-    const auto &options = pick("has call options", [](auto &n) { return n.options; });
-    const auto &cpu = pick("takes the context", [](auto &n) { return n.kind == NativeKind::Cpu; });
-    const auto source =
-        function(direct(body) + direct(game::address(cpu)) + direct(game::address(options)) + direct(unknown));
-    auto lowered = lower(source);
-    check(lowered.sites.starts_with("func_80004000\t0\tdirect\t0x80200000\tbody\n"), "first call site");
-    auto has = [&](const std::string &text, const std::string &line) { return text.find(line) != std::string::npos; };
-    check(has(lowered.checks, "MKW_TRANSLATED_BODY_TRAIT(80200000, func_80200000, 0x00000000u);\n") &&
-              !has(lowered.checks, "#pragma once"),
-          "traits of the checks");
-    check(has(lowered.checks, "static_assert((KnownTranslatedCpuCall<0x80200000u>::kAvailable) == true);"), "known");
-    check(has(lowered.checks, "static_assert((KnownTranslatedCpuCall<0x80400000u>::kAvailable) == false);"),
-          "not known");
-    const auto native = "static_assert((KnownNativeCpuCall" + type(game::address(cpu)) + "::kAvailable)";
-    check(has(lowered.checks, native + " == true);"), "native");
-    // clang's headers do not know what a pack replaced
-    const CallTable changed(game::symbols(), {game::address(cpu)}, game::helpers());
-    check(!has(lower(source, changed).checks, native), "disabled native");
-}
 } // namespace
 
 int main() {
@@ -691,8 +664,7 @@ int main() {
                                                          {"resident calls", residentCalls},
                                                          {"return guards", returnGuards},
                                                          {"dispatched calls", dispatchedCalls},
-                                                         {"units", units},
-                                                         {"audit", audit}};
+                                                         {"units", units}};
     int failed = 0;
     for (auto [name, run] : tests) {
         try {

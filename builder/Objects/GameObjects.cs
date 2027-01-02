@@ -22,7 +22,7 @@ public sealed record GameObjectRequest(
 
 /// <summary>
 /// Puts everything a game has besides its translated code in object files. Together with the prebuilt
-/// runtime they link into a game without a compiler. runtime/game does the same for builds with clang.
+/// runtime they link into a game without a compiler.
 /// </summary>
 public static class GameObjects
 {

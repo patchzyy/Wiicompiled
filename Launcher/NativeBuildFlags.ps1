@@ -1,5 +1,5 @@
 # Canonical native (CMake) configure flags, plus the shared helpers (file assertions, checked
-# process spawn, file hashing) of the scripts that build the SDK and the prebuilt package.
+# process spawn, file hashing) of the scripts that build the SDK.
 # None of this ships to players.
 
 Set-StrictMode -Version 3.0
@@ -62,32 +62,6 @@ function Get-MkwReleases([string]$Translator, [string]$Workspace) {
     }
 }
 
-function Resolve-ProjectForAssets([string]$Translator, [string]$Workspace, [string]$AssetsDirectory, [string]$Name) {
-    $dolSha = Get-MkwFileSha256 (Join-Path $AssetsDirectory 'main.dol')
-    foreach ($directory in Get-ChildItem -LiteralPath (Join-Path $Workspace 'projects') -Directory) {
-        $file = Join-Path $directory.FullName 'recomp.yml'
-        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
-        if ($Name -and $directory.Name -ne $Name) { continue }
-        # an unfinished project must not stop the others
-        try { $info = Get-TranslationProject $Translator $file } catch { Write-Warning $_; continue }
-        if ($info.dol.sha256 -ne $dolSha) { continue }
-        foreach ($rel in $info.rels) {
-            if ((Get-MkwFileSha256 $rel.path) -ne $rel.sha256) {
-                throw "$($rel.path) does not match the clean $($info.gameId) release of main.dol."
-            }
-        }
-        $bootBin = Join-Path $AssetsDirectory 'DATA\sys\boot.bin'
-        if (Test-Path -LiteralPath $bootBin -PathType Leaf) {
-            $discId = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($bootBin), 0, 6)
-            if ($discId -ne $info.gameId) {
-                throw "The extracted game data is $discId but main.dol is $($info.gameId); extract the game again."
-            }
-        }
-        return $info
-    }
-    throw "No project matches main.dol (sha256 $dolSha)."
-}
-
 function Invoke-Checked([string]$FilePath, [string[]]$Arguments, [string]$Description,
     [string]$LogPrefix = 'MKWCBUILD', [bool]$WaitForProcessTree = $true,
     [int]$TimeoutSeconds = 0) {
@@ -140,9 +114,8 @@ function Invoke-Checked([string]$FilePath, [string[]]$Arguments, [string]$Descri
 
 function Get-MkwNativeFixedConfigureFlags {
     <#
-    The path-independent half of the configure command line, identical on every machine, which is
-    what makes one precompiled aurora/third-party package valid for all users. Path-bearing
-    arguments are added separately by Get-MkwNativeConfigureArguments and excluded from the fingerprint.
+    The path-independent half of the configure command line. Path-bearing arguments are added
+    separately by Get-MkwNativeConfigureArguments.
     #>
     return @(
         '-DCMAKE_BUILD_TYPE=Release',
@@ -151,99 +124,6 @@ function Get-MkwNativeFixedConfigureFlags {
         '-DCMAKE_POLICY_DEFAULT_CMP0168=NEW', '-DFETCHCONTENT_FULLY_DISCONNECTED=ON',
         '-DAWK:FILEPATH='
     )
-}
-
-function Get-MkwNativeFlagFingerprint {
-    <#
-    .SYNOPSIS
-    SHA-256 over the canonical flag list, used to reject a stale package.
-    #>
-    $canonical = (Get-MkwNativeFixedConfigureFlags) -join "`n"
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($canonical))
-    } finally { $sha.Dispose() }
-    return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
-}
-
-function Get-MkwDawnRuntimeSha256([string]$DependenciesDirectory) {
-    <#
-    SHA-256 of the pinned Dawn runtime the prebuilt aurora must match. The precompiled aurora
-    archives are compiled and linked against the pinned dawn_prebuilt tree's headers/import
-    library, but the upstream release asset is mutable (the same version tag has already served
-    two different windows-amd64 archives), so the version string alone can't prove agreement.
-    A mismatch surfaces as an access violation at surface creation, not a link error, so the
-    digest is recorded at harvest and re-checked before use. Returns '' when the tree is absent.
-    #>
-    if ([string]::IsNullOrWhiteSpace($DependenciesDirectory)) { return '' }
-    $runtime = Join-Path $DependenciesDirectory 'dawn_prebuilt\bin\webgpu_dawn.dll'
-    if (-not (Test-Path -LiteralPath $runtime -PathType Leaf)) { return '' }
-    return Get-MkwFileSha256 $runtime
-}
-
-function ConvertTo-MkwHex([byte[]]$Bytes) {
-    return [BitConverter]::ToString($Bytes).Replace('-', '').ToLowerInvariant()
-}
-
-function Get-MkwSourceTreeFingerprint([string]$Directory, [string[]]$ExcludedTopDirectories = @()) {
-    <#
-    SHA-256 over "relative-path content-sha256" lines of a source tree. It must come out the same
-    under powershell.exe 5.1 and pwsh 7 and for any checkout's line endings, because the package is
-    harvested on a release machine and re-checked on every user's: paths are sorted ordinally (not
-    with Sort-Object, whose culture collation differs between NLS and ICU) and text content is hashed
-    with CRLF folded to LF. Dot-paths are skipped by name, not by the hidden attribute, which the
-    payload zip drops. Returns '' when the tree is absent.
-    #>
-    if ([string]::IsNullOrWhiteSpace($Directory)) { return '' }
-    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { return '' }
-    $root = [IO.Path]::GetFullPath($Directory).TrimEnd('\')
-    $relatives = [Collections.Generic.List[string]]::new()
-    foreach ($file in [IO.Directory]::EnumerateFiles($root, '*', [IO.SearchOption]::AllDirectories)) {
-        $relative = $file.Substring($root.Length + 1).Replace('\', '/')
-        $parts = $relative.Split('/')
-        if ($parts.Length -gt 1 -and $ExcludedTopDirectories -contains $parts[0]) { continue }
-        $hidden = $false
-        foreach ($part in $parts) { if ($part.StartsWith('.', [StringComparison]::Ordinal)) { $hidden = $true; break } }
-        if (-not $hidden) { $relatives.Add($relative) }
-    }
-    $sorted = $relatives.ToArray()
-    [Array]::Sort($sorted, [StringComparer]::Ordinal)
-
-    $latin1 = [Text.Encoding]::GetEncoding(28591)
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $builder = [Text.StringBuilder]::new()
-        foreach ($relative in $sorted) {
-            $bytes = [IO.File]::ReadAllBytes($root + '\' + $relative.Replace('/', '\'))
-            # Latin-1 maps bytes 1:1, so the round trip only changes the line endings.
-            $text = $latin1.GetString($bytes)
-            if ($text.IndexOf([char]0) -lt 0 -and $text.Contains("`r`n")) {
-                $bytes = $latin1.GetBytes($text.Replace("`r`n", "`n"))
-            }
-            [void]$builder.Append($relative).Append(' ').Append((ConvertTo-MkwHex $sha.ComputeHash($bytes))).Append("`n")
-        }
-        return ConvertTo-MkwHex $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($builder.ToString()))
-    } finally { $sha.Dispose() }
-}
-
-function Get-MkwThirdPartySourceFingerprint([string]$ThirdPartyDirectory) {
-    <#
-    runtime/third_party, the vendored sources behind the prebuilt package. The precompiled Crypto++
-    archive is linked while first-party TUs compile against the same headers, so a workspace whose
-    vendored tree moved on must not consume archives harvested from an older one.
-    #>
-    return Get-MkwSourceTreeFingerprint $ThirdPartyDirectory
-}
-
-function Get-MkwAuroraSourceFingerprint([string]$AuroraDirectory) {
-    <#
-    The aurora sources the precompiled archives were harvested from. The compiler, flag, and Dawn
-    digests only prove the package agrees with its target environment; none notice aurora itself
-    moving on, and since the runtime calls aurora headers directly, a package harvested before an
-    aurora change links old code against new call sites. extern/ is excluded because the payload
-    ships those trees separately.
-    #>
-    return Get-MkwSourceTreeFingerprint $AuroraDirectory @('extern', 'build')
 }
 
 function ConvertTo-MkwCMakePath([string]$Path) {
@@ -261,7 +141,6 @@ function Get-MkwNativeConfigureArguments {
         [Parameter(Mandatory)] [string]$CxxCompiler,
         [Parameter(Mandatory)] [string]$ResourceCompiler,
         [string]$DependenciesDirectory,
-        [string]$NativePrebuiltDirectory,
         [string[]]$AdditionalArguments = @()
     )
 
@@ -283,18 +162,12 @@ function Get-MkwNativeConfigureArguments {
             $arguments += "-DMKW_CPPWINRT_INCLUDE_DIR=$(ConvertTo-MkwCMakePath $cppWinRt)"
         }
         foreach ($directory in Get-ChildItem -LiteralPath $DependenciesDirectory -Directory) {
-            # native_prebuilt holds compiled output, not a FetchContent source tree.
-            if ($directory.Name -eq 'native_prebuilt') { continue }
             # FetchContent uppercases the declared name but preserves punctuation
             # (for example abseil-cpp -> FETCHCONTENT_SOURCE_DIR_ABSEIL-CPP).
             $name = $directory.Name.ToUpperInvariant()
             $arguments += "-DFETCHCONTENT_SOURCE_DIR_$name=$(ConvertTo-MkwCMakePath $directory.FullName)"
         }
     }
-
-    # Always set, so a reused CMake cache can never keep a package this run rejected.
-    $arguments += if ([string]::IsNullOrWhiteSpace($NativePrebuiltDirectory)) { '-DMKW_NATIVE_PREBUILT_DIR=' }
-        else { "-DMKW_NATIVE_PREBUILT_DIR=$(ConvertTo-MkwCMakePath $NativePrebuiltDirectory)" }
 
     $arguments += $AdditionalArguments
     return $arguments

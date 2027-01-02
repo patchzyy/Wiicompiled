@@ -60,10 +60,6 @@ struct Remote {
 
 Pad CapturePad();
 Remote CaptureRemote();
-// a recording takes everything that is plugged in, as an offline game would.
-std::array<Pad, 4> CaptureLocalPads();
-Remote CaptureLocalRemote(size_t slot);
-InputPacket Encode(const Pad& pad, const Remote& remote);
 const Pad& PadForSlot(size_t slot);
 Bluetooth::RemoteHost& ReplayHost();
 
@@ -74,7 +70,6 @@ void LocalInquiry(bool active);
 // only the local physical device sees these reports
 class PhysicalSource {
 public:
-    explicit PhysicalSource(size_t slot = 0) : slot(slot) {}
     Remote Capture(Bluetooth::RemoteHost& device, unsigned localSlot, bool mouse,
                    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     void Release(Bluetooth::RemoteHost& device);
@@ -82,7 +77,6 @@ public:
     bool Linked() const { return linked; }
 
 private:
-    size_t slot;
     bool linked = false;
     bool rumble = false;
     unsigned statusRetryFrames = 0;

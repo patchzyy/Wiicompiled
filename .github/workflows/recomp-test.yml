@@ -1,4 +1,4 @@
-name: Synthetic recompilation
+name: Windows runtime tests
 
 on:
   workflow_call:
@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   windows:
-    name: Windows runtime (synthetic DOL)
+    name: Windows runtime
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -23,7 +23,7 @@ jobs:
           dotnet-version: '8.0.x'
 
       # Cache downloads only. Preparation still validates pins, and every run
-      # compiles current Aurora, runtime, and generated sources from scratch.
+      # compiles current Aurora and runtime sources from scratch.
       - uses: actions/cache@v5
         with:
           path: Launcher/artifacts/downloads
@@ -53,7 +53,7 @@ jobs:
           $env:PATH = "$tools/llvm-mingw/bin;$tools/CMake/bin;$tools/Ninja;$env:PATH"
           cmake -S runtime -B build-platform -G Ninja `
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ `
-            -DMKW_BUILD_PRODUCTS=OFF -DMKW_PLATFORM_TESTS_ONLY=ON
+            -DMKW_PLATFORM_TESTS_ONLY=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-platform --parallel 3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -64,18 +64,19 @@ jobs:
         shell: pwsh
         run: ./Launcher/Prepare-Dependencies.ps1
 
-      # Expose cache token context to the build script.
-      - name: Translate, compile the full runtime, and link
-        shell: pwsh
-        run: ./Launcher/Test-Recompilation.ps1 -Parallel 4
-
       - name: Test GX performance paths
         shell: pwsh
         run: |
           $tools = Join-Path $PWD 'Launcher/artifacts/portable-tools'
-          $build = Join-Path $PWD 'build/recomp-test/native-build'
+          $build = Join-Path $PWD 'build-gx'
+          . ./Launcher/NativeBuildFlags.ps1
           $env:PATH = "$build;$tools/llvm-mingw/bin;$tools/CMake/bin;$tools/Ninja;$env:PATH"
-          cmake -S build/recomp-test/runtime -B $build -DMKW_BUILD_AURORA_TESTS=ON -DFETCHCONTENT_FULLY_DISCONNECTED=OFF
+          $bin = "$tools/llvm-mingw/bin"
+          $configure = Get-MkwNativeConfigureArguments -SourceDirectory runtime -BuildDirectory $build -Ninja "$tools/Ninja/ninja.exe" `
+            -CCompiler "$bin/x86_64-w64-mingw32-clang.exe" -CxxCompiler "$bin/x86_64-w64-mingw32-clang++.exe" `
+            -ResourceCompiler "$bin/x86_64-w64-mingw32-windres.exe" -DependenciesDirectory Launcher/artifacts/dependencies `
+            -AdditionalArguments '-DMKW_BUILD_AURORA_TESTS=ON', '-DFETCHCONTENT_FULLY_DISCONNECTED=OFF'
+          cmake @configure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build $build --parallel 3 --target gx_fifo_tests shader_module_cache_tests mkw_gx_texture_binding_tests mkw_gx_sync_tests mkw_gx_pure_native_tests mkw_gx_dl_cache_tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

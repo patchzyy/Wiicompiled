@@ -31,7 +31,7 @@ internal sealed class BuildSession(BuildRequest request, BuildHost host, IProgre
         public bool IsMain => Name.Length == 0;
     }
 
-    private sealed record ProgramResult(string Modules, string? VersionFolder, string? Data, IReadOnlyList<string> Kinds,
+    private sealed record ProgramResult(string Modules, string? VersionFolder, string? Data,
         IReadOnlyList<string> DisabledNatives);
 
     public async Task<BuildResult> RunAsync(CancellationToken ct)
@@ -172,12 +172,10 @@ internal sealed class BuildSession(BuildRequest request, BuildHost host, IProgre
         const double first = 0.1, last = 0.95;
         var share = (last - first) / (programs.Count + 1);
         var built = new List<BuildProgram>();
-        var kinds = new SortedSet<string>(StringComparer.Ordinal);
         // all programs use the same folders, and the main one is the one that stays in a kept work folder
         foreach (var program in programs)
         {
             var other = await BuildProgramAsync(sources, program, first + share * built.Count, share, ct).ConfigureAwait(false);
-            kinds.UnionWith(other.Kinds);
             var original = sources.Project == null ? ReadOriginalDol(program) : null;
             built.Add(new BuildProgram(program.Name, Disk.Hash(Path.Combine(ProjectFolder(program), "Assets", "main.dol")),
                 original, other.Modules, other.VersionFolder, original == null ? null : sources.FindData(original),
@@ -185,7 +183,6 @@ internal sealed class BuildSession(BuildRequest request, BuildHost host, IProgre
             await PutAwayAsync(program, ct).ConfigureAwait(false);
         }
         var result = await BuildProgramAsync(sources, main, last - share, share, ct).ConfigureAwait(false);
-        kinds.UnionWith(result.Kinds);
 
         _meter.Start(BuildStep.Finish, last, "Finishing up");
         foreach (var assets in new[] { "common", Sdk.ShortName(cpu), $"games/{game}" })
@@ -196,7 +193,7 @@ internal sealed class BuildSession(BuildRequest request, BuildHost host, IProgre
         // the translator read the disc long after it was hashed
         if (!GameDisc.Read(disc, ct).IsSameAs(sources.Disc))
             throw new BuildException(BuildError.GameChanged, "The game's files changed while it was being built. Try again.");
-        var record = Describe(sources, main, result, built, skipped, kinds, files);
+        var record = Describe(sources, main, result, built, skipped, files);
         record.Write(_partial);
 
         _log.WriteLine($"built {record.Fingerprint}");
@@ -330,8 +327,7 @@ internal sealed class BuildSession(BuildRequest request, BuildHost host, IProgre
         if (version != null)
             data = sources.Sdk.Game(sources.Disc.Id)?.Versions.GetValueOrDefault(version)?.Data
                 ?? throw Sdk.Damaged($"{Sdk.FileName} doesn't have {version}");
-        return new ProgramResult(modules, version, data, ReadLines(Path.Combine(CodeObjects, "kinds.txt")),
-            ReadLines(Path.Combine(Generated, "disabled_natives.txt")));
+        return new ProgramResult(modules, version, data, ReadLines(Path.Combine(Generated, "disabled_natives.txt")));
     }
 
     // a mod can replace a program, but the sdk's files are for the one it was made from
@@ -449,10 +445,9 @@ internal sealed class BuildSession(BuildRequest request, BuildHost host, IProgre
     }
 
     private static BuildRecord Describe(BuildSources sources, GameProgram main, ProgramResult result, List<BuildProgram> programs,
-        List<string> skipped, IEnumerable<string> kinds, Dictionary<string, string> files)
+        List<string> skipped, Dictionary<string, string> files)
     {
         var sdk = sources.Sdk;
-        var proven = ReadLines(sdk.Require($"{Sdk.LibraryName(sources.Cpu)}/kinds.txt"));
         return new BuildRecord
         {
             SdkVersion = sdk.Info.Version,
@@ -480,7 +475,6 @@ internal sealed class BuildSession(BuildRequest request, BuildHost host, IProgre
             Code = sources.Code,
             Data = sources.Data,
             DisabledNatives = result.DisabledNatives,
-            UnprovenKinds = kinds.Except(proven).ToArray(),
             BuiltUtc = DateTime.UtcNow
         };
     }

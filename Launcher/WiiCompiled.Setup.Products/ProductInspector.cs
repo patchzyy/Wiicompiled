@@ -144,10 +144,9 @@ public sealed class ProductInspector(SdkTools tools, ProductFolders folders)
             {
                 Sdk = folders.Sdk, Mod = pack?.Description, Payload = payload.File
             }, ct);
-            var state = Restored == RestoredBuilds.Accept
+            return Restored == RestoredBuilds.Accept
                 ? await AcceptAsync(name, record, sdk, wanted, folder, pack, payload, ct)
                 : Compare(name, record, sdk, wanted, folder, pack, payload);
-            return state with { UnprovenKinds = record.UnprovenKinds };
         }
         catch (BuildException ex) when (ex.Error == BuildError.ModUnusable)
         {

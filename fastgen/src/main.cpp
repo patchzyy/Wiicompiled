@@ -1,8 +1,8 @@
 // translate the selected shard graph, then publish its objects and inventory together
 #include "driver.h"
 #include "dsp.h"
-#include "kinds.h"
-#include "calls_unit.h"
+#include "reader.h"
+#include "x64.h"
 #include "tables.h"
 #include <atomic>
 #include <cstdio>
@@ -11,14 +11,9 @@
 namespace driver {
 struct Job {
     const Source &source;
-    fs::path output, checks;
+    fs::path output;
     std::vector<std::string> defined, required, helpers, registrations;
     std::exception_ptr error;
-    std::string diagnostics;
-    const std::set<std::string> *auditHelpers = nullptr;
-    std::string calls;
-    Kinds kinds;
-    std::map<std::string, KindPlaces> audit; // offsets from the fast entry
     size_t bytes = 0;
 };
 
@@ -92,24 +87,7 @@ void check_definition(Obj &object, size_t first, const Definition &definition, c
             object.defs.push_back({object.sym(alias), publicOffset});
 }
 
-// kinds with their places relative to the symbol the exam can find
-KindPlaces audit_places(const Back &back, const Obj &object, size_t first, const std::string &name) {
-    auto places = collect_places(back);
-    for (size_t i = first; i < object.defs.size(); ++i) {
-        auto [symbol, entry] = object.defs[i];
-        if (object.names[symbol] != name + "_fast")
-            continue;
-        for (auto &[kind, proofs] : places)
-            for (Proof &proof : proofs) {
-                proof.at -= entry;
-                proof.slow -= proof.slow ? entry : 0;
-            }
-        return places;
-    }
-    throw std::runtime_error("no fast entry for " + name);
-}
-
-void compile_chunk(Job &job, sv chunk, const Function &expected, CallTraits &traits, Lexer &lexer, Func &function,
+void compile_chunk(sv chunk, const Function &expected, CallTraits &traits, Lexer &lexer, Func &function,
                    Obj &object, size_t line) {
     std::string name = expected.name;
     size_t token = sv::npos;
@@ -134,7 +112,6 @@ void compile_chunk(Job &job, sv chunk, const Function &expected, CallTraits &tra
                 throw std::runtime_error("manifest expected " + name + ", found " + std::string(definition.name));
             function.name = definition.name;
             Front front(function, lexer.t, unit, traits);
-            front.auditHelpers = job.auditHelpers;
             try {
                 front.function(definition);
             } catch (...) {
@@ -144,17 +121,8 @@ void compile_chunk(Job &job, sv chunk, const Function &expected, CallTraits &tra
 
             size_t first = object.defs.size();
             Back back(function, object);
-            back.audit = !job.checks.empty();
             back.run();
             check_definition(object, first, definition, expected);
-            if (job.checks.empty())
-                collect_kinds(back, job.kinds);
-            else {
-                auto places = audit_places(back, object, first, name);
-                for (const auto &entry : places)
-                    job.kinds.insert(entry.first);
-                job.audit[name] = std::move(places);
-            }
         }
     } catch (...) {
         if (token < lexer.t.size() && !lexer.t[token].s.empty())
@@ -216,28 +184,13 @@ void compile_shard(Job &job, const fs::path &path, const CallTable &calls, std::
         sv chunk = source.substr(start, next - start);
         if (index == job.source.functions.size())
             throw std::runtime_error(std::to_string(line) + ": extra function missing from manifest");
-        try {
-            compile_chunk(job, chunk, job.source.functions[index], traits, lexer, function, object, line);
-        } catch (const std::runtime_error &error) {
-            if (job.checks.empty())
-                throw;
-            // audit the other functions too, but never publish a partial object
-            job.diagnostics += job.source.path + ":" + error.what() + "\n";
-            object = Obj{};
-            function.reset();
-        }
+        compile_chunk(chunk, job.source.functions[index], traits, lexer, function, object, line);
         ++index;
         line += 1 + std::count(chunk.begin(), chunk.end(), '\n');
         start = next;
     }
     if (index != job.source.functions.size())
         throw std::runtime_error(std::to_string(line) + ": missing " + job.source.functions[index].name);
-    if (!job.diagnostics.empty())
-        return;
-    if (!job.checks.empty()) {
-        job.calls = traits.calls_tsv();
-        write_file(job.checks, traits.static_checks());
-    }
     finish_object(job, object);
 }
 
@@ -274,9 +227,7 @@ void compile_all(std::vector<Job> &jobs, const Options &options, const CallTable
     }
 
     // earlier jobs have all finished, even if a later one failed first
-    std::string diagnostics;
     for (const auto &job : jobs) {
-        diagnostics += job.diagnostics;
         if (!job.error)
             continue;
         try {
@@ -289,8 +240,6 @@ void compile_all(std::vector<Job> &jobs, const Options &options, const CallTable
             throw std::runtime_error(job.source.path + ": unexpected compiler failure");
         }
     }
-    if (!diagnostics.empty())
-        throw std::runtime_error(diagnostics);
 }
 
 void check_symbols(const std::vector<Job> &jobs, const std::set<std::string> &helpers) {
@@ -301,8 +250,8 @@ void check_symbols(const std::vector<Job> &jobs, const std::set<std::string> &he
                 throw std::runtime_error(job.source.path + ": duplicate registration: " + symbol);
     for (const auto &job : jobs)
         for (const auto &function : job.source.functions)
-            if (registrations.contains(function.name) != function.registered)
-                throw std::runtime_error(job.source.path + ": registration mismatch: " + function.name);
+            if (!registrations.contains(function.name))
+                throw std::runtime_error(job.source.path + ": missing registration: " + function.name);
 
     std::unordered_set<sv> definitions;
     for (const auto &job : jobs)
@@ -325,7 +274,7 @@ void account(std::string &report, const Source &source, const std::string &objec
     };
     if (source.type == "function") {
         for (const auto &function : source.functions) {
-            row(function.registered ? "function" : "auxiliary", function.name);
+            row("function", function.name);
             for (const auto &alias : function.aliases)
                 row("alias", alias);
             for (const auto &variant : function.variants)
@@ -340,40 +289,8 @@ void account(std::string &report, const Source &source, const std::string &objec
         row(source.type, std::to_string(source.count));
 }
 
-void write_audit(Output &out, const std::vector<Job> &jobs) {
-    std::map<sv, const KindPlaces *> functions;
-    std::string calls;
-    for (const auto &job : jobs) {
-        calls += job.calls;
-        for (const auto &[name, kinds] : job.audit)
-            functions.emplace(name, &kinds);
-    }
-    write_file(out.add("calls.tsv"), calls);
-
-    std::ofstream report(out.add("function-kinds.tsv"), std::ios::binary);
-    std::vector<std::string> lines;
-    for (const auto &[name, kinds] : functions) {
-        lines.clear();
-        for (const auto &[kind, proofs] : *kinds) {
-            auto line = kind.line() + '\t';
-            for (const Proof &proof : proofs) {
-                line += (line.back() == '\t' ? "" : " ") + std::to_string(proof.at);
-                if (proof.slow)
-                    line += "-" + std::to_string(proof.slow);
-            }
-            lines.push_back(std::move(line));
-        }
-        std::sort(lines.begin(), lines.end());
-        for (const auto &line : lines)
-            report << name << '\t' << line << '\n';
-    }
-    report.close();
-    if (!report)
-        throw std::runtime_error("cannot write function-kinds.tsv");
-}
-
 void build(const Options &options) {
-    const auto sources = read_manifest(options.manifest, options.shards, options.profile, options.audit);
+    const auto sources = read_manifest(options.manifest, options.shards, options.profile);
     const auto helpers = read_helpers(options.helpers);
     const auto disabled = read_disabled(options.disabled);
     const auto symbols = read_file(options.natives);
@@ -386,52 +303,30 @@ void build(const Options &options) {
     for (const auto &source : sources) {
         std::string index = std::to_string(jobs.size());
         index.insert(0, digits - index.size(), '0');
-        Job job{source, out.add("fg_" + index + (g_windows ? ".obj" : ".o"))};
-        if (options.audit && source.type == "function") {
-            job.checks = out.add("checks_" + index + ".cpp");
-            job.auditHelpers = &helpers;
-        }
-        jobs.push_back(std::move(job));
+        jobs.push_back({source, out.add("fg_" + index + (g_windows ? ".obj" : ".o"))});
     }
     compile_all(jobs, options, calls);
     check_symbols(jobs, helpers);
 
     std::string objects, report = "fastgen\t1\n";
-    size_t functions = 0, variants = 0, registered = 0, entries = 0, bytes = 0;
-    Kinds kinds;
+    size_t functions = 0, variants = 0, entries = 0, bytes = 0;
     for (const auto &job : jobs) {
         auto name = path_text(job.output.filename());
         objects += name + "\n";
         account(report, job.source, name);
         functions += job.source.functions.size();
-        for (const auto &function : job.source.functions) {
+        for (const auto &function : job.source.functions)
             variants += function.variants.size();
-            registered += function.registered;
-        }
         if (job.source.type == "registration")
             entries += job.source.count;
         bytes += job.bytes;
-        kinds.insert(job.kinds.begin(), job.kinds.end());
     }
-    if (entries != registered)
+    if (entries != functions)
         throw std::runtime_error("registration count differs from function count");
-    if (kinds.empty())
-        throw std::runtime_error("no operation kinds recorded");
-
-    std::set<std::string> sorted;
-    for (const auto &kind : kinds)
-        sorted.insert(kind.line());
-    std::string lines;
-    for (const auto &line : sorted)
-        lines += line + "\n";
-    if (options.audit)
-        write_audit(out, jobs);
     write_file(out.add("accounting.tsv"), report);
-    write_file(out.add("kinds.txt"), lines);
     write_file(out.add("objects.txt"), objects);
     out.publish();
-    printf("%zu functions, %zu variants, %zu objects, %zu code bytes, %zu kinds\n",
-           functions, variants, jobs.size(), bytes, sorted.size());
+    printf("%zu functions, %zu variants, %zu objects, %zu code bytes\n", functions, variants, jobs.size(), bytes);
 }
 } // namespace driver
 

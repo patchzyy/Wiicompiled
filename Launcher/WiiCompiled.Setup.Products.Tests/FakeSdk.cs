@@ -136,7 +136,7 @@ internal sealed class FakeSdk
             Dol = Hash(Path.Combine(request.Disc, "sys", "main.dol")), Modules = "", VersionFolder = null, Project = null, Mod = mod,
             Executable = name, ExeSha256 = Hash(executable),
             Files = new Dictionary<string, string> { [name] = Hash(executable), [Asset] = Hash(asset) }, Fingerprint = Fingerprint(request).Value, Identity = "", Shared = sdk.Info.Shared,
-            Code = "code", Data = null, DisabledNatives = [], UnprovenKinds = ["add r64 reg"], BuiltUtc = DateTime.UtcNow
+            Code = "code", Data = null, DisabledNatives = [], BuiltUtc = DateTime.UtcNow
         };
         Write(Path.Combine(request.Output, BuildRecord.FileName), JsonSerializer.Serialize(record, Json));
         OnBuilt?.Invoke(request.Output);

@@ -24,7 +24,7 @@ internal static class StepProvenanceScenarios
     {
         StepProvenanceWorkspace.TranslateMod => Path.Combine(workspace.ModOutput, "cpp", "mod_data.bin"),
         StepProvenanceWorkspace.GenerateDataInit => Path.Combine(workspace.Root, "generated", "game_data.bin"),
-        StepProvenanceWorkspace.EmitBuildShards => Path.Combine(workspace.Root, "generated", "build_shards", "shards.cmake"),
+        StepProvenanceWorkspace.EmitBuildShards => Path.Combine(workspace.Root, "generated", "build_shards", "fastgen.tsv"),
         _ => throw new ArgumentOutOfRangeException(nameof(step))
     };
 
