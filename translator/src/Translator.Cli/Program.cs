@@ -1261,6 +1261,8 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 : $"[translator] XER.SO == 0 invariant: off; set in {string.Join(", ", summaryOverflowWriters)}.");
 
             var emissionAddresses = baseSummaries.Keys.OrderBy(address => address).ToArray();
+            // the facts are taken from these by now, and they can use a gigabyte
+            baseSummaries.Clear();
             var localGuestAbiContracts = new Dictionary<uint, GuestAbiContract>(emissionAddresses.Length);
             var bufferedGuestFunctions = boundedIr ? null : new Dictionary<uint, IrFunction>(emissionAddresses.Length);
             IReadOnlyDictionary<uint, IrFunction> canonicalGuestFunctions = bufferedGuestFunctions is not null
@@ -1301,6 +1303,7 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 irInstructionCounts[address] = irInstructionCountByIndex[i];
                 directGuestCallees[address] = directCalleesByIndex[i];
             }
+            canonicalByIndex = null;
 
             LogPhase("canonical decode + local contracts");
 
@@ -1794,6 +1797,8 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 Console.WriteLine($"[translator] Derived {stateFreeAbiContracts.Count:N0} state-free interfaces and " +
                                   $"{compactVariantCount:N0} compact call-site specialization(s) from liveness.");
             LogPhase("state-free refinement");
+            // emission takes every body from the store
+            bufferedGuestFunctions?.Clear();
 
             var outputMetadata = outputMetadataPath is null
                 ? null
@@ -1817,6 +1822,8 @@ int RunTranslateRecursive(string? firstCommandArgument)
                 unsupportedByIndex[i] = canonicalSsa.Blocks.Sum(block =>
                     block.Instructions.Count(static instruction => instruction is IrUndefined));
                 var emitted = translator.Value.LowerCanonical(address, canonicalSsa, options);
+                // callers use the prewarmed abi, so nothing reads this body again
+                canonicalIrStore.Remove(address);
                 var path = work.Path;
                 var sourceBytes = Encoding.UTF8.GetBytes(emitted.CxxCode);
                 var sourceHash = outputMetadata is not null || bundleWriter is not null ? SHA256.HashData(sourceBytes) : null;
